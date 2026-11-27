@@ -8851,12 +8851,9 @@ fn p1_f17_all_gui_ptt_interaction_goes_through_the_dispatcher_guard() {
 
     // The set of direct runtime TX call sites in src/gui is closed and enumerated:
     // they are programmatic transmitters, not keyboard interaction, and are pinned here so
-    // that no new bypass of the dispatcher can be added silently.
-    let allowed = [
-        "src/gui/app_async.rs",
-        "src/gui/voice_keyer.rs",
-        "src/gui/app_plugins.rs",
-    ];
+    // that no new bypass of the dispatcher can be added silently. The Hamlib proxy keys
+    // the transmitter itself (B-07), so the GUI proxy mirror must never key it again.
+    let allowed = ["src/gui/voice_keyer.rs", "src/gui/app_plugins.rs"];
     let mut offenders = Vec::new();
     for path in p1_f17_tracked_sources("src/gui") {
         let source = p1_f17_read(&path);

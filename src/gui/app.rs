@@ -692,6 +692,8 @@ impl eframe::App for SpLogApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Klucz CW najpierw: przerwanie nadawania i zwolnienie klucza oraz PTT (B-06).
+        self.shutdown_cw_keyer(std::time::Duration::from_millis(500));
         drop(self.stop_wsjtx_link());
         self.cat
             .runtime

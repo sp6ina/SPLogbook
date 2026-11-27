@@ -16,6 +16,8 @@ pub enum VoiceKeyerError {
     OpenFile(String),
     Decode(String),
     OpenSink(String),
+    /// Ścieżka spoza katalogu nagrań voice keyera (polecenie wtyczki).
+    DisallowedPath(String),
 }
 
 impl std::fmt::Display for VoiceKeyerError {
@@ -24,11 +26,57 @@ impl std::fmt::Display for VoiceKeyerError {
             Self::OpenFile(detail) => write!(f, "Cannot open WAV file: {detail}"),
             Self::Decode(detail) => write!(f, "Unsupported audio format: {detail}"),
             Self::OpenSink(detail) => write!(f, "No audio output device: {detail}"),
+            Self::DisallowedPath(name) => write!(
+                f,
+                "only a .wav file name from the voice keyer recordings folder is allowed: {name:?}"
+            ),
         }
     }
 }
 
 impl std::error::Error for VoiceKeyerError {}
+
+/// Najdłuższy komunikat głosowy wtyczki; dłuższe odtwarzanie jest przerywane (B-10).
+pub const MAX_PLUGIN_VOICE_DURATION: Duration = Duration::from_secs(120);
+
+/// Katalog nagrań voice keyera (`recordings/voice_keyer`, jak przy nagrywaniu slotów).
+pub fn recordings_dir() -> std::path::PathBuf {
+    std::path::Path::new("recordings").join("voice_keyer")
+}
+
+/// Ścieżka nagrania dla polecenia wtyczki `send_voice` (B-10).
+///
+/// Wtyczka może wskazać wyłącznie samą nazwę pliku `.wav` z [`recordings_dir`]: ścieżki
+/// bezwzględne, separatory katalogów, `..` i nazwy dysków są odrzucane.
+pub fn plugin_recording_path(name: &str) -> Result<std::path::PathBuf, VoiceKeyerError> {
+    let name = name.trim();
+    let mut components = std::path::Path::new(name).components();
+    let single_file = matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    );
+    let valid = single_file
+        && name.len() > ".wav".len()
+        && name.to_ascii_lowercase().ends_with(".wav")
+        && !name.contains(['/', '\\', ':'])
+        && !name.contains("..")
+        && !name.chars().any(char::is_control);
+    if valid {
+        Ok(recordings_dir().join(name))
+    } else {
+        Err(VoiceKeyerError::DisallowedPath(name.to_string()))
+    }
+}
+
+/// Otwiera i dekoduje plik WAV bez odtwarzania. Wtyczka sprawdza nagranie **przed**
+/// żądaniem PTT, aby brakujący lub uszkodzony plik nie kluczował nadajnika (B-10).
+/// Zwraca długość nagrania, jeśli dekoder ją zna.
+pub fn probe_wav_file(path: &std::path::Path) -> Result<Option<Duration>, VoiceKeyerError> {
+    let file = File::open(path).map_err(|e| VoiceKeyerError::OpenFile(e.to_string()))?;
+    let source =
+        Decoder::new(BufReader::new(file)).map_err(|e| VoiceKeyerError::Decode(e.to_string()))?;
+    Ok(source.total_duration())
+}
 
 /// Globalna flaga zatrzymania odtwarzania w pętli (np. CQ loop).
 static STOP_PLAYBACK: AtomicBool = AtomicBool::new(false);
@@ -154,6 +202,47 @@ pub fn prev_enabled_index(messages: &[VoiceKeyerMessage], current: Option<usize>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_recordings_are_confined_to_the_recordings_folder() {
+        assert_eq!(
+            plugin_recording_path("f1.wav").unwrap(),
+            recordings_dir().join("f1.wav")
+        );
+        assert_eq!(
+            plugin_recording_path(" CQ_Contest.WAV ").unwrap(),
+            recordings_dir().join("CQ_Contest.WAV")
+        );
+        for name in [
+            "../../secret.wav",
+            "..\\secret.wav",
+            "C:/Windows/Media/tada.wav",
+            "C:tada.wav",
+            "/etc/passwd.wav",
+            "sub/f1.wav",
+            ".wav",
+            "f1.mp3",
+            "f\u{7}1.wav",
+            "",
+        ] {
+            assert!(
+                matches!(
+                    plugin_recording_path(name),
+                    Err(VoiceKeyerError::DisallowedPath(_))
+                ),
+                "{name:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn probing_a_missing_wav_fails_before_any_transmission() {
+        let missing = recordings_dir().join("s17a-does-not-exist.wav");
+        assert!(matches!(
+            probe_wav_file(&missing),
+            Err(VoiceKeyerError::OpenFile(_))
+        ));
+    }
 
     fn msg(enabled: bool) -> VoiceKeyerMessage {
         VoiceKeyerMessage {

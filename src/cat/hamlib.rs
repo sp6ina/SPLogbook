@@ -574,10 +574,15 @@ impl HamlibBackend {
             }
             RigCommand::SetFrequency(hz) => format!("F {hz}\n"),
             RigCommand::SetSplitFrequency(hz) => format!("\\set_split_freq {hz}\n"),
-            RigCommand::SetMode { mode, passband_hz } => format!("M {mode} {passband_hz}\n"),
+            // rigctld czyta jedno polecenie na linię: tokeny tekstowe są walidowane, zanim
+            // cokolwiek zostanie zapisane, aby nie przemycić drugiego polecenia (B-08).
+            RigCommand::SetMode { mode, passband_hz } => {
+                let mode = crate::cat::rig::validate_mode_token(mode)?;
+                format!("M {mode} {passband_hz}\n")
+            }
             RigCommand::SetPassband(passband_hz) => {
                 let mode = match &self.last_mode {
-                    Some(m) if !m.is_empty() => m.clone(),
+                    Some(m) if !m.is_empty() => crate::cat::rig::validate_mode_token(m)?,
                     _ => {
                         return Err(RigError::Protocol {
                             detail: "cannot set passband without previously known mode".to_string(),
@@ -588,13 +593,17 @@ impl HamlibBackend {
             }
             RigCommand::SetSplit { enabled, tx_vfo } => {
                 let flag = i32::from(*enabled);
+                let tx_vfo = crate::cat::rig::validate_vfo_token(tx_vfo)?;
                 format!("S {flag} {tx_vfo}\n")
             }
             RigCommand::SetPtt(enabled) => {
                 let flag = i32::from(*enabled);
                 format!("T {flag}\n")
             }
-            RigCommand::SetVfo(vfo) => format!("V {vfo}\n"),
+            RigCommand::SetVfo(vfo) => {
+                let vfo = crate::cat::rig::validate_vfo_token(vfo)?;
+                format!("V {vfo}\n")
+            }
             RigCommand::SetRit(hz) => format!("J {hz}\n"),
             RigCommand::SetXit(hz) => format!("Z {hz}\n"),
             RigCommand::SetPower(watts) => {
@@ -608,7 +617,7 @@ impl HamlibBackend {
         parse_rprt(&reply)?;
 
         if let RigCommand::SetMode { mode, .. } = command {
-            self.last_mode = Some(mode.clone());
+            self.last_mode = Some(mode.trim().to_ascii_uppercase());
         }
 
         Ok(())
@@ -834,6 +843,50 @@ mod tests {
                 "raw_str_to_s_unit({input}) expected {expected}, got {actual}"
             );
         }
+    }
+
+    /// B-08: rigctld reads one command per line, so a newline inside a mode or VFO token
+    /// would smuggle a second command (`T 1` = PTT ON past `TxArbiter`). Such tokens are
+    /// refused before a single byte is written.
+    #[tokio::test]
+    async fn hamlib_backend_refuses_tokens_that_carry_a_second_command() {
+        let (port, server_task) = run_mock_server(move |stream| async move {
+            let (reader, mut writer) = stream.into_split();
+            let mut buf_reader = BufReader::new(reader);
+            let mut line = String::new();
+            buf_reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "T 0\n", "nothing else may reach rigctld first");
+            writer.write_all(b"RPRT 0\n").await.unwrap();
+        })
+        .await;
+
+        let mut backend = HamlibBackend::new("127.0.0.1", port);
+        backend.connect().await.unwrap();
+        for command in [
+            RigCommand::SetVfo("VFOA\nT 1".to_string()),
+            RigCommand::SetMode {
+                mode: "USB\nT 1".to_string(),
+                passband_hz: 0,
+            },
+            RigCommand::SetSplit {
+                enabled: true,
+                tx_vfo: "VFOB\nT 1".to_string(),
+            },
+            RigCommand::SetMode {
+                mode: "USB;trx:0,true".to_string(),
+                passband_hz: 0,
+            },
+        ] {
+            assert!(
+                matches!(
+                    backend.execute(&command).await,
+                    Err(RigError::Protocol { .. })
+                ),
+                "{command:?} must be refused"
+            );
+        }
+        backend.execute(&RigCommand::SetPtt(false)).await.unwrap();
+        server_task.await.unwrap();
     }
 
     async fn run_mock_server<F, Fut>(handler: F) -> (u16, tokio::task::JoinHandle<()>)

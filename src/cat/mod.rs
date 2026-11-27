@@ -27,6 +27,8 @@ pub mod so2r;
 pub mod supervisor;
 pub mod tci;
 mod tcp;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod tune;
 pub mod tx_arbiter;
 pub mod winkeyer;

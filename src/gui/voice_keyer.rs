@@ -203,7 +203,7 @@ fn transmit_message(msg: &VoiceKeyerMessage, app: &SpLogApp) {
 /// Rozpoczyna lub kończy nagrywanie slotu do pliku recordings/voice_keyer/fN.wav.
 fn toggle_recording(app: &mut SpLogApp, idx: usize) {
     if app.voice_keyer.recording == Some(idx) {
-        let rec_dir = std::path::Path::new("recordings").join("voice_keyer");
+        let rec_dir = crate::media::voice_keyer::recordings_dir();
         if let Some(parent) = rec_dir.parent() {
             let _ = std::fs::create_dir_all(parent);
         }

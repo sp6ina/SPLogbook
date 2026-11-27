@@ -47,10 +47,29 @@ pub struct CwKeyerSettings {
     pub sidetone_hz: u16,
     /// Kluczowanie linią: druga linia portu (RTS przy DTR, DTR przy RTS) jako PTT.
     pub line_ptt: bool,
-    /// Wyprzedzenie PTT przed pierwszym elementem (kluczowanie linią).
+    /// Wyprzedzenie PTT przed pierwszym elementem (kluczowanie linią), najwyżej
+    /// [`MAX_PTT_LEAD_MS`].
+    #[serde(deserialize_with = "deserialize_ptt_lead_ms")]
     pub ptt_lead_ms: u16,
-    /// Opóźnienie zwolnienia PTT po ostatnim elemencie (kluczowanie linią).
+    /// Opóźnienie zwolnienia PTT po ostatnim elemencie (kluczowanie linią), najwyżej
+    /// [`MAX_PTT_TAIL_MS`].
+    #[serde(deserialize_with = "deserialize_ptt_tail_ms")]
     pub ptt_tail_ms: u16,
+}
+
+/// Najdłuższe wyprzedzenie PTT (taki sam limit jak w oknie terminala CW).
+pub const MAX_PTT_LEAD_MS: u16 = 500;
+/// Najdłuższy ogon PTT (taki sam limit jak w oknie terminala CW).
+pub const MAX_PTT_TAIL_MS: u16 = 2000;
+
+/// Wartość z pliku konfiguracji jest ograniczana przy wczytaniu: ręcznie wpisane 65 535 ms
+/// trzymałoby nadajnik na PTT ponad minutę (B-06).
+fn deserialize_ptt_lead_ms<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
+    Ok(u16::deserialize(d)?.min(MAX_PTT_LEAD_MS))
+}
+
+fn deserialize_ptt_tail_ms<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
+    Ok(u16::deserialize(d)?.min(MAX_PTT_TAIL_MS))
 }
 
 impl Default for CwKeyerSettings {
@@ -134,6 +153,28 @@ impl CwKeyerHandle {
     /// Zdarzenia zebrane od ostatniego wywołania.
     pub fn drain_events(&self) -> Vec<CwEvent> {
         self.events.try_iter().collect()
+    }
+
+    /// Zamyka klucz przy wyjściu z programu: zamyka kanał poleceń (co przerywa każde
+    /// opóźnienie nadawania) i czeka (najwyżej `timeout`) na [`CwEvent::Closed`], czyli na
+    /// zwolnienie klucza i PTT przez zadanie. Zwraca `true`, gdy zamknięcie zostało
+    /// potwierdzone.
+    ///
+    /// Funkcja blokuje bieżący wątek; nie wolno jej wołać z wątku roboczego tokio.
+    pub fn shutdown(self, timeout: Duration) -> bool {
+        let Self { commands, events } = self;
+        drop(commands);
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match events.recv_timeout(left) {
+                Ok(CwEvent::Closed) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return true;
+                }
+                Ok(_) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return false,
+            }
+        }
     }
 }
 
@@ -406,6 +447,16 @@ impl KeyLines for SerialKeyLines {
     }
 }
 
+impl Drop for SerialKeyLines {
+    /// Zadanie klucza może zostać anulowane bez dojścia do końcowego zwolnienia linii
+    /// (np. przy zamykaniu runtime tokio). Upuszczenie linii zawsze zwalnia klucz i PTT.
+    fn drop(&mut self) {
+        use tokio_serial::SerialPort;
+        let _ = self.port.write_data_terminal_ready(false);
+        let _ = self.port.write_request_to_send(false);
+    }
+}
+
 /// Otwiera port szeregowy do kluczowania linią DTR albo RTS.
 pub fn open_serial_line(settings: &CwKeyerSettings) -> Result<CwKeyerHandle, CwKeyerError> {
     use tokio_serial::{SerialPort, SerialPortBuilderExt};
@@ -416,8 +467,16 @@ pub fn open_serial_line(settings: &CwKeyerSettings) -> Result<CwKeyerHandle, CwK
             detail: e.to_string(),
         })?;
     // Port otwiera się z liniami w stanie zależnym od sterownika — najpierw je zwolnij.
-    let _ = port.write_data_terminal_ready(false);
-    let _ = port.write_request_to_send(false);
+    // Port, którego linii nie da się zwolnić, nie nadaje się do kluczowania (fail-closed).
+    let released = port
+        .write_data_terminal_ready(false)
+        .and_then(|()| port.write_request_to_send(false));
+    if let Err(e) = released {
+        return Err(CwKeyerError::Open {
+            port: settings.port.clone(),
+            detail: e.to_string(),
+        });
+    }
     let lines = SerialKeyLines {
         port,
         key_on_dtr: settings.kind != CwKeyerKind::SerialRts,
@@ -469,106 +528,198 @@ async fn run_line_keyer<L: KeyLines>(
     events: &EventSink,
 ) -> Result<(), CwKeyerError> {
     let io = |e: std::io::Error| CwKeyerError::Io(e.to_string());
-    let mut wpm = settings.wpm;
-    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
-    // Trwa nadawanie (PTT linią albo sam klucz): po ostatnim znaku czekamy ogon PTT.
-    let mut transmitting = false;
-    let mut previous_was_char = false;
+    let tail = Duration::from_millis(settings.ptt_tail_ms.min(MAX_PTT_TAIL_MS).into());
+    let mut keying = LineKeying {
+        lead: Duration::from_millis(settings.ptt_lead_ms.min(MAX_PTT_LEAD_MS).into()),
+        line_ptt: settings.line_ptt,
+        wpm: settings.wpm,
+        queue: VecDeque::new(),
+        transmitting: false,
+        previous_was_char: false,
+    };
 
     let result: Result<(), CwKeyerError> = 'run: loop {
-        if queue.is_empty() {
-            if transmitting {
-                // Ogon PTT; nowy tekst w tym czasie podtrzymuje nadawanie.
-                tokio::select! {
-                    () = tokio::time::sleep(Duration::from_millis(settings.ptt_tail_ms.into())) => {
+        if keying.queue.is_empty() {
+            if keying.transmitting {
+                // Ogon PTT; nowy tekst w tym czasie podtrzymuje nadawanie, Abort kończy je
+                // natychmiast (bez ogona i bez ponownego odliczania).
+                match pause_with_commands(tail, true, &mut commands, &mut keying).await {
+                    PauseEnd::Elapsed => {
                         if let Err(e) = lines.set_ptt(false) {
                             break 'run Err(io(e));
                         }
-                        transmitting = false;
-                        previous_was_char = false;
+                        keying.transmitting = false;
+                        keying.previous_was_char = false;
                         let _ = events.send(CwEvent::Idle);
-                        continue 'run;
                     }
-                    command = commands.recv() => match command {
-                        Some(command) => {
-                            apply_line_command(command, &mut queue, &mut wpm, events);
-                            continue 'run;
+                    PauseEnd::NewText => {}
+                    PauseEnd::Aborted => {
+                        if let Err(e) = keying.abort(&mut lines, events) {
+                            break 'run Err(io(e));
                         }
-                        None => break 'run Ok(()),
-                    },
+                    }
+                    PauseEnd::Closed => break 'run Ok(()),
                 }
+                continue 'run;
             }
             match commands.recv().await {
                 Some(command) => {
-                    apply_line_command(command, &mut queue, &mut wpm, events);
+                    apply_line_command(command, &mut keying.queue, &mut keying.wpm, events);
                     continue 'run;
                 }
                 None => break 'run Ok(()),
             }
         }
 
-        if !transmitting {
-            if settings.line_ptt {
-                if let Err(e) = lines.set_ptt(true) {
+        match keying
+            .transmit_next(&mut lines, &mut commands, events)
+            .await
+        {
+            Ok(PauseEnd::Elapsed | PauseEnd::NewText) => {}
+            Ok(PauseEnd::Aborted) => {
+                if let Err(e) = keying.abort(&mut lines, events) {
                     break 'run Err(io(e));
                 }
-                tokio::time::sleep(Duration::from_millis(settings.ptt_lead_ms.into())).await;
             }
-            transmitting = true;
+            Ok(PauseEnd::Closed) => break 'run Ok(()),
+            Err(e) => break 'run Err(io(e)),
         }
-
-        let Some((token, span)) = queue.pop_front() else {
-            continue 'run;
-        };
-        let steps = morse::keying_steps(&token);
-        if steps.is_empty() {
-            // Odstęp słów: 7 jednostek po znaku. Znak bez kodu Morse'a jest pomijany.
-            if token.trim().is_empty() && previous_was_char {
-                tokio::time::sleep(morse::unit(wpm) * 7).await;
-                previous_was_char = false;
-            }
-            let _ = events.send(CwEvent::Sent(span));
-            continue 'run;
-        }
-        if previous_was_char {
-            tokio::time::sleep(morse::unit(wpm) * 3).await;
-        }
-        for step in steps {
-            if let Err(e) = lines.set_key(step.key_down) {
-                break 'run Err(io(e));
-            }
-            let pause = tokio::time::sleep(morse::unit(wpm) * step.units);
-            tokio::pin!(pause);
-            loop {
-                tokio::select! {
-                    () = &mut pause => break,
-                    command = commands.recv() => match command {
-                        Some(CwCommand::Abort) => {
-                            if let Err(e) = lines.set_key(false) {
-                                break 'run Err(io(e));
-                            }
-                            queue.clear();
-                            previous_was_char = false;
-                            let _ = events.send(CwEvent::Idle);
-                            continue 'run;
-                        }
-                        Some(command) => apply_line_command(command, &mut queue, &mut wpm, events),
-                        None => break 'run Ok(()),
-                    },
-                }
-            }
-        }
-        if let Err(e) = lines.set_key(false) {
-            break 'run Err(io(e));
-        }
-        previous_was_char = true;
-        let _ = events.send(CwEvent::Sent(span));
     };
 
     // Zawsze zwolnij klucz i PTT.
     let _ = lines.set_key(false);
     let _ = lines.set_ptt(false);
     result
+}
+
+/// Stan kluczowania linią portu między kolejnymi znakami.
+struct LineKeying {
+    lead: Duration,
+    line_ptt: bool,
+    wpm: u8,
+    queue: VecDeque<(String, usize)>,
+    /// Trwa nadawanie (PTT linią albo sam klucz): po ostatnim znaku czekamy ogon PTT.
+    transmitting: bool,
+    previous_was_char: bool,
+}
+
+/// Jak skończyła się przerwa (wyprzedzenie, odstęp albo element znaku).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PauseEnd {
+    /// Minął pełny czas.
+    Elapsed,
+    /// Do kolejki doszedł nowy tekst (tylko przy `wake_on_text`).
+    NewText,
+    /// Przyszło `Abort`: nadawanie trzeba przerwać natychmiast.
+    Aborted,
+    /// Uchwyt klucza został zamknięty.
+    Closed,
+}
+
+/// Czeka `duration`, obsługując w tym czasie polecenia. Każde opóźnienie nadawania
+/// (wyprzedzenie PTT, odstępy, elementy znaku, ogon) jest przerywane przez `Abort` (B-06).
+async fn pause_with_commands(
+    duration: Duration,
+    wake_on_text: bool,
+    commands: &mut mpsc::UnboundedReceiver<CwCommand>,
+    keying: &mut LineKeying,
+) -> PauseEnd {
+    let pause = tokio::time::sleep(duration);
+    tokio::pin!(pause);
+    loop {
+        tokio::select! {
+            () = &mut pause => return PauseEnd::Elapsed,
+            command = commands.recv() => match command {
+                Some(CwCommand::Abort) => return PauseEnd::Aborted,
+                Some(CwCommand::Send(text)) => {
+                    keying.queue.extend(line_tokens(&text));
+                    if wake_on_text {
+                        return PauseEnd::NewText;
+                    }
+                }
+                Some(CwCommand::SetSpeed(new)) => {
+                    keying.wpm = new.clamp(morse::MIN_WPM, morse::MAX_WPM);
+                }
+                None => return PauseEnd::Closed,
+            },
+        }
+    }
+}
+
+impl LineKeying {
+    /// Przerwanie nadawania: klucz w górę, potem PTT, bez ogona (B-06).
+    fn abort<L: KeyLines>(&mut self, lines: &mut L, events: &EventSink) -> std::io::Result<()> {
+        self.queue.clear();
+        self.transmitting = false;
+        self.previous_was_char = false;
+        lines.set_key(false)?;
+        if self.line_ptt {
+            lines.set_ptt(false)?;
+        }
+        let _ = events.send(CwEvent::Idle);
+        Ok(())
+    }
+
+    /// Nadaje następny znak z kolejki (z wyprzedzeniem PTT przy pierwszym znaku).
+    async fn transmit_next<L: KeyLines>(
+        &mut self,
+        lines: &mut L,
+        commands: &mut mpsc::UnboundedReceiver<CwCommand>,
+        events: &EventSink,
+    ) -> std::io::Result<PauseEnd> {
+        if !self.transmitting {
+            self.transmitting = true;
+            if self.line_ptt {
+                lines.set_ptt(true)?;
+                let end = pause_with_commands(self.lead, false, commands, self).await;
+                if matches!(end, PauseEnd::Aborted | PauseEnd::Closed) {
+                    return Ok(end);
+                }
+            }
+        }
+
+        let Some((token, span)) = self.queue.pop_front() else {
+            return Ok(PauseEnd::Elapsed);
+        };
+        let steps = morse::keying_steps(&token);
+        // Odstęp słów: 7 jednostek po znaku; między znakami 3. Znak bez kodu Morse'a jest
+        // pomijany.
+        let word_gap = steps.is_empty() && token.trim().is_empty() && self.previous_was_char;
+        let gap_units: u32 = if word_gap {
+            7
+        } else if !steps.is_empty() && self.previous_was_char {
+            3
+        } else {
+            0
+        };
+        if gap_units > 0 {
+            let end =
+                pause_with_commands(morse::unit(self.wpm) * gap_units, false, commands, self).await;
+            if matches!(end, PauseEnd::Aborted | PauseEnd::Closed) {
+                return Ok(end);
+            }
+        }
+        if steps.is_empty() {
+            if word_gap {
+                self.previous_was_char = false;
+            }
+            let _ = events.send(CwEvent::Sent(span));
+            return Ok(PauseEnd::Elapsed);
+        }
+        for step in steps {
+            lines.set_key(step.key_down)?;
+            let end =
+                pause_with_commands(morse::unit(self.wpm) * step.units, false, commands, self)
+                    .await;
+            if matches!(end, PauseEnd::Aborted | PauseEnd::Closed) {
+                return Ok(end);
+            }
+        }
+        lines.set_key(false)?;
+        self.previous_was_char = true;
+        let _ = events.send(CwEvent::Sent(span));
+        Ok(PauseEnd::Elapsed)
+    }
 }
 
 fn apply_line_command(
@@ -976,6 +1127,141 @@ mod tests {
         let last_key = entries.iter().rev().find(|e| e.1 == "key").unwrap();
         let last_ptt = entries.iter().rev().find(|e| e.1 == "ptt").unwrap();
         assert!(!last_key.2 && !last_ptt.2, "{entries:?}");
+    }
+
+    /// Line keying with a PTT line and a long tail, so that a delayed release is visible.
+    fn line_ptt_settings(wpm: u8, lead_ms: u16) -> CwKeyerSettings {
+        CwKeyerSettings {
+            kind: CwKeyerKind::SerialDtr,
+            wpm,
+            line_ptt: true,
+            ptt_lead_ms: lead_ms,
+            ptt_tail_ms: 2000,
+            ..CwKeyerSettings::default()
+        }
+    }
+
+    fn last_state(entries: &[(Duration, &'static str, bool)], line: &str) -> (Duration, bool) {
+        let entry = entries
+            .iter()
+            .rev()
+            .find(|e| e.1 == line)
+            .unwrap_or_else(|| panic!("no {line} entry in {entries:?}"));
+        (entry.0, entry.2)
+    }
+
+    /// B-06: Abort while a character is keyed releases the key and the PTT line at once;
+    /// the PTT tail applies only to a transmission that ended normally.
+    #[tokio::test(start_paused = true)]
+    async fn line_keying_abort_while_keying_drops_ptt_at_once() {
+        let lines = RecordingLines::default();
+        let handle = spawn_line_keyer(lines.clone(), line_ptt_settings(20, 50));
+        let mut ev = Events::new(&handle);
+        ev.next().await;
+        handle.send(CwCommand::Send("TTTTTTTT".to_string()));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        handle.send(CwCommand::Abort);
+        ev.until(&CwEvent::Idle).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let entries = lines.entries();
+        let (t, on) = last_state(&entries, "ptt");
+        assert!(!on, "PTT must be released after Abort: {entries:?}");
+        assert!(t.as_millis() <= 200, "PTT released {t:?} after start");
+        assert!(!last_state(&entries, "key").1);
+    }
+
+    /// B-06: Abort during the PTT tail drops PTT at once, and a second Abort neither keys
+    /// the line again nor extends the tail.
+    #[tokio::test(start_paused = true)]
+    async fn line_keying_abort_during_ptt_tail_drops_ptt_at_once() {
+        let lines = RecordingLines::default();
+        let handle = spawn_line_keyer(lines.clone(), line_ptt_settings(20, 50));
+        let mut ev = Events::new(&handle);
+        ev.next().await;
+        handle.send(CwCommand::Send("E".to_string()));
+        assert_eq!(ev.next().await, CwEvent::Sent(1));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        handle.send(CwCommand::Abort);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        handle.send(CwCommand::Abort);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let entries = lines.entries();
+        let (t, on) = last_state(&entries, "ptt");
+        assert!(!on, "{entries:?}");
+        assert!(t.as_millis() <= 300, "PTT released {t:?} after start");
+        let ptt_on_count = entries.iter().filter(|e| e.1 == "ptt" && e.2).count();
+        assert_eq!(
+            ptt_on_count, 1,
+            "Abort must never key PTT again: {entries:?}"
+        );
+    }
+
+    /// B-06: Abort during the PTT lead time keys nothing and drops PTT at once.
+    #[tokio::test(start_paused = true)]
+    async fn line_keying_abort_during_ptt_lead_keys_nothing() {
+        let lines = RecordingLines::default();
+        let handle = spawn_line_keyer(lines.clone(), line_ptt_settings(20, 500));
+        let mut ev = Events::new(&handle);
+        ev.next().await;
+        handle.send(CwCommand::Send("TEST".to_string()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        handle.send(CwCommand::Abort);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let entries = lines.entries();
+        assert!(
+            key_downs(&entries).is_empty(),
+            "nothing may be keyed after Abort: {entries:?}"
+        );
+        let (t, on) = last_state(&entries, "ptt");
+        assert!(!on && t.as_millis() <= 150, "{entries:?}");
+    }
+
+    /// B-06: Abort during the gap between words stops at once; the next word is never keyed.
+    #[tokio::test(start_paused = true)]
+    async fn line_keying_abort_during_word_gap_keys_nothing_more() {
+        let lines = RecordingLines::default();
+        // 5 WPM: one unit is 240 ms, the word gap 1680 ms.
+        let handle = spawn_line_keyer(lines.clone(), line_ptt_settings(5, 0));
+        let mut ev = Events::new(&handle);
+        ev.next().await;
+        handle.send(CwCommand::Send("E E".to_string()));
+        assert_eq!(ev.next().await, CwEvent::Sent(1));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        handle.send(CwCommand::Abort);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let entries = lines.entries();
+        assert_eq!(key_downs(&entries).len(), 1, "{entries:?}");
+        let (t, on) = last_state(&entries, "ptt");
+        assert!(!on && t.as_millis() <= 500, "{entries:?}");
+    }
+
+    /// B-06: wartości lead/tail z pliku konfiguracji są ograniczane przy wczytaniu.
+    #[test]
+    fn ptt_lead_and_tail_are_clamped_when_the_config_is_loaded() {
+        let loaded: CwKeyerSettings =
+            serde_json::from_str(r#"{"ptt_lead_ms":65000,"ptt_tail_ms":65535}"#).unwrap();
+        assert_eq!(loaded.ptt_lead_ms, MAX_PTT_LEAD_MS);
+        assert_eq!(loaded.ptt_tail_ms, MAX_PTT_TAIL_MS);
+        let kept: CwKeyerSettings =
+            serde_json::from_str(r#"{"ptt_lead_ms":40,"ptt_tail_ms":300}"#).unwrap();
+        assert_eq!((kept.ptt_lead_ms, kept.ptt_tail_ms), (40, 300));
+    }
+
+    /// B-06: zamknięcie przy wyjściu przerywa nadawanie i czeka, aż linie są zwolnione.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_aborts_and_confirms_that_key_and_ptt_are_released() {
+        let lines = RecordingLines::default();
+        let handle = spawn_line_keyer(lines.clone(), line_ptt_settings(20, 50));
+        handle.send(CwCommand::Send("TEST TEST".to_string()));
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let confirmed =
+            tokio::task::spawn_blocking(move || handle.shutdown(Duration::from_secs(2)))
+                .await
+                .unwrap();
+        assert!(confirmed, "the keyer task must confirm shutdown");
+        let entries = lines.entries();
+        assert!(!last_state(&entries, "key").1, "{entries:?}");
+        assert!(!last_state(&entries, "ptt").1, "{entries:?}");
     }
 
     async fn fake_rigctld(replies: Vec<&'static str>) -> (u16, Arc<Mutex<Vec<String>>>) {

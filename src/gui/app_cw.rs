@@ -39,12 +39,26 @@ impl SpLogApp {
     /// Odłącza klucz; zadanie klucza zwalnia linie i zamyka WinKeyera.
     pub fn disconnect_cw_keyer(&mut self) {
         let terminal = &mut self.gui.dialogs.cw_terminal_dialog;
+        // Zamknięcie uchwytu przerywa każde opóźnienie nadawania i zwalnia klucz oraz PTT.
         if terminal.keyer.take().is_some() {
             terminal.ready = false;
             terminal.buffer.abort();
             terminal.status_text =
                 crate::core::i18n::tr(key::CW_TERM_DISCONNECTED, self.gui.appearance.language)
                     .to_string();
+        }
+    }
+
+    /// Zamknięcie klucza przy wyjściu z programu: przerwanie nadawania i ograniczone
+    /// czekanie, aż zadanie klucza zwolni linie klucza i PTT (B-06).
+    pub fn shutdown_cw_keyer(&mut self, timeout: std::time::Duration) {
+        let terminal = &mut self.gui.dialogs.cw_terminal_dialog;
+        terminal.ready = false;
+        terminal.buffer.abort();
+        if let Some(keyer) = terminal.keyer.take()
+            && !keyer.shutdown(timeout)
+        {
+            log::warn!("CW keyer did not confirm shutdown within {timeout:?}");
         }
     }
 

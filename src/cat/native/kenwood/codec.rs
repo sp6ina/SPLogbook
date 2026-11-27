@@ -61,7 +61,9 @@ impl KenwoodFrame {
     /// Tworzy ramkę z surowego ciągu znaków ASCII zakończonego średnikiem.
     pub fn parse(raw: &str) -> Result<Self, KenwoodCodecError> {
         let trimmed = raw.trim();
-        if !trimmed.ends_with(';') {
+        // PC CONTROL COMMAND używa wyłącznie znaków ASCII; wielobajtowe UTF-8 (szum na
+        // linii) odrzucamy, zanim ramka zostanie pocięta po indeksach bajtowych (B-09).
+        if !trimmed.ends_with(';') || !trimmed.is_ascii() {
             return Err(KenwoodCodecError::MalformedFrame {
                 raw: raw.to_string(),
             });
@@ -185,7 +187,7 @@ impl KenwoodIfInfo {
     /// Format: `IF[11 cyfr Hz][5 znaków pamięć/krok][znak i 4 cyfry RIT][RIT on][XIT on][3 cyfry mem][TX/RX][Mode][VFO][Scan][Split]...;`
     pub fn parse(resp: &str) -> Option<Self> {
         let trimmed = resp.trim().trim_end_matches(';');
-        if !trimmed.starts_with("IF") || trimmed.len() < 33 {
+        if !trimmed.starts_with("IF") || trimmed.len() < 33 || !trimmed.is_ascii() {
             return None;
         }
 
@@ -551,6 +553,24 @@ impl KenwoodCat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B-09: noise on the line can form valid multi-byte UTF-8. The PC control command set
+    /// is ASCII only, so such frames are rejected and never sliced inside a character.
+    #[test]
+    fn non_ascii_frames_are_rejected_without_panicking() {
+        for raw in ["é;", "aé;", "##aé;", "\u{FEFF}FA;", "Fé00014074000;"] {
+            assert!(
+                matches!(
+                    KenwoodFrame::parse(raw),
+                    Err(KenwoodCodecError::MalformedFrame { .. })
+                ),
+                "{raw:?} must be rejected as a malformed frame"
+            );
+        }
+        let if_frame = format!("IF{};", "é".repeat(16));
+        assert_eq!(KenwoodIfInfo::parse(&if_frame), None);
+        assert_eq!(KenwoodCat::parse_freq_resp("FAé0001407400;"), None);
+    }
 
     #[test]
     fn test_kenwood_freq_roundtrip() {

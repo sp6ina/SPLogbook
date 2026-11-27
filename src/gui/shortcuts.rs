@@ -855,16 +855,20 @@ impl ShortcutRegistry {
         ));
 
         // --- KONTEKST ZAWODÓW (Contest Window) — Priorytet 10 ---
-        self.register(ShortcutBinding::new(
-            AppAction::ContestSaveQso,
-            KeyboardShortcut::new(none, Key::Enter),
-            ShortcutContext::Contest,
-            10,
-            ConflictPolicy::AllowInTextEditing,
-            RepeatPolicy::SingleTrigger,
-            "Enter",
-            "Save contest QSO",
-        ));
+        // D1: Enter z ESM nadaje CW przez klucz — przy otwartym oknie modalnym nie działa.
+        self.register(
+            ShortcutBinding::new(
+                AppAction::ContestSaveQso,
+                KeyboardShortcut::new(none, Key::Enter),
+                ShortcutContext::Contest,
+                10,
+                ConflictPolicy::AllowInTextEditing,
+                RepeatPolicy::SingleTrigger,
+                "Enter",
+                "Save contest QSO",
+            )
+            .blocked_when_modal(),
+        );
         self.register(ShortcutBinding::new(
             AppAction::ContestWipeQso,
             KeyboardShortcut::new(none, Key::Escape),
@@ -890,16 +894,20 @@ impl ShortcutRegistry {
         ];
         for (key, label, description) in macro_keys {
             let index = label[1..].parse::<u8>().unwrap_or(1) - 1;
-            self.register(ShortcutBinding::new(
-                AppAction::ContestMacro(index),
-                KeyboardShortcut::new(none, key),
-                ShortcutContext::Contest,
-                10,
-                ConflictPolicy::AllowInTextEditing,
-                RepeatPolicy::SingleTrigger,
-                label,
-                description,
-            ));
+            // D1: makro nadaje CW przez klucz — przy otwartym oknie modalnym nic nie nadaje.
+            self.register(
+                ShortcutBinding::new(
+                    AppAction::ContestMacro(index),
+                    KeyboardShortcut::new(none, key),
+                    ShortcutContext::Contest,
+                    10,
+                    ConflictPolicy::AllowInTextEditing,
+                    RepeatPolicy::SingleTrigger,
+                    label,
+                    description,
+                )
+                .blocked_when_modal(),
+            );
         }
 
         // --- KONTEKST MODALNY I ESCAPE ZAMYKAJĄCY ---
@@ -1340,6 +1348,32 @@ mod tests {
                 binding.modal_policy,
                 ModalPolicy::BlockWhenAnyModal,
                 "{action:?} must be blocked while a modal window is open"
+            );
+        }
+    }
+
+    /// D1: skróty, które nadają CW przez klucz (makra F1..F8, Enter z ESM), mają tę samą
+    /// bramkę modalną F-17 co PTT.
+    #[test]
+    fn cw_transmitting_contest_bindings_are_blocked_while_a_modal_is_open() {
+        let registry = ShortcutRegistry::default();
+        let cw_bindings: Vec<&ShortcutBinding> = registry
+            .bindings()
+            .iter()
+            .filter(|b| {
+                matches!(
+                    b.action,
+                    AppAction::ContestMacro(_) | AppAction::ContestSaveQso
+                )
+            })
+            .collect();
+        assert!(cw_bindings.len() >= 8, "{cw_bindings:?}");
+        for binding in cw_bindings {
+            assert_eq!(
+                binding.modal_policy,
+                ModalPolicy::BlockWhenAnyModal,
+                "{:?} transmits CW and must be blocked while a modal window is open",
+                binding.action
             );
         }
     }

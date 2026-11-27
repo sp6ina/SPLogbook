@@ -6091,3 +6091,119 @@ fn welcome_wizard_speaks_the_interface_language() {
         "tytuł kreatora przetłumaczony"
     );
 }
+
+// ======================================================================================
+// STAGE-V140-S17a: bezpieczeństwo RF (proxy Hamlib, wtyczki, klucz CW)
+// ======================================================================================
+
+fn s17a_open_gates() -> crate::gui::shortcuts::ShortcutGates {
+    crate::gui::shortcuts::ShortcutGates {
+        text_editing: false,
+        ime_composing: false,
+        window_focused: true,
+        modal_open: false,
+    }
+}
+
+/// B-07: polecenia z proxy Hamlib wykonało już samo proxy. GUI tylko odzwierciedla ich
+/// skutek w interfejsie i niczego nie wysyła do radia drugi raz (w tym PTT).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s17a_proxy_commands_are_mirrored_in_the_ui_not_executed_again() {
+    let mut app = qso_form_test_app();
+    let (runtime, _rig, log) = crate::cat::test_support::counting_runtime(true).await;
+    app.cat.runtime = runtime;
+    let (tx, rx) = tokio::sync::broadcast::channel(16);
+    app.cat.proxy_rx = Some(rx);
+    tx.send(crate::cat::server::RigServerCommand::SetFrequency(
+        7_074_000,
+    ))
+    .unwrap();
+    tx.send(crate::cat::test_support::proxy_ptt_command(true))
+        .unwrap();
+    tx.send(crate::cat::server::RigServerCommand::SetRit(500))
+        .unwrap();
+    tx.send(crate::cat::server::RigServerCommand::SetMode(
+        "CW".to_string(),
+    ))
+    .unwrap();
+
+    app.poll_cat_proxy_commands();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "the GUI must not execute proxy commands again: {:?}",
+        log.lock().unwrap()
+    );
+    assert_eq!(app.cat.rig_state.frequency_hz, 7_074_000);
+    assert_eq!(app.entry.band, "40m");
+    assert_eq!(app.cat.rig_state.rit_hz, 500);
+    assert_eq!(app.entry.mode, "CW");
+}
+
+/// B-10 / D1: CW z wtyczki przechodzi przez bramkę operatora F-17/F-15. Produkcyjna
+/// bramka F-15 nie upoważnia nadawania, więc tekst nie trafia do klucza.
+#[tokio::test]
+async fn s17a_plugin_cw_is_refused_without_operator_authorization() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut app = qso_form_test_app();
+    app.ptt.gates = s17a_open_gates();
+    let (host, mut device) = tokio::io::duplex(256);
+    app.gui.dialogs.cw_terminal_dialog.keyer = Some(crate::cat::cw_keyer::spawn_winkeyer(
+        host,
+        app.config.cw.keyer.clone(),
+    ));
+    let mut open = [0u8; 2];
+    device.read_exact(&mut open).await.unwrap();
+    device.write_all(&[31]).await.unwrap();
+    let mut setup = [0u8; 6];
+    device.read_exact(&mut setup).await.unwrap();
+
+    app.services
+        .plugin_engine
+        .eval(r#"send_cw("CQ TEST");"#)
+        .unwrap();
+    app.process_plugin_commands();
+
+    let mut probe = [0u8; 1];
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            device.read(&mut probe)
+        )
+        .await
+        .is_err(),
+        "a refused plugin transmission must not reach the keyer"
+    );
+    assert_eq!(app.gui.dialogs.cw_terminal_dialog.buffer.queued_text, "");
+    assert_eq!(
+        app.gui.chrome.toasts.latest().map(|t| t.severity),
+        Some(crate::gui::state::ToastSeverity::Warning)
+    );
+}
+
+/// B-10 / D1: komunikat głosowy z wtyczki nie kluczuje PTT bez upoważnienia operatora,
+/// ani dla pliku spoza katalogu nagrań.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s17a_plugin_voice_never_keys_ptt_without_authorization() {
+    let mut app = qso_form_test_app();
+    app.ptt.gates = s17a_open_gates();
+    let (runtime, _rig, log) = crate::cat::test_support::counting_runtime(true).await;
+    app.cat.runtime = runtime;
+
+    for script in [
+        r#"send_voice("../../secret.wav");"#,
+        r#"send_voice("C:/Windows/Media/tada.wav");"#,
+        r#"send_voice("f1.wav");"#,
+    ] {
+        app.services.plugin_engine.eval(script).unwrap();
+        app.process_plugin_commands();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        log.lock().unwrap().iter().all(|l| !l.starts_with("SetPtt")),
+        "{:?}",
+        log.lock().unwrap()
+    );
+}

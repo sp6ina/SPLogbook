@@ -296,8 +296,13 @@ impl SpLogApp {
         }
     }
 
-    /// Odbiór poleceń z serwera Hamlib proxy (wzorzec zbierz, potem zastosuj)
+    /// Odbiór poleceń z serwera Hamlib proxy (wzorzec zbierz, potem zastosuj).
+    ///
+    /// Proxy wykonało już każde polecenie na radiu, a PTT przeszło przez `TxArbiter`.
+    /// GUI wyłącznie odzwierciedla skutek w interfejsie i niczego nie wysyła drugi raz
+    /// (B-07). Stan PTT pochodzi z telemetrii i stanu arbitra, nie z polecenia klienta.
     pub fn poll_cat_proxy_commands(&mut self) {
+        use crate::cat::server::RigServerCommand;
         let mut proxy_cmds = Vec::new();
         if let Some(ref mut rx) = self.cat.proxy_rx {
             while let Ok(cmd) = rx.try_recv() {
@@ -306,70 +311,22 @@ impl SpLogApp {
         }
         for cmd in proxy_cmds {
             match cmd {
-                crate::cat::server::RigServerCommand::SetFrequency(freq) => {
-                    self.set_vfo_frequency(freq);
-                }
-                crate::cat::server::RigServerCommand::SetSplitFrequency(freq) => {
+                RigServerCommand::SetFrequency(freq) => self.mirror_vfo_frequency(freq),
+                RigServerCommand::SetSplitFrequency(freq) => {
                     self.cat.rig_state.tx_frequency_hz = Some(freq);
-                    self.cat
-                        .runtime
-                        .execute_cmd(crate::cat::rig::RigCommand::SetSplitFrequency(freq));
                 }
-                crate::cat::server::RigServerCommand::SetMode(mode) => {
-                    self.set_vfo_mode(&mode);
-                }
-                crate::cat::server::RigServerCommand::SetPtt(ptt) => {
-                    let snap = self.cat.runtime.snapshot();
-                    let tx_rig = snap
-                        .active_tx
-                        .as_ref()
-                        .map(|t| t.rig_id.clone())
-                        .or_else(|| snap.active_rx.as_ref().map(|r| r.rig_id.clone()));
-                    if let Some(rig_id) = tx_rig {
-                        if ptt {
-                            self.cat
-                                .runtime
-                                .request_tx(rig_id, std::time::Duration::from_millis(1500));
-                        } else {
-                            self.cat
-                                .runtime
-                                .release_tx(rig_id, std::time::Duration::from_millis(1500));
-                        }
-                    }
-                }
-                crate::cat::server::RigServerCommand::SetVfo(vfo) => {
-                    self.cat.rig_state.vfo.clone_from(&vfo);
-                    self.cat.runtime.set_vfo(vfo);
-                }
-                crate::cat::server::RigServerCommand::SetSplit { enabled, tx_vfo } => {
+                RigServerCommand::SetMode(mode) => self.mirror_vfo_mode(&mode),
+                RigServerCommand::SetPtt(_) => {}
+                RigServerCommand::SetVfo(vfo) => self.cat.rig_state.vfo = vfo,
+                RigServerCommand::SetSplit { enabled, tx_vfo } => {
                     self.cat.vfo_split = enabled;
                     self.cat.rig_state.split_enabled = enabled;
-                    self.cat.runtime.set_split(enabled, tx_vfo);
+                    self.cat.rig_state.tx_vfo = tx_vfo;
                 }
-                crate::cat::server::RigServerCommand::SetRit(rit) => {
-                    self.cat.rig_state.rit_hz = rit;
-                    self.cat
-                        .runtime
-                        .execute_cmd(crate::cat::rig::RigCommand::SetRit(rit));
-                }
-                crate::cat::server::RigServerCommand::SetXit(xit) => {
-                    self.cat.rig_state.xit_hz = xit;
-                    self.cat
-                        .runtime
-                        .execute_cmd(crate::cat::rig::RigCommand::SetXit(xit));
-                }
-                crate::cat::server::RigServerCommand::SetPower(watts) => {
-                    self.cat.rig_state.rf_power_watts = watts;
-                    self.cat
-                        .runtime
-                        .execute_cmd(crate::cat::rig::RigCommand::SetPower(watts));
-                }
-                crate::cat::server::RigServerCommand::SetPassband(pb) => {
-                    self.cat.rig_state.passband_hz = pb;
-                    self.cat
-                        .runtime
-                        .execute_cmd(crate::cat::rig::RigCommand::SetPassband(pb));
-                }
+                RigServerCommand::SetRit(rit) => self.cat.rig_state.rit_hz = rit,
+                RigServerCommand::SetXit(xit) => self.cat.rig_state.xit_hz = xit,
+                RigServerCommand::SetPower(watts) => self.cat.rig_state.rf_power_watts = watts,
+                RigServerCommand::SetPassband(pb) => self.cat.rig_state.passband_hz = pb,
             }
         }
     }

@@ -1571,6 +1571,7 @@
   "rotor.cmd_failed": "Błąd komunikacji z rotatorem ({host}:{port}): {err}",
   "plugin.voice_announcement": "🎙️ Zapowiedź głosowa: {text}",
   "plugin.unknown_sound": "Nieznany dźwięk pluginu: {name}",
+  "plugin.voice_refused": "Wtyczka nie może nadać komunikatu głosowego: {err}",
   "wsjtx.auto_save_error": "Błąd auto-zapisu WSJT-X: {e}",
   "wsjtx.auto_saved": "WSJT-X: zapisano QSO z {call}",
   "wsjtx.window_title": "Dekody WSJT-X / JTDX",

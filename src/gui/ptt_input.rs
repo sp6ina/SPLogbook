@@ -43,6 +43,9 @@ pub enum PttActionSource {
     CommandPalette,
     /// Kontrolowane zwolnienie nadawania po utracie fokusu okna (wyłącznie intencja OFF).
     FocusLossRelease,
+    /// Nadawanie zlecone przez wtyczkę (`send_voice`, `send_cw`). Przechodzi przez te same
+    /// bramki co interakcja operatora i wymaga upoważnienia F-15 (decyzja OWNER D1).
+    PluginAutomation,
 }
 
 impl PttActionSource {
@@ -54,6 +57,7 @@ impl PttActionSource {
             Self::ScreenButton => "screen_button",
             Self::CommandPalette => "command_palette",
             Self::FocusLossRelease => "focus_loss_release",
+            Self::PluginAutomation => "plugin_automation",
         }
     }
 }

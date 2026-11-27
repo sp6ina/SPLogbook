@@ -375,6 +375,36 @@ pub fn validate_mode_str(mode: &str) -> Result<String, (StatusCode, String)> {
     Ok(upper)
 }
 
+/// Nazwa VFO dla poleceń REST: wyłącznie nazwy dokumentowane przez Hamlib (B-08).
+pub fn validate_vfo_str(vfo: &str) -> Result<&'static str, (StatusCode, String)> {
+    crate::cat::rig::validate_vfo_token(vfo).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+}
+
+/// Zwalnia PTT na wskazanym radiu. Gdy arbiter nie ma właściciela, nie ma czego zwalniać;
+/// w przeciwnym razie niepotwierdzone zwolnienie jest błędem 503, a nie `ptt: false` (B-08).
+async fn release_ptt_or_report(
+    rt: &CatRuntime,
+    rig_id: &RigId,
+) -> Result<(), (StatusCode, String)> {
+    // Stan arbitra z huba, nie z buforowanej migawki: migawka odświeża się co 100 ms
+    // i tuż po załączeniu PTT mogłaby jeszcze pokazywać `Idle`.
+    let arbiter_idle = matches!(
+        rt.hub().lock().await.snapshot().tx_state,
+        crate::cat::tx_arbiter::TxArbiterState::Idle
+    );
+    if arbiter_idle {
+        return Ok(());
+    }
+    rt.release_tx_confirmed(rig_id.clone(), Duration::from_millis(1500))
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("PTT release on '{rig_id}' was not confirmed: {e}"),
+            )
+        })
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetFrequencyRequest {
@@ -1405,8 +1435,17 @@ async fn get_rig_state(State(state): State<ApiState>) -> Json<RigStateResponse> 
 
 async fn post_rig_control(
     State(state): State<ApiState>,
-    Json(req): Json<RigControlRequest>,
+    Json(mut req): Json<RigControlRequest>,
 ) -> Result<Json<RigStateResponse>, (StatusCode, String)> {
+    // B-08: `mode` i `vfo` trafiają do protokołów radia (rigctld rozdziela polecenia
+    // znakiem nowej linii, TCI znakiem `;`). Walidacja poprzedza wykonanie czegokolwiek.
+    if let Some(ref mode) = req.mode {
+        req.mode = Some(validate_mode_str(mode)?);
+    }
+    if let Some(ref vfo) = req.vfo {
+        req.vfo = Some(validate_vfo_str(vfo)?.to_string());
+    }
+
     if let Some(ref rt) = state.cat_runtime {
         let snap = rt.snapshot();
         let target_rig = snap
@@ -1469,10 +1508,8 @@ async fn post_rig_control(
                         format!("PTT request rejected by TxArbiter: {e}"),
                     ));
                 }
-            } else {
-                let _ = rt
-                    .release_tx_confirmed(target_rig.clone(), Duration::from_millis(1500))
-                    .await;
+            } else if snap.rigs.contains_key(&target_rig) {
+                release_ptt_or_report(rt, &target_rig).await?;
             }
         }
     }
@@ -1863,9 +1900,7 @@ async fn put_rig_ptt(
                 ));
             }
         } else {
-            let _ = rt
-                .release_tx_confirmed(rig_id.clone(), Duration::from_millis(1500))
-                .await;
+            release_ptt_or_report(rt, &rig_id).await?;
         }
     } else if rig_id_str != "rig-1" {
         return Err((StatusCode::NOT_FOUND, format!("Rig '{rig_id}' not found")));
@@ -3508,6 +3543,141 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(state.rig_state.read().unwrap().frequency_hz, 14_074_000);
         assert_eq!(state.rig_state.read().unwrap().mode, "FT8");
+    }
+
+    fn rig_request(method: Method, uri: &str, body: &serde_json::Value) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("x-api-key", "secret-key-123")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    /// B-08: `mode` and `vfo` reach the backends' wire protocols, so separators such as a
+    /// newline (rigctld: `V VFOA` + `T 1`) or `;` (TCI: `trx:0,true;`) are refused with 400
+    /// before anything is executed.
+    #[tokio::test]
+    async fn rest_rig_control_rejects_injected_mode_and_vfo() {
+        let state = test_api_state().with_cat_runtime(CatRuntime::new());
+        let app = build_api_router(state.clone());
+
+        for body in [
+            serde_json::json!({ "vfo": "VFOA\nT 1" }),
+            serde_json::json!({ "mode": "USB;trx:0,true" }),
+            serde_json::json!({ "mode": "USB\nC999|xmit 1" }),
+            serde_json::json!({ "frequency_hz": 7_000_000, "vfo": "VFOB;x" }),
+        ] {
+            let resp = call_router(&app, rig_request(Method::POST, "/api/v1/rig", &body)).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{body}");
+        }
+        let rig = state.rig_state.read().unwrap().clone();
+        assert_ne!(
+            rig.frequency_hz, 7_000_000,
+            "a rejected request changes nothing"
+        );
+        assert!(!rig.vfo.contains(';') && !rig.mode.contains(';'));
+    }
+
+    /// B-08: a release that the rig does not confirm is an error, never `ptt: false`.
+    #[tokio::test]
+    async fn rest_rig_ptt_release_failure_is_reported_not_hidden() {
+        use crate::cat::backend::{BoxFuture, CatBackendKind, RigBackend};
+        use crate::cat::hub::RigHub;
+        use crate::cat::rig::{RigCapabilities, RigError};
+        use crate::cat::service::RigService;
+
+        struct StuckPttBackend {
+            ptt: bool,
+        }
+
+        impl RigBackend for StuckPttBackend {
+            fn kind(&self) -> CatBackendKind {
+                CatBackendKind::Kenwood
+            }
+            fn capabilities(&self) -> RigCapabilities {
+                RigCapabilities::all()
+            }
+            fn connect(&mut self) -> BoxFuture<'_, Result<(), RigError>> {
+                Box::pin(std::future::ready(Ok(())))
+            }
+            fn poll(&mut self) -> BoxFuture<'_, Result<RigState, RigError>> {
+                let st = RigState {
+                    frequency_hz: 14_074_000,
+                    ptt: self.ptt,
+                    connected: true,
+                    ..Default::default()
+                };
+                Box::pin(std::future::ready(Ok(st)))
+            }
+            fn execute<'a>(
+                &'a mut self,
+                command: &'a RigCommand,
+            ) -> BoxFuture<'a, Result<(), RigError>> {
+                let result = match command {
+                    RigCommand::SetPtt(true) => {
+                        self.ptt = true;
+                        Ok(())
+                    }
+                    RigCommand::SetPtt(false) => Err(RigError::Protocol {
+                        detail: "release not acknowledged".to_string(),
+                    }),
+                    _ => Ok(()),
+                };
+                Box::pin(std::future::ready(result))
+            }
+            fn disconnect(&mut self) -> BoxFuture<'_, ()> {
+                Box::pin(std::future::ready(()))
+            }
+        }
+
+        let mut hub = RigHub::new();
+        let rig_id = RigId::new("rig-1").unwrap();
+        let (service, mut handle) = RigService::spawn(
+            rig_id.clone(),
+            Box::new(StuckPttBackend { ptt: false }),
+            Duration::from_millis(20),
+        );
+        let worker = tokio::spawn(service.run());
+        handle.attach_join_handle(worker);
+        hub.register_rig(rig_id, handle).unwrap();
+        let runtime = CatRuntime::with_hub(hub);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let app = build_api_router(test_api_state().with_cat_runtime(runtime));
+        let on = call_router(
+            &app,
+            rig_request(
+                Method::PUT,
+                "/api/v1/rigs/rig-1/ptt",
+                &serde_json::json!({ "ptt": true }),
+            ),
+        )
+        .await;
+        assert_eq!(on.status(), StatusCode::NO_CONTENT);
+
+        let off = call_router(
+            &app,
+            rig_request(
+                Method::PUT,
+                "/api/v1/rigs/rig-1/ptt",
+                &serde_json::json!({ "ptt": false }),
+            ),
+        )
+        .await;
+        assert_eq!(off.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let post_off = call_router(
+            &app,
+            rig_request(
+                Method::POST,
+                "/api/v1/rig",
+                &serde_json::json!({ "ptt": false }),
+            ),
+        )
+        .await;
+        assert_eq!(post_off.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]

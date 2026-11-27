@@ -1571,6 +1571,7 @@
   "rotor.cmd_failed": "Ошибка связи с поворотным устройством ({host}:{port}): {err}",
   "plugin.voice_announcement": "🎙️ Голосовое оповещение: {text}",
   "plugin.unknown_sound": "Неизвестный звук плагина: {name}",
+  "plugin.voice_refused": "Голосовое сообщение плагина отклонено: {err}",
   "wsjtx.auto_save_error": "Ошибка автосохранения WSJT-X: {e}",
   "wsjtx.auto_saved": "WSJT-X: QSO с {call} сохранено",
   "wsjtx.window_title": "Декоды WSJT-X / JTDX",

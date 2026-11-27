@@ -171,6 +171,7 @@ fn f17_all_sources_are_production_sources() {
         PttActionSource::ScreenButton,
         PttActionSource::CommandPalette,
         PttActionSource::FocusLossRelease,
+        PttActionSource::PluginAutomation,
     ] {
         assert!(!source.as_str().is_empty());
         // Żadne źródło nie jest testowym providerem wejścia.
@@ -180,6 +181,69 @@ fn f17_all_sources_are_production_sources() {
                 "{source:?} must not expose a test-only input provider"
             );
         }
+    }
+}
+
+/// D1: nadawanie z wtyczki przechodzi przez te same bramki F-17 i wymóg F-15 co
+/// interakcja operatora. Upoważnienie F-15 jest jedyną drogą do PTT ON.
+#[test]
+fn f17_plugin_automation_needs_every_gate_and_f15_authorization() {
+    let plugin = |gates: ShortcutGates| {
+        PttInputSnapshot::pointer(
+            PttActionSource::PluginAutomation,
+            PttIntent::RequestOn,
+            gates,
+        )
+    };
+
+    let mut port = RecordingPort::default();
+    let outcome = dispatch(
+        &plugin(open_gates()),
+        PttTransmitState::Idle,
+        AUTHORIZED,
+        &mut port,
+    );
+    assert_eq!(outcome, PttDispatchOutcome::RequestedOn);
+    assert_eq!(port.on_calls, 1);
+
+    for denied in ALL_AUTHORIZATION_OUTCOMES {
+        if denied == AUTHORIZED {
+            continue;
+        }
+        let mut port = RecordingPort::default();
+        let outcome = dispatch(
+            &plugin(open_gates()),
+            PttTransmitState::Idle,
+            denied,
+            &mut port,
+        );
+        assert_eq!(outcome, PttDispatchOutcome::AuthorizationDenied(denied));
+        assert_eq!(port.on_calls, 0, "{denied:?}");
+    }
+
+    for (name, gates) in gate_profiles() {
+        if name == "open" {
+            continue;
+        }
+        let mut port = RecordingPort::default();
+        let outcome = dispatch(
+            &plugin(gates),
+            PttTransmitState::Idle,
+            AUTHORIZED,
+            &mut port,
+        );
+        assert!(!outcome.is_request(), "{name}: {outcome:?}");
+        assert_eq!(port.on_calls, 0, "{name}");
+    }
+
+    for state in ALL_TX_STATES {
+        if state == PttTransmitState::Idle {
+            continue;
+        }
+        let mut port = RecordingPort::default();
+        let outcome = dispatch(&plugin(open_gates()), state, AUTHORIZED, &mut port);
+        assert!(!outcome.is_request(), "{state:?}: {outcome:?}");
+        assert_eq!(port.on_calls, 0, "{state:?}");
     }
 }
 

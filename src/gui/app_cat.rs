@@ -144,10 +144,12 @@ impl SpLogApp {
                 modifiers_ok: true,
                 gates,
             },
-            // Wskaźnik/paleta/zwolnienie po utracie fokusu: brak zdarzenia klawiatury.
+            // Wskaźnik/paleta/zwolnienie po utracie fokusu/wtyczka: brak zdarzenia klawiatury,
+            // bramki fokusu, IME, modala i edycji tekstu obowiązują bez zmian.
             PttActionSource::ScreenButton
             | PttActionSource::CommandPalette
-            | PttActionSource::FocusLossRelease => PttInputSnapshot::pointer(source, intent, gates),
+            | PttActionSource::FocusLossRelease
+            | PttActionSource::PluginAutomation => PttInputSnapshot::pointer(source, intent, gates),
         }
     }
 
@@ -356,11 +358,17 @@ impl SpLogApp {
     }
 
     pub fn set_vfo_frequency(&mut self, freq_hz: u64) {
+        self.mirror_vfo_frequency(freq_hz);
+        self.cat.runtime.set_frequency(freq_hz);
+    }
+
+    /// Pokazuje w interfejsie częstotliwość ustawioną już na radiu (np. przez proxy Hamlib),
+    /// bez wysyłania jej ponownie.
+    pub fn mirror_vfo_frequency(&mut self, freq_hz: u64) {
         self.cat.rig_state.frequency_hz = freq_hz;
         if let Some(band_def) = crate::core::bandplan::get_band_by_freq(freq_hz) {
             self.entry.band = band_def.name.to_string();
         }
-        self.cat.runtime.set_frequency(freq_hz);
         self.gui.chrome.status_message = Some(
             Msg::new(key::CAT_VFO_TUNED)
                 .arg("freq", format!("{:.3}", (freq_hz as f64) / 1000.0))
@@ -375,11 +383,17 @@ impl SpLogApp {
     }
 
     pub fn set_vfo_mode(&mut self, mode: &str) {
-        self.cat.rig_state.mode = mode.to_string();
-        self.entry.mode = mode.to_string();
+        self.mirror_vfo_mode(mode);
         self.cat
             .runtime
             .set_mode(mode.to_string(), self.cat.rig_state.passband_hz);
+    }
+
+    /// Pokazuje w interfejsie emisję ustawioną już na radiu (np. przez proxy Hamlib),
+    /// bez wysyłania jej ponownie.
+    pub fn mirror_vfo_mode(&mut self, mode: &str) {
+        self.cat.rig_state.mode = mode.to_string();
+        self.entry.mode = mode.to_string();
         self.gui.chrome.status_message = Some(
             Msg::new(key::CAT_MODE_CHANGED)
                 .arg("mode", mode)

@@ -164,48 +164,82 @@ impl SpLogApp {
         }
     }
 
+    /// Bramka nadawania z wtyczki (D1): te same bramki F-17 co interakcja operatora
+    /// (fokus okna, IME, modal, edycja tekstu), stan `TxArbiter` i upoważnienie F-15.
+    /// Odmowa jest pokazywana operatorowi; nic nie jest wysyłane do radia.
+    fn plugin_transmit_allowed(&mut self) -> bool {
+        use crate::gui::ptt_input::{PttActionSource, PttDispatchOutcome, PttIntent};
+        let snapshot =
+            self.ptt_input_snapshot(PttActionSource::PluginAutomation, PttIntent::RequestOn);
+        let mut probe = PluginGateProbe::default();
+        let outcome = self.dispatch_ptt_with_port(snapshot, &mut probe);
+        probe.allowed && outcome == PttDispatchOutcome::RequestedOn
+    }
+
+    /// Komunikat głosowy z wtyczki (B-10): wyłącznie plik z katalogu nagrań, bramka
+    /// operatora, odczyt pliku przed PTT, odtwarzanie poza wątkami tokio z limitem czasu.
+    fn transmit_plugin_voice(&mut self, name: &str) {
+        let lang = self.gui.appearance.language;
+        let path = match crate::media::voice_keyer::plugin_recording_path(name) {
+            Ok(path) => path,
+            Err(e) => {
+                self.gui.chrome.push_status_toast(
+                    crate::gui::state::ToastSeverity::Warning,
+                    Msg::new(key::PLUGIN_VOICE_REFUSED)
+                        .arg("err", e.to_string())
+                        .text(lang),
+                );
+                return;
+            }
+        };
+        if !self.plugin_transmit_allowed() {
+            return;
+        }
+        let snap = self.cat.runtime.snapshot();
+        let Some(rig_id) = snap
+            .active_tx
+            .as_ref()
+            .map(|t| t.rig_id.clone())
+            .or_else(|| snap.active_rx.as_ref().map(|r| r.rig_id.clone()))
+        else {
+            self.gui.chrome.push_status_toast(
+                crate::gui::state::ToastSeverity::Warning,
+                Msg::new(key::PLUGIN_VOICE_REFUSED)
+                    .arg(
+                        "err",
+                        crate::cat::rig::RigError::NotConnected.msg().text(lang),
+                    )
+                    .text(lang),
+            );
+            return;
+        };
+        let rt = self.cat.runtime.clone();
+        let notices = self.runtime.notice_sender();
+        tokio::spawn(async move {
+            if let Err(err) = play_plugin_voice(rt, rig_id, path).await {
+                notices.send(
+                    crate::gui::state::ToastSeverity::Warning,
+                    Msg::new(key::PLUGIN_VOICE_REFUSED).arg("err", err),
+                );
+            }
+        });
+    }
+
     /// Wykonuje polecenia zakolejkowane przez pluginy Rhai.
     pub fn process_plugin_commands(&mut self) {
         let commands = self.services.plugin_engine.drain_commands();
         for cmd in commands {
             match cmd {
                 crate::plugins::bridge::PluginCommand::SendCw { text } => {
-                    self.transmit_cw_macro(&text);
+                    // D1: CW z wtyczki przechodzi przez bramkę operatora F-17/F-15 i stan
+                    // arbitra TX, zanim trafi do klucza.
+                    if self.plugin_transmit_allowed() {
+                        self.transmit_cw_macro(&text);
+                    }
                 }
                 crate::plugins::bridge::PluginCommand::SendVoice { text } => {
                     if text.trim().to_lowercase().ends_with(".wav") {
-                        let path = text.trim().to_string();
-                        let snap = self.cat.runtime.snapshot();
-                        let tx_rig = snap
-                            .active_tx
-                            .as_ref()
-                            .map(|t| t.rig_id.clone())
-                            .or_else(|| snap.active_rx.as_ref().map(|r| r.rig_id.clone()));
-                        let rt = self.cat.runtime.clone();
-                        tokio::spawn(async move {
-                            let mut tx_acquired = false;
-                            if let Some(ref rig_id) = tx_rig
-                                && rt
-                                    .request_tx_confirmed(
-                                        rig_id.clone(),
-                                        std::time::Duration::from_millis(1500),
-                                    )
-                                    .await
-                                    .is_ok()
-                            {
-                                tx_acquired = true;
-                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                            }
-                            let _ = crate::media::voice_keyer::play_wav_file(&path);
-                            if tx_acquired && let Some(ref rig_id) = tx_rig {
-                                let _ = rt
-                                    .release_tx_confirmed(
-                                        rig_id.clone(),
-                                        std::time::Duration::from_millis(1500),
-                                    )
-                                    .await;
-                            }
-                        });
+                        self.transmit_plugin_voice(&text);
                     } else {
                         self.gui.chrome.push_status_toast(
                             crate::gui::state::ToastSeverity::Info,
@@ -304,4 +338,94 @@ impl SpLogApp {
             }
         }
     }
+}
+
+/// Kanał próbny bramki wtyczek: rejestruje, że dispatcher F-17 zezwoliłby na PTT ON,
+/// i niczego nie wysyła. Właściwe żądanie TX wykonuje dopiero ścieżka wtyczki.
+#[derive(Debug, Default)]
+struct PluginGateProbe {
+    allowed: bool,
+}
+
+impl crate::gui::ptt_input::PttTransmitPort for PluginGateProbe {
+    fn request_on(&mut self) -> Result<(), crate::gui::ptt_input::PttPortError> {
+        self.allowed = true;
+        Ok(())
+    }
+
+    fn request_off(&mut self) -> Result<(), crate::gui::ptt_input::PttPortError> {
+        Ok(())
+    }
+}
+
+/// Powód, dla którego komunikat głosowy wtyczki nie został nadany do końca.
+#[derive(Debug)]
+enum PluginVoiceError {
+    /// Nagranie nie dało się otworzyć, zdekodować albo odtworzyć.
+    Recording(crate::media::voice_keyer::VoiceKeyerError),
+    /// `TxArbiter` nie potwierdził załączenia albo zwolnienia PTT.
+    Transmit(crate::cat::runtime::CatRuntimeError),
+    /// Zadanie odtwarzania zakończyło się nieoczekiwanie.
+    Interrupted,
+    /// Odtwarzanie przekroczyło limit i zostało przerwane.
+    TimedOut(std::time::Duration),
+}
+
+impl std::fmt::Display for PluginVoiceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Recording(e) => write!(f, "{e}"),
+            Self::Transmit(e) => write!(f, "{e}"),
+            Self::Interrupted => write!(f, "playback task ended unexpectedly"),
+            Self::TimedOut(limit) => write!(f, "playback exceeded {limit:?}"),
+        }
+    }
+}
+
+/// Odtwarza nagranie wtyczki z kluczowaniem przez `TxArbiter` (B-10).
+///
+/// Kolejność: odczyt i dekodowanie pliku, dopiero potem PTT; odtwarzanie w puli wątków
+/// blokujących (nie blokuje wątków tokio, w tym awaryjnego zwolnienia PTT) z limitem
+/// [`crate::media::voice_keyer::MAX_PLUGIN_VOICE_DURATION`]; PTT jest zwalniane zawsze.
+async fn play_plugin_voice(
+    rt: crate::cat::runtime::CatRuntime,
+    rig_id: crate::cat::routing::RigId,
+    path: std::path::PathBuf,
+) -> Result<(), PluginVoiceError> {
+    use crate::media::voice_keyer::{
+        MAX_PLUGIN_VOICE_DURATION, play_wav_file, probe_wav_file, request_stop,
+    };
+    const PTT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+
+    let probe_path = path.clone();
+    let duration = tokio::task::spawn_blocking(move || probe_wav_file(&probe_path))
+        .await
+        .map_err(|_| PluginVoiceError::Interrupted)?
+        .map_err(PluginVoiceError::Recording)?;
+
+    rt.request_tx_confirmed(rig_id.clone(), PTT_TIMEOUT)
+        .await
+        .map_err(PluginVoiceError::Transmit)?;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let limit = duration.map_or(MAX_PLUGIN_VOICE_DURATION, |d| {
+        (d + std::time::Duration::from_secs(5)).min(MAX_PLUGIN_VOICE_DURATION)
+    });
+    let play_path = path.to_string_lossy().into_owned();
+    let mut playback = tokio::task::spawn_blocking(move || play_wav_file(&play_path));
+    let played = if let Ok(joined) = tokio::time::timeout(limit, &mut playback).await {
+        joined
+            .map_err(|_| PluginVoiceError::Interrupted)
+            .and_then(|r| r.map_err(PluginVoiceError::Recording))
+    } else {
+        request_stop();
+        let _ = playback.await;
+        Err(PluginVoiceError::TimedOut(limit))
+    };
+
+    let released = rt
+        .release_tx_confirmed(rig_id, PTT_TIMEOUT)
+        .await
+        .map_err(PluginVoiceError::Transmit);
+    played.and(released)
 }

@@ -285,7 +285,10 @@ fn dispatch_command(trimmed: &str, state: &RigState) -> Dispatch {
             if args.is_empty() {
                 return Dispatch::rprt(rprt::EINVAL);
             }
-            let new_mode = args[0].to_string();
+            // B-08: tryb trafia do protokołu radia (TCI rozdziela polecenia znakiem `;`).
+            let Ok(new_mode) = crate::cat::rig::validate_mode_token(args[0]) else {
+                return Dispatch::rprt(rprt::EINVAL);
+            };
             let mut dispatch_result = Dispatch::ok(format!("RPRT {}\n", rprt::OK));
 
             if let Some(pb) = args.get(1).and_then(|s| s.parse::<u32>().ok())
@@ -311,25 +314,22 @@ fn dispatch_command(trimmed: &str, state: &RigState) -> Dispatch {
             if args.is_empty() {
                 return Dispatch::rprt(rprt::EINVAL);
             }
-            let vfo = args[0].to_string();
+            // B-08: wyłącznie nazwy VFO dokumentowane przez Hamlib.
+            let Ok(vfo) = crate::cat::rig::validate_vfo_token(args[0]) else {
+                return Dispatch::rprt(rprt::EINVAL);
+            };
             let mut dispatch_result = Dispatch::ok(format!("RPRT {}\n", rprt::OK));
 
-            dispatch_result.commands.push(RigServerCommand::SetVfo(vfo));
+            dispatch_result
+                .commands
+                .push(RigServerCommand::SetVfo(vfo.to_string()));
             dispatch_result
         }
-        "S" | "s" => {
+        "S" | "s" | "\\set_split" => {
             if args.is_empty() {
                 return Dispatch::rprt(rprt::EINVAL);
             }
-            let enabled = args[0] == "1";
-            let tx_vfo = args
-                .get(1)
-                .map_or_else(|| "VFOA".to_string(), std::string::ToString::to_string);
-            let mut dispatch_result = Dispatch::ok(format!("RPRT {}\n", rprt::OK));
-            dispatch_result
-                .commands
-                .push(RigServerCommand::SetSplit { enabled, tx_vfo });
-            dispatch_result
+            split_dispatch(args[0] == "1", args.get(1).copied().unwrap_or("VFOA"))
         }
 
         // ââ RIT / XIT âââââââââââââââââââââââââââââââââââââââââââââââââââââââ
@@ -337,32 +337,12 @@ fn dispatch_command(trimmed: &str, state: &RigState) -> Dispatch {
         "Z" | "z" | "\\set_xit" => set_rit_xit(&args, RigServerCommand::SetXit),
 
         // ââ Rozszerzone polecenia z odwrotnym ukoÅnikiem ââââââââââââââââââââ
-        "\\set_split" => {
-            if args.is_empty() {
-                return Dispatch::rprt(rprt::EINVAL);
-            }
-            let enabled = args[0] == "1";
-            let tx_vfo = args
-                .get(1)
-                .map_or_else(|| "VFOA".to_string(), std::string::ToString::to_string);
-            let mut dispatch_result = Dispatch::ok(format!("RPRT {}\n", rprt::OK));
-            dispatch_result
-                .commands
-                .push(RigServerCommand::SetSplit { enabled, tx_vfo });
-            dispatch_result
-        }
         "\\set_split_vfo" => {
             if args.is_empty() {
                 return Dispatch::rprt(rprt::EINVAL);
             }
             // Aktualizujemy nazwÄ VFO nadawczego (bez zmiany stanu split).
-            let vfo = args[0].to_string();
-            let mut dispatch_result = Dispatch::ok(format!("RPRT {}\n", rprt::OK));
-            dispatch_result.commands.push(RigServerCommand::SetSplit {
-                enabled: state.split_enabled,
-                tx_vfo: vfo,
-            });
-            dispatch_result
+            split_dispatch(state.split_enabled, args[0])
         }
         "\\set_split_freq" => {
             if args.is_empty() {
@@ -426,6 +406,20 @@ where
         }
         Err(_) => Dispatch::rprt(rprt::EINVAL),
     }
+}
+
+/// Polecenie split z VFO nadawczym. VFO trafia do protokołu radia, więc dopuszczalne są
+/// wyłącznie nazwy Hamlib (B-08); inna wartość daje `RPRT -1` bez polecenia.
+fn split_dispatch(enabled: bool, tx_vfo: &str) -> Dispatch {
+    let Ok(tx_vfo) = crate::cat::rig::validate_vfo_token(tx_vfo) else {
+        return Dispatch::rprt(rprt::EINVAL);
+    };
+    let mut dispatch_result = Dispatch::ok(format!("RPRT {}\n", rprt::OK));
+    dispatch_result.commands.push(RigServerCommand::SetSplit {
+        enabled,
+        tx_vfo: tx_vfo.to_string(),
+    });
+    dispatch_result
 }
 
 /// WartoÅÄ poziomu mocy w formacie Hamlib (znormalizowana 0.0â1.0).
@@ -658,13 +652,189 @@ impl HamlibProxyServer {
     }
 }
 
+/// Strażnik nadawania jednej sesji proxy (B-07).
+///
+/// Pamięta, że ten klient załączył TX, i zwalnia je przy każdym końcu sesji: EOF, zerwane
+/// połączenie, błąd zapisu, zatrzymanie serwera, a także anulowanie zadania sesji (wtedy
+/// zwolnienie jest zlecane w `Drop`). Zwalnia wyłącznie TX załączone przez tę sesję.
+struct ProxyTxGuard {
+    runtime: Option<crate::cat::runtime::CatRuntime>,
+    rig_id: Option<crate::cat::routing::RigId>,
+    engaged: bool,
+}
+
+impl ProxyTxGuard {
+    fn new(
+        runtime: Option<crate::cat::runtime::CatRuntime>,
+        rig_id: Option<crate::cat::routing::RigId>,
+    ) -> Self {
+        Self {
+            runtime,
+            rig_id,
+            engaged: false,
+        }
+    }
+
+    /// Zwalnia TX tej sesji (jeśli je załączyła) i czeka na potwierdzenie arbitra.
+    async fn release(&mut self) {
+        if !self.engaged {
+            return;
+        }
+        if let (Some(rt), Some(rig_id)) = (&self.runtime, &self.rig_id) {
+            match rt
+                .release_tx_confirmed(rig_id.clone(), PROXY_CAT_TIMEOUT)
+                .await
+            {
+                Ok(()) => self.engaged = false,
+                Err(e) => log::warn!(
+                    "[HamlibProxy] Zwolnienie TX po zakończeniu sesji na '{rig_id}' nie powiodło się: {e}"
+                ),
+            }
+        } else {
+            self.engaged = false;
+        }
+    }
+}
+
+impl Drop for ProxyTxGuard {
+    fn drop(&mut self) {
+        if !self.engaged {
+            return;
+        }
+        if let (Some(rt), Some(rig_id), Ok(handle)) = (
+            self.runtime.take(),
+            self.rig_id.take(),
+            tokio::runtime::Handle::try_current(),
+        ) {
+            handle.spawn(async move {
+                if let Err(e) = rt
+                    .release_tx_confirmed(rig_id.clone(), PROXY_CAT_TIMEOUT)
+                    .await
+                {
+                    log::warn!("[HamlibProxy] Zwolnienie TX anulowanej sesji na '{rig_id}': {e}");
+                }
+            });
+        }
+    }
+}
+
+/// Limit czasu wykonania polecenia proxy (także potwierdzenia PTT przez arbitra).
+const PROXY_CAT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Polecenie radia odpowiadające mutacji proxy (`None` dla PTT, które idzie przez arbitra).
+fn rig_command_for(cmd: &RigServerCommand) -> Option<crate::cat::rig::RigCommand> {
+    use crate::cat::rig::RigCommand;
+    Some(match cmd {
+        RigServerCommand::SetFrequency(freq) => RigCommand::SetFrequency(*freq),
+        RigServerCommand::SetSplitFrequency(freq) => RigCommand::SetSplitFrequency(*freq),
+        RigServerCommand::SetMode(mode) => RigCommand::SetMode {
+            mode: mode.clone(),
+            passband_hz: 0,
+        },
+        RigServerCommand::SetPassband(pb) => RigCommand::SetPassband(*pb),
+        RigServerCommand::SetVfo(vfo) => RigCommand::SetVfo(vfo.clone()),
+        RigServerCommand::SetSplit { enabled, tx_vfo } => RigCommand::SetSplit {
+            enabled: *enabled,
+            tx_vfo: tx_vfo.clone(),
+        },
+        RigServerCommand::SetRit(hz) => RigCommand::SetRit(*hz),
+        RigServerCommand::SetXit(hz) => RigCommand::SetXit(*hz),
+        RigServerCommand::SetPower(watts) => RigCommand::SetPower(*watts),
+        RigServerCommand::SetPtt(_) => return None,
+    })
+}
+
+/// Wykonuje jedno polecenie proxy na radiu sesji; PTT przechodzi przez `TxArbiter`.
+async fn execute_proxy_command(
+    cmd: &RigServerCommand,
+    runtime: Option<&crate::cat::runtime::CatRuntime>,
+    rig_id: Option<&crate::cat::routing::RigId>,
+    guard: &mut ProxyTxGuard,
+) -> Result<(), HamlibErrorCode> {
+    // Proxy bez runtime CAT obsługuje wyłącznie stan lokalny.
+    let Some(rt) = runtime else {
+        return Ok(());
+    };
+    let Some(r_id) = rig_id else {
+        return if matches!(cmd, RigServerCommand::SetPtt(true)) {
+            Err(HamlibErrorCode::FunctionNotAvailable)
+        } else {
+            Ok(())
+        };
+    };
+    match cmd {
+        RigServerCommand::SetPtt(true) => {
+            let snap = rt.snapshot();
+            if let Some(svc) = snap.rigs.get(r_id)
+                && !svc.capabilities.ptt
+            {
+                return Err(HamlibErrorCode::FunctionNotAvailable);
+            }
+            rt.request_tx_confirmed(r_id.clone(), PROXY_CAT_TIMEOUT)
+                .await
+                .map_err(|e| {
+                    log::warn!("[HamlibProxy] Odrzucono załączenie PTT przez TxArbiter: {e}");
+                    map_cat_error_to_hamlib(&e)
+                })?;
+            guard.engaged = true;
+            Ok(())
+        }
+        RigServerCommand::SetPtt(false) => {
+            rt.release_tx_confirmed(r_id.clone(), PROXY_CAT_TIMEOUT)
+                .await
+                .map_err(|e| {
+                    log::warn!("[HamlibProxy] Błąd wyłączenia PTT: {e}");
+                    map_cat_error_to_hamlib(&e)
+                })?;
+            guard.engaged = false;
+            Ok(())
+        }
+        other => {
+            let Some(rig_cmd) = rig_command_for(other) else {
+                return Ok(());
+            };
+            rt.execute_cmd_for_rig(r_id.clone(), rig_cmd, PROXY_CAT_TIMEOUT)
+                .await
+                .map_err(|e| {
+                    log::warn!("[HamlibProxy] Błąd polecenia {other:?} na '{r_id}': {e}");
+                    map_cat_error_to_hamlib(&e)
+                })
+        }
+    }
+}
+
 async fn handle_client(
+    stream: tokio::net::TcpStream,
+    state: Arc<RwLock<RigState>>,
+    cmd_tx: broadcast::Sender<RigServerCommand>,
+    stop_rx: watch::Receiver<bool>,
+    rig_id: Option<crate::cat::routing::RigId>,
+    cat_runtime: Option<crate::cat::runtime::CatRuntime>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut guard = ProxyTxGuard::new(cat_runtime.clone(), rig_id.clone());
+    let result = serve_client(
+        stream,
+        state,
+        cmd_tx,
+        stop_rx,
+        rig_id,
+        cat_runtime,
+        &mut guard,
+    )
+    .await;
+    // Każde zakończenie sesji (także błąd zapisu) zwalnia TX załączone przez tego klienta.
+    guard.release().await;
+    result
+}
+
+async fn serve_client(
     mut stream: tokio::net::TcpStream,
     state: Arc<RwLock<RigState>>,
     cmd_tx: broadcast::Sender<RigServerCommand>,
     mut stop_rx: watch::Receiver<bool>,
     rig_id: Option<crate::cat::routing::RigId>,
     cat_runtime: Option<crate::cat::runtime::CatRuntime>,
+    guard: &mut ProxyTxGuard,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (reader, mut writer) = stream.split();
     let mut buf_reader = BufReader::new(reader);
@@ -701,72 +871,17 @@ async fn handle_client(
                         let snapshot = state.read().map(|s| s.clone()).unwrap_or_default();
                         let dispatch = dispatch_command(trimmed, &snapshot);
 
-                        // Dwufazowa autoryzacja PTT oraz wykonanie komend przez CatRuntime i TxArbiter
+                        // Dwufazowa autoryzacja PTT oraz wykonanie wszystkich poleceń przez
+                        // CatRuntime i TxArbiter. Proxy jest jedynym wykonawcą: GUI dostaje
+                        // polecenia wyłącznie do odświeżenia interfejsu (B-07).
                         let mut execution_error: Option<HamlibErrorCode> = None;
                         for cmd in &dispatch.commands {
-                            match cmd {
-                                RigServerCommand::SetPtt(true) => {
-                                    if let (Some(rt), Some(r_id)) = (&cat_runtime, &rig_id) {
-                                        let snap = rt.snapshot();
-                                        if let Some(svc) = snap.rigs.get(r_id)
-                                            && !svc.capabilities.ptt {
-                                                execution_error = Some(HamlibErrorCode::FunctionNotAvailable);
-                                                break;
-                                            }
-                                        match rt.request_tx_confirmed(r_id.clone(), std::time::Duration::from_millis(1500)).await {
-                                            Ok(()) => {}
-                                            Err(e) => {
-                                                log::warn!("[HamlibProxy] Odrzucono załączenie PTT przez TxArbiter: {e}");
-                                                execution_error = Some(map_cat_error_to_hamlib(&e));
-                                                break;
-                                            }
-                                        }
-                                    } else if cat_runtime.is_some() && rig_id.is_none() {
-                                        execution_error = Some(HamlibErrorCode::FunctionNotAvailable);
-                                        break;
-                                    }
-                                }
-                                RigServerCommand::SetPtt(false) => {
-                                    if let (Some(rt), Some(r_id)) = (&cat_runtime, &rig_id)
-                                        && let Err(e) = rt.release_tx_confirmed(r_id.clone(), std::time::Duration::from_millis(1500)).await {
-                                            log::warn!("[HamlibProxy] Błąd wyłączenia PTT: {e}");
-                                            execution_error = Some(map_cat_error_to_hamlib(&e));
-                                            break;
-                                        }
-                                }
-                                RigServerCommand::SetFrequency(freq) => {
-                                    if let (Some(rt), Some(r_id)) = (&cat_runtime, &rig_id)
-                                        && let Err(e) = rt.execute_cmd_for_rig(r_id.clone(), crate::cat::rig::RigCommand::SetFrequency(*freq), std::time::Duration::from_millis(1500)).await {
-                                            log::warn!("[HamlibProxy] Błąd SetFrequency na '{r_id}': {e}");
-                                            execution_error = Some(map_cat_error_to_hamlib(&e));
-                                            break;
-                                        }
-                                }
-                                RigServerCommand::SetMode(mode) => {
-                                    if let (Some(rt), Some(r_id)) = (&cat_runtime, &rig_id)
-                                        && let Err(e) = rt.execute_cmd_for_rig(r_id.clone(), crate::cat::rig::RigCommand::SetMode { mode: mode.clone(), passband_hz: 0 }, std::time::Duration::from_millis(1500)).await {
-                                            log::warn!("[HamlibProxy] Błąd SetMode na '{r_id}': {e}");
-                                            execution_error = Some(map_cat_error_to_hamlib(&e));
-                                            break;
-                                        }
-                                }
-                                RigServerCommand::SetSplitFrequency(freq) => {
-                                    if let (Some(rt), Some(r_id)) = (&cat_runtime, &rig_id)
-                                        && let Err(e) = rt.execute_cmd_for_rig(r_id.clone(), crate::cat::rig::RigCommand::SetSplitFrequency(*freq), std::time::Duration::from_millis(1500)).await {
-                                            log::warn!("[HamlibProxy] Błąd SetSplitFrequency na '{r_id}': {e}");
-                                            execution_error = Some(map_cat_error_to_hamlib(&e));
-                                            break;
-                                        }
-                                }
-                                RigServerCommand::SetVfo(vfo) => {
-                                    if let (Some(rt), Some(r_id)) = (&cat_runtime, &rig_id)
-                                        && let Err(e) = rt.execute_cmd_for_rig(r_id.clone(), crate::cat::rig::RigCommand::SetVfo(vfo.clone()), std::time::Duration::from_millis(1500)).await {
-                                            log::warn!("[HamlibProxy] Błąd SetVfo na '{r_id}': {e}");
-                                            execution_error = Some(map_cat_error_to_hamlib(&e));
-                                            break;
-                                        }
-                                }
-                                _ => {}
+                            if let Err(code) =
+                                execute_proxy_command(cmd, cat_runtime.as_ref(), rig_id.as_ref(), guard)
+                                    .await
+                            {
+                                execution_error = Some(code);
+                                break;
                             }
                         }
 
@@ -1689,5 +1804,120 @@ mod tests {
 
         let _ = stop_tx2.send(true);
         let _ = task2.await;
+    }
+
+    async fn proxy_session(
+        runtime: crate::cat::runtime::CatRuntime,
+        rig_id: crate::cat::routing::RigId,
+    ) -> (
+        tokio::net::TcpStream,
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let state = Arc::new(RwLock::new(test_state()));
+        let (server, _rx) = HamlibProxyServer::new(0, state);
+        let server = server.with_runtime(runtime, rig_id);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_state = server.shared_state.clone();
+        let srv_cmd_tx = server.cmd_sender.clone();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let srv_rig_id = server.rig_id.clone();
+        let srv_rt = server.cat_runtime.clone();
+        let task = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let _ =
+                    handle_client(stream, srv_state, srv_cmd_tx, stop_rx, srv_rig_id, srv_rt).await;
+            }
+        });
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        (client, stop_tx, task)
+    }
+
+    async fn exchange(client: &mut tokio::net::TcpStream, line: &str) -> String {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        client.write_all(line.as_bytes()).await.unwrap();
+        client.flush().await.unwrap();
+        let mut reader = BufReader::new(client);
+        let mut response = String::new();
+        reader.read_line(&mut response).await.unwrap();
+        response
+    }
+
+    /// B-07: a client that keyed the transmitter and then disconnects (crash, closed
+    /// socket) must not leave the rig in TX: the session releases its own TX on exit.
+    #[tokio::test]
+    async fn hamlib_proxy_releases_its_tx_when_the_client_disconnects() {
+        let (runtime, rig_id, log) = crate::cat::test_support::counting_runtime(false).await;
+        let (mut client, _stop_tx, task) = proxy_session(runtime.clone(), rig_id).await;
+
+        assert_eq!(exchange(&mut client, "T 1\n").await, "RPRT 0\n");
+        drop(client);
+
+        assert!(
+            crate::cat::test_support::wait_for_entry(&log, "SetPtt(false)").await,
+            "disconnect must release TX: {:?}",
+            log.lock().unwrap()
+        );
+        let _ = task.await;
+        let ptt_on = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| *l == "SetPtt(true)")
+            .count();
+        assert_eq!(ptt_on, 1, "the proxy keys the transmitter exactly once");
+        assert!(matches!(
+            runtime.snapshot().tx_state,
+            crate::cat::tx_arbiter::TxArbiterState::Idle
+        ));
+    }
+
+    /// B-07: the proxy executes every rig mutation itself (the GUI only mirrors state),
+    /// so RIT reaches the rig through the proxy session.
+    #[tokio::test]
+    async fn hamlib_proxy_executes_rit_itself() {
+        let (runtime, rig_id, log) = crate::cat::test_support::counting_runtime(false).await;
+        let (mut client, stop_tx, task) = proxy_session(runtime, rig_id).await;
+        assert_eq!(exchange(&mut client, "J 500\n").await, "RPRT 0\n");
+        assert!(
+            crate::cat::test_support::wait_for_entry(&log, "SetRit(500)").await,
+            "{:?}",
+            log.lock().unwrap()
+        );
+        let _ = stop_tx.send(true);
+        drop(client);
+        let _ = task.await;
+    }
+
+    /// B-08: a mode or VFO token carrying protocol separators is rejected with EINVAL and
+    /// never reaches a backend (TCI would read `;trx:0,true` as a second command).
+    #[tokio::test]
+    async fn hamlib_proxy_rejects_injected_mode_and_vfo_tokens() {
+        let (runtime, rig_id, log) = crate::cat::test_support::counting_runtime(false).await;
+        let (mut client, stop_tx, task) = proxy_session(runtime, rig_id).await;
+        assert_eq!(
+            exchange(&mut client, "M USB;trx:0,true 0\n").await,
+            format!("RPRT {}\n", rprt::EINVAL)
+        );
+        assert_eq!(
+            exchange(&mut client, "V VFOA;trx:0,true\n").await,
+            format!("RPRT {}\n", rprt::EINVAL)
+        );
+        assert_eq!(
+            exchange(&mut client, "S 1 VFOB|xmit\n").await,
+            format!("RPRT {}\n", rprt::EINVAL)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let executed = log.lock().unwrap().clone();
+        assert!(
+            executed.iter().all(|l| !l.starts_with("SetMode")
+                && !l.starts_with("SetVfo")
+                && !l.starts_with("SetSplit")),
+            "{executed:?}"
+        );
+        let _ = stop_tx.send(true);
+        drop(client);
+        let _ = task.await;
     }
 }

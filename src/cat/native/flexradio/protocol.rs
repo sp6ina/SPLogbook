@@ -567,8 +567,11 @@ impl FlexProtocolCodec {
             return Ok(FlexInboundMessage::Unknown(String::new()));
         }
 
-        let first_char = line.chars().next().unwrap_or('\0');
-        let rest = &line[1..];
+        // API SmartSDR nie ogranicza tekstu komunikatów do ASCII: linię dzielimy na granicy
+        // znaku, a nie bajtu, aby wielobajtowy pierwszy znak nie wywołał paniki (B-09).
+        let mut chars = line.chars();
+        let first_char = chars.next().unwrap_or('\0');
+        let rest = chars.as_str();
 
         match first_char {
             'V' => {
@@ -683,6 +686,32 @@ impl FlexProtocolCodec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B-09: the SmartSDR API does not limit message text to ASCII, so the decoder must
+    /// split lines on character boundaries instead of rejecting non-ASCII text.
+    #[test]
+    fn non_ascii_lines_are_decoded_on_character_boundaries() {
+        let codec = FlexProtocolCodec::new();
+        assert!(matches!(
+            codec.decode_line("é"),
+            Ok(FlexInboundMessage::Unknown(ref s)) if s == "é"
+        ));
+        assert!(matches!(
+            codec.decode_line("\u{FEFF}V1.0"),
+            Ok(FlexInboundMessage::Unknown(_))
+        ));
+        match codec.decode_line("M10000001|Stacja Łódź 73") {
+            Ok(FlexInboundMessage::Message(msg)) => {
+                assert_eq!(msg.number, 10_000_001);
+                assert_eq!(msg.text, "Stacja Łódź 73");
+            }
+            other => panic!("expected a message, got {other:?}"),
+        }
+        assert!(matches!(
+            codec.decode_line("Vé"),
+            Ok(FlexInboundMessage::Version(ref v)) if v == "é"
+        ));
+    }
 
     #[test]
     fn flex_protocol_decodes_version() {

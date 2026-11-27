@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Mariusz Woźniak (SP6INA)
+
+//! Wyposażenie testów CAT (kompilowane wyłącznie w testach): radio zapisujące każde
+//! polecenie, które dotarło do backendu, i runtime z jednym takim radiem.
+//!
+//! Moduł żyje w `src/cat`, bo warstwa GUI (`src/gui/**`) nie może budować poleceń PTT
+//! nawet w testach (strażnik F-17); testy GUI dostają stąd gotowe polecenia proxy.
+
+use crate::cat::backend::{BoxFuture, CatBackendKind, RigBackend};
+use crate::cat::rig::{RigCapabilities, RigCommand, RigError, RigState};
+use crate::cat::routing::{RigId, RigTarget};
+use crate::cat::runtime::CatRuntime;
+use crate::cat::server::RigServerCommand;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Dziennik poleceń wykonanych przez backend (`format!("{command:?}")`).
+pub(crate) type CommandLog = Arc<Mutex<Vec<String>>>;
+
+/// Radio zapisujące każde wykonane polecenie; stan PTT odzwierciedla ostatnie `SetPtt`.
+pub(crate) struct CountingRig {
+    log: CommandLog,
+    ptt: bool,
+}
+
+impl RigBackend for CountingRig {
+    fn kind(&self) -> CatBackendKind {
+        CatBackendKind::Kenwood
+    }
+    fn capabilities(&self) -> RigCapabilities {
+        RigCapabilities::all()
+    }
+    fn connect(&mut self) -> BoxFuture<'_, Result<(), RigError>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+    fn poll(&mut self) -> BoxFuture<'_, Result<RigState, RigError>> {
+        let st = RigState {
+            frequency_hz: 14_074_000,
+            ptt: self.ptt,
+            connected: true,
+            ..Default::default()
+        };
+        Box::pin(std::future::ready(Ok(st)))
+    }
+    fn execute<'a>(&'a mut self, command: &'a RigCommand) -> BoxFuture<'a, Result<(), RigError>> {
+        if let RigCommand::SetPtt(on) = command {
+            self.ptt = *on;
+        }
+        self.log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(format!("{command:?}"));
+        Box::pin(std::future::ready(Ok(())))
+    }
+    fn disconnect(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
+}
+
+/// Runtime z jednym radiem `rig-1` ([`CountingRig`]); `active_rx` ustawia je jako aktywny
+/// cel odbiorczy.
+pub(crate) async fn counting_runtime(active_rx: bool) -> (CatRuntime, RigId, CommandLog) {
+    let log: CommandLog = Arc::new(Mutex::new(Vec::new()));
+    let mut hub = crate::cat::hub::RigHub::new();
+    let rig_id = RigId::new("rig-1").expect("valid rig id");
+    let (service, mut handle) = crate::cat::service::RigService::spawn(
+        rig_id.clone(),
+        Box::new(CountingRig {
+            log: log.clone(),
+            ptt: false,
+        }),
+        Duration::from_millis(20),
+    );
+    let worker = tokio::spawn(service.run());
+    handle.attach_join_handle(worker);
+    hub.register_rig(rig_id.clone(), handle)
+        .expect("register test rig");
+    let runtime = CatRuntime::with_hub(hub);
+    if active_rx {
+        runtime.set_active_rx(RigTarget::rig_only(rig_id.clone()));
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    (runtime, rig_id, log)
+}
+
+/// Czeka (najwyżej 2 s), aż dziennik zawiera `entry`.
+pub(crate) async fn wait_for_entry(log: &CommandLog, entry: &str) -> bool {
+    for _ in 0..100 {
+        if log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|l| l == entry)
+        {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// Polecenie PTT, które klient proxy Hamlib wysłał do serwera (dla testów lustra GUI).
+pub(crate) fn proxy_ptt_command(on: bool) -> RigServerCommand {
+    RigServerCommand::SetPtt(on)
+}

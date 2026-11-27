@@ -70,6 +70,58 @@ pub struct PanadapterSpot {
     pub lifetime_secs: u32,
 }
 
+/// Najdłuższy dopuszczalny token emisji (`PKTUSB`, `ECSSUSB`, `MSK144`…).
+pub const MAX_MODE_TOKEN_LEN: usize = 12;
+
+/// Nazwy VFO dokumentowane przez Hamlib (`rigctld`), w ich kanonicznej pisowni.
+pub const VFO_TOKENS: [&str; 10] = [
+    "VFOA", "VFOB", "VFOC", "currVFO", "VFO", "MEM", "Main", "Sub", "TX", "RX",
+];
+
+/// Waliduje token emisji, zanim trafi do protokołu radia (B-08).
+///
+/// Token jest wstawiany do protokołów, które rozdzielają polecenia znakami `\n`
+/// (rigctld, SmartSDR) albo `;` (TCI). Dopuszczalne są wyłącznie wielkie litery ASCII,
+/// cyfry i `-`, od 1 do [`MAX_MODE_TOKEN_LEN`] znaków. Zwraca token po `trim` i zamianie
+/// na wielkie litery.
+pub fn validate_mode_token(mode: &str) -> Result<String, RigError> {
+    let token = mode.trim().to_ascii_uppercase();
+    let valid = !token.is_empty()
+        && token.len() <= MAX_MODE_TOKEN_LEN
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-');
+    if valid {
+        Ok(token)
+    } else {
+        Err(RigError::Protocol {
+            detail: format!(
+                "invalid mode token {:?}: only A-Z, 0-9 and '-' are allowed (1-{MAX_MODE_TOKEN_LEN} characters)",
+                mode.escape_debug().to_string()
+            ),
+        })
+    }
+}
+
+/// Waliduje nazwę VFO, zanim trafi do protokołu radia (B-08).
+///
+/// Dopuszczalne są wyłącznie nazwy z [`VFO_TOKENS`] (bez rozróżniania wielkości liter);
+/// wynikiem jest pisownia kanoniczna Hamlib.
+pub fn validate_vfo_token(vfo: &str) -> Result<&'static str, RigError> {
+    let token = vfo.trim();
+    VFO_TOKENS
+        .iter()
+        .copied()
+        .find(|known| known.eq_ignore_ascii_case(token))
+        .ok_or_else(|| RigError::Protocol {
+            detail: format!(
+                "invalid VFO {:?}: allowed values are {}",
+                vfo.escape_debug().to_string(),
+                VFO_TOKENS.join(", ")
+            ),
+        })
+}
+
 /// Domenowe polecenia sterowania transceiverem.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RigCommand {
@@ -266,6 +318,40 @@ pub struct RigStatus {
 mod tests {
     use super::*;
     use crate::core::i18n::Language;
+
+    #[test]
+    fn mode_tokens_allow_only_protocol_safe_characters() {
+        for (raw, expected) in [
+            ("usb", "USB"),
+            (" PKTUSB ", "PKTUSB"),
+            ("MSK144", "MSK144"),
+            ("JT9-1", "JT9-1"),
+        ] {
+            assert_eq!(validate_mode_token(raw).unwrap(), expected);
+        }
+        for raw in [
+            "",
+            "USB\nT 1",
+            "USB;trx:0,true",
+            "USB|xmit 1",
+            "USB filter_lo=1",
+            "UŚB",
+            "ABCDEFGHIJKLM",
+            "US\rB",
+        ] {
+            assert!(validate_mode_token(raw).is_err(), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn vfo_tokens_are_the_documented_hamlib_names() {
+        assert_eq!(validate_vfo_token("vfoa").unwrap(), "VFOA");
+        assert_eq!(validate_vfo_token("CURRVFO").unwrap(), "currVFO");
+        assert_eq!(validate_vfo_token(" main ").unwrap(), "Main");
+        for raw in ["", "VFOA\nT 1", "VFOA;", "A", "VFOD", "VFOB|xmit"] {
+            assert!(validate_vfo_token(raw).is_err(), "{raw:?}");
+        }
+    }
 
     #[test]
     fn spot_commands_need_the_spots_capability() {

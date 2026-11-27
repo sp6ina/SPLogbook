@@ -115,7 +115,9 @@ impl ElecraftFrame {
     /// Parsuje surowy ciąg znaków zakończony średnikiem do postaci [`ElecraftFrame`].
     pub fn parse(raw: &str) -> Result<Self, ElecraftCodecError> {
         let trimmed = raw.trim();
-        if !trimmed.ends_with(';') {
+        // Polecenia K3/K4 są wyłącznie ASCII; wielobajtowe UTF-8 (szum na linii) odrzucamy
+        // przed cięciem ramki po indeksach bajtowych (B-09).
+        if !trimmed.ends_with(';') || !trimmed.is_ascii() {
             return Err(ElecraftCodecError::MalformedFrame {
                 raw: raw.to_string(),
             });
@@ -220,7 +222,9 @@ impl ElecraftIfInfo {
             trimmed
         };
 
-        if body.len() < 31 {
+        // Długość jest liczona w bajtach, a pola indeksowane znakami: obie miary są zgodne
+        // wyłącznie dla ASCII (B-09).
+        if body.len() < 31 || !body.is_ascii() {
             return None;
         }
 
@@ -855,6 +859,23 @@ impl ElecraftCat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B-09: the K3/K4 command set is ASCII only; multi-byte UTF-8 noise is rejected,
+    /// never sliced inside a character.
+    #[test]
+    fn non_ascii_frames_are_rejected_without_panicking() {
+        for raw in ["é;", "aé;", "#é;", "\u{FEFF}FA;", "FAé;"] {
+            assert!(
+                matches!(
+                    ElecraftFrame::parse(raw),
+                    Err(ElecraftCodecError::MalformedFrame { .. })
+                ),
+                "{raw:?} must be rejected as a malformed frame"
+            );
+        }
+        let if_frame = format!("IF{};", "😀".repeat(8));
+        assert_eq!(ElecraftIfInfo::parse(&if_frame), None);
+    }
 
     #[test]
     fn elecraft_codec_encodes_command() {

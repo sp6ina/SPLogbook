@@ -1173,7 +1173,10 @@ impl TciBackend {
                 format!("vfo:{},1,{hz};", self.trx)
             }
             RigCommand::SetMode { mode, .. } => {
-                let tci_mode = TciCodec::mode_to_tci(mode);
+                // TCI rozdziela polecenia znakiem `;` i nie rozróżnia wielkości liter, więc
+                // nieznany tryb nie może przenieść kolejnego polecenia (np. `trx:0,true`).
+                let mode = crate::cat::rig::validate_mode_token(mode)?;
+                let tci_mode = TciCodec::mode_to_tci(&mode);
                 format!("modulation:{},{tci_mode};", self.trx)
             }
             RigCommand::SetSplit { enabled, .. } => {

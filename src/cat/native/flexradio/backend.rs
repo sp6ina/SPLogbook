@@ -1261,6 +1261,9 @@ impl RigBackend for FlexRadioBackend {
                     self.send_and_await_ack(cmd, &endpoint).await?;
                 }
                 RigCommand::SetMode { mode, passband_hz } => {
+                    // SmartSDR rozdziela polecenia liniami (`C<seq>|...`), a pola spacjami:
+                    // tryb jest walidowany przed wyborem slice'a i wysłaniem (B-08).
+                    let m = crate::cat::rig::validate_mode_token(mode)?;
                     let slice_id = if let Some(id) = target_slice_id {
                         id
                     } else {
@@ -1274,7 +1277,6 @@ impl RigBackend for FlexRadioBackend {
                         slice.id
                     };
 
-                    let m = mode.trim().to_ascii_uppercase();
                     let (lo, hi) = match m.as_str() {
                         "LSB" | "DIGL" => (-100i32 - *passband_hz as i32, -100i32),
                         "CW" | "AM" | "SAM" | "FM" | "NFM" | "DFM" => {
@@ -1844,6 +1846,49 @@ mod tests {
         assert!(
             cmds.iter()
                 .any(|c| c.contains("slice set 0 mode=CW filter_lo=-250 filter_hi=250"))
+        );
+    }
+
+    /// B-08: the SmartSDR API is line framed (`C<seq>|<command>`), so a newline in the mode
+    /// would append an independent command such as `xmit 1`. The mode is refused instead.
+    #[tokio::test]
+    async fn flex_backend_refuses_a_mode_that_carries_a_second_command() {
+        let (listener, port) = setup_mock_flex_radio().await;
+        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let server = spawn_standard_mock_radio(listener, recorded.clone()).await;
+
+        let config = FlexRadioConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            ..Default::default()
+        };
+        let mut backend = FlexRadioBackend::new(config, Some("FLEX-6600"));
+        backend.connect().await.expect("connect");
+        let mut s0 = FlexSliceState::new(FlexSliceId(0));
+        s0.active = true;
+        s0.client_handle = Some("0123ABCD".to_string());
+        backend.slices.insert(FlexSliceId(0), s0);
+
+        for mode in ["USB\nC999|xmit 1", "USB|xmit 1", "USB filter_lo=1"] {
+            let result = backend
+                .execute(&RigCommand::SetMode {
+                    mode: mode.to_string(),
+                    passband_hz: 2400,
+                })
+                .await;
+            assert!(
+                matches!(result, Err(RigError::Protocol { .. })),
+                "{mode:?} must be refused, got {result:?}"
+            );
+        }
+
+        backend.disconnect().await;
+        server.await.expect("server join");
+        let cmds = recorded.lock().await;
+        assert!(
+            cmds.iter()
+                .all(|c| !c.to_ascii_lowercase().contains("xmit 1") && !c.contains("mode=USB")),
+            "{cmds:?}"
         );
     }
 
