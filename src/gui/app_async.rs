@@ -209,6 +209,8 @@ impl SpLogApp {
                         });
                     }
                     self.cat.runtime = rt;
+                    // REST API i proxy Hamlib korzystają odtąd z nowego runtime (H-03).
+                    self.publish_cat_runtime();
                     self.cat.connected = true;
                     self.cat.test_result = Some(
                         tr(key::CAT_STARTED_SUCCESS, self.gui.appearance.language).to_string(),

@@ -86,6 +86,10 @@ pub struct AppRuntime {
     notice_tx: std::sync::mpsc::Sender<BackgroundNotice>,
     pub notice_rx: std::sync::mpsc::Receiver<BackgroundNotice>,
     pub backup: BackupRuntime,
+    /// Działający serwer REST API (H-03): zatrzymywany po wyłączeniu i przed restartem.
+    pub rest_api_server: Option<crate::api::server::RestApiServerHandle>,
+    /// Wspólny slot runtime CAT dla REST API i proxy Hamlib (H-03).
+    pub cat_runtime_slot: crate::cat::runtime::SharedCatRuntime,
 }
 
 impl Default for AppRuntime {
@@ -118,6 +122,10 @@ impl AppRuntime {
             notice_tx,
             notice_rx,
             backup: BackupRuntime::default(),
+            rest_api_server: None,
+            cat_runtime_slot: crate::cat::runtime::shared_runtime(
+                crate::cat::runtime::CatRuntime::new(),
+            ),
         }
     }
 

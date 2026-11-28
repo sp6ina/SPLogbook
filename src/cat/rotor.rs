@@ -9,6 +9,8 @@ use tokio::sync::broadcast;
 use tokio::time::sleep;
 
 const DAEMON: &str = "rotctld";
+/// Przerwa przed ponownym połączeniem z rotctld po jego braku albo utracie.
+const RECONNECT_BACKOFF: Duration = Duration::from_secs(3);
 
 async fn connect_timeout(addr: &str) -> Result<TcpStream, std::io::Error> {
     tcp::connect_timeout(addr, DAEMON).await
@@ -248,8 +250,11 @@ impl RotorClient {
                             break;
                         }
 
+                        // `nan`/`inf` (Rust akceptuje je w `parse`) nie są pozycją anteny (M-04).
                         if let (Ok(az), Ok(el)) =
                             (az_line.trim().parse::<f32>(), el_line.trim().parse::<f32>())
+                            && az.is_finite()
+                            && el.is_finite()
                         {
                             current.azimuth_deg = az;
                             current.elevation_deg = el;
@@ -261,16 +266,18 @@ impl RotorClient {
                     }
                     sleep(Duration::from_millis(poll_interval_ms)).await;
                 }
-            } else {
-                let offline = RotorState {
-                    connected: false,
-                    ..Default::default()
-                };
-                if self.state_sender.send(offline).is_err() {
-                    break 'poll;
-                }
-                sleep(Duration::from_secs(3)).await;
             }
+            // Brak połączenia albo jego utrata: stan offline i przerwa przed ponowną próbą.
+            // rotctld, który przyjmuje połączenie i od razu je zamyka, nie wywołuje pętli
+            // połączeń bez przerwy (H-05).
+            let offline = RotorState {
+                connected: false,
+                ..Default::default()
+            };
+            if self.state_sender.send(offline).is_err() {
+                break 'poll;
+            }
+            sleep(RECONNECT_BACKOFF).await;
         }
     }
 
@@ -281,6 +288,14 @@ impl RotorClient {
         azimuth_deg: f32,
         elevation_deg: f32,
     ) -> Result<(), RotctldError> {
+        // NaN/Inf przeszłyby przez normalizację i `clamp` bez zmian i trafiły do rotctld
+        // jako `P NaN NaN` (M-04).
+        if !azimuth_deg.is_finite() || !elevation_deg.is_finite() {
+            return Err(RotctldError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("rotor position must be finite: {azimuth_deg} / {elevation_deg}"),
+            )));
+        }
         let norm_az = (azimuth_deg % 360.0 + 360.0) % 360.0;
         let norm_el = elevation_deg.clamp(-10.0, 90.0);
         let cmd = format!("P {norm_az:.1} {norm_el:.1}\n");
@@ -312,6 +327,103 @@ mod tests {
             line
         });
         (port, handle)
+    }
+
+    /// M-04: NaN i nieskończoność nie są pozycją anteny — odmowa bez łączenia z rotctld.
+    #[tokio::test]
+    async fn set_position_refuses_non_finite_angles_without_sending() {
+        for (az, el) in [
+            (f32::NAN, 0.0),
+            (90.0, f32::NAN),
+            (f32::INFINITY, 0.0),
+            (0.0, f32::NEG_INFINITY),
+        ] {
+            // Port 9 (discard) nie jest używany: odmowa zapada przed połączeniem.
+            match RotorClient::set_position("127.0.0.1", 9, az, el).await {
+                Err(RotctldError::Io(e)) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{az} {el}");
+                }
+                other => panic!("({az}, {el}) must be refused, got {other:?}"),
+            }
+        }
+    }
+
+    /// M-04: odpowiedź `nan`/`inf` z rotctld nie trafia do stanu rotora.
+    #[tokio::test]
+    async fn poll_ignores_non_finite_positions() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut reader = BufReader::new(reader);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                if writer.write_all(b"nan\ninf\n").await.is_err() {
+                    break;
+                }
+            }
+        });
+        let (client, mut states) = RotorClient::new("127.0.0.1", port);
+        let poll = tokio::spawn(async move { client.run_poll_loop(20).await });
+        let state = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(state) = states.recv().await
+                    && state.connected
+                {
+                    return state;
+                }
+            }
+        })
+        .await
+        .expect("a connected state");
+        poll.abort();
+        server.abort();
+        assert!(
+            state.azimuth_deg.is_finite() && state.elevation_deg.is_finite(),
+            "{state:?}"
+        );
+    }
+
+    /// H-05: rotctld, który przyjmuje połączenie i od razu je zamyka, nie może wywołać pętli
+    /// ponownych połączeń bez przerwy; klient zgłasza `connected = false`.
+    #[tokio::test]
+    async fn poll_backs_off_and_reports_offline_when_the_link_drops() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = accepts.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        let (client, mut states) = RotorClient::new("127.0.0.1", port);
+        let poll = tokio::spawn(async move { client.run_poll_loop(50).await });
+        let offline = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(state) = states.recv().await
+                    && !state.connected
+                {
+                    return;
+                }
+            }
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        poll.abort();
+        server.abort();
+        assert!(offline.is_ok(), "the client must report connected = false");
+        let count = accepts.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            count <= 2,
+            "reconnected {count} times instead of backing off"
+        );
     }
 
     #[test]

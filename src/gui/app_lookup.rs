@@ -459,9 +459,12 @@ impl SpLogApp {
             SpotBadgeKind::Worked => spot_info::SDR_COLOR_WORKED,
             SpotBadgeKind::Standard => spot_info::SDR_COLOR_OTHER,
         };
-        self.cat
+        // Ograniczona kolejka (H-04): seria spotów z klastra nie opóźnia zwolnienia PTT;
+        // nadmiar ponad pojemność kolejki jest pomijany.
+        let _ = self
+            .cat
             .runtime
-            .execute_cmd(RigCommand::ShowSpot(Box::new(PanadapterSpot {
+            .show_spot(RigCommand::ShowSpot(Box::new(PanadapterSpot {
                 callsign: spot.dx_call.clone(),
                 rx_hz,
                 tx_hz,
@@ -475,7 +478,11 @@ impl SpLogApp {
 
     /// Usuwa spoty z panoramy SDR razem z listą klastra.
     pub fn clear_sdr_spots(&self) {
-        if self.config.cluster_spots.show_on_sdr {
+        // Ta sama kolejka co spoty, aby czyszczenie nie wyprzedziło spotów czekających
+        // w kolejce; przy pełnej kolejce czyszczenie i tak trafia do radia.
+        if self.config.cluster_spots.show_on_sdr
+            && !self.cat.runtime.show_spot(RigCommand::ClearSpots)
+        {
             self.cat.runtime.execute_cmd(RigCommand::ClearSpots);
         }
     }

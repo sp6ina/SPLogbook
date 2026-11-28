@@ -18,6 +18,9 @@ async fn connect_timeout(host: &str, port: u16) -> Result<TcpStream, std::io::Er
     tcp::connect_timeout(&format!("{host}:{port}"), DAEMON).await
 }
 
+/// Przerwa przed ponownym połączeniem z rigctld po jego braku albo utracie.
+const RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
+
 async fn write_cmd<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     cmd: &[u8],
@@ -174,16 +177,18 @@ impl HamlibClient {
                     }
                     sleep(Duration::from_millis(poll_interval_ms)).await;
                 }
-            } else {
-                let offline = RigState {
-                    connected: false,
-                    ..Default::default()
-                };
-                if self.state_sender.send(offline).is_err() {
-                    break 'poll;
-                }
-                sleep(Duration::from_secs(2)).await;
             }
+            // Brak połączenia albo jego utrata: stan offline i przerwa przed ponowną próbą.
+            // Demon, który przyjmuje połączenie i od razu je zamyka, nie wywołuje pętli
+            // połączeń bez przerwy (H-05).
+            let offline = RigState {
+                connected: false,
+                ..Default::default()
+            };
+            if self.state_sender.send(offline).is_err() {
+                break 'poll;
+            }
+            sleep(RECONNECT_BACKOFF).await;
         }
     }
 
@@ -756,7 +761,11 @@ impl RigBackend for HamlibBackend {
     }
 
     fn capabilities(&self) -> RigCapabilities {
-        RigCapabilities::ALL
+        // rigctld nie wyświetla spotów na panoramie: ShowSpot/ClearSpots są Unsupported (H-05).
+        RigCapabilities {
+            spots: false,
+            ..RigCapabilities::ALL
+        }
     }
 
     fn connect(&mut self) -> BoxFuture<'_, Result<(), RigError>> {
@@ -790,12 +799,19 @@ impl RigBackend for HamlibBackend {
                 state.frequency_hz = hz;
             }
 
-            // Opcjonalny odczyt emisji (strictly read-only)
+            // Opcjonalny odczyt emisji (strictly read-only). `m` zwraca dwie linie (Mode
+            // i Passband); obie muszą zostać odczytane, inaczej passband zostałby w buforze
+            // i przesunął odpowiedzi kolejnych poleceń (H-05).
             let _ = self.write_cmd_internal("m\n").await;
             if let Ok(mode_line) = self.read_line_internal().await {
                 let trimmed = mode_line.trim();
                 if !trimmed.starts_with("RPRT") && !trimmed.is_empty() {
                     state.mode = trimmed.to_string();
+                    if let Ok(pb_line) = self.read_line_internal().await
+                        && let Ok(pb) = pb_line.trim().parse::<u32>()
+                    {
+                        state.passband_hz = pb;
+                    }
                 }
             }
 
@@ -1284,6 +1300,85 @@ mod tests {
     async fn hamlib_kind_and_capabilities() {
         let backend = HamlibBackend::new("127.0.0.1", 4532);
         assert_eq!(backend.kind(), CatBackendKind::Hamlib);
-        assert_eq!(backend.capabilities(), RigCapabilities::ALL);
+        // H-05: rigctld nie wyświetla spotów na panoramie (ShowSpot zwraca Unsupported).
+        assert_eq!(
+            backend.capabilities(),
+            RigCapabilities {
+                spots: false,
+                ..RigCapabilities::ALL
+            }
+        );
+    }
+
+    /// H-05: `m` (get_mode) zwraca dwie linie: Mode i Passband (man rigctld: "Each value
+    /// is returned on its own line"). Probe musi odczytać obie, inaczej passband zostaje
+    /// w buforze i przesuwa odpowiedzi wszystkich kolejnych poleceń.
+    #[tokio::test]
+    async fn hamlib_probe_reads_both_lines_of_get_mode() {
+        let (port, server_task) = run_mock_server(move |stream| async move {
+            let (reader, mut writer) = stream.into_split();
+            let mut buf_reader = BufReader::new(reader);
+            let mut line = String::new();
+            buf_reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "f\n");
+            writer.write_all(b"14074000\n").await.unwrap();
+            line.clear();
+            buf_reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "m\n");
+            writer.write_all(b"USB\n2400\n").await.unwrap();
+            line.clear();
+            buf_reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "F 7000000\n");
+            writer.write_all(b"RPRT 0\n").await.unwrap();
+        })
+        .await;
+
+        let mut backend = HamlibBackend::new("127.0.0.1", port);
+        backend.connect().await.unwrap();
+        let probe = backend.probe().await.unwrap();
+        assert!(!probe.capabilities.spots);
+        backend
+            .execute(&RigCommand::SetFrequency(7_000_000))
+            .await
+            .expect("the reply must be RPRT 0, not the passband left over by probe");
+        server_task.await.unwrap();
+    }
+
+    /// H-05: demon, który przyjmuje połączenie i od razu je zamyka, nie może wywołać pętli
+    /// ponownych połączeń bez przerwy, a klient musi zgłosić `connected = false`.
+    #[tokio::test]
+    async fn hamlib_client_backs_off_and_reports_offline_when_the_link_drops() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = accepts.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+
+        let (client, mut states) = HamlibClient::new("127.0.0.1", port);
+        let poll = tokio::spawn(async move { client.run_poll_loop(50).await });
+        let offline = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(state) = states.recv().await
+                    && !state.connected
+                {
+                    return;
+                }
+            }
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        poll.abort();
+        server.abort();
+        assert!(offline.is_ok(), "the client must report connected = false");
+        let count = accepts.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            count <= 2,
+            "reconnected {count} times instead of backing off"
+        );
     }
 }

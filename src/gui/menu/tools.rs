@@ -56,6 +56,9 @@ pub(super) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
                     app.save_station_config();
                     if app.runtime.rest_api_enabled {
                         app.start_rest_api_server();
+                    } else {
+                        // Wyłączenie API zatrzymuje serwer i zwalnia port (H-03).
+                        app.stop_rest_api_server();
                     }
                 }
                 ui.label(format!(

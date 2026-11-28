@@ -578,7 +578,8 @@ pub struct HamlibProxyServer {
     pub cmd_sender: broadcast::Sender<RigServerCommand>,
     stop_tx: watch::Sender<bool>,
     pub rig_id: Option<crate::cat::routing::RigId>,
-    pub cat_runtime: Option<crate::cat::runtime::CatRuntime>,
+    /// Wspólny slot runtime CAT (H-03): każde polecenie trafia do bieżącego runtime.
+    pub cat_runtime: Option<crate::cat::runtime::SharedCatRuntime>,
 }
 
 impl HamlibProxyServer {
@@ -603,12 +604,25 @@ impl HamlibProxyServer {
 
     /// Wiąże serwer proxy z konkretnym identyfikatorem radia i środowiskiem wykonawczym CatRuntime.
     pub fn with_runtime(
-        mut self,
+        self,
         rt: crate::cat::runtime::CatRuntime,
         rig_id: crate::cat::routing::RigId,
     ) -> Self {
-        self.cat_runtime = Some(rt);
-        self.rig_id = Some(rig_id);
+        self.with_shared_runtime(crate::cat::runtime::shared_runtime(rt), Some(rig_id))
+    }
+
+    /// Wiąże serwer proxy ze wspólnym slotem runtime CAT (H-03).
+    ///
+    /// Każde polecenie odczytuje bieżący runtime ze slotu, więc restart CAT w GUI nie
+    /// zostawia proxy na instancji już zatrzymanej. Bez `rig_id` sesja przypina radio przy
+    /// pierwszym poleceniu: aktywny cel nadawczy, a gdy go nie ma — odbiorczy.
+    pub fn with_shared_runtime(
+        mut self,
+        runtime: crate::cat::runtime::SharedCatRuntime,
+        rig_id: Option<crate::cat::routing::RigId>,
+    ) -> Self {
+        self.cat_runtime = Some(runtime);
+        self.rig_id = rig_id;
         self
     }
 
@@ -658,54 +672,37 @@ impl HamlibProxyServer {
 /// połączenie, błąd zapisu, zatrzymanie serwera, a także anulowanie zadania sesji (wtedy
 /// zwolnienie jest zlecane w `Drop`). Zwalnia wyłącznie TX załączone przez tę sesję.
 struct ProxyTxGuard {
-    runtime: Option<crate::cat::runtime::CatRuntime>,
-    rig_id: Option<crate::cat::routing::RigId>,
-    engaged: bool,
+    /// Runtime i radio, na których ta sesja załączyła TX (`None`, gdy nie nadaje).
+    engaged: Option<(crate::cat::runtime::CatRuntime, crate::cat::routing::RigId)>,
 }
 
 impl ProxyTxGuard {
-    fn new(
-        runtime: Option<crate::cat::runtime::CatRuntime>,
-        rig_id: Option<crate::cat::routing::RigId>,
-    ) -> Self {
-        Self {
-            runtime,
-            rig_id,
-            engaged: false,
-        }
+    fn new() -> Self {
+        Self { engaged: None }
     }
 
     /// Zwalnia TX tej sesji (jeśli je załączyła) i czeka na potwierdzenie arbitra.
     async fn release(&mut self) {
-        if !self.engaged {
+        let Some((rt, rig_id)) = &self.engaged else {
             return;
-        }
-        if let (Some(rt), Some(rig_id)) = (&self.runtime, &self.rig_id) {
-            match rt
-                .release_tx_confirmed(rig_id.clone(), PROXY_CAT_TIMEOUT)
-                .await
-            {
-                Ok(()) => self.engaged = false,
-                Err(e) => log::warn!(
-                    "[HamlibProxy] Zwolnienie TX po zakończeniu sesji na '{rig_id}' nie powiodło się: {e}"
-                ),
-            }
-        } else {
-            self.engaged = false;
+        };
+        match rt
+            .release_tx_confirmed(rig_id.clone(), PROXY_CAT_TIMEOUT)
+            .await
+        {
+            Ok(()) => self.engaged = None,
+            Err(e) => log::warn!(
+                "[HamlibProxy] Zwolnienie TX po zakończeniu sesji na '{rig_id}' nie powiodło się: {e}"
+            ),
         }
     }
 }
 
 impl Drop for ProxyTxGuard {
     fn drop(&mut self) {
-        if !self.engaged {
-            return;
-        }
-        if let (Some(rt), Some(rig_id), Ok(handle)) = (
-            self.runtime.take(),
-            self.rig_id.take(),
-            tokio::runtime::Handle::try_current(),
-        ) {
+        if let (Some((rt, rig_id)), Ok(handle)) =
+            (self.engaged.take(), tokio::runtime::Handle::try_current())
+        {
             handle.spawn(async move {
                 if let Err(e) = rt
                     .release_tx_confirmed(rig_id.clone(), PROXY_CAT_TIMEOUT)
@@ -716,6 +713,17 @@ impl Drop for ProxyTxGuard {
             });
         }
     }
+}
+
+/// Radio sesji proxy bez jawnie przypisanego radia: aktywny cel nadawczy, inaczej odbiorczy.
+fn resolve_session_rig(
+    runtime: &crate::cat::runtime::CatRuntime,
+) -> Option<crate::cat::routing::RigId> {
+    let snap = runtime.snapshot();
+    snap.active_tx
+        .as_ref()
+        .map(|t| t.rig_id.clone())
+        .or_else(|| snap.active_rx.as_ref().map(|r| r.rig_id.clone()))
 }
 
 /// Limit czasu wykonania polecenia proxy (także potwierdzenia PTT przez arbitra).
@@ -755,12 +763,9 @@ async fn execute_proxy_command(
     let Some(rt) = runtime else {
         return Ok(());
     };
+    // Runtime bez radia, które dałoby się przypisać sesji: polecenie nie ma dokąd trafić.
     let Some(r_id) = rig_id else {
-        return if matches!(cmd, RigServerCommand::SetPtt(true)) {
-            Err(HamlibErrorCode::FunctionNotAvailable)
-        } else {
-            Ok(())
-        };
+        return Err(HamlibErrorCode::FunctionNotAvailable);
     };
     match cmd {
         RigServerCommand::SetPtt(true) => {
@@ -776,7 +781,7 @@ async fn execute_proxy_command(
                     log::warn!("[HamlibProxy] Odrzucono załączenie PTT przez TxArbiter: {e}");
                     map_cat_error_to_hamlib(&e)
                 })?;
-            guard.engaged = true;
+            guard.engaged = Some((rt.clone(), r_id.clone()));
             Ok(())
         }
         RigServerCommand::SetPtt(false) => {
@@ -786,7 +791,7 @@ async fn execute_proxy_command(
                     log::warn!("[HamlibProxy] Błąd wyłączenia PTT: {e}");
                     map_cat_error_to_hamlib(&e)
                 })?;
-            guard.engaged = false;
+            guard.engaged = None;
             Ok(())
         }
         other => {
@@ -809,9 +814,9 @@ async fn handle_client(
     cmd_tx: broadcast::Sender<RigServerCommand>,
     stop_rx: watch::Receiver<bool>,
     rig_id: Option<crate::cat::routing::RigId>,
-    cat_runtime: Option<crate::cat::runtime::CatRuntime>,
+    cat_runtime: Option<crate::cat::runtime::SharedCatRuntime>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut guard = ProxyTxGuard::new(cat_runtime.clone(), rig_id.clone());
+    let mut guard = ProxyTxGuard::new();
     let result = serve_client(
         stream,
         state,
@@ -833,9 +838,11 @@ async fn serve_client(
     cmd_tx: broadcast::Sender<RigServerCommand>,
     mut stop_rx: watch::Receiver<bool>,
     rig_id: Option<crate::cat::routing::RigId>,
-    cat_runtime: Option<crate::cat::runtime::CatRuntime>,
+    cat_runtime: Option<crate::cat::runtime::SharedCatRuntime>,
     guard: &mut ProxyTxGuard,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // Radio sesji: przypisane jawnie albo ustalone przy pierwszym poleceniu i odtąd stałe.
+    let mut session_rig = rig_id;
     let (reader, mut writer) = stream.split();
     let mut buf_reader = BufReader::new(reader);
     let mut line = String::new();
@@ -874,11 +881,24 @@ async fn serve_client(
                         // Dwufazowa autoryzacja PTT oraz wykonanie wszystkich poleceń przez
                         // CatRuntime i TxArbiter. Proxy jest jedynym wykonawcą: GUI dostaje
                         // polecenia wyłącznie do odświeżenia interfejsu (B-07).
+                        let runtime = match &cat_runtime {
+                            Some(slot) => Some(slot.read().await.clone()),
+                            None => None,
+                        };
+                        if session_rig.is_none()
+                            && let Some(rt) = &runtime
+                        {
+                            session_rig = resolve_session_rig(rt);
+                        }
                         let mut execution_error: Option<HamlibErrorCode> = None;
                         for cmd in &dispatch.commands {
-                            if let Err(code) =
-                                execute_proxy_command(cmd, cat_runtime.as_ref(), rig_id.as_ref(), guard)
-                                    .await
+                            if let Err(code) = execute_proxy_command(
+                                cmd,
+                                runtime.as_ref(),
+                                session_rig.as_ref(),
+                                guard,
+                            )
+                            .await
                             {
                                 execution_error = Some(code);
                                 break;
@@ -1816,7 +1836,16 @@ mod tests {
     ) {
         let state = Arc::new(RwLock::new(test_state()));
         let (server, _rx) = HamlibProxyServer::new(0, state);
-        let server = server.with_runtime(runtime, rig_id);
+        session_for(server.with_runtime(runtime, rig_id)).await
+    }
+
+    async fn session_for(
+        server: HamlibProxyServer,
+    ) -> (
+        tokio::net::TcpStream,
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv_state = server.shared_state.clone();
@@ -1871,6 +1900,30 @@ mod tests {
             runtime.snapshot().tx_state,
             crate::cat::tx_arbiter::TxArbiterState::Idle
         ));
+    }
+
+    /// H-03: proxy uruchomione, zanim CAT wystartował, wykonuje polecenia na runtime
+    /// opublikowanym później we wspólnym slocie (a nie na pustym runtime z chwili startu).
+    #[tokio::test]
+    async fn hamlib_proxy_follows_the_runtime_published_after_it_started() {
+        let slot = crate::cat::runtime::shared_runtime(crate::cat::runtime::CatRuntime::new());
+        let state = Arc::new(RwLock::new(test_state()));
+        let (server, _rx) = HamlibProxyServer::new(0, state);
+        let (mut client, stop_tx, task) =
+            session_for(server.with_shared_runtime(slot.clone(), None)).await;
+
+        let (runtime, _rig, log) = crate::cat::test_support::counting_runtime(true).await;
+        *slot.write().await = runtime;
+
+        assert_eq!(exchange(&mut client, "F 7000000\n").await, "RPRT 0\n");
+        assert!(
+            crate::cat::test_support::wait_for_entry(&log, "SetFrequency(7000000)").await,
+            "{:?}",
+            log.lock().unwrap()
+        );
+        let _ = stop_tx.send(true);
+        drop(client);
+        let _ = task.await;
     }
 
     /// B-07: the proxy executes every rig mutation itself (the GUI only mirrors state),

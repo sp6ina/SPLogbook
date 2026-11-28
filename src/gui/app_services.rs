@@ -41,11 +41,38 @@ impl SpLogApp {
             self.services.awards_engine.clone(),
             self.runtime.api_reload_flag.clone(),
         )
-        .with_cat_runtime(self.cat.runtime.clone())
+        .with_shared_cat_runtime(self.runtime.cat_runtime_slot.clone())
         .with_ingestor(self.services.ingestor.clone());
-        tokio::spawn(async move {
-            crate::api::server::start_api_server_with_state(state, port).await;
-        });
+        self.publish_cat_runtime();
+        // Poprzedni serwer (jeśli działa) jest zatrzymywany i zwalnia port, zanim powstanie
+        // nowy — ponowne włączenie API nie kończy się `AddrInUse` (H-03).
+        let previous = self.runtime.rest_api_server.take();
+        self.runtime.rest_api_server = Some(crate::api::server::RestApiServerHandle::spawn(
+            state, port, previous,
+        ));
+    }
+
+    /// Zatrzymuje serwer REST API i zwalnia jego port (wyłączenie API w menu, H-03).
+    pub fn stop_rest_api_server(&mut self) {
+        if let Some(server) = self.runtime.rest_api_server.take() {
+            tokio::spawn(server.stop(std::time::Duration::from_secs(2)));
+        }
+    }
+
+    /// Publikuje bieżący runtime CAT we wspólnym slocie REST API i proxy Hamlib (H-03).
+    ///
+    /// Czytelnicy slotu trzymają blokadę tylko na czas klonowania uchwytu, więc zapis
+    /// zwykle udaje się od razu; w przeciwnym razie odbywa się w zadaniu tokio.
+    pub fn publish_cat_runtime(&self) {
+        let runtime = self.cat.runtime.clone();
+        if let Ok(mut slot) = self.runtime.cat_runtime_slot.try_write() {
+            *slot = runtime;
+        } else {
+            let slot = self.runtime.cat_runtime_slot.clone();
+            tokio::spawn(async move {
+                *slot.write().await = runtime;
+            });
+        }
     }
 
     pub fn connect_dx_cluster(&mut self) {

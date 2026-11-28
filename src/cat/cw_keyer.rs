@@ -291,6 +291,32 @@ async fn write_all<S: AsyncWrite + Unpin>(
         .map_err(|e| CwKeyerError::Io(e.to_string()))
 }
 
+/// Odbiera numer wersji po Host Open i ustawia tryb, prędkość i sidetone.
+async fn initialise_winkeyer<S>(
+    stream: &mut S,
+    settings: &CwKeyerSettings,
+) -> Result<u8, CwKeyerError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut first = [0u8; 1];
+    let version = match tokio::time::timeout(WINKEYER_OPEN_TIMEOUT, stream.read(&mut first)).await {
+        Ok(Ok(1)) => first[0],
+        Ok(Ok(_)) | Err(_) => return Err(CwKeyerError::NoAnswer),
+        Ok(Err(e)) => return Err(CwKeyerError::Io(e.to_string())),
+    };
+    // Po Host Open WinKeyer (WK2 i WK3) pracuje w trybie zgodności WK1, więc sidetone
+    // ustawia się z tabeli WK1/WK2.
+    write_all(stream, &WinkeyerProtocol::set_mode_serial_echo()).await?;
+    write_all(stream, &WinkeyerProtocol::set_speed(settings.wpm)).await?;
+    write_all(
+        stream,
+        &WinkeyerProtocol::set_sidetone(settings.sidetone_hz, false),
+    )
+    .await?;
+    Ok(version)
+}
+
 async fn run_winkeyer<S>(
     mut stream: S,
     settings: CwKeyerSettings,
@@ -302,21 +328,15 @@ where
 {
     // Host Open: WinKeyer odsyła numer wersji firmware; dopiero potem przyjmuje polecenia.
     write_all(&mut stream, &WinkeyerProtocol::host_open()).await?;
-    let mut first = [0u8; 1];
-    let version = match tokio::time::timeout(WINKEYER_OPEN_TIMEOUT, stream.read(&mut first)).await {
-        Ok(Ok(1)) => first[0],
-        Ok(Ok(_)) | Err(_) => return Err(CwKeyerError::NoAnswer),
-        Ok(Err(e)) => return Err(CwKeyerError::Io(e.to_string())),
+    // Inicjalizacja, która się nie powiodła, kończy się Host Close: WinKeyer nie zostaje
+    // w trybie hosta po odłączeniu programu (H-05).
+    let version = match initialise_winkeyer(&mut stream, &settings).await {
+        Ok(version) => version,
+        Err(e) => {
+            let _ = write_all(&mut stream, &WinkeyerProtocol::host_close()).await;
+            return Err(e);
+        }
     };
-    // Po Host Open WinKeyer (WK2 i WK3) pracuje w trybie zgodności WK1, więc sidetone
-    // ustawia się z tabeli WK1/WK2.
-    write_all(&mut stream, &WinkeyerProtocol::set_mode_serial_echo()).await?;
-    write_all(&mut stream, &WinkeyerProtocol::set_speed(settings.wpm)).await?;
-    write_all(
-        &mut stream,
-        &WinkeyerProtocol::set_sidetone(settings.sidetone_hz, false),
-    )
-    .await?;
     let _ = events.send(CwEvent::Ready(format!("WinKeyer v{version}")));
 
     let mut queued: VecDeque<(u8, usize)> = VecDeque::new();
@@ -812,6 +832,9 @@ pub fn spawn_hamlib(host: String, port: u16, wpm: u8) -> CwKeyerHandle {
                 let _ = ev_tx.send(CwEvent::Error(e));
             }
         }
+        // Zamknięcie uchwytu przerywa nadawanie, które radio może jeszcze mieć w kolejce
+        // `send_morse` (H-05). Odpowiedź nie zmienia wyniku zamknięcia.
+        let _ = send("\\stop_morse\n".to_string()).await;
         let _ = ev_tx.send(CwEvent::Closed);
     });
     CwKeyerHandle {
@@ -1284,6 +1307,46 @@ mod tests {
             }
         });
         (port, seen)
+    }
+
+    /// H-05: zamknięcie klucza rigctld przerywa nadawanie w radiu (`\stop_morse`).
+    #[tokio::test]
+    async fn hamlib_keyer_stops_morse_when_it_is_closed() {
+        let (port, seen) = fake_rigctld(vec!["RPRT 0\n", "RPRT 0\n"]).await;
+        let handle = spawn_hamlib("127.0.0.1".to_string(), port, 24);
+        let mut ev = Events::new(&handle);
+        assert!(matches!(ev.next().await, CwEvent::Ready(_)));
+        drop(ev);
+        drop(handle);
+        for _ in 0..100 {
+            if seen.lock().unwrap().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["L KEYSPD 24\n", "\\stop_morse\n"]
+        );
+    }
+
+    /// H-05: WinKeyer, który nie dokończył inicjalizacji, dostaje Host Close, żeby nie
+    /// został w trybie hosta.
+    #[tokio::test(start_paused = true)]
+    async fn winkeyer_that_fails_to_initialise_gets_host_close() {
+        let (host, mut device) = tokio::io::duplex(64);
+        let handle = spawn_winkeyer(host, CwKeyerSettings::default());
+        let mut ev = Events::new(&handle);
+        assert_eq!(read_exact(&mut device, 2).await, vec![0x00, 0x02]);
+        assert_eq!(ev.next().await, CwEvent::Error(CwKeyerError::NoAnswer));
+        let mut close = [0u8; 2];
+        let read =
+            tokio::time::timeout(Duration::from_secs(1), device.read_exact(&mut close)).await;
+        assert!(
+            matches!(read, Ok(Ok(_))),
+            "Host Close expected after a failed initialisation, got {read:?}"
+        );
+        assert_eq!(close, [0x00, 0x03]);
     }
 
     #[test]

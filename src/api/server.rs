@@ -60,7 +60,8 @@ pub struct ApiState {
     /// Flaga informująca główną pętlę GUI o zmianie zawartości bazy przez REST API.
     pub reload_flag: Arc<AtomicBool>,
     pub ingestor: QsoIngestor,
-    pub cat_runtime: Option<CatRuntime>,
+    /// Wspólny slot runtime CAT (H-03): każde żądanie trafia do bieżącego runtime GUI.
+    pub cat_runtime: Option<crate::cat::runtime::SharedCatRuntime>,
 }
 
 impl ApiState {
@@ -98,9 +99,26 @@ impl ApiState {
         }
     }
 
-    pub fn with_cat_runtime(mut self, cat_runtime: CatRuntime) -> Self {
+    pub fn with_cat_runtime(self, cat_runtime: CatRuntime) -> Self {
+        self.with_shared_cat_runtime(crate::cat::runtime::shared_runtime(cat_runtime))
+    }
+
+    /// Wiąże API ze wspólnym slotem runtime CAT (H-03): restart CAT w GUI publikuje nowy
+    /// runtime w slocie, a API korzysta z niego od następnego żądania.
+    pub fn with_shared_cat_runtime(
+        mut self,
+        cat_runtime: crate::cat::runtime::SharedCatRuntime,
+    ) -> Self {
         self.cat_runtime = Some(cat_runtime);
         self
+    }
+
+    /// Bieżący runtime CAT ze wspólnego slotu (tani klon uchwytu).
+    pub async fn current_cat_runtime(&self) -> Option<CatRuntime> {
+        match &self.cat_runtime {
+            Some(slot) => Some(slot.read().await.clone()),
+            None => None,
+        }
     }
 
     pub fn with_station_context(
@@ -695,42 +713,116 @@ pub fn default_rest_bind_address(port: u16) -> SocketAddr {
 }
 
 pub async fn start_api_server_with_state(state: ApiState, port: u16) {
+    if let Ok(listener) = bind_api_listener(&state, port).await {
+        serve_api_until(listener, state, std::future::pending()).await;
+    }
+}
+
+/// Otwiera gniazdo nasłuchujące REST API na `127.0.0.1:port` zgodnie z polityką adresu.
+pub async fn bind_api_listener(
+    state: &ApiState,
+    port: u16,
+) -> std::io::Result<tokio::net::TcpListener> {
     let bind_addr = format!("127.0.0.1:{port}");
-    let socket_addr: SocketAddr = match bind_addr.parse() {
-        Ok(addr) => addr,
-        Err(e) => {
-            eprintln!("[REST API] Błąd adresu {bind_addr}: {e}");
-            return;
-        }
-    };
+    let socket_addr: SocketAddr = bind_addr.parse().map_err(|e| {
+        eprintln!("[REST API] Błąd adresu {bind_addr}: {e}");
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{e}"))
+    })?;
 
     if let Err(e) = validate_bind_policy(&socket_addr.ip(), &state.api_key) {
         eprintln!("[REST API] Odmowa uruchomienia serwera: {e}");
-        return;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            e.to_string(),
+        ));
     }
 
-    let app = build_api_router(state);
+    tokio::net::TcpListener::bind(&bind_addr).await.map_err(|e| {
+        eprintln!(
+            "[REST API] Nie można uruchomić serwera na {bind_addr}: {e}. Zmień port w menu Narzędzia -> REST API lub zwolnij port."
+        );
+        e
+    })
+}
 
-    let listener = match tokio::net::TcpListener::bind(&bind_addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!(
-                "[REST API] Nie można uruchomić serwera na {bind_addr}: {e}.                 Zmień port w menu Narzędzia -> REST API lub zwolnij port."
-            );
-            return;
-        }
-    };
+/// Obsługuje REST API na `listener`, aż `shutdown` się zakończy. Po sygnale serwer przestaje
+/// przyjmować połączenia i zamyka gniazdo nasłuchujące (H-03).
+pub async fn serve_api_until<F>(listener: tokio::net::TcpListener, state: ApiState, shutdown: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let bind_addr = listener
+        .local_addr()
+        .map_or_else(|_| "127.0.0.1".to_string(), |a| a.to_string());
     eprintln!("[REST API] Serwer uruchomiony na http://{bind_addr}");
     eprintln!(
         "[REST API] Wymagany nagłówek uwierzytelniający X-Api-Key (patrz Narzędzia -> REST API)."
     );
+    let app = build_api_router(state);
     if let Err(e) = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown)
     .await
     {
         eprintln!("[REST API] Błąd serwera: {e}");
+    }
+}
+
+/// Uchwyt działającego serwera REST API (H-03).
+///
+/// Wyłączenie API w menu albo restart z nowymi ustawieniami zatrzymuje poprzedni serwer
+/// i zwalnia jego port, zanim powstanie nowy (brak `AddrInUse`).
+pub struct RestApiServerHandle {
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl RestApiServerHandle {
+    /// Uruchamia REST API na `127.0.0.1:port` w osobnym zadaniu. Poprzedni serwer
+    /// (`previous`) jest najpierw zatrzymywany, aby zwolnił port.
+    pub fn spawn(state: ApiState, port: u16, previous: Option<Self>) -> Self {
+        let (shutdown, signal) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            if let Some(previous) = previous {
+                previous.stop(Duration::from_secs(2)).await;
+            }
+            if let Ok(listener) = bind_api_listener(&state, port).await {
+                serve_api_until(listener, state, async {
+                    let _ = signal.await;
+                })
+                .await;
+            }
+        });
+        Self {
+            shutdown: Some(shutdown),
+            task,
+        }
+    }
+
+    /// Uruchamia REST API na już otwartym gnieździe.
+    pub fn serve(listener: tokio::net::TcpListener, state: ApiState) -> Self {
+        let (shutdown, signal) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(serve_api_until(listener, state, async {
+            let _ = signal.await;
+        }));
+        Self {
+            shutdown: Some(shutdown),
+            task,
+        }
+    }
+
+    /// Zatrzymuje serwer: sygnał łagodnego zamknięcia, a po `timeout` przerwanie zadania
+    /// (np. gdy klient WebSocket nie rozłącza się sam). Po powrocie port jest wolny.
+    pub async fn stop(mut self, timeout: Duration) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        if tokio::time::timeout(timeout, &mut self.task).await.is_err() {
+            self.task.abort();
+            let _ = (&mut self.task).await;
+        }
     }
 }
 
@@ -1446,7 +1538,8 @@ async fn post_rig_control(
         req.vfo = Some(validate_vfo_str(vfo)?.to_string());
     }
 
-    if let Some(ref rt) = state.cat_runtime {
+    let cat_runtime = state.current_cat_runtime().await;
+    if let Some(ref rt) = cat_runtime {
         let snap = rt.snapshot();
         let target_rig = snap
             .active_tx
@@ -1566,7 +1659,8 @@ async fn post_rig_control(
 }
 
 async fn get_rigs_list(State(state): State<ApiState>) -> Json<Vec<RigSummaryResponse>> {
-    if let Some(ref rt) = state.cat_runtime {
+    let cat_runtime = state.current_cat_runtime().await;
+    if let Some(ref rt) = cat_runtime {
         let snap = rt.snapshot();
         let active_rx_id = snap.active_rx.as_ref().map(|r| &r.rig_id);
         let active_tx_id = match snap.tx_state {
@@ -1613,7 +1707,8 @@ async fn get_rig_by_id(
     Path(rig_id_str): Path<String>,
 ) -> Result<Json<RigDetailResponse>, (StatusCode, String)> {
     let rig_id = validate_rig_id_str(&rig_id_str)?;
-    if let Some(ref rt) = state.cat_runtime {
+    let cat_runtime = state.current_cat_runtime().await;
+    if let Some(ref rt) = cat_runtime {
         let snap = rt.snapshot();
         let svc = snap
             .rigs
@@ -1662,7 +1757,8 @@ async fn get_rig_state_by_id(
     Path(rig_id_str): Path<String>,
 ) -> Result<Json<RigStateResponse>, (StatusCode, String)> {
     let rig_id = validate_rig_id_str(&rig_id_str)?;
-    if let Some(ref rt) = state.cat_runtime {
+    let cat_runtime = state.current_cat_runtime().await;
+    if let Some(ref rt) = cat_runtime {
         let snap = rt.snapshot();
         let svc = snap
             .rigs
@@ -1727,7 +1823,8 @@ async fn get_rig_capabilities_by_id(
     Path(rig_id_str): Path<String>,
 ) -> Result<Json<RigCapabilitiesResponse>, (StatusCode, String)> {
     let rig_id = validate_rig_id_str(&rig_id_str)?;
-    if let Some(ref rt) = state.cat_runtime {
+    let cat_runtime = state.current_cat_runtime().await;
+    if let Some(ref rt) = cat_runtime {
         let snap = rt.snapshot();
         let svc = snap
             .rigs
@@ -1770,7 +1867,8 @@ async fn put_rig_frequency(
     let rig_id = validate_rig_id_str(&rig_id_str)?;
     validate_frequency_hz(req.frequency_hz)?;
 
-    if let Some(ref rt) = state.cat_runtime {
+    let cat_runtime = state.current_cat_runtime().await;
+    if let Some(ref rt) = cat_runtime {
         let snap = rt.snapshot();
         let svc = snap
             .rigs
@@ -1821,7 +1919,8 @@ async fn put_rig_mode(
     let mode_str = validate_mode_str(&req.mode)?;
     let passband = req.passband_hz.unwrap_or(0);
 
-    if let Some(ref rt) = state.cat_runtime {
+    let cat_runtime = state.current_cat_runtime().await;
+    if let Some(ref rt) = cat_runtime {
         let snap = rt.snapshot();
         let svc = snap
             .rigs
@@ -1876,7 +1975,8 @@ async fn put_rig_ptt(
 ) -> Result<StatusCode, (StatusCode, String)> {
     let rig_id = validate_rig_id_str(&rig_id_str)?;
 
-    if let Some(ref rt) = state.cat_runtime {
+    let cat_runtime = state.current_cat_runtime().await;
+    if let Some(ref rt) = cat_runtime {
         let snap = rt.snapshot();
         let svc = snap
             .rigs
@@ -3578,6 +3678,57 @@ mod tests {
             "a rejected request changes nothing"
         );
         assert!(!rig.vfo.contains(';') && !rig.mode.contains(';'));
+    }
+
+    /// H-03: API uruchomione przed startem CAT obsługuje radio z runtime opublikowanego
+    /// później we wspólnym slocie, a nie pusty runtime z chwili uruchomienia serwera.
+    #[tokio::test]
+    async fn rest_api_follows_the_runtime_published_after_it_started() {
+        let slot = crate::cat::runtime::shared_runtime(CatRuntime::new());
+        let app = build_api_router(test_api_state().with_shared_cat_runtime(slot.clone()));
+        let tune = || {
+            rig_request(
+                Method::PUT,
+                "/api/v1/rigs/rig-1/frequency",
+                &serde_json::json!({ "frequency_hz": 7_000_000 }),
+            )
+        };
+        assert_eq!(
+            call_router(&app, tune()).await.status(),
+            StatusCode::NOT_FOUND
+        );
+
+        let (runtime, _rig, log) = crate::cat::test_support::counting_runtime(true).await;
+        *slot.write().await = runtime;
+        assert_eq!(
+            call_router(&app, tune()).await.status(),
+            StatusCode::NO_CONTENT
+        );
+        assert!(
+            crate::cat::test_support::wait_for_entry(&log, "SetFrequency(7000000)").await,
+            "{:?}",
+            log.lock().unwrap()
+        );
+    }
+
+    /// H-03: zatrzymany serwer REST zwalnia port, więc ponowne włączenie API na tym samym
+    /// porcie nie kończy się `AddrInUse`.
+    #[tokio::test]
+    async fn rest_api_server_stop_frees_its_port() {
+        let state = test_api_state();
+        let listener = bind_api_listener(&state, 0).await.expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let server = RestApiServerHandle::serve(listener, state.clone());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        server.stop(Duration::from_secs(2)).await;
+
+        let again = bind_api_listener(&state, port).await;
+        assert!(
+            again.is_ok(),
+            "port {port} must be free after stop: {again:?}"
+        );
+        let restarted = RestApiServerHandle::serve(again.unwrap(), state);
+        restarted.stop(Duration::from_secs(2)).await;
     }
 
     /// B-08: a release that the rig does not confirm is an error, never `ptt: false`.

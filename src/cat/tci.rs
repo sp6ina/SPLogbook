@@ -53,9 +53,10 @@ pub enum TciMessage {
     XitOffset { receiver: u8, offset_hz: i32 },
     /// Poziom wysterowania / mocy RF w procentach (`drive:receiver,value;`).
     Drive { receiver: u8, value: u32 },
-    /// Spot DX na wodospadzie SDR (`spot:callsign,freq_hz,color,text;`).
+    /// Spot DX na wodospadzie SDR (TCI 2.1: `spot:callsign,mode,frequency,ARGB,text;`).
     Spot {
         callsign: String,
+        mode: String,
         freq_hz: u64,
         color: u32,
         text: String,
@@ -473,27 +474,22 @@ impl TciCodec {
         }
 
         if let Some(rest) = trimmed.strip_prefix("spot:") {
-            let parts: Vec<&str> = rest.split(',').collect();
-            if parts.len() >= 4 {
-                let callsign = parts[0].to_string();
-                let freq_hz = parts[1]
-                    .trim()
-                    .parse::<u64>()
-                    .map_err(|e| RigError::Protocol {
-                        detail: format!("invalid frequency in spot: {e}"),
-                    })?;
-                let color = parts[2].trim().parse::<u32>().unwrap_or(0xFF00_FF00);
-                let text = parts[3].to_string();
+            // TCI 2.1: `SPOT:callsign,mode,frequency,ARGB,text;` — polecenie wysyłane
+            // wyłącznie przez klienta. Serwer zgodny ze specyfikacją go nie odsyła, a ramka
+            // niezgodna z formatem jest ignorowana (`Unknown`), zamiast zrywać sesję (H-02).
+            let parts: Vec<&str> = rest.splitn(5, ',').collect();
+            if let [callsign, mode, freq, color, text] = parts.as_slice()
+                && let Ok(freq_hz) = freq.trim().parse::<u64>()
+            {
                 return Ok(TciMessage::Spot {
-                    callsign,
+                    callsign: callsign.trim().to_string(),
+                    mode: mode.trim().to_string(),
                     freq_hz,
-                    color,
-                    text,
+                    color: color.trim().parse::<u32>().unwrap_or(0xFF00_FF00),
+                    text: (*text).to_string(),
                 });
             }
-            return Err(RigError::Protocol {
-                detail: format!("spot instruction requires at least 4 arguments: '{trimmed}'"),
-            });
+            return Ok(TciMessage::Unknown(trimmed.to_string()));
         }
 
         if let Some(rest) = trimmed.strip_prefix("cw_macros:") {
@@ -1006,15 +1002,30 @@ impl TciBackend {
         let send_fut = stream.send(tokio_tungstenite::tungstenite::Message::Text(
             frame_text.into(),
         ));
-        if (tokio::time::timeout(self.send_timeout, send_fut).await).is_err() {
-            self.ws_stream = None;
-            self.handshake_completed = false;
-            self.state.connected = false;
-            self.state.ptt = false;
-            return Err(RigError::Timeout {
-                endpoint: self.endpoint.clone(),
-                operation: "execute_set_ptt_send",
-            });
+        // Oba poziomy wyniku: przekroczenie czasu oraz błąd samego wysłania ramki (np. gniazdo
+        // zamknięte przez serwer) — żaden nie jest traktowany jak wysłane polecenie (H-02).
+        match tokio::time::timeout(self.send_timeout, send_fut).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                self.ws_stream = None;
+                self.handshake_completed = false;
+                self.state.connected = false;
+                self.state.ptt = false;
+                return Err(RigError::Connect {
+                    endpoint: self.endpoint.clone(),
+                    detail: format!("PTT frame could not be sent: {e}"),
+                });
+            }
+            Err(_) => {
+                self.ws_stream = None;
+                self.handshake_completed = false;
+                self.state.connected = false;
+                self.state.ptt = false;
+                return Err(RigError::Timeout {
+                    endpoint: self.endpoint.clone(),
+                    operation: "execute_set_ptt_send",
+                });
+            }
         }
 
         let deadline = tokio::time::Instant::now() + self.send_timeout;
@@ -1423,6 +1434,44 @@ impl RigBackend for TciBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// H-02: TCI 2.1 opisuje `SPOT:callsign,mode,frequency,ARGB,text;` jako polecenie
+    /// wysyłane wyłącznie przez klienta. Taka ramka od serwera (albo zniekształcona) nie
+    /// może przerwać dekodowania pozostałych instrukcji ani zerwać sesji.
+    #[test]
+    fn tci_spot_frames_never_break_the_frame_or_the_session() {
+        let frame =
+            TciCodec::decode_frame("vfo:0,0,14074000;spot:SP9ABC,CW,14025000,4294916912,CQ;")
+                .expect("a spot from the server never breaks the frame");
+        assert_eq!(frame.len(), 2);
+        let frame = TciCodec::decode_frame("spot:garbage;trx:0,false;")
+            .expect("a malformed spot never breaks the frame");
+        assert!(matches!(frame[0], TciMessage::Unknown(_)));
+        assert!(matches!(frame[1], TciMessage::Trx { .. }));
+
+        // Ramka nadawana przez program jest dekodowana zgodnie ze specyfikacją.
+        let spot = crate::cat::rig::PanadapterSpot {
+            callsign: "SP9ABC".to_string(),
+            rx_hz: 14_025_000,
+            tx_hz: None,
+            mode: Some("CW".to_string()),
+            color_argb: 0xFFFF_3B30,
+            spotter: "SP3XYZ".to_string(),
+            comment: "CQ".to_string(),
+            lifetime_secs: 3600,
+        };
+        let encoded = TciProtocol::cmd_add_spot(&spot);
+        assert_eq!(
+            TciCodec::decode_instruction(encoded.trim_end_matches(';')).unwrap(),
+            TciMessage::Spot {
+                callsign: "SP9ABC".to_string(),
+                mode: "CW".to_string(),
+                freq_hz: 14_025_000,
+                color: 0xFFFF_3B30,
+                text: "CQ de SP3XYZ".to_string(),
+            }
+        );
+    }
 
     #[tokio::test]
     async fn tci_backend_sends_spot_and_clear_frames_to_the_sdr() {

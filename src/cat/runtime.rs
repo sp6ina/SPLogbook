@@ -84,6 +84,22 @@ impl From<RigHubError> for CatRuntimeError {
     }
 }
 
+/// Najwięcej spotów czekających na wysłanie do panoramy SDR; nadmiar jest odrzucany (H-04).
+pub const SPOT_QUEUE_CAPACITY: usize = 32;
+/// Limit czasu jednego spotu: krótki, bo spot nigdy nie może długo trzymać huba przed PTT.
+const SPOT_COMMAND_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Runtime CAT współdzielony przez GUI, REST API i proxy Hamlib (H-03).
+///
+/// GUI publikuje w nim każdy nowo uruchomiony runtime; API i proxy odczytują bieżący runtime
+/// przy każdym poleceniu, więc nie zostają przypięte do instancji już zatrzymanej.
+pub type SharedCatRuntime = Arc<tokio::sync::RwLock<CatRuntime>>;
+
+/// Tworzy współdzielony slot z runtime `runtime`.
+pub fn shared_runtime(runtime: CatRuntime) -> SharedCatRuntime {
+    Arc::new(tokio::sync::RwLock::new(runtime))
+}
+
 /// Centralny komponent aplikacyjny zarządzający warstwą wykonawczą CAT.
 #[derive(Clone)]
 pub struct CatRuntime {
@@ -94,6 +110,8 @@ pub struct CatRuntime {
     sync_handle: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     sync_panic_observed: Arc<AtomicBool>,
     wake_signal: Arc<std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    /// Ograniczona kolejka spotów dla panoramy SDR (H-04); zadanie powstaje przy pierwszym spocie.
+    spot_queue: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::Sender<RigCommand>>>>,
 }
 
 impl Default for CatRuntime {
@@ -117,6 +135,7 @@ impl CatRuntime {
             sync_handle: Arc::new(std::sync::Mutex::new(None)),
             sync_panic_observed: Arc::new(AtomicBool::new(false)),
             wake_signal: Arc::new(std::sync::Mutex::new(None)),
+            spot_queue: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -134,6 +153,7 @@ impl CatRuntime {
             sync_handle: Arc::new(std::sync::Mutex::new(None)),
             sync_panic_observed: Arc::new(AtomicBool::new(false)),
             wake_signal: Arc::new(std::sync::Mutex::new(None)),
+            spot_queue: Arc::new(std::sync::Mutex::new(None)),
         };
 
         runtime.spawn_sync_loop(event_rx);
@@ -220,6 +240,7 @@ impl CatRuntime {
             sync_handle: Arc::new(std::sync::Mutex::new(None)),
             sync_panic_observed: Arc::new(AtomicBool::new(false)),
             wake_signal: Arc::new(std::sync::Mutex::new(None)),
+            spot_queue: Arc::new(std::sync::Mutex::new(None)),
         };
 
         // Uruchomienie pętli synchronizującej snapshot i zdarzenia
@@ -290,7 +311,9 @@ impl CatRuntime {
         let snapshot_cache = Arc::clone(&self.snapshot);
         let hub_ref = Arc::clone(&self.hub);
         let event_tx = self.event_tx.clone();
-        let shutting_down = Arc::clone(&self.shutting_down);
+        // Słaby uchwyt: pętla nie podtrzymuje życia runtime. `Drop` ostatniego uchwytu
+        // widzi wtedy jedyną silną referencję, a pętla kończy się, gdy uchwytów już nie ma (H-04).
+        let shutting_down = Arc::downgrade(&self.shutting_down);
         let panic_observed = Arc::clone(&self.sync_panic_observed);
         let wake_signal = Arc::clone(&self.wake_signal);
 
@@ -300,7 +323,10 @@ impl CatRuntime {
                 let mut ticker = tokio::time::interval(Duration::from_millis(100));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-                while !shutting_down.load(Ordering::Relaxed) {
+                while shutting_down
+                    .upgrade()
+                    .is_some_and(|flag| !flag.load(Ordering::Relaxed))
+                {
                     tokio::select! {
                         event_res = hub_event_rx.recv() => {
                             match event_res {
@@ -423,6 +449,37 @@ impl CatRuntime {
                 log::warn!("[CatRuntime] Błąd przestawienia VFO: {e}");
             }
         });
+    }
+
+    /// Przekazuje spot (albo czyszczenie spotów) do panoramy aktywnego radia przez
+    /// ograniczoną kolejkę (H-04).
+    ///
+    /// Jedno zadanie wysyła spoty po kolei, więc na blokadę huba czeka naraz najwyżej jeden
+    /// spot, a zwolnienie PTT nie stoi w kolejce za setkami zadań. Spot ponad
+    /// [`SPOT_QUEUE_CAPACITY`] jest odrzucany (`false`). Zadanie trzyma hub słabą referencją
+    /// i kończy się razem z ostatnim uchwytem runtime.
+    pub fn show_spot(&self, cmd: RigCommand) -> bool {
+        let mut queue = self
+            .spot_queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sender = queue.get_or_insert_with(|| {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<RigCommand>(SPOT_QUEUE_CAPACITY);
+            let hub_ref = Arc::downgrade(&self.hub);
+            tokio::spawn(async move {
+                while let Some(cmd) = rx.recv().await {
+                    let Some(hub) = hub_ref.upgrade() else {
+                        break;
+                    };
+                    let mut hub = hub.lock().await;
+                    if let Err(e) = hub.execute_on_active_rx(cmd, SPOT_COMMAND_TIMEOUT).await {
+                        log::debug!("[CatRuntime] Spot nie trafił na panoramę: {e}");
+                    }
+                }
+            });
+            tx
+        });
+        sender.try_send(cmd).is_ok()
     }
 
     /// Asynchronicznie przesyła dowolne polecenie [`RigCommand`] do aktywnego celu odbiorczego.
@@ -610,5 +667,128 @@ impl Drop for CatRuntime {
                 jh.abort();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cat::backend::{BoxFuture, CatBackendKind, RigBackend};
+    use crate::cat::rig::{PanadapterSpot, RigCapabilities, RigError, RigState};
+
+    /// Radio SDR, którego panorama długo obsługuje każdy spot (zdegradowany backend).
+    struct SlowSpotRig {
+        ptt: bool,
+    }
+
+    impl RigBackend for SlowSpotRig {
+        fn kind(&self) -> CatBackendKind {
+            CatBackendKind::Tci
+        }
+        fn capabilities(&self) -> RigCapabilities {
+            RigCapabilities::all()
+        }
+        fn connect(&mut self) -> BoxFuture<'_, Result<(), RigError>> {
+            Box::pin(std::future::ready(Ok(())))
+        }
+        fn poll(&mut self) -> BoxFuture<'_, Result<RigState, RigError>> {
+            let st = RigState {
+                ptt: self.ptt,
+                connected: true,
+                ..Default::default()
+            };
+            Box::pin(std::future::ready(Ok(st)))
+        }
+        fn execute<'a>(
+            &'a mut self,
+            command: &'a RigCommand,
+        ) -> BoxFuture<'a, Result<(), RigError>> {
+            match command {
+                RigCommand::ShowSpot(_) | RigCommand::ClearSpots => Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    Ok(())
+                }),
+                RigCommand::SetPtt(on) => {
+                    self.ptt = *on;
+                    Box::pin(std::future::ready(Ok(())))
+                }
+                _ => Box::pin(std::future::ready(Ok(()))),
+            }
+        }
+        fn disconnect(&mut self) -> BoxFuture<'_, ()> {
+            Box::pin(std::future::ready(()))
+        }
+    }
+
+    fn spot(n: u32) -> RigCommand {
+        RigCommand::ShowSpot(Box::new(PanadapterSpot {
+            callsign: format!("SP{n}ABC"),
+            rx_hz: 14_025_000 + u64::from(n),
+            tx_hz: None,
+            mode: Some("CW".to_string()),
+            color_argb: 0xFF00_FF00,
+            spotter: String::new(),
+            comment: String::new(),
+            lifetime_secs: 600,
+        }))
+    }
+
+    /// H-04: seria spotów z klastra przy powolnej panoramie jest ograniczona i nie
+    /// odkłada zwolnienia PTT za setkami zadań czekających na hub.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flood_of_spots_is_bounded_and_never_holds_back_the_ptt_release() {
+        let mut hub = RigHub::new();
+        let rig_id = RigId::new("sdr-1").unwrap();
+        let (service, mut handle) = RigService::spawn(
+            rig_id.clone(),
+            Box::new(SlowSpotRig { ptt: false }),
+            Duration::from_millis(20),
+        );
+        let worker = tokio::spawn(service.run());
+        handle.attach_join_handle(worker);
+        hub.register_rig(rig_id.clone(), handle).unwrap();
+        let runtime = CatRuntime::with_hub(hub);
+        runtime.set_active_rx(RigTarget::rig_only(rig_id.clone()));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        runtime
+            .request_tx_confirmed(rig_id.clone(), Duration::from_millis(1500))
+            .await
+            .expect("TX on");
+        let accepted = (0..200).filter(|n| runtime.show_spot(spot(*n))).count();
+        assert!(
+            accepted <= SPOT_QUEUE_CAPACITY + 1,
+            "{accepted} spots were queued"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let started = tokio::time::Instant::now();
+        let released = tokio::time::timeout(
+            Duration::from_secs(3),
+            runtime.release_tx_confirmed(rig_id, Duration::from_millis(1500)),
+        )
+        .await;
+        assert!(matches!(released, Ok(Ok(()))), "{released:?}");
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "PTT release waited {:?} behind the spots",
+            started.elapsed()
+        );
+    }
+
+    /// H-04: porzucenie ostatniego uchwytu runtime (bez jawnego `shutdown`) zatrzymuje pętlę
+    /// synchronizacji, a z nią hub, sesje radiowe i porty.
+    #[tokio::test]
+    async fn dropping_the_last_runtime_stops_the_sync_loop_and_frees_the_hub() {
+        let runtime = CatRuntime::with_hub(RigHub::new());
+        let hub = Arc::downgrade(runtime.hub());
+        drop(runtime);
+        for _ in 0..50 {
+            if hub.upgrade().is_none() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the sync loop kept the hub alive after the last runtime was dropped");
     }
 }

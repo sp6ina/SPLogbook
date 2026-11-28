@@ -501,19 +501,15 @@ impl SpLogApp {
             if let Some(srv) = self.cat.proxy_server.take() {
                 srv.stop();
             }
-            let snap = self.cat.runtime.snapshot();
-            let active_rig = snap.active_rx.as_ref().map_or_else(
-                || {
-                    crate::cat::routing::RigId::new("rig-1")
-                        .unwrap_or_else(|_| crate::cat::routing::RigId::hub())
-                },
-                |t| t.rig_id.clone(),
-            );
             let (mut srv, rx) = crate::cat::server::HamlibProxyServer::new(
                 self.config.cat_sharing_port,
                 self.cat.shared_state.clone(),
             );
-            srv = srv.with_runtime(self.cat.runtime.clone(), active_rig);
+            // Wspólny slot runtime (H-03): proxy uruchomione przed startem CAT albo po jego
+            // restarcie korzysta z bieżącego runtime. Radio sesji ustala się przy pierwszym
+            // poleceniu klienta (aktywny cel nadawczy, inaczej odbiorczy).
+            self.publish_cat_runtime();
+            srv = srv.with_shared_runtime(self.runtime.cat_runtime_slot.clone(), None);
             let srv_arc = std::sync::Arc::new(srv);
             self.cat.proxy_server = Some(srv_arc.clone());
             self.cat.proxy_rx = Some(rx);
