@@ -42,6 +42,26 @@ impl NoticeSender {
     }
 }
 
+/// Na czym pracuje dziennik (B-05).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum LogStorage {
+    /// Plik bazy dziennika.
+    #[default]
+    File,
+    /// Ponowne otwarcie pliku zawiodło: modal blokuje pracę, a baza zastępcza w RAM
+    /// odrzuca każdy zapis do czasu decyzji operatora.
+    ReopenFailed { error: String },
+    /// Operator jawnie wybrał pracę tylko w RAM: trwały baner, kopie na dysk wyłączone.
+    MemoryOnly,
+}
+
+impl LogStorage {
+    #[must_use]
+    pub fn is_file(&self) -> bool {
+        matches!(self, Self::File)
+    }
+}
+
 /// Stan kopii zapasowych w trakcie pracy programu.
 pub struct BackupRuntime {
     /// Moment ostatniej próby kopii okresowej (start programu liczy się jak próba).
@@ -54,6 +74,8 @@ pub struct BackupRuntime {
     pub done_rx: std::sync::mpsc::Receiver<crate::core::backup::DbFingerprint>,
     /// Znacznik sesji (tylko w programie, nie w testach).
     pub session_marker: Option<crate::core::backup::SessionMarker>,
+    /// Plik bazy, stan błędu po nieudanym ponownym otwarciu albo jawny tryb tylko-RAM.
+    pub storage: LogStorage,
 }
 
 impl Default for BackupRuntime {
@@ -66,6 +88,7 @@ impl Default for BackupRuntime {
             done_tx,
             done_rx,
             session_marker: None,
+            storage: LogStorage::File,
         }
     }
 }

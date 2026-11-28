@@ -11,6 +11,9 @@ pub struct AppPaths {
     pub config_file_path: PathBuf,
     pub active_db_path: PathBuf,
     pub secret_store_id: String,
+    /// Tryb awaryjny konfiguracji (H-07): `station_config.json` nie jest zapisywany
+    /// automatycznie, dopóki operator jawnie nie zapisze ustawień.
+    pub config_auto_save_disabled: bool,
 }
 
 impl AppPaths {
@@ -23,6 +26,7 @@ impl AppPaths {
             config_file_path,
             active_db_path,
             secret_store_id,
+            config_auto_save_disabled: false,
         }
     }
 }
@@ -37,5 +41,6 @@ mod tests {
         assert_eq!(paths.config_file_path.as_os_str().len(), 0);
         assert_eq!(paths.active_db_path.as_os_str().len(), 0);
         assert_eq!(paths.secret_store_id, "");
+        assert!(!paths.config_auto_save_disabled);
     }
 }

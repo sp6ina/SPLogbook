@@ -16,6 +16,10 @@ impl SpLogApp {
             || self.gui.chrome.show_user_manual
             || self.gui.chrome.show_welcome_wizard
             || self.gui.dialogs.csv_export_dialog.is_open
+            || matches!(
+                self.runtime.backup.storage,
+                crate::gui::state::runtime::LogStorage::ReopenFailed { .. }
+            )
             || ctx.memory(|m| m.has_focus(egui::Id::new("modal_dialog_focus")))
     }
 
@@ -225,7 +229,7 @@ impl SpLogApp {
                     self.gui.chrome.command_palette_query.clear();
                     self.gui.chrome.command_palette_selected = 0;
                 }
-                AppAction::SaveConfig => self.save_station_config(),
+                AppAction::SaveConfig => self.save_station_config_explicitly(),
                 AppAction::QuitApp => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 AppAction::FocusFilter => {
                     self.gui.dialogs.advanced_filter_dialog.is_open = true;

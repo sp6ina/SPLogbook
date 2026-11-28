@@ -1935,7 +1935,9 @@ impl AppConfig {
         }
     }
 
-    pub fn load_from_file(path: &std::path::Path) -> Result<Self, std::io::Error> {
+    pub fn load_from_file(
+        path: &std::path::Path,
+    ) -> Result<Self, super::credentials::ConfigLoadError> {
         Self::load_with_store(path, &super::credentials::SystemCredentialStore)
     }
 

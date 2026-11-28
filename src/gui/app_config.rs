@@ -121,8 +121,44 @@ impl SpLogApp {
         self.snapshot_config()
     }
 
+    /// Jawny zapis ustawień (Ctrl+S, pasek trybu awaryjnego, koniec kreatora). W trybie
+    /// awaryjnym konfiguracji najpierw pyta, czy nadpisać plik (H-07).
+    pub fn save_station_config_explicitly(&mut self) {
+        if !self.paths.config_auto_save_disabled {
+            self.save_station_config();
+        } else if self.confirm_config_overwrite() {
+            self.save_station_config_after_recovery();
+        }
+    }
+
+    /// Kończy tryb awaryjny konfiguracji po zgodzie operatora i zapisuje ustawienia.
+    pub fn save_station_config_after_recovery(&mut self) {
+        self.paths.config_auto_save_disabled = false;
+        self.save_station_config();
+    }
+
+    fn confirm_config_overwrite(&self) -> bool {
+        let lang = self.gui.appearance.language;
+        let answer = rfd::MessageDialog::new()
+            .set_title(tr(key::CONFIG_RECOVERY_CONFIRM_TITLE, lang))
+            .set_description(
+                Msg::new(key::CONFIG_RECOVERY_CONFIRM_BODY)
+                    .arg("path", self.paths.config_file_path.display())
+                    .text(lang),
+            )
+            .set_level(rfd::MessageLevel::Warning)
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        matches!(answer, rfd::MessageDialogResult::Yes)
+    }
+
     pub fn save_station_config(&mut self) {
         let mut cfg = self.snapshot_config();
+        // H-07: w trybie awaryjnym plik czeka na jawny zapis operatora; zmiany są w pamięci.
+        if self.paths.config_auto_save_disabled {
+            self.config = cfg;
+            return;
+        }
         if let Err(e) = cfg.save_to_file(&self.paths.config_file_path) {
             self.report_error(
                 Msg::new(key::CONFIG_SAVE_ERROR)

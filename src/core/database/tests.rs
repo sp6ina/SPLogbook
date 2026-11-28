@@ -1448,6 +1448,37 @@ fn validate_schema_rejects_future_version() {
 }
 
 #[test]
+fn opening_a_newer_database_leaves_the_file_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("newer.db");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_version (
+                version INTEGER NOT NULL,
+                applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            INSERT INTO schema_version (version) VALUES (99);
+            CREATE TABLE qso_records (id INTEGER PRIMARY KEY, callsign TEXT NOT NULL);
+            INSERT INTO qso_records (callsign) VALUES ('SP6INA');",
+        )
+        .unwrap();
+    }
+    let before = std::fs::read(&db_path).unwrap();
+
+    let res = LogDatabase::open(&db_path);
+
+    assert!(matches!(res, Err(rusqlite::Error::InvalidQuery)));
+    assert_eq!(
+        std::fs::read(&db_path).unwrap(),
+        before,
+        "no WAL switch, migration or table creation touched the file"
+    );
+    assert!(!dir.path().join("newer.db-wal").exists());
+    assert!(!dir.path().join("newer.db-shm").exists());
+}
+
+#[test]
 fn validate_schema_reports_missing_table() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("missing_table.db");

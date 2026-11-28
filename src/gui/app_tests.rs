@@ -4313,6 +4313,12 @@ fn s5_restore_from_backup_replaces_the_log_and_keeps_a_copy_of_the_previous_stat
     let temp = tempfile::tempdir().unwrap();
     let mut app = s5_file_backed_app(temp.path());
     app.run_manual_backup();
+    s5_wait_until(|| {
+        !app.runtime
+            .backup
+            .in_flight
+            .load(std::sync::atomic::Ordering::Acquire)
+    });
     let backup = s5_backups(temp.path(), "log_backup_").remove(0);
 
     app.services
@@ -4338,8 +4344,13 @@ fn s5_restore_from_backup_replaces_the_log_and_keeps_a_copy_of_the_previous_stat
         .unwrap();
     assert_eq!(count, 1, "the reopened database is the restored one");
     assert_eq!(
-        s5_backups(temp.path(), "log_backup_").len(),
-        2,
+        s5_backups(temp.path(), "log_backup_"),
+        vec![backup],
+        "regular backups are left as they were"
+    );
+    assert_eq!(
+        s17c_pre_restore(temp.path()).len(),
+        1,
         "the state before the restore was saved first"
     );
     assert_eq!(
@@ -6206,4 +6217,544 @@ async fn s17a_plugin_voice_never_keys_ptt_without_authorization() {
         "{:?}",
         log.lock().unwrap()
     );
+}
+
+// ======================================================================================
+// STAGE-V140-S17C: przywracanie kopii, stan błędu bazy, tryb awaryjny konfiguracji
+// (B-04, B-05, H-06, H-07)
+// ======================================================================================
+
+fn s17c_count_qsos(app: &SpLogApp) -> i64 {
+    app.services
+        .log_db
+        .lock()
+        .unwrap()
+        .raw_conn()
+        .query_row("SELECT COUNT(*) FROM qso_records", [], |r| r.get(0))
+        .unwrap()
+}
+
+fn s17c_count_qsos_in(path: &std::path::Path) -> i64 {
+    rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM qso_records", [], |r| r.get(0))
+        .unwrap()
+}
+
+fn s17c_pre_restore(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir.join("backups").join("pre-restore")) else {
+        return Vec::new();
+    };
+    let mut found: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    found.sort();
+    found
+}
+
+fn s17c_latest_toast(app: &SpLogApp) -> Option<(crate::gui::state::ToastSeverity, String)> {
+    app.gui
+        .chrome
+        .toasts
+        .latest()
+        .map(|t| (t.severity, t.message.clone()))
+}
+
+fn s17c_insert(app: &SpLogApp, call: &str) -> rusqlite::Result<i64> {
+    app.services
+        .log_db
+        .lock()
+        .unwrap()
+        .insert_qso(&QsoRecord::new(call, "40m", "SSB"))
+}
+
+fn s17c_reopen_fails(_: &std::path::Path) -> rusqlite::Result<LogDatabase> {
+    Err(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+        Some("locked by another process".to_string()),
+    ))
+}
+
+#[test]
+fn s17c_restore_of_the_oldest_backup_with_keep_two_keeps_every_copy() {
+    use crate::core::backup::BackupManager;
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = s5_file_backed_app(temp.path());
+    app.config.backup.keep = 2;
+    let db_path = temp.path().join("log.db");
+    let dir = temp.path().join("backups");
+    let oldest = BackupManager::backup_database_keeping(&db_path, &dir, 2).unwrap();
+    s17c_insert(&app, "DL1ABC").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let newest = BackupManager::backup_database_keeping(&db_path, &dir, 2).unwrap();
+    s17c_insert(&app, "OK1XYZ").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+
+    app.restore_from_backup(&oldest);
+
+    assert_eq!(
+        s17c_latest_toast(&app).map(|t| t.0),
+        Some(crate::gui::state::ToastSeverity::Info),
+        "{:?}",
+        s17c_latest_toast(&app)
+    );
+    assert_eq!(
+        s17c_count_qsos(&app),
+        1,
+        "the oldest backup is the live log"
+    );
+    assert_eq!(app.log_view.recent_qsos.len(), 1);
+    assert_eq!(
+        s5_backups(temp.path(), "log_backup_"),
+        vec![oldest.clone(), newest],
+        "the restore neither consumes the chosen copy nor prunes regular backups"
+    );
+    let saved = s17c_pre_restore(temp.path());
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    assert!(
+        saved[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("log_pre_restore_")
+    );
+    assert_eq!(
+        s17c_count_qsos_in(&saved[0]),
+        3,
+        "the state before the restore"
+    );
+}
+
+#[test]
+fn s17c_restore_replaces_a_corrupt_log_and_quarantines_its_raw_files() {
+    use crate::core::backup::BackupManager;
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source.db");
+    {
+        let db = LogDatabase::open(&source).unwrap();
+        db.insert_qso(&QsoRecord::new("SP6INA", "20m", "CW"))
+            .unwrap();
+    }
+    let backup = BackupManager::backup_database(&source, &temp.path().join("archive")).unwrap();
+
+    // Uszkodzony plik dziennika: program wystartował na tymczasowej bazie w RAM.
+    let db_path = temp.path().join("log.db");
+    let garbage = b"definitely not an SQLite database ".repeat(64);
+    std::fs::write(&db_path, &garbage).unwrap();
+    std::fs::write(temp.path().join("log.db-wal"), b"stale wal").unwrap();
+    std::fs::write(temp.path().join("log.db-shm"), b"stale shm").unwrap();
+    let init = AppInit {
+        config: AppConfig::default(),
+        config_file_path: temp.path().join("station_config.json"),
+        active_db_path: db_path.clone(),
+        shutdown_policy: ShutdownPolicy::None,
+    };
+    let mut app = SpLogApp::for_tests(init, test_deps());
+    app.gui.chrome.show_welcome_wizard = false;
+
+    app.restore_from_backup(&backup);
+
+    assert_eq!(
+        s17c_latest_toast(&app).map(|t| t.0),
+        Some(crate::gui::state::ToastSeverity::Info),
+        "{:?}",
+        s17c_latest_toast(&app)
+    );
+    assert_eq!(s17c_count_qsos(&app), 1);
+    assert_eq!(app.log_view.recent_qsos[0].callsign, "SP6INA");
+    assert_eq!(
+        s17c_count_qsos_in(&db_path),
+        1,
+        "the file is the restored log"
+    );
+    let quarantined = s17c_pre_restore(temp.path());
+    assert_eq!(quarantined.len(), 1, "{quarantined:?}");
+    let q = &quarantined[0];
+    assert!(q.is_dir());
+    assert!(
+        q.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("quarantine_")
+    );
+    assert_eq!(std::fs::read(q.join("log.db")).unwrap(), garbage);
+    assert_eq!(std::fs::read(q.join("log.db-wal")).unwrap(), b"stale wal");
+    assert_eq!(std::fs::read(q.join("log.db-shm")).unwrap(), b"stale shm");
+}
+
+#[test]
+fn s17c_restore_clears_stale_ui_state_and_recovers_upload_checkpoints() {
+    use crate::cloud::upload_plan::{JournalId, SelectionPolicy, UploadPlan, UploadTarget};
+    use crate::core::backup::BackupManager;
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = s5_file_backed_app(temp.path());
+    let db_path = temp.path().join("log.db");
+    // Upload przerwany w locie w chwili wykonania kopii.
+    let plan_id = {
+        let db = app.services.log_db.lock().unwrap();
+        for call in ["DL1AA", "DL2BB"] {
+            db.insert_qso(&QsoRecord::new(call, "20m", "CW")).unwrap();
+        }
+        let journal = JournalId::new(&app.active_journal.id).unwrap();
+        let target = UploadTarget::Lotw;
+        let records = db
+            .select_upload_candidates_for_journal(&journal, target)
+            .unwrap();
+        let plan = UploadPlan::build(
+            target,
+            journal,
+            SelectionPolicy::PendingOnly,
+            "attempt-s17c",
+            1_700_000_000,
+            records,
+            500,
+        )
+        .unwrap();
+        db.open_or_create_upload_checkpoint(&plan).unwrap();
+        db.prepare_upload_batch(plan.plan_id(), 0, "payload-digest", 100)
+            .unwrap();
+        db.start_upload_batch(plan.plan_id(), 0, 101).unwrap();
+        plan.plan_id().to_string()
+    };
+    let backup = BackupManager::backup_database(&db_path, &temp.path().join("archive")).unwrap();
+    app.rebuild_awards_full();
+
+    // Stan UI wskazujący wiersze dziennika, który zaraz zostanie zastąpiony.
+    let stale = app.log_view.recent_qsos[0].clone();
+    let stale_id = stale.id.unwrap();
+    let action = crate::gui::state::log_view::UndoAction::DeleteSingle {
+        journal_id: app.active_journal.id.clone(),
+        qso: Box::new(stale.clone()),
+    };
+    app.log_view.undo_stack.push_back(action.clone());
+    app.log_view.redo_stack.push_back(action);
+    app.log_view.selected_qso_ids = vec![stale_id];
+    app.log_view.editing_qso = Some(stale.clone());
+    app.log_view.drill_filter = Some(crate::gui::drill_filter::DrillFilter::Band(
+        "20m".to_string(),
+    ));
+    app.duplicates.groups = vec![vec![stale.clone(), stale]];
+    app.duplicates.selected_ids.insert(stale_id);
+    app.online.online_sync_logs.clear();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+
+    app.restore_from_backup(&backup);
+
+    assert_eq!(
+        s17c_latest_toast(&app).map(|t| t.0),
+        Some(crate::gui::state::ToastSeverity::Info),
+        "{:?}",
+        s17c_latest_toast(&app)
+    );
+    assert!(
+        app.log_view.undo_stack.is_empty(),
+        "undo cannot touch the new log"
+    );
+    assert!(app.log_view.redo_stack.is_empty());
+    assert_eq!(app.log_view.selected_qso_ids, Vec::<i64>::new());
+    assert!(app.log_view.editing_qso.is_none());
+    assert!(app.log_view.drill_filter.is_none());
+    assert_eq!(app.duplicates.groups, Vec::<Vec<QsoRecord>>::new());
+    assert!(app.duplicates.selected_ids.is_empty());
+    let batch = app
+        .services
+        .log_db
+        .lock()
+        .unwrap()
+        .load_batch(&plan_id, 0)
+        .unwrap();
+    assert_eq!(
+        batch.state,
+        crate::cloud::upload_checkpoint::BatchState::Unknown,
+        "the in-flight upload of the restored log is recovered as after a restart"
+    );
+    assert_ne!(app.online.online_sync_logs, Vec::<String>::new());
+}
+
+#[test]
+fn s17c_failed_reopen_blocks_logging_until_the_operator_retries() {
+    use crate::core::backup::BackupManager;
+    use crate::gui::state::runtime::LogStorage;
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = s5_file_backed_app(temp.path());
+    app.config.backup.on_exit = true;
+    app.config.backup.with_adif = true;
+    let db_path = temp.path().join("log.db");
+    let backup = BackupManager::backup_database(&db_path, &temp.path().join("archive")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+
+    app.restore_from_backup_with(&backup, s17c_reopen_fails);
+
+    assert!(
+        matches!(app.runtime.backup.storage, LogStorage::ReopenFailed { .. }),
+        "an explicit error state, not a silent in-memory log"
+    );
+    let ctx = egui::Context::default();
+    assert!(
+        app.is_modal_context_open(&ctx),
+        "the error is a blocking modal"
+    );
+    assert!(
+        app.log_view.recent_qsos.is_empty(),
+        "the view no longer shows rows of a log that is closed"
+    );
+    assert!(
+        s17c_insert(&app, "DL1ABC").is_err(),
+        "no QSO lands in RAM before the operator decides"
+    );
+    app.run_manual_backup();
+    s5_wait_until(|| {
+        !app.runtime
+            .backup
+            .in_flight
+            .load(std::sync::atomic::Ordering::Acquire)
+    });
+    app.backup_on_exit();
+    assert_eq!(
+        s5_backups(temp.path(), "log_backup_"),
+        Vec::<std::path::PathBuf>::new()
+    );
+    assert!(
+        s5_backups(temp.path(), "SPLogbook_backup_").is_empty(),
+        "no empty ADIF export replaces real backups"
+    );
+
+    app.retry_log_reopen();
+
+    assert!(matches!(app.runtime.backup.storage, LogStorage::File));
+    assert!(!app.is_modal_context_open(&ctx));
+    assert_eq!(app.log_view.recent_qsos.len(), 1);
+    s17c_insert(&app, "DL1ABC").unwrap();
+    assert_eq!(s17c_count_qsos_in(&db_path), 2, "the QSO is in the file");
+}
+
+#[test]
+fn s17c_retry_does_not_create_an_empty_log_when_the_file_is_gone() {
+    use crate::core::backup::BackupManager;
+    use crate::gui::state::runtime::LogStorage;
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = s5_file_backed_app(temp.path());
+    let db_path = temp.path().join("log.db");
+    let backup = BackupManager::backup_database(&db_path, &temp.path().join("archive")).unwrap();
+    app.restore_from_backup_with(&backup, s17c_reopen_fails);
+    std::fs::remove_file(&db_path).unwrap();
+
+    app.retry_log_reopen();
+
+    assert!(matches!(
+        app.runtime.backup.storage,
+        LogStorage::ReopenFailed { .. }
+    ));
+    assert!(
+        !db_path.exists(),
+        "no fresh empty log is created behind the operator"
+    );
+}
+
+#[test]
+fn s17c_memory_only_mode_is_explicit_and_writes_no_backups() {
+    use crate::core::backup::BackupManager;
+    use crate::gui::state::runtime::LogStorage;
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = s5_file_backed_app(temp.path());
+    app.config.backup.on_exit = true;
+    app.config.backup.with_adif = true;
+    app.config.backup.interval_minutes = 1;
+    let db_path = temp.path().join("log.db");
+    let backup = BackupManager::backup_database(&db_path, &temp.path().join("archive")).unwrap();
+    app.restore_from_backup_with(&backup, s17c_reopen_fails);
+
+    app.continue_in_memory_only();
+
+    assert!(matches!(app.runtime.backup.storage, LogStorage::MemoryOnly));
+    let ctx = egui::Context::default();
+    assert!(!app.is_modal_context_open(&ctx));
+    s17c_insert(&app, "DL1ABC").unwrap();
+    app.run_manual_backup();
+    assert_eq!(
+        s17c_latest_toast(&app).map(|t| t.0),
+        Some(crate::gui::state::ToastSeverity::Warning)
+    );
+    let start = app.runtime.backup.last_periodic;
+    app.run_backup_schedule(start + std::time::Duration::from_hours(1));
+    assert!(
+        !app.runtime
+            .backup
+            .in_flight
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
+    app.backup_on_exit();
+    assert_eq!(
+        s5_backups(temp.path(), "log_backup_"),
+        Vec::<std::path::PathBuf>::new()
+    );
+    assert_eq!(
+        s5_backups(temp.path(), "SPLogbook_backup_"),
+        Vec::<std::path::PathBuf>::new()
+    );
+    assert_eq!(
+        s17c_count_qsos_in(&db_path),
+        1,
+        "the file on disk is never touched in memory-only mode"
+    );
+}
+
+#[test]
+fn s17c_session_guard_check_holds_off_a_restore_until_it_finishes() {
+    use crate::core::backup::BackupManager;
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = s5_file_backed_app(temp.path());
+    app.start_session_guard();
+    // Brak backup_on_exit = awaria; znacznik zostaje na dysku.
+    drop(app.runtime.backup.session_marker.take());
+    let db_path = temp.path().join("log.db");
+    let backup = BackupManager::backup_database(&db_path, &temp.path().join("archive")).unwrap();
+
+    let mut next = s5_file_backed_app(temp.path());
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    next.start_session_guard_with(move |db, dir| {
+        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+        BackupManager::backup_after_unclean_shutdown(db, dir)
+    });
+    assert!(
+        next.runtime
+            .backup
+            .in_flight
+            .load(std::sync::atomic::Ordering::Acquire),
+        "the unclean-shutdown check counts as a backup in flight"
+    );
+    next.restore_from_backup(&backup);
+    assert_eq!(
+        s17c_latest_toast(&next).map(|t| t.0),
+        Some(crate::gui::state::ToastSeverity::Warning),
+        "the restore waits for the check"
+    );
+    assert_eq!(
+        s17c_pre_restore(temp.path()),
+        Vec::<std::path::PathBuf>::new()
+    );
+
+    release_tx.send(()).unwrap();
+    s5_wait_until(|| {
+        !next
+            .runtime
+            .backup
+            .in_flight
+            .load(std::sync::atomic::Ordering::Acquire)
+    });
+    assert_eq!(s5_backups(temp.path(), "log_unclean_shutdown_").len(), 1);
+}
+
+#[test]
+fn s17c_manual_backup_runs_off_the_ui_thread() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = s5_file_backed_app(temp.path());
+    app.config.backup.with_adif = true;
+    let db = app.services.log_db.clone();
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _guard = db.lock().unwrap();
+        locked_tx.send(()).unwrap();
+        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+    });
+    locked_rx.recv().unwrap();
+
+    let started = std::time::Instant::now();
+    app.run_manual_backup();
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < std::time::Duration::from_secs(3),
+        "the UI thread does not wait for the backup: {elapsed:?}"
+    );
+    assert!(
+        app.runtime
+            .backup
+            .in_flight
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
+    app.run_manual_backup();
+    assert_eq!(
+        s17c_latest_toast(&app).map(|t| t.0),
+        Some(crate::gui::state::ToastSeverity::Warning),
+        "a second backup waits for the first"
+    );
+    let _ = release_tx.send(());
+    holder.join().unwrap();
+    s5_wait_until(|| {
+        !app.runtime
+            .backup
+            .in_flight
+            .load(std::sync::atomic::Ordering::Acquire)
+    });
+    app.poll_background_notices();
+    assert_eq!(s5_backups(temp.path(), "log_backup_").len(), 1);
+    assert_eq!(s5_backups(temp.path(), "SPLogbook_backup_").len(), 1);
+    assert_eq!(
+        s17c_latest_toast(&app).map(|t| t.0),
+        Some(crate::gui::state::ToastSeverity::Info)
+    );
+}
+
+fn s17c_recovery_app(temp: &std::path::Path) -> (SpLogApp, std::path::PathBuf, Vec<u8>) {
+    let cfg_path = temp.join("station_config.json");
+    let mut stored = AppConfig::default();
+    stored.is_configured = true;
+    stored.station.callsign = "SP6INA".to_string();
+    stored.secret_store_id = "keyring-entry-that-could-not-be-read".to_string();
+    let original = serde_json::to_vec_pretty(&stored).unwrap();
+    std::fs::write(&cfg_path, &original).unwrap();
+
+    let init = AppInit {
+        config: AppConfig::load_without_secrets(&cfg_path).unwrap(),
+        config_file_path: cfg_path.clone(),
+        active_db_path: std::path::PathBuf::from("db.sqlite"),
+        shutdown_policy: ShutdownPolicy::None,
+    };
+    let mut app = SpLogApp::for_tests(init, test_deps());
+    app.gui.chrome.show_welcome_wizard = false;
+    app.paths.config_auto_save_disabled = true;
+    (app, cfg_path, original)
+}
+
+#[test]
+fn s17c_config_recovery_mode_leaves_station_config_untouched() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut app, cfg_path, original) = s17c_recovery_app(temp.path());
+
+    app.config.font_scale = 1.25;
+    app.save_station_config();
+    eframe::App::on_exit(&mut app, None);
+
+    assert_eq!(
+        std::fs::read(&cfg_path).unwrap(),
+        original,
+        "nothing is written before the operator saves the settings"
+    );
+    assert!((app.config.font_scale - 1.25).abs() < f32::EPSILON);
+
+    app.save_station_config_after_recovery();
+
+    assert!(!app.paths.config_auto_save_disabled);
+    let written = AppConfig::load_without_secrets(&cfg_path).unwrap();
+    assert!((written.font_scale - 1.25).abs() < f32::EPSILON);
+}
+
+#[tokio::test]
+async fn s17c_config_recovery_mode_skips_the_first_frame_dock_layout_save() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut app, cfg_path, original) = s17c_recovery_app(temp.path());
+    // Układ doku jeszcze niezapisany: pierwsza klatka zapisuje go (app_layout.rs).
+    app.gui.workspace.last_saved_dock_layout = None;
+
+    let ctx = egui::Context::default();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        app.render_central_workspace(ui);
+    });
+    output.textures_delta.clear();
+
+    assert!(
+        app.gui.workspace.last_saved_dock_layout.is_some(),
+        "the frame stored the dock layout"
+    );
+    assert_eq!(std::fs::read(&cfg_path).unwrap(), original);
 }

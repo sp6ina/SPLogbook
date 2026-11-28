@@ -119,6 +119,33 @@ mod tests {
     }
 
     #[test]
+    fn keyring_failure_and_a_broken_file_are_different_load_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("station_config.json");
+        let store = FakeStore::default();
+        let mut config = AppConfig::default();
+        config.qrz_api_key = "stored-private".into();
+        config.save_with_store(&path, &store).unwrap();
+        store.items.lock().unwrap().clear();
+
+        let keyring = AppConfig::load_with_store(&path, &store).unwrap_err();
+        assert!(keyring.is_credentials(), "{keyring}");
+
+        std::fs::write(&path, b"{ \"station\": ").unwrap();
+        let syntax = AppConfig::load_with_store(&path, &store).unwrap_err();
+        assert!(!syntax.is_credentials(), "{syntax}");
+        assert!(matches!(syntax, ConfigLoadError::Invalid(_)), "{syntax:?}");
+
+        let failing_put = FakeStore {
+            fail_put: true,
+            ..FakeStore::default()
+        };
+        std::fs::write(&path, r#"{"lotw_password":"legacy-private"}"#).unwrap();
+        let migration = AppConfig::load_with_store(&path, &failing_put).unwrap_err();
+        assert!(migration.is_credentials(), "{migration}");
+    }
+
+    #[test]
     fn failed_migration_does_not_overwrite_original() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("station_config.json");
@@ -319,41 +346,81 @@ impl Secrets {
     }
 }
 
+/// Błąd wczytania `station_config.json` (H-07): nieczytelny plik, niepoprawna treść i
+/// niedostępny magazyn poświadczeń to różne sytuacje i różne komunikaty przy starcie.
+#[derive(Debug)]
+pub enum ConfigLoadError {
+    /// Pliku nie da się odczytać z dysku (uprawnienia, blokada).
+    Read(io::Error),
+    /// Plik nie jest poprawną konfiguracją: składnia JSON, wersja schematu, walidacja.
+    Invalid(String),
+    /// Plik jest poprawny, ale magazyn poświadczeń systemu zawiódł.
+    Credentials(io::Error),
+}
+
+impl ConfigLoadError {
+    /// Czy przyczyną jest magazyn poświadczeń, a nie treść pliku.
+    #[must_use]
+    pub fn is_credentials(&self) -> bool {
+        matches!(self, Self::Credentials(_))
+    }
+}
+
+impl std::fmt::Display for ConfigLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read(e) | Self::Credentials(e) => write!(f, "{e}"),
+            Self::Invalid(detail) => write!(f, "{detail}"),
+        }
+    }
+}
+
+impl std::error::Error for ConfigLoadError {}
+
 impl AppConfig {
-    pub(crate) fn load_with_store(path: &Path, store: &impl CredentialStore) -> io::Result<Self> {
+    pub(crate) fn load_with_store(
+        path: &Path,
+        store: &impl CredentialStore,
+    ) -> Result<Self, ConfigLoadError> {
         let data = match std::fs::read_to_string(path) {
             Ok(data) => data,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(e) => return Err(e),
+            Err(e) => return Err(ConfigLoadError::Read(e)),
         };
-        let mut config: Self = serde_json::from_str(&data).map_err(io::Error::other)?;
+        let mut config: Self =
+            serde_json::from_str(&data).map_err(|e| ConfigLoadError::Invalid(e.to_string()))?;
         if config.schema_version > super::station::CURRENT_CONFIG_SCHEMA_VERSION {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "Nieobsługiwana wersja schematu konfiguracji: {}",
-                    config.schema_version
-                ),
-            ));
+            return Err(ConfigLoadError::Invalid(format!(
+                "Nieobsługiwana wersja schematu konfiguracji: {}",
+                config.schema_version
+            )));
         }
         let _ = crate::cat::config::migrate_legacy_cat_config(&mut config);
         config.discard_invalid_bandplan();
         config.normalize_workspace_pages();
         config
             .validate()
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            .map_err(|e| ConfigLoadError::Invalid(e.to_string()))?;
         if !config.secret_store_id.is_empty() {
+            // Niespójny zapis poświadczeń: reszta pliku jest poprawna, więc to problem
+            // poświadczeń (start bez haseł), a nie uszkodzona konfiguracja.
             if !Secrets::from_config(&config).is_empty() {
-                return Err(io::Error::new(
+                return Err(ConfigLoadError::Credentials(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "Konfiguracja zawiera jednocześnie jawne poświadczenia i identyfikator magazynu",
-                ));
+                )));
             }
-            let saved = store.get(path, &config.secret_store_id)?;
-            let secrets: Secrets = serde_json::from_str(&saved).map_err(io::Error::other)?;
+            let saved = store
+                .get(path, &config.secret_store_id)
+                .map_err(ConfigLoadError::Credentials)?;
+            let secrets: Secrets = serde_json::from_str(&saved)
+                .map_err(|e| ConfigLoadError::Credentials(io::Error::other(e)))?;
             secrets.apply(&mut config);
         } else if !Secrets::from_config(&config).is_empty() {
-            config.save_with_store(path, store)?;
+            // Przeniesienie jawnych haseł do magazynu: błąd to problem magazynu poświadczeń.
+            config
+                .save_with_store(path, store)
+                .map_err(ConfigLoadError::Credentials)?;
         }
         Ok(config)
     }

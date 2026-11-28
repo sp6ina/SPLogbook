@@ -369,25 +369,45 @@ fn main() -> Result<(), eframe::Error> {
         );
     }
 
-    let app_config = match AppConfig::load_from_file(&config_file_path) {
-        Ok(config) => config,
+    // H-07: błąd magazynu poświadczeń i nieczytelny plik konfiguracji to różne komunikaty.
+    // Po zgodzie operatora program startuje w trybie awaryjnym: plik na dysku nie jest
+    // zapisywany automatycznie, dopóki operator jawnie nie zapisze ustawień.
+    let (app_config, config_auto_save_disabled) = match AppConfig::load_from_file(&config_file_path)
+    {
+        Ok(config) => (config, false),
         Err(error) => {
-            let message = Msg::new(key::STARTUP_CREDENTIALS_BODY)
+            let credentials = error.is_credentials();
+            let (title, body) = if credentials {
+                (
+                    key::STARTUP_CREDENTIALS_TITLE,
+                    key::STARTUP_CREDENTIALS_BODY,
+                )
+            } else {
+                (
+                    key::STARTUP_CONFIG_INVALID_TITLE,
+                    key::STARTUP_CONFIG_INVALID_BODY,
+                )
+            };
+            let message = Msg::new(body)
                 .arg("path", config_file_path.display())
                 .arg("err", &error)
                 .text(startup_lang);
             log::error!("{message}");
             let should_continue = rfd::MessageDialog::new()
-                .set_title(tr(key::STARTUP_CREDENTIALS_TITLE, startup_lang))
+                .set_title(tr(title, startup_lang))
                 .set_description(&message)
                 .set_level(rfd::MessageLevel::Warning)
                 .set_buttons(rfd::MessageButtons::YesNo)
                 .show();
-            if matches!(should_continue, rfd::MessageDialogResult::Yes) {
-                AppConfig::load_without_secrets(&config_file_path).unwrap_or_default()
-            } else {
+            if !matches!(should_continue, rfd::MessageDialogResult::Yes) {
                 std::process::exit(1);
             }
+            let config = if credentials {
+                AppConfig::load_without_secrets(&config_file_path).unwrap_or_default()
+            } else {
+                AppConfig::default()
+            };
+            (config, true)
         }
     };
 
@@ -434,6 +454,7 @@ fn main() -> Result<(), eframe::Error> {
                 app_config,
                 config_file_path,
                 log_db_path,
+                config_auto_save_disabled,
             )))
         }),
     )

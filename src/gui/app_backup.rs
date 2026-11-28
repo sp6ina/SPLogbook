@@ -3,13 +3,22 @@
 
 //! Kopie zapasowe w trakcie pracy programu (STAGE-V140-S5): okresowe, ręczne, przy
 //! zamknięciu oraz kontrola bazy po nieoczekiwanym zakończeniu poprzedniej sesji.
+//! Przywracanie kopii i jawny stan błędu bazy po nieudanym ponownym otwarciu
+//! (STAGE-V140-S17C: B-04, B-05, H-06).
 
 use super::SpLogApp;
-use crate::core::backup::{BackupError, BackupManager, DbFingerprint, SessionMarker};
-use crate::core::i18n::{Msg, key};
+use crate::core::backup::{
+    BackupError, BackupManager, DbFingerprint, RestoreOutcome, SessionMarker,
+};
+use crate::core::database::LogDatabase;
+use crate::core::i18n::{Msg, key, tr};
 use crate::gui::state::ToastSeverity;
+use crate::gui::state::runtime::LogStorage;
+use crate::gui::theme::{SPACE_SM, ThemeExt};
+use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 /// Katalog kopii zapasowych: `backups/` obok pliku bazy.
@@ -27,10 +36,68 @@ fn file_name(path: &Path) -> String {
         .into_owned()
 }
 
+/// Kopia ADIF dziennika `journal_id`. Błąd odczytu bazy jest zwracany, a nie zamieniany na
+/// pustą kopię.
+fn write_adif_backup(
+    log_db: &Mutex<LogDatabase>,
+    journal_id: &str,
+    callsign: &str,
+    backup_dir: &Path,
+    keep: usize,
+) -> Result<PathBuf, BackupError> {
+    let qsos = log_db
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_all_qsos_for_journal_with_extras(journal_id)
+        .map_err(|e| BackupError::WriteAdif(e.to_string()))?;
+    let adif = crate::core::adif::export_adif(&qsos, "SPLogbook", callsign);
+    BackupManager::backup_adif_keeping(&adif, backup_dir, keep)
+}
+
+/// Otwiera istniejący plik bazy. Brak pliku jest błędem: ponowne otwarcie nigdy nie zakłada
+/// po cichu nowego, pustego dziennika (B-05).
+fn open_existing_log(
+    path: &Path,
+    open: impl FnOnce(&Path) -> rusqlite::Result<LogDatabase>,
+) -> rusqlite::Result<LogDatabase> {
+    if !path.is_file() {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+            Some(format!("{} does not exist", path.display())),
+        ));
+    }
+    open(path)
+}
+
+/// Baza zastępcza na czas podmiany pliku i po nieudanym ponownym otwarciu: w RAM i tylko do
+/// odczytu, więc żadne QSO nie trafia do niej po cichu (B-05).
+fn closed_log_placeholder() -> rusqlite::Result<LogDatabase> {
+    let db = LogDatabase::open_in_memory()?;
+    db.set_query_only(true)?;
+    Ok(db)
+}
+
+/// Decyzja operatora w oknie błędu bazy.
+enum ReopenChoice {
+    Retry,
+    Exit,
+    MemoryOnly,
+}
+
 impl SpLogApp {
     /// Zakłada znacznik sesji. Jeśli poprzednia sesja go nie usunęła, w tle sprawdza
     /// spójność bazy i zapisuje jej kopię, a wynik pokazuje operatorowi.
     pub fn start_session_guard(&mut self) {
+        self.start_session_guard_with(BackupManager::backup_after_unclean_shutdown);
+    }
+
+    /// Jak [`Self::start_session_guard`], z kontrolą bazy podaną z zewnątrz. Kontrola liczy
+    /// się jako kopia w toku (`in_flight`), więc przywracanie i kolejne kopie na nią czekają
+    /// (H-06).
+    pub(crate) fn start_session_guard_with<F>(&mut self, check: F)
+    where
+        F: FnOnce(&Path, &Path) -> Result<PathBuf, BackupError> + Send + 'static,
+    {
         let db_path = self.paths.active_db_path.clone();
         let left_open = match SessionMarker::acquire(&db_path) {
             Ok((marker, left_open)) => {
@@ -45,12 +112,11 @@ impl SpLogApp {
         if !left_open || !db_path.exists() {
             return;
         }
+        let in_flight = self.runtime.backup.in_flight.clone();
+        in_flight.store(true, Ordering::Release);
         let notices = self.runtime.notice_sender();
         std::thread::spawn(move || {
-            let notice = match BackupManager::backup_after_unclean_shutdown(
-                &db_path,
-                &backup_dir_for(&db_path),
-            ) {
+            let notice = match check(&db_path, &backup_dir_for(&db_path)) {
                 Ok(copy) => (
                     ToastSeverity::Warning,
                     Msg::new(key::BACKUP_UNCLEAN_SHUTDOWN_OK).arg("name", file_name(&copy)),
@@ -60,6 +126,7 @@ impl SpLogApp {
                     Msg::new(key::BACKUP_UNCLEAN_SHUTDOWN_FAILED).arg("err", e),
                 ),
             };
+            in_flight.store(false, Ordering::Release);
             notices.send(notice.0, notice.1);
         });
     }
@@ -71,6 +138,9 @@ impl SpLogApp {
         let Some(interval) = self.config.backup.interval() else {
             return;
         };
+        if !self.runtime.backup.storage.is_file() {
+            return;
+        }
         let state = &mut self.runtime.backup;
         if now.saturating_duration_since(state.last_periodic) < interval
             || state.in_flight.load(Ordering::Acquire)
@@ -115,56 +185,75 @@ impl SpLogApp {
         }
     }
 
-    /// Kopia ADIF aktywnego dziennika. Błąd odczytu bazy jest zwracany, a nie
-    /// zamieniany na pustą kopię.
-    fn write_adif_backup(&self, backup_dir: &Path) -> Result<PathBuf, BackupError> {
-        let qsos = {
-            let db = self
-                .services
-                .log_db
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            db.get_all_qsos_for_journal_with_extras(&self.active_journal.id)
-                .map_err(|e| BackupError::WriteAdif(e.to_string()))?
-        };
-        let adif =
-            crate::core::adif::export_adif(&qsos, "SPLogbook", &self.config.station.callsign);
-        BackupManager::backup_adif_keeping(&adif, backup_dir, self.config.backup.keep_count())
-    }
-
-    /// Kopia ręczna (menu): baza i — zgodnie z ustawieniami — ADIF. Każdy błąd jest
-    /// pokazywany operatorowi.
+    /// Kopia ręczna (menu): baza i — zgodnie z ustawieniami — ADIF. Działa w osobnym wątku,
+    /// więc nie blokuje interfejsu (H-06); wynik i każdy błąd trafiają do operatora jako
+    /// powiadomienie.
     pub fn run_manual_backup(&mut self) {
-        let backup_dir = backup_dir_for(&self.paths.active_db_path);
-        match BackupManager::backup_database_keeping(
-            &self.paths.active_db_path,
-            &backup_dir,
-            self.config.backup.keep_count(),
-        ) {
-            Ok(copy) => self.say(Msg::new(key::BACKUP_CREATED_TOAST).arg("name", file_name(&copy))),
-            Err(e) => self.fail(e.msg()),
+        if !self.runtime.backup.storage.is_file() {
+            self.warn(Msg::new(key::BACKUP_MEMORY_ONLY_BLOCKED));
+            return;
         }
-        if self.config.backup.with_adif
-            && let Err(e) = self.write_adif_backup(&backup_dir)
-        {
-            self.fail(Msg::new(key::BACKUP_ADIF_FAILED).arg("err", e));
+        let in_flight = self.runtime.backup.in_flight.clone();
+        if in_flight.swap(true, Ordering::AcqRel) {
+            self.warn(Msg::new(key::BACKUP_MANUAL_BUSY));
+            return;
         }
+        let db_path = self.paths.active_db_path.clone();
+        let backup_dir = backup_dir_for(&db_path);
+        let keep = self.config.backup.keep_count();
+        let adif = self.config.backup.with_adif.then(|| {
+            (
+                self.services.log_db.clone(),
+                self.active_journal.id.clone(),
+                self.config.station.callsign.clone(),
+            )
+        });
+        let notices = self.runtime.notice_sender();
+        std::thread::spawn(move || {
+            match BackupManager::backup_database_keeping(&db_path, &backup_dir, keep) {
+                Ok(copy) => notices.send(
+                    ToastSeverity::Info,
+                    Msg::new(key::BACKUP_CREATED_TOAST).arg("name", file_name(&copy)),
+                ),
+                Err(e) => notices.send(ToastSeverity::Error, e.msg()),
+            }
+            if let Some((log_db, journal_id, callsign)) = adif
+                && let Err(e) =
+                    write_adif_backup(&log_db, &journal_id, &callsign, &backup_dir, keep)
+            {
+                notices.send(
+                    ToastSeverity::Error,
+                    Msg::new(key::BACKUP_ADIF_FAILED).arg("err", e),
+                );
+            }
+            in_flight.store(false, Ordering::Release);
+        });
     }
 
     /// Kopia przy zamknięciu programu i zdjęcie znacznika sesji. GUI już nie istnieje,
-    /// więc błędy trafiają do logu.
+    /// więc błędy trafiają do logu. Gdy dziennik nie pracuje na pliku bazy, nic nie jest
+    /// kopiowane: kopia ADIF pustej bazy w RAM wyparłaby prawdziwe kopie (B-05).
     pub fn backup_on_exit(&mut self) {
-        if self.config.backup.on_exit {
+        if self.config.backup.on_exit && !self.runtime.backup.storage.is_file() {
+            log::warn!("backup on exit skipped: the log is not working on its database file");
+        } else if self.config.backup.on_exit {
             let backup_dir = backup_dir_for(&self.paths.active_db_path);
+            let keep = self.config.backup.keep_count();
             if let Err(e) = BackupManager::backup_database_keeping(
                 &self.paths.active_db_path,
                 &backup_dir,
-                self.config.backup.keep_count(),
+                keep,
             ) {
                 log::error!("backup on exit: {e}");
             }
             if self.config.backup.with_adif
-                && let Err(e) = self.write_adif_backup(&backup_dir)
+                && let Err(e) = write_adif_backup(
+                    &self.services.log_db,
+                    &self.active_journal.id,
+                    &self.config.station.callsign,
+                    &backup_dir,
+                    keep,
+                )
             {
                 log::error!("ADIF backup on exit: {e}");
             }
@@ -204,70 +293,219 @@ impl SpLogApp {
         }
     }
 
-    /// Przywraca bazę z kopii `backup`. Najpierw zapisuje kopię bieżącej bazy, potem
-    /// zamyka połączenie, podmienia plik (z walidacją i wycofaniem w razie błędu),
-    /// otwiera bazę ponownie i przeładowuje aktywny dziennik, dyplomy i SCP.
+    /// Przywraca bazę z kopii `backup`.
     pub fn restore_from_backup(&mut self, backup: &Path) {
+        self.restore_from_backup_with(backup, |path| LogDatabase::open(path));
+    }
+
+    /// Przywracanie z funkcją ponownego otwarcia bazy `reopen` (B-04, B-05, H-06):
+    /// 1. przy otwartej bazie sprawdza wybraną kopię i przygotowuje ją w stagingu,
+    /// 2. zapisuje bieżącą bazę w `backups/pre-restore/` (uszkodzona trafi do kwarantanny),
+    /// 3. zamyka połączenie, podmienia plik (z wycofaniem przy błędzie) i otwiera bazę.
+    ///
+    /// Nieudane ponowne otwarcie przechodzi w jawny, blokujący stan błędu zamiast cichej
+    /// pracy na pustej bazie w RAM.
+    pub(crate) fn restore_from_backup_with(
+        &mut self,
+        backup: &Path,
+        reopen: impl FnOnce(&Path) -> rusqlite::Result<LogDatabase>,
+    ) {
         if self.runtime.backup.in_flight.load(Ordering::Acquire) {
             self.warn(Msg::new(key::BACKUP_RESTORE_BUSY));
             return;
         }
+        if !self.runtime.backup.storage.is_file() {
+            self.warn(Msg::new(key::BACKUP_MEMORY_ONLY_BLOCKED));
+            return;
+        }
         let db_path = self.paths.active_db_path.clone();
-        let safety = match BackupManager::backup_database_keeping(
-            &db_path,
-            &backup_dir_for(&db_path),
-            self.config.backup.keep_count(),
-        ) {
-            Ok(copy) => copy,
-            Err(e) => {
-                self.fail(Msg::new(key::BACKUP_RESTORE_FAILED).arg("err", e));
-                return;
-            }
+        let prepared = match BackupManager::prepare_restore(backup, &db_path) {
+            Ok(prepared) => prepared,
+            Err(e) => return self.fail(Msg::new(key::BACKUP_RESTORE_FAILED).arg("err", e)),
+        };
+        let previous = match BackupManager::save_before_restore(&db_path, &backup_dir_for(&db_path))
+        {
+            Ok(previous) => previous,
+            Err(e) => return self.fail(Msg::new(key::BACKUP_RESTORE_FAILED).arg("err", e)),
         };
 
-        let result = {
+        let (committed, reopened) = {
             let mut db = self
                 .services
                 .log_db
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match crate::core::database::LogDatabase::open_in_memory() {
-                Ok(placeholder) => {
-                    drop(std::mem::replace(&mut *db, placeholder));
-                    let restored = BackupManager::restore_database(backup, &db_path);
-                    match crate::core::database::LogDatabase::open(&db_path) {
-                        Ok(reopened) => {
-                            *db = reopened;
-                            restored.map_err(|e| e.to_string())
-                        }
-                        Err(e) => Err(e.to_string()),
-                    }
+                .unwrap_or_else(PoisonError::into_inner);
+            let placeholder = match closed_log_placeholder() {
+                Ok(placeholder) => placeholder,
+                Err(e) => {
+                    drop(db);
+                    return self.fail(Msg::new(key::BACKUP_RESTORE_FAILED).arg("err", e));
                 }
-                Err(e) => Err(e.to_string()),
-            }
+            };
+            drop(std::mem::replace(&mut *db, placeholder));
+            let committed = prepared.commit(&previous);
+            let reopened = open_existing_log(&db_path, reopen).map(|file_db| *db = file_db);
+            (committed, reopened)
         };
 
-        match result {
-            Ok(()) => {
-                let journal = self
+        if let Err(error) = reopened {
+            let detail = match &committed {
+                Ok(_) => error.to_string(),
+                Err(restore_error) => format!("{restore_error}; {error}"),
+            };
+            self.enter_log_reopen_failure(detail);
+            return;
+        }
+        self.reload_replaced_log();
+        match committed {
+            Ok(outcome) => {
+                let name = file_name(backup);
+                let msg = match outcome {
+                    RestoreOutcome::Saved(copy) => Msg::new(key::BACKUP_RESTORED)
+                        .arg("name", name)
+                        .arg("safety", file_name(&copy)),
+                    RestoreOutcome::Quarantined(dir) => Msg::new(key::BACKUP_RESTORED_QUARANTINED)
+                        .arg("name", name)
+                        .arg("dir", dir.display()),
+                    RestoreOutcome::NoPrevious => {
+                        Msg::new(key::BACKUP_RESTORED_NO_PREVIOUS).arg("name", name)
+                    }
+                };
+                self.say(msg);
+            }
+            Err(e) => self.fail(Msg::new(key::BACKUP_RESTORE_FAILED).arg("err", e)),
+        }
+    }
+
+    /// Po podmianie bazy stan UI wskazujący wiersze poprzedniej bazy jest nieaktualny, a
+    /// przywrócona baza przechodzi to samo odtworzenie checkpointów uploadu co po restarcie
+    /// programu (H-06).
+    fn reload_replaced_log(&mut self) {
+        let view = &mut self.log_view;
+        view.undo_stack.clear();
+        view.redo_stack.clear();
+        view.selected_qso_ids.clear();
+        view.editing_qso = None;
+        view.drill_filter = None;
+        view.confirm_bulk_delete = false;
+        view.invalidate_cache();
+        self.duplicates.groups.clear();
+        self.duplicates.selected_ids.clear();
+        self.duplicates.status = None;
+        self.runtime.backup.last_fingerprint = None;
+
+        let journal = self
+            .services
+            .log_db
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_active_journal();
+        match journal {
+            Ok(journal) => self.active_journal = journal,
+            Err(e) => log::error!("active journal after the log was replaced: {e}"),
+        }
+        if self.runtime.backup.storage.is_file() {
+            crate::gui::online_sync_upload::recover_upload_checkpoints_after_restart(
+                &self.services.log_db,
+                &mut self.online.online_sync_logs,
+                self.gui.appearance.language,
+            );
+        }
+        self.rebuild_awards_full();
+        self.rebuild_scp();
+    }
+
+    /// Ponowne otwarcie bazy zawiodło: blokujący modal z wyborem, a baza zastępcza odrzuca
+    /// każdy zapis do czasu decyzji operatora (B-05).
+    fn enter_log_reopen_failure(&mut self, error: String) {
+        log::error!("the log database could not be reopened: {error}");
+        self.runtime.backup.storage = LogStorage::ReopenFailed { error };
+        self.reload_replaced_log();
+    }
+
+    /// Okno błędu bazy: ponowna próba otwarcia pliku bazy.
+    pub fn retry_log_reopen(&mut self) {
+        if !matches!(self.runtime.backup.storage, LogStorage::ReopenFailed { .. }) {
+            return;
+        }
+        let db_path = self.paths.active_db_path.clone();
+        match open_existing_log(&db_path, |path| LogDatabase::open(path)) {
+            Ok(file_db) => {
+                *self
                     .services
                     .log_db
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .get_active_journal();
-                match journal {
-                    Ok(journal) => self.active_journal = journal,
-                    Err(e) => log::error!("active journal after restore: {e}"),
-                }
-                self.rebuild_awards_full();
-                self.rebuild_scp();
-                self.say(
-                    Msg::new(key::BACKUP_RESTORED)
-                        .arg("name", file_name(backup))
-                        .arg("safety", file_name(&safety)),
-                );
+                    .unwrap_or_else(PoisonError::into_inner) = file_db;
+                self.runtime.backup.storage = LogStorage::File;
+                self.reload_replaced_log();
+                self.say(Msg::new(key::DB_REOPEN_DONE));
             }
-            Err(e) => self.fail(Msg::new(key::BACKUP_RESTORE_FAILED).arg("err", e)),
+            Err(e) => {
+                log::error!("the log database could not be reopened: {e}");
+                self.runtime.backup.storage = LogStorage::ReopenFailed {
+                    error: e.to_string(),
+                };
+            }
+        }
+    }
+
+    /// Okno błędu bazy: jawna praca tylko w RAM (trwały baner, bez kopii na dysk).
+    pub fn continue_in_memory_only(&mut self) {
+        if !matches!(self.runtime.backup.storage, LogStorage::ReopenFailed { .. }) {
+            return;
+        }
+        let unlocked = self
+            .services
+            .log_db
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .set_query_only(false);
+        match unlocked {
+            Ok(()) => {
+                log::warn!("the operator chose to continue with an in-memory log");
+                self.runtime.backup.storage = LogStorage::MemoryOnly;
+            }
+            Err(e) => log::error!("cannot enable writes to the in-memory log: {e}"),
+        }
+    }
+
+    /// Modal błędu ponownego otwarcia bazy (B-05). Zamyka go tylko decyzja operatora.
+    pub fn render_log_reopen_failure(&mut self, ctx: &egui::Context) {
+        let LogStorage::ReopenFailed { error } = &self.runtime.backup.storage else {
+            return;
+        };
+        let lang = self.gui.appearance.language;
+        let body = Msg::new(key::DB_REOPEN_FAILED_BODY)
+            .arg("path", self.paths.active_db_path.display())
+            .arg("err", error)
+            .text(lang);
+        let mut choice = None;
+        egui::Modal::new(egui::Id::new("log_reopen_failure")).show(ctx, |ui| {
+            ui.set_max_width(560.0);
+            ui.heading(tr(key::DB_REOPEN_FAILED_TITLE, lang));
+            ui.add_space(SPACE_SM);
+            ui.label(body);
+            ui.add_space(SPACE_SM);
+            let warning = ui.palette().warning;
+            ui.label(egui::RichText::new(tr(key::DB_REOPEN_MEMORY_ONLY_HINT, lang)).color(warning));
+            ui.add_space(SPACE_SM);
+            ui.horizontal(|ui| {
+                if ui.button(tr(key::DB_REOPEN_RETRY, lang)).clicked() {
+                    choice = Some(ReopenChoice::Retry);
+                }
+                if ui.button(tr(key::DB_REOPEN_EXIT, lang)).clicked() {
+                    choice = Some(ReopenChoice::Exit);
+                }
+                if ui.button(tr(key::DB_REOPEN_MEMORY_ONLY, lang)).clicked() {
+                    choice = Some(ReopenChoice::MemoryOnly);
+                }
+            });
+        });
+        match choice {
+            Some(ReopenChoice::Retry) => self.retry_log_reopen(),
+            Some(ReopenChoice::Exit) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Some(ReopenChoice::MemoryOnly) => self.continue_in_memory_only(),
+            None => {}
         }
     }
 }

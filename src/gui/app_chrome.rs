@@ -94,10 +94,55 @@ impl SpLogApp {
             render_main_toolbar(self, ui);
         });
 
+        self.render_memory_only_banner(ui);
+        self.render_config_recovery_banner(ui);
         self.render_reference_banner(ui);
 
         // Dolny pasek statusu stacji
         self.render_status_bar(ui);
+    }
+
+    /// Trwały pasek trybu tylko-RAM: dziennik nie trafia na dysk (B-05). Nie da się go ukryć.
+    fn render_memory_only_banner(&mut self, ui: &mut egui::Ui) {
+        if self.runtime.backup.storage != crate::gui::state::runtime::LogStorage::MemoryOnly {
+            return;
+        }
+        let lang = self.gui.appearance.language;
+        egui::Panel::top("memory_only_log_banner").show(ui, |ui| {
+            let palette = ui.palette();
+            ui.label(
+                egui::RichText::new(format!("⚠ {}", tr(key::DB_REOPEN_MEMORY_ONLY_BANNER, lang)))
+                    .size(TEXT_BODY)
+                    .strong()
+                    .color(palette.danger),
+            );
+        });
+    }
+
+    /// Trwały pasek trybu awaryjnego konfiguracji z jawnym zapisem ustawień (H-07).
+    fn render_config_recovery_banner(&mut self, ui: &mut egui::Ui) {
+        if !self.paths.config_auto_save_disabled {
+            return;
+        }
+        let lang = self.gui.appearance.language;
+        let message = crate::core::i18n::Msg::new(key::CONFIG_RECOVERY_BANNER)
+            .arg("path", self.paths.config_file_path.display())
+            .text(lang);
+        let mut save = false;
+        egui::Panel::top("config_recovery_banner").show(ui, |ui| {
+            let palette = ui.palette();
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("⚠ {message}"))
+                        .size(TEXT_BODY)
+                        .color(palette.warning),
+                );
+                save = ui.button(tr(key::CONFIG_RECOVERY_SAVE, lang)).clicked();
+            });
+        });
+        if save {
+            self.save_station_config_explicitly();
+        }
     }
 
     /// Pasek pod menu, gdy pliki krajów nie są wczytane. Znika sam po instalacji danych;

@@ -113,10 +113,147 @@ impl SessionMarker {
 
     /// Usuwa znacznik przy poprawnym zamknięciu programu.
     pub fn release(self) -> std::io::Result<()> {
-        match fs::remove_file(&self.path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
+        remove_if_exists(&self.path)
+    }
+}
+
+/// Podkatalog `backups/` na kopie bieżącej bazy zapisywane tuż przed przywróceniem i na
+/// kwarantannę uszkodzonych plików (B-04). Nie podlega retencji zwykłych kopii.
+pub const PRE_RESTORE_SUBDIR: &str = "pre-restore";
+
+/// Bieżąca baza zabezpieczona przed przywróceniem kopii ([`BackupManager::save_before_restore`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviousDatabase {
+    /// Zweryfikowana kopia bieżącej bazy w `backups/pre-restore/`.
+    Saved(PathBuf),
+    /// Pliku bazy nie było; pozostawione `-wal`/`-shm` trafią do kwarantanny.
+    Missing { quarantine_dir: PathBuf },
+    /// Bieżąca baza nie przeszła kontroli spójności; jej surowe pliki trafią do kwarantanny.
+    Corrupt {
+        quarantine_dir: PathBuf,
+        reason: String,
+    },
+}
+
+/// Wynik udanego przywrócenia.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreOutcome {
+    /// Poprzedni stan zapisano jako zweryfikowaną kopię.
+    Saved(PathBuf),
+    /// Surowe pliki poprzedniej bazy przeniesiono do tego katalogu kwarantanny.
+    Quarantined(PathBuf),
+    /// Poprzedniej bazy nie było.
+    NoPrevious,
+}
+
+/// Kopia gotowa do podmiany ([`BackupManager::prepare_restore`]): zweryfikowana, zmigrowana
+/// i samowystarczalna (bez `-wal`/`-shm`) w pliku stagingowym obok aktywnej bazy. Porzucona
+/// bez [`Self::commit`] usuwa plik stagingowy.
+#[derive(Debug)]
+pub struct PreparedRestore {
+    staging_path: PathBuf,
+    target_db_path: PathBuf,
+}
+
+impl PreparedRestore {
+    /// Etap 3 przywracania: podmienia aktywną bazę na przygotowaną kopię. Żywe połączenie z
+    /// bazą musi być już zamknięte. Błąd przywraca poprzedni stan plików, a gdy to się nie
+    /// uda, poprzednia baza zostaje w miejscu podanym w błędzie (H-06).
+    pub fn commit(self, previous: &PreviousDatabase) -> Result<RestoreOutcome, BackupError> {
+        let target = self.target_db_path.as_path();
+        match previous {
+            PreviousDatabase::Saved(copy) => {
+                self.replace_healthy(target)?;
+                Ok(RestoreOutcome::Saved(copy.clone()))
+            }
+            PreviousDatabase::Missing { quarantine_dir }
+            | PreviousDatabase::Corrupt { quarantine_dir, .. } => {
+                let moved = BackupManager::quarantine(target, quarantine_dir)?;
+                if let Err(err) = self.install(target) {
+                    let _ = fs::remove_file(target);
+                    for side in sidecars(target) {
+                        let _ = fs::remove_file(side);
+                    }
+                    return Err(match BackupManager::release_quarantine(&moved) {
+                        Ok(()) => err,
+                        Err(e) => BackupError::Restore(format!(
+                            "{err}; putting the previous files back failed ({e}). They are kept in {}",
+                            quarantine_dir.display()
+                        )),
+                    });
+                }
+                Ok(if moved.is_empty() {
+                    RestoreOutcome::NoPrevious
+                } else {
+                    RestoreOutcome::Quarantined(quarantine_dir.clone())
+                })
+            }
         }
+    }
+
+    /// Poprawna bieżąca baza: migawka `.pre_restore_bak` do wycofania, potem podmiana.
+    fn replace_healthy(&self, target: &Path) -> Result<(), BackupError> {
+        BackupManager::make_self_contained(target)?;
+        let rollback = rollback_path(target);
+        if let Err(e) = fs::copy(target, &rollback) {
+            let _ = fs::remove_file(&rollback);
+            return Err(BackupError::Restore(format!(
+                "Failed to create safety rollback snapshot: {e}"
+            )));
+        }
+        if let Err(err) = self.install(target) {
+            return Err(BackupManager::roll_back(&rollback, target, err));
+        }
+        let _ = fs::remove_file(&rollback);
+        Ok(())
+    }
+
+    /// Przenosi plik stagingowy na miejsce bazy i sprawdza wynik.
+    fn install(&self, target: &Path) -> Result<(), BackupError> {
+        fs::rename(&self.staging_path, target).map_err(|e| {
+            BackupError::Restore(format!("Failed to overwrite active database: {e}"))
+        })?;
+        BackupManager::validate_backup_internal(target)?;
+        BackupManager::require_log_tables(target)
+    }
+
+    fn discard_staging(&self) {
+        let _ = fs::remove_file(&self.staging_path);
+        for side in sidecars(&self.staging_path) {
+            let _ = fs::remove_file(side);
+        }
+    }
+}
+
+impl Drop for PreparedRestore {
+    fn drop(&mut self) {
+        self.discard_staging();
+    }
+}
+
+/// Plik pomocniczy SQLite obok bazy (`-wal`, `-shm`).
+fn sidecar(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut name = db_path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn sidecars(db_path: &Path) -> [PathBuf; 2] {
+    [sidecar(db_path, "-wal"), sidecar(db_path, "-shm")]
+}
+
+/// Migawka bieżącej bazy na czas podmiany (`.{plik}.pre_restore_bak` obok bazy).
+fn rollback_path(target_db_path: &Path) -> PathBuf {
+    BackupManager::target_dir(target_db_path).join(format!(
+        ".{}.pre_restore_bak",
+        BackupManager::target_file_name(target_db_path)
+    ))
+}
+
+fn remove_if_exists(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -137,6 +274,17 @@ impl BackupManager {
         if meta.len() == 0 {
             return Err(BackupError::Validation(
                 "Backup file is empty (0 bytes)".to_string(),
+            ));
+        }
+        // Plik bez nagłówka SQLite jest odrzucany, zanim otworzy go SQLite: przy pozostawionym
+        // `-wal` samo otwarcie przebudowałoby `-shm` obok uszkodzonej bazy (B-04, kwarantanna).
+        let mut header = [0u8; 16];
+        let header_ok = fs::File::open(path)
+            .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut header))
+            .is_ok_and(|()| &header == b"SQLite format 3\0");
+        if !header_ok {
+            return Err(BackupError::Validation(
+                "The file is not an SQLite database (missing header)".to_string(),
             ));
         }
 
@@ -321,126 +469,216 @@ impl BackupManager {
         Ok(dest_path)
     }
 
-    /// Przywraca bazę danych z kopii zapasowej do docelowej ścieżki aktywnej bazy.
-    ///
-    /// Bezpieczny proces przywracania z walidacją i automatycznym rollbackiem:
-    /// 1. Weryfikuje integralność kopii (`validate_backup_internal`).
-    /// 2. Odrzuca kopie o wersji schematu nowszej niż `SUPPORTED_SCHEMA_VERSION` (DATA-006).
-    /// 3. Tworzy plik stagingowy w katalogu docelowym i — jeśli wersja schematu jest starsza —
-    ///    uruchamia migracje na pliku stagingowym przez `LogDatabase::open`.
-    /// 4. Zabezpiecza aktywną bazę w pliku `.pre_restore_bak` (rollback snapshot).
-    /// 5. Podmienia plik docelowy, usuwa stare pliki `-wal` i `-shm`, po czym weryfikuje bazę.
-    /// 6. W razie jakiegokolwiek błędu na etapie podmiany, natychmiast przywraca aktywną bazę
-    ///    ze snapshotu rollbackowego.
-    pub fn restore_database(backup_path: &Path, target_db_path: &Path) -> Result<(), BackupError> {
-        // 1. Walidacja pliku kopii zapasowej
-        let backup_ver = Self::validate_backup_internal(backup_path)?;
-        let ver = backup_ver.unwrap_or(0);
+    /// Przywraca bazę z kopii `backup_path` w jednym kroku (narzędzia i testy; GUI wywołuje
+    /// etapy osobno, bo między nimi zamyka żywe połączenie z bazą):
+    /// 1. [`Self::prepare_restore`] — walidacja i staging wybranej kopii,
+    /// 2. [`Self::save_before_restore`] — zabezpieczenie bieżącej bazy w `backups/pre-restore/`,
+    /// 3. [`PreparedRestore::commit`] — podmiana pliku z wycofaniem przy błędzie.
+    pub fn restore_database(
+        backup_path: &Path,
+        target_db_path: &Path,
+    ) -> Result<RestoreOutcome, BackupError> {
+        let prepared = Self::prepare_restore(backup_path, target_db_path)?;
+        let backup_dir = Self::target_dir(target_db_path).join("backups");
+        let previous = Self::save_before_restore(target_db_path, &backup_dir)?;
+        prepared.commit(&previous)
+    }
 
-        // 2. Weryfikacja wersji schematu (odrzucenie nowszej)
+    /// Etap 1 przywracania (B-04, B-05, H-06), wykonywany przy wciąż otwartej bazie:
+    /// odrzuca bieżącą bazę wskazaną jako kopię (`SamePath`), uszkodzony plik, nowszy schemat
+    /// i obcą bazę bez tabeli `qso_records` (np. `callbook_cache.db`). Poprawną kopię kopiuje
+    /// do pliku stagingowego obok bazy, migruje ją do bieżącego schematu, sprawdza kompletny
+    /// schemat dziennika i zapisuje jako samowystarczalny plik bez `-wal`/`-shm`.
+    pub fn prepare_restore(
+        backup_path: &Path,
+        target_db_path: &Path,
+    ) -> Result<PreparedRestore, BackupError> {
+        if let (Ok(backup), Ok(target)) =
+            (backup_path.canonicalize(), target_db_path.canonicalize())
+            && backup == target
+        {
+            return Err(BackupError::SamePath);
+        }
+        let ver = Self::validate_backup_internal(backup_path)?.unwrap_or(0);
         if ver > Self::SUPPORTED_SCHEMA_VERSION {
             return Err(BackupError::SchemaMismatch {
                 backup: ver,
                 current: Self::SUPPORTED_SCHEMA_VERSION,
             });
         }
+        Self::require_log_tables(backup_path)?;
 
-        let target_dir = target_db_path.parent().unwrap_or_else(|| Path::new("."));
+        let rollback = rollback_path(target_db_path);
+        if rollback.exists() {
+            return Err(BackupError::Restore(format!(
+                "A rollback copy from an earlier failed restore is still present: {}. \
+                 Move it to a safe place before restoring again",
+                rollback.display()
+            )));
+        }
+
+        let target_dir = Self::target_dir(target_db_path);
         fs::create_dir_all(target_dir).map_err(|e| BackupError::CreateDir(e.to_string()))?;
+        let prepared = PreparedRestore {
+            staging_path: target_dir.join(format!(
+                ".{}.staging_restore.tmp",
+                Self::target_file_name(target_db_path)
+            )),
+            target_db_path: target_db_path.to_path_buf(),
+        };
+        prepared.discard_staging();
 
-        let target_filename = target_db_path
+        fs::copy(backup_path, &prepared.staging_path)
+            .map_err(|e| BackupError::Restore(format!("Failed to copy backup to staging: {e}")))?;
+        // Plik stagingowy jest kopią `backup_path`, który pozostaje nienaruszony, więc migracja
+        // nie potrzebuje kopii przedmigracyjnej. Otwarcie sprawdza też kompletny schemat.
+        drop(
+            LogDatabase::open_staged_restore(&prepared.staging_path)
+                .map_err(|e| BackupError::Restore(format!("Staged migration failed: {e}")))?,
+        );
+        Self::make_self_contained(&prepared.staging_path)?;
+        Self::validate_backup_internal(&prepared.staging_path)?;
+        Self::require_log_tables(&prepared.staging_path)?;
+        Ok(prepared)
+    }
+
+    /// Etap 2 przywracania (B-04), wykonywany przy wciąż otwartej bazie, po
+    /// [`Self::prepare_restore`]. Poprawna bieżąca baza trafia jako zweryfikowana kopia do
+    /// `backups/pre-restore/` — bez retencji, więc żadna zwykła kopia (także ta przywracana)
+    /// nie jest usuwana. Baza uszkodzona lub brakująca nie blokuje przywracania: jej surowe
+    /// pliki zostaną przeniesione do kwarantanny przy podmianie.
+    pub fn save_before_restore(
+        target_db_path: &Path,
+        backup_dir: &Path,
+    ) -> Result<PreviousDatabase, BackupError> {
+        let pre_restore = backup_dir.join(PRE_RESTORE_SUBDIR);
+        let quarantine_dir = pre_restore.join(format!("quarantine_{}", Self::backup_timestamp()));
+        if !target_db_path.exists() {
+            return Ok(PreviousDatabase::Missing { quarantine_dir });
+        }
+        if let Err(e) = Self::validate_backup_internal(target_db_path) {
+            return Ok(PreviousDatabase::Corrupt {
+                quarantine_dir,
+                reason: e.to_string(),
+            });
+        }
+        let name = format!(
+            "{}_pre_restore_{}.db",
+            Self::source_stem(target_db_path),
+            Self::backup_timestamp()
+        );
+        Self::write_validated_copy(target_db_path, &pre_restore, &name).map(PreviousDatabase::Saved)
+    }
+
+    /// Plik jest dziennikiem SPLogbook: ma tabelę `qso_records` (H-06).
+    fn require_log_tables(path: &Path) -> Result<(), BackupError> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| BackupError::Validation(format!("Cannot open the database: {e}")))?;
+        let is_log = conn
+            .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'qso_records'")
+            .and_then(|mut stmt| stmt.exists([]))
+            .map_err(|e| {
+                BackupError::Validation(format!("Cannot read the database schema: {e}"))
+            })?;
+        if is_log {
+            Ok(())
+        } else {
+            Err(BackupError::Validation(
+                "The file is not a SPLogbook log database (table qso_records is missing)"
+                    .to_string(),
+            ))
+        }
+    }
+
+    /// Przenosi zawartość `-wal` do pliku bazy i wyłącza tryb WAL, a potem sprawdza, że
+    /// `-wal` i `-shm` zniknęły. Połączenie z bazą nie może być wtedy otwarte nigdzie indziej.
+    fn make_self_contained(db_path: &Path) -> Result<(), BackupError> {
+        {
+            let conn = Connection::open(db_path).map_err(|e| {
+                BackupError::Restore(format!("Cannot open {}: {e}", db_path.display()))
+            })?;
+            conn.busy_timeout(Duration::from_secs(5))
+                .and_then(|()| conn.pragma_update(None, "journal_mode", "DELETE"))
+                .map_err(|e| {
+                    BackupError::Restore(format!(
+                        "Cannot checkpoint {} into a single file: {e}",
+                        db_path.display()
+                    ))
+                })?;
+        }
+        for side in sidecars(db_path) {
+            remove_if_exists(&side).map_err(|e| {
+                BackupError::Restore(format!("Cannot remove {}: {e}", side.display()))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Przywraca bazę z migawki `.pre_restore_bak` po nieudanej podmianie. Gdy kopiowanie
+    /// zawiedzie, migawka zostaje na dysku, a błąd podaje jej ścieżkę (H-06).
+    fn roll_back(rollback: &Path, target: &Path, cause: BackupError) -> BackupError {
+        for side in sidecars(target) {
+            let _ = fs::remove_file(side);
+        }
+        match fs::copy(rollback, target) {
+            Ok(_) => {
+                let _ = fs::remove_file(rollback);
+                cause
+            }
+            Err(e) => BackupError::Restore(format!(
+                "{cause}; rolling back failed ({e}). The previous database is kept at {}",
+                rollback.display()
+            )),
+        }
+    }
+
+    /// Przenosi surowe pliki bazy (`-wal`, `-shm`, na końcu `.db`) do katalogu kwarantanny.
+    /// Błąd odkłada już przeniesione pliki na miejsce i pozostawia bazę bez zmian.
+    fn quarantine(target: &Path, dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>, BackupError> {
+        let [wal, shm] = sidecars(target);
+        let present: Vec<PathBuf> = [wal, shm, target.to_path_buf()]
+            .into_iter()
+            .filter(|path| path.exists())
+            .collect();
+        if present.is_empty() {
+            return Ok(Vec::new());
+        }
+        fs::create_dir_all(dir).map_err(|e| BackupError::CreateDir(e.to_string()))?;
+        let mut moved = Vec::with_capacity(present.len());
+        for from in present {
+            let to = dir.join(from.file_name().unwrap_or_default());
+            if let Err(e) = fs::rename(&from, &to) {
+                let _ = Self::release_quarantine(&moved);
+                return Err(BackupError::Restore(format!(
+                    "Cannot move {} to quarantine: {e}",
+                    from.display()
+                )));
+            }
+            moved.push((from, to));
+        }
+        Ok(moved)
+    }
+
+    /// Odkłada pliki z kwarantanny na miejsce (wycofanie nieudanej podmiany).
+    fn release_quarantine(moved: &[(PathBuf, PathBuf)]) -> std::io::Result<()> {
+        for (original, quarantined) in moved.iter().rev() {
+            fs::rename(quarantined, original)?;
+        }
+        Ok(())
+    }
+
+    fn target_dir(target_db_path: &Path) -> &Path {
+        target_db_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    }
+
+    fn target_file_name(target_db_path: &Path) -> &str {
+        target_db_path
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("log.db");
-
-        // 3. Staging
-        let staging_path = target_dir.join(format!(".{target_filename}.staging_restore.tmp"));
-        let _ = fs::remove_file(&staging_path);
-
-        fs::copy(backup_path, &staging_path)
-            .map_err(|e| BackupError::Restore(format!("Failed to copy backup to staging: {e}")))?;
-
-        // Jeśli wersja schematu jest starsza, przeprowadzamy migrację na pliku stagingowym
-        if ver < Self::SUPPORTED_SCHEMA_VERSION {
-            {
-                // Bez kopii przedmigracyjnej: plik stagingowy jest kopią `backup_path`,
-                // który pozostaje nienaruszony (stan sprzed migracji już istnieje).
-                let _db = LogDatabase::open_staged_restore(&staging_path).map_err(|e| {
-                    let _ = fs::remove_file(&staging_path);
-                    BackupError::Restore(format!("Staged migration failed: {e}"))
-                })?;
-            }
-            // Zrzucamy WAL stagingu do pojedynczego pliku i usuwamy pliki pomocnicze
-            if let Ok(conn) = Connection::open(&staging_path) {
-                let _ = conn.pragma_update(None, "wal_checkpoint", "TRUNCATE");
-            }
-            let staging_wal = PathBuf::from(format!("{}-wal", staging_path.to_string_lossy()));
-            let staging_shm = PathBuf::from(format!("{}-shm", staging_path.to_string_lossy()));
-            let _ = fs::remove_file(&staging_wal);
-            let _ = fs::remove_file(&staging_shm);
-
-            // Sprawdzamy integralność po migracji
-            if let Err(val_err) = Self::validate_backup_internal(&staging_path) {
-                let _ = fs::remove_file(&staging_path);
-                return Err(val_err);
-            }
-        }
-
-        // 4. Kopia bezpieczeństwa do rollbacku
-        let rollback_path = target_dir.join(format!(".{target_filename}.pre_restore_bak"));
-        let _ = fs::remove_file(&rollback_path);
-        let mut has_rollback = false;
-
-        if target_db_path.exists() {
-            fs::copy(target_db_path, &rollback_path).map_err(|e| {
-                let _ = fs::remove_file(&staging_path);
-                BackupError::Restore(format!("Failed to create safety rollback snapshot: {e}"))
-            })?;
-            has_rollback = true;
-        }
-
-        // 5. Atomowa podmiana docelowej bazy i czyszczenie
-        let wal_path = PathBuf::from(format!("{}-wal", target_db_path.to_string_lossy()));
-        let shm_path = PathBuf::from(format!("{}-shm", target_db_path.to_string_lossy()));
-
-        let replace_result = (|| -> Result<(), BackupError> {
-            if fs::rename(&staging_path, target_db_path).is_err() {
-                // Na Windows przy istniejącym pliku docelowym może być konieczne usunięcie go przed podmianą
-                let _ = fs::remove_file(target_db_path);
-                fs::rename(&staging_path, target_db_path)
-                    .or_else(|_| fs::copy(&staging_path, target_db_path).map(|_| ()))
-                    .map_err(|e| {
-                        BackupError::Restore(format!("Failed to overwrite active database: {e}"))
-                    })?;
-            }
-            let _ = fs::remove_file(&staging_path);
-
-            // Usunięcie starych plików WAL i SHM, aby SQLite nie próbował łączyć ich z nową bazą
-            let _ = fs::remove_file(&wal_path);
-            let _ = fs::remove_file(&shm_path);
-
-            // Końcowa weryfikacja podmienionej bazy
-            Self::validate_backup_internal(target_db_path)?;
-
-            Ok(())
-        })();
-
-        // 6. Rollback w przypadku niepowodzenia
-        if let Err(err) = replace_result {
-            if has_rollback && rollback_path.exists() {
-                let _ = fs::copy(&rollback_path, target_db_path);
-            }
-            let _ = fs::remove_file(&staging_path);
-            let _ = fs::remove_file(&rollback_path);
-            return Err(err);
-        }
-
-        // Czyszczenie pliku rollbacku po udanym przywróceniu
-        if has_rollback {
-            let _ = fs::remove_file(&rollback_path);
-        }
-
-        Ok(())
+            .unwrap_or("log.db")
     }
 
     /// Wykonuje kopię zapasową w formacie ADIF
@@ -959,6 +1197,153 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    fn s17c_log_with(dir: &Path, name: &str, calls: &[&str]) -> PathBuf {
+        let path = dir.join(name);
+        let db = LogDatabase::open(&path).unwrap();
+        for call in calls {
+            db.insert_qso(&crate::core::qso::QsoRecord::new(*call, "20m", "CW"))
+                .unwrap();
+        }
+        path
+    }
+
+    fn s17c_calls(path: &Path) -> Vec<String> {
+        let conn =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT callsign FROM qso_records ORDER BY callsign")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[test]
+    fn restore_rejects_a_foreign_database_without_qso_records() {
+        let temp = tempfile::tempdir().unwrap();
+        let active = s17c_log_with(temp.path(), "active.db", &["SP6INA"]);
+        let cache = temp.path().join("callbook_cache.db");
+        {
+            let conn = Connection::open(&cache).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE CallbookCache (Call TEXT PRIMARY KEY, Name TEXT, LastFetched INTEGER);
+                 INSERT INTO CallbookCache VALUES ('SP6INA', 'Mariusz', 0);",
+            )
+            .unwrap();
+        }
+
+        let res = BackupManager::restore_database(&cache, &active);
+
+        assert!(matches!(res, Err(BackupError::Validation(_))), "{res:?}");
+        assert_eq!(s17c_calls(&active), ["SP6INA"], "the log is untouched");
+        assert!(
+            !temp.path().join("backups").exists(),
+            "a refused restore saves nothing"
+        );
+        assert!(!temp.path().join(".active.db.staging_restore.tmp").exists());
+    }
+
+    #[test]
+    fn restore_rejects_the_active_database_as_its_own_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let active = s17c_log_with(temp.path(), "active.db", &["SP6INA"]);
+
+        let res = BackupManager::restore_database(&active, &active);
+
+        assert!(matches!(res, Err(BackupError::SamePath)), "{res:?}");
+        assert_eq!(s17c_calls(&active), ["SP6INA"]);
+    }
+
+    #[test]
+    fn restore_saves_a_healthy_log_outside_the_regular_retention() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = s17c_log_with(temp.path(), "log.db", &["SP6INA", "DL1ABC"]);
+        let dir = temp.path().join("backups");
+        // keep = 1: jedyna zwykła kopia jest tą przywracaną.
+        let backup = BackupManager::backup_database_keeping(&target, &dir, 1).unwrap();
+        {
+            let db = LogDatabase::open(&target).unwrap();
+            db.insert_qso(&crate::core::qso::QsoRecord::new("OK1XYZ", "15m", "FT8"))
+                .unwrap();
+        }
+
+        let outcome = BackupManager::restore_database(&backup, &target).unwrap();
+
+        let RestoreOutcome::Saved(copy) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(copy.parent(), Some(dir.join(PRE_RESTORE_SUBDIR).as_path()));
+        assert_eq!(s17c_calls(&copy), ["DL1ABC", "OK1XYZ", "SP6INA"]);
+        assert_eq!(s17c_calls(&target), ["DL1ABC", "SP6INA"]);
+        assert!(backup.exists(), "the chosen copy survives the restore");
+        assert_eq!(s5_count(&dir, "log_backup_"), 1);
+        assert!(!temp.path().join(".log.db.pre_restore_bak").exists());
+        assert!(!temp.path().join(".log.db.staging_restore.tmp").exists());
+    }
+
+    #[test]
+    fn restore_quarantines_a_corrupt_log_and_installs_the_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = s17c_log_with(temp.path(), "source.db", &["SP6INA"]);
+        let backup = BackupManager::backup_database(&source, &temp.path().join("archive")).unwrap();
+        let target = temp.path().join("log.db");
+        let garbage = b"garbage ".repeat(128);
+        fs::write(&target, &garbage).unwrap();
+        fs::write(temp.path().join("log.db-wal"), b"stale").unwrap();
+
+        let outcome = BackupManager::restore_database(&backup, &target).unwrap();
+
+        let RestoreOutcome::Quarantined(dir) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(dir.starts_with(temp.path().join("backups").join(PRE_RESTORE_SUBDIR)));
+        assert_eq!(fs::read(dir.join("log.db")).unwrap(), garbage);
+        assert_eq!(fs::read(dir.join("log.db-wal")).unwrap(), b"stale");
+        assert_eq!(s17c_calls(&target), ["SP6INA"]);
+        assert!(backup.exists());
+    }
+
+    #[test]
+    fn a_failed_rollback_keeps_the_pre_restore_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let snapshot = temp.path().join(".log.db.pre_restore_bak");
+        fs::write(&snapshot, b"previous database").unwrap();
+        // Miejsce bazy zajmuje katalog: skopiowanie migawki z powrotem się nie uda.
+        let target = temp.path().join("log.db");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("keep"), b"x").unwrap();
+
+        let err = BackupManager::roll_back(
+            &snapshot,
+            &target,
+            BackupError::Restore("install failed".to_string()),
+        );
+
+        assert_eq!(
+            fs::read(&snapshot).unwrap(),
+            b"previous database",
+            "the only copy of the previous log is kept"
+        );
+        assert!(err.to_string().contains(".log.db.pre_restore_bak"), "{err}");
+    }
+
+    #[test]
+    fn a_rollback_snapshot_left_by_an_earlier_failure_is_never_overwritten() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = s17c_log_with(temp.path(), "source.db", &["SP6INA"]);
+        let backup = BackupManager::backup_database(&source, &temp.path().join("archive")).unwrap();
+        let target = s17c_log_with(temp.path(), "log.db", &["DL1ABC"]);
+        let snapshot = temp.path().join(".log.db.pre_restore_bak");
+        fs::write(&snapshot, b"earlier snapshot").unwrap();
+
+        let res = BackupManager::restore_database(&backup, &target);
+
+        assert!(matches!(res, Err(BackupError::Restore(_))), "{res:?}");
+        assert_eq!(fs::read(&snapshot).unwrap(), b"earlier snapshot");
+        assert_eq!(s17c_calls(&target), ["DL1ABC"]);
     }
 
     #[test]

@@ -195,7 +195,7 @@ pub fn render_welcome_wizard(app: &mut SpLogApp, ctx: &egui::Context) {
                         if app.digital.js8call_enabled {
                             app.start_js8call_listener();
                         }
-                        app.save_station_config();
+                        app.save_station_config_explicitly();
                         close_wizard = true;
                         app.gui.chrome.status_message = Some(
                             Msg::new(key::WELCOME_STATION_CONFIGURED_TOAST)

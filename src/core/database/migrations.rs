@@ -827,7 +827,7 @@ impl LogDatabase {
     }
 
     /// Wersja schematu odczytana bez modyfikowania pliku (0, gdy brak tabeli wersji).
-    fn probe_schema_version(conn: &Connection) -> Result<i64> {
+    pub(super) fn probe_schema_version(conn: &Connection) -> Result<i64> {
         let has_table = conn
             .prepare(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'",

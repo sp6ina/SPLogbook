@@ -177,6 +177,10 @@ fn fetch_initial_journal_data(
 }
 
 impl SpLogApp {
+    /// `config_auto_save_disabled`: konfigurację wczytano w trybie awaryjnym (H-07), więc
+    /// `station_config.json` czeka na jawny zapis operatora. Flaga obowiązuje, zanim ruszą
+    /// usługi w tle, bo i one mogą zapisywać konfigurację.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         log_db: std::sync::Arc<std::sync::Mutex<crate::core::database::LogDatabase>>,
@@ -185,6 +189,7 @@ impl SpLogApp {
         app_config: AppConfig,
         config_file_path: std::path::PathBuf,
         active_db_path: std::path::PathBuf,
+        config_auto_save_disabled: bool,
     ) -> Self {
         let init = AppInit {
             config: app_config,
@@ -198,6 +203,7 @@ impl SpLogApp {
             scp_engine,
         };
         let mut app = Self::build(init, deps);
+        app.paths.config_auto_save_disabled = config_auto_save_disabled;
         app.start_session_guard();
         app.set_egui_ctx(cc.egui_ctx.clone());
         app.configure_egui(&cc.egui_ctx);
@@ -563,6 +569,9 @@ impl SpLogApp {
 
         // Faza Chrome: toasty, okno o programie, paleta, manual, skróty, legenda
         self.render_chrome_overlays(ctx);
+
+        // Blokujący modal po nieudanym ponownym otwarciu bazy dziennika (B-05)
+        self.render_log_reopen_failure(ctx);
 
         // Resetowanie flagi po narysowaniu i spzycjonowaniu okien w danej klatce
         self.gui.workspace.reset_layout_requested = false;

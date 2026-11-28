@@ -102,8 +102,13 @@ impl LogDatabase {
                 )),
             )
         })?;
+        // M-02: baza nowsza niż obsługiwana jest odrzucana, zanim cokolwiek zmieni plik.
+        Self::reject_newer_schema_read_only(db_path)?;
         let conn = Connection::open(db_path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        // Ten sam warunek na zwykłym połączeniu (np. gdy plik wymagał odtworzenia WAL i odczyt
+        // tylko do odczytu był niemożliwy) — nadal przed przełączeniem WAL i migracjami.
+        Self::reject_newer_schema(&conn)?;
 
         // Kopia przedmigracyjna przed jakąkolwiek zmianą pliku (także przed przełączeniem WAL).
         if policy == PreMigrationBackup::Required {
@@ -131,5 +136,48 @@ impl LogDatabase {
         let mut db = Self { conn };
         db.init_schema()?;
         Ok(db)
+    }
+
+    /// Włącza albo wyłącza odrzucanie każdego zapisu (`PRAGMA query_only`). Baza zastępcza
+    /// po nieudanym ponownym otwarciu pliku nie przyjmuje po cichu żadnego QSO (B-05).
+    pub fn set_query_only(&self, on: bool) -> Result<()> {
+        self.conn.pragma_update(None, "query_only", on)
+    }
+
+    /// Odczyt wersji schematu przez połączenie tylko do odczytu (M-02). Plik nieistniejący,
+    /// pusty albo nieczytelny w tym trybie (np. WAL do odtworzenia po awarii) przechodzi
+    /// dalej — decyduje wtedy [`Self::reject_newer_schema`] na zwykłym połączeniu.
+    fn reject_newer_schema_read_only(db_path: &Path) -> Result<()> {
+        if !std::fs::metadata(db_path).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
+            return Ok(());
+        }
+        let probe =
+            Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .and_then(|conn| {
+                    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+                    Self::probe_schema_version(&conn)
+                });
+        match probe {
+            Ok(version) => Self::check_supported_version(version),
+            Err(e) => {
+                log::debug!("read-only schema probe of {}: {e}", db_path.display());
+                Ok(())
+            }
+        }
+    }
+
+    /// Odrzuca bazę o wersji schematu nowszej niż obsługiwana, bez modyfikowania pliku.
+    fn reject_newer_schema(conn: &Connection) -> Result<()> {
+        Self::check_supported_version(Self::probe_schema_version(conn)?)
+    }
+
+    fn check_supported_version(version: i64) -> Result<()> {
+        if version > LATEST_SCHEMA_VERSION {
+            log::error!(
+                "Baza ma nowszą wersję schematu {version} (obsługiwana: {LATEST_SCHEMA_VERSION}); plik pozostaje bez zmian"
+            );
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        Ok(())
     }
 }
