@@ -27,7 +27,9 @@ use crate::cloud::upload_checkpoint::{
     SELECTION_POLICY_VERSION, batch_identifier, compute_batch_digest, compute_evidence_digest,
     compute_plan_digest, derive_plan_state,
 };
-use crate::cloud::upload_plan::{JournalId, SelectionPolicy, UploadPlan, UploadTarget};
+use crate::cloud::upload_plan::{
+    JournalId, SelectionPolicy, StoredPlanIdentity, UploadPlan, UploadTarget,
+};
 use rusqlite::{OptionalExtension, Result as SqlResult, params};
 
 /// Błąd operacji na trwałym checkpoincie. Wszystkie warianty są kontrolowane.
@@ -63,6 +65,11 @@ pub enum CheckpointError {
     MissingEvidence { plan_id: String, ordinal: usize },
     /// Usługa nie ma kolumny statusu wysyłki, więc nie ma czego commitować.
     UnsupportedTarget,
+    /// Plan nie ma paczek, które wolno wysłać bez decyzji człowieka (F-07).
+    NothingToResume { plan_id: String },
+    /// Część QSO z paczek do wysłania ma już status wysłania — wysłał je inny plan, więc
+    /// wznowienie wysłałoby je drugi raz (F-07).
+    RecordsAlreadySent { plan_id: String, count: usize },
 }
 
 impl std::fmt::Display for CheckpointError {
@@ -105,6 +112,13 @@ impl std::fmt::Display for CheckpointError {
                 "brak trwałego dowodu akceptacji paczki {ordinal} planu {plan_id}"
             ),
             Self::UnsupportedTarget => write!(f, "usługa nie ma trwałego statusu wysyłki"),
+            Self::NothingToResume { plan_id } => {
+                write!(f, "plan {plan_id} nie ma paczek do wysłania")
+            }
+            Self::RecordsAlreadySent { plan_id, count } => write!(
+                f,
+                "plan {plan_id}: {count} QSO z pozostałych paczek ma już status wysłania"
+            ),
         }
     }
 }
@@ -135,6 +149,44 @@ impl PlanRecoveryReport {
     /// Czy plan wymaga decyzji człowieka.
     pub const fn needs_manual_reconciliation(&self) -> bool {
         matches!(self.state, PlanState::RecoveryRequired)
+    }
+}
+
+/// Przerwany plan uploadu do pokazania operatorowi (F-07): plan nieterminalny z co
+/// najmniej jedną paczką, którą wolno wysłać bez decyzji człowieka.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterruptedUploadPlan {
+    pub plan: PlanCheckpoint,
+    /// Paczki zakończone (`Completed`) i ich QSO.
+    pub completed_batches: usize,
+    pub completed_records: usize,
+    /// Paczki do wysłania (`Planned` / `Prepared`) i ich QSO.
+    pub remaining_batches: usize,
+    pub remaining_records: usize,
+    /// Paczki o niejednoznacznym wyniku — nie są wysyłane, wymagają sprawdzenia w usłudze.
+    pub manual_batches: usize,
+}
+
+impl InterruptedUploadPlan {
+    fn from_set(set: BatchCheckpointSet) -> Self {
+        let count = |pick: fn(&BatchCheckpoint) -> bool| {
+            let batches: Vec<&BatchCheckpoint> = set.batches.iter().filter(|b| pick(b)).collect();
+            (
+                batches.len(),
+                batches.iter().map(|b| b.record_count).sum::<usize>(),
+            )
+        };
+        let (completed_batches, completed_records) = count(|b| b.state == BatchState::Completed);
+        let (remaining_batches, remaining_records) = count(|b| b.state.is_resumable());
+        let (manual_batches, _) = count(BatchCheckpoint::needs_manual_reconciliation);
+        Self {
+            plan: set.plan,
+            completed_batches,
+            completed_records,
+            remaining_batches,
+            remaining_records,
+            manual_batches,
+        }
     }
 }
 
@@ -1193,6 +1245,163 @@ impl LogDatabase {
             }
         }
         Ok(plans)
+    }
+
+    /// Plany przerwane przed końcem (F-07): stan `Planned`, `Running` albo
+    /// `RecoveryRequired` i co najmniej jedna paczka, którą wolno wysłać. Plan, którego
+    /// skład nie przechodzi weryfikacji, nie jest pokazywany jako możliwy do wznowienia.
+    pub fn interrupted_upload_plans(&self) -> Result<Vec<InterruptedUploadPlan>, CheckpointError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT plan_id FROM upload_plans WHERE state IN (?1, ?2, ?3)
+             ORDER BY created_at ASC, plan_id ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                PlanState::Planned.as_str(),
+                PlanState::Running.as_str(),
+                PlanState::RecoveryRequired.as_str()
+            ],
+            |row| row.get::<_, String>(0),
+        )?;
+        let mut plan_ids = Vec::new();
+        for row in rows {
+            plan_ids.push(row?);
+        }
+        let mut plans = Vec::new();
+        for plan_id in plan_ids {
+            match self.load_upload_checkpoint_set(&plan_id) {
+                Ok(set) if !set.resumable_ordinals().is_empty() => {
+                    plans.push(InterruptedUploadPlan::from_set(set));
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    log::warn!("F-07: plan {plan_id} pominięty na liście wznowień: {error}");
+                }
+            }
+        }
+        Ok(plans)
+    }
+
+    /// Odtwarza plan przerwanego uploadu do wznowienia pozostałych paczek (F-07).
+    ///
+    /// Plan musi być nieterminalny, mieć paczki do wysłania i dokładnie ten skład, który
+    /// zapisano (skrót planu i każdej paczki). Dla usług ze statusem wysyłki (LoTW, eQSL)
+    /// wznowienie jest odrzucane, gdy którekolwiek QSO z paczek do wysłania ma już status
+    /// wysłania — wysłał je inny plan, a ponowna wysyłka byłaby duplikatem. Funkcja niczego
+    /// nie zmienia w bazie i nie wywołuje transportu.
+    pub fn restore_interrupted_upload_plan(
+        &self,
+        plan_id: &str,
+    ) -> Result<(UploadPlan, BatchCheckpointSet), CheckpointError> {
+        let set = self.load_upload_checkpoint_set(plan_id)?;
+        if set.plan.state.is_terminal() {
+            return Err(CheckpointError::PlanConflict {
+                detail: format!(
+                    "plan {plan_id} jest w stanie {} i nie może zostać wznowiony",
+                    set.plan.state
+                ),
+            });
+        }
+        let resumable = set.resumable_ordinals();
+        if resumable.is_empty() {
+            return Err(CheckpointError::NothingToResume {
+                plan_id: plan_id.to_string(),
+            });
+        }
+
+        let mut members = Vec::with_capacity(set.batches.len());
+        for batch in &set.batches {
+            members.push(self.load_batch_members(plan_id, batch.ordinal)?);
+        }
+        let record_ids: Vec<i64> = members.iter().flatten().copied().collect();
+        let attempt_id = set
+            .batches
+            .first()
+            .map(|batch| batch.attempt_id.clone())
+            .unwrap_or_default();
+        let identity = StoredPlanIdentity {
+            target: set.plan.target,
+            journal_id: set.plan.journal_id.clone(),
+            policy: set.plan.policy,
+            plan_id: plan_id.to_string(),
+            attempt_id,
+            created_at: set.plan.created_at,
+        };
+        // Rozmiar paczki nie jest zapisany osobno: to stały rozmiar usługi albo — dla
+        // planu z kilkoma paczkami — liczność pierwszej paczki. Przyjmowany jest wyłącznie
+        // ten, który odtwarza zapisany skrót planu i skład każdej paczki.
+        let mut sizes = vec![set.plan.target.batch_size()];
+        if let Some(first) = set.batches.first()
+            && !sizes.contains(&first.record_count)
+        {
+            sizes.push(first.record_count);
+        }
+        let plan = sizes
+            .into_iter()
+            .filter_map(|size| UploadPlan::restore(identity.clone(), record_ids.clone(), size).ok())
+            .find(|plan| {
+                compute_plan_digest(plan) == set.plan.plan_digest
+                    && plan.batch_count() == set.plan.total_batches
+                    && plan
+                        .batches()
+                        .iter()
+                        .zip(&members)
+                        .all(|(batch, stored)| batch.record_ids() == stored.as_slice())
+            })
+            .ok_or_else(|| CheckpointError::PlanConflict {
+                detail: format!("plan {plan_id}: skład nie odpowiada zapisanemu skrótowi"),
+            })?;
+
+        if let Some((sent_column, _)) = sent_columns(set.plan.target) {
+            let pending: Vec<i64> = set
+                .batches
+                .iter()
+                .zip(&members)
+                .filter(|(batch, _)| batch.state.is_resumable())
+                .flat_map(|(_, ids)| ids.iter().copied())
+                .collect();
+            let already_sent =
+                self.count_marked_sent(sent_column, &set.plan.journal_id, &pending)?;
+            if already_sent > 0 {
+                return Err(CheckpointError::RecordsAlreadySent {
+                    plan_id: plan_id.to_string(),
+                    count: already_sent,
+                });
+            }
+        }
+        Ok((plan, set))
+    }
+
+    /// Ile z `ids` w dzienniku ma już status wysłania `Y` w kolumnie `sent_column`
+    /// (stały identyfikator z [`sent_columns`]).
+    fn count_marked_sent(
+        &self,
+        sent_column: &'static str,
+        journal_id: &JournalId,
+        ids: &[i64],
+    ) -> Result<usize, CheckpointError> {
+        let mut total = 0usize;
+        for chunk in ids.chunks(500) {
+            let placeholders = (0..chunk.len())
+                .map(|index| format!("?{}", index + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT COUNT(*) FROM qso_records
+                 WHERE journal_id = ?1 AND {sent_column} = 'Y' AND id IN ({placeholders})"
+            );
+            let journal = journal_id.as_str();
+            let mut bound: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+            bound.push(&journal);
+            for id in chunk {
+                bound.push(id);
+            }
+            let count: i64 = self
+                .conn
+                .query_row(&sql, bound.as_slice(), |row| row.get(0))?;
+            total += count as usize;
+        }
+        Ok(total)
     }
 
     /// Liczba trwałych planów (diagnostyka i testy).

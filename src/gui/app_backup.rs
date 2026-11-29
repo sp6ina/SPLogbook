@@ -423,11 +423,12 @@ impl SpLogApp {
             Err(e) => log::error!("active journal after the log was replaced: {e}"),
         }
         if self.runtime.backup.storage.is_file() {
-            crate::gui::online_sync_upload::recover_upload_checkpoints_after_restart(
-                &self.services.log_db,
-                &mut self.online.online_sync_logs,
-                self.gui.appearance.language,
-            );
+            self.online.interrupted_plans =
+                crate::gui::online_sync_upload::recover_upload_checkpoints_after_restart(
+                    &self.services.log_db,
+                    &mut self.online.online_sync_logs,
+                    self.gui.appearance.language,
+                );
         }
         self.rebuild_awards_full();
         self.rebuild_scp();

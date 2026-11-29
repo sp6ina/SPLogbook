@@ -55,6 +55,12 @@ releases.
   ExpertSDR, Thetis) and FlexRadio SmartSDR CWX. Speed changes go to the radio, Esc stops
   at once (`cw_macros_stop`, `cwx clear`), and the text passes the TX arbiter: it is refused
   while another radio transmits or the TX state is unknown, while stopping is never blocked.
+- **Resume interrupted uploads** — the Upload Queue tab of Online Sync lists upload plans
+  that stopped before the end (service, journal, batches sent and remaining, batches to
+  check) with "Resume remaining batches" and "Discard plan" (after a confirmation). Resuming
+  restores exactly the stored plan and sends only the batches that have not gone out;
+  accepted batches are never sent again, and a plan whose remaining QSOs another plan has
+  already sent is refused instead of uploading them twice.
 - **Contest sessions** — score, multipliers, rate, dupes and Cabrillo cover only the QSOs of
   the session; sent exchange per contest; Cabrillo 3.0 categories and header fields per the
   WWROF specification; IARU HF scoring by ITU zones and HQ stations.

@@ -4,6 +4,7 @@
 //! Online synchronization UI state (LoTW, eQSL, Club Log, etc.).
 
 use crate::cloud::upload_plan::UploadTarget;
+use crate::core::database::upload_checkpoint::InterruptedUploadPlan;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
@@ -186,6 +187,11 @@ pub struct OnlineSyncUiState {
     pub lotw_download_busy: Arc<AtomicBool>,
     /// Trwa pobieranie skrzynki odbiorczej eQSL (wyłącznie informacja zwrotna w UI).
     pub eqsl_download_busy: Arc<AtomicBool>,
+    /// Przerwane plany wysyłki z trwałych checkpointów (F-07). Odświeżane po starcie, po
+    /// przejściu na zakładkę kolejki, przyciskiem i po każdej akcji — nigdy przy rysowaniu.
+    pub interrupted_plans: Vec<InterruptedUploadPlan>,
+    /// Plan, którego odrzucenie czeka na potwierdzenie operatora.
+    pub pending_discard: Option<String>,
 }
 
 impl OnlineSyncUiState {
@@ -200,6 +206,8 @@ impl OnlineSyncUiState {
             uploads: UploadActivity::default(),
             lotw_download_busy: Arc::new(AtomicBool::new(false)),
             eqsl_download_busy: Arc::new(AtomicBool::new(false)),
+            interrupted_plans: Vec::new(),
+            pending_discard: None,
         }
     }
 

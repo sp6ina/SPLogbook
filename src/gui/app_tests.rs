@@ -7247,6 +7247,109 @@ fn s17g_h09_psk_reporter_command_opens_the_psk_reporter_tab() {
     );
 }
 
+/// F-07: zakładka kolejki pokazuje przerwany plan z przyciskami „Wznów pozostałe partie”
+/// i „Odrzuć plan”; odrzucenie wymaga potwierdzenia i anuluje plan w bazie.
+#[test]
+fn f07_queue_tab_lists_an_interrupted_plan_and_discards_it_after_confirmation() {
+    use crate::cloud::upload_plan::{SelectionPolicy, UploadTarget};
+    use crate::core::i18n::{key, tr};
+    use crate::gui::online_sync::{InterruptedPlanAction, handle_interrupted_plan_action};
+    let mut app = s2_app();
+    let lang = app.gui.appearance.language;
+    let journal = app.active_journal.id.clone();
+    {
+        let db = app.services.log_db.lock().unwrap();
+        for day in 1..=3 {
+            let mut qso = QsoRecord::new(format!("TST{day}F"), "20m", "CW");
+            qso.journal_id = Some(journal.clone());
+            qso.qso_date = format!("202610{day:02}");
+            qso.time_on = "1200".to_string();
+            db.insert_qso(&qso).unwrap();
+        }
+    }
+    let plan = crate::gui::online_sync_upload::build_plan(
+        &app,
+        UploadTarget::Lotw,
+        SelectionPolicy::PendingOnly,
+    )
+    .expect("plan");
+    app.services
+        .log_db
+        .lock()
+        .unwrap()
+        .open_or_create_upload_checkpoint(&plan)
+        .expect("checkpoint");
+    handle_interrupted_plan_action(&mut app, InterruptedPlanAction::Refresh, lang);
+    assert_eq!(app.online.interrupted_plans.len(), 1);
+    assert_eq!(app.online.interrupted_plans[0].remaining_records, 3);
+
+    app.online.show_online_sync_window = true;
+    app.online.active_tab = crate::gui::state::SyncTab::Queue;
+    let ctx = egui::Context::default();
+    let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| {
+        crate::gui::online_sync::render_online_sync_window(app, ui.ctx());
+    };
+    s17g_warm_up(&ctx, &mut app, &mut draw);
+    let shapes = s17g_frame(&ctx, &mut app, Vec::new(), &mut draw);
+    for label in [key::SYNC_RESUME_BTN, key::SYNC_DISCARD_BTN] {
+        assert!(
+            !s17g_text_rects(&shapes, tr(label, lang)).is_empty(),
+            "{} is shown",
+            tr(label, lang)
+        );
+    }
+
+    // Pierwsze kliknięcie tylko pyta; plan nadal jest na liście.
+    let plan_id = plan.plan_id().to_string();
+    handle_interrupted_plan_action(
+        &mut app,
+        InterruptedPlanAction::AskDiscard(plan_id.clone()),
+        lang,
+    );
+    assert_eq!(
+        app.online.pending_discard.as_deref(),
+        Some(plan_id.as_str())
+    );
+    let shapes = s17g_frame(&ctx, &mut app, Vec::new(), &mut draw);
+    assert_ne!(
+        s17g_text_rects(&shapes, tr(key::SYNC_DISCARD_YES, lang)).len(),
+        0
+    );
+    handle_interrupted_plan_action(&mut app, InterruptedPlanAction::CancelDiscard, lang);
+    assert_eq!(app.online.pending_discard, None);
+    assert_eq!(app.online.interrupted_plans.len(), 1);
+
+    handle_interrupted_plan_action(
+        &mut app,
+        InterruptedPlanAction::AskDiscard(plan_id.clone()),
+        lang,
+    );
+    handle_interrupted_plan_action(
+        &mut app,
+        InterruptedPlanAction::ConfirmDiscard(plan_id.clone()),
+        lang,
+    );
+    assert_eq!(app.online.interrupted_plans.len(), 0);
+    assert_eq!(app.online.pending_discard, None);
+    let state = app
+        .services
+        .log_db
+        .lock()
+        .unwrap()
+        .load_upload_plan(&plan_id)
+        .unwrap()
+        .unwrap()
+        .state;
+    assert_eq!(state, crate::cloud::upload_checkpoint::PlanState::Cancelled);
+    assert!(
+        app.online
+            .online_sync_logs
+            .iter()
+            .any(|line| line.contains(&plan_id)),
+        "the discard is logged"
+    );
+}
+
 /// H-10: okno edycji QSO ma stałe ID — zmiana znaku nie zabiera fokusu z pola ani pozycji okna.
 #[test]
 fn s17g_h10_edit_qso_dialog_keeps_focus_while_the_callsign_changes() {

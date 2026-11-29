@@ -397,12 +397,14 @@ impl SpLogApp {
             ptt: crate::gui::state::PttUiState::default(),
         };
 
-        // F-20R: lokalne recovery przerwanego uploadu (bez sieci, bez ponowienia).
-        crate::gui::online_sync_upload::recover_upload_checkpoints_after_restart(
-            &app.services.log_db,
-            &mut app.online.online_sync_logs,
-            app.gui.appearance.language,
-        );
+        // F-20R: lokalne recovery przerwanego uploadu (bez sieci, bez ponowienia); plany
+        // przerwane przed końcem trafiają na listę wznowień (F-07).
+        app.online.interrupted_plans =
+            crate::gui::online_sync_upload::recover_upload_checkpoints_after_restart(
+                &app.services.log_db,
+                &mut app.online.online_sync_logs,
+                app.gui.appearance.language,
+            );
 
         app.rebuild_awards_full();
 

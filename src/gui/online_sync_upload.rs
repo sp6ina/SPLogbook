@@ -26,6 +26,7 @@ use crate::cloud::upload_plan::{
 use crate::core::database::LogDatabase;
 use crate::core::database::upload_checkpoint::BatchCheckpointSet;
 use crate::core::database::upload_checkpoint::CheckpointError;
+use crate::core::database::upload_checkpoint::InterruptedUploadPlan;
 use crate::core::i18n::{Language, Msg, key};
 use crate::gui::app::SpLogApp;
 use crate::gui::state::online_sync::UploadRun;
@@ -116,6 +117,20 @@ pub(crate) enum Transport {
     AdifRequest,
     /// Usługa wysyłająca pojedyncze QSO (HamQTH, Cloudlog, HRDLog).
     PerQso,
+    /// Testy: zapisuje numer paczki i zgłasza jej przyjęcie, bez sieci. Cała ścieżka
+    /// checkpointu (przygotowanie, wynik, lokalny commit) działa jak w produkcji.
+    #[cfg(test)]
+    Recording(Arc<Mutex<Vec<usize>>>),
+}
+
+/// Sposób wysyłki usługi — ten sam, którego używają przyciski Online Sync.
+pub(crate) fn transport_for(target: UploadTarget) -> Transport {
+    match target {
+        UploadTarget::Lotw => Transport::Tqsl,
+        UploadTarget::Eqsl => Transport::Eqsl,
+        UploadTarget::ClubLog | UploadTarget::Qrz => Transport::AdifRequest,
+        UploadTarget::HamQth | UploadTarget::Cloudlog | UploadTarget::HrdLog => Transport::PerQso,
+    }
 }
 
 /// Błąd rozpoczęcia uploadu (przed wykonaniem jakiegokolwiek żądania).
@@ -661,6 +676,13 @@ async fn execute_batch(
             },
         },
         Transport::PerQso => execute_per_qso(target, credentials, &qsos).await,
+        #[cfg(test)]
+        Transport::Recording(sent) => {
+            sent.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(ordinal);
+            BatchOutcome::Accepted
+        }
     };
 
     // 3. Zapis wyniku do trwałego checkpointu. Stan docelowy wynika wyłącznie
@@ -873,24 +895,26 @@ pub(crate) fn start_upload(
 /// `InFlight` → `Unknown`, `Committing` → `RecoveryRequired`, `Accepted` →
 /// dokończenie lokalnego zapisu statusu i daty z trwałego dowodu, `Completed` →
 /// nigdy nie wysyłane ponownie.
+///
+/// Zwraca plany przerwane przed końcem (F-07), które operator może wznowić albo odrzucić.
 pub(crate) fn recover_upload_checkpoints_after_restart(
     log_db: &DbHandle,
     logs: &mut Vec<String>,
     lang: Language,
-) {
+) -> Vec<InterruptedUploadPlan> {
     let now = crate::cloud::scheduler::now_unix();
     let reports = {
         let Ok(db) = log_db.lock() else {
             log::error!(
                 "F-20R: baza danych niedostepna - nie mozna odtworzyc checkpointow uploadu"
             );
-            return;
+            return Vec::new();
         };
         match db.recover_upload_checkpoints(now) {
             Ok(reports) => reports,
             Err(error) => {
                 log::error!("F-20R: recovery checkpointow uploadu nie powiodlo sie: {error}");
-                return;
+                return Vec::new();
             }
         }
     };
@@ -923,6 +947,121 @@ pub(crate) fn recover_upload_checkpoints_after_restart(
             logs.push(message);
         }
     }
+    let interrupted = load_interrupted_plans(log_db);
+    if !interrupted.is_empty() {
+        let message = Msg::new(key::SYNC_INTERRUPTED_FOUND)
+            .arg("count", interrupted.len())
+            .text(lang);
+        log::info!("{message}");
+        logs.push(message);
+    }
+    interrupted
+}
+
+/// Przerwane plany z bazy (F-07); błąd bazy daje pustą listę i wpis w logu.
+fn load_interrupted_plans(log_db: &DbHandle) -> Vec<InterruptedUploadPlan> {
+    let Ok(db) = log_db.lock() else {
+        log::error!("F-07: baza danych niedostepna - brak listy przerwanych wysylek");
+        return Vec::new();
+    };
+    db.interrupted_upload_plans().unwrap_or_else(|error| {
+        log::error!("F-07: lista przerwanych wysylek niedostepna: {error}");
+        Vec::new()
+    })
+}
+
+/// Odświeża listę przerwanych planów w oknie Online Sync (F-07).
+pub(crate) fn refresh_interrupted_plans(app: &mut SpLogApp) {
+    app.online.interrupted_plans = load_interrupted_plans(&app.services.log_db);
+    let listed = |id: &String| {
+        app.online
+            .interrupted_plans
+            .iter()
+            .any(|item| item.plan.plan_id == *id)
+    };
+    if !app.online.pending_discard.as_ref().is_some_and(listed) {
+        app.online.pending_discard = None;
+    }
+}
+
+/// Wznawia przerwany plan (F-07): odtwarza dokładnie zapisany plan i wysyła wyłącznie
+/// paczki, które jeszcze nie poszły. Paczki zakończone nie są wysyłane ponownie, a paczki
+/// o niepewnym wyniku są pomijane (decyzję podejmuje [`execute_plan`] ze stanu trwałego).
+pub(crate) fn resume_interrupted_plan(app: &mut SpLogApp, plan_id: &str, lang: Language) {
+    let restored = match app.services.log_db.lock() {
+        Ok(db) => db.restore_interrupted_upload_plan(plan_id),
+        Err(_) => Err(CheckpointError::Database(
+            "database unavailable".to_string(),
+        )),
+    };
+    match restored {
+        Ok((plan, _checkpoint)) => {
+            let target = plan.target();
+            push_log(
+                app,
+                Msg::new(key::SYNC_RESUME_STARTED)
+                    .arg("service", target.label())
+                    .arg("plan", plan_id)
+                    .text(lang),
+            );
+            let credentials = UploadCredentialsSnapshot::from_app(app);
+            run_upload(app, plan, transport_for(target), credentials, lang);
+        }
+        Err(CheckpointError::RecordsAlreadySent { count, .. }) => push_log(
+            app,
+            Msg::new(key::SYNC_RESUME_ALREADY_SENT)
+                .arg("plan", plan_id)
+                .arg("count", count)
+                .text(lang),
+        ),
+        Err(error) => push_log(
+            app,
+            Msg::new(key::SYNC_RESUME_FAILED)
+                .arg("plan", plan_id)
+                .arg("err", error)
+                .text(lang),
+        ),
+    }
+    refresh_interrupted_plans(app);
+}
+
+/// Odrzuca przerwany plan (F-07): jego niewysłane paczki zostają anulowane i nie są
+/// wysyłane. Zapis planu i wyniki zakończonych paczek zostają w bazie.
+pub(crate) fn discard_interrupted_plan(app: &mut SpLogApp, plan_id: &str, lang: Language) {
+    app.online.pending_discard = None;
+    let target = app
+        .online
+        .interrupted_plans
+        .iter()
+        .find(|item| item.plan.plan_id == plan_id)
+        .map(|item| item.plan.target);
+    if let Some(target) = target
+        && app.online.uploads.progress(target).is_some()
+    {
+        push_log(
+            app,
+            Msg::new(key::SYNC_UPLOAD_ALREADY_RUNNING)
+                .arg("service", target.label())
+                .text(lang),
+        );
+        return;
+    }
+    let cancelled = match app.services.log_db.lock() {
+        Ok(db) => db.cancel_upload_plan(plan_id, checkpoint_now()),
+        Err(_) => Err(CheckpointError::Database(
+            "database unavailable".to_string(),
+        )),
+    };
+    let message = match cancelled {
+        Ok(plan) => Msg::new(key::SYNC_PLAN_DISCARDED)
+            .arg("service", plan.target.label())
+            .arg("plan", plan_id),
+        Err(error) => Msg::new(key::SYNC_DISCARD_FAILED)
+            .arg("plan", plan_id)
+            .arg("err", error),
+    };
+    push_log(app, message.text(lang));
+    refresh_interrupted_plans(app);
 }
 #[cfg(test)]
 mod tests {
@@ -1000,6 +1139,256 @@ mod tests {
         );
         assert!(message.contains("LoTW"));
         assert_ne!(message, "");
+    }
+
+    // ---------------------------------------------------------------------------------
+    // F-07: wznawianie przerwanych planów z checkpointów F20-R1
+    // ---------------------------------------------------------------------------------
+
+    use crate::cloud::upload_checkpoint::OutcomeSnapshot;
+    use crate::core::qso::QsoRecord;
+
+    const F07_JOURNAL: &str = "F07_A";
+
+    /// Baza w pamięci z `count` syntetycznymi QSO w jednym dzienniku.
+    fn f07_db(count: usize) -> LogDatabase {
+        let db = LogDatabase::open_in_memory().expect("in-memory database");
+        db.create_journal(&crate::core::database::Journal {
+            id: F07_JOURNAL.to_string(),
+            name: "F07".to_string(),
+            station_callsign: "TSTSTN".to_string(),
+            operator: "TSTOP".to_string(),
+            my_gridsquare: "JO90AA".to_string(),
+            my_pga: String::new(),
+            description: "synthetic F-07 fixture".to_string(),
+            is_default: true,
+        })
+        .expect("journal");
+        let qsos: Vec<QsoRecord> = (0..count)
+            .map(|index| {
+                let mut qso = QsoRecord::new(format!("TST{index:03}"), "20m", "CW");
+                qso.journal_id = Some(F07_JOURNAL.to_string());
+                qso.qso_date = format!("202601{:02}", index + 1);
+                qso.time_on = "120000".to_string();
+                qso
+            })
+            .collect();
+        db.batch_insert_qsos(&qsos).expect("insert");
+        db
+    }
+
+    fn f07_plan(db: &LogDatabase, attempt: &str, batch_size: usize) -> UploadPlan {
+        let journal = JournalId::new(F07_JOURNAL).expect("journal id");
+        let records = db
+            .select_upload_candidates_for_journal(&journal, UploadTarget::Lotw)
+            .expect("candidates");
+        UploadPlan::build(
+            UploadTarget::Lotw,
+            journal,
+            SelectionPolicy::PendingOnly,
+            attempt,
+            1_700_000_000,
+            records,
+            batch_size,
+        )
+        .expect("plan")
+    }
+
+    /// Paczka przyjęta przez usługę i zatwierdzona lokalnie (`Completed`).
+    fn f07_commit(db: &LogDatabase, plan_id: &str, ordinal: usize, now: u64) {
+        db.prepare_upload_batch(plan_id, ordinal, "payload-digest", now)
+            .expect("prepare");
+        db.start_upload_batch(plan_id, ordinal, now + 1)
+            .expect("start");
+        let count = db.load_batch(plan_id, ordinal).expect("batch").record_count;
+        db.record_upload_batch_outcome(
+            plan_id,
+            ordinal,
+            OutcomeSnapshot::from_outcome(&BatchOutcome::Accepted, count),
+            now + 2,
+        )
+        .expect("accepted");
+        let batch = db
+            .commit_batch_acceptance_with_dates(plan_id, ordinal, now + 3)
+            .expect("commit");
+        assert_eq!(batch.state, BatchState::Completed);
+    }
+
+    /// Paczka 1 z 3 zatwierdzona przed przerwaniem: po restarcie lista pokazuje plan,
+    /// a wznowienie wysyła wyłącznie paczki 2 i 3 — paczka 1 nie jest duplikowana.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn f07_resume_sends_only_batches_two_and_three_after_a_restart() {
+        let db = f07_db(6);
+        let plan = f07_plan(&db, "attempt-f07", 2);
+        assert_eq!(plan.batch_count(), 3);
+        db.open_or_create_upload_checkpoint(&plan)
+            .expect("checkpoint");
+        f07_commit(&db, plan.plan_id(), 0, 1_700_000_010);
+
+        // Restart: recovery jest lokalne i niczego nie wysyła.
+        db.recover_upload_checkpoints(1_700_000_100)
+            .expect("recovery");
+        let listed = db.interrupted_upload_plans().expect("list");
+        assert_eq!(listed.len(), 1);
+        let item = &listed[0];
+        assert_eq!(item.plan.plan_id, plan.plan_id());
+        assert_eq!(item.plan.target, UploadTarget::Lotw);
+        assert_eq!((item.completed_batches, item.completed_records), (1, 2));
+        assert_eq!((item.remaining_batches, item.remaining_records), (2, 4));
+        assert_eq!(item.manual_batches, 0);
+
+        // Plan odtworzony z checkpointu jest dokładnie zapisanym planem.
+        let (restored, checkpoint) = db
+            .restore_interrupted_upload_plan(plan.plan_id())
+            .expect("restore");
+        assert_eq!(restored.plan_id(), plan.plan_id());
+        assert_eq!(restored.record_ids(), plan.record_ids());
+        assert_eq!(restored.batch_size(), 2);
+        assert_eq!(checkpoint.resumable_ordinals(), vec![1, 2]);
+
+        let db: DbHandle = Arc::new(Mutex::new(db));
+        let activity = crate::gui::state::online_sync::UploadActivity::default();
+        let run = activity
+            .begin(UploadTarget::Lotw, restored.batch_count())
+            .expect("run");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let report = execute_plan(
+            restored,
+            checkpoint,
+            Transport::Recording(sent.clone()),
+            credentials(),
+            db.clone(),
+            tx,
+            &run,
+            Language::En,
+        )
+        .await;
+        assert_eq!(
+            *sent.lock().unwrap(),
+            vec![1, 2],
+            "only batches 2 and 3 may be sent"
+        );
+        assert_eq!(report.accepted_records, 6);
+        assert!(report.status.is_success());
+        assert_eq!(
+            activity
+                .progress(UploadTarget::Lotw)
+                .map(|p| p.done_batches),
+            Some(3)
+        );
+        drop(run);
+        let log: Vec<String> = rx.try_iter().map(|(text, _)| text).collect();
+        assert!(log.iter().any(|line| line.contains("1/3")), "{log:?}");
+
+        let guard = db.lock().unwrap();
+        let after = guard
+            .load_upload_checkpoint_set(plan.plan_id())
+            .expect("after");
+        assert_eq!(after.plan.state, PlanState::Completed);
+        assert!(after.all_batches_completed());
+        // Paczka 1 zachowuje datę zakończenia z pierwszej wysyłki.
+        assert_eq!(after.batches[0].completed_at, Some(1_700_000_013));
+        assert_eq!(guard.interrupted_upload_plans().expect("list").len(), 0);
+        assert!(
+            guard
+                .restore_interrupted_upload_plan(plan.plan_id())
+                .is_err(),
+            "a completed plan cannot be resumed"
+        );
+        // Wszystkie 6 QSO mają status wysłania LoTW, żadne nie zostało kandydatem.
+        let journal = JournalId::new(F07_JOURNAL).unwrap();
+        assert_eq!(
+            guard
+                .select_upload_candidates_for_journal(&journal, UploadTarget::Lotw)
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    /// QSO z pozostałych paczek wysłał w międzyczasie inny plan: wznowienie jest
+    /// odrzucane (byłby duplikat), a odrzucenie planu usuwa go z listy.
+    #[test]
+    fn f07_resume_is_refused_when_another_plan_already_sent_the_remaining_qsos() {
+        let db = f07_db(6);
+        let first = f07_plan(&db, "attempt-first", 2);
+        db.open_or_create_upload_checkpoint(&first).expect("first");
+        f07_commit(&db, first.plan_id(), 0, 1_700_000_010);
+
+        // Nowe kliknięcie „wyślij” buduje plan z 4 pozostałych QSO i wysyła go w całości.
+        let second = f07_plan(&db, "attempt-second", 2);
+        assert_ne!(second.plan_id(), first.plan_id());
+        assert_eq!(second.total_records(), 4);
+        db.open_or_create_upload_checkpoint(&second)
+            .expect("second");
+        f07_commit(&db, second.plan_id(), 0, 1_700_000_020);
+        f07_commit(&db, second.plan_id(), 1, 1_700_000_030);
+
+        assert_eq!(
+            db.restore_interrupted_upload_plan(first.plan_id()),
+            Err(CheckpointError::RecordsAlreadySent {
+                plan_id: first.plan_id().to_string(),
+                count: 4,
+            })
+        );
+        let listed = db.interrupted_upload_plans().expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].plan.plan_id, first.plan_id());
+
+        db.cancel_upload_plan(first.plan_id(), 1_700_000_040)
+            .expect("discard");
+        assert_eq!(db.interrupted_upload_plans().expect("list").len(), 0);
+        assert!(matches!(
+            db.restore_interrupted_upload_plan(first.plan_id()),
+            Err(CheckpointError::PlanConflict { .. })
+        ));
+    }
+
+    /// Plan, który nigdy nie wystartował, wraca ze stałym rozmiarem paczki usługi;
+    /// paczka o niepewnym wyniku jest liczona osobno i nie jest wznawiana.
+    #[test]
+    fn f07_restored_plan_keeps_the_service_batch_size_and_counts_uncertain_batches() {
+        let db = f07_db(3);
+        let plan = f07_plan(&db, "attempt-single", UploadTarget::Lotw.batch_size());
+        assert_eq!(plan.batch_count(), 1);
+        db.open_or_create_upload_checkpoint(&plan)
+            .expect("checkpoint");
+        let listed = db.interrupted_upload_plans().expect("list");
+        assert_eq!(listed[0].remaining_batches, 1);
+        let (restored, _) = db
+            .restore_interrupted_upload_plan(plan.plan_id())
+            .expect("restore");
+        assert_eq!(restored.batch_size(), UploadTarget::Lotw.batch_size());
+        assert_eq!(restored.plan_id(), plan.plan_id());
+        assert_eq!(restored.record_ids(), plan.record_ids());
+        assert_eq!(restored.attempt_id(), "attempt-single");
+
+        // Paczka w locie przy przerwaniu → Unknown po restarcie: nie ma czego wznawiać.
+        db.prepare_upload_batch(plan.plan_id(), 0, "payload-digest", 1_700_000_010)
+            .expect("prepare");
+        db.start_upload_batch(plan.plan_id(), 0, 1_700_000_011)
+            .expect("start");
+        db.recover_upload_checkpoints(1_700_000_100)
+            .expect("recovery");
+        assert_eq!(db.interrupted_upload_plans().expect("list").len(), 0);
+        assert_eq!(
+            db.restore_interrupted_upload_plan(plan.plan_id()),
+            Err(CheckpointError::NothingToResume {
+                plan_id: plan.plan_id().to_string()
+            })
+        );
+
+        assert!(matches!(transport_for(UploadTarget::Lotw), Transport::Tqsl));
+        assert!(matches!(transport_for(UploadTarget::Eqsl), Transport::Eqsl));
+        assert!(matches!(
+            transport_for(UploadTarget::Qrz),
+            Transport::AdifRequest
+        ));
+        assert!(matches!(
+            transport_for(UploadTarget::HrdLog),
+            Transport::PerQso
+        ));
     }
 
     #[test]

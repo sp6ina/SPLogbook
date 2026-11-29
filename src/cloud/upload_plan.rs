@@ -244,6 +244,17 @@ fn normalize_time(raw: &str) -> String {
     format!("{trimmed:0<6}")
 }
 
+/// Tożsamość planu odczytana z trwałego checkpointu (F-07).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredPlanIdentity {
+    pub target: UploadTarget,
+    pub journal_id: JournalId,
+    pub policy: SelectionPolicy,
+    pub plan_id: String,
+    pub attempt_id: String,
+    pub created_at: u64,
+}
+
 /// Zmaterializowany plan uploadu jednej usługi w jednym dzienniku.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UploadPlan {
@@ -311,6 +322,41 @@ impl UploadPlan {
 
     pub fn journal_id(&self) -> &JournalId {
         &self.journal_id
+    }
+
+    /// Odtwarza plan zapisany w trwałym checkpoincie (F-07): ta sama tożsamość, kolejność
+    /// rekordów i rozmiar paczki. Rekordy **nie** są sortowane ponownie, a `plan_id` nie
+    /// jest wyliczany od nowa — skład sprawdza skrót planu przy otwarciu checkpointu.
+    pub fn restore(
+        identity: StoredPlanIdentity,
+        record_ids: Vec<i64>,
+        batch_size: usize,
+    ) -> Result<Self, PlanError> {
+        if batch_size == 0 {
+            return Err(PlanError::ZeroBatchSize);
+        }
+        if identity.attempt_id.trim().is_empty() {
+            return Err(PlanError::MissingAttemptId);
+        }
+        let mut seen = std::collections::HashSet::with_capacity(record_ids.len());
+        for id in &record_ids {
+            if !seen.insert(*id) {
+                return Err(PlanError::DuplicateRecord(*id));
+            }
+        }
+        Ok(Self {
+            target: identity.target,
+            journal_id: identity.journal_id,
+            policy: identity.policy,
+            plan_id: identity.plan_id,
+            attempt_id: identity.attempt_id,
+            created_at: identity.created_at,
+            records: record_ids
+                .into_iter()
+                .map(|id| PlanRecord::new(id, "", ""))
+                .collect(),
+            batch_size,
+        })
     }
 
     pub fn policy(&self) -> SelectionPolicy {

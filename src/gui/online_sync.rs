@@ -23,6 +23,7 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
     let max_h = (screen_height * 0.82).min(520.0);
 
     let mut active_tab = app.online.active_tab;
+    let mut plan_action: Option<InterruptedPlanAction> = None;
 
     egui::Window::new(format!("🌐 {}", tr(key::SYNC_TITLE, lang)))
         .open(&mut is_open)
@@ -605,6 +606,7 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                             }
                                         }
                                     });
+                                    interrupted_plans_section(ui, app, lang, &mut plan_action);
                                 });
                             }
                             SyncTab::Logs => {
@@ -646,7 +648,15 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
             });
         });
 
+    // F-07: przejście na zakładkę kolejki odświeża listę przerwanych wysyłek.
+    let queue_opened = active_tab == SyncTab::Queue && app.online.active_tab != SyncTab::Queue;
     app.online.active_tab = active_tab;
+    if queue_opened {
+        crate::gui::online_sync_upload::refresh_interrupted_plans(app);
+    }
+    if let Some(action) = plan_action {
+        handle_interrupted_plan_action(app, action, lang);
+    }
 
     if close_req {
         is_open = false;
@@ -695,6 +705,148 @@ fn upload_button(
         }
     }
     clicked
+}
+
+/// Działanie operatora na liście przerwanych wysyłek (F-07).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InterruptedPlanAction {
+    Refresh,
+    Resume(String),
+    AskDiscard(String),
+    ConfirmDiscard(String),
+    CancelDiscard,
+}
+
+/// Wykonuje działanie wybrane na liście przerwanych wysyłek — poza rysowaniem okna.
+pub(crate) fn handle_interrupted_plan_action(
+    app: &mut SpLogApp,
+    action: InterruptedPlanAction,
+    lang: crate::core::i18n::Language,
+) {
+    use crate::gui::online_sync_upload::{
+        discard_interrupted_plan, refresh_interrupted_plans, resume_interrupted_plan,
+    };
+    match action {
+        InterruptedPlanAction::Refresh => refresh_interrupted_plans(app),
+        InterruptedPlanAction::Resume(plan_id) => resume_interrupted_plan(app, &plan_id, lang),
+        InterruptedPlanAction::AskDiscard(plan_id) => app.online.pending_discard = Some(plan_id),
+        InterruptedPlanAction::ConfirmDiscard(plan_id) => {
+            discard_interrupted_plan(app, &plan_id, lang);
+        }
+        InterruptedPlanAction::CancelDiscard => app.online.pending_discard = None,
+    }
+}
+
+/// Lista przerwanych wysyłek w zakładce kolejki (F-07): usługa, dziennik, paczki wysłane,
+/// pozostałe i do sprawdzenia oraz przyciski „Wznów pozostałe partie” i „Odrzuć plan”.
+/// Odczytuje wyłącznie listę zapamiętaną w stanie okna — bez blokady bazy przy rysowaniu.
+fn interrupted_plans_section(
+    ui: &mut egui::Ui,
+    app: &SpLogApp,
+    lang: crate::core::i18n::Language,
+    action: &mut Option<InterruptedPlanAction>,
+) {
+    let palette = ui.palette();
+    ui.add_space(8.0);
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(tr(key::SYNC_INTERRUPTED_HEADING, lang))
+                .strong()
+                .size(13.0)
+                .color(palette.accent),
+        );
+        if ui.small_button(tr(key::BTN_REFRESH, lang)).clicked() {
+            *action = Some(InterruptedPlanAction::Refresh);
+        }
+    });
+    ui.label(
+        egui::RichText::new(tr(key::SYNC_INTERRUPTED_HINT, lang))
+            .small()
+            .color(palette.text_muted),
+    );
+    let plans = &app.online.interrupted_plans;
+    if plans.is_empty() {
+        ui.label(
+            egui::RichText::new(tr(key::SYNC_INTERRUPTED_NONE, lang))
+                .italics()
+                .color(palette.text_muted),
+        );
+        return;
+    }
+    egui::Grid::new("interrupted_upload_plans")
+        .num_columns(6)
+        .striped(true)
+        .spacing([12.0, 4.0])
+        .show(ui, |ui| {
+            for header in [
+                key::SYNC_QUEUE_COL_SERVICE,
+                key::SYNC_INTERRUPTED_COL_JOURNAL,
+                key::SYNC_INTERRUPTED_COL_SENT,
+                key::SYNC_INTERRUPTED_COL_REMAINING,
+                key::SYNC_INTERRUPTED_COL_MANUAL,
+            ] {
+                ui.label(egui::RichText::new(tr(header, lang)).strong());
+            }
+            ui.label("");
+            ui.end_row();
+            for item in plans {
+                let plan_id = &item.plan.plan_id;
+                let busy = app.online.uploads.progress(item.plan.target).is_some();
+                ui.label(item.plan.target.label())
+                    .on_hover_text(plan_id.as_str());
+                ui.label(item.plan.journal_id.as_str());
+                ui.label(
+                    Msg::new(key::SYNC_INTERRUPTED_BATCHES)
+                        .arg("count", item.completed_batches)
+                        .arg("qsos", item.completed_records)
+                        .text(lang),
+                );
+                ui.label(
+                    Msg::new(key::SYNC_INTERRUPTED_BATCHES)
+                        .arg("count", item.remaining_batches)
+                        .arg("qsos", item.remaining_records)
+                        .text(lang),
+                );
+                let manual_color = if item.manual_batches > 0 {
+                    palette.warning
+                } else {
+                    palette.text_muted
+                };
+                ui.colored_label(manual_color, item.manual_batches.to_string());
+                ui.horizontal(|ui| {
+                    if app.online.pending_discard.as_ref() == Some(plan_id) {
+                        if ui.button(tr(key::SYNC_DISCARD_YES, lang)).clicked() {
+                            *action = Some(InterruptedPlanAction::ConfirmDiscard(plan_id.clone()));
+                        }
+                        if ui.button(tr(key::BTN_CANCEL, lang)).clicked() {
+                            *action = Some(InterruptedPlanAction::CancelDiscard);
+                        }
+                    } else {
+                        let resume = ui
+                            .add_enabled(!busy, egui::Button::new(tr(key::SYNC_RESUME_BTN, lang)));
+                        let discard = ui
+                            .add_enabled(!busy, egui::Button::new(tr(key::SYNC_DISCARD_BTN, lang)));
+                        if busy {
+                            resume.on_disabled_hover_text(tr(key::SYNC_INTERRUPTED_BUSY, lang));
+                        } else if resume.clicked() {
+                            *action = Some(InterruptedPlanAction::Resume(plan_id.clone()));
+                        } else if discard.clicked() {
+                            *action = Some(InterruptedPlanAction::AskDiscard(plan_id.clone()));
+                        }
+                    }
+                });
+                ui.end_row();
+            }
+        });
+    if let Some(plan_id) = &app.online.pending_discard {
+        ui.colored_label(
+            palette.warning,
+            Msg::new(key::SYNC_DISCARD_CONFIRM)
+                .arg("plan", plan_id)
+                .text(lang),
+        );
+    }
 }
 
 /// Nazwa źródła callbooka w języku interfejsu; nazwy serwisów pozostają własne.
