@@ -1762,6 +1762,8 @@
   "sync.upload_cancelled": "[{service}] ABGEBROCHEN: vor dem Abbruch akzeptiert {accepted}, nicht gesendet {not_attempted}.",
   "sync.upload_cancel_btn": "Upload abbrechen",
   "sync.upload_cancel_requested": "Abbruch angefordert — das aktuelle Paket kann noch abschließen.",
+  "sync.upload_already_running": "[{service}] Ein Upload läuft bereits — warten Sie, bis er fertig ist, oder brechen Sie ihn ab.",
+  "sync.upload_progress": "Pakete: {done}/{total}",
   "toast.dismiss": "Benachrichtigung schließen",
   "sync.in_progress": "Wird ausgeführt…",
   "sync.tqsl_detected": "TQSL gefunden unter: {path}",

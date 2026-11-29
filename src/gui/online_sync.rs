@@ -97,7 +97,7 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                         crate::gui::theme::status_badge(ui, &palette, crate::gui::theme::StatusKind::Busy, tr(key::SYNC_IN_PROGRESS, lang));
                                     }
                                     ui.horizontal(|ui| {
-                                        if ui.button(egui::RichText::new(format!("📤 {}", tr(key::SYNC_LOTW_TQSL, lang))).strong()).clicked() {
+                                        if upload_button(ui, app, crate::cloud::upload_plan::UploadTarget::Lotw, egui::RichText::new(format!("📤 {}", tr(key::SYNC_LOTW_TQSL, lang))).strong()) {
                                             if app.config.lotw_tqsl_path.trim().is_empty() {
                                                 app.online.online_sync_logs.push(tr(key::SYNC_TQSL_NOT_FOUND, lang).to_string());
                                             } else {
@@ -182,7 +182,7 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                         crate::gui::theme::status_badge(ui, &palette, crate::gui::theme::StatusKind::Busy, tr(key::SYNC_IN_PROGRESS, lang));
                                     }
                                     ui.horizontal(|ui| {
-                                        if ui.button(format!("📤 {}", tr(key::SYNC_EQSL_UPLOAD, lang))).clicked() {
+                                        if upload_button(ui, app, crate::cloud::upload_plan::UploadTarget::Eqsl, format!("📤 {}", tr(key::SYNC_EQSL_UPLOAD, lang))) {
                                             if app.config.eqsl_username.is_empty() || app.config.eqsl_password.is_empty() {
                                                 app.online.online_sync_logs.push(tr(key::SYNC_EQSL_MISSING_CREDS, lang).to_string());
                                             } else {
@@ -269,7 +269,7 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                     ui.checkbox(&mut app.config.live_auto_upload_clublog, tr(key::SYNC_LIVE_AUTO_UPLOAD_CLUBLOG, lang));
 
                                     ui.add_space(6.0);
-                                    if ui.button(format!("📤 {}", tr(key::SYNC_CLUBLOG_UPLOAD, lang))).clicked() {
+                                    if upload_button(ui, app, crate::cloud::upload_plan::UploadTarget::ClubLog, format!("📤 {}", tr(key::SYNC_CLUBLOG_UPLOAD, lang))) {
                                         if app.config.clublog_callsign.is_empty() || app.config.clublog_password.is_empty() {
                                             app.online.online_sync_logs.push(tr(key::SYNC_CLUBLOG_MISSING_CREDS, lang).to_string());
                                         } else {
@@ -307,7 +307,7 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                     });
 
                                     ui.add_space(4.0);
-                                    if ui.button(format!("📤 {}", tr(key::SYNC_QRZ_UPLOAD, lang))).clicked() {
+                                    if upload_button(ui, app, crate::cloud::upload_plan::UploadTarget::Qrz, format!("📤 {}", tr(key::SYNC_QRZ_UPLOAD, lang))) {
                                         if app.config.qrz_api_key.is_empty() {
                                             app.online.online_sync_logs.push(tr(key::SYNC_QRZ_MISSING_API_KEY, lang).to_string());
                                         } else {
@@ -335,7 +335,7 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                         ui.label(tr(key::SYNC_HAMQTH_PASSWORD, lang));
                                         ui.add(egui::TextEdit::singleline(&mut app.config.hamqth_password).password(true).desired_width(120.0));
                                     });
-                                    if ui.button(tr(key::SYNC_HAMQTH_UPLOAD_BTN, lang)).clicked() {
+                                    if upload_button(ui, app, crate::cloud::upload_plan::UploadTarget::HamQth, tr(key::SYNC_HAMQTH_UPLOAD_BTN, lang)) {
                                         if app.config.hamqth_username.is_empty() || app.config.hamqth_password.is_empty() {
                                             app.online.online_sync_logs.push(tr(key::SYNC_HAMQTH_MISSING_CREDS, lang).to_string());
                                         } else {
@@ -402,7 +402,7 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                         ui.label(tr(key::SYNC_CLOUDLOG_API_KEY, lang));
                                         ui.add(egui::TextEdit::singleline(&mut app.config.cloudlog_api_key).password(true).desired_width(220.0));
                                     });
-                                    if ui.button(tr(key::SYNC_CLOUDLOG_UPLOAD_BTN, lang)).clicked() {
+                                    if upload_button(ui, app, crate::cloud::upload_plan::UploadTarget::Cloudlog, tr(key::SYNC_CLOUDLOG_UPLOAD_BTN, lang)) {
                                         if app.config.cloudlog_url.trim().is_empty() || app.config.cloudlog_api_key.trim().is_empty() {
                                             app.online.online_sync_logs.push(tr(key::SYNC_CLOUDLOG_MISSING_CREDS, lang).to_string());
                                         } else {
@@ -430,7 +430,7 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                         ui.label("Upload Code:");
                                         ui.add(egui::TextEdit::singleline(&mut app.config.hrdlog_upload_code).password(true).desired_width(120.0));
                                     });
-                                    if ui.button(tr(key::SYNC_HRDLOG_UPLOAD_BTN, lang)).clicked() {
+                                    if upload_button(ui, app, crate::cloud::upload_plan::UploadTarget::HrdLog, tr(key::SYNC_HRDLOG_UPLOAD_BTN, lang)) {
                                         if app.config.hrdlog_username.trim().is_empty() || app.config.hrdlog_upload_code.trim().is_empty() {
                                             app.online.online_sync_logs.push(tr(key::SYNC_HRDLOG_MISSING_CREDS, lang).to_string());
                                         } else {
@@ -652,6 +652,49 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
         is_open = false;
     }
     app.online.show_online_sync_window = is_open;
+}
+
+/// Przycisk wysyłki usługi (F-04): w trakcie wysyłki jest zablokowany, a obok są pasek postępu
+/// paczek i przycisk anulowania tej wysyłki. Zwraca `true` po kliknięciu wysyłki.
+fn upload_button(
+    ui: &mut egui::Ui,
+    app: &mut SpLogApp,
+    target: crate::cloud::upload_plan::UploadTarget,
+    label: impl Into<egui::WidgetText>,
+) -> bool {
+    let lang = app.gui.appearance.language;
+    let progress = app.online.uploads.progress(target);
+    let clicked = ui
+        .add_enabled(progress.is_none(), egui::Button::new(label))
+        .clicked();
+    if let Some(progress) = progress {
+        let fraction = if progress.total_batches == 0 {
+            0.0
+        } else {
+            progress.done_batches as f32 / progress.total_batches as f32
+        };
+        ui.add(
+            egui::ProgressBar::new(fraction).desired_width(110.0).text(
+                Msg::new(key::SYNC_UPLOAD_PROGRESS)
+                    .arg("done", progress.done_batches)
+                    .arg("total", progress.total_batches)
+                    .text(lang),
+            ),
+        );
+        if ui
+            .add_enabled(
+                !progress.cancel_requested,
+                egui::Button::new(tr(key::SYNC_UPLOAD_CANCEL_BTN, lang)),
+            )
+            .clicked()
+            && app.online.uploads.cancel(target)
+        {
+            app.online
+                .online_sync_logs
+                .push(tr(key::SYNC_UPLOAD_CANCEL_REQUESTED, lang).to_string());
+        }
+    }
+    clicked
 }
 
 /// Nazwa źródła callbooka w języku interfejsu; nazwy serwisów pozostają własne.

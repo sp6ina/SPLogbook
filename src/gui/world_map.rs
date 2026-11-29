@@ -631,136 +631,22 @@ pub fn render_world_map_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
         };
         let overlay = overlay_scale(canvas_rect);
 
-        // Siatka geograficzna: Równik, Zwrotniki, Koła podbiegunowe, Południki
-        let grid_color = map.graticule;
-        let axis_color = map.axis;
-
-        // Równik (0°) i Południk zerowy (Greenwich 0°)
-        painter.line_segment(
-            [project(-90.0, 0.0), project(90.0, 0.0)],
-            egui::Stroke::new(1.0_f32, axis_color),
-        );
-        painter.line_segment(
-            [project(0.0, -180.0), project(0.0, 180.0)],
-            egui::Stroke::new(1.0_f32, axis_color),
-        );
-
-        // Południki co 60 stopni
-        for lon in &[-120.0, -60.0, 60.0, 120.0] {
-            painter.line_segment(
-                [project(-85.0, *lon), project(85.0, *lon)],
-                egui::Stroke::new(0.8_f32, grid_color),
-            );
-        }
-
-        // Równoleżniki: Zwrotnik Raka (+23.5°), Zwrotnik Koziorożca (-23.5°), Koła podbiegunowe (±66.5°)
-        for lat in &[66.5, 23.5, -23.5, -66.5] {
-            painter.line_segment(
-                [project(*lat, -180.0), project(*lat, 180.0)],
-                egui::Stroke::new(0.8_f32, grid_color),
-            );
-        }
-
-        // Subtelne oznaczenia oceanów (Watermarks)
-        let ocean_text_color = map.ocean_text;
-        let font_ocean = egui::FontId::proportional(9.0);
-        painter.text(
-            project(0.0, -140.0),
-            egui::Align2::CENTER_CENTER,
-            "PACIFIC OCEAN",
-            font_ocean.clone(),
-            ocean_text_color,
-        );
-        painter.text(
-            project(25.0, -38.0),
-            egui::Align2::CENTER_CENTER,
-            "NORTH ATLANTIC",
-            font_ocean.clone(),
-            ocean_text_color,
-        );
-        painter.text(
-            project(-25.0, -20.0),
-            egui::Align2::CENTER_CENTER,
-            "SOUTH ATLANTIC",
-            font_ocean.clone(),
-            ocean_text_color,
-        );
-        painter.text(
-            project(-15.0, 75.0),
-            egui::Align2::CENTER_CENTER,
-            "INDIAN OCEAN",
-            font_ocean.clone(),
-            ocean_text_color,
-        );
-        painter.text(
-            project(82.0, 0.0),
-            egui::Align2::CENTER_CENTER,
-            "ARCTIC OCEAN",
-            font_ocean,
-            ocean_text_color,
-        );
-
-        // Lądy: Natural Earth 110m Land (Public Domain) — jeden `Mesh` z poligonów
-        // triangulowanych raz (`OnceLock`) + cienki obrys linii brzegowej.
-        let geometry = map_data::land();
-        let screen_vertices: Vec<egui::Pos2> = geometry
-            .vertices
-            .iter()
-            .map(|[lon, lat]| project(f64::from(*lat), f64::from(*lon)))
-            .collect();
-        let build_mesh = |indices: &[u32], color: egui::Color32| {
-            let mut mesh = egui::Mesh::default();
-            mesh.vertices = screen_vertices
-                .iter()
-                .map(|&pos| egui::epaint::Vertex {
-                    pos,
-                    uv: egui::epaint::WHITE_UV,
-                    color,
-                })
-                .collect();
-            mesh.indices = indices.to_vec();
-            mesh
+        // F-03: warstwa bazowa (siatka geograficzna, nazwy oceanów, lądy, linia brzegowa,
+        // siatka lokatorów) powstaje tylko po zmianie płótna, przybliżenia, przesunięcia,
+        // kolorów motywu, siatki lokatorów lub skali; w pozostałych klatkach idzie z pamięci.
+        let show_grid = app.world_map.show_grid;
+        let base_key = crate::gui::state::world_map::MapBaseKey {
+            canvas: canvas_rect,
+            zoom: state.zoom,
+            pan: state.pan,
+            colors: map,
+            show_grid,
+            pixels_per_point: ui.ctx().pixels_per_point(),
         };
-        painter.add(egui::Shape::mesh(build_mesh(&geometry.land, map.land)));
-        // Dziury (np. Morze Kaspijskie) w kolorze oceanu.
-        painter.add(egui::Shape::mesh(build_mesh(&geometry.holes, map.ocean)));
-        let coast_stroke = egui::Stroke::new(1.0_f32, map.coastline);
-        for &(start, len, _hole) in &geometry.rings {
-            let mut outline: Vec<egui::Pos2> = screen_vertices[start..start + len].to_vec();
-            if let Some(first) = outline.first().copied() {
-                outline.push(first);
-            }
-            painter.add(egui::Shape::line(outline, coast_stroke));
-        }
-
-        // Siatka pól Maidenhead (AA..RR) z etykietami, gdy pole jest dość duże na ekranie.
-        if app.world_map.show_grid {
-            let grid_stroke = egui::Stroke::new(0.8_f32, map.locator_grid);
-            for i in 0..=18 {
-                let lon = -180.0 + f64::from(i) * 20.0;
-                painter.line_segment([project(90.0, lon), project(-90.0, lon)], grid_stroke);
-            }
-            for j in 0..=18 {
-                let lat = -90.0 + f64::from(j) * 10.0;
-                painter.line_segment([project(lat, -180.0), project(lat, 180.0)], grid_stroke);
-            }
-            let cell_px = rect.width() / 18.0 * state.zoom;
-            if cell_px >= 26.0 {
-                for lon_index in 0..18_usize {
-                    for lat_index in 0..18_usize {
-                        let lon = -180.0 + (lon_index as f64 + 0.5) * 20.0;
-                        let lat = -90.0 + (lat_index as f64 + 0.5) * 10.0;
-                        painter.text(
-                            project(lat, lon),
-                            egui::Align2::CENTER_CENTER,
-                            map_data::maidenhead_field(lon_index, lat_index),
-                            egui::FontId::proportional(10.0),
-                            map.locator_grid,
-                        );
-                    }
-                }
-            }
-        }
+        let base = app.world_map.base_layer.get_or_build(base_key, || {
+            build_base_layer(&painter, &project, map, rect, state.zoom, show_grid)
+        });
+        painter.extend(base.iter().cloned());
 
         // Cień nocy i zmierzch: jeden `Mesh` ze współdzielonymi wierzchołkami (kolumny co 4°,
         // wiersze: krzywe zenitalne 84°/90°/96°/108° i biegun nocy). Brak osobnych
@@ -827,9 +713,10 @@ pub fn render_world_map_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
         let clicked = response.clicked();
         let mut tune_target = None;
 
+        // F-03: współrzędne spotu są liczone raz, przy jego przyjęciu (`DxSpot::coords`).
         for spot in &app.cluster.spots {
-            if let Some(info) = app.services.prefix_matcher.lookup(&spot.dx_call) {
-                let spot_pos = project(info.latitude, info.longitude);
+            if let Some([latitude, longitude]) = spot.coords {
+                let spot_pos = project(latitude, longitude);
                 let spot_color = palette.band_color(&spot.band);
 
                 // Rysowanie trójkąta (Triangle) dla spotów
@@ -1142,6 +1029,169 @@ pub fn render_world_map_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
             }
         }
     });
+}
+
+/// Warstwa bazowa mapy jako lista kształtów (F-03): siatka geograficzna, nazwy oceanów, lądy
+/// z linią brzegową i — gdy włączona — siatka pól Maidenhead z etykietami. Zależy wyłącznie od
+/// klucza [`crate::gui::state::world_map::MapBaseKey`], więc jest budowana tylko po jego zmianie.
+fn build_base_layer(
+    painter: &egui::Painter,
+    project: &dyn Fn(f64, f64) -> egui::Pos2,
+    map: crate::gui::theme::MapColors,
+    rect: egui::Rect,
+    zoom: f32,
+    show_grid: bool,
+) -> Vec<egui::Shape> {
+    let mut shapes = Vec::new();
+    // Jak `Painter::text` z `Align2::CENTER_CENTER`, ale do listy kształtów.
+    let text = |shapes: &mut Vec<egui::Shape>,
+                pos: egui::Pos2,
+                label: &str,
+                font: egui::FontId,
+                color: egui::Color32| {
+        let galley = painter.layout_no_wrap(label.to_string(), font, color);
+        let anchored = egui::Align2::CENTER_CENTER.anchor_size(pos, galley.size());
+        if !galley.is_empty() {
+            shapes.push(egui::Shape::galley(anchored.min, galley, color));
+        }
+    };
+    // Siatka geograficzna: Równik, Zwrotniki, Koła podbiegunowe, Południki
+    let grid_color = map.graticule;
+    let axis_color = map.axis;
+
+    // Równik (0°) i Południk zerowy (Greenwich 0°)
+    shapes.push(egui::Shape::line_segment(
+        [project(-90.0, 0.0), project(90.0, 0.0)],
+        egui::Stroke::new(1.0_f32, axis_color),
+    ));
+    shapes.push(egui::Shape::line_segment(
+        [project(0.0, -180.0), project(0.0, 180.0)],
+        egui::Stroke::new(1.0_f32, axis_color),
+    ));
+
+    // Południki co 60 stopni
+    for lon in &[-120.0, -60.0, 60.0, 120.0] {
+        shapes.push(egui::Shape::line_segment(
+            [project(-85.0, *lon), project(85.0, *lon)],
+            egui::Stroke::new(0.8_f32, grid_color),
+        ));
+    }
+
+    // Równoleżniki: Zwrotnik Raka (+23.5°), Zwrotnik Koziorożca (-23.5°), Koła podbiegunowe (±66.5°)
+    for lat in &[66.5, 23.5, -23.5, -66.5] {
+        shapes.push(egui::Shape::line_segment(
+            [project(*lat, -180.0), project(*lat, 180.0)],
+            egui::Stroke::new(0.8_f32, grid_color),
+        ));
+    }
+
+    // Subtelne oznaczenia oceanów (Watermarks)
+    let ocean_text_color = map.ocean_text;
+    let font_ocean = egui::FontId::proportional(9.0);
+    text(
+        &mut shapes,
+        project(0.0, -140.0),
+        "PACIFIC OCEAN",
+        font_ocean.clone(),
+        ocean_text_color,
+    );
+    text(
+        &mut shapes,
+        project(25.0, -38.0),
+        "NORTH ATLANTIC",
+        font_ocean.clone(),
+        ocean_text_color,
+    );
+    text(
+        &mut shapes,
+        project(-25.0, -20.0),
+        "SOUTH ATLANTIC",
+        font_ocean.clone(),
+        ocean_text_color,
+    );
+    text(
+        &mut shapes,
+        project(-15.0, 75.0),
+        "INDIAN OCEAN",
+        font_ocean.clone(),
+        ocean_text_color,
+    );
+    text(
+        &mut shapes,
+        project(82.0, 0.0),
+        "ARCTIC OCEAN",
+        font_ocean,
+        ocean_text_color,
+    );
+
+    // Lądy: Natural Earth 110m Land (Public Domain) — jeden `Mesh` z poligonów
+    // triangulowanych raz (`OnceLock`) + cienki obrys linii brzegowej.
+    let geometry = map_data::land();
+    let screen_vertices: Vec<egui::Pos2> = geometry
+        .vertices
+        .iter()
+        .map(|[lon, lat]| project(f64::from(*lat), f64::from(*lon)))
+        .collect();
+    let build_mesh = |indices: &[u32], color: egui::Color32| {
+        let mut mesh = egui::Mesh::default();
+        mesh.vertices = screen_vertices
+            .iter()
+            .map(|&pos| egui::epaint::Vertex {
+                pos,
+                uv: egui::epaint::WHITE_UV,
+                color,
+            })
+            .collect();
+        mesh.indices = indices.to_vec();
+        mesh
+    };
+    shapes.push(egui::Shape::mesh(build_mesh(&geometry.land, map.land)));
+    // Dziury (np. Morze Kaspijskie) w kolorze oceanu.
+    shapes.push(egui::Shape::mesh(build_mesh(&geometry.holes, map.ocean)));
+    let coast_stroke = egui::Stroke::new(1.0_f32, map.coastline);
+    for &(start, len, _hole) in &geometry.rings {
+        let mut outline: Vec<egui::Pos2> = screen_vertices[start..start + len].to_vec();
+        if let Some(first) = outline.first().copied() {
+            outline.push(first);
+        }
+        shapes.push(egui::Shape::line(outline, coast_stroke));
+    }
+
+    // Siatka pól Maidenhead (AA..RR) z etykietami, gdy pole jest dość duże na ekranie.
+    if show_grid {
+        let grid_stroke = egui::Stroke::new(0.8_f32, map.locator_grid);
+        for i in 0..=18 {
+            let lon = -180.0 + f64::from(i) * 20.0;
+            shapes.push(egui::Shape::line_segment(
+                [project(90.0, lon), project(-90.0, lon)],
+                grid_stroke,
+            ));
+        }
+        for j in 0..=18 {
+            let lat = -90.0 + f64::from(j) * 10.0;
+            shapes.push(egui::Shape::line_segment(
+                [project(lat, -180.0), project(lat, 180.0)],
+                grid_stroke,
+            ));
+        }
+        let cell_px = rect.width() / 18.0 * zoom;
+        if cell_px >= 26.0 {
+            for lon_index in 0..18_usize {
+                for lat_index in 0..18_usize {
+                    let lon = -180.0 + (lon_index as f64 + 0.5) * 20.0;
+                    let lat = -90.0 + (lat_index as f64 + 0.5) * 10.0;
+                    text(
+                        &mut shapes,
+                        project(lat, lon),
+                        &map_data::maidenhead_field(lon_index, lat_index),
+                        egui::FontId::proportional(10.0),
+                        map.locator_grid,
+                    );
+                }
+            }
+        }
+    }
+    shapes
 }
 
 #[cfg(test)]

@@ -21,6 +21,8 @@ pub struct ChromeState {
     pub show_command_palette: bool,
     pub command_palette_query: String,
     pub command_palette_selected: usize,
+    /// Pole wyszukiwania palety dostaje fokus w pierwszej klatce po otwarciu (F-02).
+    pub command_palette_focus_pending: bool,
     pub show_user_manual: bool,
     pub manual_section: Option<String>,
     pub manual_selected: usize,
@@ -30,6 +32,15 @@ impl ChromeState {
     /// Dodaje powiadomienie o zadanej ważności do kolejki.
     pub fn push_status_toast(&mut self, severity: ToastSeverity, message: impl Into<String>) {
         self.toasts.push(severity, message);
+    }
+
+    /// Otwiera paletę poleceń z pustym zapytaniem; pole wyszukiwania dostaje fokus w pierwszej
+    /// klatce, więc można od razu pisać, wybrać strzałkami i zatwierdzić Enterem (F-02).
+    pub fn open_command_palette(&mut self) {
+        self.show_command_palette = true;
+        self.command_palette_query.clear();
+        self.command_palette_selected = 0;
+        self.command_palette_focus_pending = true;
     }
 }
 
@@ -51,6 +62,7 @@ mod tests {
         assert!(!state.show_command_palette);
         assert_eq!(state.command_palette_query, "");
         assert_eq!(state.command_palette_selected, 0);
+        assert!(!state.command_palette_focus_pending);
         assert!(!state.show_user_manual);
         assert!(state.manual_section.is_none());
         assert_eq!(state.manual_selected, 0);

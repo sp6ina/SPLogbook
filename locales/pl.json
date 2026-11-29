@@ -1762,6 +1762,8 @@
   "sync.upload_cancelled": "[{service}] ANULOWANO: zaakceptowane przed anulowaniem {accepted}, niewysłane {not_attempted}.",
   "sync.upload_cancel_btn": "Anuluj wysyłkę",
   "sync.upload_cancel_requested": "Zlecono anulowanie wysyłki — bieżąca paczka może się jeszcze zakończyć.",
+  "sync.upload_already_running": "[{service}] Wysyłka już trwa — poczekaj na jej koniec albo ją anuluj.",
+  "sync.upload_progress": "Paczki: {done}/{total}",
   "toast.dismiss": "Zamknij powiadomienie",
   "sync.in_progress": "W toku…",
   "sync.tqsl_detected": "Wykryto TQSL w: {path}",

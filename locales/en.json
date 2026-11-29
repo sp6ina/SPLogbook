@@ -1762,6 +1762,8 @@
   "sync.upload_cancelled": "[{service}] CANCELLED: accepted before cancellation {accepted}, not sent {not_attempted}.",
   "sync.upload_cancel_btn": "Cancel upload",
   "sync.upload_cancel_requested": "Cancellation requested — the current batch may still finish.",
+  "sync.upload_already_running": "[{service}] An upload is already running — wait for it to finish or cancel it.",
+  "sync.upload_progress": "Batches: {done}/{total}",
   "toast.dismiss": "Dismiss notification",
   "sync.in_progress": "In progress…",
   "sync.tqsl_detected": "TQSL found at: {path}",

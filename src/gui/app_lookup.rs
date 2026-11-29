@@ -10,6 +10,16 @@ use crate::core::awards::AwardsEngine;
 use crate::core::geo::{calculate_bearing_deg, calculate_distance_km, locator_to_coordinates};
 
 impl SpLogApp {
+    /// Ustawia współrzędne spotu z bazy prefiksów — raz, przy przyjęciu spotu (F-03), zamiast
+    /// w każdej klatce mapy świata.
+    pub(crate) fn locate_spot(&self, spot: &mut DxSpot) {
+        spot.coords = self
+            .services
+            .prefix_matcher
+            .lookup(&spot.dx_call)
+            .map(|info| [info.latitude, info.longitude]);
+    }
+
     /// Aktualizuje podpowiedzi SCP, rozpoznanie DXCC, azymut i dystans po wpisaniu znaku
     pub fn on_callsign_changed(&mut self) {
         let clean = self.entry.callsign.trim().to_uppercase();
@@ -37,16 +47,15 @@ impl SpLogApp {
             self.entry.scp_suggestions = scp.search(&clean, 6);
         }
 
-        // 1b. Lokalna korekta rozmyta (fuzzy) błędnie wpisanego/odebranego znaku
+        // 1b. Lokalna korekta rozmyta (fuzzy) błędnie wpisanego/odebranego znaku — z indeksu
+        //     długości silnika SCP, bez kopiowania listy znaków (F-01).
         {
             let scp = self
                 .services
                 .scp_engine
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let candidates = scp.candidates();
-            self.entry.callsign_corrections =
-                crate::core::callsign_correction::suggest_corrections(&clean, &candidates, 2, 4);
+            self.entry.callsign_corrections = scp.suggest_corrections(&clean, 2, 4);
         }
 
         // 2. Kluby krótkofalarskie (SP-OTC, PGA, SKCC, CWOPS, FOC)
@@ -110,15 +119,10 @@ impl SpLogApp {
             self.entry.active_prefix_info = Some(info);
         }
 
-        // 3. Sprawdzenie poprzednich łączności z tą stacją w lokalnej bazie SQLite
-        let prevs_opt = if let Ok(db) = self.services.log_db.lock() {
-            db.find_previous_qsos_for_journal(&self.active_journal.id, &clean)
-                .ok()
-        } else {
-            None
-        };
-
-        if let Some(prevs) = prevs_opt {
+        // 3. Poprzednie łączności z tą stacją — z dziennika w pamięci (F-01), bez blokady bazy
+        //    przy każdym klawiszu.
+        {
+            let prevs = self.log_view.previous_qsos(&clean);
             if let Some(last) = prevs.first() {
                 if self.entry.name.is_empty()
                     && let Some(ref n) = last.name

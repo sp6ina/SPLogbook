@@ -18,9 +18,7 @@ pub(super) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
             )
             .clicked()
         {
-            app.gui.chrome.show_command_palette = true;
-            app.gui.chrome.command_palette_query.clear();
-            app.gui.chrome.command_palette_selected = 0;
+            app.gui.chrome.open_command_palette();
             ui.close();
         }
         ui.separator();

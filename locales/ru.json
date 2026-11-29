@@ -1762,6 +1762,8 @@
   "sync.upload_cancelled": "[{service}] ОТМЕНЕНО: принято до отмены {accepted}, не отправлено {not_attempted}.",
   "sync.upload_cancel_btn": "Отменить отправку",
   "sync.upload_cancel_requested": "Запрошена отмена — текущий пакет может ещё завершиться.",
+  "sync.upload_already_running": "[{service}] Отправка уже идёт — дождитесь её окончания или отмените её.",
+  "sync.upload_progress": "Пакеты: {done}/{total}",
   "toast.dismiss": "Закрыть уведомление",
   "sync.in_progress": "Выполняется…",
   "sync.tqsl_detected": "TQSL найден: {path}",

@@ -765,6 +765,9 @@ fn on_callsign_changed_fills_prefix_and_previous_qso_data() {
         .unwrap()
         .insert_qso(&qso)
         .unwrap();
+    // F-01: poprzednie QSO pochodzą z dziennika w pamięci; zapis w programie odświeża go
+    // (`apply_stored_qso` / `reload_qsos`), więc test wstawiający wprost do bazy przeładowuje.
+    app.reload_qsos();
 
     app.entry.callsign = "SP6INA".to_string();
     app.on_callsign_changed();
@@ -5153,6 +5156,7 @@ fn s9_spot(call: &str, frequency_khz: f64, comment: &str) -> crate::cluster::tel
         is_ft8: false,
         is_skimmer: false,
         received_at: jiff::Timestamp::now().as_second(),
+        coords: None,
     }
 }
 
@@ -7666,4 +7670,344 @@ fn s17g_h12_font_scale_slider_saves_the_config_once_after_the_drag() {
     std::fs::remove_file(&path).unwrap();
     s17g_warm_up(&ctx, &mut app, &mut draw);
     assert!(!path.exists(), "no further saves without a change");
+}
+
+// ==========================================================================================
+// Quick-Wins przed tagiem v1.4.0: F-01 (SCP i poprzednie QSO), F-02 (paleta z klawiatury),
+// F-03 (pamięć warstwy bazowej mapy), F-04 (postęp i anulowanie wysyłki per usługa)
+// ==========================================================================================
+
+/// F-01: poprzednie QSO znaku pochodzą z dziennika w pamięci — wpisanie znaku nie czeka na
+/// blokadę bazy, a kolejność i dane są jak z zapytania SQL (od najnowszego).
+#[test]
+fn qw_f01_previous_qsos_come_from_memory_without_the_log_lock() {
+    let mut app = qso_form_test_app();
+    for (date, name) in [("20260101", "Old"), ("20260301", "New")] {
+        let mut q = QsoRecord::new("DL1ABC", "20m", "CW");
+        q.qso_date = date.to_string();
+        q.name = Some(name.to_string());
+        q.journal_id = Some(app.active_journal.id.clone());
+        app.services.log_db.lock().unwrap().insert_qso(&q).unwrap();
+    }
+    app.reload_qsos();
+
+    let db = app.services.log_db.clone();
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _guard = db.lock().unwrap();
+        locked_tx.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    });
+    locked_rx.recv().unwrap();
+    let started = std::time::Instant::now();
+    app.entry.callsign = "DL1ABC".to_string();
+    app.on_callsign_changed();
+    let elapsed = started.elapsed();
+    holder.join().unwrap();
+
+    assert!(
+        elapsed < std::time::Duration::from_millis(1500),
+        "typing waited for the log lock: {elapsed:?}"
+    );
+    let names: Vec<Option<&str>> = app
+        .entry
+        .past_qsos_for_active_call
+        .iter()
+        .map(|q| q.name.as_deref())
+        .collect();
+    assert_eq!(names, vec![Some("New"), Some("Old")], "newest first");
+    assert_eq!(app.entry.name, "New", "the form takes the newest QSO");
+}
+
+/// F-02: paleta poleceń działa bez myszy: Ctrl+Shift+P, pisanie, strzałki i Enter.
+#[test]
+fn qw_f02_command_palette_works_from_the_keyboard_only() {
+    let mut app = qso_form_test_app();
+    let ctx = egui::Context::default();
+    let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| {
+        app.handle_input_and_shortcuts(ui.ctx());
+        crate::gui::command_palette::render_command_palette(app, ui.ctx());
+    };
+    let ctrl_shift = egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT);
+
+    s17g_frame(
+        &ctx,
+        &mut app,
+        s17g_key_tap(egui::Key::P, ctrl_shift),
+        &mut draw,
+    );
+    assert!(app.gui.chrome.show_command_palette, "Ctrl+Shift+P opens it");
+    s17g_frame(&ctx, &mut app, Vec::new(), &mut draw);
+    assert!(
+        ctx.memory(|m| m.has_focus(egui::Id::new("modal_dialog_focus"))),
+        "the search field has the keyboard focus"
+    );
+
+    s17g_frame(
+        &ctx,
+        &mut app,
+        vec![egui::Event::Text("stat".into())],
+        &mut draw,
+    );
+    assert_eq!(app.gui.chrome.command_palette_query, "stat");
+    s17g_frame(
+        &ctx,
+        &mut app,
+        s17g_key_tap(egui::Key::ArrowDown, egui::Modifiers::NONE),
+        &mut draw,
+    );
+    assert_eq!(app.gui.chrome.command_palette_selected, 1, "arrow down");
+    s17g_frame(
+        &ctx,
+        &mut app,
+        s17g_key_tap(egui::Key::ArrowUp, egui::Modifiers::NONE),
+        &mut draw,
+    );
+    assert_eq!(app.gui.chrome.command_palette_selected, 0, "arrow up");
+
+    s17g_frame(
+        &ctx,
+        &mut app,
+        s17g_key_tap(egui::Key::Enter, egui::Modifiers::NONE),
+        &mut draw,
+    );
+    assert!(
+        app.views.panel(crate::gui::state::Tile::Statistics).visible,
+        "Enter runs the selected command"
+    );
+    assert!(
+        !app.gui.chrome.show_command_palette,
+        "and closes the palette"
+    );
+}
+
+/// F-01: indeks poprzednich QSO odświeża się po każdej zmianie dziennika.
+#[test]
+fn qw_f01_previous_qso_index_follows_the_journal() {
+    let mut app = qso_form_test_app();
+    assert_eq!(
+        app.log_view.previous_qsos("DL1ABC"),
+        Vec::<QsoRecord>::new()
+    );
+    let mut q = QsoRecord::new("DL1ABC", "20m", "CW");
+    q.journal_id = Some(app.active_journal.id.clone());
+    let id = app.services.log_db.lock().unwrap().insert_qso(&q).unwrap();
+    q.id = Some(id);
+    app.apply_stored_qso(&q);
+    assert_eq!(app.log_view.previous_qsos("DL1ABC").len(), 1);
+    app.log_view.remove_records(&[id]);
+    assert_eq!(
+        app.log_view.previous_qsos("DL1ABC"),
+        Vec::<QsoRecord>::new()
+    );
+}
+
+/// F-03: warstwa bazowa mapy jest budowana raz dla niezmienionej klatki i ponownie po zmianie
+/// siatki lokatorów, motywu, przybliżenia albo rozmiaru.
+#[test]
+fn qw_f03_world_map_base_layer_is_cached_between_identical_frames() {
+    let mut app = qso_form_test_app();
+    let ctx = egui::Context::default();
+    let render = |app: &mut SpLogApp, width: f32, events: Vec<egui::Event>| {
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 700.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw_input, |ui| {
+            crate::gui::world_map::render_world_map_content(app, ui);
+        });
+        output.textures_delta.clear();
+    };
+    let builds = |app: &SpLogApp| app.world_map.base_layer.builds;
+
+    render(&mut app, 1200.0, Vec::new());
+    render(&mut app, 1200.0, Vec::new());
+    let first = builds(&app);
+    assert!(first >= 1);
+    render(&mut app, 1200.0, Vec::new());
+    render(&mut app, 1200.0, Vec::new());
+    assert_eq!(builds(&app), first, "identical frames reuse the shapes");
+
+    app.world_map.show_grid = true;
+    render(&mut app, 1200.0, Vec::new());
+    assert_eq!(builds(&app), first + 1, "the locator grid rebuilds");
+
+    crate::gui::theme::ensure_applied(&ctx, crate::gui::theme::ThemePreset::Daylight, 1.0);
+    render(&mut app, 1200.0, Vec::new());
+    assert_eq!(builds(&app), first + 2, "the theme colours rebuild");
+
+    let canvas = app.world_map.last_canvas.expect("canvas");
+    let plus = canvas.left_bottom() + egui::vec2(25.0, -55.0);
+    for pressed in [true, false] {
+        render(
+            &mut app,
+            1200.0,
+            vec![egui::Event::PointerButton {
+                pos: plus,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+    }
+    assert!(builds(&app) >= first + 3, "zoom rebuilds");
+    let before_resize = builds(&app);
+    render(&mut app, 900.0, Vec::new());
+    assert_eq!(
+        builds(&app),
+        before_resize + 1,
+        "a new canvas size rebuilds"
+    );
+}
+
+/// F-03: współrzędne spotu są ustalane raz, przy jego przyjęciu.
+#[test]
+fn qw_f03_spot_coordinates_are_set_when_the_spot_arrives() {
+    let mut app = qso_form_test_app();
+    app.publish_local_spot("SP6INA", 14025.0, "CW");
+    let spot = app.cluster.spots.first().expect("spot");
+    let info = app
+        .services
+        .prefix_matcher
+        .lookup("SP6INA")
+        .expect("prefix");
+    assert_eq!(spot.coords, Some([info.latitude, info.longitude]));
+
+    let mut unknown = s9_spot("ZZ0ZZZ", 14025.0, "CW");
+    app.locate_spot(&mut unknown);
+    assert_eq!(unknown.coords, None, "no prefix, no position");
+}
+
+/// F-04: przy trwającej wysyłce jej przycisk jest zablokowany, „Anuluj” ustawia flagę tej
+/// wysyłki, a druga wysyłka tej samej usługi jest odrzucana.
+#[test]
+fn qw_f04_active_upload_blocks_its_button_and_cancel_flags_it() {
+    use crate::cloud::upload_plan::UploadTarget;
+    use crate::core::i18n::{key, tr};
+    let mut app = qso_form_test_app();
+    let lang = app.gui.appearance.language;
+    app.config.lotw_tqsl_path = "C:/nonexistent/tqsl.exe".into();
+    app.online.show_online_sync_window = true;
+    let run = app
+        .online
+        .uploads
+        .begin(UploadTarget::Lotw, 4)
+        .expect("LoTW run");
+    run.tracker().batch_finished();
+
+    let ctx = egui::Context::default();
+    let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| {
+        crate::gui::online_sync::render_online_sync_window(app, ui.ctx());
+    };
+    s17g_warm_up(&ctx, &mut app, &mut draw);
+    let logs_before = app.online.online_sync_logs.len();
+    let upload_label = format!("📤 {}", tr(key::SYNC_LOTW_TQSL, lang));
+    s17g_click_text(&ctx, &mut app, &upload_label, 0, &mut draw);
+    assert_eq!(
+        app.online.online_sync_logs.len(),
+        logs_before,
+        "the upload button of the running service is disabled"
+    );
+    let progress_label = crate::core::i18n::Msg::new(key::SYNC_UPLOAD_PROGRESS)
+        .arg("done", 1)
+        .arg("total", 4)
+        .text(lang);
+    let shapes = s17g_frame(&ctx, &mut app, Vec::new(), &mut draw);
+    assert!(
+        !s17g_text_rects(&shapes, &progress_label).is_empty(),
+        "batch progress is shown"
+    );
+
+    s17g_click_text(
+        &ctx,
+        &mut app,
+        tr(key::SYNC_UPLOAD_CANCEL_BTN, lang),
+        0,
+        &mut draw,
+    );
+    assert!(
+        run.cancel_flag().load(std::sync::atomic::Ordering::SeqCst),
+        "Cancel flags this upload"
+    );
+    assert_eq!(
+        app.online.online_sync_logs.last().map(String::as_str),
+        Some(tr(key::SYNC_UPLOAD_CANCEL_REQUESTED, lang))
+    );
+
+    // Druga wysyłka tej samej usługi nie startuje.
+    let plan = crate::cloud::upload_plan::UploadPlan::build(
+        UploadTarget::Lotw,
+        crate::cloud::upload_plan::JournalId::new(&app.active_journal.id).unwrap(),
+        crate::cloud::upload_plan::SelectionPolicy::PendingOnly,
+        "qw-f04",
+        0,
+        vec![crate::cloud::upload_plan::PlanRecord::new(
+            1, "20260101", "120000",
+        )],
+        1,
+    )
+    .unwrap();
+    let credentials = crate::gui::online_sync_upload::UploadCredentialsSnapshot::from_app(&app);
+    crate::gui::online_sync_upload::run_upload(
+        &mut app,
+        plan,
+        crate::gui::online_sync_upload::Transport::Tqsl,
+        credentials,
+        lang,
+    );
+    let refused = crate::core::i18n::Msg::new(key::SYNC_UPLOAD_ALREADY_RUNNING)
+        .arg("service", UploadTarget::Lotw.label())
+        .text(lang);
+    assert_eq!(
+        app.online.online_sync_logs.last(),
+        Some(&refused),
+        "a second LoTW upload is refused"
+    );
+    drop(run);
+    assert_eq!(app.online.uploads.progress(UploadTarget::Lotw), None);
+}
+
+/// F-04: „Anuluj” w trakcie wysyłki przerywa pętlę paczek — kolejne paczki nie są wysyłane.
+#[tokio::test]
+async fn qw_f04_cancel_stops_the_batch_loop() {
+    use crate::cloud::upload_plan::{
+        BatchOutcome, JournalId, PlanRecord, SelectionPolicy, UploadPlan, UploadTarget, run_plan,
+    };
+    let app = qso_form_test_app();
+    let records = (1..=4)
+        .map(|id| PlanRecord::new(id, "20260101", format!("12000{id}")))
+        .collect();
+    let plan = UploadPlan::build(
+        UploadTarget::Eqsl,
+        JournalId::new("DEFAULT").unwrap(),
+        SelectionPolicy::PendingOnly,
+        "qw-f04-loop",
+        0,
+        records,
+        1,
+    )
+    .unwrap();
+    let run = app
+        .online
+        .uploads
+        .begin(UploadTarget::Eqsl, plan.batch_count())
+        .unwrap();
+    let cancel = run.cancel_flag();
+    let sent = std::cell::Cell::new(0);
+    let report = run_plan(&plan, &cancel, |_batch| {
+        sent.set(sent.get() + 1);
+        // To samo, co robi przycisk „Anuluj” podczas pierwszej paczki.
+        app.online.uploads.cancel(UploadTarget::Eqsl);
+        async { BatchOutcome::Accepted }
+    })
+    .await;
+    assert_eq!(sent.get(), 1, "only the batch in flight is sent");
+    assert!(
+        !report.status.is_success(),
+        "a cancelled upload is never a success"
+    );
 }

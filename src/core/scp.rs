@@ -7,6 +7,16 @@ use std::io::BufRead;
 /// Silnik podpowiadania znaków Super Check Partial (SCP)
 pub struct ScpEngine {
     callsigns: HashSet<String>,
+    /// Znaki pogrupowane według długości (w znakach), z maskami klas znaków (F-01): korekta
+    /// przegląda tylko kubełki `len - max_distance ..= len + max_distance`.
+    by_len: Vec<LengthBucket>,
+}
+
+/// Znaki jednej długości: równoległe tablice masek i znaków (szybkie przeglądanie masek).
+#[derive(Default)]
+struct LengthBucket {
+    masks: Vec<u64>,
+    calls: Vec<Box<str>>,
 }
 
 impl Default for ScpEngine {
@@ -19,7 +29,25 @@ impl ScpEngine {
     pub fn new() -> Self {
         Self {
             callsigns: HashSet::new(),
+            by_len: Vec::new(),
         }
+    }
+
+    /// Dodaje znak (już po `trim` i wielkich literach) do zbioru i do indeksu długości.
+    fn add(&mut self, clean: String) {
+        if self.callsigns.contains(&clean) {
+            return;
+        }
+        let len = clean.chars().count();
+        if self.by_len.len() <= len {
+            self.by_len.resize_with(len + 1, LengthBucket::default);
+        }
+        let bucket = &mut self.by_len[len];
+        bucket
+            .masks
+            .push(crate::core::callsign_correction::char_class_mask(&clean));
+        bucket.calls.push(clean.clone().into_boxed_str());
+        self.callsigns.insert(clean);
     }
 
     /// Ładuje bazę znaków z pliku MASTER.SCP
@@ -28,7 +56,7 @@ impl ScpEngine {
             let trimmed = line.trim().to_uppercase();
             // Pomiń komentarze w plikach SCP
             if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                self.callsigns.insert(trimmed);
+                self.add(trimmed);
             }
         }
     }
@@ -37,7 +65,7 @@ impl ScpEngine {
     pub fn insert(&mut self, callsign: &str) {
         let clean = callsign.trim().to_uppercase();
         if !clean.is_empty() {
-            self.callsigns.insert(clean);
+            self.add(clean);
         }
     }
 
@@ -93,6 +121,66 @@ impl ScpEngine {
     /// Czyści bazę znaków (wykorzystywane przy pełnej odbudowie stanu pochodnego z SQLite).
     pub fn clear(&mut self) {
         self.callsigns.clear();
+        self.by_len.clear();
+    }
+
+    /// Poprawki znaku z bazy SCP (F-01): ten sam wynik co
+    /// [`crate::core::callsign_correction::suggest_corrections`] dla wszystkich znaków
+    /// silnika, ale tylko z kubełków długości `len ± max_distance`, po odrzuceniu znaków,
+    /// których maska klas znaków wyklucza dopasowanie, i z odległością liczoną bez alokacji
+    /// (bitowo-równolegle dla ASCII, wiersze na stosie w pozostałych przypadkach).
+    #[must_use]
+    pub fn suggest_corrections(
+        &self,
+        input: &str,
+        max_distance: usize,
+        limit: usize,
+    ) -> Vec<(String, usize)> {
+        use crate::core::callsign_correction::{
+            LevenshteinQuery, bounded_levenshtein, char_class_mask,
+        };
+        let query = input.trim().to_uppercase();
+        let mut results: Vec<(String, usize)> = Vec::new();
+        if query.len() < 3 {
+            return results;
+        }
+        let query_mask = char_class_mask(&query);
+        let pattern = LevenshteinQuery::new(&query);
+        let query_len = query.chars().count();
+        let first = query_len.saturating_sub(max_distance);
+        let last = query_len.saturating_add(max_distance);
+        let max_lower_bound = u32::try_from(max_distance).unwrap_or(u32::MAX);
+        for bucket in self.by_len.iter().take(last.saturating_add(1)).skip(first) {
+            // Pętla po indeksie: w buildzie bez optymalizacji jest wyraźnie tańsza od iteratora,
+            // a przegląda się tu każdy znak kubełka.
+            let masks = bucket.masks.as_slice();
+            let mut next = 0;
+            while next < masks.len() {
+                let index = next;
+                next += 1;
+                // Ograniczenie z `mask_distance_lower_bound`, liczone w miejscu (bez wywołania).
+                let mask = masks[index];
+                if (query_mask & !mask).count_ones() > max_lower_bound
+                    || (mask & !query_mask).count_ones() > max_lower_bound
+                {
+                    continue;
+                }
+                let call = &bucket.calls[index];
+                if call.as_ref() == query {
+                    continue;
+                }
+                let distance = match &pattern {
+                    Some(pattern) if call.is_ascii() => pattern.distance_within(call, max_distance),
+                    _ => bounded_levenshtein(&query, call, max_distance),
+                };
+                if let Some(distance) = distance {
+                    results.push((call.to_string(), distance));
+                }
+            }
+        }
+        results.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        results.truncate(limit);
+        results
     }
 }
 
@@ -115,5 +203,134 @@ mod tests {
 
         let partial = scp.search("6IN", 5);
         assert_eq!(partial, vec!["SP6INA"]);
+    }
+
+    /// Deterministyczny generator (xorshift64*) dla syntetycznej bazy SCP.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    const PREFIXES: [&str; 40] = [
+        "SP", "SQ", "SO", "DL", "DK", "G", "M", "F", "I", "EA", "OK", "OM", "HA", "YO", "LZ", "UA",
+        "RA", "UR", "K", "W", "N", "AA", "VE", "JA", "VK", "ZL", "PY", "LU", "OH", "SM", "LA",
+        "OZ", "ON", "PA", "HB9", "OE", "S5", "9A", "YU", "E7",
+    ];
+    const LETTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+    /// Znaki w układzie MASTER.SCP: prefiks, cyfra, 1–3 litery sufiksu, czasem `/P`.
+    fn synthetic_master_scp(count: usize) -> ScpEngine {
+        let mut rng = Rng(0x5350_3649_4E41_2026);
+        let mut engine = ScpEngine::new();
+        while engine.len() < count {
+            let mut call = String::from(PREFIXES[rng.below(PREFIXES.len())]);
+            if !call.ends_with(|c: char| c.is_ascii_digit()) {
+                call.push(char::from(b'0' + rng.below(10) as u8));
+            }
+            for _ in 0..=rng.below(3) {
+                call.push(char::from(LETTERS[rng.below(LETTERS.len())]));
+            }
+            if rng.below(50) == 0 {
+                call.push_str("/P");
+            }
+            engine.insert(&call);
+        }
+        engine
+    }
+
+    /// Jedna lub dwie przypadkowe edycje (zamiana, wstawienie, usunięcie znaku).
+    fn distort(call: &str, rng: &mut Rng) -> String {
+        let mut bytes = call.as_bytes().to_vec();
+        for _ in 0..=rng.below(2) {
+            let letter = ALPHABET[rng.below(ALPHABET.len())];
+            match rng.below(3) {
+                0 if !bytes.is_empty() => {
+                    let at = rng.below(bytes.len());
+                    bytes[at] = letter;
+                }
+                1 => {
+                    let at = rng.below(bytes.len() + 1);
+                    bytes.insert(at, letter);
+                }
+                _ if bytes.len() > 3 => {
+                    let at = rng.below(bytes.len());
+                    bytes.remove(at);
+                }
+                _ => bytes.push(letter),
+            }
+        }
+        String::from_utf8(bytes).unwrap()
+    }
+
+    /// F-01: indeks długości i maski dają dokładnie te same poprawki co pełne przeszukanie
+    /// (dla 100 losowych zniekształceń i dla wpisów krótszych, dłuższych i spoza ASCII).
+    #[test]
+    fn f01_indexed_corrections_match_the_full_scan() {
+        let mut engine = synthetic_master_scp(5_000);
+        engine.insert("SP6ŁÓDŹ");
+        engine.insert("SP6INA/QRP/LONGER/THAN/THIRTY/TWO");
+        let candidates = engine.candidates();
+        let mut rng = Rng(0x0F01);
+        let mut calls: Vec<&str> = candidates.clone();
+        calls.sort_unstable();
+        let mut non_empty = 0;
+        for round in 0..100 {
+            let base = calls[rng.below(calls.len())];
+            let query = if round % 25 == 0 {
+                "sp6łódź".to_string()
+            } else {
+                distort(base, &mut rng)
+            };
+            for max_distance in [1, 2] {
+                let expected = crate::core::callsign_correction::suggest_corrections(
+                    &query,
+                    &candidates,
+                    max_distance,
+                    4,
+                );
+                let actual = engine.suggest_corrections(&query, max_distance, 4);
+                assert_eq!(actual, expected, "query {query:?}, max {max_distance}");
+                non_empty += usize::from(!actual.is_empty());
+            }
+        }
+        assert!(
+            non_empty > 50,
+            "the sample exercises real corrections: {non_empty}"
+        );
+        assert_eq!(
+            engine.suggest_corrections("SP6INA/QRP/LONGER/THAN/THIRTY/TWX", 1, 4),
+            vec![("SP6INA/QRP/LONGER/THAN/THIRTY/TWO".to_string(), 1)]
+        );
+    }
+
+    /// Wstawianie, `clear` i ponowne ładowanie utrzymują indeks w zgodzie ze zbiorem znaków.
+    #[test]
+    fn f01_index_follows_insert_and_clear() {
+        let mut engine = ScpEngine::new();
+        engine.insert("sp6ina");
+        engine.insert("SP6INA");
+        assert_eq!(engine.len(), 1);
+        assert_eq!(
+            engine.suggest_corrections("SP6INB", 2, 4),
+            vec![("SP6INA".to_string(), 1)]
+        );
+        engine.clear();
+        assert_eq!(
+            engine.suggest_corrections("SP6INB", 2, 4),
+            Vec::<(String, usize)>::new()
+        );
+        engine.load_from_reader(std::io::Cursor::new("# comment\nSP6INA\n"));
+        assert_eq!(engine.suggest_corrections("SP6INB", 2, 4).len(), 1);
     }
 }

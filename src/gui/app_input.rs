@@ -330,9 +330,11 @@ impl SpLogApp {
                     self.gui.chrome.manual_section = None;
                 }
                 AppAction::OpenCommandPalette => {
-                    self.gui.chrome.show_command_palette = !self.gui.chrome.show_command_palette;
-                    self.gui.chrome.command_palette_query.clear();
-                    self.gui.chrome.command_palette_selected = 0;
+                    if self.gui.chrome.show_command_palette {
+                        self.gui.chrome.show_command_palette = false;
+                    } else {
+                        self.gui.chrome.open_command_palette();
+                    }
                 }
                 AppAction::SaveConfig => self.save_station_config_explicitly(),
                 AppAction::QuitApp => ctx.send_viewport_cmd(egui::ViewportCommand::Close),

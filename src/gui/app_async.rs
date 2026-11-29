@@ -370,7 +370,8 @@ impl SpLogApp {
                         .event_bus
                         .publish(crate::core::events::AppEvent::ClusterStatus { connected: false });
                 }
-                ClusterEvent::Spot(spot) => {
+                ClusterEvent::Spot(mut spot) => {
+                    self.locate_spot(&mut spot);
                     // Ponowne zgłoszenie tej samej stacji odświeża spot (wiek, komentarz,
                     // zgłaszający) zamiast go pomijać — inaczej aktywna stacja znikałaby
                     // z listy po upływie czasu od pierwszego zgłoszenia.

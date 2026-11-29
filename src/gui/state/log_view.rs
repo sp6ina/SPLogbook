@@ -41,6 +41,10 @@ pub struct LogViewCache {
     pub sorted_indices: Vec<usize>,
     pub worked_callsigns_revision: u64,
     pub worked_callsigns: HashSet<String>,
+    /// Znak → pozycje jego QSO w `journal_qsos()` (od najnowszego), zbudowane dla rewizji
+    /// `previous_by_call_revision` (F-01).
+    pub previous_by_call: HashMap<String, Vec<usize>>,
+    pub previous_by_call_revision: Option<u64>,
 }
 
 /// Bezpieczne okno bieżącej strony: znormalizowany zakres i skopiowane indeksy.
@@ -141,6 +145,35 @@ impl LogViewState {
     /// The whole active journal, also while an advanced filter narrows the view (H-17).
     pub fn journal_qsos(&self) -> &[QsoRecord] {
         self.journal_rows.as_deref().unwrap_or(&self.recent_qsos)
+    }
+
+    /// Poprzednie QSO ze znakiem `callsign` (porównanie dokładne, jak w zapytaniu SQL) w
+    /// aktywnym dzienniku, od najnowszego (F-01). Indeks znak → pozycje w
+    /// [`Self::journal_qsos`] powstaje raz na rewizję dziennika, więc wpisywanie znaku nie
+    /// blokuje bazy przy każdym klawiszu.
+    pub fn previous_qsos(&mut self, callsign: &str) -> Vec<QsoRecord> {
+        if self.cache.previous_by_call_revision != Some(self.log_revision) {
+            let mut index: HashMap<String, Vec<usize>> = HashMap::new();
+            for (position, qso) in self.journal_qsos().iter().enumerate() {
+                index
+                    .entry(qso.callsign.clone())
+                    .or_default()
+                    .push(position);
+            }
+            self.cache.previous_by_call = index;
+            self.cache.previous_by_call_revision = Some(self.log_revision);
+        }
+        let rows = self.journal_qsos();
+        self.cache
+            .previous_by_call
+            .get(callsign)
+            .map(|positions| {
+                positions
+                    .iter()
+                    .filter_map(|&position| rows.get(position).cloned())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Chronological numbers derived from the buffer order: the oldest QSO is number 1.

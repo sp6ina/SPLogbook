@@ -28,7 +28,7 @@ use crate::core::database::upload_checkpoint::BatchCheckpointSet;
 use crate::core::database::upload_checkpoint::CheckpointError;
 use crate::core::i18n::{Language, Msg, key};
 use crate::gui::app::SpLogApp;
-use std::sync::atomic::{AtomicBool, Ordering};
+use crate::gui::state::online_sync::UploadRun;
 use std::sync::{Arc, Mutex};
 
 type DbHandle = Arc<Mutex<LogDatabase>>;
@@ -236,6 +236,18 @@ pub(crate) fn run_upload(
         return;
     }
 
+    // F-04: najwyżej jedna wysyłka na usługę. Przycisk jest wtedy zablokowany, a to chroni
+    // też przed dwoma kliknięciami w jednej klatce.
+    let Some(run) = app.online.uploads.begin(target, batches) else {
+        push_log(
+            app,
+            Msg::new(key::SYNC_UPLOAD_ALREADY_RUNNING)
+                .arg("service", target.label())
+                .text(lang),
+        );
+        return;
+    };
+
     // Trwały checkpoint powstaje przed jakimkolwiek transportem.
     let checkpoint = match open_checkpoint(app, &plan) {
         Ok(checkpoint) => checkpoint,
@@ -303,10 +315,9 @@ pub(crate) fn run_upload(
 
     let db: DbHandle = app.services.log_db.clone();
     let tx: LogTx = app.online.sync_log_tx.clone();
-    let cancel = app.online.upload_cancel.clone();
-    cancel.store(false, Ordering::SeqCst);
-
     tokio::spawn(async move {
+        // Strażnik zwalnia usługę dopiero po raporcie końcowym.
+        let run = run;
         let report = execute_plan(
             plan,
             checkpoint,
@@ -314,12 +325,13 @@ pub(crate) fn run_upload(
             credentials,
             db,
             tx.clone(),
-            cancel,
+            &run,
             lang,
         )
         .await;
         let message = final_report_message(&report, lang);
         let _ = tx.send((message, report.status.is_success()));
+        drop(run);
     });
 }
 
@@ -361,9 +373,11 @@ async fn execute_plan(
     credentials: UploadCredentialsSnapshot,
     db: DbHandle,
     tx: LogTx,
-    cancel: Arc<AtomicBool>,
+    run: &UploadRun,
     lang: Language,
 ) -> UploadRunReport {
+    let cancel = run.cancel_flag();
+    let tracker = run.tracker();
     let target = plan.target();
     let journal_id = plan.journal_id().clone();
     let plan_id = plan.plan_id().to_string();
@@ -384,119 +398,126 @@ async fn execute_plan(
             .get(&batch.index())
             .copied()
             .unwrap_or(BatchState::Planned);
+        let tracker = tracker.clone();
         async move {
-            // Paczka o trwałym stanie terminalnym lub niejednoznacznym nigdy nie
-            // jest wysyłana ponownie.
-            match recovery_action(persisted_state) {
-                RecoveryAction::NeverResend | RecoveryAction::ManualReconciliation => {
-                    let outcome = outcome_for_persisted_state(persisted_state);
-                    let _ = tx.send((
-                        Msg::new(key::SYNC_UPLOAD_BATCH_SKIPPED)
-                            .arg("service", target.label())
-                            .arg("n", batch.number())
-                            .arg("total", batch.total_batches())
-                            .arg("state", persisted_state)
-                            .arg("action", recovery_action(persisted_state).as_str())
-                            .text(lang),
-                        false,
-                    ));
-                    return outcome;
+            // F-04: każda zakończona paczka (także pominięta) przesuwa pasek postępu.
+            let outcome = async move {
+                // Paczka o trwałym stanie terminalnym lub niejednoznacznym nigdy nie
+                // jest wysyłana ponownie.
+                match recovery_action(persisted_state) {
+                    RecoveryAction::NeverResend | RecoveryAction::ManualReconciliation => {
+                        let outcome = outcome_for_persisted_state(persisted_state);
+                        let _ = tx.send((
+                            Msg::new(key::SYNC_UPLOAD_BATCH_SKIPPED)
+                                .arg("service", target.label())
+                                .arg("n", batch.number())
+                                .arg("total", batch.total_batches())
+                                .arg("state", persisted_state)
+                                .arg("action", recovery_action(persisted_state).as_str())
+                                .text(lang),
+                            false,
+                        ));
+                        return outcome;
+                    }
+                    RecoveryAction::CommitLocalOnly => {
+                        // Dowód akceptacji jest trwały: dokańczamy wyłącznie lokalny
+                        // zapis statusu i daty, bez ponownej wysyłki.
+                        let committed = {
+                            let db = db.clone();
+                            let plan_id = plan_id.clone();
+                            let ordinal = batch.index();
+                            tokio::task::spawn_blocking(move || {
+                                db.lock()
+                                    .map_err(|_| "database unavailable".to_string())
+                                    .and_then(|guard| {
+                                        guard
+                                            .commit_batch_acceptance_with_dates(
+                                                &plan_id,
+                                                ordinal,
+                                                checkpoint_now(),
+                                            )
+                                            .map_err(|error| error.to_string())
+                                    })
+                            })
+                            .await
+                            .unwrap_or_else(|error| Err(error.to_string()))
+                        };
+                        return match committed {
+                            Ok(_) => {
+                                let _ = tx.send((
+                                    Msg::new(key::SYNC_UPLOAD_BATCH_COMMITTED)
+                                        .arg("service", target.label())
+                                        .arg("n", batch.number())
+                                        .arg("total", batch.total_batches())
+                                        .text(lang),
+                                    true,
+                                ));
+                                BatchOutcome::Accepted
+                            }
+                            Err(detail) => {
+                                let _ = tx.send((
+                                    Msg::new(key::SYNC_UPLOAD_BATCH_COMMIT_FAILED)
+                                        .arg("service", target.label())
+                                        .arg("n", batch.number())
+                                        .arg("total", batch.total_batches())
+                                        .arg("detail", &detail)
+                                        .text(lang),
+                                    false,
+                                ));
+                                BatchOutcome::Failed { detail }
+                            }
+                        };
+                    }
+                    RecoveryAction::FailClosedUnknown => {
+                        // `InFlight` po restarcie nigdy nie jest sukcesem.
+                        let outcome = outcome_for_persisted_state(persisted_state);
+                        let _ = tx.send((
+                            Msg::new(key::SYNC_UPLOAD_BATCH_UNKNOWN)
+                                .arg("service", target.label())
+                                .arg("n", batch.number())
+                                .arg("total", batch.total_batches())
+                                .arg("state", persisted_state)
+                                .text(lang),
+                            false,
+                        ));
+                        return outcome;
+                    }
+                    RecoveryAction::Resume => {}
                 }
-                RecoveryAction::CommitLocalOnly => {
-                    // Dowód akceptacji jest trwały: dokańczamy wyłącznie lokalny
-                    // zapis statusu i daty, bez ponownej wysyłki.
-                    let committed = {
-                        let db = db.clone();
-                        let plan_id = plan_id.clone();
-                        let ordinal = batch.index();
-                        tokio::task::spawn_blocking(move || {
-                            db.lock()
-                                .map_err(|_| "database unavailable".to_string())
-                                .and_then(|guard| {
-                                    guard
-                                        .commit_batch_acceptance_with_dates(
-                                            &plan_id,
-                                            ordinal,
-                                            checkpoint_now(),
-                                        )
-                                        .map_err(|error| error.to_string())
-                                })
-                        })
-                        .await
-                        .unwrap_or_else(|error| Err(error.to_string()))
-                    };
-                    return match committed {
-                        Ok(_) => {
-                            let _ = tx.send((
-                                Msg::new(key::SYNC_UPLOAD_BATCH_COMMITTED)
-                                    .arg("service", target.label())
-                                    .arg("n", batch.number())
-                                    .arg("total", batch.total_batches())
-                                    .text(lang),
-                                true,
-                            ));
-                            BatchOutcome::Accepted
-                        }
-                        Err(detail) => {
-                            let _ = tx.send((
-                                Msg::new(key::SYNC_UPLOAD_BATCH_COMMIT_FAILED)
-                                    .arg("service", target.label())
-                                    .arg("n", batch.number())
-                                    .arg("total", batch.total_batches())
-                                    .arg("detail", &detail)
-                                    .text(lang),
-                                false,
-                            ));
-                            BatchOutcome::Failed { detail }
-                        }
-                    };
-                }
-                RecoveryAction::FailClosedUnknown => {
-                    // `InFlight` po restarcie nigdy nie jest sukcesem.
-                    let outcome = outcome_for_persisted_state(persisted_state);
-                    let _ = tx.send((
-                        Msg::new(key::SYNC_UPLOAD_BATCH_UNKNOWN)
-                            .arg("service", target.label())
-                            .arg("n", batch.number())
-                            .arg("total", batch.total_batches())
-                            .arg("state", persisted_state)
-                            .text(lang),
-                        false,
-                    ));
-                    return outcome;
-                }
-                RecoveryAction::Resume => {}
-            }
 
-            let _ = tx.send((
-                Msg::new(key::SYNC_UPLOAD_BATCH_SENDING)
-                    .arg("service", target.label())
-                    .arg("index", batch.number())
-                    .arg("total", batch.total_batches())
-                    .arg("count", batch.count())
-                    .text(lang),
-                false,
-            ));
-            let outcome = execute_batch(
-                &plan_id,
-                target,
-                &transport,
-                &credentials,
-                &journal_id,
-                batch.index(),
-                batch.record_ids().to_vec(),
-                db,
-            )
+                let _ = tx.send((
+                    Msg::new(key::SYNC_UPLOAD_BATCH_SENDING)
+                        .arg("service", target.label())
+                        .arg("index", batch.number())
+                        .arg("total", batch.total_batches())
+                        .arg("count", batch.count())
+                        .text(lang),
+                    false,
+                ));
+                let outcome = execute_batch(
+                    &plan_id,
+                    target,
+                    &transport,
+                    &credentials,
+                    &journal_id,
+                    batch.index(),
+                    batch.record_ids().to_vec(),
+                    db,
+                )
+                .await;
+                let _ = tx.send((
+                    Msg::new(key::SYNC_UPLOAD_BATCH_RESULT)
+                        .arg("service", target.label())
+                        .arg("index", batch.number())
+                        .arg("total", batch.total_batches())
+                        .arg("result", describe_outcome(&outcome, lang))
+                        .text(lang),
+                    outcome.is_accepted(),
+                ));
+                outcome
+            }
             .await;
-            let _ = tx.send((
-                Msg::new(key::SYNC_UPLOAD_BATCH_RESULT)
-                    .arg("service", target.label())
-                    .arg("index", batch.number())
-                    .arg("total", batch.total_batches())
-                    .arg("result", describe_outcome(&outcome, lang))
-                    .text(lang),
-                outcome.is_accepted(),
-            ));
+            tracker.batch_finished();
             outcome
         }
     };

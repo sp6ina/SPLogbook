@@ -1762,6 +1762,8 @@
   "sync.upload_cancelled": "[{service}] ANNULÉ : acceptés avant annulation {accepted}, non envoyés {not_attempted}.",
   "sync.upload_cancel_btn": "Annuler l'envoi",
   "sync.upload_cancel_requested": "Annulation demandée — le lot en cours peut encore se terminer.",
+  "sync.upload_already_running": "[{service}] Un envoi est déjà en cours — attendez qu'il se termine ou annulez-le.",
+  "sync.upload_progress": "Lots : {done}/{total}",
   "toast.dismiss": "Fermer la notification",
   "sync.in_progress": "En cours…",
   "sync.tqsl_detected": "TQSL trouvé dans : {path}",

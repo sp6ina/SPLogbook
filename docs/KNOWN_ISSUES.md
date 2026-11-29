@@ -1058,3 +1058,47 @@ Limitations:
   batch undo and the forecast accuracy label; stale prefix and azimuth after an unknown call;
   band plan changes do not refresh cluster badges; band map wrapping; CW repaint while
   sending; Online Sync height on a low window).
+
+## 14. Pre-release audit Quick-Wins F-01 … F-04 (2026-11-29)
+
+Done (software verified):
+
+* **F-01** — `ScpEngine` keeps the calls in length buckets with a character-class mask per
+  call; `ScpEngine::suggest_corrections` scans only `len - max_distance ..= len +
+  max_distance`, drops calls whose mask rules out a match and computes the distance of ASCII
+  calls without allocation, bit-parallel (`LevenshteinQuery`, Myers/Hyyrö, one `u64` per
+  character). `bounded_levenshtein` (two stack rows `[u8; 33]`, early stop) is the general
+  bounded distance; calls outside ASCII, which MASTER.SCP does not contain, fall back to the
+  classic distance. The result is identical to the full scan (100 random distortions,
+  non-ASCII and over-long calls). 65 000 calls in the unoptimised test build: 0.07–0.9 ms per
+  query (best of 20 runs, own test binary `tests/scp_correction_perf.rs`), against 105–240 ms
+  for the previous full scan with a copied call list. Previous QSOs of the typed call come from
+  `LogViewState::previous_qsos` (call → positions in the in-memory journal, rebuilt once per
+  log revision) instead of an SQL query under the log lock on every key.
+* **F-02** — the command palette search field (`modal_dialog_focus`) gets the focus in the
+  first frame after opening (`ChromeState::open_command_palette`); arrows and Enter select and
+  run a command without the mouse.
+* **F-03** — `WorldMapState::base_layer` caches the base-layer shapes under
+  `MapBaseKey` (canvas, zoom, pan, map colours, locator grid, pixels per point); `DxSpot::coords`
+  is filled once when a spot is accepted (cluster, own spot, plugin spot).
+* **F-04** — `OnlineSyncUiState::uploads` allows one upload per service, each with its own
+  cancel flag and batch counter; the service button is disabled during its upload and shows a
+  progress bar and Cancel.
+
+Limitations:
+
+* **V140-QW-L1 (P3)** — the user brief asked for buckets `len - 1 ..= len + 1`; the program
+  allows a distance of 2, so the buckets are `len ± max_distance` to keep the suggestions
+  identical to the full scan.
+* **V140-QW-L2 (P3)** — a spot that arrived before the country files were loaded has no
+  position and stays off the map until it is spotted again.
+* **V140-QW-L3 (P3)** — previous QSOs are read from the log in memory, so they are exactly as
+  current as the logbook table (saving, editing, deleting and importing QSOs refresh it); a
+  change made to the database file by another program shows up only after the next reload of
+  the log.
+* **V140-QW-L4 (P3)** — Cancel stops the batches that follow; the batch in flight finishes and
+  is reported as before.
+* **V140-QW-L5 (P3)** — the `[u8; 32]` stack Levenshtein of the brief alone kept the slowest
+  query at 1.1–1.3 ms on one thread but above 2 ms next to the parallel library tests; ASCII
+  calls therefore use the bit-parallel variant, and the timing test runs in its own binary.
+  Short queries (3 characters) with a distance of 2 remain the slowest case (0.9 ms).

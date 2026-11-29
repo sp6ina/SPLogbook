@@ -17,6 +17,44 @@ pub struct WorldMapState {
     /// QSO markers aggregated per locator, rebuilt only when the log revision changes.
     pub markers: Vec<QsoMarker>,
     pub markers_key: Option<(String, u64)>,
+    /// Kształty warstwy bazowej z ostatniego zbudowania (F-03).
+    pub base_layer: MapBaseLayer,
+}
+
+/// Wszystko, od czego zależy warstwa bazowa mapy (F-03).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MapBaseKey {
+    pub canvas: eframe::egui::Rect,
+    pub zoom: f32,
+    pub pan: eframe::egui::Vec2,
+    pub colors: crate::gui::theme::MapColors,
+    pub show_grid: bool,
+    pub pixels_per_point: f32,
+}
+
+/// Pamięć warstwy bazowej mapy: kształty są budowane ponownie tylko po zmianie klucza (F-03).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MapBaseLayer {
+    key: Option<MapBaseKey>,
+    shapes: Vec<eframe::egui::Shape>,
+    /// Liczba zbudowań warstwy (diagnostyka i testy trafień w pamięć).
+    pub builds: u64,
+}
+
+impl MapBaseLayer {
+    /// Kształty dla `key`: z pamięci, gdy klucz się nie zmienił, inaczej z `build`.
+    pub fn get_or_build(
+        &mut self,
+        key: MapBaseKey,
+        build: impl FnOnce() -> Vec<eframe::egui::Shape>,
+    ) -> &[eframe::egui::Shape] {
+        if self.key != Some(key) {
+            self.shapes = build();
+            self.key = Some(key);
+            self.builds += 1;
+        }
+        &self.shapes
+    }
 }
 
 /// One locator on the map: its centre, whether any QSO there is LoTW-confirmed and the
@@ -89,6 +127,7 @@ impl Default for WorldMapState {
             last_map_rect: None,
             markers: Vec::new(),
             markers_key: None,
+            base_layer: MapBaseLayer::default(),
         }
     }
 }

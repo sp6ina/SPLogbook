@@ -86,6 +86,18 @@ releases.
   workspace page shortcuts (Ctrl+PgUp/PgDn) do nothing, and Esc closes the dialog. Working
   windows used during a QSO (CW terminal, Voice Keyer, modules, operator assistant, WSPR)
   are not modal.
+- **Typing a callsign** — MASTER.SCP corrections look only at calls of a similar length and
+  are computed without allocations: with 65 000 calls a query takes under 1 ms even in an
+  unoptimised build, where the previous full scan took 105–240 ms. Previous QSOs with the
+  station come from the log in memory, so typing never waits for the database.
+- **Command palette** — the search field has the keyboard focus as soon as the palette
+  opens: type, pick a command with the arrow keys and press Enter.
+- **World map** — coastline, graticule, ocean names and the locator grid are reused until the
+  map size, zoom, pan, colours or the grid setting change; the position of a cluster spot is
+  looked up once, when the spot arrives.
+- **Online Sync uploads** — while a service uploads, its button is disabled and shows the
+  batch progress and a Cancel button for that upload; a second upload of the same service is
+  refused, and cancelling one service no longer affects another.
 
 ### Fixed
 

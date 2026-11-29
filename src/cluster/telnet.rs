@@ -28,6 +28,10 @@ pub struct DxSpot {
     /// oraz do usuwania przestarzałych spotów.
     #[serde(default)]
     pub received_at: i64,
+    /// Szerokość i długość stacji DX z bazy prefiksów, liczone raz przy przyjęciu spotu (F-03).
+    /// Nie są częścią formatu spotu (REST, zapis), stąd `serde(skip)`.
+    #[serde(skip)]
+    pub coords: Option<[f64; 2]>,
 }
 
 #[derive(Debug, Clone)]
@@ -497,6 +501,7 @@ pub fn parse_dx_spot(line: &str) -> Option<DxSpot> {
         is_ft8,
         is_skimmer,
         received_at: jiff::Timestamp::now().as_second(),
+        coords: None,
     })
 }
 

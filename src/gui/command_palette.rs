@@ -569,6 +569,10 @@ pub fn render_command_palette(app: &mut SpLogApp, ctx: &egui::Context) {
                     .hint_text(tr(key::PALETTE_SEARCH_HINT, lang))
                     .desired_width(ui.available_width()),
             );
+            // F-02: fokus w pierwszej klatce po otwarciu — pisanie bez sięgania po mysz.
+            if std::mem::take(&mut app.gui.chrome.command_palette_focus_pending) {
+                resp.request_focus();
+            }
             if resp.changed() {
                 app.gui.chrome.command_palette_selected = 0;
             }
