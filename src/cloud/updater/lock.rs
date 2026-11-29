@@ -200,6 +200,16 @@ impl UpdateLockGuard {
         Ok(())
     }
 
+    /// Przekazuje blokadę innemu procesowi bez usuwania pliku (B-02, H-01).
+    ///
+    /// Strażnik przestaje zwalniać blokadę przy dropie. Zwalnia ją pomocnik aktualizacji
+    /// po zakończeniu pracy albo pierwsze uruchomienie po instalacji
+    /// ([`release_lock_for_attempt`]); obca próba nigdy jej nie usunie.
+    pub fn hand_over(mut self) -> UpdateAttemptId {
+        self.is_released = true;
+        self.attempt_id
+    }
+
     /// Identyfikator próby aktualizacji będącej właścicielem blokady.
     pub fn attempt_id(&self) -> UpdateAttemptId {
         self.attempt_id
@@ -216,6 +226,39 @@ impl Drop for UpdateLockGuard {
         if !self.is_released {
             let _ = self.release();
         }
+    }
+}
+
+/// Zwalnia przekazaną blokadę, jeśli nadal należy do próby `attempt_id`.
+///
+/// Zwraca `Ok(true)` po usunięciu pliku, `Ok(false)` gdy blokady nie ma albo należy do innej
+/// próby (obca blokada zostaje nietknięta).
+pub fn release_lock_for_attempt(
+    installation_root: &Path,
+    attempt_id: UpdateAttemptId,
+) -> Result<bool, UpdaterError> {
+    let lock_path = installation_root.join(UPDATE_LOCK_FILENAME);
+    let bytes = match fs::read(&lock_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(UpdaterError::Io(format!(
+                "Nie można odczytać pliku blokady {}: {e}",
+                lock_path.display()
+            )));
+        }
+    };
+    match serde_json::from_slice::<UpdateLockRecord>(&bytes) {
+        Ok(record) if record.attempt_id == attempt_id => {
+            fs::remove_file(&lock_path).map_err(|e| {
+                UpdaterError::Io(format!(
+                    "Nie można usunąć pliku blokady {}: {e}",
+                    lock_path.display()
+                ))
+            })?;
+            Ok(true)
+        }
+        _ => Ok(false),
     }
 }
 
@@ -493,5 +536,31 @@ mod tests {
             0,
             "po zakończeniu wszystkich wątków żaden posiadacz nie może pozostać"
         );
+    }
+
+    #[test]
+    fn handed_over_lock_survives_the_guard_and_only_its_attempt_releases_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let attempt = UpdateAttemptId::generate();
+        let guard = UpdateLockGuard::acquire(dir.path(), attempt).unwrap();
+        assert_eq!(guard.hand_over(), attempt);
+        let lock_path = dir.path().join(UPDATE_LOCK_FILENAME);
+        assert!(
+            lock_path.exists(),
+            "a handed-over lock stays for the helper"
+        );
+        assert!(matches!(
+            UpdateLockGuard::acquire(dir.path(), UpdateAttemptId::generate()),
+            Err(UpdaterError::LockContended(_))
+        ));
+
+        assert!(!release_lock_for_attempt(dir.path(), UpdateAttemptId::generate()).unwrap());
+        assert!(
+            lock_path.exists(),
+            "a foreign attempt must not remove the lock"
+        );
+        assert!(release_lock_for_attempt(dir.path(), attempt).unwrap());
+        assert!(!lock_path.exists());
+        assert!(!release_lock_for_attempt(dir.path(), attempt).unwrap());
     }
 }

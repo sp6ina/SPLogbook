@@ -465,6 +465,10 @@ pub struct WindowsHelperRequest {
     /// Czy wymagać ścisłego braku nieplanowanych plików w stagingu (fail-closed staging policy).
     #[serde(default)]
     pub enforce_strict_staging_entries: bool,
+    /// Czy po zakończeniu pracy uruchomić ponownie `current_executable` (B-02): po sukcesie
+    /// i po zweryfikowanym rollbacku, gdy proces macierzysty już się zamknął.
+    #[serde(default)]
+    pub relaunch_after_update: bool,
 }
 
 impl WindowsHelperRequest {
@@ -1252,6 +1256,7 @@ mod tests {
             diagnostic_log_path: root.join("update_helper.log"),
             staging_file_expectations: std::collections::BTreeMap::new(),
             enforce_strict_staging_entries: false,
+            relaunch_after_update: false,
         };
 
         req.save_atomic(&req_path).unwrap();
@@ -1301,6 +1306,7 @@ mod tests {
             diagnostic_log_path: root.join("update_helper.log"),
             staging_file_expectations: std::collections::BTreeMap::new(),
             enforce_strict_staging_entries: false,
+            relaunch_after_update: false,
         };
 
         assert!(req.validate().is_err());

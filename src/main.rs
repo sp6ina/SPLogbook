@@ -35,6 +35,10 @@ mod win32_instance_mutex {
         handles: Vec<*mut c_void>,
     }
 
+    // SAFETY: uchwyty muteksów jądra należą do całego procesu; zamknięcie ich z innego
+    // wątku (zwolnienie dla instalatora, H-01) jest poprawne.
+    unsafe impl Send for InstanceMutexGuard {}
+
     impl InstanceMutexGuard {
         pub fn acquire() -> Self {
             let mut handles = Vec::with_capacity(MUTEX_NAMES.len());
@@ -66,6 +70,17 @@ mod win32_instance_mutex {
             }
         }
     }
+}
+
+/// Wartość `--wait-for-pid <pid>` z wiersza poleceń (ponowne uruchomienie po aktualizacji).
+fn wait_for_pid_argument() -> Option<u32> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == splogbook::cloud::updater::WAIT_FOR_PID_ARG {
+            return args.next().and_then(|v| v.parse().ok());
+        }
+    }
+    None
 }
 
 fn main() -> Result<(), eframe::Error> {
@@ -188,21 +203,34 @@ fn main() -> Result<(), eframe::Error> {
                 }
                 other => other,
             };
+            // B-03: dowód zawiera wyłącznie tożsamość tej binarki. `--expected-*` służą do
+            // porównania; przy rozbieżności dowód nie powstaje i proces kończy się błędem.
             let identity = splogbook::core::build_info::BuildIdentity::current();
-            let version = expected_version.unwrap_or_else(|| identity.package_version.to_string());
-            let commit = expected_commit.unwrap_or_else(|| identity.git_commit_hash.to_string());
-            let platform = if cfg!(windows) {
-                "windows-x86_64"
-            } else {
-                "linux-x86_64"
+            let proof = match splogbook::cloud::updater::HealthProof::for_startup_check(
+                aid,
+                identity,
+                expected_version.as_deref(),
+                expected_commit.as_deref(),
+                inst_type,
+            ) {
+                Ok(proof) => proof,
+                Err(e) => {
+                    eprintln!("--check-health-startup: {e}");
+                    std::process::exit(3);
+                }
             };
-
-            let proof = splogbook::cloud::updater::HealthProof::new(
-                aid, version, commit, platform, inst_type,
-            );
-
-            if let Ok(json) = serde_json::to_string_pretty(&proof) {
-                let _ = std::fs::write(&target_proof_path, json);
+            let written = serde_json::to_vec_pretty(&proof)
+                .map_err(|e| e.to_string())
+                .and_then(|json| {
+                    splogbook::cloud::updater::write_file_atomic_sync(&target_proof_path, &json)
+                        .map_err(|e| e.to_string())
+                });
+            if let Err(e) = written {
+                eprintln!(
+                    "--check-health-startup: cannot write {}: {e}",
+                    target_proof_path.display()
+                );
+                std::process::exit(4);
             }
         } else {
             let _ = std::fs::write(&target_proof_path, "OK");
@@ -211,8 +239,26 @@ fn main() -> Result<(), eframe::Error> {
         std::process::exit(0);
     }
 
+    // Program uruchomiony ponownie po aktualizacji czeka, aż poprzednia instancja zamknie
+    // dziennik i zwolni blokadę sesji (B-01).
+    if let Some(pid) = wait_for_pid_argument()
+        && !splogbook::cloud::updater::process::wait_for_exit(
+            pid,
+            std::time::Duration::from_secs(60),
+        )
+    {
+        log::warn!("previous SPLogbook process {pid} is still running after 60 s");
+    }
+
+    // Muteks instancji trwa do końca procesu. Aktualizacja przez Inno Setup zwalnia go
+    // wcześniej, aby odłączony instalator nie czekał na `AppMutex` (H-01).
     #[cfg(windows)]
-    let _instance_mutex_guard = win32_instance_mutex::InstanceMutexGuard::acquire();
+    {
+        let instance_mutex_guard = win32_instance_mutex::InstanceMutexGuard::acquire();
+        splogbook::cloud::updater::register_instance_mutex_release(Box::new(move || {
+            drop(instance_mutex_guard);
+        }));
+    }
 
     // Konsumpcja wyniku pomocnika aktualizacji Windows po restarcie (jeśli istnieje)
     if let Ok(Some(outcome)) = splogbook::cloud::updater::consume_update_result_on_startup(&exe_dir)

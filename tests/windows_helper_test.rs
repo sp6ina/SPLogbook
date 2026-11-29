@@ -267,6 +267,7 @@ fn create_test_request(
         diagnostic_log_path: root.join(".update_helper.log"),
         staging_file_expectations: std::collections::BTreeMap::new(),
         enforce_strict_staging_entries: false,
+        relaunch_after_update: false,
     }
 }
 
@@ -1664,8 +1665,12 @@ fn powershell_real_execution_full_cycle_success() {
     let mut req = create_test_request(&root, attempt, &plan);
     req.expected_parent_pid = 999999;
     req.candidate_health_timeout_seconds = 15;
+    // B-03: kandydat zgłasza wyłącznie własną tożsamość, więc oczekiwany commit to commit
+    // tej kompilacji (wcześniej binarka przepisywała dowolny `--expected-commit`).
     req.expected_target_version = env!("CARGO_PKG_VERSION").to_string();
-    req.expected_target_commit = "0000000000000000000000000000000000000000".to_string();
+    req.expected_target_commit = splogbook::core::build_info::BuildIdentity::current()
+        .git_commit_hash
+        .to_string();
 
     let req_path = root.join("helper_request.json");
     let req_json = serde_json::to_string_pretty(&req).expect("serialize req");

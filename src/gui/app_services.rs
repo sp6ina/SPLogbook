@@ -216,19 +216,11 @@ impl SpLogApp {
         let (tx, rx) = std::sync::mpsc::channel::<crate::cloud::updater::UpdateCheckOutcome>();
         self.updates.update_check_rx = Some(rx);
         tokio::spawn(async move {
-            let outcome = match crate::cloud::updater::latest_release().await {
-                Ok(release) => {
-                    let local = env!("CARGO_PKG_VERSION");
-                    if release.tag == local {
-                        crate::cloud::updater::UpdateCheckOutcome::UpToDate {
-                            local: local.to_string(),
-                        }
-                    } else {
-                        crate::cloud::updater::UpdateCheckOutcome::NewVersion(Box::new(release))
-                    }
-                }
-                Err(e) => crate::cloud::updater::UpdateCheckOutcome::Error(e.to_string()),
-            };
+            // H-01: równa wersja (`AlreadyUpToDate`) to „masz najnowszą wersję”, nie błąd.
+            let outcome = crate::cloud::updater::UpdateCheckOutcome::from_release_result(
+                crate::cloud::updater::latest_release().await,
+                env!("CARGO_PKG_VERSION"),
+            );
             let _ = tx.send(outcome);
         });
     }
@@ -251,17 +243,12 @@ impl SpLogApp {
                 .text(self.gui.appearance.language),
         );
 
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let (tx, rx) = std::sync::mpsc::channel::<crate::gui::state::UpdateInstallOutcome>();
         self.updates.update_install_rx = Some(rx);
         let lang = self.gui.appearance.language;
         tokio::spawn(async move {
-            let msg = match crate::cloud::updater::install_update(&verified_asset).await {
-                Ok(()) => tr(key::UPDATER_DOWNLOADED_RESTART, lang).to_string(),
-                Err(e) => Msg::new(key::UPDATER_INSTALL_FAILED)
-                    .arg("err", &e)
-                    .text(lang),
-            };
-            let _ = tx.send(msg);
+            let result = crate::cloud::updater::install_update(&verified_asset).await;
+            let _ = tx.send(update_install_outcome(result, lang));
         });
     }
 
@@ -361,5 +348,29 @@ impl SpLogApp {
         self.digital.js8call_qso_rx = None;
         self.digital.js8call_state.connected = false;
         log::info!("JS8Call listener stopped");
+    }
+}
+
+/// Komunikat i decyzja o zamknięciu aplikacji po instalacji aktualizacji (M-08).
+pub(crate) fn update_install_outcome(
+    result: Result<crate::cloud::updater::UpdateHandoff, crate::cloud::updater::UpdaterError>,
+    lang: crate::core::i18n::Language,
+) -> crate::gui::state::UpdateInstallOutcome {
+    use crate::cloud::updater::UpdateHandoff;
+    match result {
+        Ok(UpdateHandoff::RestartAfterExit) => crate::gui::state::UpdateInstallOutcome {
+            message: tr(key::UPDATER_DOWNLOADED_RESTART, lang).to_string(),
+            close_application: true,
+        },
+        Ok(UpdateHandoff::InstallerStarted) => crate::gui::state::UpdateInstallOutcome {
+            message: tr(key::UPDATER_INSTALLER_STARTED, lang).to_string(),
+            close_application: true,
+        },
+        Err(e) => crate::gui::state::UpdateInstallOutcome {
+            message: Msg::new(key::UPDATER_INSTALL_FAILED)
+                .arg("err", &e)
+                .text(lang),
+            close_application: false,
+        },
     }
 }

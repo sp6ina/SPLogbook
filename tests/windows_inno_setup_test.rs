@@ -107,10 +107,13 @@ fn inno_update_uses_structured_arguments() {
     let log_path = temp.path().join("test_inno.log");
     let args = build_inno_setup_arguments(&log_path);
 
-    assert_eq!(args.len(), 3);
+    assert_eq!(args.len(), 5);
     assert_eq!(args[0], "/SILENT");
     assert_eq!(args[1], "/NORESTART");
-    assert_eq!(args[2], format!("/LOG={}", log_path.display()));
+    // D2 (H-01): Restart Manager zamyka aplikację, żadne modalne okno nie blokuje instalatora.
+    assert_eq!(args[2], "/SUPPRESSMSGBOXES");
+    assert_eq!(args[3], "/CLOSEAPPLICATIONS");
+    assert_eq!(args[4], format!("/LOG={}", log_path.display()));
 }
 
 #[test]

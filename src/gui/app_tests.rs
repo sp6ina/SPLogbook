@@ -6758,3 +6758,56 @@ async fn s17c_config_recovery_mode_skips_the_first_frame_dock_layout_save() {
     );
     assert_eq!(std::fs::read(&cfg_path).unwrap(), original);
 }
+
+#[test]
+fn s17d_update_install_closes_the_app_only_on_the_explicit_flag() {
+    use crate::cloud::updater::{UpdateHandoff, UpdaterError};
+    use crate::core::i18n::Language;
+    use crate::gui::state::UpdateInstallOutcome;
+
+    let restart = super::app_services::update_install_outcome(
+        Ok(UpdateHandoff::RestartAfterExit),
+        Language::En,
+    );
+    assert!(restart.close_application);
+    let installer = super::app_services::update_install_outcome(
+        Ok(UpdateHandoff::InstallerStarted),
+        Language::Pl,
+    );
+    assert!(installer.close_application);
+    assert_ne!(installer.message, restart.message);
+    let failed = super::app_services::update_install_outcome(
+        Err(UpdaterError::InstallFailed("✅ looks like success".into())),
+        Language::En,
+    );
+    assert!(!failed.close_application);
+
+    let ctx = egui::Context::default();
+    // M-08: komunikat zaczynający się od ✅ bez flagi nie zamyka aplikacji...
+    let mut app = qso_form_test_app();
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.updates.update_install_rx = Some(rx);
+    tx.send(UpdateInstallOutcome {
+        message: "✅ text only".into(),
+        close_application: false,
+    })
+    .unwrap();
+    app.poll_update_outcomes(&ctx);
+    assert!(!app.updates.pending_restart);
+    assert_eq!(
+        app.updates.update_install_status.as_deref(),
+        Some("✅ text only")
+    );
+
+    // ...a jawna flaga zamyka ją bez względu na treść komunikatu.
+    let mut app = qso_form_test_app();
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.updates.update_install_rx = Some(rx);
+    tx.send(UpdateInstallOutcome {
+        message: "installer".into(),
+        close_application: true,
+    })
+    .unwrap();
+    app.poll_update_outcomes(&ctx);
+    assert!(app.updates.pending_restart);
+}

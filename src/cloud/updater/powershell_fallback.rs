@@ -135,15 +135,194 @@ pub fn generate_powershell_update_script(exe: &Path, pid: u32, plan: &UpdatePlan
     )
 }
 
+/// Wspólne ciało skryptu fallbacku wykonującego `WindowsHelperRequest` (zmienna `$req`).
+///
+/// B-02: kandydat do kontroli zdrowia to zaktualizowany `<root>\SPLogbook.exe` (ścieżka z
+/// tożsamości planu), a nie kopia w `.staging`. Po zapisaniu wyniku skrypt zwalnia blokadę
+/// aktualizacji swojej próby i — gdy żądanie tego chce — uruchamia program ponownie.
+const REQUEST_RUNNER_BODY: &str = r#"
+if ($req.request_version -ne 1) {
+    Write-Error "Unsupported request version: $($req.request_version)"
+    exit 1
+}
+
+$root = $req.installation_root
+$currentExe = $req.current_executable
+$candExe = Join-Path $root $req.update_plan_identity.candidate_executable
+$staging = Join-Path $root '.staging'
+$rollback = Join-Path $root '.rollback'
+$lockPath = Join-Path $root '.update.lock'
+$relaunch = $false
+if ($req.PSObject.Properties.Name -contains 'relaunch_after_update') {
+    $relaunch = [bool]$req.relaunch_after_update
+}
+$parentPid = $req.expected_parent_pid
+$parentTimeout = [int]$req.parent_process_timeout_seconds
+$healthTimeout = [int]$req.candidate_health_timeout_seconds
+$healthProofPath = $req.health_proof_path
+$attemptId = $req.attempt_id
+$targetVer = $req.expected_target_version
+$targetCommit = $req.expected_target_commit
+$replaceFiles = @($req.update_plan_identity.ordered_replace_entries)
+$createFiles = @($req.update_plan_identity.ordered_create_entries)
+$resultPath = $req.result_record_path
+
+$planDigest = $req.plan_digest
+$totalOps = $replaceFiles.Count + $createFiles.Count
+
+function Write-HelperResult($exitCode, $category, $finalState, $rollbackRes, $healthRes, $completedOps, $err) {
+    if ($resultPath) {
+        $errMsg = if ($err) { $err } else { "" }
+        $resObj = [PSCustomObject]@{
+            result_version = 1
+            attempt_id = $attemptId
+            plan_digest = $planDigest
+            final_update_state = $finalState
+            helper_engine = 'PowerShellFallback'
+            result_category = $category
+            status = $category
+            exit_code = [int]$exitCode
+            rollback_result = $rollbackRes
+            health_result = $healthRes
+            completed_operation_count = [int]$completedOps
+            total_operation_count = [int]$totalOps
+            backup_retained = $true
+            manual_recovery_required = $false
+            sanitized_diagnostic_summary = $errMsg
+            completion_time = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        }
+        $resJson = ConvertTo-Json -InputObject $resObj
+        Set-Content -LiteralPath $resultPath -Value $resJson -Encoding UTF8
+    }
+}
+
+function Unlock-UpdateAttempt {
+    if (Test-Path -LiteralPath $lockPath) {
+        try {
+            $lockRecord = ConvertFrom-Json -InputObject (Get-Content -LiteralPath $lockPath -Raw -Encoding UTF8)
+            if ($lockRecord.attempt_id -eq $attemptId) {
+                Remove-Item -LiteralPath $lockPath -Force
+            }
+        } catch {
+        }
+    }
+}
+
+function Test-HealthProof {
+    if (-not (Test-Path -LiteralPath $healthProofPath)) {
+        return $false
+    }
+    try {
+        $proofContent = Get-Content -LiteralPath $healthProofPath -Raw -Encoding UTF8
+        $proofJson = ConvertFrom-Json -InputObject $proofContent
+        return ($proofJson.attempt_id -eq $attemptId -and $proofJson.target_version -eq $targetVer -and $proofJson.target_commit -eq $targetCommit)
+    } catch {
+        return $false
+    }
+}
+
+$parentDeadline = (Get-Date).AddSeconds($parentTimeout)
+while (Get-Process -Id $parentPid -ErrorAction SilentlyContinue) {
+    if ((Get-Date) -gt $parentDeadline) {
+        Write-HelperResult 2 'AbortedPreApply' 'FailedPreApply' $null $null 0 'Parent process did not exit within designated timeout'
+        Unlock-UpdateAttempt
+        exit 2
+    }
+    Start-Sleep -Milliseconds 250
+}
+Start-Sleep -Milliseconds 300
+
+if (Test-Path -LiteralPath $rollback) { Remove-Item -Recurse -Force -LiteralPath $rollback }
+New-Item -ItemType Directory -Force -Path $rollback | Out-Null
+
+foreach ($rel in $replaceFiles) {
+    $orig = Join-Path $root $rel
+    if (Test-Path -LiteralPath $orig) {
+        $dest = Join-Path $rollback $rel
+        $destDir = Split-Path $dest -Parent
+        if (-not (Test-Path -LiteralPath $destDir)) { New-Item -ItemType Directory -Force -Path $destDir | Out-Null }
+        Copy-Item -LiteralPath $orig -Destination $dest -Force
+    }
+}
+
+foreach ($rel in $replaceFiles) {
+    $src = Join-Path $staging $rel
+    $dst = Join-Path $root $rel
+    Copy-Item -LiteralPath $src -Destination $dst -Force
+}
+
+foreach ($rel in $createFiles) {
+    $src = Join-Path $staging $rel
+    $dst = Join-Path $root $rel
+    $dstDir = Split-Path $dst -Parent
+    if (-not (Test-Path -LiteralPath $dstDir)) { New-Item -ItemType Directory -Force -Path $dstDir | Out-Null }
+    Copy-Item -LiteralPath $src -Destination $dst -Force
+}
+
+if (Test-Path -LiteralPath $healthProofPath) { Remove-Item -Force -LiteralPath $healthProofPath }
+
+$candArgs = @(
+    '--check-health-startup',
+    '--update-attempt-id', "`"$attemptId`"",
+    '--health-proof-path', "`"$healthProofPath`"",
+    '--expected-version', "`"$targetVer`"",
+    '--expected-commit', "`"$targetCommit`""
+)
+$proc = Start-Process -FilePath $candExe -ArgumentList $candArgs -WorkingDirectory $root -PassThru
+
+$hDeadline = (Get-Date).AddSeconds($healthTimeout)
+$healthVerified = $false
+while ((Get-Date) -lt $hDeadline) {
+    if (Test-HealthProof) {
+        $healthVerified = $true
+        break
+    }
+    if ($proc.HasExited) {
+        $healthVerified = Test-HealthProof
+        break
+    }
+    Start-Sleep -Milliseconds 250
+}
+
+if ($healthVerified) {
+    Remove-Item -Recurse -Force -LiteralPath $staging -ErrorAction SilentlyContinue
+    Remove-Item -Force -LiteralPath $healthProofPath -ErrorAction SilentlyContinue
+    Write-HelperResult 0 'Success' 'Committed' 'None' 'Passed' $totalOps ''
+    Unlock-UpdateAttempt
+    # Ponowne uruchomienie zaktualizowanego programu (ta sama ścieżka co current_executable).
+    if ($relaunch) { Start-Process -FilePath $currentExe -WorkingDirectory $root -ErrorAction SilentlyContinue }
+    exit 0
+} else {
+    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+    foreach ($rel in $createFiles) {
+        $t = Join-Path $root $rel
+        if (Test-Path -LiteralPath $t) { Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue }
+    }
+    foreach ($rel in $replaceFiles) {
+        $bk = Join-Path $rollback $rel
+        if (Test-Path -LiteralPath $bk) {
+            Copy-Item -LiteralPath $bk -Destination (Join-Path $root $rel) -Force
+        }
+    }
+    Write-HelperResult 9 'FailedRollbackSucceeded' 'FailedPostApply' 'Success' 'TimedOut' $totalOps 'Health verification failed - rollback succeeded'
+    Unlock-UpdateAttempt
+    # Po rollbacku uruchamiamy przywrocona wersje, nigdy odrzuconego kandydata.
+    if ($relaunch) { Start-Process -FilePath $currentExe -WorkingDirectory $root -ErrorAction SilentlyContinue }
+    exit 9
+}
+"#;
+
+/// Nagłówek każdego skryptu fallbacku: tryb ścisły i zatrzymanie na pierwszym błędzie.
+const SCRIPT_PRELUDE: &str = "Set-StrictMode -Version Latest\n\
+                              $ErrorActionPreference = 'Stop'\n\
+                              $ConfirmPreference = 'None'\n\n";
+
 /// Generuje utwardzony skrypt PowerShell wykonujący operację na podstawie pliku `WindowsHelperRequest`.
 pub fn generate_powershell_from_request_file(request_path: &Path) -> String {
     let req_str = request_path.to_string_lossy().replace('\'', "''");
 
     format!(
-        "Set-StrictMode -Version Latest\n\
-         $ErrorActionPreference = 'Stop'\n\
-         $ConfirmPreference = 'None'\n\
-         \n\
+        "{SCRIPT_PRELUDE}\
          $reqPath = '{req_str}'\n\
          if (-not (Test-Path -LiteralPath $reqPath)) {{\n\
              Write-Error \"Plik zlecenia nie istnieje: $reqPath\"\n\
@@ -152,157 +331,7 @@ pub fn generate_powershell_from_request_file(request_path: &Path) -> String {
          \n\
          $raw = Get-Content -LiteralPath $reqPath -Raw -Encoding UTF8\n\
          $req = ConvertFrom-Json -InputObject $raw\n\
-         \n\
-         if ($req.request_version -ne 1) {{\n\
-             Write-Error \"Unsupported request version: $($req.request_version)\"\n\
-             exit 1\n\
-         }}\n\
-         \n\
-         $root = $req.installation_root\n\
-         $candExe = $req.candidate_executable\n\
-         $currentExe = $req.current_executable\n\
-         $staging = Split-Path -Path $candExe -Parent\n\
-         $rollback = Join-Path $root '.rollback'\n\
-         $parentPid = $req.expected_parent_pid\n\
-         $parentTimeout = [int]$req.parent_process_timeout_seconds\n\
-         $healthTimeout = [int]$req.candidate_health_timeout_seconds\n\
-         $healthProofPath = $req.health_proof_path\n\
-         $attemptId = $req.attempt_id\n\
-         $targetVer = $req.expected_target_version\n\
-         $targetCommit = $req.expected_target_commit\n\
-         $replaceFiles = @($req.update_plan_identity.ordered_replace_entries)\n\
-         $createFiles = @($req.update_plan_identity.ordered_create_entries)\n\
-         $resultPath = $req.result_record_path\n\
-         \n\
-         $planDigest = $req.plan_digest\n\
-         $totalOps = $replaceFiles.Count + $createFiles.Count\n\
-         \n\
-         function Write-HelperResult($exitCode, $category, $finalState, $rollbackRes, $healthRes, $completedOps, $err) {{\n\
-             if ($resultPath) {{\n\
-                 $errMsg = if ($err) {{ $err }} else {{ \"\" }}\n\
-                 $resObj = [PSCustomObject]@{{\n\
-                     result_version = 1\n\
-                     attempt_id = $attemptId\n\
-                     plan_digest = $planDigest\n\
-                     final_update_state = $finalState\n\
-                     helper_engine = 'PowerShellFallback'\n\
-                     result_category = $category\n\
-                     status = $category\n\
-                     exit_code = [int]$exitCode\n\
-                     rollback_result = $rollbackRes\n\
-                     health_result = $healthRes\n\
-                     completed_operation_count = [int]$completedOps\n\
-                     total_operation_count = [int]$totalOps\n\
-                     backup_retained = $true\n\
-                     manual_recovery_required = $false\n\
-                     sanitized_diagnostic_summary = $errMsg\n\
-                     completion_time = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')\n\
-                 }}\n\
-                 $resJson = ConvertTo-Json -InputObject $resObj\n\
-                 Set-Content -LiteralPath $resultPath -Value $resJson -Encoding UTF8\n\
-             }}\n\
-         }}\n\
-         \n\
-         $parentDeadline = (Get-Date).AddSeconds($parentTimeout)\n\
-         while (Get-Process -Id $parentPid -ErrorAction SilentlyContinue) {{\n\
-             if ((Get-Date) -gt $parentDeadline) {{\n\
-                 Write-HelperResult 2 'AbortedPreApply' 'FailedPreApply' $null $null 0 'Parent process did not exit within designated timeout'\n\
-                 exit 2\n\
-             }}\n\
-             Start-Sleep -Milliseconds 250\n\
-         }}\n\
-         Start-Sleep -Milliseconds 300\n\
-         \n\
-         if (Test-Path -LiteralPath $rollback) {{ Remove-Item -Recurse -Force -LiteralPath $rollback }}\n\
-         New-Item -ItemType Directory -Force -Path $rollback | Out-Null\n\
-         \n\
-         foreach ($rel in $replaceFiles) {{\n\
-             $orig = Join-Path $root $rel\n\
-             if (Test-Path -LiteralPath $orig) {{\n\
-                 $dest = Join-Path $rollback $rel\n\
-                 $destDir = Split-Path $dest -Parent\n\
-                 if (-not (Test-Path -LiteralPath $destDir)) {{ New-Item -ItemType Directory -Force -Path $destDir | Out-Null }}\n\
-                 Copy-Item -LiteralPath $orig -Destination $dest -Force\n\
-             }}\n\
-         }}\n\
-         \n\
-         foreach ($rel in $replaceFiles) {{\n\
-             $src = Join-Path $staging $rel\n\
-             $dst = Join-Path $root $rel\n\
-             Copy-Item -LiteralPath $src -Destination $dst -Force\n\
-         }}\n\
-         \n\
-         foreach ($rel in $createFiles) {{\n\
-             $src = Join-Path $staging $rel\n\
-             $dst = Join-Path $root $rel\n\
-             $dstDir = Split-Path $dst -Parent\n\
-             if (-not (Test-Path -LiteralPath $dstDir)) {{ New-Item -ItemType Directory -Force -Path $dstDir | Out-Null }}\n\
-             Copy-Item -LiteralPath $src -Destination $dst -Force\n\
-         }}\n\
-         \n\
-         if (Test-Path -LiteralPath $healthProofPath) {{ Remove-Item -Force -LiteralPath $healthProofPath }}\n\
-         \n\
-         $candArgs = @(\n\
-             '--check-health-startup',\n\
-             '--update-attempt-id', \"`\"$attemptId`\"\",\n\
-             '--health-proof-path', \"`\"$healthProofPath`\"\",\n\
-             '--expected-version', \"`\"$targetVer`\"\",\n\
-             '--expected-commit', \"`\"$targetCommit`\"\"\n\
-         )\n\
-         $proc = Start-Process -FilePath $candExe -ArgumentList $candArgs -PassThru\n\
-         \n\
-         $hDeadline = (Get-Date).AddSeconds($healthTimeout)\n\
-         $healthVerified = $false\n\
-         while ((Get-Date) -lt $hDeadline) {{\n\
-             if (Test-Path -LiteralPath $healthProofPath) {{\n\
-                 try {{\n\
-                     $proofContent = Get-Content -LiteralPath $healthProofPath -Raw -Encoding UTF8\n\
-                     $proofJson = ConvertFrom-Json -InputObject $proofContent\n\
-                     if ($proofJson.attempt_id -eq $attemptId -and $proofJson.target_version -eq $targetVer -and $proofJson.target_commit -eq $targetCommit) {{\n\
-                         $healthVerified = $true\n\
-                         break\n\
-                     }}\n\
-                 }} catch {{\n\
-                 }}\n\
-             }}\n\
-             if ($proc.HasExited) {{\n\
-                 if (Test-Path -LiteralPath $healthProofPath) {{\n\
-                     try {{\n\
-                         $proofContent = Get-Content -LiteralPath $healthProofPath -Raw -Encoding UTF8\n\
-                         $proofJson = ConvertFrom-Json -InputObject $proofContent\n\
-                         if ($proofJson.attempt_id -eq $attemptId -and $proofJson.target_version -eq $targetVer -and $proofJson.target_commit -eq $targetCommit) {{\n\
-                             $healthVerified = $true\n\
-                         }}\n\
-                     }} catch {{\n\
-                     }}\n\
-                 }}\n\
-                 break\n\
-             }}\n\
-             Start-Sleep -Milliseconds 250\n\
-         }}\n\
-         \n\
-         if ($healthVerified) {{\n\
-             Remove-Item -Recurse -Force -LiteralPath $staging -ErrorAction SilentlyContinue\n\
-             Remove-Item -Force -LiteralPath $healthProofPath -ErrorAction SilentlyContinue\n\
-             Write-HelperResult 0 'Success' 'Committed' 'None' 'Passed' $totalOps ''\n\
-             exit 0\n\
-         }} else {{\n\
-             Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue\n\
-             foreach ($rel in $createFiles) {{\n\
-                 $t = Join-Path $root $rel\n\
-                 if (Test-Path -LiteralPath $t) {{ Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue }}\n\
-             }}\n\
-             foreach ($rel in $replaceFiles) {{\n\
-                 $bk = Join-Path $rollback $rel\n\
-                 if (Test-Path -LiteralPath $bk) {{\n\
-                     Copy-Item -LiteralPath $bk -Destination (Join-Path $root $rel) -Force\n\
-                 }}\n\
-             }}\n\
-             Write-HelperResult 9 'FailedRollbackSucceeded' 'FailedPostApply' 'Success' 'TimedOut' $totalOps 'Health verification failed - rollback succeeded'\n\
-             # Po rollbacku uruchamiamy przywrocona wersje, nigdy odrzuconego kandydata.\n\
-             Start-Process -FilePath $currentExe -ErrorAction SilentlyContinue\n\
-             exit 9\n\
-         }}\n"
+         {REQUEST_RUNNER_BODY}"
     )
 }
 
@@ -312,165 +341,12 @@ pub fn generate_powershell_from_request(req: &WindowsHelperRequest) -> String {
     let json_escaped = req_json.replace('\'', "''");
 
     format!(
-        "Set-StrictMode -Version Latest\n\
-         $ErrorActionPreference = 'Stop'\n\
-         $ConfirmPreference = 'None'\n\
-         \n\
+        "{SCRIPT_PRELUDE}\
          $raw = @'\n\
 {json_escaped}\n\
 '@\n\
          $req = ConvertFrom-Json -InputObject $raw\n\
-         \n\
-         if ($req.request_version -ne 1) {{\n\
-             Write-Error \"Unsupported request version: $($req.request_version)\"\n\
-             exit 1\n\
-         }}\n\
-         \n\
-         $root = $req.installation_root\n\
-         $candExe = $req.candidate_executable\n\
-         $currentExe = $req.current_executable\n\
-         $staging = Split-Path -Path $candExe -Parent\n\
-         $rollback = Join-Path $root '.rollback'\n\
-         $parentPid = $req.expected_parent_pid\n\
-         $parentTimeout = [int]$req.parent_process_timeout_seconds\n\
-         $healthTimeout = [int]$req.candidate_health_timeout_seconds\n\
-         $healthProofPath = $req.health_proof_path\n\
-         $attemptId = $req.attempt_id\n\
-         $targetVer = $req.expected_target_version\n\
-         $targetCommit = $req.expected_target_commit\n\
-         $replaceFiles = @($req.update_plan_identity.ordered_replace_entries)\n\
-         $createFiles = @($req.update_plan_identity.ordered_create_entries)\n\
-         $resultPath = $req.result_record_path\n\
-         \n\
-         $planDigest = $req.plan_digest\n\
-         $totalOps = $replaceFiles.Count + $createFiles.Count\n\
-         \n\
-         function Write-HelperResult($exitCode, $category, $finalState, $rollbackRes, $healthRes, $completedOps, $err) {{\n\
-             if ($resultPath) {{\n\
-                 $errMsg = if ($err) {{ $err }} else {{ \"\" }}\n\
-                 $resObj = [PSCustomObject]@{{\n\
-                     result_version = 1\n\
-                     attempt_id = $attemptId\n\
-                     plan_digest = $planDigest\n\
-                     final_update_state = $finalState\n\
-                     helper_engine = 'PowerShellFallback'\n\
-                     result_category = $category\n\
-                     status = $category\n\
-                     exit_code = [int]$exitCode\n\
-                     rollback_result = $rollbackRes\n\
-                     health_result = $healthRes\n\
-                     completed_operation_count = [int]$completedOps\n\
-                     total_operation_count = [int]$totalOps\n\
-                     backup_retained = $true\n\
-                     manual_recovery_required = $false\n\
-                     sanitized_diagnostic_summary = $errMsg\n\
-                     completion_time = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')\n\
-                 }}\n\
-                 $resJson = ConvertTo-Json -InputObject $resObj\n\
-                 Set-Content -LiteralPath $resultPath -Value $resJson -Encoding UTF8\n\
-             }}\n\
-         }}\n\
-         \n\
-         $parentDeadline = (Get-Date).AddSeconds($parentTimeout)\n\
-         while (Get-Process -Id $parentPid -ErrorAction SilentlyContinue) {{\n\
-             if ((Get-Date) -gt $parentDeadline) {{\n\
-                 Write-HelperResult 2 'AbortedPreApply' 'FailedPreApply' $null $null 0 'Parent process did not exit within designated timeout'\n\
-                 exit 2\n\
-             }}\n\
-             Start-Sleep -Milliseconds 250\n\
-         }}\n\
-         Start-Sleep -Milliseconds 300\n\
-         \n\
-         if (Test-Path -LiteralPath $rollback) {{ Remove-Item -Recurse -Force -LiteralPath $rollback }}\n\
-         New-Item -ItemType Directory -Force -Path $rollback | Out-Null\n\
-         \n\
-         foreach ($rel in $replaceFiles) {{\n\
-             $orig = Join-Path $root $rel\n\
-             if (Test-Path -LiteralPath $orig) {{\n\
-                 $dest = Join-Path $rollback $rel\n\
-                 $destDir = Split-Path $dest -Parent\n\
-                 if (-not (Test-Path -LiteralPath $destDir)) {{ New-Item -ItemType Directory -Force -Path $destDir | Out-Null }}\n\
-                 Copy-Item -LiteralPath $orig -Destination $dest -Force\n\
-             }}\n\
-         }}\n\
-         \n\
-         foreach ($rel in $replaceFiles) {{\n\
-             $src = Join-Path $staging $rel\n\
-             $dst = Join-Path $root $rel\n\
-             Copy-Item -LiteralPath $src -Destination $dst -Force\n\
-         }}\n\
-         \n\
-         foreach ($rel in $createFiles) {{\n\
-             $src = Join-Path $staging $rel\n\
-             $dst = Join-Path $root $rel\n\
-             $dstDir = Split-Path $dst -Parent\n\
-             if (-not (Test-Path -LiteralPath $dstDir)) {{ New-Item -ItemType Directory -Force -Path $dstDir | Out-Null }}\n\
-             Copy-Item -LiteralPath $src -Destination $dst -Force\n\
-         }}\n\
-         \n\
-         if (Test-Path -LiteralPath $healthProofPath) {{ Remove-Item -Force -LiteralPath $healthProofPath }}\n\
-         \n\
-         $candArgs = @(\n\
-             '--check-health-startup',\n\
-             '--update-attempt-id', \"`\"$attemptId`\"\",\n\
-             '--health-proof-path', \"`\"$healthProofPath`\"\",\n\
-             '--expected-version', \"`\"$targetVer`\"\",\n\
-             '--expected-commit', \"`\"$targetCommit`\"\"\n\
-         )\n\
-         $proc = Start-Process -FilePath $candExe -ArgumentList $candArgs -PassThru\n\
-         \n\
-         $hDeadline = (Get-Date).AddSeconds($healthTimeout)\n\
-         $healthVerified = $false\n\
-         while ((Get-Date) -lt $hDeadline) {{\n\
-             if (Test-Path -LiteralPath $healthProofPath) {{\n\
-                 try {{\n\
-                     $proofContent = Get-Content -LiteralPath $healthProofPath -Raw -Encoding UTF8\n\
-                     $proofJson = ConvertFrom-Json -InputObject $proofContent\n\
-                     if ($proofJson.attempt_id -eq $attemptId -and $proofJson.target_version -eq $targetVer -and $proofJson.target_commit -eq $targetCommit) {{\n\
-                         $healthVerified = $true\n\
-                         break\n\
-                     }}\n\
-                 }} catch {{\n\
-                 }}\n\
-             }}\n\
-             if ($proc.HasExited) {{\n\
-                 if (Test-Path -LiteralPath $healthProofPath) {{\n\
-                     try {{\n\
-                         $proofContent = Get-Content -LiteralPath $healthProofPath -Raw -Encoding UTF8\n\
-                         $proofJson = ConvertFrom-Json -InputObject $proofContent\n\
-                         if ($proofJson.attempt_id -eq $attemptId -and $proofJson.target_version -eq $targetVer -and $proofJson.target_commit -eq $targetCommit) {{\n\
-                             $healthVerified = $true\n\
-                         }}\n\
-                     }} catch {{\n\
-                     }}\n\
-                 }}\n\
-                 break\n\
-             }}\n\
-             Start-Sleep -Milliseconds 250\n\
-         }}\n\
-         \n\
-         if ($healthVerified) {{\n\
-             Remove-Item -Recurse -Force -LiteralPath $staging -ErrorAction SilentlyContinue\n\
-             Remove-Item -Force -LiteralPath $healthProofPath -ErrorAction SilentlyContinue\n\
-             Write-HelperResult 0 'Success' 'Committed' 'None' 'Passed' $totalOps ''\n\
-             exit 0\n\
-         }} else {{\n\
-             Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue\n\
-             foreach ($rel in $createFiles) {{\n\
-                 $t = Join-Path $root $rel\n\
-                 if (Test-Path -LiteralPath $t) {{ Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue }}\n\
-             }}\n\
-             foreach ($rel in $replaceFiles) {{\n\
-                 $bk = Join-Path $rollback $rel\n\
-                 if (Test-Path -LiteralPath $bk) {{\n\
-                     Copy-Item -LiteralPath $bk -Destination (Join-Path $root $rel) -Force\n\
-                 }}\n\
-             }}\n\
-             Write-HelperResult 9 'FailedRollbackSucceeded' 'FailedPostApply' 'Success' 'TimedOut' $totalOps 'Health verification failed - rollback succeeded'\n\
-             # Po rollbacku uruchamiamy przywrocona wersje, nigdy odrzuconego kandydata.\n\
-             Start-Process -FilePath $currentExe -ErrorAction SilentlyContinue\n\
-             exit 9\n\
-         }}\n"
+         {REQUEST_RUNNER_BODY}"
     )
 }
 

@@ -218,7 +218,8 @@ Install **one** of the following:
 - **Portable ZIP:** extract `SPLogbook-Windows-x64.zip` into a folder and run
   `SPLogbook.exe`.
 
-The ZIP bundles Hamlib 4.7.2 (`rigctld`, `rotctld`). Details:
+The ZIP bundles Hamlib 4.7.2 (`rigctld`, `rotctld`) in `hamlib\bin\` and the update helper
+`splogbook-updater.exe`. Details:
 [`installer/windows/inno/README.md`](installer/windows/inno/README.md),
 [`installer/windows/msi/README.md`](installer/windows/msi/README.md).
 
@@ -274,7 +275,10 @@ flatpak --user install --reinstall ./SPLogbook-Linux-x86_64-1.4.0.flatpak
 ```
 
 The application updates itself only in the portable archive and the Windows installs. In
-the other formats the update window explains how to install the new release.
+the other formats the update window explains how to install the new release. A portable
+1.3.0 archive (ZIP or `tar.gz`) is upgraded to 1.4.0 by hand: extract the 1.4.0 archive into
+a new, empty folder (the log and the settings live outside the program folder and are kept).
+Self-update works from 1.4.0 to later 1.4.x releases.
 
 | Format | Script | Notes |
 |---|---|---|

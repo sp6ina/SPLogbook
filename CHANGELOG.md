@@ -19,6 +19,13 @@ Tumbleweed), the Flatpak bundle, the Windows `zip`, the Inno Setup installer and
 together with `SHA256SUMS.txt` and the signed release manifest. Every package is published
 only after all of its CI verification jobs have passed (`ADR-72`).
 
+**Upgrading from 1.3.0:** the portable 1.3.0 archives (Windows ZIP and Linux `tar.gz`)
+cannot update themselves to 1.4.0. Download the 1.4.0 archive and extract it into a new,
+empty folder; the log and the settings are stored outside the program folder
+(`%APPDATA%\SPLogbook` on Windows, the XDG data and configuration directories on Linux)
+and are kept. Self-update of the portable archives works from 1.4.0 to later 1.4.x
+releases.
+
 ### Added
 
 - **Flexible workspace** — six modules (contest, WSJT-X decodes, CW macros, statistics,
@@ -68,6 +75,11 @@ only after all of its CI verification jobs have passed (`ADR-72`).
 - **Updates of package installs** — DEB, RPM, Flatpak and AppImage installations show how
   to update them instead of offering an in-app installation that their read-only program
   directory cannot accept.
+- **Windows portable ZIP layout** — Hamlib is in `hamlib\bin\`; the ZIP also contains the
+  update helper `splogbook-updater.exe` and the portable marker `.splogbook-portable`.
+- **Inno Setup and MSI updates** — the installer runs detached from the closing program:
+  Inno Setup closes it through Restart Manager, MSI shows its progress and asks for
+  elevation. Start SPLogbook again when the installer has finished.
 
 ### Fixed
 
@@ -77,6 +89,10 @@ only after all of its CI verification jobs have passed (`ADR-72`).
 - WSJT-X QSOs without reports were stored with an invented "-10" report.
 - "Open data directory" on Linux opened the configuration folder instead of the database
   folder.
+- Self-update of the Windows portable ZIP and of the Linux portable `tar.gz` failed for the
+  official archives. Both now pass the update plan, roll back a failed file replacement,
+  release the update lock, remove the downloaded archive and start the updated program.
+- "Check for updates" reported an error when the installed version was already the latest.
 
 ### Security
 
@@ -85,6 +101,8 @@ only after all of its CI verification jobs have passed (`ADR-72`).
 - Plugin hooks have a 50 ms time budget, a query limit and a bounded per-plugin memory.
 - Updates of the RPM/DEB/Flatpak/AppImage installs never unpack an archive into their
   read-only program directory.
+- The post-update health check reports only the identity built into the running program; a
+  program that the update did not replace can no longer confirm the update.
 
 ## [1.3.0] - 2026-11-20
 

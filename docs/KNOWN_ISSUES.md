@@ -539,6 +539,10 @@ Remediation (2026-11-19):
   transitioning to `Committed` (or `FailedPostApply` on mismatch), and removing the orphaned
   `.update.lock` belonging to that attempt.
 
+Update 2026-11-28 (`STAGE-V140-S17D`, H-01): the installer is started detached and the program
+closes; the identity and `HealthProof` check runs at the first start of the new version
+(`consume_update_result_on_startup`), which also releases the handed-over lock.
+
 ### F-18 (P2) — redaction can panic on non-ASCII input — F-18 = CLOSED
 
 Original defect: `redact_sensitive_info` in `src/cat/tx_arbiter.rs` searched a lowercased copy
@@ -907,3 +911,36 @@ the migration with the cause and leaves the file untouched (`docs/DATABASE_BACKU
 * Band matching of confirmations compares the reported band in lower and upper case; a stored
   band with mixed case (e.g. `70Cm`) is not matched.
 * Budgets are measured on the reference host only; other hardware may differ.
+
+## 10. STAGE-V140-S17D — self-update of the portable archives and Windows installers (2026-11-28)
+
+Fixed (software verified, archive layouts of the release jobs):
+
+* **B-01** — the Linux portable `tar.gz` update walks the full state machine
+  (`InspectingPackage → Staging → BuildingUpdatePlan → AwaitingApply → Applying`), knows the
+  official files (`lib/*.so.*`, `rigctld`, `rotctld`, `README.txt`, `THIRD_PARTY_LICENSES/*`),
+  flattens the `SPLogbook/` root that contains the `SPLogbook` binary, rolls back a failed
+  replacement, releases the update lock, removes the archive and starts the new version, which
+  waits (`--wait-for-pid`) until the old one has closed normally.
+* **B-02** — the Windows portable ZIP carries `.splogbook-portable`, `splogbook-updater.exe`
+  and Hamlib in `hamlib/bin/` (decision D3); the helper request is written outside `.staging`,
+  the lock passes to the helper, the helper runs from a copy in `.update_helper/`, reads the
+  parent process through Win32 (`OpenProcess`, `GetExitCodeProcess`,
+  `QueryFullProcessImageNameW`) instead of `tasklist.exe` text, and starts the program again
+  after a verified update or rollback. The PowerShell fallback checks `<root>\SPLogbook.exe`.
+* **B-03** — `--check-health-startup` builds the health proof only from the identity of the
+  running binary and exits with code 3 when `--expected-version`/`--expected-commit` differ.
+* **H-01** — Inno Setup (`/CLOSEAPPLICATIONS /SUPPRESSMSGBOXES`) and MSI (`/qb`) run detached
+  from the closing program (decision D2); the first start of the new version closes the
+  transaction. An equal version is reported as "up to date", not as an error.
+
+Limitations:
+
+* **V140-S17D-L1 (P2)** — a portable 1.3.0 archive cannot update itself to 1.4.0, because the
+  1.3.0 updater contains B-01/B-02. Workaround (decision D5): extract the 1.4.0 archive into a
+  new, empty folder; the log and settings live outside the program folder. Self-update works
+  from 1.4.0 to later 1.4.x.
+* **V140-S17D-L2 (P3)** — after an Inno Setup or MSI update SPLogbook is not started
+  automatically; the operator starts it when the installer has finished.
+* **V140-S17D-L3 (P3)** — Inno Setup and MSI installs of 1.3.0 still use their own blocking
+  delegation; when SPLogbook is running the installer may ask to close it.

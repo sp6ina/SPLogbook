@@ -170,13 +170,13 @@ impl SpLogApp {
         }
 
         if let Some(rx) = &self.updates.update_install_rx
-            && let Ok(msg) = rx.try_recv()
+            && let Ok(outcome) = rx.try_recv()
         {
-            let installed_ok = msg.starts_with("✅");
-            self.updates.update_install_status = Some(msg);
+            // M-08: o zamknięciu decyduje jawne pole wyniku, nie treść komunikatu.
+            self.updates.update_install_status = Some(outcome.message);
             self.updates.update_install_rx = None;
-            if installed_ok {
-                // Skrypt podmiany czeka na zakończenie tego procesu — zamknij aplikację.
+            if outcome.close_application {
+                // Pomocnik lub instalator czeka na zakończenie tego procesu — zamknij aplikację.
                 self.updates.pending_restart = true;
             }
         }

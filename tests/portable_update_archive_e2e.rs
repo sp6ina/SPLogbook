@@ -1,0 +1,908 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Mariusz Woźniak (SP6INA)
+//! Pełny przebieg samoaktualizacji instalacji przenośnych na archiwach o układzie z CI
+//! (STAGE-V140-S17D: B-01, B-02).
+//!
+//! * Linux Portable tar.gz — układ `scripts/build_linux_portable_tar_gz.sh`
+//!   (`lib/libhamlib.so.4`, `rigctld`, `rotctld`, `README.txt`, `THIRD_PARTY_LICENSES/`).
+//! * Windows Portable ZIP — układ joba `build-windows` (`.splogbook-portable`,
+//!   `splogbook-updater.exe`, `icon.ico`, Hamlib w `hamlib/bin/`).
+//!
+//! Testy przechodzą przez produkcyjny kod: inspekcję archiwum, ekstrakcję, `UpdatePlan`,
+//! przejścia automatu stanów, podmianę z rollbackiem oraz `WindowsHelperEngine`.
+//! Kandydat i ponowne uruchomienie są atrapami, więc żaden test nie uruchamia GUI.
+
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use splogbook::cloud::updater::helper_protocol::WindowsHelperExitCode;
+use splogbook::cloud::updater::windows_helper::{
+    CandidateLauncher, HelperCandidateChild, HelperFileOperations, ProcessMonitor,
+    WindowsHelperEngine,
+};
+use splogbook::cloud::updater::{
+    ArchiveLimits, HealthProof, HelperResultCategory, InstallationType, LinuxPortableUpdate,
+    TRANSACTION_FILE_NAME, UPDATE_LOCK_FILENAME, UpdateAttemptId, UpdateFileClass, UpdateHandoff,
+    UpdateLockGuard, UpdatePlan, UpdateStateId, UpdateTransaction, UpdaterError,
+    WINDOWS_HELPER_REQUEST_FILENAME, WindowsHelperRequest, WindowsPortableUpdate,
+    apply_linux_portable_update, classify_update_path, consume_update_result_on_startup,
+    prepare_windows_portable_update,
+};
+
+const VERSION: &str = "1.4.1";
+const COMMIT: &str = "1111111111111111111111111111111111111111";
+const SHA: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+
+// ---------------------------------------------------------------------------
+// Atrapy kandydata, ponownego uruchomienia i operacji plikowych
+// ---------------------------------------------------------------------------
+
+struct ExitedChild;
+
+impl HelperCandidateChild for ExitedChild {
+    fn is_alive(&mut self) -> Result<bool, WindowsHelperExitCode> {
+        Ok(false)
+    }
+    fn terminate(&mut self) -> Result<(), WindowsHelperExitCode> {
+        Ok(())
+    }
+}
+
+/// Kandydat zapisuje dowód zdrowia z podanym commitem; ponowne uruchomienia są zapisywane.
+struct FakeLauncher {
+    proof_commit: Option<&'static str>,
+    relaunches: Mutex<Vec<(PathBuf, Option<u32>)>>,
+}
+
+impl FakeLauncher {
+    fn healthy() -> Self {
+        Self {
+            proof_commit: Some(COMMIT),
+            relaunches: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn reporting_commit(commit: &'static str) -> Self {
+        Self {
+            proof_commit: Some(commit),
+            relaunches: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn relaunches(&self) -> Vec<(PathBuf, Option<u32>)> {
+        self.relaunches.lock().unwrap().clone()
+    }
+}
+
+impl CandidateLauncher for FakeLauncher {
+    fn launch_candidate(
+        &self,
+        candidate_exe: &Path,
+        attempt_id: &UpdateAttemptId,
+        health_proof_path: &Path,
+        expected_version: &str,
+        _expected_commit: &str,
+    ) -> Result<Box<dyn HelperCandidateChild>, WindowsHelperExitCode> {
+        assert!(
+            candidate_exe.is_file(),
+            "candidate {} must be the updated program in the installation root",
+            candidate_exe.display()
+        );
+        assert!(
+            !candidate_exe.to_string_lossy().contains(".staging"),
+            "the health check must run the installed binary, not the staging copy"
+        );
+        if let Some(commit) = self.proof_commit {
+            let proof = HealthProof::new(
+                *attempt_id,
+                expected_version,
+                commit,
+                "test-x86_64",
+                InstallationType::LinuxPortableTarGz,
+            );
+            fs::write(health_proof_path, serde_json::to_vec(&proof).unwrap()).unwrap();
+        }
+        Ok(Box::new(ExitedChild))
+    }
+
+    fn relaunch_application(
+        &self,
+        executable: &Path,
+        wait_for_pid: Option<u32>,
+    ) -> Result<(), WindowsHelperExitCode> {
+        self.relaunches
+            .lock()
+            .unwrap()
+            .push((executable.to_path_buf(), wait_for_pid));
+        Ok(())
+    }
+}
+
+/// Operacje plikowe z błędem kopiowania ze stagingu do pliku o nazwie zawierającej `needle`.
+struct FailingCopy {
+    needle: &'static str,
+}
+
+impl HelperFileOperations for FailingCopy {
+    fn copy(&self, from: &Path, to: &Path) -> std::io::Result<u64> {
+        let to_name = to.file_name().unwrap().to_string_lossy().into_owned();
+        if from.to_string_lossy().contains(".staging") && to_name.contains(self.needle) {
+            return Err(std::io::Error::other("injected failure while replacing"));
+        }
+        fs::copy(from, to)
+    }
+    fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+        fs::remove_file(path)
+    }
+}
+
+struct NoParent;
+
+impl ProcessMonitor for NoParent {
+    fn is_process_running(
+        &self,
+        _pid: u32,
+        _expected_image: &str,
+    ) -> Result<bool, WindowsHelperExitCode> {
+        Ok(false)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wspólne pomocniki
+// ---------------------------------------------------------------------------
+
+fn write_tree(root: &Path, files: &[(&str, &[u8])]) {
+    for (rel, data) in files {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, data).unwrap();
+    }
+}
+
+fn transaction_in_verifying_download(
+    root: &Path,
+    attempt: UpdateAttemptId,
+    installation_type: InstallationType,
+    package_type: &str,
+    asset: &str,
+) -> UpdateTransaction {
+    let mut tx = UpdateTransaction::new(
+        attempt,
+        VERSION.into(),
+        format!("v{VERSION}"),
+        "test".into(),
+        "x86_64".into(),
+        package_type.into(),
+        installation_type,
+        COMMIT.into(),
+        asset.into(),
+        1,
+        SHA.into(),
+        root.join(".staging"),
+        root,
+    )
+    .unwrap();
+    tx.commit_identity = Some(COMMIT.into());
+    for state in [
+        UpdateStateId::CheckingRelease,
+        UpdateStateId::FetchingManifest,
+        UpdateStateId::VerifyingManifest,
+        UpdateStateId::SelectingAsset,
+        UpdateStateId::Downloading,
+        UpdateStateId::VerifyingDownload,
+    ] {
+        tx.transition_to(state).unwrap();
+    }
+    tx.save_to_dir(root).unwrap();
+    tx
+}
+
+fn saved_transaction(root: &Path) -> UpdateTransaction {
+    serde_json::from_slice(&fs::read(root.join(TRANSACTION_FILE_NAME)).unwrap()).unwrap()
+}
+
+/// Każdy plik paczki ma znaną klasę (fail-closed: `Unknown` blokuje aktualizację).
+fn assert_no_unknown_files(staging_like: &Path) {
+    for entry in walkdir::WalkDir::new(staging_like).min_depth(1) {
+        let entry = entry.unwrap();
+        if entry.file_type().is_file() {
+            let rel = entry.path().strip_prefix(staging_like).unwrap();
+            assert_ne!(
+                classify_update_path(rel),
+                UpdateFileClass::Unknown,
+                "{} has no update class",
+                rel.display()
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Linux Portable tar.gz
+// ---------------------------------------------------------------------------
+
+fn linux_marker(version: &str) -> Vec<u8> {
+    format!(
+        r#"{{
+  "marker_version": "1.0",
+  "installation_type": "LinuxPortableTarGz",
+  "management_mode": "SelfManaged",
+  "package_version": "{version}",
+  "installation_root": ".",
+  "build_commit": "{COMMIT}",
+  "target_os": "linux",
+  "target_arch": "x86_64",
+  "libc_family": "glibc",
+  "archive_format": "tar.gz",
+  "resolved_minimum_kernel": "7.0",
+  "build_rust_version": "rustc 1.99.0",
+  "created_by": "scripts/build_linux_portable_tar_gz.sh"
+}}
+"#
+    )
+    .into_bytes()
+}
+
+/// Pliki pakietu Linux Portable w układzie `scripts/build_linux_portable_tar_gz.sh`.
+fn linux_payload(tag: &str) -> Vec<(String, Vec<u8>)> {
+    vec![
+        (
+            "SPLogbook".into(),
+            format!("ELF SPLogbook {tag}").into_bytes(),
+        ),
+        (
+            "splogbook-updater".into(),
+            format!("ELF updater {tag}").into_bytes(),
+        ),
+        (
+            "lib/libhamlib.so.4".into(),
+            format!("ELF libhamlib {tag}").into_bytes(),
+        ),
+        ("rigctld".into(), format!("ELF rigctld {tag}").into_bytes()),
+        ("rotctld".into(), format!("ELF rotctld {tag}").into_bytes()),
+        ("README.txt".into(), format!("README {tag}").into_bytes()),
+        ("LICENSE".into(), b"GPL-3.0-or-later".to_vec()),
+        (
+            "THIRD_PARTY_LICENSES/HAMLIB_LICENSE.txt".into(),
+            format!("LGPL {tag}").into_bytes(),
+        ),
+        (
+            "assets/splogbook.desktop".into(),
+            format!("[Desktop Entry] {tag}").into_bytes(),
+        ),
+        ("assets/icon.png".into(), format!("PNG {tag}").into_bytes()),
+        (".splogbook-linux-portable-marker".into(), linux_marker(tag)),
+    ]
+}
+
+/// Buduje archiwum z jednym korzeniem `SPLogbook/`, jak skrypt wydania (z pustym `locales/`).
+fn build_linux_tar_gz(path: &Path, payload: &[(String, Vec<u8>)]) {
+    let file = fs::File::create(path).unwrap();
+    let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+    let mut builder = tar::Builder::new(encoder);
+    for dir in [
+        "SPLogbook/",
+        "SPLogbook/lib/",
+        "SPLogbook/assets/",
+        "SPLogbook/locales/",
+        "SPLogbook/THIRD_PARTY_LICENSES/",
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_mode(0o755);
+        header.set_size(0);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, dir, std::io::empty())
+            .unwrap();
+    }
+    for (rel, data) in payload {
+        let executable = matches!(
+            rel.as_str(),
+            "SPLogbook" | "splogbook-updater" | "rigctld" | "rotctld" | "lib/libhamlib.so.4"
+        );
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(if executable { 0o755 } else { 0o644 });
+        header.set_size(data.len() as u64);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, format!("SPLogbook/{rel}"), data.as_slice())
+            .unwrap();
+    }
+    builder
+        .into_inner()
+        .unwrap()
+        .finish()
+        .unwrap()
+        .flush()
+        .unwrap();
+}
+
+struct LinuxFixture {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    archive: PathBuf,
+    attempt: UpdateAttemptId,
+    old: Vec<(String, Vec<u8>)>,
+    new: Vec<(String, Vec<u8>)>,
+}
+
+fn linux_fixture() -> LinuxFixture {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("SPLogbook");
+    let old = linux_payload("1.4.0");
+    let new = linux_payload("1.4.1");
+    let files: Vec<(&str, &[u8])> = old
+        .iter()
+        .map(|(p, d)| (p.as_str(), d.as_slice()))
+        .collect();
+    write_tree(&root, &files);
+    fs::create_dir_all(root.join("locales")).unwrap();
+    let attempt = UpdateAttemptId::generate();
+    let archive = root.join(format!(".SPLogbook_update_{attempt}.tar.gz"));
+    build_linux_tar_gz(&archive, &new);
+    LinuxFixture {
+        _dir: dir,
+        root,
+        archive,
+        attempt,
+        old,
+        new,
+    }
+}
+
+fn run_linux(
+    fx: &LinuxFixture,
+    launcher: &FakeLauncher,
+    file_ops: &dyn HelperFileOperations,
+) -> Result<UpdateHandoff, UpdaterError> {
+    let mut tx = transaction_in_verifying_download(
+        &fx.root,
+        fx.attempt,
+        InstallationType::LinuxPortableTarGz,
+        "linux-portable-tar-gz",
+        "SPLogbook-Linux-x86_64.tar.gz",
+    );
+    let lock = UpdateLockGuard::acquire(&fx.root, fx.attempt).unwrap();
+    let current_exe = fx.root.join("SPLogbook");
+    let update = LinuxPortableUpdate {
+        base_dir: &fx.root,
+        current_exe: &current_exe,
+        archive: &fx.archive,
+        attempt_id: fx.attempt,
+        health_timeout: std::time::Duration::from_secs(5),
+        relaunch_after_update: true,
+    };
+    apply_linux_portable_update(&update, &mut tx, lock, launcher, file_ops)
+}
+
+fn assert_linux_files(
+    root: &Path,
+    expected: &[(String, Vec<u8>)],
+    preserved: &[(String, Vec<u8>)],
+) {
+    for (rel, data) in expected {
+        let preserved_data = preserved.iter().find(|(p, _)| p == rel).map(|(_, d)| d);
+        let want = preserved_data.unwrap_or(data);
+        assert_eq!(&fs::read(root.join(rel)).unwrap(), want, "{rel}");
+    }
+}
+
+/// Metadane wydania istniejące w instalacji są zachowywane (zasada fail-closed planu).
+fn linux_preserved(old: &[(String, Vec<u8>)]) -> Vec<(String, Vec<u8>)> {
+    old.iter()
+        .filter(|(p, _)| classify_update_path(Path::new(p)) == UpdateFileClass::ReleaseMetadata)
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn linux_tar_gz_with_release_layout_updates_and_cleans_up() {
+    let fx = linux_fixture();
+    let launcher = FakeLauncher::healthy();
+    let handoff = run_linux(
+        &fx,
+        &launcher,
+        &splogbook::cloud::updater::SystemFileOperations,
+    )
+    .expect("the official tar.gz layout must update");
+    assert_eq!(handoff, UpdateHandoff::RestartAfterExit);
+
+    assert_linux_files(&fx.root, &fx.new, &linux_preserved(&fx.old));
+    let tx = saved_transaction(&fx.root);
+    assert_eq!(tx.current_state, UpdateStateId::Cleanup);
+    assert!(
+        !fx.root.join(UPDATE_LOCK_FILENAME).exists(),
+        "lock released"
+    );
+    assert!(!fx.archive.exists(), "downloaded tar.gz removed");
+    assert!(!fx.root.join(".staging").exists());
+    assert!(!fx.root.join(".rollback").exists());
+    assert!(!fx.root.join(".health_ok").exists());
+    assert_eq!(
+        launcher.relaunches(),
+        vec![(fx.root.join("SPLogbook"), Some(std::process::id()))],
+        "the new version is started once and waits for this process"
+    );
+    // Kolejna aktualizacja nie wpada w LockContended.
+    UpdateLockGuard::acquire(&fx.root, UpdateAttemptId::generate()).expect("lock free");
+}
+
+#[test]
+fn linux_tar_gz_failure_in_the_middle_of_replacing_rolls_back() {
+    let fx = linux_fixture();
+    let launcher = FakeLauncher::healthy();
+    let err = run_linux(
+        &fx,
+        &launcher,
+        &FailingCopy {
+            needle: "libhamlib",
+        },
+    )
+    .expect_err("injected failure");
+    assert!(matches!(err, UpdaterError::Io(_)), "{err:?}");
+
+    // `SPLogbook` i znacznik zostały podmienione przed `lib/`, więc rollback musiał je cofnąć.
+    assert_linux_files(&fx.root, &fx.old, &[]);
+    let tx = saved_transaction(&fx.root);
+    assert_eq!(tx.current_state, UpdateStateId::Cleanup);
+    assert_eq!(tx.failure_stage, Some(UpdateStateId::Applying));
+    assert!(
+        !fx.root.join(UPDATE_LOCK_FILENAME).exists(),
+        "lock released"
+    );
+    assert!(!fx.archive.exists());
+    assert!(
+        launcher.relaunches().is_empty(),
+        "no restart after a rollback"
+    );
+}
+
+#[test]
+fn linux_tar_gz_rejected_health_proof_rolls_back() {
+    let fx = linux_fixture();
+    let launcher = FakeLauncher::reporting_commit("0000000");
+    let err = run_linux(
+        &fx,
+        &launcher,
+        &splogbook::cloud::updater::SystemFileOperations,
+    )
+    .expect_err("health proof of another commit");
+    assert!(matches!(err, UpdaterError::HealthCheckFailed), "{err:?}");
+    assert_linux_files(&fx.root, &fx.old, &[]);
+    let tx = saved_transaction(&fx.root);
+    assert_eq!(tx.current_state, UpdateStateId::Cleanup);
+    assert_eq!(tx.failure_stage, Some(UpdateStateId::AwaitingHealth));
+    assert!(!fx.root.join(UPDATE_LOCK_FILENAME).exists());
+    assert!(launcher.relaunches().is_empty());
+}
+
+#[test]
+fn linux_tar_gz_release_layout_has_no_unknown_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = linux_payload("1.4.1");
+    let files: Vec<(&str, &[u8])> = payload
+        .iter()
+        .map(|(p, d)| (p.as_str(), d.as_slice()))
+        .collect();
+    write_tree(dir.path(), &files);
+    assert_no_unknown_files(dir.path());
+    let plan = UpdatePlan::generate(dir.path(), &dir.path().join("empty-install")).unwrap();
+    assert!(plan.rejected_files.is_empty(), "{:?}", plan.rejected_files);
+    plan.validate_safety("SPLogbook").unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Windows Portable ZIP
+// ---------------------------------------------------------------------------
+
+/// Pliki ZIP w układzie joba `build-windows` (decyzja D3).
+fn windows_payload(tag: &str) -> Vec<(String, Vec<u8>)> {
+    vec![
+        (
+            "SPLogbook.exe".into(),
+            format!("MZ SPLogbook {tag}").into_bytes(),
+        ),
+        (
+            "splogbook-updater.exe".into(),
+            format!("MZ updater {tag}").into_bytes(),
+        ),
+        ("icon.ico".into(), format!("ICO {tag}").into_bytes()),
+        (
+            "README.md".into(),
+            format!("# SPLogbook {tag}").into_bytes(),
+        ),
+        ("LICENSE".into(), b"GPL-3.0-or-later".to_vec()),
+        (
+            ".splogbook-portable".into(),
+            b"SPLogbook Windows Portable ZIP".to_vec(),
+        ),
+        (
+            "hamlib/bin/rigctld.exe".into(),
+            format!("MZ rigctld {tag}").into_bytes(),
+        ),
+        (
+            "hamlib/bin/rotctld.exe".into(),
+            format!("MZ rotctld {tag}").into_bytes(),
+        ),
+        (
+            "hamlib/bin/libhamlib-4.dll".into(),
+            format!("MZ libhamlib {tag}").into_bytes(),
+        ),
+        (
+            "hamlib/README.w64-bin.txt".into(),
+            format!("Hamlib {tag}").into_bytes(),
+        ),
+        (
+            "hamlib/COPYING.LIB".into(),
+            format!("LGPL {tag}").into_bytes(),
+        ),
+    ]
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = flate2::Crc::new();
+    crc.update(data);
+    crc.sum()
+}
+
+/// Data DOS 2026-11-28 (poprawna data ułatwia `Expand-Archive`).
+const DOS_DATE: u16 = (46 << 9) | (11 << 5) | 28;
+
+/// ZIP bez kompresji (stored), płaski jak `Compress-Archive -Path "$pkgDir\*"`.
+fn build_zip(path: &Path, payload: &[(String, Vec<u8>)]) {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in payload {
+        let offset = out.len() as u32;
+        let crc = crc32(data);
+        let n = name.as_bytes();
+        out.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&DOS_DATE.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(n.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(n);
+        out.extend_from_slice(data);
+
+        central.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&DOS_DATE.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(n.len() as u16).to_le_bytes());
+        central.extend_from_slice(&[0; 8]);
+        central.extend_from_slice(&0x20u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(n);
+    }
+    let cd_offset = out.len() as u32;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0]);
+    out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    fs::write(path, out).unwrap();
+}
+
+/// Ekstrakcja ZIP z `build_zip` (wpisy stored, bez deskryptorów) dla platform bez
+/// produkcyjnego `Expand-Archive`.
+fn extract_stored_zip(
+    zip: &Path,
+    staging: &Path,
+    _limits: &ArchiveLimits,
+) -> Result<usize, UpdaterError> {
+    let bytes = fs::read(zip).map_err(|e| UpdaterError::Io(e.to_string()))?;
+    let mut pos = 0;
+    let mut count = 0;
+    fs::create_dir_all(staging).unwrap();
+    while bytes[pos..pos + 4] == [0x50, 0x4b, 0x03, 0x04] {
+        let size = u32::from_le_bytes(bytes[pos + 18..pos + 22].try_into().unwrap()) as usize;
+        let name_len = u16::from_le_bytes(bytes[pos + 26..pos + 28].try_into().unwrap()) as usize;
+        let extra_len = u16::from_le_bytes(bytes[pos + 28..pos + 30].try_into().unwrap()) as usize;
+        let name = std::str::from_utf8(&bytes[pos + 30..pos + 30 + name_len]).unwrap();
+        let data_start = pos + 30 + name_len + extra_len;
+        let target = staging.join(name);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, &bytes[data_start..data_start + size]).unwrap();
+        pos = data_start + size;
+        count += 1;
+    }
+    Ok(count)
+}
+
+#[cfg(windows)]
+fn extract_zip(zip: &Path, staging: &Path, limits: &ArchiveLimits) -> Result<usize, UpdaterError> {
+    splogbook::cloud::updater::extract_zip_safe_windows(zip, staging, limits)
+}
+
+#[cfg(not(windows))]
+fn extract_zip(zip: &Path, staging: &Path, limits: &ArchiveLimits) -> Result<usize, UpdaterError> {
+    extract_stored_zip(zip, staging, limits)
+}
+
+struct WindowsFixture {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    archive: PathBuf,
+    attempt: UpdateAttemptId,
+    old: Vec<(String, Vec<u8>)>,
+    new: Vec<(String, Vec<u8>)>,
+}
+
+fn windows_fixture() -> WindowsFixture {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("SPLogbook Portable");
+    let old = windows_payload("1.4.0");
+    let mut new = windows_payload("1.4.1");
+    // Nowa biblioteka w nowej wersji: ścieżka create.
+    new.push((
+        "hamlib/bin/libusb-1.0.dll".into(),
+        b"MZ libusb 1.4.1".to_vec(),
+    ));
+    let files: Vec<(&str, &[u8])> = old
+        .iter()
+        .map(|(p, d)| (p.as_str(), d.as_slice()))
+        .collect();
+    write_tree(&root, &files);
+    let attempt = UpdateAttemptId::generate();
+    let archive = root.join(format!(".SPLogbook_update_{attempt}.zip"));
+    build_zip(&archive, &new);
+    WindowsFixture {
+        _dir: dir,
+        root,
+        archive,
+        attempt,
+        old,
+        new,
+    }
+}
+
+fn prepare_windows(fx: &WindowsFixture, relaunch: bool) -> (WindowsHelperRequest, UpdateLockGuard) {
+    let mut tx = transaction_in_verifying_download(
+        &fx.root,
+        fx.attempt,
+        InstallationType::WindowsPortableZip,
+        "windows-portable-zip",
+        "SPLogbook-Windows-x64.zip",
+    );
+    let lock = UpdateLockGuard::acquire(&fx.root, fx.attempt).unwrap();
+    let current_exe = fx.root.join("SPLogbook.exe");
+    let update = WindowsPortableUpdate {
+        base_dir: &fx.root,
+        current_exe: &current_exe,
+        archive: &fx.archive,
+        attempt_id: fx.attempt,
+        target_version: VERSION,
+        target_commit: COMMIT,
+        asset_sha256: SHA,
+        declared_size: 1,
+        parent_pid: 4242,
+        relaunch_after_update: relaunch,
+    };
+    let prepared = prepare_windows_portable_update(&update, &mut tx, extract_zip)
+        .expect("the official ZIP layout must pass the plan");
+    assert!(prepared.plan.rejected_files.is_empty());
+    assert_eq!(tx.current_state, UpdateStateId::Applying);
+    assert_eq!(
+        prepared.request_path,
+        fx.root.join(WINDOWS_HELPER_REQUEST_FILENAME),
+        "the helper request lives outside .staging"
+    );
+    assert!(!fx.archive.exists(), "the ZIP is removed after extraction");
+    // Helper czyta żądanie z dysku, tak jak w produkcji.
+    let request = WindowsHelperRequest::load_from_path(&prepared.request_path).unwrap();
+    assert!(request.enforce_strict_staging_entries);
+    (request, lock)
+}
+
+#[test]
+fn windows_zip_with_release_layout_updates_through_the_helper() {
+    let fx = windows_fixture();
+    let (request, lock) = prepare_windows(&fx, true);
+    let _ = lock.hand_over();
+
+    let launcher = FakeLauncher::healthy();
+    let mut engine = WindowsHelperEngine::new(&request, &NoParent, &launcher);
+    let (code, result) = engine.execute();
+    assert_eq!(code, WindowsHelperExitCode::Success, "{result:?}");
+    assert_eq!(result.result_category, HelperResultCategory::Success);
+
+    for (rel, data) in &fx.new {
+        let class = classify_update_path(Path::new(rel));
+        let old = fx.old.iter().find(|(p, _)| p == rel).map(|(_, d)| d);
+        let want = match (class, old) {
+            // README.md i LICENSE istniały: plan je zachowuje.
+            (UpdateFileClass::ReleaseMetadata, Some(old)) => old,
+            _ => data,
+        };
+        assert_eq!(&fs::read(fx.root.join(rel)).unwrap(), want, "{rel}");
+    }
+    assert!(
+        !fx.root.join(UPDATE_LOCK_FILENAME).exists(),
+        "the helper releases the handed-over lock"
+    );
+    assert_eq!(
+        launcher.relaunches(),
+        vec![(fx.root.join("SPLogbook.exe"), None)],
+        "the helper starts the updated program once, after the parent exited"
+    );
+
+    let outcome = consume_update_result_on_startup(&fx.root)
+        .unwrap()
+        .expect("startup sees the helper result");
+    assert!(outcome.was_success);
+    assert!(!fx.root.join(WINDOWS_HELPER_REQUEST_FILENAME).exists());
+    assert!(!fx.root.join(".staging").exists());
+}
+
+#[test]
+fn windows_zip_helper_without_relaunch_request_never_starts_the_program() {
+    let fx = windows_fixture();
+    let (request, lock) = prepare_windows(&fx, false);
+    let _ = lock.hand_over();
+    let launcher = FakeLauncher::healthy();
+    let (code, _) = WindowsHelperEngine::new(&request, &NoParent, &launcher).execute();
+    assert_eq!(code, WindowsHelperExitCode::Success);
+    assert!(launcher.relaunches().is_empty());
+}
+
+#[test]
+fn windows_zip_unplanned_file_deep_in_staging_is_refused() {
+    let fx = windows_fixture();
+    let (request, lock) = prepare_windows(&fx, true);
+    let _ = lock.hand_over();
+    fs::write(fx.root.join(".staging/hamlib/bin/payload.dll"), b"MZ extra").unwrap();
+
+    let launcher = FakeLauncher::healthy();
+    let (code, result) = WindowsHelperEngine::new(&request, &NoParent, &launcher).execute();
+    assert_eq!(code, WindowsHelperExitCode::UnsafePath);
+    assert_eq!(
+        result.result_category,
+        HelperResultCategory::AbortedPreApply
+    );
+    assert_eq!(
+        fs::read(fx.root.join("SPLogbook.exe")).unwrap(),
+        b"MZ SPLogbook 1.4.0",
+        "nothing was replaced"
+    );
+    assert!(
+        !fx.root.join(UPDATE_LOCK_FILENAME).exists(),
+        "the lock is released on every helper outcome"
+    );
+    assert!(
+        launcher.relaunches().is_empty(),
+        "the parent never exited, so the helper must not start a second instance"
+    );
+}
+
+#[test]
+fn windows_zip_release_layout_has_no_unknown_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = windows_payload("1.4.1");
+    let files: Vec<(&str, &[u8])> = payload
+        .iter()
+        .map(|(p, d)| (p.as_str(), d.as_slice()))
+        .collect();
+    write_tree(dir.path(), &files);
+    assert_no_unknown_files(dir.path());
+}
+
+#[test]
+fn stored_zip_extractor_matches_the_built_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = windows_payload("x");
+    let zip = dir.path().join("a.zip");
+    build_zip(&zip, &payload);
+    let staging = dir.path().join("s");
+    let n = extract_stored_zip(&zip, &staging, &ArchiveLimits::default()).unwrap();
+    assert_eq!(n, payload.len());
+    for (rel, data) in &payload {
+        assert_eq!(&fs::read(staging.join(rel)).unwrap(), data);
+    }
+}
+
+#[test]
+fn windows_zip_rejected_health_proof_rolls_back_and_restarts_the_old_program() {
+    let fx = windows_fixture();
+    let (request, lock) = prepare_windows(&fx, true);
+    let _ = lock.hand_over();
+    let launcher = FakeLauncher::reporting_commit("0000000");
+    let (code, result) = WindowsHelperEngine::new(&request, &NoParent, &launcher).execute();
+    assert_eq!(code, WindowsHelperExitCode::HealthRejectedRollbackSucceeded);
+    assert!(!result.manual_recovery_required);
+    for (rel, data) in &fx.old {
+        assert_eq!(&fs::read(fx.root.join(rel)).unwrap(), data, "{rel}");
+    }
+    assert!(!fx.root.join("hamlib/bin/libusb-1.0.dll").exists());
+    assert!(!fx.root.join(UPDATE_LOCK_FILENAME).exists());
+    assert_eq!(
+        launcher.relaunches(),
+        vec![(fx.root.join("SPLogbook.exe"), None)],
+        "after a verified rollback the restored program starts again"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// B-03: --check-health-startup w prawdziwej binarce
+// ---------------------------------------------------------------------------
+
+fn run_health_check(dir: &Path, extra: &[&str]) -> (std::process::ExitStatus, PathBuf) {
+    let proof = dir.join("proof.json");
+    let attempt = UpdateAttemptId::generate();
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_SPLogbook"))
+        .args(["--check-health-startup", "--update-attempt-id"])
+        .arg(attempt.to_string())
+        .arg("--health-proof-path")
+        .arg(&proof)
+        .args(extra)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("run SPLogbook --check-health-startup");
+    (status, proof)
+}
+
+#[test]
+fn check_health_startup_refuses_spoofed_expected_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let (status, proof) = run_health_check(
+        dir.path(),
+        &[
+            "--expected-version",
+            "9.9.9",
+            "--expected-commit",
+            "0000000",
+        ],
+    );
+    assert_eq!(
+        status.code(),
+        Some(3),
+        "mismatch must end with a non-zero code"
+    );
+    assert!(
+        !proof.exists(),
+        "no proof for an identity the binary does not have"
+    );
+}
+
+#[test]
+fn check_health_startup_proof_carries_only_the_binary_identity() {
+    let identity = splogbook::core::build_info::BuildIdentity::current();
+    let dir = tempfile::tempdir().unwrap();
+    let (status, proof_path) = run_health_check(
+        dir.path(),
+        &[
+            "--expected-version",
+            identity.package_version,
+            "--expected-commit",
+            identity.git_commit_hash,
+        ],
+    );
+    assert!(status.success());
+    let proof: HealthProof = serde_json::from_slice(&fs::read(&proof_path).unwrap()).unwrap();
+    assert_eq!(proof.target_version, identity.package_version);
+    assert_eq!(proof.target_commit, identity.git_commit_hash);
+    assert!(
+        proof
+            .validate(&proof.attempt_id, "9.9.9", identity.git_commit_hash, 15)
+            .is_err()
+    );
+}

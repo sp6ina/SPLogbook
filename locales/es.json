@@ -1684,6 +1684,7 @@
   "db_reopen.memory_only_hint": "Modo solo memoria: los QSO no se guardan en el disco y se perderán al cerrar el programa.",
   "db_reopen.retry": "Reintentar",
   "updater.downloaded_restart": "✅ Actualización descargada y verificada. La aplicación se reiniciará…",
+  "updater.installer_started": "✅ Se ha iniciado el instalador de la actualización. La aplicación se cerrará; vuelva a iniciar SPLogbook cuando termine la instalación.",
   "updater.install_failed": "❌ La instalación falló: {err}",
   "profile.switched_station": "Perfil de estación activo cambiado a: {name}",
   "profile.switched_journal": "Perfil de libro activo cambiado a: {name}",

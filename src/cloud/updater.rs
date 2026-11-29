@@ -95,6 +95,7 @@ pub mod lock;
 pub mod platform;
 pub mod powershell_fallback;
 pub mod preflight;
+pub mod process;
 pub mod recovery;
 pub mod state;
 pub mod transaction;
@@ -126,7 +127,7 @@ pub use installation::{
 };
 pub use lock::{
     UPDATE_LOCK_FILENAME, UPDATE_LOCK_RECORD_VERSION, UpdateLockGuard, UpdateLockRecord,
-    evaluate_lock_status,
+    evaluate_lock_status, release_lock_for_attempt,
 };
 pub use platform::{
     CandidateProcessHandle, DelegationResult, FakePlatformAdapter, PackageInspectionReport,
@@ -147,9 +148,10 @@ pub use transaction::{
     UpdateTransaction,
 };
 pub use windows_helper::{
-    CandidateLauncher, HelperCandidateChild, HelperOperationJournal, OPERATION_JOURNAL_FILENAME,
-    OperationJournalEntry, OperationType, ProcessMonitor, ROLLBACK_DIR_NAME, STAGING_DIR_NAME,
-    SystemCandidateChild, SystemCandidateLauncher, SystemProcessMonitor, WindowsHelperEngine,
+    CandidateLauncher, HelperCandidateChild, HelperFileOperations, HelperOperationJournal,
+    OPERATION_JOURNAL_FILENAME, OperationJournalEntry, OperationType, ProcessMonitor,
+    ROLLBACK_DIR_NAME, STAGING_DIR_NAME, SystemCandidateChild, SystemCandidateLauncher,
+    SystemFileOperations, SystemProcessMonitor, WindowsHelperEngine,
     validate_native_helper_identity,
 };
 
@@ -1152,6 +1154,39 @@ pub enum UpdateCheckOutcome {
     Error(String),
 }
 
+impl UpdateCheckOutcome {
+    /// Wynik sprawdzenia dla wersji lokalnej `local` (H-01).
+    ///
+    /// `latest_release` zgłasza równą wersję jako `AlreadyUpToDate`; to nie jest błąd,
+    /// tylko komunikat „masz najnowszą wersję”.
+    pub fn from_release_result(result: Result<LatestRelease, UpdaterError>, local: &str) -> Self {
+        match result {
+            Ok(release) if release.tag == local => Self::UpToDate {
+                local: local.to_string(),
+            },
+            Ok(release) => Self::NewVersion(Box::new(release)),
+            Err(UpdaterError::AlreadyUpToDate(_)) => Self::UpToDate {
+                local: local.to_string(),
+            },
+            Err(e) => Self::Error(e.to_string()),
+        }
+    }
+}
+
+/// Argument, z którym program uruchomiony ponownie po aktualizacji czeka na zakończenie
+/// poprzedniej instancji (`--wait-for-pid <pid>`).
+pub const WAIT_FOR_PID_ARG: &str = "--wait-for-pid";
+
+/// Co aplikacja ma zrobić po udanym przygotowaniu aktualizacji (M-08).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateHandoff {
+    /// Pomocnik albo nowa wersja uruchomi SPLogbook ponownie po zamknięciu tego procesu.
+    RestartAfterExit,
+    /// Działa instalator Inno Setup lub MSI; SPLogbook uruchamia się po jego zakończeniu,
+    /// a transakcję zamyka pierwsze uruchomienie nowej wersji.
+    InstallerStarted,
+}
+
 /// Klasyfikacja plików w archiwum aktualizacji pod kątem ochrony danych użytkownika.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UpdateFileClass {
@@ -1170,6 +1205,20 @@ pub enum UpdateFileClass {
     ReleaseMetadata,
     /// Plik o nieznanej lub niepewnej klasyfikacji — domyślnie chroniony przed nadpisaniem (fail-closed).
     Unknown,
+}
+
+/// Nazwa znacznika instalacji Windows Portable ZIP w katalogu programu (decyzja D3).
+pub const WINDOWS_PORTABLE_MARKER_FILENAME: &str = ".splogbook-portable";
+
+/// Czy nazwa pliku to wersjonowana biblioteka współdzielona, np. `libhamlib.so.4.0.7`.
+fn is_versioned_shared_library(file_name: &str) -> bool {
+    file_name.split_once(".so.").is_some_and(|(stem, version)| {
+        !stem.is_empty()
+            && !version.is_empty()
+            && version
+                .split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 /// Klasyfikuje ścieżkę względną pliku z paczki aktualizacyjnej pod kątem bezpieczeństwa danych.
@@ -1219,31 +1268,40 @@ pub fn classify_update_path(rel_path: &Path) -> UpdateFileClass {
         return UpdateFileClass::UserData;
     }
 
-    // 4. Metadane wydania
+    // 4. Metadane wydania (B-01: README.txt i licencje komponentów z THIRD_PARTY_LICENSES/)
     if file_name == "manifest.json"
         || file_name == "release.json"
         || file_name == "release.sig"
         || ext_str == Some("sig")
         || file_name == "changelog.md"
         || file_name == "readme.md"
+        || file_name == "readme.txt"
         || file_name == "license"
         || file_name == "license.md"
         || file_name == "license.txt"
+        || path_str.starts_with("third_party_licenses/")
     {
         return UpdateFileClass::ReleaseMetadata;
     }
 
-    // 5. Pliki programu - jedyne uprawnione do nadpisania istniejących plików
+    // 5. Pliki programu - jedyne uprawnione do nadpisania istniejących plików.
+    // B-01: wersjonowane biblioteki (`lib/libhamlib.so.4`) oraz rigctld/rotctld z tar.gz;
+    // B-02 (D3): icon.ico, znacznik `.splogbook-portable` i Hamlib w `hamlib/` z ZIP.
     if file_name == "splogbook.exe"
         || file_name == "splogbook"
         || file_name == "splogbook-updater"
         || file_name == "splogbook-updater.exe"
         || file_name == LINUX_PORTABLE_MARKER_FILENAME
+        || file_name == WINDOWS_PORTABLE_MARKER_FILENAME
+        || (path_str == file_name
+            && matches!(file_name.as_str(), "rigctld" | "rotctld" | "icon.ico"))
         || ext_str == Some("dll")
         || ext_str == Some("so")
         || ext_str == Some("dylib")
+        || is_versioned_shared_library(&file_name)
         || path_str.starts_with("resources/")
         || path_str.starts_with("assets/")
+        || path_str.starts_with("hamlib/")
     {
         return UpdateFileClass::ProgramFile;
     }
@@ -1996,7 +2054,22 @@ pub fn flatten_single_root_directory(staging_dir: &Path) -> Result<bool, Updater
         return Ok(false);
     }
 
-    let sub_dir = single_item.path();
+    // B-01: korzeń `SPLogbook/` zawiera plik `SPLogbook`. Zanim pliki trafią piętro wyżej,
+    // katalog dostaje tymczasową nazwę, inaczej `SPLogbook/SPLogbook` nie może zająć
+    // miejsca własnego katalogu nadrzędnego.
+    let original_dir = single_item.path();
+    let sub_dir = staging_dir.join(format!(
+        ".flatten-{}-{:016x}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::rename(&original_dir, &sub_dir).map_err(|e| {
+        UpdaterError::Io(format!(
+            "Błąd spłaszczania: nie można przenieść {} do {}: {e}",
+            original_dir.display(),
+            sub_dir.display()
+        ))
+    })?;
 
     let sub_entries = std::fs::read_dir(&sub_dir).map_err(|e| {
         UpdaterError::Io(format!(
@@ -3928,12 +4001,69 @@ pub async fn download_verified_asset(
 }
 
 /// Zwraca ustrukturyzowane argumenty wiersza poleceń dla instalatora Inno Setup w trybie zarządzanym.
+///
+/// H-01 (decyzja D2): instalator działa odłączony od zamykającej się aplikacji.
+/// `/CLOSEAPPLICATIONS` zamyka przez Restart Manager proces, który jeszcze trzyma pliki,
+/// a `/SUPPRESSMSGBOXES` nie dopuszcza do modalnego okna, na które nikt nie odpowie.
 pub fn build_inno_setup_arguments(log_path: &Path) -> Vec<String> {
     vec![
         "/SILENT".to_string(),
         "/NORESTART".to_string(),
+        "/SUPPRESSMSGBOXES".to_string(),
+        "/CLOSEAPPLICATIONS".to_string(),
         format!("/LOG={}", log_path.display()),
     ]
+}
+
+/// Flagi tworzenia procesu instalatora odłączonego od aplikacji
+/// (`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`): instalator przeżywa jej zamknięcie.
+pub const DETACHED_INSTALLER_CREATION_FLAGS: u32 = 0x0000_0008 | 0x0000_0200;
+
+/// Uruchamia polecenie instalatora jako proces odłączony, bez powłoki i bez czekania (H-01).
+fn spawn_detached_installer(mut cmd: std::process::Command) -> Result<u32, UpdaterError> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(DETACHED_INSTALLER_CREATION_FLAGS);
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|e| UpdaterError::InstallFailed(format!("Błąd uruchomienia instalatora: {e}")))?;
+    Ok(child.id())
+}
+
+/// Uruchamia zweryfikowany instalator Inno Setup jako proces odłączony i zwraca jego PID.
+/// Aplikacja zamyka się zaraz potem; wynik sprawdza pierwsze uruchomienie nowej wersji.
+pub fn spawn_inno_setup_installer_detached(
+    installer_exe: &Path,
+    log_path: &Path,
+) -> Result<u32, UpdaterError> {
+    if !installer_exe.is_file() {
+        return Err(UpdaterError::InstallFailed(format!(
+            "Plik instalatora nie istnieje: {}",
+            installer_exe.display()
+        )));
+    }
+    let mut cmd = std::process::Command::new(installer_exe);
+    cmd.args(build_inno_setup_arguments(log_path));
+    spawn_detached_installer(cmd)
+}
+
+/// Uruchamia `msiexec.exe` z zweryfikowanym pakietem MSI jako proces odłączony i zwraca jego PID.
+/// Tryb `/qb` pokazuje postęp i pozwala Windows zapytać o zgodę UAC dla instalacji per-machine.
+pub fn spawn_msi_installer_detached(msi_path: &Path, log_path: &Path) -> Result<u32, UpdaterError> {
+    if !msi_path.is_file() {
+        return Err(UpdaterError::InstallFailed(format!(
+            "Plik instalatora MSI nie istnieje: {}",
+            msi_path.display()
+        )));
+    }
+    let mut cmd = std::process::Command::new("msiexec.exe");
+    cmd.args(build_msi_install_arguments(msi_path, log_path));
+    spawn_detached_installer(cmd)
 }
 
 /// Bezpośrednie uruchomienie instalatora Inno Setup bez powłoki shell (cmd/powershell).
@@ -4015,9 +4145,9 @@ pub fn delegate_inno_setup_update(
     Ok(DelegationResult {
         manager_name: "windows-inno-exe".to_string(),
         command_summary: format!(
-            "{} /SILENT /NORESTART /LOG={}",
+            "{} {}",
             installer_path.display(),
-            log_path.display()
+            build_inno_setup_arguments(log_path).join(" ")
         ),
         requires_restart: false,
     })
@@ -4060,11 +4190,15 @@ impl MsiexecExitStatus {
 }
 
 /// Zwraca ustrukturyzowane argumenty wiersza poleceń dla instalatora MSI w trybie zarządzanym.
+///
+/// H-01 (decyzja D2): `/qb` zamiast `/qn`. Pakiet ma `Scope="perMachine"`, więc instalacja
+/// z konta bez uprawnień administratora wymaga zgody UAC; bez interfejsu (`/qn`) Windows nie
+/// może o nią zapytać i msiexec kończy się błędem 1603/1625.
 pub fn build_msi_install_arguments(msi_path: &Path, log_path: &Path) -> Vec<String> {
     vec![
         "/i".to_string(),
         msi_path.to_string_lossy().to_string(),
-        "/qn".to_string(),
+        "/qb".to_string(),
         "/norestart".to_string(),
         "/L*v".to_string(),
         log_path.to_string_lossy().to_string(),
@@ -4196,9 +4330,8 @@ pub fn delegate_msi_update(
     Ok(DelegationResult {
         manager_name: "windows-msi".to_string(),
         command_summary: format!(
-            "msiexec.exe /i {} /qn /norestart /L*v {}",
-            msi_path.display(),
-            log_path.display()
+            "msiexec.exe {}",
+            build_msi_install_arguments(msi_path, log_path).join(" ")
         ),
         requires_restart: matches!(status, MsiexecExitStatus::SuccessRebootRequired),
     })
@@ -4358,7 +4491,10 @@ fn advance_delegated_transaction_to_applying(
     Ok(())
 }
 
-#[cfg(any(windows, test))]
+/// Blokujące sprawdzenie zdrowia po delegowanej instalacji. Produkcja uruchamia instalator
+/// odłączony i zamyka transakcję przy pierwszym uruchomieniu nowej wersji (H-01); ta
+/// procedura zostaje jako model kontraktu dowodu zdrowia w testach.
+#[cfg(test)]
 fn verify_delegated_candidate_health(
     candidate_exe: &Path,
     state_dir: &Path,
@@ -4459,13 +4595,12 @@ fn verify_delegated_candidate_health(
 #[cfg(target_os = "windows")]
 async fn install_delegated_windows_update(
     parent: &Path,
-    current: &Path,
     asset: &VerifiedReleaseAsset,
     inst_type: InstallationType,
-) -> Result<(), UpdaterError> {
+) -> Result<UpdateHandoff, UpdaterError> {
     let state_dir = resolve_delegated_state_dir(parent)?;
     let attempt_id = UpdateAttemptId::generate();
-    let mut lock_guard = UpdateLockGuard::acquire(&state_dir, attempt_id)?;
+    let lock_guard = UpdateLockGuard::acquire(&state_dir, attempt_id)?;
     let mut tx = begin_delegated_transaction(attempt_id, inst_type, asset, &state_dir)?;
 
     let (tmp_installer, log_path) = match inst_type {
@@ -4538,61 +4673,64 @@ async fn install_delegated_windows_update(
 
     advance_delegated_transaction_to_applying(&mut tx, &state_dir)?;
 
-    let del_res = match inst_type {
-        InstallationType::WindowsInnoSetup => delegate_inno_setup_update(
-            &tmp_installer,
-            &log_path,
-            asset.bound_manifest_version(),
-            asset.bound_commit(),
-            parent,
-        ),
-        InstallationType::WindowsMsi => delegate_msi_update(
-            &tmp_installer,
-            &log_path,
-            asset.bound_manifest_version(),
-            asset.bound_commit(),
-            parent,
-        ),
+    // H-01: instalator działa odłączony od aplikacji, która zaraz się zamyka. Czekanie na
+    // jego wynik w działającej aplikacji blokowało go na AppMutex (Inno) i na UAC (MSI).
+    let spawned = match inst_type {
+        InstallationType::WindowsInnoSetup => {
+            spawn_inno_setup_installer_detached(&tmp_installer, &log_path)
+        }
+        InstallationType::WindowsMsi => spawn_msi_installer_detached(&tmp_installer, &log_path),
         _ => unreachable!(),
     };
-
-    let _ = tokio::fs::remove_file(&tmp_installer).await;
-    let delegation = match del_res {
-        Ok(d) => d,
-        Err(e) => {
-            tx.failure_stage = Some(UpdateStateId::Applying);
-            tx.sanitized_diagnostic_summary = Some(e.to_string());
-            let _ = tx.transition_to(UpdateStateId::FailedPostApply);
-            let _ = tx.save_to_dir(&state_dir);
-            return Err(e);
-        }
-    };
-
-    if delegation.requires_restart {
-        return Ok(());
+    if let Err(e) = spawned {
+        let _ = tokio::fs::remove_file(&tmp_installer).await;
+        tx.failure_stage = Some(UpdateStateId::Applying);
+        tx.sanitized_diagnostic_summary = Some(e.to_string());
+        let _ = tx.transition_to(UpdateStateId::FailedPostApply);
+        let _ = tx.save_to_dir(&state_dir);
+        return Err(e);
     }
 
-    let candidate_exe = {
-        let primary = parent.join("SPLogbook.exe");
-        if primary.exists() {
-            primary
-        } else {
-            current.to_path_buf()
-        }
-    };
+    // Inno Setup sprawdza `AppMutex` zaraz po starcie: aplikacja zwalnia muteks instancji,
+    // a pliki, które jeszcze trzyma, zamyka `/CLOSEAPPLICATIONS`.
+    release_instance_mutex_for_installer();
 
-    verify_delegated_candidate_health(
-        &candidate_exe,
-        &state_dir,
-        attempt_id,
-        asset.bound_manifest_version(),
-        asset.bound_commit(),
-        &mut tx,
-        &mut lock_guard,
-    )
+    // Transakcję w stanie Applying i blokadę zamyka pierwsze uruchomienie nowej wersji
+    // (`consume_update_result_on_startup`), które sprawdza jej tożsamość.
+    let _ = lock_guard.hand_over();
+    Ok(UpdateHandoff::InstallerStarted)
 }
 
-pub async fn install_update(asset: &VerifiedReleaseAsset) -> Result<(), UpdaterError> {
+/// Zwolnienie nazwanego muteksu instancji zarejestrowane przez `main` (Windows).
+static INSTANCE_MUTEX_RELEASE: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
+/// Rejestruje zwolnienie muteksu instancji, który sprawdza `AppMutex` instalatora Inno Setup.
+pub fn register_instance_mutex_release(release: Box<dyn FnOnce() + Send>) {
+    if let Ok(mut slot) = INSTANCE_MUTEX_RELEASE.lock() {
+        *slot = Some(release);
+    }
+}
+
+/// Zwalnia muteks instancji przed zamknięciem aplikacji dla odłączonego instalatora (H-01).
+/// Zwraca `true`, gdy muteks był zarejestrowany.
+pub fn release_instance_mutex_for_installer() -> bool {
+    let release = INSTANCE_MUTEX_RELEASE
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
+    match release {
+        Some(release) => {
+            release();
+            true
+        }
+        None => false,
+    }
+}
+
+/// Pobiera, weryfikuje i przygotowuje aktualizację. `Ok` mówi aplikacji, jak ma się zamknąć
+/// ([`UpdateHandoff`]); błąd zostawia ją działającą bez zmian w plikach programu.
+pub async fn install_update(asset: &VerifiedReleaseAsset) -> Result<UpdateHandoff, UpdaterError> {
     let current = std::env::current_exe()
         .map_err(|e| UpdaterError::ExePath(format!("Nie można ustalić ścieżki programu: {e}")))?;
 
@@ -4619,7 +4757,6 @@ pub async fn install_update(asset: &VerifiedReleaseAsset) -> Result<(), UpdaterE
 
             return install_delegated_windows_update(
                 parent,
-                &current,
                 asset,
                 InstallationType::WindowsInnoSetup,
             )
@@ -4638,13 +4775,8 @@ pub async fn install_update(asset: &VerifiedReleaseAsset) -> Result<(), UpdaterE
                 ));
             }
 
-            return install_delegated_windows_update(
-                parent,
-                &current,
-                asset,
-                InstallationType::WindowsMsi,
-            )
-            .await;
+            return install_delegated_windows_update(parent, asset, InstallationType::WindowsMsi)
+                .await;
         }
 
         if inst_type != InstallationType::WindowsPortableZip {
@@ -4829,7 +4961,7 @@ fn self_replace(
     attempt_id: UpdateAttemptId,
     tx: &mut UpdateTransaction,
     lock_guard: UpdateLockGuard,
-) -> Result<(), UpdaterError> {
+) -> Result<UpdateHandoff, UpdaterError> {
     install_via_windows_helper(current, new, asset, attempt_id, tx, lock_guard)
 }
 
@@ -4842,10 +4974,390 @@ fn self_replace(
     attempt_id: UpdateAttemptId,
     tx: &mut UpdateTransaction,
     lock_guard: UpdateLockGuard,
-) -> Result<(), UpdaterError> {
+) -> Result<UpdateHandoff, UpdaterError> {
     install_via_linux_portable_tar_gz(current, new, asset, attempt_id, tx, lock_guard)
 }
 
+/// Dane wejściowe aktualizacji Linux Portable tar.gz.
+#[derive(Debug, Clone)]
+pub struct LinuxPortableUpdate<'a> {
+    /// Katalog instalacji przenośnej (zawiera `SPLogbook` i znacznik instalacji).
+    pub base_dir: &'a Path,
+    /// Działający plik programu.
+    pub current_exe: &'a Path,
+    /// Pobrane i zweryfikowane archiwum tar.gz; usuwane po zakończeniu w każdym wyniku.
+    pub archive: &'a Path,
+    pub attempt_id: UpdateAttemptId,
+    /// Limit czasu na dowód zdrowia kandydata.
+    pub health_timeout: std::time::Duration,
+    /// Czy po sukcesie uruchomić nową wersję (czeka ona na zakończenie tego procesu).
+    pub relaunch_after_update: bool,
+}
+
+/// Kopiuje `src` obok `dst` i podmienia `dst` atomowym `rename`.
+///
+/// Tak podmieniony plik może być działającą binarką (Linux nie pozwala do niej pisać,
+/// ale pozwala zastąpić wpis katalogu), a przerwanie nigdy nie zostawia pliku w połowie.
+fn replace_file_via_temp(
+    file_ops: &dyn windows_helper::HelperFileOperations,
+    src: &Path,
+    dst: &Path,
+    attempt_id: UpdateAttemptId,
+) -> std::io::Result<()> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = dst
+        .file_name()
+        .map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
+    let tmp = dst.with_file_name(format!(
+        ".{file_name}.{}.new",
+        attempt_id.as_file_component()
+    ));
+    let _ = std::fs::remove_file(&tmp);
+    if let Err(e) = file_ops.copy(src, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, dst).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// Operacja wykonana na katalogu programu w kroku podmiany (do rollbacku).
+enum LinuxAppliedOp<'p> {
+    Replaced(&'p Path, &'p Path),
+    Created(&'p Path),
+}
+
+/// Wycofuje wykonane operacje w odwrotnej kolejności. Zwraca liczbę niepowodzeń.
+fn rollback_linux_portable_ops(
+    applied: &[LinuxAppliedOp<'_>],
+    rollback_dir: &Path,
+    file_ops: &dyn windows_helper::HelperFileOperations,
+    attempt_id: UpdateAttemptId,
+) -> usize {
+    let mut failures = 0;
+    for op in applied.iter().rev() {
+        let ok = match op {
+            LinuxAppliedOp::Created(target) => {
+                !target.exists() || file_ops.remove_file(target).is_ok()
+            }
+            LinuxAppliedOp::Replaced(rel, target) => {
+                let backup = rollback_dir.join(rel);
+                replace_file_via_temp(file_ops, &backup, target, attempt_id).is_ok()
+            }
+        };
+        if !ok {
+            failures += 1;
+        }
+    }
+    failures
+}
+
+/// Kończy nieudaną aktualizację przed podmianą plików: staging, archiwum, `FailedPreApply`.
+fn fail_linux_pre_apply(
+    tx: &mut UpdateTransaction,
+    update: &LinuxPortableUpdate<'_>,
+    stage: UpdateStateId,
+    error: UpdaterError,
+) -> UpdaterError {
+    let base_dir = update.base_dir;
+    let _ = std::fs::remove_dir_all(base_dir.join(windows_helper::STAGING_DIR_NAME));
+    let _ = std::fs::remove_dir_all(base_dir.join(windows_helper::ROLLBACK_DIR_NAME));
+    let _ = std::fs::remove_file(update.archive);
+    tx.failure_stage = Some(stage);
+    tx.sanitized_diagnostic_summary = Some(error.to_string());
+    if tx.transition_to(UpdateStateId::FailedPreApply).is_ok() {
+        let _ = tx.transition_to(UpdateStateId::Cleanup);
+    }
+    let _ = tx.save_to_dir(base_dir);
+    error
+}
+
+/// Pełny przebieg aktualizacji Linux Portable tar.gz (B-01).
+///
+/// Stany: `VerifyingDownload` → `InspectingPackage` (inspekcja read-only) → `Staging`
+/// (rozpakowanie) → `BuildingUpdatePlan` (plan i kontrola bezpieczeństwa) → `AwaitingApply`
+/// (kopia `.rollback`) → `Applying` (podmiana; każdy błąd cofa wykonane operacje) →
+/// `LaunchingCandidate` → `AwaitingHealth` → `Committed` → `Cleanup`.
+///
+/// Na końcu, w każdym wyniku, blokada aktualizacji jest jawnie zwalniana, a pobrane
+/// archiwum usuwane. Po sukcesie nowa wersja jest uruchamiana z `--wait-for-pid` i czeka,
+/// aż ten proces zamknie się poprawnie (zapis konfiguracji, zwolnienie CAT i sesji), zamiast
+/// kończyć go przez `exit(0)` z pominięciem destruktorów.
+pub fn apply_linux_portable_update(
+    update: &LinuxPortableUpdate<'_>,
+    tx: &mut UpdateTransaction,
+    mut lock_guard: UpdateLockGuard,
+    launcher: &dyn CandidateLauncher,
+    file_ops: &dyn windows_helper::HelperFileOperations,
+) -> Result<UpdateHandoff, UpdaterError> {
+    let result = run_linux_portable_update(update, tx, launcher, file_ops);
+    let _ = std::fs::remove_file(update.archive);
+    if let Err(e) = lock_guard.release() {
+        log::warn!("update lock: {e}");
+    }
+    let (handoff, exe) = result?;
+    if update.relaunch_after_update {
+        launcher
+            .relaunch_application(&exe, Some(std::process::id()))
+            .map_err(|code| {
+                UpdaterError::Io(format!(
+                    "Aktualizacja zakończona, ale nie udało się uruchomić {}: {code:?}",
+                    exe.display()
+                ))
+            })?;
+    }
+    Ok(handoff)
+}
+
+/// Nazwa pliku programu w rozpakowanej paczce: nazwa działającego programu, `SPLogbook`
+/// albo `splogbook`.
+fn linux_portable_executable_name(current_exe: &Path, staging_dir: &Path) -> String {
+    let current_name = current_exe
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("SPLogbook");
+    if staging_dir.join(current_name).exists() {
+        current_name.to_string()
+    } else if staging_dir.join("SPLogbook").exists() {
+        "SPLogbook".to_string()
+    } else {
+        "splogbook".to_string()
+    }
+}
+
+fn run_linux_portable_update(
+    update: &LinuxPortableUpdate<'_>,
+    tx: &mut UpdateTransaction,
+    launcher: &dyn CandidateLauncher,
+    file_ops: &dyn windows_helper::HelperFileOperations,
+) -> Result<(UpdateHandoff, PathBuf), UpdaterError> {
+    use std::fs;
+
+    let base_dir = update.base_dir;
+    let attempt_id = update.attempt_id;
+
+    // 1. Sprawdzenie praw dostępu (Target Validation)
+    let md = fs::metadata(base_dir)
+        .map_err(|e| UpdaterError::Io(format!("Brak dostępu do katalogu aplikacji: {e}")))?;
+    if md.permissions().readonly() {
+        return Err(fail_linux_pre_apply(
+            tx,
+            update,
+            UpdateStateId::VerifyingDownload,
+            UpdaterError::Io("Katalog aplikacji jest chroniony przed zapisem (np. zainstalowano przez root). Zaktualizuj program używając menedżera pakietów lub jako root.".into()),
+        ));
+    }
+
+    let staging_dir = base_dir.join(windows_helper::STAGING_DIR_NAME);
+    let rollback_dir = base_dir.join(windows_helper::ROLLBACK_DIR_NAME);
+    let health_ok = base_dir.join(HEALTH_PROOF_FILENAME);
+    let _ = fs::remove_dir_all(&staging_dir);
+    let _ = fs::remove_dir_all(&rollback_dir);
+    let _ = fs::remove_file(&health_ok);
+    tx.staging_path.clone_from(&staging_dir);
+    tx.rollback_path = Some(rollback_dir.clone());
+    tx.health_proof_path = Some(health_ok.clone());
+
+    // 2. InspectingPackage: inspekcja read-only, zanim cokolwiek trafi na dysk
+    tx.transition_to(UpdateStateId::InspectingPackage)?;
+    tx.save_to_dir(base_dir)?;
+    let limits = ArchiveLimits::default();
+    preflight_linux_portable_tar_gz(update.archive, &limits)
+        .map_err(|e| fail_linux_pre_apply(tx, update, UpdateStateId::InspectingPackage, e))?;
+
+    // 3. Staging: dwufazowa bezpieczna ekstrakcja i spłaszczenie korzenia SPLogbook/
+    tx.transition_to(UpdateStateId::Staging)?;
+    tx.save_to_dir(base_dir)?;
+    extract_linux_portable_tar_gz_two_phase(update.archive, &staging_dir, &limits)
+        .and_then(|_| flatten_single_root_directory(&staging_dir))
+        .map_err(|e| fail_linux_pre_apply(tx, update, UpdateStateId::Staging, e))?;
+
+    // 4. BuildingUpdatePlan: plan z bezwzględną ochroną danych
+    tx.transition_to(UpdateStateId::BuildingUpdatePlan)?;
+    tx.save_to_dir(base_dir)?;
+    let exe_name = linux_portable_executable_name(update.current_exe, &staging_dir);
+    let expected_exe = exe_name.as_str();
+    let plan = (|| -> Result<UpdatePlan, UpdaterError> {
+        validate_staging_layout(&staging_dir, expected_exe)?;
+        let plan = UpdatePlan::generate(&staging_dir, base_dir)?;
+        plan.validate_safety(expected_exe)?;
+        Ok(plan)
+    })()
+    .map_err(|e| fail_linux_pre_apply(tx, update, UpdateStateId::BuildingUpdatePlan, e))?;
+
+    // 5. AwaitingApply: kopia zapasowa wyłącznie plików podmienianych (nic jeszcze nie zmieniono)
+    tx.transition_to(UpdateStateId::AwaitingApply)?;
+    tx.save_to_dir(base_dir)?;
+    let backup = (|| -> Result<(), UpdaterError> {
+        fs::create_dir_all(&rollback_dir).map_err(|e| {
+            UpdaterError::Io(format!("Nie można utworzyć katalogu kopii zapasowej: {e}"))
+        })?;
+        for (rel, orig) in &plan.replace_files {
+            let dest = rollback_dir.join(rel);
+            if let Some(p) = dest.parent() {
+                fs::create_dir_all(p).map_err(|e| UpdaterError::Io(e.to_string()))?;
+            }
+            file_ops.copy(orig, &dest).map_err(|e| {
+                UpdaterError::Io(format!(
+                    "Nie można utworzyć kopii zapasowej {}: {e}",
+                    rel.display()
+                ))
+            })?;
+        }
+        Ok(())
+    })();
+    backup.map_err(|e| fail_linux_pre_apply(tx, update, UpdateStateId::AwaitingApply, e))?;
+
+    // 6. Applying: podmiana i tworzenie plików z planu; błąd w połowie cofa wykonane kroki
+    tx.transition_to(UpdateStateId::Applying)?;
+    tx.save_to_dir(base_dir)?;
+    let mut applied: Vec<LinuxAppliedOp<'_>> = Vec::new();
+    let mut apply_error: Option<UpdaterError> = None;
+    for (rel, orig) in &plan.replace_files {
+        match replace_file_via_temp(file_ops, &staging_dir.join(rel), orig, attempt_id) {
+            Ok(()) => applied.push(LinuxAppliedOp::Replaced(rel, orig)),
+            Err(e) => {
+                apply_error = Some(UpdaterError::Io(format!(
+                    "Błąd podmiany pliku {}: {e}",
+                    rel.display()
+                )));
+                break;
+            }
+        }
+    }
+    if apply_error.is_none() {
+        for (rel, orig) in &plan.create_files {
+            match replace_file_via_temp(file_ops, &staging_dir.join(rel), orig, attempt_id) {
+                Ok(()) => applied.push(LinuxAppliedOp::Created(orig)),
+                Err(e) => {
+                    apply_error = Some(UpdaterError::Io(format!(
+                        "Błąd tworzenia pliku {}: {e}",
+                        rel.display()
+                    )));
+                    break;
+                }
+            }
+        }
+    }
+
+    let failure = if let Some(error) = apply_error {
+        Some((UpdateStateId::Applying, error))
+    } else {
+        // 7. LaunchingCandidate i AwaitingHealth: kandydat musi przedstawić dowód zdrowia.
+        // Każdy błąd od tego miejsca też cofa podmienione pliki.
+        let launched = tx
+            .transition_to(UpdateStateId::LaunchingCandidate)
+            .and_then(|()| tx.save_to_dir(base_dir).map(|_| ()));
+        match launched.and_then(|()| {
+            verify_linux_portable_health(update, tx, launcher, &exe_name, &health_ok)
+        }) {
+            Ok(()) => None,
+            Err(e) => Some((UpdateStateId::AwaitingHealth, e)),
+        }
+    };
+
+    if let Some((stage, error)) = failure {
+        let _ = fs::remove_file(&health_ok);
+        tx.failure_stage = Some(stage);
+        tx.sanitized_diagnostic_summary = Some(error.to_string());
+        let _ = tx.transition_to(UpdateStateId::FailedPostApply);
+        let _ = tx.transition_to(UpdateStateId::Rollback);
+        let _ = tx.save_to_dir(base_dir);
+        let failures = rollback_linux_portable_ops(&applied, &rollback_dir, file_ops, attempt_id);
+        if failures == 0 {
+            let _ = tx.transition_to(UpdateStateId::RollbackVerified);
+            let _ = fs::remove_dir_all(&staging_dir);
+            let _ = tx.transition_to(UpdateStateId::Cleanup);
+            let _ = tx.save_to_dir(base_dir);
+            return Err(error);
+        }
+        // Rollback częściowy: `.rollback` i staging zostają do ręcznego odtworzenia.
+        let _ = tx.transition_to(UpdateStateId::FailedPostApply);
+        let _ = tx.save_to_dir(base_dir);
+        return Err(UpdaterError::InstallFailed(format!(
+            "{error}; rollback nie przywrócił {failures} plików — kopia zapasowa pozostała w {}",
+            rollback_dir.display()
+        )));
+    }
+
+    // 8. Committed i Cleanup. Nowa wersja jest już zweryfikowana, więc błąd zapisu rekordu
+    // nie może jej wycofać ani zatrzymać sprzątania.
+    let _ = tx.transition_to(UpdateStateId::Committed);
+    let _ = tx.save_to_dir(base_dir);
+    let _ = fs::remove_dir_all(&staging_dir);
+    let _ = fs::remove_dir_all(&rollback_dir);
+    let _ = fs::remove_file(&health_ok);
+    let _ = tx.transition_to(UpdateStateId::Cleanup);
+    let _ = tx.save_to_dir(base_dir);
+    Ok((UpdateHandoff::RestartAfterExit, base_dir.join(&exe_name)))
+}
+
+/// Uruchamia zaktualizowany program z `--check-health-startup` i czeka na ważny dowód zdrowia.
+fn verify_linux_portable_health(
+    update: &LinuxPortableUpdate<'_>,
+    tx: &mut UpdateTransaction,
+    launcher: &dyn CandidateLauncher,
+    exe_name: &str,
+    health_ok: &Path,
+) -> Result<(), UpdaterError> {
+    let expected_version = tx.release_version.clone();
+    let expected_commit = tx.commit_identity.clone().unwrap_or_default();
+    let candidate = update.base_dir.join(exe_name);
+    let mut child = launcher
+        .launch_candidate(
+            &candidate,
+            &update.attempt_id,
+            health_ok,
+            &expected_version,
+            &expected_commit,
+        )
+        .map_err(|code| {
+            UpdaterError::Io(format!(
+                "Nie można uruchomić kandydata zaktualizowanego programu: {code:?}"
+            ))
+        })?;
+
+    tx.transition_to(UpdateStateId::AwaitingHealth)?;
+    tx.save_to_dir(update.base_dir)?;
+
+    let check_health = || -> bool {
+        std::fs::read_to_string(health_ok)
+            .ok()
+            .and_then(|content| serde_json::from_str::<HealthProof>(&content).ok())
+            .is_some_and(|proof| {
+                proof
+                    .validate(
+                        &update.attempt_id,
+                        &expected_version,
+                        &expected_commit,
+                        DEFAULT_HEALTH_PROOF_MAX_AGE_SECS,
+                    )
+                    .is_ok()
+            })
+    };
+
+    let deadline = std::time::Instant::now() + update.health_timeout;
+    while std::time::Instant::now() < deadline {
+        if check_health() {
+            return Ok(());
+        }
+        if !child.is_alive().unwrap_or(false) {
+            if check_health() {
+                return Ok(());
+            }
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let _ = child.terminate();
+    Err(UpdaterError::HealthCheckFailed)
+}
+
+/// Systemowe zależności aktualizacji Linux Portable: kandydat uruchamiany bez powłoki,
+/// operacje plikowe przez `std::fs`.
 #[cfg(not(target_os = "windows"))]
 fn install_via_linux_portable_tar_gz(
     current: &Path,
@@ -4853,208 +5365,279 @@ fn install_via_linux_portable_tar_gz(
     _asset: &VerifiedReleaseAsset,
     attempt_id: UpdateAttemptId,
     tx: &mut UpdateTransaction,
-    _lock_guard: UpdateLockGuard,
-) -> Result<(), UpdaterError> {
-    use std::fs;
-
+    lock_guard: UpdateLockGuard,
+) -> Result<UpdateHandoff, UpdaterError> {
     let base_dir = current.parent().ok_or_else(|| {
         UpdaterError::ExePath("Brak katalogu nadrzędnego dla pliku wykonywalnego".to_string())
     })?;
-
-    // 1. Sprawdzenie praw dostępu (Target Validation)
-    let md = fs::metadata(base_dir)
-        .map_err(|e| UpdaterError::Io(format!("Brak dostępu do katalogu aplikacji: {e}")))?;
-    if md.permissions().readonly() {
-        return Err(UpdaterError::Io("Katalog aplikacji jest chroniony przed zapisem (np. zainstalowano przez root). Zaktualizuj program używając menedżera pakietów lub jako root.".into()));
-    }
-
-    let staging_dir = base_dir.join(".staging");
-    let rollback_dir = base_dir.join(".rollback");
-    let health_ok = base_dir.join(crate::cloud::updater::health::HEALTH_PROOF_FILENAME);
-
-    // Czyszczenie starego staging/rollback/health_ok
-    let _ = fs::remove_dir_all(&staging_dir);
-    let _ = fs::remove_dir_all(&rollback_dir);
-    let _ = fs::remove_file(&health_ok);
-
-    fs::create_dir_all(&staging_dir)
-        .map_err(|e| UpdaterError::Io(format!("Nie można utworzyć katalogu tymczasowego: {e}")))?;
-    fs::create_dir_all(&rollback_dir).map_err(|e| {
-        UpdaterError::Io(format!("Nie można utworzyć katalogu kopii zapasowej: {e}"))
-    })?;
-
-    // Przejście stanu automatu do Applying z trwałym zapisem transakcji
-    tx.transition_to(crate::cloud::updater::state::UpdateStateId::Applying)?;
-    tx.staging_path.clone_from(&staging_dir);
-    tx.rollback_path = Some(rollback_dir.clone());
-    tx.health_proof_path = Some(health_ok.clone());
-    let _ = tx.save_to_dir(base_dir);
-
-    // 2. Ekstrakcja poza strefą działania z pełną dwufazową ochroną (extract_linux_portable_tar_gz_two_phase)
-    let limits = ArchiveLimits::default();
-    extract_linux_portable_tar_gz_two_phase(new, &staging_dir, &limits)?;
-    let _ = flatten_single_root_directory(&staging_dir)?;
-
-    let current_exe_name = current
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("SPLogbook");
-    let expected_exe = if staging_dir.join(current_exe_name).exists() {
-        current_exe_name
-    } else if staging_dir.join("SPLogbook").exists() {
-        "SPLogbook"
-    } else {
-        "splogbook"
+    let update = LinuxPortableUpdate {
+        base_dir,
+        current_exe: current,
+        archive: new,
+        attempt_id,
+        health_timeout: std::time::Duration::from_secs(15),
+        relaunch_after_update: true,
     };
-    validate_staging_layout(&staging_dir, expected_exe)?;
-
-    // Generujemy plan aktualizacji z bezwzględną ochroną danych
-    let plan = UpdatePlan::generate(&staging_dir, base_dir)?;
-    if expected_exe == "splogbook" {
-        plan.validate_safety("splogbook")?;
-    } else {
-        plan.validate_safety(expected_exe)?;
-    }
-
-    // 3. Kopia Zapasowa (Rollback) - wyłącznie dla plików podmienianych z replace_files
-    for (rel, orig) in &plan.replace_files {
-        let dest = rollback_dir.join(rel);
-        if let Some(p) = dest.parent() {
-            let _ = fs::create_dir_all(p);
-        }
-        fs::copy(orig, &dest).map_err(|e| {
-            UpdaterError::Io(format!(
-                "Nie można utworzyć kopii zapasowej {}: {}",
-                rel.display(),
-                e
-            ))
-        })?;
-    }
-
-    // 4. JOURNALED_TRANSACTIONAL_REPLACEMENT - bezpieczna podmiana plików z zatwierdzonego planu
-    for (rel, orig) in &plan.replace_files {
-        let src = staging_dir.join(rel);
-        if let Some(p) = orig.parent() {
-            let _ = fs::create_dir_all(p);
-        }
-        if fs::rename(&src, orig).is_err() {
-            fs::copy(&src, orig).map_err(|e| {
-                UpdaterError::Io(format!("Błąd podmiany pliku {}: {}", rel.display(), e))
-            })?;
-        }
-    }
-
-    for (rel, orig) in &plan.create_files {
-        let src = staging_dir.join(rel);
-        if let Some(p) = orig.parent() {
-            let _ = fs::create_dir_all(p);
-        }
-        if fs::rename(&src, orig).is_err() {
-            fs::copy(&src, orig).map_err(|e| {
-                UpdaterError::Io(format!("Błąd tworzenia pliku {}: {}", rel.display(), e))
-            })?;
-        }
-    }
-
-    // 5. LaunchingCandidate & AwaitingHealth
-    let _ = tx.transition_to(crate::cloud::updater::state::UpdateStateId::LaunchingCandidate);
-    let _ = tx.save_to_dir(base_dir);
-
-    let mut child = std::process::Command::new(current)
-        .arg("--check-health-startup")
-        .arg("--update-attempt-id")
-        .arg(attempt_id.to_string())
-        .arg("--health-proof-path")
-        .arg(&health_ok)
-        .arg("--expected-version")
-        .arg(&tx.release_version)
-        .arg("--expected-commit")
-        .arg(tx.commit_identity.as_deref().unwrap_or(""))
-        .spawn()
-        .map_err(|e| {
-            UpdaterError::Io(format!(
-                "Nie można uruchomić kandydata zaktualizowanego programu: {e}"
-            ))
-        })?;
-
-    let _ = tx.transition_to(crate::cloud::updater::state::UpdateStateId::AwaitingHealth);
-    let _ = tx.save_to_dir(base_dir);
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    let mut verified_health = false;
-
-    let check_health = || -> bool {
-        fs::read_to_string(&health_ok)
-            .ok()
-            .and_then(|content| {
-                serde_json::from_str::<crate::cloud::updater::health::HealthProof>(&content).ok()
-            })
-            .is_some_and(|proof| {
-                proof
-                    .validate(
-                        &attempt_id,
-                        &tx.release_version,
-                        tx.commit_identity.as_deref().unwrap_or(""),
-                        crate::cloud::updater::health::DEFAULT_HEALTH_PROOF_MAX_AGE_SECS,
-                    )
-                    .is_ok()
-            })
-    };
-
-    while std::time::Instant::now() < deadline {
-        if check_health() {
-            verified_health = true;
-            break;
-        }
-        if let Ok(Some(_)) = child.try_wait() {
-            if check_health() {
-                verified_health = true;
-            }
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(250));
-    }
-
-    if verified_health {
-        let _ = tx.transition_to(crate::cloud::updater::state::UpdateStateId::Committed);
-        let _ = tx.save_to_dir(base_dir);
-
-        let _ = fs::remove_dir_all(&staging_dir);
-        let _ = fs::remove_dir_all(&rollback_dir);
-        let _ = fs::remove_file(&health_ok);
-
-        let _ = tx.transition_to(crate::cloud::updater::state::UpdateStateId::Cleanup);
-        let _ = tx.save_to_dir(base_dir);
-
-        std::process::exit(0);
-    }
-
-    // Rollback!
-    let _ = child.kill();
-    let _ = tx.transition_to(crate::cloud::updater::state::UpdateStateId::FailedPostApply);
-    let _ = tx.transition_to(crate::cloud::updater::state::UpdateStateId::Rollback);
-    let _ = tx.save_to_dir(base_dir);
-
-    // Usuń nowo utworzone pliki
-    for (_rel, orig) in &plan.create_files {
-        let _ = fs::remove_file(orig);
-    }
-    // Przywróć podmienione pliki z rollbacku
-    for (rel, orig) in &plan.replace_files {
-        let bkp = rollback_dir.join(rel);
-        let _ = fs::copy(&bkp, orig);
-    }
-
-    let _ = tx.transition_to(crate::cloud::updater::state::UpdateStateId::RollbackVerified);
-    let _ = tx.save_to_dir(base_dir);
-
-    let _ = std::process::Command::new(current).spawn();
-    Err(UpdaterError::HealthCheckFailed)
+    apply_linux_portable_update(
+        &update,
+        tx,
+        lock_guard,
+        &SystemCandidateLauncher,
+        &windows_helper::SystemFileOperations,
+    )
 }
 
 /// Generuje bezpieczny skrypt PowerShell wykonujący podmianę wyłącznie plików z zatwierdzonego planu aktualizacji.
 pub fn generate_powershell_update_script(exe: &Path, pid: u32, plan: &UpdatePlan) -> String {
     powershell_fallback::generate_powershell_update_script(exe, pid, plan)
+}
+
+/// Plik żądania pomocnika Windows. Leży w katalogu programu, poza `.staging`, bo pomocnik
+/// odrzuca każdy plik stagingu spoza planu (B-02).
+pub const WINDOWS_HELPER_REQUEST_FILENAME: &str = ".update_helper_request.json";
+
+/// Skrypt fallbacku PowerShell, zapisywany również poza `.staging` (B-02).
+pub const WINDOWS_FALLBACK_SCRIPT_FILENAME: &str = ".update_fallback.ps1";
+
+/// Katalog kopii pomocnika, z której pomocnik działa podczas aktualizacji (B-02): plan
+/// podmienia także `splogbook-updater.exe`, a Windows nie pozwala nadpisać działającego pliku.
+pub const WINDOWS_HELPER_RUN_DIR: &str = ".update_helper";
+
+/// Dane wejściowe przygotowania aktualizacji Windows Portable ZIP.
+#[derive(Debug, Clone)]
+pub struct WindowsPortableUpdate<'a> {
+    /// Katalog instalacji (installation root).
+    pub base_dir: &'a Path,
+    /// Działający plik programu (`<root>\SPLogbook.exe`).
+    pub current_exe: &'a Path,
+    /// Pobrane i zweryfikowane archiwum ZIP; usuwane po rozpakowaniu albo przy błędzie.
+    pub archive: &'a Path,
+    pub attempt_id: UpdateAttemptId,
+    pub target_version: &'a str,
+    pub target_commit: &'a str,
+    pub asset_sha256: &'a str,
+    pub declared_size: u64,
+    /// PID procesu, na którego zamknięcie czeka pomocnik.
+    pub parent_pid: u32,
+    /// Czy pomocnik ma uruchomić program ponownie po zakończeniu pracy.
+    pub relaunch_after_update: bool,
+}
+
+/// Aktualizacja gotowa do przekazania pomocnikowi: plan, żądanie i ścieżka jego zapisu.
+#[derive(Debug, Clone)]
+pub struct PreparedWindowsPortableUpdate {
+    pub plan: UpdatePlan,
+    pub request: WindowsHelperRequest,
+    pub request_path: PathBuf,
+}
+
+/// Przygotowuje aktualizację Windows Portable ZIP aż do stanu `Applying` (B-02, F-09).
+///
+/// Kolejność stanów: `InspectingPackage` (inspekcja archiwum) → `Staging` (rozpakowanie
+/// funkcją `extract`) → `BuildingUpdatePlan` (plan, kontrola bezpieczeństwa, preflight
+/// dysku, żądanie pomocnika) → `AwaitingApply` → `Applying`. Każdy błąd przed `Applying`
+/// kończy transakcję w `FailedPreApply` i usuwa staging oraz archiwum.
+pub fn prepare_windows_portable_update<E>(
+    update: &WindowsPortableUpdate<'_>,
+    tx: &mut UpdateTransaction,
+    extract: E,
+) -> Result<PreparedWindowsPortableUpdate, UpdaterError>
+where
+    E: FnOnce(&Path, &Path, &ArchiveLimits) -> Result<usize, UpdaterError>,
+{
+    let base_dir = update.base_dir;
+    let staging = base_dir.join(windows_helper::STAGING_DIR_NAME);
+    let health_ok = base_dir.join(HEALTH_PROOF_FILENAME);
+    let request_path = base_dir.join(WINDOWS_HELPER_REQUEST_FILENAME);
+
+    let fail = |tx: &mut UpdateTransaction, stage: UpdateStateId, e: UpdaterError| {
+        let _ = std::fs::remove_dir_all(&staging);
+        let _ = std::fs::remove_file(update.archive);
+        let _ = std::fs::remove_file(&request_path);
+        tx.failure_stage = Some(stage);
+        tx.sanitized_diagnostic_summary = Some(e.to_string());
+        let _ = tx.transition_to(UpdateStateId::FailedPreApply);
+        let _ = tx.save_to_dir(base_dir);
+        e
+    };
+
+    let _ = std::fs::remove_dir_all(&staging);
+    let _ = std::fs::remove_file(&health_ok);
+    let _ = std::fs::remove_file(&request_path);
+
+    // 1. Inspekcja archiwum ZIP przed ekstrakcją
+    tx.transition_to(UpdateStateId::InspectingPackage)?;
+    tx.save_to_dir(base_dir)?;
+    let limits = ArchiveLimits::default();
+    inspect_windows_zip_archive(update.archive, &limits, "SPLogbook.exe")
+        .map_err(|e| fail(tx, UpdateStateId::InspectingPackage, e))?;
+
+    // 2. Rozpakowanie do stagingu, spłaszczenie i kontrola układu
+    tx.transition_to(UpdateStateId::Staging)?;
+    tx.save_to_dir(base_dir)?;
+    extract(update.archive, &staging, &limits)
+        .and_then(|_| flatten_single_root_directory(&staging))
+        .and_then(|_| validate_staging_layout(&staging, "SPLogbook.exe"))
+        .map_err(|e| fail(tx, UpdateStateId::Staging, e))?;
+    let _ = std::fs::remove_file(update.archive);
+
+    // 3. Plan aktualizacji z bezwzględną ochroną danych
+    tx.transition_to(UpdateStateId::BuildingUpdatePlan)?;
+    tx.save_to_dir(base_dir)?;
+    let plan = UpdatePlan::generate(&staging, base_dir)
+        .and_then(|plan| plan.validate_safety("SPLogbook.exe").map(|()| plan))
+        .map_err(|e| fail(tx, UpdateStateId::BuildingUpdatePlan, e))?;
+
+    // 4. Preflight pojemności dyskowej z marginesem 32 MiB
+    let backup_size = plan
+        .replace_files
+        .iter()
+        .filter_map(|(_, active)| active.metadata().ok())
+        .fold(0u64, |acc, m| acc.saturating_add(m.len()));
+    let mut extracted_size: u64 = 0;
+    for entry in walkdir::WalkDir::new(&staging)
+        .min_depth(1)
+        .into_iter()
+        .flatten()
+    {
+        if entry.file_type().is_file()
+            && let Ok(meta) = entry.metadata()
+        {
+            extracted_size = extracted_size.saturating_add(meta.len());
+        }
+    }
+    DiskPreflightRequirements::calculate(
+        InstallationType::WindowsPortableZip,
+        update.declared_size,
+        extracted_size,
+        backup_size,
+        Some(32 * 1024 * 1024),
+    )
+    .and_then(|req| verify_disk_preflight(&SystemCapacityProvider, base_dir, &staging, &req))
+    .map_err(|e| fail(tx, UpdateStateId::BuildingUpdatePlan, e))?;
+
+    // 5. Tożsamość planu i metadane plików stagingu (ścisła weryfikacja integralności)
+    let plan_identity = UpdatePlanIdentity::from_plan(
+        update.attempt_id,
+        base_dir,
+        &plan,
+        "SPLogbook.exe",
+        update.target_version,
+        update.target_commit,
+        update.asset_sha256,
+    )
+    .map_err(|e| fail(tx, UpdateStateId::BuildingUpdatePlan, e))?;
+    let plan_digest = plan_identity.compute_digest();
+    tx.set_plan_digest(&plan_digest);
+
+    let staging_file_expectations = collect_staging_file_expectations(&staging)
+        .map_err(|e| fail(tx, UpdateStateId::BuildingUpdatePlan, e))?;
+
+    let request = WindowsHelperRequest {
+        request_version: CURRENT_HELPER_REQUEST_VERSION,
+        attempt_id: update.attempt_id,
+        transaction_record_path: base_dir.join(TRANSACTION_FILE_NAME),
+        installation_root: base_dir.to_path_buf(),
+        current_executable: update.current_exe.to_path_buf(),
+        candidate_executable: staging.join("SPLogbook.exe"),
+        expected_parent_pid: update.parent_pid,
+        expected_current_binary_identity: None,
+        installed_version: Some(
+            crate::core::build_info::BuildIdentity::current()
+                .package_version
+                .to_string(),
+        ),
+        expected_target_version: update.target_version.to_string(),
+        expected_target_commit: update.target_commit.to_string(),
+        update_management_mode: ManagementMode::SelfManaged,
+        update_plan_identity: plan_identity,
+        plan_digest,
+        health_proof_path: health_ok,
+        parent_process_timeout_seconds: 90,
+        candidate_health_timeout_seconds: 15,
+        result_record_path: base_dir.join(".update_helper_result.json"),
+        diagnostic_log_path: base_dir.join(".update_helper.log"),
+        staging_file_expectations,
+        enforce_strict_staging_entries: true,
+        relaunch_after_update: update.relaunch_after_update,
+    };
+
+    request
+        .validate()
+        .and_then(|()| request.save_atomic(&request_path))
+        .map_err(|e| fail(tx, UpdateStateId::BuildingUpdatePlan, e))?;
+
+    // 6. AwaitingApply -> Applying i trwały zapis transakcji przed przekazaniem pomocnikowi
+    tx.transition_to(UpdateStateId::AwaitingApply)
+        .map_err(|e| fail(tx, UpdateStateId::BuildingUpdatePlan, e))?;
+    tx.transition_to(UpdateStateId::Applying)
+        .map_err(|e| fail(tx, UpdateStateId::AwaitingApply, e))?;
+    tx.save_to_dir(base_dir)?;
+
+    Ok(PreparedWindowsPortableUpdate {
+        plan,
+        request,
+        request_path,
+    })
+}
+
+/// Rozmiar i SHA-256 każdego pliku stagingu, według znormalizowanej ścieżki względnej.
+fn collect_staging_file_expectations(
+    staging: &Path,
+) -> Result<std::collections::BTreeMap<String, StagingFileExpectation>, UpdaterError> {
+    let mut expectations = std::collections::BTreeMap::new();
+    for entry in walkdir::WalkDir::new(staging).min_depth(1) {
+        let entry =
+            entry.map_err(|e| UpdaterError::Io(format!("Błąd przeszukiwania stagingu: {e}")))?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let rel = entry
+            .path()
+            .strip_prefix(staging)
+            .map_err(|e| UpdaterError::Io(format!("Błąd ścieżki staging: {e}")))?;
+        let norm_rel = validate_and_normalize_relative_path(rel)?;
+        let bytes = std::fs::read(entry.path())
+            .map_err(|e| UpdaterError::Io(format!("Błąd odczytu pliku ze stagingu: {e}")))?;
+        expectations.insert(
+            norm_rel,
+            StagingFileExpectation {
+                size: bytes.len() as u64,
+                sha256: sha256_hex(&bytes),
+            },
+        );
+    }
+    Ok(expectations)
+}
+
+/// Kopiuje pomocnik do `.update_helper/<próba>/` i zwraca ścieżkę kopii (B-02).
+///
+/// Pomocnik działa z kopii, więc może podmienić `splogbook-updater.exe` w katalogu
+/// programu, a sprzątanie stagingu nie trafia na działający plik.
+#[cfg(any(windows, test))]
+fn stage_native_helper_copy(
+    base_dir: &Path,
+    attempt_id: UpdateAttemptId,
+    source: &Path,
+) -> Result<PathBuf, UpdaterError> {
+    let run_root = base_dir.join(WINDOWS_HELPER_RUN_DIR);
+    // Pozostałości poprzednich prób; kopia, która jeszcze działa, zostaje (błąd ignorowany).
+    let _ = std::fs::remove_dir_all(&run_root);
+    let run_dir = run_root.join(attempt_id.as_file_component());
+    std::fs::create_dir_all(&run_dir).map_err(|e| {
+        UpdaterError::Io(format!(
+            "Nie można utworzyć katalogu pomocnika {}: {e}",
+            run_dir.display()
+        ))
+    })?;
+    let target = run_dir.join("splogbook-updater.exe");
+    std::fs::copy(source, &target).map_err(|e| {
+        UpdaterError::Io(format!(
+            "Nie można skopiować pomocnika do {}: {e}",
+            target.display()
+        ))
+    })?;
+    Ok(target)
 }
 
 /// Windows: koordynator procesu podmiany aplikacji.
@@ -5064,6 +5647,10 @@ pub fn generate_powershell_update_script(exe: &Path, pid: u32, plan: &UpdatePlan
 ///    brak powłoki, weryfikacja tożsamości transakcji i planu).
 /// 2. CONTROLLED COMPATIBILITY FALLBACK: Utwardzony skrypt PowerShell (`powershell_fallback`),
 ///    respektujący identyczną politykę bezpieczeństwa i brak eskalacji uprawnień.
+///
+/// Po uruchomieniu pomocnika blokada aktualizacji przechodzi na niego (B-02): zwalnia ją
+/// on sam po zapisaniu wyniku. Aplikacja zamyka się, pomocnik czeka na jej zakończenie,
+/// podmienia pliki, sprawdza zdrowie i uruchamia program ponownie.
 #[cfg(target_os = "windows")]
 fn install_via_windows_helper(
     current: &Path,
@@ -5071,385 +5658,79 @@ fn install_via_windows_helper(
     asset: &VerifiedReleaseAsset,
     attempt_id: UpdateAttemptId,
     tx: &mut UpdateTransaction,
-    _lock_guard: UpdateLockGuard,
-) -> Result<(), UpdaterError> {
+    lock_guard: UpdateLockGuard,
+) -> Result<UpdateHandoff, UpdaterError> {
+    use std::os::windows::process::CommandExt;
+
     let base_dir = current.parent().ok_or_else(|| {
         UpdaterError::ExePath("Brak katalogu nadrzędnego dla pliku wykonywalnego".to_string())
     })?;
-
-    let staging = base_dir.join(".staging");
-    let health_ok = base_dir.join(".health_ok");
-
-    let _ = std::fs::remove_dir_all(&staging);
-    let _ = std::fs::remove_file(&health_ok);
-
-    // 1. Transition do InspectingPackage i zapis transakcji
-    tx.transition_to(UpdateStateId::InspectingPackage)?;
-    tx.save_to_dir(base_dir)?;
-
-    // 2. Wyczerpująca inspekcja archiwum ZIP przed ekstrakcją
-    let limits = ArchiveLimits::default();
-    if let Err(e) = inspect_windows_zip_archive(new, &limits, "SPLogbook.exe") {
-        tx.failure_stage = Some(UpdateStateId::InspectingPackage);
-        tx.sanitized_diagnostic_summary = Some(e.to_string());
-        let _ = tx.transition_to(UpdateStateId::FailedPreApply);
-        let _ = tx.save_to_dir(base_dir);
-        return Err(e);
-    }
-
-    // 3. Transition do Staging i zapis transakcji
-    tx.transition_to(UpdateStateId::Staging)?;
-    tx.save_to_dir(base_dir)?;
-
-    // 4. Bezpieczna dekompresja ZIP do stagingu
-    if let Err(e) = extract_zip_safe_windows(new, &staging, &limits) {
-        let _ = std::fs::remove_dir_all(&staging);
-        tx.failure_stage = Some(UpdateStateId::Staging);
-        tx.sanitized_diagnostic_summary = Some(e.to_string());
-        let _ = tx.transition_to(UpdateStateId::FailedPreApply);
-        let _ = tx.save_to_dir(base_dir);
-        return Err(e);
-    }
-
-    // 5. Spłaszczenie pojedynczego katalogu nadrzędnego (jeśli występuje)
-    if let Err(e) = flatten_single_root_directory(&staging) {
-        let _ = std::fs::remove_dir_all(&staging);
-        tx.failure_stage = Some(UpdateStateId::Staging);
-        tx.sanitized_diagnostic_summary = Some(e.to_string());
-        let _ = tx.transition_to(UpdateStateId::FailedPreApply);
-        let _ = tx.save_to_dir(base_dir);
-        return Err(e);
-    }
-
-    // 6. Walidacja układu stagingu po ekstrakcji
-    if let Err(e) = validate_staging_layout(&staging, "SPLogbook.exe") {
-        let _ = std::fs::remove_dir_all(&staging);
-        tx.failure_stage = Some(UpdateStateId::Staging);
-        tx.sanitized_diagnostic_summary = Some(e.to_string());
-        let _ = tx.transition_to(UpdateStateId::FailedPreApply);
-        let _ = tx.save_to_dir(base_dir);
-        return Err(e);
-    }
-
-    // 7. Transition do BuildingUpdatePlan i zapis transakcji
-    tx.transition_to(UpdateStateId::BuildingUpdatePlan)?;
-    tx.save_to_dir(base_dir)?;
-
-    // 8. Generowanie planu aktualizacji z bezwzględną ochroną danych
-    let plan = match UpdatePlan::generate(&staging, base_dir) {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&staging);
-            tx.failure_stage = Some(UpdateStateId::BuildingUpdatePlan);
-            tx.sanitized_diagnostic_summary = Some(e.to_string());
-            let _ = tx.transition_to(UpdateStateId::FailedPreApply);
-            let _ = tx.save_to_dir(base_dir);
-            return Err(e);
-        }
-    };
-
-    if let Err(e) = plan.validate_safety("SPLogbook.exe") {
-        let _ = std::fs::remove_dir_all(&staging);
-        tx.failure_stage = Some(UpdateStateId::BuildingUpdatePlan);
-        tx.sanitized_diagnostic_summary = Some(e.to_string());
-        let _ = tx.transition_to(UpdateStateId::FailedPreApply);
-        let _ = tx.save_to_dir(base_dir);
-        return Err(e);
-    }
-
-    // 9. Preflight pojemności dyskowej z marginesem 32 MiB
-    let mut backup_size: u64 = 0;
-    for (_rel, active_path) in &plan.replace_files {
-        if let Ok(meta) = active_path.metadata() {
-            backup_size = backup_size.saturating_add(meta.len());
-        }
-    }
-
-    let mut max_extracted_size: u64 = 0;
-    for e in walkdir::WalkDir::new(&staging)
-        .min_depth(1)
-        .into_iter()
-        .flatten()
-    {
-        if e.file_type().is_file()
-            && let Ok(meta) = e.metadata()
-        {
-            max_extracted_size = max_extracted_size.saturating_add(meta.len());
-        }
-    }
-
-    let requirements = match DiskPreflightRequirements::calculate(
-        InstallationType::WindowsPortableZip,
-        asset.declared_size(),
-        max_extracted_size,
-        backup_size,
-        Some(32 * 1024 * 1024),
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&staging);
-            tx.failure_stage = Some(UpdateStateId::BuildingUpdatePlan);
-            tx.sanitized_diagnostic_summary = Some(e.to_string());
-            let _ = tx.transition_to(UpdateStateId::FailedPreApply);
-            let _ = tx.save_to_dir(base_dir);
-            return Err(e);
-        }
-    };
-
-    if let Err(e) =
-        verify_disk_preflight(&SystemCapacityProvider, base_dir, &staging, &requirements)
-    {
-        let _ = std::fs::remove_dir_all(&staging);
-        tx.failure_stage = Some(UpdateStateId::BuildingUpdatePlan);
-        tx.sanitized_diagnostic_summary = Some(e.to_string());
-        let _ = tx.transition_to(UpdateStateId::FailedPreApply);
-        let _ = tx.save_to_dir(base_dir);
-        return Err(e);
-    }
-
-    // 2. Budowa tożsamości planu aktualizacji
-    let plan_identity = match UpdatePlanIdentity::from_plan(
-        attempt_id,
+    let update = WindowsPortableUpdate {
         base_dir,
-        &plan,
-        "SPLogbook.exe",
-        asset.bound_manifest_version(),
-        asset.bound_commit(),
-        asset.declared_sha256(),
-    ) {
-        Ok(pi) => pi,
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&staging);
-            tx.failure_stage = Some(UpdateStateId::BuildingUpdatePlan);
-            tx.sanitized_diagnostic_summary = Some(e.to_string());
-            let _ = tx.transition_to(UpdateStateId::FailedPreApply);
-            let _ = tx.save_to_dir(base_dir);
-            return Err(e);
-        }
-    };
-    let plan_digest = plan_identity.compute_digest();
-    tx.set_plan_digest(&plan_digest);
-
-    // 3. Zebranie metadanych plików stagingu dla ścisłej weryfikacji integralności
-    let mut staging_file_expectations = std::collections::BTreeMap::new();
-    for entry in walkdir::WalkDir::new(&staging).min_depth(1) {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&staging);
-                tx.failure_stage = Some(UpdateStateId::BuildingUpdatePlan);
-                tx.sanitized_diagnostic_summary =
-                    Some(format!("Błąd przeszukiwania stagingu: {e}"));
-                let _ = tx.transition_to(UpdateStateId::FailedPreApply);
-                let _ = tx.save_to_dir(base_dir);
-                return Err(UpdaterError::Io(format!(
-                    "Błąd przeszukiwania stagingu: {e}"
-                )));
-            }
-        };
-        if entry.file_type().is_file() {
-            let rel = match entry.path().strip_prefix(&staging) {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = std::fs::remove_dir_all(&staging);
-                    tx.failure_stage = Some(UpdateStateId::BuildingUpdatePlan);
-                    tx.sanitized_diagnostic_summary = Some(format!("Błąd ścieżki staging: {e}"));
-                    let _ = tx.transition_to(UpdateStateId::FailedPreApply);
-                    let _ = tx.save_to_dir(base_dir);
-                    return Err(UpdaterError::Io(format!("Błąd ścieżki staging: {e}")));
-                }
-            };
-            let norm_rel = match validate_and_normalize_relative_path(rel) {
-                Ok(n) => n,
-                Err(e) => {
-                    let _ = std::fs::remove_dir_all(&staging);
-                    tx.failure_stage = Some(UpdateStateId::BuildingUpdatePlan);
-                    tx.sanitized_diagnostic_summary =
-                        Some(format!("Niepoprawna ścieżka w stagingu: {e}"));
-                    let _ = tx.transition_to(UpdateStateId::FailedPreApply);
-                    let _ = tx.save_to_dir(base_dir);
-                    return Err(e);
-                }
-            };
-            let meta = match entry.metadata() {
-                Ok(m) => m,
-                Err(e) => {
-                    let _ = std::fs::remove_dir_all(&staging);
-                    tx.failure_stage = Some(UpdateStateId::BuildingUpdatePlan);
-                    tx.sanitized_diagnostic_summary =
-                        Some(format!("Błąd metadanych pliku stagingu: {e}"));
-                    let _ = tx.transition_to(UpdateStateId::FailedPreApply);
-                    let _ = tx.save_to_dir(base_dir);
-                    return Err(UpdaterError::Io(format!(
-                        "Błąd metadanych pliku stagingu: {e}"
-                    )));
-                }
-            };
-            let bytes = match std::fs::read(entry.path()) {
-                Ok(b) => b,
-                Err(e) => {
-                    let _ = std::fs::remove_dir_all(&staging);
-                    tx.failure_stage = Some(UpdateStateId::BuildingUpdatePlan);
-                    tx.sanitized_diagnostic_summary =
-                        Some(format!("Błąd odczytu pliku ze stagingu: {e}"));
-                    let _ = tx.transition_to(UpdateStateId::FailedPreApply);
-                    let _ = tx.save_to_dir(base_dir);
-                    return Err(UpdaterError::Io(format!(
-                        "Błąd odczytu pliku ze stagingu: {e}"
-                    )));
-                }
-            };
-            let hash = sha256_hex(&bytes);
-            staging_file_expectations.insert(
-                norm_rel,
-                StagingFileExpectation {
-                    size: meta.len(),
-                    sha256: hash,
-                },
-            );
-        }
-    }
-
-    let tx_record_path = base_dir.join(TRANSACTION_FILE_NAME);
-    let candidate_executable = staging.join("SPLogbook.exe");
-    let result_record_path = base_dir.join(".update_helper_result.json");
-    let diagnostic_log_path = base_dir.join(".update_helper.log");
-
-    let request = WindowsHelperRequest {
-        request_version: CURRENT_HELPER_REQUEST_VERSION,
+        current_exe: current,
+        archive: new,
         attempt_id,
-        transaction_record_path: tx_record_path,
-        installation_root: base_dir.to_path_buf(),
-        current_executable: current.to_path_buf(),
-        candidate_executable,
-        expected_parent_pid: std::process::id(),
-        expected_current_binary_identity: None,
-        installed_version: Some(
-            crate::core::build_info::BuildIdentity::current()
-                .package_version
-                .to_string(),
-        ),
-        expected_target_version: asset.bound_manifest_version().to_string(),
-        expected_target_commit: asset.bound_commit().to_string(),
-        update_management_mode: ManagementMode::SelfManaged,
-        update_plan_identity: plan_identity,
-        plan_digest,
-        health_proof_path: health_ok,
-        parent_process_timeout_seconds: 90,
-        candidate_health_timeout_seconds: 15,
-        result_record_path,
-        diagnostic_log_path,
-        staging_file_expectations,
-        enforce_strict_staging_entries: true,
+        target_version: asset.bound_manifest_version(),
+        target_commit: asset.bound_commit(),
+        asset_sha256: asset.declared_sha256(),
+        declared_size: asset.declared_size(),
+        parent_pid: std::process::id(),
+        relaunch_after_update: true,
+    };
+    let prepared = prepare_windows_portable_update(&update, tx, extract_zip_safe_windows)?;
+    let staging = base_dir.join(windows_helper::STAGING_DIR_NAME);
+
+    let fail = |tx: &mut UpdateTransaction, summary: String, e: UpdaterError| {
+        let _ = std::fs::remove_dir_all(&staging);
+        let _ = std::fs::remove_file(&prepared.request_path);
+        tx.failure_stage = Some(UpdateStateId::Applying);
+        tx.sanitized_diagnostic_summary = Some(summary);
+        let _ = tx.transition_to(UpdateStateId::FailedPostApply);
+        let _ = tx.save_to_dir(base_dir);
+        e
     };
 
-    if let Err(e) = request.validate() {
-        let _ = std::fs::remove_dir_all(&staging);
-        tx.failure_stage = Some(UpdateStateId::BuildingUpdatePlan);
-        tx.sanitized_diagnostic_summary =
-            Some(format!("Walidacja żądania helpera nie powiodła się: {e}"));
-        let _ = tx.transition_to(UpdateStateId::FailedPreApply);
-        let _ = tx.save_to_dir(base_dir);
-        return Err(e);
-    }
-
-    let request_path = staging.join("updater_request.json");
-    if let Err(e) = request.save_atomic(&request_path) {
-        let _ = std::fs::remove_dir_all(&staging);
-        tx.failure_stage = Some(UpdateStateId::BuildingUpdatePlan);
-        tx.sanitized_diagnostic_summary =
-            Some(format!("Zapis żądania helpera nie powiódł się: {e}"));
-        let _ = tx.transition_to(UpdateStateId::FailedPreApply);
-        let _ = tx.save_to_dir(base_dir);
-        return Err(e);
-    }
-
-    // 4. Przejście transakcji do AwaitingApply -> Applying i trwały zapis
-    if let Err(e) = tx.transition_to(UpdateStateId::AwaitingApply) {
-        let _ = std::fs::remove_dir_all(&staging);
-        tx.failure_stage = Some(UpdateStateId::BuildingUpdatePlan);
-        tx.sanitized_diagnostic_summary = Some(format!("Błąd przejścia do AwaitingApply: {e}"));
-        let _ = tx.save_to_dir(base_dir);
-        return Err(e);
-    }
-    if let Err(e) = tx.transition_to(UpdateStateId::Applying) {
-        let _ = std::fs::remove_dir_all(&staging);
-        tx.failure_stage = Some(UpdateStateId::AwaitingApply);
-        tx.sanitized_diagnostic_summary = Some(format!("Błąd przejścia do Applying: {e}"));
-        let _ = tx.save_to_dir(base_dir);
-        return Err(e);
-    }
-    if let Err(e) = tx.save_to_dir(base_dir) {
-        let _ = std::fs::remove_dir_all(&staging);
-        tx.failure_stage = Some(UpdateStateId::Applying);
-        tx.sanitized_diagnostic_summary = Some(format!("Błąd zapisu transakcji w Applying: {e}"));
-        let _ = tx.save_to_dir(base_dir);
-        return Err(e);
-    }
-
-    // 5. Rozstrzygnięcie i walidacja pomocnika (PRIMARY: splogbook-updater.exe, FALLBACK: PowerShell)
+    // Rozstrzygnięcie pomocnika (PRIMARY: splogbook-updater.exe, FALLBACK: PowerShell).
     let base_helper = base_dir.join("splogbook-updater.exe");
     let staging_helper = staging.join("splogbook-updater.exe");
+    let source_helper = [base_helper, staging_helper]
+        .into_iter()
+        .find(|p| p.exists());
 
-    let helper_to_run = if base_helper.exists() {
-        if let Err(e) = validate_native_helper_identity(&base_helper) {
-            let _ = std::fs::remove_dir_all(&staging);
-            tx.failure_stage = Some(UpdateStateId::Applying);
-            tx.sanitized_diagnostic_summary = Some(format!(
-                "Natywny helper w katalogu bazowym jest uszkodzony lub niepoprawny: {e}"
-            ));
-            let _ = tx.transition_to(UpdateStateId::FailedPostApply);
-            let _ = tx.save_to_dir(base_dir);
-            return Err(e);
-        }
-        Some(base_helper)
-    } else if staging_helper.exists() {
-        if let Err(e) = validate_native_helper_identity(&staging_helper) {
-            let _ = std::fs::remove_dir_all(&staging);
-            tx.failure_stage = Some(UpdateStateId::Applying);
-            tx.sanitized_diagnostic_summary = Some(format!(
-                "Natywny helper w stagingu jest uszkodzony lub niepoprawny: {e}"
-            ));
-            let _ = tx.transition_to(UpdateStateId::FailedPostApply);
-            let _ = tx.save_to_dir(base_dir);
-            return Err(e);
-        }
-        Some(staging_helper)
-    } else {
-        None
-    };
-
-    if let Some(ref helper_exe) = helper_to_run {
-        let mut cmd = std::process::Command::new(helper_exe);
-        cmd.arg("--request").arg(&request_path);
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0208);
-        }
+    if let Some(source) = source_helper {
+        let run_helper = validate_native_helper_identity(&source)
+            .and_then(|()| stage_native_helper_copy(base_dir, attempt_id, &source))
+            .and_then(|copy| validate_native_helper_identity(&copy).map(|()| copy))
+            .map_err(|e| {
+                fail(
+                    tx,
+                    format!("Natywny helper jest uszkodzony lub niepoprawny: {e}"),
+                    e,
+                )
+            })?;
+        let mut cmd = std::process::Command::new(&run_helper);
+        cmd.arg("--request")
+            .arg(&prepared.request_path)
+            .current_dir(base_dir)
+            .creation_flags(0x0800_0208);
         cmd.spawn().map_err(|e| {
-            let _ = std::fs::remove_dir_all(&staging);
-            tx.failure_stage = Some(UpdateStateId::Applying);
-            tx.sanitized_diagnostic_summary =
-                Some(format!("Nie udało się uruchomić natywnego helpera: {e}"));
-            let _ = tx.transition_to(UpdateStateId::FailedPostApply);
-            let _ = tx.save_to_dir(base_dir);
-            UpdaterError::Io(format!("Nie udało się uruchomić natywnego helpera: {e}"))
+            fail(
+                tx,
+                format!("Nie udało się uruchomić natywnego helpera: {e}"),
+                UpdaterError::Io(format!("Nie udało się uruchomić natywnego helpera: {e}")),
+            )
         })?;
     } else {
-        let ps_script = generate_powershell_from_request_file(&request_path);
-        let ps_script_path = staging.join("updater_fallback.ps1");
+        let ps_script = generate_powershell_from_request_file(&prepared.request_path);
+        let ps_script_path = base_dir.join(WINDOWS_FALLBACK_SCRIPT_FILENAME);
         std::fs::write(&ps_script_path, ps_script).map_err(|e| {
-            let _ = std::fs::remove_dir_all(&staging);
-            tx.failure_stage = Some(UpdateStateId::Applying);
-            tx.sanitized_diagnostic_summary = Some(format!(
-                "Nie udało się zapisać skryptu PowerShell fallback: {e}"
-            ));
-            let _ = tx.transition_to(UpdateStateId::FailedPostApply);
-            let _ = tx.save_to_dir(base_dir);
-            UpdaterError::Io(format!(
-                "Nie udało się zapisać skryptu fallbacku PowerShell: {e}"
-            ))
+            fail(
+                tx,
+                format!("Nie udało się zapisać skryptu PowerShell fallback: {e}"),
+                UpdaterError::Io(format!(
+                    "Nie udało się zapisać skryptu fallbacku PowerShell: {e}"
+                )),
+            )
         })?;
 
         let mut cmd = std::process::Command::new("powershell.exe");
@@ -5462,24 +5743,21 @@ fn install_via_windows_helper(
             "Bypass",
             "-File",
         ])
-        .arg(&ps_script_path);
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0208);
-        }
+        .arg(&ps_script_path)
+        .current_dir(base_dir)
+        .creation_flags(0x0800_0208);
         cmd.spawn().map_err(|e| {
-            let _ = std::fs::remove_dir_all(&staging);
-            tx.failure_stage = Some(UpdateStateId::Applying);
-            tx.sanitized_diagnostic_summary =
-                Some(format!("Nie udało się uruchomić PowerShell fallback: {e}"));
-            let _ = tx.transition_to(UpdateStateId::FailedPostApply);
-            let _ = tx.save_to_dir(base_dir);
-            UpdaterError::Io(format!("Nie udało się uruchomić fallbacku PowerShell: {e}"))
+            fail(
+                tx,
+                format!("Nie udało się uruchomić PowerShell fallback: {e}"),
+                UpdaterError::Io(format!("Nie udało się uruchomić fallbacku PowerShell: {e}")),
+            )
         })?;
     }
 
-    Ok(())
+    // Blokadę zwalnia pomocnik po zapisaniu wyniku (`release_lock_for_attempt`).
+    let _ = lock_guard.hand_over();
+    Ok(UpdateHandoff::RestartAfterExit)
 }
 
 /// Wynik konsumpcji rezultatu działania pomocnika aktualizacji podczas startu aplikacji.
@@ -5518,15 +5796,8 @@ pub struct UpdateStartupOutcome {
 /// 6. Archiwizuje plik wyniku, zmieniając nazwę na `.update_helper_result.consumed` (zabezpieczenie przed ponowną konsumpcją przy jednoczesnym zachowaniu śladu audytowego).
 /// 7. Zwraca `Ok(Some(UpdateStartupOutcome))`.
 fn cleanup_orphaned_attempt_lock(state_dir: &Path, attempt_id: UpdateAttemptId) {
-    let lock_path = state_dir.join(UPDATE_LOCK_FILENAME);
-    if !lock_path.exists() {
-        return;
-    }
-    if let Ok(bytes) = std::fs::read(&lock_path)
-        && let Ok(record) = serde_json::from_slice::<UpdateLockRecord>(&bytes)
-        && record.attempt_id == attempt_id
-    {
-        let _ = std::fs::remove_file(&lock_path);
+    if let Err(e) = release_lock_for_attempt(state_dir, attempt_id) {
+        log::warn!("update lock of attempt {attempt_id}: {e}");
     }
 }
 
@@ -5681,6 +5952,15 @@ fn consume_delegated_transaction_on_startup_with_env(
         UpdateStateId::Applying | UpdateStateId::LaunchingCandidate | UpdateStateId::AwaitingHealth
     ) {
         return Ok(None);
+    }
+
+    // Odłączony instalator działał z katalogu tymczasowego (H-01); po jego zakończeniu
+    // pobrany plik nie jest już potrzebny.
+    for name in [
+        format!("SPLogbook_Setup_{}.exe", tx.attempt_id),
+        format!("SPLogbook_Setup_{}.msi", tx.attempt_id),
+    ] {
+        let _ = std::fs::remove_file(std::env::temp_dir().join(name));
     }
 
     let identity_result = verify_delegated_post_restart_identity(installation_root, &tx);
@@ -5902,6 +6182,13 @@ pub fn consume_update_result_on_startup(
     // Archiwizacja pliku wyniku do .update_helper_result.consumed (ślad audytowy)
     let consumed_file = installation_root.join(".update_helper_result.consumed");
     let _ = std::fs::rename(&result_file, &consumed_file);
+
+    // Pozostałości przekazania pomocnikowi (B-02): żądanie, skrypt fallbacku, kopia pomocnika
+    // i blokada próby, jeśli pomocnik nie zdążył jej zwolnić.
+    let _ = std::fs::remove_file(installation_root.join(WINDOWS_HELPER_REQUEST_FILENAME));
+    let _ = std::fs::remove_file(installation_root.join(WINDOWS_FALLBACK_SCRIPT_FILENAME));
+    let _ = std::fs::remove_dir_all(installation_root.join(WINDOWS_HELPER_RUN_DIR));
+    cleanup_orphaned_attempt_lock(installation_root, helper_result.attempt_id);
 
     Ok(Some(UpdateStartupOutcome {
         attempt_id: helper_result.attempt_id,
@@ -10169,7 +10456,8 @@ mod tests {
         let install_args = build_msi_install_arguments(msi, log);
         assert_eq!(install_args[0], "/i");
         assert_eq!(install_args[1], msi.to_string_lossy());
-        assert_eq!(install_args[2], "/qn");
+        // D2 (H-01): podstawowy interfejs, by Windows mógł zapytać o UAC (perMachine).
+        assert_eq!(install_args[2], "/qb");
         assert_eq!(install_args[3], "/norestart");
         assert_eq!(install_args[4], "/L*v");
         assert_eq!(install_args[5], log.to_string_lossy());
@@ -10754,5 +11042,179 @@ mod tests {
             .unwrap();
         assert_eq!(saved_tx.current_state, UpdateStateId::FailedPostApply);
         assert_eq!(saved_tx.failure_stage, Some(UpdateStateId::Applying));
+    }
+
+    /// STAGE-V140-S17D: H-01, B-01, B-02.
+    mod s17d {
+        use crate::cloud::updater::{
+            DETACHED_INSTALLER_CREATION_FLAGS, UpdateCheckOutcome, UpdateFileClass, UpdaterError,
+            WINDOWS_HELPER_RUN_DIR, classify_update_path, register_instance_mutex_release,
+            release_instance_mutex_for_installer, spawn_inno_setup_installer_detached,
+        };
+        use std::path::Path;
+
+        #[test]
+        fn equal_version_is_reported_as_up_to_date_not_as_an_error() {
+            let outcome = UpdateCheckOutcome::from_release_result(
+                Err(UpdaterError::AlreadyUpToDate("1.4.0 = 1.4.0".into())),
+                "1.4.0",
+            );
+            assert!(
+                matches!(outcome, UpdateCheckOutcome::UpToDate { ref local } if local == "1.4.0"),
+                "{outcome:?}"
+            );
+            let outcome = UpdateCheckOutcome::from_release_result(
+                Err(UpdaterError::Network("offline".into())),
+                "1.4.0",
+            );
+            assert!(matches!(outcome, UpdateCheckOutcome::Error(ref e) if e.contains("offline")));
+        }
+
+        #[test]
+        fn release_layouts_classify_every_file() {
+            for (path, class) in [
+                ("lib/libhamlib.so.4", UpdateFileClass::ProgramFile),
+                ("lib/libhamlib.so.4.0.7", UpdateFileClass::ProgramFile),
+                ("rigctld", UpdateFileClass::ProgramFile),
+                ("rotctld", UpdateFileClass::ProgramFile),
+                ("README.txt", UpdateFileClass::ReleaseMetadata),
+                (
+                    "THIRD_PARTY_LICENSES/HAMLIB_LICENSE.txt",
+                    UpdateFileClass::ReleaseMetadata,
+                ),
+                ("icon.ico", UpdateFileClass::ProgramFile),
+                (".splogbook-portable", UpdateFileClass::ProgramFile),
+                ("hamlib/bin/rigctld.exe", UpdateFileClass::ProgramFile),
+                ("hamlib/bin/libhamlib-4.dll", UpdateFileClass::ProgramFile),
+                ("hamlib/COPYING.LIB", UpdateFileClass::ProgramFile),
+            ] {
+                assert_eq!(classify_update_path(Path::new(path)), class, "{path}");
+            }
+            // Ochrona danych użytkownika ma pierwszeństwo także w nowych katalogach.
+            for path in [
+                "hamlib/station_config.json",
+                "hamlib/log.db",
+                "databases/x.db",
+            ] {
+                assert!(
+                    matches!(
+                        classify_update_path(Path::new(path)),
+                        UpdateFileClass::UserData | UpdateFileClass::UserConfiguration
+                    ),
+                    "{path}"
+                );
+            }
+            // rigctld/icon.ico tylko w katalogu głównym; nieznane wersje bibliotek odrzucane.
+            for path in ["tools/rigctld", "x/icon.ico", "libfoo.so.4a", "libfoo.so."] {
+                assert_eq!(
+                    classify_update_path(Path::new(path)),
+                    UpdateFileClass::Unknown,
+                    "{path}"
+                );
+            }
+        }
+
+        #[test]
+        fn detached_installer_flags_keep_the_installer_ui_visible() {
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            assert_eq!(
+                DETACHED_INSTALLER_CREATION_FLAGS,
+                DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+            );
+            assert_eq!(DETACHED_INSTALLER_CREATION_FLAGS & CREATE_NO_WINDOW, 0);
+        }
+
+        #[test]
+        fn inno_installer_is_spawned_without_waiting_for_it() {
+            let dir = tempfile::tempdir().unwrap();
+            let done = dir.path().join("installer-finished");
+            #[cfg(windows)]
+            let installer = {
+                let path = dir.path().join("slow_setup.cmd");
+                std::fs::write(
+                    &path,
+                    format!(
+                        "@echo off\r\nping -n 4 127.0.0.1 >nul\r\necho done> \"{}\"\r\n",
+                        done.display()
+                    ),
+                )
+                .unwrap();
+                path
+            };
+            #[cfg(not(windows))]
+            let installer = {
+                use std::os::unix::fs::PermissionsExt;
+                let path = dir.path().join("slow_setup.sh");
+                std::fs::write(
+                    &path,
+                    format!("#!/bin/sh\nsleep 3\necho done > '{}'\n", done.display()),
+                )
+                .unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                path
+            };
+
+            let started = std::time::Instant::now();
+            let pid = spawn_inno_setup_installer_detached(&installer, &dir.path().join("i.log"))
+                .expect("spawn installer");
+            assert!(pid > 0);
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(2),
+                "the app must not wait for the installer (H-01)"
+            );
+            assert!(!done.exists(), "the installer is still running");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !done.exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "installer never finished"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+
+            let missing = spawn_inno_setup_installer_detached(
+                &dir.path().join("missing.exe"),
+                &dir.path().join("i.log"),
+            );
+            assert!(matches!(missing, Err(UpdaterError::InstallFailed(_))));
+        }
+
+        #[test]
+        fn instance_mutex_is_released_once_for_the_installer() {
+            let released = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counter = released.clone();
+            register_instance_mutex_release(Box::new(move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+            assert!(release_instance_mutex_for_installer());
+            assert!(!release_instance_mutex_for_installer());
+            assert_eq!(released.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+
+        #[test]
+        fn helper_runs_from_a_copy_outside_the_files_it_replaces() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let source = root.join("splogbook-updater.exe");
+            std::fs::write(&source, b"MZ helper").unwrap();
+            let stale = root.join(WINDOWS_HELPER_RUN_DIR).join("old-attempt");
+            std::fs::create_dir_all(&stale).unwrap();
+            std::fs::write(stale.join("splogbook-updater.exe"), b"old").unwrap();
+
+            let attempt = crate::cloud::updater::UpdateAttemptId::generate();
+            let copy =
+                super::super::stage_native_helper_copy(root, attempt, &source).expect("copy");
+            assert_eq!(
+                copy,
+                root.join(WINDOWS_HELPER_RUN_DIR)
+                    .join(attempt.as_file_component())
+                    .join("splogbook-updater.exe")
+            );
+            assert_eq!(std::fs::read(&copy).unwrap(), b"MZ helper");
+            assert!(!stale.exists(), "leftovers of earlier attempts are removed");
+            assert_ne!(copy, source);
+        }
     }
 }

@@ -26,11 +26,14 @@ use std::time::{Duration, Instant};
 use crate::cloud::updater::UpdaterError;
 use crate::cloud::updater::attempt_id::UpdateAttemptId;
 use crate::cloud::updater::health::{DEFAULT_HEALTH_PROOF_MAX_AGE_SECS, HealthProof};
+use crate::cloud::updater::helper_protocol::validate_and_normalize_relative_path;
 use crate::cloud::updater::helper_protocol::{
     HealthResultKind, HelperResultCategory, RollbackResultKind, WindowsHelperExitCode,
     WindowsHelperRequest, WindowsHelperResult,
 };
 use crate::cloud::updater::is_protected_user_path;
+use crate::cloud::updater::lock::release_lock_for_attempt;
+use crate::cloud::updater::process::{ProcessState, image_matches, process_state};
 use crate::cloud::updater::sha256_hex;
 use crate::cloud::updater::state::UpdateStateId;
 use crate::cloud::updater::transaction::UpdateTransaction;
@@ -247,7 +250,12 @@ pub trait ProcessMonitor: Send + Sync {
     ) -> Result<bool, WindowsHelperExitCode>;
 }
 
-/// Standardowy monitor procesów Windows oparty na `tasklist.exe` bez użycia powłoki.
+/// Standardowy monitor procesów oparty na API systemu (B-02).
+///
+/// Na Windows: `OpenProcess` / `GetExitCodeProcess` / `QueryFullProcessImageNameW`, bez
+/// `tasklist.exe` i bez parsowania tekstu zależnego od języka systemu. Proces, który działa
+/// pod oczekiwanym PID z inną nazwą programu albo którego nie da się zbadać, oznacza ponownie
+/// użyty PID: wynik `ParentProcessIdentityMismatch` (fail-closed).
 #[derive(Debug, Default)]
 pub struct SystemProcessMonitor;
 
@@ -257,57 +265,14 @@ impl ProcessMonitor for SystemProcessMonitor {
         pid: u32,
         expected_image: &str,
     ) -> Result<bool, WindowsHelperExitCode> {
-        #[cfg(target_os = "windows")]
-        {
-            // tasklist /FI "PID eq <pid>" /FO CSV /NH
-            let output = Command::new("tasklist.exe")
-                .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-                .output()
-                .map_err(|_| WindowsHelperExitCode::PersistenceFailed)?;
-
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let trimmed = stdout.trim();
-
-            if trimmed.is_empty() || trimmed.contains("INFO:") {
-                return Ok(false);
+        match process_state(pid) {
+            Ok(ProcessState::Exited) => Ok(false),
+            Ok(ProcessState::Running {
+                image_name: Some(image),
+            }) if image_matches(&image, expected_image) => Ok(true),
+            Ok(ProcessState::Running { .. }) | Err(_) => {
+                Err(WindowsHelperExitCode::ParentProcessIdentityMismatch)
             }
-
-            // Parsowanie CSV: "image_name","pid","session_name","session_num","mem_usage"
-            let expected_lower = expected_image.to_ascii_lowercase();
-            for line in trimmed.lines() {
-                let parts: Vec<&str> = line.split(',').collect();
-                if let Some(image_part) = parts.first() {
-                    let image_clean = image_part.trim_matches('"').to_ascii_lowercase();
-                    if image_clean == expected_lower {
-                        return Ok(true);
-                    } else if !image_clean.is_empty() {
-                        // PID został ponownie użyty przez obcy proces
-                        return Err(WindowsHelperExitCode::ParentProcessIdentityMismatch);
-                    }
-                }
-            }
-
-            Ok(false)
-        }
-
-        #[cfg(not(target_os = "windows"))]
-        {
-            let proc_path = std::path::PathBuf::from(format!("/proc/{pid}"));
-            if !proc_path.exists() {
-                return Ok(false);
-            }
-
-            // Opcjonalne sprawdzenie nazwy procesu w comm
-            let comm_path = proc_path.join("comm");
-            if let Ok(comm) = fs::read_to_string(comm_path) {
-                let comm_trimmed = comm.trim().to_ascii_lowercase();
-                let exp_trimmed = expected_image.to_ascii_lowercase();
-                if !comm_trimmed.contains(&exp_trimmed) && !exp_trimmed.contains(&comm_trimmed) {
-                    return Err(WindowsHelperExitCode::ParentProcessIdentityMismatch);
-                }
-            }
-
-            Ok(true)
         }
     }
 }
@@ -350,6 +315,18 @@ pub trait CandidateLauncher: Send + Sync {
         expected_version: &str,
         expected_commit: &str,
     ) -> Result<Box<dyn HelperCandidateChild>, WindowsHelperExitCode>;
+
+    /// Uruchamia program ponownie po zakończeniu aktualizacji (B-01, B-02), bez argumentów
+    /// diagnostycznych. `wait_for_pid` każe nowej instancji poczekać na zakończenie procesu
+    /// o tym PID. Domyślnie nic nie robi: testy nie uruchamiają GUI.
+    fn relaunch_application(
+        &self,
+        executable: &Path,
+        wait_for_pid: Option<u32>,
+    ) -> Result<(), WindowsHelperExitCode> {
+        let _ = (executable, wait_for_pid);
+        Ok(())
+    }
 }
 
 /// Standardowy launcher procesów kandydata.
@@ -384,6 +361,32 @@ impl CandidateLauncher for SystemCandidateLauncher {
 
         Ok(Box::new(SystemCandidateChild(child)))
     }
+
+    fn relaunch_application(
+        &self,
+        executable: &Path,
+        wait_for_pid: Option<u32>,
+    ) -> Result<(), WindowsHelperExitCode> {
+        let mut cmd = Command::new(executable);
+        if let Some(pid) = wait_for_pid {
+            cmd.arg(crate::cloud::updater::WAIT_FOR_PID_ARG)
+                .arg(pid.to_string());
+        }
+        if let Some(dir) = executable.parent() {
+            cmd.current_dir(dir);
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(crate::cloud::updater::DETACHED_INSTALLER_CREATION_FLAGS);
+        }
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|_| WindowsHelperExitCode::CandidateLaunchFailedRollbackSucceeded)
+    }
 }
 
 /// Abstrakcja operacji plikowych pomocnika umożliwiająca wstrzykiwanie awarii w testach (fault injection).
@@ -417,6 +420,7 @@ pub struct WindowsHelperEngine<'a> {
     candidate_launcher: &'a dyn CandidateLauncher,
     file_ops: &'a dyn HelperFileOperations,
     journal: HelperOperationJournal,
+    parent_exited: bool,
 }
 
 impl<'a> WindowsHelperEngine<'a> {
@@ -448,11 +452,52 @@ impl<'a> WindowsHelperEngine<'a> {
             candidate_launcher,
             file_ops,
             journal,
+            parent_exited: false,
         }
     }
 
     /// Wykonuje pełny bezpieczny cykl aktualizacji pomocnika Windows.
+    ///
+    /// Po zapisaniu wyniku pomocnik zwalnia przekazaną mu blokadę aktualizacji (B-02), a gdy
+    /// żądanie tego chce, uruchamia program ponownie: po sukcesie oraz po zweryfikowanym
+    /// rollbacku, zawsze dopiero po zamknięciu procesu macierzystego.
     pub fn execute(&mut self) -> (WindowsHelperExitCode, WindowsHelperResult) {
+        let (code, result) = self.execute_steps();
+        self.finish(&result);
+        (code, result)
+    }
+
+    /// Zwalnia blokadę próby i uruchamia program ponownie, jeśli to bezpieczne.
+    fn finish(&self, result: &WindowsHelperResult) {
+        let root = &self.request.installation_root;
+        match release_lock_for_attempt(root, self.request.attempt_id) {
+            Ok(true) => self.log_diagnostic("Zwolniono blokadę aktualizacji tej próby"),
+            Ok(false) => {}
+            Err(e) => self.log_diagnostic(&format!("Nie zwolniono blokady aktualizacji: {e}")),
+        }
+
+        if !self.request.relaunch_after_update
+            || !self.parent_exited
+            || result.manual_recovery_required
+        {
+            return;
+        }
+        let executable = &self.request.current_executable;
+        match self
+            .candidate_launcher
+            .relaunch_application(executable, None)
+        {
+            Ok(()) => {
+                self.log_diagnostic(&format!("Uruchomiono ponownie {}", executable.display()));
+            }
+            Err(code) => self.log_diagnostic(&format!(
+                "Nie udało się uruchomić ponownie {}: {code:?}",
+                executable.display()
+            )),
+        }
+    }
+
+    fn execute_steps(&mut self) -> (WindowsHelperExitCode, WindowsHelperResult) {
         self.log_diagnostic("Rozpoczęcie procedury pomocnika Windows M3-B");
 
         // 1. Walidacja żądania
@@ -565,6 +610,7 @@ impl<'a> WindowsHelperEngine<'a> {
                 ),
             );
         }
+        self.parent_exited = true;
 
         // 4. Kopia zapasowa plików replace_files przed modyfikacją
         self.log_diagnostic("Tworzenie kopii zapasowej podmienianych plików programu w .rollback");
@@ -795,34 +841,35 @@ impl<'a> WindowsHelperEngine<'a> {
             }
         }
 
-        // 5. Ścisła kontrola nieplanowanych plików w stagingu jeśli polityka wymaga
-        if self.request.enforce_strict_staging_entries {
-            let cand_rel = &self.request.update_plan_identity.candidate_executable;
-            if staging_dir.exists()
-                && let Ok(entries) = fs::read_dir(&staging_dir)
-            {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_file() {
-                        let file_name = entry.file_name();
-                        let name_str = file_name.to_string_lossy();
-                        let is_planned = self
-                            .request
-                            .update_plan_identity
-                            .ordered_replace_entries
-                            .iter()
-                            .any(|r| r == &*name_str)
-                            || self
-                                .request
-                                .update_plan_identity
-                                .ordered_create_entries
-                                .iter()
-                                .any(|r| r == &*name_str)
-                            || &*name_str == cand_rel;
-                        if !is_planned {
-                            return Err(WindowsHelperExitCode::UnsafePath);
-                        }
-                    }
+        // 5. Ścisła kontrola stagingu (B-02): każdy plik, także w podkatalogach, musi należeć
+        // do planu. Kopie plików zachowywanych (Preserve, np. README.md, LICENSE) leżą w
+        // stagingu legalnie; żądanie pomocnika leży poza stagingiem.
+        if self.request.enforce_strict_staging_entries && staging_dir.exists() {
+            let identity = &self.request.update_plan_identity;
+            let planned: std::collections::BTreeSet<&str> = identity
+                .ordered_replace_entries
+                .iter()
+                .chain(&identity.ordered_create_entries)
+                .chain(&identity.ordered_preserve_entries)
+                .map(String::as_str)
+                .chain(std::iter::once(identity.candidate_executable.as_str()))
+                .collect();
+            for entry in walkdir::WalkDir::new(&staging_dir).min_depth(1) {
+                let entry = entry.map_err(|_| WindowsHelperExitCode::UnsafePath)?;
+                if entry.path_is_symlink() {
+                    return Err(WindowsHelperExitCode::UnsafePath);
+                }
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let rel = entry
+                    .path()
+                    .strip_prefix(&staging_dir)
+                    .map_err(|_| WindowsHelperExitCode::UnsafePath)?;
+                let norm = validate_and_normalize_relative_path(rel)
+                    .map_err(|_| WindowsHelperExitCode::UnsafePath)?;
+                if !planned.contains(norm.as_str()) {
+                    return Err(WindowsHelperExitCode::UnsafePath);
                 }
             }
         }
@@ -1478,6 +1525,7 @@ mod tests {
             diagnostic_log_path: root.join("helper_test.log"),
             staging_file_expectations: std::collections::BTreeMap::new(),
             enforce_strict_staging_entries: false,
+            relaunch_after_update: false,
         };
 
         (dir, req)
@@ -1836,5 +1884,26 @@ mod tests {
 
         let res = validate_native_helper_identity(&helper);
         assert!(matches!(res, Err(UpdaterError::SafetyGate(msg)) if msg.contains("e_lfanew")));
+    }
+
+    #[test]
+    fn system_process_monitor_reads_process_state_from_the_os() {
+        let monitor = SystemProcessMonitor;
+        let exe = std::env::current_exe().unwrap();
+        let own_name = exe.file_name().unwrap().to_string_lossy().into_owned();
+
+        assert_eq!(
+            monitor.is_process_running(std::process::id(), &own_name),
+            Ok(true)
+        );
+        // Ten sam PID z inną nazwą programu = PID użyty ponownie przez obcy proces.
+        assert_eq!(
+            monitor.is_process_running(std::process::id(), "SPLogbook.exe"),
+            Err(WindowsHelperExitCode::ParentProcessIdentityMismatch)
+        );
+        assert_eq!(
+            monitor.is_process_running(0xFFFF_FFFE, "SPLogbook.exe"),
+            Ok(false)
+        );
     }
 }

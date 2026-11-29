@@ -1684,6 +1684,7 @@
   "db_reopen.memory_only_hint": "Nur-Arbeitsspeicher-Modus: QSOs werden nicht auf dem Datenträger gespeichert und gehen beim Beenden des Programms verloren.",
   "db_reopen.retry": "Erneut versuchen",
   "updater.downloaded_restart": "✅ Update heruntergeladen und verifiziert. Die Anwendung wird neu gestartet…",
+  "updater.installer_started": "✅ Das Update-Installationsprogramm wurde gestartet. Die Anwendung wird geschlossen — starten Sie SPLogbook nach Abschluss der Installation erneut.",
   "updater.install_failed": "❌ Installation fehlgeschlagen: {err}",
   "profile.switched_station": "Aktives Stationsprofil umgeschaltet auf: {name}",
   "profile.switched_journal": "Aktives Logbuchprofil umgeschaltet auf: {name}",

@@ -1,5 +1,16 @@
 //! Application update state.
 
+/// Wynik instalacji aktualizacji przekazany z zadania w tle do GUI (M-08).
+///
+/// O zamknięciu aplikacji decyduje jawne pole, a nie treść komunikatu (np. jego emoji).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateInstallOutcome {
+    /// Komunikat dla operatora.
+    pub message: String,
+    /// Czy aplikacja ma się teraz zamknąć, by pomocnik lub instalator dokończył aktualizację.
+    pub close_application: bool,
+}
+
 /// State for update checks, changelog display, and binary installation.
 #[derive(Default)]
 pub struct UpdateState {
@@ -10,7 +21,7 @@ pub struct UpdateState {
         Option<std::sync::mpsc::Receiver<crate::cloud::updater::UpdateCheckOutcome>>,
     pub update_available: Option<crate::cloud::updater::LatestRelease>,
     pub update_install_status: Option<String>,
-    pub update_install_rx: Option<std::sync::mpsc::Receiver<String>>,
+    pub update_install_rx: Option<std::sync::mpsc::Receiver<UpdateInstallOutcome>>,
     pub pending_restart: bool,
     /// Droga aktualizacji tej instalacji, wykrywana przy pierwszym otwarciu okna.
     pub delivery: Option<crate::cloud::updater::UpdateDelivery>,

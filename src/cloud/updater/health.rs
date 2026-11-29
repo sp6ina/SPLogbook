@@ -88,6 +88,42 @@ impl HealthProof {
         )
     }
 
+    /// Dowód zdrowia dla `--check-health-startup` (B-03).
+    ///
+    /// Wersja i commit pochodzą wyłącznie z tożsamości skompilowanej w uruchomionej binarce.
+    /// Wartości `--expected-version` i `--expected-commit` służą tylko do porównania: przy
+    /// rozbieżności dowód nie powstaje, więc binarka, której updater nie podmienił, nie może
+    /// potwierdzić nieudanej aktualizacji.
+    pub fn for_startup_check(
+        attempt_id: UpdateAttemptId,
+        identity: &crate::core::build_info::BuildIdentity,
+        expected_version: Option<&str>,
+        expected_commit: Option<&str>,
+        installation_type: InstallationType,
+    ) -> Result<Self, UpdaterError> {
+        if let Some(expected) = expected_version
+            && expected != identity.package_version
+        {
+            return Err(UpdaterError::SafetyGate(format!(
+                "Uruchomiona binarka ma wersję '{}', oczekiwano '{expected}'",
+                identity.package_version
+            )));
+        }
+        if let Some(expected) = expected_commit
+            && expected != identity.git_commit_hash
+        {
+            return Err(UpdaterError::SafetyGate(format!(
+                "Uruchomiona binarka pochodzi z commita '{}', oczekiwano '{expected}'",
+                identity.git_commit_hash
+            )));
+        }
+        Ok(Self::from_build_identity(
+            attempt_id,
+            identity,
+            installation_type,
+        ))
+    }
+
     /// Dokonuje pełnej walidacji dowodu zdrowia względem parametrów aktywnej transakcji.
     ///
     /// Weryfikuje:
@@ -346,6 +382,69 @@ mod tests {
             .validate(&attempt, "1.2.1", "abcdef123456", 15)
             .expect_err("przestarzały dowód zdrowia musi zostać odrzucony");
         assert!(matches!(err, UpdaterError::SafetyGate(_)));
+    }
+
+    #[test]
+    fn startup_check_proof_uses_only_the_compiled_identity() {
+        let identity = crate::core::build_info::BuildIdentity::current();
+        let attempt = UpdateAttemptId::generate();
+
+        let proof = HealthProof::for_startup_check(
+            attempt,
+            identity,
+            None,
+            None,
+            InstallationType::WindowsPortableZip,
+        )
+        .expect("no expectations");
+        assert_eq!(proof.target_version, identity.package_version);
+        assert_eq!(proof.target_commit, identity.git_commit_hash);
+        assert!(
+            proof
+                .validate(&attempt, "9.9.9", identity.git_commit_hash, 15)
+                .is_err(),
+            "a proof from this binary cannot confirm version 9.9.9"
+        );
+
+        let matching = HealthProof::for_startup_check(
+            attempt,
+            identity,
+            Some(identity.package_version),
+            Some(identity.git_commit_hash),
+            InstallationType::LinuxPortableTarGz,
+        )
+        .expect("matching expectations");
+        assert!(
+            matching
+                .validate(
+                    &attempt,
+                    identity.package_version,
+                    identity.git_commit_hash,
+                    15
+                )
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn startup_check_refuses_expected_identity_that_differs_from_the_binary() {
+        let identity = crate::core::build_info::BuildIdentity::current();
+        let attempt = UpdateAttemptId::generate();
+        for (version, commit) in [
+            (Some("9.9.9"), None),
+            (None, Some("0000000")),
+            (Some("9.9.9"), Some("0000000")),
+        ] {
+            let err = HealthProof::for_startup_check(
+                attempt,
+                identity,
+                version,
+                commit,
+                InstallationType::WindowsPortableZip,
+            )
+            .expect_err("spoofed expectations must be refused");
+            assert!(matches!(err, UpdaterError::SafetyGate(_)));
+        }
     }
 
     #[test]

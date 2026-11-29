@@ -1684,6 +1684,7 @@
   "db_reopen.memory_only_hint": "Praca tylko w pamięci RAM: łączności nie zostaną zapisane na dysku i znikną po zamknięciu programu.",
   "db_reopen.retry": "Ponów",
   "updater.downloaded_restart": "✅ Aktualizacja pobrana i zweryfikowana. Aplikacja zostanie zamknięta i uruchomiona ponownie…",
+  "updater.installer_started": "✅ Uruchomiono instalator aktualizacji. Aplikacja zostanie zamknięta — po zakończeniu instalacji uruchom SPLogbook ponownie.",
   "updater.install_failed": "❌ Instalacja nie powiodła się: {err}",
   "profile.switched_station": "Przełączono aktywny profil stacji na: {name}",
   "profile.switched_journal": "Przełączono aktywny profil dziennika na: {name}",

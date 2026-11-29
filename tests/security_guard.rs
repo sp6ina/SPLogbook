@@ -3023,6 +3023,7 @@ fn m3_b_windows_updater_protects_user_databases_and_configs_guard() {
             diagnostic_log_path: PathBuf::from("C:\\SPLogbook\\.update.log"),
             staging_file_expectations: std::collections::BTreeMap::new(),
             enforce_strict_staging_entries: false,
+            relaunch_after_update: false,
         };
 
         assert!(
@@ -3131,6 +3132,7 @@ fn m3_b_stability_100_iterations_protocol_and_path_guards() {
             diagnostic_log_path: root.join(".update_helper.log"),
             staging_file_expectations: std::collections::BTreeMap::new(),
             enforce_strict_staging_entries: false,
+            relaunch_after_update: false,
         };
 
         // 1. Serialization roundtrip
@@ -3303,6 +3305,7 @@ fn m3_b_stability_50_iterations_health_proof_and_rollback() {
             diagnostic_log_path: root.join(".update_helper.log"),
             staging_file_expectations: std::collections::BTreeMap::new(),
             enforce_strict_staging_entries: false,
+            relaunch_after_update: false,
         };
 
         let monitor = DeadProcessMonitor;
@@ -3482,6 +3485,7 @@ fn m3_b_stability_20_iterations_helper_parity_and_e2e_cycle() {
             diagnostic_log_path: root.join(".update_helper.log"),
             staging_file_expectations: std::collections::BTreeMap::new(),
             enforce_strict_staging_entries: false,
+            relaunch_after_update: false,
         };
 
         // 1. Native Windows Helper execution
@@ -4616,6 +4620,11 @@ fn m3_d_inno_setup_update_delegation_guard() {
         args.contains(&"/NORESTART".to_string()),
         "Flaga /NORESTART jest bezwzględnie wymagana"
     );
+    assert!(
+        args.contains(&"/CLOSEAPPLICATIONS".to_string())
+            && args.contains(&"/SUPPRESSMSGBOXES".to_string()),
+        "D2: odłączony instalator nie może czekać na AppMutex ani na modalne okno"
+    );
     assert!(args.iter().any(|a| a.starts_with("/LOG=")));
 
     let updater_code = fs::read_to_string("src/cloud/updater.rs").expect("src/cloud/updater.rs");
@@ -4769,8 +4778,18 @@ fn m3_d_stability_50_iterations_conflict_and_update_models() {
     for i in 0..50 {
         let setup_path = PathBuf::from(format!(r"C:\Temp\Setup_{i}\SPLogbook-Setup.log"));
         let args = build_inno_setup_arguments(&setup_path);
-        assert_eq!(args.len(), 3);
-        assert_eq!(args[1], "/NORESTART");
+        // D2 (H-01): instalator odłączony zamyka aplikację przez Restart Manager i nie
+        // pokazuje modalnych okien.
+        assert_eq!(
+            args,
+            [
+                "/SILENT".to_string(),
+                "/NORESTART".to_string(),
+                "/SUPPRESSMSGBOXES".to_string(),
+                "/CLOSEAPPLICATIONS".to_string(),
+                format!("/LOG={}", setup_path.display()),
+            ]
+        );
 
         assert_eq!(
             InstallationType::WindowsInnoSetup.management_mode(),
@@ -5133,9 +5152,19 @@ fn m3_e_stability_100_iterations_msi_matrix_guard() {
         let msi_path = Path::new(r"C:\Temp\SPLogbook.msi");
         let log_path = Path::new(r"C:\Temp\install.log");
         let inst_args = build_msi_install_arguments(msi_path, log_path);
-        assert_eq!(inst_args[0], "/i");
-        assert_eq!(inst_args[2], "/qn");
-        assert_eq!(inst_args[3], "/norestart");
+        // D2 (H-01): `/qb` pozwala Windows zapytać o UAC dla pakietu perMachine.
+        assert_eq!(
+            inst_args,
+            [
+                "/i".to_string(),
+                msi_path.to_string_lossy().to_string(),
+                "/qb".to_string(),
+                "/norestart".to_string(),
+                "/L*v".to_string(),
+                log_path.to_string_lossy().to_string(),
+            ]
+        );
+        assert!(!inst_args.iter().any(|a| a == "/qn"));
 
         let rep_args = build_msi_repair_arguments(msi_path, log_path);
         assert_eq!(rep_args[0], "/fa");

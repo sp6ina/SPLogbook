@@ -1684,6 +1684,7 @@
   "db_reopen.memory_only_hint": "Memory-only mode: QSOs are not saved to disk and are lost when the program closes.",
   "db_reopen.retry": "Retry",
   "updater.downloaded_restart": "✅ Update downloaded and verified. The application will close and restart…",
+  "updater.installer_started": "✅ The update installer has started. The application will close — start SPLogbook again when the installation finishes.",
   "updater.install_failed": "❌ Installation failed: {err}",
   "profile.switched_station": "Switched active station profile to: {name}",
   "profile.switched_journal": "Switched active logbook profile to: {name}",
