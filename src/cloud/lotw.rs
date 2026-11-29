@@ -428,6 +428,8 @@ pub enum LotwError {
     InvalidDateFormat(String),
     Network(String),
     AuthFailed,
+    /// Status HTTP inny niż 200 — raport nie jest dowodem potwierdzeń (B-11).
+    HttpStatus(u16),
     UnknownResponse(String),
 }
 
@@ -439,6 +441,7 @@ impl std::fmt::Display for LotwError {
             }
             Self::Network(msg) => write!(f, "LoTW network error: {msg}"),
             Self::AuthFailed => write!(f, "Błąd logowania do LoTW: Nieprawidłowy login lub hasło."),
+            Self::HttpStatus(code) => write!(f, "Serwer LoTW odrzucił zapytanie (HTTP {code})"),
             Self::UnknownResponse(msg) => write!(f, "Nieznana odpowiedź z serwera LoTW: {msg}"),
         }
     }
@@ -502,16 +505,14 @@ impl LotwClient {
             ("login", self.username.as_str()),
             ("password", self.password.as_str()),
         ];
+        params.extend_from_slice(LOTW_REPORT_QUERY);
         let validated_date;
         if let Some(since) = since_date {
             validated_date = Self::validate_date(since)?;
             params.push(("qso_qslsince", validated_date.as_str()));
         }
-        let url = reqwest::Url::parse_with_params(
-            "https://lotw.arrl.org/lotwuser/lotwreport.adi",
-            &params,
-        )
-        .map_err(|e| LotwError::Network(e.to_string()))?;
+        let url = reqwest::Url::parse_with_params(LOTW_REPORT_ENDPOINT, &params)
+            .map_err(|e| LotwError::Network(e.to_string()))?;
 
         Ok(url.to_string())
     }
@@ -553,19 +554,36 @@ pub async fn download_lotw_report(
     password: &str,
     since_date: Option<&str>,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    download_lotw_report_from(LOTW_REPORT_ENDPOINT, username, password, since_date).await
+}
+
+/// Oficjalny endpoint raportu QSO/QSL LoTW (developer query).
+pub const LOTW_REPORT_ENDPOINT: &str = "https://lotw.arrl.org/lotwuser/lotwreport.adi";
+
+/// Parametry zapytania obowiązkowe według dokumentacji LoTW (B-11): bez `qso_query=1` raport
+/// nie zawiera rekordów QSO, a `qso_qsl=yes` ogranicza go do potwierdzeń.
+pub const LOTW_REPORT_QUERY: &[(&str, &str)] = &[("qso_query", "1"), ("qso_qsl", "yes")];
+
+/// Wspólna ścieżka pobierania raportu; produkcja woła ją wyłącznie z [`LOTW_REPORT_ENDPOINT`].
+async fn download_lotw_report_from(
+    endpoint: &str,
+    username: &str,
+    password: &str,
+    since_date: Option<&str>,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     use crate::core::http::{SecretUrl, http_client_no_redirect, retry_async};
 
     let client = http_client_no_redirect(30);
 
     let mut query: Vec<(&str, &str)> = vec![("login", username), ("password", password)];
+    query.extend_from_slice(LOTW_REPORT_QUERY);
     let validated;
     if let Some(since) = since_date {
         validated = LotwClient::validate_date(since)?;
         query.push(("qso_qslsince", validated.as_str()));
     }
 
-    let secret_url =
-        SecretUrl::parse_with_params("https://lotw.arrl.org/lotwuser/lotwreport.adi", &query)?;
+    let secret_url = SecretUrl::parse_with_params(endpoint, &query)?;
 
     let resp = retry_async(
         || {
@@ -583,23 +601,65 @@ pub async fn download_lotw_report(
         3,
     )
     .await?;
-    let text = resp.text().await?;
+    let status = resp.status().as_u16();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+            let sanitized = crate::core::http::sanitize_network_error(&e);
+            LotwClient::redact_credentials(&sanitized).into()
+        })?;
 
-    if text.contains("ARRL Logbook of the World")
-        || text.contains("<EOH>")
-        || text.contains("<eoh>")
-    {
-        Ok(text)
-    } else if text.contains("Password") || text.contains("Unknown Username") {
-        Err(Box::new(LotwError::AuthFailed))
-    } else {
-        let err_snippet = text.chars().take(200).collect::<String>();
-        let redacted = LotwClient::redact_credentials(&err_snippet);
-        Err(Box::new(LotwError::UnknownResponse(redacted)))
+    match classify_lotw_report(status, &text) {
+        Ok(()) => Ok(text),
+        Err(LotwError::UnknownResponse(snippet)) => Err(Box::new(LotwError::UnknownResponse(
+            crate::cloud::eqsl::redact_secret(&snippet, password),
+        ))),
+        Err(error) => Err(Box::new(error)),
     }
 }
 
+/// Fragmenty strony błędnego logowania LoTW (porównywane bez rozróżniania wielkości liter).
+/// Strona ma tytuł „ARRL Logbook of the World”, więc tytuł nie jest dowodem sukcesu.
+const LOTW_AUTH_FAILURE_MARKERS: &[&str] = &[
+    "username/password incorrect",
+    "password incorrect",
+    "incorrect password",
+    "unknown username",
+    "type=\"password\"",
+    "type='password'",
+    "type=password",
+];
+
+/// Ocenia odpowiedź raportu LoTW (B-11). Sukces wymaga HTTP 200 i nagłówka ADIF zakończonego
+/// `<EOH>`. Strona logowania i każda inna strona HTML są błędem, sprawdzanym przed `<EOH>`
+/// i tylko w części przed nagłówkiem ADIF (rekordy nie mogą udawać błędu).
+pub fn classify_lotw_report(status: u16, text: &str) -> Result<(), LotwError> {
+    if status != 200 {
+        return Err(LotwError::HttpStatus(status));
+    }
+    let lower = text.to_ascii_lowercase();
+    let eoh = lower.find("<eoh>");
+    let header = eoh.map_or(lower.as_str(), |end| &lower[..end]);
+    if LOTW_AUTH_FAILURE_MARKERS
+        .iter()
+        .any(|marker| header.contains(marker))
+    {
+        return Err(LotwError::AuthFailed);
+    }
+    if header.contains("<html") || header.contains("<!doctype") || eoh.is_none() {
+        let excerpt: String = text.trim().chars().take(200).collect();
+        return Err(LotwError::UnknownResponse(LotwClient::redact_credentials(
+            &excerpt,
+        )));
+    }
+    Ok(())
+}
+
 /// Parsuje raport ADIF z LoTW i wyciąga potwierdzone łączności.
+///
+/// B-11: potwierdzeniem jest wyłącznie rekord z `QSL_RCVD=Y` albo `LOTW_QSL_RCVD=Y`; zapytanie
+/// `qso_qsl=yes` zwraca tylko takie rekordy, a ten filtr jest obroną w głąb.
 ///
 /// F20-R4: the received date is, in order, `LOTW_QSLRDATE`, the date part of
 /// `APP_LoTW_RXQSL` (both resolved by the ADIF import), then `QSLRDATE` when the report says
@@ -609,6 +669,11 @@ pub fn parse_lotw_confirmations(adif: &str) -> Vec<LotwConfirmation> {
     let qsos = crate::core::adif::parse_adif(adif);
 
     for qso in qsos {
+        let confirmed = qso.qsl_rcvd.trim().eq_ignore_ascii_case("Y")
+            || qso.lotw_qsl_rcvd.trim().eq_ignore_ascii_case("Y");
+        if !confirmed {
+            continue;
+        }
         let rdate = qso.lotw_qslrdate.or_else(|| {
             if qso.qsl_rcvd.trim().eq_ignore_ascii_case("Y") {
                 qso.qsl_rcvd_date
@@ -712,7 +777,8 @@ mod tests {
 
     #[test]
     fn test_parse_lotw_adif() {
-        let adif = "<CALL:6>SP6INA<BAND:3>20M<MODE:2>CW<QSO_DATE:8>20260920<TIME_ON:6>120000<APP_LOTW_QSL:1>Y<APP_LOTW_RXQSL:8>20260920<EOR>";
+        // A LoTW QSL record: the report marks the confirmation with QSL_RCVD=Y.
+        let adif = "<CALL:6>SP6INA<BAND:3>20M<MODE:2>CW<QSO_DATE:8>20260920<TIME_ON:6>120000<QSL_RCVD:1>Y<APP_LOTW_RXQSL:8>20260920<EOR>";
         let confs = parse_lotw_confirmations(adif);
         assert_eq!(confs.len(), 1);
         assert_eq!(confs[0].callsign, "SP6INA");
@@ -723,8 +789,10 @@ mod tests {
     }
 
     fn rdate_of(fields: &str) -> Option<String> {
+        // LOTW_QSL_RCVD=Y keeps every record a confirmation (B-11), so the cases below test the
+        // received date alone; QSL_RCVD still decides the QSLRDATE fallback.
         let adif = format!(
-            "<CALL:6>SP6INA<BAND:3>20M<MODE:2>CW<QSO_DATE:8>20260920<TIME_ON:6>120000{fields}<EOR>"
+            "<CALL:6>SP6INA<BAND:3>20M<MODE:2>CW<QSO_DATE:8>20260920<TIME_ON:6>120000<LOTW_QSL_RCVD:1>Y{fields}<EOR>"
         );
         let confs = parse_lotw_confirmations(&adif);
         assert_eq!(confs.len(), 1);
@@ -791,6 +859,209 @@ mod tests {
             ),
             None
         );
+    }
+}
+
+/// B-11: raport LoTW przez lokalny serwer HTTP (`127.0.0.1:0`); żaden test nie łączy się z LoTW.
+#[cfg(test)]
+mod b11_report_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    const SECRET: &str = "TEST_LOTW_SECRET_B11";
+
+    /// Serwer HTTP na pętli lokalnej: zapisuje wiersze żądań i odpowiada jedną stałą odpowiedzią.
+    struct MockLotwServer {
+        endpoint: String,
+        requests: Arc<Mutex<Vec<String>>>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockLotwServer {
+        fn start(status: &str, body: &str) -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1");
+            let addr = listener.local_addr().expect("addr");
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let seen = requests.clone();
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let handle = std::thread::spawn(move || {
+                // `retry_async` ponawia tylko błędy transportu: jedna odpowiedź wystarcza,
+                // a połączenie z `Drop` kończy pętlę.
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 2048];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let line = String::from_utf8_lossy(&head)
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                seen.lock().expect("requests").push(line);
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            });
+            Self {
+                endpoint: format!("http://{addr}/lotwuser/lotwreport.adi"),
+                requests,
+                handle: Some(handle),
+            }
+        }
+
+        fn request_lines(&mut self) -> Vec<String> {
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+            self.requests.lock().expect("requests").clone()
+        }
+    }
+
+    impl Drop for MockLotwServer {
+        fn drop(&mut self) {
+            if let Some(handle) = self.handle.take() {
+                let addr = self
+                    .endpoint
+                    .trim_start_matches("http://")
+                    .split('/')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                let _ = std::net::TcpStream::connect(addr);
+                let _ = handle.join();
+            }
+        }
+    }
+
+    async fn download(server: &MockLotwServer) -> Result<String, LotwError> {
+        download_lotw_report_from(&server.endpoint, "TSTCALL", SECRET, None)
+            .await
+            .map_err(|e| {
+                e.downcast_ref::<LotwError>()
+                    .cloned()
+                    .unwrap_or_else(|| LotwError::Network(e.to_string()))
+            })
+    }
+
+    const REPORT: &str = "ARRL Logbook of the World Status Report\n\
+        <PROGRAMID:4>LoTW\n<APP_LoTW_NUMREC:1>1\n<eoh>\n\
+        <CALL:5>W1AW<BAND:3>20M<MODE:2>CW<QSO_DATE:8>20260920<TIME_ON:6>120000\
+        <QSL_RCVD:1>Y<QSLRDATE:8>20260921<eor>\n";
+
+    #[tokio::test]
+    async fn b11_report_query_asks_for_qso_records_and_qsls_only() {
+        let mut server = MockLotwServer::start("200 OK", REPORT);
+        let text = download(&server).await.expect("report");
+        assert!(text.contains("<CALL:5>W1AW"));
+        let lines = server.request_lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = &lines[0];
+        assert!(line.starts_with("GET /lotwuser/lotwreport.adi?"), "{line}");
+        assert!(line.contains("qso_query=1"), "{line}");
+        assert!(line.contains("qso_qsl=yes"), "{line}");
+        assert!(line.contains("login=TSTCALL"), "{line}");
+    }
+
+    #[tokio::test]
+    async fn b11_login_error_page_with_the_lotw_title_is_an_auth_failure() {
+        for page in [
+            "<html><head><title>ARRL Logbook of the World</title></head>\
+             <body>Username/password incorrect</body></html>",
+            "<HTML><TITLE>ARRL Logbook of the World</TITLE>USERNAME/PASSWORD INCORRECT</HTML>",
+            "<html><title>ARRL Logbook of the World</title><form>\
+             <input type=\"password\" name=\"password\"></form></html>",
+        ] {
+            let server = MockLotwServer::start("200 OK", page);
+            assert_eq!(
+                download(&server).await,
+                Err(LotwError::AuthFailed),
+                "{page}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn b11_any_status_other_than_200_is_an_error_even_with_adif() {
+        for (status, code) in [
+            ("503 Service Unavailable", 503),
+            ("500 Internal Server Error", 500),
+            ("404 Not Found", 404),
+        ] {
+            let server = MockLotwServer::start(status, REPORT);
+            assert_eq!(download(&server).await, Err(LotwError::HttpStatus(code)));
+        }
+    }
+
+    #[tokio::test]
+    async fn b11_html_page_without_an_adif_header_is_never_success() {
+        let server = MockLotwServer::start(
+            "200 OK",
+            "<html><title>ARRL Logbook of the World</title>Down for maintenance</html>",
+        );
+        let result = download(&server).await;
+        assert!(
+            matches!(result, Err(LotwError::UnknownResponse(_))),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn b11_echoed_password_never_reaches_the_error() {
+        let server = MockLotwServer::start("200 OK", &format!("<html>bad {SECRET}</html>"));
+        let result = download(&server).await;
+        let Err(LotwError::UnknownResponse(snippet)) = result else {
+            panic!("expected an unknown response, got {result:?}");
+        };
+        assert!(!snippet.contains(SECRET), "{snippet}");
+    }
+
+    #[test]
+    fn b11_classification_checks_status_then_login_errors_then_the_header() {
+        assert_eq!(classify_lotw_report(200, REPORT), Ok(()));
+        assert_eq!(
+            classify_lotw_report(200, &REPORT.replace("<eoh>", "<EOH>")),
+            Ok(())
+        );
+        assert_eq!(
+            classify_lotw_report(503, REPORT),
+            Err(LotwError::HttpStatus(503))
+        );
+        assert_eq!(
+            classify_lotw_report(200, "Unknown Username <eoh>"),
+            Err(LotwError::AuthFailed)
+        );
+        assert!(matches!(
+            classify_lotw_report(200, "ARRL Logbook of the World"),
+            Err(LotwError::UnknownResponse(_))
+        ));
+        // Text after the ADIF header belongs to the records and is not a login error.
+        assert_eq!(
+            classify_lotw_report(200, "<eoh><CALL:4>W1AW<COMMENT:18>password incorrect<eor>"),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn b11_unconfirmed_records_are_never_confirmations() {
+        let adif = "<CALL:5>W1AAA<BAND:3>20M<MODE:2>CW<QSO_DATE:8>20260920<TIME_ON:4>1200<QSL_RCVD:1>N<eor>\
+            <CALL:5>W1BBB<BAND:3>20M<MODE:2>CW<QSO_DATE:8>20260920<TIME_ON:4>1201<eor>\
+            <CALL:5>W1CCC<BAND:3>20M<MODE:2>CW<QSO_DATE:8>20260920<TIME_ON:4>1202<QSL_RCVD:1>Y<eor>\
+            <CALL:5>W1DDD<BAND:3>20M<MODE:2>CW<QSO_DATE:8>20260920<TIME_ON:4>1203<LOTW_QSL_RCVD:1>y<eor>";
+        let calls: Vec<String> = parse_lotw_confirmations(adif)
+            .into_iter()
+            .map(|c| c.callsign)
+            .collect();
+        assert_eq!(calls, vec!["W1CCC", "W1DDD"]);
     }
 }
 

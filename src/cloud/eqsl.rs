@@ -31,6 +31,9 @@ pub const EQSL_IMPORT_ENDPOINT: &str = "https://www.eqsl.cc/qslcard/ImportADIF.c
 /// Komentarz identyfikujący stronę odpowiedzi procesora.
 pub const EQSL_REPLY_MARKER: &str = "Reply form eQSL.cc ADIF Real-time Interface";
 
+/// Oficjalny adres skrzynki odbiorczej (`https://www.eqsl.cc/qslcard/DownloadInBox.txt`).
+pub const EQSL_INBOX_ENDPOINT: &str = "https://www.eqsl.cc/qslcard/DownloadInBox.cfm";
+
 /// Wynik pojedynczego wywołania `ImportADIF`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EqslSubmission {
@@ -119,6 +122,9 @@ pub struct EqslClient {
     /// W kompilacji produkcyjnej pole nie istnieje.
     #[cfg(test)]
     endpoint: Option<String>,
+    /// Nadpisanie adresu skrzynki `DownloadInBox` wyłącznie w testach (`#[cfg(test)]`).
+    #[cfg(test)]
+    inbox_endpoint: Option<String>,
 }
 
 impl EqslClient {
@@ -130,7 +136,28 @@ impl EqslClient {
             password: password.into(),
             #[cfg(test)]
             endpoint: None,
+            #[cfg(test)]
+            inbox_endpoint: None,
         }
+    }
+
+    /// Adres skrzynki odbiorczej. W produkcji zawsze oficjalny [`EQSL_INBOX_ENDPOINT`].
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    fn inbox_endpoint(&self) -> &str {
+        #[cfg(test)]
+        {
+            if let Some(endpoint) = self.inbox_endpoint.as_deref() {
+                return endpoint;
+            }
+        }
+        EQSL_INBOX_ENDPOINT
+    }
+
+    /// Nadpisuje adres skrzynki wyłącznie w testach (serwer loopback).
+    #[cfg(test)]
+    pub fn with_test_inbox_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        self.inbox_endpoint = Some(endpoint.into());
+        self
     }
 
     /// Endpoint wysyłki. W produkcji zawsze oficjalny procesor eQSL.
@@ -216,7 +243,7 @@ impl EqslClient {
 
         let client = http_client_no_redirect(30);
         let secret_url = SecretUrl::parse_with_params(
-            "https://www.eqsl.cc/qslcard/DownloadInBox.cfm",
+            self.inbox_endpoint(),
             &[
                 ("UserName", self.username.as_str()),
                 ("Password", self.password.as_str()),
@@ -248,16 +275,131 @@ impl EqslClient {
             )
             .into());
         }
-        if body.contains("<EOH>")
-            || body.contains("<eoh>")
-            || body.contains("<CALL:")
-            || body.contains("<call:")
-        {
-            Ok(body)
-        } else {
-            Err(body.into())
+
+        // B-11, krok 1: strona HTML z komunikatem o zbudowanym pliku i łączem do pliku `.adi`
+        // (adresu pliku nie wolno konstruować — dokumentacja przenosi katalog plików).
+        let file_url = inbox_adi_link(&body, self.inbox_endpoint())?;
+        if !self.is_trusted_download_url(&file_url) {
+            return Err("eQSL: łącze do pliku ADIF wskazuje poza serwis eqsl.cc".into());
         }
+
+        // Krok 2: sam plik ADIF, bez poświadczeń i bez przekierowań.
+        let file_resp = client.get(file_url).send().await.map_err(
+            |e| -> Box<dyn std::error::Error + Send + Sync> {
+                crate::core::http::sanitize_network_error(&e).into()
+            },
+        )?;
+        let file_status = file_resp.status();
+        let adif = file_resp.text().await.map_err(|e| {
+            format!(
+                "eQSL: błąd odczytu pliku ADIF ({}): {}",
+                file_status.as_u16(),
+                crate::core::http::sanitize_network_error(&e)
+            )
+        })?;
+        let adif = redact_secret(&adif, &self.password);
+        if file_status != StatusCode::OK {
+            return Err(format!(
+                "eQSL: pobieranie pliku ADIF odrzucone (HTTP {})",
+                file_status.as_u16()
+            )
+            .into());
+        }
+        if !adif.to_ascii_lowercase().contains("<eoh>") {
+            return Err("eQSL: pobrany plik nie jest plikiem ADIF (brak <EOH>)".into());
+        }
+        Ok(adif)
     }
+
+    /// Czy adres pliku z kroku 1 wolno pobrać: w produkcji wyłącznie [`is_eqsl_download_url`];
+    /// w testach także host i port nadpisanego adresu skrzynki (serwer loopback).
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    fn is_trusted_download_url(&self, url: &reqwest::Url) -> bool {
+        #[cfg(test)]
+        {
+            if let Some(endpoint) = self.inbox_endpoint.as_deref()
+                && let Ok(base) = reqwest::Url::parse(endpoint)
+                && base.host_str() == url.host_str()
+                && base.port_or_known_default() == url.port_or_known_default()
+            {
+                return true;
+            }
+        }
+        is_eqsl_download_url(url)
+    }
+}
+
+/// Komunikat strony `DownloadInBox`, który jedyny dowodzi zbudowania pliku ADIF.
+pub const EQSL_INBOX_BUILT_MARKER: &str = "Your ADIF log file has been built";
+
+fn is_eqsl_host(host: Option<&str>) -> bool {
+    host.is_some_and(|host| {
+        let host = host.to_ascii_lowercase();
+        host == "eqsl.cc" || host.ends_with(".eqsl.cc")
+    })
+}
+
+/// Adres pliku ADIF, który wolno pobrać w kroku 2 (B-11): `https`, host `eqsl.cc` albo jego
+/// subdomena, domyślny port, bez danych logowania w adresie, ścieżka kończąca się na `.adi`.
+pub fn is_eqsl_download_url(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
+        && is_eqsl_host(url.host_str())
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path().to_ascii_lowercase().ends_with(".adi")
+}
+
+/// Krok 1 pobierania skrzynki (B-11): sprawdza komunikat [`EQSL_INBOX_BUILT_MARKER`] i zwraca
+/// pierwsze łącze `href` do pliku `.adi`, rozwiązane względem adresu strony. Łącze `http` do
+/// eqsl.cc jest podnoszone do `https`; inne hosty sprawdza wywołujący.
+pub fn inbox_adi_link(body: &str, page_url: &str) -> Result<reqwest::Url, String> {
+    let lower = body.to_ascii_lowercase();
+    if !lower.contains(&EQSL_INBOX_BUILT_MARKER.to_ascii_lowercase()) {
+        let excerpt: String = body.trim().chars().take(300).collect();
+        return Err(format!(
+            "eQSL: skrzynka nie została zbudowana (brak komunikatu „{EQSL_INBOX_BUILT_MARKER}”): {excerpt}"
+        ));
+    }
+    let page = reqwest::Url::parse(page_url).map_err(|e| format!("eQSL: {e}"))?;
+    let bytes = lower.as_bytes();
+    let mut from = 0;
+    while let Some(found) = lower[from..].find("href") {
+        let mut index = from + found + 4;
+        from = index;
+        while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
+            index += 1;
+        }
+        if bytes.get(index) != Some(&b'=') {
+            continue;
+        }
+        index += 1;
+        while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
+            index += 1;
+        }
+        let (start, end) = if let Some(quote @ (b'"' | b'\'')) = bytes.get(index) {
+            let start = index + 1;
+            let length = lower[start..].find(char::from(*quote)).unwrap_or(0);
+            (start, start + length)
+        } else {
+            let length = lower[index..]
+                .find(|c: char| c.is_ascii_whitespace() || c == '>')
+                .unwrap_or(lower.len() - index);
+            (index, index + length)
+        };
+        from = end.max(from);
+        let value = body[start..end].trim();
+        let path = value.split(['?', '#']).next().unwrap_or_default();
+        if !path.to_ascii_lowercase().ends_with(".adi") {
+            continue;
+        }
+        let mut url = page.join(value).map_err(|e| format!("eQSL: {e}"))?;
+        if url.scheme() == "http" && is_eqsl_host(url.host_str()) {
+            let _ = url.set_scheme("https");
+        }
+        return Ok(url);
+    }
+    Err("eQSL: strona skrzynki nie zawiera łącza do pliku .adi".to_string())
 }
 
 /// Usuwa wszystkie wystąpienia sekretu z tekstu (także pojedynczo znakowanych).
@@ -635,31 +777,48 @@ mod tests {
         base_url: String,
         handle: Option<std::thread::JoinHandle<()>>,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// Pierwsze wiersze odebranych żądań (np. `GET /ścieżka?query HTTP/1.1`).
+        requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     impl LoopbackServer {
         fn start(response_status: &str, response_body: String, max_requests: usize) -> Self {
+            Self::start_script(vec![
+                (response_status.to_string(), response_body);
+                max_requests
+            ])
+        }
+
+        /// Kolejne odpowiedzi `(status, treść)` dla kolejnych żądań.
+        fn start_script(script: Vec<(String, String)>) -> Self {
             let listener =
                 std::net::TcpListener::bind("127.0.0.1:0").expect("loopback bind 127.0.0.1");
             let addr = listener.local_addr().expect("loopback addr");
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let stop_inner = stop.clone();
-            let status_line = format!("HTTP/1.1 {response_status}");
+            let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = requests.clone();
             let handle = std::thread::spawn(move || {
                 listener
                     .set_nonblocking(false)
                     .expect("loopback blocking mode");
-                for _ in 0..max_requests {
+                for (response_status, response_body) in script {
                     if stop_inner.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
                     }
                     let Ok((mut stream, _)) = listener.accept() else {
                         break;
                     };
+                    if stop_inner.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
                     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-                    read_http_request(&mut stream);
+                    let head = read_http_request(&mut stream);
+                    seen.lock()
+                        .expect("requests")
+                        .push(head.lines().next().unwrap_or_default().to_string());
                     let response = format!(
-                        "{status_line}\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                        "HTTP/1.1 {response_status}\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
                         response_body.len()
                     );
                     let _ = stream.write_all(response.as_bytes());
@@ -670,7 +829,12 @@ mod tests {
                 base_url: format!("http://{addr}/"),
                 handle: Some(handle),
                 stop,
+                requests,
             }
+        }
+
+        fn request_lines(&self) -> Vec<String> {
+            self.requests.lock().expect("requests").clone()
         }
     }
 
@@ -688,9 +852,10 @@ mod tests {
         }
     }
 
-    fn read_http_request(stream: &mut std::net::TcpStream) {
+    fn read_http_request(stream: &mut std::net::TcpStream) -> String {
         let mut buffer = Vec::new();
         let mut chunk = [0u8; 4096];
+        let mut request_head = String::new();
         loop {
             match stream.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
@@ -698,6 +863,7 @@ mod tests {
                     buffer.extend_from_slice(&chunk[..n]);
                     if let Some(header_end) = find_subslice(&buffer, b"\r\n\r\n") {
                         let head = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+                        request_head.clone_from(&head);
                         let content_length = head
                             .lines()
                             .find_map(|line| {
@@ -715,6 +881,7 @@ mod tests {
                 }
             }
         }
+        request_head
     }
 
     fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -852,5 +1019,177 @@ mod tests {
     fn default_client_targets_the_documented_processor() {
         let client = EqslClient::new("TSTCALL", SECRET);
         assert_eq!(client.upload_endpoint(), EQSL_IMPORT_ENDPOINT);
+    }
+
+    // ---- B-11: skrzynka odbiorcza w dwóch krokach (strona HTML → plik .adi) ----
+
+    const INBOX_PAGE: &str = "<HTML><BODY><CENTER>Your ADIF log file has been built and is \
+        ready to download.<BR><LI><A HREF=\"../downloadedfiles/TSTCALL1234.adi\">.ADI file</A>\
+        </CENTER></BODY></HTML>";
+
+    const INBOX_ADIF: &str = "Received eQSLs for TSTCALL\n<PROGRAMID:21>eQSL.cc DownloadInBox\n\
+        <EOH>\n<CALL:4>W1AW<QSO_DATE:8>20261001<TIME_ON:4>1200<BAND:3>20M<MODE:2>CW\
+        <QSL_SENT:1>Y<QSL_SENT_VIA:1>E<EOR>\n";
+
+    fn inbox_client(server: &LoopbackServer) -> EqslClient {
+        EqslClient::new("TSTCALL", SECRET)
+            .with_test_inbox_endpoint(format!("{}qslcard/DownloadInBox.cfm", server.base_url))
+    }
+
+    fn script(steps: &[(&str, &str)]) -> Vec<(String, String)> {
+        steps
+            .iter()
+            .map(|(status, body)| ((*status).to_string(), (*body).to_string()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn b11_inbox_download_follows_the_built_page_link_to_the_adi_file() {
+        let server =
+            LoopbackServer::start_script(script(&[("200 OK", INBOX_PAGE), ("200 OK", INBOX_ADIF)]));
+        let adif = inbox_client(&server)
+            .download_inbox_adif()
+            .await
+            .expect("two-step inbox download");
+        assert!(adif.contains("<CALL:4>W1AW"), "{adif}");
+        let lines = server.request_lines();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].starts_with("GET /qslcard/DownloadInBox.cfm?"),
+            "{lines:?}"
+        );
+        assert_eq!(lines[1], "GET /downloadedfiles/TSTCALL1234.adi HTTP/1.1");
+        assert!(
+            !lines[1].contains(SECRET),
+            "the file request carries no credentials"
+        );
+    }
+
+    #[tokio::test]
+    async fn b11_inbox_page_without_the_built_message_is_an_error() {
+        for page in [
+            "<HTML>You are not yet logged in</HTML>",
+            "<HTML>Error: No such Username/Password found</HTML>",
+            "<HTML><A HREF=\"../downloadedfiles/x.adi\">.ADI file</A></HTML>",
+        ] {
+            let server =
+                LoopbackServer::start_script(script(&[("200 OK", page), ("200 OK", INBOX_ADIF)]));
+            let result = inbox_client(&server).download_inbox_adif().await;
+            assert!(result.is_err(), "{page}");
+            assert_eq!(server.request_lines().len(), 1, "{page}");
+        }
+    }
+
+    #[tokio::test]
+    async fn b11_inbox_link_outside_eqsl_is_refused_without_a_second_request() {
+        for link in [
+            "https://eqsl.cc.evil.example/downloadedfiles/x.adi",
+            "https://evileqsl.cc/downloadedfiles/x.adi",
+            "http://198.51.100.7/downloadedfiles/x.adi",
+        ] {
+            let page = format!(
+                "Your ADIF log file has been built and is ready.<A HREF=\"{link}\">.ADI file</A>"
+            );
+            let server = LoopbackServer::start_script(vec![
+                ("200 OK".to_string(), page),
+                ("200 OK".to_string(), INBOX_ADIF.to_string()),
+            ]);
+            let result = inbox_client(&server).download_inbox_adif().await;
+            assert!(result.is_err(), "{link}");
+            assert_eq!(server.request_lines().len(), 1, "{link}");
+        }
+    }
+
+    #[tokio::test]
+    async fn b11_inbox_file_must_be_adif_with_http_200() {
+        for (status, body) in [
+            ("200 OK", "<HTML>The file has expired</HTML>"),
+            ("404 Not Found", INBOX_ADIF),
+            ("500 Internal Server Error", INBOX_ADIF),
+        ] {
+            let server =
+                LoopbackServer::start_script(script(&[("200 OK", INBOX_PAGE), (status, body)]));
+            let result = inbox_client(&server).download_inbox_adif().await;
+            assert!(result.is_err(), "{status}: {body}");
+            assert_eq!(server.request_lines().len(), 2, "{status}");
+        }
+    }
+
+    #[test]
+    fn b11_inbox_link_is_resolved_against_the_inbox_page() {
+        let url = inbox_adi_link(INBOX_PAGE, EQSL_INBOX_ENDPOINT).expect("link");
+        assert_eq!(
+            url.as_str(),
+            "https://www.eqsl.cc/downloadedfiles/TSTCALL1234.adi"
+        );
+        assert!(is_eqsl_download_url(&url));
+
+        let page = "your adif log file has been built <a class=x href = \
+            'http://www.eqsl.cc/downloadedfiles/A.ADI'>file</a>";
+        let url = inbox_adi_link(page, EQSL_INBOX_ENDPOINT).expect("link");
+        assert_eq!(url.as_str(), "https://www.eqsl.cc/downloadedfiles/A.ADI");
+
+        let unquoted = "Your ADIF log file has been built <A HREF=../x/B.adi>file</A>";
+        let url = inbox_adi_link(unquoted, EQSL_INBOX_ENDPOINT).expect("link");
+        assert_eq!(url.as_str(), "https://www.eqsl.cc/x/B.adi");
+
+        // The first .adi link wins; other links on the page are skipped.
+        let two = "Your ADIF log file has been built <a href=\"/help.cfm\">help</a>\
+            <a href=\"../f/C.adi\">ADI</a><a href=\"../f/D.adi\">ADI</a>";
+        let url = inbox_adi_link(two, EQSL_INBOX_ENDPOINT).expect("link");
+        assert_eq!(url.as_str(), "https://www.eqsl.cc/f/C.adi");
+
+        assert!(inbox_adi_link("<a href=\"../x.adi\">", EQSL_INBOX_ENDPOINT).is_err());
+        assert!(
+            inbox_adi_link(
+                "Your ADIF log file has been built <a href=\"../x.txt\">",
+                EQSL_INBOX_ENDPOINT
+            )
+            .is_err()
+        );
+        assert!(inbox_adi_link("Your ADIF log file has been built", EQSL_INBOX_ENDPOINT).is_err());
+    }
+
+    #[test]
+    fn b11_only_https_eqsl_cc_adi_files_are_trusted() {
+        for trusted in [
+            "https://www.eqsl.cc/downloadedfiles/a.adi",
+            "https://eqsl.cc/downloadedfiles/A.ADI",
+        ] {
+            let url = reqwest::Url::parse(trusted).expect("url");
+            assert!(is_eqsl_download_url(&url), "{trusted}");
+        }
+        for refused in [
+            "http://www.eqsl.cc/downloadedfiles/a.adi",
+            "https://eqsl.cc.evil.example/a.adi",
+            "https://evileqsl.cc/a.adi",
+            "https://www.eqsl.cc/downloadedfiles/a.txt",
+            "https://user:pw@www.eqsl.cc/a.adi",
+            "https://www.eqsl.cc:8443/a.adi",
+            "ftp://www.eqsl.cc/a.adi",
+        ] {
+            let url = reqwest::Url::parse(refused).expect("url");
+            assert!(!is_eqsl_download_url(&url), "{refused}");
+        }
+        assert_eq!(
+            EQSL_INBOX_ENDPOINT,
+            "https://www.eqsl.cc/qslcard/DownloadInBox.cfm"
+        );
+    }
+
+    #[test]
+    fn b11_production_client_trusts_only_eqsl_downloads() {
+        let client = EqslClient::new("TSTCALL", SECRET);
+        assert_eq!(client.inbox_endpoint(), EQSL_INBOX_ENDPOINT);
+        let loopback = reqwest::Url::parse("http://127.0.0.1:8080/f/a.adi").expect("url");
+        assert!(!client.is_trusted_download_url(&loopback));
+    }
+
+    #[tokio::test]
+    async fn b11_inbox_http_error_on_the_page_is_an_error() {
+        let server =
+            LoopbackServer::start_script(script(&[("503 Service Unavailable", INBOX_PAGE)]));
+        let result = inbox_client(&server).download_inbox_adif().await;
+        assert!(result.is_err());
     }
 }

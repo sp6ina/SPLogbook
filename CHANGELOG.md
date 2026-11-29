@@ -97,6 +97,12 @@ releases.
   The session marker is now held under an operating-system file lock: the second instance
   shows a warning, makes no "unexpected shutdown" backup and leaves the marker of the
   running program alone.
+- The LoTW download asked for a report without QSO records and took the LoTW login error
+  page for a successful download. It now requests the QSL records, needs HTTP 200 and an
+  ADIF header, reports a wrong password as a login error and counts only records marked
+  as received.
+- The eQSL inbox download always failed: eQSL answers with a page that links to the ADIF
+  file. The program now follows that link, only to an `eqsl.cc` address over HTTPS.
 
 ### Security
 

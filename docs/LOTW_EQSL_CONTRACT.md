@@ -137,6 +137,14 @@ https://lotw.arrl.org/lotwuser/lotwreport.adi?login=<user>&password=<pass>&qso_q
 protocol. Confine the exposure (`SecretUrl`, no redirects, sanitised errors, no logging, no
 persistence). Status: `OFFICIAL_ENDPOINT_REQUIRES_QUERY_CREDENTIALS=true`.
 
+**Download evidence (STAGE-V140-S17E, B-11):** the query always carries `qso_query=1` and
+`qso_qsl=yes` (`LOTW_REPORT_QUERY`). A report is accepted only with HTTP 200 and an ADIF header
+ending in `<EOH>`. Login errors are detected first, case-insensitively and only before `<EOH>`
+(`Username/password incorrect`, `Unknown Username`, a password input); the error page carries the
+title "ARRL Logbook of the World", so the title is never evidence. Any other HTML page or a missing
+`<EOH>` is an unknown response. A record counts as a confirmation only with `QSL_RCVD=Y` or
+`LOTW_QSL_RCVD=Y` (defense in depth on top of `qso_qsl=yes`).
+
 ### Post-hoc acceptance evidence
 
 * Machine-readable receipt: `qso_qsl=no` plus `APP_LoTW_RXQSO` / `APP_LoTW_LASTQSORX`.
@@ -216,6 +224,13 @@ https://www.eQSL.cc/qslcard/DownloadInBox.cfm?UserName=<call>&Password=<pass>
 
 **SPLogbook decision:** keep `GET` and the query credentials. Confine the exposure exactly as for
 LoTW. Status: `OFFICIAL_ENDPOINT_REQUIRES_QUERY_CREDENTIALS=true`.
+
+**Two-step inbox download (STAGE-V140-S17E, B-11):** step 1 requests `DownloadInBox.cfm` and
+requires HTTP 200 plus "Your ADIF log file has been built". The file URL is taken from the first
+`href` of the page that ends in `.adi`, resolved against the page URL (never constructed), and an
+`http` link to eqsl.cc is upgraded to `https`. It is downloaded only when it is `https`, on
+`eqsl.cc` or a subdomain, on the default port, without user info. Step 2 is a plain `GET` of that
+file without credentials and without redirects; it must return HTTP 200 and contain `<EOH>`.
 
 ### Duplicates
 
