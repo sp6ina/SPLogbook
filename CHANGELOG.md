@@ -103,6 +103,30 @@ releases.
   as received.
 - The eQSL inbox download always failed: eQSL answers with a page that links to the ADIF
   file. The program now follows that link, only to an `eqsl.cc` address over HTTPS.
+- IARU HF Championship scored HQ stations and IARU officials as ITU zones once the prefix
+  database had filled in the zone. The received exchange now decides; only 160–10 m
+  without WARC and CW/phone count, and the score no longer depends on the order of QSOs.
+- Contest exchanges: SP DX Contest rejected voivodeship letters and had no 160 m, ARRL
+  International DX rejected states and provinces, ARRL Field Day rejected three-letter
+  sections and two-digit classes. In SP DX an SP operator now enters the serial number and
+  an operator outside Poland the voivodeship letter.
+- Cabrillo 3.0: bands from 50 MHz are written as band designators (`50`, `144`, `432`,
+  `1.2G`, …) instead of kHz, FT8/FT4 QSOs accept signed dB reports (`-10`, `+05`), the dupe
+  check ignores letter case and treats USB/LSB as SSB, and a contest session belongs to the
+  log it was started in.
+- ADIF: a POTA reference next to another `SIG` activity (e.g. WWFF) was lost on re-import, a
+  paper QSL date was stored as an eQSL date, and a file without a header lost records when a
+  field contained `<EOH>`. The filtered ADIF export reported success after a failed write;
+  it and the ADX export now also keep fields that have no column of their own.
+- A failed HamQTH solar request showed invented values (SFI 135, K 1); it is now an error
+  unless the response carries the solar flux or the K index.
+- Switching the log or restoring a backup removed the MASTER.SCP calls from Super Check
+  Partial until the program was restarted.
+- With the advanced filter on, the awards matrix and the world map counted only the
+  filtered QSOs.
+- A WSJT-X packet with an over-long text field could shift the fields that follow it.
+- Locators with sub-square letters beyond X (e.g. `JO81ZZ`) were accepted as 4-character
+  locators.
 
 ### Security
 

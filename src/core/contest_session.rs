@@ -111,6 +111,9 @@ pub struct ContestSession {
     pub contest_name: String,
     /// Identyfikator Cabrillo zapisywany w polu `CONTEST_ID` każdego QSO (A-Z, 0-9, `-`).
     pub contest_id: String,
+    /// Dziennik, w którym sesję rozpoczęto (H-16). QSO innych dzienników do niej nie należą,
+    /// a w innym dzienniku sesja nie jest aktywna. Pusta wartość nie pasuje do żadnego dziennika.
+    pub journal_id: String,
     /// Początek sesji (sekundy UTC od epoki).
     pub started_at: i64,
     /// Koniec sesji; `None` = trwa.
@@ -128,6 +131,7 @@ impl Default for ContestSession {
         Self {
             contest_name: String::new(),
             contest_id: String::new(),
+            journal_id: String::new(),
             started_at: 0,
             ended_at: None,
             mode: OperatingMode::Run,
@@ -190,11 +194,12 @@ pub fn default_sent_exchange(contest_name: &str, my_cq_zone: u32, my_itu_zone: u
 }
 
 impl ContestSession {
-    /// Nowa sesja rozpoczęta w chwili `now`.
-    pub fn start(contest_name: &str, sent_exchange: String, now: i64) -> Self {
+    /// Nowa sesja dziennika `journal_id` rozpoczęta w chwili `now`.
+    pub fn start(contest_name: &str, journal_id: &str, sent_exchange: String, now: i64) -> Self {
         Self {
             contest_name: contest_name.to_string(),
             contest_id: cabrillo_id_for(contest_name),
+            journal_id: journal_id.to_string(),
             started_at: now,
             sent_exchange,
             ..Self::default()
@@ -205,8 +210,21 @@ impl ContestSession {
         self.ended_at.is_none() && !self.contest_id.is_empty()
     }
 
-    /// Czy QSO należy do tej sesji (identyfikator zawodów i czas w oknie sesji).
+    /// Czy sesję rozpoczęto w dzienniku `journal_id`.
+    pub fn belongs_to(&self, journal_id: &str) -> bool {
+        !self.journal_id.is_empty() && self.journal_id == journal_id
+    }
+
+    /// Dziennik rekordu QSO; rekord bez dziennika należy do dziennika domyślnego.
+    fn qso_journal(qso: &QsoRecord) -> &str {
+        qso.journal_id.as_deref().unwrap_or("DEFAULT")
+    }
+
+    /// Czy QSO należy do tej sesji (dziennik, identyfikator zawodów i czas w oknie sesji).
     pub fn contains(&self, qso: &QsoRecord) -> bool {
+        if !self.belongs_to(Self::qso_journal(qso)) {
+            return false;
+        }
         if self.contest_id.is_empty()
             || !qso
                 .contest_id
@@ -332,7 +350,7 @@ mod tests {
     fn only_tagged_qsos_inside_the_session_window_belong_to_it() {
         let start = utc_epoch_seconds("20261121", "120000").unwrap();
         let end = utc_epoch_seconds("20261122", "120000").unwrap();
-        let mut session = ContestSession::start("SP DX Contest", "#".into(), start);
+        let mut session = ContestSession::start("SP DX Contest", "DEFAULT", "#".into(), start);
         session.ended_at = Some(end);
         let journal = vec![
             qso("A1", "20261121", "1300", Some("SP-DX-CONTEST")),
@@ -352,14 +370,15 @@ mod tests {
 
     #[test]
     fn tagging_writes_the_contest_id_and_the_sent_exchange() {
-        let session = ContestSession::start("CQ WPX Contest (CW)", "#".into(), 0);
+        let session = ContestSession::start("CQ WPX Contest (CW)", "DEFAULT", "#".into(), 0);
         let mut q = QsoRecord::new("K1ABC", "20m", "CW");
         session.tag(&mut q, 7);
         assert_eq!(q.contest_id.as_deref(), Some("CQ-WPX-CW"));
         assert_eq!(q.stx, Some(7));
         assert_eq!(q.stx_string.as_deref(), Some("007"));
 
-        let zone = ContestSession::start("CQ World Wide DX Contest (CW)", "15".into(), 0);
+        let zone =
+            ContestSession::start("CQ World Wide DX Contest (CW)", "DEFAULT", "15".into(), 0);
         let mut q = QsoRecord::new("K1ABC", "20m", "CW");
         zone.tag(&mut q, 7);
         assert_eq!(q.stx, None, "CQ WW sends the zone, not a serial");
@@ -374,6 +393,42 @@ mod tests {
             q.contest_id, None,
             "a finished session does not tag new QSOs"
         );
+    }
+
+    #[test]
+    fn h16_a_session_belongs_to_the_journal_it_was_started_in() {
+        let start = utc_epoch_seconds("20261121", "120000").unwrap();
+        let session = ContestSession::start("SP DX Contest", "PORTABLE", "#".into(), start);
+        assert!(session.belongs_to("PORTABLE"));
+        assert!(!session.belongs_to("DEFAULT"));
+        let mut own = qso("A1", "20261121", "1300", Some("SP-DX-CONTEST"));
+        own.journal_id = Some("PORTABLE".to_string());
+        let mut other = qso("A2", "20261121", "1300", Some("SP-DX-CONTEST"));
+        other.journal_id = Some("DEFAULT".to_string());
+        let untagged_journal = qso("A3", "20261121", "1300", Some("SP-DX-CONTEST"));
+        let calls: Vec<String> = session
+            .qsos(&[own, other, untagged_journal])
+            .into_iter()
+            .map(|q| q.callsign)
+            .collect();
+        assert_eq!(
+            calls,
+            vec!["A1"],
+            "QSOs of other journals are not in the session"
+        );
+
+        // A session saved before journal_id existed belongs to no journal.
+        let legacy: ContestSession = serde_json::from_str(
+            r#"{"contest_name":"SP DX Contest","contest_id":"SP-DX-CONTEST"}"#,
+        )
+        .expect("legacy session");
+        assert_eq!(legacy.journal_id, "");
+        assert!(!legacy.belongs_to("DEFAULT"));
+        assert!(!legacy.belongs_to(""));
+
+        let json = serde_json::to_string(&session).expect("json");
+        let back: ContestSession = serde_json::from_str(&json).expect("round trip");
+        assert_eq!(back.journal_id, "PORTABLE");
     }
 
     #[test]

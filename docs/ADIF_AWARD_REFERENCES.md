@@ -105,6 +105,15 @@ defines `POTARefList` as a comma-delimited list. Therefore:
   SIG pair for it (that would be an invalid value for POTA);
 - a record with one reference per side uses the SIG pair only.
 
+### 4.2a POTA next to another activity (`STAGE-V140-S17F`, H-15)
+
+A record whose `MY_SIG` or `SIG` already carries another activity (for example `WWFF`) cannot hold a
+second `SIG` pair on the same side: the ADIF import keeps one value per tag, so the POTA pair or the
+other activity would be lost. Such a record exports POTA with the **direct fields**
+(`MY_POTA_REF`/`POTA_REF`) for both sides and keeps the other activity in `MY_SIG`/`SIG`
+(`award_refs::qso_reference_adif_fields`). The record still carries exactly one POTA
+representation.
+
 The choice is a deterministic function of the record, so `export → import → export` is a fixed point.
 
 ### 4.3 Conflicting representations on import

@@ -8,7 +8,13 @@ use crate::core::i18n::{Msg, key, tr};
 impl SpLogApp {
     pub fn export_cabrillo(&mut self) {
         // Cabrillo to log zawodów: wyłącznie QSO z sesji, nigdy cały dziennik.
-        let Some(session) = self.contest.session.clone() else {
+        // Sesja innego dziennika nie jest eksportowana z bieżącego (H-16).
+        let Some(session) = self
+            .contest
+            .session
+            .clone()
+            .filter(|s| s.belongs_to(&self.active_journal.id))
+        else {
             self.warn(Msg::new(key::CONTEST_NO_SESSION_EXPORT));
             return;
         };

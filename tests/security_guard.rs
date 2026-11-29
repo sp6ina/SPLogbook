@@ -9719,14 +9719,17 @@ fn p1_f19_reference_mapping_is_central_and_exclusive_guard() {
         engine.contains("crate::core::award_refs::import_adif_references"),
         "F-19: the importer must delegate to the central mapping"
     );
+    // H-15 (STAGE-V140-S17F): the export goes through the per-record central mapping, which
+    // also sees the other SIG activity of the record.
     assert!(
-        engine.contains("q.award_references().adif_fields()"),
+        engine.contains("crate::core::award_refs::qso_reference_adif_fields(q)"),
         "F-19: the exporter must delegate to the central mapping"
     );
 
     for (path, token) in [
         ("src/core/award_refs.rs", "pub fn import_adif_references"),
         ("src/core/award_refs.rs", "pub fn adif_fields"),
+        ("src/core/award_refs.rs", "pub fn qso_reference_adif_fields"),
     ] {
         assert!(
             p1_f16_read(path).contains(token),
@@ -11715,11 +11718,13 @@ fn eqsl_received_date_is_never_fabricated_from_qso_date_guard() {
     );
     assert_eq!(parsed_1[0].eqsl_qslrdate.as_deref(), Some("20261019"));
 
-    // 2. Fallback to QSLRDATE when QSL_RCVD=Y
+    // 2. H-15 (STAGE-V140-S17F): the general ADIF import keeps QSLRDATE as the paper QSL
+    //    date only; the eQSL confirmation path below still resolves it for QSL_RCVD=Y.
     let parsed_2 = parse_adif(
         "<CALL:4>W1AW<BAND:3>20m<MODE:2>CW<QSO_DATE:8>20261001<TIME_ON:6>120000<QSL_RCVD:1>Y<QSLRDATE:8>20261018<EOR>",
     );
-    assert_eq!(parsed_2[0].eqsl_qslrdate.as_deref(), Some("20261018"));
+    assert_eq!(parsed_2[0].eqsl_qslrdate, None);
+    assert_eq!(parsed_2[0].qsl_rcvd_date.as_deref(), Some("20261018"));
 
     // 3. No received date -> None (never fabricates QSO_DATE)
     let parsed_3 = parse_adif(

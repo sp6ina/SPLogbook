@@ -262,6 +262,18 @@ impl AwardReferences {
     /// nigdy nie zawiera dwóch reprezentacji POTA jednocześnie.
     #[must_use]
     pub fn adif_fields(&self) -> Vec<(&'static str, String)> {
+        self.adif_fields_beside_other_activity(false)
+    }
+
+    /// Jak [`Self::adif_fields`] dla rekordu, który w `SIG`/`MY_SIG` niesie też inną
+    /// aktywność, np. WWFF (H-15). POTA idzie wtedy polami bezpośrednimi `MY_POTA_REF` /
+    /// `POTA_REF`, więc rekord nigdy nie ma dwóch `SIG` po jednej stronie, a ponowny import
+    /// nie gubi referencji POTA.
+    #[must_use]
+    pub fn adif_fields_beside_other_activity(
+        &self,
+        other_activity: bool,
+    ) -> Vec<(&'static str, String)> {
         let mut fields: Vec<(&'static str, String)> = Vec::new();
         if let Some(value) = self.sota.local.as_deref() {
             fields.push((
@@ -275,7 +287,11 @@ impl AwardReferences {
                 value.to_string(),
             ));
         }
-        match self.pota_representation() {
+        let representation = match self.pota_representation() {
+            PotaRepresentation::Sig if other_activity => PotaRepresentation::DirectFields,
+            representation => representation,
+        };
+        match representation {
             PotaRepresentation::Absent => {}
             PotaRepresentation::Sig => {
                 for side in StationSide::ALL {
@@ -454,6 +470,18 @@ pub fn other_sig_pair<S: std::hash::BuildHasher>(
         return None;
     }
     Some((sig, fields.get(info_tag).and_then(|v| clean_value(v))))
+}
+
+/// Pola ADIF referencji SOTA/POTA rekordu QSO (eksport). Gdy rekord niesie inną aktywność
+/// w `SIG`/`MY_SIG`, POTA idzie polami bezpośrednimi (H-15).
+pub fn qso_reference_adif_fields(qso: &QsoRecord) -> Vec<(&'static str, String)> {
+    let other_activity = [&qso.my_sig, &qso.sig]
+        .into_iter()
+        .flatten()
+        .map(|sig| sig.trim())
+        .any(|sig| !sig.is_empty() && !sig.eq_ignore_ascii_case(SIG_POTA));
+    qso.award_references()
+        .adif_fields_beside_other_activity(other_activity)
 }
 
 /// ADIF fields of the non-POTA activities stored on a QSO (`MY_SIG` side first).

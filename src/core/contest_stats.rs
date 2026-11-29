@@ -128,6 +128,8 @@ pub enum MultKind {
     Prefix,
     /// Kraj × pasmo (np. BARTG).
     DxccPerBand,
+    /// Strefy ITU albo skróty stacji HQ / urzędników IARU (IARU HF Championship).
+    ItuZoneOrHq,
     /// Brak mnożnika (konkursy tylko punktowe).
     None,
 }
@@ -142,6 +144,7 @@ impl MultKind {
             MultKind::Iota => "IOTA",
             MultKind::Prefix => "Prefix",
             MultKind::DxccPerBand => "DXCC/Band",
+            MultKind::ItuZoneOrHq => "ITU Zone/HQ",
             MultKind::None => "None",
         }
     }
@@ -164,6 +167,7 @@ pub fn mult_value(kind: MultKind, q: &QsoRecord) -> Option<String> {
             }
         }
         MultKind::DxccPerBand => q.dxcc.map(|d| format!("{}-{}", d, q.band)),
+        MultKind::ItuZoneOrHq => crate::core::contest_rules::iaru_mult_label(q),
         MultKind::None => None,
     }
 }

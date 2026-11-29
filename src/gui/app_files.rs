@@ -180,6 +180,18 @@ impl SpLogApp {
         }
     }
 
+    /// Liczba rekordów i treść eksportu ADX aktywnego dziennika razem z polami spoza mapowania
+    /// (`qso_extra`, M-01), jak w eksporcie ADI.
+    pub fn journal_adx_export(&self) -> rusqlite::Result<(usize, String)> {
+        let db = self
+            .services
+            .log_db
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let qsos = db.get_all_qsos_for_journal_with_extras(&self.active_journal.id)?;
+        Ok((qsos.len(), crate::core::adif::export_adx(&qsos)))
+    }
+
     pub fn trigger_export_adx(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
             .add_filter(
@@ -196,26 +208,17 @@ impl SpLogApp {
             ))
             .save_file()
         {
-            let qsos = {
-                let db = self
-                    .services
-                    .log_db
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                match db.get_all_qsos_for_journal(&self.active_journal.id) {
-                    Ok(list) => list,
-                    Err(e) => {
-                        self.gui.chrome.status_message = Some(
-                            Msg::new(key::EXPORT_ERR_READ_LOG)
-                                .arg("err", e.to_string())
-                                .text(self.gui.appearance.language),
-                        );
-                        return;
-                    }
+            let (count, adx_text) = match self.journal_adx_export() {
+                Ok(export) => export,
+                Err(e) => {
+                    self.gui.chrome.status_message = Some(
+                        Msg::new(key::EXPORT_ERR_READ_LOG)
+                            .arg("err", e.to_string())
+                            .text(self.gui.appearance.language),
+                    );
+                    return;
                 }
             };
-            let count = qsos.len();
-            let adx_text = crate::core::adif::export_adx(&qsos);
             match std::fs::write(&path, adx_text) {
                 Ok(()) => {
                     self.gui.chrome.status_message = Some(

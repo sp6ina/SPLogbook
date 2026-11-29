@@ -136,7 +136,8 @@ fn render_tab_dxcc(
     let palette = ui.palette();
     let worked_dxcc = awards.worked_dxcc_all.len();
     let conf_dxcc = awards.confirmed_dxcc.len();
-    let total_qsos = app.log_view.recent_qsos.len();
+    // H-17: statystyki dyplomów zawsze z pełnego dziennika, także przy aktywnym filtrze.
+    let total_qsos = app.log_view.journal_qsos().len();
 
     ui.horizontal(|ui| {
         ui.group(|ui| {
@@ -194,7 +195,7 @@ fn render_tab_dxcc(
     let matrix = band_mode_matrix(
         &app.active_journal.id,
         app.log_view.log_revision,
-        &app.log_view.recent_qsos,
+        app.log_view.journal_qsos(),
     );
 
     egui::ScrollArea::vertical().show(ui, |ui| {

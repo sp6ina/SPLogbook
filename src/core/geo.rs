@@ -94,16 +94,23 @@ pub fn locator_to_coordinates(locator: &str) -> Result<Coordinates, &'static str
     let mut lon = f1 * 20.0 + s1 * 2.0 - 180.0;
     let mut lat = f2 * 10.0 + s2 * 1.0 - 90.0;
 
-    if bytes.len() >= 6
-        && (b'A'..=b'X').contains(&bytes[4].to_ascii_uppercase())
-        && (b'A'..=b'X').contains(&bytes[5].to_ascii_uppercase())
-    {
-        let sub1 = (bytes[4].to_ascii_uppercase() - b'A') as f64;
-        let sub2 = (bytes[5].to_ascii_uppercase() - b'A') as f64;
+    if bytes.len() >= 6 {
+        // M-08: podkwadrat to litery A–X, a rozszerzenie (znaki 7–8) to cyfry; inny lokator
+        // jest błędem, a nie po cichu lokatorem 4-znakowym.
+        let subsquare = |b: u8| (b'A'..=b'X').contains(&b);
+        let extended = bytes.len() >= 8;
+        if !subsquare(bytes[4])
+            || !subsquare(bytes[5])
+            || (extended && !(bytes[6].is_ascii_digit() && bytes[7].is_ascii_digit()))
+        {
+            return Err("Nieprawidłowy format lokatora (oczekiwano np. JO81 lub JO81WA)");
+        }
+        let sub1 = (bytes[4] - b'A') as f64;
+        let sub2 = (bytes[5] - b'A') as f64;
         lon += sub1 * (2.0 / 24.0);
         lat += sub2 * (1.0 / 24.0);
 
-        if bytes.len() >= 8 && bytes[6].is_ascii_digit() && bytes[7].is_ascii_digit() {
+        if extended {
             let ext1 = (bytes[6] - b'0') as f64;
             let ext2 = (bytes[7] - b'0') as f64;
             lon += ext1 * (2.0 / 240.0) + (1.0 / 240.0);
@@ -248,5 +255,25 @@ mod tests {
             "W nocy słońce powinno być głęboko pod horyzontem"
         );
         assert!(!noon_pos.is_grayline);
+    }
+}
+
+/// STAGE-V140-S17F (M-08): podkwadrat lokatora to litery A–X, rozszerzenie to cyfry.
+#[cfg(test)]
+mod s17f_tests {
+    use super::*;
+
+    #[test]
+    fn m08_subsquares_outside_a_to_x_are_rejected() {
+        for bad in [
+            "JO81ZZ", "JO81YA", "JO81AY", "jo81zz", "JO81WAXY", "JO81WA1Z", "JO81W1",
+        ] {
+            assert!(locator_to_coordinates(bad).is_err(), "{bad}");
+        }
+        for good in [
+            "JO81", "JO81WA", "jo81wa", "JO81XX", "JO81WA12", "RR99XX99", "AA00AA00",
+        ] {
+            assert!(locator_to_coordinates(good).is_ok(), "{good}");
+        }
     }
 }

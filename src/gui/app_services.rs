@@ -132,15 +132,7 @@ impl SpLogApp {
 
     pub fn trigger_database_update(&mut self) {
         let lang = self.gui.appearance.language;
-        let db_dir = self
-            .paths
-            .active_db_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map_or_else(
-                || std::path::PathBuf::from("databases"),
-                std::path::Path::to_path_buf,
-            );
+        let db_dir = self.database_dir();
         let tx = self.online.sync_log_tx.clone();
         let scp = self.services.scp_engine.clone();
 

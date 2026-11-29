@@ -147,6 +147,11 @@ pub fn format_and_validate_rst(raw: &str, cab_mode: &str) -> Result<String, Cont
         });
     }
 
+    // D6: emisje cyfrowe (FT8, FT4…) wymieniają raport w dB ze znakiem, np. `-10`, `+05`.
+    if cab_mode == "DG" && is_signed_db_report(trimmed) {
+        return Ok(trimmed.to_string());
+    }
+
     if !trimmed.chars().all(|c| c.is_ascii_digit()) {
         return Err(ContestError::InvalidContestExchange {
             contest: "Cabrillo",
@@ -176,6 +181,16 @@ pub fn format_and_validate_rst(raw: &str, cab_mode: &str) -> Result<String, Cont
     }
 
     Ok(trimmed.to_string())
+}
+
+/// Raport w dB ze znakiem (`-24`, `+05`, `-5`): znak i 1–2 cyfry, wartość bezwzględna do 50.
+fn is_signed_db_report(text: &str) -> bool {
+    let Some(digits) = text.strip_prefix(['-', '+']) else {
+        return false;
+    };
+    (1..=2).contains(&digits.len())
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && digits.parse::<u32>().is_ok_and(|db| db <= 50)
 }
 
 /// Ustala wymianę nadawaną (STX) z zachowaniem ścisłego priorytetu:
@@ -221,10 +236,7 @@ fn write_qso_line(
     my_exch: &str,
     his_exch: &str,
 ) -> Result<(), ContestError> {
-    let freq_khz = qso.freq.map_or_else(
-        || band_to_cabrillo_freq(&qso.band),
-        |f| (f * 1000.0).round() as u64,
-    );
+    let freq_field = cabrillo_frequency(qso);
     let with_call = |err: ContestError| match err {
         ContestError::InvalidQsoTimestamp { detail, .. } => ContestError::InvalidQsoTimestamp {
             callsign: qso.callsign.clone(),
@@ -239,8 +251,8 @@ fn write_qso_line(
     let his_rst = format_and_validate_rst(&qso.rst_rcvd, mode_cab)?;
     let _ = writeln!(
         out,
-        "QSO: {:5} {:2} {} {} {:10} {:3} {:4} {:10} {:3} {}",
-        freq_khz,
+        "QSO: {:>5} {:2} {} {} {:10} {:3} {:4} {:10} {:3} {}",
+        freq_field,
         mode_cab,
         date_str,
         time_str,
@@ -293,6 +305,57 @@ pub fn cabrillo_mode(mode: &str) -> &'static str {
                 "DG"
             }
         }
+    }
+}
+
+/// Oznaczenia pasm od 50 MHz w polu częstotliwości Cabrillo 3.0 (WWROF) i zakresy w MHz.
+const CABRILLO_VHF_BANDS: &[(f64, f64, &str, &str)] = &[
+    (50.0, 54.0, "6m", "50"),
+    (69.9, 70.5, "4m", "70"),
+    (144.0, 148.0, "2m", "144"),
+    (219.0, 225.0, "1.25m", "222"),
+    (420.0, 450.0, "70cm", "432"),
+    (902.0, 928.0, "33cm", "902"),
+    (1240.0, 1300.0, "23cm", "1.2G"),
+    (2300.0, 2450.0, "13cm", "2.3G"),
+    (3300.0, 3500.0, "9cm", "3.4G"),
+    (5650.0, 5925.0, "6cm", "5.7G"),
+    (10000.0, 10500.0, "3cm", "10G"),
+    (24000.0, 24250.0, "1.25cm", "24G"),
+    (47000.0, 47200.0, "6mm", "47G"),
+    (75500.0, 81000.0, "4mm", "75G"),
+    (119_980.0, 123_000.0, "2.5mm", "122G"),
+    (134_000.0, 149_000.0, "2mm", "134G"),
+    (241_000.0, 250_000.0, "1mm", "241G"),
+    (300_000.0, f64::INFINITY, "submm", "LIGHT"),
+];
+
+/// Pole częstotliwości wiersza `QSO:` (Cabrillo 3.0, H-16): poniżej 50 MHz kHz, od 50 MHz
+/// oznaczenie pasma (`50`, `144`, `432`, `1.2G`, `2.3G`, …, `LIGHT`) — z częstotliwości,
+/// a bez niej z nazwy pasma.
+pub fn cabrillo_frequency(qso: &QsoRecord) -> String {
+    let mhz = qso.freq.filter(|f| f.is_finite() && *f > 0.0);
+    if let Some(mhz) = mhz {
+        if mhz < 50.0 {
+            return ((mhz * 1000.0).round() as u64).to_string();
+        }
+        if let Some((_, _, _, designator)) = CABRILLO_VHF_BANDS
+            .iter()
+            .find(|(low, high, _, _)| (*low..=*high).contains(&mhz))
+        {
+            return (*designator).to_string();
+        }
+    }
+    let band = qso.band.trim().to_ascii_lowercase();
+    if let Some((_, _, _, designator)) = CABRILLO_VHF_BANDS
+        .iter()
+        .find(|(_, _, name, _)| *name == band)
+    {
+        return (*designator).to_string();
+    }
+    match mhz {
+        Some(mhz) => ((mhz * 1000.0).round() as u64).to_string(),
+        None => band_to_cabrillo_freq(&qso.band).to_string(),
     }
 }
 
@@ -998,9 +1061,10 @@ mod tests {
             "lines[1] unexpected: '{}'",
             lines[1]
         );
-        // 3. VHF: 2m zmapowane na "144200 FM", rst 59 / 59, lokatory JO80 i JN79
+        // 3. VHF: 2m jako oznaczenie pasma Cabrillo 3.0 "144" (H-16, nie kHz "144200"),
+        //    rst 59 / 59, lokatory JO80 i JN79
         assert!(
-            lines[2].contains("144200 FM 2026-04-04 1200 SP6INA")
+            lines[2].starts_with("QSO:   144 FM 2026-04-04 1200 SP6INA")
                 && lines[2].contains("JO80")
                 && lines[2].contains("OK1KPA")
                 && lines[2].contains("JN79"),
@@ -1670,5 +1734,92 @@ mod tests {
                 && lines[3].contains("004")
                 && lines[3].contains("DL3SEC")
         );
+    }
+}
+
+/// STAGE-V140-S17F (H-16): raporty w dB emisji cyfrowych (D6) i oznaczenia pasm od 50 MHz.
+#[cfg(test)]
+mod s17f_tests {
+    use super::*;
+
+    fn qso(band: &str, mode: &str, freq: Option<f64>, rst_sent: &str, rst_rcvd: &str) -> QsoRecord {
+        let mut q = QsoRecord::new("DL1XYZ", band, mode);
+        q.freq = freq;
+        q.rst_sent = rst_sent.to_string();
+        q.rst_rcvd = rst_rcvd.to_string();
+        q.qso_date = "20260404".to_string();
+        q.time_on = "120000".to_string();
+        q
+    }
+
+    fn line(q: &QsoRecord) -> Result<String, ContestError> {
+        let mut out = String::new();
+        write_qso_line(&mut out, "SP6INA", q, "001", "042").map(|()| out)
+    }
+
+    #[test]
+    fn h16_digital_modes_accept_signed_db_reports() {
+        for (sent, rcvd) in [("-10", "+05"), ("+00", "-24"), ("-5", "+9"), ("-10", "599")] {
+            let text = line(&qso("20m", "FT8", Some(14.074), sent, rcvd))
+                .unwrap_or_else(|e| panic!("{sent}/{rcvd}: {e}"));
+            assert!(text.contains(&format!(" {sent} ")), "{text}");
+            assert!(text.contains(&format!(" {rcvd} ")), "{text}");
+            assert!(text.trim_end().ends_with("042"), "{text}");
+        }
+        assert_eq!(format_and_validate_rst("-10", "DG"), Ok("-10".to_string()));
+        assert_eq!(
+            format_and_validate_rst(" +05 ", "DG"),
+            Ok("+05".to_string())
+        );
+        for bad in ["-", "+", "--10", "-100", "10-", "-1a", "+51", "+-5"] {
+            assert!(format_and_validate_rst(bad, "DG").is_err(), "{bad}");
+        }
+        for mode in ["CW", "PH", "RY", "FM"] {
+            assert!(format_and_validate_rst("-10", mode).is_err(), "{mode}");
+        }
+        assert!(line(&qso("20m", "FT4", Some(14.080), "-12", "-07")).is_ok());
+    }
+
+    #[test]
+    fn h16_bands_from_50_mhz_use_the_cabrillo_band_designators() {
+        for (band, freq, expected) in [
+            ("6m", Some(50.150), "50"),
+            ("4m", Some(70.200), "70"),
+            ("2m", Some(144.300), "144"),
+            ("1.25m", Some(222.100), "222"),
+            ("70cm", Some(432.200), "432"),
+            ("33cm", Some(903.100), "902"),
+            ("23cm", Some(1296.200), "1.2G"),
+            ("13cm", Some(2320.100), "2.3G"),
+            ("9cm", Some(3400.100), "3.4G"),
+            ("6cm", Some(5760.100), "5.7G"),
+            ("3cm", Some(10368.100), "10G"),
+            ("1.25cm", Some(24048.100), "24G"),
+            ("6mm", Some(47088.100), "47G"),
+            ("4mm", Some(76032.100), "75G"),
+            ("2.5mm", Some(122_250.100), "122G"),
+            ("2mm", Some(134_928.100), "134G"),
+            ("1mm", Some(241_920.100), "241G"),
+            ("2m", None, "144"),
+            ("70CM", None, "432"),
+            ("23cm", None, "1.2G"),
+            ("13cm", None, "2.3G"),
+            ("3cm", None, "10G"),
+        ] {
+            let text = line(&qso(band, "CW", freq, "599", "599"))
+                .unwrap_or_else(|e| panic!("{band}: {e}"));
+            assert!(
+                text.starts_with(&format!("QSO: {expected:>5} CW 2026-04-04 1200 ")),
+                "{band} {freq:?}: {text}"
+            );
+        }
+        for (band, freq, expected) in [
+            ("20m", Some(14.025), "QSO: 14025 CW "),
+            ("80m", Some(3.5251), "QSO:  3525 CW "),
+            ("160m", None, "QSO:  1800 CW "),
+        ] {
+            let text = line(&qso(band, "CW", freq, "599", "599")).expect(band);
+            assert!(text.starts_with(expected), "{band}: {text}");
+        }
     }
 }

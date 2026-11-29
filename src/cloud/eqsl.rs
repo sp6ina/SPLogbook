@@ -353,15 +353,15 @@ pub fn is_eqsl_download_url(url: &reqwest::Url) -> bool {
 /// Krok 1 pobierania skrzynki (B-11): sprawdza komunikat [`EQSL_INBOX_BUILT_MARKER`] i zwraca
 /// pierwsze łącze `href` do pliku `.adi`, rozwiązane względem adresu strony. Łącze `http` do
 /// eqsl.cc jest podnoszone do `https`; inne hosty sprawdza wywołujący.
-pub fn inbox_adi_link(body: &str, page_url: &str) -> Result<reqwest::Url, String> {
+pub fn inbox_adi_link(body: &str, page_url: &str) -> Result<reqwest::Url, EqslInboxError> {
     let lower = body.to_ascii_lowercase();
     if !lower.contains(&EQSL_INBOX_BUILT_MARKER.to_ascii_lowercase()) {
-        let excerpt: String = body.trim().chars().take(300).collect();
-        return Err(format!(
-            "eQSL: skrzynka nie została zbudowana (brak komunikatu „{EQSL_INBOX_BUILT_MARKER}”): {excerpt}"
+        return Err(EqslInboxError::NotBuilt(
+            body.trim().chars().take(300).collect(),
         ));
     }
-    let page = reqwest::Url::parse(page_url).map_err(|e| format!("eQSL: {e}"))?;
+    let page =
+        reqwest::Url::parse(page_url).map_err(|e| EqslInboxError::InvalidUrl(e.to_string()))?;
     let bytes = lower.as_bytes();
     let mut from = 0;
     while let Some(found) = lower[from..].find("href") {
@@ -393,14 +393,42 @@ pub fn inbox_adi_link(body: &str, page_url: &str) -> Result<reqwest::Url, String
         if !path.to_ascii_lowercase().ends_with(".adi") {
             continue;
         }
-        let mut url = page.join(value).map_err(|e| format!("eQSL: {e}"))?;
+        let mut url = page
+            .join(value)
+            .map_err(|e| EqslInboxError::InvalidUrl(e.to_string()))?;
         if url.scheme() == "http" && is_eqsl_host(url.host_str()) {
             let _ = url.set_scheme("https");
         }
         return Ok(url);
     }
-    Err("eQSL: strona skrzynki nie zawiera łącza do pliku .adi".to_string())
+    Err(EqslInboxError::NoAdiLink)
 }
+
+/// Błąd kroku 1 pobierania skrzynki eQSL (B-11).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EqslInboxError {
+    /// Brak komunikatu [`EQSL_INBOX_BUILT_MARKER`]; początek odpowiedzi (już bez hasła).
+    NotBuilt(String),
+    /// Strona nie zawiera łącza do pliku `.adi`.
+    NoAdiLink,
+    /// Nieprawidłowy adres strony albo łącza.
+    InvalidUrl(String),
+}
+
+impl std::fmt::Display for EqslInboxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotBuilt(excerpt) => write!(
+                f,
+                "eQSL: skrzynka nie została zbudowana (brak komunikatu „{EQSL_INBOX_BUILT_MARKER}”): {excerpt}"
+            ),
+            Self::NoAdiLink => write!(f, "eQSL: strona skrzynki nie zawiera łącza do pliku .adi"),
+            Self::InvalidUrl(detail) => write!(f, "eQSL: nieprawidłowy adres pliku ADIF: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for EqslInboxError {}
 
 /// Usuwa wszystkie wystąpienia sekretu z tekstu (także pojedynczo znakowanych).
 pub fn redact_secret(text: &str, secret: &str) -> String {

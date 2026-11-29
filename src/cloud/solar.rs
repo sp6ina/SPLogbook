@@ -58,6 +58,10 @@ impl SpaceWeather {
 pub enum SpaceWeatherError {
     Http(String),
     Network(String),
+    /// Status HTTP inny niż 200 (H-17).
+    Status(u16),
+    /// Odpowiedź bez `<solarflux>` i bez `<kindex>` (np. strona HTML albo pusty XML).
+    MissingData,
 }
 
 impl std::fmt::Display for SpaceWeatherError {
@@ -65,6 +69,8 @@ impl std::fmt::Display for SpaceWeatherError {
         match self {
             Self::Http(e) => write!(f, "HTTP request error: {e}"),
             Self::Network(e) => write!(f, "Network response error: {e}"),
+            Self::Status(code) => write!(f, "HamQTH solar data request failed (HTTP {code})"),
+            Self::MissingData => write!(f, "HamQTH response contains no solar data"),
         }
     }
 }
@@ -90,45 +96,144 @@ impl SpaceWeatherClient {
 
     /// Pobiera najnowszy raport solarny z HamQTH XML
     pub async fn fetch_hamqth_solar(&self) -> Result<SpaceWeather, SpaceWeatherError> {
-        let url = "https://www.hamqth.com/xml.php?solar=1";
-        let resp = self
-            .client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| SpaceWeatherError::Http(e.to_string()))?;
+        self.fetch_hamqth_solar_from(HAMQTH_SOLAR_URL).await
+    }
+
+    /// Wspólna ścieżka pobierania; produkcja woła ją wyłącznie z [`HAMQTH_SOLAR_URL`].
+    async fn fetch_hamqth_solar_from(&self, url: &str) -> Result<SpaceWeather, SpaceWeatherError> {
+        let resp =
+            self.client.get(url).send().await.map_err(|e| {
+                SpaceWeatherError::Http(crate::core::http::sanitize_network_error(&e))
+            })?;
+        let status = resp.status().as_u16();
         let xml = resp
             .text()
             .await
             .map_err(|e| SpaceWeatherError::Network(e.to_string()))?;
+        let mut weather = parse_hamqth_solar(status, &xml)?;
+        weather.updated_utc = jiff::Timestamp::now()
+            .strftime("%Y-%m-%d %H:%M:%S UTC")
+            .to_string();
+        Ok(weather)
+    }
+}
 
-        let sfi = extract_tag(&xml, "solarflux")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(135);
-        let ssn = extract_tag(&xml, "sunspots")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(80);
-        let a_index = extract_tag(&xml, "aindex")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(6);
-        let k_index = extract_tag(&xml, "kindex")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1);
-        let x_ray = extract_tag(&xml, "xray").unwrap_or_else(|| "B1.0".to_string());
-        let geomagnetic_field =
-            extract_tag(&xml, "geomagfield").unwrap_or_else(|| "Quiet".to_string());
+/// Adres raportu słonecznego HamQTH (XML).
+pub const HAMQTH_SOLAR_URL: &str = "https://www.hamqth.com/xml.php?solar=1";
 
-        Ok(SpaceWeather {
-            sfi,
-            ssn,
-            a_index,
-            k_index,
-            x_ray,
-            geomagnetic_field,
-            aurora_latitude: 65,
-            updated_utc: jiff::Timestamp::now()
-                .strftime("%Y-%m-%d %H:%M:%S UTC")
-                .to_string(),
-        })
+/// Raport słoneczny HamQTH (H-17). Wymaga HTTP 200 i co najmniej jednego z `<solarflux>`,
+/// `<kindex>`; inaczej błąd. Wskaźnik, którego raport nie podał, zostaje `0` (tekst pusty) —
+/// program niczego nie wymyśla, a prognozy propagacji liczy tylko przy znanym SFI.
+/// HamQTH nie podaje szerokości owalu zorzy, więc `aurora_latitude` jest `0`.
+pub fn parse_hamqth_solar(status: u16, xml: &str) -> Result<SpaceWeather, SpaceWeatherError> {
+    if status != 200 {
+        return Err(SpaceWeatherError::Status(status));
+    }
+    let number = |tag: &str| extract_tag(xml, tag).and_then(|v| v.trim().parse::<u32>().ok());
+    let sfi = number("solarflux");
+    let k_index = number("kindex");
+    if sfi.is_none() && k_index.is_none() {
+        return Err(SpaceWeatherError::MissingData);
+    }
+    Ok(SpaceWeather {
+        sfi: sfi.unwrap_or(0),
+        ssn: number("sunspots").unwrap_or(0),
+        a_index: number("aindex").unwrap_or(0),
+        k_index: k_index.unwrap_or(0),
+        x_ray: extract_tag(xml, "xray").unwrap_or_default(),
+        geomagnetic_field: extract_tag(xml, "geomagfield").unwrap_or_default(),
+        aurora_latitude: 0,
+        updated_utc: String::new(),
+    })
+}
+
+/// H-17: dane słoneczne tylko z prawdziwej odpowiedzi HamQTH; lokalny serwer `127.0.0.1:0`.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    const XML: &str = "<?xml version=\"1.0\"?><solar><solardata>\
+        <solarflux>152</solarflux><aindex>7</aindex><kindex>2</kindex><xray>B5.1</xray>\
+        <sunspots>101</sunspots><geomagfield>QUIET</geomagfield></solardata></solar>";
+
+    #[test]
+    fn h17_a_full_report_is_parsed() {
+        let w = parse_hamqth_solar(200, XML).expect("report");
+        assert_eq!((w.sfi, w.ssn, w.a_index, w.k_index), (152, 101, 7, 2));
+        assert_eq!(w.x_ray, "B5.1");
+        assert_eq!(w.geomagnetic_field, "QUIET");
+        assert_eq!(w.aurora_latitude, 0, "HamQTH gives no aurora oval latitude");
+    }
+
+    #[test]
+    fn h17_http_errors_and_pages_without_data_are_errors() {
+        assert_eq!(
+            parse_hamqth_solar(503, XML),
+            Err(SpaceWeatherError::Status(503))
+        );
+        for body in [
+            "",
+            "<html><body>Service Unavailable</body></html>",
+            "<solar><solarflux>n/a</solarflux><sunspots>90</sunspots></solar>",
+        ] {
+            assert_eq!(
+                parse_hamqth_solar(200, body),
+                Err(SpaceWeatherError::MissingData),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn h17_missing_values_are_never_invented() {
+        let w = parse_hamqth_solar(200, "<solarflux>140</solarflux>").expect("sfi only");
+        assert_eq!((w.sfi, w.ssn, w.a_index, w.k_index), (140, 0, 0, 0));
+        assert_eq!((w.x_ray.as_str(), w.geomagnetic_field.as_str()), ("", ""));
+        let w = parse_hamqth_solar(200, "<kindex>5</kindex>").expect("k only");
+        assert_eq!((w.sfi, w.k_index), (0, 5));
+    }
+
+    fn serve_once(
+        status: &'static str,
+        body: &'static str,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1");
+        let url = format!(
+            "http://{}/xml.php?solar=1",
+            listener.local_addr().expect("addr")
+        );
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut buffer = [0u8; 2048];
+                let _ = stream.read(&mut buffer);
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (url, handle)
+    }
+
+    #[tokio::test]
+    async fn h17_fetch_checks_the_http_status() {
+        let (url, handle) = serve_once("503 Service Unavailable", XML);
+        let result = SpaceWeatherClient::new()
+            .fetch_hamqth_solar_from(&url)
+            .await;
+        assert_eq!(result, Err(SpaceWeatherError::Status(503)));
+        let _ = handle.join();
+
+        let (url, handle) = serve_once("200 OK", XML);
+        let weather = SpaceWeatherClient::new()
+            .fetch_hamqth_solar_from(&url)
+            .await
+            .expect("report");
+        assert_eq!(weather.sfi, 152);
+        assert!(weather.updated_utc.ends_with("UTC"));
+        let _ = handle.join();
     }
 }

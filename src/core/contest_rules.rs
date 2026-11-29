@@ -4,8 +4,8 @@
 use crate::core::contest_stats::MultKind;
 use crate::core::exchange::ExchangeField;
 use crate::core::exchange::ExchangeField::{
-    Age, Category, District, Grid, Iota, Name, Power, Qth, Rst, Serial, State, Time, Year, Zone,
-    ZoneOrHq,
+    Age, Category, District, Grid, Iota, Name, Qth, Rst, Section, Serial, SerialOrVoivodeship,
+    State, StateOrPower, Time, Year, Zone, ZoneOrHq,
 };
 use crate::core::qso::QsoRecord;
 use std::collections::HashSet;
@@ -333,13 +333,46 @@ pub fn calculate_score(
     (rule.scoring_fn)(qsos, my_dxcc, my_cqzone)
 }
 
-pub fn detect_duplicate(_rule: &ContestRule, qso: &QsoRecord, log: &[QsoRecord]) -> bool {
-    for prev in log {
-        if prev.callsign == qso.callsign && prev.band == qso.band && prev.mode == qso.mode {
-            return true;
-        }
+/// Duplikat w zawodach (H-16): ten sam klucz co punktacja — [`contest_dedup_key`] profilu
+/// zawodów, a bez profilu znak, pasmo i grupa emisji Cabrillo. Porównanie nie rozróżnia
+/// wielkości liter, a USB/LSB/SSB to ta sama emisja.
+pub fn detect_duplicate(rule: &ContestRule, qso: &QsoRecord, log: &[QsoRecord]) -> bool {
+    let profile = ContestProfile::from_name(rule.name);
+    let key_of = |q: &QsoRecord| match &profile {
+        Some(profile) => contest_dedup_key(profile, q),
+        None => format!(
+            "{}:{}:{}",
+            q.callsign.trim().to_ascii_uppercase(),
+            q.band.trim().to_ascii_lowercase(),
+            crate::core::cabrillo::cabrillo_mode(&q.mode)
+        ),
+    };
+    let key = key_of(qso);
+    log.iter().any(|prev| key_of(prev) == key)
+}
+
+/// Pola wymiany odbieranej zależne od strony (decyzja OWNER D4): w SP DX stacja SP odbiera
+/// numer kolejny, a stacja spoza SP literę województwa. Gdy kraj operatora jest nieznany
+/// (`None`), zostaje pole przyjmujące oba warianty.
+pub fn received_exchange_fields(rule: &ContestRule, own_is_sp: Option<bool>) -> Vec<ExchangeField> {
+    rule.exchange_fields
+        .iter()
+        .map(|field| match (field, own_is_sp) {
+            (ExchangeField::SerialOrVoivodeship, Some(true)) => ExchangeField::Serial,
+            (ExchangeField::SerialOrVoivodeship, Some(false)) => ExchangeField::Voivodeship,
+            (field, _) => *field,
+        })
+        .collect()
+}
+
+/// Czy własny znak operatora jest polski (D4): kraj DXCC z bazy prefiksów, a bez niej prefiks
+/// znaku. Pusty znak bez kraju DXCC daje `None`.
+pub fn own_station_is_sp(callsign: &str, dxcc: Option<u32>) -> Option<bool> {
+    if let Some(dxcc) = dxcc.filter(|d| *d > 0) {
+        return Some(dxcc == 269);
     }
-    false
+    let call = callsign.trim();
+    (!call.is_empty()).then(|| is_polish_callsign(call))
 }
 
 /// Kanoniczne oznaczenia 16 polskich województw w SP DX Contest (PZK).
@@ -575,10 +608,12 @@ pub fn is_valid_wpx_band(band: &str) -> bool {
 
 /// Sprawdza, czy stacja jest stacją polską (DXCC 269 lub prefiks SP/SQ/SN/SO/3Z/HF).
 pub fn is_polish_station(q: &QsoRecord) -> bool {
-    if q.dxcc == Some(269) {
-        return true;
-    }
-    let pfx = crate::core::prefix::extract_wpx_prefix(&q.callsign);
+    q.dxcc == Some(269) || is_polish_callsign(&q.callsign)
+}
+
+/// Czy prefiks znaku jest polski (SP/SQ/SN/SO/3Z/HF).
+pub fn is_polish_callsign(callsign: &str) -> bool {
+    let pfx = crate::core::prefix::extract_wpx_prefix(callsign);
     pfx.starts_with("SP")
         || pfx.starts_with("SQ")
         || pfx.starts_with("SN")
@@ -871,23 +906,47 @@ enum IaruMult {
     Hq(String),
 }
 
+/// Mnożnik IARU HF (B-12): decyduje odebrana wymiana — liczba 1..=90 to strefa ITU, inny token
+/// (`DARC`, `R1`, `AC`) to stacja HQ albo urzędnik IARU. Strefa ITU z bazy prefiksów (`ituz`,
+/// uzupełniana przy zapisie każdego QSO) jest tylko zapasem, gdy wymiany nie ma.
 fn iaru_mult(q: &QsoRecord) -> Option<IaruMult> {
-    if let Some(zone) = q.ituz.filter(|z| (1..=90).contains(z)) {
-        return Some(IaruMult::Zone(zone));
-    }
     let token = q
         .srx_string
         .as_deref()
-        .and_then(|s| s.split_whitespace().last())?
-        .trim()
-        .to_ascii_uppercase();
-    if token.is_empty() {
-        return None;
-    }
-    if let Ok(zone) = token.parse::<u32>() {
-        return (1..=90).contains(&zone).then_some(IaruMult::Zone(zone));
+        .and_then(|s| s.split_whitespace().last())
+        .map(|t| t.trim().to_ascii_uppercase())
+        .filter(|t| !t.is_empty());
+    let Some(token) = token else {
+        return q.ituz.filter(|z| (1..=90).contains(z)).map(IaruMult::Zone);
+    };
+    if token.bytes().all(|b| b.is_ascii_digit()) {
+        return token
+            .parse::<u32>()
+            .ok()
+            .filter(|z| (1..=90).contains(z))
+            .map(IaruMult::Zone);
     }
     Some(IaruMult::Hq(token))
+}
+
+/// Etykieta mnożnika IARU HF do macierzy mnożników: strefa `08` albo skrót HQ.
+pub fn iaru_mult_label(q: &QsoRecord) -> Option<String> {
+    iaru_mult(q).map(|mult| match mult {
+        IaruMult::Zone(zone) => format!("{zone:02}"),
+        IaruMult::Hq(hq) => hq,
+    })
+}
+
+/// Pasma IARU HF Championship (regulamin 2.1): 160–10 m bez pasm WARC.
+const IARU_HF_BANDS: &[&str] = &["160m", "80m", "40m", "20m", "15m", "10m"];
+
+/// Emisja IARU HF (regulamin 2.3): wyłącznie CW i fonia (SSB, AM, FM); inne się nie liczą.
+fn iaru_mode_group(mode: &str) -> Option<&'static str> {
+    match crate::core::cabrillo::cabrillo_mode(mode) {
+        "CW" => Some("CW"),
+        "PH" | "FM" => Some("PH"),
+        _ => None,
+    }
 }
 
 /// IARU HF Championship (regulamin ARRL/IARU): QSO we własnej strefie ITU albo ze stacją
@@ -903,14 +962,28 @@ pub fn score_iaru_hf(
     my_continent: &str,
     continent_of: impl Fn(&QsoRecord) -> Option<String>,
 ) -> (u32, u32, u32) {
+    // Kolejność kanoniczna (B-12): przy powtórzonej stacji liczy się najwcześniejsze QSO,
+    // niezależnie od kolejności bufora (okno zawodów sortuje od najnowszego).
+    let mut ordered: Vec<&QsoRecord> = qsos.iter().collect();
+    ordered.sort_by(|a, b| {
+        crate::core::cabrillo::canonical_qso_sort_key(a)
+            .cmp(&crate::core::cabrillo::canonical_qso_sort_key(b))
+            .then_with(|| a.callsign.cmp(&b.callsign))
+    });
     let mut seen = HashSet::new();
     let mut mults = HashSet::new();
     let mut points = 0u32;
-    for q in qsos {
-        let mode_group = crate::core::cabrillo::cabrillo_mode(&q.mode);
+    for q in ordered {
+        let band = q.band.trim().to_ascii_lowercase();
+        if !IARU_HF_BANDS.contains(&band.as_str()) {
+            continue;
+        }
+        let Some(mode_group) = iaru_mode_group(&q.mode) else {
+            continue;
+        };
         let key = (
             q.callsign.trim().to_ascii_uppercase(),
-            q.band.to_ascii_lowercase(),
+            band.clone(),
             mode_group,
         );
         if !seen.insert(key) {
@@ -931,7 +1004,7 @@ pub fn score_iaru_hf(
                 _ => 3,
             },
         };
-        mults.insert((q.band.to_ascii_lowercase(), mult));
+        mults.insert((band, mult));
     }
     let mult_count = mults.len() as u32;
     (points, mult_count, points * mult_count)
@@ -1071,9 +1144,9 @@ fn score_ukrainian(qsos: &[QsoRecord], _my_dxcc: u32, _my_cqzone: u8) -> (u32, u
 pub const RULES: &[ContestRule] = &[
     ContestRule {
         name: "SP DX Contest",
-        exchange_format: "RST + Serial",
-        exchange_fields: &[Rst, Serial],
-        bands: &["80m", "40m", "20m", "15m", "10m"],
+        exchange_format: "RST + Serial / Voivodeship",
+        exchange_fields: &[Rst, SerialOrVoivodeship],
+        bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
         mult_kind: MultKind::DxccPerBand,
         scoring_fn: score_sp_dx,
     },
@@ -1103,8 +1176,8 @@ pub const RULES: &[ContestRule] = &[
     },
     ContestRule {
         name: "ARRL International DX",
-        exchange_format: "RST + Power",
-        exchange_fields: &[Rst, Power],
+        exchange_format: "RST + State/Province or Power",
+        exchange_fields: &[Rst, StateOrPower],
         bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
         mult_kind: MultKind::State,
         scoring_fn: score_arrl_dx,
@@ -1122,7 +1195,7 @@ pub const RULES: &[ContestRule] = &[
         exchange_format: "RST + Zone/HQ",
         exchange_fields: &[Rst, ZoneOrHq],
         bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
-        mult_kind: MultKind::CqZone,
+        mult_kind: MultKind::ItuZoneOrHq,
         scoring_fn: score_iaru,
     },
     ContestRule {
@@ -1144,7 +1217,7 @@ pub const RULES: &[ContestRule] = &[
     ContestRule {
         name: "ARRL Field Day",
         exchange_format: "Category + ARRL Section",
-        exchange_fields: &[Category, State],
+        exchange_fields: &[Category, Section],
         bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
         mult_kind: MultKind::State,
         scoring_fn: score_field_day,
@@ -2769,5 +2842,252 @@ mod tests {
         assert_eq!(sb_wpx.points, wpx_pts);
         assert_eq!(sb_wpx.mults, wpx_mults);
         assert_eq!(sb_wpx.total, wpx_tot);
+    }
+}
+
+/// STAGE-V140-S17F: IARU HF (B-12), wymiana SP DX / ARRL DX / Field Day (B-13), duplikaty (H-16).
+#[cfg(test)]
+mod s17f_tests {
+    use super::*;
+    use crate::core::exchange::parse_exchange;
+
+    fn rule(name: &str) -> &'static ContestRule {
+        RULES
+            .iter()
+            .find(|r| r.name == name)
+            .unwrap_or_else(|| panic!("rule {name}"))
+    }
+
+    fn iaru(call: &str, band: &str, mode: &str, srx: &str, time: &str) -> QsoRecord {
+        let mut q = QsoRecord::new(call, band, mode);
+        q.srx_string = Some(srx.to_string());
+        q.qso_date = "20260711".to_string();
+        q.time_on = time.to_string();
+        q
+    }
+
+    /// Kontynent korespondenta jak z bazy prefiksów; pusty znak nie ma kontynentu.
+    fn eu_or_other(q: &QsoRecord) -> Option<String> {
+        let other = q.callsign.starts_with('K') || q.callsign.starts_with("JA");
+        (!q.callsign.is_empty()).then(|| if other { "NA" } else { "EU" }.to_string())
+    }
+
+    #[test]
+    fn b12_hq_exchange_wins_over_the_zone_from_the_prefix_database() {
+        // The ingest pipeline fills ITUZ from the prefix database for every QSO.
+        let mut darc = iaru("DA0HQ", "20m", "CW", "DARC", "120000");
+        darc.ituz = Some(28);
+        let mut jarl = iaru("JA0HQ", "20m", "CW", "JARL", "120100");
+        jarl.ituz = Some(45);
+        let (points, mults, total) = score_iaru_hf(&[darc, jarl], 28, "EU", eu_or_other);
+        assert_eq!(points, 2, "HQ stations score 1 point each");
+        assert_eq!(mults, 2, "two HQ multipliers, no zone multipliers");
+        assert_eq!(total, 4);
+    }
+
+    #[test]
+    fn b12_the_exchanged_zone_wins_and_ituz_is_only_a_fallback() {
+        let mut from_exchange = iaru("K1ABC", "20m", "CW", "599 08", "120000");
+        from_exchange.ituz = Some(7);
+        let mut other = iaru("W1AW", "20m", "CW", "8", "120100");
+        other.ituz = Some(8);
+        let (points, mults, _) = score_iaru_hf(&[from_exchange, other], 28, "EU", |_| {
+            Some("NA".to_string())
+        });
+        assert_eq!((points, mults), (10, 1), "both QSOs are zone 8");
+
+        let mut no_exchange = QsoRecord::new("K1ABC", "20m", "CW");
+        no_exchange.ituz = Some(8);
+        assert_eq!(
+            score_iaru_hf(&[no_exchange], 28, "EU", |_| Some("NA".to_string())),
+            (5, 1, 5)
+        );
+    }
+
+    #[test]
+    fn b12_only_160_to_10_m_without_warc_and_only_cw_and_phone_count() {
+        let outside = vec![
+            iaru("DL1AAA", "30m", "CW", "28", "120000"),
+            iaru("DL1AAB", "17m", "SSB", "28", "120100"),
+            iaru("DL1AAC", "12m", "CW", "28", "120200"),
+            iaru("DL1AAD", "60m", "CW", "28", "120300"),
+            iaru("DL1AAE", "6m", "CW", "28", "120400"),
+            iaru("DL1AAF", "20m", "FT8", "28", "120500"),
+            iaru("DL1AAG", "20m", "RTTY", "28", "120600"),
+            iaru("DL1AAH", "20m", "PSK31", "28", "120700"),
+        ];
+        assert_eq!(score_iaru_hf(&outside, 28, "EU", eu_or_other), (0, 0, 0));
+
+        let inside = vec![
+            iaru("DL1ABC", "160M", "CW", "28", "120000"),
+            iaru("DL1ABC", "10m", "USB", "28", "120100"),
+            // FM is phone too: the same station on 10 m phone is a dupe.
+            iaru("DL1ABC", "10m", "FM", "28", "120200"),
+            iaru("DL1ABC", "10m", "CW", "28", "120300"),
+        ];
+        assert_eq!(score_iaru_hf(&inside, 28, "EU", eu_or_other), (3, 2, 6));
+    }
+
+    #[test]
+    fn b12_score_does_not_depend_on_the_order_of_qsos() {
+        let first = iaru("OK1ABC", "20m", "CW", "28", "120000");
+        let k = iaru("K1ABC", "20m", "CW", "8", "125000");
+        // The same station again on 20 m CW with another exchange: the earliest QSO counts.
+        let later = iaru("OK1ABC", "20m", "CW", "29", "130000");
+        let ascending = vec![first.clone(), k.clone(), later.clone()];
+        let descending = vec![later, k, first];
+        let a = score_iaru_hf(&ascending, 28, "EU", eu_or_other);
+        let d = score_iaru_hf(&descending, 28, "EU", eu_or_other);
+        assert_eq!(a, d);
+        assert_eq!(a, (1 + 5, 2, 12));
+    }
+
+    #[test]
+    fn b13_sp_dx_accepts_voivodeships_serials_and_160_m() {
+        let r = rule("SP DX Contest");
+        assert!(r.bands.contains(&"160m"), "{:?}", r.bands);
+        for text in ["599 D", "59 M", "599 Z", "599 001", "599 1234"] {
+            assert!(
+                parse_exchange(r.exchange_fields, text).is_ok(),
+                "{text}: {:?}",
+                parse_exchange(r.exchange_fields, text)
+            );
+        }
+        let p = parse_exchange(r.exchange_fields, "599 D").expect("voivodeship");
+        assert_eq!(p.state.as_deref(), Some("D"));
+        for text in ["599 A", "599 X", "599 DX", "599"] {
+            assert!(parse_exchange(r.exchange_fields, text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn b12_rules_table_counts_itu_zones_and_hq_stations() {
+        let r = rule("IARU HF Championship");
+        assert_eq!(r.mult_kind, MultKind::ItuZoneOrHq);
+        let mut hq = QsoRecord::new("DA0HQ", "20m", "CW");
+        hq.srx_string = Some("DARC".to_string());
+        hq.ituz = Some(28);
+        assert_eq!(iaru_mult_label(&hq).as_deref(), Some("DARC"));
+        let mut zone = QsoRecord::new("K1ABC", "20m", "CW");
+        zone.srx_string = Some("8".to_string());
+        assert_eq!(iaru_mult_label(&zone).as_deref(), Some("08"));
+        assert_eq!(
+            crate::core::contest_stats::mult_value(MultKind::ItuZoneOrHq, &hq).as_deref(),
+            Some("DARC")
+        );
+    }
+
+    #[test]
+    fn b13_sp_dx_exchange_depends_on_the_operator_side_d4() {
+        let r = rule("SP DX Contest");
+        assert_eq!(
+            received_exchange_fields(r, None),
+            vec![ExchangeField::Rst, ExchangeField::SerialOrVoivodeship]
+        );
+        // An operator outside Poland receives the voivodeship letter of the SP station.
+        let dx_side = received_exchange_fields(r, Some(false));
+        let p = parse_exchange(&dx_side, "599 D").expect("voivodeship");
+        assert_eq!(p.state.as_deref(), Some("D"));
+        assert!(parse_exchange(&dx_side, "599 001").is_err());
+        assert!(parse_exchange(&dx_side, "599 A").is_err());
+        // An SP operator receives the serial number of the foreign station.
+        let sp_side = received_exchange_fields(r, Some(true));
+        assert_eq!(
+            parse_exchange(&sp_side, "599 001").expect("serial").serial,
+            Some(1)
+        );
+        assert_eq!(
+            parse_exchange(&sp_side, "599001").expect("compact").serial,
+            Some(1)
+        );
+        assert!(parse_exchange(&sp_side, "599 D").is_err());
+        // Other contests keep their fields.
+        let wpx = rule("CQ WPX Contest");
+        assert_eq!(
+            received_exchange_fields(wpx, Some(true)),
+            wpx.exchange_fields.to_vec()
+        );
+
+        assert_eq!(own_station_is_sp("SP6INA", Some(269)), Some(true));
+        assert_eq!(own_station_is_sp("SP6INA", None), Some(true));
+        assert_eq!(own_station_is_sp("HF0POL", None), Some(true));
+        assert_eq!(own_station_is_sp("DL1ABC", Some(230)), Some(false));
+        assert_eq!(own_station_is_sp("DL1ABC", None), Some(false));
+        assert_eq!(own_station_is_sp("SP6INA", Some(0)), Some(true));
+        assert_eq!(own_station_is_sp("  ", None), None);
+    }
+
+    #[test]
+    fn b13_arrl_dx_accepts_states_provinces_and_power() {
+        let r = rule("ARRL International DX");
+        for (text, state, power) in [
+            ("599 NY", Some("NY"), None),
+            ("599 ON", Some("ON"), None),
+            ("59 BC", Some("BC"), None),
+            ("599 100", None, Some("100")),
+            ("599 KW", None, Some("KW")),
+            ("59 1K", None, Some("1K")),
+        ] {
+            let p =
+                parse_exchange(r.exchange_fields, text).unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert_eq!(p.state.as_deref(), state, "{text}");
+            assert_eq!(p.power.as_deref(), power, "{text}");
+        }
+        assert!(parse_exchange(r.exchange_fields, "599 NYC1").is_err());
+    }
+
+    #[test]
+    fn b13_field_day_accepts_two_digit_classes_and_three_letter_sections() {
+        let r = rule("ARRL Field Day");
+        for (text, class, section) in [
+            ("10A EPA", "10A", "EPA"),
+            ("2A SFL", "2A", "SFL"),
+            ("22A LAX", "22A", "LAX"),
+            ("3A CT", "3A", "CT"),
+            ("1D ONE", "1D", "ONE"),
+            ("2A DX", "2A", "DX"),
+        ] {
+            let p =
+                parse_exchange(r.exchange_fields, text).unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert_eq!(p.category.as_deref(), Some(class), "{text}");
+            assert_eq!(p.state.as_deref(), Some(section), "{text}");
+        }
+        for text in ["100A EPA", "10A EPAX", "A EPA", "10A 12", "10A"] {
+            assert!(parse_exchange(r.exchange_fields, text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn b13_the_state_field_of_other_contests_stays_two_letters() {
+        let r = rule("King of Spain DX Contest");
+        assert!(parse_exchange(r.exchange_fields, "59 MD").is_ok());
+        assert!(parse_exchange(r.exchange_fields, "59 EPA").is_err());
+    }
+
+    #[test]
+    fn h16_duplicates_ignore_case_and_treat_usb_and_lsb_as_ssb() {
+        let mut previous = QsoRecord::new("DL1ABC", "20m", "USB");
+        previous.callsign = "dl1abc".to_string();
+        previous.band = "20M".to_string();
+        let log = vec![previous];
+        let candidate = QsoRecord::new("DL1ABC", "20m", "SSB");
+        for contest in [
+            "SP DX Contest",
+            "CQ World Wide DX Contest (SSB)",
+            "ARRL International DX",
+            "IARU HF Championship",
+        ] {
+            assert!(
+                detect_duplicate(rule(contest), &candidate, &log),
+                "{contest}"
+            );
+        }
+        let lsb = QsoRecord::new("DL1ABC", "20m", "LSB");
+        assert!(detect_duplicate(rule("SP DX Contest"), &lsb, &log));
+        let cw = QsoRecord::new("DL1ABC", "20m", "CW");
+        assert!(!detect_duplicate(rule("SP DX Contest"), &cw, &log));
+        assert!(!detect_duplicate(rule("ARRL International DX"), &cw, &log));
+        let other_band = QsoRecord::new("DL1ABC", "40m", "SSB");
+        assert!(!detect_duplicate(rule("SP DX Contest"), &other_band, &log));
     }
 }

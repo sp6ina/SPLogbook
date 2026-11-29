@@ -60,19 +60,47 @@ fn read_f64_be(rdr: &mut Cursor<&[u8]>) -> Option<f64> {
     read_u64_be(rdr).map(f64::from_bits)
 }
 
+/// Błąd odczytu napisu Qt z pakietu UDP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QtStringError {
+    /// Pakiet kończy się przed końcem napisu (kursor przechodzi na koniec pakietu).
+    Truncated,
+    /// Napis dłuższy niż [`MAX_STRING_LEN`]; kursor przechodzi za jego bajty.
+    TooLong,
+    /// Bajty napisu nie są poprawnym UTF-8 (kursor jest już za nimi).
+    InvalidUtf8,
+}
+
 /// Napis UTF-8 w formacie Qt: długość `quint32` i bajty; `0xffffffff` oznacza napis pusty (null).
-fn read_utf8_string(rdr: &mut Cursor<&[u8]>) -> Option<String> {
-    let len = read_u32_be(rdr)?;
+/// M-03: każdy błąd zostawia kursor za napisem (albo na końcu pakietu), więc kolejne pola nie
+/// są czytane z niewłaściwego miejsca.
+fn read_qt_string(rdr: &mut Cursor<&[u8]>) -> Result<Option<String>, QtStringError> {
+    let len = read_u32_be(rdr).ok_or(QtStringError::Truncated)?;
     if len == 0xffff_ffff {
-        return None;
+        return Ok(None);
     }
     let len = len as usize;
+    let total = rdr.get_ref().len();
+    let start = usize::try_from(rdr.position()).unwrap_or(total).min(total);
+    if len > total - start {
+        rdr.set_position(total as u64);
+        return Err(QtStringError::Truncated);
+    }
     if len > MAX_STRING_LEN {
-        return None;
+        rdr.set_position((start + len) as u64);
+        return Err(QtStringError::TooLong);
     }
     let mut buf = vec![0u8; len];
-    rdr.read_exact(&mut buf).ok()?;
-    String::from_utf8(buf).ok()
+    rdr.read_exact(&mut buf)
+        .map_err(|_| QtStringError::Truncated)?;
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| QtStringError::InvalidUtf8)
+}
+
+/// [`read_qt_string`] dla pól, w których błąd i napis pusty znaczą to samo („brak wartości”).
+fn read_utf8_string(rdr: &mut Cursor<&[u8]>) -> Option<String> {
+    read_qt_string(rdr).ok().flatten()
 }
 
 /// Stan instancji WSJT-X (typ 1). Pola dopisane w nowszych wersjach mają wartości
@@ -1055,5 +1083,82 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+}
+
+/// STAGE-V140-S17F (M-03): napis dłuższy niż `MAX_STRING_LEN` nie rozsynchronizowuje kursora.
+#[cfg(test)]
+mod s17f_tests {
+    use super::*;
+
+    #[test]
+    fn m03_an_oversized_string_is_skipped_and_the_next_fields_stay_aligned() {
+        let mut w = QtWriter::header(1, "WSJT-X");
+        w.0.extend_from_slice(&14_074_000u64.to_be_bytes());
+        w.utf8(&"X".repeat(MAX_STRING_LEN + 1)); // mode: too long
+        w.utf8("K1ABC"); // dx_call
+        w.utf8("-10"); // report
+        w.utf8("FT8"); // tx_mode
+        let Some(WsjtxMessage::Status(status)) = parse_packet(&w.0) else {
+            panic!("status packet");
+        };
+        assert_eq!(status.dial_freq, 14_074_000);
+        assert_eq!(status.mode, "");
+        assert_eq!(status.dx_call, "K1ABC");
+        assert_eq!(status.report, "-10");
+        assert_eq!(status.tx_mode, "FT8");
+    }
+
+    #[test]
+    fn m03_read_qt_string_moves_past_an_oversized_string() {
+        let mut data = Vec::new();
+        let long = vec![b'X'; MAX_STRING_LEN + 1];
+        data.extend_from_slice(&(long.len() as u32).to_be_bytes());
+        data.extend_from_slice(&long);
+        data.extend_from_slice(&3u32.to_be_bytes());
+        data.extend_from_slice(b"ABC");
+        data.extend_from_slice(&0xffff_ffffu32.to_be_bytes());
+        data.extend_from_slice(&2u32.to_be_bytes());
+        data.extend_from_slice(&[0xff, 0xfe]);
+        data.extend_from_slice(&9u32.to_be_bytes());
+        data.extend_from_slice(b"short");
+        let mut rdr = Cursor::new(data.as_slice());
+        assert_eq!(read_qt_string(&mut rdr), Err(QtStringError::TooLong));
+        assert_eq!(read_qt_string(&mut rdr), Ok(Some("ABC".to_string())));
+        assert_eq!(read_qt_string(&mut rdr), Ok(None));
+        assert_eq!(read_qt_string(&mut rdr), Err(QtStringError::InvalidUtf8));
+        assert_eq!(read_qt_string(&mut rdr), Err(QtStringError::Truncated));
+        assert_eq!(rdr.position() as usize, data.len());
+        assert_eq!(read_qt_string(&mut rdr), Err(QtStringError::Truncated));
+    }
+
+    #[test]
+    fn m03_required_strings_that_cannot_be_read_reject_the_message() {
+        // Decode with a message longer than the limit.
+        let mut w = QtWriter::header(2, "WSJT-X");
+        w.bool(true);
+        w.u32(45_000_000);
+        w.i32(-10);
+        w.f64(0.1);
+        w.u32(1200);
+        w.utf8("~");
+        w.utf8(&"C".repeat(MAX_STRING_LEN + 1));
+        assert!(parse_packet(&w.0).is_none());
+
+        // Declared length past the end of the packet.
+        let mut w = QtWriter::header(2, "WSJT-X");
+        w.bool(true);
+        w.u32(45_000_000);
+        w.i32(-10);
+        w.f64(0.1);
+        w.u32(1200);
+        w.utf8("~");
+        w.u32(10_000);
+        w.0.extend_from_slice(b"CQ K1ABC FN42");
+        assert!(parse_packet(&w.0).is_none());
+
+        // An oversized client id rejects every packet type.
+        let w = QtWriter::header(0, &"I".repeat(MAX_STRING_LEN + 1));
+        assert!(parse_packet(&w.0).is_none());
     }
 }

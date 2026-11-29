@@ -27,6 +27,31 @@ pub struct AdvancedFilterDialog {
     pub status_message: Option<String>,
 }
 
+/// Rekordy filtra do eksportu ADIF razem z polami spoza mapowania (`qso_extra`, M-01).
+pub fn filtered_qsos_for_export(
+    db: &LogDatabase,
+    filter: &AdvancedQsoFilter,
+) -> rusqlite::Result<Vec<QsoRecord>> {
+    let mut qsos = db.search_qsos_advanced(filter)?;
+    if let Some(journal_id) = filter.journal_id.as_deref() {
+        db.attach_extra_fields_for_journal(journal_id, &mut qsos)?;
+    }
+    Ok(qsos)
+}
+
+/// Zapisuje eksport ADIF do pliku; błąd utworzenia, zapisu i utrwalenia pliku wraca do
+/// wywołującego (M-01).
+pub fn write_adif_file(
+    path: &std::path::Path,
+    qsos: &[QsoRecord],
+    author_call: &str,
+) -> std::io::Result<()> {
+    let content = export_adif(qsos, "SPLogbook", author_call);
+    let mut file = File::create(path)?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()
+}
+
 impl AdvancedFilterDialog {
     pub fn build_filter(&self, journal_id: Option<&str>) -> AdvancedQsoFilter {
         AdvancedQsoFilter {
@@ -192,29 +217,42 @@ impl AdvancedFilterDialog {
                         .clicked()
                     {
                         let filter = self.build_filter(active_journal_id);
-                        if let Ok(qsos) = db.search_qsos_advanced(&filter) {
-                            if qsos.is_empty() {
+                        match filtered_qsos_for_export(db, &filter) {
+                            Ok(qsos) if qsos.is_empty() => {
                                 self.status_message =
                                     Some(tr(key::FILTER_NO_QSOS_TO_EXPORT, lang).to_string());
-                            } else if let Some(path) = rfd::FileDialog::new()
-                                .add_filter(tr(key::FILE_FILTER_ADIF, lang), &["adi", "adif"])
-                                .set_file_name("SPLogbook-filtered.adi")
-                                .save_file()
-                            {
-                                let author_call = if my_callsign.trim().is_empty() {
-                                    "N0CALL"
-                                } else {
-                                    my_callsign
-                                };
-                                let content = export_adif(&qsos, "SPLogbook", author_call);
-                                if let Ok(mut f) = File::create(&path) {
-                                    let _ = f.write_all(content.as_bytes());
-                                    self.status_message = Some(
-                                        Msg::new(key::FILTER_EXPORT_SUCCESS)
-                                            .arg("path", path.display().to_string())
-                                            .text(lang),
-                                    );
+                            }
+                            Ok(qsos) => {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter(tr(key::FILE_FILTER_ADIF, lang), &["adi", "adif"])
+                                    .set_file_name("SPLogbook-filtered.adi")
+                                    .save_file()
+                                {
+                                    let author_call = if my_callsign.trim().is_empty() {
+                                        "N0CALL"
+                                    } else {
+                                        my_callsign
+                                    };
+                                    let path_text = path.display().to_string();
+                                    // M-01: błąd zapisu pliku jest zgłaszany, nie przemilczany.
+                                    self.status_message =
+                                        Some(match write_adif_file(&path, &qsos, author_call) {
+                                            Ok(()) => Msg::new(key::FILTER_EXPORT_SUCCESS)
+                                                .arg("path", path_text)
+                                                .text(lang),
+                                            Err(e) => Msg::new(key::FILE_WRITE_ERROR)
+                                                .arg("path", path_text)
+                                                .arg("err", e.to_string())
+                                                .text(lang),
+                                        });
                                 }
+                            }
+                            Err(e) => {
+                                self.status_message = Some(
+                                    Msg::new(key::EXPORT_ERR_READ_LOG)
+                                        .arg("err", e.to_string())
+                                        .text(lang),
+                                );
                             }
                         }
                     }
@@ -231,5 +269,38 @@ impl AdvancedFilterDialog {
             open = false;
         }
         self.is_open = open;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m01_filtered_export_keeps_extra_fields_and_reports_write_errors() {
+        let db = LogDatabase::open_in_memory().expect("db");
+        let mut q = QsoRecord::new("W1AW", "20m", "CW");
+        q.qso_date = "20260601".to_string();
+        q.time_on = "120000".to_string();
+        q.extra_fields = vec![("APP_TEST_FOO".to_string(), "bar".to_string())];
+        db.insert_qso(&q).expect("insert");
+
+        let filter = AdvancedFilterDialog::default().build_filter(Some("DEFAULT"));
+        let qsos = filtered_qsos_for_export(&db, &filter).expect("filtered");
+        assert_eq!(qsos.len(), 1);
+        assert_eq!(
+            qsos[0].extra_fields,
+            vec![("APP_TEST_FOO".to_string(), "bar".to_string())]
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("filtered.adi");
+        write_adif_file(&path, &qsos, "SP6INA").expect("write");
+        let text = std::fs::read_to_string(&path).expect("read back");
+        assert!(text.contains("<APP_TEST_FOO:3>bar"), "{text}");
+
+        assert!(write_adif_file(dir.path(), &qsos, "SP6INA").is_err());
+        let missing = dir.path().join("missing").join("filtered.adi");
+        assert!(write_adif_file(&missing, &qsos, "SP6INA").is_err());
     }
 }

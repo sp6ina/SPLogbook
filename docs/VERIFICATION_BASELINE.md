@@ -4,7 +4,7 @@ Single source of truth for verified test counters and dependency-audit state. Co
 only here; every other document links to this file. Never update a counter without a real
 measurement, and always record the measurement date.
 
-**Data pomiaru:** 2026-11-29 (ostatni pomiar: etap S17e (pobieranie potwierdzeń LoTW i skrzynki eQSL) na gałęzi `release/1.4.0`, `cargo test --workspace --all-targets -j 1 --no-fail-fast` bez filtra)
+**Data pomiaru:** 2026-11-29 (ostatni pomiar: etap S17f (zawody, Cabrillo 3.0, integralność ADIF, dane słoneczne, SCP) na gałęzi `release/1.4.0`, `cargo test --workspace --all-targets -j 1 --no-fail-fast` bez filtra)
 **Środowisko:** Windows 10/11 x86_64, `rustc 1.99.0`, `cargo 1.99.0`, `-j 1`
 **HEAD pomiaru:** commit zawierający ten plik (`git log -1 --format=%H`)
 
@@ -26,9 +26,9 @@ cargo test --workspace --all-targets -j 1 -- --skip powershell_real_execution_fu
 
 | Metric | Value |
 |---|---|
-| TOTAL REGISTERED TESTS: | 4053 |
-| TOTAL EXECUTED TESTS: | 4043 |
-| TOTAL PASSED TESTS: | 4043 |
+| TOTAL REGISTERED TESTS: | 4086 |
+| TOTAL EXECUTED TESTS: | 4076 |
+| TOTAL PASSED TESTS: | 4076 |
 | TOTAL FAILED TESTS: | 0 |
 | TOTAL IGNORED TESTS: | 10 |
 | HIL IGNORED TESTS: | 10 |
@@ -47,7 +47,7 @@ it on such hosts. The 1.4.0 measurement ran it unfiltered and it passed; CI neve
 | `security_guard` (incl. `chrono_replacement_*`, `f20r4_*`, `p1_f21_*`, F-18/eQSL/F-06 rules, ADR-72 release guards) | 216 / 216 |
 | `p1_f20_upload_selection` | 29 / 29 |
 | `p1_f20r_recovery` / `p1_f20r_sent_dates` / `p1_f20r_credential_safety` | 31 / 31, 21 / 21, 13 / 13 |
-| library unit tests (`--lib`) | 2700 / 2700 |
+| library unit tests (`--lib`) | 2733 / 2733 |
 | `p1_f21_cabrillo_export` | 4 / 4 |
 | `p1_f19_award_references` | 51 / 51 |
 | `p1_f16_logbook_pagination` | 55 / 55 |

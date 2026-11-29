@@ -73,6 +73,10 @@ pub struct LogViewState {
     pub cache: LogViewCache,
     /// `true` while `recent_qsos` holds an advanced-filter result instead of the whole journal.
     pub buffer_is_filtered: bool,
+    /// The whole journal while `recent_qsos` holds an advanced-filter result (H-17), so award
+    /// statistics and the world map never see the filtered subset. Read it through
+    /// [`LogViewState::journal_qsos`].
+    pub journal_rows: Option<Vec<QsoRecord>>,
 }
 
 impl Default for LogViewState {
@@ -96,6 +100,7 @@ impl Default for LogViewState {
             log_revision: 0,
             cache: LogViewCache::default(),
             buffer_is_filtered: false,
+            journal_rows: None,
         }
     }
 }
@@ -117,15 +122,25 @@ impl LogViewState {
     pub fn set_journal_rows(&mut self, rows: Vec<QsoRecord>) {
         self.recent_qsos = rows;
         self.buffer_is_filtered = false;
+        self.journal_rows = None;
         self.renumber();
         self.bump_revision();
     }
 
     /// Replaces the buffer with an advanced-filter result; journal numbers are kept.
     pub fn set_filtered_rows(&mut self, rows: Vec<QsoRecord>) {
-        self.recent_qsos = rows;
+        if self.buffer_is_filtered {
+            self.recent_qsos = rows;
+        } else {
+            self.journal_rows = Some(std::mem::replace(&mut self.recent_qsos, rows));
+        }
         self.buffer_is_filtered = true;
         self.bump_revision();
+    }
+
+    /// The whole active journal, also while an advanced filter narrows the view (H-17).
+    pub fn journal_qsos(&self) -> &[QsoRecord] {
+        self.journal_rows.as_deref().unwrap_or(&self.recent_qsos)
     }
 
     /// Chronological numbers derived from the buffer order: the oldest QSO is number 1.
@@ -167,6 +182,9 @@ impl LogViewState {
         let ids: HashSet<i64> = ids.iter().copied().collect();
         self.recent_qsos
             .retain(|q| q.id.is_none_or(|id| !ids.contains(&id)));
+        if let Some(rows) = self.journal_rows.as_mut() {
+            rows.retain(|q| q.id.is_none_or(|id| !ids.contains(&id)));
+        }
         self.selected_qso_ids.retain(|id| !ids.contains(id));
         self.renumber();
         self.bump_revision();
@@ -524,6 +542,29 @@ mod tests {
         assert_eq!(state.qso_numbers.get(&2), Some(&2));
         state.set_journal_rows(vec![dated(1, "20261001", "1200")]);
         assert!(!state.buffer_is_filtered);
+    }
+
+    #[test]
+    fn h17_a_filtered_view_keeps_the_whole_journal_for_statistics() {
+        let mut state = LogViewState::default();
+        state.set_journal_rows(synthetic_rows(5));
+        assert_eq!(state.journal_qsos().len(), 5);
+        state.set_filtered_rows(synthetic_rows(5).into_iter().take(2).collect());
+        assert_eq!(state.recent_qsos.len(), 2);
+        assert_eq!(state.journal_qsos().len(), 5);
+        // A second filter keeps the journal, not the previous filter result.
+        state.set_filtered_rows(synthetic_rows(5).into_iter().skip(4).collect());
+        assert_eq!(state.recent_qsos.len(), 1);
+        assert_eq!(state.journal_qsos().len(), 5);
+        state.remove_records(&[1]);
+        assert_eq!(state.journal_qsos().len(), 4);
+        state.set_journal_rows(synthetic_rows(3));
+        assert!(state.journal_rows.is_none());
+        assert_eq!(state.journal_qsos().len(), 3);
+        assert!(std::ptr::eq(
+            state.journal_qsos().as_ptr(),
+            state.recent_qsos.as_ptr()
+        ));
     }
 
     #[test]

@@ -17,9 +17,12 @@ fn now_utc_secs() -> i64 {
 }
 
 impl SpLogApp {
-    /// Aktywna (niezakończona) sesja zawodów.
+    /// Aktywna (niezakończona) sesja zawodów aktywnego dziennika (H-16).
     pub fn active_contest_session(&self) -> Option<&ContestSession> {
-        self.contest.session.as_ref().filter(|s| s.is_active())
+        self.contest
+            .session
+            .as_ref()
+            .filter(|s| s.is_active() && s.belongs_to(&self.active_journal.id))
     }
 
     /// Rozpoczyna sesję wybranych zawodów. Numeracja zaczyna się od 001.
@@ -29,7 +32,12 @@ impl SpLogApp {
             self.config.station.cq_zone,
             self.config.station.itu_zone,
         );
-        let mut session = ContestSession::start(&self.contest.name, sent, now_utc_secs());
+        let mut session = ContestSession::start(
+            &self.contest.name,
+            &self.active_journal.id,
+            sent,
+            now_utc_secs(),
+        );
         if let Some(previous) = &self.contest.session {
             // Kategorie zgłoszenia zwykle się nie zmieniają między zawodami.
             session.categories = previous.categories.clone();

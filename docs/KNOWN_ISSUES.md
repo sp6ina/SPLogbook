@@ -964,3 +964,47 @@ binaries).
 
 Residual risk: the matrix updates each archive with itself (same version). An update between
 two different published versions is first exercised by the 1.4.0 → 1.4.x release.
+
+## 12. STAGE-V140-S17E / S17F — QSL downloads, contests and ADIF (2026-11-29)
+
+Fixed (software verified; LoTW, eQSL and HamQTH only against local test servers):
+
+* **B-11** — the LoTW report query carries `qso_query=1&qso_qsl=yes`, needs HTTP 200 and an
+  ADIF header and reports the login error page as a login error; only `QSL_RCVD=Y` /
+  `LOTW_QSL_RCVD=Y` records are confirmations. The eQSL inbox is downloaded in two steps
+  (page with "Your ADIF log file has been built", then the linked `.adi` on `eqsl.cc` over
+  HTTPS).
+* **B-12** — IARU HF takes the zone or HQ abbreviation from the received exchange (the prefix
+  zone only when there is none), counts 160–10 m without WARC and CW/phone only, sorts QSOs
+  canonically and uses the ITU zone / HQ multiplier kind.
+* **B-13** — SP DX (decision D4: SP receives the serial, DX the voivodeship; both accepted
+  when the operator's country is unknown; 160 m added), ARRL DX (state/province or power) and
+  ARRL Field Day (a one- or two-digit transmitter count in the class, e.g. `10A`, and a
+  separate 2–3 letter ARRL/RAC section field).
+* **H-15** — POTA goes to `POTA_REF`/`MY_POTA_REF` when the record has another `SIG`/`MY_SIG`;
+  the general ADIF import no longer copies a paper `QSLRDATE` into the eQSL date (the eQSL
+  inbox path still does); `<EOH>` counts only before the first `<EOR>` and never inside a field
+  value.
+* **H-16** — Cabrillo band designators from 50 MHz, signed dB reports for digital modes
+  (decision D6), dupes through the contest dedup key, `journal_id` in the contest session.
+* **H-17** — HamQTH solar data need HTTP 200 and the solar flux or K index; `rebuild_scp`
+  reloads MASTER.SCP; the awards matrix and the world map read the whole journal while the
+  advanced filter is on.
+* **M-01 / M-03 / M-08** — filtered ADIF export reports write errors and keeps `qso_extra`,
+  ADX export keeps `qso_extra`; an over-long WSJT-X string moves the cursor past itself;
+  sub-squares outside `A–X` are rejected.
+
+Limitations:
+
+* **V140-S17F-L1 (P3)** — the contest serial (`stx`) is not saved after every QSO nor matched
+  with the highest stored serial after a crash (H-16, not in this stage).
+* **V140-S17F-L2 (P3)** — without country files the contest window assumes DXCC 269, while the
+  Cabrillo export uses 0 (H-16, not in this stage).
+* **V140-S17F-L3 (P3)** — changing the contest in the drop-down during a session scores the
+  Cabrillo `CLAIMED-SCORE` by the newly selected rules (H-16, not in this stage).
+* **V140-S17F-L4 (P3)** — there is one contest session slot: starting a session in another log
+  replaces the session of the previous log (its QSOs keep their `CONTEST_ID`).
+* **V140-S17F-L5 (P3)** — a HamQTH report with only one of the solar flux and the K index shows
+  the missing index as 0 (no data).
+* **V140-S17F-L6 (P3)** — the IARU multiplier matrix shows only worked zones and HQ stations,
+  not all 90 ITU zones.

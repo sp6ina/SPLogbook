@@ -6864,3 +6864,114 @@ fn f09_second_instance_on_the_same_log_is_not_reported_as_a_crash() {
     assert!(third.gui.chrome.toasts.is_empty());
     third.backup_on_exit();
 }
+
+/// STAGE-V140-S17F (H-17): przełączenie dziennika i Restore nie gubią znaków z MASTER.SCP.
+#[tokio::test]
+async fn h17_rebuild_scp_keeps_the_master_scp_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = qso_form_test_app();
+    app.paths.active_db_path = dir.path().join("SPLogbook.db");
+    std::fs::write(
+        dir.path().join("MASTER.SCP"),
+        "# Super Check Partial\nZZ9ZZZ\nYY8YYY\n",
+    )
+    .unwrap();
+    let mut q = QsoRecord::new("SP6XYZ", "20m", "CW");
+    q.qso_date = "20260601".to_string();
+    q.time_on = "120000".to_string();
+    app.services.log_db.lock().unwrap().insert_qso(&q).unwrap();
+    app.services.scp_engine.lock().unwrap().insert("OLD1OLD");
+
+    app.rebuild_scp();
+
+    let scp = app.services.scp_engine.lock().unwrap();
+    assert!(scp.search("ZZ9", 5).contains(&"ZZ9ZZZ".to_string()));
+    assert!(scp.search("YY8", 5).contains(&"YY8YYY".to_string()));
+    assert!(scp.search("SP6XYZ", 5).contains(&"SP6XYZ".to_string()));
+    assert!(
+        scp.search("OLD1", 5).is_empty(),
+        "calls of the previous journal are dropped"
+    );
+}
+
+/// STAGE-V140-S17F (H-16): sesja zawodów należy do dziennika, w którym ją rozpoczęto.
+#[tokio::test]
+async fn h16_a_contest_session_is_active_only_in_its_journal() {
+    let (_config_dir, mut app) = s7_app();
+    app.contest.name = "CQ WPX Contest (CW)".to_string();
+    app.start_contest_session();
+    let journal = app.active_journal.id.clone();
+    assert_eq!(
+        app.contest.session.as_ref().map(|s| s.journal_id.clone()),
+        Some(journal.clone())
+    );
+    assert!(app.active_contest_session().is_some());
+
+    app.active_journal.id = "PORTABLE".to_string();
+    assert!(app.active_contest_session().is_none());
+    let mut q = QsoRecord::new("K1ABC", "20m", "CW");
+    assert!(!app.tag_contest_qso(&mut q));
+    assert_eq!(q.contest_id, None, "no tagging in another journal");
+
+    app.active_journal.id = journal;
+    let mut q = QsoRecord::new("K1ABC", "20m", "CW");
+    assert!(app.tag_contest_qso(&mut q));
+    assert_eq!(q.contest_id.as_deref(), Some("CQ-WPX-CW"));
+}
+
+/// STAGE-V140-S17F (H-17): mapa świata liczy znaczniki z pełnego dziennika przy aktywnym filtrze.
+#[tokio::test]
+async fn h17_world_map_markers_come_from_the_whole_journal_when_filtered() {
+    let mut app = qso_form_test_app();
+    {
+        let db = app.services.log_db.lock().unwrap();
+        for (call, grid) in [("K1ABC", "FN42"), ("DL1ABC", "JO62"), ("JA1ABC", "PM95")] {
+            let mut q = QsoRecord::new(call, "20m", "CW");
+            q.qso_date = "20260601".to_string();
+            q.time_on = "120000".to_string();
+            q.gridsquare = Some(grid.to_string());
+            db.insert_qso(&q).unwrap();
+        }
+    }
+    app.reload_qsos();
+    let only_k = app
+        .log_view
+        .recent_qsos
+        .iter()
+        .filter(|q| q.callsign == "K1ABC")
+        .cloned()
+        .collect();
+    app.apply_filtered_qsos(only_k);
+    assert_eq!(app.log_view.recent_qsos.len(), 1);
+
+    let ctx = egui::Context::default();
+    let raw_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(900.0, 600.0),
+        )),
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(raw_input, |ui| {
+        crate::gui::world_map::render_world_map_content(&mut app, ui);
+    });
+    output.textures_delta.clear();
+    assert_eq!(app.world_map.markers.len(), 3);
+}
+
+/// STAGE-V140-S17F (M-01): eksport ADX dziennika zawiera pola spoza mapowania (`qso_extra`).
+#[tokio::test]
+async fn m01_journal_adx_export_includes_extra_fields() {
+    let app = qso_form_test_app();
+    let mut q = QsoRecord::new("W1AW", "20m", "CW");
+    q.qso_date = "20260601".to_string();
+    q.time_on = "120000".to_string();
+    q.extra_fields = vec![("APP_TEST_FOO".to_string(), "bar".to_string())];
+    app.services.log_db.lock().unwrap().insert_qso(&q).unwrap();
+    let (count, xml) = app.journal_adx_export().expect("adx");
+    assert_eq!(count, 1);
+    assert!(
+        xml.contains("<APP PROGRAMID=\"TEST\" FIELDNAME=\"FOO\" TYPE=\"S\">bar</APP>"),
+        "{xml}"
+    );
+}

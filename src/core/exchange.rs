@@ -51,6 +51,12 @@ pub enum ExchangeField {
     Category,
     /// Okręg / prowincja / oblast / prefektura / sekcja ARRL (token ogólny).
     District,
+    /// Litera województwa w SP DX Contest (`B C D F G J K L M O P R S U W Z`).
+    Voivodeship,
+    /// SP DX: numer kolejny albo litera województwa, gdy strona operatora jest nieznana (D4).
+    SerialOrVoivodeship,
+    /// Sekcja ARRL/RAC w ARRL Field Day (2–3 litery, np. `CT`, `EPA`, `ONE`, `DX`).
+    Section,
 }
 
 /// Wynik parsowania wymiany — pola ustrukturyzowane.
@@ -343,7 +349,10 @@ pub fn format_sent_exchange(fields: &[ExchangeField], rst: &str, serial: u32) ->
             | ExchangeField::Time
             | ExchangeField::Hq
             | ExchangeField::Category
-            | ExchangeField::District => parts.push("?".to_string()),
+            | ExchangeField::District
+            | ExchangeField::Voivodeship
+            | ExchangeField::SerialOrVoivodeship
+            | ExchangeField::Section => parts.push("?".to_string()),
         }
     }
     parts.join(" ")
@@ -403,6 +412,9 @@ fn field_label(field: ExchangeField) -> &'static str {
         ExchangeField::Hq => "skrót HQ",
         ExchangeField::Category => "kategoria",
         ExchangeField::District => "okręg/prowincja/oblast",
+        ExchangeField::Voivodeship => "litera województwa",
+        ExchangeField::SerialOrVoivodeship => "numer lub litera województwa",
+        ExchangeField::Section => "sekcja ARRL/RAC",
     }
 }
 
@@ -422,6 +434,7 @@ fn tokenize(text: &str, fields: &[ExchangeField]) -> Vec<String> {
                         | ExchangeField::ZoneOrHq
                         | ExchangeField::ItuZone
                         | ExchangeField::Serial
+                        | ExchangeField::SerialOrVoivodeship
                 )
             });
             let rst_len = if is_3digit_cw_rst && (compact.len() == 6 || expects_zone_or_serial) {
@@ -478,7 +491,11 @@ fn match_token(field: ExchangeField, token: &str, out: &mut ParsedExchange) -> b
             }
         }
         ExchangeField::StateOrPower => {
-            if is_state(token) {
+            // ARRL DX (B-13): W/VE wysyłają stan/prowincję, DX moc; `KW`, `LP` itd. to moc.
+            if is_power_keyword(token) {
+                out.power = Some(token.to_string());
+                true
+            } else if is_state(token) {
                 out.state = Some(token.to_string());
                 true
             } else if is_power(token) {
@@ -592,7 +609,45 @@ fn match_token(field: ExchangeField, token: &str, out: &mut ParsedExchange) -> b
                 false
             }
         }
+        // Województwo i sekcja trafiają do pola stanu (ADIF `STATE`, mnożnik zawodów).
+        ExchangeField::Voivodeship => {
+            if is_voivodeship(token) {
+                out.state = Some(token.to_string());
+                true
+            } else {
+                false
+            }
+        }
+        ExchangeField::SerialOrVoivodeship => {
+            if is_voivodeship(token) {
+                out.state = Some(token.to_string());
+                true
+            } else if is_digits(token) && token.len() <= 6 {
+                out.serial = token.parse::<u32>().ok();
+                true
+            } else {
+                false
+            }
+        }
+        ExchangeField::Section => {
+            if is_section(token) {
+                out.state = Some(token.to_string());
+                true
+            } else {
+                false
+            }
+        }
     }
+}
+
+fn is_voivodeship(token: &str) -> bool {
+    let mut chars = token.chars();
+    matches!((chars.next(), chars.next()), (Some(c), None)
+        if crate::core::contest_rules::SP_VOIVODESHIPS.contains(&c.to_ascii_uppercase()))
+}
+
+fn is_section(token: &str) -> bool {
+    (2..=3).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
 fn is_rst(token: &str) -> bool {
@@ -642,8 +697,12 @@ fn is_state(token: &str) -> bool {
     token.len() == 2 && token.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
+fn is_power_keyword(token: &str) -> bool {
+    matches!(token, "KW" | "QRP" | "LP" | "HP" | "LOW" | "HIGH")
+}
+
 fn is_power(token: &str) -> bool {
-    if matches!(token, "KW" | "QRP" | "LP" | "HP" | "LOW" | "HIGH") {
+    if is_power_keyword(token) {
         return true;
     }
     let (num, _suffix) = if let Some(stripped) = token.strip_suffix("KW") {
@@ -725,9 +784,17 @@ fn is_hq(token: &str) -> bool {
 }
 
 fn is_category(token: &str) -> bool {
+    let bytes = token.as_bytes();
     if token.len() == 2 {
-        let bytes = token.as_bytes();
         return bytes[0].is_ascii_digit() && bytes[1].is_ascii_alphabetic();
+    }
+    // Field Day (B-13): liczba nadajników może być dwucyfrowa, np. `10A`, `22A`.
+    if token.len() == 3
+        && bytes[0].is_ascii_digit()
+        && bytes[1].is_ascii_digit()
+        && bytes[2].is_ascii_alphabetic()
+    {
+        return true;
     }
     is_word(token) && token.len() <= 3
 }

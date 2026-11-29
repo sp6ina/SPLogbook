@@ -690,19 +690,41 @@ impl SpLogApp {
         }
     }
 
-    /// Odbudowuje silnik podpowiedzi SCP z unikalnych znaków aktywnego dziennika (DATA-005).
-    /// Bez limitu i alfabetycznego ucięcia (STAGE-V140-S1): SCP zna każdy znak dziennika.
+    /// Odbudowuje silnik podpowiedzi SCP: najpierw MASTER.SCP z katalogu bazy (H-17), potem
+    /// unikalne znaki aktywnego dziennika (DATA-005). Bez limitu i alfabetycznego ucięcia
+    /// (STAGE-V140-S1): SCP zna każdy znak dziennika. Znaki poprzedniego dziennika znikają.
     pub fn rebuild_scp(&mut self) {
         let journal_id = self.active_journal.id.clone();
+        let master = std::fs::read(self.master_scp_path()).ok();
         if let Ok(db) = self.services.log_db.lock()
             && let Ok(calls) = db.get_all_distinct_callsigns_for_journal(&journal_id)
             && let Ok(mut scp) = self.services.scp_engine.lock()
         {
             scp.clear();
+            if let Some(bytes) = master.as_deref() {
+                scp.load_from_reader(bytes);
+            }
             for c in calls {
                 scp.insert(&c);
             }
         }
+    }
+
+    /// Katalog bazy danych; leżą w nim MASTER.SCP i pozostałe pobrane dane referencyjne.
+    pub fn database_dir(&self) -> std::path::PathBuf {
+        self.paths
+            .active_db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(
+                || std::path::PathBuf::from("databases"),
+                std::path::Path::to_path_buf,
+            )
+    }
+
+    /// Plik MASTER.SCP wczytywany przy starcie, po aktualizacji danych i w [`Self::rebuild_scp`].
+    pub fn master_scp_path(&self) -> std::path::PathBuf {
+        self.database_dir().join("MASTER.SCP")
     }
 
     /// Bezpieczne przełączenie aktywnego dziennika z pełnym unieważnieniem stanu starego dziennika (DATA-004, DATA-005)

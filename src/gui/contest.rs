@@ -167,10 +167,18 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             &app.config.custom_contests[idx].exchange_format,
         ))
     } else {
+        // D4: w SP DX wymiana odbierana zależy od kraju operatora (SP odbiera numer, DX województwo).
+        let own_is_sp = crate::core::contest_rules::own_station_is_sp(
+            &app.config.station.callsign,
+            app.services
+                .prefix_matcher
+                .lookup(&app.config.station.callsign)
+                .map(|m| m.dxcc),
+        );
         RULES
             .iter()
-            .position(|r| r.name == app.contest.name)
-            .map(|rule_idx| RULES[rule_idx].exchange_fields.to_vec())
+            .find(|r| r.name == app.contest.name)
+            .map(|rule| crate::core::contest_rules::received_exchange_fields(rule, own_is_sp))
     };
     let exchange_hint = exchange_fields
         .as_ref()
@@ -871,11 +879,12 @@ fn render_session_bar(
     let palette = ui.palette();
     let mut action = SessionAction::None;
     let selected = app.contest.name.clone();
+    let journal_id = app.active_journal.id.clone();
     let Some(session) = app
         .contest
         .session
         .as_mut()
-        .filter(|s| s.contest_name == selected)
+        .filter(|s| s.contest_name == selected && s.belongs_to(&journal_id))
     else {
         ui.horizontal(|ui| {
             ui.label(
@@ -1131,6 +1140,9 @@ fn exchange_field_label(field: ExchangeField, lang: crate::core::i18n::Language)
         ExchangeField::Hq => key::EXCHANGE_FIELD_HQ,
         ExchangeField::Category => key::EXCHANGE_FIELD_CATEGORY,
         ExchangeField::District => key::EXCHANGE_FIELD_DISTRICT,
+        ExchangeField::Voivodeship => key::EXCHANGE_FIELD_VOIVODESHIP,
+        ExchangeField::SerialOrVoivodeship => key::EXCHANGE_FIELD_SERIAL_OR_VOIVODESHIP,
+        ExchangeField::Section => key::EXCHANGE_FIELD_SECTION,
     };
     tr(k, lang)
 }

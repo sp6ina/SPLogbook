@@ -176,8 +176,9 @@ impl AdifEngine {
             )));
         }
 
-        // Pomiń nagłówek (do znacznika <EOH>) bez alokacji kopii całego pliku
-        let header_end = find_tag_end_ci(content.as_bytes(), 0, b"<EOH>");
+        // Pomiń nagłówek (do znacznika <EOH>) bez alokacji kopii całego pliku. H-15: `<EOH>`
+        // jest znacznikiem tylko przed pierwszym `<EOR>` i nigdy wewnątrz wartości pola.
+        let header_end = find_header_end(content.as_bytes());
         if header_end.is_some_and(|pos| pos > MAX_ADIF_HEADER_SIZE) {
             return Err(AdifError::Read(format!(
                 "rozmiar nagłówka ADIF przekracza dopuszczalny limit {MAX_ADIF_HEADER_SIZE} B"
@@ -783,19 +784,12 @@ impl AdifEngine {
         if let Some(q) = fields.remove("EQSL_QSL_RCVD") {
             qso.eqsl_qsl_rcvd = q;
         }
+        // H-15: `QSLRDATE` is the paper QSL date and is never copied into the eQSL date here;
+        // only the eQSL inbox path (`mark_eqsl_confirmed_batch_report`) may fall back to it.
         qso.eqsl_qslrdate = fields
             .remove("EQSL_QSLRDATE")
             .as_deref()
-            .and_then(adif_date_part)
-            .or_else(|| {
-                if qso.eqsl_qsl_rcvd.trim().eq_ignore_ascii_case("Y")
-                    || qso.qsl_rcvd.trim().eq_ignore_ascii_case("Y")
-                {
-                    qso.qsl_rcvd_date.as_deref().and_then(adif_date_part)
-                } else {
-                    None
-                }
-            });
+            .and_then(adif_date_part);
         qso.eqsl_qslsdate = fields.remove("EQSL_QSLSDATE");
         qso.sat_name = fields.remove("SAT_NAME");
         qso.sat_mode = fields.remove("SAT_MODE");
@@ -917,8 +911,9 @@ impl AdifEngine {
         if let Some(ref v) = q.iota {
             f.push(("IOTA", v.clone()));
         }
-        // F-19: referencje SOTA/POTA wyłącznie przez centralne mapowanie stron.
-        f.extend(q.award_references().adif_fields());
+        // F-19: referencje SOTA/POTA wyłącznie przez centralne mapowanie stron; H-15: obok
+        // innej aktywności w SIG/MY_SIG POTA idzie polami bezpośrednimi (bez drugiego SIG).
+        f.extend(crate::core::award_refs::qso_reference_adif_fields(q));
         if let Some(ref v) = q.vucc_grids {
             f.push(("VUCC_GRIDS", v.clone()));
         }
@@ -1062,6 +1057,34 @@ impl AdifEngine {
         Ok(())
     }
 
+    /// Pole spoza mapowania w ADX (M-01): `APP_<PROGRAM>_<POLE>` jako element `APP` ze
+    /// specyfikacji ADX, pozostałe jako element o nazwie pola. Nazwy spoza `[A-Za-z0-9_]`
+    /// (albo niezaczynające się literą) są pomijane.
+    fn write_xml_extra_field<W: Write>(
+        writer: &mut W,
+        tag: &str,
+        val: &str,
+    ) -> std::io::Result<()> {
+        let valid = tag.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+            && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if val.is_empty() || !valid {
+            return Ok(());
+        }
+        let app = tag
+            .get(..4)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("APP_"))
+            .and_then(|_| tag[4..].split_once('_'))
+            .filter(|(program, field)| !program.is_empty() && !field.is_empty());
+        match app {
+            Some((program, field)) => writeln!(
+                writer,
+                "      <APP PROGRAMID=\"{program}\" FIELDNAME=\"{field}\" TYPE=\"S\">{}</APP>",
+                xml_escape(val)
+            ),
+            None => writeln!(writer, "      <{tag}>{}</{tag}>", xml_escape(val)),
+        }
+    }
+
     /// Eksportuje rekordy do formatu ADX, czyli XML-owej odmiany ADIF.
     pub fn export_adx_to_writer<W: Write>(
         qsos: &[QsoRecord],
@@ -1082,8 +1105,18 @@ impl AdifEngine {
 
         for q in qsos {
             writeln!(writer, "    <RECORD>")?;
-            for (tag, val) in Self::qso_fields(q) {
-                Self::write_xml_field(&mut writer, tag, &val)?;
+            let fields = Self::qso_fields(q);
+            for (tag, val) in &fields {
+                Self::write_xml_field(&mut writer, tag, val)?;
+            }
+            // M-01: pola bez własnej kolumny (`qso_extra`), jak w eksporcie ADI.
+            for (tag, val) in &q.extra_fields {
+                if !fields
+                    .iter()
+                    .any(|(known, _)| known.eq_ignore_ascii_case(tag))
+                {
+                    Self::write_xml_extra_field(&mut writer, tag, val)?;
+                }
             }
             writeln!(writer, "    </RECORD>")?;
         }
@@ -1093,6 +1126,35 @@ impl AdifEngine {
 
         Ok(())
     }
+}
+
+/// Koniec nagłówka ADI (pozycja za `<EOH>`), szukany wyłącznie przed pierwszym `<EOR>` (H-15).
+/// Wartości pól `<NAZWA:DŁUGOŚĆ>` są przeskakiwane w całości, więc `<EOH>` w treści pola (np.
+/// w `COMMENT` pliku bez nagłówka albo w `PROGRAMID` nagłówka) nie ucina danych.
+fn find_header_end(bytes: &[u8]) -> Option<usize> {
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'<' {
+            index += 1;
+            continue;
+        }
+        let close = index + 1 + bytes[index + 1..].iter().position(|&b| b == b'>')?;
+        let tag = bytes[index + 1..close].trim_ascii();
+        if tag.eq_ignore_ascii_case(b"EOH") {
+            return Some(close + 1);
+        }
+        if tag.eq_ignore_ascii_case(b"EOR") {
+            return None;
+        }
+        let length = tag
+            .split(|&b| b == b':')
+            .nth(1)
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| digits.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        index = close.saturating_add(1).saturating_add(length);
+    }
+    None
 }
 
 fn find_tag_end_ci(bytes: &[u8], start: usize, tag: &[u8]) -> Option<usize> {
@@ -1797,16 +1859,20 @@ mod tests {
         assert_eq!(qsos.len(), 1);
         assert_eq!(qsos[0].eqsl_qslrdate.as_deref(), Some("20261019"));
 
-        // Case 2: fallback to QSLRDATE when EQSL_QSLRDATE is absent and QSL_RCVD=Y (or EQSL_QSL_RCVD=Y)
-        let adif_fallback_qsl_rcvd = "<CALL:4>W1AW<BAND:3>20m<MODE:2>CW<QSO_DATE:8>20261001<TIME_ON:6>120000<QSL_RCVD:1>y<QSLRDATE:10>2026-10-18<EOR>";
-        let qsos = parse_adif(adif_fallback_qsl_rcvd);
+        // Case 2 (H-15): QSLRDATE is the paper QSL date. The general import never copies it
+        // into the eQSL date, also with QSL_RCVD=Y or EQSL_QSL_RCVD=Y; only the eQSL inbox
+        // path in `database::qsl` may fall back to it.
+        let adif_paper_qsl_rcvd = "<CALL:4>W1AW<BAND:3>20m<MODE:2>CW<QSO_DATE:8>20261001<TIME_ON:6>120000<QSL_RCVD:1>y<QSLRDATE:10>2026-10-18<EOR>";
+        let qsos = parse_adif(adif_paper_qsl_rcvd);
         assert_eq!(qsos.len(), 1);
-        assert_eq!(qsos[0].eqsl_qslrdate.as_deref(), Some("20261018"));
+        assert_eq!(qsos[0].eqsl_qslrdate, None);
+        assert_eq!(qsos[0].qsl_rcvd_date.as_deref(), Some("2026-10-18"));
 
-        let adif_fallback_eqsl_rcvd = "<CALL:4>W1AW<BAND:3>20m<MODE:2>CW<QSO_DATE:8>20261001<TIME_ON:6>120000<EQSL_QSL_RCVD:1>Y<QSLRDATE:8>20261017<EOR>";
-        let qsos = parse_adif(adif_fallback_eqsl_rcvd);
+        let adif_paper_eqsl_rcvd = "<CALL:4>W1AW<BAND:3>20m<MODE:2>CW<QSO_DATE:8>20261001<TIME_ON:6>120000<EQSL_QSL_RCVD:1>Y<QSLRDATE:8>20261017<EOR>";
+        let qsos = parse_adif(adif_paper_eqsl_rcvd);
         assert_eq!(qsos.len(), 1);
-        assert_eq!(qsos[0].eqsl_qslrdate.as_deref(), Some("20261017"));
+        assert_eq!(qsos[0].eqsl_qslrdate, None);
+        assert_eq!(qsos[0].qsl_rcvd_date.as_deref(), Some("20261017"));
 
         // Case 3: missing received date or unconfirmed QSL_RCVD -> None (never fabricates QSO_DATE)
         let adif_no_date = "<CALL:4>W1AW<BAND:3>20m<MODE:2>CW<QSO_DATE:8>20261001<TIME_ON:6>120000<EQSL_QSL_RCVD:1>Y<EOR>";
@@ -1818,5 +1884,121 @@ mod tests {
         let qsos = parse_adif(adif_not_rcvd);
         assert_eq!(qsos.len(), 1);
         assert_eq!(qsos[0].eqsl_qslrdate, None);
+    }
+}
+
+/// STAGE-V140-S17F: integralność ADIF (H-15) i pola spoza mapowania w ADX (M-01).
+#[cfg(test)]
+mod s17f_tests {
+    use super::*;
+
+    fn qso(call: &str) -> QsoRecord {
+        let mut q = QsoRecord::new(call, "20m", "SSB");
+        q.qso_date = "20260601".to_string();
+        q.time_on = "120000".to_string();
+        q
+    }
+
+    #[test]
+    fn h15_pota_reference_survives_next_to_another_sig_activity() {
+        let mut q = qso("K1ABC");
+        q.pota_ref = Some("US-0001".to_string());
+        q.sig = Some("WWFF".to_string());
+        q.sig_info = Some("KFF-0001".to_string());
+        q.my_pota_ref = Some("SP-0001".to_string());
+        q.my_sig = Some("WWFF".to_string());
+        q.my_sig_info = Some("SPFF-0001".to_string());
+        let text = export_adif(std::slice::from_ref(&q), "SPLogbook", "SP6INA");
+        assert_eq!(text.matches("<SIG:").count(), 1, "{text}");
+        assert_eq!(text.matches("<MY_SIG:").count(), 1, "{text}");
+        assert!(text.contains("<POTA_REF:7>US-0001"), "{text}");
+        assert!(text.contains("<MY_POTA_REF:7>SP-0001"), "{text}");
+
+        let back = parse_adif(&text);
+        assert_eq!(back.len(), 1, "{text}");
+        let r = &back[0];
+        assert_eq!(r.pota_ref.as_deref(), Some("US-0001"));
+        assert_eq!(r.my_pota_ref.as_deref(), Some("SP-0001"));
+        assert_eq!(r.sig.as_deref(), Some("WWFF"));
+        assert_eq!(r.sig_info.as_deref(), Some("KFF-0001"));
+        assert_eq!(r.my_sig.as_deref(), Some("WWFF"));
+        assert_eq!(r.my_sig_info.as_deref(), Some("SPFF-0001"));
+
+        // Only one side with another activity: the record still has one SIG per side.
+        let mut one_side = qso("K1ABD");
+        one_side.pota_ref = Some("US-0002".to_string());
+        one_side.my_sig = Some("WWFF".to_string());
+        one_side.my_sig_info = Some("SPFF-0002".to_string());
+        let text = export_adif(&[one_side], "SPLogbook", "SP6INA");
+        assert_eq!(text.matches("<MY_SIG:").count(), 1, "{text}");
+        assert_eq!(text.matches("<SIG:").count(), 0, "{text}");
+        let back = parse_adif(&text);
+        assert_eq!(back[0].pota_ref.as_deref(), Some("US-0002"));
+        assert_eq!(back[0].my_sig.as_deref(), Some("WWFF"));
+    }
+
+    #[test]
+    fn h15_a_paper_qsl_date_is_never_an_eqsl_date() {
+        let text = "<CALL:4>W1AW<BAND:3>20m<MODE:2>CW<QSO_DATE:8>20260501<TIME_ON:4>1200\
+            <QSL_RCVD:1>Y<QSLRDATE:8>20260510<EQSL_QSL_RCVD:1>N<EOR>";
+        let parsed = parse_adif(text);
+        let q = &parsed[0];
+        assert_eq!(q.qsl_rcvd_date.as_deref(), Some("20260510"));
+        assert_eq!(q.eqsl_qslrdate, None);
+        let out = export_adif(std::slice::from_ref(q), "SPLogbook", "SP6INA");
+        assert!(!out.contains("EQSL_QSLRDATE"), "{out}");
+        assert!(out.contains("<QSLRDATE:8>20260510"), "{out}");
+    }
+
+    const TWO_RECORDS: &str = "<CALL:4>W1AW<QSO_DATE:8>20260501<TIME_ON:4>1200<BAND:3>20m\
+        <MODE:2>CW<COMMENT:14>has <EOH> text<EOR>\n<CALL:5>K1ABC<QSO_DATE:8>20260501\
+        <TIME_ON:4>1201<BAND:3>20m<MODE:2>CW<EOR>\n";
+
+    #[test]
+    fn h15_eoh_inside_a_field_of_a_headerless_file_is_data() {
+        let qsos = parse_adif(TWO_RECORDS);
+        assert_eq!(qsos.len(), 2, "{qsos:?}");
+        assert_eq!(qsos[0].comment.as_deref(), Some("has <EOH> text"));
+        assert_eq!(qsos[1].callsign, "K1ABC");
+    }
+
+    #[test]
+    fn h15_a_real_header_is_still_skipped() {
+        for header in [
+            "Plain header text\n<EOH>\n",
+            "Exported\n<PROGRAMID:15>tool <EOH> name<ADIF_VER:5>3.1.4\n<eoh>\n",
+            "<ADIF_VER:5>3.1.4<PROGRAMID:4>TEST<EOH>\n",
+        ] {
+            let qsos = parse_adif(&format!("{header}{TWO_RECORDS}"));
+            assert_eq!(qsos.len(), 2, "{header}");
+            assert_eq!(qsos[0].callsign, "W1AW", "{header}");
+            assert!(
+                !qsos[0]
+                    .extra_fields
+                    .iter()
+                    .any(|(tag, _)| tag == "PROGRAMID" || tag == "ADIF_VER"),
+                "{header}: {:?}",
+                qsos[0].extra_fields
+            );
+        }
+    }
+
+    #[test]
+    fn m01_adx_export_keeps_fields_without_a_column() {
+        let mut q = qso("W1AW");
+        q.extra_fields = vec![
+            ("APP_TEST_FOO".to_string(), "bar & <baz>".to_string()),
+            ("MY_ARRL_SECT".to_string(), "EPA".to_string()),
+            ("BAD TAG".to_string(), "x".to_string()),
+        ];
+        let xml = export_adx(&[q]);
+        assert!(
+            xml.contains(
+                "<APP PROGRAMID=\"TEST\" FIELDNAME=\"FOO\" TYPE=\"S\">bar &amp; &lt;baz&gt;</APP>"
+            ),
+            "{xml}"
+        );
+        assert!(xml.contains("<MY_ARRL_SECT>EPA</MY_ARRL_SECT>"), "{xml}");
+        assert!(!xml.contains("BAD TAG"), "{xml}");
     }
 }
