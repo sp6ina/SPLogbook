@@ -1660,6 +1660,7 @@
   "backup.create_error": "Échec de création de la sauvegarde : {err}",
   "backup.unclean_shutdown_ok": "La session précédente ne s'est pas fermée correctement. La base du journal est cohérente, une copie a été enregistrée : {name}",
   "backup.unclean_shutdown_failed": "La session précédente ne s'est pas fermée correctement et la vérification de la base du journal a échoué : {err}. Restaurez la dernière sauvegarde depuis le menu Journal.",
+  "backup.session_other_instance": "Ce carnet est déjà ouvert dans une autre fenêtre SPLogbook en cours d'exécution ({path}). Les modifications de deux fenêtres peuvent s'écraser mutuellement — fermez l'une d'elles.",
   "backup.periodic_failed": "La sauvegarde périodique de la base a échoué : {err}",
   "backup.adif_failed": "Impossible d'écrire la sauvegarde ADIF : {err}",
   "backup.restore_confirm_title": "Restauration de la base du journal",

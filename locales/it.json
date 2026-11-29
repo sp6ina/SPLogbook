@@ -1660,6 +1660,7 @@
   "backup.create_error": "Errore durante la creazione del backup: {err}",
   "backup.unclean_shutdown_ok": "La sessione precedente non è stata chiusa correttamente. Il database del log è integro ed è stata salvata una copia: {name}",
   "backup.unclean_shutdown_failed": "La sessione precedente non è stata chiusa correttamente e il controllo del database del log non è riuscito: {err}. Ripristinare l'ultimo backup dal menu Registro.",
+  "backup.session_other_instance": "Questo log è già aperto in un'altra finestra di SPLogbook in esecuzione ({path}). Le modifiche da due finestre possono sovrascriversi a vicenda: chiudine una.",
   "backup.periodic_failed": "Il backup periodico del database non è riuscito: {err}",
   "backup.adif_failed": "Impossibile scrivere il backup ADIF: {err}",
   "backup.restore_confirm_title": "Ripristino del database del log",

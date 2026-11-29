@@ -906,3 +906,275 @@ fn check_health_startup_proof_carries_only_the_binary_identity() {
             .is_err()
     );
 }
+
+// ---------------------------------------------------------------------------
+// F-09: prawdziwe archiwa wydania (opt-in, job CI `verify-portable-self-update`)
+// ---------------------------------------------------------------------------
+
+/// Kandydat to prawdziwa binarka z archiwum uruchomiona z `--check-health-startup`;
+/// ponowne uruchomienie GUI jest tylko zapisywane.
+struct RealHealthCheck {
+    relaunches: Mutex<Vec<PathBuf>>,
+}
+
+impl CandidateLauncher for RealHealthCheck {
+    fn launch_candidate(
+        &self,
+        candidate_exe: &Path,
+        attempt_id: &UpdateAttemptId,
+        health_proof_path: &Path,
+        expected_version: &str,
+        expected_commit: &str,
+    ) -> Result<Box<dyn HelperCandidateChild>, WindowsHelperExitCode> {
+        splogbook::cloud::updater::SystemCandidateLauncher.launch_candidate(
+            candidate_exe,
+            attempt_id,
+            health_proof_path,
+            expected_version,
+            expected_commit,
+        )
+    }
+
+    fn relaunch_application(
+        &self,
+        executable: &Path,
+        _wait_for_pid: Option<u32>,
+    ) -> Result<(), WindowsHelperExitCode> {
+        self.relaunches
+            .lock()
+            .unwrap()
+            .push(executable.to_path_buf());
+        Ok(())
+    }
+}
+
+/// Wersja i commit, które musi zgłosić binarka z archiwum: z `SPLOG_EXPECTED_BUILD_COMMIT`
+/// (job CI) albo z tej kompilacji testów (ten sam checkout).
+fn expected_release_identity() -> (String, String) {
+    let identity = splogbook::core::build_info::BuildIdentity::current();
+    let commit = std::env::var("SPLOG_EXPECTED_BUILD_COMMIT")
+        .ok()
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| identity.git_commit_hash.to_string());
+    (identity.package_version.to_string(), commit)
+}
+
+fn real_transaction(
+    root: &Path,
+    attempt: UpdateAttemptId,
+    installation_type: InstallationType,
+    package_type: &str,
+    asset: &str,
+    version: &str,
+    commit: &str,
+) -> UpdateTransaction {
+    let mut tx = UpdateTransaction::new(
+        attempt,
+        version.into(),
+        format!("v{version}"),
+        "ci".into(),
+        "x86_64".into(),
+        package_type.into(),
+        installation_type,
+        commit.into(),
+        asset.into(),
+        1,
+        SHA.into(),
+        root.join(".staging"),
+        root,
+    )
+    .unwrap();
+    tx.commit_identity = Some(commit.into());
+    for state in [
+        UpdateStateId::CheckingRelease,
+        UpdateStateId::FetchingManifest,
+        UpdateStateId::VerifyingManifest,
+        UpdateStateId::SelectingAsset,
+        UpdateStateId::Downloading,
+        UpdateStateId::VerifyingDownload,
+    ] {
+        tx.transition_to(state).unwrap();
+    }
+    tx.save_to_dir(root).unwrap();
+    tx
+}
+
+/// Linux: instalacja = rozpakowane archiwum; aktualizacja tym samym archiwum przez
+/// produkcyjny przebieg z prawdziwym `--check-health-startup` binarki z paczki.
+fn real_linux_tar_gz(archive: &Path) {
+    let (version, commit) = expected_release_identity();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("SPLogbook");
+    let limits = ArchiveLimits::default();
+    splogbook::cloud::updater::extract_linux_portable_tar_gz_two_phase(archive, &root, &limits)
+        .expect("FAIL-CLOSED: the release tar.gz must unpack");
+    splogbook::cloud::updater::flatten_single_root_directory(&root).unwrap();
+    assert_no_unknown_files(&root);
+
+    let attempt = UpdateAttemptId::generate();
+    let download = root.join(format!(".SPLogbook_update_{attempt}.tar.gz"));
+    fs::copy(archive, &download).unwrap();
+    let mut tx = real_transaction(
+        &root,
+        attempt,
+        InstallationType::LinuxPortableTarGz,
+        "linux-portable-tar-gz",
+        "SPLogbook-Linux-x86_64.tar.gz",
+        &version,
+        &commit,
+    );
+    let lock = UpdateLockGuard::acquire(&root, attempt).unwrap();
+    let current_exe = root.join("SPLogbook");
+    let launcher = RealHealthCheck {
+        relaunches: Mutex::new(Vec::new()),
+    };
+    let update = LinuxPortableUpdate {
+        base_dir: &root,
+        current_exe: &current_exe,
+        archive: &download,
+        attempt_id: attempt,
+        health_timeout: std::time::Duration::from_secs(30),
+        relaunch_after_update: true,
+    };
+    let handoff = apply_linux_portable_update(
+        &update,
+        &mut tx,
+        lock,
+        &launcher,
+        &splogbook::cloud::updater::SystemFileOperations,
+    )
+    .expect("FAIL-CLOSED: the release tar.gz must update itself");
+    assert_eq!(handoff, UpdateHandoff::RestartAfterExit);
+    assert_eq!(
+        saved_transaction(&root).current_state,
+        UpdateStateId::Cleanup
+    );
+    assert!(!root.join(UPDATE_LOCK_FILENAME).exists());
+    assert!(!download.exists());
+    assert_eq!(*launcher.relaunches.lock().unwrap(), vec![current_exe]);
+    eprintln!("REAL LINUX TAR.GZ SELF-UPDATE VERIFIED ({version}, {commit})");
+}
+
+/// Windows: instalacja = rozpakowany ZIP; aktualizacja tym samym ZIP przez produkcyjne
+/// `Expand-Archive`, plan, żądanie pomocnika i `WindowsHelperEngine` z prawdziwym
+/// `--check-health-startup` binarki z paczki.
+#[cfg(windows)]
+fn real_windows_zip(archive: &Path) {
+    let (version, commit) = expected_release_identity();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("SPLogbook Portable");
+    let limits = ArchiveLimits::default();
+    splogbook::cloud::updater::extract_zip_safe_windows(archive, &root, &limits)
+        .expect("FAIL-CLOSED: the release ZIP must unpack");
+    splogbook::cloud::updater::flatten_single_root_directory(&root).unwrap();
+    assert_no_unknown_files(&root);
+    for required in [
+        "SPLogbook.exe",
+        "splogbook-updater.exe",
+        ".splogbook-portable",
+        "hamlib/bin/rigctld.exe",
+    ] {
+        assert!(
+            root.join(required).is_file(),
+            "FAIL-CLOSED: ZIP lacks {required}"
+        );
+    }
+    splogbook::cloud::updater::validate_native_helper_identity(&root.join("splogbook-updater.exe"))
+        .expect("FAIL-CLOSED: the helper in the ZIP must be an x86_64 PE");
+    assert_eq!(
+        splogbook::cloud::updater::detect_installation_with_context(
+            &root,
+            &splogbook::cloud::updater::InstallationDetectionContext::default()
+        )
+        .unwrap(),
+        InstallationType::WindowsPortableZip,
+        "FAIL-CLOSED: an unpacked ZIP must be recognised as a portable installation"
+    );
+
+    let attempt = UpdateAttemptId::generate();
+    let download = root.join(format!(".SPLogbook_update_{attempt}.zip"));
+    fs::copy(archive, &download).unwrap();
+    let mut tx = real_transaction(
+        &root,
+        attempt,
+        InstallationType::WindowsPortableZip,
+        "windows-portable-zip",
+        "SPLogbook-Windows-x64.zip",
+        &version,
+        &commit,
+    );
+    let lock = UpdateLockGuard::acquire(&root, attempt).unwrap();
+    let current_exe = root.join("SPLogbook.exe");
+    let update = WindowsPortableUpdate {
+        base_dir: &root,
+        current_exe: &current_exe,
+        archive: &download,
+        attempt_id: attempt,
+        target_version: &version,
+        target_commit: &commit,
+        asset_sha256: SHA,
+        declared_size: fs::metadata(archive).unwrap().len(),
+        parent_pid: 4242,
+        relaunch_after_update: true,
+    };
+    let prepared = prepare_windows_portable_update(
+        &update,
+        &mut tx,
+        splogbook::cloud::updater::extract_zip_safe_windows,
+    )
+    .expect("FAIL-CLOSED: the release ZIP must pass the update plan");
+    let _ = lock.hand_over();
+    let request = WindowsHelperRequest::load_from_path(&prepared.request_path).unwrap();
+
+    let launcher = RealHealthCheck {
+        relaunches: Mutex::new(Vec::new()),
+    };
+    let (code, result) = WindowsHelperEngine::new(&request, &NoParent, &launcher).execute();
+    assert_eq!(
+        code,
+        WindowsHelperExitCode::Success,
+        "FAIL-CLOSED: helper result {result:?}"
+    );
+    assert!(!root.join(UPDATE_LOCK_FILENAME).exists());
+    assert_eq!(*launcher.relaunches.lock().unwrap(), vec![current_exe]);
+    let outcome = consume_update_result_on_startup(&root).unwrap().unwrap();
+    assert!(outcome.was_success);
+    eprintln!("REAL WINDOWS ZIP SELF-UPDATE VERIFIED ({version}, {commit})");
+}
+
+#[cfg(not(windows))]
+fn real_windows_zip(_archive: &Path) {
+    panic!("FAIL-CLOSED: the Windows ZIP is verified on Windows (production Expand-Archive)");
+}
+
+/// Opt-in: `SPLOG_RUN_PORTABLE_ARCHIVE_E2E=1` i `SPLOG_PORTABLE_ARCHIVE_PATH=<archiwum>`.
+/// Bez opt-in test jest jawnie niewykonany; z opt-in każdy brak lub błąd kończy go porażką.
+#[test]
+fn real_release_archive_self_update() {
+    if std::env::var("SPLOG_RUN_PORTABLE_ARCHIVE_E2E").as_deref() != Ok("1") {
+        eprintln!("REAL PORTABLE ARCHIVE E2E NOT REQUESTED (SPLOG_RUN_PORTABLE_ARCHIVE_E2E != 1)");
+        return;
+    }
+    let archive = PathBuf::from(
+        std::env::var("SPLOG_PORTABLE_ARCHIVE_PATH")
+            .expect("FAIL-CLOSED: SPLOG_PORTABLE_ARCHIVE_PATH must name the release archive"),
+    );
+    assert!(
+        archive.is_file() && fs::metadata(&archive).unwrap().len() > 0,
+        "FAIL-CLOSED: release archive {} is missing or empty",
+        archive.display()
+    );
+    let name = archive
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    if name.ends_with(".zip") {
+        real_windows_zip(&archive);
+    } else if name.ends_with(".tar.gz") {
+        real_linux_tar_gz(&archive);
+    } else {
+        panic!("FAIL-CLOSED: unknown release archive type: {name}");
+    }
+}

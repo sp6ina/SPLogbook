@@ -4,7 +4,7 @@ Single source of truth for verified test counters and dependency-audit state. Co
 only here; every other document links to this file. Never update a counter without a real
 measurement, and always record the measurement date.
 
-**Data pomiaru:** 2026-11-28 (ostatni pomiar: etap S17c (przywracanie kopii i tryby awaryjne) na gałęzi `release/1.4.0`, `cargo test --workspace --all-targets -j 1 --no-fail-fast` bez filtra)
+**Data pomiaru:** 2026-11-29 (ostatni pomiar: etapy S17d (samoaktualizacja archiwów przenośnych i instalatorów) oraz F-09 (macierz CI samoaktualizacji, blokada sesji) na gałęzi `release/1.4.0`, `cargo test --workspace --all-targets -j 1 --no-fail-fast` bez filtra)
 **Środowisko:** Windows 10/11 x86_64, `rustc 1.99.0`, `cargo 1.99.0`, `-j 1`
 **HEAD pomiaru:** commit zawierający ten plik (`git log -1 --format=%H`)
 
@@ -26,15 +26,15 @@ cargo test --workspace --all-targets -j 1 -- --skip powershell_real_execution_fu
 
 | Metric | Value |
 |---|---|
-| TOTAL REGISTERED TESTS: | 4006 |
-| TOTAL EXECUTED TESTS: | 3996 |
-| TOTAL PASSED TESTS: | 3996 |
+| TOTAL REGISTERED TESTS: | 4038 |
+| TOTAL EXECUTED TESTS: | 4028 |
+| TOTAL PASSED TESTS: | 4028 |
 | TOTAL FAILED TESTS: | 0 |
 | TOTAL IGNORED TESTS: | 10 |
 | HIL IGNORED TESTS: | 10 |
 | TOTAL FILTERED TESTS: | 0 |
 | Doc-tests | 0 |
-| Test binaries | 38 |
+| Test binaries | 39 |
 
 The host-limited test `windows_helper_test::powershell_real_execution_full_cycle_success` can
 block on a Windows security prompt in an interactive sandbox, so the canonical command filters
@@ -47,7 +47,7 @@ it on such hosts. The 1.4.0 measurement ran it unfiltered and it passed; CI neve
 | `security_guard` (incl. `chrono_replacement_*`, `f20r4_*`, `p1_f21_*`, F-18/eQSL/F-06 rules, ADR-72 release guards) | 216 / 216 |
 | `p1_f20_upload_selection` | 29 / 29 |
 | `p1_f20r_recovery` / `p1_f20r_sent_dates` / `p1_f20r_credential_safety` | 31 / 31, 21 / 21, 13 / 13 |
-| library unit tests (`--lib`) | 2666 / 2666 |
+| library unit tests (`--lib`) | 2685 / 2685 |
 | `p1_f21_cabrillo_export` | 4 / 4 |
 | `p1_f19_award_references` | 51 / 51 |
 | `p1_f16_logbook_pagination` | 55 / 55 |
@@ -70,6 +70,7 @@ it on such hosts. The 1.4.0 measurement ran it unfiltered and it passed; CI neve
 | `linux_multi_distribution_compatibility_test` | 5 / 5 |
 | `splogbook-updater` unit tests | 5 / 5 |
 | `windows_helper_test` | 33 / 33 executed (+1 host-filtered; 34 registered) |
+| `portable_update_archive_e2e` (S17d, F-09; the real-archive test is opt-in and reports NOT REQUESTED locally) | 13 / 13 |
 | `windows_inno_setup_test` | 18 / 18 |
 | `windows_msi_test` | 21 / 21 |
 | `inno_user_data_safety_test` | 8 / 8 |

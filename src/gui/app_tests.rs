@@ -6811,3 +6811,56 @@ fn s17d_update_install_closes_the_app_only_on_the_explicit_flag() {
     app.poll_update_outcomes(&ctx);
     assert!(app.updates.pending_restart);
 }
+
+#[test]
+fn f09_second_instance_on_the_same_log_is_not_reported_as_a_crash() {
+    use crate::core::backup::SessionMarker;
+    let temp = tempfile::tempdir().unwrap();
+    let marker_path = SessionMarker::path_for(&temp.path().join("log.db"));
+    let mut first = s5_file_backed_app(temp.path());
+    first.start_session_guard();
+    assert!(first.runtime.backup.session_marker.is_some());
+
+    let mut second = s5_file_backed_app(temp.path());
+    second.start_session_guard();
+    assert!(
+        !second
+            .runtime
+            .backup
+            .in_flight
+            .load(std::sync::atomic::Ordering::Acquire),
+        "no unclean-shutdown check for a running instance"
+    );
+    s5_wait_until(|| {
+        second.poll_background_notices();
+        !second.gui.chrome.toasts.is_empty()
+    });
+    let expected =
+        crate::core::i18n::Msg::new(crate::core::i18n::key::BACKUP_SESSION_OTHER_INSTANCE)
+            .arg("path", temp.path().join("log.db").display())
+            .text(second.gui.appearance.language);
+    assert_eq!(
+        s17c_latest_toast(&second),
+        Some((crate::gui::state::ToastSeverity::Warning, expected))
+    );
+    assert!(second.runtime.backup.session_marker.is_none());
+    assert_eq!(
+        s5_backups(temp.path(), "log_unclean_shutdown_"),
+        Vec::<std::path::PathBuf>::new()
+    );
+
+    second.backup_on_exit();
+    assert!(
+        marker_path.exists(),
+        "the second instance must not remove the marker of the first"
+    );
+    first.backup_on_exit();
+    assert!(!marker_path.exists());
+
+    // Po poprawnym zamknięciu pierwszej instancji kolejny start jest czysty.
+    let mut third = s5_file_backed_app(temp.path());
+    third.start_session_guard();
+    assert!(third.runtime.backup.session_marker.is_some());
+    assert!(third.gui.chrome.toasts.is_empty());
+    third.backup_on_exit();
+}

@@ -87,14 +87,32 @@ impl DbFingerprint {
     }
 }
 
-/// Znacznik działającej sesji obok pliku bazy (`<baza>.session`).
+/// Znacznik działającej sesji obok pliku bazy (`<baza>.session`) pod wyłączną blokadą
+/// plikową systemu operacyjnego (F-09).
 ///
-/// Program zakłada go przy starcie i usuwa przy poprawnym zamknięciu. Jeśli znacznik
-/// istnieje już przy starcie, poprzednia sesja nie zakończyła się poprawnie (awaria,
-/// zabicie procesu, utrata zasilania) albo działa druga instancja programu.
+/// Program zakłada go przy starcie i usuwa przy poprawnym zamknięciu. Blokada trwa, dopóki
+/// proces trzyma uchwyt pliku, i znika razem z procesem, także po awarii. Dlatego:
+/// * plik z treścią, którego nikt nie blokuje — poprzednia sesja nie zamknęła się poprawnie
+///   (awaria, zabicie procesu, utrata zasilania);
+/// * plik zablokowany — działa druga instancja programu na tym samym dzienniku; to nie
+///   awaria, a jej znacznika nie wolno ruszać.
 #[derive(Debug)]
 pub struct SessionMarker {
     path: PathBuf,
+    file: fs::File,
+}
+
+/// Wynik zakładania znacznika sesji.
+#[derive(Debug)]
+pub enum SessionStart {
+    /// Znacznik należy do tego procesu. `previous_left_open`: poprzednia sesja nie usunęła
+    /// swojego znacznika, czyli nie zakończyła się poprawnie.
+    Acquired {
+        marker: SessionMarker,
+        previous_left_open: bool,
+    },
+    /// Blokadę trzyma inna działająca instancja programu.
+    HeldByAnotherInstance,
 }
 
 impl SessionMarker {
@@ -102,18 +120,43 @@ impl SessionMarker {
         db_path.with_extension("session")
     }
 
-    /// Zakłada znacznik. Drugi element wyniku mówi, czy znacznik poprzedniej sesji
-    /// został na dysku.
-    pub fn acquire(db_path: &Path) -> std::io::Result<(Self, bool)> {
+    /// Zakłada znacznik pod blokadą wyłączną. Plik nie jest obcinany przed zdobyciem blokady,
+    /// więc druga instancja nie zmienia znacznika działającej sesji.
+    pub fn acquire(db_path: &Path) -> std::io::Result<SessionStart> {
+        use std::io::Write as _;
+
         let path = Self::path_for(db_path);
-        let previous_left_open = path.exists();
-        fs::write(&path, std::process::id().to_string())?;
-        Ok((Self { path }, previous_left_open))
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Ok(SessionStart::HeldByAnotherInstance),
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+        // Proces, który zamyka się poprawnie, opróżnia plik przed zwolnieniem blokady; treść
+        // zostaje wyłącznie po sesji zakończonej awarią.
+        let previous_left_open = file.metadata()?.len() > 0;
+        file.set_len(0)?;
+        file.write_all(std::process::id().to_string().as_bytes())?;
+        file.flush()?;
+        Ok(SessionStart::Acquired {
+            marker: Self { path, file },
+            previous_left_open,
+        })
     }
 
-    /// Usuwa znacznik przy poprawnym zamknięciu programu.
+    /// Usuwa znacznik przy poprawnym zamknięciu programu. Plik jest opróżniany i usuwany,
+    /// zanim blokada zniknie, więc instancja startująca w tej chwili nie uzna tego zamknięcia
+    /// za awarię.
     pub fn release(self) -> std::io::Result<()> {
-        remove_if_exists(&self.path)
+        self.file.set_len(0)?;
+        let removed = remove_if_exists(&self.path);
+        drop(self.file);
+        removed
     }
 }
 
@@ -784,23 +827,101 @@ mod tests {
             .count()
     }
 
+    fn owned_session(db_path: &Path) -> (SessionMarker, bool) {
+        match SessionMarker::acquire(db_path).unwrap() {
+            SessionStart::Acquired {
+                marker,
+                previous_left_open,
+            } => (marker, previous_left_open),
+            SessionStart::HeldByAnotherInstance => panic!("no other instance is running"),
+        }
+    }
+
     #[test]
     fn session_marker_reports_a_session_that_was_not_closed() {
         let temp = tempfile::tempdir().unwrap();
         let db_path = temp.path().join("log.db");
 
-        let (marker, left_open) = SessionMarker::acquire(&db_path).unwrap();
+        let (marker, left_open) = owned_session(&db_path);
         assert!(!left_open, "first start");
         assert!(SessionMarker::path_for(&db_path).exists());
         marker.release().unwrap();
         assert!(!SessionMarker::path_for(&db_path).exists());
 
-        let (_crashed, left_open) = SessionMarker::acquire(&db_path).unwrap();
+        let (crashed, left_open) = owned_session(&db_path);
         assert!(!left_open, "after a clean close");
-        // Brak `release` = awaria. Kolejny start to widzi.
-        let (again, left_open) = SessionMarker::acquire(&db_path).unwrap();
+        // Brak `release` = awaria: proces znika razem z blokadą, plik ze znacznikiem zostaje.
+        drop(crashed);
+        let (again, left_open) = owned_session(&db_path);
         assert!(left_open, "after a crash");
         again.release().unwrap();
+    }
+
+    /// F-09: dwa równoległe uchwyty tej samej bazy — druga instancja jest wykryta, a nie
+    /// brana za awarię, i nie zmienia znacznika pierwszej.
+    #[test]
+    fn second_instance_is_detected_without_a_false_crash_report() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("log.db");
+        let marker_path = SessionMarker::path_for(&db_path);
+
+        let (first, left_open) = owned_session(&db_path);
+        assert!(!left_open);
+        for _ in 0..3 {
+            assert!(matches!(
+                SessionMarker::acquire(&db_path).unwrap(),
+                SessionStart::HeldByAnotherInstance
+            ));
+        }
+        assert!(
+            marker_path.exists(),
+            "the running instance keeps its marker"
+        );
+
+        first.release().unwrap();
+        assert!(!marker_path.exists());
+        let (next, left_open) = owned_session(&db_path);
+        assert!(
+            !left_open,
+            "a second instance that started meanwhile is not a crash of the first"
+        );
+        next.release().unwrap();
+    }
+
+    #[test]
+    fn only_one_of_two_parallel_starts_owns_the_session() {
+        for _ in 0..20 {
+            let temp = tempfile::tempdir().unwrap();
+            let db_path = std::sync::Arc::new(temp.path().join("log.db"));
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let db_path = db_path.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        SessionMarker::acquire(&db_path).unwrap()
+                    })
+                })
+                .collect();
+            let results: Vec<SessionStart> =
+                handles.into_iter().map(|h| h.join().unwrap()).collect();
+            let mut owners = 0;
+            for result in results {
+                match result {
+                    SessionStart::Acquired {
+                        marker,
+                        previous_left_open,
+                    } => {
+                        owners += 1;
+                        assert!(!previous_left_open, "a parallel start is not a crash");
+                        marker.release().unwrap();
+                    }
+                    SessionStart::HeldByAnotherInstance => {}
+                }
+            }
+            assert_eq!(owners, 1, "exactly one start owns the session");
+        }
     }
 
     #[test]

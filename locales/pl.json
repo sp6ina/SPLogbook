@@ -1660,6 +1660,7 @@
   "backup.create_error": "Błąd tworzenia kopii zapasowej: {err}",
   "backup.unclean_shutdown_ok": "Poprzednia sesja nie została poprawnie zamknięta. Baza dziennika jest spójna, zapisano jej kopię: {name}",
   "backup.unclean_shutdown_failed": "Poprzednia sesja nie została poprawnie zamknięta, a kontrola bazy dziennika się nie powiodła: {err}. Przywróć ostatnią kopię zapasową z menu Dziennik.",
+  "backup.session_other_instance": "Ten dziennik jest już otwarty w innym uruchomionym oknie SPLogbook ({path}). Zmiany z dwóch okien mogą się wzajemnie nadpisać — zamknij jedno z nich.",
   "backup.periodic_failed": "Okresowa kopia zapasowa bazy nie powiodła się: {err}",
   "backup.adif_failed": "Nie udało się zapisać kopii ADIF: {err}",
   "backup.restore_confirm_title": "Przywracanie bazy dziennika",

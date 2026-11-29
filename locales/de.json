@@ -1660,6 +1660,7 @@
   "backup.create_error": "Fehler beim Erstellen der Sicherung: {err}",
   "backup.unclean_shutdown_ok": "Die vorherige Sitzung wurde nicht ordnungsgemäß beendet. Die Logdatenbank ist konsistent, eine Kopie wurde gespeichert: {name}",
   "backup.unclean_shutdown_failed": "Die vorherige Sitzung wurde nicht ordnungsgemäß beendet und die Prüfung der Logdatenbank ist fehlgeschlagen: {err}. Stellen Sie die letzte Sicherung über das Menü Logbuch wieder her.",
+  "backup.session_other_instance": "Dieses Logbuch ist bereits in einem anderen laufenden SPLogbook-Fenster geöffnet ({path}). Änderungen aus zwei Fenstern können sich gegenseitig überschreiben — schließen Sie eines davon.",
   "backup.periodic_failed": "Die regelmäßige Datenbanksicherung ist fehlgeschlagen: {err}",
   "backup.adif_failed": "Die ADIF-Sicherung konnte nicht geschrieben werden: {err}",
   "backup.restore_confirm_title": "Logdatenbank wiederherstellen",

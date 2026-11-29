@@ -944,3 +944,23 @@ Limitations:
   automatically; the operator starts it when the installer has finished.
 * **V140-S17D-L3 (P3)** — Inno Setup and MSI installs of 1.3.0 still use their own blocking
   delegation; when SPLogbook is running the installer may ask to close it.
+
+## 11. Audit item F-09 (pre-release audit 2026-11-27) — self-update CI matrix and session lock (2026-11-28)
+
+Not to be confused with the earlier `F-09` in section 1 (reference databases committed as
+binaries).
+
+* **CI** — the job `verify-portable-self-update` of `build-and-release.yml` takes the built
+  `SPLogbook-Windows-x64.zip` (Windows runner) and `SPLogbook-Linux-x86_64.tar.gz` (Ubuntu
+  runner), unpacks each into an installation of itself and updates it with the same archive
+  through the production plan, state machine, Windows helper engine and the real
+  `--check-health-startup` of the packaged binary (`tests/portable_update_archive_e2e.rs`,
+  opt-in `SPLOG_RUN_PORTABLE_ARCHIVE_E2E=1`). Any file without an update class, a missing
+  file or a rejected health proof fails the job; `publish-release` depends on it.
+* **Session lock** — `<log>.session` is held under an exclusive operating-system file lock
+  (`std::fs::File::try_lock`). A marker left without a lock means the previous session did
+  not close; a locked marker means a second running instance, which gets a warning instead
+  of a false crash report and never touches the marker of the first.
+
+Residual risk: the matrix updates each archive with itself (same version). An update between
+two different published versions is first exercised by the 1.4.0 → 1.4.x release.

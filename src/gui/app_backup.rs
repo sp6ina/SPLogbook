@@ -8,7 +8,7 @@
 
 use super::SpLogApp;
 use crate::core::backup::{
-    BackupError, BackupManager, DbFingerprint, RestoreOutcome, SessionMarker,
+    BackupError, BackupManager, DbFingerprint, RestoreOutcome, SessionMarker, SessionStart,
 };
 use crate::core::database::LogDatabase;
 use crate::core::i18n::{Msg, key, tr};
@@ -85,8 +85,10 @@ enum ReopenChoice {
 }
 
 impl SpLogApp {
-    /// Zakłada znacznik sesji. Jeśli poprzednia sesja go nie usunęła, w tle sprawdza
-    /// spójność bazy i zapisuje jej kopię, a wynik pokazuje operatorowi.
+    /// Zakłada znacznik sesji pod blokadą plikową systemu. Jeśli poprzednia sesja go nie
+    /// usunęła, w tle sprawdza spójność bazy i zapisuje jej kopię, a wynik pokazuje
+    /// operatorowi. Gdy blokadę trzyma druga działająca instancja programu, operator dostaje
+    /// ostrzeżenie zamiast fałszywego alarmu awarii (F-09).
     pub fn start_session_guard(&mut self) {
         self.start_session_guard_with(BackupManager::backup_after_unclean_shutdown);
     }
@@ -100,9 +102,25 @@ impl SpLogApp {
     {
         let db_path = self.paths.active_db_path.clone();
         let left_open = match SessionMarker::acquire(&db_path) {
-            Ok((marker, left_open)) => {
+            Ok(SessionStart::Acquired {
+                marker,
+                previous_left_open,
+            }) => {
                 self.runtime.backup.session_marker = Some(marker);
-                left_open
+                previous_left_open
+            }
+            // F-09: druga instancja na tym samym dzienniku to nie awaria — bez kontroli „po
+            // awarii” i bez ruszania znacznika działającej instancji.
+            Ok(SessionStart::HeldByAnotherInstance) => {
+                log::warn!(
+                    "another SPLogbook instance holds the session of {}",
+                    db_path.display()
+                );
+                self.runtime.notice_sender().send(
+                    ToastSeverity::Warning,
+                    Msg::new(key::BACKUP_SESSION_OTHER_INSTANCE).arg("path", db_path.display()),
+                );
+                return;
             }
             Err(e) => {
                 log::warn!("session marker for {}: {e}", db_path.display());

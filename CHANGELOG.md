@@ -93,6 +93,10 @@ releases.
   official archives. Both now pass the update plan, roll back a failed file replacement,
   release the update lock, remove the downloaded archive and start the updated program.
 - "Check for updates" reported an error when the installed version was already the latest.
+- A second SPLogbook running on the same log was taken for a crash of the previous session.
+  The session marker is now held under an operating-system file lock: the second instance
+  shows a warning, makes no "unexpected shutdown" backup and leaves the marker of the
+  running program alone.
 
 ### Security
 
