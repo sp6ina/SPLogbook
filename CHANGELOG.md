@@ -131,6 +131,8 @@ releases.
 ### Security
 
 - `url` 2.5.9 (RUSTSEC-2026-0592).
+- `curve25519-dalek` 5.1.0 (RUSTSEC-2026-0620; only the AVX-512 backend was affected, and the
+  SPLogbook builds do not enable it).
 - Layout profiles (`.spws`) are size-limited and validated on import.
 - Plugin hooks have a 50 ms time budget, a query limit and a bounded per-plugin memory.
 - Updates of the RPM/DEB/Flatpak/AppImage installs never unpack an archive into their
