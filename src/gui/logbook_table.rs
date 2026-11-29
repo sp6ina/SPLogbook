@@ -57,6 +57,7 @@ pub fn render_logbook_window(app: &mut SpLogApp, ctx: &egui::Context) {
                         }
                         ui.add(
                             egui::TextEdit::singleline(&mut app.log_view.search_query)
+                                .id(egui::Id::new("log_filter_input"))
                                 .hint_text(tr(key::QSO_SEARCH, lang))
                                 .desired_width(200.0),
                         );
@@ -142,6 +143,7 @@ pub fn render_logbook_window(app: &mut SpLogApp, ctx: &egui::Context) {
             }
             ui.add(
                 egui::TextEdit::singleline(&mut app.log_view.search_query)
+                    .id(egui::Id::new("log_filter_input"))
                     .hint_text(tr(key::QSO_SEARCH, lang))
                     .desired_width(180.0),
             );
@@ -588,6 +590,14 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
     let row_height = 22.0;
 
+    // H-13: tabela jest celem kontekstu fokusu `LogTable` (osiągalna klawiszem Tab). Klik w
+    // wiersz nie zabiera fokusu, więc globalne skróty działają dalej.
+    let _table_focus = ui.interact(
+        ui.available_rect_before_wrap(),
+        egui::Id::new("logbook_table"),
+        egui::Sense::focusable_noninteractive(),
+    );
+
     let mut table = TableBuilder::new(ui)
         .striped(true)
         .resizable(true)
@@ -879,11 +889,14 @@ pub fn render_edit_qso_dialog(app: &mut SpLogApp, ctx: &egui::Context) {
     let mut should_cancel = false;
 
     if let Some(ref mut qso) = app.log_view.editing_qso {
+        // H-10: stałe ID — tytuł zmienia się z każdym znakiem pola znaku, a ID z tytułu
+        // zabierało fokus z pola i resetowało pozycję okna.
         egui::Window::new(format!(
             "✏ {} - {}",
             tr(key::QSO_EDIT_TITLE, lang),
             qso.callsign
         ))
+        .id(egui::Id::new("edit_qso_dialog"))
         .open(&mut is_open)
         .default_size([460.0, 520.0])
         .resizable(true)

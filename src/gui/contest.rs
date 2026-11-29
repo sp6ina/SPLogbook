@@ -46,9 +46,13 @@ pub fn render_custom_contest_editor(app: &mut SpLogApp, ctx: &egui::Context) {
                         });
                     }
                     if let Some(i) = to_delete {
-                        app.config.custom_contests.remove(i);
-                        if app.contest.custom_edit_idx == Some(i) {
-                            app.contest.custom_edit_idx = None;
+                        let edited_removed = app.contest.custom_edit_idx == Some(i);
+                        app.contest.custom_edit_idx = remove_custom_contest(
+                            &mut app.config.custom_contests,
+                            app.contest.custom_edit_idx,
+                            i,
+                        );
+                        if edited_removed {
                             app.contest.custom_draft = CustomContest::default();
                         }
                         app.save_station_config();
@@ -111,13 +115,11 @@ pub fn render_custom_contest_editor(app: &mut SpLogApp, ctx: &egui::Context) {
                     if ui.button(tr(key::BTN_SAVE, lang)).clicked()
                         && !app.contest.custom_draft.name.is_empty()
                     {
-                        if let Some(i) = app.contest.custom_edit_idx {
-                            app.config.custom_contests[i] = app.contest.custom_draft.clone();
-                        } else {
-                            app.config
-                                .custom_contests
-                                .push(app.contest.custom_draft.clone());
-                        }
+                        save_custom_contest_draft(
+                            &mut app.config.custom_contests,
+                            app.contest.custom_edit_idx,
+                            app.contest.custom_draft.clone(),
+                        );
                         app.contest.custom_edit_idx = None;
                         app.contest.custom_draft = CustomContest::default();
                         app.save_station_config();
@@ -127,6 +129,37 @@ pub fn render_custom_contest_editor(app: &mut SpLogApp, ctx: &egui::Context) {
         });
 
     app.contest.show_custom_editor = open;
+}
+
+/// Usuwa własne zawody `index` i zwraca skorygowany indeks edycji (H-08): edycja usuniętego
+/// wpisu się kończy, a wpis za nim przesuwa się o jedno miejsce w górę razem z edycją.
+/// Indeks spoza listy niczego nie usuwa.
+pub fn remove_custom_contest(
+    contests: &mut Vec<CustomContest>,
+    edit_idx: Option<usize>,
+    index: usize,
+) -> Option<usize> {
+    if index >= contests.len() {
+        return edit_idx;
+    }
+    contests.remove(index);
+    match edit_idx {
+        Some(edited) if edited == index => None,
+        Some(edited) if edited > index => Some(edited - 1),
+        other => other,
+    }
+}
+
+/// Zapisuje szkic: nadpisuje edytowany wpis, a gdy go już nie ma — dodaje nowy (H-08).
+pub fn save_custom_contest_draft(
+    contests: &mut Vec<CustomContest>,
+    edit_idx: Option<usize>,
+    draft: CustomContest,
+) {
+    match edit_idx.and_then(|index| contests.get_mut(index)) {
+        Some(slot) => *slot = draft,
+        None => contests.push(draft),
+    }
 }
 
 pub fn render_contest_window(app: &mut SpLogApp, ctx: &egui::Context) {

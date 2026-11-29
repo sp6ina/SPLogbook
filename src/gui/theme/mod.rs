@@ -146,11 +146,9 @@ pub fn ensure_applied_custom(
 
     visuals.hyperlink_color = palette.accent;
     visuals.selection.bg_fill = palette.accent;
-    visuals.selection.stroke.color = if palette.is_dark {
-        Color32::BLACK
-    } else {
-        Color32::WHITE
-    };
+    // H-14: kolor tekstu zaznaczenia z palety — przy własnym akcencie `readable_on(accent)`
+    // zachowuje kontrast WCAG, stała czerń/biel go traciła.
+    visuals.selection.stroke.color = palette.selection_text;
     visuals.panel_fill = palette.panel_bg;
     visuals.window_fill = palette.window_bg;
     visuals.extreme_bg_color = palette.extreme_bg;
@@ -273,5 +271,69 @@ mod tests {
 
         let t2 = AppliedTheme::new(ThemePreset::HighContrast, 2.5);
         assert!((t2.font_scale() - 1.5).abs() < 1e-4);
+    }
+
+    /// STAGE-V140-S17G (H-14): tekst zaznaczenia w `egui::Visuals` ma kontrast WCAG ≥ 4.5:1
+    /// z tłem zaznaczenia także przy własnym akcencie (ciemny akcent w trybie ciemnym).
+    #[test]
+    fn s17g_h14_selection_text_keeps_wcag_contrast_with_a_custom_accent() {
+        let accents: [[u8; 3]; 10] = [
+            [60, 100, 220],
+            [90, 90, 210],
+            [0, 150, 0],
+            [0, 120, 120],
+            [200, 60, 0],
+            [37, 99, 235],
+            [255, 200, 0],
+            [150, 150, 150],
+            [180, 40, 180],
+            [220, 30, 60],
+        ];
+        let mut differs_from_fixed_default = false;
+        for preset in ThemePreset::ALL {
+            for rgb in accents {
+                if !accent_is_readable(preset, rgb) {
+                    continue;
+                }
+                let ctx = egui::Context::default();
+                let custom = ThemeCustomization {
+                    accent_rgb: Some(rgb),
+                    density: UiDensity::Normal,
+                };
+                ensure_applied_custom(&ctx, preset, 1.0, &custom);
+                let selection = ctx.style_of(ctx.theme()).visuals.selection;
+                let ratio = contrast_ratio(selection.stroke.color, selection.bg_fill);
+                assert!(
+                    ratio >= 4.5,
+                    "{preset:?} accent {rgb:?}: selection text contrast {ratio:.2}:1"
+                );
+                let fixed = if preset.palette().is_dark {
+                    Color32::BLACK
+                } else {
+                    Color32::WHITE
+                };
+                differs_from_fixed_default |= selection.stroke.color != fixed;
+            }
+        }
+        assert!(
+            differs_from_fixed_default,
+            "at least one accent needs the other text colour"
+        );
+    }
+
+    /// H-14: wbudowane motywy bez własnego akcentu zachowują dotychczasowy kolor tekstu.
+    #[test]
+    fn s17g_h14_builtin_presets_keep_their_selection_text() {
+        for preset in ThemePreset::ALL {
+            let ctx = egui::Context::default();
+            ensure_applied(&ctx, preset, 1.0);
+            let selection = ctx.style_of(ctx.theme()).visuals.selection;
+            assert_eq!(
+                selection.stroke.color,
+                preset.palette().selection_text,
+                "{preset:?}"
+            );
+            assert!(contrast_ratio(selection.stroke.color, selection.bg_fill) >= 4.5);
+        }
     }
 }

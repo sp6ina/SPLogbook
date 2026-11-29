@@ -23,6 +23,11 @@ pub struct JournalManagerDialog {
     pub status_message: Option<Msg>,
 }
 
+/// Blokada bazy na czas jednej operacji; zatruty mutex nie blokuje okna.
+fn lock_db(db: &std::sync::Mutex<LogDatabase>) -> std::sync::MutexGuard<'_, LogDatabase> {
+    db.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 impl JournalManagerDialog {
     pub fn reload(&mut self, db: &LogDatabase) {
         if let Ok(list) = db.get_all_journals() {
@@ -31,10 +36,11 @@ impl JournalManagerDialog {
         }
     }
 
+    /// Rysuje okno; baza jest blokowana tylko na czas pojedynczej operacji (H-12).
     pub fn render(
         &mut self,
         ctx: &egui::Context,
-        db: &LogDatabase,
+        db: &std::sync::Mutex<LogDatabase>,
         lang: Language,
         on_journal_switched: &mut dyn FnMut(&Journal),
     ) {
@@ -117,9 +123,10 @@ impl JournalManagerDialog {
                                     description: self.new_journal_desc.trim().to_string(),
                                     is_default: false,
                                 };
+                                let db = lock_db(db);
                                 let _ = db.create_journal(&journal);
                                 self.show_create_form = false;
-                                self.reload(db);
+                                self.reload(&db);
                             }
                             if ui.button(tr(key::BTN_CANCEL, lang)).clicked() {
                                 self.show_create_form = false;
@@ -165,7 +172,9 @@ impl JournalManagerDialog {
                                                     .button(tr(key::JOURNAL_ACTIVATE, lang))
                                                     .clicked()
                                                 {
-                                                    match db.set_active_journal(&journal.id) {
+                                                    let activated =
+                                                        lock_db(db).set_active_journal(&journal.id);
+                                                    match activated {
                                                         Ok(()) => {
                                                             self.status_message = None;
                                                             switched_journal =
@@ -185,7 +194,9 @@ impl JournalManagerDialog {
                                                         ))
                                                         .clicked()
                                                 {
-                                                    match db.delete_journal(&journal.id) {
+                                                    let deleted =
+                                                        lock_db(db).delete_journal(&journal.id);
+                                                    match deleted {
                                                         Ok(()) => {
                                                             self.status_message = None;
                                                             reload_needed = true;
@@ -222,7 +233,7 @@ impl JournalManagerDialog {
                     reload_needed = true;
                 }
                 if reload_needed {
-                    self.reload(db);
+                    self.reload(&lock_db(db));
                 }
 
                 if let Some(msg) = &self.status_message {

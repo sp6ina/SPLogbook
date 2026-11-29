@@ -393,8 +393,11 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     // Wiersz parametrów: Host, Port, Login
     ui.horizontal(|ui| {
         ui.label("Host:");
-        let h_resp =
-            ui.add(egui::TextEdit::singleline(&mut app.config.cluster_host).desired_width(120.0));
+        let h_resp = ui.add(
+            egui::TextEdit::singleline(&mut app.config.cluster_host)
+                .id(egui::Id::new("settings_text_edit"))
+                .desired_width(120.0),
+        );
         ui.label("Port:");
         let p_resp = ui.add(egui::DragValue::new(&mut app.config.cluster_port).range(1..=65535));
         ui.label(format!("{}:", tr(key::QSO_CALLSIGN, lang)));
@@ -566,6 +569,7 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                     );
                     ui.add(
                         egui::TextEdit::singleline(&mut app.cluster.search_query)
+                            .id(egui::Id::new("filter_text_edit"))
                             .hint_text("SP, W1, POTA")
                             .desired_width(155.0),
                     );
@@ -789,6 +793,7 @@ pub fn render_add_cluster_dialog(app: &mut SpLogApp, ctx: &egui::Context) {
 
     let lang = app.gui.appearance.language;
     let mut is_open = app.cluster.show_add_cluster_dialog;
+    let mut close_requested = false;
     egui::Window::new(
         egui::RichText::new(tr(key::CLUSTER_ADD_DIALOG_TITLE, lang))
             .size(12.0)
@@ -831,61 +836,53 @@ pub fn render_add_cluster_dialog(app: &mut SpLogApp, ctx: &egui::Context) {
                             .color(palette.success),
                     )
                     .clicked()
+                    && add_cluster_from_dialog(app)
                 {
-                    let name = if app.cluster.new_cluster_name.trim().is_empty() {
-                        app.cluster.new_cluster_host.clone()
-                    } else {
-                        app.cluster.new_cluster_name.clone()
-                    };
-                    let host = app.cluster.new_cluster_host.trim().to_string();
-                    let port = app.cluster.new_cluster_port;
-                    if !host.is_empty() {
-                        app.config.custom_clusters.push(
-                            crate::core::station::CustomClusterServer {
-                                name,
-                                host: host.clone(),
-                                port,
-                            },
-                        );
-                        app.config.cluster_host = host;
-                        app.config.cluster_port = port;
-                        app.save_station_config();
-                        app.connect_dx_cluster();
-                        app.cluster.show_add_cluster_dialog = false;
-                    }
+                    app.connect_dx_cluster();
+                    close_requested = true;
                 }
 
-                if ui.button(tr(key::BTN_ADD, lang)).clicked() {
-                    let name = if app.cluster.new_cluster_name.trim().is_empty() {
-                        app.cluster.new_cluster_host.clone()
-                    } else {
-                        app.cluster.new_cluster_name.clone()
-                    };
-                    let host = app.cluster.new_cluster_host.trim().to_string();
-                    let port = app.cluster.new_cluster_port;
-                    if !host.is_empty() {
-                        app.config.custom_clusters.push(
-                            crate::core::station::CustomClusterServer {
-                                name,
-                                host: host.clone(),
-                                port,
-                            },
-                        );
-                        app.config.cluster_host = host;
-                        app.config.cluster_port = port;
-                        app.save_station_config();
-                        app.cluster.show_add_cluster_dialog = false;
-                    }
+                if ui.button(tr(key::BTN_ADD, lang)).clicked() && add_cluster_from_dialog(app) {
+                    close_requested = true;
                 }
 
                 if ui.button(tr(key::BTN_CANCEL, lang)).clicked() {
-                    app.cluster.show_add_cluster_dialog = false;
+                    close_requested = true;
                 }
             });
         });
     });
 
-    app.cluster.show_add_cluster_dialog = is_open;
+    // H-09: zamknięcie przyciskiem zmienia wynik, który jest zapisywany na końcu (wcześniej
+    // `show_add_cluster_dialog = is_open` przywracało otwarte okno i ponowne „Dodaj” dublowało
+    // serwer).
+    app.cluster.show_add_cluster_dialog = is_open && !close_requested;
+}
+
+/// Dodaje serwer z formularza do własnej listy i ustawia go jako bieżący; `false`, gdy brak
+/// adresu hosta.
+fn add_cluster_from_dialog(app: &mut SpLogApp) -> bool {
+    let host = app.cluster.new_cluster_host.trim().to_string();
+    if host.is_empty() {
+        return false;
+    }
+    let name = if app.cluster.new_cluster_name.trim().is_empty() {
+        app.cluster.new_cluster_host.clone()
+    } else {
+        app.cluster.new_cluster_name.clone()
+    };
+    let port = app.cluster.new_cluster_port;
+    app.config
+        .custom_clusters
+        .push(crate::core::station::CustomClusterServer {
+            name,
+            host: host.clone(),
+            port,
+        });
+    app.config.cluster_host = host;
+    app.config.cluster_port = port;
+    app.save_station_config();
+    true
 }
 
 /// Ustawienia spotów; zwraca `true`, gdy coś się zmieniło.

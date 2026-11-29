@@ -1008,3 +1008,53 @@ Limitations:
   the missing index as 0 (no data).
 * **V140-S17F-L6 (P3)** — the IARU multiplier matrix shows only worked zones and HQ stations,
   not all 90 ITU zones.
+
+## 13. STAGE-V140-S17G — GUI dialogs, modal gate and shortcuts (2026-11-29)
+
+Fixed (software verified):
+
+* **H-08** — removing a custom contest adjusts the edit index (`remove_custom_contest`); Save
+  writes through `get_mut` and appends when the edited entry is gone.
+* **H-09** — the command palette and the "Add cluster" dialog close after a command, Add or
+  Cancel; the PSK Reporter command opens the PSK Reporter tab of Online Sync
+  (`OnlineSyncUiState::active_tab`); palette buttons take the available width instead of
+  `f32::INFINITY` (a NaN rectangle in an auto-sized window).
+* **H-10** — the Edit QSO window has the fixed id `edit_qso_dialog`.
+* **H-11** — candidate shortcuts with the same priority are tried with more required modifiers
+  first, so `Ctrl+Shift+S` (statistics) is no longer shadowed by `Ctrl+S`.
+* **H-12** — the journal manager, advanced filter and QSL designer lock the log database only
+  for a single query, never while drawing or while a file dialog is open; the font scale
+  slider and the backup number fields save `station_config.json` after the drag ends or the
+  field loses focus.
+* **H-13** — `SpLogApp::any_modal_open()` covers every dialog and editor and feeds the F-17
+  modal gate and Esc; `Ctrl+PgUp`/`Ctrl+PgDn` are blocked while a modal is open; the focus
+  context ids are attached to real widgets (`log_filter_input` logbook search,
+  `filter_text_edit` cluster search, `settings_text_edit` cluster host, `station_settings_input`
+  station callsign, `cw_text_input` CW terminal, `logbook_table` logbook table,
+  `modal_dialog_focus` command palette search).
+* **H-14** — the selection text colour in `egui::Visuals` comes from the palette
+  (`readable_on(accent)` for a custom accent).
+* **M-05** — a plugin catalogue entry must name a `.rhai` script (install and uninstall).
+* **M-07** — `Ctrl+K` opens and closes the CW terminal, `Ctrl+D`/`B`/`M` toggle their panels; the
+  "new PGA" badge uses the PGA of the station being logged.
+
+Limitations:
+
+* **V140-S17G-L1 (P2)** — the F-17 modal gate blocks both PTT intents (guard
+  `f17_each_gate_blocks_both_intents`). With the wider set of modal windows, TX OFF from the
+  keyboard (`Ctrl+F7`) and from the VFO "TX OFF" button is refused while any dialog is open:
+  close the dialog first. The release after the main window loses focus is not affected.
+  Whether TX OFF should pass the modal gate is an owner decision.
+* **V140-S17G-L2 (P3)** — the operator assistant has no text field, so the id
+  `operator_assistant_text_edit` was dropped instead of attached; the
+  `OperatorAssistantTextEdit` context is reached from the CW terminal input.
+* **V140-S17G-L3 (P3)** — the logbook table takes the focus context only through Tab; a click
+  on a row does not focus it, so global shortcuts keep working after a click.
+* **V140-S17G-L4 (P3)** — sliders and colour pickers outside the Settings menu (CW speed,
+  theme colour, cluster filters) still save on every change.
+* **V140-S17G-L5 (P3)** — not in this stage: the remaining M-05 points (plugin memory key
+  length, `eval` time budget, `https` and size limit for downloads, the installed-plugin list
+  read from disk every frame) and the remaining M-07 points (wrong i18n keys for bulk delete,
+  batch undo and the forecast accuracy label; stale prefix and azimuth after an unknown call;
+  band plan changes do not refresh cluster badges; band map wrapping; CW repaint while
+  sending; Online Sync height on a low window).

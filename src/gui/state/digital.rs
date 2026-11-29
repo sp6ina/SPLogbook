@@ -66,7 +66,6 @@ pub struct DigitalModesState {
     pub js8call_state_rx: Option<mpsc::Receiver<Js8CallState>>,
     pub js8call_qso_rx: Option<mpsc::Receiver<QsoRecord>>,
     pub fldigi_test_result: Option<String>,
-    pub show_pskreporter_window: bool,
 }
 
 impl Default for DigitalModesState {
@@ -91,7 +90,6 @@ impl DigitalModesState {
             js8call_state_rx: None,
             js8call_qso_rx: None,
             fldigi_test_result: None,
-            show_pskreporter_window: false,
         }
     }
 }
@@ -114,6 +112,5 @@ mod tests {
         assert!(state.js8call_state_rx.is_none());
         assert!(state.js8call_qso_rx.is_none());
         assert!(state.fldigi_test_result.is_none());
-        assert!(!state.show_pskreporter_window);
     }
 }

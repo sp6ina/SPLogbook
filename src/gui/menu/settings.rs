@@ -104,14 +104,7 @@ pub(super) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
         // Skala czcionki / UI
         ui.label(egui::RichText::new(tr(key::SETTINGS_FONT_SCALE, lang)).strong());
-        let mut scale = app.config.font_scale;
-        if ui
-            .add(egui::Slider::new(&mut scale, 0.8..=1.5).step_by(0.05))
-            .changed()
-        {
-            app.config.font_scale = scale;
-            app.save_station_config();
-        }
+        font_scale_slider(app, ui);
         ui.label(format!("{:.0}%", app.config.font_scale * 100.0));
 
         // Rodzina czcionek (zmiana wymaga ponownego uruchomienia)
@@ -175,32 +168,63 @@ pub(super) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
     });
 }
 
-/// Podmenu kopii zapasowych: odstęp kopii okresowych, retencja, kopia przy zamknięciu, ADIF.
-fn backup_settings_menu(app: &mut SpLogApp, ui: &mut egui::Ui) {
-    use crate::core::station::BackupSettings;
-    let lang = app.gui.appearance.language;
-    ui.menu_button(tr(key::SETTINGS_BACKUP_MENU, lang), |ui| {
-        let before = app.config.backup.clone();
-        let backup = &mut app.config.backup;
+/// Czy zmiany suwaka/pola liczbowego trafiają już do pliku (H-12): po zakończeniu
+/// przeciągania albo utracie fokusu (wartość obowiązuje od razu, zapis nie idzie co klatkę).
+#[must_use]
+pub(crate) fn commit_on_release(response: &egui::Response) -> bool {
+    response.drag_stopped() || response.lost_focus()
+}
 
-        ui.label(egui::RichText::new(tr(key::SETTINGS_BACKUP_INTERVAL, lang)).strong());
-        ui.add(
+/// Suwak skali interfejsu: podgląd na żywo, zapis konfiguracji po puszczeniu suwaka.
+pub(crate) fn font_scale_slider(app: &mut SpLogApp, ui: &mut egui::Ui) -> egui::Response {
+    let mut scale = app.config.font_scale;
+    let response = ui.add(egui::Slider::new(&mut scale, 0.8..=1.5).step_by(0.05));
+    if response.changed() {
+        app.config.font_scale = scale;
+    }
+    if commit_on_release(&response) {
+        app.save_station_config();
+    }
+    response
+}
+
+/// Pola kopii zapasowych; zwraca `true`, gdy zmianę trzeba zapisać do pliku (H-12): pola
+/// liczbowe po puszczeniu/utracie fokusu, przełączniki od razu.
+pub(crate) fn backup_settings_fields(
+    backup: &mut crate::core::station::BackupSettings,
+    ui: &mut egui::Ui,
+    lang: Language,
+) -> bool {
+    use crate::core::station::BackupSettings;
+    ui.label(egui::RichText::new(tr(key::SETTINGS_BACKUP_INTERVAL, lang)).strong());
+    let interval = ui
+        .add(
             egui::DragValue::new(&mut backup.interval_minutes)
                 .range(0..=BackupSettings::MAX_INTERVAL_MINUTES)
                 .suffix(" min"),
         )
         .on_hover_text(tr(key::SETTINGS_BACKUP_INTERVAL_HINT, lang));
 
-        ui.label(egui::RichText::new(tr(key::SETTINGS_BACKUP_KEEP, lang)).strong());
-        ui.add(egui::DragValue::new(&mut backup.keep).range(1..=BackupSettings::MAX_KEEP));
+    ui.label(egui::RichText::new(tr(key::SETTINGS_BACKUP_KEEP, lang)).strong());
+    let keep = ui.add(egui::DragValue::new(&mut backup.keep).range(1..=BackupSettings::MAX_KEEP));
 
-        ui.checkbox(&mut backup.on_exit, tr(key::SETTINGS_BACKUP_ON_EXIT, lang));
-        ui.checkbox(
-            &mut backup.with_adif,
-            tr(key::SETTINGS_BACKUP_WITH_ADIF, lang),
-        );
+    let on_exit = ui.checkbox(&mut backup.on_exit, tr(key::SETTINGS_BACKUP_ON_EXIT, lang));
+    let with_adif = ui.checkbox(
+        &mut backup.with_adif,
+        tr(key::SETTINGS_BACKUP_WITH_ADIF, lang),
+    );
 
-        if app.config.backup != before {
+    commit_on_release(&interval)
+        || commit_on_release(&keep)
+        || on_exit.changed()
+        || with_adif.changed()
+}
+
+/// Podmenu kopii zapasowych: odstęp kopii okresowych, retencja, kopia przy zamknięciu, ADIF.
+fn backup_settings_menu(app: &mut SpLogApp, ui: &mut egui::Ui) {
+    let lang = app.gui.appearance.language;
+    ui.menu_button(tr(key::SETTINGS_BACKUP_MENU, lang), |ui| {
+        if backup_settings_fields(&mut app.config.backup, ui, lang) {
             app.save_station_config();
         }
     });

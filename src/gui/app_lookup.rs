@@ -84,12 +84,15 @@ impl SpLogApp {
                 .awards_engine
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // M-07: „nowa gmina PGA” dotyczy gminy korespondenta z formularza, nie własnej
+            // gminy operatora (`station.pga_gmina`).
+            let correspondent_pga = self.entry.pga.trim();
             self.entry.active_award_status = Some(awards.check_status_full(
                 &clean,
                 &self.entry.band,
                 &self.entry.mode,
                 Some(info.dxcc),
-                self.config.station.pga_gmina.as_deref(),
+                (!correspondent_pga.is_empty()).then_some(correspondent_pga),
                 Some(info.cqz),
                 if self.entry.state.trim().is_empty() {
                     None

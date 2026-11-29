@@ -10,7 +10,7 @@ mod help;
 mod log;
 mod radio;
 mod references;
-mod settings;
+pub(crate) mod settings;
 mod spots;
 mod tools;
 mod view;

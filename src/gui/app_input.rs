@@ -6,21 +6,126 @@ use crate::gui::shortcuts::{ActiveFocusContext, AppAction, ShortcutRegistry};
 use eframe::egui;
 
 impl SpLogApp {
-    /// Czy otwarte jest okno modalne / dialog / paleta poleceń (kontekst `ModalDialog`).
+    /// Czy otwarte jest jakiekolwiek okno modalne, dialog albo edytor (H-13, F-17).
+    ///
+    /// Jedno źródło prawdy dla bramki modalnej (PTT, makra zawodów, zmiana strony pulpitu)
+    /// i dla `Esc`. Okna robocze używane w trakcie łączności — terminal CW, Voice Keyer,
+    /// moduły pulpitu, asystent operatora, monitor WSPR — nie są modalne.
     #[must_use]
-    pub fn is_modal_context_open(&self, ctx: &egui::Context) -> bool {
-        self.gui.chrome.show_command_palette
-            || self.gui.dialogs.advanced_filter_dialog.is_open
-            || self.gui.dialogs.send_spot_dialog.is_open
-            || self.gui.chrome.show_shortcuts_window
-            || self.gui.chrome.show_user_manual
-            || self.gui.chrome.show_welcome_wizard
-            || self.gui.dialogs.csv_export_dialog.is_open
+    pub fn any_modal_open(&self) -> bool {
+        let chrome = &self.gui.chrome;
+        let dialogs = &self.gui.dialogs;
+        let windows = &self.gui.windows;
+        let chrome_open = chrome.show_command_palette
+            || chrome.show_shortcuts_window
+            || chrome.show_user_manual
+            || chrome.show_welcome_wizard
+            || chrome.show_about_window
+            || chrome.show_legend_window;
+        let dialog_open = dialogs.advanced_filter_dialog.is_open
+            || dialogs.send_spot_dialog.is_open
+            || dialogs.csv_export_dialog.is_open
+            || dialogs.journal_dialog.is_open
+            || dialogs.qsl_designer_dialog.is_open
+            || dialogs.wol_dialog.is_open
+            || dialogs.clubs_editor.is_open
+            || dialogs.bandplan_editor.is_open
+            || dialogs.astronomy_dialog.is_open
+            || dialogs.sota_dialog.is_open
+            || dialogs.iota_dialog.is_open
+            || dialogs.states_dialog.is_open
+            || dialogs.qsl_manager_dialog.is_open
+            || dialogs.photo_viewer_dialog.is_open
+            || dialogs.prefix_manager_dialog.is_open;
+        let editor_open = self.log_view.editing_qso.is_some()
+            || self.log_view.confirm_bulk_delete
+            || windows.show_cat_settings_window
+            || windows.show_workspace_profiles_window
+            || windows.show_multi_op_window
+            || windows.show_quick_access_customizer
+            || windows.show_status_bar_settings
+            || windows.theme_accent_draft.is_some()
+            || windows.show_column_settings
+            || windows.show_station_profiles_window
+            || self.gui.workspace.page_rename.is_some()
+            || self.contest.show_custom_editor
+            || self.cluster.show_add_cluster_dialog
+            || self.duplicates.show_window
+            || self.marketplace.show_window
+            || self.plugins_ui.show_manager
+            || self.online.show_online_sync_window
+            || self.updates.show_update_window
+            || self.updates.show_changelog_window;
+        chrome_open
+            || dialog_open
+            || editor_open
             || matches!(
                 self.runtime.backup.storage,
                 crate::gui::state::runtime::LogStorage::ReopenFailed { .. }
             )
-            || ctx.memory(|m| m.has_focus(egui::Id::new("modal_dialog_focus")))
+    }
+
+    /// Czy aktywny jest kontekst `ModalDialog`: otwarte okno z [`Self::any_modal_open`] albo
+    /// fokus na polu wyszukiwania palety poleceń (`modal_dialog_focus`).
+    #[must_use]
+    pub fn is_modal_context_open(&self, ctx: &egui::Context) -> bool {
+        self.any_modal_open() || ctx.memory(|m| m.has_focus(egui::Id::new("modal_dialog_focus")))
+    }
+
+    /// `Esc` w kontekście modalnym: zamyka jedno okno, tak jak jego przycisk zamknięcia.
+    /// Kreator startowy i modal nieudanego otwarcia bazy wymagają jawnej decyzji, więc `Esc`
+    /// ich nie zamyka.
+    pub fn close_top_modal(&mut self) {
+        let chrome = &mut self.gui.chrome;
+        let dialogs = &mut self.gui.dialogs;
+        let windows = &mut self.gui.windows;
+        let flags: [&mut bool; 36] = [
+            &mut chrome.show_command_palette,
+            &mut dialogs.advanced_filter_dialog.is_open,
+            &mut dialogs.send_spot_dialog.is_open,
+            &mut chrome.show_shortcuts_window,
+            &mut chrome.show_user_manual,
+            &mut chrome.show_about_window,
+            &mut chrome.show_legend_window,
+            &mut dialogs.csv_export_dialog.is_open,
+            &mut dialogs.journal_dialog.is_open,
+            &mut dialogs.qsl_designer_dialog.is_open,
+            &mut dialogs.wol_dialog.is_open,
+            &mut dialogs.clubs_editor.is_open,
+            &mut dialogs.bandplan_editor.is_open,
+            &mut dialogs.astronomy_dialog.is_open,
+            &mut dialogs.sota_dialog.is_open,
+            &mut dialogs.iota_dialog.is_open,
+            &mut dialogs.states_dialog.is_open,
+            &mut dialogs.qsl_manager_dialog.is_open,
+            &mut dialogs.photo_viewer_dialog.is_open,
+            &mut dialogs.prefix_manager_dialog.is_open,
+            &mut self.log_view.confirm_bulk_delete,
+            &mut windows.show_cat_settings_window,
+            &mut windows.show_workspace_profiles_window,
+            &mut windows.show_multi_op_window,
+            &mut windows.show_quick_access_customizer,
+            &mut windows.show_status_bar_settings,
+            &mut windows.show_column_settings,
+            &mut windows.show_station_profiles_window,
+            &mut self.contest.show_custom_editor,
+            &mut self.cluster.show_add_cluster_dialog,
+            &mut self.duplicates.show_window,
+            &mut self.marketplace.show_window,
+            &mut self.plugins_ui.show_manager,
+            &mut self.online.show_online_sync_window,
+            &mut self.updates.show_update_window,
+            &mut self.updates.show_changelog_window,
+        ];
+        if let Some(flag) = flags.into_iter().find(|flag| **flag) {
+            *flag = false;
+        } else if self.log_view.editing_qso.is_some() {
+            self.log_view.editing_qso = None;
+        } else if self.gui.windows.theme_accent_draft.is_some() {
+            self.gui.windows.theme_accent_draft = None;
+        } else if self.gui.workspace.page_rename.is_some() {
+            self.gui.workspace.page_rename = None;
+        }
     }
 
     /// Czy `Esc` w głównym formularzu QSO może wyczyścić formularz: nie przy otwartym
@@ -96,19 +201,19 @@ impl SpLogApp {
             return ActiveFocusContext::LogFilter;
         }
 
-        // 5. Priorytet: SettingsTextEdit
+        // 5. Priorytet: SettingsTextEdit (adres klastra, znak w module Stacja). Okno profili
+        // stacji jest edytorem, więc jego pola są już w kontekście `ModalDialog`.
         let settings_id = egui::Id::new("settings_text_edit");
         if ctx.memory(|m| {
             m.has_focus(settings_id) || m.has_focus(egui::Id::new("station_settings_input"))
-        }) || (self.gui.windows.show_station_profiles_window && ctx.egui_wants_keyboard_input())
-        {
+        }) {
             return ActiveFocusContext::SettingsTextEdit;
         }
 
-        // 6. Priorytet: OperatorAssistantTextEdit
+        // 6. Priorytet: OperatorAssistantTextEdit (pole nadawania terminala CW). Okno asystenta
+        // operatora nie ma pola tekstowego, więc nie ma też własnego identyfikatora.
         let cw_id = egui::Id::new("cw_text_input");
-        let op_assistant_id = egui::Id::new("operator_assistant_text_edit");
-        if ctx.memory(|m| m.has_focus(cw_id) || m.has_focus(op_assistant_id)) {
+        if ctx.memory(|m| m.has_focus(cw_id)) {
             return ActiveFocusContext::OperatorAssistantTextEdit;
         }
 
@@ -234,20 +339,29 @@ impl SpLogApp {
                 AppAction::FocusFilter => {
                     self.gui.dialogs.advanced_filter_dialog.is_open = true;
                 }
+                // M-07: Ctrl+D/B/M przełączają panel w obie strony.
                 AppAction::ToggleCluster => {
-                    self.views.panel_cluster.visible = true;
-                    self.gui.windows.show_cluster_panel = true;
+                    self.toggle_tile(crate::gui::state::Tile::Cluster);
+                    if self.views.panel_cluster.visible {
+                        self.gui.windows.show_cluster_panel = true;
+                    }
                 }
                 AppAction::ToggleBandmap => {
-                    self.views.panel_bandmap.visible = true;
-                    self.gui.windows.show_bandmap_window = true;
+                    self.toggle_tile(crate::gui::state::Tile::Bandmap);
+                    if self.views.panel_bandmap.visible {
+                        self.gui.windows.show_bandmap_window = true;
+                    }
                 }
                 AppAction::ToggleWorldMap => {
-                    self.views.panel_world_map.visible = true;
-                    self.world_map.show_window = true;
+                    self.toggle_tile(crate::gui::state::Tile::WorldMap);
+                    if self.views.panel_world_map.visible {
+                        self.world_map.show_window = true;
+                    }
                 }
+                // M-07: Ctrl+K otwiera i zamyka terminal CW (nie moduł makr CW).
                 AppAction::ToggleCwTerminal => {
-                    self.toggle_tile(crate::gui::state::Tile::CwMacros);
+                    let terminal = &mut self.gui.dialogs.cw_terminal_dialog;
+                    terminal.is_open = !terminal.is_open;
                 }
                 AppAction::OpenProfiles => {
                     self.gui.windows.show_station_profiles_window =
@@ -266,19 +380,7 @@ impl SpLogApp {
                     self.entry.rst_rcvd.clear();
                     self.entry.exchange.clear();
                 }
-                AppAction::EscapeCloseContext => {
-                    if self.gui.chrome.show_command_palette {
-                        self.gui.chrome.show_command_palette = false;
-                    } else if self.gui.dialogs.advanced_filter_dialog.is_open {
-                        self.gui.dialogs.advanced_filter_dialog.is_open = false;
-                    } else if self.gui.dialogs.send_spot_dialog.is_open {
-                        self.gui.dialogs.send_spot_dialog.is_open = false;
-                    } else if self.gui.chrome.show_shortcuts_window {
-                        self.gui.chrome.show_shortcuts_window = false;
-                    } else if self.gui.chrome.show_user_manual {
-                        self.gui.chrome.show_user_manual = false;
-                    }
-                }
+                AppAction::EscapeCloseContext => self.close_top_modal(),
             }
         }
     }

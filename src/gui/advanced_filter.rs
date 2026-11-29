@@ -79,10 +79,12 @@ impl AdvancedFilterDialog {
         }
     }
 
+    /// Rysuje okno; baza jest blokowana tylko na czas zapytania, nigdy podczas rysowania ani
+    /// systemowego okna wyboru pliku (H-12).
     pub fn render(
         &mut self,
         ctx: &egui::Context,
-        db: &LogDatabase,
+        db: &std::sync::Mutex<LogDatabase>,
         active_journal_id: Option<&str>,
         my_callsign: &str,
         lang: Language,
@@ -183,7 +185,11 @@ impl AdvancedFilterDialog {
                         .clicked()
                     {
                         let filter = self.build_filter(active_journal_id);
-                        if let Ok(qsos) = db.search_qsos_advanced(&filter) {
+                        let found = db
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .search_qsos_advanced(&filter);
+                        if let Ok(qsos) = found {
                             self.filtered_count = qsos.len();
                             self.is_filtered_active = true;
                             self.status_message = Some(
@@ -217,7 +223,11 @@ impl AdvancedFilterDialog {
                         .clicked()
                     {
                         let filter = self.build_filter(active_journal_id);
-                        match filtered_qsos_for_export(db, &filter) {
+                        let fetched = filtered_qsos_for_export(
+                            &db.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+                            &filter,
+                        );
+                        match fetched {
                             Ok(qsos) if qsos.is_empty() => {
                                 self.status_message =
                                     Some(tr(key::FILTER_NO_QSOS_TO_EXPORT, lang).to_string());

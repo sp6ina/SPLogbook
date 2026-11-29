@@ -253,7 +253,8 @@ pub(crate) const COMMANDS: &[Command] = &[
         label_key: key::CMD_PSK_REPORTER,
         keywords: "psk reporter spots",
         run: |app| {
-            app.digital.show_pskreporter_window = true;
+            app.online.show_online_sync_window = true;
+            app.online.active_tab = crate::gui::state::SyncTab::PskReporter;
         },
     },
     Command {
@@ -564,8 +565,9 @@ pub fn render_command_palette(app: &mut SpLogApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut app.gui.chrome.command_palette_query)
+                    .id(egui::Id::new("modal_dialog_focus"))
                     .hint_text(tr(key::PALETTE_SEARCH_HINT, lang))
-                    .desired_width(f32::INFINITY),
+                    .desired_width(ui.available_width()),
             );
             if resp.changed() {
                 app.gui.chrome.command_palette_selected = 0;
@@ -607,8 +609,10 @@ pub fn render_command_palette(app: &mut SpLogApp, ctx: &egui::Context) {
                         } else {
                             egui::RichText::new(lbl).color(palette.text_primary)
                         };
+                        // Szerokość z dostępnego miejsca: `f32::INFINITY` w oknie o
+                        // automatycznym rozmiarze dawało prostokąt NaN (nieklikalny przycisk).
                         if ui
-                            .add_sized([f32::INFINITY, 24.0], egui::Button::new(text))
+                            .add_sized([ui.available_width(), 24.0], egui::Button::new(text))
                             .clicked()
                         {
                             run_idx = Some(cmd_idx);
@@ -638,9 +642,11 @@ pub fn render_command_palette(app: &mut SpLogApp, ctx: &egui::Context) {
             }
         });
 
+    // H-09: zamknięcie po poleceniu zmienia lokalne `open`, które jest zapisywane na końcu
+    // (wcześniej `show_command_palette = open` przywracało otwarte okno).
     if let Some(idx) = run_idx {
         (COMMANDS[idx].run)(app);
-        app.gui.chrome.show_command_palette = false;
+        open = false;
         app.gui.chrome.command_palette_query.clear();
     }
 

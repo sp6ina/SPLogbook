@@ -46,7 +46,7 @@ pub use gui::GuiState;
 pub use ledger::EquipmentLedgerState;
 pub use log_view::LogViewState;
 pub use marketplace::MarketplaceState;
-pub use online_sync::OnlineSyncUiState;
+pub use online_sync::{OnlineSyncUiState, SyncTab};
 pub use paths::AppPaths;
 pub use plugins_ui::PluginUiState;
 pub use runtime::{AppRuntime, ShutdownPolicy};

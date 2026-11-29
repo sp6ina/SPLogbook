@@ -55,7 +55,9 @@ pub fn render_station_ledger_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(format!("{}:", tr(key::QSO_CALLSIGN, lang)));
             let call_resp = ui.add(
-                egui::TextEdit::singleline(&mut app.config.station.callsign).desired_width(80.0),
+                egui::TextEdit::singleline(&mut app.config.station.callsign)
+                    .id(egui::Id::new("station_settings_input"))
+                    .desired_width(80.0),
             );
             if call_resp.changed() {
                 app.config.station.callsign = app.config.station.callsign.to_uppercase();

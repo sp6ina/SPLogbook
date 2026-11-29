@@ -683,6 +683,22 @@ fn validate_safe_filename(name: &str) -> Result<(), MarketplaceError> {
     }
 }
 
+/// Nazwa pliku skryptu wtyczki: bezpieczna nazwa z rozszerzeniem `.rhai` (M-05). Bez tego
+/// wpis katalogu mógł zapisać lub usunąć dowolny plik w katalogu wtyczek (np. `evil.exe`
+/// albo manifest `<id>.json` innej wtyczki).
+fn validate_script_filename(name: &str) -> Result<(), MarketplaceError> {
+    validate_safe_filename(name)?;
+    let is_rhai = Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rhai"));
+    if is_rhai {
+        Ok(())
+    } else {
+        Err(MarketplaceError::InvalidFilename(name.to_string()))
+    }
+}
+
 /// Ścieżka bocznego manifestu instalacji dla wtyczki.
 fn manifest_path(plugins_dir: &Path, id: &str) -> PathBuf {
     plugins_dir.join(format!("{id}.json"))
@@ -769,7 +785,7 @@ pub async fn install_entry(
     plugins_dir: &Path,
 ) -> Result<PathBuf, MarketplaceError> {
     validate_safe_filename(&entry.id)?;
-    validate_safe_filename(&entry.file)?;
+    validate_script_filename(&entry.file)?;
 
     let bytes = obtain_source(entry).await?;
 
@@ -817,7 +833,7 @@ pub fn uninstall_entry(
     entry: &PluginCatalogEntry,
 ) -> Result<(), MarketplaceError> {
     validate_safe_filename(&entry.id)?;
-    validate_safe_filename(&entry.file)?;
+    validate_script_filename(&entry.file)?;
 
     let script = script_path(plugins_dir, entry);
     if script.exists() {
@@ -1154,6 +1170,59 @@ mod tests {
                 latest: "9.9.9".into()
             }
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// STAGE-V140-S17G (M-05): wpis katalogu musi wskazywać skrypt `.rhai`.
+    fn s17g_entry(file: &str) -> PluginCatalogEntry {
+        let source = "// s17g".to_string();
+        PluginCatalogEntry {
+            id: "s17g-evil".to_string(),
+            name: "Evil".to_string(),
+            description: String::new(),
+            version: "1.0.0".to_string(),
+            author: String::new(),
+            category: "DX".to_string(),
+            icon: String::new(),
+            file: file.to_string(),
+            download_url: String::new(),
+            sha256: Some(crate::cloud::updater::sha256_hex(source.as_bytes())),
+            min_version: None,
+            source: Some(source),
+        }
+    }
+
+    #[tokio::test]
+    async fn s17g_m05_install_refuses_a_script_without_the_rhai_extension() {
+        for file in ["evil.exe", "evil", "evil.rhai.json", "s17g-evil.json"] {
+            let dir = temp_dir("s17g_install");
+            let res = install_entry(&s17g_entry(file), &dir).await;
+            assert!(
+                matches!(res, Err(MarketplaceError::InvalidFilename(_))),
+                "{file}: {res:?}"
+            );
+            assert!(!dir.join(file).exists(), "{file} not written");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        let dir = temp_dir("s17g_install_ok");
+        let res = install_entry(&s17g_entry("good.RHAI"), &dir).await;
+        assert!(res.is_ok(), "{res:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s17g_m05_uninstall_does_not_delete_a_file_that_is_not_a_script() {
+        let dir = temp_dir("s17g_uninstall");
+        std::fs::create_dir_all(&dir).unwrap();
+        let keep = dir.join("station_config.json");
+        std::fs::write(&keep, b"{}").unwrap();
+        let res = uninstall_entry(&dir, &s17g_entry("station_config.json"));
+        assert!(
+            matches!(res, Err(MarketplaceError::InvalidFilename(_))),
+            "{res:?}"
+        );
+        assert!(keep.exists(), "a non-script file is left alone");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

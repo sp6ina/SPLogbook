@@ -311,6 +311,13 @@ fn consume_exact_press(state: &mut egui::InputState, shortcut: KeyboardShortcut)
     consumed
 }
 
+/// Liczba wymaganych modyfikatorów skrótu; Ctrl/Cmd liczy się raz (H-11).
+fn required_modifier_count(modifiers: Modifiers) -> u8 {
+    u8::from(modifiers.alt)
+        + u8::from(modifiers.shift)
+        + u8::from(modifiers.ctrl || modifiers.command || modifiers.mac_cmd)
+}
+
 /// Centralny rejestr skrótów klawiaturowych aplikacji.
 #[derive(Debug, Clone)]
 pub struct ShortcutRegistry {
@@ -429,13 +436,22 @@ impl ShortcutRegistry {
             })
             .collect();
 
-        // Sortowanie deterministyczne: najpierw priorytet malejąco, potem specyfika kontekstu lokalnego nad globalnym
+        // Sortowanie deterministyczne: najpierw priorytet malejąco, potem więcej wymaganych
+        // modyfikatorów (H-11: `Ctrl+S` dopasowuje się logicznie także do `Ctrl+Shift+S`, więc
+        // bardziej szczegółowy skrót musi być sprawdzony pierwszy), na końcu kontekst lokalny
+        // przed globalnym.
         candidates.sort_by(|a, b| {
-            b.priority.cmp(&a.priority).then_with(|| {
-                let a_local = a.context == current_context;
-                let b_local = b.context == current_context;
-                b_local.cmp(&a_local)
-            })
+            b.priority
+                .cmp(&a.priority)
+                .then_with(|| {
+                    required_modifier_count(b.shortcut.modifiers)
+                        .cmp(&required_modifier_count(a.shortcut.modifiers))
+                })
+                .then_with(|| {
+                    let a_local = a.context == current_context;
+                    let b_local = b.context == current_context;
+                    b_local.cmp(&a_local)
+                })
         });
 
         for binding in candidates {
@@ -709,26 +725,33 @@ impl ShortcutRegistry {
             "Ctrl+Shift+S",
             "Logbook statistics",
         ));
-        self.register(ShortcutBinding::new(
-            AppAction::PreviousWorkspacePage,
-            KeyboardShortcut::new(ctrl, Key::PageUp),
-            ShortcutContext::Global,
-            5,
-            ConflictPolicy::AllowInTextEditing,
-            RepeatPolicy::SingleTrigger,
-            "Ctrl+PgUp",
-            "Previous workspace page",
-        ));
-        self.register(ShortcutBinding::new(
-            AppAction::NextWorkspacePage,
-            KeyboardShortcut::new(ctrl, Key::PageDown),
-            ShortcutContext::Global,
-            5,
-            ConflictPolicy::AllowInTextEditing,
-            RepeatPolicy::SingleTrigger,
-            "Ctrl+PgDn",
-            "Next workspace page",
-        ));
+        // H-13: zmiana strony pulpitu za otwartym oknem dialogowym jest blokowana.
+        self.register(
+            ShortcutBinding::new(
+                AppAction::PreviousWorkspacePage,
+                KeyboardShortcut::new(ctrl, Key::PageUp),
+                ShortcutContext::Global,
+                5,
+                ConflictPolicy::AllowInTextEditing,
+                RepeatPolicy::SingleTrigger,
+                "Ctrl+PgUp",
+                "Previous workspace page",
+            )
+            .blocked_when_modal(),
+        );
+        self.register(
+            ShortcutBinding::new(
+                AppAction::NextWorkspacePage,
+                KeyboardShortcut::new(ctrl, Key::PageDown),
+                ShortcutContext::Global,
+                5,
+                ConflictPolicy::AllowInTextEditing,
+                RepeatPolicy::SingleTrigger,
+                "Ctrl+PgDn",
+                "Next workspace page",
+            )
+            .blocked_when_modal(),
+        );
         self.register(ShortcutBinding::new(
             AppAction::OpenManual,
             KeyboardShortcut::new(ctrl, Key::H),
@@ -1648,5 +1671,115 @@ mod tests {
             .find(|b| b.action == AppAction::ToggleVoiceKeyer)
             .unwrap();
         assert_eq!(vk.repeat_policy, RepeatPolicy::SingleTrigger);
+    }
+
+    /// STAGE-V140-S17G: jedno naciśnięcie przy otwartych bramkach w podanym kontekście.
+    fn s17g_resolve(
+        registry: &ShortcutRegistry,
+        context: ShortcutContext,
+        shortcut: KeyboardShortcut,
+    ) -> Option<AppAction> {
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Key {
+            key: shortcut.logical_key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: shortcut.modifiers,
+        });
+        let gates = ShortcutGates {
+            text_editing: false,
+            ime_composing: false,
+            window_focused: true,
+            modal_open: false,
+        };
+        let mut action = None;
+        let mut output = ctx.run_ui(raw, |ui| {
+            action = registry.resolve(ui.ctx(), context, &gates);
+        });
+        output.textures_delta.clear();
+        action
+    }
+
+    /// H-11: Ctrl+Shift+S otwiera statystyki, a Ctrl+S nadal zapisuje konfigurację.
+    #[test]
+    fn s17g_h11_ctrl_shift_s_is_not_shadowed_by_ctrl_s() {
+        let registry = ShortcutRegistry::default();
+        let ctrl = Modifiers::COMMAND;
+        let ctrl_shift = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+        assert_eq!(
+            s17g_resolve(
+                &registry,
+                ShortcutContext::Global,
+                KeyboardShortcut::new(ctrl_shift, Key::S)
+            ),
+            Some(AppAction::OpenStats)
+        );
+        assert_eq!(
+            s17g_resolve(
+                &registry,
+                ShortcutContext::Global,
+                KeyboardShortcut::new(ctrl, Key::S)
+            ),
+            Some(AppAction::SaveConfig)
+        );
+    }
+
+    /// H-11: żaden globalny skrót z większą liczbą modyfikatorów nie jest przesłonięty przez
+    /// skrót z tym samym klawiszem i podzbiorem modyfikatorów (dopasowanie logiczne egui).
+    #[test]
+    fn s17g_h11_more_specific_global_shortcuts_are_reachable() {
+        let registry = ShortcutRegistry::default();
+        let globals: Vec<&ShortcutBinding> = registry
+            .bindings()
+            .iter()
+            .filter(|b| b.enabled && b.context == ShortcutContext::Global)
+            .collect();
+        let mut checked = 0;
+        for specific in &globals {
+            let shadowed_by_subset = globals.iter().any(|general| {
+                general.action != specific.action
+                    && general.shortcut.logical_key == specific.shortcut.logical_key
+                    && general.modifier_policy == ModifierPolicy::Logical
+                    && specific
+                        .shortcut
+                        .modifiers
+                        .contains(general.shortcut.modifiers)
+                    && specific.shortcut.modifiers != general.shortcut.modifiers
+            });
+            if !shadowed_by_subset {
+                continue;
+            }
+            checked += 1;
+            assert_eq!(
+                s17g_resolve(&registry, ShortcutContext::Global, specific.shortcut),
+                Some(specific.action),
+                "{} is reachable",
+                specific.label
+            );
+        }
+        assert!(checked >= 2, "Ctrl+Shift+S and Ctrl+Shift+P are covered");
+    }
+
+    /// H-13: przełączanie stron pulpitu nie działa przy otwartym oknie modalnym.
+    #[test]
+    fn s17g_h13_workspace_page_shortcuts_are_blocked_when_modal() {
+        let registry = ShortcutRegistry::default();
+        for action in [
+            AppAction::PreviousWorkspacePage,
+            AppAction::NextWorkspacePage,
+        ] {
+            let binding = registry
+                .bindings()
+                .iter()
+                .find(|b| b.action == action)
+                .expect("page binding");
+            assert_eq!(
+                binding.modal_policy,
+                ModalPolicy::BlockWhenAnyModal,
+                "{action:?}"
+            );
+        }
     }
 }

@@ -18,10 +18,29 @@ impl Drop for BusyGuard {
     }
 }
 
+/// Zakładka okna synchronizacji online.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SyncTab {
+    #[default]
+    Lotw,
+    Eqsl,
+    Clublog,
+    QrzHamqth,
+    CloudlogHrdlog,
+    Fldigi,
+    PskReporter,
+    N1mm,
+    Databases,
+    Queue,
+    Logs,
+}
+
 /// State for the online synchronization window and log channel.
 #[derive(Debug)]
 pub struct OnlineSyncUiState {
     pub show_online_sync_window: bool,
+    /// Aktywna zakładka okna (polecenia mogą otworzyć okno na wskazanej zakładce, H-09).
+    pub active_tab: SyncTab,
     pub online_sync_logs: Vec<String>,
     pub sync_log_tx: mpsc::Sender<(String, bool)>,
     pub sync_log_rx: mpsc::Receiver<(String, bool)>,
@@ -41,6 +60,7 @@ impl OnlineSyncUiState {
         let (sync_log_tx, sync_log_rx) = mpsc::channel();
         Self {
             show_online_sync_window: false,
+            active_tab: SyncTab::default(),
             online_sync_logs: Vec::new(),
             sync_log_tx,
             sync_log_rx,
@@ -89,6 +109,7 @@ mod tests {
     fn default_matches_initial_values() {
         let state = OnlineSyncUiState::default();
         assert!(!state.show_online_sync_window);
+        assert_eq!(state.active_tab, SyncTab::Lotw);
         assert_eq!(state.online_sync_logs.len(), 0);
         assert!(state.sync_log_rx.try_recv().is_err());
         assert!(!state.lotw_download_busy.load(Ordering::SeqCst));

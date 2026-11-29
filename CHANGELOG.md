@@ -80,6 +80,12 @@ releases.
 - **Inno Setup and MSI updates** — the installer runs detached from the closing program:
   Inno Setup closes it through Restart Manager, MSI shows its progress and asks for
   elevation. Start SPLogbook again when the installer has finished.
+- **Dialogs block risky shortcuts** — every dialog and editor (Edit QSO, journal manager,
+  settings windows, Online Sync, theme, band plan, reference browsers, …) counts as modal:
+  while one is open, keyboard PTT, the contest CW macros and Enter with ESM, and the
+  workspace page shortcuts (Ctrl+PgUp/PgDn) do nothing, and Esc closes the dialog. Working
+  windows used during a QSO (CW terminal, Voice Keyer, modules, operator assistant, WSPR)
+  are not modal.
 
 ### Fixed
 
@@ -127,6 +133,27 @@ releases.
 - A WSJT-X packet with an over-long text field could shift the fields that follow it.
 - Locators with sub-square letters beyond X (e.g. `JO81ZZ`) were accepted as 4-character
   locators.
+- Custom contest editor: deleting a contest listed above the one being edited made Save stop
+  the program (index out of bounds) or overwrite another contest.
+- The command palette and the "Add cluster" dialog stayed open after a command, Add or
+  Cancel, and a second Add stored the server twice. The palette's PSK Reporter command now
+  opens the PSK Reporter tab of Online Sync, and its command buttons no longer get an invalid
+  size.
+- The Edit QSO window lost the keyboard focus and its position with every character typed
+  into the callsign field.
+- Ctrl+Shift+S saved the configuration (Ctrl+S) instead of opening the statistics.
+- The journal manager, the advanced filter and the QSL label designer kept the log database
+  locked while they were drawn and while a file dialog was open, which stalled WSJT-X, the
+  REST API and LAN sync.
+- Dragging the font scale slider or the backup interval/retention fields wrote
+  `station_config.json` in every frame; it is now written once the drag ends or the field
+  loses focus.
+- With a custom accent colour, selected text could be hard to read: the text colour was fixed
+  black or white instead of the contrasting colour computed for the accent.
+- Ctrl+K opened the CW macros module instead of the CW terminal, and Ctrl+D/B/M only opened
+  their panels; all four now open and close.
+- The "new PGA" badge looked at the operator's own PGA instead of the PGA of the station being
+  logged.
 
 ### Security
 
@@ -139,6 +166,8 @@ releases.
   read-only program directory.
 - The post-update health check reports only the identity built into the running program; a
   program that the update did not replace can no longer confirm the update.
+- A plugin catalogue entry must name a `.rhai` script; before, an entry could write or delete
+  any file in the plugins folder, including another plugin's manifest.
 
 ## [1.3.0] - 2026-11-20
 

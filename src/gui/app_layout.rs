@@ -332,6 +332,7 @@ impl SpLogApp {
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut self.log_view.search_query)
+                        .id(egui::Id::new("log_filter_input"))
                         .hint_text(tr(key::QSO_SEARCH, lang))
                         // Elastycznie: min. 150 px, max. 200 px (miejsce na 🔄 i 🗗 po prawej).
                         .desired_width((ui.available_width() - 90.0).clamp(150.0, 200.0)),
@@ -635,14 +636,14 @@ impl SpLogApp {
         if self.gui.dialogs.journal_dialog.is_open {
             let mut switched_journal = None;
             let lang = self.gui.appearance.language;
-            if let Ok(db) = self.services.log_db.lock() {
-                self.gui
-                    .dialogs
-                    .journal_dialog
-                    .render(ctx, &db, lang, &mut |j| {
-                        switched_journal = Some(j.clone());
-                    });
-            }
+            // H-12: okna dialogowe blokują bazę tylko na czas pojedynczej operacji, nie na
+            // całe rysowanie (ani na czas systemowego okna wyboru pliku).
+            self.gui
+                .dialogs
+                .journal_dialog
+                .render(ctx, &self.services.log_db, lang, &mut |j| {
+                    switched_journal = Some(j.clone());
+                });
             if let Some(j) = switched_journal {
                 self.switch_active_journal(j);
             }
@@ -654,17 +655,15 @@ impl SpLogApp {
             let journal_id = self.active_journal.id.clone();
             let my_call = self.config.station.callsign.clone();
             let lang = self.gui.appearance.language;
-            if let Ok(db) = self.services.log_db.lock() {
-                self.gui.dialogs.advanced_filter_dialog.render(
-                    ctx,
-                    &db,
-                    Some(&journal_id),
-                    &my_call,
-                    lang,
-                    &mut |res| filter_results = Some(res),
-                    &mut || clear_filter = true,
-                );
-            }
+            self.gui.dialogs.advanced_filter_dialog.render(
+                ctx,
+                &self.services.log_db,
+                Some(&journal_id),
+                &my_call,
+                lang,
+                &mut |res| filter_results = Some(res),
+                &mut || clear_filter = true,
+            );
             if let Some(filtered) = filter_results {
                 self.apply_filtered_qsos(filtered);
             }
@@ -686,15 +685,13 @@ impl SpLogApp {
 
         if self.gui.dialogs.qsl_designer_dialog.is_open {
             let my_call = self.config.station.callsign.clone();
-            if let Ok(db) = self.services.log_db.lock() {
-                self.gui.dialogs.qsl_designer_dialog.render(
-                    ctx,
-                    &db,
-                    &my_call,
-                    self.gui.appearance.language,
-                    &self.active_journal.id,
-                );
-            }
+            self.gui.dialogs.qsl_designer_dialog.render(
+                ctx,
+                &self.services.log_db,
+                &my_call,
+                self.gui.appearance.language,
+                &self.active_journal.id,
+            );
         }
         if self.wspr.show_window {
             crate::gui::wspr_panel::render_wspr_window(self, ctx);

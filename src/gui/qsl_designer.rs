@@ -147,10 +147,12 @@ impl QslDesignerDialog {
         Ok(())
     }
 
+    /// Rysuje okno; baza jest blokowana tylko na czas dodawania kart z bazy, nie podczas
+    /// rysowania ani systemowego okna zapisu PDF (H-12).
     pub fn render(
         &mut self,
         ctx: &egui::Context,
-        db: &LogDatabase,
+        db: &std::sync::Mutex<LogDatabase>,
         my_callsign: &str,
         lang: Language,
         journal_id: &str,
@@ -201,7 +203,8 @@ impl QslDesignerDialog {
 
                 ui.horizontal(|ui| {
                     if ui.button(tr(key::QSL_ADD_FROM_DB_RULES, lang)).clicked() {
-                        self.queue_by_rules(db, lang, journal_id);
+                        let guard = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        self.queue_by_rules(&guard, lang, journal_id);
                     }
                     if ui.button(tr(key::QSL_CLEAR_QUEUE, lang)).clicked() {
                         self.queued_qsos.clear();

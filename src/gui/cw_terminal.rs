@@ -275,7 +275,10 @@ impl CwTerminalDialog {
 
                 ui.add_space(6.0);
                 ui.label(tr(key::CW_TERM_INPUT_PROMPT, lang));
-                let response = ui.text_edit_singleline(&mut self.input_text);
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.input_text)
+                        .id(egui::Id::new("cw_text_input")),
+                );
                 if response.lost_focus()
                     && ctx.input(|i| i.key_pressed(egui::Key::Enter))
                     && !self.input_text.trim().is_empty()

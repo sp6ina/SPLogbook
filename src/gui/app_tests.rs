@@ -6975,3 +6975,695 @@ async fn m01_journal_adx_export_includes_extra_fields() {
         "{xml}"
     );
 }
+
+// ==========================================================================================
+// STAGE-V140-S17G: edytor zawodów, okna dialogowe, bramka modalna, skróty i wydajność GUI
+// ==========================================================================================
+
+/// Wejście jednej klatki na ekranie 1280×900, żeby okna miały miejsce.
+fn s17g_input(events: Vec<egui::Event>) -> egui::RawInput {
+    egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 900.0),
+        )),
+        events,
+        ..Default::default()
+    }
+}
+
+/// Jedna klatka z podanym rysowaniem; zwraca narysowane kształty (wyszukiwanie etykiet).
+fn s17g_frame(
+    ctx: &egui::Context,
+    app: &mut SpLogApp,
+    events: Vec<egui::Event>,
+    draw: &mut dyn FnMut(&mut SpLogApp, &mut egui::Ui),
+) -> Vec<egui::epaint::ClippedShape> {
+    let mut output = ctx.run_ui(s17g_input(events), |ui| draw(app, ui));
+    output.textures_delta.clear();
+    output.shapes
+}
+
+/// Naciśnięcie i zwolnienie klawisza w jednej klatce: kolejne naciśnięcie bez zwolnienia
+/// egui traktuje jako autorepeat, który skróty `SingleTrigger` pomijają.
+fn s17g_key_tap(key: egui::Key, modifiers: egui::Modifiers) -> Vec<egui::Event> {
+    let mut release = key_press(key, modifiers);
+    if let egui::Event::Key { pressed, .. } = &mut release {
+        *pressed = false;
+    }
+    vec![key_press(key, modifiers), release]
+}
+
+/// Prostokąty tekstów o dokładnie podanej treści, od góry do dołu.
+fn s17g_text_rects(shapes: &[egui::epaint::ClippedShape], text: &str) -> Vec<egui::Rect> {
+    fn walk(shape: &egui::Shape, text: &str, out: &mut Vec<egui::Rect>) {
+        match shape {
+            egui::Shape::Text(t) => {
+                if t.galley.text() == text {
+                    out.push(t.galley.rect.translate(t.pos.to_vec2()));
+                }
+            }
+            egui::Shape::Vec(shapes) => {
+                for s in shapes {
+                    walk(s, text, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in shapes {
+        walk(&clipped.shape, text, &mut out);
+    }
+    out.sort_by(|a, b| {
+        a.min
+            .y
+            .total_cmp(&b.min.y)
+            .then(a.min.x.total_cmp(&b.min.x))
+    });
+    out
+}
+
+fn s17g_pointer(pos: egui::Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+/// Klik w środek `nth` tekstu o podanej treści (najedź, naciśnij, puść).
+fn s17g_click_text(
+    ctx: &egui::Context,
+    app: &mut SpLogApp,
+    text: &str,
+    nth: usize,
+    draw: &mut dyn FnMut(&mut SpLogApp, &mut egui::Ui),
+) {
+    let shapes = s17g_frame(ctx, app, Vec::new(), draw);
+    let rects = s17g_text_rects(&shapes, text);
+    let Some(rect) = rects.get(nth) else {
+        panic!("no label {text:?} #{nth} (found {})", rects.len());
+    };
+    let pos = rect.center();
+    s17g_frame(ctx, app, vec![egui::Event::PointerMoved(pos)], draw);
+    s17g_frame(ctx, app, vec![s17g_pointer(pos, true)], draw);
+    s17g_frame(ctx, app, vec![s17g_pointer(pos, false)], draw);
+}
+
+fn s17g_warm_up(
+    ctx: &egui::Context,
+    app: &mut SpLogApp,
+    draw: &mut dyn FnMut(&mut SpLogApp, &mut egui::Ui),
+) {
+    for _ in 0..2 {
+        s17g_frame(ctx, app, Vec::new(), draw);
+    }
+}
+
+/// H-08: usunięcie wcześniejszych zawodów nie przesuwa edycji na zły wpis ani nie kończy
+/// się paniką `index out of bounds` przy zapisie.
+#[test]
+fn s17g_h08_deleting_an_earlier_contest_keeps_the_edited_one() {
+    use crate::core::i18n::{key, tr};
+    use crate::core::station::CustomContest;
+    let mut app = qso_form_test_app();
+    let lang = app.gui.appearance.language;
+    app.config.custom_contests = vec![
+        CustomContest {
+            name: "ALPHA".into(),
+            ..Default::default()
+        },
+        CustomContest {
+            name: "BRAVO".into(),
+            ..Default::default()
+        },
+    ];
+    app.contest.show_custom_editor = true;
+    let ctx = egui::Context::default();
+    let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| {
+        crate::gui::contest::render_custom_contest_editor(app, ui.ctx());
+    };
+    s17g_warm_up(&ctx, &mut app, &mut draw);
+
+    s17g_click_text(&ctx, &mut app, tr(key::BTN_EDIT, lang), 1, &mut draw);
+    assert_eq!(
+        app.contest.custom_edit_idx,
+        Some(1),
+        "BRAVO is being edited"
+    );
+    app.contest.custom_draft.description = "edited".into();
+
+    s17g_click_text(&ctx, &mut app, tr(key::BTN_DELETE, lang), 0, &mut draw);
+    assert_eq!(app.config.custom_contests.len(), 1);
+    assert_eq!(
+        app.contest.custom_edit_idx,
+        Some(0),
+        "the edit index follows the shifted entry"
+    );
+
+    s17g_click_text(&ctx, &mut app, tr(key::BTN_SAVE, lang), 0, &mut draw);
+    assert_eq!(app.config.custom_contests.len(), 1);
+    assert_eq!(app.config.custom_contests[0].name, "BRAVO");
+    assert_eq!(app.config.custom_contests[0].description, "edited");
+}
+
+/// H-09: paleta poleceń zamyka się po wykonaniu polecenia.
+#[test]
+fn s17g_h09_command_palette_closes_after_running_a_command() {
+    let mut app = qso_form_test_app();
+    app.gui.chrome.show_command_palette = true;
+    app.gui.chrome.command_palette_query = "statistics".into();
+    let ctx = egui::Context::default();
+    let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| {
+        crate::gui::command_palette::render_command_palette(app, ui.ctx());
+    };
+    s17g_warm_up(&ctx, &mut app, &mut draw);
+    s17g_frame(
+        &ctx,
+        &mut app,
+        vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)],
+        &mut draw,
+    );
+    assert!(
+        app.views.panel(crate::gui::state::Tile::Statistics).visible,
+        "the chosen command ran"
+    );
+    assert!(
+        !app.gui.chrome.show_command_palette,
+        "the palette closes after the command"
+    );
+}
+
+/// H-09: okno dodawania klastra zamyka się po „Anuluj” i po „Dodaj”, a ponowne kliknięcie
+/// nie dubluje serwera.
+#[test]
+fn s17g_h09_add_cluster_dialog_closes_after_cancel_and_add() {
+    use crate::core::i18n::{key, tr};
+    let mut app = qso_form_test_app();
+    let lang = app.gui.appearance.language;
+    let ctx = egui::Context::default();
+    let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| {
+        crate::gui::cluster_panel::render_add_cluster_dialog(app, ui.ctx());
+    };
+
+    app.cluster.show_add_cluster_dialog = true;
+    s17g_warm_up(&ctx, &mut app, &mut draw);
+    s17g_click_text(&ctx, &mut app, tr(key::BTN_CANCEL, lang), 0, &mut draw);
+    assert!(
+        !app.cluster.show_add_cluster_dialog,
+        "Cancel closes the dialog"
+    );
+
+    let before = app.config.custom_clusters.len();
+    app.cluster.show_add_cluster_dialog = true;
+    app.cluster.new_cluster_host = "dx.example.invalid".into();
+    app.cluster.new_cluster_port = 7300;
+    s17g_warm_up(&ctx, &mut app, &mut draw);
+    s17g_click_text(&ctx, &mut app, tr(key::BTN_ADD, lang), 0, &mut draw);
+    assert!(
+        !app.cluster.show_add_cluster_dialog,
+        "Add closes the dialog"
+    );
+    assert_eq!(app.config.custom_clusters.len(), before + 1);
+    s17g_warm_up(&ctx, &mut app, &mut draw);
+    assert_eq!(
+        app.config.custom_clusters.len(),
+        before + 1,
+        "no second server"
+    );
+}
+
+/// H-09: polecenie PSK Reporter otwiera okno synchronizacji na zakładce PSK Reporter.
+#[test]
+fn s17g_h09_psk_reporter_command_opens_the_psk_reporter_tab() {
+    use crate::core::i18n::{key, tr};
+    let mut app = qso_form_test_app();
+    let lang = app.gui.appearance.language;
+    let command = crate::gui::command_palette::COMMANDS
+        .iter()
+        .find(|c| tr(c.label_key, lang) == tr(key::CMD_PSK_REPORTER, lang))
+        .expect("PSK Reporter command");
+    (command.run)(&mut app);
+
+    let ctx = egui::Context::default();
+    let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| {
+        crate::gui::online_sync::render_online_sync_window(app, ui.ctx());
+    };
+    s17g_warm_up(&ctx, &mut app, &mut draw);
+    let shapes = s17g_frame(&ctx, &mut app, Vec::new(), &mut draw);
+    assert!(
+        !s17g_text_rects(&shapes, tr(key::SYNC_TAB_PSK_REPORTER, lang)).is_empty(),
+        "the PSK Reporter tab is shown"
+    );
+}
+
+/// H-10: okno edycji QSO ma stałe ID — zmiana znaku nie zabiera fokusu z pola ani pozycji okna.
+#[test]
+fn s17g_h10_edit_qso_dialog_keeps_focus_while_the_callsign_changes() {
+    let mut app = qso_form_test_app();
+    app.log_view.editing_qso = Some(QsoRecord::new("SP6INA", "20m", "CW"));
+    let ctx = egui::Context::default();
+    let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| {
+        crate::gui::logbook_table::render_edit_qso_dialog(app, ui.ctx());
+    };
+    s17g_warm_up(&ctx, &mut app, &mut draw);
+    s17g_click_text(&ctx, &mut app, "SP6INA", 0, &mut draw);
+    s17g_frame(
+        &ctx,
+        &mut app,
+        vec![key_press(egui::Key::End, egui::Modifiers::NONE)],
+        &mut draw,
+    );
+    let area = egui::Id::new("edit_qso_dialog");
+    let rect_before = ctx.memory(|m| m.area_rect(area));
+    s17g_frame(
+        &ctx,
+        &mut app,
+        vec![egui::Event::Text("X".into())],
+        &mut draw,
+    );
+    s17g_frame(
+        &ctx,
+        &mut app,
+        vec![egui::Event::Text("Y".into())],
+        &mut draw,
+    );
+    assert_eq!(
+        app.log_view
+            .editing_qso
+            .as_ref()
+            .map(|q| q.callsign.as_str()),
+        Some("SP6INAXY"),
+        "the callsign field keeps the keyboard focus"
+    );
+    assert!(rect_before.is_some(), "the dialog area has a fixed id");
+    assert_eq!(
+        ctx.memory(|m| m.area_rect(area)).map(|r| r.min),
+        rect_before.map(|r| r.min),
+        "the window stays where it was"
+    );
+}
+
+/// H-11: Ctrl+Shift+S otwiera statystyki i nie zapisuje konfiguracji (Ctrl+S).
+#[test]
+fn s17g_h11_ctrl_shift_s_opens_statistics_instead_of_saving_the_config() {
+    let mut app = qso_form_test_app();
+    let _ = std::fs::remove_file(&app.paths.config_file_path);
+    let ctx = egui::Context::default();
+    let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| {
+        app.handle_input_and_shortcuts(ui.ctx());
+    };
+    s17g_frame(
+        &ctx,
+        &mut app,
+        vec![key_press(
+            egui::Key::S,
+            egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+        )],
+        &mut draw,
+    );
+    assert!(
+        app.views.panel(crate::gui::state::Tile::Statistics).visible,
+        "Ctrl+Shift+S opens statistics"
+    );
+    assert!(
+        !app.paths.config_file_path.exists(),
+        "Ctrl+Shift+S does not save the configuration"
+    );
+}
+
+/// H-12: okna dialogowe nie trzymają blokady bazy dziennika podczas rysowania.
+#[test]
+fn s17g_h12_dialogs_do_not_hold_the_log_lock_while_rendering() {
+    let mut app = qso_form_test_app();
+    app.gui.dialogs.journal_dialog.is_open = true;
+    app.gui.dialogs.advanced_filter_dialog.is_open = true;
+    app.gui.dialogs.qsl_designer_dialog.is_open = true;
+    let db = app.services.log_db.clone();
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _guard = db.lock().unwrap();
+        locked_tx.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    });
+    locked_rx.recv().unwrap();
+
+    let ctx = egui::Context::default();
+    let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| app.render_dialogs(ui.ctx());
+    let started = std::time::Instant::now();
+    s17g_warm_up(&ctx, &mut app, &mut draw);
+    let elapsed = started.elapsed();
+    holder.join().unwrap();
+    assert!(
+        elapsed < std::time::Duration::from_millis(1500),
+        "rendering waited for the log lock: {elapsed:?}"
+    );
+}
+
+/// H-13: każde okno dialogowe i edytor zamyka bramkę modalną F-17 — PTT ON z klawiatury nie
+/// przechodzi przez rejestr skrótów.
+#[test]
+fn s17g_h13_every_dialog_and_editor_closes_the_modal_gate() {
+    use crate::gui::shortcuts::AppAction;
+    type Open = fn(&mut SpLogApp);
+    let cases: &[(&str, Open)] = &[
+        ("edit_qso", |a| {
+            a.log_view.editing_qso = Some(QsoRecord::new("SP6INA", "20m", "CW"));
+        }),
+        ("bulk_delete", |a| a.log_view.confirm_bulk_delete = true),
+        ("journal", |a| a.gui.dialogs.journal_dialog.is_open = true),
+        ("bandplan", |a| a.open_bandplan_editor()),
+        ("theme", |a| a.open_theme_customizer([10, 120, 200])),
+        ("cat_settings", |a| {
+            a.gui.windows.show_cat_settings_window = true;
+        }),
+        ("online_sync", |a| a.online.show_online_sync_window = true),
+        ("page_rename", |a| {
+            a.add_workspace_page();
+            a.start_page_rename(0);
+        }),
+        ("qsl_designer", |a| {
+            a.gui.dialogs.qsl_designer_dialog.is_open = true;
+        }),
+        ("wol", |a| a.gui.dialogs.wol_dialog.open()),
+        ("clubs", |a| a.open_clubs_editor()),
+        ("astronomy", |a| a.gui.dialogs.astronomy_dialog.open()),
+        ("sota", |a| a.gui.dialogs.sota_dialog.open("SP6INA")),
+        ("iota", |a| a.gui.dialogs.iota_dialog.open()),
+        ("states", |a| a.gui.dialogs.states_dialog.open()),
+        ("qsl_manager", |a| a.gui.dialogs.qsl_manager_dialog.open()),
+        ("photo_viewer", |a| {
+            a.gui.dialogs.photo_viewer_dialog.open("SP6INA", None);
+        }),
+        ("prefix_manager", |a| {
+            a.gui.dialogs.prefix_manager_dialog.open();
+        }),
+        ("custom_contest", |a| a.contest.show_custom_editor = true),
+        ("add_cluster", |a| a.cluster.show_add_cluster_dialog = true),
+        ("duplicates", |a| a.duplicates.show_window = true),
+        ("marketplace", |a| a.marketplace.show_window = true),
+        ("plugin_manager", |a| a.plugins_ui.show_manager = true),
+        ("update", |a| a.updates.show_update_window = true),
+        ("changelog", |a| a.updates.show_changelog_window = true),
+        ("workspace_profiles", |a| {
+            a.gui.windows.show_workspace_profiles_window = true;
+        }),
+        ("status_bar", |a| {
+            a.gui.windows.show_status_bar_settings = true;
+        }),
+        ("columns", |a| a.gui.windows.show_column_settings = true),
+        ("station_profiles", |a| {
+            a.gui.windows.show_station_profiles_window = true;
+        }),
+        ("quick_access", |a| {
+            a.gui.windows.show_quick_access_customizer = true;
+        }),
+        ("multi_op", |a| a.gui.windows.show_multi_op_window = true),
+        ("about", |a| a.gui.chrome.show_about_window = true),
+        ("legend", |a| a.gui.chrome.show_legend_window = true),
+        ("csv_export", |a| a.gui.dialogs.csv_export_dialog.open()),
+        ("advanced_filter", |a| {
+            a.gui.dialogs.advanced_filter_dialog.is_open = true;
+        }),
+        ("send_spot", |a| {
+            a.gui.dialogs.send_spot_dialog.is_open = true;
+        }),
+        ("palette", |a| a.gui.chrome.show_command_palette = true),
+        ("shortcuts", |a| a.gui.chrome.show_shortcuts_window = true),
+        ("manual", |a| a.gui.chrome.show_user_manual = true),
+        ("wizard", |a| a.gui.chrome.show_welcome_wizard = true),
+    ];
+    for (name, open) in cases {
+        let mut app = qso_form_test_app();
+        let ctx = egui::Context::default();
+        assert!(
+            !app.is_modal_context_open(&ctx),
+            "{name}: no dialog at start"
+        );
+        open(&mut app);
+        assert!(app.is_modal_context_open(&ctx), "{name}: modal context");
+        let mut action = None;
+        let mut gates = None;
+        let mut output = ctx.run_ui(
+            s17g_input(vec![key_press(
+                egui::Key::F7,
+                egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+            )]),
+            |ui| {
+                let g = app.refresh_shortcut_gates(ui.ctx());
+                let context = app.determine_active_focus_context(ui.ctx());
+                action = ShortcutRegistry::default().resolve(
+                    ui.ctx(),
+                    context.to_shortcut_context(),
+                    &g,
+                );
+                gates = Some(g);
+            },
+        );
+        output.textures_delta.clear();
+        assert!(
+            gates.is_some_and(|g| g.modal_open),
+            "{name}: F-17 modal gate"
+        );
+        assert_ne!(action, Some(AppAction::PttOn), "{name}: PTT ON blocked");
+    }
+}
+
+/// H-13: przełączanie stron pulpitu (Ctrl+PgUp/PgDn) jest zablokowane przy otwartym oknie.
+#[test]
+fn s17g_h13_workspace_page_shortcuts_are_blocked_while_a_dialog_is_open() {
+    let mut app = qso_form_test_app();
+    app.add_workspace_page();
+    let before = app.config.active_workspace_page;
+    let ctx = egui::Context::default();
+    let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| {
+        app.handle_input_and_shortcuts(ui.ctx());
+    };
+    let page_down = || s17g_key_tap(egui::Key::PageDown, egui::Modifiers::COMMAND);
+
+    for open in [
+        (|a: &mut SpLogApp| a.gui.dialogs.journal_dialog.is_open = true) as fn(&mut SpLogApp),
+        |a: &mut SpLogApp| a.gui.chrome.show_command_palette = true,
+    ] {
+        open(&mut app);
+        s17g_frame(&ctx, &mut app, page_down(), &mut draw);
+        assert_eq!(
+            app.config.active_workspace_page, before,
+            "no page switch behind a dialog"
+        );
+        app.gui.dialogs.journal_dialog.is_open = false;
+        app.gui.chrome.show_command_palette = false;
+    }
+
+    s17g_frame(&ctx, &mut app, page_down(), &mut draw);
+    assert_ne!(
+        app.config.active_workspace_page, before,
+        "without a dialog the shortcut works"
+    );
+}
+
+/// H-13: identyfikatory kontekstów fokusu z `determine_active_focus_context` należą do
+/// prawdziwych widgetów — fokus na nich trwa i wyznacza właściwy kontekst.
+#[test]
+fn s17g_h13_focus_context_ids_are_pinned_to_real_widgets() {
+    use crate::gui::shortcuts::ActiveFocusContext as C;
+    type Draw = fn(&mut SpLogApp, &mut egui::Ui);
+    let cases: &[(&str, C, Draw)] = &[
+        ("log_filter_input", C::LogFilter, |a, ui| {
+            a.render_tile_header_custom("log", ui);
+        }),
+        ("filter_text_edit", C::LogFilter, |a, ui| {
+            a.cluster.show_filter_sidebar = true;
+            crate::gui::cluster_panel::render_cluster_body(a, ui);
+        }),
+        ("settings_text_edit", C::SettingsTextEdit, |a, ui| {
+            crate::gui::cluster_panel::render_cluster_body(a, ui);
+        }),
+        ("station_settings_input", C::SettingsTextEdit, |a, ui| {
+            crate::gui::station_ledger::render_station_ledger_body(a, ui);
+        }),
+        ("cw_text_input", C::OperatorAssistantTextEdit, |a, ui| {
+            a.gui.dialogs.cw_terminal_dialog.is_open = true;
+            let macros = a.cw.macros.clone();
+            let lang = a.gui.appearance.language;
+            let _ = a.gui.dialogs.cw_terminal_dialog.render(
+                ui.ctx(),
+                &mut a.config.cw.keyer,
+                &macros,
+                lang,
+            );
+        }),
+        ("logbook_table", C::LogTable, |a, ui| {
+            crate::gui::logbook_table::render_logbook_body(a, ui);
+        }),
+        ("modal_dialog_focus", C::ModalDialog, |a, ui| {
+            a.gui.chrome.show_command_palette = true;
+            crate::gui::command_palette::render_command_palette(a, ui.ctx());
+        }),
+    ];
+    for (id, expected, draw) in cases {
+        let mut app = qso_form_test_app();
+        let mut q = QsoRecord::new("DL1ABC", "20m", "CW");
+        q.journal_id = Some(app.active_journal.id.clone());
+        app.services.log_db.lock().unwrap().insert_qso(&q).unwrap();
+        app.reload_qsos();
+        let ctx = egui::Context::default();
+        let mut d = |app: &mut SpLogApp, ui: &mut egui::Ui| draw(app, ui);
+        s17g_warm_up(&ctx, &mut app, &mut d);
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new(*id)));
+        s17g_warm_up(&ctx, &mut app, &mut d);
+        assert!(
+            ctx.memory(|m| m.has_focus(egui::Id::new(*id))),
+            "{id}: a real widget holds the focus"
+        );
+        assert_eq!(app.determine_active_focus_context(&ctx), *expected, "{id}");
+    }
+}
+
+/// M-07: Ctrl+K otwiera i zamyka terminal CW; Ctrl+D/B/M przełączają panele w obie strony.
+#[test]
+fn s17g_m07_panel_shortcuts_toggle_and_ctrl_k_opens_the_cw_terminal() {
+    let mut app = qso_form_test_app();
+    let ctx = egui::Context::default();
+    let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| {
+        app.handle_input_and_shortcuts(ui.ctx());
+    };
+    let mut press = |app: &mut SpLogApp, key: egui::Key| {
+        s17g_frame(
+            &ctx,
+            app,
+            s17g_key_tap(key, egui::Modifiers::COMMAND),
+            &mut draw,
+        );
+    };
+
+    assert!(!app.gui.dialogs.cw_terminal_dialog.is_open);
+    press(&mut app, egui::Key::K);
+    assert!(
+        app.gui.dialogs.cw_terminal_dialog.is_open,
+        "Ctrl+K opens the CW terminal"
+    );
+    assert!(
+        !app.views.panel(crate::gui::state::Tile::CwMacros).visible,
+        "not the CW macros tile"
+    );
+    press(&mut app, egui::Key::K);
+    assert!(
+        !app.gui.dialogs.cw_terminal_dialog.is_open,
+        "Ctrl+K again closes it"
+    );
+
+    for (key, tile) in [
+        (egui::Key::D, crate::gui::state::Tile::Cluster),
+        (egui::Key::B, crate::gui::state::Tile::Bandmap),
+        (egui::Key::M, crate::gui::state::Tile::WorldMap),
+    ] {
+        let initial = app.views.panel(tile).visible;
+        press(&mut app, key);
+        assert_eq!(app.views.panel(tile).visible, !initial, "{key:?} toggles");
+        press(&mut app, key);
+        assert_eq!(
+            app.views.panel(tile).visible,
+            initial,
+            "{key:?} toggles back"
+        );
+    }
+}
+
+/// M-07: odznaka „nowa gmina PGA” dotyczy gminy korespondenta, nie własnej gminy operatora.
+#[test]
+fn s17g_m07_pga_badge_uses_the_correspondent_reference() {
+    let mut app = qso_form_test_app();
+    app.config.station.pga_gmina = Some("OWN1".into());
+    app.entry.callsign = "SP6INA".into();
+    app.on_callsign_changed();
+    assert_eq!(
+        app.entry.active_award_status.as_ref().map(|s| s.is_new_pga),
+        Some(false),
+        "the operator's own PGA is not the correspondent's"
+    );
+
+    app.entry.pga = "DX99".into();
+    app.on_callsign_changed();
+    assert_eq!(
+        app.entry.active_award_status.as_ref().map(|s| s.is_new_pga),
+        Some(true),
+        "a PGA reference of the station worked counts"
+    );
+}
+
+/// H-08: usunięcie właśnie edytowanych zawodów kończy edycję; stary indeks spoza listy
+/// nie nadpisuje innego wpisu ani nie powoduje paniki.
+#[test]
+fn s17g_h08_edit_index_is_adjusted_or_dropped_on_removal() {
+    use crate::core::station::CustomContest;
+    use crate::gui::contest::{remove_custom_contest, save_custom_contest_draft};
+    let named = |name: &str| CustomContest {
+        name: name.into(),
+        ..Default::default()
+    };
+    let mut list = vec![named("A"), named("B"), named("C")];
+    assert_eq!(remove_custom_contest(&mut list, Some(1), 1), None);
+    assert_eq!(remove_custom_contest(&mut list, Some(1), 0), Some(0));
+    assert_eq!(list.len(), 1);
+    assert_eq!(remove_custom_contest(&mut list, Some(0), 5), Some(0));
+
+    let mut list = vec![named("A")];
+    // Indeks spoza listy (np. po zewnętrznej zmianie konfiguracji) dodaje nowy wpis.
+    save_custom_contest_draft(&mut list, Some(7), named("Z"));
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].name, "A");
+    save_custom_contest_draft(&mut list, Some(0), named("A2"));
+    assert_eq!(list[0].name, "A2");
+}
+
+/// H-12: suwak skali interfejsu nie zapisuje konfiguracji w każdej klatce przeciągania —
+/// wartość obowiązuje od razu, plik jest zapisywany raz, po puszczeniu suwaka.
+#[test]
+fn s17g_h12_font_scale_slider_saves_the_config_once_after_the_drag() {
+    let mut app = qso_form_test_app();
+    let path = app.paths.config_file_path.clone();
+    let _ = std::fs::remove_file(&path);
+    let ctx = egui::Context::default();
+    let slider_rect = std::cell::Cell::new(None);
+    let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| {
+        slider_rect.set(Some(
+            crate::gui::menu::settings::font_scale_slider(app, ui).rect,
+        ));
+    };
+    s17g_warm_up(&ctx, &mut app, &mut draw);
+    let rect = slider_rect.get().expect("slider");
+    let start = egui::pos2(rect.left() + 4.0, rect.center().y);
+    let scale_before = app.config.font_scale;
+
+    s17g_frame(
+        &ctx,
+        &mut app,
+        vec![egui::Event::PointerMoved(start)],
+        &mut draw,
+    );
+    s17g_frame(&ctx, &mut app, vec![s17g_pointer(start, true)], &mut draw);
+    for step in 1..=10_u8 {
+        let pos = start + egui::vec2(f32::from(step) * 8.0, 0.0);
+        s17g_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(pos)],
+            &mut draw,
+        );
+        assert!(!path.exists(), "no save while dragging (frame {step})");
+    }
+    assert!(
+        (app.config.font_scale - scale_before).abs() > f32::EPSILON,
+        "the scale follows the drag"
+    );
+    let end = start + egui::vec2(80.0, 0.0);
+    s17g_frame(&ctx, &mut app, vec![s17g_pointer(end, false)], &mut draw);
+    assert!(path.exists(), "saved after the drag");
+
+    std::fs::remove_file(&path).unwrap();
+    s17g_warm_up(&ctx, &mut app, &mut draw);
+    assert!(!path.exists(), "no further saves without a change");
+}

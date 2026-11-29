@@ -7,20 +7,7 @@ use crate::gui::app::SpLogApp;
 use crate::gui::theme::ThemeExt;
 use eframe::egui;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SyncTab {
-    Lotw,
-    Eqsl,
-    Clublog,
-    QrzHamqth,
-    CloudlogHrdlog,
-    Fldigi,
-    PskReporter,
-    N1mm,
-    Databases,
-    Queue,
-    Logs,
-}
+pub use crate::gui::state::SyncTab;
 
 /// Kompaktowe okno dialogowe synchronizacji z serwisami online i ARRL LoTW
 pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
@@ -35,10 +22,7 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
     let screen_height = ctx.content_rect().height();
     let max_h = (screen_height * 0.82).min(520.0);
 
-    let active_tab_id = egui::Id::new("online_sync_active_tab");
-    let mut active_tab = ctx
-        .data_mut(|d| d.get_temp::<SyncTab>(active_tab_id))
-        .unwrap_or(SyncTab::Lotw);
+    let mut active_tab = app.online.active_tab;
 
     egui::Window::new(format!("🌐 {}", tr(key::SYNC_TITLE, lang)))
         .open(&mut is_open)
@@ -662,7 +646,7 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
             });
         });
 
-    ctx.data_mut(|d| d.insert_temp(active_tab_id, active_tab));
+    app.online.active_tab = active_tab;
 
     if close_req {
         is_open = false;
