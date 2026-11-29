@@ -872,6 +872,22 @@ impl RigHub {
                     }
                 }
             }
+            RigCommand::SendCw(text) => {
+                // Tekst CW kluczuje nadajnik (enkoder radia sam przechodzi na TX): wolno go
+                // wysłać tylko wtedy, gdy arbiter przyjąłby żądanie nadawania tego radia
+                // (Idle albo to radio już jest właścicielem TX). Inne radio nadające,
+                // trwające żądanie lub stan Unknown blokują tekst. `StopCw` nie jest blokowane.
+                self.tx_arbiter.can_request(&target_rig)?;
+                handle
+                    .execute(
+                        cmd.command_id,
+                        cmd.target,
+                        RigCommand::SendCw(text),
+                        cmd.deadline,
+                    )
+                    .await
+                    .map_err(RigHubError::Service)
+            }
             other_cmd => {
                 // Komendy niemutujące PTT są przesyłane bezpośrednio do sesji
                 handle

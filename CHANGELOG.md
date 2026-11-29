@@ -50,6 +50,11 @@ releases.
 - **Real CW keying** — K1EL WinKeyer (WK2/WK3), DTR/RTS keying with optional PTT, and
   `send_morse` through rigctld; F1–F8 user macros; Enter Sends Message (Run and S&P) in the
   contest window.
+- **CW from SDR radios without a keyer cable** — the CW terminal can send text with the
+  radio's own CW encoder over the active CAT connection: TCI `cw_macros` (SunSDR,
+  ExpertSDR, Thetis) and FlexRadio SmartSDR CWX. Speed changes go to the radio, Esc stops
+  at once (`cw_macros_stop`, `cwx clear`), and the text passes the TX arbiter: it is refused
+  while another radio transmits or the TX state is unknown, while stopping is never blocked.
 - **Contest sessions** — score, multipliers, rate, dupes and Cabrillo cover only the QSOs of
   the session; sent exchange per contest; Cabrillo 3.0 categories and header fields per the
   WWROF specification; IARU HF scoring by ITU zones and HQ stations.

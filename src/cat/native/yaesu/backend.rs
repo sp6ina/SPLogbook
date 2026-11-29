@@ -525,6 +525,12 @@ impl RigBackend for YaesuBackend {
                     backend: CatBackendKind::Yaesu,
                     command: "ShowSpot",
                 }),
+                RigCommand::SendCw(_) | RigCommand::StopCw | RigCommand::SetCwSpeed(_) => {
+                    Err(RigError::Unsupported {
+                        backend: CatBackendKind::Yaesu,
+                        command: "SendCw",
+                    })
+                }
                 RigCommand::SetFrequency(hz) => {
                     let transport = self.transport.as_mut().ok_or(RigError::NotConnected)?;
                     let cmd =

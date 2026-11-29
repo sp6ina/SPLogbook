@@ -595,6 +595,12 @@ impl RigBackend for ElecraftBackend {
                     backend: CatBackendKind::Elecraft,
                     command: "ShowSpot",
                 }),
+                RigCommand::SendCw(_) | RigCommand::StopCw | RigCommand::SetCwSpeed(_) => {
+                    Err(RigError::Unsupported {
+                        backend: CatBackendKind::Elecraft,
+                        command: "SendCw",
+                    })
+                }
                 RigCommand::SetFrequency(hz) => {
                     if !self.profile.capabilities.frequency {
                         return Err(RigError::Unsupported {

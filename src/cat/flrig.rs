@@ -1030,6 +1030,12 @@ impl FlrigBackend {
                 backend: CatBackendKind::Flrig,
                 command: "ShowSpot",
             }),
+            RigCommand::SendCw(_) | RigCommand::StopCw | RigCommand::SetCwSpeed(_) => {
+                Err(RigError::Unsupported {
+                    backend: CatBackendKind::Flrig,
+                    command: "SendCw",
+                })
+            }
             RigCommand::SetFrequency(hz) => self.client.set_vfo_typed(*hz).await,
             RigCommand::SetMode { mode, .. } => self.client.set_mode_typed(mode).await,
             RigCommand::SetPtt(ptt) => self.client.set_ptt_typed(*ptt).await,

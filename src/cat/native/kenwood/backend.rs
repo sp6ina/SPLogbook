@@ -747,6 +747,12 @@ impl RigBackend for KenwoodBackend {
                     backend: CatBackendKind::Kenwood,
                     command: "ShowSpot",
                 }),
+                RigCommand::SendCw(_) | RigCommand::StopCw | RigCommand::SetCwSpeed(_) => {
+                    Err(RigError::Unsupported {
+                        backend: CatBackendKind::Kenwood,
+                        command: "SendCw",
+                    })
+                }
                 RigCommand::SetFrequency(hz) => {
                     let cmd = KenwoodCat::set_freq_cmd(false, *hz);
                     self.roundtrip_command(&cmd, "FA").await?;

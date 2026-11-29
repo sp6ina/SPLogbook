@@ -1231,6 +1231,9 @@ impl TciBackend {
             }
             RigCommand::ShowSpot(spot) => TciCodec::cmd_add_spot(spot),
             RigCommand::ClearSpots => TciCodec::cmd_clear_spots().to_string(),
+            RigCommand::SendCw(text) => TciCodec::cmd_send_cw(self.trx, text),
+            RigCommand::StopCw => TciCodec::cmd_cw_stop().to_string(),
+            RigCommand::SetCwSpeed(wpm) => TciCodec::cmd_cw_speed(*wpm),
         };
 
         let Some(mut stream) = self.ws_stream.take() else {

@@ -145,6 +145,15 @@ pub enum RigCommand {
     ShowSpot(Box<PanadapterSpot>),
     /// Usuwa z panoramy wszystkie spoty.
     ClearSpots,
+    /// Nadaje tekst enkoderem CW radia (TCI `cw_macros`, SmartSDR `cwx send`). Tekst
+    /// kluczuje nadajnik, więc [`crate::cat::hub::RigHub`] przepuszcza go tylko wtedy,
+    /// gdy arbiter TX przyjąłby żądanie nadawania tego radia.
+    SendCw(String),
+    /// Natychmiast przerywa nadawanie CW i czyści bufor enkodera radia. Nigdy nie jest
+    /// blokowane przez arbiter TX.
+    StopCw,
+    /// Prędkość enkodera CW radia w WPM.
+    SetCwSpeed(u8),
 }
 
 /// Deklaracja możliwości technicznych danego backendu CAT.
@@ -212,7 +221,12 @@ impl RigCapabilities {
             RigCommand::SetMode { .. } => self.mode,
             RigCommand::SetPassband(_) => self.passband,
             RigCommand::SetSplit { .. } => self.split,
-            RigCommand::SetPtt(_) => self.ptt,
+            // Kluczowanie CW przez CAT steruje nadajnikiem tak jak PTT; backend bez enkodera
+            // CW odpowiada `Unsupported`.
+            RigCommand::SetPtt(_)
+            | RigCommand::SendCw(_)
+            | RigCommand::StopCw
+            | RigCommand::SetCwSpeed(_) => self.ptt,
             RigCommand::SetVfo(_) => self.vfo,
             RigCommand::SetRit(_) => self.rit,
             RigCommand::SetXit(_) => self.xit,
@@ -373,6 +387,28 @@ mod tests {
                 ..RigCapabilities::NONE
             };
             assert!(!only_frequency.supports(&command));
+        }
+    }
+
+    #[test]
+    fn cw_commands_need_the_ptt_capability() {
+        for command in [
+            RigCommand::SendCw("CQ".to_string()),
+            RigCommand::StopCw,
+            RigCommand::SetCwSpeed(24),
+        ] {
+            assert!(RigCapabilities::ALL.supports(&command));
+            assert!(!RigCapabilities::NONE.supports(&command));
+            let ptt_only = RigCapabilities {
+                ptt: true,
+                ..RigCapabilities::NONE
+            };
+            assert!(ptt_only.supports(&command));
+            let spots_only = RigCapabilities {
+                spots: true,
+                ..RigCapabilities::NONE
+            };
+            assert!(!spots_only.supports(&command));
         }
     }
 

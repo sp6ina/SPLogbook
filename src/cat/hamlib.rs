@@ -577,6 +577,13 @@ impl HamlibBackend {
                     command: "ShowSpot",
                 });
             }
+            // Klucz CW przez rigctld ma własne połączenie (`CwKeyerKind::Hamlib`).
+            RigCommand::SendCw(_) | RigCommand::StopCw | RigCommand::SetCwSpeed(_) => {
+                return Err(RigError::Unsupported {
+                    backend: CatBackendKind::Hamlib,
+                    command: "SendCw",
+                });
+            }
             RigCommand::SetFrequency(hz) => format!("F {hz}\n"),
             RigCommand::SetSplitFrequency(hz) => format!("\\set_split_freq {hz}\n"),
             // rigctld czyta jedno polecenie na linię: tokeny tekstowe są walidowane, zanim

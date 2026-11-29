@@ -893,6 +893,19 @@ fn flex_field(text: &str) -> String {
         .collect()
 }
 
+/// Tekst dla `cwx send "<tekst>"` SmartSDR: wyłącznie znaki z kodem Morse'a (bez cudzysłowu,
+/// który zamyka argument), spacje jako znak 0x7F, jak w FlexLib (`CWX.Send`).
+fn flex_cwx_text(text: &str) -> String {
+    crate::cat::cw_keyer::morse_text(text)
+        .chars()
+        .filter(|c| *c != '"')
+        .collect::<String>()
+        .split(' ')
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join("\u{7f}")
+}
+
 /// `spot add` SmartSDR (od wersji 2.3): częstotliwości w MHz, kolor `#AARRGGBB`.
 fn flex_spot_add(spot: &crate::cat::rig::PanadapterSpot) -> String {
     let mhz = |hz: u64| hz as f64 / 1_000_000.0;
@@ -1376,6 +1389,23 @@ impl RigBackend for FlexRadioBackend {
                         command: "ClearSpots",
                     });
                 }
+                RigCommand::SendCw(text) => {
+                    let text = flex_cwx_text(text);
+                    if !text.is_empty() {
+                        self.send_and_await_ack(format!("cwx send \"{text}\""), &endpoint)
+                            .await?;
+                    }
+                }
+                RigCommand::StopCw => {
+                    // `cwx clear` czyści bufor CWX i przerywa nadawanie znaku.
+                    self.send_and_await_ack("cwx clear".to_string(), &endpoint)
+                        .await?;
+                }
+                RigCommand::SetCwSpeed(wpm) => {
+                    let wpm = (*wpm).clamp(5, 100);
+                    self.send_and_await_ack(format!("cwx wpm {wpm}"), &endpoint)
+                        .await?;
+                }
                 RigCommand::SetRit(rit_hz) => {
                     let slice = select_write_slice(
                         &self.slices,
@@ -1525,6 +1555,67 @@ mod tests {
             "spot add rx_freq=14.025000 callsign=SP9ABC color=#FFFF3B30 source=SPLogbook \
              lifetime_seconds=3600"
         );
+    }
+
+    #[test]
+    fn flex_cwx_text_keeps_morse_and_encodes_spaces() {
+        assert_eq!(flex_cwx_text("cq  de test"), "CQ\u{7f}DE\u{7f}TEST");
+        // Cudzysłów zamknąłby argument `cwx send "..."`, znaki sterujące i spoza Morse'a znikają.
+        assert_eq!(flex_cwx_text("5nn \"tu\"\r\n#"), "5NN\u{7f}TU");
+        assert_eq!(flex_cwx_text("  "), "");
+    }
+
+    #[tokio::test]
+    async fn flex_cwx_sends_text_clears_the_buffer_and_sets_the_speed() {
+        let (listener, port) = setup_mock_flex_radio().await;
+        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let server = spawn_standard_mock_radio(listener, recorded.clone()).await;
+
+        let config = FlexRadioConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            ..Default::default()
+        };
+        let mut backend = FlexRadioBackend::new(config, Some("FLEX-6600"));
+        backend.connect().await.expect("connect failed");
+
+        backend
+            .execute(&RigCommand::SetCwSpeed(28))
+            .await
+            .expect("cwx wpm");
+        backend
+            .execute(&RigCommand::SendCw("cq de test".to_string()))
+            .await
+            .expect("cwx send");
+        backend
+            .execute(&RigCommand::StopCw)
+            .await
+            .expect("cwx clear");
+        // Tekst bez znaków Morse'a niczego nie wysyła.
+        backend
+            .execute(&RigCommand::SendCw("###".to_string()))
+            .await
+            .expect("empty text");
+
+        backend.disconnect().await;
+        server.await.expect("server join");
+
+        let lines = recorded.lock().await.clone();
+        let commands: Vec<&str> = lines
+            .iter()
+            .filter_map(|l| l.split_once('|').map(|(_, c)| c))
+            .filter(|c| c.starts_with("cwx"))
+            .collect();
+        assert_eq!(
+            commands,
+            vec![
+                "cwx wpm 28",
+                "cwx send \"CQ\u{7f}DE\u{7f}TEST\"",
+                "cwx clear"
+            ]
+        );
+        // CWX nie załącza PTT poleceniem `xmit`: kluczowaniem steruje radio.
+        assert!(!lines.iter().any(|l| l.contains("xmit 1")));
     }
 
     async fn setup_mock_flex_radio() -> (TcpListener, u16) {

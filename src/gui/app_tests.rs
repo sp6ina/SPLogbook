@@ -4474,6 +4474,30 @@ async fn s6_macro_goes_to_the_winkeyer_and_progress_follows_the_echo() {
     assert_eq!(close, [0x0A, 0x00, 0x03]);
 }
 
+/// F-06: klucz przez CAT bez połączonego radia tego rodzaju nie powstaje, a operator
+/// dostaje przetłumaczony komunikat z nazwą klucza.
+#[tokio::test]
+async fn f06_cat_keyer_needs_a_connected_radio_of_its_kind() {
+    use crate::cat::cw_keyer::CwKeyerKind;
+    let mut app = s5_app_from_config(AppConfig::default());
+    app.gui.appearance.language = crate::core::i18n::Language::En;
+    for kind in [CwKeyerKind::Tci, CwKeyerKind::FlexCwx] {
+        app.config.cw.keyer.kind = kind;
+        app.connect_cw_keyer();
+        assert!(app.gui.dialogs.cw_terminal_dialog.keyer.is_none());
+        let label = crate::gui::cw_terminal::keyer_kind_label(kind, app.gui.appearance.language);
+        let toast = app
+            .gui
+            .chrome
+            .toasts
+            .latest()
+            .map(|t| t.message.clone())
+            .unwrap_or_default();
+        assert!(toast.contains(label), "{toast}");
+        assert!(!toast.contains('{'), "{toast}");
+    }
+}
+
 #[test]
 fn s6_cw_macros_and_keyer_settings_survive_a_restart() {
     let temp = tempfile::tempdir().unwrap();

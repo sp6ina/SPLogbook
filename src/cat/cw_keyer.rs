@@ -1,15 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
-//! Klucz CW działający w tle: K1EL WinKeyer, linia DTR/RTS portu szeregowego albo
-//! polecenie `send_morse` demona rigctld (Hamlib).
+//! Klucz CW działający w tle: K1EL WinKeyer, linia DTR/RTS portu szeregowego, polecenie
+//! `send_morse` demona rigctld (Hamlib) albo enkoder CW radia SDR przez aktywne połączenie
+//! CAT (TCI `cw_macros`, FlexRadio SmartSDR `cwx`), zawsze przez arbiter TX.
 //!
 //! Każdy rodzaj klucza to zadanie tokio, które przyjmuje polecenia [`CwCommand`]
 //! i zgłasza zdarzenia [`CwEvent`]. Postęp nadawania jest liczony w znakach tekstu
 //! przekazanego w [`CwCommand::Send`], więc terminal CW może pokazać, co już poszło
 //! w eter. Zamknięcie uchwytu kończy zadanie i zawsze zwalnia klucz.
 
+use crate::cat::config::{CatStationConfig, RigBackendConfig};
+use crate::cat::hub::{RigHubError, RigHubSnapshot};
 use crate::cat::morse;
+use crate::cat::rig::RigCommand;
+use crate::cat::routing::RigId;
+use crate::cat::runtime::{CatRuntime, CatRuntimeError};
 use crate::cat::winkeyer::{WinkeyerByte, WinkeyerProtocol};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -34,6 +40,31 @@ pub enum CwKeyerKind {
     SerialRts,
     /// `send_morse` przez rigctld (radio nadaje tekst swoim kluczem).
     Hamlib,
+    /// Enkoder CW radia SDR przez aktywne połączenie TCI (`cw_macros`).
+    Tci,
+    /// Enkoder CWX radia FlexRadio przez aktywne połączenie SmartSDR (`cwx send`).
+    FlexCwx,
+}
+
+impl CwKeyerKind {
+    pub const ALL: [Self; 6] = [
+        Self::WinKeyer,
+        Self::SerialDtr,
+        Self::SerialRts,
+        Self::Hamlib,
+        Self::Tci,
+        Self::FlexCwx,
+    ];
+
+    /// Klucz nadaje przez aktywne połączenie CAT radia (bez własnego portu).
+    pub const fn uses_cat_runtime(self) -> bool {
+        matches!(self, Self::Tci | Self::FlexCwx)
+    }
+
+    /// Klucz potrzebuje portu szeregowego z ustawień.
+    pub const fn needs_port(self) -> bool {
+        matches!(self, Self::WinKeyer | Self::SerialDtr | Self::SerialRts)
+    }
 }
 
 /// Ustawienia klucza zapisywane w konfiguracji.
@@ -122,6 +153,11 @@ pub enum CwKeyerError {
     Io(String),
     /// rigctld odrzucił polecenie (`RPRT <kod>`).
     Rejected(i32),
+    /// Arbiter TX nie pozwolił nadać tekstu (inne radio nadaje, trwa żądanie albo stan TX
+    /// jest nieznany).
+    TxRefused(String),
+    /// Brak połączonego radia wymaganego rodzaju jako aktywnego celu CAT.
+    NoCatRig,
 }
 
 impl std::fmt::Display for CwKeyerError {
@@ -132,6 +168,11 @@ impl std::fmt::Display for CwKeyerError {
             Self::Stalled => write!(f, "the keyer stopped answering"),
             Self::Io(detail) => write!(f, "{detail}"),
             Self::Rejected(code) => write!(f, "RPRT {code}"),
+            Self::TxRefused(detail) => write!(f, "TX refused by the arbiter: {detail}"),
+            Self::NoCatRig => write!(
+                f,
+                "no connected radio of this kind is the active CAT target"
+            ),
         }
     }
 }
@@ -762,9 +803,10 @@ fn apply_line_command(
 // rigctld (Hamlib) send_morse
 // ---------------------------------------------------------------------------------------------
 
-/// Tekst dla `send_morse`: wielkie litery, tylko znaki z kodem Morse'a i spacje;
-/// prosigny są zapisywane literami (`<SK>` → `SK`), bo rigctld nie zna nawiasów.
-fn hamlib_text(text: &str) -> String {
+/// Tekst dla enkodera CW radia (rigctld `send_morse`, TCI `cw_macros`, SmartSDR `cwx`):
+/// wielkie litery, tylko znaki z kodem Morse'a i pojedyncze spacje; prosigny są zapisywane
+/// literami (`<SK>` → `SK`), bo żaden z tych protokołów nie zna nawiasów.
+pub(crate) fn morse_text(text: &str) -> String {
     let mut out = String::new();
     for c in text.chars() {
         let c = c.to_ascii_uppercase();
@@ -809,11 +851,11 @@ pub fn spawn_hamlib(host: String, port: u16, wpm: u8) -> CwKeyerHandle {
             let outcome = match command {
                 CwCommand::Send(text) => {
                     let total = text.chars().count();
-                    let morse_text = hamlib_text(&text);
-                    let result = if morse_text.is_empty() {
+                    let morse = morse_text(&text);
+                    let result = if morse.is_empty() {
                         Ok(())
                     } else {
-                        send(format!("b {morse_text}\n")).await
+                        send(format!("b {morse}\n")).await
                     };
                     if result.is_ok() {
                         let _ = ev_tx.send(CwEvent::Sent(total));
@@ -845,6 +887,146 @@ pub fn spawn_hamlib(host: String, port: u16, wpm: u8) -> CwKeyerHandle {
 
 fn rprt_code(reply: &str) -> Option<i32> {
     reply.trim().strip_prefix("RPRT")?.trim().parse().ok()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Enkoder CW radia przez CAT (TCI `cw_macros`, SmartSDR `cwx`)
+// ---------------------------------------------------------------------------------------------
+
+/// Czas na przyjęcie jednego polecenia CW przez radio.
+const CAT_CW_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Radio dla klucza `kind` nadającego przez CAT: aktywny cel TX (albo RX, gdy TX nie jest
+/// ustawiony), zarejestrowany w hubie i skonfigurowany jako radio tego rodzaju (TCI dla
+/// [`CwKeyerKind::Tci`], FlexRadio dla [`CwKeyerKind::FlexCwx`]). Inne radio nie dostaje
+/// poleceń CW, nawet gdy jest aktywne.
+pub fn cat_keyer_rig(
+    station: Option<&CatStationConfig>,
+    snapshot: &RigHubSnapshot,
+    kind: CwKeyerKind,
+) -> Option<RigId> {
+    let target = snapshot
+        .active_tx
+        .as_ref()
+        .or(snapshot.active_rx.as_ref())?;
+    if !snapshot.rigs.contains_key(&target.rig_id) {
+        return None;
+    }
+    let rig = station?
+        .rigs
+        .iter()
+        .find(|rig| rig.enabled && rig.id == target.rig_id)?;
+    let matching = matches!(
+        (&rig.backend, kind),
+        (RigBackendConfig::Tci(_), CwKeyerKind::Tci)
+            | (RigBackendConfig::FlexRadio(_), CwKeyerKind::FlexCwx)
+    );
+    matching.then(|| target.rig_id.clone())
+}
+
+fn cat_cw_error(error: CatRuntimeError) -> CwKeyerError {
+    match error {
+        CatRuntimeError::Hub(RigHubError::TxArbiter(reason)) => {
+            CwKeyerError::TxRefused(reason.to_string())
+        }
+        other => CwKeyerError::Io(other.to_string()),
+    }
+}
+
+/// Polecenia z jednej porcji kolejki: przerwanie unieważnia tekst, który czekał przed nim
+/// i nie trafił jeszcze do radia, więc `Abort` działa od razu, a nie po zaległych makrach.
+/// Zmiany prędkości zostają.
+fn pending_after_abort(batch: Vec<CwCommand>) -> Vec<CwCommand> {
+    let Some(last_abort) = batch.iter().rposition(|c| *c == CwCommand::Abort) else {
+        return batch;
+    };
+    batch
+        .into_iter()
+        .enumerate()
+        .filter(|(index, command)| *index >= last_abort || !matches!(command, CwCommand::Send(_)))
+        .map(|(_, command)| command)
+        .collect()
+}
+
+/// Uruchamia klucz, który nadaje tekst enkoderem CW radia `rig_id` przez aktywne
+/// połączenie CAT (TCI albo SmartSDR, zależnie od `kind`).
+///
+/// Każde polecenie idzie przez [`crate::cat::hub::RigHub`]: tekst (`SendCw`) przechodzi
+/// tylko wtedy, gdy arbiter TX przyjąłby żądanie nadawania tego radia, a przerwanie
+/// (`StopCw`) nigdy nie jest blokowane. Zamknięcie uchwytu zatrzymuje nadawanie w radiu.
+pub fn spawn_cat_keyer(
+    runtime: CatRuntime,
+    rig_id: RigId,
+    kind: CwKeyerKind,
+    wpm: u8,
+) -> CwKeyerHandle {
+    let (cmd_tx, mut cmd_rx, ev_tx, ev_rx) = channels();
+    tokio::spawn(async move {
+        let label = match kind {
+            CwKeyerKind::FlexCwx => "SmartSDR CWX",
+            _ => "TCI cw_macros",
+        };
+        let send = |command: RigCommand| {
+            let runtime = runtime.clone();
+            let rig_id = rig_id.clone();
+            async move {
+                runtime
+                    .execute_cmd_for_rig(rig_id, command, CAT_CW_TIMEOUT)
+                    .await
+                    .map_err(cat_cw_error)
+            }
+        };
+        match send(RigCommand::SetCwSpeed(wpm)).await {
+            Ok(()) => {
+                let _ = ev_tx.send(CwEvent::Ready(format!("{label} · {rig_id}")));
+            }
+            Err(e) => {
+                let _ = ev_tx.send(CwEvent::Error(e));
+                let _ = ev_tx.send(CwEvent::Closed);
+                return;
+            }
+        }
+        while let Some(first) = cmd_rx.recv().await {
+            let mut batch = vec![first];
+            while let Ok(next) = cmd_rx.try_recv() {
+                batch.push(next);
+            }
+            for command in pending_after_abort(batch) {
+                let outcome = match command {
+                    CwCommand::Send(text) => {
+                        let total = text.chars().count();
+                        let morse = morse_text(&text);
+                        let result = if morse.is_empty() {
+                            Ok(())
+                        } else {
+                            send(RigCommand::SendCw(morse)).await
+                        };
+                        if result.is_ok() {
+                            let _ = ev_tx.send(CwEvent::Sent(total));
+                            let _ = ev_tx.send(CwEvent::Idle);
+                        }
+                        result
+                    }
+                    CwCommand::Abort => {
+                        let result = send(RigCommand::StopCw).await;
+                        let _ = ev_tx.send(CwEvent::Idle);
+                        result
+                    }
+                    CwCommand::SetSpeed(wpm) => send(RigCommand::SetCwSpeed(wpm)).await,
+                };
+                if let Err(e) = outcome {
+                    let _ = ev_tx.send(CwEvent::Error(e));
+                }
+            }
+        }
+        // Zamknięcie uchwytu przerywa tekst, który radio może jeszcze nadawać.
+        let _ = send(RigCommand::StopCw).await;
+        let _ = ev_tx.send(CwEvent::Closed);
+    });
+    CwKeyerHandle {
+        commands: cmd_tx,
+        events: ev_rx,
+    }
 }
 
 #[cfg(test)]
@@ -1349,9 +1531,343 @@ mod tests {
         assert_eq!(close, [0x00, 0x03]);
     }
 
+    // -----------------------------------------------------------------------------------------
+    // F-06: enkoder CW radia przez CAT (TCI `cw_macros`, SmartSDR `cwx`) i arbiter TX
+    // -----------------------------------------------------------------------------------------
+
+    fn rig_config(id: &str, backend: RigBackendConfig) -> crate::cat::config::RigConfig {
+        crate::cat::config::RigConfig {
+            id: RigId::new(id).unwrap(),
+            enabled: true,
+            display_name: id.to_string(),
+            backend,
+            poll_interval_ms: 200,
+            command_timeout_ms: 1500,
+        }
+    }
+
+    fn snapshot_with(
+        ids: &[&str],
+        active_tx: Option<&str>,
+        active_rx: Option<&str>,
+    ) -> RigHubSnapshot {
+        let target = |id: &str| crate::cat::routing::RigTarget::rig_only(RigId::new(id).unwrap());
+        RigHubSnapshot {
+            rigs: ids
+                .iter()
+                .map(|id| {
+                    let rig_id = RigId::new(*id).unwrap();
+                    (
+                        rig_id.clone(),
+                        crate::cat::service::RigServiceSnapshot::initial(
+                            rig_id,
+                            crate::cat::rig::RigCapabilities::ALL,
+                        ),
+                    )
+                })
+                .collect(),
+            active_rx: active_rx.map(target),
+            active_tx: active_tx.map(target),
+            tx_state: crate::cat::tx_arbiter::TxArbiterState::Idle,
+            shutting_down: false,
+        }
+    }
+
+    #[test]
+    fn cat_keyer_uses_only_the_active_radio_of_its_kind() {
+        let mut station = CatStationConfig::default();
+        station.rigs = vec![
+            rig_config(
+                "sdr",
+                RigBackendConfig::Tci(crate::cat::config::TciConfig::default()),
+            ),
+            rig_config(
+                "flex",
+                RigBackendConfig::FlexRadio(crate::cat::config::FlexRadioConfig::default()),
+            ),
+            rig_config(
+                "ft",
+                RigBackendConfig::Hamlib(crate::cat::config::HamlibConfig::default()),
+            ),
+        ];
+        let all = ["sdr", "flex", "ft"];
+        let id = |s: &str| Some(RigId::new(s).unwrap());
+
+        let tx_sdr = snapshot_with(&all, Some("sdr"), Some("ft"));
+        assert_eq!(
+            cat_keyer_rig(Some(&station), &tx_sdr, CwKeyerKind::Tci),
+            id("sdr")
+        );
+        // Aktywny TX to radio TCI: klucz FlexCwx go nie użyje.
+        assert_eq!(
+            cat_keyer_rig(Some(&station), &tx_sdr, CwKeyerKind::FlexCwx),
+            None
+        );
+        // Bez celu TX klucz bierze aktywny RX.
+        let rx_flex = snapshot_with(&all, None, Some("flex"));
+        assert_eq!(
+            cat_keyer_rig(Some(&station), &rx_flex, CwKeyerKind::FlexCwx),
+            id("flex")
+        );
+        // Radio Hamlib nie ma enkodera CW przez CAT.
+        let tx_ft = snapshot_with(&all, Some("ft"), None);
+        assert_eq!(
+            cat_keyer_rig(Some(&station), &tx_ft, CwKeyerKind::Tci),
+            None
+        );
+        // Brak celu, brak radia w hubie, brak konfiguracji albo radio wyłączone.
+        assert_eq!(
+            cat_keyer_rig(
+                Some(&station),
+                &snapshot_with(&all, None, None),
+                CwKeyerKind::Tci
+            ),
+            None
+        );
+        let not_running = snapshot_with(&["flex"], Some("sdr"), None);
+        assert_eq!(
+            cat_keyer_rig(Some(&station), &not_running, CwKeyerKind::Tci),
+            None
+        );
+        assert_eq!(cat_keyer_rig(None, &tx_sdr, CwKeyerKind::Tci), None);
+        station.rigs[0].enabled = false;
+        assert_eq!(
+            cat_keyer_rig(Some(&station), &tx_sdr, CwKeyerKind::Tci),
+            None
+        );
+    }
+
+    #[test]
+    fn abort_drops_text_queued_before_it_but_keeps_speed_changes() {
+        let batch = vec![
+            CwCommand::Send("CQ".into()),
+            CwCommand::SetSpeed(30),
+            CwCommand::Send("TEST".into()),
+            CwCommand::Abort,
+            CwCommand::Send("TU".into()),
+        ];
+        assert_eq!(
+            pending_after_abort(batch),
+            vec![
+                CwCommand::SetSpeed(30),
+                CwCommand::Abort,
+                CwCommand::Send("TU".into())
+            ]
+        );
+        let plain = vec![CwCommand::Send("CQ".into()), CwCommand::SetSpeed(20)];
+        assert_eq!(pending_after_abort(plain.clone()), plain);
+        assert!(CwKeyerKind::Tci.uses_cat_runtime() && !CwKeyerKind::Tci.needs_port());
+        assert!(CwKeyerKind::FlexCwx.uses_cat_runtime() && !CwKeyerKind::Hamlib.needs_port());
+        assert!(CwKeyerKind::WinKeyer.needs_port() && !CwKeyerKind::WinKeyer.uses_cat_runtime());
+    }
+
+    /// Serwer TCI zapisujący każdą ramkę tekstową od klienta (po `ready;`).
+    async fn recording_tci_server() -> (u16, Arc<Mutex<Vec<String>>>) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let seen = frames.clone();
+        tokio::spawn(async move {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
+                return;
+            };
+            let _ = ws.send(Message::Text("ready;".into())).await;
+            while let Some(Ok(message)) = ws.next().await {
+                if let Message::Text(text) = message {
+                    seen.lock().unwrap().push(text.to_string());
+                }
+            }
+        });
+        (port, frames)
+    }
+
+    async fn wait_count(frames: &Arc<Mutex<Vec<String>>>, frame: &str, count: usize) -> bool {
+        for _ in 0..300 {
+            if frames
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|f| *f == frame)
+                .count()
+                >= count
+            {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    async fn wait_ready(runtime: &CatRuntime, rig_id: &RigId) {
+        for _ in 0..300 {
+            let lifecycle = runtime
+                .hub()
+                .lock()
+                .await
+                .snapshot()
+                .rigs
+                .get(rig_id)
+                .map(|rig| rig.lifecycle);
+            if lifecycle == Some(crate::cat::service::RigServiceState::Ready) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the TCI session did not become ready");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tci_keyer_sends_speed_macros_and_stop_through_the_hub() {
+        let (port, frames) = recording_tci_server().await;
+        let rig_id = RigId::new("sdr-1").unwrap();
+        let mut hub = crate::cat::hub::RigHub::new();
+        let backend = crate::cat::tci::TciBackend::with_timeout(
+            "127.0.0.1",
+            port,
+            Duration::from_millis(500),
+        );
+        let (service, mut handle) = crate::cat::service::RigService::spawn(
+            rig_id.clone(),
+            Box::new(backend),
+            Duration::from_millis(50),
+        );
+        let worker = tokio::spawn(service.run());
+        handle.attach_join_handle(worker);
+        hub.register_rig(rig_id.clone(), handle).unwrap();
+        hub.set_active_tx_target(crate::cat::routing::RigTarget::rig_only(rig_id.clone()))
+            .unwrap();
+        let runtime = CatRuntime::with_hub(hub);
+        wait_ready(&runtime, &rig_id).await;
+
+        let keyer = spawn_cat_keyer(runtime.clone(), rig_id.clone(), CwKeyerKind::Tci, 22);
+        let mut events = Events::new(&keyer);
+        assert_eq!(
+            events.next().await,
+            CwEvent::Ready("TCI cw_macros · sdr-1".to_string())
+        );
+        assert!(wait_count(&frames, "cw_macros_speed:22;", 1).await);
+
+        // Tekst: wielkie litery, tylko znaki Morse'a; `,` zakodowany według TCI 1.6.
+        assert!(keyer.send(CwCommand::Send("cq test, 5nn".into())));
+        assert_eq!(
+            events.until(&CwEvent::Idle).await,
+            vec![CwEvent::Sent(12), CwEvent::Idle]
+        );
+        assert!(wait_count(&frames, "cw_macros:0,CQ TEST~ 5NN;", 1).await);
+
+        assert!(keyer.send(CwCommand::SetSpeed(30)));
+        assert!(wait_count(&frames, "cw_macros_speed:30;", 1).await);
+        assert!(keyer.send(CwCommand::Abort));
+        assert_eq!(events.next().await, CwEvent::Idle);
+        assert!(wait_count(&frames, "cw_macros_stop;", 1).await);
+
+        // Arbiter TX w stanie Unknown: tekst nie trafia do radia, przerwanie tak.
+        runtime
+            .hub()
+            .lock()
+            .await
+            .tx_arbiter_mut_for_test()
+            .set_unknown(
+                None,
+                crate::cat::tx_arbiter::TxUnknownReason::ManualResyncRequired,
+            );
+        assert!(keyer.send(CwCommand::Send("TEST".into())));
+        match events.next().await {
+            CwEvent::Error(CwKeyerError::TxRefused(_)) => {}
+            other => panic!("expected TxRefused, got {other:?}"),
+        }
+        assert!(keyer.send(CwCommand::Abort));
+        assert_eq!(events.next().await, CwEvent::Idle);
+        assert!(wait_count(&frames, "cw_macros_stop;", 2).await);
+        assert!(
+            !frames
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|f| f == "cw_macros:0,TEST;"),
+            "text reached the radio while the TX state was unknown"
+        );
+
+        // Zamknięcie uchwytu zatrzymuje nadawanie w radiu.
+        drop(events);
+        drop(keyer);
+        assert!(wait_count(&frames, "cw_macros_stop;", 3).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cat_keyer_text_waits_for_the_tx_arbiter_but_abort_never_does() {
+        use crate::cat::test_support::{counting_station, wait_for_entry};
+        let (runtime, rigs) = counting_station(&["rig-a", "rig-b"]).await;
+        let (rig_a, log_a) = rigs[0].clone();
+        let (rig_b, _) = rigs[1].clone();
+
+        let keyer = spawn_cat_keyer(runtime.clone(), rig_a.clone(), CwKeyerKind::FlexCwx, 25);
+        let mut events = Events::new(&keyer);
+        assert_eq!(
+            events.next().await,
+            CwEvent::Ready("SmartSDR CWX · rig-a".to_string())
+        );
+        assert!(wait_for_entry(&log_a, "SetCwSpeed(25)").await);
+
+        // Radio B nadaje: tekst dla A jest odrzucony i nie dociera do backendu A.
+        runtime
+            .request_tx_confirmed(rig_b.clone(), Duration::from_millis(1500))
+            .await
+            .expect("rig B on TX");
+        assert!(keyer.send(CwCommand::Send("CQ TEST".into())));
+        match events.next().await {
+            CwEvent::Error(CwKeyerError::TxRefused(_)) => {}
+            other => panic!("expected TxRefused, got {other:?}"),
+        }
+        assert!(keyer.send(CwCommand::Abort));
+        assert_eq!(events.next().await, CwEvent::Idle);
+        assert!(wait_for_entry(&log_a, "StopCw").await);
+        assert!(
+            !log_a
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.starts_with("SendCw")),
+            "CW text reached rig A while rig B owned TX"
+        );
+
+        // Po zwolnieniu TX przez B tekst przechodzi.
+        runtime
+            .release_tx_confirmed(rig_b, Duration::from_millis(1500))
+            .await
+            .expect("rig B off TX");
+        assert!(keyer.send(CwCommand::Send("cq test".into())));
+        assert_eq!(
+            events.until(&CwEvent::Idle).await,
+            vec![CwEvent::Sent(7), CwEvent::Idle]
+        );
+        assert!(wait_for_entry(&log_a, "SendCw(\"CQ TEST\")").await);
+
+        // Radio A samo jest właścicielem TX: jego tekst też przechodzi.
+        runtime
+            .request_tx_confirmed(rig_a.clone(), Duration::from_millis(1500))
+            .await
+            .expect("rig A on TX");
+        assert!(keyer.send(CwCommand::Send("tu".into())));
+        assert_eq!(
+            events.until(&CwEvent::Idle).await,
+            vec![CwEvent::Sent(2), CwEvent::Idle]
+        );
+        assert!(wait_for_entry(&log_a, "SendCw(\"TU\")").await);
+        runtime
+            .release_tx_confirmed(rig_a, Duration::from_millis(1500))
+            .await
+            .expect("rig A off TX");
+    }
+
     #[test]
     fn hamlib_text_keeps_only_morse_characters() {
-        assert_eq!(hamlib_text("cq  de sp6ina <SK>\t#%"), "CQ DE SP6INA SK");
+        assert_eq!(morse_text("cq  de sp6ina <SK>\t#%"), "CQ DE SP6INA SK");
     }
 
     #[tokio::test]

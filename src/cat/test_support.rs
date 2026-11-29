@@ -84,6 +84,33 @@ pub(crate) async fn counting_runtime(active_rx: bool) -> (CatRuntime, RigId, Com
     (runtime, rig_id, log)
 }
 
+/// Runtime z radiami o podanych identyfikatorach; każde [`CountingRig`] ma własny dziennik.
+/// Żadne radio nie jest aktywnym celem.
+pub(crate) async fn counting_station(ids: &[&str]) -> (CatRuntime, Vec<(RigId, CommandLog)>) {
+    let mut hub = crate::cat::hub::RigHub::new();
+    let mut rigs = Vec::new();
+    for id in ids {
+        let log: CommandLog = Arc::new(Mutex::new(Vec::new()));
+        let rig_id = RigId::new(*id).expect("valid rig id");
+        let (service, mut handle) = crate::cat::service::RigService::spawn(
+            rig_id.clone(),
+            Box::new(CountingRig {
+                log: log.clone(),
+                ptt: false,
+            }),
+            Duration::from_millis(20),
+        );
+        let worker = tokio::spawn(service.run());
+        handle.attach_join_handle(worker);
+        hub.register_rig(rig_id.clone(), handle)
+            .expect("register test rig");
+        rigs.push((rig_id, log));
+    }
+    let runtime = CatRuntime::with_hub(hub);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    (runtime, rigs)
+}
+
 /// Czeka (najwyżej 2 s), aż dziennik zawiera `entry`.
 pub(crate) async fn wait_for_entry(log: &CommandLog, entry: &str) -> bool {
     for _ in 0..100 {

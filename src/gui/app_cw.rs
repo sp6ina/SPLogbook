@@ -4,9 +4,9 @@
 //! Nadawanie CW z GUI (STAGE-V140-S6): podłączenie klucza, makra, terminal i postęp.
 
 use super::SpLogApp;
-use crate::cat::cw_keyer::{self, CwCommand, CwEvent, CwKeyerKind};
+use crate::cat::cw_keyer::{self, CwCommand, CwEvent, CwKeyerError, CwKeyerKind};
 use crate::core::i18n::{Msg, key};
-use crate::gui::cw_terminal::CwTerminalAction;
+use crate::gui::cw_terminal::{CwTerminalAction, keyer_kind_label};
 
 impl SpLogApp {
     /// Podłącza klucz wybrany w ustawieniach. Błąd otwarcia portu jest zgłaszany.
@@ -23,7 +23,22 @@ impl SpLogApp {
                 self.config.cat_port,
                 settings.wpm,
             )),
+            // F-06: enkoder CW radia SDR przez aktywne połączenie CAT i arbiter TX.
+            CwKeyerKind::Tci | CwKeyerKind::FlexCwx => {
+                let snapshot = self.cat.runtime.snapshot();
+                cw_keyer::cat_keyer_rig(self.config.cat_station.as_ref(), &snapshot, settings.kind)
+                    .map(|rig_id| {
+                        cw_keyer::spawn_cat_keyer(
+                            self.cat.runtime.clone(),
+                            rig_id,
+                            settings.kind,
+                            settings.wpm,
+                        )
+                    })
+                    .ok_or(CwKeyerError::NoCatRig)
+            }
         };
+        let lang = self.gui.appearance.language;
         let terminal = &mut self.gui.dialogs.cw_terminal_dialog;
         match opened {
             Ok(handle) => {
@@ -32,6 +47,10 @@ impl SpLogApp {
                 terminal.status_text =
                     Msg::new(key::CW_TERM_CONNECTING).text(self.gui.appearance.language);
             }
+            Err(CwKeyerError::NoCatRig) => self.fail(
+                Msg::new(key::CW_KEYER_NO_CAT_RIG)
+                    .arg("kind", keyer_kind_label(settings.kind, lang)),
+            ),
             Err(e) => self.fail(Msg::new(key::CW_KEYER_ERROR).arg("err", e)),
         }
     }
@@ -159,7 +178,13 @@ impl SpLogApp {
                 }
                 CwEvent::Error(e) => {
                     terminal.buffer.abort();
-                    self.fail(Msg::new(key::CW_KEYER_ERROR).arg("err", e));
+                    let message = match e {
+                        CwKeyerError::TxRefused(detail) => {
+                            Msg::new(key::CW_KEYER_TX_REFUSED).arg("err", detail)
+                        }
+                        other => Msg::new(key::CW_KEYER_ERROR).arg("err", other),
+                    };
+                    self.fail(message);
                 }
                 CwEvent::Closed => {
                     terminal.keyer = None;
@@ -184,7 +209,7 @@ impl SpLogApp {
 
 /// Opis klucza w pasku stanu terminala.
 fn keyer_description(settings: &cw_keyer::CwKeyerSettings, detail: &str) -> String {
-    if settings.kind == CwKeyerKind::Hamlib || settings.port.is_empty() {
+    if !settings.kind.needs_port() || settings.port.is_empty() {
         detail.to_string()
     } else if detail.is_empty() {
         settings.port.clone()

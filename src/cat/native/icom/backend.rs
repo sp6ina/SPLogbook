@@ -506,6 +506,9 @@ impl RigBackend for IcomCiVBackend {
                         RigCommand::SetRit(_) => "SetRit",
                         RigCommand::SetXit(_) => "SetXit",
                         RigCommand::SetPower(_) => "SetPower",
+                        RigCommand::SendCw(_) => "SendCw",
+                        RigCommand::StopCw => "StopCw",
+                        RigCommand::SetCwSpeed(_) => "SetCwSpeed",
                     },
                 });
             }
@@ -515,6 +518,12 @@ impl RigBackend for IcomCiVBackend {
                     return Err(RigError::Unsupported {
                         backend: CatBackendKind::IcomCiV,
                         command: "ShowSpot",
+                    });
+                }
+                RigCommand::SendCw(_) | RigCommand::StopCw | RigCommand::SetCwSpeed(_) => {
+                    return Err(RigError::Unsupported {
+                        backend: CatBackendKind::IcomCiV,
+                        command: "SendCw",
                     });
                 }
                 RigCommand::SetFrequency(hz) => {

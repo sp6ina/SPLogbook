@@ -52,6 +52,8 @@ pub fn keyer_kind_label(kind: CwKeyerKind, lang: Language) -> &'static str {
         CwKeyerKind::SerialDtr => tr(key::CW_TERM_KIND_DTR, lang),
         CwKeyerKind::SerialRts => tr(key::CW_TERM_KIND_RTS, lang),
         CwKeyerKind::Hamlib => tr(key::CW_TERM_KIND_HAMLIB, lang),
+        CwKeyerKind::Tci => tr(key::CW_TERM_KIND_TCI, lang),
+        CwKeyerKind::FlexCwx => tr(key::CW_TERM_KIND_FLEX_CWX, lang),
     }
 }
 
@@ -99,12 +101,7 @@ impl CwTerminalDialog {
                         egui::ComboBox::from_id_salt("cw_keyer_kind")
                             .selected_text(keyer_kind_label(settings.kind, lang))
                             .show_ui(ui, |ui| {
-                                for kind in [
-                                    CwKeyerKind::WinKeyer,
-                                    CwKeyerKind::SerialDtr,
-                                    CwKeyerKind::SerialRts,
-                                    CwKeyerKind::Hamlib,
-                                ] {
+                                for kind in CwKeyerKind::ALL {
                                     if ui
                                         .selectable_value(
                                             &mut settings.kind,
@@ -117,7 +114,7 @@ impl CwTerminalDialog {
                                     }
                                 }
                             });
-                        if settings.kind != CwKeyerKind::Hamlib {
+                        if settings.kind.needs_port() {
                             ui.label(tr(key::CW_TERM_KEY_PORT, lang));
                             if ui
                                 .add(
@@ -212,6 +209,13 @@ impl CwTerminalDialog {
                                 CwKeyerKind::Hamlib => {
                                     ui.label(
                                         egui::RichText::new(tr(key::CW_TERM_HAMLIB_HINT, lang))
+                                            .small()
+                                            .color(palette.text_muted),
+                                    );
+                                }
+                                CwKeyerKind::Tci | CwKeyerKind::FlexCwx => {
+                                    ui.label(
+                                        egui::RichText::new(tr(key::CW_TERM_CAT_HINT, lang))
                                             .small()
                                             .color(palette.text_muted),
                                     );
