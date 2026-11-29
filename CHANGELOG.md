@@ -33,8 +33,13 @@ releases.
   each with its own layout, switched with Ctrl+PgUp/Ctrl+PgDn; a layout lock; layout
   profiles export and import safely together with pages, modules and the toolbar.
 - **Band plan editor** — per-band segments with live validation, a multi-band preview,
-  JSON import/export and reset to IARU Region 1. The plan drives the band map, the mode of
-  cluster spots, filters and the SDR panorama.
+  JSON import/export and built-in IARU Region 1, 2 and 3 plans (a region selector drives
+  both reset buttons and fills bands missing from an imported plan). With CAT connected, a
+  needle marks the radio frequency on the preview. The plan drives the band map, the mode
+  of cluster spots, filters and the SDR panorama. Band edges follow the widest IARU
+  allocation inside the ADIF limits (80 m up to 4 MHz, 40 m up to 7.3 MHz, 6 m up to
+  54 MHz, 2 m up to 148 MHz, 70 cm 420–450 MHz), so QSOs made in Regions 2 and 3 get their
+  ADIF band.
 - **Menus and personalization** — nine menus organized around operating; a customizable
   toolbar (order, visibility, icons-only mode); theme personalization (accent colour with a
   WCAG contrast check, interface density); a customizable status bar (TX/RX and frequency

@@ -5,7 +5,7 @@
 //! Band edges stay fixed; only the segments inside a band can change.
 
 use crate::core::bandplan::{
-    AMATEUR_BANDS, BandPlan, BandPlanError, MAX_LABEL_CHARS, MAX_PLAN_FILE_BYTES,
+    AMATEUR_BANDS, BandPlan, BandPlanError, IaruRegion, MAX_LABEL_CHARS, MAX_PLAN_FILE_BYTES,
     MAX_SEGMENTS_PER_BAND, PlanSegment, SegmentMode, get_band_by_name,
 };
 use crate::core::i18n::{Key, Language, Msg, key, tr};
@@ -62,6 +62,26 @@ pub fn mode_label(mode: SegmentMode, lang: Language) -> &'static str {
         SegmentMode::Beacon => key::BANDPLAN_MODE_BEACON,
     };
     tr(k, lang)
+}
+
+/// Name of an IARU region with the area it covers.
+pub fn region_label(region: IaruRegion, lang: Language) -> &'static str {
+    let k = match region {
+        IaruRegion::Region1 => key::BANDPLAN_REGION_R1,
+        IaruRegion::Region2 => key::BANDPLAN_REGION_R2,
+        IaruRegion::Region3 => key::BANDPLAN_REGION_R3,
+    };
+    tr(k, lang)
+}
+
+/// Horizontal position of the radio frequency on a band bar; `None` when the
+/// frequency is outside the band, so no needle is drawn.
+pub fn vfo_marker_x(rect: egui::Rect, min_hz: u64, max_hz: u64, freq_hz: u64) -> Option<f32> {
+    if max_hz <= min_hz || !(min_hz..=max_hz).contains(&freq_hz) {
+        return None;
+    }
+    let fraction = (freq_hz - min_hz) as f64 / (max_hz - min_hz) as f64;
+    Some(rect.min.x + (fraction as f32) * rect.width())
 }
 
 /// Translated description of a rejected plan.
@@ -191,9 +211,19 @@ impl BandPlanEditor {
         self.edited();
     }
 
+    /// Restores every band to the built-in plan of the draft's region.
     pub fn reset_all(&mut self) {
-        self.draft = BandPlan::iaru_region1().clone();
+        self.draft = BandPlan::iaru(self.draft.region).clone();
         self.edited();
+    }
+
+    /// Chooses the region used by the reset buttons and for bands missing from
+    /// an imported plan. The segments stay as they are until a reset.
+    pub fn set_region(&mut self, region: IaruRegion) {
+        if self.draft.region != region {
+            self.draft.region = region;
+            self.edited();
+        }
     }
 
     /// Sorts the draft and returns it if it is valid; otherwise keeps the problem
@@ -204,7 +234,14 @@ impl BandPlanEditor {
         self.issue.is_none().then(|| self.draft.clone())
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, lang: Language) -> BandPlanEditorAction {
+    /// Draws the window. `vfo_hz` is the radio frequency from CAT; a needle marks it
+    /// on the preview of the band that contains it.
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        lang: Language,
+        vfo_hz: Option<u64>,
+    ) -> BandPlanEditorAction {
         if !self.is_open {
             return BandPlanEditorAction::None;
         }
@@ -226,7 +263,7 @@ impl BandPlanEditor {
                 });
                 ui.separator();
                 ui.strong(tr(key::BANDPLAN_PREVIEW, lang));
-                self.preview(ui, &palette, lang);
+                self.preview(ui, &palette, lang, vfo_hz);
             });
         self.is_open = open;
         action
@@ -241,10 +278,40 @@ impl BandPlanEditor {
             {
                 *action = BandPlanEditorAction::Apply(plan);
             }
-            if ui.button(tr(key::BANDPLAN_RESET_BAND, lang)).clicked() {
+            let region = self.draft.region;
+            let mut chosen = region;
+            ui.label(tr(key::BANDPLAN_REGION, lang));
+            egui::ComboBox::from_id_salt("bandplan_region")
+                .selected_text(region_label(region, lang))
+                .show_ui(ui, |ui| {
+                    for option in IaruRegion::ALL {
+                        ui.selectable_value(&mut chosen, option, region_label(option, lang));
+                    }
+                })
+                .response
+                .on_hover_text(tr(key::BANDPLAN_REGION_HINT, lang));
+            if chosen != region {
+                self.set_region(chosen);
+            }
+            let number = self.draft.region.number().to_string();
+            if ui
+                .button(
+                    Msg::new(key::BANDPLAN_RESET_BAND)
+                        .arg("region", &number)
+                        .text(lang),
+                )
+                .clicked()
+            {
                 self.reset_selected_band();
             }
-            if ui.button(tr(key::BANDPLAN_RESET_ALL, lang)).clicked() {
+            if ui
+                .button(
+                    Msg::new(key::BANDPLAN_RESET_ALL)
+                        .arg("region", &number)
+                        .text(lang),
+                )
+                .clicked()
+            {
                 self.reset_all();
             }
             ui.separator();
@@ -434,7 +501,13 @@ impl BandPlanEditor {
         }
     }
 
-    fn preview(&mut self, ui: &mut egui::Ui, palette: &Palette, lang: Language) {
+    fn preview(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: &Palette,
+        lang: Language,
+        vfo_hz: Option<u64>,
+    ) {
         let mut select = None;
         egui::ScrollArea::vertical()
             .id_salt("bandplan_preview")
@@ -465,6 +538,11 @@ impl BandPlanEditor {
                             segments,
                             palette,
                         );
+                        if let Some(x) = vfo_hz.and_then(|freq| {
+                            vfo_marker_x(rect, def.min_freq_hz, def.max_freq_hz, freq)
+                        }) {
+                            paint_vfo_needle(ui, rect, x, palette);
+                        }
                         if self.selected == def.name {
                             ui.painter().rect_stroke(
                                 rect,
@@ -505,6 +583,14 @@ impl BandPlanEditor {
                 let (fill, _) = segment_colors(&palette.segments, mode);
                 ui.colored_label(fill, "■");
                 ui.label(mode_label(mode, lang));
+            }
+            if let Some(freq) = vfo_hz.filter(|f| *f > 0) {
+                ui.colored_label(palette.danger, "▎");
+                ui.label(
+                    Msg::new(key::BANDPLAN_VFO_LEGEND)
+                        .arg("freq", format!("{:.4}", freq as f64 / 1e6))
+                        .text(lang),
+                );
             }
         });
         if let Some(name) = select {
@@ -549,6 +635,20 @@ fn paint_band(
         2.0,
         egui::Stroke::new(1.0, palette.border),
         egui::StrokeKind::Inside,
+    );
+}
+
+/// Draws the radio frequency needle across a band bar.
+fn paint_vfo_needle(ui: &egui::Ui, rect: egui::Rect, x: f32, palette: &Palette) {
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    ui.painter().line_segment(
+        [
+            egui::pos2(x, rect.min.y - 2.0),
+            egui::pos2(x, rect.max.y + 2.0),
+        ],
+        egui::Stroke::new(2.0, palette.danger),
     );
 }
 
@@ -748,6 +848,80 @@ mod tests {
     }
 
     #[test]
+    fn region_choice_drives_both_reset_buttons() {
+        let mut editor = editor();
+        editor.set_region(IaruRegion::Region2);
+        assert!(editor.dirty);
+        assert_eq!(editor.draft().region, IaruRegion::Region2);
+        // Sam wybór regionu nie zmienia wycinków.
+        assert_eq!(
+            editor.draft.band("80m"),
+            BandPlan::iaru_region1().band("80m")
+        );
+        editor.select_band("80m");
+        editor.reset_selected_band();
+        assert_eq!(
+            editor.draft.band("80m"),
+            BandPlan::iaru(IaruRegion::Region2).band("80m")
+        );
+        assert_eq!(
+            editor.draft.band("40m"),
+            BandPlan::iaru_region1().band("40m")
+        );
+        editor.set_region(IaruRegion::Region3);
+        editor.reset_all();
+        assert_eq!(editor.draft(), BandPlan::iaru(IaruRegion::Region3));
+        assert_eq!(
+            editor.try_apply().as_ref(),
+            Some(BandPlan::iaru(IaruRegion::Region3))
+        );
+    }
+
+    #[test]
+    fn vfo_needle_stays_inside_the_band() {
+        let rect = egui::Rect::from_min_size(egui::pos2(100.0, 0.0), egui::vec2(400.0, 22.0));
+        let (min, max) = (14_000_000, 14_350_000);
+        assert_eq!(vfo_marker_x(rect, min, max, min), Some(100.0));
+        assert_eq!(vfo_marker_x(rect, min, max, max), Some(500.0));
+        assert_eq!(vfo_marker_x(rect, min, max, 14_175_000), Some(300.0));
+        let x = vfo_marker_x(rect, min, max, 14_074_000).unwrap();
+        assert!(x > rect.min.x && x < rect.max.x);
+        assert_eq!(vfo_marker_x(rect, min, max, min - 1), None);
+        assert_eq!(vfo_marker_x(rect, min, max, max + 1), None);
+        assert_eq!(vfo_marker_x(rect, min, max, 0), None);
+        assert_eq!(vfo_marker_x(rect, max, min, 14_100_000), None);
+        // Każde pasmo tabeli: igła na krawędziach i w środku mieści się w pasku.
+        for def in AMATEUR_BANDS {
+            for freq in [def.min_freq_hz, def.default_freq_hz, def.max_freq_hz] {
+                let x = vfo_marker_x(rect, def.min_freq_hz, def.max_freq_hz, freq)
+                    .unwrap_or_else(|| panic!("{} {freq}", def.name));
+                assert!(
+                    (rect.min.x..=rect.max.x).contains(&x),
+                    "{} {freq}",
+                    def.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_region_has_a_translated_name() {
+        for lang in [Language::Pl, Language::En, Language::De, Language::Ru] {
+            let names: Vec<&str> = IaruRegion::ALL
+                .iter()
+                .map(|r| region_label(*r, lang))
+                .collect();
+            assert!(names.iter().all(|n| !n.is_empty()));
+            assert_ne!(names[0], names[1]);
+            assert_ne!(names[1], names[2]);
+            let reset = Msg::new(key::BANDPLAN_RESET_ALL)
+                .arg("region", "2")
+                .text(lang);
+            assert!(reset.contains('2') && !reset.contains('{'), "{reset}");
+        }
+    }
+
+    #[test]
     fn selecting_a_band_adds_it_to_the_preview_once() {
         let mut editor = editor();
         editor.select_band("6m");
@@ -820,9 +994,9 @@ mod tests {
         let mut editor = editor();
         editor.select_band("20m");
         let mut action = BandPlanEditorAction::Import;
-        for _ in 0..2 {
+        for vfo in [None, Some(14_074_000)] {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                action = editor.show(ui.ctx(), Language::Pl);
+                action = editor.show(ui.ctx(), Language::Pl, vfo);
             });
             output.textures_delta.clear();
         }

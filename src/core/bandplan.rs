@@ -31,6 +31,10 @@ pub enum SegmentMode {
     Beacon,
 }
 
+/// Amateur bands with the Region 1 segments. The band edges are the widest
+/// allocation of the three IARU regions that stays inside the ADIF band limits
+/// (80 m up to 4 MHz, 40 m up to 7.3 MHz, 6 m up to 54 MHz, 2 m up to 148 MHz,
+/// 70 cm from 420 to 450 MHz), so a QSO from any region gets its ADIF band name.
 pub static AMATEUR_BANDS: &[BandDefinition] = &[
     BandDefinition {
         name: "160m",
@@ -61,7 +65,7 @@ pub static AMATEUR_BANDS: &[BandDefinition] = &[
     BandDefinition {
         name: "80m",
         min_freq_hz: 3_500_000,
-        max_freq_hz: 3_800_000,
+        max_freq_hz: 4_000_000,
         default_freq_hz: 3_710_000,
         segments: &[
             BandSegment {
@@ -107,7 +111,7 @@ pub static AMATEUR_BANDS: &[BandDefinition] = &[
     BandDefinition {
         name: "40m",
         min_freq_hz: 7_000_000,
-        max_freq_hz: 7_200_000,
+        max_freq_hz: 7_300_000,
         default_freq_hz: 7_150_000,
         segments: &[
             BandSegment {
@@ -295,7 +299,7 @@ pub static AMATEUR_BANDS: &[BandDefinition] = &[
     BandDefinition {
         name: "6m",
         min_freq_hz: 50_000_000,
-        max_freq_hz: 52_000_000,
+        max_freq_hz: 54_000_000,
         default_freq_hz: 50_150_000,
         segments: &[
             BandSegment {
@@ -335,7 +339,7 @@ pub static AMATEUR_BANDS: &[BandDefinition] = &[
     BandDefinition {
         name: "2m",
         min_freq_hz: 144_000_000,
-        max_freq_hz: 146_000_000,
+        max_freq_hz: 148_000_000,
         default_freq_hz: 144_300_000,
         segments: &[
             BandSegment {
@@ -360,8 +364,8 @@ pub static AMATEUR_BANDS: &[BandDefinition] = &[
     },
     BandDefinition {
         name: "70cm",
-        min_freq_hz: 430_000_000,
-        max_freq_hz: 440_000_000,
+        min_freq_hz: 420_000_000,
+        max_freq_hz: 450_000_000,
         default_freq_hz: 432_200_000,
         segments: &[
             BandSegment {
@@ -503,6 +507,10 @@ pub struct PlanBand {
 /// fixed by [`AMATEUR_BANDS`], because ADIF band names depend on them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BandPlan {
+    /// Region whose built-in segments reset a band and fill bands missing from a
+    /// file. Plans saved before regions existed are Region 1.
+    #[serde(default)]
+    pub region: IaruRegion,
     pub bands: Vec<PlanBand>,
 }
 
@@ -576,24 +584,295 @@ impl BandPlanError {
     }
 }
 
-static IARU_REGION1: LazyLock<BandPlan> = LazyLock::new(|| BandPlan {
-    bands: AMATEUR_BANDS
+/// IARU region whose band plan a [`BandPlan`] starts from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IaruRegion {
+    /// Europe, Africa, the Middle East and northern Asia.
+    #[default]
+    Region1,
+    /// North and South America.
+    Region2,
+    /// Asia and the Pacific.
+    Region3,
+}
+
+impl IaruRegion {
+    pub const ALL: [Self; 3] = [Self::Region1, Self::Region2, Self::Region3];
+
+    /// Region number, 1 to 3.
+    pub const fn number(self) -> u8 {
+        match self {
+            Self::Region1 => 1,
+            Self::Region2 => 2,
+            Self::Region3 => 3,
+        }
+    }
+}
+
+const fn seg(label: &'static str, start_hz: u64, end_hz: u64, mode: SegmentMode) -> BandSegment {
+    BandSegment {
+        label,
+        start_hz,
+        end_hz,
+        mode,
+    }
+}
+
+/// Segments of one band in a regional preset.
+type RegionalBand = (&'static str, &'static [BandSegment]);
+
+/// IARU Region 2 HF/VHF/UHF band plan (2016 Viña del Mar plan, mapped to the five
+/// segment kinds). Bands not listed here (60 m, 30 m, microwaves) use the Region 1
+/// segments; 4 m is not an amateur band in Region 2.
+static IARU_REGION2_SEGMENTS: &[RegionalBand] = &[
+    (
+        "160m",
+        &[
+            seg("DIGI", 1_800_000, 1_810_000, SegmentMode::Data),
+            seg("CW", 1_810_000, 1_830_000, SegmentMode::Cw),
+            seg("CW/DIGI", 1_830_000, 1_840_000, SegmentMode::Data),
+            seg("SSB", 1_840_000, 1_999_000, SegmentMode::Ssb),
+            seg("BEACON", 1_999_000, 2_000_000, SegmentMode::Beacon),
+        ],
+    ),
+    (
+        "80m",
+        &[
+            seg("CW", 3_500_000, 3_570_000, SegmentMode::Cw),
+            seg("DIGI/FT8", 3_570_000, 3_600_000, SegmentMode::Data),
+            seg("SSB", 3_600_000, 4_000_000, SegmentMode::Ssb),
+        ],
+    ),
+    (
+        "40m",
+        &[
+            seg("CW", 7_000_000, 7_035_000, SegmentMode::Cw),
+            seg("DIGI", 7_035_000, 7_043_000, SegmentMode::Data),
+            seg("SSB", 7_043_000, 7_300_000, SegmentMode::Ssb),
+        ],
+    ),
+    (
+        "20m",
+        &[
+            seg("CW", 14_000_000, 14_070_000, SegmentMode::Cw),
+            seg("DIGI/FT8", 14_070_000, 14_099_500, SegmentMode::Data),
+            seg("BEACON", 14_099_500, 14_100_500, SegmentMode::Beacon),
+            seg("DIGI", 14_100_500, 14_112_000, SegmentMode::Data),
+            seg("SSB", 14_112_000, 14_350_000, SegmentMode::Ssb),
+        ],
+    ),
+    (
+        "17m",
+        &[
+            seg("CW", 18_068_000, 18_095_000, SegmentMode::Cw),
+            seg("DIGI/FT8", 18_095_000, 18_109_500, SegmentMode::Data),
+            seg("BEACON", 18_109_500, 18_110_500, SegmentMode::Beacon),
+            seg("SSB", 18_110_500, 18_168_000, SegmentMode::Ssb),
+        ],
+    ),
+    (
+        "15m",
+        &[
+            seg("CW", 21_000_000, 21_070_000, SegmentMode::Cw),
+            seg("DIGI/FT8", 21_070_000, 21_149_500, SegmentMode::Data),
+            seg("BEACON", 21_149_500, 21_150_500, SegmentMode::Beacon),
+            seg("SSB", 21_150_500, 21_450_000, SegmentMode::Ssb),
+        ],
+    ),
+    (
+        "12m",
+        &[
+            seg("CW", 24_890_000, 24_915_000, SegmentMode::Cw),
+            seg("DIGI/FT8", 24_915_000, 24_929_000, SegmentMode::Data),
+            seg("BEACON", 24_929_000, 24_931_000, SegmentMode::Beacon),
+            seg("SSB", 24_931_000, 24_990_000, SegmentMode::Ssb),
+        ],
+    ),
+    (
+        "10m",
+        &[
+            seg("CW", 28_000_000, 28_070_000, SegmentMode::Cw),
+            seg("DIGI/FT8", 28_070_000, 28_190_000, SegmentMode::Data),
+            seg("BEACON", 28_190_000, 28_225_000, SegmentMode::Beacon),
+            seg("SSB", 28_225_000, 29_300_000, SegmentMode::Ssb),
+            seg("FM", 29_520_000, 29_700_000, SegmentMode::Fm),
+        ],
+    ),
+    (
+        "6m",
+        &[
+            seg("CW", 50_000_000, 50_100_000, SegmentMode::Cw),
+            seg("SSB", 50_100_000, 50_300_000, SegmentMode::Ssb),
+            seg("DIGI/FT8", 50_300_000, 50_600_000, SegmentMode::Data),
+            seg("FM/RPT", 51_000_000, 54_000_000, SegmentMode::Fm),
+        ],
+    ),
+    ("4m", &[]),
+    (
+        "2m",
+        &[
+            seg("CW/EME", 144_000_000, 144_100_000, SegmentMode::Cw),
+            seg("SSB/CW", 144_100_000, 144_275_000, SegmentMode::Ssb),
+            seg("BEACON", 144_275_000, 144_300_000, SegmentMode::Beacon),
+            seg("FM/RPT", 145_200_000, 145_500_000, SegmentMode::Fm),
+            seg("FM", 146_000_000, 148_000_000, SegmentMode::Fm),
+        ],
+    ),
+    (
+        "70cm",
+        &[
+            seg("CW/EME", 432_000_000, 432_100_000, SegmentMode::Cw),
+            seg("SSB/CW", 432_100_000, 432_300_000, SegmentMode::Ssb),
+            seg("BEACON", 432_300_000, 432_400_000, SegmentMode::Beacon),
+            seg("FM/RPT", 440_000_000, 450_000_000, SegmentMode::Fm),
+        ],
+    ),
+];
+
+/// IARU Region 3 band plan, mapped to the five segment kinds. 80 m ends at
+/// 3.9 MHz and 40 m at 7.2 MHz; 70 cm is 430–440 MHz. Bands not listed here use
+/// the Region 1 segments; 4 m is not an amateur band in Region 3.
+static IARU_REGION3_SEGMENTS: &[RegionalBand] = &[
+    (
+        "160m",
+        &[
+            seg("CW", 1_800_000, 1_830_000, SegmentMode::Cw),
+            seg("CW/DIGI", 1_830_000, 1_840_000, SegmentMode::Data),
+            seg("SSB", 1_840_000, 2_000_000, SegmentMode::Ssb),
+        ],
+    ),
+    (
+        "80m",
+        &[
+            seg("CW", 3_500_000, 3_570_000, SegmentMode::Cw),
+            seg("DIGI/FT8", 3_570_000, 3_600_000, SegmentMode::Data),
+            seg("SSB", 3_600_000, 3_900_000, SegmentMode::Ssb),
+        ],
+    ),
+    (
+        "40m",
+        &[
+            seg("CW", 7_000_000, 7_030_000, SegmentMode::Cw),
+            seg("DIGI", 7_030_000, 7_040_000, SegmentMode::Data),
+            seg("SSB", 7_040_000, 7_200_000, SegmentMode::Ssb),
+        ],
+    ),
+    (
+        "20m",
+        &[
+            seg("CW", 14_000_000, 14_070_000, SegmentMode::Cw),
+            seg("DIGI/FT8", 14_070_000, 14_099_000, SegmentMode::Data),
+            seg("BEACON", 14_099_000, 14_101_000, SegmentMode::Beacon),
+            seg("DIGI", 14_101_000, 14_112_000, SegmentMode::Data),
+            seg("SSB", 14_112_000, 14_350_000, SegmentMode::Ssb),
+        ],
+    ),
+    (
+        "17m",
+        &[
+            seg("CW", 18_068_000, 18_095_000, SegmentMode::Cw),
+            seg("DIGI/FT8", 18_095_000, 18_109_000, SegmentMode::Data),
+            seg("BEACON", 18_109_000, 18_111_000, SegmentMode::Beacon),
+            seg("SSB", 18_111_000, 18_168_000, SegmentMode::Ssb),
+        ],
+    ),
+    (
+        "15m",
+        &[
+            seg("CW", 21_000_000, 21_070_000, SegmentMode::Cw),
+            seg("DIGI/FT8", 21_070_000, 21_125_000, SegmentMode::Data),
+            seg("BEACON", 21_149_000, 21_151_000, SegmentMode::Beacon),
+            seg("SSB", 21_151_000, 21_450_000, SegmentMode::Ssb),
+        ],
+    ),
+    (
+        "12m",
+        &[
+            seg("CW", 24_890_000, 24_915_000, SegmentMode::Cw),
+            seg("DIGI/FT8", 24_915_000, 24_929_000, SegmentMode::Data),
+            seg("BEACON", 24_929_000, 24_931_000, SegmentMode::Beacon),
+            seg("SSB", 24_931_000, 24_990_000, SegmentMode::Ssb),
+        ],
+    ),
+    (
+        "10m",
+        &[
+            seg("CW", 28_000_000, 28_070_000, SegmentMode::Cw),
+            seg("DIGI/FT8", 28_070_000, 28_190_000, SegmentMode::Data),
+            seg("BEACON", 28_190_000, 28_200_000, SegmentMode::Beacon),
+            seg("SSB", 28_200_000, 29_300_000, SegmentMode::Ssb),
+            seg("FM", 29_510_000, 29_700_000, SegmentMode::Fm),
+        ],
+    ),
+    (
+        "6m",
+        &[
+            seg("CW", 50_000_000, 50_100_000, SegmentMode::Cw),
+            seg("SSB", 50_100_000, 50_300_000, SegmentMode::Ssb),
+            seg("DIGI/FT8", 50_300_000, 50_600_000, SegmentMode::Data),
+            seg("FM/RPT", 51_000_000, 54_000_000, SegmentMode::Fm),
+        ],
+    ),
+    ("4m", &[]),
+    (
+        "2m",
+        &[
+            seg("CW", 144_000_000, 144_100_000, SegmentMode::Cw),
+            seg("SSB/CW", 144_100_000, 144_400_000, SegmentMode::Ssb),
+            seg("BEACON", 144_400_000, 144_500_000, SegmentMode::Beacon),
+            seg("FM", 145_000_000, 145_800_000, SegmentMode::Fm),
+            seg("FM/RPT", 146_000_000, 148_000_000, SegmentMode::Fm),
+        ],
+    ),
+    (
+        "70cm",
+        &[
+            seg("CW", 432_000_000, 432_100_000, SegmentMode::Cw),
+            seg("SSB/CW", 432_100_000, 432_400_000, SegmentMode::Ssb),
+            seg("BEACON", 432_400_000, 432_500_000, SegmentMode::Beacon),
+            seg("FM/RPT", 438_000_000, 440_000_000, SegmentMode::Fm),
+        ],
+    ),
+];
+
+fn plan_segments(segments: &[BandSegment]) -> Vec<PlanSegment> {
+    segments
         .iter()
-        .map(|band| PlanBand {
-            name: band.name.to_string(),
-            segments: band
-                .segments
-                .iter()
-                .map(|seg| PlanSegment {
-                    label: seg.label.to_string(),
-                    start_hz: seg.start_hz,
-                    end_hz: seg.end_hz,
-                    mode: seg.mode,
-                })
-                .collect(),
+        .map(|seg| PlanSegment {
+            label: seg.label.to_string(),
+            start_hz: seg.start_hz,
+            end_hz: seg.end_hz,
+            mode: seg.mode,
         })
-        .collect(),
-});
+        .collect()
+}
+
+/// Built-in plan of `region`: every band of [`AMATEUR_BANDS`], in its order.
+fn regional_plan(region: IaruRegion, table: &[RegionalBand]) -> BandPlan {
+    BandPlan {
+        region,
+        bands: AMATEUR_BANDS
+            .iter()
+            .map(|band| {
+                let segments = table
+                    .iter()
+                    .find(|(name, _)| *name == band.name)
+                    .map_or(band.segments, |(_, segments)| *segments);
+                PlanBand {
+                    name: band.name.to_string(),
+                    segments: plan_segments(segments),
+                }
+            })
+            .collect(),
+    }
+}
+
+static IARU_REGION1: LazyLock<BandPlan> = LazyLock::new(|| regional_plan(IaruRegion::Region1, &[]));
+static IARU_REGION2: LazyLock<BandPlan> =
+    LazyLock::new(|| regional_plan(IaruRegion::Region2, IARU_REGION2_SEGMENTS));
+static IARU_REGION3: LazyLock<BandPlan> =
+    LazyLock::new(|| regional_plan(IaruRegion::Region3, IARU_REGION3_SEGMENTS));
 
 /// Mode a segment suggests at `freq_hz`; phone below 10 MHz is LSB except on 60 m.
 fn suggested_mode_for(mode: SegmentMode, freq_hz: u64) -> &'static str {
@@ -615,6 +894,15 @@ impl BandPlan {
     /// The built-in IARU Region 1 plan.
     pub fn iaru_region1() -> &'static Self {
         &IARU_REGION1
+    }
+
+    /// The built-in plan of an IARU region.
+    pub fn iaru(region: IaruRegion) -> &'static Self {
+        match region {
+            IaruRegion::Region1 => &IARU_REGION1,
+            IaruRegion::Region2 => &IARU_REGION2,
+            IaruRegion::Region3 => &IARU_REGION3,
+        }
     }
 
     pub fn band(&self, name: &str) -> Option<&PlanBand> {
@@ -640,18 +928,19 @@ impl BandPlan {
             .map(|seg| suggested_mode_for(seg.mode, freq_hz))
     }
 
-    /// Restores one band to the IARU Region 1 segments.
+    /// Restores one band to the built-in segments of the plan's region.
     pub fn reset_band(&mut self, name: &str) {
-        if let (Some(target), Some(source)) = (self.band_mut(name), Self::iaru_region1().band(name))
-        {
+        let source = Self::iaru(self.region).band(name);
+        if let (Some(target), Some(source)) = (self.band_mut(name), source) {
             target.segments.clone_from(&source.segments);
         }
     }
 
     /// Puts bands in the order of [`AMATEUR_BANDS`], adds missing bands with the
-    /// IARU Region 1 segments, trims labels and sorts segments by frequency.
+    /// built-in segments of the plan's region, trims labels and sorts segments by
+    /// frequency.
     pub fn normalize(&mut self) {
-        for band in &Self::iaru_region1().bands {
+        for band in &Self::iaru(self.region).bands {
             if self.band(&band.name).is_none() {
                 self.bands.push(band.clone());
             }
@@ -880,6 +1169,7 @@ mod tests {
             Err(BandPlanError::DuplicateBand("20m".to_string()))
         );
         let unknown = BandPlan {
+            region: IaruRegion::Region1,
             bands: vec![PlanBand {
                 name: "11m".to_string(),
                 segments: vec![],
@@ -891,6 +1181,7 @@ mod tests {
         );
         // Wielkość liter musi się zgadzać, bo nazwa trafia do ADIF.
         let upper = BandPlan {
+            region: IaruRegion::Region1,
             bands: vec![PlanBand {
                 name: "20M".to_string(),
                 segments: vec![],
@@ -1003,5 +1294,126 @@ mod tests {
     #[test]
     fn test_zero_freq_is_out_of_band() {
         assert!(get_band_by_freq(0).is_none());
+    }
+
+    /// Integralność presetów: każde pasmo raz, w kolejności tabeli, wycinki
+    /// posortowane, rozłączne i w granicach pasma.
+    #[test]
+    fn every_regional_preset_is_complete_sorted_and_inside_the_band_edges() {
+        for region in IaruRegion::ALL {
+            let plan = BandPlan::iaru(region);
+            assert_eq!(plan.region, region);
+            assert_eq!(plan.validate(), Ok(()), "{region:?}");
+            let names: Vec<&str> = plan.bands.iter().map(|b| b.name.as_str()).collect();
+            let expected: Vec<&str> = AMATEUR_BANDS.iter().map(|b| b.name).collect();
+            assert_eq!(names, expected, "{region:?}");
+            for (band, def) in plan.bands.iter().zip(AMATEUR_BANDS) {
+                for pair in band.segments.windows(2) {
+                    assert!(
+                        pair[0].end_hz <= pair[1].start_hz,
+                        "{region:?} {}: {} overlaps {}",
+                        band.name,
+                        pair[0].label,
+                        pair[1].label
+                    );
+                }
+                for seg in &band.segments {
+                    assert!(seg.start_hz < seg.end_hz, "{region:?} {}", seg.label);
+                    assert!(
+                        seg.start_hz >= def.min_freq_hz && seg.end_hz <= def.max_freq_hz,
+                        "{region:?} {} {} outside {}–{}",
+                        band.name,
+                        seg.label,
+                        def.min_freq_hz,
+                        def.max_freq_hz
+                    );
+                }
+            }
+            // Zapis i odczyt zachowują region i wycinki.
+            let reloaded = BandPlan::from_json(&plan.to_json().unwrap()).unwrap();
+            assert_eq!(&reloaded, plan);
+        }
+    }
+
+    #[test]
+    fn region_presets_follow_the_regional_band_edges() {
+        let r1 = BandPlan::iaru(IaruRegion::Region1);
+        let r2 = BandPlan::iaru(IaruRegion::Region2);
+        let r3 = BandPlan::iaru(IaruRegion::Region3);
+        let top = |plan: &BandPlan, band: &str| {
+            plan.band(band)
+                .and_then(|b| b.segments.last())
+                .map(|s| s.end_hz)
+        };
+        // Region 1 pozostaje taki, jak przed wprowadzeniem regionów.
+        for (band, def) in r1.bands.iter().zip(AMATEUR_BANDS) {
+            assert_eq!(band.segments, plan_segments(def.segments));
+        }
+        assert_eq!(top(r1, "80m"), Some(3_800_000));
+        assert_eq!(top(r1, "40m"), Some(7_200_000));
+        // Region 2: 80 m do 4 MHz, 40 m do 7,3 MHz, 2 m do 148 MHz, 70 cm do 450 MHz.
+        assert_eq!(top(r2, "80m"), Some(4_000_000));
+        assert_eq!(top(r2, "40m"), Some(7_300_000));
+        assert_eq!(top(r2, "2m"), Some(148_000_000));
+        assert_eq!(top(r2, "70cm"), Some(450_000_000));
+        // Region 3: 80 m do 3,9 MHz, 40 m do 7,2 MHz, 70 cm do 440 MHz.
+        assert_eq!(top(r3, "80m"), Some(3_900_000));
+        assert_eq!(top(r3, "40m"), Some(7_200_000));
+        assert_eq!(top(r3, "70cm"), Some(440_000_000));
+        // 4 m nie jest pasmem amatorskim w Regionach 2 i 3.
+        assert_eq!(r2.band("4m").unwrap().segments, []);
+        assert_eq!(r3.band("4m").unwrap().segments, []);
+        // Wspólne pasma (60 m, 30 m, mikrofale) mają wycinki Regionu 1.
+        for band in ["60m", "30m", "23cm", "13cm", "3cm"] {
+            assert_eq!(r2.band(band), r1.band(band), "{band}");
+            assert_eq!(r3.band(band), r1.band(band), "{band}");
+        }
+        // Sugerowana emisja w zakresach istniejących tylko poza Regionem 1.
+        assert_eq!(r2.suggested_mode(3_900_000), Some("LSB"));
+        assert_eq!(r2.suggested_mode(7_250_000), Some("LSB"));
+        assert_eq!(r2.suggested_mode(146_520_000), Some("FM"));
+        assert_eq!(r1.suggested_mode(3_900_000), None);
+        assert_eq!(r3.suggested_mode(7_250_000), None);
+        assert_eq!(r3.suggested_mode(14_074_000), Some("FT8"));
+    }
+
+    #[test]
+    fn widened_band_edges_give_adif_band_names_for_every_region() {
+        assert_eq!(freq_khz_to_band(3_950.0), Some("80m"));
+        assert_eq!(freq_khz_to_band(7_250.0), Some("40m"));
+        assert_eq!(freq_khz_to_band(53_000.0), Some("6m"));
+        assert_eq!(freq_khz_to_band(146_520.0), Some("2m"));
+        assert_eq!(freq_khz_to_band(446_000.0), Some("70cm"));
+        assert_eq!(freq_khz_to_band(4_000.001), None);
+        assert_eq!(freq_khz_to_band(7_300.001), None);
+        assert_eq!(freq_khz_to_band(148_000.001), None);
+        assert_eq!(freq_khz_to_band(419_999.0), None);
+    }
+
+    #[test]
+    fn the_plan_region_drives_reset_and_missing_bands() {
+        let mut plan = BandPlan::iaru(IaruRegion::Region2).clone();
+        plan.band_mut("40m").unwrap().segments.clear();
+        plan.reset_band("40m");
+        assert_eq!(
+            plan.band("40m"),
+            BandPlan::iaru(IaruRegion::Region2).band("40m")
+        );
+
+        // Plik z regionem 3 i jednym pasmem: brakujące pasma pochodzą z Regionu 3.
+        let text = r#"{"region":"region3","bands":[{"name":"20m","segments":[
+            {"label":"CW","start_hz":14000000,"end_hz":14100000,"mode":"cw"}]}]}"#;
+        let plan = BandPlan::from_json(text).unwrap();
+        assert_eq!(plan.region, IaruRegion::Region3);
+        assert_eq!(
+            plan.band("40m"),
+            BandPlan::iaru(IaruRegion::Region3).band("40m")
+        );
+
+        // Plik zapisany przed wprowadzeniem regionów to Region 1.
+        let legacy = r#"{"bands":[]}"#;
+        let plan = BandPlan::from_json(legacy).unwrap();
+        assert_eq!(&plan, BandPlan::iaru_region1());
+        assert_eq!(IaruRegion::Region3.number(), 3);
     }
 }

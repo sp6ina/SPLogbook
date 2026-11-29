@@ -708,11 +708,13 @@ impl SpLogApp {
             .clubs_editor
             .show(ctx, self.gui.appearance.language);
         self.handle_clubs_action(clubs_action);
-        let bandplan_action = self
-            .gui
-            .dialogs
-            .bandplan_editor
-            .show(ctx, self.gui.appearance.language);
+        let vfo_hz = (self.cat.connected && self.cat.rig_state.frequency_hz > 0)
+            .then_some(self.cat.rig_state.frequency_hz);
+        let bandplan_action =
+            self.gui
+                .dialogs
+                .bandplan_editor
+                .show(ctx, self.gui.appearance.language, vfo_hz);
         self.handle_bandplan_action(bandplan_action);
 
         // 2. Położenie Księżyca i Słońca (EME / Kalkulator astronomiczny)
