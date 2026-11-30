@@ -56,6 +56,7 @@ impl std::fmt::Debug for KenwoodLanConfig {
             .field("read_timeout", &self.read_timeout)
             .field("write_timeout", &self.write_timeout)
             .field("max_buffer_size", &self.max_buffer_size)
+            .field("model_id", &self.model_id)
             .finish()
     }
 }

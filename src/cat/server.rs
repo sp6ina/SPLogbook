@@ -1025,7 +1025,7 @@ mod tests {
 
         let d = dispatch_command("T 4", &s);
         assert_eq!(d.response, "RPRT -1\n");
-        assert!(d.commands.is_empty());
+        assert_eq!(d.commands.len(), 0);
 
         let d = dispatch_command("V VFOB", &s);
         assert_eq!(
