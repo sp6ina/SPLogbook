@@ -153,10 +153,37 @@ pub fn render_voice_keyer_window(app: &mut SpLogApp, ctx: &egui::Context) {
 }
 
 /// Kluczuje PTT (jeśli włączone i CAT połączony), odtwarza komunikat, zwalnia PTT.
-fn transmit_message(msg: &VoiceKeyerMessage, app: &SpLogApp) {
+fn transmit_message(msg: &VoiceKeyerMessage, app: &mut SpLogApp) {
     let connected = app.cat.connected;
     let was_already_transmitting = app.cat.rig_state.ptt || app.cat.ptt_active;
     let key_ptt = msg.ptt && connected && !was_already_transmitting;
+
+    // Bramki wejściowe F-17 dla ścieżki operatorskiej: modal, fokus okna i IME.
+    // Fokus pola tekstowego nie blokuje voice keyera (to nie jest wpisywanie znaku).
+    if key_ptt {
+        let gates = app.ptt.gates;
+        if !gates.window_focused {
+            app.gui.chrome.push_status_toast(
+                crate::gui::state::ToastSeverity::Warning,
+                "Voice keyer: okno nie ma fokusu — nadawanie wstrzymane",
+            );
+            return;
+        }
+        if gates.ime_composing {
+            app.gui.chrome.push_status_toast(
+                crate::gui::state::ToastSeverity::Warning,
+                "Voice keyer: trwa kompozycja IME — nadawanie wstrzymane",
+            );
+            return;
+        }
+        if gates.modal_open {
+            app.gui.chrome.push_status_toast(
+                crate::gui::state::ToastSeverity::Warning,
+                "Voice keyer: otwarte okno modalne — nadawanie wstrzymane",
+            );
+            return;
+        }
+    }
 
     let snap = app.cat.runtime.snapshot();
     let tx_rig = snap
@@ -180,12 +207,16 @@ fn transmit_message(msg: &VoiceKeyerMessage, app: &SpLogApp) {
                         crate::media::voice_keyer::play_message(&m2)
                     })
                     .await;
-                    let _ = rt
+                    if let Err(error) = rt
                         .release_tx_confirmed(
                             rig_id.clone(),
                             std::time::Duration::from_millis(1500),
                         )
-                        .await;
+                        .await
+                    {
+                        log::error!("VoiceKeyer PTT release failed: {error}");
+                        rt.resync_tx(rig_id.clone(), std::time::Duration::from_millis(1500));
+                    }
                 }
                 Err(e) => {
                     log::error!("VoiceKeyer PTT request rejected by TxArbiter: {e}");
