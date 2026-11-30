@@ -42,8 +42,13 @@ pub const EQSL_BATCH_SIZE: usize = 250;
 /// żądania; powyżej tej liczby powstaje kolejna paczka zamiast obcinania.
 pub const CLUBLOG_BATCH_SIZE: usize = 5000;
 
-/// Rozmiar paczki QRZ.com — jak wyżej.
-pub const QRZ_BATCH_SIZE: usize = 1000;
+/// Rozmiar paczki QRZ.com.
+///
+/// API Logbook przyjmuje `ACTION=INSERT` dla jednego przebiegu i potwierdza go
+/// `RESULT=OK` + `COUNT=1`; nie ma potwierdzenia liczby rekordów dla paczki
+/// wielorekordowej, więc każda paczka zawiera dokładnie jedno QSO. Dzięki temu
+/// częściowa akceptacja nie może zniknąć bez raportu.
+pub const QRZ_BATCH_SIZE: usize = 1;
 
 /// Rozmiar porcji dla usług wysyłających pojedyncze QSO (HamQTH, Cloudlog,
 /// HRDLog): ogranicza liczbę rekordów pobieranych z bazy naraz, nie zakres.
