@@ -401,9 +401,68 @@ pub trait HelperFileOperations: Send + Sync {
 #[derive(Debug, Default)]
 pub struct SystemFileOperations;
 
+/// Ścieżka pliku tymczasowego obok docelowego (`.<nazwa>.new`).
+fn replacement_temp_path(target: &Path) -> std::path::PathBuf {
+    let file_name = target.file_name().map_or_else(
+        || "update".to_string(),
+        |name| name.to_string_lossy().to_string(),
+    );
+    target.with_file_name(format!(".{file_name}.new"))
+}
+
+#[cfg(target_os = "windows")]
+fn replace_file_atomically(source: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    unsafe extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    let existing: Vec<u16> = source
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let new: Vec<u16> = target
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: oba wskaźniki wskazują na zakończone NUL-em ciągi UTF-16, ważne do końca wywołania.
+    let ok = unsafe {
+        MoveFileExW(
+            existing.as_ptr(),
+            new.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn replace_file_atomically(source: &Path, target: &Path) -> std::io::Result<()> {
+    fs::rename(source, target)
+}
+
 impl HelperFileOperations for SystemFileOperations {
     fn copy(&self, from: &Path, to: &Path) -> std::io::Result<u64> {
-        fs::copy(from, to)
+        // Kopia trafia najpierw do pliku `.new` w tym samym katalogu, jest synchronizowana
+        // i dopiero potem atomowo zastępuje cel (MoveFileExW na Windows). Przerwanie
+        // w połowie kopiowania nie zostawia więc uciętego pliku programu.
+        let staged = replacement_temp_path(to);
+        let _ = fs::remove_file(&staged);
+        let bytes = fs::copy(from, &staged)?;
+        let file = fs::OpenOptions::new().write(true).open(&staged)?;
+        file.sync_all()?;
+        drop(file);
+        replace_file_atomically(&staged, to)?;
+        Ok(bytes)
     }
 
     fn remove_file(&self, path: &Path) -> std::io::Result<()> {

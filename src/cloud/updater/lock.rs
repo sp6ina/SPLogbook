@@ -17,6 +17,9 @@ pub const UPDATE_LOCK_FILENAME: &str = ".update.lock";
 /// Wersja schematu rekordu blokady aktualizatora.
 pub const UPDATE_LOCK_RECORD_VERSION: u32 = 1;
 
+/// Po tym czasie porzucona blokada (np. po awarii procesu) może zostać odzyskana.
+pub const STALE_LOCK_AGE_SECS: i64 = 600;
+
 /// Rekord tożsamości właściciela blokady zapisywany w pliku `.update.lock`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateLockRecord {
@@ -93,6 +96,18 @@ impl UpdateLockGuard {
                         .filter(|b| !b.is_empty())
                         .and_then(|b| serde_json::from_slice::<UpdateLockRecord>(&b).ok())
                     {
+                        let age_secs = jiff::Timestamp::now().as_second()
+                            - existing_record.creation_time.as_second();
+                        if age_secs > STALE_LOCK_AGE_SECS {
+                            log::warn!(
+                                "Odzyskiwanie porzuconej blokady aktualizacji (PID {}, wiek {} s)",
+                                existing_record.pid,
+                                age_secs
+                            );
+                            if fs::remove_file(&lock_path).is_ok() {
+                                return Self::acquire(installation_root, attempt_id);
+                            }
+                        }
                         return Err(UpdaterError::LockContended(format!(
                             "Inna aktualizacja jest aktywna (PID {}, próba {}, rozpoczęta {})",
                             existing_record.pid,

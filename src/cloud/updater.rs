@@ -1606,7 +1606,7 @@ pub fn verify_manifest_signature_with_keys<'a>(
     revoked_public_keys: &[[u8; 32]],
 ) -> Result<(&'a TrustedKey, ReleaseManifest), UpdaterError> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    use ed25519_dalek::{Signature, VerifyingKey};
 
     let sig_bytes = STANDARD.decode(signature_base64).map_err(|e| {
         UpdaterError::InvalidSignature(format!("Błąd dekodowania podpisu Base64: {e}"))
@@ -1625,7 +1625,9 @@ pub fn verify_manifest_signature_with_keys<'a>(
     // Odrzucamy manifest natychmiast bez fallbacku (SEC-001).
     for revoked_pk in revoked_public_keys {
         if let Ok(revoked_key) = VerifyingKey::from_bytes(revoked_pk)
-            && revoked_key.verify(manifest_bytes, &signature).is_ok()
+            && revoked_key
+                .verify_strict(manifest_bytes, &signature)
+                .is_ok()
         {
             return Err(UpdaterError::UntrustedKey);
         }
@@ -1642,7 +1644,9 @@ pub fn verify_manifest_signature_with_keys<'a>(
             continue;
         }
         if let Ok(verifying_key) = VerifyingKey::from_bytes(&key.public_key)
-            && verifying_key.verify(manifest_bytes, &signature).is_ok()
+            && verifying_key
+                .verify_strict(manifest_bytes, &signature)
+                .is_ok()
         {
             verified_key = Some(key);
             break;
@@ -6226,7 +6230,7 @@ fn consume_delegated_transaction_on_startup_with_env(
                 attempt_id: tx.attempt_id,
                 plan_digest: tx.plan_digest.unwrap_or_default(),
                 result_category: HelperResultCategory::ManualInterventionRequired,
-                exit_code: WindowsHelperExitCode::HealthRejectedRollbackSucceeded.as_i32(),
+                exit_code: WindowsHelperExitCode::ManualInterventionRequired.as_i32(),
                 helper_engine: tx.installation_type.as_str().to_string(),
                 backup_retained_bytes: 0,
                 sanitized_diagnostic_summary: reason,

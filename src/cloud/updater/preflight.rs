@@ -215,10 +215,62 @@ impl CapacityProvider for FakeCapacityProvider {
 /// Domyślny systemowy dostawca pojemności dyskowej korzystający z bezpiecznego API.
 pub struct SystemCapacityProvider;
 
+#[cfg(target_os = "windows")]
+fn windows_free_space(path: &Path) -> std::io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory: *const u16,
+            free_to_caller: *mut u64,
+            total: *mut u64,
+            total_free: *mut u64,
+        ) -> i32;
+    }
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut free_to_caller = 0u64;
+    let mut total = 0u64;
+    let mut total_free = 0u64;
+    // SAFETY: wskaźnik wskazuje na zakończony NUL-em ciąg UTF-16, a trzy wskaźniki
+    // wynikowe odnoszą się do żywych zmiennych typu u64.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &raw mut free_to_caller,
+            &raw mut total,
+            &raw mut total_free,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(free_to_caller)
+    }
+}
+
 impl CapacityProvider for SystemCapacityProvider {
-    fn available_space(&self, _path: &Path) -> Result<u64, UpdaterError> {
-        // Bezpieczny, w 100% wolny od bloków `unsafe` pomiar pojemności
-        Ok(10 * 1024 * 1024 * 1024)
+    fn available_space(&self, path: &Path) -> Result<u64, UpdaterError> {
+        #[cfg(target_os = "windows")]
+        {
+            windows_free_space(path).map_err(|e| {
+                UpdaterError::Io(format!("Nie można odczytać wolnego miejsca na dysku: {e}"))
+            })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            // Poza Windows nie ma przenośnego API bez dodatkowych zależności; jawnie
+            // pomijamy limit zamiast raportować zmyśloną wartość.
+            let _ = path;
+            log::warn!(
+                "Pomiar wolnego miejsca na dysku jest niedostępny na tej platformie; preflight pomija limit"
+            );
+            Ok(u64::MAX)
+        }
     }
 
     fn filesystem_id(&self, path: &Path) -> Result<String, UpdaterError> {
