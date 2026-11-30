@@ -49,6 +49,18 @@ pub fn extract_pota_sota(comment: &str) -> (Option<String>, Option<String>) {
     (pota, sota)
 }
 
+/// Referencje POTA i SOTA spotu (F-08): tag z API POTA/SOTA ma pierwszeństwo, a drugi
+/// program (podwójna aktywacja) i spoty z Telnetu biorą referencję z komentarza.
+pub fn spot_award_refs(spot: &DxSpot) -> (Option<String>, Option<String>) {
+    use crate::cluster::award_spots::AwardProgram;
+    let (pota, sota) = extract_pota_sota(&spot.comment);
+    match &spot.award {
+        Some(award) if award.program == AwardProgram::Pota => (Some(award.reference.clone()), sota),
+        Some(award) if award.program == AwardProgram::Sota => (pota, Some(award.reference.clone())),
+        _ => (pota, sota),
+    }
+}
+
 pub fn render_cluster_window(app: &mut SpLogApp, ctx: &egui::Context) {
     if !app.views.panel_cluster.visible {
         return;
@@ -526,7 +538,7 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             continue;
         }
 
-        let (pota, sota) = extract_pota_sota(&spot.comment);
+        let (pota, sota) = spot_award_refs(spot);
 
         if filter_pota_only && pota.is_none() && sota.is_none() {
             continue;
@@ -673,8 +685,12 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                     egui::CollapsingHeader::new(tr(key::CLUSTER_SPOT_SETTINGS, lang))
                         .id_salt("cluster_spot_settings")
                         .show(ui, |ui| {
-                            save_settings |=
-                                render_spot_settings(ui, &mut app.config.cluster_spots, lang);
+                            save_settings |= render_spot_settings(
+                                ui,
+                                &mut app.config.cluster_spots,
+                                app.cluster.award_last_error.as_ref(),
+                                lang,
+                            );
                         });
                 });
             });
@@ -774,15 +790,11 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     }
     if let Some((spot, pota, sota)) = tune_target {
         app.tune_to_cluster_spot(&spot);
-        // F-19: spot opisuje stację *spotowaną*, więc jej referencja należy do
-        // strony korespondenta. Referencja własnej stacji (`my_*`) jest
-        // kontekstem aktywacji i nigdy nie jest nadpisywana spotem.
-        if let Some(p) = pota {
-            app.entry.pota = p;
-        }
-        if let Some(s) = sota {
-            app.entry.sota = s;
-        }
+        // F-19/F-08: spot opisuje stację *spotowaną*, więc jej referencje (tag API
+        // POTA/SOTA albo komentarz) trafiają do pól korespondenta; pole bez referencji
+        // jest czyszczone. Referencja własnej stacji jest kontekstem aktywacji i nigdy
+        // nie jest nadpisywana spotem.
+        app.set_counterpart_award_refs(pota, sota);
     }
 }
 
@@ -889,6 +901,7 @@ fn add_cluster_from_dialog(app: &mut SpLogApp) -> bool {
 fn render_spot_settings(
     ui: &mut egui::Ui,
     settings: &mut ClusterSpotSettings,
+    award_error: Option<&(crate::cluster::award_spots::AwardProgram, String)>,
     lang: crate::core::i18n::Language,
 ) -> bool {
     let mut changed = false;
@@ -934,12 +947,88 @@ fn render_spot_settings(
             .size(10.0)
             .color(ui.palette().text_muted),
     );
+    ui.separator();
+    ui.label(egui::RichText::new(tr(key::CLUSTER_AWARD_SPOTS_HEADING, lang)).strong());
+    changed |= ui
+        .checkbox(&mut settings.pota_spots, tr(key::CLUSTER_AWARD_POTA, lang))
+        .changed();
+    changed |= ui
+        .checkbox(&mut settings.sota_spots, tr(key::CLUSTER_AWARD_SOTA, lang))
+        .changed();
+    ui.label(tr(key::CLUSTER_AWARD_INTERVAL, lang));
+    changed |= ui
+        .add(
+            egui::DragValue::new(&mut settings.award_poll_secs)
+                .range(ClusterSpotSettings::AWARD_POLL_RANGE),
+        )
+        .changed();
+    ui.label(
+        egui::RichText::new(
+            Msg::new(key::CLUSTER_AWARD_HINT)
+                .arg("min", crate::cluster::award_spots::MIN_POLL_INTERVAL_SECS)
+                .arg("timeout", crate::cluster::award_spots::REQUEST_TIMEOUT_SECS)
+                .text(lang),
+        )
+        .size(10.0)
+        .color(ui.palette().text_muted),
+    );
+    if let Some((program, error)) = award_error {
+        ui.colored_label(
+            ui.palette().warning,
+            Msg::new(key::CLUSTER_AWARD_FAILED)
+                .arg("service", program.label())
+                .arg("err", error)
+                .text(lang),
+        );
+    }
     changed
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tagged_spot(
+        comment: &str,
+        award: Option<(crate::cluster::award_spots::AwardProgram, &str)>,
+    ) -> DxSpot {
+        DxSpot {
+            spotter: "N0TST".to_string(),
+            frequency_khz: 14_062.0,
+            dx_call: "K0TST".to_string(),
+            comment: comment.to_string(),
+            time_utc: "1421".to_string(),
+            band: "20m".to_string(),
+            is_ft8: false,
+            is_skimmer: false,
+            received_at: 0,
+            coords: None,
+            award: award.map(
+                |(program, reference)| crate::cluster::award_spots::SpotAward {
+                    program,
+                    reference: reference.to_string(),
+                },
+            ),
+        }
+    }
+
+    #[test]
+    fn award_tag_wins_over_the_comment_and_dual_activations_keep_both() {
+        use crate::cluster::award_spots::AwardProgram;
+        // Tag z API POTA ma pierwszeństwo przed komentarzem.
+        let spot = tagged_spot("POTA US-9999 typo", Some((AwardProgram::Pota, "US-0001")));
+        assert_eq!(spot_award_refs(&spot), (Some("US-0001".to_string()), None));
+        // Podwójna aktywacja: SOTA z tagu, POTA z komentarza.
+        let dual = tagged_spot("also POTA K-1234", Some((AwardProgram::Sota, "W7O/CN-001")));
+        assert_eq!(
+            spot_award_refs(&dual),
+            (Some("K-1234".to_string()), Some("W7O/CN-001".to_string()))
+        );
+        // Spot z Telnetu: wyłącznie komentarz.
+        let plain = tagged_spot("CQ POTA SP-0123", None);
+        assert_eq!(spot_award_refs(&plain), (Some("SP-0123".to_string()), None));
+        assert_eq!(spot_award_refs(&tagged_spot("599 tu", None)), (None, None));
+    }
 
     #[test]
     fn test_extract_pota_sota() {

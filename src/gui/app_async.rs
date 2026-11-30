@@ -335,12 +335,13 @@ impl SpLogApp {
 
     /// Odbiór zdarzeń i spotów z klastra DX Telnet
     pub fn poll_cluster_events(&mut self) {
-        let events: Vec<ClusterEvent> = self
+        let mut events: Vec<ClusterEvent> = self
             .cluster
             .event_rx
             .as_ref()
             .map(|rx| rx.try_iter().collect())
             .unwrap_or_default();
+        events.extend(self.poll_award_spots());
         for evt in events {
             match evt {
                 ClusterEvent::Connected { addr, login } => {
@@ -381,7 +382,11 @@ impl SpLogApp {
                             && (s.frequency_khz - spot.frequency_khz).abs() < 2.0
                     });
                     if let Some(index) = previous {
-                        self.cluster.spots.remove(index);
+                        let replaced = self.cluster.spots.remove(index);
+                        // Spot z Telnetu nie gubi tagu POTA/SOTA tej samej aktywacji (F-08).
+                        if spot.award.is_none() {
+                            spot.award = replaced.award;
+                        }
                         self.show_spot_on_sdr(&spot);
                         self.cluster.spots.insert(0, spot);
                     } else {
@@ -460,6 +465,54 @@ impl SpLogApp {
         }
 
         self.prune_cluster_spots(jiff::Timestamp::now().as_second());
+    }
+
+    /// F-08: uruchamia, zatrzymuje albo przestawia poller spotów POTA/SOTA według ustawień
+    /// spotów i zwraca spoty zebrane od ostatniej klatki jako zdarzenia klastra. Sprawdzenie
+    /// jest tanie (porównanie ustawień); sieć obsługuje zadanie pollera.
+    fn poll_award_spots(&mut self) -> Vec<ClusterEvent> {
+        use crate::cluster::award_spots::{AwardSpotConfig, AwardSpotEvent, AwardSpotPoller};
+        let wanted = self.config.cluster_spots.award_spot_config();
+        let running = self
+            .cluster
+            .award_poller
+            .as_ref()
+            .map(AwardSpotPoller::config);
+        if running != Some(wanted).filter(AwardSpotConfig::is_enabled) {
+            // Upuszczenie starego pollera zatrzymuje jego zadanie.
+            self.cluster.award_poller = None;
+            self.cluster.award_last_error = None;
+            if wanted.is_enabled() {
+                self.cluster.award_poller = Some(AwardSpotPoller::spawn(wanted));
+            }
+        }
+        let Some(poller) = self.cluster.award_poller.as_ref() else {
+            return Vec::new();
+        };
+        let mut spots = Vec::new();
+        for event in poller.drain() {
+            match event {
+                AwardSpotEvent::Spots {
+                    program,
+                    spots: batch,
+                } => {
+                    if self
+                        .cluster
+                        .award_last_error
+                        .as_ref()
+                        .is_some_and(|(failed, _)| *failed == program)
+                    {
+                        self.cluster.award_last_error = None;
+                    }
+                    spots.extend(batch.into_iter().map(ClusterEvent::Spot));
+                }
+                AwardSpotEvent::Failed { program, error } => {
+                    log::warn!("{} spots not fetched: {error}", program.label());
+                    self.cluster.award_last_error = Some((program, error.to_string()));
+                }
+            }
+        }
+        spots
     }
 
     /// Usuwa spoty starsze niż limit z ustawień i przycina listę do limitu liczby.

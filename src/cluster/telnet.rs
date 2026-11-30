@@ -32,6 +32,10 @@ pub struct DxSpot {
     /// Nie są częścią formatu spotu (REST, zapis), stąd `serde(skip)`.
     #[serde(skip)]
     pub coords: Option<[f64; 2]>,
+    /// Program dyplomowy i referencja aktywacji spotu z API POTA/SOTA (F-08). Nie jest
+    /// częścią formatu spotu (REST, zapis), stąd `serde(skip)`.
+    #[serde(skip)]
+    pub award: Option<crate::cluster::award_spots::SpotAward>,
 }
 
 #[derive(Debug, Clone)]
@@ -502,6 +506,7 @@ pub fn parse_dx_spot(line: &str) -> Option<DxSpot> {
         is_skimmer,
         received_at: jiff::Timestamp::now().as_second(),
         coords: None,
+        award: None,
     })
 }
 

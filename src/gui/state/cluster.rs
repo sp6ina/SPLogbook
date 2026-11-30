@@ -68,6 +68,10 @@ pub struct ClusterState {
     pub event_rx: Option<std::sync::mpsc::Receiver<ClusterEvent>>,
     pub stop_tx: Option<tokio::sync::watch::Sender<bool>>,
     pub cmd_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    /// F-08: poller spotów POTA/SOTA działający według ustawień spotów.
+    pub award_poller: Option<crate::cluster::award_spots::AwardSpotPoller>,
+    /// F-08: ostatni błąd pobrania spotów (usługa, opis), czyszczony po udanym pobraniu.
+    pub award_last_error: Option<(crate::cluster::award_spots::AwardProgram, String)>,
 }
 
 impl Default for ClusterState {
@@ -92,6 +96,8 @@ impl Default for ClusterState {
             event_rx: None,
             stop_tx: None,
             cmd_tx: None,
+            award_poller: None,
+            award_last_error: None,
         }
     }
 }

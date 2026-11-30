@@ -825,6 +825,7 @@ impl SpLogApp {
                 is_skimmer: false,
                 received_at: jiff::Timestamp::now().as_second(),
                 coords: None,
+                award: None,
             };
             self.locate_spot(&mut spot);
             self.cluster.spots.insert(0, spot);

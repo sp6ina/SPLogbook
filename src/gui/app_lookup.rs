@@ -592,6 +592,23 @@ impl SpLogApp {
         }
     }
 
+    /// F-08 (tryb Hunter): referencje POTA/SOTA **korespondenta** ze spotu — z tagu API
+    /// POTA/SOTA albo z komentarza. Spot opisuje stację spotowaną, więc pola korespondenta
+    /// dostają jej referencje (puste, gdy spot ich nie ma — poprzednia stacja nie zostawia
+    /// swojego parku). Własne referencje (`my_refs`) to kontekst aktywacji Park-to-Park /
+    /// Summit-to-Summit i nigdy nie są zmieniane spotem.
+    pub fn apply_spot_award_refs(&mut self, spot: &DxSpot) {
+        let (pota, sota) = crate::gui::cluster_panel::spot_award_refs(spot);
+        self.set_counterpart_award_refs(pota, sota);
+    }
+
+    /// Referencje POTA/SOTA korespondenta po wyborze spotu; brak referencji czyści pole.
+    /// Nie dotyka własnych referencji (`my_refs`).
+    pub fn set_counterpart_award_refs(&mut self, pota: Option<String>, sota: Option<String>) {
+        self.entry.pota = pota.unwrap_or_default();
+        self.entry.sota = sota.unwrap_or_default();
+    }
+
     /// Czyści cache odznak spotów klastra po zmianie stanu nagród (nowe/usunięte QSO)
     /// i zleca przeliczenie wyróżnień znaków w WSJT-X.
     pub fn invalidate_cluster_badges(&mut self) {

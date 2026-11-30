@@ -5181,7 +5181,144 @@ fn s9_spot(call: &str, frequency_khz: f64, comment: &str) -> crate::cluster::tel
         is_skimmer: false,
         received_at: jiff::Timestamp::now().as_second(),
         coords: None,
+        award: None,
     }
+}
+
+fn f08_award_spot(
+    call: &str,
+    frequency_khz: f64,
+    program: crate::cluster::award_spots::AwardProgram,
+    reference: &str,
+) -> crate::cluster::telnet::DxSpot {
+    let mut spot = s9_spot(
+        call,
+        frequency_khz,
+        &format!("{} {reference} CW", program.label()),
+    );
+    spot.award = Some(crate::cluster::award_spots::SpotAward {
+        program,
+        reference: reference.to_string(),
+    });
+    spot
+}
+
+/// F-08 (Hunter, P2P/S2S): kliknięcie spotu POTA/SOTA na liście klastra wpisuje
+/// referencję korespondenta, a własne referencje aktywacji pozostają nietknięte; spot bez
+/// referencji czyści pola korespondenta poprzedniej stacji.
+#[tokio::test]
+async fn f08_spot_click_fills_the_counterpart_refs_and_never_touches_my_refs() {
+    use crate::cluster::award_spots::AwardProgram;
+    let (_dir, mut app) = s7_app();
+    app.entry.my_refs.pota = "PL-0100".to_string();
+    app.entry.my_refs.sota = "SP/BZ-010".to_string();
+    app.cluster.spots = vec![
+        f08_award_spot("K0TST", 14_062.0, AwardProgram::Pota, "US-0001"),
+        f08_award_spot("W7TST/P", 14_063.0, AwardProgram::Sota, "W7O/CN-001"),
+        s9_spot("SP9ABC", 14_025.0, "CQ"),
+    ];
+    let spots = app.cluster.spots.clone();
+    let labels: Vec<String> = spots
+        .iter()
+        .map(|spot| format!("{}{}", spot.dx_call, app.cluster_spot_badge(spot).suffix()))
+        .collect();
+    let ctx = egui::Context::default();
+    let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| {
+        crate::gui::cluster_panel::render_cluster_body(app, ui);
+    };
+    // Pole wyszukiwania klastra zawęża listę do klikanej stacji.
+    let mut click = |app: &mut SpLogApp, index: usize| {
+        app.cluster.search_query = spots[index].dx_call.clone();
+        s17g_warm_up(&ctx, app, &mut draw);
+        s17g_click_text(&ctx, app, &labels[index], 0, &mut draw);
+    };
+
+    click(&mut app, 0);
+    assert_eq!(app.entry.callsign, "K0TST");
+    assert_eq!(app.entry.pota, "US-0001");
+    assert_eq!(app.entry.sota, "");
+
+    click(&mut app, 1);
+    assert_eq!(app.entry.callsign, "W7TST/P");
+    assert_eq!(app.entry.sota, "W7O/CN-001");
+    assert_eq!(
+        app.entry.pota, "",
+        "the previous station's park is not kept"
+    );
+
+    click(&mut app, 2);
+    assert_eq!(app.entry.callsign, "SP9ABC");
+    assert_eq!((app.entry.pota.as_str(), app.entry.sota.as_str()), ("", ""));
+
+    assert_eq!(app.entry.my_refs.pota, "PL-0100");
+    assert_eq!(app.entry.my_refs.sota, "SP/BZ-010");
+
+    // QSY z Bandmapy wypełnia pola korespondenta tak samo.
+    app.apply_spot_award_refs(&spots[0]);
+    assert_eq!(app.entry.pota, "US-0001");
+    assert_eq!(app.entry.my_refs.pota, "PL-0100");
+
+    // Zapis QSO: referencje korespondenta i własne trafiają do właściwych pól ADIF.
+    click(&mut app, 0);
+    let qso = app.draft_qso_from_entry();
+    assert_eq!(qso.pota_ref.as_deref(), Some("US-0001"));
+    assert_eq!(qso.my_pota_ref.as_deref(), Some("PL-0100"));
+    assert_eq!(qso.my_sota_ref.as_deref(), Some("SP/BZ-010"));
+    assert_eq!(qso.sota_ref, None);
+}
+
+/// F-08: spoty z API trafiają na listę klastra; ponowny spot tej samej aktywacji z Telnetu
+/// (bez tagu) nie gubi tagu dyplomu.
+#[test]
+fn f08_a_telnet_respot_keeps_the_award_tag_of_the_activation() {
+    use crate::cluster::award_spots::AwardProgram;
+    let (_dir, mut app) = s7_app();
+    app.solar.band_alert_enabled = false;
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.cluster.event_rx = Some(rx);
+    let tagged = f08_award_spot("K0TST", 14_062.0, AwardProgram::Pota, "US-0001");
+    let telnet = s9_spot("K0TST", 14_062.5, "tnx park");
+    tx.send(crate::cluster::telnet::ClusterEvent::Spot(tagged))
+        .unwrap();
+    tx.send(crate::cluster::telnet::ClusterEvent::Spot(telnet))
+        .unwrap();
+    app.poll_cluster_events();
+    assert_eq!(app.cluster.spots.len(), 1);
+    let spot = &app.cluster.spots[0];
+    assert_eq!(spot.comment, "tnx park");
+    assert_eq!(
+        spot.award.as_ref().map(|a| a.reference.as_str()),
+        Some("US-0001")
+    );
+    assert_eq!(
+        crate::gui::cluster_panel::spot_award_refs(spot),
+        (Some("US-0001".to_string()), None)
+    );
+}
+
+/// F-08: poller jest domyślnie wyłączony (także dla starych konfiguracji), a odstęp nigdy
+/// nie spada poniżej minuty.
+#[test]
+fn f08_award_spot_polling_is_off_by_default_and_never_faster_than_a_minute() {
+    let defaults = crate::core::station::ClusterSpotSettings::default();
+    assert!(!defaults.award_spot_config().is_enabled());
+    let old: crate::core::station::ClusterSpotSettings =
+        serde_json::from_str(r#"{"max_age_minutes":30,"tune_sets_mode":true}"#).unwrap();
+    assert!(!old.pota_spots && !old.sota_spots);
+    assert_eq!(old.max_age_minutes, 30);
+    let mut fast = defaults;
+    fast.pota_spots = true;
+    fast.award_poll_secs = 5;
+    assert_eq!(
+        fast.award_spot_config().interval(),
+        std::time::Duration::from_secs(60)
+    );
+    assert_eq!(fast.award_spot_config().interval_secs, 60);
+
+    // Wyłączony poller nie startuje: obsługa zdarzeń klastra niczego nie uruchamia.
+    let (_dir, mut app) = s7_app();
+    app.poll_cluster_events();
+    assert!(app.cluster.award_poller.is_none());
 }
 
 #[tokio::test]

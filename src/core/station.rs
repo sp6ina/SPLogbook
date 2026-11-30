@@ -893,6 +893,12 @@ pub struct ClusterSpotSettings {
     pub rotor_follows_spot: bool,
     /// Spoty z bieżącego pasma trafiają na panoramę odbiornika SDR (TCI, FlexRadio).
     pub show_on_sdr: bool,
+    /// F-08: spoty aktywacji POTA z publicznego API (domyślnie wyłączone).
+    pub pota_spots: bool,
+    /// F-08: spoty aktywacji SOTA z SOTAwatch (domyślnie wyłączone).
+    pub sota_spots: bool,
+    /// F-08: odstęp odpytywania API spotów w sekundach, najmniej 60.
+    pub award_poll_secs: u32,
 }
 
 impl Default for ClusterSpotSettings {
@@ -904,12 +910,30 @@ impl Default for ClusterSpotSettings {
             tune_sets_split: true,
             rotor_follows_spot: false,
             show_on_sdr: false,
+            pota_spots: false,
+            sota_spots: false,
+            award_poll_secs: 120,
         }
     }
 }
 
 impl ClusterSpotSettings {
     pub const AGE_RANGE: std::ops::RangeInclusive<u32> = 5..=360;
+    pub const AWARD_POLL_RANGE: std::ops::RangeInclusive<u32> =
+        crate::cluster::award_spots::MIN_POLL_INTERVAL_SECS
+            ..=crate::cluster::award_spots::MAX_POLL_INTERVAL_SECS;
+
+    /// Ustawienia pollera spotów POTA/SOTA (F-08); odstęp nigdy poniżej minuty.
+    pub fn award_spot_config(&self) -> crate::cluster::award_spots::AwardSpotConfig {
+        crate::cluster::award_spots::AwardSpotConfig {
+            pota: self.pota_spots,
+            sota: self.sota_spots,
+            interval_secs: self.award_poll_secs.clamp(
+                *Self::AWARD_POLL_RANGE.start(),
+                *Self::AWARD_POLL_RANGE.end(),
+            ),
+        }
+    }
     pub const COUNT_RANGE: std::ops::RangeInclusive<usize> = 50..=5000;
 
     /// Wiek spotu w sekundach po przycięciu do dozwolonego zakresu.

@@ -406,7 +406,7 @@ pub fn render_bandmap_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
     ui.add_space(8.0);
     ui.label(egui::RichText::new(tr(key::BANDMAP_ACTIVE_STATIONS_HEADING, lang)).strong());
 
-    let mut tune_target: Option<(u64, String)> = None;
+    let mut tune_target: Option<(u64, crate::cluster::telnet::DxSpot)> = None;
 
     egui::ScrollArea::vertical()
         .max_height(140.0)
@@ -445,7 +445,7 @@ pub fn render_bandmap_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                 .button(egui::RichText::new("QSY 📻").color(palette.success))
                                 .clicked()
                             {
-                                tune_target = Some((spot_hz, spot.dx_call.clone()));
+                                tune_target = Some((spot_hz, spot.clone()));
                             }
                             ui.end_row();
                         }
@@ -453,10 +453,12 @@ pub fn render_bandmap_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 });
         });
 
-    if let Some((freq_hz, call)) = tune_target {
+    if let Some((freq_hz, spot)) = tune_target {
         app.set_vfo_frequency(freq_hz);
-        app.entry.callsign = call;
+        app.entry.callsign.clone_from(&spot.dx_call);
         app.on_callsign_changed();
+        // F-08: referencje POTA/SOTA spotowanej stacji trafiają do pól korespondenta.
+        app.apply_spot_award_refs(&spot);
         app.focus_qso_entry();
     }
 }

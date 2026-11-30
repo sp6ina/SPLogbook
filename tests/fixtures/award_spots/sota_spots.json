@@ -1,0 +1,47 @@
+[
+  {
+    "id": 800001,
+    "userID": 0,
+    "timeStamp": "2026-11-29T13:05:12",
+    "comments": "QRV now, 2 S2S welcome",
+    "callsign": "N0TST",
+    "associationCode": "W7O",
+    "summitCode": "CN-001",
+    "activatorCallsign": "w7tst/p",
+    "activatorName": "Test",
+    "frequency": "14.062",
+    "mode": "cw",
+    "summitDetails": "Synthetic Peak, 1200m, 10 Points",
+    "highlightColor": null
+  },
+  {
+    "id": 800002,
+    "userID": 0,
+    "timeStamp": "2026-11-29T13:01:00",
+    "comments": "",
+    "callsign": "SP9TST",
+    "associationCode": "SP",
+    "summitCode": "BZ-001",
+    "activatorCallsign": "SP9TST/P",
+    "activatorName": "Test",
+    "frequency": "145.500",
+    "mode": "fm",
+    "summitDetails": "Testowy Szczyt, 1000m, 6 Points",
+    "highlightColor": null
+  },
+  {
+    "id": 800003,
+    "userID": 0,
+    "timeStamp": "2026-11-29T12:59:00",
+    "comments": "QRT",
+    "callsign": "N0TST",
+    "associationCode": "W7O",
+    "summitCode": "CN-002",
+    "activatorCallsign": "W7TST/P",
+    "activatorName": "Test",
+    "frequency": "",
+    "mode": "cw",
+    "summitDetails": "No frequency, must be dropped",
+    "highlightColor": null
+  }
+]

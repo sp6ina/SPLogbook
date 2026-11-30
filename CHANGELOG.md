@@ -61,6 +61,13 @@ releases.
   restores exactly the stored plan and sends only the batches that have not gone out;
   accepted batches are never sent again, and a plan whose remaining QSOs another plan has
   already sent is refused instead of uploading them twice.
+- **POTA / SOTA spots (Hunter)** — optional, off by default: activator spots from the public
+  POTA API (`api.pota.app/spot/activator`) and SOTAwatch join the cluster list and the band
+  map with their park or summit reference. At most one request per service every 60 s or
+  less often (configurable), a 10 s timeout, fixed HTTPS addresses without redirects and a
+  response size limit. Clicking a spot (cluster, band map) fills in the other station's
+  POTA/SOTA reference and clears the previous station's; your own activation references
+  (Park-to-Park, Summit-to-Summit) are never changed by a spot.
 - **Contest sessions** — score, multipliers, rate, dupes and Cabrillo cover only the QSOs of
   the session; sent exchange per contest; Cabrillo 3.0 categories and header fields per the
   WWROF specification; IARU HF scoring by ITU zones and HQ stations.
