@@ -58,8 +58,10 @@ jobs:
 
       - name: Run unit and security tests
         run: |
+          set -o pipefail
           cargo +stable fmt --all -- --check
           cargo +stable check --workspace --all-targets --all-features
+          cargo +stable clippy --workspace --all-targets --all-features -- -D warnings
           cargo +stable test cloud::updater
           cargo +stable test archive_
           cargo +stable test updater_install_flattens_single_root_directory_on_linux
@@ -71,6 +73,11 @@ jobs:
             echo "::error file=src/lib.rs,line=1::Tests failed: $ERR_MSG"
             exit 1
           }
+
+      - name: Security audit
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit
 
       - name: Compile release binary
         run: cargo build --release
@@ -1864,6 +1871,7 @@ jobs:
     # (any branch, any dry_run value) skips this job, so the signing secret is never read.
     if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
     runs-on: ubuntu-latest
+    environment: release
     permissions:
       contents: write
     steps:
