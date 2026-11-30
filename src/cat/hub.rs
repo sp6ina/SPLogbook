@@ -939,20 +939,32 @@ impl RigHub {
                 }
             }
             RigCommand::SendCw(text) => {
-                // Tekst CW kluczuje nadajnik (enkoder radia sam przechodzi na TX): wolno go
-                // wysłać tylko wtedy, gdy arbiter przyjąłby żądanie nadawania tego radia
-                // (Idle albo to radio już jest właścicielem TX). Inne radio nadające,
-                // trwające żądanie lub stan Unknown blokują tekst. `StopCw` nie jest blokowane.
-                self.tx_arbiter.can_request(&target_rig)?;
-                handle
+                // Tekst CW kluczuje nadajnik (enkoder radia sam przechodzi na TX): dzierżawa
+                // w arbitrze blokuje jednocześnie PTT i kluczowanie z innego radia. Dzierżawa
+                // wygasa po szacowanym czasie nadania, więc awaria klucza nie blokuje stacji.
+                let wpm = 12;
+                let duration = crate::cat::morse::estimated_duration(&text, wpm)
+                    .clamp(Duration::from_secs(2), Duration::from_secs(300));
+                self.tx_arbiter.begin_cw(&target_rig, duration)?;
+                let result = handle
                     .execute(
                         cmd.command_id,
                         cmd.target,
                         RigCommand::SendCw(text),
                         cmd.deadline,
                     )
-                    .await
-                    .map_err(RigHubError::Service)
+                    .await;
+                if result.is_err() {
+                    self.tx_arbiter.end_cw(&target_rig);
+                }
+                result.map_err(RigHubError::Service)
+            }
+            RigCommand::StopCw => {
+                let result = handle
+                    .execute(cmd.command_id, cmd.target, RigCommand::StopCw, cmd.deadline)
+                    .await;
+                self.tx_arbiter.end_cw(&target_rig);
+                result.map_err(RigHubError::Service)
             }
             other_cmd => {
                 // Komendy niemutujące PTT są przesyłane bezpośrednio do sesji
@@ -962,6 +974,20 @@ impl RigHub {
                     .map_err(RigHubError::Service)
             }
         }
+    }
+
+    /// Rezerwuje TX dla lokalnego kluczowania CW (WinKeyer/DTR) na czas `duration`.
+    pub fn begin_local_cw(
+        &mut self,
+        rig_id: &RigId,
+        duration: Duration,
+    ) -> Result<(), TxArbiterError> {
+        self.tx_arbiter.begin_cw(rig_id, duration)
+    }
+
+    /// Kończy dzierżawę lokalnego kluczowania CW.
+    pub fn end_local_cw(&mut self, rig_id: &RigId) {
+        self.tx_arbiter.end_cw(rig_id);
     }
 
     /// Bezpieczna resynchronizacja arbitra TX ze stanu [`TxArbiterState::Unknown`] do [`TxArbiterState::Idle`].
@@ -1082,6 +1108,18 @@ impl RigHub {
             } else {
                 now
             };
+            let cmd_id = self.next_command_id();
+            if self.tx_arbiter.cw_lease_rig() == Some(&owner) {
+                let _ = handle
+                    .execute(
+                        cmd_id,
+                        RigTarget::rig_only(owner.clone()),
+                        RigCommand::StopCw,
+                        release_deadline,
+                    )
+                    .await;
+                self.tx_arbiter.end_cw(&owner);
+            }
             let cmd_id = self.next_command_id();
             let _ = handle
                 .execute(

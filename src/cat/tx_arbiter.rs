@@ -281,6 +281,15 @@ pub struct TxArbiter {
     state: TxArbiterState,
     unknown_since: Option<tokio::time::Instant>,
     generation: u64,
+    /// Dzierżawa kluczowania CW: radio może nadawać tekstem, choć arbiter nie jest w `Owned`.
+    cw_lease: Option<CwLease>,
+}
+
+/// Dzierżawa kluczowania CW z automatycznym wygaśnięciem.
+#[derive(Debug, Clone)]
+struct CwLease {
+    rig_id: RigId,
+    until: tokio::time::Instant,
 }
 
 impl Default for TxArbiter {
@@ -296,6 +305,7 @@ impl TxArbiter {
             state: TxArbiterState::Idle,
             unknown_since: None,
             generation: 0,
+            cw_lease: None,
         }
     }
 
@@ -345,8 +355,81 @@ impl TxArbiter {
         }
     }
 
+    /// Aktywna (niewygasła) dzierżawa CW.
+    fn active_cw_lease(&self) -> Option<&CwLease> {
+        self.cw_lease
+            .as_ref()
+            .filter(|lease| lease.until > tokio::time::Instant::now())
+    }
+
+    /// Radio aktualnie kluczujące CW, jeśli dzierżawa jest aktywna.
+    pub fn cw_lease_rig(&self) -> Option<&RigId> {
+        self.active_cw_lease().map(|lease| &lease.rig_id)
+    }
+
+    /// Rozpoczyna dzierżawę kluczowania CW dla wskazanego radia.
+    ///
+    /// Dzierżawa nie zmienia stanu maszyny (`Idle`/`Owned`), lecz blokuje jednocześnie
+    /// żądania PTT oraz kluczowanie z innego radia. Wygasa po `duration`, więc awaria
+    /// klucza nie blokuje stacji na stałe.
+    pub fn begin_cw(
+        &mut self,
+        rig_id: &RigId,
+        duration: std::time::Duration,
+    ) -> Result<(), TxArbiterError> {
+        if let Some(other) = self.active_cw_lease().map(|lease| lease.rig_id.clone())
+            && &other != rig_id
+        {
+            return Err(TxArbiterError::Busy {
+                current_owner: other,
+            });
+        }
+        match &self.state {
+            TxArbiterState::Idle => {}
+            TxArbiterState::Owned { rig_id: owner, .. } => {
+                if owner != rig_id {
+                    return Err(TxArbiterError::Busy {
+                        current_owner: owner.clone(),
+                    });
+                }
+            }
+            TxArbiterState::Unknown { reason, .. } => {
+                return Err(TxArbiterError::StateUnknown {
+                    reason: reason.clone(),
+                });
+            }
+            TxArbiterState::Requesting { rig_id: other, .. }
+            | TxArbiterState::Releasing { rig_id: other, .. } => {
+                return Err(TxArbiterError::Busy {
+                    current_owner: other.clone(),
+                });
+            }
+        }
+        self.cw_lease = Some(CwLease {
+            rig_id: rig_id.clone(),
+            until: tokio::time::Instant::now() + duration,
+        });
+        Ok(())
+    }
+
+    /// Kończy dzierżawę CW wskazanego radia (np. po `StopCw` albo błędzie wysyłki).
+    pub fn end_cw(&mut self, rig_id: &RigId) {
+        if self
+            .cw_lease
+            .as_ref()
+            .is_some_and(|lease| &lease.rig_id == rig_id)
+        {
+            self.cw_lease = None;
+        }
+    }
+
     /// Sprawdza, czy wskazane radio może ubiegać się o nadawanie.
     pub fn can_request(&self, rig_id: &RigId) -> Result<(), TxArbiterError> {
+        if let Some(owner) = self.active_cw_lease().map(|lease| lease.rig_id.clone()) {
+            return Err(TxArbiterError::Busy {
+                current_owner: owner,
+            });
+        }
         match &self.state {
             TxArbiterState::Idle => Ok(()),
             TxArbiterState::Requesting {
@@ -382,6 +465,11 @@ impl TxArbiter {
         rig_id: RigId,
         command_id: RigCommandId,
     ) -> Result<(), TxArbiterError> {
+        if let Some(owner) = self.active_cw_lease().map(|lease| lease.rig_id.clone()) {
+            return Err(TxArbiterError::Busy {
+                current_owner: owner,
+            });
+        }
         match &self.state {
             TxArbiterState::Idle => {
                 self.state = TxArbiterState::Requesting { rig_id, command_id };
@@ -755,13 +843,14 @@ impl TxArbiter {
     /// Obejmuje `Owned`, `Requesting`, `Releasing` oraz `Unknown` (z radiem lub bez),
     /// ponieważ w tych stanach nadajnik może być załączony. `Idle` nie wymaga żadnej komendy.
     pub fn emergency_release_target(&self) -> Option<RigId> {
-        match &self.state {
+        let from_state = match &self.state {
             TxArbiterState::Owned { rig_id, .. }
             | TxArbiterState::Requesting { rig_id, .. }
             | TxArbiterState::Releasing { rig_id, .. } => Some(rig_id.clone()),
             TxArbiterState::Unknown { rig_id, .. } => rig_id.clone(),
             TxArbiterState::Idle => None,
-        }
+        };
+        from_state.or_else(|| self.active_cw_lease().map(|lease| lease.rig_id.clone()))
     }
 }
 
@@ -843,5 +932,47 @@ mod tests {
         assert!(arbiter.allows_emergency_release(&rig));
         assert!(arbiter.allows_emergency_release(&other));
         assert_eq!(arbiter.emergency_release_target(), None);
+    }
+
+    #[test]
+    fn cw_lease_blocks_ptt_and_other_rigs() {
+        let rig = RigId::new("RIG_CW").unwrap();
+        let other = RigId::new("RIG_OTHER").unwrap();
+        let mut arbiter = TxArbiter::new();
+
+        arbiter
+            .begin_cw(&rig, std::time::Duration::from_secs(30))
+            .unwrap();
+        assert_eq!(arbiter.cw_lease_rig(), Some(&rig));
+        assert!(
+            arbiter
+                .begin_request(other.clone(), RigCommandId::new(1))
+                .is_err()
+        );
+        assert!(
+            arbiter
+                .begin_cw(&other, std::time::Duration::from_secs(5))
+                .is_err()
+        );
+        assert_eq!(arbiter.emergency_release_target().as_ref(), Some(&rig));
+
+        arbiter.end_cw(&rig);
+        assert_eq!(arbiter.cw_lease_rig(), None);
+        assert!(arbiter.begin_request(other, RigCommandId::new(2)).is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cw_lease_expires_without_stop() {
+        let rig = RigId::new("RIG_CW_EXPIRY").unwrap();
+        let other = RigId::new("RIG_CW_OTHER").unwrap();
+        let mut arbiter = TxArbiter::new();
+
+        arbiter
+            .begin_cw(&rig, std::time::Duration::from_secs(5))
+            .unwrap();
+        tokio::time::advance(std::time::Duration::from_secs(6)).await;
+
+        assert_eq!(arbiter.cw_lease_rig(), None);
+        assert!(arbiter.begin_request(other, RigCommandId::new(3)).is_ok());
     }
 }

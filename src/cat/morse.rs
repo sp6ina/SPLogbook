@@ -76,6 +76,15 @@ pub fn unit(wpm: u8) -> Duration {
     Duration::from_micros(1_200_000 / u64::from(wpm.clamp(MIN_WPM, MAX_WPM)))
 }
 
+/// Szacowany czas nadania tekstu przy wskazanej prędkości (co najmniej jedna jednostka).
+///
+/// Służy do wyznaczenia bezpiecznego czasu dzierżawy TX dla kluczowania CW. Znaki bez
+/// kodu Morse'a są pomijane, tak samo jak przy rzeczywistym kluczowaniu.
+pub fn estimated_duration(text: &str, wpm: u8) -> Duration {
+    let units: u32 = keying_steps(text).iter().map(|step| step.units).sum();
+    unit(wpm) * units.max(1)
+}
+
 /// Jeden krok kluczowania: klucz wciśnięty albo zwolniony przez `units` jednostek.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyStep {

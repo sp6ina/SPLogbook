@@ -531,6 +531,24 @@ impl CatRuntime {
         });
     }
 
+    /// Rezerwuje TX dla lokalnego kluczowania CW (WinKeyer/DTR) na czas trwania tekstu.
+    ///
+    /// Zwraca błąd, gdy inne radio jest właścicielem TX albo stan TX jest nieznany.
+    pub async fn begin_local_cw(
+        &self,
+        target_rig: &RigId,
+        duration: Duration,
+    ) -> Result<(), crate::cat::tx_arbiter::TxArbiterError> {
+        let mut hub = self.hub.lock().await;
+        hub.begin_local_cw(target_rig, duration)
+    }
+
+    /// Kończy dzierżawę lokalnego kluczowania CW.
+    pub async fn end_local_cw(&self, target_rig: &RigId) {
+        let mut hub = self.hub.lock().await;
+        hub.end_local_cw(target_rig);
+    }
+
     /// Bezpiecznie i asynchronicznie żąda załączenia nadawania (PTT on) z potwierdzeniem z [crate::cat::tx_arbiter::TxArbiter].
     pub async fn request_tx_confirmed(
         &self,
