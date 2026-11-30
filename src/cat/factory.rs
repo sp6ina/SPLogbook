@@ -147,6 +147,7 @@ impl RigBackendFactory {
                     KenwoodTransportConfig::Lan { host, port } => {
                         let mut lan_cfg = KenwoodLanConfig::new(host);
                         lan_cfg.port = *port;
+                        lan_cfg.model_id = Some(profile.model_id.to_string());
                         let backend = KenwoodBackend::new_lan(lan_cfg, profile);
                         Ok(Box::new(backend))
                     }

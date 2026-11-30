@@ -858,15 +858,9 @@ impl RigBackend for KenwoodBackend {
                 self.state.ptt = false;
             }
 
-            // Zamknięcie transportu KNS LAN lub portu szeregowego
+            // Zamknięcie transportu KNS LAN lub portu szeregowego. KNS nie dokumentuje
+            // komendy rozłączenia, więc zamykamy samo gniazdo.
             if let Some(mut transport) = self.transport.take() {
-                if self.lan_config.is_some() {
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(200),
-                        transport.write_all(b"##BY;\r\n"),
-                    )
-                    .await;
-                }
                 transport.close().await;
             }
 

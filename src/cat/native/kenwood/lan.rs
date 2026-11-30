@@ -41,6 +41,8 @@ pub struct KenwoodLanConfig {
     pub write_timeout: Duration,
     /// Maksymalny rozmiar bufora odbiorczego.
     pub max_buffer_size: usize,
+    /// Identyfikator modelu radia; wybiera składnię logowania KNS.
+    pub model_id: Option<String>,
 }
 
 impl std::fmt::Debug for KenwoodLanConfig {
@@ -70,6 +72,47 @@ impl KenwoodLanConfig {
             read_timeout: Duration::from_millis(1000),
             write_timeout: Duration::from_millis(1000),
             max_buffer_size: 4096,
+            model_id: None,
+        }
+    }
+
+    /// Ustawia model radia, aby dobrać składnię logowania `##ID`.
+    pub fn with_model(mut self, model_id: impl Into<String>) -> Self {
+        self.model_id = Some(model_id.into());
+        self
+    }
+
+    /// Buduje komendę logowania zgodnie z dokumentacją modelu.
+    ///
+    /// TS-890S: `##ID` + typ konta (0 = administrator, 1 = użytkownik) + 2-cyfrowa
+    /// długość konta + 2-cyfrowa długość hasła + konto + hasło + `;`.
+    /// TS-990S: `##ID` + 1-cyfrowa długość konta + 1-cyfrowa długość hasła + konto
+    /// + hasło + `;` (bez typu konta).
+    fn id_command(&self, user: &str, pass: &str) -> Result<String, RigError> {
+        let is_ts990 = self
+            .model_id
+            .as_deref()
+            .is_some_and(|model| model.to_ascii_uppercase().contains("990"));
+        let user_len = user.chars().count();
+        let pass_len = pass.chars().count();
+
+        if is_ts990 {
+            if !(1..=8).contains(&user_len) || !(1..=8).contains(&pass_len) {
+                return Err(RigError::Connect {
+                    endpoint: self.host.clone(),
+                    detail: "TS-990S KNS account and password must be 1..8 characters".to_string(),
+                });
+            }
+            Ok(format!("##ID{user_len}{pass_len}{user}{pass};"))
+        } else {
+            if !(1..=32).contains(&user_len) || !(1..=32).contains(&pass_len) {
+                return Err(RigError::Connect {
+                    endpoint: self.host.clone(),
+                    detail: "KNS account and password must be 1..32 characters".to_string(),
+                });
+            }
+            // 0 = Administrator ID; jednoosobowa stacja loguje się kontem administratora.
+            Ok(format!("##ID0{user_len:02}{pass_len:02}{user}{pass};"))
         }
     }
 
@@ -181,18 +224,14 @@ impl KenwoodLanTransport {
                     "1" => {
                         let user = config.username.as_deref().unwrap_or("");
                         let pass = config.password.as_deref().unwrap_or("");
-                        if user.is_empty() && pass.is_empty() {
+                        if user.is_empty() || pass.is_empty() {
                             return Err(RigError::Connect {
                                 endpoint: self.endpoint.clone(),
                                 detail: "Kenwood LAN requires credentials (##CN1)".to_string(),
                             });
                         }
 
-                        let auth_cmd = if user.is_empty() {
-                            format!("##ID {pass};\r\n")
-                        } else {
-                            format!("##ID {user} {pass};\r\n")
-                        };
+                        let auth_cmd = format!("{}\r\n", config.id_command(user, pass)?);
 
                         // Bezpieczny zapis poświadczeń (bez ich logowania)
                         self.framed
@@ -277,10 +316,10 @@ impl KenwoodLanTransport {
             .map_err(|e| e.to_rig_error(CatBackendKind::Kenwood, &self.endpoint))
     }
 
-    /// Rozłącza sesję sieciową wysyłając `##BY;` (idempotentne).
+    /// Rozłącza sesję sieciową. KNS nie dokumentuje komendy zamykania, więc wystarcza
+    /// zamknięcie gniazda TCP (idempotentne).
     pub async fn disconnect(&mut self) {
         if self.framed.is_connected() {
-            let _ = self.framed.write_all(b"##BY;\r\n").await;
             self.framed.close().await;
         }
     }
@@ -315,9 +354,9 @@ mod tests {
             // 2. Zażądaj hasła: ##CN1;
             radio_io.write_all(b"##CN1;").await.unwrap();
 
-            // 3. Odczytaj poświadczenia: ##ID sp6ina secretpass;\r\n
+            // 3. Odczytaj poświadczenia: ##ID0 + 2-cyfrowe długości + konto + hasło
             let n = radio_io.read(&mut buf).await.unwrap();
-            assert_eq!(&buf[..n], b"##ID sp6ina secretpass;\r\n");
+            assert_eq!(&buf[..n], b"##ID00610sp6inasecretpass;\r\n");
 
             // 4. Potwierdź logowanie: ##ID1;
             radio_io.write_all(b"##ID1;").await.unwrap();
@@ -328,6 +367,28 @@ mod tests {
             .expect("lan handshake success");
 
         assert!(transport.framed.is_connected());
+        transport.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn test_kenwood_lan_ts990s_login_uses_one_digit_lengths() {
+        let (client_io, mut radio_io) = duplex(512);
+        let config = KenwoodLanConfig::new("192.168.1.50")
+            .with_model("TS-990S")
+            .with_credentials("kenwood", "admin");
+
+        tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let _ = radio_io.read(&mut buf).await.unwrap();
+            radio_io.write_all(b"##CN1;").await.unwrap();
+            let n = radio_io.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"##ID75kenwoodadmin;\r\n");
+            radio_io.write_all(b"##ID1;").await.unwrap();
+        });
+
+        let mut transport = KenwoodLanTransport::from_stream(Box::new(client_io), &config)
+            .await
+            .expect("TS-990S login");
         transport.disconnect().await;
     }
 
@@ -445,9 +506,6 @@ mod tests {
             radio_io.write_all(b"##CN1;").await.unwrap();
             let _ = radio_io.read(&mut buf).await.unwrap();
             radio_io.write_all(b"##ID1;").await.unwrap();
-
-            // Odbierz ##BY;
-            let _ = radio_io.read(&mut buf).await;
         });
 
         let mut transport = KenwoodLanTransport::from_stream(Box::new(client_io), &config)
