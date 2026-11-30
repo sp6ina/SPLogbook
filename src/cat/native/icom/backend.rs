@@ -36,6 +36,8 @@ pub struct IcomCiVBackend {
     state: RigState,
     codec: IcomCiVCodec,
     pending_events: Vec<NativeRigEvent>,
+    /// Wysłano komendę TX, choć radio mogło jej nie potwierdzić.
+    ptt_commanded: bool,
 }
 
 impl IcomCiVBackend {
@@ -54,6 +56,7 @@ impl IcomCiVBackend {
             state: RigState::default(),
             codec: IcomCiVCodec::new(CI_V_CONTROLLER, addr),
             pending_events: Vec::new(),
+            ptt_commanded: false,
         }
     }
 
@@ -77,6 +80,7 @@ impl IcomCiVBackend {
             state: RigState::default(),
             codec: IcomCiVCodec::new(CI_V_CONTROLLER, addr),
             pending_events: Vec::new(),
+            ptt_commanded: false,
         }
     }
 
@@ -618,6 +622,10 @@ impl RigBackend for IcomCiVBackend {
                 }
                 RigCommand::SetPtt(ptt) => {
                     let arg = u8::from(*ptt);
+                    if *ptt {
+                        // Radio może przyjąć komendę TX nawet bez odpowiedzi.
+                        self.ptt_commanded = true;
+                    }
                     // Rygor PTT: brak automatycznego ponawiania w razie błędu
                     let reply = self
                         .send_query_and_await_reply(
@@ -639,6 +647,7 @@ impl RigBackend for IcomCiVBackend {
                     };
                     if reply.is_ack() || reply.command == command::SET_PTT {
                         self.state.ptt = *ptt;
+                        self.ptt_commanded = *ptt;
                     } else if *ptt {
                         self.send_emergency_ptt_off().await;
                     }
@@ -780,8 +789,8 @@ impl RigBackend for IcomCiVBackend {
     fn disconnect(&mut self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             if let Some(mut transport) = self.transport.take() {
-                // PTT Safety: bezwarunkowe wyłączenie PTT przy rozłączaniu
-                if self.state.ptt {
+                // PTT Safety: pojedyncza próba RX także wtedy, gdy TX wysłano bez ACK.
+                if self.state.ptt || self.ptt_commanded {
                     let rx_frame = IcomCiVFrame::new(
                         self.radio_address,
                         self.controller_address,
@@ -791,6 +800,7 @@ impl RigBackend for IcomCiVBackend {
                     );
                     let _ = transport.write_all(&rx_frame.encode()).await;
                     self.state.ptt = false;
+                    self.ptt_commanded = false;
                 }
                 transport.close().await;
             }

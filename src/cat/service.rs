@@ -139,6 +139,8 @@ pub struct RigServiceSnapshot {
     pub freshness: StateFreshness,
     /// Ostatni zarejestrowany błąd diagnostyczny (pozbawiony danych poufnych).
     pub last_error: Option<String>,
+    /// Watchdog TX wymusił powrót do RX i arbiter musi przejść w stan niejednoznaczny.
+    pub tx_watchdog_expired: bool,
 }
 
 impl RigServiceSnapshot {
@@ -156,6 +158,7 @@ impl RigServiceSnapshot {
             session_generation: 1,
             freshness: StateFreshness::Missing,
             last_error: None,
+            tx_watchdog_expired: false,
         }
     }
 }
@@ -561,6 +564,7 @@ impl RigService {
             self.tx_seen_tx = false;
             self.tx_watchdog_started = None;
             self.tx_watchdog_fired = false;
+            self.snapshot.tx_watchdog_expired = false;
         }
 
         self.snapshot.state = Some(state.clone());
@@ -818,6 +822,8 @@ impl RigService {
                             .is_some_and(|started| started.elapsed() >= TX_WATCHDOG_TIMEOUT)
                     {
                         self.tx_watchdog_fired = true;
+                        self.snapshot.tx_watchdog_expired = true;
+                        let _ = self.snapshot_tx.send(self.snapshot.clone());
                         log::warn!(
                             "[{}] Watchdog TX: wymuszam powrót do RX po {} s nieprzerwanego nadawania",
                             self.rig_id,
@@ -3352,6 +3358,10 @@ mod tests {
             cmds.iter()
                 .any(|cmd| matches!(cmd, RigCommand::SetPtt(false))),
             "watchdog must force RX after the limit: {cmds:?}"
+        );
+        assert!(
+            handle.snapshot().tx_watchdog_expired,
+            "the snapshot must tell the hub that the TX state is no longer known"
         );
     }
 }

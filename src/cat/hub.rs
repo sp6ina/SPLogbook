@@ -552,6 +552,25 @@ impl RigHub {
                     None,
                     RigHubEvent::TxArbiterStateChanged(self.tx_arbiter.state().clone()),
                 ));
+                return;
+            }
+
+            // Watchdog usługi wymusił RX poza arbitrem: stan TX nie jest już znany.
+            let watchdog_applies = snap.tx_watchdog_expired
+                && matches!(
+                    self.tx_arbiter.state(),
+                    TxArbiterState::Owned { rig_id, .. }
+                        | TxArbiterState::Requesting { rig_id, .. }
+                        if rig_id == &target
+                );
+            if watchdog_applies {
+                self.tx_arbiter
+                    .set_unknown(Some(target.clone()), TxUnknownReason::UnconfirmedState);
+                let _ = self.event_tx.send(RoutedRigEvent::new(
+                    target,
+                    None,
+                    RigHubEvent::TxArbiterStateChanged(self.tx_arbiter.state().clone()),
+                ));
             }
         }
     }

@@ -48,6 +48,8 @@ pub struct ElecraftBackend {
     session_active: bool,
     ai_active: bool,
     confirmed_ptt: bool,
+    /// Wysłano komendę TX, choć radio mogło jej nie potwierdzić.
+    ptt_commanded: bool,
     raw_smeter: Option<u16>,
     subreceiver_detected: Option<bool>,
 }
@@ -65,6 +67,7 @@ impl ElecraftBackend {
             session_active: false,
             ai_active: false,
             confirmed_ptt: false,
+            ptt_commanded: false,
             raw_smeter: None,
             subreceiver_detected: None,
         }
@@ -82,6 +85,7 @@ impl ElecraftBackend {
             session_active: false,
             ai_active: false,
             confirmed_ptt: false,
+            ptt_commanded: false,
             raw_smeter: None,
             subreceiver_detected: None,
         }
@@ -102,6 +106,7 @@ impl ElecraftBackend {
             session_active: false,
             ai_active: false,
             confirmed_ptt: false,
+            ptt_commanded: false,
             raw_smeter: None,
             subreceiver_detected: None,
         }
@@ -119,6 +124,7 @@ impl ElecraftBackend {
             session_active: false,
             ai_active: false,
             confirmed_ptt: false,
+            ptt_commanded: false,
             raw_smeter: None,
             subreceiver_detected: None,
         }
@@ -693,10 +699,13 @@ impl RigBackend for ElecraftBackend {
                         // Krytyczny rygor PTT: SetPtt(true) NIE JEST PONAWIANE w razie błędu/timeoutu
                         let cmd = ElecraftCat::set_ptt(true);
                         self.send_command_raw(cmd).await?;
+                        // Radio mogło przyjąć TX nawet jeśli odpowiedź zaginie.
+                        self.ptt_commanded = true;
                         // Wymóg potwierdzenia sprzętowego (CAT-006): zapytanie TQ;
                         let reply = self.query_and_await_response("TQ;", "TQ").await?;
                         if let ElecraftMessage::TransmitStatus(true) = reply {
                             self.confirmed_ptt = true;
+                            self.ptt_commanded = true;
                             self.state.ptt = true;
                             Ok(())
                         } else {
@@ -722,11 +731,11 @@ impl RigBackend for ElecraftBackend {
                         let reply = self.query_and_await_response("TQ;", "TQ").await?;
                         if let ElecraftMessage::TransmitStatus(false) = reply {
                             self.confirmed_ptt = false;
+                            self.ptt_commanded = false;
                             self.state.ptt = false;
                             Ok(())
                         } else {
-                            self.confirmed_ptt = false;
-                            self.state.ptt = false;
+                            // Brak potwierdzenia RX nie kasuje obowiązku odkluczenia.
                             Err(RigError::Protocol {
                                 detail: "Elecraft radio did not confirm RX transition".to_string(),
                             })
@@ -810,7 +819,10 @@ impl RigBackend for ElecraftBackend {
         Box::pin(async move {
             if let Some(mut transport) = self.transport.take() {
                 // Jeśli sesja była aktywna i potwierdzono załączenie PTT, wykonaj pojedynczą ograniczoną próbę RX;
-                if self.session_active && self.confirmed_ptt && self.profile.capabilities.ptt {
+                if self.session_active
+                    && (self.confirmed_ptt || self.ptt_commanded)
+                    && self.profile.capabilities.ptt
+                {
                     let rx_cmd = ElecraftCat::set_ptt(false);
                     let bytes = self.codec.encode_command(rx_cmd);
                     let _ = tokio::time::timeout(
@@ -819,6 +831,7 @@ impl RigBackend for ElecraftBackend {
                     )
                     .await;
                     self.confirmed_ptt = false;
+                    self.ptt_commanded = false;
                 }
 
                 // Jeśli Auto-Info było aktywne, wykonaj pojedynczą ograniczoną próbę wyłączenia AI0;
@@ -837,6 +850,7 @@ impl RigBackend for ElecraftBackend {
             self.session_active = false;
             self.ai_active = false;
             self.confirmed_ptt = false;
+            self.ptt_commanded = false;
             self.subreceiver_detected = None;
             self.state.connected = false;
         })
