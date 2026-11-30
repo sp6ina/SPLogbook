@@ -34,6 +34,8 @@ pub struct YaesuBackend {
     codec: YaesuAsciiCodec,
     ai_active: bool,
     confirmed_ptt: bool,
+    /// Wysłano komendę TX, choć radio mogło jej nie potwierdzić.
+    ptt_commanded: bool,
     raw_smeter: Option<u16>,
 }
 
@@ -49,6 +51,7 @@ impl YaesuBackend {
             codec: YaesuAsciiCodec::new(),
             ai_active: false,
             confirmed_ptt: false,
+            ptt_commanded: false,
             raw_smeter: None,
         }
     }
@@ -67,6 +70,7 @@ impl YaesuBackend {
             codec: YaesuAsciiCodec::new(),
             ai_active: false,
             confirmed_ptt: false,
+            ptt_commanded: false,
             raw_smeter: None,
         }
     }
@@ -191,6 +195,9 @@ impl YaesuBackend {
                 if let Some(ptt) = YaesuCat::parse_ptt_resp(&frame.raw) {
                     self.state.ptt = ptt;
                     self.confirmed_ptt = ptt;
+                    if !ptt {
+                        self.ptt_commanded = false;
+                    }
                 }
             }
             "SM0" | "SM" => {
@@ -459,17 +466,19 @@ impl RigBackend for YaesuBackend {
                 return Ok(self.state.clone());
             }
 
-            // 3. Standardowy pełny polling: próba IF; (jeśli wspierana) lub odrębne odpytania
+            // 3. Standardowy pełny polling: próba IF; lub odrębne odpytania, także wtedy,
+            //    gdy ramka IF dotarła, ale parser jej nie zaakceptował.
             let if_cmd = YaesuCat::read_if();
-            if let Ok(frame) = self.roundtrip_command(if_cmd, "IF").await {
-                if let Some(info) = YaesuIfInfo::parse_for_model(self.profile.model_id, &frame.raw)
-                {
-                    self.state.frequency_hz = info.frequency_hz;
-                    self.state.mode = info.mode.to_string();
-                    self.state.rit_hz = info.rit_offset_hz;
-                }
-            } else {
-                // Odrębne bezpieczne odpytania
+            let mut if_parsed = false;
+            if let Ok(frame) = self.roundtrip_command(if_cmd, "IF").await
+                && let Some(info) = YaesuIfInfo::parse_for_model(self.profile.model_id, &frame.raw)
+            {
+                self.state.frequency_hz = info.frequency_hz;
+                self.state.mode = info.mode.to_string();
+                self.state.rit_hz = info.rit_offset_hz;
+                if_parsed = true;
+            }
+            if !if_parsed {
                 if let Ok(f) = self
                     .roundtrip_command(YaesuCat::read_freq(false), "FA")
                     .await
@@ -492,6 +501,9 @@ impl RigBackend for YaesuBackend {
             {
                 self.state.ptt = ptt;
                 self.confirmed_ptt = ptt;
+                if !ptt {
+                    self.ptt_commanded = false;
+                }
             }
             if let Ok(f) = self.roundtrip_command(YaesuCat::read_split(), "FT").await
                 && let Some(split) = YaesuCat::parse_split_resp(&f.raw)
@@ -578,11 +590,14 @@ impl RigBackend for YaesuBackend {
                     if let Err(e) = transport.write_all(&encoded).await {
                         return Err(e.to_rig_error(CatBackendKind::Yaesu, &endpoint));
                     }
+                    // Radio mogło przyjąć TX1 nawet jeśli odpowiedź zaginie.
+                    self.ptt_commanded = true;
 
                     // Wymóg potwierdzenia sprzętowego (CAT-006): odpytanie TX; o rzeczywisty stan
                     let f = self.roundtrip_command(YaesuCat::read_ptt(), "TX").await?;
                     if let Some(true) = YaesuCat::parse_ptt_resp(&f.raw) {
                         self.confirmed_ptt = true;
+                        self.ptt_commanded = true;
                         self.state.ptt = true;
                         Ok(())
                     } else {
@@ -623,11 +638,12 @@ impl RigBackend for YaesuBackend {
                     let f = self.roundtrip_command(YaesuCat::read_ptt(), "TX").await?;
                     if let Some(false) = YaesuCat::parse_ptt_resp(&f.raw) {
                         self.confirmed_ptt = false;
+                        self.ptt_commanded = false;
                         self.state.ptt = false;
                         Ok(())
                     } else {
-                        self.confirmed_ptt = false;
-                        self.state.ptt = false;
+                        // Brak potwierdzenia RX nie kasuje obowiązku odkluczenia: radio mogło
+                        // nadal nadawać, więc disconnect ponowi pojedynczą próbę RX.
                         Err(RigError::Protocol {
                             detail: format!(
                                 "Yaesu radio did not confirm RX transition (got '{}')",
@@ -728,10 +744,10 @@ impl RigBackend for YaesuBackend {
             let has_active_session = self.transport.is_some() && self.state.connected;
 
             if has_active_session {
-                // 1. Jeśli PTT było potwierdzone i profil potwierdza właściwą komendę RX,
-                //    podejmij pojedynczą, ograniczoną czasowo (500 ms) próbę przejścia do RX (TX0;).
+                // 1. Jeśli PTT było potwierdzone **lub** wysłano TX bez potwierdzenia,
+                //    podejmij pojedynczą, ograniczoną czasowo (500 ms) próbę RX (TX0;).
                 //    Brak retry, błąd I/O nie blokuje zamknięcia transportu.
-                if self.confirmed_ptt
+                if (self.confirmed_ptt || self.ptt_commanded)
                     && self.profile.capabilities.ptt
                     && let Some(transport) = self.transport.as_mut()
                 {
@@ -754,6 +770,7 @@ impl RigBackend for YaesuBackend {
             }
 
             self.confirmed_ptt = false;
+            self.ptt_commanded = false;
             self.state.ptt = false;
             self.ai_active = false;
 

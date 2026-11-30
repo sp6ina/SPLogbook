@@ -118,6 +118,10 @@ impl YaesuFrame {
 }
 
 /// Zdekodowane dane transceivera z ramki informacji o stanie `IF;`.
+///
+/// Ramka `IF` nie zawiera stanu PTT ani SPLIT. P9 jest na stałe `00`, a P10 opisuje
+/// przesunięcie (simplex/plus/minus), nie funkcję split. Te stany są odczytywane
+/// osobnymi komendami `TX;` i `ST;`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct YaesuIfInfo {
     /// Częstotliwość bieżącego VFO w Hz.
@@ -128,14 +132,8 @@ pub struct YaesuIfInfo {
     pub rit_on: bool,
     /// Flaga włączenia XIT (funkcja XIT aktywna).
     pub xit_on: bool,
-    /// Stan nadawania PTT (true = TX, false = RX).
-    pub tx: bool,
     /// Emisja (np. "USB", "LSB", "CW", "FM", "AM", "RTTY", "DATA-U", "PSK").
     pub mode: &'static str,
-    /// Wybór VFO (true = VFO B / Sub, false = VFO A / Main).
-    pub vfo_b: bool,
-    /// Flaga włączenia pracy Split.
-    pub split: bool,
 }
 
 impl YaesuIfInfo {
@@ -144,20 +142,13 @@ impl YaesuIfInfo {
         Self::parse_for_model("", raw)
     }
 
-    /// Parsuje surową odpowiedź Yaesu na komendę `IF;` z uwzględnieniem specyfiki danego modelu.
+    /// Parsuje surową odpowiedź Yaesu na komendę `IF;` z uwzględnieniem specyfiki modelu.
     ///
-    /// Typowa struktura ramki Yaesu `IF;` (zgodna z FT-891, FT-991A, FT-710, FTDX10):
-    /// `IF[P1:3][P2:9][P3:5][P4:1][P5:1][P6:1][P7:1][P8:1][P9:1][P10:1][P11:1][P12:1];`
-    /// - P1 (znaki 2..5): numer kanału pamięci (3 cyfry, np. 000)
-    /// - P2 (znaki 5..14): częstotliwość VFO w Hz (9 cyfr)
-    /// - P3 (znaki 14..19): kierunek i przesunięcie Clarifier/RIT (+/- 4 cyfry, np. +0000)
-    /// - P4 (znak 19): RIT status (0 = OFF, 1 = ON)
-    /// - P5 (znak 20): XIT status (0 = OFF, 1 = ON)
-    /// - P6 (znak 21): Memory bank / dummy
-    /// - P7 (znak 22): VFO/Memory indicator (0 = VFO-A, 1 = VFO-B)
-    /// - P8 (znak 23): tryb emisji (kod Yaesu MD: 1..9, A..E)
-    /// - P9 (znak 24): stan nadawania (0 = RX, 1 = TX) lub stan skanera
-    /// - P10 (znak 25): status Split (0 = OFF, 1 = ON)
+    /// Udokumentowane są dwie rodziny (0-based, bez `IF` i `;`):
+    /// - 25 znaków: 3-bajtowy P1 (FT-710/FT-891/FTDX10/FTDX101), P2 3..12,
+    ///   P3 12..17, RIT 17, XIT 18, P6/mode 19, P8/CTCSS 21, P9 22..24 = `00`, P10 24.
+    /// - 27 znaków: 5-bajtowy P1 (FTX-1), P2 5..14, P3 14..19, RIT 19, XIT 20,
+    ///   P6/mode 21, P8/CTCSS 23, P9 24..26 = `00`, P10 26.
     pub fn parse_for_model(model_id: &str, raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
         if !trimmed.starts_with("IF") || !trimmed.ends_with(';') {
@@ -166,66 +157,55 @@ impl YaesuIfInfo {
 
         let body = trimmed.strip_prefix("IF")?.strip_suffix(';')?;
         // Długość jest liczona w bajtach, a pola indeksowane znakami: obie miary są zgodne
-        // wyłącznie dla ASCII (B-09).
-        if body.len() < 24 || !body.is_ascii() {
+        // wyłącznie dla ASCII.
+        if !body.is_ascii() {
             return None;
         }
-
         let chars: Vec<char> = body.chars().collect();
 
-        // 1. Częstotliwość P2 (9 cyfr, indeksy 3..12)
-        if chars.len() < 12 {
+        let (freq_start, rit_index, xit_index, mode_index, p9_index) = match chars.len() {
+            25 => (3, 17, 18, 19, 22),
+            27 => (5, 19, 20, 21, 24),
+            _ => return None,
+        };
+
+        // P9 jest udokumentowane jako stałe "00"; inne wartości oznaczają niezgodną ramkę.
+        if chars.get(p9_index) != Some(&'0') || chars.get(p9_index + 1) != Some(&'0') {
             return None;
         }
-        let freq_str: String = chars[3..12].iter().collect();
+
+        let freq_str: String = chars[freq_start..freq_start + 9].iter().collect();
         if !freq_str.chars().all(|c| c.is_ascii_digit()) {
             return None;
         }
         let frequency_hz = freq_str.trim().parse::<u64>().ok()?;
 
-        // 2. RIT offset P3 (5 znaków, indeksy 12..17)
-        let mut rit_offset_hz = 0i32;
-        if chars.len() >= 17 {
-            let rit_str: String = chars[12..17].iter().collect();
-            let sign = if rit_str.starts_with('-') { -1 } else { 1 };
-            let digits_part = rit_str.trim_start_matches(['+', '-']).trim();
-            if let Ok(val) = digits_part.parse::<i32>() {
-                rit_offset_hz = sign * val;
-            }
-        }
+        // P3: znak i 4 cyfry przesunięcia Clarifier/RIT.
+        let sign_index = freq_start + 9;
+        let rit_str: String = chars[sign_index..sign_index + 5].iter().collect();
+        let sign = if rit_str.starts_with('-') { -1 } else { 1 };
+        let digits_part = rit_str.trim_start_matches(['+', '-']).trim();
+        let rit_offset_hz = match digits_part.parse::<i32>() {
+            Ok(value) => sign * value,
+            Err(_) => return None,
+        };
 
-        // 3. RIT on P4 (indeks 17)
-        let rit_on = chars.get(17).copied() == Some('1');
+        let rit_on = chars.get(rit_index).copied() == Some('1');
+        let xit_on = chars.get(xit_index).copied() == Some('1');
 
-        // 4. XIT on P5 (indeks 18)
-        let xit_on = chars.get(18).copied() == Some('1');
-
-        // 5. VFO selection P7 (indeks 20)
-        let vfo_b = chars.get(20).copied() == Some('1');
-
-        // 6. Mode P8 (indeks 21) — brak cichego fallbacku do USB
-        let mode_char = chars.get(21).copied()?;
+        let mode_char = chars.get(mode_index).copied()?;
         let mode = if model_id.is_empty() {
             YaesuCat::map_mode_code_opt(mode_char)?
         } else {
             YaesuCat::map_mode_code_for_model(model_id, mode_char)?
         };
 
-        // 7. TX status P9 (indeks 22)
-        let tx = chars.get(22).copied() == Some('1');
-
-        // 8. Split P10 (indeks 23)
-        let split = chars.get(23).copied() == Some('1');
-
         Some(Self {
             frequency_hz,
             rit_offset_hz,
             rit_on,
             xit_on,
-            tx,
             mode,
-            vfo_b,
-            split,
         })
     }
 }
@@ -915,66 +895,64 @@ mod tests {
 
     #[test]
     fn test_if_info_parser_ft991a_ft891() {
-        // P1=000, P2=014074000, P3=+0000, P4=0(RIT off), P5=0(XIT off), P6=0, P7=0(VFO-A), P8=2(USB), P9=0(RX), P10=0(no split), P11=0, P12=0
-        let raw = "IF000014074000+0000000020000;";
+        // 25-znakowa ramka: P1=000, P2=014074000, P3=+0000, P4=0 (RIT off),
+        // P5=0 (XIT off), P6=2 (USB), P7=0, P8=0 (CTCSS off), P9=00, P10=0.
+        let raw = "IF000014074000+000000200000;";
         let info = YaesuIfInfo::parse(raw).expect("parse valid IF frame");
         assert_eq!(info.frequency_hz, 14_074_000);
         assert_eq!(info.rit_offset_hz, 0);
         assert!(!info.rit_on);
         assert!(!info.xit_on);
-        assert!(!info.tx);
         assert_eq!(info.mode, "USB");
-        assert!(!info.vfo_b);
-        assert!(!info.split);
 
-        // Ramka z włączonym RIT, TX, Split i VFO-B
-        let raw2 = "IF000007040000-01501001C1100;";
+        // Ramka z włączonym RIT i emisją DATA-U.
+        let raw2 = "IF000007040000-015010C00000;";
         let info2 = YaesuIfInfo::parse(raw2).expect("parse valid IF frame 2");
         assert_eq!(info2.frequency_hz, 7_040_000);
         assert_eq!(info2.rit_offset_hz, -150);
         assert!(info2.rit_on);
         assert!(!info2.xit_on);
-        assert!(info2.tx);
         assert_eq!(info2.mode, "DATA-U");
-        assert!(info2.vfo_b);
-        assert!(info2.split);
     }
 
     #[test]
     fn yaesu_if_layouts_are_profile_validated() {
-        // Fixture FT-891: 14.074.000 Hz USB, RX, VFO-A, RIT off
-        let ft891_raw = "IF000014074000+0000000020000;";
+        // FT-891: 14.074.000 Hz USB, 3-bajtowy P1.
+        let ft891_raw = "IF000014074000+000000200000;";
         let ft891_info = YaesuIfInfo::parse_for_model("FT-891", ft891_raw).expect("FT-891 parse");
         assert_eq!(ft891_info.frequency_hz, 14_074_000);
         assert_eq!(ft891_info.mode, "USB");
-        assert!(!ft891_info.tx);
-        assert!(!ft891_info.vfo_b);
 
-        // Fixture FT-991A: 144.200.000 Hz, C4FM (kod E), RX, VFO-A
-        let ft991a_raw = "IF000144200000+00000000E0000;";
+        // FT-991A: 144.200.000 Hz, C4FM (kod E).
+        let ft991a_raw = "IF000144200000+000000E00000;";
         let ft991a_info =
             YaesuIfInfo::parse_for_model("FT-991A", ft991a_raw).expect("FT-991A parse");
         assert_eq!(ft991a_info.frequency_hz, 144_200_000);
         assert_eq!(ft991a_info.mode, "C4FM");
 
-        // Fixture FT-710: 7.074.000 Hz, DATA-U (kod C), TX, VFO-B, Split ON
-        let ft710_raw = "IF000007074000+00000001C1100;";
+        // FT-710: 7.074.000 Hz, DATA-U (kod C).
+        let ft710_raw = "IF000007074000+000000C00000;";
         let ft710_info = YaesuIfInfo::parse_for_model("FT-710", ft710_raw).expect("FT-710 parse");
         assert_eq!(ft710_info.frequency_hz, 7_074_000);
         assert_eq!(ft710_info.mode, "DATA-U");
-        assert!(ft710_info.tx);
-        assert!(ft710_info.vfo_b);
-        assert!(ft710_info.split);
 
-        // Fixture FTDX10: 50.313.000 Hz, PSK (kod E), RX, VFO-A
-        let ftdx10_raw = "IF000050313000+00000000E0000;";
+        // FTDX10: 50.313.000 Hz, PSK (kod E).
+        let ftdx10_raw = "IF000050313000+000000E00000;";
         let ftdx10_info = YaesuIfInfo::parse_for_model("FTDX10", ftdx10_raw).expect("FTDX10 parse");
         assert_eq!(ftdx10_info.frequency_hz, 50_313_000);
         assert_eq!(ftdx10_info.mode, "PSK");
 
-        // Odrzucenie niepoprawnego kodu emisji bez cichego fallbacku do USB
-        let invalid_mode = "IF000014074000+00000000Z0000;";
+        // 27-znakowa ramka (FTX-1): 5-bajtowy P1, P6/mode na indeksie 21.
+        let ftx1_raw = "IF00000014074000+000000200000;";
+        let ftx1_info = YaesuIfInfo::parse_for_model("FTX-1", ftx1_raw).expect("FTX-1 parse");
+        assert_eq!(ftx1_info.frequency_hz, 14_074_000);
+        assert_eq!(ftx1_info.mode, "USB");
+
+        // Niepoprawny kod emisji i niepoprawne P9 nie mogą przejść.
+        let invalid_mode = "IF000014074000+000000Z00000;";
         assert!(YaesuIfInfo::parse_for_model("FT-891", invalid_mode).is_none());
+        let invalid_p9 = "IF000014074000+000000200100;";
+        assert!(YaesuIfInfo::parse_for_model("FT-891", invalid_p9).is_none());
     }
 
     #[test]
