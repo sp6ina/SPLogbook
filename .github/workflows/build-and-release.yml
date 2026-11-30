@@ -86,7 +86,9 @@ jobs:
         run: |
           echo "Downloading and compiling Hamlib 4.7.2 for Linux release..."
           HAMLIB_VERSION="4.7.2"
+          HAMLIB_SHA256="ae1fcf2dbc80ea0786ea8f047b09399c3f7737d1930442f61a031708ed33e88f"
           wget -q "https://github.com/Hamlib/Hamlib/releases/download/${HAMLIB_VERSION}/hamlib-${HAMLIB_VERSION}.tar.gz"
+          echo "${HAMLIB_SHA256}  hamlib-${HAMLIB_VERSION}.tar.gz" | sha256sum -c -
           tar -xzf "hamlib-${HAMLIB_VERSION}.tar.gz"
           cd "hamlib-${HAMLIB_VERSION}"
           ./configure \
@@ -2060,13 +2062,21 @@ jobs:
           COMMIT_SHA=$(git rev-parse HEAD)
           [ ${#COMMIT_SHA} -eq 40 ] || { echo "::error::Invalid commit SHA length: ${#COMMIT_SHA}"; exit 1; }
 
+          # Kanał manifestu wynika z wersji: 1.4.0 -> stable, 1.4.0-beta.2 -> beta.
+          if [[ "$VERSION" == *-* ]]; then
+            CHANNEL="${VERSION#*-}"
+            CHANNEL="${CHANNEL%%.*}"
+          else
+            CHANNEL="stable"
+          fi
+
           cat > release-manifest.json <<EOF
           {
             "manifest_version": 1,
             "key_id": "splogbook-release-2026-02",
             "product": "SPLogbook",
             "version": "$VERSION",
-            "channel": "stable",
+            "channel": "$CHANNEL",
             "minimum_updater_version": "1.1.0",
             "commit": "$COMMIT_SHA",
             "assets": [
