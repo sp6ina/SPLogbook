@@ -158,46 +158,61 @@ impl QrzClient {
         })
     }
 
-    /// Przesyła rekordy ADIF do QRZ.com Logbook API za pomocą klucza API
+    /// Przesyła rekordy ADIF do QRZ.com Logbook API za pomocą klucza API.
+    ///
+    /// QRZ potwierdza pojedynczy przebieg `RESULT=OK` oraz `COUNT=1`; `COUNT=0` oznacza
+    /// odrzucenie. Żądania nie są ponawiane automatycznie, bo ponowienie `INSERT` po
+    /// utracie odpowiedzi mogłoby zdublować QSO.
     pub async fn upload_to_logbook(
         api_key: &str,
         adif_content: &str,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         let client = crate::core::http::http_client_with_timeout(30);
 
-        let resp = crate::core::http::retry_async(
-            || {
-                let client = client.clone();
-                let api_key = api_key.to_string();
-                let adif_content = adif_content.to_string();
-                async move {
-                    client
-                        .post("https://logbook.qrz.com/api")
-                        .form(&[
-                            ("KEY", api_key.as_str()),
-                            ("ACTION", "INSERT"),
-                            ("ADIF", adif_content.as_str()),
-                        ])
-                        .send()
-                        .await
-                        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                            crate::core::http::sanitize_network_error(&e).into()
-                        })
-                }
-            },
-            3,
-        )
-        .await?;
+        let resp = client
+            .post("https://logbook.qrz.com/api")
+            .form(&[
+                ("KEY", api_key),
+                ("ACTION", "INSERT"),
+                ("ADIF", adif_content),
+            ])
+            .send()
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+                crate::core::http::sanitize_network_error(&e).into()
+            })?;
 
         let body = resp.text().await?;
-        if (body.contains("RESULT=OK")
-            || body.contains("RESULT=REPLACE")
-            || body.contains("STATUS=OK"))
-            && !body.contains("RESULT=FAIL")
-        {
-            Ok(format!("QRZ Logbook sukces: {}", body.trim()))
-        } else {
-            Err(format!("QRZ Logbook błąd: {}", body.trim()).into())
-        }
+        parse_logbook_response(&body).map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+            format!("QRZ Logbook błąd: {e}; odpowiedź: {}", body.trim()).into()
+        })?;
+        Ok(format!("QRZ Logbook sukces: {}", body.trim()))
+    }
+}
+
+/// Klasyfikuje odpowiedź QRZ Logbook: sukces wymaga `RESULT=OK` i `COUNT=1`.
+pub(crate) fn parse_logbook_response(body: &str) -> Result<(), String> {
+    let upper = body.to_ascii_uppercase();
+    if upper.contains("RESULT=FAIL") || upper.contains("RESULT=REPLACE") {
+        return Err("operacja odrzucona".to_string());
+    }
+    if upper.contains("RESULT=OK") && upper.contains("COUNT=1") {
+        Ok(())
+    } else {
+        Err("brak potwierdzenia RESULT=OK i COUNT=1".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_logbook_response;
+
+    #[test]
+    fn logbook_response_requires_ok_and_one_inserted_record() {
+        assert!(parse_logbook_response("RESULT=OK&COUNT=1&LOGID=123").is_ok());
+        assert!(parse_logbook_response("RESULT=FAIL&COUNT=0&REASON=bad").is_err());
+        assert!(parse_logbook_response("RESULT=OK&COUNT=0").is_err());
+        assert!(parse_logbook_response("STATUS=OK").is_err());
+        assert!(parse_logbook_response("RESULT=REPLACE&COUNT=1").is_err());
     }
 }
