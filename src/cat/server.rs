@@ -303,7 +303,13 @@ fn dispatch_command(trimmed: &str, state: &RigState) -> Dispatch {
             if args.is_empty() {
                 return Dispatch::rprt(rprt::EINVAL);
             }
-            let ptt = args[0] == "1";
+            // Hamlib: T 0 = RX, T 1 = TX (mic), T 2 = TX mic, T 3 = TX data.
+            // Wszystkie warianty nadawania muszą załączyć PTT; inne wartości są błędem.
+            let ptt = match args[0] {
+                "0" => false,
+                "1" | "2" | "3" => true,
+                _ => return Dispatch::rprt(rprt::EINVAL),
+            };
             let mut dispatch_result = Dispatch::ok(format!("RPRT {}\n", rprt::OK));
             dispatch_result.commands.push(RigServerCommand::SetPtt(ptt));
             dispatch_result
@@ -1004,6 +1010,22 @@ mod tests {
 
         let d = dispatch_command("T 1", &s);
         assert_eq!(d.commands, vec![RigServerCommand::SetPtt(true)]);
+
+        for command in ["T 2", "T 3"] {
+            let d = dispatch_command(command, &s);
+            assert_eq!(
+                d.commands,
+                vec![RigServerCommand::SetPtt(true)],
+                "{command} must key the transmitter"
+            );
+        }
+
+        let d = dispatch_command("T 0", &s);
+        assert_eq!(d.commands, vec![RigServerCommand::SetPtt(false)]);
+
+        let d = dispatch_command("T 4", &s);
+        assert_eq!(d.response, "RPRT -1\n");
+        assert!(d.commands.is_empty());
 
         let d = dispatch_command("V VFOB", &s);
         assert_eq!(
