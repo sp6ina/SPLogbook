@@ -30,6 +30,12 @@ pub const MAX_RIG_COMMAND_QUEUE: usize = 32;
 /// Maksymalny rozmiar bufora rozgłoszeniowego zdarzeń pojedynczej sesji.
 pub const MAX_RIG_EVENT_QUEUE: usize = 128;
 
+/// Maksymalny czas nieprzerwanego nadawania, po którym usługa wymusza powrót do RX.
+///
+/// Limit działa niezależnie od GUI i obejmuje także nadawanie uruchomione przez REST API
+/// lub zewnętrzny klient Hamlib. Po interwencji usługa nie ponawia TX.
+pub const TX_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(180);
+
 /// Stany cyklu życia usługi sesji radiowej.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RigServiceState {
@@ -318,6 +324,12 @@ pub struct RigService {
     poll_interval: Duration,
     reconnect_policy: ReconnectPolicy,
     session_generation: u64,
+    /// Moment wysłania ostatniego żądania TX; watchdog wymusza RX po przekroczeniu limitu.
+    tx_watchdog_started: Option<tokio::time::Instant>,
+    /// Czy watchdog już interweniował w bieżącym epizodzie nadawania.
+    tx_watchdog_fired: bool,
+    /// Czy w bieżącym epizodzie telemetria potwierdziła faktyczne nadawanie.
+    tx_seen_tx: bool,
 }
 
 impl RigService {
@@ -358,6 +370,9 @@ impl RigService {
             poll_interval,
             reconnect_policy,
             session_generation: 1,
+            tx_watchdog_started: None,
+            tx_watchdog_fired: false,
+            tx_seen_tx: false,
         };
 
         let handle = RigServiceHandle {
@@ -537,6 +552,17 @@ impl RigService {
     /// Aktualizuje zbuforowany stan telemetrii.
     fn update_state(&mut self, state: RigState) {
         let now = tokio::time::Instant::now();
+
+        // Watchdog TX: epizod nadawania kończy się dopiero po potwierdzonym RX, który nastąpił
+        // po faktycznie zaobserwowanym TX. Sam brak TX w telemetrii nie kasuje czuwania.
+        if state.ptt {
+            self.tx_seen_tx = true;
+        } else if self.tx_seen_tx {
+            self.tx_seen_tx = false;
+            self.tx_watchdog_started = None;
+            self.tx_watchdog_fired = false;
+        }
+
         self.snapshot.state = Some(state.clone());
         self.snapshot.last_state_update = Some(now);
         self.snapshot.state_generation = self.snapshot.state_generation.wrapping_add(1);
@@ -633,6 +659,7 @@ impl RigService {
 
         // 3. Faza Ready / Degraded: główna pętla obsługi komend, pollingu i auto-reconnectu
         let mut interval = tokio::time::interval(self.poll_interval);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Pierwszy tick interwału odpala się natychmiast – pomijamy go, bo zrobiliśmy synchronizację
         interval.tick().await;
 
@@ -784,6 +811,24 @@ impl RigService {
 
                 // Polling cykliczny stanu transceivera (wyłącznie w stanie Ready)
                 _ = interval.tick() => {
+                    if self.snapshot.lifecycle == RigServiceState::Ready
+                        && !self.tx_watchdog_fired
+                        && self
+                            .tx_watchdog_started
+                            .is_some_and(|started| started.elapsed() >= TX_WATCHDOG_TIMEOUT)
+                    {
+                        self.tx_watchdog_fired = true;
+                        log::warn!(
+                            "[{}] Watchdog TX: wymuszam powrót do RX po {} s nieprzerwanego nadawania",
+                            self.rig_id,
+                            TX_WATCHDOG_TIMEOUT.as_secs()
+                        );
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(500),
+                            self.backend.execute(&RigCommand::SetPtt(false)),
+                        )
+                        .await;
+                    }
                     if self.snapshot.lifecycle == RigServiceState::Ready {
                         let poll_gen = self.session_generation;
                         let poll_timeout = Duration::from_millis(1500);
@@ -914,6 +959,13 @@ impl RigService {
         };
 
         // 4. Wykonaj polecenie na backendzie z bounded timeoutem oraz uwzględnieniem docelowego odbiornika
+        // Watchdog TX: czuwanie zaczyna się już przy próbie wejścia w nadawanie, aby objąć
+        // także radio, które przyjęło komendę, lecz nie potwierdziło stanu TX.
+        if matches!(req.command, RigCommand::SetPtt(true)) {
+            self.tx_watchdog_started = Some(tokio::time::Instant::now());
+            self.tx_watchdog_fired = false;
+            self.tx_seen_tx = false;
+        }
         let cmd_gen = self.session_generation;
         let exec_res = tokio::time::timeout(
             remaining,
@@ -3257,5 +3309,49 @@ mod tests {
         assert!(matches!(poll_meters_res, Err(RigError::Unsupported { .. })));
         let events = backend.drain_native_events();
         assert_eq!(events.len(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tx_watchdog_forces_rx_after_uninterrupted_transmission() {
+        let shared = MockShared::default();
+        let rig_id = RigId::new("RIG-WATCHDOG").unwrap();
+        let (service, mut handle) = RigService::spawn(
+            rig_id.clone(),
+            Box::new(MockTestBackend::new(shared.clone())),
+            Duration::from_millis(50),
+        );
+        let jh = tokio::spawn(service.run());
+        handle.attach_join_handle(jh);
+
+        for _ in 0..100 {
+            if handle.snapshot().lifecycle == RigServiceState::Ready {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(handle.snapshot().lifecycle, RigServiceState::Ready);
+
+        let res = handle
+            .execute(
+                RigCommandId::new(1),
+                RigTarget::entire_rig(rig_id.clone()),
+                RigCommand::SetPtt(true),
+                tokio::time::Instant::now() + Duration::from_millis(500),
+            )
+            .await;
+        assert!(res.is_ok(), "PTT on must succeed: {res:?}");
+
+        shared.executed_cmds.lock().unwrap().clear();
+        tokio::time::advance(TX_WATCHDOG_TIMEOUT + Duration::from_secs(1)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+
+        let cmds = shared.executed_cmds.lock().unwrap().clone();
+        assert!(
+            cmds.iter()
+                .any(|cmd| matches!(cmd, RigCommand::SetPtt(false))),
+            "watchdog must force RX after the limit: {cmds:?}"
+        );
     }
 }
