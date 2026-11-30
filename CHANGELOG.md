@@ -133,6 +133,9 @@ releases.
 - Self-update of the Windows portable ZIP and of the Linux portable `tar.gz` failed for the
   official archives. Both now pass the update plan, roll back a failed file replacement,
   release the update lock, remove the downloaded archive and start the updated program.
+  SPLogbook now unpacks the Windows ZIP itself instead of calling PowerShell's
+  `Expand-Archive`, so the update no longer depends on the PowerShell version or modules
+  installed on the computer.
 - "Check for updates" reported an error when the installed version was already the latest.
 - A second SPLogbook running on the same log was taken for a crash of the previous session.
   The session marker is now held under an operating-system file lock: the second instance

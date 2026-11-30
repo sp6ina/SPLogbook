@@ -3191,10 +3191,181 @@ pub fn inspect_windows_zip_archive(
     })
 }
 
-/// Bezpieczna ekstrakcja archiwum `.zip` w systemie Windows z użyciem `powershell.exe`
-/// i cmdleta `Expand-Archive`. Parametry przekazywane są jako oddzielne tokeny procesu (bez interpolacji shell).
-/// Przed wywołaniem Expand-Archive archiwum jest weryfikowane w Rust (validate_zip_archive),
-/// a po dekompresji sprawdzana jest poprawność zawartości w staging.
+/// Rozpakowuje archiwum ZIP, które przeszło `validate_zip_archive`, do pustego katalogu
+/// `staging_dir`, w procesie (crate `zip`, metody Stored i Deflated).
+///
+/// Każdy wpis przechodzi ponownie przez `validate_archive_relative_path`; wpisy zaszyfrowane,
+/// symlinki, punkty reparse, nieznane metody kompresji i duplikaty (bez względu na wielkość
+/// liter) są odrzucane. Pliki są tworzone wyłącznie jako nowe (`create_new`), rozmiar jest
+/// liczony z zapisanych bajtów, a niezgodną sumę CRC-32 zgłasza czytnik `zip`. Sprzątanie
+/// stagingu po błędzie należy do wywołującego.
+#[cfg(any(target_os = "windows", test))]
+fn extract_validated_zip(
+    zip_path: &Path,
+    staging_dir: &Path,
+    limits: &ArchiveLimits,
+) -> Result<usize, UpdaterError> {
+    use std::io::{Read, Write};
+
+    let file = std::fs::File::open(zip_path)
+        .map_err(|e| UpdaterError::Io(format!("Nie można otworzyć archiwum ZIP: {e}")))?;
+    let mut archive = zip::ZipArchive::new(std::io::BufReader::new(file))
+        .map_err(|e| UpdaterError::UnsafeArchivePath(format!("Nieprawidłowe archiwum ZIP: {e}")))?;
+    if archive.len() > limits.max_entries {
+        return Err(UpdaterError::ArchiveLimitExceeded(format!(
+            "Liczba wpisów w ZIP ({}) przekracza limit ({})",
+            archive.len(),
+            limits.max_entries
+        )));
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut total_written: u64 = 0;
+    let mut buffer = vec![0u8; 64 * 1024];
+    for index in 0..archive.len() {
+        let (name, is_dir) = {
+            let raw = archive.by_index_raw(index).map_err(|e| {
+                UpdaterError::UnsafeArchivePath(format!("Nieczytelny wpis ZIP nr {index}: {e}"))
+            })?;
+            let name = String::from_utf8_lossy(raw.name_raw()).into_owned();
+            if raw.encrypted() {
+                return Err(UpdaterError::UnsafeArchivePath(format!(
+                    "Zaszyfrowany wpis w archiwum ZIP: {name}"
+                )));
+            }
+            if !matches!(
+                raw.compression(),
+                zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
+            ) {
+                return Err(UpdaterError::UnsafeArchivePath(format!(
+                    "Nieobsługiwana metoda kompresji wpisu ZIP: {name}"
+                )));
+            }
+            let attributes = raw.external_attributes();
+            if raw.is_symlink() || (attributes & 0x0000_0400) != 0 {
+                return Err(UpdaterError::UnsafeArchivePath(format!(
+                    "Wykryto symlink lub punkt reparse w archiwum ZIP: {name}"
+                )));
+            }
+            let is_dir = name.ends_with('/') || name.ends_with('\\') || (attributes & 0x10) != 0;
+            (name, is_dir)
+        };
+
+        let rel_path = validate_archive_relative_path(Path::new(&name))?;
+        if !seen.insert(rel_path.to_string_lossy().to_ascii_lowercase()) {
+            return Err(UpdaterError::UnsafeArchivePath(format!(
+                "Zduplikowany wpis w archiwum ZIP: {}",
+                rel_path.display()
+            )));
+        }
+        let dest_path = staging_dir.join(&rel_path);
+        if !dest_path.starts_with(staging_dir) {
+            return Err(UpdaterError::UnsafeArchivePath(format!(
+                "Ścieżka wychodzi poza katalog staging: {}",
+                dest_path.display()
+            )));
+        }
+        let mut ancestor = dest_path.parent();
+        while let Some(dir) = ancestor {
+            if dir == staging_dir {
+                break;
+            }
+            if dir.is_symlink() {
+                return Err(UpdaterError::UnsafeArchivePath(format!(
+                    "Ścieżka nadrzędna {} jest symlinkiem",
+                    dir.display()
+                )));
+            }
+            ancestor = dir.parent();
+        }
+
+        if is_dir {
+            if dest_path.is_file() {
+                return Err(UpdaterError::ArchiveLimitExceeded(format!(
+                    "Kolizja plik/katalog dla ścieżki: {}",
+                    rel_path.display()
+                )));
+            }
+            std::fs::create_dir_all(&dest_path).map_err(|e| {
+                UpdaterError::Io(format!(
+                    "Błąd tworzenia katalogu {}: {e}",
+                    dest_path.display()
+                ))
+            })?;
+            continue;
+        }
+
+        if let Some(parent) = dest_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                UpdaterError::Io(format!(
+                    "Błąd tworzenia katalogu nadrzędnego {}: {e}",
+                    parent.display()
+                ))
+            })?;
+        }
+        let mut entry = archive.by_index(index).map_err(|e| {
+            UpdaterError::UnsafeArchivePath(format!("Nieczytelny wpis ZIP {name}: {e}"))
+        })?;
+        let mut out_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest_path)
+            .map_err(|e| {
+                UpdaterError::Io(format!(
+                    "Błąd tworzenia pliku wyjściowego {}: {e}",
+                    dest_path.display()
+                ))
+            })?;
+        let mut written: u64 = 0;
+        loop {
+            let read_bytes = entry.read(&mut buffer).map_err(|e| {
+                UpdaterError::UnsafeArchivePath(format!(
+                    "Błąd odczytu wpisu ZIP {}: {e}",
+                    rel_path.display()
+                ))
+            })?;
+            if read_bytes == 0 {
+                break;
+            }
+            written += read_bytes as u64;
+            total_written += read_bytes as u64;
+            if written > limits.max_single_size {
+                return Err(UpdaterError::ArchiveLimitExceeded(format!(
+                    "Rozmiar pliku {} przekroczył limit {}",
+                    rel_path.display(),
+                    limits.max_single_size
+                )));
+            }
+            if total_written > limits.max_total_size {
+                return Err(UpdaterError::ArchiveLimitExceeded(format!(
+                    "Łączny rozmiar danych archiwum przekroczył limit {}",
+                    limits.max_total_size
+                )));
+            }
+            out_file.write_all(&buffer[..read_bytes]).map_err(|e| {
+                UpdaterError::Io(format!("Błąd zapisu pliku {}: {e}", dest_path.display()))
+            })?;
+        }
+        if written != entry.size() {
+            return Err(UpdaterError::UnsafeArchivePath(format!(
+                "Rozmiar danych wpisu ZIP {} ({written}) różni się od nagłówka ({})",
+                rel_path.display(),
+                entry.size()
+            )));
+        }
+    }
+
+    Ok(archive.len())
+}
+
+/// Bezpieczna ekstrakcja archiwum `.zip` aktualizacji Windows.
+///
+/// Archiwum jest najpierw weryfikowane w Rust (`validate_zip_archive`: ścieżki, symlinki,
+/// duplikaty, kolizje, limity), a potem rozpakowywane w procesie (`extract_validated_zip`,
+/// crate `zip`), bez uruchamiania zewnętrznych programów. Wynik nie zależy więc od wersji
+/// PowerShella ani jego modułów (dry run Build and Release `46356017379`: `Expand-Archive`
+/// uruchomiony na runnerze windows-2025 kończył się sukcesem bez `SPLogbook.exe` w stagingu).
+/// Błąd ekstrakcji usuwa cały staging; po rozpakowaniu staging jest sprawdzany jeszcze raz.
 #[cfg(target_os = "windows")]
 pub fn extract_zip_safe_windows(
     zip_path: &Path,
@@ -3206,11 +3377,11 @@ pub fn extract_zip_safe_windows(
     let ext = zip_path.extension().and_then(|s| s.to_str()).unwrap_or("");
     if !ext.eq_ignore_ascii_case("zip") {
         return Err(UpdaterError::SafetyGate(
-            "Archiwum Windows musi posiadać rozszerzenie .zip dla Expand-Archive".into(),
+            "Archiwum aktualizacji Windows musi posiadać rozszerzenie .zip".into(),
         ));
     }
 
-    // 1. Walidacja zawartości ZIP w Rust PRZED wywołaniem Expand-Archive lub tworzeniem katalogu staging
+    // 1. Walidacja zawartości ZIP w Rust PRZED rozpakowaniem i utworzeniem katalogu staging
     let entry_count = validate_zip_archive(zip_path, limits)?;
 
     // 2. Przygotowanie czystego katalogu staging
@@ -3224,40 +3395,13 @@ pub fn extract_zip_safe_windows(
     fs::create_dir_all(staging_dir)
         .map_err(|e| UpdaterError::Io(format!("Nie można utworzyć katalogu staging: {e}")))?;
 
-    let zip_str = zip_path
-        .to_str()
-        .ok_or_else(|| UpdaterError::UnsafeArchivePath("Nieprawidłowa ścieżka zip".into()))?;
-    let dest_str = staging_dir
-        .to_str()
-        .ok_or_else(|| UpdaterError::UnsafeArchivePath("Nieprawidłowa ścieżka staging".into()))?;
-
-    let output = std::process::Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            "Expand-Archive -LiteralPath $env:SPLOGBOOK_ZIP_PATH -DestinationPath $env:SPLOGBOOK_DEST_DIR -Force",
-        ])
-        .env("SPLOGBOOK_ZIP_PATH", zip_str)
-        .env("SPLOGBOOK_DEST_DIR", dest_str)
-        .output()
-        .map_err(|e| {
-            UpdaterError::Io(format!(
-                "Nie udało się uruchomić powershell dla Expand-Archive: {e}"
-            ))
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    // 3. Rozpakowanie w procesie; każdy błąd usuwa cały staging (FAIL-CLOSED)
+    if let Err(e) = extract_validated_zip(zip_path, staging_dir, limits) {
         let _ = fs::remove_dir_all(staging_dir);
-        return Err(UpdaterError::Io(format!(
-            "Błąd rozpakowywania Expand-Archive: {}",
-            stderr.trim()
-        )));
+        return Err(e);
     }
 
+    // 4. Ponowna kontrola rozpakowanego stagingu: symlinki, wyjście poza staging, limity
     let mut actual_count = 0;
     let mut total_size: u64 = 0;
 
@@ -3312,6 +3456,38 @@ pub fn extract_zip_safe_windows(
     Ok(entry_count)
 }
 
+/// Posortowane nazwy najwyższego poziomu stagingu do komunikatu błędu (najwyżej 20, katalogi
+/// z `/` na końcu), aby błąd układu z innej maszyny dało się zdiagnozować bez dostępu do niej.
+fn staging_top_level_listing(staging_dir: &Path) -> String {
+    const SHOWN: usize = 20;
+    let mut names: Vec<String> = std::fs::read_dir(staging_dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| {
+                    let mut name = entry.file_name().to_string_lossy().into_owned();
+                    if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                        name.push('/');
+                    }
+                    name
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if names.is_empty() {
+        return "pusty".to_string();
+    }
+    names.sort();
+    let hidden = names.len().saturating_sub(SHOWN);
+    names.truncate(SHOWN);
+    let mut listing = names.join(", ");
+    if hidden > 0 {
+        use std::fmt::Write as _;
+        let _ = write!(listing, " i {hidden} innych");
+    }
+    listing
+}
+
 /// Waliduje kompletność i poprawność układu katalogu staging przed przystąpieniem do zamiany plików.
 pub fn validate_staging_layout(
     staging_dir: &Path,
@@ -3327,7 +3503,8 @@ pub fn validate_staging_layout(
     let exe_path = staging_dir.join(expected_executable_name);
     if !exe_path.exists() {
         return Err(UpdaterError::InvalidStagingLayout(format!(
-            "Brak wymaganego pliku wykonywalnego '{expected_executable_name}' w staging layout"
+            "Brak wymaganego pliku wykonywalnego '{expected_executable_name}' w staging layout (zawartość: {})",
+            staging_top_level_listing(staging_dir)
         )));
     }
 
@@ -7018,6 +7195,224 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
+    /// ZIP zapisany crate'em `zip`, wpisy na przemian Deflated i Stored.
+    fn zip_with_methods(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut buf);
+            for (i, (name, data)) in entries.iter().enumerate() {
+                let method = if i % 2 == 0 {
+                    zip::CompressionMethod::Deflated
+                } else {
+                    zip::CompressionMethod::Stored
+                };
+                let opts = zip::write::SimpleFileOptions::default().compression_method(method);
+                w.start_file(*name, opts).unwrap();
+                w.write_all(data).unwrap();
+            }
+            w.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    /// Jednowpisowe archiwum z `create_test_zip` z poprawionymi polami nagłówków
+    /// (lokalnego pod `local`, centralnego pod `central`, liczone od początku nagłówka).
+    fn patched_single_entry_zip(name: &str, data: &[u8], field: usize, value: u16) -> Vec<u8> {
+        let mut bytes = create_test_zip(&[(name, data, 0)]);
+        let central = 30 + name.len() + data.len();
+        // Pole w nagłówku centralnym leży 2 bajty dalej (dodatkowe „version made by”).
+        bytes[field..field + 2].copy_from_slice(&value.to_le_bytes());
+        bytes[central + field + 2..central + field + 4].copy_from_slice(&value.to_le_bytes());
+        bytes
+    }
+
+    /// S17d/CI 2026-11-30: archiwum w układzie wydania (D3) — wpisy Deflated i Stored,
+    /// zagnieżdżone `hamlib/bin/`, plik z kropką i plik bez rozszerzenia — jest odtwarzane
+    /// w procesie bajt w bajt, także w katalogu ze spacją w nazwie.
+    #[test]
+    fn zip_extraction_in_process_restores_the_release_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = b"MZ SPLogbook ".repeat(400);
+        let entries: Vec<(&str, &[u8])> = vec![
+            ("SPLogbook.exe", &exe),
+            ("splogbook-updater.exe", b"MZ updater"),
+            (".splogbook-portable", b"SPLogbook Windows Portable ZIP"),
+            ("LICENSE", b"GPL-3.0-or-later"),
+            ("README.md", b"# SPLogbook"),
+            ("hamlib/bin/rigctld.exe", b"MZ rigctld"),
+            ("hamlib/bin/libhamlib-4.dll", b"MZ libhamlib"),
+            ("hamlib/COPYING.LIB", b"LGPL"),
+        ];
+        let zip_path = dir.path().join("update.zip");
+        std::fs::write(&zip_path, zip_with_methods(&entries)).unwrap();
+        let staging = dir.path().join("staging dir with spaces");
+        std::fs::create_dir_all(&staging).unwrap();
+        let limits = ArchiveLimits::default();
+
+        assert_eq!(
+            validate_zip_archive(&zip_path, &limits).unwrap(),
+            entries.len()
+        );
+        assert_eq!(
+            extract_validated_zip(&zip_path, &staging, &limits).unwrap(),
+            entries.len()
+        );
+        for (name, data) in &entries {
+            assert_eq!(&std::fs::read(staging.join(name)).unwrap(), data, "{name}");
+        }
+        let files = walkdir::WalkDir::new(&staging)
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_file())
+            .count();
+        assert_eq!(files, entries.len(), "no file beyond the archive entries");
+        assert!(validate_staging_layout(&staging, "SPLogbook.exe").is_ok());
+    }
+
+    /// Uszkodzone dane wpisu (CRC-32 niezgodne z nagłówkiem) przerywają ekstrakcję.
+    #[test]
+    fn zip_extraction_rejects_an_entry_whose_crc_does_not_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = create_test_zip(&[("SPLogbook.exe", b"MZ original payload", 0)]);
+        bytes[30 + "SPLogbook.exe".len() + 3] ^= 0xFF;
+        let zip_path = dir.path().join("corrupt.zip");
+        std::fs::write(&zip_path, bytes).unwrap();
+        let staging = dir.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let limits = ArchiveLimits::default();
+
+        assert!(
+            validate_zip_archive(&zip_path, &limits).is_ok(),
+            "only the data is damaged"
+        );
+        assert!(matches!(
+            extract_validated_zip(&zip_path, &staging, &limits),
+            Err(UpdaterError::UnsafeArchivePath(_))
+        ));
+    }
+
+    /// Limity rozmiaru są liczone z zapisywanych bajtów, nie tylko z nagłówka.
+    #[test]
+    fn zip_extraction_enforces_the_size_limits_while_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("big.zip");
+        std::fs::write(
+            &zip_path,
+            zip_with_methods(&[("SPLogbook.exe", b"0123456789ABCDEF"), ("b.bin", b"012345")]),
+        )
+        .unwrap();
+        let single = ArchiveLimits {
+            max_entries: 10,
+            max_total_size: 1_000,
+            max_single_size: 8,
+        };
+        let staging = dir.path().join("s1");
+        std::fs::create_dir_all(&staging).unwrap();
+        assert!(matches!(
+            extract_validated_zip(&zip_path, &staging, &single),
+            Err(UpdaterError::ArchiveLimitExceeded(_))
+        ));
+        let total = ArchiveLimits {
+            max_entries: 10,
+            max_total_size: 20,
+            max_single_size: 100,
+        };
+        let staging = dir.path().join("s2");
+        std::fs::create_dir_all(&staging).unwrap();
+        assert!(matches!(
+            extract_validated_zip(&zip_path, &staging, &total),
+            Err(UpdaterError::ArchiveLimitExceeded(_))
+        ));
+    }
+
+    /// Wpis zaszyfrowany albo z nieobsługiwaną metodą kompresji nie jest rozpakowywany.
+    #[test]
+    fn zip_extraction_refuses_encrypted_and_unsupported_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = ArchiveLimits::default();
+        // Pole flag: offset 6, metoda kompresji: offset 8 w nagłówku lokalnym.
+        for (label, field, value) in [("encrypted", 6, 0x0001u16), ("method 99", 8, 99)] {
+            let zip_path = dir.path().join(format!("{field}.zip"));
+            std::fs::write(
+                &zip_path,
+                patched_single_entry_zip("SPLogbook.exe", b"MZ payload", field, value),
+            )
+            .unwrap();
+            let staging = dir.path().join(format!("staging-{field}"));
+            std::fs::create_dir_all(&staging).unwrap();
+            assert!(
+                matches!(
+                    extract_validated_zip(&zip_path, &staging, &limits),
+                    Err(UpdaterError::UnsafeArchivePath(_))
+                ),
+                "{label}"
+            );
+            assert!(!staging.join("SPLogbook.exe").exists(), "{label}");
+        }
+    }
+
+    /// Dwa wpisy różniące się wielkością liter nie mogą nadpisać się nawzajem.
+    #[test]
+    fn zip_extraction_refuses_case_insensitive_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("dup.zip");
+        std::fs::write(
+            &zip_path,
+            zip_with_methods(&[("SPLogbook.exe", b"MZ one"), ("splogbook.EXE", b"MZ two")]),
+        )
+        .unwrap();
+        let staging = dir.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        assert!(extract_validated_zip(&zip_path, &staging, &ArchiveLimits::default()).is_err());
+    }
+
+    /// Brak głównej binarki w stagingu: komunikat wymienia, co faktycznie się tam znalazło.
+    #[test]
+    fn staging_layout_error_lists_what_the_staging_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("SPLogbook-Windows-x64")).unwrap();
+        std::fs::write(dir.path().join("README.md"), b"docs").unwrap();
+        let Err(UpdaterError::InvalidStagingLayout(message)) =
+            validate_staging_layout(dir.path(), "SPLogbook.exe")
+        else {
+            panic!("missing executable must be an invalid layout");
+        };
+        assert!(message.contains("README.md"), "{message}");
+        assert!(message.contains("SPLogbook-Windows-x64/"), "{message}");
+
+        let empty = tempfile::tempdir().unwrap();
+        let Err(UpdaterError::InvalidStagingLayout(message)) =
+            validate_staging_layout(empty.path(), "SPLogbook.exe")
+        else {
+            panic!("empty staging must be an invalid layout");
+        };
+        assert!(message.contains("pusty"), "{message}");
+    }
+
+    /// Windows: błąd ekstrakcji usuwa cały staging (FAIL-CLOSED).
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn windows_zip_extraction_failure_removes_the_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = create_test_zip(&[
+            ("README.md", b"docs", 0),
+            ("SPLogbook.exe", b"MZ original payload", 0),
+        ]);
+        let second = 30 + "README.md".len() + 4;
+        bytes[second + 30 + "SPLogbook.exe".len() + 2] ^= 0xFF;
+        let zip_path = dir.path().join("corrupt.zip");
+        std::fs::write(&zip_path, bytes).unwrap();
+        let staging = dir.path().join("staging");
+
+        let res = extract_zip_safe_windows(&zip_path, &staging, &ArchiveLimits::default());
+        assert!(matches!(res, Err(UpdaterError::UnsafeArchivePath(_))));
+        assert!(
+            !staging.exists(),
+            "a partially extracted staging must not remain"
+        );
+    }
+
     #[test]
     fn windows_zip_valid_flat_archive() {
         let temp_dir =
@@ -7514,29 +7909,6 @@ mod tests {
         assert_eq!(win_zip.extension().and_then(|s| s.to_str()), Some("zip"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
-    }
-
-    #[test]
-    fn windows_staging_paths_are_passed_without_shell_interpolation() {
-        let zip_path = Path::new("C:\\temp\\path with spaces\\artifact.zip");
-        let dest_path = Path::new("C:\\temp\\staging directory\\out");
-        let args = [
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            "param($z, $d) Expand-Archive -LiteralPath $z -DestinationPath $d -Force",
-            "-z",
-            zip_path.to_str().unwrap(),
-            "-d",
-            dest_path.to_str().unwrap(),
-        ];
-        assert_eq!(args[6], "-z");
-        assert_eq!(args[7], "C:\\temp\\path with spaces\\artifact.zip");
-        assert_eq!(args[8], "-d");
-        assert_eq!(args[9], "C:\\temp\\staging directory\\out");
-        assert!(!args[5].contains("path with spaces"));
     }
 
     #[test]

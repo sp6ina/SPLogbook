@@ -144,10 +144,10 @@ Przykład ilustracyjny (wartości `commit`, `size` i `sha256` są przykładowe):
 ## 4. Bezpieczna Ekstrakcja i Przygotowanie Stagingu (REL-001)
 
 ### Rozwiązanie problemu formatów Windows i Linux
-1. **Windows PowerShell 5.1 compatibility:**
-   Cmdlet `Expand-Archive` w środowisku Windows PowerShell 5.1 wymaga, aby plik wejściowy posiadał bezwzględnie rozszerzenie `.zip`.
-   Pobieranie plików na Windows zostało zmienione z nienazwanego pliku `.tmp` na dedykowaną ścieżkę tymczasową z rozszerzeniem `.zip`:
-   `.SPLogbook_update_{pid}.zip`.
+1. **Rozpakowanie ZIP na Windows w procesie:**
+   Pobrane archiwum jest zapisywane pod ścieżką tymczasową z rozszerzeniem `.zip` (`.SPLogbook_update_{pid}.zip`; inne rozszerzenie jest odrzucane).
+   Po walidacji w Rust (`validate_zip_archive`) SPLogbook rozpakowuje je sam (`extract_validated_zip`, crate `zip`: metody Stored i Deflated, kontrola CRC-32, pliki tworzone wyłącznie jako nowe, limity liczone z zapisanych bajtów), bez `powershell.exe` i `Expand-Archive`.
+   Wynik nie zależy więc od wersji PowerShella ani jego modułów: w dry runie Build and Release `46356017379` `Expand-Archive` na runnerze windows-2025 kończył się sukcesem bez `SPLogbook.exe` w stagingu.
 2. **Spłaszczanie pojedynczego katalogu nadrzędnego (Single-root Flattening):**
    Archiwa przygotowywane przez potok CI (np. `SPLogbook-Linux-x86_64.tar.gz`) pakują pliki w nadrzędnym folderze `SPLogbook-Linux-x86_64/`.
    Funkcja `flatten_single_root_directory(&staging_dir)` automatycznie wykrywa obecność pojedynczego katalogu głównego i bezpiecznie przemieszcza jego zawartość poziom wyżej, zapewniając bezpośrednią dostępność pliku wykonywalnego i zasobów aplikacji.

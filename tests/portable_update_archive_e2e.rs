@@ -550,7 +550,7 @@ fn crc32(data: &[u8]) -> u32 {
     crc.sum()
 }
 
-/// Data DOS 2026-11-28 (poprawna data ułatwia `Expand-Archive`).
+/// Data DOS 2026-11-28 (poprawna data, jak w archiwach wydania).
 const DOS_DATE: u16 = (46 << 9) | (11 << 5) | 28;
 
 /// ZIP bez kompresji (stored), płaski jak `Compress-Archive -Path "$pkgDir\*"`.
@@ -602,8 +602,8 @@ fn build_zip(path: &Path, payload: &[(String, Vec<u8>)]) {
     fs::write(path, out).unwrap();
 }
 
-/// Ekstrakcja ZIP z `build_zip` (wpisy stored, bez deskryptorów) dla platform bez
-/// produkcyjnego `Expand-Archive`.
+/// Ekstrakcja ZIP z `build_zip` (wpisy stored, bez deskryptorów) dla platform innych niż
+/// Windows, gdzie produkcyjna `extract_zip_safe_windows` nie jest kompilowana.
 fn extract_stored_zip(
     zip: &Path,
     staging: &Path,
@@ -1056,9 +1056,9 @@ fn real_linux_tar_gz(archive: &Path) {
     eprintln!("REAL LINUX TAR.GZ SELF-UPDATE VERIFIED ({version}, {commit})");
 }
 
-/// Windows: instalacja = rozpakowany ZIP; aktualizacja tym samym ZIP przez produkcyjne
-/// `Expand-Archive`, plan, żądanie pomocnika i `WindowsHelperEngine` z prawdziwym
-/// `--check-health-startup` binarki z paczki.
+/// Windows: instalacja = rozpakowany ZIP; aktualizacja tym samym ZIP przez produkcyjną
+/// ekstrakcję (`extract_zip_safe_windows`), plan, żądanie pomocnika i `WindowsHelperEngine`
+/// z prawdziwym `--check-health-startup` binarki z paczki.
 #[cfg(windows)]
 fn real_windows_zip(archive: &Path) {
     let (version, commit) = expected_release_identity();
@@ -1145,7 +1145,7 @@ fn real_windows_zip(archive: &Path) {
 
 #[cfg(not(windows))]
 fn real_windows_zip(_archive: &Path) {
-    panic!("FAIL-CLOSED: the Windows ZIP is verified on Windows (production Expand-Archive)");
+    panic!("FAIL-CLOSED: the Windows ZIP is verified on Windows (production ZIP extraction)");
 }
 
 /// Opt-in: `SPLOG_RUN_PORTABLE_ARCHIVE_E2E=1` i `SPLOG_PORTABLE_ARCHIVE_PATH=<archiwum>`.

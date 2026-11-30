@@ -12145,3 +12145,70 @@ fn release_workflow_manifest_template_is_accepted_by_the_updater() {
         );
     }
 }
+
+/// Źródło funkcji od `signature` do zamykającego nawiasu jej ciała (liczenie nawiasów).
+fn s17d_function_source<'a>(source: &'a str, signature: &str) -> &'a str {
+    let start = source
+        .find(signature)
+        .unwrap_or_else(|| panic!("brak funkcji {signature}"));
+    let body = start + source[start..].find('{').expect("ciało funkcji");
+    let mut depth = 0usize;
+    for (offset, ch) in source[body..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &source[start..=body + offset];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("niezamknięta funkcja {signature}");
+}
+
+/// S17d/CI (dry run Build and Release 46356017379, 2026-11-30): archiwum aktualizacji Windows
+/// jest rozpakowywane w procesie crate'em `zip`. `Expand-Archive` uruchamiany przez
+/// `powershell.exe` zależał od modułów PowerShella na komputerze: na runnerze windows-2025
+/// kończył się sukcesem bez `SPLogbook.exe` w stagingu.
+#[test]
+fn s17d_windows_zip_extraction_runs_in_process_without_powershell() {
+    let source = fs::read_to_string("src/cloud/updater.rs").expect("src/cloud/updater.rs");
+    let no_external_program = |name: &str, body: &str| {
+        for line in qa_code_lines(body) {
+            for forbidden in [
+                "Command::new",
+                "powershell",
+                "Expand-Archive",
+                "cmd.exe",
+                "tar.exe",
+            ] {
+                assert!(
+                    !line.contains(forbidden),
+                    "{name} nie może uruchamiać zewnętrznego programu ({forbidden}): {line}"
+                );
+            }
+        }
+    };
+    let entry = s17d_function_source(&source, "pub fn extract_zip_safe_windows(");
+    no_external_program("extract_zip_safe_windows", entry);
+    let core = s17d_function_source(&source, "fn extract_validated_zip(");
+    no_external_program("extract_validated_zip", core);
+    assert!(
+        entry.contains("validate_zip_archive(zip_path, limits)?"),
+        "walidacja ZIP w Rust musi poprzedzać rozpakowanie"
+    );
+    assert!(
+        entry.contains("extract_validated_zip(zip_path, staging_dir, limits)"),
+        "extract_zip_safe_windows musi rozpakowywać w procesie"
+    );
+    assert!(
+        entry.contains("fs::remove_dir_all(staging_dir)"),
+        "błąd ekstrakcji musi usuwać staging"
+    );
+    assert!(
+        core.contains("zip::ZipArchive::new") && core.contains("create_new(true)"),
+        "ekstrakcja w procesie: crate zip, pliki tworzone wyłącznie jako nowe"
+    );
+}
