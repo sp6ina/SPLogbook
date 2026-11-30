@@ -2181,6 +2181,68 @@ async fn hub_shutdown_release_targets_owner_only() {
 }
 
 #[tokio::test]
+async fn hub_release_tx_in_unknown_state_reaches_backend() {
+    let mut hub = RigHub::new();
+    let rig = RigId::new("RIG_UNKNOWN").unwrap();
+    let shared = MockBackendState::default();
+
+    let (service, mut handle) = RigService::spawn(
+        rig.clone(),
+        Box::new(MockRigBackend::new(CatBackendKind::Kenwood, shared.clone())),
+        Duration::from_millis(50),
+    );
+    handle.attach_join_handle(tokio::spawn(service.run()));
+    hub.register_service(handle).unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    hub.tx_arbiter_mut()
+        .set_unknown(Some(rig.clone()), TxUnknownReason::Timeout);
+
+    let _ = hub.release_tx(&rig, Duration::from_millis(500)).await;
+
+    assert!(
+        shared
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| matches!(c, RigCommand::SetPtt(false))),
+        "PTT OFF must reach the backend from the Unknown state"
+    );
+}
+
+#[tokio::test]
+async fn hub_shutdown_releases_unknown_target() {
+    let mut hub = RigHub::new();
+    let rig = RigId::new("RIG_UNKNOWN_SHUTDOWN").unwrap();
+    let shared = MockBackendState::default();
+
+    let (service, mut handle) = RigService::spawn(
+        rig.clone(),
+        Box::new(MockRigBackend::new(CatBackendKind::Yaesu, shared.clone())),
+        Duration::from_millis(50),
+    );
+    handle.attach_join_handle(tokio::spawn(service.run()));
+    hub.register_service(handle).unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    hub.tx_arbiter_mut()
+        .set_unknown(Some(rig.clone()), TxUnknownReason::Timeout);
+
+    hub.shutdown(Duration::from_millis(500)).await.unwrap();
+
+    assert!(
+        shared
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| matches!(c, RigCommand::SetPtt(false))),
+        "shutdown must release a transmitter whose state is unknown"
+    );
+}
+
+#[tokio::test]
 async fn hub_shutdown_unknown_does_not_broadcast_ptt_false() {
     let mut hub = RigHub::new();
     let r1 = RigId::new("RIG_UNK_1").unwrap();

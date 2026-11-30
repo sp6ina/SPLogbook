@@ -733,21 +733,41 @@ impl TxArbiter {
         )
     }
 
-    /// Zwraca radio, które należy bezpiecznie rozłączyć (wyłączyć PTT) w trakcie procedury shutdown.
+    /// Sprawdza, czy wskazanemu radiu wolno wysłać awaryjne PTT OFF bez własności TX.
     ///
-    /// Zwraca `Some(RigId)` wyłącznie wtedy, gdy arbiter jest w stanie `Owned`.
-    /// W stanach `Idle` oraz `Unknown` procedura shutdown nie wysyła nadmiarowych komend PTT false.
-    pub fn shutdown_release_target(&self) -> Option<RigId> {
+    /// Awaryjne zwolnienie jest dozwolone, gdy arbiter nie ma potwierdzonego właściciela
+    /// innego radia: w stanie `Requesting`/`Releasing` dla tego samego radia oraz w stanie
+    /// `Unknown` (także bez wskazanego radia). W stanach `Idle` i `Owned` innego radia
+    /// zwolnienie nie jest wysyłane, aby nie odkluczyć nadajnika innego radia.
+    pub fn allows_emergency_release(&self, rig_id: &RigId) -> bool {
         match &self.state {
-            TxArbiterState::Owned { rig_id, .. } => Some(rig_id.clone()),
-            _ => None,
+            TxArbiterState::Requesting { rig_id: target, .. }
+            | TxArbiterState::Releasing { rig_id: target, .. } => target == rig_id,
+            TxArbiterState::Unknown { rig_id: target, .. } => {
+                target.as_ref().is_none_or(|current| current == rig_id)
+            }
+            TxArbiterState::Idle | TxArbiterState::Owned { .. } => false,
+        }
+    }
+
+    /// Zwraca radio, które należy bezpiecznie odkluczyć w trakcie procedury shutdown.
+    ///
+    /// Obejmuje `Owned`, `Requesting`, `Releasing` oraz `Unknown` (z radiem lub bez),
+    /// ponieważ w tych stanach nadajnik może być załączony. `Idle` nie wymaga żadnej komendy.
+    pub fn emergency_release_target(&self) -> Option<RigId> {
+        match &self.state {
+            TxArbiterState::Owned { rig_id, .. }
+            | TxArbiterState::Requesting { rig_id, .. }
+            | TxArbiterState::Releasing { rig_id, .. } => Some(rig_id.clone()),
+            TxArbiterState::Unknown { rig_id, .. } => rig_id.clone(),
+            TxArbiterState::Idle => None,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::redact_sensitive_info;
+    use super::*;
 
     #[test]
     fn f18_redact_sensitive_info_never_panics_on_length_expanding_utf8() {
@@ -790,5 +810,38 @@ mod tests {
             let out = redact_sensitive_info(input);
             assert!(out.contains("[REDACTED]"), "missing redaction for {input}");
         }
+    }
+
+    #[test]
+    fn emergency_release_is_limited_to_unowned_states() {
+        let rig = RigId::new("RIG_A").unwrap();
+        let other = RigId::new("RIG_B").unwrap();
+        let mut arbiter = TxArbiter::new();
+
+        assert!(!arbiter.allows_emergency_release(&rig));
+        assert_eq!(arbiter.emergency_release_target(), None);
+
+        arbiter.request_tx(&rig, RigCommandId::new(1)).unwrap();
+        assert!(arbiter.allows_emergency_release(&rig));
+        assert!(!arbiter.allows_emergency_release(&other));
+        assert_eq!(arbiter.emergency_release_target().as_ref(), Some(&rig));
+
+        arbiter.confirm_tx(&rig, RigCommandId::new(1)).unwrap();
+        assert!(!arbiter.allows_emergency_release(&rig));
+        assert_eq!(arbiter.emergency_release_target().as_ref(), Some(&rig));
+
+        arbiter.begin_release(&rig, RigCommandId::new(2)).unwrap();
+        assert!(arbiter.allows_emergency_release(&rig));
+        assert_eq!(arbiter.emergency_release_target().as_ref(), Some(&rig));
+
+        arbiter.set_unknown(Some(other.clone()), TxUnknownReason::Timeout);
+        assert!(arbiter.allows_emergency_release(&other));
+        assert!(!arbiter.allows_emergency_release(&rig));
+        assert_eq!(arbiter.emergency_release_target().as_ref(), Some(&other));
+
+        arbiter.set_unknown(None, TxUnknownReason::Timeout);
+        assert!(arbiter.allows_emergency_release(&rig));
+        assert!(arbiter.allows_emergency_release(&other));
+        assert_eq!(arbiter.emergency_release_target(), None);
     }
 }

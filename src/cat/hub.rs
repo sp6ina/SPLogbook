@@ -765,8 +765,19 @@ impl RigHub {
                 let release_start = tokio::time::Instant::now();
                 let pre_generation = handle.snapshot().state_generation;
 
-                // Krok 1: Weryfikacja zwalniania (Owned -> Releasing)
-                self.tx_arbiter.begin_release(&target_rig, cmd.command_id)?;
+                // Krok 1: zwolnienie właściciela (Owned -> Releasing). Jeżeli arbiter nie ma
+                // właściciela, lecz nadajnik może być załączony (Requesting/Releasing/Unknown),
+                // wysyłamy jedną awaryjną komendę PTT OFF bez zmiany stanu maszyny.
+                let emergency_release =
+                    match self.tx_arbiter.begin_release(&target_rig, cmd.command_id) {
+                        Ok(()) => false,
+                        Err(error) => {
+                            if !self.tx_arbiter.allows_emergency_release(&target_rig) {
+                                return Err(error.into());
+                            }
+                            true
+                        }
+                    };
                 let _ = self.event_tx.send(RoutedRigEvent::new(
                     target_rig.clone(),
                     cmd.target.receiver_id.clone(),
@@ -791,6 +802,61 @@ impl RigHub {
                         let confirmed_rx = snap.state.as_ref().is_some_and(|s| !s.ptt);
                         let is_fresh = snap.last_state_update.is_some_and(|t| t >= release_start)
                             && snap.state_generation > pre_generation;
+
+                        if emergency_release {
+                            // Awaryjne zwolnienie nie zmienia maszyny stanów poza dwoma
+                            // bezpiecznymi przypadkami: anulowaniem oczekującego żądania
+                            // i resynchronizacją z Unknown po potwierdzonym RX.
+                            if matches!(self.tx_arbiter.state(), TxArbiterState::Releasing { .. }) {
+                                // Inne polecenie prowadzi już zwolnienie; nie dublujemy stanu.
+                                return Ok(());
+                            }
+                            let was_requesting = matches!(
+                                self.tx_arbiter.state(),
+                                TxArbiterState::Requesting { .. }
+                            );
+                            let was_unknown =
+                                matches!(self.tx_arbiter.state(), TxArbiterState::Unknown { .. });
+
+                            if is_target_rig && confirmed_rx && is_fresh {
+                                if was_requesting {
+                                    let _ = self.tx_arbiter.apply_ptt_outcome(
+                                        &target_rig,
+                                        cmd.command_id,
+                                        PttCommandOutcome::Rejected,
+                                    );
+                                } else if was_unknown {
+                                    let _ = self.tx_arbiter.resync_with_fresh_audit(
+                                        &target_rig,
+                                        true,
+                                        snap.last_state_update,
+                                    );
+                                }
+                                let _ = self.event_tx.send(RoutedRigEvent::new(
+                                    target_rig,
+                                    cmd.target.receiver_id,
+                                    RigHubEvent::TxArbiterStateChanged(
+                                        self.tx_arbiter.state().clone(),
+                                    ),
+                                ));
+                                return Ok(());
+                            }
+
+                            if !was_unknown {
+                                self.tx_arbiter.set_unknown(
+                                    Some(target_rig.clone()),
+                                    TxUnknownReason::ReleaseTimeout,
+                                );
+                            }
+                            let _ = self.event_tx.send(RoutedRigEvent::new(
+                                target_rig,
+                                cmd.target.receiver_id,
+                                RigHubEvent::TxArbiterStateChanged(self.tx_arbiter.state().clone()),
+                            ));
+                            return Err(RigHubError::TxArbiter(TxArbiterError::StateUnknown {
+                                reason: TxUnknownReason::ReleaseTimeout,
+                            }));
+                        }
 
                         if is_target_rig && confirmed_rx && is_fresh {
                             self.tx_arbiter.apply_ptt_outcome(
@@ -1006,8 +1072,8 @@ impl RigHub {
         self.shutting_down = true;
         let deadline = tokio::time::Instant::now() + timeout;
 
-        // 1. Bezpieczne zwolnienie PTT wyłącznie dla właściciela (jeśli istnieje)
-        if let Some(owner) = self.tx_arbiter.shutdown_release_target()
+        // 1. Bezpieczne zwolnienie PTT dla radia zaangażowanego w nadawanie (także Unknown)
+        if let Some(owner) = self.tx_arbiter.emergency_release_target()
             && let Some(handle) = self.services.get(&owner)
         {
             let now = tokio::time::Instant::now();
