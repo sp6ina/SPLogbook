@@ -331,6 +331,10 @@ fn f17_each_gate_blocks_both_intents() {
         }
         let mut port = RecordingPort::default();
         for intent in [PttIntent::RequestOn, PttIntent::RequestOff] {
+            // Fokus pola tekstowego nie blokuje już PTT OFF (akcja bezpieczeństwa).
+            if intent == PttIntent::RequestOff && name == "text" {
+                continue;
+            }
             for tx_state in ALL_TX_STATES {
                 let input = snapshot(
                     PttActionSource::KeyboardShortcut,
@@ -428,38 +432,64 @@ fn f17_port_errors_are_failures_never_successes() {
 }
 
 #[test]
-fn f17_arbiter_error_states_never_call_the_port() {
+fn f17_arbiter_error_states_never_call_the_port_for_on() {
     for tx_state in [
         PttTransmitState::Requesting,
         PttTransmitState::Releasing,
         PttTransmitState::Unknown,
     ] {
         let mut port = RecordingPort::default();
-        for intent in [PttIntent::RequestOn, PttIntent::RequestOff] {
-            let outcome = dispatch(&shortcut_snapshot(intent), tx_state, AUTHORIZED, &mut port);
-            assert!(!outcome.is_request(), "{tx_state:?} / {intent:?}");
-        }
+        let on = dispatch(
+            &shortcut_snapshot(PttIntent::RequestOn),
+            tx_state,
+            AUTHORIZED,
+            &mut port,
+        );
+        assert!(!on.is_request(), "PTT ON must be refused in {tx_state:?}");
+
+        // Zwolnienie nadajnika jest dozwolone w każdym z tych stanów.
+        let off = dispatch(
+            &shortcut_snapshot(PttIntent::RequestOff),
+            tx_state,
+            AUTHORIZED,
+            &mut port,
+        );
+        assert_eq!(
+            off,
+            PttDispatchOutcome::RequestedOff,
+            "PTT OFF must be delivered in {tx_state:?}"
+        );
+
         assert_eq!(port.on_calls, 0);
-        assert_eq!(port.off_calls, 0);
+        assert_eq!(port.off_calls, 1);
     }
 }
 
 #[test]
-fn f17_unknown_tx_state_requires_resynchronisation_and_is_never_optimistic() {
-    for intent in [PttIntent::RequestOn, PttIntent::RequestOff] {
-        let mut port = RecordingPort::default();
-        assert_eq!(
-            dispatch(
-                &shortcut_snapshot(intent),
-                PttTransmitState::Unknown,
-                AUTHORIZED,
-                &mut port
-            ),
-            PttDispatchOutcome::RefusedUnknownTxState
-        );
-        assert_eq!(port.on_calls, 0);
-        assert_eq!(port.off_calls, 0);
-    }
+fn f17_unknown_tx_state_refuses_on_and_still_allows_off() {
+    let mut port = RecordingPort::default();
+    assert_eq!(
+        dispatch(
+            &shortcut_snapshot(PttIntent::RequestOn),
+            PttTransmitState::Unknown,
+            AUTHORIZED,
+            &mut port
+        ),
+        PttDispatchOutcome::RefusedUnknownTxState
+    );
+    assert_eq!(port.on_calls, 0);
+
+    assert_eq!(
+        dispatch(
+            &shortcut_snapshot(PttIntent::RequestOff),
+            PttTransmitState::Unknown,
+            AUTHORIZED,
+            &mut port
+        ),
+        PttDispatchOutcome::RequestedOff
+    );
+    assert_eq!(port.off_calls, 1);
+    assert_eq!(port.on_calls, 0);
 }
 
 // ==========================================================================================
@@ -531,13 +561,22 @@ fn f17_combinatorial_matrix_holds_every_safety_invariant() {
                                         assert!(gates_open(gates));
                                     }
 
-                                    // P4: PTT OFF wyłącznie z potwierdzonego stanu Owned.
+                                    // P4: PTT OFF jest dozwolone w każdym stanie, w którym
+                                    // nadajnik mógł zostać załączony.
                                     if outcome == PttDispatchOutcome::RequestedOff {
                                         assert_eq!(intent, PttIntent::RequestOff);
-                                        assert_eq!(tx_state, PttTransmitState::Owned);
+                                        assert!(matches!(
+                                            tx_state,
+                                            PttTransmitState::Owned
+                                                | PttTransmitState::Requesting
+                                                | PttTransmitState::Releasing
+                                                | PttTransmitState::Unknown
+                                        ));
                                         if source != PttActionSource::FocusLossRelease {
                                             assert!(pressed && !repeat && modifiers_ok);
-                                            assert!(gates_open(gates));
+                                            assert!(gates.window_focused);
+                                            assert!(!gates.ime_composing);
+                                            assert!(!gates.modal_open);
                                         }
                                     }
 
@@ -766,6 +805,7 @@ fn f17_stress_cancellation_and_arbiter_errors_are_denied() {
     for _ in 0..1_000 {
         let mut port = RecordingPort::default();
         // Anulowanie: stan Requesting/Releasing, czyli żądanie już nadane i niepotwierdzone.
+        // PTT OFF musi dotrzeć do portu w obu stanach.
         for tx_state in [PttTransmitState::Requesting, PttTransmitState::Releasing] {
             let outcome = dispatch(
                 &shortcut_snapshot(PttIntent::RequestOff),
@@ -773,9 +813,9 @@ fn f17_stress_cancellation_and_arbiter_errors_are_denied() {
                 AUTHORIZED,
                 &mut port,
             );
-            assert!(!outcome.is_request());
+            assert_eq!(outcome, PttDispatchOutcome::RequestedOff);
         }
-        assert_eq!(port.off_calls, 0);
+        assert_eq!(port.off_calls, 2);
     }
 }
 
