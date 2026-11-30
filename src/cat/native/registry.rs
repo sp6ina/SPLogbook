@@ -489,14 +489,35 @@ pub static ALL_PROFILES: &[&RigModelProfile] = &[
     &FLEX_8600M,
 ];
 
-/// Wyszukuje profil modelu po nazwie lub identyfikatorze (case-insensitive).
+/// Wyszukuje profil modelu po nazwie lub identyfikatorze.
+///
+/// Dopasowanie jest ścisłe: najpierw cała nazwa musi być identyfikatorem lub nazwą modelu,
+/// potem akceptowane są wyłącznie całe tokeny zapytania (np. `Icom IC-7610`). Dopasowanie
+/// podłańcuchem jest zabronione, bo prowadziło do wyboru krótszego modelu (np. `IC-7300`
+/// dla `IC-7300MK2` albo `FTDX10` dla `FTDX101D`).
 pub fn find_profile_by_model(name: &str) -> Option<&'static RigModelProfile> {
     let query = name.trim().to_ascii_uppercase();
-    ALL_PROFILES.iter().copied().find(|p| {
-        p.model_id.to_ascii_uppercase() == query
-            || p.name.to_ascii_uppercase() == query
-            || query.contains(&p.model_id.to_ascii_uppercase())
-    })
+    if query.is_empty() {
+        return None;
+    }
+
+    if let Some(profile) = ALL_PROFILES
+        .iter()
+        .copied()
+        .find(|p| p.model_id.eq_ignore_ascii_case(&query) || p.name.eq_ignore_ascii_case(&query))
+    {
+        return Some(profile);
+    }
+
+    let tokens: Vec<&str> = query.split_whitespace().collect();
+    ALL_PROFILES
+        .iter()
+        .copied()
+        .filter(|p| {
+            let model_id = p.model_id.to_ascii_uppercase();
+            tokens.iter().any(|token| *token == model_id)
+        })
+        .max_by_key(|p| p.model_id.len())
 }
 
 /// Wyszukuje profil modelu Icom po domyślnym adresie CI-V.
@@ -736,5 +757,31 @@ mod tests {
         assert!(find_profile_by_model("FT-897").is_none());
         assert!(find_profile_by_model("FT-897D").is_none());
         assert!(find_profile_by_model("FT-100").is_none());
+    }
+
+    #[test]
+    fn model_lookup_never_shadows_longer_names() {
+        // Brak profilu musi oznaczać brak dopasowania, nie krótszy model.
+        assert!(
+            find_profile_by_model("IC-7300MK2").is_none(),
+            "IC-7300MK2 must not resolve to IC-7300"
+        );
+        assert!(
+            find_profile_by_model("FTDX101D").is_none(),
+            "FTDX101D must not resolve to FTDX10"
+        );
+        assert!(
+            find_profile_by_model("FLEX-6700R").is_none(),
+            "FLEX-6700R must not resolve to FLEX-6700"
+        );
+
+        assert_eq!(find_profile_by_model("K3S").expect("K3S").model_id, "K3S");
+        assert_eq!(find_profile_by_model("K4D").expect("K4D").model_id, "K4D");
+        assert_eq!(
+            find_profile_by_model("Icom IC-7610")
+                .expect("IC-7610")
+                .model_id,
+            "IC-7610"
+        );
     }
 }

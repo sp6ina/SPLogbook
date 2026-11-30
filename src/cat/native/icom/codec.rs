@@ -558,20 +558,22 @@ impl CiV {
         IcomCiVCodec::decode_frequency_bcd(data).unwrap_or(0)
     }
 
-    pub fn default_address(model: &str) -> u8 {
-        let model_upper = model.to_ascii_uppercase();
-        let model_upper = model_upper.trim();
-        if let Some(addr) = Self::lookup(model_upper) {
-            return addr;
+    /// Zwraca udokumentowany adres CI-V modelu, o ile jest znany.
+    ///
+    /// Brak wpisu oznacza brak wiedzy, a nie adres `0x44` (IC-738): wywołujący musi
+    /// wtedy użyć adresu skonfigurowanego przez operatora albo zgłosić błąd.
+    pub fn default_address(model: &str) -> Option<u8> {
+        let model_upper = model.trim().to_ascii_uppercase();
+        if let Some(addr) = Self::lookup(&model_upper) {
+            return Some(addr);
         }
         let base: &str = model_upper
             .strip_suffix("MKIIG")
-            .or_else(|| model_upper.strip_suffix("MK2"))
             .or_else(|| model_upper.strip_suffix("MKII"))
             .or_else(|| model_upper.strip_suffix("MKIII"))
-            .unwrap_or(model_upper);
+            .unwrap_or(&model_upper);
 
-        Self::lookup(base).unwrap_or(0x44)
+        Self::lookup(base)
     }
 
     fn lookup(model: &str) -> Option<u8> {
@@ -609,6 +611,8 @@ impl CiV {
             "IC-718" => 0x5E,
             "IC-7200" => 0x76,
             "IC-7300" => 0x94,
+            "IC-7300MK2" => 0xB6,
+            "IC-7760" => 0xB2,
             "IC-7410" => 0x80,
             "IC-7600" => 0x7A,
             "IC-7610" => 0x98,
@@ -620,7 +624,9 @@ impl CiV {
             "IC-970" => 0x27,
             "IC-9700" => 0xA2,
             "IC-705" => 0xA4,
-            "IC-905" => 0xB4,
+            "IC-905" => 0xAC,
+            "IC-R8600" => 0x96,
+            "IC-2730E" => 0x90,
             "IC-821H" => 0x4C,
             "IC-820H" => 0x4A,
             "IC-1271" => 0x24,
@@ -949,18 +955,23 @@ mod tests {
 
     #[test]
     fn default_addresses_for_popular_models() {
-        assert_eq!(CiV::default_address("IC-7300"), 0x94);
-        assert_eq!(CiV::default_address("ic-7610"), 0x98);
-        assert_eq!(CiV::default_address("IC-9700"), 0xA2);
-        assert_eq!(CiV::default_address("IC-705"), 0xA4);
-        assert_eq!(CiV::default_address("IC-706MKIIG"), 0x58);
-        assert_eq!(CiV::default_address("IC-756PROIII"), 0x6E);
-        assert_eq!(CiV::default_address("FT-991A"), 0x44);
+        assert_eq!(CiV::default_address("IC-7300"), Some(0x94));
+        assert_eq!(CiV::default_address("ic-7610"), Some(0x98));
+        assert_eq!(CiV::default_address("IC-9700"), Some(0xA2));
+        assert_eq!(CiV::default_address("IC-705"), Some(0xA4));
+        assert_eq!(CiV::default_address("IC-706MKIIG"), Some(0x58));
+        assert_eq!(CiV::default_address("IC-756PROIII"), Some(0x6E));
+        assert_eq!(CiV::default_address("FT-991A"), None);
     }
 
     #[test]
-    fn suffix_normalization() {
-        assert_eq!(CiV::default_address("IC-7300MK2"), 0x94);
+    fn address_table_covers_newer_models_without_generic_fallback() {
+        assert_eq!(CiV::default_address("IC-7300MK2"), Some(0xB6));
+        assert_eq!(CiV::default_address("IC-905"), Some(0xAC));
+        assert_eq!(CiV::default_address("IC-7760"), Some(0xB2));
+        assert_eq!(CiV::default_address("IC-R8600"), Some(0x96));
+        assert_eq!(CiV::default_address("IC-2730E"), Some(0x90));
+        assert_eq!(CiV::default_address("IC-7300X"), None);
     }
 
     #[test]
