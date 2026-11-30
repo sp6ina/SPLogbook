@@ -4,7 +4,7 @@ Single source of truth for verified test counters and dependency-audit state. Co
 only here; every other document links to this file. Never update a counter without a real
 measurement, and always record the measurement date.
 
-**Data pomiaru:** 2026-11-29 (ostatni pomiar: Quick-Wins F-01…F-04 (korekta znaku SCP, paleta z klawiatury, mapa świata, postęp wysyłki) na gałęzi `release/1.4.0`, `cargo test --workspace --all-targets -j 1 --no-fail-fast` bez filtra)
+**Data pomiaru:** 2026-11-30 (ostatni pomiar: Etap 6 F-05…F-08 (presety IARU R2/R3 i igła VFO, CW z radia SDR przez TCI/SmartSDR CWX, wznawianie przerwanych wysyłek, spoty POTA/SOTA) na gałęzi `release/1.4.0`, `cargo test --workspace --all-targets -j 1 --no-fail-fast` bez filtra)
 **Środowisko:** Windows 10/11 x86_64, `rustc 1.99.0`, `cargo 1.99.0`, `-j 1`
 **HEAD pomiaru:** commit zawierający ten plik (`git log -1 --format=%H`)
 
@@ -26,9 +26,9 @@ cargo test --workspace --all-targets -j 1 -- --skip powershell_real_execution_fu
 
 | Metric | Value |
 |---|---|
-| TOTAL REGISTERED TESTS: | 4121 |
-| TOTAL EXECUTED TESTS: | 4111 |
-| TOTAL PASSED TESTS: | 4111 |
+| TOTAL REGISTERED TESTS: | 4151 |
+| TOTAL EXECUTED TESTS: | 4141 |
+| TOTAL PASSED TESTS: | 4141 |
 | TOTAL FAILED TESTS: | 0 |
 | TOTAL IGNORED TESTS: | 10 |
 | HIL IGNORED TESTS: | 10 |
@@ -39,6 +39,9 @@ cargo test --workspace --all-targets -j 1 -- --skip powershell_real_execution_fu
 The host-limited test `windows_helper_test::powershell_real_execution_full_cycle_success` can
 block on a Windows security prompt in an interactive sandbox, so the canonical command filters
 it on such hosts. The 1.4.0 measurement ran it unfiltered and it passed; CI never filters it.
+In the 2026-11-30 run it passed after 14 285 s on this interactive host (the test starts the
+real `SPLogbook.exe` as the update candidate); the cause of the wait was not isolated, and a
+long wall-clock time for this one test here is not a failure.
 
 ## 3. Per-suite counters
 
@@ -47,7 +50,7 @@ it on such hosts. The 1.4.0 measurement ran it unfiltered and it passed; CI neve
 | `security_guard` (incl. `chrono_replacement_*`, `f20r4_*`, `p1_f21_*`, F-18/eQSL/F-06 rules, ADR-72 release guards) | 216 / 216 |
 | `p1_f20_upload_selection` | 29 / 29 |
 | `p1_f20r_recovery` / `p1_f20r_sent_dates` / `p1_f20r_credential_safety` | 31 / 31, 21 / 21, 13 / 13 |
-| library unit tests (`--lib`) | 2767 / 2767 |
+| library unit tests (`--lib`) | 2797 / 2797 |
 | `p1_f21_cabrillo_export` | 4 / 4 |
 | `p1_f19_award_references` | 51 / 51 |
 | `p1_f16_logbook_pagination` | 55 / 55 |
@@ -62,14 +65,14 @@ it on such hosts. The 1.4.0 measurement ran it unfiltered and it passed; CI neve
 | `linux_flatpak_packaging_test` | 29 / 29 |
 | `linux_xdg_data_preservation_test` | 7 / 7 |
 | `process_environment_isolation_test` | 12 / 12 |
-| `linux_deb_packaging_test` | 17 / 17 |
-| `linux_rpm_packaging_test` | 17 / 17 |
+| `linux_deb_packaging_test` | 18 / 18 |
+| `linux_rpm_packaging_test` | 18 / 18 |
 | `linux_archive_security_test` | 13 / 13 |
 | `linux_appimage_packaging_test` | 14 / 14 |
 | `linux_portable_tar_gz_test` | 7 / 7 |
 | `linux_multi_distribution_compatibility_test` | 5 / 5 |
 | `splogbook-updater` unit tests | 5 / 5 |
-| `windows_helper_test` | 33 / 33 executed (+1 host-filtered; 34 registered) |
+| `windows_helper_test` | 34 / 34 (unfiltered in the 2026-11-30 run; 34 registered) |
 | `portable_update_archive_e2e` (S17d, F-09; the real-archive test is opt-in and reports NOT REQUESTED locally) | 13 / 13 |
 | `windows_inno_setup_test` | 18 / 18 |
 | `windows_msi_test` | 21 / 21 |
@@ -94,7 +97,7 @@ it on such hosts. The 1.4.0 measurement ran it unfiltered and it passed; CI neve
 | Metric | Value |
 |---|---|
 | `cargo audit` | **EXIT 0 — 0 vulnerabilities** |
-| Advisory database size at measurement | 1533 advisories (fetched 2026-11-18) |
+| Advisory database size at measurement | 1560 advisories (cached database, re-checked 2026-11-30 with `--no-fetch`) |
 | Packages scanned | 663 crate dependencies |
 | Command | `cargo audit --deny warnings --no-yanked --ignore …` (the explicit baseline in `.github/workflows/ci.yml`); the local re-measurement used `--no-fetch` against the cached database because this host cannot write the advisory-db lock file, CI always fetches |
 | Approved ignores | 7 (`unmaintained` / `yanked` transitive entries only) |
