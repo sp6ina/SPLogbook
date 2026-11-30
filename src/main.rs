@@ -35,14 +35,26 @@ mod win32_instance_mutex {
         handles: Vec<*mut c_void>,
     }
 
+    /// Wynik próby objęcia muteksu instancji.
+    pub enum InstanceMutexOutcome {
+        Acquired(InstanceMutexGuard),
+        AlreadyRunning,
+    }
+
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+
     // SAFETY: uchwyty muteksów jądra należą do całego procesu; zamknięcie ich z innego
     // wątku (zwolnienie dla instalatora, H-01) jest poprawne.
     unsafe impl Send for InstanceMutexGuard {}
 
     impl InstanceMutexGuard {
-        pub fn acquire() -> Self {
-            let mut handles = Vec::with_capacity(MUTEX_NAMES.len());
-            for name in MUTEX_NAMES {
+        pub fn acquire() -> InstanceMutexOutcome {
+            Self::acquire_named(&MUTEX_NAMES)
+        }
+
+        pub(crate) fn acquire_named(names: &[&str]) -> InstanceMutexOutcome {
+            let mut handles = Vec::with_capacity(names.len());
+            for name in names {
                 let wide: Vec<u16> = std::ffi::OsStr::new(name)
                     .encode_wide()
                     .chain(std::iter::once(0))
@@ -51,11 +63,23 @@ mod win32_instance_mutex {
                 if handle.is_null() {
                     let err = unsafe { GetLastError() };
                     log::warn!("CreateMutexW({name}) failed with Win32 error {err}");
-                } else {
-                    handles.push(handle);
+                    continue;
                 }
+                let err = unsafe { GetLastError() };
+                if err == ERROR_ALREADY_EXISTS {
+                    unsafe {
+                        CloseHandle(handle);
+                    }
+                    for handle in handles.drain(..) {
+                        unsafe {
+                            CloseHandle(handle);
+                        }
+                    }
+                    return InstanceMutexOutcome::AlreadyRunning;
+                }
+                handles.push(handle);
             }
-            Self { handles }
+            InstanceMutexOutcome::Acquired(Self { handles })
         }
     }
 
@@ -69,6 +93,34 @@ mod win32_instance_mutex {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod instance_mutex_tests {
+    use super::win32_instance_mutex::{InstanceMutexGuard, InstanceMutexOutcome};
+
+    #[test]
+    fn second_instance_is_detected_and_release_allows_restart() {
+        let name = format!("SPLogbook_Test_Mutex_{}", std::process::id());
+        let first = InstanceMutexGuard::acquire_named(&[name.as_str()]);
+        assert!(
+            matches!(first, InstanceMutexOutcome::Acquired(_)),
+            "first acquire must succeed"
+        );
+
+        let second = InstanceMutexGuard::acquire_named(&[name.as_str()]);
+        assert!(
+            matches!(second, InstanceMutexOutcome::AlreadyRunning),
+            "a second instance must be refused"
+        );
+
+        drop(first);
+        let third = InstanceMutexGuard::acquire_named(&[name.as_str()]);
+        assert!(
+            matches!(third, InstanceMutexOutcome::Acquired(_)),
+            "after release the mutex is reusable"
+        );
     }
 }
 
@@ -254,7 +306,13 @@ fn main() -> Result<(), eframe::Error> {
     // wcześniej, aby odłączony instalator nie czekał na `AppMutex` (H-01).
     #[cfg(windows)]
     {
-        let instance_mutex_guard = win32_instance_mutex::InstanceMutexGuard::acquire();
+        let instance_mutex_guard = match win32_instance_mutex::InstanceMutexGuard::acquire() {
+            win32_instance_mutex::InstanceMutexOutcome::Acquired(guard) => guard,
+            win32_instance_mutex::InstanceMutexOutcome::AlreadyRunning => {
+                eprintln!("SPLogbook jest już uruchomiony — kończę bez otwierania drugiej sesji.");
+                std::process::exit(1);
+            }
+        };
         splogbook::cloud::updater::register_instance_mutex_release(Box::new(move || {
             drop(instance_mutex_guard);
         }));
