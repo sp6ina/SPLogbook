@@ -28,6 +28,8 @@ pub enum CatConfigValidationError {
     InvalidRigId(String),
     /// Wykryto zduplikowany identyfikator sesji radiowej.
     DuplicateRigId(RigId),
+    /// Model Icom nie ma udokumentowanego adresu CI-V, a konfiguracja używa domyślnego 0x94.
+    UnresolvedIcomAddress(String),
     /// Pusty lub niepoprawny adres hosta sieciowego.
     InvalidHost(String),
     /// Port sieciowy poza dozwolonym zakresem (1..=65535).
@@ -60,6 +62,10 @@ impl fmt::Display for CatConfigValidationError {
             Self::EmptyRigId => write!(f, "identyfikator radia nie może być pusty"),
             Self::InvalidRigId(err) => write!(f, "nieprawidłowy RigId: {err}"),
             Self::DuplicateRigId(id) => write!(f, "zduplikowany identyfikator radia: '{id}'"),
+            Self::UnresolvedIcomAddress(model) => write!(
+                f,
+                "model Icom '{model}' nie ma udokumentowanego adresu CI-V; podaj adres transceivera"
+            ),
             Self::InvalidHost(host) => write!(f, "nieprawidłowy adres hosta: '{host}'"),
             Self::InvalidPort(port) => write!(f, "nieprawidłowy port: {port} (musi być 1..=65535)"),
             Self::InvalidBaudRate(baud) => {
@@ -505,6 +511,17 @@ impl IcomConfig {
         if self.civ_address == 0x00 || self.civ_address == 0xFF {
             return Err(CatConfigValidationError::InvalidCivAddress(
                 self.civ_address,
+            ));
+        }
+        // Model spoza rejestru i bez udokumentowanego adresu nie może po cichu
+        // korzystać z domyślnego 0x94 (adres IC-7300): operator musi podać adres.
+        if !self.model.trim().is_empty()
+            && crate::cat::native::registry::find_profile_by_model(&self.model).is_none()
+            && crate::cat::native::icom::codec::CiV::default_address(&self.model).is_none()
+            && self.civ_address == 0x94
+        {
+            return Err(CatConfigValidationError::UnresolvedIcomAddress(
+                self.model.clone(),
             ));
         }
         Ok(())
