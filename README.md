@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License GPLv3">
   <img src="https://img.shields.io/badge/Platform-Windows_%7C_GNU%2FLinux-blue.svg" alt="Platform">
   <a href="https://github.com/sp6ina/SPLogbook/actions"><img src="https://github.com/sp6ina/SPLogbook/actions/workflows/build-and-release.yml/badge.svg" alt="Build and Release"></a>
-  <img src="https://img.shields.io/badge/Tests-4141%2F4141_Passed-brightgreen.svg" alt="Tests">
+  <img src="https://img.shields.io/badge/Tests-4147%2F4147_Passed-brightgreen.svg" alt="Tests">
   <img src="https://img.shields.io/badge/i18n-7_Languages-cyan.svg" alt="7 languages">
 </p>
 
@@ -407,12 +407,12 @@ The `--skip` filter applies only to local interactive Windows hosts, where that 
 block on a security prompt; CI runs it unfiltered. Last measured baseline (counters are kept
 in [`docs/VERIFICATION_BASELINE.md`](docs/VERIFICATION_BASELINE.md)):
 
-- **Total Registered Tests**: 4151
-- **Total Executed Tests**: 4141
-- **Total Passed Tests**: 4141
+- **Total Registered Tests**: 4158
+- **Total Executed Tests**: 4147
+- **Total Passed Tests**: 4147
 - **Total Failed Tests**: 0
 - **Total Ignored Tests**: 10 (all hardware-in-the-loop)
-- **Total Filtered Tests**: 0 (the 1.4.0 measurement ran the host-limited test as well)
+- **Total Filtered Tests**: 1 (the host-limited test above; CI runs it unfiltered)
 
 Static checks used before every change:
 
