@@ -577,7 +577,17 @@ impl KenwoodBackend {
             return Err(RigError::NotConnected);
         }
         let command = if ptt {
-            contract.ptt_on
+            // Emisje danych wymagają `TX1;` (nadawanie z wejścia DATA), nie `TX;` z mikrofonu.
+            let mode = self.state.mode.to_ascii_uppercase();
+            if mode.starts_with("DATA")
+                || mode.contains("PSK")
+                || mode.contains("RTTY")
+                || mode.contains("FT8")
+            {
+                "TX1;"
+            } else {
+                contract.ptt_on
+            }
         } else {
             contract.ptt_off
         };

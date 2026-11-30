@@ -177,12 +177,16 @@ impl KenwoodLanTransport {
         match cn_resp.command.as_str() {
             "##CN" => {
                 match cn_resp.argument.as_str() {
-                    // 0 = połączenie zaakceptowane bez hasła
-                    "0" => Ok(()),
-                    // 1 = wymagane uwierzytelnienie
+                    // 1 = połączenie zaakceptowane (radio gotowe na ##ID)
                     "1" => {
                         let user = config.username.as_deref().unwrap_or("");
                         let pass = config.password.as_deref().unwrap_or("");
+                        if user.is_empty() && pass.is_empty() {
+                            return Err(RigError::Connect {
+                                endpoint: self.endpoint.clone(),
+                                detail: "Kenwood LAN requires credentials (##CN1)".to_string(),
+                            });
+                        }
 
                         let auth_cmd = if user.is_empty() {
                             format!("##ID {pass};\r\n")
@@ -197,15 +201,28 @@ impl KenwoodLanTransport {
                             .map_err(|e| e.to_rig_error(CatBackendKind::Kenwood, &self.endpoint))?;
 
                         let id_resp = self.read_frame().await?;
-                        if id_resp.command == "##ID" && id_resp.argument == "0" {
+                        // 1 = zalogowano; 0 = odmowa poświadczeń.
+                        if id_resp.command == "##ID" && id_resp.argument == "1" {
                             Ok(())
-                        } else {
+                        } else if id_resp.command == "##ID" && id_resp.argument == "0" {
                             Err(RigError::Protocol {
                                 detail: "Kenwood LAN authentication failed (invalid credentials)"
                                     .to_string(),
                             })
+                        } else {
+                            Err(RigError::Protocol {
+                                detail: format!(
+                                    "unexpected Kenwood LAN login response: {}{}",
+                                    id_resp.command, id_resp.argument
+                                ),
+                            })
                         }
                     }
+                    // 0 = połączenie odrzucone przez radio
+                    "0" => Err(RigError::Connect {
+                        endpoint: self.endpoint.clone(),
+                        detail: "Kenwood LAN connection denied (##CN0)".to_string(),
+                    }),
                     // 2 = radio zajęte (limit połączeń)
                     "2" => Err(RigError::Connect {
                         endpoint: self.endpoint.clone(),
@@ -302,8 +319,8 @@ mod tests {
             let n = radio_io.read(&mut buf).await.unwrap();
             assert_eq!(&buf[..n], b"##ID sp6ina secretpass;\r\n");
 
-            // 4. Potwierdź logowanie: ##ID0;
-            radio_io.write_all(b"##ID0;").await.unwrap();
+            // 4. Potwierdź logowanie: ##ID1;
+            radio_io.write_all(b"##ID1;").await.unwrap();
         });
 
         let mut transport = KenwoodLanTransport::from_stream(Box::new(client_io), &config)
@@ -315,7 +332,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_kenwood_lan_connect_no_auth_needed() {
+    async fn test_kenwood_lan_connect_denied() {
         let (client_io, mut radio_io) = duplex(512);
         let config = KenwoodLanConfig::new("192.168.1.50");
 
@@ -324,15 +341,32 @@ mod tests {
             let n = radio_io.read(&mut buf).await.unwrap();
             assert_eq!(&buf[..n], b"##CN;\r\n");
 
-            // Bezpośredni sukces bez hasła: ##CN0;
+            // Odmowa połączenia: ##CN0;
             radio_io.write_all(b"##CN0;").await.unwrap();
         });
 
-        let transport = KenwoodLanTransport::from_stream(Box::new(client_io), &config)
-            .await
-            .expect("lan connect without auth");
+        let res = KenwoodLanTransport::from_stream(Box::new(client_io), &config).await;
+        match res {
+            Err(RigError::Connect { detail, .. }) => {
+                assert!(detail.contains("denied"));
+            }
+            _ => panic!("expected connection denial, got: {res:?}"),
+        }
+    }
 
-        assert!(transport.framed.is_connected());
+    #[tokio::test]
+    async fn test_kenwood_lan_credentials_required_when_radio_asks() {
+        let (client_io, mut radio_io) = duplex(512);
+        let config = KenwoodLanConfig::new("192.168.1.50");
+
+        tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let _ = radio_io.read(&mut buf).await.unwrap();
+            radio_io.write_all(b"##CN1;").await.unwrap();
+        });
+
+        let res = KenwoodLanTransport::from_stream(Box::new(client_io), &config).await;
+        assert!(matches!(res, Err(RigError::Connect { .. })));
     }
 
     #[tokio::test]
@@ -346,8 +380,8 @@ mod tests {
             radio_io.write_all(b"##CN1;").await.unwrap();
 
             let _ = radio_io.read(&mut buf).await.unwrap();
-            // Odrzuć poświadczenia: ##ID1;
-            radio_io.write_all(b"##ID1;").await.unwrap();
+            // Odrzuć poświadczenia: ##ID0;
+            radio_io.write_all(b"##ID0;").await.unwrap();
         });
 
         let res = KenwoodLanTransport::from_stream(Box::new(client_io), &config).await;
@@ -403,12 +437,14 @@ mod tests {
     #[tokio::test]
     async fn test_kenwood_lan_disconnect_idempotent() {
         let (client_io, mut radio_io) = duplex(512);
-        let config = KenwoodLanConfig::new("192.168.1.50");
+        let config = KenwoodLanConfig::new("192.168.1.50").with_credentials("sp6ina", "secretpass");
 
         tokio::spawn(async move {
             let mut buf = [0u8; 64];
             let _ = radio_io.read(&mut buf).await.unwrap();
-            radio_io.write_all(b"##CN0;").await.unwrap();
+            radio_io.write_all(b"##CN1;").await.unwrap();
+            let _ = radio_io.read(&mut buf).await.unwrap();
+            radio_io.write_all(b"##ID1;").await.unwrap();
 
             // Odbierz ##BY;
             let _ = radio_io.read(&mut buf).await;
