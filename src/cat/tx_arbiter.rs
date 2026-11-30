@@ -425,7 +425,9 @@ impl TxArbiter {
 
     /// Sprawdza, czy wskazane radio może ubiegać się o nadawanie.
     pub fn can_request(&self, rig_id: &RigId) -> Result<(), TxArbiterError> {
-        if let Some(owner) = self.active_cw_lease().map(|lease| lease.rig_id.clone()) {
+        if let Some(owner) = self.active_cw_lease().map(|lease| lease.rig_id.clone())
+            && &owner != rig_id
+        {
             return Err(TxArbiterError::Busy {
                 current_owner: owner,
             });
@@ -465,7 +467,9 @@ impl TxArbiter {
         rig_id: RigId,
         command_id: RigCommandId,
     ) -> Result<(), TxArbiterError> {
-        if let Some(owner) = self.active_cw_lease().map(|lease| lease.rig_id.clone()) {
+        if let Some(owner) = self.active_cw_lease().map(|lease| lease.rig_id.clone())
+            && &owner != &rig_id
+        {
             return Err(TxArbiterError::Busy {
                 current_owner: owner,
             });
