@@ -336,13 +336,13 @@ impl BackupManager {
                 BackupError::Validation(format!("Cannot open backup for verification: {e}"))
             })?;
 
-        let quick_check: String = conn
-            .query_row("PRAGMA quick_check(1);", [], |r| r.get(0))
-            .map_err(|e| BackupError::Validation(format!("PRAGMA quick_check failed: {e}")))?;
+        let integrity: String = conn
+            .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+            .map_err(|e| BackupError::Validation(format!("PRAGMA integrity_check failed: {e}")))?;
 
-        if quick_check != "ok" {
+        if integrity != "ok" {
             return Err(BackupError::Validation(format!(
-                "Integrity check failed: {quick_check}"
+                "Integrity check failed: {integrity}"
             )));
         }
 
@@ -640,19 +640,57 @@ impl BackupManager {
             let conn = Connection::open(db_path).map_err(|e| {
                 BackupError::Restore(format!("Cannot open {}: {e}", db_path.display()))
             })?;
-            conn.busy_timeout(Duration::from_secs(5))
-                .and_then(|()| conn.pragma_update(None, "journal_mode", "DELETE"))
+            conn.busy_timeout(Duration::from_secs(5)).map_err(|e| {
+                BackupError::Restore(format!(
+                    "Cannot set busy timeout for {}: {e}",
+                    db_path.display()
+                ))
+            })?;
+
+            // `PRAGMA journal_mode=DELETE` zwraca nowy tryb; sam `pragma_update` gubił
+            // wynik, więc baza mogła pozostać w WAL, a sidecary były usuwane bez dowodu.
+            let mode: String = conn
+                .pragma_update_and_check(None, "journal_mode", "DELETE", |row| row.get(0))
                 .map_err(|e| {
                     BackupError::Restore(format!(
                         "Cannot checkpoint {} into a single file: {e}",
                         db_path.display()
                     ))
                 })?;
+            if !mode.eq_ignore_ascii_case("delete") {
+                return Err(BackupError::Restore(format!(
+                    "Journal mode of {} is '{mode}', expected 'delete'",
+                    db_path.display()
+                )));
+            }
+
+            // Jawny checkpoint z weryfikacją braku blokad: busy != 0 oznacza, że inny
+            // proces nadal trzyma bazę i usunięcie sidecarów byłoby utratą danych.
+            let busy: i64 = conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| row.get(0))
+                .map_err(|e| {
+                    BackupError::Restore(format!(
+                        "Cannot checkpoint WAL of {}: {e}",
+                        db_path.display()
+                    ))
+                })?;
+            if busy != 0 {
+                return Err(BackupError::Restore(format!(
+                    "WAL checkpoint of {} is still busy ({busy}); close other instances and retry",
+                    db_path.display()
+                )));
+            }
         }
         for side in sidecars(db_path) {
             remove_if_exists(&side).map_err(|e| {
                 BackupError::Restore(format!("Cannot remove {}: {e}", side.display()))
             })?;
+            if side.exists() {
+                return Err(BackupError::Restore(format!(
+                    "Sidecar {} still exists after checkpoint",
+                    side.display()
+                )));
+            }
         }
         Ok(())
     }
