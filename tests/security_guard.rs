@@ -8758,8 +8758,13 @@ fn p1_f17_ptt_bindings_are_fully_gated_guard() {
         block
             .matches("ConflictPolicy::BlockWhenTextEditing")
             .count(),
-        2,
-        "F-17: both PTT bindings must be blocked during text editing"
+        1,
+        "F-17: PTT ON must be blocked during text editing"
+    );
+    assert_eq!(
+        block.matches("ConflictPolicy::AllowInTextEditing").count(),
+        1,
+        "F-17: PTT OFF must stay available during text editing"
     );
     assert_eq!(
         block.matches("RepeatPolicy::SingleTrigger").count(),
@@ -8767,8 +8772,8 @@ fn p1_f17_ptt_bindings_are_fully_gated_guard() {
         "F-17: both PTT bindings must ignore key repeat"
     );
     assert!(
-        !block.contains("ConflictPolicy::AllowInTextEditing"),
-        "F-17: a PTT binding may never be allowed during text editing"
+        !block.contains("RepeatPolicy::RepeatWhileHeld"),
+        "F-17: a PTT binding may never repeat while held"
     );
 }
 
@@ -12030,6 +12035,17 @@ fn release_workflow_manifest_template_is_accepted_by_the_updater() {
             version.to_string()
         } else if name == "COMMIT_SHA" {
             "0123456789abcdef0123456789abcdef01234567".to_string()
+        } else if name == "CHANNEL" {
+            version
+                .split_once('-')
+                .map(|(_, prerelease)| {
+                    prerelease
+                        .split('.')
+                        .next()
+                        .unwrap_or(prerelease)
+                        .to_string()
+                })
+                .unwrap_or_else(|| "stable".to_string())
         } else if let Some(suffix) = name.strip_prefix("SIZE_") {
             (1_000_000 + suffix.len() * 1_000 + suffix.as_bytes()[0] as usize).to_string()
         } else if name.starts_with("SHA_") {
