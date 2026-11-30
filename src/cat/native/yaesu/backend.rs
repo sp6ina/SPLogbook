@@ -591,6 +591,17 @@ impl RigBackend for YaesuBackend {
                     } else {
                         self.confirmed_ptt = false;
                         self.state.ptt = false;
+                        // Brak potwierdzenia TX: radio mogło już przyjąć TX1. Wykonaj jedną
+                        // ograniczoną czasowo próbę powrotu do RX, aby nie pozostawić nadajnika
+                        // załączonego do czasu rozłączenia sesji.
+                        let off = self.codec.encode_command(YaesuCat::set_ptt(false));
+                        if let Some(transport) = self.transport.as_mut() {
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(300),
+                                transport.write_all(&off),
+                            )
+                            .await;
+                        }
                         Err(RigError::Protocol {
                             detail: format!(
                                 "Yaesu radio did not confirm TX transition (got '{}')",

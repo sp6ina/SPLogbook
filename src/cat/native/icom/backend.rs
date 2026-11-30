@@ -409,6 +409,25 @@ impl IcomCiVBackend {
         }
         Ok(())
     }
+
+    /// Jedna ograniczona czasowo próba powrotu do RX po niepotwierdzonym TX.
+    async fn send_emergency_ptt_off(&mut self) {
+        let frame = IcomCiVFrame::new(
+            self.radio_address,
+            self.controller_address,
+            command::SET_PTT,
+            Some(subcommand::PTT_CTRL),
+            vec![0x00],
+        );
+        if let Some(transport) = self.transport.as_mut() {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(300),
+                transport.write_all(&frame.encode()),
+            )
+            .await;
+        }
+        self.state.ptt = false;
+    }
 }
 
 impl RigBackend for IcomCiVBackend {
@@ -607,9 +626,21 @@ impl RigBackend for IcomCiVBackend {
                             &[arg],
                             self.config.write_timeout,
                         )
-                        .await?;
+                        .await;
+                    let reply = match reply {
+                        Ok(reply) => reply,
+                        Err(error) => {
+                            if *ptt {
+                                // Radio mogło już przyjąć komendę TX; jedna ograniczona próba RX.
+                                self.send_emergency_ptt_off().await;
+                            }
+                            return Err(error);
+                        }
+                    };
                     if reply.is_ack() || reply.command == command::SET_PTT {
                         self.state.ptt = *ptt;
+                    } else if *ptt {
+                        self.send_emergency_ptt_off().await;
                     }
                 }
                 RigCommand::SetVfo(vfo) => {

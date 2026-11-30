@@ -702,6 +702,14 @@ impl RigBackend for ElecraftBackend {
                         } else {
                             self.confirmed_ptt = false;
                             self.state.ptt = false;
+                            // Brak potwierdzenia TX: radio mogło już przyjąć TX; wykonaj jedną
+                            // ograniczoną czasowo próbę powrotu do RX.
+                            let off = ElecraftCat::set_ptt(false);
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(300),
+                                self.send_command_raw(off),
+                            )
+                            .await;
                             Err(RigError::Protocol {
                                 detail: "Elecraft radio did not confirm TX transition".to_string(),
                             })

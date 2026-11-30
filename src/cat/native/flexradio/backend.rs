@@ -1443,13 +1443,14 @@ impl RigBackend for FlexRadioBackend {
     fn disconnect(&mut self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             // Bezpieczeństwo PTT w środowisku wieloklientowym:
-            // Pojedynczą próbę xmit 0 wysyłamy TYLKO wtedy, gdy to nasza sesja zainicjowała
-            // nadawanie i stan jest potwierdzony jako Tx (ptt_initiated_by_this_session == true && confirmed_ptt_state == Tx).
-            // Nigdy nie wyłączamy nadawania należącego do innego klienta ani stanu nieznanego!
-            if let Some(conn) = self.connection.as_mut().filter(|_| {
-                self.ptt_initiated_by_this_session
-                    && self.confirmed_ptt_state == FlexConfirmedPttState::Tx
-            }) {
+            // Pojedynczą próbę xmit 0 wysyłamy, gdy to nasza sesja zainicjowała nadawanie —
+            // także bez potwierdzonego stanu Tx, bo komenda mogła dotrzeć, a odpowiedź zaginąć.
+            // Nigdy nie wyłączamy nadawania należącego do innego klienta.
+            if let Some(conn) = self
+                .connection
+                .as_mut()
+                .filter(|_| self.ptt_initiated_by_this_session)
+            {
                 let cmd = FlexCommand::new(self.seq_allocator.next_seq(), "xmit 0");
                 let _ =
                     tokio::time::timeout(Duration::from_millis(500), conn.send_command(&cmd)).await;
@@ -3124,7 +3125,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn flex_disconnect_does_not_release_unknown_tx() {
+    async fn flex_disconnect_releases_tx_commanded_by_this_session_when_state_unknown() {
         let (listener, port) = setup_mock_flex_radio().await;
         let recorded = Arc::new(Mutex::new(Vec::new()));
         let server = spawn_standard_mock_radio(listener, recorded.clone()).await;
@@ -3145,7 +3146,10 @@ mod tests {
         server.await.expect("server join");
 
         let cmds = recorded.lock().await;
-        assert!(!cmds.iter().any(|c| c.contains("xmit 0")));
+        assert!(
+            cmds.iter().any(|c| c.contains("xmit 0")),
+            "a session that commanded TX must try to unkey even without confirmation"
+        );
     }
 
     #[tokio::test]
