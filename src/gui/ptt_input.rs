@@ -453,25 +453,26 @@ pub fn dispatch(
             return PttDispatchOutcome::IgnoredModalOpen;
         }
 
-        // 7. Fokus edycji tekstu.
-        if snapshot.gates.text_editing {
+        // 7. Fokus edycji tekstu. Zwolnienie nadawania jest wyjątkiem bezpieczeństwa:
+        // operator musi móc przerwać TX także wtedy, gdy kursor stoi w polu tekstowym.
+        if snapshot.gates.text_editing && snapshot.intent != PttIntent::RequestOff {
             return PttDispatchOutcome::IgnoredTextEditing;
         }
     }
 
     match snapshot.intent {
         PttIntent::RequestOff => match tx_state {
-            PttTransmitState::Owned => match port.request_off() {
+            // Zwolnienie jest bezpieczne w każdym stanie, w którym nadajnik mógł zostać
+            // załączony — także wtedy, gdy potwierdzenie nie dotarło.
+            PttTransmitState::Owned
+            | PttTransmitState::Requesting
+            | PttTransmitState::Releasing
+            | PttTransmitState::Unknown => match port.request_off() {
                 Ok(()) => PttDispatchOutcome::RequestedOff,
                 Err(error) => PttDispatchOutcome::Failed(error),
             },
-            // Brak potwierdzonego nadawania — nie ma czego zwalniać.
-            PttTransmitState::Idle | PttTransmitState::Requesting => {
-                PttDispatchOutcome::NotTransmitting
-            }
-            // Zwolnienie już trwa — nie duplikujemy release.
-            PttTransmitState::Releasing => PttDispatchOutcome::RefusedBusy,
-            PttTransmitState::Unknown => PttDispatchOutcome::RefusedUnknownTxState,
+            // Brak jakiegokolwiek śladu nadawania — nie ma czego zwalniać.
+            PttTransmitState::Idle => PttDispatchOutcome::NotTransmitting,
         },
         PttIntent::RequestOn => match tx_state {
             // Brak podwójnego ON.
@@ -637,13 +638,23 @@ mod tests {
                 (PttIntent::RequestOn, PttTransmitState::Idle),
                 (PttIntent::RequestOff, PttTransmitState::Owned),
             ] {
+                let only_text_gate = gates.text_editing
+                    && gates.window_focused
+                    && !gates.ime_composing
+                    && !gates.modal_open;
+                let expected = if only_text_gate && intent == PttIntent::RequestOff {
+                    // Zwolnienie TX jest wyjątkiem bezpieczeństwa i działa w polu tekstowym.
+                    PttDispatchOutcome::RequestedOff
+                } else {
+                    expected
+                };
                 let outcome =
                     dispatch(&shortcut(intent, gates), tx_state, NOT_EVALUATED, &mut port);
                 assert_eq!(outcome, expected, "{intent:?} with {gates:?}");
             }
         }
         assert_eq!(port.on_calls, 0);
-        assert_eq!(port.off_calls, 0);
+        assert_eq!(port.off_calls, 1);
     }
 
     #[test]
@@ -706,17 +717,17 @@ mod tests {
             (
                 PttIntent::RequestOff,
                 PttTransmitState::Requesting,
-                PttDispatchOutcome::NotTransmitting,
+                PttDispatchOutcome::RequestedOff,
             ),
             (
                 PttIntent::RequestOff,
                 PttTransmitState::Releasing,
-                PttDispatchOutcome::RefusedBusy,
+                PttDispatchOutcome::RequestedOff,
             ),
             (
                 PttIntent::RequestOff,
                 PttTransmitState::Unknown,
-                PttDispatchOutcome::RefusedUnknownTxState,
+                PttDispatchOutcome::RequestedOff,
             ),
         ];
         for (intent, tx_state, expected) in cases {
@@ -727,10 +738,9 @@ mod tests {
                 &mut port,
             );
             assert_eq!(outcome, expected, "{intent:?} / {tx_state:?}");
-            assert!(!outcome.is_request());
         }
         assert_eq!(port.on_calls, 0);
-        assert_eq!(port.off_calls, 0);
+        assert_eq!(port.off_calls, 3);
     }
 
     #[test]

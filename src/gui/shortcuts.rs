@@ -605,7 +605,8 @@ impl ShortcutRegistry {
                 KeyboardShortcut::new(ctrl, Key::F7),
                 ShortcutContext::Global,
                 8,
-                ConflictPolicy::BlockWhenTextEditing,
+                // Zatrzymanie nadawania musi działać także podczas edycji tekstu.
+                ConflictPolicy::AllowInTextEditing,
                 RepeatPolicy::SingleTrigger,
                 "Ctrl+F7",
                 "Request PTT OFF (receive) via CAT",
@@ -1352,14 +1353,16 @@ mod tests {
     #[test]
     fn f17_ptt_bindings_require_text_focus_gating() {
         let registry = ShortcutRegistry::default();
-        for action in ptt_actions() {
-            let binding = ptt_binding(&registry, action);
-            assert_eq!(
-                binding.conflict_policy,
-                ConflictPolicy::BlockWhenTextEditing,
-                "{action:?} must be blocked while a text field has focus"
-            );
-        }
+        assert_eq!(
+            ptt_binding(&registry, AppAction::PttOn).conflict_policy,
+            ConflictPolicy::BlockWhenTextEditing,
+            "PttOn must stay blocked while a text field has focus"
+        );
+        assert_eq!(
+            ptt_binding(&registry, AppAction::PttOff).conflict_policy,
+            ConflictPolicy::AllowInTextEditing,
+            "PttOff must work while a text field has focus"
+        );
     }
 
     #[test]
