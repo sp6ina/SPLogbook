@@ -206,17 +206,11 @@ impl YaesuBackend {
             "IF" => {
                 if let Some(info) = YaesuIfInfo::parse_for_model(self.profile.model_id, &frame.raw)
                 {
+                    // Ramka IF nie jest źródłem prawdy o PTT ani SPLIT: te stany
+                    // przychodzą osobnymi komendami TX/FT (lub ramkami AI TX/FT).
                     self.state.frequency_hz = info.frequency_hz;
                     self.state.mode = info.mode.to_string();
-                    self.state.ptt = info.tx;
-                    self.confirmed_ptt = info.tx;
-                    self.state.split_enabled = info.split;
                     self.state.rit_hz = info.rit_offset_hz;
-                    self.state.vfo = if info.vfo_b {
-                        "VFOB".to_string()
-                    } else {
-                        "VFOA".to_string()
-                    };
                 }
             }
             _ => {}
@@ -472,9 +466,6 @@ impl RigBackend for YaesuBackend {
                 {
                     self.state.frequency_hz = info.frequency_hz;
                     self.state.mode = info.mode.to_string();
-                    self.state.ptt = info.tx;
-                    self.confirmed_ptt = info.tx;
-                    self.state.split_enabled = info.split;
                     self.state.rit_hz = info.rit_offset_hz;
                 }
             } else {
@@ -493,13 +484,19 @@ impl RigBackend for YaesuBackend {
                 {
                     self.state.mode = mode.to_string();
                 }
+            }
 
-                if let Ok(f) = self.roundtrip_command(YaesuCat::read_ptt(), "TX").await
-                    && let Some(ptt) = YaesuCat::parse_ptt_resp(&f.raw)
-                {
-                    self.state.ptt = ptt;
-                    self.confirmed_ptt = ptt;
-                }
+            // PTT i SPLIT są odczytywane udokumentowanymi komendami, niezależnie od IF.
+            if let Ok(f) = self.roundtrip_command(YaesuCat::read_ptt(), "TX").await
+                && let Some(ptt) = YaesuCat::parse_ptt_resp(&f.raw)
+            {
+                self.state.ptt = ptt;
+                self.confirmed_ptt = ptt;
+            }
+            if let Ok(f) = self.roundtrip_command(YaesuCat::read_split(), "FT").await
+                && let Some(split) = YaesuCat::parse_split_resp(&f.raw)
+            {
+                self.state.split_enabled = split;
             }
 
             // Odczyt S-metra
@@ -641,7 +638,13 @@ impl RigBackend for YaesuBackend {
                 }
                 RigCommand::SetSplit { enabled, .. } => {
                     let transport = self.transport.as_mut().ok_or(RigError::NotConnected)?;
-                    let cmd = YaesuCat::set_split(*enabled);
+                    let Some(cmd) = YaesuCat::set_split_for_model(self.profile.model_id, *enabled)
+                    else {
+                        return Err(RigError::Unsupported {
+                            backend: CatBackendKind::Yaesu,
+                            command: "SetSplit",
+                        });
+                    };
                     let encoded = self.codec.encode_command(cmd);
                     transport
                         .write_all(&encoded)
@@ -1427,7 +1430,7 @@ mod tests {
             server_io.write_all(b"FA014074000;").await.unwrap();
             assert_eq!(read_frame(&mut server_io).await, "AI1;");
 
-            assert_eq!(read_frame(&mut server_io).await, "FT1;");
+            assert_eq!(read_frame(&mut server_io).await, "ST1;");
             assert_eq!(read_frame(&mut server_io).await, "FB014075000;");
             assert_eq!(read_frame(&mut server_io).await, "VS1;");
             assert_eq!(read_frame(&mut server_io).await, "RT1;");

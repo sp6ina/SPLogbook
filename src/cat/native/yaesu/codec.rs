@@ -281,7 +281,8 @@ impl YaesuCat {
             "PSK" => {
                 let id = model_id.trim().to_ascii_uppercase();
                 // PSK jest wspierane m.in. na FT-710 i FTDX10 (kod 'E'), ale nie na FT-891
-                if id.contains("891") {
+                // ani FT-991A, gdzie 'E' oznacza C4FM.
+                if id.contains("891") || id.contains("991") {
                     return None;
                 }
                 'E'
@@ -324,6 +325,16 @@ impl YaesuCat {
     /// Format polecenia ustawienia trybu Split (`FT1;` = ON, `FT0;` = OFF).
     pub fn set_split(enabled: bool) -> &'static str {
         if enabled { "FT1;" } else { "FT0;" }
+    }
+
+    /// Modelowa komenda SPLIT. `ST` jest udokumentowane dla FT-891/FT-710/FTDX10/FTX-1,
+    /// a FT-991A przełącza nadajnik między VFO-A i VFO-B komendą `FT2`/`FT3`.
+    pub fn set_split_for_model(model_id: &str, enabled: bool) -> Option<&'static str> {
+        match model_id {
+            "FT-991A" => Some(if enabled { "FT3;" } else { "FT2;" }),
+            "FT-891" | "FT-710" | "FTDX10" | "FTX-1" => Some(if enabled { "ST1;" } else { "ST0;" }),
+            _ => None,
+        }
     }
 
     /// Polecenie odczytu stanu Split.
