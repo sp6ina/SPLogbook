@@ -183,23 +183,45 @@ impl QrzClient {
             })?;
 
         let body = resp.text().await?;
-        parse_logbook_response(&body).map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-            format!("QRZ Logbook błąd: {e}; odpowiedź: {}", body.trim()).into()
-        })?;
+        parse_logbook_response(&body).map_err(
+            |error| -> Box<dyn std::error::Error + Send + Sync> {
+                format!("QRZ Logbook błąd: {error}; odpowiedź: {}", body.trim()).into()
+            },
+        )?;
         Ok(format!("QRZ Logbook sukces: {}", body.trim()))
     }
 }
 
+/// Błąd klasyfikacji odpowiedzi QRZ Logbook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LogbookResponseError {
+    /// Radio odrzuciło operację (`RESULT=FAIL`/`RESULT=REPLACE`).
+    Rejected,
+    /// Brak wymaganego potwierdzenia `RESULT=OK` i `COUNT=1`.
+    MissingConfirmation,
+}
+
+impl std::fmt::Display for LogbookResponseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rejected => write!(f, "operacja odrzucona"),
+            Self::MissingConfirmation => {
+                write!(f, "brak potwierdzenia RESULT=OK i COUNT=1")
+            }
+        }
+    }
+}
+
 /// Klasyfikuje odpowiedź QRZ Logbook: sukces wymaga `RESULT=OK` i `COUNT=1`.
-pub(crate) fn parse_logbook_response(body: &str) -> Result<(), String> {
+pub(crate) fn parse_logbook_response(body: &str) -> Result<(), LogbookResponseError> {
     let upper = body.to_ascii_uppercase();
     if upper.contains("RESULT=FAIL") || upper.contains("RESULT=REPLACE") {
-        return Err("operacja odrzucona".to_string());
+        return Err(LogbookResponseError::Rejected);
     }
     if upper.contains("RESULT=OK") && upper.contains("COUNT=1") {
         Ok(())
     } else {
-        Err("brak potwierdzenia RESULT=OK i COUNT=1".to_string())
+        Err(LogbookResponseError::MissingConfirmation)
     }
 }
 
