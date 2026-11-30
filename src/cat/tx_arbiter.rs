@@ -468,7 +468,7 @@ impl TxArbiter {
         command_id: RigCommandId,
     ) -> Result<(), TxArbiterError> {
         if let Some(owner) = self.active_cw_lease().map(|lease| lease.rig_id.clone())
-            && &owner != &rig_id
+            && owner != rig_id
         {
             return Err(TxArbiterError::Busy {
                 current_owner: owner,

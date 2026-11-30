@@ -105,24 +105,21 @@ impl RigBackendFactory {
                         create_custom_icom_profile("IC-Custom", cfg.civ_address, cfg.baud_rate),
                         cfg.civ_address,
                     )
+                } else if let Some(profile) = find_profile_by_model(&cfg.model) {
+                    (
+                        profile.clone(),
+                        profile.default_ci_v_address.unwrap_or(cfg.civ_address),
+                    )
                 } else {
-                    match find_profile_by_model(&cfg.model) {
-                        Some(profile) => (
-                            profile.clone(),
-                            profile.default_ci_v_address.unwrap_or(cfg.civ_address),
-                        ),
-                        None => {
-                            // Model spoza rejestru: jeśli operator nie zmienił domyślnego
-                            // adresu, użyj adresu udokumentowanego dla tego modelu.
-                            let address = CiV::default_address(&cfg.model)
-                                .filter(|_| cfg.civ_address == 0x94)
-                                .unwrap_or(cfg.civ_address);
-                            (
-                                create_custom_icom_profile(&cfg.model, address, cfg.baud_rate),
-                                address,
-                            )
-                        }
-                    }
+                    // Model spoza rejestru: jeśli operator nie zmienił domyślnego
+                    // adresu, użyj adresu udokumentowanego dla tego modelu.
+                    let address = CiV::default_address(&cfg.model)
+                        .filter(|_| cfg.civ_address == 0x94)
+                        .unwrap_or(cfg.civ_address);
+                    (
+                        create_custom_icom_profile(&cfg.model, address, cfg.baud_rate),
+                        address,
+                    )
                 };
 
                 let serial_cfg = SerialConfig::new(&cfg.port_name, cfg.baud_rate);
