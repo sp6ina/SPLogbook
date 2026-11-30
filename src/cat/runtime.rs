@@ -508,10 +508,23 @@ impl CatRuntime {
     }
 
     /// Bezpiecznie żąda wyłączenia nadawania (PTT off) ze zwolnieniem blokady w arbitralnym zarządcy TX.
+    ///
+    /// Zwolnienie ma pierwszeństwo przed komendami oczekującymi w kolejce: zamiast czekać na
+    /// sprawiedliwy przydział muteksu, próbuje go przejąć w krótkich odstępach. Nie przerywa
+    /// jednak operacji I/O, która już trzyma blokadę — w najgorszym razie czeka na jej timeout.
     pub fn release_tx(&self, target_rig: RigId, timeout: Duration) {
         let hub_ref = Arc::clone(&self.hub);
         tokio::spawn(async move {
-            let mut hub = hub_ref.lock().await;
+            let deadline = tokio::time::Instant::now() + timeout;
+            let mut hub = loop {
+                if let Ok(guard) = hub_ref.try_lock() {
+                    break guard;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    break hub_ref.lock().await;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
             if let Err(e) = hub.release_tx(&target_rig, timeout).await {
                 log::warn!("[CatRuntime] Błąd wyłączenia TX na '{target_rig}': {e}");
             }
