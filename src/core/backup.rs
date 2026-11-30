@@ -532,6 +532,38 @@ impl BackupManager {
     /// i obcą bazę bez tabeli `qso_records` (np. `callbook_cache.db`). Poprawną kopię kopiuje
     /// do pliku stagingowego obok bazy, migruje ją do bieżącego schematu, sprawdza kompletny
     /// schemat dziennika i zapisuje jako samowystarczalny plik bez `-wal`/`-shm`.
+    /// Kopiuje zamkniętą bazę do pliku stagingowego przez API backupu SQLite.
+    fn copy_via_sqlite_backup(source_path: &Path, dest_path: &Path) -> Result<(), BackupError> {
+        let _ = fs::remove_file(dest_path);
+        let source =
+            Connection::open_with_flags(source_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|e| BackupError::Restore(format!("Cannot open backup for copy: {e}")))?;
+        source
+            .busy_timeout(Duration::from_secs(5))
+            .map_err(|e| BackupError::Restore(format!("Cannot set busy timeout on backup: {e}")))?;
+
+        let mut dest = Connection::open(dest_path)
+            .map_err(|e| BackupError::Restore(format!("Cannot create staging database: {e}")))?;
+        dest.busy_timeout(Duration::from_secs(5)).map_err(|e| {
+            BackupError::Restore(format!("Cannot set busy timeout on staging: {e}"))
+        })?;
+
+        let backup = Backup::new(&source, &mut dest)
+            .map_err(|e| BackupError::Restore(format!("Cannot initialize SQLite backup: {e}")))?;
+        backup
+            .run_to_completion(100, Duration::from_millis(25), None)
+            .map_err(|e| {
+                let _ = fs::remove_file(dest_path);
+                BackupError::Restore(format!("SQLite backup step failed: {e}"))
+            })?;
+        drop(backup);
+        dest.pragma_update(None, "journal_mode", "DELETE")
+            .map_err(|e| {
+                BackupError::Restore(format!("Cannot finalize staging journal mode: {e}"))
+            })?;
+        Ok(())
+    }
+
     pub fn prepare_restore(
         backup_path: &Path,
         target_db_path: &Path,
@@ -571,8 +603,7 @@ impl BackupManager {
         };
         prepared.discard_staging();
 
-        fs::copy(backup_path, &prepared.staging_path)
-            .map_err(|e| BackupError::Restore(format!("Failed to copy backup to staging: {e}")))?;
+        Self::copy_via_sqlite_backup(backup_path, &prepared.staging_path)?;
         // Plik stagingowy jest kopią `backup_path`, który pozostaje nienaruszony, więc migracja
         // nie potrzebuje kopii przedmigracyjnej. Otwarcie sprawdza też kompletny schemat.
         drop(
