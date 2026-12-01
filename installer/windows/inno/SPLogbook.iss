@@ -313,8 +313,8 @@ begin
   end;
 
   // 2. Fail-closed on existing MSI installation conflict
-  if RegKeyExists(HKLM, 'Software\Classes\Installer\UpgradeCodes\0B205E981ED3B4A9A9B4A9E189E502B0') or
-     RegKeyExists(HKCU, 'Software\Classes\Installer\UpgradeCodes\0B205E981ED3B4A9A9B4A9E189E502B0') or
+  if RegKeyExists(HKLM, 'Software\Classes\Installer\UpgradeCodes\3245D1B7106A8A4F9A4B3DE189E502B0') or
+     RegKeyExists(HKCU, 'Software\Classes\Installer\UpgradeCodes\3245D1B7106A8A4F9A4B3DE189E502B0') or
      RegKeyExists(HKLM, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{B7D14532-6A10-4F8A-9A4B-3DE189E502B0}') or
      RegKeyExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{B7D14532-6A10-4F8A-9A4B-3DE189E502B0}_is1') then
   begin
