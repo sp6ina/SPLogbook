@@ -4217,6 +4217,45 @@ fn spawn_detached_installer(mut cmd: std::process::Command) -> Result<u32, Updat
     Ok(child.id())
 }
 
+/// Buduje argumenty pomocnika: najpierw oczekiwanie na PID aplikacji, potem instalator.
+pub(crate) fn installer_helper_arguments(
+    program: &Path,
+    args: &[String],
+    parent_pid: u32,
+) -> Vec<String> {
+    let mut out = vec![
+        "--wait-for-pid".to_string(),
+        parent_pid.to_string(),
+        "--run".to_string(),
+        program.display().to_string(),
+    ];
+    for arg in args {
+        out.push("--arg".to_string());
+        out.push(arg.clone());
+    }
+    out
+}
+
+/// Polecenie pomocnika, który uruchomi instalator dopiero po zakończeniu aplikacji.
+///
+/// Zwraca `None`, gdy `splogbook-updater.exe` nie leży obok bieżącego programu
+/// (np. w testach jednostkowych), aby wywołujący mógł użyć ścieżki bezpośredniej.
+fn spawn_installer_through_helper(
+    program: &Path,
+    args: &[String],
+) -> Option<Result<u32, UpdaterError>> {
+    let helper = std::env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name("splogbook-updater.exe"))?;
+    if !helper.is_file() {
+        return None;
+    }
+    let helper_args = installer_helper_arguments(program, args, std::process::id());
+    let mut cmd = std::process::Command::new(helper);
+    cmd.args(helper_args);
+    Some(spawn_detached_installer(cmd))
+}
+
 /// Uruchamia zweryfikowany instalator Inno Setup jako proces odłączony i zwraca jego PID.
 /// Aplikacja zamyka się zaraz potem; wynik sprawdza pierwsze uruchomienie nowej wersji.
 pub fn spawn_inno_setup_installer_detached(
@@ -4229,8 +4268,12 @@ pub fn spawn_inno_setup_installer_detached(
             installer_exe.display()
         )));
     }
+    let args = build_inno_setup_arguments(log_path);
+    if let Some(result) = spawn_installer_through_helper(installer_exe, &args) {
+        return result;
+    }
     let mut cmd = std::process::Command::new(installer_exe);
-    cmd.args(build_inno_setup_arguments(log_path));
+    cmd.args(args);
     spawn_detached_installer(cmd)
 }
 
@@ -4243,8 +4286,12 @@ pub fn spawn_msi_installer_detached(msi_path: &Path, log_path: &Path) -> Result<
             msi_path.display()
         )));
     }
+    let args = build_msi_install_arguments(msi_path, log_path);
+    if let Some(result) = spawn_installer_through_helper(Path::new("msiexec.exe"), &args) {
+        return result;
+    }
     let mut cmd = std::process::Command::new("msiexec.exe");
-    cmd.args(build_msi_install_arguments(msi_path, log_path));
+    cmd.args(args);
     spawn_detached_installer(cmd)
 }
 
@@ -4873,9 +4920,9 @@ async fn install_delegated_windows_update(
         return Err(e);
     }
 
-    // Inno Setup sprawdza `AppMutex` zaraz po starcie: aplikacja zwalnia muteks instancji,
-    // a pliki, które jeszcze trzyma, zamyka `/CLOSEAPPLICATIONS`.
-    release_instance_mutex_for_installer();
+    // H-01/M-33: instalator jest uruchamiany przez pomocnika, który czeka na zakończenie
+    // tego procesu. Muteks instancji żyje do końca procesu, więc AppMutex Inno Setup nie
+    // zobaczy aktywnej aplikacji; nie ma wczesnego zwalniania blokady.
 
     // Transakcję w stanie Applying i blokadę zamyka pierwsze uruchomienie nowej wersji
     // (`consume_update_result_on_startup`), które sprawdza jej tożsamość.
@@ -11533,6 +11580,43 @@ mod tests {
                 DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
             );
             assert_eq!(DETACHED_INSTALLER_CREATION_FLAGS & CREATE_NO_WINDOW, 0);
+        }
+
+        #[test]
+        fn installer_helper_arguments_wait_before_running_the_installer() {
+            let args = crate::cloud::updater::installer_helper_arguments(
+                Path::new("C:\\temp\\setup.exe"),
+                &["/SILENT".to_string(), "/NORESTART".to_string()],
+                4242,
+            );
+            assert_eq!(
+                args,
+                vec![
+                    "--wait-for-pid".to_string(),
+                    "4242".to_string(),
+                    "--run".to_string(),
+                    "C:\\temp\\setup.exe".to_string(),
+                    "--arg".to_string(),
+                    "/SILENT".to_string(),
+                    "--arg".to_string(),
+                    "/NORESTART".to_string(),
+                ]
+            );
+        }
+
+        #[test]
+        fn update_path_never_releases_the_instance_mutex_early() {
+            let source = std::fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/cloud/updater.rs"
+            ))
+            .expect("updater source");
+            // Wzorzec składany, aby test nie dopasował własnego literału.
+            let needle = format!("release_instance_mutex{}();", "_for_installer");
+            assert!(
+                !source.contains(&needle),
+                "the instance mutex must live until the process exits (M-33)"
+            );
         }
 
         #[test]

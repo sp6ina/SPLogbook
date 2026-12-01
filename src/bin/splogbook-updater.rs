@@ -27,6 +27,12 @@ enum HelperCliMode {
     ValidateRequestOnly { request_path: PathBuf },
     /// Wypisanie wersji diagnostycznej programu pomocniczego.
     DiagnosticVersion,
+    /// Oczekiwanie na zakończenie procesu aplikacji, a następnie uruchomienie instalatora.
+    WaitThenRun {
+        pid: u32,
+        program: PathBuf,
+        args: Vec<String>,
+    },
 }
 
 /// Bezpieczny, minimalistyczny parser argumentów CLI pomocnika Windows.
@@ -40,12 +46,31 @@ where
     let mut request_path: Option<PathBuf> = None;
     let mut validate_only = false;
     let mut diagnostic_version = false;
+    let mut wait_for_pid: Option<u32> = None;
+    let mut run_program: Option<PathBuf> = None;
+    let mut run_args: Vec<String> = Vec::new();
 
     // Pomijamy nazwę programu (args[0])
     let mut iter = args.skip(1);
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
+            "--wait-for-pid" => {
+                let value = iter.next().ok_or(WindowsHelperExitCode::InvalidArguments)?;
+                wait_for_pid = Some(
+                    value
+                        .parse::<u32>()
+                        .map_err(|_| WindowsHelperExitCode::InvalidArguments)?,
+                );
+            }
+            "--run" => {
+                let value = iter.next().ok_or(WindowsHelperExitCode::InvalidArguments)?;
+                run_program = Some(PathBuf::from(value));
+            }
+            "--arg" => {
+                let value = iter.next().ok_or(WindowsHelperExitCode::InvalidArguments)?;
+                run_args.push(value);
+            }
             "--diagnostic-version" => {
                 diagnostic_version = true;
             }
@@ -80,6 +105,23 @@ where
                 return Err(WindowsHelperExitCode::InvalidArguments);
             }
         }
+    }
+
+    // Tryb „poczekaj na zakończenie aplikacji i uruchom instalator”.
+    if wait_for_pid.is_some() || run_program.is_some() {
+        let (Some(pid), Some(program)) = (wait_for_pid, run_program) else {
+            eprintln!("Błąd: --wait-for-pid i --run muszą wystąpić razem");
+            return Err(WindowsHelperExitCode::InvalidArguments);
+        };
+        if request_path.is_some() || validate_only || diagnostic_version {
+            eprintln!("Błąd: trybu --wait-for-pid nie można łączyć z aktualizacją");
+            return Err(WindowsHelperExitCode::InvalidArguments);
+        }
+        return Ok(HelperCliMode::WaitThenRun {
+            pid,
+            program,
+            args: run_args,
+        });
     }
 
     if diagnostic_version {
@@ -156,6 +198,42 @@ fn main() -> ExitCode {
 
             let (exit_code, _result) = engine.execute();
             ExitCode::from(exit_code.as_i32() as u8)
+        }
+        HelperCliMode::WaitThenRun { pid, program, args } => {
+            if !splogbook::cloud::updater::process::wait_for_exit(
+                pid,
+                std::time::Duration::from_secs(120),
+            ) {
+                eprintln!(
+                    "Proces {pid} nie zakończył się w 120 s; instalator nie został uruchomiony"
+                );
+                return ExitCode::from(
+                    WindowsHelperExitCode::ManualInterventionRequired.as_i32() as u8
+                );
+            }
+            let mut cmd = std::process::Command::new(&program);
+            cmd.args(&args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0000_0008 | 0x0000_0200);
+            }
+            match cmd.spawn() {
+                Ok(child) => {
+                    println!(
+                        "Uruchomiono instalator po zakończeniu procesu {pid}: PID {}",
+                        child.id()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("Błąd uruchomienia instalatora: {err}");
+                    ExitCode::from(WindowsHelperExitCode::ManualInterventionRequired.as_i32() as u8)
+                }
+            }
         }
     }
 }
@@ -251,6 +329,56 @@ mod tests {
         let args_empty = vec!["splogbook-updater.exe".to_string()];
         assert_eq!(
             parse_cli_args(args_empty.into_iter()),
+            Err(WindowsHelperExitCode::InvalidArguments)
+        );
+    }
+
+    #[test]
+    fn cli_parser_accepts_wait_then_run_with_arguments() {
+        let args = vec![
+            "splogbook-updater.exe".to_string(),
+            "--wait-for-pid".to_string(),
+            "4242".to_string(),
+            "--run".to_string(),
+            "C:\\temp\\setup.exe".to_string(),
+            "--arg".to_string(),
+            "/SILENT".to_string(),
+            "--arg".to_string(),
+            "/NORESTART".to_string(),
+        ];
+        assert_eq!(
+            parse_cli_args(args.into_iter()),
+            Ok(HelperCliMode::WaitThenRun {
+                pid: 4242,
+                program: PathBuf::from("C:\\temp\\setup.exe"),
+                args: vec!["/SILENT".to_string(), "/NORESTART".to_string()],
+            })
+        );
+    }
+
+    #[test]
+    fn cli_parser_rejects_incomplete_wait_then_run() {
+        let only_pid = vec![
+            "splogbook-updater.exe".to_string(),
+            "--wait-for-pid".to_string(),
+            "4242".to_string(),
+        ];
+        assert_eq!(
+            parse_cli_args(only_pid.into_iter()),
+            Err(WindowsHelperExitCode::InvalidArguments)
+        );
+
+        let mixed = vec![
+            "splogbook-updater.exe".to_string(),
+            "--wait-for-pid".to_string(),
+            "4242".to_string(),
+            "--run".to_string(),
+            "setup.exe".to_string(),
+            "--request".to_string(),
+            "request.json".to_string(),
+        ];
+        assert_eq!(
+            parse_cli_args(mixed.into_iter()),
             Err(WindowsHelperExitCode::InvalidArguments)
         );
     }
