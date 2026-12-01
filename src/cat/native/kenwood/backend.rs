@@ -13,7 +13,9 @@
 use std::time::Duration;
 
 use crate::cat::backend::{BoxFuture, CatBackendKind, RigBackend, RigProbeResult};
-use crate::cat::native::kenwood::codec::{KenwoodCat, KenwoodCodec, KenwoodFrame, KenwoodIfInfo};
+use crate::cat::native::kenwood::codec::{
+    KenwoodCat, KenwoodCodec, KenwoodFamily, KenwoodFrame, KenwoodIfInfo,
+};
 use crate::cat::native::kenwood::lan::{AsyncReaderWriter, KenwoodLanConfig, KenwoodLanTransport};
 use crate::cat::native::kenwood::models::KenwoodPttContract;
 use crate::cat::native::profile::RigModelProfile;
@@ -129,6 +131,11 @@ impl KenwoodBackend {
         &self.profile
     }
 
+    /// Rodzina protokołu wybrana z modelu radia.
+    fn family(&self) -> KenwoodFamily {
+        KenwoodFamily::for_model(self.profile.model_id)
+    }
+
     /// Zwraca bieżący odczytany stan radia.
     pub fn current_state(&self) -> &RigState {
         &self.state
@@ -191,8 +198,11 @@ impl KenwoodBackend {
                     self.state.tx_frequency_hz = Some(hz);
                 }
             }
-            "MD" => {
-                if let Some(mode) = KenwoodCat::parse_mode_resp(&frame.raw) {
+            "MD" | "OM" => {
+                if let Some(mode) = crate::cat::native::kenwood::codec::parse_mode_resp_for_model(
+                    self.family(),
+                    &frame.raw,
+                ) {
                     self.state.mode = mode.to_string();
                 }
             }
@@ -773,12 +783,16 @@ impl RigBackend for KenwoodBackend {
                     mode,
                     passband_hz: _,
                 } => {
-                    let Some(cmd) = KenwoodCat::set_mode_cmd(mode) else {
+                    let family = self.family();
+                    let Some(cmd) =
+                        crate::cat::native::kenwood::codec::set_mode_cmd_for_model(family, mode)
+                    else {
                         return Err(RigError::Protocol {
                             detail: format!("unsupported mode: {mode}"),
                         });
                     };
-                    self.roundtrip_command(&cmd, "MD").await?;
+                    let expected = if family.uses_om() { "OM" } else { "MD" };
+                    self.roundtrip_command(&cmd, expected).await?;
                     self.state.mode.clone_from(mode);
                     Ok(())
                 }
@@ -788,9 +802,20 @@ impl RigBackend for KenwoodBackend {
                     // Komenda i kanał potwierdzenia pochodzą z udokumentowanego kontraktu modelu.
                     self.execute_set_ptt(*ptt).await
                 }
-                RigCommand::SetSplit { enabled, tx_vfo: _ } => {
-                    let cmd = KenwoodCat::set_split_cmd(*enabled);
-                    self.roundtrip_command(cmd, "FT").await?;
+                RigCommand::SetSplit { enabled, tx_vfo } => {
+                    let family = self.family();
+                    let tx_vfo_a = !tx_vfo.to_ascii_uppercase().contains('B');
+                    let cmd = crate::cat::native::kenwood::codec::set_split_cmd_for_model(
+                        family, *enabled, tx_vfo_a,
+                    );
+                    let expected = if family.uses_om() {
+                        "TB"
+                    } else if *enabled {
+                        "FT"
+                    } else {
+                        "FR"
+                    };
+                    self.roundtrip_command(cmd, expected).await?;
                     self.state.split_enabled = *enabled;
                     Ok(())
                 }
@@ -801,6 +826,12 @@ impl RigBackend for KenwoodBackend {
                     Ok(())
                 }
                 RigCommand::SetVfo(vfo) => {
+                    if !self.family().supports_vfo_command() {
+                        return Err(RigError::Unsupported {
+                            backend: CatBackendKind::Kenwood,
+                            command: "SetVfo",
+                        });
+                    }
                     let vfo_str = vfo.to_ascii_uppercase();
                     let cmd = if vfo_str.contains('B') {
                         "FR1;"
@@ -812,9 +843,28 @@ impl RigBackend for KenwoodBackend {
                     Ok(())
                 }
                 RigCommand::SetPower(watts) => {
-                    let cmd = KenwoodCat::set_power_cmd(*watts);
-                    self.roundtrip_command(&cmd, "PC").await?;
-                    self.state.rf_power_watts = *watts;
+                    let family = self.family();
+                    let is_am = self.state.mode.to_ascii_uppercase().starts_with("AM");
+                    let max = if is_am {
+                        family.max_am_power_watts()
+                    } else {
+                        family.max_power_watts()
+                    };
+                    let requested = watts.round() as i32;
+                    if requested < 5 {
+                        return Err(RigError::Protocol {
+                            detail: format!(
+                                "power {requested} W is below the documented minimum of 5 W"
+                            ),
+                        });
+                    }
+                    let limited = requested.min(max as i32) as f32;
+                    let cmd = KenwoodCat::set_power_cmd(limited);
+                    let frame = self.roundtrip_command(&cmd, "PC").await?;
+                    // Stan mocy pochodzi z odpowiedzi radia, nie z samego żądania.
+                    if let Some(actual) = KenwoodCat::parse_power_resp(&frame.raw) {
+                        self.state.rf_power_watts = actual;
+                    }
                     Ok(())
                 }
                 RigCommand::SetRit(hz) => {

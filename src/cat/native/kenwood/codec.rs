@@ -340,6 +340,195 @@ impl KenwoodCodec {
 /// Narzędzia do kodowania i dekodowania ramek protokołu Kenwood CAT.
 pub struct KenwoodCat;
 
+/// Rodzina protokołu Kenwood wybrana na podstawie identyfikatora modelu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KenwoodFamily {
+    /// TS-590S/SG: tryb przez `MD`, split przez `FT`/`FR`, VFO przez `FR`.
+    Ts590,
+    /// TS-890S: tryb przez `OM`, split przez `TB`, VFO przez `FR`.
+    Ts890,
+    /// TS-990S: tryb przez `OM`, split przez `TB`, brak `FR`/`FT` dla VFO.
+    Ts990,
+}
+
+impl KenwoodFamily {
+    pub fn for_model(model_id: &str) -> Self {
+        let upper = model_id.to_ascii_uppercase();
+        if upper.contains("990") {
+            Self::Ts990
+        } else if upper.contains("890") {
+            Self::Ts890
+        } else {
+            Self::Ts590
+        }
+    }
+
+    pub fn max_power_watts(self) -> u16 {
+        match self {
+            Self::Ts990 => 200,
+            Self::Ts590 | Self::Ts890 => 100,
+        }
+    }
+
+    pub fn max_am_power_watts(self) -> u16 {
+        match self {
+            Self::Ts990 => 50,
+            Self::Ts590 | Self::Ts890 => 25,
+        }
+    }
+
+    pub fn uses_om(self) -> bool {
+        !matches!(self, Self::Ts590)
+    }
+
+    pub fn supports_vfo_command(self) -> bool {
+        !matches!(self, Self::Ts990)
+    }
+}
+
+/// Kod `MD` dla TS-590; `8` jest nieużywane, `9` oznacza FSK-R.
+fn md_mode_code(mode: &str) -> Option<char> {
+    match mode.to_ascii_uppercase().as_str() {
+        "LSB" => Some('1'),
+        "USB" | "FT8" | "FT4" | "JS8" | "DATA" | "DIGI" => Some('2'),
+        "CW" => Some('3'),
+        "FM" => Some('4'),
+        "AM" => Some('5'),
+        "FSK" | "RTTY" => Some('6'),
+        "CWR" | "CW-R" => Some('7'),
+        "FSKR" | "FSK-R" | "RTTYR" | "RTTY-R" => Some('9'),
+        _ => None,
+    }
+}
+
+/// Kod `OM` dla TS-890S/TS-990S.
+fn om_mode_code(mode: &str) -> Option<char> {
+    match mode.to_ascii_uppercase().as_str() {
+        "LSB" => Some('1'),
+        "USB" => Some('2'),
+        "CW" => Some('3'),
+        "FM" => Some('4'),
+        "AM" => Some('5'),
+        "FSK" | "RTTY" => Some('6'),
+        "CW-R" | "CWR" => Some('7'),
+        "FSKR" | "FSK-R" | "RTTYR" | "RTTY-R" => Some('9'),
+        "PSK" => Some('A'),
+        "PSK-R" | "PSKR" => Some('B'),
+        "DATA-L" | "DATA-LSB" => Some('C'),
+        "DATA-U" | "DATA-USB" | "DATA" | "FT8" | "FT4" | "JS8" => Some('D'),
+        "DATA-FM" => Some('E'),
+        "AM-D" => Some('F'),
+        _ => None,
+    }
+}
+
+fn mode_from_om_code(code: char) -> Option<&'static str> {
+    match code {
+        '1' => Some("LSB"),
+        '2' => Some("USB"),
+        '3' => Some("CW"),
+        '4' => Some("FM"),
+        '5' => Some("AM"),
+        '6' => Some("RTTY"),
+        '7' => Some("CW-R"),
+        '9' => Some("RTTY-R"),
+        'A' => Some("PSK"),
+        'B' => Some("PSK-R"),
+        'C' => Some("DATA-L"),
+        'D' => Some("DATA-U"),
+        'E' => Some("DATA-FM"),
+        'F' => Some("AM-D"),
+        _ => None,
+    }
+}
+
+/// Tworzy komendę ustawienia emisji dla wskazanej rodziny Kenwood.
+pub fn set_mode_cmd_for_model(family: KenwoodFamily, mode: &str) -> Option<String> {
+    if family.uses_om() {
+        Some(format!("OM0{};", om_mode_code(mode)?))
+    } else {
+        Some(format!("MD{};", md_mode_code(mode)?))
+    }
+}
+
+/// Komenda odczytu emisji dla rodziny.
+pub fn read_mode_cmd_for_model(family: KenwoodFamily) -> &'static str {
+    if family.uses_om() { "OM0;" } else { "MD;" }
+}
+
+/// Dekoduje odpowiedź emisji dla rodziny.
+pub fn parse_mode_resp_for_model(family: KenwoodFamily, resp: &str) -> Option<&'static str> {
+    let trimmed = resp.trim().trim_end_matches(';');
+    if family.uses_om() {
+        let rest = trimmed.strip_prefix("OM")?;
+        // Format odpowiedzi: OM P1 P2, np. `OM0D`.
+        let code = rest.chars().nth(1)?;
+        mode_from_om_code(code)
+    } else {
+        let code = trimmed.strip_prefix("MD")?.chars().next()?;
+        match code {
+            '1' => Some("LSB"),
+            '2' => Some("USB"),
+            '3' => Some("CW"),
+            '4' => Some("FM"),
+            '5' => Some("AM"),
+            '6' => Some("RTTY"),
+            '7' => Some("CW-R"),
+            '9' => Some("RTTY-R"),
+            _ => None,
+        }
+    }
+}
+
+/// Komenda split dla rodziny; dla TS-590 wyłączenie wymaga `FR` zgodnego z TX VFO.
+pub fn set_split_cmd_for_model(
+    family: KenwoodFamily,
+    enabled: bool,
+    tx_vfo_a: bool,
+) -> &'static str {
+    match family {
+        KenwoodFamily::Ts590 => {
+            if enabled {
+                "FT1;"
+            } else if tx_vfo_a {
+                "FR0;"
+            } else {
+                "FR1;"
+            }
+        }
+        KenwoodFamily::Ts890 | KenwoodFamily::Ts990 => {
+            if enabled {
+                "TB1;"
+            } else {
+                "TB0;"
+            }
+        }
+    }
+}
+
+/// Komenda odczytu split dla rodziny.
+pub fn read_split_cmd_for_model(family: KenwoodFamily) -> &'static str {
+    if family.uses_om() { "TB;" } else { "FT;" }
+}
+
+/// Dekoduje odpowiedź split dla rodziny.
+pub fn parse_split_resp_for_model(family: KenwoodFamily, resp: &str) -> Option<bool> {
+    let trimmed = resp.trim().trim_end_matches(';');
+    if family.uses_om() {
+        match trimmed {
+            "TB1" => Some(true),
+            "TB0" => Some(false),
+            _ => None,
+        }
+    } else {
+        match trimmed {
+            "FT1" => Some(true),
+            "FT0" => Some(false),
+            _ => None,
+        }
+    }
+}
+
 impl KenwoodCat {
     /// Tworzy komendę odczytu częstotliwości VFO A (`FA;`) lub VFO B (`FB;`).
     pub fn read_freq_cmd(vfo_b: bool) -> &'static str {
@@ -870,5 +1059,72 @@ mod tests {
         assert_eq!(KenwoodIfInfo::parse("IF000140;"), None);
         assert_eq!(KenwoodIfInfo::parse("FA00014074000;"), None);
         assert_eq!(KenwoodIfInfo::parse(""), None);
+    }
+
+    #[test]
+    fn family_mode_frames_follow_the_model_contract() {
+        // TS-590: MD, kod 8 odrzucony, 9 oznacza FSK-R.
+        assert_eq!(
+            set_mode_cmd_for_model(KenwoodFamily::Ts590, "USB").as_deref(),
+            Some("MD2;")
+        );
+        assert_eq!(set_mode_cmd_for_model(KenwoodFamily::Ts590, "PSK"), None);
+        assert_eq!(
+            set_mode_cmd_for_model(KenwoodFamily::Ts590, "RTTY-R").as_deref(),
+            Some("MD9;")
+        );
+        assert_eq!(
+            parse_mode_resp_for_model(KenwoodFamily::Ts590, "MD8;"),
+            None
+        );
+        assert_eq!(
+            parse_mode_resp_for_model(KenwoodFamily::Ts590, "MD9;"),
+            Some("RTTY-R")
+        );
+
+        // TS-890S/TS-990S: OM z P1 = 0 (Main).
+        assert_eq!(
+            set_mode_cmd_for_model(KenwoodFamily::Ts890, "DATA-U").as_deref(),
+            Some("OM0D;")
+        );
+        assert_eq!(
+            set_mode_cmd_for_model(KenwoodFamily::Ts990, "PSK-R").as_deref(),
+            Some("OM0B;")
+        );
+        assert_eq!(
+            parse_mode_resp_for_model(KenwoodFamily::Ts890, "OM0D;"),
+            Some("DATA-U")
+        );
+        assert_eq!(
+            parse_mode_resp_for_model(KenwoodFamily::Ts990, "OM08;"),
+            None
+        );
+    }
+
+    #[test]
+    fn family_split_and_power_contracts() {
+        assert_eq!(
+            set_split_cmd_for_model(KenwoodFamily::Ts890, true, true),
+            "TB1;"
+        );
+        assert_eq!(
+            set_split_cmd_for_model(KenwoodFamily::Ts990, false, false),
+            "TB0;"
+        );
+        assert_eq!(
+            set_split_cmd_for_model(KenwoodFamily::Ts590, true, false),
+            "FT1;"
+        );
+        // TS-590 wyłącza split przez FR zgodny z TX VFO.
+        assert_eq!(
+            set_split_cmd_for_model(KenwoodFamily::Ts590, false, false),
+            "FR1;"
+        );
+        assert_eq!(read_split_cmd_for_model(KenwoodFamily::Ts890), "TB;");
+        assert_eq!(read_split_cmd_for_model(KenwoodFamily::Ts590), "FT;");
+        assert_eq!(KenwoodFamily::Ts590.max_power_watts(), 100);
+        assert_eq!(KenwoodFamily::Ts990.max_power_watts(), 200);
+        assert_eq!(KenwoodFamily::Ts990.max_am_power_watts(), 50);
+        assert_eq!(KenwoodCat::set_power_cmd(100.0), "PC100;");
     }
 }
