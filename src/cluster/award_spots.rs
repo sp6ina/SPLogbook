@@ -71,6 +71,8 @@ pub enum AwardSpotError {
     TooLarge,
     /// Odpowiedź nie jest oczekiwaną listą spotów.
     Format(String),
+    /// Endpoint został wycofany przez dostawcę.
+    Retired(&'static str),
 }
 
 impl std::fmt::Display for AwardSpotError {
@@ -80,6 +82,7 @@ impl std::fmt::Display for AwardSpotError {
             Self::Status(code) => write!(f, "HTTP status {code}"),
             Self::TooLarge => write!(f, "response larger than {MAX_RESPONSE_BYTES} bytes"),
             Self::Format(detail) => write!(f, "unexpected response: {detail}"),
+            Self::Retired(detail) => write!(f, "source retired: {detail}"),
         }
     }
 }
@@ -138,7 +141,7 @@ impl AwardSpotPoller {
             sources.push((AwardProgram::Pota, POTA_SPOTS_URL.to_string()));
         }
         if config.sota {
-            sources.push((AwardProgram::Sota, SOTA_SPOTS_URL.to_string()));
+            log::warn!("SOTA spot feed is retired; no request is made");
         }
         let client = crate::core::http::http_client_no_redirect(REQUEST_TIMEOUT_SECS);
         spawn_poller(config, sources, config.interval(), client)
@@ -417,6 +420,14 @@ pub fn parse_pota_spots(body: &[u8], received_at: i64) -> Result<Vec<DxSpot>, Aw
 
 /// Spoty SOTAwatch z `api2.sota.org.uk/api/spots` (częstotliwość w MHz).
 pub fn parse_sota_spots(body: &[u8], received_at: i64) -> Result<Vec<DxSpot>, AwardSpotError> {
+    if String::from_utf8_lossy(body)
+        .to_ascii_uppercase()
+        .contains("DEPRECATED")
+    {
+        return Err(AwardSpotError::Retired(
+            "SOTA spot endpoint has been retired by the provider",
+        ));
+    }
     let spots = spot_list(body)?
         .iter()
         .filter_map(|item| {
@@ -753,5 +764,12 @@ mod tests {
             &events[2],
             AwardSpotEvent::Spots { program: AwardProgram::Pota, spots } if spots.len() == 3
         ));
+    }
+
+    #[test]
+    fn deprecated_sota_endpoint_is_an_explicit_retired_error() {
+        let error = parse_sota_spots(br#"{"status":"DEPRECATED"}"#, NOW)
+            .expect_err("retired endpoint must not become an empty list");
+        assert!(matches!(error, AwardSpotError::Retired(_)));
     }
 }

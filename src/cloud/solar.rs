@@ -62,6 +62,8 @@ pub enum SpaceWeatherError {
     Status(u16),
     /// Odpowiedź bez `<solarflux>` i bez `<kindex>` (np. strona HTML albo pusty XML).
     MissingData,
+    /// Źródło jest wyłączone w tej bramce (D14): nie ma działającego, oficjalnego API.
+    Unavailable,
 }
 
 impl std::fmt::Display for SpaceWeatherError {
@@ -71,6 +73,10 @@ impl std::fmt::Display for SpaceWeatherError {
             Self::Network(e) => write!(f, "Network response error: {e}"),
             Self::Status(code) => write!(f, "HamQTH solar data request failed (HTTP {code})"),
             Self::MissingData => write!(f, "HamQTH response contains no solar data"),
+            Self::Unavailable => write!(
+                f,
+                "solar data source is unavailable and disabled in this release"
+            ),
         }
     }
 }
@@ -94,12 +100,16 @@ impl SpaceWeatherClient {
         Self { client }
     }
 
-    /// Pobiera najnowszy raport solarny z HamQTH XML
+    /// Pobiera najnowszy raport solarny.
+    ///
+    /// D14: źródło `xml.php?solar=1` jest wyłączone w tej bramce — zwraca jawny błąd
+    /// `Unavailable`, bez żądania HTTP i bez fabrykowania znacznika czasu.
     pub async fn fetch_hamqth_solar(&self) -> Result<SpaceWeather, SpaceWeatherError> {
-        self.fetch_hamqth_solar_from(HAMQTH_SOLAR_URL).await
+        Err(SpaceWeatherError::Unavailable)
     }
 
-    /// Wspólna ścieżka pobierania; produkcja woła ją wyłącznie z [`HAMQTH_SOLAR_URL`].
+    /// Wspólna ścieżka pobierania używana wyłącznie przez testy parsera.
+    #[cfg(test)]
     async fn fetch_hamqth_solar_from(&self, url: &str) -> Result<SpaceWeather, SpaceWeatherError> {
         let resp =
             self.client.get(url).send().await.map_err(|e| {
@@ -110,11 +120,7 @@ impl SpaceWeatherClient {
             .text()
             .await
             .map_err(|e| SpaceWeatherError::Network(e.to_string()))?;
-        let mut weather = parse_hamqth_solar(status, &xml)?;
-        weather.updated_utc = jiff::Timestamp::now()
-            .strftime("%Y-%m-%d %H:%M:%S UTC")
-            .to_string();
-        Ok(weather)
+        parse_hamqth_solar(status, &xml)
     }
 }
 
@@ -233,7 +239,15 @@ mod tests {
             .await
             .expect("report");
         assert_eq!(weather.sfi, 152);
-        assert!(weather.updated_utc.ends_with("UTC"));
+        assert!(weather.updated_utc.is_empty());
         let _ = handle.join();
+    }
+
+    #[tokio::test]
+    async fn d14_solar_feed_is_disabled_with_an_explicit_error() {
+        assert_eq!(
+            SpaceWeatherClient::new().fetch_hamqth_solar().await,
+            Err(SpaceWeatherError::Unavailable)
+        );
     }
 }
