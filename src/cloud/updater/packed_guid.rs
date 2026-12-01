@@ -33,12 +33,12 @@ pub fn packed_guid(guid: &str) -> Option<String> {
     packed[6..8].copy_from_slice(&[bytes[7], bytes[6]]);
     packed[8..16].copy_from_slice(&bytes[8..16]);
 
-    Some(
-        packed
-            .iter()
-            .map(|byte| format!("{byte:02X}"))
-            .collect::<String>(),
-    )
+    let mut result = String::with_capacity(32);
+    for byte in packed {
+        use std::fmt::Write as _;
+        let _ = write!(result, "{byte:02X}");
+    }
+    Some(result)
 }
 
 #[cfg(test)]
