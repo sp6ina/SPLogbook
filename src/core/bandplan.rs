@@ -62,25 +62,25 @@ pub static AMATEUR_BANDS: &[BandDefinition] = &[
     },
     BandDefinition {
         name: "160m",
-        min_freq_hz: 1_800_000,
+        min_freq_hz: 1_810_000,
         max_freq_hz: 2_000_000,
-        default_freq_hz: 1_840_000,
+        default_freq_hz: 1_843_000,
         segments: &[
             BandSegment {
                 label: "CW",
-                start_hz: 1_800_000,
+                start_hz: 1_810_000,
                 end_hz: 1_838_000,
                 mode: SegmentMode::Cw,
             },
             BandSegment {
                 label: "DIGI",
                 start_hz: 1_838_000,
-                end_hz: 1_840_000,
+                end_hz: 1_843_000,
                 mode: SegmentMode::Data,
             },
             BandSegment {
                 label: "SSB",
-                start_hz: 1_840_000,
+                start_hz: 1_843_000,
                 end_hz: 2_000_000,
                 mode: SegmentMode::Ssb,
             },
@@ -225,8 +225,14 @@ pub static AMATEUR_BANDS: &[BandDefinition] = &[
             BandSegment {
                 label: "DIGI/FT8",
                 start_hz: 18_095_000,
-                end_hz: 18_111_000,
+                end_hz: 18_109_000,
                 mode: SegmentMode::Data,
+            },
+            BandSegment {
+                label: "IBP BEACON",
+                start_hz: 18_109_000,
+                end_hz: 18_111_000,
+                mode: SegmentMode::Beacon,
             },
             BandSegment {
                 label: "SSB",
@@ -305,6 +311,12 @@ pub static AMATEUR_BANDS: &[BandDefinition] = &[
                 start_hz: 28_070_000,
                 end_hz: 28_190_000,
                 mode: SegmentMode::Data,
+            },
+            BandSegment {
+                label: "BEACON",
+                start_hz: 28_190_000,
+                end_hz: 28_300_000,
+                mode: SegmentMode::Beacon,
             },
             BandSegment {
                 label: "SSB",
@@ -672,6 +684,47 @@ impl IaruRegion {
             Self::Region3 => 3,
         }
     }
+
+    /// Domyślny region IARU dla kontynentu stacji operatora.
+    ///
+    /// Europa i Afryka należą do Regionu 1, Ameryki do Regionu 2, Azja i Oceania
+    /// do Regionu 3. Brak danych lub nieznany kontynent daje Region 1.
+    /// Domyślny region IARU dla kontynentu stacji operatora.
+    ///
+    /// Europa i Afryka należą do Regionu 1, Ameryki do Regionu 2, Azja i Oceania
+    /// do Regionu 3. Brak danych lub nieznany kontynent daje Region 1.
+    pub fn from_continent(continent: &str) -> Self {
+        match continent.trim().to_ascii_uppercase().as_str() {
+            "EU" | "AF" => Self::Region1,
+            "NA" | "SA" => Self::Region2,
+            "AS" | "OC" | "OCEANIA" => Self::Region3,
+            _ => Self::Region1,
+        }
+    }
+
+    /// Domyślny region IARU z prefiksu znaku wywoławczego, gdy baza DXCC nie zna stacji.
+    pub fn from_callsign(callsign: &str) -> Self {
+        let call = callsign.trim().to_ascii_uppercase();
+        const R2: &[&str] = &[
+            "K", "W", "N", "VE", "VY", "VO", "XE", "PY", "LU", "CE", "CX", "YV", "HK", "OA", "CP",
+            "ZP", "HC", "TG", "TI", "HP", "YS",
+        ];
+        const R3: &[&str] = &[
+            "JA", "JB", "JC", "JD", "JE", "JF", "JG", "JH", "JI", "JJ", "JK", "JL", "JM", "JN",
+            "JO", "JP", "JQ", "JR", "JS", "7J", "7K", "7L", "7M", "7N", "BY", "BV", "VK", "ZL",
+            "DU", "YB", "HS", "9M", "9V", "VU", "4S", "5B", "AP", "4F", "3W", "XV", "XU", "8Q",
+        ];
+        if call.starts_with('K') || call.starts_with('W') || call.starts_with('N') {
+            return Self::Region2;
+        }
+        if R2.iter().any(|prefix| call.starts_with(prefix)) {
+            return Self::Region2;
+        }
+        if R3.iter().any(|prefix| call.starts_with(prefix)) {
+            return Self::Region3;
+        }
+        Self::Region1
+    }
 }
 
 const fn seg(label: &'static str, start_hz: u64, end_hz: u64, mode: SegmentMode) -> BandSegment {
@@ -693,7 +746,6 @@ static IARU_REGION2_SEGMENTS: &[RegionalBand] = &[
     (
         "160m",
         &[
-            seg("DIGI", 1_800_000, 1_810_000, SegmentMode::Data),
             seg("CW", 1_810_000, 1_830_000, SegmentMode::Cw),
             seg("CW/DIGI", 1_830_000, 1_840_000, SegmentMode::Data),
             seg("SSB", 1_840_000, 1_999_000, SegmentMode::Ssb),
@@ -711,9 +763,26 @@ static IARU_REGION2_SEGMENTS: &[RegionalBand] = &[
     (
         "40m",
         &[
-            seg("CW", 7_000_000, 7_035_000, SegmentMode::Cw),
-            seg("DIGI", 7_035_000, 7_043_000, SegmentMode::Data),
-            seg("SSB", 7_043_000, 7_300_000, SegmentMode::Ssb),
+            seg("CW", 7_000_000, 7_040_000, SegmentMode::Cw),
+            seg("DIGI", 7_040_000, 7_050_000, SegmentMode::Data),
+            seg("SSB", 7_050_000, 7_300_000, SegmentMode::Ssb),
+        ],
+    ),
+    (
+        "30m",
+        &[
+            seg("CW", 10_100_000, 10_130_000, SegmentMode::Cw),
+            seg("DIGI/FT8", 10_130_000, 10_150_000, SegmentMode::Data),
+        ],
+    ),
+    (
+        "60m",
+        &[
+            seg("USB 1", 5_330_500, 5_333_500, SegmentMode::Ssb),
+            seg("USB 2", 5_346_500, 5_349_500, SegmentMode::Ssb),
+            seg("USB 3", 5_351_500, 5_366_500, SegmentMode::Ssb),
+            seg("USB 4", 5_371_500, 5_374_500, SegmentMode::Ssb),
+            seg("USB 5", 5_403_500, 5_406_500, SegmentMode::Ssb),
         ],
     ),
     (
@@ -757,9 +826,9 @@ static IARU_REGION2_SEGMENTS: &[RegionalBand] = &[
         "10m",
         &[
             seg("CW", 28_000_000, 28_070_000, SegmentMode::Cw),
-            seg("DIGI/FT8", 28_070_000, 28_190_000, SegmentMode::Data),
-            seg("BEACON", 28_190_000, 28_225_000, SegmentMode::Beacon),
-            seg("SSB", 28_225_000, 29_300_000, SegmentMode::Ssb),
+            seg("DIGI/FT8", 28_070_000, 28_200_000, SegmentMode::Data),
+            seg("BEACON", 28_200_000, 28_300_000, SegmentMode::Beacon),
+            seg("SSB", 28_300_000, 29_300_000, SegmentMode::Ssb),
             seg("FM", 29_520_000, 29_700_000, SegmentMode::Fm),
         ],
     ),
@@ -789,6 +858,7 @@ static IARU_REGION2_SEGMENTS: &[RegionalBand] = &[
             seg("CW/EME", 432_000_000, 432_100_000, SegmentMode::Cw),
             seg("SSB/CW", 432_100_000, 432_300_000, SegmentMode::Ssb),
             seg("BEACON", 432_300_000, 432_400_000, SegmentMode::Beacon),
+            seg("ATV", 434_000_000, 438_000_000, SegmentMode::Fm),
             seg("FM/RPT", 440_000_000, 450_000_000, SegmentMode::Fm),
         ],
     ),
@@ -801,7 +871,7 @@ static IARU_REGION3_SEGMENTS: &[RegionalBand] = &[
     (
         "160m",
         &[
-            seg("CW", 1_800_000, 1_830_000, SegmentMode::Cw),
+            seg("CW", 1_810_000, 1_830_000, SegmentMode::Cw),
             seg("CW/DIGI", 1_830_000, 1_840_000, SegmentMode::Data),
             seg("SSB", 1_840_000, 2_000_000, SegmentMode::Ssb),
         ],
@@ -820,6 +890,13 @@ static IARU_REGION3_SEGMENTS: &[RegionalBand] = &[
             seg("CW", 7_000_000, 7_030_000, SegmentMode::Cw),
             seg("DIGI", 7_030_000, 7_040_000, SegmentMode::Data),
             seg("SSB", 7_040_000, 7_200_000, SegmentMode::Ssb),
+        ],
+    ),
+    (
+        "30m",
+        &[
+            seg("CW", 10_100_000, 10_130_000, SegmentMode::Cw),
+            seg("DIGI/FT8", 10_130_000, 10_150_000, SegmentMode::Data),
         ],
     ),
     (
@@ -1433,11 +1510,13 @@ mod tests {
         // 4 m nie jest pasmem amatorskim w Regionach 2 i 3.
         assert_eq!(r2.band("4m").unwrap().segments, []);
         assert_eq!(r3.band("4m").unwrap().segments, []);
-        // Wspólne pasma (60 m, 30 m, mikrofale) mają wycinki Regionu 1.
-        for band in ["60m", "30m", "23cm", "13cm", "3cm"] {
+        // Wspólne pasma (30 m, mikrofale) mają wycinki Regionu 1; 60 m ma w R2
+        // własne kanały US.
+        for band in ["30m", "23cm", "13cm", "3cm"] {
             assert_eq!(r2.band(band), r1.band(band), "{band}");
             assert_eq!(r3.band(band), r1.band(band), "{band}");
         }
+        assert_ne!(r2.band("60m"), r1.band("60m"));
         // Sugerowana emisja w zakresach istniejących tylko poza Regionem 1.
         assert_eq!(r2.suggested_mode(3_900_000), Some("LSB"));
         assert_eq!(r2.suggested_mode(7_250_000), Some("LSB"));
@@ -1485,5 +1564,80 @@ mod tests {
         let plan = BandPlan::from_json(legacy).unwrap();
         assert_eq!(&plan, BandPlan::iaru_region1());
         assert_eq!(IaruRegion::Region3.number(), 3);
+    }
+
+    #[test]
+    fn h13_region1_presets_follow_the_iaru_plan() {
+        let r1 = BandPlan::iaru(IaruRegion::Region1);
+        let segments = |band: &str| r1.band(band).expect(band).segments.clone();
+        let start_of = |band: &str, label: &str| {
+            segments(band)
+                .into_iter()
+                .find(|segment| segment.label == label)
+                .map(|segment| segment.start_hz)
+        };
+
+        assert_eq!(start_of("160m", "CW"), Some(1_810_000));
+        assert_eq!(start_of("160m", "SSB"), Some(1_843_000));
+        assert_eq!(start_of("17m", "IBP BEACON"), Some(18_109_000));
+        let ibp = segments("17m")
+            .into_iter()
+            .find(|segment| segment.label == "IBP BEACON")
+            .expect("IBP segment");
+        assert_eq!((ibp.start_hz, ibp.end_hz), (18_109_000, 18_111_000));
+        assert_eq!(start_of("10m", "SSB"), Some(28_300_000));
+    }
+
+    #[test]
+    fn h13_region2_and_region3_presets_follow_the_regional_plans() {
+        let r2 = BandPlan::iaru(IaruRegion::Region2);
+        let r3 = BandPlan::iaru(IaruRegion::Region3);
+        let find = |plan: &BandPlan, band: &str, label: &str| {
+            plan.band(band)
+                .expect(band)
+                .segments
+                .iter()
+                .find(|segment| segment.label == label)
+                .map(|segment| (segment.start_hz, segment.end_hz))
+        };
+
+        assert_eq!(find(&r2, "10m", "BEACON"), Some((28_200_000, 28_300_000)));
+        assert_eq!(
+            find(&r2, "10m", "SSB").map(|(start, _)| start),
+            Some(28_300_000)
+        );
+        assert_eq!(
+            find(&r2, "40m", "SSB").map(|(start, _)| start),
+            Some(7_050_000)
+        );
+        assert_eq!(
+            find(&r2, "30m", "CW").map(|(start, end)| (start, end)),
+            Some((10_100_000, 10_130_000))
+        );
+        assert_eq!(
+            find(&r2, "60m", "USB 1").map(|(start, _)| start),
+            Some(5_330_500)
+        );
+        assert_eq!(
+            find(&r2, "70cm", "ATV").map(|(start, end)| (start, end)),
+            Some((434_000_000, 438_000_000))
+        );
+        assert!(r3.band("30m").is_some_and(|band| !band.segments.is_empty()));
+    }
+
+    #[test]
+    fn h13_region_follows_the_station_continent() {
+        assert_eq!(IaruRegion::from_continent("EU"), IaruRegion::Region1);
+        assert_eq!(IaruRegion::from_continent("AF"), IaruRegion::Region1);
+        assert_eq!(IaruRegion::from_continent("NA"), IaruRegion::Region2);
+        assert_eq!(IaruRegion::from_continent("SA"), IaruRegion::Region2);
+        assert_eq!(IaruRegion::from_continent("AS"), IaruRegion::Region3);
+        assert_eq!(IaruRegion::from_continent("OC"), IaruRegion::Region3);
+        assert_eq!(IaruRegion::from_continent(""), IaruRegion::Region1);
+        assert_eq!(IaruRegion::from_continent("XX"), IaruRegion::Region1);
+        assert_eq!(IaruRegion::from_callsign("SP6INA"), IaruRegion::Region1);
+        assert_eq!(IaruRegion::from_callsign("K1ABC"), IaruRegion::Region2);
+        assert_eq!(IaruRegion::from_callsign("W6ABC"), IaruRegion::Region2);
+        assert_eq!(IaruRegion::from_callsign("JA1ABC"), IaruRegion::Region3);
     }
 }

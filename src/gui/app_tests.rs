@@ -8410,3 +8410,21 @@ async fn qw_f04_cancel_stops_the_batch_loop() {
         "a cancelled upload is never a success"
     );
 }
+
+#[tokio::test]
+async fn h13_bandplan_region_defaults_to_the_station_continent() {
+    for (callsign, region) in [
+        ("SP6INA", crate::core::bandplan::IaruRegion::Region1),
+        ("K1ABC", crate::core::bandplan::IaruRegion::Region2),
+        ("JA1ABC", crate::core::bandplan::IaruRegion::Region3),
+    ] {
+        let mut app = qso_form_test_app();
+        app.config.station.callsign = callsign.to_string();
+        app.open_bandplan_editor();
+        assert_eq!(
+            app.gui.dialogs.bandplan_editor.draft().region,
+            region,
+            "{callsign}"
+        );
+    }
+}
