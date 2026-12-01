@@ -337,6 +337,8 @@ pub enum ElecraftMessage {
     Bargraph { raw: String },
     /// Odpowiedź na zapytanie o moduły opcjonalne `OM` (np. K3 'S' = KRX3 zainstalowany).
     OptionModule(String),
+    /// Odpowiedź na keep-alive `PING;` (`PONG;`).
+    KeepAlive,
     /// Odpowiedź błędu `?;`.
     Error,
     /// Bezpieczny odczyt poprawnej, ale nieobsługiwanej ramki.
@@ -378,6 +380,7 @@ impl ElecraftMessage {
             Self::HighResSMeter { .. } => q == "SMH" || q == "SMH$",
             Self::Bargraph { .. } => q == "BG",
             Self::OptionModule(_) => q == "OM",
+            Self::KeepAlive => q == "PONG",
             Self::Error => true,
             Self::Unknown { prefix, .. } => q == prefix.to_ascii_uppercase(),
         }
@@ -710,6 +713,7 @@ impl ElecraftCodec {
                 raw: frame.payload.clone(),
             }),
             "OM" => Ok(ElecraftMessage::OptionModule(frame.payload.clone())),
+            "PONG" => Ok(ElecraftMessage::KeepAlive),
             _ => Ok(ElecraftMessage::Unknown {
                 prefix: frame.prefix.clone(),
                 vfo_b_modifier: frame.has_vfo_b_modifier,

@@ -478,4 +478,48 @@ mod tests {
         assert_eq!(default_cfg.port, 9200);
         assert_eq!(default_cfg.host, "127.0.0.1");
     }
+
+    #[tokio::test]
+    async fn elecraft_k4_tcp_sends_ping_keepalive_once_per_second() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server_jh = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 128];
+
+            let _ = socket.read(&mut buf).await.unwrap();
+            socket.write_all(b"ID017;").await.unwrap();
+            let _ = socket.read(&mut buf).await.unwrap();
+            socket
+                .write_all(b"FA00014074000;FB00007074000;MD2;")
+                .await
+                .unwrap();
+            let _ = socket.read(&mut buf).await.unwrap();
+            socket.write_all(b"AI2;").await.unwrap();
+
+            // Bezczynność > 1 s: klient wysyła PING; i przyjmuje PONG; bez błędu.
+            let n = socket.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"PING;");
+            socket.write_all(b"PONG;").await.unwrap();
+
+            // Poll po keep-alive nadal działa i pyta o TQ;.
+            let n = socket.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"TQ;");
+            socket.write_all(b"TQ0;").await.unwrap();
+        });
+
+        let config = ElecraftTcpConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            ..Default::default()
+        };
+        let mut backend = ElecraftBackend::new_tcp(config, ELECRAFT_K4_PROFILE.clone());
+        backend.connect().await.unwrap();
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(1100)).await;
+        backend.poll().await.expect("poll after keepalive");
+        server_jh.await.unwrap();
+    }
 }

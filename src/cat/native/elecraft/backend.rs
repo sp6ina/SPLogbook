@@ -50,6 +50,8 @@ pub struct ElecraftBackend {
     confirmed_ptt: bool,
     /// Wysłano komendę TX, choć radio mogło jej nie potwierdzić.
     ptt_commanded: bool,
+    /// Ostatnie wysłanie PING; na połączeniu TCP K4.
+    last_k4_ping: tokio::time::Instant,
     raw_smeter: Option<u16>,
     subreceiver_detected: Option<bool>,
 }
@@ -68,6 +70,7 @@ impl ElecraftBackend {
             ai_active: false,
             confirmed_ptt: false,
             ptt_commanded: false,
+            last_k4_ping: tokio::time::Instant::now(),
             raw_smeter: None,
             subreceiver_detected: None,
         }
@@ -86,6 +89,7 @@ impl ElecraftBackend {
             ai_active: false,
             confirmed_ptt: false,
             ptt_commanded: false,
+            last_k4_ping: tokio::time::Instant::now(),
             raw_smeter: None,
             subreceiver_detected: None,
         }
@@ -107,6 +111,7 @@ impl ElecraftBackend {
             ai_active: false,
             confirmed_ptt: false,
             ptt_commanded: false,
+            last_k4_ping: tokio::time::Instant::now(),
             raw_smeter: None,
             subreceiver_detected: None,
         }
@@ -125,6 +130,7 @@ impl ElecraftBackend {
             ai_active: false,
             confirmed_ptt: false,
             ptt_commanded: false,
+            last_k4_ping: tokio::time::Instant::now(),
             raw_smeter: None,
             subreceiver_detected: None,
         }
@@ -493,6 +499,21 @@ impl ElecraftBackend {
     pub async fn probe(&mut self) -> Result<RigState, RigError> {
         self.probe_internal().await
     }
+
+    /// K4 TCP rozłącza klienta po 10 s bezczynności; wysyłaj `PING;` co sekundę.
+    async fn maintain_k4_keepalive(&mut self) -> Result<(), RigError> {
+        if self.profile.family != ElecraftProtocolFamily::K4
+            || !matches!(self.connection, ElecraftConnection::Tcp(_))
+            || self.transport.is_none()
+        {
+            return Ok(());
+        }
+        if self.last_k4_ping.elapsed() < Duration::from_secs(1) {
+            return Ok(());
+        }
+        self.last_k4_ping = tokio::time::Instant::now();
+        self.send_command_raw("PING;").await
+    }
 }
 
 impl RigBackend for ElecraftBackend {
@@ -561,6 +582,7 @@ impl RigBackend for ElecraftBackend {
                 return Err(RigError::NotConnected);
             }
 
+            self.maintain_k4_keepalive().await?;
             // 1. Zawsze najpierw opróżnij bufor z nadchodzących zdarzeń Auto-Info
             self.drain_incoming_events().await?;
 
