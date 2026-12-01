@@ -421,7 +421,12 @@ jobs:
           Write-Host "Downloading Hamlib 4.7.2 for Windows..."
           $hamlibZip = "hamlib-w64-4.7.2.zip"
           $hamlibUrl = "https://github.com/Hamlib/Hamlib/releases/download/4.7.2/$hamlibZip"
+          $hamlibSha256 = "8553BC6C5C6032E8DEBF99C017E98F58FED7E07E7C25D04815DC3E8BBE3304C7"
           Invoke-WebRequest -Uri $hamlibUrl -OutFile $hamlibZip
+          $actualSha256 = (Get-FileHash -Path $hamlibZip -Algorithm SHA256).Hash
+          if ($actualSha256 -ne $hamlibSha256) {
+            throw "Hamlib Windows archive checksum mismatch: expected $hamlibSha256, got $actualSha256"
+          }
           Expand-Archive -Path $hamlibZip -DestinationPath "hamlib-tmp" -Force
           # D3: Hamlib binaries live only in hamlib\bin\ (rigctld.exe, rotctld.exe and their DLLs);
           # the top-level Hamlib files (README, licences) go to hamlib\.
