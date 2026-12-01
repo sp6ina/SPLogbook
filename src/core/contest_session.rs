@@ -75,7 +75,11 @@ pub mod allowed {
     pub const TRANSMITTER: &[&str] = &["ONE", "TWO", "LIMITED", "UNLIMITED", "SWL"];
     pub const POWER: &[&str] = &["HIGH", "LOW", "QRP"];
     pub const BAND: &[&str] = &[
-        "ALL", "160M", "80M", "40M", "20M", "15M", "10M", "6M", "4M", "2M", "222", "432",
+        "ALL", "160M", "80M", "60M", "40M", "30M", "20M", "17M", "15M", "12M", "10M", "6M", "4M",
+        "2M", "222", "432", "902", "1.2G", "2.3G", "3.4G", "5.7G", "10G", "24G", "47G", "75G",
+        "122G", "134G", "241G", "LIGHT", "VHF-50", "VHF-144", "VHF-222", "VHF-432", "VHF-902",
+        "VHF-1.2G", "VHF-2.3G", "VHF-3.4G", "VHF-5.7G", "VHF-10G", "VHF-24G", "VHF-47G", "VHF-75G",
+        "VHF-122G", "VHF-134G", "VHF-241G",
     ];
     pub const MODE: &[&str] = &["CW", "DIGI", "FM", "RTTY", "SSB", "MIXED"];
     pub const STATION: &[&str] = &[
@@ -440,5 +444,19 @@ mod tests {
         assert_eq!(default_sent_exchange("IARU HF Championship", 15, 28), "28");
         assert_eq!(default_sent_exchange("CQ WPX Contest (CW)", 15, 28), "#");
         assert_eq!(default_sent_exchange("CQ WW SSB", 0, 0), "#");
+    }
+
+    #[test]
+    fn cabrillo_band_category_covers_the_full_wwrof_list() {
+        for band in ["902", "1.2G", "2.3G", "241G", "LIGHT", "VHF-50", "VHF-241G"] {
+            assert!(
+                crate::core::contest_session::allowed::BAND.contains(&band),
+                "missing {band}"
+            );
+        }
+        assert!(
+            crate::core::contest_session::allowed::BAND.contains(&"VHF-144"),
+            "VHF designators are accepted"
+        );
     }
 }
