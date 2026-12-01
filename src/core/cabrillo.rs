@@ -48,7 +48,9 @@ pub enum CabrilloTransmitterCategory {
     #[default]
     One,
     Two,
+    Limited,
     Unlimited,
+    Swl,
 }
 
 impl CabrilloTransmitterCategory {
@@ -56,7 +58,9 @@ impl CabrilloTransmitterCategory {
         match self {
             Self::One => "ONE",
             Self::Two => "TWO",
+            Self::Limited => "LIMITED",
             Self::Unlimited => "UNLIMITED",
+            Self::Swl => "SWL",
         }
     }
 
@@ -66,6 +70,10 @@ impl CabrilloTransmitterCategory {
             Some(Self::One)
         } else if t.eq_ignore_ascii_case("TWO") || t.eq_ignore_ascii_case("MULTI-TWO") {
             Some(Self::Two)
+        } else if t.eq_ignore_ascii_case("LIMITED") {
+            Some(Self::Limited)
+        } else if t.eq_ignore_ascii_case("SWL") {
+            Some(Self::Swl)
         } else if t.eq_ignore_ascii_case("UNLIMITED")
             || t.eq_ignore_ascii_case("MULTI-MULTI")
             || t.eq_ignore_ascii_case("MULTI-UNLIMITED")
@@ -83,13 +91,11 @@ impl CabrilloTransmitterCategory {
 /// i są jawnie odrzucane z błędem `ContestError::UnsupportedContestCategory`.
 pub fn validate_transmitter_category(cat: CabrilloTransmitterCategory) -> Result<(), ContestError> {
     match cat {
-        CabrilloTransmitterCategory::One => Ok(()),
-        CabrilloTransmitterCategory::Two => Err(ContestError::UnsupportedContestCategory(
-            "Multi-Two category requires independent transmitter/band sequences and is not supported in current release (only ONE is supported)".to_string(),
-        )),
-        CabrilloTransmitterCategory::Unlimited => Err(ContestError::UnsupportedContestCategory(
-            "Multi-Unlimited category requires multi-transmitter tracking and is not supported in current release (only ONE is supported)".to_string(),
-        )),
+        CabrilloTransmitterCategory::One
+        | CabrilloTransmitterCategory::Two
+        | CabrilloTransmitterCategory::Limited
+        | CabrilloTransmitterCategory::Unlimited
+        | CabrilloTransmitterCategory::Swl => Ok(()),
     }
 }
 
@@ -97,8 +103,10 @@ pub fn validate_transmitter_category(cat: CabrilloTransmitterCategory) -> Result
 /// W kategorii ONE (Single-Op / Multi-One) kolumna nadajnika NIE jest emitowana.
 pub const fn cabrillo_transmitter_id_is_emitted(cat: CabrilloTransmitterCategory) -> bool {
     match cat {
-        CabrilloTransmitterCategory::One => false,
         CabrilloTransmitterCategory::Two | CabrilloTransmitterCategory::Unlimited => true,
+        CabrilloTransmitterCategory::One
+        | CabrilloTransmitterCategory::Limited
+        | CabrilloTransmitterCategory::Swl => false,
     }
 }
 
@@ -171,6 +179,10 @@ pub fn format_and_validate_rst(raw: &str, cab_mode: &str) -> Result<String, Cont
             }
         }
         _ => {
+            // Raport 3-cyfrowy w emisji fonicznej jest normalizowany do `59`.
+            if trimmed.len() == 3 && trimmed.starts_with("59") {
+                return Ok(trimmed[..2].to_string());
+            }
             if trimmed.len() != 2 {
                 return Err(ContestError::InvalidContestExchange {
                     contest: "Cabrillo",
@@ -236,7 +248,7 @@ fn write_qso_line(
     my_exch: &str,
     his_exch: &str,
 ) -> Result<(), ContestError> {
-    let freq_field = cabrillo_frequency(qso);
+    let freq_field = cabrillo_frequency(qso)?;
     let with_call = |err: ContestError| match err {
         ContestError::InvalidQsoTimestamp { detail, .. } => ContestError::InvalidQsoTimestamp {
             callsign: qso.callsign.clone(),
@@ -251,7 +263,7 @@ fn write_qso_line(
     let his_rst = format_and_validate_rst(&qso.rst_rcvd, mode_cab)?;
     let _ = writeln!(
         out,
-        "QSO: {:>5} {:2} {} {} {:10} {:3} {:4} {:10} {:3} {}",
+        "QSO: {:>5} {:2} {} {} {:13} {:3} {:6} {:13} {:3} {:6}",
         freq_field,
         mode_cab,
         date_str,
@@ -333,17 +345,17 @@ const CABRILLO_VHF_BANDS: &[(f64, f64, &str, &str)] = &[
 /// Pole częstotliwości wiersza `QSO:` (Cabrillo 3.0, H-16): poniżej 50 MHz kHz, od 50 MHz
 /// oznaczenie pasma (`50`, `144`, `432`, `1.2G`, `2.3G`, …, `LIGHT`) — z częstotliwości,
 /// a bez niej z nazwy pasma.
-pub fn cabrillo_frequency(qso: &QsoRecord) -> String {
+pub fn cabrillo_frequency(qso: &QsoRecord) -> Result<String, ContestError> {
     let mhz = qso.freq.filter(|f| f.is_finite() && *f > 0.0);
     if let Some(mhz) = mhz {
         if mhz < 50.0 {
-            return ((mhz * 1000.0).round() as u64).to_string();
+            return Ok(((mhz * 1000.0).round() as u64).to_string());
         }
         if let Some((_, _, _, designator)) = CABRILLO_VHF_BANDS
             .iter()
             .find(|(low, high, _, _)| (*low..=*high).contains(&mhz))
         {
-            return (*designator).to_string();
+            return Ok((*designator).to_string());
         }
     }
     let band = qso.band.trim().to_ascii_lowercase();
@@ -351,23 +363,26 @@ pub fn cabrillo_frequency(qso: &QsoRecord) -> String {
         .iter()
         .find(|(_, _, name, _)| *name == band)
     {
-        return (*designator).to_string();
+        return Ok((*designator).to_string());
     }
     match mhz {
-        Some(mhz) => ((mhz * 1000.0).round() as u64).to_string(),
-        None => band_to_cabrillo_freq(&qso.band).to_string(),
+        Some(mhz) => Ok(((mhz * 1000.0).round() as u64).to_string()),
+        None => Ok(band_to_cabrillo_freq(&qso.band)?.to_string()),
     }
 }
 
 /// Zwraca domyślną częstotliwość w kHz (lub MHz dla pasm VHF/UHF) dla danego pasma w Cabrillo.
-pub fn band_to_cabrillo_freq(band: &str) -> u64 {
+///
+/// Nieznane pasmo jest jawnym błędem: żadne QSO nie może po cichu zostać zaliczone na 20 m.
+pub fn band_to_cabrillo_freq(band: &str) -> Result<u64, ContestError> {
     let b = band.trim().to_ascii_lowercase();
-    match b.as_str() {
+    let khz = match b.as_str() {
         "160m" => 1800,
         "80m" => 3500,
         "60m" => 5350,
         "40m" => 7000,
         "30m" => 10100,
+        "20m" => 14000,
         "17m" => 18068,
         "15m" => 21000,
         "12m" => 24890,
@@ -380,8 +395,23 @@ pub fn band_to_cabrillo_freq(band: &str) -> u64 {
         "33cm" => 902,
         "23cm" => 1296,
         "13cm" => 2300,
-        _ => 14000,
-    }
+        "9cm" => 3400,
+        "6cm" => 5760,
+        "3cm" => 10368,
+        "1.25cm" => 24048,
+        "6mm" => 47088,
+        "4mm" => 75500,
+        "2.5mm" => 122_000,
+        "2mm" => 134_000,
+        "1mm" => 241_000,
+        _ => {
+            return Err(ContestError::InvalidContestExchange {
+                contest: "Cabrillo",
+                detail: format!("unknown band '{band}' cannot be mapped to a Cabrillo frequency"),
+            });
+        }
+    };
+    Ok(khz)
 }
 
 /// Waliduje i formatuje datę łączności dla Cabrillo v3.0 (`YYYY-MM-DD`).
@@ -539,7 +569,10 @@ pub fn build(input: &CabrilloInput) -> Result<String, ContestError> {
     out.push_str("CATEGORY-BAND: ALL\n");
     out.push_str("CATEGORY-MODE: MIXED\n");
     out.push_str("CATEGORY-STATION: FIXED\n");
-    let _ = writeln!(out, "CLAIMED-SCORE: {}", input.claimed_score);
+    // CLAIMED-SCORE tylko dla zweryfikowanych regulaminów (D12).
+    if crate::core::contest_rules::score_rule_verified(input.contest_name) {
+        let _ = writeln!(out, "CLAIMED-SCORE: {}", input.claimed_score);
+    }
     let _ = writeln!(out, "OPERATORS: {}", input.callsign);
     let _ = writeln!(out, "NAME: {}", input.operator);
     let _ = writeln!(out, "ADDRESS: {}, {}", input.city, input.country);
@@ -684,7 +717,10 @@ pub fn build_contest_log(log: &CabrilloLog) -> Result<String, ContestError> {
             log.grid_locator.trim().to_ascii_uppercase()
         );
     }
-    let _ = writeln!(out, "CLAIMED-SCORE: {}", log.claimed_score);
+    // CLAIMED-SCORE tylko dla zweryfikowanych regulaminów (D12).
+    if crate::core::contest_rules::score_rule_verified(log.contest_id) {
+        let _ = writeln!(out, "CLAIMED-SCORE: {}", log.claimed_score);
+    }
     if !c.club.trim().is_empty() {
         let _ = writeln!(out, "CLUB: {}", c.club.trim());
     }
@@ -789,9 +825,9 @@ mod tests {
         ] {
             assert!(text.contains(line), "missing {line:?} in\n{text}");
         }
-        assert!(
-            text.contains("QSO: 14000 CW 2026-04-04 1200 SP6INA     599 001  K1ABC      599 015\n")
-        );
+        assert!(text.contains(
+            "QSO: 14000 CW 2026-04-04 1200 SP6INA        599 001    K1ABC         599 015   \n"
+        ));
         assert!(text.ends_with("END-OF-LOG:\n"));
         assert!(
             !text.contains("CATEGORY-OVERLAY"),
@@ -816,7 +852,7 @@ mod tests {
         for (field, value) in [
             ("power", "MEDIUM"),
             ("mode", "PHONE"),
-            ("transmitter", "TWO"),
+            ("transmitter", "FIVE"),
             ("station", "HOME"),
         ] {
             let mut categories = crate::core::contest_session::CabrilloCategories::default();
@@ -949,7 +985,9 @@ mod tests {
 
         // Linia QSO: 14025 CW 2026-04-04 1200 SP6INA     599 001  DL1XYZ     599 042
         assert!(
-            text.contains("QSO: 14025 CW 2026-04-04 1200 SP6INA     599 001  DL1XYZ     599 042\n"),
+            text.contains(
+                "QSO: 14025 CW 2026-04-04 1200 SP6INA        599 001    DL1XYZ        599 042   \n"
+            ),
             "Generated text did not contain expected QSO line:\n{text}"
         );
 
@@ -1108,28 +1146,7 @@ mod tests {
     }
 
     #[test]
-    fn cqwpx_multi_two_requires_transmitter_and_band_sequences() {
-        let q1 = sample_qso("W1AW", "20m", "CW", "599", "599");
-        let res = validate_cqwpx_serial_policy(CabrilloTransmitterCategory::Two, &[q1]);
-        match res {
-            Err(ContestError::UnsupportedContestCategory(msg)) => {
-                assert!(msg.contains("Multi-Two"));
-            }
-            other => panic!("Expected UnsupportedContestCategory for Multi-Two, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn cqwpx_unsupported_multi_category_is_rejected() {
-        assert!(matches!(
-            validate_transmitter_category(CabrilloTransmitterCategory::Two),
-            Err(ContestError::UnsupportedContestCategory(_))
-        ));
-        assert!(matches!(
-            validate_transmitter_category(CabrilloTransmitterCategory::Unlimited),
-            Err(ContestError::UnsupportedContestCategory(_))
-        ));
-
+    fn cqwpx_multi_two_header_is_accepted() {
         let qsos = vec![sample_qso("W1AW", "20m", "CW", "599", "599")];
         let input = CabrilloInput {
             contest_name: "CQ WPX CW",
@@ -1139,14 +1156,44 @@ mod tests {
             country: "Poland",
             claimed_score: 100,
             qsos: &qsos,
-            transmitter_category: Some(CabrilloTransmitterCategory::Unlimited),
+            transmitter_category: Some(CabrilloTransmitterCategory::Two),
             operator_category: None,
         };
-        let build_res = build(&input);
-        assert!(matches!(
-            build_res,
-            Err(ContestError::UnsupportedContestCategory(_))
-        ));
+        let text = build(&input).expect("TWO must be accepted in Cabrillo 3.0");
+        assert!(text.contains("CATEGORY-TRANSMITTER: TWO\n"), "{text}");
+    }
+
+    #[test]
+    fn cqwpx_full_transmitter_category_list_is_accepted() {
+        for category in [
+            CabrilloTransmitterCategory::One,
+            CabrilloTransmitterCategory::Two,
+            CabrilloTransmitterCategory::Limited,
+            CabrilloTransmitterCategory::Unlimited,
+            CabrilloTransmitterCategory::Swl,
+        ] {
+            assert!(
+                validate_transmitter_category(category).is_ok(),
+                "{category:?} must be accepted"
+            );
+            let qsos = vec![sample_qso("W1AW", "20m", "CW", "599", "599")];
+            let input = CabrilloInput {
+                contest_name: "CQ WPX CW",
+                callsign: "SP6INA",
+                operator: "Mariusz",
+                city: "Wroclaw",
+                country: "Poland",
+                claimed_score: 100,
+                qsos: &qsos,
+                transmitter_category: Some(category),
+                operator_category: None,
+            };
+            let text = build(&input).expect("category must be accepted");
+            assert!(
+                text.contains(&format!("CATEGORY-TRANSMITTER: {}\n", category.as_str())),
+                "{category:?}: {text}"
+            );
+        }
     }
 
     #[test]
@@ -1246,7 +1293,7 @@ mod tests {
     }
 
     #[test]
-    fn cabrillo_two_transmitters_is_rejected_when_unsupported() {
+    fn cabrillo_two_transmitters_is_accepted() {
         let qsos = vec![sample_qso("W1AW", "20m", "CW", "599", "599")];
         let input = CabrilloInput {
             contest_name: "CQ WPX CW",
@@ -1259,14 +1306,12 @@ mod tests {
             transmitter_category: Some(CabrilloTransmitterCategory::Two),
             operator_category: None,
         };
-        assert!(matches!(
-            build(&input),
-            Err(ContestError::UnsupportedContestCategory(_))
-        ));
+        let text = build(&input).expect("TWO is a valid Cabrillo 3.0 category");
+        assert!(text.contains("CATEGORY-TRANSMITTER: TWO\n"), "{text}");
     }
 
     #[test]
-    fn cabrillo_unlimited_transmitters_is_rejected_when_unsupported() {
+    fn cabrillo_unlimited_transmitters_is_accepted() {
         let qsos = vec![sample_qso("W1AW", "20m", "CW", "599", "599")];
         let input = CabrilloInput {
             contest_name: "CQ WW CW",
@@ -1279,10 +1324,8 @@ mod tests {
             transmitter_category: Some(CabrilloTransmitterCategory::Unlimited),
             operator_category: None,
         };
-        assert!(matches!(
-            build(&input),
-            Err(ContestError::UnsupportedContestCategory(_))
-        ));
+        let text = build(&input).expect("UNLIMITED is a valid Cabrillo 3.0 category");
+        assert!(text.contains("CATEGORY-TRANSMITTER: UNLIMITED\n"), "{text}");
     }
 
     #[test]
@@ -1400,7 +1443,7 @@ mod tests {
         ));
 
         // Za długi raport w SSB (np. 599 zamiast 2 cyfr)
-        let bad_ssb = sample_qso("DL1XYZ", "40m", "SSB", "599", "59");
+        let bad_ssb = sample_qso("DL1XYZ", "40m", "SSB", "579", "59");
         let input2 = CabrilloInput {
             contest_name: "CQ WW DX",
             callsign: "SP6INA",
@@ -1821,5 +1864,63 @@ mod s17f_tests {
             let text = line(&qso(band, "CW", freq, "599", "599")).expect(band);
             assert!(text.starts_with(expected), "{band}: {text}");
         }
+    }
+
+    #[test]
+    fn band_mapping_is_fail_closed_and_covers_microwave_bands() {
+        assert_eq!(band_to_cabrillo_freq("20m").expect("20m"), 14000);
+        assert!(band_to_cabrillo_freq("no-such-band").is_err());
+        for band in [
+            "33cm", "23cm", "13cm", "9cm", "6cm", "3cm", "1.25cm", "6mm", "4mm", "2.5mm", "2mm",
+            "1mm",
+        ] {
+            assert!(band_to_cabrillo_freq(band).is_ok(), "{band}");
+        }
+    }
+
+    #[test]
+    fn phone_reports_are_59_and_cw_reports_are_599() {
+        assert_eq!(format_and_validate_rst("599", "PH").expect("PH"), "59");
+        assert_eq!(format_and_validate_rst("59", "FM").expect("FM"), "59");
+        assert_eq!(format_and_validate_rst("", "PH").expect("PH default"), "59");
+        assert_eq!(format_and_validate_rst("599", "CW").expect("CW"), "599");
+        assert_eq!(
+            format_and_validate_rst("", "CW").expect("CW default"),
+            "599"
+        );
+        assert_eq!(format_and_validate_rst("599", "RY").expect("RY"), "599");
+        assert_eq!(format_and_validate_rst("599", "DG").expect("DG"), "599");
+    }
+
+    #[test]
+    fn unverified_contests_do_not_claim_a_score() {
+        let mut qso = QsoRecord::new("W1AW", "20m", "CW");
+        qso.rst_sent = "599".to_string();
+        qso.rst_rcvd = "599".to_string();
+        qso.stx = Some(1);
+        qso.qso_date = "20260404".to_string();
+        qso.time_on = "1200".to_string();
+        let qsos = vec![qso];
+        let unverified = CabrilloInput {
+            contest_name: "ARRL DX",
+            callsign: "SP6INA",
+            operator: "Mariusz",
+            city: "Wroclaw",
+            country: "Poland",
+            claimed_score: 500,
+            qsos: &qsos,
+            transmitter_category: None,
+            operator_category: None,
+        };
+        let text = build(&unverified).expect("unverified log is still exported");
+        assert!(!text.contains("CLAIMED-SCORE"), "{text}");
+        assert!(text.contains("QSO: "), "{text}");
+
+        let verified = CabrilloInput {
+            contest_name: "SP DX Contest",
+            ..unverified
+        };
+        let text = build(&verified).expect("verified log");
+        assert!(text.contains("CLAIMED-SCORE: 500\n"), "{text}");
     }
 }

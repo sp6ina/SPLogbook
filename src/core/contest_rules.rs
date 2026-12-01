@@ -112,6 +112,7 @@ pub fn score_rule_verified(name: &str) -> bool {
     const VERIFIED: &[&str] = &[
         "SP DX Contest",
         "SP-DX-CONTEST",
+        "CQ WW DX",
         "CQ World Wide DX Contest (CW)",
         "CQ WW CW",
         "CQ-WW-CW",
