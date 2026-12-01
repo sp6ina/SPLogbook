@@ -117,8 +117,7 @@ impl ElecraftModelProfile {
         match self.model_id {
             "KX2" => 12.0,
             "KX3" => 15.0,
-            "K3" | "K3S" => 110.0,
-            "K4" | "K4D" | "K4HD" => 110.0,
+            "K3" | "K3S" | "K4" | "K4D" | "K4HD" => 110.0,
             _ => 100.0,
         }
     }
