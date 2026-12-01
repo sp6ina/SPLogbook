@@ -92,6 +92,7 @@ pub mod health;
 pub mod helper_protocol;
 pub mod installation;
 pub mod lock;
+pub mod packed_guid;
 pub mod platform;
 pub mod powershell_fallback;
 pub mod preflight;
@@ -6081,6 +6082,33 @@ fn find_delegated_state_dir_for_startup(
     None
 }
 
+/// Wczytuje dziennik operacji pomocnika i zwraca opis przerwanej podmiany plików.
+///
+/// Dziennik jest zapisywany przez `WindowsHelperEngine` w katalogu instalacji
+/// (`OPERATION_JOURNAL_FILENAME`) i pozostaje po awarii procesu pomocnika.
+fn interrupted_helper_journal_summary(installation_root: &Path) -> Option<String> {
+    let path = installation_root.join(OPERATION_JOURNAL_FILENAME);
+    let journal = HelperOperationJournal::load_from_path(&path).ok()?;
+    let applied = journal.entries.iter().filter(|e| e.apply_performed).count();
+    let rolled_back = journal
+        .entries
+        .iter()
+        .filter(|e| e.rollback_performed)
+        .count();
+    let backed_up = journal
+        .entries
+        .iter()
+        .filter(|e| e.backup_performed)
+        .count();
+    if applied == 0 {
+        return None;
+    }
+    Some(format!(
+        "dziennik pomocnika (próba {}): zastosowano {applied}, kopii zapasowych {backed_up}, wycofano {rolled_back}",
+        journal.attempt_id
+    ))
+}
+
 fn consume_delegated_transaction_on_startup_with_env(
     installation_root: &Path,
     local_app_data: Option<&Path>,
@@ -6214,7 +6242,12 @@ fn consume_delegated_transaction_on_startup_with_env(
             }))
         }
         Err(err) => {
-            let reason = err.to_string();
+            let mut reason = err.to_string();
+            // Dziennik operacji pomocnika jest jedynym śladem przerwanej podmiany plików.
+            // Wczytaj go, aby raport nie ograniczał się do „nieznany błąd”.
+            if let Some(summary) = interrupted_helper_journal_summary(installation_root) {
+                reason = format!("{reason}; {summary}");
+            }
             tx.failure_stage = Some(tx.current_state);
             tx.sanitized_diagnostic_summary = Some(reason.clone());
             let _ = tx.transition_to(UpdateStateId::FailedPostApply);
