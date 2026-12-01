@@ -689,13 +689,8 @@ impl IaruRegion {
     ///
     /// Europa i Afryka należą do Regionu 1, Ameryki do Regionu 2, Azja i Oceania
     /// do Regionu 3. Brak danych lub nieznany kontynent daje Region 1.
-    /// Domyślny region IARU dla kontynentu stacji operatora.
-    ///
-    /// Europa i Afryka należą do Regionu 1, Ameryki do Regionu 2, Azja i Oceania
-    /// do Regionu 3. Brak danych lub nieznany kontynent daje Region 1.
     pub fn from_continent(continent: &str) -> Self {
         match continent.trim().to_ascii_uppercase().as_str() {
-            "EU" | "AF" => Self::Region1,
             "NA" | "SA" => Self::Region2,
             "AS" | "OC" | "OCEANIA" => Self::Region3,
             _ => Self::Region1,
@@ -704,7 +699,6 @@ impl IaruRegion {
 
     /// Domyślny region IARU z prefiksu znaku wywoławczego, gdy baza DXCC nie zna stacji.
     pub fn from_callsign(callsign: &str) -> Self {
-        let call = callsign.trim().to_ascii_uppercase();
         const R2: &[&str] = &[
             "K", "W", "N", "VE", "VY", "VO", "XE", "PY", "LU", "CE", "CX", "YV", "HK", "OA", "CP",
             "ZP", "HC", "TG", "TI", "HP", "YS",
@@ -714,6 +708,7 @@ impl IaruRegion {
             "JO", "JP", "JQ", "JR", "JS", "7J", "7K", "7L", "7M", "7N", "BY", "BV", "VK", "ZL",
             "DU", "YB", "HS", "9M", "9V", "VU", "4S", "5B", "AP", "4F", "3W", "XV", "XU", "8Q",
         ];
+        let call = callsign.trim().to_ascii_uppercase();
         if call.starts_with('K') || call.starts_with('W') || call.starts_with('N') {
             return Self::Region2;
         }
