@@ -55,8 +55,16 @@ impl SpLogApp {
         }
     }
 
+    /// Zwalnia dzierżawę CW w arbitrze TX, jeśli klucz ją trzyma.
+    fn release_cw_lease(&mut self) {
+        if let Some(rig) = self.gui.dialogs.cw_terminal_dialog.cw_lease_rig.take() {
+            self.cat.runtime.try_end_local_cw(&rig);
+        }
+    }
+
     /// Odłącza klucz; zadanie klucza zwalnia linie i zamyka WinKeyera.
     pub fn disconnect_cw_keyer(&mut self) {
+        self.release_cw_lease();
         let terminal = &mut self.gui.dialogs.cw_terminal_dialog;
         // Zamknięcie uchwytu przerywa każde opóźnienie nadawania i zwalnia klucz oraz PTT.
         if terminal.keyer.take().is_some() {
@@ -71,6 +79,7 @@ impl SpLogApp {
     /// Zamknięcie klucza przy wyjściu z programu: przerwanie nadawania i ograniczone
     /// czekanie, aż zadanie klucza zwolni linie klucza i PTT (B-06).
     pub fn shutdown_cw_keyer(&mut self, timeout: std::time::Duration) {
+        self.release_cw_lease();
         let terminal = &mut self.gui.dialogs.cw_terminal_dialog;
         terminal.ready = false;
         terminal.buffer.abort();
@@ -83,30 +92,78 @@ impl SpLogApp {
 
     /// Wysyła tekst do klucza i dopisuje go do bufora terminala. Bez podłączonego klucza
     /// nic nie jest „udawane”: operator dostaje ostrzeżenie.
+    ///
+    /// Bramki wejściowe: modal i brak fokusu okna blokują start CW. Fokus pola tekstowego
+    /// jest świadomie pomijany — makra F1–F8 i terminal działają podczas wpisywania znaku.
+    /// F-15 (D1b/D1a) nie dotyczy CW.
     pub fn send_cw(&mut self, text: &str) {
         if text.trim().is_empty() {
             return;
         }
-        let terminal = &mut self.gui.dialogs.cw_terminal_dialog;
-        let Some(keyer) = terminal.keyer.as_ref() else {
+        let gates = self.ptt.gates;
+        if gates.modal_open || !gates.window_focused {
+            self.warn(Msg::new(key::CW_KEYER_INPUT_BLOCKED));
+            return;
+        }
+        if self.gui.dialogs.cw_terminal_dialog.keyer.is_none() {
             self.warn(Msg::new(key::CW_KEYER_NOT_CONNECTED));
             return;
+        }
+
+        // Dzierżawa TX: radio aktywne jako TX albo RX. Brak radia = klucz bez CAT.
+        let rig = {
+            let snap = self.cat.runtime.snapshot();
+            snap.active_tx
+                .as_ref()
+                .map(|target| target.rig_id.clone())
+                .or_else(|| snap.active_rx.as_ref().map(|target| target.rig_id.clone()))
         };
-        if keyer.send(CwCommand::Send(text.to_string())) {
-            terminal.buffer.append_to_queue(text);
-        } else {
+        if let Some(rig_id) = rig {
+            let wpm = self.config.cw.keyer.wpm;
+            let duration = crate::cat::morse::estimated_duration(text, wpm).clamp(
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(300),
+            ) + std::time::Duration::from_secs(2);
+            if let Err(error) = self.cat.runtime.try_begin_local_cw(&rig_id, duration) {
+                log::warn!("CW keying refused by the TX arbiter: {error}");
+                self.warn(Msg::new(key::CW_KEYER_TX_REFUSED).arg("err", error.to_string()));
+                return;
+            }
+            self.gui.dialogs.cw_terminal_dialog.cw_lease_rig = Some(rig_id);
+        }
+
+        let sent = {
+            let terminal = &mut self.gui.dialogs.cw_terminal_dialog;
+            match terminal.keyer.as_ref() {
+                Some(keyer) if keyer.send(CwCommand::Send(text.to_string())) => {
+                    terminal.buffer.append_to_queue(text);
+                    true
+                }
+                Some(_) => false,
+                None => {
+                    self.warn(Msg::new(key::CW_KEYER_NOT_CONNECTED));
+                    return;
+                }
+            }
+        };
+        if !sent {
+            self.release_cw_lease();
             self.disconnect_cw_keyer();
             self.warn(Msg::new(key::CW_KEYER_NOT_CONNECTED));
         }
     }
 
-    /// Natychmiastowe przerwanie nadawania.
+    /// Natychmiastowe przerwanie nadawania. Zawsze dozwolone: bez dzierżawy i bez bramek,
+    /// także w stanie `Unknown`; zwalnia dzierżawę CW.
     pub fn abort_cw(&mut self) {
         let terminal = &mut self.gui.dialogs.cw_terminal_dialog;
         if let Some(keyer) = terminal.keyer.as_ref() {
             keyer.send(CwCommand::Abort);
         }
         terminal.buffer.abort();
+        if let Some(rig_id) = terminal.cw_lease_rig.take() {
+            self.cat.runtime.try_end_local_cw(&rig_id);
+        }
     }
 
     /// Makro z podstawionymi zmiennymi (`%MYCALL%`, `%HISCALL%`, `%RST%`, `%SERIAL%`,
@@ -175,6 +232,7 @@ impl SpLogApp {
                     if !terminal.buffer.queued_text.is_empty() {
                         terminal.buffer.abort();
                     }
+                    self.release_cw_lease();
                 }
                 CwEvent::Error(e) => {
                     terminal.buffer.abort();
@@ -184,6 +242,7 @@ impl SpLogApp {
                         }
                         other => Msg::new(key::CW_KEYER_ERROR).arg("err", other),
                     };
+                    self.release_cw_lease();
                     self.fail(message);
                 }
                 CwEvent::Closed => {
@@ -191,6 +250,7 @@ impl SpLogApp {
                     terminal.ready = false;
                     terminal.status_text =
                         crate::core::i18n::tr(key::CW_TERM_DISCONNECTED, lang).to_string();
+                    self.release_cw_lease();
                 }
             }
         }

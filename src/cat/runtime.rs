@@ -549,6 +549,30 @@ impl CatRuntime {
         hub.end_local_cw(target_rig);
     }
 
+    /// Synchroniczna próba zajęcia dzierżawy CW dla lokalnego klucza.
+    ///
+    /// Fail-closed: gdy muteks huba jest zajęty, żądanie jest odrzucane, a nie kolejkowane,
+    /// aby UI nie blokowało się i nie wysyłało CW bez potwierdzonej dzierżawy.
+    pub fn try_begin_local_cw(
+        &self,
+        target_rig: &RigId,
+        duration: Duration,
+    ) -> Result<(), crate::cat::tx_arbiter::TxArbiterError> {
+        match self.hub.try_lock() {
+            Ok(mut hub) => hub.begin_local_cw(target_rig, duration),
+            Err(_) => Err(crate::cat::tx_arbiter::TxArbiterError::Busy {
+                current_owner: target_rig.clone(),
+            }),
+        }
+    }
+
+    /// Synchroniczne zwolnienie dzierżawy CW; brak blokady huba nie jest błędem.
+    pub fn try_end_local_cw(&self, target_rig: &RigId) {
+        if let Ok(mut hub) = self.hub.try_lock() {
+            hub.end_local_cw(target_rig);
+        }
+    }
+
     /// Bezpiecznie i asynchronicznie żąda załączenia nadawania (PTT on) z potwierdzeniem z [crate::cat::tx_arbiter::TxArbiter].
     pub async fn request_tx_confirmed(
         &self,

@@ -1297,6 +1297,7 @@
   "cw.term_cat_hint": "Radio nadaje tekst własnym enkoderem CW przez aktywne połączenie CAT (aktywny nadajnik w ustawieniach CAT). Tekst przechodzi przez arbiter TX: gdy nadaje inne radio albo stan TX jest nieznany, nie zostanie wysłany. Esc przerywa natychmiast.",
   "cw.keyer_no_cat_rig": "Klucz „{kind}” wymaga połączonego radia tego typu jako aktywnego nadajnika CAT. Połącz CAT i wybierz to radio jako aktywny TX.",
   "cw.keyer_tx_refused": "Tekst CW nie został nadany: nadajnik jest zajęty albo jego stan jest nieznany ({err}).",
+"cw.keyer_input_blocked": "Kluczowanie CW nie zostało uruchomione: otwarte okno modalne lub brak fokusu okna głównego.",
   "cw.term_abort": "Przerwij (Esc)",
   "qsl.added_to_queue": "Dodano {count} łączności do kolejki druku.",
   "qsl.queue_empty": "Kolejka druku jest pusta. Najpierw dodaj łączności.",

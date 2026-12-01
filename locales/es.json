@@ -1297,6 +1297,7 @@
   "cw.term_cat_hint": "La radio transmite el texto con su propio codificador CW por la conexión CAT activa (el transmisor activo de los ajustes CAT). El texto pasa por el árbitro TX: mientras otra radio transmite o el estado TX es desconocido, no se envía. Esc detiene al instante.",
   "cw.keyer_no_cat_rig": "El manipulador «{kind}» necesita una radio conectada de ese tipo como transmisor CAT activo. Conecte el CAT y elija esa radio como TX activo.",
   "cw.keyer_tx_refused": "El texto CW no se transmitió: el transmisor está ocupado o su estado es desconocido ({err}).",
+"cw.keyer_input_blocked": "No se inició el manipulado CW: hay una ventana modal abierta o la ventana principal no tiene foco.",
   "cw.term_abort": "Detener (Esc)",
   "qsl.added_to_queue": "Se agregaron {count} QSOs a la cola de impresión.",
   "qsl.queue_empty": "La cola de impresión está vacía. Añada QSOs primero.",

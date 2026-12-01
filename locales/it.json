@@ -1297,6 +1297,7 @@
   "cw.term_cat_hint": "La radio trasmette il testo con il proprio codificatore CW tramite la connessione CAT attiva (il trasmettitore attivo nelle impostazioni CAT). Il testo passa dall’arbitro TX: finché un’altra radio trasmette o lo stato TX è sconosciuto, non viene inviato. Esc interrompe subito.",
   "cw.keyer_no_cat_rig": "Il manipolatore «{kind}» richiede una radio collegata di quel tipo come trasmettitore CAT attivo. Collega il CAT e scegli quella radio come TX attivo.",
   "cw.keyer_tx_refused": "Il testo CW non è stato trasmesso: il trasmettitore è occupato o il suo stato è sconosciuto ({err}).",
+"cw.keyer_input_blocked": "Manipolazione CW non avviata: finestra modale aperta o finestra principale senza fuoco.",
   "cw.term_abort": "Interrompi (Esc)",
   "qsl.added_to_queue": "Aggiunti {count} QSO alla coda di stampa.",
   "qsl.queue_empty": "La coda di stampa è vuota. Aggiungi prima i QSO.",

@@ -4421,6 +4421,7 @@ async fn s6_macro_goes_to_the_winkeyer_and_progress_follows_the_echo() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let mut app = qso_form_test_app();
+    app.ptt.gates = s17a_open_gates();
     app.config.station.callsign = "SP6INA".to_string();
     app.entry.callsign = "DL1ABC".to_string();
     app.contest.stx = 7;
@@ -4472,6 +4473,105 @@ async fn s6_macro_goes_to_the_winkeyer_and_progress_follows_the_echo() {
     let mut close = [0u8; 3];
     device.read_exact(&mut close).await.unwrap();
     assert_eq!(close, [0x0A, 0x00, 0x03]);
+}
+
+#[tokio::test]
+async fn s6_cw_start_is_blocked_by_modal_and_window_focus_gates() {
+    let mut app = qso_form_test_app();
+    let (host, _device) = tokio::io::duplex(256);
+    app.gui.dialogs.cw_terminal_dialog.keyer = Some(crate::cat::cw_keyer::spawn_winkeyer(
+        host,
+        app.config.cw.keyer.clone(),
+    ));
+
+    app.ptt.gates = s17a_open_gates();
+    app.ptt.gates.modal_open = true;
+    app.transmit_cw_macro("CQ TEST");
+    assert_eq!(app.gui.dialogs.cw_terminal_dialog.buffer.queued_text, "");
+    assert_eq!(
+        app.gui.chrome.toasts.latest().map(|t| t.severity),
+        Some(crate::gui::state::ToastSeverity::Warning)
+    );
+
+    app.ptt.gates.modal_open = false;
+    app.ptt.gates.window_focused = false;
+    app.transmit_cw_macro("CQ TEST");
+    assert_eq!(app.gui.dialogs.cw_terminal_dialog.buffer.queued_text, "");
+}
+
+#[tokio::test]
+async fn s6_cw_start_allows_text_field_focus() {
+    let mut app = qso_form_test_app();
+    let (host, _device) = tokio::io::duplex(256);
+    app.gui.dialogs.cw_terminal_dialog.keyer = Some(crate::cat::cw_keyer::spawn_winkeyer(
+        host,
+        app.config.cw.keyer.clone(),
+    ));
+
+    app.ptt.gates = s17a_open_gates();
+    app.ptt.gates.text_editing = true;
+    app.transmit_cw_macro("CQ TEST");
+    assert_eq!(
+        app.gui.dialogs.cw_terminal_dialog.buffer.queued_text,
+        "CQ TEST "
+    );
+    app.abort_cw();
+}
+
+#[tokio::test]
+async fn s6_cw_lease_refuses_unknown_and_foreign_transmitter() {
+    let app = qso_form_test_app();
+    let runtime = app.cat.runtime.clone();
+    let rig_a = crate::cat::routing::RigId::new("rig-cw-a").unwrap();
+    let rig_b = crate::cat::routing::RigId::new("rig-cw-b").unwrap();
+    let lease = std::time::Duration::from_secs(30);
+
+    {
+        let mut hub = runtime.hub().lock().await;
+        hub.tx_arbiter_mut()
+            .request_tx(&rig_b, crate::cat::routing::RigCommandId::new(1))
+            .unwrap();
+        hub.tx_arbiter_mut()
+            .confirm_tx(&rig_b, crate::cat::routing::RigCommandId::new(1))
+            .unwrap();
+    }
+    assert!(
+        runtime.try_begin_local_cw(&rig_a, lease).is_err(),
+        "another radio owns TX"
+    );
+    assert!(runtime.try_begin_local_cw(&rig_b, lease).is_ok());
+    runtime.try_end_local_cw(&rig_b);
+
+    {
+        let mut hub = runtime.hub().lock().await;
+        hub.tx_arbiter_mut()
+            .set_unknown(None, crate::cat::tx_arbiter::TxUnknownReason::Timeout);
+    }
+    assert!(
+        runtime.try_begin_local_cw(&rig_a, lease).is_err(),
+        "unknown TX state must refuse CW"
+    );
+}
+
+#[tokio::test]
+async fn s6_cw_abort_releases_the_lease_even_in_unknown_state() {
+    let mut app = qso_form_test_app();
+    let runtime = app.cat.runtime.clone();
+    let rig = crate::cat::routing::RigId::new("rig-cw-stop").unwrap();
+
+    {
+        let mut hub = runtime.hub().lock().await;
+        hub.tx_arbiter_mut()
+            .begin_cw(&rig, std::time::Duration::from_secs(30))
+            .unwrap();
+        hub.tx_arbiter_mut()
+            .set_unknown(None, crate::cat::tx_arbiter::TxUnknownReason::Timeout);
+    }
+    app.gui.dialogs.cw_terminal_dialog.cw_lease_rig = Some(rig.clone());
+    app.abort_cw();
+
+    let hub = runtime.hub().lock().await;
+    assert_eq!(hub.tx_arbiter().cw_lease_rig(), None);
 }
 
 /// F-06: klucz przez CAT bez połączonego radia tego rodzaju nie powstaje, a operator

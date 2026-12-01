@@ -1297,6 +1297,7 @@
   "cw.term_cat_hint": "Das Funkgerät sendet den Text mit seinem eigenen CW-Encoder über die aktive CAT-Verbindung (der aktive Sender in den CAT-Einstellungen). Der Text läuft über den TX-Arbiter: Solange ein anderes Funkgerät sendet oder der TX-Zustand unbekannt ist, wird er nicht gesendet. Esc bricht sofort ab.",
   "cw.keyer_no_cat_rig": "Die Taste „{kind}“ braucht ein verbundenes Funkgerät dieses Typs als aktiven CAT-Sender. Verbinden Sie CAT und wählen Sie dieses Funkgerät als aktiven TX.",
   "cw.keyer_tx_refused": "Der CW-Text wurde nicht gesendet: Der Sender ist belegt oder sein Zustand ist unbekannt ({err}).",
+"cw.keyer_input_blocked": "CW-Tastung nicht gestartet: modales Fenster geöffnet oder Hauptfenster ohne Fokus.",
   "cw.term_abort": "Abbrechen (Esc)",
   "qsl.added_to_queue": "{count} QSOs zur Druckwarteschlange hinzugefügt.",
   "qsl.queue_empty": "Druckwarteschlange ist leer. Fügen Sie zuerst QSOs hinzu.",

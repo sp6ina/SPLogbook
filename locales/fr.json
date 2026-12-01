@@ -1297,6 +1297,7 @@
   "cw.term_cat_hint": "La radio émet le texte avec son propre encodeur CW via la connexion CAT active (l’émetteur actif des réglages CAT). Le texte passe par l’arbitre TX : tant qu’une autre radio émet ou que l’état TX est inconnu, il n’est pas envoyé. Échap arrête immédiatement.",
   "cw.keyer_no_cat_rig": "Le manipulateur « {kind} » nécessite une radio connectée de ce type comme émetteur CAT actif. Connectez le CAT et choisissez cette radio comme TX actif.",
   "cw.keyer_tx_refused": "Le texte CW n’a pas été émis : l’émetteur est occupé ou son état est inconnu ({err}).",
+"cw.keyer_input_blocked": "Le maniement CW n'a pas démarré : fenêtre modale ouverte ou fenêtre principale sans focus.",
   "cw.term_abort": "Arrêter (Échap)",
   "qsl.added_to_queue": "{count} QSOs ajoutés à la file d'impression.",
   "qsl.queue_empty": "La file d'impression est vide. Ajoutez d'abord des QSOs.",

@@ -31,6 +31,8 @@ pub struct CwTerminalDialog {
     pub keyer: Option<CwKeyerHandle>,
     /// Klucz potwierdził gotowość.
     pub ready: bool,
+    /// Radio, dla którego trwa dzierżawa CW w arbitrze TX; `None`, gdy brak.
+    pub cw_lease_rig: Option<crate::cat::routing::RigId>,
 }
 
 impl Default for CwTerminalDialog {
@@ -42,6 +44,7 @@ impl Default for CwTerminalDialog {
             status_text: String::new(),
             keyer: None,
             ready: false,
+            cw_lease_rig: None,
         }
     }
 }

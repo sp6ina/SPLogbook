@@ -1297,6 +1297,7 @@
   "cw.term_cat_hint": "The radio sends the text with its own CW encoder over the active CAT connection (the active transmitter in the CAT settings). The text goes through the TX arbiter: while another radio transmits or the TX state is unknown, it is not sent. Esc stops at once.",
   "cw.keyer_no_cat_rig": "The “{kind}” keyer needs a connected radio of that type as the active CAT transmitter. Connect CAT and select that radio as the active TX.",
   "cw.keyer_tx_refused": "The CW text was not sent: the transmitter is busy or its state is unknown ({err}).",
+"cw.keyer_input_blocked": "CW keying was not started: a modal window is open or the main window has no focus.",
   "cw.term_abort": "Stop (Esc)",
   "qsl.added_to_queue": "Added {count} QSOs to print queue.",
   "qsl.queue_empty": "Print queue is empty. Add QSOs first.",
