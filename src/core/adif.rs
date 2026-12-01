@@ -693,7 +693,14 @@ impl AdifEngine {
             if let Some((norm_mode, norm_sub)) = Self::normalize_mode_submode(&qso.mode, Some(&sub))
             {
                 qso.mode = norm_mode.to_string();
-                qso.submode = norm_sub.map(str::to_string);
+                qso.submode = norm_sub.map(str::to_string).or_else(|| {
+                    (norm_mode == "JT65"
+                        && matches!(
+                            sub.as_str(),
+                            "JT65A" | "JT65B" | "JT65B2" | "JT65C" | "JT65C2"
+                        ))
+                    .then_some(sub.clone())
+                });
             } else {
                 qso.submode = Some(sub);
             }
@@ -874,8 +881,11 @@ impl AdifEngine {
     /// pola `MODE`: są przenoszone do `MODE` bazowego i `SUBMODE`.
     fn canonical_export_mode(mode: &str, submode: Option<&str>) -> (String, Option<String>) {
         const MFSK: &[&str] = &[
-            "FST4", "FST4W", "FT2", "FT4", "JT4", "JT65", "JT9", "JS8", "MSK144", "Q65", "T10",
+            "FST4", "FST4W", "FT2", "FT4", "FSQCALL", "JTMS", "JS8", "MFSK4", "MFSK8", "MFSK11",
+            "MFSK16", "MFSK22", "MFSK31", "MFSK32", "MFSK64", "MFSK64L", "MFSK128", "MFSK128L",
+            "Q65", "T10",
         ];
+        const JT65_SUBMODES: &[&str] = &["JT65A", "JT65B", "JT65B2", "JT65C", "JT65C2"];
         const DIGITALVOICE: &[&str] = &["C4FM", "DMR", "DSTAR", "D-STAR", "FREEDV", "M17"];
         const PSK: &[&str] = &[
             "PSK31", "PSK63", "PSK63F", "PSK125", "PSK250", "PSK500", "PSK1000", "PSKAM10",
@@ -885,6 +895,14 @@ impl AdifEngine {
         let upper = mode.trim().to_ascii_uppercase();
         let sub = submode.map(|value| value.trim().to_ascii_uppercase());
 
+        if JT65_SUBMODES.contains(&upper.as_str()) {
+            return ("JT65".to_string(), Some(upper));
+        }
+        if upper == "JT65" {
+            // JT65 jest podstawowym MODE, nie submode'em MFSK; wariant zostaje SUBMODE.
+            let submode = sub.filter(|value| JT65_SUBMODES.contains(&value.as_str()));
+            return ("JT65".to_string(), submode);
+        }
         if MFSK.contains(&upper.as_str()) {
             // Wariant JT65B/JT9C itp. jest podtypem emisji bazowej.
             let submode = match sub.as_deref() {
@@ -2094,6 +2112,28 @@ mod s17f_tests {
                 )),
                 "{mode}: {adif}"
             );
+        }
+    }
+
+    #[test]
+    fn jt65_is_a_primary_mode_and_its_variants_are_submodes() {
+        let mut qso = QsoRecord::new("SP6INA", "20m", "JT65");
+        qso.submode = None;
+        let adif = export_adif(std::slice::from_ref(&qso), "SPLogbook", "SP6INA");
+        assert!(adif.contains("<MODE:4>JT65"), "{adif}");
+        assert!(!adif.contains("MFSK"), "{adif}");
+        assert!(!adif.contains("SUBMODE"), "{adif}");
+
+        for variant in ["JT65A", "JT65B", "JT65B2", "JT65C", "JT65C2"] {
+            let mut qso = QsoRecord::new("SP6INA", "20m", variant);
+            qso.submode = None;
+            let adif = export_adif(std::slice::from_ref(&qso), "SPLogbook", "SP6INA");
+            assert!(adif.contains("<MODE:4>JT65"), "{variant}: {adif}");
+            assert!(
+                adif.contains(&format!("<SUBMODE:{}>{variant}", variant.len())),
+                "{variant}: {adif}"
+            );
+            assert!(!adif.contains("MFSK"), "{variant}: {adif}");
         }
     }
 
