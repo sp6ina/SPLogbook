@@ -780,13 +780,13 @@ mod tests {
         assert!(editor.dirty);
         assert_eq!(editor.issue(), None);
 
-        // Przy górnej granicy pasma nowy wycinek kończy się na niej.
+        // Nowy wycinek zaczyna się na dolnej granicy pasa 60m (5.06 MHz).
         editor.select_band("60m");
         editor.draft.band_mut("60m").unwrap().segments.clear();
         editor.add_segment();
         let seg = &editor.draft.band("60m").unwrap().segments[0];
-        assert_eq!(seg.start_hz, 5_351_500);
-        assert_eq!(seg.end_hz, 5_361_500);
+        assert_eq!(seg.start_hz, 5_060_000);
+        assert_eq!(seg.end_hz, 5_070_000);
     }
 
     #[test]
