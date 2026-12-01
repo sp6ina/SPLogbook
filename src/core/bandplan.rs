@@ -37,6 +37,30 @@ pub enum SegmentMode {
 /// 70 cm from 420 to 450 MHz), so a QSO from any region gets its ADIF band name.
 pub static AMATEUR_BANDS: &[BandDefinition] = &[
     BandDefinition {
+        name: "2190m",
+        min_freq_hz: 135_700,
+        max_freq_hz: 137_800,
+        default_freq_hz: 136_000,
+        segments: &[BandSegment {
+            label: "CW/DIGI",
+            start_hz: 135_700,
+            end_hz: 137_800,
+            mode: SegmentMode::Cw,
+        }],
+    },
+    BandDefinition {
+        name: "630m",
+        min_freq_hz: 472_000,
+        max_freq_hz: 479_000,
+        default_freq_hz: 475_000,
+        segments: &[BandSegment {
+            label: "CW/DIGI",
+            start_hz: 472_000,
+            end_hz: 479_000,
+            mode: SegmentMode::Cw,
+        }],
+    },
+    BandDefinition {
         name: "160m",
         min_freq_hz: 1_800_000,
         max_freq_hz: 2_000_000,
@@ -90,8 +114,8 @@ pub static AMATEUR_BANDS: &[BandDefinition] = &[
     },
     BandDefinition {
         name: "60m",
-        min_freq_hz: 5_351_500,
-        max_freq_hz: 5_366_500,
+        min_freq_hz: 5_060_000,
+        max_freq_hz: 5_450_000,
         default_freq_hz: 5_357_000,
         segments: &[
             BandSegment {
@@ -363,6 +387,26 @@ pub static AMATEUR_BANDS: &[BandDefinition] = &[
         ],
     },
     BandDefinition {
+        name: "1.25m",
+        min_freq_hz: 222_000_000,
+        max_freq_hz: 225_000_000,
+        default_freq_hz: 223_500_000,
+        segments: &[
+            BandSegment {
+                label: "CW",
+                start_hz: 222_000_000,
+                end_hz: 223_500_000,
+                mode: SegmentMode::Cw,
+            },
+            BandSegment {
+                label: "SSB",
+                start_hz: 223_500_000,
+                end_hz: 225_000_000,
+                mode: SegmentMode::Ssb,
+            },
+        ],
+    },
+    BandDefinition {
         name: "70cm",
         min_freq_hz: 420_000_000,
         max_freq_hz: 450_000_000,
@@ -379,6 +423,26 @@ pub static AMATEUR_BANDS: &[BandDefinition] = &[
                 start_hz: 433_000_000,
                 end_hz: 434_000_000,
                 mode: SegmentMode::Fm,
+            },
+        ],
+    },
+    BandDefinition {
+        name: "33cm",
+        min_freq_hz: 902_000_000,
+        max_freq_hz: 928_000_000,
+        default_freq_hz: 915_000_000,
+        segments: &[
+            BandSegment {
+                label: "CW",
+                start_hz: 902_000_000,
+                end_hz: 903_000_000,
+                mode: SegmentMode::Cw,
+            },
+            BandSegment {
+                label: "SSB",
+                start_hz: 903_000_000,
+                end_hz: 928_000_000,
+                mode: SegmentMode::Ssb,
             },
         ],
     },
@@ -1197,7 +1261,12 @@ mod tests {
             {"label":"CW","start_hz":14000000,"end_hz":14100000,"mode":"cw"}]}]}"#;
         let plan = BandPlan::from_json(text).unwrap();
         assert_eq!(plan.bands.len(), AMATEUR_BANDS.len());
-        assert_eq!(plan.bands[5].name, "20m");
+        let index = plan
+            .bands
+            .iter()
+            .position(|band| band.name == "20m")
+            .expect("20m band");
+        assert_eq!(plan.bands[index].name, "20m");
         let labels: Vec<&str> = plan
             .band("20m")
             .unwrap()
@@ -1278,9 +1347,10 @@ mod tests {
         assert!(get_band_by_freq(2_500_000).is_none());
         // 14.35..18.068 MHz luka
         assert!(get_band_by_freq(16_000_000).is_none());
-        // Pasmo 60m jest wąskie (5.3515..5.3665)
+        // Pasmo 60m obejmuje zakres ADIF 5.06..5.45 MHz.
         assert_eq!(get_band_by_freq(5_357_000).unwrap().name, "60m");
-        assert!(get_band_by_freq(5_400_000).is_none());
+        assert_eq!(get_band_by_freq(5_400_000).unwrap().name, "60m");
+        assert!(get_band_by_freq(5_500_000).is_none());
     }
 
     #[test]
