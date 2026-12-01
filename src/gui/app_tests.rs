@@ -4574,6 +4574,41 @@ async fn s6_cw_abort_releases_the_lease_even_in_unknown_state() {
     assert_eq!(hub.tx_arbiter().cw_lease_rig(), None);
 }
 
+#[tokio::test]
+async fn s6_cw_release_survives_a_busy_hub_mutex() {
+    let app = qso_form_test_app();
+    let runtime = app.cat.runtime.clone();
+    let rig = crate::cat::routing::RigId::new("rig-cw-busy").unwrap();
+    let lease = std::time::Duration::from_secs(30);
+
+    runtime
+        .try_begin_local_cw(&rig, lease)
+        .expect("lease acquired");
+
+    // Symuluj polling CAT trzymający muteks w chwili Stop.
+    let guard = runtime.hub().lock().await;
+    runtime.try_end_local_cw(&rig);
+    drop(guard);
+
+    for _ in 0..100 {
+        let released = runtime
+            .hub()
+            .try_lock()
+            .map(|hub| hub.tx_arbiter().cw_lease_rig().is_none())
+            .unwrap_or(false);
+        if released {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let hub = runtime.hub().lock().await;
+    assert_eq!(
+        hub.tx_arbiter().cw_lease_rig(),
+        None,
+        "the deferred release must clear the lease"
+    );
+}
+
 /// F-06: klucz przez CAT bez połączonego radia tego rodzaju nie powstaje, a operator
 /// dostaje przetłumaczony komunikat z nazwą klucza.
 #[tokio::test]
