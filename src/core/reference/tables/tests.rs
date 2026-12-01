@@ -246,3 +246,12 @@ fn parser_never_panics_on_mutated_input() {
         }
     }
 }
+
+#[test]
+fn iota_reference_with_multibyte_bytes_does_not_panic() {
+    // 6 bajtów, ale drugi bajt wypada w środku znaku UTF-8 (Ż = C5 BB).
+    assert!(!is_iota_ref("AŻ-12"));
+    assert!(!is_iota_ref("ŻA-12"));
+    assert!(is_iota_ref("EU-123"));
+    assert!(!is_iota_ref("EU-12Ż"));
+}
