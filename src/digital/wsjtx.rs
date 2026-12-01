@@ -663,7 +663,14 @@ fn shared_socket(addr: SocketAddr) -> std::io::Result<UdpSocket> {
 /// do innego programu.
 pub async fn bind_socket(settings: &WsjtxSettings) -> Result<UdpSocket, WsjtxLinkError> {
     let group = multicast_group(settings)?;
-    let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, settings.port));
+    // Bez grupy multicast odbiornik ma być osiągalny wyłącznie lokalnie; tryb multicast
+    // wymaga gniazda na wszystkich interfejsach, innego wariantu nie dokumentuje WSJT-X.
+    let bind_ip = if group.is_some() {
+        Ipv4Addr::UNSPECIFIED
+    } else {
+        Ipv4Addr::LOCALHOST
+    };
+    let addr = SocketAddr::from((bind_ip, settings.port));
     let bind_error = |source| WsjtxLinkError::Bind {
         port: settings.port,
         source,
