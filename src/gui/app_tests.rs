@@ -5116,7 +5116,7 @@ async fn s8_link_listens_on_the_configured_port_and_releases_it() {
 #[tokio::test]
 async fn s8_busy_port_is_reported_to_the_operator() {
     let (_dir, mut app) = s7_app();
-    let busy = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let busy = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     app.config.wsjtx.port = busy.local_addr().unwrap().port();
     app.start_wsjtx_link();
     s8_wait_for(&mut app, |app| !app.digital.wsjtx.is_listening()).await;

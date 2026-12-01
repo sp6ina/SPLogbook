@@ -944,11 +944,10 @@ mod tests {
     #[test]
     fn flex_profiles_require_confirmed_tx_capability() {
         for (p, meta) in ALL_FLEX_PROFILES {
-            assert_eq!(p.capabilities.ptt, meta.has_tx);
-            if meta.model_id == "FLEX-GENERIC" {
-                assert!(!meta.has_tx);
-            } else {
-                assert!(meta.has_tx);
+            assert_eq!(p.capabilities.ptt, meta.has_tx, "{}", meta.model_id);
+            match meta.model_id {
+                "FLEX-GENERIC" | "FLEX-6700R" => assert!(!meta.has_tx),
+                _ => assert!(meta.has_tx, "{}", meta.model_id),
             }
         }
     }
