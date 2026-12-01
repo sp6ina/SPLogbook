@@ -13,8 +13,8 @@ pub use crate::cat::native::elecraft::models::{
     ELECRAFT_K3, ELECRAFT_K3S, ELECRAFT_K4, ELECRAFT_K4D, ELECRAFT_K4HD, ELECRAFT_KX2, ELECRAFT_KX3,
 };
 pub use crate::cat::native::flexradio::models::{
-    FLEX_6300, FLEX_6400, FLEX_6400M, FLEX_6500, FLEX_6600, FLEX_6600M, FLEX_6700, FLEX_8400,
-    FLEX_8400M, FLEX_8600, FLEX_8600M, FLEX_GENERIC,
+    FLEX_6300, FLEX_6400, FLEX_6400M, FLEX_6500, FLEX_6600, FLEX_6600M, FLEX_6700, FLEX_6700R,
+    FLEX_8400, FLEX_8400M, FLEX_8600, FLEX_8600M, FLEX_GENERIC,
 };
 
 // Referencyjne profile Icom CI-V (zweryfikowane z oficjalną dokumentacją Icom):
@@ -483,6 +483,7 @@ pub static ALL_PROFILES: &[&RigModelProfile] = &[
     &FLEX_6600,
     &FLEX_6600M,
     &FLEX_6700,
+    &FLEX_6700R,
     &FLEX_8400,
     &FLEX_8400M,
     &FLEX_8600,
@@ -579,7 +580,7 @@ mod tests {
         assert_eq!(elecraft_profiles.len(), 7);
 
         let flex_profiles = profiles_by_vendor(RigVendor::FlexRadio);
-        assert_eq!(flex_profiles.len(), 11);
+        assert_eq!(flex_profiles.len(), 12);
     }
 
     #[test]
@@ -760,6 +761,18 @@ mod tests {
     }
 
     #[test]
+    fn flex_6700r_is_a_receiver_without_transmit() {
+        let receiver = find_profile_by_model("FLEX-6700R").expect("FLEX-6700R profile");
+        assert_eq!(receiver.model_id, "FLEX-6700R");
+        assert!(!receiver.capabilities.ptt);
+        assert!(!receiver.capabilities.power);
+
+        let transceiver = find_profile_by_model("FLEX-6700").expect("FLEX-6700 profile");
+        assert!(transceiver.capabilities.ptt);
+        assert!(transceiver.capabilities.power);
+    }
+
+    #[test]
     fn model_lookup_never_shadows_longer_names() {
         // Brak profilu musi oznaczać brak dopasowania, nie krótszy model.
         assert!(
@@ -770,9 +783,12 @@ mod tests {
             find_profile_by_model("FTDX101D").is_none(),
             "FTDX101D must not resolve to FTDX10"
         );
-        assert!(
-            find_profile_by_model("FLEX-6700R").is_none(),
-            "FLEX-6700R must not resolve to FLEX-6700"
+        assert_eq!(
+            find_profile_by_model("FLEX-6700R")
+                .expect("FLEX-6700R")
+                .model_id,
+            "FLEX-6700R",
+            "FLEX-6700R must resolve to itself, not to FLEX-6700"
         );
 
         assert_eq!(find_profile_by_model("K3S").expect("K3S").model_id, "K3S");

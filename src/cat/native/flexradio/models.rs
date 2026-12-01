@@ -666,6 +666,58 @@ pub static FLEX_GENERIC_META: FlexRadioModelMeta = FlexRadioModelMeta {
     supported_modes: FLEX_STANDARD_MODES,
 };
 
+/// FLEX-6700R: wersja odbiorcza modelu 6700 — bez nadajnika i pomiaru mocy.
+pub static FLEX_6700R: RigModelProfile = RigModelProfile {
+    model_id: "FLEX-6700R",
+    name: "FlexRadio FLEX-6700R",
+    vendor: RigVendor::FlexRadio,
+    default_baud_rate: 0,
+    supported_baud_rates: &[],
+    default_ci_v_address: None,
+    frequency_bytes: 8,
+    capabilities: RigCapabilities {
+        frequency: true,
+        mode: true,
+        passband: true,
+        split: true,
+        split_frequency: true,
+        ptt: false,
+        vfo: false,
+        rit: true,
+        xit: true,
+        power: false,
+        s_meter: false,
+        spots: true,
+    },
+    extended_capabilities: NativeRigCapabilities {
+        dualwatch: true,
+        main_sub_tracking: false,
+        transceive_broadcast: true,
+        attenuator: false,
+        preamp: true,
+        antenna_select: true,
+        filter_width: true,
+        noise_reduction: true,
+    },
+    safe_poll_commands: &["sub slice all", "sub tx all", "sub interlock all"],
+};
+
+pub static FLEX_6700R_META: FlexRadioModelMeta = FlexRadioModelMeta {
+    model_id: "FLEX-6700R",
+    display_name: "FlexRadio FLEX-6700R",
+    family: "FLEX-6000",
+    api_version: "v3",
+    max_slices: Some(8),
+    max_power_watts: None,
+    max_panadapters: 8,
+    has_tx: false,
+    has_front_panel: false,
+    dual_scu: true,
+    rx_antennas: &["ANT1", "ANT2", "RX_A", "RX_B", "XVTR"],
+    tx_antennas: &[],
+    supported_modes: FLEX_STANDARD_MODES,
+};
+
 /// Tablica wszystkich potwierdzonych profili FlexRadio.
 pub static ALL_FLEX_PROFILES: &[(&RigModelProfile, &FlexRadioModelMeta)] = &[
     (&FLEX_6300, &FLEX_6300_META),
@@ -675,6 +727,7 @@ pub static ALL_FLEX_PROFILES: &[(&RigModelProfile, &FlexRadioModelMeta)] = &[
     (&FLEX_6600, &FLEX_6600_META),
     (&FLEX_6600M, &FLEX_6600M_META),
     (&FLEX_6700, &FLEX_6700_META),
+    (&FLEX_6700R, &FLEX_6700R_META),
     (&FLEX_8400, &FLEX_8400_META),
     (&FLEX_8400M, &FLEX_8400M_META),
     (&FLEX_8600, &FLEX_8600_META),
