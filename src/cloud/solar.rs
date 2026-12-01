@@ -85,6 +85,7 @@ impl std::error::Error for SpaceWeatherError {}
 
 /// Klient pobierania danych solarnych z NOAA Space Weather Prediction Center
 pub struct SpaceWeatherClient {
+    #[allow(dead_code)] // wykorzystywany wyłącznie przez testową ścieżkę parsera
     client: Client,
 }
 
@@ -104,7 +105,10 @@ impl SpaceWeatherClient {
     ///
     /// D14: źródło `xml.php?solar=1` jest wyłączone w tej bramce — zwraca jawny błąd
     /// `Unavailable`, bez żądania HTTP i bez fabrykowania znacznika czasu.
+    #[allow(clippy::unused_async)]
     pub async fn fetch_hamqth_solar(&self) -> Result<SpaceWeather, SpaceWeatherError> {
+        // Utrzymuje asynchroniczny interfejs dla wołających; źródło jest wyłączone.
+        tokio::task::yield_now().await;
         Err(SpaceWeatherError::Unavailable)
     }
 
