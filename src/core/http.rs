@@ -30,7 +30,7 @@ pub fn http_client() -> &'static reqwest::Client {
             .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
             .user_agent(USER_AGENT)
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
+            .expect("HTTP client configuration is invalid")
     })
 }
 
@@ -46,7 +46,7 @@ pub fn http_client_with_timeout_millis(millis: u64) -> reqwest::Client {
         .timeout(Duration::from_millis(millis))
         .user_agent(USER_AGENT)
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .expect("HTTP client configuration is invalid")
 }
 
 /// Wykonuje asynchroniczną akcję z powtórzeniami (exponential backoff + jitter).

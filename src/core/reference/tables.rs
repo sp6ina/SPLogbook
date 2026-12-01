@@ -299,7 +299,8 @@ fn is_callsign(s: &str) -> bool {
 fn is_iota_ref(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 6
-        && matches!(&s[..2], "AF" | "AN" | "AS" | "EU" | "NA" | "OC" | "SA")
+        && s.get(..2)
+            .is_some_and(|prefix| matches!(prefix, "AF" | "AN" | "AS" | "EU" | "NA" | "OC" | "SA"))
         && b[2] == b'-'
         && b[3..].iter().all(u8::is_ascii_digit)
 }
