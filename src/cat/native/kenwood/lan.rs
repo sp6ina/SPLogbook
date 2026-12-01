@@ -134,6 +134,8 @@ pub struct KenwoodLanTransport {
     framed: AsyncFramedTransport<Box<dyn AsyncReaderWriter>>,
     endpoint: String,
     codec: KenwoodCodec,
+    /// TS-990S używa UTF-16LE na całej sesji LAN; TS-890S pozostaje przy ASCII/UTF-8.
+    utf16: bool,
 }
 
 impl std::fmt::Debug for KenwoodLanTransport {
@@ -179,6 +181,10 @@ impl KenwoodLanTransport {
             framed,
             endpoint,
             codec: KenwoodCodec::new(),
+            utf16: config
+                .model_id
+                .as_deref()
+                .is_some_and(|model| model.to_ascii_uppercase().contains("990")),
         };
 
         transport.handshake(config).await?;
@@ -202,17 +208,63 @@ impl KenwoodLanTransport {
             framed,
             endpoint,
             codec: KenwoodCodec::new(),
+            utf16: config
+                .model_id
+                .as_deref()
+                .is_some_and(|model| model.to_ascii_uppercase().contains("990")),
         };
 
         transport.handshake(config).await?;
         Ok(transport)
     }
 
-    /// Przeprowadza procedurę negocjacji KNS (Connect Request `##CN` i opcjonalne uwierzytelnianie `##ID`).
+    /// Koduje tekst do postaci wymaganej przez model: UTF-16LE dla TS-990S, ASCII/UTF-8
+    /// dla TS-890S.
+    fn encode_text(&self, text: &str) -> Vec<u8> {
+        if self.utf16 {
+            text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+        } else {
+            text.as_bytes().to_vec()
+        }
+    }
+
+    /// Dekoduje kompletną ramkę z bufora, respektując kodowanie modelu.
+    ///
+    /// W UTF-16LE bajty są czytane parami; nieparzysta końcówka (cząstkowy znak TCP)
+    /// pozostaje w buforze do następnego odczytu. Zwrócona liczba bajtów do zużycia
+    /// jest zawsze w skali surowego bufora.
+    fn decode_buffer(
+        &self,
+        buffer: &[u8],
+    ) -> Result<Option<(KenwoodFrame, usize)>, crate::cat::native::kenwood::codec::KenwoodCodecError>
+    {
+        if !self.utf16 {
+            return self.codec.decode_frame(buffer);
+        }
+        let mut ascii = Vec::with_capacity(buffer.len() / 2);
+        for chunk in buffer.chunks_exact(2) {
+            let unit = u16::from_le_bytes([chunk[0], chunk[1]]);
+            if unit > 0x7f {
+                return Ok(None);
+            }
+            ascii.push(unit as u8);
+            if unit == u16::from(b';') {
+                break;
+            }
+        }
+        if !ascii.ends_with(b";") {
+            return Ok(None);
+        }
+        match self.codec.decode_frame(&ascii)? {
+            Some((frame, consumed)) => Ok(Some((frame, consumed * 2))),
+            None => Ok(None),
+        }
+    }
     async fn handshake(&mut self, config: &KenwoodLanConfig) -> Result<(), RigError> {
         // 1. Wyślij zapytanie o połączenie
+        let cn = self.encode_text("##CN;\r\n");
         self.framed
-            .write_all(b"##CN;\r\n")
+            .write_all(&cn)
             .await
             .map_err(|e| e.to_rig_error(CatBackendKind::Kenwood, &self.endpoint))?;
 
@@ -235,8 +287,9 @@ impl KenwoodLanTransport {
                         let auth_cmd = format!("{}\r\n", config.id_command(user, pass)?);
 
                         // Bezpieczny zapis poświadczeń (bez ich logowania)
+                        let auth_bytes = self.encode_text(&auth_cmd);
                         self.framed
-                            .write_all(auth_cmd.as_bytes())
+                            .write_all(&auth_bytes)
                             .await
                             .map_err(|e| e.to_rig_error(CatBackendKind::Kenwood, &self.endpoint))?;
 
@@ -283,8 +336,9 @@ impl KenwoodLanTransport {
     /// Odczytuje kolejną ramkę z bufora lub oczekuje na dane z sieci.
     pub async fn read_frame(&mut self) -> Result<KenwoodFrame, RigError> {
         loop {
-            // Spróbuj zdekodować z aktualnego bufora
-            match self.codec.decode_frame(self.framed.buffer()) {
+            // Spróbuj zdekodować z aktualnego bufora (UTF-16LE dla TS-990S).
+            let decoded = self.decode_buffer(self.framed.buffer());
+            match decoded {
                 Ok(Some((frame, consumed))) => {
                     self.framed.consume(consumed);
                     if frame.command.is_empty() {
@@ -310,7 +364,7 @@ impl KenwoodLanTransport {
 
     /// Zapisuje tekst komendy do transceivera.
     pub async fn write_command(&mut self, cmd: &str) -> Result<(), RigError> {
-        let bytes = self.codec.encode_command(cmd);
+        let bytes = self.encode_text(cmd);
         self.framed
             .write_all(&bytes)
             .await
@@ -372,24 +426,82 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_kenwood_lan_ts990s_login_uses_one_digit_lengths() {
-        let (client_io, mut radio_io) = duplex(512);
+    async fn test_kenwood_lan_ts990s_session_is_utf16le() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn utf16(text: &str) -> Vec<u8> {
+            text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+        }
+
+        let (client_io, mut radio_io) = duplex(1024);
         let config = KenwoodLanConfig::new("192.168.1.50")
             .with_model("TS-990S")
             .with_credentials("kenwood", "admin");
 
         tokio::spawn(async move {
-            let mut buf = [0u8; 64];
-            let _ = radio_io.read(&mut buf).await.unwrap();
-            radio_io.write_all(b"##CN1;").await.unwrap();
+            let mut buf = [0u8; 256];
+
+            // 1. ##CN; w UTF-16LE.
             let n = radio_io.read(&mut buf).await.unwrap();
-            assert_eq!(&buf[..n], b"##ID75kenwoodadmin;\r\n");
-            radio_io.write_all(b"##ID1;").await.unwrap();
+            assert_eq!(&buf[..n], utf16("##CN;\r\n").as_slice());
+
+            // 2. Zgoda na połączenie, także UTF-16LE.
+            radio_io.write_all(&utf16("##CN1;")).await.unwrap();
+
+            // 3. Logowanie z 1-cyfrowymi długościami, UTF-16LE.
+            let n = radio_io.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], utf16("##ID75kenwoodadmin;\r\n").as_slice());
+            radio_io.write_all(&utf16("##ID1;")).await.unwrap();
+
+            // 4. Komenda CAT i odpowiedź podzielona w środku znaku UTF-16.
+            let n = radio_io.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], utf16("FA;").as_slice());
+            let reply = utf16("FA00014074000;");
+            let split = 5; // nieparzysty podział: połowa jednostki UTF-16
+            radio_io.write_all(&reply[..split]).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            radio_io.write_all(&reply[split..]).await.unwrap();
         });
 
         let mut transport = KenwoodLanTransport::from_stream(Box::new(client_io), &config)
             .await
             .expect("TS-990S login");
+        transport.write_command("FA;").await.expect("write FA");
+        let frame = transport.read_frame().await.expect("read FA");
+        assert_eq!(frame.command, "FA");
+        assert_eq!(frame.raw, "FA00014074000;");
+        transport.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn test_kenwood_lan_ts890s_session_stays_ascii() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client_io, mut radio_io) = duplex(1024);
+        let config = KenwoodLanConfig::new("192.168.1.50")
+            .with_model("TS-890S")
+            .with_credentials("sp6ina", "secretpass");
+
+        tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            let n = radio_io.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"##CN;\r\n");
+            radio_io.write_all(b"##CN1;").await.unwrap();
+            let n = radio_io.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"##ID00610sp6inasecretpass;\r\n");
+            radio_io.write_all(b"##ID1;").await.unwrap();
+
+            let n = radio_io.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"FA;");
+            radio_io.write_all(b"FA00014074000;").await.unwrap();
+        });
+
+        let mut transport = KenwoodLanTransport::from_stream(Box::new(client_io), &config)
+            .await
+            .expect("TS-890S login");
+        transport.write_command("FA;").await.expect("write FA");
+        let frame = transport.read_frame().await.expect("read FA");
+        assert_eq!(frame.raw, "FA00014074000;");
         transport.disconnect().await;
     }
 

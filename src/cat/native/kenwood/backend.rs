@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use crate::cat::backend::{BoxFuture, CatBackendKind, RigBackend, RigProbeResult};
 use crate::cat::native::kenwood::codec::{
-    KenwoodCat, KenwoodCodec, KenwoodFamily, KenwoodFrame, KenwoodIfInfo,
+    KenwoodCat, KenwoodCodec, KenwoodCodecError, KenwoodFamily, KenwoodFrame, KenwoodIfInfo,
 };
 use crate::cat::native::kenwood::lan::{AsyncReaderWriter, KenwoodLanConfig, KenwoodLanTransport};
 use crate::cat::native::kenwood::models::KenwoodPttContract;
@@ -266,7 +266,11 @@ impl KenwoodBackend {
         if let Some(transport) = self.transport.as_mut() {
             // 1. Zdekoduj wszystkie kompletne ramki już obecne w buforze transportu
             loop {
-                match self.codec.decode_frame(transport.buffer()) {
+                match decode_wire(
+                    &self.codec,
+                    lan_is_utf16(self.lan_config.as_ref()),
+                    transport.buffer(),
+                ) {
                     Ok(Some((frame, consumed))) => {
                         transport.consume(consumed);
                         if !frame.command.is_empty() {
@@ -288,9 +292,11 @@ impl KenwoodBackend {
             if let Ok(res) = tokio::time::timeout(Duration::from_millis(50), read_future).await {
                 match res {
                     Ok(_) => {
-                        while let Ok(Some((frame, consumed))) =
-                            self.codec.decode_frame(transport.buffer())
-                        {
+                        while let Ok(Some((frame, consumed))) = decode_wire(
+                            &self.codec,
+                            lan_is_utf16(self.lan_config.as_ref()),
+                            transport.buffer(),
+                        ) {
                             transport.consume(consumed);
                             if !frame.command.is_empty() {
                                 frames.push(frame);
@@ -326,7 +332,7 @@ impl KenwoodBackend {
         expected_cmd: &str,
     ) -> Result<KenwoodFrame, RigError> {
         let endpoint = self.endpoint_name();
-        let encoded = self.codec.encode_command(cmd);
+        let encoded = encode_wire(lan_is_utf16(self.lan_config.as_ref()), cmd);
 
         let Some(transport) = self.transport.as_mut() else {
             return Err(RigError::NotConnected);
@@ -366,7 +372,8 @@ impl KenwoodBackend {
                 if let Some(query) = getter
                     && let Some(transport) = self.transport.as_mut()
                 {
-                    let _ = transport.write_all(query.as_bytes()).await;
+                    let bytes = encode_wire(lan_is_utf16(self.lan_config.as_ref()), query);
+                    let _ = transport.write_all(&bytes).await;
                 }
                 verification_sent = true;
             }
@@ -379,7 +386,11 @@ impl KenwoodBackend {
                     return Err(RigError::NotConnected);
                 };
 
-                match self.codec.decode_frame(transport.buffer()) {
+                match decode_wire(
+                    &self.codec,
+                    lan_is_utf16(self.lan_config.as_ref()),
+                    transport.buffer(),
+                ) {
                     Ok(Some((frame, consumed))) => {
                         transport.consume(consumed);
                         if !frame.command.is_empty() {
@@ -447,7 +458,7 @@ impl KenwoodBackend {
         requested: bool,
     ) -> Result<bool, RigError> {
         let endpoint = self.endpoint_name();
-        let encoded = self.codec.encode_command(command);
+        let encoded = encode_wire(lan_is_utf16(self.lan_config.as_ref()), command);
         let status_command = status_read.map(|wire| wire.trim_end_matches(';'));
 
         let Some(transport) = self.transport.as_mut() else {
@@ -474,7 +485,11 @@ impl KenwoodBackend {
                     return Err(RigError::NotConnected);
                 };
                 loop {
-                    match self.codec.decode_frame(transport.buffer()) {
+                    match decode_wire(
+                        &self.codec,
+                        lan_is_utf16(self.lan_config.as_ref()),
+                        transport.buffer(),
+                    ) {
                         Ok(Some((frame, consumed))) => {
                             transport.consume(consumed);
                             if !frame.command.is_empty() {
@@ -521,7 +536,7 @@ impl KenwoodBackend {
                 && start.elapsed() >= PTT_STATUS_QUERY_DELAY
             {
                 if let Some(read) = status_read {
-                    let query = self.codec.encode_command(read);
+                    let query = encode_wire(lan_is_utf16(self.lan_config.as_ref()), read);
                     if let Some(transport) = self.transport.as_mut() {
                         let _ = transport.write_all(&query).await;
                     }
@@ -899,7 +914,10 @@ impl RigBackend for KenwoodBackend {
                     let rx_bytes = KenwoodCat::set_ptt_cmd(false);
                     let _ = tokio::time::timeout(
                         Duration::from_millis(200),
-                        transport.write_all(rx_bytes.as_bytes()),
+                        transport.write_all(&encode_wire(
+                            lan_is_utf16(self.lan_config.as_ref()),
+                            &rx_bytes,
+                        )),
                     )
                     .await;
                 }
@@ -986,6 +1004,54 @@ impl RigBackend for KenwoodBackend {
                 ),
             })
         })
+    }
+}
+
+/// Czy modelem łącza LAN jest TS-990S (UTF-16LE na całej sesji).
+fn lan_is_utf16(config: Option<&KenwoodLanConfig>) -> bool {
+    config
+        .and_then(|cfg| cfg.model_id.as_deref())
+        .is_some_and(|model| model.to_ascii_uppercase().contains("990"))
+}
+
+/// Koduje tekst komendy do postaci wymaganej przez łącze: UTF-16LE lub ASCII/UTF-8.
+fn encode_wire(utf16: bool, text: &str) -> Vec<u8> {
+    if utf16 {
+        text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    } else {
+        text.as_bytes().to_vec()
+    }
+}
+
+/// Dekoduje ramkę z bufora, czytając pary UTF-16LE dla TS-990S.
+///
+/// Nieparzysty bajt na końcu bufora jest cząstkowym znakiem TCP i pozostaje w buforze.
+/// Zwrócona liczba bajtów do zużycia dotyczy surowego bufora.
+fn decode_wire(
+    codec: &KenwoodCodec,
+    utf16: bool,
+    buffer: &[u8],
+) -> Result<Option<(KenwoodFrame, usize)>, KenwoodCodecError> {
+    if !utf16 {
+        return codec.decode_frame(buffer);
+    }
+    let mut ascii = Vec::with_capacity(buffer.len() / 2);
+    for chunk in buffer.chunks_exact(2) {
+        let unit = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if unit > 0x7f {
+            return Ok(None);
+        }
+        ascii.push(unit as u8);
+        if unit == u16::from(b';') {
+            break;
+        }
+    }
+    if !ascii.ends_with(b";") {
+        return Ok(None);
+    }
+    match codec.decode_frame(&ascii)? {
+        Some((frame, consumed)) => Ok(Some((frame, consumed * 2))),
+        None => Ok(None),
     }
 }
 
@@ -1426,5 +1492,46 @@ mod tests {
             .await
             .expect("SetPassband");
         backend.disconnect().await;
+    }
+
+    #[test]
+    fn ts990s_wire_codec_uses_utf16le() {
+        assert_eq!(
+            encode_wire(true, "FA;"),
+            vec![b'F', 0x00, b'A', 0x00, b';', 0x00]
+        );
+        assert_eq!(encode_wire(false, "FA;"), b"FA;".to_vec());
+
+        let codec = KenwoodCodec::new();
+        let bytes: Vec<u8> = "FA;".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let (frame, consumed) = decode_wire(&codec, true, &bytes)
+            .expect("decode")
+            .expect("complete frame");
+        assert_eq!(frame.raw, "FA;");
+        assert_eq!(consumed, 6);
+
+        let ts990 = KenwoodLanConfig::new("host").with_model("TS-990S");
+        let ts890 = KenwoodLanConfig::new("host").with_model("TS-890S");
+        assert!(lan_is_utf16(Some(&ts990)));
+        assert!(!lan_is_utf16(Some(&ts890)));
+    }
+
+    #[test]
+    fn ts990s_if_frame_never_changes_the_transmitter_state() {
+        let config = KenwoodLanConfig::new("localhost").with_model("TS-990S");
+        let mut backend =
+            KenwoodBackend::new_lan(config, crate::cat::native::registry::KENWOOD_TS990S.clone());
+        backend.confirmed_ptt = true;
+        backend.ptt_commanded = true;
+        backend.state.ptt = true;
+
+        // P8 = 0 w IF jest udokumentowane jako "Always 0" i nie niesie stanu TX/RX.
+        let frame = KenwoodFrame::parse("IF000014074000+0000000000000;").expect("IF frame");
+        backend.handle_incoming_frame(&frame);
+
+        assert!(backend.confirmed_ptt);
+        assert!(backend.ptt_commanded);
+        assert!(backend.state.ptt);
+        assert!(!backend.documents_status_read());
     }
 }
