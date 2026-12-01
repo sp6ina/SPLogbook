@@ -129,7 +129,8 @@ pub struct EqslClient {
 
 impl EqslClient {
     pub fn new(username: impl Into<String>, password: impl Into<String>) -> Self {
-        let client = crate::core::http::http_client_with_timeout(15);
+        // Hasło jest wysyłane w POST: przekierowania muszą być wyłączone.
+        let client = crate::core::http::http_client_no_redirect(15);
         Self {
             client,
             username: username.into(),
@@ -207,6 +208,11 @@ impl EqslClient {
             })?;
 
         let http_status = response.status().as_u16();
+        if (300..400).contains(&http_status) {
+            return Err(EqslSubmitError::Transport(format!(
+                "HTTP redirect {http_status} is not allowed for an upload"
+            )));
+        }
         let body = response.text().await.map_err(|e| {
             if e.is_timeout() {
                 EqslSubmitError::Timeout

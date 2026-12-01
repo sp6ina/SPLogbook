@@ -68,35 +68,50 @@ impl HrdlogClient {
             ("ADIFData", adif_text.as_str()),
         ];
 
-        let resp = crate::core::http::retry_async(
-            || {
-                let params = params
-                    .iter()
-                    .map(|(k, v)| (*k, *v))
-                    .collect::<Vec<(&str, &str)>>();
-                async move {
-                    crate::core::http::http_client()
-                        .post(endpoint)
-                        .form(&params)
-                        .send()
-                        .await
-                        .map_err(|e| crate::core::http::sanitize_network_error(&e))
-                }
-            },
-            3,
-        )
-        .await
-        .map_err(HrdlogError::Http)?;
+        // Pojedynczy POST: odpowiedź strukturalna `<insert>N</insert>` jest jedynym
+        // potwierdzeniem zapisu, a ponowienie mogłoby zdublować QSO.
+        let resp = crate::core::http::http_client()
+            .post(endpoint)
+            .form(&params)
+            .send()
+            .await
+            .map_err(|e| HrdlogError::Http(crate::core::http::sanitize_network_error(&e)))?;
 
+        let status = resp.status();
         let text = resp
             .text()
             .await
             .unwrap_or_else(|_| "Brak treści odpowiedzi".to_string());
 
-        if text.to_lowercase().contains("<insert>ok</insert>") || text.contains("OK") {
-            Ok("Pomyślnie dodano łączność do HRDLog.net".to_string())
-        } else {
-            Err(HrdlogError::Server(text))
+        match parse_insert_count(&text) {
+            Some(inserted) if inserted >= 1 && status.is_success() => Ok(format!(
+                "Pomyślnie dodano {inserted} łączność(i) do HRDLog.net"
+            )),
+            _ => Err(HrdlogError::Server(format!("{status}: {text}"))),
         }
+    }
+}
+
+/// Odczytuje liczbę wstawionych rekordów z odpowiedzi `<insert>N</insert>`.
+fn parse_insert_count(text: &str) -> Option<u32> {
+    let start = text.find("<insert>")? + "<insert>".len();
+    let end = text[start..].find("</insert>")? + start;
+    text[start..end].trim().parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_insert_count;
+
+    #[test]
+    fn insert_count_is_read_from_the_structural_answer() {
+        assert_eq!(parse_insert_count("<insert>1</insert>"), Some(1));
+        assert_eq!(
+            parse_insert_count("<result><insert>3</insert></result>"),
+            Some(3)
+        );
+        assert_eq!(parse_insert_count("<insert>0</insert>"), Some(0));
+        assert_eq!(parse_insert_count("<insert>ok</insert>"), None);
+        assert_eq!(parse_insert_count("OK"), None);
     }
 }

@@ -74,24 +74,14 @@ impl CloudlogClient {
             "string": adif_record
         });
 
-        let resp = crate::core::http::retry_async(
-            || {
-                let endpoint = endpoint.clone();
-                let payload = payload.clone();
-                async move {
-                    crate::core::http::http_client()
-                        .post(&endpoint)
-                        .header("Content-Type", "application/json")
-                        .json(&payload)
-                        .send()
-                        .await
-                        .map_err(|e| crate::core::http::sanitize_network_error(&e))
-                }
-            },
-            3,
-        )
-        .await
-        .map_err(CloudlogError::Http)?;
+        // Klucz API jest wysyłany w JSON: bez przekierowań i bez ponawiania POST.
+        let resp = crate::core::http::http_client_no_redirect(30)
+            .post(&endpoint)
+            .header("Content-Type", "application/json")
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| CloudlogError::Http(crate::core::http::sanitize_network_error(&e)))?;
 
         let status = resp.status();
         let body = resp

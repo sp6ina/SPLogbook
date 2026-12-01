@@ -74,35 +74,25 @@ impl HamQthClient {
             ("adif", adif_text.as_str()),
         ];
 
-        let resp = crate::core::http::retry_async(
-            || {
-                let params = params
-                    .iter()
-                    .map(|(k, v)| (*k, *v))
-                    .collect::<Vec<(&str, &str)>>();
-                async move {
-                    crate::core::http::http_client()
-                        .post(endpoint)
-                        .form(&params)
-                        .send()
-                        .await
-                        .map_err(|e| crate::core::http::sanitize_network_error(&e))
-                }
-            },
-            3,
-        )
-        .await
-        .map_err(HamQthError::Http)?;
+        // HamQTH klasyfikuje wynik kodem HTTP; żądanie nie jest ponawiane,
+        // bo ponowny POST mógłby zdublować QSO.
+        let resp = crate::core::http::http_client()
+            .post(endpoint)
+            .form(&params)
+            .send()
+            .await
+            .map_err(|e| HamQthError::Http(crate::core::http::sanitize_network_error(&e)))?;
 
+        let status = resp.status();
         let body = resp
             .text()
             .await
             .unwrap_or_else(|_| "Brak treści".to_string());
 
-        if body.contains("OK") {
+        if status.is_success() {
             Ok("Pomyślnie dodano łączność do HamQTH.com".to_string())
         } else {
-            Err(HamQthError::Server(body))
+            Err(HamQthError::Server(format!("{status}: {body}")))
         }
     }
 }
@@ -231,7 +221,7 @@ impl HamQthXmlClient {
         let grid = extract_tag(xml, "grid");
         let country = extract_tag(xml, "country");
         let dxcc = extract_tag(xml, "adif").and_then(|d| d.parse::<u32>().ok());
-        let qsl_manager = extract_tag(xml, "qsl");
+        let qsl_manager = extract_tag(xml, "qsl_via");
         let image_url = extract_tag(xml, "picture");
 
         Ok(CallbookData {
@@ -255,4 +245,16 @@ fn extract_tag(xml: &str, tag: &str) -> Option<String> {
     let start = xml.find(&open)? + open.len();
     let end = xml[start..].find(&close)? + start;
     Some(xml[start..end].trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn callbook_reads_qsl_via_field() {
+        let xml = "<HamQTH><callsign>SP6INA</callsign><qsl_via>Via manager</qsl_via></HamQTH>";
+        let data = HamQthXmlClient::parse_hamqth_xml(xml, "SP6INA").expect("parse callbook");
+        assert_eq!(data.qsl_manager.as_deref(), Some("Via manager"));
+    }
 }
