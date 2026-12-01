@@ -31,12 +31,16 @@ pub mod command {
     pub const READ_PTT: u8 = 0x1C;
     pub const RIT_XIT: u8 = 0x21;
     pub const SPLIT_FREQ: u8 = 0x25;
+    /// Komenda `1A`: tryb DATA (podkomenda `06`).
+    pub const DATA_MODE: u8 = 0x1A;
 }
 
 /// Podkomendy CI-V.
 pub mod subcommand {
     pub const PTT_CTRL: u8 = 0x00;
     pub const METER_SMETER: u8 = 0x02;
+    /// Komenda `1A` z podkomendą `06`: włączenie/wyłączenie trybu DATA.
+    pub const DATA_MODE_SUB: u8 = 0x06;
     pub const LEVEL_RF_POWER: u8 = 0x0A;
     pub const RIT_FREQ: u8 = 0x00;
     pub const RIT_ON_OFF: u8 = 0x01;
@@ -423,6 +427,14 @@ impl IcomCiVCodec {
         }
     }
 
+    /// Czy model obsługuje komendę `1A 06` (tryb DATA).
+    pub fn supports_data_mode(model_id: &str) -> bool {
+        matches!(
+            model_id,
+            "IC-7300" | "IC-705" | "IC-7610" | "IC-9700" | "IC-7760"
+        )
+    }
+
     /// Dekoduje kod emisji CI-V na domenową nazwę emisji.
     pub fn code_to_mode(code: u8) -> &'static str {
         match code {
@@ -766,6 +778,14 @@ mod tests {
             "long frame payload was truncated: {}",
             frame.data.len()
         );
+    }
+
+    #[test]
+    fn icom_data_mode_is_limited_to_supported_models() {
+        assert!(IcomCiVCodec::supports_data_mode("IC-7300"));
+        assert!(IcomCiVCodec::supports_data_mode("IC-7610"));
+        assert!(IcomCiVCodec::supports_data_mode("IC-7760"));
+        assert!(!IcomCiVCodec::supports_data_mode("IC-706MKIIG"));
     }
 
     #[test]

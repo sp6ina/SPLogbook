@@ -1970,6 +1970,50 @@ mod tests {
     /// B-08: the SmartSDR API is line framed (`C<seq>|<command>`), so a newline in the mode
     /// would append an independent command such as `xmit 1`. The mode is refused instead.
     #[tokio::test]
+    async fn flex_backend_maps_packet_modes_to_digu_and_digl() {
+        let (listener, port) = setup_mock_flex_radio().await;
+        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let server = spawn_standard_mock_radio(listener, recorded.clone()).await;
+
+        let config = FlexRadioConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            ..Default::default()
+        };
+        let mut backend = FlexRadioBackend::new(config, Some("FLEX-6600"));
+        backend.connect().await.expect("connect");
+        let mut s0 = FlexSliceState::new(FlexSliceId(0));
+        s0.active = true;
+        s0.client_handle = Some("0123ABCD".to_string());
+        backend.slices.insert(FlexSliceId(0), s0);
+
+        for mode in ["PKTUSB", "PKTLSB"] {
+            backend
+                .execute(&RigCommand::SetMode {
+                    mode: mode.to_string(),
+                    passband_hz: 2400,
+                })
+                .await
+                .expect("execute failed");
+        }
+
+        backend.disconnect().await;
+        server.await.expect("server join");
+
+        let cmds = recorded.lock().await;
+        assert!(
+            cmds.iter().any(|c| c.contains("mode=DIGU")),
+            "PKTUSB must map to DIGU: {cmds:?}"
+        );
+        assert!(
+            cmds.iter().any(|c| c.contains("mode=DIGL")),
+            "PKTLSB must map to DIGL: {cmds:?}"
+        );
+    }
+
+    /// B-08: the SmartSDR API is line framed (`C<seq>|<command>`), so a newline in the mode
+    /// would append an independent command such as `xmit 1`. The mode is refused instead.
+    #[tokio::test]
     async fn flex_backend_refuses_a_mode_that_carries_a_second_command() {
         let (listener, port) = setup_mock_flex_radio().await;
         let recorded = Arc::new(Mutex::new(Vec::<String>::new()));

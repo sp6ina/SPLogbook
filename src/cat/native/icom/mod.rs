@@ -17,7 +17,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
     use crate::cat::backend::RigBackend;
-    use crate::cat::native::icom::models::ICOM_IC7300;
+    use crate::cat::native::icom::models::{ICOM_IC706MKIIG, ICOM_IC7300};
     use crate::cat::native::transport::SerialConfig;
     use crate::cat::rig::{RigCommand, RigError};
 
@@ -565,5 +565,32 @@ mod tests {
             .await
             .expect("SetXit -150");
         assert_eq!(backend.current_state().xit_hz, -150);
+    }
+
+    #[tokio::test]
+    async fn icom_ic706_setptt_is_unsupported_and_sends_nothing() {
+        let (client_io, mut radio_io) = duplex(512);
+        let mut backend = IcomCiVBackend::with_stream(
+            client_io,
+            test_config(),
+            ICOM_IC706MKIIG.clone(),
+            Some(0x94),
+        );
+        backend.connect().await.expect("connect");
+
+        for ptt in [true, false] {
+            assert!(matches!(
+                backend.execute(&RigCommand::SetPtt(ptt)).await,
+                Err(RigError::Unsupported { .. })
+            ));
+        }
+
+        let mut buf = [0u8; 16];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), radio_io.read(&mut buf))
+                .await
+                .is_err(),
+            "IC-706MKIIG must not receive any byte"
+        );
     }
 }

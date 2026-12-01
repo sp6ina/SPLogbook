@@ -601,6 +601,31 @@ impl RigBackend for IcomCiVBackend {
                     if reply.is_ack() || reply.command == command::SET_MODE {
                         self.state.mode.clone_from(mode);
                     }
+                    // M-41: tryb DATA przez 1A 06, tylko dla modeli, które go mają.
+                    let digital = matches!(
+                        mode.to_ascii_uppercase().as_str(),
+                        "USB"
+                            | "LSB"
+                            | "DATA"
+                            | "DATA-U"
+                            | "DATA-L"
+                            | "DIGI"
+                            | "FT8"
+                            | "FT4"
+                            | "JS8"
+                            | "PKTUSB"
+                            | "PKTLSB"
+                    );
+                    if digital && IcomCiVCodec::supports_data_mode(self.profile.model_id) {
+                        let _ = self
+                            .send_query_and_await_reply(
+                                command::DATA_MODE,
+                                Some(subcommand::DATA_MODE_SUB),
+                                &[1],
+                                self.config.write_timeout,
+                            )
+                            .await;
+                    }
                 }
                 RigCommand::SetPassband(_) => {
                     // Filtry passband w Icom CI-V są zintegrowane z komendą SET_MODE
