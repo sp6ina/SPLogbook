@@ -593,4 +593,88 @@ mod tests {
             "IC-706MKIIG must not receive any byte"
         );
     }
+
+    #[tokio::test]
+    async fn icom_data_mode_uses_two_byte_frames_on_supported_models() {
+        let (client_io, mut radio_io) = duplex(1024);
+        let mut backend =
+            IcomCiVBackend::with_stream(client_io, test_config(), ICOM_IC7300.clone(), Some(0x94));
+
+        tokio::spawn(async move {
+            let ack = [0xFE, 0xFE, 0xE0, 0x94, 0xFB, 0xFD];
+            let mut buf = [0u8; 128];
+            let cases: [&[&[u8]]; 3] = [
+                // FT8 -> USB + DATA ON (DATA1, FIL1)
+                &[
+                    &[0xFE, 0xFE, 0x94, 0xE0, 0x06, 0x01, 0x01, 0xFD],
+                    &[0xFE, 0xFE, 0x94, 0xE0, 0x1A, 0x06, 0x01, 0x01, 0xFD],
+                ],
+                // USB -> DATA OFF
+                &[
+                    &[0xFE, 0xFE, 0x94, 0xE0, 0x06, 0x01, 0x01, 0xFD],
+                    &[0xFE, 0xFE, 0x94, 0xE0, 0x1A, 0x06, 0x00, 0x00, 0xFD],
+                ],
+                // LSB -> DATA OFF
+                &[
+                    &[0xFE, 0xFE, 0x94, 0xE0, 0x06, 0x00, 0x01, 0xFD],
+                    &[0xFE, 0xFE, 0x94, 0xE0, 0x1A, 0x06, 0x00, 0x00, 0xFD],
+                ],
+            ];
+            for case in cases {
+                for expected in case {
+                    let n = radio_io.read(&mut buf).await.unwrap();
+                    assert_eq!(&buf[..n], *expected);
+                    radio_io.write_all(&ack).await.unwrap();
+                }
+            }
+        });
+
+        backend.connect().await.expect("connect");
+        for mode in ["FT8", "USB", "LSB"] {
+            backend
+                .execute(&RigCommand::SetMode {
+                    mode: mode.to_string(),
+                    passband_hz: 2400,
+                })
+                .await
+                .expect("SetMode");
+        }
+    }
+
+    #[tokio::test]
+    async fn icom_ic706_never_sends_data_mode_frames() {
+        let (client_io, mut radio_io) = duplex(512);
+        let mut backend = IcomCiVBackend::with_stream(
+            client_io,
+            test_config(),
+            ICOM_IC706MKIIG.clone(),
+            Some(0x94),
+        );
+
+        tokio::spawn(async move {
+            let mut buf = [0u8; 128];
+            let n = radio_io.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], &[0xFE, 0xFE, 0x94, 0xE0, 0x06, 0x01, 0x01, 0xFD]);
+            radio_io
+                .write_all(&[0xFE, 0xFE, 0xE0, 0x94, 0xFB, 0xFD])
+                .await
+                .unwrap();
+            let mut extra = [0u8; 16];
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), radio_io.read(&mut extra))
+                    .await
+                    .is_err(),
+                "IC-706MKIIG must not receive 1A 06"
+            );
+        });
+
+        backend.connect().await.expect("connect");
+        backend
+            .execute(&RigCommand::SetMode {
+                mode: "FT8".to_string(),
+                passband_hz: 2400,
+            })
+            .await
+            .expect("SetMode FT8");
+    }
 }

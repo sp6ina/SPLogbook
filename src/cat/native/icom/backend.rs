@@ -601,27 +601,47 @@ impl RigBackend for IcomCiVBackend {
                     if reply.is_ack() || reply.command == command::SET_MODE {
                         self.state.mode.clone_from(mode);
                     }
-                    // M-41: tryb DATA przez 1A 06, tylko dla modeli, które go mają.
-                    let digital = matches!(
-                        mode.to_ascii_uppercase().as_str(),
-                        "USB"
-                            | "LSB"
-                            | "DATA"
+                    // M-41: tryb DATA przez 1A 06 (dwa bajty: tryb, filtr).
+                    // ON wyłącznie dla emisji cyfrowych; zwykła fonia dostaje OFF.
+                    let mode_upper = mode.to_ascii_uppercase();
+                    let data_on = matches!(
+                        mode_upper.as_str(),
+                        "DATA"
                             | "DATA-U"
                             | "DATA-L"
-                            | "DIGI"
+                            | "USB-D"
+                            | "LSB-D"
+                            | "PKTUSB"
+                            | "PKTLSB"
                             | "FT8"
                             | "FT4"
                             | "JS8"
-                            | "PKTUSB"
-                            | "PKTLSB"
+                            | "PSK"
+                            | "PSK31"
+                            | "JT65"
+                            | "JT9"
+                            | "Q65"
+                            | "FST4"
+                            | "MFSK"
+                            | "DIGU"
+                            | "DIGL"
                     );
-                    if digital && IcomCiVCodec::supports_data_mode(self.profile.model_id) {
+                    let data_off = matches!(mode_upper.as_str(), "USB" | "LSB" | "AM" | "FM");
+                    let payload: Option<[u8; 2]> = if data_on {
+                        Some([1, 1])
+                    } else if data_off {
+                        Some([0, 0])
+                    } else {
+                        None
+                    };
+                    if let Some(data) = payload
+                        && IcomCiVCodec::supports_data_mode(self.profile.model_id)
+                    {
                         let _ = self
                             .send_query_and_await_reply(
                                 command::DATA_MODE,
                                 Some(subcommand::DATA_MODE_SUB),
-                                &[1],
+                                &data,
                                 self.config.write_timeout,
                             )
                             .await;
