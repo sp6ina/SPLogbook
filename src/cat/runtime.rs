@@ -572,16 +572,15 @@ impl CatRuntime {
     /// przekazywane do zadania asynchronicznego, aby nie zginęło i nie blokowało PTT
     /// innego radia aż do wygaśnięcia dzierżawy.
     pub fn try_end_local_cw(&self, target_rig: &RigId) {
-        match self.hub.try_lock() {
-            Ok(mut hub) => hub.end_local_cw(target_rig),
-            Err(_) => {
-                let hub = Arc::clone(&self.hub);
-                let rig = target_rig.clone();
-                tokio::spawn(async move {
-                    let mut hub = hub.lock().await;
-                    hub.end_local_cw(&rig);
-                });
-            }
+        if let Ok(mut hub) = self.hub.try_lock() {
+            hub.end_local_cw(target_rig);
+        } else {
+            let hub = Arc::clone(&self.hub);
+            let rig = target_rig.clone();
+            tokio::spawn(async move {
+                let mut hub = hub.lock().await;
+                hub.end_local_cw(&rig);
+            });
         }
     }
 

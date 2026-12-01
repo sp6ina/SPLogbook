@@ -233,6 +233,7 @@ impl KenwoodLanTransport {
     /// W UTF-16LE bajty są czytane parami; nieparzysta końcówka (cząstkowy znak TCP)
     /// pozostaje w buforze do następnego odczytu. Zwrócona liczba bajtów do zużycia
     /// jest zawsze w skali surowego bufora.
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     fn decode_buffer(
         &self,
         buffer: &[u8],

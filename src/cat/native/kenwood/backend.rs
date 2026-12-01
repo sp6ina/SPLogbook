@@ -916,7 +916,7 @@ impl RigBackend for KenwoodBackend {
                         Duration::from_millis(200),
                         transport.write_all(&encode_wire(
                             lan_is_utf16(self.lan_config.as_ref()),
-                            &rx_bytes,
+                            rx_bytes,
                         )),
                     )
                     .await;
@@ -1027,6 +1027,7 @@ fn encode_wire(utf16: bool, text: &str) -> Vec<u8> {
 ///
 /// Nieparzysty bajt na końcu bufora jest cząstkowym znakiem TCP i pozostaje w buforze.
 /// Zwrócona liczba bajtów do zużycia dotyczy surowego bufora.
+#[allow(clippy::chunks_exact_to_as_chunks)]
 fn decode_wire(
     codec: &KenwoodCodec,
     utf16: bool,
