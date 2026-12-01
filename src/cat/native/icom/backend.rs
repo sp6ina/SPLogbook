@@ -621,6 +621,14 @@ impl RigBackend for IcomCiVBackend {
                     }
                 }
                 RigCommand::SetPtt(ptt) => {
+                    // D15: modele bez potwierdzonej obsługi PTT (np. IC-706MKIIG)
+                    // nie mogą wysłać ani jednego bajtu na magistralę.
+                    if !self.profile.capabilities.ptt {
+                        return Err(RigError::Unsupported {
+                            backend: CatBackendKind::IcomCiV,
+                            command: "SetPtt",
+                        });
+                    }
                     let arg = u8::from(*ptt);
                     if *ptt {
                         // Radio może przyjąć komendę TX nawet bez odpowiedzi.
@@ -653,9 +661,23 @@ impl RigBackend for IcomCiVBackend {
                     }
                 }
                 RigCommand::SetVfo(vfo) => {
+                    // H-20: IC-7610/IC-7760 rozróżniają MAIN (D0) i SUB (D1).
+                    let main_sub = matches!(self.profile.model_id, "IC-7610" | "IC-7760");
                     let code = match vfo.to_ascii_uppercase().as_str() {
-                        "VFOB" | "SUB" => 0x01,
-                        _ => 0x00,
+                        "VFOB" | "SUB" => {
+                            if main_sub {
+                                0xD1
+                            } else {
+                                0x01
+                            }
+                        }
+                        _ => {
+                            if main_sub {
+                                0xD0
+                            } else {
+                                0x00
+                            }
+                        }
                     };
                     let reply = self
                         .send_query_and_await_reply(

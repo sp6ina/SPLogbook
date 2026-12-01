@@ -141,10 +141,10 @@ pub static ICOM_IC706MKIIG: RigModelProfile = RigModelProfile {
         mode: true,
         passband: false,
         split: true,
-        split_frequency: true,
-        ptt: true,
+        split_frequency: false,
+        ptt: false,
         vfo: true,
-        rit: true,
+        rit: false,
         xit: false,
         power: false,
         s_meter: true,
@@ -160,7 +160,7 @@ pub static ICOM_IC706MKIIG: RigModelProfile = RigModelProfile {
         filter_width: false,
         noise_reduction: false,
     },
-    safe_poll_commands: &["read_freq", "read_mode", "read_smeter", "read_ptt"],
+    safe_poll_commands: &["read_freq", "read_mode", "read_smeter"],
 };
 
 // Referencyjne profile Kenwood PC Control (zweryfikowane z oficjalną dokumentacją Kenwood):

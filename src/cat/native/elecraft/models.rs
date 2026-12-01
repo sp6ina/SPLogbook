@@ -117,8 +117,8 @@ impl ElecraftModelProfile {
         match self.model_id {
             "KX2" => 12.0,
             "KX3" => 15.0,
-            "K3" | "K3S" => 120.0,
-            "K4" | "K4D" | "K4HD" => 105.0,
+            "K3" | "K3S" => 110.0,
+            "K4" | "K4D" | "K4HD" => 110.0,
             _ => 100.0,
         }
     }
@@ -678,7 +678,7 @@ mod tests {
         assert!(p.capabilities.ptt);
         assert!(p.capabilities.power);
         assert!(!p.capabilities.s_meter); // K3 raw bars only
-        assert_eq!(p.max_power_watts(), 120.0);
+        assert_eq!(p.max_power_watts(), 110.0);
     }
 
     #[test]
@@ -693,7 +693,7 @@ mod tests {
         assert!(p.supports_vfo_b_modifier);
         assert!(!p.supports_tcp);
         assert!(!p.capabilities.s_meter);
-        assert_eq!(p.max_power_watts(), 120.0);
+        assert_eq!(p.max_power_watts(), 110.0);
     }
 
     #[test]
@@ -755,7 +755,7 @@ mod tests {
         assert!(p.capabilities.s_meter); // K4 SMH provides calibrated dBm
         assert!(p.extended_capabilities.dualwatch);
         assert!(p.extended_capabilities.antenna_select);
-        assert_eq!(p.max_power_watts(), 105.0);
+        assert_eq!(p.max_power_watts(), 110.0);
     }
 
     #[test]
@@ -771,7 +771,7 @@ mod tests {
         assert!(p.supports_subreceiver);
         assert!(p.static_subreceiver_capable);
         assert!(p.capabilities.s_meter);
-        assert_eq!(p.max_power_watts(), 105.0);
+        assert_eq!(p.max_power_watts(), 110.0);
     }
 
     #[test]

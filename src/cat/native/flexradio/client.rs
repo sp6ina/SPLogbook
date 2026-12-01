@@ -24,6 +24,8 @@ use super::slice::FlexSliceId;
 pub struct FlexRadioConfig {
     pub host: String,
     pub port: u16,
+    /// Wybierz radio przez UDP discovery zamiast łączyć się z `host`.
+    pub auto_discover: bool,
     pub connect_timeout: Duration,
     pub read_timeout: Duration,
     pub write_timeout: Duration,
@@ -39,6 +41,7 @@ impl Default for FlexRadioConfig {
         Self {
             host: "127.0.0.1".to_string(),
             port: FLEX_DEFAULT_PORT,
+            auto_discover: false,
             connect_timeout: Duration::from_secs(2),
             read_timeout: Duration::from_millis(1500),
             write_timeout: Duration::from_millis(1500),
@@ -56,6 +59,7 @@ impl std::fmt::Debug for FlexRadioConfig {
         f.debug_struct("FlexRadioConfig")
             .field("host", &self.host)
             .field("port", &self.port)
+            .field("auto_discover", &self.auto_discover)
             .field("connect_timeout", &self.connect_timeout)
             .field("read_timeout", &self.read_timeout)
             .field("write_timeout", &self.write_timeout)

@@ -728,7 +728,8 @@ impl RigBackend for ElecraftBackend {
                         let cmd = ElecraftCat::set_ptt(false);
                         self.send_command_raw(cmd).await?;
                         // Wymóg potwierdzenia sprzętowego (CAT-006): zapytanie TQ; o powrót do RX
-                        let reply = self.query_and_await_response("TQ;", "TQ").await?;
+                        // H-18: TQX omija 300 ms holdoff K4, który dawał fałszywy błąd unkey.
+                        let reply = self.query_and_await_response("TQX;", "TQ").await?;
                         if let ElecraftMessage::TransmitStatus(false) = reply {
                             self.confirmed_ptt = false;
                             self.ptt_commanded = false;
@@ -1188,9 +1189,9 @@ mod tests {
             assert_eq!(read_command(&mut server).await, "TQ;");
             server.write_all(b"TQ1;").await.unwrap();
 
-            // SetPtt(false): komenda RX; oraz zapytanie TQ;
+            // SetPtt(false): komenda RX; oraz zapytanie TQX; (H-18)
             assert_eq!(read_command(&mut server).await, "RX;");
-            assert_eq!(read_command(&mut server).await, "TQ;");
+            assert_eq!(read_command(&mut server).await, "TQX;");
             server.write_all(b"TQ0;").await.unwrap();
         });
 
@@ -1656,9 +1657,9 @@ mod tests {
             let _ = server.read(&mut buf).await.unwrap();
             server.write_all(b"AI2;").await.unwrap();
 
-            // SetPower(5.0) na KX2 wysyła PC050L;
+            // SetPower(5.0) na KX2 wysyła PC005; (bez sufiksu L poza K4)
             let n = server.read(&mut buf).await.unwrap();
-            assert_eq!(std::str::from_utf8(&buf[..n]).unwrap(), "PC050L;");
+            assert_eq!(std::str::from_utf8(&buf[..n]).unwrap(), "PC005;");
         });
 
         backend.connect().await.unwrap();

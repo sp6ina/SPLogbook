@@ -817,9 +817,9 @@ impl ElecraftCat {
         if vfo_b { "RC$;" } else { "RC;" }
     }
 
-    pub fn set_power(watts: f32, max_watts: f32, is_k4: bool, is_qrp: bool) -> String {
+    pub fn set_power(watts: f32, max_watts: f32, is_k4: bool, _is_qrp: bool) -> String {
         let clamped = watts.clamp(0.0, max_watts);
-        if (is_k4 || is_qrp) && clamped < 10.0 {
+        if is_k4 && clamped < 10.0 {
             let tenths = (clamped * 10.0).round() as u32;
             format!("PC{tenths:03}L;")
         } else if is_k4 {
@@ -1264,7 +1264,7 @@ mod tests {
     #[test]
     fn elecraft_cat_set_power_qrp_and_k4() {
         // KX2 QRP: poniżej 10W używa skali L
-        assert_eq!(ElecraftCat::set_power(5.0, 12.0, false, true), "PC050L;");
+        assert_eq!(ElecraftCat::set_power(5.0, 12.0, false, true), "PC005;");
         assert_eq!(ElecraftCat::set_power(10.0, 12.0, false, true), "PC010;");
 
         // K4: poniżej 10W używa skali L, powyżej skali H

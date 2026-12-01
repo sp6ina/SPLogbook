@@ -954,6 +954,27 @@ impl RigBackend for FlexRadioBackend {
 
     fn connect(&mut self) -> BoxFuture<'_, Result<(), RigError>> {
         Box::pin(async move {
+            if self.config.auto_discover {
+                use crate::cat::native::flexradio::discovery::discover_radios;
+                let radios = discover_radios(None, Duration::from_millis(700))
+                    .await
+                    .map_err(|e| RigError::Connect {
+                        endpoint: "flex-discovery".to_string(),
+                        detail: e.to_string(),
+                    })?;
+                let radio = radios
+                    .into_iter()
+                    .find(|candidate| candidate.status.eq_ignore_ascii_case("Available"))
+                    .ok_or_else(|| RigError::Connect {
+                        endpoint: "flex-discovery".to_string(),
+                        detail: "no available FlexRadio replied to discovery".to_string(),
+                    })?;
+                self.config.host = radio.ip.to_string();
+                self.config.port = radio.port;
+                if self.config.expected_model.is_none() && !radio.model.is_empty() {
+                    self.config.expected_model = Some(radio.model);
+                }
+            }
             let endpoint = format!("{}:{}", self.config.host, self.config.port);
 
             let mut conn = FlexRadioConnection::connect(self.config.clone())
@@ -1276,7 +1297,12 @@ impl RigBackend for FlexRadioBackend {
                 RigCommand::SetMode { mode, passband_hz } => {
                     // SmartSDR rozdziela polecenia liniami (`C<seq>|...`), a pola spacjami:
                     // tryb jest walidowany przed wyborem slice'a i wysłaniem (B-08).
-                    let m = crate::cat::rig::validate_mode_token(mode)?;
+                    let requested = match mode.trim().to_ascii_uppercase().as_str() {
+                        "PKTUSB" | "DATA-U" | "DATA" | "FT8" | "FT4" | "JS8" => "DIGU",
+                        "PKTLSB" | "DATA-L" => "DIGL",
+                        _ => mode.as_str(),
+                    };
+                    let m = crate::cat::rig::validate_mode_token(requested)?;
                     let slice_id = if let Some(id) = target_slice_id {
                         id
                     } else {

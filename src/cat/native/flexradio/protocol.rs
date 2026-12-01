@@ -426,7 +426,7 @@ pub fn tokenize_smart_sdr_fields(input: &str) -> (Vec<String>, BTreeMap<String, 
     let mut chars = input.chars().peekable();
 
     while let Some(&ch) = chars.peek() {
-        if ch.is_whitespace() {
+        if ch.is_whitespace() || ch == ',' {
             chars.next();
             continue;
         }
@@ -450,7 +450,7 @@ pub fn tokenize_smart_sdr_fields(input: &str) -> (Vec<String>, BTreeMap<String, 
                 token.push(c);
                 chars.next();
                 break;
-            } else if c.is_whitespace() && !in_quote {
+            } else if (c.is_whitespace() || c == ',') && !in_quote {
                 break;
             } else {
                 token.push(c);
@@ -476,7 +476,7 @@ pub fn tokenize_smart_sdr_fields(input: &str) -> (Vec<String>, BTreeMap<String, 
                 }
             } else {
                 while let Some(&c) = chars.peek() {
-                    if c.is_whitespace() {
+                    if c.is_whitespace() || c == ',' {
                         break;
                     }
                     val.push(c);
@@ -800,6 +800,26 @@ mod tests {
     }
 
     #[test]
+    fn flex_protocol_decodes_comma_separated_status() {
+        let codec = FlexProtocolCodec::new();
+        let msg = codec
+            .decode_line("S0123ABCD|slice 0 in_use=1,active=1,mode=PKTUSB,RF_frequency=14.074000")
+            .expect("decode failed");
+        match msg {
+            FlexInboundMessage::Status(status) => {
+                assert_eq!(status.properties.get("in_use"), Some(&"1".to_string()));
+                assert_eq!(status.properties.get("active"), Some(&"1".to_string()));
+                assert_eq!(status.properties.get("mode"), Some(&"PKTUSB".to_string()));
+                assert_eq!(
+                    status.properties.get("rf_frequency"),
+                    Some(&"14.074000".to_string())
+                );
+            }
+            _ => unreachable!("expected status message"),
+        }
+    }
+
+    #[test]
     fn flex_protocol_handles_fragmented_line() {
         let codec = FlexProtocolCodec::new();
         let mut buffer = Vec::new();
@@ -981,7 +1001,7 @@ mod tests {
 
     #[test]
     fn flex_status_tokenizer_handles_quoted_values() {
-        let input = r#"radio model="FLEX-6600" chassis_serial="1320-5691-6400-6874" nickname="Shack Main Rig" empty="" count=4 freq=14.074000 offset=-50 hex=0x1A2B antennas=ANT1,ANT2 escaped="Quote: \"Hello\" and backslash \\""#;
+        let input = r#"radio model="FLEX-6600" chassis_serial="1320-5691-6400-6874" nickname="Shack Main Rig" empty="" count=4 freq=14.074000 offset=-50 hex=0x1A2B antennas="ANT1,ANT2" escaped="Quote: \"Hello\" and backslash \\""#;
         let (positional, properties) = tokenize_smart_sdr_fields(input);
 
         assert_eq!(positional, vec!["radio"]);

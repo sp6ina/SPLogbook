@@ -36,7 +36,7 @@ pub struct FlexRadioModelMeta {
 
 /// Oficjalnie wspierane emisje SmartSDR API.
 pub static FLEX_STANDARD_MODES: &[&str] = &[
-    "AM", "SAM", "CW", "USB", "LSB", "FM", "NFM", "DFM", "DIGU", "DIGL", "RTTY",
+    "AM", "SAM", "CW", "USB", "LSB", "FM", "NFM", "DFM", "DIGU", "DIGL", "RTTY", "PKTUSB", "PKTLSB",
 ];
 
 // Profile poszczególnych modeli:
@@ -84,7 +84,7 @@ pub static FLEX_6300_META: FlexRadioModelMeta = FlexRadioModelMeta {
     api_version: "v3",
     max_slices: Some(2),
     max_power_watts: Some(100),
-    max_panadapters: 1,
+    max_panadapters: 2,
     has_tx: true,
     has_front_panel: false,
     dual_scu: false,
@@ -775,7 +775,7 @@ mod tests {
         assert_eq!(FLEX_6300_META.family, "FLEX-6000");
         assert_eq!(FLEX_6300_META.max_slices, Some(2));
         assert_eq!(FLEX_6300_META.max_power_watts, Some(100));
-        assert_eq!(FLEX_6300_META.max_panadapters, 1);
+        assert_eq!(FLEX_6300_META.max_panadapters, 2);
         assert!(FLEX_6300.capabilities.frequency);
         assert!(FLEX_6300.capabilities.ptt);
         assert!(!FLEX_6300.capabilities.vfo); // SmartSDR nie ma syntetycznego VFO

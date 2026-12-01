@@ -15,7 +15,7 @@ pub const CI_V_ACK: u8 = 0xFB;
 pub const CI_V_NAK: u8 = 0xFA;
 pub const CI_V_CONTROLLER: u8 = 0xE0;
 pub const CI_V_BROADCAST: u8 = 0x00;
-pub const MAX_CI_V_FRAME_LEN: usize = 128;
+pub const MAX_CI_V_FRAME_LEN: usize = 1024;
 
 /// Komendy CI-V używane do odczytu/zapisu podstawowego stanu radia.
 pub mod command {
@@ -449,13 +449,15 @@ impl IcomCiVCodec {
         // Standard Icom CI-V:
         // 0000 = S0
         // 0120 = S9 (-73 dBm)
-        // 0240 = S9+60dB (-13 dBm)
+        // 0241 = S9+60dB (-13 dBm)
         if raw <= 120 {
             let s_val = (raw as f32 / 120.0 * 9.0).round() as u8;
             let dbm = -127.0 + (s_val as f32 * 6.0);
             (dbm, format!("S{s_val}"))
         } else {
-            let over_db = ((raw.saturating_sub(120)) as f32 / 120.0 * 60.0).round() as u8;
+            let over_db = (((raw.saturating_sub(120)) as f32 / 121.0) * 60.0)
+                .round()
+                .min(60.0) as u8;
             let dbm = -73.0 + (over_db as f32);
             (dbm, format!("S9+{over_db}dB"))
         }
@@ -744,9 +746,26 @@ mod tests {
     fn icom_codec_enforces_max_frame_length() {
         let codec = IcomCiVCodec::new(CI_V_CONTROLLER, 0x94);
         let mut buf = vec![0xFE, 0xFE];
-        buf.extend(std::iter::repeat_n(0xAA, 200)); // brak 0xFD
+        buf.extend(std::iter::repeat_n(0xAA, MAX_CI_V_FRAME_LEN + 100)); // brak 0xFD
         let res = codec.extract_frame(&mut buf);
         assert!(matches!(res, Err(IcomCodecError::FrameTooLong { .. })));
+    }
+
+    #[test]
+    fn icom_codec_accepts_frames_longer_than_128_bytes() {
+        let codec = IcomCiVCodec::new(CI_V_CONTROLLER, 0x94);
+        let mut buf = vec![0xFE, 0xFE, 0xE0, 0x94, 0x15];
+        buf.extend(std::iter::repeat_n(0x01, 200));
+        buf.push(0xFD);
+        let frame = codec
+            .extract_frame(&mut buf)
+            .expect("long frame accepted")
+            .expect("complete frame");
+        assert!(
+            frame.data.len() > 128,
+            "long frame payload was truncated: {}",
+            frame.data.len()
+        );
     }
 
     #[test]

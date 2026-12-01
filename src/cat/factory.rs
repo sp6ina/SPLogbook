@@ -197,7 +197,12 @@ impl RigBackendFactory {
             }
             RigBackendConfig::FlexRadio(cfg) => {
                 let mut flex_config = match &cfg.connection {
-                    FlexRadioConnectionConfig::AutoDiscovery => FlexRadioConfig::default(),
+                    FlexRadioConnectionConfig::AutoDiscovery => {
+                        let mut c = FlexRadioConfig::default();
+                        c.host.clear();
+                        c.auto_discover = true;
+                        c
+                    }
                     FlexRadioConnectionConfig::Manual { host, port } => {
                         let mut c = FlexRadioConfig::default();
                         c.host.clone_from(host);
