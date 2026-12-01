@@ -868,20 +868,60 @@ impl AdifEngine {
     }
 
     /// Zwraca uporządkowaną listę pól ADIF rekordu QSO jako pary `(nazwa, wartość)`.
+    /// Kanoniczna para `(MODE, SUBMODE)` do eksportu wg ADIF 3.1.8.
+    ///
+    /// Wartości „import-only” (np. JS8, FT4, C4FM, PSK31, USB) nigdy nie trafiają do
+    /// pola `MODE`: są przenoszone do `MODE` bazowego i `SUBMODE`.
+    fn canonical_export_mode(mode: &str, submode: Option<&str>) -> (String, Option<String>) {
+        const MFSK: &[&str] = &[
+            "FST4", "FST4W", "FT2", "FT4", "JT4", "JT65", "JT9", "JS8", "MSK144", "Q65", "T10",
+        ];
+        const DIGITALVOICE: &[&str] = &["C4FM", "DMR", "DSTAR", "D-STAR", "FREEDV", "M17"];
+        const PSK: &[&str] = &[
+            "PSK31", "PSK63", "PSK63F", "PSK125", "PSK250", "PSK500", "PSK1000", "PSKAM10",
+            "PSKAM31", "PSKAM32", "PSKAM50", "PSKAM100", "QPSK31", "QPSK63", "QPSK125", "QPSK250",
+            "QPSK500", "BPSK31", "BPSK63", "BPSK125", "BPSK250", "BPSK500", "BPSK1000", "BPSK1250",
+        ];
+        let upper = mode.trim().to_ascii_uppercase();
+        let sub = submode.map(|value| value.trim().to_ascii_uppercase());
+
+        if MFSK.contains(&upper.as_str()) {
+            // Wariant JT65B/JT9C itp. jest podtypem emisji bazowej.
+            let submode = match sub.as_deref() {
+                Some(value) if value.starts_with(&upper) => value.to_string(),
+                _ => upper,
+            };
+            return ("MFSK".to_string(), Some(submode));
+        }
+        if DIGITALVOICE.contains(&upper.as_str()) {
+            let submode = if upper == "D-STAR" {
+                "DSTAR".to_string()
+            } else {
+                upper
+            };
+            return ("DIGITALVOICE".to_string(), Some(submode));
+        }
+        if PSK.contains(&upper.as_str()) {
+            return ("PSK".to_string(), Some(upper));
+        }
+        if upper == "PCW" {
+            return ("CW".to_string(), Some("PCW".to_string()));
+        }
+        if upper == "USB" || upper == "LSB" {
+            return ("SSB".to_string(), Some(upper));
+        }
+        (upper, sub)
+    }
+
     fn qso_fields(q: &QsoRecord) -> Vec<(&'static str, String)> {
         let mut f: Vec<(&'static str, String)> = Vec::new();
         f.push(("CALL", q.callsign.clone()));
         f.push(("BAND", q.band.clone()));
-        // FT4/Q65 eksportowane jako MODE=MFSK + SUBMODE (ADIF 3.1.7);
-        // JT65/JT9 z wariantem oraz pozostałe emisje przechodzą bez zmian.
-        let (export_mode, export_submode) = match (q.mode.as_str(), q.submode.as_deref()) {
-            ("FT4", _) => ("MFSK", Some("FT4")),
-            ("Q65", _) => ("MFSK", Some("Q65")),
-            _ => (q.mode.as_str(), q.submode.as_deref()),
-        };
-        f.push(("MODE", export_mode.to_string()));
+        let (export_mode, export_submode) =
+            Self::canonical_export_mode(&q.mode, q.submode.as_deref());
+        f.push(("MODE", export_mode));
         if let Some(v) = export_submode {
-            f.push(("SUBMODE", v.to_string()));
+            f.push(("SUBMODE", v));
         }
         f.push(("QSO_DATE", q.adif_date()));
         f.push(("TIME_ON", q.adif_time()));
@@ -971,18 +1011,19 @@ impl AdifEngine {
         if let Some(ref v) = q.my_state {
             f.push(("MY_STATE", v.clone()));
         }
+        let qsl_rcvd = Self::normalize_received_status(&q.qsl_rcvd);
         f.push(("QSL_SENT", q.qsl_sent.clone()));
-        f.push(("QSL_RCVD", q.qsl_rcvd.clone()));
-        if let Some(ref v) = q.qsl_sent_date {
-            f.push(("QSLSDATE", v.replace(['-', '.', '/'], "")));
+        f.push(("QSL_RCVD", qsl_rcvd.clone()));
+        if let Some(v) = Self::adif_sent_date(&q.qsl_sent, q.qsl_sent_date.as_deref()) {
+            f.push(("QSLSDATE", v));
         }
-        if let Some(ref v) = q.qsl_rcvd_date {
-            f.push(("QSLRDATE", v.replace(['-', '.', '/'], "")));
+        if let Some(v) = Self::adif_received_date(&qsl_rcvd, q.qsl_rcvd_date.as_deref()) {
+            f.push(("QSLRDATE", v));
         }
         f.push(("LOTW_QSL_SENT", q.lotw_qsl_sent.clone()));
         f.push(("LOTW_QSL_RCVD", q.lotw_qsl_rcvd.clone()));
-        if let Some(ref v) = q.lotw_qslrdate {
-            f.push(("LOTW_QSLRDATE", v.replace(['-', '.', '/'], "")));
+        if let Some(v) = Self::adif_received_date(&q.lotw_qsl_rcvd, q.lotw_qslrdate.as_deref()) {
+            f.push(("LOTW_QSLRDATE", v));
         }
         // F-20R / F20-R2: `LOTW_QSLSDATE` jest zgodne z ADIF tylko wtedy, gdy
         // `LOTW_QSL_SENT` ∈ {Y, Q, I}; przy `N`/`R` pole nie jest emitowane.
@@ -991,8 +1032,8 @@ impl AdifEngine {
         }
         f.push(("EQSL_QSL_SENT", q.eqsl_qsl_sent.clone()));
         f.push(("EQSL_QSL_RCVD", q.eqsl_qsl_rcvd.clone()));
-        if let Some(ref v) = q.eqsl_qslrdate {
-            f.push(("EQSL_QSLRDATE", v.replace(['-', '.', '/'], "")));
+        if let Some(v) = Self::adif_received_date(&q.eqsl_qsl_rcvd, q.eqsl_qslrdate.as_deref()) {
+            f.push(("EQSL_QSLRDATE", v));
         }
         if let Some(v) = Self::adif_sent_date(&q.eqsl_qsl_sent, q.eqsl_qslsdate.as_deref()) {
             f.push(("EQSL_QSLSDATE", v));
@@ -1036,11 +1077,34 @@ impl AdifEngine {
     /// W przeciwnym razie pole jest pomijane — nigdy nie jest „naprawiane”
     /// przez wymyślenie daty.
     fn adif_sent_date(status: &str, date: Option<&str>) -> Option<String> {
-        let date = date?;
         let normalized_status = status.trim().to_ascii_uppercase();
         if !matches!(normalized_status.as_str(), "Y" | "Q" | "I") {
             return None;
         }
+        Self::valid_adif_date(date?)
+    }
+
+    /// Data otrzymania QSL jest ważna tylko przy statusie `Y`, `I` lub `V`
+    /// (ADIF 3.1.8 §III.C.1).
+    fn adif_received_date(status: &str, date: Option<&str>) -> Option<String> {
+        let normalized_status = status.trim().to_ascii_uppercase();
+        if !matches!(normalized_status.as_str(), "Y" | "I" | "V") {
+            return None;
+        }
+        Self::valid_adif_date(date?)
+    }
+
+    /// `QSL_RCVD=V` jest wartością import-only: na eksport trafia jako `Y`.
+    fn normalize_received_status(status: &str) -> String {
+        let normalized = status.trim().to_ascii_uppercase();
+        if normalized == "V" {
+            "Y".to_string()
+        } else {
+            normalized
+        }
+    }
+
+    fn valid_adif_date(date: &str) -> Option<String> {
         let normalized = date.trim().replace(['-', '.', '/'], "");
         let valid_format = normalized.len() == 8
             && normalized.chars().all(|c| c.is_ascii_digit())
@@ -2000,5 +2064,58 @@ mod s17f_tests {
         );
         assert!(xml.contains("<MY_ARRL_SECT>EPA</MY_ARRL_SECT>"), "{xml}");
         assert!(!xml.contains("BAD TAG"), "{xml}");
+    }
+
+    #[test]
+    fn h09_export_uses_canonical_modes_and_submodes() {
+        for (mode, expected_mode, expected_submode) in [
+            ("JS8", "MFSK", "JS8"),
+            ("FST4", "MFSK", "FST4"),
+            ("FST4W", "MFSK", "FST4W"),
+            ("FT2", "MFSK", "FT2"),
+            ("Q65", "MFSK", "Q65"),
+            ("C4FM", "DIGITALVOICE", "C4FM"),
+            ("DSTAR", "DIGITALVOICE", "DSTAR"),
+            ("DMR", "DIGITALVOICE", "DMR"),
+            ("PSK31", "PSK", "PSK31"),
+            ("USB", "SSB", "USB"),
+        ] {
+            let mut qso = QsoRecord::new("SP6INA", "20m", mode);
+            qso.submode = None;
+            let adif = export_adif(std::slice::from_ref(&qso), "SPLogbook", "SP6INA");
+            assert!(
+                adif.contains(&format!("<MODE:{}>{expected_mode}", expected_mode.len())),
+                "{mode}: {adif}"
+            );
+            assert!(
+                adif.contains(&format!(
+                    "<SUBMODE:{}>{expected_submode}",
+                    expected_submode.len()
+                )),
+                "{mode}: {adif}"
+            );
+        }
+    }
+
+    #[test]
+    fn h09_qsl_dates_follow_the_status_and_v_is_not_exported() {
+        let mut qso = QsoRecord::new("SP6INA", "20m", "CW");
+        qso.qsl_rcvd = "V".to_string();
+        qso.qsl_rcvd_date = Some("2026-01-02".to_string());
+        let adif = export_adif(std::slice::from_ref(&qso), "SPLogbook", "SP6INA");
+        assert!(adif.contains("<QSL_RCVD:1>Y"), "{adif}");
+        assert!(!adif.contains("<QSL_RCVD:1>V"), "{adif}");
+        assert!(adif.contains("<QSLRDATE:8>20260102"), "{adif}");
+
+        for status in ["N", "R", "Q", ""] {
+            let mut qso = QsoRecord::new("SP6INA", "20m", "CW");
+            qso.qsl_rcvd = status.to_string();
+            qso.qsl_rcvd_date = Some("2026-01-02".to_string());
+            let adif = export_adif(std::slice::from_ref(&qso), "SPLogbook", "SP6INA");
+            assert!(
+                !adif.contains("QSLRDATE"),
+                "status {status:?} must not export a QSL date: {adif}"
+            );
+        }
     }
 }
