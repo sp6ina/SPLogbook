@@ -1102,3 +1102,18 @@ Limitations:
   query at 1.1–1.3 ms on one thread but above 2 ms next to the parallel library tests; ASCII
   calls therefore use the bit-parallel variant, and the timing test runs in its own binary.
   Short queries (3 characters) with a distance of 2 remain the slowest case (0.9 ms).
+
+## Transmit policy after the 1.4.0 audit
+
+* **PTT ON is still fail-closed.** The GUI requests hardware transmission only after the F-15
+  authorization returns `HardwareExecutionAuthorized`; a normal desktop session has no such
+  evidence, so the PTT button and shortcut do not key the radio. This is the documented
+  posture, not a regression.
+* **PTT OFF is a safety action.** `Ctrl+F7` works while a text field has focus and is delivered
+  in `requesting`, `releasing` and `unknown` states as one bounded command. It is refused only
+  when another radio owns the transmitter.
+* **CW and the voice keyer are operator paths.** They use the TX arbiter (CW takes a
+  time-bounded lease) and the F-17 input gates, but not F-15. Local keyers and contest macros
+  are being moved onto the same lease; until that is finished, only CAT CW text is covered.
+* **Watchdog.** A transmission that lasts longer than three minutes is forced back to RX by
+  the rig service, and the hub marks the transmitter state as unknown.

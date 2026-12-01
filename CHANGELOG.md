@@ -11,6 +11,38 @@ releases are `1.3.0` and `1.2.0`.
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- PTT OFF is accepted in `requesting`, `releasing` and `unknown` states, is not blocked by a
+  focused text field, and a failed PTT ON now attempts one bounded return to RX.
+- A three-minute transmit watchdog in the rig service forces RX even when the GUI is busy and
+  moves the arbiter to `unknown`; `disconnect` uses the same rule.
+- CW text holds a time-bounded TX lease, so another radio cannot key while it plays; a stuck
+  key expires instead of blocking the station.
+- Rig model lookup is exact and no longer selects a shorter model; CI-V addresses are resolved
+  per model without the `0x44` fallback, and an unknown Icom model requires an explicit address.
+- Yaesu `IF` decoding uses the documented 25- and 27-character layouts, reads the mode from the
+  correct field and no longer infers PTT or split from it.
+- Kenwood LAN login uses the model-specific `##ID` frame and no longer sends the undocumented
+  `##BY`; data modes use `TX1`.
+- QRZ Logbook uploads one QSO at a time and requires `RESULT=OK` with `COUNT=1`; a failed POST
+  is not retried automatically.
+- Restore verifies the WAL checkpoint, uses the SQLite backup API for staging and refuses to run
+  while another instance holds the log.
+- The updater verifies manifest signatures strictly, replaces Windows files through a synced
+  `.new` file and `MoveFileExW`, reads the helper journal on a failed delegation and recovers a
+  stale `.update.lock`.
+- The release workflow fails on test errors (`pipefail`), runs clippy and a security audit before
+  publishing, pins the Hamlib archive digest and derives the manifest channel from the version.
+- Band table includes 2190 m, 630 m, 1.25 m, 33 cm and the full 60 m ADIF range; WSJT-X listens on
+  loopback unless multicast is configured.
+- The second SPLogbook instance exits instead of opening the same log.
+- Inno Setup checks the real packed MSI upgrade code.
+
+---
+
 ## [1.4.0] - 2026-11-27
 
 Stable release. Published by CI only when the tag `v1.4.0` is pushed: the portable Linux
