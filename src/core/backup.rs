@@ -120,6 +120,22 @@ impl SessionMarker {
         db_path.with_extension("session")
     }
 
+    /// PID innej żywej instancji trzymającej znacznik sesji, jeśli istnieje.
+    ///
+    /// Sprawdzenie jest niezależne od uchwytu blokady bieżącego procesu: czyta PID
+    /// zapisany w znaczniku i pyta system, czy proces nadal działa.
+    pub fn other_instance_pid(db_path: &Path) -> Option<u32> {
+        let content = fs::read_to_string(Self::path_for(db_path)).ok()?;
+        let pid: u32 = content.trim().parse().ok()?;
+        if pid == std::process::id() {
+            return None;
+        }
+        match crate::cloud::updater::process::process_state(pid) {
+            Ok(crate::cloud::updater::process::ProcessState::Running { .. }) => Some(pid),
+            _ => None,
+        }
+    }
+
     /// Zakłada znacznik pod blokadą wyłączną. Plik nie jest obcinany przed zdobyciem blokady,
     /// więc druga instancja nie zmienia znacznika działającej sesji.
     pub fn acquire(db_path: &Path) -> std::io::Result<SessionStart> {
@@ -574,6 +590,13 @@ impl BackupManager {
         {
             return Err(BackupError::SamePath);
         }
+        // Restore odmawia, gdy dziennik jest otwarty w innej działającej instancji,
+        // niezależnie od blokady pojedynczej instancji w main.rs.
+        if let Some(pid) = SessionMarker::other_instance_pid(target_db_path) {
+            return Err(BackupError::Restore(format!(
+                "Restore refused: the log is open in another SPLogbook instance (PID {pid}); close it first"
+            )));
+        }
         let ver = Self::validate_backup_internal(backup_path)?.unwrap_or(0);
         if ver > Self::SUPPORTED_SCHEMA_VERSION {
             return Err(BackupError::SchemaMismatch {
@@ -904,6 +927,79 @@ mod tests {
             } => (marker, previous_left_open),
             SessionStart::HeldByAnotherInstance => panic!("no other instance is running"),
         }
+    }
+
+    #[test]
+    fn other_instance_pid_ignores_own_dead_and_invalid_markers() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("log.db");
+        let marker_path = SessionMarker::path_for(&db_path);
+
+        fs::write(&marker_path, std::process::id().to_string()).unwrap();
+        assert_eq!(SessionMarker::other_instance_pid(&db_path), None);
+
+        fs::write(&marker_path, "999999999").unwrap();
+        assert_eq!(SessionMarker::other_instance_pid(&db_path), None);
+
+        fs::write(&marker_path, "not-a-pid").unwrap();
+        assert_eq!(SessionMarker::other_instance_pid(&db_path), None);
+    }
+
+    fn spawn_live_child() -> std::process::Child {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "timeout", "/T", "10"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn child")
+        }
+        #[cfg(not(windows))]
+        {
+            std::process::Command::new("sleep")
+                .arg("10")
+                .spawn()
+                .expect("spawn child")
+        }
+    }
+
+    #[test]
+    fn other_instance_pid_detects_a_live_foreign_process() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("log.db");
+        let marker_path = SessionMarker::path_for(&db_path);
+        let mut child = spawn_live_child();
+
+        fs::write(&marker_path, child.id().to_string()).unwrap();
+        assert_eq!(
+            SessionMarker::other_instance_pid(&db_path),
+            Some(child.id())
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn prepare_restore_refuses_when_another_instance_is_running() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("log.db");
+        let marker_path = SessionMarker::path_for(&db_path);
+        let mut child = spawn_live_child();
+        fs::write(&marker_path, child.id().to_string()).unwrap();
+
+        let result = BackupManager::prepare_restore(&temp.path().join("missing.backup"), &db_path);
+        match result {
+            Err(error) => assert!(
+                error.to_string().contains("another SPLogbook instance"),
+                "unexpected error: {error}"
+            ),
+            Ok(_) => panic!("restore must refuse while another instance is running"),
+        }
+
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]
