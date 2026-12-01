@@ -162,24 +162,25 @@ fn transmit_message(msg: &VoiceKeyerMessage, app: &mut SpLogApp) {
     // Fokus pola tekstowego nie blokuje voice keyera (to nie jest wpisywanie znaku).
     if key_ptt {
         let gates = app.ptt.gates;
+        let lang = app.gui.appearance.language;
         if !gates.window_focused {
             app.gui.chrome.push_status_toast(
                 crate::gui::state::ToastSeverity::Warning,
-                "Voice keyer: okno nie ma fokusu — nadawanie wstrzymane",
+                tr(key::VOICE_BLOCKED_NO_FOCUS, lang),
             );
             return;
         }
         if gates.ime_composing {
             app.gui.chrome.push_status_toast(
                 crate::gui::state::ToastSeverity::Warning,
-                "Voice keyer: trwa kompozycja IME — nadawanie wstrzymane",
+                tr(key::VOICE_BLOCKED_IME, lang),
             );
             return;
         }
         if gates.modal_open {
             app.gui.chrome.push_status_toast(
                 crate::gui::state::ToastSeverity::Warning,
-                "Voice keyer: otwarte okno modalne — nadawanie wstrzymane",
+                tr(key::VOICE_BLOCKED_MODAL, lang),
             );
             return;
         }
