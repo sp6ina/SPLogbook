@@ -103,6 +103,37 @@ pub enum ContestId {
     CqWpxRtty,
 }
 
+/// Czy reguły punktacji danego contestu są zweryfikowane (D12).
+///
+/// Tylko cztery rodziny regulaminów mają potwierdzoną implementację: SP DX, CQ WW
+/// (CW/SSB), CQ WPX (CW/SSB) i IARU HF. Pozostałe nazwy są fail-closed: nie wolno dla
+/// nich liczyć punktów ani emitować `CLAIMED-SCORE`.
+pub fn score_rule_verified(name: &str) -> bool {
+    const VERIFIED: &[&str] = &[
+        "SP DX Contest",
+        "SP-DX-CONTEST",
+        "CQ World Wide DX Contest (CW)",
+        "CQ WW CW",
+        "CQ-WW-CW",
+        "CQ World Wide DX Contest (SSB)",
+        "CQ WW SSB",
+        "CQ-WW-SSB",
+        "CQ WPX Contest (CW)",
+        "CQ WPX CW",
+        "CQ-WPX-CW",
+        "CQ WPX Contest (SSB)",
+        "CQ WPX SSB",
+        "CQ-WPX-SSB",
+        "IARU HF Championship",
+        "IARU HF",
+        "IARU-HF",
+    ];
+    let trimmed = name.trim();
+    VERIFIED
+        .iter()
+        .any(|candidate| trimmed.eq_ignore_ascii_case(candidate))
+}
+
 impl ContestId {
     /// Rozpoznaje identyfikator konkursu na podstawie oficjalnej lub alternatywnej nazwy.
     pub fn parse_from_name(name: &str) -> Option<Self> {

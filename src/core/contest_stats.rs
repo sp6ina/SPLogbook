@@ -315,26 +315,25 @@ pub fn compute_scoreboard(
         } else {
             Scoreboard::default()
         }
-    } else if let Some(rule_idx) = crate::core::contest_rules::RULES
-        .iter()
-        .position(|r| r.name.eq_ignore_ascii_case(contest_name))
-    {
-        let active_rule = &crate::core::contest_rules::RULES[rule_idx];
-        let (points, mults, total) =
-            crate::core::contest_rules::calculate_score(active_rule, qsos, my_dxcc, my_cqzone);
-        Scoreboard {
-            qsos: qsos.len() as u32,
-            points,
-            mults,
-            total,
+    } else if crate::core::contest_rules::score_rule_verified(contest_name) {
+        if let Some(rule_idx) = crate::core::contest_rules::RULES
+            .iter()
+            .position(|r| r.name.eq_ignore_ascii_case(contest_name))
+        {
+            let active_rule = &crate::core::contest_rules::RULES[rule_idx];
+            let (points, mults, total) =
+                crate::core::contest_rules::calculate_score(active_rule, qsos, my_dxcc, my_cqzone);
+            Scoreboard {
+                qsos: qsos.len() as u32,
+                points,
+                mults,
+                total,
+            }
+        } else {
+            Scoreboard::default()
         }
     } else {
-        Scoreboard {
-            qsos: 0,
-            points: 0,
-            mults: 0,
-            total: 0,
-        }
+        Scoreboard::default()
     }
 }
 
@@ -581,5 +580,67 @@ mod tests {
             sb_asc, sb_desc,
             "compute_scoreboard must yield identical Scoreboard for ASC and DESC input slices"
         );
+    }
+
+    #[test]
+    fn d12_unverified_contests_never_score() {
+        let qso = QsoRecord::new("SP6INA", "20m", "CW");
+        for name in [
+            "ARRL DX",
+            "ARRL Field Day",
+            "WAE",
+            "RSGB IOTA",
+            "SAC",
+            "EU HF",
+            "JIDX",
+            "All Asian",
+            "Ukrainian DX",
+            "URDXC",
+            "RDA",
+            "OK/OM DX",
+            "Marconi",
+            "BARTG",
+            "NA RTTY Sprint",
+            "King of Spain",
+            "VHF/UHF",
+        ] {
+            assert!(
+                !crate::core::contest_rules::score_rule_verified(name),
+                "{name} must not be verified"
+            );
+            let scoreboard = compute_scoreboard(name, &[], std::slice::from_ref(&qso), 269, 15);
+            assert_eq!(
+                (
+                    scoreboard.qsos,
+                    scoreboard.points,
+                    scoreboard.mults,
+                    scoreboard.total
+                ),
+                (0, 0, 0, 0),
+                "{name} must stay fail-closed"
+            );
+        }
+    }
+
+    #[test]
+    fn d12_verified_contests_still_use_their_rules() {
+        for name in [
+            "SP DX Contest",
+            "CQ World Wide DX Contest (CW)",
+            "CQ World Wide DX Contest (SSB)",
+            "CQ WPX Contest (CW)",
+            "CQ WPX Contest (SSB)",
+            "IARU HF Championship",
+        ] {
+            assert!(
+                crate::core::contest_rules::score_rule_verified(name),
+                "{name} must be verified"
+            );
+        }
+        let profile = crate::core::contest_rules::ContestProfile::from_name("SP DX Contest")
+            .expect("SP DX profile");
+        let qso = QsoRecord::new("SP6INA", "20m", "CW");
+        let score = profile.score_qsos(std::slice::from_ref(&qso), 269, 15);
+        assert!(score.is_ok(), "verified SP DX must score: {score:?}");
     }
 }
