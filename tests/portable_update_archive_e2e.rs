@@ -1182,27 +1182,22 @@ fn real_release_archive_self_update() {
 #[test]
 fn portable_zip_interrupted_journal_is_reported_and_cleared_on_success() {
     use splogbook::cloud::updater::{
-        HelperOperationJournal, HelperResultCategory, OPERATION_JOURNAL_FILENAME,
-        OperationJournalEntry, OperationType, UpdateStateId, WindowsHelperExitCode,
-        WindowsHelperResult,
+        HelperOperationJournal, HelperResultCategory, OPERATION_JOURNAL_FILENAME, OperationType,
+        UpdateAttemptId, UpdateStateId, WindowsHelperExitCode, WindowsHelperResult,
     };
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path();
-    let attempt_id = uuid::Uuid::new_v4();
+    let attempt_id = UpdateAttemptId::new();
 
-    let mut journal = HelperOperationJournal::new(attempt_id);
-    journal.entries.push(OperationJournalEntry {
-        index: 0,
-        operation: OperationType::Replace,
-        relative_path: "SPLogbook.exe".to_string(),
-        backup_performed: true,
-        apply_performed: true,
-        rollback_performed: false,
-    });
-    journal
-        .save_to_path(&root.join(OPERATION_JOURNAL_FILENAME))
-        .expect("save interrupted journal");
+    let mut journal = HelperOperationJournal::new(attempt_id, "deadbeef".to_string());
+    journal.record_backup("SPLogbook.exe", "abc123");
+    journal.record_apply("SPLogbook.exe", OperationType::Replace);
+    fs::write(
+        root.join(OPERATION_JOURNAL_FILENAME),
+        serde_json::to_vec(&journal).unwrap(),
+    )
+    .expect("save interrupted journal");
 
     // Brak .update_helper_result.json: przerwany dziennik Portable ZIP musi być wykryty.
     let outcome = consume_update_result_on_startup(root)
@@ -1227,19 +1222,15 @@ fn portable_zip_interrupted_journal_is_reported_and_cleared_on_success() {
     );
 
     // Po potwierdzonym sukcesie dziennik musi zostać usunięty.
-    let result = WindowsHelperResult {
-        schema_version: 1,
+    let result = WindowsHelperResult::new(
         attempt_id,
-        plan_digest: "deadbeef".to_string(),
-        result_category: HelperResultCategory::Success,
-        exit_code: WindowsHelperExitCode::Success.as_i32(),
-        final_update_state: UpdateStateId::Committed,
-        rollback_attempted: false,
-        rollback_succeeded: false,
-        helper_engine: "windows_portable_zip".to_string(),
-        completed_at_utc: "2026-12-02T10:00:00Z".to_string(),
-        sanitized_diagnostic_summary: "ok".to_string(),
-    };
+        "deadbeef".to_string(),
+        UpdateStateId::Committed,
+        "NativeRust",
+        HelperResultCategory::Success,
+        WindowsHelperExitCode::Success,
+        "ok",
+    );
     fs::write(
         root.join(".update_helper_result.json"),
         serde_json::to_vec(&result).unwrap(),
