@@ -7,8 +7,8 @@ use crate::cat::native::profile::{NativeRigCapabilities, RigModelProfile, RigVen
 use crate::cat::rig::RigCapabilities;
 
 pub use crate::cat::native::registry::{
-    ICOM_IC705, ICOM_IC706MKIIG, ICOM_IC2730E, ICOM_IC7300, ICOM_IC7300MK2, ICOM_IC7610,
-    ICOM_IC7760, ICOM_IC9700, ICOM_IC905, ICOM_ICR8600,
+    ICOM_IC705, ICOM_IC706MKIIG, ICOM_IC905, ICOM_IC2730E, ICOM_IC7300, ICOM_IC7300MK2,
+    ICOM_IC7610, ICOM_IC7760, ICOM_IC9700, ICOM_ICR8600,
 };
 
 fn canonical_custom_icom_model_id(model: &str) -> &'static str {

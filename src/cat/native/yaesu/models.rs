@@ -85,7 +85,13 @@ mod tests {
         assert!(profile.supports_baud_rate(115_200));
         assert!(profile.extended_capabilities.transceive_broadcast);
 
-        assert_eq!(create_custom_yaesu_profile("FTDX3000", 38400).frequency_bytes, 8);
-        assert_eq!(create_custom_yaesu_profile("FT-450D", 38400).frequency_bytes, 8);
+        assert_eq!(
+            create_custom_yaesu_profile("FTDX3000", 38400).frequency_bytes,
+            8
+        );
+        assert_eq!(
+            create_custom_yaesu_profile("FT-450D", 38400).frequency_bytes,
+            8
+        );
     }
 }

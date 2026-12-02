@@ -316,8 +316,8 @@ fn hex(bytes: &[u8]) -> String {
 fn icom_profiles_power_scaling_6byte_bcd_and_mode_support() {
     use splogbook::cat::native::icom::codec::IcomCiVCodec;
     use splogbook::cat::native::registry::{
-        ICOM_IC705, ICOM_IC2730E, ICOM_IC7300, ICOM_IC7300MK2, ICOM_IC7760, ICOM_IC9700, ICOM_IC905,
-        ICOM_ICR8600, find_profile_by_model,
+        ICOM_IC705, ICOM_IC905, ICOM_IC2730E, ICOM_IC7300, ICOM_IC7300MK2, ICOM_IC7760,
+        ICOM_IC9700, ICOM_ICR8600, find_profile_by_model,
     };
 
     // Profile lookup & default CI-V addresses
@@ -359,9 +359,18 @@ fn icom_profiles_power_scaling_6byte_bcd_and_mode_support() {
     assert!(!ICOM_ICR8600.capabilities.power);
 
     // 50% of max power -> ~128/255
-    assert_eq!(((5.0 / ICOM_IC705.max_power_watts()) * 255.0).round() as u16, 128);
-    assert_eq!(((100.0 / ICOM_IC7760.max_power_watts()) * 255.0).round() as u16, 128);
-    assert_eq!(((50.0 / ICOM_IC7300.max_power_watts()) * 255.0).round() as u16, 128);
+    assert_eq!(
+        ((5.0 / ICOM_IC705.max_power_watts()) * 255.0).round() as u16,
+        128
+    );
+    assert_eq!(
+        ((100.0 / ICOM_IC7760.max_power_watts()) * 255.0).round() as u16,
+        128
+    );
+    assert_eq!(
+        ((50.0 / ICOM_IC7300.max_power_watts()) * 255.0).round() as u16,
+        128
+    );
 
     // 6-byte BCD for IC-905 (10 GHz) vs 5-byte BCD for IC-7300
     assert_eq!(ICOM_IC905.frequency_bytes, 6);
