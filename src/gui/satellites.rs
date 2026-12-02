@@ -232,14 +232,23 @@ pub fn render_satellites_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
         ui.add_space(8.0);
 
         ui.horizontal(|ui| {
-            ui.checkbox(
-                &mut app.satellites.auto_track_rotator,
-                tr(key::SAT_AUTO_ROTOR, lang),
-            );
-            ui.checkbox(
-                &mut app.satellites.auto_tune_radio,
-                tr(key::SAT_AUTO_DOPPLER, lang),
-            );
+            let unavailable_tip = tr(key::SAT_AUTO_TRACKING_UNAVAILABLE, lang);
+            ui.add_enabled(
+                false,
+                egui::Checkbox::new(
+                    &mut app.satellites.auto_track_rotator,
+                    tr(key::SAT_AUTO_ROTOR, lang),
+                ),
+            )
+            .on_disabled_hover_text(unavailable_tip);
+            ui.add_enabled(
+                false,
+                egui::Checkbox::new(
+                    &mut app.satellites.auto_tune_radio,
+                    tr(key::SAT_AUTO_DOPPLER, lang),
+                ),
+            )
+            .on_disabled_hover_text(unavailable_tip);
         });
 
         ui.separator();

@@ -802,40 +802,51 @@ impl SpLogApp {
             &self.config.station.callsign,
             self.gui.appearance.language,
         ) {
-            if let Some(ref tx) = self.cluster.cmd_tx {
+            let sent_ok = if let Some(ref tx) = self.cluster.cmd_tx {
                 let telnet_cmd = format!(
                     "DX {:.1} {} {}\r\n",
                     sub.freq_khz,
                     sub.dx_call.trim().to_uppercase(),
                     sub.comment.trim()
                 );
-                let _ = tx.send(telnet_cmd);
-            }
-            let band_str = crate::core::bandplan::get_band_by_freq((sub.freq_khz * 1000.0) as u64)
-                .map_or_else(|| "HF".to_string(), |b| b.name.to_string());
-            let is_ft8 = sub.comment.to_uppercase().contains("FT8");
-            let mut spot = crate::cluster::telnet::DxSpot {
-                frequency_khz: sub.freq_khz,
-                dx_call: sub.dx_call.clone(),
-                spotter: self.config.station.callsign.clone(),
-                comment: sub.comment.clone(),
-                time_utc: jiff::Timestamp::now().strftime("%H%M").to_string(),
-                band: band_str,
-                is_ft8,
-                is_skimmer: false,
-                received_at: jiff::Timestamp::now().as_second(),
-                coords: None,
-                award: None,
+                tx.send(telnet_cmd).is_ok()
+            } else {
+                false
             };
-            self.locate_spot(&mut spot);
-            self.cluster.spots.insert(0, spot);
-            let toast_msg = Msg::new(key::CLUSTER_SPOT_SENT)
-                .arg("call", &sub.dx_call)
-                .arg("freq", format!("{:.1}", sub.freq_khz))
-                .text(self.gui.appearance.language);
-            self.gui
-                .chrome
-                .push_status_toast(crate::gui::state::ToastSeverity::Success, toast_msg);
+
+            if sent_ok {
+                let band_str =
+                    crate::core::bandplan::get_band_by_freq((sub.freq_khz * 1000.0) as u64)
+                        .map_or_else(|| "HF".to_string(), |b| b.name.to_string());
+                let is_ft8 = sub.comment.to_uppercase().contains("FT8");
+                let mut spot = crate::cluster::telnet::DxSpot {
+                    frequency_khz: sub.freq_khz,
+                    dx_call: sub.dx_call.clone(),
+                    spotter: self.config.station.callsign.clone(),
+                    comment: sub.comment.clone(),
+                    time_utc: jiff::Timestamp::now().strftime("%H%M").to_string(),
+                    band: band_str,
+                    is_ft8,
+                    is_skimmer: false,
+                    received_at: jiff::Timestamp::now().as_second(),
+                    coords: None,
+                    award: None,
+                };
+                self.locate_spot(&mut spot);
+                self.cluster.spots.insert(0, spot);
+                let toast_msg = Msg::new(key::CLUSTER_SPOT_SENT)
+                    .arg("call", &sub.dx_call)
+                    .arg("freq", format!("{:.1}", sub.freq_khz))
+                    .text(self.gui.appearance.language);
+                self.gui
+                    .chrome
+                    .push_status_toast(crate::gui::state::ToastSeverity::Success, toast_msg);
+            } else {
+                let err_msg = tr(key::CLUSTER_SPOT_SEND_FAILED, self.gui.appearance.language);
+                self.gui
+                    .chrome
+                    .push_status_toast(crate::gui::state::ToastSeverity::Error, err_msg);
+            }
         }
     }
 }

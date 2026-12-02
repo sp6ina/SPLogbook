@@ -500,11 +500,23 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     let filter_mode_sel = app.cluster.filter_mode_selection.clone();
     let filter_source_sel = app.cluster.filter_source.clone();
     let filter_pota_only = app.cluster.filter_pota_sota_only;
+    let cfg_filter_current_band = app.config.cluster_filter_current_band;
+    let cfg_hide_ft8 = app.config.cluster_hide_ft8;
+    let cfg_hide_skimmers = app.config.cluster_hide_skimmers;
 
     // Pojedynczy przebieg: tanie filtry najpierw, parsowanie POTA/SOTA tylko raz na spot.
     let mut filtered_spots: Vec<(DxSpot, Option<String>, Option<String>)> =
         Vec::with_capacity(app.cluster.spots.len());
     for spot in &app.cluster.spots {
+        if !spot_passes_config_filters(
+            spot,
+            &current_band,
+            cfg_filter_current_band,
+            cfg_hide_ft8,
+            cfg_hide_skimmers,
+        ) {
+            continue;
+        }
         if filter_band_sel == "VFO" {
             if spot.band != current_band {
                 continue;
@@ -1059,4 +1071,50 @@ mod tests {
         assert_eq!(pota, None);
         assert_eq!(sota, None);
     }
+
+    #[test]
+    fn config_cluster_filters_apply_band_ft8_and_skimmer_flags() {
+        let mut spot = tagged_spot("CQ DX", None);
+        spot.band = "40m".to_string();
+        spot.is_ft8 = false;
+        spot.is_skimmer = false;
+
+        assert!(spot_passes_config_filters(
+            &spot, "20m", false, false, false
+        ));
+        assert!(!spot_passes_config_filters(
+            &spot, "20m", true, false, false
+        ));
+        assert!(spot_passes_config_filters(&spot, "40m", true, false, false));
+
+        spot.is_ft8 = true;
+        assert!(!spot_passes_config_filters(
+            &spot, "40m", false, true, false
+        ));
+        spot.is_ft8 = false;
+
+        spot.is_skimmer = true;
+        assert!(!spot_passes_config_filters(
+            &spot, "40m", false, false, true
+        ));
+    }
+}
+
+pub(crate) fn spot_passes_config_filters(
+    spot: &DxSpot,
+    current_band: &str,
+    filter_current_band: bool,
+    hide_ft8: bool,
+    hide_skimmers: bool,
+) -> bool {
+    if filter_current_band && !current_band.is_empty() && spot.band != current_band {
+        return false;
+    }
+    if hide_ft8 && spot.is_ft8 {
+        return false;
+    }
+    if hide_skimmers && spot.is_skimmer {
+        return false;
+    }
+    true
 }
