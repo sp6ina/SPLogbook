@@ -842,10 +842,28 @@ impl TxArbiter {
         }
     }
 
+    /// Anuluje bieżące żądanie PTT (`Requesting`) dla wskazanego radia po potwierdzonym RX.
+    pub fn cancel_requesting(&mut self, rig_id: &RigId) -> Result<(), TxArbiterError> {
+        match &self.state {
+            TxArbiterState::Requesting {
+                rig_id: req_rig, ..
+            } if req_rig == rig_id => {
+                self.state = TxArbiterState::Idle;
+                self.generation += 1;
+                Ok(())
+            }
+            other => Err(TxArbiterError::InvalidTransition {
+                from: other.to_string(),
+                to: "Idle (cancel_requesting)".to_string(),
+            }),
+        }
+    }
+
     /// Zwraca radio, które należy bezpiecznie odkluczyć w trakcie procedury shutdown.
     ///
-    /// Obejmuje `Owned`, `Requesting`, `Releasing` oraz `Unknown` (z radiem lub bez),
-    /// ponieważ w tych stanach nadajnik może być załączony. `Idle` nie wymaga żadnej komendy.
+    /// Obejmuje `Owned`, `Requesting`, `Releasing` oraz `Unknown` ze wskazanym radiem,
+    /// ponieważ w tych stanach nadajnik może być załączony. Dla `Unknown` bez wskazanego
+    /// radia należy sprawdzić [`Self::requires_broadcast_emergency_release`].
     pub fn emergency_release_target(&self) -> Option<RigId> {
         let from_state = match &self.state {
             TxArbiterState::Owned { rig_id, .. }
@@ -855,6 +873,12 @@ impl TxArbiter {
             TxArbiterState::Idle => None,
         };
         from_state.or_else(|| self.active_cw_lease().map(|lease| lease.rig_id.clone()))
+    }
+
+    /// Czy stan arbitra wymaga awaryjnego PTT OFF na wszystkich podłączonych nadajnikach
+    /// (`Unknown` bez wskazanego konkretnego radia).
+    pub fn requires_broadcast_emergency_release(&self) -> bool {
+        matches!(self.state, TxArbiterState::Unknown { rig_id: None, .. })
     }
 }
 
@@ -936,6 +960,17 @@ mod tests {
         assert!(arbiter.allows_emergency_release(&rig));
         assert!(arbiter.allows_emergency_release(&other));
         assert_eq!(arbiter.emergency_release_target(), None);
+        assert!(arbiter.requires_broadcast_emergency_release());
+
+        arbiter.resync_to_idle();
+        assert!(!arbiter.requires_broadcast_emergency_release());
+
+        arbiter
+            .begin_request(rig.clone(), RigCommandId::new(10))
+            .unwrap();
+        assert!(arbiter.cancel_requesting(&other).is_err());
+        assert!(arbiter.cancel_requesting(&rig).is_ok());
+        assert_eq!(arbiter.state(), &TxArbiterState::Idle);
     }
 
     #[test]

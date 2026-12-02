@@ -839,11 +839,7 @@ impl RigHub {
 
                             if is_target_rig && confirmed_rx && is_fresh {
                                 if was_requesting {
-                                    let _ = self.tx_arbiter.apply_ptt_outcome(
-                                        &target_rig,
-                                        cmd.command_id,
-                                        PttCommandOutcome::Rejected,
-                                    );
+                                    self.tx_arbiter.cancel_requesting(&target_rig)?;
                                 } else if was_unknown {
                                     let _ = self.tx_arbiter.resync_with_fresh_audit(
                                         &target_rig,
@@ -1118,9 +1114,23 @@ impl RigHub {
         let deadline = tokio::time::Instant::now() + timeout;
 
         // 1. Bezpieczne zwolnienie PTT dla radia zaangażowanego w nadawanie (także Unknown)
-        if let Some(owner) = self.tx_arbiter.emergency_release_target()
-            && let Some(handle) = self.services.get(&owner)
-        {
+        let release_targets: Vec<RigId> =
+            if let Some(owner) = self.tx_arbiter.emergency_release_target() {
+                vec![owner]
+            } else if self.tx_arbiter.requires_broadcast_emergency_release() {
+                self.services
+                    .iter()
+                    .filter(|(_, handle)| handle.snapshot().capabilities.ptt)
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+        for owner in release_targets {
+            let Some(handle) = self.services.get(&owner) else {
+                continue;
+            };
             let now = tokio::time::Instant::now();
             let release_deadline = if deadline > now {
                 now + (deadline - now).min(Duration::from_millis(1000))
@@ -1176,5 +1186,178 @@ impl RigHub {
         } else {
             Err(RigHubError::ShutdownError(shutdown_errors.join("; ")))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cat::backend::{CatBackendKind, RigBackend};
+    use crate::cat::error::RigError;
+    use crate::cat::state::{RigCapabilities, RigState};
+    use async_trait::async_trait;
+    use std::sync::{Arc, Mutex};
+
+    struct RecordingHubBackend {
+        caps: RigCapabilities,
+        cmds: Arc<Mutex<Vec<RigCommand>>>,
+    }
+
+    impl RecordingHubBackend {
+        fn new(ptt: bool) -> (Self, Arc<Mutex<Vec<RigCommand>>>) {
+            let cmds = Arc::new(Mutex::new(Vec::new()));
+            let caps = RigCapabilities {
+                ptt,
+                ..RigCapabilities::default()
+            };
+            (
+                Self {
+                    caps,
+                    cmds: Arc::clone(&cmds),
+                },
+                cmds,
+            )
+        }
+    }
+
+    #[async_trait]
+    impl RigBackend for RecordingHubBackend {
+        fn kind(&self) -> CatBackendKind {
+            CatBackendKind::Hamlib
+        }
+
+        fn capabilities(&self) -> RigCapabilities {
+            self.caps
+        }
+
+        async fn connect(&mut self) -> Result<(), RigError> {
+            Ok(())
+        }
+
+        async fn disconnect(&mut self) -> Result<(), RigError> {
+            Ok(())
+        }
+
+        async fn poll(&mut self) -> Result<RigState, RigError> {
+            Ok(RigState {
+                ptt: false,
+                ..RigState::default()
+            })
+        }
+
+        async fn execute(&mut self, cmd: &RigCommand) -> Result<(), RigError> {
+            self.cmds.lock().unwrap().push(cmd.clone());
+            Ok(())
+        }
+    }
+
+    async fn wait_ready(hub: &RigHub, rig_id: &RigId) {
+        for _ in 0..100 {
+            if hub
+                .service_snapshot(rig_id)
+                .is_some_and(|s| s.lifecycle == RigServiceState::Ready)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("rig {rig_id} did not reach Ready");
+    }
+
+    #[tokio::test]
+    async fn emergency_ptt_off_cancels_requesting_state_cleanly() {
+        let mut hub = RigHub::new();
+        let rig_id = RigId::new("RIG-REQ").unwrap();
+        let (backend, cmds) = RecordingHubBackend::new(true);
+        hub.add_rig(rig_id.clone(), Box::new(backend), Duration::from_millis(50))
+            .unwrap();
+        wait_ready(&hub, &rig_id).await;
+
+        hub.tx_arbiter
+            .begin_request(rig_id.clone(), RigCommandId::new(42))
+            .unwrap();
+        assert!(matches!(
+            hub.tx_arbiter.state(),
+            TxArbiterState::Requesting { .. }
+        ));
+
+        let res = hub
+            .route_command(RoutedRigCommand::new(
+                RigCommandId::new(99),
+                RigTarget::entire_rig(rig_id.clone()),
+                RigCommand::SetPtt(false),
+                Duration::from_millis(500),
+            ))
+            .await;
+        assert!(res.is_ok(), "emergency PTT OFF must succeed: {res:?}");
+        assert_eq!(
+            hub.tx_arbiter.state(),
+            &TxArbiterState::Idle,
+            "arbiter must leave Requesting after confirmed RX"
+        );
+        assert!(
+            cmds.lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, RigCommand::SetPtt(false)))
+        );
+
+        hub.shutdown(Duration::from_secs(1)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_in_unknown_without_rig_releases_all_ptt_capable_rigs() {
+        let mut hub = RigHub::new();
+        let tx_a = RigId::new("TX-A").unwrap();
+        let tx_b = RigId::new("TX-B").unwrap();
+        let rx_only = RigId::new("RX-ONLY").unwrap();
+
+        let (backend_a, cmds_a) = RecordingHubBackend::new(true);
+        let (backend_b, cmds_b) = RecordingHubBackend::new(true);
+        let (backend_rx, cmds_rx) = RecordingHubBackend::new(false);
+
+        hub.add_rig(tx_a.clone(), Box::new(backend_a), Duration::from_millis(50))
+            .unwrap();
+        hub.add_rig(tx_b.clone(), Box::new(backend_b), Duration::from_millis(50))
+            .unwrap();
+        hub.add_rig(
+            rx_only.clone(),
+            Box::new(backend_rx),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+
+        wait_ready(&hub, &tx_a).await;
+        wait_ready(&hub, &tx_b).await;
+        wait_ready(&hub, &rx_only).await;
+
+        hub.tx_arbiter.set_unknown(None, TxUnknownReason::Timeout);
+
+        hub.shutdown(Duration::from_secs(2)).await.unwrap();
+
+        assert!(
+            cmds_a
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, RigCommand::SetPtt(false))),
+            "TX-A must receive emergency PTT OFF on shutdown"
+        );
+        assert!(
+            cmds_b
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, RigCommand::SetPtt(false))),
+            "TX-B must receive emergency PTT OFF on shutdown"
+        );
+        assert!(
+            !cmds_rx
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, RigCommand::SetPtt(false))),
+            "receive-only rig must not receive PTT OFF"
+        );
     }
 }

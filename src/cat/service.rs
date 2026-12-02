@@ -1008,6 +1008,17 @@ impl RigService {
                     {
                         self.update_state(polled_state);
                     }
+                    if matches!(req.command, RigCommand::SetPtt(false))
+                        && self.snapshot.state.as_ref().is_none_or(|s| !s.ptt)
+                    {
+                        self.tx_seen_tx = false;
+                        self.tx_watchdog_started = None;
+                        self.tx_watchdog_fired = false;
+                        if self.snapshot.tx_watchdog_expired {
+                            self.snapshot.tx_watchdog_expired = false;
+                            let _ = self.snapshot_tx.send(self.snapshot.clone());
+                        }
+                    }
                 }
 
                 if self.session_generation != cmd_gen {
@@ -3362,6 +3373,101 @@ mod tests {
         assert!(
             handle.snapshot().tx_watchdog_expired,
             "the snapshot must tell the hub that the TX state is no longer known"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tx_watchdog_disarms_after_fast_ptt_off_without_seen_tx() {
+        struct SilentRxBackend {
+            cmds: Arc<Mutex<Vec<RigCommand>>>,
+        }
+
+        #[async_trait]
+        impl RigBackend for SilentRxBackend {
+            fn kind(&self) -> CatBackendKind {
+                CatBackendKind::Hamlib
+            }
+
+            fn capabilities(&self) -> RigCapabilities {
+                RigCapabilities {
+                    ptt: true,
+                    ..RigCapabilities::default()
+                }
+            }
+
+            async fn connect(&mut self) -> Result<(), RigError> {
+                Ok(())
+            }
+
+            async fn disconnect(&mut self) -> Result<(), RigError> {
+                Ok(())
+            }
+
+            async fn poll(&mut self) -> Result<RigState, RigError> {
+                Ok(RigState {
+                    ptt: false,
+                    ..RigState::default()
+                })
+            }
+
+            async fn execute(&mut self, cmd: &RigCommand) -> Result<(), RigError> {
+                self.cmds.lock().unwrap().push(cmd.clone());
+                Ok(())
+            }
+        }
+
+        let cmds = Arc::new(Mutex::new(Vec::new()));
+        let rig_id = RigId::new("RIG-FAST-OFF").unwrap();
+        let (service, mut handle) = RigService::spawn(
+            rig_id.clone(),
+            Box::new(SilentRxBackend {
+                cmds: Arc::clone(&cmds),
+            }),
+            Duration::from_millis(50),
+        );
+        let jh = tokio::spawn(service.run());
+        handle.attach_join_handle(jh);
+
+        for _ in 0..100 {
+            if handle.snapshot().lifecycle == RigServiceState::Ready {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(handle.snapshot().lifecycle, RigServiceState::Ready);
+
+        handle
+            .execute(
+                RigCommandId::new(1),
+                RigTarget::entire_rig(rig_id.clone()),
+                RigCommand::SetPtt(true),
+                tokio::time::Instant::now() + Duration::from_millis(500),
+            )
+            .await
+            .unwrap();
+        handle
+            .execute(
+                RigCommandId::new(2),
+                RigTarget::entire_rig(rig_id.clone()),
+                RigCommand::SetPtt(false),
+                tokio::time::Instant::now() + Duration::from_millis(500),
+            )
+            .await
+            .unwrap();
+
+        cmds.lock().unwrap().clear();
+        tokio::time::advance(TX_WATCHDOG_TIMEOUT + Duration::from_secs(10)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+
+        assert!(
+            !handle.snapshot().tx_watchdog_expired,
+            "watchdog must remain disarmed after SetPtt(false)"
+        );
+        assert!(
+            cmds.lock().unwrap().is_empty(),
+            "watchdog must not emit a spurious SetPtt(false)"
         );
     }
 }
