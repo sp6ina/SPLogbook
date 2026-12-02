@@ -559,8 +559,14 @@ impl HamlibBackend {
         }
     }
 
-    #[allow(clippy::unused_async)]
     async fn disconnect_internal(&mut self) {
+        if let Some(writer) = self.writer.as_mut() {
+            let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                let _ = writer.write_all(b"T 0\n").await;
+                let _ = writer.flush().await;
+            })
+            .await;
+        }
         self.reader = None;
         self.writer = None;
     }
@@ -831,7 +837,9 @@ impl RigBackend for HamlibBackend {
             state.ptt = false;
 
             if !was_connected {
-                self.disconnect_internal().await;
+                // Probe jest ściśle tylko do odczytu — nie wysyłamy komend zapisu przy zamknięciu.
+                self.reader = None;
+                self.writer = None;
             }
 
             Ok(RigProbeResult {

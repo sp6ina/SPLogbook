@@ -353,12 +353,53 @@ impl RigHub {
             ));
         }
 
-        // 2. Jeśli usunięte radio brało udział w procedurze TX, ustaw Unknown
+        // 2. Jeśli usuwane radio może być w stanie TX/CW (aktywne, oczekujące lub Unknown),
+        // wyślij awaryjne StopCw / SetPtt(false) przed zatrzymaniem sesji.
+        let deadline = tokio::time::Instant::now() + timeout;
+        let has_cw_lease = self.tx_arbiter.cw_lease_rig() == Some(rig_id);
+        let needs_tx_release = self.tx_arbiter.emergency_release_target().as_ref() == Some(rig_id)
+            || self.tx_arbiter.requires_broadcast_emergency_release()
+            || has_cw_lease
+            || handle.snapshot().state.as_ref().is_some_and(|s| s.ptt);
+        if needs_tx_release {
+            let now = tokio::time::Instant::now();
+            let release_deadline = if deadline > now {
+                now + (deadline - now).min(Duration::from_millis(1000))
+            } else {
+                now
+            };
+            if has_cw_lease {
+                let cmd_id = self.next_command_id();
+                let _ = handle
+                    .execute(
+                        cmd_id,
+                        RigTarget::rig_only(rig_id.clone()),
+                        RigCommand::StopCw,
+                        release_deadline,
+                    )
+                    .await;
+                self.tx_arbiter.end_cw(rig_id);
+            }
+            if handle.snapshot().capabilities.ptt
+                || self.tx_arbiter.emergency_release_target().as_ref() == Some(rig_id)
+            {
+                let cmd_id = self.next_command_id();
+                let _ = handle
+                    .execute(
+                        cmd_id,
+                        RigTarget::rig_only(rig_id.clone()),
+                        RigCommand::SetPtt(false),
+                        release_deadline,
+                    )
+                    .await;
+            }
+        }
+
+        // 3. Jeśli usunięte radio brało udział w procedurze TX, ustaw Unknown
         self.tx_arbiter
             .handle_session_failure(rig_id, "sesja radiowa została usunięta z RigHub");
 
-        // 3. Kontrolowane zatrzymanie taska sesji
-        let deadline = tokio::time::Instant::now() + timeout;
+        // 4. Kontrolowane zatrzymanie taska sesji
         let shutdown_res = handle.shutdown(deadline).await;
 
         let _ = self.event_tx.send(RoutedRigEvent::new(

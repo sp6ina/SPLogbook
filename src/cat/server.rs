@@ -175,6 +175,7 @@ struct Dispatch {
 
     /// Zdarzenia do rozesÅania do warstwy GUI (np. rzeczywiste przestrojenie radia).
     commands: Vec<RigServerCommand>,
+    rig_commands: Vec<crate::cat::rig::RigCommand>,
     /// Czy zamknÄÄ poÅÄczenie.
     close: bool,
 }
@@ -184,6 +185,7 @@ impl Dispatch {
         Self {
             response: response.into(),
             commands: Vec::new(),
+            rig_commands: Vec::new(),
             close: false,
         }
     }
@@ -210,6 +212,7 @@ fn dispatch_command(trimmed: &str, state: &RigState) -> Dispatch {
         "q" | "Q" => Dispatch {
             response: String::new(),
             commands: Vec::new(),
+            rig_commands: Vec::new(),
             close: true,
         },
 
@@ -281,7 +284,7 @@ fn dispatch_command(trimmed: &str, state: &RigState) -> Dispatch {
                 Err(_) => Dispatch::rprt(rprt::EINVAL),
             }
         }
-        "M" | "m" => {
+        "M" | "m" | "\\set_mode" => {
             if args.is_empty() {
                 return Dispatch::rprt(rprt::EINVAL);
             }
@@ -291,12 +294,16 @@ fn dispatch_command(trimmed: &str, state: &RigState) -> Dispatch {
             };
             let mut dispatch_result = Dispatch::ok(format!("RPRT {}\n", rprt::OK));
 
-            if let Some(pb) = args.get(1).and_then(|s| s.parse::<u32>().ok())
-                && pb > 0
-            {}
             dispatch_result
                 .commands
                 .push(RigServerCommand::SetMode(new_mode));
+            if let Some(pb) = args.get(1).and_then(|s| s.parse::<u32>().ok())
+                && pb > 0
+            {
+                dispatch_result
+                    .commands
+                    .push(RigServerCommand::SetPassband(pb));
+            }
             dispatch_result
         }
         "T" | "t" => {
@@ -389,6 +396,31 @@ fn dispatch_command(trimmed: &str, state: &RigState) -> Dispatch {
             Dispatch::rprt(rprt::ENIMPL)
         }
         "\\set_func" | "\\get_func" => Dispatch::rprt(rprt::ENIMPL),
+        "b" | "\\send_morse" => {
+            let text = trimmed
+                .split_once(char::is_whitespace)
+                .map(|(_, rest)| rest.trim())
+                .unwrap_or("");
+            if text.is_empty()
+                || text
+                    .bytes()
+                    .any(|b| b < 0x20 || b == 0x7F || b == b';')
+            {
+                return Dispatch::rprt(rprt::EINVAL);
+            }
+            let mut dispatch_result = Dispatch::ok(format!("RPRT {}\n", rprt::OK));
+            dispatch_result
+                .rig_commands
+                .push(crate::cat::rig::RigCommand::SendCw(text.to_string()));
+            dispatch_result
+        }
+        "\\stop_morse" => {
+            let mut dispatch_result = Dispatch::ok(format!("RPRT {}\n", rprt::OK));
+            dispatch_result
+                .rig_commands
+                .push(crate::cat::rig::RigCommand::StopCw);
+            dispatch_result
+        }
 
         // ââ Nierozpoznane polecenie âââââââââââââââââââââââââââââââââââââââââ
         _ => Dispatch::rprt(rprt::EPROTO),
@@ -455,7 +487,33 @@ fn hamlib_mode(mode: &str) -> &'static str {
 /// Generuje minimalnÄ, ale poprawnÄ odpowiedÅº `\dump_state` zgodnÄ z rigctld.
 fn dump_state(state: &RigState) -> String {
     let _ = state;
-    "0\n2\n2\n100000 30000000 0xef -1 -1 0x3 0x3\n0 0 0 0 0 0 0\n0 0 0 0 0 0 0\n0xef 1\n0 0\n0xef 1\n0 0\n0 0\n0 0\n0\n0\n0\n0\n0\n".to_string()
+    concat!(
+        "0\n",
+        "2\n",
+        "1\n",
+        "100000.000000 450000000.000000 0x3ef -1 -1 0x3 0x3\n",
+        "0 0 0 0 0 0 0\n",
+        "1800000.000000 450000000.000000 0x3ef 5000 100000 0x3 0x3\n",
+        "0 0 0 0 0 0 0\n",
+        "0x3ef 1\n",
+        "0 0\n",
+        "0x3ef 2400\n",
+        "0x3ef 500\n",
+        "0 0\n",
+        "9999\n",
+        "9999\n",
+        "0\n",
+        "0\n",
+        "0\n",
+        "0\n",
+        "0x0\n",
+        "0x0\n",
+        "0x40000002\n",
+        "0x40000000\n",
+        "0x0\n",
+        "0x0\n",
+    )
+    .to_string()
 }
 
 use std::collections::HashMap;
@@ -897,9 +955,43 @@ async fn serve_client(
                             session_rig = resolve_session_rig(rt);
                         }
                         let mut execution_error: Option<HamlibErrorCode> = None;
-                        for cmd in &dispatch.commands {
+                        let mut idx = 0;
+                        while idx < dispatch.commands.len() {
+                            if let (
+                                RigServerCommand::SetMode(mode),
+                                Some(RigServerCommand::SetPassband(pb)),
+                            ) = (&dispatch.commands[idx], dispatch.commands.get(idx + 1))
+                            {
+                                if let Some(rt) = runtime.as_ref() {
+                                    let Some(r_id) = session_rig.as_ref() else {
+                                        execution_error =
+                                            Some(HamlibErrorCode::FunctionNotAvailable);
+                                        break;
+                                    };
+                                    let rig_cmd = crate::cat::rig::RigCommand::SetMode {
+                                        mode: mode.clone(),
+                                        passband_hz: *pb,
+                                    };
+                                    if let Err(e) = rt
+                                        .execute_cmd_for_rig(
+                                            r_id.clone(),
+                                            rig_cmd,
+                                            PROXY_CAT_TIMEOUT,
+                                        )
+                                        .await
+                                    {
+                                        log::warn!(
+                                            "[HamlibProxy] Błąd SetMode({mode}, {pb}) na '{r_id}': {e}"
+                                        );
+                                        execution_error = Some(map_cat_error_to_hamlib(&e));
+                                        break;
+                                    }
+                                }
+                                idx += 2;
+                                continue;
+                            }
                             if let Err(code) = execute_proxy_command(
-                                cmd,
+                                &dispatch.commands[idx],
                                 runtime.as_ref(),
                                 session_rig.as_ref(),
                                 guard,
@@ -908,6 +1000,32 @@ async fn serve_client(
                             {
                                 execution_error = Some(code);
                                 break;
+                            }
+                            idx += 1;
+                        }
+                        if execution_error.is_none() {
+                            for rig_cmd in &dispatch.rig_commands {
+                                let Some(rt) = runtime.as_ref() else {
+                                    break;
+                                };
+                                let Some(r_id) = session_rig.as_ref() else {
+                                    execution_error = Some(HamlibErrorCode::FunctionNotAvailable);
+                                    break;
+                                };
+                                if let Err(e) = rt
+                                    .execute_cmd_for_rig(
+                                        r_id.clone(),
+                                        rig_cmd.clone(),
+                                        PROXY_CAT_TIMEOUT,
+                                    )
+                                    .await
+                                {
+                                    log::warn!(
+                                        "[HamlibProxy] Błąd polecenia {rig_cmd:?} na '{r_id}': {e}"
+                                    );
+                                    execution_error = Some(map_cat_error_to_hamlib(&e));
+                                    break;
+                                }
                             }
                         }
 
@@ -1395,7 +1513,10 @@ mod tests {
         assert_eq!(d.response, "RPRT 0\n");
         assert_eq!(
             d.commands,
-            vec![RigServerCommand::SetMode("USB".to_string())]
+            vec![
+                RigServerCommand::SetMode("USB".to_string()),
+                RigServerCommand::SetPassband(2400),
+            ]
         );
     }
 

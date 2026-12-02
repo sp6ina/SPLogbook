@@ -562,3 +562,202 @@ fn flexradio_profiles_exclude_sub_interlock_all_and_scale_power() {
         }
     }
 }
+
+#[tokio::test]
+async fn hamlib_backend_disconnect_sends_t0() {
+    use splogbook::cat::backend::RigBackend;
+    use splogbook::cat::hamlib::HamlibBackend;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await.expect("read");
+        assert!(n > 0, "expected T 0 on disconnect");
+        assert_eq!(line, "T 0\n");
+    });
+
+    let mut backend = HamlibBackend::new("127.0.0.1", port);
+    backend.connect().await.expect("connect");
+    backend.disconnect().await;
+    server.await.expect("server");
+}
+
+#[tokio::test]
+async fn hamlib_proxy_passband_morse_and_dump_state() {
+    use splogbook::cat::hamlib::RigState;
+    use splogbook::cat::server::{HamlibProxyServer, RigServerCommand};
+    use std::sync::{Arc, RwLock};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+
+    // Reserve an ephemeral port cleanly.
+    let probe = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = probe.local_addr().expect("addr").port();
+    drop(probe);
+
+    let state = Arc::new(RwLock::new(RigState::default()));
+    let (server, mut rx) = HamlibProxyServer::new(port, state.clone());
+    let server_handle = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+
+    // Wait briefly for listener bind.
+    let stream = loop {
+        match TcpStream::connect(format!("127.0.0.1:{port}")).await {
+            Ok(s) => break s,
+            Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    };
+    let (r, mut w) = stream.into_split();
+    let mut reader = BufReader::new(r);
+    let mut line = String::new();
+
+    // 1. M USB 2400 must preserve passband.
+    w.write_all(b"M USB 2400\n").await.expect("write M");
+    line.clear();
+    reader.read_line(&mut line).await.expect("read M");
+    assert_eq!(line, "RPRT 0\n");
+    assert_eq!(state.read().expect("state").passband_hz, 2400);
+    assert_eq!(rx.recv().await.expect("cmd 1"), RigServerCommand::SetMode("USB".to_string()));
+    assert_eq!(rx.recv().await.expect("cmd 2"), RigServerCommand::SetPassband(2400));
+
+    // 2. b CQ TEST and \stop_morse must be accepted (RPRT 0).
+    w.write_all(b"b CQ TEST\n").await.expect("write b");
+    line.clear();
+    reader.read_line(&mut line).await.expect("read b");
+    assert_eq!(line, "RPRT 0\n");
+
+    w.write_all(b"\\stop_morse\n").await.expect("write stop_morse");
+    line.clear();
+    reader.read_line(&mut line).await.expect("read stop_morse");
+    assert_eq!(line, "RPRT 0\n");
+
+    // 3. \dump_state must return complete v0 protocol fields including TX range & PKTUSB mask.
+    w.write_all(b"\\dump_state\n").await.expect("write dump_state");
+    let mut dump_lines = Vec::new();
+    for _ in 0..24 {
+        line.clear();
+        let n = reader.read_line(&mut line).await.expect("read dump_state");
+        assert!(n > 0);
+        dump_lines.push(line.trim().to_string());
+    }
+    assert_eq!(dump_lines[0], "0", "protocol v0");
+    assert_eq!(dump_lines[1], "2", "RIG_MODEL_NETRIGCTL");
+    assert!(dump_lines[3].contains("0x3ef"), "RX range includes PKTUSB");
+    assert!(dump_lines[5].contains("1800000"), "TX range present");
+    assert!(dump_lines.contains(&"0x40000002".to_string()), "has_get_level");
+
+    w.write_all(b"q\n").await.expect("quit");
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn rotctld_empty_reply_fails_closed() {
+    use splogbook::cat::rotor::RotorClient;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        // Immediately drop without sending RPRT (EOF).
+        drop(stream);
+    });
+
+    let res = RotorClient::set_position("127.0.0.1", port, 180.0, 0.0).await;
+    assert!(
+        res.is_err(),
+        "rotctld EOF / empty reply must fail closed instead of returning Ok(())"
+    );
+    server.await.expect("server");
+}
+
+#[tokio::test]
+async fn righub_remove_rig_releases_active_tx() {
+    use splogbook::cat::backend::{BoxFuture, CatBackendKind, RigBackend};
+    use splogbook::cat::hamlib::RigState;
+    use splogbook::cat::hub::RigHub;
+    use splogbook::cat::rig::{RigCapabilities, RigCommand, RigError};
+    use splogbook::cat::routing::{RigId, RigTarget};
+    use splogbook::cat::service::RigService;
+    use std::sync::{Arc, Mutex};
+
+    struct RecordingBackend {
+        log: Arc<Mutex<Vec<RigCommand>>>,
+        ptt: bool,
+    }
+
+    impl RigBackend for RecordingBackend {
+        fn kind(&self) -> CatBackendKind {
+            CatBackendKind::Hamlib
+        }
+        fn capabilities(&self) -> RigCapabilities {
+            RigCapabilities::ALL
+        }
+        fn connect(&mut self) -> BoxFuture<'_, Result<(), RigError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn poll(&mut self) -> BoxFuture<'_, Result<RigState, RigError>> {
+            let ptt = self.ptt;
+            Box::pin(async move {
+                Ok(RigState {
+                    frequency_hz: 14_074_000,
+                    mode: "USB".to_string(),
+                    ptt,
+                    connected: true,
+                    ..Default::default()
+                })
+            })
+        }
+        fn execute<'a>(&'a mut self, cmd: &'a RigCommand) -> BoxFuture<'a, Result<(), RigError>> {
+            self.log.lock().expect("log").push(cmd.clone());
+            if let RigCommand::SetPtt(on) = cmd {
+                self.ptt = *on;
+            }
+            Box::pin(async { Ok(()) })
+        }
+        fn disconnect(&mut self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let backend = RecordingBackend {
+        log: log.clone(),
+        ptt: false,
+    };
+    let mut hub = RigHub::new();
+    let rig_id = RigId::new("RIG-1").expect("rig id");
+    let (service, mut handle) = RigService::spawn(
+        rig_id.clone(),
+        Box::new(backend),
+        Duration::from_millis(20),
+    );
+    handle.attach_join_handle(tokio::spawn(service.run()));
+    hub.register_service(handle).expect("register service");
+    hub.set_active_tx_target(RigTarget::rig_only(rig_id.clone()))
+        .expect("set tx");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    hub.request_tx(&rig_id, Duration::from_secs(2))
+        .await
+        .expect("request tx");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    hub.remove_rig(&rig_id, Duration::from_secs(2))
+        .await
+        .expect("remove rig");
+
+    let cmds = log.lock().expect("log");
+    assert!(
+        cmds.iter().any(|c| matches!(c, RigCommand::SetPtt(false))),
+        "remove_rig must send SetPtt(false) before tearing down active TX rig, got: {cmds:?}"
+    );
+}

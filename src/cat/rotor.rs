@@ -59,9 +59,26 @@ async fn send_rotor_cmd(host: &str, port: u16, cmd: &str) -> Result<(), RotctldE
     let reply = tcp::send_cmd_read_reply(&format!("{host}:{port}"), cmd, DAEMON)
         .await
         .map_err(RotctldError::Io)?;
-    match reply.as_deref().and_then(rprt_code) {
-        Some(code) if code != 0 => Err(RotctldError::Rejected(code)),
-        _ => Ok(()),
+    let Some(line) = reply else {
+        return Err(RotctldError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "rotctld closed connection without RPRT reply",
+        )));
+    };
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Err(RotctldError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "rotctld returned empty reply",
+        )));
+    }
+    match rprt_code(trimmed) {
+        Some(0) => Ok(()),
+        Some(code) => Err(RotctldError::Rejected(code)),
+        None => Err(RotctldError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unexpected rotctld reply: {trimmed}"),
+        ))),
     }
 }
 
