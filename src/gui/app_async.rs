@@ -317,7 +317,7 @@ impl SpLogApp {
                     Ok(cmd) => proxy_cmds.push(cmd),
                     Err(tokio::sync::broadcast::error::TryRecvError::Lagged(skipped)) => {
                         log::warn!(
-                            "[CAT Proxy] Pominięto {skipped} opóźnionych poleceń proxy; kontynuuję odbiór"
+                            "[CAT Proxy] Skipped {skipped} lagged proxy commands; continuing poll"
                         );
                     }
                     Err(
