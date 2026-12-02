@@ -749,9 +749,17 @@ impl RigBackend for ElecraftBackend {
                         // SetPtt(false): jednorazowa próba wyłączenia nadawania
                         let cmd = ElecraftCat::set_ptt(false);
                         self.send_command_raw(cmd).await?;
-                        // Wymóg potwierdzenia sprzętowego (CAT-006): zapytanie TQ; o powrót do RX
-                        // H-18: TQX omija 300 ms holdoff K4, który dawał fałszywy błąd unkey.
-                        let reply = self.query_and_await_response("TQX;", "TQ").await?;
+                        // Wymóg potwierdzenia sprzętowego (CAT-006): K4 używa TQX; (omija 300 ms
+                        // holdoff), natomiast K3/K3S/KX2/KX3 obsługują wyłącznie TQ;.
+                        let (ptt_query, expected_prefix) =
+                            if self.profile.family == ElecraftProtocolFamily::K4 {
+                                ("TQX;", "TQX")
+                            } else {
+                                ("TQ;", "TQ")
+                            };
+                        let reply = self
+                            .query_and_await_response(ptt_query, expected_prefix)
+                            .await?;
                         if let ElecraftMessage::TransmitStatus(false) = reply {
                             self.confirmed_ptt = false;
                             self.ptt_commanded = false;
@@ -1211,9 +1219,9 @@ mod tests {
             assert_eq!(read_command(&mut server).await, "TQ;");
             server.write_all(b"TQ1;").await.unwrap();
 
-            // SetPtt(false): komenda RX; oraz zapytanie TQX; (H-18)
+            // SetPtt(false): na K3 komenda RX; oraz zapytanie TQ; (TQX; wyłącznie dla K4)
             assert_eq!(read_command(&mut server).await, "RX;");
-            assert_eq!(read_command(&mut server).await, "TQX;");
+            assert_eq!(read_command(&mut server).await, "TQ;");
             server.write_all(b"TQ0;").await.unwrap();
         });
 
@@ -1687,6 +1695,39 @@ mod tests {
         backend.connect().await.unwrap();
         backend.execute(&RigCommand::SetPower(5.0)).await.unwrap();
         assert_eq!(backend.current_state().rf_power_watts, 5.0);
+        server_jh.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn elecraft_k4_uses_tqx_on_ptt_off_and_tolerates_mid_query_pong() {
+        let (client, mut server) = duplex(1024);
+        let mut backend = ElecraftBackend::with_stream(client, ELECRAFT_K4_PROFILE.clone());
+
+        let server_jh = tokio::spawn(async move {
+            assert_eq!(read_command(&mut server).await, "ID;");
+            server.write_all(b"ID017;").await.unwrap();
+            assert_eq!(read_command(&mut server).await, "FA;");
+            // Wstrzyknij PONG; przed odpowiedzią na FA; — nie może przerwać zapytania.
+            server
+                .write_all(b"PONG;FA00014074000;FB00007074000;")
+                .await
+                .unwrap();
+            assert_eq!(read_command(&mut server).await, "MD;");
+            server.write_all(b"MD2;").await.unwrap();
+            assert_eq!(read_command(&mut server).await, "OM;");
+            server.write_all(b"OMAP1S;").await.unwrap();
+            assert_eq!(read_command(&mut server).await, "AI2;");
+            server.write_all(b"AI2;").await.unwrap();
+
+            assert_eq!(read_command(&mut server).await, "RX;");
+            assert_eq!(read_command(&mut server).await, "TQX;");
+            server.write_all(b"PONG;TQX0;").await.unwrap();
+        });
+
+        backend.connect().await.unwrap();
+        assert_eq!(backend.current_state().frequency_hz, 14_074_000);
+        backend.execute(&RigCommand::SetPtt(false)).await.unwrap();
+        assert!(!backend.current_state().ptt);
         server_jh.await.unwrap();
     }
 }

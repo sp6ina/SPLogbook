@@ -87,6 +87,7 @@ pub const KNOWN_PREFIXES_4: &[&str] = &[
 /// Znane 3-znakowe prefiksy poleceń Elecraft.
 pub const KNOWN_PREFIXES_3: &[&str] = &[
     "BNR", "DBA", "DND", "DNU", "DSW", "K30", "K31", "K40", "K41", "K42", "SMH", "SWH", "SWT",
+    "TQX",
 ];
 
 /// Znane 2-znakowe prefiksy poleceń Elecraft.
@@ -144,6 +145,16 @@ impl ElecraftFrame {
         }
 
         let upper = content.to_ascii_uppercase();
+
+        // Odpowiedź keep-alive "PONG;" musi zostać rozpoznana przed 2-znakowym prefiksem "PO".
+        if upper == "PONG" {
+            return Ok(Self {
+                prefix: "PONG".to_string(),
+                has_vfo_b_modifier: false,
+                payload: String::new(),
+                raw: trimmed.to_string(),
+            });
+        }
 
         let prefix_len = if let Some(after_hash) = upper.strip_prefix('#') {
             if let Some(&p) = KNOWN_PREFIXES_4.iter().find(|&&p| upper.starts_with(p)) {
@@ -365,7 +376,7 @@ impl ElecraftMessage {
             Self::DataSubMode { vfo_b: true, .. } => q == "DT$" || q == "DT",
             Self::IfInfo(_) => q == "IF",
             Self::Identification(_) => q == "ID",
-            Self::TransmitStatus(_) => q == "TQ" || q == "TX",
+            Self::TransmitStatus(_) => q == "TQ" || q == "TQX" || q == "TX",
             Self::ReceiveVfo { .. } => q == "FR",
             Self::TransmitVfo { .. } => q == "FT",
             Self::AutoInfo(_) => q == "AI",
@@ -549,7 +560,7 @@ impl ElecraftCodec {
                 Ok(ElecraftMessage::IfInfo(info))
             }
             "ID" => Ok(ElecraftMessage::Identification(frame.payload.clone())),
-            "TQ" => match frame.payload.trim() {
+            "TQ" | "TQX" => match frame.payload.trim() {
                 "0" => Ok(ElecraftMessage::TransmitStatus(false)),
                 "1" => Ok(ElecraftMessage::TransmitStatus(true)),
                 _ => Err(ElecraftCodecError::MalformedFrame {
@@ -1278,5 +1289,33 @@ mod tests {
         // K3: używa formatu PCnnn;
         assert_eq!(ElecraftCat::set_power(5.0, 120.0, false, false), "PC005;");
         assert_eq!(ElecraftCat::set_power(100.0, 120.0, false, false), "PC100;");
+    }
+
+    #[test]
+    fn elecraft_codec_parses_pong_and_tqx_frames() {
+        let codec = ElecraftCodec::new();
+
+        let (pong_frame, _) = codec.decode_frame(b"PONG;").unwrap().unwrap();
+        assert_eq!(pong_frame.prefix, "PONG");
+        assert!(pong_frame.payload.is_empty());
+        let pong_msg = codec
+            .decode_message(&pong_frame, ElecraftProtocolFamily::K4)
+            .unwrap();
+        assert_eq!(pong_msg, ElecraftMessage::KeepAlive);
+
+        let (tqx0_frame, _) = codec.decode_frame(b"TQX0;").unwrap().unwrap();
+        assert_eq!(tqx0_frame.prefix, "TQX");
+        let tqx0_msg = codec
+            .decode_message(&tqx0_frame, ElecraftProtocolFamily::K4)
+            .unwrap();
+        assert_eq!(tqx0_msg, ElecraftMessage::TransmitStatus(false));
+        assert!(tqx0_msg.matches_query_prefix("TQX"));
+        assert!(tqx0_msg.matches_query_prefix("TQ"));
+
+        let (tqx1_frame, _) = codec.decode_frame(b"TQX1;").unwrap().unwrap();
+        let tqx1_msg = codec
+            .decode_message(&tqx1_frame, ElecraftProtocolFamily::K4)
+            .unwrap();
+        assert_eq!(tqx1_msg, ElecraftMessage::TransmitStatus(true));
     }
 }
