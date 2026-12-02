@@ -1,8 +1,8 @@
 # SPLogbook
 
 <p align="center">
-  <strong>Amateur radio logbook and station operating console</strong><br>
-  <em>Written in Rust with an immediate-mode <code>egui</code> interface</em>
+  <strong>Cross-platform amateur radio logbook and station operating console</strong><br>
+  <em>Offline-first desktop application written in Rust with <code>egui</code> and bundled SQLite</em>
 </p>
 
 <p align="center">
@@ -16,360 +16,324 @@
   <img src="https://img.shields.io/badge/i18n-7_Languages-cyan.svg" alt="7 languages">
 </p>
 
-<img width="1917" height="991" alt="SPLogbook main window" src="https://github.com/user-attachments/assets/465c5eda-739d-4191-ad17-c6cc89a39347" />
+<img width="1917" height="991" alt="SPLogbook main window" src="https://github.com/user-attachments/assets/465c5eda-739d-489e-ad17-c6cc89a39347" />
 
-SPLogbook is a cross-platform amateur radio logbook and station operating console for
-Windows and GNU/Linux. It combines QSO logging with transceiver and rotator control (CAT),
-digital-mode bridges, DX cluster, propagation, satellites, contests, award tracking and
-online QSL services in one dockable workspace.
+SPLogbook is a free, open-source (**GPL-3.0-or-later**) amateur radio logbook and station
+operating console for Windows and GNU/Linux (and buildable from source on macOS). It is
+designed around an **offline-first** single-crate Rust architecture using an immediate-mode
+`egui`/`eframe` interface and a bundled SQLite database in WAL mode. QSO logging, transceiver
+and rotator control, digital-mode bridges, DX cluster, band plans, propagation, satellites,
+contests, award tracking, and optional online QSL services live in one dockable workspace.
 
-- **Licence:** GNU General Public License v3.0 or later
+- **License:** GNU General Public License v3.0 or later ([`LICENSE`](LICENSE))
 - **Website:** [splogbook.org](https://splogbook.org)
 - **Languages:** English, Polish, German, Spanish, French, Italian, Russian
-- **Current stable release:** `1.4.0` (2026-11-27). See [`CHANGELOG.md`](CHANGELOG.md).
+- **Current release:** `1.4.0` — see [`CHANGELOG.md`](CHANGELOG.md)
 
 ---
 
 ## Contents
 
-1. [What is new in 1.4.0](#what-is-new-in-140)
-2. [Operating features](#operating-features)
-3. [Keyboard shortcuts](#keyboard-shortcuts)
-4. [Download and install](#download-and-install)
-5. [Upgrading](#upgrading)
-6. [Data, configuration and credentials](#data-configuration-and-credentials)
+1. [Key Capabilities](#key-capabilities)
+2. [Strengths](#strengths)
+3. [Limitations and Trade-offs](#limitations-and-trade-offs)
+4. [Keyboard Shortcuts](#keyboard-shortcuts)
+5. [Download and Install](#download-and-install)
+6. [Data, Configuration and Credentials](#data-configuration-and-credentials)
 7. [Local REST API](#local-rest-api)
-8. [Building from source and running the tests](#building-from-source-and-running-the-tests)
+8. [Building from Source and Testing](#building-from-source-and-testing)
 9. [Documentation](#documentation)
 10. [Contributing](#contributing)
-11. [Licence, data attribution and security](#licence-data-attribution-and-security)
-12. [Author and support](#author-and-support)
+11. [License, Attribution and Support](#license-attribution-and-support)
 
 ---
 
-## What is new in 1.4.0
+## Key Capabilities
 
-The full list, including the 1.3.0 changes, is in [`CHANGELOG.md`](CHANGELOG.md). The main
-user-visible changes:
+### Logbook, Awards and Data Integrity
 
-### Workspace and interface
+- **SQLite WAL storage** (bundled SQLite via `rusqlite`, never the system library) with
+  multiple independent journals, expression-indexed chronological sorting, virtualized and
+  panic-free pagination, undo/redo of deletions, and duplicate detection.
+- **Automated and manual backups** using the SQLite Online Backup API: periodic background
+  backups, on-exit backups, pre-migration fail-closed backups, unclean-shutdown recovery
+  backups, and in-app restore with staging and automatic rollback.
+- **Standards-compliant import/export:** ADIF 3.1.8 (lossless `qso_extra` preservation,
+  canonical `MODE`/`SUBMODE`, role-aware SOTA/POTA references, `QSL_RCVD=V` normalization,
+  `USERDEF` support), ADX, CSV, SOTA CSV V2, GPX, and Unicode vector PDF logbooks and A4 QSL
+  label sheets (with embedded TrueType font support).
+- **Award tracking:** DXCC, WAZ, WAS, WAE, IOTA, SOTA, POTA, WWFF, RDA, PGA, and SP awards
+  in a unified awards matrix, backed by user-managed reference data (`cty.dat`/`cty.csv`,
+  `MASTER.SCP`, regional rules, and user tables).
 
-- Six modules (contest, WSJT-X decodes, CW macros, statistics, awards, equipment) dock like
-  any other tile.
-- Up to 12 named workspace pages, each with its own layout, switched with
-  `Ctrl+PgUp` / `Ctrl+PgDn`, and a layout lock.
-- Nine menus organized around operating, a customizable toolbar, theme personalization
-  (accent colour with a contrast check, interface density) and a customizable status bar.
-  The TX/RX indicator and the frequency are always visible.
-- A band plan editor with a multi-band preview; the plan drives the band map and the mode
-  of cluster spots.
+### Radio Control (CAT), CW, Rotators and TX Safety
 
-### Operating
+- **Native CAT backends:** Icom CI-V (per-model power scaling, 5-byte and 6-byte BCD up to
+  10 GHz for IC-905, `IC-705`, `IC-7300`, `IC-7300MK2`, `IC-7610`, `IC-7760`, `IC-9700`,
+  `IC-2730E`, `IC-R8600`, `IC-706MKIIG`), Yaesu ASCII (`FT-891`, `FT-991A`, `FT-710`,
+  `FTDX10`, `FTDX101D/MP`, `FTDX3000`, `FT-450D`), Kenwood PC Control and KNS LAN (`TS-590S/SG`,
+  `TS-890S`, `TS-990S`), Elecraft (`K3/K3S/KX2/KX3`, `K4/K4D/K4HD` TCP), and FlexRadio
+  SmartSDR TCP/AutoDiscovery.
+- **External protocols and sharing:** Hamlib `rigctld` client, built-in Hamlib-compatible TCP
+  proxy server for sharing CAT with other applications, FLRig 2.0 XML-RPC, TCI 2.1 WebSocket,
+  and Hamlib `rotctld` rotator control.
+- **CW and audio:** K1EL WinKeyer (WK1–WK3), DTR/RTS serial keying, `rigctld` `send_morse`,
+  TCI `cw_macros`, FlexRadio SmartSDR CWX, F1–F8 macros, Enter Sends Message (ESM), audio
+  spectrum/waterfall with click-to-QSY, and a WAV voice keyer.
+- **RF/TX safety architecture:** Multi-radio `RigHub` with single-TX `TxArbiter` interlock, a
+  3-minute service-level transmit watchdog, non-toggle PTT (`Ctrl+Shift+F7` for PTT ON,
+  `Ctrl+F7` for PTT OFF) guarded by exact modifiers and input gates (text focus, IME, modal
+  dialogs, window focus loss), and emergency PTT OFF available in `Requesting`, `Releasing`,
+  and `Unknown` states.
 
-- **WSJT-X / JTDX both ways:** configurable UDP port and multicast group, a decodes window
-  with worked-before marks, Reply to a CQ and callsign highlighting in WSJT-X.
-- **CW:** real keying through a K1EL WinKeyer, DTR/RTS lines or rigctld `send_morse`, with
-  F1–F8 macros and Enter Sends Message in the contest window.
-- **Contests:** sessions with their own score, multipliers, dupes and Cabrillo 3.0 export.
-- **Cluster spots:** mode and split read from the comment, refreshed re-spots, new-mode and
-  worked badges, optional rotator turn, and spots on the SDR panorama (TCI, SmartSDR).
-- **Plugins:** new hooks and read-only functions, per-call limits and four new bundled
-  plugins.
+### Digital Bridges, DX Cluster, Band Plans, Propagation and Satellites
 
-### Data, translations and packages
+- **Digital mode bridges:** Bidirectional WSJT-X / JTDX UDP (unicast or multicast, worked-before
+  decodes, CQ reply, callsign highlighting), JS8Call TCP API, fldigi XML-RPC, and N1MM Logger+
+  UDP broadcast.
+- **DX cluster and band plans:** Telnet DX cluster with de-duplication, ATNO / new-band /
+  new-mode badges, split parsing, SDR panorama spots (TCI, SmartSDR), optional POTA activator
+  spots, and a multi-band IARU Region 1/2/3 band plan editor driving the band map and spot modes.
+- **Propagation and satellites:** Built-in VOACAP-lite HF path model (MUF/LUF/FOT, band-opening
+  matrix, grayline world map with embedded Natural Earth 110m vectors) and SGP4 satellite pass
+  tracking with Doppler CAT tuning and az/el rotator steering.
 
-- Every ADIF field survives import and export; likely duplicates are skipped on import.
-- Periodic database backups, restore from a backup inside the program and a checked backup
-  after an unexpected shutdown.
-- The interface, messages and manual are translated into all seven languages.
-- The AppImage, DEB, RPM and Flatpak are now release assets, published only after their CI
-  verification (see [Download and install](#download-and-install)).
+### Contests and Cabrillo 3.0
+
+- **15 verified contest rule families** with exchange validation, live scoring, rate meter,
+  dupe checks, multiplier matrices (including WAE entities and 6 regional multiplier tables),
+  and WWROF Cabrillo 3.0 export: SP DX, CQ WW CW/SSB, CQ WW RTTY, CQ WPX CW/SSB, CQ WPX RTTY,
+  CQ 160m CW/SSB, IARU HF, ARRL DX CW/SSB, WAG, Ukrainian DX, King of Spain CW/SSB, Helvetia,
+  EU HF Championship, Marconi Memorial HF CW, and All Asian DX CW/SSB.
+- **Fail-closed scoring:** 15 additional contest presets without complete verified tables remain
+  explicitly fail-closed (no invented points and no `CLAIMED-SCORE` emitted).
+
+### Online Integrations, Multi-Op LAN Sync, Plugins and Updates
+
+- **Optional online QSL services:** LoTW (via TQSL), eQSL, Club Log, QRZ.com, HamQTH, HRDLog,
+  Cloudlog, PSK Reporter, and WSPR, backed by journal-scoped lossless upload plans, durable
+  crash-recoverable upload checkpoints, strict no-redirect credential POSTs, and OS credential
+  storage (Windows Credential Manager / Linux Secret Service).
+- **Multi-Op LAN sync:** Encrypted TCP replication (XChaCha20-Poly1305 with Argon2id key
+  derivation and CSPRNG secret generation) for new QSOs over LAN/VPN.
+- **Extensibility and UI:** Sandboxed Rhai plugins (CPU/query/memory bounded, no direct
+  filesystem/network/process access) with HTTPS allow-listed SHA-256 catalog installs, embedded
+  loopback REST API + WebSocket stream, dockable multi-page workspace (`egui_dock`), Mini HUD,
+  command palette, WCAG AA themes, and 7 complete UI/manual languages with CLDR pluralization.
+- **Signed updates:** Ed25519 manifest-first verification, SHA-256/size binding, archive
+  hardening, and journaled transactional replacement with startup `HealthProof`.
 
 ---
 
-## Operating features
+## Strengths
 
-| Area | What SPLogbook does |
-|---|---|
-| **Logbook** | SQLite in WAL mode (bundled SQLite, never the system library), multiple journals, a virtualised and paginated log table with sorting, filtering and column presets, undo/redo of deletions, duplicate finder, ADIF 3.1.8 import/export, ADX and CSV export. |
-| **CAT and rotators** | Native CAT for Icom CI-V, Kenwood, Yaesu, Elecraft and FlexRadio (SmartSDR), plus Hamlib `rigctld`, FLRig (XML-RPC) and TCI (WebSocket). Multi-radio core with a single-TX interlock. Hamlib `rotctld` rotator control. A Hamlib-compatible CAT sharing server for other applications. WinKeyer CW keying. |
-| **PTT safety** | PTT is never bound to a single key. `Ctrl+Shift+F7` requests PTT ON and `Ctrl+F7` requests PTT OFF. Both are blocked during text editing, IME composition, in modal windows and without window focus; key repeat and key release never create a TX intent. |
-| **Digital modes** | WSJT-X / JTDX UDP bridge (port 2237), JS8Call TCP API (port 2442), FLDigi XML-RPC, N1MM Logger+ UDP broadcast (port 12060). |
-| **DX cluster** | Telnet cluster client with spot de-duplication, ATNO / new-band / new-mode highlighting, audible alerts, a band map and click-to-tune via CAT. |
-| **Propagation and solar** | Built-in VOACAP-lite HF model (MUF, LUF, FOT, reliability and band-opening matrix) fed by space weather data from HamQTH (SFI, SSN, A and K indices, X-ray flux); grayline status. |
-| **Satellites** | SGP4 orbit propagation from TLE data, pass tracking, Doppler correction through CAT and az/el rotator steering. |
-| **Contests** | Contest rules with exchange parsing, live score, rate meter, multiplier matrix and dupe warnings; Cabrillo 3.0 export whose claimed score matches the on-screen score. |
-| **Awards** | DXCC, WAZ, WAS, WAE, IOTA, SOTA, POTA, WWFF, RDA, PGA and SP award tracking in an awards matrix. |
-| **Online services** | LoTW (via TQSL), eQSL, Club Log, QRZ.com, HamQTH, HRDLog, Cloudlog, PSK Reporter and WSPR, with a shared upload scheduler (offline queue, backoff, rate limits) and a callbook cache. |
-| **Multi-Op LAN sync** | Host/peer QSO replication over LAN or VPN (TCP port 7373), encrypted with XChaCha20-Poly1305 using an Argon2id-derived key, with replay protection and bidirectional catch-up of the active journal. New QSOs only; edits and deletions are not propagated. |
-| **QSL** | QSL manager, QSL card designer and A4 vector PDF label sheets (Avery layouts). |
-| **Extensibility** | Sandboxed Rhai plugins (no filesystem, network or process access) with lifecycle hooks, a plugin catalogue with SHA-256-verified installs, an embedded REST API and a WebSocket event stream. |
-| **Workspace** | `egui_dock` workspace with floating windows, saved layout profiles, built-in presets and `.spws` layout export/import; command palette (`Ctrl+Shift+P`); built-in manual in all seven languages. |
-
-Native CAT architecture, PTT invariants and RF safety rules are described in
-[`Native CAT.md`](Native%20CAT.md).
+- **Offline-first, zero-telemetry desktop design:** Core logging, CAT, CW, contests, awards,
+  maps, propagation, and exports operate completely offline with no accounts, ads, or telemetry.
+- **Explicit RF and data-safety invariants:** Transmit arbitration, PTT gating, fail-closed
+  error handling, journal-scoped uploads, and SQLite online backups are enforced in code and
+  pinned by automated regression guards (`tests/security_guard.rs`, `tests/i18n_guard.rs`,
+  `tests/theme_guard.rs`).
+- **Predictable performance on large logs:** Bundled SQLite with expression indexes, in-memory
+  bit-parallel Super Check Partial (`MASTER.SCP`), background export/queue offloading, and
+  cached world-map/waterfall rendering keep UI latency low even at 200,000+ QSOs.
+- **Hardened supply chain:** Ed25519-signed release manifests, permanently enforced key
+  revocation, pinned CI toolchains and actions, and fail-closed Linux/Windows package verification.
 
 ---
 
-## Keyboard shortcuts
+## Limitations and Trade-offs
 
-Press `F1` in the application for the full list. Main bindings:
+SPLogbook makes deliberate engineering trade-offs and has known boundaries that operators should
+be aware of before deploying it at a station:
+
+- **No Hardware-in-the-Loop (HIL) or RF bench verification:** All CAT codecs, external protocol
+  clients, CW keyers, and PTT safety paths are verified **in software only** against official
+  manufacturer documentation and protocol test doubles (`HARDWARE_BEHAVIOUR_NOT_VERIFIED`).
+  The 10 HIL tests in `tests/cat_native_7.rs` remain `#[ignore = "hardware-in-the-loop"]`. Always
+  verify new station setups into a 50 Ω dummy load before connecting an antenna.
+- **Conservative contest coverage:** Only the 15 verified contest families compute scores and
+  emit `CLAIMED-SCORE`. Fifteen other contest presets (such as WAE DX QTC, ARRL Field Day,
+  RSGB IOTA, RDA, SAC, BARTG, NA RTTY Sprint, VHF/UHF, OK/OM DX, JIDX, and others) remain
+  intentionally fail-closed until their full scoring tables and UI workflows are implemented.
+- **Upstream external service constraints:**
+  - The legacy SOTAwatch activator spot endpoint is retired and disabled in the UI (POTA spots
+    remain active).
+  - HamQTH solar flux / K-index retrieval fails closed when upstream data is missing or invalid
+    rather than displaying placeholder numbers.
+  - LoTW (`lotwreport.adi`) and eQSL (`DownloadInBox.cfm`) download APIs require credentials in
+    query parameters per their official documentation; SPLogbook confines exposure using
+    `SecretUrl`, disabled redirects, and redacted errors, but cannot alter upstream protocols.
+- **Platform, packaging and hardware scope:**
+  - Prebuilt Linux packages require **x86_64, Linux kernel ≥ 7.0, and glibc ≥ 2.43** (Ubuntu
+    26.04 LTS, Fedora 45, Arch Linux, openSUSE Tumbleweed). Older ABI distributions such as
+    Debian 13 (glibc 2.41) and openSUSE Leap 16.1 (glibc 2.40) are not supported by prebuilt
+    binaries.
+  - There is no mobile app, no cloud-hosted logbook sync service, and macOS binaries are not
+    published by CI (source builds only).
+  - **Icom IC-706MKIIG** keeps TX, RIT, split frequency, and power disabled fail-closed because
+    its published manual does not document CI-V commands `0x1C`/`0x21`/`0x25`/`0x14`.
+  - **Flatpak** uses a minimal sandbox without `--device=all`; native serial CAT requires an
+    explicit user override or a host-side `rigctld` over TCP.
+  - **Updater boundaries:** File replacement is journaled and crash-recoverable, not power-loss
+    atomic (`NOT_POWER_LOSS_ATOMIC`); a failed delegated Windows rollback can require manual
+    operator intervention; Unix disk-space preflight reports `Unknown` rather than fabricating a
+    byte count.
+  - **Multi-Op LAN sync** replicates newly logged QSOs only; subsequent edits and deletions are
+    not replicated across peers.
+
+Full defect history and technical details are maintained in
+[`docs/KNOWN_ISSUES.md`](docs/KNOWN_ISSUES.md) and
+[`docs/HARDWARE_VALIDATION_MATRIX.md`](docs/HARDWARE_VALIDATION_MATRIX.md).
+
+---
+
+## Keyboard Shortcuts
+
+Press `F1` in the application for the full reference. Core bindings:
 
 | Shortcut | Context | Action |
 |---|---|---|
-| `Enter` | QSO form | Save the QSO |
-| `Esc` | QSO form | Clear the QSO form |
-| `F2` / `Ctrl+L` | Global | Save the QSO |
-| `F3` / `Ctrl+W` | Global / QSO form | Clear the QSO form |
-| `Ctrl+N` | Global | New QSO (clear the form) |
+| `Enter` / `F2` / `Ctrl+L` | QSO form / Global | Save the QSO |
+| `Esc` / `F3` / `Ctrl+W` / `Ctrl+N` | QSO form / Global | Clear the QSO form |
 | `F4` | Global | Callbook lookup for the entered callsign |
 | `F5` | Global | Reload the log table |
 | `F6` | Global | Send a DX cluster spot |
-| `Ctrl+Shift+F7` | Global | Request PTT ON through CAT (TX intent gate, see above) |
-| `Ctrl+F7` | Global | Request PTT OFF through CAT (always available while transmitting) |
+| `Ctrl+Shift+F7` | Global | Request PTT ON through CAT (guarded by input gates and `TxArbiter`) |
+| `Ctrl+F7` | Global | Request PTT OFF through CAT (emergency release, always available) |
 | `F8` | Global | Voice keyer |
 | `F11` | Global | Toggle full screen |
-| `F12` / `Ctrl+H` | Global | User manual |
-| `F1` | Global | Keyboard shortcut reference |
+| `F12` / `Ctrl+H` | Global | Built-in user manual |
+| `Ctrl+PgUp` / `Ctrl+PgDn` | Global | Switch workspace pages |
+| `Ctrl+D` / `Ctrl+B` / `Ctrl+M` / `Ctrl+K` | Global | Toggle DX cluster / band map / world map / CW terminal |
 | `Ctrl+F` | Global | Advanced log filter |
-| `Ctrl+D` / `Ctrl+B` / `Ctrl+M` | Global | DX cluster / band map / world map |
-| `Ctrl+K` | Global | CW keyer terminal |
-| `Ctrl+P` | Global | Station profiles |
+| `Ctrl+P` / `Ctrl+T` / `Ctrl+S` | Global | Station profiles / cycle theme / save configuration |
 | `Ctrl+E` / `Ctrl+I` | Global | CSV export / ADIF import |
-| `Ctrl+T` | Global | Cycle the colour theme |
-| `Ctrl+Z` / `Ctrl+Y` | Global | Undo / redo deleting QSOs |
-| `Ctrl+S` | Global | Save the station configuration |
-| `Ctrl+Shift+P` | Global | Command palette |
-| `Ctrl+Shift+S` | Global | Statistics |
+| `Ctrl+Z` / `Ctrl+Y` | Global | Undo / redo QSO deletions |
+| `Ctrl+Shift+P` / `Ctrl+Shift+S` | Global | Command palette / statistics |
 | `Ctrl+Q` | Global | Quit |
 
-`F7` on its own does nothing. In contest mode, `Enter` and `Esc` save and clear the contest
-entry.
+Bare `F7` is intentionally unbound and does nothing.
 
 ---
 
-## Download and install
+## Download and Install
 
-### Release assets
+### Release Assets
 
-Each GitHub release is produced by CI from its version tag. The
-[Releases](https://github.com/sp6ina/SPLogbook/releases) page carries exactly these files:
+Each tagged GitHub release on the [Releases](https://github.com/sp6ina/SPLogbook/releases) page
+publishes verified packages alongside `SHA256SUMS.txt`, `release-manifest.json`, and
+`release-manifest.json.sig` (Ed25519 signature):
 
-| File | Platform | Description |
+| Asset | Platform | Notes |
 |---|---|---|
-| `SPLogbook-Windows-x64-Setup-1.4.0.exe` | Windows x64 | Inno Setup per-user installer (no administrator rights) |
-| `SPLogbook-Windows-x64-MSI-1.4.0.msi` | Windows x64 | WiX MSI per-machine installer |
-| `SPLogbook-Windows-x64.zip` | Windows x64 | Portable archive |
-| `SPLogbook-Linux-x86_64.tar.gz` | Linux x86_64 | Portable archive |
-| `SPLogbook-Linux-x86_64.AppImage` | Linux x86_64 | AppImage (needs FUSE) |
-| `SPLogbook-Linux-amd64-1.4.0.deb` | Ubuntu 26.04 LTS | DEB package |
-| `SPLogbook-Linux-x86_64-1.4.0.rpm` | Fedora 45, openSUSE Tumbleweed | RPM package |
-| `SPLogbook-Linux-x86_64-1.4.0.flatpak` | Linux x86_64 | Flatpak bundle (`io.github.sp6ina.SPLogbook`) |
-| `SHA256SUMS.txt` | all | SHA-256 checksums of the eight packages |
-| `release-manifest.json` | all | Release manifest: version, commit, size and SHA-256 of each package |
-| `release-manifest.json.sig` | all | Ed25519 signature of the manifest |
+| `SPLogbook-Windows-x64-Setup-1.4.0.exe` | Windows 10/11 x64 | Inno Setup per-user installer (`%LOCALAPPDATA%\Programs\SPLogbook`, no admin rights) |
+| `SPLogbook-Windows-x64-MSI-1.4.0.msi` | Windows 10/11 x64 | WiX MSI per-machine installer (`C:\Program Files\SPLogbook`) |
+| `SPLogbook-Windows-x64.zip` | Windows 10/11 x64 | Portable archive (bundles Hamlib 4.7.2 and `splogbook-updater.exe`) |
+| `SPLogbook-Linux-x86_64.tar.gz` | Linux x86_64 | Portable archive (bundles Hamlib 4.7.2, no root required) |
+| `SPLogbook-Linux-x86_64.AppImage` | Linux x86_64 | AppImage (requires FUSE) |
+| `SPLogbook-Linux-amd64-1.4.0.deb` | Ubuntu 26.04 LTS | DEB package (`/opt/SPLogbook` + `/usr/bin/splogbook`) |
+| `SPLogbook-Linux-x86_64-1.4.0.rpm` | Fedora 45, openSUSE Tumbleweed | RPM package (`/opt/SPLogbook` + `/usr/bin/splogbook`) |
+| `SPLogbook-Linux-x86_64-1.4.0.flatpak` | Linux x86_64 | Flatpak bundle (`io.github.sp6ina.SPLogbook`, not on Flathub) |
 
-Every package is published only after all of its CI verification jobs have passed, and
-only from the files those jobs verified. The DEB, RPM, AppImage and Flatpak are not signed
-themselves; their integrity comes from `SHA256SUMS.txt` and the signed manifest.
-
-### Verifying a download
-
-Check the SHA-256 checksum of the file you downloaded:
+### Verifying a Download
 
 ```bash
+# Linux / macOS
 sha256sum -c --ignore-missing SHA256SUMS.txt
 ```
 
 ```powershell
+# Windows (compare output against SHA256SUMS.txt)
 Get-FileHash .\SPLogbook-Windows-x64-Setup-1.4.0.exe -Algorithm SHA256
 ```
 
-On Windows, compare the printed hash with the matching line in `SHA256SUMS.txt`.
-
-To check the signed manifest, build the verifier from the source tree of the same release:
+To verify the Ed25519 manifest signature offline against the embedded active release key
+`splogbook-release-2026-02` (fingerprint
+`2a6277b72d2a97236f344f1542a1c2868a74f71c9626a22dc1735919efeb2a4a`):
 
 ```bash
 cargo build --release --bin splogbook-signer
 ./target/release/splogbook-signer verify release-manifest.json release-manifest.json.sig
 ```
 
-Without a key argument, `verify` trusts only the release key built into SPLogbook,
-`splogbook-release-2026-02` (public-key fingerprint
-`2a6277b72d2a97236f344f1542a1c2868a74f71c9626a22dc1735919efeb2a4a`), and exits with an
-error when the signature does not match it. The key `splogbook-release-2026-01` is revoked
-and is always rejected. The built-in updater applies
-the same checks (manifest first, then platform, package type, file name, size and SHA-256)
-before it installs anything. The full specification is in
-[`docs/security/RELEASE_SECURITY.md`](docs/security/RELEASE_SECURITY.md).
-
-### Windows
-
-Requirements: Windows 10 or Windows 11, 64-bit.
-
-Install **one** of the following:
-
-- **Inno Setup installer (recommended):** run `SPLogbook-Windows-x64-Setup-1.4.0.exe`. It
-  installs per user into `%LOCALAPPDATA%\Programs\SPLogbook` without administrator rights.
-  Updating or uninstalling keeps your data.
-- **MSI:** `SPLogbook-Windows-x64-MSI-1.4.0.msi` installs per machine into
-  `C:\Program Files\SPLogbook` and needs elevation. It refuses to install when the per-user
-  Inno Setup installation is present.
-- **Portable ZIP:** extract `SPLogbook-Windows-x64.zip` into a folder and run
-  `SPLogbook.exe`.
-
-The ZIP bundles Hamlib 4.7.2 (`rigctld`, `rotctld`) in `hamlib\bin\` and the update helper
-`splogbook-updater.exe`. Details:
-[`installer/windows/inno/README.md`](installer/windows/inno/README.md),
-[`installer/windows/msi/README.md`](installer/windows/msi/README.md).
-
-### Linux
-
-Requirements:
-
-- x86_64, **Linux kernel 7.0 or newer** and **glibc 2.43 or newer**.
-- Supported distributions: **Ubuntu 26.04 LTS**, **Fedora 45**, **Arch Linux** and
-  **openSUSE Tumbleweed**. Debian 13 (glibc 2.41) and openSUSE Leap 16.1 (glibc 2.40) are
-  not supported.
-- X11 or Wayland.
-- For Linux credential storage, a running and unlocked Secret Service provider (for example
-  GNOME Keyring or KWallet).
-
-The policy is recorded in
-[`LINUX_SUPPORT_SNAPSHOT_1.3.0-alpha.1.md`](LINUX_SUPPORT_SNAPSHOT_1.3.0-alpha.1.md), a
-point-in-time record made during the `1.3.0-alpha.1` measurement.
-
-Portable archive:
+### Quick Install Commands (Linux)
 
 ```bash
-tar -xzf SPLogbook-Linux-x86_64.tar.gz
-cd SPLogbook
-./SPLogbook
-```
+# Portable archive
+tar -xzf SPLogbook-Linux-x86_64.tar.gz && cd SPLogbook && ./SPLogbook
 
-The archive contains the application, the updater, Hamlib 4.7.2 (`rigctld`, `rotctld` and
-`libhamlib`) and a desktop entry template in `assets/`. It needs no root privileges. For
-serial CAT and WinKeyer, add your user to the group that owns serial devices (`dialout` on
-Ubuntu, Fedora and openSUSE; `uucp` on Arch Linux), then log in again. Details:
-[`installer/linux/portable/README.md`](installer/linux/portable/README.md).
-
-### Linux distribution packages
-
-These packages are built from the portable archive by the scripts in `scripts/`, verified
-in CI on the pinned distribution images and attached to each GitHub release. Build commands
-are in [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md).
-
-Install or upgrade (check the file against `SHA256SUMS.txt` first):
-
-```bash
 # Ubuntu 26.04 LTS
 sudo apt install ./SPLogbook-Linux-amd64-1.4.0.deb
+
 # Fedora 45
 sudo dnf install ./SPLogbook-Linux-x86_64-1.4.0.rpm
-# openSUSE Tumbleweed (the package is not signed)
+
+# openSUSE Tumbleweed (unsigned RPM; verify SHA256SUMS.txt first)
 sudo zypper install --allow-unsigned-rpm ./SPLogbook-Linux-x86_64-1.4.0.rpm
+
 # AppImage
 chmod +x SPLogbook-Linux-x86_64.AppImage && ./SPLogbook-Linux-x86_64.AppImage
-# Flatpak (the runtime comes from Flathub; --reinstall upgrades an existing installation)
+
+# Flatpak
 flatpak --user install --reinstall ./SPLogbook-Linux-x86_64-1.4.0.flatpak
 ```
 
-The application updates itself only in the portable archive and the Windows installs. In
-the other formats the update window explains how to install the new release. A portable
-1.3.0 archive (ZIP or `tar.gz`) is upgraded to 1.4.0 by hand: extract the 1.4.0 archive into
-a new, empty folder (the log and the settings live outside the program folder and are kept).
-Self-update works from 1.4.0 to later 1.4.x releases.
+For serial CAT and WinKeyer on Linux, add your user to the serial device group (`dialout` on
+Ubuntu/Fedora/openSUSE, `uucp` on Arch) and log in again. See
+[`LINUX_SUPPORT_SNAPSHOT_1.3.0-alpha.1.md`](LINUX_SUPPORT_SNAPSHOT_1.3.0-alpha.1.md) and the
+per-format guides under [`installer/`](installer) for details.
 
-| Format | Script | Notes |
-|---|---|---|
-| DEB (Ubuntu 26.04 LTS) | `scripts/build_linux_deb.sh` | `/opt/SPLogbook` and the launcher `/usr/bin/splogbook`; [`installer/linux/deb/README.md`](installer/linux/deb/README.md) |
-| RPM (Fedora 45, openSUSE Tumbleweed) | `scripts/build_linux_rpm.sh` | same layout, private `libhamlib.so.4`; [`installer/linux/rpm/README.md`](installer/linux/rpm/README.md) |
-| AppImage | `scripts/build_linux_appimage.sh` | needs a working FUSE mount; [`installer/linux/appimage/README.md`](installer/linux/appimage/README.md) |
-| Flatpak (`io.github.sp6ina.SPLogbook`) | `scripts/build_linux_flatpak.sh` | sandboxed, not on Flathub; native serial CAT is unavailable by default; [`installer/linux/flatpak/README.md`](installer/linux/flatpak/README.md) |
+### Upgrading
 
-Installing, upgrading or removing any of these packages does not touch user data.
-
----
-
-## Upgrading
-
-### From v1.3.0
-
-- The configuration from 1.3.0 loads unchanged; new settings start with their defaults.
-- On the first start the database schema is migrated automatically. A verified backup of
-  the database is written to `backups/pre-migration/` before the migration; if the backup fails, the
-  migration does not start.
-
-### From v1.2.0
-
-`v1.2.0` is no longer supported, and 1.3.0 and later contain no compatibility code for its
-data:
-
-- Nothing is migrated automatically. A clean profile starts with an empty logbook.
-- To carry your log over, export it to ADIF in v1.2.0 and import the file in 1.4.0
-  (`Ctrl+I`).
-- Reference data (country files, DXCC attributes, regional rules, club memberships) is not
-  bundled any more. Download or import it from the application; it is stored under
-  `reference/` in the user data directory.
-- Re-enter service credentials if the application asks for them (see below).
+- **From `1.3.0`:** Configuration loads unchanged and database migrations run automatically
+  after a fail-closed pre-migration backup in `backups/pre-migration/`. Portable `1.3.0`
+  archives (ZIP / `tar.gz`) should be upgraded manually by extracting `1.4.0` into a clean
+  folder (user data is stored outside the program directory). In-app self-update works from
+  `1.4.0` onward for portable and Windows installs; DEB/RPM/AppImage/Flatpak are updated via
+  their respective package tools.
+- **From `1.2.0`:** Not supported for direct migration; export to ADIF in `1.2.0` and import
+  into `1.4.0` (`Ctrl+I`).
 
 ---
 
-## Data, configuration and credentials
+## Data, Configuration and Credentials
 
-| | Windows | Linux |
+| Data | Windows | Linux |
 |---|---|---|
-| Configuration | `%APPDATA%\SPLogbook\` | `$XDG_CONFIG_HOME/splogbook` (default `~/.config/splogbook`) |
-| Logbook database | `%APPDATA%\SPLogbook\databases\default_log.db` | `$XDG_DATA_HOME/splogbook/databases/default_log.db` (default `~/.local/share/splogbook`) |
+| Configuration | `%APPDATA%\SPLogbook\` | `$XDG_CONFIG_HOME/splogbook` (`~/.config/splogbook`) |
+| Logbook database | `%APPDATA%\SPLogbook\databases\default_log.db` | `$XDG_DATA_HOME/splogbook/databases/default_log.db` |
 | Reference data | `%APPDATA%\SPLogbook\reference\` | `$XDG_DATA_HOME/splogbook/reference/` |
 
-- User data is kept outside the program directory. Installers, the updater and
-  uninstallers leave it in place.
-- Service passwords, API keys, the LAN sync secret and the local REST API key are kept in the
-  operating system credential store (Windows Credential Manager or a Linux Secret Service
-  provider), not in `station_config.json`. Existing plaintext credentials move into the store
-  on first launch. If the move or access fails, startup stops with an error and the original
-  configuration is left unchanged.
-- Copying a configuration to another computer does not copy its credentials. Clear the
-  `secret_store_id` value in the copied JSON file and enter the credentials again. Older
-  plaintext copies or backups of `station_config.json` stay sensitive until you delete them.
-- Backup and recovery of the SQLite database are described in
-  [`docs/DATABASE_BACKUP_RECOVERY.md`](docs/DATABASE_BACKUP_RECOVERY.md).
+User data always lives outside the installation directory and is never removed by installers,
+updaters, or uninstallers. Service credentials, LAN sync secrets, and the local REST API key are
+stored in the operating system credential store (Windows Credential Manager or a running Linux
+Secret Service provider), not in `station_config.json`. Backup and recovery procedures are
+documented in [`docs/DATABASE_BACKUP_RECOVERY.md`](docs/DATABASE_BACKUP_RECOVERY.md).
 
 ---
 
 ## Local REST API
 
-The embedded Axum server listens on the loopback address `127.0.0.1:8420` by default and
-accepts browser requests only from loopback origins. Every endpoint except
-`/api/v1/status` and `/api/v1/endpoints` requires the API key, sent as the `X-Api-Key`
-header or as `Authorization: Bearer`; the key is shown and can be regenerated in the
-application settings. `GET /api/v1/endpoints` returns the
-full catalogue. Main groups:
+An embedded Axum server listens on `127.0.0.1:8420` by default (loopback origins only). All
+endpoints except `/api/v1/status` and `/api/v1/endpoints` require `X-Api-Key` or
+`Authorization: Bearer`:
 
 | Endpoints | Purpose |
 |---|---|
-| `GET /api/v1/status`, `GET /api/v1/endpoints` | health, version and endpoint catalogue (public) |
-| `GET/POST /api/v1/qsos`, `GET/PUT/DELETE /api/v1/qsos/{id}`, `GET /api/v1/qsos/callsign/{call}` | QSO list, create, read, update, delete, worked-before and dupe check |
-| `GET /api/v1/lookup/{call}` | DXCC entity, zones, award needs and club memberships |
+| `GET /api/v1/status`, `GET /api/v1/endpoints` | Health, version, and full endpoint catalog (public) |
+| `GET/POST /api/v1/qsos`, `GET/PUT/DELETE /api/v1/qsos/{id}`, `GET /api/v1/qsos/callsign/{call}` | QSO CRUD, worked-before, and dupe checks |
+| `GET /api/v1/lookup/{call}` | DXCC entity, zones, award needs, and club memberships |
 | `GET /api/v1/adif/export`, `POST /api/v1/adif/import` | ADIF export and batch import |
-| `GET/POST /api/v1/rig`, `/api/v1/rigs/...` | CAT state and control for one or more radios |
-| `GET /api/v1/awards`, `/api/v1/journals`, `/api/v1/stats`, `/api/v1/cluster/spots` | awards, journals, statistics and cluster spots |
+| `GET/POST /api/v1/rig`, `/api/v1/rigs/...` | Multi-radio CAT state and control |
+| `GET /api/v1/awards`, `/api/v1/journals`, `/api/v1/stats`, `/api/v1/cluster/spots` | Awards, journals, statistics, and cluster spots |
 | `GET /api/v1/ws` | WebSocket stream of application events |
-
-QSOs created through the API go through the same ingest pipeline as the QSO form.
-
-```bash
-curl http://127.0.0.1:8420/api/v1/status
-curl -H "X-Api-Key: <YOUR_API_KEY>" "http://127.0.0.1:8420/api/v1/lookup/DL1ABC"
-```
 
 ---
 
-## Building from source and running the tests
+## Building from Source and Testing
 
-Requirements: Rust **1.99.0** or newer (edition 2024). `rusqlite` is always built with the
-bundled SQLite.
+Requirements: **Rust 1.99.0** or newer (edition 2024). `rusqlite` always compiles with bundled
+SQLite.
 
 ### Windows
 
@@ -391,44 +355,24 @@ cd SPLogbook
 cargo build --release
 ```
 
-The binaries are `target/release/SPLogbook.exe` on Windows and `target/release/SPLogbook`
-on Linux. Toolchain pins, packaging commands and the git workflow are in
-[`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md).
-
-### Tests
-
-The canonical baseline command is:
+### Verification and Test Baseline
 
 ```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-targets -j 1 -- --skip powershell_real_execution_full_cycle_success
+cargo audit --deny warnings --no-yanked
 ```
 
-The `--skip` filter applies only to local interactive Windows hosts, where that one test can
-block on a security prompt; CI runs it unfiltered. Last measured baseline (counters are kept
-in [`docs/VERIFICATION_BASELINE.md`](docs/VERIFICATION_BASELINE.md)):
+Canonical measured baseline (see [`docs/VERIFICATION_BASELINE.md`](docs/VERIFICATION_BASELINE.md)
+for per-suite details and measurement dates):
 
 - **Total Registered Tests**: 4158
 - **Total Executed Tests**: 4147
 - **Total Passed Tests**: 4147
 - **Total Failed Tests**: 0
-- **Total Ignored Tests**: 10 (all hardware-in-the-loop)
-- **Total Filtered Tests**: 1 (the host-limited test above; CI runs it unfiltered)
-
-Static checks used before every change:
-
-```bash
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-```
-
-### Hardware-in-the-loop tests
-
-The 10 tests in `tests/cat_native_7.rs` marked `#[ignore = "hardware-in-the-loop"]` key a
-real transmitter. They never run in CI or in the baseline, and hardware validation
-(NATIVE-7B) has not been executed. Run them only on a laboratory bench with a 50 Ω dummy
-load, never on a station connected to an antenna. Requirements and RF safety rules are in
-[`Native CAT.md`](Native%20CAT.md) and
-[`docs/HARDWARE_VALIDATION_MATRIX.md`](docs/HARDWARE_VALIDATION_MATRIX.md).
+- **Total Ignored Tests**: 10 (all `#[ignore = "hardware-in-the-loop"]` in `tests/cat_native_7.rs`)
+- **Total Filtered Tests**: 1 (host-limited interactive Windows test; CI runs unfiltered)
 
 ---
 
@@ -436,66 +380,56 @@ load, never on a station connected to an antenna. Requirements and RF safety rul
 
 | Document | Contents |
 |---|---|
-| [`CHANGELOG.md`](CHANGELOG.md) | release history |
-| [`CONTRIBUTING.md`](CONTRIBUTING.md) | contribution workflow, required checks, test and code rules |
-| [`SECURITY.md`](SECURITY.md) | security policy, vulnerability reporting and updater guarantees |
-| [`docs/DOCUMENTATION_INDEX.md`](docs/DOCUMENTATION_INDEX.md) | index of every tracked document |
-| [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) | toolchain pins, build, test and packaging commands, git workflow |
-| [`docs/VERIFICATION_BASELINE.md`](docs/VERIFICATION_BASELINE.md) | verified test counters and dependency-audit state |
-| [`docs/ROADMAP.md`](docs/ROADMAP.md) | delivered milestones and planned work |
-| [`docs/KNOWN_ISSUES.md`](docs/KNOWN_ISSUES.md) | open defects and open decisions |
-| [`docs/architecture/ARCHITECTURE.md`](docs/architecture/ARCHITECTURE.md) | module map, data flows, security boundaries |
-| [`docs/architecture/DECISIONS.md`](docs/architecture/DECISIONS.md) | architectural decision records |
-| [`docs/architecture/THEMES.md`](docs/architecture/THEMES.md) | theme and semantic palette architecture |
-| [`docs/SECURITY_PROCESS.md`](docs/SECURITY_PROCESS.md) | dependency-audit policy, key handling, fail-closed rules |
-| [`docs/security/RELEASE_SECURITY.md`](docs/security/RELEASE_SECURITY.md) | release supply chain and update trust specification |
-| [`docs/security/SECURITY_KEY_ROTATION.md`](docs/security/SECURITY_KEY_ROTATION.md) | key rotation runbook |
-| [`docs/DATABASE_BACKUP_RECOVERY.md`](docs/DATABASE_BACKUP_RECOVERY.md) | SQLite backup, restore and recovery |
-| [`docs/HARDWARE_VALIDATION_MATRIX.md`](docs/HARDWARE_VALIDATION_MATRIX.md) | CAT protocol knowledge and hardware requirements |
-| [`Native CAT.md`](Native%20CAT.md) | native CAT architecture, PTT invariants, HIL and RF safety |
+| [`CHANGELOG.md`](CHANGELOG.md) | Public release history |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Contribution workflow, required checks, and code rules |
+| [`SECURITY.md`](SECURITY.md) | Security policy, private reporting, and update trust guarantees |
+| [`docs/DOCUMENTATION_INDEX.md`](docs/DOCUMENTATION_INDEX.md) | Complete index of every tracked Markdown document |
+| [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) | Toolchain pins, build/test/packaging commands, git workflow |
+| [`docs/VERIFICATION_BASELINE.md`](docs/VERIFICATION_BASELINE.md) | Canonical test counters and dependency-audit state |
+| [`docs/ROADMAP.md`](docs/ROADMAP.md) | Delivered milestones, closed risks, and open items |
+| [`docs/KNOWN_ISSUES.md`](docs/KNOWN_ISSUES.md) | Open limitations, decisions, and defect history |
+| [`docs/architecture/ARCHITECTURE.md`](docs/architecture/ARCHITECTURE.md) | Module map, data flows, and security boundaries |
+| [`docs/architecture/DECISIONS.md`](docs/architecture/DECISIONS.md) | Architecture Decision Records (ADRs) and invariants |
+| [`docs/architecture/THEMES.md`](docs/architecture/THEMES.md) | Semantic palette, WCAG contrast, and theme guard |
+| [`docs/SECURITY_PROCESS.md`](docs/SECURITY_PROCESS.md) | Maintainer security process, audit policy, and fail-closed rules |
+| [`docs/security/RELEASE_SECURITY.md`](docs/security/RELEASE_SECURITY.md) | Release supply chain, Ed25519 manifest trust, and updater design |
+| [`docs/security/SECURITY_KEY_ROTATION.md`](docs/security/SECURITY_KEY_ROTATION.md) | Key rotation runbook and SEC-001 incident record |
+| [`docs/DATABASE_BACKUP_RECOVERY.md`](docs/DATABASE_BACKUP_RECOVERY.md) | SQLite backup, integrity validation, restore, and recovery |
+| [`docs/HARDWARE_VALIDATION_MATRIX.md`](docs/HARDWARE_VALIDATION_MATRIX.md) | CAT protocol conformance matrix and hardware/HIL requirements |
+| [`docs/ADIF_AWARD_REFERENCES.md`](docs/ADIF_AWARD_REFERENCES.md) | Role-aware SOTA/POTA ADIF mapping contract |
+| [`docs/LOTW_EQSL_CONTRACT.md`](docs/LOTW_EQSL_CONTRACT.md) | Official ADIF 3.1.8, LoTW/TQSL, and eQSL.cc contract register |
+| [`docs/UPLOAD_SELECTION.md`](docs/UPLOAD_SELECTION.md) | Journal-scoped upload selection, batching, and checkpoints |
+| [`Native CAT.md`](Native%20CAT.md) | Native CAT architecture, PTT invariants, and RF safety |
 | [`LINUX_SUPPORT_SNAPSHOT_1.3.0-alpha.1.md`](LINUX_SUPPORT_SNAPSHOT_1.3.0-alpha.1.md) | Linux kernel/glibc policy and supported distributions |
-| [`locales/README.md`](locales/README.md) | translation catalogue and how to add strings |
-| [`installer/`](installer) | per-format packaging documentation for Windows and Linux |
+| [`locales/README.md`](locales/README.md) | Translation catalogs, pluralization, and `i18n_guard` |
+| [`installer/`](installer) | Per-format Windows and Linux packaging documentation |
 
 ---
 
 ## Contributing
 
-Issue reports and pull requests are welcome. Before opening a pull request:
-
-1. Read [`CONTRIBUTING.md`](CONTRIBUTING.md).
-2. Run the test baseline and the static checks listed above; all must pass.
-3. Do not change dependencies or `Cargo.lock` as a side effect of another change.
-4. Report security problems privately as described in [`SECURITY.md`](SECURITY.md), not in a
-   public issue.
+Bug reports and pull requests are welcome. Read [`CONTRIBUTING.md`](CONTRIBUTING.md) before
+submitting changes, run the full static and test baseline, keep dependency changes isolated to
+dedicated security updates, and report security vulnerabilities privately as described in
+[`SECURITY.md`](SECURITY.md).
 
 ---
 
-## Licence, data attribution and security
+## License, Attribution and Support
 
-- SPLogbook is licensed under the **GNU General Public License v3.0 or later**. See
-  [`LICENSE`](LICENSE).
-- World map land outlines: **Natural Earth 110m Land**, public domain,
-  [naturalearthdata.com](https://www.naturalearthdata.com/). The data is embedded as
+- Licensed under the **GNU General Public License v3.0 or later** ([`LICENSE`](LICENSE)).
+- World map coastlines: **Natural Earth 110m Land** (public domain,
+  [naturalearthdata.com](https://www.naturalearthdata.com/)), embedded as
   `assets/maps/ne_110m_land.bin`.
-- The Windows ZIP and the Linux archive bundle Hamlib 4.7.2, distributed under its own
-  licence (LGPL/GPL).
-- Security policy and reporting: [`SECURITY.md`](SECURITY.md). Release signing and update
-  trust: [`docs/security/RELEASE_SECURITY.md`](docs/security/RELEASE_SECURITY.md).
+- Windows ZIP and Linux portable archives bundle **Hamlib 4.7.2** under its own LGPL/GPL
+  license.
 
----
+**Author:** Mariusz Woźniak (SP6INA) — [splogbook.org](https://splogbook.org) ·
+[contact@splogbook.org](mailto:contact@splogbook.org) ·
+[SP6INA on QRZ.com](https://www.qrz.com/db/SP6INA) ·
+[@sp6ina](https://github.com/sp6ina)
 
-## Author and support
-
-**Mariusz Woźniak (SP6INA)**
-
-- E-mail: [contact@splogbook.org](mailto:contact@splogbook.org)
-- Website: [splogbook.org](https://splogbook.org)
-- QRZ: [SP6INA on QRZ.com](https://www.qrz.com/db/SP6INA)
-- GitHub: [@sp6ina](https://github.com/sp6ina)
-
-SPLogbook is free software with no advertising, telemetry or paid tiers. If you want to
-support its development, you can
-[buy the author a coffee at buycoffee.to/sp6ina](https://buycoffee.to/sp6ina).
+SPLogbook is free software with no advertising, telemetry, or paid tiers. If you want to support
+its development, you can [buy the author a coffee](https://buycoffee.to/sp6ina).
 
 73 de SP6INA
