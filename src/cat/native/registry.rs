@@ -671,6 +671,150 @@ pub static YAESU_FTDX10: RigModelProfile = RigModelProfile {
     safe_poll_commands: &["read_freq", "read_mode", "read_smeter", "read_ptt"],
 };
 
+/// Yaesu FTDX101D — dwuodbiornikowy transceiver HF/50MHz o mocy 100 W (9 cyfr FA).
+pub static YAESU_FTDX101D: RigModelProfile = RigModelProfile {
+    model_id: "FTDX101D",
+    name: "Yaesu FTDX101D",
+    vendor: RigVendor::Yaesu,
+    default_baud_rate: 38400,
+    supported_baud_rates: &[4800, 9600, 19200, 38400, 115_200],
+    default_ci_v_address: None,
+    frequency_bytes: 9,
+    capabilities: RigCapabilities {
+        frequency: true,
+        mode: true,
+        passband: true,
+        split: true,
+        split_frequency: true,
+        ptt: true,
+        vfo: true,
+        rit: true,
+        xit: true,
+        power: false,
+        s_meter: false,
+        spots: false,
+    },
+    extended_capabilities: NativeRigCapabilities {
+        dualwatch: true,
+        main_sub_tracking: true,
+        transceive_broadcast: true,
+        attenuator: true,
+        preamp: true,
+        antenna_select: true,
+        filter_width: true,
+        noise_reduction: true,
+    },
+    safe_poll_commands: &["read_freq", "read_mode", "read_smeter", "read_ptt"],
+};
+
+/// Yaesu FTDX101MP — dwuodbiornikowy transceiver HF/50MHz o mocy 200 W (9 cyfr FA).
+pub static YAESU_FTDX101MP: RigModelProfile = RigModelProfile {
+    model_id: "FTDX101MP",
+    name: "Yaesu FTDX101MP",
+    vendor: RigVendor::Yaesu,
+    default_baud_rate: 38400,
+    supported_baud_rates: &[4800, 9600, 19200, 38400, 115_200],
+    default_ci_v_address: None,
+    frequency_bytes: 9,
+    capabilities: RigCapabilities {
+        frequency: true,
+        mode: true,
+        passband: true,
+        split: true,
+        split_frequency: true,
+        ptt: true,
+        vfo: true,
+        rit: true,
+        xit: true,
+        power: true,
+        s_meter: false,
+        spots: false,
+    },
+    extended_capabilities: NativeRigCapabilities {
+        dualwatch: true,
+        main_sub_tracking: true,
+        transceive_broadcast: true,
+        attenuator: true,
+        preamp: true,
+        antenna_select: true,
+        filter_width: true,
+        noise_reduction: true,
+    },
+    safe_poll_commands: &["read_freq", "read_mode", "read_smeter", "read_ptt"],
+};
+
+/// Yaesu FTDX3000 — transceiver HF/50MHz o mocy 100 W z 8-cyfrowym formatem FA.
+pub static YAESU_FTDX3000: RigModelProfile = RigModelProfile {
+    model_id: "FTDX3000",
+    name: "Yaesu FTDX3000",
+    vendor: RigVendor::Yaesu,
+    default_baud_rate: 38400,
+    supported_baud_rates: &[4800, 9600, 19200, 38400],
+    default_ci_v_address: None,
+    frequency_bytes: 8,
+    capabilities: RigCapabilities {
+        frequency: true,
+        mode: true,
+        passband: true,
+        split: true,
+        split_frequency: true,
+        ptt: true,
+        vfo: true,
+        rit: true,
+        xit: true,
+        power: false,
+        s_meter: false,
+        spots: false,
+    },
+    extended_capabilities: NativeRigCapabilities {
+        dualwatch: false,
+        main_sub_tracking: false,
+        transceive_broadcast: true,
+        attenuator: true,
+        preamp: true,
+        antenna_select: true,
+        filter_width: true,
+        noise_reduction: true,
+    },
+    safe_poll_commands: &["read_freq", "read_mode", "read_smeter", "read_ptt"],
+};
+
+/// Yaesu FT-450D — kompaktowy transceiver HF/50MHz o mocy 100 W z 8-cyfrowym formatem FA.
+pub static YAESU_FT450D: RigModelProfile = RigModelProfile {
+    model_id: "FT-450D",
+    name: "Yaesu FT-450D",
+    vendor: RigVendor::Yaesu,
+    default_baud_rate: 38400,
+    supported_baud_rates: &[4800, 9600, 19200, 38400],
+    default_ci_v_address: None,
+    frequency_bytes: 8,
+    capabilities: RigCapabilities {
+        frequency: true,
+        mode: true,
+        passband: false,
+        split: true,
+        split_frequency: true,
+        ptt: true,
+        vfo: true,
+        rit: true,
+        xit: true,
+        power: false,
+        s_meter: false,
+        spots: false,
+    },
+    extended_capabilities: NativeRigCapabilities {
+        dualwatch: false,
+        main_sub_tracking: false,
+        transceive_broadcast: true,
+        attenuator: true,
+        preamp: true,
+        antenna_select: false,
+        filter_width: false,
+        noise_reduction: true,
+    },
+    safe_poll_commands: &["read_freq", "read_mode", "read_smeter", "read_ptt"],
+};
+
 /// Wszystkie oficjalnie zarejestrowane profile.
 pub static ALL_PROFILES: &[&RigModelProfile] = &[
     &ICOM_IC7300,
@@ -691,6 +835,10 @@ pub static ALL_PROFILES: &[&RigModelProfile] = &[
     &YAESU_FT991A,
     &YAESU_FT710,
     &YAESU_FTDX10,
+    &YAESU_FTDX101D,
+    &YAESU_FTDX101MP,
+    &YAESU_FTDX3000,
+    &YAESU_FT450D,
     &ELECRAFT_K3,
     &ELECRAFT_K3S,
     &ELECRAFT_KX2,
@@ -1002,9 +1150,10 @@ mod tests {
             Some("IC-7300MK2"),
             "IC-7300MK2 must resolve to its own profile, not IC-7300"
         );
-        assert!(
-            find_profile_by_model("FTDX101D").is_none(),
-            "FTDX101D must not resolve to FTDX10"
+        assert_eq!(
+            find_profile_by_model("FTDX101D").map(|p| p.model_id),
+            Some("FTDX101D"),
+            "FTDX101D must resolve to its own profile, not FTDX10"
         );
         assert_eq!(
             find_profile_by_model("FLEX-6700R")

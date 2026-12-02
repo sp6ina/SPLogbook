@@ -404,3 +404,80 @@ fn icom_profiles_power_scaling_6byte_bcd_and_mode_support() {
     assert!(!IcomCiVCodec::supports_data_mode("IC-R8600"));
     assert!(!IcomCiVCodec::supports_data_mode("IC-2730E"));
 }
+
+#[test]
+fn yaesu_st_split_8digit_fa_clarifier_offsets_and_modes() {
+    use splogbook::cat::native::registry::{
+        YAESU_FT450D, YAESU_FTDX101D, YAESU_FTDX101MP, YAESU_FTDX3000, find_profile_by_model,
+    };
+    use splogbook::cat::native::yaesu::codec::YaesuCat;
+
+    for model in ["FT-891", "FT-710", "FTDX10", "FTX-1"] {
+        assert_eq!(YaesuCat::read_split_for_model(model), ("ST;", "ST"));
+        assert_eq!(YaesuCat::set_split_for_model(model, true), Some("ST1;"));
+        assert_eq!(YaesuCat::set_split_for_model(model, false), Some("ST0;"));
+    }
+    assert_eq!(YaesuCat::parse_split_resp("ST1;"), Some(true));
+    assert_eq!(YaesuCat::parse_split_resp("ST0;"), Some(false));
+    assert_eq!(YaesuCat::parse_split_resp("FT3;"), Some(true));
+    assert_eq!(YaesuCat::parse_split_resp("FT2;"), Some(false));
+
+    // Missing profiles and 8-digit vs 9-digit FA formatting
+    assert_eq!(
+        find_profile_by_model("FTDX101D").map(|p| p.model_id),
+        Some("FTDX101D")
+    );
+    assert_eq!(
+        find_profile_by_model("FTDX101MP").map(|p| p.max_power_watts()),
+        Some(200.0)
+    );
+    assert_eq!(YAESU_FTDX101D.frequency_bytes, 9);
+    assert_eq!(YAESU_FTDX101MP.frequency_bytes, 9);
+    assert_eq!(YAESU_FTDX3000.frequency_bytes, 8);
+    assert_eq!(YAESU_FT450D.frequency_bytes, 8);
+
+    assert_eq!(
+        YaesuCat::format_freq_checked(false, 14_074_000, YAESU_FTDX3000.frequency_digits()),
+        Some("FA14074000;".to_string())
+    );
+    assert_eq!(
+        YaesuCat::format_freq_checked(false, 14_074_000, YAESU_FT450D.frequency_digits()),
+        Some("FA14074000;".to_string())
+    );
+    assert_eq!(
+        YaesuCat::format_freq_checked(false, 14_074_000, YAESU_FTDX101MP.frequency_digits()),
+        Some("FA014074000;".to_string())
+    );
+    for model in ["FTDX101D", "FTDX101MP", "FTDX3000", "FT-450D"] {
+        assert_eq!(YaesuCat::set_split_for_model(model, true), Some("FT1;"));
+        assert_eq!(YaesuCat::set_split_for_model(model, false), Some("FT0;"));
+    }
+
+    // Clarifier RIT/XIT offsets
+    assert_eq!(
+        YaesuCat::set_clarifier_offset_cmds(150),
+        vec!["RC;".to_string(), "RU0150;".to_string()]
+    );
+    assert_eq!(
+        YaesuCat::set_clarifier_offset_cmds(-250),
+        vec!["RC;".to_string(), "RD0250;".to_string()]
+    );
+    assert_eq!(
+        YaesuCat::set_clarifier_offset_cmds(0),
+        vec!["RC;".to_string()]
+    );
+
+    // Mode F (DATA-FM-N) and A (DATA-FM)
+    assert_eq!(
+        YaesuCat::set_mode_for_model("FT-710", "DATA-FM-N"),
+        Some("MD0F;".to_string())
+    );
+    assert_eq!(
+        YaesuCat::map_mode_code_for_model("FTDX10", 'F'),
+        Some("DATA-FM-N")
+    );
+    assert_eq!(
+        YaesuCat::map_mode_code_for_model("FT-891", 'A'),
+        Some("DATA-FM")
+    );
+}

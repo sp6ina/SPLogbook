@@ -275,6 +275,7 @@ impl YaesuCat {
                     return None;
                 }
             }
+            "DATA-FM-N" => 'F',
             _ => return None,
         };
         Some(format!("MD0{code};"))
@@ -307,14 +308,43 @@ impl YaesuCat {
         if enabled { "FT1;" } else { "FT0;" }
     }
 
+    /// Czy dany model używa komendy `ST` dla trybu Split.
+    pub fn uses_st_split(model_id: &str) -> bool {
+        matches!(model_id, "FT-891" | "FT-710" | "FTDX10" | "FTX-1")
+    }
+
     /// Modelowa komenda SPLIT. `ST` jest udokumentowane dla FT-891/FT-710/FTDX10/FTX-1,
-    /// a FT-991A przełącza nadajnik między VFO-A i VFO-B komendą `FT2`/`FT3`.
+    /// FT-991A używa `FT2`/`FT3`, a FTDX101D/MP, FTDX3000 i FT-450D używają `FT0`/`FT1`.
     pub fn set_split_for_model(model_id: &str, enabled: bool) -> Option<&'static str> {
         match model_id {
             "FT-991A" => Some(if enabled { "FT3;" } else { "FT2;" }),
             "FT-891" | "FT-710" | "FTDX10" | "FTX-1" => Some(if enabled { "ST1;" } else { "ST0;" }),
+            "FTDX101D" | "FTDX101MP" | "FTDX3000" | "FT-450D" => {
+                Some(if enabled { "FT1;" } else { "FT0;" })
+            }
             _ => None,
         }
+    }
+
+    /// Polecenie i oczekiwany prefiks odpowiedzi odczytu stanu Split dla modelu.
+    pub fn read_split_for_model(model_id: &str) -> (&'static str, &'static str) {
+        if Self::uses_st_split(model_id) {
+            ("ST;", "ST")
+        } else {
+            ("FT;", "FT")
+        }
+    }
+
+    /// Zwraca sekwencję komend czyszczących i ustawiających offset clarifiera (RIT/XIT) ±9999 Hz.
+    pub fn set_clarifier_offset_cmds(hz: i32) -> Vec<String> {
+        let clamped = hz.clamp(-9999, 9999);
+        let mut cmds = vec!["RC;".to_string()];
+        if clamped > 0 {
+            cmds.push(format!("RU{clamped:04};"));
+        } else if clamped < 0 {
+            cmds.push(format!("RD{:04};", clamped.unsigned_abs()));
+        }
+        cmds
     }
 
     /// Polecenie odczytu stanu Split.
@@ -354,6 +384,7 @@ impl YaesuCat {
             'C' => Some("DATA-U"),
             'D' => Some("AM-N"),
             'E' => Some("PSK"),
+            'F' => Some("DATA-FM-N"),
             _ => None,
         }
     }
@@ -412,6 +443,7 @@ impl YaesuCat {
                 'C' => Some("DATA-U"),
                 'D' => Some("AM-N"),
                 'E' => Some("PSK"),
+                'F' => Some("DATA-FM-N"),
                 _ => None,
             }
         } else {
@@ -475,13 +507,21 @@ impl YaesuCat {
         }
     }
 
-    /// Parsuje odpowiedź na odczyt Split (`FT0;` -> OFF, `FT1;` -> ON).
+    /// Parsuje odpowiedź na odczyt Split (`FT0;`/`FT2;` -> OFF, `FT1;`/`FT3;` -> ON;
+    /// dla rodziny `ST`: `ST0;` -> OFF, `ST1;` -> ON).
     pub fn parse_split_resp(resp: &str) -> Option<bool> {
         let trimmed = resp.trim();
+        if let Some(body) = trimmed.strip_prefix("ST") {
+            return match body.trim_end_matches(';').trim() {
+                "0" => Some(false),
+                "1" => Some(true),
+                _ => None,
+            };
+        }
         let body = trimmed.strip_prefix("FT")?.trim_end_matches(';').trim();
         match body {
-            "0" => Some(false),
-            "1" => Some(true),
+            "0" | "2" => Some(false),
+            "1" | "3" => Some(true),
             _ => None,
         }
     }

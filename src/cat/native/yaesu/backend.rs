@@ -205,7 +205,7 @@ impl YaesuBackend {
                     self.raw_smeter = Some(raw);
                 }
             }
-            "FT" => {
+            "FT" | "ST" => {
                 if let Some(split) = YaesuCat::parse_split_resp(&frame.raw) {
                     self.state.split_enabled = split;
                 }
@@ -275,8 +275,18 @@ impl YaesuBackend {
             return Err(RigError::NotConnected);
         }
 
+        let mut error_frame: Option<String> = None;
         for frame in frames {
-            self.handle_incoming_frame(&frame);
+            if frame.is_error() {
+                error_frame = Some(frame.raw);
+            } else {
+                self.handle_incoming_frame(&frame);
+            }
+        }
+        if let Some(raw_err) = error_frame {
+            return Err(RigError::Protocol {
+                detail: format!("Yaesu radio rejected command with error '{raw_err}'"),
+            });
         }
 
         Ok(())
@@ -505,7 +515,8 @@ impl RigBackend for YaesuBackend {
                     self.ptt_commanded = false;
                 }
             }
-            if let Ok(f) = self.roundtrip_command(YaesuCat::read_split(), "FT").await
+            let (split_cmd, split_prefix) = YaesuCat::read_split_for_model(self.profile.model_id);
+            if let Ok(f) = self.roundtrip_command(split_cmd, split_prefix).await
                 && let Some(split) = YaesuCat::parse_split_resp(&f.raw)
             {
                 self.state.split_enabled = split;
@@ -556,7 +567,9 @@ impl RigBackend for YaesuBackend {
                         .await
                         .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
                     self.state.frequency_hz = *hz;
-                    let _ = self.drain_incoming().await;
+                    if let Err(err @ RigError::Protocol { .. }) = self.drain_incoming().await {
+                        return Err(err);
+                    }
                     Ok(())
                 }
                 RigCommand::SetMode { mode, .. } => {
@@ -574,7 +587,9 @@ impl RigBackend for YaesuBackend {
                         .await
                         .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
                     self.state.mode.clone_from(mode);
-                    let _ = self.drain_incoming().await;
+                    if let Err(err @ RigError::Protocol { .. }) = self.drain_incoming().await {
+                        return Err(err);
+                    }
                     Ok(())
                 }
                 RigCommand::SetPtt(true) => {
@@ -594,7 +609,25 @@ impl RigBackend for YaesuBackend {
                     self.ptt_commanded = true;
 
                     // Wymóg potwierdzenia sprzętowego (CAT-006): odpytanie TX; o rzeczywisty stan
-                    let f = self.roundtrip_command(YaesuCat::read_ptt(), "TX").await?;
+                    let roundtrip = self.roundtrip_command(YaesuCat::read_ptt(), "TX").await;
+                    let f = match roundtrip {
+                        Ok(f) => f,
+                        Err(err) => {
+                            self.confirmed_ptt = false;
+                            self.state.ptt = false;
+                            // Brak odpowiedzi / timeout: radio mogło już przyjąć TX1.
+                            // Wyślij natychmiastowe awaryjne TX0; przed zwrotem błędu.
+                            let off = self.codec.encode_command(YaesuCat::set_ptt(false));
+                            if let Some(transport) = self.transport.as_mut() {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(300),
+                                    transport.write_all(&off),
+                                )
+                                .await;
+                            }
+                            return Err(err);
+                        }
+                    };
                     if let Some(true) = YaesuCat::parse_ptt_resp(&f.raw) {
                         self.confirmed_ptt = true;
                         self.ptt_commanded = true;
@@ -667,7 +700,9 @@ impl RigBackend for YaesuBackend {
                         .await
                         .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
                     self.state.split_enabled = *enabled;
-                    let _ = self.drain_incoming().await;
+                    if let Err(err @ RigError::Protocol { .. }) = self.drain_incoming().await {
+                        return Err(err);
+                    }
                     Ok(())
                 }
                 RigCommand::SetSplitFrequency(hz) => {
@@ -714,8 +749,17 @@ impl RigBackend for YaesuBackend {
                         .write_all(&encoded)
                         .await
                         .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
-                    self.state.rit_hz = *hz;
-                    let _ = self.drain_incoming().await;
+                    for off_cmd in YaesuCat::set_clarifier_offset_cmds(*hz) {
+                        let enc_off = self.codec.encode_command(&off_cmd);
+                        transport
+                            .write_all(&enc_off)
+                            .await
+                            .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
+                    }
+                    self.state.rit_hz = (*hz).clamp(-9999, 9999);
+                    if let Err(err @ RigError::Protocol { .. }) = self.drain_incoming().await {
+                        return Err(err);
+                    }
                     Ok(())
                 }
                 RigCommand::SetXit(hz) => {
@@ -726,8 +770,17 @@ impl RigBackend for YaesuBackend {
                         .write_all(&encoded)
                         .await
                         .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
-                    self.state.xit_hz = *hz;
-                    let _ = self.drain_incoming().await;
+                    for off_cmd in YaesuCat::set_clarifier_offset_cmds(*hz) {
+                        let enc_off = self.codec.encode_command(&off_cmd);
+                        transport
+                            .write_all(&enc_off)
+                            .await
+                            .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
+                    }
+                    self.state.xit_hz = (*hz).clamp(-9999, 9999);
+                    if let Err(err @ RigError::Protocol { .. }) = self.drain_incoming().await {
+                        return Err(err);
+                    }
                     Ok(())
                 }
                 RigCommand::SetPower(_) => Err(RigError::Unsupported {
