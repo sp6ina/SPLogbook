@@ -1188,7 +1188,7 @@ fn portable_zip_interrupted_journal_is_reported_and_cleared_on_success() {
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path();
-    let attempt_id = UpdateAttemptId::new();
+    let attempt_id = UpdateAttemptId::generate();
 
     let mut journal = HelperOperationJournal::new(attempt_id, "deadbeef".to_string());
     journal.record_backup("SPLogbook.exe", "abc123");
@@ -1229,6 +1229,12 @@ fn portable_zip_interrupted_journal_is_reported_and_cleared_on_success() {
         "NativeRust",
         HelperResultCategory::Success,
         WindowsHelperExitCode::Success,
+        None,
+        None,
+        1,
+        1,
+        false,
+        false,
         "ok",
     );
     fs::write(
