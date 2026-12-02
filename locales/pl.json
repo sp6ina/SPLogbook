@@ -1846,6 +1846,7 @@
   "cluster.award_spots_heading": "Spoty aktywacji POTA / SOTA",
   "cluster.award_pota": "Pobieraj spoty POTA (api.pota.app)",
   "cluster.award_sota": "Pobieraj spoty SOTA (SOTAwatch)",
+  "cluster.award_sota_retired": "Stary publiczny endpoint spotów SOTA został wycofany.",
   "cluster.award_interval": "Odstęp odpytywania (s):",
   "cluster.award_hint": "Publiczne API, domyślnie wyłączone: najwyżej jedno zapytanie na usługę co {min} s, limit czasu {timeout} s, bez Twoich danych w zapytaniu. Kliknięcie spotu wpisuje referencję korespondenta; własne referencje aktywacji (P2P/S2S) pozostają bez zmian.",
   "cluster.award_failed": "{service}: ostatnie pobranie spotów nie powiodło się ({err})",

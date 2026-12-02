@@ -1846,6 +1846,7 @@
   "cluster.award_spots_heading": "POTA / SOTA activation spots",
   "cluster.award_pota": "Fetch POTA spots (api.pota.app)",
   "cluster.award_sota": "Fetch SOTA spots (SOTAwatch)",
+  "cluster.award_sota_retired": "The legacy public SOTA spot endpoint has been retired.",
   "cluster.award_interval": "Polling interval (s):",
   "cluster.award_hint": "Public APIs, off by default: at most one request per service every {min} s, {timeout} s timeout, none of your data in the request. Clicking a spot fills in the other station's reference; your own activation references (P2P/S2S) stay unchanged.",
   "cluster.award_failed": "{service}: the last spot download failed ({err})",

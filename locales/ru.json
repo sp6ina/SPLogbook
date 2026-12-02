@@ -1846,6 +1846,7 @@
   "cluster.award_spots_heading": "Споты активаций POTA / SOTA",
   "cluster.award_pota": "Загружать споты POTA (api.pota.app)",
   "cluster.award_sota": "Загружать споты SOTA (SOTAwatch)",
+  "cluster.award_sota_retired": "Старый публичный эндпоинт спотов SOTA выведен из эксплуатации.",
   "cluster.award_interval": "Интервал опроса (с):",
   "cluster.award_hint": "Публичные API, по умолчанию выключены: не более одного запроса к каждому сервису раз в {min} с, тайм-аут {timeout} с, никаких ваших данных в запросе. Щелчок по споту вписывает референс корреспондента; ваши собственные референсы активации (P2P/S2S) не меняются.",
   "cluster.award_failed": "{service}: последняя загрузка спотов не удалась ({err})",

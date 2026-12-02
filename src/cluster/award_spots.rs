@@ -172,6 +172,14 @@ fn spawn_poller(
 ) -> AwardSpotPoller {
     let (stop, mut stop_rx) = tokio::sync::watch::channel(false);
     let (tx, events) = std::sync::mpsc::channel();
+    if config.sota && !sources.iter().any(|(p, _)| *p == AwardProgram::Sota) {
+        let _ = tx.send(AwardSpotEvent::Failed {
+            program: AwardProgram::Sota,
+            error: AwardSpotError::Retired(
+                "SOTA public spot API endpoint has been retired".to_string(),
+            ),
+        });
+    }
     tokio::spawn(async move {
         loop {
             for (program, url) in &sources {
@@ -771,5 +779,22 @@ mod tests {
         let error = parse_sota_spots(br#"{"status":"DEPRECATED"}"#, NOW)
             .expect_err("retired endpoint must not become an empty list");
         assert!(matches!(error, AwardSpotError::Retired(_)));
+    }
+
+    #[tokio::test]
+    async fn spawn_with_sota_enabled_emits_retired_event_for_ui() {
+        let poller = AwardSpotPoller::spawn(AwardSpotConfig {
+            pota: false,
+            sota: true,
+            interval_secs: 60,
+        });
+        let events = poller.drain();
+        assert!(matches!(
+            events.as_slice(),
+            [AwardSpotEvent::Failed {
+                program: AwardProgram::Sota,
+                error: AwardSpotError::Retired(_)
+            }]
+        ));
     }
 }
