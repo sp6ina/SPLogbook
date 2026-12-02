@@ -3379,10 +3379,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn tx_watchdog_disarms_after_fast_ptt_off_without_seen_tx() {
         struct SilentRxBackend {
-            cmds: Arc<Mutex<Vec<RigCommand>>>,
+            cmds: Arc<std::sync::Mutex<Vec<RigCommand>>>,
         }
 
-        #[async_trait]
         impl RigBackend for SilentRxBackend {
             fn kind(&self) -> CatBackendKind {
                 CatBackendKind::Hamlib
@@ -3395,28 +3394,35 @@ mod tests {
                 }
             }
 
-            async fn connect(&mut self) -> Result<(), RigError> {
-                Ok(())
+            fn connect(&mut self) -> crate::cat::backend::BoxFuture<'_, Result<(), RigError>> {
+                Box::pin(async { Ok(()) })
             }
 
-            async fn disconnect(&mut self) -> Result<(), RigError> {
-                Ok(())
+            fn disconnect(&mut self) -> crate::cat::backend::BoxFuture<'_, ()> {
+                Box::pin(async {})
             }
 
-            async fn poll(&mut self) -> Result<RigState, RigError> {
-                Ok(RigState {
-                    ptt: false,
-                    ..RigState::default()
+            fn poll(&mut self) -> crate::cat::backend::BoxFuture<'_, Result<RigState, RigError>> {
+                Box::pin(async {
+                    Ok(RigState {
+                        ptt: false,
+                        ..RigState::default()
+                    })
                 })
             }
 
-            async fn execute(&mut self, cmd: &RigCommand) -> Result<(), RigError> {
-                self.cmds.lock().unwrap().push(cmd.clone());
-                Ok(())
+            fn execute<'a>(
+                &'a mut self,
+                cmd: &'a RigCommand,
+            ) -> crate::cat::backend::BoxFuture<'a, Result<(), RigError>> {
+                Box::pin(async move {
+                    self.cmds.lock().unwrap().push(cmd.clone());
+                    Ok(())
+                })
             }
         }
 
-        let cmds = Arc::new(Mutex::new(Vec::new()));
+        let cmds = Arc::new(std::sync::Mutex::new(Vec::new()));
         let rig_id = RigId::new("RIG-FAST-OFF").unwrap();
         let (service, mut handle) = RigService::spawn(
             rig_id.clone(),

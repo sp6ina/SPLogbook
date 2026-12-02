@@ -735,9 +735,7 @@ pub static ALL_FLEX_PROFILES: &[(&RigModelProfile, &FlexRadioModelMeta)] = &[
     (&FLEX_GENERIC, &FLEX_GENERIC_META),
 ];
 
-fn find_flex_entry(
-    model: &str,
-) -> Option<(&'static RigModelProfile, &'static FlexRadioModelMeta)> {
+fn find_flex_entry(model: &str) -> Option<(&'static RigModelProfile, &'static FlexRadioModelMeta)> {
     let clean = model.trim().to_ascii_uppercase();
     if clean.is_empty() {
         return None;
@@ -763,16 +761,12 @@ fn find_flex_entry(
 /// Wyszukuje profil po nazwie lub identyfikatorze modelu.
 /// W przypadku nierozpoznanego modelu zwraca ostrożny profil ogólny `FLEX_GENERIC`.
 pub fn find_flex_profile(model: &str) -> &'static RigModelProfile {
-    find_flex_entry(model)
-        .map(|(profile, _)| profile)
-        .unwrap_or(&FLEX_GENERIC)
+    find_flex_entry(model).map_or(&FLEX_GENERIC, |(profile, _)| profile)
 }
 
 /// Zwraca metadane modelu FlexRadio dla danego identyfikatora.
 pub fn find_flex_meta(model: &str) -> &'static FlexRadioModelMeta {
-    find_flex_entry(model)
-        .map(|(_, meta)| meta)
-        .unwrap_or(&FLEX_GENERIC_META)
+    find_flex_entry(model).map_or(&FLEX_GENERIC_META, |(_, meta)| meta)
 }
 
 #[cfg(test)]
@@ -994,11 +988,10 @@ mod tests {
             assert_eq!(find_flex_profile(&with_vendor).model_id, model);
         }
 
-        let cfg = crate::cat::config::FlexRadioConfig {
-            model: "FLEX-6700R".to_string(),
-            ..Default::default()
-        };
-        let backend = crate::cat::native::flexradio::FlexRadioBackend::new(cfg);
+        let backend = crate::cat::native::flexradio::FlexRadioBackend::new(
+            crate::cat::native::flexradio::FlexRadioConfig::default(),
+            Some("FLEX-6700R"),
+        );
         let caps = crate::cat::backend::RigBackend::capabilities(&backend);
         assert!(!caps.ptt);
         assert!(!caps.power);

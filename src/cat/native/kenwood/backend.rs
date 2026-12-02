@@ -1593,7 +1593,7 @@ mod tests {
         backend
             .execute(&RigCommand::SetSplit {
                 enabled: true,
-                tx_vfo: Some("VFOB".to_string()),
+                tx_vfo: "VFOB".to_string(),
             })
             .await
             .unwrap();

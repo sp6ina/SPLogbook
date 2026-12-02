@@ -1297,7 +1297,7 @@ mod tests {
 
         let (pong_frame, _) = codec.decode_frame(b"PONG;").unwrap().unwrap();
         assert_eq!(pong_frame.prefix, "PONG");
-        assert!(pong_frame.payload.is_empty());
+        assert_eq!(pong_frame.payload, "");
         let pong_msg = codec
             .decode_message(&pong_frame, ElecraftProtocolFamily::K4)
             .unwrap();

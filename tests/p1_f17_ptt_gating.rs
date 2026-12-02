@@ -1116,21 +1116,21 @@ fn production_gui_ptt_authorization_allows_on_under_open_gates_and_preserves_all
     // Modal, brak fokusu i pole tekstowe nadal blokują PTT ON.
     for (gates, expected) in [
         (
-            PttInputGates {
+            ShortcutGates {
                 modal_open: true,
                 ..open
             },
             PttDispatchOutcome::IgnoredModalOpen,
         ),
         (
-            PttInputGates {
+            ShortcutGates {
                 window_focused: false,
                 ..open
             },
             PttDispatchOutcome::IgnoredWindowUnfocused,
         ),
         (
-            PttInputGates {
+            ShortcutGates {
                 text_editing: true,
                 ..open
             },
@@ -1146,7 +1146,10 @@ fn production_gui_ptt_authorization_allows_on_under_open_gates_and_preserves_all
             true,
             gates,
         );
-        assert_eq!(dispatch(&inp, PttTransmitState::Idle, auth, &mut p), expected);
+        assert_eq!(
+            dispatch(&inp, PttTransmitState::Idle, auth, &mut p),
+            expected
+        );
         assert_eq!(p.on_calls, 0);
     }
 
@@ -1160,7 +1163,10 @@ fn production_gui_ptt_authorization_allows_on_under_open_gates_and_preserves_all
             PttTransmitState::Owned,
             PttDispatchOutcome::AlreadyTransmitting,
         ),
-        (PttTransmitState::Requesting, PttDispatchOutcome::RefusedBusy),
+        (
+            PttTransmitState::Requesting,
+            PttDispatchOutcome::RefusedBusy,
+        ),
         (PttTransmitState::Releasing, PttDispatchOutcome::RefusedBusy),
     ] {
         let mut p = RecordingPort::default();
@@ -1175,7 +1181,7 @@ fn production_gui_ptt_authorization_allows_on_under_open_gates_and_preserves_all
         true,
         false,
         true,
-        PttInputGates {
+        ShortcutGates {
             text_editing: true,
             ..open
         },

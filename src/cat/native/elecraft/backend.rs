@@ -1701,7 +1701,10 @@ mod tests {
     #[tokio::test]
     async fn elecraft_k4_uses_tqx_on_ptt_off_and_tolerates_mid_query_pong() {
         let (client, mut server) = duplex(1024);
-        let mut backend = ElecraftBackend::with_stream(client, ELECRAFT_K4_PROFILE.clone());
+        let mut backend = ElecraftBackend::with_stream(
+            client,
+            crate::cat::native::elecraft::ELECRAFT_K4_PROFILE.clone(),
+        );
 
         let server_jh = tokio::spawn(async move {
             assert_eq!(read_command(&mut server).await, "ID;");

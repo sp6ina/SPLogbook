@@ -1192,10 +1192,9 @@ impl RigHub {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cat::backend::{CatBackendKind, RigBackend};
-    use crate::cat::error::RigError;
-    use crate::cat::state::{RigCapabilities, RigState};
-    use async_trait::async_trait;
+    use crate::cat::backend::{BoxFuture, CatBackendKind, RigBackend};
+    use crate::cat::rig::{RigCapabilities, RigError, RigState};
+    use crate::cat::service::RigService;
     use std::sync::{Arc, Mutex};
 
     struct RecordingHubBackend {
@@ -1220,7 +1219,6 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl RigBackend for RecordingHubBackend {
         fn kind(&self) -> CatBackendKind {
             CatBackendKind::Hamlib
@@ -1230,32 +1228,45 @@ mod tests {
             self.caps
         }
 
-        async fn connect(&mut self) -> Result<(), RigError> {
-            Ok(())
+        fn connect(&mut self) -> BoxFuture<'_, Result<(), RigError>> {
+            Box::pin(async { Ok(()) })
         }
 
-        async fn disconnect(&mut self) -> Result<(), RigError> {
-            Ok(())
+        fn disconnect(&mut self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
         }
 
-        async fn poll(&mut self) -> Result<RigState, RigError> {
-            Ok(RigState {
-                ptt: false,
-                ..RigState::default()
+        fn poll(&mut self) -> BoxFuture<'_, Result<RigState, RigError>> {
+            Box::pin(async {
+                Ok(RigState {
+                    ptt: false,
+                    ..RigState::default()
+                })
             })
         }
 
-        async fn execute(&mut self, cmd: &RigCommand) -> Result<(), RigError> {
-            self.cmds.lock().unwrap().push(cmd.clone());
-            Ok(())
+        fn execute<'a>(&'a mut self, cmd: &'a RigCommand) -> BoxFuture<'a, Result<(), RigError>> {
+            Box::pin(async move {
+                self.cmds.lock().unwrap().push(cmd.clone());
+                Ok(())
+            })
         }
+    }
+
+    fn spawn_and_register(hub: &mut RigHub, rig_id: &RigId, backend: RecordingHubBackend) {
+        let (service, mut handle) =
+            RigService::spawn(rig_id.clone(), Box::new(backend), Duration::from_millis(50));
+        let jh = tokio::spawn(service.run());
+        handle.attach_join_handle(jh);
+        hub.register_service(handle).unwrap();
     }
 
     async fn wait_ready(hub: &RigHub, rig_id: &RigId) {
         for _ in 0..100 {
             if hub
-                .service_snapshot(rig_id)
-                .is_some_and(|s| s.lifecycle == RigServiceState::Ready)
+                .services
+                .get(rig_id)
+                .is_some_and(|h| h.snapshot().lifecycle == RigServiceState::Ready)
             {
                 return;
             }
@@ -1269,8 +1280,7 @@ mod tests {
         let mut hub = RigHub::new();
         let rig_id = RigId::new("RIG-REQ").unwrap();
         let (backend, cmds) = RecordingHubBackend::new(true);
-        hub.add_rig(rig_id.clone(), Box::new(backend), Duration::from_millis(50))
-            .unwrap();
+        spawn_and_register(&mut hub, &rig_id, backend);
         wait_ready(&hub, &rig_id).await;
 
         hub.tx_arbiter
@@ -1286,7 +1296,7 @@ mod tests {
                 RigCommandId::new(99),
                 RigTarget::entire_rig(rig_id.clone()),
                 RigCommand::SetPtt(false),
-                Duration::from_millis(500),
+                tokio::time::Instant::now() + Duration::from_millis(500),
             ))
             .await;
         assert!(res.is_ok(), "emergency PTT OFF must succeed: {res:?}");
@@ -1316,16 +1326,9 @@ mod tests {
         let (backend_b, cmds_b) = RecordingHubBackend::new(true);
         let (backend_rx, cmds_rx) = RecordingHubBackend::new(false);
 
-        hub.add_rig(tx_a.clone(), Box::new(backend_a), Duration::from_millis(50))
-            .unwrap();
-        hub.add_rig(tx_b.clone(), Box::new(backend_b), Duration::from_millis(50))
-            .unwrap();
-        hub.add_rig(
-            rx_only.clone(),
-            Box::new(backend_rx),
-            Duration::from_millis(50),
-        )
-        .unwrap();
+        spawn_and_register(&mut hub, &tx_a, backend_a);
+        spawn_and_register(&mut hub, &tx_b, backend_b);
+        spawn_and_register(&mut hub, &rx_only, backend_rx);
 
         wait_ready(&hub, &tx_a).await;
         wait_ready(&hub, &tx_b).await;
