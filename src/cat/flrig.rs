@@ -806,8 +806,7 @@ impl FlrigClient {
 
     pub async fn set_split_typed(&self, split: bool) -> Result<(), RigError> {
         let req = XmlRpcRequest::new("rig.set_split").param_int(i64::from(split));
-        self.call(&req).await?;
-        Ok(())
+        self.call_nil(&req).await
     }
 
     pub async fn get_split_typed(&self) -> Result<bool, RigError> {
@@ -821,21 +820,23 @@ impl FlrigClient {
     }
 
     pub async fn set_power_typed(&self, watts: f32) -> Result<(), RigError> {
-        let req = XmlRpcRequest::new("rig.set_power").param_double(watts as f64);
-        self.call(&req).await?;
-        Ok(())
+        let power_int = if watts.is_finite() {
+            watts.round().clamp(0.0, 1000.0) as i64
+        } else {
+            0
+        };
+        let req = XmlRpcRequest::new("rig.set_power").param_int(power_int);
+        self.call_nil(&req).await
     }
 
     pub async fn set_vfo_str_typed(&self, vfo: &str) -> Result<(), RigError> {
         let req = XmlRpcRequest::new("rig.set_AB").param_str(vfo);
-        self.call(&req).await?;
-        Ok(())
+        self.call_nil(&req).await
     }
 
     pub async fn set_mode_typed(&self, mode: &str) -> Result<(), RigError> {
         let req = XmlRpcRequest::new("rig.set_mode").param_str(mode);
-        self.call(&req).await?;
-        Ok(())
+        self.call_nil(&req).await
     }
 
     pub async fn get_ptt_typed(&self) -> Result<bool, RigError> {
@@ -931,7 +932,7 @@ impl crate::cat::backend::CatBackend for FlrigClient {
         let freq = self.get_vfo().await?;
         let mode = self.get_mode().await?;
         let smeter = self.get_smeter().await.unwrap_or(-100.0) as f32;
-        let ptt = self.get_ptt().await.unwrap_or(false);
+        let ptt = self.get_ptt().await?;
         Ok(crate::cat::hamlib::RigState {
             frequency_hz: freq,
             mode,
@@ -1094,8 +1095,16 @@ impl RigBackend for FlrigBackend {
     }
 
     fn disconnect(&mut self) -> BoxFuture<'_, ()> {
+        let was_connected = self.connected;
         self.disconnect_internal();
         Box::pin(async move {
+            if was_connected {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    self.client.set_ptt_typed(false),
+                )
+                .await;
+            }
             self.client.disconnect().await;
         })
     }
@@ -1436,10 +1445,7 @@ mod tests {
             let (method, body) = read_xmlrpc_request(&mut stream).await;
             assert_eq!(method, "rig.set_mode");
             assert!(body.contains("CW"));
-            stream
-                .write_all(ok_str_response("CW").as_bytes())
-                .await
-                .unwrap();
+            stream.write_all(nil_response().as_bytes()).await.unwrap();
 
             // 4. SetPtt(true)
             let (mut stream, _) = listener.accept().await.expect("accept set_ptt true");
@@ -1708,20 +1714,15 @@ mod tests {
             let (method, body) = read_xmlrpc_request(&mut stream).await;
             assert_eq!(method, "rig.set_split");
             assert!(body.contains("<int>1</int>"));
-            stream
-                .write_all(ok_bool_response(true).as_bytes())
-                .await
-                .unwrap();
+            stream.write_all(nil_response().as_bytes()).await.unwrap();
 
             // 4. SetPower -> rig.set_power
             let (mut stream, _) = listener.accept().await.expect("accept 4");
             let (method, body) = read_xmlrpc_request(&mut stream).await;
             assert_eq!(method, "rig.set_power");
-            assert!(body.contains("100"));
-            stream
-                .write_all(ok_double_response(100.0).as_bytes())
-                .await
-                .unwrap();
+            assert!(body.contains("<int>100</int>"));
+            assert!(!body.contains("<double>"));
+            stream.write_all(nil_response().as_bytes()).await.unwrap();
         })
         .await;
 

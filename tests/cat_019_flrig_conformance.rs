@@ -425,3 +425,129 @@ async fn cat019_stress_http_status_matrix() {
         wire.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn flrig_setters_accept_nil_and_set_power_uses_int() {
+    let (client, wire) = client_for(FlrigReply::Nil).await;
+
+    client.set_split_typed(true).await.expect("set_split nil");
+    client.set_power_typed(75.4).await.expect("set_power nil");
+    client.set_vfo_str_typed("A").await.expect("set_AB nil");
+    client.set_mode_typed("USB").await.expect("set_mode nil");
+
+    let bodies: Vec<String> = wire.requests().into_iter().map(|r| r.body).collect();
+    assert_eq!(bodies.len(), 4);
+    assert!(bodies[0].contains("<methodName>rig.set_split</methodName>"));
+    assert!(bodies[0].contains("<int>1</int>"));
+    assert!(bodies[1].contains("<methodName>rig.set_power</methodName>"));
+    assert!(bodies[1].contains("<int>75</int>"));
+    assert!(!bodies[1].contains("<double>"));
+    assert!(bodies[2].contains("<methodName>rig.set_AB</methodName>"));
+    assert!(bodies[2].contains("<string>A</string>"));
+    assert!(bodies[3].contains("<methodName>rig.set_mode</methodName>"));
+    assert!(bodies[3].contains("<string>USB</string>"));
+
+    wire.shutdown().await;
+}
+
+#[tokio::test]
+async fn flrig_poll_state_propagates_get_ptt_error() {
+    use splogbook::cat::backend::CatBackend;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut buf = vec![0u8; 4096];
+        for reply in [
+            "<value><int>14074000</int></value>",
+            "<value><string>USB</string></value>",
+            "<value><int>50</int></value>",
+        ] {
+            let n = stream.read(&mut buf).await.expect("read");
+            assert!(n > 0);
+            let xml = format!(
+                "<?xml version=\"1.0\"?><methodResponse><params><param>{reply}</param></params></methodResponse>"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                xml.len(),
+                xml
+            );
+            stream.write_all(resp.as_bytes()).await.expect("write");
+        }
+        // Fourth call is rig.get_ptt — respond with XML-RPC fault.
+        let n = stream.read(&mut buf).await.expect("read ptt");
+        assert!(n > 0);
+        let fault = "<?xml version=\"1.0\"?><methodResponse><fault><value><struct><member><name>faultCode</name><value><int>-1</int></value></member><member><name>faultString</name><value><string>ptt read failed</string></value></member></struct></value></fault></methodResponse>";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            fault.len(),
+            fault
+        );
+        stream.write_all(resp.as_bytes()).await.expect("write fault");
+    });
+
+    let mut client = FlrigClient::new("127.0.0.1", port);
+    let err = client.poll_state().await;
+    assert!(
+        err.is_err(),
+        "poll_state must propagate rig.get_ptt failure instead of defaulting to RX"
+    );
+    server.await.expect("server");
+}
+
+#[tokio::test]
+async fn flrig_backend_disconnect_sends_ptt_off() {
+    use splogbook::cat::flrig::FlrigBackend;
+    use splogbook::cat::backend::RigBackend;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut buf = vec![0u8; 4096];
+
+        // 1. connect() probe: rig.get_vfo
+        let n = stream.read(&mut buf).await.expect("read probe");
+        let req1 = String::from_utf8_lossy(&buf[..n]);
+        assert!(req1.contains("rig.get_vfo"));
+        let xml1 = "<?xml version=\"1.0\"?><methodResponse><params><param><value><int>14074000</int></value></param></params></methodResponse>";
+        let resp1 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+            xml1.len(),
+            xml1
+        );
+        stream.write_all(resp1.as_bytes()).await.expect("write probe");
+
+        // 2. disconnect() emergency PTT OFF: rig.set_ptt(0)
+        let n = stream.read(&mut buf).await.expect("read disconnect ptt");
+        let req2 = String::from_utf8_lossy(&buf[..n]).into_owned();
+        assert!(
+            req2.contains("<methodName>rig.set_ptt</methodName>"),
+            "disconnect must send rig.set_ptt, got: {req2}"
+        );
+        assert!(
+            req2.contains("<int>0</int>"),
+            "disconnect must send PTT OFF (0), got: {req2}"
+        );
+        let xml2 = "<?xml version=\"1.0\"?><methodResponse><params><param></param></params></methodResponse>";
+        let resp2 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            xml2.len(),
+            xml2
+        );
+        stream.write_all(resp2.as_bytes()).await.expect("write nil");
+    });
+
+    let mut backend = FlrigBackend::new("127.0.0.1", port);
+    backend.connect().await.expect("connect");
+    backend.disconnect().await;
+    server.await.expect("server");
+}
