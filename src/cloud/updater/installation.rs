@@ -166,7 +166,7 @@ pub const WINDOWS_INNO_SETUP_APP_ID: &str = "{C8E28541-7B21-4A9B-8F5C-4EF298F613
 pub const WINDOWS_MSI_UPGRADE_CODE: &str = "{B7D14532-6A10-4F8A-9A4B-3DE189E502B0}";
 
 /// Spakowany GUID (Packed GUID) w formacie Darwin/Windows Installer dla WINDOWS_MSI_UPGRADE_CODE
-pub const WINDOWS_MSI_UPGRADE_CODE_PACKED: &str = "3245D1B7106A8A4F9A4B3DE189E502B0";
+pub const WINDOWS_MSI_UPGRADE_CODE_PACKED: &str = "23541D7B01A6A8F4A9B4D31E985E200B";
 
 /// Nazwa kanonicznego pliku markera instalacji Inno Setup
 pub const WINDOWS_INNO_MARKER_FILENAME: &str = ".splogbook-inno-marker";
@@ -982,7 +982,7 @@ mod tests {
         assert_ne!(WINDOWS_MSI_UPGRADE_CODE, WINDOWS_INNO_SETUP_APP_ID);
         assert_eq!(
             WINDOWS_MSI_UPGRADE_CODE_PACKED,
-            "3245D1B7106A8A4F9A4B3DE189E502B0"
+            "23541D7B01A6A8F4A9B4D31E985E200B"
         );
     }
 

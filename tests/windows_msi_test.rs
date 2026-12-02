@@ -81,9 +81,53 @@ fn msi_upgrade_code_is_stable() {
     );
     assert_eq!(
         WINDOWS_MSI_UPGRADE_CODE_PACKED,
-        "3245D1B7106A8A4F9A4B3DE189E502B0"
+        "23541D7B01A6A8F4A9B4D31E985E200B"
     );
     assert_eq!(InstallationType::WindowsMsi.as_str(), "windows-msi");
+}
+
+/// Windows Installer registry packing: reverse characters of the first three groups,
+/// swap the two characters inside each byte of the last two groups.
+fn pack_registry_guid(guid: &str) -> Option<String> {
+    let hex: Vec<char> = guid.chars().filter(char::is_ascii_hexdigit).collect();
+    if hex.len() != 32 {
+        return None;
+    }
+    let mut out = String::with_capacity(32);
+    for group in [&hex[0..8], &hex[8..12], &hex[12..16]] {
+        out.extend(group.iter().rev());
+    }
+    for group in [&hex[16..20], &hex[20..32]] {
+        for pair in group.chunks_exact(2) {
+            out.push(pair[1]);
+            out.push(pair[0]);
+        }
+    }
+    Some(out.to_uppercase())
+}
+
+#[test]
+fn packed_upgrade_code_follows_windows_installer_rules() {
+    assert_eq!(
+        pack_registry_guid("{12345678-9ABC-DEF0-1234-56789ABCDEF0}").as_deref(),
+        Some("87654321CBA90FED21436587A9CBED0F")
+    );
+
+    let pkg = fs::read_to_string("installer/windows/msi/Package.wxs").expect("read Package.wxs");
+    let marker = "UpgradeCode=\"";
+    let start = pkg.find(marker).expect("UpgradeCode in Package.wxs") + marker.len();
+    let rest = &pkg[start..];
+    let end = rest.find('"').expect("closing quote of UpgradeCode");
+    let canonical = &rest[..end];
+
+    assert_eq!(
+        canonical.trim_matches(['{', '}']),
+        WINDOWS_MSI_UPGRADE_CODE.trim_matches(['{', '}'])
+    );
+    assert_eq!(
+        pack_registry_guid(canonical).as_deref(),
+        Some(WINDOWS_MSI_UPGRADE_CODE_PACKED)
+    );
 }
 
 #[test]

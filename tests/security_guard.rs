@@ -4898,7 +4898,7 @@ fn m3_e_msi_toolchain_decision_and_identity_guard() {
     );
     assert_eq!(
         WINDOWS_MSI_UPGRADE_CODE_PACKED,
-        "3245D1B7106A8A4F9A4B3DE189E502B0"
+        "23541D7B01A6A8F4A9B4D31E985E200B"
     );
 }
 
@@ -4952,7 +4952,7 @@ fn m3_e_msi_conflict_matrix_guard() {
     let iss =
         fs::read_to_string("installer/windows/inno/SPLogbook.iss").expect("read SPLogbook.iss");
     assert!(
-        iss.contains("3245D1B7106A8A4F9A4B3DE189E502B0"),
+        iss.contains("23541D7B01A6A8F4A9B4D31E985E200B"),
         "SPLogbook.iss musi sprawdzać obecność MSI UpgradeCode"
     );
     assert!(

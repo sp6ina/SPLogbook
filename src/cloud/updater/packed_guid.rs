@@ -2,10 +2,10 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 //! Zamiana GUID-u na zapis „packed GUID” używany przez MSI i Inno Setup.
 //!
-//! Windows przechowuje GUID w kolejności little-endian: pierwsze trzy pola (4, 2 i 2 bajty)
-//! są odwrócone, a pozostałe osiem bajtów zachowuje kolejność. Klucz
-//! `Software\Classes\Installer\UpgradeCodes\<packed>` musi używać dokładnie tej postaci,
-//! inaczej blokada instalacji Inno Setup nad istniejącym MSI nie działa.
+//! Windows Installer zapisuje GUID w rejestrze (`Installer\UpgradeCodes`) w postaci
+//! spakowanej: pierwsze trzy grupy mają odwróconą kolejność znaków, a w dwóch ostatnich
+//! parach wewnątrz każdego bajtu zamieniane są znaki. Użycie zwykłej kolejności bajtów
+//! (little-endian pól) daje inną wartość i nie trafia w klucz rejestru.
 
 /// Zamienia GUID w postaci `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}` na packed GUID.
 ///
@@ -21,24 +21,18 @@ pub fn packed_guid(guid: &str) -> Option<String> {
         return None;
     }
 
-    let mut bytes = [0u8; 16];
-    for (index, byte) in bytes.iter_mut().enumerate() {
-        let pair: String = hex[index * 2..index * 2 + 2].iter().collect();
-        *byte = u8::from_str_radix(&pair, 16).ok()?;
+    // Grupy: 8, 4, 4, 4, 12 znaków.
+    let mut out = String::with_capacity(32);
+    for group in [&hex[0..8], &hex[8..12], &hex[12..16]] {
+        out.extend(group.iter().rev());
     }
-
-    let mut packed = [0u8; 16];
-    packed[0..4].copy_from_slice(&[bytes[3], bytes[2], bytes[1], bytes[0]]);
-    packed[4..6].copy_from_slice(&[bytes[5], bytes[4]]);
-    packed[6..8].copy_from_slice(&[bytes[7], bytes[6]]);
-    packed[8..16].copy_from_slice(&bytes[8..16]);
-
-    let mut result = String::with_capacity(32);
-    for byte in packed {
-        use std::fmt::Write as _;
-        let _ = write!(result, "{byte:02X}");
+    for group in [&hex[16..20], &hex[20..32]] {
+        for pair in group.chunks_exact(2) {
+            out.push(pair[1]);
+            out.push(pair[0]);
+        }
     }
-    Some(result)
+    Some(out.to_uppercase())
 }
 
 #[cfg(test)]
@@ -46,14 +40,14 @@ mod tests {
     use super::packed_guid;
 
     #[test]
-    fn packs_the_msi_upgrade_code_in_little_endian_order() {
+    fn packs_the_msi_upgrade_code_in_registry_order() {
         assert_eq!(
             packed_guid("{B7D14532-6A10-4F8A-9A4B-3DE189E502B0}").as_deref(),
-            Some("3245D1B7106A8A4F9A4B3DE189E502B0")
+            Some("23541D7B01A6A8F4A9B4D31E985E200B")
         );
         assert_eq!(
-            packed_guid("c8e28541-7b21-4a9b-8f5c-4ef298f613c1").as_deref(),
-            Some("4185E2C8217B9B4A8F5C4EF298F613C1")
+            packed_guid("{12345678-9ABC-DEF0-1234-56789ABCDEF0}").as_deref(),
+            Some("87654321CBA90FED21436587A9CBED0F")
         );
     }
 
