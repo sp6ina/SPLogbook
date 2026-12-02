@@ -172,7 +172,9 @@ pub(super) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
 /// przeciągania albo utracie fokusu (wartość obowiązuje od razu, zapis nie idzie co klatkę).
 #[must_use]
 pub(crate) fn commit_on_release(response: &egui::Response) -> bool {
-    response.drag_stopped() || response.lost_focus()
+    response.drag_stopped()
+        || response.lost_focus()
+        || (response.changed() && !response.dragged() && !response.has_focus())
 }
 
 /// Suwak skali interfejsu: podgląd na żywo, zapis konfiguracji po puszczeniu suwaka.

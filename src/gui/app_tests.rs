@@ -4431,6 +4431,9 @@ async fn s6_macro_goes_to_the_winkeyer_and_progress_follows_the_echo() {
     device.write_all(&[31]).await.unwrap();
     let mut setup = [0u8; 6];
     device.read_exact(&mut setup).await.unwrap();
+    let mut ptt_init = [0u8; 5];
+    device.read_exact(&mut ptt_init).await.unwrap();
+    assert_eq!(ptt_init, [0x09, 0x06, 0x04, 0x05, 0x0F]);
 
     app.apply_cw_terminal_actions(vec![crate::gui::cw_terminal::CwTerminalAction::Macro(1)]);
     let expected = b"DL1ABC 5NN 007 ";
@@ -6474,6 +6477,9 @@ async fn s17a_plugin_cw_is_refused_without_operator_authorization() {
     device.write_all(&[31]).await.unwrap();
     let mut setup = [0u8; 6];
     device.read_exact(&mut setup).await.unwrap();
+    let mut ptt_init = [0u8; 5];
+    device.read_exact(&mut ptt_init).await.unwrap();
+    assert_eq!(ptt_init, [0x09, 0x06, 0x04, 0x05, 0x0F]);
 
     app.services
         .plugin_engine

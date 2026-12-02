@@ -116,7 +116,12 @@ impl SpLogApp {
         port: &mut dyn crate::gui::ptt_input::PttTransmitPort,
     ) -> crate::gui::ptt_input::PttDispatchOutcome {
         let tx_state = self.ptt_transmit_state();
-        let authorization = crate::cat::hil::authorization::evaluate_gui_ptt_authorization();
+        let authorization =
+            if snapshot.source == crate::gui::ptt_input::PttActionSource::PluginAutomation {
+                crate::cat::hil::authorization::HilAuthorizationOutcome::NotEvaluated
+            } else {
+                crate::cat::hil::authorization::evaluate_gui_ptt_authorization()
+            };
         let outcome = crate::gui::ptt_input::dispatch(&snapshot, tx_state, authorization, port);
         self.record_ptt_outcome(outcome);
         outcome
