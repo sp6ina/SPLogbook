@@ -58,6 +58,7 @@ not listed in this index.
 | `docs/HARDWARE_VALIDATION_MATRIX.md` | CAT protocol knowledge, per-backend hardware requirements, HIL preconditions | CURRENT |
 | `docs/REFERENCE_DATA_PARITY.md` | reference-data sources and terms, user file formats, resolution layers, differential results and functional parity matrix | CURRENT |
 | `docs/ADIF_AWARD_REFERENCES.md` | role-aware SOTA/POTA reference semantics: ADIF field mapping, POTA SIG contract, conflict handling, round-trip rules | CURRENT |
+| `docs/LOTW_EQSL_CONTRACT.md` | official current contract register for ADIF 3.1.8, LoTW/TQSL 2.8.7 and eQSL.cc: exit codes, duplicate/idempotency wording, download authentication, stale-source notes | CURRENT |
 
 ## 6. Radio control (Native CAT)
 
@@ -95,5 +96,3 @@ and temporary drafts are kept outside the repository and are never committed or 
 3. Counters appear only in `docs/VERIFICATION_BASELINE.md` and always carry a measurement date.
 4. `EVIDENCE` documents are not rewritten to look current.
 5. No tracked document links to a path that is not tracked.
-
-| [`docs/LOTW_EQSL_CONTRACT.md`](LOTW_EQSL_CONTRACT.md) | Official current contract register for ADIF 3.1.8, LoTW/TQSL 2.8.7 and eQSL.cc: exit codes, duplicate/idempotency wording, download authentication, stale-source notes |

@@ -46,7 +46,7 @@ Katalog `locales/manual/` zawiera zlokalizowane rozdziały wbudowanego podręczn
 - **Wymóg identycznego zbioru parametrów**: Wartości tego samego klucza we wszystkich 7 językach muszą zawierać dokładnie ten sam zestaw nazwanych parametrów.
 - **Zakaz pustych wartości**: Każdy klucz w każdym języku musi mieć niepustą wartość tekstową.
 - **Zakaz niezbalansowanych lub dowolnych nawiasów**: Nawiasy klamrowe `{` i `}` mogą występować wyłącznie jako poprawne placeholdery parametrów `{nazwa}`.
-- **Brak mechanizmu liczby mnogiej**: Komunikaty należy formułować neutralnie gramatycznie, np. `Znaleziono: {count}`.
+- **Obsługa liczby mnogiej (CLDR):** Moduł `src/core/i18n.rs` udostępnia klasyfikację kategorii liczby mnogiej CLDR (`PluralCategory`: `One`, `Few`, `Many`, `Other`) dla wszystkich 7 wspieranych języków (`pl`, `en`, `de`, `fr`, `es`, `it`, `ru`) oraz obsługę argumentów pluralizowanych przez `Msg`. Dla prostych etykiet licznikowych dopuszczalne są także sformułowania neutralne gramatycznie, np. `Znaleziono: {count}`.
 
 ## 5. Skróty radiowe i terminologia techniczna
 
@@ -76,9 +76,9 @@ Generator `build.rs` podczas kompilacji:
 
 ## 8. Weryfikacja strażnicza (Automated Guards)
 
-Zgodność systemu lokalizacji jest bezwarunkowo egzekwowana przez zestaw 15 testów strażniczych w `tests/i18n_guard.rs`:
+Zgodność systemu lokalizacji jest bezwarunkowo egzekwowana przez zestaw 19 testów strażniczych w `tests/i18n_guard.rs`:
 ```bash
-cargo test --test i18n_guard -j 2
+cargo test --test i18n_guard -j 1
 ```
 Testy weryfikują:
 - Równość zbiorów kluczy między językami (`catalog_languages_have_identical_keys`)

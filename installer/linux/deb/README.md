@@ -230,6 +230,7 @@ maintainer scripts touching `HOME` or the network.
 `.github/workflows/build-and-release.yml` builds the DEB once in the pinned
 `ubuntu:26.04` image from the verified portable artifact, uploads the
 `SPLogbook-Linux-amd64-deb` CI artifact, verifies the package natively in a
-disposable Ubuntu 26.04 container and runs the negative fixture job. The
-`publish-release` job remains tag-gated, does not copy any DEB and contains an
-explicit assertion that no `.deb` is staged for release.
+disposable Ubuntu 26.04 container and runs the negative fixture job. From v1.4.0
+the tag-gated `publish-release` job stages the verified DEB (`ADR-72`) only
+after all DEB build and verification jobs pass and its SHA-256 matches the
+sidecar.

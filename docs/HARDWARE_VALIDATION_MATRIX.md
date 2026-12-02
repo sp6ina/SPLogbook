@@ -124,34 +124,59 @@ Uwagi:
    środowiska i nie ma na nie automatycznego fallbacku
    (`TEST_DOUBLE_PRODUCTION_EXCLUSION_VERIFIED=true`).
 
-## Uzgodnienie z kodem Gate A (stan `release/1.4.0`)
+## Uzgodnienie z kodem (stan `release/1.4.0`)
 
 Powyższa tabela jest punktem wyjścia audytu; poniższe pozycje opisują stan faktyczny kodu w HEAD.
 
-- **IC-705:** dokumentacja jest zweryfikowana (CI-V Reference Guide `A7560-8EX-1`, wydanie `-4`
-  odczytane). Status `DOCUMENTATION_NOT_FOUND` nie dotyczy tego modelu i nie jest używany.
-- **Kenwood TS-990S:** `IF` **istnieje** — `P8` jest udokumentowane jako `0: Always 0`
-  (nie potwierdza TX), a `P12` opisuje split; backend nie wyprowadza stanu TX z `IF`.
-  Tryby ustawiane są przez `OM` (Main/Sub), split przez `TB`, a `SetVfo` zwraca `Unsupported`,
-  bo model nie dokumentuje `FR`/`FT`. Sesja KNS LAN używa UTF-16LE (handshake i CAT).
-- **Kenwood TS-590S/SG:** `MD` zachowuje udokumentowane kody: `8` jest nieużywane, `9` to FSK-R;
-  split wyłącza `FR` zgodny z TX VFO. TS-890S/TS-990S mają moc 100/200 W i limity AM 25/50 W,
-  a stan mocy pochodzi z odpowiedzi radia.
-- **Icom IC-706MKIIG:** tabela instrukcji modelu kończy się na komendzie `19`; brak `1C`, `21`,
-  `25` i `14`. Profil ma `ptt: false`, `rit: false`, `split_frequency: false`, `power: false`,
-  a `SetPtt` zwraca `Unsupported` i wysyła **0 bajtów**. Do czasu HIL pozycja pozostaje
-  `HARDWARE_BEHAVIOUR_NOT_VERIFIED`.
-- **Icom (pozostałe):** `07 D0`/`07 D1` dla MAIN/SUB na IC-7610/IC-7760, dwubajtowe `1A 06`
-  (DATA ON `01 01`, DATA OFF `00 00`) tylko dla modeli wspierających, S-meter do `0241`,
-  ramki CI-V do 1024 B, adresy wyłącznie z profilu (bez fallbacku `0x44`/`0x94`).
-- **Yaesu:** `IF` 25/27-znakowe bez wnioskowania TX/SPLIT, `ST`/`FT3` per model, FT-991A
-  odrzuca PSK.
-- **Elecraft:** `TQX;` po `RX;`, keep-alive `PING;` co 1 s na K4 TCP, limit 110 W dla K3/K4,
-  `PCnnn;` bez `L` poza K4.
-- **FlexRadio:** `info` parsowane po przecinkach, `PKTUSB`/`PKTLSB` → `DIGU`/`DIGL`,
-  FLEX-6700R jest odbiornikiem bez TX, FLEX-6300 ma 2 panadaptery, AutoDiscovery korzysta
-  z `discover_radios`.
+- **Icom CI-V (`src/cat/native/icom/**`):**
+  - Profile aktywne: `IC-705` (`0xA4`, 10 W), `IC-7300` (`0x94`, 100 W), `IC-7300MK2` (`0xB6`, 100 W),
+    `IC-7610` (`0x98`, 100 W, `07 D0`/`07 D1`), `IC-7760` (`0xB2`, 200 W, `07 D0`/`07 D1`, `1A 06`),
+    `IC-9700` (`0xA2`, 100 W), `IC-905` (`0xAC`, 10 W, 6-bajtowy BCD do 10 GHz),
+    `IC-2730E` (`0x90`, 50 W), `IC-R8600` (`0x96`, odbiornik `power: false`, `ptt: false`),
+    `IC-706MKIIG` (`0x58`, fail-closed: `ptt: false`, `rit: false`, `split_frequency: false`, `power: false` —
+    `SetPtt` zwraca `Unsupported` i wysyła 0 bajtów).
+  - Moc RF skalowana per `max_power_watts` z profilu modelu (bez sztywnego 100 W); adresy CI-V
+    wyłącznie z profilu lub jawnej konfiguracji użytkownika (bez fallbacku `0x44`/`0x94`).
+  - Dwubajtowe `1A 06` (`DATA ON 01 01` / `DATA OFF 00 00`) tylko dla modeli wspierających,
+    obsługa `DATA-L` oraz trybów `PSK`, `PSK-R`, `DD`; S-meter do `0241`, ramki CI-V do 1024 B.
+- **Yaesu ASCII (`src/cat/native/yaesu/**`):**
+  - Profile aktywne: `FT-891`, `FT-991A` (odrzuca PSK), `FT-710`, `FTDX10`, `FTDX101D`/`FTDX101MP`
+    (9-cyfrowe `FA`), `FTDX3000` i `FT-450D` (8-cyfrowe `FA`).
+  - `IF` 25/27-znakowe bez wnioskowania TX/SPLIT, `ST;` w pollingu i AI, `ST`/`FT3` per model,
+    obsługa offsetów RIT/XIT, obsługa ramek odrzucenia `?;` oraz wysyłanie `TX0;` po przekroczeniu
+    timeoutu PTT.
+- **Kenwood (`src/cat/native/kenwood/**`):**
+  - `TS-590S/SG`: `MD` (kod `8` nieużywany, `9` = FSK-R), `IF` P8 jako kanał statusu, `FR` zgodny z TX VFO.
+  - `TS-890S` / `TS-990S`: tryby przez `OM`, split przez `TB`, limity mocy 100/200 W (AM 25/50 W),
+    S-meter 0–70, `CB0;/CB1;` dla TS-990S (`SetVfo` zwraca `Unsupported`, bo brak `FR`/`FT`),
+    KNS LAN z bezpiecznym dekodowaniem UTF-16LE.
+  - Wspólne: offsety RIT/XIT oraz komenda `TX1;` dla emisji cyfrowych (`FT4`, `JS8`, `DIGI`, `FSK`).
+- **Elecraft (`src/cat/native/elecraft/**`):**
+  - Dokładne dopasowanie nazw modeli, weryfikacja RX przez `TQX;`, keep-alive `PING;` co 1 s na K4 TCP,
+    limit 110 W dla K3/K4, sufiks `L` w `PC` wyłącznie na K4.
+- **FlexRadio SmartSDR (`src/cat/native/flexradio/**`):**
+  - Dokładne dopasowanie modeli, `info` parsowane po przecinkach, `PKTUSB`/`PKTLSB` → `DIGU`/`DIGL`,
+    `FLEX-6700R` jako odbiornik bez TX, `FLEX-6300` z 2 panadapterami, `AutoDiscovery` przez
+    `discover_radios`, czyszczenie `ptt_request_pending` przy `disconnect()`, `safe_poll_commands`
+    bez `sub interlock all`, poprawne skalowanie `rfpower`.
+- **Protokoły zewnętrzne i arbitraż TX (`src/cat/{hub,tx_arbiter,service,hamlib,server,rotor,flrig,tci,winkeyer}.rs`, `src/digital/**`):**
+  - **`TxArbiter` / `RigHub` / `RigService`:** awaryjne `SetPtt(false)` anuluje stan `Requesting`
+    i zeruje 3-minutowy watchdog TX; `shutdown()` w `Unknown` podejmuje ograniczoną próbę RX;
+    `RigHub::remove_rig` wysyła awaryjne `StopCw` i `SetPtt(false)`.
+  - **Hamlib (`rigctld`, proxy, `rotctld`):** dekodowanie stanów PTT `1`/`2`/`3` jako nadawanie,
+    `T 0\n` przy `disconnect()`; wbudowane proxy TCP wspiera passband w `M`, komendy CW
+    `b`/`\send_morse`/`\stop_morse` oraz pełne `\dump_state`; `rotctld` działa fail-closed przy EOF.
+  - **FLRig 2.0:** settery `n:*` korzystają z `call_nil()`, `set_power` wysyła `<int>`, `get_ptt`
+    propaguje błędy zamiast zakładać RX, `disconnect()` wysyła PTT OFF.
+  - **TCI 2.1:** parser ramek niewrażliwy na wielkość liter, WPM `1..=60`, zachowanie prosignów
+    `|SK|`, poprawne skalowanie `drive`.
+  - **K1EL WinKeyer (WK1–WK3):** komendy `<09>` PinConfig i `<04>` Lead/Tail, rozróżnienie bitu
+    statusu `0x08` między WK1 a WK2/WK3.
+  - **Mostki cyfrowe:** WSJT-X UDP (czyszczenie pustego znaku wg `NetworkMessage.hpp`, czasy
+    Qt `QDateTime` timespecs `0..=3`, limit 64 peerów), JS8Call (odrzucanie `<= 0 Hz`),
+    fldigi (domyślne RST zależne od emisji `59`/`599`, fail-closed `tx()`), N1MM (`set_broadcast(true)`).
 
 Wszystkie powyższe zachowania są zweryfikowane wyłącznie programowo (testy jednostkowe i
-integracyjne na mockach). Nie wykonano HIL ani emisji RF: `HARDWARE_BEHAVIOUR_NOT_VERIFIED=true`,
-`REAL_PTT_EXECUTED=false`, `RF_TRANSMISSION_EXECUTED=false`.
+integracyjne na mockach). Nie wykonano HIL ani emisji RF: `SOFTWARE_ONLY_VERIFICATION=true`,
+`HARDWARE_BEHAVIOUR_NOT_VERIFIED=true`, `REAL_PTT_EXECUTED=false`, `RF_TRANSMISSION_EXECUTED=false`,
+`HIL_EXECUTED=false`.

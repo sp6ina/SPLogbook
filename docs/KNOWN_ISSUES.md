@@ -1103,28 +1103,38 @@ Limitations:
   calls therefore use the bit-parallel variant, and the timing test runs in its own binary.
   Short queries (3 characters) with a distance of 2 remain the slowest case (0.9 ms).
 
-## Transmit policy after the 1.4.0 audit
+## Transmit policy and current limitations (`1.4.0`)
 
-* **PTT ON is still fail-closed.** The GUI requests hardware transmission only after the F-15
-  authorization returns `HardwareExecutionAuthorized`; a normal desktop session has no such
-  evidence, so the PTT button and shortcut do not key the radio. This is the documented
-  posture, not a regression.
-* **PTT OFF is a safety action.** `Ctrl+F7` works while a text field has focus and is delivered
-  in `requesting`, `releasing` and `unknown` states as one bounded command. It is refused only
-  when another radio owns the transmitter.
+* **GUI PTT ON is active and explicitly gated.** Desktop sessions can request TX ON via
+  `Ctrl+Shift+F7` or the VFO panel button, guarded by the single-TX `TxArbiter`, exact-modifier
+  matching (bare `F7` does nothing), all input gates (text focus, IME, modal dialogs, window
+  focus), and a 3-minute service-level TX watchdog. Hardware bench validation (HIL / NATIVE-7B)
+  remains unexecuted (`HARDWARE_BEHAVIOUR_NOT_VERIFIED`).
+* **PTT OFF is a safety action.** `Ctrl+F7` works while a text field has focus, cancels pending
+  `requesting` claims, clears the TX watchdog, and is delivered in `requesting`, `releasing` and
+  `unknown` states as one bounded command. It is refused only when another radio owns the
+  transmitter.
 * **CW and the voice keyer are operator paths.** They use the TX arbiter (CW takes a
-  time-bounded lease) and the F-17 input gates, but not F-15. Local WinKeyer and DTR keying,
-  contest macros, the CW terminal and CAT CW text all take the same lease before keying; a
-  refused lease sends nothing and shows a warning. Stop and abort are always allowed and
-  release the lease.
+  time-bounded lease) and the F-17 input gates. Local WinKeyer and DTR keying, contest macros,
+  the CW terminal and CAT CW text all take the same lease before keying; a refused lease sends
+  nothing and shows a warning. Stop and abort are always allowed and release the lease.
 * **Watchdog.** A transmission that lasts longer than three minutes is forced back to RX by
   the rig service, and the hub marks the transmitter state as unknown.
-* **Unverified contest rules are fail-closed.** Sixteen rule sets (ARRL DX, ARRL Field Day,
-  WAE, RSGB IOTA, SAC, EU HF, JIDX, All Asian, URDXC, RDA, OK/OM DX, Marconi, BARTG, NA RTTY
-  Sprint, King of Spain and VHF/UHF) report no points and no `CLAIMED-SCORE`; only SP DX,
-  CQ WW CW/SSB, CQ WPX and IARU HF are scored.
-* **Solar and SOTA sources are disabled.** The HamQTH solar feed returns an explicit
-  unavailable error and the retired SOTA endpoint returns a retired-source error; neither
-  fabricates data or an empty spot list.
-* **Delegated installer rollback can require the operator.** If the updater helper cannot
-  complete a rollback, it reports `ManualInterventionRequired` instead of claiming success.
+* **Contest rule coverage (15 verified, 15 fail-closed).** Fifteen contest families (`SP DX`,
+  `CQ WW CW/SSB`, `CQ WW RTTY`, `CQ WPX CW/SSB`, `CQ WPX RTTY`, `CQ 160m CW/SSB`, `IARU HF`,
+  `ARRL DX CW/SSB`, `WAG`, `Ukrainian DX`, `King of Spain CW/SSB`, `Helvetia`,
+  `EU HF Championship`, `Marconi Memorial HF CW`, `All Asian DX CW/SSB`) have verified scoring,
+  WAE/regional multipliers, and `CLAIMED-SCORE` export. Fifteen remaining presets without
+  complete verified tables or dedicated UI (such as WAE DX QTC, ARRL Field Day, RSGB IOTA, RDA,
+  BARTG HF RTTY, NA RTTY Sprint, VHF/UHF, SAC, OK/OM DX, JIDX, SP DX RTTY, ARI DX, RDXC,
+  ARRL 10m/160m) remain explicitly fail-closed and omit `CLAIMED-SCORE`.
+* **External feed boundaries.** The retired SOTAwatch activator spot endpoint is disabled in
+  the UI with explicit retired-source feedback (POTA spots remain active). HamQTH solar data
+  fails closed with an unavailable error when missing or invalid rather than fabricating values.
+  LoTW and eQSL download endpoints require credentials in query parameters per upstream
+  contracts (confined via `SecretUrl`, disabled redirects, and redacted errors).
+* **Hardware, packaging and updater boundaries.** `Icom IC-706MKIIG` keeps TX, RIT, split
+  frequency and power disabled fail-closed. If a delegated Windows installer rollback cannot
+  complete, the updater reports `ManualInterventionRequired` instead of claiming success.
+  Unix updater preflight reports `DiskSpaceReading::Unknown` rather than fabricating free disk
+  space. Multi-Op LAN sync replicates newly logged QSOs only (not edits or deletions).

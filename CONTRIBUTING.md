@@ -10,9 +10,9 @@ the project buildable, testable and safe for its users. Detailed commands live i
 ## 1. Before you start
 
 1. Read [`README.md`](README.md) for product scope and
-   [`docs/PROJECT_ARCHITECTURE_MAP.md`](docs/architecture/ARCHITECTURE.md) for the module map.
-2. Check [`docs/KNOWN_ISSUES.md`](docs/KNOWN_ISSUES.md) for open defects, especially
-   **F-14 (P0)** which must be resolved before any hardware validation.
+   [`docs/architecture/ARCHITECTURE.md`](docs/architecture/ARCHITECTURE.md) for the module map.
+2. Check [`docs/KNOWN_ISSUES.md`](docs/KNOWN_ISSUES.md) for open limitations and decisions
+   (note: `F-14` is software-resolved, while hardware-in-the-loop validation remains unexecuted).
 3. Fetch and start from the current `origin/main`:
 
    ```bash

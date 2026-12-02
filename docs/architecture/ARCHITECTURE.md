@@ -40,7 +40,7 @@
 - **SQLite** jest jedynym źródłem prawdy (`src/core/database/`), WAL, backup online, migracje schematu.
 - **Dane referencyjne** (`cty.dat`, `MASTER.SCP`, `lotw-user-activity.csv`) są pobierane przez updater (F-06: brak podpisu/hash).
 - **Ścieżki danych:** Windows `%APPDATA%\SPLogbook`; Linux XDG (`$XDG_DATA_HOME/splogbook`) z fallbackiem `$HOME` (F-07 = CLOSED w `R1D`: katalog `databases/` w `exe_dir`/CWD nie przysłania kanonicznej ścieżki użytkownika).
-- **Eksport:** ADIF, Cabrillo (F-21: limit 10 000 QSO), CSV, SOTA.
+- **Eksport:** ADIF, Cabrillo (F-21 = CLOSED: pełny dziennik bez limitu 10 000 QSO), CSV, SOTA, GPX, PDF Unicode.
 - **Referencje dyplomowe (F-19):** jedno centralne mapowanie `core::award_refs` tłumaczy model `AwardReferences { sota, pota }` (każda strona osobno) na pola ADIF: `MY_SOTA_REF`/`SOTA_REF` oraz kontrakt POTA `MY_SIG`+`MY_SIG_INFO` / `SIG`+`SIG_INFO`, z polami `MY_POTA_REF`/`POTA_REF` wyłącznie dla listy wielu parków. Silnik ADIF nie mapuje tych pól samodzielnie; kontrakt opisuje `docs/ADIF_AWARD_REFERENCES.md`.
 - **Synchronizacja:** frame TCP (limit 8 MiB), chunking (1 MiB), pojedynczy rekord ≤ 6 MiB, szyfrowanie ChaCha20-Poly1305.
 
@@ -105,7 +105,7 @@ manifest (Ed25519, raw bytes) → select_manifest_asset (SHA-256 + size)
 - `src/cat/so2r.rs` — konfiguracja SO2R, brak pełnej ścieżki sprzętowej.
 - WinKeyer — transport szeregowy zależny od sprzętu (HIL).
 - AppImage / DEB / RPM / Flatpak — **ZREALIZOWANE** i zweryfikowane w CI (M3-G, M3-H, M3-I, M3-J).
-- MSI/Setup nie są budowane ani publikowane przez CI (F-05).
+- MSI/Setup — **ZREALIZOWANE** i publikowane przez CI (`F-05 = CLOSED`).
 ## 8. Upload selection and batching (`ADR-113`–`ADR-121`)
 
 ```

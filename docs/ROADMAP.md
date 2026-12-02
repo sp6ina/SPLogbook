@@ -22,7 +22,7 @@ that has been remediated and must not be reopened without a reproducible regress
 
 | Platform | Minimum | Packages |
 |---|---|---|
-| Windows 10/11 x86_64 | — | portable ZIP (published path), Inno Setup user setup, WiX MSI (both implemented, not CI-published) |
+| Windows 10/11 x86_64 | — | portable ZIP, Inno Setup user setup, WiX MSI (all built, E2E-verified and published by CI; `F-05 = CLOSED`) |
 | Linux x86_64 | kernel **7.0**, glibc **2.43** | portable `tar.gz`, AppImage, DEB, RPM, Flatpak (`io.github.sp6ina.SPLogbook`, runtime `org.freedesktop.Platform` 26.08) |
 | Linux distributions | Ubuntu 26.04 LTS, Fedora 45, Arch Linux, openSUSE Tumbleweed | — |
 | Not supported | Debian 13 (glibc 2.41), openSUSE Leap 16.1 (glibc 2.40), Ubuntu interim 26.10 | — |
