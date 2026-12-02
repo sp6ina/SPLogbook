@@ -642,14 +642,30 @@ pub static ALL_ELECRAFT_PROFILES: &[&ElecraftModelProfile] = &[
     &ELECRAFT_K4HD_PROFILE,
 ];
 
-/// Wyszukuje profil Elecraft po nazwie modelu.
+/// Wyszukuje profil Elecraft po nazwie modelu (dokładne dopasowanie lub pełny token).
 pub fn find_elecraft_profile(name: &str) -> Option<&'static ElecraftModelProfile> {
     let query = name.trim().to_ascii_uppercase();
-    ALL_ELECRAFT_PROFILES.iter().copied().find(|p| {
-        p.model_id.to_ascii_uppercase() == query
-            || p.name.to_ascii_uppercase() == query
-            || query.contains(&p.model_id.to_ascii_uppercase())
-    })
+    if query.is_empty() {
+        return None;
+    }
+
+    if let Some(profile) = ALL_ELECRAFT_PROFILES
+        .iter()
+        .copied()
+        .find(|p| p.model_id.eq_ignore_ascii_case(&query) || p.name.eq_ignore_ascii_case(&query))
+    {
+        return Some(profile);
+    }
+
+    let tokens: Vec<&str> = query.split_whitespace().collect();
+    ALL_ELECRAFT_PROFILES
+        .iter()
+        .copied()
+        .filter(|p| {
+            let model_id = p.model_id.to_ascii_uppercase();
+            tokens.iter().any(|token| *token == model_id)
+        })
+        .max_by_key(|p| p.model_id.len())
 }
 
 #[cfg(test)]
@@ -859,5 +875,22 @@ mod tests {
         assert_eq!(ELECRAFT_K3_PROFILE.default_tcp_port, None);
         assert!(!ELECRAFT_KX2_PROFILE.supports_tcp);
         assert!(!ELECRAFT_KX3_PROFILE.supports_tcp);
+    }
+
+    #[test]
+    fn find_elecraft_profile_distinguishes_k3s_and_k4_variants() {
+        assert_eq!(find_elecraft_profile("K3").unwrap().model_id, "K3");
+        assert_eq!(find_elecraft_profile("K3S").unwrap().model_id, "K3S");
+        assert_eq!(
+            find_elecraft_profile("Elecraft K3S").unwrap().model_id,
+            "K3S"
+        );
+        assert_eq!(find_elecraft_profile("K4").unwrap().model_id, "K4");
+        assert_eq!(find_elecraft_profile("K4D").unwrap().model_id, "K4D");
+        assert_eq!(find_elecraft_profile("K4HD").unwrap().model_id, "K4HD");
+        assert_eq!(
+            find_elecraft_profile("Elecraft K4HD").unwrap().model_id,
+            "K4HD"
+        );
     }
 }

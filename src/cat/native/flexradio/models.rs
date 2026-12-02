@@ -735,33 +735,44 @@ pub static ALL_FLEX_PROFILES: &[(&RigModelProfile, &FlexRadioModelMeta)] = &[
     (&FLEX_GENERIC, &FLEX_GENERIC_META),
 ];
 
+fn find_flex_entry(
+    model: &str,
+) -> Option<(&'static RigModelProfile, &'static FlexRadioModelMeta)> {
+    let clean = model.trim().to_ascii_uppercase();
+    if clean.is_empty() {
+        return None;
+    }
+
+    if let Some(entry) = ALL_FLEX_PROFILES.iter().copied().find(|(profile, _)| {
+        profile.model_id.eq_ignore_ascii_case(&clean) || profile.name.eq_ignore_ascii_case(&clean)
+    }) {
+        return Some(entry);
+    }
+
+    let tokens: Vec<&str> = clean.split_whitespace().collect();
+    ALL_FLEX_PROFILES
+        .iter()
+        .copied()
+        .filter(|(profile, _)| {
+            let model_id = profile.model_id.to_ascii_uppercase();
+            tokens.iter().any(|token| *token == model_id)
+        })
+        .max_by_key(|(profile, _)| profile.model_id.len())
+}
+
 /// Wyszukuje profil po nazwie lub identyfikatorze modelu.
 /// W przypadku nierozpoznanego modelu zwraca ostrożny profil ogólny `FLEX_GENERIC`.
 pub fn find_flex_profile(model: &str) -> &'static RigModelProfile {
-    let clean = model.trim().to_ascii_uppercase();
-    for (profile, _) in ALL_FLEX_PROFILES {
-        if profile.model_id.to_ascii_uppercase() == clean
-            || profile.name.to_ascii_uppercase() == clean
-            || clean.contains(&profile.model_id.to_ascii_uppercase())
-        {
-            return profile;
-        }
-    }
-    &FLEX_GENERIC
+    find_flex_entry(model)
+        .map(|(profile, _)| profile)
+        .unwrap_or(&FLEX_GENERIC)
 }
 
 /// Zwraca metadane modelu FlexRadio dla danego identyfikatora.
 pub fn find_flex_meta(model: &str) -> &'static FlexRadioModelMeta {
-    let clean = model.trim().to_ascii_uppercase();
-    for (profile, meta) in ALL_FLEX_PROFILES {
-        if profile.model_id.to_ascii_uppercase() == clean
-            || profile.name.to_ascii_uppercase() == clean
-            || clean.contains(&profile.model_id.to_ascii_uppercase())
-        {
-            return meta;
-        }
-    }
-    &FLEX_GENERIC_META
+    find_flex_entry(model)
+        .map(|(_, meta)| meta)
+        .unwrap_or(&FLEX_GENERIC_META)
 }
 
 #[cfg(test)]
@@ -966,5 +977,30 @@ mod tests {
         assert_eq!(CatBackendKind::FlexRadio.as_str(), "flexradio");
         assert_eq!(CatBackendKind::FlexRadio.label(), "FlexRadio SmartSDR");
         assert!(CatBackendKind::ALL.contains(&CatBackendKind::FlexRadio));
+    }
+
+    #[test]
+    fn find_flex_profile_distinguishes_receive_only_and_maestro_variants() {
+        let rx_only = find_flex_profile("FLEX-6700R");
+        assert_eq!(rx_only.model_id, "FLEX-6700R");
+        assert!(!rx_only.capabilities.ptt);
+        assert!(!rx_only.capabilities.power);
+        assert!(!find_flex_meta("FLEX-6700R").has_tx);
+
+        for model in ["FLEX-6400M", "FLEX-6600M", "FLEX-8400M", "FLEX-8600M"] {
+            assert_eq!(find_flex_profile(model).model_id, model);
+            assert_eq!(find_flex_meta(model).model_id, model);
+            let with_vendor = format!("FlexRadio {model}");
+            assert_eq!(find_flex_profile(&with_vendor).model_id, model);
+        }
+
+        let cfg = crate::cat::config::FlexRadioConfig {
+            model: "FLEX-6700R".to_string(),
+            ..Default::default()
+        };
+        let backend = crate::cat::native::flexradio::FlexRadioBackend::new(cfg);
+        let caps = crate::cat::backend::RigBackend::capabilities(&backend);
+        assert!(!caps.ptt);
+        assert!(!caps.power);
     }
 }
