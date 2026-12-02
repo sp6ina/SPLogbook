@@ -6,6 +6,38 @@ use crate::core::i18n::{key, tr};
 use crate::gui::app::SpLogApp;
 use crate::gui::theme::ThemeExt;
 use eframe::egui;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const HUD_GEO_EPSILON_PX: f32 = 1.0;
+const HUD_SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
+
+static LAST_HUD_GEO_SAVE: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn geo_changed(saved: Option<[f32; 2]>, current: [f32; 2]) -> bool {
+    match saved {
+        Some([sx, sy]) => {
+            (sx - current[0]).abs() > HUD_GEO_EPSILON_PX
+                || (sy - current[1]).abs() > HUD_GEO_EPSILON_PX
+        }
+        None => true,
+    }
+}
+
+fn should_persist_hud_geo(pointer_down: bool) -> bool {
+    if pointer_down {
+        return false;
+    }
+    let mut guard = LAST_HUD_GEO_SAVE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = Instant::now();
+    if guard.is_some_and(|prev| now.duration_since(prev) < HUD_SAVE_DEBOUNCE) {
+        return false;
+    }
+    *guard = Some(now);
+    true
+}
 
 pub fn render_mini_hud_bar(app: &mut SpLogApp, ui: &mut egui::Ui) {
     if !app.config.compact_hud_mode {
@@ -50,20 +82,28 @@ pub fn render_mini_hud_bar(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 });
             },
         );
+        let mut should_save = false;
+        let pointer_down = ctx.input(|i| i.pointer.any_down());
         if let Some((pos, size)) = captured_geo
-            && (app.config.hud_saved_pos != Some(pos) || app.config.hud_saved_size != Some(size))
+            && (geo_changed(app.config.hud_saved_pos, pos)
+                || geo_changed(app.config.hud_saved_size, size))
         {
             app.config.hud_saved_pos = Some(pos);
             app.config.hud_saved_size = Some(size);
-            app.save_station_config();
+            if should_persist_hud_geo(pointer_down) {
+                should_save = true;
+            }
         }
         if exit_compact {
             app.config.compact_hud_mode = false;
             app.config.hud_always_on_top = false;
-            app.save_station_config();
+            should_save = true;
         }
         if !still_open {
             app.config.hud_always_on_top = false;
+            should_save = true;
+        }
+        if should_save {
             app.save_station_config();
         }
         return;
@@ -90,8 +130,14 @@ pub fn render_mini_hud_bar(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
     if let Some(inner) = resp {
         let rect = inner.response.rect;
-        app.config.hud_saved_pos = Some([rect.min.x, rect.min.y]);
-        app.config.hud_saved_size = Some([rect.width(), rect.height()]);
+        let pos = [rect.min.x, rect.min.y];
+        let size = [rect.width(), rect.height()];
+        if geo_changed(app.config.hud_saved_pos, pos) {
+            app.config.hud_saved_pos = Some(pos);
+        }
+        if geo_changed(app.config.hud_saved_size, size) {
+            app.config.hud_saved_size = Some(size);
+        }
     }
 
     if exit_compact {
