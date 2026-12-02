@@ -168,7 +168,7 @@ impl HamlibClient {
                     {
                         let trimmed_ptt = line.trim();
                         if !trimmed_ptt.starts_with("RPRT") {
-                            current_state.ptt = trimmed_ptt == "1";
+                            current_state.ptt = parse_hamlib_ptt(trimmed_ptt);
                         }
                     }
 
@@ -732,11 +732,16 @@ impl HamlibBackend {
         let ptt_line = self.read_line_internal().await?;
         let trimmed_ptt = ptt_line.trim();
         if !trimmed_ptt.starts_with("RPRT") && !trimmed_ptt.is_empty() {
-            state.ptt = trimmed_ptt == "1";
+            state.ptt = parse_hamlib_ptt(trimmed_ptt);
         }
 
         Ok(state)
     }
+}
+
+/// Zgodnie z `rigctld(1)`: 0 = RX, 1 = TX, 2 = TX_MIC, 3 = TX_DATA.
+fn parse_hamlib_ptt(trimmed: &str) -> bool {
+    matches!(trimmed, "1" | "2" | "3")
 }
 
 /// Parsuje odpowiedź `RPRT <code>` demona rigctld.
@@ -1387,5 +1392,57 @@ mod tests {
             count <= 2,
             "reconnected {count} times instead of backing off"
         );
+    }
+
+    #[tokio::test]
+    async fn hamlib_get_ptt_treats_states_1_2_3_as_tx_and_0_as_rx() {
+        assert!(!parse_hamlib_ptt("0"));
+        assert!(parse_hamlib_ptt("1"));
+        assert!(parse_hamlib_ptt("2"));
+        assert!(parse_hamlib_ptt("3"));
+
+        for (wire, expected_ptt) in [("0\n", false), ("1\n", true), ("2\n", true), ("3\n", true)] {
+            let (port, server_task) = run_mock_server(move |stream| async move {
+                let (reader, mut writer) = stream.into_split();
+                let mut buf_reader = BufReader::new(reader);
+                let mut line = String::new();
+
+                buf_reader.read_line(&mut line).await.unwrap();
+                line.clear();
+                writer.write_all(b"14074000\n").await.unwrap();
+
+                buf_reader.read_line(&mut line).await.unwrap();
+                line.clear();
+                writer.write_all(b"USB\n2400\n").await.unwrap();
+
+                buf_reader.read_line(&mut line).await.unwrap();
+                line.clear();
+                writer.write_all(b"0\n").await.unwrap();
+
+                buf_reader.read_line(&mut line).await.unwrap();
+                line.clear();
+                writer.write_all(b"0\nVFOA\n").await.unwrap();
+
+                buf_reader.read_line(&mut line).await.unwrap();
+                line.clear();
+                writer.write_all(b"0.5\n").await.unwrap();
+
+                buf_reader.read_line(&mut line).await.unwrap();
+                assert_eq!(line.trim(), "t");
+                writer.write_all(wire.as_bytes()).await.unwrap();
+            })
+            .await;
+
+            let mut backend = HamlibBackend::new("127.0.0.1", port);
+            backend.connect().await.unwrap();
+            let state = backend.poll().await.unwrap();
+            backend.disconnect().await;
+            server_task.await.unwrap();
+
+            assert_eq!(
+                state.ptt, expected_ptt,
+                "get_ptt reply {wire:?} must map to ptt={expected_ptt}"
+            );
+        }
     }
 }
