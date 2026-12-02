@@ -29,7 +29,7 @@ impl SpLogApp {
             !self.config.station.callsign.is_empty() && self.config.station.callsign != "N0CALL"
         };
         let mut cfg = self.config.clone();
-        cfg.schema_version = 1;
+        cfg.schema_version = crate::core::station::CURRENT_CONFIG_SCHEMA_VERSION;
         cfg.secret_store_id.clone_from(&self.paths.secret_store_id);
         cfg.is_configured = is_configured;
         cfg.dark_theme = self.gui.appearance.theme_preset.is_dark();

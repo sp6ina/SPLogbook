@@ -145,11 +145,25 @@ impl DiskPreflightRequirements {
     }
 }
 
+/// Wynik odczytu dostępnego miejsca na dysku (bez przekłamywania wartości na platformach bez API).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskSpaceReading {
+    /// Zmierzone wolne miejsce w bajtach.
+    Known(u64),
+    /// Platforma nie dostarcza pomiaru wolnego miejsca bez dodatkowych zależności.
+    Unknown,
+}
+
 /// Abstrakcja dostawcy informacji o dostępnej pojemności dysku (Capacity Provider).
 /// Umożliwia wstrzykiwanie kontrolowanych wielkości w testach oraz oddzielenie I/O.
 pub trait CapacityProvider: Send + Sync {
     /// Zwraca ilość dostępnych bajtów dla ścieżki na danym systemie plików.
     fn available_space(&self, path: &Path) -> Result<u64, UpdaterError>;
+
+    /// Zwraca odczyt wolnego miejsca (`Known` albo `Unknown`, bez sztucznego `u64::MAX`).
+    fn available_space_reading(&self, path: &Path) -> Result<DiskSpaceReading, UpdaterError> {
+        self.available_space(path).map(DiskSpaceReading::Known)
+    }
 
     /// Zwraca identyfikator systemu plików dla podanej ścieżki (do wykrywania różnych wolumenów).
     fn filesystem_id(&self, path: &Path) -> Result<String, UpdaterError>;
@@ -263,13 +277,25 @@ impl CapacityProvider for SystemCapacityProvider {
         }
         #[cfg(not(target_os = "windows"))]
         {
-            // Poza Windows nie ma przenośnego API bez dodatkowych zależności; jawnie
-            // pomijamy limit zamiast raportować zmyśloną wartość.
+            let _ = path;
+            Err(UpdaterError::DiskSpaceUnavailable(
+                "Pomiar wolnego miejsca na dysku jest niedostępny na tej platformie".into(),
+            ))
+        }
+    }
+
+    fn available_space_reading(&self, path: &Path) -> Result<DiskSpaceReading, UpdaterError> {
+        #[cfg(target_os = "windows")]
+        {
+            self.available_space(path).map(DiskSpaceReading::Known)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
             let _ = path;
             log::warn!(
-                "Pomiar wolnego miejsca na dysku jest niedostępny na tej platformie; preflight pomija limit"
+                "Pomiar wolnego miejsca na dysku jest niedostępny na tej platformie; stan przestrzeni = Unknown"
             );
-            Ok(u64::MAX)
+            Ok(DiskSpaceReading::Unknown)
         }
     }
 
@@ -296,12 +322,14 @@ pub fn verify_disk_preflight(
 
     if root_fs == staging_fs {
         // Jeden system plików — cała wymagana przestrzeń musi zmieścić się na tym wolumenie
-        let available = provider.available_space(installation_root)?;
-        if available < requirements.total_required_bytes {
-            return Err(UpdaterError::DiskSpaceUnavailable(format!(
-                "Niewystarczająca ilość wolnego miejsca na systemie plików '{root_fs}': wymagane {} B, dostępne {} B",
-                requirements.total_required_bytes, available
-            )));
+        match provider.available_space_reading(installation_root)? {
+            DiskSpaceReading::Known(available) if available < requirements.total_required_bytes => {
+                return Err(UpdaterError::DiskSpaceUnavailable(format!(
+                    "Niewystarczająca ilość wolnego miejsca na systemie plików '{root_fs}': wymagane {} B, dostępne {} B",
+                    requirements.total_required_bytes, available
+                )));
+            }
+            DiskSpaceReading::Known(_) | DiskSpaceReading::Unknown => {}
         }
     } else {
         // Dwa różne systemy plików — badamy staging i instalację osobno
@@ -311,11 +339,13 @@ pub fn verify_disk_preflight(
             .and_then(|v| v.checked_add(requirements.filesystem_safety_margin))
             .ok_or(UpdaterError::DiskSpaceOverflow)?;
 
-        let staging_available = provider.available_space(staging_dir)?;
-        if staging_available < staging_needed {
-            return Err(UpdaterError::DiskSpaceUnavailable(format!(
-                "Niewystarczające miejsce dla stagingu na systemie plików '{staging_fs}': wymagane {staging_needed} B, dostępne {staging_available} B"
-            )));
+        match provider.available_space_reading(staging_dir)? {
+            DiskSpaceReading::Known(staging_available) if staging_available < staging_needed => {
+                return Err(UpdaterError::DiskSpaceUnavailable(format!(
+                    "Niewystarczające miejsce dla stagingu na systemie plików '{staging_fs}': wymagane {staging_needed} B, dostępne {staging_available} B"
+                )));
+            }
+            DiskSpaceReading::Known(_) | DiskSpaceReading::Unknown => {}
         }
 
         let root_needed = requirements
@@ -325,11 +355,13 @@ pub fn verify_disk_preflight(
             .and_then(|v| v.checked_add(requirements.filesystem_safety_margin))
             .ok_or(UpdaterError::DiskSpaceOverflow)?;
 
-        let root_available = provider.available_space(installation_root)?;
-        if root_available < root_needed {
-            return Err(UpdaterError::DiskSpaceUnavailable(format!(
-                "Niewystarczające miejsce dla instalacji na systemie plików '{root_fs}': wymagane {root_needed} B, dostępne {root_available} B"
-            )));
+        match provider.available_space_reading(installation_root)? {
+            DiskSpaceReading::Known(root_available) if root_available < root_needed => {
+                return Err(UpdaterError::DiskSpaceUnavailable(format!(
+                    "Niewystarczające miejsce dla instalacji na systemie plików '{root_fs}': wymagane {root_needed} B, dostępne {root_available} B"
+                )));
+            }
+            DiskSpaceReading::Known(_) | DiskSpaceReading::Unknown => {}
         }
     }
 

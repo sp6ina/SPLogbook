@@ -479,7 +479,16 @@ impl AppConfig {
                 file.flush()?;
                 file.sync_all()?;
                 drop(file);
-                std::fs::rename(&tmp_path, path)
+                std::fs::rename(&tmp_path, path)?;
+                #[cfg(unix)]
+                {
+                    if let Some(parent) = path.parent()
+                        && let Ok(dir) = std::fs::File::open(parent)
+                    {
+                        let _ = dir.sync_all();
+                    }
+                }
+                Ok(())
             })();
 
             if write_res.is_err() {

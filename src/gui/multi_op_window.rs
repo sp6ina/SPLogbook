@@ -85,7 +85,7 @@ pub fn render_multi_op_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                 .clicked()
                             {
                                 app.config.lan_sync_secret =
-                                    crate::api::server::generate_api_key()[..12].to_string();
+                                    crate::api::server::generate_api_key()[..32].to_string();
                                 app.save_station_config();
                             }
                         });
