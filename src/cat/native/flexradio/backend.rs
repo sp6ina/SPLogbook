@@ -752,7 +752,8 @@ impl FlexRadioBackend {
                         .get("rfpower")
                         .and_then(|s| s.parse::<f32>().ok())
                 {
-                    self.rf_power_watts = p;
+                    let max_w = self.profile.max_power_watts();
+                    self.rf_power_watts = (p.clamp(0.0, 100.0) / 100.0) * max_w;
                 }
             }
             _ => {}
@@ -1392,8 +1393,15 @@ impl RigBackend for FlexRadioBackend {
                     self.execute_set_ptt_false(&endpoint).await?;
                 }
                 RigCommand::SetPower(watts) => {
-                    let power = watts.round().clamp(0.0, 100.0) as u32;
-                    let cmd = format!("transmit set rfpower={power}");
+                    if !self.profile.capabilities.power {
+                        return Err(RigError::Unsupported {
+                            backend: CatBackendKind::FlexRadio,
+                            command: "SetPower",
+                        });
+                    }
+                    let max_w = self.profile.max_power_watts().max(1.0);
+                    let pct = ((watts / max_w).clamp(0.0, 1.0) * 100.0).round() as u32;
+                    let cmd = format!("transmit set rfpower={pct}");
 
                     self.send_and_await_ack(cmd, &endpoint).await?;
                 }
@@ -1475,7 +1483,7 @@ impl RigBackend for FlexRadioBackend {
             if let Some(conn) = self
                 .connection
                 .as_mut()
-                .filter(|_| self.ptt_initiated_by_this_session)
+                .filter(|_| self.ptt_initiated_by_this_session || self.ptt_request_pending)
             {
                 let cmd = FlexCommand::new(self.seq_allocator.next_seq(), "xmit 0");
                 let _ =

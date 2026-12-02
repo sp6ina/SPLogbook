@@ -535,3 +535,21 @@ fn kenwood_rit_offsets_smeter_scales_and_safe_utf16_decode() {
         Err(KenwoodCodecError::FrameTooLarge { .. })
     ));
 }
+
+#[test]
+fn flexradio_profiles_exclude_sub_interlock_all_and_scale_power() {
+    use splogbook::cat::native::flexradio::models::ALL_FLEX_PROFILES;
+
+    for (profile, _) in ALL_FLEX_PROFILES {
+        assert!(
+            !profile.safe_poll_commands.contains(&"sub interlock all"),
+            "{} must not include sub interlock all in safe_poll_commands",
+            profile.model_id
+        );
+        if profile.model_id == "FLEX-6700R" || profile.model_id == "FLEX-GENERIC" {
+            assert_eq!(profile.max_power_watts(), 0.0);
+        } else {
+            assert_eq!(profile.max_power_watts(), 100.0);
+        }
+    }
+}

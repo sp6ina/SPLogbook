@@ -74,7 +74,7 @@ pub static FLEX_6300: RigModelProfile = RigModelProfile {
         filter_width: true,
         noise_reduction: true,
     },
-    safe_poll_commands: &["sub slice all", "sub tx all", "sub interlock all"],
+    safe_poll_commands: &["sub slice all", "sub tx all"],
 };
 
 pub static FLEX_6300_META: FlexRadioModelMeta = FlexRadioModelMeta {
@@ -126,7 +126,7 @@ pub static FLEX_6400: RigModelProfile = RigModelProfile {
         filter_width: true,
         noise_reduction: true,
     },
-    safe_poll_commands: &["sub slice all", "sub tx all", "sub interlock all"],
+    safe_poll_commands: &["sub slice all", "sub tx all"],
 };
 
 pub static FLEX_6400_META: FlexRadioModelMeta = FlexRadioModelMeta {
@@ -178,7 +178,7 @@ pub static FLEX_6400M: RigModelProfile = RigModelProfile {
         filter_width: true,
         noise_reduction: true,
     },
-    safe_poll_commands: &["sub slice all", "sub tx all", "sub interlock all"],
+    safe_poll_commands: &["sub slice all", "sub tx all"],
 };
 
 pub static FLEX_6400M_META: FlexRadioModelMeta = FlexRadioModelMeta {
@@ -230,7 +230,7 @@ pub static FLEX_6500: RigModelProfile = RigModelProfile {
         filter_width: true,
         noise_reduction: true,
     },
-    safe_poll_commands: &["sub slice all", "sub tx all", "sub interlock all"],
+    safe_poll_commands: &["sub slice all", "sub tx all"],
 };
 
 pub static FLEX_6500_META: FlexRadioModelMeta = FlexRadioModelMeta {
@@ -282,7 +282,7 @@ pub static FLEX_6600: RigModelProfile = RigModelProfile {
         filter_width: true,
         noise_reduction: true,
     },
-    safe_poll_commands: &["sub slice all", "sub tx all", "sub interlock all"],
+    safe_poll_commands: &["sub slice all", "sub tx all"],
 };
 
 pub static FLEX_6600_META: FlexRadioModelMeta = FlexRadioModelMeta {
@@ -334,7 +334,7 @@ pub static FLEX_6600M: RigModelProfile = RigModelProfile {
         filter_width: true,
         noise_reduction: true,
     },
-    safe_poll_commands: &["sub slice all", "sub tx all", "sub interlock all"],
+    safe_poll_commands: &["sub slice all", "sub tx all"],
 };
 
 pub static FLEX_6600M_META: FlexRadioModelMeta = FlexRadioModelMeta {
@@ -386,7 +386,7 @@ pub static FLEX_6700: RigModelProfile = RigModelProfile {
         filter_width: true,
         noise_reduction: true,
     },
-    safe_poll_commands: &["sub slice all", "sub tx all", "sub interlock all"],
+    safe_poll_commands: &["sub slice all", "sub tx all"],
 };
 
 pub static FLEX_6700_META: FlexRadioModelMeta = FlexRadioModelMeta {
@@ -438,7 +438,7 @@ pub static FLEX_8400: RigModelProfile = RigModelProfile {
         filter_width: true,
         noise_reduction: true,
     },
-    safe_poll_commands: &["sub slice all", "sub tx all", "sub interlock all"],
+    safe_poll_commands: &["sub slice all", "sub tx all"],
 };
 
 pub static FLEX_8400_META: FlexRadioModelMeta = FlexRadioModelMeta {
@@ -490,7 +490,7 @@ pub static FLEX_8400M: RigModelProfile = RigModelProfile {
         filter_width: true,
         noise_reduction: true,
     },
-    safe_poll_commands: &["sub slice all", "sub tx all", "sub interlock all"],
+    safe_poll_commands: &["sub slice all", "sub tx all"],
 };
 
 pub static FLEX_8400M_META: FlexRadioModelMeta = FlexRadioModelMeta {
@@ -542,7 +542,7 @@ pub static FLEX_8600: RigModelProfile = RigModelProfile {
         filter_width: true,
         noise_reduction: true,
     },
-    safe_poll_commands: &["sub slice all", "sub tx all", "sub interlock all"],
+    safe_poll_commands: &["sub slice all", "sub tx all"],
 };
 
 pub static FLEX_8600_META: FlexRadioModelMeta = FlexRadioModelMeta {
@@ -594,7 +594,7 @@ pub static FLEX_8600M: RigModelProfile = RigModelProfile {
         filter_width: true,
         noise_reduction: true,
     },
-    safe_poll_commands: &["sub slice all", "sub tx all", "sub interlock all"],
+    safe_poll_commands: &["sub slice all", "sub tx all"],
 };
 
 pub static FLEX_8600M_META: FlexRadioModelMeta = FlexRadioModelMeta {
@@ -699,7 +699,7 @@ pub static FLEX_6700R: RigModelProfile = RigModelProfile {
         filter_width: true,
         noise_reduction: true,
     },
-    safe_poll_commands: &["sub slice all", "sub tx all", "sub interlock all"],
+    safe_poll_commands: &["sub slice all", "sub tx all"],
 };
 
 pub static FLEX_6700R_META: FlexRadioModelMeta = FlexRadioModelMeta {
