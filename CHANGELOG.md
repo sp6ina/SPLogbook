@@ -190,8 +190,23 @@ releases.
   input buffer edits cleanly without overwriting explicit `0x94` addresses or blocking
   Backspace.
 - CAT Settings highlights the active backend tag case-insensitively (`eq_ignore_ascii_case`),
-  and the VFO panel renders full GHz digits on microwave bands (`>= 1 GHz`, e.g. `1 296.200.000`
-  and `10 368.100.000`).
+  synchronizes Hamlib Serial settings directly with `HamlibConfig`, and removes the dead
+  rotor test placeholder; the VFO panel displays the actual active rig model, renders full
+  GHz digits on microwave bands (`>= 1 GHz`, e.g. `1 296.200.000` and `10 368.100.000`),
+  shows `—` instead of a placeholder SWR value, removes non-functional DSP/RF toggles, and
+  updates rotor azimuth only after `rotctld` confirms the command.
+- Rhai plugin `notify(...)` messages are drained into GUI toast notifications; DX cluster
+  menu filters (`current band`, `hide FT8`, `hide skimmers`) filter spots in the cluster
+  panel; Send Spot reports an error instead of success when disconnected from Telnet; and
+  inactive satellite auto-tracking checkboxes are disabled by default with an explanatory
+  tooltip.
+- Local REST API restarts cleanly when regenerating the API key, surfaces port bind errors
+  as GUI toasts, and persists its enabled state; Cloudlog uploads support a configurable
+  `station_profile_id` (default `"1"`); the Upload Queue hides the unused empty eQSL row;
+  SOTA CSV export always covers the full active journal even when an advanced filter is
+  active; and GUI errors in Voice Keyer (including creating the recordings directory),
+  Wake-on-LAN (red error status), Journal Manager, Advanced Filter, Audio Recorder, QSL
+  Designer, and PSK Reporter are surfaced instead of silently ignored.
 - Yaesu `IF` decoding uses the documented 25- and 27-character layouts, reads the mode from
   the correct field and no longer infers PTT or split from it.
 - Kenwood LAN login uses the model-specific `##ID` frame, decodes UTF-16LE safely, and no
