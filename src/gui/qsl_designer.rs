@@ -349,37 +349,6 @@ impl QslDesignerDialog {
                         {
                             use printpdf::*;
 
-                            fn text_ops(
-                                text: impl Into<String>,
-                                size_pt: f32,
-                                x_mm: f32,
-                                y_mm: f32,
-                                bold: bool,
-                            ) -> Vec<Op> {
-                                let safe_text = crate::core::text::transliterate_pl(&text.into());
-                                vec![
-                                    Op::StartTextSection,
-                                    Op::SetFont {
-                                        font: PdfFontHandle::Builtin(if bold {
-                                            BuiltinFont::HelveticaBold
-                                        } else {
-                                            BuiltinFont::Helvetica
-                                        }),
-                                        size: Pt(size_pt),
-                                    },
-                                    Op::SetFillColor {
-                                        col: Color::Rgb(Rgb::new(0.0, 0.0, 0.0, None)),
-                                    },
-                                    Op::SetTextCursor {
-                                        pos: Point::new(Mm(x_mm), Mm(y_mm)),
-                                    },
-                                    Op::ShowText {
-                                        items: vec![TextItem::Text(safe_text)],
-                                    },
-                                    Op::EndTextSection,
-                                ]
-                            }
-
                             let (cols, rows_per_page) = match self.sheet_format {
                                 LabelSheetFormat::Avery3x8 => (3, 8),
                                 LabelSheetFormat::Avery3x7 => (3, 7),
@@ -394,6 +363,7 @@ impl QslDesignerDialog {
 
                             let labels_per_page = (cols * rows_per_page).max(1);
                             let mut doc = PdfDocument::new("QSL Labels Sheet");
+                            let unicode_font = crate::gui::app_export::embed_unicode_font(&mut doc);
 
                             for chunk in self.queued_qsos.chunks(labels_per_page) {
                                 let mut ops: Vec<Op> = Vec::new();
@@ -403,21 +373,23 @@ impl QslDesignerDialog {
                                     let x_mm = self.margin_left_mm + (col as f32) * col_w_mm;
                                     let y_mm = 297.0 - self.margin_top_mm - (row as f32) * row_h_mm;
 
-                                    ops.extend(text_ops(
+                                    ops.extend(crate::gui::app_export::pdf_text_ops(
                                         format!("TO: {}", qso.callsign),
                                         11.0,
                                         x_mm + 2.0,
                                         y_mm - 5.0,
                                         true,
+                                        &unicode_font,
                                     ));
-                                    ops.extend(text_ops(
+                                    ops.extend(crate::gui::app_export::pdf_text_ops(
                                         format!("QSO: {} {}", qso.qso_date, qso.time_on),
                                         9.0,
                                         x_mm + 2.0,
                                         y_mm - 11.0,
                                         false,
+                                        &unicode_font,
                                     ));
-                                    ops.extend(text_ops(
+                                    ops.extend(crate::gui::app_export::pdf_text_ops(
                                         format!(
                                             "{} | {} | RST {}",
                                             qso.band, qso.mode, qso.rst_sent
@@ -426,13 +398,15 @@ impl QslDesignerDialog {
                                         x_mm + 2.0,
                                         y_mm - 17.0,
                                         false,
+                                        &unicode_font,
                                     ));
-                                    ops.extend(text_ops(
+                                    ops.extend(crate::gui::app_export::pdf_text_ops(
                                         format!("TNX QSL! 73 de {my_callsign}"),
                                         8.0,
                                         x_mm + 2.0,
                                         y_mm - 23.0,
                                         false,
+                                        &unicode_font,
                                     ));
                                 }
                                 doc.pages.push(PdfPage::new(Mm(210.0), Mm(297.0), ops));

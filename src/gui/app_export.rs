@@ -5,6 +5,191 @@
 use super::*;
 use crate::core::i18n::{Msg, key, tr};
 
+/// Osadzona czcionka TrueType z zasobów `egui::FontDefinitions::default()` (obsługa polskich
+/// i europejskich diakrytyków oraz cyrylicy w PDF bez dodatkowych plików w repozytorium).
+pub struct PdfUnicodeFont {
+    pub font_id: Option<printpdf::FontId>,
+    pub font_name: &'static str,
+}
+
+/// Próbuje osadzić w dokumencie PDF czcionkę TrueType z wkompilowanych zasobów `egui`
+/// (`Ubuntu-Light`, następnie `Hack`), z awaryjnym fallbackiem na czcionkę systemową.
+pub fn embed_unicode_font(doc: &mut printpdf::PdfDocument) -> PdfUnicodeFont {
+    let defs = eframe::egui::FontDefinitions::default();
+    let mut warnings = Vec::new();
+    for name in ["Ubuntu-Light", "Hack"] {
+        if let Some(font_data) = defs.font_data.get(name)
+            && let Some(parsed) = printpdf::ParsedFont::from_bytes(&font_data.font, 0, &mut warnings)
+        {
+            let id = doc.add_font(&parsed);
+            return PdfUnicodeFont {
+                font_id: Some(id),
+                font_name: name,
+            };
+        }
+    }
+    let system_candidates: &[(&str, &str)] = &[
+        ("DejaVuSans", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        ("LiberationSans", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
+        ("Arial", r"C:\Windows\Fonts\arial.ttf"),
+    ];
+    for &(label, path) in system_candidates {
+        if let Ok(bytes) = std::fs::read(path)
+            && let Some(parsed) = printpdf::ParsedFont::from_bytes(&bytes, 0, &mut warnings)
+        {
+            let id = doc.add_font(&parsed);
+            return PdfUnicodeFont {
+                font_id: Some(id),
+                font_name: label,
+            };
+        }
+    }
+    PdfUnicodeFont {
+        font_id: None,
+        font_name: "Builtin-Helvetica",
+    }
+}
+
+/// Buduje operacje tekstowe `printpdf` z obsługą Unicode (osadzony TTF) albo awaryjnym ASCII.
+pub fn pdf_text_ops(
+    text: impl Into<String>,
+    size_pt: f32,
+    x_mm: f32,
+    y_mm: f32,
+    bold: bool,
+    unicode_font: &PdfUnicodeFont,
+) -> Vec<printpdf::Op> {
+    use printpdf::*;
+    let raw = text.into();
+    let (font, rendered) = match &unicode_font.font_id {
+        Some(id) => (PdfFontHandle::External(id.clone()), raw),
+        None => (
+            PdfFontHandle::Builtin(if bold {
+                BuiltinFont::HelveticaBold
+            } else {
+                BuiltinFont::Helvetica
+            }),
+            crate::core::text::transliterate_pl(&raw),
+        ),
+    };
+    vec![
+        Op::StartTextSection,
+        Op::SetFont {
+            font,
+            size: Pt(size_pt),
+        },
+        Op::SetFillColor {
+            col: Color::Rgb(Rgb::new(0.0, 0.0, 0.0, None)),
+        },
+        Op::SetTextCursor {
+            pos: Point::new(Mm(x_mm), Mm(y_mm)),
+        },
+        Op::ShowText {
+            items: vec![TextItem::Text(rendered)],
+        },
+        Op::EndTextSection,
+    ]
+}
+
+/// Generuje dokument PDF z logiem QSO i zwraca `(bajty_pdf, nazwa_użytej_czcionki)`.
+pub fn build_log_pdf_bytes(
+    callsign: &str,
+    qsos: &[crate::core::qso::QsoRecord],
+) -> (Vec<u8>, &'static str) {
+    use printpdf::*;
+
+    let mut doc = PdfDocument::new("SPLogbook Log");
+    let font = embed_unicode_font(&mut doc);
+
+    let headers = [
+        "Date", "Time", "Callsign", "Band", "Mode", "RST S", "RST R", "Country", "QSL",
+    ];
+    let x_positions = [10.0f32, 35.0, 55.0, 85.0, 105.0, 125.0, 140.0, 155.0, 185.0];
+
+    let mut ops: Vec<Op> = Vec::new();
+    ops.extend(pdf_text_ops("SPLogbook Log", 24.0, 10.0, 280.0, true, &font));
+    ops.extend(pdf_text_ops(
+        format!("Operator: {callsign}"),
+        12.0,
+        10.0,
+        270.0,
+        false,
+        &font,
+    ));
+    ops.extend(pdf_text_ops(
+        format!("Date: {}", jiff::ZonedDateTime::now().strftime("%Y-%m-%d")),
+        12.0,
+        10.0,
+        265.0,
+        false,
+        &font,
+    ));
+
+    let mut y_pos = 250.0f32;
+    for (i, header) in headers.iter().enumerate() {
+        ops.extend(pdf_text_ops(*header, 10.0, x_positions[i], y_pos, true, &font));
+    }
+    y_pos -= 5.0;
+
+    let mut row_count = 0usize;
+    let mut page_num = 1usize;
+
+    for qso in qsos {
+        if y_pos < 20.0 {
+            doc.pages
+                .push(PdfPage::new(Mm(210.0), Mm(297.0), std::mem::take(&mut ops)));
+            y_pos = 280.0;
+            page_num += 1;
+        }
+        ops.extend(pdf_text_ops(qso.qso_date.as_str(), 10.0, x_positions[0], y_pos, false, &font));
+        ops.extend(pdf_text_ops(qso.time_on.as_str(), 10.0, x_positions[1], y_pos, false, &font));
+        ops.extend(pdf_text_ops(qso.callsign.as_str(), 10.0, x_positions[2], y_pos, false, &font));
+        ops.extend(pdf_text_ops(qso.band.as_str(), 10.0, x_positions[3], y_pos, false, &font));
+        ops.extend(pdf_text_ops(qso.mode.as_str(), 10.0, x_positions[4], y_pos, false, &font));
+        ops.extend(pdf_text_ops(qso.rst_sent.as_str(), 10.0, x_positions[5], y_pos, false, &font));
+        ops.extend(pdf_text_ops(qso.rst_rcvd.as_str(), 10.0, x_positions[6], y_pos, false, &font));
+        ops.extend(pdf_text_ops(
+            qso.country.as_deref().unwrap_or(""),
+            10.0,
+            x_positions[7],
+            y_pos,
+            false,
+            &font,
+        ));
+        ops.extend(pdf_text_ops(
+            format!("{}/{}", qso.qsl_sent, qso.qsl_rcvd),
+            10.0,
+            x_positions[8],
+            y_pos,
+            false,
+            &font,
+        ));
+        y_pos -= 5.0;
+        row_count += 1;
+    }
+
+    ops.extend(pdf_text_ops(
+        format!("Total QSOs: {row_count}"),
+        12.0,
+        10.0,
+        10.0,
+        false,
+        &font,
+    ));
+    ops.extend(pdf_text_ops(
+        format!("Page {page_num}"),
+        12.0,
+        180.0,
+        10.0,
+        false,
+        &font,
+    ));
+
+    doc.pages.push(PdfPage::new(Mm(210.0), Mm(297.0), ops));
+    let mut warnings = Vec::new();
+    (doc.save(&PdfSaveOptions::default(), &mut warnings), font.font_name)
+}
+
 impl SpLogApp {
     pub fn export_cabrillo(&mut self) {
         // Cabrillo to log zawodów: wyłącznie QSO z sesji, nigdy cały dziennik.
@@ -126,209 +311,55 @@ impl SpLogApp {
             .set_file_name("SPLogbook.pdf")
             .save_file()
         {
-            use printpdf::*;
-
-            fn text_ops(
-                text: impl Into<String>,
-                size_pt: f32,
-                x_mm: f32,
-                y_mm: f32,
-                bold: bool,
-            ) -> Vec<Op> {
-                let safe_text = crate::core::text::transliterate_pl(&text.into());
-                vec![
-                    Op::StartTextSection,
-                    Op::SetFont {
-                        font: PdfFontHandle::Builtin(if bold {
-                            BuiltinFont::HelveticaBold
-                        } else {
-                            BuiltinFont::Helvetica
-                        }),
-                        size: Pt(size_pt),
+            let log_db = std::sync::Arc::clone(&self.services.log_db);
+            let journal_id = self.active_journal.id.clone();
+            let callsign = self.config.station.callsign.clone();
+            let notice_tx = self.runtime.notice_tx.clone();
+            std::thread::spawn(move || {
+                let qsos = match log_db.lock() {
+                    Ok(db) => match db.get_all_qsos_for_journal(&journal_id) {
+                        Ok(list) => list,
+                        Err(e) => {
+                            let _ = notice_tx.send(BackgroundNotice {
+                                severity: crate::gui::state::ToastSeverity::Error,
+                                msg: Msg::new(key::EXPORT_ERR_READ_LOG).arg("err", e),
+                            });
+                            return;
+                        }
                     },
-                    Op::SetFillColor {
-                        col: Color::Rgb(Rgb::new(0.0, 0.0, 0.0, None)),
-                    },
-                    Op::SetTextCursor {
-                        pos: Point::new(Mm(x_mm), Mm(y_mm)),
-                    },
-                    Op::ShowText {
-                        items: vec![TextItem::Text(safe_text)],
-                    },
-                    Op::EndTextSection,
-                ]
-            }
-
-            let qsos = match self.services.log_db.lock() {
-                Ok(db) => match db.get_all_qsos_for_journal(&self.active_journal.id) {
-                    Ok(list) => list,
                     Err(e) => {
-                        self.gui.chrome.status_message = Some(
-                            Msg::new(key::EXPORT_ERR_READ_LOG)
-                                .arg("err", &e)
-                                .text(self.gui.appearance.language),
-                        );
+                        let _ = notice_tx.send(BackgroundNotice {
+                            severity: crate::gui::state::ToastSeverity::Error,
+                            msg: Msg::new(key::EXPORT_ERR_OPEN_LOG).arg("err", e),
+                        });
                         return;
                     }
-                },
-                Err(e) => {
-                    self.gui.chrome.status_message = Some(
-                        Msg::new(key::EXPORT_ERR_OPEN_LOG)
-                            .arg("err", &e)
-                            .text(self.gui.appearance.language),
-                    );
-                    return;
+                };
+                let row_count = qsos.len();
+                let (bytes, _) = build_log_pdf_bytes(&callsign, &qsos);
+                match std::fs::write(&path, bytes) {
+                    Ok(()) => {
+                        let filename = path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string();
+                        let _ = notice_tx.send(BackgroundNotice {
+                            severity: crate::gui::state::ToastSeverity::Success,
+                            msg: Msg::new(key::EXPORT_PDF_DONE)
+                                .arg("count", row_count)
+                                .arg("file", filename),
+                        });
+                        let _ = open::that(&path);
+                    }
+                    Err(e) => {
+                        let _ = notice_tx.send(BackgroundNotice {
+                            severity: crate::gui::state::ToastSeverity::Error,
+                            msg: Msg::new(key::EXPORT_ERR_SAVE_PDF).arg("err", e),
+                        });
+                    }
                 }
-            };
-
-            let mut doc = PdfDocument::new("SPLogbook Log");
-
-            // Table headers
-            let headers = [
-                "Date", "Time", "Callsign", "Band", "Mode", "RST S", "RST R", "Country", "QSL",
-            ];
-            let x_positions = [10.0f32, 35.0, 55.0, 85.0, 105.0, 125.0, 140.0, 155.0, 185.0];
-
-            let mut ops: Vec<Op> = Vec::new();
-            ops.extend(text_ops("SPLogbook Log", 24.0, 10.0, 280.0, true));
-            ops.extend(text_ops(
-                format!("Operator: {}", self.config.station.callsign),
-                12.0,
-                10.0,
-                270.0,
-                false,
-            ));
-            ops.extend(text_ops(
-                format!("Date: {}", jiff::ZonedDateTime::now().strftime("%Y-%m-%d")),
-                12.0,
-                10.0,
-                265.0,
-                false,
-            ));
-
-            let mut y_pos = 250.0f32;
-            for (i, header) in headers.iter().enumerate() {
-                ops.extend(text_ops(*header, 10.0, x_positions[i], y_pos, true));
-            }
-            y_pos -= 5.0;
-
-            let mut row_count = 0usize;
-            let mut page_num = 1usize;
-
-            for qso in &qsos {
-                if y_pos < 20.0 {
-                    doc.pages
-                        .push(PdfPage::new(Mm(210.0), Mm(297.0), std::mem::take(&mut ops)));
-                    y_pos = 280.0;
-                    page_num += 1;
-                }
-                ops.extend(text_ops(
-                    qso.qso_date.as_str(),
-                    10.0,
-                    x_positions[0],
-                    y_pos,
-                    false,
-                ));
-                ops.extend(text_ops(
-                    qso.time_on.as_str(),
-                    10.0,
-                    x_positions[1],
-                    y_pos,
-                    false,
-                ));
-                ops.extend(text_ops(
-                    qso.callsign.as_str(),
-                    10.0,
-                    x_positions[2],
-                    y_pos,
-                    false,
-                ));
-                ops.extend(text_ops(
-                    qso.band.as_str(),
-                    10.0,
-                    x_positions[3],
-                    y_pos,
-                    false,
-                ));
-                ops.extend(text_ops(
-                    qso.mode.as_str(),
-                    10.0,
-                    x_positions[4],
-                    y_pos,
-                    false,
-                ));
-                ops.extend(text_ops(
-                    qso.rst_sent.as_str(),
-                    10.0,
-                    x_positions[5],
-                    y_pos,
-                    false,
-                ));
-                ops.extend(text_ops(
-                    qso.rst_rcvd.as_str(),
-                    10.0,
-                    x_positions[6],
-                    y_pos,
-                    false,
-                ));
-                ops.extend(text_ops(
-                    qso.country.as_deref().unwrap_or(""),
-                    10.0,
-                    x_positions[7],
-                    y_pos,
-                    false,
-                ));
-                ops.extend(text_ops(
-                    format!("{}/{}", qso.qsl_sent, qso.qsl_rcvd),
-                    10.0,
-                    x_positions[8],
-                    y_pos,
-                    false,
-                ));
-                y_pos -= 5.0;
-                row_count += 1;
-            }
-
-            // Footer
-            ops.extend(text_ops(
-                format!("Total QSOs: {row_count}"),
-                12.0,
-                10.0,
-                10.0,
-                false,
-            ));
-            ops.extend(text_ops(
-                format!("Page {page_num}"),
-                12.0,
-                180.0,
-                10.0,
-                false,
-            ));
-
-            doc.pages.push(PdfPage::new(Mm(210.0), Mm(297.0), ops));
-
-            let mut warnings = Vec::new();
-            let bytes = doc.save(&PdfSaveOptions::default(), &mut warnings);
-            match std::fs::write(&path, bytes) {
-                Ok(()) => {
-                    let filename = path.file_name().unwrap_or_default().to_string_lossy();
-                    self.gui.chrome.push_status_toast(
-                        crate::gui::state::ToastSeverity::Success,
-                        crate::core::i18n::Msg::new(crate::core::i18n::key::EXPORT_PDF_DONE)
-                            .arg("count", row_count)
-                            .arg("file", &filename)
-                            .text(self.gui.appearance.language),
-                    );
-                    let _ = open::that(&path);
-                }
-                Err(e) => {
-                    self.gui.chrome.status_message = Some(
-                        Msg::new(key::EXPORT_ERR_SAVE_PDF)
-                            .arg("err", &e)
-                            .text(self.gui.appearance.language),
-                    );
-                }
-            }
+            });
         }
     }
 
@@ -338,89 +369,84 @@ impl SpLogApp {
             .set_file_name("SPLogbook.gpx")
             .save_file()
         {
-            use geo_types::Point;
-            use gpx::{Gpx, GpxVersion, Waypoint};
+            let log_db = std::sync::Arc::clone(&self.services.log_db);
+            let journal_id = self.active_journal.id.clone();
+            let notice_tx = self.runtime.notice_tx.clone();
+            std::thread::spawn(move || {
+                use geo_types::Point;
+                use gpx::{Gpx, GpxVersion, Waypoint};
 
-            fn gridsquare_to_latlon(grid: &str) -> Option<(f64, f64)> {
-                // Współdzielona, zwalidowana logika lokatora Maidenhead (core::geo)
-                // zamiast lokalnej duplikacji bez walidacji formatu wejścia.
-                crate::core::geo::locator_to_coordinates(grid)
-                    .ok()
-                    .map(|c| (c.latitude, c.longitude))
-            }
-
-            let qsos = match self.services.log_db.lock() {
-                Ok(db) => match db.get_all_qsos_for_journal(&self.active_journal.id) {
-                    Ok(list) => list,
+                let qsos = match log_db.lock() {
+                    Ok(db) => match db.get_all_qsos_for_journal(&journal_id) {
+                        Ok(list) => list,
+                        Err(e) => {
+                            let _ = notice_tx.send(BackgroundNotice {
+                                severity: crate::gui::state::ToastSeverity::Error,
+                                msg: Msg::new(key::EXPORT_ERR_READ_LOG).arg("err", e),
+                            });
+                            return;
+                        }
+                    },
                     Err(e) => {
-                        self.gui.chrome.status_message = Some(
-                            Msg::new(key::EXPORT_ERR_READ_LOG)
-                                .arg("err", &e)
-                                .text(self.gui.appearance.language),
-                        );
+                        let _ = notice_tx.send(BackgroundNotice {
+                            severity: crate::gui::state::ToastSeverity::Error,
+                            msg: Msg::new(key::EXPORT_ERR_OPEN_LOG).arg("err", e),
+                        });
                         return;
                     }
-                },
-                Err(e) => {
-                    self.gui.chrome.status_message = Some(
-                        Msg::new(key::EXPORT_ERR_OPEN_LOG)
-                            .arg("err", &e)
-                            .text(self.gui.appearance.language),
-                    );
-                    return;
-                }
-            };
+                };
 
-            let mut gpx = Gpx {
-                version: GpxVersion::Gpx11,
-                ..Gpx::default()
-            };
+                let mut gpx = Gpx {
+                    version: GpxVersion::Gpx11,
+                    ..Gpx::default()
+                };
 
-            let mut row_count = 0;
-            for qso in &qsos {
-                if let Some(grid) = &qso.gridsquare
-                    && let Some((lat, lon)) = gridsquare_to_latlon(grid)
-                {
-                    let mut waypoint = Waypoint::new(Point::new(lon, lat));
-                    waypoint.name = Some(qso.callsign.clone());
-                    waypoint.description = Some(format!("{} {}", qso.band, qso.mode));
-                    // waypoint.sym = Some("Radio".to_string());
-                    gpx.waypoints.push(waypoint);
-                    row_count += 1;
+                let mut row_count = 0usize;
+                for qso in &qsos {
+                    if let Some(grid) = &qso.gridsquare
+                        && let Ok(coords) = crate::core::geo::locator_to_coordinates(grid)
+                    {
+                        let mut waypoint = Waypoint::new(Point::new(coords.longitude, coords.latitude));
+                        waypoint.name = Some(qso.callsign.clone());
+                        waypoint.description = Some(format!("{} {}", qso.band, qso.mode));
+                        gpx.waypoints.push(waypoint);
+                        row_count += 1;
+                    }
                 }
-            }
 
-            let file = match std::fs::File::create(&path) {
-                Ok(file) => file,
-                Err(e) => {
-                    self.gui.chrome.status_message = Some(
-                        Msg::new(key::EXPORT_ERR_CREATE_GPX)
-                            .arg("err", &e)
-                            .text(self.gui.appearance.language),
-                    );
-                    return;
+                let file = match std::fs::File::create(&path) {
+                    Ok(file) => file,
+                    Err(e) => {
+                        let _ = notice_tx.send(BackgroundNotice {
+                            severity: crate::gui::state::ToastSeverity::Error,
+                            msg: Msg::new(key::EXPORT_ERR_CREATE_GPX).arg("err", e),
+                        });
+                        return;
+                    }
+                };
+                match gpx::write(&gpx, file) {
+                    Ok(()) => {
+                        let filename = path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string();
+                        let _ = notice_tx.send(BackgroundNotice {
+                            severity: crate::gui::state::ToastSeverity::Success,
+                            msg: Msg::new(key::EXPORT_GPX_DONE)
+                                .arg("count", row_count)
+                                .arg("file", filename),
+                        });
+                        let _ = open::that(&path);
+                    }
+                    Err(e) => {
+                        let _ = notice_tx.send(BackgroundNotice {
+                            severity: crate::gui::state::ToastSeverity::Error,
+                            msg: Msg::new(key::EXPORT_ERR_SAVE_GPX).arg("err", e),
+                        });
+                    }
                 }
-            };
-            match gpx::write(&gpx, file) {
-                Ok(()) => {
-                    let filename = path.file_name().unwrap_or_default().to_string_lossy();
-                    self.gui.chrome.push_status_toast(
-                        crate::gui::state::ToastSeverity::Success,
-                        crate::core::i18n::Msg::new(crate::core::i18n::key::EXPORT_GPX_DONE)
-                            .arg("count", row_count)
-                            .arg("file", &filename)
-                            .text(self.gui.appearance.language),
-                    );
-                    let _ = open::that(&path);
-                }
-                Err(e) => {
-                    self.gui.chrome.status_message = Some(
-                        Msg::new(key::EXPORT_ERR_SAVE_GPX)
-                            .arg("err", &e)
-                            .text(self.gui.appearance.language),
-                    );
-                }
-            }
+            });
         }
     }
 }
