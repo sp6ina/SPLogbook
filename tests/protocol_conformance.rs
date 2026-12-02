@@ -761,3 +761,56 @@ async fn righub_remove_rig_releases_active_tx() {
         "remove_rig must send SetPtt(false) before tearing down active TX rig, got: {cmds:?}"
     );
 }
+
+#[test]
+fn tci_case_insensitive_parser_cw_speed_prosigns_and_drive_scaling() {
+    use splogbook::cat::cw_keyer::tci_morse_text;
+    use splogbook::cat::tci::{TciCodec, TciMessage};
+
+    // Case-insensitive instruction names and READY token.
+    assert_eq!(TciCodec::decode_instruction("READY").expect("READY"), TciMessage::Ready);
+    assert_eq!(
+        TciCodec::decode_instruction("VFO:0,0,14074000").expect("VFO upper"),
+        TciCodec::decode_instruction("vfo:0,0,14074000").expect("vfo lower")
+    );
+    assert_eq!(
+        TciCodec::decode_instruction("TRX:0,TRUE").expect("TRX upper"),
+        TciMessage::Trx {
+            receiver: 0,
+            transmitting: true,
+        }
+    );
+    assert_eq!(
+        TciCodec::decode_instruction("MODULATION:0,DIGU").expect("MODULATION upper"),
+        TciMessage::Modulation {
+            receiver: 0,
+            mode: "DIGU".to_string(),
+        }
+    );
+    assert_eq!(
+        TciCodec::decode_instruction("DRIVE:0,50").expect("DRIVE upper"),
+        TciMessage::Drive {
+            receiver: 0,
+            value: 50,
+        }
+    );
+
+    // WPM clamp strictly to 1..=60.
+    assert_eq!(TciCodec::cmd_cw_speed(0), "cw_macros_speed:1;");
+    assert_eq!(TciCodec::cmd_cw_speed(28), "cw_macros_speed:28;");
+    assert_eq!(TciCodec::cmd_cw_speed(99), "cw_macros_speed:60;");
+
+    // TCI prosigns preserved through both tci_morse_text and cmd_send_cw.
+    let cleaned = tci_morse_text("tu 599 |sk| |ar|");
+    assert_eq!(cleaned, "TU 599 |SK| |AR|");
+    assert_eq!(
+        TciCodec::cmd_send_cw(0, &cleaned),
+        "cw_macros:0,TU 599 |SK| |AR|;"
+    );
+
+    // Non-100W drive scaling (e.g., 20W QRP/SunSDR2 Pro and 5W SunSDR2 QRP).
+    assert!((TciCodec::drive_percent_to_watts(50, 20.0) - 10.0).abs() < 0.01);
+    assert_eq!(TciCodec::watts_to_drive_percent(10.0, 20.0), 50);
+    assert!((TciCodec::drive_percent_to_watts(100, 5.0) - 5.0).abs() < 0.01);
+    assert_eq!(TciCodec::watts_to_drive_percent(2.5, 5.0), 50);
+}

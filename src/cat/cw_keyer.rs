@@ -819,6 +819,20 @@ pub(crate) fn morse_text(text: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Tekst dla TCI `cw_macros`: jak [`morse_text`], ale zachowuje znaczniki prosignów TCI (`|SK|`, `|AR|`, itd.).
+pub fn tci_morse_text(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        let c = c.to_ascii_uppercase();
+        if c == '|' || c == ' ' || (morse::code(c).is_some() && c != ';') {
+            out.push(c);
+        } else if c.is_whitespace() {
+            out.push(' ');
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Uruchamia klucz nadający przez rigctld pod adresem `host:port`.
 pub fn spawn_hamlib(host: String, port: u16, wpm: u8) -> CwKeyerHandle {
     let (cmd_tx, mut cmd_rx, ev_tx, ev_rx) = channels();
@@ -995,7 +1009,10 @@ pub fn spawn_cat_keyer(
                 let outcome = match command {
                     CwCommand::Send(text) => {
                         let total = text.chars().count();
-                        let morse = morse_text(&text);
+                        let morse = match kind {
+                            CwKeyerKind::Tci => tci_morse_text(&text),
+                            _ => morse_text(&text),
+                        };
                         let result = if morse.is_empty() {
                             Ok(())
                         } else {

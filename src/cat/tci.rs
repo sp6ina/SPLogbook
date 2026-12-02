@@ -185,9 +185,32 @@ impl TciCodec {
         format!("cw_macros:{trx},{};", escape_cw_text(text))
     }
 
-    /// Prędkość makr CW w WPM (`cw_macros_speed:WPM;`).
+    /// Prędkość makr CW w WPM (`cw_macros_speed:WPM;`), ograniczona do zakresu TCI 2.1 (1..=60 WPM).
     pub fn cmd_cw_speed(wpm: u8) -> String {
-        format!("cw_macros_speed:{wpm};")
+        format!("cw_macros_speed:{};", wpm.clamp(1, 60))
+    }
+
+    /// Przelicza procent wysterowania TCI `drive` (0..=100%) na moc w watach.
+    pub fn drive_percent_to_watts(percent: u32, max_power_watts: f32) -> f32 {
+        let max_w = if max_power_watts.is_finite() && max_power_watts > 0.0 {
+            max_power_watts
+        } else {
+            100.0
+        };
+        (percent.min(100) as f32 / 100.0) * max_w
+    }
+
+    /// Przelicza moc w watach na procent wysterowania TCI `drive` (0..=100%).
+    pub fn watts_to_drive_percent(watts: f32, max_power_watts: f32) -> u32 {
+        let max_w = if max_power_watts.is_finite() && max_power_watts > 0.0 {
+            max_power_watts
+        } else {
+            100.0
+        };
+        if !watts.is_finite() {
+            return 0;
+        }
+        ((watts / max_w) * 100.0).clamp(0.0, 100.0).round() as u32
     }
 
     /// Przerwanie nadawania makra CW.
@@ -239,277 +262,286 @@ impl TciCodec {
         Self::decode_instruction(trimmed).unwrap_or_else(|_| TciMessage::Unknown(raw.to_string()))
     }
 
-    /// Dekoduje pojedynczą instrukcję TCI (bez średnika).
+    /// Dekoduje pojedynczą instrukcję TCI (bez średnika), niezależnie od wielkości liter nazwy polecenia.
     pub fn decode_instruction(raw: &str) -> Result<TciMessage, RigError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Ok(TciMessage::Unknown(String::new()));
         }
 
-        if trimmed == "ready" {
+        if trimmed.eq_ignore_ascii_case("ready") {
             return Ok(TciMessage::Ready);
         }
 
-        if let Some(rest) = trimmed.strip_prefix("vfo:") {
-            let parts: Vec<&str> = rest.split(',').collect();
-            if parts.len() < 3 {
-                return Err(RigError::Protocol {
-                    detail: format!("vfo instruction requires at least 3 arguments: '{trimmed}'"),
-                });
-            }
-            let receiver = parts[0]
-                .trim()
-                .parse::<u8>()
-                .map_err(|e| RigError::Protocol {
-                    detail: format!("invalid receiver index in vfo: {e}"),
-                })?;
-            let vfo = parts[1]
-                .trim()
-                .parse::<u8>()
-                .map_err(|e| RigError::Protocol {
-                    detail: format!("invalid vfo index in vfo: {e}"),
-                })?;
-            let freq_hz = parts[2]
-                .trim()
-                .parse::<u64>()
-                .map_err(|e| RigError::Protocol {
-                    detail: format!("invalid frequency in vfo: {e}"),
-                })?;
-            return Ok(TciMessage::Vfo {
-                receiver,
-                vfo,
-                freq_hz,
-            });
-        }
-
-        if let Some(rest) = trimmed.strip_prefix("modulation:") {
-            let parts: Vec<&str> = rest.split(',').collect();
-            if parts.len() < 2 {
-                return Err(RigError::Protocol {
-                    detail: format!(
-                        "modulation instruction requires at least 2 arguments: '{trimmed}'"
-                    ),
-                });
-            }
-            let receiver = parts[0]
-                .trim()
-                .parse::<u8>()
-                .map_err(|e| RigError::Protocol {
-                    detail: format!("invalid receiver index in modulation: {e}"),
-                })?;
-            let mode = parts[1].trim().to_uppercase();
-            if mode.is_empty() {
-                return Err(RigError::Protocol {
-                    detail: format!("empty mode in modulation instruction: '{trimmed}'"),
-                });
-            }
-            return Ok(TciMessage::Modulation { receiver, mode });
-        }
-
-        if let Some(rest) = trimmed.strip_prefix("trx:") {
-            let parts: Vec<&str> = rest.split(',').collect();
-            if parts.len() < 2 {
-                return Err(RigError::Protocol {
-                    detail: format!("trx instruction requires at least 2 arguments: '{trimmed}'"),
-                });
-            }
-            let receiver = parts[0]
-                .trim()
-                .parse::<u8>()
-                .map_err(|e| RigError::Protocol {
-                    detail: format!("invalid receiver index in trx: {e}"),
-                })?;
-            let transmitting = parse_tci_bool(parts[1]).ok_or_else(|| RigError::Protocol {
-                detail: format!("invalid boolean in trx instruction: '{trimmed}'"),
-            })?;
-            return Ok(TciMessage::Trx {
-                receiver,
-                transmitting,
-            });
-        }
-
-        if let Some(rest) = trimmed.strip_prefix("split_enable:") {
-            let parts: Vec<&str> = rest.split(',').collect();
-            if parts.len() < 2 {
-                return Err(RigError::Protocol {
-                    detail: format!(
-                        "split_enable instruction requires at least 2 arguments: '{trimmed}'"
-                    ),
-                });
-            }
-            let receiver = parts[0]
-                .trim()
-                .parse::<u8>()
-                .map_err(|e| RigError::Protocol {
-                    detail: format!("invalid receiver index in split_enable: {e}"),
-                })?;
-            let enabled = parse_tci_bool(parts[1]).ok_or_else(|| RigError::Protocol {
-                detail: format!("invalid boolean in split_enable: '{trimmed}'"),
-            })?;
-            return Ok(TciMessage::SplitEnable { receiver, enabled });
-        }
-
-        if let Some(rest) = trimmed.strip_prefix("rit_enable:") {
-            let parts: Vec<&str> = rest.split(',').collect();
-            if parts.len() < 2 {
-                return Err(RigError::Protocol {
-                    detail: format!(
-                        "rit_enable instruction requires at least 2 arguments: '{trimmed}'"
-                    ),
-                });
-            }
-            let receiver = parts[0]
-                .trim()
-                .parse::<u8>()
-                .map_err(|e| RigError::Protocol {
-                    detail: format!("invalid receiver index in rit_enable: {e}"),
-                })?;
-            let enabled = parse_tci_bool(parts[1]).ok_or_else(|| RigError::Protocol {
-                detail: format!("invalid boolean in rit_enable: '{trimmed}'"),
-            })?;
-            return Ok(TciMessage::RitEnable { receiver, enabled });
-        }
-
-        if let Some(rest) = trimmed.strip_prefix("rit_offset:") {
-            let parts: Vec<&str> = rest.split(',').collect();
-            if parts.len() < 2 {
-                return Err(RigError::Protocol {
-                    detail: format!(
-                        "rit_offset instruction requires at least 2 arguments: '{trimmed}'"
-                    ),
-                });
-            }
-            let receiver = parts[0]
-                .trim()
-                .parse::<u8>()
-                .map_err(|e| RigError::Protocol {
-                    detail: format!("invalid receiver index in rit_offset: {e}"),
-                })?;
-            let offset_hz = parts[1]
-                .trim()
-                .parse::<i32>()
-                .map_err(|e| RigError::Protocol {
-                    detail: format!("invalid offset in rit_offset: {e}"),
-                })?;
-            return Ok(TciMessage::RitOffset {
-                receiver,
-                offset_hz,
-            });
-        }
-
-        if let Some(rest) = trimmed.strip_prefix("xit_enable:") {
-            let parts: Vec<&str> = rest.split(',').collect();
-            if parts.len() < 2 {
-                return Err(RigError::Protocol {
-                    detail: format!(
-                        "xit_enable instruction requires at least 2 arguments: '{trimmed}'"
-                    ),
-                });
-            }
-            let receiver = parts[0]
-                .trim()
-                .parse::<u8>()
-                .map_err(|e| RigError::Protocol {
-                    detail: format!("invalid receiver index in xit_enable: {e}"),
-                })?;
-            let enabled = parse_tci_bool(parts[1]).ok_or_else(|| RigError::Protocol {
-                detail: format!("invalid boolean in xit_enable: '{trimmed}'"),
-            })?;
-            return Ok(TciMessage::XitEnable { receiver, enabled });
-        }
-
-        if let Some(rest) = trimmed.strip_prefix("xit_offset:") {
-            let parts: Vec<&str> = rest.split(',').collect();
-            if parts.len() < 2 {
-                return Err(RigError::Protocol {
-                    detail: format!(
-                        "xit_offset instruction requires at least 2 arguments: '{trimmed}'"
-                    ),
-                });
-            }
-            let receiver = parts[0]
-                .trim()
-                .parse::<u8>()
-                .map_err(|e| RigError::Protocol {
-                    detail: format!("invalid receiver index in xit_offset: {e}"),
-                })?;
-            let offset_hz = parts[1]
-                .trim()
-                .parse::<i32>()
-                .map_err(|e| RigError::Protocol {
-                    detail: format!("invalid offset in xit_offset: {e}"),
-                })?;
-            return Ok(TciMessage::XitOffset {
-                receiver,
-                offset_hz,
-            });
-        }
-
-        if let Some(rest) = trimmed.strip_prefix("drive:") {
-            let parts: Vec<&str> = rest.split(',').collect();
-            let (receiver, value) = if parts.len() == 1 {
-                let val = parts[0]
-                    .trim()
-                    .parse::<u32>()
-                    .map_err(|e| RigError::Protocol {
-                        detail: format!("invalid value in drive: {e}"),
-                    })?;
-                (0, val)
-            } else {
-                let rx = parts[0]
-                    .trim()
-                    .parse::<u8>()
-                    .map_err(|e| RigError::Protocol {
-                        detail: format!("invalid receiver in drive: {e}"),
-                    })?;
-                let val = parts[1]
-                    .trim()
-                    .parse::<u32>()
-                    .map_err(|e| RigError::Protocol {
-                        detail: format!("invalid value in drive: {e}"),
-                    })?;
-                (rx, val)
-            };
-            return Ok(TciMessage::Drive { receiver, value });
-        }
-
-        if let Some(rest) = trimmed.strip_prefix("spot:") {
-            // TCI 2.1: `SPOT:callsign,mode,frequency,ARGB,text;` — polecenie wysyłane
-            // wyłącznie przez klienta. Serwer zgodny ze specyfikacją go nie odsyła, a ramka
-            // niezgodna z formatem jest ignorowana (`Unknown`), zamiast zrywać sesję (H-02).
-            let parts: Vec<&str> = rest.splitn(5, ',').collect();
-            if let [callsign, mode, freq, color, text] = parts.as_slice()
-                && let Ok(freq_hz) = freq.trim().parse::<u64>()
-            {
-                return Ok(TciMessage::Spot {
-                    callsign: callsign.trim().to_string(),
-                    mode: mode.trim().to_string(),
-                    freq_hz,
-                    color: color.trim().parse::<u32>().unwrap_or(0xFF00_FF00),
-                    text: (*text).to_string(),
-                });
-            }
+        let Some((cmd_raw, rest)) = trimmed.split_once(':') else {
             return Ok(TciMessage::Unknown(trimmed.to_string()));
-        }
+        };
+        let cmd = cmd_raw.trim().to_ascii_lowercase();
 
-        if let Some(rest) = trimmed.strip_prefix("cw_macros:") {
-            let parts: Vec<&str> = rest.splitn(2, ',').collect();
-            if parts.len() == 2 {
-                let trx = parts[0]
+        match cmd.as_str() {
+            "vfo" => {
+                let parts: Vec<&str> = rest.split(',').collect();
+                if parts.len() < 3 {
+                    return Err(RigError::Protocol {
+                        detail: format!("vfo instruction requires at least 3 arguments: '{trimmed}'"),
+                    });
+                }
+                let receiver =
+                    parts[0]
+                        .trim()
+                        .parse::<u8>()
+                        .map_err(|e| RigError::Protocol {
+                            detail: format!("invalid receiver index in vfo: {e}"),
+                        })?;
+                let vfo = parts[1]
                     .trim()
                     .parse::<u8>()
                     .map_err(|e| RigError::Protocol {
-                        detail: format!("invalid transceiver index in cw_macros: {e}"),
+                        detail: format!("invalid vfo index in vfo: {e}"),
                     })?;
-                let text = unescape_cw_text(parts[1]);
-                return Ok(TciMessage::CwMacro { trx, text });
+                let freq_hz =
+                    parts[2]
+                        .trim()
+                        .parse::<u64>()
+                        .map_err(|e| RigError::Protocol {
+                            detail: format!("invalid frequency in vfo: {e}"),
+                        })?;
+                Ok(TciMessage::Vfo {
+                    receiver,
+                    vfo,
+                    freq_hz,
+                })
             }
-            return Err(RigError::Protocol {
-                detail: format!("cw_macros instruction requires at least 2 arguments: '{trimmed}'"),
-            });
+            "modulation" => {
+                let parts: Vec<&str> = rest.split(',').collect();
+                if parts.len() < 2 {
+                    return Err(RigError::Protocol {
+                        detail: format!(
+                            "modulation instruction requires at least 2 arguments: '{trimmed}'"
+                        ),
+                    });
+                }
+                let receiver =
+                    parts[0]
+                        .trim()
+                        .parse::<u8>()
+                        .map_err(|e| RigError::Protocol {
+                            detail: format!("invalid receiver index in modulation: {e}"),
+                        })?;
+                let mode = parts[1].trim().to_uppercase();
+                if mode.is_empty() {
+                    return Err(RigError::Protocol {
+                        detail: format!("empty mode in modulation instruction: '{trimmed}'"),
+                    });
+                }
+                Ok(TciMessage::Modulation { receiver, mode })
+            }
+            "trx" => {
+                let parts: Vec<&str> = rest.split(',').collect();
+                if parts.len() < 2 {
+                    return Err(RigError::Protocol {
+                        detail: format!("trx instruction requires at least 2 arguments: '{trimmed}'"),
+                    });
+                }
+                let receiver =
+                    parts[0]
+                        .trim()
+                        .parse::<u8>()
+                        .map_err(|e| RigError::Protocol {
+                            detail: format!("invalid receiver index in trx: {e}"),
+                        })?;
+                let transmitting = parse_tci_bool(parts[1]).ok_or_else(|| RigError::Protocol {
+                    detail: format!("invalid boolean in trx instruction: '{trimmed}'"),
+                })?;
+                Ok(TciMessage::Trx {
+                    receiver,
+                    transmitting,
+                })
+            }
+            "split_enable" => {
+                let parts: Vec<&str> = rest.split(',').collect();
+                if parts.len() < 2 {
+                    return Err(RigError::Protocol {
+                        detail: format!(
+                            "split_enable instruction requires at least 2 arguments: '{trimmed}'"
+                        ),
+                    });
+                }
+                let receiver =
+                    parts[0]
+                        .trim()
+                        .parse::<u8>()
+                        .map_err(|e| RigError::Protocol {
+                            detail: format!("invalid receiver index in split_enable: {e}"),
+                        })?;
+                let enabled = parse_tci_bool(parts[1]).ok_or_else(|| RigError::Protocol {
+                    detail: format!("invalid boolean in split_enable: '{trimmed}'"),
+                })?;
+                Ok(TciMessage::SplitEnable { receiver, enabled })
+            }
+            "rit_enable" => {
+                let parts: Vec<&str> = rest.split(',').collect();
+                if parts.len() < 2 {
+                    return Err(RigError::Protocol {
+                        detail: format!(
+                            "rit_enable instruction requires at least 2 arguments: '{trimmed}'"
+                        ),
+                    });
+                }
+                let receiver =
+                    parts[0]
+                        .trim()
+                        .parse::<u8>()
+                        .map_err(|e| RigError::Protocol {
+                            detail: format!("invalid receiver index in rit_enable: {e}"),
+                        })?;
+                let enabled = parse_tci_bool(parts[1]).ok_or_else(|| RigError::Protocol {
+                    detail: format!("invalid boolean in rit_enable: '{trimmed}'"),
+                })?;
+                Ok(TciMessage::RitEnable { receiver, enabled })
+            }
+            "rit_offset" => {
+                let parts: Vec<&str> = rest.split(',').collect();
+                if parts.len() < 2 {
+                    return Err(RigError::Protocol {
+                        detail: format!(
+                            "rit_offset instruction requires at least 2 arguments: '{trimmed}'"
+                        ),
+                    });
+                }
+                let receiver =
+                    parts[0]
+                        .trim()
+                        .parse::<u8>()
+                        .map_err(|e| RigError::Protocol {
+                            detail: format!("invalid receiver index in rit_offset: {e}"),
+                        })?;
+                let offset_hz =
+                    parts[1]
+                        .trim()
+                        .parse::<i32>()
+                        .map_err(|e| RigError::Protocol {
+                            detail: format!("invalid offset in rit_offset: {e}"),
+                        })?;
+                Ok(TciMessage::RitOffset {
+                    receiver,
+                    offset_hz,
+                })
+            }
+            "xit_enable" => {
+                let parts: Vec<&str> = rest.split(',').collect();
+                if parts.len() < 2 {
+                    return Err(RigError::Protocol {
+                        detail: format!(
+                            "xit_enable instruction requires at least 2 arguments: '{trimmed}'"
+                        ),
+                    });
+                }
+                let receiver =
+                    parts[0]
+                        .trim()
+                        .parse::<u8>()
+                        .map_err(|e| RigError::Protocol {
+                            detail: format!("invalid receiver index in xit_enable: {e}"),
+                        })?;
+                let enabled = parse_tci_bool(parts[1]).ok_or_else(|| RigError::Protocol {
+                    detail: format!("invalid boolean in xit_enable: '{trimmed}'"),
+                })?;
+                Ok(TciMessage::XitEnable { receiver, enabled })
+            }
+            "xit_offset" => {
+                let parts: Vec<&str> = rest.split(',').collect();
+                if parts.len() < 2 {
+                    return Err(RigError::Protocol {
+                        detail: format!(
+                            "xit_offset instruction requires at least 2 arguments: '{trimmed}'"
+                        ),
+                    });
+                }
+                let receiver =
+                    parts[0]
+                        .trim()
+                        .parse::<u8>()
+                        .map_err(|e| RigError::Protocol {
+                            detail: format!("invalid receiver index in xit_offset: {e}"),
+                        })?;
+                let offset_hz =
+                    parts[1]
+                        .trim()
+                        .parse::<i32>()
+                        .map_err(|e| RigError::Protocol {
+                            detail: format!("invalid offset in xit_offset: {e}"),
+                        })?;
+                Ok(TciMessage::XitOffset {
+                    receiver,
+                    offset_hz,
+                })
+            }
+            "drive" => {
+                let parts: Vec<&str> = rest.split(',').collect();
+                let (receiver, value) = if parts.len() == 1 {
+                    let val = parts[0]
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|e| RigError::Protocol {
+                            detail: format!("invalid value in drive: {e}"),
+                        })?;
+                    (0, val)
+                } else {
+                    let rx = parts[0]
+                        .trim()
+                        .parse::<u8>()
+                        .map_err(|e| RigError::Protocol {
+                            detail: format!("invalid receiver in drive: {e}"),
+                        })?;
+                    let val = parts[1]
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|e| RigError::Protocol {
+                            detail: format!("invalid value in drive: {e}"),
+                        })?;
+                    (rx, val)
+                };
+                Ok(TciMessage::Drive { receiver, value })
+            }
+            "spot" => {
+                // TCI 2.1: `SPOT:callsign,mode,frequency,ARGB,text;` — polecenie wysyłane
+                // wyłącznie przez klienta. Serwer zgodny ze specyfikacją go nie odsyła, a ramka
+                // niezgodna z formatem jest ignorowana (`Unknown`), zamiast zrywać sesję (H-02).
+                let parts: Vec<&str> = rest.splitn(5, ',').collect();
+                if let [callsign, mode, freq, color, text] = parts.as_slice()
+                    && let Ok(freq_hz) = freq.trim().parse::<u64>()
+                {
+                    return Ok(TciMessage::Spot {
+                        callsign: callsign.trim().to_string(),
+                        mode: mode.trim().to_string(),
+                        freq_hz,
+                        color: color.trim().parse::<u32>().unwrap_or(0xFF00_FF00),
+                        text: (*text).to_string(),
+                    });
+                }
+                Ok(TciMessage::Unknown(trimmed.to_string()))
+            }
+            "cw_macros" => {
+                let parts: Vec<&str> = rest.splitn(2, ',').collect();
+                if parts.len() == 2 {
+                    let trx = parts[0]
+                        .trim()
+                        .parse::<u8>()
+                        .map_err(|e| RigError::Protocol {
+                            detail: format!("invalid transceiver index in cw_macros: {e}"),
+                        })?;
+                    let text = unescape_cw_text(parts[1]);
+                    return Ok(TciMessage::CwMacro { trx, text });
+                }
+                Err(RigError::Protocol {
+                    detail: format!(
+                        "cw_macros instruction requires at least 2 arguments: '{trimmed}'"
+                    ),
+                })
+            }
+            _ => Ok(TciMessage::Unknown(trimmed.to_string())),
         }
-
-        Ok(TciMessage::Unknown(trimmed.to_string()))
     }
 
     /// Rozbija ramkę tekstową po średniku na listę zdekodowanych instrukcji TCI.
@@ -576,6 +608,7 @@ pub struct TciBackend {
     xit_offset: i32,
     pending_messages: VecDeque<TciMessage>,
     discard_late_tx: bool,
+    max_power_watts: f32,
 }
 
 impl TciBackend {
@@ -609,7 +642,16 @@ impl TciBackend {
             xit_offset: 0,
             pending_messages: VecDeque::new(),
             discard_late_tx: false,
+            max_power_watts: 100.0,
         }
+    }
+
+    /// Konfiguruje moc maksymalną transceivera (w watach) do skalowania parametru `drive` (0..=100%).
+    pub fn with_max_power_watts(mut self, max_power_watts: f32) -> Self {
+        if max_power_watts.is_finite() && max_power_watts > 0.0 {
+            self.max_power_watts = max_power_watts;
+        }
+        self
     }
 
     #[cfg(test)]
@@ -734,7 +776,8 @@ impl TciBackend {
                 if *receiver != self.trx {
                     return;
                 }
-                self.state.rf_power_watts = *value as f32;
+                self.state.rf_power_watts =
+                    TciCodec::drive_percent_to_watts(*value, self.max_power_watts);
             }
             TciMessage::Spot { .. } | TciMessage::CwMacro { .. } | TciMessage::Unknown(_) => {}
         }
@@ -1220,7 +1263,7 @@ impl TciBackend {
                 }
             }
             RigCommand::SetPower(watts) => {
-                let p = watts.clamp(0.0, 100.0).round() as u32;
+                let p = TciCodec::watts_to_drive_percent(*watts, self.max_power_watts);
                 format!("drive:{},{p};", self.trx)
             }
             RigCommand::SetPassband(_) => {
