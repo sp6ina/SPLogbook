@@ -105,8 +105,8 @@ mod tests {
             "Daylight accent failed"
         );
         assert!(
-            contrast_ratio(p.accent_alt, p.panel_bg) >= 3.0,
-            "Daylight accent_alt failed"
+            contrast_ratio(p.accent_alt, p.panel_bg) >= 4.5,
+            "Daylight accent_alt WCAG AA failed"
         );
         assert!(
             contrast_ratio(p.success, p.panel_bg) >= 3.0,
@@ -121,8 +121,12 @@ mod tests {
             "Daylight danger failed"
         );
         assert!(
-            contrast_ratio(p.info, p.panel_bg) >= 3.0,
-            "Daylight info failed"
+            contrast_ratio(p.info, p.panel_bg) >= 4.5,
+            "Daylight info WCAG AA failed"
+        );
+        assert!(
+            contrast_ratio(p.info, p.surface_bg) >= 4.5,
+            "Daylight info on surface_bg WCAG AA failed"
         );
     }
 
@@ -143,8 +147,12 @@ mod tests {
             "OperatorDark accent failed"
         );
         assert!(
-            contrast_ratio(p.accent_alt, p.panel_bg) >= 3.0,
-            "OperatorDark accent_alt failed"
+            contrast_ratio(p.accent_alt, p.panel_bg) >= 4.5,
+            "OperatorDark accent_alt WCAG AA failed"
+        );
+        assert!(
+            contrast_ratio(p.accent_alt, p.window_bg) >= 4.5,
+            "OperatorDark accent_alt on window_bg WCAG AA failed"
         );
         assert!(
             contrast_ratio(p.success, p.panel_bg) >= 3.0,
@@ -159,8 +167,12 @@ mod tests {
             "OperatorDark danger failed"
         );
         assert!(
-            contrast_ratio(p.info, p.panel_bg) >= 3.0,
-            "OperatorDark info failed"
+            contrast_ratio(p.info, p.panel_bg) >= 4.5,
+            "OperatorDark info WCAG AA failed"
+        );
+        assert!(
+            contrast_ratio(p.info, p.window_bg) >= 4.5,
+            "OperatorDark info on window_bg WCAG AA failed"
         );
     }
 
