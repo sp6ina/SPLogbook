@@ -76,7 +76,7 @@ Generator `build.rs` podczas kompilacji:
 
 ## 8. Weryfikacja strażnicza (Automated Guards)
 
-Zgodność systemu lokalizacji jest bezwarunkowo egzekwowana przez zestaw 19 testów strażniczych w `tests/i18n_guard.rs`:
+Zgodność systemu lokalizacji jest bezwarunkowo egzekwowana przez zestaw 20 testów strażniczych w `tests/i18n_guard.rs`:
 ```bash
 cargo test --test i18n_guard -j 1
 ```
