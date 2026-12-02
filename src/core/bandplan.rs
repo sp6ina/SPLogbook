@@ -706,7 +706,7 @@ impl IaruRegion {
         const R3: &[&str] = &[
             "JA", "JB", "JC", "JD", "JE", "JF", "JG", "JH", "JI", "JJ", "JK", "JL", "JM", "JN",
             "JO", "JP", "JQ", "JR", "JS", "7J", "7K", "7L", "7M", "7N", "BY", "BV", "VK", "ZL",
-            "DU", "YB", "HS", "9M", "9V", "VU", "4S", "5B", "AP", "4F", "3W", "XV", "XU", "8Q",
+            "DU", "YB", "HS", "9M", "9V", "VU", "4S", "AP", "4F", "3W", "XV", "XU", "8Q",
         ];
         let call = callsign.trim().to_ascii_uppercase();
         if call.starts_with('K') || call.starts_with('W') || call.starts_with('N') {
@@ -741,7 +741,7 @@ static IARU_REGION2_SEGMENTS: &[RegionalBand] = &[
     (
         "160m",
         &[
-            seg("CW", 1_810_000, 1_830_000, SegmentMode::Cw),
+            seg("CW", 1_800_000, 1_830_000, SegmentMode::Cw),
             seg("CW/DIGI", 1_830_000, 1_840_000, SegmentMode::Data),
             seg("SSB", 1_840_000, 1_999_000, SegmentMode::Ssb),
             seg("BEACON", 1_999_000, 2_000_000, SegmentMode::Beacon),
@@ -866,7 +866,7 @@ static IARU_REGION3_SEGMENTS: &[RegionalBand] = &[
     (
         "160m",
         &[
-            seg("CW", 1_810_000, 1_830_000, SegmentMode::Cw),
+            seg("CW", 1_800_000, 1_830_000, SegmentMode::Cw),
             seg("CW/DIGI", 1_830_000, 1_840_000, SegmentMode::Data),
             seg("SSB", 1_840_000, 2_000_000, SegmentMode::Ssb),
         ],
@@ -1017,7 +1017,7 @@ fn suggested_mode_for(mode: SegmentMode, freq_hz: u64) -> &'static str {
         SegmentMode::Data => "FT8",
         SegmentMode::Fm => "FM",
         SegmentMode::Ssb => {
-            if freq_hz < 10_000_000 && !(5_351_500..=5_366_500).contains(&freq_hz) {
+            if freq_hz < 10_000_000 && !(5_060_000..=5_450_000).contains(&freq_hz) {
                 "LSB"
             } else {
                 "USB"
@@ -1628,5 +1628,32 @@ mod tests {
         assert_eq!(IaruRegion::from_callsign("K1ABC"), IaruRegion::Region2);
         assert_eq!(IaruRegion::from_callsign("W6ABC"), IaruRegion::Region2);
         assert_eq!(IaruRegion::from_callsign("JA1ABC"), IaruRegion::Region3);
+        assert_eq!(IaruRegion::from_callsign("5B4ABC"), IaruRegion::Region1);
+    }
+
+    #[test]
+    fn sixty_meter_ssb_always_suggests_usb_and_160m_starts_per_region() {
+        for freq_hz in [5_330_500, 5_346_500, 5_357_000, 5_371_500, 5_403_500] {
+            assert_eq!(
+                suggested_mode_for(SegmentMode::Ssb, freq_hz),
+                "USB",
+                "60 m channel {freq_hz} Hz must suggest USB"
+            );
+        }
+
+        let r1_160 = BandPlan::iaru(IaruRegion::Region1)
+            .band("160m")
+            .expect("R1 160m");
+        assert_eq!(r1_160.segments[0].start_hz, 1_810_000);
+
+        let r2_160 = BandPlan::iaru(IaruRegion::Region2)
+            .band("160m")
+            .expect("R2 160m");
+        assert_eq!(r2_160.segments[0].start_hz, 1_800_000);
+
+        let r3_160 = BandPlan::iaru(IaruRegion::Region3)
+            .band("160m")
+            .expect("R3 160m");
+        assert_eq!(r3_160.segments[0].start_hz, 1_800_000);
     }
 }
