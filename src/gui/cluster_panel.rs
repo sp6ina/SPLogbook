@@ -1118,22 +1118,3 @@ mod tests {
         ));
     }
 }
-
-pub(crate) fn spot_passes_config_filters(
-    spot: &DxSpot,
-    current_band: &str,
-    filter_current_band: bool,
-    hide_ft8: bool,
-    hide_skimmers: bool,
-) -> bool {
-    if filter_current_band && !current_band.is_empty() && spot.band != current_band {
-        return false;
-    }
-    if hide_ft8 && spot.is_ft8 {
-        return false;
-    }
-    if hide_skimmers && spot.is_skimmer {
-        return false;
-    }
-    true
-}
