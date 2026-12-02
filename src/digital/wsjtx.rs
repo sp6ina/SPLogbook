@@ -281,19 +281,24 @@ impl WsjtxMessage {
 }
 
 /// Dekoduje strukturę QDateTime ze strumienia Qt QDataStream.
+/// Obsługuje wszystkie 4 warianty Qt::TimeSpec (0 = LocalTime, 1 = UTC, 2 = OffsetFromUTC, 3 = TimeZone).
 /// Zwraca `(YYYYMMDD, HHMMSS)` w UTC zgodnie ze standardem ADIF i bazą SQLite.
 fn read_qdatetime(rdr: &mut Cursor<&[u8]>) -> Option<(String, String)> {
     let julian_day = read_i64_be(rdr)?;
     let ms_since_midnight = read_u32_be(rdr)?;
     let timespec = read_u8(rdr)?;
-    let utc_offset_secs: i64 = match timespec {
-        2 => i64::from(read_i32_be(rdr)?),
-        3 => {
-            // Qt::TimeZone — w strumieniu znajduje się QByteArray z identyfikatorem IANA
-            let _ = read_utf8_string(rdr);
-            0
-        }
-        _ => 0,
+    enum Spec {
+        Local,
+        Utc,
+        Offset(i64),
+        TimeZone(String),
+    }
+    let spec = match timespec {
+        0 => Spec::Local,
+        1 => Spec::Utc,
+        2 => Spec::Offset(i64::from(read_i32_be(rdr)?)),
+        3 => Spec::TimeZone(read_utf8_string(rdr)?),
+        _ => return None,
     };
     if julian_day <= 0 || ms_since_midnight >= 86_400_000 {
         return None;
@@ -301,11 +306,37 @@ fn read_qdatetime(rdr: &mut Cursor<&[u8]>) -> Option<(String, String)> {
 
     // Julian Day Number (JDN) 2440588 to 1970-01-01 (Unix Epoch)
     let days_from_epoch = julian_day.checked_sub(2_440_588)?;
-    let secs = days_from_epoch
+    let wall_secs = days_from_epoch
         .checked_mul(86400)?
-        .checked_add(i64::from(ms_since_midnight / 1000))?
-        .checked_sub(utc_offset_secs)?;
-    let dt = jiff::Timestamp::from_second(secs).ok()?;
+        .checked_add(i64::from(ms_since_midnight / 1000))?;
+
+    let dt = match spec {
+        Spec::Utc => jiff::Timestamp::from_second(wall_secs).ok()?,
+        Spec::Offset(offset_secs) => {
+            jiff::Timestamp::from_second(wall_secs.checked_sub(offset_secs)?).ok()?
+        }
+        Spec::Local => {
+            let wall_ts = jiff::Timestamp::from_second(wall_secs).ok()?;
+            let civil = jiff::tz::TimeZone::UTC.to_datetime(wall_ts);
+            jiff::tz::TimeZone::system()
+                .to_ambiguous_timestamp(civil)
+                .compatible()
+                .unwrap_or(wall_ts)
+        }
+        Spec::TimeZone(tz_id) => {
+            let wall_ts = jiff::Timestamp::from_second(wall_secs).ok()?;
+            if !tz_id.is_empty()
+                && let Ok(tz) = jiff::tz::TimeZone::get(&tz_id)
+            {
+                let civil = jiff::tz::TimeZone::UTC.to_datetime(wall_ts);
+                tz.to_ambiguous_timestamp(civil)
+                    .compatible()
+                    .unwrap_or(wall_ts)
+            } else {
+                wall_ts
+            }
+        }
+    };
     let date_str = dt.strftime("%Y%m%d").to_string();
     let time_str = dt.strftime("%H%M%S").to_string();
     Some((date_str, time_str))
@@ -519,7 +550,7 @@ pub fn encode_reply(decode: &WsjtxDecode, modifiers: u8) -> Vec<u8> {
 }
 
 /// HighlightCallsign (typ 13): kolory znaku w oknie Band Activity. Brak obu kolorów
-/// usuwa wyróżnienie znaku; znak `CLEARALL!` usuwa wszystkie wyróżnienia.
+/// usuwa wyróżnienie znaku; pusty znak `""` usuwa wszystkie wyróżnienia (NetworkMessage.hpp).
 pub fn encode_highlight(
     id: &str,
     callsign: &str,
@@ -535,9 +566,17 @@ pub fn encode_highlight(
     w.0
 }
 
-/// Usuwa wszystkie wyróżnienia ustawione przez ten program.
+/// Usuwa wszystkie wyróżnienia ustawione przez ten program zgodnie z `NetworkMessage.hpp`
+/// (HighlightCallsign typ 13 z pustym znakiem i nieprawidłowymi kolorami QColor).
 pub fn encode_clear_highlights(id: &str) -> Vec<u8> {
-    encode_highlight(id, "CLEARALL!", None, None, false)
+    encode_highlight(id, "", None, None, false)
+}
+
+/// Clear (typ 3): czyści okno WSJT-X (`window`: 0 = Band Activity, 1 = Rx Frequency, 2 = oba).
+pub fn encode_clear_window(id: &str, window: u8) -> Vec<u8> {
+    let mut w = QtWriter::header(3, id);
+    w.u8(window);
+    w.0
 }
 
 /// Najwięcej znaków wyróżnionych naraz w jednej instancji — WSJT-X przechowuje każde
@@ -692,6 +731,43 @@ pub struct WsjtxOutgoing {
     pub packet: Vec<u8>,
 }
 
+/// Maksymalna liczba zapamiętanych instancji WSJT-X w tabeli peerów UDP (ochrona przed nieograniczonym wzrostem).
+pub const MAX_PEERS: usize = 64;
+
+/// Ograniczona tabela adresów zwrotnych instancji WSJT-X (eviction najstarszego wpisu po przekroczeniu [`MAX_PEERS`]).
+#[derive(Debug, Default)]
+pub struct PeerTable {
+    entries: HashMap<String, (SocketAddr, Instant)>,
+}
+
+impl PeerTable {
+    pub fn insert(&mut self, client_id: String, addr: SocketAddr, now: Instant) {
+        if !self.entries.contains_key(&client_id) && self.entries.len() >= MAX_PEERS {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(client_id, (addr, now));
+    }
+
+    pub fn get(&self, client_id: &str) -> Option<SocketAddr> {
+        self.entries.get(client_id).map(|(addr, _)| *addr)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 /// Odbiera pakiety WSJT-X i wysyła polecenia na adres, z którego przyszedł ostatni pakiet
 /// danej instancji. Kończy się, gdy konsument zamknie kanał odbiorczy albo nadawczy.
 pub async fn run_link(
@@ -700,7 +776,7 @@ pub async fn run_link(
     mut outgoing: mpsc::UnboundedReceiver<WsjtxOutgoing>,
 ) {
     let mut buf = vec![0u8; 8192];
-    let mut peers: HashMap<String, SocketAddr> = HashMap::new();
+    let mut peers = PeerTable::default();
     let mut dedup = LoggedDedup::default();
     loop {
         tokio::select! {
@@ -717,8 +793,9 @@ pub async fn run_link(
                 let Some(msg) = parse_packet(&buf[..len]) else {
                     continue;
                 };
-                peers.insert(msg.client_id().to_string(), from);
-                if dedup.is_repeat(&msg, Instant::now()) {
+                let now = Instant::now();
+                peers.insert(msg.client_id().to_string(), from, now);
+                if dedup.is_repeat(&msg, now) {
                     continue;
                 }
                 if sender.send(msg).await.is_err() {
@@ -988,7 +1065,8 @@ mod tests {
             ]
         );
         let clear = encode_clear_highlights("A");
-        assert!(clear.windows(9).any(|w| w == b"CLEARALL!"));
+        assert!(!clear.windows(9).any(|w| w == b"CLEARALL!"));
+        assert_eq!(clear, encode_highlight("A", "", None, None, false));
     }
 
     #[test]

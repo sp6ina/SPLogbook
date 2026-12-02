@@ -876,3 +876,109 @@ async fn winkeyer_ptt_pin_config_lead_tail_and_wk1_status_bit() {
     );
     drop(handle);
 }
+
+#[test]
+fn wsjtx_clear_encoding_qdatetime_timespecs_and_peer_table_cap() {
+    use splogbook::digital::wsjtx::{
+        MAX_PEERS, PeerTable, WsjtxMessage, encode_clear_highlights, encode_clear_window,
+        encode_highlight, parse_packet,
+    };
+    use std::net::SocketAddr;
+    use std::time::Instant;
+
+    // 1. No non-standard "CLEARALL!" sentinel; matches NetworkMessage.hpp empty callsign.
+    let clear = encode_clear_highlights("WSJT-X");
+    assert!(!clear.windows(9).any(|w| w == b"CLEARALL!"));
+    assert_eq!(clear, encode_highlight("WSJT-X", "", None, None, false));
+
+    let clear_win = encode_clear_window("WSJT-X", 2);
+    assert_eq!(clear_win.last().copied(), Some(2));
+
+    // 2. All 4 Qt::TimeSpec variants (0=LocalTime, 1=UTC, 2=OffsetFromUTC, 3=TimeZone)
+    // parse cleanly without stream desync, and invalid timespec (4) fails closed.
+    let build_qso_logged = |timespec: u8, extra: &[u8]| -> Vec<u8> {
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&0xadbccbda_u32.to_be_bytes()); // magic
+        pkt.extend_from_slice(&2_u32.to_be_bytes()); // schema
+        pkt.extend_from_slice(&5_u32.to_be_bytes()); // type 5 = QsoLogged
+        // id = "WSJT-X"
+        pkt.extend_from_slice(&6_u32.to_be_bytes());
+        pkt.extend_from_slice(b"WSJT-X");
+        // QDateTime Off: JDN 2460000 (2023-02-24), 12:00:00.000
+        pkt.extend_from_slice(&2_460_000_i64.to_be_bytes());
+        pkt.extend_from_slice(&43_200_000_u32.to_be_bytes());
+        pkt.push(timespec);
+        pkt.extend_from_slice(extra);
+        // dx_call = "K1ABC"
+        pkt.extend_from_slice(&5_u32.to_be_bytes());
+        pkt.extend_from_slice(b"K1ABC");
+        // dx_grid = "FN31"
+        pkt.extend_from_slice(&4_u32.to_be_bytes());
+        pkt.extend_from_slice(b"FN31");
+        // dial_freq = 14_074_000
+        pkt.extend_from_slice(&14_074_000_u64.to_be_bytes());
+        // mode = "FT8"
+        pkt.extend_from_slice(&3_u32.to_be_bytes());
+        pkt.extend_from_slice(b"FT8");
+        pkt
+    };
+
+    // timespec 0 (LocalTime)
+    let p0 = build_qso_logged(0, &[]);
+    assert!(matches!(
+        parse_packet(&p0),
+        Some(WsjtxMessage::QsoLogged { ref qso, .. }) if qso.callsign == "K1ABC"
+    ));
+
+    // timespec 1 (UTC) -> 20230224 120000
+    let p1 = build_qso_logged(1, &[]);
+    match parse_packet(&p1) {
+        Some(WsjtxMessage::QsoLogged { qso, .. }) => {
+            assert_eq!(qso.callsign, "K1ABC");
+            assert_eq!(qso.qso_date, "20230224");
+            assert_eq!(qso.time_on, "120000");
+        }
+        other => panic!("expected QsoLogged for timespec 1, got {other:?}"),
+    }
+
+    // timespec 2 (OffsetFromUTC +3600s = +01:00) -> 12:00+01:00 == 11:00 UTC
+    let p2 = build_qso_logged(2, &3600_i32.to_be_bytes());
+    match parse_packet(&p2) {
+        Some(WsjtxMessage::QsoLogged { qso, .. }) => {
+            assert_eq!(qso.callsign, "K1ABC");
+            assert_eq!(qso.qso_date, "20230224");
+            assert_eq!(qso.time_on, "110000");
+        }
+        other => panic!("expected QsoLogged for timespec 2, got {other:?}"),
+    }
+
+    // timespec 3 (TimeZone "UTC+02" / "Europe/Warsaw" in Feb is CET = +01:00 -> 11:00 UTC)
+    let mut tz_bytes = Vec::new();
+    let tz = b"Europe/Warsaw";
+    tz_bytes.extend_from_slice(&(tz.len() as u32).to_be_bytes());
+    tz_bytes.extend_from_slice(tz);
+    let p3 = build_qso_logged(3, &tz_bytes);
+    match parse_packet(&p3) {
+        Some(WsjtxMessage::QsoLogged { qso, .. }) => {
+            assert_eq!(qso.callsign, "K1ABC");
+            assert_eq!(qso.qso_date, "20230224");
+            assert_eq!(qso.time_on, "110000");
+        }
+        other => panic!("expected QsoLogged for timespec 3, got {other:?}"),
+    }
+
+    // Invalid timespec 4 must fail closed.
+    let p4 = build_qso_logged(4, &[]);
+    assert!(parse_packet(&p4).is_none());
+
+    // 3. PeerTable capped at MAX_PEERS (64) with oldest eviction.
+    let mut table = PeerTable::default();
+    let base = Instant::now();
+    for i in 0..(MAX_PEERS + 16) {
+        let addr: SocketAddr = format!("127.0.0.1:{}", 10000 + i).parse().expect("addr");
+        table.insert(format!("client-{i}"), addr, base + Duration::from_millis(i as u64));
+    }
+    assert_eq!(table.len(), MAX_PEERS);
+    assert!(table.get("client-0").is_none(), "oldest peer must be evicted");
+    assert!(table.get(&format!("client-{}", MAX_PEERS + 15)).is_some());
+}
