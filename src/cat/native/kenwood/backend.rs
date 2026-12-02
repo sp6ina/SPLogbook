@@ -900,6 +900,7 @@ impl RigBackend for KenwoodBackend {
                 RigCommand::SetRit(hz) => {
                     let cmd = KenwoodCat::set_rit_cmd(*hz != 0);
                     self.roundtrip_command(cmd, "RT").await?;
+                    let endpoint = self.endpoint_name();
                     let utf16 = lan_is_utf16(self.lan_config.as_ref());
                     for off_cmd in KenwoodCat::set_rit_offset_cmds(*hz) {
                         if let Some(transport) = self.transport.as_mut() {
@@ -916,6 +917,7 @@ impl RigBackend for KenwoodBackend {
                 RigCommand::SetXit(hz) => {
                     let cmd = KenwoodCat::set_xit_cmd(*hz != 0);
                     self.roundtrip_command(cmd, "XT").await?;
+                    let endpoint = self.endpoint_name();
                     let utf16 = lan_is_utf16(self.lan_config.as_ref());
                     for off_cmd in KenwoodCat::set_rit_offset_cmds(*hz) {
                         if let Some(transport) = self.transport.as_mut() {
