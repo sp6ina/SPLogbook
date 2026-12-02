@@ -243,7 +243,7 @@ mod tests {
             .await
             .expect("report");
         assert_eq!(weather.sfi, 152);
-        assert!(weather.updated_utc.is_empty());
+        assert_eq!(weather.updated_utc, "");
         let _ = handle.join();
     }
 

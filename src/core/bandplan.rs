@@ -1596,27 +1596,21 @@ mod tests {
                 .map(|segment| (segment.start_hz, segment.end_hz))
         };
 
-        assert_eq!(find(&r2, "10m", "BEACON"), Some((28_200_000, 28_300_000)));
+        assert_eq!(find(r2, "10m", "BEACON"), Some((28_200_000, 28_300_000)));
         assert_eq!(
-            find(&r2, "10m", "SSB").map(|(start, _)| start),
+            find(r2, "10m", "SSB").map(|(start, _)| start),
             Some(28_300_000)
         );
         assert_eq!(
-            find(&r2, "40m", "SSB").map(|(start, _)| start),
+            find(r2, "40m", "SSB").map(|(start, _)| start),
             Some(7_050_000)
         );
+        assert_eq!(find(r2, "30m", "CW"), Some((10_100_000, 10_130_000)));
         assert_eq!(
-            find(&r2, "30m", "CW").map(|(start, end)| (start, end)),
-            Some((10_100_000, 10_130_000))
-        );
-        assert_eq!(
-            find(&r2, "60m", "USB 1").map(|(start, _)| start),
+            find(r2, "60m", "USB 1").map(|(start, _)| start),
             Some(5_330_500)
         );
-        assert_eq!(
-            find(&r2, "70cm", "ATV").map(|(start, end)| (start, end)),
-            Some((434_000_000, 438_000_000))
-        );
+        assert_eq!(find(r2, "70cm", "ATV"), Some((434_000_000, 438_000_000)));
         assert!(r3.band("30m").is_some_and(|band| !band.segments.is_empty()));
     }
 

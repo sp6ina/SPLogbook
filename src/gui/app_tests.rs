@@ -4594,8 +4594,7 @@ async fn s6_cw_release_survives_a_busy_hub_mutex() {
         let released = runtime
             .hub()
             .try_lock()
-            .map(|hub| hub.tx_arbiter().cw_lease_rig().is_none())
-            .unwrap_or(false);
+            .is_ok_and(|hub| hub.tx_arbiter().cw_lease_rig().is_none());
         if released {
             break;
         }
