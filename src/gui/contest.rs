@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
-use crate::core::contest_rules::{RULES, detect_duplicate};
+use crate::core::contest_rules::{RULES, detect_duplicate, find_rule};
 use crate::core::contest_stats::{
     MultKind, MultMatrix, RateStats, compute_mult_matrix, compute_rate,
 };
@@ -208,9 +208,7 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 .lookup(&app.config.station.callsign)
                 .map(|m| m.dxcc),
         );
-        RULES
-            .iter()
-            .find(|r| r.name == app.contest.name)
+        find_rule(&app.contest.name)
             .map(|rule| crate::core::contest_rules::received_exchange_fields(rule, own_is_sp))
     };
     let exchange_hint = exchange_fields
@@ -237,11 +235,10 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             MultKind::Dxcc,
             app.config.custom_contests[idx].bands.clone(),
         )
-    } else if let Some(rule_idx) = RULES.iter().position(|r| r.name == app.contest.name) {
+    } else if let Some(rule) = find_rule(&app.contest.name) {
         (
-            RULES[rule_idx].mult_kind,
-            RULES[rule_idx]
-                .bands
+            rule.mult_kind,
+            rule.bands
                 .iter()
                 .map(std::string::ToString::to_string)
                 .collect(),
@@ -333,7 +330,7 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     let pts = scoreboard.points;
     let mults = scoreboard.mults;
     let total = scoreboard.total;
-    let unknown_contest_rule = !is_custom && !RULES.iter().any(|r| r.name == app.contest.name);
+    let unknown_contest_rule = !is_custom && find_rule(&app.contest.name).is_none();
 
     // Prognoza wyniku: obecny wynik + tempo z ostatniej godziny × średnia punktów × mnożniki.
     let avg_points_per_qso = if scoreboard.qsos > 0 {
@@ -516,10 +513,8 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                             q.callsign.eq_ignore_ascii_case(&dummy_qso.callsign)
                                 && q.band.eq_ignore_ascii_case(&dummy_qso.band)
                         })
-                    } else if let Some(rule_idx) =
-                        RULES.iter().position(|r| r.name == app.contest.name)
-                    {
-                        detect_duplicate(&RULES[rule_idx], &dummy_qso, session_qsos)
+                    } else if let Some(rule) = find_rule(&app.contest.name) {
+                        detect_duplicate(rule, &dummy_qso, session_qsos)
                     } else {
                         // Nieznane reguły kontestu: prosta kontrola duplikatu wg znaku+pasma
                         // zamiast cichego zastosowania reguł innego (pierwszego) kontestu.

@@ -951,7 +951,7 @@ mod tests {
 
         let qsos = vec![qso1];
         let input = CabrilloInput {
-            contest_name: "CQ WW DX",
+            contest_name: "CQ WW CW",
             callsign: "SP6INA",
             operator: "Mariusz",
             city: "Opole",
@@ -966,7 +966,7 @@ mod tests {
 
         // Nagłówek
         assert!(text.starts_with("START-OF-LOG: 3.0\n"));
-        assert!(text.contains("CONTEST: CQ WW DX\n"));
+        assert!(text.contains("CONTEST: CQ WW CW\n"));
         assert!(text.contains("CALLSIGN: SP6INA\n"));
         assert!(text.contains("CATEGORY-OPERATOR: SINGLE-OP\n"));
         assert!(text.contains("CATEGORY-TRANSMITTER: ONE\n"));

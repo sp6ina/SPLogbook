@@ -2185,6 +2185,26 @@ fn score_ukrainian(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32
     (pts, mult_count, pts * mult_count)
 }
 
+/// Wyszukuje regułę konkursu po nazwie kanonicznej lub historycznym aliasie bazowym (z v1.3.0).
+pub fn find_rule(name: &str) -> Option<&'static ContestRule> {
+    let trimmed = name.trim();
+    if let Some(rule) = RULES.iter().find(|r| r.name.eq_ignore_ascii_case(trimmed)) {
+        return Some(rule);
+    }
+    let canonical = if trimmed.eq_ignore_ascii_case("ARRL International DX") {
+        "ARRL International DX (CW)"
+    } else if trimmed.eq_ignore_ascii_case("King of Spain DX Contest") {
+        "King of Spain DX Contest (CW)"
+    } else if trimmed.eq_ignore_ascii_case("CQ 160-Meter Contest") {
+        "CQ 160-Meter Contest (CW)"
+    } else if trimmed.eq_ignore_ascii_case("All Asian DX Contest") {
+        "All Asian DX Contest (CW)"
+    } else {
+        return None;
+    };
+    RULES.iter().find(|r| r.name == canonical)
+}
+
 pub const RULES: &[ContestRule] = &[
     ContestRule {
         name: "SP DX Contest",
@@ -3975,10 +3995,7 @@ mod s17f_tests {
     use crate::core::exchange::parse_exchange;
 
     fn rule(name: &str) -> &'static ContestRule {
-        RULES
-            .iter()
-            .find(|r| r.name == name)
-            .unwrap_or_else(|| panic!("rule {name}"))
+        find_rule(name).unwrap_or_else(|| panic!("rule {name}"))
     }
 
     fn iaru(call: &str, band: &str, mode: &str, srx: &str, time: &str) -> QsoRecord {
