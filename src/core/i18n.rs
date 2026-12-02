@@ -27,6 +27,95 @@ pub fn example(value: &str, lang: Language) -> String {
     Msg::new(key::COMMON_EXAMPLE).arg("value", value).text(lang)
 }
 
+/// Kategoria liczby mnogiej według reguł CLDR dla 7 obsługiwanych języków.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PluralCategory {
+    One,
+    Few,
+    Many,
+    Other,
+}
+
+/// Wyznacza kategorię liczby mnogiej (CLDR) dla danego języka i licznika.
+///
+/// - Polski (`pl`): `1` → `One`; końcówki `2..=4` poza `12..=14` → `Few`; pozostałe → `Many`.
+/// - Rosyjski (`ru`): końcówka `1` poza `11` → `One`; `2..=4` poza `12..=14` → `Few`; pozostałe → `Many`.
+/// - Francuski (`fr`): `0` i `1` → `One`; pozostałe → `Other`.
+/// - Angielski, niemiecki, hiszpański, włoski (`en`, `de`, `es`, `it`): `1` → `One`; pozostałe → `Other`.
+pub const fn plural_category(lang: Language, count: u64) -> PluralCategory {
+    let mod10 = count % 10;
+    let mod100 = count % 100;
+    match lang {
+        Language::Pl => {
+            if count == 1 {
+                PluralCategory::One
+            } else if (2..=4).contains(&mod10) && !(12..=14).contains(&mod100) {
+                PluralCategory::Few
+            } else {
+                PluralCategory::Many
+            }
+        }
+        Language::Ru => {
+            if mod10 == 1 && mod100 != 11 {
+                PluralCategory::One
+            } else if (2..=4).contains(&mod10) && !(12..=14).contains(&mod100) {
+                PluralCategory::Few
+            } else {
+                PluralCategory::Many
+            }
+        }
+        Language::Fr => {
+            if count <= 1 {
+                PluralCategory::One
+            } else {
+                PluralCategory::Other
+            }
+        }
+        Language::En | Language::De | Language::Es | Language::It => {
+            if count == 1 {
+                PluralCategory::One
+            } else {
+                PluralCategory::Other
+            }
+        }
+    }
+}
+
+/// Wybiera właściwą formę tekstową na podstawie reguł CLDR dla języka i licznika.
+pub fn select_plural<'a>(
+    lang: Language,
+    count: u64,
+    one: &'a str,
+    few: &'a str,
+    many: &'a str,
+    other: &'a str,
+) -> &'a str {
+    match plural_category(lang, count) {
+        PluralCategory::One => one,
+        PluralCategory::Few => few,
+        PluralCategory::Many => many,
+        PluralCategory::Other => other,
+    }
+}
+
+/// Wybiera klucz katalogu i18n właściwy dla kategorii liczby mnogiej CLDR.
+pub fn tr_plural(
+    lang: Language,
+    count: u64,
+    one: Key,
+    few: Key,
+    many: Key,
+    other: Key,
+) -> &'static str {
+    let selected = match plural_category(lang, count) {
+        PluralCategory::One => one,
+        PluralCategory::Few => few,
+        PluralCategory::Many => many,
+        PluralCategory::Other => other,
+    };
+    tr(selected, lang)
+}
+
 /// Zwraca przetłumaczony tekst dla danego typowanego klucza i języka.
 /// Dostęp w czasie O(1) bezpośrednio z wygenerowanej w build.rs tablicy.
 pub fn tr(key: Key, lang: Language) -> &'static str {
