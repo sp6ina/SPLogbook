@@ -675,22 +675,20 @@ impl SpLogApp {
                 .services
                 .prefix_matcher
                 .lookup(&self.config.station.callsign)
-                .map(|info| info.continent)
-                .unwrap_or_default();
-            let region = if continent.is_empty() {
-                crate::core::bandplan::IaruRegion::from_callsign(&self.config.station.callsign)
-            } else {
-                crate::core::bandplan::IaruRegion::from_continent(&continent)
-            };
+                .map(|info| info.continent);
+            let region = crate::core::bandplan::IaruRegion::for_station(
+                &self.config.station.callsign,
+                continent.as_deref(),
+            );
             crate::core::bandplan::BandPlan::iaru(region).clone()
         };
         self.gui.dialogs.bandplan_editor.open_with(&plan);
     }
 
-    /// Stores the applied plan; the built-in plan is stored as "no user plan".
+    /// Stores the applied plan; only the built-in Region 1 default is stored as `None`.
     pub fn apply_bandplan(&mut self, plan: BandPlan) {
         self.services.plugin_engine.set_bandplan(plan.clone());
-        self.config.bandplan = (plan != *BandPlan::iaru(plan.region)).then_some(plan);
+        self.config.bandplan = (plan != *BandPlan::iaru_region1()).then_some(plan);
         self.save_station_config();
         self.gui.dialogs.bandplan_editor.mark_applied();
     }

@@ -720,6 +720,29 @@ impl IaruRegion {
         }
         Self::Region1
     }
+
+    /// Wyznacza region IARU dla stacji: najpierw uwzględnia wyjątki prefiksowe Regionu 1
+    /// leżące w DXCC na kontynencie azjatyckim (np. Cypr `5B`/`C4`/`H2`/`P3`, Turcja `TA`,
+    /// Izrael `4X`/`4Z`, Bliski Wschód i Kaukaz), następnie kontynent z `cty.dat`,
+    /// a przy jego braku prefiks znaku.
+    pub fn for_station(callsign: &str, continent: Option<&str>) -> Self {
+        const R1_ASIAN_PREFIXES: &[&str] = &[
+            "5B", "C4", "H2", "P3", "TA", "TB", "TC", "YM", "4X", "4Z", "OD", "JY", "YK", "YI",
+            "HZ", "7Z", "8Z", "9K", "A4", "A6", "A7", "A9", "7O", "4J", "4K", "4L", "EK", "E4",
+        ];
+        let call = callsign.trim().to_ascii_uppercase();
+        if R1_ASIAN_PREFIXES
+            .iter()
+            .any(|prefix| call.starts_with(prefix))
+        {
+            return Self::Region1;
+        }
+        if let Some(cont) = continent.map(str::trim).filter(|c| !c.is_empty()) {
+            Self::from_continent(cont)
+        } else {
+            Self::from_callsign(&call)
+        }
+    }
 }
 
 const fn seg(label: &'static str, start_hz: u64, end_hz: u64, mode: SegmentMode) -> BandSegment {
@@ -1655,5 +1678,29 @@ mod tests {
             .band("160m")
             .expect("R3 160m");
         assert_eq!(r3_160.segments[0].start_hz, 1_800_000);
+    }
+
+    #[test]
+    fn cyprus_5b_stays_region1_even_with_asian_cty_continent() {
+        assert_eq!(
+            IaruRegion::for_station("5B4ABC", Some("AS")),
+            IaruRegion::Region1
+        );
+        assert_eq!(
+            IaruRegion::for_station("JA1ABC", Some("AS")),
+            IaruRegion::Region3
+        );
+        assert_eq!(
+            IaruRegion::for_station("W1AW", Some("NA")),
+            IaruRegion::Region2
+        );
+
+        let r2 = BandPlan::iaru(IaruRegion::Region2).clone();
+        let r3 = BandPlan::iaru(IaruRegion::Region3).clone();
+        let mut cfg = crate::core::station::AppConfig::default();
+        cfg.bandplan = (r2 != *BandPlan::iaru_region1()).then_some(r2);
+        assert_eq!(cfg.active_bandplan().region, IaruRegion::Region2);
+        cfg.bandplan = (r3 != *BandPlan::iaru_region1()).then_some(r3);
+        assert_eq!(cfg.active_bandplan().region, IaruRegion::Region3);
     }
 }
