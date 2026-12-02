@@ -209,18 +209,88 @@ fn render_tuning_dot(ui: &mut egui::Ui) {
     ui.painter().circle_filled(dot_pos, 2.2, palette.accent);
 }
 
+fn active_rig_badge(
+    config: &crate::core::station::AppConfig,
+    lang: crate::core::i18n::Language,
+) -> String {
+    if let Some(ref station) = config.cat_station {
+        let preferred_id = station
+            .active_rx
+            .as_ref()
+            .or(station.active_tx.as_ref())
+            .map(|t| &t.rig_id);
+        let rig = preferred_id
+            .and_then(|id| station.rigs.iter().find(|r| &r.id == id))
+            .or_else(|| station.rigs.iter().find(|r| r.enabled))
+            .or_else(|| station.rigs.first());
+        if let Some(rig) = rig {
+            use crate::cat::config::RigBackendConfig;
+            let model_label = match &rig.backend {
+                RigBackendConfig::Icom(c) => {
+                    if c.model.trim().is_empty() {
+                        "Icom CI-V".to_string()
+                    } else {
+                        format!("Icom {}", c.model.trim())
+                    }
+                }
+                RigBackendConfig::Yaesu(c) => {
+                    if c.model.trim().is_empty() {
+                        "Yaesu CAT".to_string()
+                    } else {
+                        format!("Yaesu {}", c.model.trim())
+                    }
+                }
+                RigBackendConfig::Kenwood(c) => {
+                    if c.model.trim().is_empty() {
+                        "Kenwood CAT".to_string()
+                    } else {
+                        format!("Kenwood {}", c.model.trim())
+                    }
+                }
+                RigBackendConfig::Elecraft(c) => {
+                    if c.model.trim().is_empty() {
+                        "Elecraft CAT".to_string()
+                    } else {
+                        format!("Elecraft {}", c.model.trim())
+                    }
+                }
+                RigBackendConfig::FlexRadio(c) => c
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|m| format!("FlexRadio {m}"))
+                    .unwrap_or_else(|| "FlexRadio SmartSDR".to_string()),
+                RigBackendConfig::Flrig(_) => "FLRig".to_string(),
+                RigBackendConfig::Tci(_) => "TCI".to_string(),
+                RigBackendConfig::Hamlib(c) => {
+                    if !config.cat_rig_model.trim().is_empty() {
+                        config.cat_rig_model.trim().to_string()
+                    } else if !c.rig_model.trim().is_empty() {
+                        format!("Hamlib ({})", c.rig_model.trim())
+                    } else {
+                        "Hamlib".to_string()
+                    }
+                }
+            };
+            return model_label;
+        }
+    }
+    if config.cat_rig_model.trim().is_empty() {
+        tr(key::VFO_MANUAL_TRANSCEIVER, lang).to_string()
+    } else {
+        config.cat_rig_model.clone()
+    }
+}
+
 pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     let palette = ui.palette();
     let lang = app.gui.appearance.language;
     let frequency_hz = app.cat.rig_state.frequency_hz;
 
-    // Nagłówek konsoli radiowej: Model radia + PTT + Ustawienia
+    // Nagłówek konsoli radiowej: Model rzeczywiście aktywnego radia + PTT + Ustawienia
     ui.horizontal(|ui| {
-        let rig_badge = if app.config.cat_rig_model.is_empty() {
-            tr(key::VFO_MANUAL_TRANSCEIVER, lang).to_string()
-        } else {
-            app.config.cat_rig_model.clone()
-        };
+        let rig_badge = active_rig_badge(&app.config, lang);
 
         if app.cat.connected {
             ui.label(
@@ -560,43 +630,6 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             {
                 app.set_vfo_filter("FIL3", 500);
             }
-
-            ui.separator();
-            ui.label(
-                egui::RichText::new("RF:")
-                    .size(10.0)
-                    .strong()
-                    .color(palette.text_muted),
-            );
-            for pre in &["OFF", "PRE1", "PRE2", "ATT"] {
-                if ui
-                    .selectable_label(app.cat.vfo.preamp_att == *pre, *pre)
-                    .clicked()
-                {
-                    app.cat.vfo.preamp_att = pre.to_string();
-                }
-            }
-
-            ui.separator();
-            if ui.selectable_label(app.cat.vfo.nb_nr, "NB/NR").clicked() {
-                app.cat.vfo.nb_nr = !app.cat.vfo.nb_nr;
-            }
-
-            ui.separator();
-            ui.label(
-                egui::RichText::new("AGC:")
-                    .size(10.0)
-                    .strong()
-                    .color(palette.text_muted),
-            );
-            for agc in &["FAST", "MID", "SLOW"] {
-                if ui
-                    .selectable_label(app.cat.vfo.agc_speed == *agc, *agc)
-                    .clicked()
-                {
-                    app.cat.vfo.agc_speed = agc.to_string();
-                }
-            }
         });
     });
 
@@ -625,9 +658,8 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             } else {
                 0.0
             };
-            let swr = if app.cat.ptt_active { 1.2 } else { 1.0 };
             ui.label(
-                egui::RichText::new(format!("PWR: {pwr:.0} W | SWR: {swr:.1}"))
+                egui::RichText::new(format!("PWR: {pwr:.0} W | SWR: —"))
                     .size(11.0)
                     .monospace()
                     .color(palette.accent),

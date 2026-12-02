@@ -38,8 +38,6 @@ impl SpLogApp {
     /// Powiadomienie pojawia się dopiero po odpowiedzi rotctld: potwierdzenie albo
     /// błąd (brak połączenia, przekroczony czas, odrzucenie polecenia).
     pub fn rotate_antenna_to_el(&mut self, azimuth_deg: f32, elevation_deg: f32) {
-        self.cat.rotor_state.azimuth_deg = azimuth_deg;
-        self.cat.rotor_state.elevation_deg = elevation_deg;
         let done = if elevation_deg == 0.0 {
             Msg::new(key::ROTOR_CMD_SENT_AZ)
                 .arg("az", format!("{azimuth_deg:.0}"))
@@ -66,6 +64,7 @@ impl SpLogApp {
         let host = self.config.rotor_host.clone();
         let port = self.config.rotor_port;
         let notices = self.runtime.notice_sender();
+        let rotor_ack_tx = self.cat.rotor_ack_tx.clone();
         tokio::spawn(async move {
             let result = match command {
                 RotorCommand::Position {
@@ -76,6 +75,13 @@ impl SpLogApp {
             };
             match result {
                 Ok(()) => {
+                    if let RotorCommand::Position {
+                        azimuth_deg,
+                        elevation_deg,
+                    } = command
+                    {
+                        let _ = rotor_ack_tx.send((azimuth_deg, elevation_deg));
+                    }
                     if let Some(msg) = done {
                         notices.send(ToastSeverity::Info, msg);
                     }

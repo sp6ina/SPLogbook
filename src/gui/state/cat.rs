@@ -53,6 +53,8 @@ pub struct CatState {
     pub rigctld_supervisor: Option<crate::cat::supervisor::RigctldSupervisor>,
     pub state_tx: std::sync::mpsc::Sender<crate::cat::hamlib::RigState>,
     pub state_rx: std::sync::mpsc::Receiver<crate::cat::hamlib::RigState>,
+    pub rotor_ack_tx: std::sync::mpsc::Sender<(f32, f32)>,
+    pub rotor_ack_rx: std::sync::mpsc::Receiver<(f32, f32)>,
     pub ptt_active: bool,
     pub mfg_selected: String,
     pub conn_type: CatConnection,
@@ -130,6 +132,7 @@ impl CatState {
 impl Default for CatState {
     fn default() -> Self {
         let (state_tx, state_rx) = std::sync::mpsc::channel();
+        let (rotor_ack_tx, rotor_ack_rx) = std::sync::mpsc::channel();
         Self {
             rig_state: RigState::default(),
             rotor_state: RotorState::default(),
@@ -142,6 +145,8 @@ impl Default for CatState {
             rigctld_supervisor: None,
             state_tx,
             state_rx,
+            rotor_ack_tx,
+            rotor_ack_rx,
             ptt_active: false,
             mfg_selected: String::new(),
             conn_type: CatConnection::default(),

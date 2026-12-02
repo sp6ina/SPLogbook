@@ -279,6 +279,11 @@ impl SpLogApp {
             let ptt = self.cat.ptt_active;
             self.update_cat_state_from_telemetry(st, ptt);
         }
+
+        while let Ok((az, el)) = self.cat.rotor_ack_rx.try_recv() {
+            self.cat.rotor_state.azimuth_deg = az;
+            self.cat.rotor_state.elevation_deg = el;
+        }
     }
 
     /// Synchronizuj stan radia do współdzielonego stanu serwera proxy oraz REST API
@@ -307,8 +312,19 @@ impl SpLogApp {
         use crate::cat::server::RigServerCommand;
         let mut proxy_cmds = Vec::new();
         if let Some(ref mut rx) = self.cat.proxy_rx {
-            while let Ok(cmd) = rx.try_recv() {
-                proxy_cmds.push(cmd);
+            loop {
+                match rx.try_recv() {
+                    Ok(cmd) => proxy_cmds.push(cmd),
+                    Err(tokio::sync::broadcast::error::TryRecvError::Lagged(skipped)) => {
+                        log::warn!(
+                            "[CAT Proxy] Pominięto {skipped} opóźnionych poleceń proxy; kontynuuję odbiór"
+                        );
+                    }
+                    Err(
+                        tokio::sync::broadcast::error::TryRecvError::Empty
+                        | tokio::sync::broadcast::error::TryRecvError::Closed,
+                    ) => break,
+                }
             }
         }
         for cmd in proxy_cmds {

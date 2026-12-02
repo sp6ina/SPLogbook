@@ -559,23 +559,27 @@ fn render_hamlib_form(
             }
         });
     } else {
-        render_serial_port_selector(
-            ui,
-            &mut app.config.cat_serial_port,
-            &mut app.config.cat_baud_rate,
-            lang,
-        );
+        if cfg.serial_port.is_empty() && !app.config.cat_serial_port.is_empty() {
+            cfg.serial_port = app.config.cat_serial_port.clone();
+        }
+        if cfg.baud_rate == 0 && app.config.cat_baud_rate != 0 {
+            cfg.baud_rate = app.config.cat_baud_rate;
+        }
+        render_serial_port_selector(ui, &mut cfg.serial_port, &mut cfg.baud_rate, lang);
+        app.config.cat_serial_port = cfg.serial_port.clone();
+        app.config.cat_baud_rate = cfg.baud_rate;
 
         ui.horizontal(|ui| {
             ui.checkbox(
-                &mut app.config.cat_auto_start_rigctld,
+                &mut cfg.auto_start_rigctld,
                 tr(key::CAT_SETTINGS_AUTO_START_RIGCTLD, lang),
             )
             .on_hover_text(tr(key::CAT_SETTINGS_AUTO_START_RIGCTLD_TOOLTIP, lang));
         });
+        app.config.cat_auto_start_rigctld = cfg.auto_start_rigctld;
 
-        if app.config.cat_auto_start_rigctld {
-            render_rigctld_supervisor_controls(app, ui, lang);
+        if cfg.auto_start_rigctld {
+            render_rigctld_supervisor_controls(app, ui, cfg, lang);
         }
     }
 
@@ -589,14 +593,20 @@ fn render_hamlib_form(
         );
     });
 
+    let current_rig_id = cfg
+        .rig_model
+        .parse::<u32>()
+        .unwrap_or(app.config.cat_rig_id);
     let filtered_rigs = search_rig_models_by_mfg("", &app.cat.model_search);
     egui::ScrollArea::vertical()
         .max_height(80.0)
         .show(ui, |ui| {
             for m in filtered_rigs {
-                let is_selected = app.config.cat_rig_id == m.rig_id;
+                let is_selected = current_rig_id == m.rig_id;
                 let label_text = format!("[ID {:4}] {:15} - {:20}", m.rig_id, m.mfg, m.model);
                 if ui.selectable_label(is_selected, label_text).clicked() {
+                    cfg.rig_model = m.rig_id.to_string();
+                    cfg.baud_rate = m.default_baud;
                     app.config.cat_rig_id = m.rig_id;
                     app.config.cat_rig_model = format!("{} {}", m.mfg, m.model);
                     app.config.cat_baud_rate = m.default_baud;
@@ -609,10 +619,7 @@ fn render_hamlib_form(
         ui.label(egui::RichText::new(format!("{}:", tr(key::CAT_RIG_MODEL, lang))).strong());
         ui.colored_label(
             palette.accent,
-            format!(
-                "{} (ID: {})",
-                app.config.cat_rig_model, app.config.cat_rig_id
-            ),
+            format!("{} (ID: {})", app.config.cat_rig_model, current_rig_id),
         );
     });
 }
@@ -1079,31 +1086,39 @@ fn render_serial_port_selector(
 fn render_rigctld_supervisor_controls(
     app: &mut SpLogApp,
     ui: &mut egui::Ui,
+    cfg: &mut HamlibBackendConfig,
     lang: crate::core::i18n::Language,
 ) {
+    if cfg.hamlib_source.is_empty() && !app.config.cat_hamlib_source.is_empty() {
+        cfg.hamlib_source = app.config.cat_hamlib_source.clone();
+    }
+    if cfg.custom_rigctld_path.is_empty() && !app.config.cat_custom_rigctld_path.is_empty() {
+        cfg.custom_rigctld_path = app.config.cat_custom_rigctld_path.clone();
+    }
     ui.add_space(2.0);
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new(format!("{}:", tr(key::CAT_SETTINGS_HAMLIB_SOURCE, lang))).strong(),
         );
         ui.selectable_value(
-            &mut app.config.cat_hamlib_source,
+            &mut cfg.hamlib_source,
             "bundled".to_string(),
             tr(key::CAT_SETTINGS_HAMLIB_SOURCE_BUNDLED, lang),
         );
         ui.selectable_value(
-            &mut app.config.cat_hamlib_source,
+            &mut cfg.hamlib_source,
             "system".to_string(),
             tr(key::CAT_SETTINGS_HAMLIB_SOURCE_SYSTEM, lang),
         );
     });
+    app.config.cat_hamlib_source = cfg.hamlib_source.clone();
 
     let detected = crate::cat::supervisor::RigctldSupervisor::find_rigctld_binary(
-        &app.config.cat_hamlib_source,
-        if app.config.cat_custom_rigctld_path.is_empty() {
+        &cfg.hamlib_source,
+        if cfg.custom_rigctld_path.is_empty() {
             None
         } else {
-            Some(&app.config.cat_custom_rigctld_path)
+            Some(&cfg.custom_rigctld_path)
         },
     );
 
@@ -1133,11 +1148,12 @@ fn render_rigctld_supervisor_controls(
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(tr(key::CAT_SETTINGS_CUSTOM_PATH_LABEL, lang)).size(11.0));
         ui.add(
-            egui::TextEdit::singleline(&mut app.config.cat_custom_rigctld_path)
+            egui::TextEdit::singleline(&mut cfg.custom_rigctld_path)
                 .desired_width(220.0)
                 .hint_text(tr(key::CAT_SETTINGS_CUSTOM_PATH_HINT, lang)),
         );
     });
+    app.config.cat_custom_rigctld_path = cfg.custom_rigctld_path.clone();
 
     if let Some(ref mut sup) = app.cat.rigctld_supervisor
         && sup.is_running()
