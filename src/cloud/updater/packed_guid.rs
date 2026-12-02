@@ -27,7 +27,7 @@ pub fn packed_guid(guid: &str) -> Option<String> {
         out.extend(group.iter().rev());
     }
     for group in [&hex[16..20], &hex[20..32]] {
-        for pair in group.chunks_exact(2) {
+        for pair in group.as_chunks::<2>().0 {
             out.push(pair[1]);
             out.push(pair[0]);
         }
