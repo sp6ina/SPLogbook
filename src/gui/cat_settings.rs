@@ -560,13 +560,13 @@ fn render_hamlib_form(
         });
     } else {
         if cfg.serial_port.is_empty() && !app.config.cat_serial_port.is_empty() {
-            cfg.serial_port = app.config.cat_serial_port.clone();
+            cfg.serial_port.clone_from(&app.config.cat_serial_port);
         }
         if cfg.baud_rate == 0 && app.config.cat_baud_rate != 0 {
             cfg.baud_rate = app.config.cat_baud_rate;
         }
         render_serial_port_selector(ui, &mut cfg.serial_port, &mut cfg.baud_rate, lang);
-        app.config.cat_serial_port = cfg.serial_port.clone();
+        app.config.cat_serial_port.clone_from(&cfg.serial_port);
         app.config.cat_baud_rate = cfg.baud_rate;
 
         ui.horizontal(|ui| {
@@ -1090,10 +1090,11 @@ fn render_rigctld_supervisor_controls(
     lang: crate::core::i18n::Language,
 ) {
     if cfg.hamlib_source.is_empty() && !app.config.cat_hamlib_source.is_empty() {
-        cfg.hamlib_source = app.config.cat_hamlib_source.clone();
+        cfg.hamlib_source.clone_from(&app.config.cat_hamlib_source);
     }
     if cfg.custom_rigctld_path.is_empty() && !app.config.cat_custom_rigctld_path.is_empty() {
-        cfg.custom_rigctld_path = app.config.cat_custom_rigctld_path.clone();
+        cfg.custom_rigctld_path
+            .clone_from(&app.config.cat_custom_rigctld_path);
     }
     ui.add_space(2.0);
     ui.horizontal(|ui| {
@@ -1111,7 +1112,7 @@ fn render_rigctld_supervisor_controls(
             tr(key::CAT_SETTINGS_HAMLIB_SOURCE_SYSTEM, lang),
         );
     });
-    app.config.cat_hamlib_source = cfg.hamlib_source.clone();
+    app.config.cat_hamlib_source.clone_from(&cfg.hamlib_source);
 
     let detected = crate::cat::supervisor::RigctldSupervisor::find_rigctld_binary(
         &cfg.hamlib_source,
@@ -1153,7 +1154,9 @@ fn render_rigctld_supervisor_controls(
                 .hint_text(tr(key::CAT_SETTINGS_CUSTOM_PATH_HINT, lang)),
         );
     });
-    app.config.cat_custom_rigctld_path = cfg.custom_rigctld_path.clone();
+    app.config
+        .cat_custom_rigctld_path
+        .clone_from(&cfg.custom_rigctld_path);
 
     if let Some(ref mut sup) = app.cat.rigctld_supervisor
         && sup.is_running()

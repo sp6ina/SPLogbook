@@ -259,8 +259,10 @@ fn active_rig_badge(
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(|m| format!("FlexRadio {m}"))
-                    .unwrap_or_else(|| "FlexRadio SmartSDR".to_string()),
+                    .map_or_else(
+                        || "FlexRadio SmartSDR".to_string(),
+                        |m| format!("FlexRadio {m}"),
+                    ),
                 RigBackendConfig::Flrig(_) => "FLRig".to_string(),
                 RigBackendConfig::Tci(_) => "TCI".to_string(),
                 RigBackendConfig::Hamlib(c) => {
