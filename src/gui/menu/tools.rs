@@ -92,6 +92,9 @@ pub(super) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
                         {
                             app.config.rest_api_key = crate::api::server::generate_api_key();
                             app.save_station_config();
+                            if app.runtime.rest_api_enabled {
+                                app.start_rest_api_server();
+                            }
                         }
                     });
                 }

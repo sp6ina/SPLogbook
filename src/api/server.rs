@@ -783,16 +783,34 @@ impl RestApiServerHandle {
     /// Uruchamia REST API na `127.0.0.1:port` w osobnym zadaniu. Poprzedni serwer
     /// (`previous`) jest najpierw zatrzymywany, aby zwolnił port.
     pub fn spawn(state: ApiState, port: u16, previous: Option<Self>) -> Self {
+        Self::spawn_with_bind_callback(state, port, previous, |_| {})
+    }
+
+    /// Wariant [`Self::spawn`] zgłaszający błąd bindowania gniazda wywołaniem zwrotnym.
+    pub fn spawn_with_bind_callback<F>(
+        state: ApiState,
+        port: u16,
+        previous: Option<Self>,
+        on_bind_error: F,
+    ) -> Self
+    where
+        F: FnOnce(String) + Send + 'static,
+    {
         let (shutdown, signal) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             if let Some(previous) = previous {
                 previous.stop(Duration::from_secs(2)).await;
             }
-            if let Ok(listener) = bind_api_listener(&state, port).await {
-                serve_api_until(listener, state, async {
-                    let _ = signal.await;
-                })
-                .await;
+            match bind_api_listener(&state, port).await {
+                Ok(listener) => {
+                    serve_api_until(listener, state, async {
+                        let _ = signal.await;
+                    })
+                    .await;
+                }
+                Err(err) => {
+                    on_bind_error(err.to_string());
+                }
             }
         });
         Self {

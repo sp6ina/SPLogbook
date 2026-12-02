@@ -47,9 +47,22 @@ impl SpLogApp {
         // Poprzedni serwer (jeśli działa) jest zatrzymywany i zwalnia port, zanim powstanie
         // nowy — ponowne włączenie API nie kończy się `AddrInUse` (H-03).
         let previous = self.runtime.rest_api_server.take();
-        self.runtime.rest_api_server = Some(crate::api::server::RestApiServerHandle::spawn(
-            state, port, previous,
-        ));
+        let notices = self.runtime.notice_sender();
+        self.runtime.rest_api_server = Some(
+            crate::api::server::RestApiServerHandle::spawn_with_bind_callback(
+                state,
+                port,
+                previous,
+                move |err| {
+                    notices.send(
+                        crate::gui::state::ToastSeverity::Error,
+                        Msg::new(key::TOOLS_REST_API_BIND_FAILED)
+                            .arg("port", port)
+                            .arg("err", err),
+                    );
+                },
+            ),
+        );
     }
 
     /// Zatrzymuje serwer REST API i zwalnia jego port (wyłączenie API w menu, H-03).

@@ -506,6 +506,7 @@ impl SpLogApp {
             self.toggle_cat_proxy_server();
         }
 
+        self.runtime.rest_api_enabled = self.config.rest_api_enabled;
         if self.runtime.rest_api_enabled {
             self.start_rest_api_server();
         }

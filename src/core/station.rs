@@ -188,6 +188,10 @@ pub struct ColumnPreset {
     pub columns: Vec<LogColumn>,
 }
 
+fn default_cloudlog_station_id() -> String {
+    "1".to_string()
+}
+
 pub fn default_logbook_columns() -> Vec<LogColumn> {
     vec![
         LogColumn::new("nr", "#", true, 40.0),
@@ -593,11 +597,15 @@ pub struct AppConfig {
     pub cloudlog_url: String,
     #[serde(skip_serializing)]
     pub cloudlog_api_key: String,
+    #[serde(default = "default_cloudlog_station_id")]
+    pub cloudlog_station_id: String,
 
-    // Klucz uwierzytelniający dla wbudowanego serwera REST API (menu Narzędzia -> REST API).
+    // Klucz uwierzytelniający i stan dla wbudowanego serwera REST API (menu Narzędzia -> REST API).
     // Generowany losowo przy pierwszym włączeniu serwera; wymagany w nagłówku X-Api-Key.
     #[serde(skip_serializing)]
     pub rest_api_key: String,
+    #[serde(default)]
+    pub rest_api_enabled: bool,
 
     // Konfiguracja HRDLog.net
     pub hrdlog_username: String,
@@ -1784,7 +1792,9 @@ impl Default for AppConfig {
 
             cloudlog_url: String::new(),
             cloudlog_api_key: String::new(),
+            cloudlog_station_id: default_cloudlog_station_id(),
             rest_api_key: String::new(),
+            rest_api_enabled: false,
             hrdlog_username: String::new(),
             hrdlog_upload_code: String::new(),
             hamqth_username: String::new(),

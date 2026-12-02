@@ -54,6 +54,7 @@ pub(crate) struct UploadCredentialsSnapshot {
     pub hamqth_password: String,
     pub cloudlog_url: String,
     pub cloudlog_api_key: String,
+    pub cloudlog_station_id: String,
     pub hrdlog_username: String,
     pub hrdlog_upload_code: String,
 }
@@ -75,6 +76,7 @@ impl std::fmt::Debug for UploadCredentialsSnapshot {
             .field("hamqth_password", &"<redacted>")
             .field("cloudlog_url", &self.cloudlog_url)
             .field("cloudlog_api_key", &"<redacted>")
+            .field("cloudlog_station_id", &self.cloudlog_station_id)
             .field("hrdlog_username", &self.hrdlog_username)
             .field("hrdlog_upload_code", &"<redacted>")
             .finish()
@@ -100,6 +102,7 @@ impl UploadCredentialsSnapshot {
             hamqth_password: app.config.hamqth_password.clone(),
             cloudlog_url: app.config.cloudlog_url.clone(),
             cloudlog_api_key: app.config.cloudlog_api_key.clone(),
+            cloudlog_station_id: app.config.cloudlog_station_id.clone(),
             hrdlog_username: app.config.hrdlog_username.clone(),
             hrdlog_upload_code: app.config.hrdlog_upload_code.clone(),
         }
@@ -776,10 +779,15 @@ async fn execute_per_qso(
                     .map(|error| error.to_string())
             }
             UploadTarget::Cloudlog => {
+                let station_id = if credentials.cloudlog_station_id.trim().is_empty() {
+                    "1".to_string()
+                } else {
+                    credentials.cloudlog_station_id.trim().to_string()
+                };
                 let client = crate::cloud::cloudlog::CloudlogClient::new(
                     &credentials.cloudlog_url,
                     credentials.cloudlog_api_key.clone(),
-                    "1".to_string(),
+                    station_id,
                 );
                 client
                     .upload_qso(qso)
@@ -1083,6 +1091,7 @@ mod tests {
             hamqth_password: "TEST_SECRET_DO_NOT_USE_HAMQTH".into(),
             cloudlog_url: "http://127.0.0.1:1".into(),
             cloudlog_api_key: "TEST_SECRET_DO_NOT_USE_CLOUDLOG".into(),
+            cloudlog_station_id: "1".into(),
             hrdlog_username: "TSTUSER".into(),
             hrdlog_upload_code: "TEST_SECRET_DO_NOT_USE_HRDLOG".into(),
         }

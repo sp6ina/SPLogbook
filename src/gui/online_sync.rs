@@ -403,6 +403,10 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                         ui.label(tr(key::SYNC_CLOUDLOG_API_KEY, lang));
                                         ui.add(egui::TextEdit::singleline(&mut app.config.cloudlog_api_key).password(true).desired_width(220.0));
                                     });
+                                    ui.horizontal(|ui| {
+                                        ui.label(tr(key::SYNC_CLOUDLOG_STATION_ID, lang));
+                                        ui.add(egui::TextEdit::singleline(&mut app.config.cloudlog_station_id).desired_width(80.0).hint_text("1"));
+                                    });
                                     if upload_button(ui, app, crate::cloud::upload_plan::UploadTarget::Cloudlog, tr(key::SYNC_CLOUDLOG_UPLOAD_BTN, lang)) {
                                         if app.config.cloudlog_url.trim().is_empty() || app.config.cloudlog_api_key.trim().is_empty() {
                                             app.online.online_sync_logs.push(tr(key::SYNC_CLOUDLOG_MISSING_CREDS, lang).to_string());
@@ -564,6 +568,14 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
 
                                              for svc in crate::cloud::scheduler::UploadService::all() {
                                                  let st = status.get(&svc).cloned().unwrap_or_default();
+                                                 if svc == crate::cloud::scheduler::UploadService::Eqsl
+                                                     && st.pending == 0
+                                                     && st.in_flight == 0
+                                                     && st.done == 0
+                                                     && st.failed == 0
+                                                 {
+                                                     continue;
+                                                 }
                                                  ui.label(svc.label());
                                                  ui.label(st.pending.to_string());
                                                  ui.label(st.in_flight.to_string());

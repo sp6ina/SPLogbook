@@ -35,6 +35,7 @@ impl SpLogApp {
         cfg.dark_theme = self.gui.appearance.theme_preset.is_dark();
         cfg.theme_preset = self.gui.appearance.theme_preset.id().to_string();
         cfg.cat_enabled = self.cat.connected;
+        cfg.rest_api_enabled = self.runtime.rest_api_enabled;
         cfg.operator_assistant_enabled = self.gui.windows.show_operator_assistant;
         cfg.propagation_history
             .clone_from(&self.solar.propagation_history);
