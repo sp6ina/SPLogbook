@@ -46,7 +46,7 @@ Katalog `locales/manual/` zawiera zlokalizowane rozdziały wbudowanego podręczn
 - **Wymóg identycznego zbioru parametrów**: Wartości tego samego klucza we wszystkich 7 językach muszą zawierać dokładnie ten sam zestaw nazwanych parametrów.
 - **Zakaz pustych wartości**: Każdy klucz w każdym języku musi mieć niepustą wartość tekstową.
 - **Zakaz niezbalansowanych lub dowolnych nawiasów**: Nawiasy klamrowe `{` i `}` mogą występować wyłącznie jako poprawne placeholdery parametrów `{nazwa}`.
-- **Obsługa liczby mnogiej (CLDR):** Moduł `src/core/i18n.rs` udostępnia klasyfikację kategorii liczby mnogiej CLDR (`PluralCategory`: `One`, `Few`, `Many`, `Other`) dla wszystkich 7 wspieranych języków (`pl`, `en`, `de`, `fr`, `es`, `it`, `ru`) oraz obsługę argumentów pluralizowanych przez `Msg`. Dla prostych etykiet licznikowych dopuszczalne są także sformułowania neutralne gramatycznie, np. `Znaleziono: {count}`.
+- **Obsługa liczby mnogiej (CLDR):** Moduł `src/core/i18n.rs` implementuje i testuje klasyfikację kategorii liczby mnogiej CLDR (`PluralCategory`: `One`, `Few`, `Many`, `Other` oraz funkcje `select_plural` i `tr_plural`) dla wszystkich 7 wspieranych języków (`pl`, `en`, `de`, `fr`, `es`, `it`, `ru`). Struktura `Msg` obsługuje podstawianie nazwanych parametrów `{nazwa}`; stopniowe wdrażanie form mnogich w licznikach GUI zaplanowano po wydaniu `1.4.0`. Dla prostych etykiet licznikowych dopuszczalne są także sformułowania neutralne gramatycznie, np. `Znaleziono: {count}`.
 
 ## 5. Skróty radiowe i terminologia techniczna
 

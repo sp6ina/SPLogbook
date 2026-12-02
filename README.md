@@ -70,10 +70,11 @@ contests, award tracking, and optional online QSL services live in one dockable 
 
 - **Native CAT backends:** Icom CI-V (per-model power scaling, 5-byte and 6-byte BCD up to
   10 GHz for IC-905, `IC-705`, `IC-7300`, `IC-7300MK2`, `IC-7610`, `IC-7760`, `IC-9700`,
-  `IC-2730E`, `IC-R8600`, `IC-706MKIIG`), Yaesu ASCII (`FT-891`, `FT-991A`, `FT-710`,
-  `FTDX10`, `FTDX101D/MP`, `FTDX3000`, `FT-450D`), Kenwood PC Control and KNS LAN (`TS-590S/SG`,
-  `TS-890S`, `TS-990S`), Elecraft (`K3/K3S/KX2/KX3`, `K4/K4D/K4HD` TCP), and FlexRadio
-  SmartSDR TCP/AutoDiscovery.
+  `IC-2730E`, `IC-R8600`, `IC-706MKIIG`, with manual CI-V address support), Yaesu ASCII
+  (`FT-891`, `FT-991A`, `FT-710`, `FTDX10`, `FTDX101D/MP` with 200 W `SetPower` on `FTDX101MP`,
+  `FTDX3000`, `FT-450D`, `FTX-1`), Kenwood PC Control and KNS LAN (`TS-590S/SG`, `TS-890S`,
+  `TS-990S`), Elecraft (`K3/K3S/KX2/KX3`, `K4/K4D/K4HD` TCP), and FlexRadio SmartSDR
+  TCP/AutoDiscovery, all selectable directly from the CAT Settings profile picker.
 - **External protocols and sharing:** Hamlib `rigctld` client, built-in Hamlib-compatible TCP
   proxy server for sharing CAT with other applications, FLRig 2.0 XML-RPC, TCI 2.1 WebSocket,
   and Hamlib `rotctld` rotator control.
@@ -89,8 +90,10 @@ contests, award tracking, and optional online QSL services live in one dockable 
 ### Digital Bridges, DX Cluster, Band Plans, Propagation and Satellites
 
 - **Digital mode bridges:** Bidirectional WSJT-X / JTDX UDP (unicast or multicast, worked-before
-  decodes, CQ reply, callsign highlighting), JS8Call TCP API, fldigi XML-RPC, and N1MM Logger+
-  UDP broadcast.
+  decodes, CQ reply, callsign highlighting) and N1MM Logger+ UDP broadcast are fully wired in
+  the GUI and runtime. JS8Call TCP API and fldigi XML-RPC provide protocol client/parser layers,
+  connection testing, and wizard configuration (background network polling is planned after
+  `1.4.0`).
 - **DX cluster and band plans:** Telnet DX cluster with de-duplication, ATNO / new-band /
   new-mode badges, split parsing, SDR panorama spots (TCI, SmartSDR), optional POTA activator
   spots, and a multi-band IARU Region 1/2/3 band plan editor driving the band map and spot modes.
@@ -100,13 +103,14 @@ contests, award tracking, and optional online QSL services live in one dockable 
 
 ### Contests and Cabrillo 3.0
 
-- **15 verified contest rule families** with exchange validation, live scoring, rate meter,
-  dupe checks, multiplier matrices (including WAE entities and 6 regional multiplier tables),
-  and WWROF Cabrillo 3.0 export: SP DX, CQ WW CW/SSB, CQ WW RTTY, CQ WPX CW/SSB, CQ WPX RTTY,
-  CQ 160m CW/SSB, IARU HF, ARRL DX CW/SSB, WAG, Ukrainian DX, King of Spain CW/SSB, Helvetia,
-  EU HF Championship, Marconi Memorial HF CW, and All Asian DX CW/SSB.
-- **Fail-closed scoring:** 15 additional contest presets without complete verified tables remain
-  explicitly fail-closed (no invented points and no `CLAIMED-SCORE` emitted).
+- **21 verified contest presets across 15 families** with exchange validation, live scoring,
+  rate meter, dupe checks, multiplier matrices (including WAE entities and 6 regional multiplier
+  tables), and WWROF Cabrillo 3.0 export: SP DX, CQ WW CW/SSB, CQ WW RTTY, CQ WPX CW/SSB,
+  CQ WPX RTTY, CQ 160m CW/SSB, IARU HF, ARRL DX CW/SSB, WAG, Ukrainian DX, King of Spain CW/SSB,
+  Helvetia, EU HF Championship, Marconi Memorial HF CW, and All Asian DX CW/SSB.
+- **Fail-closed scoring:** 10 additional contest presets in `RULES` (31 presets total) without
+  complete verified tables or dedicated UI remain explicitly fail-closed (no invented points,
+  explicit UI banner, and no `CLAIMED-SCORE` emitted).
 
 ### Online Integrations, Multi-Op LAN Sync, Plugins and Updates
 
@@ -119,7 +123,8 @@ contests, award tracking, and optional online QSL services live in one dockable 
 - **Extensibility and UI:** Sandboxed Rhai plugins (CPU/query/memory bounded, no direct
   filesystem/network/process access) with HTTPS allow-listed SHA-256 catalog installs, embedded
   loopback REST API + WebSocket stream, dockable multi-page workspace (`egui_dock`), Mini HUD,
-  command palette, WCAG AA themes, and 7 complete UI/manual languages with CLDR pluralization.
+  command palette, WCAG AA themes, and 7 complete UI/manual languages (with CLDR pluralization
+  rules implemented and tested in `src/core/i18n.rs`).
 - **Signed updates:** Ed25519 manifest-first verification, SHA-256/size binding, archive
   hardening, and journaled transactional replacement with startup `HealthProof`.
 
@@ -151,10 +156,12 @@ be aware of before deploying it at a station:
   manufacturer documentation and protocol test doubles (`HARDWARE_BEHAVIOUR_NOT_VERIFIED`).
   The 10 HIL tests in `tests/cat_native_7.rs` remain `#[ignore = "hardware-in-the-loop"]`. Always
   verify new station setups into a 50 Ω dummy load before connecting an antenna.
-- **Conservative contest coverage:** Only the 15 verified contest families compute scores and
-  emit `CLAIMED-SCORE`. Fifteen other contest presets (such as WAE DX QTC, ARRL Field Day,
-  RSGB IOTA, RDA, SAC, BARTG, NA RTTY Sprint, VHF/UHF, OK/OM DX, JIDX, and others) remain
-  intentionally fail-closed until their full scoring tables and UI workflows are implemented.
+- **Conservative contest coverage:** Of the 31 contest presets in `RULES`, 21 verified presets
+  (across 15 families) compute scores and emit `CLAIMED-SCORE`. Ten other presets (`VHFUHF (SP)`,
+  `WAE DX Contest`, `RSGB IOTA Contest`, `ARRL Field Day`, `Scandinavian Activity Contest`,
+  `OK/OM DX Contest`, `JIDX Contest`, `RDA Contest`, `BARTG HF RTTY`, `NA RTTY Sprint`) remain
+  intentionally fail-closed with an explicit UI warning until their full scoring tables and UI
+  workflows are implemented.
 - **Upstream external service constraints:**
   - The legacy SOTAwatch activator spot endpoint is retired and disabled in the UI (POTA spots
     remain active).

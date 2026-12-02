@@ -6,126 +6,16 @@ it is not a development log.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning:
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-Current state: **public stable `1.4.0`** (2026-11-27, tag `v1.4.0`); the previous stable
+Current state: **public stable `1.4.0`** (2026-12-02, tag `v1.4.0`); the previous stable
 releases are `1.3.0` and `1.2.0`.
 
 ---
 
 ## [Unreleased]
 
-### Added
-
-- **Production GUI PTT ON** — desktop sessions can now key PTT through `Ctrl+Shift+F7` or the
-  VFO panel, guarded by the single-TX `TxArbiter`, exact-modifier input gates (text focus, IME,
-  modal dialogs, window focus), a 3-minute service-level TX watchdog, and emergency PTT OFF.
-- **Native CAT profiles and protocol extensions:**
-  - **Icom CI-V:** per-model RF power scaling (`10 W` / `50 W` / `100 W` / `200 W`), new
-    profiles for `IC-7300MK2` (`0xB6`), `IC-9700` (`0xA2`), `IC-7760` (`0xB2`, 200 W,
-    `07 D0`/`07 D1`, `1A 06`), `IC-905` (`0xAC`, 6-byte BCD up to 10 GHz), `IC-R8600`
-    (`0x96`, RX-only) and `IC-2730E` (`0x90`), custom CI-V address support, `DATA-L`, and
-    `PSK`/`PSK-R`/`DD` modes.
-  - **Yaesu ASCII:** profiles for `FTDX101D`/`FTDX101MP` (9-digit `FA`), `FTDX3000` and
-    `FT-450D` (8-digit `FA`), `ST;` split polling/AI, RIT/XIT offset commands, `?;` rejection
-    handling, and `TX0;` safety release on PTT timeout.
-  - **Kenwood:** RIT/XIT offset commands, `TX1;` for digital modes (`FT4`, `JS8`, `DIGI`,
-    `FSK`), 0–70 S-meter scaling on `TS-890S`/`TS-990S`, and `CB0;/CB1;` main/sub selection
-    on `TS-990S`.
-- **Eleven additional verified contest rule sets** (`ARRL DX CW/SSB`, `CQ WW RTTY`,
-  `CQ 160m CW/SSB`, `CQ WPX RTTY`, `WAG`, `Ukrainian DX`, `King of Spain CW/SSB`, `Helvetia`,
-  `EU HF Championship`, `Marconi Memorial HF CW`, `All Asian DX CW/SSB`), WAE multiplier
-  handling (`4U1V`, `GM/S`, `IG9`/`IH9`, `IT9`, `JW/B`, `TA1`), and six regional multiplier
-  tables (US, VE, UR, EA, CH, WAG DOK). Fifteen contest families are now actively scored;
-  fifteen unverified presets remain explicitly fail-closed with no `CLAIMED-SCORE`.
-- **Unicode PDF export** — logbook and QSL PDF generation embeds `Ubuntu-Light` TrueType fonts
-  from the bundled UI font set (with system-font and ASCII fallbacks) so Polish, German, French,
-  Spanish, Italian, and Cyrillic characters render natively.
-- **CLDR pluralization** across all seven interface languages (`pl`, `en`, `de`, `fr`, `es`,
-  `it`, `ru`).
-
-### Changed
-
-- Heavy PDF/GPX export serialization and post-save upload queue persistence run off the UI
-  thread, and Mini HUD window geometry saves are debounced.
-- Adjusted `OperatorDark` (`accent_alt`, `vfo_b`) and `Daylight` (`info`) palette tokens to
-  meet WCAG AA contrast ratios.
-- Added configuration schema versioning (`CURRENT_CONFIG_SCHEMA_VERSION`), 128-bit CSPRNG LAN
-  sync secret generation, Unix parent-directory `sync_all()` on credential vault writes,
-  explicit `Unknown` disk-space reporting on Unix updater preflight, and an HTTPS allow-list
-  for the plugin catalog.
-- Derived MSI version dynamically from `Cargo.toml` in `scripts/build_windows_msi.ps1`, aligned
-  `cargo-audit 0.22.2` and dynamic `prerelease` flags in release CI, and enabled CI checks on
-  `release/*` branches.
-
-### Fixed
-
-- PTT OFF is accepted in `requesting`, `releasing` and `unknown` states, is not blocked by a
-  focused text field, cancels pending `requesting` claims cleanly, and clears the TX watchdog;
-  `shutdown` in `unknown` state attempts a bounded RX release, and a failed PTT ON attempts one
-  bounded return to RX.
-- A three-minute transmit watchdog in the rig service forces RX even when the GUI is busy and
-  moves the arbiter to `unknown`; `disconnect` and `RigHub::remove_rig` follow the same
-  fail-safe rule.
-- CW text holds a time-bounded TX lease, so another radio cannot key while it plays; a stuck
-  key expires instead of blocking the station.
-- Rig model lookup is exact across all backends (including Elecraft and FlexRadio) and no
-  longer selects a shorter prefix match; CI-V addresses resolve per model without the `0x44`
-  fallback, and an unknown Icom model requires an explicit address.
-- Yaesu `IF` decoding uses the documented 25- and 27-character layouts, reads the mode from the
-  correct field and no longer infers PTT or split from it.
-- Kenwood LAN login uses the model-specific `##ID` frame, decodes UTF-16LE safely, and no
-  longer sends the undocumented `##BY`; `TS-590` keeps `MD` (code 9 is FSK-R, 8 is unused),
-  `TS-890S`/`TS-990S` use `OM` modes, `TB` split and model-specific power limits.
-- Icom digital modes enable DATA with a two-byte `1A 06` frame only on models that document it,
-  the S-meter reaches `0241`, CI-V frames up to 1024 bytes are accepted, and `IC-706MKIIG`
-  keeps transmit, RIT, split and power disabled until hardware validation.
-- Elecraft verifies RX with `TQX;`, sends a 1 s `PING;` keep-alive on K4 TCP, limits K3/K4
-  power to 110 W and uses the `L` power suffix only on the K4.
-- FlexRadio parses comma-separated `info` fields, maps `PKTUSB`/`PKTLSB` to `DIGU`/`DIGL`,
-  discovers radios for automatic connection, reports two panadapters for `FLEX-6300`, clears
-  pending PTT flags on disconnect, omits `sub interlock all` from read-only polls, and scales
-  `rfpower` accurately.
-- **External protocols:**
-  - **FLRig 2.0:** `n:*` setters use `call_nil()`, `set_power` sends `<int>`, `get_ptt`
-    propagates errors instead of defaulting to RX, and `disconnect` sends PTT OFF.
-  - **Hamlib:** decodes PTT values `1`/`2`/`3` as transmitting, sends `T 0` on disconnect; the
-    built-in Hamlib TCP proxy supports `M` passband, `b`/`\send_morse`/`\stop_morse` and full
-    `\dump_state`; `rotctld` fails closed on EOF.
-  - **TCI 2.1:** case-insensitive frame parsing, WPM clamped to `1..=60`, `|SK|` prosigns
-    preserved, and `drive` scaling fixed.
-  - **K1EL WinKeyer:** added `<09>` PinConfig and `<04>` Lead/Tail commands and corrected WK1
-    vs WK2/WK3 status bit `0x08` handling.
-  - **WSJT-X / JS8Call / fldigi / N1MM:** WSJT-X handles empty-callsign Clear packets, Qt
-    `QDateTime` timespecs `0..=3`, and caps the peer table at 64 entries; JS8Call rejects
-    `<= 0 Hz`; fldigi uses mode-aware default RST (`59`/`599`) and fails closed on `tx()`;
-    N1MM enables UDP broadcast.
-- Online uploads disable HTTP redirects for all credential-bearing POST requests (LoTW, eQSL,
-  Club Log, QRZ.com, HamQTH, HRDLog, Cloudlog), require `RESULT=OK` with `COUNT=1` on QRZ,
-  verify `<APP_LoTW_EOF>` on LoTW reports, and fail closed on `InFlight` scheduler jobs.
-- Restore verifies the WAL checkpoint, uses the SQLite backup API for staging and refuses to
-  run while another instance holds the log.
-- The updater verifies manifest signatures strictly, replaces Windows files through a synced
-  `.new` file and `MoveFileExW`, reads and cleans up the `WindowsPortableZip` helper journal
-  on startup, and recovers a stale `.update.lock`.
-- The release workflow fails on test errors (`pipefail`), runs clippy and a security audit
-  before publishing, pins the Hamlib archive digest and derives the manifest channel from the
-  version.
-- Band table and IARU region presets include 2190 m, 630 m, 1.25 m, 33 cm, 60 m USB across
-  regions, `5B` (Cyprus) in Region 1, and 1800 kHz for 160 m in Regions 2 and 3; WSJT-X
-  listens on loopback unless multicast is configured.
-- The second SPLogbook instance exits instead of opening the same log; Inno Setup checks the
-  real packed MSI upgrade code.
-- ADIF export uses canonical `MODE`/`SUBMODE` pairs (including MFSK, DIGITALVOICE and PSK
-  families), writes QSL dates only for statuses that allow them, normalizes `QSL_RCVD=V` /
-  `LOTW_QSL_RCVD=V` / `EQSL_QSL_RCVD=V`, and preserves `USERDEF` headers.
-- Cabrillo export fails on an unknown band, validates contest modes, accepts the full
-  transmitter category list, emits the full `CATEGORY-BAND` list, uses 13/6-character columns
-  and normalizes phone reports to `59` while keeping `599` for CW/RY/DG.
-- HamQTH solar data and the retired SOTAwatch spot endpoint are disabled with explicit
-  unavailable/retired feedback in the UI instead of fabricated or empty results.
-
 ---
 
-## [1.4.0] - 2026-11-27
+## [1.4.0] - 2026-12-02
 
 Stable release. Published by CI only when the tag `v1.4.0` is pushed: the portable Linux
 `tar.gz`, the AppImage, the DEB (Ubuntu 26.04 LTS), the RPM (Fedora 45, openSUSE
@@ -148,22 +38,43 @@ releases.
   profiles export and import safely together with pages, modules and the toolbar.
 - **Band plan editor** — per-band segments with live validation, a multi-band preview,
   JSON import/export and built-in IARU Region 1, 2 and 3 plans (a region selector drives
-  both reset buttons and fills bands missing from an imported plan). With CAT connected, a
-  needle marks the radio frequency on the preview. The plan drives the band map, the mode
-  of cluster spots, filters and the SDR panorama. Band edges follow the widest IARU
-  allocation inside the ADIF limits (80 m up to 4 MHz, 40 m up to 7.3 MHz, 6 m up to
-  54 MHz, 2 m up to 148 MHz, 70 cm 420–450 MHz), so QSOs made in Regions 2 and 3 get their
-  ADIF band.
+  both reset buttons, fills bands missing from an imported plan, and persists Region 2 and
+  Region 3 presets cleanly). With CAT connected, a needle marks the radio frequency on the
+  preview. The plan drives the band map, the mode of cluster spots, filters and the SDR
+  panorama. Band edges follow the widest IARU allocation inside the ADIF limits (80 m up to
+  4 MHz, 40 m up to 7.3 MHz, 6 m up to 54 MHz, 2 m up to 148 MHz, 70 cm 420–450 MHz), so
+  QSOs made in Regions 2 and 3 get their ADIF band.
 - **Menus and personalization** — nine menus organized around operating; a customizable
   toolbar (order, visibility, icons-only mode); theme personalization (accent colour with a
   WCAG contrast check, interface density); a customizable status bar (TX/RX and frequency
   always visible).
+- **Production GUI PTT ON** — desktop sessions can now key PTT through `Ctrl+Shift+F7` or
+  the VFO panel, guarded by the single-TX `TxArbiter`, exact-modifier input gates (text
+  focus, IME, modal dialogs, window focus), a 3-minute service-level TX watchdog, and
+  emergency PTT OFF. Rhai plugin automation (`PluginAutomation`) stays fail-closed
+  (`NotEvaluated`).
+- **Native CAT profiles, model selector and protocol extensions:**
+  - **CAT Settings profile picker:** dropdown selectors populated from the native profile
+    registry alongside custom model entry for Icom, Kenwood, Yaesu, Elecraft, and FlexRadio.
+  - **Icom CI-V:** per-model RF power scaling (`10 W` / `50 W` / `100 W` / `200 W`), new
+    profiles for `IC-7300MK2` (`0xB6`), `IC-9700` (`0xA2`), `IC-7760` (`0xB2`, 200 W,
+    `07 D0`/`07 D1`, `1A 06`), `IC-905` (`0xAC`, 6-byte BCD up to 10 GHz), `IC-R8600`
+    (`0x96`, RX-only) and `IC-2730E` (`0x90`), explicit manual CI-V address support
+    (including manual `0x94` on other models), `DATA-L`, and `PSK`/`PSK-R`/`DD` modes.
+  - **Yaesu ASCII:** profiles for `FTDX101D`/`FTDX101MP` (9-digit `FA`, 200 W `SetPower` on
+    `FTDX101MP`), `FTDX3000` and `FT-450D` (8-digit `FA`), `FTX-1` (9-digit `FA`, `ST`
+    split), `ST;` split polling/AI, RIT/XIT offset commands, `?;` rejection handling, and
+    `TX0;` safety release on PTT timeout.
+  - **Kenwood:** RIT/XIT offset commands, `TX1;` for digital modes (`FT4`, `JS8`, `DIGI`,
+    `FSK`), 0–70 S-meter scaling on `TS-890S`/`TS-990S`, and `CB0;/CB1;` main/sub selection
+    on `TS-990S`.
 - **WSJT-X / JTDX, both ways** — configurable UDP port and multicast group (shared with
   other programs), a decodes window with worked-before assessment, Reply to a CQ, and
   callsign highlighting in WSJT-X.
-- **Real CW keying** — K1EL WinKeyer (WK2/WK3), DTR/RTS keying with optional PTT, and
-  `send_morse` through rigctld; F1–F8 user macros; Enter Sends Message (Run and S&P) in the
-  contest window.
+- **Real CW keying** — K1EL WinKeyer (WK1–WK3, with PinConfig `<09>` and PTT Lead/Tail
+  `<04>` controls in the CW terminal), DTR/RTS keying with optional PTT, and `send_morse`
+  through `rigctld`; F1–F8 user macros; Enter Sends Message (Run and S&P) in the contest
+  window.
 - **CW from SDR radios without a keyer cable** — the CW terminal can send text with the
   radio's own CW encoder over the active CAT connection: TCI `cw_macros` (SunSDR,
   ExpertSDR, Thetis) and FlexRadio SmartSDR CWX. Speed changes go to the radio, Esc stops
@@ -175,19 +86,30 @@ releases.
   restores exactly the stored plan and sends only the batches that have not gone out;
   accepted batches are never sent again, and a plan whose remaining QSOs another plan has
   already sent is refused instead of uploading them twice.
-- **POTA / SOTA spots (Hunter)** — optional, off by default: activator spots from the public
-  POTA API (`api.pota.app/spot/activator`) and SOTAwatch join the cluster list and the band
-  map with their park or summit reference. At most one request per service every 60 s or
-  less often (configurable), a 10 s timeout, fixed HTTPS addresses without redirects and a
-  response size limit. Clicking a spot (cluster, band map) fills in the other station's
-  POTA/SOTA reference and clears the previous station's; your own activation references
-  (Park-to-Park, Summit-to-Summit) are never changed by a spot.
-- **Contest sessions** — score, multipliers, rate, dupes and Cabrillo cover only the QSOs of
-  the session; sent exchange per contest; Cabrillo 3.0 categories and header fields per the
-  WWROF specification; IARU HF scoring by ITU zones and HQ stations.
+- **POTA activator spots (Hunter)** — optional, off by default: activator spots from the
+  public POTA API (`api.pota.app/spot/activator`) join the cluster list and the band map
+  with their park reference (fixed HTTPS without redirects, configurable interval ≥ 60 s,
+  10 s timeout). Clicking a spot fills the other station's POTA reference without altering
+  your own Park-to-Park reference. The retired SOTAwatch endpoint is disabled in the UI with
+  an always-visible retired notice.
+- **Contest sessions and 21 verified presets across 15 families** — score, multipliers,
+  rate, dupes and Cabrillo 3.0 cover only the QSOs of the session; sent exchange per
+  contest; verified scoring for `SP DX`, `CQ WW CW/SSB`, `CQ WW RTTY`, `CQ WPX CW/SSB`,
+  `CQ WPX RTTY`, `CQ 160m CW/SSB`, `IARU HF`, `ARRL DX CW/SSB`, `WAG`, `Ukrainian DX`,
+  `King of Spain CW/SSB`, `Helvetia`, `EU HF Championship`, `Marconi Memorial HF CW`, and
+  `All Asian DX CW/SSB`, plus WAE multiplier handling (`4U1V`, `GM/S`, `IG9`/`IH9`, `IT9`,
+  `JW/B`, `TA1`) and six regional multiplier tables (US, VE, UR, EA, CH, WAG DOK). Ten
+  unverified presets in `RULES` (31 presets total) remain explicitly fail-closed with an
+  in-app warning banner and no `CLAIMED-SCORE`.
 - **Cluster spots** — mode from the comment words or the band plan, split from `UP`/`QSX`
   comments, refreshed re-spots, new-mode and worked badges, optional rotator turn, and spots
   on the SDR panorama over TCI and the FlexRadio SmartSDR API.
+- **Unicode PDF export** — logbook and QSL PDF generation embeds `Ubuntu-Light` TrueType
+  fonts from the bundled UI font set (with system-font and ASCII fallbacks) so Polish,
+  German, French, Spanish, Italian, and Cyrillic characters render natively.
+- **CLDR pluralization engine** — CLDR plural category rules (`One`, `Few`, `Many`, `Other`)
+  implemented and unit-tested in `src/core/i18n.rs` for all seven interface languages (`pl`,
+  `en`, `de`, `fr`, `es`, `it`, `ru`).
 - **Plugins** — new hooks (contest QSO, WSJT-X decode, spot badge), read-only functions
   (worked before, DXCC lookup, band plan, language, UTC time, per-plugin memory), page
   switching, per-call time and query limits, and four new bundled plugins.
@@ -199,6 +121,17 @@ releases.
 
 ### Changed
 
+- Heavy PDF/GPX export serialization and post-save upload queue persistence run off the UI
+  thread, and Mini HUD window geometry saves are debounced.
+- Adjusted `OperatorDark` (`accent_alt`, `vfo_b`) and `Daylight` (`info`) palette tokens to
+  meet WCAG AA contrast ratios.
+- Added configuration schema versioning (`CURRENT_CONFIG_SCHEMA_VERSION`), 128-bit CSPRNG
+  LAN sync secret generation, Unix parent-directory `sync_all()` on credential vault writes,
+  explicit `Unknown` disk-space reporting on Unix updater preflight, and an HTTPS allow-list
+  for the plugin catalog.
+- Derived MSI version dynamically from `Cargo.toml` in `scripts/build_windows_msi.ps1`,
+  aligned `cargo-audit 0.22.2` and dynamic `prerelease` flags in release CI, and enabled CI
+  checks on `release/*` branches.
 - **Complete translations** — the interface, messages, dialogs, domain error headlines,
   bundled plugins and the manual are translated into all seven languages (pl, en, de, fr,
   es, it, ru). The technical detail of domain errors and the PDF export content stay as
@@ -229,14 +162,96 @@ releases.
   station come from the log in memory, so typing never waits for the database.
 - **Command palette** — the search field has the keyboard focus as soon as the palette
   opens: type, pick a command with the arrow keys and press Enter.
-- **World map** — coastline, graticule, ocean names and the locator grid are reused until the
-  map size, zoom, pan, colours or the grid setting change; the position of a cluster spot is
-  looked up once, when the spot arrives.
+- **World map** — coastline, graticule, ocean names and the locator grid are reused until
+  the map size, zoom, pan, colours or the grid setting change; the position of a cluster
+  spot is looked up once, when the spot arrives.
 - **Online Sync uploads** — while a service uploads, its button is disabled and shows the
   batch progress and a Cancel button for that upload; a second upload of the same service is
   refused, and cancelling one service no longer affects another.
 
 ### Fixed
+
+- PTT OFF is accepted in `requesting`, `releasing` and `unknown` states, is not blocked by a
+  focused text field, cancels pending `requesting` claims cleanly, and clears the TX
+  watchdog; `shutdown` in `unknown` state attempts a bounded RX release, and a failed PTT ON
+  attempts one bounded return to RX.
+- Receive-only profiles (`capabilities.ptt == false`, e.g. `IC-R8600`, `FLEX-6700R`,
+  `IC-706MKIIG`) disable the VFO panel `TX ON`/`TX OFF` buttons and are rejected in `RigHub`
+  before entering `TxArbiter`, preventing an `Unknown` lock or blocking a second TX rig in
+  SO2R.
+- A three-minute transmit watchdog in the rig service forces RX even when the GUI is busy
+  and moves the arbiter to `unknown`; `disconnect` and `RigHub::remove_rig` follow the same
+  fail-safe rule.
+- CW text holds a time-bounded TX lease, so another radio cannot key while it plays; a stuck
+  key expires instead of blocking the station.
+- Rig model lookup is exact across all backends (including Elecraft and FlexRadio) and no
+  longer selects a shorter prefix match; CI-V addresses resolve per model without the `0x44`
+  fallback, an unknown Icom model requires an explicit address, and the CAT Settings hex
+  input buffer edits cleanly without overwriting explicit `0x94` addresses or blocking
+  Backspace.
+- CAT Settings highlights the active backend tag case-insensitively (`eq_ignore_ascii_case`),
+  and the VFO panel renders full GHz digits on microwave bands (`>= 1 GHz`, e.g. `1 296.200.000`
+  and `10 368.100.000`).
+- Yaesu `IF` decoding uses the documented 25- and 27-character layouts, reads the mode from
+  the correct field and no longer infers PTT or split from it.
+- Kenwood LAN login uses the model-specific `##ID` frame, decodes UTF-16LE safely, and no
+  longer sends the undocumented `##BY`; `TS-590` keeps `MD` (code 9 is FSK-R, 8 is unused),
+  `TS-890S`/`TS-990S` use `OM` modes, `TB` split and model-specific power limits.
+- Icom digital modes enable DATA with a two-byte `1A 06` frame only on models that document
+  it, the S-meter reaches `0241`, CI-V frames up to 1024 bytes are accepted, and
+  `IC-706MKIIG` keeps transmit, RIT, split and power disabled until hardware validation.
+- Elecraft verifies RX with `TQX;` on K4/K4D/K4HD (and `TQ;` on K3/K3S/KX2/KX3), sends a 1 s
+  `PING;` keep-alive on K4 TCP, limits K3/K4 power to 110 W and uses the `L` power suffix
+  only on the K4.
+- FlexRadio parses comma-separated `info` fields, maps `PKTUSB`/`PKTLSB` to `DIGU`/`DIGL`,
+  discovers radios for automatic connection, reports two panadapters for `FLEX-6300`, clears
+  pending PTT flags on disconnect, omits `sub interlock all` from read-only polls, and
+  scales `rfpower` accurately.
+- **External protocols:**
+  - **FLRig 2.0:** `n:*` setters use `call_nil()`, `set_power` sends `<int>`, `get_ptt`
+    propagates errors instead of defaulting to RX, and `disconnect` sends PTT OFF.
+  - **Hamlib:** decodes PTT values `1`/`2`/`3` as transmitting, sends `T 0` on disconnect;
+    the built-in Hamlib TCP proxy supports `M` passband, `b`/`\send_morse`/`\stop_morse`
+    and full `\dump_state`; `rotctld` fails closed on EOF.
+  - **TCI 2.1:** case-insensitive frame parsing, WPM clamped to `1..=60`, `|SK|` prosigns
+    preserved, and `drive` scaling fixed.
+  - **K1EL WinKeyer:** added `<09>` PinConfig and `<04>` Lead/Tail commands and corrected
+    WK1 vs WK2/WK3 status bit `0x08` handling.
+  - **WSJT-X / JS8Call / fldigi / N1MM:** WSJT-X handles empty-callsign Clear packets, Qt
+    `QDateTime` timespecs `0..=3`, and caps the peer table at 64 entries; JS8Call rejects
+    `<= 0 Hz`; fldigi uses mode-aware default RST (`59`/`599`) and fails closed on `tx()`;
+    N1MM enables UDP broadcast.
+- Online uploads disable HTTP redirects for all credential-bearing POST requests (LoTW,
+  eQSL, Club Log, QRZ.com, HamQTH, HRDLog, Cloudlog), require `RESULT=OK` with `COUNT=1` on
+  QRZ, verify `<APP_LoTW_EOF>` on LoTW reports, and fail closed on `InFlight` scheduler
+  jobs.
+- Restore verifies the WAL checkpoint, uses the SQLite backup API for staging and refuses to
+  run while another instance holds the log.
+- The updater verifies manifest signatures strictly, replaces Windows files through a synced
+  `.new` file and `MoveFileExW`, reads and cleans up the `WindowsPortableZip` helper journal
+  on startup, and recovers a stale `.update.lock`.
+- The release workflow fails on test errors (`pipefail`), runs clippy and a security audit
+  before publishing, pins the Hamlib archive digest and derives the manifest channel from
+  the version.
+- Band table and IARU region presets include 2190 m, 630 m, 1.25 m, 33 cm, 60 m USB across
+  regions, `5B` (Cyprus) prioritized as Region 1 even when `cty.dat` reports continent `AS`,
+  and 1800 kHz for 160 m in Regions 2 and 3; WSJT-X listens on loopback unless multicast is
+  configured.
+- The second SPLogbook instance exits instead of opening the same log; Inno Setup checks the
+  real packed MSI upgrade code.
+- ADIF export uses canonical `MODE`/`SUBMODE` pairs (including MFSK, DIGITALVOICE and PSK
+  families), writes QSL dates only for statuses that allow them, normalizes `QSL_RCVD=V` /
+  `LOTW_QSL_RCVD=V` / `EQSL_QSL_RCVD=V`, and preserves `USERDEF` headers.
+- Contest GUI exchange validation accepts optional state in `CQ WW RTTY`, state/zone in
+  `CQ 160m`, canton/serial in `Helvetia`, province/serial in `King of Spain`, age `00` in
+  `All Asian DX`, and 2-digit year in `EU HF Championship`; `ContestCacheKey` tracks
+  `my_itu_zone` for live IARU HF rescoring; `CQ WPX Contest (SSB)` is selectable alongside
+  `CQ WPX Contest (CW)`.
+- Cabrillo export fails on an unknown band, validates contest modes, accepts the full
+  transmitter category list, emits the full `CATEGORY-BAND` list, uses 13/6-character
+  columns and normalizes phone reports to `59` while keeping `599` for CW/RY/DG.
+- HamQTH solar data and the retired SOTAwatch spot endpoint are disabled with explicit
+  unavailable/retired feedback in the UI instead of fabricated or empty results.
 
 - The contest rate meter showed zero for QSOs entered in the QSO form.
 - The cluster reported SSB spots with "UP" in the comment as CW.

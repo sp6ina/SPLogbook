@@ -259,6 +259,11 @@ load, real PTT or RF transmission was used. `HARDWARE_CONNECTED=false`,
 `RF_TRANSMISSION_EXECUTED=false`, `HIL_EXECUTED=false`. The ten hardware tests remain
 `#[ignore = "hardware-in-the-loop"]`.
 
+*Historical note (`1.4.0`):* Interactive desktop GUI PTT ON (`Ctrl+Shift+F7` and VFO panel) was
+subsequently enabled through `evaluate_gui_ptt_authorization()` while preserving all F-17 input
+gates and `TxArbiter` interlocks; Rhai plugin automation (`PluginAutomation`) remains fail-closed
+(`NotEvaluated`). See *Transmit policy and current limitations (`1.4.0`)* below.
+
 Files: `src/gui/ptt_input.rs`, `src/gui/shortcuts.rs`, `src/gui/app_input.rs`,
 `src/gui/app_cat.rs`, `src/gui/vfo_panel.rs`, `src/gui/command_palette.rs`,
 `src/cat/hil/authorization.rs`, `tests/p1_f17_ptt_gating.rs`, `tests/security_guard.rs`.
@@ -1105,11 +1110,15 @@ Limitations:
 
 ## Transmit policy and current limitations (`1.4.0`)
 
-* **GUI PTT ON is active and explicitly gated.** Desktop sessions can request TX ON via
-  `Ctrl+Shift+F7` or the VFO panel button, guarded by the single-TX `TxArbiter`, exact-modifier
-  matching (bare `F7` does nothing), all input gates (text focus, IME, modal dialogs, window
-  focus), and a 3-minute service-level TX watchdog. Hardware bench validation (HIL / NATIVE-7B)
-  remains unexecuted (`HARDWARE_BEHAVIOUR_NOT_VERIFIED`).
+* **GUI PTT ON is active and explicitly gated; plugin automation stays fail-closed.** Desktop
+  sessions can request TX ON via `Ctrl+Shift+F7` or the VFO panel button, guarded by the
+  single-TX `TxArbiter`, exact-modifier matching (bare `F7` does nothing), all input gates (text
+  focus, IME, modal dialogs, window focus), and a 3-minute service-level TX watchdog. Rhai plugin
+  automation (`PluginAutomation`) stays fail-closed (`NotEvaluated`) independently of interactive
+  GUI PTT ON. Receive-only profiles (`capabilities.ptt == false`, e.g., `IC-R8600`, `FLEX-6700R`,
+  `IC-706MKIIG`) disable the VFO PTT buttons and are rejected in `RigHub` before entering
+  `TxArbiter`. Hardware bench validation (HIL / NATIVE-7B) remains unexecuted
+  (`HARDWARE_BEHAVIOUR_NOT_VERIFIED`).
 * **PTT OFF is a safety action.** `Ctrl+F7` works while a text field has focus, cancels pending
   `requesting` claims, clears the TX watchdog, and is delivered in `requesting`, `releasing` and
   `unknown` states as one bounded command. It is refused only when another radio owns the
@@ -1120,14 +1129,15 @@ Limitations:
   nothing and shows a warning. Stop and abort are always allowed and release the lease.
 * **Watchdog.** A transmission that lasts longer than three minutes is forced back to RX by
   the rig service, and the hub marks the transmitter state as unknown.
-* **Contest rule coverage (15 verified, 15 fail-closed).** Fifteen contest families (`SP DX`,
-  `CQ WW CW/SSB`, `CQ WW RTTY`, `CQ WPX CW/SSB`, `CQ WPX RTTY`, `CQ 160m CW/SSB`, `IARU HF`,
-  `ARRL DX CW/SSB`, `WAG`, `Ukrainian DX`, `King of Spain CW/SSB`, `Helvetia`,
-  `EU HF Championship`, `Marconi Memorial HF CW`, `All Asian DX CW/SSB`) have verified scoring,
-  WAE/regional multipliers, and `CLAIMED-SCORE` export. Fifteen remaining presets without
-  complete verified tables or dedicated UI (such as WAE DX QTC, ARRL Field Day, RSGB IOTA, RDA,
-  BARTG HF RTTY, NA RTTY Sprint, VHF/UHF, SAC, OK/OM DX, JIDX, SP DX RTTY, ARI DX, RDXC,
-  ARRL 10m/160m) remain explicitly fail-closed and omit `CLAIMED-SCORE`.
+* **Contest rule coverage (31 presets in `RULES`: 21 verified across 15 families, 10 fail-closed).**
+  Twenty-one presets covering fifteen contest families (`SP DX`, `CQ WW CW/SSB`, `CQ WW RTTY`,
+  `CQ WPX CW/SSB`, `CQ WPX RTTY`, `CQ 160m CW/SSB`, `IARU HF`, `ARRL DX CW/SSB`, `WAG`,
+  `Ukrainian DX`, `King of Spain CW/SSB`, `Helvetia`, `EU HF Championship`, `Marconi Memorial
+  HF CW`, `All Asian DX CW/SSB`) have verified scoring, WAE/regional multipliers, and
+  `CLAIMED-SCORE` export. Ten remaining presets without complete verified tables or dedicated UI
+  (`VHFUHF (SP)`, `WAE DX Contest`, `RSGB IOTA Contest`, `ARRL Field Day`, `Scandinavian Activity
+  Contest`, `OK/OM DX Contest`, `JIDX Contest`, `RDA Contest`, `BARTG HF RTTY`, `NA RTTY Sprint`)
+  remain explicitly fail-closed with an in-app warning banner and omit `CLAIMED-SCORE`.
 * **External feed boundaries.** The retired SOTAwatch activator spot endpoint is disabled in
   the UI with explicit retired-source feedback (POTA spots remain active). HamQTH solar data
   fails closed with an unavailable error when missing or invalid rather than fabricating values.
