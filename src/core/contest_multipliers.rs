@@ -106,10 +106,7 @@ pub fn normalize_ea_province(raw: &str) -> Option<&'static str> {
 /// Normalizuje kod kantonu Szwajcarii (26 kodów).
 pub fn normalize_hb_canton(raw: &str) -> Option<&'static str> {
     let token = raw.trim().to_ascii_uppercase();
-    SWISS_CANTONS
-        .iter()
-        .copied()
-        .find(|&code| code == token)
+    SWISS_CANTONS.iter().copied().find(|&code| code == token)
 }
 
 /// Ekstrahuje pierwszą literę dystryktu DOK dla Worked All Germany (`A..I, K..P, R..Y, Z, J`).

@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
+use crate::core::contest_multipliers::{
+    country_mult_key, extract_exchange_token, extract_wag_dok_district, is_w_ve_dxcc,
+    is_w_ve_station, normalize_ea_province, normalize_hb_canton, normalize_ur_oblast,
+    normalize_us_ve_mult,
+};
 use crate::core::contest_stats::MultKind;
 use crate::core::exchange::ExchangeField;
 use crate::core::exchange::ExchangeField::{
@@ -101,13 +106,27 @@ pub enum ContestId {
     CqWpxCw,
     CqWpxSsb,
     CqWpxRtty,
+    ArrlDxCw,
+    ArrlDxSsb,
+    Cq160Cw,
+    Cq160Ssb,
+    Wag,
+    UkrainianDx,
+    KingOfSpainCw,
+    KingOfSpainSsb,
+    Helvetia,
+    EuHf,
+    MarconiMemorial,
+    AllAsianCw,
+    AllAsianSsb,
 }
 
 /// Czy reguły punktacji danego contestu są zweryfikowane (D12).
 ///
-/// Tylko cztery rodziny regulaminów mają potwierdzoną implementację: SP DX, CQ WW
-/// (CW/SSB), CQ WPX (CW/SSB) i IARU HF. Pozostałe nazwy są fail-closed: nie wolno dla
-/// nich liczyć punktów ani emitować `CLAIMED-SCORE`.
+/// 15 zweryfikowanych rodzin regulaminów (SP DX, CQ WW CW/SSB/RTTY, CQ WPX CW/SSB/RTTY,
+/// IARU HF, ARRL DX CW/SSB, CQ 160m CW/SSB, WAG, Ukrainian DX, King of Spain CW/SSB,
+/// Helvetia, EU HF Championship, Marconi Memorial HF CW, All Asian DX CW/SSB).
+/// Pozostałe nazwy są fail-closed: nie wolno dla nich liczyć punktów ani emitować `CLAIMED-SCORE`.
 pub fn score_rule_verified(name: &str) -> bool {
     const VERIFIED: &[&str] = &[
         "SP DX Contest",
@@ -118,6 +137,9 @@ pub fn score_rule_verified(name: &str) -> bool {
         "CQ World Wide DX Contest (SSB)",
         "CQ WW SSB",
         "CQ-WW-SSB",
+        "CQ World Wide DX Contest (RTTY)",
+        "CQ WW RTTY",
+        "CQ-WW-RTTY",
         "CQ WPX Contest",
         "CQ-WPX",
         "CQ WPX Contest (CW)",
@@ -126,9 +148,61 @@ pub fn score_rule_verified(name: &str) -> bool {
         "CQ WPX Contest (SSB)",
         "CQ WPX SSB",
         "CQ-WPX-SSB",
+        "CQ WPX RTTY Contest",
+        "CQ WPX RTTY",
+        "CQ-WPX-RTTY",
+        "WPX-RTTY",
         "IARU HF Championship",
         "IARU HF",
         "IARU-HF",
+        "ARRL International DX",
+        "ARRL International DX (CW)",
+        "ARRL DX CW",
+        "ARRL-DX-CW",
+        "ARRL International DX (SSB)",
+        "ARRL DX SSB",
+        "ARRL-DX-SSB",
+        "CQ 160-Meter Contest (CW)",
+        "CQ 160-Meter CW",
+        "CQ 160 CW",
+        "CQ-160-CW",
+        "CQ 160-Meter Contest (SSB)",
+        "CQ 160-Meter SSB",
+        "CQ 160 SSB",
+        "CQ-160-SSB",
+        "Worked All Germany",
+        "Worked All Germany Contest",
+        "WAG",
+        "Ukrainian DX Contest",
+        "Ukrainian DX",
+        "UKRAINIAN-DX",
+        "URDXC",
+        "King of Spain DX Contest",
+        "King of Spain DX Contest (CW)",
+        "King of Spain DX CW",
+        "King of Spain",
+        "EA-MAJESTAD-CW",
+        "King of Spain DX Contest (SSB)",
+        "King of Spain DX SSB",
+        "EA-MAJESTAD-SSB",
+        "Helvetia Contest",
+        "Helvetia",
+        "HELVETIA",
+        "EU HF Championship",
+        "EU HF",
+        "EUHFC",
+        "Marconi Memorial HF CW",
+        "Marconi Memorial HF",
+        "Marconi",
+        "MMC-HF-CW",
+        "All Asian DX Contest",
+        "All Asian DX Contest (CW)",
+        "All Asian DX CW",
+        "All Asian",
+        "ALL-ASIAN-DX-CW",
+        "All Asian DX Contest (SSB)",
+        "All Asian DX SSB",
+        "ALL-ASIAN-DX-SSB",
     ];
     let trimmed = name.trim();
     VERIFIED
@@ -160,6 +234,8 @@ impl ContestId {
         } else if n.eq_ignore_ascii_case("CQ WPX Contest (CW)")
             || n.eq_ignore_ascii_case("CQ WPX CW")
             || n.eq_ignore_ascii_case("CQ-WPX-CW")
+            || n.eq_ignore_ascii_case("CQ WPX Contest")
+            || n.eq_ignore_ascii_case("CQ-WPX")
         {
             Some(ContestId::CqWpxCw)
         } else if n.eq_ignore_ascii_case("CQ WPX Contest (SSB)")
@@ -167,14 +243,86 @@ impl ContestId {
             || n.eq_ignore_ascii_case("CQ-WPX-SSB")
         {
             Some(ContestId::CqWpxSsb)
-        } else if n.eq_ignore_ascii_case("CQ WPX Contest") || n.eq_ignore_ascii_case("CQ-WPX") {
-            Some(ContestId::CqWpxCw)
         } else if n.eq_ignore_ascii_case("CQ WPX RTTY Contest")
             || n.eq_ignore_ascii_case("CQ WPX RTTY")
             || n.eq_ignore_ascii_case("CQ-WPX-RTTY")
             || n.eq_ignore_ascii_case("WPX-RTTY")
         {
             Some(ContestId::CqWpxRtty)
+        } else if n.eq_ignore_ascii_case("ARRL International DX (CW)")
+            || n.eq_ignore_ascii_case("ARRL DX CW")
+            || n.eq_ignore_ascii_case("ARRL-DX-CW")
+            || n.eq_ignore_ascii_case("ARRL International DX")
+        {
+            Some(ContestId::ArrlDxCw)
+        } else if n.eq_ignore_ascii_case("ARRL International DX (SSB)")
+            || n.eq_ignore_ascii_case("ARRL DX SSB")
+            || n.eq_ignore_ascii_case("ARRL-DX-SSB")
+        {
+            Some(ContestId::ArrlDxSsb)
+        } else if n.eq_ignore_ascii_case("CQ 160-Meter Contest (CW)")
+            || n.eq_ignore_ascii_case("CQ 160-Meter CW")
+            || n.eq_ignore_ascii_case("CQ 160 CW")
+            || n.eq_ignore_ascii_case("CQ-160-CW")
+        {
+            Some(ContestId::Cq160Cw)
+        } else if n.eq_ignore_ascii_case("CQ 160-Meter Contest (SSB)")
+            || n.eq_ignore_ascii_case("CQ 160-Meter SSB")
+            || n.eq_ignore_ascii_case("CQ 160 SSB")
+            || n.eq_ignore_ascii_case("CQ-160-SSB")
+        {
+            Some(ContestId::Cq160Ssb)
+        } else if n.eq_ignore_ascii_case("Worked All Germany")
+            || n.eq_ignore_ascii_case("Worked All Germany Contest")
+            || n.eq_ignore_ascii_case("WAG")
+        {
+            Some(ContestId::Wag)
+        } else if n.eq_ignore_ascii_case("Ukrainian DX Contest")
+            || n.eq_ignore_ascii_case("Ukrainian DX")
+            || n.eq_ignore_ascii_case("UKRAINIAN-DX")
+            || n.eq_ignore_ascii_case("URDXC")
+        {
+            Some(ContestId::UkrainianDx)
+        } else if n.eq_ignore_ascii_case("King of Spain DX Contest (CW)")
+            || n.eq_ignore_ascii_case("King of Spain DX CW")
+            || n.eq_ignore_ascii_case("EA-MAJESTAD-CW")
+            || n.eq_ignore_ascii_case("King of Spain DX Contest")
+            || n.eq_ignore_ascii_case("King of Spain")
+        {
+            Some(ContestId::KingOfSpainCw)
+        } else if n.eq_ignore_ascii_case("King of Spain DX Contest (SSB)")
+            || n.eq_ignore_ascii_case("King of Spain DX SSB")
+            || n.eq_ignore_ascii_case("EA-MAJESTAD-SSB")
+        {
+            Some(ContestId::KingOfSpainSsb)
+        } else if n.eq_ignore_ascii_case("Helvetia Contest")
+            || n.eq_ignore_ascii_case("Helvetia")
+            || n.eq_ignore_ascii_case("HELVETIA")
+        {
+            Some(ContestId::Helvetia)
+        } else if n.eq_ignore_ascii_case("EU HF Championship")
+            || n.eq_ignore_ascii_case("EU HF")
+            || n.eq_ignore_ascii_case("EUHFC")
+        {
+            Some(ContestId::EuHf)
+        } else if n.eq_ignore_ascii_case("Marconi Memorial HF CW")
+            || n.eq_ignore_ascii_case("Marconi Memorial HF")
+            || n.eq_ignore_ascii_case("Marconi")
+            || n.eq_ignore_ascii_case("MMC-HF-CW")
+        {
+            Some(ContestId::MarconiMemorial)
+        } else if n.eq_ignore_ascii_case("All Asian DX Contest (CW)")
+            || n.eq_ignore_ascii_case("All Asian DX CW")
+            || n.eq_ignore_ascii_case("ALL-ASIAN-DX-CW")
+            || n.eq_ignore_ascii_case("All Asian DX Contest")
+            || n.eq_ignore_ascii_case("All Asian")
+        {
+            Some(ContestId::AllAsianCw)
+        } else if n.eq_ignore_ascii_case("All Asian DX Contest (SSB)")
+            || n.eq_ignore_ascii_case("All Asian DX SSB")
+            || n.eq_ignore_ascii_case("ALL-ASIAN-DX-SSB")
+        {
+            Some(ContestId::AllAsianSsb)
         } else {
             None
         }
@@ -190,19 +338,25 @@ impl ContestId {
             ContestId::CqWpxCw => "CQ-WPX-CW",
             ContestId::CqWpxSsb => "CQ-WPX-SSB",
             ContestId::CqWpxRtty => "CQ-WPX-RTTY",
+            ContestId::ArrlDxCw => "ARRL-DX-CW",
+            ContestId::ArrlDxSsb => "ARRL-DX-SSB",
+            ContestId::Cq160Cw => "CQ-160-CW",
+            ContestId::Cq160Ssb => "CQ-160-SSB",
+            ContestId::Wag => "WAG",
+            ContestId::UkrainianDx => "UKRAINIAN-DX",
+            ContestId::KingOfSpainCw => "EA-MAJESTAD-CW",
+            ContestId::KingOfSpainSsb => "EA-MAJESTAD-SSB",
+            ContestId::Helvetia => "HELVETIA",
+            ContestId::EuHf => "EUHFC",
+            ContestId::MarconiMemorial => "MMC-HF-CW",
+            ContestId::AllAsianCw => "ALL-ASIAN-DX-CW",
+            ContestId::AllAsianSsb => "ALL-ASIAN-DX-SSB",
         }
     }
 
     /// Zwraca true, jeśli profil jest w pełni zintegrowany i gotowy do przeliczania punktów.
     pub fn is_supported(&self) -> bool {
-        match self {
-            ContestId::SpDx
-            | ContestId::CqWwCw
-            | ContestId::CqWwSsb
-            | ContestId::CqWpxCw
-            | ContestId::CqWpxSsb => true,
-            ContestId::CqWwRtty | ContestId::CqWpxRtty => false,
-        }
+        true
     }
 }
 
@@ -288,23 +442,169 @@ impl ContestProfile {
                 id,
                 name: "CQ WPX RTTY Contest",
                 cabrillo_name: "CQ-WPX-RTTY",
-                rules_edition: "CQ WPX RTTY Contest Rules (Not Supported in Profile)",
+                rules_edition: "CQ WPX RTTY Contest Rules 2024/2025",
                 allowed_modes: &["RTTY", "RY"],
                 allowed_bands: &["80m", "40m", "20m", "15m", "10m"],
                 exchange_format: "RST + Serial",
                 mult_kind: MultKind::Prefix,
-                scoring_fn: None,
+                scoring_fn: Some(score_wpx_rtty),
             },
             ContestId::CqWwRtty => Self {
                 id,
                 name: "CQ World Wide DX Contest (RTTY)",
                 cabrillo_name: "CQ-WW-RTTY",
-                rules_edition: "CQ WW RTTY Contest Rules (Not Supported in Profile)",
+                rules_edition: "CQ WW RTTY DX Contest Rules 2024/2025",
                 allowed_modes: &["RTTY", "RY"],
                 allowed_bands: &["80m", "40m", "20m", "15m", "10m"],
                 exchange_format: "RST + CQ Zone + State/VE",
                 mult_kind: MultKind::CqZone,
-                scoring_fn: None,
+                scoring_fn: Some(score_cqww_rtty),
+            },
+            ContestId::ArrlDxCw => Self {
+                id,
+                name: "ARRL International DX (CW)",
+                cabrillo_name: "ARRL-DX-CW",
+                rules_edition: "ARRL International DX Contest Rules 2024/2025 (CW)",
+                allowed_modes: &["CW", "CW-R"],
+                allowed_bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
+                exchange_format: "RST + State/Province or Power",
+                mult_kind: MultKind::State,
+                scoring_fn: Some(score_arrl_dx_cw),
+            },
+            ContestId::ArrlDxSsb => Self {
+                id,
+                name: "ARRL International DX (SSB)",
+                cabrillo_name: "ARRL-DX-SSB",
+                rules_edition: "ARRL International DX Contest Rules 2024/2025 (SSB)",
+                allowed_modes: &["SSB", "USB", "LSB", "PH", "AM"],
+                allowed_bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
+                exchange_format: "RS + State/Province or Power",
+                mult_kind: MultKind::State,
+                scoring_fn: Some(score_arrl_dx_ssb),
+            },
+            ContestId::Cq160Cw => Self {
+                id,
+                name: "CQ 160-Meter Contest (CW)",
+                cabrillo_name: "CQ-160-CW",
+                rules_edition: "CQ World Wide 160-Meter Contest Rules 2024/2025 (CW)",
+                allowed_modes: &["CW", "CW-R"],
+                allowed_bands: &["160m"],
+                exchange_format: "RST + State/VE or CQ Zone",
+                mult_kind: MultKind::Dxcc,
+                scoring_fn: Some(score_cq160_cw),
+            },
+            ContestId::Cq160Ssb => Self {
+                id,
+                name: "CQ 160-Meter Contest (SSB)",
+                cabrillo_name: "CQ-160-SSB",
+                rules_edition: "CQ World Wide 160-Meter Contest Rules 2024/2025 (SSB)",
+                allowed_modes: &["SSB", "USB", "LSB", "PH", "AM"],
+                allowed_bands: &["160m"],
+                exchange_format: "RS + State/VE or CQ Zone",
+                mult_kind: MultKind::Dxcc,
+                scoring_fn: Some(score_cq160_ssb),
+            },
+            ContestId::Wag => Self {
+                id,
+                name: "Worked All Germany",
+                cabrillo_name: "WAG",
+                rules_edition: "DARC Worked All Germany Contest Rules 2024/2025",
+                allowed_modes: &["CW", "CW-R", "SSB", "USB", "LSB", "PH", "AM"],
+                allowed_bands: &["80m", "40m", "20m", "15m", "10m"],
+                exchange_format: "RST + DOK / Serial",
+                mult_kind: MultKind::DxccPerBand,
+                scoring_fn: Some(score_wag),
+            },
+            ContestId::UkrainianDx => Self {
+                id,
+                name: "Ukrainian DX Contest",
+                cabrillo_name: "UKRAINIAN-DX",
+                rules_edition: "Ukrainian DX Contest Rules 2024/2025",
+                allowed_modes: &["CW", "CW-R", "SSB", "USB", "LSB", "PH", "AM"],
+                allowed_bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
+                exchange_format: "RST + Oblast / Serial",
+                mult_kind: MultKind::DxccPerBand,
+                scoring_fn: Some(score_ukrainian),
+            },
+            ContestId::KingOfSpainCw => Self {
+                id,
+                name: "King of Spain DX Contest (CW)",
+                cabrillo_name: "EA-MAJESTAD-CW",
+                rules_edition: "URE S.M. El Rey de Espana CW Rules 2024/2025",
+                allowed_modes: &["CW", "CW-R"],
+                allowed_bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
+                exchange_format: "RST + Province / Serial",
+                mult_kind: MultKind::State,
+                scoring_fn: Some(score_king_spain_cw),
+            },
+            ContestId::KingOfSpainSsb => Self {
+                id,
+                name: "King of Spain DX Contest (SSB)",
+                cabrillo_name: "EA-MAJESTAD-SSB",
+                rules_edition: "URE S.M. El Rey de Espana SSB Rules 2024/2025",
+                allowed_modes: &["SSB", "USB", "LSB", "PH", "AM"],
+                allowed_bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
+                exchange_format: "RS + Province / Serial",
+                mult_kind: MultKind::State,
+                scoring_fn: Some(score_king_spain_ssb),
+            },
+            ContestId::Helvetia => Self {
+                id,
+                name: "Helvetia Contest",
+                cabrillo_name: "HELVETIA",
+                rules_edition: "USKA Helvetia Contest Rules 2024/2025",
+                allowed_modes: &[
+                    "CW", "CW-R", "SSB", "USB", "LSB", "PH", "AM", "FM", "RTTY", "RY", "PSK",
+                    "PSK31", "PSK63", "FT8", "FT4", "DIGI", "DG", "MFSK", "JS8",
+                ],
+                allowed_bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
+                exchange_format: "RST + Canton / Serial",
+                mult_kind: MultKind::State,
+                scoring_fn: Some(score_helvetia),
+            },
+            ContestId::EuHf => Self {
+                id,
+                name: "EU HF Championship",
+                cabrillo_name: "EUHFC",
+                rules_edition: "SCC EU HF Championship Rules 2024/2025",
+                allowed_modes: &["CW", "CW-R", "SSB", "USB", "LSB", "PH", "AM"],
+                allowed_bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
+                exchange_format: "RST + Year of 1st License",
+                mult_kind: MultKind::State,
+                scoring_fn: Some(score_eu_hf),
+            },
+            ContestId::MarconiMemorial => Self {
+                id,
+                name: "Marconi Memorial HF CW",
+                cabrillo_name: "MMC-HF-CW",
+                rules_edition: "ARI Marconi Memorial HF CW Rules 2024/2025",
+                allowed_modes: &["CW", "CW-R"],
+                allowed_bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
+                exchange_format: "RST + Serial",
+                mult_kind: MultKind::DxccPerBand,
+                scoring_fn: Some(score_marconi_memorial),
+            },
+            ContestId::AllAsianCw => Self {
+                id,
+                name: "All Asian DX Contest (CW)",
+                cabrillo_name: "ALL-ASIAN-DX-CW",
+                rules_edition: "JARL All Asian DX Contest Rules 2024/2025 (CW)",
+                allowed_modes: &["CW", "CW-R"],
+                allowed_bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
+                exchange_format: "RST + Age",
+                mult_kind: MultKind::Prefix,
+                scoring_fn: Some(score_all_asian_cw),
+            },
+            ContestId::AllAsianSsb => Self {
+                id,
+                name: "All Asian DX Contest (SSB)",
+                cabrillo_name: "ALL-ASIAN-DX-SSB",
+                rules_edition: "JARL All Asian DX Contest Rules 2024/2025 (SSB)",
+                allowed_modes: &["SSB", "USB", "LSB", "PH", "AM"],
+                allowed_bands: &["80m", "40m", "20m", "15m", "10m"],
+                exchange_format: "RS + Age",
+                mult_kind: MultKind::Prefix,
+                scoring_fn: Some(score_all_asian_ssb),
             },
         }
     }
@@ -453,11 +753,24 @@ pub fn validate_band(
 /// Wyznacza klucz dedup zawodów (deduplication key) właściwy dla profilu konkursu.
 pub fn contest_dedup_key(profile: &ContestProfile, q: &QsoRecord) -> String {
     match profile.id {
-        ContestId::SpDx => {
+        ContestId::SpDx | ContestId::Wag | ContestId::UkrainianDx | ContestId::EuHf => {
             let mode = if q.mode.eq_ignore_ascii_case("CW") || q.mode.eq_ignore_ascii_case("CW-R") {
                 "CW"
             } else {
                 "PH"
+            };
+            format!(
+                "{}:{}:{}",
+                q.callsign.trim().to_ascii_uppercase(),
+                q.band.trim().to_ascii_lowercase(),
+                mode
+            )
+        }
+        ContestId::Helvetia => {
+            let mode = match crate::core::cabrillo::cabrillo_mode(&q.mode) {
+                "CW" => "CW",
+                "PH" | "FM" => "PH",
+                _ => "DG",
             };
             format!(
                 "{}:{}:{}",
@@ -471,7 +784,16 @@ pub fn contest_dedup_key(profile: &ContestProfile, q: &QsoRecord) -> String {
         | ContestId::CqWwRtty
         | ContestId::CqWpxCw
         | ContestId::CqWpxSsb
-        | ContestId::CqWpxRtty => format!(
+        | ContestId::CqWpxRtty
+        | ContestId::ArrlDxCw
+        | ContestId::ArrlDxSsb
+        | ContestId::Cq160Cw
+        | ContestId::Cq160Ssb
+        | ContestId::KingOfSpainCw
+        | ContestId::KingOfSpainSsb
+        | ContestId::MarconiMemorial
+        | ContestId::AllAsianCw
+        | ContestId::AllAsianSsb => format!(
             "{}:{}",
             q.callsign.trim().to_ascii_uppercase(),
             q.band.trim().to_ascii_lowercase()
@@ -585,7 +907,10 @@ pub fn validate_exchange(
                 }),
             }
         }
-        ContestId::CqWpxCw | ContestId::CqWpxSsb | ContestId::CqWpxRtty => {
+        ContestId::CqWpxCw
+        | ContestId::CqWpxSsb
+        | ContestId::CqWpxRtty
+        | ContestId::MarconiMemorial => {
             let serial_val = if is_sent {
                 qso.stx.or_else(|| {
                     qso.stx_string
@@ -607,6 +932,45 @@ pub fn validate_exchange(
                 )),
                 None => Err(ContestError::MissingSerialNumber(profile.name)),
             }
+        }
+        ContestId::ArrlDxCw
+        | ContestId::ArrlDxSsb
+        | ContestId::Cq160Cw
+        | ContestId::Cq160Ssb
+        | ContestId::Wag
+        | ContestId::UkrainianDx
+        | ContestId::KingOfSpainCw
+        | ContestId::KingOfSpainSsb
+        | ContestId::Helvetia
+        | ContestId::EuHf
+        | ContestId::AllAsianCw
+        | ContestId::AllAsianSsb => {
+            let raw = if is_sent {
+                qso.stx_string
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| qso.stx.map(|n| format!("{n:03}")))
+            } else {
+                qso.srx_string
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        qso.state
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                    .or_else(|| qso.srx.map(|n| format!("{n:03}")))
+            };
+            raw.ok_or_else(|| ContestError::MissingContestExchange {
+                contest: profile.name,
+                detail: format!("Missing exchange ({})", profile.exchange_format),
+            })
         }
     }
 }
@@ -792,19 +1156,51 @@ fn score_cqww_ssb(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32,
     score_cqww_for_profile(&profile, qsos, my_dxcc, my_cqzone)
 }
 
+/// Kontynent własnej stacji na podstawie DXCC i strefy CQ.
+fn station_continent(my_dxcc: u32, my_cqzone: u8) -> &'static str {
+    match my_dxcc {
+        269 | 230 | 288 | 281 | 21 | 287 | 251 | 248 | 206 | 279 | 259 => "EU",
+        291 | 1 | 6 => "NA",
+        110 => "OC",
+        339 | 390 => "AS",
+        29 | 32 => "AF",
+        _ => cqzone_to_continent(my_cqzone),
+    }
+}
+
+/// Kontynent korespondenta z rekordu QSO (z awaryjnym mapowaniem ze strefy CQ).
+fn qso_continent(q: &QsoRecord) -> &'static str {
+    if let Some(c) = q.continent.as_deref() {
+        let up = c.trim();
+        if up.eq_ignore_ascii_case("EU") {
+            return "EU";
+        }
+        if up.eq_ignore_ascii_case("NA") {
+            return "NA";
+        }
+        if up.eq_ignore_ascii_case("SA") {
+            return "SA";
+        }
+        if up.eq_ignore_ascii_case("AS") {
+            return "AS";
+        }
+        if up.eq_ignore_ascii_case("AF") {
+            return "AF";
+        }
+        if up.eq_ignore_ascii_case("OC") {
+            return "OC";
+        }
+    }
+    q.cqz.map_or("EU", |z| cqzone_to_continent(z as u8))
+}
+
 fn score_cqww_for_profile(
     profile: &ContestProfile,
     qsos: &[QsoRecord],
     my_dxcc: u32,
     my_cqzone: u8,
 ) -> (u32, u32, u32) {
-    let my_cont = if my_dxcc == 269 {
-        "EU"
-    } else if my_dxcc == 291 || my_dxcc == 1 {
-        "NA"
-    } else {
-        cqzone_to_continent(my_cqzone)
-    };
+    let my_cont = station_continent(my_dxcc, my_cqzone);
 
     let mut pts = 0;
     let mut mults = HashSet::new();
@@ -821,10 +1217,8 @@ fn score_cqww_for_profile(
         if !seen_qsos.insert(dedup) {
             continue;
         }
-        let their_cont = q
-            .continent
-            .as_deref()
-            .unwrap_or_else(|| q.cqz.map_or("EU", |z| cqzone_to_continent(z as u8)));
+        let band = q.band.trim().to_ascii_lowercase();
+        let their_cont = qso_continent(q);
 
         if q.dxcc == Some(my_dxcc) {
             pts += 0;
@@ -841,10 +1235,10 @@ fn score_cqww_for_profile(
         if let Some(z) = q.cqz
             && (1..=40).contains(&z)
         {
-            mults.insert(format!("{}:Z{:02}", q.band, z));
+            mults.insert(format!("{band}:Z{z:02}"));
         }
-        if let Some(d) = q.dxcc {
-            mults.insert(format!("{}:D{}", q.band, d));
+        if let Some(country_key) = country_mult_key(q, true) {
+            mults.insert(format!("{band}:{country_key}"));
         }
     }
 
@@ -852,15 +1246,214 @@ fn score_cqww_for_profile(
     (pts, mult_count, pts * mult_count)
 }
 
-fn score_arrl_dx(qsos: &[QsoRecord], _my_dxcc: u32, _my_cqzone: u8) -> (u32, u32, u32) {
+/// ARRL International DX Contest (CW / SSB):
+/// - Pasma 160–10 m, osobno CW i SSB.
+/// - Ważne QSO wyłącznie W/VE (48 stanów + DC + 14 VE) ↔ DX (`KH6` i `KL7` to DX).
+/// - 3 pkt/QSO; mnożniki per pasmo: W/VE liczy kraje DXCC (bez US/VE), DX liczy 48 stanów + DC + 14 VE.
+fn score_arrl_dx_cw(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
+    let profile = ContestProfile::for_id(ContestId::ArrlDxCw);
+    score_arrl_dx_for_profile(&profile, qsos, my_dxcc, my_cqzone)
+}
+
+fn score_arrl_dx_ssb(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
+    let profile = ContestProfile::for_id(ContestId::ArrlDxSsb);
+    score_arrl_dx_for_profile(&profile, qsos, my_dxcc, my_cqzone)
+}
+
+fn score_arrl_dx_for_profile(
+    profile: &ContestProfile,
+    qsos: &[QsoRecord],
+    my_dxcc: u32,
+    _my_cqzone: u8,
+) -> (u32, u32, u32) {
+    let my_is_wve = is_w_ve_dxcc(my_dxcc);
     let mut pts = 0;
     let mut mults = HashSet::new();
+    let mut seen_qsos = HashSet::new();
+
     for q in qsos {
-        pts += 3; // 3 pts per QSO
-        if let Some(state) = &q.state {
-            mults.insert(format!("{}:{}", q.band, state));
+        if validate_band(profile, &q.band, q.freq).is_err()
+            || validate_mode(profile, &q.mode).is_err()
+        {
+            continue;
+        }
+        let dedup = contest_dedup_key(profile, q);
+        if !seen_qsos.insert(dedup) {
+            continue;
+        }
+        let their_is_wve = is_w_ve_station(q);
+        if my_is_wve == their_is_wve {
+            continue;
+        }
+        pts += 3;
+        let band = q.band.trim().to_ascii_lowercase();
+        if my_is_wve {
+            if let Some(country_key) = country_mult_key(q, false) {
+                mults.insert(format!("{band}:{country_key}"));
+            }
+        } else if let Some(st) = extract_exchange_token(q, normalize_us_ve_mult) {
+            mults.insert(format!("{band}:S:{st}"));
         }
     }
+
+    let mult_count = mults.len() as u32;
+    (pts, mult_count, pts * mult_count)
+}
+
+/// CQ WW RTTY DX Contest:
+/// - Pasma 80–10 m (bez 160 m!), wyłącznie RTTY.
+/// - Punkty: inny kontynent = 3, ten sam kontynent inny kraj = 2, własny kraj = 1.
+/// - Mnożniki per pasmo: strefy CQ (1..=40) + kraje DXCC/WAE + 48 stanów US + DC + 14 obszarów VE.
+fn score_cqww_rtty(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
+    let profile = ContestProfile::for_id(ContestId::CqWwRtty);
+    let my_cont = station_continent(my_dxcc, my_cqzone);
+    let mut pts = 0;
+    let mut mults = HashSet::new();
+    let mut seen_qsos = HashSet::new();
+
+    for q in qsos {
+        if validate_band(&profile, &q.band, q.freq).is_err()
+            || validate_mode(&profile, &q.mode).is_err()
+        {
+            continue;
+        }
+        let dedup = contest_dedup_key(&profile, q);
+        if !seen_qsos.insert(dedup) {
+            continue;
+        }
+        let band = q.band.trim().to_ascii_lowercase();
+        let their_cont = qso_continent(q);
+
+        if q.dxcc == Some(my_dxcc) {
+            pts += 1;
+        } else if their_cont == my_cont {
+            pts += 2;
+        } else {
+            pts += 3;
+        }
+
+        if let Some(z) = q.cqz
+            && (1..=40).contains(&z)
+        {
+            mults.insert(format!("{band}:Z{z:02}"));
+        }
+        if let Some(country_key) = country_mult_key(q, true) {
+            mults.insert(format!("{band}:C:{country_key}"));
+        }
+        if is_w_ve_station(q)
+            && let Some(st) = extract_exchange_token(q, normalize_us_ve_mult)
+        {
+            mults.insert(format!("{band}:S:{st}"));
+        }
+    }
+
+    let mult_count = mults.len() as u32;
+    (pts, mult_count, pts * mult_count)
+}
+
+/// CQ 160-Meter Contest (CW / SSB):
+/// - Wyłącznie pasmo 160 m, osobno CW i SSB.
+/// - Punkty: własny kraj = 2, ten sam kontynent inny kraj = 5, inny kontynent = 10, `/MM` = 5 (0 mult).
+/// - Mnożniki (raz w zawodach): 48 stanów US + DC + 14 VE + kraje DXCC/WAE (bez US/VE jako krajów; KH6/KL7 jako DX).
+fn score_cq160_cw(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
+    let profile = ContestProfile::for_id(ContestId::Cq160Cw);
+    score_cq160_for_profile(&profile, qsos, my_dxcc, my_cqzone)
+}
+
+fn score_cq160_ssb(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
+    let profile = ContestProfile::for_id(ContestId::Cq160Ssb);
+    score_cq160_for_profile(&profile, qsos, my_dxcc, my_cqzone)
+}
+
+fn score_cq160_for_profile(
+    profile: &ContestProfile,
+    qsos: &[QsoRecord],
+    my_dxcc: u32,
+    my_cqzone: u8,
+) -> (u32, u32, u32) {
+    let my_cont = station_continent(my_dxcc, my_cqzone);
+    let mut pts = 0;
+    let mut mults = HashSet::new();
+    let mut seen_qsos = HashSet::new();
+
+    for q in qsos {
+        if validate_band(profile, &q.band, q.freq).is_err()
+            || validate_mode(profile, &q.mode).is_err()
+        {
+            continue;
+        }
+        let dedup = contest_dedup_key(profile, q);
+        if !seen_qsos.insert(dedup) {
+            continue;
+        }
+
+        let is_mm = q.callsign.trim().to_ascii_uppercase().ends_with("/MM");
+        if is_mm {
+            pts += 5;
+            continue;
+        }
+
+        let their_cont = qso_continent(q);
+        if q.dxcc == Some(my_dxcc) {
+            pts += 2;
+        } else if their_cont == my_cont {
+            pts += 5;
+        } else {
+            pts += 10;
+        }
+
+        if is_w_ve_station(q) {
+            if let Some(st) = extract_exchange_token(q, normalize_us_ve_mult) {
+                mults.insert(format!("S:{st}"));
+            }
+        } else if let Some(country_key) = country_mult_key(q, true) {
+            mults.insert(format!("C:{country_key}"));
+        }
+    }
+
+    let mult_count = mults.len() as u32;
+    (pts, mult_count, pts * mult_count)
+}
+
+/// CQ WPX RTTY Contest:
+/// - Pasma 80–10 m (bez 160 m!), wyłącznie RTTY.
+/// - Punkty: wysokie (20/15/10m) 3/2/1, niskie (80/40m) 6/4/2 (inny kontynent / ten sam / własny kraj).
+/// - Mnożniki (raz w zawodach): unikalne prefiksy WPX.
+fn score_wpx_rtty(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
+    let profile = ContestProfile::for_id(ContestId::CqWpxRtty);
+    let my_cont = station_continent(my_dxcc, my_cqzone);
+    let mut pts = 0;
+    let mut mults = HashSet::new();
+    let mut seen_qsos = HashSet::new();
+
+    for q in qsos {
+        if validate_band(&profile, &q.band, q.freq).is_err()
+            || validate_mode(&profile, &q.mode).is_err()
+        {
+            continue;
+        }
+        let dedup = contest_dedup_key(&profile, q);
+        if !seen_qsos.insert(dedup) {
+            continue;
+        }
+        let band = q.band.trim().to_ascii_lowercase();
+        let low = band == "80m" || band == "40m";
+        let their_cont = qso_continent(q);
+
+        if q.dxcc == Some(my_dxcc) {
+            pts += if low { 2 } else { 1 };
+        } else if their_cont == my_cont {
+            pts += if low { 4 } else { 2 };
+        } else {
+            pts += if low { 6 } else { 3 };
+        }
+
+        let prefix = crate::core::prefix::extract_wpx_prefix(&q.callsign);
+        if !prefix.is_empty() {
+            mults.insert(prefix);
+        }
+    }
+
     let mult_count = mults.len() as u32;
     (pts, mult_count, pts * mult_count)
 }
@@ -1129,19 +1722,175 @@ fn score_field_day(qsos: &[QsoRecord], _my_dxcc: u32, _my_cqzone: u8) -> (u32, u
     (pts, mult_count, pts * mult_count)
 }
 
-fn score_eu_hf(qsos: &[QsoRecord], _my_dxcc: u32, _my_cqzone: u8) -> (u32, u32, u32) {
-    let mut pts = 0;
-    let mut mults = HashSet::new();
-    for q in qsos {
-        if q.continent.as_deref() == Some("EU") {
-            pts += 1;
-        } else {
-            pts += 2;
+fn is_dl_station(q: &QsoRecord) -> bool {
+    if let Some(d) = q.dxcc.filter(|&d| d > 0) {
+        return d == 230;
+    }
+    let pfx = crate::core::prefix::extract_wpx_prefix(&q.callsign);
+    pfx.len() >= 2 && pfx.starts_with('D') && matches!(pfx.as_bytes()[1], b'A'..=b'R')
+}
+
+fn is_ur_station(q: &QsoRecord) -> bool {
+    if let Some(d) = q.dxcc.filter(|&d| d > 0) {
+        return d == 288;
+    }
+    let pfx = crate::core::prefix::extract_wpx_prefix(&q.callsign);
+    pfx.starts_with("EM")
+        || pfx.starts_with("EN")
+        || pfx.starts_with("EO")
+        || pfx.starts_with("U5")
+        || pfx.starts_with("UR")
+        || pfx.starts_with("US")
+        || pfx.starts_with("UT")
+        || pfx.starts_with("UU")
+        || pfx.starts_with("UV")
+        || pfx.starts_with("UW")
+        || pfx.starts_with("UX")
+        || pfx.starts_with("UY")
+        || pfx.starts_with("UZ")
+}
+
+const fn is_ea_dxcc(dxcc: u32) -> bool {
+    matches!(dxcc, 281 | 21 | 29 | 32)
+}
+
+fn is_ea_station(q: &QsoRecord) -> bool {
+    if let Some(d) = q.dxcc.filter(|&d| d > 0) {
+        return is_ea_dxcc(d);
+    }
+    let pfx = crate::core::prefix::extract_wpx_prefix(&q.callsign);
+    pfx.starts_with("EA")
+        || pfx.starts_with("EB")
+        || pfx.starts_with("EC")
+        || pfx.starts_with("ED")
+        || pfx.starts_with("EE")
+        || pfx.starts_with("EF")
+        || pfx.starts_with("EG")
+        || pfx.starts_with("EH")
+        || pfx.starts_with("AM")
+        || pfx.starts_with("AN")
+        || pfx.starts_with("AO")
+}
+
+fn is_hb_station(q: &QsoRecord) -> bool {
+    if let Some(d) = q.dxcc.filter(|&d| d > 0) {
+        return d == 287 || d == 251;
+    }
+    let pfx = crate::core::prefix::extract_wpx_prefix(&q.callsign);
+    pfx.starts_with("HB") || pfx.starts_with("HE")
+}
+
+/// Ekstrahuje 2-cyfrowy rok pierwszej licencji (`00`..=`99`) dla EU HF Championship.
+fn extract_two_digit_year(q: &QsoRecord) -> Option<String> {
+    let parse_yy = |raw: &str| -> Option<String> {
+        let t = raw.trim();
+        if t.len() == 2 && t.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(t.to_string());
         }
-        if let Some(d) = q.dxcc {
-            mults.insert(d.to_string());
+        None
+    };
+    if let Some(srx) = &q.srx_string {
+        for word in srx.split_whitespace() {
+            if let Some(yy) = parse_yy(word) {
+                return Some(yy);
+            }
+        }
+        if let Some(yy) = parse_yy(srx) {
+            return Some(yy);
         }
     }
+    if let Some(state) = &q.state
+        && let Some(yy) = parse_yy(state)
+    {
+        return Some(yy);
+    }
+    None
+}
+
+/// Worked All Germany (DARC WAG):
+/// - Pasma 80–10 m (bez 160 m!), CW + SSB (Mixed: 1× CW + 1× SSB na pasmo).
+/// - Stacja DL: DL=1 pkt, EU=3 pkt, DX=5 pkt; mnożniki per pasmo: kraje DXCC (w tym DL wg regulaminu DARC).
+/// - Stacja spoza DL: wyłącznie z DL = 3 pkt; mnożniki per pasmo: pierwsza litera DOK (26 liter, bez `NM`).
+fn score_wag(qsos: &[QsoRecord], my_dxcc: u32, _my_cqzone: u8) -> (u32, u32, u32) {
+    let profile = ContestProfile::for_id(ContestId::Wag);
+    let my_is_dl = my_dxcc == 230;
+    let mut pts = 0;
+    let mut mults = HashSet::new();
+    let mut seen_qsos = HashSet::new();
+
+    for q in qsos {
+        if validate_band(&profile, &q.band, q.freq).is_err()
+            || validate_mode(&profile, &q.mode).is_err()
+        {
+            continue;
+        }
+        let dedup = contest_dedup_key(&profile, q);
+        if !seen_qsos.insert(dedup) {
+            continue;
+        }
+        let band = q.band.trim().to_ascii_lowercase();
+        let their_is_dl = is_dl_station(q);
+
+        if my_is_dl {
+            if their_is_dl {
+                pts += 1;
+            } else if qso_continent(q) == "EU" {
+                pts += 3;
+            } else {
+                pts += 5;
+            }
+            if let Some(country_key) = country_mult_key(q, false) {
+                mults.insert(format!("{band}:{country_key}"));
+            }
+        } else {
+            if !their_is_dl {
+                continue;
+            }
+            pts += 3;
+            if let Some(dok_letter) = extract_exchange_token(q, extract_wag_dok_district) {
+                mults.insert(format!("{band}:DOK:{dok_letter}"));
+            }
+        }
+    }
+
+    let mult_count = mults.len() as u32;
+    (pts, mult_count, pts * mult_count)
+}
+
+/// EU HF Championship (SCC):
+/// - Pasma 160–10 m, CW + SSB (Mixed: 1× CW + 1× SSB per pasmo).
+/// - Wyłącznie stacje EU ↔ EU (w tym własny kraj); 1 pkt/QSO.
+/// - Mnożniki per pasmo: unikalny 2-cyfrowy rok pierwszej licencji (`00`..=`99`).
+fn score_eu_hf(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
+    let my_cont = station_continent(my_dxcc, my_cqzone);
+    if my_cont != "EU" {
+        return (0, 0, 0);
+    }
+    let profile = ContestProfile::for_id(ContestId::EuHf);
+    let mut pts = 0;
+    let mut mults = HashSet::new();
+    let mut seen_qsos = HashSet::new();
+
+    for q in qsos {
+        if validate_band(&profile, &q.band, q.freq).is_err()
+            || validate_mode(&profile, &q.mode).is_err()
+        {
+            continue;
+        }
+        let dedup = contest_dedup_key(&profile, q);
+        if !seen_qsos.insert(dedup) {
+            continue;
+        }
+        if qso_continent(q) != "EU" {
+            continue;
+        }
+        pts += 1;
+        let band = q.band.trim().to_ascii_lowercase();
+        if let Some(yy) = extract_two_digit_year(q) {
+            mults.insert(format!("{band}:Y:{yy}"));
+        }
+    }
+
     let mult_count = mults.len() as u32;
     (pts, mult_count, pts * mult_count)
 }
@@ -1159,19 +1908,201 @@ fn score_3pt_dxcc(qsos: &[QsoRecord], _my_dxcc: u32, _my_cqzone: u8) -> (u32, u3
     (pts, mult_count, pts * mult_count)
 }
 
-fn score_king_spain(qsos: &[QsoRecord], _my_dxcc: u32, _my_cqzone: u8) -> (u32, u32, u32) {
+/// King of Spain DX Contest (CW / SSB):
+/// - Pasma 160–10 m, osobno CW i SSB.
+/// - EA/EA6/EA8/EA9: z EA/6/8/9 = 2 pkt, z DX = 1 pkt.
+/// - DX: z EA/6/8/9 = 3 pkt, z DX = 1 pkt.
+/// - Mnożniki per pasmo: kraje DXCC + 52 prowincje Hiszpanii.
+fn score_king_spain_cw(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
+    let profile = ContestProfile::for_id(ContestId::KingOfSpainCw);
+    score_king_spain_for_profile(&profile, qsos, my_dxcc, my_cqzone)
+}
+
+fn score_king_spain_ssb(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
+    let profile = ContestProfile::for_id(ContestId::KingOfSpainSsb);
+    score_king_spain_for_profile(&profile, qsos, my_dxcc, my_cqzone)
+}
+
+fn score_king_spain_for_profile(
+    profile: &ContestProfile,
+    qsos: &[QsoRecord],
+    my_dxcc: u32,
+    _my_cqzone: u8,
+) -> (u32, u32, u32) {
+    let my_is_ea = is_ea_dxcc(my_dxcc);
     let mut pts = 0;
     let mut mults = HashSet::new();
+    let mut seen_qsos = HashSet::new();
+
     for q in qsos {
-        pts += if q.continent.as_deref() == Some("EU") {
-            1
-        } else {
-            3
+        if validate_band(profile, &q.band, q.freq).is_err()
+            || validate_mode(profile, &q.mode).is_err()
+        {
+            continue;
+        }
+        let dedup = contest_dedup_key(profile, q);
+        if !seen_qsos.insert(dedup) {
+            continue;
+        }
+        let their_is_ea = is_ea_station(q);
+        pts += match (my_is_ea, their_is_ea) {
+            (true, true) => 2,
+            (false, true) => 3,
+            (_, false) => 1,
         };
-        if let Some(s) = &q.state {
-            mults.insert(s.clone());
+        let band = q.band.trim().to_ascii_lowercase();
+        if let Some(country_key) = country_mult_key(q, false) {
+            mults.insert(format!("{band}:C:{country_key}"));
+        }
+        if let Some(prov) = extract_exchange_token(q, normalize_ea_province) {
+            mults.insert(format!("{band}:P:{prov}"));
         }
     }
+
+    let mult_count = mults.len() as u32;
+    (pts, mult_count, pts * mult_count)
+}
+
+/// Helvetia Contest (USKA):
+/// - Pasma 160–10 m, CW / SSB / Digital (1× per grupa emisji na pasmo).
+/// - QSO z HB (HB9/HB0 lub ważny kanton) = 10 pkt, ten sam kontynent (nie-HB) = 1 pkt, inny kontynent = 3 pkt.
+/// - Mnożniki per pasmo: kraje DXCC + 26 kantonów CH.
+fn score_helvetia(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
+    let profile = ContestProfile::for_id(ContestId::Helvetia);
+    let my_cont = station_continent(my_dxcc, my_cqzone);
+    let mut pts = 0;
+    let mut mults = HashSet::new();
+    let mut seen_qsos = HashSet::new();
+
+    for q in qsos {
+        if validate_band(&profile, &q.band, q.freq).is_err()
+            || validate_mode(&profile, &q.mode).is_err()
+        {
+            continue;
+        }
+        let dedup = contest_dedup_key(&profile, q);
+        if !seen_qsos.insert(dedup) {
+            continue;
+        }
+        let canton = extract_exchange_token(q, normalize_hb_canton);
+        let their_is_hb = is_hb_station(q) || canton.is_some();
+        if their_is_hb {
+            pts += 10;
+        } else if qso_continent(q) == my_cont {
+            pts += 1;
+        } else {
+            pts += 3;
+        }
+        let band = q.band.trim().to_ascii_lowercase();
+        if let Some(country_key) = country_mult_key(q, false) {
+            mults.insert(format!("{band}:C:{country_key}"));
+        }
+        if let Some(k) = canton {
+            mults.insert(format!("{band}:K:{k}"));
+        }
+    }
+
+    let mult_count = mults.len() as u32;
+    (pts, mult_count, pts * mult_count)
+}
+
+/// Marconi Memorial HF CW (ARI):
+/// - Pasma 160–10 m, wyłącznie CW; 1 pkt/QSO, mnożniki: kraje DXCC per pasmo.
+fn score_marconi_memorial(qsos: &[QsoRecord], _my_dxcc: u32, _my_cqzone: u8) -> (u32, u32, u32) {
+    let profile = ContestProfile::for_id(ContestId::MarconiMemorial);
+    let mut pts = 0;
+    let mut mults = HashSet::new();
+    let mut seen_qsos = HashSet::new();
+
+    for q in qsos {
+        if validate_band(&profile, &q.band, q.freq).is_err()
+            || validate_mode(&profile, &q.mode).is_err()
+        {
+            continue;
+        }
+        let dedup = contest_dedup_key(&profile, q);
+        if !seen_qsos.insert(dedup) {
+            continue;
+        }
+        pts += 1;
+        let band = q.band.trim().to_ascii_lowercase();
+        if let Some(country_key) = country_mult_key(q, false) {
+            mults.insert(format!("{band}:C:{country_key}"));
+        }
+    }
+
+    let mult_count = mults.len() as u32;
+    (pts, mult_count, pts * mult_count)
+}
+
+/// All Asian DX Contest (CW / SSB — JARL):
+/// - Pasma: CW 160–10 m; SSB 80–10 m (bez 160 m!).
+/// - Stacja AS: ze wszystkimi poza własnym krajem DXCC; stacja spoza AS: wyłącznie ze stacjami AS.
+/// - Punkty: waga pasma (160m=3, 80m/10m=2, 40/20/15m=1) × 1 (AS–AS lub non-AS–AS) lub × 3 (AS–non-AS).
+/// - Mnożniki per pasmo: non-AS liczy prefiksy WPX stacji AS; AS liczy kraje DXCC (bez własnego).
+fn score_all_asian_cw(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
+    let profile = ContestProfile::for_id(ContestId::AllAsianCw);
+    score_all_asian_for_profile(&profile, qsos, my_dxcc, my_cqzone)
+}
+
+fn score_all_asian_ssb(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
+    let profile = ContestProfile::for_id(ContestId::AllAsianSsb);
+    score_all_asian_for_profile(&profile, qsos, my_dxcc, my_cqzone)
+}
+
+fn score_all_asian_for_profile(
+    profile: &ContestProfile,
+    qsos: &[QsoRecord],
+    my_dxcc: u32,
+    my_cqzone: u8,
+) -> (u32, u32, u32) {
+    let my_is_as = station_continent(my_dxcc, my_cqzone) == "AS";
+    let mut pts = 0;
+    let mut mults = HashSet::new();
+    let mut seen_qsos = HashSet::new();
+
+    for q in qsos {
+        if validate_band(profile, &q.band, q.freq).is_err()
+            || validate_mode(profile, &q.mode).is_err()
+        {
+            continue;
+        }
+        let dedup = contest_dedup_key(profile, q);
+        if !seen_qsos.insert(dedup) {
+            continue;
+        }
+        let their_cont = qso_continent(q);
+        let band = q.band.trim().to_ascii_lowercase();
+        let weight: u32 = match band.as_str() {
+            "160m" => 3,
+            "80m" | "10m" => 2,
+            _ => 1,
+        };
+
+        if my_is_as {
+            if q.dxcc == Some(my_dxcc) {
+                continue;
+            }
+            if their_cont == "AS" {
+                pts += weight;
+            } else {
+                pts += weight * 3;
+            }
+            if let Some(country_key) = country_mult_key(q, false) {
+                mults.insert(format!("{band}:C:{country_key}"));
+            }
+        } else {
+            if their_cont != "AS" {
+                continue;
+            }
+            pts += weight;
+            let pfx = crate::core::prefix::extract_wpx_prefix(&q.callsign);
+            if !pfx.is_empty() {
+                mults.insert(format!("{band}:P:{pfx}"));
+            }
+        }
+    }
+
     let mult_count = mults.len() as u32;
     (pts, mult_count, pts * mult_count)
 }
@@ -1202,15 +2133,54 @@ fn score_bartg(qsos: &[QsoRecord], _my_dxcc: u32, _my_cqzone: u8) -> (u32, u32, 
     (pts, mult_count, pts * mult_count)
 }
 
-fn score_ukrainian(qsos: &[QsoRecord], _my_dxcc: u32, _my_cqzone: u8) -> (u32, u32, u32) {
+/// Ukrainian DX Contest:
+/// - Pasma 160–10 m, CW + SSB (Mixed: 1× CW + 1× SSB per pasmo).
+/// - Punkty: własny kraj = 1, ten sam kontynent inny kraj = 2, inny kontynent = 3;
+///   dla stacji spoza UR każde QSO z UR = 10 pkt.
+/// - Mnożniki per pasmo: UR liczy kraje DXCC/WAE; spoza UR liczy kraje DXCC/WAE + 27 obwodów UR.
+fn score_ukrainian(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
+    let profile = ContestProfile::for_id(ContestId::UkrainianDx);
+    let my_is_ur = my_dxcc == 288;
+    let my_cont = station_continent(my_dxcc, my_cqzone);
     let mut pts = 0;
     let mut mults = HashSet::new();
+    let mut seen_qsos = HashSet::new();
+
     for q in qsos {
-        pts += 3;
-        if let Some(s) = &q.state {
-            mults.insert(s.clone());
+        if validate_band(&profile, &q.band, q.freq).is_err()
+            || validate_mode(&profile, &q.mode).is_err()
+        {
+            continue;
+        }
+        let dedup = contest_dedup_key(&profile, q);
+        if !seen_qsos.insert(dedup) {
+            continue;
+        }
+        let their_is_ur = is_ur_station(q);
+        let their_cont = qso_continent(q);
+
+        if !my_is_ur && their_is_ur {
+            pts += 10;
+        } else if q.dxcc == Some(my_dxcc) {
+            pts += 1;
+        } else if their_cont == my_cont {
+            pts += 2;
+        } else {
+            pts += 3;
+        }
+
+        let band = q.band.trim().to_ascii_lowercase();
+        if let Some(country_key) = country_mult_key(q, true) {
+            mults.insert(format!("{band}:C:{country_key}"));
+        }
+        if !my_is_ur
+            && their_is_ur
+            && let Some(oblast) = extract_exchange_token(q, normalize_ur_oblast)
+        {
+            mults.insert(format!("{band}:O:{oblast}"));
         }
     }
+
     let mult_count = mults.len() as u32;
     (pts, mult_count, pts * mult_count)
 }
@@ -1241,6 +2211,14 @@ pub const RULES: &[ContestRule] = &[
         scoring_fn: score_cqww_ssb,
     },
     ContestRule {
+        name: "CQ World Wide DX Contest (RTTY)",
+        exchange_format: "RST + CQ Zone + State/VE",
+        exchange_fields: &[Rst, Zone, State],
+        bands: &["80m", "40m", "20m", "15m", "10m"],
+        mult_kind: MultKind::CqZone,
+        scoring_fn: score_cqww_rtty,
+    },
+    ContestRule {
         name: "CQ WPX Contest",
         exchange_format: "RST + Serial",
         exchange_fields: &[Rst, Serial],
@@ -1249,12 +2227,60 @@ pub const RULES: &[ContestRule] = &[
         scoring_fn: score_wpx_cw,
     },
     ContestRule {
-        name: "ARRL International DX",
+        name: "CQ WPX RTTY Contest",
+        exchange_format: "RST + Serial",
+        exchange_fields: &[Rst, Serial],
+        bands: &["80m", "40m", "20m", "15m", "10m"],
+        mult_kind: MultKind::Prefix,
+        scoring_fn: score_wpx_rtty,
+    },
+    ContestRule {
+        name: "ARRL International DX (CW)",
         exchange_format: "RST + State/Province or Power",
         exchange_fields: &[Rst, StateOrPower],
         bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
         mult_kind: MultKind::State,
-        scoring_fn: score_arrl_dx,
+        scoring_fn: score_arrl_dx_cw,
+    },
+    ContestRule {
+        name: "ARRL International DX (SSB)",
+        exchange_format: "RS + State/Province or Power",
+        exchange_fields: &[Rst, StateOrPower],
+        bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
+        mult_kind: MultKind::State,
+        scoring_fn: score_arrl_dx_ssb,
+    },
+    ContestRule {
+        name: "CQ 160-Meter Contest (CW)",
+        exchange_format: "RST + State/VE or CQ Zone",
+        exchange_fields: &[Rst, State],
+        bands: &["160m"],
+        mult_kind: MultKind::Dxcc,
+        scoring_fn: score_cq160_cw,
+    },
+    ContestRule {
+        name: "CQ 160-Meter Contest (SSB)",
+        exchange_format: "RS + State/VE or CQ Zone",
+        exchange_fields: &[Rst, State],
+        bands: &["160m"],
+        mult_kind: MultKind::Dxcc,
+        scoring_fn: score_cq160_ssb,
+    },
+    ContestRule {
+        name: "Worked All Germany",
+        exchange_format: "RST + DOK / Serial",
+        exchange_fields: &[Rst, District],
+        bands: &["80m", "40m", "20m", "15m", "10m"],
+        mult_kind: MultKind::DxccPerBand,
+        scoring_fn: score_wag,
+    },
+    ContestRule {
+        name: "Helvetia Contest",
+        exchange_format: "RST + Canton / Serial",
+        exchange_fields: &[Rst, State],
+        bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
+        mult_kind: MultKind::State,
+        scoring_fn: score_helvetia,
     },
     ContestRule {
         name: "VHFUHF (SP)",
@@ -1321,20 +2347,36 @@ pub const RULES: &[ContestRule] = &[
         scoring_fn: score_3pt_dxcc,
     },
     ContestRule {
-        name: "King of Spain DX Contest",
-        exchange_format: "RST + Province",
+        name: "King of Spain DX Contest (CW)",
+        exchange_format: "RST + Province / Serial",
         exchange_fields: &[Rst, State],
         bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
         mult_kind: MultKind::State,
-        scoring_fn: score_king_spain,
+        scoring_fn: score_king_spain_cw,
     },
     ContestRule {
-        name: "All Asian DX Contest",
+        name: "King of Spain DX Contest (SSB)",
+        exchange_format: "RS + Province / Serial",
+        exchange_fields: &[Rst, State],
+        bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
+        mult_kind: MultKind::State,
+        scoring_fn: score_king_spain_ssb,
+    },
+    ContestRule {
+        name: "All Asian DX Contest (CW)",
         exchange_format: "RST + Age",
         exchange_fields: &[Rst, Age],
         bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
-        mult_kind: MultKind::Dxcc,
-        scoring_fn: score_1pt_dxcc,
+        mult_kind: MultKind::Prefix,
+        scoring_fn: score_all_asian_cw,
+    },
+    ContestRule {
+        name: "All Asian DX Contest (SSB)",
+        exchange_format: "RS + Age",
+        exchange_fields: &[Rst, Age],
+        bands: &["80m", "40m", "20m", "15m", "10m"],
+        mult_kind: MultKind::Prefix,
+        scoring_fn: score_all_asian_ssb,
     },
     ContestRule {
         name: "JIDX Contest",
@@ -1353,12 +2395,12 @@ pub const RULES: &[ContestRule] = &[
         scoring_fn: score_rda,
     },
     ContestRule {
-        name: "Marconi Memorial HF",
+        name: "Marconi Memorial HF CW",
         exchange_format: "RST + Serial",
         exchange_fields: &[Rst, Serial],
         bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
-        mult_kind: MultKind::Dxcc,
-        scoring_fn: score_1pt_dxcc,
+        mult_kind: MultKind::DxccPerBand,
+        scoring_fn: score_marconi_memorial,
     },
     ContestRule {
         name: "BARTG HF RTTY",
@@ -1860,10 +2902,11 @@ mod tests {
     fn cqwpx_rtty_does_not_use_cw_ssb_rules() {
         let rtty_profile = ContestProfile::for_id(ContestId::CqWpxRtty);
         assert_eq!(rtty_profile.cabrillo_name, "CQ-WPX-RTTY");
-        assert!(!rtty_profile.id.is_supported());
-        assert!(rtty_profile.scoring_fn.is_none());
+        assert!(rtty_profile.id.is_supported());
+        assert!(rtty_profile.scoring_fn.is_some());
 
-        let qso = make_qso(
+        // CW QSO is rejected by RTTY profile (0 pts, 0 mults).
+        let cw_qso = make_qso(
             "DL1XYZ",
             "20m",
             Some(230),
@@ -1871,30 +2914,36 @@ mod tests {
             Some("EU"),
             Some("001"),
         );
-        let res = rtty_profile.score_qsos(&[qso], 269, 15);
-        assert_eq!(
-            res,
-            Err(ContestError::UnsupportedContestVariant(
-                CQ_WPX_RTTY_NOT_IN_SUPPORTED_CONTEST_PROFILES.to_string()
-            ))
+        assert_eq!(rtty_profile.score_qsos(&[cw_qso], 269, 15), Ok((0, 0, 0)));
+
+        // RTTY QSO on 40m (low band) same continent diff country = 4 pts * 1 prefix = 4.
+        let mut rtty_qso = make_qso(
+            "DL1XYZ",
+            "40m",
+            Some(230),
+            Some(14),
+            Some("EU"),
+            Some("001"),
         );
+        rtty_qso.mode = "RTTY".to_string();
+        assert_eq!(rtty_profile.score_qsos(&[rtty_qso], 269, 15), Ok((4, 1, 4)));
     }
 
     #[test]
     fn cqww_rtty_does_not_use_cw_ssb_rules_if_supported() {
         let rtty_profile = ContestProfile::for_id(ContestId::CqWwRtty);
         assert_eq!(rtty_profile.cabrillo_name, "CQ-WW-RTTY");
-        assert!(!rtty_profile.id.is_supported());
-        assert!(rtty_profile.scoring_fn.is_none());
+        assert!(rtty_profile.id.is_supported());
+        assert!(rtty_profile.scoring_fn.is_some());
 
-        let qso = make_qso("DL1XYZ", "20m", Some(230), Some(14), Some("EU"), Some("14"));
-        let res = rtty_profile.score_qsos(&[qso], 269, 15);
-        assert_eq!(
-            res,
-            Err(ContestError::UnsupportedContestVariant(
-                CQ_WW_RTTY_NOT_IN_SUPPORTED_CONTEST_PROFILES.to_string()
-            ))
-        );
+        // CW QSO is rejected by RTTY profile.
+        let cw_qso = make_qso("DL1XYZ", "20m", Some(230), Some(14), Some("EU"), Some("14"));
+        assert_eq!(rtty_profile.score_qsos(&[cw_qso], 269, 15), Ok((0, 0, 0)));
+
+        // RTTY QSO same continent diff country = 2 pts, 2 mults (zone 14 + DXCC 230) = 4.
+        let mut rtty_qso = make_qso("DL1XYZ", "20m", Some(230), Some(14), Some("EU"), Some("14"));
+        rtty_qso.mode = "RTTY".to_string();
+        assert_eq!(rtty_profile.score_qsos(&[rtty_qso], 269, 15), Ok((2, 2, 4)));
     }
 
     #[test]
