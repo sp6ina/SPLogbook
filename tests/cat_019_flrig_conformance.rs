@@ -488,7 +488,10 @@ async fn flrig_poll_state_propagates_get_ptt_error() {
             fault.len(),
             fault
         );
-        stream.write_all(resp.as_bytes()).await.expect("write fault");
+        stream
+            .write_all(resp.as_bytes())
+            .await
+            .expect("write fault");
     });
 
     let mut client = FlrigClient::new("127.0.0.1", port);
@@ -502,8 +505,8 @@ async fn flrig_poll_state_propagates_get_ptt_error() {
 
 #[tokio::test]
 async fn flrig_backend_disconnect_sends_ptt_off() {
-    use splogbook::cat::flrig::FlrigBackend;
     use splogbook::cat::backend::RigBackend;
+    use splogbook::cat::flrig::FlrigBackend;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -524,7 +527,10 @@ async fn flrig_backend_disconnect_sends_ptt_off() {
             xml1.len(),
             xml1
         );
-        stream.write_all(resp1.as_bytes()).await.expect("write probe");
+        stream
+            .write_all(resp1.as_bytes())
+            .await
+            .expect("write probe");
 
         // 2. disconnect() emergency PTT OFF: rig.set_ptt(0)
         let n = stream.read(&mut buf).await.expect("read disconnect ptt");

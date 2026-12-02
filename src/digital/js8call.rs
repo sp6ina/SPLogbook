@@ -194,15 +194,13 @@ pub fn value_as_u64_hz(val: &serde_json::Value) -> Option<u64> {
     let hz = val
         .as_u64()
         .or_else(|| {
-            val.as_f64()
-                .filter(|f| f.is_finite() && *f > 0.0)
-                .map(|f| {
-                    if f < 1000.0 {
-                        (f * 1_000_000.0).round() as u64
-                    } else {
-                        f.round() as u64
-                    }
-                })
+            val.as_f64().filter(|f| f.is_finite() && *f > 0.0).map(|f| {
+                if f < 1000.0 {
+                    (f * 1_000_000.0).round() as u64
+                } else {
+                    f.round() as u64
+                }
+            })
         })
         .or_else(|| {
             val.as_str()

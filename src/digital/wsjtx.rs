@@ -284,15 +284,15 @@ impl WsjtxMessage {
 /// Obsługuje wszystkie 4 warianty Qt::TimeSpec (0 = LocalTime, 1 = UTC, 2 = OffsetFromUTC, 3 = TimeZone).
 /// Zwraca `(YYYYMMDD, HHMMSS)` w UTC zgodnie ze standardem ADIF i bazą SQLite.
 fn read_qdatetime(rdr: &mut Cursor<&[u8]>) -> Option<(String, String)> {
-    let julian_day = read_i64_be(rdr)?;
-    let ms_since_midnight = read_u32_be(rdr)?;
-    let timespec = read_u8(rdr)?;
     enum Spec {
         Local,
         Utc,
         Offset(i64),
         TimeZone(String),
     }
+    let julian_day = read_i64_be(rdr)?;
+    let ms_since_midnight = read_u32_be(rdr)?;
+    let timespec = read_u8(rdr)?;
     let spec = match timespec {
         0 => Spec::Local,
         1 => Spec::Utc,
@@ -742,15 +742,15 @@ pub struct PeerTable {
 
 impl PeerTable {
     pub fn insert(&mut self, client_id: String, addr: SocketAddr, now: Instant) {
-        if !self.entries.contains_key(&client_id) && self.entries.len() >= MAX_PEERS {
-            if let Some(oldest_key) = self
+        if !self.entries.contains_key(&client_id)
+            && self.entries.len() >= MAX_PEERS
+            && let Some(oldest_key) = self
                 .entries
                 .iter()
                 .min_by_key(|(_, (_, ts))| *ts)
                 .map(|(k, _)| k.clone())
-            {
-                self.entries.remove(&oldest_key);
-            }
+        {
+            self.entries.remove(&oldest_key);
         }
         self.entries.insert(client_id, (addr, now));
     }

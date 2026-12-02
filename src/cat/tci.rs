@@ -283,29 +283,29 @@ impl TciCodec {
                 let parts: Vec<&str> = rest.split(',').collect();
                 if parts.len() < 3 {
                     return Err(RigError::Protocol {
-                        detail: format!("vfo instruction requires at least 3 arguments: '{trimmed}'"),
+                        detail: format!(
+                            "vfo instruction requires at least 3 arguments: '{trimmed}'"
+                        ),
                     });
                 }
-                let receiver =
-                    parts[0]
-                        .trim()
-                        .parse::<u8>()
-                        .map_err(|e| RigError::Protocol {
-                            detail: format!("invalid receiver index in vfo: {e}"),
-                        })?;
+                let receiver = parts[0]
+                    .trim()
+                    .parse::<u8>()
+                    .map_err(|e| RigError::Protocol {
+                        detail: format!("invalid receiver index in vfo: {e}"),
+                    })?;
                 let vfo = parts[1]
                     .trim()
                     .parse::<u8>()
                     .map_err(|e| RigError::Protocol {
                         detail: format!("invalid vfo index in vfo: {e}"),
                     })?;
-                let freq_hz =
-                    parts[2]
-                        .trim()
-                        .parse::<u64>()
-                        .map_err(|e| RigError::Protocol {
-                            detail: format!("invalid frequency in vfo: {e}"),
-                        })?;
+                let freq_hz = parts[2]
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|e| RigError::Protocol {
+                        detail: format!("invalid frequency in vfo: {e}"),
+                    })?;
                 Ok(TciMessage::Vfo {
                     receiver,
                     vfo,
@@ -321,13 +321,12 @@ impl TciCodec {
                         ),
                     });
                 }
-                let receiver =
-                    parts[0]
-                        .trim()
-                        .parse::<u8>()
-                        .map_err(|e| RigError::Protocol {
-                            detail: format!("invalid receiver index in modulation: {e}"),
-                        })?;
+                let receiver = parts[0]
+                    .trim()
+                    .parse::<u8>()
+                    .map_err(|e| RigError::Protocol {
+                        detail: format!("invalid receiver index in modulation: {e}"),
+                    })?;
                 let mode = parts[1].trim().to_uppercase();
                 if mode.is_empty() {
                     return Err(RigError::Protocol {
@@ -340,16 +339,17 @@ impl TciCodec {
                 let parts: Vec<&str> = rest.split(',').collect();
                 if parts.len() < 2 {
                     return Err(RigError::Protocol {
-                        detail: format!("trx instruction requires at least 2 arguments: '{trimmed}'"),
+                        detail: format!(
+                            "trx instruction requires at least 2 arguments: '{trimmed}'"
+                        ),
                     });
                 }
-                let receiver =
-                    parts[0]
-                        .trim()
-                        .parse::<u8>()
-                        .map_err(|e| RigError::Protocol {
-                            detail: format!("invalid receiver index in trx: {e}"),
-                        })?;
+                let receiver = parts[0]
+                    .trim()
+                    .parse::<u8>()
+                    .map_err(|e| RigError::Protocol {
+                        detail: format!("invalid receiver index in trx: {e}"),
+                    })?;
                 let transmitting = parse_tci_bool(parts[1]).ok_or_else(|| RigError::Protocol {
                     detail: format!("invalid boolean in trx instruction: '{trimmed}'"),
                 })?;
@@ -367,13 +367,12 @@ impl TciCodec {
                         ),
                     });
                 }
-                let receiver =
-                    parts[0]
-                        .trim()
-                        .parse::<u8>()
-                        .map_err(|e| RigError::Protocol {
-                            detail: format!("invalid receiver index in split_enable: {e}"),
-                        })?;
+                let receiver = parts[0]
+                    .trim()
+                    .parse::<u8>()
+                    .map_err(|e| RigError::Protocol {
+                        detail: format!("invalid receiver index in split_enable: {e}"),
+                    })?;
                 let enabled = parse_tci_bool(parts[1]).ok_or_else(|| RigError::Protocol {
                     detail: format!("invalid boolean in split_enable: '{trimmed}'"),
                 })?;
@@ -388,13 +387,12 @@ impl TciCodec {
                         ),
                     });
                 }
-                let receiver =
-                    parts[0]
-                        .trim()
-                        .parse::<u8>()
-                        .map_err(|e| RigError::Protocol {
-                            detail: format!("invalid receiver index in rit_enable: {e}"),
-                        })?;
+                let receiver = parts[0]
+                    .trim()
+                    .parse::<u8>()
+                    .map_err(|e| RigError::Protocol {
+                        detail: format!("invalid receiver index in rit_enable: {e}"),
+                    })?;
                 let enabled = parse_tci_bool(parts[1]).ok_or_else(|| RigError::Protocol {
                     detail: format!("invalid boolean in rit_enable: '{trimmed}'"),
                 })?;
@@ -409,20 +407,18 @@ impl TciCodec {
                         ),
                     });
                 }
-                let receiver =
-                    parts[0]
-                        .trim()
-                        .parse::<u8>()
-                        .map_err(|e| RigError::Protocol {
-                            detail: format!("invalid receiver index in rit_offset: {e}"),
-                        })?;
-                let offset_hz =
-                    parts[1]
-                        .trim()
-                        .parse::<i32>()
-                        .map_err(|e| RigError::Protocol {
-                            detail: format!("invalid offset in rit_offset: {e}"),
-                        })?;
+                let receiver = parts[0]
+                    .trim()
+                    .parse::<u8>()
+                    .map_err(|e| RigError::Protocol {
+                        detail: format!("invalid receiver index in rit_offset: {e}"),
+                    })?;
+                let offset_hz = parts[1]
+                    .trim()
+                    .parse::<i32>()
+                    .map_err(|e| RigError::Protocol {
+                        detail: format!("invalid offset in rit_offset: {e}"),
+                    })?;
                 Ok(TciMessage::RitOffset {
                     receiver,
                     offset_hz,
@@ -437,13 +433,12 @@ impl TciCodec {
                         ),
                     });
                 }
-                let receiver =
-                    parts[0]
-                        .trim()
-                        .parse::<u8>()
-                        .map_err(|e| RigError::Protocol {
-                            detail: format!("invalid receiver index in xit_enable: {e}"),
-                        })?;
+                let receiver = parts[0]
+                    .trim()
+                    .parse::<u8>()
+                    .map_err(|e| RigError::Protocol {
+                        detail: format!("invalid receiver index in xit_enable: {e}"),
+                    })?;
                 let enabled = parse_tci_bool(parts[1]).ok_or_else(|| RigError::Protocol {
                     detail: format!("invalid boolean in xit_enable: '{trimmed}'"),
                 })?;
@@ -458,20 +453,18 @@ impl TciCodec {
                         ),
                     });
                 }
-                let receiver =
-                    parts[0]
-                        .trim()
-                        .parse::<u8>()
-                        .map_err(|e| RigError::Protocol {
-                            detail: format!("invalid receiver index in xit_offset: {e}"),
-                        })?;
-                let offset_hz =
-                    parts[1]
-                        .trim()
-                        .parse::<i32>()
-                        .map_err(|e| RigError::Protocol {
-                            detail: format!("invalid offset in xit_offset: {e}"),
-                        })?;
+                let receiver = parts[0]
+                    .trim()
+                    .parse::<u8>()
+                    .map_err(|e| RigError::Protocol {
+                        detail: format!("invalid receiver index in xit_offset: {e}"),
+                    })?;
+                let offset_hz = parts[1]
+                    .trim()
+                    .parse::<i32>()
+                    .map_err(|e| RigError::Protocol {
+                        detail: format!("invalid offset in xit_offset: {e}"),
+                    })?;
                 Ok(TciMessage::XitOffset {
                     receiver,
                     offset_hz,

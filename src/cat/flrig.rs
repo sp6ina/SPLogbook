@@ -1265,13 +1265,6 @@ mod tests {
         ))
     }
 
-    fn ok_bool_response(val: bool) -> String {
-        xmlrpc_response(&format!(
-            "<?xml version=\"1.0\"?><methodResponse><params><param><value><boolean>{}</boolean></value></param></params></methodResponse>",
-            i32::from(val)
-        ))
-    }
-
     /// Dokumentowana odpowiedź `nil` metody o sygnaturze `n:i` (`rig.set_ptt`): FLRig 2.0.00
     /// `XmlRpcServer::generateResponse(resultValue.toXml())` nie emituje wtedy elementu `<value>`.
     fn nil_response() -> String {

@@ -624,8 +624,14 @@ async fn hamlib_proxy_passband_morse_and_dump_state() {
     reader.read_line(&mut line).await.expect("read M");
     assert_eq!(line, "RPRT 0\n");
     assert_eq!(state.read().expect("state").passband_hz, 2400);
-    assert_eq!(rx.recv().await.expect("cmd 1"), RigServerCommand::SetMode("USB".to_string()));
-    assert_eq!(rx.recv().await.expect("cmd 2"), RigServerCommand::SetPassband(2400));
+    assert_eq!(
+        rx.recv().await.expect("cmd 1"),
+        RigServerCommand::SetMode("USB".to_string())
+    );
+    assert_eq!(
+        rx.recv().await.expect("cmd 2"),
+        RigServerCommand::SetPassband(2400)
+    );
 
     // 2. b CQ TEST and \stop_morse must be accepted (RPRT 0).
     w.write_all(b"b CQ TEST\n").await.expect("write b");
@@ -633,13 +639,17 @@ async fn hamlib_proxy_passband_morse_and_dump_state() {
     reader.read_line(&mut line).await.expect("read b");
     assert_eq!(line, "RPRT 0\n");
 
-    w.write_all(b"\\stop_morse\n").await.expect("write stop_morse");
+    w.write_all(b"\\stop_morse\n")
+        .await
+        .expect("write stop_morse");
     line.clear();
     reader.read_line(&mut line).await.expect("read stop_morse");
     assert_eq!(line, "RPRT 0\n");
 
     // 3. \dump_state must return complete v0 protocol fields including TX range & PKTUSB mask.
-    w.write_all(b"\\dump_state\n").await.expect("write dump_state");
+    w.write_all(b"\\dump_state\n")
+        .await
+        .expect("write dump_state");
     let mut dump_lines = Vec::new();
     for _ in 0..24 {
         line.clear();
@@ -651,7 +661,10 @@ async fn hamlib_proxy_passband_morse_and_dump_state() {
     assert_eq!(dump_lines[1], "2", "RIG_MODEL_NETRIGCTL");
     assert!(dump_lines[3].contains("0x3ef"), "RX range includes PKTUSB");
     assert!(dump_lines[5].contains("1800000"), "TX range present");
-    assert!(dump_lines.contains(&"0x40000002".to_string()), "has_get_level");
+    assert!(
+        dump_lines.contains(&"0x40000002".to_string()),
+        "has_get_level"
+    );
 
     w.write_all(b"q\n").await.expect("quit");
     server_handle.abort();
@@ -735,11 +748,8 @@ async fn righub_remove_rig_releases_active_tx() {
     };
     let mut hub = RigHub::new();
     let rig_id = RigId::new("RIG-1").expect("rig id");
-    let (service, mut handle) = RigService::spawn(
-        rig_id.clone(),
-        Box::new(backend),
-        Duration::from_millis(20),
-    );
+    let (service, mut handle) =
+        RigService::spawn(rig_id.clone(), Box::new(backend), Duration::from_millis(20));
     handle.attach_join_handle(tokio::spawn(service.run()));
     hub.register_service(handle).expect("register service");
     hub.set_active_tx_target(RigTarget::rig_only(rig_id.clone()))
@@ -768,7 +778,10 @@ fn tci_case_insensitive_parser_cw_speed_prosigns_and_drive_scaling() {
     use splogbook::cat::tci::{TciCodec, TciMessage};
 
     // Case-insensitive instruction names and READY token.
-    assert_eq!(TciCodec::decode_instruction("READY").expect("READY"), TciMessage::Ready);
+    assert_eq!(
+        TciCodec::decode_instruction("READY").expect("READY"),
+        TciMessage::Ready
+    );
     assert_eq!(
         TciCodec::decode_instruction("VFO:0,0,14074000").expect("VFO upper"),
         TciCodec::decode_instruction("vfo:0,0,14074000").expect("vfo lower")
@@ -822,18 +835,39 @@ async fn winkeyer_ptt_pin_config_lead_tail_and_wk1_status_bit() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     // Wire encoding for <09> PinConfig and <04> PTT Lead/Tail.
-    assert_eq!(WinkeyerProtocol::set_pin_config(true, true), vec![0x09, 0x07]);
-    assert_eq!(WinkeyerProtocol::set_pin_config(false, true), vec![0x09, 0x06]);
-    assert_eq!(WinkeyerProtocol::set_pin_config(true, false), vec![0x09, 0x05]);
+    assert_eq!(
+        WinkeyerProtocol::set_pin_config(true, true),
+        vec![0x09, 0x07]
+    );
+    assert_eq!(
+        WinkeyerProtocol::set_pin_config(false, true),
+        vec![0x09, 0x06]
+    );
+    assert_eq!(
+        WinkeyerProtocol::set_pin_config(true, false),
+        vec![0x09, 0x05]
+    );
     assert_eq!(WinkeyerProtocol::set_ptt_timing(30, 150), vec![0x04, 3, 15]);
-    assert_eq!(WinkeyerProtocol::set_ptt_timing(5000, 5000), vec![0x04, 250, 250]);
+    assert_eq!(
+        WinkeyerProtocol::set_ptt_timing(5000, 5000),
+        vec![0x04, 250, 250]
+    );
 
     // WK1 vs WK2/WK3 bit 3 (0x08) decoding.
     let status_bit3 = WinkeyerStatus(0xCC); // BUSY (0x04) + bit 3 (0x08)
     assert!(status_bit3.is_keydown(false), "WK1 bit 3 is KEYDOWN");
-    assert!(!status_bit3.is_pushbutton(false), "WK1 bit 3 is not pushbutton");
-    assert!(!status_bit3.is_keydown(true), "WK2/WK3 bit 3 is not KEYDOWN");
-    assert!(status_bit3.is_pushbutton(true), "WK2/WK3 bit 3 is pushbutton");
+    assert!(
+        !status_bit3.is_pushbutton(false),
+        "WK1 bit 3 is not pushbutton"
+    );
+    assert!(
+        !status_bit3.is_keydown(true),
+        "WK2/WK3 bit 3 is not KEYDOWN"
+    );
+    assert!(
+        status_bit3.is_pushbutton(true),
+        "WK2/WK3 bit 3 is pushbutton"
+    );
 
     // End-to-end duplex test: initialise sends <09> + <04> and WK1 status 0xCC is not dropped.
     let (host, mut device) = tokio::io::duplex(256);
@@ -852,7 +886,10 @@ async fn winkeyer_ptt_pin_config_lead_tail_and_wk1_status_bit() {
 
     let mut init = [0u8; 11];
     device.read_exact(&mut init).await.expect("init");
-    assert_eq!(init, [0x0E, 0x04, 0x02, 24, 0x01, 6, 0x09, 0x07, 0x04, 4, 12]);
+    assert_eq!(
+        init,
+        [0x0E, 0x04, 0x02, 24, 0x01, 6, 0x09, 0x07, 0x04, 4, 12]
+    );
 
     assert!(handle.send(CwCommand::Send("A".to_string())));
     let mut sent = [0u8; 1];
@@ -976,10 +1013,17 @@ fn wsjtx_clear_encoding_qdatetime_timespecs_and_peer_table_cap() {
     let base = Instant::now();
     for i in 0..(MAX_PEERS + 16) {
         let addr: SocketAddr = format!("127.0.0.1:{}", 10000 + i).parse().expect("addr");
-        table.insert(format!("client-{i}"), addr, base + Duration::from_millis(i as u64));
+        table.insert(
+            format!("client-{i}"),
+            addr,
+            base + Duration::from_millis(i as u64),
+        );
     }
     assert_eq!(table.len(), MAX_PEERS);
-    assert!(table.get("client-0").is_none(), "oldest peer must be evicted");
+    assert!(
+        table.get("client-0").is_none(),
+        "oldest peer must be evicted"
+    );
     assert!(table.get(&format!("client-{}", MAX_PEERS + 15)).is_some());
 }
 
@@ -995,7 +1039,10 @@ async fn js8call_zero_freq_fldigi_tx_rst_and_n1mm_broadcast() {
     assert_eq!(value_as_u64_hz(&serde_json::json!(0.0)), None);
     assert_eq!(value_as_u64_hz(&serde_json::json!(-14078000.0)), None);
     assert_eq!(value_as_u64_hz(&serde_json::json!("0")), None);
-    assert_eq!(value_as_u64_hz(&serde_json::json!(14_078_000)), Some(14_078_000));
+    assert_eq!(
+        value_as_u64_hz(&serde_json::json!(14_078_000)),
+        Some(14_078_000)
+    );
 
     let empty_state = Js8CallState::default();
     let qso_zero = build_qso_from_js8(

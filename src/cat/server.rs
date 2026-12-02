@@ -399,13 +399,8 @@ fn dispatch_command(trimmed: &str, state: &RigState) -> Dispatch {
         "b" | "\\send_morse" => {
             let text = trimmed
                 .split_once(char::is_whitespace)
-                .map(|(_, rest)| rest.trim())
-                .unwrap_or("");
-            if text.is_empty()
-                || text
-                    .bytes()
-                    .any(|b| b < 0x20 || b == 0x7F || b == b';')
-            {
+                .map_or("", |(_, rest)| rest.trim());
+            if text.is_empty() || text.bytes().any(|b| b < 0x20 || b == 0x7F || b == b';') {
                 return Dispatch::rprt(rprt::EINVAL);
             }
             let mut dispatch_result = Dispatch::ok(format!("RPRT {}\n", rprt::OK));

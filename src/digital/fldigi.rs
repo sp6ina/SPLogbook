@@ -149,8 +149,8 @@ impl FldigiClient {
     }
 
     /// Odmawia nieautoryzowanego załączenia TX poza `TxArbiter` (fail-closed).
-    pub async fn tx(&self) -> Result<(), FldigiError> {
-        Err(FldigiError::TxUnauthorized)
+    pub fn tx(&self) -> impl std::future::Future<Output = Result<(), FldigiError>> {
+        std::future::ready(Err(FldigiError::TxUnauthorized))
     }
 
     /// Przełącza FLDIGI w tryb odbioru RX (zawsze dozwolone i bezpieczne).
