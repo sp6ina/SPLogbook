@@ -355,6 +355,16 @@ where
         &WinkeyerProtocol::set_sidetone(settings.sidetone_hz, false),
     )
     .await?;
+    write_all(
+        stream,
+        &WinkeyerProtocol::set_pin_config(settings.line_ptt, settings.sidetone_hz > 0),
+    )
+    .await?;
+    write_all(
+        stream,
+        &WinkeyerProtocol::set_ptt_timing(settings.ptt_lead_ms, settings.ptt_tail_ms),
+    )
+    .await?;
     Ok(version)
 }
 
@@ -437,7 +447,9 @@ where
                                     let _ = events.send(CwEvent::Sent(span));
                                 }
                             }
-                            WinkeyerByte::Status(status) if !status.is_pushbutton() => {
+                            // Sesja pracuje w trybie zgodności WK1 (bez <00><0B> WK2 mode),
+                            // gdzie bit 3 (0x08) to KEYDOWN, a nie bajt stanu przycisków.
+                            WinkeyerByte::Status(status) if !status.is_pushbutton(false) => {
                                 xoff = status.xoff();
                                 let was_busy = busy;
                                 busy = status.busy();
@@ -1121,10 +1133,11 @@ mod tests {
             "Host Open"
         );
         device.write_all(&[31]).await.unwrap();
-        // Tryb z echem, prędkość 24 WPM, sidetone 700 Hz (tabela WK1/WK2: n = 6).
+        // Tryb z echem, prędkość 24 WPM, sidetone 700 Hz (tabela WK1/WK2: n = 6),
+        // PinConfig (Key Out 1 + sidetone, bez PTT = 0x06), PTT Lead/Tail (50/150 ms = 5/15).
         assert_eq!(
-            read_exact(&mut device, 6).await,
-            vec![0x0E, 0x04, 0x02, 24, 0x01, 6]
+            read_exact(&mut device, 11).await,
+            vec![0x0E, 0x04, 0x02, 24, 0x01, 6, 0x09, 0x06, 0x04, 5, 15]
         );
         assert_eq!(ev.next().await, CwEvent::Ready("WinKeyer v31".into()));
 
@@ -1163,7 +1176,7 @@ mod tests {
         let mut ev = Events::new(&handle);
         read_exact(&mut device, 2).await;
         device.write_all(&[23]).await.unwrap();
-        read_exact(&mut device, 6).await;
+        read_exact(&mut device, 11).await;
         ev.next().await;
 
         handle.send(CwCommand::Send("TEST".to_string()));
@@ -1180,7 +1193,7 @@ mod tests {
         let mut ev = Events::new(&handle);
         read_exact(&mut device, 2).await;
         device.write_all(&[31]).await.unwrap();
-        read_exact(&mut device, 6).await;
+        read_exact(&mut device, 11).await;
         ev.next().await;
 
         handle.send(CwCommand::Send("E".repeat(100)));

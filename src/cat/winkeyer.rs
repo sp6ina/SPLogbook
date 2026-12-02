@@ -109,6 +109,27 @@ impl WinkeyerProtocol {
         vec![0x0A]
     }
 
+    /// Rejestr konfiguracji wyjść (`Set PinConfig`: `0x09`, maska).
+    /// Bit 0 (`0x01`) = PTT enable, bit 1 (`0x02`) = sidetone enable, bit 2 (`0x04`) = Key Out 1.
+    pub fn set_pin_config(ptt_enable: bool, sidetone_enable: bool) -> Vec<u8> {
+        let mut cfg = 0x04u8; // Key Out 1 aktywne
+        if sidetone_enable {
+            cfg |= 0x02;
+        }
+        if ptt_enable {
+            cfg |= 0x01;
+        }
+        vec![0x09, cfg]
+    }
+
+    /// Czasy wyprzedzenia i ogona PTT (`Set PTT Lead/Tail`: `0x04`, `lead`, `tail`)
+    /// w jednostkach 10 ms (`0..=250`, tj. 0..2500 ms).
+    pub fn set_ptt_timing(lead_ms: u16, tail_ms: u16) -> Vec<u8> {
+        let lead = (lead_ms / 10).min(250) as u8;
+        let tail = (tail_ms / 10).min(250) as u8;
+        vec![0x04, lead, tail]
+    }
+
     /// Częstotliwość podsłuchu (0x01, n). W trybie WK3: n = 62500 / f dla 500..=4000 Hz.
     /// W trybie WK1/WK2: n = 1..=10 z tabeli 4000 / n Hz (najbliższa wartość).
     pub fn set_sidetone(hz: u16, wk3_mode: bool) -> Vec<u8> {
@@ -188,9 +209,15 @@ impl WinkeyerStatus {
     pub fn busy(self) -> bool {
         self.0 & 0x04 != 0
     }
-    /// W trybie WK2 bit 3 oznacza bajt stanu przycisków, nie status klucza.
-    pub fn is_pushbutton(self) -> bool {
-        self.0 & 0x08 != 0
+    /// W trybie WK1 (`wk2_mode == false`) bit 3 (`0x08`) to `KEYDOWN` (kluczowanie aktywne).
+    /// W trybie WK2/WK3 (`wk2_mode == true`) bit 3 oznacza bajt stanu przycisków, nie `KEYDOWN`.
+    pub fn is_keydown(self, wk2_mode: bool) -> bool {
+        !wk2_mode && (self.0 & 0x08 != 0)
+    }
+    /// W trybie WK2/WK3 (`wk2_mode == true`) bit 3 (`0x08`) oznacza bajt stanu przycisków;
+    /// w trybie WK1 (`wk2_mode == false`) bit 3 to `KEYDOWN`, więc zwraca `false`.
+    pub fn is_pushbutton(self, wk2_mode: bool) -> bool {
+        wk2_mode && (self.0 & 0x08 != 0)
     }
 }
 

@@ -814,3 +814,65 @@ fn tci_case_insensitive_parser_cw_speed_prosigns_and_drive_scaling() {
     assert!((TciCodec::drive_percent_to_watts(100, 5.0) - 5.0).abs() < 0.01);
     assert_eq!(TciCodec::watts_to_drive_percent(2.5, 5.0), 50);
 }
+
+#[tokio::test]
+async fn winkeyer_ptt_pin_config_lead_tail_and_wk1_status_bit() {
+    use splogbook::cat::cw_keyer::{CwCommand, CwEvent, CwKeyerSettings, spawn_winkeyer};
+    use splogbook::cat::winkeyer::{WinkeyerProtocol, WinkeyerStatus};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Wire encoding for <09> PinConfig and <04> PTT Lead/Tail.
+    assert_eq!(WinkeyerProtocol::set_pin_config(true, true), vec![0x09, 0x07]);
+    assert_eq!(WinkeyerProtocol::set_pin_config(false, true), vec![0x09, 0x06]);
+    assert_eq!(WinkeyerProtocol::set_pin_config(true, false), vec![0x09, 0x05]);
+    assert_eq!(WinkeyerProtocol::set_ptt_timing(30, 150), vec![0x04, 3, 15]);
+    assert_eq!(WinkeyerProtocol::set_ptt_timing(5000, 5000), vec![0x04, 250, 250]);
+
+    // WK1 vs WK2/WK3 bit 3 (0x08) decoding.
+    let status_bit3 = WinkeyerStatus(0xCC); // BUSY (0x04) + bit 3 (0x08)
+    assert!(status_bit3.is_keydown(false), "WK1 bit 3 is KEYDOWN");
+    assert!(!status_bit3.is_pushbutton(false), "WK1 bit 3 is not pushbutton");
+    assert!(!status_bit3.is_keydown(true), "WK2/WK3 bit 3 is not KEYDOWN");
+    assert!(status_bit3.is_pushbutton(true), "WK2/WK3 bit 3 is pushbutton");
+
+    // End-to-end duplex test: initialise sends <09> + <04> and WK1 status 0xCC is not dropped.
+    let (host, mut device) = tokio::io::duplex(256);
+    let settings = CwKeyerSettings {
+        line_ptt: true,
+        ptt_lead_ms: 40,
+        ptt_tail_ms: 120,
+        ..CwKeyerSettings::default()
+    };
+    let handle = spawn_winkeyer(host, settings);
+
+    let mut open = [0u8; 2];
+    device.read_exact(&mut open).await.expect("open");
+    assert_eq!(open, [0x00, 0x02]);
+    device.write_all(&[31]).await.expect("version");
+
+    let mut init = [0u8; 11];
+    device.read_exact(&mut init).await.expect("init");
+    assert_eq!(init, [0x0E, 0x04, 0x02, 24, 0x01, 6, 0x09, 0x07, 0x04, 4, 12]);
+
+    assert!(handle.send(CwCommand::Send("A".to_string())));
+    let mut sent = [0u8; 1];
+    device.read_exact(&mut sent).await.expect("text");
+    assert_eq!(&sent, b"A");
+
+    // Send WK1 status with BUSY + KEYDOWN (0xCC), echo 'A', then idle (0xC0).
+    device.write_all(&[0xCC, b'A', 0xC0]).await.expect("status");
+
+    let mut saw_idle = false;
+    for _ in 0..50 {
+        if handle.drain_events().contains(&CwEvent::Idle) {
+            saw_idle = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        saw_idle,
+        "WK1 status byte 0xCC (BUSY+KEYDOWN) must transition busy=true so subsequent 0xC0 emits Idle"
+    );
+    drop(handle);
+}
