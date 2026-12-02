@@ -1440,12 +1440,12 @@ mod tests {
         wait_ready(&hub, &tx_rig).await;
 
         let rx_err = hub
-            .execute_routed(RoutedRigCommand {
-                command_id: RigCommandId(1),
-                target: RigTarget::rig_only(rx_only.clone()),
-                command: RigCommand::SetPtt(true),
-                deadline: tokio::time::Instant::now() + Duration::from_secs(1),
-            })
+            .route_command(RoutedRigCommand::new(
+                RigCommandId::new(1),
+                RigTarget::entire_rig(rx_only.clone()),
+                RigCommand::SetPtt(true),
+                tokio::time::Instant::now() + Duration::from_secs(1),
+            ))
             .await
             .unwrap_err();
         assert!(
@@ -1467,12 +1467,12 @@ mod tests {
 
         // Drugie radio TX-capable w konfiguracji SO2R musi nadal móc wejść na TX bez blokady.
         let tx_res = hub
-            .execute_routed(RoutedRigCommand {
-                command_id: RigCommandId(2),
-                target: RigTarget::rig_only(tx_rig.clone()),
-                command: RigCommand::SetPtt(true),
-                deadline: tokio::time::Instant::now() + Duration::from_secs(1),
-            })
+            .route_command(RoutedRigCommand::new(
+                RigCommandId::new(2),
+                RigTarget::entire_rig(tx_rig.clone()),
+                RigCommand::SetPtt(true),
+                tokio::time::Instant::now() + Duration::from_secs(1),
+            ))
             .await;
         assert!(
             !matches!(

@@ -711,15 +711,16 @@ pub(crate) struct VfoDisplayDigits {
 impl VfoDisplayDigits {
     #[cfg(test)]
     fn format_display(&self) -> String {
+        use std::fmt::Write as _;
         let mut out = String::new();
         if let Some(d10g) = self.ghz_10 {
-            out.push_str(&d10g.to_string());
+            let _ = write!(out, "{d10g}");
         }
         if let Some(d1g) = self.ghz_1 {
-            out.push_str(&d1g.to_string());
-            out.push(' ');
+            let _ = write!(out, "{d1g} ");
         }
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "{}{}{}.{}{}{}.{}{}{}",
             self.mhz_100,
             self.mhz_10,
@@ -730,7 +731,7 @@ impl VfoDisplayDigits {
             self.hz_100,
             self.hz_10,
             self.hz_1
-        ));
+        );
         out
     }
 }

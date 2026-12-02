@@ -9,8 +9,9 @@ use crate::core::contest_multipliers::{
 use crate::core::contest_stats::MultKind;
 use crate::core::exchange::ExchangeField;
 use crate::core::exchange::ExchangeField::{
-    Age, Category, District, Grid, Iota, Name, Qth, Rst, Section, Serial, SerialOrVoivodeship,
-    State, StateOrPower, Time, Year, Zone, ZoneOrHq,
+    Age, CantonOrSerial, Category, District, EaProvinceOrSerial, Grid, Iota, Name, OptionalState,
+    Qth, Rst, Section, Serial, SerialOrVoivodeship, StateOrPower, StateOrZone, Time, Year, Zone,
+    ZoneOrHq,
 };
 use crate::core::qso::QsoRecord;
 use std::collections::HashSet;

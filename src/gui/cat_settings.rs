@@ -704,7 +704,7 @@ fn render_native_model_selector(
                     .clicked()
                 {
                     *model = profile.model_id.to_string();
-                    picked = Some(*profile);
+                    picked = Some(profile);
                 }
             }
         });

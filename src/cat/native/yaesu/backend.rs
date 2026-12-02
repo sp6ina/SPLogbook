@@ -790,6 +790,7 @@ impl RigBackend for YaesuBackend {
                             command: "SetPower",
                         });
                     }
+                    let transport = self.transport.as_mut().ok_or(RigError::NotConnected)?;
                     let max_watts: u16 = match self.profile.model_id {
                         "FTDX101MP" => 200,
                         _ => 100,

@@ -301,7 +301,7 @@ mod tests {
             }),
         };
         let backend = RigBackendFactory::create(&rig).expect("FTX-1 backend creation");
-        assert_eq!(backend.kind(), crate::cat::rig::CatBackendKind::Yaesu);
+        assert_eq!(backend.kind(), crate::cat::backend::CatBackendKind::Yaesu);
     }
 
     #[test]
