@@ -982,3 +982,63 @@ fn wsjtx_clear_encoding_qdatetime_timespecs_and_peer_table_cap() {
     assert!(table.get("client-0").is_none(), "oldest peer must be evicted");
     assert!(table.get(&format!("client-{}", MAX_PEERS + 15)).is_some());
 }
+
+#[tokio::test]
+async fn js8call_zero_freq_fldigi_tx_rst_and_n1mm_broadcast() {
+    use splogbook::digital::fldigi::{FldigiClient, FldigiError, default_rst_for_mode};
+    use splogbook::digital::js8call::{Js8CallState, build_qso_from_js8, value_as_u64_hz};
+    use splogbook::digital::n1mm::{radioinfo_xml, send_broadcast};
+    use tokio::net::UdpSocket;
+
+    // 1. JS8Call: reject <= 0 Hz and return None for qso.freq when freq_hz == 0.
+    assert_eq!(value_as_u64_hz(&serde_json::json!(0)), None);
+    assert_eq!(value_as_u64_hz(&serde_json::json!(0.0)), None);
+    assert_eq!(value_as_u64_hz(&serde_json::json!(-14078000.0)), None);
+    assert_eq!(value_as_u64_hz(&serde_json::json!("0")), None);
+    assert_eq!(value_as_u64_hz(&serde_json::json!(14_078_000)), Some(14_078_000));
+
+    let empty_state = Js8CallState::default();
+    let qso_zero = build_qso_from_js8(
+        &serde_json::json!({ "CALL": "SP6ABC", "FREQ": 0 }),
+        &empty_state,
+    );
+    assert_eq!(qso_zero.freq, None, "0 Hz must produce freq = None");
+
+    let valid_state = Js8CallState {
+        dial_freq_hz: 7_078_000,
+        ..Default::default()
+    };
+    let qso_fallback = build_qso_from_js8(
+        &serde_json::json!({ "CALL": "SP6ABC", "FREQ": 0 }),
+        &valid_state,
+    );
+    assert_eq!(qso_fallback.freq, Some(7.078));
+
+    // 2. fldigi: mode-aware default RST + fail-closed tx().
+    assert_eq!(default_rst_for_mode("USB"), "59");
+    assert_eq!(default_rst_for_mode("LSB"), "59");
+    assert_eq!(default_rst_for_mode("SSB"), "59");
+    assert_eq!(default_rst_for_mode("FM"), "59");
+    assert_eq!(default_rst_for_mode("AM"), "59");
+    assert_eq!(default_rst_for_mode("CW"), "599");
+    assert_eq!(default_rst_for_mode("BPSK31"), "599");
+    assert_eq!(default_rst_for_mode("RTTY"), "599");
+
+    let fldigi = FldigiClient::new("127.0.0.1", 7362);
+    assert_eq!(fldigi.tx().await, Err(FldigiError::TxUnauthorized));
+
+    // 3. N1MM: send_broadcast enables SO_BROADCAST and delivers datagram cleanly on loopback.
+    let rx = UdpSocket::bind("127.0.0.1:0").await.expect("bind udp");
+    let port = rx.local_addr().expect("addr").port();
+    let xml = radioinfo_xml(14_074_000, "USB", "SP6INA", 1);
+    let sent = send_broadcast("127.0.0.1", port, &xml)
+        .await
+        .expect("send_broadcast");
+    assert_eq!(sent, xml.len());
+    let mut buf = vec![0u8; 4096];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(1), rx.recv_from(&mut buf))
+        .await
+        .expect("udp recv timeout")
+        .expect("udp recv");
+    assert_eq!(&buf[..n], xml.as_bytes());
+}

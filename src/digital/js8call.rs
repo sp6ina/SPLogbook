@@ -190,28 +190,33 @@ impl Js8CallClient {
     }
 }
 
-fn value_as_u64_hz(val: &serde_json::Value) -> Option<u64> {
-    val.as_u64()
+pub fn value_as_u64_hz(val: &serde_json::Value) -> Option<u64> {
+    let hz = val
+        .as_u64()
         .or_else(|| {
-            val.as_f64().map(|f| {
-                if f > 0.0 && f < 1000.0 {
-                    (f * 1_000_000.0).round() as u64
-                } else {
-                    f.max(0.0).round() as u64
-                }
-            })
+            val.as_f64()
+                .filter(|f| f.is_finite() && *f > 0.0)
+                .map(|f| {
+                    if f < 1000.0 {
+                        (f * 1_000_000.0).round() as u64
+                    } else {
+                        f.round() as u64
+                    }
+                })
         })
         .or_else(|| {
             val.as_str()
                 .and_then(|s| s.trim().parse::<f64>().ok())
+                .filter(|f| f.is_finite() && *f > 0.0)
                 .map(|f| {
-                    if f > 0.0 && f < 1000.0 {
+                    if f < 1000.0 {
                         (f * 1_000_000.0).round() as u64
                     } else {
-                        f.max(0.0).round() as u64
+                        f.round() as u64
                     }
                 })
-        })
+        })?;
+    (hz > 0).then_some(hz)
 }
 
 /// Przetwarza pojedyncza wiadomość JSON odebrana z API JS8Call.
@@ -307,7 +312,7 @@ fn process_message(
 }
 
 /// Buduje rekord QSO z parametrów wiadomości LOG.QSO z JS8Call
-fn build_qso_from_js8(params: &serde_json::Value, state: &Js8CallState) -> QsoRecord {
+pub fn build_qso_from_js8(params: &serde_json::Value, state: &Js8CallState) -> QsoRecord {
     let now = jiff::Timestamp::now();
     let freq_hz = params
         .get("FREQ")
@@ -407,7 +412,7 @@ fn build_qso_from_js8(params: &serde_json::Value, state: &Js8CallState) -> QsoRe
         mode: "JS8".to_string(),
         qso_date,
         time_on,
-        freq: Some(freq_hz as f64 / 1_000_000.0),
+        freq: (freq_hz > 0).then(|| freq_hz as f64 / 1_000_000.0),
         gridsquare: params
             .get("GRID")
             .and_then(|v| v.as_str())

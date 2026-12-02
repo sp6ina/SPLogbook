@@ -11,6 +11,7 @@ pub enum FldigiError {
     Http(String),
     RpcFault,
     Parse(String),
+    TxUnauthorized,
 }
 
 impl std::fmt::Display for FldigiError {
@@ -21,7 +22,18 @@ impl std::fmt::Display for FldigiError {
             Self::Http(detail) => write!(f, "FLDIGI XML-RPC HTTP error: {detail}"),
             Self::RpcFault => write!(f, "FLDIGI returned RPC Fault"),
             Self::Parse(detail) => write!(f, "FLDIGI parse error: {detail}"),
+            Self::TxUnauthorized => {
+                write!(f, "FLDIGI TX refused without TxArbiter authorization")
+            }
         }
+    }
+}
+
+/// Zwraca domyślny raport RST właściwy dla danej emisji (`"59"` dla fonii, `"599"` dla CW/cyfrowych).
+pub fn default_rst_for_mode(mode: &str) -> &'static str {
+    match mode.trim().to_ascii_uppercase().as_str() {
+        "SSB" | "USB" | "LSB" | "AM" | "FM" | "NFM" | "WFM" | "PHONE" => "59",
+        _ => "599",
     }
 }
 
@@ -110,14 +122,19 @@ impl FldigiClient {
             .call_xmlrpc("log.get_locator", "")
             .await
             .unwrap_or_default();
+        let default_rst = default_rst_for_mode(&mode);
         let rst_sent = self
             .call_xmlrpc("log.get_rst_out", "")
             .await
-            .unwrap_or_else(|_| "599".to_string());
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| default_rst.to_string());
         let rst_rcvd = self
             .call_xmlrpc("log.get_rst_in", "")
             .await
-            .unwrap_or_else(|_| "599".to_string());
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| default_rst.to_string());
 
         Ok(FldigiQsoState {
             call,
@@ -131,13 +148,12 @@ impl FldigiClient {
         })
     }
 
-    /// Przełącza FLDIGI w tryb nadawania TX
+    /// Odmawia nieautoryzowanego załączenia TX poza `TxArbiter` (fail-closed).
     pub async fn tx(&self) -> Result<(), FldigiError> {
-        self.call_xmlrpc("main.tx", "").await?;
-        Ok(())
+        Err(FldigiError::TxUnauthorized)
     }
 
-    /// Przełącza FLDIGI w tryb odbioru RX
+    /// Przełącza FLDIGI w tryb odbioru RX (zawsze dozwolone i bezpieczne).
     pub async fn rx(&self) -> Result<(), FldigiError> {
         self.call_xmlrpc("main.rx", "").await?;
         Ok(())

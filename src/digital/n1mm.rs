@@ -209,6 +209,7 @@ fn band_to_meters(band: &str) -> String {
 pub async fn send_broadcast(host: &str, port: u16, xml: &str) -> std::io::Result<usize> {
     let addr = format!("{host}:{port}");
     let socket = UdpSocket::bind("0.0.0.0:0").await?;
+    socket.set_broadcast(true)?;
     socket.send_to(xml.as_bytes(), &addr).await
 }
 
