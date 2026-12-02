@@ -2272,8 +2272,14 @@ async fn hub_shutdown_unknown_without_rig_releases_all_ptt_capable_rigs() {
 
     hub.shutdown(Duration::from_millis(500)).await.unwrap();
 
-    assert_eq!(*s1.commands.lock().unwrap(), vec![RigCommand::SetPtt(false)]);
-    assert_eq!(*s2.commands.lock().unwrap(), vec![RigCommand::SetPtt(false)]);
+    assert_eq!(
+        *s1.commands.lock().unwrap(),
+        vec![RigCommand::SetPtt(false)]
+    );
+    assert_eq!(
+        *s2.commands.lock().unwrap(),
+        vec![RigCommand::SetPtt(false)]
+    );
 }
 
 #[tokio::test]
