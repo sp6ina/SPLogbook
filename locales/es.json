@@ -1100,6 +1100,7 @@
   "cw.macro_f7_label": "F7 (Número STX)",
   "cw.macro_f8_label": "F8 (Signo de interrogación)",
   "contest.unknown_rules_warning": "⚠ Reglas de concurso desconocidas para el nombre seleccionado: la puntuación NO se calcula según las reglas predeterminadas. Seleccione un concurso de la lista o cree una regla personalizada.",
+  "contest.unverified_rules_warning": "⚠ La puntuación automática para este concurso está desactivada — CLAIMED-SCORE no se exportará a Cabrillo.",
   "contest.exchange_error": "Error de intercambio: {err}",
   "contest.warnings": "Advertencias: {warnings}",
   "contest.qso_saved": "QSO de concurso guardado: {call} ({rst}, {exch})",

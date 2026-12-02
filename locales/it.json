@@ -1100,6 +1100,7 @@
   "cw.macro_f7_label": "F7 (Numero STX)",
   "cw.macro_f8_label": "F8 (Punto interrogativo)",
   "contest.unknown_rules_warning": "⚠ Regole contest sconosciute per il nome selezionato: il punteggio NON è calcolato secondo le regole predefinite. Seleziona un contest dall'elenco o crea una regola personalizzata.",
+  "contest.unverified_rules_warning": "⚠ Il calcolo automatico del punteggio per questo contest è disattivato — CLAIMED-SCORE non verrà esportato in Cabrillo.",
   "contest.exchange_error": "Errore scambio: {err}",
   "contest.warnings": "Avvisi: {warnings}",
   "contest.qso_saved": "QSO contest salvato: {call} ({rst}, {exch})",

@@ -256,6 +256,7 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         custom_contests_len: app.config.custom_contests.len(),
         my_dxcc,
         my_cqzone,
+        my_itu_zone: app.config.station.itu_zone,
         session: app
             .contest
             .session
@@ -331,6 +332,9 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     let mults = scoreboard.mults;
     let total = scoreboard.total;
     let unknown_contest_rule = !is_custom && find_rule(&app.contest.name).is_none();
+    let unverified_contest_rule = !is_custom
+        && !unknown_contest_rule
+        && !crate::core::contest_rules::score_rule_verified(&app.contest.name);
 
     // Prognoza wyniku: obecny wynik + tempo z ostatniej godziny × średnia punktów × mnożniki.
     let avg_points_per_qso = if scoreboard.qsos > 0 {
@@ -377,6 +381,11 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
         if unknown_contest_rule {
             ui.colored_label(palette.danger, tr(key::CONTEST_UNKNOWN_RULES_WARNING, lang));
+        } else if unverified_contest_rule {
+            ui.colored_label(
+                palette.warning,
+                tr(key::CONTEST_UNVERIFIED_RULES_WARNING, lang),
+            );
         }
 
         session_action = render_session_bar(app, ui, lang);
@@ -406,16 +415,25 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                     scoreboard.mults
                 ));
                 ui.separator();
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{}: {}",
-                        tr(key::CONTEST_FINAL_SCORE, lang),
-                        scoreboard.total
-                    ))
-                    .size(16.0)
-                    .strong()
-                    .color(palette.success),
-                );
+                if unverified_contest_rule {
+                    ui.label(
+                        egui::RichText::new(format!("{}: —", tr(key::CONTEST_FINAL_SCORE, lang)))
+                            .size(16.0)
+                            .strong()
+                            .color(palette.text_muted),
+                    );
+                } else {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}: {}",
+                            tr(key::CONTEST_FINAL_SCORE, lang),
+                            scoreboard.total
+                        ))
+                        .size(16.0)
+                        .strong()
+                        .color(palette.success),
+                    );
+                }
             });
 
             cols[1].group(|ui| {
@@ -1157,7 +1175,12 @@ fn exchange_field_label(field: ExchangeField, lang: crate::core::i18n::Language)
         ExchangeField::StateOrPower => key::EXCHANGE_FIELD_STATE_OR_POWER,
         ExchangeField::ItuZone => key::EXCHANGE_FIELD_ITU_ZONE,
         ExchangeField::Grid => key::EXCHANGE_FIELD_GRID,
-        ExchangeField::State => key::EXCHANGE_FIELD_STATE,
+        ExchangeField::State
+        | ExchangeField::OptionalState
+        | ExchangeField::StateOrZone => key::EXCHANGE_FIELD_STATE,
+        ExchangeField::EaProvinceOrSerial | ExchangeField::CantonOrSerial => {
+            key::EXCHANGE_FIELD_DISTRICT
+        }
         ExchangeField::Power => key::EXCHANGE_FIELD_POWER,
         ExchangeField::Age => key::EXCHANGE_FIELD_AGE,
         ExchangeField::Year => key::EXCHANGE_FIELD_YEAR,

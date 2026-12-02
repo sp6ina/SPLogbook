@@ -2191,7 +2191,9 @@ pub fn find_rule(name: &str) -> Option<&'static ContestRule> {
     if let Some(rule) = RULES.iter().find(|r| r.name.eq_ignore_ascii_case(trimmed)) {
         return Some(rule);
     }
-    let canonical = if trimmed.eq_ignore_ascii_case("ARRL International DX") {
+    let canonical = if trimmed.eq_ignore_ascii_case("CQ WPX Contest") {
+        "CQ WPX Contest (CW)"
+    } else if trimmed.eq_ignore_ascii_case("ARRL International DX") {
         "ARRL International DX (CW)"
     } else if trimmed.eq_ignore_ascii_case("King of Spain DX Contest") {
         "King of Spain DX Contest (CW)"
@@ -2232,19 +2234,27 @@ pub const RULES: &[ContestRule] = &[
     },
     ContestRule {
         name: "CQ World Wide DX Contest (RTTY)",
-        exchange_format: "RST + CQ Zone + State/VE",
-        exchange_fields: &[Rst, Zone, State],
+        exchange_format: "RST + CQ Zone + [State/VE]",
+        exchange_fields: &[Rst, Zone, OptionalState],
         bands: &["80m", "40m", "20m", "15m", "10m"],
         mult_kind: MultKind::CqZone,
         scoring_fn: score_cqww_rtty,
     },
     ContestRule {
-        name: "CQ WPX Contest",
+        name: "CQ WPX Contest (CW)",
         exchange_format: "RST + Serial",
         exchange_fields: &[Rst, Serial],
         bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
         mult_kind: MultKind::Prefix,
         scoring_fn: score_wpx_cw,
+    },
+    ContestRule {
+        name: "CQ WPX Contest (SSB)",
+        exchange_format: "RS + Serial",
+        exchange_fields: &[Rst, Serial],
+        bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
+        mult_kind: MultKind::Prefix,
+        scoring_fn: score_wpx_ssb,
     },
     ContestRule {
         name: "CQ WPX RTTY Contest",
@@ -2273,7 +2283,7 @@ pub const RULES: &[ContestRule] = &[
     ContestRule {
         name: "CQ 160-Meter Contest (CW)",
         exchange_format: "RST + State/VE or CQ Zone",
-        exchange_fields: &[Rst, State],
+        exchange_fields: &[Rst, StateOrZone],
         bands: &["160m"],
         mult_kind: MultKind::Dxcc,
         scoring_fn: score_cq160_cw,
@@ -2281,7 +2291,7 @@ pub const RULES: &[ContestRule] = &[
     ContestRule {
         name: "CQ 160-Meter Contest (SSB)",
         exchange_format: "RS + State/VE or CQ Zone",
-        exchange_fields: &[Rst, State],
+        exchange_fields: &[Rst, StateOrZone],
         bands: &["160m"],
         mult_kind: MultKind::Dxcc,
         scoring_fn: score_cq160_ssb,
@@ -2297,7 +2307,7 @@ pub const RULES: &[ContestRule] = &[
     ContestRule {
         name: "Helvetia Contest",
         exchange_format: "RST + Canton / Serial",
-        exchange_fields: &[Rst, State],
+        exchange_fields: &[Rst, CantonOrSerial],
         bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
         mult_kind: MultKind::State,
         scoring_fn: score_helvetia,
@@ -2369,7 +2379,7 @@ pub const RULES: &[ContestRule] = &[
     ContestRule {
         name: "King of Spain DX Contest (CW)",
         exchange_format: "RST + Province / Serial",
-        exchange_fields: &[Rst, State],
+        exchange_fields: &[Rst, EaProvinceOrSerial],
         bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
         mult_kind: MultKind::State,
         scoring_fn: score_king_spain_cw,
@@ -2377,7 +2387,7 @@ pub const RULES: &[ContestRule] = &[
     ContestRule {
         name: "King of Spain DX Contest (SSB)",
         exchange_format: "RS + Province / Serial",
-        exchange_fields: &[Rst, State],
+        exchange_fields: &[Rst, EaProvinceOrSerial],
         bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
         mult_kind: MultKind::State,
         scoring_fn: score_king_spain_ssb,
@@ -2648,11 +2658,7 @@ mod tests {
 
     #[test]
     fn cq_wpx_contest_scoring_and_low_band_doubling() {
-        let rule_idx = RULES
-            .iter()
-            .position(|r| r.name == "CQ WPX Contest")
-            .unwrap();
-        let rule = &RULES[rule_idx];
+        let rule = find_rule("CQ WPX Contest (CW)").unwrap();
 
         // Stacja europejska (Polska: my_dxcc = 269)
         let qsos = vec![
@@ -4199,9 +4205,55 @@ mod s17f_tests {
 
     #[test]
     fn b13_the_state_field_of_other_contests_stays_two_letters() {
-        let r = rule("King of Spain DX Contest");
-        assert!(parse_exchange(r.exchange_fields, "59 MD").is_ok());
-        assert!(parse_exchange(r.exchange_fields, "59 EPA").is_err());
+        assert!(parse_exchange(&[ExchangeField::Rst, ExchangeField::State], "59 MD").is_ok());
+        assert!(parse_exchange(&[ExchangeField::Rst, ExchangeField::State], "59 EPA").is_err());
+    }
+
+    #[test]
+    fn verified_exchange_rules_and_wpx_ssb_selector_parity() {
+        // CQ WPX CW & SSB both selectable in RULES and resolvable via find_rule
+        assert!(RULES.iter().any(|r| r.name == "CQ WPX Contest (CW)"));
+        assert!(RULES.iter().any(|r| r.name == "CQ WPX Contest (SSB)"));
+        assert!(find_rule("CQ WPX Contest (SSB)").is_some());
+        assert!(find_rule("CQ WPX Contest").is_some());
+
+        // 1. CQ WW RTTY: DX without State/VE is valid, W/VE with State/VE is valid
+        let rtty = rule("CQ World Wide DX Contest (RTTY)");
+        assert!(parse_exchange(rtty.exchange_fields, "599 15").is_ok());
+        assert!(parse_exchange(rtty.exchange_fields, "599 05 NY").is_ok());
+        assert!(parse_exchange(rtty.exchange_fields, "599 04 VE3").is_ok());
+
+        // 2. CQ 160m: DX sends CQ zone (1..=40), W/VE sends State/VE
+        let cq160 = rule("CQ 160-Meter Contest (CW)");
+        assert!(parse_exchange(cq160.exchange_fields, "599 15").is_ok());
+        assert!(parse_exchange(cq160.exchange_fields, "599 NY").is_ok());
+        assert!(parse_exchange(cq160.exchange_fields, "599 ON").is_ok());
+        assert!(parse_exchange(cq160.exchange_fields, "599 99").is_err());
+
+        // 3. King of Spain: non-EA serial and all 52 EA provinces incl. single-letter M, B
+        let ea = rule("King of Spain DX Contest (CW)");
+        assert!(parse_exchange(ea.exchange_fields, "599 001").is_ok());
+        assert!(parse_exchange(ea.exchange_fields, "599 M").is_ok());
+        assert!(parse_exchange(ea.exchange_fields, "599 B").is_ok());
+        assert!(parse_exchange(ea.exchange_fields, "599 BA").is_ok());
+        assert!(parse_exchange(ea.exchange_fields, "599 EPA").is_err());
+
+        // 4. Helvetia: HB cantons and non-HB serials
+        let hb = rule("Helvetia Contest");
+        assert!(parse_exchange(hb.exchange_fields, "599 ZH").is_ok());
+        assert!(parse_exchange(hb.exchange_fields, "599 042").is_ok());
+        assert!(parse_exchange(hb.exchange_fields, "599 XX").is_err());
+
+        // 5. All Asian DX: YL age 00 and normal ages
+        let aa = rule("All Asian DX Contest (CW)");
+        assert!(parse_exchange(aa.exchange_fields, "599 00").is_ok());
+        assert!(parse_exchange(aa.exchange_fields, "599 42").is_ok());
+
+        // 6. EU HF Championship: 2-digit license year only
+        let euhf = rule("EU HF Championship");
+        assert!(parse_exchange(euhf.exchange_fields, "599 98").is_ok());
+        assert!(parse_exchange(euhf.exchange_fields, "599 00").is_ok());
+        assert!(parse_exchange(euhf.exchange_fields, "599 1998").is_err());
     }
 
     #[test]

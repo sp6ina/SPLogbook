@@ -1100,6 +1100,7 @@
   "cw.macro_f7_label": "F7 (Numer STX)",
   "cw.macro_f8_label": "F8 (Znak zapytania)",
   "contest.unknown_rules_warning": "⚠ Nieznane reguły kontestu dla wybranej nazwy — wynik NIE jest liczony wg domyślnych reguł. Wybierz kontest z listy lub utwórz regułę niestandardową.",
+  "contest.unverified_rules_warning": "⚠ Automatyczna punktacja dla tego regulaminu jest wyłączona — pole CLAIMED-SCORE nie zostanie wyeksportowane do Cabrillo.",
   "contest.exchange_error": "Błąd wymiany: {err}",
   "contest.warnings": "Ostrzeżenia: {warnings}",
   "contest.qso_saved": "Zapisano QSO zawodów: {call} ({rst}, {exch})",

@@ -31,11 +31,19 @@ pub enum ExchangeField {
     Grid,
     /// Stan/prowincja (2 litery), np. `NY`, `ON`, `DX`.
     State,
+    /// Opcjonalny stan/prowincja US/VE (CQ WW RTTY: DX wysyła tylko strefę CQ).
+    OptionalState,
+    /// Stan/prowincja US/VE LUB strefa CQ 1–40 (CQ 160m: W/VE wysyła stan/prowincję, DX strefę CQ).
+    StateOrZone,
+    /// Prowincja hiszpańska EA (52 kody, w tym 1-literowe `M`, `B`…) LUB numer kolejny (King of Spain).
+    EaProvinceOrSerial,
+    /// Kanton szwajcarski HB (26 kodów) LUB numer kolejny (Helvetia Contest).
+    CantonOrSerial,
     /// Moc nadajnika, np. `100W`, `1KW`, `KW`, `5`.
     Power,
-    /// Wiek operatora.
+    /// Wiek operatora (`00` dla YL w All Asian DX oraz `01..=130`).
     Age,
-    /// Rok uzyskania pierwszej licencji (2 lub 4 cyfry).
+    /// Rok uzyskania pierwszej licencji (2 cyfry `00..=99`, EU HF Championship).
     Year,
     /// Referencja IOTA, np. `EU-115`.
     Iota,
@@ -340,6 +348,10 @@ pub fn format_sent_exchange(fields: &[ExchangeField], rst: &str, serial: u32) ->
             | ExchangeField::ItuZone
             | ExchangeField::Grid
             | ExchangeField::State
+            | ExchangeField::OptionalState
+            | ExchangeField::StateOrZone
+            | ExchangeField::EaProvinceOrSerial
+            | ExchangeField::CantonOrSerial
             | ExchangeField::Power
             | ExchangeField::Age
             | ExchangeField::Year
@@ -389,7 +401,7 @@ impl ExchangeField {
 }
 
 fn field_is_optional(field: ExchangeField) -> bool {
-    matches!(field, ExchangeField::Iota)
+    matches!(field, ExchangeField::Iota | ExchangeField::OptionalState)
 }
 
 fn field_label(field: ExchangeField) -> &'static str {
@@ -402,6 +414,10 @@ fn field_label(field: ExchangeField) -> &'static str {
         ExchangeField::ItuZone => "strefa ITU",
         ExchangeField::Grid => "lokator (grid)",
         ExchangeField::State => "stan/prowincja",
+        ExchangeField::OptionalState => "stan/prowincja (opcjonalnie)",
+        ExchangeField::StateOrZone => "stan/prowincja lub strefa CQ",
+        ExchangeField::EaProvinceOrSerial => "prowincja EA lub numer",
+        ExchangeField::CantonOrSerial => "kanton CH lub numer",
         ExchangeField::Power => "moc",
         ExchangeField::Age => "wiek",
         ExchangeField::Year => "rok licencji",
@@ -524,6 +540,53 @@ fn match_token(field: ExchangeField, token: &str, out: &mut ParsedExchange) -> b
         ExchangeField::State => {
             if is_state(token) {
                 out.state = Some(token.to_string());
+                true
+            } else {
+                false
+            }
+        }
+        ExchangeField::OptionalState => {
+            if let Some(norm) = crate::core::contest_multipliers::normalize_us_ve_mult(token) {
+                out.state = Some(norm.to_string());
+                true
+            } else if is_state(token) {
+                out.state = Some(token.to_string());
+                true
+            } else {
+                false
+            }
+        }
+        ExchangeField::StateOrZone => {
+            if let Some(norm) = crate::core::contest_multipliers::normalize_us_ve_mult(token) {
+                out.state = Some(norm.to_string());
+                true
+            } else if is_state(token) {
+                out.state = Some(token.to_string());
+                true
+            } else if is_zone(token) {
+                out.zone = token.parse::<u32>().ok();
+                true
+            } else {
+                false
+            }
+        }
+        ExchangeField::EaProvinceOrSerial => {
+            if let Some(prov) = crate::core::contest_multipliers::normalize_ea_province(token) {
+                out.state = Some(prov.to_string());
+                true
+            } else if is_digits(token) && token.len() <= 6 {
+                out.serial = token.parse::<u32>().ok();
+                true
+            } else {
+                false
+            }
+        }
+        ExchangeField::CantonOrSerial => {
+            if let Some(canton) = crate::core::contest_multipliers::normalize_hb_canton(token) {
+                out.state = Some(canton.to_string());
+                true
+            } else if is_digits(token) && token.len() <= 6 {
+                out.serial = token.parse::<u32>().ok();
                 true
             } else {
                 false
@@ -721,11 +784,11 @@ fn is_age(token: &str) -> bool {
     if token.is_empty() || token.len() > 3 || !is_digits(token) {
         return false;
     }
-    token.parse::<u32>().is_ok_and(|a| (1..=130).contains(&a))
+    token.parse::<u32>().is_ok_and(|a| a <= 130)
 }
 
 fn is_year(token: &str) -> bool {
-    (token.len() == 2 || token.len() == 4) && is_digits(token)
+    token.len() == 2 && is_digits(token)
 }
 
 fn is_iota(token: &str) -> bool {

@@ -14,6 +14,7 @@ pub struct ContestCacheKey {
     pub custom_contests_len: usize,
     pub my_dxcc: u32,
     pub my_cqzone: u8,
+    pub my_itu_zone: u8,
     /// Identyfikator, początek i koniec sesji zawodów, z której liczony jest wynik.
     pub session: Option<(String, i64, Option<i64>)>,
 }

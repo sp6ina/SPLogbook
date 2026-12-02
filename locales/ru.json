@@ -1100,6 +1100,7 @@
   "cw.macro_f7_label": "F7 (Номер STX)",
   "cw.macro_f8_label": "F8 (Знак вопроса)",
   "contest.unknown_rules_warning": "⚠ Неизвестные правила соревнований для выбранного названия — результат НЕ рассчитывается по стандартным правилам. Выберите контест из списка или создайте пользовательское правило.",
+  "contest.unverified_rules_warning": "⚠ Автоматический подсчёт очков для этого контеста отключён — поле CLAIMED-SCORE не будет экспортировано в Cabrillo.",
   "contest.exchange_error": "Ошибка обмена: {err}",
   "contest.warnings": "Предупреждения: {warnings}",
   "contest.qso_saved": "Связь соревнований сохранена: {call} ({rst}, {exch})",

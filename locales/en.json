@@ -1100,6 +1100,7 @@
   "cw.macro_f7_label": "F7 (STX Serial)",
   "cw.macro_f8_label": "F8 (Question Mark)",
   "contest.unknown_rules_warning": "⚠ Unknown contest rules for selected name — score is NOT calculated by default rules. Select a contest from the list or create a custom rule.",
+  "contest.unverified_rules_warning": "⚠ Automatic scoring for this contest is disabled — CLAIMED-SCORE will not be exported to Cabrillo.",
   "contest.exchange_error": "Exchange error: {err}",
   "contest.warnings": "Warnings: {warnings}",
   "contest.qso_saved": "Contest QSO saved: {call} ({rst}, {exch})",
