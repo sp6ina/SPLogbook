@@ -195,12 +195,7 @@ pub(crate) fn classify_logbook_http_response(
     body: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if !status.is_success() {
-        return Err(format!(
-            "QRZ Logbook błąd HTTP {}: {}",
-            status.as_u16(),
-            body.trim()
-        )
-        .into());
+        return Err(format!("QRZ Logbook błąd HTTP {}: {}", status.as_u16(), body.trim()).into());
     }
     parse_logbook_response(body).map_err(|error| -> Box<dyn std::error::Error + Send + Sync> {
         format!("QRZ Logbook błąd: {error}; odpowiedź: {}", body.trim()).into()
