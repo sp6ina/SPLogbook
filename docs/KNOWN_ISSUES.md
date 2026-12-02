@@ -1113,7 +1113,18 @@ Limitations:
   in `requesting`, `releasing` and `unknown` states as one bounded command. It is refused only
   when another radio owns the transmitter.
 * **CW and the voice keyer are operator paths.** They use the TX arbiter (CW takes a
-  time-bounded lease) and the F-17 input gates, but not F-15. Local keyers and contest macros
-  are being moved onto the same lease; until that is finished, only CAT CW text is covered.
+  time-bounded lease) and the F-17 input gates, but not F-15. Local WinKeyer and DTR keying,
+  contest macros, the CW terminal and CAT CW text all take the same lease before keying; a
+  refused lease sends nothing and shows a warning. Stop and abort are always allowed and
+  release the lease.
 * **Watchdog.** A transmission that lasts longer than three minutes is forced back to RX by
   the rig service, and the hub marks the transmitter state as unknown.
+* **Unverified contest rules are fail-closed.** Sixteen rule sets (ARRL DX, ARRL Field Day,
+  WAE, RSGB IOTA, SAC, EU HF, JIDX, All Asian, URDXC, RDA, OK/OM DX, Marconi, BARTG, NA RTTY
+  Sprint, King of Spain and VHF/UHF) report no points and no `CLAIMED-SCORE`; only SP DX,
+  CQ WW CW/SSB, CQ WPX and IARU HF are scored.
+* **Solar and SOTA sources are disabled.** The HamQTH solar feed returns an explicit
+  unavailable error and the retired SOTA endpoint returns a retired-source error; neither
+  fabricates data or an empty spot list.
+* **Delegated installer rollback can require the operator.** If the updater helper cannot
+  complete a rollback, it reports `ManualInterventionRequired` instead of claiming success.

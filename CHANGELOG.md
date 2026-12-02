@@ -40,6 +40,30 @@ releases are `1.3.0` and `1.2.0`.
   loopback unless multicast is configured.
 - The second SPLogbook instance exits instead of opening the same log.
 - Inno Setup checks the real packed MSI upgrade code.
+- Kenwood control follows the model: TS-590 keeps `MD` (code 9 is FSK-R, 8 is unused), TS-890S
+  and TS-990S use `OM` modes, `TB` split and model-specific power limits, and the TS-990S
+  rejects VFO switching it does not document. KNS LAN sessions on the TS-990S use UTF-16LE.
+- Icom digital modes enable DATA with a two-byte `1A 06` frame only on models that document it;
+  the IC-7610 and IC-7760 use `07 D0`/`07 D1` for main/sub, the S-meter reaches `0241` and
+  CI-V frames up to 1024 bytes are accepted. The IC-706MKIIG keeps transmit, RIT, split and
+  power disabled until hardware validation.
+- Elecraft verifies RX with `TQX;`, sends a 1 s `PING;` keep-alive on K4 TCP, limits K3/K4 power
+  to 110 W and uses the `L` power suffix only on the K4.
+- FlexRadio parses comma-separated `info` fields, maps `PKTUSB`/`PKTLSB` to `DIGU`/`DIGL`,
+  discovers radios for automatic connection and reports two panadapters for the FLEX-6300.
+- ADIF export uses canonical `MODE`/`SUBMODE` pairs (including MFSK, DIGITALVOICE and PSK
+  families), writes QSL dates only for statuses that allow them and normalises `QSL_RCVD=V`.
+- Cabrillo export fails on an unknown band, accepts the full transmitter category list, emits
+  the full `CATEGORY-BAND` list, uses 13/6-character columns and normalises phone reports to
+  `59` while keeping `599` for CW/RY/DG.
+- Contest scoring is fail-closed for the 16 unverified rule sets: they report no points and no
+  `CLAIMED-SCORE`; SP DX, CQ WW CW/SSB, CQ WPX and IARU HF remain active.
+- IARU region presets match the regional plans for 160 m, 17 m, 10 m, 40 m, 60 m, 70 cm and
+  30 m; the band-plan editor starts on the region derived from the station continent.
+- HamQTH solar data and the retired SOTA spot endpoint are disabled with explicit unavailable
+  and retired errors instead of fabricated or empty results.
+- Club Log uploads through `putlogs.php`, HRDLog accepts a structural insert count, and HamQTH,
+  eQSL and Cloudlog no longer retry or follow redirects for credential-bearing uploads.
 
 ---
 

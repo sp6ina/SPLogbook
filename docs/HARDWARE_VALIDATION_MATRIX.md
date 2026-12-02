@@ -123,3 +123,35 @@ Uwagi:
    `#[cfg(test)]`; nie są kompilowane do wersji release, nie są dostępne z GUI/CLI/konfiguracji/
    środowiska i nie ma na nie automatycznego fallbacku
    (`TEST_DOUBLE_PRODUCTION_EXCLUSION_VERIFIED=true`).
+
+## Uzgodnienie z kodem Gate A (stan `release/1.4.0`)
+
+Powyższa tabela jest punktem wyjścia audytu; poniższe pozycje opisują stan faktyczny kodu w HEAD.
+
+- **IC-705:** dokumentacja jest zweryfikowana (CI-V Reference Guide `A7560-8EX-1`, wydanie `-4`
+  odczytane). Status `DOCUMENTATION_NOT_FOUND` nie dotyczy tego modelu i nie jest używany.
+- **Kenwood TS-990S:** `IF` **istnieje** — `P8` jest udokumentowane jako `0: Always 0`
+  (nie potwierdza TX), a `P12` opisuje split; backend nie wyprowadza stanu TX z `IF`.
+  Tryby ustawiane są przez `OM` (Main/Sub), split przez `TB`, a `SetVfo` zwraca `Unsupported`,
+  bo model nie dokumentuje `FR`/`FT`. Sesja KNS LAN używa UTF-16LE (handshake i CAT).
+- **Kenwood TS-590S/SG:** `MD` zachowuje udokumentowane kody: `8` jest nieużywane, `9` to FSK-R;
+  split wyłącza `FR` zgodny z TX VFO. TS-890S/TS-990S mają moc 100/200 W i limity AM 25/50 W,
+  a stan mocy pochodzi z odpowiedzi radia.
+- **Icom IC-706MKIIG:** tabela instrukcji modelu kończy się na komendzie `19`; brak `1C`, `21`,
+  `25` i `14`. Profil ma `ptt: false`, `rit: false`, `split_frequency: false`, `power: false`,
+  a `SetPtt` zwraca `Unsupported` i wysyła **0 bajtów**. Do czasu HIL pozycja pozostaje
+  `HARDWARE_BEHAVIOUR_NOT_VERIFIED`.
+- **Icom (pozostałe):** `07 D0`/`07 D1` dla MAIN/SUB na IC-7610/IC-7760, dwubajtowe `1A 06`
+  (DATA ON `01 01`, DATA OFF `00 00`) tylko dla modeli wspierających, S-meter do `0241`,
+  ramki CI-V do 1024 B, adresy wyłącznie z profilu (bez fallbacku `0x44`/`0x94`).
+- **Yaesu:** `IF` 25/27-znakowe bez wnioskowania TX/SPLIT, `ST`/`FT3` per model, FT-991A
+  odrzuca PSK.
+- **Elecraft:** `TQX;` po `RX;`, keep-alive `PING;` co 1 s na K4 TCP, limit 110 W dla K3/K4,
+  `PCnnn;` bez `L` poza K4.
+- **FlexRadio:** `info` parsowane po przecinkach, `PKTUSB`/`PKTLSB` → `DIGU`/`DIGL`,
+  FLEX-6700R jest odbiornikiem bez TX, FLEX-6300 ma 2 panadaptery, AutoDiscovery korzysta
+  z `discover_radios`.
+
+Wszystkie powyższe zachowania są zweryfikowane wyłącznie programowo (testy jednostkowe i
+integracyjne na mockach). Nie wykonano HIL ani emisji RF: `HARDWARE_BEHAVIOUR_NOT_VERIFIED=true`,
+`REAL_PTT_EXECUTED=false`, `RF_TRANSMISSION_EXECUTED=false`.
