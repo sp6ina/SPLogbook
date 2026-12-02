@@ -428,9 +428,7 @@ impl QslDesignerDialog {
                                 Err(e) => {
                                     log::warn!("Failed to write QSL PDF: {e}");
                                     self.status_message = Some(
-                                        Msg::new(key::EXPORT_ERR_WRITE_FILE)
-                                            .arg("err", e)
-                                            .text(lang),
+                                        Msg::new(key::EXPORT_ERR_SAVE_PDF).arg("err", e).text(lang),
                                     );
                                 }
                             }

@@ -132,7 +132,12 @@ impl JournalManagerDialog {
                                     }
                                     Err(e) => {
                                         log::warn!("Failed to create journal: {e}");
-                                        self.status_message = Some(format!("⚠ {e}"));
+                                        self.status_message = Some(
+                                            crate::core::i18n::Msg::new(
+                                                key::JOURNAL_DATABASE_ERROR,
+                                            )
+                                            .arg("detail", e.to_string()),
+                                        );
                                     }
                                 }
                             }
