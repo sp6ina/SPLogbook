@@ -81,4 +81,20 @@ impl RigModelProfile {
     pub fn supports_baud_rate(&self, baud: u32) -> bool {
         self.supported_baud_rates.contains(&baud)
     }
+
+    /// Maksymalna udokumentowana moc wyjściowa (W) używana do skalowania poziomu CI-V / procentów.
+    pub fn max_power_watts(&self) -> f32 {
+        if !self.capabilities.power {
+            return 0.0;
+        }
+        match self.model_id {
+            "IC-705" | "IC-905" => 10.0,
+            "IC-2730E" => 50.0,
+            "IC-7760" | "FTDX101MP" | "TS-990S" => 200.0,
+            "KX2" => 12.0,
+            "KX3" => 15.0,
+            "K3" | "K3S" | "K4" | "K4D" | "K4HD" => 110.0,
+            _ => 100.0,
+        }
+    }
 }

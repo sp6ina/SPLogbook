@@ -384,6 +384,10 @@ impl IcomCiVBackend {
     }
 
     async fn poll_rf_power(&mut self) -> Result<(), RigError> {
+        let max_w = self.profile.max_power_watts();
+        if max_w <= 0.0 {
+            return Ok(());
+        }
         let frame = self
             .send_query_and_await_reply(
                 command::LEVEL_SET,
@@ -393,7 +397,7 @@ impl IcomCiVBackend {
             )
             .await?;
         if frame.command == command::LEVEL_SET {
-            let watts = IcomCiVCodec::decode_power_watts(&frame.data, 100.0);
+            let watts = IcomCiVCodec::decode_power_watts(&frame.data, max_w);
             self.state.rf_power_watts = watts;
         }
         Ok(())
@@ -585,7 +589,14 @@ impl RigBackend for IcomCiVBackend {
                     }
                 }
                 RigCommand::SetMode { mode, .. } => {
-                    let (code, filter) = IcomCiVCodec::mode_to_code(mode);
+                    let Some((code, filter)) =
+                        IcomCiVCodec::mode_to_code_for_model(self.profile.model_id, mode)
+                    else {
+                        return Err(RigError::Unsupported {
+                            backend: CatBackendKind::IcomCiV,
+                            command: "SetMode",
+                        });
+                    };
                     let mut data = vec![code];
                     if let Some(f) = filter {
                         data.push(f);
@@ -829,7 +840,14 @@ impl RigBackend for IcomCiVBackend {
                     self.state.xit_hz = *hz;
                 }
                 RigCommand::SetPower(watts) => {
-                    let raw_val = ((watts / 100.0).clamp(0.0, 1.0) * 255.0).round() as u16;
+                    if !self.profile.capabilities.power {
+                        return Err(RigError::Unsupported {
+                            backend: CatBackendKind::IcomCiV,
+                            command: "SetPower",
+                        });
+                    }
+                    let max_w = self.profile.max_power_watts().max(1.0);
+                    let raw_val = ((watts / max_w).clamp(0.0, 1.0) * 255.0).round() as u16;
                     let data = IcomCiVCodec::encode_level_bcd_be(raw_val).map_err(|e| {
                         RigError::Protocol {
                             detail: e.to_string(),

@@ -422,8 +422,45 @@ impl IcomCiVCodec {
             "WFM" => (0x06, None),
             "CW-R" | "CWR" => (0x07, Some(0x01)),
             "RTTY-R" | "FSKR" | "FSK-R" => (0x08, Some(0x01)),
+            "PSK" => (0x12, Some(0x01)),
+            "PSK-R" | "PSKR" => (0x13, Some(0x01)),
             "DV" | "D-STAR" => (0x17, None),
+            "DD" => (0x22, None),
             _ => (0x01, Some(0x01)), // USB oraz domyślne cyfrowe
+        }
+    }
+
+    /// Mapuje nazwę emisji na kod CI-V z uwzględnieniem obsługi trybów modelu.
+    ///
+    /// Zwraca `None`, gdy dany model nie obsługuje wskazanego trybu (np. `WFM`, `DV`, `DD`
+    /// na czysto HF-owym IC-7300).
+    pub fn mode_to_code_for_model(model_id: &str, mode: &str) -> Option<(u8, Option<u8>)> {
+        let upper = mode.to_ascii_uppercase();
+        if !Self::supports_mode(model_id, &upper) {
+            return None;
+        }
+        // Na modelach bez natywnego kodu CI-V PSK (0x12/0x13) emisja PSK idzie przez USB + 1A 06 DATA.
+        if matches!(upper.as_str(), "PSK" | "PSK-R" | "PSKR")
+            && !matches!(model_id, "IC-7610" | "IC-7760" | "CUSTOM-ICOM")
+        {
+            return Some((0x01, Some(0x01)));
+        }
+        Some(Self::mode_to_code(&upper))
+    }
+
+    /// Czy model obsługuje wskazany tryb emisji w tabeli CI-V.
+    pub fn supports_mode(model_id: &str, mode: &str) -> bool {
+        match mode.to_ascii_uppercase().as_str() {
+            "WFM" => matches!(
+                model_id,
+                "IC-705" | "IC-706MKIIG" | "IC-R8600" | "CUSTOM-ICOM"
+            ),
+            "DV" | "D-STAR" => matches!(
+                model_id,
+                "IC-705" | "IC-9700" | "IC-905" | "IC-R8600" | "IC-7100" | "CUSTOM-ICOM"
+            ),
+            "DD" => matches!(model_id, "IC-9700" | "IC-905" | "CUSTOM-ICOM"),
+            _ => true,
         }
     }
 
@@ -431,7 +468,7 @@ impl IcomCiVCodec {
     pub fn supports_data_mode(model_id: &str) -> bool {
         matches!(
             model_id,
-            "IC-7300" | "IC-7300MK2" | "IC-705" | "IC-7610" | "IC-9700" | "IC-7760"
+            "IC-7300" | "IC-7300MK2" | "IC-705" | "IC-7610" | "IC-9700" | "IC-7760" | "IC-905"
         )
     }
 
@@ -446,7 +483,10 @@ impl IcomCiVCodec {
             0x06 => "WFM",
             0x07 => "CW-R",
             0x08 => "RTTY-R",
+            0x12 => "PSK",
+            0x13 => "PSK-R",
             0x17 => "DV",
+            0x22 => "DD",
             _ => "USB",
         }
     }

@@ -311,3 +311,96 @@ fn hex(bytes: &[u8]) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
+
+#[test]
+fn icom_profiles_power_scaling_6byte_bcd_and_mode_support() {
+    use splogbook::cat::native::icom::codec::IcomCiVCodec;
+    use splogbook::cat::native::registry::{
+        ICOM_IC705, ICOM_IC2730E, ICOM_IC7300, ICOM_IC7300MK2, ICOM_IC7760, ICOM_IC9700, ICOM_IC905,
+        ICOM_ICR8600, find_profile_by_model,
+    };
+
+    // Profile lookup & default CI-V addresses
+    assert_eq!(
+        find_profile_by_model("IC-7300MK2").and_then(|p| p.default_ci_v_address),
+        Some(0xB6)
+    );
+    assert_eq!(
+        find_profile_by_model("IC-9700").and_then(|p| p.default_ci_v_address),
+        Some(0xA2)
+    );
+    assert_eq!(
+        find_profile_by_model("IC-7760").and_then(|p| p.default_ci_v_address),
+        Some(0xB2)
+    );
+    assert_eq!(
+        find_profile_by_model("IC-905").and_then(|p| p.default_ci_v_address),
+        Some(0xAC)
+    );
+    assert_eq!(
+        find_profile_by_model("IC-R8600").and_then(|p| p.default_ci_v_address),
+        Some(0x96)
+    );
+    assert_eq!(
+        find_profile_by_model("IC-2730E").and_then(|p| p.default_ci_v_address),
+        Some(0x90)
+    );
+
+    // Per-model max power scaling (0..=255 -> watts)
+    assert_eq!(ICOM_IC705.max_power_watts(), 10.0);
+    assert_eq!(ICOM_IC7300.max_power_watts(), 100.0);
+    assert_eq!(ICOM_IC7300MK2.max_power_watts(), 100.0);
+    assert_eq!(ICOM_IC7760.max_power_watts(), 200.0);
+    assert_eq!(ICOM_IC9700.max_power_watts(), 100.0);
+    assert_eq!(ICOM_IC905.max_power_watts(), 10.0);
+    assert_eq!(ICOM_IC2730E.max_power_watts(), 50.0);
+    assert_eq!(ICOM_ICR8600.max_power_watts(), 0.0);
+    assert!(!ICOM_ICR8600.capabilities.ptt);
+    assert!(!ICOM_ICR8600.capabilities.power);
+
+    // 50% of max power -> ~128/255
+    assert_eq!(((5.0 / ICOM_IC705.max_power_watts()) * 255.0).round() as u16, 128);
+    assert_eq!(((100.0 / ICOM_IC7760.max_power_watts()) * 255.0).round() as u16, 128);
+    assert_eq!(((50.0 / ICOM_IC7300.max_power_watts()) * 255.0).round() as u16, 128);
+
+    // 6-byte BCD for IC-905 (10 GHz) vs 5-byte BCD for IC-7300
+    assert_eq!(ICOM_IC905.frequency_bytes, 6);
+    assert_eq!(ICOM_IC7300.frequency_bytes, 5);
+    let bcd_10g = IcomCiVCodec::encode_frequency_bcd(10_368_100_000, ICOM_IC905.frequency_bytes)
+        .expect("10 GHz must fit in 6-byte BCD");
+    assert_eq!(bcd_10g.len(), 6);
+    assert_eq!(
+        IcomCiVCodec::decode_frequency_bcd(&bcd_10g).expect("decode 10 GHz"),
+        10_368_100_000
+    );
+    assert!(
+        IcomCiVCodec::encode_frequency_bcd(10_368_100_000, ICOM_IC7300.frequency_bytes).is_err(),
+        "10 GHz must not silently truncate in 5-byte BCD"
+    );
+
+    // Modes: PSK, PSK-R, DD roundtrip + per-model gating
+    assert_eq!(IcomCiVCodec::mode_to_code("PSK"), (0x12, Some(0x01)));
+    assert_eq!(IcomCiVCodec::mode_to_code("PSK-R"), (0x13, Some(0x01)));
+    assert_eq!(IcomCiVCodec::mode_to_code("DD"), (0x22, None));
+    assert_eq!(IcomCiVCodec::code_to_mode(0x12), "PSK");
+    assert_eq!(IcomCiVCodec::code_to_mode(0x13), "PSK-R");
+    assert_eq!(IcomCiVCodec::code_to_mode(0x22), "DD");
+
+    assert!(IcomCiVCodec::mode_to_code_for_model("IC-7300", "DV").is_none());
+    assert!(IcomCiVCodec::mode_to_code_for_model("IC-7300", "WFM").is_none());
+    assert!(IcomCiVCodec::mode_to_code_for_model("IC-7300", "DD").is_none());
+    assert_eq!(
+        IcomCiVCodec::mode_to_code_for_model("IC-7760", "PSK"),
+        Some((0x12, Some(0x01)))
+    );
+    assert_eq!(
+        IcomCiVCodec::mode_to_code_for_model("IC-9700", "DD"),
+        Some((0x22, None))
+    );
+    assert!(IcomCiVCodec::supports_data_mode("IC-7300MK2"));
+    assert!(IcomCiVCodec::supports_data_mode("IC-7760"));
+    assert!(IcomCiVCodec::supports_data_mode("IC-9700"));
+    assert!(IcomCiVCodec::supports_data_mode("IC-905"));
+    assert!(!IcomCiVCodec::supports_data_mode("IC-R8600"));
+    assert!(!IcomCiVCodec::supports_data_mode("IC-2730E"));
+}

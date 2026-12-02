@@ -163,6 +163,222 @@ pub static ICOM_IC706MKIIG: RigModelProfile = RigModelProfile {
     safe_poll_commands: &["read_freq", "read_mode", "read_smeter"],
 };
 
+/// Icom IC-7300MK2 — nowsza rewizja IC-7300 z własnym adresem CI-V 0xB6.
+pub static ICOM_IC7300MK2: RigModelProfile = RigModelProfile {
+    model_id: "IC-7300MK2",
+    name: "Icom IC-7300MK2",
+    vendor: RigVendor::Icom,
+    default_baud_rate: 115_200,
+    supported_baud_rates: &[4800, 9600, 19200, 38400, 57600, 115_200],
+    default_ci_v_address: Some(0xB6),
+    frequency_bytes: 5,
+    capabilities: RigCapabilities {
+        frequency: true,
+        mode: true,
+        passband: true,
+        split: true,
+        split_frequency: true,
+        ptt: true,
+        vfo: true,
+        rit: true,
+        xit: true,
+        power: true,
+        s_meter: true,
+        spots: false,
+    },
+    extended_capabilities: NativeRigCapabilities {
+        dualwatch: false,
+        main_sub_tracking: false,
+        transceive_broadcast: true,
+        attenuator: true,
+        preamp: true,
+        antenna_select: false,
+        filter_width: true,
+        noise_reduction: true,
+    },
+    safe_poll_commands: &["read_freq", "read_mode", "read_smeter", "read_ptt"],
+};
+
+/// Icom IC-9700 — transceiver VHF/UHF/SHF (144/430/1200 MHz) z adresacją 0xA2 i trybem DD.
+pub static ICOM_IC9700: RigModelProfile = RigModelProfile {
+    model_id: "IC-9700",
+    name: "Icom IC-9700",
+    vendor: RigVendor::Icom,
+    default_baud_rate: 115_200,
+    supported_baud_rates: &[4800, 9600, 19200, 38400, 57600, 115_200],
+    default_ci_v_address: Some(0xA2),
+    frequency_bytes: 5,
+    capabilities: RigCapabilities {
+        frequency: true,
+        mode: true,
+        passband: true,
+        split: true,
+        split_frequency: true,
+        ptt: true,
+        vfo: true,
+        rit: true,
+        xit: true,
+        power: true,
+        s_meter: true,
+        spots: false,
+    },
+    extended_capabilities: NativeRigCapabilities {
+        dualwatch: true,
+        main_sub_tracking: true,
+        transceive_broadcast: true,
+        attenuator: true,
+        preamp: true,
+        antenna_select: false,
+        filter_width: true,
+        noise_reduction: true,
+    },
+    safe_poll_commands: &["read_freq", "read_mode", "read_smeter", "read_ptt"],
+};
+
+/// Icom IC-7760 — dwuodbiornikowy transceiver HF/50MHz o mocy 200 W (adres 0xB2, 07 D0/D1).
+pub static ICOM_IC7760: RigModelProfile = RigModelProfile {
+    model_id: "IC-7760",
+    name: "Icom IC-7760",
+    vendor: RigVendor::Icom,
+    default_baud_rate: 115_200,
+    supported_baud_rates: &[4800, 9600, 19200, 38400, 57600, 115_200],
+    default_ci_v_address: Some(0xB2),
+    frequency_bytes: 5,
+    capabilities: RigCapabilities {
+        frequency: true,
+        mode: true,
+        passband: true,
+        split: true,
+        split_frequency: true,
+        ptt: true,
+        vfo: true,
+        rit: true,
+        xit: true,
+        power: true,
+        s_meter: true,
+        spots: false,
+    },
+    extended_capabilities: NativeRigCapabilities {
+        dualwatch: true,
+        main_sub_tracking: true,
+        transceive_broadcast: true,
+        attenuator: true,
+        preamp: true,
+        antenna_select: true,
+        filter_width: true,
+        noise_reduction: true,
+    },
+    safe_poll_commands: &["read_freq", "read_mode", "read_smeter", "read_ptt"],
+};
+
+/// Icom IC-905 — transceiver VHF/UHF/SHF do 10 GHz (adres 0xAC, 6-bajtowy BCD, moc max 10 W).
+pub static ICOM_IC905: RigModelProfile = RigModelProfile {
+    model_id: "IC-905",
+    name: "Icom IC-905",
+    vendor: RigVendor::Icom,
+    default_baud_rate: 115_200,
+    supported_baud_rates: &[4800, 9600, 19200, 38400, 57600, 115_200],
+    default_ci_v_address: Some(0xAC),
+    frequency_bytes: 6,
+    capabilities: RigCapabilities {
+        frequency: true,
+        mode: true,
+        passband: true,
+        split: true,
+        split_frequency: true,
+        ptt: true,
+        vfo: true,
+        rit: true,
+        xit: true,
+        power: true,
+        s_meter: true,
+        spots: false,
+    },
+    extended_capabilities: NativeRigCapabilities {
+        dualwatch: false,
+        main_sub_tracking: false,
+        transceive_broadcast: true,
+        attenuator: true,
+        preamp: true,
+        antenna_select: false,
+        filter_width: true,
+        noise_reduction: true,
+    },
+    safe_poll_commands: &["read_freq", "read_mode", "read_smeter", "read_ptt"],
+};
+
+/// Icom IC-R8600 — szerokopasmowy odbiornik komunikacyjny (adres 0x96, brak nadajnika).
+pub static ICOM_ICR8600: RigModelProfile = RigModelProfile {
+    model_id: "IC-R8600",
+    name: "Icom IC-R8600",
+    vendor: RigVendor::Icom,
+    default_baud_rate: 115_200,
+    supported_baud_rates: &[4800, 9600, 19200, 38400, 57600, 115_200],
+    default_ci_v_address: Some(0x96),
+    frequency_bytes: 5,
+    capabilities: RigCapabilities {
+        frequency: true,
+        mode: true,
+        passband: true,
+        split: false,
+        split_frequency: false,
+        ptt: false,
+        vfo: true,
+        rit: true,
+        xit: false,
+        power: false,
+        s_meter: true,
+        spots: false,
+    },
+    extended_capabilities: NativeRigCapabilities {
+        dualwatch: false,
+        main_sub_tracking: false,
+        transceive_broadcast: true,
+        attenuator: true,
+        preamp: true,
+        antenna_select: true,
+        filter_width: true,
+        noise_reduction: true,
+    },
+    safe_poll_commands: &["read_freq", "read_mode", "read_smeter"],
+};
+
+/// Icom IC-2730E — mobilny transceiver VHF/UHF FM o mocy 50 W (adres 0x90).
+pub static ICOM_IC2730E: RigModelProfile = RigModelProfile {
+    model_id: "IC-2730E",
+    name: "Icom IC-2730E",
+    vendor: RigVendor::Icom,
+    default_baud_rate: 19200,
+    supported_baud_rates: &[4800, 9600, 19200],
+    default_ci_v_address: Some(0x90),
+    frequency_bytes: 5,
+    capabilities: RigCapabilities {
+        frequency: true,
+        mode: true,
+        passband: false,
+        split: false,
+        split_frequency: false,
+        ptt: true,
+        vfo: true,
+        rit: false,
+        xit: false,
+        power: true,
+        s_meter: true,
+        spots: false,
+    },
+    extended_capabilities: NativeRigCapabilities {
+        dualwatch: true,
+        main_sub_tracking: true,
+        transceive_broadcast: true,
+        attenuator: false,
+        preamp: false,
+        antenna_select: false,
+        filter_width: false,
+        noise_reduction: false,
+    },
+    safe_poll_commands: &["read_freq", "read_mode", "read_smeter", "read_ptt"],
+};
+
 // Referencyjne profile Kenwood PC Control (zweryfikowane z oficjalną dokumentacją Kenwood):
 
 /// Kenwood TS-590S — transceiver HF/50MHz z odbiornikiem o bezpośredniej przemianie (down-conversion) i USB Virtual COM.
@@ -458,8 +674,14 @@ pub static YAESU_FTDX10: RigModelProfile = RigModelProfile {
 /// Wszystkie oficjalnie zarejestrowane profile.
 pub static ALL_PROFILES: &[&RigModelProfile] = &[
     &ICOM_IC7300,
+    &ICOM_IC7300MK2,
     &ICOM_IC7610,
+    &ICOM_IC7760,
     &ICOM_IC705,
+    &ICOM_IC9700,
+    &ICOM_IC905,
+    &ICOM_ICR8600,
+    &ICOM_IC2730E,
     &ICOM_IC706MKIIG,
     &KENWOOD_TS590S,
     &KENWOOD_TS590SG,
@@ -775,9 +997,10 @@ mod tests {
     #[test]
     fn model_lookup_never_shadows_longer_names() {
         // Brak profilu musi oznaczać brak dopasowania, nie krótszy model.
-        assert!(
-            find_profile_by_model("IC-7300MK2").is_none(),
-            "IC-7300MK2 must not resolve to IC-7300"
+        assert_eq!(
+            find_profile_by_model("IC-7300MK2").map(|p| p.model_id),
+            Some("IC-7300MK2"),
+            "IC-7300MK2 must resolve to its own profile, not IC-7300"
         );
         assert!(
             find_profile_by_model("FTDX101D").is_none(),

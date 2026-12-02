@@ -6,7 +6,10 @@
 use crate::cat::native::profile::{NativeRigCapabilities, RigModelProfile, RigVendor};
 use crate::cat::rig::RigCapabilities;
 
-pub use crate::cat::native::registry::{ICOM_IC705, ICOM_IC706MKIIG, ICOM_IC7300, ICOM_IC7610};
+pub use crate::cat::native::registry::{
+    ICOM_IC705, ICOM_IC706MKIIG, ICOM_IC2730E, ICOM_IC7300, ICOM_IC7300MK2, ICOM_IC7610,
+    ICOM_IC7760, ICOM_IC9700, ICOM_IC905, ICOM_ICR8600,
+};
 
 fn canonical_custom_icom_model_id(model: &str) -> &'static str {
     let clean = model.trim().to_ascii_uppercase();
@@ -28,6 +31,7 @@ fn canonical_custom_icom_model_id(model: &str) -> &'static str {
 /// Tworzy profil Icom z domyślnymi parametrami na podstawie nazwy modelu i adresu.
 pub fn create_custom_icom_profile(model: &str, address: u8, baud_rate: u32) -> RigModelProfile {
     let model_id = canonical_custom_icom_model_id(model);
+    let frequency_bytes = if model_id == "IC-905" { 6 } else { 5 };
     RigModelProfile {
         model_id,
         name: if model_id == "CUSTOM-ICOM" {
@@ -39,7 +43,7 @@ pub fn create_custom_icom_profile(model: &str, address: u8, baud_rate: u32) -> R
         default_baud_rate: baud_rate,
         supported_baud_rates: &[1200, 2400, 4800, 9600, 19200, 38400, 57600, 115_200],
         default_ci_v_address: Some(address),
-        frequency_bytes: 5,
+        frequency_bytes,
         capabilities: RigCapabilities {
             frequency: true,
             mode: true,
