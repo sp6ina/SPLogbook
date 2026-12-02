@@ -181,6 +181,8 @@ pub enum RigServiceError {
     ResponseChannelClosed,
     /// Błąd wykonania polecenia przez backend.
     CommandExecutionFailed(String),
+    /// Polecenie nie jest obsługiwane przez backend/profil (0 bajtów wysłanych na port).
+    Unsupported(String),
     /// Pętla aktora uległa panice lub zakończyła się błędem.
     BackendPanic(String),
     /// Usługa jest w trakcie zamykania.
@@ -206,6 +208,7 @@ impl fmt::Display for RigServiceError {
                 write!(f, "kanał odpowiedzi na polecenie został zamknięty")
             }
             Self::CommandExecutionFailed(msg) => write!(f, "błąd wykonania komendy CAT: {msg}"),
+            Self::Unsupported(msg) => write!(f, "komenda CAT nieobsługiwana: {msg}"),
             Self::BackendPanic(msg) => write!(f, "panika w tasku backendu: {msg}"),
             Self::ServiceShuttingDown => write!(f, "usługa sesji jest zamykana"),
             Self::Disconnected => write!(f, "usługa sesji została rozłączona"),
@@ -1065,9 +1068,13 @@ impl RigService {
                     self.rig_id,
                     req.command
                 );
-                let _ = req
-                    .responder
-                    .send(Err(RigServiceError::CommandExecutionFailed(err_str)));
+                let svc_err = match e {
+                    crate::cat::rig::RigError::Unsupported { .. } => {
+                        RigServiceError::Unsupported(err_str)
+                    }
+                    _ => RigServiceError::CommandExecutionFailed(err_str),
+                };
+                let _ = req.responder.send(Err(svc_err));
             }
             Err(_) => {
                 log::warn!(

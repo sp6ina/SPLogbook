@@ -697,18 +697,8 @@ impl RigHub {
             RigCommand::SetPtt(true) => {
                 let request_start = tokio::time::Instant::now();
 
-                // Krok 0: Odrzuć nadawanie na odbiorniku RX-only zanim arbiter wejdzie w Requesting
-                // (brak blokowania TxArbiter stanem Unknown i brak wpływu na drugie radio w SO2R).
+                // Krok 0: Weryfikacja czy radio nie nadaje już zewnętrznie (External TX)
                 let snap = handle.snapshot();
-                if !snap.capabilities.ptt {
-                    return Err(RigHubError::Routing(RoutingError::Unsupported {
-                        rig_id: target_rig,
-                        operation: "SetPtt(true): odbiornik RX-only lub backend bez obsługi PTT"
-                            .to_string(),
-                    }));
-                }
-
-                // Krok 0b: Weryfikacja czy radio nie nadaje już zewnętrznie (External TX)
                 let is_owned_by_target = matches!(
                     self.tx_arbiter.state(),
                     TxArbiterState::Owned { rig_id, .. } if rig_id == &target_rig
@@ -791,6 +781,21 @@ impl RigHub {
                         ));
                         Err(RigHubError::Service(RigServiceError::QueueFull))
                     }
+                    Err(RigServiceError::Unsupported(msg)) => {
+                        // Odbiornik RX-only / brak obsługi PTT: backend nie wysłał żadnych bajtów
+                        // na port, więc cofamy żądanie do Idle zamiast blokować TxArbiter w Unknown.
+                        let _ = self.tx_arbiter.apply_ptt_outcome(
+                            &target_rig,
+                            cmd.command_id,
+                            PttCommandOutcome::Rejected,
+                        );
+                        let _ = self.event_tx.send(RoutedRigEvent::new(
+                            target_rig,
+                            cmd.target.receiver_id,
+                            RigHubEvent::TxArbiterStateChanged(self.tx_arbiter.state().clone()),
+                        ));
+                        Err(RigHubError::Service(RigServiceError::Unsupported(msg)))
+                    }
                     Err(RigServiceError::DeadlineExceeded) => {
                         // Krok 3b: Timeout prowadzi do bezpiecznego stanu Unknown (brak retry!)
                         self.tx_arbiter
@@ -832,17 +837,8 @@ impl RigHub {
                 }
             }
             RigCommand::SetPtt(false) => {
-                let snap = handle.snapshot();
-                if !snap.capabilities.ptt {
-                    return Err(RigHubError::Routing(RoutingError::Unsupported {
-                        rig_id: target_rig,
-                        operation: "SetPtt(false): odbiornik RX-only lub backend bez obsługi PTT"
-                            .to_string(),
-                    }));
-                }
-
                 let release_start = tokio::time::Instant::now();
-                let pre_generation = snap.state_generation;
+                let pre_generation = handle.snapshot().state_generation;
 
                 // Krok 1: zwolnienie właściciela (Owned -> Releasing). Jeżeli arbiter nie ma
                 // właściciela, lecz nadajnik może być załączony (Requesting/Releasing/Unknown),
@@ -1307,6 +1303,12 @@ mod tests {
 
         fn execute<'a>(&'a mut self, cmd: &'a RigCommand) -> BoxFuture<'a, Result<(), RigError>> {
             Box::pin(async move {
+                if !self.ptt_capable && matches!(cmd, RigCommand::SetPtt(_)) {
+                    return Err(RigError::Unsupported {
+                        backend: CatBackendKind::IcomCiV,
+                        command: "SetPtt",
+                    });
+                }
                 self.cmds.lock().unwrap().push(cmd.clone());
                 Ok(())
             })
@@ -1451,9 +1453,9 @@ mod tests {
         assert!(
             matches!(
                 rx_err,
-                RigHubError::Routing(RoutingError::Unsupported { .. })
+                RigHubError::Service(RigServiceError::Unsupported(_))
             ),
-            "RX-only rig must fail cleanly with RoutingError::Unsupported, got {rx_err:?}"
+            "RX-only rig must fail cleanly with RigServiceError::Unsupported, got {rx_err:?}"
         );
         assert_eq!(
             hub.tx_arbiter.state(),

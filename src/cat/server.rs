@@ -156,9 +156,9 @@ pub fn map_cat_error_to_hamlib(err: &crate::cat::runtime::CatRuntimeError) -> Ha
                 RigServiceError::QueueFull | RigServiceError::ExternalTransmitActive => {
                     HamlibErrorCode::BusBusy
                 }
-                RigServiceError::NotReady(_) | RigServiceError::ServiceShuttingDown => {
-                    HamlibErrorCode::FunctionNotAvailable
-                }
+                RigServiceError::NotReady(_)
+                | RigServiceError::ServiceShuttingDown
+                | RigServiceError::Unsupported(_) => HamlibErrorCode::FunctionNotAvailable,
                 RigServiceError::CommandExecutionFailed(_)
                 | RigServiceError::InvalidLifecycleTransition { .. }
                 | RigServiceError::PttStateUnknown => HamlibErrorCode::Rejected,
