@@ -175,9 +175,7 @@ fn spawn_poller(
     if config.sota && !sources.iter().any(|(p, _)| *p == AwardProgram::Sota) {
         let _ = tx.send(AwardSpotEvent::Failed {
             program: AwardProgram::Sota,
-            error: AwardSpotError::Retired(
-                "SOTA public spot API endpoint has been retired".to_string(),
-            ),
+            error: AwardSpotError::Retired("SOTA public spot API endpoint has been retired"),
         });
     }
     tokio::spawn(async move {
