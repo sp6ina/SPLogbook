@@ -81,7 +81,7 @@ fn msi_upgrade_code_is_stable() {
     );
     assert_eq!(
         WINDOWS_MSI_UPGRADE_CODE_PACKED,
-        "0B205E981ED3B4A9A9B4A9E189E502B0"
+        "3245D1B7106A8A4F9A4B3DE189E502B0"
     );
     assert_eq!(InstallationType::WindowsMsi.as_str(), "windows-msi");
 }

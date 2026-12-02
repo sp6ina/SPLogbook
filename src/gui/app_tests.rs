@@ -4528,9 +4528,12 @@ async fn s6_cw_lease_refuses_unknown_and_foreign_transmitter() {
 
     {
         let mut hub = runtime.hub().lock().await;
-        hub.tx_arbiter_mut()
-            .request_tx(&rig_b, crate::cat::routing::RigCommandId::new(1))
-            .unwrap();
+        crate::cat::tx_arbiter::TxArbiter::request_tx(
+            hub.tx_arbiter_mut(),
+            &rig_b,
+            crate::cat::routing::RigCommandId::new(1),
+        )
+        .unwrap();
         hub.tx_arbiter_mut()
             .confirm_tx(&rig_b, crate::cat::routing::RigCommandId::new(1))
             .unwrap();
