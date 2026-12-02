@@ -16,6 +16,60 @@ use std::path::{Path, PathBuf};
 const REMOTE_CATALOG_URL: &str =
     "https://raw.githubusercontent.com/sp6ina/SPLogbook/main/plugins/catalog.json";
 
+/// Dozwolone hosty HTTPS do pobierania wtyczek Marketplace.
+pub const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
+    "github.com",
+    "raw.githubusercontent.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "splogbook.org",
+];
+
+/// Waliduje adres pobierania wtyczki: wyłącznie HTTPS, bez `userinfo@`, bez adresów IP,
+/// wyłącznie na domyślnym porcie 443 i wyłącznie dla hostów z [`ALLOWED_DOWNLOAD_HOSTS`].
+pub fn validate_download_url(raw: &str) -> Result<reqwest::Url, MarketplaceError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(MarketplaceError::MissingDownloadUrl);
+    }
+    let url = reqwest::Url::parse(trimmed)
+        .map_err(|_| MarketplaceError::DisallowedPath(format!("nieprawidłowy URL: {trimmed}")))?;
+    if url.scheme() != "https" {
+        return Err(MarketplaceError::DisallowedPath(format!(
+            "wymagany schemat https://: {trimmed}"
+        )));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(MarketplaceError::DisallowedPath(
+            "niedozwolone dane uwierzytelniające w URL".to_string(),
+        ));
+    }
+    if url.port().is_some() {
+        return Err(MarketplaceError::DisallowedPath(
+            "niedozwolony niestandardowy port w URL".to_string(),
+        ));
+    }
+    let Some(host) = url.host_str() else {
+        return Err(MarketplaceError::DisallowedPath(
+            "brak hosta w URL".to_string(),
+        ));
+    };
+    if host.parse::<std::net::IpAddr>().is_ok() || host.starts_with('[') {
+        return Err(MarketplaceError::DisallowedPath(format!(
+            "niedozwolony adres IP w URL: {host}"
+        )));
+    }
+    if !ALLOWED_DOWNLOAD_HOSTS
+        .iter()
+        .any(|allowed| host.eq_ignore_ascii_case(allowed))
+    {
+        return Err(MarketplaceError::DisallowedPath(format!(
+            "host spoza listy dozwolonych: {host}"
+        )));
+    }
+    Ok(url)
+}
+
 /// Pojedynczy wpis katalogu marketplace.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginCatalogEntry {
@@ -647,9 +701,10 @@ pub async fn fetch_catalog() -> Result<Vec<PluginCatalogEntry>, MarketplaceError
 
 /// Pobiera i parsuje zdalny katalog (bez fallbacku).
 async fn fetch_remote_catalog() -> Result<Vec<PluginCatalogEntry>, MarketplaceError> {
-    let client = crate::core::http::http_client_with_timeout(15);
+    let catalog_url = validate_download_url(REMOTE_CATALOG_URL)?;
+    let client = crate::core::http::http_client_no_redirect(15);
     let resp = client
-        .get(REMOTE_CATALOG_URL)
+        .get(catalog_url)
         .header("User-Agent", crate::core::http::USER_AGENT)
         .send()
         .await
@@ -744,17 +799,35 @@ async fn obtain_source(entry: &PluginCatalogEntry) -> Result<Vec<u8>, Marketplac
         return Ok(source.as_bytes().to_vec());
     }
 
-    if entry.download_url.is_empty() {
-        return Err(MarketplaceError::MissingDownloadUrl);
-    }
-
-    let client = crate::core::http::http_client_with_timeout(60);
-    let resp = client
-        .get(&entry.download_url)
-        .header("User-Agent", crate::core::http::USER_AGENT)
-        .send()
-        .await
-        .map_err(|e| MarketplaceError::FetchCatalog(e.to_string()))?;
+    let mut current_url = validate_download_url(&entry.download_url)?;
+    let client = crate::core::http::http_client_no_redirect(60);
+    let resp = {
+        let mut hops = 0u8;
+        loop {
+            let r = client
+                .get(current_url.clone())
+                .header("User-Agent", crate::core::http::USER_AGENT)
+                .send()
+                .await
+                .map_err(|e| MarketplaceError::FetchCatalog(e.to_string()))?;
+            if r.status().is_redirection() && hops < 3 {
+                let loc = r
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| {
+                        MarketplaceError::DisallowedPath("brak nagłówka Location w przekierowaniu".into())
+                    })?;
+                let next = current_url.join(loc).map_err(|_| {
+                    MarketplaceError::DisallowedPath(format!("nieprawidłowy cel przekierowania: {loc}"))
+                })?;
+                current_url = validate_download_url(next.as_str())?;
+                hops += 1;
+                continue;
+            }
+            break r;
+        }
+    };
 
     if !resp.status().is_success() {
         return Err(MarketplaceError::HttpStatus(resp.status().as_u16()));
