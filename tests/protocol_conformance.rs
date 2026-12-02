@@ -481,3 +481,57 @@ fn yaesu_st_split_8digit_fa_clarifier_offsets_and_modes() {
         Some("DATA-FM")
     );
 }
+
+#[test]
+fn kenwood_rit_offsets_smeter_scales_and_safe_utf16_decode() {
+    use splogbook::cat::native::kenwood::codec::{
+        KenwoodCat, KenwoodCodec, KenwoodCodecError, KenwoodFamily,
+    };
+
+    // RIT/XIT offsets (5-digit Kenwood RU/RD)
+    assert_eq!(
+        KenwoodCat::set_rit_offset_cmds(120),
+        vec!["RC;".to_string(), "RU00120;".to_string()]
+    );
+    assert_eq!(
+        KenwoodCat::set_rit_offset_cmds(-80),
+        vec!["RC;".to_string(), "RD00080;".to_string()]
+    );
+    assert_eq!(KenwoodCat::set_rit_offset_cmds(0), vec!["RC;".to_string()]);
+
+    // S-meter: 0..=30 on TS-590S/SG, 0..=70 on TS-890S/TS-990S
+    let (_, unit_590_full) = KenwoodCat::smeter_to_dbm_and_unit_for_model(KenwoodFamily::Ts590, 30);
+    assert_eq!(unit_590_full, "S9+60dB");
+    let (_, unit_890_s9) = KenwoodCat::smeter_to_dbm_and_unit_for_model(KenwoodFamily::Ts890, 35);
+    assert_eq!(unit_890_s9, "S9");
+    let (_, unit_890_full) = KenwoodCat::smeter_to_dbm_and_unit_for_model(KenwoodFamily::Ts890, 70);
+    assert_eq!(unit_890_full, "S9+60dB");
+    let (_, unit_990_full) = KenwoodCat::smeter_to_dbm_and_unit_for_model(KenwoodFamily::Ts990, 70);
+    assert_eq!(unit_990_full, "S9+60dB");
+
+    // UTF-16LE decoder rejects non-ASCII noise (> 0x7f) and oversize frames instead of stalling
+    let codec = KenwoodCodec::new();
+    let valid_utf16: Vec<u8> = "FA;".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let (frame, consumed) = codec
+        .decode_utf16le_frame(&valid_utf16)
+        .expect("valid utf16")
+        .expect("complete frame");
+    assert_eq!(frame.raw, "FA;");
+    assert_eq!(consumed, 6);
+
+    let noise = [0x80u8, 0x00, b';', 0x00];
+    assert!(matches!(
+        codec.decode_utf16le_frame(&noise),
+        Err(KenwoodCodecError::InvalidUtf8 { .. })
+    ));
+
+    let oversize: Vec<u8> = "A"
+        .repeat(codec.max_frame_len() + 2)
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    assert!(matches!(
+        codec.decode_utf16le_frame(&oversize),
+        Err(KenwoodCodecError::FrameTooLarge { .. })
+    ));
+}

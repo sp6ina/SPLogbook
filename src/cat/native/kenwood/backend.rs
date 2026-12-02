@@ -217,9 +217,18 @@ impl KenwoodBackend {
             }
             "SM" => {
                 if let Some(raw) = KenwoodCat::parse_smeter_resp(&frame.raw) {
-                    let (dbm, unit) = KenwoodCat::smeter_to_dbm_and_unit(raw);
+                    let (dbm, unit) =
+                        KenwoodCat::smeter_to_dbm_and_unit_for_model(self.family(), raw);
                     self.state.s_meter_dbm = dbm;
                     self.state.s_meter_unit = unit;
+                }
+            }
+            "CB" => {
+                let trimmed = frame.raw.trim().trim_end_matches(';');
+                if trimmed == "CB1" {
+                    self.state.vfo = "VFOB".to_string();
+                } else if trimmed == "CB0" {
+                    self.state.vfo = "VFOA".to_string();
                 }
             }
             "FT" | "TB" => {
@@ -372,6 +381,7 @@ impl KenwoodBackend {
                     "FR" => Some("FR;"),
                     "FT" => Some("FT;"),
                     "TB" => Some("TB;"),
+                    "CB" => Some("CB;"),
                     _ => None,
                 };
                 if let Some(query) = getter
@@ -613,6 +623,10 @@ impl KenwoodBackend {
                 || mode.contains("PSK")
                 || mode.contains("RTTY")
                 || mode.contains("FT8")
+                || mode.contains("FT4")
+                || mode.contains("JS8")
+                || mode.contains("DIGI")
+                || mode.contains("FSK")
             {
                 "TX1;"
             } else {
@@ -846,19 +860,15 @@ impl RigBackend for KenwoodBackend {
                     Ok(())
                 }
                 RigCommand::SetVfo(vfo) => {
-                    if !self.family().supports_vfo_command() {
-                        return Err(RigError::Unsupported {
-                            backend: CatBackendKind::Kenwood,
-                            command: "SetVfo",
-                        });
-                    }
                     let vfo_str = vfo.to_ascii_uppercase();
-                    let cmd = if vfo_str.contains('B') {
-                        "FR1;"
+                    let is_sub = vfo_str.contains('B') || vfo_str.contains("SUB");
+                    if self.family() == crate::cat::native::kenwood::codec::KenwoodFamily::Ts990 {
+                        let cmd = if is_sub { "CB1;" } else { "CB0;" };
+                        self.roundtrip_command(cmd, "CB").await?;
                     } else {
-                        "FR0;"
-                    };
-                    self.roundtrip_command(cmd, "FR").await?;
+                        let cmd = if is_sub { "FR1;" } else { "FR0;" };
+                        self.roundtrip_command(cmd, "FR").await?;
+                    }
                     self.state.vfo.clone_from(vfo);
                     Ok(())
                 }
@@ -890,13 +900,33 @@ impl RigBackend for KenwoodBackend {
                 RigCommand::SetRit(hz) => {
                     let cmd = KenwoodCat::set_rit_cmd(*hz != 0);
                     self.roundtrip_command(cmd, "RT").await?;
-                    self.state.rit_hz = *hz;
+                    let utf16 = lan_is_utf16(self.lan_config.as_ref());
+                    for off_cmd in KenwoodCat::set_rit_offset_cmds(*hz) {
+                        if let Some(transport) = self.transport.as_mut() {
+                            let bytes = encode_wire(utf16, &off_cmd);
+                            transport
+                                .write_all(&bytes)
+                                .await
+                                .map_err(|e| e.to_rig_error(CatBackendKind::Kenwood, &endpoint))?;
+                        }
+                    }
+                    self.state.rit_hz = (*hz).clamp(-9999, 9999);
                     Ok(())
                 }
                 RigCommand::SetXit(hz) => {
                     let cmd = KenwoodCat::set_xit_cmd(*hz != 0);
                     self.roundtrip_command(cmd, "XT").await?;
-                    self.state.xit_hz = *hz;
+                    let utf16 = lan_is_utf16(self.lan_config.as_ref());
+                    for off_cmd in KenwoodCat::set_rit_offset_cmds(*hz) {
+                        if let Some(transport) = self.transport.as_mut() {
+                            let bytes = encode_wire(utf16, &off_cmd);
+                            transport
+                                .write_all(&bytes)
+                                .await
+                                .map_err(|e| e.to_rig_error(CatBackendKind::Kenwood, &endpoint))?;
+                        }
+                    }
+                    self.state.xit_hz = (*hz).clamp(-9999, 9999);
                     Ok(())
                 }
                 RigCommand::SetPassband(_) => {
@@ -1032,7 +1062,6 @@ fn encode_wire(utf16: bool, text: &str) -> Vec<u8> {
 ///
 /// Nieparzysty bajt na końcu bufora jest cząstkowym znakiem TCP i pozostaje w buforze.
 /// Zwrócona liczba bajtów do zużycia dotyczy surowego bufora.
-#[allow(clippy::chunks_exact_to_as_chunks)]
 fn decode_wire(
     codec: &KenwoodCodec,
     utf16: bool,
@@ -1041,24 +1070,7 @@ fn decode_wire(
     if !utf16 {
         return codec.decode_frame(buffer);
     }
-    let mut ascii = Vec::with_capacity(buffer.len() / 2);
-    for chunk in buffer.chunks_exact(2) {
-        let unit = u16::from_le_bytes([chunk[0], chunk[1]]);
-        if unit > 0x7f {
-            return Ok(None);
-        }
-        ascii.push(unit as u8);
-        if unit == u16::from(b';') {
-            break;
-        }
-    }
-    if !ascii.ends_with(b";") {
-        return Ok(None);
-    }
-    match codec.decode_frame(&ascii)? {
-        Some((frame, consumed)) => Ok(Some((frame, consumed * 2))),
-        None => Ok(None),
-    }
+    codec.decode_utf16le_frame(buffer)
 }
 
 #[cfg(test)]

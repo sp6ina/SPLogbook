@@ -233,7 +233,6 @@ impl KenwoodLanTransport {
     /// W UTF-16LE bajty są czytane parami; nieparzysta końcówka (cząstkowy znak TCP)
     /// pozostaje w buforze do następnego odczytu. Zwrócona liczba bajtów do zużycia
     /// jest zawsze w skali surowego bufora.
-    #[allow(clippy::chunks_exact_to_as_chunks)]
     fn decode_buffer(
         &self,
         buffer: &[u8],
@@ -242,24 +241,7 @@ impl KenwoodLanTransport {
         if !self.utf16 {
             return self.codec.decode_frame(buffer);
         }
-        let mut ascii = Vec::with_capacity(buffer.len() / 2);
-        for chunk in buffer.chunks_exact(2) {
-            let unit = u16::from_le_bytes([chunk[0], chunk[1]]);
-            if unit > 0x7f {
-                return Ok(None);
-            }
-            ascii.push(unit as u8);
-            if unit == u16::from(b';') {
-                break;
-            }
-        }
-        if !ascii.ends_with(b";") {
-            return Ok(None);
-        }
-        match self.codec.decode_frame(&ascii)? {
-            Some((frame, consumed)) => Ok(Some((frame, consumed * 2))),
-            None => Ok(None),
-        }
+        self.codec.decode_utf16le_frame(buffer)
     }
     async fn handshake(&mut self, config: &KenwoodLanConfig) -> Result<(), RigError> {
         // 1. Wyślij zapytanie o połączenie

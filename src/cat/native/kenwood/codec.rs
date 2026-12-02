@@ -267,6 +267,52 @@ impl KenwoodCodec {
         Self { max_frame_len }
     }
 
+    /// Maksymalny rozmiar ramki w znakach ASCII dla tego kodeka.
+    pub fn max_frame_len(&self) -> usize {
+        self.max_frame_len
+    }
+
+    /// Dekoduje ramkę UTF-16LE (TS-990S KNS LAN), egzekwując limit długości i odrzucając
+    /// bajty spoza ASCII (`> 0x7f`) zamiast blokować dekoder.
+    pub fn decode_utf16le_frame(
+        &self,
+        buffer: &[u8],
+    ) -> Result<Option<(KenwoodFrame, usize)>, KenwoodCodecError> {
+        let max_wire_bytes = self.max_frame_len.saturating_mul(2);
+        let mut ascii = Vec::with_capacity(buffer.len() / 2);
+        for chunk in buffer.as_chunks::<2>().0 {
+            let unit = u16::from_le_bytes(*chunk);
+            if unit > 0x7f {
+                return Err(KenwoodCodecError::InvalidUtf8 {
+                    detail: format!("non-ASCII UTF-16LE code unit 0x{unit:04X}"),
+                });
+            }
+            ascii.push(unit as u8);
+            if unit == u16::from(b';') {
+                break;
+            }
+            if ascii.len() > self.max_frame_len {
+                return Err(KenwoodCodecError::FrameTooLarge {
+                    len: buffer.len(),
+                    max: max_wire_bytes,
+                });
+            }
+        }
+        if !ascii.ends_with(b";") {
+            if buffer.len() > max_wire_bytes {
+                return Err(KenwoodCodecError::FrameTooLarge {
+                    len: buffer.len(),
+                    max: max_wire_bytes,
+                });
+            }
+            return Ok(None);
+        }
+        match self.decode_frame(&ascii)? {
+            Some((frame, consumed)) => Ok(Some((frame, consumed * 2))),
+            None => Ok(None),
+        }
+    }
+
     /// Dekoduje kolejną ramkę z bufora bajtów.
     /// Zwraca `Ok(Some((ramka, liczba_zużytych_bajtów)))` gdy w buforze znajduje się kompletna ramka,
     /// `Ok(None)` gdy bufor nie zawiera jeszcze znaku `;`,
@@ -687,16 +733,47 @@ impl KenwoodCat {
         "AI;"
     }
 
-    /// Konwertuje surową wartość S-metra Kenwood (0..30) na wartość w dBm oraz czytelną etykietę (np. "S9", "S9+20dB").
+    /// Zwraca sekwencję komend czyszczących i ustawiających offset RIT/XIT (±9999 Hz, 5 cyfr).
+    pub fn set_rit_offset_cmds(hz: i32) -> Vec<String> {
+        let clamped = hz.clamp(-9999, 9999);
+        let mut cmds = vec!["RC;".to_string()];
+        if clamped > 0 {
+            cmds.push(format!("RU{clamped:05};"));
+        } else if clamped < 0 {
+            cmds.push(format!("RD{:05};", clamped.unsigned_abs()));
+        }
+        cmds
+    }
+
+    /// Konwertuje surową wartość S-metra Kenwood (0..30 dla TS-590S/SG) na dBm i etykietę.
     pub fn smeter_to_dbm_and_unit(raw: u8) -> (f32, String) {
         if raw <= 15 {
             let s_unit = ((raw as f32 / 15.0) * 9.0).round() as u8;
             let dbm = -127.0 + (s_unit as f32 * 6.0);
             (dbm, format!("S{s_unit}"))
         } else {
-            let over_db = (((raw - 15) as f32 / 15.0) * 60.0).round() as u8;
+            let over_db = (((raw.min(30) - 15) as f32 / 15.0) * 60.0).round() as u8;
             let dbm = -73.0 + over_db as f32;
             (dbm, format!("S9+{over_db}dB"))
+        }
+    }
+
+    /// Konwertuje surową wartość S-metra Kenwood z uwzględnieniem skali rodziny
+    /// (`0..=30` dla TS-590S/SG, `0..=70` dla TS-890S/TS-990S).
+    pub fn smeter_to_dbm_and_unit_for_model(family: KenwoodFamily, raw: u8) -> (f32, String) {
+        match family {
+            KenwoodFamily::Ts590 => Self::smeter_to_dbm_and_unit(raw),
+            KenwoodFamily::Ts890 | KenwoodFamily::Ts990 => {
+                if raw <= 35 {
+                    let s_unit = ((raw as f32 / 35.0) * 9.0).round() as u8;
+                    let dbm = -127.0 + (s_unit as f32 * 6.0);
+                    (dbm, format!("S{s_unit}"))
+                } else {
+                    let over_db = (((raw.min(70) - 35) as f32 / 35.0) * 60.0).round() as u8;
+                    let dbm = -73.0 + over_db as f32;
+                    (dbm, format!("S9+{over_db}dB"))
+                }
+            }
         }
     }
 
