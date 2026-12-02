@@ -304,7 +304,9 @@ impl SpLogApp {
             );
             let qso_clone = qso.clone();
             tokio::spawn(async move {
-                let _ = client.submit_reception_report(&qso_clone).await;
+                if let Err(e) = client.submit_reception_report(&qso_clone).await {
+                    log::warn!("[PSK Reporter] Failed to submit reception report: {e}");
+                }
             });
         }
 

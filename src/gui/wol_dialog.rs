@@ -13,6 +13,7 @@ pub struct WolDialog {
     pub broadcast_ip: String,
     pub port: u16,
     pub status: Option<String>,
+    pub status_is_error: bool,
 }
 
 impl Default for WolDialog {
@@ -29,6 +30,7 @@ impl WolDialog {
             broadcast_ip: "255.255.255.255".to_string(),
             port: 9,
             status: None,
+            status_is_error: false,
         }
     }
 
@@ -71,7 +73,12 @@ impl WolDialog {
 
                 if let Some(ref st) = self.status {
                     ui.add_space(4.0);
-                    ui.label(egui::RichText::new(st).color(palette.success).strong());
+                    let status_color = if self.status_is_error {
+                        palette.danger
+                    } else {
+                        palette.success
+                    };
+                    ui.label(egui::RichText::new(st).color(status_color).strong());
                 }
 
                 ui.add_space(10.0);
@@ -87,6 +94,7 @@ impl WolDialog {
                         let target = format!("{}:{}", self.broadcast_ip, self.port);
                         match WolClient::send_wol(&self.mac_address, Some(&target)) {
                             Ok(()) => {
+                                self.status_is_error = false;
                                 self.status = Some(format!(
                                     "{} -> {}",
                                     tr(key::WOL_SUCCESS, lang),
@@ -94,6 +102,7 @@ impl WolDialog {
                                 ));
                             }
                             Err(e) => {
+                                self.status_is_error = true;
                                 self.status = Some(format!("{} {}", tr(key::WOL_ERROR, lang), e));
                             }
                         }

@@ -1430,10 +1430,6 @@ fn render_rotor_section(app: &mut SpLogApp, ui: &mut egui::Ui, lang: crate::core
                 app.config.rotor_port = p;
             }
         });
-
-        if let Some(ref res) = app.cat.rotor_test_result {
-            ui.colored_label(palette.accent, res);
-        }
     });
 }
 

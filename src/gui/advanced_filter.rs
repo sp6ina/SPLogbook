@@ -189,15 +189,23 @@ impl AdvancedFilterDialog {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .search_qsos_advanced(&filter);
-                        if let Ok(qsos) = found {
-                            self.filtered_count = qsos.len();
-                            self.is_filtered_active = true;
-                            self.status_message = Some(
-                                Msg::new(key::FILTER_MATCHES_FOUND)
-                                    .arg("count", self.filtered_count)
-                                    .text(lang),
-                            );
-                            on_filter_applied(qsos);
+                        match found {
+                            Ok(qsos) => {
+                                self.filtered_count = qsos.len();
+                                self.is_filtered_active = true;
+                                self.status_message = Some(
+                                    Msg::new(key::FILTER_MATCHES_FOUND)
+                                        .arg("count", self.filtered_count)
+                                        .text(lang),
+                                );
+                                on_filter_applied(qsos);
+                            }
+                            Err(e) => {
+                                log::warn!("Advanced filter query failed: {e}");
+                                self.status_message = Some(
+                                    Msg::new(key::EXPORT_ERR_READ_LOG).arg("err", e).text(lang),
+                                );
+                            }
                         }
                     }
 

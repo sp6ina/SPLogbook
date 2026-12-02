@@ -124,9 +124,17 @@ impl JournalManagerDialog {
                                     is_default: false,
                                 };
                                 let db = lock_db(db);
-                                let _ = db.create_journal(&journal);
-                                self.show_create_form = false;
-                                self.reload(&db);
+                                match db.create_journal(&journal) {
+                                    Ok(()) => {
+                                        self.status_message = None;
+                                        self.show_create_form = false;
+                                        self.reload(&db);
+                                    }
+                                    Err(e) => {
+                                        log::warn!("Failed to create journal: {e}");
+                                        self.status_message = Some(format!("⚠ {e}"));
+                                    }
+                                }
                             }
                             if ui.button(tr(key::BTN_CANCEL, lang)).clicked() {
                                 self.show_create_form = false;

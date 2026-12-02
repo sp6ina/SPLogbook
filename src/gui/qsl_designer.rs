@@ -415,14 +415,24 @@ impl QslDesignerDialog {
 
                             let mut warnings = Vec::new();
                             let bytes = doc.save(&PdfSaveOptions::default(), &mut warnings);
-                            if std::fs::write(&path, bytes).is_ok() {
-                                self.status_message = Some(
-                                    Msg::new(key::QSL_PDF_SAVED)
-                                        .arg("pages", doc.pages.len())
-                                        .arg("path", path.display())
-                                        .text(lang),
-                                );
-                                let _ = open::that(&path);
+                            match std::fs::write(&path, bytes) {
+                                Ok(()) => {
+                                    self.status_message = Some(
+                                        Msg::new(key::QSL_PDF_SAVED)
+                                            .arg("pages", doc.pages.len())
+                                            .arg("path", path.display())
+                                            .text(lang),
+                                    );
+                                    let _ = open::that(&path);
+                                }
+                                Err(e) => {
+                                    log::warn!("Failed to write QSL PDF: {e}");
+                                    self.status_message = Some(
+                                        Msg::new(key::EXPORT_ERR_WRITE_FILE)
+                                            .arg("err", e)
+                                            .text(lang),
+                                    );
+                                }
                             }
                         }
                     }

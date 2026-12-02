@@ -444,7 +444,12 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             .on_hover_text(tr(key::QSO_STOP_RECORDING_TOOLTIP, lang))
             .clicked()
             {
-                let _ = crate::media::audio_recorder::AudioRecorder::stop_recording();
+                if let Err(e) = crate::media::audio_recorder::AudioRecorder::stop_recording() {
+                    log::warn!("Failed to stop audio recording: {e}");
+                    app.gui
+                        .chrome
+                        .push_status_toast(crate::gui::state::ToastSeverity::Error, e.to_string());
+                }
             }
         } else if side_button(
             ui,
@@ -453,7 +458,12 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         .on_hover_text(tr(key::QSO_START_RECORDING_TOOLTIP, lang))
         .clicked()
         {
-            let _ = crate::media::audio_recorder::AudioRecorder::start_recording();
+            if let Err(e) = crate::media::audio_recorder::AudioRecorder::start_recording() {
+                log::warn!("Failed to start audio recording: {e}");
+                app.gui
+                    .chrome
+                    .push_status_toast(crate::gui::state::ToastSeverity::Error, e.to_string());
+            }
         }
         field_responses.push(comment_resp.clone());
     });

@@ -193,6 +193,7 @@ fn transmit_message(msg: &VoiceKeyerMessage, app: &mut SpLogApp) {
         .map(|t| t.rig_id.clone())
         .or_else(|| snap.active_rx.as_ref().map(|r| r.rig_id.clone()));
     let rt = app.cat.runtime.clone();
+    let notices = app.runtime.notice_sender();
 
     let msg_clone = msg.clone();
     tokio::spawn(async move {
@@ -204,10 +205,24 @@ fn transmit_message(msg: &VoiceKeyerMessage, app: &mut SpLogApp) {
                 Ok(()) => {
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                     let m2 = msg_clone.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
+                    match tokio::task::spawn_blocking(move || {
                         crate::media::voice_keyer::play_message(&m2)
                     })
-                    .await;
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            log::warn!("VoiceKeyer playback failed: {e}");
+                            notices.send(
+                                crate::gui::state::ToastSeverity::Error,
+                                crate::core::i18n::Msg::new(
+                                    crate::core::i18n::key::PLUGIN_VOICE_REFUSED,
+                                )
+                                .arg("err", e.to_string()),
+                            );
+                        }
+                        Err(e) => log::warn!("VoiceKeyer playback task failed: {e}"),
+                    }
                     if let Err(error) = rt
                         .release_tx_confirmed(
                             rig_id.clone(),
@@ -225,9 +240,20 @@ fn transmit_message(msg: &VoiceKeyerMessage, app: &mut SpLogApp) {
             }
         } else if !key_ptt {
             let m2 = msg_clone.clone();
-            let _ =
-                tokio::task::spawn_blocking(move || crate::media::voice_keyer::play_message(&m2))
-                    .await;
+            match tokio::task::spawn_blocking(move || crate::media::voice_keyer::play_message(&m2))
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    log::warn!("VoiceKeyer playback failed: {e}");
+                    notices.send(
+                        crate::gui::state::ToastSeverity::Error,
+                        crate::core::i18n::Msg::new(crate::core::i18n::key::PLUGIN_VOICE_REFUSED)
+                            .arg("err", e.to_string()),
+                    );
+                }
+                Err(e) => log::warn!("VoiceKeyer playback task failed: {e}"),
+            }
         }
     });
 }
@@ -236,21 +262,39 @@ fn transmit_message(msg: &VoiceKeyerMessage, app: &mut SpLogApp) {
 fn toggle_recording(app: &mut SpLogApp, idx: usize) {
     if app.voice_keyer.recording == Some(idx) {
         let rec_dir = crate::media::voice_keyer::recordings_dir();
-        if let Some(parent) = rec_dir.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        if let Err(e) = std::fs::create_dir_all(&rec_dir) {
+            log::warn!("Failed to create voice keyer recordings dir: {e}");
+            app.gui
+                .chrome
+                .push_status_toast(crate::gui::state::ToastSeverity::Error, e.to_string());
+            app.voice_keyer.recording = None;
+            return;
         }
         let path = rec_dir.join(format!("f{}.wav", idx + 1));
-        if let Ok(saved) = crate::media::audio_recorder::AudioRecorder::stop_and_save(&path) {
-            if let Some(msg) = app.config.voice_keyer_messages.get_mut(idx) {
-                msg.wav_path = Some(saved.to_string_lossy().to_string());
+        match crate::media::audio_recorder::AudioRecorder::stop_and_save(&path) {
+            Ok(saved) => {
+                if let Some(msg) = app.config.voice_keyer_messages.get_mut(idx) {
+                    msg.wav_path = Some(saved.to_string_lossy().to_string());
+                }
+                app.save_station_config();
             }
-            app.save_station_config();
+            Err(e) => {
+                log::warn!("Failed to save voice keyer recording: {e}");
+                app.gui
+                    .chrome
+                    .push_status_toast(crate::gui::state::ToastSeverity::Error, e.to_string());
+            }
         }
         app.voice_keyer.recording = None;
     } else {
         match crate::media::audio_recorder::AudioRecorder::start_recording() {
             Ok(()) => app.voice_keyer.recording = Some(idx),
-            Err(e) => log::warn!("Failed to start recording: {e}"),
+            Err(e) => {
+                log::warn!("Failed to start recording: {e}");
+                app.gui
+                    .chrome
+                    .push_status_toast(crate::gui::state::ToastSeverity::Error, e.to_string());
+            }
         }
     }
 }
