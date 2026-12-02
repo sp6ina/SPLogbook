@@ -1178,3 +1178,80 @@ fn real_release_archive_self_update() {
         panic!("FAIL-CLOSED: unknown release archive type: {name}");
     }
 }
+
+#[test]
+fn portable_zip_interrupted_journal_is_reported_and_cleared_on_success() {
+    use splogbook::cloud::updater::{
+        HelperOperationJournal, HelperResultCategory, OPERATION_JOURNAL_FILENAME,
+        OperationJournalEntry, OperationType, UpdateStateId, WindowsHelperExitCode,
+        WindowsHelperResult,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let attempt_id = uuid::Uuid::new_v4();
+
+    let mut journal = HelperOperationJournal::new(attempt_id);
+    journal.entries.push(OperationJournalEntry {
+        index: 0,
+        operation: OperationType::Replace,
+        relative_path: "SPLogbook.exe".to_string(),
+        backup_performed: true,
+        apply_performed: true,
+        rollback_performed: false,
+    });
+    journal
+        .save_to_path(&root.join(OPERATION_JOURNAL_FILENAME))
+        .expect("save interrupted journal");
+
+    // Brak .update_helper_result.json: przerwany dziennik Portable ZIP musi być wykryty.
+    let outcome = consume_update_result_on_startup(root)
+        .expect("consume interrupted journal")
+        .expect("must report interrupted portable update");
+    assert!(!outcome.was_success);
+    assert_eq!(outcome.attempt_id, attempt_id);
+    assert_eq!(
+        outcome.result_category,
+        HelperResultCategory::ManualInterventionRequired
+    );
+    assert_eq!(
+        outcome.exit_code,
+        WindowsHelperExitCode::ManualInterventionRequired.as_i32()
+    );
+    assert!(
+        outcome
+            .sanitized_diagnostic_summary
+            .contains(&attempt_id.to_string()),
+        "summary must include attempt id: {}",
+        outcome.sanitized_diagnostic_summary
+    );
+
+    // Po potwierdzonym sukcesie dziennik musi zostać usunięty.
+    let result = WindowsHelperResult {
+        schema_version: 1,
+        attempt_id,
+        plan_digest: "deadbeef".to_string(),
+        result_category: HelperResultCategory::Success,
+        exit_code: WindowsHelperExitCode::Success.as_i32(),
+        final_update_state: UpdateStateId::Committed,
+        rollback_attempted: false,
+        rollback_succeeded: false,
+        helper_engine: "windows_portable_zip".to_string(),
+        completed_at_utc: "2026-12-02T10:00:00Z".to_string(),
+        sanitized_diagnostic_summary: "ok".to_string(),
+    };
+    fs::write(
+        root.join(".update_helper_result.json"),
+        serde_json::to_vec(&result).unwrap(),
+    )
+    .unwrap();
+
+    let ok_outcome = consume_update_result_on_startup(root)
+        .expect("consume success result")
+        .expect("must return success outcome");
+    assert!(ok_outcome.was_success);
+    assert!(
+        !root.join(OPERATION_JOURNAL_FILENAME).exists(),
+        "stale update journal must be removed after a successful update"
+    );
+}

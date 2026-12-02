@@ -6272,6 +6272,7 @@ fn consume_delegated_transaction_on_startup_with_env(
             if health_proof.exists() {
                 let _ = std::fs::remove_file(&health_proof);
             }
+            let _ = std::fs::remove_file(installation_root.join(OPERATION_JOURNAL_FILENAME));
             cleanup_orphaned_attempt_lock(&state_dir, tx.attempt_id);
 
             Ok(Some(UpdateStartupOutcome {
@@ -6320,6 +6321,81 @@ fn consume_delegated_transaction_on_startup_with_env(
     }
 }
 
+/// Wykrywa przerwany dziennik operacji pomocnika (`OPERATION_JOURNAL_FILENAME`)
+/// dla aktualizacji `WindowsPortableZip`, gdy pomocnik zakończył się przed zapisaniem
+/// `.update_helper_result.json`.
+fn consume_interrupted_portable_journal_on_startup(
+    installation_root: &Path,
+) -> Result<Option<UpdateStartupOutcome>, UpdaterError> {
+    let journal_path = installation_root.join(OPERATION_JOURNAL_FILENAME);
+    if !journal_path.exists() {
+        return Ok(None);
+    }
+
+    let meta = std::fs::symlink_metadata(&journal_path).map_err(|e| {
+        UpdaterError::Io(format!(
+            "Nie można odczytać metadanych dziennika pomocnika: {e}"
+        ))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(UpdaterError::SafetyGate(
+            "Dziennik operacji pomocnika nie może być dowiązaniem symbolicznym".to_string(),
+        ));
+    }
+
+    let Some(summary) = interrupted_helper_journal_summary(installation_root) else {
+        return Ok(None);
+    };
+    let journal = HelperOperationJournal::load_from_path(&journal_path)?;
+    let attempt_id = journal.attempt_id;
+
+    let mut plan_digest = String::new();
+    let tx_path = installation_root.join(TRANSACTION_FILE_NAME);
+    if tx_path.exists()
+        && std::fs::symlink_metadata(&tx_path)
+            .map(|m| !m.file_type().is_symlink())
+            .unwrap_or(false)
+        && let Ok(raw_tx) = std::fs::read(&tx_path)
+    {
+        let clean_tx = if raw_tx.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            &raw_tx[3..]
+        } else {
+            &raw_tx[..]
+        };
+        if let Ok(mut tx) = serde_json::from_slice::<UpdateTransaction>(clean_tx) {
+            if let Some(ref digest) = tx.plan_digest {
+                plan_digest.clone_from(digest);
+            }
+            if matches!(
+                tx.current_state,
+                UpdateStateId::Applying
+                    | UpdateStateId::LaunchingCandidate
+                    | UpdateStateId::AwaitingHealth
+            ) {
+                tx.failure_stage = Some(tx.current_state);
+                tx.sanitized_diagnostic_summary = Some(summary.clone());
+                let _ = tx.transition_to(UpdateStateId::FailedPostApply);
+                let _ = tx.save_to_dir(installation_root);
+            }
+        }
+    }
+
+    cleanup_orphaned_attempt_lock(installation_root, attempt_id);
+
+    Ok(Some(UpdateStartupOutcome {
+        attempt_id,
+        plan_digest,
+        result_category: HelperResultCategory::ManualInterventionRequired,
+        exit_code: WindowsHelperExitCode::ManualInterventionRequired.as_i32(),
+        helper_engine: InstallationType::WindowsPortableZip.as_str().to_string(),
+        backup_retained_bytes: 0,
+        sanitized_diagnostic_summary: format!(
+            "Przerwano aktualizację Portable ZIP przed zapisem wyniku pomocnika; {summary}"
+        ),
+        was_success: false,
+    }))
+}
+
 pub fn consume_update_result_on_startup(
     installation_root: &Path,
 ) -> Result<Option<UpdateStartupOutcome>, UpdaterError> {
@@ -6327,11 +6403,14 @@ pub fn consume_update_result_on_startup(
     if !result_file.exists() {
         let local_app_data = non_empty_env_path("LOCALAPPDATA");
         let app_data = non_empty_env_path("APPDATA");
-        return consume_delegated_transaction_on_startup_with_env(
+        if let Some(outcome) = consume_delegated_transaction_on_startup_with_env(
             installation_root,
             local_app_data.as_deref(),
             app_data.as_deref(),
-        );
+        )? {
+            return Ok(Some(outcome));
+        }
+        return consume_interrupted_portable_journal_on_startup(installation_root);
     }
 
     let meta = std::fs::symlink_metadata(&result_file).map_err(|e| {
@@ -6437,6 +6516,10 @@ pub fn consume_update_result_on_startup(
         let health_proof = installation_root.join(HEALTH_PROOF_FILENAME);
         if health_proof.exists() {
             let _ = std::fs::remove_file(&health_proof);
+        }
+        let journal_file = installation_root.join(OPERATION_JOURNAL_FILENAME);
+        if journal_file.exists() {
+            let _ = std::fs::remove_file(&journal_file);
         }
     }
 
