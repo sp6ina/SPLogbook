@@ -571,7 +571,8 @@ mod tests {
 
     #[test]
     fn test_band_for_freq_khz_boundaries() {
-        assert_eq!(band_for_freq_khz(1809.0), "OTHER");
+        assert_eq!(band_for_freq_khz(1800.0), "160m");
+        assert_eq!(band_for_freq_khz(1809.0), "160m");
         assert_eq!(band_for_freq_khz(1810.0), "160m");
         assert_eq!(band_for_freq_khz(2000.0), "160m");
         assert_eq!(band_for_freq_khz(2001.0), "OTHER");

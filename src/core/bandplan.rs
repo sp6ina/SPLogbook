@@ -62,7 +62,7 @@ pub static AMATEUR_BANDS: &[BandDefinition] = &[
     },
     BandDefinition {
         name: "160m",
-        min_freq_hz: 1_810_000,
+        min_freq_hz: 1_800_000,
         max_freq_hz: 2_000_000,
         default_freq_hz: 1_843_000,
         segments: &[
