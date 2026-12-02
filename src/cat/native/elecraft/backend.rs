@@ -1717,8 +1717,6 @@ mod tests {
                 .unwrap();
             assert_eq!(read_command(&mut server).await, "MD;");
             server.write_all(b"MD2;").await.unwrap();
-            assert_eq!(read_command(&mut server).await, "OM;");
-            server.write_all(b"OMAP1S;").await.unwrap();
             assert_eq!(read_command(&mut server).await, "AI2;");
             server.write_all(b"AI2;").await.unwrap();
 

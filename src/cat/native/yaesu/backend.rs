@@ -1504,7 +1504,11 @@ mod tests {
             assert_eq!(read_frame(&mut server_io).await, "FB014075000;");
             assert_eq!(read_frame(&mut server_io).await, "VS1;");
             assert_eq!(read_frame(&mut server_io).await, "RT1;");
+            assert_eq!(read_frame(&mut server_io).await, "RC;");
+            assert_eq!(read_frame(&mut server_io).await, "RU0150;");
             assert_eq!(read_frame(&mut server_io).await, "XT1;");
+            assert_eq!(read_frame(&mut server_io).await, "RC;");
+            assert_eq!(read_frame(&mut server_io).await, "RU0200;");
         });
 
         backend.connect().await.unwrap();

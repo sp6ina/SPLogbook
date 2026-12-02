@@ -1463,27 +1463,40 @@ mod tests {
         let mut backend = KenwoodBackend::with_stream(client_io, KENWOOD_TS590S.clone());
 
         tokio::spawn(async move {
-            let mut buf = [0u8; 128];
+            async fn read_frame(io: &mut tokio::io::DuplexStream) -> String {
+                let mut frame = Vec::new();
+                let mut byte = [0u8; 1];
+                loop {
+                    let n = io.read(&mut byte).await.unwrap();
+                    assert!(n > 0, "unexpected EOF while reading Kenwood frame");
+                    frame.push(byte[0]);
+                    if byte[0] == b';' {
+                        return String::from_utf8(frame).unwrap();
+                    }
+                }
+            }
+
             // Connect
-            let _ = radio_io.read(&mut buf).await.unwrap();
+            let _ = read_frame(&mut radio_io).await;
             radio_io.write_all(b"FA00014074000;").await.unwrap();
-            let _ = radio_io.read(&mut buf).await.unwrap();
+            let _ = read_frame(&mut radio_io).await;
             radio_io.write_all(b"AI2;").await.unwrap();
 
             // SetPower 50W -> PC050;
-            let n = radio_io.read(&mut buf).await.unwrap();
-            assert_eq!(std::str::from_utf8(&buf[..n]).unwrap(), "PC050;");
+            assert_eq!(read_frame(&mut radio_io).await, "PC050;");
             radio_io.write_all(b"PC050;").await.unwrap();
 
-            // SetRit 120 -> RT1;
-            let n = radio_io.read(&mut buf).await.unwrap();
-            assert_eq!(std::str::from_utf8(&buf[..n]).unwrap(), "RT1;");
+            // SetRit 120 -> RT1; + RC; + RU00120;
+            assert_eq!(read_frame(&mut radio_io).await, "RT1;");
             radio_io.write_all(b"RT1;").await.unwrap();
+            assert_eq!(read_frame(&mut radio_io).await, "RC;");
+            assert_eq!(read_frame(&mut radio_io).await, "RU00120;");
 
-            // SetXit -150 -> XT1;
-            let n = radio_io.read(&mut buf).await.unwrap();
-            assert_eq!(std::str::from_utf8(&buf[..n]).unwrap(), "XT1;");
+            // SetXit -150 -> XT1; + RC; + RD00150;
+            assert_eq!(read_frame(&mut radio_io).await, "XT1;");
             radio_io.write_all(b"XT1;").await.unwrap();
+            assert_eq!(read_frame(&mut radio_io).await, "RC;");
+            assert_eq!(read_frame(&mut radio_io).await, "RD00150;");
 
             // SetPassband 2400 (no-op)
         });
@@ -1580,6 +1593,14 @@ mod tests {
 
         let server_task = tokio::spawn(async move {
             let mut buf = [0u8; 64];
+            // Connect: FA; + AI2;
+            let n = server.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"FA;");
+            server.write_all(b"FA00014074000;").await.unwrap();
+            let n = server.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"AI2;");
+            server.write_all(b"AI2;").await.unwrap();
+
             let n = server.read(&mut buf).await.unwrap();
             assert_eq!(&buf[..n], b"OM03;");
             // Bez echa AI2: po 150 ms backend musi wysłać weryfikujące OM0;.
@@ -1594,6 +1615,8 @@ mod tests {
             assert_eq!(&buf[..n], b"TB;");
             server.write_all(b"TB1;").await.unwrap();
         });
+
+        backend.connect().await.unwrap();
 
         backend
             .execute(&RigCommand::SetMode {

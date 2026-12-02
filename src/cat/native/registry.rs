@@ -944,7 +944,7 @@ mod tests {
         assert_eq!(kenwood_profiles.len(), 4);
 
         let yaesu_profiles = profiles_by_vendor(RigVendor::Yaesu);
-        assert_eq!(yaesu_profiles.len(), 4);
+        assert_eq!(yaesu_profiles.len(), 8);
 
         let elecraft_profiles = profiles_by_vendor(RigVendor::Elecraft);
         assert_eq!(elecraft_profiles.len(), 7);
