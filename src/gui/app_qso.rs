@@ -234,6 +234,7 @@ impl SpLogApp {
 
         // 4. Kolejka uploadów chmurowych (enqueue_uploads)
         if effects.enqueue_uploads {
+            let mut enqueued_any = false;
             // Automatyczny przesył na żywo do Club Log — przez wspólną kolejkę wysyłki
             if self.config.live_auto_upload_clublog
                 && !self.config.clublog_callsign.is_empty()
@@ -255,7 +256,7 @@ impl SpLogApp {
                     adif_record,
                     now,
                 );
-                sched.save_to_disk();
+                enqueued_any = true;
             }
 
             // Automatyczny przesył na żywo do logbooka QRZ.com — przez wspólną kolejkę wysyłki
@@ -276,7 +277,18 @@ impl SpLogApp {
                     adif_record,
                     now,
                 );
-                sched.save_to_disk();
+                enqueued_any = true;
+            }
+
+            // Zapis kolejki na dysk w tle, aby nie blokować wątku renderowania UI.
+            if enqueued_any {
+                let sched_arc = std::sync::Arc::clone(&self.services.upload_scheduler);
+                std::thread::spawn(move || {
+                    let sched = sched_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    sched.save_to_disk();
+                });
             }
         }
 
