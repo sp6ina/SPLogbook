@@ -2243,7 +2243,7 @@ async fn hub_shutdown_releases_unknown_target() {
 }
 
 #[tokio::test]
-async fn hub_shutdown_unknown_does_not_broadcast_ptt_false() {
+async fn hub_shutdown_unknown_without_rig_releases_all_ptt_capable_rigs() {
     let mut hub = RigHub::new();
     let r1 = RigId::new("RIG_UNK_1").unwrap();
     let r2 = RigId::new("RIG_UNK_2").unwrap();
@@ -2272,8 +2272,8 @@ async fn hub_shutdown_unknown_does_not_broadcast_ptt_false() {
 
     hub.shutdown(Duration::from_millis(500)).await.unwrap();
 
-    assert!(s1.commands.lock().unwrap().is_empty());
-    assert!(s2.commands.lock().unwrap().is_empty());
+    assert_eq!(*s1.commands.lock().unwrap(), vec![RigCommand::SetPtt(false)]);
+    assert_eq!(*s2.commands.lock().unwrap(), vec![RigCommand::SetPtt(false)]);
 }
 
 #[tokio::test]
