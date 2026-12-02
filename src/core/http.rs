@@ -143,7 +143,7 @@ pub fn http_client_no_redirect(secs: u64) -> reqwest::Client {
         .user_agent(USER_AGENT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .expect("HTTP no-redirect client configuration is invalid")
 }
 
 /// Błąd budowy [`SecretUrl`]. Nie zawiera adresu ani sekretu.
