@@ -100,27 +100,7 @@ impl RigBackendFactory {
                 Ok(Box::new(backend))
             }
             RigBackendConfig::Icom(cfg) => {
-                let (profile, address) = if cfg.model.trim().is_empty() {
-                    (
-                        create_custom_icom_profile("IC-Custom", cfg.civ_address, cfg.baud_rate),
-                        cfg.civ_address,
-                    )
-                } else if let Some(profile) = find_profile_by_model(&cfg.model) {
-                    (
-                        profile.clone(),
-                        profile.default_ci_v_address.unwrap_or(cfg.civ_address),
-                    )
-                } else {
-                    // Model spoza rejestru: jeśli operator nie zmienił domyślnego
-                    // adresu, użyj adresu udokumentowanego dla tego modelu.
-                    let address = CiV::default_address(&cfg.model)
-                        .filter(|_| cfg.civ_address == 0x94)
-                        .unwrap_or(cfg.civ_address);
-                    (
-                        create_custom_icom_profile(&cfg.model, address, cfg.baud_rate),
-                        address,
-                    )
-                };
+                let (profile, address) = resolve_icom_profile_and_address(cfg);
 
                 let serial_cfg = SerialConfig::new(&cfg.port_name, cfg.baud_rate);
                 let backend = IcomCiVBackend::new(serial_cfg, profile, Some(address));
@@ -219,5 +199,72 @@ impl RigBackendFactory {
                 Ok(Box::new(backend))
             }
         }
+    }
+}
+
+fn resolve_icom_profile_and_address(
+    cfg: &crate::cat::config::IcomConfig,
+) -> (crate::cat::native::profile::RigModelProfile, u8) {
+    if cfg.model.trim().is_empty() {
+        (
+            create_custom_icom_profile("IC-Custom", cfg.civ_address, cfg.baud_rate),
+            cfg.civ_address,
+        )
+    } else if let Some(profile) = find_profile_by_model(&cfg.model) {
+        // Respektuj ręcznie ustawiony adres CI-V operatora; domyślny adres z profilu
+        // stosuj wyłącznie wtedy, gdy konfiguracja ma wartość domyślną 0x94.
+        let address = profile
+            .default_ci_v_address
+            .filter(|_| cfg.civ_address == 0x94)
+            .unwrap_or(cfg.civ_address);
+        (profile.clone(), address)
+    } else {
+        let address = CiV::default_address(&cfg.model)
+            .filter(|_| cfg.civ_address == 0x94)
+            .unwrap_or(cfg.civ_address);
+        (
+            create_custom_icom_profile(&cfg.model, address, cfg.baud_rate),
+            address,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cat::config::IcomConfig;
+    use crate::cat::native::icom::codec::IcomCiVCodec;
+
+    #[test]
+    fn icom_factory_honors_custom_civ_address_for_registered_model() {
+        let cfg = IcomConfig {
+            port_name: "COM3".to_string(),
+            baud_rate: 19200,
+            civ_address: 0x95,
+            model: "IC-7300".to_string(),
+        };
+        let (profile, address) = resolve_icom_profile_and_address(&cfg);
+        assert_eq!(profile.model_id, "IC-7300");
+        assert_eq!(address, 0x95);
+
+        let default_7610 = IcomConfig {
+            model: "IC-7610".to_string(),
+            ..IcomConfig::default()
+        };
+        let (profile_7610, address_7610) = resolve_icom_profile_and_address(&default_7610);
+        assert_eq!(profile_7610.model_id, "IC-7610");
+        assert_eq!(address_7610, 0x98);
+    }
+
+    #[test]
+    fn icom_custom_profile_preserves_known_model_identity() {
+        let cfg = IcomConfig {
+            model: "IC-7760".to_string(),
+            ..IcomConfig::default()
+        };
+        let (profile, address) = resolve_icom_profile_and_address(&cfg);
+        assert_eq!(profile.model_id, "IC-7760");
+        assert_eq!(address, 0xB2);
+        assert!(IcomCiVCodec::supports_data_mode(profile.model_id));
     }
 }

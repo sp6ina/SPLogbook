@@ -414,7 +414,7 @@ impl IcomCiVCodec {
     /// Mapuje nazwę emisji SPLogbook na kod CI-V i opcjonalny numer filtru.
     pub fn mode_to_code(mode: &str) -> (u8, Option<u8>) {
         match mode.to_ascii_uppercase().as_str() {
-            "LSB" => (0x00, Some(0x01)),
+            "LSB" | "DATA-L" | "LSB-D" | "PKTLSB" | "DIGL" => (0x00, Some(0x01)),
             "AM" => (0x02, Some(0x01)),
             "CW" => (0x03, Some(0x01)),
             "RTTY" | "FSK" => (0x04, Some(0x01)),
@@ -431,7 +431,7 @@ impl IcomCiVCodec {
     pub fn supports_data_mode(model_id: &str) -> bool {
         matches!(
             model_id,
-            "IC-7300" | "IC-705" | "IC-7610" | "IC-9700" | "IC-7760"
+            "IC-7300" | "IC-7300MK2" | "IC-705" | "IC-7610" | "IC-9700" | "IC-7760"
         )
     }
 
@@ -1098,5 +1098,23 @@ mod tests {
         let other_frame = IcomCiVFrame::new(0x88, radio, 0x03, None, vec![]);
         assert!(other_frame.is_for_other_device(controller));
         assert!(!other_frame.is_response_to(controller, radio));
+    }
+
+    #[test]
+    fn icom_lower_sideband_data_modes_map_to_lsb() {
+        for mode in ["DATA-L", "LSB-D", "PKTLSB", "DIGL"] {
+            assert_eq!(
+                IcomCiVCodec::mode_to_code(mode),
+                (0x00, Some(0x01)),
+                "{mode} must map to LSB (0x00, filter 0x01)"
+            );
+        }
+        for mode in ["DATA-U", "USB-D", "PKTUSB", "DIGU", "FT8"] {
+            assert_eq!(
+                IcomCiVCodec::mode_to_code(mode),
+                (0x01, Some(0x01)),
+                "{mode} must map to USB (0x01, filter 0x01)"
+            );
+        }
     }
 }
