@@ -13,6 +13,7 @@
 [CmdletBinding()]
 param(
     [string]$OutputDir = "",
+    [string]$Version = "",
     [switch]$SkipCargoBuild
 )
 
@@ -104,12 +105,24 @@ if (-not $pkg) {
     throw "BLOKER: Nie odnaleziono pakietu splogbook w cargo metadata"
 }
 
-$expectedVersion = "1.4.0"
-if ($pkg.version -ne $expectedVersion) {
-    throw "BLOKER: Niezgodna wersja pakietu w Cargo.toml. Oczekiwano '$expectedVersion', wykryto: '$($pkg.version)'"
+$displayVersion = if ([string]::IsNullOrWhiteSpace($Version)) {
+    [string]$pkg.version
+} else {
+    $Version.Trim()
 }
-$displayVersion = $pkg.version
-$msiProductVersion = "1.4.0" # Format major.minor.build dla Windows Installer
+if ($displayVersion -notmatch '^(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') {
+    throw "BLOKER: Nieprawidlowy format wersji SemVer: '$displayVersion'"
+}
+if (-not [string]::IsNullOrWhiteSpace($Version) -and $pkg.version -ne $displayVersion) {
+    throw "BLOKER: Niezgodna wersja pakietu w Cargo.toml. Przekazano '$displayVersion', wykryto: '$($pkg.version)'"
+}
+$majorNum = [int]$Matches['major']
+$minorNum = [int]$Matches['minor']
+$patchNum = [int]$Matches['patch']
+if ($majorNum -gt 255 -or $minorNum -gt 255 -or $patchNum -gt 65535) {
+    throw "BLOKER: Wersja '$displayVersion' przekracza limity Windows Installer ProductVersion (max 255.255.65535)"
+}
+$msiProductVersion = "$majorNum.$minorNum.$patchNum" # Format major.minor.build dla Windows Installer
 Write-Host "[OK] Wersja SemVer: $displayVersion, Wersja MSI ProductVersion: $msiProductVersion"
 
 # 4. Pobranie commita Git
