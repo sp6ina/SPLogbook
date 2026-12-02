@@ -6352,9 +6352,7 @@ fn consume_interrupted_portable_journal_on_startup(
     let mut plan_digest = String::new();
     let tx_path = installation_root.join(TRANSACTION_FILE_NAME);
     if tx_path.exists()
-        && std::fs::symlink_metadata(&tx_path)
-            .map(|m| !m.file_type().is_symlink())
-            .unwrap_or(false)
+        && std::fs::symlink_metadata(&tx_path).is_ok_and(|m| !m.file_type().is_symlink())
         && let Ok(raw_tx) = std::fs::read(&tx_path)
     {
         let clean_tx = if raw_tx.starts_with(&[0xEF, 0xBB, 0xBF]) {
