@@ -494,6 +494,9 @@ pub struct IcomConfig {
     pub baud_rate: u32,
     /// Adres CI-V transceivera (np. 0x94 dla IC-7300, 0x98 dla IC-7610).
     pub civ_address: u8,
+    /// Czy adres CI-V został ustawiony jawnie przez operatora (zabezpiecza ręczne 0x94 na np. IC-7610).
+    #[serde(default)]
+    pub civ_address_explicit: bool,
     /// Nazwa modelu transceivera z rejestru modeli.
     #[serde(default)]
     pub model: String,
@@ -515,7 +518,8 @@ impl IcomConfig {
         }
         // Model spoza rejestru i bez udokumentowanego adresu nie może po cichu
         // korzystać z domyślnego 0x94 (adres IC-7300): operator musi podać adres.
-        if !self.model.trim().is_empty()
+        if !self.civ_address_explicit
+            && !self.model.trim().is_empty()
             && crate::cat::native::registry::find_profile_by_model(&self.model).is_none()
             && crate::cat::native::icom::codec::CiV::default_address(&self.model).is_none()
             && self.civ_address == 0x94
@@ -534,6 +538,7 @@ impl Default for IcomConfig {
             port_name: "COM1".to_string(),
             baud_rate: 19200,
             civ_address: 0x94,
+            civ_address_explicit: false,
             model: "IC-7300".to_string(),
         }
     }
@@ -876,6 +881,7 @@ pub fn migrate_legacy_cat_config(
                         app_config.cat_baud_rate
                     },
                     civ_address: 0x94, // Standardowy adres IC-7300 jako bezpieczny domyślny
+                    civ_address_explicit: false,
                     model: app_config.cat_rig_model.clone(),
                 })
             }

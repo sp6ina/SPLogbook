@@ -211,17 +211,25 @@ fn resolve_icom_profile_and_address(
             cfg.civ_address,
         )
     } else if let Some(profile) = find_profile_by_model(&cfg.model) {
-        // Respektuj ręcznie ustawiony adres CI-V operatora; domyślny adres z profilu
-        // stosuj wyłącznie wtedy, gdy konfiguracja ma wartość domyślną 0x94.
-        let address = profile
-            .default_ci_v_address
-            .filter(|_| cfg.civ_address == 0x94)
-            .unwrap_or(cfg.civ_address);
+        // Respektuj ręcznie ustawiony adres CI-V operatora (w tym jawne 0x94 na innym modelu).
+        // Domyślny adres z profilu stosuj wyłącznie dla niezmienionego domyślnego 0x94.
+        let address = if cfg.civ_address_explicit {
+            cfg.civ_address
+        } else {
+            profile
+                .default_ci_v_address
+                .filter(|_| cfg.civ_address == 0x94)
+                .unwrap_or(cfg.civ_address)
+        };
         (profile.clone(), address)
     } else {
-        let address = CiV::default_address(&cfg.model)
-            .filter(|_| cfg.civ_address == 0x94)
-            .unwrap_or(cfg.civ_address);
+        let address = if cfg.civ_address_explicit {
+            cfg.civ_address
+        } else {
+            CiV::default_address(&cfg.model)
+                .filter(|_| cfg.civ_address == 0x94)
+                .unwrap_or(cfg.civ_address)
+        };
         (
             create_custom_icom_profile(&cfg.model, address, cfg.baud_rate),
             address,
@@ -241,6 +249,7 @@ mod tests {
             port_name: "COM3".to_string(),
             baud_rate: 19200,
             civ_address: 0x95,
+            civ_address_explicit: true,
             model: "IC-7300".to_string(),
         };
         let (profile, address) = resolve_icom_profile_and_address(&cfg);
@@ -254,6 +263,45 @@ mod tests {
         let (profile_7610, address_7610) = resolve_icom_profile_and_address(&default_7610);
         assert_eq!(profile_7610.model_id, "IC-7610");
         assert_eq!(address_7610, 0x98);
+
+        // Ręcznie ustawione 0x94 na IC-7610 (np. zmiana adresu w menu radia) nie może
+        // zostać po cichu nadpisane przez domyślne 0x98 z profilu.
+        let explicit_94_on_7610 = IcomConfig {
+            port_name: "COM3".to_string(),
+            baud_rate: 19200,
+            civ_address: 0x94,
+            civ_address_explicit: true,
+            model: "IC-7610".to_string(),
+        };
+        let (profile_explicit, address_explicit) =
+            resolve_icom_profile_and_address(&explicit_94_on_7610);
+        assert_eq!(profile_explicit.model_id, "IC-7610");
+        assert_eq!(address_explicit, 0x94);
+    }
+
+    #[test]
+    fn yaesu_ftx1_resolves_registered_profile_in_factory() {
+        use crate::cat::config::{RigBackendConfig, RigConfig, YaesuConfig};
+        use crate::cat::routing::RigId;
+
+        let profile = find_profile_by_model("FTX-1").expect("FTX-1 profile must be registered");
+        assert_eq!(profile.model_id, "FTX-1");
+        assert_eq!(profile.frequency_digits(), 9);
+
+        let rig = RigConfig {
+            id: RigId::new("ftx1-1").unwrap(),
+            enabled: true,
+            display_name: "Yaesu FTX-1".to_string(),
+            poll_interval_ms: 200,
+            command_timeout_ms: 1500,
+            backend: RigBackendConfig::Yaesu(YaesuConfig {
+                port_name: "COM7".to_string(),
+                baud_rate: 38400,
+                model: "FTX-1".to_string(),
+            }),
+        };
+        let backend = RigBackendFactory::create(&rig).expect("FTX-1 backend creation");
+        assert_eq!(backend.kind(), crate::cat::rig::CatBackendKind::Yaesu);
     }
 
     #[test]

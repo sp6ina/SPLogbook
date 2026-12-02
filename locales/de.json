@@ -1324,6 +1324,7 @@
   "vfo.tuning_step_tooltip": "🎛 Abstimmschritt: {unit_label}\n• Mausrad hoch: +{unit_label}\n• Mausrad runter: -{unit_label}\n• Linksklick: +{unit_label}, Rechtsklick: -{unit_label}",
   "ptt.refused": "PTT-Anfrage abgelehnt: {reason}",
   "vfo.ptt_tooltip": "PTT — Strg+Umschalt+F7 senden, Strg+F7 empfangen. Erfordert CAT und Autorisierung; blockiert bei Textbearbeitung, IME-Komposition und modalen Fenstern.",
+  "vfo.ptt_rx_only_tooltip": "PTT nicht verfügbar: Das aktive Funkgerät ist ein reiner Empfänger (RX-only) oder unterstützt kein PTT.",
   "vfo.swap_tooltip": "VFO A und VFO B tauschen",
   "waterfall.default_device": "Standardgerät",
   "waterfall.no_input_devices": "Keine Eingabegeräte.",

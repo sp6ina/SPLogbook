@@ -1324,6 +1324,7 @@
   "vfo.tuning_step_tooltip": "🎛 Krok strojenia: {unit_label}\n• Kółko myszy w górę: +{unit_label}\n• Kółko myszy w dół: -{unit_label}\n• Lewy klik: +{unit_label}, Prawy klik: -{unit_label}",
   "ptt.refused": "Żądanie PTT odrzucone: {reason}",
   "vfo.ptt_tooltip": "PTT — Ctrl+Shift+F7 nadawanie, Ctrl+F7 odbiór. Wymaga CAT i autoryzacji; blokowane podczas edycji tekstu, kompozycji IME i okien modalnych.",
+  "vfo.ptt_rx_only_tooltip": "PTT niedostępne: aktywne radio to odbiornik RX-only lub profil bez obsługi nadawania.",
   "vfo.swap_tooltip": "Zamień VFO A i VFO B",
   "waterfall.default_device": "Domyślne urządzenie",
   "waterfall.no_input_devices": "Brak urządzeń wejściowych.",

@@ -783,10 +783,30 @@ impl RigBackend for YaesuBackend {
                     }
                     Ok(())
                 }
-                RigCommand::SetPower(_) => Err(RigError::Unsupported {
-                    backend: CatBackendKind::Yaesu,
-                    command: "SetPower",
-                }),
+                RigCommand::SetPower(watts) => {
+                    if !self.profile.capabilities.power {
+                        return Err(RigError::Unsupported {
+                            backend: CatBackendKind::Yaesu,
+                            command: "SetPower",
+                        });
+                    }
+                    let max_watts: u16 = match self.profile.model_id {
+                        "FTDX101MP" => 200,
+                        _ => 100,
+                    };
+                    let clamped = (*watts).round().clamp(5.0, f32::from(max_watts)) as u16;
+                    let cmd = format!("PC{clamped:03};");
+                    let encoded = self.codec.encode_command(&cmd);
+                    transport
+                        .write_all(&encoded)
+                        .await
+                        .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
+                    self.state.rf_power_watts = f32::from(clamped);
+                    if let Err(err @ RigError::Protocol { .. }) = self.drain_incoming().await {
+                        return Err(err);
+                    }
+                    Ok(())
+                }
             }
         })
     }
@@ -1539,6 +1559,39 @@ mod tests {
 
         backend.execute(&RigCommand::SetXit(200)).await.unwrap();
         assert_eq!(backend.current_state().xit_hz, 200);
+
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_yaesu_ftdx101mp_set_power_supports_up_to_200w() {
+        use crate::cat::native::registry::YAESU_FTDX101MP;
+
+        let (client_io, mut server_io) = tokio::io::duplex(1024);
+        let mut backend = YaesuBackend::with_stream(client_io, YAESU_FTDX101MP.clone());
+
+        let server_task = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+
+            assert_eq!(read_frame(&mut server_io).await, "FA;");
+            server_io.write_all(b"FA014074000;").await.unwrap();
+            assert_eq!(read_frame(&mut server_io).await, "AI1;");
+
+            assert_eq!(read_frame(&mut server_io).await, "PC175;");
+            assert_eq!(read_frame(&mut server_io).await, "PC200;");
+            assert_eq!(read_frame(&mut server_io).await, "PC005;");
+        });
+
+        backend.connect().await.unwrap();
+
+        backend.execute(&RigCommand::SetPower(175.0)).await.unwrap();
+        assert_eq!(backend.current_state().rf_power_watts, 175.0);
+
+        backend.execute(&RigCommand::SetPower(250.0)).await.unwrap();
+        assert_eq!(backend.current_state().rf_power_watts, 200.0);
+
+        backend.execute(&RigCommand::SetPower(1.0)).await.unwrap();
+        assert_eq!(backend.current_state().rf_power_watts, 5.0);
 
         server_task.await.unwrap();
     }

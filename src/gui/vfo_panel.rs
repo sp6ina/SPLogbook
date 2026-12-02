@@ -264,10 +264,25 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new(ptt_label).color(ptt_color).strong())
             .on_hover_text(tr(key::VFO_PTT_TOOLTIP, lang));
 
+        let hub_snap = app.cat.runtime.snapshot();
+        let ptt_rig_id = hub_snap
+            .active_tx
+            .as_ref()
+            .or(hub_snap.active_rx.as_ref())
+            .map(|t| &t.rig_id);
+        let active_rig_ptt_supported = ptt_rig_id
+            .and_then(|id| hub_snap.rigs.get(id))
+            .is_none_or(|rig_snap| rig_snap.capabilities.ptt);
+
         // Dwie rozłączne, jawne akcje (F-17) — brak niejawnego przełącznika.
+        // Dla odbiorników RX-only (capabilities.ptt == false) przyciski pozostają nieaktywne.
         if ui
-            .button(egui::RichText::new("TX ON").strong())
+            .add_enabled(
+                active_rig_ptt_supported,
+                egui::Button::new(egui::RichText::new("TX ON").strong()),
+            )
             .on_hover_text(tr(key::VFO_PTT_TOOLTIP, lang))
+            .on_disabled_hover_text(tr(key::VFO_PTT_RX_ONLY_TOOLTIP, lang))
             .clicked()
         {
             let _ = app.dispatch_ptt(
@@ -276,8 +291,12 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             );
         }
         if ui
-            .button(egui::RichText::new("TX OFF").strong())
+            .add_enabled(
+                active_rig_ptt_supported,
+                egui::Button::new(egui::RichText::new("TX OFF").strong()),
+            )
             .on_hover_text(tr(key::VFO_PTT_TOOLTIP, lang))
+            .on_disabled_hover_text(tr(key::VFO_PTT_RX_ONLY_TOOLTIP, lang))
             .clicked()
         {
             let _ = app.dispatch_ptt(
@@ -366,42 +385,47 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
     ui.separator();
 
-    // Rozbicie częstotliwości na poszczególne cyfry
-    let d_100m = (frequency_hz / 100_000_000) % 10;
-    let d_10m = (frequency_hz / 10_000_000) % 10;
-    let d_1m = (frequency_hz / 1_000_000) % 10;
-    let d_100k = (frequency_hz / 100_000) % 10;
-    let d_10k = (frequency_hz / 10_000) % 10;
-    let d_1k = (frequency_hz / 1_000) % 10;
-    let d_100h = (frequency_hz / 100) % 10;
-    let d_10h = (frequency_hz / 10) % 10;
-    let d_1h = frequency_hz % 10;
-
-    let dim_100m = frequency_hz < 100_000_000;
-    let dim_10m = frequency_hz < 10_000_000;
+    // Rozbicie częstotliwości na cyfry z pełną obsługą pasm mikrofalowych (>= 1 GHz, np. IC-9700 / IC-905).
+    let digits = decompose_vfo_digits(frequency_hz);
 
     ui.vertical_centered(|ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
 
+            // GHz (widoczne przy >= 1 GHz, np. 1 296.200.000 lub 10 368.100.000)
+            if let Some(d_10g) = digits.ghz_10 {
+                render_tuning_digit(ui, d_10g, 10_000_000_000, false, "10 GHz", app);
+            }
+            if let Some(d_1g) = digits.ghz_1 {
+                render_tuning_digit(ui, d_1g, 1_000_000_000, false, "1 GHz", app);
+                ui.add_space(4.0);
+            }
+
             // MHz
-            render_tuning_digit(ui, d_100m, 100_000_000, dim_100m, "100 MHz", app);
-            render_tuning_digit(ui, d_10m, 10_000_000, dim_10m, "10 MHz", app);
-            render_tuning_digit(ui, d_1m, 1_000_000, false, "1 MHz", app);
+            render_tuning_digit(
+                ui,
+                digits.mhz_100,
+                100_000_000,
+                digits.dim_100m,
+                "100 MHz",
+                app,
+            );
+            render_tuning_digit(ui, digits.mhz_10, 10_000_000, digits.dim_10m, "10 MHz", app);
+            render_tuning_digit(ui, digits.mhz_1, 1_000_000, false, "1 MHz", app);
 
             render_tuning_dot(ui);
 
             // kHz
-            render_tuning_digit(ui, d_100k, 100_000, false, "100 kHz", app);
-            render_tuning_digit(ui, d_10k, 10_000, false, "10 kHz", app);
-            render_tuning_digit(ui, d_1k, 1_000, false, "1 kHz", app);
+            render_tuning_digit(ui, digits.khz_100, 100_000, false, "100 kHz", app);
+            render_tuning_digit(ui, digits.khz_10, 10_000, false, "10 kHz", app);
+            render_tuning_digit(ui, digits.khz_1, 1_000, false, "1 kHz", app);
 
             render_tuning_dot(ui);
 
             // Hz
-            render_tuning_digit(ui, d_100h, 100, false, "100 Hz", app);
-            render_tuning_digit(ui, d_10h, 10, false, "10 Hz", app);
-            render_tuning_digit(ui, d_1h, 1, false, "1 Hz", app);
+            render_tuning_digit(ui, digits.hz_100, 100, false, "100 Hz", app);
+            render_tuning_digit(ui, digits.hz_10, 10, false, "10 Hz", app);
+            render_tuning_digit(ui, digits.hz_1, 1, false, "1 Hz", app);
 
             ui.add_space(4.0);
             ui.label(
@@ -665,4 +689,93 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             }
         });
     });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VfoDisplayDigits {
+    pub ghz_10: Option<u64>,
+    pub ghz_1: Option<u64>,
+    pub mhz_100: u64,
+    pub mhz_10: u64,
+    pub mhz_1: u64,
+    pub khz_100: u64,
+    pub khz_10: u64,
+    pub khz_1: u64,
+    pub hz_100: u64,
+    pub hz_10: u64,
+    pub hz_1: u64,
+    pub dim_100m: bool,
+    pub dim_10m: bool,
+}
+
+impl VfoDisplayDigits {
+    #[cfg(test)]
+    fn format_display(&self) -> String {
+        let mut out = String::new();
+        if let Some(d10g) = self.ghz_10 {
+            out.push_str(&d10g.to_string());
+        }
+        if let Some(d1g) = self.ghz_1 {
+            out.push_str(&d1g.to_string());
+            out.push(' ');
+        }
+        out.push_str(&format!(
+            "{}{}{}.{}{}{}.{}{}{}",
+            self.mhz_100,
+            self.mhz_10,
+            self.mhz_1,
+            self.khz_100,
+            self.khz_10,
+            self.khz_1,
+            self.hz_100,
+            self.hz_10,
+            self.hz_1
+        ));
+        out
+    }
+}
+
+pub(crate) fn decompose_vfo_digits(frequency_hz: u64) -> VfoDisplayDigits {
+    let ghz_10 = (frequency_hz >= 10_000_000_000).then_some((frequency_hz / 10_000_000_000) % 10);
+    let ghz_1 = (frequency_hz >= 1_000_000_000).then_some((frequency_hz / 1_000_000_000) % 10);
+    VfoDisplayDigits {
+        ghz_10,
+        ghz_1,
+        mhz_100: (frequency_hz / 100_000_000) % 10,
+        mhz_10: (frequency_hz / 10_000_000) % 10,
+        mhz_1: (frequency_hz / 1_000_000) % 10,
+        khz_100: (frequency_hz / 100_000) % 10,
+        khz_10: (frequency_hz / 10_000) % 10,
+        khz_1: (frequency_hz / 1_000) % 10,
+        hz_100: (frequency_hz / 100) % 10,
+        hz_10: (frequency_hz / 10) % 10,
+        hz_1: frequency_hz % 10,
+        dim_100m: frequency_hz < 100_000_000,
+        dim_10m: frequency_hz < 10_000_000,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vfo_display_preserves_ghz_digits_on_microwave_bands() {
+        let hf = decompose_vfo_digits(14_074_000);
+        assert_eq!(hf.ghz_10, None);
+        assert_eq!(hf.ghz_1, None);
+        assert_eq!(hf.format_display(), "014.074.000");
+
+        let band_23cm = decompose_vfo_digits(1_296_200_000);
+        assert_eq!(band_23cm.ghz_10, None);
+        assert_eq!(band_23cm.ghz_1, Some(1));
+        assert!(!band_23cm.dim_100m);
+        assert_eq!(band_23cm.format_display(), "1 296.200.000");
+
+        let band_3cm = decompose_vfo_digits(10_368_100_000);
+        assert_eq!(band_3cm.ghz_10, Some(1));
+        assert_eq!(band_3cm.ghz_1, Some(0));
+        assert!(!band_3cm.dim_100m);
+        assert_eq!(band_3cm.format_display(), "10 368.100.000");
+    }
 }

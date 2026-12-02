@@ -957,12 +957,10 @@ fn render_spot_settings(
         egui::Checkbox::new(&mut settings.sota_spots, tr(key::CLUSTER_AWARD_SOTA, lang)),
     )
     .on_disabled_hover_text(tr(key::CLUSTER_AWARD_SOTA_RETIRED, lang));
-    if settings.sota_spots {
-        ui.colored_label(
-            ui.palette().warning,
-            tr(key::CLUSTER_AWARD_SOTA_RETIRED, lang),
-        );
-    }
+    ui.colored_label(
+        ui.palette().warning,
+        tr(key::CLUSTER_AWARD_SOTA_RETIRED, lang),
+    );
     ui.label(tr(key::CLUSTER_AWARD_INTERVAL, lang));
     changed |= ui
         .add(

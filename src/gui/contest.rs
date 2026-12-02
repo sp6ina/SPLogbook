@@ -1175,9 +1175,9 @@ fn exchange_field_label(field: ExchangeField, lang: crate::core::i18n::Language)
         ExchangeField::StateOrPower => key::EXCHANGE_FIELD_STATE_OR_POWER,
         ExchangeField::ItuZone => key::EXCHANGE_FIELD_ITU_ZONE,
         ExchangeField::Grid => key::EXCHANGE_FIELD_GRID,
-        ExchangeField::State
-        | ExchangeField::OptionalState
-        | ExchangeField::StateOrZone => key::EXCHANGE_FIELD_STATE,
+        ExchangeField::State | ExchangeField::OptionalState | ExchangeField::StateOrZone => {
+            key::EXCHANGE_FIELD_STATE
+        }
         ExchangeField::EaProvinceOrSerial | ExchangeField::CantonOrSerial => {
             key::EXCHANGE_FIELD_DISTRICT
         }

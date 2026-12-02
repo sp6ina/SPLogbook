@@ -1324,6 +1324,7 @@
   "vfo.tuning_step_tooltip": "🎛 Paso de sintonía: {unit_label}\n• Rueda arriba: +{unit_label}\n• Rueda abajo: -{unit_label}\n• Clic izq.: +{unit_label}, Clic der.: -{unit_label}",
   "ptt.refused": "Solicitud PTT rechazada: {reason}",
   "vfo.ptt_tooltip": "PTT — Ctrl+Mayús+F7 transmitir, Ctrl+F7 recibir. Requiere CAT y autorización; bloqueado durante la edición de texto, la composición IME y las ventanas modales.",
+  "vfo.ptt_rx_only_tooltip": "PTT no disponible: la radio activa es solo RX o no admite control de transmisión.",
   "vfo.swap_tooltip": "Intercambiar VFO A y VFO B",
   "waterfall.default_device": "Dispositivo predeterminado",
   "waterfall.no_input_devices": "No hay dispositivos de entrada.",

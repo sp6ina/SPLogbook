@@ -815,6 +815,42 @@ pub static YAESU_FT450D: RigModelProfile = RigModelProfile {
     safe_poll_commands: &["read_freq", "read_mode", "read_smeter", "read_ptt"],
 };
 
+/// Yaesu FTX-1 — przenośny transceiver SDR HF/50/144/430 MHz z 9-cyfrowym formatem FA i komendą ST.
+pub static YAESU_FTX1: RigModelProfile = RigModelProfile {
+    model_id: "FTX-1",
+    name: "Yaesu FTX-1",
+    vendor: RigVendor::Yaesu,
+    default_baud_rate: 38400,
+    supported_baud_rates: &[4800, 9600, 19200, 38400, 115_200],
+    default_ci_v_address: None,
+    frequency_bytes: 9,
+    capabilities: RigCapabilities {
+        frequency: true,
+        mode: true,
+        passband: true,
+        split: true,
+        split_frequency: true,
+        ptt: true,
+        vfo: true,
+        rit: true,
+        xit: true,
+        power: false,
+        s_meter: false,
+        spots: false,
+    },
+    extended_capabilities: NativeRigCapabilities {
+        dualwatch: true,
+        main_sub_tracking: true,
+        transceive_broadcast: true,
+        attenuator: true,
+        preamp: true,
+        antenna_select: false,
+        filter_width: true,
+        noise_reduction: true,
+    },
+    safe_poll_commands: &["read_freq", "read_mode", "read_smeter", "read_ptt"],
+};
+
 /// Wszystkie oficjalnie zarejestrowane profile.
 pub static ALL_PROFILES: &[&RigModelProfile] = &[
     &ICOM_IC7300,
@@ -839,6 +875,7 @@ pub static ALL_PROFILES: &[&RigModelProfile] = &[
     &YAESU_FTDX101MP,
     &YAESU_FTDX3000,
     &YAESU_FT450D,
+    &YAESU_FTX1,
     &ELECRAFT_K3,
     &ELECRAFT_K3S,
     &ELECRAFT_KX2,
@@ -944,7 +981,7 @@ mod tests {
         assert_eq!(kenwood_profiles.len(), 4);
 
         let yaesu_profiles = profiles_by_vendor(RigVendor::Yaesu);
-        assert_eq!(yaesu_profiles.len(), 8);
+        assert_eq!(yaesu_profiles.len(), 9);
 
         let elecraft_profiles = profiles_by_vendor(RigVendor::Elecraft);
         assert_eq!(elecraft_profiles.len(), 7);

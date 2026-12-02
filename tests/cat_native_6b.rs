@@ -221,6 +221,7 @@ fn factory_creates_icom_with_expected_config() {
             port_name: "COM3".to_string(),
             baud_rate: 19200,
             civ_address: 0x94,
+            civ_address_explicit: false,
             model: "IC-7300".to_string(),
         }),
     };
@@ -377,6 +378,7 @@ fn factory_rejects_mismatched_profile() {
             port_name: "COM1".to_string(),
             baud_rate: 19200,
             civ_address: 0x00,
+            civ_address_explicit: false,
             model: "IC-7300".to_string(),
         }),
     };
@@ -2193,6 +2195,7 @@ fn valid_radio_two_config_survives_restart() {
             port_name: "COM3".to_string(),
             baud_rate: 19200,
             civ_address: 0x94,
+            civ_address_explicit: false,
             model: "IC-7300".to_string(),
         }),
     };

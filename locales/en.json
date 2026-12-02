@@ -1324,6 +1324,7 @@
   "vfo.tuning_step_tooltip": "🎛 Tuning step: {unit_label}\n• Mouse wheel up: +{unit_label}\n• Mouse wheel down: -{unit_label}\n• Left click: +{unit_label}, Right click: -{unit_label}",
   "ptt.refused": "PTT request refused: {reason}",
   "vfo.ptt_tooltip": "PTT — Ctrl+Shift+F7 transmit, Ctrl+F7 receive. Requires CAT and authorization; blocked during text editing, IME composition and modal windows.",
+  "vfo.ptt_rx_only_tooltip": "PTT unavailable: the active radio is RX-only or does not support transmit control.",
   "vfo.swap_tooltip": "Swap VFO A and VFO B",
   "waterfall.default_device": "Default device",
   "waterfall.no_input_devices": "No input devices.",

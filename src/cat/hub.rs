@@ -697,8 +697,18 @@ impl RigHub {
             RigCommand::SetPtt(true) => {
                 let request_start = tokio::time::Instant::now();
 
-                // Krok 0: Weryfikacja czy radio nie nadaje już zewnętrznie (External TX)
+                // Krok 0: Odrzuć nadawanie na odbiorniku RX-only zanim arbiter wejdzie w Requesting
+                // (brak blokowania TxArbiter stanem Unknown i brak wpływu na drugie radio w SO2R).
                 let snap = handle.snapshot();
+                if !snap.capabilities.ptt {
+                    return Err(RigHubError::Routing(RoutingError::Unsupported {
+                        rig_id: target_rig,
+                        operation: "SetPtt(true): odbiornik RX-only lub backend bez obsługi PTT"
+                            .to_string(),
+                    }));
+                }
+
+                // Krok 0b: Weryfikacja czy radio nie nadaje już zewnętrznie (External TX)
                 let is_owned_by_target = matches!(
                     self.tx_arbiter.state(),
                     TxArbiterState::Owned { rig_id, .. } if rig_id == &target_rig
@@ -822,8 +832,17 @@ impl RigHub {
                 }
             }
             RigCommand::SetPtt(false) => {
+                let snap = handle.snapshot();
+                if !snap.capabilities.ptt {
+                    return Err(RigHubError::Routing(RoutingError::Unsupported {
+                        rig_id: target_rig,
+                        operation: "SetPtt(false): odbiornik RX-only lub backend bez obsługi PTT"
+                            .to_string(),
+                    }));
+                }
+
                 let release_start = tokio::time::Instant::now();
-                let pre_generation = handle.snapshot().state_generation;
+                let pre_generation = snap.state_generation;
 
                 // Krok 1: zwolnienie właściciela (Owned -> Releasing). Jeżeli arbiter nie ma
                 // właściciela, lecz nadajnik może być załączony (Requesting/Releasing/Unknown),
@@ -1403,5 +1422,74 @@ mod tests {
                 .any(|c| matches!(c, RigCommand::SetPtt(false))),
             "receive-only rig must not receive PTT OFF"
         );
+    }
+
+    #[tokio::test]
+    async fn rx_only_ptt_rejection_keeps_tx_arbiter_idle_and_allows_tx_rig() {
+        let mut hub = RigHub::new();
+        let rx_only = RigId::new("IC-R8600").unwrap();
+        let tx_rig = RigId::new("IC-7300").unwrap();
+
+        let (backend_rx, cmds_rx) = RecordingHubBackend::new(false);
+        let (backend_tx, cmds_tx) = RecordingHubBackend::new(true);
+
+        spawn_and_register(&mut hub, &rx_only, backend_rx);
+        spawn_and_register(&mut hub, &tx_rig, backend_tx);
+
+        wait_ready(&hub, &rx_only).await;
+        wait_ready(&hub, &tx_rig).await;
+
+        let rx_err = hub
+            .execute_routed(RoutedRigCommand {
+                command_id: RigCommandId(1),
+                target: RigTarget::rig_only(rx_only.clone()),
+                command: RigCommand::SetPtt(true),
+                deadline: tokio::time::Instant::now() + Duration::from_secs(1),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                rx_err,
+                RigHubError::Routing(RoutingError::Unsupported { .. })
+            ),
+            "RX-only rig must fail cleanly with RoutingError::Unsupported, got {rx_err:?}"
+        );
+        assert_eq!(
+            hub.tx_arbiter.state(),
+            &TxArbiterState::Idle,
+            "RX-only rejection must NEVER lock TxArbiter in Unknown"
+        );
+        assert!(
+            cmds_rx.lock().unwrap().is_empty(),
+            "zero commands must be sent to RX-only backend"
+        );
+
+        // Drugie radio TX-capable w konfiguracji SO2R musi nadal móc wejść na TX bez blokady.
+        let tx_res = hub
+            .execute_routed(RoutedRigCommand {
+                command_id: RigCommandId(2),
+                target: RigTarget::rig_only(tx_rig.clone()),
+                command: RigCommand::SetPtt(true),
+                deadline: tokio::time::Instant::now() + Duration::from_secs(1),
+            })
+            .await;
+        assert!(
+            !matches!(
+                tx_res,
+                Err(RigHubError::TxArbiter(TxArbiterError::StateUnknown { .. }))
+            ),
+            "second TX-capable rig must not be blocked by Unknown state after RX-only rejection"
+        );
+        assert!(
+            cmds_tx
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, RigCommand::SetPtt(true))),
+            "TX-capable rig must receive SetPtt(true)"
+        );
+
+        hub.shutdown(Duration::from_secs(1)).await.unwrap();
     }
 }

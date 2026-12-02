@@ -1324,6 +1324,7 @@
   "vfo.tuning_step_tooltip": "🎛 Шаг перестройки: {unit_label}\n• Колесо мыши вверх: +{unit_label}\n• Колесо мыши вниз: -{unit_label}\n• ЛКМ: +{unit_label}, ПКМ: -{unit_label}",
   "ptt.refused": "Запрос PTT отклонён: {reason}",
   "vfo.ptt_tooltip": "PTT — Ctrl+Shift+F7 передача, Ctrl+F7 приём. Требуется CAT и авторизация; блокируется при вводе текста, композиции IME и модальных окнах.",
+  "vfo.ptt_rx_only_tooltip": "PTT недоступно: активное радио работает только на приём (RX-only) или не поддерживает управление передачей.",
   "vfo.swap_tooltip": "Поменять местами VFO A и VFO B",
   "waterfall.default_device": "Устройство по умолчанию",
   "waterfall.no_input_devices": "Нет устройств ввода.",

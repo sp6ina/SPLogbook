@@ -762,6 +762,7 @@ impl HilTestBenchManifest {
                         port_name: port_name.clone(),
                         baud_rate: *baud_rate,
                         civ_address,
+                        civ_address_explicit: true,
                         model: self.matrix.model_name.clone(),
                     })
                 }

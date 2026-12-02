@@ -182,6 +182,30 @@ impl CwTerminalDialog {
                                             )
                                             .changed();
                                     });
+                                    changed |= ui
+                                        .checkbox(
+                                            &mut settings.line_ptt,
+                                            tr(key::CW_TERM_LINE_PTT, lang),
+                                        )
+                                        .changed();
+                                    ui.horizontal(|ui| {
+                                        ui.label(tr(key::CW_TERM_PTT_LEAD, lang));
+                                        changed |= ui
+                                            .add(
+                                                egui::DragValue::new(&mut settings.ptt_lead_ms)
+                                                    .range(0..=500)
+                                                    .suffix(" ms"),
+                                            )
+                                            .changed();
+                                        ui.label(tr(key::CW_TERM_PTT_TAIL, lang));
+                                        changed |= ui
+                                            .add(
+                                                egui::DragValue::new(&mut settings.ptt_tail_ms)
+                                                    .range(0..=2000)
+                                                    .suffix(" ms"),
+                                            )
+                                            .changed();
+                                    });
                                 }
                                 CwKeyerKind::SerialDtr | CwKeyerKind::SerialRts => {
                                     changed |= ui

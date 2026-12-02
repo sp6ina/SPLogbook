@@ -1324,6 +1324,7 @@
   "vfo.tuning_step_tooltip": "🎛 Pas d'accord : {unit_label}\n• Molette haut : +{unit_label}\n• Molette bas : -{unit_label}\n• Clic gauche : +{unit_label}, Clic droit : -{unit_label}",
   "ptt.refused": "Demande PTT refusée : {reason}",
   "vfo.ptt_tooltip": "PTT — Ctrl+Maj+F7 émettre, Ctrl+F7 recevoir. Nécessite CAT et une autorisation ; bloqué pendant la saisie de texte, la composition IME et les fenêtres modales.",
+  "vfo.ptt_rx_only_tooltip": "PTT indisponible : la radio active est uniquement RX ou ne prend pas en charge le contrôle PTT.",
   "vfo.swap_tooltip": "Permuter VFO A et VFO B",
   "waterfall.default_device": "Périphérique par défaut",
   "waterfall.no_input_devices": "Aucun périphérique d'entrée.",

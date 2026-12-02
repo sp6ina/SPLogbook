@@ -461,7 +461,7 @@ fn render_backend_kind_selector(
             let current_kind = rig.backend.kind_str();
 
             for (tag, label) in backends {
-                let is_sel = current_kind == tag;
+                let is_sel = current_kind.eq_ignore_ascii_case(tag);
                 if ui.selectable_label(is_sel, label).clicked() && !is_sel {
                     app.cat.form_cache.save(&rig.backend);
                     rig.backend = app.cat.form_cache.restore_or_default(tag);
@@ -679,6 +679,38 @@ fn render_tci_form(
     });
 }
 
+fn render_native_model_selector(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    vendor: crate::cat::native::profile::RigVendor,
+    model: &mut String,
+) -> Option<&'static crate::cat::native::profile::RigModelProfile> {
+    let profiles = crate::cat::native::registry::profiles_by_vendor(vendor);
+    let mut picked = None;
+    let selected_label = if model.trim().is_empty() {
+        "—".to_string()
+    } else {
+        model.clone()
+    };
+    egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(selected_label)
+        .width(130.0)
+        .show_ui(ui, |ui| {
+            for profile in profiles {
+                let is_selected = model.eq_ignore_ascii_case(profile.model_id);
+                if ui
+                    .selectable_label(is_selected, profile.model_id)
+                    .on_hover_text(profile.name)
+                    .clicked()
+                {
+                    *model = profile.model_id.to_string();
+                    picked = Some(*profile);
+                }
+            }
+        });
+    picked
+}
+
 fn render_icom_form(
     ui: &mut egui::Ui,
     cfg: &mut IcomBackendConfig,
@@ -688,26 +720,56 @@ fn render_icom_form(
 
     ui.horizontal(|ui| {
         ui.label(tr(key::CAT_SETTINGS_CIV_ADDRESS, lang));
-        let mut civ_str = format!("0x{:02X}", cfg.civ_address);
-        if ui
-            .add(egui::TextEdit::singleline(&mut civ_str).desired_width(60.0))
-            .changed()
-        {
+        let civ_edit_id = ui.make_persistent_id("icom_civ_address_input");
+        let is_focused = ui.ctx().memory(|m| m.has_focus(civ_edit_id));
+        let mut civ_str = if is_focused {
+            ui.ctx()
+                .data_mut(|d| d.get_temp::<String>(civ_edit_id))
+                .unwrap_or_else(|| format!("0x{:02X}", cfg.civ_address))
+        } else {
+            format!("0x{:02X}", cfg.civ_address)
+        };
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut civ_str)
+                .id(civ_edit_id)
+                .desired_width(64.0),
+        );
+        if resp.changed() {
             let clean = civ_str
                 .trim()
                 .trim_start_matches("0x")
                 .trim_start_matches("0X");
-            if let Ok(val) = u8::from_str_radix(clean, 16) {
+            if let Ok(val) = u8::from_str_radix(clean, 16)
+                && (0x01..=0xFE).contains(&val)
+            {
                 cfg.civ_address = val;
+                cfg.civ_address_explicit = true;
             }
         }
+        if resp.has_focus() {
+            ui.ctx().data_mut(|d| d.insert_temp(civ_edit_id, civ_str));
+        } else if resp.lost_focus() {
+            ui.ctx().data_mut(|d| d.remove::<String>(civ_edit_id));
+        }
+
         ui.add_space(10.0);
         ui.label(
             Msg::new(key::CAT_SETTINGS_MODEL_OF)
                 .arg("brand", "Icom")
                 .text(lang),
         );
-        ui.add(egui::TextEdit::singleline(&mut cfg.model).desired_width(120.0));
+        if let Some(profile) = render_native_model_selector(
+            ui,
+            "cat_icom_model_combo",
+            crate::cat::native::profile::RigVendor::Icom,
+            &mut cfg.model,
+        ) && let Some(default_addr) = profile.default_ci_v_address
+        {
+            cfg.civ_address = default_addr;
+            cfg.civ_address_explicit = false;
+            ui.ctx().data_mut(|d| d.remove::<String>(civ_edit_id));
+        }
+        ui.add(egui::TextEdit::singleline(&mut cfg.model).desired_width(110.0));
     });
 }
 
@@ -775,7 +837,13 @@ fn render_kenwood_form(
                 .arg("brand", "Kenwood")
                 .text(lang),
         );
-        ui.add(egui::TextEdit::singleline(&mut cfg.model).desired_width(140.0));
+        render_native_model_selector(
+            ui,
+            "cat_kenwood_model_combo",
+            crate::cat::native::profile::RigVendor::Kenwood,
+            &mut cfg.model,
+        );
+        ui.add(egui::TextEdit::singleline(&mut cfg.model).desired_width(120.0));
     });
 }
 
@@ -792,7 +860,13 @@ fn render_yaesu_form(
                 .arg("brand", "Yaesu")
                 .text(lang),
         );
-        ui.add(egui::TextEdit::singleline(&mut cfg.model).desired_width(140.0));
+        render_native_model_selector(
+            ui,
+            "cat_yaesu_model_combo",
+            crate::cat::native::profile::RigVendor::Yaesu,
+            &mut cfg.model,
+        );
+        ui.add(egui::TextEdit::singleline(&mut cfg.model).desired_width(120.0));
     });
 }
 
@@ -860,7 +934,13 @@ fn render_elecraft_form(
                 .arg("brand", "Elecraft")
                 .text(lang),
         );
-        ui.add(egui::TextEdit::singleline(&mut cfg.model).desired_width(140.0));
+        render_native_model_selector(
+            ui,
+            "cat_elecraft_model_combo",
+            crate::cat::native::profile::RigVendor::Elecraft,
+            &mut cfg.model,
+        );
+        ui.add(egui::TextEdit::singleline(&mut cfg.model).desired_width(120.0));
     });
 }
 
@@ -924,10 +1004,17 @@ fn render_flexradio_form(
         ui.add_space(10.0);
         ui.label(tr(key::CAT_SETTINGS_MODEL, lang));
         let mut model_str = cfg.model.clone().unwrap_or_default();
-        if ui
+        let combo_picked = render_native_model_selector(
+            ui,
+            "cat_flexradio_model_combo",
+            crate::cat::native::profile::RigVendor::FlexRadio,
+            &mut model_str,
+        )
+        .is_some();
+        let text_changed = ui
             .add(egui::TextEdit::singleline(&mut model_str).desired_width(100.0))
-            .changed()
-        {
+            .changed();
+        if combo_picked || text_changed {
             cfg.model = if model_str.trim().is_empty() {
                 None
             } else {
