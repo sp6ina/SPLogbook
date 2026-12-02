@@ -4795,6 +4795,9 @@ async fn s7_esm_in_run_mode_sends_cq_then_the_exchange_then_tu() {
     device.write_all(&[31]).await.unwrap();
     let mut setup = [0u8; 6];
     device.read_exact(&mut setup).await.unwrap();
+    let mut ptt_init = [0u8; 5];
+    device.read_exact(&mut ptt_init).await.unwrap();
+    assert_eq!(ptt_init, [0x09, 0x06, 0x04, 0x05, 0x0F]);
 
     // Puste pole znaku: CQ, bez zapisu.
     assert!(!app.contest_enter());

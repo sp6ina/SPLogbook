@@ -4226,7 +4226,7 @@ mod s17f_tests {
         assert!(detect_duplicate(rule("SP DX Contest"), &lsb, &log));
         let cw = QsoRecord::new("DL1ABC", "20m", "CW");
         assert!(!detect_duplicate(rule("SP DX Contest"), &cw, &log));
-        assert!(!detect_duplicate(rule("ARRL International DX"), &cw, &log));
+        assert!(!detect_duplicate(rule("IARU HF Championship"), &cw, &log));
         let other_band = QsoRecord::new("DL1ABC", "40m", "SSB");
         assert!(!detect_duplicate(rule("SP DX Contest"), &other_band, &log));
     }

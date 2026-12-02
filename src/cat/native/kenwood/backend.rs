@@ -422,11 +422,21 @@ impl KenwoodBackend {
                     }
                     Ok(None) => {
                         let remaining = timeout_duration.saturating_sub(start.elapsed());
+                        let wait_for = if !verification_sent {
+                            Duration::from_millis(150)
+                                .saturating_sub(start.elapsed())
+                                .min(remaining)
+                        } else {
+                            remaining
+                        };
                         let read_fut = transport.read_chunk();
-                        match tokio::time::timeout(remaining, read_fut).await {
+                        match tokio::time::timeout(wait_for, read_fut).await {
                             Ok(Ok(_)) => {}
                             Ok(Err(e)) => {
                                 return Err(e.to_rig_error(CatBackendKind::Kenwood, &endpoint));
+                            }
+                            Err(_) if !verification_sent && start.elapsed() < timeout_duration => {
+                                // Okno 150 ms na echo AI2 minęło; następna iteracja wyśle zapytanie weryfikujące.
                             }
                             Err(_) => {
                                 return Err(RigError::Timeout {
