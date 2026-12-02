@@ -4666,6 +4666,7 @@ fn s6_cw_macros_and_keyer_settings_survive_a_restart() {
 fn s7_app() -> (tempfile::TempDir, Box<SpLogApp>) {
     let temp = tempfile::tempdir().unwrap();
     let mut app = Box::new(qso_form_test_app());
+    app.ptt.gates = s17a_open_gates();
     app.paths.config_file_path = temp.path().join("station_config.json");
     (temp, app)
 }
@@ -4768,7 +4769,13 @@ async fn s7_station_worked_before_the_session_is_not_a_contest_dupe() {
 async fn s7_sent(device: &mut tokio::io::DuplexStream, expected: &str) {
     use tokio::io::AsyncReadExt;
     let mut buf = vec![0u8; expected.len()];
-    device.read_exact(&mut buf).await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        device.read_exact(&mut buf),
+    )
+    .await
+    .expect("CW keyer did not produce the expected bytes")
+    .unwrap();
     assert_eq!(String::from_utf8(buf).unwrap(), expected);
 }
 
