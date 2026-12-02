@@ -210,17 +210,17 @@ impl KenwoodIfInfo {
             _ => return None,
         };
 
-        // Emisja: indeks 29
+        // Emisja: indeks 29 (TS-590S/SG: 1=LSB, 2=USB, 3=CW, 4=FM, 5=AM, 6=FSK, 7=CW-R, 9=FSK-R; 8=błąd)
         let mode = match trimmed.chars().nth(29)? {
             '1' => "LSB",
+            '2' => "USB",
             '3' => "CW",
             '4' => "FM",
             '5' => "AM",
             '6' => "RTTY",
             '7' => "CW-R",
-            '8' => "RTTY-R",
-            '9' => "PSK",
-            _ => "USB",
+            '9' => "RTTY-R",
+            _ => return None,
         };
 
         // Funkcja VFO: indeks 30 ('0' = VFO A, '1' = VFO B, '2' = Memory)
@@ -1126,5 +1126,18 @@ mod tests {
         assert_eq!(KenwoodFamily::Ts990.max_power_watts(), 200);
         assert_eq!(KenwoodFamily::Ts990.max_am_power_watts(), 50);
         assert_eq!(KenwoodCat::set_power_cmd(100.0), "PC100;");
+    }
+
+    #[test]
+    fn kenwood_if_info_maps_mode_9_to_rtty_r_and_rejects_mode_8() {
+        let frame_9 = "IF00014074000     +000000000090000000;";
+        let parsed_9 = KenwoodIfInfo::parse(frame_9).expect("mode 9 is FSK-R on TS-590S/SG");
+        assert_eq!(parsed_9.mode, "RTTY-R");
+
+        let frame_8 = "IF00014074000     +000000000080000000;";
+        assert!(
+            KenwoodIfInfo::parse(frame_8).is_none(),
+            "mode 8 is invalid on TS-590S/SG"
+        );
     }
 }

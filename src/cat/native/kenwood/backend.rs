@@ -222,8 +222,11 @@ impl KenwoodBackend {
                     self.state.s_meter_unit = unit;
                 }
             }
-            "FT" => {
-                if let Some(split) = KenwoodCat::parse_split_resp(&frame.raw) {
+            "FT" | "TB" => {
+                if let Some(split) = crate::cat::native::kenwood::codec::parse_split_resp_for_model(
+                    self.family(),
+                    &frame.raw,
+                ) {
                     self.state.split_enabled = split;
                 }
             }
@@ -362,11 +365,13 @@ impl KenwoodBackend {
                     "FA" => Some("FA;"),
                     "FB" => Some("FB;"),
                     "MD" => Some("MD;"),
+                    "OM" => Some("OM0;"),
                     "PC" => Some("PC;"),
                     "RT" => Some("RT;"),
                     "XT" => Some("XT;"),
                     "FR" => Some("FR;"),
                     "FT" => Some("FT;"),
+                    "TB" => Some("TB;"),
                     _ => None,
                 };
                 if let Some(query) = getter
@@ -1534,5 +1539,66 @@ mod tests {
         assert!(backend.ptt_commanded);
         assert!(backend.state.ptt);
         assert!(!backend.documents_status_read());
+    }
+
+    #[test]
+    fn ts890s_incoming_tb_updates_split_state() {
+        let config = KenwoodLanConfig::new("localhost").with_model("TS-890S");
+        let mut backend =
+            KenwoodBackend::new_lan(config, crate::cat::native::registry::KENWOOD_TS890S.clone());
+
+        let tb1 = KenwoodFrame::parse("TB1;").expect("TB1");
+        backend.handle_incoming_frame(&tb1);
+        assert!(backend.state.split_enabled);
+
+        let tb0 = KenwoodFrame::parse("TB0;").expect("TB0");
+        backend.handle_incoming_frame(&tb0);
+        assert!(!backend.state.split_enabled);
+    }
+
+    #[tokio::test]
+    async fn ts890s_roundtrip_verifies_om_and_tb_without_ai2_echo() {
+        let (client, mut server) = tokio::io::duplex(256);
+        let mut backend = KenwoodBackend::with_stream(
+            client,
+            crate::cat::native::registry::KENWOOD_TS890S.clone(),
+        );
+
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let n = server.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"OM03;");
+            // Bez echa AI2: po 150 ms backend musi wysłać weryfikujące OM0;.
+            let n = server.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"OM0;");
+            server.write_all(b"OM03;").await.unwrap();
+
+            let n = server.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"TB1;");
+            // Bez echa AI2: po 150 ms backend musi wysłać weryfikujące TB;.
+            let n = server.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"TB;");
+            server.write_all(b"TB1;").await.unwrap();
+        });
+
+        backend
+            .execute(&RigCommand::SetMode {
+                mode: "CW".to_string(),
+                passband_hz: 0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(backend.state.mode, "CW");
+
+        backend
+            .execute(&RigCommand::SetSplit {
+                enabled: true,
+                tx_vfo: Some("VFOB".to_string()),
+            })
+            .await
+            .unwrap();
+        assert!(backend.state.split_enabled);
+
+        server_task.await.unwrap();
     }
 }
