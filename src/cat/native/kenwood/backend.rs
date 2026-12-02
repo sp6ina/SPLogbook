@@ -422,12 +422,12 @@ impl KenwoodBackend {
                     }
                     Ok(None) => {
                         let remaining = timeout_duration.saturating_sub(start.elapsed());
-                        let wait_for = if !verification_sent {
+                        let wait_for = if verification_sent {
+                            remaining
+                        } else {
                             Duration::from_millis(150)
                                 .saturating_sub(start.elapsed())
                                 .min(remaining)
-                        } else {
-                            remaining
                         };
                         let read_fut = transport.read_chunk();
                         match tokio::time::timeout(wait_for, read_fut).await {
