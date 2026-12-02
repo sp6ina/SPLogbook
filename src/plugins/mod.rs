@@ -975,6 +975,6 @@ mod tests {
             engine.drain_notifications(),
             vec!["Nowy spot 20m CW".to_string()]
         );
-        assert!(engine.drain_notifications().is_empty());
+        assert_eq!(engine.drain_notifications(), Vec::<String>::new());
     }
 }
