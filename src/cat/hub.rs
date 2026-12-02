@@ -1303,7 +1303,7 @@ mod tests {
 
         fn execute<'a>(&'a mut self, cmd: &'a RigCommand) -> BoxFuture<'a, Result<(), RigError>> {
             Box::pin(async move {
-                if !self.ptt_capable && matches!(cmd, RigCommand::SetPtt(_)) {
+                if !self.caps.ptt && matches!(cmd, RigCommand::SetPtt(_)) {
                     return Err(RigError::Unsupported {
                         backend: CatBackendKind::IcomCiV,
                         command: "SetPtt",
