@@ -19,7 +19,7 @@ impl Default for ClubLogClient {
 
 impl ClubLogClient {
     pub fn new() -> Self {
-        let client = crate::core::http::http_client_with_timeout(30);
+        let client = crate::core::http::http_client_no_redirect(30);
 
         Self { client }
     }

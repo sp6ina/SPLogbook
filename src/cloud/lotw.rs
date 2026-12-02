@@ -631,8 +631,9 @@ const LOTW_AUTH_FAILURE_MARKERS: &[&str] = &[
     "type=password",
 ];
 
-/// Ocenia odpowiedź raportu LoTW (B-11). Sukces wymaga HTTP 200 i nagłówka ADIF zakończonego
-/// `<EOH>`. Strona logowania i każda inna strona HTML są błędem, sprawdzanym przed `<EOH>`
+/// Ocenia odpowiedź raportu LoTW (B-11). Sukces wymaga HTTP 200, nagłówka ADIF zakończonego
+/// `<EOH>` oraz znacznika końca `<APP_LoTW_EOF>` po nagłówku (ochrona przed uciętym raportem).
+/// Strona logowania i każda inna strona HTML są błędem, sprawdzanym przed `<EOH>`
 /// i tylko w części przed nagłówkiem ADIF (rekordy nie mogą udawać błędu).
 pub fn classify_lotw_report(status: u16, text: &str) -> Result<(), LotwError> {
     if status != 200 {
@@ -647,7 +648,20 @@ pub fn classify_lotw_report(status: u16, text: &str) -> Result<(), LotwError> {
     {
         return Err(LotwError::AuthFailed);
     }
-    if header.contains("<html") || header.contains("<!doctype") || eoh.is_none() {
+    let Some(eoh_pos) = eoh else {
+        let excerpt: String = text.trim().chars().take(200).collect();
+        return Err(LotwError::UnknownResponse(LotwClient::redact_credentials(
+            &excerpt,
+        )));
+    };
+    if header.contains("<html") || header.contains("<!doctype") {
+        let excerpt: String = text.trim().chars().take(200).collect();
+        return Err(LotwError::UnknownResponse(LotwClient::redact_credentials(
+            &excerpt,
+        )));
+    }
+    let body = &lower[eoh_pos + "<eoh>".len()..];
+    if !body.contains("<app_lotw_eof>") {
         let excerpt: String = text.trim().chars().take(200).collect();
         return Err(LotwError::UnknownResponse(LotwClient::redact_credentials(
             &excerpt,
@@ -956,7 +970,7 @@ mod b11_report_tests {
     const REPORT: &str = "ARRL Logbook of the World Status Report\n\
         <PROGRAMID:4>LoTW\n<APP_LoTW_NUMREC:1>1\n<eoh>\n\
         <CALL:5>W1AW<BAND:3>20M<MODE:2>CW<QSO_DATE:8>20260920<TIME_ON:6>120000\
-        <QSL_RCVD:1>Y<QSLRDATE:8>20260921<eor>\n";
+        <QSL_RCVD:1>Y<QSLRDATE:8>20260921<eor>\n<APP_LoTW_EOF>\n";
 
     #[tokio::test]
     async fn b11_report_query_asks_for_qso_records_and_qsls_only() {
@@ -1046,9 +1060,17 @@ mod b11_report_tests {
         ));
         // Text after the ADIF header belongs to the records and is not a login error.
         assert_eq!(
-            classify_lotw_report(200, "<eoh><CALL:4>W1AW<COMMENT:18>password incorrect<eor>"),
+            classify_lotw_report(
+                200,
+                "<eoh><CALL:4>W1AW<COMMENT:18>password incorrect<eor><APP_LoTW_EOF>"
+            ),
             Ok(())
         );
+        // Truncated HTTP 200 without <APP_LoTW_EOF> must fail closed.
+        assert!(matches!(
+            classify_lotw_report(200, "<eoh><CALL:4>W1AW<QSL_RCVD:1>Y<eor>"),
+            Err(LotwError::UnknownResponse(_))
+        ));
     }
 
     #[test]

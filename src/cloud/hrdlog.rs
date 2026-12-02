@@ -68,9 +68,9 @@ impl HrdlogClient {
             ("ADIFData", adif_text.as_str()),
         ];
 
-        // Pojedynczy POST: odpowiedź strukturalna `<insert>N</insert>` jest jedynym
-        // potwierdzeniem zapisu, a ponowienie mogłoby zdublować QSO.
-        let resp = crate::core::http::http_client()
+        // Pojedynczy POST bez przekierowań: odpowiedź strukturalna `<insert>N</insert>`
+        // jest jedynym potwierdzeniem zapisu, a ponowienie mogłoby zdublować QSO.
+        let resp = crate::core::http::http_client_no_redirect(30)
             .post(endpoint)
             .form(&params)
             .send()

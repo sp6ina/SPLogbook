@@ -167,7 +167,7 @@ impl QrzClient {
         api_key: &str,
         adif_content: &str,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        let client = crate::core::http::http_client_with_timeout(30);
+        let client = crate::core::http::http_client_no_redirect(30);
 
         let resp = client
             .post("https://logbook.qrz.com/api")
@@ -182,14 +182,29 @@ impl QrzClient {
                 crate::core::http::sanitize_network_error(&e).into()
             })?;
 
+        let status = resp.status();
         let body = resp.text().await?;
-        parse_logbook_response(&body).map_err(
-            |error| -> Box<dyn std::error::Error + Send + Sync> {
-                format!("QRZ Logbook błąd: {error}; odpowiedź: {}", body.trim()).into()
-            },
-        )?;
+        classify_logbook_http_response(status, &body)?;
         Ok(format!("QRZ Logbook sukces: {}", body.trim()))
     }
+}
+
+/// Weryfikuje kod HTTP i treść odpowiedzi QRZ Logbook.
+pub(crate) fn classify_logbook_http_response(
+    status: reqwest::StatusCode,
+    body: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if !status.is_success() {
+        return Err(format!(
+            "QRZ Logbook błąd HTTP {}: {}",
+            status.as_u16(),
+            body.trim()
+        )
+        .into());
+    }
+    parse_logbook_response(body).map_err(|error| -> Box<dyn std::error::Error + Send + Sync> {
+        format!("QRZ Logbook błąd: {error}; odpowiedź: {}", body.trim()).into()
+    })
 }
 
 /// Błąd klasyfikacji odpowiedzi QRZ Logbook.
@@ -212,29 +227,54 @@ impl std::fmt::Display for LogbookResponseError {
     }
 }
 
-/// Klasyfikuje odpowiedź QRZ Logbook: sukces wymaga `RESULT=OK` i `COUNT=1`.
+/// Klasyfikuje odpowiedź QRZ Logbook: sukces wymaga dokładnie `RESULT=OK` i `COUNT=1`.
 pub(crate) fn parse_logbook_response(body: &str) -> Result<(), LogbookResponseError> {
-    let upper = body.to_ascii_uppercase();
-    if upper.contains("RESULT=FAIL") || upper.contains("RESULT=REPLACE") {
-        return Err(LogbookResponseError::Rejected);
+    let mut result_val: Option<String> = None;
+    let mut count_val: Option<String> = None;
+
+    for pair in body.trim().split('&') {
+        let Some((key, val)) = pair.split_once('=') else {
+            continue;
+        };
+        let key_upper = key.trim().to_ascii_uppercase();
+        let val_upper = val.trim().to_ascii_uppercase();
+        match key_upper.as_str() {
+            "RESULT" => result_val = Some(val_upper),
+            "COUNT" => count_val = Some(val_upper),
+            _ => {}
+        }
     }
-    if upper.contains("RESULT=OK") && upper.contains("COUNT=1") {
-        Ok(())
-    } else {
-        Err(LogbookResponseError::MissingConfirmation)
+
+    match result_val.as_deref() {
+        Some("FAIL" | "REPLACE") => Err(LogbookResponseError::Rejected),
+        Some("OK") if count_val.as_deref() == Some("1") => Ok(()),
+        _ => Err(LogbookResponseError::MissingConfirmation),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_logbook_response;
+    use super::{classify_logbook_http_response, parse_logbook_response};
 
     #[test]
     fn logbook_response_requires_ok_and_one_inserted_record() {
         assert!(parse_logbook_response("RESULT=OK&COUNT=1&LOGID=123").is_ok());
         assert!(parse_logbook_response("RESULT=FAIL&COUNT=0&REASON=bad").is_err());
         assert!(parse_logbook_response("RESULT=OK&COUNT=0").is_err());
+        assert!(parse_logbook_response("RESULT=OK&COUNT=10").is_err());
+        assert!(parse_logbook_response("RESULT=OK&COUNT=11&LOGID=99").is_err());
         assert!(parse_logbook_response("STATUS=OK").is_err());
         assert!(parse_logbook_response("RESULT=REPLACE&COUNT=1").is_err());
+
+        assert!(
+            classify_logbook_http_response(
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                "RESULT=OK&COUNT=1"
+            )
+            .is_err()
+        );
+        assert!(
+            classify_logbook_http_response(reqwest::StatusCode::OK, "RESULT=OK&COUNT=1").is_ok()
+        );
     }
 }

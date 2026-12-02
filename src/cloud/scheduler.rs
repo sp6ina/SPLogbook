@@ -296,7 +296,7 @@ impl UploadScheduler {
 
     /// Wczytuje kolejkę z dysku; w razie braku/zniszczenia pliku zwraca pustą kolejkę.
     /// Zadania pozostawione w stanie `InFlight` (np. po nagłym zamknięciu programu)
-    /// są przywracane do stanu `Pending`, aby zostały ponowione.
+    /// nie są automatycznie ponawiane (fail-closed), bo ponowny POST mógłby zdublować QSO.
     pub fn load_from_disk() -> Self {
         let path = Self::queue_path();
         let mut scheduler = match std::fs::read_to_string(&path) {
@@ -312,7 +312,11 @@ impl UploadScheduler {
         };
         for job in &mut scheduler.jobs {
             if job.status == UploadJobStatus::InFlight {
-                job.status = UploadJobStatus::Pending;
+                job.status = UploadJobStatus::Failed;
+                job.last_error = Some(
+                    "Przerwano w trakcie wysyłki; przed ponowieniem wymagana weryfikacja po stronie serwisu"
+                        .to_string(),
+                );
             }
         }
         scheduler

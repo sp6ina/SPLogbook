@@ -74,9 +74,9 @@ impl HamQthClient {
             ("adif", adif_text.as_str()),
         ];
 
-        // HamQTH klasyfikuje wynik kodem HTTP; żądanie nie jest ponawiane,
-        // bo ponowny POST mógłby zdublować QSO.
-        let resp = crate::core::http::http_client()
+        // HamQTH klasyfikuje wynik kodem HTTP; żądanie nie jest ponawiane ani
+        // przekierowywane, bo ponowny POST mógłby zdublować QSO lub ujawnić hasło.
+        let resp = crate::core::http::http_client_no_redirect(30)
             .post(endpoint)
             .form(&params)
             .send()

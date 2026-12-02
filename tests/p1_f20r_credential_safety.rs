@@ -425,3 +425,36 @@ fn production_does_not_contain_a_public_helper_returning_a_credential_url() {
         assert!(occurrences <= 1, "{forbidden} must not be duplicated");
     }
 }
+
+#[test]
+fn credential_bearing_uploaders_disable_http_redirects_and_lotw_requires_eof() {
+    for path in [
+        "src/cloud/hamqth.rs",
+        "src/cloud/hrdlog.rs",
+        "src/cloud/clublog.rs",
+        "src/cloud/qrz.rs",
+    ] {
+        let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+        assert!(
+            source.contains("http_client_no_redirect("),
+            "{path} must use http_client_no_redirect for credential-bearing POST uploads"
+        );
+    }
+
+    assert!(
+        splogbook::cloud::lotw::classify_lotw_report(
+            200,
+            "LoTW\n<eoh>\n<CALL:4>W1AW<QSL_RCVD:1>Y<eor>\n"
+        )
+        .is_err(),
+        "truncated HTTP 200 LoTW report without <APP_LoTW_EOF> must fail closed"
+    );
+    assert!(
+        splogbook::cloud::lotw::classify_lotw_report(
+            200,
+            "LoTW\n<eoh>\n<CALL:4>W1AW<QSL_RCVD:1>Y<eor>\n<APP_LoTW_EOF>\n"
+        )
+        .is_ok(),
+        "complete HTTP 200 LoTW report with <APP_LoTW_EOF> must succeed"
+    );
+}
