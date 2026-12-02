@@ -850,6 +850,20 @@ impl AdifEngine {
             env!("CARGO_PKG_VERSION").len(),
             env!("CARGO_PKG_VERSION")
         )?;
+        let mut userdef_idx = 1usize;
+        if qsos
+            .iter()
+            .any(|q| q.pga_ref.as_deref().is_some_and(|v| !v.is_empty()))
+        {
+            writeln!(writer, "<USERDEF{userdef_idx}:7:S>PGA_REF")?;
+            userdef_idx += 1;
+        }
+        if qsos
+            .iter()
+            .any(|q| q.qsl_manager.as_deref().is_some_and(|v| !v.is_empty()))
+        {
+            writeln!(writer, "<USERDEF{userdef_idx}:15:S>QSL_VIA_MANAGER")?;
+        }
         writeln!(writer, "<EOH>")?;
 
         for q in qsos {
@@ -1038,9 +1052,10 @@ impl AdifEngine {
         if let Some(v) = Self::adif_received_date(&qsl_rcvd, q.qsl_rcvd_date.as_deref()) {
             f.push(("QSLRDATE", v));
         }
+        let lotw_rcvd = Self::normalize_received_status(&q.lotw_qsl_rcvd);
         f.push(("LOTW_QSL_SENT", q.lotw_qsl_sent.clone()));
-        f.push(("LOTW_QSL_RCVD", q.lotw_qsl_rcvd.clone()));
-        if let Some(v) = Self::adif_received_date(&q.lotw_qsl_rcvd, q.lotw_qslrdate.as_deref()) {
+        f.push(("LOTW_QSL_RCVD", lotw_rcvd.clone()));
+        if let Some(v) = Self::adif_received_date(&lotw_rcvd, q.lotw_qslrdate.as_deref()) {
             f.push(("LOTW_QSLRDATE", v));
         }
         // F-20R / F20-R2: `LOTW_QSLSDATE` jest zgodne z ADIF tylko wtedy, gdy
@@ -1048,9 +1063,10 @@ impl AdifEngine {
         if let Some(v) = Self::adif_sent_date(&q.lotw_qsl_sent, q.lotw_qslsdate.as_deref()) {
             f.push(("LOTW_QSLSDATE", v));
         }
+        let eqsl_rcvd = Self::normalize_received_status(&q.eqsl_qsl_rcvd);
         f.push(("EQSL_QSL_SENT", q.eqsl_qsl_sent.clone()));
-        f.push(("EQSL_QSL_RCVD", q.eqsl_qsl_rcvd.clone()));
-        if let Some(v) = Self::adif_received_date(&q.eqsl_qsl_rcvd, q.eqsl_qslrdate.as_deref()) {
+        f.push(("EQSL_QSL_RCVD", eqsl_rcvd.clone()));
+        if let Some(v) = Self::adif_received_date(&eqsl_rcvd, q.eqsl_qslrdate.as_deref()) {
             f.push(("EQSL_QSLRDATE", v));
         }
         if let Some(v) = Self::adif_sent_date(&q.eqsl_qsl_sent, q.eqsl_qslsdate.as_deref()) {
@@ -2157,5 +2173,34 @@ mod s17f_tests {
                 "status {status:?} must not export a QSL date: {adif}"
             );
         }
+
+        let mut qso_online = QsoRecord::new("SP6INA", "20m", "CW");
+        qso_online.lotw_qsl_rcvd = "V".to_string();
+        qso_online.lotw_qslrdate = Some("2026-02-03".to_string());
+        qso_online.eqsl_qsl_rcvd = "v".to_string();
+        qso_online.eqsl_qslrdate = Some("2026-02-04".to_string());
+        qso_online.pga_ref = Some("WR01".to_string());
+        qso_online.qsl_manager = Some("SP6ABC".to_string());
+        let adif_online = export_adif(std::slice::from_ref(&qso_online), "SPLogbook", "SP6INA");
+        assert!(adif_online.contains("<LOTW_QSL_RCVD:1>Y"), "{adif_online}");
+        assert!(!adif_online.contains("<LOTW_QSL_RCVD:1>V"), "{adif_online}");
+        assert!(
+            adif_online.contains("<LOTW_QSLRDATE:8>20260203"),
+            "{adif_online}"
+        );
+        assert!(adif_online.contains("<EQSL_QSL_RCVD:1>Y"), "{adif_online}");
+        assert!(!adif_online.contains("<EQSL_QSL_RCVD:1>V"), "{adif_online}");
+        assert!(
+            adif_online.contains("<EQSL_QSLRDATE:8>20260204"),
+            "{adif_online}"
+        );
+        assert!(
+            adif_online.contains("<USERDEF1:7:S>PGA_REF"),
+            "{adif_online}"
+        );
+        assert!(
+            adif_online.contains("<USERDEF2:15:S>QSL_VIA_MANAGER"),
+            "{adif_online}"
+        );
     }
 }
