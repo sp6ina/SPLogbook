@@ -1285,3 +1285,47 @@ fn manual_menu_paths_match_interface_labels() {
         }
     }
 }
+
+#[test]
+fn cldr_pluralization_rules_cover_all_7_languages() {
+    use splogbook::core::i18n::{Language, PluralCategory, plural_category, select_plural};
+
+    // Polish: 1 -> One; 2..4 (not 12..14) -> Few; 0, 5..21, 25 -> Many
+    assert_eq!(plural_category(Language::Pl, 1), PluralCategory::One);
+    assert_eq!(plural_category(Language::Pl, 2), PluralCategory::Few);
+    assert_eq!(plural_category(Language::Pl, 5), PluralCategory::Many);
+    assert_eq!(plural_category(Language::Pl, 12), PluralCategory::Many);
+    assert_eq!(plural_category(Language::Pl, 22), PluralCategory::Few);
+    assert_eq!(plural_category(Language::Pl, 25), PluralCategory::Many);
+    assert_eq!(
+        select_plural(
+            Language::Pl,
+            3,
+            "łączność",
+            "łączności",
+            "łączności",
+            "łączności"
+        ),
+        "łączności"
+    );
+
+    // Russian: 1, 21 -> One (not 11); 2, 22 -> Few (not 12..14); 5, 11 -> Many
+    assert_eq!(plural_category(Language::Ru, 1), PluralCategory::One);
+    assert_eq!(plural_category(Language::Ru, 2), PluralCategory::Few);
+    assert_eq!(plural_category(Language::Ru, 5), PluralCategory::Many);
+    assert_eq!(plural_category(Language::Ru, 11), PluralCategory::Many);
+    assert_eq!(plural_category(Language::Ru, 21), PluralCategory::One);
+    assert_eq!(plural_category(Language::Ru, 22), PluralCategory::Few);
+
+    // French: 0, 1 -> One; 2 -> Other
+    assert_eq!(plural_category(Language::Fr, 0), PluralCategory::One);
+    assert_eq!(plural_category(Language::Fr, 1), PluralCategory::One);
+    assert_eq!(plural_category(Language::Fr, 2), PluralCategory::Other);
+
+    // English, German, Spanish, Italian: 1 -> One; 0, 2 -> Other
+    for lang in [Language::En, Language::De, Language::Es, Language::It] {
+        assert_eq!(plural_category(lang, 0), PluralCategory::Other);
+        assert_eq!(plural_category(lang, 1), PluralCategory::One);
+        assert_eq!(plural_category(lang, 2), PluralCategory::Other);
+    }
+}

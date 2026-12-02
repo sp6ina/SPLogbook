@@ -363,7 +363,8 @@ impl QslDesignerDialog {
 
                             let labels_per_page = (cols * rows_per_page).max(1);
                             let mut doc = PdfDocument::new("QSL Labels Sheet");
-                            let unicode_font = crate::gui::app_export::embed_unicode_font(&mut doc);
+                            let unicode_font =
+                                crate::gui::app::app_export::embed_unicode_font(&mut doc);
 
                             for chunk in self.queued_qsos.chunks(labels_per_page) {
                                 let mut ops: Vec<Op> = Vec::new();
@@ -373,7 +374,7 @@ impl QslDesignerDialog {
                                     let x_mm = self.margin_left_mm + (col as f32) * col_w_mm;
                                     let y_mm = 297.0 - self.margin_top_mm - (row as f32) * row_h_mm;
 
-                                    ops.extend(crate::gui::app_export::pdf_text_ops(
+                                    ops.extend(crate::gui::app::app_export::pdf_text_ops(
                                         format!("TO: {}", qso.callsign),
                                         11.0,
                                         x_mm + 2.0,
@@ -381,7 +382,7 @@ impl QslDesignerDialog {
                                         true,
                                         &unicode_font,
                                     ));
-                                    ops.extend(crate::gui::app_export::pdf_text_ops(
+                                    ops.extend(crate::gui::app::app_export::pdf_text_ops(
                                         format!("QSO: {} {}", qso.qso_date, qso.time_on),
                                         9.0,
                                         x_mm + 2.0,
@@ -389,7 +390,7 @@ impl QslDesignerDialog {
                                         false,
                                         &unicode_font,
                                     ));
-                                    ops.extend(crate::gui::app_export::pdf_text_ops(
+                                    ops.extend(crate::gui::app::app_export::pdf_text_ops(
                                         format!(
                                             "{} | {} | RST {}",
                                             qso.band, qso.mode, qso.rst_sent
@@ -400,7 +401,7 @@ impl QslDesignerDialog {
                                         false,
                                         &unicode_font,
                                     ));
-                                    ops.extend(crate::gui::app_export::pdf_text_ops(
+                                    ops.extend(crate::gui::app::app_export::pdf_text_ops(
                                         format!("TNX QSL! 73 de {my_callsign}"),
                                         8.0,
                                         x_mm + 2.0,

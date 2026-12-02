@@ -816,10 +816,14 @@ async fn obtain_source(entry: &PluginCatalogEntry) -> Result<Vec<u8>, Marketplac
                     .get(reqwest::header::LOCATION)
                     .and_then(|v| v.to_str().ok())
                     .ok_or_else(|| {
-                        MarketplaceError::DisallowedPath("brak nagłówka Location w przekierowaniu".into())
+                        MarketplaceError::DisallowedPath(
+                            "brak nagłówka Location w przekierowaniu".into(),
+                        )
                     })?;
                 let next = current_url.join(loc).map_err(|_| {
-                    MarketplaceError::DisallowedPath(format!("nieprawidłowy cel przekierowania: {loc}"))
+                    MarketplaceError::DisallowedPath(format!(
+                        "nieprawidłowy cel przekierowania: {loc}"
+                    ))
                 })?;
                 current_url = validate_download_url(next.as_str())?;
                 hops += 1;

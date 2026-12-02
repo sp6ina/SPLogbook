@@ -761,7 +761,7 @@ mod app_chrome;
 mod app_input;
 
 #[path = "app_export.rs"]
-mod app_export;
+pub mod app_export;
 
 #[path = "app_layout.rs"]
 mod app_layout;

@@ -136,3 +136,75 @@ fn test_theme_guard_no_forbidden_colors() {
         );
     }
 }
+
+#[test]
+fn pdf_export_embeds_unicode_ttf_for_diacritics_and_cyrillic() {
+    use splogbook::core::qso::QsoRecord;
+    use splogbook::gui::app::app_export::build_log_pdf_bytes;
+
+    let mut q1 = QsoRecord::new("SP6INA", "20m", "CW");
+    q1.qso_date = "20261114".to_string();
+    q1.time_on = "120000".to_string();
+    q1.country = Some("Wrocław — zażółć gęślą jaźń".to_string());
+
+    let mut q2 = QsoRecord::new("DL1ABC", "40m", "SSB");
+    q2.qso_date = "20261114".to_string();
+    q2.time_on = "120500".to_string();
+    q2.country = Some("München Straße / España / Français / Città".to_string());
+
+    let mut q3 = QsoRecord::new("UA3ABC", "80m", "CW");
+    q3.qso_date = "20261114".to_string();
+    q3.time_on = "121000".to_string();
+    q3.country = Some("Москва".to_string());
+
+    let (pdf_bytes, font_name) = build_log_pdf_bytes("SP6INA", &[q1, q2, q3]);
+    assert!(
+        pdf_bytes.starts_with(b"%PDF-"),
+        "PDF output must start with %PDF- header"
+    );
+    assert!(
+        pdf_bytes.len() > 2048,
+        "PDF with embedded TTF must be non-trivial"
+    );
+    assert_ne!(
+        font_name, "Builtin-Helvetica",
+        "PDF export must embed a TrueType Unicode font instead of ASCII Builtin fallback"
+    );
+    assert_eq!(font_name, "Ubuntu-Light");
+}
+
+#[test]
+fn marketplace_download_url_enforces_https_allowlist() {
+    use splogbook::plugins::marketplace::validate_download_url;
+
+    assert!(
+        validate_download_url(
+            "https://github.com/sp6ina/SPLogbook/releases/download/v1.4.0/p.rhai"
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_download_url(
+            "https://raw.githubusercontent.com/sp6ina/SPLogbook/main/plugins/catalog.json"
+        )
+        .is_ok()
+    );
+    assert!(validate_download_url("https://objects.githubusercontent.com/some/asset.rhai").is_ok());
+    assert!(validate_download_url("https://splogbook.org/plugins/test.rhai").is_ok());
+
+    for bad in [
+        "",
+        "http://github.com/sp6ina/SPLogbook/raw/main/test.rhai",
+        "https://evil.example.com/plugin.rhai",
+        "https://github.com@evil.example.com/plugin.rhai",
+        "https://127.0.0.1/plugin.rhai",
+        "https://[::1]/plugin.rhai",
+        "https://github.com:8443/sp6ina/plugin.rhai",
+        "file:///etc/passwd",
+    ] {
+        assert!(
+            validate_download_url(bad).is_err(),
+            "disallowed URL must be rejected: {bad}"
+        );
+    }
+}

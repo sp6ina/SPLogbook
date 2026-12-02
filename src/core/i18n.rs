@@ -49,7 +49,7 @@ pub const fn plural_category(lang: Language, count: u64) -> PluralCategory {
         Language::Pl => {
             if count == 1 {
                 PluralCategory::One
-            } else if (2..=4).contains(&mod10) && !(12..=14).contains(&mod100) {
+            } else if matches!(mod10, 2..=4) && !matches!(mod100, 12..=14) {
                 PluralCategory::Few
             } else {
                 PluralCategory::Many
@@ -58,7 +58,7 @@ pub const fn plural_category(lang: Language, count: u64) -> PluralCategory {
         Language::Ru => {
             if mod10 == 1 && mod100 != 11 {
                 PluralCategory::One
-            } else if (2..=4).contains(&mod10) && !(12..=14).contains(&mod100) {
+            } else if matches!(mod10, 2..=4) && !matches!(mod100, 12..=14) {
                 PluralCategory::Few
             } else {
                 PluralCategory::Many

@@ -19,7 +19,8 @@ pub fn embed_unicode_font(doc: &mut printpdf::PdfDocument) -> PdfUnicodeFont {
     let mut warnings = Vec::new();
     for name in ["Ubuntu-Light", "Hack"] {
         if let Some(font_data) = defs.font_data.get(name)
-            && let Some(parsed) = printpdf::ParsedFont::from_bytes(&font_data.font, 0, &mut warnings)
+            && let Some(parsed) =
+                printpdf::ParsedFont::from_bytes(&font_data.font, 0, &mut warnings)
         {
             let id = doc.add_font(&parsed);
             return PdfUnicodeFont {
@@ -29,8 +30,14 @@ pub fn embed_unicode_font(doc: &mut printpdf::PdfDocument) -> PdfUnicodeFont {
         }
     }
     let system_candidates: &[(&str, &str)] = &[
-        ("DejaVuSans", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
-        ("LiberationSans", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
+        (
+            "DejaVuSans",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ),
+        (
+            "LiberationSans",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        ),
         ("Arial", r"C:\Windows\Fonts\arial.ttf"),
     ];
     for &(label, path) in system_candidates {
@@ -107,7 +114,14 @@ pub fn build_log_pdf_bytes(
     let x_positions = [10.0f32, 35.0, 55.0, 85.0, 105.0, 125.0, 140.0, 155.0, 185.0];
 
     let mut ops: Vec<Op> = Vec::new();
-    ops.extend(pdf_text_ops("SPLogbook Log", 24.0, 10.0, 280.0, true, &font));
+    ops.extend(pdf_text_ops(
+        "SPLogbook Log",
+        24.0,
+        10.0,
+        280.0,
+        true,
+        &font,
+    ));
     ops.extend(pdf_text_ops(
         format!("Operator: {callsign}"),
         12.0,
@@ -127,7 +141,14 @@ pub fn build_log_pdf_bytes(
 
     let mut y_pos = 250.0f32;
     for (i, header) in headers.iter().enumerate() {
-        ops.extend(pdf_text_ops(*header, 10.0, x_positions[i], y_pos, true, &font));
+        ops.extend(pdf_text_ops(
+            *header,
+            10.0,
+            x_positions[i],
+            y_pos,
+            true,
+            &font,
+        ));
     }
     y_pos -= 5.0;
 
@@ -141,13 +162,62 @@ pub fn build_log_pdf_bytes(
             y_pos = 280.0;
             page_num += 1;
         }
-        ops.extend(pdf_text_ops(qso.qso_date.as_str(), 10.0, x_positions[0], y_pos, false, &font));
-        ops.extend(pdf_text_ops(qso.time_on.as_str(), 10.0, x_positions[1], y_pos, false, &font));
-        ops.extend(pdf_text_ops(qso.callsign.as_str(), 10.0, x_positions[2], y_pos, false, &font));
-        ops.extend(pdf_text_ops(qso.band.as_str(), 10.0, x_positions[3], y_pos, false, &font));
-        ops.extend(pdf_text_ops(qso.mode.as_str(), 10.0, x_positions[4], y_pos, false, &font));
-        ops.extend(pdf_text_ops(qso.rst_sent.as_str(), 10.0, x_positions[5], y_pos, false, &font));
-        ops.extend(pdf_text_ops(qso.rst_rcvd.as_str(), 10.0, x_positions[6], y_pos, false, &font));
+        ops.extend(pdf_text_ops(
+            qso.qso_date.as_str(),
+            10.0,
+            x_positions[0],
+            y_pos,
+            false,
+            &font,
+        ));
+        ops.extend(pdf_text_ops(
+            qso.time_on.as_str(),
+            10.0,
+            x_positions[1],
+            y_pos,
+            false,
+            &font,
+        ));
+        ops.extend(pdf_text_ops(
+            qso.callsign.as_str(),
+            10.0,
+            x_positions[2],
+            y_pos,
+            false,
+            &font,
+        ));
+        ops.extend(pdf_text_ops(
+            qso.band.as_str(),
+            10.0,
+            x_positions[3],
+            y_pos,
+            false,
+            &font,
+        ));
+        ops.extend(pdf_text_ops(
+            qso.mode.as_str(),
+            10.0,
+            x_positions[4],
+            y_pos,
+            false,
+            &font,
+        ));
+        ops.extend(pdf_text_ops(
+            qso.rst_sent.as_str(),
+            10.0,
+            x_positions[5],
+            y_pos,
+            false,
+            &font,
+        ));
+        ops.extend(pdf_text_ops(
+            qso.rst_rcvd.as_str(),
+            10.0,
+            x_positions[6],
+            y_pos,
+            false,
+            &font,
+        ));
         ops.extend(pdf_text_ops(
             qso.country.as_deref().unwrap_or(""),
             10.0,
@@ -187,7 +257,10 @@ pub fn build_log_pdf_bytes(
 
     doc.pages.push(PdfPage::new(Mm(210.0), Mm(297.0), ops));
     let mut warnings = Vec::new();
-    (doc.save(&PdfSaveOptions::default(), &mut warnings), font.font_name)
+    (
+        doc.save(&PdfSaveOptions::default(), &mut warnings),
+        font.font_name,
+    )
 }
 
 impl SpLogApp {
@@ -314,24 +387,24 @@ impl SpLogApp {
             let log_db = std::sync::Arc::clone(&self.services.log_db);
             let journal_id = self.active_journal.id.clone();
             let callsign = self.config.station.callsign.clone();
-            let notice_tx = self.runtime.notice_tx.clone();
+            let notice_tx = self.runtime.notice_sender();
             std::thread::spawn(move || {
                 let qsos = match log_db.lock() {
                     Ok(db) => match db.get_all_qsos_for_journal(&journal_id) {
                         Ok(list) => list,
                         Err(e) => {
-                            let _ = notice_tx.send(BackgroundNotice {
-                                severity: crate::gui::state::ToastSeverity::Error,
-                                msg: Msg::new(key::EXPORT_ERR_READ_LOG).arg("err", e),
-                            });
+                            notice_tx.send(
+                                crate::gui::state::ToastSeverity::Error,
+                                Msg::new(key::EXPORT_ERR_READ_LOG).arg("err", e),
+                            );
                             return;
                         }
                     },
                     Err(e) => {
-                        let _ = notice_tx.send(BackgroundNotice {
-                            severity: crate::gui::state::ToastSeverity::Error,
-                            msg: Msg::new(key::EXPORT_ERR_OPEN_LOG).arg("err", e),
-                        });
+                        notice_tx.send(
+                            crate::gui::state::ToastSeverity::Error,
+                            Msg::new(key::EXPORT_ERR_OPEN_LOG).arg("err", e),
+                        );
                         return;
                     }
                 };
@@ -344,19 +417,19 @@ impl SpLogApp {
                             .unwrap_or_default()
                             .to_string_lossy()
                             .to_string();
-                        let _ = notice_tx.send(BackgroundNotice {
-                            severity: crate::gui::state::ToastSeverity::Success,
-                            msg: Msg::new(key::EXPORT_PDF_DONE)
+                        notice_tx.send(
+                            crate::gui::state::ToastSeverity::Success,
+                            Msg::new(key::EXPORT_PDF_DONE)
                                 .arg("count", row_count)
                                 .arg("file", filename),
-                        });
+                        );
                         let _ = open::that(&path);
                     }
                     Err(e) => {
-                        let _ = notice_tx.send(BackgroundNotice {
-                            severity: crate::gui::state::ToastSeverity::Error,
-                            msg: Msg::new(key::EXPORT_ERR_SAVE_PDF).arg("err", e),
-                        });
+                        notice_tx.send(
+                            crate::gui::state::ToastSeverity::Error,
+                            Msg::new(key::EXPORT_ERR_SAVE_PDF).arg("err", e),
+                        );
                     }
                 }
             });
@@ -371,7 +444,7 @@ impl SpLogApp {
         {
             let log_db = std::sync::Arc::clone(&self.services.log_db);
             let journal_id = self.active_journal.id.clone();
-            let notice_tx = self.runtime.notice_tx.clone();
+            let notice_tx = self.runtime.notice_sender();
             std::thread::spawn(move || {
                 use geo_types::Point;
                 use gpx::{Gpx, GpxVersion, Waypoint};
@@ -380,18 +453,18 @@ impl SpLogApp {
                     Ok(db) => match db.get_all_qsos_for_journal(&journal_id) {
                         Ok(list) => list,
                         Err(e) => {
-                            let _ = notice_tx.send(BackgroundNotice {
-                                severity: crate::gui::state::ToastSeverity::Error,
-                                msg: Msg::new(key::EXPORT_ERR_READ_LOG).arg("err", e),
-                            });
+                            notice_tx.send(
+                                crate::gui::state::ToastSeverity::Error,
+                                Msg::new(key::EXPORT_ERR_READ_LOG).arg("err", e),
+                            );
                             return;
                         }
                     },
                     Err(e) => {
-                        let _ = notice_tx.send(BackgroundNotice {
-                            severity: crate::gui::state::ToastSeverity::Error,
-                            msg: Msg::new(key::EXPORT_ERR_OPEN_LOG).arg("err", e),
-                        });
+                        notice_tx.send(
+                            crate::gui::state::ToastSeverity::Error,
+                            Msg::new(key::EXPORT_ERR_OPEN_LOG).arg("err", e),
+                        );
                         return;
                     }
                 };
@@ -406,7 +479,8 @@ impl SpLogApp {
                     if let Some(grid) = &qso.gridsquare
                         && let Ok(coords) = crate::core::geo::locator_to_coordinates(grid)
                     {
-                        let mut waypoint = Waypoint::new(Point::new(coords.longitude, coords.latitude));
+                        let mut waypoint =
+                            Waypoint::new(Point::new(coords.longitude, coords.latitude));
                         waypoint.name = Some(qso.callsign.clone());
                         waypoint.description = Some(format!("{} {}", qso.band, qso.mode));
                         gpx.waypoints.push(waypoint);
@@ -417,10 +491,10 @@ impl SpLogApp {
                 let file = match std::fs::File::create(&path) {
                     Ok(file) => file,
                     Err(e) => {
-                        let _ = notice_tx.send(BackgroundNotice {
-                            severity: crate::gui::state::ToastSeverity::Error,
-                            msg: Msg::new(key::EXPORT_ERR_CREATE_GPX).arg("err", e),
-                        });
+                        notice_tx.send(
+                            crate::gui::state::ToastSeverity::Error,
+                            Msg::new(key::EXPORT_ERR_CREATE_GPX).arg("err", e),
+                        );
                         return;
                     }
                 };
@@ -431,19 +505,19 @@ impl SpLogApp {
                             .unwrap_or_default()
                             .to_string_lossy()
                             .to_string();
-                        let _ = notice_tx.send(BackgroundNotice {
-                            severity: crate::gui::state::ToastSeverity::Success,
-                            msg: Msg::new(key::EXPORT_GPX_DONE)
+                        notice_tx.send(
+                            crate::gui::state::ToastSeverity::Success,
+                            Msg::new(key::EXPORT_GPX_DONE)
                                 .arg("count", row_count)
                                 .arg("file", filename),
-                        });
+                        );
                         let _ = open::that(&path);
                     }
                     Err(e) => {
-                        let _ = notice_tx.send(BackgroundNotice {
-                            severity: crate::gui::state::ToastSeverity::Error,
-                            msg: Msg::new(key::EXPORT_ERR_SAVE_GPX).arg("err", e),
-                        });
+                        notice_tx.send(
+                            crate::gui::state::ToastSeverity::Error,
+                            Msg::new(key::EXPORT_ERR_SAVE_GPX).arg("err", e),
+                        );
                     }
                 }
             });
