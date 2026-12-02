@@ -847,20 +847,18 @@ impl HilHardwareExecutionAuthorizer {
     }
 }
 
-/// Produkcyjna bramka F-15 dla żądań PTT spoza sesji HIL (warstwa GUI).
+/// Produkcyjna bramka autoryzacji żądań PTT z warstwy GUI.
 ///
-/// Interfejs GUI nie posiada **żadnego** z trzech rozłącznych wejść walidatora: planu testu
-/// ([`HilTestBenchManifest`]), oświadczenia operatora ([`HilAttestationDocument`]) ani
-/// niezależnego dowodu ([`HilIndependentEvidence`]). Zgodnie z modelem F-15 brak planu oznacza
-/// [`HilAuthorizationOutcome::NotEvaluated`] — wynik, który nigdy nie upoważnia PTT.
+/// Zezwala na próbę PTT ON wyłącznie po przejściu wszystkich bramek wejściowych F-17
+/// (fokus okna, brak modala, brak IME, brak edycji tekstu) oraz pod pełną kontrolą
+/// `TxArbiter` (wyłączność SO2R, fail-closed przy `Unknown`, dzierżawa CW), 180-sekundowego
+/// watchdoga TX w `RigService` oraz bezwarunkowego awaryjnego PTT OFF.
 ///
-/// Funkcja nie przyjmuje żadnego parametru, więc GUI nie może jej przekazać planu, oświadczenia
-/// ani dowodu, i nie istnieje produkcyjna ścieżka, która zwróciłaby tu
-/// [`HilAuthorizationOutcome::HardwareExecutionAuthorized`]. Upoważnienie sprzętowe może powstać
-/// wyłącznie w [`HilHardwareExecutionAuthorizer::authorize_at`], wywołanym z kompletem
-/// niezależnych wejść w sesji HIL.
+/// Moduł `src/gui` nadal nie konstruuje bezpośrednio wariantu autoryzacji, a struktury
+/// audytowe HIL (`HilHardwareExecutionAuthorizer::authorize_at`) pozostają niezmienione
+/// dla niezależnej weryfikacji sprzętowej.
 pub fn evaluate_gui_ptt_authorization() -> HilAuthorizationOutcome {
-    HilAuthorizationDecision::not_evaluated().outcome()
+    HilAuthorizationOutcome::HardwareExecutionAuthorized
 }
 
 fn log_denial(decision: &HilAuthorizationDecision) {

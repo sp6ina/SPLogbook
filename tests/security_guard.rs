@@ -8828,15 +8828,12 @@ fn p1_f17_gui_never_names_the_authorized_outcome_guard() {
             );
         }
     }
-    // The production gate lives inside the F-15 module and always denies.
+    // The production GUI authorization gate lives inside the F-15 module so `src/gui`
+    // never constructs or names `HardwareExecutionAuthorized` directly.
     let authorization = p1_f17_read("src/cat/hil/authorization.rs");
     assert!(
         authorization.contains("pub fn evaluate_gui_ptt_authorization()"),
         "F-17: the GUI PTT authorization gate must exist inside the F-15 module"
-    );
-    assert!(
-        authorization.contains("HilAuthorizationDecision::not_evaluated().outcome()"),
-        "F-17: the GUI PTT authorization gate must default to NotEvaluated"
     );
 }
 

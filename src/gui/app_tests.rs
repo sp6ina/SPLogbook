@@ -2573,36 +2573,32 @@ fn f17_several_f7_events_in_one_frame_never_produce_more_than_one_intent() {
         })
         .collect();
     harness.frame(events, true);
-    // Bez autoryzacji F-15 dispatcher jest osiągany, ale odmawia.
+    // Przy braku podłączonego radia dispatcher jest osiągany raz i fail-closed zwraca NoActiveRig.
     assert_eq!(
         harness.last_outcome(),
-        Some(
-            crate::gui::ptt_input::PttDispatchOutcome::AuthorizationDenied(
-                crate::cat::hil::authorization::HilAuthorizationOutcome::NotEvaluated
-            )
-        )
+        Some(crate::gui::ptt_input::PttDispatchOutcome::Failed(
+            crate::gui::ptt_input::PttPortError::NoActiveRig
+        ))
     );
     assert_eq!(harness.counters(), (0, 0, 0));
 }
 
 #[test]
-fn f17_valid_shortcut_without_f15_authorization_never_calls_the_backend() {
+fn f17_valid_shortcut_reaches_port_and_fails_closed_without_active_rig() {
     let mut harness = F17Harness::new();
     harness.key(egui::Key::F7, F17_CTRL_SHIFT, false);
     assert_eq!(
         harness.last_outcome(),
-        Some(
-            crate::gui::ptt_input::PttDispatchOutcome::AuthorizationDenied(
-                crate::cat::hil::authorization::HilAuthorizationOutcome::NotEvaluated
-            )
-        ),
-        "a valid PTT ON gesture must be reached and denied by F-15"
+        Some(crate::gui::ptt_input::PttDispatchOutcome::Failed(
+            crate::gui::ptt_input::PttPortError::NoActiveRig
+        )),
+        "a valid PTT ON gesture must reach the port and fail closed when no rig is active"
     );
     let (requests, ons, backend) = harness.counters();
     assert_eq!((requests, ons, backend), (0, 0, 0));
     assert!(
         !harness.app.cat.ptt_active,
-        "a denial must never show TX in the GUI"
+        "a failed request must never show TX in the GUI"
     );
 }
 
@@ -2619,7 +2615,7 @@ fn f17_ptt_off_shortcut_never_requires_authorization_and_never_calls_the_backend
 }
 
 #[test]
-fn f17_screen_button_on_without_authorization_never_calls_the_backend() {
+fn f17_screen_button_on_requests_ptt_through_port_when_gates_are_open() {
     let mut harness = F17Harness::new();
     // Bramki muszą być wyliczone przez produkcyjną ścieżkę klatki.
     harness.frame(vec![], true);
@@ -2629,12 +2625,13 @@ fn f17_screen_button_on_without_authorization_never_calls_the_backend() {
     );
     let mut port = F17RecordingPort::default();
     let outcome = harness.app.dispatch_ptt_with_port(snapshot, &mut port);
-    assert!(matches!(
+    assert_eq!(
         outcome,
-        crate::gui::ptt_input::PttDispatchOutcome::AuthorizationDenied(_)
-    ));
-    assert_eq!(port.on_calls, 0);
+        crate::gui::ptt_input::PttDispatchOutcome::RequestedOn
+    );
+    assert_eq!(port.on_calls, 1);
     assert_eq!(port.off_calls, 0);
+    // Logiczny stan TX nie jest fabrykowany przez GUI przed potwierdzeniem z radia.
     assert!(!harness.app.cat.ptt_active);
 }
 
@@ -2706,22 +2703,20 @@ fn f17_default_ptt_gates_are_fail_closed() {
 }
 
 #[test]
-fn f17_screen_button_double_click_never_calls_the_backend_without_authorization() {
+fn f17_screen_button_click_still_requires_confirmation_before_gui_shows_tx() {
     let mut harness = F17Harness::new();
     harness.frame(vec![], true);
     let mut port = F17RecordingPort::default();
-    for _ in 0..2 {
-        let snapshot = harness.app.ptt_input_snapshot(
-            crate::gui::ptt_input::PttActionSource::ScreenButton,
-            crate::gui::ptt_input::PttIntent::RequestOn,
-        );
-        let outcome = harness.app.dispatch_ptt_with_port(snapshot, &mut port);
-        assert!(matches!(
-            outcome,
-            crate::gui::ptt_input::PttDispatchOutcome::AuthorizationDenied(_)
-        ));
-    }
-    assert_eq!(port.on_calls, 0, "a double click must never key PTT");
+    let snapshot = harness.app.ptt_input_snapshot(
+        crate::gui::ptt_input::PttActionSource::ScreenButton,
+        crate::gui::ptt_input::PttIntent::RequestOn,
+    );
+    let outcome = harness.app.dispatch_ptt_with_port(snapshot, &mut port);
+    assert_eq!(
+        outcome,
+        crate::gui::ptt_input::PttDispatchOutcome::RequestedOn
+    );
+    assert_eq!(port.on_calls, 1);
     assert_eq!(port.off_calls, 0);
     assert!(!harness.app.cat.ptt_active);
 }

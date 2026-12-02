@@ -1090,3 +1090,107 @@ fn f17_zero_ptt_on_without_authorization_across_the_whole_matrix() {
         "PTT OFF must stay reachable without authorization"
     );
 }
+
+#[test]
+fn production_gui_ptt_authorization_allows_on_under_open_gates_and_preserves_all_guards() {
+    let auth = splogbook::cat::hil::authorization::evaluate_gui_ptt_authorization();
+    assert!(auth.authorizes_hardware_ptt());
+
+    let open = open_gates();
+    let on_open = snapshot(
+        PttActionSource::ScreenButton,
+        PttIntent::RequestOn,
+        true,
+        false,
+        true,
+        open,
+    );
+
+    let mut port = RecordingPort::default();
+    assert_eq!(
+        dispatch(&on_open, PttTransmitState::Idle, auth, &mut port),
+        PttDispatchOutcome::RequestedOn
+    );
+    assert_eq!(port.on_calls, 1);
+
+    // Modal, brak fokusu i pole tekstowe nadal blokują PTT ON.
+    for (gates, expected) in [
+        (
+            PttInputGates {
+                modal_open: true,
+                ..open
+            },
+            PttDispatchOutcome::IgnoredModalOpen,
+        ),
+        (
+            PttInputGates {
+                window_focused: false,
+                ..open
+            },
+            PttDispatchOutcome::IgnoredWindowUnfocused,
+        ),
+        (
+            PttInputGates {
+                text_editing: true,
+                ..open
+            },
+            PttDispatchOutcome::IgnoredTextEditing,
+        ),
+    ] {
+        let mut p = RecordingPort::default();
+        let inp = snapshot(
+            PttActionSource::KeyboardShortcut,
+            PttIntent::RequestOn,
+            true,
+            false,
+            true,
+            gates,
+        );
+        assert_eq!(dispatch(&inp, PttTransmitState::Idle, auth, &mut p), expected);
+        assert_eq!(p.on_calls, 0);
+    }
+
+    // Stan Unknown oraz zajęty arbiter (Owned / Requesting / Releasing) nadal blokują PTT ON.
+    for (tx_state, expected) in [
+        (
+            PttTransmitState::Unknown,
+            PttDispatchOutcome::RefusedUnknownTxState,
+        ),
+        (
+            PttTransmitState::Owned,
+            PttDispatchOutcome::AlreadyTransmitting,
+        ),
+        (PttTransmitState::Requesting, PttDispatchOutcome::RefusedBusy),
+        (PttTransmitState::Releasing, PttDispatchOutcome::RefusedBusy),
+    ] {
+        let mut p = RecordingPort::default();
+        assert_eq!(dispatch(&on_open, tx_state, auth, &mut p), expected);
+        assert_eq!(p.on_calls, 0);
+    }
+
+    // PTT OFF działa w każdym aktywnym / nieznanym stanie, w tym przy fokusie w polu tekstowym.
+    let off_in_text = snapshot(
+        PttActionSource::KeyboardShortcut,
+        PttIntent::RequestOff,
+        true,
+        false,
+        true,
+        PttInputGates {
+            text_editing: true,
+            ..open
+        },
+    );
+    for tx_state in [
+        PttTransmitState::Owned,
+        PttTransmitState::Requesting,
+        PttTransmitState::Releasing,
+        PttTransmitState::Unknown,
+    ] {
+        let mut p = RecordingPort::default();
+        assert_eq!(
+            dispatch(&off_in_text, tx_state, auth, &mut p),
+            PttDispatchOutcome::RequestedOff
+        );
+        assert_eq!(p.off_calls, 1);
+    }
+}
