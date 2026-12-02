@@ -384,30 +384,30 @@ impl SpLogApp {
             .set_file_name("SPLogbook.pdf")
             .save_file()
         {
-            let log_db = std::sync::Arc::clone(&self.services.log_db);
-            let journal_id = self.active_journal.id.clone();
-            let callsign = self.config.station.callsign.clone();
-            let notice_tx = self.runtime.notice_sender();
-            std::thread::spawn(move || {
-                let qsos = match log_db.lock() {
-                    Ok(db) => match db.get_all_qsos_for_journal(&journal_id) {
-                        Ok(list) => list,
-                        Err(e) => {
-                            notice_tx.send(
-                                crate::gui::state::ToastSeverity::Error,
-                                Msg::new(key::EXPORT_ERR_READ_LOG).arg("err", e),
-                            );
-                            return;
-                        }
-                    },
+            let qsos = match self.services.log_db.lock() {
+                Ok(db) => match db.get_all_qsos_for_journal(&self.active_journal.id) {
+                    Ok(list) => list,
                     Err(e) => {
-                        notice_tx.send(
-                            crate::gui::state::ToastSeverity::Error,
-                            Msg::new(key::EXPORT_ERR_OPEN_LOG).arg("err", e),
+                        self.gui.chrome.status_message = Some(
+                            Msg::new(key::EXPORT_ERR_READ_LOG)
+                                .arg("err", &e)
+                                .text(self.gui.appearance.language),
                         );
                         return;
                     }
-                };
+                },
+                Err(e) => {
+                    self.gui.chrome.status_message = Some(
+                        Msg::new(key::EXPORT_ERR_OPEN_LOG)
+                            .arg("err", &e)
+                            .text(self.gui.appearance.language),
+                    );
+                    return;
+                }
+            };
+            let callsign = self.config.station.callsign.clone();
+            let notice_tx = self.runtime.notice_sender();
+            std::thread::spawn(move || {
                 let row_count = qsos.len();
                 let (bytes, _) = build_log_pdf_bytes(&callsign, &qsos);
                 match std::fs::write(&path, bytes) {
@@ -442,32 +442,31 @@ impl SpLogApp {
             .set_file_name("SPLogbook.gpx")
             .save_file()
         {
-            let log_db = std::sync::Arc::clone(&self.services.log_db);
-            let journal_id = self.active_journal.id.clone();
+            let qsos = match self.services.log_db.lock() {
+                Ok(db) => match db.get_all_qsos_for_journal(&self.active_journal.id) {
+                    Ok(list) => list,
+                    Err(e) => {
+                        self.gui.chrome.status_message = Some(
+                            Msg::new(key::EXPORT_ERR_READ_LOG)
+                                .arg("err", &e)
+                                .text(self.gui.appearance.language),
+                        );
+                        return;
+                    }
+                },
+                Err(e) => {
+                    self.gui.chrome.status_message = Some(
+                        Msg::new(key::EXPORT_ERR_OPEN_LOG)
+                            .arg("err", &e)
+                            .text(self.gui.appearance.language),
+                    );
+                    return;
+                }
+            };
             let notice_tx = self.runtime.notice_sender();
             std::thread::spawn(move || {
                 use geo_types::Point;
                 use gpx::{Gpx, GpxVersion, Waypoint};
-
-                let qsos = match log_db.lock() {
-                    Ok(db) => match db.get_all_qsos_for_journal(&journal_id) {
-                        Ok(list) => list,
-                        Err(e) => {
-                            notice_tx.send(
-                                crate::gui::state::ToastSeverity::Error,
-                                Msg::new(key::EXPORT_ERR_READ_LOG).arg("err", e),
-                            );
-                            return;
-                        }
-                    },
-                    Err(e) => {
-                        notice_tx.send(
-                            crate::gui::state::ToastSeverity::Error,
-                            Msg::new(key::EXPORT_ERR_OPEN_LOG).arg("err", e),
-                        );
-                        return;
-                    }
-                };
 
                 let mut gpx = Gpx {
                     version: GpxVersion::Gpx11,
