@@ -225,8 +225,14 @@ impl SpLogApp {
         });
     }
 
-    /// Wykonuje polecenia zakolejkowane przez pluginy Rhai.
+    /// Wykonuje polecenia zakolejkowane przez pluginy Rhai i pobiera powiadomienia `notify(...)`.
     pub fn process_plugin_commands(&mut self) {
+        for message in self.services.plugin_engine.drain_notifications() {
+            self.gui
+                .chrome
+                .push_status_toast(crate::gui::state::ToastSeverity::Info, message);
+        }
+
         let commands = self.services.plugin_engine.drain_commands();
         for cmd in commands {
             match cmd {

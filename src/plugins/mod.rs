@@ -966,4 +966,15 @@ mod tests {
         let r = engine.eval(r#"let f = file_open("x");"#);
         assert!(r.is_err());
     }
+
+    #[test]
+    fn notify_from_rhai_is_drained_once() {
+        let mut engine = PluginEngine::new();
+        assert_eq!(engine.eval(r#"notify("Nowy spot 20m CW");"#), Ok(()));
+        assert_eq!(
+            engine.drain_notifications(),
+            vec!["Nowy spot 20m CW".to_string()]
+        );
+        assert!(engine.drain_notifications().is_empty());
+    }
 }
