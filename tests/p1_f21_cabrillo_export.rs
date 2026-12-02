@@ -447,3 +447,46 @@ fn p1_f21_same_minute_mixed_formats_and_scoreboard_asc_desc_invariance() {
     );
     assert_eq!(sb_asc, sb_desc);
 }
+
+#[test]
+fn cqww_and_wpx_enforce_mode_validation_and_verified_names_match() {
+    use splogbook::core::contest_rules::{ContestId, ContestProfile, score_rule_verified};
+
+    let mut cw_qso = synthetic_contest_qso("15", 1, "K1ABC", "20m", 291, 5, "NA");
+    cw_qso.mode = "CW".to_string();
+    let mut ssb_qso = synthetic_contest_qso("15", 2, "W1AW", "20m", 291, 5, "NA");
+    ssb_qso.mode = "SSB".to_string();
+    let qsos = vec![cw_qso, ssb_qso];
+
+    let cw_ww = ContestProfile::for_id(ContestId::CqWwCw)
+        .score_qsos(&qsos, 269, 15)
+        .unwrap();
+    assert_eq!(cw_ww.0, 3, "CQ WW CW must score only CW QSOs");
+
+    let ssb_ww = ContestProfile::for_id(ContestId::CqWwSsb)
+        .score_qsos(&qsos, 269, 15)
+        .unwrap();
+    assert_eq!(ssb_ww.0, 3, "CQ WW SSB must score only SSB QSOs");
+
+    let cw_wpx = ContestProfile::for_id(ContestId::CqWpxCw)
+        .score_qsos(&qsos, 269, 15)
+        .unwrap();
+    assert_eq!(cw_wpx.0, 3, "CQ WPX CW must score only CW QSOs");
+
+    let ssb_wpx = ContestProfile::for_id(ContestId::CqWpxSsb)
+        .score_qsos(&qsos, 269, 15)
+        .unwrap();
+    assert_eq!(ssb_wpx.0, 3, "CQ WPX SSB must score only SSB QSOs");
+
+    assert!(score_rule_verified("CQ WPX Contest"));
+    assert!(score_rule_verified("CQ-WPX"));
+    assert!(ContestId::parse_from_name("CQ WPX Contest").is_some());
+    assert!(!score_rule_verified("CQ WW DX"));
+    assert!(ContestId::parse_from_name("CQ WW DX").is_none());
+
+    // IARU HF bez strefy ITU/kontynentu stacji musi być fail-closed (0, 0, 0).
+    let iaru_sb = compute_scoreboard("IARU HF Championship", &[], &qsos, 269, 15);
+    assert_eq!(iaru_sb.points, 0);
+    assert_eq!(iaru_sb.mults, 0);
+    assert_eq!(iaru_sb.total, 0);
+}

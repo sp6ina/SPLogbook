@@ -112,13 +112,14 @@ pub fn score_rule_verified(name: &str) -> bool {
     const VERIFIED: &[&str] = &[
         "SP DX Contest",
         "SP-DX-CONTEST",
-        "CQ WW DX",
         "CQ World Wide DX Contest (CW)",
         "CQ WW CW",
         "CQ-WW-CW",
         "CQ World Wide DX Contest (SSB)",
         "CQ WW SSB",
         "CQ-WW-SSB",
+        "CQ WPX Contest",
+        "CQ-WPX",
         "CQ WPX Contest (CW)",
         "CQ WPX CW",
         "CQ-WPX-CW",
@@ -248,7 +249,7 @@ impl ContestProfile {
                 allowed_bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
                 exchange_format: "RST + CQ Zone",
                 mult_kind: MultKind::CqZone,
-                scoring_fn: Some(score_cqww),
+                scoring_fn: Some(score_cqww_cw),
             },
             ContestId::CqWwSsb => Self {
                 id,
@@ -259,7 +260,7 @@ impl ContestProfile {
                 allowed_bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
                 exchange_format: "RS + CQ Zone",
                 mult_kind: MultKind::CqZone,
-                scoring_fn: Some(score_cqww),
+                scoring_fn: Some(score_cqww_ssb),
             },
             ContestId::CqWpxCw => Self {
                 id,
@@ -270,7 +271,7 @@ impl ContestProfile {
                 allowed_bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
                 exchange_format: "RST + Serial",
                 mult_kind: MultKind::Prefix,
-                scoring_fn: Some(score_wpx),
+                scoring_fn: Some(score_wpx_cw),
             },
             ContestId::CqWpxSsb => Self {
                 id,
@@ -281,7 +282,7 @@ impl ContestProfile {
                 allowed_bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
                 exchange_format: "RS + Serial",
                 mult_kind: MultKind::Prefix,
-                scoring_fn: Some(score_wpx),
+                scoring_fn: Some(score_wpx_ssb),
             },
             ContestId::CqWpxRtty => Self {
                 id,
@@ -778,6 +779,25 @@ pub fn score_sp_dx(qsos: &[QsoRecord], my_dxcc: u32, _my_cqzone: u8) -> (u32, u3
 /// - Strefy CQ (1..40) per pasmo.
 /// - Podmioty DXCC per pasmo.
 pub fn score_cqww(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
+    score_cqww_cw(qsos, my_dxcc, my_cqzone)
+}
+
+fn score_cqww_cw(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
+    let profile = ContestProfile::for_id(ContestId::CqWwCw);
+    score_cqww_for_profile(&profile, qsos, my_dxcc, my_cqzone)
+}
+
+fn score_cqww_ssb(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
+    let profile = ContestProfile::for_id(ContestId::CqWwSsb);
+    score_cqww_for_profile(&profile, qsos, my_dxcc, my_cqzone)
+}
+
+fn score_cqww_for_profile(
+    profile: &ContestProfile,
+    qsos: &[QsoRecord],
+    my_dxcc: u32,
+    my_cqzone: u8,
+) -> (u32, u32, u32) {
     let my_cont = if my_dxcc == 269 {
         "EU"
     } else if my_dxcc == 291 || my_dxcc == 1 {
@@ -789,14 +809,15 @@ pub fn score_cqww(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32,
     let mut pts = 0;
     let mut mults = HashSet::new();
     let mut seen_qsos = HashSet::new();
-    let profile = ContestProfile::for_id(ContestId::CqWwCw);
 
     for q in qsos {
-        if validate_band(&profile, &q.band, q.freq).is_err() {
+        if validate_band(profile, &q.band, q.freq).is_err()
+            || validate_mode(profile, &q.mode).is_err()
+        {
             continue;
         }
 
-        let dedup = contest_dedup_key(&profile, q);
+        let dedup = contest_dedup_key(profile, q);
         if !seen_qsos.insert(dedup) {
             continue;
         }
@@ -856,6 +877,25 @@ fn score_arrl_dx(qsos: &[QsoRecord], _my_dxcc: u32, _my_cqzone: u8) -> (u32, u32
 /// Mnożniki:
 /// - Unikalne prefiksy WPX zaliczane raz na całe zawody (niezależnie od pasma).
 pub fn score_wpx(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
+    score_wpx_cw(qsos, my_dxcc, my_cqzone)
+}
+
+fn score_wpx_cw(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
+    let profile = ContestProfile::for_id(ContestId::CqWpxCw);
+    score_wpx_for_profile(&profile, qsos, my_dxcc, my_cqzone)
+}
+
+fn score_wpx_ssb(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
+    let profile = ContestProfile::for_id(ContestId::CqWpxSsb);
+    score_wpx_for_profile(&profile, qsos, my_dxcc, my_cqzone)
+}
+
+fn score_wpx_for_profile(
+    profile: &ContestProfile,
+    qsos: &[QsoRecord],
+    my_dxcc: u32,
+    my_cqzone: u8,
+) -> (u32, u32, u32) {
     let my_cont = if my_dxcc == 269 {
         "EU"
     } else if my_dxcc == 291 || my_dxcc == 1 {
@@ -868,14 +908,15 @@ pub fn score_wpx(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, 
     let mut mults = HashSet::new();
 
     let mut seen_qsos = HashSet::new();
-    let profile = ContestProfile::for_id(ContestId::CqWpxCw);
 
     for q in qsos {
-        if validate_band(&profile, &q.band, q.freq).is_err() {
+        if validate_band(profile, &q.band, q.freq).is_err()
+            || validate_mode(profile, &q.mode).is_err()
+        {
             continue;
         }
 
-        let dedup = contest_dedup_key(&profile, q);
+        let dedup = contest_dedup_key(profile, q);
         if !seen_qsos.insert(dedup) {
             continue;
         }
@@ -925,10 +966,11 @@ fn score_vhf(qsos: &[QsoRecord], _my_dxcc: u32, _my_cqzone: u8) -> (u32, u32, u3
     (pts, mult_count, pts * mult_count)
 }
 
-/// Wariant dla tablicy reguł: bez strefy ITU i kontynentu operatora (okno zawodów
-/// i eksport liczą IARU HF przez [`score_iaru_hf`] z danymi stacji i bazą prefiksów).
-fn score_iaru(qsos: &[QsoRecord], _my_dxcc: u32, _my_cqzone: u8) -> (u32, u32, u32) {
-    score_iaru_hf(qsos, 0, "", |_| None)
+/// Wariant dla tablicy reguł: bez strefy ITU i kontynentu operatora nie można
+/// rzetelnie wyliczyć punktów IARU HF, więc zwraca fail-closed `(0, 0, 0)`.
+/// Okno zawodów i eksport liczą IARU HF przez [`score_iaru_hf`] z danymi stacji.
+fn score_iaru(_qsos: &[QsoRecord], _my_dxcc: u32, _my_cqzone: u8) -> (u32, u32, u32) {
+    (0, 0, 0)
 }
 
 /// Odebrana wymiana IARU HF: strefa ITU albo skrót stacji HQ / urzędnika IARU.
@@ -1188,7 +1230,7 @@ pub const RULES: &[ContestRule] = &[
         exchange_fields: &[Rst, Zone],
         bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
         mult_kind: MultKind::CqZone,
-        scoring_fn: score_cqww,
+        scoring_fn: score_cqww_cw,
     },
     ContestRule {
         name: "CQ World Wide DX Contest (SSB)",
@@ -1196,7 +1238,7 @@ pub const RULES: &[ContestRule] = &[
         exchange_fields: &[Rst, Zone],
         bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
         mult_kind: MultKind::CqZone,
-        scoring_fn: score_cqww,
+        scoring_fn: score_cqww_ssb,
     },
     ContestRule {
         name: "CQ WPX Contest",
@@ -1204,7 +1246,7 @@ pub const RULES: &[ContestRule] = &[
         exchange_fields: &[Rst, Serial],
         bands: &["160m", "80m", "40m", "20m", "15m", "10m"],
         mult_kind: MultKind::Prefix,
-        scoring_fn: score_wpx,
+        scoring_fn: score_wpx_cw,
     },
     ContestRule {
         name: "ARRL International DX",
