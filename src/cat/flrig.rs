@@ -916,6 +916,27 @@ impl FlrigClient {
     }
 }
 
+/// Przelicza odczyt `rig.get_smeter` FLRig (skala 0..100: 0..50 = S0..S9,
+/// 50..100 = S9+0..S9+60 dB) na dB względem S9.
+pub fn flrig_smeter_db_over_s9(raw: f32) -> f32 {
+    let raw = raw.clamp(0.0, 100.0);
+    if raw <= 50.0 {
+        // 6 dB na stopień S, S0 = -54 dB względem S9.
+        raw / 50.0 * 54.0 - 54.0
+    } else {
+        (raw - 50.0) / 50.0 * 60.0
+    }
+}
+
+/// Poziom sygnału (dBm) i opis S-unit z odczytu `rig.get_smeter`.
+fn flrig_smeter_reading(raw: f32) -> (f32, String) {
+    let db_over_s9 = flrig_smeter_db_over_s9(raw);
+    (
+        HamlibClient::strength_to_dbm(db_over_s9),
+        HamlibClient::raw_str_to_s_unit(db_over_s9),
+    )
+}
+
 /// Implementacja wspólnego interfejsu [`crate::cat::backend::CatBackend`]
 /// dla klienta FLRig (XML-RPC).
 impl crate::cat::backend::CatBackend for FlrigClient {
@@ -931,13 +952,14 @@ impl crate::cat::backend::CatBackend for FlrigClient {
     async fn poll_state(&mut self) -> Result<crate::cat::hamlib::RigState, RigError> {
         let freq = self.get_vfo().await?;
         let mode = self.get_mode().await?;
-        let smeter = self.get_smeter().await.unwrap_or(-100.0) as f32;
+        let smeter = self.get_smeter().await.unwrap_or(0.0) as f32;
+        let (s_meter_dbm, s_meter_unit) = flrig_smeter_reading(smeter);
         let ptt = self.get_ptt().await?;
         Ok(crate::cat::hamlib::RigState {
             frequency_hz: freq,
             mode,
-            s_meter_dbm: smeter,
-            s_meter_unit: crate::cat::hamlib::HamlibClient::raw_str_to_s_unit(smeter),
+            s_meter_dbm,
+            s_meter_unit,
             ptt,
             connected: true,
             ..Default::default()
@@ -1008,13 +1030,14 @@ impl FlrigBackend {
         let freq = self.client.get_vfo_typed().await?;
         let mode = self.client.get_mode_typed().await?;
         let smeter = self.client.get_smeter_typed().await?;
+        let (s_meter_dbm, s_meter_unit) = flrig_smeter_reading(smeter);
         let ptt = self.client.get_ptt_typed().await?;
 
         Ok(RigState {
             frequency_hz: freq,
             mode,
-            s_meter_dbm: smeter,
-            s_meter_unit: HamlibClient::raw_str_to_s_unit(smeter),
+            s_meter_dbm,
+            s_meter_unit,
             ptt,
             connected: true,
             ..Default::default()
@@ -1375,7 +1398,7 @@ mod tests {
             let (method, _) = read_xmlrpc_request(&mut stream).await;
             assert_eq!(method, "rig.get_smeter");
             stream
-                .write_all(ok_double_response(10.0).as_bytes())
+                .write_all(ok_double_response(75.0).as_bytes())
                 .await
                 .unwrap();
 
@@ -1399,8 +1422,9 @@ mod tests {
         let state = backend.poll().await.unwrap();
         assert_eq!(state.frequency_hz, 14_074_000);
         assert_eq!(state.mode, "USB");
-        assert_eq!(state.s_meter_dbm, 10.0);
-        assert_eq!(state.s_meter_unit, "S9+10dB");
+        // 75 na skali 0..100 FLRig = S9+30 dB = -43 dBm.
+        assert_eq!(state.s_meter_dbm, -43.0);
+        assert_eq!(state.s_meter_unit, "S9+30dB");
         assert!(state.ptt);
         assert!(state.connected);
         assert_eq!(state.passband_hz, 500);
@@ -2520,5 +2544,17 @@ mod tests {
         }
         client.disconnect().await;
         server.abort();
+    }
+
+    #[test]
+    fn flrig_smeter_scale_maps_to_s_units_and_db_over_s9() {
+        assert_eq!(flrig_smeter_db_over_s9(0.0), -54.0);
+        assert_eq!(flrig_smeter_db_over_s9(50.0), 0.0);
+        assert_eq!(flrig_smeter_db_over_s9(75.0), 30.0);
+        assert_eq!(flrig_smeter_db_over_s9(100.0), 60.0);
+        assert_eq!(flrig_smeter_db_over_s9(150.0), 60.0);
+        assert_eq!(flrig_smeter_reading(50.0), (-73.0, "S9+00dB".to_string()));
+        assert_eq!(flrig_smeter_reading(100.0), (-13.0, "S9+60dB".to_string()));
+        assert_eq!(flrig_smeter_reading(0.0).1, "S0");
     }
 }

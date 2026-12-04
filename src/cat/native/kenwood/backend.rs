@@ -697,6 +697,13 @@ impl RigBackend for KenwoodBackend {
         self.profile.capabilities
     }
 
+    fn max_power_watts(&self) -> Option<f32> {
+        self.profile
+            .capabilities
+            .power
+            .then(|| f32::from(self.family().max_power_watts()))
+    }
+
     fn connect(&mut self) -> BoxFuture<'_, Result<(), RigError>> {
         Box::pin(async move {
             if self.transport.is_some() {
@@ -846,19 +853,13 @@ impl RigBackend for KenwoodBackend {
                     // Komenda i kanał potwierdzenia pochodzą z udokumentowanego kontraktu modelu.
                     self.execute_set_ptt(*ptt).await
                 }
-                RigCommand::SetSplit { enabled, tx_vfo } => {
+                RigCommand::SetSplit { enabled, .. } => {
                     let family = self.family();
-                    let tx_vfo_a = !tx_vfo.to_ascii_uppercase().contains('B');
+                    let rx_vfo_a = !self.state.vfo.to_ascii_uppercase().contains('B');
                     let cmd = crate::cat::native::kenwood::codec::set_split_cmd_for_model(
-                        family, *enabled, tx_vfo_a,
+                        family, *enabled, rx_vfo_a,
                     );
-                    let expected = if family.uses_om() {
-                        "TB"
-                    } else if *enabled {
-                        "FT"
-                    } else {
-                        "FR"
-                    };
+                    let expected = if family.uses_om() { "TB" } else { "FT" };
                     self.roundtrip_command(cmd, expected).await?;
                     self.state.split_enabled = *enabled;
                     Ok(())
@@ -942,8 +943,12 @@ impl RigBackend for KenwoodBackend {
                     Ok(())
                 }
                 RigCommand::SetPassband(_) => {
-                    // Szerokość filtru w Kenwood jest powiązana z trybem DSP (FW/FL/FH)
-                    Ok(())
+                    // Szerokość filtru w Kenwood zależy od trybu i ustawień DSP (FW/SH/SL);
+                    // backend jej nie ustawia, więc nie udaje sukcesu.
+                    Err(RigError::Unsupported {
+                        backend: CatBackendKind::Kenwood,
+                        command: "SetPassband",
+                    })
                 }
             }
         })
@@ -1508,7 +1513,7 @@ mod tests {
             assert_eq!(read_frame(&mut radio_io).await, "RC;");
             assert_eq!(read_frame(&mut radio_io).await, "RD00150;");
 
-            // SetPassband 2400 (no-op)
+            // SetPassband 2400: nieobsługiwane, nic nie trafia do radia.
         });
 
         backend.connect().await.expect("connect");
@@ -1530,10 +1535,60 @@ mod tests {
             .expect("SetXit");
         assert_eq!(backend.current_state().xit_hz, -150);
 
-        backend
-            .execute(&RigCommand::SetPassband(2400))
-            .await
-            .expect("SetPassband");
+        assert_eq!(
+            backend.execute(&RigCommand::SetPassband(2400)).await,
+            Err(RigError::Unsupported {
+                backend: CatBackendKind::Kenwood,
+                command: "SetPassband",
+            })
+        );
+        assert!(!backend.capabilities().passband);
+        backend.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn ts590_split_off_moves_tx_back_to_the_receive_vfo() {
+        let (client_io, mut radio_io) = duplex(512);
+        let mut backend = KenwoodBackend::with_stream(client_io, KENWOOD_TS590S.clone());
+
+        let radio = tokio::spawn(async move {
+            async fn read_frame(io: &mut tokio::io::DuplexStream) -> String {
+                let mut frame = Vec::new();
+                let mut byte = [0u8; 1];
+                loop {
+                    let n = io.read(&mut byte).await.unwrap();
+                    assert!(n > 0, "unexpected EOF while reading Kenwood frame");
+                    frame.push(byte[0]);
+                    if byte[0] == b';' {
+                        return String::from_utf8(frame).unwrap();
+                    }
+                }
+            }
+
+            let _ = read_frame(&mut radio_io).await;
+            radio_io.write_all(b"FA00014074000;").await.unwrap();
+            let _ = read_frame(&mut radio_io).await;
+            radio_io.write_all(b"AI2;").await.unwrap();
+
+            // RX na VFO A: split ON = TX na B, split OFF = TX z powrotem na A.
+            assert_eq!(read_frame(&mut radio_io).await, "FT1;");
+            radio_io.write_all(b"FT1;").await.unwrap();
+            assert_eq!(read_frame(&mut radio_io).await, "FT0;");
+            radio_io.write_all(b"FT0;").await.unwrap();
+        });
+
+        backend.connect().await.expect("connect");
+        for enabled in [true, false] {
+            backend
+                .execute(&RigCommand::SetSplit {
+                    enabled,
+                    tx_vfo: "VFOB".to_string(),
+                })
+                .await
+                .expect("SetSplit");
+            assert_eq!(backend.current_state().split_enabled, enabled);
+        }
+        radio.await.unwrap();
         backend.disconnect().await;
     }
 

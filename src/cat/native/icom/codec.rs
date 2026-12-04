@@ -285,7 +285,8 @@ impl IcomCiVCodec {
                     | command::READ_METER
                     | command::SET_PTT
                     | command::RIT_XIT
-                    | command::SPLIT_FREQ => {
+                    | command::SPLIT_FREQ
+                    | command::DATA_MODE => {
                         if payload.is_empty() {
                             (None, Vec::new())
                         } else {
@@ -818,6 +819,16 @@ mod tests {
             "long frame payload was truncated: {}",
             frame.data.len()
         );
+    }
+
+    #[test]
+    fn data_mode_replies_carry_their_subcommand() {
+        let codec = IcomCiVCodec::new(CI_V_CONTROLLER, 0x94);
+        let mut buf = vec![0xFE, 0xFE, 0xE0, 0x94, 0x1A, 0x06, 0x01, 0x01, 0xFD];
+        let frame = codec.extract_frame(&mut buf).unwrap().unwrap();
+        assert_eq!(frame.command, command::DATA_MODE);
+        assert_eq!(frame.subcommand, Some(subcommand::DATA_MODE_SUB));
+        assert_eq!(frame.data, vec![0x01, 0x01]);
     }
 
     #[test]

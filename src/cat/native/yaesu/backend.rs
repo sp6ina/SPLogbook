@@ -229,7 +229,14 @@ impl YaesuBackend {
         }
     }
 
-    /// Odbiera oczekujące w buforze lub na łączu ramki (z krótkim timeoutem).
+    /// Najwyższe ustawienie mocy `PC` (W) dla modelu.
+    fn max_power_level(&self) -> u16 {
+        match self.profile.model_id {
+            "FTDX101MP" => 200,
+            _ => 100,
+        }
+    }
+
     /// Odczyt stanu PTT (`TX;`). Udany odczyt aktualizuje stan i oznacza bieżący cykl
     /// `poll()` jako zawierający świeży odczyt PTT.
     async fn read_ptt_state(&mut self) {
@@ -238,6 +245,7 @@ impl YaesuBackend {
         }
     }
 
+    /// Odbiera oczekujące w buforze lub na łączu ramki (z krótkim timeoutem).
     async fn drain_incoming(&mut self) -> Result<(), RigError> {
         let endpoint = self.endpoint_name();
         let mut frames = Vec::new();
@@ -407,6 +415,13 @@ impl RigBackend for YaesuBackend {
 
     fn capabilities(&self) -> RigCapabilities {
         self.profile.capabilities
+    }
+
+    fn max_power_watts(&self) -> Option<f32> {
+        self.profile
+            .capabilities
+            .power
+            .then(|| f32::from(self.max_power_level()))
     }
 
     fn connect(&mut self) -> BoxFuture<'_, Result<(), RigError>> {
@@ -734,8 +749,11 @@ impl RigBackend for YaesuBackend {
                         .write_all(&encoded)
                         .await
                         .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
+                    // Odmowa radia (`?;`) nie może być zgłoszona jako sukces.
+                    if let Err(err @ RigError::Protocol { .. }) = self.drain_incoming().await {
+                        return Err(err);
+                    }
                     self.state.tx_frequency_hz = Some(*hz);
-                    let _ = self.drain_incoming().await;
                     Ok(())
                 }
                 RigCommand::SetPassband(_) => Err(RigError::Unsupported {
@@ -751,8 +769,11 @@ impl RigBackend for YaesuBackend {
                         .write_all(&encoded)
                         .await
                         .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
+                    // Odmowa radia (`?;`) nie może być zgłoszona jako sukces.
+                    if let Err(err @ RigError::Protocol { .. }) = self.drain_incoming().await {
+                        return Err(err);
+                    }
                     self.state.vfo.clone_from(vfo);
-                    let _ = self.drain_incoming().await;
                     Ok(())
                 }
                 RigCommand::SetRit(hz) => {
@@ -804,11 +825,8 @@ impl RigBackend for YaesuBackend {
                             command: "SetPower",
                         });
                     }
+                    let max_watts = self.max_power_level();
                     let transport = self.transport.as_mut().ok_or(RigError::NotConnected)?;
-                    let max_watts: u16 = match self.profile.model_id {
-                        "FTDX101MP" => 200,
-                        _ => 100,
-                    };
                     let clamped = (*watts).round().clamp(5.0, f32::from(max_watts)) as u16;
                     let cmd = format!("PC{clamped:03};");
                     let encoded = self.codec.encode_command(&cmd);
@@ -1505,8 +1523,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_yaesu_backend_execute_unsupported_commands() {
+        use crate::cat::native::registry::YAESU_FTX1;
+        // FTX-1: brak udokumentowanej regulacji mocy `PC` w profilu.
         let (client_io, mut server_io) = tokio::io::duplex(1024);
-        let mut backend = YaesuBackend::with_stream(client_io, YAESU_FT891.clone());
+        let mut backend = YaesuBackend::with_stream(client_io, YAESU_FTX1.clone());
 
         tokio::spawn(async move {
             use tokio::io::AsyncWriteExt;
@@ -1620,6 +1640,65 @@ mod tests {
 
         backend.execute(&RigCommand::SetPower(1.0)).await.unwrap();
         assert_eq!(backend.current_state().rf_power_watts, 5.0);
+
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejected_split_frequency_and_vfo_are_reported_as_errors() {
+        let (client_io, mut server_io) = tokio::io::duplex(1024);
+        let mut backend = YaesuBackend::with_stream(client_io, YAESU_FT891.clone());
+
+        let server_task = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+
+            assert_eq!(read_frame(&mut server_io).await, "FA;");
+            server_io.write_all(b"FA014074000;").await.unwrap();
+            assert_eq!(read_frame(&mut server_io).await, "AI1;");
+
+            assert_eq!(read_frame(&mut server_io).await, "FB014080000;");
+            server_io.write_all(b"?;").await.unwrap();
+            assert_eq!(read_frame(&mut server_io).await, "VS1;");
+            server_io.write_all(b"?;").await.unwrap();
+        });
+
+        backend.connect().await.unwrap();
+        let split = backend
+            .execute(&RigCommand::SetSplitFrequency(14_080_000))
+            .await;
+        assert!(matches!(split, Err(RigError::Protocol { .. })), "{split:?}");
+        assert_eq!(backend.current_state().tx_frequency_hz, None);
+
+        let vfo = backend
+            .execute(&RigCommand::SetVfo("VFOB".to_string()))
+            .await;
+        assert!(matches!(vfo, Err(RigError::Protocol { .. })), "{vfo:?}");
+        assert_eq!(backend.current_state().vfo, "VFOA");
+
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ft891_sets_power_with_pc_and_clamps_to_100w() {
+        let (client_io, mut server_io) = tokio::io::duplex(1024);
+        let mut backend = YaesuBackend::with_stream(client_io, YAESU_FT891.clone());
+        assert!(backend.capabilities().power);
+
+        let server_task = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+
+            assert_eq!(read_frame(&mut server_io).await, "FA;");
+            server_io.write_all(b"FA014074000;").await.unwrap();
+            assert_eq!(read_frame(&mut server_io).await, "AI1;");
+
+            assert_eq!(read_frame(&mut server_io).await, "PC050;");
+            assert_eq!(read_frame(&mut server_io).await, "PC100;");
+        });
+
+        backend.connect().await.unwrap();
+        backend.execute(&RigCommand::SetPower(50.0)).await.unwrap();
+        backend.execute(&RigCommand::SetPower(150.0)).await.unwrap();
+        assert_eq!(backend.current_state().rf_power_watts, 100.0);
 
         server_task.await.unwrap();
     }

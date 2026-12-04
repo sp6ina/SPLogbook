@@ -526,20 +526,22 @@ pub fn parse_mode_resp_for_model(family: KenwoodFamily, resp: &str) -> Option<&'
     }
 }
 
-/// Komenda split dla rodziny; dla TS-590 wyłączenie wymaga `FR` zgodnego z TX VFO.
+/// Komenda split dla rodziny.
+///
+/// TS-590 nie ma osobnego przełącznika split: split oznacza TX VFO (`FT`) różne od
+/// RX VFO (`FR`). Włączenie ustawia TX na drugi VFO, wyłączenie — TX na VFO odbiorczy
+/// (`rx_vfo_a`). Samo `FR` przełączyłoby VFO odbiorczy i zostawiło split włączony.
 pub fn set_split_cmd_for_model(
     family: KenwoodFamily,
     enabled: bool,
-    tx_vfo_a: bool,
+    rx_vfo_a: bool,
 ) -> &'static str {
     match family {
         KenwoodFamily::Ts590 => {
-            if enabled {
+            if enabled == rx_vfo_a {
                 "FT1;"
-            } else if tx_vfo_a {
-                "FR0;"
             } else {
-                "FR1;"
+                "FT0;"
             }
         }
         KenwoodFamily::Ts890 | KenwoodFamily::Ts990 => {
@@ -1188,14 +1190,22 @@ mod tests {
             set_split_cmd_for_model(KenwoodFamily::Ts990, false, false),
             "TB0;"
         );
+        // TS-590: split = TX VFO różny od RX VFO; wyłączenie ustawia TX na VFO odbiorczy.
         assert_eq!(
-            set_split_cmd_for_model(KenwoodFamily::Ts590, true, false),
+            set_split_cmd_for_model(KenwoodFamily::Ts590, true, true),
             "FT1;"
         );
-        // TS-590 wyłącza split przez FR zgodny z TX VFO.
+        assert_eq!(
+            set_split_cmd_for_model(KenwoodFamily::Ts590, true, false),
+            "FT0;"
+        );
+        assert_eq!(
+            set_split_cmd_for_model(KenwoodFamily::Ts590, false, true),
+            "FT0;"
+        );
         assert_eq!(
             set_split_cmd_for_model(KenwoodFamily::Ts590, false, false),
-            "FR1;"
+            "FT1;"
         );
         assert_eq!(read_split_cmd_for_model(KenwoodFamily::Ts890), "TB;");
         assert_eq!(read_split_cmd_for_model(KenwoodFamily::Ts590), "FT;");

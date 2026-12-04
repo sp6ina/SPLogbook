@@ -204,9 +204,10 @@ impl IcomCiVBackend {
         }
 
         let deadline = tokio::time::Instant::now() + timeout;
+        // Odczyt (np. `14 0A` bez danych) czeka na ramkę z danymi, a nie na samo ACK.
         let is_data_query = match cmd {
             command::READ_FREQUENCY | command::READ_MODE | command::READ_METER => true,
-            command::READ_PTT => data.is_empty(),
+            command::READ_PTT | command::LEVEL_SET => data.is_empty(),
             _ => false,
         };
 
@@ -384,7 +385,7 @@ impl IcomCiVBackend {
     }
 
     async fn poll_rf_power(&mut self) -> Result<(), RigError> {
-        let max_w = self.profile.max_power_watts();
+        let max_w = self.profile.max_power_watts_at(self.state.frequency_hz);
         if max_w <= 0.0 {
             return Ok(());
         }
@@ -445,6 +446,11 @@ impl RigBackend for IcomCiVBackend {
 
     fn capabilities(&self) -> RigCapabilities {
         self.profile.capabilities
+    }
+
+    fn max_power_watts(&self) -> Option<f32> {
+        let max = self.profile.max_power_watts_at(self.state.frequency_hz);
+        (max > 0.0).then_some(max)
     }
 
     fn connect(&mut self) -> BoxFuture<'_, Result<(), RigError>> {
@@ -645,7 +651,11 @@ impl RigBackend for IcomCiVBackend {
                     } else {
                         None
                     };
+                    // Natywne kody PSK (0x12/0x13) same wybierają emisję cyfrową; `1A 06`
+                    // dotyczy wyłącznie emisji fonicznych z trybem DATA.
+                    let native_psk = matches!(code, 0x12 | 0x13);
                     if let Some(data) = payload
+                        && !native_psk
                         && IcomCiVCodec::supports_data_mode(self.profile.model_id)
                     {
                         let _ = self
@@ -846,7 +856,10 @@ impl RigBackend for IcomCiVBackend {
                             command: "SetPower",
                         });
                     }
-                    let max_w = self.profile.max_power_watts().max(1.0);
+                    let max_w = self
+                        .profile
+                        .max_power_watts_at(self.state.frequency_hz)
+                        .max(1.0);
                     let raw_val = ((watts / max_w).clamp(0.0, 1.0) * 255.0).round() as u16;
                     let data = IcomCiVCodec::encode_level_bcd_be(raw_val).map_err(|e| {
                         RigError::Protocol {

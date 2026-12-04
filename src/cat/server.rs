@@ -198,7 +198,22 @@ impl Dispatch {
 
 /// Interpretuje pojedynczÄ (przyciÄtÄ) liniÄ polecenia Hamlib i zwraca gotowÄ odpowiedÅº
 /// oraz mutacje/zdarzenia do zastosowania. Czysta funkcja â Åatwo testowalna bez sieci.
+#[cfg(test)]
 fn dispatch_command(trimmed: &str, state: &RigState) -> Dispatch {
+    dispatch_command_scaled(trimmed, state, DEFAULT_PROXY_MAX_POWER_W)
+}
+
+/// Moc pełnej skali `RFPOWER`, gdy radio sesji nie podaje własnej.
+const DEFAULT_PROXY_MAX_POWER_W: f32 = 100.0;
+
+/// Jak [`dispatch_command`], z poziomem `RFPOWER` znormalizowanym do `max_power_watts`
+/// (moc pełnej skali radia sesji).
+fn dispatch_command_scaled(trimmed: &str, state: &RigState, max_power_watts: f32) -> Dispatch {
+    let max_power_watts = if max_power_watts > 0.0 {
+        max_power_watts
+    } else {
+        DEFAULT_PROXY_MAX_POWER_W
+    };
     // Linie dÅuÅ¼sze niÅ¼ MAX_LINE_LEN sÄ odrzucane jeszcze przed wywoÅaniem tej funkcji.
     if trimmed.is_empty() {
         return Dispatch::rprt(rprt::EINVAL);
@@ -223,7 +238,7 @@ fn dispatch_command(trimmed: &str, state: &RigState) -> Dispatch {
         "\\get_powerstat" => Dispatch::ok(format!("{}\n", i32::from(state.connected))),
         "\\get_vfo" => Dispatch::ok(format!("{}\n", state.vfo)),
         "\\get_split" => Dispatch::ok(format!("{}\n", i32::from(state.split_enabled))),
-        "\\get_split_vfo" => Dispatch::ok(format!("{}\n", state.tx_vfo)),
+        "\\get_split_vfo" => Dispatch::ok(split_vfo_reply(state)),
         "\\get_split_freq" => Dispatch::ok(format!(
             "{}\n",
             state.tx_frequency_hz.unwrap_or(state.frequency_hz)
@@ -236,8 +251,8 @@ fn dispatch_command(trimmed: &str, state: &RigState) -> Dispatch {
                 return Dispatch::rprt(rprt::EINVAL);
             }
             match args[0].to_ascii_uppercase().as_str() {
-                "RFPOWER" => Dispatch::ok(format!("{}\n", level_power(state))),
-                "STRENGTH" => Dispatch::ok(format!("{}\n", state.s_meter_dbm)),
+                "RFPOWER" => Dispatch::ok(format!("{}\n", level_power(state, max_power_watts))),
+                "STRENGTH" => Dispatch::ok(format!("{}\n", level_strength(state))),
                 _ => Dispatch::rprt(rprt::ENIMPL),
             }
         }
@@ -250,27 +265,22 @@ fn dispatch_command(trimmed: &str, state: &RigState) -> Dispatch {
             state.passband_hz
         )),
         "v" if args.is_empty() => Dispatch::ok(format!("{}\n", state.vfo)),
-        "s" if args.is_empty() => Dispatch::ok(format!(
-            "{}\n{}\n",
-            i32::from(state.split_enabled),
-            if state.tx_vfo.is_empty() {
-                "VFOA"
-            } else {
-                &state.tx_vfo
-            }
-        )),
+        "s" if args.is_empty() => Dispatch::ok(split_vfo_reply(state)),
         "t" if args.is_empty() => Dispatch::ok(format!("{}\n", i32::from(state.ptt))),
         "j" if args.is_empty() => Dispatch::ok(format!("{}\n", state.rit_hz)),
         "z" if args.is_empty() => Dispatch::ok(format!("{}\n", state.xit_hz)),
         "l" if args.is_empty() => Dispatch::ok(level_list()),
         "l" => match args[0].to_ascii_uppercase().as_str() {
-            "RFPOWER" => Dispatch::ok(format!("{}\n", level_power(state))),
-            "STRENGTH" => Dispatch::ok(format!("{}\n", state.s_meter_dbm)),
+            "RFPOWER" => Dispatch::ok(format!("{}\n", level_power(state, max_power_watts))),
+            "STRENGTH" => Dispatch::ok(format!("{}\n", level_strength(state))),
             _ => Dispatch::rprt(rprt::ENIMPL),
         },
+        // Małe litery są w rigctld zapytaniami: z argumentem nie mogą niczego ustawić
+        // (np. `t 1` nie może załączyć PTT).
+        "f" | "m" | "t" | "v" | "s" | "j" | "z" => Dispatch::rprt(rprt::EINVAL),
 
         // ââ Ustawianie czÄstotliwoÅci / emisji / PTT ââââââââââââââââââââââââ
-        "F" | "f" => {
+        "F" | "\\set_freq" => {
             if args.is_empty() {
                 return Dispatch::rprt(rprt::EINVAL);
             }
@@ -285,7 +295,7 @@ fn dispatch_command(trimmed: &str, state: &RigState) -> Dispatch {
                 Err(_) => Dispatch::rprt(rprt::EINVAL),
             }
         }
-        "M" | "m" | "\\set_mode" => {
+        "M" | "\\set_mode" => {
             if args.is_empty() {
                 return Dispatch::rprt(rprt::EINVAL);
             }
@@ -307,7 +317,7 @@ fn dispatch_command(trimmed: &str, state: &RigState) -> Dispatch {
             }
             dispatch_result
         }
-        "T" | "t" => {
+        "T" | "\\set_ptt" => {
             if args.is_empty() {
                 return Dispatch::rprt(rprt::EINVAL);
             }
@@ -324,7 +334,7 @@ fn dispatch_command(trimmed: &str, state: &RigState) -> Dispatch {
         }
 
         // ââ VFO / Split âââââââââââââââââââââââââââââââââââââââââââââââââââââ
-        "V" | "v" | "\\set_vfo" => {
+        "V" | "\\set_vfo" => {
             if args.is_empty() {
                 return Dispatch::rprt(rprt::EINVAL);
             }
@@ -339,7 +349,7 @@ fn dispatch_command(trimmed: &str, state: &RigState) -> Dispatch {
                 .push(RigServerCommand::SetVfo(vfo.to_string()));
             dispatch_result
         }
-        "S" | "s" | "\\set_split" => {
+        "S" | "\\set_split" => {
             if args.is_empty() {
                 return Dispatch::rprt(rprt::EINVAL);
             }
@@ -347,16 +357,16 @@ fn dispatch_command(trimmed: &str, state: &RigState) -> Dispatch {
         }
 
         // ââ RIT / XIT âââââââââââââââââââââââââââââââââââââââââââââââââââââââ
-        "J" | "j" | "\\set_rit" => set_rit_xit(&args, RigServerCommand::SetRit),
-        "Z" | "z" | "\\set_xit" => set_rit_xit(&args, RigServerCommand::SetXit),
+        "J" | "\\set_rit" => set_rit_xit(&args, RigServerCommand::SetRit),
+        "Z" | "\\set_xit" => set_rit_xit(&args, RigServerCommand::SetXit),
 
         // ââ Rozszerzone polecenia z odwrotnym ukoÅnikiem ââââââââââââââââââââ
+        // rigctld: `\set_split_vfo <split> <tx_vfo>` (to samo co `S`).
         "\\set_split_vfo" => {
-            if args.is_empty() {
+            if args.len() < 2 {
                 return Dispatch::rprt(rprt::EINVAL);
             }
-            // Aktualizujemy nazwÄ VFO nadawczego (bez zmiany stanu split).
-            split_dispatch(state.split_enabled, args[0])
+            split_dispatch(args[0] == "1", args[1])
         }
         "\\set_split_freq" => {
             if args.is_empty() {
@@ -380,7 +390,7 @@ fn dispatch_command(trimmed: &str, state: &RigState) -> Dispatch {
             match args[0].to_ascii_uppercase().as_str() {
                 "RFPOWER" => match args[1].parse::<f32>() {
                     Ok(norm) => {
-                        let watts = norm.clamp(0.0, 1.0) * 100.0;
+                        let watts = norm.clamp(0.0, 1.0) * max_power_watts;
                         let mut dispatch_result = Dispatch::ok(format!("RPRT {}\n", rprt::OK));
                         dispatch_result
                             .commands
@@ -457,9 +467,27 @@ fn split_dispatch(enabled: bool, tx_vfo: &str) -> Dispatch {
 }
 
 /// WartoÅÄ poziomu mocy w formacie Hamlib (znormalizowana 0.0â1.0).
-fn level_power(state: &RigState) -> String {
-    let norm = (state.rf_power_watts / 100.0).clamp(0.0, 1.0);
+fn level_power(state: &RigState, max_power_watts: f32) -> String {
+    let norm = (state.rf_power_watts / max_power_watts).clamp(0.0, 1.0);
     format!("{norm:.4}")
+}
+
+/// Poziom `STRENGTH` w formacie Hamlib: dB względem S9 (stan radia przechowuje dBm).
+fn level_strength(state: &RigState) -> i32 {
+    (state.s_meter_dbm - crate::cat::hamlib::S9_DBM).round() as i32
+}
+
+/// Odpowiedź `s` / `\get_split_vfo`: stan split i VFO nadawczy w dwóch liniach.
+fn split_vfo_reply(state: &RigState) -> String {
+    format!(
+        "{}\n{}\n",
+        i32::from(state.split_enabled),
+        if state.tx_vfo.is_empty() {
+            "VFOA"
+        } else {
+            &state.tx_vfo
+        }
+    )
 }
 
 /// Lista dostÄpnych poziomÃ³w (skrÃ³cona, zgodna z rigctld `l`).
@@ -470,12 +498,17 @@ fn level_list() -> String {
 /// Mapuje emisjÄ wewnÄtrznÄ SPLogbook na nazwÄ emisji Hamlib.
 fn hamlib_mode(mode: &str) -> &'static str {
     match mode.to_uppercase().as_str() {
-        "CW" => "CW",
+        "CW" | "CW-U" => "CW",
+        "CW-R" | "CWR" | "CW-L" => "CWR",
         "LSB" => "LSB",
-        "FT8" | "FT4" | "JS8" | "PKTUSB" | "DATA" | "DIGI" => "PKTUSB",
+        "FT8" | "FT4" | "JS8" | "PKTUSB" | "DATA" | "DATA-U" | "USB-D" | "DIGU" | "DIGI" => {
+            "PKTUSB"
+        }
+        "PKTLSB" | "DATA-L" | "LSB-D" | "DIGL" => "PKTLSB",
         "AM" => "AM",
         "FM" => "FM",
-        "RTTY" => "RTTY",
+        "RTTY" | "RTTY-L" => "RTTY",
+        "RTTY-R" | "RTTYR" | "RTTY-U" => "RTTYR",
         _ => "USB",
     }
 }
@@ -504,8 +537,9 @@ fn dump_state(state: &RigState) -> String {
         "0\n",
         "0x0\n",
         "0x0\n",
-        "0x40000002\n",
-        "0x40000000\n",
+        // has_get_level: RFPOWER (0x1000) | STRENGTH (0x40000000); has_set_level: RFPOWER.
+        "0x40001000\n",
+        "0x1000\n",
         "0x0\n",
         "0x0\n",
     )
@@ -734,15 +768,48 @@ impl HamlibProxyServer {
 struct ProxyTxGuard {
     /// Runtime i radio, na których ta sesja załączyła TX (`None`, gdy nie nadaje).
     engaged: Option<(crate::cat::runtime::CatRuntime, crate::cat::routing::RigId)>,
+    /// Runtime i radio, któremu ta sesja przekazała tekst CW (`None` po `\stop_morse`).
+    cw_keying: Option<(crate::cat::runtime::CatRuntime, crate::cat::routing::RigId)>,
 }
 
 impl ProxyTxGuard {
     fn new() -> Self {
-        Self { engaged: None }
+        Self {
+            engaged: None,
+            cw_keying: None,
+        }
     }
 
-    /// Zwalnia TX tej sesji (jeśli je załączyła) i czeka na potwierdzenie arbitra.
+    /// Odnotowuje wykonane polecenie CW tej sesji.
+    fn track_cw(
+        &mut self,
+        command: &crate::cat::rig::RigCommand,
+        runtime: &crate::cat::runtime::CatRuntime,
+        rig_id: &crate::cat::routing::RigId,
+    ) {
+        match command {
+            crate::cat::rig::RigCommand::SendCw(_) => {
+                self.cw_keying = Some((runtime.clone(), rig_id.clone()));
+            }
+            crate::cat::rig::RigCommand::StopCw => self.cw_keying = None,
+            _ => {}
+        }
+    }
+
+    /// Zatrzymuje CW tej sesji (jeśli je rozpoczęła) i zwalnia jej TX (jeśli je załączyła),
+    /// czekając na potwierdzenie arbitra.
     async fn release(&mut self) {
+        if let Some((rt, rig_id)) = self.cw_keying.take()
+            && let Err(e) = rt
+                .execute_cmd_for_rig(
+                    rig_id.clone(),
+                    crate::cat::rig::RigCommand::StopCw,
+                    PROXY_CAT_TIMEOUT,
+                )
+                .await
+        {
+            log::warn!("[HamlibProxy] Zatrzymanie CW po zakończeniu sesji na '{rig_id}': {e}");
+        }
         let Some((rt, rig_id)) = &self.engaged else {
             return;
         };
@@ -760,6 +827,22 @@ impl ProxyTxGuard {
 
 impl Drop for ProxyTxGuard {
     fn drop(&mut self) {
+        if let (Some((rt, rig_id)), Ok(handle)) =
+            (self.cw_keying.take(), tokio::runtime::Handle::try_current())
+        {
+            handle.spawn(async move {
+                if let Err(e) = rt
+                    .execute_cmd_for_rig(
+                        rig_id.clone(),
+                        crate::cat::rig::RigCommand::StopCw,
+                        PROXY_CAT_TIMEOUT,
+                    )
+                    .await
+                {
+                    log::warn!("[HamlibProxy] Zatrzymanie CW anulowanej sesji na '{rig_id}': {e}");
+                }
+            });
+        }
         if let (Some((rt, rig_id)), Ok(handle)) =
             (self.engaged.take(), tokio::runtime::Handle::try_current())
         {
@@ -784,6 +867,17 @@ fn resolve_session_rig(
         .as_ref()
         .map(|t| t.rig_id.clone())
         .or_else(|| snap.active_rx.as_ref().map(|r| r.rig_id.clone()))
+}
+
+/// Moc pełnej skali radia sesji (z jego profilu), domyślnie 100 W.
+fn session_max_power_watts(
+    runtime: Option<&crate::cat::runtime::CatRuntime>,
+    rig_id: Option<&crate::cat::routing::RigId>,
+) -> f32 {
+    runtime
+        .zip(rig_id)
+        .and_then(|(rt, rig)| rt.snapshot().rigs.get(rig)?.max_power_watts)
+        .unwrap_or(DEFAULT_PROXY_MAX_POWER_W)
 }
 
 /// Limit czasu wykonania polecenia proxy (także potwierdzenia PTT przez arbitra).
@@ -934,10 +1028,6 @@ async fn serve_client(
                             continue;
                         }
 
-                        // Interpretacja polecenia (czysta, testowalna funkcja).
-                        let snapshot = state.read().map(|s| s.clone()).unwrap_or_default();
-                        let dispatch = dispatch_command(trimmed, &snapshot);
-
                         // Dwufazowa autoryzacja PTT oraz wykonanie wszystkich poleceń przez
                         // CatRuntime i TxArbiter. Proxy jest jedynym wykonawcą: GUI dostaje
                         // polecenia wyłącznie do odświeżenia interfejsu (B-07).
@@ -950,6 +1040,14 @@ async fn serve_client(
                         {
                             session_rig = resolve_session_rig(rt);
                         }
+                        let max_power_watts = session_max_power_watts(
+                            runtime.as_ref(),
+                            session_rig.as_ref(),
+                        );
+
+                        // Interpretacja polecenia (czysta, testowalna funkcja).
+                        let snapshot = state.read().map(|s| s.clone()).unwrap_or_default();
+                        let dispatch = dispatch_command_scaled(trimmed, &snapshot, max_power_watts);
                         let mut execution_error: Option<HamlibErrorCode> = None;
                         let mut idx = 0;
                         while idx < dispatch.commands.len() {
@@ -1022,6 +1120,7 @@ async fn serve_client(
                                     execution_error = Some(map_cat_error_to_hamlib(&e));
                                     break;
                                 }
+                                guard.track_cw(rig_cmd, rt, r_id);
                             }
                         }
 
@@ -2111,5 +2210,183 @@ mod tests {
         let _ = stop_tx.send(true);
         drop(client);
         let _ = task.await;
+    }
+
+    #[test]
+    fn lowercase_query_letters_never_set_anything() {
+        let s = test_state();
+        for line in [
+            "f 14200000",
+            "m USB 2400",
+            "t 1",
+            "t 0",
+            "v VFOB",
+            "s 1 VFOB",
+            "j 100",
+            "z -100",
+        ] {
+            let d = dispatch_command(line, &s);
+            assert_eq!(d.response, "RPRT -1\n", "{line}");
+            assert!(
+                d.commands.is_empty(),
+                "{line} must not mutate: {:?}",
+                d.commands
+            );
+        }
+        // Wielkie litery i długie nazwy `\set_*` ustawiają.
+        assert_eq!(
+            dispatch_command("\\set_freq 14200000", &s).commands,
+            vec![RigServerCommand::SetFrequency(14_200_000)]
+        );
+        assert_eq!(
+            dispatch_command("\\set_ptt 1", &s).commands,
+            vec![RigServerCommand::SetPtt(true)]
+        );
+        assert_eq!(
+            dispatch_command("T 1", &s).commands,
+            vec![RigServerCommand::SetPtt(true)]
+        );
+    }
+
+    #[test]
+    fn split_vfo_long_forms_match_the_short_ones() {
+        let mut s = test_state();
+        s.split_enabled = true;
+        s.tx_vfo = "VFOB".to_string();
+        assert_eq!(
+            dispatch_command("\\get_split_vfo", &s).response,
+            "1\nVFOB\n"
+        );
+        assert_eq!(
+            dispatch_command("\\get_split_vfo", &s).response,
+            dispatch_command("s", &s).response
+        );
+
+        let d = dispatch_command("\\set_split_vfo 1 VFOB", &test_state());
+        assert_eq!(d.response, "RPRT 0\n");
+        assert_eq!(
+            d.commands,
+            vec![RigServerCommand::SetSplit {
+                enabled: true,
+                tx_vfo: "VFOB".to_string()
+            }]
+        );
+        let d = dispatch_command("\\set_split_vfo 0 VFOA", &s);
+        assert_eq!(
+            d.commands,
+            vec![RigServerCommand::SetSplit {
+                enabled: false,
+                tx_vfo: "VFOA".to_string()
+            }]
+        );
+        let d = dispatch_command("\\set_split_vfo VFOB", &s);
+        assert_eq!(d.response, "RPRT -1\n");
+        assert_eq!(d.commands, Vec::<RigServerCommand>::new());
+    }
+
+    #[test]
+    fn dump_state_advertises_rfpower_and_strength_levels() {
+        let lines: Vec<String> = dump_state(&test_state())
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let n = lines.len();
+        assert_eq!(lines[n - 4], "0x40001000", "has_get_level");
+        assert_eq!(lines[n - 3], "0x1000", "has_set_level");
+    }
+
+    #[test]
+    fn rfpower_level_is_normalized_to_the_rig_power() {
+        let mut s = test_state();
+        s.rf_power_watts = 100.0;
+        assert_eq!(
+            dispatch_command_scaled("l RFPOWER", &s, 200.0).response,
+            "0.5000\n"
+        );
+        assert_eq!(
+            dispatch_command_scaled("\\get_level RFPOWER", &s, 10.0).response,
+            "1.0000\n"
+        );
+        assert_eq!(
+            dispatch_command_scaled("\\set_level RFPOWER 0.5", &s, 200.0).commands,
+            vec![RigServerCommand::SetPower(100.0)]
+        );
+        // Bez mocy radia: 100 W pełnej skali.
+        assert_eq!(
+            dispatch_command_scaled("\\set_level RFPOWER 0.5", &s, 0.0).commands,
+            vec![RigServerCommand::SetPower(50.0)]
+        );
+    }
+
+    #[test]
+    fn strength_level_is_reported_relative_to_s9() {
+        let mut s = test_state();
+        s.s_meter_dbm = -63.0;
+        assert_eq!(dispatch_command("l STRENGTH", &s).response, "10\n");
+        s.s_meter_dbm = -85.0;
+        assert_eq!(
+            dispatch_command("\\get_level STRENGTH", &s).response,
+            "-12\n"
+        );
+    }
+
+    #[test]
+    fn reverse_and_lsb_data_modes_keep_their_hamlib_names() {
+        for (mode, expected) in [
+            ("PKTLSB", "PKTLSB"),
+            ("DATA-L", "PKTLSB"),
+            ("CW-R", "CWR"),
+            ("CWR", "CWR"),
+            ("RTTY-R", "RTTYR"),
+            ("RTTYR", "RTTYR"),
+            ("FT8", "PKTUSB"),
+            ("CW", "CW"),
+        ] {
+            let mut s = test_state();
+            s.mode = mode.to_string();
+            s.passband_hz = 500;
+            assert_eq!(
+                dispatch_command("m", &s).response,
+                format!("{expected}\n500\n"),
+                "{mode}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn hamlib_proxy_stops_cw_when_the_client_disconnects_while_keying() {
+        let (runtime, rig_id, log) = crate::cat::test_support::counting_runtime(false).await;
+        let (mut client, _stop_tx, task) = proxy_session(runtime.clone(), rig_id).await;
+
+        assert_eq!(exchange(&mut client, "b CQ TEST\n").await, "RPRT 0\n");
+        assert!(crate::cat::test_support::wait_for_entry(&log, "SendCw(\"CQ TEST\")").await);
+        drop(client);
+
+        assert!(
+            crate::cat::test_support::wait_for_entry(&log, "StopCw").await,
+            "disconnect while keying must stop CW: {:?}",
+            log.lock().unwrap()
+        );
+        let _ = task.await;
+        assert_eq!(runtime.hub().lock().await.tx_arbiter().cw_lease_rig(), None);
+    }
+
+    #[tokio::test]
+    async fn hamlib_proxy_does_not_stop_cw_again_after_stop_morse() {
+        let (runtime, rig_id, log) = crate::cat::test_support::counting_runtime(false).await;
+        let (mut client, _stop_tx, task) = proxy_session(runtime, rig_id).await;
+
+        assert_eq!(exchange(&mut client, "b CQ\n").await, "RPRT 0\n");
+        assert_eq!(exchange(&mut client, "\\stop_morse\n").await, "RPRT 0\n");
+        drop(client);
+        let _ = task.await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let stops = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| *l == "StopCw")
+            .count();
+        assert_eq!(stops, 1);
     }
 }

@@ -147,7 +147,8 @@ pub fn create_custom_kenwood_profile(model_id: &str, baud_rate: u32) -> RigModel
         capabilities: RigCapabilities {
             frequency: true,
             mode: true,
-            passband: true,
+            // Szerokości filtru (FW/SH/SL) backend Kenwood nie ustawia.
+            passband: false,
             split: true,
             split_frequency: true,
             ptt: true,
@@ -165,7 +166,7 @@ pub fn create_custom_kenwood_profile(model_id: &str, baud_rate: u32) -> RigModel
             attenuator: true,
             preamp: true,
             antenna_select: true,
-            filter_width: true,
+            filter_width: false,
             noise_reduction: true,
         },
         safe_poll_commands: &["read_if", "read_smeter"],

@@ -97,4 +97,24 @@ impl RigModelProfile {
             _ => 100.0,
         }
     }
+
+    /// Maksymalna moc wyjściowa (W) na częstotliwości `frequency_hz`.
+    ///
+    /// Radia wielopasmowe mają różną moc na pasmach (IC-9700: 100 W na 2 m, 75 W na
+    /// 70 cm, 10 W na 23 cm); pełna skala poziomu CI-V odpowiada mocy bieżącego pasma.
+    pub fn max_power_watts_at(&self, frequency_hz: u64) -> f32 {
+        let max = self.max_power_watts();
+        match self.model_id {
+            "IC-9700" if max > 0.0 => {
+                if frequency_hz >= 1_240_000_000 {
+                    10.0
+                } else if frequency_hz >= 420_000_000 {
+                    75.0
+                } else {
+                    100.0
+                }
+            }
+            _ => max,
+        }
+    }
 }

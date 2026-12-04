@@ -669,8 +669,8 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         });
     });
 
-    let raw_db = app.cat.rig_state.s_meter_dbm;
-    let meter_fraction = ((raw_db + 54.0) / 114.0).clamp(0.0, 1.0);
+    // Skala S0 (-127 dBm) .. S9 (-73 dBm) .. S9+60 dB (-13 dBm).
+    let meter_fraction = s_meter_fraction(app.cat.rig_state.s_meter_dbm);
 
     let (rect, _response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 12.0), egui::Sense::hover());
@@ -790,9 +790,24 @@ pub(crate) fn decompose_vfo_digits(frequency_hz: u64) -> VfoDisplayDigits {
     }
 }
 
+/// Wypełnienie wskaźnika S-metra dla poziomu w dBm: S0 = -127 dBm, S9 = -73 dBm,
+/// S9+60 dB = -13 dBm (pełna skala).
+fn s_meter_fraction(dbm: f32) -> f32 {
+    ((dbm + 127.0) / 114.0).clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn s_meter_fraction_uses_the_dbm_scale_of_rig_state() {
+        assert_eq!(s_meter_fraction(-127.0), 0.0);
+        assert!((s_meter_fraction(-73.0) - 54.0 / 114.0).abs() < 1e-6);
+        assert_eq!(s_meter_fraction(-13.0), 1.0);
+        assert_eq!(s_meter_fraction(0.0), 1.0);
+        assert_eq!(s_meter_fraction(-150.0), 0.0);
+    }
 
     #[test]
     fn vfo_display_preserves_ghz_digits_on_microwave_bands() {

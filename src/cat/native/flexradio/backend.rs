@@ -953,6 +953,11 @@ impl RigBackend for FlexRadioBackend {
         caps
     }
 
+    fn max_power_watts(&self) -> Option<f32> {
+        let max = self.profile.max_power_watts();
+        (max > 0.0).then_some(max)
+    }
+
     fn connect(&mut self) -> BoxFuture<'_, Result<(), RigError>> {
         Box::pin(async move {
             if self.config.auto_discover {

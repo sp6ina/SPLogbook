@@ -11,9 +11,31 @@ pub use crate::cat::native::registry::{
     YAESU_FTDX101MP, YAESU_FTDX3000,
 };
 
+/// Modele Yaesu z 8-cyfrowym polem częstotliwości (`FA`/`FB`/`IF`), w postaci
+/// znormalizowanej przez [`normalized_yaesu_model`]. Warianty (np. FT-450D,
+/// FTDX5000MP) są dopasowywane po prefiksie.
+const EIGHT_DIGIT_MODELS: &[&str] = &[
+    "FT450", "FT950", "FT2000", "FTDX1200", "FTDX3000", "FTDX5000",
+];
+
+/// Identyfikator modelu bez wpływu wielkości liter i separatorów (`ft-450d` → `FT450D`).
+pub fn normalized_yaesu_model(model_id: &str) -> String {
+    model_id
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '-' | '_' | ' '))
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+/// Czy model używa 8-cyfrowego pola częstotliwości.
+pub fn uses_eight_digit_frequency(model_id: &str) -> bool {
+    let id = normalized_yaesu_model(model_id);
+    EIGHT_DIGIT_MODELS.iter().any(|model| id.starts_with(model))
+}
+
 fn yaesu_frequency_digits(model_id: &str) -> usize {
-    let id = model_id.trim().to_ascii_uppercase();
-    if id.contains("3000") || id.contains("450") {
+    if uses_eight_digit_frequency(model_id) {
         8
     } else {
         9
@@ -22,6 +44,7 @@ fn yaesu_frequency_digits(model_id: &str) -> usize {
 
 /// Tworzy niestandardowy profil transceivera Yaesu z zadaną prędkością transmisji.
 pub fn create_custom_yaesu_profile(model_id: &str, baud_rate: u32) -> RigModelProfile {
+    let id = normalized_yaesu_model(model_id);
     RigModelProfile {
         model_id: "CUSTOM-YAESU",
         name: "Custom Yaesu Compatible Transceiver",
@@ -47,8 +70,8 @@ pub fn create_custom_yaesu_profile(model_id: &str, baud_rate: u32) -> RigModelPr
             spots: false,
         },
         extended_capabilities: NativeRigCapabilities {
-            dualwatch: model_id.contains("101") || model_id.contains("DX10"),
-            main_sub_tracking: model_id.contains("101"),
+            dualwatch: id.contains("101") || id.contains("DX10"),
+            main_sub_tracking: id.contains("101"),
             transceive_broadcast: true,
             attenuator: true,
             preamp: true,
@@ -92,6 +115,57 @@ mod tests {
         assert_eq!(
             create_custom_yaesu_profile("FT-450D", 38400).frequency_bytes,
             8
+        );
+    }
+
+    #[test]
+    fn eight_digit_models_are_matched_case_and_separator_insensitively() {
+        for model in [
+            "FT-450",
+            "ft-450d",
+            "FT950",
+            "ft-950",
+            "FT-2000",
+            "FT2000D",
+            "FTDX1200",
+            "ftdx-1200",
+            "FTDX3000",
+            "ftdx3000",
+            "FTDX5000",
+            "FTDX5000MP",
+        ] {
+            assert!(uses_eight_digit_frequency(model), "{model}");
+            assert_eq!(create_custom_yaesu_profile(model, 38400).frequency_bytes, 8);
+        }
+        for model in [
+            "FT-891",
+            "ft-891",
+            "FT-991A",
+            "FT-710",
+            "FTDX10",
+            "ftdx101d",
+            "FTDX101MP",
+            "FTX-1",
+        ] {
+            assert!(!uses_eight_digit_frequency(model), "{model}");
+            assert_eq!(create_custom_yaesu_profile(model, 38400).frequency_bytes, 9);
+        }
+    }
+
+    #[test]
+    fn custom_profile_heuristics_ignore_letter_case() {
+        let lower = create_custom_yaesu_profile("ftdx101mp", 38400);
+        let upper = create_custom_yaesu_profile("FTDX101MP", 38400);
+        assert!(lower.extended_capabilities.dualwatch);
+        assert!(lower.extended_capabilities.main_sub_tracking);
+        assert_eq!(
+            lower.extended_capabilities.dualwatch,
+            upper.extended_capabilities.dualwatch
+        );
+        assert!(
+            create_custom_yaesu_profile("ftdx10", 38400)
+                .extended_capabilities
+                .dualwatch
         );
     }
 }

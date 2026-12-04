@@ -677,4 +677,91 @@ mod tests {
             .await
             .expect("SetMode FT8");
     }
+
+    #[tokio::test]
+    async fn native_psk_mode_is_not_followed_by_data_mode_command() {
+        use crate::cat::native::icom::models::ICOM_IC7610;
+        let (client_io, mut radio_io) = duplex(512);
+        let mut backend =
+            IcomCiVBackend::with_stream(client_io, test_config(), ICOM_IC7610.clone(), Some(0x98));
+
+        let radio = tokio::spawn(async move {
+            let mut buf = [0u8; 128];
+            let n = radio_io.read(&mut buf).await.unwrap();
+            // Natywny kod PSK 0x12 z filtrem 1.
+            assert_eq!(&buf[..n], &[0xFE, 0xFE, 0x98, 0xE0, 0x06, 0x12, 0x01, 0xFD]);
+            radio_io
+                .write_all(&[0xFE, 0xFE, 0xE0, 0x98, 0xFB, 0xFD])
+                .await
+                .unwrap();
+            let mut extra = [0u8; 16];
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), radio_io.read(&mut extra))
+                    .await
+                    .is_err(),
+                "native PSK must not be followed by 1A 06"
+            );
+        });
+
+        backend.connect().await.expect("connect");
+        backend
+            .execute(&RigCommand::SetMode {
+                mode: "PSK".to_string(),
+                passband_hz: 500,
+            })
+            .await
+            .expect("SetMode PSK");
+        radio.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rf_power_read_skips_the_ack_and_uses_the_band_power_scale() {
+        use crate::cat::native::NativeRigCommand;
+        use crate::cat::native::icom::models::ICOM_IC9700;
+        let (client_io, mut radio_io) = duplex(512);
+        let mut backend =
+            IcomCiVBackend::with_stream(client_io, test_config(), ICOM_IC9700.clone(), Some(0xA2));
+
+        let radio = tokio::spawn(async move {
+            let mut buf = [0u8; 128];
+            // SetFrequency 432.200 MHz
+            let n = radio_io.read(&mut buf).await.unwrap();
+            assert_eq!(buf[4], 0x05, "{:02X?}", &buf[..n]);
+            radio_io
+                .write_all(&[0xFE, 0xFE, 0xE0, 0xA2, 0xFB, 0xFD])
+                .await
+                .unwrap();
+            // S-meter
+            let n = radio_io.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], &[0xFE, 0xFE, 0xA2, 0xE0, 0x15, 0x02, 0xFD]);
+            radio_io
+                .write_all(&[0xFE, 0xFE, 0xE0, 0xA2, 0x15, 0x02, 0x01, 0x20, 0xFD])
+                .await
+                .unwrap();
+            // Poziom mocy: najpierw ACK (nie są to dane), potem ramka 14 0A 0128.
+            let n = radio_io.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], &[0xFE, 0xFE, 0xA2, 0xE0, 0x14, 0x0A, 0xFD]);
+            radio_io
+                .write_all(&[0xFE, 0xFE, 0xE0, 0xA2, 0xFB, 0xFD])
+                .await
+                .unwrap();
+            radio_io
+                .write_all(&[0xFE, 0xFE, 0xE0, 0xA2, 0x14, 0x0A, 0x01, 0x28, 0xFD])
+                .await
+                .unwrap();
+        });
+
+        backend.connect().await.expect("connect");
+        backend
+            .execute(&RigCommand::SetFrequency(432_200_000))
+            .await
+            .expect("SetFrequency");
+        backend
+            .execute_native(&NativeRigCommand::PollMeters)
+            .await
+            .expect("PollMeters");
+        radio.await.unwrap();
+        // 128/255 pełnej skali 75 W pasma 70 cm.
+        assert_eq!(backend.current_state().rf_power_watts, 38.0);
+    }
 }

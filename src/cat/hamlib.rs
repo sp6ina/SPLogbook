@@ -14,6 +14,9 @@ use crate::cat::rig::{RigCapabilities, RigCommand, RigError};
 
 const DAEMON: &str = "rigctld";
 
+/// Poziom S9 na pasmach KF (IARU): -73 dBm. `l STRENGTH` w Hamlib podaje dB względem S9.
+pub const S9_DBM: f32 = -73.0;
+
 async fn connect_timeout(host: &str, port: u16) -> Result<TcpStream, std::io::Error> {
     tcp::connect_timeout(&format!("{host}:{port}"), DAEMON).await
 }
@@ -60,6 +63,11 @@ impl HamlibClient {
             },
             rx,
         )
+    }
+
+    /// Poziom sygnału w dBm z wartości `l STRENGTH` (dB względem S9).
+    pub fn strength_to_dbm(db_over_s9: f32) -> f32 {
+        db_over_s9 + S9_DBM
     }
 
     /// Konwertuje skalibrowaną wartość S-metra (dB względem S9, komenda `l STRENGTH`) na czytelny format S-unit
@@ -125,7 +133,7 @@ impl HamlibClient {
                         && read_line_timeout(&mut buf_reader, &mut line).await.is_ok()
                         && let Ok(val) = line.trim().parse::<f32>()
                     {
-                        current_state.s_meter_dbm = val;
+                        current_state.s_meter_dbm = Self::strength_to_dbm(val);
                         current_state.s_meter_unit = Self::raw_str_to_s_unit(val);
                     }
 
@@ -687,7 +695,7 @@ impl HamlibBackend {
             && !trimmed_s.is_empty()
             && let Ok(db) = trimmed_s.parse::<f32>()
         {
-            state.s_meter_dbm = db;
+            state.s_meter_dbm = HamlibClient::strength_to_dbm(db);
             state.s_meter_unit = HamlibClient::raw_str_to_s_unit(db);
         }
 
@@ -1001,7 +1009,8 @@ mod tests {
         assert_eq!(state.frequency_hz, 14_074_000);
         assert_eq!(state.mode, "USB");
         assert_eq!(state.passband_hz, 2400);
-        assert_eq!(state.s_meter_dbm, 10.0);
+        // `l STRENGTH` = 10 dB ponad S9 (-73 dBm).
+        assert_eq!(state.s_meter_dbm, -63.0);
         assert_eq!(state.s_meter_unit, "S9+10dB");
         assert!(state.split_enabled);
         assert_eq!(state.tx_vfo, "VFOB");

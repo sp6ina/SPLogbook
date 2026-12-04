@@ -144,7 +144,10 @@ impl YaesuIfInfo {
 
     /// Parsuje surową odpowiedź Yaesu na komendę `IF;` z uwzględnieniem specyfiki modelu.
     ///
-    /// Udokumentowane są dwie rodziny (0-based, bez `IF` i `;`):
+    /// Udokumentowane są trzy rodziny (0-based, bez `IF` i `;`):
+    /// - 24 znaki: 3-bajtowy P1 i 8-cyfrowa częstotliwość (FT-450D, FT-950, FT-2000,
+    ///   FTDX1200, FTDX3000, FTDX5000), P2 3..11, P3 11..16, RIT 16, XIT 17,
+    ///   P6/mode 18, P8/CTCSS 20, P9 21..23 = `00`, P10 23.
     /// - 25 znaków: 3-bajtowy P1 (FT-710/FT-891/FTDX10/FTDX101), P2 3..12,
     ///   P3 12..17, RIT 17, XIT 18, P6/mode 19, P8/CTCSS 21, P9 22..24 = `00`, P10 24.
     /// - 27 znaków: 5-bajtowy P1 (FTX-1), P2 5..14, P3 14..19, RIT 19, XIT 20,
@@ -163,9 +166,10 @@ impl YaesuIfInfo {
         }
         let chars: Vec<char> = body.chars().collect();
 
-        let (freq_start, rit_index, xit_index, mode_index, p9_index) = match chars.len() {
-            25 => (3, 17, 18, 19, 22),
-            27 => (5, 19, 20, 21, 24),
+        let (freq_start, freq_len, rit_index, xit_index, mode_index, p9_index) = match chars.len() {
+            24 => (3, 8, 16, 17, 18, 21),
+            25 => (3, 9, 17, 18, 19, 22),
+            27 => (5, 9, 19, 20, 21, 24),
             _ => return None,
         };
 
@@ -174,14 +178,14 @@ impl YaesuIfInfo {
             return None;
         }
 
-        let freq_str: String = chars[freq_start..freq_start + 9].iter().collect();
+        let freq_str: String = chars[freq_start..freq_start + freq_len].iter().collect();
         if !freq_str.chars().all(|c| c.is_ascii_digit()) {
             return None;
         }
         let frequency_hz = freq_str.trim().parse::<u64>().ok()?;
 
         // P3: znak i 4 cyfry przesunięcia Clarifier/RIT.
-        let sign_index = freq_start + 9;
+        let sign_index = freq_start + freq_len;
         let rit_str: String = chars[sign_index..sign_index + 5].iter().collect();
         let sign = if rit_str.starts_with('-') { -1 } else { 1 };
         let digits_part = rit_str.trim_start_matches(['+', '-']).trim();
@@ -310,13 +314,16 @@ impl YaesuCat {
 
     /// Czy dany model używa komendy `ST` dla trybu Split.
     pub fn uses_st_split(model_id: &str) -> bool {
-        matches!(model_id, "FT-891" | "FT-710" | "FTDX10" | "FTX-1")
+        matches!(
+            model_id.trim().to_ascii_uppercase().as_str(),
+            "FT-891" | "FT-710" | "FTDX10" | "FTX-1"
+        )
     }
 
     /// Modelowa komenda SPLIT. `ST` jest udokumentowane dla FT-891/FT-710/FTDX10/FTX-1,
     /// FT-991A używa `FT2`/`FT3`, a FTDX101D/MP, FTDX3000 i FT-450D używają `FT0`/`FT1`.
     pub fn set_split_for_model(model_id: &str, enabled: bool) -> Option<&'static str> {
-        match model_id {
+        match model_id.trim().to_ascii_uppercase().as_str() {
             "FT-991A" => Some(if enabled { "FT3;" } else { "FT2;" }),
             "FT-891" | "FT-710" | "FTDX10" | "FTX-1" => Some(if enabled { "ST1;" } else { "ST0;" }),
             "FTDX101D" | "FTDX101MP" | "FTDX3000" | "FT-450D" => {
@@ -1002,5 +1009,21 @@ mod tests {
         assert!(YaesuIfInfo::parse("IF;").is_none());
         assert!(YaesuIfInfo::parse("IF123;").is_none());
         assert!(YaesuIfInfo::parse("IF000014074000+0000000;").is_none());
+    }
+    #[test]
+    fn eight_digit_if_frames_of_ftdx3000_and_ft450d_are_parsed() {
+        // P1 001, P2 14074000, P3 +0120, RIT 1, XIT 0, P6 2 (USB), P7 0, P8 0, P9 00, P10 0.
+        let raw = "IF00114074000+012010200000;";
+        assert_eq!(raw.len() - 3, 24);
+        for model in ["FTDX3000", "FT-450D", ""] {
+            let info = YaesuIfInfo::parse_for_model(model, raw).expect(model);
+            assert_eq!(info.frequency_hz, 14_074_000, "{model}");
+            assert_eq!(info.rit_offset_hz, 120, "{model}");
+            assert!(info.rit_on, "{model}");
+            assert!(!info.xit_on, "{model}");
+            assert_eq!(info.mode, "USB", "{model}");
+        }
+        // P9 różne od `00` oznacza niezgodną ramkę.
+        assert!(YaesuIfInfo::parse_for_model("FTDX3000", "IF00114074000+012010200100;").is_none());
     }
 }

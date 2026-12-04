@@ -144,6 +144,8 @@ pub struct RigServiceSnapshot {
     pub last_error: Option<String>,
     /// Watchdog TX wymusił powrót do RX i arbiter musi przejść w stan niejednoznaczny.
     pub tx_watchdog_expired: bool,
+    /// Moc (W) pełnej skali regulacji mocy radia na bieżącym paśmie, jeśli backend ją zna.
+    pub max_power_watts: Option<f32>,
 }
 
 impl RigServiceSnapshot {
@@ -163,6 +165,7 @@ impl RigServiceSnapshot {
             freshness: StateFreshness::Missing,
             last_error: None,
             tx_watchdog_expired: false,
+            max_power_watts: None,
         }
     }
 }
@@ -365,7 +368,8 @@ impl RigService {
         let (cmd_tx, cmd_rx) = mpsc::channel(MAX_RIG_COMMAND_QUEUE);
         let (event_tx, _) = broadcast::channel(MAX_RIG_EVENT_QUEUE);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        let initial_snapshot = RigServiceSnapshot::initial(rig_id.clone(), caps);
+        let mut initial_snapshot = RigServiceSnapshot::initial(rig_id.clone(), caps);
+        initial_snapshot.max_power_watts = backend.max_power_watts();
         let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot.clone());
         let snapshot_tx = Arc::new(snapshot_tx);
 
@@ -577,6 +581,7 @@ impl RigService {
         }
 
         self.snapshot.state = Some(state.clone());
+        self.snapshot.max_power_watts = self.backend.max_power_watts();
         self.snapshot.last_state_update = Some(now);
         if ptt_fresh {
             self.snapshot.last_ptt_observation = Some(now);

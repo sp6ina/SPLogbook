@@ -533,6 +533,13 @@ impl RigBackend for ElecraftBackend {
         self.profile.capabilities
     }
 
+    fn max_power_watts(&self) -> Option<f32> {
+        self.profile
+            .capabilities
+            .power
+            .then(|| self.profile.max_power_watts())
+    }
+
     fn connect(&mut self) -> BoxFuture<'_, Result<(), RigError>> {
         Box::pin(async move {
             if self.session_active {

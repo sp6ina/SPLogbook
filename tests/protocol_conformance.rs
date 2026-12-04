@@ -661,10 +661,9 @@ async fn hamlib_proxy_passband_morse_and_dump_state() {
     assert_eq!(dump_lines[1], "2", "RIG_MODEL_NETRIGCTL");
     assert!(dump_lines[3].contains("0x3ef"), "RX range includes PKTUSB");
     assert!(dump_lines[5].contains("1800000"), "TX range present");
-    assert!(
-        dump_lines.contains(&"0x40000002".to_string()),
-        "has_get_level"
-    );
+    // has_get_level = RFPOWER | STRENGTH, has_set_level = RFPOWER.
+    assert_eq!(dump_lines[20], "0x40001000", "has_get_level");
+    assert_eq!(dump_lines[21], "0x1000", "has_set_level");
 
     w.write_all(b"q\n").await.expect("quit");
     server_handle.abort();

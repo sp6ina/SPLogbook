@@ -496,6 +496,20 @@ pub fn deduplicate_radios(packets: Vec<FlexDiscoveryPacket>) -> Vec<FlexDiscover
     map.into_values().collect()
 }
 
+/// Gniazdo nasłuchu discovery współdzielone z innymi programami (SmartSDR, DAX,
+/// loggery): `SO_REUSEADDR` pozwala kilku odbiorcom na jednym komputerze zająć port 4992.
+fn bind_shared_discovery_socket(addr: &str) -> std::io::Result<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let addr: std::net::SocketAddr = addr
+        .parse()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_reuse_address(true)?;
+    socket.bind(&addr.into())?;
+    socket.set_nonblocking(true)?;
+    UdpSocket::from_std(socket.into())
+}
+
 /// Pasywnie nasłuchuje pakietów discovery w sieci lokalnej przez określony czas.
 /// Nie wysyła żadnych danych do sieci ani nie otwiera portu 4991.
 pub async fn discover_radios(
@@ -505,7 +519,7 @@ pub async fn discover_radios(
     let default_addr = format!("0.0.0.0:{FLEX_DISCOVERY_PORT}");
     let addr = bind_addr.unwrap_or(&default_addr);
 
-    let socket = match UdpSocket::bind(addr).await {
+    let socket = match bind_shared_discovery_socket(addr) {
         Ok(s) => s,
         Err(e) => {
             return Err(FlexProtocolError::Transport(format!(
@@ -1534,6 +1548,22 @@ mod tests {
         let packets = vec![p1, p2];
         let deduped = deduplicate_radios(packets);
         assert_eq!(deduped.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn flex_discovery_shares_the_port_with_other_listeners() {
+        let first = bind_shared_discovery_socket("127.0.0.1:0").expect("first listener");
+        let port = first.local_addr().expect("addr failed").port();
+
+        // Inny program (np. SmartSDR) już nasłuchuje na porcie discovery.
+        let bind_addr = format!("127.0.0.1:{port}");
+        let result = discover_radios(Some(&bind_addr), Duration::from_millis(50)).await;
+        assert!(
+            result.is_ok(),
+            "discovery must share the port: {:?}",
+            result.err()
+        );
+        drop(first);
     }
 
     #[tokio::test]

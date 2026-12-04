@@ -96,6 +96,12 @@ pub trait RigBackend: Send {
     fn ptt_reading_fresh(&self) -> bool {
         true
     }
+
+    /// Moc wyjściowa (W) odpowiadająca pełnej skali regulacji mocy radia na bieżącym
+    /// paśmie; `None`, gdy backend jej nie zna albo radio nie reguluje mocy.
+    fn max_power_watts(&self) -> Option<f32> {
+        None
+    }
 }
 
 /// Potwierdzony wynik bezpiecznego, wyłącznie odczytowego próbkowania transceivera ([`RigBackend::probe`]).
@@ -391,7 +397,9 @@ mod tests {
         assert!(YAESU_FT891.capabilities.frequency);
         assert!(YAESU_FT891.capabilities.mode);
         assert!(YAESU_FT891.capabilities.ptt);
-        assert!(!YAESU_FT891.capabilities.power);
+        // FT-891 reguluje moc poleceniem `PC005`..`PC100`.
+        assert!(YAESU_FT891.capabilities.power);
+        assert!(!crate::cat::native::registry::YAESU_FTX1.capabilities.power);
     }
 
     #[test]

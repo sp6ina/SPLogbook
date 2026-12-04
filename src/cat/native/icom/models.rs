@@ -32,6 +32,8 @@ fn canonical_custom_icom_model_id(model: &str) -> &'static str {
 pub fn create_custom_icom_profile(model: &str, address: u8, baud_rate: u32) -> RigModelProfile {
     let model_id = canonical_custom_icom_model_id(model);
     let frequency_bytes = if model_id == "IC-905" { 6 } else { 5 };
+    // IC-R8600 jest odbiornikiem: bez nadajnika, regulacji mocy, split i XIT.
+    let has_tx = model_id != "IC-R8600";
     RigModelProfile {
         model_id,
         name: if model_id == "CUSTOM-ICOM" {
@@ -48,13 +50,13 @@ pub fn create_custom_icom_profile(model: &str, address: u8, baud_rate: u32) -> R
             frequency: true,
             mode: true,
             passband: true,
-            split: true,
-            split_frequency: true,
-            ptt: true,
+            split: has_tx,
+            split_frequency: has_tx,
+            ptt: has_tx,
             vfo: true,
             rit: true,
-            xit: true,
-            power: true,
+            xit: has_tx,
+            power: has_tx,
             s_meter: true,
             spots: false,
         },
@@ -69,5 +71,35 @@ pub fn create_custom_icom_profile(model: &str, address: u8, baud_rate: u32) -> R
             noise_reduction: false,
         },
         safe_poll_commands: &["read_freq", "read_mode", "read_smeter", "read_ptt"],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_ic_r8600_profile_is_receive_only() {
+        for name in ["IC-R8600", "ICR8600", "ic-r8600"] {
+            let profile = create_custom_icom_profile(name, 0x96, 115_200);
+            assert_eq!(profile.model_id, "IC-R8600", "{name}");
+            assert!(!profile.capabilities.ptt, "{name}");
+            assert!(!profile.capabilities.power, "{name}");
+            assert!(!profile.capabilities.split, "{name}");
+            assert_eq!(profile.max_power_watts(), 0.0, "{name}");
+        }
+        let transceiver = create_custom_icom_profile("IC-7300", 0x94, 115_200);
+        assert!(transceiver.capabilities.ptt);
+        assert!(transceiver.capabilities.power);
+    }
+
+    #[test]
+    fn ic9700_power_scale_follows_the_band() {
+        assert_eq!(ICOM_IC9700.max_power_watts_at(144_300_000), 100.0);
+        assert_eq!(ICOM_IC9700.max_power_watts_at(432_200_000), 75.0);
+        assert_eq!(ICOM_IC9700.max_power_watts_at(1_296_200_000), 10.0);
+        // Inne modele: stała pełna skala.
+        assert_eq!(ICOM_IC7300.max_power_watts_at(432_200_000), 100.0);
+        assert_eq!(ICOM_ICR8600.max_power_watts_at(432_200_000), 0.0);
     }
 }
