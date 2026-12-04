@@ -12,12 +12,16 @@ use eframe::egui;
 pub use crate::gui::state::SyncUiState;
 
 /// Rysuje okno synchronizacji pracy wielostanowiskowej Multi-Op LAN.
+///
+/// Widoczność steruje wyłącznie `gui.windows.show_multi_op_window`: ta sama flaga otwiera
+/// okno z menu i palety poleceń oraz oznacza kontekst modalny (blokada PTT i skrótów),
+/// więc otwarte okno jest zawsze widoczne i da się je zamknąć.
 pub fn render_multi_op_window(app: &mut SpLogApp, ctx: &egui::Context) {
-    if !app.sync_ui.show {
+    if !app.gui.windows.show_multi_op_window {
         return;
     }
 
-    let mut is_open = app.sync_ui.show;
+    let mut is_open = true;
     let mut close_req = false;
     let lang = app.gui.appearance.language;
 
@@ -311,6 +315,35 @@ pub fn render_multi_op_window(app: &mut SpLogApp, ctx: &egui::Context) {
     if close_req {
         is_open = false;
     }
-    app.sync_ui.show = is_open;
     app.gui.windows.show_multi_op_window = is_open;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::cat_settings::gui_test_app as test_app;
+
+    fn render(app: &mut SpLogApp) -> usize {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            render_multi_op_window(app, ui.ctx());
+        });
+        output.textures_delta.clear();
+        output.shapes.len()
+    }
+
+    #[test]
+    fn opening_from_the_menu_flag_shows_the_window() {
+        let mut app = test_app();
+        assert_eq!(render(&mut app), 0, "closed window draws nothing");
+
+        // Menu, paleta poleceń i skrót ustawiają tylko flagę okna.
+        app.gui.windows.show_multi_op_window = true;
+        assert!(!app.sync_ui.show);
+        assert!(render(&mut app) > 0, "open window must be drawn");
+        assert!(
+            app.gui.windows.show_multi_op_window,
+            "rendering keeps the window open"
+        );
+    }
 }

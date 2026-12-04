@@ -259,47 +259,15 @@ impl SpLogApp {
             default_cfg
         };
 
-        // 2. Jeśli radio to Hamlib serial i ma włączony auto-start rigctld (legacy lub w profilu stacji):
-        let should_auto_start_rigctld = self.config.cat_auto_start_rigctld
-            || station_cfg.rigs.iter().any(|r| {
-                if let crate::cat::config::RigBackendConfig::Hamlib(ref h) = r.backend {
-                    h.auto_start_rigctld
-                } else {
-                    false
-                }
-            });
-
-        if should_auto_start_rigctld {
-            let (port, rig_id, serial_port, baud_rate, hamlib_source, custom_path) = station_cfg
-                .rigs
-                .iter()
-                .find_map(|r| {
-                    if let crate::cat::config::RigBackendConfig::Hamlib(ref h) = r.backend
-                        && h.auto_start_rigctld
-                    {
-                        let model_num =
-                            h.rig_model.parse::<u32>().unwrap_or(self.config.cat_rig_id);
-                        return Some((
-                            h.port,
-                            model_num,
-                            h.serial_port.clone(),
-                            h.baud_rate,
-                            h.hamlib_source.clone(),
-                            h.custom_rigctld_path.clone(),
-                        ));
-                    }
-                    None
-                })
-                .unwrap_or_else(|| {
-                    (
-                        self.config.cat_port,
-                        self.config.cat_rig_id,
-                        self.config.cat_serial_port.clone(),
-                        self.config.cat_baud_rate,
-                        self.config.cat_hamlib_source.clone(),
-                        self.config.cat_custom_rigctld_path.clone(),
-                    )
-                });
+        // 2. Auto-start rigctld wynika z profilu stacji (po migracji zawiera też ustawienie
+        //    legacy): wyłącznie włączone radio Hamlib z zaznaczonym auto-startem.
+        if let Some(h) = rigctld_auto_start_rig(&station_cfg) {
+            let port = h.port;
+            let rig_id = h.rig_model.parse::<u32>().unwrap_or(self.config.cat_rig_id);
+            let serial_port = h.serial_port.clone();
+            let baud_rate = h.baud_rate;
+            let hamlib_source = h.hamlib_source.clone();
+            let custom_path = h.custom_rigctld_path.clone();
 
             let mut sup = crate::cat::supervisor::RigctldSupervisor::new(
                 port,
@@ -480,6 +448,8 @@ impl SpLogApp {
 
         self.cat.connected = st.connected;
         self.cat.ptt_active = is_tx;
+        // Split zmieniony w radiu (lub przez inny program) ma być widoczny w panelu VFO.
+        self.cat.vfo_split = st.split_enabled;
 
         if changed {
             self.runtime.request_repaint();
@@ -516,6 +486,24 @@ impl SpLogApp {
                 self.config.cat_sharing_port,
                 self.cat.shared_state.clone(),
             );
+            // Port zajmowany od razu: błąd (np. port zajęty) wyłącza udostępnianie, zamiast
+            // pokazywać aktywne proxy, które nie przyjmuje połączeń.
+            let listener = match srv.bind_listener() {
+                Ok(listener) => listener,
+                Err(e) => {
+                    log::error!(
+                        "Hamlib proxy cannot bind 127.0.0.1:{}: {e}",
+                        self.config.cat_sharing_port
+                    );
+                    self.cat.proxy_rx = None;
+                    self.cat.sharing_active = false;
+                    self.fail(
+                        crate::core::i18n::Msg::new(crate::core::i18n::key::CAT_PROXY_STOPPED)
+                            .arg("err", &e),
+                    );
+                    return;
+                }
+            };
             // Wspólny slot runtime (H-03): proxy uruchomione przed startem CAT albo po jego
             // restarcie korzysta z bieżącego runtime. Radio sesji ustala się przy pierwszym
             // poleceniu klienta (aktywny cel nadawczy, inaczej odbiorczy).
@@ -529,7 +517,7 @@ impl SpLogApp {
             let events = self.services.event_bus.clone();
             let lang = self.gui.appearance.language;
             tokio::spawn(async move {
-                if let Err(e) = srv_arc.run().await {
+                if let Err(e) = srv_arc.run_on(listener).await {
                     log::error!("Hamlib proxy server error: {e}");
                     events.publish(crate::core::events::AppEvent::Toast {
                         level: "error".into(),
@@ -549,6 +537,19 @@ impl SpLogApp {
             self.cat.sharing_active = false;
         }
     }
+}
+
+/// Radio Hamlib, dla którego SPLogbook ma sam uruchomić rigctld: pierwsze włączone radio
+/// Hamlib z zaznaczonym auto-startem.
+fn rigctld_auto_start_rig(
+    station: &crate::cat::config::CatStationConfig,
+) -> Option<&crate::cat::config::HamlibBackendConfig> {
+    station.rigs.iter().find_map(|rig| match &rig.backend {
+        crate::cat::config::RigBackendConfig::Hamlib(h) if rig.enabled && h.auto_start_rigctld => {
+            Some(h)
+        }
+        _ => None,
+    })
 }
 
 /// Produkcyjny kanał nadawczy GUI → `TxArbiter` (F-17).
@@ -638,5 +639,98 @@ fn ptt_refusal_reason(outcome: crate::gui::ptt_input::PttDispatchOutcome) -> Str
         }
         Outcome::Failed(error) => format!("{} ({})", outcome.code(), error.as_str()),
         other => other.code().to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cat::config::{
+        CatStationConfig, HamlibConfig, RigBackendConfig, RigConfig, TciConfig,
+    };
+
+    fn rig(id: &str, enabled: bool, backend: RigBackendConfig) -> RigConfig {
+        RigConfig {
+            id: crate::cat::routing::RigId::new(id).unwrap(),
+            enabled,
+            display_name: id.to_string(),
+            backend,
+            poll_interval_ms: 200,
+            command_timeout_ms: 1500,
+        }
+    }
+
+    fn hamlib(auto_start: bool, port: u16) -> RigBackendConfig {
+        RigBackendConfig::Hamlib(HamlibConfig {
+            auto_start_rigctld: auto_start,
+            port,
+            ..HamlibConfig::default()
+        })
+    }
+
+    #[test]
+    fn rigctld_auto_start_follows_enabled_hamlib_rigs_of_the_station() {
+        let mut station = CatStationConfig {
+            rigs: vec![rig(
+                "sdr",
+                true,
+                RigBackendConfig::Tci(TciConfig::default()),
+            )],
+            ..CatStationConfig::default()
+        };
+        assert!(rigctld_auto_start_rig(&station).is_none());
+
+        station.rigs.push(rig("off", false, hamlib(true, 4600)));
+        station.rigs.push(rig("manual", true, hamlib(false, 4601)));
+        assert!(
+            rigctld_auto_start_rig(&station).is_none(),
+            "disabled or manual Hamlib rigs never start rigctld"
+        );
+
+        station.rigs.push(rig("auto", true, hamlib(true, 4602)));
+        assert_eq!(rigctld_auto_start_rig(&station).map(|h| h.port), Some(4602));
+    }
+
+    #[test]
+    fn telemetry_split_state_reaches_the_vfo_panel() {
+        let mut app = crate::gui::cat_settings::gui_test_app();
+        let st = crate::cat::hamlib::RigState {
+            frequency_hz: 14_025_000,
+            split_enabled: true,
+            connected: true,
+            ..Default::default()
+        };
+        app.update_cat_state_from_telemetry(st.clone(), false);
+        assert!(app.cat.vfo_split);
+
+        let st = crate::cat::hamlib::RigState {
+            split_enabled: false,
+            ..st
+        };
+        app.update_cat_state_from_telemetry(st, false);
+        assert!(!app.cat.vfo_split);
+    }
+
+    #[tokio::test]
+    async fn occupied_proxy_port_turns_sharing_off() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut app = crate::gui::cat_settings::gui_test_app();
+        app.config.cat_sharing_enabled = true;
+        app.config.cat_sharing_port = taken.local_addr().unwrap().port();
+
+        app.toggle_cat_proxy_server();
+        assert!(
+            !app.cat.sharing_active,
+            "a proxy that cannot bind is not active"
+        );
+        assert!(app.cat.proxy_server.is_none());
+
+        // Po zwolnieniu portu ponowne uruchomienie się udaje.
+        drop(taken);
+        app.toggle_cat_proxy_server();
+        assert!(app.cat.sharing_active);
+        if let Some(server) = app.cat.proxy_server.take() {
+            server.stop();
+        }
     }
 }

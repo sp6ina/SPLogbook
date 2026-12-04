@@ -724,9 +724,25 @@ impl HamlibProxyServer {
         let _ = self.stop_tx.send(true);
     }
 
+    /// Zajmuje port proxy (127.0.0.1) od razu, aby błąd (np. port zajęty) dało się zgłosić
+    /// przed uruchomieniem serwera w tle.
+    pub fn bind_listener(&self) -> std::io::Result<std::net::TcpListener> {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", self.port))?;
+        listener.set_nonblocking(true)?;
+        Ok(listener)
+    }
+
     pub async fn run(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let addr = format!("127.0.0.1:{}", self.port);
-        let listener = TcpListener::bind(&addr).await?;
+        let listener = self.bind_listener()?;
+        self.run_on(listener).await
+    }
+
+    /// Obsługuje klientów na porcie zajętym wcześniej przez [`Self::bind_listener`].
+    pub async fn run_on(
+        &self,
+        listener: std::net::TcpListener,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let listener = TcpListener::from_std(listener)?;
         let mut stop_rx = self.stop_tx.subscribe();
 
         loop {
@@ -2210,6 +2226,17 @@ mod tests {
         let _ = stop_tx.send(true);
         drop(client);
         let _ = task.await;
+    }
+
+    #[test]
+    fn proxy_bind_reports_an_occupied_port_before_starting() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let (server, _rx) =
+            HamlibProxyServer::new(port, Arc::new(RwLock::new(RigState::default())));
+        assert!(server.bind_listener().is_err());
+        drop(taken);
+        assert!(server.bind_listener().is_ok());
     }
 
     #[test]

@@ -531,6 +531,7 @@ fn render_hamlib_form(
             .clicked()
         {
             app.cat.conn_type = CatConnection::Serial;
+            cfg.auto_start_rigctld = true;
             app.config.cat_auto_start_rigctld = true;
         }
         if ui
@@ -1398,7 +1399,17 @@ fn render_cat_sharing_section(
             }
             ui.add_space(10.0);
             ui.label(tr(key::CAT_SETTINGS_SERVER_PORT, lang));
-            ui.add(egui::DragValue::new(&mut app.config.cat_sharing_port).range(1024..=65535));
+            let port =
+                ui.add(egui::DragValue::new(&mut app.config.cat_sharing_port).range(1024..=65535));
+            // Nowy port obowiązuje od razu: działające proxy jest uruchamiane ponownie
+            // (po zakończeniu przeciągania, nie przy każdym kroku).
+            let port_committed = port.drag_stopped() || (port.changed() && !port.dragged());
+            if port_committed {
+                if app.config.cat_sharing_enabled {
+                    app.toggle_cat_proxy_server();
+                }
+                app.save_station_config();
+            }
         });
 
         if app.cat.sharing_active {
@@ -1436,14 +1447,46 @@ fn render_rotor_section(app: &mut SpLogApp, ui: &mut egui::Ui, lang: crate::core
     });
 }
 
+/// Aplikacja GUI do testów jednostkowych (baza w pamięci, bez konfiguracji użytkownika).
+#[cfg(test)]
+pub(crate) fn gui_test_app() -> SpLogApp {
+    use crate::gui::app::{AppDeps, AppInit, ShutdownPolicy};
+    use std::sync::{Arc, Mutex};
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let init = AppInit {
+        config: crate::core::station::AppConfig::default(),
+        config_file_path: std::env::temp_dir().join(format!(
+            "splogbook-gui-unit-test-{}-{n}.json",
+            std::process::id()
+        )),
+        active_db_path: std::path::PathBuf::from("db.sqlite"),
+        shutdown_policy: ShutdownPolicy::None,
+    };
+    let deps = AppDeps {
+        log_db: Arc::new(Mutex::new(
+            crate::core::database::LogDatabase::open_in_memory().expect("in-memory database"),
+        )),
+        prefix_matcher: Arc::new(crate::core::prefix::PrefixMatcher::empty()),
+        scp_engine: Arc::new(Mutex::new(crate::core::scp::ScpEngine::new())),
+    };
+    let mut app = SpLogApp::for_tests(init, deps);
+    app.gui.chrome.show_welcome_wizard = false;
+    app
+}
+
 fn sync_legacy_fields_from_rig(app: &mut SpLogApp, rig: &RigConfig) {
     app.config.cat_poll_rate_ms = rig.poll_interval_ms;
     app.config.cat_backend = rig.backend.kind_str().to_string();
+    // Auto-start rigctld dotyczy wyłącznie radia Hamlib; inny backend nie może
+    // odziedziczyć ustawienia po poprzednim radiu.
+    app.config.cat_auto_start_rigctld = false;
 
     match &rig.backend {
         RigBackendConfig::Hamlib(cfg) => {
             app.config.cat_host.clone_from(&cfg.host);
             app.config.cat_port = cfg.port;
+            app.config.cat_auto_start_rigctld = cfg.auto_start_rigctld;
         }
         RigBackendConfig::Flrig(cfg) => {
             app.config.cat_host.clone_from(&cfg.host);
@@ -1493,5 +1536,49 @@ fn sync_legacy_fields_from_rig(app: &mut SpLogApp, rig: &RigConfig) {
                 app.config.cat_port = *port;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod sync_legacy_tests {
+    use super::*;
+
+    fn rig(backend: RigBackendConfig) -> RigConfig {
+        RigConfig {
+            id: RigId::new("rig-1").unwrap(),
+            enabled: true,
+            display_name: "rig-1".to_string(),
+            backend,
+            poll_interval_ms: 200,
+            command_timeout_ms: 1500,
+        }
+    }
+
+    #[test]
+    fn rigctld_auto_start_is_cleared_for_non_hamlib_backends() {
+        let mut app = gui_test_app();
+        app.config.cat_auto_start_rigctld = true;
+        sync_legacy_fields_from_rig(
+            &mut app,
+            &rig(RigBackendConfig::Tci(
+                crate::cat::config::TciConfig::default(),
+            )),
+        );
+        assert!(!app.config.cat_auto_start_rigctld);
+
+        let hamlib = HamlibBackendConfig {
+            auto_start_rigctld: true,
+            ..HamlibBackendConfig::default()
+        };
+        sync_legacy_fields_from_rig(&mut app, &rig(RigBackendConfig::Hamlib(hamlib)));
+        assert!(app.config.cat_auto_start_rigctld);
+
+        sync_legacy_fields_from_rig(
+            &mut app,
+            &rig(RigBackendConfig::Icom(
+                crate::cat::config::IcomConfig::default(),
+            )),
+        );
+        assert!(!app.config.cat_auto_start_rigctld);
     }
 }
