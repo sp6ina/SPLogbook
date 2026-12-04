@@ -37,6 +37,8 @@ pub struct YaesuBackend {
     /// Wysłano komendę TX, choć radio mogło jej nie potwierdzić.
     ptt_commanded: bool,
     raw_smeter: Option<u16>,
+    /// Bieżący cykl `poll()` odczytał stan PTT z radia (`TX;`).
+    ptt_read_in_poll: bool,
 }
 
 impl YaesuBackend {
@@ -53,6 +55,7 @@ impl YaesuBackend {
             confirmed_ptt: false,
             ptt_commanded: false,
             raw_smeter: None,
+            ptt_read_in_poll: false,
         }
     }
 
@@ -72,6 +75,7 @@ impl YaesuBackend {
             confirmed_ptt: false,
             ptt_commanded: false,
             raw_smeter: None,
+            ptt_read_in_poll: false,
         }
     }
 
@@ -198,6 +202,7 @@ impl YaesuBackend {
                     if !ptt {
                         self.ptt_commanded = false;
                     }
+                    self.ptt_read_in_poll = true;
                 }
             }
             "SM0" | "SM" => {
@@ -225,6 +230,14 @@ impl YaesuBackend {
     }
 
     /// Odbiera oczekujące w buforze lub na łączu ramki (z krótkim timeoutem).
+    /// Odczyt stanu PTT (`TX;`). Udany odczyt aktualizuje stan i oznacza bieżący cykl
+    /// `poll()` jako zawierający świeży odczyt PTT.
+    async fn read_ptt_state(&mut self) {
+        if let Ok(f) = self.roundtrip_command(YaesuCat::read_ptt(), "TX").await {
+            self.handle_incoming_frame(&f);
+        }
+    }
+
     async fn drain_incoming(&mut self) -> Result<(), RigError> {
         let endpoint = self.endpoint_name();
         let mut frames = Vec::new();
@@ -463,11 +476,15 @@ impl RigBackend for YaesuBackend {
                 return Err(RigError::NotConnected);
             }
 
+            self.ptt_read_in_poll = false;
+
             // 1. Zawsze zbierz oczekujące ramki z łącza
             self.drain_incoming().await?;
 
-            // 2. Jeśli AI jest aktywne i mamy już częstotliwość, odpytujemy jedynie S-meter
+            // 2. Jeśli AI jest aktywne i mamy już częstotliwość, odpytujemy jedynie PTT
+            //    (Auto-Info nie raportuje przejść TX/RX) oraz S-meter.
             if self.ai_active && self.state.frequency_hz > 0 {
+                self.read_ptt_state().await;
                 if let Ok(frame) = self.roundtrip_command(YaesuCat::read_smeter(), "SM0").await
                     && let Some(raw) = YaesuCat::parse_smeter_resp(&frame.raw)
                 {
@@ -506,15 +523,7 @@ impl RigBackend for YaesuBackend {
             }
 
             // PTT i SPLIT są odczytywane udokumentowanymi komendami, niezależnie od IF.
-            if let Ok(f) = self.roundtrip_command(YaesuCat::read_ptt(), "TX").await
-                && let Some(ptt) = YaesuCat::parse_ptt_resp(&f.raw)
-            {
-                self.state.ptt = ptt;
-                self.confirmed_ptt = ptt;
-                if !ptt {
-                    self.ptt_commanded = false;
-                }
-            }
+            self.read_ptt_state().await;
             let (split_cmd, split_prefix) = YaesuCat::read_split_for_model(self.profile.model_id);
             if let Ok(f) = self.roundtrip_command(split_cmd, split_prefix).await
                 && let Some(split) = YaesuCat::parse_split_resp(&f.raw)
@@ -613,8 +622,9 @@ impl RigBackend for YaesuBackend {
                     let f = match roundtrip {
                         Ok(f) => f,
                         Err(err) => {
+                            // Stan PTT pozostaje niepotwierdzony: bez odczytu z radia nie wolno
+                            // zapisać RX jako stanu radia.
                             self.confirmed_ptt = false;
-                            self.state.ptt = false;
                             // Brak odpowiedzi / timeout: radio mogło już przyjąć TX1.
                             // Wyślij natychmiastowe awaryjne TX0; przed zwrotem błędu.
                             let off = self.codec.encode_command(YaesuCat::set_ptt(false));
@@ -628,14 +638,18 @@ impl RigBackend for YaesuBackend {
                             return Err(err);
                         }
                     };
-                    if let Some(true) = YaesuCat::parse_ptt_resp(&f.raw) {
+                    let reading = YaesuCat::parse_ptt_resp(&f.raw);
+                    if let Some(true) = reading {
                         self.confirmed_ptt = true;
                         self.ptt_commanded = true;
                         self.state.ptt = true;
                         Ok(())
                     } else {
                         self.confirmed_ptt = false;
-                        self.state.ptt = false;
+                        // RX zapisujemy tylko wtedy, gdy radio samo go zgłosiło (`TX0;`).
+                        if reading == Some(false) {
+                            self.state.ptt = false;
+                        }
                         // Brak potwierdzenia TX: radio mogło już przyjąć TX1. Wykonaj jedną
                         // ograniczoną czasowo próbę powrotu do RX, aby nie pozostawić nadajnika
                         // załączonego do czasu rozłączenia sesji.
@@ -857,6 +871,10 @@ impl RigBackend for YaesuBackend {
         })
     }
 
+    fn ptt_reading_fresh(&self) -> bool {
+        self.ptt_read_in_poll
+    }
+
     fn probe(&mut self) -> BoxFuture<'_, Result<RigProbeResult, RigError>> {
         Box::pin(async move {
             let was_connected = self.transport.is_some();
@@ -939,7 +957,10 @@ mod tests {
             let n = server_io.read(&mut buf).await.unwrap();
             assert_eq!(&buf[..n], b"AI1;");
 
-            // 2. Poll: Ponieważ AI jest aktywne, odpytywany jest jedynie SM0;
+            // 2. Poll: Ponieważ AI jest aktywne, odpytywany jest jedynie PTT (TX;) i SM0;
+            let n = server_io.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"TX;");
+            server_io.write_all(b"TX0;").await.unwrap();
             let n = server_io.read(&mut buf).await.unwrap();
             assert_eq!(&buf[..n], b"SM0;");
             server_io.write_all(b"SM00120;").await.unwrap();
@@ -949,6 +970,8 @@ mod tests {
         let state = backend.poll().await.expect("poll should succeed");
         assert_eq!(state.frequency_hz, 14_074_000);
         assert_eq!(backend.raw_smeter(), Some(120));
+        assert!(!state.ptt);
+        assert!(backend.ptt_reading_fresh());
 
         server_task.await.unwrap();
     }
@@ -1408,7 +1431,9 @@ mod tests {
             // Symuluj asynchroniczne zdarzenie AI rozgłoszone przez radio (np. obrót gałką na 14.080.000 Hz i zmianę trybu na CW)
             server_io.write_all(b"FA014080000;MD03;").await.unwrap();
 
-            // Poll: backend pyta tylko o SM0;
+            // Poll: backend pyta tylko o PTT i SM0;
+            assert_eq!(read_frame(&mut server_io).await, "TX;");
+            server_io.write_all(b"TX0;").await.unwrap();
             assert_eq!(read_frame(&mut server_io).await, "SM0;");
             server_io.write_all(b"SM00060;").await.unwrap();
         });
@@ -1437,6 +1462,8 @@ mod tests {
             assert_eq!(read_frame(&mut server_io).await, "AI1;");
 
             // Odbierz SM0; ale wyślij przed nim powiadomienie AI (np. TX1;), a dopiero potem odpowiedź SM0
+            assert_eq!(read_frame(&mut server_io).await, "TX;");
+            server_io.write_all(b"TX0;").await.unwrap();
             assert_eq!(read_frame(&mut server_io).await, "SM0;");
             server_io.write_all(b"TX1;SM00120;").await.unwrap();
         });
@@ -1593,6 +1620,56 @@ mod tests {
 
         backend.execute(&RigCommand::SetPower(1.0)).await.unwrap();
         assert_eq!(backend.current_state().rf_power_watts, 5.0);
+
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_tx1_and_unread_ptt_never_count_as_confirmed_rx() {
+        let (client_io, mut server_io) = tokio::io::duplex(1024);
+        let mut backend = YaesuBackend::with_stream(client_io, YAESU_FT891.clone());
+
+        let server_task = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+
+            assert_eq!(read_frame(&mut server_io).await, "FA;");
+            server_io.write_all(b"FA014074000;").await.unwrap();
+            assert_eq!(read_frame(&mut server_io).await, "AI1;");
+
+            // SetPtt(true): radio nie odpowiada na TX; -> jedna awaryjna próba TX0;
+            assert_eq!(read_frame(&mut server_io).await, "TX1;");
+            assert_eq!(read_frame(&mut server_io).await, "TX;");
+            assert_eq!(read_frame(&mut server_io).await, "TX0;");
+
+            // Poll (AI): odczyt TX; bez odpowiedzi, S-meter odpowiada.
+            assert_eq!(read_frame(&mut server_io).await, "TX;");
+            assert_eq!(read_frame(&mut server_io).await, "SM0;");
+            server_io.write_all(b"SM00050;").await.unwrap();
+
+            // Poll (AI): radio potwierdza RX.
+            assert_eq!(read_frame(&mut server_io).await, "TX;");
+            server_io.write_all(b"TX0;").await.unwrap();
+            assert_eq!(read_frame(&mut server_io).await, "SM0;");
+            server_io.write_all(b"SM00050;").await.unwrap();
+        });
+
+        backend.connect().await.unwrap();
+        let res = backend.execute(&RigCommand::SetPtt(true)).await;
+        assert!(res.is_err(), "unconfirmed TX1 must fail: {res:?}");
+        assert!(!backend.confirmed_ptt);
+        assert!(backend.ptt_commanded, "RX duty must survive the failure");
+
+        backend.poll().await.expect("poll");
+        assert!(
+            !backend.ptt_reading_fresh(),
+            "a poll without a TX; answer must not confirm the PTT state"
+        );
+        assert!(backend.ptt_commanded);
+
+        let state = backend.poll().await.expect("poll");
+        assert!(backend.ptt_reading_fresh());
+        assert!(!state.ptt);
+        assert!(!backend.ptt_commanded);
 
         server_task.await.unwrap();
     }

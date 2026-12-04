@@ -131,6 +131,9 @@ pub struct RigServiceSnapshot {
     pub last_update: Option<tokio::time::Instant>,
     /// Monotoniczny czas ostatniej aktualizacji potwierdzonej telemetrii (state).
     pub last_state_update: Option<tokio::time::Instant>,
+    /// Monotoniczny czas ostatniego odczytu PTT wykonanego w radiu (nie z bufora backendu).
+    /// Tylko taki odczyt potwierdza stan RX/TX w arbitrze nadawania.
+    pub last_ptt_observation: Option<tokio::time::Instant>,
     /// Monotoniczny numer generacji potwierdzonej telemetrii.
     pub state_generation: u64,
     /// Monotoniczny numer generacji sesji połączenia (inkrementowany przy reconnect).
@@ -154,6 +157,7 @@ impl RigServiceSnapshot {
             capabilities,
             last_update: None,
             last_state_update: None,
+            last_ptt_observation: None,
             state_generation: 0,
             session_generation: 1,
             freshness: StateFreshness::Missing,
@@ -558,12 +562,14 @@ impl RigService {
     /// Aktualizuje zbuforowany stan telemetrii.
     fn update_state(&mut self, state: RigState) {
         let now = tokio::time::Instant::now();
+        let ptt_fresh = self.backend.ptt_reading_fresh();
 
         // Watchdog TX: epizod nadawania kończy się dopiero po potwierdzonym RX, który nastąpił
-        // po faktycznie zaobserwowanym TX. Sam brak TX w telemetrii nie kasuje czuwania.
+        // po faktycznie zaobserwowanym TX. Sam brak TX w telemetrii (także buforowany stan
+        // bez odczytu PTT w tym cyklu) nie kasuje czuwania.
         if state.ptt {
             self.tx_seen_tx = true;
-        } else if self.tx_seen_tx {
+        } else if self.tx_seen_tx && ptt_fresh {
             self.tx_seen_tx = false;
             self.tx_watchdog_started = None;
             self.tx_watchdog_fired = false;
@@ -572,6 +578,9 @@ impl RigService {
 
         self.snapshot.state = Some(state.clone());
         self.snapshot.last_state_update = Some(now);
+        if ptt_fresh {
+            self.snapshot.last_ptt_observation = Some(now);
+        }
         self.snapshot.state_generation = self.snapshot.state_generation.wrapping_add(1);
         self.snapshot.session_generation = self.session_generation;
         self.snapshot.last_update = Some(now);
@@ -1068,6 +1077,18 @@ impl RigService {
                     self.rig_id,
                     req.command
                 );
+                // Odmowa bez wysłania komendy (odbiornik RX-only, profil fail-closed, brak
+                // połączenia) nie rozpoczyna epizodu nadawania: watchdog TX nie czuwa.
+                if matches!(req.command, RigCommand::SetPtt(true))
+                    && matches!(
+                        e,
+                        crate::cat::rig::RigError::Unsupported { .. }
+                            | crate::cat::rig::RigError::NotConnected
+                    )
+                    && !self.tx_seen_tx
+                {
+                    self.tx_watchdog_started = None;
+                }
                 let svc_err = match e {
                     crate::cat::rig::RigError::Unsupported { .. } => {
                         RigServiceError::Unsupported(err_str)
@@ -3482,5 +3503,176 @@ mod tests {
             cmds.lock().unwrap().is_empty(),
             "watchdog must not emit a spurious SetPtt(false)"
         );
+    }
+
+    /// Backend odrzucający PTT bez wysłania komendy (RX-only albo brak połączenia).
+    struct RefusingPttBackend {
+        refusal: RigError,
+        cmds: Arc<std::sync::Mutex<Vec<RigCommand>>>,
+    }
+
+    impl RigBackend for RefusingPttBackend {
+        fn kind(&self) -> CatBackendKind {
+            CatBackendKind::IcomCiV
+        }
+
+        fn capabilities(&self) -> RigCapabilities {
+            RigCapabilities::default()
+        }
+
+        fn connect(&mut self) -> crate::cat::backend::BoxFuture<'_, Result<(), RigError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn disconnect(&mut self) -> crate::cat::backend::BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+
+        fn poll(&mut self) -> crate::cat::backend::BoxFuture<'_, Result<RigState, RigError>> {
+            Box::pin(async { Ok(RigState::default()) })
+        }
+
+        fn execute<'a>(
+            &'a mut self,
+            cmd: &'a RigCommand,
+        ) -> crate::cat::backend::BoxFuture<'a, Result<(), RigError>> {
+            let refusal = self.refusal.clone();
+            Box::pin(async move {
+                self.cmds.lock().unwrap().push(cmd.clone());
+                Err(refusal)
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tx_watchdog_stays_disarmed_when_ptt_on_is_refused_without_transmitting() {
+        for refusal in [
+            RigError::Unsupported {
+                backend: CatBackendKind::IcomCiV,
+                command: "SetPtt",
+            },
+            RigError::NotConnected,
+        ] {
+            let cmds = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let rig_id = RigId::new("RIG-RX-ONLY-WD").unwrap();
+            let (service, mut handle) = RigService::spawn(
+                rig_id.clone(),
+                Box::new(RefusingPttBackend {
+                    refusal: refusal.clone(),
+                    cmds: Arc::clone(&cmds),
+                }),
+                Duration::from_millis(50),
+            );
+            let jh = tokio::spawn(service.run());
+            handle.attach_join_handle(jh);
+            for _ in 0..100 {
+                if handle.snapshot().lifecycle == RigServiceState::Ready {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(handle.snapshot().lifecycle, RigServiceState::Ready);
+
+            let res = handle
+                .execute(
+                    RigCommandId::new(1),
+                    RigTarget::entire_rig(rig_id.clone()),
+                    RigCommand::SetPtt(true),
+                    tokio::time::Instant::now() + Duration::from_millis(500),
+                )
+                .await;
+            assert!(res.is_err(), "{refusal:?}");
+
+            cmds.lock().unwrap().clear();
+            tokio::time::advance(TX_WATCHDOG_TIMEOUT + Duration::from_secs(10)).await;
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+
+            assert!(
+                !handle.snapshot().tx_watchdog_expired,
+                "{refusal:?}: refused PTT must not arm the TX watchdog"
+            );
+            assert!(
+                cmds.lock().unwrap().is_empty(),
+                "{refusal:?}: watchdog must not emit SetPtt(false)"
+            );
+            handle
+                .shutdown(tokio::time::Instant::now() + Duration::from_secs(1))
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Backend, którego `poll()` zwraca buforowany stan PTT bez odczytu z radia.
+    struct CachedPttBackend {
+        fresh: Arc<AtomicBool>,
+    }
+
+    impl RigBackend for CachedPttBackend {
+        fn kind(&self) -> CatBackendKind {
+            CatBackendKind::Yaesu
+        }
+
+        fn capabilities(&self) -> RigCapabilities {
+            RigCapabilities {
+                ptt: true,
+                ..RigCapabilities::default()
+            }
+        }
+
+        fn connect(&mut self) -> crate::cat::backend::BoxFuture<'_, Result<(), RigError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn disconnect(&mut self) -> crate::cat::backend::BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+
+        fn poll(&mut self) -> crate::cat::backend::BoxFuture<'_, Result<RigState, RigError>> {
+            Box::pin(async { Ok(RigState::default()) })
+        }
+
+        fn execute<'a>(
+            &'a mut self,
+            _cmd: &'a RigCommand,
+        ) -> crate::cat::backend::BoxFuture<'a, Result<(), RigError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn ptt_reading_fresh(&self) -> bool {
+            self.fresh.load(Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_ptt_state_does_not_refresh_the_ptt_observation() {
+        let fresh = Arc::new(AtomicBool::new(false));
+        let (mut service, _handle) = RigService::spawn(
+            RigId::new("RIG-CACHED-PTT").unwrap(),
+            Box::new(CachedPttBackend {
+                fresh: Arc::clone(&fresh),
+            }),
+            Duration::from_millis(50),
+        );
+
+        service.update_state(RigState::default());
+        assert!(service.snapshot.last_state_update.is_some());
+        assert_eq!(service.snapshot.last_ptt_observation, None);
+
+        // Buforowany RX nie kończy epizodu TX dla watchdoga.
+        service.tx_seen_tx = true;
+        service.tx_watchdog_started = Some(tokio::time::Instant::now());
+        service.update_state(RigState::default());
+        assert!(service.tx_watchdog_started.is_some());
+        assert_eq!(service.snapshot.last_ptt_observation, None);
+
+        fresh.store(true, Ordering::SeqCst);
+        service.update_state(RigState::default());
+        assert_eq!(
+            service.snapshot.last_ptt_observation,
+            service.snapshot.last_state_update
+        );
+        assert!(service.tx_watchdog_started.is_none());
     }
 }

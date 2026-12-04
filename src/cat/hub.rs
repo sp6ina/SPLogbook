@@ -767,7 +767,9 @@ impl RigHub {
                         let snap = handle.snapshot();
                         let is_target_rig = snap.rig_id == target_rig;
                         let confirmed_tx = snap.state.as_ref().is_some_and(|s| s.ptt);
-                        let is_fresh = snap.last_state_update.is_some_and(|t| t >= request_start)
+                        let is_fresh = snap
+                            .last_ptt_observation
+                            .is_some_and(|t| t >= request_start)
                             && snap.state_generation > pre_generation;
 
                         if is_target_rig && confirmed_tx && is_fresh {
@@ -907,7 +909,9 @@ impl RigHub {
                         let snap = handle.snapshot();
                         let is_target_rig = snap.rig_id == target_rig;
                         let confirmed_rx = snap.state.as_ref().is_some_and(|s| !s.ptt);
-                        let is_fresh = snap.last_state_update.is_some_and(|t| t >= release_start)
+                        let is_fresh = snap
+                            .last_ptt_observation
+                            .is_some_and(|t| t >= release_start)
                             && snap.state_generation > pre_generation;
 
                         if emergency_release {
@@ -932,7 +936,7 @@ impl RigHub {
                                     let _ = self.tx_arbiter.resync_with_fresh_audit(
                                         &target_rig,
                                         true,
-                                        snap.last_state_update,
+                                        snap.last_ptt_observation,
                                     );
                                 }
                                 let _ = self.event_tx.send(RoutedRigEvent::new(
@@ -1169,11 +1173,20 @@ impl RigHub {
             )));
         }
 
-        let update_time = snapshot.last_state_update.ok_or_else(|| {
+        // Stan RX musi pochodzić z odczytu PTT wykonanego w radiu po wejściu w Unknown;
+        // buforowany stan backendu (np. po nieudanym odczycie) nie zdejmuje blokady.
+        let update_time = snapshot.last_ptt_observation.ok_or_else(|| {
             RigHubError::TxArbiter(TxArbiterError::ResyncFailed(
-                "brak znacznika czasu aktualizacji telemetrii stanu".to_string(),
+                "brak odczytu PTT z radia".to_string(),
             ))
         })?;
+        if let Some(unknown_since) = self.tx_arbiter.unknown_since()
+            && update_time < unknown_since
+        {
+            return Err(RigHubError::TxArbiter(TxArbiterError::ResyncFailed(
+                format!("ostatni odczyt PTT radia '{rig_id}' poprzedza wejście w stan Unknown"),
+            )));
+        }
 
         // Asynchroniczne ustąpienie wykonania usuwa ostrzeżenie clippy unused_async
         tokio::task::yield_now().await;
@@ -1749,6 +1762,96 @@ mod tests {
 
             hub.shutdown(Duration::from_secs(1)).await.unwrap();
         }
+    }
+
+    /// Radio RX, którego stan PTT jest odczytywany z radia tylko wtedy, gdy `fresh == true`.
+    struct ControlledPttBackend {
+        fresh: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl RigBackend for ControlledPttBackend {
+        fn kind(&self) -> CatBackendKind {
+            CatBackendKind::Yaesu
+        }
+
+        fn capabilities(&self) -> RigCapabilities {
+            RigCapabilities {
+                ptt: true,
+                ..RigCapabilities::default()
+            }
+        }
+
+        fn connect(&mut self) -> BoxFuture<'_, Result<(), RigError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn disconnect(&mut self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+
+        fn poll(&mut self) -> BoxFuture<'_, Result<RigState, RigError>> {
+            Box::pin(async { Ok(RigState::default()) })
+        }
+
+        fn execute<'a>(&'a mut self, _cmd: &'a RigCommand) -> BoxFuture<'a, Result<(), RigError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn ptt_reading_fresh(&self) -> bool {
+            self.fresh.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn resync_requires_a_ptt_reading_taken_after_entering_unknown() {
+        let mut hub = RigHub::new();
+        let rig = RigId::new("RESYNC-PTT").unwrap();
+        let fresh = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (service, mut handle) = RigService::spawn(
+            rig.clone(),
+            Box::new(ControlledPttBackend {
+                fresh: Arc::clone(&fresh),
+            }),
+            Duration::from_millis(20),
+        );
+        handle.attach_join_handle(tokio::spawn(service.run()));
+        hub.register_service(handle).unwrap();
+        wait_ready(&hub, &rig).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            hub.services[&rig].snapshot().last_ptt_observation.is_some(),
+            "a fresh PTT reading exists before Unknown"
+        );
+
+        // Od teraz radio odpowiada tylko buforowanym stanem PTT.
+        fresh.store(false, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        hub.tx_arbiter
+            .set_unknown(Some(rig.clone()), TxUnknownReason::Timeout);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            hub.services[&rig].snapshot().freshness,
+            crate::cat::service::StateFreshness::Fresh
+        );
+
+        let refused = hub.resync_tx_arbiter(&rig, Duration::from_secs(1)).await;
+        assert!(
+            matches!(
+                refused,
+                Err(RigHubError::TxArbiter(TxArbiterError::ResyncFailed(_)))
+            ),
+            "cached RX must not clear Unknown: {refused:?}"
+        );
+        assert!(hub.tx_arbiter.is_unknown());
+
+        fresh.store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        hub.resync_tx_arbiter(&rig, Duration::from_secs(1))
+            .await
+            .expect("fresh RX reading clears Unknown");
+        assert!(hub.tx_arbiter.is_idle());
+
+        hub.shutdown(Duration::from_secs(1)).await.unwrap();
     }
 
     #[tokio::test]

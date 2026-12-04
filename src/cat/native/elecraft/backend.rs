@@ -54,6 +54,8 @@ pub struct ElecraftBackend {
     last_k4_ping: tokio::time::Instant,
     raw_smeter: Option<u16>,
     subreceiver_detected: Option<bool>,
+    /// Bieżący cykl `poll()` odebrał stan PTT z radia (`TQ`, `IF`).
+    ptt_read_in_poll: bool,
 }
 
 impl ElecraftBackend {
@@ -73,6 +75,7 @@ impl ElecraftBackend {
             last_k4_ping: tokio::time::Instant::now(),
             raw_smeter: None,
             subreceiver_detected: None,
+            ptt_read_in_poll: false,
         }
     }
 
@@ -92,6 +95,7 @@ impl ElecraftBackend {
             last_k4_ping: tokio::time::Instant::now(),
             raw_smeter: None,
             subreceiver_detected: None,
+            ptt_read_in_poll: false,
         }
     }
 
@@ -114,6 +118,7 @@ impl ElecraftBackend {
             last_k4_ping: tokio::time::Instant::now(),
             raw_smeter: None,
             subreceiver_detected: None,
+            ptt_read_in_poll: false,
         }
     }
 
@@ -133,6 +138,7 @@ impl ElecraftBackend {
             last_k4_ping: tokio::time::Instant::now(),
             raw_smeter: None,
             subreceiver_detected: None,
+            ptt_read_in_poll: false,
         }
     }
 
@@ -278,10 +284,12 @@ impl ElecraftBackend {
                 self.state.rit_hz = if info.rit_on { info.rit_offset_hz } else { 0 };
                 self.state.xit_hz = if info.xit_on { info.rit_offset_hz } else { 0 };
                 self.confirmed_ptt = info.tx;
+                self.ptt_read_in_poll = true;
             }
             ElecraftMessage::TransmitStatus(tx) => {
                 self.state.ptt = *tx;
                 self.confirmed_ptt = *tx;
+                self.ptt_read_in_poll = true;
             }
             ElecraftMessage::TransmitVfo { split, .. } => {
                 self.state.split_enabled = *split;
@@ -581,6 +589,7 @@ impl RigBackend for ElecraftBackend {
             if !self.session_active || self.transport.is_none() {
                 return Err(RigError::NotConnected);
             }
+            self.ptt_read_in_poll = false;
 
             self.maintain_k4_keepalive().await?;
             // 1. Zawsze najpierw opróżnij bufor z nadchodzących zdarzeń Auto-Info
@@ -724,26 +733,31 @@ impl RigBackend for ElecraftBackend {
                         // Radio mogło przyjąć TX nawet jeśli odpowiedź zaginie.
                         self.ptt_commanded = true;
                         // Wymóg potwierdzenia sprzętowego (CAT-006): zapytanie TQ;
-                        let reply = self.query_and_await_response("TQ;", "TQ").await?;
-                        if let ElecraftMessage::TransmitStatus(true) = reply {
+                        let reply = self.query_and_await_response("TQ;", "TQ").await;
+                        if let Ok(ElecraftMessage::TransmitStatus(true)) = reply {
                             self.confirmed_ptt = true;
                             self.ptt_commanded = true;
                             self.state.ptt = true;
                             Ok(())
                         } else {
+                            // Brak potwierdzenia TX (odmowa, timeout, błąd łącza): radio mogło
+                            // już przyjąć TX. Stan PTT pozostaje niepotwierdzony — RX zapisuje
+                            // wyłącznie odczyt `TQ0` — i wykonujemy jedną ograniczoną czasowo
+                            // próbę powrotu do RX.
                             self.confirmed_ptt = false;
-                            self.state.ptt = false;
-                            // Brak potwierdzenia TX: radio mogło już przyjąć TX; wykonaj jedną
-                            // ograniczoną czasowo próbę powrotu do RX.
                             let off = ElecraftCat::set_ptt(false);
                             let _ = tokio::time::timeout(
                                 Duration::from_millis(300),
                                 self.send_command_raw(off),
                             )
                             .await;
-                            Err(RigError::Protocol {
-                                detail: "Elecraft radio did not confirm TX transition".to_string(),
-                            })
+                            match reply {
+                                Err(err) => Err(err),
+                                Ok(_) => Err(RigError::Protocol {
+                                    detail: "Elecraft radio did not confirm TX transition"
+                                        .to_string(),
+                                }),
+                            }
                         }
                     } else {
                         // SetPtt(false): jednorazowa próba wyłączenia nadawania
@@ -885,6 +899,10 @@ impl RigBackend for ElecraftBackend {
             self.subreceiver_detected = None;
             self.state.connected = false;
         })
+    }
+
+    fn ptt_reading_fresh(&self) -> bool {
+        self.ptt_read_in_poll
     }
 
     fn probe(&mut self) -> BoxFuture<'_, Result<RigProbeResult, RigError>> {
@@ -1729,6 +1747,77 @@ mod tests {
         assert_eq!(backend.current_state().frequency_hz, 14_074_000);
         backend.execute(&RigCommand::SetPtt(false)).await.unwrap();
         assert!(!backend.current_state().ptt);
+        server_jh.await.unwrap();
+    }
+
+    /// Połączenie K3 do stanu gotowości (AI2 aktywne).
+    async fn k3_connect_script(server: &mut tokio::io::DuplexStream) {
+        assert_eq!(read_command(server).await, "ID;");
+        server.write_all(b"ID017;").await.unwrap();
+        assert_eq!(read_command(server).await, "FA;");
+        server
+            .write_all(b"FA00014074000;FB00007074000;")
+            .await
+            .unwrap();
+        assert_eq!(read_command(server).await, "MD;");
+        server.write_all(b"MD2;").await.unwrap();
+        assert_eq!(read_command(server).await, "OM;");
+        server.write_all(b"OMAP1S;").await.unwrap();
+        assert_eq!(read_command(server).await, "AI2;");
+        server.write_all(b"AI2;").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn elecraft_rejected_tq_after_tx_sends_one_rx_and_keeps_ptt_unconfirmed() {
+        let (client, mut server) = duplex(1024);
+        let mut backend = ElecraftBackend::with_stream(client, ELECRAFT_K3_PROFILE.clone());
+
+        let server_jh = tokio::spawn(async move {
+            k3_connect_script(&mut server).await;
+            assert_eq!(read_command(&mut server).await, "TX;");
+            assert_eq!(read_command(&mut server).await, "TQ;");
+            server.write_all(b"?;").await.unwrap();
+            assert_eq!(read_command(&mut server).await, "RX;");
+        });
+
+        backend.connect().await.unwrap();
+        let res = backend.execute(&RigCommand::SetPtt(true)).await;
+        assert!(
+            matches!(res, Err(RigError::Rejected { .. })),
+            "rejected TQ must fail the TX request: {res:?}"
+        );
+        assert!(!backend.confirmed_ptt);
+        assert!(backend.ptt_commanded, "RX duty must survive the failure");
+
+        server_jh.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn elecraft_tq_timeout_after_tx_sends_one_rx_and_keeps_ptt_unconfirmed() {
+        let (client, mut server) = duplex(1024);
+        let mut backend = ElecraftBackend::with_stream(client, ELECRAFT_K3_PROFILE.clone());
+
+        let server_jh = tokio::spawn(async move {
+            k3_connect_script(&mut server).await;
+            assert_eq!(read_command(&mut server).await, "TX;");
+            assert_eq!(read_command(&mut server).await, "TQ;");
+            // Brak odpowiedzi: backend po limicie czasu wysyła jedno RX;
+            assert_eq!(read_command(&mut server).await, "RX;");
+            // Poll: TQ; bez odpowiedzi nie potwierdza stanu PTT.
+            assert_eq!(read_command(&mut server).await, "TQ;");
+            let _ = read_command(&mut server).await;
+        });
+
+        backend.connect().await.unwrap();
+        let res = backend.execute(&RigCommand::SetPtt(true)).await;
+        assert!(res.is_err(), "TQ timeout must fail the TX request");
+        assert!(!backend.confirmed_ptt);
+        assert!(backend.ptt_commanded);
+
+        let _ = backend.poll().await;
+        assert!(!backend.ptt_reading_fresh());
+
+        drop(backend);
         server_jh.await.unwrap();
     }
 }

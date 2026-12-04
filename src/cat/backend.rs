@@ -87,6 +87,15 @@ pub trait RigBackend: Send {
     fn drain_native_events(&mut self) -> Vec<crate::cat::native::NativeRigEvent> {
         Vec::new()
     }
+
+    /// Czy pole `ptt` w wyniku ostatniego [`Self::poll`] pochodzi z odczytu wykonanego
+    /// w tym cyklu (a nie z bufora). Tylko taki odczyt może potwierdzić stan RX/TX
+    /// w arbitrze nadawania.
+    ///
+    /// Domyślnie `true` dla backendów odczytujących PTT w każdym cyklu.
+    fn ptt_reading_fresh(&self) -> bool {
+        true
+    }
 }
 
 /// Potwierdzony wynik bezpiecznego, wyłącznie odczytowego próbkowania transceivera ([`RigBackend::probe`]).
