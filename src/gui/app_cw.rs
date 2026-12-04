@@ -120,10 +120,8 @@ impl SpLogApp {
         };
         if let Some(rig_id) = rig {
             let wpm = self.config.cw.keyer.wpm;
-            let duration = crate::cat::morse::estimated_duration(text, wpm).clamp(
-                std::time::Duration::from_secs(2),
-                std::time::Duration::from_secs(300),
-            ) + std::time::Duration::from_secs(2);
+            let duration =
+                crate::cat::hub::cw_lease_duration(text, wpm) + std::time::Duration::from_secs(2);
             if let Err(error) = self.cat.runtime.try_begin_local_cw(&rig_id, duration) {
                 log::warn!("CW keying refused by the TX arbiter: {error}");
                 self.warn(Msg::new(key::CW_KEYER_TX_REFUSED).arg("err", error.to_string()));

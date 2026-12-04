@@ -179,6 +179,24 @@ pub struct RigHub {
     next_cmd_counter: AtomicU64,
     pending_commands: Arc<StdMutex<BTreeSet<RigCommandId>>>,
     shutting_down: bool,
+    /// Ostatnia prędkość CW przyjęta przez każde radio (`SetCwSpeed`); wyznacza czas
+    /// dzierżawy TX dla tekstu `SendCw`.
+    cw_wpm: BTreeMap<RigId, u8>,
+}
+
+/// Prędkość przyjmowana do wyliczenia dzierżawy CW, gdy radio nie potwierdziło jeszcze
+/// żadnego `SetCwSpeed`. Najwolniejsza obsługiwana prędkość daje najdłuższą (bezpieczną)
+/// dzierżawę: radio wolniejsze niż założenie nie wyjdzie spod blokady w trakcie nadawania.
+pub const CW_LEASE_FALLBACK_WPM: u8 = crate::cat::morse::MIN_WPM;
+
+/// Najkrótsza dzierżawa CW (krótki tekst, opóźnienie radia przed kluczowaniem).
+const CW_LEASE_MIN: Duration = Duration::from_secs(2);
+/// Najdłuższa dzierżawa CW: awaria klucza nie blokuje stacji dłużej niż ten czas.
+const CW_LEASE_MAX: Duration = Duration::from_mins(15);
+
+/// Czas dzierżawy TX dla tekstu CW nadawanego z prędkością `wpm`.
+pub fn cw_lease_duration(text: &str, wpm: u8) -> Duration {
+    crate::cat::morse::estimated_duration(text, wpm).clamp(CW_LEASE_MIN, CW_LEASE_MAX)
 }
 
 impl Default for RigHub {
@@ -200,6 +218,7 @@ impl RigHub {
             next_cmd_counter: AtomicU64::new(1),
             pending_commands: Arc::new(StdMutex::new(BTreeSet::new())),
             shutting_down: false,
+            cw_wpm: BTreeMap::new(),
         }
     }
 
@@ -395,6 +414,8 @@ impl RigHub {
             }
         }
 
+        self.cw_wpm.remove(rig_id);
+
         // 3. Jeśli usunięte radio brało udział w procedurze TX, ustaw Unknown
         self.tx_arbiter
             .handle_session_failure(rig_id, "sesja radiowa została usunięta z RigHub");
@@ -437,8 +458,9 @@ impl RigHub {
     /// Ustawia aktywny cel nadawczy (Active TX).
     ///
     /// # Zasady bezpieczeństwa:
-    /// - Jeżeli arbiter nadawania znajduje się w stanie `Owned` lub `Requesting` z innym radiem,
-    ///   zmiana celu jest natychmiast odrzucana z błędem [`RigHubError::CannotChangeActiveTxWhileOwned`].
+    /// - Jeżeli arbiter nadawania znajduje się w stanie `Requesting`, `Owned` lub `Releasing`
+    ///   z innym radiem albo inne radio kluczuje CW (aktywna dzierżawa), zmiana celu jest
+    ///   natychmiast odrzucana z błędem [`RigHubError::CannotChangeActiveTxWhileOwned`].
     /// - Zmiana celu nadawczego nigdy samoczynnie nie załącza PTT ani nie wysyła komend do radia.
     pub fn set_active_tx_target(&mut self, target: RigTarget) -> Result<(), RigHubError> {
         if self.shutting_down {
@@ -449,8 +471,9 @@ impl RigHub {
             return Err(RigHubError::RigNotFound(target.rig_id));
         }
 
-        // Blokada zmiany celu TX w trakcie trwającego nadawania
-        if let Some(owner) = self.tx_arbiter.current_owner()
+        // Blokada zmiany celu TX w trakcie trwającej procedury nadawania (żądanie,
+        // nadawanie, zwalnianie) oraz kluczowania CW innego radia.
+        if let Some(owner) = self.tx_in_progress_rig()
             && owner != &target.rig_id
         {
             return Err(RigHubError::CannotChangeActiveTxWhileOwned {
@@ -470,6 +493,14 @@ impl RigHub {
         Ok(())
     }
 
+    /// Radio zaangażowane w nadawanie: stan `Requesting`/`Owned`/`Releasing` arbitra albo
+    /// aktywna dzierżawa CW.
+    fn tx_in_progress_rig(&self) -> Option<&RigId> {
+        self.tx_arbiter
+            .active_target()
+            .or_else(|| self.tx_arbiter.cw_lease_rig())
+    }
+
     /// Czyści aktywny cel odbiorczy (Active RX).
     pub fn clear_active_rx_target(&mut self) {
         self.active_rx = None;
@@ -483,9 +514,10 @@ impl RigHub {
     /// Czyści aktywny cel nadawczy (Active TX).
     ///
     /// # Błędy
-    /// Zwraca błąd, jeżeli nadajnik jest aktualnie w stanie `Owned`.
+    /// Zwraca błąd, jeżeli trwa procedura nadawania (`Requesting`, `Owned`, `Releasing`)
+    /// albo kluczowanie CW.
     pub fn clear_active_tx_target(&mut self) -> Result<(), RigHubError> {
-        if let Some(owner) = self.tx_arbiter.current_owner() {
+        if let Some(owner) = self.tx_in_progress_rig() {
             return Err(RigHubError::CannotChangeActiveTxWhileOwned {
                 current_owner: owner.clone(),
                 requested_rig: RigId::none(),
@@ -1012,11 +1044,17 @@ impl RigHub {
             RigCommand::SendCw(text) => {
                 // Tekst CW kluczuje nadajnik (enkoder radia sam przechodzi na TX): dzierżawa
                 // w arbitrze blokuje jednocześnie PTT i kluczowanie z innego radia. Dzierżawa
-                // wygasa po szacowanym czasie nadania, więc awaria klucza nie blokuje stacji.
-                let wpm = 12;
-                let duration = crate::cat::morse::estimated_duration(&text, wpm)
-                    .clamp(Duration::from_secs(2), Duration::from_secs(300));
-                self.tx_arbiter.begin_cw(&target_rig, duration)?;
+                // wygasa po szacowanym czasie nadania z prędkością ustawioną w radiu, więc
+                // awaria klucza nie blokuje stacji. Odbiornik bez nadajnika nie dostaje
+                // tekstu i nie bierze dzierżawy.
+                if !handle.snapshot().capabilities.ptt {
+                    return Err(RigHubError::Service(RigServiceError::Unsupported(format!(
+                        "radio '{target_rig}' nie ma nadajnika: SendCw odrzucone"
+                    ))));
+                }
+                let wpm = self.cw_wpm_for(&target_rig);
+                self.tx_arbiter
+                    .begin_cw(&target_rig, cw_lease_duration(&text, wpm))?;
                 let result = handle
                     .execute(
                         cmd.command_id,
@@ -1037,6 +1075,20 @@ impl RigHub {
                 self.tx_arbiter.end_cw(&target_rig);
                 result.map_err(RigHubError::Service)
             }
+            RigCommand::SetCwSpeed(wpm) => {
+                let result = handle
+                    .execute(
+                        cmd.command_id,
+                        cmd.target,
+                        RigCommand::SetCwSpeed(wpm),
+                        cmd.deadline,
+                    )
+                    .await;
+                if result.is_ok() {
+                    self.cw_wpm.insert(target_rig, wpm);
+                }
+                result.map_err(RigHubError::Service)
+            }
             other_cmd => {
                 // Komendy niemutujące PTT są przesyłane bezpośrednio do sesji
                 handle
@@ -1047,12 +1099,30 @@ impl RigHub {
         }
     }
 
+    /// Prędkość CW, z jaką radio nadaje tekst `SendCw`: ostatnia przyjęta przez radio
+    /// albo [`CW_LEASE_FALLBACK_WPM`].
+    pub fn cw_wpm_for(&self, rig_id: &RigId) -> u8 {
+        self.cw_wpm
+            .get(rig_id)
+            .copied()
+            .unwrap_or(CW_LEASE_FALLBACK_WPM)
+    }
+
     /// Rezerwuje TX dla lokalnego kluczowania CW (WinKeyer/DTR) na czas `duration`.
+    ///
+    /// Odbiornik bez nadajnika (`capabilities.ptt == false`) nie dostaje dzierżawy.
     pub fn begin_local_cw(
         &mut self,
         rig_id: &RigId,
         duration: Duration,
     ) -> Result<(), TxArbiterError> {
+        if let Some(handle) = self.services.get(rig_id)
+            && !handle.snapshot().capabilities.ptt
+        {
+            return Err(TxArbiterError::TxNotSupported {
+                rig_id: rig_id.clone(),
+            });
+        }
         self.tx_arbiter.begin_cw(rig_id, duration)
     }
 
@@ -1256,6 +1326,8 @@ mod tests {
     struct RecordingHubBackend {
         caps: RigCapabilities,
         cmds: Arc<Mutex<Vec<RigCommand>>>,
+        /// Stan PTT radia: odzwierciedla ostatnie przyjęte `SetPtt`.
+        ptt_on: bool,
     }
 
     impl RecordingHubBackend {
@@ -1269,6 +1341,7 @@ mod tests {
                 Self {
                     caps,
                     cmds: Arc::clone(&cmds),
+                    ptt_on: false,
                 },
                 cmds,
             )
@@ -1293,9 +1366,10 @@ mod tests {
         }
 
         fn poll(&mut self) -> BoxFuture<'_, Result<RigState, RigError>> {
-            Box::pin(async {
+            let ptt = self.ptt_on;
+            Box::pin(async move {
                 Ok(RigState {
-                    ptt: false,
+                    ptt,
                     ..RigState::default()
                 })
             })
@@ -1308,6 +1382,9 @@ mod tests {
                         backend: CatBackendKind::IcomCiV,
                         command: "SetPtt",
                     });
+                }
+                if let RigCommand::SetPtt(on) = cmd {
+                    self.ptt_on = *on;
                 }
                 self.cmds.lock().unwrap().push(cmd.clone());
                 Ok(())
@@ -1481,7 +1558,7 @@ mod tests {
                 tx_res,
                 Err(RigHubError::TxArbiter(TxArbiterError::StateUnknown { .. }))
             ),
-            "second TX-capable rig must not be blocked by Unknown state after RX-only rejection"
+            "second TX-capable rig must not be blocked by Unknown state after RX-only rejection: {tx_res:?}"
         );
         assert!(
             cmds_tx
@@ -1490,6 +1567,246 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c, RigCommand::SetPtt(true))),
             "TX-capable rig must receive SetPtt(true)"
+        );
+
+        hub.shutdown(Duration::from_secs(1)).await.unwrap();
+    }
+    fn cmd(id: u64, rig: &RigId, command: RigCommand) -> RoutedRigCommand {
+        RoutedRigCommand::new(
+            RigCommandId::new(id),
+            RigTarget::entire_rig(rig.clone()),
+            command,
+            tokio::time::Instant::now() + Duration::from_secs(1),
+        )
+    }
+
+    fn has(cmds: &Arc<Mutex<Vec<RigCommand>>>, wanted: &RigCommand) -> bool {
+        cmds.lock().unwrap().iter().any(|c| c == wanted)
+    }
+
+    const CW_TEXT: &str = "CQ CQ DE SP6INA SP6INA TEST";
+
+    async fn so2r_hub_keying_rig_a_at_5_wpm() -> (
+        RigHub,
+        RigId,
+        RigId,
+        Arc<Mutex<Vec<RigCommand>>>,
+        Arc<Mutex<Vec<RigCommand>>>,
+    ) {
+        let mut hub = RigHub::new();
+        let rig_a = RigId::new("SO2R-A").unwrap();
+        let rig_b = RigId::new("SO2R-B").unwrap();
+        let (backend_a, cmds_a) = RecordingHubBackend::new(true);
+        let (backend_b, cmds_b) = RecordingHubBackend::new(true);
+        spawn_and_register(&mut hub, &rig_a, backend_a);
+        spawn_and_register(&mut hub, &rig_b, backend_b);
+        wait_ready(&hub, &rig_a).await;
+        wait_ready(&hub, &rig_b).await;
+
+        hub.route_command(cmd(1, &rig_a, RigCommand::SetCwSpeed(5)))
+            .await
+            .unwrap();
+        assert_eq!(hub.cw_wpm_for(&rig_a), 5);
+        hub.route_command(cmd(2, &rig_a, RigCommand::SendCw(CW_TEXT.to_string())))
+            .await
+            .unwrap();
+        (hub, rig_a, rig_b, cmds_a, cmds_b)
+    }
+
+    #[tokio::test]
+    async fn so2r_cw_lease_at_5_wpm_refuses_ptt_of_the_other_rig_and_remove_sends_stop_cw() {
+        let (mut hub, rig_a, rig_b, cmds_a, cmds_b) = so2r_hub_keying_rig_a_at_5_wpm().await;
+
+        // Dzierżawa odpowiada prędkości ustawionej w radiu, a nie stałemu założeniu.
+        let remaining = hub.tx_arbiter.cw_lease_remaining().expect("CW lease");
+        let at_5_wpm = cw_lease_duration(CW_TEXT, 5);
+        assert!(
+            remaining + Duration::from_millis(500) >= at_5_wpm,
+            "lease {remaining:?} shorter than the 5 WPM keying time {at_5_wpm:?}"
+        );
+        assert!(remaining > cw_lease_duration(CW_TEXT, 12));
+        assert_eq!(hub.tx_arbiter.cw_lease_rig(), Some(&rig_a));
+
+        let refused = hub
+            .route_command(cmd(3, &rig_b, RigCommand::SetPtt(true)))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                RigHubError::TxArbiter(TxArbiterError::Busy { ref current_owner })
+                    if current_owner == &rig_a
+            ),
+            "PTT of rig B must be refused while rig A keys CW, got {refused:?}"
+        );
+        assert!(!has(&cmds_b, &RigCommand::SetPtt(true)));
+
+        hub.remove_rig(&rig_a, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(has(&cmds_a, &RigCommand::StopCw));
+        assert_eq!(hub.tx_arbiter.cw_lease_rig(), None);
+
+        hub.shutdown(Duration::from_secs(1)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_so2r_cw_keying_sends_stop_cw() {
+        let (mut hub, _rig_a, _rig_b, cmds_a, cmds_b) = so2r_hub_keying_rig_a_at_5_wpm().await;
+        hub.shutdown(Duration::from_secs(1)).await.unwrap();
+        assert!(has(&cmds_a, &RigCommand::StopCw));
+        assert!(!has(&cmds_b, &RigCommand::StopCw));
+    }
+
+    #[tokio::test]
+    async fn cw_lease_falls_back_to_the_slowest_speed_without_set_cw_speed() {
+        let mut hub = RigHub::new();
+        let rig = RigId::new("CW-NO-SPEED").unwrap();
+        let (backend, _cmds) = RecordingHubBackend::new(true);
+        spawn_and_register(&mut hub, &rig, backend);
+        wait_ready(&hub, &rig).await;
+
+        assert_eq!(hub.cw_wpm_for(&rig), CW_LEASE_FALLBACK_WPM);
+        hub.route_command(cmd(1, &rig, RigCommand::SendCw(CW_TEXT.to_string())))
+            .await
+            .unwrap();
+        let remaining = hub.tx_arbiter.cw_lease_remaining().expect("CW lease");
+        assert!(remaining + Duration::from_millis(500) >= cw_lease_duration(CW_TEXT, 5));
+
+        hub.shutdown(Duration::from_secs(1)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rx_only_rig_gets_no_cw_text_and_no_cw_lease() {
+        let mut hub = RigHub::new();
+        let rx_only = RigId::new("RX-ONLY-CW").unwrap();
+        let (backend, cmds) = RecordingHubBackend::new(false);
+        spawn_and_register(&mut hub, &rx_only, backend);
+        wait_ready(&hub, &rx_only).await;
+
+        let err = hub
+            .route_command(cmd(1, &rx_only, RigCommand::SendCw("CQ".to_string())))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RigHubError::Service(RigServiceError::Unsupported(_))),
+            "got {err:?}"
+        );
+        assert!(cmds.lock().unwrap().is_empty());
+        assert_eq!(hub.tx_arbiter.cw_lease_rig(), None);
+
+        let local = hub.begin_local_cw(&rx_only, Duration::from_secs(5));
+        assert!(
+            matches!(local, Err(TxArbiterError::TxNotSupported { ref rig_id }) if rig_id == &rx_only),
+            "got {local:?}"
+        );
+        assert_eq!(hub.tx_arbiter.cw_lease_rig(), None);
+
+        hub.shutdown(Duration::from_secs(1)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rx_only_receiver_profiles_get_no_cw_and_no_lease() {
+        for model in ["IC-R8600", "FLEX-6700R"] {
+            let profile =
+                crate::cat::native::registry::find_profile_by_model(model).expect("profile");
+            assert!(!profile.capabilities.ptt, "{model} must be receive-only");
+
+            let mut hub = RigHub::new();
+            let rig = RigId::new(model).unwrap();
+            let cmds = Arc::new(Mutex::new(Vec::new()));
+            let backend = RecordingHubBackend {
+                caps: profile.capabilities,
+                cmds: Arc::clone(&cmds),
+                ptt_on: false,
+            };
+            spawn_and_register(&mut hub, &rig, backend);
+            wait_ready(&hub, &rig).await;
+            hub.set_active_tx_target(RigTarget::rig_only(rig.clone()))
+                .unwrap();
+
+            let err = hub
+                .route_command(cmd(1, &rig, RigCommand::SendCw("CQ TEST".to_string())))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, RigHubError::Service(RigServiceError::Unsupported(_))),
+                "{model}: got {err:?}"
+            );
+            assert!(
+                matches!(
+                    hub.begin_local_cw(&rig, Duration::from_secs(10)),
+                    Err(TxArbiterError::TxNotSupported { .. })
+                ),
+                "{model}: local CW lease must be refused"
+            );
+            assert!(
+                cmds.lock().unwrap().is_empty(),
+                "{model}: bytes reached RX-only rig"
+            );
+            assert_eq!(hub.tx_arbiter.cw_lease_rig(), None, "{model}");
+            assert!(hub.tx_arbiter.is_idle(), "{model}");
+
+            hub.shutdown(Duration::from_secs(1)).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn active_tx_target_is_locked_during_requesting_releasing_and_cw() {
+        let mut hub = RigHub::new();
+        let rig_a = RigId::new("TGT-A").unwrap();
+        let rig_b = RigId::new("TGT-B").unwrap();
+        let (backend_a, _) = RecordingHubBackend::new(true);
+        let (backend_b, _) = RecordingHubBackend::new(true);
+        spawn_and_register(&mut hub, &rig_a, backend_a);
+        spawn_and_register(&mut hub, &rig_b, backend_b);
+        wait_ready(&hub, &rig_a).await;
+        wait_ready(&hub, &rig_b).await;
+        hub.set_active_tx_target(RigTarget::rig_only(rig_a.clone()))
+            .unwrap();
+
+        let locked = |hub: &mut RigHub| {
+            let switch = hub.set_active_tx_target(RigTarget::rig_only(rig_b.clone()));
+            let clear = hub.clear_active_tx_target();
+            matches!(
+                switch,
+                Err(RigHubError::CannotChangeActiveTxWhileOwned { .. })
+            ) && matches!(
+                clear,
+                Err(RigHubError::CannotChangeActiveTxWhileOwned { .. })
+            )
+        };
+
+        // Requesting
+        hub.tx_arbiter
+            .begin_request(rig_a.clone(), RigCommandId::new(10))
+            .unwrap();
+        assert!(locked(&mut hub), "target must stay locked while Requesting");
+
+        // Owned -> Releasing
+        hub.tx_arbiter
+            .confirm_owned(&rig_a, RigCommandId::new(10))
+            .unwrap();
+        assert!(locked(&mut hub), "target must stay locked while Owned");
+        hub.tx_arbiter
+            .begin_release(&rig_a, RigCommandId::new(11))
+            .unwrap();
+        assert!(locked(&mut hub), "target must stay locked while Releasing");
+        hub.tx_arbiter
+            .confirm_release(&rig_a, RigCommandId::new(11))
+            .unwrap();
+        assert!(hub.tx_arbiter.is_idle());
+
+        // Dzierżawa CW
+        hub.begin_local_cw(&rig_a, Duration::from_secs(30)).unwrap();
+        assert!(locked(&mut hub), "target must stay locked while keying CW");
+        hub.end_local_cw(&rig_a);
+
+        hub.set_active_tx_target(RigTarget::rig_only(rig_b.clone()))
+            .unwrap();
+        assert_eq!(
+            hub.active_tx_target().map(|t| t.rig_id().clone()),
+            Some(rig_b.clone())
         );
 
         hub.shutdown(Duration::from_secs(1)).await.unwrap();

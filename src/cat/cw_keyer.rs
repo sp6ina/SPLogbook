@@ -873,7 +873,22 @@ pub fn spawn_hamlib(host: String, port: u16, wpm: u8) -> CwKeyerHandle {
                 return;
             }
         }
-        while let Some(command) = cmd_rx.recv().await {
+        // rigctld potwierdza `b` po przyjęciu tekstu do bufora radia, a nie po jego nadaniu:
+        // `Idle` (koniec nadawania) przychodzi dopiero po szacowanym czasie kluczowania.
+        let mut wpm = wpm;
+        let mut keying_until: Option<tokio::time::Instant> = None;
+        loop {
+            let command = tokio::select! {
+                command = cmd_rx.recv() => match command {
+                    Some(command) => command,
+                    None => break,
+                },
+                () = sleep_until_some(keying_until) => {
+                    keying_until = None;
+                    let _ = ev_tx.send(CwEvent::Idle);
+                    continue;
+                }
+            };
             let outcome = match command {
                 CwCommand::Send(text) => {
                     let total = text.chars().count();
@@ -885,16 +900,27 @@ pub fn spawn_hamlib(host: String, port: u16, wpm: u8) -> CwKeyerHandle {
                     };
                     if result.is_ok() {
                         let _ = ev_tx.send(CwEvent::Sent(total));
-                        let _ = ev_tx.send(CwEvent::Idle);
+                        if !morse.is_empty() {
+                            keying_until = Some(keying_end(keying_until, &morse, wpm));
+                        } else if keying_until.is_none() {
+                            let _ = ev_tx.send(CwEvent::Idle);
+                        }
                     }
                     result
                 }
                 CwCommand::Abort => {
+                    keying_until = None;
                     let result = send("\\stop_morse\n".to_string()).await;
                     let _ = ev_tx.send(CwEvent::Idle);
                     result
                 }
-                CwCommand::SetSpeed(wpm) => send(format!("L KEYSPD {wpm}\n")).await,
+                CwCommand::SetSpeed(new_wpm) => {
+                    let result = send(format!("L KEYSPD {new_wpm}\n")).await;
+                    if result.is_ok() {
+                        wpm = new_wpm;
+                    }
+                    result
+                }
             };
             if let Err(e) = outcome {
                 let _ = ev_tx.send(CwEvent::Error(e));
@@ -913,6 +939,27 @@ pub fn spawn_hamlib(host: String, port: u16, wpm: u8) -> CwKeyerHandle {
 
 fn rprt_code(reply: &str) -> Option<i32> {
     reply.trim().strip_prefix("RPRT")?.trim().parse().ok()
+}
+
+/// Czeka do `deadline`; bez terminu nigdy się nie kończy.
+async fn sleep_until_some(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Szacowany koniec kluczowania tekstu `morse` przekazanego radiu, które nadaje
+/// z prędkością `wpm`. Radio (albo rigctld) potwierdza samo przyjęcie tekstu do bufora,
+/// więc kolejny tekst zaczyna się dopiero po zakończeniu poprzedniego.
+fn keying_end(
+    keying_until: Option<tokio::time::Instant>,
+    morse: &str,
+    wpm: u8,
+) -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    keying_until.map_or(now, |until| until.max(now))
+        + crate::cat::morse::estimated_duration(morse, wpm)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1012,7 +1059,22 @@ pub fn spawn_cat_keyer(
                 return;
             }
         }
-        while let Some(first) = cmd_rx.recv().await {
+        // Radio potwierdza przyjęcie tekstu do bufora enkodera, a nie jego nadanie: `Idle`
+        // (koniec nadawania) przychodzi dopiero po szacowanym czasie kluczowania.
+        let mut wpm = wpm;
+        let mut keying_until: Option<tokio::time::Instant> = None;
+        loop {
+            let first = tokio::select! {
+                command = cmd_rx.recv() => match command {
+                    Some(command) => command,
+                    None => break,
+                },
+                () = sleep_until_some(keying_until) => {
+                    keying_until = None;
+                    let _ = ev_tx.send(CwEvent::Idle);
+                    continue;
+                }
+            };
             let mut batch = vec![first];
             while let Ok(next) = cmd_rx.try_recv() {
                 batch.push(next);
@@ -1028,20 +1090,31 @@ pub fn spawn_cat_keyer(
                         let result = if morse.is_empty() {
                             Ok(())
                         } else {
-                            send(RigCommand::SendCw(morse)).await
+                            send(RigCommand::SendCw(morse.clone())).await
                         };
                         if result.is_ok() {
                             let _ = ev_tx.send(CwEvent::Sent(total));
-                            let _ = ev_tx.send(CwEvent::Idle);
+                            if !morse.is_empty() {
+                                keying_until = Some(keying_end(keying_until, &morse, wpm));
+                            } else if keying_until.is_none() {
+                                let _ = ev_tx.send(CwEvent::Idle);
+                            }
                         }
                         result
                     }
                     CwCommand::Abort => {
+                        keying_until = None;
                         let result = send(RigCommand::StopCw).await;
                         let _ = ev_tx.send(CwEvent::Idle);
                         result
                     }
-                    CwCommand::SetSpeed(wpm) => send(RigCommand::SetCwSpeed(wpm)).await,
+                    CwCommand::SetSpeed(new_wpm) => {
+                        let result = send(RigCommand::SetCwSpeed(new_wpm)).await;
+                        if result.is_ok() {
+                            wpm = new_wpm;
+                        }
+                        result
+                    }
                 };
                 if let Err(e) = outcome {
                     let _ = ev_tx.send(CwEvent::Error(e));
@@ -1915,5 +1988,77 @@ mod tests {
             *seen.lock().unwrap(),
             vec!["L KEYSPD 24\n", "b CQ TEST\n", "b TU\n"]
         );
+    }
+
+    /// Brak `Idle` przez `window`: klucz nie zgłasza końca nadawania.
+    async fn no_idle_within(events: &mut Events<'_>, window: Duration) {
+        let deadline = tokio::time::Instant::now() + window;
+        while tokio::time::Instant::now() < deadline {
+            events.pending.extend(events.handle.drain_events());
+            assert!(
+                !events.pending.contains(&CwEvent::Idle),
+                "Idle reported while the radio is still keying: {:?}",
+                events.pending
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn hamlib_keyer_reports_idle_only_after_the_text_is_keyed() {
+        let (port, seen) = fake_rigctld(vec!["RPRT 0\n", "RPRT 0\n", "RPRT 0\n"]).await;
+        let handle = spawn_hamlib("127.0.0.1".to_string(), port, 5);
+        let mut ev = Events::new(&handle);
+        assert!(matches!(ev.next().await, CwEvent::Ready(_)));
+
+        // "CQ" przy 5 WPM trwa kilka sekund; potwierdzenie `b` nie jest końcem nadawania.
+        assert!(crate::cat::morse::estimated_duration("CQ", 5) > Duration::from_secs(4));
+        handle.send(CwCommand::Send("cq".to_string()));
+        assert_eq!(ev.next().await, CwEvent::Sent(2));
+        no_idle_within(&mut ev, Duration::from_millis(1500)).await;
+
+        // Jawne przerwanie kończy nadawanie od razu.
+        handle.send(CwCommand::Abort);
+        assert_eq!(ev.next().await, CwEvent::Idle);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["L KEYSPD 5\n", "b CQ\n", "\\stop_morse\n"]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cat_keyer_keeps_the_cw_lease_until_the_text_is_keyed() {
+        use crate::cat::test_support::{counting_station, wait_for_entry};
+        let (runtime, rigs) = counting_station(&["rig-a", "rig-b"]).await;
+        let (rig_a, log_a) = rigs[0].clone();
+        let (rig_b, log_b) = rigs[1].clone();
+
+        let keyer = spawn_cat_keyer(runtime.clone(), rig_a.clone(), CwKeyerKind::FlexCwx, 5);
+        let mut events = Events::new(&keyer);
+        assert!(matches!(events.next().await, CwEvent::Ready(_)));
+        assert!(wait_for_entry(&log_a, "SetCwSpeed(5)").await);
+
+        assert!(keyer.send(CwCommand::Send("cq".into())));
+        assert_eq!(events.next().await, CwEvent::Sent(2));
+        assert!(wait_for_entry(&log_a, "SendCw(\"CQ\")").await);
+        no_idle_within(&mut events, Duration::from_millis(1500)).await;
+
+        // Radio A wciąż kluczuje: PTT radia B jest odrzucone.
+        assert_eq!(
+            runtime.hub().lock().await.tx_arbiter().cw_lease_rig(),
+            Some(&rig_a)
+        );
+        assert!(
+            runtime
+                .request_tx_confirmed(rig_b.clone(), Duration::from_millis(500))
+                .await
+                .is_err()
+        );
+        assert!(!log_b.lock().unwrap().iter().any(|l| l == "SetPtt(true)"));
+
+        assert!(keyer.send(CwCommand::Abort));
+        assert_eq!(events.next().await, CwEvent::Idle);
+        assert!(wait_for_entry(&log_a, "StopCw").await);
+        assert_eq!(runtime.hub().lock().await.tx_arbiter().cw_lease_rig(), None);
     }
 }

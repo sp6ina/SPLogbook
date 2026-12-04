@@ -147,6 +147,7 @@ pub fn map_cat_error_to_hamlib(err: &crate::cat::runtime::CatRuntimeError) -> Ha
                 | TxArbiterError::PttStateUnknown { .. }
                 | TxArbiterError::InvalidTransition { .. }
                 | TxArbiterError::ResyncFailed(_) => HamlibErrorCode::Rejected,
+                TxArbiterError::TxNotSupported { .. } => HamlibErrorCode::NotImplemented,
             },
             RigHubError::Service(svc_err) => match svc_err {
                 RigServiceError::DeadlineExceeded => HamlibErrorCode::Timeout,

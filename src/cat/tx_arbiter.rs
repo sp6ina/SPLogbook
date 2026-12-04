@@ -224,6 +224,8 @@ pub enum TxArbiterError {
     InvalidTransition { from: String, to: String },
     /// Resynchronizacja nie powiodła się.
     ResyncFailed(String),
+    /// Radio nie ma nadajnika (odbiornik RX-only) i nie może kluczować ani załączać PTT.
+    TxNotSupported { rig_id: RigId },
 }
 
 impl fmt::Display for TxArbiterError {
@@ -269,6 +271,9 @@ impl fmt::Display for TxArbiterError {
                 write!(f, "niedozwolone przejście stanu arbitra: {from} -> {to}")
             }
             Self::ResyncFailed(msg) => write!(f, "resynchronizacja TX nie powiodła się: {msg}"),
+            Self::TxNotSupported { rig_id } => {
+                write!(f, "radio '{rig_id}' nie ma nadajnika (odbiornik RX-only)")
+            }
         }
     }
 }
@@ -367,6 +372,15 @@ impl TxArbiter {
         self.active_cw_lease().map(|lease| &lease.rig_id)
     }
 
+    /// Czas pozostały do wygaśnięcia aktywnej dzierżawy CW.
+    pub fn cw_lease_remaining(&self) -> Option<std::time::Duration> {
+        self.active_cw_lease().map(|lease| {
+            lease
+                .until
+                .saturating_duration_since(tokio::time::Instant::now())
+        })
+    }
+
     /// Rozpoczyna dzierżawę kluczowania CW dla wskazanego radia.
     ///
     /// Dzierżawa nie zmienia stanu maszyny (`Idle`/`Owned`), lecz blokuje jednocześnie
@@ -405,9 +419,16 @@ impl TxArbiter {
                 });
             }
         }
+        // Kolejny tekst tego samego radia nigdy nie skraca trwającej dzierżawy: nadajnik
+        // może jeszcze kluczować wcześniejszy, dłuższy tekst z bufora radia.
+        let requested_until = tokio::time::Instant::now() + duration;
+        let until = match self.active_cw_lease() {
+            Some(lease) if &lease.rig_id == rig_id => lease.until.max(requested_until),
+            _ => requested_until,
+        };
         self.cw_lease = Some(CwLease {
             rig_id: rig_id.clone(),
-            until: tokio::time::Instant::now() + duration,
+            until,
         });
         Ok(())
     }
@@ -1013,5 +1034,40 @@ mod tests {
 
         assert_eq!(arbiter.cw_lease_rig(), None);
         assert!(arbiter.begin_request(other, RigCommandId::new(3)).is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shorter_cw_text_of_the_same_rig_never_shortens_the_lease() {
+        let rig = RigId::new("RIG_CW_EXTEND").unwrap();
+        let other = RigId::new("RIG_CW_EXTEND_OTHER").unwrap();
+        let mut arbiter = TxArbiter::new();
+
+        arbiter
+            .begin_cw(&rig, std::time::Duration::from_secs(60))
+            .unwrap();
+        arbiter
+            .begin_cw(&rig, std::time::Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(
+            arbiter.cw_lease_remaining(),
+            Some(std::time::Duration::from_secs(60))
+        );
+
+        tokio::time::advance(std::time::Duration::from_secs(10)).await;
+        assert_eq!(arbiter.cw_lease_rig(), Some(&rig));
+        assert!(
+            arbiter
+                .begin_request(other.clone(), RigCommandId::new(4))
+                .is_err()
+        );
+
+        // Dłuższy tekst wydłuża dzierżawę.
+        arbiter
+            .begin_cw(&rig, std::time::Duration::from_secs(120))
+            .unwrap();
+        assert_eq!(
+            arbiter.cw_lease_remaining(),
+            Some(std::time::Duration::from_secs(120))
+        );
     }
 }

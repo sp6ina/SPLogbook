@@ -1201,6 +1201,9 @@ impl RigBackend for FlexRadioBackend {
                     RigCommand::SetPtt(_) => "SetPtt",
                     RigCommand::SetPower(_) => "SetPower",
                     RigCommand::SetSplit { .. } => "SetSplit",
+                    RigCommand::SendCw(_) => "SendCw",
+                    RigCommand::StopCw => "StopCw",
+                    RigCommand::SetCwSpeed(_) => "SetCwSpeed",
                     _ => "unsupported_command",
                 };
                 return Err(RigError::Unsupported {
@@ -1651,6 +1654,50 @@ mod tests {
         );
         // CWX nie załącza PTT poleceniem `xmit`: kluczowaniem steruje radio.
         assert!(!lines.iter().any(|l| l.contains("xmit 1")));
+    }
+
+    #[tokio::test]
+    async fn flex_6700r_receiver_rejects_cwx_without_sending_anything() {
+        let (listener, port) = setup_mock_flex_radio().await;
+        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let server = spawn_standard_mock_radio(listener, recorded.clone()).await;
+
+        let config = FlexRadioConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            ..Default::default()
+        };
+        let mut backend = FlexRadioBackend::new(config, Some("FLEX-6700R"));
+        backend.connect().await.expect("connect failed");
+        assert!(!backend.capabilities().ptt);
+
+        for (command, name) in [
+            (RigCommand::SendCw("cq de test".to_string()), "SendCw"),
+            (RigCommand::StopCw, "StopCw"),
+            (RigCommand::SetCwSpeed(25), "SetCwSpeed"),
+            (RigCommand::SetPtt(true), "SetPtt"),
+        ] {
+            let result = backend.execute(&command).await;
+            assert_eq!(
+                result,
+                Err(RigError::Unsupported {
+                    backend: CatBackendKind::FlexRadio,
+                    command: name,
+                }),
+                "{command:?}"
+            );
+        }
+
+        backend.disconnect().await;
+        server.await.expect("server join");
+
+        let lines = recorded.lock().await.clone();
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("cwx") || l.contains("xmit")),
+            "RX-only FLEX-6700R received TX/CWX commands: {lines:?}"
+        );
     }
 
     async fn setup_mock_flex_radio() -> (TcpListener, u16) {
