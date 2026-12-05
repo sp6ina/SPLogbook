@@ -54,20 +54,23 @@ jobs:
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: stable
+          # Pin the documented project toolchain (Cargo.toml rust-version), as in ci.yml:
+          # a floating stable brings new clippy lints and an unpinned release compiler.
+          toolchain: 1.99.0
+          components: rustfmt, clippy
 
       - name: Run unit and security tests
         run: |
           set -o pipefail
-          cargo +stable fmt --all -- --check
-          cargo +stable check --workspace --all-targets --all-features
-          cargo +stable clippy --workspace --all-targets --all-features -- -D warnings
-          cargo +stable test cloud::updater
-          cargo +stable test archive_
-          cargo +stable test updater_install_flattens_single_root_directory_on_linux
-          cargo +stable test updater_rolls_back_when_linux_rename_fails
-          cargo +stable test updater_install_sets_clean_permissions_on_unix
-          cargo +stable test --test security_guard
+          cargo +1.99.0 fmt --all -- --check
+          cargo +1.99.0 check --workspace --all-targets --all-features
+          cargo +1.99.0 clippy --workspace --all-targets --all-features -- -D warnings
+          cargo +1.99.0 test cloud::updater
+          cargo +1.99.0 test archive_
+          cargo +1.99.0 test updater_install_flattens_single_root_directory_on_linux
+          cargo +1.99.0 test updater_rolls_back_when_linux_rename_fails
+          cargo +1.99.0 test updater_install_sets_clean_permissions_on_unix
+          cargo +1.99.0 test --test security_guard
           xvfb-run --auto-servernum cargo test -- --nocapture 2>&1 | tee test_output.log || {
             ERR_MSG=$(tail -n 30 test_output.log | tr '\n' ' ')
             echo "::error file=src/lib.rs,line=1::Tests failed: $ERR_MSG"
@@ -384,19 +387,22 @@ jobs:
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: stable
+          # Pin the documented project toolchain (Cargo.toml rust-version), as in ci.yml:
+          # a floating stable brings new clippy lints and an unpinned release compiler.
+          toolchain: 1.99.0
+          components: rustfmt, clippy
 
       - name: Run unit and security tests
         shell: pwsh
         run: |
-          cargo +stable fmt --all -- --check
-          cargo +stable check --workspace --all-targets --all-features
-          cargo +stable test cloud::updater
-          cargo +stable test windows_production_zip_path
-          cargo +stable test updater_uses_zip_extension_for_windows_archive
-          cargo +stable test updater_rolls_back_when_windows_replace_fails
-          cargo +stable test updater_install_flattens_single_root_directory_and_uses_zip_on_windows
-          cargo +stable test --test security_guard
+          cargo +1.99.0 fmt --all -- --check
+          cargo +1.99.0 check --workspace --all-targets --all-features
+          cargo +1.99.0 test cloud::updater
+          cargo +1.99.0 test windows_production_zip_path
+          cargo +1.99.0 test updater_uses_zip_extension_for_windows_archive
+          cargo +1.99.0 test updater_rolls_back_when_windows_replace_fails
+          cargo +1.99.0 test updater_install_flattens_single_root_directory_and_uses_zip_on_windows
+          cargo +1.99.0 test --test security_guard
           cargo test --verbose
 
       - name: Compile release binary
@@ -1837,7 +1843,7 @@ jobs:
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: stable
+          toolchain: 1.99.0
 
       - name: Download the built release archive
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1891,7 +1897,7 @@ jobs:
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: stable
+          toolchain: 1.99.0
 
       - name: Download all artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

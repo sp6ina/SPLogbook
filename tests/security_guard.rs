@@ -12230,3 +12230,82 @@ fn s17d_windows_zip_extraction_runs_in_process_without_powershell() {
         "ekstrakcja w procesie: crate zip, pliki tworzone wyłącznie jako nowe"
     );
 }
+
+/// Workflowy CI i release budują oraz lintują wyłącznie przypiętym toolchainem projektu
+/// (`rust-version` z `Cargo.toml`). Pływający `stable`/`beta`/`nightly` wnosi nowe lintery
+/// clippy do niezmienionego kodu i buduje artefakty release nieprzypiętym kompilatorem.
+#[test]
+fn release_workflows_pin_the_project_rust_toolchain() {
+    let manifest = fs::read_to_string("Cargo.toml").expect("Cargo.toml");
+    let pinned = manifest
+        .lines()
+        .find_map(|l| {
+            l.trim()
+                .strip_prefix("rust-version = \"")
+                .and_then(|r| r.strip_suffix('"'))
+        })
+        .expect("Cargo.toml musi deklarować rust-version");
+    assert!(
+        pinned.split('.').count() == 3 && pinned.split('.').all(|p| p.parse::<u32>().is_ok()),
+        "rust-version musi być pełną wersją MAJOR.MINOR.PATCH: {pinned}"
+    );
+
+    for path in [
+        ".github/workflows/build-and-release.yml",
+        ".github/workflows/ci.yml",
+    ] {
+        let workflow = fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("{path}: {e}"))
+            .replace("\r\n", "\n");
+        let lines: Vec<&str> = workflow.lines().collect();
+
+        let mut toolchain_steps = 0;
+        for (i, line) in lines.iter().enumerate() {
+            if !line.contains("dtolnay/rust-toolchain@") {
+                continue;
+            }
+            toolchain_steps += 1;
+            let toolchain = lines[i + 1..]
+                .iter()
+                .take(8)
+                .map(|l| l.trim())
+                .find_map(|l| l.strip_prefix("toolchain:"))
+                .map(str::trim)
+                .unwrap_or_else(|| panic!("{path}:{}: krok rust-toolchain bez toolchain:", i + 1));
+            assert_eq!(
+                toolchain,
+                pinned,
+                "{path}:{}: toolchain musi być przypięty do rust-version {pinned}",
+                i + 1
+            );
+        }
+        assert!(
+            toolchain_steps > 0,
+            "{path}: brak kroku dtolnay/rust-toolchain"
+        );
+
+        for (i, line) in lines.iter().enumerate() {
+            let code = line.split('#').next().unwrap_or("");
+            for floating in ["stable", "beta", "nightly"] {
+                assert!(
+                    !code.contains(&format!("+{floating}"))
+                        && !code.contains(&format!("toolchain: {floating}")),
+                    "{path}:{}: zakazany pływający toolchain `{floating}`: {line}",
+                    i + 1
+                );
+            }
+            let mut rest = code;
+            while let Some(pos) = rest.find("cargo +") {
+                let after = &rest[pos + "cargo +".len()..];
+                let version = after.split_whitespace().next().unwrap_or("");
+                assert_eq!(
+                    version,
+                    pinned,
+                    "{path}:{}: `cargo +{version}` musi używać rust-version {pinned}",
+                    i + 1
+                );
+                rest = after;
+            }
+        }
+    }
+}
