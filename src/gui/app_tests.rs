@@ -5612,6 +5612,7 @@ async fn s9_rotor_follows_the_spot_through_a_virtual_rotctld() {
     app.config.cluster_spots.rotor_follows_spot = true;
 
     let expected = app.bearing_to_callsign("SP9ABC").expect("bearing");
+    let before = app.cat.rotor_state.azimuth_deg;
     app.tune_to_cluster_spot(&s9_spot("SP9ABC", 14_025.0, ""));
 
     let (stream, _) = tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
@@ -5623,7 +5624,17 @@ async fn s9_rotor_follows_the_spot_through_a_virtual_rotctld() {
     stream.read_line(&mut line).await.unwrap();
     stream.get_mut().write_all(b"RPRT 0\n").await.unwrap();
     assert_eq!(line, format!("P {:.1} 0.0\n", expected.round()));
-    assert!((app.cat.rotor_state.azimuth_deg - expected.round()).abs() < f32::EPSILON);
+    // Pozycja rotora zmienia się dopiero po potwierdzeniu przez rotctld.
+    assert!((app.cat.rotor_state.azimuth_deg - before).abs() < f32::EPSILON);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while (app.cat.rotor_state.azimuth_deg - expected.round()).abs() >= f32::EPSILON {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "rotor position was never acknowledged"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        app.poll_cat_outcomes();
+    }
 }
 
 #[tokio::test]

@@ -83,8 +83,8 @@ mod tests {
         assert_eq!(state.uplink_mhz, 437.8000);
         assert_eq!(state.rx_doppler_khz, -2.85);
         assert_eq!(state.tx_doppler_khz, 8.52);
-        assert!(state.auto_track_rotator);
-        assert!(state.auto_tune_radio);
+        assert!(!state.auto_track_rotator);
+        assert!(!state.auto_tune_radio);
         assert_eq!(state.passes.len(), 0);
         assert_eq!(state.passes_sat, "");
         assert_eq!(state.passes_grid, "");
