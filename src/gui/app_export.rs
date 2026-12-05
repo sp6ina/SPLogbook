@@ -289,92 +289,109 @@ impl SpLogApp {
             ))
             .save_file()
         {
-            let journal = match self.services.log_db.lock() {
-                Ok(db) => match db.get_all_qsos_for_journal(&self.active_journal.id) {
-                    Ok(list) => list,
-                    Err(e) => {
-                        self.gui.chrome.status_message = Some(
-                            Msg::new(key::EXPORT_ERR_READ_LOG)
-                                .arg("err", &e)
-                                .text(self.gui.appearance.language),
+            let log_db = self.services.log_db.clone();
+            let prefix_matcher = self.services.prefix_matcher.clone();
+            let journal_id = self.active_journal.id.clone();
+            let station = self.config.station.clone();
+            let contest_name = self.contest.name.clone();
+            let custom_contests = self.config.custom_contests.clone();
+            let notice_tx = self.runtime.notice_sender();
+
+            std::thread::spawn(move || {
+                let journal = {
+                    let db = log_db
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match db.get_all_qsos_for_journal(&journal_id) {
+                        Ok(list) => list,
+                        Err(e) => {
+                            notice_tx.send(
+                                crate::gui::state::ToastSeverity::Error,
+                                Msg::new(key::EXPORT_ERR_READ_LOG).arg("err", e.to_string()),
+                            );
+                            return;
+                        }
+                    }
+                };
+                let qsos = session.qsos(&journal);
+
+                let my_dxcc: u32 = prefix_matcher
+                    .lookup(&station.callsign)
+                    .map_or(0, |m| m.dxcc);
+                let my_cqzone = station.cq_zone as u8;
+                let claimed_score = if contest_name.eq_ignore_ascii_case("IARU HF Championship") {
+                    let my_continent = prefix_matcher
+                        .lookup(&station.callsign)
+                        .map(|info| info.continent)
+                        .unwrap_or_default();
+                    let (_, _, total) = crate::core::contest_rules::score_iaru_hf(
+                        &qsos,
+                        station.itu_zone,
+                        &my_continent,
+                        |q| prefix_matcher.lookup(&q.callsign).map(|info| info.continent),
+                    );
+                    total
+                } else {
+                    crate::core::contest_stats::compute_scoreboard(
+                        &contest_name,
+                        &custom_contests,
+                        &qsos,
+                        my_dxcc,
+                        my_cqzone,
+                    )
+                    .total
+                };
+
+                let address: Vec<String> = [station.city.trim(), station.country.trim()]
+                    .into_iter()
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                let created_by = format!("SPLogbook {}", env!("CARGO_PKG_VERSION"));
+                let log = crate::core::cabrillo::CabrilloLog {
+                    contest_id: &session.contest_id,
+                    callsign: &station.callsign,
+                    name: &station.operator,
+                    address: &address,
+                    grid_locator: &station.gridsquare,
+                    email: "",
+                    claimed_score,
+                    categories: &session.categories,
+                    created_by: &created_by,
+                    qsos: &qsos,
+                };
+                let out = match crate::core::cabrillo::build_contest_log(&log) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        notice_tx.send(
+                            crate::gui::state::ToastSeverity::Error,
+                            Msg::new(key::EXPORT_ERR_SAVE_CABRILLO).arg("err", err.to_string()),
                         );
                         return;
                     }
-                },
-                Err(e) => {
-                    self.gui.chrome.status_message = Some(
-                        Msg::new(key::EXPORT_ERR_OPEN_LOG)
-                            .arg("err", &e)
-                            .text(self.gui.appearance.language),
-                    );
-                    return;
-                }
-            };
-            let qsos = session.qsos(&journal);
+                };
 
-            let my_dxcc: u32 = self
-                .services
-                .prefix_matcher
-                .lookup(&self.config.station.callsign)
-                .map_or(0, |m| m.dxcc);
-            let my_cqzone = self.config.station.cq_zone as u8;
-            let scoreboard = self.contest_score(&qsos, my_dxcc, my_cqzone);
-
-            let station = &self.config.station;
-            let address: Vec<String> = [station.city.trim(), station.country.trim()]
-                .into_iter()
-                .filter(|line| !line.is_empty())
-                .map(str::to_string)
-                .collect();
-            let created_by = format!("SPLogbook {}", env!("CARGO_PKG_VERSION"));
-            let log = crate::core::cabrillo::CabrilloLog {
-                contest_id: &session.contest_id,
-                callsign: &station.callsign,
-                name: &station.operator,
-                address: &address,
-                grid_locator: &station.gridsquare,
-                email: "",
-                claimed_score: scoreboard.total,
-                categories: &session.categories,
-                created_by: &created_by,
-                qsos: &qsos,
-            };
-            let out = match crate::core::cabrillo::build_contest_log(&log) {
-                Ok(s) => s,
-                Err(err) => {
-                    self.fail(Msg::new(key::EXPORT_ERR_SAVE_CABRILLO).arg("err", &err));
-                    return;
-                }
-            };
-
-            match std::fs::write(&path, out) {
-                Ok(()) => {
-                    self.gui.chrome.status_message = Some(
-                        Msg::new(key::EXPORT_CABRILLO_SUCCESS)
-                            .arg("path", path.display().to_string())
-                            .text(self.gui.appearance.language),
-                    );
-                    self.gui.chrome.push_status_toast(
-                        crate::gui::state::ToastSeverity::Success,
-                        Msg::new(key::EXPORT_CABRILLO_TOAST)
-                            .arg(
+                match super::app_files::write_file_atomic(&path, out.as_bytes()) {
+                    Ok(()) => {
+                        notice_tx.send(
+                            crate::gui::state::ToastSeverity::Success,
+                            Msg::new(key::EXPORT_CABRILLO_TOAST).arg(
                                 "file",
                                 path.file_name()
                                     .unwrap_or_default()
                                     .to_string_lossy()
                                     .to_string(),
-                            )
-                            .text(self.gui.appearance.language),
-                    );
+                            ),
+                        );
+                    }
+                    Err(e) => {
+                        notice_tx.send(
+                            crate::gui::state::ToastSeverity::Error,
+                            Msg::new(key::EXPORT_ERR_SAVE_CABRILLO).arg("err", e.to_string()),
+                        );
+                    }
                 }
-                Err(e) => {
-                    self.gui.chrome.status_message = Some(
-                        Msg::new(key::EXPORT_ERR_SAVE_CABRILLO)
-                            .arg("err", &e)
-                            .text(self.gui.appearance.language),
-                    );
-                }
-            }
+            });
         }
     }
 
@@ -384,33 +401,41 @@ impl SpLogApp {
             .set_file_name("SPLogbook.pdf")
             .save_file()
         {
-            let qsos = match self.services.log_db.lock() {
-                Ok(db) => match db.get_all_qsos_for_journal(&self.active_journal.id) {
-                    Ok(list) => list,
-                    Err(e) => {
-                        self.gui.chrome.status_message = Some(
-                            Msg::new(key::EXPORT_ERR_READ_LOG)
-                                .arg("err", &e)
-                                .text(self.gui.appearance.language),
-                        );
-                        return;
-                    }
-                },
-                Err(e) => {
-                    self.gui.chrome.status_message = Some(
-                        Msg::new(key::EXPORT_ERR_OPEN_LOG)
-                            .arg("err", &e)
-                            .text(self.gui.appearance.language),
-                    );
-                    return;
-                }
-            };
+            let log_db = self.services.log_db.clone();
+            let journal_id = self.active_journal.id.clone();
             let callsign = self.config.station.callsign.clone();
             let notice_tx = self.runtime.notice_sender();
             std::thread::spawn(move || {
+                let qsos = {
+                    let db = log_db
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match db.get_all_qsos_for_journal(&journal_id) {
+                        Ok(list) => list,
+                        Err(e) => {
+                            notice_tx.send(
+                                crate::gui::state::ToastSeverity::Error,
+                                Msg::new(key::EXPORT_ERR_READ_LOG).arg("err", e.to_string()),
+                            );
+                            return;
+                        }
+                    }
+                };
                 let row_count = qsos.len();
-                let (bytes, _) = build_log_pdf_bytes(&callsign, &qsos);
-                match std::fs::write(&path, bytes) {
+                let (bytes, font_name) = build_log_pdf_bytes(&callsign, &qsos);
+                if font_name == "Builtin-Helvetica" {
+                    log::warn!(
+                        "PDF export fell back to Builtin-Helvetica; Unicode characters were transliterated"
+                    );
+                    notice_tx.send(
+                        crate::gui::state::ToastSeverity::Warning,
+                        Msg::new(key::EXPORT_ERR_SAVE_PDF).arg(
+                            "err",
+                            "Unicode TTF font unavailable; used Builtin-Helvetica fallback",
+                        ),
+                    );
+                }
+                match super::app_files::write_file_atomic(&path, &bytes) {
                     Ok(()) => {
                         let filename = path
                             .file_name()
@@ -442,29 +467,25 @@ impl SpLogApp {
             .set_file_name("SPLogbook.gpx")
             .save_file()
         {
-            let qsos = match self.services.log_db.lock() {
-                Ok(db) => match db.get_all_qsos_for_journal(&self.active_journal.id) {
-                    Ok(list) => list,
-                    Err(e) => {
-                        self.gui.chrome.status_message = Some(
-                            Msg::new(key::EXPORT_ERR_READ_LOG)
-                                .arg("err", &e)
-                                .text(self.gui.appearance.language),
-                        );
-                        return;
-                    }
-                },
-                Err(e) => {
-                    self.gui.chrome.status_message = Some(
-                        Msg::new(key::EXPORT_ERR_OPEN_LOG)
-                            .arg("err", &e)
-                            .text(self.gui.appearance.language),
-                    );
-                    return;
-                }
-            };
+            let log_db = self.services.log_db.clone();
+            let journal_id = self.active_journal.id.clone();
             let notice_tx = self.runtime.notice_sender();
             std::thread::spawn(move || {
+                let qsos = {
+                    let db = log_db
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match db.get_all_qsos_for_journal(&journal_id) {
+                        Ok(list) => list,
+                        Err(e) => {
+                            notice_tx.send(
+                                crate::gui::state::ToastSeverity::Error,
+                                Msg::new(key::EXPORT_ERR_READ_LOG).arg("err", e.to_string()),
+                            );
+                            return;
+                        }
+                    }
+                };
                 use geo_types::Point;
                 use gpx::{Gpx, GpxVersion, Waypoint};
 
@@ -487,17 +508,15 @@ impl SpLogApp {
                     }
                 }
 
-                let file = match std::fs::File::create(&path) {
-                    Ok(file) => file,
-                    Err(e) => {
-                        notice_tx.send(
-                            crate::gui::state::ToastSeverity::Error,
-                            Msg::new(key::EXPORT_ERR_CREATE_GPX).arg("err", e),
-                        );
-                        return;
-                    }
-                };
-                match gpx::write(&gpx, file) {
+                let mut buf = Vec::new();
+                if let Err(e) = gpx::write(&gpx, &mut buf) {
+                    notice_tx.send(
+                        crate::gui::state::ToastSeverity::Error,
+                        Msg::new(key::EXPORT_ERR_SAVE_GPX).arg("err", e),
+                    );
+                    return;
+                }
+                match super::app_files::write_file_atomic(&path, &buf) {
                     Ok(()) => {
                         let filename = path
                             .file_name()

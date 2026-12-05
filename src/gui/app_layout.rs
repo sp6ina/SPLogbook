@@ -732,25 +732,15 @@ impl SpLogApp {
             self.rotate_antenna_to_el(cmd.azimuth_deg, cmd.elevation_deg);
         }
 
-        // 3. Moduł SOTA / POTA — zawsze pełny dziennik (spójnie z Cabrillo i PDF),
-        // nawet gdy w tabeli logbooka aktywny jest filtr zaawansowany.
-        if self.gui.dialogs.sota_dialog.is_open {
-            let full_journal_qsos = if self.log_view.buffer_is_filtered {
-                self.services
-                    .log_db
-                    .lock()
-                    .ok()
-                    .and_then(|db| db.get_all_qsos_for_journal(&self.active_journal.id).ok())
-            } else {
-                None
-            };
-            let qsos_ref = full_journal_qsos
-                .as_deref()
-                .unwrap_or(&self.log_view.recent_qsos);
-            self.gui
+        // 3. Moduł SOTA / POTA — pełny dziennik czytany jednorazowo w tle po kliknięciu eksportu.
+        if self.gui.dialogs.sota_dialog.is_open
+            && let Some(req) = self
+                .gui
                 .dialogs
                 .sota_dialog
-                .show(ctx, qsos_ref, self.gui.appearance.language);
+                .show(ctx, self.gui.appearance.language)
+        {
+            self.perform_sota_export(req);
         }
 
         // 3b. Konfigurowalny eksport CSV

@@ -92,10 +92,14 @@ impl CabrilloTransmitterCategory {
 pub fn validate_transmitter_category(cat: CabrilloTransmitterCategory) -> Result<(), ContestError> {
     match cat {
         CabrilloTransmitterCategory::One
-        | CabrilloTransmitterCategory::Two
         | CabrilloTransmitterCategory::Limited
-        | CabrilloTransmitterCategory::Unlimited
         | CabrilloTransmitterCategory::Swl => Ok(()),
+        CabrilloTransmitterCategory::Two | CabrilloTransmitterCategory::Unlimited => {
+            Err(ContestError::UnsupportedContestCategory(format!(
+                "CATEGORY-TRANSMITTER: {} requires per-QSO transmitter ID (0/1)",
+                cat.as_str()
+            )))
+        }
     }
 }
 
@@ -248,6 +252,34 @@ fn write_qso_line(
     my_exch: &str,
     his_exch: &str,
 ) -> Result<(), ContestError> {
+    let my_call = my_callsign.trim();
+    if my_call.is_empty() || my_call.len() > 13 {
+        return Err(ContestError::InvalidContestExchange {
+            contest: "Cabrillo",
+            detail: format!("station callsign '{my_call}' must be 1..=13 characters"),
+        });
+    }
+    let his_call = qso.callsign.trim();
+    if his_call.is_empty() || his_call.len() > 13 {
+        return Err(ContestError::InvalidContestExchange {
+            contest: "Cabrillo",
+            detail: format!("worked callsign '{his_call}' must be 1..=13 characters"),
+        });
+    }
+    let my_exch = my_exch.trim();
+    if my_exch.len() > 6 {
+        return Err(ContestError::InvalidContestExchange {
+            contest: "Cabrillo",
+            detail: format!("{his_call}: sent exchange '{my_exch}' exceeds 6 characters"),
+        });
+    }
+    let his_exch = his_exch.trim();
+    if his_exch.len() > 6 {
+        return Err(ContestError::InvalidContestExchange {
+            contest: "Cabrillo",
+            detail: format!("{his_call}: received exchange '{his_exch}' exceeds 6 characters"),
+        });
+    }
     let freq_field = cabrillo_frequency(qso)?;
     let with_call = |err: ContestError| match err {
         ContestError::InvalidQsoTimestamp { detail, .. } => ContestError::InvalidQsoTimestamp {
@@ -268,10 +300,10 @@ fn write_qso_line(
         mode_cab,
         date_str,
         time_str,
-        my_callsign,
+        my_call,
         my_rst,
         my_exch,
-        qso.callsign,
+        his_call,
         his_rst,
         his_exch
     );
@@ -550,6 +582,15 @@ pub fn canonical_qso_sort_key(qso: &QsoRecord) -> (String, String, Option<i64>) 
 
 /// Czysta funkcja generująca tekst raportu Cabrillo 3.0 z pełną walidacją kategorii, znaczników czasu i raportów RST.
 pub fn build(input: &CabrilloInput) -> Result<String, ContestError> {
+    let contest_name = input.contest_name.trim();
+    if contest_name.is_empty()
+        || contest_name.len() > 64
+        || contest_name.chars().any(char::is_control)
+    {
+        return Err(ContestError::UnsupportedContestCategory(format!(
+            "CONTEST: {contest_name}"
+        )));
+    }
     let tx_category = input
         .transmitter_category
         .unwrap_or(CabrilloTransmitterCategory::One);
@@ -1146,7 +1187,7 @@ mod tests {
     }
 
     #[test]
-    fn cqwpx_multi_two_header_is_accepted() {
+    fn cqwpx_multi_two_is_rejected_fail_closed() {
         let qsos = vec![sample_qso("W1AW", "20m", "CW", "599", "599")];
         let input = CabrilloInput {
             contest_name: "CQ WPX CW",
@@ -1159,17 +1200,17 @@ mod tests {
             transmitter_category: Some(CabrilloTransmitterCategory::Two),
             operator_category: None,
         };
-        let text = build(&input).expect("TWO must be accepted in Cabrillo 3.0");
-        assert!(text.contains("CATEGORY-TRANSMITTER: TWO\n"), "{text}");
+        assert!(matches!(
+            build(&input),
+            Err(ContestError::UnsupportedContestCategory(_))
+        ));
     }
 
     #[test]
-    fn cqwpx_full_transmitter_category_list_is_accepted() {
+    fn cqwpx_single_tx_categories_accepted_and_multi_tx_rejected() {
         for category in [
             CabrilloTransmitterCategory::One,
-            CabrilloTransmitterCategory::Two,
             CabrilloTransmitterCategory::Limited,
-            CabrilloTransmitterCategory::Unlimited,
             CabrilloTransmitterCategory::Swl,
         ] {
             assert!(
@@ -1192,6 +1233,18 @@ mod tests {
             assert!(
                 text.contains(&format!("CATEGORY-TRANSMITTER: {}\n", category.as_str())),
                 "{category:?}: {text}"
+            );
+        }
+        for category in [
+            CabrilloTransmitterCategory::Two,
+            CabrilloTransmitterCategory::Unlimited,
+        ] {
+            assert!(
+                matches!(
+                    validate_transmitter_category(category),
+                    Err(ContestError::UnsupportedContestCategory(_))
+                ),
+                "{category:?} must be rejected fail-closed"
             );
         }
     }
@@ -1922,5 +1975,27 @@ mod s17f_tests {
         };
         let text = build(&verified).expect("verified log");
         assert!(text.contains("CLAIMED-SCORE: 500\n"), "{text}");
+    }
+
+    #[test]
+    fn write_qso_line_rejects_oversized_callsign_and_exchange() {
+        let mut qso = sample_qso("VERYLONGCALL14", "20m", "CW", "599", "599");
+        qso.stx_string = Some("001".to_string());
+        qso.srx_string = Some("002".to_string());
+        let mut out = String::new();
+        assert!(matches!(
+            write_qso_line(&mut out, "SP6INA", &qso, "001", "002"),
+            Err(ContestError::InvalidContestExchange { .. })
+        ));
+
+        let qso_ok = sample_qso("W1AW", "20m", "CW", "599", "599");
+        assert!(matches!(
+            write_qso_line(&mut out, "SP6INA", &qso_ok, "1234567", "002"),
+            Err(ContestError::InvalidContestExchange { .. })
+        ));
+        assert!(matches!(
+            write_qso_line(&mut out, "SP6INA", &qso_ok, "001", "ABCDEFG"),
+            Err(ContestError::InvalidContestExchange { .. })
+        ));
     }
 }

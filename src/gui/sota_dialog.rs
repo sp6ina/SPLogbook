@@ -2,11 +2,17 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 // Okno eksportu łączności do oficjalnego formatu SOTA CSV V2
 
-use crate::core::i18n::{Msg, key, tr};
-use crate::core::qso::QsoRecord;
-use crate::core::sota_export::SotaExporter;
+use crate::core::i18n::{key, tr};
 use crate::gui::theme::ThemeExt;
 use eframe::egui;
+
+/// Żądanie eksportu SOTA CSV V2 wyzwalane jednorazowo przyciskiem w oknie.
+#[derive(Debug, Clone)]
+pub struct SotaExportRequest {
+    pub activator_call: String,
+    pub summit_ref: String,
+    pub filter_today_only: bool,
+}
 
 pub struct SotaDialog {
     pub is_open: bool,
@@ -43,15 +49,15 @@ impl SotaDialog {
     pub fn show(
         &mut self,
         ctx: &egui::Context,
-        qsos: &[QsoRecord],
         lang: crate::core::i18n::Language,
-    ) {
+    ) -> Option<SotaExportRequest> {
         if !self.is_open {
-            return;
+            return None;
         }
 
         let mut open = self.is_open;
         let mut close_requested = false;
+        let mut export_request = None;
 
         egui::Window::new(tr(key::SOTA_WINDOW_TITLE, lang))
             .open(&mut open)
@@ -103,57 +109,11 @@ impl SotaDialog {
                         )
                         .clicked()
                     {
-                        let filtered: Vec<_> = if self.filter_today_only {
-                            // One clock read, so both spellings name the same UTC day.
-                            let now = jiff::Timestamp::now();
-                            let today = now.strftime("%Y%m%d").to_string();
-                            let today_dash = now.strftime("%Y-%m-%d").to_string();
-                            qsos.iter()
-                                .filter(|q| q.qso_date == today || q.qso_date == today_dash)
-                                .cloned()
-                                .collect()
-                        } else {
-                            qsos.to_vec()
-                        };
-
-                        match SotaExporter::export_csv_v2(
-                            &filtered,
-                            &self.activator_call,
-                            &self.summit_ref,
-                        ) {
-                            Ok(csv_content) => {
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .set_file_name(format!(
-                                        "SOTA_{}_{}.csv",
-                                        self.activator_call,
-                                        self.summit_ref.replace('/', "_")
-                                    ))
-                                    .add_filter("SOTA CSV File", &["csv"])
-                                    .save_file()
-                                {
-                                    match std::fs::write(&path, csv_content) {
-                                        Ok(()) => {
-                                            self.status = Some(
-                                                Msg::new(key::SOTA_SAVED_QSOS)
-                                                    .arg("count", filtered.len())
-                                                    .arg("path", path.display().to_string())
-                                                    .text(lang),
-                                            );
-                                        }
-                                        Err(e) => {
-                                            self.status = Some(
-                                                Msg::new(key::SOTA_ERR_SAVE_FILE)
-                                                    .arg("err", &e)
-                                                    .text(lang),
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                self.status = Some(e.msg().text(lang));
-                            }
-                        }
+                        export_request = Some(SotaExportRequest {
+                            activator_call: self.activator_call.clone(),
+                            summit_ref: self.summit_ref.clone(),
+                            filter_today_only: self.filter_today_only,
+                        });
                     }
 
                     if ui
@@ -171,5 +131,6 @@ impl SotaDialog {
         if close_requested || !open {
             self.is_open = false;
         }
+        export_request
     }
 }

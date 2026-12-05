@@ -934,7 +934,10 @@ impl AdifEngine {
             return ("DIGITALVOICE".to_string(), Some(submode));
         }
         if PSK.contains(&upper.as_str()) {
-            return ("PSK".to_string(), Some(upper));
+            let canonical_sub = upper
+                .strip_prefix("BPSK")
+                .map_or(upper.clone(), |rate| format!("PSK{rate}"));
+            return ("PSK".to_string(), Some(canonical_sub));
         }
         if upper == "PCW" {
             return ("CW".to_string(), Some("PCW".to_string()));
@@ -1198,6 +1201,26 @@ impl AdifEngine {
             "    <PROGRAMVERSION>{}</PROGRAMVERSION>",
             env!("CARGO_PKG_VERSION")
         )?;
+        let has_pga = qsos.iter().any(|q| q.pga_ref.is_some());
+        let has_qsl_mgr = qsos.iter().any(|q| q.qsl_manager.is_some());
+        if has_pga || has_qsl_mgr {
+            writeln!(writer, "    <USERDEFS>")?;
+            let mut field_id = 1usize;
+            if has_pga {
+                writeln!(
+                    writer,
+                    "      <USERDEF FIELDID=\"{field_id}\" TYPE=\"S\">PGA_REF</USERDEF>"
+                )?;
+                field_id += 1;
+            }
+            if has_qsl_mgr {
+                writeln!(
+                    writer,
+                    "      <USERDEF FIELDID=\"{field_id}\" TYPE=\"S\">QSL_VIA_MANAGER</USERDEF>"
+                )?;
+            }
+            writeln!(writer, "    </USERDEFS>")?;
+        }
         writeln!(writer, "  </HEADER>")?;
         writeln!(writer, "  <RECORDS>")?;
 
@@ -1205,7 +1228,15 @@ impl AdifEngine {
             writeln!(writer, "    <RECORD>")?;
             let fields = Self::qso_fields(q);
             for (tag, val) in &fields {
-                Self::write_xml_field(&mut writer, tag, val)?;
+                if *tag == "PGA_REF" || *tag == "QSL_VIA_MANAGER" {
+                    writeln!(
+                        writer,
+                        "      <USERDEF FIELDNAME=\"{tag}\">{}</USERDEF>",
+                        xml_escape(val)
+                    )?;
+                } else {
+                    Self::write_xml_field(&mut writer, tag, val)?;
+                }
             }
             // M-01: pola bez własnej kolumny (`qso_extra`), jak w eksporcie ADI.
             for (tag, val) in &q.extra_fields {
@@ -2202,5 +2233,56 @@ mod s17f_tests {
             adif_online.contains("<USERDEF2:15:S>QSL_VIA_MANAGER"),
             "{adif_online}"
         );
+    }
+
+    #[test]
+    fn adx_emits_userdef_header_and_record_for_pga_and_qsl_manager() {
+        let mut q = QsoRecord::default();
+        q.callsign = "SP6INA".to_string();
+        q.band = "20m".to_string();
+        q.mode = "BPSK31".to_string();
+        q.qso_date = "2026-05-01".to_string();
+        q.time_on = "12:00:00".to_string();
+        q.pga_ref = Some("WR01".to_string());
+        q.qsl_manager = Some("SP6MGR".to_string());
+
+        let xml = export_adx(&[q]);
+        assert!(
+            xml.contains("<USERDEF FIELDID=\"1\" TYPE=\"S\">PGA_REF</USERDEF>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<USERDEF FIELDID=\"2\" TYPE=\"S\">QSL_VIA_MANAGER</USERDEF>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<USERDEF FIELDNAME=\"PGA_REF\">WR01</USERDEF>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<USERDEF FIELDNAME=\"QSL_VIA_MANAGER\">SP6MGR</USERDEF>"),
+            "{xml}"
+        );
+        assert!(!xml.contains("<PGA_REF>"), "{xml}");
+        assert!(!xml.contains("<QSL_VIA_MANAGER>"), "{xml}");
+        assert!(xml.contains("<MODE>PSK</MODE>"), "{xml}");
+        assert!(xml.contains("<SUBMODE>PSK31</SUBMODE>"), "{xml}");
+    }
+
+    #[test]
+    fn canonical_export_mode_normalizes_bpsk_variants() {
+        for (input, expected) in [
+            ("BPSK31", "PSK31"),
+            ("BPSK63", "PSK63"),
+            ("BPSK125", "PSK125"),
+            ("BPSK250", "PSK250"),
+            ("BPSK500", "PSK500"),
+            ("BPSK1000", "PSK1000"),
+            ("BPSK1250", "PSK1250"),
+        ] {
+            let (mode, sub) = AdifEngine::canonical_export_mode(input, None);
+            assert_eq!(mode, "PSK", "{input}");
+            assert_eq!(sub.as_deref(), Some(expected), "{input}");
+        }
     }
 }
