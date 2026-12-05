@@ -121,6 +121,12 @@ releases.
 
 ### Changed
 
+- Cabrillo export rejects the multi-transmitter categories `TWO` and `UNLIMITED` with
+  `UnsupportedContestCategory` (fail-closed): QSO lines carry no per-QSO transmitter ID
+  (`0`/`1`), so such a log cannot be written correctly.
+- `POST /api/v1/rig` returns `502 Bad Gateway` when a CAT command (frequency, mode, VFO or
+  split) fails and leaves the rig state reported by the API unchanged; CAT errors are no
+  longer ignored behind a `200` response.
 - Heavy PDF/GPX export serialization and post-save upload queue persistence run off the UI
   thread, and Mini HUD window geometry saves are debounced.
 - Adjusted `OperatorDark` (`accent_alt`, `vfo_b`) and `Daylight` (`info`) palette tokens to
@@ -262,8 +268,8 @@ releases.
   `All Asian DX`, and 2-digit year in `EU HF Championship`; `ContestCacheKey` tracks
   `my_itu_zone` for live IARU HF rescoring; `CQ WPX Contest (SSB)` is selectable alongside
   `CQ WPX Contest (CW)`.
-- Cabrillo export fails on an unknown band, validates contest modes, accepts the full
-  transmitter category list, emits the full `CATEGORY-BAND` list, uses 13/6-character
+- Cabrillo export fails on an unknown band, validates contest modes, accepts the
+  single-transmitter categories (`ONE`, `LIMITED`, `SWL`), emits the full `CATEGORY-BAND` list, uses 13/6-character
   columns and normalizes phone reports to `59` while keeping `599` for CW/RY/DG.
 - HamQTH solar data and the retired SOTAwatch spot endpoint are disabled with explicit
   unavailable/retired feedback in the UI instead of fabricated or empty results.
