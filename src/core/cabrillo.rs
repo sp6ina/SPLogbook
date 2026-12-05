@@ -1336,7 +1336,7 @@ mod tests {
     }
 
     #[test]
-    fn cabrillo_two_transmitters_is_accepted() {
+    fn cabrillo_two_transmitters_is_rejected_without_tx_id() {
         let qsos = vec![sample_qso("W1AW", "20m", "CW", "599", "599")];
         let input = CabrilloInput {
             contest_name: "CQ WPX CW",
@@ -1349,12 +1349,20 @@ mod tests {
             transmitter_category: Some(CabrilloTransmitterCategory::Two),
             operator_category: None,
         };
-        let text = build(&input).expect("TWO is a valid Cabrillo 3.0 category");
-        assert!(text.contains("CATEGORY-TRANSMITTER: TWO\n"), "{text}");
+        // Brak kolumny TX ID (0/1) per QSO: kategoria wielonadajnikowa jest fail-closed.
+        let result = build(&input);
+        assert!(
+            matches!(
+                &result,
+                Err(ContestError::UnsupportedContestCategory(msg))
+                    if msg.contains("CATEGORY-TRANSMITTER: TWO ")
+            ),
+            "{result:?}"
+        );
     }
 
     #[test]
-    fn cabrillo_unlimited_transmitters_is_accepted() {
+    fn cabrillo_unlimited_transmitters_is_rejected_without_tx_id() {
         let qsos = vec![sample_qso("W1AW", "20m", "CW", "599", "599")];
         let input = CabrilloInput {
             contest_name: "CQ WW CW",
@@ -1367,8 +1375,16 @@ mod tests {
             transmitter_category: Some(CabrilloTransmitterCategory::Unlimited),
             operator_category: None,
         };
-        let text = build(&input).expect("UNLIMITED is a valid Cabrillo 3.0 category");
-        assert!(text.contains("CATEGORY-TRANSMITTER: UNLIMITED\n"), "{text}");
+        // Brak kolumny TX ID (0/1) per QSO: kategoria wielonadajnikowa jest fail-closed.
+        let result = build(&input);
+        assert!(
+            matches!(
+                &result,
+                Err(ContestError::UnsupportedContestCategory(msg))
+                    if msg.contains("CATEGORY-TRANSMITTER: UNLIMITED ")
+            ),
+            "{result:?}"
+        );
     }
 
     #[test]
