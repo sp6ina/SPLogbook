@@ -757,9 +757,10 @@ fn render_tab_wae(ui: &mut egui::Ui, awards: &crate::core::awards::AwardsEngine,
                 .color(palette.accent),
         );
 
-        let worked = awards.worked_wae.len();
-        let confirmed = awards.confirmed_wae.len();
-        let total = crate::core::awards::WAE_EUROPEAN_ENTITIES.len();
+        let worked = awards.wae_worked_count();
+        let confirmed = awards.wae_confirmed_count();
+        let total = crate::core::awards::WAE_EUROPEAN_ENTITIES.len()
+            + crate::core::awards::WAE_EUROPEAN_EXTRA_ENTITIES.len();
 
         ui.horizontal(|ui| {
             ui.colored_label(

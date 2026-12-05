@@ -664,6 +664,9 @@ pub fn calculate_score(
     my_dxcc: u32,
     my_cqzone: u8,
 ) -> (u32, u32, u32) {
+    if !score_rule_verified(rule.name) {
+        return (0, 0, 0);
+    }
     (rule.scoring_fn)(qsos, my_dxcc, my_cqzone)
 }
 
@@ -1104,15 +1107,8 @@ pub fn score_sp_dx(qsos: &[QsoRecord], my_dxcc: u32, _my_cqzone: u8) -> (u32, u3
                 pts += 3;
             }
 
-            if let Some(dxcc) = q.dxcc {
-                if dxcc != 269 {
-                    mults.insert(format!("{}:D{}", q.band, dxcc));
-                }
-            } else {
-                let pfx = crate::core::prefix::extract_wpx_prefix(&q.callsign);
-                if !pfx.is_empty() {
-                    mults.insert(format!("{}:P_{}", q.band, pfx));
-                }
+            if let Some(dxcc) = q.dxcc.filter(|&d| d > 0 && d != 269) {
+                mults.insert(format!("{}:D{}", q.band, dxcc));
             }
         } else {
             if !their_is_sp {
@@ -1163,10 +1159,30 @@ fn station_continent(my_dxcc: u32, my_cqzone: u8) -> &'static str {
         269 | 230 | 288 | 281 | 21 | 287 | 251 | 248 | 206 | 279 | 259 => "EU",
         291 | 1 | 6 => "NA",
         110 => "OC",
-        339 | 390 => "AS",
+        215 | 336 | 339 | 342 | 354 | 384 | 390 => "AS",
         29 | 32 => "AF",
         _ => cqzone_to_continent(my_cqzone),
     }
+}
+
+/// Prefiksy stacji azjatyckich w strefie CQ 20 (która obejmuje zarówno EU, jak i AS).
+fn is_cq_zone_20_asian_callsign(callsign: &str) -> bool {
+    let upper = callsign.trim().to_ascii_uppercase();
+    const ASIAN_Z20_PREFIXES: &[&str] = &[
+        "4X", "4Z", "5B", "C4", "H2", "P3", "OD", "JY", "YK", "E4",
+    ];
+    if ASIAN_Z20_PREFIXES.iter().any(|p| upper.starts_with(p)) {
+        return true;
+    }
+    // Turcja (TA/TB/TC/YM): okręg 1 to europejska część (TA1), pozostałe okręgi to Azja.
+    for p in ["TA", "TB", "TC", "YM"] {
+        if let Some(rest) = upper.strip_prefix(p)
+            && !rest.starts_with('1')
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Kontynent korespondenta z rekordu QSO (z awaryjnym mapowaniem ze strefy CQ).
@@ -1191,6 +1207,12 @@ fn qso_continent(q: &QsoRecord) -> &'static str {
         if up.eq_ignore_ascii_case("OC") {
             return "OC";
         }
+        if up.eq_ignore_ascii_case("AN") {
+            return "AN";
+        }
+    }
+    if q.cqz == Some(20) && is_cq_zone_20_asian_callsign(&q.callsign) {
+        return "AS";
     }
     q.cqz.map_or("EU", |z| cqzone_to_continent(z as u8))
 }
@@ -1594,7 +1616,13 @@ fn iaru_mult(q: &QsoRecord) -> Option<IaruMult> {
             .filter(|z| (1..=90).contains(z))
             .map(IaruMult::Zone);
     }
-    Some(IaruMult::Hq(token))
+    let is_official_iaru = matches!(token.as_str(), "AC" | "R1" | "R2" | "R3");
+    let is_hq_abbrev =
+        (2..=6).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_uppercase());
+    if is_official_iaru || is_hq_abbrev {
+        return Some(IaruMult::Hq(token));
+    }
+    None
 }
 
 /// Etykieta mnożnika IARU HF do macierzy mnożników: strefa `08` albo skrót HQ.
@@ -1630,6 +1658,9 @@ pub fn score_iaru_hf(
     my_continent: &str,
     continent_of: impl Fn(&QsoRecord) -> Option<String>,
 ) -> (u32, u32, u32) {
+    if my_ituz == 0 {
+        log::warn!("IARU HF scoring called with itu_zone == 0; own-zone 1-pt rule cannot match");
+    }
     // Kolejność kanoniczna (B-12): przy powtórzonej stacji liczy się najwcześniejsze QSO,
     // niezależnie od kolejności bufora (okno zawodów sortuje od najnowszego).
     let mut ordered: Vec<&QsoRecord> = qsos.iter().collect();
@@ -4282,5 +4313,51 @@ mod s17f_tests {
         assert!(!detect_duplicate(rule("IARU HF Championship"), &cw, &log));
         let other_band = QsoRecord::new("DL1ABC", "40m", "SSB");
         assert!(!detect_duplicate(rule("SP DX Contest"), &other_band, &log));
+    }
+
+    #[test]
+    fn cq_zone_20_asian_stations_and_antarctica_continent_preserved() {
+        for call in ["4X1ABC", "5B4XYZ", "OD5ZZ", "JY9FC"] {
+            let mut q = QsoRecord::new(call, "20m", "CW");
+            q.cqz = Some(20);
+            assert_eq!(qso_continent(&q), "AS", "{call} in CQ zone 20 must be AS");
+        }
+        let mut q_an = QsoRecord::new("DP0GVN", "20m", "CW");
+        q_an.continent = Some("AN".to_string());
+        assert_eq!(qso_continent(&q_an), "AN");
+    }
+
+    #[test]
+    fn sp_dx_unknown_dxcc_gives_no_multiplier() {
+        let mut q = QsoRecord::new("W1AW", "20m", "CW");
+        q.dxcc = None;
+        q.continent = Some("NA".to_string());
+        let (pts, mults, total) = score_sp_dx(&[q], 269, 15);
+        assert_eq!(pts, 3);
+        assert_eq!(mults, 0);
+        assert_eq!(total, 0);
+    }
+
+    #[test]
+    fn iaru_hf_validates_hq_tokens() {
+        let mut valid_hq = QsoRecord::new("SN0HQ", "20m", "CW");
+        valid_hq.srx_string = Some("PZK".to_string());
+        assert_eq!(iaru_mult_label(&valid_hq), Some("PZK".to_string()));
+
+        let mut valid_r1 = QsoRecord::new("NU1AW", "20m", "CW");
+        valid_r1.srx_string = Some("R1".to_string());
+        assert_eq!(iaru_mult_label(&valid_r1), Some("R1".to_string()));
+
+        let mut invalid_hq = QsoRecord::new("XX1XX", "20m", "CW");
+        invalid_hq.srx_string = Some("A".to_string());
+        assert_eq!(iaru_mult_label(&invalid_hq), None);
+
+        let mut invalid_long = QsoRecord::new("XX1XX", "20m", "CW");
+        invalid_long.srx_string = Some("TOOLONGHQ".to_string());
+        assert_eq!(iaru_mult_label(&invalid_long), None);
+
+        let mut invalid_mixed = QsoRecord::new("XX1XX", "20m", "CW");
+        invalid_mixed.srx_string = Some("HQ1".to_string());
+        assert_eq!(iaru_mult_label(&invalid_mixed), None);
     }
 }

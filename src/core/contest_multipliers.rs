@@ -110,6 +110,7 @@ pub fn normalize_hb_canton(raw: &str) -> Option<&'static str> {
 }
 
 /// Ekstrahuje pierwszą literę dystryktu DOK dla Worked All Germany (`A..I, K..P, R..Y, Z, J`).
+/// Dla Sonder-DOK zaczynających się od cyfry (np. `50WAG`) bierze pierwszą literę ASCII.
 /// Jawnie odrzuca `NM` (non-member daje ważne QSO punktowe, ale 0 mnożników).
 pub fn extract_wag_dok_district(raw: &str) -> Option<char> {
     let token = raw.trim().to_ascii_uppercase();
@@ -119,7 +120,7 @@ pub fn extract_wag_dok_district(raw: &str) -> Option<char> {
     if token.len() < 2 || !token.chars().all(|c| c.is_ascii_alphanumeric()) {
         return None;
     }
-    let first = token.chars().next()?;
+    let first = token.chars().find(char::is_ascii_alphabetic)?;
     if WAG_DOK_DISTRICTS.contains(&first) {
         Some(first)
     } else {
@@ -149,6 +150,24 @@ pub fn normalize_wae_primary(primary: &str) -> Option<&'static str> {
     }
 }
 
+/// Wykrywa jedną z 6 dodatkowych encji WAE z preferencją dopasowania z `cty.dat`
+/// (`CtyMatch.wae_only`), a przy jego braku z bezpiecznego dopasowania prefiksów.
+pub fn detect_wae_entity_with_cty(
+    callsign: &str,
+    cty: Option<&crate::core::reference::cty::CtyData>,
+) -> Option<&'static str> {
+    let upper = callsign.trim().to_ascii_uppercase();
+    if upper.is_empty() {
+        return None;
+    }
+    if let Some(db) = cty
+        && let Some(m) = db.resolve(&upper, &upper)
+    {
+        return wae_entity_from_cty_match(&m);
+    }
+    detect_wae_entity(&upper)
+}
+
 /// Wykrywa jedną z 6 dodatkowych encji WAE na podstawie znaku wywoławczego QSO.
 /// Używane w zawodach obsługujących listę WAE (CQ WW, CQ WW RTTY, CQ 160m, Ukrainian DX).
 pub fn detect_wae_entity(callsign: &str) -> Option<&'static str> {
@@ -156,11 +175,20 @@ pub fn detect_wae_entity(callsign: &str) -> Option<&'static str> {
     if upper.is_empty() {
         return None;
     }
-    // Jawne znaczniki łamane (np. GM/S, JW/B, IT9/..., IG9/..., IH9/..., TA1/...)
-    if upper.contains("GM/S") || upper.starts_with("GZ") || upper.starts_with("MZ") {
+    // Jawne znaczniki łamane — tylko pełny token `GM/S`, nigdy prefiks `GM/SP6...`
+    if upper == "GM/S"
+        || upper.starts_with("GM/S/")
+        || upper.ends_with("/GM/S")
+        || upper.starts_with("GZ")
+        || upper.starts_with("MZ")
+    {
         return Some("GM/S");
     }
-    if upper.contains("JW/B") || upper == "JW7QIA" {
+    if upper == "JW/B"
+        || upper.starts_with("JW/B/")
+        || upper.ends_with("/JW/B")
+        || upper == "JW7QIA"
+    {
         return Some("JW/B");
     }
     if upper == "4U1V"
@@ -175,11 +203,17 @@ pub fn detect_wae_entity(callsign: &str) -> Option<&'static str> {
             return Some("IG9");
         }
         if part.starts_with("IT9")
+            || part.starts_with("IB9")
+            || part.starts_with("IC9")
+            || part.starts_with("ID9")
+            || part.starts_with("IE9")
             || part.starts_with("IF9")
-            || part.starts_with("IR9")
-            || part.starts_with("IO9")
             || part.starts_with("II9")
+            || part.starts_with("IO9")
             || part.starts_with("IQ9")
+            || part.starts_with("IR9")
+            || part.starts_with("IU9")
+            || part.starts_with("IW9")
             || part.starts_with("IY9")
         {
             return Some("IT9");
@@ -294,4 +328,36 @@ pub fn extract_exchange_token<T>(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wae_detection_handles_sicily_iw9_iu9_and_does_not_misclassify_gm_portable() {
+        assert_eq!(detect_wae_entity("IW9ABC"), Some("IT9"));
+        assert_eq!(detect_wae_entity("IU9XYZ"), Some("IT9"));
+        assert_eq!(detect_wae_entity("GM/SP6INA"), None);
+        assert_eq!(detect_wae_entity("GM/S"), Some("GM/S"));
+        assert_eq!(detect_wae_entity("GZ0ABC"), Some("GM/S"));
+    }
+
+    #[test]
+    fn wae_detection_prefers_cty_dat_match() {
+        let dat = "Sicily:                   15:  28:  EU:   37.50:   -14.00:    -1.0:  *IT9:\n    IT9,IW9,IU9;\nScotland:                 14:  27:  EU:   56.00:     4.00:     0.0:  GM:\n    GM;\n";
+        let cty = crate::core::reference::cty::CtyData::parse(dat).unwrap();
+        assert_eq!(detect_wae_entity_with_cty("IW9ABC", Some(&cty)), Some("IT9"));
+        assert_eq!(detect_wae_entity_with_cty("IU9XYZ", Some(&cty)), Some("IT9"));
+        assert_eq!(detect_wae_entity_with_cty("GM/SP6INA", Some(&cty)), None);
+    }
+
+    #[test]
+    fn wag_sonder_dok_with_leading_digits_extracts_first_ascii_letter() {
+        assert_eq!(extract_wag_dok_district("50WAG"), Some('W'));
+        assert_eq!(extract_wag_dok_district("75DARC"), Some('D'));
+        assert_eq!(extract_wag_dok_district("B01"), Some('B'));
+        assert_eq!(extract_wag_dok_district("NM"), None);
+        assert_eq!(extract_wag_dok_district("1234"), None);
+    }
 }

@@ -13,8 +13,60 @@ pub const US_STATES: [&str; 50] = [
     "WV", "WY",
 ];
 
-/// Kontynenty w programie WAC (Worked All Continents)
-pub const CONTINENTS: [&str; 7] = ["AF", "AN", "AS", "EU", "NA", "OC", "SA"];
+/// 6 kontynentów w programie WAC (Worked All Continents — Antarktyda `AN` nie należy do WAC).
+pub const CONTINENTS: [&str; 6] = ["AF", "AS", "EU", "NA", "OC", "SA"];
+
+/// 5 dodatkowych europejskich encji WAE poza listą DXCC (DARC WAE Award).
+pub const WAE_EUROPEAN_EXTRA_ENTITIES: [&str; 5] = ["4U1V", "GM/S", "IT9", "JW/B", "TA1"];
+
+/// Czy łączność kwalifikuje się do dyplomu ARRL VUCC (pasma ≥ 50 MHz / 6m i wyżej lub satelity SAT).
+pub fn is_vucc_eligible(band: &str, prop_mode: Option<&str>) -> bool {
+    if prop_mode.is_some_and(|p| p.trim().eq_ignore_ascii_case("SAT")) {
+        return true;
+    }
+    matches!(
+        band.trim().to_ascii_lowercase().as_str(),
+        "6m" | "4m"
+            | "2m"
+            | "1.25m"
+            | "70cm"
+            | "33cm"
+            | "23cm"
+            | "13cm"
+            | "9cm"
+            | "6cm"
+            | "3cm"
+            | "1.25cm"
+            | "6mm"
+            | "4mm"
+            | "2.5mm"
+            | "2mm"
+            | "1mm"
+            | "submm"
+    )
+}
+
+/// Klucz pasma dla dyplomu VUCC (per pasmo lub `SAT`).
+fn vucc_band_key(band: &str, prop_mode: Option<&str>) -> String {
+    if prop_mode.is_some_and(|p| p.trim().eq_ignore_ascii_case("SAT")) {
+        "SAT".to_string()
+    } else {
+        band.trim().to_ascii_lowercase()
+    }
+}
+
+/// Normalizuje stan USA dla dyplomu ARRL WAS: wymaga DXCC USA (`291`, `6`, `110`)
+/// oraz mapuje `DC` (District of Columbia) na `MD` (Maryland) zgodnie z regulaminem WAS.
+pub fn normalize_was_state(state: &str, dxcc: Option<u32>) -> Option<String> {
+    if !matches!(dxcc, Some(291 | 6 | 110)) {
+        return None;
+    }
+    let clean = state.trim().to_ascii_uppercase();
+    let mapped = if clean == "DC" { "MD" } else { clean.as_str() };
+    US_STATES
+        .contains(&mapped)
+        .then(|| mapped.to_string())
+}
 
 /// Status łączności względem dyplomów (do podświetleń i alarmów w locie)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,6 +233,7 @@ pub struct AwardsEngine {
     pub confirmed_wac: HashSet<String>,
     pub worked_wpx: HashSet<String>,
     pub worked_vucc: HashSet<String>,
+    pub worked_vucc_band: HashSet<(String, String)>,
     pub worked_iota: HashSet<String>,
     pub worked_sota: HashSet<String>,
     pub worked_pota: HashSet<String>,
@@ -190,6 +243,8 @@ pub struct AwardsEngine {
     pub confirmed_sp_districts: HashSet<String>,
     pub worked_wae: HashSet<u32>,
     pub confirmed_wae: HashSet<u32>,
+    pub worked_wae_extra: HashSet<String>,
+    pub confirmed_wae_extra: HashSet<String>,
     pub worked_wwff: HashSet<String>,
     pub confirmed_wwff: HashSet<String>,
     pub worked_rda: HashSet<String>,
@@ -238,6 +293,7 @@ impl AwardsEngine {
             confirmed_wac: HashSet::new(),
             worked_wpx: HashSet::new(),
             worked_vucc: HashSet::new(),
+            worked_vucc_band: HashSet::new(),
             worked_iota: HashSet::new(),
             worked_sota: HashSet::new(),
             worked_pota: HashSet::new(),
@@ -246,6 +302,8 @@ impl AwardsEngine {
             confirmed_sp_districts: HashSet::new(),
             worked_wae: HashSet::new(),
             confirmed_wae: HashSet::new(),
+            worked_wae_extra: HashSet::new(),
+            confirmed_wae_extra: HashSet::new(),
             worked_wwff: HashSet::new(),
             confirmed_wwff: HashSet::new(),
             worked_rda: HashSet::new(),
@@ -285,8 +343,10 @@ impl AwardsEngine {
             }
         }
 
-        let is_confirmed =
-            qso.qsl_rcvd == "Y" || qso.lotw_qsl_rcvd == "Y" || qso.eqsl_qsl_rcvd == "Y";
+        // Potwierdzenia honorowane przez ARRL/CQ/DARC (karta QSL lub LoTW — bez eQSL)
+        let is_arrl_cq_confirmed = qso.qsl_rcvd == "Y" || qso.lotw_qsl_rcvd == "Y";
+        // Potwierdzenia ogólne (w tym eQSL dla programów terenowych/lokalnych)
+        let is_any_confirmed = is_arrl_cq_confirmed || qso.eqsl_qsl_rcvd == "Y";
 
         let wpx = crate::core::prefix::extract_wpx_prefix(&qso.callsign);
         if !wpx.is_empty() {
@@ -299,7 +359,7 @@ impl AwardsEngine {
                     band: qso.band.clone(),
                     mode: qso.mode.clone(),
                     qso_date: qso.qso_date.clone(),
-                    is_confirmed,
+                    is_confirmed: is_arrl_cq_confirmed,
                 });
         }
 
@@ -315,17 +375,22 @@ impl AwardsEngine {
                         band: qso.band.clone(),
                         mode: qso.mode.clone(),
                         qso_date: qso.qso_date.clone(),
-                        is_confirmed,
+                        is_confirmed: is_arrl_cq_confirmed,
                     });
             }
         }
 
-        if let Some(ref g) = qso.gridsquare {
+        if is_vucc_eligible(&qso.band, qso.prop_mode.as_deref())
+            && let Some(ref g) = qso.gridsquare
+        {
             let g_clean = g.trim().to_uppercase();
             if g_clean.is_ascii() && g_clean.len() >= 4 {
                 let grid4 = g_clean[..4].to_string();
+                let band_key = vucc_band_key(&qso.band, qso.prop_mode.as_deref());
+                self.worked_vucc_band.insert((band_key.clone(), grid4.clone()));
+                self.worked_vucc.insert(grid4.clone());
                 self.details_vucc
-                    .entry(grid4.clone())
+                    .entry(format!("{band_key}:{grid4}"))
                     .or_default()
                     .push(AwardWorkedRecord {
                         key: grid4,
@@ -333,7 +398,7 @@ impl AwardsEngine {
                         band: qso.band.clone(),
                         mode: qso.mode.clone(),
                         qso_date: qso.qso_date.clone(),
-                        is_confirmed,
+                        is_confirmed: is_arrl_cq_confirmed,
                     });
             }
         }
@@ -350,14 +415,14 @@ impl AwardsEngine {
                         band: qso.band.clone(),
                         mode: qso.mode.clone(),
                         qso_date: qso.qso_date.clone(),
-                        is_confirmed,
+                        is_confirmed: is_any_confirmed,
                     });
             }
         }
 
         if let Some(ref p) = qso.pota_ref {
-            let p_clean = p.trim().to_uppercase();
-            if !p_clean.is_empty() {
+            for token in crate::core::award_refs::split_reference_list(p) {
+                let p_clean = token.to_ascii_uppercase();
                 self.details_pota
                     .entry(p_clean.clone())
                     .or_default()
@@ -367,7 +432,7 @@ impl AwardsEngine {
                         band: qso.band.clone(),
                         mode: qso.mode.clone(),
                         qso_date: qso.qso_date.clone(),
-                        is_confirmed,
+                        is_confirmed: is_any_confirmed,
                     });
             }
         }
@@ -384,30 +449,48 @@ impl AwardsEngine {
                         band: qso.band.clone(),
                         mode: qso.mode.clone(),
                         qso_date: qso.qso_date.clone(),
-                        is_confirmed,
+                        is_confirmed: is_any_confirmed,
                     });
             }
         }
 
-        // Detekcja i rejestracja referencji WWFF oraz RDA z komentarza i dedykowanych pól
+        // Detekcja i rejestracja referencji WWFF oraz RDA z dedykowanych pól i komentarza
+        if let Some(ref wwff_field) = qso.wwff_ref {
+            for token in crate::core::award_refs::split_reference_list(wwff_field) {
+                self.register_wwff(&token, is_any_confirmed);
+            }
+        }
         if let Some(ref comment) = qso.comment {
             if let Some(wwff) = extract_wwff_reference(comment) {
-                self.register_wwff(&wwff, is_confirmed);
+                self.register_wwff(&wwff, is_any_confirmed);
             }
             if let Some(rda) = extract_rda_reference(comment) {
-                self.register_rda(&rda, is_confirmed);
+                self.register_rda(&rda, is_any_confirmed);
             }
         }
         if let Some(ref pota) = qso.pota_ref
             && let Some(wwff) = extract_wwff_reference(pota)
         {
-            self.register_wwff(&wwff, is_confirmed);
+            self.register_wwff(&wwff, is_any_confirmed);
         }
         if let Some(ref state) = qso.state
             && let Some(rda) = extract_rda_reference(state)
         {
-            self.register_rda(&rda, is_confirmed);
+            self.register_rda(&rda, is_any_confirmed);
         }
+
+        if let Some(district) = extract_sp_district(&qso.callsign.to_uppercase()) {
+            self.worked_sp_districts.insert(district.clone());
+            if is_any_confirmed {
+                self.confirmed_sp_districts.insert(district);
+            }
+        }
+
+        let vucc_grid = if is_vucc_eligible(&qso.band, qso.prop_mode.as_deref()) {
+            qso.gridsquare.as_deref()
+        } else {
+            None
+        };
 
         self.register_qso_full(
             &qso.callsign,
@@ -419,10 +502,10 @@ impl AwardsEngine {
             qso.state.as_deref(),
             qso.continent.as_deref(),
             qso.iota.as_deref(),
-            qso.gridsquare.as_deref(),
+            vucc_grid,
             qso.sota_ref.as_deref(),
             qso.pota_ref.as_deref(),
-            is_confirmed,
+            is_arrl_cq_confirmed,
         );
     }
 
@@ -465,7 +548,7 @@ impl AwardsEngine {
 
         if let Some(dxcc_id) = dxcc {
             self.worked_dxcc_all.insert(dxcc_id);
-            self.worked_dxcc_band.insert((dxcc_id, band));
+            self.worked_dxcc_band.insert((dxcc_id, band.clone()));
             self.worked_dxcc_mode.insert((dxcc_id, mode));
             if is_confirmed {
                 self.confirmed_dxcc.insert(dxcc_id);
@@ -481,13 +564,12 @@ impl AwardsEngine {
             }
         }
 
-        if let Some(st) = state {
-            let st_clean = st.trim().to_uppercase();
-            if US_STATES.contains(&st_clean.as_str()) {
-                self.worked_was.insert(st_clean.clone());
-                if is_confirmed {
-                    self.confirmed_was.insert(st_clean);
-                }
+        if let Some(st) = state
+            && let Some(mapped) = normalize_was_state(st, dxcc)
+        {
+            self.worked_was.insert(mapped.clone());
+            if is_confirmed {
+                self.confirmed_was.insert(mapped);
             }
         }
 
@@ -508,10 +590,14 @@ impl AwardsEngine {
             }
         }
 
-        if let Some(grid) = gridsquare {
+        if is_vucc_eligible(&band, None)
+            && let Some(grid) = gridsquare
+        {
             let g_clean = grid.trim().to_uppercase();
             if g_clean.is_ascii() && g_clean.len() >= 4 {
                 let grid4 = g_clean[..4].to_string();
+                let band_key = vucc_band_key(&band, None);
+                self.worked_vucc_band.insert((band_key, grid4.clone()));
                 self.worked_vucc.insert(grid4);
             }
         }
@@ -524,9 +610,8 @@ impl AwardsEngine {
         }
 
         if let Some(p) = pota {
-            let p_clean = p.trim().to_uppercase();
-            if !p_clean.is_empty() {
-                self.worked_pota.insert(p_clean);
+            for token in crate::core::award_refs::split_reference_list(p) {
+                self.worked_pota.insert(token.to_ascii_uppercase());
             }
         }
 
@@ -549,7 +634,14 @@ impl AwardsEngine {
             }
         }
 
-        if let Some(d) = dxcc
+        if let Some(wae_extra) = crate::core::contest_multipliers::detect_wae_entity(&call)
+            && WAE_EUROPEAN_EXTRA_ENTITIES.contains(&wae_extra)
+        {
+            self.worked_wae_extra.insert(wae_extra.to_string());
+            if is_confirmed {
+                self.confirmed_wae_extra.insert(wae_extra.to_string());
+            }
+        } else if let Some(d) = dxcc
             && WAE_EUROPEAN_ENTITIES.contains(&d)
         {
             self.worked_wae.insert(d);
@@ -557,6 +649,16 @@ impl AwardsEngine {
                 self.confirmed_wae.insert(d);
             }
         }
+    }
+
+    /// Łączna liczba zaliczonych europejskich encji WAE (DXCC + 5 encji WAE-only).
+    pub fn wae_worked_count(&self) -> usize {
+        self.worked_wae.len() + self.worked_wae_extra.len()
+    }
+
+    /// Łączna liczba potwierdzonych europejskich encji WAE (DXCC + 5 encji WAE-only).
+    pub fn wae_confirmed_count(&self) -> usize {
+        self.confirmed_wae.len() + self.confirmed_wae_extra.len()
     }
 
     /// Rejestruje zaliczoną referencję programu WWFF (World Wide Flora and Fauna)
@@ -650,10 +752,8 @@ impl AwardsEngine {
         };
 
         let is_new_was = match state {
-            Some(st) => {
-                let st_clean = st.trim().to_uppercase();
-                US_STATES.contains(&st_clean.as_str()) && !self.worked_was.contains(&st_clean)
-            }
+            Some(st) => normalize_was_state(st, dxcc)
+                .is_some_and(|mapped| !self.worked_was.contains(&mapped)),
             None => false,
         };
 
@@ -944,12 +1044,22 @@ mod tests {
         let engine = AwardsEngine::new();
         assert!(
             !engine
-                .check_status_full("X", "20m", "SSB", None, None, None, Some("ZZ"), None, None)
+                .check_status_full("X", "20m", "SSB", Some(291), None, None, Some("ZZ"), None, None)
+                .is_new_was
+        );
+        assert!(
+            !engine
+                .check_status_full("X", "20m", "SSB", Some(269), None, None, Some("CA"), None, None)
                 .is_new_was
         );
         assert!(
             engine
-                .check_status_full("X", "20m", "SSB", None, None, None, Some("CA"), None, None)
+                .check_status_full("W1AW", "20m", "SSB", Some(291), None, None, Some("CA"), None, None)
+                .is_new_was
+        );
+        assert!(
+            engine
+                .check_status_full("W3DC", "20m", "SSB", Some(291), None, None, Some("DC"), None, None)
                 .is_new_was
         );
         assert!(
@@ -958,9 +1068,100 @@ mod tests {
                 .is_new_wac
         );
         assert!(
+            !engine
+                .check_status_full("KC4AAA", "20m", "SSB", None, None, None, None, Some("AN"), None)
+                .is_new_wac
+        );
+        assert!(
             engine
                 .check_status_full("X", "20m", "SSB", None, None, None, None, Some("EU"), None)
                 .is_new_wac
         );
+    }
+
+    #[test]
+    fn awards_rules_wwff_vucc_was_wac_eqsl_wae_and_pota_list() {
+        let mut engine = AwardsEngine::new();
+
+        // 1. WWFF z dedykowanego pola wwff_ref
+        let mut q_wwff = QsoRecord::new("SP6FF", "40m", "CW");
+        q_wwff.wwff_ref = Some("SPFF-0123".to_string());
+        q_wwff.eqsl_qsl_rcvd = "Y".to_string();
+        engine.register_qso_record(&q_wwff);
+        assert!(engine.worked_wwff.contains("SPFF-0123"));
+        assert!(engine.confirmed_wwff.contains("SPFF-0123"));
+
+        // 2. VUCC: 20m HF ignorowane; 6m i SAT zaliczane per pasmo
+        let mut q_hf = QsoRecord::new("DL1ABC", "20m", "FT8");
+        q_hf.gridsquare = Some("JO62AA".to_string());
+        engine.register_qso_record(&q_hf);
+        assert!(!engine.worked_vucc.contains("JO62"));
+
+        let mut q_6m = QsoRecord::new("DL1VHF", "6m", "FT8");
+        q_6m.gridsquare = Some("JO62AA".to_string());
+        engine.register_qso_record(&q_6m);
+        assert!(engine.worked_vucc.contains("JO62"));
+        assert!(engine.worked_vucc_band.contains(&("6m".to_string(), "JO62".to_string())));
+
+        let mut q_sat = QsoRecord::new("G0SAT", "20m", "SSB");
+        q_sat.prop_mode = Some("SAT".to_string());
+        q_sat.gridsquare = Some("IO91VL".to_string());
+        engine.register_qso_record(&q_sat);
+        assert!(engine.worked_vucc_band.contains(&("SAT".to_string(), "IO91".to_string())));
+
+        // 3. WAS: wymaga DXCC 291/6/110, mapuje DC -> MD
+        let mut q_non_us = QsoRecord::new("VE3ABC", "20m", "CW");
+        q_non_us.dxcc = Some(1);
+        q_non_us.state = Some("CA".to_string());
+        engine.register_qso_record(&q_non_us);
+        assert!(!engine.worked_was.contains("CA"));
+
+        let mut q_dc = QsoRecord::new("W3DC", "20m", "CW");
+        q_dc.dxcc = Some(291);
+        q_dc.state = Some("DC".to_string());
+        q_dc.lotw_qsl_rcvd = "Y".to_string();
+        engine.register_qso_record(&q_dc);
+        assert!(engine.worked_was.contains("MD"));
+        assert!(engine.confirmed_was.contains("MD"));
+
+        // 4. WAC: AN nie należy do 6 kontynentów WAC
+        let mut q_an = QsoRecord::new("DP0GVN", "20m", "CW");
+        q_an.continent = Some("AN".to_string());
+        engine.register_qso_record(&q_an);
+        assert!(!engine.worked_wac.contains("AN"));
+
+        // 5. eQSL nie potwierdza DXCC/WAZ/WAS/WAC, ale potwierdza programy ogólne (np. POTA/WWFF)
+        let mut q_eqsl = QsoRecord::new("JA1EQSL", "20m", "FT8");
+        q_eqsl.dxcc = Some(339);
+        q_eqsl.cqz = Some(25);
+        q_eqsl.continent = Some("AS".to_string());
+        q_eqsl.eqsl_qsl_rcvd = "Y".to_string();
+        engine.register_qso_record(&q_eqsl);
+        assert!(engine.worked_dxcc_all.contains(&339));
+        assert!(!engine.confirmed_dxcc.contains(&339));
+        assert!(!engine.confirmed_waz.contains(&25));
+        assert!(!engine.confirmed_wac.contains("AS"));
+
+        // 6. WAE: 5 europejskich encji WAE-only (IT9, TA1, 4U1V, GM/S, JW/B)
+        let mut q_it9 = QsoRecord::new("IT9ABC", "20m", "CW");
+        q_it9.dxcc = Some(248);
+        q_it9.lotw_qsl_rcvd = "Y".to_string();
+        engine.register_qso_record(&q_it9);
+        assert!(engine.worked_wae_extra.contains("IT9"));
+        assert!(engine.confirmed_wae_extra.contains("IT9"));
+
+        let mut q_ta1 = QsoRecord::new("TA1XYZ", "20m", "SSB");
+        q_ta1.dxcc = Some(390);
+        engine.register_qso_record(&q_ta1);
+        assert!(engine.worked_wae_extra.contains("TA1"));
+
+        // 7. POTARefList (wiele parków po przecinku)
+        let mut q_pota = QsoRecord::new("K1POTA", "20m", "CW");
+        q_pota.pota_ref = Some("US-0001, US-0002".to_string());
+        engine.register_qso_record(&q_pota);
+        assert!(engine.worked_pota.contains("US-0001"));
+        assert!(engine.worked_pota.contains("US-0002"));
+        assert!(engine.details_pota.contains_key("US-0001"));
+        assert!(engine.details_pota.contains_key("US-0002"));
     }
 }

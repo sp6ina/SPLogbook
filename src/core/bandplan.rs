@@ -723,12 +723,27 @@ impl IaruRegion {
 
     /// Wyznacza region IARU dla stacji: najpierw uwzględnia wyjątki prefiksowe Regionu 1
     /// leżące w DXCC na kontynencie azjatyckim (np. Cypr `5B`/`C4`/`H2`/`P3`, Turcja `TA`,
-    /// Izrael `4X`/`4Z`, Bliski Wschód i Kaukaz), następnie kontynent z `cty.dat`,
+    /// Izrael `4X`/`4Z`, Bliski Wschód, Kaukaz, azjatycka Rosja, Kazachstan, Azja Środkowa,
+    /// Mongolia) oraz Hawaje (`KH6`/`KH7`) w Regionie 2, następnie kontynent z `cty.dat`,
     /// a przy jego braku prefiks znaku.
     pub fn for_station(callsign: &str, continent: Option<&str>) -> Self {
         const R1_ASIAN_PREFIXES: &[&str] = &[
             "5B", "C4", "H2", "P3", "TA", "TB", "TC", "YM", "4X", "4Z", "OD", "JY", "YK", "YI",
             "HZ", "7Z", "8Z", "9K", "A4", "A6", "A7", "A9", "7O", "4J", "4K", "4L", "EK", "E4",
+            // Azjatycka Rosja (okręgi 8, 9, 0 — IARU Region 1)
+            "UA8", "UA9", "UA0", "UB8", "UB9", "UB0", "UC8", "UC9", "UC0", "UD8", "UD9", "UD0",
+            "UE8", "UE9", "UE0", "UF8", "UF9", "UF0", "UG8", "UG9", "UG0", "UH8", "UH9", "UH0",
+            "UI8", "UI9", "UI0", "RA8", "RA9", "RA0", "RC8", "RC9", "RC0", "RD8", "RD9", "RD0",
+            "RF8", "RF9", "RF0", "RG8", "RG9", "RG0", "RJ8", "RJ9", "RJ0", "RK8", "RK9", "RK0",
+            "RL8", "RL9", "RL0", "RM8", "RM9", "RM0", "RN8", "RN9", "RN0", "RO8", "RO9", "RO0",
+            "RQ8", "RQ9", "RQ0", "RT8", "RT9", "RT0", "RU8", "RU9", "RU0", "RV8", "RV9", "RV0",
+            "RW8", "RW9", "RW0", "RX8", "RX9", "RX0", "RY8", "RY9", "RY0", "RZ8", "RZ9", "RZ0",
+            "R8", "R9", "R0", "U8", "U9", "U0",
+            // Kazachstan, Azja Środkowa i Mongolia (IARU Region 1)
+            "UN", "UO", "UP", "UQ", "UK", "EX", "EY", "EZ", "JT", "JU", "JV",
+        ];
+        const R2_OCEANIC_PREFIXES: &[&str] = &[
+            "KH6", "KH7", "AH6", "AH7", "NH6", "NH7", "WH6", "WH7",
         ];
         let call = callsign.trim().to_ascii_uppercase();
         if R1_ASIAN_PREFIXES
@@ -736,6 +751,12 @@ impl IaruRegion {
             .any(|prefix| call.starts_with(prefix))
         {
             return Self::Region1;
+        }
+        if R2_OCEANIC_PREFIXES
+            .iter()
+            .any(|prefix| call.starts_with(prefix))
+        {
+            return Self::Region2;
         }
         if let Some(cont) = continent.map(str::trim).filter(|c| !c.is_empty()) {
             Self::from_continent(cont)
@@ -1702,5 +1723,26 @@ mod tests {
         assert_eq!(cfg.active_bandplan().region, IaruRegion::Region2);
         cfg.bandplan = (r3 != *BandPlan::iaru_region1()).then_some(r3);
         assert_eq!(cfg.active_bandplan().region, IaruRegion::Region3);
+    }
+
+    #[test]
+    fn asian_russia_central_asia_mongolia_region1_and_hawaii_region2() {
+        for call in [
+            "UA9ABC", "UA0XYZ", "R8AA", "R9BB", "R0CC", "UN7AA", "UP0L", "UK8AA", "EX8AA",
+            "EY8MM", "EZ8AA", "JT1CO",
+        ] {
+            assert_eq!(
+                IaruRegion::for_station(call, Some("AS")),
+                IaruRegion::Region1,
+                "{call} must map to IARU Region 1"
+            );
+        }
+        for call in ["KH6LC", "KH7M", "WH6ABC"] {
+            assert_eq!(
+                IaruRegion::for_station(call, Some("OC")),
+                IaruRegion::Region2,
+                "{call} must map to IARU Region 2"
+            );
+        }
     }
 }
