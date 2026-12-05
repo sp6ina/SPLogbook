@@ -14,7 +14,7 @@ that has been remediated and must not be reopened without a reproducible regress
 | Element | Value |
 |---|---|
 | Public stable | **1.2.0** — annotated tag `v1.2.0`, immutable (object `3ea8d51aab436805107a1cf422e0b35cc301458f`, peeled commit `6f7d3aaa3b6a54e87b481c142a5b690bcf8b5592`) |
-| Current release | **1.4.0** — stable, tag `v1.4.0` (2026-11-27); previous stable `1.3.0` (2026-11-20) |
+| Current release | **1.4.0** — stable, tag `v1.4.0` (2026-12-02); previous stable `1.3.0` (2026-11-20) |
 | Release pipeline | artifacts are built and verified by CI; publication is gated on a `v*` tag and a separate authorization |
 | Public release audit | [`docs/security/HISTORICAL_RELEASE_AUDIT.md`](security/HISTORICAL_RELEASE_AUDIT.md) |
 
@@ -84,9 +84,9 @@ Rawhide, backports, release candidates) never set the minimum.
   TX OFF) with exact modifiers, and both are blocked during text editing, during IME
   composition, without window focus and while any modal window is open. Key repeat and release
   events never produce an intent, the shortcut is consumed once, and every user-interaction
-  surface goes through one central dispatcher. PTT ON requires the F-15 authorization outcome;
-  a denial, an arbiter error and a port error never show TX, and PTT OFF never requires
-  authorization. Software-only verification: hardware interaction = **NOT_VERIFIED**; NATIVE-7B
+  surface goes through one central dispatcher. Interactive GUI PTT ON is distinct from
+  programmatic `PluginAutomation` and HIL F-15 hardware test authorization; a denial, an
+  arbiter error and a port error never show TX, and PTT OFF never requires authorization. Software-only verification: hardware interaction = **NOT_VERIFIED**; NATIVE-7B
   remains NOT_STARTED. It must not be reopened without a reproducible regression.
 - `F-16` (P1, GUI panic in logbook paging): **F-16 = Resolved (Verified)**
   (2026-11-16, `ADR-97`–`ADR-102`). Page count, page normalization

@@ -212,7 +212,7 @@ Po wdrożeniu Etapu 2 klucz `splogbook-release-2026-02` został w pełni zintegr
 3. **Zabezpieczenie Fail-Closed:**
    Próba opublikowania wydania oficjalnego (tag `v*`) bez skonfigurowanego sekretu `RELEASE_SIGNING_KEY` kończy się natychmiastowym przerwaniem potoku z kodem błędu 1. Publikacja niepodpisanego wydania jest technicznie niemożliwa.
 4. **Weryfikacja w Auto-Updaterze:**
-   Auto-updater weryfikuje podpis manifestu przy użyciu klucza `splogbook-release-2026-02`, sprawdza brak obecności klucza na liście `REVOKED_KEY_IDS` / `REVOKED_PUBLIC_KEYS`, porównuje sumy SHA-256 pobranych archiwów z manifestem, bezpiecznie rozpakowuje `.zip` na Windows i `.tar.gz` na Linux (z blokadą path traversal i symlinków), spłaszcza pojedynczy katalog główny oraz dokonuje atomowej podmiany plików ze wsparciem automatycznego rollbacku przy jakimkolwiek błędzie.
+   Auto-updater weryfikuje podpis manifestu przy użyciu klucza `splogbook-release-2026-02`, sprawdza brak obecności klucza na liście `REVOKED_KEY_IDS` / `REVOKED_PUBLIC_KEYS`, porównuje sumy SHA-256 pobranych archiwów z manifestem, bezpiecznie rozpakowuje `.zip` na Windows i `.tar.gz` na Linux (z blokadą path traversal i symlinków), spłaszcza pojedynczy katalog główny oraz dokonuje transakcyjnej podmiany z dziennikiem (`JOURNALED_TRANSACTIONAL_REPLACEMENT_VERIFIED`, `NOT_POWER_LOSS_ATOMIC`) ze wsparciem automatycznego rollbacku przy jakimkolwiek błędzie.
 5. **Szczegółowa dokumentacja:**
    Pełna specyfikacja architektury bezpieczeństwa znajduje się w dokumencie `docs/security/RELEASE_SECURITY.md`.
 

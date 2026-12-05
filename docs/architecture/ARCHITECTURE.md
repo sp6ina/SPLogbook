@@ -1,8 +1,8 @@
 # SPLogbook — MAPA ARCHITEKTURY PROJEKTU
 
 **Dokument ID:** DSH-SPLOGBOOK-ARCH-001
-**Data:** 2026-11-09; liczby plików i statusy zweryfikowane ponownie 2026-11-14.
-**Podstawa:** kod z `f73a703`; liczby zweryfikowane 2026-11-14: `src/**` = **276** plików `.rs`, całe repozytorium = **296** plików `.rs`, `tests/` = 18 plików testowych + `support/`.
+**Data:** 2026-11-09; liczby plików i statusy zweryfikowane ponownie 2026-12-05 (`1.4.0`).
+**Podstawa:** kod z gałęzi `release/1.4.0`; `src/**` = **323** pliki `.rs`.
 **Zastępuje jako opis bieżący:** wcześniejszy opis architektury z `6f7d3aa`, który opisywał pliki już nieistniejące; ten dokument jest jedynym bieżącym opisem architektury.
 
 ---
@@ -37,12 +37,12 @@
 
 ## 3. Przepływ danych i trwałość
 
-- **SQLite** jest jedynym źródłem prawdy (`src/core/database/`), WAL, backup online, migracje schematu.
+- **SQLite** jest jedynym źródłem prawdy (`src/core/database/`, schemat **v11**), WAL, backup online, migracje schematu.
 - **Dane referencyjne** (`cty.dat`, `MASTER.SCP`, `lotw-user-activity.csv`) są pobierane przez updater (F-06: brak podpisu/hash).
 - **Ścieżki danych:** Windows `%APPDATA%\SPLogbook`; Linux XDG (`$XDG_DATA_HOME/splogbook`) z fallbackiem `$HOME` (F-07 = CLOSED w `R1D`: katalog `databases/` w `exe_dir`/CWD nie przysłania kanonicznej ścieżki użytkownika).
 - **Eksport:** ADIF, Cabrillo (F-21 = CLOSED: pełny dziennik bez limitu 10 000 QSO), CSV, SOTA, GPX, PDF Unicode.
 - **Referencje dyplomowe (F-19):** jedno centralne mapowanie `core::award_refs` tłumaczy model `AwardReferences { sota, pota }` (każda strona osobno) na pola ADIF: `MY_SOTA_REF`/`SOTA_REF` oraz kontrakt POTA `MY_SIG`+`MY_SIG_INFO` / `SIG`+`SIG_INFO`, z polami `MY_POTA_REF`/`POTA_REF` wyłącznie dla listy wielu parków. Silnik ADIF nie mapuje tych pól samodzielnie; kontrakt opisuje `docs/ADIF_AWARD_REFERENCES.md`.
-- **Synchronizacja:** frame TCP (limit 8 MiB), chunking (1 MiB), pojedynczy rekord ≤ 6 MiB, szyfrowanie ChaCha20-Poly1305.
+- **Synchronizacja:** frame TCP (limit 8 MiB; ramka handshake `ClientHello`/`ServerHello` ≤ 4 KiB), chunking (1 MiB), pojedynczy rekord ≤ 6 MiB, szyfrowanie `XChaCha20Poly1305` (Argon2id w `spawn_blocking`).
 
 ## 4. Aktualizator (mapa bezpieczeństwa)
 
@@ -64,6 +64,7 @@ manifest (Ed25519, raw bytes) → select_manifest_asset (SHA-256 + size)
 | Linux AppImage | `SelfManaged` | podmiana obrazu + health check; brak własnego kanału aktualizacji (manifest i podpis poza zakresem M3-G) |
 | Linux DEB | `SystemManaged` | delegacja do menedżera pakietów (APT); brak `sudo`/`pkexec`; układ `/opt/SPLogbook` + `/usr/bin/splogbook` |
 | Linux RPM | `SystemManaged` | delegacja do menedżera pakietów (DNF/zypper); brak `sudo`/`pkexec`; ten sam układ `/opt/SPLogbook` |
+| Linux Flatpak | `SystemManaged` | aktualizacja wyłącznie przez Flatpak (`io.github.sp6ina.SPLogbook`, `/.flatpak-info`, `supports_self_apply = false`) |
 
 ## 5. Granice bezpieczeństwa (obowiązujące niezmienniki)
 
@@ -78,8 +79,9 @@ manifest (Ed25519, raw bytes) → select_manifest_asset (SHA-256 + size)
 8. GUI (F-17): intencja TX wyłącznie przez jawną bramkę — żaden pojedynczy klawisz nie uruchamia
    PTT, oba kierunki (`Ctrl+Shift+F7` = TX ON, `Ctrl+F7` = TX OFF) wymagają dokładnych
    modyfikatorów i są blokowane przy fokusie tekstowym, kompozycji IME, braku fokusu okna i przy
-   otwartym oknie modalnym; PTT ON wymaga wyniku F-15, PTT OFF nigdy nie jest przez F-15
-   blokowane; stan TX w GUI pochodzi wyłącznie z telemetrii.
+   otwartym oknie modalnym; PTT ON z interaktywnej ścieżki GUI podlega osobnej bramce operatorskiej
+   (rozróżnionej od automatyzacji wtyczek `PluginAutomation` i niezależnych dowodów HIL F-15),
+   PTT OFF nigdy nie jest blokowane; stan TX w GUI pochodzi wyłącznie z telemetrii.
 9. GUI (F-16, `PANIC_FREE_SOFTWARE_VERIFIED`): paginacja logbooka wyłącznie przez czysty model
    `gui::pagination` (`PaginationInput` → `PaginationWindow`). Liczniki stron, normalizacja
    indeksu i zakres `start..end` są liczone w jednym miejscu, przed slicingiem; dostęp do

@@ -1,6 +1,6 @@
 # Native CAT — Architektura natywnych protokołów radiotelefonów SPLogbook
 
-Stan odniesienia: SPLogbook v1.2.0, commit bazowy `ca125ec739821a1fad3e7e496732581c4ae67c59`, Rust Edition 2024.
+Stan odniesienia: SPLogbook v1.4.0 (gałąź `release/1.4.0`), Rust Edition 2024. Fale NATIVE-1..NATIVE-6B zaimplementowane i zweryfikowane programowo; testy HIL (NATIVE-7B) pozostają `#[ignore = "hardware-in-the-loop"]`.
 
 ---
 
@@ -67,11 +67,11 @@ W stanie wejściowym repozytorium zidentyfikowano następujące komponenty powi�
 
 ```mermaid
 graph TD
-    subgraph "Warstwa Prezentacji (UI) [implemented / planned NATIVE-6B]"
+    subgraph "Warstwa Prezentacji (UI) [implemented]"
         UI[SpLogApp / GUI / cat_settings.rs]
     end
 
-    subgraph "Multi-Radio Execution Core (RigHub) [planned]"
+    subgraph "Multi-Radio Execution Core (RigHub) [implemented]"
         Hub[RigHub API: routing i rejestr sesji]
         Arbiter[TxArbiter: bezpieczny pojedynczy właściciel TX]
         EventBus[Event Bus / Snapshot / Watch State]
@@ -79,7 +79,7 @@ graph TD
         Hub --> EventBus
     end
 
-    subgraph "Warstwa Sesji Radiowej (RigService) [planned]"
+    subgraph "Warstwa Sesji Radiowej (RigService) [implemented]"
         HandleA[RigServiceHandle Radio A]
         HandleB[RigServiceHandle Radio B]
         TaskA[RigService Task Radio A: pętla aktora Tokio]

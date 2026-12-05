@@ -11,7 +11,7 @@ release supply-chain specification is
 
 | Version | State | Supported |
 |---|---|---|
-| `1.4.0` | public stable, tag `v1.4.0` (2026-11-27) | yes |
+| `1.4.0` | public stable, tag `v1.4.0` (2026-12-02) | yes |
 | `1.3.0` | previous stable, tag `v1.3.0` (2026-11-20) | security fixes only through the current line |
 | `1.2.0` | older stable, immutable annotated tag `v1.2.0` | no |
 | `≤ 1.1.0` | historical | no |
@@ -41,7 +41,7 @@ path only** and request rotation — do not redistribute the value.
 - The update trust chain: release manifest, Ed25519 signature, asset selection, archive
   inspection, staging, journaled replacement, health proof and rollback.
 - The installers and packages: Windows portable ZIP, Inno Setup user setup, WiX MSI,
-  Linux portable `tar.gz`, AppImage, DEB and RPM.
+  Linux portable `tar.gz`, AppImage, DEB, RPM and Flatpak.
 - The build and release pipeline in `.github/workflows/`.
 
 Out of scope: vulnerabilities in third-party distribution package managers, in radio

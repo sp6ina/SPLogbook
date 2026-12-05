@@ -155,8 +155,8 @@ documents that exception.
 | `Cargo.toml` / `Cargo.lock` | unchanged by documentation, cleanup or test-determinism work |
 | Test environment isolation | all `HOME`/`XDG_*` mutations go through `tests/support/process_env.rs` |
 | Pinned CI toolchain | `1.99.0` |
-| Package version | `1.3.0-alpha.1` |
-| Public stable | `1.2.0` (tag `v1.2.0`, immutable) |
+| Package version | `1.4.0` |
+| Public stable | `1.4.0` (tag `v1.4.0`; previous stable `1.3.0`, immutable `v1.2.0`) |
 | Hardware-in-the-loop tests executed | 0 |
 | PTT / RF operations | 0 / 0 |
 | Flatpak (`M3-J`) | delivered and verified in CI: pinned `org.freedesktop` 26.08 runtime/SDK, exact minimal sandbox, offline locked Cargo build from 662 pinned crates, 48 negative fixtures, full lifecycle and payload-reproducible builds (see `installer/linux/flatpak/README.md`) |
