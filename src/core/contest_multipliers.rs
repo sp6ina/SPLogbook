@@ -347,8 +347,14 @@ mod tests {
     fn wae_detection_prefers_cty_dat_match() {
         let dat = "Sicily:                   15:  28:  EU:   37.50:   -14.00:    -1.0:  *IT9:\n    IT9,IW9,IU9;\nScotland:                 14:  27:  EU:   56.00:     4.00:     0.0:  GM:\n    GM;\n";
         let cty = crate::core::reference::cty::CtyData::parse(dat).unwrap();
-        assert_eq!(detect_wae_entity_with_cty("IW9ABC", Some(&cty)), Some("IT9"));
-        assert_eq!(detect_wae_entity_with_cty("IU9XYZ", Some(&cty)), Some("IT9"));
+        assert_eq!(
+            detect_wae_entity_with_cty("IW9ABC", Some(&cty)),
+            Some("IT9")
+        );
+        assert_eq!(
+            detect_wae_entity_with_cty("IU9XYZ", Some(&cty)),
+            Some("IT9")
+        );
         assert_eq!(detect_wae_entity_with_cty("GM/SP6INA", Some(&cty)), None);
     }
 

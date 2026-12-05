@@ -63,9 +63,7 @@ pub fn normalize_was_state(state: &str, dxcc: Option<u32>) -> Option<String> {
     }
     let clean = state.trim().to_ascii_uppercase();
     let mapped = if clean == "DC" { "MD" } else { clean.as_str() };
-    US_STATES
-        .contains(&mapped)
-        .then(|| mapped.to_string())
+    US_STATES.contains(&mapped).then(|| mapped.to_string())
 }
 
 /// Status łączności względem dyplomów (do podświetleń i alarmów w locie)
@@ -387,7 +385,8 @@ impl AwardsEngine {
             if g_clean.is_ascii() && g_clean.len() >= 4 {
                 let grid4 = g_clean[..4].to_string();
                 let band_key = vucc_band_key(&qso.band, qso.prop_mode.as_deref());
-                self.worked_vucc_band.insert((band_key.clone(), grid4.clone()));
+                self.worked_vucc_band
+                    .insert((band_key.clone(), grid4.clone()));
                 self.worked_vucc.insert(grid4.clone());
                 self.details_vucc
                     .entry(format!("{band_key}:{grid4}"))
@@ -1044,22 +1043,62 @@ mod tests {
         let engine = AwardsEngine::new();
         assert!(
             !engine
-                .check_status_full("X", "20m", "SSB", Some(291), None, None, Some("ZZ"), None, None)
+                .check_status_full(
+                    "X",
+                    "20m",
+                    "SSB",
+                    Some(291),
+                    None,
+                    None,
+                    Some("ZZ"),
+                    None,
+                    None
+                )
                 .is_new_was
         );
         assert!(
             !engine
-                .check_status_full("X", "20m", "SSB", Some(269), None, None, Some("CA"), None, None)
+                .check_status_full(
+                    "X",
+                    "20m",
+                    "SSB",
+                    Some(269),
+                    None,
+                    None,
+                    Some("CA"),
+                    None,
+                    None
+                )
                 .is_new_was
         );
         assert!(
             engine
-                .check_status_full("W1AW", "20m", "SSB", Some(291), None, None, Some("CA"), None, None)
+                .check_status_full(
+                    "W1AW",
+                    "20m",
+                    "SSB",
+                    Some(291),
+                    None,
+                    None,
+                    Some("CA"),
+                    None,
+                    None
+                )
                 .is_new_was
         );
         assert!(
             engine
-                .check_status_full("W3DC", "20m", "SSB", Some(291), None, None, Some("DC"), None, None)
+                .check_status_full(
+                    "W3DC",
+                    "20m",
+                    "SSB",
+                    Some(291),
+                    None,
+                    None,
+                    Some("DC"),
+                    None,
+                    None
+                )
                 .is_new_was
         );
         assert!(
@@ -1069,7 +1108,17 @@ mod tests {
         );
         assert!(
             !engine
-                .check_status_full("KC4AAA", "20m", "SSB", None, None, None, None, Some("AN"), None)
+                .check_status_full(
+                    "KC4AAA",
+                    "20m",
+                    "SSB",
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some("AN"),
+                    None
+                )
                 .is_new_wac
         );
         assert!(
@@ -1101,13 +1150,21 @@ mod tests {
         q_6m.gridsquare = Some("JO62AA".to_string());
         engine.register_qso_record(&q_6m);
         assert!(engine.worked_vucc.contains("JO62"));
-        assert!(engine.worked_vucc_band.contains(&("6m".to_string(), "JO62".to_string())));
+        assert!(
+            engine
+                .worked_vucc_band
+                .contains(&("6m".to_string(), "JO62".to_string()))
+        );
 
         let mut q_sat = QsoRecord::new("G0SAT", "20m", "SSB");
         q_sat.prop_mode = Some("SAT".to_string());
         q_sat.gridsquare = Some("IO91VL".to_string());
         engine.register_qso_record(&q_sat);
-        assert!(engine.worked_vucc_band.contains(&("SAT".to_string(), "IO91".to_string())));
+        assert!(
+            engine
+                .worked_vucc_band
+                .contains(&("SAT".to_string(), "IO91".to_string()))
+        );
 
         // 3. WAS: wymaga DXCC 291/6/110, mapuje DC -> MD
         let mut q_non_us = QsoRecord::new("VE3ABC", "20m", "CW");

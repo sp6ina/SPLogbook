@@ -742,9 +742,8 @@ impl IaruRegion {
             // Kazachstan, Azja Środkowa i Mongolia (IARU Region 1)
             "UN", "UO", "UP", "UQ", "UK", "EX", "EY", "EZ", "JT", "JU", "JV",
         ];
-        const R2_OCEANIC_PREFIXES: &[&str] = &[
-            "KH6", "KH7", "AH6", "AH7", "NH6", "NH7", "WH6", "WH7",
-        ];
+        const R2_OCEANIC_PREFIXES: &[&str] =
+            &["KH6", "KH7", "AH6", "AH7", "NH6", "NH7", "WH6", "WH7"];
         let call = callsign.trim().to_ascii_uppercase();
         if R1_ASIAN_PREFIXES
             .iter()
@@ -1728,8 +1727,8 @@ mod tests {
     #[test]
     fn asian_russia_central_asia_mongolia_region1_and_hawaii_region2() {
         for call in [
-            "UA9ABC", "UA0XYZ", "R8AA", "R9BB", "R0CC", "UN7AA", "UP0L", "UK8AA", "EX8AA",
-            "EY8MM", "EZ8AA", "JT1CO",
+            "UA9ABC", "UA0XYZ", "R8AA", "R9BB", "R0CC", "UN7AA", "UP0L", "UK8AA", "EX8AA", "EY8MM",
+            "EZ8AA", "JT1CO",
         ] {
             assert_eq!(
                 IaruRegion::for_station(call, Some("AS")),

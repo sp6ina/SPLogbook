@@ -204,11 +204,10 @@ impl HamQthXmlClient {
                 ],
             )
             .map_err(|e| HamQthError::Http(e.to_string()))?;
-            let resp2 = url2
-                .get(&self.client)
-                .send()
-                .await
-                .map_err(|e| HamQthError::Http(crate::core::http::sanitize_network_error(&e)))?;
+            let resp2 =
+                url2.get(&self.client).send().await.map_err(|e| {
+                    HamQthError::Http(crate::core::http::sanitize_network_error(&e))
+                })?;
             let xml2 = resp2
                 .text()
                 .await

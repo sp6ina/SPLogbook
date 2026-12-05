@@ -1167,9 +1167,8 @@ fn station_continent(my_dxcc: u32, my_cqzone: u8) -> &'static str {
 
 /// Prefiksy stacji azjatyckich w strefie CQ 20 (która obejmuje zarówno EU, jak i AS).
 fn is_cq_zone_20_asian_callsign(callsign: &str) -> bool {
-    const ASIAN_Z20_PREFIXES: &[&str] = &[
-        "4X", "4Z", "5B", "C4", "H2", "P3", "OD", "JY", "YK", "E4",
-    ];
+    const ASIAN_Z20_PREFIXES: &[&str] =
+        &["4X", "4Z", "5B", "C4", "H2", "P3", "OD", "JY", "YK", "E4"];
     let upper = callsign.trim().to_ascii_uppercase();
     if ASIAN_Z20_PREFIXES.iter().any(|p| upper.starts_with(p)) {
         return true;

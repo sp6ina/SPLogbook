@@ -328,7 +328,11 @@ impl SpLogApp {
                         &qsos,
                         station.itu_zone,
                         &my_continent,
-                        |q| prefix_matcher.lookup(&q.callsign).map(|info| info.continent),
+                        |q| {
+                            prefix_matcher
+                                .lookup(&q.callsign)
+                                .map(|info| info.continent)
+                        },
                     );
                     total
                 } else {

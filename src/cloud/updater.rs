@@ -11876,10 +11876,8 @@ mod tests {
                 .is_err()
             );
             assert!(
-                super::super::validate_github_release_url(
-                    "https://evil.example.com/SPLogbook.zip"
-                )
-                .is_err()
+                super::super::validate_github_release_url("https://evil.example.com/SPLogbook.zip")
+                    .is_err()
             );
         }
     }

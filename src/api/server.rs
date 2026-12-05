@@ -1625,12 +1625,7 @@ async fn post_rig_control(
                 Duration::from_millis(1500),
             )
             .await
-            .map_err(|e| {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    format!("CAT SetMode failed: {e}"),
-                )
-            })?;
+            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("CAT SetMode failed: {e}")))?;
         }
         if let Some(ref vfo) = req.vfo {
             rt.execute_cmd_for_rig(
@@ -1639,12 +1634,7 @@ async fn post_rig_control(
                 Duration::from_millis(1500),
             )
             .await
-            .map_err(|e| {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    format!("CAT SetVfo failed: {e}"),
-                )
-            })?;
+            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("CAT SetVfo failed: {e}")))?;
         }
         if let Some(split) = req.split_enabled {
             rt.execute_cmd_for_rig(
@@ -1656,12 +1646,7 @@ async fn post_rig_control(
                 Duration::from_millis(1500),
             )
             .await
-            .map_err(|e| {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    format!("CAT SetSplit failed: {e}"),
-                )
-            })?;
+            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("CAT SetSplit failed: {e}")))?;
         }
         if let Some(ptt) = req.ptt {
             if ptt {
@@ -4334,7 +4319,9 @@ mod tests {
             .uri("/api/v1/rig")
             .header("x-api-key", &state.api_key)
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(serde_json::json!({ "frequency_hz": 0 }).to_string()))
+            .body(Body::from(
+                serde_json::json!({ "frequency_hz": 0 }).to_string(),
+            ))
             .unwrap();
         let resp = call_router(&app, req).await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
