@@ -275,11 +275,6 @@ impl SpLogApp {
         // Eliminacja niejawnego fallbacku na pierwsze radio z mapy (CAT-007 / R8 / HIL-COND-18).
         // Telemetria GUI odzwierciedla wyłącznie jawnie wybrany Active RX target.
 
-        while let Ok(st) = self.cat.state_rx.try_recv() {
-            let ptt = self.cat.ptt_active;
-            self.update_cat_state_from_telemetry(st, ptt);
-        }
-
         while let Ok((az, el)) = self.cat.rotor_ack_rx.try_recv() {
             self.cat.rotor_state.azimuth_deg = az;
             self.cat.rotor_state.elevation_deg = el;
