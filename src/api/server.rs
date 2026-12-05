@@ -3691,7 +3691,9 @@ mod tests {
 
     #[tokio::test]
     async fn rest_api_post_rig_control_with_cat_runtime() {
-        let runtime = CatRuntime::new();
+        // Runtime z radiem `rig-1`, które przyjmuje każde polecenie: handler propaguje
+        // błędy CAT jako 502, więc test potrzebuje radia, a nie pustego huba.
+        let (runtime, _rig, log) = crate::cat::test_support::counting_runtime(true).await;
         let state = test_api_state().with_cat_runtime(runtime);
         let app = build_api_router(state.clone());
 
@@ -3716,6 +3718,47 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(state.rig_state.read().unwrap().frequency_hz, 14_074_000);
         assert_eq!(state.rig_state.read().unwrap().mode, "FT8");
+
+        for command in [
+            RigCommand::SetFrequency(14_074_000),
+            RigCommand::SetMode {
+                mode: "FT8".to_string(),
+                passband_hz: 3000,
+            },
+            RigCommand::SetSplit {
+                enabled: false,
+                tx_vfo: "VFOB".to_string(),
+            },
+        ] {
+            let entry = format!("{command:?}");
+            assert!(
+                crate::cat::test_support::wait_for_entry(&log, &entry).await,
+                "{entry} did not reach the rig: {:?}",
+                log.lock().unwrap()
+            );
+        }
+    }
+
+    /// Błąd wykonania polecenia CAT (tu: brak radia `rig-1` w hubie) jest zgłaszany jako 502
+    /// i nie zmienia stanu radia widocznego w API.
+    #[tokio::test]
+    async fn rest_api_post_rig_control_reports_cat_failure_as_bad_gateway() {
+        let state = test_api_state().with_cat_runtime(CatRuntime::new());
+        let app = build_api_router(state.clone());
+        let before = state.rig_state.read().unwrap().frequency_hz;
+
+        let resp = call_router(
+            &app,
+            rig_request(
+                Method::POST,
+                "/api/v1/rig",
+                &serde_json::json!({ "frequency_hz": 3_573_000 }),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_ne!(before, 3_573_000);
+        assert_eq!(state.rig_state.read().unwrap().frequency_hz, before);
     }
 
     fn rig_request(method: Method, uri: &str, body: &serde_json::Value) -> Request<Body> {
