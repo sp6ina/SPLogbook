@@ -549,7 +549,12 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                             }
                             SyncTab::Js8Call => {
                                 ui.group(|ui| {
-                                    ui.label(egui::RichText::new("JS8Call (TCP API)").strong().size(13.0).color(palette.accent));
+                                    ui.label(
+                                        egui::RichText::new(tr(key::WIZARD_ENABLE_JS8CALL, lang))
+                                            .strong()
+                                            .size(13.0)
+                                            .color(palette.accent),
+                                    );
                                     ui.separator();
                                     if ui
                                         .checkbox(
