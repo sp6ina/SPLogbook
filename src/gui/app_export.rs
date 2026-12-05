@@ -471,6 +471,9 @@ impl SpLogApp {
             let journal_id = self.active_journal.id.clone();
             let notice_tx = self.runtime.notice_sender();
             std::thread::spawn(move || {
+                use geo_types::Point;
+                use gpx::{Gpx, GpxVersion, Waypoint};
+
                 let qsos = {
                     let db = log_db
                         .lock()
@@ -486,8 +489,6 @@ impl SpLogApp {
                         }
                     }
                 };
-                use geo_types::Point;
-                use gpx::{Gpx, GpxVersion, Waypoint};
 
                 let mut gpx = Gpx {
                     version: GpxVersion::Gpx11,

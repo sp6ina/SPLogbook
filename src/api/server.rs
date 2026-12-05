@@ -871,9 +871,7 @@ async fn get_status(
     headers: axum::http::HeaderMap,
 ) -> Result<Json<StatusResponse>, (StatusCode, String)> {
     let key_configured = !state.api_key.trim().is_empty();
-    let authenticated = if !key_configured {
-        true
-    } else {
+    let authenticated = if key_configured {
         let header_key = headers.get("x-api-key").and_then(|v| v.to_str().ok());
         let bearer_key = headers
             .get(header::AUTHORIZATION)
@@ -885,6 +883,8 @@ async fn get_status(
         header_key
             .or(bearer_key)
             .is_some_and(|provided| constant_time_eq(provided.as_bytes(), state.api_key.as_bytes()))
+    } else {
+        true
     };
 
     if !authenticated {
@@ -4245,15 +4245,15 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
-        let body: StatusResponse = serde_json::from_slice(
+        let body: serde_json::Value = serde_json::from_slice(
             &axum::body::to_bytes(resp.into_body(), 1024 * 64)
                 .await
                 .unwrap(),
         )
         .unwrap();
-        assert!(body.callsign.is_empty());
-        assert_eq!(body.frequency_hz, 0);
-        assert!(!body.rig_connected);
+        assert_eq!(body["callsign"].as_str(), Some(""));
+        assert_eq!(body["frequency_hz"].as_u64(), Some(0));
+        assert_eq!(body["rig_connected"].as_bool(), Some(false));
 
         // Z kluczem: pełny status stacji
         let resp_auth = call_router(
@@ -4266,15 +4266,15 @@ mod tests {
         )
         .await;
         assert_eq!(resp_auth.status(), StatusCode::OK);
-        let body_auth: StatusResponse = serde_json::from_slice(
+        let body_auth: serde_json::Value = serde_json::from_slice(
             &axum::body::to_bytes(resp_auth.into_body(), 1024 * 64)
                 .await
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(body_auth.callsign, "SP6INA");
-        assert_eq!(body_auth.frequency_hz, 14_074_000);
-        assert!(body_auth.rig_connected);
+        assert_eq!(body_auth["callsign"].as_str(), Some("SP6INA"));
+        assert_eq!(body_auth["frequency_hz"].as_u64(), Some(14_074_000));
+        assert_eq!(body_auth["rig_connected"].as_bool(), Some(true));
     }
 
     #[tokio::test]

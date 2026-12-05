@@ -295,17 +295,7 @@ fn write_qso_line(
     let his_rst = format_and_validate_rst(&qso.rst_rcvd, mode_cab)?;
     let _ = writeln!(
         out,
-        "QSO: {:>5} {:2} {} {} {:13} {:3} {:6} {:13} {:3} {:6}",
-        freq_field,
-        mode_cab,
-        date_str,
-        time_str,
-        my_call,
-        my_rst,
-        my_exch,
-        his_call,
-        his_rst,
-        his_exch
+        "QSO: {freq_field:>5} {mode_cab:2} {date_str} {time_str} {my_call:13} {my_rst:3} {my_exch:6} {his_call:13} {his_rst:3} {his_exch:6}"
     );
     Ok(())
 }
@@ -1979,7 +1969,11 @@ mod s17f_tests {
 
     #[test]
     fn write_qso_line_rejects_oversized_callsign_and_exchange() {
-        let mut qso = sample_qso("VERYLONGCALL14", "20m", "CW", "599", "599");
+        let mut qso = QsoRecord::new("VERYLONGCALL14", "20m", "CW");
+        qso.qso_date = "20260404".to_string();
+        qso.time_on = "1200".to_string();
+        qso.rst_sent = "599".to_string();
+        qso.rst_rcvd = "599".to_string();
         qso.stx_string = Some("001".to_string());
         qso.srx_string = Some("002".to_string());
         let mut out = String::new();
@@ -1988,7 +1982,11 @@ mod s17f_tests {
             Err(ContestError::InvalidContestExchange { .. })
         ));
 
-        let qso_ok = sample_qso("W1AW", "20m", "CW", "599", "599");
+        let mut qso_ok = QsoRecord::new("W1AW", "20m", "CW");
+        qso_ok.qso_date = "20260404".to_string();
+        qso_ok.time_on = "1200".to_string();
+        qso_ok.rst_sent = "599".to_string();
+        qso_ok.rst_rcvd = "599".to_string();
         assert!(matches!(
             write_qso_line(&mut out, "SP6INA", &qso_ok, "1234567", "002"),
             Err(ContestError::InvalidContestExchange { .. })

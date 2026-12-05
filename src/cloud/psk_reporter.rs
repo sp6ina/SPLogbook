@@ -70,18 +70,21 @@ impl PskReporterClient {
         )
     }
 
-    pub async fn submit_spot(
+    pub fn submit_spot(
         &self,
         _dx_call: &str,
         _freq_hz: u64,
         _mode: &str,
         _snr: i32,
-    ) -> Result<(), PskReporterError> {
-        Err(PskReporterError::Disabled)
+    ) -> std::future::Ready<Result<(), PskReporterError>> {
+        std::future::ready(Err(PskReporterError::Disabled))
     }
 
-    pub async fn submit_reception_report(&self, _qso: &QsoRecord) -> Result<(), PskReporterError> {
-        Err(PskReporterError::Disabled)
+    pub fn submit_reception_report(
+        &self,
+        _qso: &QsoRecord,
+    ) -> std::future::Ready<Result<(), PskReporterError>> {
+        std::future::ready(Err(PskReporterError::Disabled))
     }
 }
 

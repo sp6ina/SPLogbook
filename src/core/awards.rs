@@ -457,7 +457,7 @@ impl AwardsEngine {
         // Detekcja i rejestracja referencji WWFF oraz RDA z dedykowanych pól i komentarza
         if let Some(ref wwff_field) = qso.wwff_ref {
             for token in crate::core::award_refs::split_reference_list(wwff_field) {
-                self.register_wwff(&token, is_any_confirmed);
+                self.register_wwff(token, is_any_confirmed);
             }
         }
         if let Some(ref comment) = qso.comment {
