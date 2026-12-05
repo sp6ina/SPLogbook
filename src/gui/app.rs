@@ -271,10 +271,16 @@ impl SpLogApp {
         let show_wizard = !init.config.is_configured && init.config.station.callsign.is_empty();
         let mut chrome = crate::gui::state::ChromeState::default();
         chrome.show_welcome_wizard = show_wizard;
+        let mut dialogs = crate::gui::state::DialogState::default();
+        dialogs.wol_dialog = crate::gui::wol_dialog::WolDialog::from_config(
+            init.config.wol_mac.clone(),
+            init.config.wol_ip.clone(),
+            init.config.wol_port,
+        );
         let mut gui = crate::gui::state::GuiState {
             chrome,
             appearance,
-            dialogs: crate::gui::state::DialogState::default(),
+            dialogs,
             workspace: crate::gui::state::DockWorkspace::default(),
             windows: crate::gui::state::WindowState::default(),
         };
@@ -305,7 +311,7 @@ impl SpLogApp {
             init.config.cat_enabled,
             event_bus_rx,
         );
-        let digital = crate::gui::state::DigitalModesState::new();
+        let digital = crate::gui::state::DigitalModesState::from_config(&init.config);
         if init.config.station_profiles.is_empty() {
             let mut def = init.config.station.clone();
             if def.id.is_empty() {
@@ -704,7 +710,8 @@ impl eframe::App for SpLogApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // Klucz CW najpierw: przerwanie nadawania i zwolnienie klucza oraz PTT (B-06).
+        // Zatrzymaj pętlę voice keyera oraz klucz CW przed zwolnieniem zasobów.
+        crate::media::voice_keyer::request_stop();
         self.shutdown_cw_keyer(std::time::Duration::from_millis(500));
         drop(self.stop_wsjtx_link());
         self.cat

@@ -34,17 +34,35 @@ impl WolDialog {
         }
     }
 
+    pub fn from_config(mac_address: String, broadcast_ip: String, port: u16) -> Self {
+        Self {
+            is_open: false,
+            mac_address,
+            broadcast_ip: if broadcast_ip.trim().is_empty() {
+                "255.255.255.255".to_string()
+            } else {
+                broadcast_ip
+            },
+            port: if port == 0 { 9 } else { port },
+            status: None,
+            status_is_error: false,
+        }
+    }
+
     pub fn open(&mut self) {
         self.is_open = true;
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, lang: Language) {
+    /// Wyświetla okno Wake-on-LAN. Zwraca `true`, jeśli użytkownik zatwierdził
+    /// wysłanie pakietu lub zmienił parametry i należy zapisać konfigurację.
+    pub fn show(&mut self, ctx: &egui::Context, lang: Language) -> bool {
         if !self.is_open {
-            return;
+            return false;
         }
 
         let mut open = self.is_open;
         let mut close_requested = false;
+        let mut should_save = false;
 
         egui::Window::new(tr(key::WOL_WINDOW_TITLE, lang))
             .open(&mut open)
@@ -91,6 +109,7 @@ impl WolDialog {
                     .fill(palette.accent);
 
                     if ui.add(btn).clicked() {
+                        should_save = true;
                         let target = format!("{}:{}", self.broadcast_ip, self.port);
                         match WolClient::send_wol(&self.mac_address, Some(&target)) {
                             Ok(()) => {
@@ -117,5 +136,6 @@ impl WolDialog {
         if close_requested || !open {
             self.is_open = false;
         }
+        should_save
     }
 }

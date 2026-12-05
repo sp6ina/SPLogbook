@@ -47,6 +47,7 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                     ui.selectable_value(&mut active_tab, SyncTab::QrzHamqth, "📖 QRZ & HamQTH");
                     ui.selectable_value(&mut active_tab, SyncTab::CloudlogHrdlog, "☁ Cloudlog / HRDLog");
                     ui.selectable_value(&mut active_tab, SyncTab::Fldigi, "💻 FLDigi");
+                    ui.selectable_value(&mut active_tab, SyncTab::Js8Call, "📻 JS8Call");
                     ui.selectable_value(&mut active_tab, SyncTab::PskReporter, "📡 PSK Reporter");
                     ui.selectable_value(&mut active_tab, SyncTab::N1mm, "📻 N1MM Broadcast");
                     ui.selectable_value(&mut active_tab, SyncTab::Databases, tr(key::SYNC_TAB_DATABASES, lang));
@@ -357,12 +358,32 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                 ui.group(|ui| {
                                     ui.label(egui::RichText::new(tr(key::SYNC_TAB_CALLBOOK_AGG, lang)).strong().size(13.0).color(palette.series(7)));
                                     ui.separator();
-                                    ui.checkbox(&mut app.config.callbook_cache_enabled, tr(key::SYNC_CACHE_ENABLE, lang));
+                                    let mut cache_changed = ui
+                                        .checkbox(
+                                            &mut app.config.callbook_cache_enabled,
+                                            tr(key::SYNC_CACHE_ENABLE, lang),
+                                        )
+                                        .changed();
                                     if app.config.callbook_cache_enabled {
                                         ui.horizontal(|ui| {
                                             ui.label(tr(key::SYNC_CACHE_TTL_DAYS, lang));
-                                            ui.add(egui::DragValue::new(&mut app.config.callbook_cache_ttl_days).range(1..=365).speed(0.1));
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(
+                                                        &mut app.config.callbook_cache_ttl_days,
+                                                    )
+                                                    .range(1..=365)
+                                                    .speed(0.1),
+                                                )
+                                                .changed()
+                                            {
+                                                cache_changed = true;
+                                            }
                                         });
+                                    }
+                                    if cache_changed {
+                                        app.reload_local_callbook();
+                                        app.save_station_config();
                                     }
                                     ui.add_space(4.0);
                                     ui.label(tr(key::SYNC_SOURCE_PRIORITY, lang));
@@ -490,7 +511,6 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                 ui.group(|ui| {
                                     ui.label(egui::RichText::new(tr(key::SYNC_TAB_FLDIGI, lang)).strong().size(13.0).color(palette.accent));
                                     ui.separator();
-                                    ui.checkbox(&mut app.config.fldigi_enabled, tr(key::SYNC_FLDIGI_ENABLE, lang));
                                     ui.horizontal(|ui| {
                                         ui.label("Host FLDigi XML-RPC:");
                                         ui.add(egui::TextEdit::singleline(&mut app.config.fldigi_host).desired_width(120.0));
@@ -527,11 +547,50 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                     }
                                 });
                             }
+                            SyncTab::Js8Call => {
+                                ui.group(|ui| {
+                                    ui.label(egui::RichText::new("JS8Call (TCP API)").strong().size(13.0).color(palette.accent));
+                                    ui.separator();
+                                    if ui
+                                        .checkbox(
+                                            &mut app.digital.js8call_enabled,
+                                            tr(key::WIZARD_ENABLE_JS8CALL, lang),
+                                        )
+                                        .changed()
+                                    {
+                                        if app.digital.js8call_enabled {
+                                            app.start_js8call_listener();
+                                        } else {
+                                            app.stop_js8call_listener();
+                                        }
+                                        app.save_station_config();
+                                    }
+                                    ui.horizontal(|ui| {
+                                        ui.label("Host:");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut app.digital.js8call_host)
+                                                .desired_width(140.0),
+                                        );
+                                        ui.label("Port:");
+                                        ui.add(
+                                            egui::DragValue::new(&mut app.digital.js8call_port)
+                                                .range(1..=65535),
+                                        );
+                                    });
+                                    ui.add_space(6.0);
+                                    if ui.button(tr(key::SYNC_SAVE_SETTINGS_BTN, lang)).clicked() {
+                                        app.save_station_config();
+                                        if app.digital.js8call_enabled {
+                                            app.stop_js8call_listener();
+                                            app.start_js8call_listener();
+                                        }
+                                    }
+                                });
+                            }
                             SyncTab::PskReporter => {
                                 ui.group(|ui| {
                                     ui.label(egui::RichText::new(tr(key::SYNC_TAB_PSK_REPORTER, lang)).strong().size(13.0).color(palette.warning));
                                     ui.separator();
-                                    ui.checkbox(&mut app.config.psk_reporter_enabled, tr(key::SYNC_PSK_REPORTER_ENABLE, lang));
                                     ui.label(egui::RichText::new(tr(key::SYNC_PSK_REPORTER_DESC, lang)).small().color(palette.text_muted));
                                     ui.add_space(6.0);
                                     ui.label(Msg::new(key::SYNC_REPORTING_STATION_CALL).arg("call", &app.config.station.callsign).text(lang));

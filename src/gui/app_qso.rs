@@ -292,23 +292,9 @@ impl SpLogApp {
             }
         }
 
-        // 5. Automatyczne raportowanie do PSK Reporter (psk_report)
-        if effects.psk_report
-            && self.config.psk_reporter_enabled
-            && !self.config.station.callsign.is_empty()
-            && !self.config.station.gridsquare.is_empty()
-        {
-            let client = crate::cloud::psk_reporter::PskReporterClient::new(
-                &self.config.station.callsign,
-                &self.config.station.gridsquare,
-            );
-            let qso_clone = qso.clone();
-            tokio::spawn(async move {
-                if let Err(e) = client.submit_reception_report(&qso_clone).await {
-                    log::warn!("[PSK Reporter] Failed to submit reception report: {e}");
-                }
-            });
-        }
+        // 5. Automatyczne raportowanie do PSK Reporter jest wyłączone w 1.4.0
+        // (wymaga protokołu IPFIX/UDP i lokalnych dekodów, nie raportowania QSO).
+        let _ = effects.psk_report;
 
         // 6. Rozgłaszanie w sieci lokalnej Multi-Op LAN (broadcast_lan)
         if effects.broadcast_lan

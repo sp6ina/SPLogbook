@@ -162,6 +162,7 @@ pub enum SyncTab {
     QrzHamqth,
     CloudlogHrdlog,
     Fldigi,
+    Js8Call,
     PskReporter,
     N1mm,
     Databases,

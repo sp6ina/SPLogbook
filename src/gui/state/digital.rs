@@ -92,6 +92,18 @@ impl DigitalModesState {
             fldigi_test_result: None,
         }
     }
+
+    pub fn from_config(config: &crate::core::station::AppConfig) -> Self {
+        let mut state = Self::new();
+        state.js8call_enabled = config.js8call_enabled;
+        if !config.js8call_host.trim().is_empty() {
+            state.js8call_host = config.js8call_host.clone();
+        }
+        if config.js8call_port != 0 {
+            state.js8call_port = config.js8call_port;
+        }
+        state
+    }
 }
 
 #[cfg(test)]

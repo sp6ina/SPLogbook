@@ -33,6 +33,14 @@ impl SpLogApp {
 
     /// Powiadomienia z zadań w tle (rotator, kopie zapasowe) trafiają do logu i na ekran.
     pub fn poll_background_notices(&mut self) {
+        if self
+            .runtime
+            .rest_api_bind_failed
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.runtime.rest_api_enabled = false;
+            self.runtime.rest_api_server = None;
+        }
         while let Ok(notice) = self.runtime.notice_rx.try_recv() {
             let text = notice.msg.text(self.gui.appearance.language);
             match notice.severity {
@@ -306,20 +314,43 @@ impl SpLogApp {
     pub fn poll_cat_proxy_commands(&mut self) {
         use crate::cat::server::RigServerCommand;
         let mut proxy_cmds = Vec::new();
+        let mut lagged = false;
         if let Some(ref mut rx) = self.cat.proxy_rx {
             loop {
                 match rx.try_recv() {
                     Ok(cmd) => proxy_cmds.push(cmd),
                     Err(tokio::sync::broadcast::error::TryRecvError::Lagged(skipped)) => {
                         log::warn!(
-                            "[CAT Proxy] Skipped {skipped} lagged proxy commands; continuing poll"
+                            "[CAT Proxy] Skipped {skipped} lagged proxy commands; refreshing full CAT snapshot"
                         );
+                        lagged = true;
                     }
                     Err(
                         tokio::sync::broadcast::error::TryRecvError::Empty
                         | tokio::sync::broadcast::error::TryRecvError::Closed,
                     ) => break,
                 }
+            }
+        }
+        if lagged {
+            let cat_snap = self.cat.runtime.snapshot();
+            if let Some(ref rx_target) = cat_snap.active_rx
+                && let Some(svc) = cat_snap.rigs.get(&rx_target.rig_id)
+            {
+                let is_conn = matches!(
+                    svc.lifecycle,
+                    crate::cat::service::RigServiceState::Ready
+                        | crate::cat::service::RigServiceState::Degraded
+                );
+                let mut st = svc.state.clone().unwrap_or_default();
+                st.connected = is_conn;
+                let is_tx = match cat_snap.tx_state {
+                    crate::cat::tx_arbiter::TxArbiterState::Owned { ref rig_id, .. } => {
+                        rig_id == &rx_target.rig_id
+                    }
+                    _ => false,
+                };
+                self.update_cat_state_from_telemetry(st, is_tx);
             }
         }
         for cmd in proxy_cmds {

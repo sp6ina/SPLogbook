@@ -87,6 +87,16 @@ pub fn request_stop() {
     STOP_PLAYBACK.store(true, Ordering::SeqCst);
 }
 
+/// Zwraca `true`, jeśli zgłoszono zatrzymanie odtwarzania.
+pub fn is_stop_requested() -> bool {
+    STOP_PLAYBACK.load(Ordering::SeqCst)
+}
+
+/// Resetuje flagę zatrzymania przed serią powtórzeń.
+pub fn clear_stop_request() {
+    STOP_PLAYBACK.store(false, Ordering::SeqCst);
+}
+
 /// Odtwarza plik WAV do domyślnego urządzenia wyjściowego (blokujące, przerywalne przez `request_stop`).
 pub fn play_wav_file(path: &str) -> Result<(), VoiceKeyerError> {
     request_stop();
@@ -104,6 +114,13 @@ pub fn play_wav_file(path: &str) -> Result<(), VoiceKeyerError> {
     player.append(source);
     wait_until_done_or_stopped(&player);
     Ok(())
+}
+
+/// Odtwarza pojedynczy cykl komunikatu voice keyer'a bez pętli powtarzania.
+pub fn play_message_once(msg: &VoiceKeyerMessage) -> Result<(), VoiceKeyerError> {
+    let mut single = msg.clone();
+    single.repeat = false;
+    play_message(&single)
 }
 
 /// Odtwarza komunikat voice keyer'a. Gdy plik WAV nie jest ustawiony,

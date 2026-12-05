@@ -115,6 +115,12 @@ fn default_fldigi_host() -> String {
 fn default_fldigi_port() -> u16 {
     7362
 }
+fn default_js8call_host() -> String {
+    "127.0.0.1".to_string()
+}
+fn default_js8call_port() -> u16 {
+    2442
+}
 fn default_lan_sync_port() -> u16 {
     7373
 }
@@ -513,12 +519,18 @@ pub struct AppConfig {
     pub cat_station: Option<crate::cat::config::CatStationConfig>,
 
     // Konfiguracja FLDigi
-    #[serde(default)]
-    pub fldigi_enabled: bool,
     #[serde(default = "default_fldigi_host")]
     pub fldigi_host: String,
     #[serde(default = "default_fldigi_port")]
     pub fldigi_port: u16,
+
+    // Konfiguracja JS8Call (TCP API)
+    #[serde(default)]
+    pub js8call_enabled: bool,
+    #[serde(default = "default_js8call_host")]
+    pub js8call_host: String,
+    #[serde(default = "default_js8call_port")]
+    pub js8call_port: u16,
 
     // Konfiguracja PSK Reporter
     #[serde(default)]
@@ -703,11 +715,6 @@ pub struct AppConfig {
     #[serde(default)]
     pub workspace_locked: bool,
 
-    /// Tryb zakładek w kolumnach dokowanego układu: true = kafelki w kolumnie
-    /// prezentowane jako zakładki (jedna aktywna na raz), false = układ pionowy.
-    #[serde(default)]
-    pub tabbed_columns: bool,
-
     /// Zserializowany układ dokowania paneli (egui_dock::DockState<String>).
     /// Zapisany jako surowy JSON, aby nie sprzęgać schematu konfiguracji
     /// z wewnętrzną reprezentacją egui_dock. `None` = brak zapisanego układu
@@ -783,9 +790,11 @@ impl std::fmt::Debug for AppConfig {
             .field("tci_host", &self.tci_host)
             .field("tci_port", &self.tci_port)
             .field("cat_station", &self.cat_station)
-            .field("fldigi_enabled", &self.fldigi_enabled)
             .field("fldigi_host", &self.fldigi_host)
             .field("fldigi_port", &self.fldigi_port)
+            .field("js8call_enabled", &self.js8call_enabled)
+            .field("js8call_host", &self.js8call_host)
+            .field("js8call_port", &self.js8call_port)
             .field("psk_reporter_enabled", &self.psk_reporter_enabled)
             .field("n1mm_broadcast_enabled", &self.n1mm_broadcast_enabled)
             .field("n1mm_broadcast_host", &self.n1mm_broadcast_host)
@@ -870,7 +879,6 @@ impl std::fmt::Debug for AppConfig {
             .field("workspace_pages", &self.workspace_pages.len())
             .field("active_workspace_page", &self.active_workspace_page)
             .field("workspace_locked", &self.workspace_locked)
-            .field("tabbed_columns", &self.tabbed_columns)
             .field("dock_layout", &self.dock_layout)
             .field("logbook_columns", &self.logbook_columns)
             .field("logbook_column_presets", &self.logbook_column_presets)
@@ -1756,9 +1764,12 @@ impl Default for AppConfig {
             tci_port: 40001,
             cat_station: None,
 
-            fldigi_enabled: false,
             fldigi_host: "127.0.0.1".to_string(),
             fldigi_port: 7362,
+
+            js8call_enabled: false,
+            js8call_host: default_js8call_host(),
+            js8call_port: default_js8call_port(),
 
             psk_reporter_enabled: false,
 
@@ -1919,7 +1930,6 @@ impl Default for AppConfig {
             workspace_locked: false,
 
             schema_version: default_schema_version(),
-            tabbed_columns: false,
             dock_layout: None,
             plugins_enabled: true,
             plugins_dir: default_plugins_dir(),

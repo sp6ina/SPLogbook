@@ -89,10 +89,19 @@ pub fn render_voice_keyer_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                 );
                             });
                             ui.horizontal(|ui| {
-                                if ui.button(tr(key::VOICE_PREVIEW, lang)).clicked() {
+                                if ui
+                                    .add_enabled(
+                                        msg.enabled,
+                                        egui::Button::new(tr(key::VOICE_PREVIEW, lang)),
+                                    )
+                                    .clicked()
+                                {
                                     preview_idx = Some(idx);
                                 }
-                                if ui.button("📻 TX").clicked() {
+                                if ui
+                                    .add_enabled(msg.enabled, egui::Button::new("📻 TX"))
+                                    .clicked()
+                                {
                                     tx_idx = Some(idx);
                                 }
                                 let recording_here = app.voice_keyer.recording == Some(idx);
@@ -126,13 +135,25 @@ pub fn render_voice_keyer_window(app: &mut SpLogApp, ctx: &egui::Context) {
                     // Przetwarzanie akcji po pętli (unikamy jednoczesnego pożyczania)
                     if let Some(idx) = preview_idx
                         && let Some(m) = app.config.voice_keyer_messages.get(idx).cloned()
+                        && m.enabled
                     {
+                        let notices = app.runtime.notice_sender();
                         std::thread::spawn(move || {
-                            let _ = crate::media::voice_keyer::play_message(&m);
+                            if let Err(e) = crate::media::voice_keyer::play_message(&m) {
+                                log::warn!("VoiceKeyer preview failed: {e}");
+                                notices.send(
+                                    crate::gui::state::ToastSeverity::Error,
+                                    crate::core::i18n::Msg::new(
+                                        crate::core::i18n::key::PLUGIN_VOICE_REFUSED,
+                                    )
+                                    .arg("err", e.to_string()),
+                                );
+                            }
                         });
                     }
                     if let Some(idx) = tx_idx
                         && let Some(m) = app.config.voice_keyer_messages.get(idx).cloned()
+                        && m.enabled
                     {
                         app.voice_keyer.active = Some(idx);
                         transmit_message(&m, app);
@@ -154,6 +175,9 @@ pub fn render_voice_keyer_window(app: &mut SpLogApp, ctx: &egui::Context) {
 
 /// Kluczuje PTT (jeśli włączone i CAT połączony), odtwarza komunikat, zwalnia PTT.
 fn transmit_message(msg: &VoiceKeyerMessage, app: &mut SpLogApp) {
+    if !msg.enabled {
+        return;
+    }
     let connected = app.cat.connected;
     let was_already_transmitting = app.cat.rig_state.ptt || app.cat.ptt_active;
     let key_ptt = msg.ptt && connected && !was_already_transmitting;
@@ -197,45 +221,107 @@ fn transmit_message(msg: &VoiceKeyerMessage, app: &mut SpLogApp) {
 
     let msg_clone = msg.clone();
     tokio::spawn(async move {
-        if key_ptt && let Some(ref rig_id) = tx_rig {
-            match rt
-                .request_tx_confirmed(rig_id.clone(), std::time::Duration::from_millis(1500))
-                .await
+        if let Some(wav_path) = msg_clone
+            .wav_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            let probe_path = std::path::PathBuf::from(wav_path);
+            match tokio::task::spawn_blocking(move || {
+                crate::media::voice_keyer::probe_wav_file(&probe_path)
+            })
+            .await
             {
-                Ok(()) => {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    let m2 = msg_clone.clone();
-                    match tokio::task::spawn_blocking(move || {
-                        crate::media::voice_keyer::play_message(&m2)
-                    })
-                    .await
-                    {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => {
-                            log::warn!("VoiceKeyer playback failed: {e}");
-                            notices.send(
-                                crate::gui::state::ToastSeverity::Error,
-                                crate::core::i18n::Msg::new(
-                                    crate::core::i18n::key::PLUGIN_VOICE_REFUSED,
-                                )
-                                .arg("err", e.to_string()),
-                            );
-                        }
-                        Err(e) => log::warn!("VoiceKeyer playback task failed: {e}"),
-                    }
-                    if let Err(error) = rt
-                        .release_tx_confirmed(
-                            rig_id.clone(),
-                            std::time::Duration::from_millis(1500),
-                        )
-                        .await
-                    {
-                        log::error!("VoiceKeyer PTT release failed: {error}");
-                        rt.resync_tx(rig_id.clone(), std::time::Duration::from_millis(1500));
-                    }
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    log::warn!("VoiceKeyer WAV probe failed before PTT: {e}");
+                    notices.send(
+                        crate::gui::state::ToastSeverity::Error,
+                        crate::core::i18n::Msg::new(crate::core::i18n::key::PLUGIN_VOICE_REFUSED)
+                            .arg("err", e.to_string()),
+                    );
+                    return;
                 }
                 Err(e) => {
-                    log::error!("VoiceKeyer PTT request rejected by TxArbiter: {e}");
+                    log::warn!("VoiceKeyer WAV probe task failed: {e}");
+                    return;
+                }
+            }
+        }
+
+        if key_ptt && let Some(ref rig_id) = tx_rig {
+            crate::media::voice_keyer::clear_stop_request();
+            loop {
+                match rt
+                    .request_tx_confirmed(rig_id.clone(), std::time::Duration::from_millis(1500))
+                    .await
+                {
+                    Ok(()) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        let m2 = msg_clone.clone();
+                        let play_res = tokio::task::spawn_blocking(move || {
+                            crate::media::voice_keyer::play_message_once(&m2)
+                        })
+                        .await;
+                        let mut had_error = false;
+                        match play_res {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => {
+                                had_error = true;
+                                log::warn!("VoiceKeyer playback failed: {e}");
+                                notices.send(
+                                    crate::gui::state::ToastSeverity::Error,
+                                    crate::core::i18n::Msg::new(
+                                        crate::core::i18n::key::PLUGIN_VOICE_REFUSED,
+                                    )
+                                    .arg("err", e.to_string()),
+                                );
+                            }
+                            Err(e) => {
+                                had_error = true;
+                                log::warn!("VoiceKeyer playback task failed: {e}");
+                            }
+                        }
+                        if let Err(error) = rt
+                            .release_tx_confirmed(
+                                rig_id.clone(),
+                                std::time::Duration::from_millis(1500),
+                            )
+                            .await
+                        {
+                            log::error!("VoiceKeyer PTT release failed: {error}");
+                            rt.resync_tx(rig_id.clone(), std::time::Duration::from_millis(1500));
+                            break;
+                        }
+                        if had_error
+                            || !msg_clone.repeat
+                            || crate::media::voice_keyer::is_stop_requested()
+                        {
+                            break;
+                        }
+                        // Krótka przerwa na nasłuch między cyklami powtarzania ze zwolnionym PTT.
+                        for _ in 0..30 {
+                            if crate::media::voice_keyer::is_stop_requested() {
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                        if crate::media::voice_keyer::is_stop_requested() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        log::error!("VoiceKeyer PTT request rejected by TxArbiter: {e}");
+                        notices.send(
+                            crate::gui::state::ToastSeverity::Error,
+                            crate::core::i18n::Msg::new(
+                                crate::core::i18n::key::PLUGIN_VOICE_REFUSED,
+                            )
+                            .arg("err", e.to_string()),
+                        );
+                        break;
+                    }
                 }
             }
         } else if !key_ptt {

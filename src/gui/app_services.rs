@@ -47,6 +47,10 @@ impl SpLogApp {
         // Poprzedni serwer (jeśli działa) jest zatrzymywany i zwalnia port, zanim powstanie
         // nowy — ponowne włączenie API nie kończy się `AddrInUse` (H-03).
         let previous = self.runtime.rest_api_server.take();
+        self.runtime
+            .rest_api_bind_failed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let bind_failed = self.runtime.rest_api_bind_failed.clone();
         let notices = self.runtime.notice_sender();
         self.runtime.rest_api_server = Some(
             crate::api::server::RestApiServerHandle::spawn_with_bind_callback(
@@ -54,6 +58,7 @@ impl SpLogApp {
                 port,
                 previous,
                 move |err| {
+                    bind_failed.store(true, std::sync::atomic::Ordering::SeqCst);
                     notices.send(
                         crate::gui::state::ToastSeverity::Error,
                         Msg::new(key::TOOLS_REST_API_BIND_FAILED)

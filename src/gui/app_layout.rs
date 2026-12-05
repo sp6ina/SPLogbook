@@ -698,10 +698,14 @@ impl SpLogApp {
         }
 
         // 1. Zdalne wybudzanie stacji Wake-on-LAN (WOL)
-        self.gui
+        if self
+            .gui
             .dialogs
             .wol_dialog
-            .show(ctx, self.gui.appearance.language);
+            .show(ctx, self.gui.appearance.language)
+        {
+            self.save_station_config();
+        }
         let clubs_action = self
             .gui
             .dialogs

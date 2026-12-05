@@ -91,43 +91,31 @@ mod tests {
     #[test]
     fn test_daylight_wcag_compliance() {
         let p = ThemePreset::Daylight.palette();
-        // Daylight: tekst >= 4.5:1, tokeny semantyczne >= 3:1
-        assert!(
-            contrast_ratio(p.text_primary, p.panel_bg) >= 4.5,
-            "Daylight text_primary failed"
-        );
-        assert!(
-            contrast_ratio(p.text_muted, p.panel_bg) >= 4.5,
-            "Daylight text_muted failed"
-        );
-        assert!(
-            contrast_ratio(p.accent, p.panel_bg) >= 3.0,
-            "Daylight accent failed"
-        );
-        assert!(
-            contrast_ratio(p.accent_alt, p.panel_bg) >= 4.5,
-            "Daylight accent_alt WCAG AA failed"
-        );
-        assert!(
-            contrast_ratio(p.success, p.panel_bg) >= 3.0,
-            "Daylight success failed"
-        );
-        assert!(
-            contrast_ratio(p.warning, p.panel_bg) >= 3.0,
-            "Daylight warning failed"
-        );
-        assert!(
-            contrast_ratio(p.danger, p.panel_bg) >= 3.0,
-            "Daylight danger failed"
-        );
-        assert!(
-            contrast_ratio(p.info, p.panel_bg) >= 4.5,
-            "Daylight info WCAG AA failed"
-        );
-        assert!(
-            contrast_ratio(p.info, p.surface_bg) >= 4.5,
-            "Daylight info on surface_bg WCAG AA failed"
-        );
+        let backgrounds = [
+            ("panel_bg", p.panel_bg),
+            ("surface_bg", p.surface_bg),
+            ("subtle_bg", p.subtle_bg),
+        ];
+        let foregrounds = [
+            ("text_primary", p.text_primary),
+            ("text_muted", p.text_muted),
+            ("text_subtle", p.text_subtle),
+            ("accent", p.accent),
+            ("accent_alt", p.accent_alt),
+            ("success", p.success),
+            ("warning", p.warning),
+            ("danger", p.danger),
+            ("info", p.info),
+        ];
+        for (bg_name, bg) in backgrounds {
+            for (fg_name, fg) in foregrounds {
+                let ratio = contrast_ratio(fg, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "Daylight {fg_name} on {bg_name} WCAG AA failed: {ratio:.2}:1"
+                );
+            }
+        }
     }
 
     #[test]

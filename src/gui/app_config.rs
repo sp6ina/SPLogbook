@@ -46,6 +46,10 @@ impl SpLogApp {
             .clone_from(&self.gui.dialogs.wol_dialog.broadcast_ip);
         cfg.wol_port = self.gui.dialogs.wol_dialog.port;
 
+        cfg.js8call_enabled = self.digital.js8call_enabled;
+        cfg.js8call_host.clone_from(&self.digital.js8call_host);
+        cfg.js8call_port = self.digital.js8call_port;
+
         cfg.current_language = self.gui.appearance.language.code().to_string();
         cfg.dock_layout = self.serialize_dock_layout();
 
@@ -115,6 +119,22 @@ impl SpLogApp {
             .contest_session
             .clone()
             .filter(|s| !s.contest_id.is_empty());
+    }
+
+    /// Przeładowuje lokalny callbook z bieżącymi ustawieniami pamięci podręcznej.
+    pub fn reload_local_callbook(&mut self) {
+        let cache_path = if self.config.callbook_cache_enabled {
+            self.paths
+                .active_db_path
+                .parent()
+                .map(|p| p.join("callbook_cache.db"))
+        } else {
+            None
+        };
+        self.services.local_callbook = std::sync::Arc::new(
+            crate::core::callbook::LocalCallbook::new()
+                .with_cache(cache_path, self.config.callbook_cache_ttl_days),
+        );
     }
 
     /// Tworzy zaktualizowaną strukturę [`AppConfig`] odzwierciedlającą bieżący stan aplikacji.
@@ -517,5 +537,61 @@ mod tests {
             initial_mtime, after_mtime,
             "Config file must not be saved on every idle frame"
         );
+    }
+
+    #[test]
+    fn wol_and_js8call_config_round_trip_through_build() {
+        let temp = tempfile::tempdir().unwrap();
+        let cfg_path = temp.path().join("station_config.json");
+        let db_path = temp.path().join("logbook.db");
+        let mut cfg = AppConfig::default();
+        cfg.wol_mac = "11:22:33:44:55:66".to_string();
+        cfg.wol_ip = "192.168.10.255".to_string();
+        cfg.wol_port = 7;
+        cfg.js8call_enabled = true;
+        cfg.js8call_host = "127.0.0.2".to_string();
+        cfg.js8call_port = 2443;
+
+        let deps = AppDeps {
+            log_db: Arc::new(Mutex::new(LogDatabase::open_in_memory().unwrap())),
+            prefix_matcher: Arc::new(PrefixMatcher::empty()),
+            scp_engine: Arc::new(Mutex::new(ScpEngine::new())),
+        };
+        let init = AppInit {
+            config: cfg,
+            config_file_path: cfg_path,
+            active_db_path: db_path,
+            shutdown_policy: ShutdownPolicy::None,
+        };
+        let app = SpLogApp::build(init, deps);
+        assert_eq!(app.gui.dialogs.wol_dialog.mac_address, "11:22:33:44:55:66");
+        assert_eq!(app.gui.dialogs.wol_dialog.broadcast_ip, "192.168.10.255");
+        assert_eq!(app.gui.dialogs.wol_dialog.port, 7);
+        assert!(app.digital.js8call_enabled);
+        assert_eq!(app.digital.js8call_host, "127.0.0.2");
+        assert_eq!(app.digital.js8call_port, 2443);
+
+        let snap = app.snapshot_config();
+        assert_eq!(snap.wol_mac, "11:22:33:44:55:66");
+        assert_eq!(snap.wol_ip, "192.168.10.255");
+        assert_eq!(snap.wol_port, 7);
+        assert!(snap.js8call_enabled);
+        assert_eq!(snap.js8call_host, "127.0.0.2");
+        assert_eq!(snap.js8call_port, 2443);
+    }
+
+    #[test]
+    fn legacy_config_with_removed_fields_deserializes() {
+        let temp = tempfile::tempdir().unwrap();
+        let cfg_path = temp.path().join("legacy_removed.json");
+        let json = r#"{
+            "tabbed_columns": true,
+            "fldigi_enabled": true
+        }"#;
+        std::fs::write(&cfg_path, json).unwrap();
+        let loaded = AppConfig::load_without_secrets(&cfg_path).unwrap();
+        assert!(!loaded.js8call_enabled);
+        assert_eq!(loaded.js8call_host, "127.0.0.1");
+        assert_eq!(loaded.js8call_port, 2442);
     }
 }
