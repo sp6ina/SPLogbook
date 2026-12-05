@@ -3667,8 +3667,10 @@ pub fn verify_artifact_integrity(
 
 /// Pobiera metadane najnowszego wydania z GitHub API (bez autoryzacji).
 pub async fn latest_release() -> Result<LatestRelease, UpdaterError> {
-    let client = crate::core::http::http_client_with_timeout(15);
-    let url = "https://api.github.com/repos/sp6ina/SPLogbook/releases/latest";
+    let url = validate_github_release_url(
+        "https://api.github.com/repos/sp6ina/SPLogbook/releases/latest",
+    )?;
+    let client = github_updater_http_client(15)?;
 
     let resp = client
         .get(url)
@@ -3796,12 +3798,66 @@ pub fn verify_sha256(data: &[u8], expected: &str) -> bool {
     actual.eq_ignore_ascii_case(expected)
 }
 
+/// Dozwolone hosty GitHub dla pobierania manifestu, podpisu i paczek aktualizacji.
+const ALLOWED_GITHUB_RELEASE_HOSTS: &[&str] = &[
+    "github.com",
+    "api.github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+
+/// Waliduje adres URL aktualizacji: wyłącznie HTTPS oraz host z allow-listy GitHub.
+pub fn validate_github_release_url(raw: &str) -> Result<reqwest::Url, UpdaterError> {
+    let url = reqwest::Url::parse(raw)
+        .map_err(|e| UpdaterError::Network(format!("Nieprawidłowy URL aktualizacji: {e}")))?;
+    if url.scheme() != "https" {
+        return Err(UpdaterError::Network(format!(
+            "Odrzucono niezabezpieczony schemat URL aktualizacji: {}",
+            url.scheme()
+        )));
+    }
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    if !ALLOWED_GITHUB_RELEASE_HOSTS.contains(&host.as_str()) {
+        return Err(UpdaterError::Network(format!(
+            "Host '{host}' nie znajduje się na liście dozwolonych hostów GitHub."
+        )));
+    }
+    Ok(url)
+}
+
+/// Klient HTTP dla pobierania wydań: wymusza `https_only(true)` oraz allow-listę hostów GitHub
+/// także dla przekierowań (np. `github.com` -> `objects.githubusercontent.com`).
+fn github_updater_http_client(timeout_secs: u64) -> Result<reqwest::Client, UpdaterError> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Zbyt wiele przekierowań podczas pobierania aktualizacji.");
+        }
+        let target = attempt.url();
+        let host = target.host_str().unwrap_or("").to_ascii_lowercase();
+        if target.scheme() == "https" && ALLOWED_GITHUB_RELEASE_HOSTS.contains(&host.as_str()) {
+            attempt.follow()
+        } else {
+            attempt.error(format!(
+                "Odrzucono przekierowanie aktualizacji do niedozwolonego hosta: {host}"
+            ))
+        }
+    });
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .user_agent(crate::core::http::USER_AGENT)
+        .https_only(true)
+        .redirect(policy)
+        .build()
+        .map_err(|e| UpdaterError::Network(format!("Błąd inicjalizacji klienta HTTPS: {e}")))
+}
+
 /// Pobiera plik do pamięci (używane dla manifestu i podpisu).
 pub async fn download_to_memory(url: &str, max_size: usize) -> Result<Vec<u8>, UpdaterError> {
-    let client = crate::core::http::http_client_with_timeout(30);
+    let validated = validate_github_release_url(url)?;
+    let client = github_updater_http_client(30)?;
 
     let mut resp = client
-        .get(url)
+        .get(validated)
         .header("User-Agent", "SPLogbook-update-check")
         .send()
         .await
@@ -3885,10 +3941,11 @@ pub async fn download_release_asset(
     asset: &ReleaseAsset,
     dest_path: &Path,
 ) -> Result<usize, UpdaterError> {
-    let client = crate::core::http::http_client_with_timeout(300);
+    let validated = validate_github_release_url(&asset.browser_download_url)?;
+    let client = github_updater_http_client(300)?;
 
     let resp = client
-        .get(&asset.browser_download_url)
+        .get(validated)
         .header("User-Agent", "SPLogbook-update-check")
         .send()
         .await
@@ -4129,10 +4186,11 @@ pub async fn download_verified_asset(
 ) -> Result<usize, UpdaterError> {
     use tokio::io::AsyncWriteExt;
 
-    let client = crate::core::http::http_client_with_timeout(300);
+    let validated = validate_github_release_url(asset.browser_download_url())?;
+    let client = github_updater_http_client(300)?;
 
     let mut resp = client
-        .get(asset.browser_download_url())
+        .get(validated)
         .header("User-Agent", "SPLogbook-update-check")
         .send()
         .await
@@ -11789,6 +11847,40 @@ mod tests {
             assert_eq!(std::fs::read(&copy).unwrap(), b"MZ helper");
             assert!(!stale.exists(), "leftovers of earlier attempts are removed");
             assert_ne!(copy, source);
+        }
+
+        #[test]
+        fn updater_github_url_enforces_https_and_host_allowlist() {
+            assert!(
+                super::super::validate_github_release_url(
+                    "https://github.com/sp6ina/SPLogbook/releases/download/v1.4.0/manifest.json"
+                )
+                .is_ok()
+            );
+            assert!(
+                super::super::validate_github_release_url(
+                    "https://objects.githubusercontent.com/github-production-release-asset/foo.zip"
+                )
+                .is_ok()
+            );
+            assert!(
+                super::super::validate_github_release_url(
+                    "https://release-assets.githubusercontent.com/foo.zip"
+                )
+                .is_ok()
+            );
+            assert!(
+                super::super::validate_github_release_url(
+                    "http://github.com/sp6ina/SPLogbook/releases/download/v1.4.0/manifest.json"
+                )
+                .is_err()
+            );
+            assert!(
+                super::super::validate_github_release_url(
+                    "https://evil.example.com/SPLogbook.zip"
+                )
+                .is_err()
+            );
         }
     }
 }

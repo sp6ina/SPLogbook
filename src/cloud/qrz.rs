@@ -31,7 +31,7 @@ pub struct QrzClient {
 
 impl QrzClient {
     pub fn new(username: impl Into<String>, password: impl Into<String>) -> Self {
-        let client = crate::core::http::http_client_with_timeout(10);
+        let client = crate::core::http::http_client_no_redirect(10);
 
         Self {
             client,
@@ -43,21 +43,26 @@ impl QrzClient {
 
     /// Loguje się do QRZ.COM i pobiera token sesji
     pub async fn login(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let resp = self
-            .client
-            .get("https://xmldata.qrz.com/xml/current/")
-            .query(&[
-                ("username", &self.username),
-                ("password", &self.password),
-                ("agent", &"SPLogbook".to_string()),
-            ])
+        let url = crate::core::http::SecretUrl::parse_with_params(
+            "https://xmldata.qrz.com/xml/current/",
+            &[
+                ("username", self.username.as_str()),
+                ("password", self.password.as_str()),
+                ("agent", "SPLogbook"),
+            ],
+        )?;
+        let resp = url
+            .get(&self.client)
             .send()
             .await
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
                 crate::core::http::sanitize_network_error(&e).into()
             })?
             .text()
-            .await?;
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+                crate::core::http::sanitize_network_error(&e).into()
+            })?;
 
         if let Some(key) = extract_tag(&resp, "Key") {
             self.session_key = Some(key);
@@ -82,17 +87,22 @@ impl QrzClient {
             .session_key
             .as_ref()
             .ok_or_else(|| "Nie udało się utworzyć sesji QRZ.COM".to_string())?;
-        let resp = self
-            .client
-            .get("https://xmldata.qrz.com/xml/current/")
-            .query(&[("s", key), ("callsign", &callsign.to_string())])
+        let url = crate::core::http::SecretUrl::parse_with_params(
+            "https://xmldata.qrz.com/xml/current/",
+            &[("s", key.as_str()), ("callsign", callsign)],
+        )?;
+        let resp = url
+            .get(&self.client)
             .send()
             .await
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
                 crate::core::http::sanitize_network_error(&e).into()
             })?
             .text()
-            .await?;
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+                crate::core::http::sanitize_network_error(&e).into()
+            })?;
 
         // Jeśli sesja wygasła, zaloguj się ponownie i ponów
         if resp.contains("Session Timeout") || resp.contains("Invalid session key") {
@@ -101,17 +111,22 @@ impl QrzClient {
                 .session_key
                 .as_ref()
                 .ok_or_else(|| "Nie udało się utworzyć sesji QRZ.COM".to_string())?;
-            let retry_resp = self
-                .client
-                .get("https://xmldata.qrz.com/xml/current/")
-                .query(&[("s", new_key), ("callsign", &callsign.to_string())])
+            let retry_url = crate::core::http::SecretUrl::parse_with_params(
+                "https://xmldata.qrz.com/xml/current/",
+                &[("s", new_key.as_str()), ("callsign", callsign)],
+            )?;
+            let retry_resp = retry_url
+                .get(&self.client)
                 .send()
                 .await
                 .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
                     crate::core::http::sanitize_network_error(&e).into()
                 })?
                 .text()
-                .await?;
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+                    crate::core::http::sanitize_network_error(&e).into()
+                })?;
             return Self::parse_qrz_response(&retry_resp, callsign);
         }
 

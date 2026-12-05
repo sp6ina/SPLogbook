@@ -83,7 +83,10 @@ impl MemorySyncStore {
 
     /// Pomocnicza metoda testowa: wstawia QSO do magazynu.
     pub fn insert_test_qso(&self, journal: &str, qso: QsoRecord) {
-        let mut d = self.data.lock().unwrap();
+        let mut d = self
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let journal_map = d.entry(journal.to_string()).or_default();
         journal_map.insert(qso.identity(), qso);
     }
@@ -92,7 +95,7 @@ impl MemorySyncStore {
     pub fn count(&self, journal: &str) -> usize {
         self.data
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(journal)
             .map_or(0, std::collections::HashMap::len)
     }
@@ -101,7 +104,7 @@ impl MemorySyncStore {
     pub fn get_all(&self, journal: &str) -> Vec<QsoRecord> {
         self.data
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(journal)
             .map(|m| m.values().cloned().collect())
             .unwrap_or_default()
@@ -110,7 +113,10 @@ impl MemorySyncStore {
 
 impl SyncStore for MemorySyncStore {
     fn inventory(&self, journal: &str) -> Result<HashSet<QsoIdentity>, SyncError> {
-        let d = self.data.lock().unwrap();
+        let d = self
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(d.get(journal)
             .map(|m| m.keys().cloned().collect())
             .unwrap_or_default())
@@ -121,7 +127,10 @@ impl SyncStore for MemorySyncStore {
         journal: &str,
         wanted: &HashSet<QsoIdentity>,
     ) -> Result<Vec<QsoRecord>, SyncError> {
-        let d = self.data.lock().unwrap();
+        let d = self
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match d.get(journal) {
             Some(m) => Ok(m
                 .iter()
@@ -133,7 +142,10 @@ impl SyncStore for MemorySyncStore {
     }
 
     fn import(&self, journal: &str, qsos: Vec<QsoRecord>) -> Result<usize, SyncError> {
-        let mut d = self.data.lock().unwrap();
+        let mut d = self
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let journal_map = d.entry(journal.to_string()).or_default();
         let mut inserted = 0;
         for q in qsos {

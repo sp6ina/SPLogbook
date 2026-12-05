@@ -9,6 +9,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// Maksymalny dopuszczalny rozmiar pojedynczej ramki: 8 MiB.
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
+/// Maksymalny rozmiar wstępnej ramki handshake (`ClientHello` / `ServerHello`): 4 KiB.
+pub const MAX_HANDSHAKE_FRAME_BYTES: usize = 4 * 1024;
+
 /// Całkowity stały narzut transportowy i kryptograficzny (44 bajty):
 /// - 24 B nonce (XChaCha20)
 /// - 16 B tag uwierzytelniający (Poly1305)
@@ -28,12 +31,14 @@ pub fn encode_length(len: usize) -> [u8; 4] {
 
 /// Dekoduje 4-bajtową długość ramki i weryfikuje limit MAX_FRAME_BYTES.
 pub fn decode_length(bytes: &[u8; 4]) -> Result<usize, SyncError> {
+    decode_length_with_limit(bytes, MAX_FRAME_BYTES)
+}
+
+/// Dekoduje 4-bajtową długość ramki i weryfikuje jawny limit bajtów.
+pub fn decode_length_with_limit(bytes: &[u8; 4], limit: usize) -> Result<usize, SyncError> {
     let len = u32::from_be_bytes(*bytes) as usize;
-    if len > MAX_FRAME_BYTES {
-        return Err(SyncError::FrameTooLarge {
-            size: len,
-            limit: MAX_FRAME_BYTES,
-        });
+    if len > limit {
+        return Err(SyncError::FrameTooLarge { size: len, limit });
     }
     Ok(len)
 }
@@ -41,6 +46,14 @@ pub fn decode_length(bytes: &[u8; 4]) -> Result<usize, SyncError> {
 /// Odczytuje kompletną ramkę ze strumienia asynchronicznego.
 /// Nie alokuje pamięci powyżej limitu MAX_FRAME_BYTES przy odebraniu nadmiarowej deklaracji długości.
 pub async fn read_frame<R>(reader: &mut R) -> Result<Vec<u8>, SyncError>
+where
+    R: AsyncRead + Unpin,
+{
+    read_frame_with_limit(reader, MAX_FRAME_BYTES).await
+}
+
+/// Odczytuje kompletną ramkę ze strumienia z podanym limitem bajtów przed alokacją bufora.
+pub async fn read_frame_with_limit<R>(reader: &mut R, limit: usize) -> Result<Vec<u8>, SyncError>
 where
     R: AsyncRead + Unpin,
 {
@@ -53,7 +66,7 @@ where
         Err(e) => return Err(SyncError::Io(e.to_string())),
     }
 
-    let len = decode_length(&len_buf)?;
+    let len = decode_length_with_limit(&len_buf, limit)?;
     if len == 0 {
         return Ok(Vec::new());
     }

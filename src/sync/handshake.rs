@@ -8,7 +8,7 @@ use super::crypto::{
     derive_key, random_nonce_16,
 };
 use super::error::SyncError;
-use super::frame::{read_frame, write_frame};
+use super::frame::{MAX_HANDSHAKE_FRAME_BYTES, read_frame_with_limit, write_frame};
 use super::protocol::{ClientHello, MAGIC, Message, PROTOCOL_VERSION, Reject, ServerHello};
 use super::session::SyncSession;
 use std::time::Duration;
@@ -20,16 +20,9 @@ pub struct HandshakeResult {
     pub remote_station: String,
 }
 
-/// Wykonuje handshake po stronie Hosta (serwera).
-/// Przyjmuje połączenie TCP, wstępnie wyliczony klucz serwera i sól serwera.
-pub async fn host_handshake(
-    mut stream: TcpStream,
-    server_station: &str,
-    server_salt: &[u8; SALT_LEN],
-    server_key: &[u8; KEY_LEN],
-) -> Result<HandshakeResult, SyncError> {
-    // 1. Odbiór ClientHello
-    let client_hello_bytes = read_frame(&mut stream).await?;
+/// Odbiera i waliduje wstępną ramkę `ClientHello` (z limitem 4 KiB) przed kosztownym Argon2id.
+async fn recv_and_validate_client_hello(stream: &mut TcpStream) -> Result<ClientHello, SyncError> {
+    let client_hello_bytes = read_frame_with_limit(stream, MAX_HANDSHAKE_FRAME_BYTES).await?;
     let client_hello: ClientHello = if let Ok(h) = serde_json::from_slice(&client_hello_bytes) {
         h
     } else {
@@ -37,7 +30,7 @@ pub async fn host_handshake(
             expected: PROTOCOL_VERSION,
         };
         if let Ok(rej_bytes) = serde_json::to_vec(&reject) {
-            let _ = write_frame(&mut stream, &rej_bytes).await;
+            let _ = write_frame(stream, &rej_bytes).await;
         }
         return Err(SyncError::InvalidMagic);
     };
@@ -47,7 +40,7 @@ pub async fn host_handshake(
             expected: PROTOCOL_VERSION,
         };
         if let Ok(rej_bytes) = serde_json::to_vec(&reject) {
-            let _ = write_frame(&mut stream, &rej_bytes).await;
+            let _ = write_frame(stream, &rej_bytes).await;
         }
         return Err(SyncError::InvalidMagic);
     }
@@ -57,7 +50,7 @@ pub async fn host_handshake(
             expected: PROTOCOL_VERSION,
         };
         if let Ok(rej_bytes) = serde_json::to_vec(&reject) {
-            let _ = write_frame(&mut stream, &rej_bytes).await;
+            let _ = write_frame(stream, &rej_bytes).await;
         }
         return Err(SyncError::ProtocolMismatch {
             expected: PROTOCOL_VERSION,
@@ -65,6 +58,16 @@ pub async fn host_handshake(
         });
     }
 
+    Ok(client_hello)
+}
+
+async fn finish_host_handshake(
+    mut stream: TcpStream,
+    client_hello: ClientHello,
+    server_station: &str,
+    server_salt: &[u8; SALT_LEN],
+    server_key: &[u8; KEY_LEN],
+) -> Result<HandshakeResult, SyncError> {
     // 2. Wysłanie ServerHello
     let server_nonce = random_nonce_16();
     let server_hello = ServerHello {
@@ -103,6 +106,35 @@ pub async fn host_handshake(
     }
 }
 
+/// Wykonuje handshake po stronie Hosta, odczytując i walidując `ClientHello` (limit 4 KiB)
+/// zanim uruchomi Argon2id (`derive_key`) w puli wątków blokujących `spawn_blocking`.
+pub async fn host_handshake_with_secret(
+    mut stream: TcpStream,
+    server_station: &str,
+    server_salt: &[u8; SALT_LEN],
+    secret: &str,
+) -> Result<HandshakeResult, SyncError> {
+    let client_hello = recv_and_validate_client_hello(&mut stream).await?;
+    let secret_owned = secret.to_string();
+    let salt_copy = *server_salt;
+    let server_key = tokio::task::spawn_blocking(move || derive_key(&secret_owned, &salt_copy))
+        .await
+        .map_err(|e| SyncError::Io(format!("key derivation task failed: {e}")))??;
+    finish_host_handshake(stream, client_hello, server_station, server_salt, &server_key).await
+}
+
+/// Wykonuje handshake po stronie Hosta (serwera).
+/// Przyjmuje połączenie TCP, wstępnie wyliczony klucz serwera i sól serwera.
+pub async fn host_handshake(
+    mut stream: TcpStream,
+    server_station: &str,
+    server_salt: &[u8; SALT_LEN],
+    server_key: &[u8; KEY_LEN],
+) -> Result<HandshakeResult, SyncError> {
+    let client_hello = recv_and_validate_client_hello(&mut stream).await?;
+    finish_host_handshake(stream, client_hello, server_station, server_salt, server_key).await
+}
+
 /// Wykonuje handshake po stronie Peera (klienta).
 pub async fn peer_handshake(
     mut stream: TcpStream,
@@ -125,8 +157,8 @@ pub async fn peer_handshake(
         serde_json::to_vec(&client_hello).map_err(|e| SyncError::Serialization(e.to_string()))?;
     write_frame(&mut stream, &client_hello_bytes).await?;
 
-    // 2. Odbiór ServerHello lub Reject
-    let response_bytes = read_frame(&mut stream).await?;
+    // 2. Odbiór ServerHello lub Reject (limit 4 KiB)
+    let response_bytes = read_frame_with_limit(&mut stream, MAX_HANDSHAKE_FRAME_BYTES).await?;
 
     if let Ok(reject) = serde_json::from_slice::<Reject>(&response_bytes) {
         return Err(SyncError::ProtocolMismatch {
@@ -145,8 +177,12 @@ pub async fn peer_handshake(
         });
     }
 
-    // 3. Wyprowadzenie klucza z soli serwera
-    let key = derive_key(secret, &server_hello.salt)?;
+    // 3. Wyprowadzenie klucza z soli serwera poza wątkami wykonawczymi Tokio
+    let secret_owned = secret.to_string();
+    let salt_copy = server_hello.salt;
+    let key = tokio::task::spawn_blocking(move || derive_key(&secret_owned, &salt_copy))
+        .await
+        .map_err(|e| SyncError::Io(format!("key derivation task failed: {e}")))??;
     let session_id = compute_session_id(&client_nonce, &server_hello.server_nonce);
 
     // 4. Inicjalizacja sesji: Peer wysyła z DIRECTION_PEER_TO_HOST, odbiera z DIRECTION_HOST_TO_PEER

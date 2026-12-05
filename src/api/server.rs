@@ -868,7 +868,38 @@ where
 
 async fn get_status(
     State(state): State<ApiState>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Json<StatusResponse>, (StatusCode, String)> {
+    let key_configured = !state.api_key.trim().is_empty();
+    let authenticated = if !key_configured {
+        true
+    } else {
+        let header_key = headers.get("x-api-key").and_then(|v| v.to_str().ok());
+        let bearer_key = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|auth| {
+                auth.strip_prefix("Bearer ")
+                    .or_else(|| auth.strip_prefix("bearer "))
+            });
+        header_key
+            .or(bearer_key)
+            .is_some_and(|provided| constant_time_eq(provided.as_bytes(), state.api_key.as_bytes()))
+    };
+
+    if !authenticated {
+        return Ok(Json(StatusResponse {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            adif_version: ADIF_VERSION.to_string(),
+            callsign: String::new(),
+            total_qsos: 0,
+            uptime_secs: state.start_time.elapsed().as_secs(),
+            rig_connected: false,
+            frequency_hz: 0,
+            mode: String::new(),
+        }));
+    }
+
     let total_qsos = with_db(&state, move |db| db.count_all()).await?;
     let (rig_connected, frequency_hz, mode) = {
         let rig = state
@@ -1557,6 +1588,10 @@ async fn post_rig_control(
     }
 
     let cat_runtime = state.current_cat_runtime().await;
+    if let Some(freq) = req.frequency_hz {
+        validate_frequency_hz(freq)?;
+    }
+
     if let Some(ref rt) = cat_runtime {
         let snap = rt.snapshot();
         let target_rig = snap
@@ -1567,46 +1602,66 @@ async fn post_rig_control(
             .unwrap_or_else(|| RigId::new("rig-1").unwrap_or_else(|_| RigId::hub()));
 
         if let Some(freq) = req.frequency_hz {
-            let _ = rt
-                .execute_cmd_for_rig(
-                    target_rig.clone(),
-                    RigCommand::SetFrequency(freq),
-                    Duration::from_millis(1500),
+            rt.execute_cmd_for_rig(
+                target_rig.clone(),
+                RigCommand::SetFrequency(freq),
+                Duration::from_millis(1500),
+            )
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    format!("CAT SetFrequency failed: {e}"),
                 )
-                .await;
+            })?;
         }
         if let Some(ref mode) = req.mode {
-            let _ = rt
-                .execute_cmd_for_rig(
-                    target_rig.clone(),
-                    RigCommand::SetMode {
-                        mode: mode.clone(),
-                        passband_hz: req.passband_hz.unwrap_or(0),
-                    },
-                    Duration::from_millis(1500),
+            rt.execute_cmd_for_rig(
+                target_rig.clone(),
+                RigCommand::SetMode {
+                    mode: mode.clone(),
+                    passband_hz: req.passband_hz.unwrap_or(0),
+                },
+                Duration::from_millis(1500),
+            )
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    format!("CAT SetMode failed: {e}"),
                 )
-                .await;
+            })?;
         }
         if let Some(ref vfo) = req.vfo {
-            let _ = rt
-                .execute_cmd_for_rig(
-                    target_rig.clone(),
-                    RigCommand::SetVfo(vfo.clone()),
-                    Duration::from_millis(1500),
+            rt.execute_cmd_for_rig(
+                target_rig.clone(),
+                RigCommand::SetVfo(vfo.clone()),
+                Duration::from_millis(1500),
+            )
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    format!("CAT SetVfo failed: {e}"),
                 )
-                .await;
+            })?;
         }
         if let Some(split) = req.split_enabled {
-            let _ = rt
-                .execute_cmd_for_rig(
-                    target_rig.clone(),
-                    RigCommand::SetSplit {
-                        enabled: split,
-                        tx_vfo: "VFOB".to_string(),
-                    },
-                    Duration::from_millis(1500),
+            rt.execute_cmd_for_rig(
+                target_rig.clone(),
+                RigCommand::SetSplit {
+                    enabled: split,
+                    tx_vfo: "VFOB".to_string(),
+                },
+                Duration::from_millis(1500),
+            )
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    format!("CAT SetSplit failed: {e}"),
                 )
-                .await;
+            })?;
         }
         if let Some(ptt) = req.ptt {
             if ptt {
@@ -4165,5 +4220,81 @@ mod tests {
         assert_eq!(resp_rel.status(), StatusCode::NO_CONTENT);
 
         runtime.shutdown(Duration::from_millis(300)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn status_hides_station_and_rig_when_api_key_enabled_without_auth() {
+        let mut state = test_api_state();
+        state.api_key = "status-secret-key".to_string();
+        state.callsign = "SP6INA".to_string();
+        {
+            let mut rig = state.rig_state.write().unwrap();
+            rig.connected = true;
+            rig.frequency_hz = 14_074_000;
+            rig.mode = "FT8".to_string();
+        }
+        let app = build_api_router(state);
+
+        // Bez klucza: tylko wersja i uptime, brak znaku/częstotliwości/QSO
+        let resp = call_router(
+            &app,
+            Request::builder()
+                .uri("/api/v1/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: StatusResponse = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(body.callsign.is_empty());
+        assert_eq!(body.frequency_hz, 0);
+        assert!(!body.rig_connected);
+
+        // Z kluczem: pełny status stacji
+        let resp_auth = call_router(
+            &app,
+            Request::builder()
+                .uri("/api/v1/status")
+                .header("x-api-key", "status-secret-key")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp_auth.status(), StatusCode::OK);
+        let body_auth: StatusResponse = serde_json::from_slice(
+            &axum::body::to_bytes(resp_auth.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body_auth.callsign, "SP6INA");
+        assert_eq!(body_auth.frequency_hz, 14_074_000);
+        assert!(body_auth.rig_connected);
+    }
+
+    #[tokio::test]
+    async fn post_rig_rejects_invalid_frequency_without_mutating_state() {
+        let state = test_api_state();
+        {
+            let mut rig = state.rig_state.write().unwrap();
+            rig.frequency_hz = 7_025_000;
+        }
+        let app = build_api_router(state.clone());
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/rig")
+            .header("x-api-key", &state.api_key)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::json!({ "frequency_hz": 0 }).to_string()))
+            .unwrap();
+        let resp = call_router(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(state.rig_state.read().unwrap().frequency_hz, 7_025_000);
     }
 }

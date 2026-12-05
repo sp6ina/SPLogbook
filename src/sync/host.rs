@@ -5,7 +5,7 @@
 
 use super::crypto::random_salt;
 use super::error::SyncError;
-use super::handshake::host_handshake;
+use super::handshake::host_handshake_with_secret;
 use super::protocol::Message;
 use super::service::{SyncEvent, SyncState, SyncStatus};
 use super::session::{SessionSender, SyncSession};
@@ -160,14 +160,17 @@ impl SyncHost {
 
     /// Zwraca liczbę aktualnie połączonych i uwierzytelnionych peerów.
     pub fn connected_peers(&self) -> usize {
-        self.peers.lock().unwrap().len()
+        self.peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     /// Zwraca listę znaków stacji aktualnie połączonych peerów.
     pub fn peer_stations(&self) -> Vec<String> {
         self.peers
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
             .map(|p| p.station.clone())
             .collect()
@@ -196,7 +199,10 @@ impl SyncHost {
             handle.abort();
         }
 
-        let mut p = self.peers.lock().unwrap();
+        let mut p = self
+            .peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (_, peer) in p.drain() {
             let _ = peer.sender.try_send(Message::Bye);
             peer.abort_handle.abort();
@@ -249,38 +255,42 @@ async fn run_listener_loop(
         };
 
         // Sprawdzenie limitu aktywnych klientów przed handshake'iem
-        if peers.lock().unwrap().len() >= MAX_ACTIVE_PEERS {
+        if peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+            >= MAX_ACTIVE_PEERS
+        {
             let _ = events.send(SyncEvent::Error(SyncError::ClientLimitReached));
             drop(stream);
             continue;
         }
 
-        let sem = handshake_sem.clone();
+        // Ograniczenie liczby równoległych handshake'ów PRZED tokio::spawn (ochrona przed zalewem połączeń).
+        let Ok(permit) = handshake_sem.clone().try_acquire_owned() else {
+            let _ = events.send(SyncEvent::Error(SyncError::ClientLimitReached));
+            drop(stream);
+            continue;
+        };
+
         let peers = peers.clone();
         let next_peer_id = next_peer_id.clone();
         let events = events.clone();
         let peer_stop_rx = stop_tx.subscribe();
         let station = station.clone();
         let secret = secret.clone();
-        let peer_journal = journal.as_ref().map(|j| j.lock().unwrap().clone());
+        let peer_journal = journal.as_ref().map(|j| {
+            j.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        });
         let peer_store = store.clone();
 
         tokio::spawn(async move {
-            let Ok(permit) = sem.acquire_owned().await else {
-                return;
-            };
-
             let server_salt = random_salt();
-            let server_key = match super::crypto::derive_key(&secret, &server_salt) {
-                Ok(k) => k,
-                Err(err) => {
-                    let _ = events.send(SyncEvent::Error(err));
-                    return;
-                }
-            };
             let handshake_result = match tokio::time::timeout(
                 HOST_HANDSHAKE_TIMEOUT,
-                host_handshake(stream, &station, &server_salt, &server_key),
+                host_handshake_with_secret(stream, &station, &server_salt, &secret),
             )
             .await
             {
@@ -316,7 +326,9 @@ async fn run_listener_loop(
             let abort_handle = session_handle.abort_handle();
 
             {
-                let mut p = peers.lock().unwrap();
+                let mut p = peers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if p.len() >= MAX_ACTIVE_PEERS {
                     let _ = events.send(SyncEvent::Error(SyncError::ClientLimitReached));
                     abort_handle.abort();
@@ -341,7 +353,9 @@ async fn run_listener_loop(
 
             // Sprzątanie po rozłączeniu peera
             {
-                let mut p = peers.lock().unwrap();
+                let mut p = peers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 p.remove(&peer_id);
                 let _ = events.send(SyncEvent::Status(SyncStatus {
                     state: SyncState::Listening,
@@ -448,7 +462,9 @@ fn relay_to_peers(
     let mut sent = 0;
     let mut slow_peers = Vec::new();
     {
-        let p = peers.lock().unwrap();
+        let p = peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (&id, peer) in p.iter() {
             if Some(id) == exclude_id {
                 continue;
@@ -466,7 +482,9 @@ fn relay_to_peers(
     }
 
     if !slow_peers.is_empty() {
-        let mut p = peers.lock().unwrap();
+        let mut p = peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (slow_id, abort_handle) in slow_peers {
             p.remove(&slow_id);
             abort_handle.abort();

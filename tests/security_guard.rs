@@ -11567,12 +11567,14 @@ fn p1_f21_cabrillo_export_is_untruncated_and_journal_scoped_guard() {
         );
     }
     assert_eq!(
-        p1_f20_count(
-            &app_export,
-            "get_all_qsos_for_journal(&self.active_journal.id)"
-        ),
+        p1_f20_count(&app_export, "get_all_qsos_for_journal(&journal_id)"),
         3,
-        "F-21: export_cabrillo, export_pdf_log and export_gpx_log must all use get_all_qsos_for_journal(&self.active_journal.id)"
+        "export_cabrillo, export_pdf_log and export_gpx_log must all use get_all_qsos_for_journal(&journal_id)"
+    );
+    assert_eq!(
+        p1_f20_count(&app_export, "let journal_id = self.active_journal.id.clone();"),
+        3,
+        "export_cabrillo, export_pdf_log and export_gpx_log must scope journal_id from active_journal.id"
     );
 
     // 2. W `src/core/cabrillo.rs` brak podstawiania bieżącego zegara `now()` (fail-closed)

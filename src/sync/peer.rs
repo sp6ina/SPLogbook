@@ -135,17 +135,28 @@ impl SyncPeer {
 
     /// Zwraca aktualne opóźnienie backoff.
     pub fn current_backoff(&self) -> Duration {
-        *self.current_backoff.lock().unwrap()
+        *self
+            .current_backoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Sprawdza, czy Peer jest aktualnie połączony z Hostem.
     pub fn is_connected(&self) -> bool {
-        self.active_sender.lock().unwrap().is_some()
+        self.active_sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
     }
 
     /// Wysyła lokalne QSO do Hosta (który zretransmituje je do pozostałych peerów).
     pub fn broadcast_qso(&self, qso: QsoRecord) -> Result<(), SyncError> {
-        let sender = { self.active_sender.lock().unwrap().clone() };
+        let sender = {
+            self.active_sender
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        };
         match sender {
             Some(s) => s.try_send(Message::Qso(Box::new(qso))),
             None => Err(SyncError::ConnectionClosed),
@@ -159,7 +170,10 @@ impl SyncPeer {
             handle.abort();
         }
         {
-            let mut sender_lock = self.active_sender.lock().unwrap();
+            let mut sender_lock = self
+                .active_sender
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(sender) = sender_lock.take() {
                 let _ = sender.try_send(Message::Bye);
             }
@@ -190,7 +204,9 @@ async fn run_peer_loop(
 ) {
     let mut backoff = ReconnectBackoff::new();
     {
-        *current_backoff.lock().unwrap() = backoff.current();
+        *current_backoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = backoff.current();
     }
 
     loop {
@@ -237,7 +253,10 @@ async fn run_peer_loop(
 
                         let session = handshake_result.session;
                         {
-                            *active_sender.lock().unwrap() = Some(session.sender());
+                            *active_sender
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                Some(session.sender());
                         }
 
                         let _ = events.send(SyncEvent::Status(SyncStatus {
@@ -246,7 +265,11 @@ async fn run_peer_loop(
                         }));
 
                         // Pętla sesji
-                        let active_journal = journal.as_ref().map(|j| j.lock().unwrap().clone());
+                        let active_journal = journal.as_ref().map(|j| {
+                            j.lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .clone()
+                        });
                         run_peer_session(
                             session,
                             events.clone(),
@@ -258,7 +281,9 @@ async fn run_peer_loop(
 
                         // Koniec sesji (rozłączenie)
                         {
-                            *active_sender.lock().unwrap() = None;
+                            *active_sender
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                         }
 
                         if *stop_rx.borrow() {

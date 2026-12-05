@@ -107,7 +107,7 @@ pub struct HamQthXmlClient {
 
 impl HamQthXmlClient {
     pub fn new(username: String, password: String) -> Self {
-        let client = crate::core::http::http_client_with_timeout(10);
+        let client = crate::core::http::http_client_no_redirect(10);
 
         Self {
             client,
@@ -123,17 +123,20 @@ impl HamQthXmlClient {
             return Err(HamQthError::NotConfigured);
         }
 
-        let resp = self
-            .client
-            .get("https://www.hamqth.com/xml.php")
-            .query(&[("u", &self.username), ("p", &self.password)])
+        let url = crate::core::http::SecretUrl::parse_with_params(
+            "https://www.hamqth.com/xml.php",
+            &[("u", self.username.as_str()), ("p", self.password.as_str())],
+        )
+        .map_err(|e| HamQthError::Http(e.to_string()))?;
+        let resp = url
+            .get(&self.client)
             .send()
             .await
             .map_err(|e| HamQthError::Http(crate::core::http::sanitize_network_error(&e)))?;
         let xml = resp
             .text()
             .await
-            .map_err(|e| HamQthError::Http(e.to_string()))?;
+            .map_err(|e| HamQthError::Http(crate::core::http::sanitize_network_error(&e)))?;
 
         if let Some(sid) = extract_tag(&xml, "session_id") {
             self.session_id = Some(sid.clone());
@@ -161,21 +164,24 @@ impl HamQthXmlClient {
             .as_ref()
             .ok_or(HamQthError::SessionCreateFailed)?;
 
-        let resp = self
-            .client
-            .get("https://www.hamqth.com/xml.php")
-            .query(&[
+        let url = crate::core::http::SecretUrl::parse_with_params(
+            "https://www.hamqth.com/xml.php",
+            &[
                 ("id", sid.as_str()),
                 ("callsign", clean.as_str()),
                 ("prg", "SPLogbook"),
-            ])
+            ],
+        )
+        .map_err(|e| HamQthError::Http(e.to_string()))?;
+        let resp = url
+            .get(&self.client)
             .send()
             .await
             .map_err(|e| HamQthError::Http(crate::core::http::sanitize_network_error(&e)))?;
         let xml = resp
             .text()
             .await
-            .map_err(|e| HamQthError::Http(e.to_string()))?;
+            .map_err(|e| HamQthError::Http(crate::core::http::sanitize_network_error(&e)))?;
 
         // Jeśli sesja wygasła, zaloguj się ponownie
         let is_session_error = extract_tag(&xml, "error")
@@ -189,21 +195,24 @@ impl HamQthXmlClient {
                 .session_id
                 .as_ref()
                 .ok_or(HamQthError::SessionCreateFailed)?;
-            let resp2 = self
-                .client
-                .get("https://www.hamqth.com/xml.php")
-                .query(&[
+            let url2 = crate::core::http::SecretUrl::parse_with_params(
+                "https://www.hamqth.com/xml.php",
+                &[
                     ("id", sid2.as_str()),
                     ("callsign", clean.as_str()),
                     ("prg", "SPLogbook"),
-                ])
+                ],
+            )
+            .map_err(|e| HamQthError::Http(e.to_string()))?;
+            let resp2 = url2
+                .get(&self.client)
                 .send()
                 .await
-                .map_err(|e| HamQthError::Http(e.to_string()))?;
+                .map_err(|e| HamQthError::Http(crate::core::http::sanitize_network_error(&e)))?;
             let xml2 = resp2
                 .text()
                 .await
-                .map_err(|e| HamQthError::Http(e.to_string()))?;
+                .map_err(|e| HamQthError::Http(crate::core::http::sanitize_network_error(&e)))?;
             return Self::parse_hamqth_xml(&xml2, &clean);
         }
 
