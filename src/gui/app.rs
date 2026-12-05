@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
-use crate::cat::hamlib::RigState;
-use crate::cat::rotor::RotorState;
 use crate::core::awards::AwardsEngine;
 use crate::core::database::Journal;
 use crate::core::i18n::{Msg, key, tr};
@@ -225,21 +223,6 @@ impl SpLogApp {
 
         let sample_spots = Vec::new();
 
-        let rig = RigState {
-            frequency_hz: 14_025_000,
-            mode: "CW".to_string(),
-            passband_hz: 500,
-            s_meter_dbm: -127.0,
-            s_meter_unit: "S0".to_string(),
-            rf_power_watts: 0.0,
-            ..Default::default()
-        };
-
-        let rotor = RotorState {
-            azimuth_deg: 275.0,
-            ..Default::default()
-        };
-
         // Cache offline wyników callbook — obok bazy dziennika (katalog zapisywalny).
         let callbook_cache_path = if init.config.callbook_cache_enabled {
             init.active_db_path
@@ -266,25 +249,8 @@ impl SpLogApp {
             event_bus.clone(),
         );
 
-        let appearance = crate::gui::state::AppearanceState::from_config(&init.config);
-        let lang = appearance.language;
-        let show_wizard = !init.config.is_configured && init.config.station.callsign.is_empty();
-        let mut chrome = crate::gui::state::ChromeState::default();
-        chrome.show_welcome_wizard = show_wizard;
-        let mut dialogs = crate::gui::state::DialogState::default();
-        dialogs.wol_dialog = crate::gui::wol_dialog::WolDialog::from_config(
-            init.config.wol_mac.clone(),
-            init.config.wol_ip.clone(),
-            init.config.wol_port,
-        );
-        let mut gui = crate::gui::state::GuiState {
-            chrome,
-            appearance,
-            dialogs,
-            workspace: crate::gui::state::DockWorkspace::default(),
-            windows: crate::gui::state::WindowState::default(),
-        };
-        gui.windows.show_operator_assistant = init.config.operator_assistant_enabled;
+        let gui = Self::gui_state_from_config(&init.config);
+        let lang = gui.appearance.language;
 
         let views = crate::gui::state::ViewsState::from_config(&init.config);
         let online = crate::gui::state::OnlineSyncUiState::new();
@@ -336,26 +302,7 @@ impl SpLogApp {
                 ..Default::default()
             },
 
-            cat: crate::gui::state::CatState {
-                rig_state: rig,
-                rotor_state: rotor,
-                conn_type: if init.config.cat_auto_start_rigctld
-                    || !init.config.cat_serial_port.is_empty()
-                {
-                    crate::gui::state::CatConnection::Serial
-                } else {
-                    crate::gui::state::CatConnection::Tcp
-                },
-                mfg_selected: String::new(),
-                vfo: crate::gui::state::VfoState {
-                    split_offset_khz: 1.0,
-                    filter_preset: "FIL2".to_string(),
-                    preamp_att: "OFF".to_string(),
-                    nb_nr: false,
-                    agc_speed: "MID".to_string(),
-                },
-                ..Default::default()
-            },
+            cat: Self::initial_cat_state(&init.config),
 
             cluster: crate::gui::state::ClusterState {
                 spots: sample_spots,

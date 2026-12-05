@@ -348,6 +348,63 @@ impl SpLogApp {
             );
         }
     }
+
+    /// Stan okien, dialogów i wyglądu GUI wyprowadzony z konfiguracji przy starcie.
+    pub(super) fn gui_state_from_config(config: &AppConfig) -> crate::gui::state::GuiState {
+        let appearance = crate::gui::state::AppearanceState::from_config(config);
+        let mut chrome = crate::gui::state::ChromeState::default();
+        chrome.show_welcome_wizard = !config.is_configured && config.station.callsign.is_empty();
+        let mut dialogs = crate::gui::state::DialogState::default();
+        dialogs.wol_dialog = crate::gui::wol_dialog::WolDialog::from_config(
+            config.wol_mac.clone(),
+            config.wol_ip.clone(),
+            config.wol_port,
+        );
+        let mut gui = crate::gui::state::GuiState {
+            chrome,
+            appearance,
+            dialogs,
+            workspace: crate::gui::state::DockWorkspace::default(),
+            windows: crate::gui::state::WindowState::default(),
+        };
+        gui.windows.show_operator_assistant = config.operator_assistant_enabled;
+        gui
+    }
+
+    /// Początkowy stan CAT (radio, rotor, typ połączenia, VFO) przed pierwszym odczytem z radia.
+    pub(super) fn initial_cat_state(config: &AppConfig) -> crate::gui::state::CatState {
+        let rig_state = crate::cat::hamlib::RigState {
+            frequency_hz: 14_025_000,
+            mode: "CW".to_string(),
+            passband_hz: 500,
+            s_meter_dbm: -127.0,
+            s_meter_unit: "S0".to_string(),
+            rf_power_watts: 0.0,
+            ..Default::default()
+        };
+        let rotor_state = crate::cat::rotor::RotorState {
+            azimuth_deg: 275.0,
+            ..Default::default()
+        };
+        crate::gui::state::CatState {
+            rig_state,
+            rotor_state,
+            conn_type: if config.cat_auto_start_rigctld || !config.cat_serial_port.is_empty() {
+                crate::gui::state::CatConnection::Serial
+            } else {
+                crate::gui::state::CatConnection::Tcp
+            },
+            mfg_selected: String::new(),
+            vfo: crate::gui::state::VfoState {
+                split_offset_khz: 1.0,
+                filter_preset: "FIL2".to_string(),
+                preamp_att: "OFF".to_string(),
+                nb_nr: false,
+                agc_speed: "MID".to_string(),
+            },
+            ..Default::default()
+        }
+    }
 }
 
 #[cfg(test)]
