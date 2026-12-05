@@ -728,12 +728,8 @@ mod tests {
             p2_tx,
         );
 
-        for _ in 0..100 {
-            if host.connected_peers() == 2 && peer1.is_connected() && peer2.is_connected() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        wait_live(|| host.connected_peers() == 2 && peer1.is_connected() && peer2.is_connected())
+            .await;
         assert_eq!(host.connected_peers(), 2);
 
         let qso = sample_qso("PEER1_QSO");
@@ -812,12 +808,8 @@ mod tests {
             p2_tx,
         );
 
-        for _ in 0..100 {
-            if host.connected_peers() == 2 && peer1.is_connected() && peer2.is_connected() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        wait_live(|| host.connected_peers() == 2 && peer1.is_connected() && peer2.is_connected())
+            .await;
         assert_eq!(host.connected_peers(), 2);
 
         let qso = sample_qso("HOST_LOCAL_QSO");
@@ -871,12 +863,7 @@ mod tests {
             p1_tx,
         );
 
-        for _ in 0..100 {
-            if host.connected_peers() == 1 && peer1.is_connected() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        wait_live(|| host.connected_peers() == 1 && peer1.is_connected()).await;
         assert_eq!(host.connected_peers(), 1);
 
         peer1.broadcast_qso(sample_qso("NO_ECHO_CALL")).unwrap();
@@ -919,12 +906,7 @@ mod tests {
             peers.push(p);
         }
 
-        for _ in 0..200 {
-            if host.connected_peers() == MAX_ACTIVE_PEERS {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        wait_live(|| host.connected_peers() == MAX_ACTIVE_PEERS).await;
         assert_eq!(host.connected_peers(), MAX_ACTIVE_PEERS);
 
         let s33 = tokio::net::TcpStream::connect(host_addr).await.unwrap();
@@ -1003,6 +985,25 @@ mod tests {
         );
 
         host.stop();
+    }
+
+    /// Bezpiecznik żywotności dla testów z prawdziwym handshake'iem LAN Sync.
+    ///
+    /// Argon2id (19 MiB, t=2) działa w `spawn_blocking`, więc nie blokuje runtime testu,
+    /// a w buildzie debug pod obciążeniem równoległych testów (np. serii 32 peerów)
+    /// jedno wyprowadzenie klucza trwa setki milisekund. Limit jest czasem rzeczywistym
+    /// i nie jest asercją wydajności: pętla kończy się natychmiast po spełnieniu warunku.
+    const LIVE_WAIT_LIMIT: Duration = Duration::from_secs(60);
+
+    async fn wait_live<F: FnMut() -> bool>(mut condition: F) -> bool {
+        let deadline = std::time::Instant::now() + LIVE_WAIT_LIMIT;
+        while std::time::Instant::now() < deadline {
+            if condition() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        condition()
     }
 
     /// Oczekiwanie na warunek oparte na kontrolowanym stanie, nie na zegarze.
@@ -1650,12 +1651,7 @@ mod tests {
             .await
             .unwrap();
 
-        for _ in 0..50 {
-            if host.connected_peers() == 1 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        wait_live(|| host.connected_peers() == 1).await;
         assert_eq!(host.connected_peers(), 1);
 
         for i in 0..300 {
@@ -1703,12 +1699,7 @@ mod tests {
             .await
             .unwrap();
 
-        for _ in 0..50 {
-            if host.connected_peers() == 1 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        wait_live(|| host.connected_peers() == 1).await;
 
         for i in 0..300 {
             host.broadcast_qso(sample_qso(&format!("OVERFLOW_{i}")));
@@ -1817,12 +1808,8 @@ mod tests {
             p2_tx,
         );
 
-        for _ in 0..100 {
-            if host.connected_peers() == 2 && peer1.is_connected() && peer2.is_connected() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        wait_live(|| host.connected_peers() == 2 && peer1.is_connected() && peer2.is_connected())
+            .await;
         assert_eq!(host.connected_peers(), 2);
 
         host.stop();
@@ -2901,12 +2888,7 @@ mod tests {
             peer_events_tx,
         );
 
-        for _ in 0..100 {
-            if store_a.count("DEFAULT") == 3 && store_b.count("DEFAULT") == 3 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
+        wait_live(|| store_a.count("DEFAULT") == 3 && store_b.count("DEFAULT") == 3).await;
 
         assert_eq!(store_a.count("DEFAULT"), 3);
         assert_eq!(store_b.count("DEFAULT"), 3);
@@ -2949,12 +2931,7 @@ mod tests {
             peer_events_tx,
         );
 
-        for _ in 0..100 {
-            if store_a.count("DEFAULT") == 2 && store_b.count("DEFAULT") == 2 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
+        wait_live(|| store_a.count("DEFAULT") == 2 && store_b.count("DEFAULT") == 2).await;
         assert_eq!(store_a.count("DEFAULT"), 2);
         assert_eq!(store_b.count("DEFAULT"), 2);
 
@@ -3133,12 +3110,7 @@ mod tests {
             peer_tx,
         );
 
-        for _ in 0..100 {
-            if store_a.count("DEFAULT") == 2 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
+        wait_live(|| store_a.count("DEFAULT") == 2).await;
 
         assert_eq!(store_a.count("DEFAULT"), 2);
         assert_eq!(store_b.count("DEFAULT"), 2);
@@ -3280,13 +3252,7 @@ mod tests {
             SyncService::start(peer_config, store_peer.clone(), peer_events_tx).unwrap();
 
         // Czekamy na catch-up obu stron (po 2 QSO w obu magazynach)
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while std::time::Instant::now() < deadline {
-            if store_host.count("ACTIVE") == 2 && store_peer.count("ACTIVE") == 2 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        wait_live(|| store_host.count("ACTIVE") == 2 && store_peer.count("ACTIVE") == 2).await;
 
         assert_eq!(
             store_host.count("ACTIVE"),

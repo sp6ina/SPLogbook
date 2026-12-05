@@ -120,7 +120,14 @@ pub async fn host_handshake_with_secret(
     let server_key = tokio::task::spawn_blocking(move || derive_key(&secret_owned, &salt_copy))
         .await
         .map_err(|e| SyncError::Io(format!("key derivation task failed: {e}")))??;
-    finish_host_handshake(stream, client_hello, server_station, server_salt, &server_key).await
+    finish_host_handshake(
+        stream,
+        client_hello,
+        server_station,
+        server_salt,
+        &server_key,
+    )
+    .await
 }
 
 /// Wykonuje handshake po stronie Hosta (serwera).
@@ -132,7 +139,14 @@ pub async fn host_handshake(
     server_key: &[u8; KEY_LEN],
 ) -> Result<HandshakeResult, SyncError> {
     let client_hello = recv_and_validate_client_hello(&mut stream).await?;
-    finish_host_handshake(stream, client_hello, server_station, server_salt, server_key).await
+    finish_host_handshake(
+        stream,
+        client_hello,
+        server_station,
+        server_salt,
+        server_key,
+    )
+    .await
 }
 
 /// Wykonuje handshake po stronie Peera (klienta).

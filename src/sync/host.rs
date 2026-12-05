@@ -236,6 +236,25 @@ async fn run_listener_loop(
     stop_tx: watch::Sender<bool>,
 ) {
     loop {
+        // Ograniczenie liczby równoległych handshake'ów: pętla czeka na wolny slot PRZED
+        // accept(), więc nadmiarowe połączenia czekają w kolejce jądra (backlog) bez alokacji
+        // zadań, buforów ani Argon2id, a poprawni peerowie z serii nie są odrzucani.
+        // Pętla nasłuchu jest jedynym miejscem pobierającym permity (zadania handshake
+        // wyłącznie je zwalniają), więc slot sprawdzony tutaj pozostaje wolny do accept().
+        tokio::select! {
+            changed = stop_rx.changed() => {
+                if changed.is_ok() && *stop_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            res = handshake_sem.acquire() => {
+                if res.is_err() {
+                    break;
+                }
+            }
+        }
+
         let stream = tokio::select! {
             changed = stop_rx.changed() => {
                 if changed.is_ok() && *stop_rx.borrow() {
@@ -266,8 +285,8 @@ async fn run_listener_loop(
             continue;
         }
 
-        // Ograniczenie liczby równoległych handshake'ów PRZED tokio::spawn (ochrona przed zalewem połączeń).
         let Ok(permit) = handshake_sem.clone().try_acquire_owned() else {
+            // Niezmiennik naruszony (slot zajęty mimo oczekiwania): odrzuć połączenie fail-closed.
             let _ = events.send(SyncEvent::Error(SyncError::ClientLimitReached));
             drop(stream);
             continue;

@@ -248,7 +248,10 @@ async fn run_peer_loop(
                         // Sukces: reset backoffu do wartości początkowej!
                         backoff.reset();
                         {
-                            *current_backoff.lock().unwrap() = backoff.current();
+                            *current_backoff
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                backoff.current();
                         }
 
                         let session = handshake_result.session;
@@ -307,7 +310,9 @@ async fn run_peer_loop(
         // Zastosowanie backoffu
         let delay = backoff.fail();
         {
-            *current_backoff.lock().unwrap() = backoff.current();
+            *current_backoff
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = backoff.current();
         }
 
         let _ = events.send(SyncEvent::Status(SyncStatus {
