@@ -1036,6 +1036,7 @@ fn release_workflow_actions_are_pinned_by_policy() {
     let workflow_files = [
         ".github/workflows/build-and-release.yml",
         ".github/workflows/ci.yml",
+        ".github/workflows/perf-nightly.yml",
     ];
 
     for file_path in &workflow_files {
@@ -1139,6 +1140,7 @@ fn release_workflow_has_no_node20_actions() {
     let workflow_files = [
         ".github/workflows/build-and-release.yml",
         ".github/workflows/ci.yml",
+        ".github/workflows/perf-nightly.yml",
     ];
 
     for file_path in &workflow_files {
