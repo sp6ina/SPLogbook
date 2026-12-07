@@ -33,6 +33,8 @@ pub struct CwTerminalDialog {
     pub ready: bool,
     /// Radio, dla którego trwa dzierżawa CW w arbitrze TX; `None`, gdy brak.
     pub cw_lease_rig: Option<crate::cat::routing::RigId>,
+    /// Otwarte ostrzeżenie przed włączeniem trybu „klucz samodzielny” (D-02).
+    pub standalone_confirm_open: bool,
 }
 
 impl Default for CwTerminalDialog {
@@ -45,6 +47,7 @@ impl Default for CwTerminalDialog {
             keyer: None,
             ready: false,
             cw_lease_rig: None,
+            standalone_confirm_open: false,
         }
     }
 }
@@ -81,6 +84,9 @@ impl CwTerminalDialog {
     ) -> Vec<CwTerminalAction> {
         let mut actions = Vec::new();
         if !self.is_open {
+            // Ostrzeżenie D-02 istnieje tylko przy otwartym terminalu: ukryte nie może
+            // trzymać bramki modalnej.
+            self.standalone_confirm_open = false;
             return actions;
         }
 
@@ -151,6 +157,18 @@ impl CwTerminalDialog {
                     };
                     ui.colored_label(color, dot);
                 });
+
+                // D-02: stały wskaźnik trybu „klucz samodzielny” (ikona + tekst).
+                if settings.standalone_key {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "⚠ {}",
+                            tr(key::CW_TERM_STANDALONE_ACTIVE, lang)
+                        ))
+                        .color(palette.warning)
+                        .strong(),
+                    );
+                }
 
                 ui.horizontal(|ui| {
                     ui.label(tr(key::CW_TERM_SPEED, lang));
@@ -252,6 +270,17 @@ impl CwTerminalDialog {
                                 actions.push(CwTerminalAction::SettingsChanged);
                             }
                         });
+                        // D-02: włączenie wymaga potwierdzenia ostrzeżenia; wyłączenie działa
+                        // od razu, także przy podłączonym kluczu.
+                        let mut standalone = settings.standalone_key;
+                        if ui
+                            .checkbox(&mut standalone, tr(key::CW_TERM_STANDALONE, lang))
+                            .on_hover_text(tr(key::CW_TERM_STANDALONE_HINT, lang))
+                            .changed()
+                            && self.request_standalone(settings, standalone)
+                        {
+                            actions.push(CwTerminalAction::SettingsChanged);
+                        }
                     });
 
                 ui.separator();
@@ -338,13 +367,100 @@ impl CwTerminalDialog {
             open = false;
         }
         self.is_open = open;
+        if !open {
+            self.standalone_confirm_open = false;
+        }
+        if self.standalone_confirm_open
+            && let Some(confirmed) = Self::render_standalone_confirm(ctx, lang)
+            && self.resolve_standalone_confirm(settings, confirmed)
+        {
+            actions.push(CwTerminalAction::SettingsChanged);
+        }
         actions
+    }
+
+    /// Przełącznik trybu „klucz samodzielny” (D-02). Włączenie tylko otwiera ostrzeżenie —
+    /// ustawienie zmienia dopiero [`Self::resolve_standalone_confirm`]; wyłączenie działa od
+    /// razu. Zwraca `true`, gdy ustawienie się zmieniło.
+    pub fn request_standalone(&mut self, settings: &mut CwKeyerSettings, enable: bool) -> bool {
+        if enable {
+            self.standalone_confirm_open = !settings.standalone_key;
+            false
+        } else {
+            self.standalone_confirm_open = false;
+            std::mem::replace(&mut settings.standalone_key, false)
+        }
+    }
+
+    /// Odpowiedź operatora na ostrzeżenie: `true` (potwierdzenie) włącza tryb. Bez otwartego
+    /// ostrzeżenia nic się nie zmienia. Zwraca `true`, gdy ustawienie się zmieniło.
+    pub fn resolve_standalone_confirm(
+        &mut self,
+        settings: &mut CwKeyerSettings,
+        confirmed: bool,
+    ) -> bool {
+        if !std::mem::take(&mut self.standalone_confirm_open) || !confirmed {
+            return false;
+        }
+        !std::mem::replace(&mut settings.standalone_key, true)
+    }
+
+    /// Ostrzeżenie przed trybem „klucz samodzielny”: `Some(true)` po potwierdzeniu,
+    /// `Some(false)` po rezygnacji, `None`, gdy okno jest nadal otwarte.
+    fn render_standalone_confirm(ctx: &egui::Context, lang: Language) -> Option<bool> {
+        let mut choice = None;
+        let modal = egui::Modal::new(egui::Id::new("cw_standalone_confirm")).show(ctx, |ui| {
+            ui.set_max_width(520.0);
+            let warning = ui.palette().warning;
+            ui.heading(
+                egui::RichText::new(format!("⚠ {}", tr(key::CW_TERM_STANDALONE_TITLE, lang)))
+                    .color(warning),
+            );
+            ui.add_space(6.0);
+            ui.label(tr(key::CW_TERM_STANDALONE_WARNING, lang));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .button(tr(key::CW_TERM_STANDALONE_CONFIRM, lang))
+                    .clicked()
+                {
+                    choice = Some(true);
+                }
+                if ui.button(tr(key::BTN_CANCEL, lang)).clicked() {
+                    choice = Some(false);
+                }
+            });
+        });
+        if choice.is_none() && modal.should_close() {
+            choice = Some(false);
+        }
+        choice
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D-02: zamknięty terminal nie zostawia ukrytego ostrzeżenia, które trzymałoby
+    /// bramkę modalną (PTT, CW, makra) bez widocznego okna.
+    #[test]
+    fn v141_closed_terminal_drops_a_pending_standalone_warning() {
+        let mut dialog = CwTerminalDialog::default();
+        let mut settings = CwKeyerSettings::default();
+        dialog.is_open = true;
+        assert!(!dialog.request_standalone(&mut settings, true));
+        assert!(dialog.standalone_confirm_open);
+        dialog.is_open = false;
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let actions = dialog.render(ui.ctx(), &mut settings, &[], Language::En);
+            assert_eq!(actions, []);
+        });
+        output.textures_delta.clear();
+        assert!(!dialog.standalone_confirm_open);
+        assert!(!settings.standalone_key);
+    }
 
     #[test]
     fn macro_labels_show_the_key_and_a_short_preview() {

@@ -4675,6 +4675,7 @@ async fn s6_macro_goes_to_the_winkeyer_and_progress_follows_the_echo() {
     app.config.station.callsign = "SP6INA".to_string();
     app.entry.callsign = "DL1ABC".to_string();
     app.contest.stx = 7;
+    app.config.cw.keyer.standalone_key = true; // D-02: klucz bez radia w CAT
     let (host, mut device) = tokio::io::duplex(256);
     app.gui.dialogs.cw_terminal_dialog.keyer = Some(crate::cat::cw_keyer::spawn_winkeyer(
         host,
@@ -4731,6 +4732,8 @@ async fn s6_macro_goes_to_the_winkeyer_and_progress_follows_the_echo() {
 #[tokio::test]
 async fn s6_cw_start_is_blocked_by_modal_and_window_focus_gates() {
     let mut app = qso_form_test_app();
+    // D-02: bramki wejścia obowiązują także w trybie „klucz samodzielny”.
+    app.config.cw.keyer.standalone_key = true;
     let (host, _device) = tokio::io::duplex(256);
     app.gui.dialogs.cw_terminal_dialog.keyer = Some(crate::cat::cw_keyer::spawn_winkeyer(
         host,
@@ -4755,6 +4758,7 @@ async fn s6_cw_start_is_blocked_by_modal_and_window_focus_gates() {
 #[tokio::test]
 async fn s6_cw_start_allows_text_field_focus() {
     let mut app = qso_form_test_app();
+    app.config.cw.keyer.standalone_key = true; // D-02: klucz bez radia w CAT
     let (host, _device) = tokio::io::duplex(256);
     app.gui.dialogs.cw_terminal_dialog.keyer = Some(crate::cat::cw_keyer::spawn_winkeyer(
         host,
@@ -4886,6 +4890,314 @@ async fn f06_cat_keyer_needs_a_connected_radio_of_its_kind() {
         assert!(toast.contains(label), "{toast}");
         assert!(!toast.contains('{'), "{toast}");
     }
+}
+
+// ======================================================================================
+// STAGE-V141 #4: tryb „klucz samodzielny” (D-02) i ograniczona kolejka CW
+// ======================================================================================
+
+/// Linie portu, które niczego nie kluczują (klucz DTR/RTS bez sprzętu).
+struct V141NoLines;
+
+impl crate::cat::cw_keyer::KeyLines for V141NoLines {
+    fn set_key(&mut self, _down: bool) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn set_ptt(&mut self, _on: bool) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// WinKeyer na wirtualnym porcie, po Host Open i inicjalizacji.
+async fn v141_ready_winkeyer(app: &mut SpLogApp) -> tokio::io::DuplexStream {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (host, mut device) = tokio::io::duplex(512);
+    app.gui.dialogs.cw_terminal_dialog.keyer = Some(crate::cat::cw_keyer::spawn_winkeyer(
+        host,
+        app.config.cw.keyer.clone(),
+    ));
+    let mut open = [0u8; 2];
+    device.read_exact(&mut open).await.unwrap();
+    device.write_all(&[31]).await.unwrap();
+    let mut setup = [0u8; 11];
+    device.read_exact(&mut setup).await.unwrap();
+    device
+}
+
+/// Nic więcej nie dociera do portu klucza w ciągu 150 ms.
+async fn v141_port_stays_silent(device: &mut tokio::io::DuplexStream) -> bool {
+    use tokio::io::AsyncReadExt;
+    let mut probe = [0u8; 1];
+    tokio::time::timeout(
+        std::time::Duration::from_millis(150),
+        device.read(&mut probe),
+    )
+    .await
+    .is_err()
+}
+
+fn v141_latest_toast(app: &SpLogApp) -> (Option<crate::gui::state::ToastSeverity>, String) {
+    let toast = app.gui.chrome.toasts.latest();
+    (
+        toast.map(|t| t.severity),
+        toast.map(|t| t.message.clone()).unwrap_or_default(),
+    )
+}
+
+/// D-02: bez połączonego radia w `CatRuntime` CW jest domyślnie zablokowane — dla każdego
+/// klucza bez CAT (WinKeyer, linia portu, rigctld) i każdej ścieżki (terminal, makro F,
+/// makra zawodów/okna makr) — z czytelnym, nieblokującym komunikatem.
+#[tokio::test]
+async fn v141_cw_without_a_cat_radio_is_blocked_by_default_for_every_keyer() {
+    use crate::core::i18n::{Language, key, tr};
+    use crate::gui::cw_terminal::CwTerminalAction;
+
+    let mut app = qso_form_test_app();
+    app.ptt.gates = s17a_open_gates();
+    app.gui.appearance.language = Language::En;
+    assert!(
+        !app.config.cw.keyer.standalone_key,
+        "standalone key mode is off by default"
+    );
+    let blocked = tr(key::CW_KEYER_NO_CAT_BLOCKED, Language::En).to_string();
+    let warning = Some(crate::gui::state::ToastSeverity::Warning);
+
+    let mut device = v141_ready_winkeyer(&mut app).await;
+    for path in 0..3 {
+        // Identyczny toast nie jest dublowany: każda ścieżka sprawdzana od pustej kolejki.
+        app.gui.chrome.toasts = crate::gui::state::ToastQueue::default();
+        match path {
+            0 => app.apply_cw_terminal_actions(vec![CwTerminalAction::Send("CQ TEST ".into())]),
+            1 => app.apply_cw_terminal_actions(vec![CwTerminalAction::Macro(0)]),
+            _ => app.transmit_cw_macro("TEST"),
+        }
+        assert_eq!(app.gui.dialogs.cw_terminal_dialog.buffer.queued_text, "");
+        assert_eq!(
+            v141_latest_toast(&app),
+            (warning, blocked.clone()),
+            "path {path}"
+        );
+    }
+    assert!(
+        v141_port_stays_silent(&mut device).await,
+        "blocked text must not reach the keyer"
+    );
+    assert!(app.gui.dialogs.cw_terminal_dialog.cw_lease_rig.is_none());
+
+    let line_settings = crate::cat::cw_keyer::CwKeyerSettings {
+        kind: crate::cat::cw_keyer::CwKeyerKind::SerialDtr,
+        ..app.config.cw.keyer.clone()
+    };
+    let keyers = [
+        crate::cat::cw_keyer::spawn_line_keyer(V141NoLines, line_settings),
+        crate::cat::cw_keyer::spawn_hamlib("127.0.0.1".to_string(), 9, 24),
+    ];
+    for keyer in keyers {
+        app.gui.dialogs.cw_terminal_dialog.keyer = Some(keyer);
+        app.gui.chrome.toasts = crate::gui::state::ToastQueue::default();
+        app.transmit_cw_macro("CQ");
+        assert_eq!(app.gui.dialogs.cw_terminal_dialog.buffer.queued_text, "");
+        assert_eq!(v141_latest_toast(&app), (warning, blocked.clone()));
+        let keyer = app.gui.dialogs.cw_terminal_dialog.keyer.as_ref().unwrap();
+        assert_eq!(keyer.pending_chars(), 0, "nothing was handed to the keyer");
+    }
+}
+
+/// D-02: z połączonym radiem w `CatRuntime` CW działa bez trybu samodzielnego i zawsze
+/// przechodzi przez dzierżawę arbitra TX.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v141_cw_with_a_connected_cat_radio_needs_no_standalone_mode() {
+    use tokio::io::AsyncReadExt;
+
+    let mut app = qso_form_test_app();
+    app.ptt.gates = s17a_open_gates();
+    let (runtime, rig, _log) = crate::cat::test_support::counting_runtime(true).await;
+    app.cat.runtime = runtime;
+    let mut device = v141_ready_winkeyer(&mut app).await;
+
+    app.transmit_cw_macro("CQ");
+    let mut sent = [0u8; 3];
+    device.read_exact(&mut sent).await.unwrap();
+    assert_eq!(&sent, b"CQ ");
+    assert_eq!(
+        app.gui.dialogs.cw_terminal_dialog.cw_lease_rig,
+        Some(rig),
+        "the TX arbiter lease is taken"
+    );
+    app.abort_cw();
+    assert!(app.gui.dialogs.cw_terminal_dialog.cw_lease_rig.is_none());
+}
+
+/// D-02: tryb „klucz samodzielny” działa dopiero po świadomym potwierdzeniu ostrzeżenia,
+/// a bramki wejścia (modal, fokus okna, F-17 dla wtyczek) obowiązują w nim nadal.
+#[tokio::test]
+async fn v141_standalone_key_needs_a_confirmed_warning_and_keeps_every_gate() {
+    use crate::core::i18n::{Language, key, tr};
+    use tokio::io::AsyncReadExt;
+
+    let mut app = qso_form_test_app();
+    app.ptt.gates = s17a_open_gates();
+    app.gui.appearance.language = Language::En;
+    let blocked = tr(key::CW_KEYER_NO_CAT_BLOCKED, Language::En).to_string();
+    let gate_blocked = tr(key::CW_KEYER_INPUT_BLOCKED, Language::En).to_string();
+    let mut device = v141_ready_winkeyer(&mut app).await;
+
+    // Włączenie tylko otwiera ostrzeżenie (modalne); rezygnacja niczego nie zmienia.
+    let dialog = &mut app.gui.dialogs.cw_terminal_dialog;
+    assert!(!dialog.request_standalone(&mut app.config.cw.keyer, true));
+    assert!(dialog.standalone_confirm_open);
+    assert!(!app.config.cw.keyer.standalone_key);
+    assert!(app.any_modal_open(), "the warning is a modal window");
+    let dialog = &mut app.gui.dialogs.cw_terminal_dialog;
+    assert!(!dialog.resolve_standalone_confirm(&mut app.config.cw.keyer, false));
+    assert!(!app.config.cw.keyer.standalone_key);
+    assert!(!app.any_modal_open());
+    app.transmit_cw_macro("CQ");
+    assert_eq!(v141_latest_toast(&app).1, blocked);
+    assert!(v141_port_stays_silent(&mut device).await);
+
+    // Bez otwartego ostrzeżenia samo „potwierdzenie” niczego nie włącza.
+    let dialog = &mut app.gui.dialogs.cw_terminal_dialog;
+    assert!(!dialog.resolve_standalone_confirm(&mut app.config.cw.keyer, true));
+    assert!(!app.config.cw.keyer.standalone_key);
+
+    // Potwierdzenie włącza tryb: CW idzie do klucza bez radia w CAT (bez dzierżawy).
+    let dialog = &mut app.gui.dialogs.cw_terminal_dialog;
+    assert!(!dialog.request_standalone(&mut app.config.cw.keyer, true));
+    assert!(dialog.resolve_standalone_confirm(&mut app.config.cw.keyer, true));
+    assert!(app.config.cw.keyer.standalone_key);
+    assert!(!app.gui.dialogs.cw_terminal_dialog.standalone_confirm_open);
+    app.transmit_cw_macro("CQ TEST");
+    let mut sent = [0u8; 8];
+    device.read_exact(&mut sent).await.unwrap();
+    assert_eq!(&sent, b"CQ TEST ");
+    assert_eq!(
+        app.gui.dialogs.cw_terminal_dialog.buffer.queued_text,
+        "CQ TEST "
+    );
+    app.abort_cw();
+    let mut abort = [0u8; 1];
+    device.read_exact(&mut abort).await.unwrap();
+    assert_eq!(abort, [0x0A]);
+
+    // Bramki wejścia nadal blokują start CW.
+    app.ptt.gates.modal_open = true;
+    app.transmit_cw_macro("CQ");
+    assert_eq!(v141_latest_toast(&app).1, gate_blocked);
+    app.ptt.gates = s17a_open_gates();
+    app.ptt.gates.window_focused = false;
+    app.gui.chrome.toasts = crate::gui::state::ToastQueue::default();
+    app.transmit_cw_macro("CQ");
+    assert_eq!(v141_latest_toast(&app).1, gate_blocked);
+    app.ptt.gates = s17a_open_gates();
+    app.services
+        .plugin_engine
+        .eval(r#"send_cw("CQ TEST");"#)
+        .unwrap();
+    app.process_plugin_commands();
+    assert!(
+        v141_port_stays_silent(&mut device).await,
+        "F-17: plugin CW stays refused in standalone mode"
+    );
+    assert_eq!(app.gui.dialogs.cw_terminal_dialog.buffer.queued_text, "");
+
+    // Wyłączenie działa od razu i przywraca blokadę.
+    let dialog = &mut app.gui.dialogs.cw_terminal_dialog;
+    assert!(dialog.request_standalone(&mut app.config.cw.keyer, false));
+    assert!(!app.config.cw.keyer.standalone_key);
+    app.gui.chrome.toasts = crate::gui::state::ToastQueue::default();
+    app.transmit_cw_macro("CQ");
+    assert_eq!(v141_latest_toast(&app).1, blocked);
+    assert!(v141_port_stays_silent(&mut device).await);
+}
+
+/// Tryb „klucz samodzielny” jest zapisywany w konfiguracji, a brak pola w starym pliku
+/// oznacza tryb wyłączony.
+#[test]
+fn v141_standalone_key_setting_round_trips_and_defaults_to_off() {
+    let legacy: crate::cat::cw_keyer::CwKeyerSettings =
+        serde_json::from_str(r#"{"kind":"win_keyer","port":"COM5","wpm":28}"#).unwrap();
+    assert!(!legacy.standalone_key);
+    assert_eq!(legacy.wpm, 28);
+    let enabled = crate::cat::cw_keyer::CwKeyerSettings {
+        standalone_key: true,
+        ..legacy
+    };
+    let json = serde_json::to_string(&enabled).unwrap();
+    let back: crate::cat::cw_keyer::CwKeyerSettings = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, enabled);
+}
+
+/// Seria makr przy kluczu, który nie odbiera kolejki: tekst ponad limit jest odrzucany od
+/// razu z komunikatem, interfejs nie czeka, a `Stop` przechodzi mimo pełnej kolejki
+/// i usuwa zaległy tekst, zanim cokolwiek z niego zostanie nadane.
+#[tokio::test]
+async fn v141_full_cw_queue_rejects_text_without_blocking_and_stop_still_wins() {
+    use crate::core::i18n::Language;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut app = qso_form_test_app();
+    app.ptt.gates = s17a_open_gates();
+    app.gui.appearance.language = Language::En;
+    app.config.cw.keyer.standalone_key = true;
+    // WinKeyer jeszcze nie odpowiedział na Host Open: zadanie nie odbiera kolejki.
+    let (host, mut device) = tokio::io::duplex(512);
+    app.gui.dialogs.cw_terminal_dialog.keyer = Some(crate::cat::cw_keyer::spawn_winkeyer(
+        host,
+        app.config.cw.keyer.clone(),
+    ));
+
+    let started = std::time::Instant::now();
+    for _ in 0..200 {
+        app.transmit_cw_macro("CQ TEST");
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "200 macros on a full queue took {elapsed:?}"
+    );
+    let capacity = crate::cat::cw_keyer::CW_TEXT_CAPACITY;
+    assert_eq!(
+        app.gui.dialogs.cw_terminal_dialog.buffer.queued_text,
+        "CQ TEST ".repeat(capacity)
+    );
+    let keyer = app.gui.dialogs.cw_terminal_dialog.keyer.as_ref().unwrap();
+    assert_eq!(keyer.pending_chars(), 8 * capacity);
+    let (severity, message) = v141_latest_toast(&app);
+    assert_eq!(severity, Some(crate::gui::state::ToastSeverity::Warning));
+    assert!(
+        message.contains(&crate::cat::cw_keyer::MAX_PENDING_CHARS.to_string()),
+        "{message}"
+    );
+
+    // Stop mimo pełnej kolejki: natychmiast, bez miejsca w kanale.
+    let stop = std::time::Instant::now();
+    app.abort_cw();
+    assert!(stop.elapsed() < std::time::Duration::from_millis(50));
+    assert_eq!(app.gui.dialogs.cw_terminal_dialog.buffer.queued_text, "");
+    let keyer = app.gui.dialogs.cw_terminal_dialog.keyer.as_ref().unwrap();
+    assert_eq!(keyer.pending_chars(), 0);
+
+    // Gdy WinKeyer ruszy, pierwsze, co dostaje po inicjalizacji, to Clear Buffer, a z 32
+    // zaległych makr nie zostaje nadane nic.
+    let mut open = [0u8; 2];
+    device.read_exact(&mut open).await.unwrap();
+    device.write_all(&[31]).await.unwrap();
+    let mut setup = [0u8; 11];
+    device.read_exact(&mut setup).await.unwrap();
+    let mut abort = [0u8; 1];
+    device.read_exact(&mut abort).await.unwrap();
+    assert_eq!(abort, [0x0A]);
+    assert!(
+        v141_port_stays_silent(&mut device).await,
+        "the backlog from before Stop is never keyed"
+    );
+
+    // Po Stop klucz znowu przyjmuje tekst.
+    app.transmit_cw_macro("TU");
+    let mut sent = [0u8; 3];
+    device.read_exact(&mut sent).await.unwrap();
+    assert_eq!(&sent, b"TU ");
 }
 
 #[test]
@@ -5040,6 +5352,7 @@ async fn s7_esm_in_run_mode_sends_cq_then_the_exchange_then_tu() {
     app.config.station.callsign = "SP6INA".to_string();
     app.contest.name = "CQ WPX Contest (CW)".to_string();
     app.start_contest_session();
+    app.config.cw.keyer.standalone_key = true; // D-02: klucz bez radia w CAT
     let (host, mut device) = tokio::io::duplex(512);
     app.gui.dialogs.cw_terminal_dialog.keyer = Some(crate::cat::cw_keyer::spawn_winkeyer(
         host,
@@ -6736,6 +7049,8 @@ async fn s17a_plugin_cw_is_refused_without_operator_authorization() {
 
     let mut app = qso_form_test_app();
     app.ptt.gates = s17a_open_gates();
+    // D-02: także w trybie „klucz samodzielny” F-17 odmawia wtyczce.
+    app.config.cw.keyer.standalone_key = true;
     let (host, mut device) = tokio::io::duplex(256);
     app.gui.dialogs.cw_terminal_dialog.keyer = Some(crate::cat::cw_keyer::spawn_winkeyer(
         host,

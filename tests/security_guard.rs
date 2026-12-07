@@ -12362,6 +12362,79 @@ fn v141_rhai_hooks_run_off_the_ui_thread_guard() {
     assert!(api.contains("pub const HOOK_TIME_BUDGET: Duration = Duration::from_millis(50);"));
 }
 
+/// STAGE-V141 #4 (D-02): bez radia w `CatRuntime` CW jest zablokowane, chyba że operator
+/// świadomie włączył tryb „klucz samodzielny” (domyślnie wyłączony, po potwierdzeniu
+/// ostrzeżenia); bramki wejścia są sprawdzane wcześniej i obowiązują w obu trybach. Kanał
+/// klucza jest ograniczony, a `Abort` omija kolejkę tekstu.
+#[test]
+fn v141_cw_standalone_key_and_bounded_channel_guard() {
+    let keyer_full = p1_f20_read("src/cat/cw_keyer.rs");
+    let keyer = p1_f20r_code(&keyer_full);
+    for forbidden in ["unbounded_channel", "UnboundedSender", "UnboundedReceiver"] {
+        assert!(
+            !keyer.contains(forbidden),
+            "cw_keyer.rs must not use an unbounded command channel (`{forbidden}`)"
+        );
+    }
+    for required in [
+        "pub const CW_TEXT_CAPACITY: usize = 32;",
+        "pub const MAX_PENDING_CHARS: usize = 1024;",
+        "mpsc::channel(CW_TEXT_CAPACITY)",
+        "self.control.abort_epoch.fetch_add(1, Ordering::AcqRel);",
+        "biased;",
+        "standalone_key: false,",
+    ] {
+        assert!(
+            keyer.contains(required),
+            "cw_keyer.rs must contain `{required}`"
+        );
+    }
+    // `Abort` nie trafia do kanału tekstu: gałąź przerwania kończy się przed `try_send`.
+    let abort_branch = keyer
+        .split("CwCommand::Abort => {")
+        .nth(1)
+        .and_then(|rest| rest.split("CwCommand::SetSpeed(wpm) => {").next())
+        .expect("try_send handles Abort first");
+    assert!(
+        !abort_branch.contains("texts.try_send"),
+        "Abort must never wait for room in the text queue"
+    );
+
+    let app_cw = p1_f20r_code(&p1_f20_read("src/gui/app_cw.rs"));
+    let send_cw = app_cw
+        .split("pub fn send_cw(&mut self, text: &str) {")
+        .nth(1)
+        .and_then(|rest| rest.split("pub fn abort_cw(").next())
+        .expect("send_cw present");
+    let gates = send_cw
+        .find("gates.modal_open || !gates.window_focused")
+        .expect("send_cw checks the input gates");
+    let standalone = send_cw
+        .find("if !rig_connected && !self.config.cw.keyer.standalone_key {")
+        .expect("send_cw blocks CW without a CAT radio unless standalone");
+    let lease = send_cw
+        .find("try_begin_local_cw")
+        .expect("send_cw takes the TX arbiter lease");
+    assert!(
+        gates < standalone && standalone < lease,
+        "order: input gates, then D-02, then the TX arbiter"
+    );
+    assert!(send_cw.contains("key::CW_KEYER_NO_CAT_BLOCKED"));
+    assert!(send_cw.contains("CwSendError::Full"));
+
+    let terminal = p1_f20r_code(&p1_f20_read("src/gui/cw_terminal.rs"));
+    assert!(
+        terminal.contains("self.standalone_confirm_open = !settings.standalone_key;"),
+        "enabling standalone mode only opens the warning"
+    );
+    assert!(terminal.contains("key::CW_TERM_STANDALONE_ACTIVE"));
+    let input = p1_f20r_code(&p1_f20_read("src/gui/app_input.rs"));
+    assert!(
+        input.contains("dialogs.cw_terminal_dialog.standalone_confirm_open"),
+        "the standalone warning is a modal window"
+    );
+}
+
 fn walkdir_rs(root: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut stack = vec![std::path::PathBuf::from(root)];

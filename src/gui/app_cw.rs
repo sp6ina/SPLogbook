@@ -4,7 +4,7 @@
 //! Nadawanie CW z GUI (STAGE-V140-S6): podłączenie klucza, makra, terminal i postęp.
 
 use super::SpLogApp;
-use crate::cat::cw_keyer::{self, CwCommand, CwEvent, CwKeyerError, CwKeyerKind};
+use crate::cat::cw_keyer::{self, CwCommand, CwEvent, CwKeyerError, CwKeyerKind, CwSendError};
 use crate::core::i18n::{Msg, key};
 use crate::gui::cw_terminal::{CwTerminalAction, keyer_kind_label};
 
@@ -95,7 +95,9 @@ impl SpLogApp {
     ///
     /// Bramki wejściowe: modal i brak fokusu okna blokują start CW. Fokus pola tekstowego
     /// jest świadomie pomijany — makra F1–F8 i terminal działają podczas wpisywania znaku.
-    /// F-15 (D1b/D1a) nie dotyczy CW.
+    /// F-15 (D1b/D1a) nie dotyczy CW. Bez połączonego radia w `CatRuntime` tekst jest
+    /// odrzucany, chyba że włączono tryb „klucz samodzielny” (D-02); bramki wejściowe
+    /// obowiązują w obu trybach. Pełna kolejka klucza odrzuca tekst bez blokowania.
     pub fn send_cw(&mut self, text: &str) {
         if text.trim().is_empty() {
             return;
@@ -110,14 +112,24 @@ impl SpLogApp {
             return;
         }
 
-        // Dzierżawa TX: radio aktywne jako TX albo RX. Brak radia = klucz bez CAT.
-        let rig = {
+        // Dzierżawa TX: radio aktywne jako TX albo RX.
+        let (rig, rig_connected) = {
             let snap = self.cat.runtime.snapshot();
-            snap.active_tx
+            let rig = snap
+                .active_tx
                 .as_ref()
-                .map(|target| target.rig_id.clone())
-                .or_else(|| snap.active_rx.as_ref().map(|target| target.rig_id.clone()))
+                .or(snap.active_rx.as_ref())
+                .map(|target| target.rig_id.clone());
+            let connected = rig.as_ref().is_some_and(|id| snap.rigs.contains_key(id));
+            (rig, connected)
         };
+        // D-02: bez połączonego radia w `CatRuntime` program nie zna pasma, trybu ani stanu
+        // TX, więc CW jest zablokowane dla każdego rodzaju klucza, chyba że operator świadomie
+        // włączył tryb „klucz samodzielny”.
+        if !rig_connected && !self.config.cw.keyer.standalone_key {
+            self.warn(Msg::new(key::CW_KEYER_NO_CAT_BLOCKED));
+            return;
+        }
         if let Some(rig_id) = rig {
             let wpm = self.config.cw.keyer.wpm;
             let duration =
@@ -132,22 +144,40 @@ impl SpLogApp {
 
         let sent = {
             let terminal = &mut self.gui.dialogs.cw_terminal_dialog;
-            match terminal.keyer.as_ref() {
-                Some(keyer) if keyer.send(CwCommand::Send(text.to_string())) => {
-                    terminal.buffer.append_to_queue(text);
-                    true
-                }
-                Some(_) => false,
-                None => {
-                    self.warn(Msg::new(key::CW_KEYER_NOT_CONNECTED));
-                    return;
-                }
+            let Some(keyer) = terminal.keyer.as_ref() else {
+                self.warn(Msg::new(key::CW_KEYER_NOT_CONNECTED));
+                return;
+            };
+            let sent = keyer.try_send(CwCommand::Send(text.to_string()));
+            if sent.is_ok() {
+                terminal.buffer.append_to_queue(text);
             }
+            sent
         };
-        if !sent {
-            self.release_cw_lease();
-            self.disconnect_cw_keyer();
-            self.warn(Msg::new(key::CW_KEYER_NOT_CONNECTED));
+        match sent {
+            Ok(()) => {}
+            // Pełna kolejka: tekst odrzucony bez czekania; to, co już czeka, nadaje się dalej.
+            Err(CwSendError::Full) => {
+                if self
+                    .gui
+                    .dialogs
+                    .cw_terminal_dialog
+                    .buffer
+                    .queued_text
+                    .is_empty()
+                {
+                    self.release_cw_lease();
+                }
+                self.warn(
+                    Msg::new(key::CW_KEYER_QUEUE_FULL)
+                        .arg("max", cw_keyer::MAX_PENDING_CHARS.to_string()),
+                );
+            }
+            Err(CwSendError::Closed) => {
+                self.release_cw_lease();
+                self.disconnect_cw_keyer();
+                self.warn(Msg::new(key::CW_KEYER_NOT_CONNECTED));
+            }
         }
     }
 

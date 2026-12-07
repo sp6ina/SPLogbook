@@ -36,7 +36,8 @@ impl SpLogApp {
             || dialogs.states_dialog.is_open
             || dialogs.qsl_manager_dialog.is_open
             || dialogs.photo_viewer_dialog.is_open
-            || dialogs.prefix_manager_dialog.is_open;
+            || dialogs.prefix_manager_dialog.is_open
+            || dialogs.cw_terminal_dialog.standalone_confirm_open;
         let editor_open = self.log_view.editing_qso.is_some()
             || self.log_view.confirm_bulk_delete
             || windows.show_cat_settings_window
@@ -79,7 +80,7 @@ impl SpLogApp {
         let chrome = &mut self.gui.chrome;
         let dialogs = &mut self.gui.dialogs;
         let windows = &mut self.gui.windows;
-        let flags: [&mut bool; 36] = [
+        let flags: [&mut bool; 37] = [
             &mut chrome.show_command_palette,
             &mut dialogs.advanced_filter_dialog.is_open,
             &mut dialogs.send_spot_dialog.is_open,
@@ -100,6 +101,7 @@ impl SpLogApp {
             &mut dialogs.qsl_manager_dialog.is_open,
             &mut dialogs.photo_viewer_dialog.is_open,
             &mut dialogs.prefix_manager_dialog.is_open,
+            &mut dialogs.cw_terminal_dialog.standalone_confirm_open,
             &mut self.log_view.confirm_bulk_delete,
             &mut windows.show_cat_settings_window,
             &mut windows.show_workspace_profiles_window,

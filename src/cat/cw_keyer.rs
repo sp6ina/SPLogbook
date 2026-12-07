@@ -19,9 +19,19 @@ use crate::cat::runtime::{CatRuntime, CatRuntimeError};
 use crate::cat::winkeyer::{WinkeyerByte, WinkeyerProtocol};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
+
+/// Najwięcej tekstów czekających w kanale klucza (STAGE-V141 #4). Pełny kanał odrzuca nowy
+/// tekst bez blokowania wywołującego; przerwanie i prędkość nie zajmują miejsca w kanale.
+pub const CW_TEXT_CAPACITY: usize = 32;
+/// Najwięcej znaków przyjętych przez klucz i jeszcze nienadanych (kanał i bufor zadania
+/// razem). Przy 24 WPM to kilka minut nadawania; makra wysyłane seriami nie powiększają
+/// pamięci bez końca.
+pub const MAX_PENDING_CHARS: usize = 1024;
 
 /// Czas na odpowiedź WinKeyera po `Host Open` (bajt wersji firmware).
 const WINKEYER_OPEN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -86,6 +96,10 @@ pub struct CwKeyerSettings {
     /// [`MAX_PTT_TAIL_MS`].
     #[serde(deserialize_with = "deserialize_ptt_tail_ms")]
     pub ptt_tail_ms: u16,
+    /// Tryb „klucz samodzielny” (D-02): nadawanie CW bez radia w `CatRuntime`. Domyślnie
+    /// wyłączony; GUI włącza go dopiero po potwierdzeniu ostrzeżenia, że program nie
+    /// sprawdza wtedy pasma, trybu ani blokad radia przez CAT.
+    pub standalone_key: bool,
 }
 
 /// Najdłuższe wyprzedzenie PTT (taki sam limit jak w oknie terminala CW).
@@ -113,6 +127,7 @@ impl Default for CwKeyerSettings {
             line_ptt: false,
             ptt_lead_ms: 50,
             ptt_tail_ms: 150,
+            standalone_key: false,
         }
     }
 }
@@ -179,36 +194,252 @@ impl std::fmt::Display for CwKeyerError {
 
 impl std::error::Error for CwKeyerError {}
 
-/// Uchwyt działającego klucza. Upuszczenie uchwytu zamyka klucz.
+/// Dlaczego klucz nie przyjął polecenia.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CwSendError {
+    /// Kolejka tekstu jest pełna ([`CW_TEXT_CAPACITY`] tekstów albo
+    /// [`MAX_PENDING_CHARS`] znaków); tekst odrzucono, nic nie zostało nadane.
+    Full,
+    /// Zadanie klucza już się zakończyło.
+    Closed,
+}
+
+/// Sygnały, które omijają kolejkę tekstu. Przerwanie musi dotrzeć do zadania klucza
+/// natychmiast, nawet gdy kanał tekstu jest w całości zapełniony (STAGE-V141 #4).
+struct CwControl {
+    /// Numer przerwania: każde `Abort` go zwiększa. Tekst wstawiony do kanału przed
+    /// przerwaniem (z mniejszym numerem) jest odrzucany bez nadawania.
+    abort_epoch: AtomicU64,
+    /// Ostatnia żądana prędkość (0 = bez zmiany); wygrywa najnowsza wartość.
+    speed: AtomicU8,
+    /// Uchwyt został zamknięty: zadanie kończy się bez nadawania zaległego tekstu.
+    closed: AtomicBool,
+    wake: Notify,
+}
+
+impl CwControl {
+    fn signal(&self) {
+        self.wake.notify_one();
+    }
+}
+
+/// Tekst w kanale klucza razem z numerem przerwania z chwili wysłania.
+struct QueuedText {
+    epoch: u64,
+    text: String,
+}
+
+/// Sygnał spoza kolejki tekstu.
+enum Signal {
+    /// Uchwyt zamknięty: zadanie kończy się.
+    Closed,
+    /// Przerwanie albo zmiana prędkości.
+    Command(CwCommand),
+}
+
+impl Signal {
+    fn into_command(self) -> Option<CwCommand> {
+        match self {
+            Self::Closed => None,
+            Self::Command(command) => Some(command),
+        }
+    }
+}
+
+/// Odbiór poleceń przez zadanie klucza: przerwanie, zamknięcie i prędkość mają
+/// pierwszeństwo przed tekstem czekającym w kanale.
+struct CwCommands {
+    texts: mpsc::Receiver<QueuedText>,
+    control: Arc<CwControl>,
+    seen_epoch: u64,
+    /// Pierwszy aktualny tekst odebrany przy usuwaniu zaległych (kanał nie ma `peek`).
+    carry: Option<QueuedText>,
+}
+
+impl CwCommands {
+    /// Zamknięcie, przerwanie albo zmiana prędkości, jeśli czekają.
+    fn priority(&mut self) -> Option<Signal> {
+        if self.control.closed.load(Ordering::Acquire) {
+            return Some(Signal::Closed);
+        }
+        let epoch = self.control.abort_epoch.load(Ordering::Acquire);
+        if epoch != self.seen_epoch {
+            self.seen_epoch = epoch;
+            self.discard_stale();
+            return Some(Signal::Command(CwCommand::Abort));
+        }
+        match self.control.speed.swap(0, Ordering::AcqRel) {
+            0 => None,
+            wpm => Some(Signal::Command(CwCommand::SetSpeed(wpm))),
+        }
+    }
+
+    /// Usuwa z kanału tekst sprzed bieżącego przerwania. Kanał ma jednego nadawcę, więc
+    /// numery przerwań rosną w kolejności tekstów: pierwszy aktualny kończy czyszczenie.
+    fn discard_stale(&mut self) {
+        let epoch = self.seen_epoch;
+        if self
+            .carry
+            .as_ref()
+            .is_some_and(|queued| queued.epoch < epoch)
+        {
+            self.carry = None;
+        }
+        if self.carry.is_some() {
+            return;
+        }
+        while let Ok(queued) = self.texts.try_recv() {
+            if queued.epoch >= epoch {
+                self.carry = Some(queued);
+                break;
+            }
+        }
+    }
+
+    /// Tekst, jeśli nie został unieważniony przez późniejsze przerwanie.
+    fn current(&self, queued: QueuedText) -> Option<CwCommand> {
+        (queued.epoch >= self.control.abort_epoch.load(Ordering::Acquire))
+            .then_some(CwCommand::Send(queued.text))
+    }
+
+    /// Następne polecenie; `None`, gdy uchwyt został zamknięty.
+    async fn recv(&mut self) -> Option<CwCommand> {
+        loop {
+            if let Some(signal) = self.priority() {
+                return signal.into_command();
+            }
+            if let Some(queued) = self.carry.take() {
+                if let Some(command) = self.current(queued) {
+                    return Some(command);
+                }
+                continue;
+            }
+            tokio::select! {
+                biased;
+                () = self.control.wake.notified() => {}
+                queued = self.texts.recv() => match queued {
+                    Some(queued) => {
+                        if let Some(command) = self.current(queued) {
+                            return Some(command);
+                        }
+                    }
+                    // Nadawca zniknął: jeszcze raz sprawdź sygnały, potem koniec.
+                    None => return self.priority().and_then(Signal::into_command),
+                },
+            }
+        }
+    }
+
+    /// Polecenie gotowe od razu (bez czekania).
+    fn try_recv(&mut self) -> Option<CwCommand> {
+        loop {
+            if let Some(signal) = self.priority() {
+                return signal.into_command();
+            }
+            let queued = match self.carry.take() {
+                Some(queued) => queued,
+                None => self.texts.try_recv().ok()?,
+            };
+            if let Some(command) = self.current(queued) {
+                return Some(command);
+            }
+        }
+    }
+}
+
+/// Uchwyt działającego klucza. Upuszczenie uchwytu zamyka klucz bez nadawania tekstu,
+/// który jeszcze czekał w kolejce.
 pub struct CwKeyerHandle {
-    commands: mpsc::UnboundedSender<CwCommand>,
+    texts: mpsc::Sender<QueuedText>,
+    control: Arc<CwControl>,
+    /// Znaki przyjęte i jeszcze nienadane (według zdarzeń z [`Self::drain_events`]).
+    pending_chars: AtomicUsize,
     events: std::sync::mpsc::Receiver<CwEvent>,
 }
 
 impl CwKeyerHandle {
-    /// Wysyła polecenie; `false`, gdy zadanie klucza już się zakończyło.
+    /// Wysyła polecenie; `false`, gdy klucz go nie przyjął (zob. [`Self::try_send`]).
     pub fn send(&self, command: CwCommand) -> bool {
-        self.commands.send(command).is_ok()
+        self.try_send(command).is_ok()
+    }
+
+    /// Wysyła polecenie bez blokowania.
+    ///
+    /// `Abort` ma bezwzględne pierwszeństwo: nie zajmuje miejsca w kanale, dociera do
+    /// zadania przed każdym czekającym tekstem i unieważnia cały tekst wysłany przed nim.
+    /// `SetSpeed` też omija kanał (wygrywa najnowsza prędkość). Tekst przy pełnej kolejce
+    /// jest odrzucany z [`CwSendError::Full`].
+    pub fn try_send(&self, command: CwCommand) -> Result<(), CwSendError> {
+        if self.texts.is_closed() {
+            return Err(CwSendError::Closed);
+        }
+        match command {
+            CwCommand::Abort => {
+                self.control.abort_epoch.fetch_add(1, Ordering::AcqRel);
+                self.pending_chars.store(0, Ordering::Relaxed);
+                self.control.signal();
+                Ok(())
+            }
+            CwCommand::SetSpeed(wpm) => {
+                self.control.speed.store(wpm.max(1), Ordering::Release);
+                self.control.signal();
+                Ok(())
+            }
+            CwCommand::Send(text) => {
+                let count = text.chars().count();
+                let pending = self.pending_chars.load(Ordering::Relaxed);
+                if pending.saturating_add(count) > MAX_PENDING_CHARS {
+                    return Err(CwSendError::Full);
+                }
+                let epoch = self.control.abort_epoch.load(Ordering::Acquire);
+                match self.texts.try_send(QueuedText { epoch, text }) {
+                    Ok(()) => {
+                        self.pending_chars.store(pending + count, Ordering::Relaxed);
+                        Ok(())
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => Err(CwSendError::Full),
+                    Err(mpsc::error::TrySendError::Closed(_)) => Err(CwSendError::Closed),
+                }
+            }
+        }
+    }
+
+    /// Znaki przyjęte przez klucz i jeszcze nienadane.
+    pub fn pending_chars(&self) -> usize {
+        self.pending_chars.load(Ordering::Relaxed)
     }
 
     /// Zdarzenia zebrane od ostatniego wywołania.
     pub fn drain_events(&self) -> Vec<CwEvent> {
-        self.events.try_iter().collect()
+        let events: Vec<CwEvent> = self.events.try_iter().collect();
+        for event in &events {
+            match event {
+                CwEvent::Sent(count) => {
+                    let left = self.pending_chars().saturating_sub(*count);
+                    self.pending_chars.store(left, Ordering::Relaxed);
+                }
+                // Bufor pusty, błąd albo koniec zadania: nic już nie czeka na nadanie.
+                CwEvent::Idle | CwEvent::Error(_) | CwEvent::Closed => {
+                    self.pending_chars.store(0, Ordering::Relaxed);
+                }
+                CwEvent::Ready(_) => {}
+            }
+        }
+        events
     }
 
-    /// Zamyka klucz przy wyjściu z programu: zamyka kanał poleceń (co przerywa każde
-    /// opóźnienie nadawania) i czeka (najwyżej `timeout`) na [`CwEvent::Closed`], czyli na
-    /// zwolnienie klucza i PTT przez zadanie. Zwraca `true`, gdy zamknięcie zostało
-    /// potwierdzone.
+    /// Zamyka klucz przy wyjściu z programu: zamyka kolejkę poleceń (co przerywa każde
+    /// opóźnienie nadawania i porzuca zaległy tekst) i czeka (najwyżej `timeout`) na
+    /// [`CwEvent::Closed`], czyli na zwolnienie klucza i PTT przez zadanie. Zwraca `true`,
+    /// gdy zamknięcie zostało potwierdzone.
     ///
     /// Funkcja blokuje bieżący wątek; nie wolno jej wołać z wątku roboczego tokio.
     pub fn shutdown(self, timeout: Duration) -> bool {
-        let Self { commands, events } = self;
-        drop(commands);
+        self.close();
         let deadline = std::time::Instant::now() + timeout;
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
-            match events.recv_timeout(left) {
+            match self.events.recv_timeout(left) {
                 Ok(CwEvent::Closed) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     return true;
                 }
@@ -217,19 +448,43 @@ impl CwKeyerHandle {
             }
         }
     }
+
+    fn close(&self) {
+        self.control.closed.store(true, Ordering::Release);
+        self.control.signal();
+    }
+}
+
+impl Drop for CwKeyerHandle {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 type EventSink = std::sync::mpsc::Sender<CwEvent>;
 
-fn channels() -> (
-    mpsc::UnboundedSender<CwCommand>,
-    mpsc::UnboundedReceiver<CwCommand>,
-    EventSink,
-    std::sync::mpsc::Receiver<CwEvent>,
-) {
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+fn channels() -> (CwKeyerHandle, CwCommands, EventSink) {
+    let (text_tx, text_rx) = mpsc::channel(CW_TEXT_CAPACITY);
     let (ev_tx, ev_rx) = std::sync::mpsc::channel();
-    (cmd_tx, cmd_rx, ev_tx, ev_rx)
+    let control = Arc::new(CwControl {
+        abort_epoch: AtomicU64::new(0),
+        speed: AtomicU8::new(0),
+        closed: AtomicBool::new(false),
+        wake: Notify::new(),
+    });
+    let handle = CwKeyerHandle {
+        texts: text_tx,
+        control: Arc::clone(&control),
+        pending_chars: AtomicUsize::new(0),
+        events: ev_rx,
+    };
+    let commands = CwCommands {
+        texts: text_rx,
+        control,
+        seen_epoch: 0,
+        carry: None,
+    };
+    (handle, commands, ev_tx)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -305,17 +560,14 @@ pub fn spawn_winkeyer<S>(stream: S, settings: CwKeyerSettings) -> CwKeyerHandle
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (cmd_tx, cmd_rx, ev_tx, ev_rx) = channels();
+    let (handle, cmd_rx, ev_tx) = channels();
     tokio::spawn(async move {
         if let Err(e) = run_winkeyer(stream, settings, cmd_rx, &ev_tx).await {
             let _ = ev_tx.send(CwEvent::Error(e));
         }
         let _ = ev_tx.send(CwEvent::Closed);
     });
-    CwKeyerHandle {
-        commands: cmd_tx,
-        events: ev_rx,
-    }
+    handle
 }
 
 async fn write_all<S: AsyncWrite + Unpin>(
@@ -371,7 +623,7 @@ where
 async fn run_winkeyer<S>(
     mut stream: S,
     settings: CwKeyerSettings,
-    mut commands: mpsc::UnboundedReceiver<CwCommand>,
+    mut commands: CwCommands,
     events: &EventSink,
 ) -> Result<(), CwKeyerError>
 where
@@ -560,7 +812,7 @@ pub fn open_serial_line(settings: &CwKeyerSettings) -> Result<CwKeyerHandle, CwK
 
 /// Uruchamia kluczowanie dowolnymi liniami (port szeregowy albo, w testach, atrapa).
 pub fn spawn_line_keyer<L: KeyLines>(lines: L, settings: CwKeyerSettings) -> CwKeyerHandle {
-    let (cmd_tx, cmd_rx, ev_tx, ev_rx) = channels();
+    let (handle, cmd_rx, ev_tx) = channels();
     tokio::spawn(async move {
         let _ = ev_tx.send(CwEvent::Ready(String::new()));
         if let Err(e) = run_line_keyer(lines, settings, cmd_rx, &ev_tx).await {
@@ -568,10 +820,7 @@ pub fn spawn_line_keyer<L: KeyLines>(lines: L, settings: CwKeyerSettings) -> CwK
         }
         let _ = ev_tx.send(CwEvent::Closed);
     });
-    CwKeyerHandle {
-        commands: cmd_tx,
-        events: ev_rx,
-    }
+    handle
 }
 
 /// Znak (albo prosign) do zakluczowania razem z liczbą znaków źródłowych.
@@ -597,7 +846,7 @@ fn line_tokens(text: &str) -> VecDeque<(String, usize)> {
 async fn run_line_keyer<L: KeyLines>(
     mut lines: L,
     settings: CwKeyerSettings,
-    mut commands: mpsc::UnboundedReceiver<CwCommand>,
+    mut commands: CwCommands,
     events: &EventSink,
 ) -> Result<(), CwKeyerError> {
     let io = |e: std::io::Error| CwKeyerError::Io(e.to_string());
@@ -694,7 +943,7 @@ enum PauseEnd {
 async fn pause_with_commands(
     duration: Duration,
     wake_on_text: bool,
-    commands: &mut mpsc::UnboundedReceiver<CwCommand>,
+    commands: &mut CwCommands,
     keying: &mut LineKeying,
 ) -> PauseEnd {
     let pause = tokio::time::sleep(duration);
@@ -737,7 +986,7 @@ impl LineKeying {
     async fn transmit_next<L: KeyLines>(
         &mut self,
         lines: &mut L,
-        commands: &mut mpsc::UnboundedReceiver<CwCommand>,
+        commands: &mut CwCommands,
         events: &EventSink,
     ) -> std::io::Result<PauseEnd> {
         if !self.transmitting {
@@ -847,7 +1096,7 @@ pub fn tci_morse_text(text: &str) -> String {
 
 /// Uruchamia klucz nadający przez rigctld pod adresem `host:port`.
 pub fn spawn_hamlib(host: String, port: u16, wpm: u8) -> CwKeyerHandle {
-    let (cmd_tx, mut cmd_rx, ev_tx, ev_rx) = channels();
+    let (handle, mut cmd_rx, ev_tx) = channels();
     tokio::spawn(async move {
         let addr = format!("{host}:{port}");
         let send = |cmd: String| {
@@ -931,10 +1180,7 @@ pub fn spawn_hamlib(host: String, port: u16, wpm: u8) -> CwKeyerHandle {
         let _ = send("\\stop_morse\n".to_string()).await;
         let _ = ev_tx.send(CwEvent::Closed);
     });
-    CwKeyerHandle {
-        commands: cmd_tx,
-        events: ev_rx,
-    }
+    handle
 }
 
 fn rprt_code(reply: &str) -> Option<i32> {
@@ -1033,7 +1279,7 @@ pub fn spawn_cat_keyer(
     kind: CwKeyerKind,
     wpm: u8,
 ) -> CwKeyerHandle {
-    let (cmd_tx, mut cmd_rx, ev_tx, ev_rx) = channels();
+    let (handle, mut cmd_rx, ev_tx) = channels();
     tokio::spawn(async move {
         let label = match kind {
             CwKeyerKind::FlexCwx => "SmartSDR CWX",
@@ -1076,7 +1322,7 @@ pub fn spawn_cat_keyer(
                 }
             };
             let mut batch = vec![first];
-            while let Ok(next) = cmd_rx.try_recv() {
+            while let Some(next) = cmd_rx.try_recv() {
                 batch.push(next);
             }
             for command in pending_after_abort(batch) {
@@ -1125,10 +1371,7 @@ pub fn spawn_cat_keyer(
         let _ = send(RigCommand::StopCw).await;
         let _ = ev_tx.send(CwEvent::Closed);
     });
-    CwKeyerHandle {
-        commands: cmd_tx,
-        events: ev_rx,
-    }
+    handle
 }
 
 #[cfg(test)]
@@ -2060,5 +2303,206 @@ mod tests {
         assert_eq!(events.next().await, CwEvent::Idle);
         assert!(wait_for_entry(&log_a, "StopCw").await);
         assert_eq!(runtime.hub().lock().await.tx_arbiter().cw_lease_rig(), None);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // STAGE-V141 #4: kanał ograniczony z pierwszeństwem przerwania
+    // -----------------------------------------------------------------------------------------
+
+    /// Zadanie, które nie czyta kanału (np. czeka na radio): kanał tekstu zapełnia się do
+    /// limitu, kolejne teksty są odrzucane od razu, a pamięć nie rośnie.
+    #[tokio::test]
+    async fn v141_full_text_channel_rejects_at_once_and_stays_bounded() {
+        let (handle, commands, _events) = channels();
+        let started = std::time::Instant::now();
+        let mut accepted = 0usize;
+        let mut full = 0usize;
+        for _ in 0..10_000 {
+            match handle.try_send(CwCommand::Send("CQ ".to_string())) {
+                Ok(()) => accepted += 1,
+                Err(CwSendError::Full) => full += 1,
+                Err(CwSendError::Closed) => panic!("the keyer task is alive"),
+            }
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(accepted, CW_TEXT_CAPACITY);
+        assert_eq!(full, 10_000 - CW_TEXT_CAPACITY);
+        assert_eq!(
+            commands.texts.len(),
+            CW_TEXT_CAPACITY,
+            "nothing beyond the limit is kept"
+        );
+        assert_eq!(handle.pending_chars(), CW_TEXT_CAPACITY * 3);
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "10 000 sends on a full queue took {elapsed:?}"
+        );
+        assert!(!handle.send(CwCommand::Send("E".to_string())));
+    }
+
+    /// Zadanie, które przenosi tekst do własnego bufora (kluczowanie linią): limit znaków
+    /// obejmuje kanał i bufor zadania razem, więc seria makr nie rośnie bez końca.
+    #[tokio::test(start_paused = true)]
+    async fn v141_pending_text_is_limited_in_characters_across_channel_and_task() {
+        let lines = RecordingLines::default();
+        let handle = spawn_line_keyer(
+            lines,
+            CwKeyerSettings {
+                kind: CwKeyerKind::SerialDtr,
+                wpm: 5,
+                ..CwKeyerSettings::default()
+            },
+        );
+        let mut ev = Events::new(&handle);
+        assert_eq!(ev.next().await, CwEvent::Ready(String::new()));
+        let text = "T".repeat(100);
+        let mut accepted = 0usize;
+        for _ in 0..50 {
+            match handle.try_send(CwCommand::Send(text.clone())) {
+                Ok(()) => accepted += 1,
+                Err(CwSendError::Full) => {}
+                Err(CwSendError::Closed) => panic!("the keyer task is alive"),
+            }
+            // Zadanie odbiera tekst z kanału na bieżąco.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(accepted, MAX_PENDING_CHARS / 100);
+        assert!(handle.pending_chars() <= MAX_PENDING_CHARS);
+        // Tekst dłuższy niż cały limit nigdy nie jest przyjmowany.
+        handle.send(CwCommand::Abort);
+        ev.until(&CwEvent::Idle).await;
+        assert_eq!(
+            handle.try_send(CwCommand::Send("E".repeat(MAX_PENDING_CHARS + 1))),
+            Err(CwSendError::Full)
+        );
+        assert_eq!(handle.try_send(CwCommand::Send("E".to_string())), Ok(()));
+    }
+
+    /// Przerwanie przy kanale zapełnionym w 100%: dociera przed zaległym tekstem, zaległy
+    /// tekst znika z kanału bez nadania, a tekst wysłany po przerwaniu jest zachowany.
+    #[tokio::test]
+    async fn v141_abort_overtakes_a_full_queue_and_discards_the_backlog() {
+        let (handle, mut commands, _events) = channels();
+        for n in 0..CW_TEXT_CAPACITY {
+            assert!(handle.send(CwCommand::Send(format!("OLD{n} "))));
+        }
+        assert_eq!(
+            handle.try_send(CwCommand::Send("X".to_string())),
+            Err(CwSendError::Full)
+        );
+
+        let started = std::time::Instant::now();
+        assert_eq!(
+            handle.try_send(CwCommand::Abort),
+            Ok(()),
+            "Abort needs no room"
+        );
+        assert_eq!(
+            handle.try_send(CwCommand::SetSpeed(30)),
+            Ok(()),
+            "speed needs no room"
+        );
+        assert_eq!(handle.pending_chars(), 0);
+        let first = tokio::time::timeout(Duration::from_millis(100), commands.recv())
+            .await
+            .expect("Abort arrives at once");
+        assert_eq!(first, Some(CwCommand::Abort));
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert_eq!(commands.texts.len(), 0, "the backlog is cleared at once");
+
+        assert!(handle.send(CwCommand::Send("NEW ".to_string())));
+        assert_eq!(commands.recv().await, Some(CwCommand::SetSpeed(30)));
+        assert_eq!(commands.recv().await, Some(CwCommand::Send("NEW ".into())));
+        assert_eq!(commands.try_recv(), None);
+    }
+
+    /// Tekst wysłany po przerwaniu, ale zanim zadanie je odebrało, nie jest gubiony; tekst
+    /// sprzed przerwania nigdy nie dociera do zadania (także przez odbiór bez czekania).
+    #[tokio::test]
+    async fn v141_abort_drops_only_the_text_sent_before_it() {
+        let (handle, mut commands, _events) = channels();
+        assert!(handle.send(CwCommand::Send("A".to_string())));
+        assert!(handle.send(CwCommand::Send("B".to_string())));
+        assert!(handle.send(CwCommand::Abort));
+        assert!(handle.send(CwCommand::Send("C".to_string())));
+        assert!(handle.send(CwCommand::Abort));
+        assert!(handle.send(CwCommand::Send("D".to_string())));
+        let mut seen = Vec::new();
+        while let Some(command) = commands.try_recv() {
+            seen.push(command);
+        }
+        assert_eq!(
+            seen,
+            vec![CwCommand::Abort, CwCommand::Send("D".to_string())],
+            "both aborts collapse into one; only the text after the last one remains"
+        );
+    }
+
+    /// Najnowsza prędkość wygrywa i nie zajmuje miejsca w kanale (suwak WPM przy pełnej
+    /// kolejce nie gubi ostatniej wartości).
+    #[tokio::test]
+    async fn v141_latest_speed_wins_even_when_the_queue_is_full() {
+        let (handle, mut commands, _events) = channels();
+        for _ in 0..CW_TEXT_CAPACITY {
+            assert!(handle.send(CwCommand::Send("E".to_string())));
+        }
+        for wpm in 20..=32 {
+            assert!(handle.send(CwCommand::SetSpeed(wpm)));
+        }
+        assert_eq!(commands.recv().await, Some(CwCommand::SetSpeed(32)));
+        assert_eq!(commands.recv().await, Some(CwCommand::Send("E".into())));
+    }
+
+    /// Zamknięcie uchwytu przy pełnym kanale: zadanie kończy się od razu i nie dostaje
+    /// zaległego tekstu do nadania.
+    #[tokio::test]
+    async fn v141_closing_a_full_queue_sends_nothing_more() {
+        let (handle, mut commands, _events) = channels();
+        for _ in 0..CW_TEXT_CAPACITY {
+            assert!(handle.send(CwCommand::Send("TEST ".to_string())));
+        }
+        drop(handle);
+        let next = tokio::time::timeout(Duration::from_millis(100), commands.recv())
+            .await
+            .expect("closing is noticed at once");
+        assert_eq!(next, None);
+        assert_eq!(commands.try_recv(), None);
+    }
+
+    /// Kluczowanie linią z kolejką zapełnioną do limitu: przerwanie zwalnia klucz i PTT od
+    /// razu, a zaległy tekst nie jest już nadawany.
+    #[tokio::test(start_paused = true)]
+    async fn v141_line_keyer_abort_with_a_full_queue_stops_at_once() {
+        let lines = RecordingLines::default();
+        let handle = spawn_line_keyer(lines.clone(), line_ptt_settings(12, 0));
+        let mut ev = Events::new(&handle);
+        assert_eq!(ev.next().await, CwEvent::Ready(String::new()));
+        let mut accepted = 0usize;
+        while handle.send(CwCommand::Send("TTTTTTTT ".to_string())) {
+            accepted += 1;
+        }
+        assert!(accepted > 0);
+        assert_eq!(
+            handle.try_send(CwCommand::Send("E".to_string())),
+            Err(CwSendError::Full)
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        assert!(handle.send(CwCommand::Abort));
+        ev.until(&CwEvent::Idle).await;
+        let entries = lines.entries();
+        let (t_key, key_down) = last_state(&entries, "key");
+        let (t_ptt, ptt_on) = last_state(&entries, "ptt");
+        assert!(!key_down && !ptt_on, "{entries:?}");
+        assert!(
+            t_key.max(t_ptt) <= Duration::from_millis(200),
+            "{entries:?}"
+        );
+
+        // Po przerwaniu nic z zaległego tekstu nie jest kluczowane.
+        let keyed = entries.len();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(lines.entries().len(), keyed, "{:?}", lines.entries());
+        assert_eq!(handle.pending_chars(), 0);
     }
 }
