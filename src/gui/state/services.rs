@@ -13,7 +13,7 @@ use crate::core::events::EventBus;
 use crate::core::ingest::QsoIngestor;
 use crate::core::prefix::PrefixMatcher;
 use crate::core::scp::ScpEngine;
-use crate::plugins::PluginEngine;
+use crate::plugins::worker::PluginHost;
 
 /// Collection of service handles and domain engines used across the application.
 pub struct AppServices {
@@ -24,7 +24,8 @@ pub struct AppServices {
     pub local_callbook: Arc<LocalCallbook>,
     pub upload_scheduler: Arc<Mutex<UploadScheduler>>,
     pub event_bus: EventBus,
-    pub plugin_engine: PluginEngine,
+    /// Plugin scripts run on their own worker thread (STAGE-V141 #3).
+    pub plugin_engine: PluginHost,
     pub ingestor: QsoIngestor,
 }
 
@@ -38,7 +39,7 @@ impl AppServices {
         local_callbook: Arc<LocalCallbook>,
         upload_scheduler: Arc<Mutex<UploadScheduler>>,
         event_bus: EventBus,
-        plugin_engine: PluginEngine,
+        plugin_engine: PluginHost,
         ingestor: QsoIngestor,
     ) -> Self {
         Self {
@@ -68,7 +69,7 @@ mod tests {
         let local_callbook = Arc::new(LocalCallbook::new());
         let upload_scheduler = Arc::new(Mutex::new(UploadScheduler::new()));
         let event_bus = EventBus::default();
-        let plugin_engine = PluginEngine::new();
+        let plugin_engine = PluginHost::new();
         let ingestor = QsoIngestor::new(
             log_db.clone(),
             awards_engine.clone(),

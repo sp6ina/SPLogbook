@@ -12321,3 +12321,62 @@ fn release_workflows_pin_the_project_rust_toolchain() {
         }
     }
 }
+
+/// STAGE-V141 #3: Rhai hooks run on the plugin worker, never on the interface thread.
+/// The GUI holds a `PluginHost` (bounded drop-oldest queue, catch_unwind, joined shutdown)
+/// and never builds or drives a synchronous `PluginEngine` itself.
+#[test]
+fn v141_rhai_hooks_run_off_the_ui_thread_guard() {
+    let services = p1_f20r_code(&p1_f20_read("src/gui/state/services.rs"));
+    assert!(
+        services.contains("pub plugin_engine: PluginHost,"),
+        "AppServices must hold the plugin worker host"
+    );
+    let app = p1_f20r_code(&p1_f20_read("src/gui/app.rs"));
+    assert!(app.contains("crate::plugins::worker::PluginHost::new()"));
+    assert!(
+        app.contains("self.services.plugin_engine.shutdown();"),
+        "on_exit must stop the plugin worker"
+    );
+    for entry in walkdir_rs("src/gui") {
+        let source = p1_f20r_code(&p1_f20_read(&entry));
+        assert!(
+            !source.contains("PluginEngine::new(") && !source.contains("plugins::PluginEngine"),
+            "{entry}: the GUI must not run scripts on its own thread"
+        );
+    }
+    let worker = p1_f20r_code(&p1_f20_read("src/plugins/worker.rs"));
+    for required in [
+        "pub const EVENT_QUEUE_CAPACITY: usize = 256;",
+        "std::panic::catch_unwind",
+        "handle.join()",
+        "queue.jobs.remove(oldest);",
+        ".name(\"splog-plugins\".to_string())",
+    ] {
+        assert!(
+            worker.contains(required),
+            "worker.rs must contain `{required}`"
+        );
+    }
+    let api = p1_f20r_code(&p1_f20_read("src/plugins/api.rs"));
+    assert!(api.contains("pub const HOOK_TIME_BUDGET: Duration = Duration::from_millis(50);"));
+}
+
+fn walkdir_rs(root: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![std::path::PathBuf::from(root)];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap_or_else(|e| panic!("read_dir {dir:?}: {e}")) {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs")
+                && !path.to_string_lossy().ends_with("_tests.rs")
+            {
+                out.push(path.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    out.sort();
+    out
+}

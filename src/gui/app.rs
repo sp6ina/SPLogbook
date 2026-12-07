@@ -256,7 +256,7 @@ impl SpLogApp {
                 crate::cloud::scheduler::UploadScheduler::load_from_disk(),
             )),
             event_bus,
-            crate::plugins::PluginEngine::new(),
+            crate::plugins::worker::PluginHost::new(),
             qso_ingestor,
         );
         let runtime = crate::gui::state::AppRuntime::new(
@@ -413,9 +413,13 @@ impl SpLogApp {
         self.services.event_bus.set_wake_signal(move || {
             ctx_clone.request_repaint();
         });
-        let ctx_clone2 = ctx;
+        let ctx_clone2 = ctx.clone();
         self.cat.runtime.set_wake_signal(move || {
             ctx_clone2.request_repaint();
+        });
+        // The plugin worker repaints only when a script left something to show.
+        self.services.plugin_engine.set_wake_signal(move || {
+            ctx.request_repaint();
         });
     }
 
@@ -644,6 +648,8 @@ impl eframe::App for SpLogApp {
         crate::media::voice_keyer::request_stop();
         self.shutdown_cw_keyer(std::time::Duration::from_millis(500));
         drop(self.stop_wsjtx_link());
+        // Rhai worker: queued hooks are dropped, the running one ends within its budget.
+        self.services.plugin_engine.shutdown();
         self.cat
             .runtime
             .shutdown_blocking(std::time::Duration::from_millis(1500));

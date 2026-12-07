@@ -14,9 +14,10 @@ pub mod api;
 pub mod bridge;
 pub mod lookups;
 pub mod marketplace;
+pub mod worker;
 
 use bridge::{PluginCommand, PluginSnapshot};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -37,8 +38,26 @@ struct PluginState {
     log: Mutex<Vec<String>>,
     notifications: Mutex<Vec<String>>,
     qso_count: AtomicI64,
-    snapshot: Arc<RwLock<PluginSnapshot>>,
+    /// Swapped as a whole (STAGE-V141 #3): the plugin worker installs the snapshot captured
+    /// with each hook event, so a script sees the state of the moment the hook was raised.
+    snapshot: Arc<RwLock<Arc<PluginSnapshot>>>,
     commands: Mutex<Vec<PluginCommand>>,
+}
+
+impl PluginState {
+    /// Whether a script left something for the interface (a notification or a command).
+    fn has_output(&self) -> bool {
+        !self
+            .notifications
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+            || !self
+                .commands
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+    }
 }
 
 /// Dodaje polecenie do kolejki współdzielonego stanu pluginów.
@@ -340,23 +359,58 @@ impl PluginEngine {
         }
     }
 
-    /// Ustawia migawkę stanu widoczną dla getterów pluginów.
     /// Copy of the state that plugin getters currently read.
     pub fn snapshot(&self) -> PluginSnapshot {
-        self.state
-            .snapshot
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        PluginSnapshot::clone(
+            &self
+                .state
+                .snapshot
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
+    /// Ustawia migawkę stanu widoczną dla getterów pluginów.
     pub fn set_snapshot(&self, snapshot: PluginSnapshot) {
-        let mut snapshot_guard = self
+        self.install_snapshot(Arc::new(snapshot));
+    }
+
+    /// Installs a shared snapshot; a pointer swap, nothing is copied.
+    pub(crate) fn install_snapshot(&self, snapshot: Arc<PluginSnapshot>) {
+        let mut guard = self
             .state
             .snapshot
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *snapshot_guard = snapshot;
+        if !Arc::ptr_eq(&guard, &snapshot) {
+            *guard = snapshot;
+        }
+    }
+
+    /// Names of every function defined by a loaded script (hooks included).
+    pub fn hook_names(&self) -> HashSet<String> {
+        self.scripts
+            .values()
+            .flat_map(|ast| ast.iter_functions().map(|f| f.name.to_string()))
+            .collect()
+    }
+
+    /// Ends the call budget left open when a hook call was interrupted by a panic.
+    pub(crate) fn reset_call_budget(&self) {
+        self.api.end_call();
+    }
+
+    /// Appends a line to the plugin log shown in the plugin manager.
+    pub(crate) fn push_log(&self, line: String) {
+        let mut log = self
+            .state
+            .log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        log.push(line);
+        if log.len() > 500 {
+            log.remove(0);
+        }
     }
 
     /// Pobiera zakolejkowane przez pluginy polecenia i czyści bufor.
@@ -500,15 +554,7 @@ impl PluginEngine {
             );
             self.api.end_call();
             if let Err(e) = result {
-                let mut log = self
-                    .state
-                    .log
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                log.push(format!("[{name}] {hook}: {e}"));
-                if log.len() > 500 {
-                    log.remove(0);
-                }
+                self.push_log(format!("[{name}] {hook}: {e}"));
             }
         }
     }

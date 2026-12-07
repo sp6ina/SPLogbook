@@ -4252,6 +4252,69 @@ fn v141_plugin_snapshot_follows_every_input_change() {
     assert_ne!(app.plugins_ui.snapshot_signature, Some(first));
 }
 
+/// STAGE-V141 #3: saving a QSO queues `on_qso_logged` for the plugin worker and returns at
+/// once, although the script takes far longer than the save; the hook still runs and its
+/// notification reaches the interface.
+#[test]
+fn v141_gui_qso_hook_runs_on_the_plugin_worker() {
+    struct SlowQueries;
+    impl crate::plugins::api::PluginQueries for SlowQueries {
+        fn worked_before(&self, _: &str, _: Option<&str>, _: Option<&str>) -> Option<bool> {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Some(false)
+        }
+        fn dxcc_of(&self, _: &str) -> Option<crate::plugins::api::DxccInfo> {
+            None
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("hook.rhai"),
+        r#"fn on_qso_logged(call_sign, band, mode, freq, atno) {
+            worked_before(call_sign);
+            notify("logged " + call_sign);
+        }"#,
+    )
+    .unwrap();
+    let mut app = s2_app();
+    app.config.plugins_enabled = true;
+    let host = &app.services.plugin_engine;
+    host.set_enabled(true);
+    host.load_dir(dir.path());
+    host.set_queries(Arc::new(SlowQueries));
+    assert!(host.wait_idle(std::time::Duration::from_secs(10)));
+
+    app.entry.callsign = "SP1HOOK".to_string();
+    app.entry.band = "20m".to_string();
+    app.entry.mode = "CW".to_string();
+    app.entry.rst_sent = "599".to_string();
+    app.entry.rst_rcvd = "599".to_string();
+    let started = std::time::Instant::now();
+    app.save_qso();
+    let save = started.elapsed();
+    assert_eq!(app.log_view.recent_qsos.len(), 1);
+    assert!(
+        save < std::time::Duration::from_millis(300),
+        "save_qso waited {save:?} for the plugin hook"
+    );
+
+    assert!(
+        app.services
+            .plugin_engine
+            .wait_idle(std::time::Duration::from_secs(10))
+    );
+    app.process_plugin_commands();
+    assert!(
+        app.gui
+            .chrome
+            .toasts
+            .iter()
+            .any(|t| t.message == "logged SP1HOOK"),
+        "the hook ran on the worker and its notification was shown"
+    );
+}
+
 /// STAGE-V141 #2 (P-11): the shared CAT state is copied only on change, with the same result
 /// as a copy every frame — also after another writer changed the shared state.
 #[test]
