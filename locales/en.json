@@ -44,6 +44,7 @@
   "cat_settings.detected_binary": "Detected executable",
   "cat_settings.hamlib_source": "Hamlib Library Source",
   "cat_settings.hamlib_source_bundled": "📦 Bundled (included with app)",
+  "cat_settings.hamlib_source_program_dir": "🔍 Automatic (program folder, then PATH)",
   "cat_settings.hamlib_source_system": "⚙ System-installed (PATH)",
   "cat_settings.hamlib_checking": "Checking whether {daemon} is installed…",
   "cat_settings.hamlib_install_linux": "{daemon} was not found on this system. Install Hamlib from your distribution's repository — Debian/Ubuntu: sudo apt install libhamlib-utils · Fedora: sudo dnf install hamlib · Arch Linux: sudo pacman -S hamlib · openSUSE: sudo zypper install hamlib. You can also enter the host and port of a running (also remote) {daemon}.",

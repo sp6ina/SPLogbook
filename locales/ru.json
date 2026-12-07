@@ -44,6 +44,7 @@
   "cat_settings.detected_binary": "Обнаруженный исполняемый файл",
   "cat_settings.hamlib_source": "Источник библиотеки Hamlib",
   "cat_settings.hamlib_source_bundled": "📦 Встроенный (в комплекте с программой)",
+  "cat_settings.hamlib_source_program_dir": "🔍 Автоматически (папка программы, затем PATH)",
   "cat_settings.hamlib_source_system": "⚙ Установленный в системе (PATH)",
   "cat_settings.hamlib_checking": "Проверка, установлен ли {daemon}…",
   "cat_settings.hamlib_install_linux": "{daemon} не найден в этой системе. Установите Hamlib из репозитория дистрибутива — Debian/Ubuntu: sudo apt install libhamlib-utils · Fedora: sudo dnf install hamlib · Arch Linux: sudo pacman -S hamlib · openSUSE: sudo zypper install hamlib. Можно также указать хост и порт уже запущенного (в том числе удалённого) {daemon}.",

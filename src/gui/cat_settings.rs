@@ -1089,6 +1089,19 @@ fn render_serial_port_selector(
     });
 }
 
+/// Etykieta wartości `hamlib_source = "bundled"` (zapis konfiguracji bez zmian).
+///
+/// Windows: Portable ZIP zawiera `hamlib/bin/rigctld.exe` — „📦 Wbudowany”. Inne systemy
+/// (D-26): paczki nie zawierają Hamlib, a ta wartość oznacza „katalog programu, potem PATH”
+/// (`RigctldSupervisor::find_rigctld_binary`), więc etykieta „Wbudowany” byłaby myląca.
+pub(crate) const fn hamlib_bundled_source_label(windows: bool) -> crate::core::i18n::Key {
+    if windows {
+        key::CAT_SETTINGS_HAMLIB_SOURCE_BUNDLED
+    } else {
+        key::CAT_SETTINGS_HAMLIB_SOURCE_PROGRAM_DIR
+    }
+}
+
 fn render_rigctld_supervisor_controls(
     app: &mut SpLogApp,
     ui: &mut egui::Ui,
@@ -1110,7 +1123,10 @@ fn render_rigctld_supervisor_controls(
         ui.selectable_value(
             &mut cfg.hamlib_source,
             "bundled".to_string(),
-            tr(key::CAT_SETTINGS_HAMLIB_SOURCE_BUNDLED, lang),
+            tr(
+                hamlib_bundled_source_label(cfg!(target_os = "windows")),
+                lang,
+            ),
         );
         ui.selectable_value(
             &mut cfg.hamlib_source,
@@ -1609,6 +1625,85 @@ fn sync_legacy_fields_from_rig(app: &mut SpLogApp, rig: &RigConfig) {
 #[cfg(test)]
 mod sync_legacy_tests {
     use super::*;
+
+    /// STAGE-V141 #10 (D-26): na Linuksie paczki nie zawierają Hamlib, więc wartość "bundled"
+    /// nie jest opisywana jako „Wbudowany”; na Windows (Portable ZIP z `rigctld.exe`) — bez zmian.
+    #[test]
+    fn hamlib_bundled_source_label_depends_on_the_platform() {
+        use crate::core::i18n::{Language, tr};
+
+        assert_eq!(
+            hamlib_bundled_source_label(true),
+            key::CAT_SETTINGS_HAMLIB_SOURCE_BUNDLED
+        );
+        assert_eq!(
+            hamlib_bundled_source_label(false),
+            key::CAT_SETTINGS_HAMLIB_SOURCE_PROGRAM_DIR
+        );
+        assert_eq!(
+            tr(hamlib_bundled_source_label(true), Language::Pl),
+            "📦 Wbudowany (załączony z programem)"
+        );
+        assert_eq!(
+            tr(hamlib_bundled_source_label(false), Language::Pl),
+            "🔍 Automatycznie (katalog programu, potem PATH)"
+        );
+        for lang in Language::ALL {
+            let linux = tr(hamlib_bundled_source_label(false), lang);
+            assert!(!linux.contains('📦'), "{lang:?}: `{linux}`");
+            assert!(linux.contains("PATH"), "{lang:?}: `{linux}`");
+            assert_ne!(linux, tr(key::CAT_SETTINGS_HAMLIB_SOURCE_SYSTEM, lang));
+            assert!(tr(hamlib_bundled_source_label(true), lang).contains('📦'));
+        }
+        // Bieżąca kompilacja wybiera etykietę swojej platformy.
+        let current = hamlib_bundled_source_label(cfg!(target_os = "windows"));
+        if cfg!(target_os = "windows") {
+            assert_eq!(current, key::CAT_SETTINGS_HAMLIB_SOURCE_BUNDLED);
+        } else {
+            assert_eq!(current, key::CAT_SETTINGS_HAMLIB_SOURCE_PROGRAM_DIR);
+        }
+    }
+
+    /// Zmiana etykiety nie zmienia formatu konfiguracji: "bundled"/"system" wczytują się i
+    /// zapisują bez zmian, brak pola daje domyślne "bundled".
+    #[test]
+    fn hamlib_source_values_round_trip_unchanged_in_both_config_formats() {
+        let mut app_config = serde_json::to_value(crate::core::station::AppConfig::default())
+            .expect("serialize AppConfig");
+        assert_eq!(app_config["cat_hamlib_source"], "bundled");
+        for value in ["bundled", "system"] {
+            app_config["cat_hamlib_source"] = serde_json::Value::from(value);
+            let parsed: crate::core::station::AppConfig =
+                serde_json::from_value(app_config.clone()).expect("legacy AppConfig loads");
+            assert_eq!(parsed.cat_hamlib_source, value);
+            assert_eq!(
+                serde_json::to_value(&parsed).unwrap()["cat_hamlib_source"],
+                value
+            );
+        }
+        app_config
+            .as_object_mut()
+            .unwrap()
+            .remove("cat_hamlib_source");
+        let parsed: crate::core::station::AppConfig =
+            serde_json::from_value(app_config).expect("AppConfig without the field loads");
+        assert_eq!(parsed.cat_hamlib_source, "bundled");
+
+        let mut backend = serde_json::to_value(HamlibBackendConfig::default()).unwrap();
+        assert_eq!(backend["hamlib_source"], "bundled");
+        for value in ["bundled", "system"] {
+            backend["hamlib_source"] = serde_json::Value::from(value);
+            let parsed: HamlibBackendConfig = serde_json::from_value(backend.clone()).unwrap();
+            assert_eq!(parsed.hamlib_source, value);
+            assert_eq!(
+                serde_json::to_value(&parsed).unwrap()["hamlib_source"],
+                value
+            );
+        }
+        backend.as_object_mut().unwrap().remove("hamlib_source");
+        let parsed: HamlibBackendConfig = serde_json::from_value(backend).unwrap();
+        assert_eq!(parsed.hamlib_source, "bundled");
+    }
 
     fn rig(backend: RigBackendConfig) -> RigConfig {
         RigConfig {
