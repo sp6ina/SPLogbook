@@ -22,6 +22,8 @@ pub(crate) type CommandLog = Arc<Mutex<Vec<String>>>;
 pub(crate) struct CountingRig {
     log: CommandLog,
     ptt: bool,
+    /// Czas „nadawania” każdego `SendCw` (zero — natychmiast).
+    cw_delay: Duration,
 }
 
 impl RigBackend for CountingRig {
@@ -51,6 +53,13 @@ impl RigBackend for CountingRig {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(format!("{command:?}"));
+        if matches!(command, RigCommand::SendCw(_)) && !self.cw_delay.is_zero() {
+            let delay = self.cw_delay;
+            return Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                Ok(())
+            });
+        }
         Box::pin(std::future::ready(Ok(())))
     }
     fn disconnect(&mut self) -> BoxFuture<'_, ()> {
@@ -69,6 +78,7 @@ pub(crate) async fn counting_runtime(active_rx: bool) -> (CatRuntime, RigId, Com
         Box::new(CountingRig {
             log: log.clone(),
             ptt: false,
+            cw_delay: Duration::ZERO,
         }),
         Duration::from_millis(20),
     );
@@ -84,6 +94,84 @@ pub(crate) async fn counting_runtime(active_rx: bool) -> (CatRuntime, RigId, Com
     (runtime, rig_id, log)
 }
 
+/// Runtime z jednym radiem `rig-1`, którego backend „nadaje” każde `SendCw` przez `cw_delay`
+/// (polecenie trwa, a kolejka klucza czeka) — do testów pierwszeństwa `Abort`.
+pub(crate) async fn slow_cw_runtime(cw_delay: Duration) -> (CatRuntime, RigId, CommandLog) {
+    let log: CommandLog = Arc::new(Mutex::new(Vec::new()));
+    let mut hub = crate::cat::hub::RigHub::new();
+    let rig_id = RigId::new("rig-1").expect("valid rig id");
+    let (service, mut handle) = crate::cat::service::RigService::spawn(
+        rig_id.clone(),
+        Box::new(CountingRig {
+            log: log.clone(),
+            ptt: false,
+            cw_delay,
+        }),
+        Duration::from_millis(20),
+    );
+    let worker = tokio::spawn(service.run());
+    handle.attach_join_handle(worker);
+    hub.register_rig(rig_id.clone(), handle)
+        .expect("register test rig");
+    let runtime = CatRuntime::with_hub(hub);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    (runtime, rig_id, log)
+}
+
+/// Radio, z którym nie da się połączyć: sesja zostaje w hubie w stanie `Failed`.
+struct UnreachableRig;
+
+impl RigBackend for UnreachableRig {
+    fn kind(&self) -> CatBackendKind {
+        CatBackendKind::Kenwood
+    }
+    fn capabilities(&self) -> RigCapabilities {
+        RigCapabilities::all()
+    }
+    fn connect(&mut self) -> BoxFuture<'_, Result<(), RigError>> {
+        Box::pin(std::future::ready(Err(RigError::NotConnected)))
+    }
+    fn poll(&mut self) -> BoxFuture<'_, Result<RigState, RigError>> {
+        Box::pin(std::future::ready(Err(RigError::NotConnected)))
+    }
+    fn execute<'a>(&'a mut self, _command: &'a RigCommand) -> BoxFuture<'a, Result<(), RigError>> {
+        Box::pin(std::future::ready(Err(RigError::NotConnected)))
+    }
+    fn disconnect(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
+}
+
+/// Runtime z jednym radiem `rig-1`, aktywnym jako RX, którego połączenie się nie udało:
+/// radio jest w `snapshot().rigs`, ale w stanie `Failed` (czeka, aż hub to pokaże).
+pub(crate) async fn unreachable_runtime() -> (CatRuntime, RigId) {
+    let mut hub = crate::cat::hub::RigHub::new();
+    let rig_id = RigId::new("rig-1").expect("valid rig id");
+    let (service, mut handle) = crate::cat::service::RigService::spawn(
+        rig_id.clone(),
+        Box::new(UnreachableRig),
+        Duration::from_millis(20),
+    );
+    let worker = tokio::spawn(service.run());
+    handle.attach_join_handle(worker);
+    hub.register_rig(rig_id.clone(), handle)
+        .expect("register test rig");
+    let runtime = CatRuntime::with_hub(hub);
+    runtime.set_active_rx(RigTarget::rig_only(rig_id.clone()));
+    for _ in 0..150 {
+        let failed = runtime
+            .snapshot()
+            .rigs
+            .get(&rig_id)
+            .is_some_and(|rig| rig.lifecycle == crate::cat::service::RigServiceState::Failed);
+        if failed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    (runtime, rig_id)
+}
+
 /// Runtime z radiami o podanych identyfikatorach; każde [`CountingRig`] ma własny dziennik.
 /// Żadne radio nie jest aktywnym celem.
 pub(crate) async fn counting_station(ids: &[&str]) -> (CatRuntime, Vec<(RigId, CommandLog)>) {
@@ -97,6 +185,7 @@ pub(crate) async fn counting_station(ids: &[&str]) -> (CatRuntime, Vec<(RigId, C
             Box::new(CountingRig {
                 log: log.clone(),
                 ptt: false,
+                cw_delay: Duration::ZERO,
             }),
             Duration::from_millis(20),
         );

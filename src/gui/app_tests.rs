@@ -4156,6 +4156,67 @@ fn v141_awards_after_edit_match_a_rebuild_from_the_database() {
     assert_eq!(award_fingerprint(&app), incremental, "edit == full rebuild");
 }
 
+/// Audyt MED-08: edycja publikuje `QsoLogged` raz, po przebudowie dyplomów; gdy wiersza nie
+/// da się odczytać po zapisie, widok (i dyplomy z niego) dostaje zapisany rekord, nie stary.
+#[test]
+fn v141_audit_edit_event_follows_the_awards_and_a_failed_read_keeps_the_new_record() {
+    let mut app = s2_app();
+    let journal = app.active_journal.id.clone();
+    {
+        let db = app.services.log_db.lock().unwrap();
+        let mut qso = QsoRecord::new("DL1OLD", "40m", "CW");
+        qso.journal_id = Some(journal.clone());
+        qso.qso_date = "20261001".to_string();
+        qso.time_on = "1200".to_string();
+        qso.dxcc = Some(230);
+        db.insert_qso(&qso).unwrap();
+    }
+    app.rebuild_awards_full();
+    let mut events = app.services.event_bus.subscribe();
+    let mut edited = app.log_view.recent_qsos[0].clone();
+    edited.callsign = "g4new".to_string();
+    edited.dxcc = Some(223);
+    app.log_view.editing_qso = Some(edited.clone());
+    app.save_edited_qso();
+    let mut logged = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let crate::core::events::AppEvent::QsoLogged { callsign, .. } = event {
+            logged.push(callsign);
+        }
+    }
+    assert_eq!(logged, ["G4NEW"], "exactly one event, after the save");
+    assert!(
+        app.services
+            .awards_engine
+            .lock()
+            .unwrap()
+            .worked_dxcc_all
+            .contains(&223)
+    );
+
+    // Odczyt po zapisie zawodzi: widok dostaje zapisany rekord zamiast starego.
+    let id = app.log_view.recent_qsos[0].id.unwrap();
+    let mut stored = app.log_view.recent_qsos[0].clone();
+    stored.callsign = "G4READ".to_string();
+    app.services
+        .log_db
+        .lock()
+        .unwrap()
+        .execute_batch_for_test("ALTER TABLE qso_records RENAME TO qso_records_unreadable;")
+        .unwrap();
+    app.apply_stored_qso(&stored);
+    let row = app
+        .log_view
+        .recent_qsos
+        .iter()
+        .find(|q| q.id == Some(id))
+        .expect("the row stays in the view");
+    assert_eq!(
+        row.callsign, "G4READ",
+        "the stored record replaced the old one"
+    );
+}
+
 /// STAGE-V141 #2 (P-12): the selection is a set of stable ids — selecting twice is a no-op,
 /// bulk delete removes exactly the selected rows in a deterministic (ascending id) order,
 /// and undo brings all of them back.
@@ -5028,6 +5089,51 @@ async fn v141_cw_with_a_connected_cat_radio_needs_no_standalone_mode() {
     assert!(app.gui.dialogs.cw_terminal_dialog.cw_lease_rig.is_none());
 }
 
+/// Audyt MED-02: radio obecne w `snap.rigs`, ale z nieudanym połączeniem (`Failed`), nie jest
+/// „połączone” w sensie D-02 — CW jest blokowane, a w trybie samodzielnym idzie do klucza bez
+/// próby dzierżawy pod odłączone radio.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v141_audit_cw_treats_a_failed_rig_in_the_snapshot_as_disconnected() {
+    use crate::core::i18n::{Language, key, tr};
+    use tokio::io::AsyncReadExt;
+
+    let mut app = qso_form_test_app();
+    app.ptt.gates = s17a_open_gates();
+    app.gui.appearance.language = Language::En;
+    let (runtime, rig) = crate::cat::test_support::unreachable_runtime().await;
+    let snapshot = runtime.snapshot();
+    assert_eq!(
+        snapshot.rigs.get(&rig).map(|r| r.lifecycle),
+        Some(crate::cat::service::RigServiceState::Failed),
+        "the rig stays in the snapshot"
+    );
+    assert!(!crate::gui::app::app_cw::cw_rig_connected(
+        &snapshot,
+        Some(&rig)
+    ));
+    assert!(!crate::gui::app::app_cw::cw_rig_connected(&snapshot, None));
+    app.cat.runtime = runtime;
+    let mut device = v141_ready_winkeyer(&mut app).await;
+
+    app.transmit_cw_macro("CQ");
+    assert_eq!(
+        v141_latest_toast(&app).1,
+        tr(key::CW_KEYER_NO_CAT_BLOCKED, Language::En)
+    );
+    assert!(v141_port_stays_silent(&mut device).await);
+
+    app.config.cw.keyer.standalone_key = true;
+    app.transmit_cw_macro("CQ TEST");
+    let mut sent = [0u8; 8];
+    device.read_exact(&mut sent).await.unwrap();
+    assert_eq!(&sent, b"CQ TEST ");
+    assert!(
+        app.gui.dialogs.cw_terminal_dialog.cw_lease_rig.is_none(),
+        "no TX lease is requested for a rig that is not connected"
+    );
+    app.abort_cw();
+}
+
 /// D-02: tryb „klucz samodzielny” działa dopiero po świadomym potwierdzeniu ostrzeżenia,
 /// a bramki wejścia (modal, fokus okna, F-17 dla wtyczek) obowiązują w nim nadal.
 #[tokio::test]
@@ -5415,6 +5521,39 @@ fn s7_contest_function_keys_send_macros_only_in_the_contest_context() {
         registry.label_for_action(crate::gui::AppAction::SaveQso),
         Some("F2"),
         "outside the contest window F2 still saves the QSO"
+    );
+}
+
+/// Audyt LOW-02: `Ctrl+R` (`toggle_contest_mode`) zmienia tylko sesję aktywnego dziennika i
+/// zapisuje konfigurację, jak przyciski RUN/S&P w oknie zawodów.
+#[test]
+fn v141_audit_contest_mode_toggle_is_saved_and_scoped_to_the_active_journal() {
+    use crate::core::contest_session::OperatingMode;
+    let temp = tempfile::tempdir().unwrap();
+    let cfg_path = temp.path().join("station_config.json");
+    let mut app = s5_app_from_config(AppConfig::default());
+    app.paths.config_file_path = cfg_path.clone();
+    app.contest.name = "CQ WPX Contest (CW)".to_string();
+    app.start_contest_session();
+    assert_eq!(
+        app.contest.session.as_ref().map(|s| s.mode),
+        Some(OperatingMode::Run)
+    );
+
+    app.toggle_contest_mode();
+    let restarted = s5_app_from_config(AppConfig::load_from_file(&cfg_path).unwrap());
+    assert_eq!(
+        restarted.contest.session.as_ref().map(|s| s.mode),
+        Some(OperatingMode::SearchAndPounce),
+        "the toggle is saved"
+    );
+
+    // Sesja innego dziennika: przełącznik nic nie zmienia.
+    app.contest.session.as_mut().unwrap().journal_id = "OTHER-JOURNAL".to_string();
+    app.toggle_contest_mode();
+    assert_eq!(
+        app.contest.session.as_ref().map(|s| s.mode),
+        Some(OperatingMode::SearchAndPounce)
     );
 }
 
@@ -9156,6 +9295,18 @@ fn v141_mini_hud_focus_enter_and_escape() {
         v141_run_hud_frame(&ctx, &mut app, vec![egui::Event::Text("dl1abc".into())]);
         assert_eq!(app.entry.callsign, "DL1ABC");
         app.gui.chrome.show_about_window = true;
+        // Audyt HIGH-03: Enter przy otwartym oknie modalnym też nie zapisuje QSO.
+        v141_run_hud_frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
+        assert_eq!(
+            app.entry.callsign, "DL1ABC",
+            "a modal window blocks Enter (bar={operating_bar})"
+        );
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new("qso_entry_callsign")));
+        v141_run_hud_frame(&ctx, &mut app, Vec::new());
         v141_run_hud_frame(
             &ctx,
             &mut app,

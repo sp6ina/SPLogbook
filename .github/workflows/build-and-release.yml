@@ -441,6 +441,10 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $pkgDir = "SPLogbook-Windows-x64"
+          # MED-04: a clean staging directory — leftovers of an earlier run never reach the ZIP.
+          foreach ($stale in @($pkgDir, "SPLogbook-Windows-x64.zip", "hamlib-tmp")) {
+            if (Test-Path $stale) { Remove-Item -Recurse -Force $stale }
+          }
           New-Item -ItemType Directory -Force -Path "$pkgDir" | Out-Null
           Copy-Item target\release\SPLogbook.exe "$pkgDir\"
           # B-02 (D3): the self-update helper ships with the portable ZIP.
@@ -464,9 +468,22 @@ jobs:
           Expand-Archive -Path $hamlibZip -DestinationPath "hamlib-tmp" -Force
           # D3: Hamlib binaries live only in hamlib\bin\ (rigctld.exe, rotctld.exe and their DLLs);
           # the top-level Hamlib files (README, licences) go to hamlib\.
+          $hamlibRoot = "hamlib-tmp\hamlib-w64-4.7.2"
+          if (Get-ChildItem -Path "$hamlibRoot\bin" -Directory) {
+            throw "Unexpected subdirectory in the Hamlib bin directory (D-35)"
+          }
+          # MED-04 (D-35): the closed list of Hamlib files comes from the pinned archive itself
+          # (SHA-256 above); the ZIP may contain exactly these files and nothing else.
+          $hamlibAllowed = @(
+            Get-ChildItem -Path "$hamlibRoot\bin" -File | ForEach-Object { "hamlib/bin/$($_.Name)" }
+            Get-ChildItem -Path $hamlibRoot -File | ForEach-Object { "hamlib/$($_.Name)" }
+          )
+          if ($hamlibAllowed -notcontains "hamlib/bin/rigctld.exe" -or $hamlibAllowed -notcontains "hamlib/bin/rotctld.exe") {
+            throw "The pinned Hamlib archive has no rigctld.exe/rotctld.exe"
+          }
           New-Item -ItemType Directory -Force -Path "$pkgDir\hamlib\bin" | Out-Null
-          Copy-Item "hamlib-tmp\hamlib-w64-4.7.2\bin\*" "$pkgDir\hamlib\bin\" -Force
-          Get-ChildItem -Path "hamlib-tmp\hamlib-w64-4.7.2" -File | Copy-Item -Destination "$pkgDir\hamlib\" -Force
+          Copy-Item "$hamlibRoot\bin\*" "$pkgDir\hamlib\bin\" -Force
+          Get-ChildItem -Path $hamlibRoot -File | Copy-Item -Destination "$pkgDir\hamlib\" -Force
           Remove-Item -Recurse -Force "hamlib-tmp", $hamlibZip
 
           Compress-Archive -Path "$pkgDir\*" -DestinationPath "SPLogbook-Windows-x64.zip" -Force
@@ -482,6 +499,19 @@ jobs:
           foreach ($required in @("SPLogbook.exe", "splogbook-updater.exe", "icon.ico", ".splogbook-portable", "hamlib/bin/rigctld.exe", "hamlib/bin/rotctld.exe")) {
             if ($names -notcontains $required) {
               throw "Portable ZIP is missing $required"
+            }
+          }
+          # MED-04: closed list of every file in the ZIP (program files + the pinned Hamlib set).
+          $zipAllowed = @("SPLogbook.exe", "splogbook-updater.exe", "icon.ico", "README.md", "LICENSE", ".splogbook-portable") + $hamlibAllowed
+          foreach ($name in $names) {
+            if ($name.EndsWith("/")) { continue }
+            if ($zipAllowed -cnotcontains $name) {
+              throw "Unexpected file in the portable ZIP (closed list, D-35): $name"
+            }
+          }
+          foreach ($expected in $zipAllowed) {
+            if ($names -cnotcontains $expected) {
+              throw "Portable ZIP is missing $expected"
             }
           }
           foreach ($name in $names) {

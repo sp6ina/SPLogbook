@@ -120,7 +120,7 @@ impl SpLogApp {
                 .as_ref()
                 .or(snap.active_rx.as_ref())
                 .map(|target| target.rig_id.clone());
-            let connected = rig.as_ref().is_some_and(|id| snap.rigs.contains_key(id));
+            let connected = cw_rig_connected(&snap, rig.as_ref());
             (rig, connected)
         };
         // D-02: bez połączonego radia w `CatRuntime` program nie zna pasma, trybu ani stanu
@@ -130,7 +130,9 @@ impl SpLogApp {
             self.warn(Msg::new(key::CW_KEYER_NO_CAT_BLOCKED));
             return;
         }
-        if let Some(rig_id) = rig {
+        // Dzierżawa tylko dla połączonego radia: w trybie samodzielnym bez połączenia nie ma
+        // komu jej udzielić (audyt MED-02).
+        if rig_connected && let Some(rig_id) = rig {
             let wpm = self.config.cw.keyer.wpm;
             let duration =
                 crate::cat::hub::cw_lease_duration(text, wpm) + std::time::Duration::from_secs(2);
@@ -304,4 +306,22 @@ fn keyer_description(settings: &cw_keyer::CwKeyerSettings, detail: &str) -> Stri
     } else {
         format!("{detail} ({})", settings.port)
     }
+}
+
+/// D-02: radio aktywne jako TX/RX jest „połączone”, gdy jego sesja przyjmuje polecenia
+/// (`Ready` albo `Degraded`). Sama obecność w `snap.rigs` nie wystarcza — sesja w stanie
+/// `Created`, `Connecting`, `Synchronizing`, `Disconnecting`, `Disconnected` lub `Failed`
+/// nie zna pasma, trybu ani stanu TX (audyt MED-02).
+pub(crate) fn cw_rig_connected(
+    snapshot: &crate::cat::hub::RigHubSnapshot,
+    rig: Option<&crate::cat::routing::RigId>,
+) -> bool {
+    use crate::cat::service::RigServiceState;
+    rig.and_then(|id| snapshot.rigs.get(id))
+        .is_some_and(|session| {
+            matches!(
+                session.lifecycle,
+                RigServiceState::Ready | RigServiceState::Degraded
+            )
+        })
 }

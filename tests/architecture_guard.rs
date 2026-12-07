@@ -155,31 +155,37 @@ mod scan {
         None
     }
 
-    /// Koniec elementu po atrybucie: `;` albo zamykająca klamra pierwszego bloku.
-    fn item_end(code: &[char], from: usize) -> usize {
+    /// Koniec elementu po atrybucie (audyt HIGH-02): `;` lub `,` na głębokości 0 (instrukcja,
+    /// pole struktury, wariant enuma, ramię `match`), zamykająca klamra bloku otwartego na
+    /// głębokości 0 (funkcja, moduł, `impl`, blok) albo — bez jej pochłaniania — niesparowana
+    /// `}` (koniec otaczającego bloku: element był ostatni). Zagnieżdżenie `()`, `[]`, `{}`
+    /// i `<>` (nawias kątowy otwiera tylko po identyfikatorze, `::` lub `&`; `->` i `=>` go
+    /// nie zamykają) jest śledzone, więc `Vec<(A, B)>` czy `[u8; 2]` nie kończą elementu.
+    pub(crate) fn item_end(code: &[char], from: usize) -> usize {
+        let mut depth = 0i32;
+        let mut angle = 0i32;
         let mut k = from;
         while k < code.len() {
-            match code[k] {
-                ';' => return k + 1,
-                '{' => {
-                    let mut depth = 0i32;
-                    while k < code.len() {
-                        match code[k] {
-                            '{' => depth += 1,
-                            '}' => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    return k + 1;
-                                }
-                            }
-                            _ => {}
-                        }
-                        k += 1;
+            let c = code[k];
+            let prev = if k == 0 { '\0' } else { code[k - 1] };
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' => depth -= 1,
+                '}' => {
+                    if depth == 0 {
+                        return k;
                     }
-                    return code.len();
+                    depth -= 1;
+                    if depth == 0 {
+                        return k + 1;
+                    }
                 }
-                _ => k += 1,
+                '<' if is_ident_char(prev) || prev == ':' || prev == '&' => angle += 1,
+                '>' if angle > 0 && prev != '-' && prev != '=' => angle -= 1,
+                ';' | ',' if depth == 0 && angle == 0 => return k + 1,
+                _ => {}
             }
+            k += 1;
         }
         code.len()
     }
@@ -247,8 +253,8 @@ mod scan {
         code[..byte].matches('\n').count() + 1
     }
 
-    /// Wywołania `.lock()` (dopuszczalne białe znaki i łańcuchy w wielu liniach):
-    /// (linia, czy na `log_db`).
+    /// Wywołania `.lock()` (dopuszczalne białe znaki i łańcuchy w wielu liniach) oraz w
+    /// składni UFCS `Mutex::lock(&x)` (audyt MED-05): (linia, czy na `log_db`).
     pub fn lock_calls(code: &str) -> Vec<(usize, bool)> {
         let bytes = code.as_bytes();
         let mut calls = Vec::new();
@@ -256,17 +262,49 @@ mod scan {
         while let Some(found) = code[search..].find("lock") {
             let at = search + found;
             search = at + 4;
-            let mut before = at;
-            while before > 0 && bytes[before - 1].is_ascii_whitespace() {
-                before -= 1;
-            }
-            if before == 0 || bytes[before - 1] != b'.' {
-                continue;
-            }
             if bytes
                 .get(at + 4)
                 .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
             {
+                continue;
+            }
+            let mut before = at;
+            while before > 0 && bytes[before - 1].is_ascii_whitespace() {
+                before -= 1;
+            }
+            if before >= 2 && &bytes[before - 2..before] == b"::" {
+                // `Mutex::lock(&self.log_db)`: odbiorca to pierwszy argument.
+                let Some(args) = code[at + 4..].trim_start().strip_prefix('(') else {
+                    continue;
+                };
+                let mut depth = 0i32;
+                let mut first = String::new();
+                for c in args.chars() {
+                    match c {
+                        '(' | '[' | '{' => depth += 1,
+                        ')' | ']' | '}' if depth == 0 => break,
+                        ')' | ']' | '}' => depth -= 1,
+                        ',' if depth == 0 => break,
+                        _ => {}
+                    }
+                    first.push(c);
+                }
+                let receiver = first.trim();
+                if receiver.is_empty() {
+                    continue;
+                }
+                let last_segment: String = receiver
+                    .chars()
+                    .rev()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                calls.push((line_of(code, at), last_segment == "log_db"));
+                continue;
+            }
+            if before == 0 || bytes[before - 1] != b'.' {
                 continue;
             }
             let rest = code[at + 4..].trim_start();
@@ -361,8 +399,34 @@ mod scan {
         found
     }
 
+    /// Słowa kluczowe, po których `::nazwa` jest ścieżką bezwzględną (`use ::rusqlite`).
+    const PATH_KEYWORDS: &[&str] = &[
+        "use", "return", "in", "mut", "dyn", "impl", "as", "for", "where", "let", "const",
+        "static", "type", "pub", "if", "while", "match", "else", "move", "unsafe", "break",
+    ];
+
+    /// Czy `before` (tekst przed nazwą, bez końcowych spacji) kończy się słowem `word`.
+    fn ends_with_word(before: &str, word: &str) -> bool {
+        before.ends_with(word) && !before[..before.len() - word.len()].ends_with(is_ident_char)
+    }
+
+    /// `before` kończy się `::` poprzedzonym ścieżką (`x::name`, `<T>::name`) — wtedy `name`
+    /// nie jest crate'em. `::name` na początku wyrażenia lub po słowie kluczowym — jest.
+    fn is_relative_segment(before: &str) -> bool {
+        let Some(head) = before.strip_suffix("::") else {
+            return false;
+        };
+        let head = head.trim_end();
+        match head.chars().next_back() {
+            Some('>') => !head.ends_with("->") && !head.ends_with("=>"),
+            Some(c) if is_ident_char(c) => !PATH_KEYWORDS.iter().any(|k| ends_with_word(head, k)),
+            _ => false,
+        }
+    }
+
     /// Ścieżki zewnętrznych crate'ów zaczynające się od nazwy spełniającej `matches`
-    /// (`name::…` albo `use name`), z pominięciem `x::name`: (linia, nazwa).
+    /// (`name::…`, `::name::…`, `use name`, `use ::name`, `use {name, …}`, `use ::{name}`,
+    /// `extern crate name`), z pominięciem `x::name`: (linia, nazwa). Audyt MED-05.
     pub fn external_paths(code: &str, matches: impl Fn(&str) -> bool) -> Vec<(usize, String)> {
         let bytes = code.as_bytes();
         let mut found = Vec::new();
@@ -374,17 +438,71 @@ mod scan {
                     i += 1;
                 }
                 let word = &code[start..i];
+                if !matches(word) {
+                    continue;
+                }
                 let before = code[..start].trim_end();
                 let after = code[i..].trim_start();
-                let in_use =
-                    before.ends_with("use") && !before[..before.len() - 3].ends_with(is_ident_char);
-                if matches(word) && !before.ends_with("::") && (after.starts_with("::") || in_use) {
+                let before_path = before.strip_suffix("::").map_or(before, str::trim_end);
+                let in_use = ends_with_word(before_path, "use");
+                let extern_crate = ends_with_word(before, "crate")
+                    && ends_with_word(before[..before.len() - 5].trim_end(), "extern");
+                if !is_relative_segment(before)
+                    && (after.starts_with("::") || in_use || extern_crate)
+                {
                     found.push((line_of(code, start), word.to_string()));
                 }
             } else {
                 i += 1;
             }
         }
+        // `use {name, …};` i `use ::{name};` — korzenie grupy bez `::` po nazwie (te z `::`
+        // znalazła już pętla wyżej).
+        let mut search = 0;
+        while let Some(pos) = code[search..].find("use") {
+            let at = search + pos;
+            search = at + 3;
+            let prev = code[..at].chars().next_back().unwrap_or(' ');
+            if is_ident_char(prev) || code[at + 3..].starts_with(is_ident_char) {
+                continue;
+            }
+            let rest = code[at + 3..].trim_start();
+            let rest = rest.strip_prefix("::").map_or(rest, str::trim_start);
+            let Some(group) = rest.strip_prefix('{') else {
+                continue;
+            };
+            let group_start = code.len() - group.len();
+            let mut depth = 0i32;
+            let mut item_start = Some(group_start);
+            for (offset, c) in group.char_indices() {
+                let at = group_start + offset;
+                match c {
+                    '{' => depth += 1,
+                    '}' if depth == 0 => break,
+                    '}' => depth -= 1,
+                    ',' if depth == 0 => item_start = Some(at + 1),
+                    _ => {}
+                }
+                if depth == 0
+                    && let Some(item) = item_start
+                    && !c.is_whitespace()
+                    && c != ','
+                {
+                    item_start = None;
+                    let name: String = code[item..]
+                        .trim_start()
+                        .chars()
+                        .take_while(|c| is_ident_char(*c))
+                        .collect();
+                    let name_at = item + (code[item..].len() - code[item..].trim_start().len());
+                    let tail = code[name_at + name.len()..].trim_start();
+                    if !name.is_empty() && matches(&name) && !tail.starts_with("::") {
+                        found.push((line_of(code, name_at), name));
+                    }
+                }
+            }
+        }
+        found.sort();
         found
     }
 }
@@ -446,6 +564,41 @@ fn production_sources() -> Vec<SourceFile> {
         .collect()
 }
 
+/// Audyt HIGH-02: kod produkcyjny za polem/wariantem `#[cfg(test)]` jest skanowany. Stary
+/// skaner ukrywał `impl EqslClient` (~209 linii, `src/cloud/eqsl.rs`) i `transport_for`
+/// (`src/gui/online_sync_upload.rs`); po naprawie oba bloki są widoczne — bez nowych `.lock()`
+/// ani naruszeń D-29 (limity 90 / 38 i 13 wyjątków bez zmian, pomiar 2026-12-07).
+#[test]
+fn v141_audit_production_code_after_test_fields_is_scanned() {
+    let sources = production_sources();
+    let code_of = |path: &str| {
+        &sources
+            .iter()
+            .find(|f| f.path == path)
+            .unwrap_or_else(|| panic!("{path} is a production source"))
+            .code
+    };
+    let eqsl = code_of("src/cloud/eqsl.rs");
+    assert!(
+        eqsl.contains("impl EqslClient {"),
+        "impl EqslClient is scanned"
+    );
+    assert!(
+        eqsl.contains("pub fn new(username"),
+        "EqslClient::new is scanned"
+    );
+    assert!(
+        !eqsl.contains("endpoint: Option<String>"),
+        "the test-only field is cut"
+    );
+    let upload = code_of("src/gui/online_sync_upload.rs");
+    assert!(upload.contains("pub(crate) fn transport_for(target: UploadTarget)"));
+    assert!(
+        !upload.contains("Recording(Arc<Mutex"),
+        "the test-only variant is cut"
+    );
+}
+
 /// Ratchet: tyle samo albo mniej. Mniej wymaga obniżenia limitu (inaczej zapas pozwoliłby
 /// po cichu wrócić do starego stanu).
 fn ratchet(name: &str, sites: &[String], limit: usize) -> Result<(), String> {
@@ -469,7 +622,8 @@ fn ratchet(name: &str, sites: &[String], limit: usize) -> Result<(), String> {
 // 1. Ratchet `.lock()` w GUI (§5.4, §8.1)
 // =============================================================================================
 
-/// Produkcyjne `.lock()` w `src/gui/**` (stan 2026-12-07, po bramce #6 `v1.4.1`).
+/// Produkcyjne `.lock()` w `src/gui/**` (stan 2026-12-07, po bramce #6 `v1.4.1`; potwierdzone
+/// po naprawie skanera w bramce #10b — UFCS `Mutex::lock(`, kod za polami `#[cfg(test)]`).
 const GUI_LOCK_LIMIT: usize = 90;
 /// W tym `log_db.lock()` — przed `1.5` (`DbHandle`) nie może dojść żaden nowy.
 const GUI_LOG_DB_LOCK_LIMIT: usize = 38;
@@ -1014,6 +1168,20 @@ fn v141_packages_bundle_no_c_libraries_d35() {
         ),
         "the Hamlib set in the ZIP is closed by the pinned archive checksum"
     );
+    // Audyt MED-04: czysty katalog paczki i zamknięta lista plików ZIP (bez otwartego
+    // wildcarda dla obcych `.dll`/`.exe`).
+    for required in [
+        r#"foreach ($stale in @($pkgDir, "SPLogbook-Windows-x64.zip", "hamlib-tmp")) {"#,
+        r#"Get-ChildItem -Path "$hamlibRoot\bin" -File | ForEach-Object { "hamlib/bin/$($_.Name)" }"#,
+        r#"$zipAllowed = @("SPLogbook.exe", "splogbook-updater.exe", "icon.ico", "README.md", "LICENSE", ".splogbook-portable") + $hamlibAllowed"#,
+        r#"if ($zipAllowed -cnotcontains $name) {"#,
+        "Unexpected file in the portable ZIP (closed list, D-35)",
+    ] {
+        assert!(
+            workflow.contains(required),
+            "workflow must contain `{required}`"
+        );
+    }
 
     // Instalatory Windows: lista plików bez bibliotek i bez Hamliba.
     let inno = read("installer/windows/inno/SPLogbook.iss");
@@ -1155,6 +1323,124 @@ fn boundary_exceptions_must_match_exactly() {
     assert!(new.contains("src/core/b.rs:9 -> crate::gui::x"), "{new}");
     let stale = compare_with_exceptions(&[], &exceptions).unwrap_err();
     assert!(stale.contains("no longer occurs"), "{stale}");
+}
+
+/// Audyt HIGH-02: `#[cfg(test)]` nad polem struktury, wariantem enuma, ramieniem `match`
+/// i ostatnim elementem bloku wycina tylko ten element — kod produkcyjny za nim zostaje.
+#[test]
+fn scanner_cuts_only_the_test_field_variant_or_arm() {
+    let src = r"
+struct Client {
+    #[cfg(test)]
+    endpoint: Option<Vec<(String, u16)>>,
+    kept: u8,
+}
+enum Transport {
+    Real,
+    #[cfg(test)]
+    Recording(Arc<Mutex<Vec<usize>>>),
+}
+impl Client {
+    fn real(&self) { self.services.log_db.lock(); }
+}
+fn route(t: Transport) {
+    match t {
+        Transport::Real => a.lock(),
+        #[cfg(test)]
+        Transport::Recording(sent) => { sent.lock(); }
+    }
+    #[cfg(test)]
+    let cap: [u8; 2] = [1, 2];
+    b.lock();
+}
+fn last() {
+    {
+        #[cfg(test)]
+        hidden.lock()
+    }
+    c.lock();
+}
+";
+    let (code, removed) = scan::production_code(src);
+    assert!(code.contains("kept: u8,"), "{code}");
+    assert!(code.contains("fn real("), "{code}");
+    assert!(!code.contains("endpoint") && !code.contains("Recording") && !code.contains("cap"));
+    let calls = scan::lock_calls(&code);
+    let lines: Vec<usize> = calls.iter().map(|c| c.0).collect();
+    assert_eq!(lines, vec![13, 17, 23, 30], "{calls:?}\n{code}");
+    assert_eq!(calls[0], (13, true), "log_db");
+    assert_eq!(removed.len(), 5, "{removed:#?}");
+
+    let item = |text: &str| {
+        let chars: Vec<char> = text.chars().collect();
+        chars[..scan::item_end(&chars, 0)]
+            .iter()
+            .collect::<String>()
+    };
+    assert_eq!(item("x: HashMap<K, V>, y: u8"), "x: HashMap<K, V>,");
+    assert_eq!(
+        item("fn f() -> Result<(), E> { if a => b {} } fn g() {}"),
+        "fn f() -> Result<(), E> { if a => b {} }"
+    );
+    assert_eq!(item("A(u8) }"), "A(u8) ");
+    assert_eq!(item("mod tests;"), "mod tests;");
+}
+
+/// Audyt MED-05: bezwzględne `::rusqlite`, `extern crate`, `use {…}` i `use ::{…}` są
+/// wykrywane; `ident::egui` (ścieżka względna) nie.
+#[test]
+fn boundary_scanner_catches_absolute_paths_extern_crate_and_use_groups() {
+    let gui = "use ::rusqlite::Connection;
+extern crate rusqlite;
+use {rusqlite, std::fmt};
+use ::{rusqlite as db};
+fn f() { let c = ::rusqlite::Connection::open_in_memory(); }
+fn g() { my::rusqlite::x(); <T>::rusqlite(); }
+";
+    let found: Vec<(usize, String)> = boundary_violations("src/gui/x.rs", gui)
+        .into_iter()
+        .map(|v| (v.line, v.key))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            (1, "rusqlite".to_string()),
+            (2, "rusqlite".to_string()),
+            (3, "rusqlite".to_string()),
+            (4, "rusqlite".to_string()),
+            (5, "rusqlite".to_string()),
+        ],
+        "{found:?}"
+    );
+    let core = "use { egui::Ui, eframe };
+fn f() -> ::egui::Ui { x::egui::y() }
+";
+    let found: Vec<(usize, String)> = boundary_violations("src/core/x.rs", core)
+        .into_iter()
+        .map(|v| (v.line, v.key))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            (1, "eframe".to_string()),
+            (1, "egui".to_string()),
+            (2, "egui".to_string()),
+        ]
+    );
+}
+
+/// Audyt MED-05: `Mutex::lock(&x)` (UFCS) liczy się do ratchetu, `fn lock(` i `try_lock` nie.
+#[test]
+fn scanner_counts_ufcs_lock_calls() {
+    let code = "fn f() {
+    let a = std::sync::Mutex::lock(&self.services.log_db);
+    let b = Mutex::lock( &state.x ).unwrap();
+    let c = Mutex::try_lock(&y);
+}
+fn lock(&self) {}
+fn g() { Self::lock(); }
+";
+    assert_eq!(scan::lock_calls(code), vec![(2, true), (3, false)]);
 }
 
 #[test]

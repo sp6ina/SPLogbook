@@ -330,7 +330,8 @@ impl CwCommands {
         }
     }
 
-    /// Polecenie gotowe od razu (bez czekania).
+    /// Polecenie gotowe od razu (bez czekania; używane w testach kolejki).
+    #[cfg(test)]
     fn try_recv(&mut self) -> Option<CwCommand> {
         loop {
             if let Some(signal) = self.priority() {
@@ -1252,21 +1253,6 @@ fn cat_cw_error(error: CatRuntimeError) -> CwKeyerError {
     }
 }
 
-/// Polecenia z jednej porcji kolejki: przerwanie unieważnia tekst, który czekał przed nim
-/// i nie trafił jeszcze do radia, więc `Abort` działa od razu, a nie po zaległych makrach.
-/// Zmiany prędkości zostają.
-fn pending_after_abort(batch: Vec<CwCommand>) -> Vec<CwCommand> {
-    let Some(last_abort) = batch.iter().rposition(|c| *c == CwCommand::Abort) else {
-        return batch;
-    };
-    batch
-        .into_iter()
-        .enumerate()
-        .filter(|(index, command)| *index >= last_abort || !matches!(command, CwCommand::Send(_)))
-        .map(|(_, command)| command)
-        .collect()
-}
-
 /// Uruchamia klucz, który nadaje tekst enkoderem CW radia `rig_id` przez aktywne
 /// połączenie CAT (TCI albo SmartSDR, zależnie od `kind`).
 ///
@@ -1309,8 +1295,12 @@ pub fn spawn_cat_keyer(
         // (koniec nadawania) przychodzi dopiero po szacowanym czasie kluczowania.
         let mut wpm = wpm;
         let mut keying_until: Option<tokio::time::Instant> = None;
+        // Jedno polecenie na iterację (jak w `spawn_hamlib`): `Abort` z kanału priorytetowego
+        // (`CwCommands::recv`) dociera zaraz po bieżącym poleceniu i unieważnia cały tekst, który
+        // jeszcze czeka — bez zbierania kolejki w porcję, którą trzeba by najpierw nadać
+        // (audyt HIGH-01: TCI i SmartSDR CWX przy zakolejkowanych makrach).
         loop {
-            let first = tokio::select! {
+            let command = tokio::select! {
                 command = cmd_rx.recv() => match command {
                     Some(command) => command,
                     None => break,
@@ -1321,50 +1311,44 @@ pub fn spawn_cat_keyer(
                     continue;
                 }
             };
-            let mut batch = vec![first];
-            while let Some(next) = cmd_rx.try_recv() {
-                batch.push(next);
-            }
-            for command in pending_after_abort(batch) {
-                let outcome = match command {
-                    CwCommand::Send(text) => {
-                        let total = text.chars().count();
-                        let morse = match kind {
-                            CwKeyerKind::Tci => tci_morse_text(&text),
-                            _ => morse_text(&text),
-                        };
-                        let result = if morse.is_empty() {
-                            Ok(())
-                        } else {
-                            send(RigCommand::SendCw(morse.clone())).await
-                        };
-                        if result.is_ok() {
-                            let _ = ev_tx.send(CwEvent::Sent(total));
-                            if !morse.is_empty() {
-                                keying_until = Some(keying_end(keying_until, &morse, wpm));
-                            } else if keying_until.is_none() {
-                                let _ = ev_tx.send(CwEvent::Idle);
-                            }
+            let outcome = match command {
+                CwCommand::Send(text) => {
+                    let total = text.chars().count();
+                    let morse = match kind {
+                        CwKeyerKind::Tci => tci_morse_text(&text),
+                        _ => morse_text(&text),
+                    };
+                    let result = if morse.is_empty() {
+                        Ok(())
+                    } else {
+                        send(RigCommand::SendCw(morse.clone())).await
+                    };
+                    if result.is_ok() {
+                        let _ = ev_tx.send(CwEvent::Sent(total));
+                        if !morse.is_empty() {
+                            keying_until = Some(keying_end(keying_until, &morse, wpm));
+                        } else if keying_until.is_none() {
+                            let _ = ev_tx.send(CwEvent::Idle);
                         }
-                        result
                     }
-                    CwCommand::Abort => {
-                        keying_until = None;
-                        let result = send(RigCommand::StopCw).await;
-                        let _ = ev_tx.send(CwEvent::Idle);
-                        result
-                    }
-                    CwCommand::SetSpeed(new_wpm) => {
-                        let result = send(RigCommand::SetCwSpeed(new_wpm)).await;
-                        if result.is_ok() {
-                            wpm = new_wpm;
-                        }
-                        result
-                    }
-                };
-                if let Err(e) = outcome {
-                    let _ = ev_tx.send(CwEvent::Error(e));
+                    result
                 }
+                CwCommand::Abort => {
+                    keying_until = None;
+                    let result = send(RigCommand::StopCw).await;
+                    let _ = ev_tx.send(CwEvent::Idle);
+                    result
+                }
+                CwCommand::SetSpeed(new_wpm) => {
+                    let result = send(RigCommand::SetCwSpeed(new_wpm)).await;
+                    if result.is_ok() {
+                        wpm = new_wpm;
+                    }
+                    result
+                }
+            };
+            if let Err(e) = outcome {
+                let _ = ev_tx.send(CwEvent::Error(e));
             }
         }
         // Zamknięcie uchwytu przerywa tekst, który radio może jeszcze nadawać.
@@ -1984,24 +1968,7 @@ mod tests {
     }
 
     #[test]
-    fn abort_drops_text_queued_before_it_but_keeps_speed_changes() {
-        let batch = vec![
-            CwCommand::Send("CQ".into()),
-            CwCommand::SetSpeed(30),
-            CwCommand::Send("TEST".into()),
-            CwCommand::Abort,
-            CwCommand::Send("TU".into()),
-        ];
-        assert_eq!(
-            pending_after_abort(batch),
-            vec![
-                CwCommand::SetSpeed(30),
-                CwCommand::Abort,
-                CwCommand::Send("TU".into())
-            ]
-        );
-        let plain = vec![CwCommand::Send("CQ".into()), CwCommand::SetSpeed(20)];
-        assert_eq!(pending_after_abort(plain.clone()), plain);
+    fn cat_keyer_kinds_use_the_cat_runtime_and_port_keyers_need_a_port() {
         assert!(CwKeyerKind::Tci.uses_cat_runtime() && !CwKeyerKind::Tci.needs_port());
         assert!(CwKeyerKind::FlexCwx.uses_cat_runtime() && !CwKeyerKind::Hamlib.needs_port());
         assert!(CwKeyerKind::WinKeyer.needs_port() && !CwKeyerKind::WinKeyer.uses_cat_runtime());
@@ -2143,6 +2110,56 @@ mod tests {
         drop(events);
         drop(keyer);
         assert!(wait_count(&frames, "cw_macros_stop;", 3).await);
+    }
+
+    /// Audyt HIGH-01: przy pełnej kolejce makr `Abort` dociera do radia zaraz po tekście, który
+    /// jest właśnie w drodze — zaległe makra nie są już nadawane (TCI i SmartSDR CWX).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v141_audit_cat_keyer_abort_cuts_a_full_queue_of_macros() {
+        use crate::cat::test_support::{slow_cw_runtime, wait_for_entry};
+        for kind in [CwKeyerKind::Tci, CwKeyerKind::FlexCwx] {
+            let delay = Duration::from_millis(150);
+            let (runtime, rig_id, log) = slow_cw_runtime(delay).await;
+            let keyer = spawn_cat_keyer(runtime.clone(), rig_id.clone(), kind, 25);
+            let mut events = Events::new(&keyer);
+            assert!(matches!(events.next().await, CwEvent::Ready(_)), "{kind:?}");
+
+            let mut queued = 0;
+            for index in 0..CW_TEXT_CAPACITY + 8 {
+                if keyer.try_send(CwCommand::Send(format!("M{index}"))).is_ok() {
+                    queued += 1;
+                }
+            }
+            assert!(
+                queued >= CW_TEXT_CAPACITY,
+                "{kind:?}: the queue is full ({queued})"
+            );
+            assert!(wait_for_entry(&log, "SendCw(\"M0\")").await, "{kind:?}");
+
+            let aborted = std::time::Instant::now();
+            assert!(keyer.send(CwCommand::Abort));
+            assert!(wait_for_entry(&log, "StopCw").await, "{kind:?}");
+            assert!(
+                aborted.elapsed() < delay * 4,
+                "{kind:?}: Abort waited {:?} behind queued macros",
+                aborted.elapsed()
+            );
+            // Chwila na ewentualne zaległe polecenia: żadne nie może już dotrzeć do radia.
+            tokio::time::sleep(delay * 3).await;
+            let entries = log.lock().unwrap().clone();
+            let sent = entries.iter().filter(|e| e.starts_with("SendCw")).count();
+            assert!(
+                sent <= 2,
+                "{kind:?}: {sent} macros reached the radio: {entries:?}"
+            );
+            let stop = entries.iter().position(|e| e == "StopCw").unwrap();
+            assert!(
+                entries[stop..].iter().all(|e| !e.starts_with("SendCw")),
+                "{kind:?}: a macro was sent after Abort: {entries:?}"
+            );
+            drop(events);
+            drop(keyer);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

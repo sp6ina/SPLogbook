@@ -167,19 +167,27 @@ def anchor_from_nm(symbols: Path) -> int:
     raise SystemExit(f"{ANCHOR_SYMBOL} was not found in {symbols}")
 
 
-def link_time_addresses(report: CrashReport, anchor_static: int) -> list[tuple[int, int, int, str]]:
+def link_time_addresses(report: CrashReport, anchor_static: int) -> list[tuple[int, int, int | None, str]]:
     """(index, runtime, link-time lookup address, original text) for every frame.
 
     Frames after the first hold return addresses; ``- 1`` points into the calling
     instruction, so the line is the call site and not the next statement.
+
+    A frame below the load bias (``runtime < bias``) lies outside this binary (``ntdll.dll``,
+    ``kernel32.dll``, ``libc.so.6``, ...): its lookup address is ``None`` and it is shown as
+    ``<external>`` instead of passing a negative address to the symbolizer.
     """
     bias = report.anchor_address - anchor_static
     resolved = []
     for index, runtime, text in report.frames:
         static = runtime - bias
         lookup = static - 1 if index > 0 else static
-        resolved.append((index, runtime, lookup, text))
+        resolved.append((index, runtime, lookup if lookup >= 0 else None, text))
     return resolved
+
+
+def format_lookup(lookup: int | None) -> str:
+    return "<external>" if lookup is None else f"{lookup:#x}"
 
 
 def symbolize(symbols: Path, addresses: list[int]) -> list[str]:
@@ -187,7 +195,7 @@ def symbolize(symbols: Path, addresses: list[int]) -> list[str]:
     llvm = shutil.which("llvm-symbolizer")
     if llvm:
         output = subprocess.run(
-            [llvm, f"--obj={symbols}", "--demangle", "--inlining"]
+            [llvm, f"--obj={symbols}", "--demangle", "--inlining", "--"]
             + [hex(a) for a in addresses],
             check=True,
             capture_output=True,
@@ -206,7 +214,7 @@ def symbolize(symbols: Path, addresses: list[int]) -> list[str]:
     results = []
     for address in addresses:
         output = subprocess.run(
-            [addr2line, "-f", "-C", "-i", "-e", str(symbols), hex(address)],
+            [addr2line, "-f", "-C", "-i", "-e", str(symbols), "--", hex(address)],
             check=True,
             capture_output=True,
             text=True,
@@ -259,11 +267,13 @@ def main(argv: list[str] | None = None) -> int:
     frames = link_time_addresses(report, anchor_static)
     if args.dry_run or not args.symbols:
         for index, runtime, lookup, _ in frames:
-            print(f"{index:4}: {runtime:#x} -> {lookup:#x}")
+            print(f"{index:4}: {runtime:#x} -> {format_lookup(lookup)}")
         return 0
-    names = symbolize(args.symbols, [lookup for _, _, lookup, _ in frames])
-    for (index, runtime, lookup, _), name in zip(frames, names):
-        print(f"{index:4}: {runtime:#x} -> {lookup:#x}  {name}")
+    inside = [lookup for _, _, lookup, _ in frames if lookup is not None]
+    names = iter(symbolize(args.symbols, inside) if inside else [])
+    for index, runtime, lookup, _ in frames:
+        name = "<external>" if lookup is None else next(names, "??")
+        print(f"{index:4}: {runtime:#x} -> {format_lookup(lookup)}  {name}")
     return 0
 
 

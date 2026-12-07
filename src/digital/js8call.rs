@@ -8,10 +8,17 @@
 use crate::core::qso::QsoRecord;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Arc;
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+
+/// Okres odczytu gniazda (sprawdzanie sygnału zatrzymania między odczytami).
+const READ_POLL: Duration = Duration::from_millis(150);
+
+/// Gniazdo aktywnego połączenia (kopia z `try_clone`): `stop()` zamyka je, przerywając
+/// trwające `read_line` od razu.
+type ActiveSocket = Arc<Mutex<Option<TcpStream>>>;
 
 /// Wiadomość API JS8Call (JSON)
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -56,16 +63,37 @@ pub struct Js8CallClient {
 #[derive(Debug)]
 pub struct Js8ListenerHandle {
     shutdown: Arc<AtomicBool>,
+    socket: ActiveSocket,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Js8ListenerHandle {
-    /// Zatrzymuje worker nasłuchujący w sposób deterministyczny i ograniczony czasowo
+    /// Zatrzymuje worker nasłuchujący w sposób deterministyczny i ograniczony czasowo:
+    /// zamyka aktywne gniazdo (`shutdown(Both)` przerywa trwający odczyt), a rozwiązywanie
+    /// nazwy hosta odbywa się poza wątkiem workera, więc `join` nie czeka na DNS (audyt
+    /// HIGH-04).
     pub fn stop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(socket) = self
+            .socket
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+    }
+
+    /// Czy worker trzyma otwarte połączenie z JS8Call (do testów zatrzymania).
+    #[cfg(test)]
+    fn has_active_socket(&self) -> bool {
+        self.socket
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
     }
 
     /// Sprawdza czy wątek workera wciąż działa
@@ -99,9 +127,16 @@ impl Js8CallClient {
         qso_sender: std::sync::mpsc::Sender<QsoRecord>,
     ) -> Js8ListenerHandle {
         let shutdown = Arc::new(AtomicBool::new(false));
-        let handle = self.start_listener_internal(state_sender, qso_sender, shutdown.clone());
+        let socket: ActiveSocket = Arc::new(Mutex::new(None));
+        let handle = self.start_listener_internal(
+            state_sender,
+            qso_sender,
+            shutdown.clone(),
+            socket.clone(),
+        );
         Js8ListenerHandle {
             shutdown,
+            socket,
             handle: Some(handle),
         }
     }
@@ -111,6 +146,7 @@ impl Js8CallClient {
         state_sender: std::sync::mpsc::Sender<Js8CallState>,
         qso_sender: std::sync::mpsc::Sender<QsoRecord>,
         shutdown: Arc<AtomicBool>,
+        active_socket: ActiveSocket,
     ) -> std::thread::JoinHandle<()> {
         let host = self.host.clone();
         let port = if self.port == 0 { 2442 } else { self.port };
@@ -118,16 +154,24 @@ impl Js8CallClient {
             const MAX_LINE_LEN: usize = 64 * 1024;
             'listener: while !shutdown.load(Ordering::Relaxed) {
                 // Próba nawiązania połączenia TCP z JS8Call
-                let parsed_addr = (host.as_str(), port)
-                    .to_socket_addrs()
-                    .ok()
-                    .and_then(|mut it| it.next())
-                    .unwrap_or_else(|| std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+                let resolved = resolve_address(&host, port, &shutdown);
+                if shutdown.load(Ordering::Relaxed) {
+                    break 'listener;
+                }
+                let parsed_addr =
+                    resolved.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], port)));
 
                 if let Ok(stream) =
                     TcpStream::connect_timeout(&parsed_addr, Duration::from_millis(300))
+                    // Bez limitu czasu odczytu worker nie reagowałby na zatrzymanie: taki błąd
+                    // jest rozłączeniem (audyt MED-07), nie ignorowanym ostrzeżeniem.
+                    && stream.set_read_timeout(Some(READ_POLL)).is_ok()
                 {
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
+                    *active_socket.lock().unwrap_or_else(PoisonError::into_inner) =
+                        stream.try_clone().ok();
+                    if shutdown.load(Ordering::Relaxed) {
+                        break 'listener;
+                    }
                     let mut reader = BufReader::new(stream);
                     let mut state = Js8CallState {
                         connected: true,
@@ -138,30 +182,48 @@ impl Js8CallClient {
                         break 'listener;
                     }
 
-                    // Przetwarzanie linii JSON ze strumienia TCP
+                    // Przetwarzanie linii JSON ze strumienia TCP. Bufor jest czyszczony dopiero
+                    // po pełnej linii: część ramki odebrana przed upływem limitu czasu odczytu
+                    // zostaje i jest uzupełniana kolejnym odczytem (audyt MED-07).
                     let mut buf = String::new();
                     while !shutdown.load(Ordering::Relaxed) {
-                        buf.clear();
-                        match (&mut reader)
-                            .take((MAX_LINE_LEN + 1) as u64)
-                            .read_line(&mut buf)
-                        {
+                        let limit = (MAX_LINE_LEN + 1).saturating_sub(buf.len()) as u64;
+                        match (&mut reader).take(limit).read_line(&mut buf) {
                             Err(ref e)
                                 if e.kind() == std::io::ErrorKind::TimedOut
-                                    || e.kind() == std::io::ErrorKind::WouldBlock => {}
+                                    || e.kind() == std::io::ErrorKind::WouldBlock =>
+                            {
+                                if buf.len() > MAX_LINE_LEN {
+                                    break; // zbyt długa linia
+                                }
+                            }
                             Ok(0) | Err(_) => break,
                             Ok(_) if buf.len() > MAX_LINE_LEN => break, // zbyt długa linia
                             Ok(_) => {
                                 let text = buf.trim();
-                                if !text.is_empty()
-                                    && let Ok(msg) = serde_json::from_str::<Js8Message>(text)
-                                    && !process_message(msg, &mut state, &state_sender, &qso_sender)
-                                {
+                                let keep_running = text.is_empty()
+                                    || serde_json::from_str::<Js8Message>(text).map_or(
+                                        true,
+                                        |msg| {
+                                            process_message(
+                                                msg,
+                                                &mut state,
+                                                &state_sender,
+                                                &qso_sender,
+                                            )
+                                        },
+                                    );
+                                buf.clear();
+                                if !keep_running {
                                     break 'listener;
                                 }
                             }
                         }
                     }
+                    active_socket
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take();
                     // Utrata połączenia - powiadom aplikację
                     state.connected = false;
                     if state_sender.send(state).is_err() {
@@ -178,6 +240,41 @@ impl Js8CallClient {
                 }
             }
         })
+    }
+}
+
+/// Adres JS8Call: literał IP bez DNS; nazwa hosta rozwiązywana w osobnym, krótkotrwałym
+/// wątku, na który worker czeka w odcinkach po 50 ms ze sprawdzaniem sygnału zatrzymania —
+/// `stop()` nigdy nie czeka na resolver systemu (5–30 s; audyt HIGH-04). `None` — nazwa nie
+/// rozwiązała się albo nadszedł sygnał zatrzymania.
+fn resolve_address(host: &str, port: u16, shutdown: &AtomicBool) -> Option<SocketAddr> {
+    if let Ok(ip) = host.trim().parse::<IpAddr>() {
+        return Some(SocketAddr::new(ip, port));
+    }
+    if shutdown.load(Ordering::Relaxed) {
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let name = host.trim().to_string();
+    std::thread::Builder::new()
+        .name("splog-js8-dns".to_string())
+        .spawn(move || {
+            let address = (name.as_str(), port)
+                .to_socket_addrs()
+                .ok()
+                .and_then(|mut it| it.next());
+            let _ = tx.send(address);
+        })
+        .ok()?;
+    loop {
+        if shutdown.load(Ordering::Relaxed) {
+            return None;
+        }
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(address) => return address,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
     }
 }
 
@@ -712,6 +809,112 @@ mod tests {
             "Listener spawn blocked GUI thread for {spawn_duration:?}"
         );
         handle.stop();
+    }
+
+    /// Audyt MED-07: ramka JSON rozbita ponad limit czasu odczytu (150 ms) nie jest gubiona.
+    #[test]
+    fn v141_audit_js8call_keeps_a_partial_frame_across_the_read_timeout() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (state_tx, state_rx) = std::sync::mpsc::channel();
+        let (qso_tx, _qso_rx) = std::sync::mpsc::channel();
+
+        let server_thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.write_all(b"{\"type\":\"STATION.GRID\",\"val");
+                let _ = stream.flush();
+                std::thread::sleep(READ_POLL * 3);
+                let _ = stream.write_all(b"ue\":\"JO81WA\"}\n");
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+
+        let client = Js8CallClient::new("127.0.0.1", port);
+        let mut handle = client.start_managed_listener(state_tx, qso_tx);
+        assert!(
+            state_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .connected
+        );
+        let state = state_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(state.grid, "JO81WA", "the frame survives the read timeout");
+        handle.stop();
+        let _ = server_thread.join();
+    }
+
+    /// Audyt HIGH-04: `stop()` przy otwartym, bezczynnym połączeniu zamyka gniazdo od razu
+    /// (`shutdown(Both)`), a serwer widzi zamknięcie bez czekania na swój limit.
+    #[test]
+    fn v141_audit_js8call_stop_closes_an_open_idle_socket_promptly() {
+        use std::io::Read as _;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (state_tx, state_rx) = std::sync::mpsc::channel();
+        let (qso_tx, _qso_rx) = std::sync::mpsc::channel();
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+
+        let server_thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                let mut byte = [0u8; 1];
+                let _ = closed_tx.send(stream.read(&mut byte).is_ok_and(|n| n == 0));
+            }
+        });
+
+        let client = Js8CallClient::new("127.0.0.1", port);
+        let mut handle = client.start_managed_listener(state_tx, qso_tx);
+        assert!(
+            state_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .connected
+        );
+        assert!(
+            handle.has_active_socket(),
+            "the open socket is reachable for stop()"
+        );
+
+        let started = std::time::Instant::now();
+        handle.stop();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "stop took {:?}",
+            started.elapsed()
+        );
+        assert!(!handle.has_active_socket());
+        assert!(!handle.is_running());
+        assert_eq!(
+            closed_rx.recv_timeout(Duration::from_secs(2)).ok(),
+            Some(true),
+            "the server sees the connection closed"
+        );
+        let _ = server_thread.join();
+    }
+
+    /// Audyt HIGH-04: literał IP nie przechodzi przez DNS, a zatrzymanie przerywa czekanie
+    /// na rozwiązanie nazwy hosta bez czekania na resolver.
+    #[test]
+    fn v141_audit_js8call_address_resolution_never_blocks_stop() {
+        let running = AtomicBool::new(false);
+        assert_eq!(
+            resolve_address("127.0.0.1", 2442, &running),
+            Some(SocketAddr::from(([127, 0, 0, 1], 2442)))
+        );
+        assert_eq!(
+            resolve_address(" ::1 ", 2442, &running),
+            Some(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 2442)))
+        );
+        let stopped = AtomicBool::new(true);
+        let started = std::time::Instant::now();
+        assert_eq!(resolve_address("js8call.invalid", 2442, &stopped), None);
+        assert!(started.elapsed() < Duration::from_millis(100));
     }
 
     #[test]

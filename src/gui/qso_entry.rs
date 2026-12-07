@@ -872,6 +872,9 @@ fn side_small_button(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) -> eg
 ///
 /// Jednowierszowe `TextEdit` oddaje fokus przy `Enter` oraz przy `Esc` (egui czyści
 /// fokus na początku klatki), dlatego sprawdzamy `lost_focus()`, nie `has_focus()`.
+///
+/// `Enter` ma te same bramki co `Esc` (audyt HIGH-03): otwarta lista podpowiedzi, okno
+/// modalne albo widoczne okno zawodów (które ma własny `Enter`/ESM) blokują zapis.
 pub(crate) fn handle_form_keys(
     app: &mut SpLogApp,
     ui: &egui::Ui,
@@ -885,7 +888,14 @@ pub(crate) fn handle_form_keys(
         )
     });
 
-    if enter && let Some(field) = fields.iter().find(|r| r.lost_focus()) {
+    let form_keys_allowed = !popup_open_at_start
+        && !app.is_modal_context_open(ui.ctx())
+        && !app.views.panel(crate::gui::state::Tile::Contest).visible;
+
+    if enter
+        && form_keys_allowed
+        && let Some(field) = fields.iter().find(|r| r.lost_focus())
+    {
         app.save_qso();
         // Udany zapis sam prosi o fokus na znaku; przy błędzie walidacji formularz
         // zostaje nienaruszony, a fokus wraca do pola, w którym wciśnięto Enter.

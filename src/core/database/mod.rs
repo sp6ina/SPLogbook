@@ -74,6 +74,12 @@ pub fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
 }
 
 impl LogDatabase {
+    /// Surowe SQL wyłącznie w testach (np. symulacja błędu odczytu).
+    #[cfg(test)]
+    pub(crate) fn execute_batch_for_test(&self, sql: &str) -> rusqlite::Result<()> {
+        self.conn.execute_batch(sql)
+    }
+
     /// Otwiera bazę danych SQLite (lub tworzy nową) i inicjalizuje schemat tabel.
     ///
     /// Katalog nadrzędny jest tworzony, jeśli nie istnieje (czysty profil); niepowodzenie

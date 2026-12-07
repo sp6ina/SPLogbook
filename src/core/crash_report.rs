@@ -19,7 +19,8 @@
 
 use crate::core::build_info::BuildIdentity;
 use crate::core::redact::{
-    LOCATION_KEYS, SPACED_SECRET_KEYS, redact_home, redact_keys, redact_sensitive_info,
+    AUTHORIZATION_KEYS, LOCATION_KEYS, QTH_KEYS, SPACED_SECRET_KEYS, ValueEnd, redact_home,
+    redact_keys, redact_keys_until, redact_sensitive_info,
 };
 use std::cell::Cell;
 use std::fmt::Write as _;
@@ -87,11 +88,16 @@ impl Redactor {
         Self { homes, user }
     }
 
+    /// Kolejność ma znaczenie (audyt CRIT-01): najpierw sekrety (w tym `Bearer <token>`), potem
+    /// cały nagłówek `Authorization` ze schematem (`Basic <base64>`) do końca linii, klucze JSON,
+    /// a na końcu lokalizacja (tokeny) i wielowyrazowe QTH.
     pub fn redact(&self, text: &str) -> String {
         let text = redact_home(text, &self.homes, self.user.as_deref());
-        let text = redact_keys(&text, SPACED_SECRET_KEYS);
         let text = redact_sensitive_info(&text);
-        redact_keys(&text, LOCATION_KEYS)
+        let text = redact_keys_until(&text, AUTHORIZATION_KEYS, ValueEnd::Line);
+        let text = redact_keys(&text, SPACED_SECRET_KEYS);
+        let text = redact_keys(&text, LOCATION_KEYS);
+        redact_keys_until(&text, QTH_KEYS, ValueEnd::Phrase)
     }
 }
 
@@ -462,6 +468,54 @@ mod tests {
         assert!(report.contains("boom at ~\\AppData\\x"), "{report}");
         assert!(report.contains("at ~/.cargo/registry"), "{report}");
         assert!(report.contains("[REDACTED]"));
+    }
+
+    /// Audyt CRIT-01 / MED-03: nagłówki `Authorization`, wartości w cudzysłowie (`{:?}`, JSON),
+    /// wielowyrazowe QTH i polskie znaki w ścieżce domowej nie przeciekają do raportu.
+    #[test]
+    fn v141_audit_crash_report_redaction_covers_headers_quotes_qth_and_unicode_homes() {
+        let redactor = Redactor::new(
+            vec!["C:\\Users\\Łukasz".to_string()],
+            Some("Łukasz".to_string()),
+        );
+        let mut details = details();
+        details.message = [
+            "request failed: Authorization: Bearer eyJhbGciOi.payload.sig",
+            "proxy: authorization: Basic dXNlcjpodW50ZXIy",
+            r#"cfg: Config { password: "hunter2", token: "abc", gridsquare: "JO81LC" }"#,
+            r#"body: {"password":"hun\"ter2","api_key": "k-77","qth":"Nowy Sącz"}"#,
+            "station qth=Nowy Sącz, power=100",
+            r"path c:\users\łukasz\AppData\x and D:\logs\ŁUKASZ\y",
+        ]
+        .join("\n");
+        let report = panic_report(identity(), &details, "t", &redactor);
+        for leaked in [
+            "eyJhbGciOi",
+            "Bearer",
+            "Basic",
+            "dXNlcjpodW50ZXIy",
+            "hunter2",
+            "\"abc\"",
+            "JO81LC",
+            "hun",
+            "ter2",
+            "k-77",
+            "Nowy",
+            "Sącz",
+            "łukasz",
+            "ŁUKASZ",
+        ] {
+            assert!(!report.contains(leaked), "`{leaked}` leaked:\n{report}");
+        }
+        for kept in [
+            "request failed: Authorization: [REDACTED]",
+            "proxy: authorization: [REDACTED]",
+            r#"password: "[REDACTED]""#,
+            ", power=100",
+            r"path ~\AppData\x and D:\logs\<user>\y",
+        ] {
+            assert!(report.contains(kept), "missing `{kept}`:\n{report}");
+        }
     }
 
     #[test]

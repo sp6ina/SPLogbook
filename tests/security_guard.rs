@@ -12760,6 +12760,68 @@ fn v141_local_crash_reports_guard() {
     );
 }
 
+/// Audyt MED-01: ramki spoza binarki (adres poniżej przesunięcia ładowania, np. `ntdll.dll`,
+/// `libc.so.6`) są oznaczane `<external>`, a lista adresów dla `llvm-symbolizer`/`addr2line`
+/// jest poprzedzona separatorem `--` (żaden adres nie jest czytany jako opcja).
+#[test]
+fn v141_audit_symbolizer_marks_frames_outside_the_binary_as_external() {
+    let script = fs::read_to_string("scripts/symbolize_crash_report.py").unwrap();
+    assert!(script.contains(r#"[llvm, f"--obj={symbols}", "--demangle", "--inlining", "--"]"#));
+    assert!(
+        script.contains(r#"[addr2line, "-f", "-C", "-i", "-e", str(symbols), "--", hex(address)]"#)
+    );
+    assert!(script.contains("lookup if lookup >= 0 else None"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("crash_synthetic.log");
+    fs::write(
+        &report,
+        "SPLogbook crash report\nkind: panic\nformat: 1\nanchor_address: 0x7ff6aa000500\n\
+         backtrace:\n   0: 0x7ff6aa001000 - <unknown>\n   1: 0x7ff500001000 - <unknown>\n\
+            2: 0x7ff6aa002000 - <unknown>\n",
+    )
+    .unwrap();
+    let python = ["python3", "python"].into_iter().find(|candidate| {
+        Command::new(candidate)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    });
+    let Some(python) = python else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "Python is required for the symbolizer check in CI"
+        );
+        println!(
+            "MED-01: SKIP running the symbolizer (no Python on this host); source checked only"
+        );
+        return;
+    };
+    let output = Command::new(python)
+        .arg("-I")
+        .arg("scripts/symbolize_crash_report.py")
+        .arg(&report)
+        .args(["--anchor-static", "0x140000500", "--dry-run"])
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // bias = 0x7ff6aa000500 - 0x140000500 = 0x7ff56a000000; 0x7ff500001000 < bias.
+    for expected in [
+        "   0: 0x7ff6aa001000 -> 0x140001000",
+        "   1: 0x7ff500001000 -> <external>",
+        "   2: 0x7ff6aa002000 -> 0x140001fff",
+    ] {
+        assert!(stdout.contains(expected), "missing `{expected}`:\n{stdout}");
+    }
+    assert!(!stdout.contains("-0x"), "no negative address:\n{stdout}");
+}
+
 fn walkdir_rs(root: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut stack = vec![std::path::PathBuf::from(root)];

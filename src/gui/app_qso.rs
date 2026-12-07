@@ -658,7 +658,9 @@ impl SpLogApp {
     }
 
     /// Shows a QSO that was just stored without reloading the journal. Rows of another
-    /// journal are not part of the view; a filtered view is refreshed in full.
+    /// journal are not part of the view; a filtered view is refreshed in full. When the row
+    /// cannot be read back, the stored (normalized) record itself goes into the view, so the
+    /// view — and the award rebuild from it — never keeps the old version (audyt MED-08).
     pub fn apply_stored_qso(&mut self, qso: &QsoRecord) {
         let journal_id = qso.journal_id.as_deref().unwrap_or("DEFAULT");
         if journal_id != self.active_journal.id {
@@ -686,7 +688,15 @@ impl SpLogApp {
                 let total = self.log_view.recent_qsos.len();
                 let _window = self.log_view.pagination_window(total);
             }
-            Ok(None) | Err(_) => self.reload_qsos(),
+            Ok(None) => self.reload_qsos(),
+            Err(error) => {
+                log::warn!(
+                    "stored QSO {id} could not be read back ({error}); showing the stored record"
+                );
+                self.log_view.upsert_record(qso.clone());
+                let total = self.log_view.recent_qsos.len();
+                let _window = self.log_view.pagination_window(total);
+            }
         }
     }
 
@@ -1139,6 +1149,8 @@ impl SpLogApp {
             self.report_warning(msg);
         }
         self.log_view.editing_qso = None;
+        // MED-08: `QsoLogged` dopiero po przebudowie dyplomów.
+        let updated = stored.clone();
         match stored {
             Some(qso) if !self.log_view.buffer_is_filtered => {
                 self.apply_stored_qso(&qso);
@@ -1151,6 +1163,9 @@ impl SpLogApp {
                 self.invalidate_cluster_badges();
             }
             _ => self.rebuild_awards_full(),
+        }
+        if let Some(qso) = updated {
+            self.services.ingestor.publish_qso_updated(&qso);
         }
     }
 }

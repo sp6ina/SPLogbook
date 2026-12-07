@@ -146,7 +146,16 @@ enum Job {
     LoadDir(PathBuf),
     Startup(Arc<PluginSnapshot>),
     Hook(PluginHook, Arc<PluginSnapshot>),
-    Eval(String, mpsc::Sender<Result<(), PluginEvalError>>),
+    Eval(EvalJob),
+}
+
+/// `PluginHost::eval`: źródło, migawka z chwili wywołania i flaga anulowania ustawiana, gdy
+/// wywołujący przestał czekać (przeterminowany skrypt nie wykonuje się z opóźnieniem).
+struct EvalJob {
+    source: String,
+    snapshot: Arc<PluginSnapshot>,
+    cancelled: Arc<AtomicBool>,
+    reply: mpsc::Sender<Result<(), PluginEvalError>>,
 }
 
 #[derive(Default)]
@@ -156,6 +165,8 @@ struct Queue {
     events: usize,
     /// The worker is waiting with nothing to do.
     idle: bool,
+    /// The worker thread was started (set under the queue lock, read by `wait_idle`).
+    started: bool,
     shutdown: bool,
     dropped_since_report: u64,
     last_drop_report: Option<Instant>,
@@ -170,6 +181,8 @@ struct Shared {
     enabled: AtomicBool,
     /// Reloads queued but not finished: hooks are unknown until the scripts are compiled.
     loads_pending: AtomicUsize,
+    /// `shutdown()` ran: no hook may run any more.
+    stopped: AtomicBool,
     infos: RwLock<Arc<Vec<PluginInfo>>>,
     hooks: RwLock<Arc<HashSet<String>>>,
     wake: RwLock<Option<WakeFn>>,
@@ -222,6 +235,7 @@ impl PluginHost {
                 dropped_total: AtomicU64::new(0),
                 enabled: AtomicBool::new(engine.is_enabled()),
                 loads_pending: AtomicUsize::new(0),
+                stopped: AtomicBool::new(false),
                 infos: RwLock::new(Arc::new(Vec::new())),
                 hooks: RwLock::new(Arc::new(HashSet::new())),
                 wake: RwLock::new(None),
@@ -381,6 +395,7 @@ impl PluginHost {
     /// still running, when the answer is not known yet). Lets callers skip preparing arguments.
     pub fn has_hook(&self, hook: &str) -> bool {
         self.is_enabled()
+            && !self.shared.stopped.load(Ordering::Acquire)
             && (self.shared.loads_pending.load(Ordering::Acquire) > 0
                 || self
                     .shared
@@ -486,9 +501,22 @@ impl PluginHost {
     /// network or process access; no TX rights). Not for the frame loop: unlike every other
     /// method it waits for the script.
     pub fn eval(&self, source: &str) -> Result<(), PluginEvalError> {
+        self.eval_with_timeout(source, EVAL_TIMEOUT)
+    }
+
+    /// [`Self::eval`] with a chosen wait. The script sees the current interface snapshot; when
+    /// the wait ends first, the job is cancelled and never runs later.
+    fn eval_with_timeout(&self, source: &str, timeout: Duration) -> Result<(), PluginEvalError> {
         let (reply, result) = mpsc::channel();
-        self.push(Job::Eval(source.to_string(), reply));
-        result.recv_timeout(EVAL_TIMEOUT).unwrap_or_else(|_| {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.push(Job::Eval(EvalJob {
+            source: source.to_string(),
+            snapshot: self.current_snapshot(),
+            cancelled: Arc::clone(&cancelled),
+            reply,
+        }));
+        result.recv_timeout(timeout).unwrap_or_else(|_| {
+            cancelled.store(true, Ordering::Release);
             Err(PluginEvalError::Execution(
                 "plugin worker did not answer".to_string(),
             ))
@@ -498,14 +526,9 @@ impl PluginHost {
     /// Waits until the queue is empty and the worker is idle; `false` on timeout.
     pub fn wait_idle(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
-        let started = self
-            .worker
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some();
         let mut queue = self.shared.lock_queue();
         loop {
-            if queue.jobs.is_empty() && (queue.idle || !started || queue.shutdown) {
+            if queue.jobs.is_empty() && (queue.idle || !queue.started || queue.shutdown) {
                 return true;
             }
             let now = Instant::now();
@@ -524,18 +547,22 @@ impl PluginHost {
     /// Stops the worker: queued work is discarded, the running script ends within its time
     /// budget and the thread is joined. Later jobs are ignored. Safe to call more than once.
     pub fn shutdown(&self) {
-        {
-            let mut queue = self.shared.lock_queue();
-            queue.shutdown = true;
-            queue.jobs.clear();
-            queue.events = 0;
-        }
+        // Under the worker lock: `ensure_worker` either ran before (and its thread is joined
+        // here) or sees `shutdown` and starts nothing (audyt MED-06).
+        let handle = {
+            let mut worker = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
+            {
+                let mut queue = self.shared.lock_queue();
+                queue.shutdown = true;
+                queue.jobs.clear();
+                queue.events = 0;
+            }
+            // Discarded reloads never finish: hooks are no longer "unknown".
+            self.shared.loads_pending.store(0, Ordering::Release);
+            self.shared.stopped.store(true, Ordering::Release);
+            worker.take()
+        };
         self.shared.signal.notify_all();
-        let handle = self
-            .worker
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
         if let Some(handle) = handle
             && handle.join().is_err()
         {
@@ -583,7 +610,7 @@ impl PluginHost {
 
     fn ensure_worker(&self) {
         let mut worker = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
-        if worker.is_some() {
+        if worker.is_some() || self.shared.lock_queue().shutdown {
             return;
         }
         let Some(engine) = self
@@ -599,7 +626,10 @@ impl PluginHost {
             .name("splog-plugins".to_string())
             .spawn(move || worker_loop(engine, &shared))
         {
-            Ok(handle) => *worker = Some(handle),
+            Ok(handle) => {
+                *worker = Some(handle);
+                self.shared.lock_queue().started = true;
+            }
             Err(e) => {
                 log::error!("cannot start the plugin worker: {e}");
                 let mut queue = self.shared.lock_queue();
@@ -688,8 +718,18 @@ fn run_job(engine: &mut PluginEngine, shared: &Shared, job: Job) {
             engine.install_snapshot(snapshot);
             hook.run(engine);
         }
-        Job::Eval(source, reply) => {
-            let _ = reply.send(engine.eval(&source));
+        Job::Eval(job) => {
+            if job.cancelled.load(Ordering::Acquire) {
+                return;
+            }
+            engine.install_snapshot(job.snapshot);
+            let result = engine.eval(&job.source);
+            // Wybudzenie przed odpowiedzią: gdy `eval()` wraca, interfejs już wie o wyniku
+            // skryptu (wcześniej odpowiedź wyprzedzała wybudzenie z pętli workera).
+            if engine.state.has_output() {
+                shared.wake();
+            }
+            let _ = job.reply.send(result);
         }
     }
 }
@@ -975,6 +1015,111 @@ mod tests {
         assert!(host.wait_idle(Duration::from_millis(10)));
         assert!(host.eval("1;").is_err());
         drop(host);
+    }
+
+    /// Audyt HIGH-05: `eval()` ma limit czasu 50 ms i świeży limit zapytań przy każdym
+    /// wywołaniu, także po błędzie.
+    #[test]
+    fn v141_audit_eval_has_the_hook_time_and_query_budget() {
+        let queries = Arc::new(TestQueries {
+            slow: Duration::from_millis(5),
+            ..TestQueries::default()
+        });
+        let (host, _dir) = host_with_script(
+            r"fn on_band_opened(b) { worked_before(b); }",
+            Arc::clone(&queries),
+        );
+        // 200 zapytań po 5 ms to ~1 s bez limitu czasu; z budżetem 50 ms skrypt kończy się
+        // wcześnie błędem.
+        let started = Instant::now();
+        let result = host.eval(r#"loop { worked_before("SLOW"); }"#);
+        let elapsed = started.elapsed();
+        assert!(result.is_err(), "the time budget stops eval");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "eval ran {elapsed:?} past its budget"
+        );
+        // Termin jest sprawdzany co 256 operacji, więc zapytań jest więcej niż 50 ms / 5 ms,
+        // ale bez limitu czasu skrypt zużyłby cały limit zapytań (200, ~1 s).
+        assert!(
+            queries.calls.load(Ordering::SeqCst) < api::MAX_QUERIES_PER_CALL as usize,
+            "the time budget ended eval before the query budget"
+        );
+
+        // Każde wywołanie dostaje pełny limit zapytań (150 + 150 > 200).
+        let fast = Arc::new(TestQueries::default());
+        host.set_queries(Arc::clone(&fast) as Arc<dyn api::PluginQueries>);
+        for _ in 0..2 {
+            host.eval(r#"for i in 0..150 { worked_before("SP9EVAL"); }"#)
+                .unwrap();
+        }
+        assert_eq!(fast.calls.load(Ordering::SeqCst), 300);
+        assert!(host.eval("throw 1;").is_err());
+        host.eval(r#"for i in 0..150 { worked_before("SP9EVAL"); }"#)
+            .unwrap();
+        assert_eq!(
+            fast.calls.load(Ordering::SeqCst),
+            450,
+            "the budget is closed after an error"
+        );
+    }
+
+    /// Audyt HIGH-05: `eval()` widzi bieżącą migawkę interfejsu, a przeterminowane `eval()`
+    /// nie wykonuje się później.
+    #[test]
+    fn v141_audit_eval_sees_the_current_snapshot_and_is_cancelled_on_timeout() {
+        let queries = Arc::new(TestQueries::default());
+        let (host, _dir) = host_with_script(
+            r"fn on_band_opened(b) { worked_before(b); }",
+            Arc::clone(&queries),
+        );
+        host.set_snapshot(PluginSnapshot {
+            my_call: "SP1EVAL".to_string(),
+            ..PluginSnapshot::default()
+        });
+        host.eval("log(my_call());").unwrap();
+        assert_eq!(host.drain_log(), ["SP1EVAL"]);
+
+        let release = block_worker(&host, &queries);
+        let result = host.eval_with_timeout(r#"notify("late");"#, Duration::from_millis(50));
+        assert!(result.is_err(), "the caller stopped waiting");
+        release.send(()).unwrap();
+        assert!(host.wait_idle(Duration::from_secs(10)));
+        assert!(
+            host.drain_notifications().is_empty(),
+            "a timed-out eval never runs later"
+        );
+    }
+
+    /// Audyt MED-06: po `shutdown()` żaden hak nie jest „możliwy” (także gdy przeładowanie
+    /// skryptów zostało odrzucone), a nowy wątek nie startuje.
+    #[test]
+    fn v141_audit_has_hook_is_false_after_shutdown() {
+        let queries = Arc::new(TestQueries::default());
+        let (host, dir) = host_with_script(
+            r"fn on_band_opened(b) { worked_before(b); }",
+            Arc::clone(&queries),
+        );
+        assert!(host.has_hook("on_band_opened"));
+        let release = block_worker(&host, &queries);
+        host.load_dir(dir.path());
+        assert!(
+            host.has_hook("on_unknown_hook"),
+            "unknown while the reload is pending"
+        );
+
+        host.shutdown();
+        drop(release);
+        assert_eq!(host.shared.loads_pending.load(Ordering::Acquire), 0);
+        assert!(!host.has_hook("on_band_opened"));
+        assert!(!host.has_hook("on_unknown_hook"));
+        host.run_on_band_opened("late");
+        host.load_dir(dir.path());
+        assert!(
+            host.worker.lock().unwrap().is_none(),
+            "no thread after shutdown"
+        );
+        assert!(host.wait_idle(Duration::from_millis(10)));
     }
 
     /// Each hook sees the snapshot of the moment it was raised, not a later one.

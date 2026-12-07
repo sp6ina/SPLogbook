@@ -341,6 +341,11 @@ fn verifier_checks_every_required_security_property() {
     }
     assert!(verifier.contains("ADR-47"));
     assert!(verifier.contains("dir-or-file-in-opt,binary-or-shlib-defines-rpath"));
+    // Audyt LOW-03: Suggests porównywane wyłącznie ze stdout (ostrzeżenie NOKEY na stderr
+    // nie może zmienić wyniku), błąd zapytania nadal przez kod wyjścia.
+    assert!(verifier.contains(r#"SUGGESTS_OUT="$(rpm -qp --suggests "${RPM}")""#));
+    assert!(!verifier.contains(r#"--suggests "${RPM}" 2>&1"#));
+    assert!(verifier.contains(r#"[ "${SUGGESTS_OUT}" = "hamlib" ]"#));
     for forbidden in [
         "*.db",
         "*.db-wal",

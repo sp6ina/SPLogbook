@@ -459,8 +459,10 @@ assert_empty_query conflicts rpm -qp --conflicts
 assert_empty_query obsoletes rpm -qp --obsoletes
 assert_empty_query recommends rpm -qp --recommends
 # D-26: Hamlib is only suggested (weak dependency), never required.
+# LOW-03: stdout only — a signature warning on stderr (`warning: ... NOKEY`) must not change
+# the compared value; a failing query still fails through its exit code.
 set +e
-SUGGESTS_OUT="$(rpm -qp --suggests "${RPM}" 2>&1)"
+SUGGESTS_OUT="$(rpm -qp --suggests "${RPM}")"
 SUGGESTS_CODE=$?
 set -e
 [ "${SUGGESTS_CODE}" -eq 0 ] || fail "rpm suggests query failed with exit ${SUGGESTS_CODE}: ${SUGGESTS_OUT}"

@@ -500,15 +500,18 @@ impl PluginEngine {
     }
 
     /// Kompiluje i uruchamia skrypt wprost z kodu źródłowego (testy / podgląd).
+    ///
+    /// Skrypt ma ten sam budżet co hak (audyt HIGH-05): limit czasu
+    /// [`api::HOOK_TIME_BUDGET`] i świeży limit zapytań; budżet jest zamykany także przy błędzie.
     pub fn eval(&mut self, source: &str) -> Result<(), PluginEvalError> {
         let ast = self
             .engine
             .compile(source)
             .map_err(|e| PluginEvalError::Compile(e.to_string()))?;
-        self.engine
-            .run_ast(&ast)
-            .map_err(|e| PluginEvalError::Execution(e.to_string()))?;
-        Ok(())
+        self.api.begin_call("__eval__");
+        let result = self.engine.run_ast(&ast);
+        self.api.end_call();
+        result.map_err(|e| PluginEvalError::Execution(e.to_string()))
     }
 
     /// Zwraca metadane o wszystkich wykrytych pluginach.

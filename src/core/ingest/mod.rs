@@ -245,6 +245,10 @@ impl QsoIngestor {
     /// `AwardsEngine` (STAGE-V141 #2, P-04). Wywołujący, który trzyma cały dziennik w pamięci
     /// (GUI), musi sam przebudować dyplomy z własnego widoku — dzięki temu edycja z GUI daje
     /// jedną przebudowę zamiast dwóch i nie czyta ponownie całej bazy.
+    ///
+    /// Zdarzenie `AppEvent::QsoLogged` **nie** jest tu publikowane (audyt MED-08): wywołujący
+    /// publikuje je przez [`Self::publish_qso_updated`] dopiero po przebudowie dyplomów, więc
+    /// subskrybent (np. klient WebSocket API) nigdy nie widzi zdarzenia przed nowym stanem.
     pub fn update_existing_scoped_deferred_awards(
         &self,
         id: i64,
@@ -254,8 +258,14 @@ impl QsoIngestor {
         let Some(qso) = self.store_update_scoped(id, journal_id, qso)? else {
             return Ok(None);
         };
-        self.finish_update(&qso);
+        self.insert_scp(&qso);
         Ok(Some(qso))
+    }
+
+    /// Publikuje `AppEvent::QsoLogged` dla rekordu zmienionego przez
+    /// [`Self::update_existing_scoped_deferred_awards`] — po przebudowie dyplomów.
+    pub fn publish_qso_updated(&self, qso: &QsoRecord) {
+        self.publish_logged(qso);
     }
 
     /// Normalizuje, waliduje i zapisuje zmieniony rekord w zakresie dziennika.
@@ -306,11 +316,16 @@ impl QsoIngestor {
 
     /// Wspólny koniec aktualizacji: SCP zna nowy znak, a subskrybenci dostają zdarzenie.
     fn finish_update(&self, qso: &QsoRecord) {
-        {
-            let mut scp = self.scp.lock().unwrap_or_else(PoisonError::into_inner);
-            scp.insert(&qso.callsign);
-        }
+        self.insert_scp(qso);
+        self.publish_logged(qso);
+    }
 
+    fn insert_scp(&self, qso: &QsoRecord) {
+        let mut scp = self.scp.lock().unwrap_or_else(PoisonError::into_inner);
+        scp.insert(&qso.callsign);
+    }
+
+    fn publish_logged(&self, qso: &QsoRecord) {
         self.events.publish(AppEvent::QsoLogged {
             callsign: qso.callsign.clone(),
             band: qso.band.clone(),
@@ -1926,7 +1941,8 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
             .unwrap()
             .expect("the edited row exists");
 
-        // Zapis, normalizacja, SCP i zdarzenie działają jak w pełnej ścieżce.
+        // Zapis, normalizacja i SCP działają jak w pełnej ścieżce; zdarzenie publikuje
+        // wywołujący po przebudowie dyplomów (audyt MED-08).
         assert_eq!(updated.callsign, "SP3XYZ");
         assert_eq!(fixture.get_qso(id).unwrap().callsign, "SP3XYZ");
         assert_eq!(
@@ -1938,6 +1954,11 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
                 .search("SP3", 5),
             ["SP3XYZ"]
         );
+        assert!(
+            fixture.events_rx.try_recv().is_err(),
+            "no event before the caller rebuilt the awards"
+        );
+        fixture.ingestor.publish_qso_updated(&updated);
         match fixture.events_rx.try_recv().expect("event must be emitted") {
             AppEvent::QsoLogged { callsign, .. } => assert_eq!(callsign, "SP3XYZ"),
             other => panic!("expected QsoLogged, got {other:?}"),
