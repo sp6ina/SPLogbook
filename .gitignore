@@ -50,6 +50,8 @@ scratch.rs
 
 # Local helper scripts and ad-hoc output (per-developer, never published)
 *.py
+# D-36 (STAGE-V141 #8): the published offline crash symbolizer is the only tracked script.
+!scripts/symbolize_crash_report.py
 
 # Installer artifacts
 /dist/
