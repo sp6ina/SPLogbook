@@ -255,6 +255,10 @@ pub struct AwardsEngine {
     pub details_sota: std::collections::HashMap<String, Vec<AwardWorkedRecord>>,
     pub details_pota: std::collections::HashMap<String, Vec<AwardWorkedRecord>>,
     pub details_pga: std::collections::HashMap<String, Vec<AwardWorkedRecord>>,
+    /// Łączności per referencja WWFF (zakładka WWFF, STAGE-V141 #6).
+    pub details_wwff: std::collections::HashMap<String, Vec<AwardWorkedRecord>>,
+    /// Łączności per referencja RDA (zakładka RDA, STAGE-V141 #6).
+    pub details_rda: std::collections::HashMap<String, Vec<AwardWorkedRecord>>,
 }
 
 /// Szczegółowy rekord zaliczonej łączności dla dyplomów z zakładki "Inne"
@@ -266,6 +270,20 @@ pub struct AwardWorkedRecord {
     pub mode: String,
     pub qso_date: String,
     pub is_confirmed: bool,
+}
+
+impl AwardWorkedRecord {
+    /// Rekord łączności `qso` zaliczającej referencję `key`.
+    fn of(qso: &QsoRecord, key: String, is_confirmed: bool) -> Self {
+        Self {
+            key,
+            callsign: qso.callsign.clone(),
+            band: qso.band.clone(),
+            mode: qso.mode.clone(),
+            qso_date: qso.qso_date.clone(),
+            is_confirmed,
+        }
+    }
 }
 
 impl Default for AwardsEngine {
@@ -312,6 +330,8 @@ impl AwardsEngine {
             details_sota: std::collections::HashMap::new(),
             details_pota: std::collections::HashMap::new(),
             details_pga: std::collections::HashMap::new(),
+            details_wwff: std::collections::HashMap::new(),
+            details_rda: std::collections::HashMap::new(),
         }
     }
 
@@ -453,29 +473,44 @@ impl AwardsEngine {
             }
         }
 
-        // Detekcja i rejestracja referencji WWFF oraz RDA z dedykowanych pól i komentarza
+        // Detekcja i rejestracja referencji WWFF oraz RDA z dedykowanych pól i komentarza.
+        // Ta sama referencja z kilku pól jednej łączności liczy się raz (szczegóły zakładek).
+        let mut wwff_refs: Vec<String> = Vec::new();
+        let mut rda_refs: Vec<String> = Vec::new();
         if let Some(ref wwff_field) = qso.wwff_ref {
-            for token in crate::core::award_refs::split_reference_list(wwff_field) {
-                self.register_wwff(token, is_any_confirmed);
-            }
+            wwff_refs.extend(
+                crate::core::award_refs::split_reference_list(wwff_field)
+                    .into_iter()
+                    .filter_map(normalize_wwff_ref),
+            );
         }
         if let Some(ref comment) = qso.comment {
-            if let Some(wwff) = extract_wwff_reference(comment) {
-                self.register_wwff(&wwff, is_any_confirmed);
-            }
-            if let Some(rda) = extract_rda_reference(comment) {
-                self.register_rda(&rda, is_any_confirmed);
-            }
+            wwff_refs.extend(extract_wwff_reference(comment));
+            rda_refs.extend(extract_rda_reference(comment));
         }
-        if let Some(ref pota) = qso.pota_ref
-            && let Some(wwff) = extract_wwff_reference(pota)
-        {
+        if let Some(ref pota) = qso.pota_ref {
+            wwff_refs.extend(extract_wwff_reference(pota));
+        }
+        if let Some(ref state) = qso.state {
+            rda_refs.extend(extract_rda_reference(state));
+        }
+        wwff_refs.sort_unstable();
+        wwff_refs.dedup();
+        rda_refs.sort_unstable();
+        rda_refs.dedup();
+        for wwff in wwff_refs {
             self.register_wwff(&wwff, is_any_confirmed);
+            self.details_wwff
+                .entry(wwff.clone())
+                .or_default()
+                .push(AwardWorkedRecord::of(qso, wwff, is_any_confirmed));
         }
-        if let Some(ref state) = qso.state
-            && let Some(rda) = extract_rda_reference(state)
-        {
+        for rda in rda_refs {
             self.register_rda(&rda, is_any_confirmed);
+            self.details_rda
+                .entry(rda.clone())
+                .or_default()
+                .push(AwardWorkedRecord::of(qso, rda, is_any_confirmed));
         }
 
         if let Some(district) = extract_sp_district(&qso.callsign.to_uppercase()) {
@@ -814,6 +849,46 @@ impl AwardsEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// STAGE-V141 #6: szczegóły WWFF/RDA dla zakładek — referencja z kilku pól jednej
+    /// łączności liczy się raz, a liczniki `worked_*` zostają bez zmian.
+    #[test]
+    fn v141_wwff_and_rda_details_count_each_qso_once() {
+        let mut engine = AwardsEngine::new();
+        engine.register_qso_record(&QsoRecord {
+            callsign: "SP9WWF".to_string(),
+            band: "40m".to_string(),
+            mode: "SSB".to_string(),
+            qso_date: "20261201".to_string(),
+            wwff_ref: Some("spff-0001, SPFF-0002".to_string()),
+            comment: Some("park SPFF-0001 today".to_string()),
+            qsl_rcvd: "Y".to_string(),
+            ..Default::default()
+        });
+        engine.register_qso_record(&QsoRecord {
+            callsign: "UA3RDA".to_string(),
+            band: "20m".to_string(),
+            mode: "CW".to_string(),
+            qso_date: "20261202".to_string(),
+            state: Some("ma-01".to_string()),
+            comment: Some("RDA MA-01".to_string()),
+            ..Default::default()
+        });
+
+        assert_eq!(engine.worked_wwff.len(), 2);
+        assert_eq!(
+            engine.details_wwff["SPFF-0001"].len(),
+            1,
+            "one QSO, one record"
+        );
+        assert_eq!(engine.details_wwff["SPFF-0002"].len(), 1);
+        assert!(engine.details_wwff["SPFF-0001"][0].is_confirmed);
+        assert_eq!(engine.details_wwff["SPFF-0001"][0].callsign, "SP9WWF");
+        assert_eq!(engine.worked_rda.len(), 1);
+        assert_eq!(engine.details_rda["MA-01"].len(), 1);
+        assert!(!engine.details_rda["MA-01"][0].is_confirmed);
+        assert!(engine.confirmed_rda.is_empty());
+    }
 
     #[test]
     fn awards_wwff_registers_worked_and_confirmed() {

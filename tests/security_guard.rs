@@ -12561,6 +12561,64 @@ fn v141_hamlib_is_user_supplied_guard() {
     }
 }
 
+/// STAGE-V141 #6: wątek JS8Call ma uchwyt i jest zatrzymywany (wyłączenie, restart,
+/// `on_exit`); MiniHud i okno zawodów korzystają z reguł głównego formularza; `Ctrl+R`
+/// (Run/S&P) jest blokowany przy oknie modalnym.
+#[test]
+fn v141_gate6_quick_wins_guard() {
+    let js8 = p1_f20r_code(&p1_f20_read("src/digital/js8call.rs"));
+    assert!(
+        !js8.contains("pub fn start_listener("),
+        "a JS8Call thread without a stop handle must not be startable"
+    );
+    let services = p1_f20r_code(&p1_f20_read("src/gui/app_services.rs"));
+    assert!(services.contains("client.start_managed_listener(state_tx, qso_tx)"));
+    assert!(services.contains("listener.stop();"));
+    let app = p1_f20r_code(&p1_f20_read("src/gui/app.rs"));
+    let on_exit = app
+        .split("fn on_exit(")
+        .nth(1)
+        .expect("on_exit")
+        .split(
+            "
+    }
+",
+        )
+        .next()
+        .unwrap();
+    assert!(
+        on_exit.contains("self.stop_js8call_listener();"),
+        "on_exit must stop and join the JS8Call thread"
+    );
+
+    let hud = p1_f20r_code(&p1_f20_read("src/gui/mini_hud.rs"));
+    assert!(hud.contains("crate::gui::qso_entry::handle_form_keys("));
+    assert!(hud.contains("const HUD_CALLSIGN_ID: &str = \"qso_entry_callsign\";"));
+
+    let contest = p1_f20r_code(&p1_f20_read("src/gui/contest.rs"));
+    assert!(contest.contains("app.entry.callsign = app.entry.callsign.to_uppercase();"));
+    assert!(contest.contains("app.entry.scp_suggestions"));
+    assert!(
+        !contest.contains("scp_engine"),
+        "the contest window reads SCP results; it never queries the engine per frame"
+    );
+
+    let shortcuts = p1_f20r_code(&p1_f20_read("src/gui/shortcuts.rs"));
+    let toggle = shortcuts
+        .split(
+            "AppAction::ToggleContestMode,
+",
+        )
+        .nth(1)
+        .expect("Ctrl+R binding")
+        .split(");")
+        .next()
+        .unwrap();
+    assert!(toggle.contains("KeyboardShortcut::new(ctrl, Key::R)"));
+    assert!(toggle.contains("ShortcutContext::Contest"));
+    assert!(toggle.contains(".blocked_when_modal()"));
+}
+
 fn walkdir_rs(root: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut stack = vec![std::path::PathBuf::from(root)];

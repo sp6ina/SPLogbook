@@ -65,6 +65,9 @@ pub struct DigitalModesState {
     pub js8call_state: Js8CallState,
     pub js8call_state_rx: Option<mpsc::Receiver<Js8CallState>>,
     pub js8call_qso_rx: Option<mpsc::Receiver<QsoRecord>>,
+    /// Wątek nasłuchu JS8Call; zatrzymanie (sygnał + `join`) przy wyłączeniu, restarcie,
+    /// `on_exit` i upuszczeniu stanu (STAGE-V141 #6).
+    pub js8call_listener: Option<crate::digital::js8call::Js8ListenerHandle>,
     pub fldigi_test_result: Option<String>,
 }
 
@@ -89,6 +92,7 @@ impl DigitalModesState {
             js8call_state: Js8CallState::default(),
             js8call_state_rx: None,
             js8call_qso_rx: None,
+            js8call_listener: None,
             fldigi_test_result: None,
         }
     }

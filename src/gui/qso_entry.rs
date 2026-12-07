@@ -872,7 +872,7 @@ fn side_small_button(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) -> eg
 ///
 /// Jednowierszowe `TextEdit` oddaje fokus przy `Enter` oraz przy `Esc` (egui czyści
 /// fokus na początku klatki), dlatego sprawdzamy `lost_focus()`, nie `has_focus()`.
-fn handle_form_keys(
+pub(crate) fn handle_form_keys(
     app: &mut SpLogApp,
     ui: &egui::Ui,
     fields: &[egui::Response],

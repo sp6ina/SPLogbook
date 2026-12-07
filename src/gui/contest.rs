@@ -558,6 +558,12 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                 call_resp.request_focus();
                                 app.entry.focus_callsign_requested = false;
                             }
+                            // D-14: wielkie litery i SCP/DXCC jak w głównym formularzu —
+                            // przeliczane tylko przy zmianie pola, nie w każdej klatce.
+                            if call_resp.changed() {
+                                app.entry.callsign = app.entry.callsign.to_uppercase();
+                                app.on_callsign_changed();
+                            }
                             if is_dupe && !app.entry.callsign.is_empty() {
                                 ui.label(egui::RichText::new("DUPE!").color(palette.dupe).strong());
                             }
@@ -565,6 +571,40 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                         })
                         .inner;
                     ui.end_row();
+
+                    // D-14: podpowiedzi Super Check Partial z `ScpEngine` (wynik z ostatniej zmiany
+                    // znaku). Przyciski są poza kolejnością `Tab`, żeby Call → Exch działało dalej.
+                    if !app.entry.scp_suggestions.is_empty() {
+                        ui.label(
+                            egui::RichText::new("SCP:")
+                                .small()
+                                .color(palette.text_muted),
+                        );
+                        let mut picked = None;
+                        ui.horizontal_wrapped(|ui| {
+                            for (index, call) in app.entry.scp_suggestions.iter().enumerate() {
+                                let chip = egui::Button::new(
+                                    egui::RichText::new(call)
+                                        .color(palette.accent)
+                                        .small()
+                                        .monospace(),
+                                )
+                                .small()
+                                .sense(egui::Sense::CLICK);
+                                if ui.add(chip).clicked() {
+                                    picked = Some(index);
+                                }
+                            }
+                        });
+                        if let Some(index) = picked {
+                            app.entry
+                                .callsign
+                                .clone_from(&app.entry.scp_suggestions[index]);
+                            app.on_callsign_changed();
+                            app.entry.focus_callsign_requested = true;
+                        }
+                        ui.end_row();
+                    }
 
                     ui.label(tr(key::CONTEST_RCVD_REPORT_EXCHANGE, lang));
                     let exch_resp = ui.add(

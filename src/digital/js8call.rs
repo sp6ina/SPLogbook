@@ -89,19 +89,10 @@ impl Js8CallClient {
         }
     }
 
-    /// Łączy się z JS8Call i odbiera wiadomości w osobnym wątku.
-    /// Wiadomości stanu przekazywane są przez state_sender,
-    /// a zakończone QSO przez qso_sender do automatycznego logowania.
-    pub fn start_listener(
-        &self,
-        state_sender: std::sync::mpsc::Sender<Js8CallState>,
-        qso_sender: std::sync::mpsc::Sender<QsoRecord>,
-    ) -> std::thread::JoinHandle<()> {
-        let shutdown = Arc::new(AtomicBool::new(false));
-        self.start_listener_internal(state_sender, qso_sender, shutdown)
-    }
-
-    /// Uruchamia zarządzany listener z uchwytem pozwalającym na deterministyczny shutdown
+    /// Łączy się z JS8Call i odbiera wiadomości w osobnym wątku: stan przez `state_sender`,
+    /// zakończone QSO przez `qso_sender`. Zwracany uchwyt zatrzymuje i dołącza wątek
+    /// ([`Js8ListenerHandle::stop`], także w `Drop`); wątku bez uchwytu nie da się zatrzymać,
+    /// więc innej ścieżki uruchomienia nie ma (STAGE-V141 #6).
     pub fn start_managed_listener(
         &self,
         state_sender: std::sync::mpsc::Sender<Js8CallState>,

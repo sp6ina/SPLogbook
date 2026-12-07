@@ -80,6 +80,7 @@ fn shortcut_description_key(action: crate::gui::shortcuts::AppAction) -> crate::
         AppAction::ContestSaveQso => key::SHORTCUTS_CONTEST_SAVE,
         AppAction::ContestWipeQso => key::SHORTCUTS_CONTEST_WIPE,
         AppAction::ContestMacro(_) => key::SHORTCUTS_CONTEST_MACRO,
+        AppAction::ToggleContestMode => key::SHORTCUTS_CONTEST_TOGGLE_MODE,
         AppAction::PreviousWorkspacePage => key::SHORTCUTS_PREVIOUS_PAGE,
         AppAction::NextWorkspacePage => key::SHORTCUTS_NEXT_PAGE,
     }

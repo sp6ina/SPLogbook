@@ -9022,3 +9022,385 @@ async fn h13_bandplan_region_defaults_to_the_station_continent() {
         );
     }
 }
+
+// ======================================================================================
+// STAGE-V141 #6: JS8Call, MiniHud, SCP w oknie zawodów, skrót Run/S&P, zakładki WWFF/RDA
+// ======================================================================================
+
+/// Czeka (najwyżej 2 s), aż nadajnik stanu po stronie wątku JS8Call zniknie, czyli aż wątek
+/// się zakończy.
+fn v141_wait_for_js8call_thread_exit(
+    state_rx: &std::sync::mpsc::Receiver<crate::digital::js8call::Js8CallState>,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match state_rx.recv_timeout(left) {
+            Ok(_) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("the JS8Call thread is still running")
+            }
+        }
+    }
+}
+
+/// Wątek JS8Call jest zatrzymywany i dołączany przy wyłączeniu integracji, przy restarcie
+/// (wielokrotnie) i przy upuszczeniu stanu — także gdy JS8Call nie działa (pętla ponownych
+/// połączeń nie zostaje w tle).
+#[test]
+fn v141_js8call_listener_is_stopped_and_joined_on_disable_restart_and_drop() {
+    let mut app = qso_form_test_app();
+    let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    app.digital.js8call_host = "127.0.0.1".to_string();
+    app.digital.js8call_port = closed_port;
+
+    for _round in 0..3 {
+        app.start_js8call_listener();
+        app.start_js8call_listener();
+        assert!(
+            app.digital
+                .js8call_listener
+                .as_ref()
+                .is_some_and(crate::digital::js8call::Js8ListenerHandle::is_running),
+            "one running listener (start is idempotent)"
+        );
+        let state_rx = app.digital.js8call_state_rx.take().expect("state channel");
+
+        let started = std::time::Instant::now();
+        app.stop_js8call_listener();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "stop is bounded ({:?})",
+            started.elapsed()
+        );
+        assert!(app.digital.js8call_listener.is_none());
+        assert!(app.digital.js8call_qso_rx.is_none());
+        v141_wait_for_js8call_thread_exit(&state_rx);
+    }
+
+    // Upuszczenie uchwytu (np. razem ze stanem przy zamknięciu programu) też dołącza wątek.
+    app.start_js8call_listener();
+    let state_rx = app.digital.js8call_state_rx.take().expect("state channel");
+    drop(app.digital.js8call_listener.take());
+    v141_wait_for_js8call_thread_exit(&state_rx);
+}
+
+fn v141_run_hud_frame(ctx: &egui::Context, app: &mut SpLogApp, events: Vec<egui::Event>) {
+    let raw_input = egui::RawInput {
+        events,
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(raw_input, |ui| {
+        crate::gui::mini_hud::render_mini_hud_bar(app, ui);
+    });
+    output.textures_delta.clear();
+}
+
+fn v141_hud_has_call_focus(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| m.has_focus(egui::Id::new("qso_entry_callsign")))
+}
+
+/// MiniHud (okno i pasek operacyjny): fokus w polu znaku po wejściu w tryb kompaktowy
+/// i po zapisie, kontekst `MainQsoEntry`, wielkie litery, `Enter` zapisuje, `Esc` czyści —
+/// ale nie przy otwartym oknie modalnym.
+#[test]
+fn v141_mini_hud_focus_enter_and_escape() {
+    for operating_bar in [false, true] {
+        let mut app = qso_form_test_app();
+        app.config.compact_hud_mode = true;
+        app.config.hud_operating_bar = operating_bar;
+        app.entry.band = "20m".to_string();
+        app.entry.mode = "CW".to_string();
+        let ctx = egui::Context::default();
+
+        for _ in 0..2 {
+            v141_run_hud_frame(&ctx, &mut app, Vec::new());
+        }
+        assert!(v141_hud_has_call_focus(&ctx), "bar={operating_bar}");
+        assert_eq!(
+            app.determine_active_focus_context(&ctx),
+            crate::gui::shortcuts::ActiveFocusContext::MainQsoEntry,
+            "the HUD is the QSO form in compact mode (gates and shortcuts apply)"
+        );
+
+        v141_run_hud_frame(&ctx, &mut app, vec![egui::Event::Text("sp9hud".into())]);
+        assert_eq!(app.entry.callsign, "SP9HUD");
+
+        v141_run_hud_frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
+        assert_eq!(
+            app.entry.callsign, "",
+            "Enter saves the QSO (bar={operating_bar})"
+        );
+        for _ in 0..2 {
+            v141_run_hud_frame(&ctx, &mut app, Vec::new());
+        }
+        assert!(
+            v141_hud_has_call_focus(&ctx),
+            "the callsign is focused again after the save"
+        );
+        assert!(
+            !app.entry.focus_callsign_requested,
+            "the request is consumed"
+        );
+
+        // Esc przy otwartym oknie modalnym nie czyści formularza.
+        v141_run_hud_frame(&ctx, &mut app, vec![egui::Event::Text("dl1abc".into())]);
+        assert_eq!(app.entry.callsign, "DL1ABC");
+        app.gui.chrome.show_about_window = true;
+        v141_run_hud_frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
+        assert_eq!(app.entry.callsign, "DL1ABC", "a modal window blocks Esc");
+        app.gui.chrome.show_about_window = false;
+
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new("qso_entry_callsign")));
+        v141_run_hud_frame(&ctx, &mut app, Vec::new());
+        v141_run_hud_frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
+        assert_eq!(
+            app.entry.callsign, "",
+            "Esc clears the form (bar={operating_bar})"
+        );
+    }
+}
+
+fn v141_contest_frame(ctx: &egui::Context, app: &mut SpLogApp, events: Vec<egui::Event>) {
+    let raw_input = egui::RawInput {
+        events,
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(raw_input, |ui| {
+        app.handle_input_and_shortcuts(ui.ctx());
+        crate::gui::contest::render_contest_window(app, ui.ctx());
+    });
+    output.textures_delta.clear();
+}
+
+fn v141_contest_app() -> (SpLogApp, egui::Context) {
+    let mut app = qso_form_test_app();
+    app.open_tile(crate::gui::state::Tile::Contest);
+    app.contest.name = "CQ WPX Contest (CW)".to_string();
+    app.start_contest_session();
+    app.entry.focus_callsign_requested = false;
+    let ctx = egui::Context::default();
+    for _ in 0..2 {
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new("contest_entry_callsign")));
+        v141_contest_frame(&ctx, &mut app, Vec::new());
+    }
+    assert!(ctx.memory(|m| m.has_focus(egui::Id::new("contest_entry_callsign"))));
+    (app, ctx)
+}
+
+/// D-14: znak w oknie zawodów zamienia się na wielkie litery, a podpowiedzi SCP pochodzą
+/// z `ScpEngine` i są liczone przy zmianie pola, nie w każdej klatce.
+#[test]
+fn v141_contest_window_uppercases_and_shows_scp_suggestions() {
+    let (mut app, ctx) = v141_contest_app();
+    {
+        let mut scp = app.services.scp_engine.lock().unwrap();
+        scp.insert("SP9SCP");
+        scp.insert("SP9XYZ");
+        scp.insert("DL1ABC");
+    }
+
+    v141_contest_frame(&ctx, &mut app, vec![egui::Event::Text("sp9".into())]);
+    assert_eq!(app.entry.callsign, "SP9");
+    assert!(
+        app.entry
+            .scp_suggestions
+            .iter()
+            .any(|call| call == "SP9SCP")
+            && app
+                .entry
+                .scp_suggestions
+                .iter()
+                .any(|call| call == "SP9XYZ"),
+        "{:?}",
+        app.entry.scp_suggestions
+    );
+    assert!(
+        !app.entry
+            .scp_suggestions
+            .iter()
+            .any(|call| call == "DL1ABC")
+    );
+
+    // Bez zmiany pola klatki tylko czytają wynik (nowy znak w bazie SCP nie pojawia się).
+    app.services.scp_engine.lock().unwrap().insert("SP9NEW");
+    for _ in 0..5 {
+        v141_contest_frame(&ctx, &mut app, Vec::new());
+    }
+    assert!(
+        !app.entry
+            .scp_suggestions
+            .iter()
+            .any(|call| call == "SP9NEW")
+    );
+
+    v141_contest_frame(&ctx, &mut app, vec![egui::Event::Text("n".into())]);
+    assert_eq!(app.entry.callsign, "SP9N");
+    assert_eq!(app.entry.scp_suggestions, vec!["SP9NEW".to_string()]);
+}
+
+/// D-14: `Ctrl+R` w oknie zawodów przełącza Run ↔ S&P; przy otwartym oknie modalnym i poza
+/// oknem zawodów nic nie robi.
+#[test]
+fn v141_ctrl_r_toggles_run_and_search_and_pounce_in_the_contest_window_only() {
+    use crate::core::contest_session::OperatingMode;
+    let mode = |app: &SpLogApp| app.contest.session.as_ref().map(|s| s.mode);
+    // Naciśnięcie i puszczenie: bez puszczenia egui traktuje kolejne naciśnięcie jako
+    // autorepeat, a skrót `SingleTrigger` go ignoruje.
+    let ctrl_r = || {
+        vec![
+            key_press(egui::Key::R, egui::Modifiers::COMMAND),
+            egui::Event::Key {
+                key: egui::Key::R,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            },
+        ]
+    };
+
+    let (mut app, ctx) = v141_contest_app();
+    assert_eq!(mode(&app), Some(OperatingMode::Run));
+    v141_contest_frame(&ctx, &mut app, ctrl_r());
+    assert_eq!(mode(&app), Some(OperatingMode::SearchAndPounce));
+    ctx.memory_mut(|m| m.request_focus(egui::Id::new("contest_entry_callsign")));
+    v141_contest_frame(&ctx, &mut app, ctrl_r());
+    assert_eq!(mode(&app), Some(OperatingMode::Run));
+
+    app.gui.chrome.show_about_window = true;
+    v141_contest_frame(&ctx, &mut app, ctrl_r());
+    assert_eq!(
+        mode(&app),
+        Some(OperatingMode::Run),
+        "a modal window blocks the toggle"
+    );
+    app.gui.chrome.show_about_window = false;
+
+    // Poza oknem zawodów (fokus w głównym formularzu) skrót nic nie robi.
+    let mut app = qso_form_test_app();
+    app.contest.name = "CQ WPX Contest (CW)".to_string();
+    app.start_contest_session();
+    let ctx = egui::Context::default();
+    focus_qso_field(&ctx, &mut app, "qso_entry_callsign");
+    let mut output = ctx.run_ui(
+        egui::RawInput {
+            events: ctrl_r(),
+            ..Default::default()
+        },
+        |ui| {
+            app.handle_input_and_shortcuts(ui.ctx());
+            crate::gui::qso_entry::render_qso_entry_body(&mut app, ui);
+        },
+    );
+    output.textures_delta.clear();
+    assert_eq!(mode(&app), Some(OperatingMode::Run));
+
+    let registry = crate::gui::ShortcutRegistry::standard();
+    let binding = registry
+        .bindings()
+        .iter()
+        .find(|b| b.action == crate::gui::shortcuts::AppAction::ToggleContestMode)
+        .expect("Ctrl+R is registered");
+    assert_eq!(binding.label, "Ctrl+R");
+}
+
+/// Wszystkie teksty narysowane w klatce (do sprawdzenia widoczności etykiet).
+fn v141_frame_texts(shapes: &[egui::epaint::ClippedShape]) -> String {
+    fn collect(shape: &egui::epaint::Shape, out: &mut String) {
+        match shape {
+            egui::epaint::Shape::Text(text) => {
+                out.push_str(text.galley.text());
+                out.push('\n');
+            }
+            egui::epaint::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = String::new();
+    for clipped in shapes {
+        collect(&clipped.shape, &mut out);
+    }
+    out
+}
+
+/// §6.6: zakładki WWFF i RDA są widoczne w „Inne” i pokazują łączności z referencją.
+#[test]
+fn v141_awards_matrix_shows_wwff_and_rda_tabs() {
+    let mut app = qso_form_test_app();
+    app.gui.appearance.language = crate::core::i18n::Language::En;
+    {
+        let mut awards = app.services.awards_engine.lock().unwrap();
+        awards.register_qso_record(&QsoRecord {
+            callsign: "SP9WWF".to_string(),
+            band: "40m".to_string(),
+            mode: "SSB".to_string(),
+            qso_date: "20261201".to_string(),
+            wwff_ref: Some("SPFF-0001".to_string()),
+            ..Default::default()
+        });
+        awards.register_qso_record(&QsoRecord {
+            callsign: "UA3RDA".to_string(),
+            band: "20m".to_string(),
+            mode: "CW".to_string(),
+            qso_date: "20261202".to_string(),
+            state: Some("MA-01".to_string()),
+            ..Default::default()
+        });
+    }
+    app.gui.windows.awards_matrix_tab = 4;
+
+    for (subtab, title_key, reference, callsign) in [
+        (
+            6,
+            crate::core::i18n::key::AWARDS_OTHER_WWFF,
+            "SPFF-0001",
+            "SP9WWF",
+        ),
+        (
+            7,
+            crate::core::i18n::key::AWARDS_OTHER_RDA,
+            "MA-01",
+            "UA3RDA",
+        ),
+    ] {
+        app.gui.windows.awards_other_subtab = subtab;
+        let ctx = egui::Context::default();
+        let mut texts = String::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                crate::gui::awards_matrix::render_awards_matrix_body(&mut app, ui);
+            });
+            output.textures_delta.clear();
+            texts = v141_frame_texts(&output.shapes);
+        }
+        let title = crate::core::i18n::tr(title_key, crate::core::i18n::Language::En);
+        for expected in ["🌍 WWFF (1)", "🇷🇺 RDA (1)", title, reference, callsign] {
+            assert!(
+                texts.contains(expected),
+                "subtab {subtab}: `{expected}` is not drawn:\n{texts}"
+            );
+        }
+    }
+}

@@ -450,6 +450,8 @@ fn render_tab_other(
                 (3, format!("⛰ SOTA ({})", awards.worked_sota.len())),
                 (4, format!("🌲 POTA ({})", awards.worked_pota.len())),
                 (5, format!("🇵🇱 PGA ({})", awards.worked_pga.len())),
+                (6, format!("🌍 WWFF ({})", awards.worked_wwff.len())),
+                (7, format!("🇷🇺 RDA ({})", awards.worked_rda.len())),
             ];
             for (idx, title) in subtabs {
                 if ui.selectable_label(*subtab == idx, title).clicked() {
@@ -486,6 +488,16 @@ fn render_tab_other(
                 tr(key::AWARDS_OTHER_POTA, lang),
                 palette.series(1),
                 &awards.details_pota,
+            ),
+            6 => (
+                tr(key::AWARDS_OTHER_WWFF, lang),
+                palette.series(5),
+                &awards.details_wwff,
+            ),
+            7 => (
+                tr(key::AWARDS_OTHER_RDA, lang),
+                palette.series(4),
+                &awards.details_rda,
             ),
             _ => (
                 tr(key::AWARDS_OTHER_PGA, lang),

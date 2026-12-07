@@ -331,9 +331,10 @@ impl SpLogApp {
         });
     }
 
-    /// Uruchamia wątek odbiorczy JS8Call TCP API i podłącza kanały aktualizacji.
+    /// Uruchamia wątek odbiorczy JS8Call TCP API i podłącza kanały aktualizacji. Uchwyt
+    /// wątku jest przechowywany, żeby zatrzymanie było deterministyczne (STAGE-V141 #6).
     pub fn start_js8call_listener(&mut self) {
-        if self.digital.js8call_state_rx.is_some() {
+        if self.digital.js8call_listener.is_some() {
             return;
         }
         let (state_tx, state_rx) = std::sync::mpsc::channel();
@@ -342,7 +343,7 @@ impl SpLogApp {
             self.digital.js8call_host.clone(),
             self.digital.js8call_port,
         );
-        client.start_listener(state_tx, qso_tx);
+        self.digital.js8call_listener = Some(client.start_managed_listener(state_tx, qso_tx));
         self.digital.js8call_state_rx = Some(state_rx);
         self.digital.js8call_qso_rx = Some(qso_rx);
         log::info!(
@@ -352,8 +353,12 @@ impl SpLogApp {
         );
     }
 
-    /// Zatrzymuje nasłuchiwanie JS8Call i czyści kanały odbiorcze.
+    /// Zatrzymuje nasłuchiwanie JS8Call: sygnał zatrzymania i `join` wątku (ograniczone
+    /// czasem połączenia 300 ms i odczytu 150 ms), potem czyści kanały odbiorcze.
     pub fn stop_js8call_listener(&mut self) {
+        if let Some(mut listener) = self.digital.js8call_listener.take() {
+            listener.stop();
+        }
         self.digital.js8call_state_rx = None;
         self.digital.js8call_qso_rx = None;
         self.digital.js8call_state.connected = false;

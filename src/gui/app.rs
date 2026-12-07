@@ -648,6 +648,8 @@ impl eframe::App for SpLogApp {
         crate::media::voice_keyer::request_stop();
         self.shutdown_cw_keyer(std::time::Duration::from_millis(500));
         drop(self.stop_wsjtx_link());
+        // STAGE-V141 #6: wątek JS8Call zatrzymany i dołączony (bez wątku w tle po wyjściu).
+        self.stop_js8call_listener();
         // Rhai worker: queued hooks are dropped, the running one ends within its budget.
         self.services.plugin_engine.shutdown();
         self.cat

@@ -76,6 +76,8 @@ pub enum AppAction {
     ContestWipeQso,
     /// Makro CW F1..F8 w oknie zawodów (indeks od zera).
     ContestMacro(u8),
+    /// Przełączenie trybu pracy zawodów Run ↔ S&P (D-14).
+    ToggleContestMode,
     PreviousWorkspacePage,
     NextWorkspacePage,
 }
@@ -913,6 +915,22 @@ impl ShortcutRegistry {
             "Wipe contest fields",
         ));
 
+        // D-14: Ctrl+R przełącza Run ↔ S&P. Zmienia sekwencję ESM (co nadaje Enter), więc
+        // przy otwartym oknie modalnym nie działa — jak Enter i makra zawodów.
+        self.register(
+            ShortcutBinding::new(
+                AppAction::ToggleContestMode,
+                KeyboardShortcut::new(ctrl, Key::R),
+                ShortcutContext::Contest,
+                10,
+                ConflictPolicy::AllowInTextEditing,
+                RepeatPolicy::SingleTrigger,
+                "Ctrl+R",
+                "Toggle contest Run / S&P",
+            )
+            .blocked_when_modal(),
+        );
+
         // F1..F8 w oknie zawodów nadają makra CW (jak w loggerach zawodniczych);
         // priorytet 10 wyprzedza globalne znaczenie tych klawiszy. F7 jest zarezerwowany
         // dla intencji PTT (F-17), więc makro F7 jest dostępne tylko przyciskiem.
@@ -994,9 +1012,10 @@ impl AppAction {
             | Self::ToggleCluster
             | Self::ToggleBandmap
             | Self::ToggleWorldMap => HelpSection::Transceiver,
-            Self::ContestSaveQso | Self::ContestWipeQso | Self::ContestMacro(_) => {
-                HelpSection::Contest
-            }
+            Self::ContestSaveQso
+            | Self::ContestWipeQso
+            | Self::ContestMacro(_)
+            | Self::ToggleContestMode => HelpSection::Contest,
             _ => HelpSection::Tools,
         }
     }

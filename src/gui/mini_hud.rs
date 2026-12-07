@@ -39,11 +39,27 @@ fn should_persist_hud_geo(pointer_down: bool) -> bool {
     true
 }
 
+/// Klucz w pamięci egui: Mini HUD był widoczny w poprzedniej klatce.
+const HUD_SHOWN_ID: &str = "mini_hud_shown_last_frame";
+
+/// Pola Mini HUD używają identyfikatorów głównego formularza QSO (w trybie kompaktowym
+/// formularz pulpitu nie jest rysowany), więc kontekst fokusu to `MainQsoEntry`: skróty,
+/// bramki modala/fokusu i F-14/F-15/F-17 działają tak samo jak w pełnym pulpicie
+/// (STAGE-V141 #6).
+const HUD_CALLSIGN_ID: &str = "qso_entry_callsign";
+
 pub fn render_mini_hud_bar(app: &mut SpLogApp, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    let shown_id = egui::Id::new(HUD_SHOWN_ID);
     if !app.config.compact_hud_mode {
+        ctx.data_mut(|d| d.remove::<bool>(shown_id));
         return;
     }
-    let ctx = ui.ctx().clone();
+    // Wejście w tryb kompaktowy: fokus od razu w polu znaku.
+    if !ctx.data(|d| d.get_temp::<bool>(shown_id).unwrap_or(false)) {
+        ctx.data_mut(|d| d.insert_temp(shown_id, true));
+        app.entry.focus_callsign_requested = true;
+    }
     let lang = app.gui.appearance.language;
 
     // Wariant "pasek operacyjny" dokowany do dolnej krawędzi okna.
@@ -146,10 +162,52 @@ pub fn render_mini_hud_bar(app: &mut SpLogApp, ui: &mut egui::Ui) {
     }
 }
 
+/// Pole znaku Mini HUD: identyfikator formularza, wielkie litery, fokus po zapisie QSO
+/// i przy wejściu w tryb kompaktowy.
+fn hud_callsign_field(app: &mut SpLogApp, ui: &mut egui::Ui, width: f32) -> egui::Response {
+    let lang = app.gui.appearance.language;
+    let call_edit = ui.add(
+        egui::TextEdit::singleline(&mut app.entry.callsign)
+            .id(egui::Id::new(HUD_CALLSIGN_ID))
+            .font(egui::TextStyle::Heading)
+            .desired_width(width)
+            .hint_text(tr(key::HUD_DX_CALL_HINT, lang)),
+    );
+    if app.entry.focus_callsign_requested {
+        call_edit.request_focus();
+        app.entry.focus_callsign_requested = false;
+    }
+    if call_edit.changed() {
+        app.entry.callsign = app.entry.callsign.to_uppercase();
+        app.on_callsign_changed();
+    }
+    call_edit
+}
+
+/// Pola RST (nadany/odebrany) z identyfikatorami głównego formularza.
+fn hud_rst_fields(app: &mut SpLogApp, ui: &mut egui::Ui, width: f32) -> [egui::Response; 2] {
+    ui.label("RST:");
+    let sent = ui.add(
+        egui::TextEdit::singleline(&mut app.entry.rst_sent)
+            .id(egui::Id::new("qso_entry_rst_sent"))
+            .desired_width(width),
+    );
+    let rcvd = ui.add(
+        egui::TextEdit::singleline(&mut app.entry.rst_rcvd)
+            .id(egui::Id::new("qso_entry_rst_rcvd"))
+            .desired_width(width),
+    );
+    [sent, rcvd]
+}
+
 /// Wspólna treść okna Mini HUD (używana przez wariant okna oraz viewport always-on-top).
 fn render_hud_body(app: &mut SpLogApp, ui: &mut egui::Ui, exit_compact: &mut bool) {
     let lang = app.gui.appearance.language;
     let palette = ui.palette();
+    // Stan popupów (lista pasma/emisji) z początku klatki: Esc zamykający popup nie czyści
+    // formularza — jak w głównym formularzu QSO.
+    let popup_open_at_start = egui::Popup::is_any_open(ui.ctx());
+    let mut fields: Vec<egui::Response> = Vec::new();
     ui.vertical(|ui| {
         // 1. Pasek VFO i Strojenia
         ui.horizontal(|ui| {
@@ -215,16 +273,7 @@ fn render_hud_body(app: &mut SpLogApp, ui: &mut egui::Ui, exit_compact: &mut boo
 
         // 2. Wprowadzanie QSO: Znak + RST
         ui.horizontal(|ui| {
-            let call_edit = ui.add(
-                egui::TextEdit::singleline(&mut app.entry.callsign)
-                    .font(egui::TextStyle::Heading)
-                    .desired_width(130.0)
-                    .hint_text(tr(key::HUD_DX_CALL_HINT, lang)),
-            );
-            if call_edit.changed() {
-                app.entry.callsign = app.entry.callsign.to_uppercase();
-                app.on_callsign_changed();
-            }
+            fields.push(hud_callsign_field(app, ui, 130.0));
 
             if ui
                 .button(egui::RichText::new("🔍").strong())
@@ -234,9 +283,7 @@ fn render_hud_body(app: &mut SpLogApp, ui: &mut egui::Ui, exit_compact: &mut boo
                 app.lookup_active_callsign_online();
             }
 
-            ui.label("RST:");
-            ui.add(egui::TextEdit::singleline(&mut app.entry.rst_sent).desired_width(38.0));
-            ui.add(egui::TextEdit::singleline(&mut app.entry.rst_rcvd).desired_width(38.0));
+            fields.extend(hud_rst_fields(app, ui, 38.0));
 
             if ui
                 .button(
@@ -253,18 +300,34 @@ fn render_hud_body(app: &mut SpLogApp, ui: &mut egui::Ui, exit_compact: &mut boo
         // 3. Dodatkowe dane korespondenta: Imię, QTH, Grid
         ui.horizontal(|ui| {
             ui.label(tr(key::HUD_NAME_LABEL, lang));
-            ui.add(egui::TextEdit::singleline(&mut app.entry.name).desired_width(85.0));
+            fields.push(
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.entry.name)
+                        .id(egui::Id::new("qso_entry_name"))
+                        .desired_width(85.0),
+                ),
+            );
 
             ui.label("QTH:");
-            ui.add(egui::TextEdit::singleline(&mut app.entry.qth).desired_width(90.0));
+            fields.push(
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.entry.qth)
+                        .id(egui::Id::new("qso_entry_qth"))
+                        .desired_width(90.0),
+                ),
+            );
 
             ui.label(format!("{}:", tr(key::GEO_LOCATOR, lang)));
-            let grid_edit =
-                ui.add(egui::TextEdit::singleline(&mut app.entry.grid).desired_width(60.0));
+            let grid_edit = ui.add(
+                egui::TextEdit::singleline(&mut app.entry.grid)
+                    .id(egui::Id::new("qso_entry_grid"))
+                    .desired_width(60.0),
+            );
             if grid_edit.changed() {
                 app.entry.grid = app.entry.grid.to_uppercase();
                 app.recalculate_distance_from_grid();
             }
+            fields.push(grid_edit);
         });
 
         // 4. Etykiety DXCC i azymutu
@@ -316,6 +379,9 @@ fn render_hud_body(app: &mut SpLogApp, ui: &mut egui::Ui, exit_compact: &mut boo
             }
         });
     });
+    // Enter w polu zapisuje QSO, Esc czyści formularz (te same reguły i bramki co w głównym
+    // formularzu: popup, okno modalne, otwarte okno zawodów).
+    crate::gui::qso_entry::handle_form_keys(app, ui, &fields, popup_open_at_start);
 }
 
 /// Smukły, dokowany pasek operacyjny u dołu okna (wariant "operating bar").
@@ -323,7 +389,9 @@ fn render_operating_bar(app: &mut SpLogApp, ui: &mut egui::Ui) {
     let lang = app.gui.appearance.language;
     let palette = ui.palette();
     let mut exit_compact = false;
+    let popup_open_at_start = egui::Popup::is_any_open(ui.ctx());
     egui::Panel::bottom("mini_hud_operating_bar").show(ui, |ui| {
+        let mut fields: Vec<egui::Response> = Vec::new();
         ui.horizontal(|ui| {
             let freq_mhz = app.cat.rig_state.frequency_hz as f64 / 1_000_000.0;
             ui.label(
@@ -359,20 +427,8 @@ fn render_operating_bar(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
             ui.separator();
 
-            let call_edit = ui.add(
-                egui::TextEdit::singleline(&mut app.entry.callsign)
-                    .font(egui::TextStyle::Heading)
-                    .desired_width(120.0)
-                    .hint_text(tr(key::HUD_DX_CALL_HINT, lang)),
-            );
-            if call_edit.changed() {
-                app.entry.callsign = app.entry.callsign.to_uppercase();
-                app.on_callsign_changed();
-            }
-
-            ui.label("RST:");
-            ui.add(egui::TextEdit::singleline(&mut app.entry.rst_sent).desired_width(34.0));
-            ui.add(egui::TextEdit::singleline(&mut app.entry.rst_rcvd).desired_width(34.0));
+            fields.push(hud_callsign_field(app, ui, 120.0));
+            fields.extend(hud_rst_fields(app, ui, 34.0));
 
             if ui
                 .button(
@@ -403,6 +459,7 @@ fn render_operating_bar(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 }
             });
         });
+        crate::gui::qso_entry::handle_form_keys(app, ui, &fields, popup_open_at_start);
     });
 
     if exit_compact {
