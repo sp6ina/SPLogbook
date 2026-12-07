@@ -155,14 +155,21 @@ log "Application version: ${PRODUCT_VERSION}"
 log "RPM version: ${RPM_VERSION}-${RPM_RELEASE}"
 
 CURRENT_EVR="${RPM_VERSION}-${RPM_RELEASE}"
+# STAGE-V141 #9: ordering relative to the base version of this build (was pinned to 1.4.0,
+# which broke every prerelease of another version, e.g. 1.10.0-rc.1 or 1.4.1-alpha.1).
 if [ -n "${PRERELEASE}" ]; then
-vercmp_is "${CURRENT_EVR}" "1.4.0-1" 12
-vercmp_is "${CURRENT_EVR}" "1.4.0-0.1.alpha.0" 11
-vercmp_is "${CURRENT_EVR}" "1.4.0-0.1.alpha.2" 12
+vercmp_is "${CURRENT_EVR}" "${BASE_VERSION}-1" 12
+vercmp_is "${CURRENT_EVR}" "${BASE_VERSION}-0.1.alpha.0" 11
+vercmp_is "${CURRENT_EVR}" "${BASE_VERSION}-0.1.alpha.2" 12
 else
-vercmp_is "${CURRENT_EVR}" "1.4.0-0.1.alpha.2" 11
+vercmp_is "${CURRENT_EVR}" "${BASE_VERSION}-0.1.alpha.2" 11
 fi
 vercmp_is "${CURRENT_EVR}" "${CURRENT_EVR}" 0
+# D-01: a two-digit minor sorts numerically (1.10.0 > 1.9.x) — native proof in the build image.
+vercmp_is "1.10.0-1" "1.9.9-1" 11
+vercmp_is "1.10.0-0.1.rc.1" "1.9.9-1" 11
+vercmp_is "1.10.0-0.1.rc.1" "1.10.0-1" 12
+vercmp_is "1.14.0-1" "1.10.1-1" 11
 log "PASS: RPM version ordering verified with rpmdev-vercmp"
 
 # ------------------------------------------------------------------

@@ -143,6 +143,16 @@ dpkg --compare-versions "${DEBIAN_VERSION}" gt "${BASE_VERSION}~alpha.2-${DEB_RE
 fi
 dpkg --compare-versions "${DEBIAN_VERSION}" eq "${DEBIAN_VERSION}" \
     || fail "version self-comparison failed"
+# D-01 (STAGE-V141 #9): a two-digit minor sorts numerically (1.10.0 > 1.9.x) — native proof
+# with the dpkg of the pinned build image.
+dpkg --compare-versions "1.10.0-1" gt "1.9.9-1" \
+    || fail "dpkg must order 1.10.0 after 1.9.9 (D-01)"
+dpkg --compare-versions "1.10.0~rc.1-1" gt "1.9.9-1" \
+    || fail "dpkg must order 1.10.0~rc.1 after 1.9.9 (D-01)"
+dpkg --compare-versions "1.10.0~rc.1-1" lt "1.10.0-1" \
+    || fail "dpkg must order 1.10.0~rc.1 before 1.10.0 (D-01)"
+dpkg --compare-versions "1.14.0-1" gt "1.10.1-1" \
+    || fail "dpkg must order 1.14.0 after 1.10.1 (D-01)"
 log "PASS: Debian version ordering verified with dpkg --compare-versions"
 
 # ------------------------------------------------------------------

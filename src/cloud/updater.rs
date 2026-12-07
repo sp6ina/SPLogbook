@@ -11881,4 +11881,274 @@ mod tests {
             );
         }
     }
+
+    /// STAGE-V141 #9 (D-01): `1.10.0 > 1.9.x` — porządek SemVer w aktualizatorze i manifeście,
+    /// nigdy porządek leksykograficzny (w którym `"1.10.0" < "1.9.9"`).
+    mod v141_version_order {
+        use crate::cloud::updater::{
+            TrustedKey, UpdateVersionDecision, UpdaterError, evaluate_version_transition,
+            verify_downgrade_protection, verify_manifest_signature_with_keys,
+        };
+        use crate::core::build_info::UpdateChannelPreference;
+
+        /// Kolejność wydań wymagana przez D-01 (rosnąco).
+        const SEQUENCE: [&str; 7] = [
+            "1.4.0", "1.9.0", "1.9.9", "1.10.0", "1.10.1", "1.14.0", "2.0.0",
+        ];
+
+        #[test]
+        fn d01_string_order_is_the_trap_the_updater_must_not_use() {
+            // Dowód, że test ma sens: porównanie napisów odwraca kolejność dwucyfrowego minor.
+            assert!("1.10.0" < "1.9.9");
+            assert!("1.14.0" < "1.9.0");
+            assert!("v1.10.0" < "v1.9.9");
+        }
+
+        #[test]
+        fn d01_every_later_release_is_an_upgrade_and_every_earlier_one_a_downgrade() {
+            for (index, older) in SEQUENCE.iter().enumerate() {
+                assert_eq!(
+                    evaluate_version_transition(older, older, UpdateChannelPreference::StableOnly),
+                    UpdateVersionDecision::SameVersion,
+                    "{older} -> {older}"
+                );
+                for newer in &SEQUENCE[index + 1..] {
+                    assert_eq!(
+                        evaluate_version_transition(
+                            older,
+                            newer,
+                            UpdateChannelPreference::StableOnly
+                        ),
+                        UpdateVersionDecision::UpdateAvailable,
+                        "{older} -> {newer} must be an upgrade"
+                    );
+                    assert_eq!(
+                        evaluate_version_transition(
+                            newer,
+                            older,
+                            UpdateChannelPreference::StableOnly
+                        ),
+                        UpdateVersionDecision::DowngradeRejected,
+                        "{newer} -> {older} must be a rejected downgrade"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn d01_upgrade_1_9_9_to_1_10_0_is_accepted_and_the_downgrade_rejected() {
+            assert!(verify_downgrade_protection("1.10.0", "1.9.9").is_ok());
+            assert!(matches!(
+                verify_downgrade_protection("1.9.9", "1.10.0"),
+                Err(UpdaterError::DowngradeRejected(_))
+            ));
+            assert!(verify_downgrade_protection("1.14.0", "1.10.1").is_ok());
+            assert!(matches!(
+                verify_downgrade_protection("1.10.1", "1.14.0"),
+                Err(UpdaterError::DowngradeRejected(_))
+            ));
+            assert!(matches!(
+                verify_downgrade_protection("1.10.0", "1.10.0"),
+                Err(UpdaterError::AlreadyUpToDate(_))
+            ));
+        }
+
+        #[test]
+        fn d01_v_prefix_does_not_change_the_order() {
+            let stable = UpdateChannelPreference::StableOnly;
+            for (installed, target, expected) in [
+                ("v1.9.9", "v1.10.0", UpdateVersionDecision::UpdateAvailable),
+                ("1.9.9", "v1.10.0", UpdateVersionDecision::UpdateAvailable),
+                ("v1.9.9", "1.10.0", UpdateVersionDecision::UpdateAvailable),
+                (
+                    "v1.10.0",
+                    "v1.9.9",
+                    UpdateVersionDecision::DowngradeRejected,
+                ),
+                ("v1.10.0", "1.9.9", UpdateVersionDecision::DowngradeRejected),
+                ("v1.10.0", "1.10.0", UpdateVersionDecision::SameVersion),
+                ("v1.10.1", "v1.14.0", UpdateVersionDecision::UpdateAvailable),
+            ] {
+                assert_eq!(
+                    evaluate_version_transition(installed, target, stable),
+                    expected,
+                    "{installed} -> {target}"
+                );
+            }
+            assert!(verify_downgrade_protection("v1.10.0", "v1.9.9").is_ok());
+            assert!(matches!(
+                verify_downgrade_protection("v1.9.9", "v1.10.0"),
+                Err(UpdaterError::DowngradeRejected(_))
+            ));
+        }
+
+        #[test]
+        fn d01_prereleases_sort_before_their_release_and_after_older_releases() {
+            // Łańcuch SemVer 2.0: 1.9.9 < 1.10.0-alpha.1 < ... < 1.10.0-rc.1 < 1.10.0 < 1.10.1.
+            let chain = [
+                "1.9.9",
+                "1.10.0-alpha.1",
+                "1.10.0-alpha.9",
+                "1.10.0-alpha.10",
+                "1.10.0-beta.1",
+                "1.10.0-rc.1",
+                "1.10.0",
+                "1.10.1-alpha.1",
+                "1.10.1",
+            ];
+            for (index, older) in chain.iter().enumerate() {
+                for newer in &chain[index + 1..] {
+                    assert_eq!(
+                        evaluate_version_transition(
+                            older,
+                            newer,
+                            UpdateChannelPreference::Development
+                        ),
+                        UpdateVersionDecision::UpdateAvailable,
+                        "{older} -> {newer}"
+                    );
+                    assert_eq!(
+                        evaluate_version_transition(
+                            newer,
+                            older,
+                            UpdateChannelPreference::Development
+                        ),
+                        UpdateVersionDecision::DowngradeRejected,
+                        "{newer} -> {older}"
+                    );
+                }
+            }
+
+            // Wymagane przypadki brzegowe D-01.
+            assert_eq!(
+                evaluate_version_transition(
+                    "1.10.0-rc.1",
+                    "1.10.0",
+                    UpdateChannelPreference::StableOnly
+                ),
+                UpdateVersionDecision::UpdateAvailable,
+                "1.10.0-rc.1 < 1.10.0"
+            );
+            assert_eq!(
+                evaluate_version_transition(
+                    "1.9.9",
+                    "1.10.0-alpha.1",
+                    UpdateChannelPreference::Alpha
+                ),
+                UpdateVersionDecision::UpdateAvailable,
+                "1.9.9 < 1.10.0-alpha.1"
+            );
+            assert_eq!(
+                evaluate_version_transition(
+                    "v1.9.9",
+                    "v1.10.0-rc.1",
+                    UpdateChannelPreference::Beta
+                ),
+                UpdateVersionDecision::UpdateAvailable
+            );
+            // Kanał stabilny nie przyjmuje prerelease — to polityka kanału, nie porządek.
+            assert_eq!(
+                evaluate_version_transition(
+                    "1.9.9",
+                    "1.10.0-alpha.1",
+                    UpdateChannelPreference::StableOnly
+                ),
+                UpdateVersionDecision::PrereleaseChannelNotAllowed
+            );
+
+            // Domyślna preferencja z uruchomionej wersji (verify_downgrade_protection).
+            assert!(verify_downgrade_protection("1.10.0", "1.10.0-rc.1").is_ok());
+            assert!(verify_downgrade_protection("1.10.0-rc.1", "1.10.0-alpha.1").is_ok());
+            assert!(matches!(
+                verify_downgrade_protection("1.10.0-rc.1", "1.10.0"),
+                Err(UpdaterError::DowngradeRejected(_))
+            ));
+            assert!(matches!(
+                verify_downgrade_protection("1.9.9", "1.10.0-alpha.1"),
+                Err(UpdaterError::DowngradeRejected(_))
+            ));
+        }
+
+        fn signed_manifest(
+            version: &str,
+            min_version: Option<&'static str>,
+            max_version: Option<&'static str>,
+        ) -> Result<String, UpdaterError> {
+            use base64::{Engine as _, engine::general_purpose::STANDARD};
+            use ed25519_dalek::{Signer, SigningKey};
+
+            let secret: [u8; 32] = rand::random();
+            let signing_key = SigningKey::from_bytes(&secret);
+            let manifest = format!(
+                r#"{{
+                    "manifest_version": 1,
+                    "key_id": "test-d01-key",
+                    "product": "SPLogbook",
+                    "version": "{version}",
+                    "channel": "stable",
+                    "minimum_updater_version": "1.1.0",
+                    "commit": "0000000000000000000000000000000000000000",
+                    "assets": [
+                        {{
+                            "platform": "windows",
+                            "arch": "x86_64",
+                            "package_type": "zip",
+                            "filename": "SPLogbook-Windows-x64.zip",
+                            "size": 1000,
+                            "sha256": "0000000000000000000000000000000000000000000000000000000000000001"
+                        }}
+                    ]
+                }}"#
+            );
+            let signature = STANDARD.encode(signing_key.sign(manifest.as_bytes()).to_bytes());
+            let keys = [TrustedKey {
+                key_id: "test-d01-key",
+                public_key: signing_key.verifying_key().to_bytes(),
+                active: true,
+                min_version,
+                max_version,
+            }];
+            verify_manifest_signature_with_keys(manifest.as_bytes(), &signature, &keys, &[], &[])
+                .map(|(_, parsed)| parsed.version)
+        }
+
+        #[test]
+        fn d01_signed_manifest_key_ranges_compare_versions_numerically() {
+            // Zakres klucza 1.9.0..=1.14.0 obejmuje 1.10.0 (napisowo "1.10.0" < "1.9.0").
+            assert_eq!(
+                signed_manifest("1.10.0", Some("1.9.0"), Some("1.14.0")).unwrap(),
+                "1.10.0"
+            );
+            // Klucz ograniczony do 1.9.9 nie może podpisać 1.10.0 (napisowo przeszłoby).
+            assert!(matches!(
+                signed_manifest("1.10.0", None, Some("1.9.9")),
+                Err(UpdaterError::VersionTooNew(_))
+            ));
+            // Klucz od 1.10.0 nie podpisuje 1.9.9 (napisowo przeszłoby).
+            assert!(matches!(
+                signed_manifest("1.9.9", Some("1.10.0"), None),
+                Err(UpdaterError::VersionTooOld(_))
+            ));
+            // Klucz do 1.10.0 podpisuje 1.9.9 (napisowo zostałby odrzucony).
+            assert_eq!(
+                signed_manifest("1.9.9", None, Some("1.10.0")).unwrap(),
+                "1.9.9"
+            );
+            for version in SEQUENCE {
+                assert_eq!(
+                    signed_manifest(version, Some("1.4.0"), Some("2.0.0")).unwrap(),
+                    version
+                );
+            }
+
+            // Wersja z podpisanego manifestu przechodzi przez tę samą ochronę przed downgrade.
+            let offered = signed_manifest("1.10.0", Some("1.4.0"), None).unwrap();
+            assert!(verify_downgrade_protection(&offered, "1.9.9").is_ok());
+            let stale = signed_manifest("1.9.9", Some("1.4.0"), None).unwrap();
+            assert!(matches!(
+                verify_downgrade_protection(&stale, "1.10.0"),
+                Err(UpdaterError::DowngradeRejected(_))
+            ));
+        }
+    }
 }

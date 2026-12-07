@@ -66,9 +66,17 @@ fn rpm_version_translation_is_explicit_and_ordered() {
     let builder = read(BUILDER);
     assert!(builder.contains("RPM_VERSION=\"${BASE_VERSION}\""));
     assert!(builder.contains("RPM_RELEASE=\"0.1.${PRERELEASE}\""));
-    assert!(builder.contains("vercmp_is \"${CURRENT_EVR}\" \"1.4.0-1\" 12"));
-    assert!(builder.contains("vercmp_is \"${CURRENT_EVR}\" \"1.4.0-0.1.alpha.0\" 11"));
-    assert!(builder.contains("vercmp_is \"${CURRENT_EVR}\" \"1.4.0-0.1.alpha.2\" 12"));
+    // STAGE-V141 #9: kolejność względem bazowej wersji tej kompilacji, nie stałej 1.4.0.
+    assert!(builder.contains("vercmp_is \"${CURRENT_EVR}\" \"${BASE_VERSION}-1\" 12"));
+    assert!(builder.contains("vercmp_is \"${CURRENT_EVR}\" \"${BASE_VERSION}-0.1.alpha.0\" 11"));
+    assert!(builder.contains("vercmp_is \"${CURRENT_EVR}\" \"${BASE_VERSION}-0.1.alpha.2\" 12"));
+    assert!(
+        !builder.contains("vercmp_is \"${CURRENT_EVR}\" \"1.4.0"),
+        "the builder must not pin the ordering to 1.4.0"
+    );
+    // D-01: natywny dowód rpmdev-vercmp dla dwucyfrowego minor.
+    assert!(builder.contains("vercmp_is \"1.10.0-1\" \"1.9.9-1\" 11"));
+    assert!(builder.contains("vercmp_is \"1.10.0-0.1.rc.1\" \"1.10.0-1\" 12"));
     assert!(builder.contains("an epoch is not allowed"));
     assert!(!builder.contains("%{?dist}"));
 }
@@ -531,7 +539,7 @@ fn rpm_stable_version_ordering_is_asserted_by_builder_and_verifier() {
     // Stabilna wersja: Release `1`, a prerelease `0.1.alpha.*` sortuje się przed nią.
     assert!(builder.contains("RPM_RELEASE=\"1\""));
     assert!(builder.contains("[0-9]*.[0-9]*.[0-9]*) ;;"));
-    assert!(builder.contains("vercmp_is \"${CURRENT_EVR}\" \"1.4.0-0.1.alpha.2\" 11"));
+    assert!(builder.contains("vercmp_is \"${CURRENT_EVR}\" \"${BASE_VERSION}-0.1.alpha.2\" 11"));
 
     let verifier = read(VERIFIER);
     assert!(verifier.contains("EXPECTED_RPM_RELEASE:-1}"));
