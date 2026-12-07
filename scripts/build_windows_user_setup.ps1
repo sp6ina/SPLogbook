@@ -140,6 +140,16 @@ try {
     if ($forbiddenFiles) {
         throw "BLOKER: Wykryto zakazane pliki w stagingu: $($forbiddenFiles | Select-Object -ExpandProperty FullName)"
     }
+
+    # D-35 (STAGE-V141 #7): instalator zawiera wylacznie binarki SPLogbooka - zadnej
+    # biblioteki ani obcego programu (wyjatek Hamlib dotyczy tylko Portable ZIP).
+    $foreignBinaries = Get-ChildItem -Path $stagingDir -Recurse -File | Where-Object {
+        $_.Name -match '\.(dll|so|dylib|ocx|sys)$' -or
+        ($_.Name -match '\.exe$' -and $_.Name -notin @('SPLogbook.exe', 'splogbook-updater.exe'))
+    }
+    if ($foreignBinaries) {
+        throw "BLOKER: D-35 - instalator nie moze zawierac bibliotek ani obcych programow: $($foreignBinaries.FullName -join ', ')"
+    }
     Write-Host "[OK] Staging zweryfikowany pod katem allowlisty i braku sekretow."
 
     # 7. Przygotowanie katalogu wyjsciowego

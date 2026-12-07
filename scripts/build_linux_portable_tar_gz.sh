@@ -198,6 +198,12 @@ if [[ -n "${BUNDLED_HAMLIB}" ]]; then
     echo "BLOKER: Wykryto bundlowany Hamlib (D-26): ${BUNDLED_HAMLIB}" >&2
     exit 1
 fi
+# D-35: żadnej biblioteki współdzielonej — tylko binarki SPLogbooka.
+BUNDLED_LIBRARIES="$(find "${ARCHIVE_PAYLOAD_DIR}" -type f \( -name '*.so' -o -name '*.so.*' -o -name '*.dll' -o -name '*.dylib' \) -print)"
+if [[ -n "${BUNDLED_LIBRARIES}" ]]; then
+    echo "BLOKER: Wykryto bundlowaną bibliotekę (D-35): ${BUNDLED_LIBRARIES}" >&2
+    exit 1
+fi
 
 # 11. Ustawienie jawnych uprawnień POSIX
 chmod 0755 "${ARCHIVE_PAYLOAD_DIR}"

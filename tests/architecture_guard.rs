@@ -1,0 +1,1249 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Mariusz Woźniak (SP6INA)
+
+//! STAGE-V141 #7 — strażniki architektury uruchamiane w zwykłym `cargo test`:
+//!
+//! * „ratchet” `.lock()` w `src/gui/**` (roadmapa v3 §5.4, §8.1) — liczba wywołań w kodzie
+//!   produkcyjnym może tylko maleć; osobny limit dla `log_db.lock()`;
+//! * granice modułów (D-29, §8.5) — zakazane odwołania między warstwami z jawną listą
+//!   istniejących wyjątków, która może tylko maleć (decyzja OWNER 2026-12-07);
+//! * „bez nowego C” (D-35, §8.3) — drzewo zależności celów Linux i Windows (`cargo tree
+//!   --locked --offline`, bez zainstalowanych targetów) oraz konfiguracja paczek.
+//!
+//! Skaner pomija komentarze, literały tekstowe/znakowe, elementy `#[cfg(test)]` i moduły
+//! testowe, zachowując numery linii, więc każde naruszenie jest raportowane jako `plik:linia`.
+//! Zmiana limitów i list wyjątków — wyłącznie decyzją OWNER.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+// =============================================================================================
+// Skaner kodu źródłowego
+// =============================================================================================
+
+mod scan {
+    use std::path::{Path, PathBuf};
+
+    fn is_ident_char(c: char) -> bool {
+        c.is_alphanumeric() || c == '_'
+    }
+
+    fn blank(out: &mut [char], from: usize, to: usize) {
+        for slot in out.iter_mut().take(to).skip(from) {
+            if *slot != '\n' {
+                *slot = ' ';
+            }
+        }
+    }
+
+    /// Zastępuje komentarze oraz literały tekstowe i znakowe spacjami (znaki nowej linii
+    /// zostają, więc numery linii się nie zmieniają). Czasy życia (`'a`) zostają.
+    pub fn blank_comments_and_literals(src: &str) -> String {
+        let chars: Vec<char> = src.chars().collect();
+        let mut out = chars.clone();
+        let n = chars.len();
+        let at = |k: usize| chars.get(k).copied().unwrap_or('\0');
+        let mut i = 0;
+        while i < n {
+            let c = chars[i];
+            let prev = if i == 0 { '\0' } else { chars[i - 1] };
+            if c == '/' && at(i + 1) == '/' {
+                let start = i;
+                while i < n && chars[i] != '\n' {
+                    i += 1;
+                }
+                blank(&mut out, start, i);
+            } else if c == '/' && at(i + 1) == '*' {
+                let start = i;
+                let mut depth = 0usize;
+                while i < n {
+                    if chars[i] == '/' && at(i + 1) == '*' {
+                        depth += 1;
+                        i += 2;
+                    } else if chars[i] == '*' && at(i + 1) == '/' {
+                        depth -= 1;
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                blank(&mut out, start, i);
+            } else if (c == 'r' || ((c == 'b' || c == 'c') && at(i + 1) == 'r'))
+                && !is_ident_char(prev)
+            {
+                // Surowy literał: r"…", r#"…"#, br"…", cr"…".
+                let mut j = if c == 'r' { i + 1 } else { i + 2 };
+                let mut hashes = 0;
+                while at(j) == '#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if at(j) == '"' {
+                    let start = i;
+                    j += 1;
+                    while j < n {
+                        if chars[j] == '"' && (1..=hashes).all(|h| at(j + h) == '#') {
+                            j += 1 + hashes;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    blank(&mut out, start, j.min(n));
+                    i = j;
+                } else {
+                    i += 1;
+                }
+            } else if c == '"' {
+                let start = i;
+                i += 1;
+                while i < n && chars[i] != '"' {
+                    if chars[i] == '\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                i += 1;
+                blank(&mut out, start, i.min(n));
+            } else if c == '\'' {
+                if at(i + 1) == '\\' {
+                    // '\n', '\'', '\u{1F600}'
+                    let start = i;
+                    let mut j = i + 3;
+                    while j < n && chars[j] != '\'' && chars[j] != '\n' {
+                        j += 1;
+                    }
+                    blank(&mut out, start, (j + 1).min(n));
+                    i = j + 1;
+                } else if at(i + 2) == '\'' && at(i + 1) != '\'' {
+                    blank(&mut out, i, i + 3);
+                    i += 3;
+                } else {
+                    i += 1; // czas życia
+                }
+            } else {
+                i += 1;
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// Koniec atrybutu wyłącznie testowego zaczynającego się w `at` (`#[cfg(test)]`,
+    /// `#[cfg(all(test, …))]`). `#[cfg(any(…, test))]` nie jest wyłącznie testowy.
+    fn test_only_attribute(code: &[char], at: usize) -> Option<usize> {
+        for prefix in ["#[cfg(test)]", "#[cfg(all(test,"] {
+            let pattern: Vec<char> = prefix.chars().collect();
+            if code.len() >= at + pattern.len() && code[at..at + pattern.len()] == pattern[..] {
+                let mut depth = 0i32;
+                for (k, c) in code.iter().enumerate().skip(at + 1) {
+                    match c {
+                        '[' | '(' => depth += 1,
+                        ')' => depth -= 1,
+                        ']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return Some(k + 1);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Koniec elementu po atrybucie: `;` albo zamykająca klamra pierwszego bloku.
+    fn item_end(code: &[char], from: usize) -> usize {
+        let mut k = from;
+        while k < code.len() {
+            match code[k] {
+                ';' => return k + 1,
+                '{' => {
+                    let mut depth = 0i32;
+                    while k < code.len() {
+                        match code[k] {
+                            '{' => depth += 1,
+                            '}' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    return k + 1;
+                                }
+                            }
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    return code.len();
+                }
+                _ => k += 1,
+            }
+        }
+        code.len()
+    }
+
+    /// Kod produkcyjny: bez komentarzy, literałów i elementów wyłącznie testowych. Zwraca też
+    /// oryginalne teksty usuniętych elementów (do rozpoznania modułów testowych `mod x;`).
+    pub fn production_code(src: &str) -> (String, Vec<String>) {
+        let blanked: Vec<char> = blank_comments_and_literals(src).chars().collect();
+        let original: Vec<char> = src.chars().collect();
+        let mut out = blanked.clone();
+        let mut removed = Vec::new();
+        let mut i = 0;
+        while i < blanked.len() {
+            if blanked[i] == '#'
+                && let Some(attr_end) = test_only_attribute(&blanked, i)
+            {
+                let end = item_end(&blanked, attr_end);
+                removed.push(original[i..end].iter().collect());
+                blank(&mut out, i, end);
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+        (out.into_iter().collect(), removed)
+    }
+
+    /// Pliki modułów zadeklarowanych jako testowe (`#[cfg(test)] mod x;`, także z `#[path]`).
+    pub fn test_module_files(file: &Path, removed_items: &[String]) -> Vec<PathBuf> {
+        let dir = file.parent().unwrap_or(Path::new("."));
+        let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let child_dir = if matches!(stem, "mod" | "lib" | "main") {
+            dir.to_path_buf()
+        } else {
+            dir.join(stem)
+        };
+        let mut files = Vec::new();
+        for item in removed_items {
+            let flat = item.split_whitespace().collect::<Vec<_>>().join(" ");
+            let Some(name) = flat
+                .split("mod ")
+                .nth(1)
+                .and_then(|rest| rest.strip_suffix(';'))
+                .map(str::trim)
+                .filter(|name| !name.is_empty() && name.chars().all(is_ident_char))
+            else {
+                continue;
+            };
+            if let Some(path) = flat
+                .split("#[path = \"")
+                .nth(1)
+                .and_then(|rest| rest.split('"').next())
+            {
+                files.push(dir.join(path));
+            } else {
+                files.push(child_dir.join(format!("{name}.rs")));
+                files.push(child_dir.join(name));
+            }
+        }
+        files
+    }
+
+    /// Numer linii (od 1) pozycji `byte`.
+    pub fn line_of(code: &str, byte: usize) -> usize {
+        code[..byte].matches('\n').count() + 1
+    }
+
+    /// Wywołania `.lock()` (dopuszczalne białe znaki i łańcuchy w wielu liniach):
+    /// (linia, czy na `log_db`).
+    pub fn lock_calls(code: &str) -> Vec<(usize, bool)> {
+        let bytes = code.as_bytes();
+        let mut calls = Vec::new();
+        let mut search = 0;
+        while let Some(found) = code[search..].find("lock") {
+            let at = search + found;
+            search = at + 4;
+            let mut before = at;
+            while before > 0 && bytes[before - 1].is_ascii_whitespace() {
+                before -= 1;
+            }
+            if before == 0 || bytes[before - 1] != b'.' {
+                continue;
+            }
+            if bytes
+                .get(at + 4)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            {
+                continue;
+            }
+            let rest = code[at + 4..].trim_start();
+            if !rest.starts_with('(') || !rest[1..].trim_start().starts_with(')') {
+                continue;
+            }
+            let mut end = before - 1;
+            while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+                end -= 1;
+            }
+            let mut start = end;
+            while start > 0
+                && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_')
+            {
+                start -= 1;
+            }
+            calls.push((line_of(code, at), &code[start..end] == "log_db"));
+        }
+        calls
+    }
+
+    /// Początek ścieżki: do dwóch segmentów `a::b` (bez `{`, typów generycznych itd.).
+    fn leading_segments(path: &str) -> Vec<String> {
+        let mut segments = Vec::new();
+        let mut rest = path.trim_start();
+        while segments.len() < 2 {
+            let name: String = rest.chars().take_while(|c| is_ident_char(*c)).collect();
+            if name.is_empty() {
+                break;
+            }
+            rest = rest[name.len()..].trim_start();
+            segments.push(name);
+            match rest.strip_prefix("::") {
+                Some(next) => rest = next.trim_start(),
+                None => break,
+            }
+        }
+        segments
+    }
+
+    /// Odwołania `crate::a::b` i `crate::{a::b, c}`: (linia, segmenty po `crate::`, najwyżej 2).
+    pub fn crate_paths(code: &str) -> Vec<(usize, Vec<String>)> {
+        let mut found = Vec::new();
+        let mut search = 0;
+        while let Some(pos) = code[search..].find("crate") {
+            let at = search + pos;
+            search = at + 5;
+            let prev = code[..at].chars().next_back().unwrap_or(' ');
+            if is_ident_char(prev) || prev == '$' || code[at + 5..].starts_with(is_ident_char) {
+                continue;
+            }
+            let Some(rest) = code[at + 5..].trim_start().strip_prefix("::") else {
+                continue;
+            };
+            let rest = rest.trim_start();
+            let line = line_of(code, at);
+            if let Some(group) = rest.strip_prefix('{') {
+                let mut depth = 0i32;
+                let mut item = String::new();
+                for c in group.chars() {
+                    match c {
+                        '{' => {
+                            depth += 1;
+                            item.push(c);
+                        }
+                        '}' if depth == 0 => break,
+                        '}' => {
+                            depth -= 1;
+                            item.push(c);
+                        }
+                        ',' if depth == 0 => {
+                            let segments = leading_segments(&item);
+                            if !segments.is_empty() {
+                                found.push((line, segments));
+                            }
+                            item.clear();
+                        }
+                        _ => item.push(c),
+                    }
+                }
+                let segments = leading_segments(&item);
+                if !segments.is_empty() {
+                    found.push((line, segments));
+                }
+            } else {
+                let segments = leading_segments(rest);
+                if !segments.is_empty() {
+                    found.push((line, segments));
+                }
+            }
+        }
+        found
+    }
+
+    /// Ścieżki zewnętrznych crate'ów zaczynające się od nazwy spełniającej `matches`
+    /// (`name::…` albo `use name`), z pominięciem `x::name`: (linia, nazwa).
+    pub fn external_paths(code: &str, matches: impl Fn(&str) -> bool) -> Vec<(usize, String)> {
+        let bytes = code.as_bytes();
+        let mut found = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let word = &code[start..i];
+                let before = code[..start].trim_end();
+                let after = code[i..].trim_start();
+                let in_use =
+                    before.ends_with("use") && !before[..before.len() - 3].ends_with(is_ident_char);
+                if matches(word) && !before.ends_with("::") && (after.starts_with("::") || in_use) {
+                    found.push((line_of(code, start), word.to_string()));
+                }
+            } else {
+                i += 1;
+            }
+        }
+        found
+    }
+}
+
+// =============================================================================================
+// Pliki produkcyjne
+// =============================================================================================
+
+/// Plik produkcyjny po usunięciu kodu testowego.
+struct SourceFile {
+    /// Ścieżka względna z `/`, np. `src/gui/app.rs`.
+    path: String,
+    code: String,
+}
+
+fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            rs_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+/// Pliki produkcyjne `src/**`: bez `*_tests.rs`, `tests.rs` i modułów zadeklarowanych jako
+/// `#[cfg(test)]`; w każdym pliku usunięte elementy `#[cfg(test)]`.
+fn production_sources() -> Vec<SourceFile> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rs_files(&root.join("src"), &mut files);
+    files.sort();
+    let mut parsed: Vec<(PathBuf, String)> = Vec::new();
+    let mut test_only: Vec<PathBuf> = Vec::new();
+    for file in &files {
+        let src =
+            std::fs::read_to_string(file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+        let (code, removed) = scan::production_code(&src);
+        test_only.extend(scan::test_module_files(file, &removed));
+        parsed.push((file.clone(), code));
+    }
+    parsed
+        .into_iter()
+        .filter(|(file, _)| {
+            let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            !name.ends_with("_tests.rs")
+                && name != "tests.rs"
+                && !test_only.iter().any(|t| file == t || file.starts_with(t))
+        })
+        .map(|(file, code)| SourceFile {
+            path: file
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/"),
+            code,
+        })
+        .collect()
+}
+
+/// Ratchet: tyle samo albo mniej. Mniej wymaga obniżenia limitu (inaczej zapas pozwoliłby
+/// po cichu wrócić do starego stanu).
+fn ratchet(name: &str, sites: &[String], limit: usize) -> Result<(), String> {
+    use std::cmp::Ordering;
+    match sites.len().cmp(&limit) {
+        Ordering::Equal => Ok(()),
+        Ordering::Greater => Err(format!(
+            "{name}: {} > {limit} (ratchet — the count may only fall). All sites:\n{}",
+            sites.len(),
+            sites.join("\n")
+        )),
+        Ordering::Less => Err(format!(
+            "{name}: {} < {limit} — good, now lower the limit to {} in tests/architecture_guard.rs",
+            sites.len(),
+            sites.len()
+        )),
+    }
+}
+
+// =============================================================================================
+// 1. Ratchet `.lock()` w GUI (§5.4, §8.1)
+// =============================================================================================
+
+/// Produkcyjne `.lock()` w `src/gui/**` (stan 2026-12-07, po bramce #6 `v1.4.1`).
+const GUI_LOCK_LIMIT: usize = 90;
+/// W tym `log_db.lock()` — przed `1.5` (`DbHandle`) nie może dojść żaden nowy.
+const GUI_LOG_DB_LOCK_LIMIT: usize = 38;
+
+fn gui_lock_sites(sources: &[SourceFile]) -> (Vec<String>, Vec<String>) {
+    let mut all = Vec::new();
+    let mut log_db = Vec::new();
+    for file in sources.iter().filter(|f| f.path.starts_with("src/gui/")) {
+        for (line, is_log_db) in scan::lock_calls(&file.code) {
+            let site = format!("{}:{line}", file.path);
+            if is_log_db {
+                log_db.push(site.clone());
+            }
+            all.push(site);
+        }
+    }
+    (all, log_db)
+}
+
+#[test]
+fn v141_gui_lock_ratchet() {
+    let sources = production_sources();
+    let (all, log_db) = gui_lock_sites(&sources);
+    let mut errors = Vec::new();
+    if let Err(e) = ratchet("src/gui `.lock()`", &all, GUI_LOCK_LIMIT) {
+        errors.push(e);
+    }
+    if let Err(e) = ratchet("src/gui `log_db.lock()`", &log_db, GUI_LOG_DB_LOCK_LIMIT) {
+        errors.push(e);
+    }
+    assert!(errors.is_empty(), "{}", errors.join("\n\n"));
+}
+
+// =============================================================================================
+// 2. Granice modułów (D-29, §8.5)
+// =============================================================================================
+
+/// Odwołanie naruszające granicę: plik, linia, klucz (`crate::a::b` albo nazwa crate'u).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BoundaryViolation {
+    file: String,
+    line: usize,
+    key: String,
+}
+
+/// Naruszenia granic modułów w jednym pliku produkcyjnym.
+fn boundary_violations(path: &str, code: &str) -> Vec<BoundaryViolation> {
+    let area = path
+        .strip_prefix("src/")
+        .and_then(|p| p.split('/').next())
+        .unwrap_or("");
+    let area = area.strip_suffix(".rs").unwrap_or(area);
+    let forbidden_crate_modules: &[&str] = match area {
+        "core" => &["gui", "cat", "cloud", "sync"],
+        "cat" | "sync" | "cluster" | "digital" | "cloud" | "api" | "plugins" => &["gui"],
+        _ => &[],
+    };
+    let mut violations = Vec::new();
+    for (line, segments) in scan::crate_paths(code) {
+        if forbidden_crate_modules.contains(&segments[0].as_str()) {
+            violations.push(BoundaryViolation {
+                file: path.to_string(),
+                line,
+                key: format!("crate::{}", segments.join("::")),
+            });
+        }
+    }
+    let external: &dyn Fn(&str) -> bool = match area {
+        "core" => &|w: &str| w == "eframe" || w.starts_with("egui"),
+        "gui" => &|w: &str| w == "rusqlite",
+        _ => &|_: &str| false,
+    };
+    for (line, name) in scan::external_paths(code, external) {
+        violations.push(BoundaryViolation {
+            file: path.to_string(),
+            line,
+            key: name,
+        });
+    }
+    violations
+}
+
+/// Istniejące naruszenia (stan 2026-12-07) — lista może tylko maleć i musi odpowiadać
+/// kodowi dokładnie (wyjątek, którego już nie ma, trzeba usunąć). Sprzątanie w `1.5`.
+///
+/// * 3 wyjątki z roadmapy v3 §8.5 (`core → cat`, konfiguracja CAT/CW),
+/// * 10 kolejnych wykrytych przez ten strażnik — zaakceptowane decyzją OWNER 2026-12-07:
+///   `core → cloud` (7) i `gui → rusqlite` (3, zniknie z `DbHandle` w `1.5`).
+const D29_EXCEPTIONS: &[(&str, &str)] = &[
+    // §8.5 (1): CwKeyerSettings w konfiguracji stacji.
+    ("src/core/station.rs", "crate::cat::cw_keyer"),
+    // §8.5 (2) + (3): CatStationConfig i migrate_legacy_cat_config.
+    ("src/core/station.rs", "crate::cat::config"),
+    // §8.5 (3): migrate_legacy_cat_config.
+    ("src/core/credentials.rs", "crate::cat::config"),
+    // Wykryte 2026-12-07 (OWNER: ratchet).
+    ("src/core/backup.rs", "crate::cloud::updater"),
+    ("src/core/callbook.rs", "crate::cloud::hamqth"),
+    ("src/core/callbook.rs", "crate::cloud::qrz"),
+    ("src/core/database/qsl.rs", "crate::cloud::lotw"),
+    (
+        "src/core/database/upload_checkpoint.rs",
+        "crate::cloud::upload_checkpoint",
+    ),
+    (
+        "src/core/database/upload_checkpoint.rs",
+        "crate::cloud::upload_plan",
+    ),
+    (
+        "src/core/database/upload_selection.rs",
+        "crate::cloud::upload_plan",
+    ),
+    ("src/gui/advanced_filter.rs", "rusqlite"),
+    ("src/gui/app_backup.rs", "rusqlite"),
+    ("src/gui/app_files.rs", "rusqlite"),
+];
+
+/// Porównanie naruszeń z listą wyjątków: nowe naruszenia (z liniami) i nieaktualne wyjątki.
+fn compare_with_exceptions(
+    violations: &[BoundaryViolation],
+    exceptions: &[(&str, &str)],
+) -> Result<(), String> {
+    let allowed: BTreeSet<(&str, &str)> = exceptions.iter().copied().collect();
+    let mut found: BTreeMap<(&str, &str), Vec<usize>> = BTreeMap::new();
+    for v in violations {
+        found
+            .entry((v.file.as_str(), v.key.as_str()))
+            .or_default()
+            .push(v.line);
+    }
+    let mut errors = Vec::new();
+    for ((file, key), lines) in &found {
+        if !allowed.contains(&(*file, *key)) {
+            for line in lines {
+                errors.push(format!("new boundary violation {file}:{line} -> {key}"));
+            }
+        }
+    }
+    for (file, key) in &allowed {
+        if !found.contains_key(&(*file, *key)) {
+            errors.push(format!(
+                "exception ({file}, {key}) no longer occurs — remove it from D29_EXCEPTIONS"
+            ));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n"))
+    }
+}
+
+#[test]
+fn v141_module_boundaries_d29() {
+    let sources = production_sources();
+    let violations: Vec<BoundaryViolation> = sources
+        .iter()
+        .flat_map(|f| boundary_violations(&f.path, &f.code))
+        .collect();
+    if let Err(report) = compare_with_exceptions(&violations, D29_EXCEPTIONS) {
+        panic!("D-29 module boundaries:\n{report}");
+    }
+    // Lista nie może urosnąć bez decyzji OWNER (stan 2026-12-07).
+    assert_eq!(D29_EXCEPTIONS.len(), 13);
+}
+
+// =============================================================================================
+// 3. „Bez nowego C” (D-35, §8.3)
+// =============================================================================================
+
+/// Drzewo zależności jednego celu.
+#[derive(Debug, Default)]
+struct DepTree {
+    /// Pakiet → włączone feature'y.
+    features: BTreeMap<String, BTreeSet<String>>,
+    /// Krawędzie rodzic → dziecko (zależności normalne i budowania).
+    edges: BTreeSet<(String, String)>,
+}
+
+impl DepTree {
+    fn has(&self, name: &str) -> bool {
+        self.features.contains_key(name)
+    }
+
+    fn dependents_of(&self, name: &str) -> BTreeSet<String> {
+        self.edges
+            .iter()
+            .filter(|(_, child)| child == name)
+            .map(|(parent, _)| parent.clone())
+            .collect()
+    }
+}
+
+/// Wynik `cargo tree --prefix depth --format "{p}|{f}"`.
+fn parse_cargo_tree(text: &str) -> DepTree {
+    let mut tree = DepTree::default();
+    let mut stack: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let digits: String = line.chars().take_while(char::is_ascii_digit).collect();
+        let Ok(depth) = digits.parse::<usize>() else {
+            continue;
+        };
+        let rest = &line[digits.len()..];
+        let (package, features) = rest.split_once('|').unwrap_or((rest, ""));
+        let name = package.split_whitespace().next().unwrap_or("").to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let features = features.trim_end().trim_end_matches("(*)").trim();
+        let entry = tree.features.entry(name.clone()).or_default();
+        entry.extend(
+            features
+                .split(',')
+                .map(str::trim)
+                .filter(|f| !f.is_empty())
+                .map(str::to_string),
+        );
+        stack.truncate(depth);
+        if let Some(parent) = stack.last() {
+            tree.edges.insert((parent.clone(), name.clone()));
+        }
+        stack.push(name);
+    }
+    tree
+}
+
+fn cargo() -> std::process::Command {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+    let mut command = std::process::Command::new(cargo);
+    command.current_dir(env!("CARGO_MANIFEST_DIR"));
+    command
+}
+
+fn cargo_tree(target: &str) -> DepTree {
+    let output = cargo()
+        .args([
+            "tree",
+            "--locked",
+            "--offline",
+            "-e",
+            "normal,build",
+            "--target",
+            target,
+            "--prefix",
+            "depth",
+            "--format",
+            "{p}|{f}",
+        ])
+        .output()
+        .expect("cargo tree");
+    assert!(
+        output.status.success(),
+        "cargo tree --target {target} failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    parse_cargo_tree(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Pakiety z kluczem `links` w `Cargo.lock` (cargo metadata, offline).
+fn cargo_links() -> BTreeSet<String> {
+    let output = cargo()
+        .args(["metadata", "--locked", "--offline", "--format-version", "1"])
+        .output()
+        .expect("cargo metadata");
+    assert!(
+        output.status.success(),
+        "cargo metadata failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).expect("json");
+    metadata["packages"]
+        .as_array()
+        .expect("packages")
+        .iter()
+        .filter(|p| p["links"].is_string())
+        .filter_map(|p| p["name"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// Narzędzia, które kompilują C/C++ albo asembler w `build.rs`.
+const C_BUILD_TOOLS: &[&str] = &[
+    "cc",
+    "cmake",
+    "bindgen",
+    "cxx-build",
+    "nasm-rs",
+    "autotools",
+];
+/// Narzędzia wyszukujące biblioteki systemowe (bez kompilacji C).
+const SYSTEM_LIBRARY_PROBES: &[&str] = &["pkg-config", "vcpkg", "system-deps"];
+/// Nie mogą wrócić do aktywnego drzewa (§8.3).
+const FORBIDDEN_CRATES: &[&str] = &[
+    "ring",
+    "quinn",
+    "quinn-proto",
+    "quinn-udp",
+    "openssl",
+    "openssl-sys",
+    "bindgen",
+    "cxx",
+];
+/// Jedyne crate'y kompilujące C z naszego drzewa (D-24 SQLite, D-25 AWS-LC).
+const ALLOWED_C_CRATES: &[&str] = &["aws-lc-sys", "libsqlite3-sys"];
+
+/// Oczekiwany (dokładny) stan drzewa jednego celu — zmiana tylko decyzją OWNER.
+struct D35Expectation {
+    target: &'static str,
+    /// Narzędzie budowania C → crate'y, które go używają.
+    c_tool_dependents: &'static [(&'static str, &'static [&'static str])],
+    /// Sonda bibliotek systemowych → crate'y, które jej używają.
+    probe_dependents: &'static [(&'static str, &'static [&'static str])],
+    /// Wiązania (`*-sys`, `*-dl`) w drzewie.
+    bindings: &'static [&'static str],
+    /// Pakiety z kluczem `links` w drzewie.
+    links: &'static [&'static str],
+}
+
+/// Stan zmierzony 2026-12-07 (`cargo tree --locked --offline -e normal,build`).
+/// `wayland-backend` używa `cc` tylko z feature `log` (shim C) — strażnik pilnuje, że jest
+/// wyłączony; `cmake` jest narzędziem `aws-lc-sys`.
+const D35_EXPECTED: &[D35Expectation] = &[
+    D35Expectation {
+        target: "x86_64-unknown-linux-gnu",
+        c_tool_dependents: &[
+            (
+                "cc",
+                &["aws-lc-sys", "cmake", "libsqlite3-sys", "wayland-backend"],
+            ),
+            ("cmake", &["aws-lc-sys"]),
+        ],
+        probe_dependents: &[
+            (
+                "pkg-config",
+                &["alsa-sys", "libsqlite3-sys", "wayland-sys", "x11-dl"],
+            ),
+            ("vcpkg", &["libsqlite3-sys"]),
+        ],
+        bindings: &[
+            "alsa-sys",
+            "aws-lc-sys",
+            "libsqlite3-sys",
+            "linux-raw-sys",
+            "wayland-sys",
+            "x11-dl",
+            "xkbcommon-dl",
+        ],
+        links: &["alsa-sys", "aws-lc-rs", "aws-lc-sys", "libsqlite3-sys"],
+    },
+    D35Expectation {
+        target: "x86_64-pc-windows-msvc",
+        c_tool_dependents: &[
+            ("cc", &["aws-lc-sys", "cmake", "libsqlite3-sys"]),
+            ("cmake", &["aws-lc-sys"]),
+        ],
+        probe_dependents: &[
+            ("pkg-config", &["libsqlite3-sys"]),
+            ("vcpkg", &["libsqlite3-sys"]),
+        ],
+        bindings: &["aws-lc-sys", "libsqlite3-sys", "windows-sys"],
+        links: &["aws-lc-rs", "aws-lc-sys", "libsqlite3-sys"],
+    },
+];
+
+fn set(items: &[&str]) -> BTreeSet<String> {
+    items.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// Naruszenia D-35 dla jednego celu.
+fn d35_violations(
+    tree: &DepTree,
+    links: &BTreeSet<String>,
+    expect: &D35Expectation,
+) -> Vec<String> {
+    let target = expect.target;
+    let mut errors = Vec::new();
+    let mut compare = |what: &str, actual: BTreeSet<String>, expected: BTreeSet<String>| {
+        if actual != expected {
+            let added: Vec<_> = actual.difference(&expected).collect();
+            let removed: Vec<_> = expected.difference(&actual).collect();
+            errors.push(format!(
+                "[{target}] {what}: new {added:?}, gone {removed:?} (update only by OWNER decision)"
+            ));
+        }
+    };
+    for tool in C_BUILD_TOOLS {
+        let expected = expect
+            .c_tool_dependents
+            .iter()
+            .find(|(t, _)| t == tool)
+            .map_or_else(BTreeSet::new, |(_, deps)| set(deps));
+        compare(
+            &format!("crates building C with `{tool}`"),
+            tree.dependents_of(tool),
+            expected,
+        );
+    }
+    for probe in SYSTEM_LIBRARY_PROBES {
+        let expected = expect
+            .probe_dependents
+            .iter()
+            .find(|(t, _)| t == probe)
+            .map_or_else(BTreeSet::new, |(_, deps)| set(deps));
+        compare(
+            &format!("crates probing system libraries with `{probe}`"),
+            tree.dependents_of(probe),
+            expected,
+        );
+    }
+    let bindings: BTreeSet<String> = tree
+        .features
+        .keys()
+        .filter(|name| name.ends_with("-sys") || name.ends_with("-dl"))
+        .cloned()
+        .collect();
+    compare(
+        "system bindings (*-sys, *-dl)",
+        bindings,
+        set(expect.bindings),
+    );
+    let in_tree_links: BTreeSet<String> = links.iter().filter(|n| tree.has(n)).cloned().collect();
+    compare("crates with `links`", in_tree_links, set(expect.links));
+
+    for forbidden in FORBIDDEN_CRATES {
+        if tree.has(forbidden) {
+            errors.push(format!(
+                "[{target}] forbidden crate `{forbidden}` is in the tree"
+            ));
+        }
+    }
+    // Kompilacja C: wyłącznie D-24/D-25 (narzędzia i shim `wayland-backend` osobno).
+    let compiling: BTreeSet<String> = C_BUILD_TOOLS
+        .iter()
+        .flat_map(|tool| tree.dependents_of(tool))
+        .filter(|name| !C_BUILD_TOOLS.contains(&name.as_str()) && name != "wayland-backend")
+        .collect();
+    if compiling != set(ALLOWED_C_CRATES) {
+        errors.push(format!(
+            "[{target}] crates compiling C: {compiling:?}, allowed only {ALLOWED_C_CRATES:?}"
+        ));
+    }
+    if tree
+        .features
+        .get("wayland-backend")
+        .is_some_and(|f| f.contains("log"))
+    {
+        errors.push(format!(
+            "[{target}] wayland-backend feature `log` compiles a C shim"
+        ));
+    }
+    if tree
+        .features
+        .get("wayland-sys")
+        .is_some_and(|f| !f.contains("dlopen"))
+    {
+        errors.push(format!(
+            "[{target}] wayland-sys must load libwayland with `dlopen`"
+        ));
+    }
+    if !tree
+        .features
+        .get("libsqlite3-sys")
+        .is_some_and(|f| f.contains("bundled"))
+    {
+        errors.push(format!(
+            "[{target}] libsqlite3-sys must use the `bundled` SQLite (AGENTS.md §7)"
+        ));
+    }
+    errors
+}
+
+#[test]
+fn v141_no_new_c_dependencies_d35() {
+    let links = cargo_links();
+    let mut errors = Vec::new();
+    for expect in D35_EXPECTED {
+        let tree = cargo_tree(expect.target);
+        assert!(
+            tree.has("splogbook") && tree.features.len() > 100,
+            "[{}] cargo tree returned an unexpectedly small tree",
+            expect.target
+        );
+        errors.extend(d35_violations(&tree, &links, expect));
+    }
+    assert!(errors.is_empty(), "D-35:\n{}", errors.join("\n"));
+}
+
+fn read(path: &str) -> String {
+    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(path))
+        .unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+/// Paczki: Linux i instalatory Windows bez żadnej biblioteki; Windows Portable ZIP wyłącznie
+/// z zamkniętym zestawem Hamlib w `hamlib/bin/` (decyzja OWNER 2026-12-07).
+#[test]
+fn v141_packages_bundle_no_c_libraries_d35() {
+    for (script, needle) in [
+        (
+            "scripts/build_linux_portable_tar_gz.sh",
+            "Wykryto bundlowaną bibliotekę (D-35)",
+        ),
+        (
+            "scripts/verify_linux_deb.sh",
+            "no shared library may be bundled (D-35)",
+        ),
+        (
+            "scripts/verify_linux_rpm.sh",
+            "no shared library may be bundled (D-35)",
+        ),
+        (
+            "scripts/verify_appimage.sh",
+            "no shared library may be bundled (D-35)",
+        ),
+        (
+            "scripts/verify_linux_flatpak.sh",
+            "no shared library may be bundled (D-35)",
+        ),
+        (
+            "scripts/build_windows_user_setup.ps1",
+            "BLOKER: D-35 - instalator nie moze zawierac bibliotek ani obcych programow",
+        ),
+        (
+            "scripts/build_windows_msi.ps1",
+            "BLOKER: D-35 - instalator nie moze zawierac bibliotek ani obcych programow",
+        ),
+    ] {
+        assert!(
+            read(script).contains(needle),
+            "{script} must reject bundled libraries (D-35)"
+        );
+    }
+
+    let workflow = read(".github/workflows/build-and-release.yml");
+    assert!(workflow.contains("No shared library may be bundled in the Linux archive (D-35)"));
+    assert!(workflow.contains("Unexpected library in the portable ZIP (D-35)"));
+    assert!(
+        workflow.contains(r"$name -notmatch '^hamlib/bin/[^/]+\.dll$'"),
+        "the ZIP allows DLLs only in the closed hamlib/bin set"
+    );
+    assert!(
+        workflow.contains(
+            "$hamlibSha256 = \"8553BC6C5C6032E8DEBF99C017E98F58FED7E07E7C25D04815DC3E8BBE3304C7\""
+        ),
+        "the Hamlib set in the ZIP is closed by the pinned archive checksum"
+    );
+
+    // Instalatory Windows: lista plików bez bibliotek i bez Hamliba.
+    let inno = read("installer/windows/inno/SPLogbook.iss");
+    let mut msi = String::new();
+    for wxs in [
+        "installer/windows/msi/Components.wxs",
+        "installer/windows/msi/Directories.wxs",
+        "installer/windows/msi/Package.wxs",
+    ] {
+        msi.push_str(&read(wxs));
+    }
+    for (name, text) in [("Inno", &inno), ("MSI", &msi)] {
+        let lower = text.to_lowercase();
+        for forbidden in [".dll", ".so", "hamlib", "rigctld", "rotctld"] {
+            assert!(
+                !lower.contains(forbidden),
+                "{name} installer must not list `{forbidden}` (D-35)"
+            );
+        }
+    }
+}
+
+// =============================================================================================
+// Testy samych strażników (pozytywne i negatywne)
+// =============================================================================================
+
+#[test]
+fn scanner_ignores_comments_literals_and_test_code() {
+    let src = r##"
+// x.lock() w komentarzu
+/* blok /* zagnieżdżony */ y.lock() */
+fn real() {
+    let a = ".lock() w tekście";
+    let b = r#"crate::gui::X i z.lock()"#;
+    let c = '"';
+    let d: &'static str = "use crate::gui;";
+    state.lock().unwrap();
+}
+#[cfg(test)]
+mod tests {
+    fn t() { other.lock(); use crate::gui::SpLogApp; }
+}
+#[cfg(all(test, windows))]
+fn windows_test() { q.lock(); }
+#[cfg(any(windows, test))]
+fn shared() { kept.lock(); }
+"##;
+    let (code, removed) = scan::production_code(src);
+    let calls = scan::lock_calls(&code);
+    assert_eq!(calls.len(), 2, "{calls:?}\n{code}");
+    assert_eq!(calls[0].0, 9, "line numbers are preserved");
+    assert_eq!(calls[1].0, 18);
+    assert_eq!(removed.len(), 2);
+    assert!(scan::crate_paths(&code).is_empty(), "{code}");
+}
+
+#[test]
+fn scanner_finds_multi_line_log_db_locks() {
+    let code = "fn f() {\n    let db = self\n        .services\n        .log_db\n        .lock ( );\n    x.try_lock();\n    y.lock_api();\n    z.lock()\n}\n";
+    let calls = scan::lock_calls(code);
+    assert_eq!(calls, vec![(5, true), (8, false)]);
+}
+
+#[test]
+fn lock_ratchet_fails_on_growth_and_asks_to_lower_the_limit() {
+    let sites = vec!["src/gui/a.rs:1".to_string(), "src/gui/b.rs:7".to_string()];
+    assert!(ratchet("x", &sites, 2).is_ok());
+    let grown = ratchet("x", &sites, 1).unwrap_err();
+    assert!(
+        grown.contains("src/gui/a.rs:1") && grown.contains("src/gui/b.rs:7"),
+        "{grown}"
+    );
+    let shrunk = ratchet("x", &sites, 3).unwrap_err();
+    assert!(shrunk.contains("lower the limit to 2"), "{shrunk}");
+}
+
+#[test]
+fn boundary_scanner_catches_forbidden_imports_and_respects_areas() {
+    let core = "use crate::gui::SpLogApp;\nuse crate::{core::qso, cat::config::CatStationConfig};\nfn f() -> egui::Ui { todo!() }\nuse eframe;\nfn g() { my::egui::x(); $crate::gui::y(); }\n";
+    let found: Vec<(usize, String)> = boundary_violations("src/core/x.rs", core)
+        .into_iter()
+        .map(|v| (v.line, v.key))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            (1, "crate::gui::SpLogApp".to_string()),
+            (2, "crate::cat::config".to_string()),
+            (3, "egui".to_string()),
+            (4, "eframe".to_string()),
+        ]
+    );
+    assert_eq!(
+        boundary_violations(
+            "src/cloud/x.rs",
+            "use crate::gui::state;\nuse crate::core::qso;\n"
+        )
+        .len(),
+        1
+    );
+    assert!(boundary_violations("src/gui/x.rs", "use crate::cat::rig;\n").is_empty());
+    assert_eq!(
+        boundary_violations(
+            "src/gui/x.rs",
+            "fn f() -> rusqlite::Result<()> { todo!() }\n"
+        )[0]
+        .key,
+        "rusqlite"
+    );
+    // Komentarz i kod testowy nie są naruszeniem.
+    let (code, _) =
+        scan::production_code("// use crate::gui;\n#[cfg(test)]\nmod t { use crate::gui; }\n");
+    assert!(boundary_violations("src/core/x.rs", &code).is_empty());
+}
+
+#[test]
+fn boundary_exceptions_must_match_exactly() {
+    let violation = |file: &str, line, key: &str| BoundaryViolation {
+        file: file.to_string(),
+        line,
+        key: key.to_string(),
+    };
+    let exceptions = [("src/core/a.rs", "crate::cat::config")];
+    assert!(
+        compare_with_exceptions(
+            &[violation("src/core/a.rs", 3, "crate::cat::config")],
+            &exceptions
+        )
+        .is_ok()
+    );
+    let new = compare_with_exceptions(
+        &[
+            violation("src/core/a.rs", 3, "crate::cat::config"),
+            violation("src/core/b.rs", 9, "crate::gui::x"),
+        ],
+        &exceptions,
+    )
+    .unwrap_err();
+    assert!(new.contains("src/core/b.rs:9 -> crate::gui::x"), "{new}");
+    let stale = compare_with_exceptions(&[], &exceptions).unwrap_err();
+    assert!(stale.contains("no longer occurs"), "{stale}");
+}
+
+#[test]
+fn test_modules_are_found_from_their_declarations() {
+    let file = Path::new("src/core/reference/cty.rs");
+    let files = scan::test_module_files(
+        file,
+        &[
+            "#[cfg(test)]\nmod tests;".to_string(),
+            "#[cfg(test)]\n#[path = \"app_tests.rs\"]\nmod tests;".to_string(),
+            "#[cfg(test)]\nmod inline { fn x() {} }".to_string(),
+        ],
+    );
+    assert!(files.contains(&PathBuf::from("src/core/reference/cty/tests.rs")));
+    assert!(files.contains(&PathBuf::from("src/core/reference/app_tests.rs")));
+    assert_eq!(files.len(), 3, "{files:?}");
+}
+
+/// Syntetyczne drzewo zgodne z oczekiwaniem dla Windows.
+const CLEAN_WINDOWS_TREE: &str = "0splogbook v1.4.0 (C:\\x)|\n1rusqlite v0.37.0|bundled\n2libsqlite3-sys v0.39.1|bundled,cc,pkg-config,vcpkg\n3cc v1.5.1|\n3pkg-config v0.3.34|\n3vcpkg v0.2.15|\n1reqwest v0.13.0|rustls\n2aws-lc-rs v1.18.1|aws-lc-sys\n3aws-lc-sys v0.45.0|prebuilt-nasm\n4cc v1.5.1| (*)\n4cmake v0.1.58|\n5cc v1.5.1| (*)\n1windows-sys v0.61.2|\n";
+
+#[test]
+fn cargo_tree_parser_builds_edges_and_features() {
+    let tree = parse_cargo_tree(CLEAN_WINDOWS_TREE);
+    assert!(tree.has("splogbook"));
+    assert_eq!(
+        tree.dependents_of("cc"),
+        set(&["aws-lc-sys", "cmake", "libsqlite3-sys"])
+    );
+    assert!(tree.features["libsqlite3-sys"].contains("bundled"));
+    assert!(tree.features["aws-lc-sys"].contains("prebuilt-nasm"));
+    let links = set(&["aws-lc-rs", "aws-lc-sys", "libsqlite3-sys", "ring"]);
+    let windows = &D35_EXPECTED[1];
+    assert!(
+        d35_violations(&tree, &links, windows).is_empty(),
+        "{:?}",
+        d35_violations(&tree, &links, windows)
+    );
+}
+
+#[test]
+fn d35_catches_ring_new_c_crates_and_c_shims() {
+    let windows = &D35_EXPECTED[1];
+    let links = set(&["aws-lc-rs", "aws-lc-sys", "libsqlite3-sys", "ring"]);
+
+    // `ring` wraca do drzewa (np. przez rustls-webpki).
+    let with_ring =
+        format!("{CLEAN_WINDOWS_TREE}1rustls-webpki v0.103.0|\n2ring v0.17.14|\n3cc v1.5.1| (*)\n");
+    let errors = d35_violations(&parse_cargo_tree(&with_ring), &links, windows);
+    assert!(
+        errors.iter().any(|e| e.contains("forbidden crate `ring`")),
+        "{errors:?}"
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("crates with `links`")),
+        "{errors:?}"
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("crates compiling C")),
+        "{errors:?}"
+    );
+
+    // Nowy crate kompilujący C (`build.rs` z `cc`).
+    let new_c = format!("{CLEAN_WINDOWS_TREE}1zstd-sys v2.0.0|\n2cc v1.5.1| (*)\n");
+    let errors = d35_violations(&parse_cargo_tree(&new_c), &links, windows);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("crates building C with `cc`") && e.contains("zstd-sys")),
+        "{errors:?}"
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("system bindings")),
+        "{errors:?}"
+    );
+
+    // SQLite bez `bundled` (systemowa biblioteka — zakaz AGENTS.md §7).
+    let system_sqlite = CLEAN_WINDOWS_TREE.replace("bundled,cc,", "cc,");
+    let errors = d35_violations(&parse_cargo_tree(&system_sqlite), &links, windows);
+    assert!(errors.iter().any(|e| e.contains("bundled")), "{errors:?}");
+
+    // Linux: shim C `wayland-backend` z feature `log`.
+    let linux = &D35_EXPECTED[0];
+    let linux_tree = "0splogbook v1.4.0 (/x)|\n1wayland-backend v0.3.17|client_system,dlopen,log\n2cc v1.5.1|\n2wayland-sys v0.31.11|dlopen\n";
+    let errors = d35_violations(&parse_cargo_tree(linux_tree), &links, linux);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("feature `log` compiles a C shim")),
+        "{errors:?}"
+    );
+}

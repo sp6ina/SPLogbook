@@ -267,6 +267,9 @@ done
 BUNDLED_HAMLIB="$(find "${APPDIR}" \( -name 'libhamlib*' -o -name 'rigctld' -o -name 'rotctld' \
     -o -name 'HAMLIB_*' \) -print)"
 [ -z "${BUNDLED_HAMLIB}" ] || fail "the AppImage bundles Hamlib (D-26): ${BUNDLED_HAMLIB}"
+# D-35: no shared library of any kind; only the SPLogbook binaries are shipped.
+BUNDLED_LIBRARIES="$(find "${APPDIR}" -type f \( -name '*.so' -o -name '*.so.*' -o -name '*.dll' -o -name '*.dylib' \) -print)"
+[ -z "${BUNDLED_LIBRARIES}" ] || fail "no shared library may be bundled (D-35): ${BUNDLED_LIBRARIES}"
 BUNDLED_LOADER="$(find "${APPDIR}" -name 'ld-linux*' -o -name 'libc.so*' -o -name 'libm.so*' -o -name 'libgcc_s.so*' -o -name 'libstdc++.so*')"
 [ -z "${BUNDLED_LOADER}" ] || fail "the loader/glibc/libm/libgcc_s/libstdc++ must not be bundled: ${BUNDLED_LOADER}"
 pass "binaries are ELF64 x86-64 and no library is bundled (Hamlib from the distribution)"

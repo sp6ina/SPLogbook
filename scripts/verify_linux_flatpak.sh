@@ -506,6 +506,10 @@ grep -q "\"package_version\": \"${PRODUCT_VERSION}\"" "${MARKER}" || fail "marke
 if find "${DEPLOY_ROOT}" -name '*hamlib*' -print -quit | grep -q .; then
     fail "the bundle contains Hamlib binaries; the Flatpak contract is TCP-only"
 fi
+# D-35: no shared library of any kind; the runtime provides the system libraries.
+if find "${DEPLOY_ROOT}" -type f \( -name '*.so' -o -name '*.so.*' -o -name '*.dll' -o -name '*.dylib' \) -print -quit | grep -q .; then
+    fail "no shared library may be bundled (D-35)"
+fi
 if find "${DEPLOY_ROOT}" -name 'splogbook-updater' -print -quit | grep -q .; then
     fail "the bundle contains the self-update helper; Flatpak must be updated by flatpak"
 fi

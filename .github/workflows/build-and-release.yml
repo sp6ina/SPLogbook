@@ -123,6 +123,11 @@ jobs:
             echo "::error::Hamlib must not be bundled in the Linux archive (D-26): ${BUNDLED_HAMLIB}"
             exit 1
           fi
+          BUNDLED_LIBRARIES="$(find /tmp/audit-staging -type f \( -name '*.so' -o -name '*.so.*' -o -name '*.dll' -o -name '*.dylib' \) -print)"
+          if [ -n "${BUNDLED_LIBRARIES}" ]; then
+            echo "::error::No shared library may be bundled in the Linux archive (D-35): ${BUNDLED_LIBRARIES}"
+            exit 1
+          fi
           rm -rf /tmp/audit-staging
 
       - name: Upload Linux artifact
@@ -435,6 +440,14 @@ jobs:
           foreach ($name in $names) {
             if ($name -like "*.exe" -and $name -notmatch '^(SPLogbook\.exe|splogbook-updater\.exe|hamlib/bin/[^/]+\.exe)$') {
               throw "Unexpected executable in the portable ZIP: $name"
+            }
+            # D-35 (OWNER 2026-12-07): the only libraries allowed in the ZIP are the closed
+            # Hamlib 4.7.2 set in hamlib/bin/ (fixed by the pinned archive SHA-256).
+            if ($name -match '\.(dll|ocx|sys)$' -and $name -notmatch '^hamlib/bin/[^/]+\.dll$') {
+              throw "Unexpected library in the portable ZIP (D-35): $name"
+            }
+            if ($name -match '\.so(\.[0-9.]+)?$' -or $name -like "*.dylib") {
+              throw "Unexpected library in the portable ZIP (D-35): $name"
             }
           }
           Write-Host "[OK] Portable ZIP layout: $($names.Count) entries"

@@ -361,6 +361,9 @@ UNEXPECTED_OPT="$(find "${ROOT}/opt/SPLogbook" -mindepth 1 -maxdepth 1 -printf '
 BUNDLED_HAMLIB="$(find "${ROOT}" \( -name 'libhamlib*' -o -name 'rigctld' -o -name 'rotctld' \
     -o -name 'HAMLIB_*' \) -print)"
 [ -z "${BUNDLED_HAMLIB}" ] || fail "the package bundles Hamlib (D-26): ${BUNDLED_HAMLIB}"
+# D-35: no shared library of any kind; only the SPLogbook binaries are shipped.
+BUNDLED_LIBRARIES="$(find "${ROOT}" -type f \( -name '*.so' -o -name '*.so.*' -o -name '*.dll' -o -name '*.dylib' \) -print)"
+[ -z "${BUNDLED_LIBRARIES}" ] || fail "no shared library may be bundled (D-35): ${BUNDLED_LIBRARIES}"
 
 EXPECTED_USR_FILES="$(cat <<'EOF'
 usr/bin/splogbook
