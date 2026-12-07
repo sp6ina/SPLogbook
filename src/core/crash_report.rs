@@ -1,0 +1,625 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Mariusz Woźniak (SP6INA)
+
+//! Lokalne raporty awarii (D-36, STAGE-V141 #8).
+//!
+//! * **Hook paniki** zapisuje `crash_*.log` w katalogu danych użytkownika (`<dane>/crashes`),
+//!   nie obok pliku wykonywalnego (Program Files, `/opt`, AppImage i Flatpak są tylko do
+//!   odczytu). Hook nie bierze żadnej blokady aplikacji: najpierw bezpośredni zapis pliku,
+//!   potem stderr i log; ponowna panika w hooku (ten sam wątek) kończy się samym stderr.
+//! * **Raport** zawiera `BuildIdentity`, czas UTC, nazwę wątku, komunikat, miejsce z
+//!   `PanicHookInfo::location()` (działa mimo `strip = true`) i stos `{:#}` z adresami ramek
+//!   oraz adres kotwicy [`crash_anchor`] — razem z plikiem symboli z CI pozwala to
+//!   zsymbolizować stos offline (`scripts/symbolize_crash_report.py`). Ścieżka katalogu
+//!   domowego i nazwa użytkownika są zamazane, sekrety i dane lokalizacji usunięte.
+//! * **Znacznik sesji** (`session_active`) wykrywa zamknięcie bez hooka (OOM, zabicie
+//!   procesu, awaria natywna): przy następnym starcie powstaje raport `unclean_*.log`,
+//!   chyba że sesję wyjaśnia już świeży `crash_*.log`.
+//! * **Retencja:** najwyżej [`MAX_KEPT_REPORTS`] raportów. **Zero wysyłki sieciowej.**
+
+use crate::core::build_info::BuildIdentity;
+use crate::core::redact::{
+    LOCATION_KEYS, SPACED_SECRET_KEYS, redact_home, redact_keys, redact_sensitive_info,
+};
+use std::cell::Cell;
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// Podkatalog raportów w katalogu danych użytkownika.
+pub const CRASHES_SUBDIR: &str = "crashes";
+/// Znacznik trwającej sesji (usuwany przy czystym zamknięciu).
+pub const SESSION_MARKER_FILE: &str = "session_active";
+/// Najwięcej zachowanych raportów (najstarsze są usuwane przy starcie).
+pub const MAX_KEPT_REPORTS: usize = 20;
+/// Pełna nazwa symbolu kotwicy (dla skryptu symbolizacji).
+pub const ANCHOR_SYMBOL: &str = "splogbook::core::crash_report::crash_anchor";
+
+const PANIC_PREFIX: &str = "crash_";
+const UNCLEAN_PREFIX: &str = "unclean_";
+const REPORT_SUFFIX: &str = ".log";
+/// Raport obejrzany/odrzucony przez użytkownika (nie jest już proponowany przy starcie).
+const SEEN_SUFFIX: &str = ".seen.log";
+
+/// Funkcja-kotwica: jej adres w chwili awarii, porównany z adresem w pliku symboli, daje
+/// przesunięcie ładowania modułu (ASLR) potrzebne do symbolizacji adresów stosu.
+#[inline(never)]
+pub fn crash_anchor() -> u32 {
+    std::hint::black_box(0x5350_4C47)
+}
+
+/// Adres kotwicy w bieżącym procesie.
+pub fn anchor_address() -> usize {
+    crash_anchor as fn() -> u32 as usize
+}
+
+/// Zamazywanie danych osobistych w treści raportu.
+#[derive(Debug, Clone, Default)]
+pub struct Redactor {
+    homes: Vec<String>,
+    user: Option<String>,
+}
+
+impl Redactor {
+    pub fn new(homes: Vec<String>, user: Option<String>) -> Self {
+        Self { homes, user }
+    }
+
+    /// Katalog domowy i nazwa użytkownika z bieżącego środowiska (odczyt przy instalacji
+    /// hooka, nie w czasie paniki).
+    pub fn from_environment() -> Self {
+        let mut homes = Vec::new();
+        for var in ["HOME", "USERPROFILE"] {
+            if let Some(value) = std::env::var_os(var)
+                && let Some(value) = value.to_str()
+                && !value.trim().is_empty()
+            {
+                homes.push(value.trim().to_string());
+            }
+        }
+        let user = ["USERNAME", "USER", "LOGNAME"]
+            .iter()
+            .find_map(|var| std::env::var(var).ok())
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty());
+        Self { homes, user }
+    }
+
+    pub fn redact(&self, text: &str) -> String {
+        let text = redact_home(text, &self.homes, self.user.as_deref());
+        let text = redact_keys(&text, SPACED_SECRET_KEYS);
+        let text = redact_sensitive_info(&text);
+        redact_keys(&text, LOCATION_KEYS)
+    }
+}
+
+/// Dane z chwili paniki potrzebne do raportu.
+#[derive(Debug, Clone)]
+pub struct PanicDetails {
+    pub thread: String,
+    pub message: String,
+    pub location: Option<String>,
+    pub backtrace: String,
+    pub anchor_address: usize,
+}
+
+impl PanicDetails {
+    /// Zbiera szczegóły z informacji hooka (stos przechwytywany zawsze, niezależnie od
+    /// `RUST_BACKTRACE`).
+    pub fn capture(info: &std::panic::PanicHookInfo<'_>) -> Self {
+        let message = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "<non-string panic payload>".to_string());
+        Self {
+            thread: std::thread::current()
+                .name()
+                .unwrap_or("<unnamed>")
+                .to_string(),
+            message,
+            location: info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column())),
+            backtrace: format!("{:#}", std::backtrace::Backtrace::force_capture()),
+            anchor_address: anchor_address(),
+        }
+    }
+}
+
+/// Treść raportu paniki (już zredagowana).
+pub fn panic_report(
+    identity: &BuildIdentity,
+    details: &PanicDetails,
+    time_utc: &str,
+    redactor: &Redactor,
+) -> String {
+    let mut report = String::new();
+    let _ = writeln!(report, "SPLogbook crash report");
+    let _ = writeln!(report, "kind: panic");
+    write_identity(&mut report, identity, time_utc);
+    let _ = writeln!(report, "thread: {}", redactor.redact(&details.thread));
+    let _ = writeln!(report, "message: {}", redactor.redact(&details.message));
+    let _ = writeln!(
+        report,
+        "location: {}",
+        details
+            .location
+            .as_deref()
+            .map_or_else(|| "<unknown>".to_string(), |l| redactor.redact(l))
+    );
+    let _ = writeln!(report, "anchor_symbol: {ANCHOR_SYMBOL}");
+    let _ = writeln!(report, "anchor_address: {:#x}", details.anchor_address);
+    let _ = writeln!(report, "backtrace:");
+    let _ = writeln!(report, "{}", redactor.redact(&details.backtrace));
+    report
+}
+
+fn write_identity(report: &mut String, identity: &BuildIdentity, time_utc: &str) {
+    let _ = writeln!(report, "format: 1");
+    let _ = writeln!(report, "time_utc: {time_utc}");
+    let _ = writeln!(report, "version: {}", identity.package_version);
+    let _ = writeln!(
+        report,
+        "commit: {}{}",
+        identity.git_commit_hash,
+        if identity.git_dirty { " (dirty)" } else { "" }
+    );
+    let _ = writeln!(report, "profile: {}", identity.profile.as_str());
+    let _ = writeln!(report, "target: {}", identity.target_platform());
+}
+
+/// Bieżący czas UTC w formacie raportu i nazwy pliku.
+fn now_utc() -> (String, String) {
+    let now = jiff::Timestamp::now();
+    (
+        now.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+        now.strftime("%Y%m%dT%H%M%S%.3f")
+            .to_string()
+            .replace('.', "_"),
+    )
+}
+
+static REPORT_COUNTER: AtomicU32 = AtomicU32::new(0);
+
+/// Zapisuje raport jako nowy plik `<prefix><czas>_<pid>_<n>.log` (nigdy nie nadpisuje).
+fn write_report(dir: &Path, prefix: &str, stamp: &str, text: &str) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let n = REPORT_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!(
+        "{prefix}{stamp}_{}_{n}{REPORT_SUFFIX}",
+        std::process::id()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    Ok(path)
+}
+
+/// Konfiguracja hooka ustalona przy starcie (bez odczytów środowiska w czasie paniki).
+struct HookConfig {
+    dir: PathBuf,
+    redactor: Redactor,
+}
+
+static HOOK_CONFIG: OnceLock<HookConfig> = OnceLock::new();
+
+thread_local! {
+    /// Wątek jest w trakcie obsługi paniki (ochrona przed paniką w hooku).
+    static IN_HOOK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Instaluje hook paniki zapisujący raporty w `crash_dir`. Wołane raz przy starcie.
+pub fn install_panic_hook(crash_dir: PathBuf) {
+    // Inicjalizacja przed paniką: w hooku tylko odczyt gotowych wartości.
+    let _ = BuildIdentity::current();
+    let _ = anchor_address();
+    let _ = HOOK_CONFIG.set(HookConfig {
+        dir: crash_dir,
+        redactor: Redactor::from_environment(),
+    });
+    std::panic::set_hook(Box::new(panic_hook));
+}
+
+fn panic_hook(info: &std::panic::PanicHookInfo<'_>) {
+    let reentered = IN_HOOK.try_with(|flag| flag.replace(true)).unwrap_or(true);
+    if reentered {
+        let _ = writeln!(
+            std::io::stderr(),
+            "SPLogbook: panic while handling a panic: {info}"
+        );
+        return;
+    }
+    let mut written: Option<PathBuf> = None;
+    if let Some(config) = HOOK_CONFIG.get() {
+        let details = PanicDetails::capture(info);
+        let (time, stamp) = now_utc();
+        let report = panic_report(BuildIdentity::current(), &details, &time, &config.redactor);
+        // 1. Plik na dysk — zanim cokolwiek, co może trzymać blokadę (stderr, logger).
+        written = write_report(&config.dir, PANIC_PREFIX, &stamp, &report).ok();
+    }
+    // 2. Dopiero teraz stderr i log.
+    let where_ = written
+        .as_deref()
+        .map_or_else(|| "<not written>".to_string(), |p| p.display().to_string());
+    let _ = writeln!(
+        std::io::stderr(),
+        "SPLogbook: unexpected error: {info}\ncrash report: {where_}"
+    );
+    log::error!("panic: {info} (crash report: {where_})");
+    let _ = IN_HOOK.try_with(|flag| flag.set(false));
+}
+
+/// Raport czekający na decyzję użytkownika.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingReport {
+    pub path: PathBuf,
+    pub file_name: String,
+    /// `true` dla raportu nieczystego zamknięcia (bez paniki).
+    pub unclean: bool,
+}
+
+fn is_report_name(name: &str) -> bool {
+    (name.starts_with(PANIC_PREFIX) || name.starts_with(UNCLEAN_PREFIX))
+        && name.ends_with(REPORT_SUFFIX)
+}
+
+/// Część nazwy służąca do sortowania chronologicznego (czas po prefiksie).
+fn chronological_key(name: &str) -> &str {
+    name.strip_prefix(PANIC_PREFIX)
+        .or_else(|| name.strip_prefix(UNCLEAN_PREFIX))
+        .unwrap_or(name)
+}
+
+/// Raporty w katalogu (także obejrzane), od najstarszego.
+fn all_reports(dir: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut reports: Vec<(String, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.path().is_file())
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_string();
+            is_report_name(&name).then(|| (name, e.path()))
+        })
+        .collect();
+    reports.sort_by(|a, b| chronological_key(&a.0).cmp(chronological_key(&b.0)));
+    reports
+}
+
+/// Usuwa najstarsze raporty ponad `keep`. Zwraca liczbę usuniętych.
+pub fn enforce_retention(dir: &Path, keep: usize) -> usize {
+    let reports = all_reports(dir);
+    let excess = reports.len().saturating_sub(keep);
+    reports
+        .iter()
+        .take(excess)
+        .filter(|(_, path)| std::fs::remove_file(path).is_ok())
+        .count()
+}
+
+/// Raporty jeszcze nieobejrzane, od najnowszego.
+pub fn pending_reports(dir: &Path) -> Vec<PendingReport> {
+    let mut pending: Vec<PendingReport> = all_reports(dir)
+        .into_iter()
+        .filter(|(name, _)| !name.ends_with(SEEN_SUFFIX))
+        .map(|(file_name, path)| PendingReport {
+            unclean: file_name.starts_with(UNCLEAN_PREFIX),
+            path,
+            file_name,
+        })
+        .collect();
+    pending.reverse();
+    pending
+}
+
+/// Oznacza raport jako obejrzany (`x.log` → `x.seen.log`); nie wraca przy kolejnym starcie.
+pub fn acknowledge(report: &PendingReport) -> std::io::Result<PathBuf> {
+    let stem = report
+        .file_name
+        .strip_suffix(REPORT_SUFFIX)
+        .unwrap_or(&report.file_name);
+    let target = report.path.with_file_name(format!("{stem}{SEEN_SUFFIX}"));
+    std::fs::rename(&report.path, &target)?;
+    Ok(target)
+}
+
+/// Wynik rozpoczęcia sesji.
+#[derive(Debug)]
+pub struct SessionStart {
+    /// Raport nieczystego zamknięcia poprzedniej sesji (jeśli powstał).
+    pub unclean_report: Option<PathBuf>,
+    marker: PathBuf,
+}
+
+impl SessionStart {
+    /// Czyste zamknięcie: usuwa znacznik sesji. Nie jest wołane przy panice (`abort`) ani
+    /// przy zabiciu procesu, więc znacznik zostaje dla następnego startu.
+    pub fn end_clean(self) {
+        let _ = std::fs::remove_file(&self.marker);
+    }
+
+    pub fn marker_path(&self) -> &Path {
+        &self.marker
+    }
+}
+
+/// Rozpoczyna sesję: wykrywa nieczyste zamknięcie poprzedniej (pozostały znacznik bez
+/// świeższego `crash_*.log`), zapisuje nowy znacznik i stosuje retencję.
+pub fn begin_session(dir: &Path, identity: &BuildIdentity) -> SessionStart {
+    let marker = dir.join(SESSION_MARKER_FILE);
+    let mut unclean_report = None;
+    if let Ok(previous) = std::fs::read_to_string(&marker) {
+        let marker_time = std::fs::metadata(&marker).and_then(|m| m.modified()).ok();
+        let explained_by_panic = marker_time.is_some_and(|since| {
+            all_reports(dir).iter().any(|(name, path)| {
+                name.starts_with(PANIC_PREFIX)
+                    && std::fs::metadata(path)
+                        .and_then(|m| m.modified())
+                        .is_ok_and(|t| t >= since)
+            })
+        });
+        if !explained_by_panic {
+            let (time, stamp) = now_utc();
+            let mut report = String::new();
+            let _ = writeln!(report, "SPLogbook crash report");
+            let _ = writeln!(report, "kind: unclean_shutdown");
+            write_identity(&mut report, identity, &time);
+            let _ = writeln!(
+                report,
+                "details: the previous session ended without a clean exit and without a \
+                 panic report (e.g. the process was killed, ran out of memory or crashed \
+                 outside Rust)."
+            );
+            let _ = writeln!(report, "previous_session:");
+            for line in previous.lines() {
+                let _ = writeln!(report, "  {line}");
+            }
+            unclean_report = write_report(dir, UNCLEAN_PREFIX, &stamp, &report).ok();
+        }
+    }
+    let (time, _) = now_utc();
+    let mut content = String::new();
+    write_identity(&mut content, identity, &time);
+    let _ = writeln!(content, "pid: {}", std::process::id());
+    if std::fs::create_dir_all(dir).is_ok() {
+        let _ = std::fs::write(&marker, content);
+    }
+    enforce_retention(dir, MAX_KEPT_REPORTS);
+    SessionStart {
+        unclean_report,
+        marker,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity() -> &'static BuildIdentity {
+        BuildIdentity::current()
+    }
+
+    fn details() -> PanicDetails {
+        PanicDetails {
+            thread: "splog-plugins".to_string(),
+            message: "boom at C:\\Users\\Jan\\AppData\\x token=abc123 gridsquare=JO81LC Authorization: Bearer-xyz"
+                .to_string(),
+            location: Some("src/gui/app.rs:12:5".to_string()),
+            backtrace: "   0: 0x7ff6aa001000 - <unknown>\n   1: 0x7ff6aa002000 - <unknown>\n\
+                        at /home/jan/.cargo/registry/src/x.rs:1"
+                .to_string(),
+            anchor_address: 0x7ff6_aa00_0500,
+        }
+    }
+
+    fn redactor() -> Redactor {
+        Redactor::new(
+            vec!["C:\\Users\\Jan".to_string(), "/home/jan".to_string()],
+            Some("Jan".to_string()),
+        )
+    }
+
+    #[test]
+    fn v141_panic_report_has_identity_location_thread_stack_and_anchor() {
+        let report = panic_report(
+            identity(),
+            &details(),
+            "2026-12-07T10:00:00.000Z",
+            &redactor(),
+        );
+        for expected in [
+            "kind: panic",
+            "format: 1",
+            "time_utc: 2026-12-07T10:00:00.000Z",
+            &format!("version: {}", identity().package_version),
+            &format!("commit: {}", identity().git_commit_hash),
+            &format!("target: {}", identity().target_platform()),
+            "thread: splog-plugins",
+            "location: src/gui/app.rs:12:5",
+            "anchor_symbol: splogbook::core::crash_report::crash_anchor",
+            "anchor_address: 0x7ff6aa000500",
+            "backtrace:",
+            "0: 0x7ff6aa001000 - <unknown>",
+        ] {
+            assert!(report.contains(expected), "missing `{expected}`:\n{report}");
+        }
+    }
+
+    #[test]
+    fn v141_panic_report_masks_home_user_secrets_and_location() {
+        let report = panic_report(identity(), &details(), "t", &redactor());
+        for leaked in ["Users\\Jan", "/home/jan", "abc123", "JO81LC", "Bearer-xyz"] {
+            assert!(!report.contains(leaked), "`{leaked}` leaked:\n{report}");
+        }
+        assert!(report.contains("boom at ~\\AppData\\x"), "{report}");
+        assert!(report.contains("at ~/.cargo/registry"), "{report}");
+        assert!(report.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn v141_reports_go_to_the_given_data_directory_never_overwrite_and_are_retained() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("data").join(CRASHES_SUBDIR);
+        let mut paths = Vec::new();
+        for i in 0..25 {
+            let stamp = format!("20261207T1000{i:02}_000");
+            paths.push(write_report(&dir, PANIC_PREFIX, &stamp, "x").unwrap());
+        }
+        assert!(paths.iter().all(|p| p.starts_with(&dir)), "{paths:?}");
+        let exe_dir = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        assert!(paths.iter().all(|p| !p.starts_with(&exe_dir)));
+        // Ten sam znacznik czasu nie nadpisuje raportu.
+        let a = write_report(&dir, PANIC_PREFIX, "same", "a").unwrap();
+        let b = write_report(&dir, PANIC_PREFIX, "same", "b").unwrap();
+        assert_ne!(a, b);
+
+        let removed = enforce_retention(&dir, MAX_KEPT_REPORTS);
+        assert_eq!(removed, 27 - MAX_KEPT_REPORTS);
+        let kept = all_reports(&dir);
+        assert_eq!(kept.len(), MAX_KEPT_REPORTS);
+        assert!(
+            !kept.iter().any(|(name, _)| name.contains("T100000_")),
+            "the oldest reports go first"
+        );
+    }
+
+    #[test]
+    fn v141_pending_reports_can_be_acknowledged_once() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(CRASHES_SUBDIR);
+        write_report(&dir, PANIC_PREFIX, "20261201T000000_000", "old").unwrap();
+        write_report(&dir, UNCLEAN_PREFIX, "20261202T000000_000", "new").unwrap();
+        std::fs::write(dir.join("unrelated.txt"), "x").unwrap();
+        let pending = pending_reports(&dir);
+        assert_eq!(pending.len(), 2);
+        assert!(pending[0].unclean, "newest first");
+        assert!(!pending[1].unclean);
+        acknowledge(&pending[0]).unwrap();
+        let pending = pending_reports(&dir);
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].file_name.starts_with(PANIC_PREFIX));
+        assert_eq!(
+            all_reports(&dir).len(),
+            2,
+            "acknowledged reports stay on disk"
+        );
+    }
+
+    #[test]
+    fn v141_unclean_shutdown_is_detected_only_without_clean_exit() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(CRASHES_SUBDIR);
+
+        // Pierwszy start i czyste wyjście: brak alarmu przy kolejnym starcie.
+        let first = begin_session(&dir, identity());
+        assert!(first.unclean_report.is_none());
+        assert!(first.marker_path().exists());
+        first.end_clean();
+        let second = begin_session(&dir, identity());
+        assert!(second.unclean_report.is_none());
+        assert_eq!(pending_reports(&dir), []);
+
+        // Brak czystego wyjścia (zabicie procesu): raport przy następnym starcie.
+        drop(second);
+        let third = begin_session(&dir, identity());
+        let report = third
+            .unclean_report
+            .clone()
+            .expect("unclean shutdown detected");
+        let text = std::fs::read_to_string(&report).unwrap();
+        assert!(text.contains("kind: unclean_shutdown"), "{text}");
+        assert!(text.contains("previous_session:"));
+        assert!(text.contains(&format!("version: {}", identity().package_version)));
+        assert_eq!(pending_reports(&dir).len(), 1);
+        third.end_clean();
+    }
+
+    #[test]
+    fn v141_a_fresh_panic_report_explains_the_unclean_exit() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(CRASHES_SUBDIR);
+        let session = begin_session(&dir, identity());
+        // Panika w trakcie sesji: hook zapisał raport, znacznik został (abort).
+        write_report(&dir, PANIC_PREFIX, "20991231T235959_999", "panic").unwrap();
+        drop(session);
+        let next = begin_session(&dir, identity());
+        assert!(
+            next.unclean_report.is_none(),
+            "the panic report already explains the previous session"
+        );
+        assert_eq!(pending_reports(&dir).len(), 1);
+    }
+
+    /// Narzędzie deweloperskie: zapisuje prawdziwy raport paniki tego procesu testowego do
+    /// pliku z `SPLOG_CRASH_REPORT_OUT` (sprawdzenie `scripts/symbolize_crash_report.py` na
+    /// pliku wykonywalnym testów i jego symbolach).
+    #[test]
+    #[ignore = "manual: writes a real crash report for scripts/symbolize_crash_report.py"]
+    fn write_real_crash_report_for_the_symbolizer() {
+        let Some(out) = std::env::var_os("SPLOG_CRASH_REPORT_OUT") else {
+            return;
+        };
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let sink = std::sync::Arc::clone(&captured);
+        std::panic::set_hook(Box::new(move |info| {
+            *sink.lock().unwrap() = Some(PanicDetails::capture(info));
+        }));
+        let _ = std::panic::catch_unwind(|| panic!("symbolizer probe"));
+        let _ = std::panic::take_hook();
+        let details = captured.lock().unwrap().take().unwrap();
+        let report = panic_report(identity(), &details, "probe", &Redactor::default());
+        std::fs::write(out, report).unwrap();
+        println!("test exe: {}", std::env::current_exe().unwrap().display());
+    }
+
+    #[test]
+    fn v141_capture_reads_the_real_panic_hook_info() {
+        // Hook testowy (nie hook programu): sprawdza, że `capture` odczytuje komunikat, miejsce
+        // i nazwę wątku z prawdziwej paniki. Hook jest globalny dla procesu testów, więc
+        // panik innych wątków (równoległe testy) nie zapisuje — przekazuje je dalej.
+        type Hook = dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static;
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let sink = std::sync::Arc::clone(&captured);
+        let previous: std::sync::Arc<Box<Hook>> = std::sync::Arc::new(std::panic::take_hook());
+        let delegate = std::sync::Arc::clone(&previous);
+        std::panic::set_hook(Box::new(move |info| {
+            if std::thread::current().name() == Some("crash-probe") {
+                *sink.lock().unwrap() = Some(PanicDetails::capture(info));
+            } else {
+                delegate(info);
+            }
+        }));
+        let handle = std::thread::Builder::new()
+            .name("crash-probe".to_string())
+            .spawn(|| std::panic::catch_unwind(|| panic!("probe {}", 42)).is_err())
+            .unwrap();
+        let panicked = handle.join().unwrap();
+        std::panic::set_hook(Box::new(move |info| previous(info)));
+        assert!(panicked);
+        let details = captured.lock().unwrap().take().expect("hook ran");
+        assert_eq!(details.message, "probe 42");
+        assert_eq!(details.thread, "crash-probe");
+        assert!(
+            details
+                .location
+                .as_deref()
+                .is_some_and(|l| l.contains("crash_report.rs")),
+            "{:?}",
+            details.location
+        );
+        assert_eq!(details.anchor_address, anchor_address());
+        assert_ne!(details.backtrace, "");
+    }
+}

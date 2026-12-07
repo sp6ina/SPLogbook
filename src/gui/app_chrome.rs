@@ -97,6 +97,7 @@ impl SpLogApp {
 
         self.render_memory_only_banner(ui);
         self.render_config_recovery_banner(ui);
+        self.render_crash_banner(ui);
         self.render_reference_banner(ui);
 
         // Dolny pasek statusu stacji
@@ -583,6 +584,9 @@ impl SpLogApp {
     pub fn render_chrome_overlays(&mut self, ctx: &egui::Context) {
         // Pływające powiadomienia Toast: kolejka z ważnością, ikoną i ręcznym zamknięciem.
         self.render_toasts(ctx);
+
+        // Podgląd raportów awarii z poprzednich sesji (D-36).
+        self.render_crash_window(ctx);
 
         // Okno "O programie SPLogbook"
         if self.gui.chrome.show_about_window {

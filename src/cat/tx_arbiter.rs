@@ -17,58 +17,9 @@ use std::fmt;
 use crate::cat::routing::{RigCommandId, RigId};
 
 /// Zastępuje wrażliwe dane w komunikatach diagnostycznych (hasła, tokeny, tajemnice).
-pub fn redact_sensitive_info(msg: &str) -> String {
-    const PATTERNS: &[&[u8]] = &[
-        b"password=",
-        b"password:",
-        b"token=",
-        b"token:",
-        b"secret=",
-        b"secret:",
-        b"client_id=",
-        b"pass=",
-        b"bearer ",
-        b"x-api-key=",
-        b"x-api-key:",
-        b"api_key=",
-        b"api_key:",
-        b"apikey=",
-        b"apikey:",
-    ];
-    const REPLACEMENT: &str = "[REDACTED]";
-
-    let mut out = msg.to_string();
-    for &pat in PATTERNS {
-        let mut search_from = 0;
-        while search_from + pat.len() <= out.len() {
-            let haystack = &out.as_bytes()[search_from..];
-            let found = haystack
-                .windows(pat.len())
-                .position(|window| window.eq_ignore_ascii_case(pat));
-
-            let Some(rel_pos) = found else {
-                break;
-            };
-
-            let start = search_from + rel_pos + pat.len();
-            let rest_bytes = &out.as_bytes()[start..];
-            let rel_end = rest_bytes
-                .iter()
-                .position(|&b| {
-                    matches!(b, b'&' | b' ' | b';' | b',' | b'"' | b'\'' | b'\n' | b'\r')
-                })
-                .unwrap_or(rest_bytes.len());
-            let end = start + rel_end;
-
-            let safe_start = out.ceil_char_boundary(start);
-            let safe_end = out.floor_char_boundary(end).max(safe_start);
-
-            out.replace_range(safe_start..safe_end, REPLACEMENT);
-            search_from = safe_start + REPLACEMENT.len();
-        }
-    }
-    out
-}
+///
+/// Implementacja żyje w [`crate::core::redact`] (wspólna z raportem awarii, D-36).
+pub use crate::core::redact::redact_sensitive_info;
 
 /// Wynik wykonania polecenia PTT przez backend CAT (ETAP 5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

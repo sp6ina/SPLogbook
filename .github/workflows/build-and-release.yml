@@ -22,6 +22,12 @@ jobs:
   build-linux:
     name: Build Linux x86_64
     runs-on: ubuntu-latest
+    env:
+      # D-36 (STAGE-V141 #8): the release build keeps line tables only so that the debug
+      # symbols match the exact binaries that are packaged. Cargo.toml (strip = true) is
+      # unchanged; the binaries are stripped below, before any packaging step.
+      CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+      CARGO_PROFILE_RELEASE_STRIP: none
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -85,13 +91,47 @@ jobs:
       - name: Compile release binary
         run: cargo build --release
 
+      # D-36: debug symbols of the published binaries become an unpublished CI artifact
+      # (offline symbolization with scripts/symbolize_crash_report.py); the binaries that are
+      # packaged are fully stripped and carry no symbols.
+      - name: Split debug symbols for offline crash symbolization (D-36)
+        run: |
+          set -euo pipefail
+          mkdir -p dist-symbols
+          for bin in SPLogbook splogbook-updater; do
+            objcopy --only-keep-debug "target/release/${bin}" "dist-symbols/${bin}.debug"
+            objcopy --strip-all "target/release/${bin}"
+            if readelf -S "target/release/${bin}" | grep -Eq '\.symtab|\.debug_'; then
+              echo "::error::target/release/${bin} still carries symbols after stripping (D-36)"
+              exit 1
+            fi
+            if ! readelf -S "dist-symbols/${bin}.debug" | grep -q '\.debug_line'; then
+              echo "::error::dist-symbols/${bin}.debug has no line tables (D-36)"
+              exit 1
+            fi
+          done
+          if ! nm -C dist-symbols/SPLogbook.debug | grep -q 'splogbook::core::crash_report::crash_anchor'; then
+            echo "::error::the crash anchor symbol is missing from SPLogbook.debug (D-36)"
+            exit 1
+          fi
+          git rev-parse HEAD > dist-symbols/COMMIT
+          cp scripts/symbolize_crash_report.py dist-symbols/
+
+      - name: Upload Linux debug symbols (unpublished CI artifact, D-36)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: SPLogbook-Linux-x86_64-symbols
+          path: dist-symbols/
+          if-no-files-found: error
+
       # D-26 (STAGE-V141 #5): Hamlib is no longer built or bundled for Linux.
       # rigctld/rotctld come from the distribution (DEB/RPM only suggest them).
+      # SKIP_CARGO_BUILD=1: package exactly the stripped binaries whose symbols were split.
       - name: Package Linux release archive
         run: |
           set -euo pipefail
           mkdir -p dist
-          bash scripts/build_linux_portable_tar_gz.sh dist
+          SKIP_CARGO_BUILD=1 bash scripts/build_linux_portable_tar_gz.sh dist
           cp dist/SPLogbook-Linux-x86_64-1.4.0.tar.gz SPLogbook-Linux-x86_64.tar.gz
 
       - name: Audit Linux ELF binaries and the absence of Hamlib
@@ -358,6 +398,13 @@ jobs:
   build-windows:
     name: Build Windows x64
     runs-on: windows-latest
+    env:
+      # D-36 (STAGE-V141 #8): line tables + PDB and a linker MAP file (anchor address) for
+      # offline crash symbolization. The exe carries no symbols (they live in the PDB); the
+      # PDB and MAP become an unpublished CI artifact. Cargo.toml (strip = true) is unchanged.
+      CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+      CARGO_PROFILE_RELEASE_STRIP: none
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C link-arg=/MAP"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -448,6 +495,10 @@ jobs:
             }
             if ($name -match '\.so(\.[0-9.]+)?$' -or $name -like "*.dylib") {
               throw "Unexpected library in the portable ZIP (D-35): $name"
+            }
+            # D-36: debug symbols are an unpublished CI artifact, never part of a package.
+            if ($name -match '\.(pdb|map|debug)$') {
+              throw "Debug symbols must not be packaged (D-36): $name"
             }
           }
           Write-Host "[OK] Portable ZIP layout: $($names.Count) entries"
@@ -569,6 +620,36 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "MSI native E2E verification failed with exit code $LASTEXITCODE"
           }
+
+      - name: Collect debug symbols for offline crash symbolization (D-36)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist-symbols | Out-Null
+          foreach ($bin in @("SPLogbook", "splogbook-updater")) {
+            $exe = "target\release\$bin.exe"
+            $pdb = "target\release\$($bin.Replace('-', '_')).pdb"
+            foreach ($required in @($exe, $pdb)) {
+              if (-not (Test-Path $required)) { throw "Missing $required for the symbols artifact (D-36)" }
+            }
+            Copy-Item $exe, $pdb dist-symbols\
+            $map = Get-ChildItem "target\release\deps\$($bin.Replace('-', '_'))-*.map" |
+              Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if (-not $map) { throw "Missing linker MAP file for $bin (D-36)" }
+            Copy-Item $map.FullName "dist-symbols\$bin.map"
+          }
+          if (-not (Select-String -Path dist-symbols\SPLogbook.map -Pattern "crash_report12crash_anchor" -Quiet)) {
+            throw "The crash anchor symbol is missing from SPLogbook.map (D-36)"
+          }
+          git rev-parse HEAD | Set-Content -Path dist-symbols\COMMIT -Encoding ascii
+          Copy-Item scripts\symbolize_crash_report.py dist-symbols\
+
+      - name: Upload Windows debug symbols (unpublished CI artifact, D-36)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: SPLogbook-Windows-x64-symbols
+          path: dist-symbols/
+          if-no-files-found: error
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

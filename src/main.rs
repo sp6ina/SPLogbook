@@ -175,20 +175,8 @@ fn main() -> Result<(), eframe::Error> {
         .init();
     log::info!("SPLogbook v{} inicjalizacja...", env!("CARGO_PKG_VERSION"));
 
-    // Panic hook - log awarii do pliku z sygnaturą czasową, aby kolejne awarie
-    // nie nadpisywały historii poprzednich zgłoszeń.
-    std::panic::set_hook(Box::new(|info| {
-        let msg = format!("Wystąpił nieoczekiwany błąd w SPLogbook:\n\n{info}");
-        eprintln!("{msg}");
-        log::error!("{msg}");
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(dir) = exe.parent()
-        {
-            let ts = jiff::ZonedDateTime::now().strftime("%Y%m%d_%H%M%S");
-            let path = dir.join(format!("crash_{ts}.log"));
-            let _ = std::fs::write(&path, &msg);
-        }
-    }));
+    // D-36: hook paniki z raportem w katalogu danych użytkownika jest instalowany, gdy katalog
+    // danych jest znany (niżej); do tego czasu działa domyślny hook (stderr).
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -371,6 +359,18 @@ fn main() -> Result<(), eframe::Error> {
         }
     };
 
+    // D-36: raporty awarii w katalogu danych użytkownika (nigdy obok pliku wykonywalnego —
+    // Program Files, /opt, AppImage i Flatpak są tylko do odczytu). Bez katalogu danych:
+    // katalog tymczasowy systemu.
+    let crash_dir = app_data_dir
+        .as_ref()
+        .map_or_else(
+            || std::env::temp_dir().join("SPLogbook"),
+            std::path::PathBuf::clone,
+        )
+        .join(splogbook::core::crash_report::CRASHES_SUBDIR);
+    splogbook::core::crash_report::install_panic_hook(crash_dir.clone());
+
     // Dziennik główny (SQLite WAL) — kanoniczny katalog danych użytkownika (z fallbackiem
     // do katalogu roboczego wyłącznie gdy nie można rozwiązać app_data_dir).
     let log_db_path = app_data_dir.as_ref().map_or_else(
@@ -550,11 +550,18 @@ fn main() -> Result<(), eframe::Error> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    // D-36: znacznik sesji — pozostawiony przez awarię spoza hooka (OOM, zabicie procesu)
+    // daje raport nieczystego zamknięcia przy następnym starcie.
+    let session = splogbook::core::crash_report::begin_session(
+        &crash_dir,
+        splogbook::core::build_info::BuildIdentity::current(),
+    );
+    let gui_crash_dir = crash_dir.clone();
+    let result = eframe::run_native(
         "SPLogbook",
         options,
         Box::new(move |cc| {
-            Ok(Box::new(SpLogApp::new(
+            let mut app = SpLogApp::new(
                 cc,
                 log_db_arc,
                 prefix_matcher_arc,
@@ -563,7 +570,12 @@ fn main() -> Result<(), eframe::Error> {
                 config_file_path,
                 log_db_path,
                 config_auto_save_disabled,
-            )))
+            );
+            app.load_crash_reports(gui_crash_dir);
+            Ok(Box::new(app))
         }),
-    )
+    );
+    // Czyste zamknięcie (także gdy okno nie wystartowało): znacznik sesji usunięty.
+    session.end_clean();
+    result
 }

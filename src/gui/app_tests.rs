@@ -9404,3 +9404,126 @@ fn v141_awards_matrix_shows_wwff_and_rda_tabs() {
         }
     }
 }
+
+// ======================================================================================
+// STAGE-V141 #8: lokalne raporty awarii (D-36) w GUI
+// ======================================================================================
+
+/// Raporty z poprzedniej sesji: pasek przy starcie, podgląd, eksport kopii, oznaczenie jako
+/// przeczytane — przy kolejnym starcie raport już nie wraca.
+#[test]
+fn v141_crash_reports_are_offered_previewed_exported_and_dismissed_once() {
+    use crate::core::crash_report;
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join(crash_report::CRASHES_SUBDIR);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("crash_20261201T100000_000_1_0.log"),
+        "SPLogbook crash report\nkind: panic\nmessage: boom in the waterfall\n",
+    )
+    .unwrap();
+    // Sesja zakończona bez czystego wyjścia: przy kolejnym starcie powstaje raport
+    // nieczystego zamknięcia (panika sprzed tej sesji jej nie wyjaśnia).
+    drop(crash_report::begin_session(
+        &dir,
+        crate::core::build_info::BuildIdentity::current(),
+    ));
+    let next = crash_report::begin_session(&dir, crate::core::build_info::BuildIdentity::current());
+    assert!(next.unclean_report.is_some());
+    next.end_clean();
+
+    let mut app = qso_form_test_app();
+    app.gui.appearance.language = crate::core::i18n::Language::En;
+    app.load_crash_reports(dir.clone());
+    assert_eq!(app.gui.chrome.crash_reports.pending.len(), 2);
+
+    // Pasek jest nieblokujący (panel górny) i podaje liczbę raportów.
+    let ctx = egui::Context::default();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        app.render_chrome_bars(ui);
+    });
+    output.textures_delta.clear();
+    let banner = crate::core::i18n::Msg::new(crate::core::i18n::key::CRASH_BANNER)
+        .arg("count", 2)
+        .text(crate::core::i18n::Language::En);
+    assert!(
+        v141_frame_texts(&output.shapes).contains(&banner),
+        "the crash banner is drawn"
+    );
+    assert!(
+        !app.any_modal_open(),
+        "the crash banner and window are not modal"
+    );
+
+    // Podgląd raportu paniki (treść czytana z pliku raz, przy wyborze).
+    let panic_index = app
+        .gui
+        .chrome
+        .crash_reports
+        .pending
+        .iter()
+        .position(|r| !r.unclean)
+        .unwrap();
+    app.open_crash_report(panic_index);
+    assert!(app.gui.chrome.crash_reports.show_window);
+    assert!(
+        app.gui
+            .chrome
+            .crash_reports
+            .preview
+            .as_deref()
+            .is_some_and(|p| p.contains("boom in the waterfall"))
+    );
+    // Okno egui rysuje treść od drugiej klatki (pierwsza mierzy rozmiar).
+    let mut texts = String::new();
+    for _ in 0..2 {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.render_crash_window(ui.ctx());
+        });
+        output.textures_delta.clear();
+        texts = v141_frame_texts(&output.shapes);
+    }
+    for expected in [
+        crate::core::i18n::tr(
+            crate::core::i18n::key::CRASH_WINDOW_TITLE,
+            crate::core::i18n::Language::En,
+        ),
+        crate::core::i18n::tr(
+            crate::core::i18n::key::CRASH_PRIVACY_NOTE,
+            crate::core::i18n::Language::En,
+        ),
+        "boom in the waterfall",
+    ] {
+        assert!(
+            texts.contains(expected),
+            "`{expected}` is not drawn:\n{texts}"
+        );
+    }
+
+    // Eksport kopii do wybranego pliku (np. do zgłoszenia błędu).
+    let exported = root.path().join("for-github.log");
+    app.export_crash_report(panic_index, &exported).unwrap();
+    assert!(
+        std::fs::read_to_string(&exported)
+            .unwrap()
+            .contains("boom in the waterfall")
+    );
+
+    // Oznaczenie jako przeczytane: pasek znika, okno się zamyka.
+    app.dismiss_crash_reports();
+    assert_eq!(app.gui.chrome.crash_reports.pending, []);
+    assert!(!app.gui.chrome.crash_reports.show_window);
+
+    // Kolejny start: nic nie jest proponowane, pliki zostają (pod retencją).
+    let mut later = qso_form_test_app();
+    later.load_crash_reports(dir.clone());
+    assert_eq!(later.gui.chrome.crash_reports.pending, []);
+    assert_eq!(
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".seen.log"))
+            .count(),
+        2
+    );
+}

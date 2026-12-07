@@ -26,6 +26,8 @@ pub struct ChromeState {
     pub show_user_manual: bool,
     pub manual_section: Option<String>,
     pub manual_selected: usize,
+    /// Raporty awarii z poprzednich sesji (D-36).
+    pub crash_reports: crate::gui::app::app_crash::CrashReportsUi,
 }
 
 impl ChromeState {

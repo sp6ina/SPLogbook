@@ -703,6 +703,8 @@ mod app_wsjtx;
 
 #[path = "app_chrome.rs"]
 mod app_chrome;
+#[path = "app_crash.rs"]
+pub mod app_crash;
 #[path = "app_input.rs"]
 mod app_input;
 

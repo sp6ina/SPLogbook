@@ -11641,11 +11641,31 @@ fn p1_f21_cabrillo_export_is_untruncated_and_journal_scoped_guard() {
 
 #[test]
 fn f18_redact_sensitive_info_is_utf8_safe_and_never_lowercases_guard() {
+    // STAGE-V141 #8: implementacja przeniesiona do `core::redact` (wspólna z raportem awarii,
+    // D-36); `cat::tx_arbiter` ją re-eksportuje, a `redact_sensitive_info` deleguje do
+    // `redact_keys` — te same asercje F-18 dotyczą teraz ciała `redact_keys`.
     let arbiter = p1_f20r_code(&p1_f20_read("src/cat/tx_arbiter.rs"));
-    let start = arbiter
-        .find("pub fn redact_sensitive_info(")
+    assert!(
+        arbiter.contains("pub use crate::core::redact::redact_sensitive_info;"),
+        "cat::tx_arbiter must re-export the shared redaction"
+    );
+    let redact = p1_f20r_code(&p1_f20_read("src/core/redact.rs"));
+    let entry = redact
+        .split("pub fn redact_sensitive_info(")
+        .nth(1)
         .expect("redact_sensitive_info exists");
-    let rest = &arbiter[start..];
+    assert!(
+        entry
+            .split("\n}\n")
+            .next()
+            .unwrap()
+            .contains("redact_keys(msg, SECRET_KEYS)"),
+        "redact_sensitive_info must delegate to redact_keys"
+    );
+    let start = redact
+        .find("pub fn redact_keys(")
+        .expect("redact_keys exists");
+    let rest = &redact[start..];
     let end = rest
         .find("pub fn ")
         .and_then(|_| rest[30..].find("pub ").map(|i| i + 30))
@@ -12617,6 +12637,127 @@ fn v141_gate6_quick_wins_guard() {
     assert!(toggle.contains("KeyboardShortcut::new(ctrl, Key::R)"));
     assert!(toggle.contains("ShortcutContext::Contest"));
     assert!(toggle.contains(".blocked_when_modal()"));
+}
+
+/// STAGE-V141 #8 (D-36): raporty awarii trafiają do katalogu danych użytkownika (nie obok
+/// pliku wykonywalnego), są redagowane i tylko lokalne; `strip = true` i `panic = "abort"`
+/// zostają; symbole debugowania są nieopublikowanym artefaktem CI, nigdy częścią paczki.
+#[test]
+fn v141_local_crash_reports_guard() {
+    let cargo = fs::read_to_string("Cargo.toml").unwrap();
+    let release = cargo
+        .split("[profile.release]")
+        .nth(1)
+        .expect("[profile.release]")
+        .split("\n[")
+        .next()
+        .unwrap();
+    for required in ["strip = true", "panic = \"abort\""] {
+        assert!(
+            release.contains(required),
+            "Cargo.toml [profile.release] must keep `{required}`"
+        );
+    }
+
+    let main = p1_f20r_code(&p1_f20_read("src/main.rs"));
+    assert!(
+        !main.contains("std::panic::set_hook"),
+        "the hook lives in core::crash_report"
+    );
+    assert!(
+        !main.contains("crash_{ts}.log"),
+        "no report next to the executable"
+    );
+    assert!(main.contains("let crash_dir = app_data_dir"));
+    assert!(main.contains("crash_report::install_panic_hook(crash_dir.clone())"));
+    assert!(main.contains("crash_report::begin_session("));
+    assert!(main.contains("session.end_clean();"));
+    assert!(main.contains("app.load_crash_reports(gui_crash_dir);"));
+
+    let source = p1_f20_read("src/core/crash_report.rs");
+    let production = p1_f20r_code(source.split("#[cfg(test)]").next().unwrap());
+    for required in [
+        "pub const MAX_KEPT_REPORTS: usize = 20;",
+        "std::backtrace::Backtrace::force_capture()",
+        ".location()",
+        "anchor_address",
+        "redact_home(",
+        "redact_sensitive_info(",
+        "LOCATION_KEYS",
+        ".create_new(true)",
+        "IN_HOOK",
+    ] {
+        assert!(
+            production.contains(required),
+            "crash_report.rs must contain `{required}`"
+        );
+    }
+    for forbidden in [
+        "current_exe",
+        "reqwest",
+        "TcpStream",
+        "UdpSocket",
+        "std::net",
+        "http",
+        ".lock()",
+    ] {
+        assert!(
+            !production.contains(forbidden),
+            "crash_report.rs must not use `{forbidden}` (local, lock-free, no network)"
+        );
+    }
+    // Hook: plik na dysk przed stderr i logiem.
+    let hook = production
+        .split("fn panic_hook(")
+        .nth(1)
+        .expect("panic_hook")
+        .split("\n}\n")
+        .next()
+        .unwrap();
+    let file = hook.find("write_report(").expect("hook writes the file");
+    let stderr = hook.rfind("std::io::stderr()").expect("hook prints");
+    let log = hook.find("log::error!").expect("hook logs");
+    assert!(
+        file < stderr && file < log,
+        "file first, then stderr and log"
+    );
+
+    let workflow = fs::read_to_string(".github/workflows/build-and-release.yml").unwrap();
+    for required in [
+        "CARGO_PROFILE_RELEASE_DEBUG: line-tables-only",
+        "CARGO_PROFILE_RELEASE_STRIP: none",
+        "objcopy --only-keep-debug \"target/release/${bin}\" \"dist-symbols/${bin}.debug\"",
+        "objcopy --strip-all \"target/release/${bin}\"",
+        "still carries symbols after stripping (D-36)",
+        "SKIP_CARGO_BUILD=1 bash scripts/build_linux_portable_tar_gz.sh dist",
+        "name: SPLogbook-Linux-x86_64-symbols",
+        "name: SPLogbook-Windows-x64-symbols",
+        "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: \"-C link-arg=/MAP\"",
+        "Debug symbols must not be packaged (D-36)",
+    ] {
+        assert!(
+            workflow.contains(required),
+            "workflow must contain `{required}`"
+        );
+    }
+    // Symbole nigdy nie trafiają do wydania.
+    let files = workflow
+        .split("files: |")
+        .nth(1)
+        .expect("release file list")
+        .split("\n\n")
+        .next()
+        .unwrap();
+    for forbidden in ["symbols", ".pdb", ".debug", ".map"] {
+        assert!(
+            !files.contains(forbidden),
+            "release assets must not include `{forbidden}`"
+        );
+    }
+    assert!(
+        std::path::Path::new("scripts/symbolize_crash_report.py").exists(),
+        "offline symbolization script"
+    );
 }
 
 fn walkdir_rs(root: &str) -> Vec<String> {
