@@ -145,33 +145,20 @@ fn resolve_font_path(family: &str) -> Option<std::path::PathBuf> {
     candidates.into_iter().find(|p| p.exists())
 }
 
-fn fetch_initial_journal_data(
-    log_db: &std::sync::Mutex<crate::core::database::LogDatabase>,
-) -> (
-    Journal,
-    Vec<QsoRecord>,
-    std::collections::HashMap<i64, usize>,
-) {
+/// Active journal only. The rows and their numbers come from the single full load in
+/// `rebuild_awards_full` at the end of `build` (STAGE-V141 #2, P-03): the former preload of
+/// 100 rows and a separate numbering query over the whole journal were always discarded.
+fn fetch_initial_journal(log_db: &std::sync::Mutex<crate::core::database::LogDatabase>) -> Journal {
     let db = log_db
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let journal = match db.get_active_journal() {
+    match db.get_active_journal() {
         Ok(journal) => journal,
         Err(e) => {
             log::error!("Failed to fetch active logbook: {e}");
             Journal::default()
         }
-    };
-    let qsos = db
-        .get_recent_qsos_for_journal(&journal.id, 100)
-        .unwrap_or_default();
-    let numbers = db
-        .qso_numbers_for_journal(&journal.id)
-        .unwrap_or_else(|error| {
-            log::error!("Failed to calculate QSO serial numbers: {error}");
-            std::collections::HashMap::new()
-        });
-    (journal, qsos, numbers)
+    }
 }
 
 impl SpLogApp {
@@ -214,7 +201,7 @@ impl SpLogApp {
     }
 
     pub fn build(mut init: AppInit, deps: AppDeps) -> Self {
-        let (active_journal, recent_qsos, qso_numbers) = fetch_initial_journal_data(&deps.log_db);
+        let active_journal = fetch_initial_journal(&deps.log_db);
 
         if crate::cluster::telnet::is_dead_legacy_cluster_host(&init.config.cluster_host) {
             init.config.cluster_host = "dxcluster.pl".to_string();
@@ -296,11 +283,7 @@ impl SpLogApp {
             runtime,
             digital,
             entry: crate::gui::state::QsoEntryState::new(&init.config),
-            log_view: crate::gui::state::LogViewState {
-                recent_qsos,
-                qso_numbers,
-                ..Default::default()
-            },
+            log_view: crate::gui::state::LogViewState::default(),
 
             cat: Self::initial_cat_state(&init.config),
 

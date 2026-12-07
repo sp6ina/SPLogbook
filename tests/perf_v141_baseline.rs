@@ -753,9 +753,13 @@ fn run_child() -> Value {
     let db = LogDatabase::open(&db_path).expect("PERF FAIL-CLOSED: open db");
     let t_db = t0.elapsed();
 
+    // Same source as `main.rs` (STAGE-V141 #2, P-03): the active journal only.
+    let startup_journal_id = db
+        .get_active_journal()
+        .map_or_else(|_| "DEFAULT".to_string(), |journal| journal.id);
     let mut scp = ScpEngine::new();
     for call in db
-        .get_distinct_callsigns()
+        .get_all_distinct_callsigns_for_journal(&startup_journal_id)
         .expect("PERF FAIL-CLOSED: distinct callsigns")
     {
         scp.insert(&call);
@@ -1396,9 +1400,11 @@ fn hypothesis_check(qso_count: usize, summary: &Value) -> Value {
             summary_median(summary, "spawn_to_ready_ms"),
             pick(1_500.0, 3_000.0),
         ),
+        // Binding memory metric (OWNER, D-13, 2026-12-07): private bytes on Windows,
+        // anonymous RSS on Linux; the working set stays in the report as a helper metric.
         (
-            "rss_after_start_mb",
-            summary_median(summary, "rss_after_start_mb"),
+            "private_after_start_mb",
+            summary_median(summary, "private_after_start_mb"),
             pick(120.0, 180.0),
         ),
         (

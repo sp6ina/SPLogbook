@@ -172,6 +172,24 @@ impl ToastQueue {
         }
     }
 
+    /// Time until the first visible toast expires, measured from `now` (STAGE-V141 #2, P-16).
+    /// `None` when no visible toast is counting down — then no timed repaint is needed. Call
+    /// after [`Self::tick`]: every visible toast then has a start time and time left.
+    #[must_use]
+    pub fn next_expiry_in(&self, now: Instant) -> Option<Duration> {
+        self.visible()
+            .iter()
+            .filter_map(|toast| {
+                toast.shown_at.map(|shown| {
+                    toast
+                        .severity
+                        .ttl()
+                        .saturating_sub(now.saturating_duration_since(shown))
+                })
+            })
+            .min()
+    }
+
     /// Ręczne zamknięcie toastu; zwraca `true`, gdy toast istniał.
     pub fn dismiss(&mut self, id: u64) -> bool {
         let before = self.toasts.len();
@@ -209,6 +227,35 @@ impl ToastQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// STAGE-V141 #2 (P-16): the timed repaint follows the nearest expiry, and an empty queue
+    /// needs none.
+    #[test]
+    fn v141_next_expiry_follows_the_nearest_visible_toast() {
+        let mut queue = ToastQueue::default();
+        let t0 = Instant::now();
+        assert_eq!(queue.next_expiry_in(t0), None);
+
+        queue.push_at(ToastSeverity::Error, "błąd", t0);
+        assert_eq!(queue.next_expiry_in(t0), None, "not shown yet");
+        queue.tick(t0);
+        assert_eq!(queue.next_expiry_in(t0), Some(ToastSeverity::Error.ttl()));
+
+        let t1 = t0 + Duration::from_secs(2);
+        queue.push_at(ToastSeverity::Info, "info", t1);
+        queue.tick(t1);
+        // Info (5 s from t1) expires before the error (10 s from t0 = 8 s from t1).
+        assert_eq!(queue.next_expiry_in(t1), Some(Duration::from_secs(5)));
+
+        let t2 = t1 + Duration::from_secs(5);
+        queue.tick(t2);
+        assert_eq!(queue.visible().len(), 1);
+        assert_eq!(queue.next_expiry_in(t2), Some(Duration::from_secs(3)));
+
+        queue.tick(t0 + Duration::from_secs(10));
+        assert!(queue.is_empty());
+        assert_eq!(queue.next_expiry_in(t0 + Duration::from_secs(10)), None);
+    }
 
     #[test]
     fn error_is_not_overwritten_by_later_success_toasts() {

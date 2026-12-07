@@ -44,8 +44,9 @@ impl SpLogApp {
         engine.set_language(self.gui.appearance.language.code());
     }
 
-    /// Buduje migawkę stanu (radio, rotor, nagrody, ostatnia łączność) widoczną
-    /// dla getterów pluginów Rhai. Wywoływana co klatkę oraz po zapisie łączności.
+    /// Refreshes the read-only state that plugins see. STAGE-V141 #2 (P-11): the snapshot is
+    /// rebuilt (string copies + write lock) only when its inputs change; an unchanged frame
+    /// costs one hash of borrowed fields.
     pub fn refresh_plugin_snapshot(&mut self) {
         let awards = {
             let guard = self
@@ -53,74 +54,70 @@ impl SpLogApp {
                 .awards_engine
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            crate::plugins::bridge::AwardSnapshot {
-                dxcc_worked: guard.worked_dxcc_all.len() as i64,
-                dxcc_confirmed: guard.confirmed_dxcc.len() as i64,
-                waz_worked: guard.worked_waz.len() as i64,
-                was_worked: guard.worked_was.len() as i64,
-                wac_worked: guard.worked_wac.len() as i64,
-                iota_worked: guard.worked_iota.len() as i64,
-                pota_parks_worked: guard.worked_pota.len() as i64,
-                sota_summits_worked: guard.worked_sota.len() as i64,
-                pga_gminas_worked: guard.worked_pga.len() as i64,
-            }
+            [
+                guard.worked_dxcc_all.len() as i64,
+                guard.confirmed_dxcc.len() as i64,
+                guard.worked_waz.len() as i64,
+                guard.worked_was.len() as i64,
+                guard.worked_wac.len() as i64,
+                guard.worked_iota.len() as i64,
+                guard.worked_pota.len() as i64,
+                guard.worked_sota.len() as i64,
+                guard.worked_pga.len() as i64,
+            ]
         };
-
         let award = self.entry.active_award_status.as_ref();
-        let last_qso = crate::plugins::bridge::QsoSnapshot {
-            callsign: self.entry.callsign.clone(),
-            band: self.entry.band.clone(),
-            mode: self.entry.mode.clone(),
-            freq_mhz: self.cat.rig_state.frequency_hz as f64 / 1_000_000.0,
-            name: self.entry.name.clone(),
-            qth: self.entry.qth.clone(),
-            gridsquare: self.entry.grid.clone(),
-            country: self
-                .entry
-                .active_prefix_info
-                .as_ref()
-                .map(|i| i.country.clone())
-                .unwrap_or_default(),
-            dxcc: self
-                .entry
-                .active_prefix_info
-                .as_ref()
-                .map(|i| i.dxcc.to_string())
-                .unwrap_or_default(),
-            sota_ref: self.entry.sota.clone(),
-            pota_ref: self.entry.pota.clone(),
-            my_sota_ref: self.entry.my_refs.sota.clone(),
-            my_pota_ref: self.entry.my_refs.pota.clone(),
-            pga_ref: self.entry.pga.clone(),
-            iota: self.entry.iota.clone(),
-            state: self.entry.state.clone(),
-            rst_sent: self.entry.rst_sent.clone(),
-            rst_rcvd: self.entry.rst_rcvd.clone(),
-            comment: self.entry.comment.clone(),
-            is_atno: award.is_some_and(|s| s.is_new_dxcc),
-            is_new_band: award.is_some_and(|s| s.is_new_band),
-            is_new_mode: award.is_some_and(|s| s.is_new_mode),
-            is_new_iota: award.is_some_and(|s| s.is_new_iota),
-            is_new_waz: award.is_some_and(|s| s.is_new_waz),
-            is_new_was: award.is_some_and(|s| s.is_new_was),
-            is_new_wac: award.is_some_and(|s| s.is_new_wac),
-            is_new_pga: award.is_some_and(|s| s.is_new_pga),
+        let prefix = self.entry.active_prefix_info.as_ref();
+        let inputs = PluginSnapshotInputs {
+            rig_frequency_hz: self.cat.rig_state.frequency_hz,
+            rig_mode: &self.cat.rig_state.mode,
+            rig_connected: self.cat.rig_state.connected,
+            rotor_azimuth_bits: self.cat.rotor_state.azimuth_deg.to_bits(),
+            rotor_elevation_bits: self.cat.rotor_state.elevation_deg.to_bits(),
+            my_call: &self.config.station.callsign,
+            qso_count: self.log_view.qso_numbers.len(),
+            awards,
+            callsign: &self.entry.callsign,
+            band: &self.entry.band,
+            mode: &self.entry.mode,
+            name: &self.entry.name,
+            qth: &self.entry.qth,
+            gridsquare: &self.entry.grid,
+            country: prefix.map_or("", |i| i.country.as_str()),
+            dxcc: prefix.map(|i| i.dxcc),
+            sota_ref: &self.entry.sota,
+            pota_ref: &self.entry.pota,
+            my_sota_ref: &self.entry.my_refs.sota,
+            my_pota_ref: &self.entry.my_refs.pota,
+            pga_ref: &self.entry.pga,
+            iota: &self.entry.iota,
+            state: &self.entry.state,
+            rst_sent: &self.entry.rst_sent,
+            rst_rcvd: &self.entry.rst_rcvd,
+            comment: &self.entry.comment,
+            award_flags: [
+                award.is_some_and(|s| s.is_new_dxcc),
+                award.is_some_and(|s| s.is_new_band),
+                award.is_some_and(|s| s.is_new_mode),
+                award.is_some_and(|s| s.is_new_iota),
+                award.is_some_and(|s| s.is_new_waz),
+                award.is_some_and(|s| s.is_new_was),
+                award.is_some_and(|s| s.is_new_wac),
+                award.is_some_and(|s| s.is_new_pga),
+            ],
         };
-
-        self.services
-            .plugin_engine
-            .set_snapshot(crate::plugins::bridge::PluginSnapshot {
-                rig_freq_mhz: self.cat.rig_state.frequency_hz as f64 / 1_000_000.0,
-                rig_mode: self.cat.rig_state.mode.clone(),
-                rig_band: self.entry.band.clone(),
-                rig_connected: self.cat.rig_state.connected,
-                rotor_azimuth_deg: self.cat.rotor_state.azimuth_deg,
-                rotor_elevation_deg: self.cat.rotor_state.elevation_deg,
-                my_call: self.config.station.callsign.clone(),
-                qso_count: self.log_view.qso_numbers.len() as i64,
-                awards,
-                last_qso,
-            });
+        let signature = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            inputs.hash(&mut hasher);
+            hasher.finish()
+        };
+        if self.plugins_ui.snapshot_signature == Some(signature) {
+            return;
+        }
+        let snapshot = inputs.to_snapshot();
+        self.services.plugin_engine.set_snapshot(snapshot);
+        self.plugins_ui.snapshot_signature = Some(signature);
     }
 
     /// Odpytuje kanał wyników zapytań POTA/SOTA z akcji pluginów i uruchamia
@@ -437,4 +434,117 @@ async fn play_plugin_voice(
         .await
         .map_err(PluginVoiceError::Transmit);
     played.and(released)
+}
+
+/// Borrowed inputs of the plugin snapshot (STAGE-V141 #2, P-11). The snapshot is built only
+/// from these fields and their hash decides whether it is rebuilt, so an input cannot be left
+/// out of the change check. Floats are kept as bit patterns so the struct can be hashed.
+#[derive(Hash)]
+struct PluginSnapshotInputs<'a> {
+    rig_frequency_hz: u64,
+    rig_mode: &'a str,
+    rig_connected: bool,
+    rotor_azimuth_bits: u32,
+    rotor_elevation_bits: u32,
+    my_call: &'a str,
+    qso_count: usize,
+    /// DXCC worked/confirmed, WAZ, WAS, WAC, IOTA, POTA, SOTA, PGA.
+    awards: [i64; 9],
+    callsign: &'a str,
+    band: &'a str,
+    mode: &'a str,
+    name: &'a str,
+    qth: &'a str,
+    gridsquare: &'a str,
+    country: &'a str,
+    dxcc: Option<u32>,
+    sota_ref: &'a str,
+    pota_ref: &'a str,
+    my_sota_ref: &'a str,
+    my_pota_ref: &'a str,
+    pga_ref: &'a str,
+    iota: &'a str,
+    state: &'a str,
+    rst_sent: &'a str,
+    rst_rcvd: &'a str,
+    comment: &'a str,
+    /// ATNO, new band, new mode, new IOTA, new WAZ, new WAS, new WAC, new PGA.
+    award_flags: [bool; 8],
+}
+
+impl PluginSnapshotInputs<'_> {
+    fn to_snapshot(&self) -> crate::plugins::bridge::PluginSnapshot {
+        let freq_mhz = self.rig_frequency_hz as f64 / 1_000_000.0;
+        let [
+            dxcc_worked,
+            dxcc_confirmed,
+            waz_worked,
+            was_worked,
+            wac_worked,
+            iota_worked,
+            pota_parks_worked,
+            sota_summits_worked,
+            pga_gminas_worked,
+        ] = self.awards;
+        let [
+            is_atno,
+            is_new_band,
+            is_new_mode,
+            is_new_iota,
+            is_new_waz,
+            is_new_was,
+            is_new_wac,
+            is_new_pga,
+        ] = self.award_flags;
+        crate::plugins::bridge::PluginSnapshot {
+            rig_freq_mhz: freq_mhz,
+            rig_mode: self.rig_mode.to_string(),
+            rig_band: self.band.to_string(),
+            rig_connected: self.rig_connected,
+            rotor_azimuth_deg: f32::from_bits(self.rotor_azimuth_bits),
+            rotor_elevation_deg: f32::from_bits(self.rotor_elevation_bits),
+            my_call: self.my_call.to_string(),
+            qso_count: self.qso_count as i64,
+            awards: crate::plugins::bridge::AwardSnapshot {
+                dxcc_worked,
+                dxcc_confirmed,
+                waz_worked,
+                was_worked,
+                wac_worked,
+                iota_worked,
+                pota_parks_worked,
+                sota_summits_worked,
+                pga_gminas_worked,
+            },
+            last_qso: crate::plugins::bridge::QsoSnapshot {
+                callsign: self.callsign.to_string(),
+                band: self.band.to_string(),
+                mode: self.mode.to_string(),
+                freq_mhz,
+                name: self.name.to_string(),
+                qth: self.qth.to_string(),
+                gridsquare: self.gridsquare.to_string(),
+                country: self.country.to_string(),
+                dxcc: self.dxcc.map(|d| d.to_string()).unwrap_or_default(),
+                sota_ref: self.sota_ref.to_string(),
+                pota_ref: self.pota_ref.to_string(),
+                my_sota_ref: self.my_sota_ref.to_string(),
+                my_pota_ref: self.my_pota_ref.to_string(),
+                pga_ref: self.pga_ref.to_string(),
+                iota: self.iota.to_string(),
+                state: self.state.to_string(),
+                rst_sent: self.rst_sent.to_string(),
+                rst_rcvd: self.rst_rcvd.to_string(),
+                comment: self.comment.to_string(),
+                is_atno,
+                is_new_band,
+                is_new_mode,
+                is_new_iota,
+                is_new_waz,
+                is_new_was,
+                is_new_wac,
+                is_new_pga,
+            },
+        }
+    }
 }

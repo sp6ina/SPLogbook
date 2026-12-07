@@ -458,9 +458,13 @@ fn main() -> Result<(), eframe::Error> {
         scp.load_from_reader(std::io::BufReader::new(file));
     }
 
-    // Wzbogać bazę podpowiedzi SCP o znaki znane z lokalnego dziennika
-    // (umożliwia lokalne podpowiadanie oraz korektę rozmytych znaków).
-    if let Ok(distinct_calls) = log_db.get_distinct_callsigns() {
+    // Wzbogać bazę podpowiedzi SCP o znaki znane z aktywnego dziennika (umożliwia lokalne
+    // podpowiadanie oraz korektę rozmytych znaków). Tylko aktywny dziennik (DATA-005,
+    // STAGE-V141 #2 P-03) — tak samo jak `rebuild_scp` po przełączeniu dziennika.
+    let startup_journal_id = log_db
+        .get_active_journal()
+        .map_or_else(|_| "DEFAULT".to_string(), |journal| journal.id);
+    if let Ok(distinct_calls) = log_db.get_all_distinct_callsigns_for_journal(&startup_journal_id) {
         for call in distinct_calls {
             scp.insert(&call);
         }

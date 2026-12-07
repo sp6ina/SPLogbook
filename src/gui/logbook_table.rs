@@ -648,10 +648,11 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 let Some(&idx) = page_indices.get(row.index()) else {
                     return;
                 };
-                let Some(qso_ref) = app.log_view.recent_qsos.get(idx) else {
+                // P-12: the row is borrowed, not cloned; a copy is made only for the edit
+                // or delete action that was actually clicked.
+                let Some(qso) = app.log_view.recent_qsos.get(idx) else {
                     return;
                 };
-                let qso = qso_ref.clone();
                 let qso_id = qso.id;
 
                 row.col(|ui| {
@@ -686,18 +687,15 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                         let mut checked = app.log_view.selected_qso_ids.contains(&id);
                         if ui.checkbox(&mut checked, "").changed() {
                             if checked {
-                                if !app.log_view.selected_qso_ids.contains(&id) {
-                                    app.log_view.selected_qso_ids.push(id);
-                                }
+                                app.log_view.selected_qso_ids.insert(id);
                             } else {
-                                app.log_view.selected_qso_ids.retain(|x| *x != id);
+                                app.log_view.selected_qso_ids.remove(&id);
                             }
                         }
                     }
                 });
 
                 for (col_id, _label, _w) in &visible_cols {
-                    let col_id = col_id.clone();
                     row.col(|ui| match col_id.as_str() {
                         "nr" => {
                             ui.label(
@@ -794,15 +792,13 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     // Zastosuj przełączenie zaznaczenia całej strony
     if select_all != all_selected {
         if select_all {
-            for id in &page_ids {
-                if !app.log_view.selected_qso_ids.contains(id) {
-                    app.log_view.selected_qso_ids.push(*id);
-                }
-            }
-        } else {
             app.log_view
                 .selected_qso_ids
-                .retain(|id| !page_ids.contains(id));
+                .extend(page_ids.iter().copied());
+        } else {
+            for id in &page_ids {
+                app.log_view.selected_qso_ids.remove(id);
+            }
         }
     }
 

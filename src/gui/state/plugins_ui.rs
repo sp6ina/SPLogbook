@@ -11,6 +11,9 @@ pub struct PluginUiState {
     pub log: Vec<String>,
     pub notifications: Vec<String>,
     pub lookup_rx: Option<Receiver<PluginLookupResult>>,
+    /// Hash of the inputs of the last snapshot handed to the plugin engine (STAGE-V141 #2,
+    /// P-11); `None` until the first snapshot.
+    pub snapshot_signature: Option<u64>,
 }
 
 impl PluginUiState {

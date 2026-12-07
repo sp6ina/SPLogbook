@@ -272,7 +272,7 @@ impl SpLogApp {
 
     /// Faza obsługi skrótów klawiaturowych, palety poleceń i wejść globalnych (GUI-001, F-17).
     pub fn handle_input_and_shortcuts(&mut self, ctx: &egui::Context) {
-        let registry = ShortcutRegistry::default();
+        let registry = ShortcutRegistry::standard();
         let gates = self.refresh_shortcut_gates(ctx);
         let active_context = self.determine_active_focus_context(ctx);
         let shortcut_context = active_context.to_shortcut_context();

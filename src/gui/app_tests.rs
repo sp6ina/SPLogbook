@@ -4083,6 +4083,198 @@ fn awards_after_incremental_delete_match_a_rebuild_from_the_database() {
     assert!(!incremental.contains(&230));
 }
 
+/// STAGE-V141 #2 (P-04): an edit rebuilds the awards once, from the in-memory view, and the
+/// result equals a full rebuild from the database — for the edited and the untouched rows.
+#[test]
+fn v141_awards_after_edit_match_a_rebuild_from_the_database() {
+    fn award_fingerprint(
+        app: &SpLogApp,
+    ) -> (
+        Option<String>,
+        Vec<u32>,
+        Vec<u32>,
+        Vec<(String, String, String)>,
+    ) {
+        let awards = app.services.awards_engine.lock().unwrap();
+        let mut worked: Vec<u32> = awards.worked_dxcc_all.iter().copied().collect();
+        let mut confirmed: Vec<u32> = awards.confirmed_dxcc.iter().copied().collect();
+        let mut calls: Vec<(String, String, String)> =
+            awards.worked_calls.iter().cloned().collect();
+        worked.sort_unstable();
+        confirmed.sort_unstable();
+        calls.sort();
+        (awards.scoped_journal_id.clone(), worked, confirmed, calls)
+    }
+
+    let mut app = s2_app();
+    let journal = app.active_journal.id.clone();
+    {
+        let db = app.services.log_db.lock().unwrap();
+        for (call, band, dxcc) in [
+            ("SP1AAA", "20m", 269),
+            ("DL1BBB", "40m", 230),
+            ("OK1CCC", "15m", 503),
+        ] {
+            let mut qso = QsoRecord::new(call, band, "CW");
+            qso.journal_id = Some(journal.clone());
+            qso.qso_date = "20261001".to_string();
+            qso.time_on = "1200".to_string();
+            qso.dxcc = Some(dxcc);
+            db.insert_qso(&qso).unwrap();
+        }
+    }
+    app.rebuild_awards_full();
+
+    // Edit: DL1BBB becomes a confirmed G station on 10m — the old entity must disappear.
+    let mut edited = app
+        .log_view
+        .recent_qsos
+        .iter()
+        .find(|q| q.callsign == "DL1BBB")
+        .cloned()
+        .unwrap();
+    edited.callsign = "G4EDIT".to_string();
+    edited.band = "10m".to_string();
+    edited.dxcc = Some(223);
+    edited.lotw_qsl_rcvd = "Y".to_string();
+    app.log_view.editing_qso = Some(edited.clone());
+    app.save_edited_qso();
+    assert!(app.log_view.editing_qso.is_none());
+
+    let incremental = award_fingerprint(&app);
+    assert_eq!(incremental.0.as_deref(), Some(journal.as_str()));
+    assert!(!incremental.1.contains(&230), "old entity is gone");
+    assert!(incremental.1.contains(&223) && incremental.2.contains(&223));
+    assert!(incremental.1.contains(&269) && incremental.1.contains(&503));
+    assert!(
+        incremental
+            .3
+            .contains(&("G4EDIT".to_string(), "10m".to_string(), "CW".to_string()))
+    );
+
+    app.rebuild_awards_full();
+    assert_eq!(award_fingerprint(&app), incremental, "edit == full rebuild");
+}
+
+/// STAGE-V141 #2 (P-12): the selection is a set of stable ids — selecting twice is a no-op,
+/// bulk delete removes exactly the selected rows in a deterministic (ascending id) order,
+/// and undo brings all of them back.
+#[test]
+fn v141_selection_set_bulk_delete_and_undo() {
+    let mut app = s2_app();
+    let journal = app.active_journal.id.clone();
+    {
+        let db = app.services.log_db.lock().unwrap();
+        for day in 1..=6 {
+            let mut qso = QsoRecord::new(format!("SP{day}SEL"), "20m", "CW");
+            qso.journal_id = Some(journal.clone());
+            qso.qso_date = format!("202611{day:02}");
+            qso.time_on = "1200".to_string();
+            db.insert_qso(&qso).unwrap();
+        }
+    }
+    app.reload_qsos();
+    let ids: Vec<i64> = app
+        .log_view
+        .recent_qsos
+        .iter()
+        .filter_map(|q| q.id)
+        .collect();
+    let chosen = [ids[4], ids[1], ids[3]];
+    for id in chosen.iter().chain(chosen.iter()) {
+        app.log_view.selected_qso_ids.insert(*id);
+    }
+    assert_eq!(app.log_view.selected_qso_ids.len(), 3);
+
+    app.delete_selected_qso();
+    assert!(app.log_view.selected_qso_ids.is_empty());
+    let left: Vec<i64> = app
+        .log_view
+        .recent_qsos
+        .iter()
+        .filter_map(|q| q.id)
+        .collect();
+    assert_eq!(left, [ids[0], ids[2], ids[5]]);
+    match app.log_view.undo_stack.front() {
+        Some(crate::gui::state::log_view::UndoAction::DeleteBatch { qsos, .. }) => {
+            let mut expected = chosen.to_vec();
+            expected.sort_unstable();
+            let order: Vec<i64> = qsos.iter().filter_map(|q| q.id).collect();
+            assert_eq!(order, expected, "batch order is deterministic");
+        }
+        other => panic!("expected a batch undo entry, got {other:?}"),
+    }
+
+    app.perform_undo();
+    assert_eq!(app.log_view.recent_qsos.len(), 6);
+}
+
+/// STAGE-V141 #2 (P-11): the plugin snapshot is rebuilt only when an input changes, and every
+/// change (entry, rig, rotor, journal size) still reaches the plugins.
+#[test]
+fn v141_plugin_snapshot_follows_every_input_change() {
+    let mut app = s2_app();
+    app.entry.callsign = "SP1PLG".to_string();
+    app.refresh_plugin_snapshot();
+    let first = app.plugins_ui.snapshot_signature.expect("first snapshot");
+    let snapshot = app.services.plugin_engine.snapshot();
+    assert_eq!(snapshot.last_qso.callsign, "SP1PLG");
+
+    // Unchanged inputs: same signature, nothing to rebuild.
+    app.refresh_plugin_snapshot();
+    assert_eq!(app.plugins_ui.snapshot_signature, Some(first));
+
+    app.entry.comment = "test".to_string();
+    app.refresh_plugin_snapshot();
+    assert_eq!(
+        app.services.plugin_engine.snapshot().last_qso.comment,
+        "test"
+    );
+
+    app.cat.rig_state.frequency_hz = 7_012_000;
+    app.refresh_plugin_snapshot();
+    let snapshot = app.services.plugin_engine.snapshot();
+    assert!((snapshot.rig_freq_mhz - 7.012).abs() < 1e-9);
+    assert!((snapshot.last_qso.freq_mhz - 7.012).abs() < 1e-9);
+
+    app.cat.rotor_state.azimuth_deg = 123.5;
+    app.refresh_plugin_snapshot();
+    assert!((app.services.plugin_engine.snapshot().rotor_azimuth_deg - 123.5).abs() < 1e-6);
+
+    app.entry.callsign = "SP1PLG".to_string();
+    app.entry.band = "40m".to_string();
+    app.entry.mode = "CW".to_string();
+    app.entry.rst_sent = "599".to_string();
+    app.entry.rst_rcvd = "599".to_string();
+    app.save_qso();
+    app.refresh_plugin_snapshot();
+    assert_eq!(app.services.plugin_engine.snapshot().qso_count, 1);
+    assert_ne!(app.plugins_ui.snapshot_signature, Some(first));
+}
+
+/// STAGE-V141 #2 (P-11): the shared CAT state is copied only on change, with the same result
+/// as a copy every frame — also after another writer changed the shared state.
+#[test]
+fn v141_cat_shared_state_is_synced_only_on_change() {
+    let mut app = s2_app();
+    app.runtime.rest_api_enabled = true;
+    app.cat.rig_state.frequency_hz = 21_074_000;
+    app.sync_cat_shared_state_and_api();
+    assert_eq!(*app.cat.shared_state.read().unwrap(), app.cat.rig_state);
+
+    app.cat.shared_state.write().unwrap().frequency_hz = 1;
+    app.sync_cat_shared_state_and_api();
+    assert_eq!(*app.cat.shared_state.read().unwrap(), app.cat.rig_state);
+
+    app.runtime.rest_api_enabled = false;
+    app.cat.rig_state.frequency_hz = 3_573_000;
+    app.sync_cat_shared_state_and_api();
+    assert_eq!(
+        app.cat.shared_state.read().unwrap().frequency_hz,
+        21_074_000
+    );
+}
+
 // ======================================================================================
 // STAGE-V140-S5: wyniki poleceń rotatora trafiają do GUI dopiero po odpowiedzi rotctld
 // ======================================================================================
@@ -6750,7 +6942,7 @@ fn s17c_restore_clears_stale_ui_state_and_recovers_upload_checkpoints() {
     };
     app.log_view.undo_stack.push_back(action.clone());
     app.log_view.redo_stack.push_back(action);
-    app.log_view.selected_qso_ids = vec![stale_id];
+    app.log_view.selected_qso_ids = std::collections::HashSet::from([stale_id]);
     app.log_view.editing_qso = Some(stale.clone());
     app.log_view.drill_filter = Some(crate::gui::drill_filter::DrillFilter::Band(
         "20m".to_string(),
@@ -6773,7 +6965,7 @@ fn s17c_restore_clears_stale_ui_state_and_recovers_upload_checkpoints() {
         "undo cannot touch the new log"
     );
     assert!(app.log_view.redo_stack.is_empty());
-    assert_eq!(app.log_view.selected_qso_ids, Vec::<i64>::new());
+    assert!(app.log_view.selected_qso_ids.is_empty());
     assert!(app.log_view.editing_qso.is_none());
     assert!(app.log_view.drill_filter.is_none());
     assert_eq!(app.duplicates.groups, Vec::<Vec<QsoRecord>>::new());

@@ -221,6 +221,48 @@ impl QsoIngestor {
         &self,
         id: i64,
         journal_id: &str,
+        qso: QsoRecord,
+    ) -> Result<Option<QsoRecord>, IngestError> {
+        let Some(qso) = self.store_update_scoped(id, journal_id, qso)? else {
+            return Ok(None);
+        };
+
+        {
+            let all = {
+                let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
+                db.get_all_qsos_for_journal(journal_id)
+                    .map_err(IngestError::Storage)?
+            };
+            let mut awards = self.awards.lock().unwrap_or_else(PoisonError::into_inner);
+            awards.rebuild_from_qsos(&all);
+        }
+
+        self.finish_update(&qso);
+        Ok(Some(qso))
+    }
+
+    /// Jak [`Self::update_existing_scoped`], ale **bez** odczytu całego dziennika i przebudowy
+    /// `AwardsEngine` (STAGE-V141 #2, P-04). Wywołujący, który trzyma cały dziennik w pamięci
+    /// (GUI), musi sam przebudować dyplomy z własnego widoku — dzięki temu edycja z GUI daje
+    /// jedną przebudowę zamiast dwóch i nie czyta ponownie całej bazy.
+    pub fn update_existing_scoped_deferred_awards(
+        &self,
+        id: i64,
+        journal_id: &str,
+        qso: QsoRecord,
+    ) -> Result<Option<QsoRecord>, IngestError> {
+        let Some(qso) = self.store_update_scoped(id, journal_id, qso)? else {
+            return Ok(None);
+        };
+        self.finish_update(&qso);
+        Ok(Some(qso))
+    }
+
+    /// Normalizuje, waliduje i zapisuje zmieniony rekord w zakresie dziennika.
+    fn store_update_scoped(
+        &self,
+        id: i64,
+        journal_id: &str,
         mut qso: QsoRecord,
     ) -> Result<Option<QsoRecord>, IngestError> {
         normalize_qso_fields(&mut qso);
@@ -259,17 +301,11 @@ impl QsoIngestor {
         }
 
         qso.id = Some(id);
+        Ok(Some(qso))
+    }
 
-        {
-            let all = {
-                let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
-                db.get_all_qsos_for_journal(journal_id)
-                    .map_err(IngestError::Storage)?
-            };
-            let mut awards = self.awards.lock().unwrap_or_else(PoisonError::into_inner);
-            awards.rebuild_from_qsos(&all);
-        }
-
+    /// Wspólny koniec aktualizacji: SCP zna nowy znak, a subskrybenci dostają zdarzenie.
+    fn finish_update(&self, qso: &QsoRecord) {
         {
             let mut scp = self.scp.lock().unwrap_or_else(PoisonError::into_inner);
             scp.insert(&qso.callsign);
@@ -282,8 +318,6 @@ impl QsoIngestor {
             frequency_hz: (qso.freq.unwrap_or(0.0) * 1_000_000.0) as u64,
             time_utc: qso.time_on.clone(),
         });
-
-        Ok(Some(qso))
     }
 
     /// Aktualizuje istniejący rekord QSO w domyślnym lub wskazanym w rekordzie dzienniku
@@ -305,22 +339,32 @@ impl QsoIngestor {
     /// W razie awarii procesu, restartu aplikacji lub wykrycia rozbieżności pamięciowej,
     /// wywołanie tej metody przywraca 100% deterministyczną spójność stanów pochodnych
     /// bez konieczności ponownego przetwarzania zdarzeń.
-    pub fn rebuild_derived_state(&self) -> Result<(), IngestError> {
-        let all = {
+    ///
+    /// Stan pochodny dotyczy wyłącznie wskazanego dziennika (DATA-005, STAGE-V141 #2): dyplomy
+    /// powstają z jego QSO, a SCP z jego unikalnych znaków (jedno zapytanie `DISTINCT` zamiast
+    /// wstawiania znaku każdego QSO). Inne dzienniki nie przeciekają do podpowiedzi ani dyplomów.
+    pub fn rebuild_derived_state(&self, journal_id: &str) -> Result<(), IngestError> {
+        let (rows, calls) = {
             let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
-            db.get_all_qsos().map_err(IngestError::Storage)?
+            let rows = db
+                .get_all_qsos_for_journal(journal_id)
+                .map_err(IngestError::Storage)?;
+            let calls = db
+                .get_all_distinct_callsigns_for_journal(journal_id)
+                .map_err(IngestError::Storage)?;
+            (rows, calls)
         };
 
         {
             let mut awards = self.awards.lock().unwrap_or_else(PoisonError::into_inner);
-            awards.rebuild_from_qsos(&all);
+            awards.rebuild_for_journal(journal_id, &rows);
         }
 
         {
             let mut scp = self.scp.lock().unwrap_or_else(PoisonError::into_inner);
             scp.clear();
-            for qso in &all {
-                scp.insert(&qso.callsign);
+            for call in &calls {
+                scp.insert(call);
             }
         }
 
@@ -1747,7 +1791,7 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
         }
 
         // Odbudowujemy stan z bazy danych
-        fixture.ingestor.rebuild_derived_state().unwrap();
+        fixture.ingestor.rebuild_derived_state("DEFAULT").unwrap();
 
         // AwardsEngine został w 100% zrekonstruowany z SQLite
         {
@@ -1793,7 +1837,7 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
         }
 
         // Odbudowujemy stan z bazy
-        fixture.ingestor.rebuild_derived_state().unwrap();
+        fixture.ingestor.rebuild_derived_state("DEFAULT").unwrap();
 
         // ScpEngine zawiera tylko znaki z bazy SQLite
         {
@@ -1807,6 +1851,152 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
             assert_eq!(scp.search("SP1", 5).len(), 1);
             assert_eq!(scp.search("SP2", 5).len(), 1);
         }
+    }
+
+    #[test]
+    fn v141_rebuild_derived_state_is_scoped_to_one_journal() {
+        let fixture = TestFixture::new();
+        fixture.create_journal("CONTEST");
+        fixture
+            .ingestor
+            .ingest(sample_valid_qso("SP1AAA"), QsoOrigin::Form)
+            .unwrap();
+        let mut contest = sample_valid_qso("SP9ZZZ");
+        contest.journal_id = Some("CONTEST".to_string());
+        fixture.ingestor.ingest(contest, QsoOrigin::Form).unwrap();
+
+        fixture.ingestor.rebuild_derived_state("DEFAULT").unwrap();
+
+        {
+            let awards = fixture
+                .ingestor
+                .awards
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(awards.scoped_journal_id.as_deref(), Some("DEFAULT"));
+            assert_eq!(awards.worked_calls.len(), 1);
+            assert!(
+                awards
+                    .worked_calls
+                    .iter()
+                    .all(|(call, _, _)| call == "SP1AAA")
+            );
+        }
+        {
+            let scp = fixture
+                .ingestor
+                .scp
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(scp.len(), 1);
+            assert_eq!(scp.search("SP1", 5), ["SP1AAA"]);
+            assert_eq!(scp.search("SP9", 5), [] as [String; 0]);
+        }
+
+        fixture.ingestor.rebuild_derived_state("CONTEST").unwrap();
+        let awards = fixture
+            .ingestor
+            .awards
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(awards.scoped_journal_id.as_deref(), Some("CONTEST"));
+        assert!(
+            awards
+                .worked_calls
+                .iter()
+                .all(|(call, _, _)| call == "SP9ZZZ")
+        );
+    }
+
+    #[test]
+    fn v141_deferred_update_stores_without_reading_the_journal_for_awards() {
+        let mut fixture = TestFixture::new();
+        let outcome = fixture
+            .ingestor
+            .ingest(sample_valid_qso("SP1AAA"), QsoOrigin::Form)
+            .unwrap();
+        let id = outcome.qso.id.unwrap();
+        while fixture.events_rx.try_recv().is_ok() {}
+
+        let mut edited = outcome.qso.clone();
+        edited.callsign = "sp3xyz".to_string();
+        let updated = fixture
+            .ingestor
+            .update_existing_scoped_deferred_awards(id, "DEFAULT", edited)
+            .unwrap()
+            .expect("the edited row exists");
+
+        // Zapis, normalizacja, SCP i zdarzenie działają jak w pełnej ścieżce.
+        assert_eq!(updated.callsign, "SP3XYZ");
+        assert_eq!(fixture.get_qso(id).unwrap().callsign, "SP3XYZ");
+        assert_eq!(
+            fixture
+                .ingestor
+                .scp
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .search("SP3", 5),
+            ["SP3XYZ"]
+        );
+        match fixture.events_rx.try_recv().expect("event must be emitted") {
+            AppEvent::QsoLogged { callsign, .. } => assert_eq!(callsign, "SP3XYZ"),
+            other => panic!("expected QsoLogged, got {other:?}"),
+        }
+
+        // Dyplomy przebudowuje wywołujący (GUI) — ścieżka odroczona ich nie dotyka.
+        {
+            let awards = fixture
+                .ingestor
+                .awards
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            assert!(
+                awards
+                    .worked_calls
+                    .iter()
+                    .any(|(call, _, _)| call == "SP1AAA")
+            );
+            assert!(
+                !awards
+                    .worked_calls
+                    .iter()
+                    .any(|(call, _, _)| call == "SP3XYZ")
+            );
+        }
+
+        // Brak wiersza = Ok(None), bez błędu i bez zdarzenia.
+        assert!(
+            fixture
+                .ingestor
+                .update_existing_scoped_deferred_awards(999_999, "DEFAULT", updated.clone())
+                .unwrap()
+                .is_none()
+        );
+        assert!(fixture.events_rx.try_recv().is_err());
+
+        // Pełna ścieżka (REST API) nadal przebudowuje dyplomy z bazy.
+        fixture
+            .ingestor
+            .update_existing_scoped(id, "DEFAULT", updated)
+            .unwrap()
+            .unwrap();
+        let awards = fixture
+            .ingestor
+            .awards
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            awards
+                .worked_calls
+                .iter()
+                .any(|(call, _, _)| call == "SP3XYZ")
+        );
+        assert!(
+            !awards
+                .worked_calls
+                .iter()
+                .any(|(call, _, _)| call == "SP1AAA")
+        );
     }
 
     #[test]

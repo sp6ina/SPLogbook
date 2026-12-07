@@ -11877,15 +11877,25 @@ fn r1c_r1d_legacy_databases_removed_and_xdg_precedence_guard() {
     }
 
     // 2. Brak zahardkodowanych wywołań scp.insert("...") w src/main.rs (F-11);
-    // jedynym dopuszczalnym użyciem jest dynamiczne zasilanie z log_db.get_distinct_callsigns.
+    // jedynym dopuszczalnym użyciem jest dynamiczne zasilanie znakami aktywnego dziennika
+    // (STAGE-V141 #2, P-03 / DATA-005): `get_all_distinct_callsigns_for_journal`, nigdy
+    // `get_distinct_callsigns()` ze wszystkich dzienników.
     let main_src = p1_f20r_code(&p1_f20_read("src/main.rs"));
     assert!(
         !main_src.contains("scp.insert(\""),
         "F-11: src/main.rs nie może zawierać zahardkodowanych wywołań scp.insert(\"...\")"
     );
+    assert!(
+        main_src.contains("get_all_distinct_callsigns_for_journal(&startup_journal_id)"),
+        "P-03: startowy SCP musi pochodzić z aktywnego dziennika"
+    );
+    assert!(
+        !main_src.contains("get_distinct_callsigns()"),
+        "P-03: startowy SCP nie może mieszać znaków wszystkich dzienników"
+    );
     for line in main_src.lines().filter(|l| l.contains("scp.insert(")) {
         assert!(
-            line.trim() == "scp.insert(&call);" && main_src.contains("get_distinct_callsigns"),
+            line.trim() == "scp.insert(&call);",
             "F-11: nieoczekiwane wywołanie scp.insert( w src/main.rs: {line}"
         );
     }

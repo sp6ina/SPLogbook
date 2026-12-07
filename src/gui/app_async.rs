@@ -289,12 +289,21 @@ impl SpLogApp {
         }
     }
 
-    /// Synchronizuj stan radia do współdzielonego stanu serwera proxy oraz REST API
+    /// Synchronizuj stan radia do współdzielonego stanu serwera proxy oraz REST API.
+    ///
+    /// STAGE-V141 #2 (P-11): kopia (z alokacją napisów) i blokada zapisu tylko wtedy, gdy stan
+    /// się różni — w typowej klatce wystarcza porównanie pod blokadą odczytu. Wynik jest taki
+    /// sam jak przy kopiowaniu w każdej klatce (także gdy ktoś inny zmienił stan współdzielony).
     pub fn sync_cat_shared_state_and_api(&mut self) {
-        if (self.config.cat_sharing_enabled || self.runtime.rest_api_enabled)
-            && let Ok(mut shared) = self.cat.shared_state.write()
-        {
-            *shared = self.cat.rig_state.clone();
+        if self.config.cat_sharing_enabled || self.runtime.rest_api_enabled {
+            let differs = self
+                .cat
+                .shared_state
+                .read()
+                .is_ok_and(|shared| *shared != self.cat.rig_state);
+            if differs && let Ok(mut shared) = self.cat.shared_state.write() {
+                shared.clone_from(&self.cat.rig_state);
+            }
         }
 
         if self

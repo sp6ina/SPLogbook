@@ -769,7 +769,10 @@ impl SpLogApp {
     }
 
     pub fn delete_selected_qso(&mut self) {
-        let ids: Vec<i64> = std::mem::take(&mut self.log_view.selected_qso_ids);
+        let mut ids: Vec<i64> = std::mem::take(&mut self.log_view.selected_qso_ids)
+            .into_iter()
+            .collect();
+        ids.sort_unstable();
         if ids.is_empty() {
             return;
         }
@@ -865,9 +868,7 @@ impl SpLogApp {
                     });
                 self.log_view.redo_stack.clear();
                 // Usunięte QSO nie może pozostać w zaznaczeniu (stabilne ID).
-                self.log_view
-                    .selected_qso_ids
-                    .retain(|selected| *selected != id);
+                self.log_view.selected_qso_ids.remove(&id);
 
                 self.apply_removed_qsos(&[id]);
                 self.gui.chrome.status_message = Some(
@@ -1091,11 +1092,13 @@ impl SpLogApp {
                     warning_texts.join("; ")
                 ));
             }
-            match self.services.ingestor.update_existing_scoped(
-                id,
-                &self.active_journal.id,
-                qso.clone(),
-            ) {
+            // P-04: the ingestor does not reload the journal for awards; the single award
+            // rebuild below runs on the in-memory view (or after a full reload when filtered).
+            match self
+                .services
+                .ingestor
+                .update_existing_scoped_deferred_awards(id, &self.active_journal.id, qso.clone())
+            {
                 Ok(Some(updated)) => {
                     self.gui.chrome.status_message = Some(
                         Msg::new(key::MSG_QSO_UPDATED_CALL)

@@ -428,12 +428,16 @@ impl LogDatabase {
     /// Wszystkie unikalne, niepuste znaki wywoławcze dziennika — **bez limitu i bez sortowania**
     /// (STAGE-V140-S1). Źródło SCP: limit połączony z `ORDER BY callsign` ucinał alfabetycznie
     /// każdy dziennik większy niż limit (np. 0 z 5710 znaków SP przy 47 tys. unikalnych).
+    ///
+    /// Bez `UPPER(...)` (STAGE-V141 #2, P-03): znaki są normalizowane do wielkich liter przy
+    /// zapisie, a `ScpEngine::insert` i tak robi `trim` + wielkie litery i usuwa duplikaty, więc
+    /// funkcja na każdym wierszu była zbędna. Wynik to surowe wartości z kolumny.
     pub fn get_all_distinct_callsigns_for_journal(
         &self,
         journal_id: &str,
     ) -> Result<DistinctCallsigns> {
         let mut stmt = self.conn.prepare(
-            "SELECT DISTINCT UPPER(callsign) FROM qso_records \
+            "SELECT DISTINCT callsign FROM qso_records \
              WHERE journal_id = ?1 AND callsign IS NOT NULL AND TRIM(callsign) <> ''",
         )?;
         let rows = stmt.query_map(params![journal_id], |row| row.get::<_, String>(0))?;

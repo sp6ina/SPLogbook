@@ -17,6 +17,7 @@ use splogbook::core::station::AppConfig;
 use splogbook::gui::app::{AppDeps, AppInit, ShutdownPolicy, SpLogApp};
 use splogbook::gui::pagination::{PageMode, PaginationInput, PaginationWindow, paginate};
 use splogbook::gui::state::LogViewState;
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 const PAGE_SIZE: usize = 50;
@@ -314,7 +315,7 @@ fn stale_page_after_deleting_last_page() {
     let last_page = current_page_ids(&mut app);
     assert_eq!(last_page.len(), 20);
 
-    app.log_view.selected_qso_ids = last_page;
+    app.log_view.selected_qso_ids = last_page.into_iter().collect();
     app.delete_selected_qso();
     assert_eq!(app.log_view.recent_qsos.len(), 100);
     render_one_frame(&mut app);
@@ -332,7 +333,7 @@ fn deleting_all_rows_yields_explicit_empty_state() {
     let all_ids = current_page_ids(&mut app);
     assert_eq!(all_ids.len(), 30);
 
-    app.log_view.selected_qso_ids = all_ids;
+    app.log_view.selected_qso_ids = all_ids.into_iter().collect();
     app.delete_selected_qso();
     render_one_frame(&mut app);
 
@@ -404,7 +405,7 @@ fn sort_change_keeps_page_and_selection() {
     app.log_view.page_size = PAGE_SIZE;
     render_one_frame(&mut app);
     let selected = current_page_ids(&mut app)[0];
-    app.log_view.selected_qso_ids = vec![selected];
+    app.log_view.selected_qso_ids = HashSet::from([selected]);
 
     app.log_view.sort_column = 1;
     app.log_view.sort_asc = true;
@@ -518,7 +519,7 @@ fn selection_preserved_by_stable_id_across_filter() {
     app.log_view.page_size = PAGE_SIZE;
     render_one_frame(&mut app);
     let selected = current_page_ids(&mut app)[0];
-    app.log_view.selected_qso_ids = vec![selected];
+    app.log_view.selected_qso_ids = HashSet::from([selected]);
 
     search(&mut app, &synthetic_callsign(120));
     render_one_frame(&mut app);
@@ -536,7 +537,7 @@ fn selection_removed_when_record_deleted() {
     app.log_view.page_size = PAGE_SIZE;
     render_one_frame(&mut app);
     let id = current_page_ids(&mut app)[0];
-    app.log_view.selected_qso_ids = vec![id, 999_999];
+    app.log_view.selected_qso_ids = HashSet::from([id, 999_999]);
 
     app.delete_qso_by_id(id);
     assert!(!app.log_view.selected_qso_ids.contains(&id));
@@ -551,7 +552,7 @@ fn bulk_delete_clears_selection() {
     let mut app = app_with_rows(30);
     app.log_view.page_size = PAGE_SIZE;
     render_one_frame(&mut app);
-    app.log_view.selected_qso_ids = current_page_ids(&mut app);
+    app.log_view.selected_qso_ids = current_page_ids(&mut app).into_iter().collect();
     app.delete_selected_qso();
     assert!(app.log_view.selected_qso_ids.is_empty());
     render_one_frame(&mut app);
@@ -565,7 +566,7 @@ fn select_all_only_affects_current_page() {
     app.log_view.page = 0;
     render_one_frame(&mut app);
     let first_page = current_page_ids(&mut app);
-    app.log_view.selected_qso_ids = first_page.clone();
+    app.log_view.selected_qso_ids = first_page.iter().copied().collect();
 
     app.log_view.page = 1;
     render_one_frame(&mut app);
@@ -705,9 +706,9 @@ fn inconsistent_cache_is_repaired_on_render() {
 fn nonexistent_selection_id_is_safe() {
     let mut app = app_with_rows(30);
     app.log_view.page_size = PAGE_SIZE;
-    app.log_view.selected_qso_ids = vec![999_999];
+    app.log_view.selected_qso_ids = HashSet::from([999_999]);
     render_one_frame(&mut app);
-    assert_eq!(app.log_view.selected_qso_ids, vec![999_999]);
+    assert_eq!(app.log_view.selected_qso_ids, HashSet::from([999_999]));
     assert_page_invariants(&app);
 }
 

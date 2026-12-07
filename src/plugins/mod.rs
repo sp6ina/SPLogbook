@@ -341,6 +341,15 @@ impl PluginEngine {
     }
 
     /// Ustawia migawkę stanu widoczną dla getterów pluginów.
+    /// Copy of the state that plugin getters currently read.
+    pub fn snapshot(&self) -> PluginSnapshot {
+        self.state
+            .snapshot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     pub fn set_snapshot(&self, snapshot: PluginSnapshot) {
         let mut snapshot_guard = self
             .state

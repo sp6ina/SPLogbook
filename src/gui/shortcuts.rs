@@ -339,6 +339,15 @@ impl ShortcutRegistry {
         }
     }
 
+    /// Kanoniczny rejestr budowany raz na proces (STAGE-V141 #2, P-11). Pętla klatki i okno
+    /// pomocy korzystają z tej samej instancji zamiast budować rejestr w każdej klatce.
+    #[must_use]
+    pub fn standard() -> &'static Self {
+        static STANDARD: std::sync::LazyLock<ShortcutRegistry> =
+            std::sync::LazyLock::new(ShortcutRegistry::new_standard);
+        &STANDARD
+    }
+
     /// Tworzy kanoniczny rejestr ze wszystkimi standardowymi powiązaniami SPLogbook.
     #[must_use]
     pub fn new_standard() -> Self {
@@ -1019,6 +1028,22 @@ pub fn help_rows(registry: &ShortcutRegistry) -> Vec<(HelpSection, AppAction, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// STAGE-V141 #2 (P-11): one shared standard registry, identical to a freshly built one.
+    #[test]
+    fn v141_standard_registry_is_built_once_and_matches_new_standard() {
+        let first = ShortcutRegistry::standard();
+        assert!(std::ptr::eq(first, ShortcutRegistry::standard()));
+        assert_eq!(
+            help_rows(first),
+            help_rows(&ShortcutRegistry::new_standard()),
+            "the shared registry has the standard bindings"
+        );
+        assert_eq!(
+            first.bindings().len(),
+            ShortcutRegistry::new_standard().bindings().len()
+        );
+    }
 
     #[test]
     fn shortcut_registry_has_no_duplicate_active_bindings() {

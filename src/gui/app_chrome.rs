@@ -510,7 +510,8 @@ impl SpLogApp {
 
     /// Rysuje widoczne toasty (maks. kilka naraz, najstarszy u góry) i obsługuje ✕.
     fn render_toasts(&mut self, ctx: &egui::Context) {
-        self.gui.chrome.toasts.tick(std::time::Instant::now());
+        let now = std::time::Instant::now();
+        self.gui.chrome.toasts.tick(now);
         let visible: Vec<(u64, crate::gui::state::ToastSeverity, String)> = self
             .gui
             .chrome
@@ -570,8 +571,12 @@ impl SpLogApp {
         if let Some(id) = dismissed {
             self.gui.chrome.toasts.dismiss(id);
         }
-        // Wygasanie toastów wymaga odświeżeń także przy bezczynnym UI.
-        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        // Wygasanie toastów wymaga odświeżenia także przy bezczynnym UI — dokładnie w chwili
+        // wygaśnięcia najbliższego toastu (P-16), a nie stale co 500 ms. Bez toastów funkcja
+        // kończy się wcześniej i nie zamawia żadnego odświeżenia.
+        if let Some(wait) = self.gui.chrome.toasts.next_expiry_in(now) {
+            ctx.request_repaint_after(wait);
+        }
     }
 
     pub fn render_chrome_overlays(&mut self, ctx: &egui::Context) {
@@ -706,7 +711,7 @@ impl SpLogApp {
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         let rows = crate::gui::shortcuts::help_rows(
-                            &crate::gui::shortcuts::ShortcutRegistry::default(),
+                            crate::gui::shortcuts::ShortcutRegistry::standard(),
                         );
                         let palette = ui.palette();
                         for section in crate::gui::shortcuts::HelpSection::ALL {

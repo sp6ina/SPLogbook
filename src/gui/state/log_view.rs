@@ -67,7 +67,8 @@ pub struct LogViewState {
     pub sort_asc: bool,
     pub page: usize,
     pub page_size: usize,
-    pub selected_qso_ids: Vec<i64>,
+    /// Selected rows by stable QSO id (STAGE-V141 #2, P-12: O(1) lookup per visible row).
+    pub selected_qso_ids: HashSet<i64>,
     pub confirm_bulk_delete: bool,
     pub stats_tab: usize,
     pub undo_stack: VecDeque<UndoAction>,
@@ -95,7 +96,7 @@ impl Default for LogViewState {
             sort_asc: false,
             page: 0,
             page_size: 50,
-            selected_qso_ids: Vec::new(),
+            selected_qso_ids: HashSet::new(),
             confirm_bulk_delete: false,
             stats_tab: 0,
             undo_stack: VecDeque::new(),
@@ -237,57 +238,45 @@ impl LogViewState {
         }
     }
 
+    /// Builds (or reuses) the filtered and sorted row indices of the log table (PERF-002).
+    ///
+    /// STAGE-V141 #2 (P-09): a valid cache costs no allocation per frame — the key is compared
+    /// field by field and only built when the result changes. When the only change is a
+    /// longer search query that contains the previous one (typing into the filter), the
+    /// previous result is narrowed in place: every row matching the longer query also
+    /// matches its substring, and filtering keeps the sort order, so no full scan or sort runs.
     pub fn ensure_sorted_indices_cached(&mut self, log_identity: &str, profile_id: &str) {
-        let current_key = LogViewCacheKey {
-            profile_id: profile_id.to_string(),
-            log_identity: log_identity.to_string(),
-            log_revision: self.log_revision,
-            search_query: self.search_query.clone(),
-            drill_filter: self.drill_filter.clone(),
-            sort_column: self.sort_column,
-            sort_asc: self.sort_asc,
-        };
+        if self.is_cache_valid(log_identity, profile_id) {
+            return;
+        }
 
-        if self.cache.key.as_ref() != Some(&current_key) {
-            let query = self.search_query.trim().to_uppercase();
-            let drill = self.drill_filter.clone();
-            let mut sorted: Vec<usize> = (0..self.recent_qsos.len())
-                .filter(|&i| {
-                    let Some(qso) = self.recent_qsos.get(i) else {
-                        return false;
-                    };
-                    if let Some(ref d) = drill
-                        && !d.matches(qso)
-                    {
-                        return false;
-                    }
-                    if query.is_empty() {
-                        return true;
-                    }
-                    crate::gui::logbook_table::contains_case_insensitive(&qso.callsign, &query)
-                        || crate::gui::logbook_table::contains_case_insensitive(&qso.band, &query)
-                        || crate::gui::logbook_table::contains_case_insensitive(&qso.mode, &query)
-                        || crate::gui::logbook_table::contains_case_insensitive(
-                            qso.country.as_deref().unwrap_or(""),
-                            &query,
-                        )
-                        || crate::gui::logbook_table::contains_case_insensitive(
-                            qso.name.as_deref().unwrap_or(""),
-                            &query,
-                        )
-                        || crate::gui::logbook_table::contains_case_insensitive(
-                            qso.qth.as_deref().unwrap_or(""),
-                            &query,
-                        )
-                        || crate::gui::logbook_table::contains_case_insensitive(
-                            qso.gridsquare.as_deref().unwrap_or(""),
-                            &query,
-                        )
-                        || crate::gui::logbook_table::contains_case_insensitive(
-                            qso.comment.as_deref().unwrap_or(""),
-                            &query,
-                        )
+        let query = self.search_query.trim().to_uppercase();
+        let can_narrow = self.cache.key.as_ref().is_some_and(|k| {
+            k.log_identity == log_identity
+                && k.profile_id == profile_id
+                && k.log_revision == self.log_revision
+                && k.drill_filter == self.drill_filter
+                && k.sort_column == self.sort_column
+                && k.sort_asc == self.sort_asc
+                && query.contains(k.search_query.trim().to_uppercase().as_str())
+        });
+
+        if can_narrow {
+            let rows = &self.recent_qsos;
+            self.cache.sorted_indices.retain(|&i| {
+                rows.get(i)
+                    .is_some_and(|qso| row_matches_query(qso, &query))
+            });
+        } else {
+            let drill = self.drill_filter.as_ref();
+            let mut sorted: Vec<usize> = self
+                .recent_qsos
+                .iter()
+                .enumerate()
+                .filter(|(_, qso)| {
+                    drill.is_none_or(|d| d.matches(qso)) && row_matches_query(qso, &query)
                 })
+                .map(|(i, _)| i)
                 .collect();
 
             let sc = self.sort_column;
@@ -328,10 +317,18 @@ impl LogViewState {
                 };
                 if sa { ord } else { ord.reverse() }
             });
-
             self.cache.sorted_indices = sorted;
-            self.cache.key = Some(current_key);
         }
+
+        self.cache.key = Some(LogViewCacheKey {
+            profile_id: profile_id.to_string(),
+            log_identity: log_identity.to_string(),
+            log_revision: self.log_revision,
+            search_query: self.search_query.clone(),
+            drill_filter: self.drill_filter.clone(),
+            sort_column: self.sort_column,
+            sort_asc: self.sort_asc,
+        });
     }
 
     /// Normalizuje `page` względem bieżącego wyniku i zwraca okno paginacji.
@@ -409,6 +406,21 @@ impl LogViewState {
     }
 }
 
+/// Free-text filter of the log table: callsign, band, mode, country, name, QTH, locator or
+/// comment contains `query_upper` (already trimmed and upper-cased). An empty query matches.
+fn row_matches_query(qso: &QsoRecord, query_upper: &str) -> bool {
+    use crate::gui::logbook_table::contains_case_insensitive as has;
+    query_upper.is_empty()
+        || has(&qso.callsign, query_upper)
+        || has(&qso.band, query_upper)
+        || has(&qso.mode, query_upper)
+        || has(qso.country.as_deref().unwrap_or(""), query_upper)
+        || has(qso.name.as_deref().unwrap_or(""), query_upper)
+        || has(qso.qth.as_deref().unwrap_or(""), query_upper)
+        || has(qso.gridsquare.as_deref().unwrap_or(""), query_upper)
+        || has(qso.comment.as_deref().unwrap_or(""), query_upper)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,7 +437,7 @@ mod tests {
         assert!(!state.sort_asc);
         assert_eq!(state.page, 0);
         assert_eq!(state.page_size, 50);
-        assert_eq!(state.selected_qso_ids, [] as [i64; 0]);
+        assert!(state.selected_qso_ids.is_empty());
         assert!(!state.confirm_bulk_delete);
         assert_eq!(state.stats_tab, 0);
         assert_eq!(state.undo_stack.len(), 0);
@@ -444,6 +456,69 @@ mod tests {
                 qso
             })
             .collect()
+    }
+
+    /// STAGE-V141 #2 (P-09): narrowing the cached result while typing gives exactly the indices
+    /// of a full rebuild, for longer queries, Backspace, drill-down and sort changes.
+    #[test]
+    fn v141_filter_narrowing_equals_a_full_rebuild() {
+        let calls = [
+            "SP5ABC", "SP5XYZ", "SP6INA", "DL1ABC", "SQ5SP", "OK1SPA", "sp5low", "ŻSP5Ł",
+        ];
+        let mut state = LogViewState::default();
+        let rows: Vec<QsoRecord> = (0..400)
+            .map(|index| {
+                let call = calls[index % calls.len()];
+                let band = if index % 3 == 0 { "40m" } else { "20m" };
+                let mut qso = QsoRecord::new(format!("{call}{}", index % 7), band, "CW");
+                qso.id = Some(index as i64 + 1);
+                qso.qso_date = format!("2026{:02}{:02}", 1 + index % 12, 1 + index % 28);
+                qso.time_on = format!("{:02}{:02}00", index % 24, index % 60);
+                qso.comment = (index % 5 == 0).then(|| "via SP5 bureau".to_string());
+                qso
+            })
+            .collect();
+        state.set_journal_rows(rows);
+
+        let full = |state: &LogViewState| {
+            let mut fresh = state.clone();
+            fresh.cache = LogViewCache::default();
+            fresh.ensure_sorted_indices_cached("journal", "profile");
+            fresh.cache.sorted_indices
+        };
+
+        let steps: [(&str, Option<DrillFilter>, u8, bool); 12] = [
+            ("", None, 0, false),
+            ("s", None, 0, false),
+            ("sp", None, 0, false),
+            ("sp5", None, 0, false),
+            ("SP5A", None, 0, false),
+            (" sp5a ", None, 0, false),
+            ("sp5", None, 0, false),
+            ("sp5", Some(DrillFilter::Band("20m".to_string())), 0, false),
+            ("sp5 ", Some(DrillFilter::Band("20m".to_string())), 1, true),
+            ("p5", Some(DrillFilter::Band("20m".to_string())), 1, true),
+            ("xsp5", None, 1, true),
+            ("ł", None, 0, false),
+        ];
+        for (query, drill, sort_column, sort_asc) in steps {
+            state.search_query = query.to_string();
+            state.drill_filter = drill;
+            state.sort_column = sort_column;
+            state.sort_asc = sort_asc;
+            state.ensure_sorted_indices_cached("journal", "profile");
+            assert!(state.is_cache_valid("journal", "profile"));
+            assert_eq!(state.cache.sorted_indices, full(&state), "query {query:?}");
+        }
+        assert_ne!(state.cache.sorted_indices, [] as [usize; 0]);
+
+        // A new revision never narrows a stale result.
+        state.search_query = "sp".to_string();
+        state.ensure_sorted_indices_cached("journal", "profile");
+        state.bump_revision();
+        state.search_query = "sp6".to_string();
+        state.ensure_sorted_indices_cached("journal", "profile");
+        assert_eq!(state.cache.sorted_indices, full(&state));
     }
 
     #[test]
@@ -556,10 +631,10 @@ mod tests {
             dated(2, "20261002", "1200"),
             dated(1, "20261001", "1200"),
         ]);
-        state.selected_qso_ids = vec![2, 3];
+        state.selected_qso_ids = HashSet::from([2, 3]);
         state.remove_records(&[2]);
         assert_eq!(ids(&state), [3, 1]);
-        assert_eq!(state.selected_qso_ids, [3]);
+        assert_eq!(state.selected_qso_ids, HashSet::from([3]));
         assert_numbers_follow_order(&state);
     }
 
