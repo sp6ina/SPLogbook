@@ -22,8 +22,6 @@ Archiwum zawiera dokładnie jeden katalog główny `SPLogbook/`:
 SPLogbook/
 ├── SPLogbook                           # Główny plik wykonywalny (0755)
 ├── splogbook-updater                   # Narzędzie aktualizatora (0755)
-├── lib/                                # Hermetyzowane biblioteki dynamiczne (0755)
-│   └── libhamlib.so.4                  # Biblioteka Hamlib z RUNPATH=$ORIGIN/lib (0755)
 ├── assets/                             # Zasoby graficzne i szablony (0755)
 │   ├── splogbook.desktop               # Opcjonalny szablon skrótu (0644)
 │   └── icon.png                        # Ikona programu (0644)
@@ -33,6 +31,13 @@ SPLogbook/
 ├── THIRD_PARTY_LICENSES/               # Licencje bibliotek zewnętrznych (0755/0644)
 └── .splogbook-linux-portable-marker    # Strukturalny marker instalacji (0644)
 ```
+
+Od D-26 (STAGE-V141 #5) archiwum nie zawiera Hamliba: brak katalogu `lib/`,
+`rigctld`, `rotctld` i licencji Hamlib. Demony instaluje użytkownik z repozytorium
+dystrybucji (Debian/Ubuntu: `libhamlib-utils`, Fedora/openSUSE/Arch: `hamlib`)
+albo łączy się po TCP ze zdalnym demonem. Aktualizacja z `1.4.0` nie usuwa
+starych plików `lib/libhamlib.so*`, `rigctld` i `rotctld` z katalogu programu —
+można je usunąć ręcznie.
 
 ---
 

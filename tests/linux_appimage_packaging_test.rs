@@ -80,7 +80,6 @@ fn appdir_uses_the_approved_layout() {
         ".DirIcon",
         "usr/bin/SPLogbook",
         "usr/bin/splogbook-updater",
-        "usr/lib/libhamlib.so.4",
         "usr/share/applications/splogbook.desktop",
         "usr/share/icons/hicolor/256x256/apps/splogbook.png",
         "usr/share/doc/splogbook/LICENSE",
@@ -266,21 +265,31 @@ fn icon_is_a_256_png_and_all_copies_are_byte_identical() {
 }
 
 #[test]
-fn only_libhamlib_is_bundled() {
+fn no_library_is_bundled_since_d26() {
     let build = read("scripts/build_linux_appimage.sh");
     let verify = read("scripts/verify_appimage.sh");
+    let fixtures = read("scripts/verify_appimage_negative_fixture.sh");
 
+    // D-26: Hamlib comes from the distribution; the AppImage bundles no library.
+    for forbidden in ["${PAYLOAD}/lib/libhamlib.so.4", "${APPDIR}/usr/lib\" \\"] {
+        assert!(
+            !build.contains(forbidden),
+            "the builder must not bundle Hamlib: {forbidden}"
+        );
+    }
     assert!(
-        build.contains("install -m 0755 \"${PAYLOAD}/lib/libhamlib.so.4\""),
-        "the builder must bundle exactly libhamlib.so.4 from the verified payload"
+        build.contains("no library may be bundled: usr/lib must not exist (D-26)")
+            && build.contains("payload bundles Hamlib (D-26)"),
+        "the builder must reject a bundled Hamlib or any bundled library"
     );
     assert!(
-        build.contains("only libhamlib.so.4 may be bundled"),
-        "the builder must reject any other bundled library"
+        verify.contains("no library may be bundled: usr/lib must not exist (D-26)")
+            && verify.contains("the AppImage bundles Hamlib (D-26)"),
+        "the verifier must reject a bundled Hamlib or any bundled library"
     );
     assert!(
-        verify.contains("only libhamlib.so.4 may be bundled"),
-        "the verifier must reject any other bundled library"
+        fixtures.contains("expect_reject \"bundled-hamlib\""),
+        "a negative fixture must prove that a bundled Hamlib is rejected"
     );
     assert!(
         verify.contains("ld-linux") && verify.contains("libc.so"),
@@ -607,7 +616,7 @@ fn workflow_builds_once_verifies_in_four_profiles_and_publishes_after_verificati
         "scripts/verify_appimage.sh",
         "scripts/verify_appimage_negative_fixture.sh",
         "scripts/build_linux_appimage.sh",
-        "NEGATIVE FIXTURES REJECTED AS EXPECTED: 12/12",
+        "NEGATIVE FIXTURES REJECTED AS EXPECTED: 13/13",
     ] {
         assert!(
             workflow.contains(artifact),

@@ -203,7 +203,7 @@ pass "Debian version ordering verified with dpkg --compare-versions"
 DEPENDS_RAW="$(field Depends)"
 log "Depends: ${DEPENDS_RAW}"
 case "${DEPENDS_RAW}" in
-    *hamlib*) fail "libhamlib is bundled and must not appear in Depends" ;;
+    *hamlib*) fail "Hamlib is optional (D-26) and must not appear in Depends" ;;
 esac
 printf '%s' "${DEPENDS_RAW}" | grep -q 'libc6 (>= 2.43)' \
     || fail "Depends must require libc6 (>= 2.43)"
@@ -236,6 +236,15 @@ EOF
     || fail "Depends set does not match the verified runtime contract"
 pass "Depends match the verified runtime contract"
 
+# D-26: Hamlib (rigctld/rotctld) comes from the distribution and is only
+# suggested, so native CAT/TCI/FLRig users never have to install it.
+[ "$(field Suggests)" = "libhamlib-utils" ] \
+    || fail "Suggests must be exactly libhamlib-utils (D-26), found: $(field Suggests)"
+for strong in Recommends Pre-Depends; do
+    [ -z "$(field "${strong}")" ] || fail "${strong} must stay empty: Hamlib is optional (D-26)"
+done
+pass "Hamlib is only suggested (libhamlib-utils), never required"
+
 # ------------------------------------------------------------------
 # 4. Extract the package and enforce the approved layout
 # ------------------------------------------------------------------
@@ -248,7 +257,6 @@ dpkg-deb -e "${DEB}" "${CONTROL}" || fail "dpkg-deb -e failed"
 for required in \
     opt/SPLogbook/SPLogbook \
     opt/SPLogbook/splogbook-updater \
-    opt/SPLogbook/lib/libhamlib.so.4 \
     opt/SPLogbook/LICENSE \
     opt/SPLogbook/.splogbook-deb-marker \
     usr/bin/splogbook \
@@ -265,12 +273,14 @@ done
 
 UNEXPECTED_OPT="$(find "${ROOT}/opt/SPLogbook" -mindepth 1 -maxdepth 1 -printf '%f\n' \
     | sort \
-    | awk '!/^(SPLogbook|splogbook-updater|lib|locales|LICENSE|THIRD_PARTY_LICENSES|\.splogbook-deb-marker)$/')"
+    | awk '!/^(SPLogbook|splogbook-updater|locales|LICENSE|THIRD_PARTY_LICENSES|\.splogbook-deb-marker)$/')"
 [ -z "${UNEXPECTED_OPT}" ] || fail "unexpected entries in /opt/SPLogbook: ${UNEXPECTED_OPT}"
 
-LIB_ENTRIES="$(find "${ROOT}/opt/SPLogbook/lib" -mindepth 1 -maxdepth 1 -printf '%f\n')"
-[ "${LIB_ENTRIES}" = "libhamlib.so.4" ] \
-    || fail "lib/ must contain exactly libhamlib.so.4, found: ${LIB_ENTRIES}"
+# D-26: no bundled Hamlib (library, daemons or license) anywhere in the package.
+[ ! -e "${ROOT}/opt/SPLogbook/lib" ] || fail "lib/ must not exist: Hamlib is not bundled (D-26)"
+BUNDLED_HAMLIB="$(find "${ROOT}" \( -name 'libhamlib*' -o -name 'rigctld' -o -name 'rotctld' \
+    -o -name 'HAMLIB_*' \) -print)"
+[ -z "${BUNDLED_HAMLIB}" ] || fail "the package bundles Hamlib (D-26): ${BUNDLED_HAMLIB}"
 
 UNEXPECTED_USR="$(cd "${ROOT}" && find usr \( -type f -o -type l \) -print | sort \
     | awk '!/^usr\/bin\/splogbook$|^usr\/share\/applications\/splogbook\.desktop$|^usr\/share\/icons\/hicolor\/256x256\/apps\/splogbook\.png$|^usr\/share\/doc\/splogbook\/(README\.Debian|copyright|changelog\.Debian\.gz)$/')"
@@ -316,7 +326,6 @@ assert_mode() {
 
 assert_mode "./opt/SPLogbook/SPLogbook" "-rwxr-xr-x"
 assert_mode "./opt/SPLogbook/splogbook-updater" "-rwxr-xr-x"
-assert_mode "./opt/SPLogbook/lib/libhamlib.so.4" "-rw-r--r--"
 assert_mode "./opt/SPLogbook/LICENSE" "-rw-r--r--"
 assert_mode "./opt/SPLogbook/.splogbook-deb-marker" "-rw-r--r--"
 assert_mode "./usr/bin/splogbook" "-rwxr-xr-x"
@@ -381,18 +390,15 @@ pass "maintainer scripts are minimal, non-interactive and safe"
 # ------------------------------------------------------------------
 for elf in \
     "${ROOT}/opt/SPLogbook/SPLogbook" \
-    "${ROOT}/opt/SPLogbook/splogbook-updater" \
-    "${ROOT}/opt/SPLogbook/lib/libhamlib.so.4"; do
+    "${ROOT}/opt/SPLogbook/splogbook-updater"; do
     assert_elf "${elf}"
 done
 assert_runpath "${ROOT}/opt/SPLogbook/SPLogbook" '$ORIGIN/lib'
 assert_runpath "${ROOT}/opt/SPLogbook/splogbook-updater" '$ORIGIN/lib'
-assert_runpath "${ROOT}/opt/SPLogbook/lib/libhamlib.so.4" '$ORIGIN'
 
 for elf in \
     "${ROOT}/opt/SPLogbook/SPLogbook" \
-    "${ROOT}/opt/SPLogbook/splogbook-updater" \
-    "${ROOT}/opt/SPLogbook/lib/libhamlib.so.4"; do
+    "${ROOT}/opt/SPLogbook/splogbook-updater"; do
     glibc="$(max_glibc "${elf}")"
     [ -n "${glibc}" ] || fail "no GLIBC versioned symbols in ${elf}"
     version_le "${glibc}" "${GLIBC_POLICY_MAX}" \
@@ -497,9 +503,9 @@ if [ "${SKIP_LINTIAN}" = "1" ]; then
     log "lintian: skipped by SPLOG_DEB_SKIP_LINTIAN=1 (inspection-only fixtures)"
 else
     require_tool lintian
-    # ADR-47 explicitly approves the /opt/SPLogbook layout and the
-    # private bundled libhamlib.so.4. FHS reserves /opt for add-on software and
-    # the private library requires RUNPATH=$ORIGIN/lib, so lintian reports
+    # ADR-47 explicitly approves the /opt/SPLogbook layout and the binaries keep
+    # RUNPATH=$ORIGIN/lib (no library is bundled there since D-26). FHS reserves
+    # /opt for add-on software and lintian reports
     # dir-or-file-in-opt and custom-library-search-path as errors. These two
     # documented suppressions record the approved design; no other tag is hidden.
     LINTIAN_SUPPRESSED_TAGS="dir-or-file-in-opt,custom-library-search-path"
@@ -644,7 +650,6 @@ dpkg-query -W -f='${Package} ${Version} ${Architecture} ${Status}\n' splogbook
 for installed in \
     /opt/SPLogbook/SPLogbook \
     /opt/SPLogbook/splogbook-updater \
-    /opt/SPLogbook/lib/libhamlib.so.4 \
     /opt/SPLogbook/.splogbook-deb-marker \
     /usr/bin/splogbook \
     /usr/share/applications/splogbook.desktop \
@@ -666,8 +671,7 @@ pass "all approved files are installed with the expected identity"
 echo "=== 13.6 LDD RESOLUTION AFTER INSTALL ==="
 for elf in \
     /opt/SPLogbook/SPLogbook \
-    /opt/SPLogbook/splogbook-updater \
-    /opt/SPLogbook/lib/libhamlib.so.4; do
+    /opt/SPLogbook/splogbook-updater; do
     set +e
     LDD_OUT="$(ldd "${elf}" 2>&1)"
     LDD_CODE=$?

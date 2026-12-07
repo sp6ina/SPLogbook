@@ -55,7 +55,6 @@ with `dpkg --validate-version` and `dpkg --compare-versions`.
 ```text
 /opt/SPLogbook/SPLogbook
 /opt/SPLogbook/splogbook-updater
-/opt/SPLogbook/lib/libhamlib.so.4
 /opt/SPLogbook/locales/
 /opt/SPLogbook/LICENSE
 /opt/SPLogbook/THIRD_PARTY_LICENSES/
@@ -69,14 +68,13 @@ with `dpkg --validate-version` and `dpkg --compare-versions`.
 /usr/share/doc/splogbook/changelog.Debian.gz
 ```
 
-Only `libhamlib.so.4` is bundled. It is a shared library, not an executable, and
-is installed with mode `0644`; only `SPLogbook`, `splogbook-updater` and the
-launcher are `0755`. The package ships the canonical LGPL-2.1
-text for the bundled Hamlib as
-`/opt/SPLogbook/THIRD_PARTY_LICENSES/HAMLIB_LGPL-2.1.txt`. The dynamic loader,
-glibc, libm, libgcc_s, libstdc++, ALSA, X11, Xcursor, Xrandr, Xi, xkbcommon,
-xkbcommon-x11, OpenGL, fontconfig, Wayland, GTK 3, libusb and libudev are
-**not** bundled.
+No shared library is bundled (D-26, STAGE-V141 #5): Hamlib is no longer shipped
+in `/opt/SPLogbook/lib` (the directory does not exist) and the package carries no
+Hamlib license text. Only `SPLogbook`, `splogbook-updater` and the launcher are
+`0755`. The dynamic loader, glibc, libm, libgcc_s, libstdc++, ALSA, X11, Xcursor,
+Xrandr, Xi, xkbcommon, xkbcommon-x11, OpenGL, fontconfig, Wayland, GTK 3, libusb,
+libudev and Hamlib are **not** bundled. The binaries keep the relative
+`$ORIGIN/lib` RUNPATH.
 
 The launcher is a regular file, not a symlink:
 
@@ -112,12 +110,16 @@ with `readelf`, `ldd`, `dpkg -S` and `apt-cache` against the official Ubuntu
 | `libwayland-cursor.so.0` | `libwayland-cursor0` | winit/Wayland runtime |
 | `libwayland-egl.so.1` | `libwayland-egl1` | winit/Wayland runtime |
 | `libgtk-3.so.0` | `libgtk-3-0t64` | rfd/GTK dialog runtime |
-| `libusb-1.0.so.0` | `libusb-1.0-0` | Hamlib USB runtime |
-| `libudev.so.1` | `libudev1` | Hamlib/device runtime |
+| `libusb-1.0.so.0` | `libusb-1.0-0` | USB runtime (first required by the Hamlib bundled until D-26; kept in the verified contract) |
+| `libudev.so.1` | `libudev1` | serial/device runtime |
 
-`libhamlib.so.4` is bundled in `/opt/SPLogbook/lib` and therefore must **not**
-appear in `Depends`. No `Recommends`, `Suggests`, `Breaks`, `Conflicts`,
-`Provides` or `Replaces` are declared in M3-H.
+Hamlib is supplied by the user (D-26): the control file declares exactly
+`Suggests: libhamlib-utils` (the Debian/Ubuntu package with `rigctld` and
+`rotctld`), so APT does not install it by default and native CAT, TCI and FLRig
+users never need it. Hamlib must **not** appear in `Depends`; no `Recommends`,
+`Breaks`, `Conflicts`, `Provides` or `Replaces` are declared. SPLogbook detects a
+missing `rigctld`/`rotctld` in the CAT settings and shows the installation hint
+without blocking a connection to a remote or already running daemon.
 
 The complete list matches the runtime sonames that the M3-F/M3-G verification
 already installs from the official repository in the Ubuntu 26.04 profile.
@@ -199,8 +201,8 @@ upgrade, downgrade, reinstall, remove and purge with isolated user-data
 fixtures. It prints `DEB VERIFICATION COMPLETED SUCCESSFULLY` only at the end.
 
 Lintian reports `dir-or-file-in-opt` for the `/opt/SPLogbook` layout and
-`custom-library-search-path` for the relative `$ORIGIN/lib` RUNPATH required by
-the private bundled `libhamlib.so.4`. Both are explicitly approved by
+`custom-library-search-path` for the relative `$ORIGIN/lib` RUNPATH kept on the
+binaries (no library is bundled there since D-26). Both are explicitly approved by
 `ADR-47`; the verifier therefore suppresses **exactly these two tags**
 and prints the suppression in the evidence. No other lintian tag is suppressed.
 

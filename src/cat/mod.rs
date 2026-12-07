@@ -6,6 +6,7 @@ pub mod config;
 pub mod factory;
 pub mod flrig;
 pub mod hamlib;
+pub mod hamlib_tools;
 pub mod hub;
 pub mod native;
 pub use native::elecraft::codec as elecraft;

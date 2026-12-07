@@ -83,7 +83,6 @@ trap 'rm -rf "${STAGE_ROOT}"' EXIT
 
 ARCHIVE_PAYLOAD_DIR="${STAGE_ROOT}/SPLogbook"
 mkdir -p "${ARCHIVE_PAYLOAD_DIR}"
-mkdir -p "${ARCHIVE_PAYLOAD_DIR}/lib"
 mkdir -p "${ARCHIVE_PAYLOAD_DIR}/assets"
 mkdir -p "${ARCHIVE_PAYLOAD_DIR}/locales"
 mkdir -p "${ARCHIVE_PAYLOAD_DIR}/THIRD_PARTY_LICENSES"
@@ -107,29 +106,10 @@ elif [[ -f "${REPO_ROOT}/LICENSE.txt" ]]; then
     cp -p "${REPO_ROOT}/LICENSE.txt" "${ARCHIVE_PAYLOAD_DIR}/LICENSE"
 fi
 
-# Dołączenie bibliotek Hamlib 4.7.2 jeśli dostępne w środowisku
-HAMLIB_DIST="${HAMLIB_DIST:-/tmp/hamlib-dist}"
-if [[ -d "${HAMLIB_DIST}" ]]; then
-    echo "Dołączanie Hamlib z ${HAMLIB_DIST}..."
-    if compgen -G "${HAMLIB_DIST}/lib/*.so*" > /dev/null 2>&1; then
-        cp -L -p "${HAMLIB_DIST}/lib/"*.so* "${ARCHIVE_PAYLOAD_DIR}/lib/"
-    fi
-    if [[ -f "${HAMLIB_DIST}/bin/rigctld" ]]; then
-        cp -L -p "${HAMLIB_DIST}/bin/rigctld" "${ARCHIVE_PAYLOAD_DIR}/"
-        chmod +x "${ARCHIVE_PAYLOAD_DIR}/rigctld"
-    fi
-    if [[ -f "${HAMLIB_DIST}/bin/rotctld" ]]; then
-        cp -L -p "${HAMLIB_DIST}/bin/rotctld" "${ARCHIVE_PAYLOAD_DIR}/"
-        chmod +x "${ARCHIVE_PAYLOAD_DIR}/rotctld"
-    fi
-    if [[ -f "${HAMLIB_DIST}/LICENSE" ]]; then
-        cp -p "${HAMLIB_DIST}/LICENSE" "${ARCHIVE_PAYLOAD_DIR}/THIRD_PARTY_LICENSES/HAMLIB_LICENSE.txt"
-    elif [[ -f "${HAMLIB_DIST}/COPYING" ]]; then
-        cp -p "${HAMLIB_DIST}/COPYING" "${ARCHIVE_PAYLOAD_DIR}/THIRD_PARTY_LICENSES/HAMLIB_LICENSE.txt"
-    elif [[ -f "${HAMLIB_DIST}/COPYING.LIB" ]]; then
-        cp -p "${HAMLIB_DIST}/COPYING.LIB" "${ARCHIVE_PAYLOAD_DIR}/THIRD_PARTY_LICENSES/HAMLIB_LICENSE.txt"
-    fi
-fi
+# D-26 (STAGE-V141 #5): Hamlib nie jest dołączany do żadnej paczki Linux.
+# rigctld/rotctld instaluje użytkownik z repozytorium dystrybucji (DEB/RPM
+# tylko je sugerują); program łączy się z demonami po TCP. Zmienna HAMLIB_DIST
+# nie jest już obsługiwana.
 
 # Upewnienie się, że wszystkie obiekty w stagingu są plikami regularnymi (brak symlinków w tar.gz)
 find "${ARCHIVE_PAYLOAD_DIR}" -type l | while read -r link; do
@@ -144,17 +124,6 @@ if command -v patchelf >/dev/null 2>&1; then
     echo "Konfiguracja bezpiecznego RUNPATH..."
     patchelf --set-rpath '$ORIGIN/lib:$ORIGIN/../lib' "${ARCHIVE_PAYLOAD_DIR}/SPLogbook" 2>/dev/null || true
     patchelf --set-rpath '$ORIGIN/lib:$ORIGIN/../lib' "${ARCHIVE_PAYLOAD_DIR}/splogbook-updater" 2>/dev/null || true
-    if [[ -f "${ARCHIVE_PAYLOAD_DIR}/rigctld" ]]; then
-        patchelf --set-rpath '$ORIGIN/lib:$ORIGIN/../lib' "${ARCHIVE_PAYLOAD_DIR}/rigctld" 2>/dev/null || true
-    fi
-    if [[ -f "${ARCHIVE_PAYLOAD_DIR}/rotctld" ]]; then
-        patchelf --set-rpath '$ORIGIN/lib:$ORIGIN/../lib' "${ARCHIVE_PAYLOAD_DIR}/rotctld" 2>/dev/null || true
-    fi
-    for sofile in "${ARCHIVE_PAYLOAD_DIR}/lib/"*.so*; do
-        if [[ -f "${sofile}" ]]; then
-            patchelf --set-rpath '$ORIGIN' "${sofile}" 2>/dev/null || true
-        fi
-    done
 fi
 
 cat << 'EOF' > "${ARCHIVE_PAYLOAD_DIR}/README.txt"
@@ -173,6 +142,11 @@ Struktura katalogów danych (XDG Base Directory):
 
 Pliki bazy danych łączności użytkownika NIE są przechowywane w tym folderze.
 Aktualizacje programu nie naruszają Twoich danych łączności.
+
+Hamlib (rigctld/rotctld) nie jest dołączany. Natywny CAT, TCI i FLRig działają
+bez niego. Do radia lub rotora przez Hamlib zainstaluj pakiet dystrybucji
+(np. Debian/Ubuntu: libhamlib-utils, Fedora/openSUSE/Arch: hamlib) albo połącz
+się po TCP z demonem działającym na tym lub innym komputerze.
 EOF
 
 # 9. Generowanie kanonicznego markera instalacji
@@ -213,9 +187,20 @@ find "${ARCHIVE_PAYLOAD_DIR}" \( -name "*.db" -o -name "*.key" -o -name "*.pem" 
     fi
 done
 
+# D-26: brak bundlowanego Hamlib (katalog lib/, biblioteka, demony, licencja).
+if [[ -e "${ARCHIVE_PAYLOAD_DIR}/lib" ]]; then
+    echo "BLOKER: Katalog lib/ jest zabroniony: Hamlib nie jest dołączany (D-26)" >&2
+    exit 1
+fi
+BUNDLED_HAMLIB="$(find "${ARCHIVE_PAYLOAD_DIR}" \( -name 'libhamlib*' -o -name 'rigctld' -o -name 'rotctld' \
+    -o -name 'HAMLIB_*' \) -print)"
+if [[ -n "${BUNDLED_HAMLIB}" ]]; then
+    echo "BLOKER: Wykryto bundlowany Hamlib (D-26): ${BUNDLED_HAMLIB}" >&2
+    exit 1
+fi
+
 # 11. Ustawienie jawnych uprawnień POSIX
 chmod 0755 "${ARCHIVE_PAYLOAD_DIR}"
-chmod 0755 "${ARCHIVE_PAYLOAD_DIR}/lib"
 chmod 0755 "${ARCHIVE_PAYLOAD_DIR}/assets"
 chmod 0755 "${ARCHIVE_PAYLOAD_DIR}/locales"
 chmod 0755 "${ARCHIVE_PAYLOAD_DIR}/THIRD_PARTY_LICENSES"
@@ -224,7 +209,6 @@ chmod 0755 "${ARCHIVE_PAYLOAD_DIR}/splogbook-updater"
 chmod 0644 "${ARCHIVE_PAYLOAD_DIR}/README.txt"
 chmod 0644 "${ARCHIVE_PAYLOAD_DIR}/LICENSE" 2>/dev/null || true
 chmod 0644 "${ARCHIVE_PAYLOAD_DIR}/.splogbook-linux-portable-marker"
-chmod 0755 "${ARCHIVE_PAYLOAD_DIR}/lib"/*.so* 2>/dev/null || true
 chmod 0644 "${ARCHIVE_PAYLOAD_DIR}/THIRD_PARTY_LICENSES"/* 2>/dev/null || true
 if [[ -f "${ARCHIVE_PAYLOAD_DIR}/assets/splogbook.desktop" ]]; then
     chmod 0644 "${ARCHIVE_PAYLOAD_DIR}/assets/splogbook.desktop"

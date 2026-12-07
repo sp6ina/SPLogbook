@@ -162,15 +162,21 @@ expect_reject "user-data-in-image" verify_appdir_at "${FIXTURE}"
 rm -f "${FIXTURE}/usr/share/splogbook/default_log.db"
 
 echo "--- 10. symlink escaping the AppDir ---"
-ln -s /etc/passwd "${FIXTURE}/usr/lib/escape"
+ln -s /etc/passwd "${FIXTURE}/usr/bin/escape"
 expect_reject "symlink-escape" verify_appdir_at "${FIXTURE}"
-rm -f "${FIXTURE}/usr/lib/escape"
+rm -f "${FIXTURE}/usr/bin/escape"
 
 echo "--- 11. wrong build_commit ---"
 sed 's/"build_commit": "[0-9a-f]\{40\}"/"build_commit": "1111111111111111111111111111111111111111"/' \
     "${CANONICAL_MARKER}" > "${FIXTURE}/usr/share/splogbook/.splogbook-appimage-marker"
 expect_reject "wrong-build-commit" verify_appdir_at "${FIXTURE}"
 cp "${CANONICAL_MARKER}" "${FIXTURE}/usr/share/splogbook/.splogbook-appimage-marker"
+
+echo "--- 12. bundled Hamlib (D-26) ---"
+mkdir -p "${FIXTURE}/usr/lib"
+cp "${FIXTURE}/usr/bin/splogbook-updater" "${FIXTURE}/usr/lib/libhamlib.so.4"
+expect_reject "bundled-hamlib" verify_appdir_at "${FIXTURE}"
+rm -rf "${FIXTURE}/usr/lib"
 
 echo "=== NEGATIVE FIXTURE SUMMARY ==="
 printf 'Rejected %s/%s fixtures\n' "${REJECTED}" "${TOTAL}"

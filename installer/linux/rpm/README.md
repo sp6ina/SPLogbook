@@ -51,7 +51,7 @@ kernel evidence.
 | `Architecture` | `x86_64` |
 | `Vendor` | `SPLogbook` |
 | `Packager` | `Mariusz Woźniak (SP6INA) <contact@splogbook.org>` |
-| `License` | `GPL-3.0-or-later AND LGPL-2.1-or-later` |
+| `License` | `GPL-3.0-or-later` (no Hamlib is redistributed since D-26) |
 | `URL` | `https://github.com/sp6ina/SPLogbook` |
 | `Group` | `Applications/Communications` |
 | `Summary` | `Amateur radio logging and station automation workstation` |
@@ -65,7 +65,6 @@ prerelease **before** `1.4.0-1`; the builder proves the ordering with `rpmdev-ve
 ```text
 /opt/SPLogbook/SPLogbook
 /opt/SPLogbook/splogbook-updater
-/opt/SPLogbook/lib/libhamlib.so.4
 /opt/SPLogbook/locales/
 /opt/SPLogbook/LICENSE
 /opt/SPLogbook/THIRD_PARTY_LICENSES/
@@ -76,12 +75,11 @@ prerelease **before** `1.4.0-1`; the builder proves the ordering with `rpmdev-ve
 /usr/share/icons/hicolor/256x256/apps/splogbook.png
 /usr/share/doc/splogbook/README.RPM
 /usr/share/licenses/splogbook/LICENSE
-/usr/share/licenses/splogbook/HAMLIB_LGPL-2.1.txt
 ```
 
-Only `libhamlib.so.4` is bundled. It is a shared library, not a separate
-program, and is installed with mode `0755`; `SPLogbook`, `splogbook-updater`
-and the launcher are also `0755`. All entries are `root:root`.
+No shared library is bundled (D-26, STAGE-V141 #5): `/opt/SPLogbook/lib` does
+not exist and no Hamlib license text is shipped. `SPLogbook`,
+`splogbook-updater` and the launcher are `0755`. All entries are `root:root`.
 
 The package deliberately does not copy `assets/`, `README.txt`,
 `.splogbook-linux-portable-marker`, `rigctld`, `rotctld`, databases,
@@ -115,23 +113,28 @@ libm.so.6()(64bit)
 libc.so.6()(64bit)
 ```
 
-`libhamlib.so.4` is bundled and therefore must **not** appear in `Requires`.
-RPM additionally records `/bin/sh` for the two scriptlet interpreters; this is
-expected and is part of the verified dependency contract. No `Recommends`,
-`Suggests`, `Supplements`, `Enhances`, `Conflicts`, `Obsoletes` or `Provides`
-are declared beyond RPM's automatic `splogbook = <evr>`.
+Hamlib is supplied by the user (D-26): the spec declares exactly
+`Suggests: hamlib` (Fedora and openSUSE ship `rigctld`/`rotctld` in the
+`hamlib` package), so native CAT, TCI and FLRig users never need it. Hamlib
+must **not** appear in `Requires`. `libusb-1.0.so.0` was first required by the
+Hamlib bundled until D-26 and stays in the verified contract. RPM additionally
+records `/bin/sh` for the two scriptlet interpreters; this is expected and is
+part of the verified dependency contract. No `Recommends`, `Supplements`,
+`Enhances`, `Conflicts`, `Obsoletes` or `Provides` are declared beyond RPM's
+automatic `splogbook = <evr>`. SPLogbook detects a missing `rigctld`/`rotctld`
+in the CAT settings and shows the installation hint without blocking a
+connection to a remote or already running daemon.
 
-## 6. RUNPATH and private Hamlib
+## 6. RUNPATH and no bundled Hamlib
 
 - `SPLogbook` and `splogbook-updater`: exactly `RUNPATH=$ORIGIN/lib`.
-- `libhamlib.so.4`: exactly `RUNPATH=$ORIGIN`.
+- No library is bundled: `lib/`, `libhamlib*`, `rigctld`, `rotctld` and
+  `HAMLIB_*` license files are rejected (D-26).
 - Legacy `RPATH`, absolute paths and `LD_LIBRARY_PATH` are rejected.
 - The portable payload's executables carry the defensive superset
   `$ORIGIN/lib:$ORIGIN/../lib`. The RPM builder normalises **only** the
   RUNPATH to the private `$ORIGIN/lib` with `patchelf`; program code and the
   build identity are unchanged.
-- The bundled library is `libhamlib.so.4` (SONAME check) and must be an
-  ELF64 x86-64 shared object.
 - `ldd` must resolve every library after installation and report no `not found`.
 - Maximum required GLIBC symbol is `GLIBC_2.43`.
 
@@ -228,8 +231,8 @@ fixture harness and is never evidence of installation.
 
 Fedora's `rpmlint` is the reference validator. `dir-or-file-in-opt` and
 `binary-or-shlib-defines-rpath` are suppressed because they are a direct
-consequence of the approved `/opt/SPLogbook` layout and the private bundled
-Hamlib (`ADR-47`). No other tag is suppressed. The verifier requires
+consequence of the approved `/opt/SPLogbook` layout and the `$ORIGIN/lib`
+RUNPATH kept on the binaries (`ADR-47`). No other tag is suppressed. The verifier requires
 **0 errors** and reports every warning. A new warning that would need a
 suppression requires an explicit ADR revision.
 
@@ -243,7 +246,7 @@ EXPECTED_BUILD_COMMIT="$(git rev-parse HEAD)" \
 
 The harness mutates disposable copies of the real RPM and requires every
 mutation to be rejected with a non-zero verifier exit and without a success
-message. It covers package-integrity, metadata, payload, Hamlib, RUNPATH,
+message. It covers package-integrity, metadata, payload, bundled Hamlib (D-26), RUNPATH,
 launcher, desktop, scriptlet, user-data, manifest and checksum mutations.
 
 ## 13. CI

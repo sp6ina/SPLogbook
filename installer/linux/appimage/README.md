@@ -25,8 +25,6 @@ AppDir/
     ├── bin/
     │   ├── SPLogbook                       # 0755, RUNPATH=$ORIGIN/../lib
     │   └── splogbook-updater               # 0755, RUNPATH=$ORIGIN/../lib
-    ├── lib/
-    │   └── libhamlib.so.4                  # jedyna bundlowana biblioteka, 0755
     └── share/
         ├── applications/
         │   └── splogbook.desktop           # identyczne bajty jak AppDir/splogbook.desktop
@@ -56,9 +54,10 @@ Zasady:
 
 ## 3. Polityka bibliotek
 
-Bundlowana jest **wyłącznie** `libhamlib.so.4` (pochodząca z zweryfikowanego
-portable tar.gz z tego samego commita). Wszystkie pozostałe biblioteki pozostają
-wymaganiami runtime dystrybucji:
+Żadna biblioteka nie jest bundlowana (D-26, STAGE-V141 #5): katalog `usr/lib`
+nie istnieje, a Hamlib (`rigctld`/`rotctld`) użytkownik instaluje z repozytorium
+dystrybucji albo łączy się po TCP ze zdalnym demonem. Wszystkie biblioteki
+pozostają wymaganiami runtime dystrybucji:
 
 - glibc, loader dynamiczny, `libm`, `libgcc_s`, `libstdc++`;
 - ALSA, X11, Xcursor, Xrandr, Xi, xkbcommon, xkbcommon-x11;

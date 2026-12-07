@@ -110,8 +110,13 @@ fn control_template_has_the_approved_identity() {
         );
     }
     assert!(!control.to_lowercase().contains("official debian"));
+    // D-26: Hamlib is optional and comes from the distribution — only suggested.
     assert!(!control.contains("Recommends:"));
-    assert!(!control.contains("Suggests:"));
+    assert!(
+        control.contains("\nSuggests: libhamlib-utils\n"),
+        "control must suggest exactly libhamlib-utils (D-26)"
+    );
+    assert_eq!(control.matches("Suggests:").count(), 1);
     assert!(!control.contains("Provides:"));
     assert!(!control.contains("Conflicts:"));
     assert!(!control.contains("Replaces:"));
@@ -132,7 +137,7 @@ fn control_depends_match_the_verified_runtime_contract() {
     }
     assert!(
         !depends_line.contains("hamlib"),
-        "bundled Hamlib must not be a dependency"
+        "Hamlib is optional (D-26) and must not be a hard dependency"
     );
     assert!(
         !depends_line.contains(" | "),
@@ -152,7 +157,6 @@ fn builder_assembles_the_approved_opt_layout_only() {
     for path in [
         "\"${SPLOGBOOK_ROOT}/SPLogbook\"",
         "\"${SPLOGBOOK_ROOT}/splogbook-updater\"",
-        "\"${SPLOGBOOK_ROOT}/lib/libhamlib.so.4\"",
         "\"${SPLOGBOOK_ROOT}/locales\"",
         "\"${SPLOGBOOK_ROOT}/LICENSE\"",
         "\"${SPLOGBOOK_ROOT}/THIRD_PARTY_LICENSES\"",
@@ -174,13 +178,21 @@ fn builder_assembles_the_approved_opt_layout_only() {
         !builder.contains("README.txt"),
         "portable README.txt must not be installed into the DEB"
     );
-    assert!(builder.contains("payload lib/ contains unexpected libraries"));
-    assert!(
-        builder.contains("install -m 0644 \"${PAYLOAD}/lib/libhamlib.so.4\""),
-        "shared libraries must not be executable"
-    );
-    assert!(builder.contains("HAMLIB_LGPL-2.1.txt"));
-    assert!(builder.contains("templates/LGPL-2.1.txt"));
+    // D-26: no bundled Hamlib — the builder refuses a payload that carries it.
+    assert!(builder.contains("payload must not contain lib/: Hamlib is not bundled (D-26)"));
+    assert!(builder.contains("payload bundles Hamlib (D-26)"));
+    for forbidden in [
+        "libhamlib.so.4\" \"${SPLOGBOOK_ROOT}",
+        "\"${SPLOGBOOK_ROOT}/lib\"",
+        "HAMLIB_LGPL-2.1.txt",
+        "templates/LGPL-2.1.txt",
+    ] {
+        assert!(
+            !builder.contains(forbidden),
+            "builder must not bundle Hamlib: {forbidden}"
+        );
+    }
+    assert!(!Path::new("installer/linux/deb/templates/LGPL-2.1.txt").exists());
 }
 
 #[test]
@@ -339,12 +351,20 @@ fn verifier_checks_every_required_security_property() {
         "256x256 PNG",
         "marker build_commit",
         "0 errors",
+        "Suggests must be exactly libhamlib-utils (D-26)",
+        "must stay empty: Hamlib is optional (D-26)",
+        "lib/ must not exist: Hamlib is not bundled (D-26)",
+        "the package bundles Hamlib (D-26)",
     ] {
         assert!(
             verifier.contains(required),
             "verifier must check {required}"
         );
     }
+    assert!(
+        !verifier.contains("opt/SPLogbook/lib/libhamlib.so.4"),
+        "the verifier must not require a bundled Hamlib any more"
+    );
     assert!(
         verifier
             .contains("LINTIAN_SUPPRESSED_TAGS=\"dir-or-file-in-opt,custom-library-search-path\"")
@@ -372,7 +392,7 @@ fn verifier_checks_every_required_security_property() {
 fn negative_fixtures_cover_all_required_mutations() {
     let fixtures = read(FIXTURES);
     let count = fixtures.matches("expect_reject \"").count();
-    assert_eq!(count, 27, "expected 27 negative fixtures, found {count}");
+    assert_eq!(count, 29, "expected 29 negative fixtures, found {count}");
     for required in [
         "missing .sha256",
         "wrong SHA-256",
@@ -396,6 +416,9 @@ fn negative_fixtures_cover_all_required_mutations() {
         "traversal symlink",
         "postinst uses HOME",
         "postinst uses network",
+        "bundled libhamlib (D-26)",
+        "Hamlib as a hard dependency",
+        "missing Suggests: libhamlib-utils",
     ] {
         assert!(
             fixtures.contains(required),
@@ -497,7 +520,8 @@ fn readme_documents_the_deb_contract() {
         "glibc_2.43",
         "1.4.0-1",
         "/opt/splogbook",
-        "libhamlib.so.4",
+        "suggests: libhamlib-utils",
+        "d-26",
         "linuxdeb",
         "systemmanaged",
         "user data",

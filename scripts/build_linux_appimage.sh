@@ -13,7 +13,7 @@
 #   * build_commit is confirmed against the portable marker and, when set,
 #     against EXPECTED_BUILD_COMMIT (the CI commit under test);
 #   * the AppDir follows the approved M3-G layout (no symlinks, no AppStream,
-#     only libhamlib.so.4 bundled);
+#     no bundled library: Hamlib comes from the distribution, D-26);
 #   * appimagetool is the statically pinned, verified continuous build
 #     (installer/linux/appimage/toolchain-pins, ADR-44) and receives the
 #     pinned type-2 runtime explicitly through --runtime-file;
@@ -184,9 +184,15 @@ PY
 
 PAYLOAD="${STAGE_ROOT}/SPLogbook"
 [[ -d "${PAYLOAD}" ]] || fail "PAYLOAD_INVALID" "single SPLogbook/ root directory is missing"
-for required in SPLogbook splogbook-updater .splogbook-linux-portable-marker lib/libhamlib.so.4; do
+for required in SPLogbook splogbook-updater .splogbook-linux-portable-marker; do
     [[ -e "${PAYLOAD}/${required}" ]] || fail "PAYLOAD_INCOMPLETE" "payload is missing ${required}"
 done
+# D-26 (STAGE-V141 #5): the payload must not bundle Hamlib (lib/, library,
+# rigctld/rotctld or a Hamlib license file).
+[[ ! -e "${PAYLOAD}/lib" ]] || fail "PAYLOAD_BUNDLES_HAMLIB" "payload must not contain lib/ (D-26)"
+BUNDLED_HAMLIB="$(find "${PAYLOAD}" \( -name 'libhamlib*' -o -name 'rigctld' -o -name 'rotctld' \
+    -o -name 'HAMLIB_*' \) -print)"
+[[ -z "${BUNDLED_HAMLIB}" ]] || fail "PAYLOAD_BUNDLES_HAMLIB" "payload bundles Hamlib (D-26): ${BUNDLED_HAMLIB}"
 
 PORTABLE_MARKER="${PAYLOAD}/.splogbook-linux-portable-marker"
 PAYLOAD_VERSION="$(sed -n 's/.*"package_version": *"\([^"]*\)".*/\1/p' "${PORTABLE_MARKER}" | head -n 1)"
@@ -206,7 +212,6 @@ log "[OK] payload version ${PAYLOAD_VERSION}, build commit ${PAYLOAD_COMMIT}"
 APPDIR="${STAGE_ROOT}/AppDir"
 mkdir -p \
     "${APPDIR}/usr/bin" \
-    "${APPDIR}/usr/lib" \
     "${APPDIR}/usr/share/applications" \
     "${APPDIR}/usr/share/icons/hicolor/256x256/apps" \
     "${APPDIR}/usr/share/doc/splogbook/THIRD_PARTY_LICENSES" \
@@ -222,7 +227,6 @@ done
 install -m 0755 "${CANONICAL_APPRUN}" "${APPDIR}/AppRun"
 install -m 0755 "${PAYLOAD}/SPLogbook" "${APPDIR}/usr/bin/SPLogbook"
 install -m 0755 "${PAYLOAD}/splogbook-updater" "${APPDIR}/usr/bin/splogbook-updater"
-install -m 0755 "${PAYLOAD}/lib/libhamlib.so.4" "${APPDIR}/usr/lib/libhamlib.so.4"
 
 install -m 0644 "${CANONICAL_DESKTOP}" "${APPDIR}/splogbook.desktop"
 install -m 0644 "${CANONICAL_DESKTOP}" "${APPDIR}/usr/share/applications/splogbook.desktop"
@@ -244,7 +248,6 @@ fi
 if command -v patchelf >/dev/null 2>&1; then
     patchelf --set-rpath '$ORIGIN/../lib' "${APPDIR}/usr/bin/SPLogbook"
     patchelf --set-rpath '$ORIGIN/../lib' "${APPDIR}/usr/bin/splogbook-updater"
-    patchelf --set-rpath '$ORIGIN' "${APPDIR}/usr/lib/libhamlib.so.4" 2>/dev/null || true
 else
     fail "PATCHELF_MISSING" "patchelf is required to enforce RUNPATH=\$ORIGIN/../lib"
 fi
@@ -285,7 +288,7 @@ chmod 0644 "${MARKER}"
 # --------------------------------------------------------------------------
 for required in \
     AppRun splogbook.desktop splogbook.png .DirIcon \
-    usr/bin/SPLogbook usr/bin/splogbook-updater usr/lib/libhamlib.so.4 \
+    usr/bin/SPLogbook usr/bin/splogbook-updater \
     usr/share/applications/splogbook.desktop \
     usr/share/icons/hicolor/256x256/apps/splogbook.png \
     usr/share/doc/splogbook/LICENSE usr/share/doc/splogbook/README.txt \
@@ -304,8 +307,7 @@ fi
 if [[ -n "$(find "${APPDIR}" -type f -perm -0002 -print -quit)" ]]; then
     fail "APPDIR_WORLD_WRITABLE" "the AppDir must not contain world-writable files"
 fi
-EXTRA_LIBS="$(find "${APPDIR}/usr/lib" -maxdepth 1 -type f ! -name 'libhamlib.so.4' -print)"
-[[ -z "${EXTRA_LIBS}" ]] || fail "APPDIR_EXTRA_LIBRARY" "only libhamlib.so.4 may be bundled: ${EXTRA_LIBS}"
+[[ ! -e "${APPDIR}/usr/lib" ]] || fail "APPDIR_EXTRA_LIBRARY" "no library may be bundled: usr/lib must not exist (D-26)"
 cmp -s "${APPDIR}/splogbook.desktop" "${CANONICAL_DESKTOP}" \
     || fail "APPDIR_DESKTOP_MISMATCH" "root desktop file differs from the canonical template"
 cmp -s "${APPDIR}/usr/share/applications/splogbook.desktop" "${CANONICAL_DESKTOP}" \

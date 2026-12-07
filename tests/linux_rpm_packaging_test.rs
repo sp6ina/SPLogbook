@@ -82,7 +82,7 @@ fn spec_has_the_approved_identity_and_no_epoch() {
         "Release:        %{splog_release}",
         "BuildArch:      x86_64",
         "Vendor:         SPLogbook",
-        "License:        GPL-3.0-or-later AND LGPL-2.1-or-later",
+        "License:        GPL-3.0-or-later",
         "URL:            https://github.com/sp6ina/SPLogbook",
         "Summary:        Amateur radio logging and station automation workstation",
         "Group:          Applications/Communications",
@@ -112,10 +112,18 @@ fn requires_use_portable_capabilities_and_exclude_hamlib() {
     }
     assert!(
         !spec.contains("Requires:       hamlib"),
-        "bundled Hamlib must not be a dependency"
+        "Hamlib is optional (D-26) and must not be a hard dependency"
+    );
+    assert!(
+        !spec.contains("LGPL"),
+        "no Hamlib is redistributed, so the package declares no LGPL component (D-26)"
     );
     assert!(!spec.contains("Recommends:"));
-    assert!(!spec.contains("Suggests:"));
+    assert!(
+        spec.contains("\nSuggests:       hamlib\n"),
+        "the spec must suggest exactly hamlib (D-26)"
+    );
+    assert_eq!(spec.matches("Suggests:").count(), 1);
     assert!(!spec.contains("Conflicts:"));
     assert!(!spec.contains("Obsoletes:"));
 }
@@ -127,17 +135,23 @@ fn spec_installs_the_approved_layout_and_modes() {
         "%dir /opt/SPLogbook",
         "%attr(0755,root,root) /opt/SPLogbook/SPLogbook",
         "%attr(0755,root,root) /opt/SPLogbook/splogbook-updater",
-        "%attr(0755,root,root) /opt/SPLogbook/lib/libhamlib.so.4",
         "%attr(0644,root,root) /opt/SPLogbook/.splogbook-rpm-marker",
         "%attr(0755,root,root) /usr/bin/splogbook",
         "%attr(0644,root,root) /usr/share/applications/splogbook.desktop",
         "%attr(0644,root,root) /usr/share/icons/hicolor/256x256/apps/splogbook.png",
         "%doc /usr/share/doc/splogbook/README.RPM",
         "%license /usr/share/licenses/splogbook/LICENSE",
-        "%license /usr/share/licenses/splogbook/HAMLIB_LGPL-2.1.txt",
     ] {
         assert!(spec.contains(required), "spec must install {required}");
     }
+    // D-26: no bundled Hamlib library, lib/ directory or Hamlib license.
+    for forbidden in ["/opt/SPLogbook/lib", "libhamlib", "HAMLIB_LGPL-2.1.txt"] {
+        assert!(
+            !spec.contains(forbidden),
+            "spec must not package {forbidden}"
+        );
+    }
+    assert!(!std::path::Path::new("installer/linux/rpm/templates/LGPL-2.1.txt").exists());
     assert!(
         !spec.contains("/usr/share/applications\n"),
         "the package must not own system-wide /usr/share/applications"
@@ -376,9 +390,9 @@ fn negative_fixtures_cover_all_required_mutations() {
         "launcher mode 0644",
         "wrong owner/group",
         "symlink instead of file",
-        "missing private Hamlib",
-        "wrong Hamlib SONAME",
-        "Hamlib is not an ELF",
+        "bundled libhamlib (D-26)",
+        "bundled rigctld (D-26)",
+        "bundled Hamlib license (D-26)",
         "forbidden RUNPATH",
         "forbidden RPATH",
         "unresolved library",
@@ -496,7 +510,8 @@ fn readme_documents_the_rpm_contract() {
         "glibc_2.43",
         "1.4.0-1",
         "/opt/splogbook",
-        "libhamlib.so.4",
+        "suggests: hamlib",
+        "d-26",
         "linuxrpm",
         "systemmanaged",
         "user data",

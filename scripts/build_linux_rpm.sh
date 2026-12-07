@@ -215,7 +215,7 @@ PAYLOAD="${WORK_ROOT}/payload/SPLogbook"
 [ -z "$(find "${PAYLOAD}" -type l -print -quit)" ] \
     || fail "payload contains symbolic links"
 
-for required in SPLogbook splogbook-updater lib/libhamlib.so.4 LICENSE \
+for required in SPLogbook splogbook-updater LICENSE \
     .splogbook-linux-portable-marker locales THIRD_PARTY_LICENSES; do
     [ -e "${PAYLOAD}/${required}" ] || fail "payload is missing ${required}"
 done
@@ -231,15 +231,18 @@ grep -q '"installation_type": "LinuxPortableTarGz"' "${PAYLOAD_MARKER}" \
     || fail "payload marker installation_type mismatch"
 log "PASS: payload marker identity verified"
 
-[ -f "${PAYLOAD}/lib/libhamlib.so.4" ] || fail "payload is missing lib/libhamlib.so.4"
-UNEXPECTED_LIBS="$(find "${PAYLOAD}/lib" -maxdepth 1 -type f ! -name 'libhamlib.so*' -printf '%f\n')"
-[ -z "${UNEXPECTED_LIBS}" ] \
-    || fail "payload lib/ contains unexpected libraries: ${UNEXPECTED_LIBS}"
+# D-26 (STAGE-V141 #5): Hamlib is installed by the user from the distribution
+# (Suggests: hamlib). The payload must not carry lib/, any Hamlib library, the
+# rigctld/rotctld daemons or a Hamlib license file.
+[ ! -e "${PAYLOAD}/lib" ] || fail "payload must not contain lib/: Hamlib is not bundled (D-26)"
+BUNDLED_HAMLIB="$(find "${PAYLOAD}" \( -name 'libhamlib*' -o -name 'rigctld' -o -name 'rotctld' \
+    -o -name 'HAMLIB_*' \) -print)"
+[ -z "${BUNDLED_HAMLIB}" ] || fail "payload bundles Hamlib (D-26): ${BUNDLED_HAMLIB}"
 
 # ------------------------------------------------------------------
 # 4. ELF / RUNPATH / GLIBC preflight of the payload
 # ------------------------------------------------------------------
-for elf in "${PAYLOAD}/SPLogbook" "${PAYLOAD}/splogbook-updater" "${PAYLOAD}/lib/libhamlib.so.4"; do
+for elf in "${PAYLOAD}/SPLogbook" "${PAYLOAD}/splogbook-updater"; do
     assert_elf "${elf}"
 done
 
@@ -249,12 +252,10 @@ done
 # program code, so the verified build identity remains unchanged.
 patchelf --set-rpath '$ORIGIN/lib' "${PAYLOAD}/SPLogbook"
 patchelf --set-rpath '$ORIGIN/lib' "${PAYLOAD}/splogbook-updater"
-patchelf --set-rpath '$ORIGIN' "${PAYLOAD}/lib/libhamlib.so.4"
 log "PASS: RPM RUNPATH normalised to the private \$ORIGIN/lib contract"
 assert_runpath_exact "${PAYLOAD}/SPLogbook" '$ORIGIN/lib'
 assert_runpath_exact "${PAYLOAD}/splogbook-updater" '$ORIGIN/lib'
-assert_runpath_exact "${PAYLOAD}/lib/libhamlib.so.4" '$ORIGIN'
-for elf in "${PAYLOAD}/SPLogbook" "${PAYLOAD}/splogbook-updater" "${PAYLOAD}/lib/libhamlib.so.4"; do
+for elf in "${PAYLOAD}/SPLogbook" "${PAYLOAD}/splogbook-updater"; do
     glibc="$(max_glibc "${elf}")"
     [ -n "${glibc}" ] || fail "no GLIBC versioned symbols in ${elf}"
     version_le "${glibc}" "${GLIBC_POLICY_MAX}" \
@@ -267,7 +268,7 @@ done
 # ------------------------------------------------------------------
 PKG_ROOT="${WORK_ROOT}/package-root"
 SPLOGBOOK_ROOT="${PKG_ROOT}/opt/SPLogbook"
-mkdir -p "${SPLOGBOOK_ROOT}/lib" "${SPLOGBOOK_ROOT}/locales" \
+mkdir -p "${SPLOGBOOK_ROOT}/locales" \
     "${SPLOGBOOK_ROOT}/THIRD_PARTY_LICENSES"
 mkdir -p "${PKG_ROOT}/usr/bin" \
     "${PKG_ROOT}/usr/share/applications" \
@@ -277,7 +278,6 @@ mkdir -p "${PKG_ROOT}/usr/bin" \
 
 install -m 0755 "${PAYLOAD}/SPLogbook" "${SPLOGBOOK_ROOT}/SPLogbook"
 install -m 0755 "${PAYLOAD}/splogbook-updater" "${SPLOGBOOK_ROOT}/splogbook-updater"
-install -m 0755 "${PAYLOAD}/lib/libhamlib.so.4" "${SPLOGBOOK_ROOT}/lib/libhamlib.so.4"
 install -m 0644 "${PAYLOAD}/LICENSE" "${SPLOGBOOK_ROOT}/LICENSE"
 
 cp -R "${PAYLOAD}/locales/." "${SPLOGBOOK_ROOT}/locales/"
@@ -286,9 +286,6 @@ find "${SPLOGBOOK_ROOT}/locales" "${SPLOGBOOK_ROOT}/THIRD_PARTY_LICENSES" \
     -type d -exec chmod 0755 {} +
 find "${SPLOGBOOK_ROOT}/locales" "${SPLOGBOOK_ROOT}/THIRD_PARTY_LICENSES" \
     -type f -exec chmod 0644 {} +
-
-install -m 0644 "${REPO_ROOT}/installer/linux/rpm/templates/LGPL-2.1.txt" \
-    "${SPLOGBOOK_ROOT}/THIRD_PARTY_LICENSES/HAMLIB_LGPL-2.1.txt"
 
 install -m 0755 "${REPO_ROOT}/installer/linux/rpm/launcher" "${PKG_ROOT}/usr/bin/splogbook"
 install -m 0644 "${REPO_ROOT}/installer/linux/rpm/splogbook.desktop" \
@@ -299,8 +296,6 @@ install -m 0644 "${REPO_ROOT}/installer/linux/rpm/templates/README-rpm.txt" \
     "${PKG_ROOT}/usr/share/doc/splogbook/README.RPM"
 install -m 0644 "${REPO_ROOT}/LICENSE" \
     "${PKG_ROOT}/usr/share/licenses/splogbook/LICENSE"
-install -m 0644 "${REPO_ROOT}/installer/linux/rpm/templates/LGPL-2.1.txt" \
-    "${PKG_ROOT}/usr/share/licenses/splogbook/HAMLIB_LGPL-2.1.txt"
 
 cat > "${SPLOGBOOK_ROOT}/.splogbook-rpm-marker" <<EOF
 {
@@ -341,9 +336,7 @@ FORBIDDEN_FILES="$(find "${PKG_ROOT}/opt" "${PKG_ROOT}/usr" -type f \
        -o -name '.splogbook-linux-portable-marker' \) -print)"
 [ -z "${FORBIDDEN_FILES}" ] || fail "forbidden user data or secret in the package: ${FORBIDDEN_FILES}"
 
-LIB_ENTRIES="$(find "${SPLOGBOOK_ROOT}/lib" -mindepth 1 -maxdepth 1 -printf '%f\n')"
-[ "${LIB_ENTRIES}" = "libhamlib.so.4" ] \
-    || fail "lib/ must contain exactly libhamlib.so.4, found: ${LIB_ENTRIES}"
+[ ! -e "${SPLOGBOOK_ROOT}/lib" ] || fail "lib/ must not exist: Hamlib is not bundled (D-26)"
 for forbidden in rigctld rotctld README.txt assets; do
     [ ! -e "${SPLOGBOOK_ROOT}/${forbidden}" ] || fail "forbidden payload entry copied into the package: ${forbidden}"
 done

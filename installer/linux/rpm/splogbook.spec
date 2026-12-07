@@ -28,7 +28,7 @@ Name:           splogbook
 Version:        %{splog_version}
 Release:        %{splog_release}
 Summary:        Amateur radio logging and station automation workstation
-License:        GPL-3.0-or-later AND LGPL-2.1-or-later
+License:        GPL-3.0-or-later
 URL:            https://github.com/sp6ina/SPLogbook
 Vendor:         SPLogbook
 Packager:       Mariusz Woźniak (SP6INA) <contact@splogbook.org>
@@ -36,9 +36,11 @@ Group:          Applications/Communications
 BuildArch:      x86_64
 AutoReqProv:    no
 
-# The private Hamlib is bundled under /opt/SPLogbook/lib and must never appear
-# as an RPM dependency.  The remaining capabilities are distribution-neutral
-# SONAME/GLIBC capabilities understood by both Fedora and openSUSE.
+# D-26: Hamlib (rigctld/rotctld) is not bundled; it comes from the distribution
+# and is only a weak dependency, so native CAT/TCI/FLRig users never need it.
+# The remaining capabilities are distribution-neutral SONAME/GLIBC
+# capabilities understood by both Fedora and openSUSE.
+Suggests:       hamlib
 Requires:       glibc >= 2.43
 Requires:       libasound.so.2()(64bit)
 Requires:       libX11.so.6()(64bit)
@@ -132,11 +134,8 @@ exit 0
 %dir /opt/SPLogbook
 %attr(0755,root,root) /opt/SPLogbook/SPLogbook
 %attr(0755,root,root) /opt/SPLogbook/splogbook-updater
-%dir /opt/SPLogbook/lib
-%attr(0755,root,root) /opt/SPLogbook/lib/libhamlib.so.4
 %dir /opt/SPLogbook/locales
 %dir /opt/SPLogbook/THIRD_PARTY_LICENSES
-%attr(0644,root,root) /opt/SPLogbook/THIRD_PARTY_LICENSES/HAMLIB_LGPL-2.1.txt
 %license /opt/SPLogbook/LICENSE
 %attr(0644,root,root) /opt/SPLogbook/.splogbook-rpm-marker
 
@@ -147,7 +146,6 @@ exit 0
 %doc /usr/share/doc/splogbook/README.RPM
 %dir /usr/share/licenses/splogbook
 %license /usr/share/licenses/splogbook/LICENSE
-%license /usr/share/licenses/splogbook/HAMLIB_LGPL-2.1.txt
 
 %changelog
 * Fri Nov 27 2026 Mariusz Woźniak (SP6INA) <contact@splogbook.org> - 1.4.0-1

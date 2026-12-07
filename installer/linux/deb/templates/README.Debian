@@ -15,7 +15,6 @@ Installation layout
 
   /opt/SPLogbook/SPLogbook                     main executable
   /opt/SPLogbook/splogbook-updater             updater helper
-  /opt/SPLogbook/lib/libhamlib.so.4            bundled Hamlib library
   /opt/SPLogbook/locales/                      user interface translations
   /opt/SPLogbook/LICENSE                       GPL-3.0-or-later license text
   /opt/SPLogbook/THIRD_PARTY_LICENSES/         third-party license texts
@@ -51,6 +50,15 @@ package with the distribution package manager, for example:
 
   sudo apt update
   sudo apt install --only-upgrade splogbook
+
+Hamlib (rigctld / rotctld)
+--------------------------
+
+Hamlib is not bundled. Native CAT, TCI and FLRig work without it. To control
+a radio or rotator through Hamlib, install the suggested package and start
+rigctld/rotctld, or connect to a daemon running on another computer:
+
+  sudo apt install libhamlib-utils
 
 Serial port access
 ------------------

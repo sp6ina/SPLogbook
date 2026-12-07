@@ -163,7 +163,7 @@ fi
 echo "=== 4. APPDIR STRUCTURE ==="
 for required in \
     AppRun splogbook.desktop splogbook.png .DirIcon \
-    usr/bin/SPLogbook usr/bin/splogbook-updater usr/lib/libhamlib.so.4 \
+    usr/bin/SPLogbook usr/bin/splogbook-updater \
     usr/share/applications/splogbook.desktop \
     usr/share/icons/hicolor/256x256/apps/splogbook.png \
     usr/share/doc/splogbook/LICENSE usr/share/doc/splogbook/README.txt \
@@ -261,17 +261,15 @@ for binary in usr/bin/SPLogbook usr/bin/splogbook-updater; do
     readelf -h "${APPDIR}/${binary}" | grep -q 'Class:[[:space:]]*ELF64' || fail "${binary} is not ELF64"
     readelf -h "${APPDIR}/${binary}" | grep -q 'Machine:.*X86-64' || fail "${binary} is not x86-64"
 done
-[ -f "${APPDIR}/usr/lib/libhamlib.so.4" ] || fail "libhamlib.so.4 is missing"
-LIB_FILE="$(file -b "${APPDIR}/usr/lib/libhamlib.so.4")" || fail "file(1) failed on libhamlib.so.4"
-case "${LIB_FILE}" in
-    *"ELF 64-bit"*) ;;
-    *) fail "libhamlib.so.4 is not a 64-bit ELF: ${LIB_FILE}" ;;
-esac
-EXTRA_LIBS="$(find "${APPDIR}/usr/lib" -maxdepth 1 -type f ! -name 'libhamlib.so.4' -print)"
-[ -z "${EXTRA_LIBS}" ] || fail "only libhamlib.so.4 may be bundled, found: ${EXTRA_LIBS}"
+# D-26: Hamlib comes from the distribution; no library, daemon or Hamlib
+# license is bundled and usr/lib does not exist.
+[ ! -e "${APPDIR}/usr/lib" ] || fail "no library may be bundled: usr/lib must not exist (D-26)"
+BUNDLED_HAMLIB="$(find "${APPDIR}" \( -name 'libhamlib*' -o -name 'rigctld' -o -name 'rotctld' \
+    -o -name 'HAMLIB_*' \) -print)"
+[ -z "${BUNDLED_HAMLIB}" ] || fail "the AppImage bundles Hamlib (D-26): ${BUNDLED_HAMLIB}"
 BUNDLED_LOADER="$(find "${APPDIR}" -name 'ld-linux*' -o -name 'libc.so*' -o -name 'libm.so*' -o -name 'libgcc_s.so*' -o -name 'libstdc++.so*')"
 [ -z "${BUNDLED_LOADER}" ] || fail "the loader/glibc/libm/libgcc_s/libstdc++ must not be bundled: ${BUNDLED_LOADER}"
-pass "binaries are ELF64 x86-64 and libhamlib.so.4 is the only bundled library"
+pass "binaries are ELF64 x86-64 and no library is bundled (Hamlib from the distribution)"
 
 echo "=== 8. APPIMAGE MARKER ==="
 MARKER="${APPDIR}/usr/share/splogbook/.splogbook-appimage-marker"
@@ -365,7 +363,7 @@ done
 pass "RUNPATH is exactly \$ORIGIN/../lib for both usr/bin binaries"
 
 echo "=== 13. LDD RESOLUTION (FAIL-CLOSED) ==="
-for target in usr/bin/SPLogbook usr/bin/splogbook-updater usr/lib/libhamlib.so.4; do
+for target in usr/bin/SPLogbook usr/bin/splogbook-updater; do
     set +e
     LDD_OUT="$(ldd "${APPDIR}/${target}" 2>&1)"
     LDD_CODE=$?
@@ -381,7 +379,7 @@ pass "ldd resolved every direct dependency (no 'not found')"
 
 echo "=== 14. GLIBC ABI POLICY (GLIBC_2.43) ==="
 MAX_GLIBC="0.0"
-for target in usr/bin/SPLogbook usr/bin/splogbook-updater usr/lib/libhamlib.so.4; do
+for target in usr/bin/SPLogbook usr/bin/splogbook-updater; do
     TARGET_MAX="$(readelf --version-info "${APPDIR}/${target}" \
         | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' | sort -V | tail -n 1)"
     [ -n "${TARGET_MAX}" ] || fail "no GLIBC versioned symbols found in ${target}"

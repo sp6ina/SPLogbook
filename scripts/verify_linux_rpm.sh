@@ -215,7 +215,7 @@ pass "unsigned RPM integrity verified by sidecar and manifest"
     || fail "Release mismatch: $(rpm_qf '%{RELEASE}')"
 [ "$(rpm_qf '%{ARCH}')" = "x86_64" ] || fail "Architecture must be x86_64"
 [ "$(rpm_qf '%{VENDOR}')" = "SPLogbook" ] || fail "Vendor mismatch"
-[ "$(rpm_qf '%{LICENSE}')" = "GPL-3.0-or-later AND LGPL-2.1-or-later" ] \
+[ "$(rpm_qf '%{LICENSE}')" = "GPL-3.0-or-later" ] \
     || fail "License mismatch"
 [ "$(rpm_qf '%{URL}')" = "https://github.com/sp6ina/SPLogbook" ] \
     || fail "URL mismatch"
@@ -265,7 +265,7 @@ EXPECTED_REQUIRES_SORTED="$(printf '%s\n' "${EXPECTED_REQUIRES}" | LC_ALL=C sort
 [ "${ACTUAL_REQUIRES}" = "${EXPECTED_REQUIRES_SORTED}" ] \
     || fail "Requires set does not match the verified runtime contract"
 case "$(rpm -qpR "${RPM}")" in
-    *hamlib*) fail "bundled libhamlib must not be an RPM dependency" ;;
+    *hamlib*) fail "Hamlib is optional (D-26) and must not be an RPM dependency" ;;
 esac
 set +e
 RPMLIB_REQUIRES="$(rpm -qpR "${RPM}" | grep '^rpmlib(')"
@@ -338,15 +338,13 @@ done < "${WORK}/manifest-entries.txt"
 for required in \
     opt/SPLogbook/SPLogbook \
     opt/SPLogbook/splogbook-updater \
-    opt/SPLogbook/lib/libhamlib.so.4 \
     opt/SPLogbook/LICENSE \
     opt/SPLogbook/.splogbook-rpm-marker \
     usr/bin/splogbook \
     usr/share/applications/splogbook.desktop \
     usr/share/icons/hicolor/256x256/apps/splogbook.png \
     usr/share/doc/splogbook/README.RPM \
-    usr/share/licenses/splogbook/LICENSE \
-    usr/share/licenses/splogbook/HAMLIB_LGPL-2.1.txt; do
+    usr/share/licenses/splogbook/LICENSE; do
     [ -f "${ROOT}/${required}" ] || fail "required package file is missing: ${required}"
 done
 
@@ -355,19 +353,20 @@ done
 
 UNEXPECTED_OPT="$(find "${ROOT}/opt/SPLogbook" -mindepth 1 -maxdepth 1 -printf '%f\n' \
     | sort \
-    | awk '!/^(SPLogbook|splogbook-updater|lib|locales|LICENSE|THIRD_PARTY_LICENSES|\.splogbook-rpm-marker)$/')"
+    | awk '!/^(SPLogbook|splogbook-updater|locales|LICENSE|THIRD_PARTY_LICENSES|\.splogbook-rpm-marker)$/')"
 [ -z "${UNEXPECTED_OPT}" ] || fail "unexpected entries in /opt/SPLogbook: ${UNEXPECTED_OPT}"
 
-LIB_ENTRIES="$(find "${ROOT}/opt/SPLogbook/lib" -mindepth 1 -maxdepth 1 -printf '%f\n')"
-[ "${LIB_ENTRIES}" = "libhamlib.so.4" ] \
-    || fail "lib/ must contain exactly libhamlib.so.4, found: ${LIB_ENTRIES}"
+# D-26: no bundled Hamlib (library, daemons or license) anywhere in the package.
+[ ! -e "${ROOT}/opt/SPLogbook/lib" ] || fail "lib/ must not exist: Hamlib is not bundled (D-26)"
+BUNDLED_HAMLIB="$(find "${ROOT}" \( -name 'libhamlib*' -o -name 'rigctld' -o -name 'rotctld' \
+    -o -name 'HAMLIB_*' \) -print)"
+[ -z "${BUNDLED_HAMLIB}" ] || fail "the package bundles Hamlib (D-26): ${BUNDLED_HAMLIB}"
 
 EXPECTED_USR_FILES="$(cat <<'EOF'
 usr/bin/splogbook
 usr/share/applications/splogbook.desktop
 usr/share/doc/splogbook/README.RPM
 usr/share/icons/hicolor/256x256/apps/splogbook.png
-usr/share/licenses/splogbook/HAMLIB_LGPL-2.1.txt
 usr/share/licenses/splogbook/LICENSE
 EOF
 )"
@@ -385,12 +384,10 @@ ACTUAL_USR_FILES="$(cd "${ROOT}" && find usr -type f -print | LC_ALL=C sort)"
 OWNERS="$(find "${ROOT}" -mindepth 1 -printf '%U:%G\n' | sort -u)"
 [ "${OWNERS}" = "0:0" ] || fail "package contains entries not owned by 0:0: ${OWNERS}"
 assert_mode "/opt/SPLogbook" 755
-assert_mode "/opt/SPLogbook/lib" 755
 assert_mode "/opt/SPLogbook/locales" 755
 assert_mode "/opt/SPLogbook/THIRD_PARTY_LICENSES" 755
 assert_mode "/opt/SPLogbook/SPLogbook" 755
 assert_mode "/opt/SPLogbook/splogbook-updater" 755
-assert_mode "/opt/SPLogbook/lib/libhamlib.so.4" 755
 assert_mode "/opt/SPLogbook/LICENSE" 644
 assert_mode "/opt/SPLogbook/.splogbook-rpm-marker" 644
 assert_mode "/usr/bin/splogbook" 755
@@ -400,7 +397,6 @@ assert_mode "/usr/share/doc/splogbook" 755
 assert_mode "/usr/share/doc/splogbook/README.RPM" 644
 assert_mode "/usr/share/licenses/splogbook" 755
 assert_mode "/usr/share/licenses/splogbook/LICENSE" 644
-assert_mode "/usr/share/licenses/splogbook/HAMLIB_LGPL-2.1.txt" 644
 pass "approved /opt/SPLogbook layout, ownership and modes verified"
 
 # ------------------------------------------------------------------
@@ -459,7 +455,14 @@ assert_no_forbidden_token "${ROOT}/usr/bin/splogbook"
 assert_empty_query conflicts rpm -qp --conflicts
 assert_empty_query obsoletes rpm -qp --obsoletes
 assert_empty_query recommends rpm -qp --recommends
-assert_empty_query suggests rpm -qp --suggests
+# D-26: Hamlib is only suggested (weak dependency), never required.
+set +e
+SUGGESTS_OUT="$(rpm -qp --suggests "${RPM}" 2>&1)"
+SUGGESTS_CODE=$?
+set -e
+[ "${SUGGESTS_CODE}" -eq 0 ] || fail "rpm suggests query failed with exit ${SUGGESTS_CODE}: ${SUGGESTS_OUT}"
+[ "${SUGGESTS_OUT}" = "hamlib" ] \
+    || fail "Suggests must be exactly hamlib (D-26), found: ${SUGGESTS_OUT}"
 assert_empty_query supplements rpm -qp --supplements
 assert_empty_query enhances rpm -qp --enhances
 set +e
@@ -481,22 +484,15 @@ pass "scriptlets are minimal and no config files are packaged"
 # ------------------------------------------------------------------
 for elf in \
     "${ROOT}/opt/SPLogbook/SPLogbook" \
-    "${ROOT}/opt/SPLogbook/splogbook-updater" \
-    "${ROOT}/opt/SPLogbook/lib/libhamlib.so.4"; do
+    "${ROOT}/opt/SPLogbook/splogbook-updater"; do
     assert_elf "${elf}"
 done
-file "${ROOT}/opt/SPLogbook/lib/libhamlib.so.4" | grep -q 'shared object' \
-    || fail "bundled Hamlib is not a shared object"
-readelf -d "${ROOT}/opt/SPLogbook/lib/libhamlib.so.4" | grep -q 'SONAME.*libhamlib.so.4' \
-    || fail "bundled Hamlib SONAME mismatch"
 assert_runpath_exact "${ROOT}/opt/SPLogbook/SPLogbook" '$ORIGIN/lib'
 assert_runpath_exact "${ROOT}/opt/SPLogbook/splogbook-updater" '$ORIGIN/lib'
-assert_runpath_exact "${ROOT}/opt/SPLogbook/lib/libhamlib.so.4" '$ORIGIN'
 
 for elf in \
     "${ROOT}/opt/SPLogbook/SPLogbook" \
-    "${ROOT}/opt/SPLogbook/splogbook-updater" \
-    "${ROOT}/opt/SPLogbook/lib/libhamlib.so.4"; do
+    "${ROOT}/opt/SPLogbook/splogbook-updater"; do
     glibc="$(max_glibc "${elf}")"
     [ -n "${glibc}" ] || fail "no GLIBC versioned symbols in ${elf}"
     version_le "${glibc}" "${GLIBC_POLICY_MAX}" \
@@ -507,8 +503,7 @@ pass "GLIBC policy satisfied (maximum required symbol <= ${GLIBC_POLICY_MAX})"
 
 for elf in \
     "${ROOT}/opt/SPLogbook/SPLogbook" \
-    "${ROOT}/opt/SPLogbook/splogbook-updater" \
-    "${ROOT}/opt/SPLogbook/lib/libhamlib.so.4"; do
+    "${ROOT}/opt/SPLogbook/splogbook-updater"; do
     set +e
     LDD_OUT="$(ldd "${elf}" 2>&1)"
     LDD_CODE=$?
@@ -698,14 +693,12 @@ assert_installed_files() {
     for installed in \
         /opt/SPLogbook/SPLogbook \
         /opt/SPLogbook/splogbook-updater \
-        /opt/SPLogbook/lib/libhamlib.so.4 \
         /opt/SPLogbook/.splogbook-rpm-marker \
         /usr/bin/splogbook \
         /usr/share/applications/splogbook.desktop \
         /usr/share/icons/hicolor/256x256/apps/splogbook.png \
         /usr/share/doc/splogbook/README.RPM \
-        /usr/share/licenses/splogbook/LICENSE \
-        /usr/share/licenses/splogbook/HAMLIB_LGPL-2.1.txt; do
+        /usr/share/licenses/splogbook/LICENSE; do
         [ -f "${installed}" ] || fail "installed file is missing: ${installed}"
     done
     [ -x /usr/bin/splogbook ] || fail "installed launcher is not executable"

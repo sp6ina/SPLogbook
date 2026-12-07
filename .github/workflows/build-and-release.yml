@@ -85,39 +85,16 @@ jobs:
       - name: Compile release binary
         run: cargo build --release
 
-      - name: Build Hamlib 4.7.2 for Linux
-        run: |
-          echo "Downloading and compiling Hamlib 4.7.2 for Linux release..."
-          HAMLIB_VERSION="4.7.2"
-          HAMLIB_SHA256="ae1fcf2dbc80ea0786ea8f047b09399c3f7737d1930442f61a031708ed33e88f"
-          wget -q "https://github.com/Hamlib/Hamlib/releases/download/${HAMLIB_VERSION}/hamlib-${HAMLIB_VERSION}.tar.gz"
-          echo "${HAMLIB_SHA256}  hamlib-${HAMLIB_VERSION}.tar.gz" | sha256sum -c -
-          tar -xzf "hamlib-${HAMLIB_VERSION}.tar.gz"
-          cd "hamlib-${HAMLIB_VERSION}"
-          ./configure \
-            --prefix=/tmp/hamlib-dist \
-            --disable-static \
-            --enable-shared \
-            --without-cxx-binding \
-            --without-perl-binding \
-            --without-python-binding \
-            --without-tcl-binding \
-            --without-lua-binding
-          make -j$(nproc)
-          make install
-          strip /tmp/hamlib-dist/bin/* || true
-          strip /tmp/hamlib-dist/lib/*.so* || true
-          cd ..
-          rm -rf "hamlib-${HAMLIB_VERSION}" "hamlib-${HAMLIB_VERSION}.tar.gz"
-
+      # D-26 (STAGE-V141 #5): Hamlib is no longer built or bundled for Linux.
+      # rigctld/rotctld come from the distribution (DEB/RPM only suggest them).
       - name: Package Linux release archive
         run: |
           set -euo pipefail
           mkdir -p dist
-          HAMLIB_DIST="/tmp/hamlib-dist" bash scripts/build_linux_portable_tar_gz.sh dist
+          bash scripts/build_linux_portable_tar_gz.sh dist
           cp dist/SPLogbook-Linux-x86_64-1.4.0.tar.gz SPLogbook-Linux-x86_64.tar.gz
 
-      - name: Audit Linux ELF and Hamlib binaries
+      - name: Audit Linux ELF binaries and the absence of Hamlib
         run: |
           set -euo pipefail
           mkdir -p /tmp/audit-staging
@@ -139,13 +116,12 @@ jobs:
           readelf --version-info /tmp/audit-staging/SPLogbook/splogbook-updater
           ldd /tmp/audit-staging/SPLogbook/splogbook-updater || true
 
-          if [ -f /tmp/audit-staging/SPLogbook/lib/libhamlib.so.4 ]; then
-            echo "=== ELF AUDIT: libhamlib.so.4 ==="
-            file /tmp/audit-staging/SPLogbook/lib/libhamlib.so.4
-            readelf -h /tmp/audit-staging/SPLogbook/lib/libhamlib.so.4
-            readelf -d /tmp/audit-staging/SPLogbook/lib/libhamlib.so.4
-            readelf --version-info /tmp/audit-staging/SPLogbook/lib/libhamlib.so.4
-            ldd /tmp/audit-staging/SPLogbook/lib/libhamlib.so.4 || true
+          echo "=== D-26: no bundled Hamlib ==="
+          test ! -e /tmp/audit-staging/SPLogbook/lib
+          BUNDLED_HAMLIB="$(find /tmp/audit-staging \( -name 'libhamlib*' -o -name rigctld -o -name rotctld -o -name 'HAMLIB_*' \) -print)"
+          if [ -n "${BUNDLED_HAMLIB}" ]; then
+            echo "::error::Hamlib must not be bundled in the Linux archive (D-26): ${BUNDLED_HAMLIB}"
+            exit 1
           fi
           rm -rf /tmp/audit-staging
 
@@ -198,7 +174,7 @@ jobs:
           test -x "${ROOT}/AppRun"
           test -x "${ROOT}/usr/bin/SPLogbook"
           test -x "${ROOT}/usr/bin/splogbook-updater"
-          test -f "${ROOT}/usr/lib/libhamlib.so.4"
+          test ! -e "${ROOT}/usr/lib"
           test -f "${ROOT}/usr/share/splogbook/.splogbook-appimage-marker"
           grep -q "\"build_commit\": \"${EXPECTED_BUILD_COMMIT}\"" "${ROOT}/usr/share/splogbook/.splogbook-appimage-marker"
           grep -q '"installation_type": "LinuxAppImage"' "${ROOT}/usr/share/splogbook/.splogbook-appimage-marker"
@@ -208,7 +184,7 @@ jobs:
           grep -q '"appimagetool_channel": "continuous"' "${ROOT}/usr/share/splogbook/.splogbook-appimage-marker"
           desktop-file-validate "${ROOT}/splogbook.desktop"
           test "$(find "${ROOT}" -type l | wc -l)" -eq 0
-          test "$(find "${ROOT}/usr/lib" -maxdepth 1 -type f ! -name 'libhamlib.so.4' | wc -l)" -eq 0
+          test "$(find "${ROOT}" \( -name 'libhamlib*' -o -name rigctld -o -name rotctld -o -name 'HAMLIB_*' \) | wc -l)" -eq 0
           # Flatten the toolchain metadata next to the artifact so that the
           # uploaded artifact keeps a deterministic, path-stable layout.
           cp dist/appimage-toolchain/appimage-toolchain.json dist/appimage-toolchain.json
@@ -898,7 +874,7 @@ jobs:
             /bin/sh -c 'set -e; /bin/sh /workspace/install_linux_runtime_deps.sh; exec /bin/sh /workspace/verify_appimage_negative_fixture.sh' \
             2>&1 | tee negative_env/evidence/negative-fixtures.log
 
-          grep -q "NEGATIVE FIXTURES REJECTED AS EXPECTED: 12/12" negative_env/evidence/negative-fixtures.log
+          grep -q "NEGATIVE FIXTURES REJECTED AS EXPECTED: 13/13" negative_env/evidence/negative-fixtures.log
           if grep -q "APPIMAGE VERIFICATION COMPLETED SUCCESSFULLY" negative_env/evidence/negative-fixtures.log; then
             echo "::error::the success message leaked into the negative fixture evidence"
             exit 1
@@ -1095,7 +1071,7 @@ jobs:
             /bin/sh -c 'set -e; export DEBIAN_FRONTEND=noninteractive; apt-get update; apt-get install -y --no-install-recommends dpkg apt-utils desktop-file-utils file binutils python3 ca-certificates; sh scripts/verify_linux_deb_negative_fixture.sh scripts/verify_linux_deb.sh deb_negative/SPLogbook-Linux-amd64-1.4.0.deb' \
             2>&1 | tee deb_negative/evidence/deb-negative-fixtures.log
           test -s deb_negative/evidence/deb-negative-fixtures.log
-          grep -q "NEGATIVE FIXTURES REJECTED AS EXPECTED: 27/27" deb_negative/evidence/deb-negative-fixtures.log
+          grep -q "NEGATIVE FIXTURES REJECTED AS EXPECTED: 29/29" deb_negative/evidence/deb-negative-fixtures.log
           if grep -q "COMPLETED SUCCESSFULLY" deb_negative/evidence/deb-negative-fixtures.log; then
             echo "::error::the success message leaked into the negative fixture evidence"
             exit 1

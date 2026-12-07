@@ -203,8 +203,7 @@ mutate_bad_arch() {
     # checked before any payload probe, so remove the ELF files to create a
     # valid noarch header with the wrong architecture.
     rm -f "${CASE}/root/opt/SPLogbook/SPLogbook" \
-        "${CASE}/root/opt/SPLogbook/splogbook-updater" \
-        "${CASE}/root/opt/SPLogbook/lib/libhamlib.so.4"
+        "${CASE}/root/opt/SPLogbook/splogbook-updater"
     rebuild splogbook 1.4.0 1 noarch
 }
 
@@ -249,7 +248,8 @@ mutate_extra_file() {
 
 mutate_extra_lib() {
     prepare_root
-    cp "${CASE}/root/opt/SPLogbook/lib/libhamlib.so.4" \
+    mkdir -p "${CASE}/root/opt/SPLogbook/lib"
+    cp "${CASE}/root/opt/SPLogbook/splogbook-updater" \
         "${CASE}/root/opt/SPLogbook/lib/rogue.so.1"
     rebuild splogbook 1.4.0 1 x86_64
 }
@@ -274,23 +274,26 @@ mutate_symlink() {
     rebuild splogbook 1.4.0 1 x86_64
 }
 
-mutate_missing_hamlib() {
+# D-26: Hamlib must never be bundled again (library, daemon or license).
+mutate_bundled_hamlib() {
     prepare_root
-    rm -f "${CASE}/root/opt/SPLogbook/lib/libhamlib.so.4"
+    mkdir -p "${CASE}/root/opt/SPLogbook/lib"
+    cp "${CASE}/root/opt/SPLogbook/splogbook-updater" \
+        "${CASE}/root/opt/SPLogbook/lib/libhamlib.so.4"
     rebuild splogbook 1.4.0 1 x86_64
 }
 
-mutate_wrong_soname() {
+mutate_bundled_rigctld() {
     prepare_root
-    mv "${CASE}/root/opt/SPLogbook/lib/libhamlib.so.4" \
-        "${CASE}/root/opt/SPLogbook/lib/libhamlib.so.5"
+    cp "${CASE}/root/opt/SPLogbook/splogbook-updater" \
+        "${CASE}/root/opt/SPLogbook/rigctld"
     rebuild splogbook 1.4.0 1 x86_64
 }
 
-mutate_hamlib_not_elf() {
+mutate_bundled_hamlib_license() {
     prepare_root
-    printf 'NOT AN ELF SHARED OBJECT\n' \
-        > "${CASE}/root/opt/SPLogbook/lib/libhamlib.so.4"
+    printf 'GNU LESSER GENERAL PUBLIC LICENSE\n' \
+        > "${CASE}/root/opt/SPLogbook/THIRD_PARTY_LICENSES/HAMLIB_LGPL-2.1.txt"
     rebuild splogbook 1.4.0 1 x86_64
 }
 
@@ -396,9 +399,9 @@ expect_reject "extra library in lib/" mutate_extra_lib
 expect_reject "launcher mode 0644" mutate_launcher_mode
 expect_reject "wrong owner/group" mutate_owner
 expect_reject "symlink instead of file" mutate_symlink
-expect_reject "missing private Hamlib" mutate_missing_hamlib
-expect_reject "wrong Hamlib SONAME" mutate_wrong_soname
-expect_reject "Hamlib is not an ELF" mutate_hamlib_not_elf
+expect_reject "bundled libhamlib (D-26)" mutate_bundled_hamlib
+expect_reject "bundled rigctld (D-26)" mutate_bundled_rigctld
+expect_reject "bundled Hamlib license (D-26)" mutate_bundled_hamlib_license
 expect_reject "forbidden RUNPATH" mutate_runpath
 expect_reject "forbidden RPATH" mutate_rpath
 expect_reject "unresolved library" mutate_unresolved_library

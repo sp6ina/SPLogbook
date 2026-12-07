@@ -240,7 +240,7 @@ impl SpLogApp {
         if let Some(handle) = self.cat.poll_abort.take() {
             handle.abort();
         }
-        if let Some(mut sup) = self.cat.rigctld_supervisor.take() {
+        if let Some(mut sup) = self.cat.hamlib.rigctld_supervisor.take() {
             sup.stop();
         }
 
@@ -279,7 +279,7 @@ impl SpLogApp {
             );
             match sup.start() {
                 Ok(()) => {
-                    self.cat.rigctld_supervisor = Some(sup);
+                    self.cat.hamlib.rigctld_supervisor = Some(sup);
                     self.cat.test_result = Some(
                         crate::core::i18n::Msg::new(crate::core::i18n::key::CAT_RIGCTLD_STARTED)
                             .arg("model", &self.config.cat_rig_model)
@@ -329,7 +329,7 @@ impl SpLogApp {
         });
         self.cat.connected = false;
         self.cat.rig_state.connected = false;
-        if let Some(mut sup) = self.cat.rigctld_supervisor.take() {
+        if let Some(mut sup) = self.cat.hamlib.rigctld_supervisor.take() {
             sup.stop();
         }
         self.cat.test_result =

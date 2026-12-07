@@ -145,9 +145,20 @@ mutate_missing_updater() {
     rm -f "$1/root/opt/SPLogbook/splogbook-updater"
     rebuild "$1"
 }
-mutate_missing_hamlib() {
+mutate_bundled_hamlib() {
     dpkg-deb -R "$1/pkg.deb" "$1/root"
-    rm -f "$1/root/opt/SPLogbook/lib/libhamlib.so.4"
+    mkdir -p "$1/root/opt/SPLogbook/lib"
+    cp "$1/root/opt/SPLogbook/SPLogbook" "$1/root/opt/SPLogbook/lib/libhamlib.so.4"
+    rebuild "$1"
+}
+mutate_hamlib_required() {
+    dpkg-deb -R "$1/pkg.deb" "$1/root"
+    sed -i 's/^Depends: /Depends: libhamlib-utils, /' "$1/root/DEBIAN/control"
+    rebuild "$1"
+}
+mutate_missing_suggests() {
+    dpkg-deb -R "$1/pkg.deb" "$1/root"
+    sed -i '/^Suggests: /d' "$1/root/DEBIAN/control"
     rebuild "$1"
 }
 mutate_missing_launcher() {
@@ -253,7 +264,9 @@ expect_reject "wrong Installed-Size" mutate_bad_installed_size
 expect_reject "missing Maintainer" mutate_missing_maintainer
 expect_reject "missing main binary" mutate_missing_binary
 expect_reject "missing updater" mutate_missing_updater
-expect_reject "missing libhamlib" mutate_missing_hamlib
+expect_reject "bundled libhamlib (D-26)" mutate_bundled_hamlib
+expect_reject "Hamlib as a hard dependency" mutate_hamlib_required
+expect_reject "missing Suggests: libhamlib-utils" mutate_missing_suggests
 expect_reject "missing launcher" mutate_missing_launcher
 expect_reject "launcher mode 0644" mutate_launcher_mode
 expect_reject "launcher uses sudo" mutate_launcher_sudo

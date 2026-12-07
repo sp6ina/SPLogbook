@@ -653,7 +653,7 @@ impl eframe::App for SpLogApp {
         self.cat
             .runtime
             .shutdown_blocking(std::time::Duration::from_millis(1500));
-        if let Some(mut sup) = self.cat.rigctld_supervisor.take() {
+        if let Some(mut sup) = self.cat.hamlib.rigctld_supervisor.take() {
             sup.stop();
         }
         // Zapisanie geometrii okna głównego (i pozostałej konfiguracji) przy zamknięciu aplikacji.

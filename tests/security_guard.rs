@@ -6356,8 +6356,8 @@ fn m3_f_f03_fail_closed_verification_guard() {
 // Strażnik trwałych kontraktów pakunku AppImage: oficjalne źródło i kanał
 // continuous appimagetool, weryfikacja opublikowanego i lokalnego SHA-256,
 // przypięcie jednego toolchainu na całą budowę, jawny type-2 runtime,
-// AppRun bez eskalacji i bez LD_LIBRARY_PATH, polityka GLIBC_2.43, bundlowanie
-// wyłącznie libhamlib.so.4, cztery profile, testy negatywne, brak publikacji
+// AppRun bez eskalacji i bez LD_LIBRARY_PATH, polityka GLIBC_2.43, brak
+// bundlowanych bibliotek (D-26), cztery profile, testy negatywne, brak publikacji
 // release oraz utrzymane fail-closed F-03.
 //
 // Zgodnie z ADR-44 toolchain jest przypięty statycznie w
@@ -6572,14 +6572,14 @@ fn m3_g_appimage_integration_guard() {
         "README AppImage musi dokumentować politykę 2.43"
     );
 
-    // 8. Bundlowany jest wyłącznie libhamlib.so.4; glibc i loader nie są bundlowane.
+    // 8. D-26: żadna biblioteka (w tym Hamlib) nie jest bundlowana; glibc i loader też nie.
     assert!(
-        build.contains("install -m 0755 \"${PAYLOAD}/lib/libhamlib.so.4\""),
-        "bundlowany musi być dokładnie libhamlib.so.4"
+        !build.contains("${PAYLOAD}/lib/libhamlib.so.4"),
+        "AppImage nie może bundlować Hamlib (D-26)"
     );
     assert!(
-        build.contains("only libhamlib.so.4 may be bundled"),
-        "budowa musi odrzucać dodatkowe biblioteki"
+        build.contains("no library may be bundled: usr/lib must not exist (D-26)"),
+        "budowa musi odrzucać każdą bundlowaną bibliotekę"
     );
     assert!(
         verify.contains("the loader/glibc/libm/libgcc_s/libstdc++ must not be bundled"),
@@ -6661,11 +6661,11 @@ fn m3_g_appimage_integration_guard() {
         "profile muszą weryfikować ten sam AppImage weryfikatorem fail-closed"
     );
 
-    // 12. Testy negatywne: 12 mutacji i brak komunikatu sukcesu.
+    // 12. Testy negatywne: 13 mutacji (w tym bundlowany Hamlib, D-26) i brak komunikatu sukcesu.
     assert_eq!(
         fixtures.matches("expect_reject ").count(),
-        12,
-        "zestaw negatywny musi wywołać dokładnie 12 mutacji"
+        13,
+        "zestaw negatywny musi wywołać dokładnie 13 mutacji"
     );
     assert!(
         fixtures.contains("NEGATIVE FIXTURES REJECTED AS EXPECTED"),
@@ -6826,10 +6826,14 @@ fn m3_h_deb_integration_guard() {
     }
     assert!(
         !control.contains("hamlib,"),
-        "bundlowany Hamlib nie może być zależnością"
+        "Hamlib jest opcjonalny (D-26) i nie może być twardą zależnością"
     );
     assert!(!control.to_lowercase().contains("official debian"));
     assert!(!control.contains("Recommends:"));
+    assert!(
+        control.contains("\nSuggests: libhamlib-utils\n"),
+        "DEB musi tylko sugerować libhamlib-utils (D-26)"
+    );
 
     // 5. Launcher fail-closed.
     assert!(
@@ -6875,12 +6879,13 @@ fn m3_h_deb_integration_guard() {
         "builder musi instalować ikonę w hicolor/256x256"
     );
     assert!(
-        build.contains("HAMLIB_LGPL-2.1.txt") && build.contains("templates/LGPL-2.1.txt"),
-        "builder musi dołączać tekst licencji LGPL-2.1 dla bundlowanego Hamlib"
+        !build.contains("HAMLIB_LGPL-2.1.txt") && !build.contains("templates/LGPL-2.1.txt"),
+        "DEB nie redystrybuuje Hamlib, więc nie dołącza jego licencji (D-26)"
     );
     assert!(
-        build.contains("install -m 0644 \"${PAYLOAD}/lib/libhamlib.so.4\""),
-        "biblioteka współdzielona nie może mieć bitu wykonywalnego"
+        !build.contains("${PAYLOAD}/lib/libhamlib.so.4")
+            && build.contains("payload bundles Hamlib (D-26)"),
+        "builder DEB musi odrzucać payload z bundlowanym Hamlib"
     );
 
     // 7. Marker DEB zgodny z kontraktem repozytorium.
@@ -7002,11 +7007,11 @@ fn m3_h_deb_integration_guard() {
         "weryfikator nie może maskować błędów"
     );
 
-    // 10. Testy negatywne: 27 mutacji, każda odrzucona bez komunikatu sukcesu.
+    // 10. Testy negatywne: 29 mutacji (w tym D-26), każda odrzucona bez komunikatu sukcesu.
     assert_eq!(
         fixtures.matches("expect_reject \"").count(),
-        27,
-        "zestaw negatywny musi wywołać dokładnie 27 mutacji"
+        29,
+        "zestaw negatywny musi wywołać dokładnie 29 mutacji"
     );
     assert!(
         fixtures.contains("NEGATIVE FIXTURES REJECTED AS EXPECTED: ${REJECTED}/${TOTAL}"),
@@ -7165,7 +7170,7 @@ fn m3_i_rpm_integration_guard() {
         "Name:           splogbook",
         "BuildArch:      x86_64",
         "Vendor:         SPLogbook",
-        "License:        GPL-3.0-or-later AND LGPL-2.1-or-later",
+        "License:        GPL-3.0-or-later",
         "URL:            https://github.com/sp6ina/SPLogbook",
         "AutoReqProv:    no",
         "Requires:       glibc >= 2.43",
@@ -7174,20 +7179,31 @@ fn m3_i_rpm_integration_guard() {
         assert!(spec.contains(required), "spec RPM musi zawierać {required}");
     }
     assert!(!spec.contains("Requires:       hamlib"));
+    assert!(
+        !spec.contains("LGPL"),
+        "RPM nie redystrybuuje Hamlib (D-26)"
+    );
     assert!(!spec.contains("Recommends:"));
-    assert!(!spec.contains("Suggests:"));
+    assert!(
+        spec.contains("\nSuggests:       hamlib\n"),
+        "RPM musi tylko sugerować hamlib (D-26)"
+    );
     assert!(!spec.contains("Conflicts:"));
     assert!(!spec.contains("Obsoletes:"));
 
-    // 4. Układ, tryby, launcher, desktop, prywatny Hamlib.
+    // 4. Układ, tryby, launcher, desktop; bez bundlowanego Hamlib (D-26).
     for required in [
         "%dir /opt/SPLogbook",
         "%attr(0755,root,root) /opt/SPLogbook/SPLogbook",
-        "%attr(0755,root,root) /opt/SPLogbook/lib/libhamlib.so.4",
         "%attr(0755,root,root) /usr/bin/splogbook",
-        "%license /usr/share/licenses/splogbook/HAMLIB_LGPL-2.1.txt",
     ] {
         assert!(spec.contains(required), "spec RPM musi zawierać {required}");
+    }
+    for forbidden in ["/opt/SPLogbook/lib", "libhamlib", "HAMLIB_LGPL-2.1.txt"] {
+        assert!(
+            !spec.contains(forbidden),
+            "spec RPM nie może pakować {forbidden} (D-26)"
+        );
     }
     assert!(launcher.contains("#!/bin/sh"));
     assert!(launcher.contains("set -eu"));
@@ -7350,7 +7366,7 @@ fn m3_i_rpm_integration_guard() {
         "glibc_2.43",
         "1.4.0-1",
         "/opt/splogbook",
-        "libhamlib.so.4",
+        "suggests: hamlib",
         "linuxrpm",
         "systemmanaged",
         "user data",
@@ -12433,6 +12449,116 @@ fn v141_cw_standalone_key_and_bounded_channel_guard() {
         input.contains("dialogs.cw_terminal_dialog.standalone_confirm_open"),
         "the standalone warning is a modal window"
     );
+}
+
+/// STAGE-V141 #5 (D-26): Hamlib pochodzi od użytkownika. CI nie buduje Hamlib dla Linuksa,
+/// żadna paczka Linux (tar.gz, DEB, RPM, AppImage, Flatpak) go nie zawiera, DEB/RPM tylko
+/// go sugerują, a wykrywanie `rigctld`/`rotctld` nie robi I/O w pętli renderowania.
+#[test]
+fn v141_hamlib_is_user_supplied_guard() {
+    let workflow = fs::read_to_string(".github/workflows/build-and-release.yml").unwrap();
+    for forbidden in [
+        "Build Hamlib 4.7.2 for Linux",
+        "hamlib-dist",
+        "HAMLIB_DIST",
+        "hamlib-4.7.2.tar.gz",
+    ] {
+        assert!(
+            !workflow.contains(forbidden),
+            "CI nie może budować ani dołączać Hamlib dla Linuksa: {forbidden}"
+        );
+    }
+    assert!(workflow.contains("Hamlib must not be bundled in the Linux archive (D-26)"));
+    // Paczka Windows Portable ZIP nadal dołącza rigctld/rotctld (poza zakresem D-26).
+    assert!(workflow.contains("hamlib/bin/rigctld.exe"));
+
+    let portable = fs::read_to_string("scripts/build_linux_portable_tar_gz.sh").unwrap();
+    assert!(!portable.contains("cp -L -p \"${HAMLIB_DIST}"));
+    assert!(!portable.contains("mkdir -p \"${ARCHIVE_PAYLOAD_DIR}/lib\""));
+    assert!(portable.contains("Wykryto bundlowany Hamlib (D-26)"));
+
+    for (script, needle) in [
+        (
+            "scripts/build_linux_deb.sh",
+            "payload bundles Hamlib (D-26)",
+        ),
+        (
+            "scripts/verify_linux_deb.sh",
+            "the package bundles Hamlib (D-26)",
+        ),
+        (
+            "scripts/build_linux_rpm.sh",
+            "payload bundles Hamlib (D-26)",
+        ),
+        (
+            "scripts/verify_linux_rpm.sh",
+            "the package bundles Hamlib (D-26)",
+        ),
+        (
+            "scripts/build_linux_appimage.sh",
+            "payload bundles Hamlib (D-26)",
+        ),
+        (
+            "scripts/verify_appimage.sh",
+            "the AppImage bundles Hamlib (D-26)",
+        ),
+        (
+            "scripts/verify_linux_flatpak.sh",
+            "the bundle contains Hamlib binaries; the Flatpak contract is TCP-only",
+        ),
+    ] {
+        let text = fs::read_to_string(script).unwrap_or_else(|e| panic!("{script}: {e}"));
+        assert!(
+            text.contains(needle),
+            "{script} must reject a bundled Hamlib"
+        );
+    }
+    let control = fs::read_to_string("installer/linux/deb/templates/control").unwrap();
+    assert!(control.contains("\nSuggests: libhamlib-utils\n"));
+    let depends = control
+        .lines()
+        .find(|line| line.starts_with("Depends:"))
+        .expect("Depends");
+    assert!(!depends.contains("hamlib"));
+    let spec = fs::read_to_string("installer/linux/rpm/splogbook.spec").unwrap();
+    assert!(spec.contains("\nSuggests:       hamlib\n"));
+    assert!(!spec.contains("Requires:       hamlib"));
+    for template in [
+        "installer/linux/deb/templates/LGPL-2.1.txt",
+        "installer/linux/rpm/templates/LGPL-2.1.txt",
+    ] {
+        assert!(
+            !std::path::Path::new(template).exists(),
+            "{template}: no Hamlib license is redistributed any more"
+        );
+    }
+
+    // Wykrywanie demonów: tylko w module `cat::hamlib_tools`, poza wątkiem UI.
+    let settings = p1_f20r_code(&p1_f20_read("src/gui/cat_settings.rs"));
+    for forbidden in [
+        "find_rigctld_binary(",
+        "find_in_path(",
+        ".is_file()",
+        "split_paths(",
+    ] {
+        assert!(
+            !settings.contains(forbidden),
+            "cat_settings.rs must not probe the file system while rendering: {forbidden}"
+        );
+    }
+    assert!(settings.contains(".daemons"));
+    let tools = p1_f20r_code(&p1_f20_read("src/cat/hamlib_tools.rs"));
+    for required in [
+        "std::thread::Builder::new()",
+        "\"/.flatpak-info\"",
+        "\"FLATPAK_ID\"",
+        "std::env::split_paths",
+    ] {
+        assert!(
+            tools.contains(required),
+            "hamlib_tools.rs must contain `{required}`"
+        );
+    }
 }
 
 fn walkdir_rs(root: &str) -> Vec<String> {

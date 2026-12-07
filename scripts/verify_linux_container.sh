@@ -24,9 +24,10 @@ EXPECTED_VERSION="1.4.0"
 GLIBC_POLICY_MAX="2.43"
 
 # Sonames that must be resolvable in the profile runtime. The artifact's direct
-# DT_NEEDED set is libasound/libgcc_s/libm/libc, but the portable package and
-# its bundled Hamlib library may load X11/Wayland/GTK/GL/fontconfig/usb/udev at
-# runtime, so the supported profiles must provide all of them.
+# DT_NEEDED set is libasound/libgcc_s/libm/libc, but the portable package may
+# load X11/Wayland/GTK/GL/fontconfig/usb/udev at runtime, so the supported
+# profiles must provide all of them (usb was first required by the Hamlib
+# library bundled until D-26; the verified profile contract keeps it).
 REQUIRED_SONAMES="
 libasound.so.2
 libX11.so.6

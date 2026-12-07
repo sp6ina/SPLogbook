@@ -41,6 +41,15 @@ impl Default for VfoState {
     }
 }
 
+/// Lokalne demony Hamlib w GUI.
+#[derive(Default)]
+pub struct HamlibDaemonState {
+    /// `rigctld` uruchomiony przez program (połączenie szeregowe z auto-startem).
+    pub rigctld_supervisor: Option<crate::cat::supervisor::RigctldSupervisor>,
+    /// D-26: wykrywanie `rigctld`/`rotctld` i Flatpaka w tle (panel CAT i rotora).
+    pub daemons: crate::cat::hamlib_tools::DaemonProbe,
+}
+
 pub struct CatState {
     pub rig_state: RigState,
     pub rotor_state: RotorState,
@@ -50,7 +59,8 @@ pub struct CatState {
     pub rotor_test_result: Option<String>,
     pub tci_test_result: Option<String>,
     pub model_search: String,
-    pub rigctld_supervisor: Option<crate::cat::supervisor::RigctldSupervisor>,
+    /// Lokalne demony Hamlib: uruchamiany `rigctld` i wykrywanie D-26.
+    pub hamlib: HamlibDaemonState,
     pub rotor_ack_tx: std::sync::mpsc::Sender<(f32, f32)>,
     pub rotor_ack_rx: std::sync::mpsc::Receiver<(f32, f32)>,
     pub ptt_active: bool,
@@ -139,7 +149,7 @@ impl Default for CatState {
             rotor_test_result: None,
             tci_test_result: None,
             model_search: String::new(),
-            rigctld_supervisor: None,
+            hamlib: HamlibDaemonState::default(),
             rotor_ack_tx,
             rotor_ack_rx,
             ptt_active: false,

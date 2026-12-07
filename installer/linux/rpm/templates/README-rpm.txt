@@ -25,15 +25,17 @@ Run:
 
   splogbook
 
-The private Hamlib shared library is bundled at
-/opt/SPLogbook/lib/libhamlib.so.4.  The application binaries use the relative
-RUNPATH $ORIGIN/lib and the library uses $ORIGIN; no system-wide Hamlib package
-is required.
+Hamlib is not bundled.  Native CAT, TCI and FLRig work without it.  To use
+a radio or rotator through Hamlib, install the distribution package (the RPM
+only suggests it) and start rigctld/rotctld, or connect to a daemon that
+already runs on this or another computer:
+
+  Fedora:              sudo dnf install hamlib
+  openSUSE Tumbleweed: sudo zypper install hamlib
 
 Licenses:
 
   GPL-3.0-or-later              /opt/SPLogbook/LICENSE
-  LGPL-2.1-or-later (Hamlib)    /usr/share/licenses/splogbook/HAMLIB_LGPL-2.1.txt
 
 This package is a CI artifact in M3-I and is not published as a public RPM
 repository or GitHub Release asset.

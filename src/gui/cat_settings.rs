@@ -9,6 +9,7 @@ use crate::cat::config::{
     KenwoodBackendConfig, KenwoodTransportConfig, RigBackendConfig, RigConfig, RigTargetConfig,
     TciBackendConfig, YaesuBackendConfig,
 };
+use crate::cat::hamlib_tools::{self, DaemonHint, DaemonLookupKey, HamlibDaemon};
 use crate::cat::probe::RigProbeRunner;
 use crate::cat::rig_models::search_rig_models_by_mfg;
 use crate::cat::routing::RigId;
@@ -584,6 +585,10 @@ fn render_hamlib_form(
         }
     }
 
+    // D-26: Hamlib od użytkownika — czy lokalny rigctld jest dostępny i skąd go wziąć.
+    // Wskazówka niczego nie blokuje: host i port zdalnego demona można wpisać zawsze.
+    render_hamlib_daemon_hint(app, ui, HamlibDaemon::Rigctld, lang);
+
     // Wyszukiwarka modelu radia dla Hamlib
     ui.separator();
     ui.horizontal(|ui| {
@@ -1115,38 +1120,8 @@ fn render_rigctld_supervisor_controls(
     });
     app.config.cat_hamlib_source.clone_from(&cfg.hamlib_source);
 
-    let detected = crate::cat::supervisor::RigctldSupervisor::find_rigctld_binary(
-        &cfg.hamlib_source,
-        if cfg.custom_rigctld_path.is_empty() {
-            None
-        } else {
-            Some(&cfg.custom_rigctld_path)
-        },
-    );
-
+    // Wykryty plik rigctld pokazuje wskazówka D-26 pod formularzem (wykrywanie w tle).
     let palette = ui.palette();
-    ui.horizontal(|ui| {
-        if let Some(ref p) = detected {
-            ui.colored_label(palette.success, "✔");
-            ui.label(
-                egui::RichText::new(format!(
-                    "{}: {}",
-                    tr(key::CAT_SETTINGS_DETECTED_BINARY, lang),
-                    p.display()
-                ))
-                .size(11.0)
-                .color(palette.text_muted),
-            );
-        } else {
-            ui.colored_label(palette.danger, "⚠");
-            ui.label(
-                egui::RichText::new(tr(key::CAT_SETTINGS_BINARY_NOT_FOUND, lang))
-                    .size(11.0)
-                    .color(palette.danger),
-            );
-        }
-    });
-
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(tr(key::CAT_SETTINGS_CUSTOM_PATH_LABEL, lang)).size(11.0));
         ui.add(
@@ -1159,7 +1134,7 @@ fn render_rigctld_supervisor_controls(
         .cat_custom_rigctld_path
         .clone_from(&cfg.custom_rigctld_path);
 
-    if let Some(ref mut sup) = app.cat.rigctld_supervisor
+    if let Some(ref mut sup) = app.cat.hamlib.rigctld_supervisor
         && sup.is_running()
         && let Some(pid) = sup.pid()
     {
@@ -1422,6 +1397,96 @@ fn render_cat_sharing_section(
     });
 }
 
+/// D-26: dostępność lokalnego demona Hamlib i wskazówka instalacji. Wykrywanie (`PATH`,
+/// katalogi instalacyjne, Flatpak) biegnie w tle w [`crate::cat::hamlib_tools::DaemonProbe`];
+/// w klatce jest tylko odczyt zapamiętanego wyniku. Wskazówka nie blokuje wpisania hosta
+/// i portu zdalnego albo już uruchomionego demona.
+fn render_hamlib_daemon_hint(
+    app: &mut SpLogApp,
+    ui: &mut egui::Ui,
+    daemon: HamlibDaemon,
+    lang: crate::core::i18n::Language,
+) {
+    let lookup_key = DaemonLookupKey::new(
+        &app.config.cat_hamlib_source,
+        &app.config.cat_custom_rigctld_path,
+    );
+    let repaint = ui.ctx().clone();
+    let hint = app
+        .cat
+        .hamlib
+        .daemons
+        .poll(&lookup_key, move || repaint.request_repaint())
+        .map(|lookup| hamlib_tools::hint(daemon, lookup, cfg!(target_os = "linux")));
+    let palette = ui.palette();
+    let name = daemon.name();
+    ui.horizontal_wrapped(|ui| {
+        match hint {
+            None => {
+                ui.label(
+                    egui::RichText::new(
+                        Msg::new(key::CAT_SETTINGS_HAMLIB_CHECKING)
+                            .arg("daemon", name)
+                            .text(lang),
+                    )
+                    .size(11.0)
+                    .color(palette.text_muted),
+                );
+            }
+            Some(DaemonHint::Found(path)) => {
+                ui.colored_label(palette.success, "✔");
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} ({name}): {}",
+                        tr(key::CAT_SETTINGS_DETECTED_BINARY, lang),
+                        path.display()
+                    ))
+                    .size(11.0)
+                    .color(palette.text_muted),
+                );
+            }
+            Some(DaemonHint::FlatpakHost { port }) => {
+                ui.colored_label(palette.info, "🔗");
+                ui.label(
+                    egui::RichText::new(
+                        Msg::new(key::CAT_SETTINGS_HAMLIB_FLATPAK_HINT)
+                            .arg("daemon", name)
+                            .arg("port", port)
+                            .text(lang),
+                    )
+                    .size(11.0),
+                );
+            }
+            Some(DaemonHint::Install { linux }) => {
+                if daemon == HamlibDaemon::Rigctld {
+                    ui.label(
+                        egui::RichText::new(tr(key::CAT_SETTINGS_BINARY_NOT_FOUND, lang))
+                            .size(11.0)
+                            .color(palette.warning),
+                    );
+                } else {
+                    ui.colored_label(palette.warning, "⚠");
+                }
+                let message = if linux {
+                    key::CAT_SETTINGS_HAMLIB_INSTALL_LINUX
+                } else {
+                    key::CAT_SETTINGS_HAMLIB_INSTALL_OTHER
+                };
+                ui.label(
+                    egui::RichText::new(Msg::new(message).arg("daemon", name).text(lang))
+                        .size(11.0),
+                );
+            }
+        }
+        if ui
+            .small_button(tr(key::CAT_SETTINGS_HAMLIB_RECHECK, lang))
+            .clicked()
+        {
+            app.cat.hamlib.daemons.refresh();
+        }
+    });
+}
+
 fn render_rotor_section(app: &mut SpLogApp, ui: &mut egui::Ui, lang: crate::core::i18n::Language) {
     let palette = ui.palette();
     ui.group(|ui| {
@@ -1444,6 +1509,8 @@ fn render_rotor_section(app: &mut SpLogApp, ui: &mut egui::Ui, lang: crate::core
                 app.config.rotor_port = p;
             }
         });
+        // D-26: rotctld od użytkownika (dystrybucja albo zdalny demon po TCP).
+        render_hamlib_daemon_hint(app, ui, HamlibDaemon::Rotctld, lang);
     });
 }
 
@@ -1580,5 +1647,66 @@ mod sync_legacy_tests {
             )),
         );
         assert!(!app.config.cat_auto_start_rigctld);
+    }
+
+    fn render_rotor(app: &mut SpLogApp) -> std::time::Duration {
+        let ctx = egui::Context::default();
+        let started = std::time::Instant::now();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            render_rotor_section(app, ui, crate::core::i18n::Language::En);
+            render_hamlib_daemon_hint(
+                app,
+                ui,
+                HamlibDaemon::Rigctld,
+                crate::core::i18n::Language::En,
+            );
+        });
+        output.textures_delta.clear();
+        started.elapsed()
+    }
+
+    /// D-26: panel rotora i radia czyta zapamiętany wynik wykrywania (bez wątku i bez I/O),
+    /// a brak wyniku uruchamia wykrywanie w tle, nie wstrzymując klatki.
+    #[test]
+    fn v141_hamlib_hints_render_from_the_cached_detection_only() {
+        use crate::cat::hamlib_tools::{DaemonLookup, DaemonProbe};
+        let mut app = gui_test_app();
+        let key = DaemonLookupKey::new(
+            &app.config.cat_hamlib_source,
+            &app.config.cat_custom_rigctld_path,
+        );
+        for lookup in [
+            DaemonLookup {
+                flatpak: true,
+                ..DaemonLookup::default()
+            },
+            DaemonLookup::default(),
+            DaemonLookup {
+                rigctld: Some(std::path::PathBuf::from("/usr/bin/rigctld")),
+                rotctld: Some(std::path::PathBuf::from("/usr/bin/rotctld")),
+                flatpak: false,
+            },
+        ] {
+            app.cat.hamlib.daemons = DaemonProbe::with_result(key.clone(), lookup);
+            for _ in 0..3 {
+                render_rotor(&mut app);
+            }
+            assert!(
+                !app.cat.hamlib.daemons.is_checking(),
+                "a cached result must not start another detection"
+            );
+        }
+
+        app.cat.hamlib.daemons = DaemonProbe::default();
+        let frame = render_rotor(&mut app);
+        assert!(
+            app.cat.hamlib.daemons.is_checking()
+                || app.cat.hamlib.daemons.poll(&key, || {}).is_some(),
+            "the first frame starts the background detection"
+        );
+        assert!(
+            frame < std::time::Duration::from_secs(1),
+            "the frame does not wait for the detection ({frame:?})"
+        );
     }
 }
