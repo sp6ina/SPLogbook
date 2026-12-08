@@ -83,6 +83,9 @@ modules:
         CARGO_HOME: /run/build/splogbook/.cargo-home
         CARGO_NET_OFFLINE: "true"
         CARGO_TERM_COLOR: never
+        # D-25/D-35 (#10f): AWS-LC always from the vendored aws-lc-sys sources; no
+        # detection of a system AWS-LC through OPENSSL_* or pkg-config in the SDK.
+        AWS_LC_SYS_USE_SYSTEM: "0"
     build-commands:
       # 0. Vendor metadata. A published .crate archive does not contain the
       #    `.cargo-checksum.json` file that a cargo `directory` source requires,

@@ -998,15 +998,26 @@ const D35_EXPECTED: &[D35Expectation] = &[
     },
 ];
 
+/// Sondy zależne od **hosta budowania** (#10f, Opcja A OWNER 2026-12-08). `build-dependencies`
+/// są rozwiązywane dla hosta, nie dla `--target`: `aws-lc-sys 0.45.0` deklaruje
+/// `[target."cfg(unix)".build-dependencies.pkg-config]` (autodetekcja systemowego AWS-LC
+/// w `builder/system_detect.rs`), więc na hoście unix dołącza `pkg-config` dla **każdego**
+/// celu, a na hoście Windows — nie. Sonda jest wyłączona w CI przez `AWS_LC_SYS_USE_SYSTEM=0`
+/// (AWS-LC zawsze ze źródeł, D-25); zbiór pozostaje zamknięty — inne crate'y nie są
+/// dopuszczane, a zniknięcie wpisu na hoście unix też jest naruszeniem.
+const UNIX_HOST_PROBE_DEPENDENTS: &[(&str, &[&str])] = &[("pkg-config", &["aws-lc-sys"])];
+
 fn set(items: &[&str]) -> BTreeSet<String> {
     items.iter().map(|s| (*s).to_string()).collect()
 }
 
-/// Naruszenia D-35 dla jednego celu.
+/// Naruszenia D-35 dla jednego celu; `unix_host` — czy drzewo policzono na hoście unix
+/// ([`UNIX_HOST_PROBE_DEPENDENTS`]).
 fn d35_violations(
     tree: &DepTree,
     links: &BTreeSet<String>,
     expect: &D35Expectation,
+    unix_host: bool,
 ) -> Vec<String> {
     let target = expect.target;
     let mut errors = Vec::new();
@@ -1032,11 +1043,17 @@ fn d35_violations(
         );
     }
     for probe in SYSTEM_LIBRARY_PROBES {
-        let expected = expect
+        let mut expected = expect
             .probe_dependents
             .iter()
             .find(|(t, _)| t == probe)
             .map_or_else(BTreeSet::new, |(_, deps)| set(deps));
+        if unix_host
+            && let Some((_, host_deps)) =
+                UNIX_HOST_PROBE_DEPENDENTS.iter().find(|(t, _)| t == probe)
+        {
+            expected.extend(set(host_deps));
+        }
         compare(
             &format!("crates probing system libraries with `{probe}`"),
             tree.dependents_of(probe),
@@ -1116,9 +1133,39 @@ fn v141_no_new_c_dependencies_d35() {
             "[{}] cargo tree returned an unexpectedly small tree",
             expect.target
         );
-        errors.extend(d35_violations(&tree, &links, expect));
+        errors.extend(d35_violations(&tree, &links, expect, cfg!(unix)));
     }
     assert!(errors.is_empty(), "D-35:\n{}", errors.join("\n"));
+}
+
+/// #10f (Opcja A OWNER): AWS-LC zawsze ze źródeł — `AWS_LC_SYS_USE_SYSTEM=0` na poziomie obu
+/// workflowów (każdy job, także Windows) i w `build-options` manifestu Flatpak; nigdzie
+/// `AWS_LC_SYS_SYSTEM_DIR` (sprzeczne z `=0`, wymusza bibliotekę systemową).
+#[test]
+fn d35_aws_lc_is_always_built_from_source_in_ci() {
+    for workflow in [
+        ".github/workflows/ci.yml",
+        ".github/workflows/build-and-release.yml",
+    ] {
+        let text = read(workflow);
+        let jobs = text.find("\njobs:\n").expect("jobs section");
+        let header = &text[..jobs];
+        assert!(
+            header.contains("\nenv:\n  AWS_LC_SYS_USE_SYSTEM: \"0\"\n"),
+            "{workflow}: workflow-level AWS_LC_SYS_USE_SYSTEM=0 (D-25/D-35)"
+        );
+        assert!(
+            !text.contains("AWS_LC_SYS_SYSTEM_DIR")
+                && !text.contains("AWS_LC_SYS_USE_SYSTEM: \"1\""),
+            "{workflow}: no system AWS-LC"
+        );
+    }
+    let manifest = read("installer/linux/flatpak/io.github.sp6ina.SPLogbook.yml");
+    assert!(
+        manifest.contains("\n        AWS_LC_SYS_USE_SYSTEM: \"0\"\n"),
+        "Flatpak build-options: AWS_LC_SYS_USE_SYSTEM=0"
+    );
+    assert!(!manifest.contains("AWS_LC_SYS_SYSTEM_DIR"));
 }
 
 fn read(path: &str) -> String {
@@ -1529,9 +1576,65 @@ fn cargo_tree_parser_builds_edges_and_features() {
     let links = set(&["aws-lc-rs", "aws-lc-sys", "libsqlite3-sys", "ring"]);
     let windows = &D35_EXPECTED[1];
     assert!(
-        d35_violations(&tree, &links, windows).is_empty(),
+        d35_violations(&tree, &links, windows, false).is_empty(),
         "{:?}",
-        d35_violations(&tree, &links, windows)
+        d35_violations(&tree, &links, windows, false)
+    );
+}
+
+/// #10f: `pkg-config` jako zależność build `aws-lc-sys` jest oczekiwany wyłącznie na hoście
+/// unix (`cfg(unix)` build-dependency). Zbiór zostaje zamknięty w obu kierunkach: na hoście
+/// Windows ten wpis jest naruszeniem, na hoście unix jego brak też, a żaden inny crate nie
+/// zyskuje zwolnienia.
+#[test]
+fn d35_pkg_config_under_aws_lc_sys_is_expected_only_on_a_unix_host() {
+    let windows = &D35_EXPECTED[1];
+    let links = set(&["aws-lc-rs", "aws-lc-sys", "libsqlite3-sys"]);
+    let unix_built = CLEAN_WINDOWS_TREE.replace(
+        "4cmake v0.1.58|\n5cc v1.5.1| (*)\n",
+        "4cmake v0.1.58|\n5cc v1.5.1| (*)\n4pkg-config v0.3.34| (*)\n",
+    );
+    assert_ne!(
+        unix_built, CLEAN_WINDOWS_TREE,
+        "the fixture gained the build-dependency"
+    );
+    let probe_error = |errors: &[String]| {
+        errors.iter().any(|e| {
+            e.contains("probing system libraries with `pkg-config`") && e.contains("aws-lc-sys")
+        })
+    };
+
+    // Host unix: drzewo z sondą `aws-lc-sys` jest czyste; bez niej — naruszenie („gone”).
+    let tree = parse_cargo_tree(&unix_built);
+    assert!(d35_violations(&tree, &links, windows, true).is_empty());
+    let errors = d35_violations(&parse_cargo_tree(CLEAN_WINDOWS_TREE), &links, windows, true);
+    assert!(probe_error(&errors), "{errors:?}");
+
+    // Host Windows: ta sama sonda jest nowym naruszeniem.
+    let errors = d35_violations(&tree, &links, windows, false);
+    assert!(probe_error(&errors), "{errors:?}");
+
+    // Zwolnienie dotyczy tylko `aws-lc-sys`: inny crate z `pkg-config` na hoście unix pada.
+    let other = format!("{unix_built}1zstd-sys v2.0.0|\n2pkg-config v0.3.34| (*)\n");
+    let errors = d35_violations(&parse_cargo_tree(&other), &links, windows, true);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("probing system libraries with `pkg-config`")
+                && e.contains("zstd-sys")),
+        "{errors:?}"
+    );
+    // Linux: ten sam wpis host-zależny, reszta oczekiwań celu bez zmian.
+    let linux = &D35_EXPECTED[0];
+    let linux_probe = linux
+        .probe_dependents
+        .iter()
+        .find(|(t, _)| *t == "pkg-config")
+        .map(|(_, deps)| set(deps))
+        .unwrap();
+    assert!(
+        !linux_probe.contains("aws-lc-sys"),
+        "the per-target list stays host-neutral"
     );
 }
 
@@ -1543,7 +1646,7 @@ fn d35_catches_ring_new_c_crates_and_c_shims() {
     // `ring` wraca do drzewa (np. przez rustls-webpki).
     let with_ring =
         format!("{CLEAN_WINDOWS_TREE}1rustls-webpki v0.103.0|\n2ring v0.17.14|\n3cc v1.5.1| (*)\n");
-    let errors = d35_violations(&parse_cargo_tree(&with_ring), &links, windows);
+    let errors = d35_violations(&parse_cargo_tree(&with_ring), &links, windows, false);
     assert!(
         errors.iter().any(|e| e.contains("forbidden crate `ring`")),
         "{errors:?}"
@@ -1559,7 +1662,7 @@ fn d35_catches_ring_new_c_crates_and_c_shims() {
 
     // Nowy crate kompilujący C (`build.rs` z `cc`).
     let new_c = format!("{CLEAN_WINDOWS_TREE}1zstd-sys v2.0.0|\n2cc v1.5.1| (*)\n");
-    let errors = d35_violations(&parse_cargo_tree(&new_c), &links, windows);
+    let errors = d35_violations(&parse_cargo_tree(&new_c), &links, windows, false);
     assert!(
         errors
             .iter()
@@ -1573,13 +1676,13 @@ fn d35_catches_ring_new_c_crates_and_c_shims() {
 
     // SQLite bez `bundled` (systemowa biblioteka — zakaz AGENTS.md §7).
     let system_sqlite = CLEAN_WINDOWS_TREE.replace("bundled,cc,", "cc,");
-    let errors = d35_violations(&parse_cargo_tree(&system_sqlite), &links, windows);
+    let errors = d35_violations(&parse_cargo_tree(&system_sqlite), &links, windows, false);
     assert!(errors.iter().any(|e| e.contains("bundled")), "{errors:?}");
 
     // Linux: shim C `wayland-backend` z feature `log`.
     let linux = &D35_EXPECTED[0];
     let linux_tree = "0splogbook v1.4.0 (/x)|\n1wayland-backend v0.3.17|client_system,dlopen,log\n2cc v1.5.1|\n2wayland-sys v0.31.11|dlopen\n";
-    let errors = d35_violations(&parse_cargo_tree(linux_tree), &links, linux);
+    let errors = d35_violations(&parse_cargo_tree(linux_tree), &links, linux, false);
     assert!(
         errors
             .iter()

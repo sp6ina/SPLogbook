@@ -12,6 +12,13 @@ on:
 permissions:
   contents: read
 
+# D-25/D-35 (#10f, option A of the OWNER, 2026-12-08): AWS-LC is always compiled from the
+# pinned aws-lc-sys sources. `AWS_LC_SYS_USE_SYSTEM=0` (aws-lc-sys 0.45.0,
+# builder/main.rs + README) skips the automatic detection of a system AWS-LC
+# (OPENSSL_DIR / OPENSSL_*_DIR, then pkg-config on Unix hosts) in every job.
+env:
+  AWS_LC_SYS_USE_SYSTEM: "0"
+
 jobs:
   quality:
     name: Format and Lint

@@ -18,6 +18,13 @@ on:
 permissions:
   contents: read
 
+# D-25/D-35 (#10f, option A of the OWNER, 2026-12-08): AWS-LC is always compiled from the
+# pinned aws-lc-sys sources. `AWS_LC_SYS_USE_SYSTEM=0` (aws-lc-sys 0.45.0,
+# builder/main.rs + README) skips the automatic detection of a system AWS-LC
+# (OPENSSL_DIR / OPENSSL_*_DIR, then pkg-config on Unix hosts) in every job.
+env:
+  AWS_LC_SYS_USE_SYSTEM: "0"
+
 jobs:
   build-linux:
     name: Build Linux x86_64
@@ -675,10 +682,11 @@ jobs:
               if (-not (Test-Path $required)) { throw "Missing $required for the symbols artifact (D-36)" }
             }
             Copy-Item $exe, $pdb dist-symbols\
-            $map = Get-ChildItem "target\release\deps\$($bin.Replace('-', '_'))-*.map" |
-              Sort-Object LastWriteTime -Descending | Select-Object -First 1
-            if (-not $map) { throw "Missing linker MAP file for $bin (D-36)" }
-            Copy-Item $map.FullName "dist-symbols\$bin.map"
+            # #10f: Cargo 1.99 names binaries in deps\ without a hash and with `_` for `-`
+            # (deps\SPLogbook.map, deps\splogbook_updater.map); /MAP writes beside the output.
+            $map = "target\release\deps\$($bin.Replace('-', '_')).map"
+            if (-not (Test-Path $map)) { throw "Missing linker MAP file $map for $bin (D-36)" }
+            Copy-Item $map "dist-symbols\$bin.map"
           }
           if (-not (Select-String -Path dist-symbols\SPLogbook.map -Pattern "crash_report12crash_anchor" -Quiet)) {
             throw "The crash anchor symbol is missing from SPLogbook.map (D-36)"

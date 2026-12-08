@@ -12755,12 +12755,20 @@ fn v141_local_crash_reports_guard() {
         "name: SPLogbook-Windows-x64-symbols",
         "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: \"-C link-arg=/MAP\"",
         "Debug symbols must not be packaged (D-36)",
+        // #10f: dokładna ścieżka MAP dla Cargo 1.99 (bez hasha, `_` zamiast `-`), fail-closed.
+        "$map = \"target\\release\\deps\\$($bin.Replace('-', '_')).map\"",
+        "if (-not (Test-Path $map)) { throw \"Missing linker MAP file $map for $bin (D-36)\" }",
+        "-Pattern \"crash_report12crash_anchor\"",
     ] {
         assert!(
             workflow.contains(required),
             "workflow must contain `{required}`"
         );
     }
+    assert!(
+        !workflow.contains("-*.map"),
+        "#10f: Cargo 1.99 does not add a hash to binary names in deps\\"
+    );
     // Symbole nigdy nie trafiają do wydania.
     let files = workflow
         .split("files: |")
