@@ -525,7 +525,7 @@ fn readme_documents_the_rpm_contract() {
         "fedora linux 45",
         "opensuse tumbleweed",
         "glibc_2.43",
-        "1.4.0-1",
+        "1.4.1-1",
         "/opt/splogbook",
         "suggests: hamlib",
         "d-26",

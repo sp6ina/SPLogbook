@@ -6,12 +6,120 @@ it is not a development log.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning:
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-Current state: **public stable `1.4.0`** (2026-12-02, tag `v1.4.0`); the previous stable
-releases are `1.3.0` and `1.2.0`.
+Current state: **public stable `1.4.1`** (2026-12-08, tag `v1.4.1`); the previous stable
+releases are `1.4.0`, `1.3.0` and `1.2.0`.
 
 ---
 
 ## [Unreleased]
+
+---
+
+## [1.4.1] - 2026-12-08
+
+Patch release of the 1.4 line. Published by CI only when the tag `v1.4.1` is pushed, with the
+same assets as 1.4.0: the portable Linux `tar.gz`, the AppImage, the DEB (Ubuntu 26.04 LTS),
+the RPM (Fedora 45, openSUSE Tumbleweed), the Flatpak bundle, the Windows `zip`, the Inno
+Setup installer and the MSI, together with `SHA256SUMS.txt` and the signed release manifest.
+The database schema and the settings format are unchanged; the portable archives can update
+themselves from 1.4.0.
+
+### Linux packages — migration note (D-26)
+
+- **Hamlib is no longer bundled** in the portable `tar.gz`, the DEB, the RPM and the
+  AppImage: no `lib/` directory, no `libhamlib`, no `rigctld`/`rotctld` and no Hamlib
+  licence text. The Windows ZIP keeps its bundled Hamlib; the Flatpak is unchanged (it
+  connects to a daemon over TCP).
+- **Who needs to act:** only users of a Hamlib rig or rotator through `rigctld`/`rotctld`.
+  Install the daemons from the distribution — `libhamlib-utils` on Debian/Ubuntu, `hamlib`
+  on Fedora, openSUSE and Arch — or connect over TCP to a daemon running elsewhere. Native
+  CAT (Icom, Kenwood, Yaesu, Elecraft, FlexRadio), TCI and FLRig need nothing.
+- The packages only suggest Hamlib: DEB `Suggests: libhamlib-utils`, RPM `Suggests: hamlib`;
+  it is never a hard dependency. The RPM licence is now `GPL-3.0-or-later` (no LGPL Hamlib
+  component is redistributed).
+- The DEB and RPM no longer depend on `libusb-1.0`: neither `SPLogbook` nor
+  `splogbook-updater` links it, and it was only needed by the formerly bundled Hamlib.
+- DEB and RPM upgrades remove the old Hamlib files. Updating a portable `tar.gz` from 1.4.0
+  leaves the old `lib/libhamlib.so*`, `rigctld` and `rotctld` in the program folder; they are
+  unused and can be deleted by hand.
+- `rigctld`/`rotctld` (and a Flatpak sandbox) are detected in the background and cached; the
+  CAT and rotator panels show a non-blocking installation hint when a daemon is missing. On
+  Linux the Hamlib source reads "Automatic (program folder, then PATH)"; on Windows it still
+  reads "Bundled". The saved setting is unchanged.
+
+### Added
+
+- **Local crash reports (D-36)** — a crash writes `crash_*.log` to `<data>/crashes` (never
+  next to the program) with the build identity, UTC time, thread, location and a stack trace
+  with addresses; the home path, the user name, secrets (passwords, tokens, API keys,
+  `Authorization` headers, quoted JSON values) and location data (locator, coordinates, QTH)
+  are redacted, and the newest 20 reports are kept. A session that ends without a clean exit
+  and without a crash report produces `unclean_*.log` at the next start. A non-blocking bar
+  offers the reports at start-up with a preview, export of a copy and "mark as read". Nothing
+  is sent over the network. `scripts/symbolize_crash_report.py` symbolizes a report offline
+  against the debug symbols that CI keeps as unpublished artifacts (`.debug` on Linux, PDB
+  and linker MAP on Windows); frames outside the program are shown as `<external>`.
+- **Standalone key mode for CW (D-02)** — a new setting, off by default, that can only be
+  enabled after confirming a modal warning; while it is on, a ⚠ indicator stays visible in
+  the CW terminal.
+
+### Changed
+
+- **Faster without changing the data model** — editing a QSO rebuilds the awards once from
+  the loaded view instead of re-reading the journal (about 4–5 times faster on 200 000 and
+  500 000 QSO logs); the start-up SCP list comes from the active journal without `UPPER`;
+  derived state is rebuilt per journal; the log filter cache allocates nothing per frame and
+  narrows the previous result when the query grows; the selection is a `HashSet`; the
+  shortcut registry is built once; plugin and CAT state is copied only when it changes; toast
+  notifications repaint by their expiry time.
+- **Rhai plugin hooks run on their own worker thread** (`splog-plugins`) instead of the
+  interface thread: a queue of 256 events that drops the oldest event when full (counted and
+  logged at most every 10 s); enabling, disabling and reloading go through the same ordered
+  queue and are never dropped; each event carries the state from the moment it happened; the
+  50 ms time budget and the query limit also apply to `eval()`, and an `eval()` that timed
+  out is cancelled; the worker is stopped and joined on exit.
+- **CW needs a connected radio (D-02)** — without a CAT session in the `Ready` state, CW is
+  blocked for every keyer type (WinKeyer, DTR/RTS line, `rigctld`, the radio's own CW
+  encoder) unless the standalone key mode is on; a degraded or reconnecting session counts as
+  not connected, and the TX arbiter lease is taken only for a connected radio.
+- **Bounded CW queue with an absolute `Abort`** — the keyer accepts up to 32 texts and 1024
+  characters and rejects more without blocking; `Abort` bypasses the queue and stops keying at
+  once even when the queue is full, including the TCI and FlexRadio SmartSDR CWX keyers.
+- **Build and release hygiene** — architecture guards in the normal test run: a ratchet on
+  `.lock()` calls in the GUI, an exact list of module-boundary exceptions (D-29) and no new C
+  dependency (D-35: only SQLite and AWS-LC compile C; packages bundle no shared libraries
+  except the closed Hamlib set of the Windows ZIP). AWS-LC is always compiled from the pinned
+  sources (`AWS_LC_SYS_USE_SYSTEM=0`) in CI and in the Flatpak build. The Windows ZIP is
+  checked against a closed file list.
+
+### Fixed
+
+- JS8Call — the listener thread is managed: it is stopped and joined when the integration is
+  turned off, restarted, and on exit; a host name is resolved off the listener so stopping
+  never waits for DNS; the connection is closed at once on stop and on every exit; a message
+  split by a read timeout is no longer lost.
+- Mini HUD — the callsign field gets the focus when the compact mode starts and after a save;
+  `Enter` saves and `Esc` clears, but not while a dialog or a suggestion list is open; an open
+  contest window no longer blocks the keys in the Mini HUD.
+- `Enter` in the main QSO form saves even when the contest window is open in another tab or
+  split, as long as the focus is in the main form.
+- Contest window — the callsign is upper-cased while typing and SCP suggestions come from the
+  SCP engine, computed when the field changes; `Ctrl+R` switches Run ↔ S&P (not while a dialog
+  is open), changes only the active journal's session and is saved.
+- The WWFF and RDA tabs are available under "Other" in the QSO details.
+- Editing a QSO: if the saved row cannot be read back, the view shows the saved record instead
+  of the old one, and the "QSO updated" event is published after the awards are rebuilt.
+- The RPM builder's version self-check compared a prerelease against a fixed `1.4.0` base and
+  would have stopped the build of a prerelease of another version; it now uses the base
+  version of the build. The ordering `1.10.0 > 1.9.x` is verified in every channel (built-in
+  updater and signed manifest, Inno Setup, MSI, DEB, RPM, Flatpak) (D-01).
+
+### Security
+
+- `serde_json` 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650).
+- AWS-LC never links a system library in CI or Flatpak builds (`AWS_LC_SYS_USE_SYSTEM=0`).
+- A plugin's `eval()` can no longer run past the 50 ms hook budget or the query limit.
+- Crash reports are local only and redacted before they are written (see Added).
 
 ---
 

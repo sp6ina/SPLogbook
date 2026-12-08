@@ -7,8 +7,9 @@
   licence of the application itself is GPL-3.0-or-later.
 
   Release information reflects the public releases: the newest release is
-  1.4.0 (tag v1.4.0, 2026-11-27); the previous stable releases are 1.3.0
-  (tag v1.3.0, 2026-11-20) and 1.2.0 (tag v1.2.0, 2026-10-26).
+  1.4.1 (tag v1.4.1, 2026-12-08); the previous stable releases are 1.4.0
+  (tag v1.4.0, 2026-11-27), 1.3.0 (tag v1.3.0, 2026-11-20) and 1.2.0
+  (tag v1.2.0, 2026-10-26).
 -->
 <component type="desktop-application">
   <id>io.github.sp6ina.SPLogbook</id>
@@ -70,6 +71,14 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="1.4.1" date="2026-12-08" type="stable">
+      <description>
+        <p>Faster QSO editing and log filtering, plugin hooks on their own thread, safer CW
+          keying with an immediate stop, local crash reports with private data removed, and
+          fixes for JS8Call, the Mini HUD and the contest window. Linux packages no longer
+          bundle Hamlib.</p>
+      </description>
+    </release>
     <release version="1.4.0" date="2026-11-27" type="stable">
       <description>
         <p>Flexible workspace with pages and a layout lock, band plan editor, personalized
