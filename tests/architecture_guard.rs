@@ -1141,31 +1141,66 @@ fn v141_no_new_c_dependencies_d35() {
 /// #10f (Opcja A OWNER): AWS-LC zawsze ze źródeł — `AWS_LC_SYS_USE_SYSTEM=0` na poziomie obu
 /// workflowów (każdy job, także Windows) i w `build-options` manifestu Flatpak; nigdzie
 /// `AWS_LC_SYS_SYSTEM_DIR` (sprzeczne z `=0`, wymusza bibliotekę systemową).
+///
+/// #10g: teksty są normalizowane (`\r\n` → `\n`) przed przeszukaniem — runner Windows
+/// (`core.autocrlf=true`) pobiera `.github/workflows/*.yml` z CRLF; test sprawdza też kopie CRLF.
 #[test]
 fn d35_aws_lc_is_always_built_from_source_in_ci() {
-    for workflow in [
+    let workflows = [
         ".github/workflows/ci.yml",
         ".github/workflows/build-and-release.yml",
-    ] {
-        let text = read(workflow);
-        let jobs = text.find("\njobs:\n").expect("jobs section");
-        let header = &text[..jobs];
-        assert!(
-            header.contains("\nenv:\n  AWS_LC_SYS_USE_SYSTEM: \"0\"\n"),
-            "{workflow}: workflow-level AWS_LC_SYS_USE_SYSTEM=0 (D-25/D-35)"
-        );
-        assert!(
-            !text.contains("AWS_LC_SYS_SYSTEM_DIR")
-                && !text.contains("AWS_LC_SYS_USE_SYSTEM: \"1\""),
-            "{workflow}: no system AWS-LC"
-        );
+    ];
+    let manifest_path = "installer/linux/flatpak/io.github.sp6ina.SPLogbook.yml";
+    for crlf in [false, true] {
+        let checkout = |path: &str| {
+            let text = read(path);
+            if crlf {
+                text.replace("\r\n", "\n").replace('\n', "\r\n")
+            } else {
+                text
+            }
+        };
+        for workflow in workflows {
+            if let Err(error) = workflow_builds_aws_lc_from_source(&checkout(workflow)) {
+                panic!("{workflow} (CRLF checkout: {crlf}): {error}");
+            }
+        }
+        if let Err(error) = manifest_builds_aws_lc_from_source(&checkout(manifest_path)) {
+            panic!("{manifest_path} (CRLF checkout: {crlf}): {error}");
+        }
     }
-    let manifest = read("installer/linux/flatpak/io.github.sp6ina.SPLogbook.yml");
-    assert!(
-        manifest.contains("\n        AWS_LC_SYS_USE_SYSTEM: \"0\"\n"),
-        "Flatpak build-options: AWS_LC_SYS_USE_SYSTEM=0"
-    );
-    assert!(!manifest.contains("AWS_LC_SYS_SYSTEM_DIR"));
+    // Strażnik nie przepuszcza workflowu bez zmiennej ani z biblioteką systemową.
+    let ci = read(workflows[0]);
+    let without = ci.replace("  AWS_LC_SYS_USE_SYSTEM: \"0\"\n", "");
+    assert!(workflow_builds_aws_lc_from_source(&without).is_err());
+    let system = format!("{ci}\n# AWS_LC_SYS_SYSTEM_DIR: /usr\n");
+    assert!(workflow_builds_aws_lc_from_source(&system).is_err());
+}
+
+/// `AWS_LC_SYS_USE_SYSTEM: "0"` w sekcji `env:` przed `jobs:` workflowu i brak biblioteki
+/// systemowej; zakończenia linii bez znaczenia.
+fn workflow_builds_aws_lc_from_source(text: &str) -> Result<(), String> {
+    let text = text.replace("\r\n", "\n");
+    let jobs = text.find("\njobs:\n").ok_or("no `jobs:` section")?;
+    if !text[..jobs].contains("\nenv:\n  AWS_LC_SYS_USE_SYSTEM: \"0\"\n") {
+        return Err("workflow-level AWS_LC_SYS_USE_SYSTEM=0 is missing (D-25/D-35)".into());
+    }
+    if text.contains("AWS_LC_SYS_SYSTEM_DIR") || text.contains("AWS_LC_SYS_USE_SYSTEM: \"1\"") {
+        return Err("a system AWS-LC is requested".into());
+    }
+    Ok(())
+}
+
+/// To samo dla `build-options.env` manifestu Flatpak.
+fn manifest_builds_aws_lc_from_source(text: &str) -> Result<(), String> {
+    let text = text.replace("\r\n", "\n");
+    if !text.contains("\n        AWS_LC_SYS_USE_SYSTEM: \"0\"\n") {
+        return Err("Flatpak build-options: AWS_LC_SYS_USE_SYSTEM=0 is missing".into());
+    }
+    if text.contains("AWS_LC_SYS_SYSTEM_DIR") {
+        return Err("a system AWS-LC is requested".into());
+    }
+    Ok(())
 }
 
 fn read(path: &str) -> String {

@@ -114,8 +114,17 @@ jobs:
           for bin in SPLogbook splogbook-updater; do
             objcopy --only-keep-debug "target/release/${bin}" "dist-symbols/${bin}.debug"
             objcopy --strip-all "target/release/${bin}"
-            if readelf -S "target/release/${bin}" | grep -Eq '\.symtab|\.debug_'; then
-              echo "::error::target/release/${bin} still carries symbols after stripping (D-36)"
+            # #10g: every .symtab/.debug_* section left after strip is logged as evidence
+            # ("name flags"). The only tolerated one is Rust's `.debug_gdb_scripts` with the
+            # ALLOC flag (A): it is loaded with the program, so strip cannot remove it, and it
+            # holds no symbols. Any other section (or that one without A) still fails the build.
+            sections="$(readelf -SW "target/release/${bin}" \
+              | sed -n 's/^ *\[ *[0-9]*\] //p' \
+              | awk '$1 ~ /^\.(symtab|debug_)/ { print $1, (NF >= 10 ? $7 : "-") }')"
+            echo "D-36: ${bin}: .symtab/.debug_* sections after strip: ${sections:-<none>}"
+            offending="$(printf '%s\n' "${sections}" | awk 'NF && !($1 == ".debug_gdb_scripts" && $2 ~ /A/)')"
+            if [ -n "${offending}" ]; then
+              echo "::error::target/release/${bin} still carries symbols after stripping (D-36): $(printf '%s' "${offending}" | tr '\n' ',')"
               exit 1
             fi
             if ! readelf -S "dist-symbols/${bin}.debug" | grep -q '\.debug_line'; then

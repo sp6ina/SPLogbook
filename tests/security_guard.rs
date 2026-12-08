@@ -12743,7 +12743,11 @@ fn v141_local_crash_reports_guard() {
         "file first, then stderr and log"
     );
 
-    let workflow = fs::read_to_string(".github/workflows/build-and-release.yml").unwrap();
+    // #10g: zakończenia linii jak w checkoutcie Linux (runner Windows pobiera workflow z CRLF,
+    // a lista plików wydania jest wycinana do pustej linii).
+    let workflow = fs::read_to_string(".github/workflows/build-and-release.yml")
+        .unwrap()
+        .replace("\r\n", "\n");
     for required in [
         "CARGO_PROFILE_RELEASE_DEBUG: line-tables-only",
         "CARGO_PROFILE_RELEASE_STRIP: none",
@@ -12759,6 +12763,11 @@ fn v141_local_crash_reports_guard() {
         "$map = \"target\\release\\deps\\$($bin.Replace('-', '_')).map\"",
         "if (-not (Test-Path $map)) { throw \"Missing linker MAP file $map for $bin (D-36)\" }",
         "-Pattern \"crash_report12crash_anchor\"",
+        // #10g: lista sekcji po `strip` w logu i jedyny wyjątek `.debug_gdb_scripts` z flagą `A`.
+        "readelf -SW \"target/release/${bin}\"",
+        "echo \"D-36: ${bin}: .symtab/.debug_* sections after strip: ${sections:-<none>}\"",
+        "awk 'NF && !($1 == \".debug_gdb_scripts\" && $2 ~ /A/)'",
+        "nm -C dist-symbols/SPLogbook.debug | grep -q 'splogbook::core::crash_report::crash_anchor'",
     ] {
         assert!(
             workflow.contains(required),
