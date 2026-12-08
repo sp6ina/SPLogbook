@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-1.4.0-brightgreen.svg" alt="Version 1.4.0">
+  <img src="https://img.shields.io/badge/Version-1.4.1-brightgreen.svg" alt="Version 1.4.1">
   <img src="https://img.shields.io/badge/Language-Rust_2024-orange.svg" alt="Rust 2024">
   <img src="https://img.shields.io/badge/GUI-egui_%2F_eframe-blueviolet.svg" alt="egui / eframe">
   <img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License GPLv3">
@@ -28,7 +28,7 @@ contests, award tracking, and optional online QSL services live in one dockable 
 - **License:** GNU General Public License v3.0 or later ([`LICENSE`](LICENSE))
 - **Website:** [splogbook.org](https://splogbook.org)
 - **Languages:** English, Polish, German, Spanish, French, Italian, Russian
-- **Current release:** `1.4.0` — see [`CHANGELOG.md`](CHANGELOG.md)
+- **Current release:** `1.4.1` — see [`CHANGELOG.md`](CHANGELOG.md)
 
 ---
 
@@ -98,8 +98,10 @@ contests, award tracking, and optional online QSL services live in one dockable 
   new-mode badges, split parsing, SDR panorama spots (TCI, SmartSDR), optional POTA activator
   spots, and a multi-band IARU Region 1/2/3 band plan editor driving the band map and spot modes.
 - **Propagation and satellites:** Built-in VOACAP-lite HF path model (MUF/LUF/FOT, band-opening
-  matrix, grayline world map with embedded Natural Earth 110m vectors) and SGP4 satellite pass
-  tracking with Doppler CAT tuning and az/el rotator steering.
+  matrix, grayline world map with embedded Natural Earth 110m vectors) and satellite pass
+  planning with a simplified circular-orbit model (no SGP4/TLE): upcoming passes,
+  azimuth/elevation/range, RX/TX Doppler readout, one-click tuning to the nominal downlink and
+  one-shot az/el rotator pointing.
 
 ### Contests and Cabrillo 3.0
 
@@ -187,6 +189,9 @@ be aware of before deploying it at a station:
     byte count.
   - **Multi-Op LAN sync** replicates newly logged QSOs only; subsequent edits and deletions are
     not replicated across peers.
+  - **Satellites:** pass times come from a simplified circular-orbit model and can differ from a
+    full SGP4 propagator; Doppler is displayed but not applied to the radio, and background
+    auto-tracking (continuous rotator following and Doppler retuning) is not active.
 
 Full defect history and technical details are maintained in
 [`docs/KNOWN_ISSUES.md`](docs/KNOWN_ISSUES.md) and
@@ -233,14 +238,20 @@ publishes verified packages alongside `SHA256SUMS.txt`, `release-manifest.json`,
 
 | Asset | Platform | Notes |
 |---|---|---|
-| `SPLogbook-Windows-x64-Setup-1.4.0.exe` | Windows 10/11 x64 | Inno Setup per-user installer (`%LOCALAPPDATA%\Programs\SPLogbook`, no admin rights) |
-| `SPLogbook-Windows-x64-MSI-1.4.0.msi` | Windows 10/11 x64 | WiX MSI per-machine installer (`C:\Program Files\SPLogbook`) |
+| `SPLogbook-Windows-x64-Setup-1.4.1.exe` | Windows 10/11 x64 | Inno Setup per-user installer (`%LOCALAPPDATA%\Programs\SPLogbook`, no admin rights) |
+| `SPLogbook-Windows-x64-MSI-1.4.1.msi` | Windows 10/11 x64 | WiX MSI per-machine installer (`C:\Program Files\SPLogbook`) |
 | `SPLogbook-Windows-x64.zip` | Windows 10/11 x64 | Portable archive (bundles Hamlib 4.7.2 and `splogbook-updater.exe`) |
-| `SPLogbook-Linux-x86_64.tar.gz` | Linux x86_64 | Portable archive (bundles Hamlib 4.7.2, no root required) |
+| `SPLogbook-Linux-x86_64.tar.gz` | Linux x86_64 | Portable archive (no root required) |
 | `SPLogbook-Linux-x86_64.AppImage` | Linux x86_64 | AppImage (requires FUSE) |
-| `SPLogbook-Linux-amd64-1.4.0.deb` | Ubuntu 26.04 LTS | DEB package (`/opt/SPLogbook` + `/usr/bin/splogbook`) |
-| `SPLogbook-Linux-x86_64-1.4.0.rpm` | Fedora 45, openSUSE Tumbleweed | RPM package (`/opt/SPLogbook` + `/usr/bin/splogbook`) |
-| `SPLogbook-Linux-x86_64-1.4.0.flatpak` | Linux x86_64 | Flatpak bundle (`io.github.sp6ina.SPLogbook`, not on Flathub) |
+| `SPLogbook-Linux-amd64-1.4.1.deb` | Ubuntu 26.04 LTS | DEB package (`/opt/SPLogbook` + `/usr/bin/splogbook`) |
+| `SPLogbook-Linux-x86_64-1.4.1.rpm` | Fedora 45, openSUSE Tumbleweed | RPM package (`/opt/SPLogbook` + `/usr/bin/splogbook`) |
+| `SPLogbook-Linux-x86_64-1.4.1.flatpak` | Linux x86_64 | Flatpak bundle (`io.github.sp6ina.SPLogbook`, not on Flathub) |
+
+From `1.4.1` the Linux packages (`tar.gz`, AppImage, DEB, RPM) do not bundle Hamlib (D-26). Users of
+a Hamlib rig or rotator install `rigctld`/`rotctld` from the distribution (`libhamlib-utils` on
+Debian/Ubuntu, `hamlib` on Fedora, openSUSE and Arch) or connect to a daemon over TCP; the DEB and
+RPM only suggest it. Native CAT, TCI and FLRig need nothing. See the migration note in
+[`CHANGELOG.md`](CHANGELOG.md).
 
 ### Verifying a Download
 
@@ -251,7 +262,7 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 
 ```powershell
 # Windows (compare output against SHA256SUMS.txt)
-Get-FileHash .\SPLogbook-Windows-x64-Setup-1.4.0.exe -Algorithm SHA256
+Get-FileHash .\SPLogbook-Windows-x64-Setup-1.4.1.exe -Algorithm SHA256
 ```
 
 To verify the Ed25519 manifest signature offline against the embedded active release key
@@ -270,19 +281,19 @@ cargo build --release --bin splogbook-signer
 tar -xzf SPLogbook-Linux-x86_64.tar.gz && cd SPLogbook && ./SPLogbook
 
 # Ubuntu 26.04 LTS
-sudo apt install ./SPLogbook-Linux-amd64-1.4.0.deb
+sudo apt install ./SPLogbook-Linux-amd64-1.4.1.deb
 
 # Fedora 45
-sudo dnf install ./SPLogbook-Linux-x86_64-1.4.0.rpm
+sudo dnf install ./SPLogbook-Linux-x86_64-1.4.1.rpm
 
 # openSUSE Tumbleweed (unsigned RPM; verify SHA256SUMS.txt first)
-sudo zypper install --allow-unsigned-rpm ./SPLogbook-Linux-x86_64-1.4.0.rpm
+sudo zypper install --allow-unsigned-rpm ./SPLogbook-Linux-x86_64-1.4.1.rpm
 
 # AppImage
 chmod +x SPLogbook-Linux-x86_64.AppImage && ./SPLogbook-Linux-x86_64.AppImage
 
 # Flatpak
-flatpak --user install --reinstall ./SPLogbook-Linux-x86_64-1.4.0.flatpak
+flatpak --user install --reinstall ./SPLogbook-Linux-x86_64-1.4.1.flatpak
 ```
 
 For serial CAT and WinKeyer on Linux, add your user to the serial device group (`dialout` on
@@ -292,14 +303,17 @@ per-format guides under [`installer/`](installer) for details.
 
 ### Upgrading
 
+- **From `1.4.0`:** Configuration and database load unchanged (no migration). Portable and
+  Windows installs can update in the program; DEB/RPM/AppImage/Flatpak are updated via their
+  package tools. Linux users of Hamlib `rigctld`/`rotctld` see the D-26 note above.
 - **From `1.3.0`:** Configuration loads unchanged and database migrations run automatically
   after a fail-closed pre-migration backup in `backups/pre-migration/`. Portable `1.3.0`
-  archives (ZIP / `tar.gz`) should be upgraded manually by extracting `1.4.0` into a clean
+  archives (ZIP / `tar.gz`) should be upgraded manually by extracting `1.4.1` into a clean
   folder (user data is stored outside the program directory). In-app self-update works from
   `1.4.0` onward for portable and Windows installs; DEB/RPM/AppImage/Flatpak are updated via
   their respective package tools.
 - **From `1.2.0`:** Not supported for direct migration; export to ADIF in `1.2.0` and import
-  into `1.4.0` (`Ctrl+I`).
+  into `1.4.1` (`Ctrl+I`).
 
 ---
 
@@ -428,8 +442,8 @@ dedicated security updates, and report security vulnerabilities privately as des
 - World map coastlines: **Natural Earth 110m Land** (public domain,
   [naturalearthdata.com](https://www.naturalearthdata.com/)), embedded as
   `assets/maps/ne_110m_land.bin`.
-- Windows ZIP and Linux portable archives bundle **Hamlib 4.7.2** under its own LGPL/GPL
-  license.
+- The Windows ZIP bundles **Hamlib 4.7.2** under its own LGPL/GPL license; the Linux packages
+  do not bundle Hamlib (D-26).
 
 **Author:** Mariusz Woźniak (SP6INA) — [splogbook.org](https://splogbook.org) ·
 [contact@splogbook.org](mailto:contact@splogbook.org) ·
