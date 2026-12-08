@@ -106,7 +106,6 @@ libwayland-client.so.0()(64bit)
 libwayland-cursor.so.0()(64bit)
 libwayland-egl.so.1()(64bit)
 libgtk-3.so.0()(64bit)
-libusb-1.0.so.0()(64bit)
 libudev.so.1()(64bit)
 libgcc_s.so.1()(64bit)
 libm.so.6()(64bit)
@@ -116,8 +115,9 @@ libc.so.6()(64bit)
 Hamlib is supplied by the user (D-26): the spec declares exactly
 `Suggests: hamlib` (Fedora and openSUSE ship `rigctld`/`rotctld` in the
 `hamlib` package), so native CAT, TCI and FLRig users never need it. Hamlib
-must **not** appear in `Requires`. `libusb-1.0.so.0` was first required by the
-Hamlib bundled until D-26 and stays in the verified contract. RPM additionally
+must **not** appear in `Requires`. `libusb-1.0.so.0` is not required: it was
+needed only by the Hamlib bundled until D-26, and neither binary links it
+(`DT_NEEDED`, v1.4.1 #10h). RPM additionally
 records `/bin/sh` for the two scriptlet interpreters; this is expected and is
 part of the verified dependency contract. No `Recommends`, `Supplements`,
 `Enhances`, `Conflicts`, `Obsoletes` or `Provides` are declared beyond RPM's

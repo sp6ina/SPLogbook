@@ -1078,7 +1078,7 @@ jobs:
             file binutils coreutils desktop-file-utils \
             libasound2t64 libx11-6 libxcursor1 libxrandr2 libxi6 libxkbcommon0 \
             libxkbcommon-x11-0 libgl1 libfontconfig1 libwayland-client0 \
-            libwayland-cursor0 libwayland-egl1 libgtk-3-0t64 libusb-1.0-0 libudev1
+            libwayland-cursor0 libwayland-egl1 libgtk-3-0t64 libudev1
           # FUSE userspace libraries: package names differ between runner images.
           sudo apt-get install -y --no-install-recommends libfuse2t64 fuse3 \
             || sudo apt-get install -y --no-install-recommends libfuse2 fuse3

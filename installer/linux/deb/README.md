@@ -72,7 +72,7 @@ No shared library is bundled (D-26, STAGE-V141 #5): Hamlib is no longer shipped
 in `/opt/SPLogbook/lib` (the directory does not exist) and the package carries no
 Hamlib license text. Only `SPLogbook`, `splogbook-updater` and the launcher are
 `0755`. The dynamic loader, glibc, libm, libgcc_s, libstdc++, ALSA, X11, Xcursor,
-Xrandr, Xi, xkbcommon, xkbcommon-x11, OpenGL, fontconfig, Wayland, GTK 3, libusb,
+Xrandr, Xi, xkbcommon, xkbcommon-x11, OpenGL, fontconfig, Wayland, GTK 3,
 libudev and Hamlib are **not** bundled. The binaries keep the relative
 `$ORIGIN/lib` RUNPATH.
 
@@ -110,7 +110,6 @@ with `readelf`, `ldd`, `dpkg -S` and `apt-cache` against the official Ubuntu
 | `libwayland-cursor.so.0` | `libwayland-cursor0` | winit/Wayland runtime |
 | `libwayland-egl.so.1` | `libwayland-egl1` | winit/Wayland runtime |
 | `libgtk-3.so.0` | `libgtk-3-0t64` | rfd/GTK dialog runtime |
-| `libusb-1.0.so.0` | `libusb-1.0-0` | USB runtime (first required by the Hamlib bundled until D-26; kept in the verified contract) |
 | `libudev.so.1` | `libudev1` | serial/device runtime |
 
 Hamlib is supplied by the user (D-26): the control file declares exactly

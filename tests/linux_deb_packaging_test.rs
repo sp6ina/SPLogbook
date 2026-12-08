@@ -16,7 +16,7 @@ const POSTRM: &str = "installer/linux/deb/templates/postrm";
 const WORKFLOW: &str = ".github/workflows/build-and-release.yml";
 const GITIGNORE: &str = ".gitignore";
 
-const EXPECTED_DEPENDS: [&str; 17] = [
+const EXPECTED_DEPENDS: [&str; 16] = [
     "libc6 (>= 2.43)",
     "libasound2t64",
     "libfontconfig1",
@@ -24,7 +24,6 @@ const EXPECTED_DEPENDS: [&str; 17] = [
     "libgl1",
     "libgtk-3-0t64",
     "libudev1",
-    "libusb-1.0-0",
     "libwayland-client0",
     "libwayland-cursor0",
     "libwayland-egl1",

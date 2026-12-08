@@ -6129,7 +6129,6 @@ fn m3_f_f03_fail_closed_verification_guard() {
         "libwayland-cursor.so.0",
         "libwayland-egl.so.1",
         "libgtk-3.so.0",
-        "libusb-1.0.so.0",
         "libudev.so.1",
     ] {
         assert!(
@@ -6137,6 +6136,12 @@ fn m3_f_f03_fail_closed_verification_guard() {
             "instalator runtime musi wymagać sonamu {soname}"
         );
     }
+    // v1.4.1 #10h: `libusb-1.0` nie jest w `DT_NEEDED` żadnej binarki (CI 48073739383) i żaden
+    // crate z `Cargo.lock` go nie ładuje — nie wraca do kontraktu runtime.
+    assert!(
+        !installer.contains("libusb"),
+        "instalator runtime nie instaluje libusb-1.0 (#10h)"
+    );
     for manager in [
         "apt-get install",
         "dnf install",

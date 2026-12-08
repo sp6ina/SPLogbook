@@ -46,7 +46,6 @@ libwayland-client.so.0
 libwayland-cursor.so.0
 libwayland-egl.so.1
 libgtk-3.so.0
-libusb-1.0.so.0
 libudev.so.1
 "
 
@@ -71,7 +70,6 @@ install_ubuntu() {
         libwayland-cursor0 \
         libwayland-egl1 \
         libgtk-3-0t64 \
-        libusb-1.0-0 \
         libudev1
 }
 
@@ -94,7 +92,6 @@ install_fedora() {
         libwayland-cursor \
         libwayland-egl \
         gtk3 \
-        libusb1 \
         systemd-libs
 }
 
@@ -115,7 +112,6 @@ install_arch() {
         fontconfig \
         wayland \
         gtk3 \
-        libusb \
         systemd-libs
 }
 
@@ -139,7 +135,6 @@ install_opensuse() {
         libwayland-cursor0 \
         libwayland-egl1 \
         libgtk-3-0 \
-        libusb-1_0-0 \
         libudev1
 }
 

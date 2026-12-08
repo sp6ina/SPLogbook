@@ -42,7 +42,6 @@ libwayland-client.so.0
 libwayland-cursor.so.0
 libwayland-egl.so.1
 libgtk-3.so.0
-libusb-1.0.so.0
 libudev.so.1
 "
 

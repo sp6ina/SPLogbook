@@ -1169,12 +1169,32 @@ fn d35_aws_lc_is_always_built_from_source_in_ci() {
             panic!("{manifest_path} (CRLF checkout: {crlf}): {error}");
         }
     }
-    // Strażnik nie przepuszcza workflowu bez zmiennej ani z biblioteką systemową.
-    let ci = read(workflows[0]);
-    let without = ci.replace("  AWS_LC_SYS_USE_SYSTEM: \"0\"\n", "");
-    assert!(workflow_builds_aws_lc_from_source(&without).is_err());
-    let system = format!("{ci}\n# AWS_LC_SYS_SYSTEM_DIR: /usr\n");
-    assert!(workflow_builds_aws_lc_from_source(&system).is_err());
+    // Strażnik nie przepuszcza workflowu bez zmiennej ani z biblioteką systemową — także gdy
+    // fikstura powstaje z checkoutu CRLF (#10h: fikstury budowane na tekście znormalizowanym).
+    for crlf in [false, true] {
+        let mut ci = read(workflows[0]).replace("\r\n", "\n");
+        let without = ci.replace("  AWS_LC_SYS_USE_SYSTEM: \"0\"\n", "");
+        assert_ne!(without, ci, "the fixture really removes the variable");
+        let mut system = format!("{ci}\n# AWS_LC_SYS_SYSTEM_DIR: /usr\n");
+        let mut without = without;
+        if crlf {
+            ci = ci.replace('\n', "\r\n");
+            without = without.replace('\n', "\r\n");
+            system = system.replace('\n', "\r\n");
+        }
+        assert!(
+            workflow_builds_aws_lc_from_source(&ci).is_ok(),
+            "crlf={crlf}"
+        );
+        assert!(
+            workflow_builds_aws_lc_from_source(&without).is_err(),
+            "crlf={crlf}"
+        );
+        assert!(
+            workflow_builds_aws_lc_from_source(&system).is_err(),
+            "crlf={crlf}"
+        );
+    }
 }
 
 /// `AWS_LC_SYS_USE_SYSTEM: "0"` w sekcji `env:` przed `jobs:` workflowu i brak biblioteki

@@ -61,7 +61,7 @@ pozostają wymaganiami runtime dystrybucji:
 
 - glibc, loader dynamiczny, `libm`, `libgcc_s`, `libstdc++`;
 - ALSA, X11, Xcursor, Xrandr, Xi, xkbcommon, xkbcommon-x11;
-- OpenGL, fontconfig, Wayland, GTK 3, libusb, libudev;
+- OpenGL, fontconfig, Wayland, GTK 3, libudev;
 - sterowniki i pluginy jądra.
 
 Zakazane jest automatyczne kopiowanie wszystkiego z `ldd` oraz maskowanie

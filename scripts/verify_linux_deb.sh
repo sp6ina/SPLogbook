@@ -220,7 +220,6 @@ libgcc-s1
 libgl1
 libgtk-3-0t64
 libudev1
-libusb-1.0-0
 libwayland-client0
 libwayland-cursor0
 libwayland-egl1

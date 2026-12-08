@@ -114,10 +114,14 @@ fn requires_use_portable_capabilities_and_exclude_hamlib() {
         "Requires:       libgtk-3.so.0()(64bit)",
         "Requires:       libc.so.6()(64bit)",
         "Requires:       libudev.so.1()(64bit)",
-        "Requires:       libusb-1.0.so.0()(64bit)",
     ] {
         assert!(spec.contains(required), "spec must require {required}");
     }
+    // v1.4.1 #10h: neither binary links libusb-1.0 (`DT_NEEDED`, CI 48073739383).
+    assert!(
+        !spec.contains("libusb"),
+        "libusb-1.0 is not a runtime dependency any more"
+    );
     assert!(
         !spec.contains("Requires:       hamlib"),
         "Hamlib is optional (D-26) and must not be a hard dependency"
