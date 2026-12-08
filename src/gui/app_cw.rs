@@ -308,20 +308,16 @@ fn keyer_description(settings: &cw_keyer::CwKeyerSettings, detail: &str) -> Stri
     }
 }
 
-/// D-02: radio aktywne jako TX/RX jest „połączone”, gdy jego sesja przyjmuje polecenia
-/// (`Ready` albo `Degraded`). Sama obecność w `snap.rigs` nie wystarcza — sesja w stanie
-/// `Created`, `Connecting`, `Synchronizing`, `Disconnecting`, `Disconnected` lub `Failed`
-/// nie zna pasma, trybu ani stanu TX (audyt MED-02).
+/// D-02: radio aktywne jako TX/RX jest „połączone” wyłącznie w stanie `Ready`. Sama obecność
+/// w `snap.rigs` nie wystarcza — sesja w stanie `Created`, `Connecting`, `Synchronizing`,
+/// `Disconnecting`, `Disconnected` lub `Failed` nie zna pasma, trybu ani stanu TX (audyt
+/// MED-02). `Degraded` też jest wykluczone (re-audyt MED-R2-01): telemetria jest `Stale`,
+/// trwa auto-reconnect, a CAT-017 zabrania w nim `SetPtt(true)`.
 pub(crate) fn cw_rig_connected(
     snapshot: &crate::cat::hub::RigHubSnapshot,
     rig: Option<&crate::cat::routing::RigId>,
 ) -> bool {
     use crate::cat::service::RigServiceState;
     rig.and_then(|id| snapshot.rigs.get(id))
-        .is_some_and(|session| {
-            matches!(
-                session.lifecycle,
-                RigServiceState::Ready | RigServiceState::Degraded
-            )
-        })
+        .is_some_and(|session| session.lifecycle == RigServiceState::Ready)
 }

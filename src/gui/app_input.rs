@@ -132,11 +132,13 @@ impl SpLogApp {
 
     /// Czy `Esc` w głównym formularzu QSO może wyczyścić formularz: nie przy otwartym
     /// oknie modalnym/palecie, nie przy otwartym oknie Contest i nie przy jawnym
-    /// nadpisaniu kontekstu innym niż formularz QSO.
+    /// nadpisaniu kontekstu innym niż formularz QSO. W Mini HUD kafelek Contest nie jest
+    /// rysowany, więc jego flaga `visible` nie blokuje tam `Esc` (re-audyt LOW-R2-03).
     #[must_use]
     pub fn main_qso_escape_allowed(&self, ctx: &egui::Context) -> bool {
         !self.is_modal_context_open(ctx)
-            && !self.views.panel(crate::gui::state::Tile::Contest).visible
+            && (self.config.compact_hud_mode
+                || !self.views.panel(crate::gui::state::Tile::Contest).visible)
             && self
                 .active_focus_context_override
                 .is_none_or(|c| c == ActiveFocusContext::MainQsoEntry)

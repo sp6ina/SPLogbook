@@ -12761,14 +12761,21 @@ fn v141_local_crash_reports_guard() {
 }
 
 /// Audyt MED-01: ramki spoza binarki (adres poniżej przesunięcia ładowania, np. `ntdll.dll`,
-/// `libc.so.6`) są oznaczane `<external>`, a lista adresów dla `llvm-symbolizer`/`addr2line`
-/// jest poprzedzona separatorem `--` (żaden adres nie jest czytany jako opcja).
+/// `libc.so.6`) są oznaczane `<external>`, więc do `llvm-symbolizer`/`addr2line` trafiają
+/// wyłącznie nieujemne adresy `0x…`.
+///
+/// Re-audyt NEW-HIGH-01: parser `llvm::cl` (`llvm-symbolizer`, `llvm-addr2line`, `addr2line`
+/// z llvm-mingw) odrzuca separator `--` (`unknown argument '--'`, exit 1), więc wywołania
+/// narzędzi nie mogą go zawierać. Gdy `llvm-symbolizer` jest na hoście, skrypt jest
+/// uruchamiany naprawdę (bez `--dry-run`) na binarce tego testu.
 #[test]
 fn v141_audit_symbolizer_marks_frames_outside_the_binary_as_external() {
     let script = fs::read_to_string("scripts/symbolize_crash_report.py").unwrap();
-    assert!(script.contains(r#"[llvm, f"--obj={symbols}", "--demangle", "--inlining", "--"]"#));
+    assert!(script.contains(r#"[llvm, f"--obj={symbols}", "--demangle", "--inlining"]"#));
+    assert!(script.contains(r#"[addr2line, "-f", "-C", "-i", "-e", str(symbols), hex(address)]"#));
     assert!(
-        script.contains(r#"[addr2line, "-f", "-C", "-i", "-e", str(symbols), "--", hex(address)]"#)
+        !script.contains(r#""--""#),
+        "NEW-HIGH-01: the symbolizer tools reject the `--` separator"
     );
     assert!(script.contains("lookup if lookup >= 0 else None"));
 
@@ -12820,6 +12827,43 @@ fn v141_audit_symbolizer_marks_frames_outside_the_binary_as_external() {
         assert!(stdout.contains(expected), "missing `{expected}`:\n{stdout}");
     }
     assert!(!stdout.contains("-0x"), "no negative address:\n{stdout}");
+
+    // NEW-HIGH-01: the real tool call (no `--dry-run`) must be accepted by `llvm-symbolizer`.
+    let llvm_available = Command::new("llvm-symbolizer")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !llvm_available {
+        println!("NEW-HIGH-01: SKIP the llvm-symbolizer run (not on this host)");
+        return;
+    }
+    let symbols = std::env::current_exe().unwrap();
+    let output = Command::new(python)
+        .arg("-I")
+        .arg("scripts/symbolize_crash_report.py")
+        .arg(&report)
+        .arg("--symbols")
+        .arg(&symbols)
+        .args(["--anchor-static", "0x140000500"])
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(!stderr.contains("unknown argument"), "{stderr}");
+    assert!(
+        stdout.contains("   1: 0x7ff500001000 -> <external>  <external>"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("   0: 0x7ff6aa001000 -> 0x140001000  "),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("   2: 0x7ff6aa002000 -> 0x140001fff  "),
+        "{stdout}"
+    );
 }
 
 fn walkdir_rs(root: &str) -> Vec<String> {

@@ -168,6 +168,7 @@ mod scan {
         while k < code.len() {
             let c = code[k];
             let prev = if k == 0 { '\0' } else { code[k - 1] };
+            let next = code.get(k + 1).copied().unwrap_or('\0');
             match c {
                 '(' | '[' | '{' => depth += 1,
                 ')' | ']' => depth -= 1,
@@ -180,8 +181,18 @@ mod scan {
                         return k + 1;
                     }
                 }
-                '<' if is_ident_char(prev) || prev == ':' || prev == '&' => angle += 1,
-                '>' if angle > 0 && prev != '-' && prev != '=' => angle -= 1,
+                // Re-audyt LOW-R2-01: tylko na poziomie elementu (`depth == 0`), bez przesunięcia
+                // `<<`, porównania `<=` i liczby przed `<` (`1<<4`) — inaczej niezamknięty
+                // licznik pominąłby `;`/`,` i wyciął kod produkcyjny za elementem testowym.
+                '<' if depth == 0
+                    && next != '<'
+                    && next != '='
+                    && !prev.is_ascii_digit()
+                    && (is_ident_char(prev) || prev == ':' || prev == '&') =>
+                {
+                    angle += 1;
+                }
+                '>' if depth == 0 && angle > 0 && prev != '-' && prev != '=' => angle -= 1,
                 ';' | ',' if depth == 0 && angle == 0 => return k + 1,
                 _ => {}
             }
@@ -1384,6 +1395,49 @@ fn last() {
     );
     assert_eq!(item("A(u8) }"), "A(u8) ");
     assert_eq!(item("mod tests;"), "mod tests;");
+}
+
+/// Re-audyt LOW-R2-01: przesunięcie `1<<4` i porównanie `a<=b` w elemencie `#[cfg(test)]`
+/// nie otwierają licznika `<`, więc element kończy się na swoim `;`, a kod produkcyjny za nim
+/// zostaje w skanie.
+#[test]
+fn scanner_angle_counter_ignores_shifts_and_comparisons() {
+    let src = r"
+#[cfg(test)]
+const MASK: u32 = 1<<4;
+fn kept_after_shift() { a.lock(); }
+#[cfg(test)]
+const LE: bool = A<=B;
+fn kept_after_le() { b.lock(); }
+#[cfg(test)]
+static MAP: HashMap<(u8, Option<u8>), u8> = x;
+fn kept_after_nested_generics() { c.lock(); }
+";
+    let (code, removed) = scan::production_code(src);
+    for kept in [
+        "fn kept_after_shift",
+        "fn kept_after_le",
+        "fn kept_after_nested_generics",
+    ] {
+        assert!(code.contains(kept), "`{kept}` was cut:\n{code}");
+    }
+    assert!(!code.contains("MASK") && !code.contains("LE:") && !code.contains("MAP"));
+    assert_eq!(removed.len(), 3, "{removed:#?}");
+    let lines: Vec<usize> = scan::lock_calls(&code).iter().map(|c| c.0).collect();
+    assert_eq!(lines, vec![4, 7, 10], "{code}");
+
+    let item = |text: &str| {
+        let chars: Vec<char> = text.chars().collect();
+        chars[..scan::item_end(&chars, 0)]
+            .iter()
+            .collect::<String>()
+    };
+    assert_eq!(
+        item("const M: u32 = 1<<4; fn g() {}"),
+        "const M: u32 = 1<<4;"
+    );
+    assert_eq!(item("const L: bool = A<=B; x"), "const L: bool = A<=B;");
+    assert_eq!(item("x: Vec<u8>, y: u8"), "x: Vec<u8>,");
 }
 
 /// Audyt MED-05: bezwzględne `::rusqlite`, `extern crate`, `use {…}` i `use ::{…}` są

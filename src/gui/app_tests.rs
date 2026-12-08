@@ -5134,6 +5134,57 @@ async fn v141_audit_cw_treats_a_failed_rig_in_the_snapshot_as_disconnected() {
     app.abort_cw();
 }
 
+/// Re-audyt MED-R2-01: sesja w stanie `Degraded` (telemetria `Stale`, auto-reconnect, CAT-017
+/// zabrania `SetPtt(true)`) nie jest „połączona” w sensie D-02 — bez `standalone_key` CW jest
+/// blokowane, a z nim idzie do klucza bez dzierżawy TX pod zdegradowaną sesję.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v141_reaudit_cw_treats_a_degraded_rig_as_disconnected() {
+    use crate::core::i18n::{Language, key, tr};
+    use tokio::io::AsyncReadExt;
+
+    let mut app = qso_form_test_app();
+    app.ptt.gates = s17a_open_gates();
+    app.gui.appearance.language = Language::En;
+    let (runtime, rig) = crate::cat::test_support::degraded_runtime().await;
+    let snapshot = runtime.snapshot();
+    assert_eq!(
+        snapshot.rigs.get(&rig).map(|r| r.lifecycle),
+        Some(crate::cat::service::RigServiceState::Degraded),
+        "the rig is degraded and stays in the snapshot"
+    );
+    assert_eq!(snapshot.active_rx.as_ref().map(|t| &t.rig_id), Some(&rig));
+    assert!(!crate::gui::app::app_cw::cw_rig_connected(
+        &snapshot,
+        Some(&rig)
+    ));
+    app.cat.runtime = runtime;
+    let mut device = v141_ready_winkeyer(&mut app).await;
+
+    app.transmit_cw_macro("CQ");
+    assert_eq!(
+        v141_latest_toast(&app).1,
+        tr(key::CW_KEYER_NO_CAT_BLOCKED, Language::En)
+    );
+    assert!(v141_port_stays_silent(&mut device).await);
+    assert!(app.gui.dialogs.cw_terminal_dialog.cw_lease_rig.is_none());
+
+    app.config.cw.keyer.standalone_key = true;
+    app.transmit_cw_macro("CQ TEST");
+    let mut sent = [0u8; 8];
+    device.read_exact(&mut sent).await.unwrap();
+    assert_eq!(&sent, b"CQ TEST ");
+    assert!(
+        app.gui.dialogs.cw_terminal_dialog.cw_lease_rig.is_none(),
+        "no TX lease is requested under a degraded session"
+    );
+    assert_eq!(
+        app.cat.runtime.snapshot().tx_state,
+        crate::cat::TxArbiterState::Idle,
+        "the TX arbiter stays idle"
+    );
+    app.abort_cw();
+}
+
 /// D-02: tryb „klucz samodzielny” działa dopiero po świadomym potwierdzeniu ostrzeżenia,
 /// a bramki wejścia (modal, fokus okna, F-17 dla wtyczek) obowiązują w nim nadal.
 #[tokio::test]
@@ -9327,6 +9378,122 @@ fn v141_mini_hud_focus_enter_and_escape() {
             "Esc clears the form (bar={operating_bar})"
         );
     }
+}
+
+/// Re-audyt NEW-MED-01 / LOW-R2-03: w Mini HUD kafelek Contest nie jest rysowany, więc
+/// pozostawiona flaga `visible` nie blokuje `Enter` (zapis) ani `Esc` (czyszczenie).
+#[test]
+fn v141_reaudit_mini_hud_keys_ignore_a_contest_tile_that_is_not_drawn() {
+    for operating_bar in [false, true] {
+        let mut app = qso_form_test_app();
+        app.open_tile(crate::gui::state::Tile::Contest);
+        app.config.compact_hud_mode = true;
+        app.config.hud_operating_bar = operating_bar;
+        assert!(app.views.panel(crate::gui::state::Tile::Contest).visible);
+        app.entry.band = "20m".to_string();
+        app.entry.mode = "CW".to_string();
+        let ctx = egui::Context::default();
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new("qso_entry_callsign")));
+        for _ in 0..2 {
+            v141_run_hud_frame(&ctx, &mut app, Vec::new());
+        }
+        assert!(v141_hud_has_call_focus(&ctx), "bar={operating_bar}");
+
+        v141_run_hud_frame(&ctx, &mut app, vec![egui::Event::Text("sp9hud".into())]);
+        assert_eq!(app.entry.callsign, "SP9HUD");
+        v141_run_hud_frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
+        assert_eq!(
+            app.entry.callsign, "",
+            "Enter saves in the Mini HUD (bar={operating_bar})"
+        );
+        assert!(
+            app.log_view
+                .recent_qsos
+                .iter()
+                .any(|qso| qso.callsign == "SP9HUD"),
+            "the QSO is in the log"
+        );
+
+        for _ in 0..2 {
+            v141_run_hud_frame(&ctx, &mut app, Vec::new());
+        }
+        v141_run_hud_frame(&ctx, &mut app, vec![egui::Event::Text("dl1abc".into())]);
+        assert_eq!(app.entry.callsign, "DL1ABC");
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new("qso_entry_callsign")));
+        v141_run_hud_frame(&ctx, &mut app, Vec::new());
+        v141_run_hud_frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
+        assert_eq!(
+            app.entry.callsign, "",
+            "Esc clears in the Mini HUD (bar={operating_bar})"
+        );
+    }
+}
+
+/// Re-audyt NEW-MED-01: na pełnym pulpicie widoczny kafelek Contest (np. nieaktywna karta albo
+/// inny split) nie połyka `Enter` w głównym formularzu, gdy fokus jest w jego polach. Okno
+/// Contest z fokusem (jawny kontekst `ContestQsoEntry`) nadal blokuje zapis z formularza,
+/// a `Esc` na pulpicie z otwartym kafelkiem Contest dalej nie czyści formularza.
+#[test]
+fn v141_reaudit_main_form_enter_saves_while_the_contest_tile_is_open() {
+    let mut app = qso_form_test_app();
+    app.open_tile(crate::gui::state::Tile::Contest);
+    assert!(app.views.panel(crate::gui::state::Tile::Contest).visible);
+    ready_to_save(&mut app, "SP9MAIN");
+    let ctx = egui::Context::default();
+    focus_qso_field(&ctx, &mut app, "qso_entry_callsign");
+    assert_eq!(
+        app.determine_active_focus_context(&ctx),
+        crate::gui::shortcuts::ActiveFocusContext::MainQsoEntry
+    );
+
+    run_qso_form_frame(
+        &ctx,
+        &mut app,
+        vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)],
+    );
+    assert_eq!(
+        app.entry.callsign, "",
+        "Enter in the main form saves the QSO"
+    );
+    assert!(
+        app.log_view
+            .recent_qsos
+            .iter()
+            .any(|qso| qso.callsign == "SP9MAIN")
+    );
+
+    // Kontekst Contest (fokus w oknie zawodów) blokuje zapis z głównego formularza.
+    ready_to_save(&mut app, "SP9BLOCK");
+    focus_qso_field(&ctx, &mut app, "qso_entry_callsign");
+    app.active_focus_context_override =
+        Some(crate::gui::shortcuts::ActiveFocusContext::ContestQsoEntry);
+    run_qso_form_frame(
+        &ctx,
+        &mut app,
+        vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)],
+    );
+    assert_eq!(
+        app.entry.callsign, "SP9BLOCK",
+        "the contest context keeps Enter away from the main form"
+    );
+    app.active_focus_context_override = None;
+
+    // Esc na pulpicie z otwartym kafelkiem Contest — bez zmian (nie czyści).
+    focus_qso_field(&ctx, &mut app, "qso_entry_callsign");
+    run_qso_form_frame(
+        &ctx,
+        &mut app,
+        vec![key_press(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+    assert_eq!(app.entry.callsign, "SP9BLOCK");
 }
 
 fn v141_contest_frame(ctx: &egui::Context, app: &mut SpLogApp, events: Vec<egui::Event>) {

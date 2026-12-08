@@ -195,7 +195,7 @@ def symbolize(symbols: Path, addresses: list[int]) -> list[str]:
     llvm = shutil.which("llvm-symbolizer")
     if llvm:
         output = subprocess.run(
-            [llvm, f"--obj={symbols}", "--demangle", "--inlining", "--"]
+            [llvm, f"--obj={symbols}", "--demangle", "--inlining"]
             + [hex(a) for a in addresses],
             check=True,
             capture_output=True,
@@ -214,7 +214,7 @@ def symbolize(symbols: Path, addresses: list[int]) -> list[str]:
     results = []
     for address in addresses:
         output = subprocess.run(
-            [addr2line, "-f", "-C", "-i", "-e", str(symbols), "--", hex(address)],
+            [addr2line, "-f", "-C", "-i", "-e", str(symbols), hex(address)],
             check=True,
             capture_output=True,
             text=True,

@@ -888,9 +888,13 @@ pub(crate) fn handle_form_keys(
         )
     });
 
+    // Enter zapisuje, gdy nie ma popupu ani okna modalnego, a fokus nie jest w oknie Contest.
+    // Sama widoczność kafelka Contest nie blokuje zapisu (re-audyt NEW-MED-01): kafelek bywa
+    // nieaktywną kartą, leży w innym splicie, a w Mini HUD nie jest w ogóle rysowany.
     let form_keys_allowed = !popup_open_at_start
         && !app.is_modal_context_open(ui.ctx())
-        && !app.views.panel(crate::gui::state::Tile::Contest).visible;
+        && app.determine_active_focus_context(ui.ctx())
+            != crate::gui::shortcuts::ActiveFocusContext::ContestQsoEntry;
 
     if enter
         && form_keys_allowed

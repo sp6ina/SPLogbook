@@ -167,10 +167,15 @@ impl Js8CallClient {
                     // jest rozłączeniem (audyt MED-07), nie ignorowanym ostrzeżeniem.
                     && stream.set_read_timeout(Some(READ_POLL)).is_ok()
                 {
-                    *active_socket.lock().unwrap_or_else(PoisonError::into_inner) =
-                        stream.try_clone().ok();
-                    if shutdown.load(Ordering::Relaxed) {
-                        break 'listener;
+                    // Sygnał zatrzymania sprawdzany pod blokadą gniazda: `stop()` ustawia go przed
+                    // zabraniem gniazda, więc klon nigdy nie trafia do uchwytu po `stop()`
+                    // (re-audyt LOW-R2-02).
+                    {
+                        let mut slot = active_socket.lock().unwrap_or_else(PoisonError::into_inner);
+                        if shutdown.load(Ordering::SeqCst) {
+                            break 'listener;
+                        }
+                        *slot = stream.try_clone().ok();
                     }
                     let mut reader = BufReader::new(stream);
                     let mut state = Js8CallState {
@@ -238,6 +243,15 @@ impl Js8CallClient {
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 }
+            }
+            // Każde wyjście z pętli (także wczesne `break 'listener`) zamyka i zwalnia gniazdo —
+            // nie czeka ono na `stop()` ani `Drop` uchwytu (re-audyt LOW-R2-02).
+            if let Some(socket) = active_socket
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+            {
+                let _ = socket.shutdown(Shutdown::Both);
             }
         })
     }
@@ -843,6 +857,49 @@ mod tests {
         );
         let state = state_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(state.grid, "JO81WA", "the frame survives the read timeout");
+        handle.stop();
+        let _ = server_thread.join();
+    }
+
+    /// Re-audyt LOW-R2-02: wczesne wyjście workera (aplikacja zamknęła kanał stanu tuż po
+    /// połączeniu) zamyka gniazdo bez `stop()` — uchwyt nie trzyma otwartego połączenia, a serwer
+    /// widzi jego zamknięcie.
+    #[test]
+    fn v141_reaudit_js8call_early_exit_releases_the_socket_without_stop() {
+        use std::io::Read as _;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (state_tx, state_rx) = std::sync::mpsc::channel();
+        drop(state_rx);
+        let (qso_tx, _qso_rx) = std::sync::mpsc::channel();
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+
+        let server_thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                let mut byte = [0u8; 1];
+                let _ = closed_tx.send(stream.read(&mut byte).is_ok_and(|n| n == 0));
+            }
+        });
+
+        let client = Js8CallClient::new("127.0.0.1", port);
+        let mut handle = client.start_managed_listener(state_tx, qso_tx);
+        assert_eq!(
+            closed_rx.recv_timeout(Duration::from_secs(5)).ok(),
+            Some(true),
+            "the server sees the connection closed without stop()"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while handle.handle.as_ref().is_some_and(|h| !h.is_finished()) {
+            assert!(std::time::Instant::now() < deadline, "the worker exits");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !handle.has_active_socket(),
+            "the handle does not keep the socket after the worker exited"
+        );
         handle.stop();
         let _ = server_thread.join();
     }

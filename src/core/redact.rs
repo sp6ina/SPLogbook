@@ -58,8 +58,9 @@ pub const AUTHORIZATION_KEYS: &[&[u8]] =
 
 const REPLACEMENT: &str = "[REDACTED]";
 
-/// Dodatkowe formy kluczy sekretów redagowane w raportach awarii: klucze JSON (`"password":`),
-/// których [`SECRET_KEYS`] nie obejmuje (cudzysłów między nazwą a dwukropkiem).
+/// Dodatkowe formy kluczy sekretów redagowane w raportach awarii: klucze JSON (`"password":`,
+/// także `"password" :`). Od re-audytu MED-R2-02 [`SECRET_KEYS`] dopuszcza cudzysłów zamykający
+/// przed separatorem, więc lista jest nadmiarowa poza `client_id":` — zostaje jako jawny kontrakt.
 pub const SPACED_SECRET_KEYS: &[&[u8]] = &[
     b"password\":",
     b"token\":",
@@ -100,6 +101,10 @@ pub fn redact_sensitive_info(msg: &str) -> String {
 /// separatora ([`ValueEnd::Token`]): spacje i tabulatory po kluczu są pomijane (`password: x`),
 /// a wartość w cudzysłowie (`password: "x"`, `'x'`, format `{:?}` i JSON) jest zastępowana
 /// w całości aż do cudzysłowu zamykającego (z obsługą `\"`) lub końca linii.
+///
+/// Klucz zakończony separatorem `:`/`=` dopuszcza przed separatorem poziome białe znaki
+/// (` `/`\t`), a klucz bez cudzysłowu także cudzysłów zamykający nazwy — `"token" : "x"`,
+/// `Authorization : Basic …` (re-audyt MED-R2-02). Klucz z cudzysłowem (`lat":`) wymaga go nadal.
 pub fn redact_keys(msg: &str, patterns: &[&[u8]]) -> String {
     redact_values(msg, patterns, ValueEnd::Token)
 }
@@ -108,7 +113,9 @@ pub fn redact_keys(msg: &str, patterns: &[&[u8]]) -> String {
 /// granice znaków przez `ceil_char_boundary`/`floor_char_boundary`, bez `to_lowercase`, F-18).
 fn redact_values(msg: &str, patterns: &[&[u8]], value_end: ValueEnd) -> String {
     let mut out = msg.to_string();
-    for &pat in patterns {
+    for &key in patterns {
+        // `pat` — nazwa klucza (bez separatora i cudzysłowu zamykającego), dopasowywana bajtowo.
+        let (pat, separator) = split_key(key);
         let mut search_from = 0;
         while search_from + pat.len() <= out.len() {
             let haystack = &out.as_bytes()[search_from..];
@@ -120,7 +127,12 @@ fn redact_values(msg: &str, patterns: &[&[u8]], value_end: ValueEnd) -> String {
                 break;
             };
 
-            let mut start = search_from + rel_pos + pat.len();
+            let Some(mut start) =
+                separator_end(out.as_bytes(), search_from + rel_pos + pat.len(), separator)
+            else {
+                search_from += rel_pos + 1;
+                continue;
+            };
             while matches!(out.as_bytes().get(start), Some(b' ' | b'\t')) {
                 start += 1;
             }
@@ -146,6 +158,51 @@ fn redact_values(msg: &str, patterns: &[&[u8]], value_end: ValueEnd) -> String {
         }
     }
     out
+}
+
+/// Separator klucza wzorca `key` (`klucz:`, `klucz=`, `klucz":`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KeySeparator {
+    /// `:` albo `=`.
+    byte: u8,
+    /// Czy wzorzec zawiera cudzysłów zamykający nazwę (`klucz":`) — wtedy jest wymagany.
+    quoted: bool,
+}
+
+/// Dzieli wzorzec na nazwę klucza i separator; wzorzec bez `:`/`=` na końcu (`bearer `)
+/// jest dopasowywany dosłownie.
+fn split_key(key: &[u8]) -> (&[u8], Option<KeySeparator>) {
+    match key.split_last() {
+        Some((&byte @ (b':' | b'='), name)) => match name.strip_suffix(b"\"") {
+            Some(name) => (name, Some(KeySeparator { byte, quoted: true })),
+            None => (
+                name,
+                Some(KeySeparator {
+                    byte,
+                    quoted: false,
+                }),
+            ),
+        },
+        _ => (key, None),
+    }
+}
+
+/// Pozycja za separatorem klucza, którego nazwa kończy się w `bytes[index]`: cudzysłów
+/// zamykający (wymagany dla wzorca `klucz":`, opcjonalny dla pozostałych), poziome białe znaki,
+/// potem `:`/`=`. `None`, gdy to nie jest ten klucz.
+fn separator_end(bytes: &[u8], mut index: usize, separator: Option<KeySeparator>) -> Option<usize> {
+    let Some(separator) = separator else {
+        return Some(index);
+    };
+    if bytes.get(index) == Some(&b'"') {
+        index += 1;
+    } else if separator.quoted {
+        return None;
+    }
+    while matches!(bytes.get(index), Some(b' ' | b'\t')) {
+        index += 1;
+    }
+    (bytes.get(index) == Some(&separator.byte)).then_some(index + 1)
 }
 
 /// Pozycja cudzysłowu zamykającego `quote` w `inner` (po otwierającym); `\x` pomija znak,
@@ -359,6 +416,61 @@ mod tests {
                 None
             ),
             "~/x and /HOME/i̇rem/y"
+        );
+    }
+
+    /// Re-audyt MED-R2-02 / NEW-LOW-01: spacja lub tabulator przed `:`/`=` (JSON pisany
+    /// z odstępami, nagłówek `Authorization : …`) nie omija redakcji.
+    #[test]
+    fn keys_with_whitespace_before_the_separator_are_redacted() {
+        let json = r#"{"token" : "abc", "password" : "sekret", "authorization" : "Basic dXNlcjpwYXNz", "client_id"	: "cid-77"}"#;
+        let secrets = redact_keys(&redact_sensitive_info(json), SPACED_SECRET_KEYS);
+        let out = redact_keys_until(&secrets, AUTHORIZATION_KEYS, ValueEnd::Line);
+        for leaked in ["abc", "sekret", "Basic", "dXNlcjpwYXNz", "cid-77"] {
+            assert!(!out.contains(leaked), "`{leaked}` leaked: {out}");
+        }
+        assert!(out.contains(r#""token" : "[REDACTED]""#), "{out}");
+        assert!(out.contains(r#""password" : "[REDACTED]""#), "{out}");
+        assert!(out.contains(r#""authorization" : "[REDACTED]""#), "{out}");
+        assert!(out.contains(r#""client_id"	: "[REDACTED]""#), "{out}");
+
+        let header =
+            "GET /x\nAuthorization : Basic dXNlcjpwYXNz\nauthorization\t=\tBearer abc.def\nok";
+        let out = redact_keys_until(header, AUTHORIZATION_KEYS, ValueEnd::Line);
+        assert_eq!(
+            out,
+            "GET /x\nAuthorization : [REDACTED]\nauthorization\t=\t[REDACTED]\nok"
+        );
+
+        let plain = redact_sensitive_info("token : abc; password\t= hunter2 secret :x");
+        assert_eq!(
+            plain,
+            "token : [REDACTED]; password\t= [REDACTED] secret :[REDACTED]"
+        );
+
+        let location = redact_keys(r#"{"lat" : 51.1, "gridsquare" : "JO81LC"}"#, LOCATION_KEYS);
+        assert!(
+            !location.contains("51.1") && !location.contains("JO81LC"),
+            "{location}"
+        );
+        let qth = redact_keys_until(
+            r#"{"qth" : "Nowy Sącz"} qth = Zielona Góra, ok"#,
+            QTH_KEYS,
+            ValueEnd::Phrase,
+        );
+        assert_eq!(qth, r#"{"qth" : "[REDACTED]"} qth = [REDACTED], ok"#);
+    }
+
+    /// Wzorzec z cudzysłowem (`lat":`) nadal go wymaga, a sama nazwa bez separatora nie jest
+    /// kluczem — tekst bez sekretów zostaje nietknięty, także z wielobajtowymi znakami.
+    #[test]
+    fn separator_matching_keeps_quoted_keys_strict_and_text_intact() {
+        let text = "flat : 3, lat list, token przyszedł, Łódź token—ok, password";
+        assert_eq!(redact_keys(text, LOCATION_KEYS), text);
+        assert_eq!(redact_sensitive_info(text), text);
+        assert_eq!(
+            redact_sensitive_info("żółć token  :  ąę🔒 koniec"),
+            "żółć token  :  [REDACTED] koniec"
         );
     }
 

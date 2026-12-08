@@ -172,6 +172,74 @@ pub(crate) async fn unreachable_runtime() -> (CatRuntime, RigId) {
     (runtime, rig_id)
 }
 
+/// Radio, które po pierwszym udanym odczycie stanu traci telemetrię: każdy kolejny `poll`
+/// kończy się błędem, więc sesja przechodzi do `Degraded` (stan `Stale`, auto-reconnect)
+/// i w nim zostaje.
+struct DegradingRig {
+    polls: u32,
+}
+
+impl RigBackend for DegradingRig {
+    fn kind(&self) -> CatBackendKind {
+        CatBackendKind::Kenwood
+    }
+    fn capabilities(&self) -> RigCapabilities {
+        RigCapabilities::all()
+    }
+    fn connect(&mut self) -> BoxFuture<'_, Result<(), RigError>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+    fn poll(&mut self) -> BoxFuture<'_, Result<RigState, RigError>> {
+        self.polls += 1;
+        let result = if self.polls == 1 {
+            Ok(RigState {
+                frequency_hz: 14_074_000,
+                connected: true,
+                ..Default::default()
+            })
+        } else {
+            Err(RigError::NotConnected)
+        };
+        Box::pin(std::future::ready(result))
+    }
+    fn execute<'a>(&'a mut self, _command: &'a RigCommand) -> BoxFuture<'a, Result<(), RigError>> {
+        Box::pin(std::future::ready(Err(RigError::NotConnected)))
+    }
+    fn disconnect(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
+}
+
+/// Runtime z jednym radiem `rig-1`, aktywnym jako RX, którego sesja jest w stanie
+/// `Degraded` (czeka, aż hub to pokaże).
+pub(crate) async fn degraded_runtime() -> (CatRuntime, RigId) {
+    let mut hub = crate::cat::hub::RigHub::new();
+    let rig_id = RigId::new("rig-1").expect("valid rig id");
+    let (service, mut handle) = crate::cat::service::RigService::spawn(
+        rig_id.clone(),
+        Box::new(DegradingRig { polls: 0 }),
+        Duration::from_millis(20),
+    );
+    let worker = tokio::spawn(service.run());
+    handle.attach_join_handle(worker);
+    hub.register_rig(rig_id.clone(), handle)
+        .expect("register test rig");
+    let runtime = CatRuntime::with_hub(hub);
+    runtime.set_active_rx(RigTarget::rig_only(rig_id.clone()));
+    for _ in 0..150 {
+        let degraded = runtime
+            .snapshot()
+            .rigs
+            .get(&rig_id)
+            .is_some_and(|rig| rig.lifecycle == crate::cat::service::RigServiceState::Degraded);
+        if degraded {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    (runtime, rig_id)
+}
+
 /// Runtime z radiami o podanych identyfikatorach; każde [`CountingRig`] ma własny dziennik.
 /// Żadne radio nie jest aktywnym celem.
 pub(crate) async fn counting_station(ids: &[&str]) -> (CatRuntime, Vec<(RigId, CommandLog)>) {
