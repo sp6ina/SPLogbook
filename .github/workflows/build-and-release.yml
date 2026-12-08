@@ -65,6 +65,12 @@ jobs:
           toolchain: 1.99.0
           components: rustfmt, clippy
 
+      # D-35 (#10e): the no-new-C guard runs `cargo metadata --locked --offline`, which needs
+      # every package of Cargo.lock (all target platforms) in the local cache. Fetch them
+      # once from the lockfile before any test; nothing is resolved or updated here.
+      - name: Fetch all locked crates for the offline dependency guards (D-35)
+        run: cargo +1.99.0 fetch --locked
+
       - name: Run unit and security tests
         run: |
           set -o pipefail
@@ -419,6 +425,12 @@ jobs:
           # a floating stable brings new clippy lints and an unpinned release compiler.
           toolchain: 1.99.0
           components: rustfmt, clippy
+
+      # D-35 (#10e): the no-new-C guard runs `cargo metadata --locked --offline`, which needs
+      # every package of Cargo.lock (all target platforms) in the local cache. Fetch them
+      # once from the lockfile before any test; nothing is resolved or updated here.
+      - name: Fetch all locked crates for the offline dependency guards (D-35)
+        run: cargo +1.99.0 fetch --locked
 
       - name: Run unit and security tests
         shell: pwsh

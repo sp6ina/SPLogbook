@@ -6830,8 +6830,11 @@ fn m3_h_deb_integration_guard() {
     );
     assert!(!control.to_lowercase().contains("official debian"));
     assert!(!control.contains("Recommends:"));
+    // Cała linia, niezależnie od zakończeń linii checkoutu (CRLF na runnerze Windows, #10e).
     assert!(
-        control.contains("\nSuggests: libhamlib-utils\n"),
+        control
+            .lines()
+            .any(|line| line == "Suggests: libhamlib-utils"),
         "DEB musi tylko sugerować libhamlib-utils (D-26)"
     );
 
@@ -12533,15 +12536,33 @@ fn v141_hamlib_is_user_supplied_guard() {
             "{script} must reject a bundled Hamlib"
         );
     }
+    // Porównania całych linii: `lines()` zdejmuje `\r\n` i `\n`, więc wynik nie zależy od
+    // `core.autocrlf` checkoutu (CRLF na runnerze Windows, #10e).
     let control = fs::read_to_string("installer/linux/deb/templates/control").unwrap();
-    assert!(control.contains("\nSuggests: libhamlib-utils\n"));
+    assert!(
+        control
+            .lines()
+            .any(|line| line == "Suggests: libhamlib-utils")
+    );
     let depends = control
         .lines()
         .find(|line| line.starts_with("Depends:"))
         .expect("Depends");
     assert!(!depends.contains("hamlib"));
     let spec = fs::read_to_string("installer/linux/rpm/splogbook.spec").unwrap();
-    assert!(spec.contains("\nSuggests:       hamlib\n"));
+    assert!(spec.lines().any(|line| line == "Suggests:       hamlib"));
+    // Ten sam wynik dla checkoutu z CRLF (runner Windows bez `.gitattributes`).
+    let (control_crlf, spec_crlf) = (control.replace('\n', "\r\n"), spec.replace('\n', "\r\n"));
+    assert!(
+        control_crlf
+            .lines()
+            .any(|line| line == "Suggests: libhamlib-utils")
+    );
+    assert!(
+        spec_crlf
+            .lines()
+            .any(|line| line == "Suggests:       hamlib")
+    );
     assert!(!spec.contains("Requires:       hamlib"));
     for template in [
         "installer/linux/deb/templates/LGPL-2.1.txt",

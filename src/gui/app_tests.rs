@@ -9735,11 +9735,20 @@ fn v141_crash_reports_are_offered_previewed_exported_and_dismissed_once() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join(crash_report::CRASHES_SUBDIR);
     std::fs::create_dir_all(&dir).unwrap();
+    let panic_report = dir.join("crash_20261201T100000_000_1_0.log");
     std::fs::write(
-        dir.join("crash_20261201T100000_000_1_0.log"),
+        &panic_report,
         "SPLogbook crash report\nkind: panic\nmessage: boom in the waterfall\n",
     )
     .unwrap();
+    // Raport paniki jest jawnie starszy od sesji (godzina): wynik nie zależy od rozdzielczości
+    // zegara systemu plików (na runnerze CI zapis tuż przed sesją dostawał ten sam czas, #10e).
+    std::fs::File::options()
+        .write(true)
+        .open(&panic_report)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+        .unwrap();
     // Sesja zakończona bez czystego wyjścia: przy kolejnym starcie powstaje raport
     // nieczystego zamknięcia (panika sprzed tej sesji jej nie wyjaśnia).
     drop(crash_report::begin_session(

@@ -1,0 +1,6 @@
+# Linux packaging templates and shell scripts keep LF on every checkout, including
+# Windows runners with core.autocrlf=true (DEB control, RPM spec, desktop files and
+# AppStream metadata are read by Linux tools and by the D-26 guards). `text=auto`
+# leaves binary files (icons) untouched.
+installer/linux/** text=auto eol=lf
+scripts/*.sh text eol=lf

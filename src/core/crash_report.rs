@@ -616,6 +616,43 @@ mod tests {
         assert_eq!(pending_reports(&dir).len(), 1);
     }
 
+    /// Granica `>=` (#10e): raport paniki z tym samym czasem modyfikacji co znacznik sesji
+    /// wyjaśnia tę sesję (bez dubla `unclean_*`), a raport wyraźnie starszy od sesji — nie.
+    /// Czasy ustawione jawnie, w pełnych sekundach (reprezentowalne na każdym systemie plików).
+    #[test]
+    fn v141_panic_report_explains_the_session_from_the_marker_time_on() {
+        use std::time::Duration;
+        fn set_mtime(path: &Path, time: std::time::SystemTime) {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        }
+        let session_start = std::time::UNIX_EPOCH + Duration::from_secs(1_796_000_000);
+        for (panic_time, explained) in [
+            (session_start, true),
+            (session_start + Duration::from_secs(5), true),
+            (session_start - Duration::from_secs(60), false),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join(CRASHES_SUBDIR);
+            let session = begin_session(&dir, identity());
+            let panic = write_report(&dir, PANIC_PREFIX, "20261201T100000_000", "panic").unwrap();
+            set_mtime(session.marker_path(), session_start);
+            set_mtime(&panic, panic_time);
+            drop(session);
+            let next = begin_session(&dir, identity());
+            assert_eq!(
+                next.unclean_report.is_none(),
+                explained,
+                "panic at {panic_time:?}, session from {session_start:?}"
+            );
+            next.end_clean();
+        }
+    }
+
     /// Narzędzie deweloperskie: zapisuje prawdziwy raport paniki tego procesu testowego do
     /// pliku z `SPLOG_CRASH_REPORT_OUT` (sprawdzenie `scripts/symbolize_crash_report.py` na
     /// pliku wykonywalnym testów i jego symbolach).

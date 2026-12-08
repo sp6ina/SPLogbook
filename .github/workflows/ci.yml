@@ -68,6 +68,12 @@ jobs:
           toolchain: 1.99.0
           components: rustfmt, clippy
 
+      # D-35 (#10e): the no-new-C guard runs `cargo metadata --locked --offline`, which needs
+      # every package of Cargo.lock (all target platforms) in the local cache. Fetch them
+      # once from the lockfile before any test; nothing is resolved or updated here.
+      - name: Fetch all locked crates for the offline dependency guards (D-35)
+        run: cargo +1.99.0 fetch --locked
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
