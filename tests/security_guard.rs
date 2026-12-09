@@ -4074,8 +4074,8 @@ fn m3_git_repository_tag_v1_2_0_is_intact_and_no_automated_publishing_scripts_ex
         );
     }
 
-    // 2. Stable release tags: v1.2.0, v1.3.0 and v1.4.0 stay pinned and immutable; v1.4.1 is
-    //    optional until publication and, when present, is the only tag of the 1.4.1 line.
+    // 2. Stable release tags: v1.2.0, v1.3.0, v1.4.0 and v1.4.1 stay pinned and immutable; v1.5.0
+    //    is optional until publication and, when present, is the only tag of the 1.5.0 line.
     assert_stable_release_tags_are_pinned(repo_root);
 
     // 3. Verify no workflow automatically pushes tags or publishes releases on push, and
@@ -4131,10 +4131,15 @@ const PINNED_V1_3_0_COMMIT: &str = "cf7392d81c5f804816dd6617aa0b830035482bdb";
 const PINNED_V1_4_0_TAG_OBJECT: &str = "d1ada6b50bb46cf1bafc54f75c41a7f8f77f1209";
 const PINNED_V1_4_0_COMMIT: &str = "16919a2f8f798d7c6bf3701289200880aa2ff3bf";
 
+/// Previous stable release (published 2026-12-09, tag 2026-12-08): annotated tag object and
+/// peeled commit, pinned in the first commit on dev/1.5.0 after its publication.
+const PINNED_V1_4_1_TAG_OBJECT: &str = "cd86eb18f2525fde9ac1dd260e8088bf4e6eb673";
+const PINNED_V1_4_1_COMMIT: &str = "720c4b70c5c9083aa5ed0ba8001e33427a68451e";
+
 /// Current stable release line. Its tag is created on the final release commit, which
 /// cannot contain the hash of its own future tag, so the tag is not pinned here; the pin
 /// is added in the first commit after the release is published.
-const CURRENT_RELEASE_TAG: &str = "v1.4.1";
+const CURRENT_RELEASE_TAG: &str = "v1.5.0";
 
 fn git_stdout(repo_root: &std::path::Path, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -4213,9 +4218,33 @@ fn assert_stable_release_tags_are_pinned(repo_root: &std::path::Path) {
         "The only tag of the 1.4.0 line must be the stable v1.4.0"
     );
 
-    // v1.4.1: absent before tagging; once tagged it must be the only tag
-    // of the 1.4.1 line and resolve to a commit of this repository.
-    let line_tags = git_stdout(repo_root, &["tag", "-l", "*1.4.1*"]);
+    // v1.4.1: published stable release, pinned like v1.4.0.
+    let peeled = git_stdout(repo_root, &["rev-parse", "v1.4.1^{commit}"]);
+    assert_eq!(
+        peeled, PINNED_V1_4_1_COMMIT,
+        "Tag v1.4.1 must stay immutable and point to commit {PINNED_V1_4_1_COMMIT}"
+    );
+    let kind = git_stdout(repo_root, &["cat-file", "-t", "refs/tags/v1.4.1"]);
+    assert_eq!(kind, "tag", "Tag v1.4.1 must remain an annotated tag");
+    let object = git_stdout(repo_root, &["rev-parse", "refs/tags/v1.4.1"]);
+    assert_eq!(
+        object, PINNED_V1_4_1_TAG_OBJECT,
+        "Tag v1.4.1 object SHA must be {PINNED_V1_4_1_TAG_OBJECT}"
+    );
+    let previous_line = git_stdout(repo_root, &["tag", "-l", "*1.4.1*"]);
+    assert_eq!(
+        previous_line
+            .lines()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>(),
+        vec!["v1.4.1"],
+        "The only tag of the 1.4.1 line must be the stable v1.4.1"
+    );
+
+    // v1.5.0: absent before tagging; once tagged it must be the only tag
+    // of the 1.5.0 line and resolve to a commit of this repository.
+    let line_tags = git_stdout(repo_root, &["tag", "-l", "*1.5.0*"]);
     let line_tags: Vec<&str> = line_tags
         .lines()
         .map(str::trim)
@@ -4227,7 +4256,7 @@ fn assert_stable_release_tags_are_pinned(repo_root: &std::path::Path) {
     assert_eq!(
         line_tags,
         vec![CURRENT_RELEASE_TAG],
-        "The only tag of the 1.4.1 line may be the stable {CURRENT_RELEASE_TAG}"
+        "The only tag of the 1.5.0 line may be the stable {CURRENT_RELEASE_TAG}"
     );
     let commit = git_stdout(
         repo_root,
