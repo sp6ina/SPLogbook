@@ -343,13 +343,29 @@ pub struct SessionStart {
     /// Raport nieczystego zamknięcia poprzedniej sesji (jeśli powstał).
     pub unclean_report: Option<PathBuf>,
     marker: PathBuf,
+    /// Wyłączna blokada pliku znacznika trzymana przez właściciela sesji (`None`, gdy blokadę
+    /// trzymała już inna działająca instancja albo otwarcie pliku nie powiodło się — w takim
+    /// przypadku ta instancja nie zmienia ani nie usuwa znacznika przy wyjściu).
+    lock_file: Option<std::fs::File>,
 }
 
 impl SessionStart {
-    /// Czyste zamknięcie: usuwa znacznik sesji. Nie jest wołane przy panice (`abort`) ani
-    /// przy zabiciu procesu, więc znacznik zostaje dla następnego startu.
+    /// Czy ta instancja jest właścicielem znacznika sesji (utrzymała wyłączną blokadę pliku).
+    pub fn is_owner(&self) -> bool {
+        self.lock_file.is_some()
+    }
+
+    /// Czyste zamknięcie: opróżnia i usuwa znacznik sesji, jeśli ta instancja jest jego
+    /// właścicielem. Nie jest wołane przy panice (`abort`) ani przy zabiciu procesu, więc
+    /// niepusty znacznik zostaje dla następnego startu po zwolnieniu blokady przez system.
     pub fn end_clean(self) {
-        let _ = std::fs::remove_file(&self.marker);
+        if let Some(file) = self.lock_file {
+            // Plik jest opróżniany pod blokadą przed usunięciem i zamknięciem uchwytu,
+            // więc równoległy start nigdy nie uzna czystego wyjścia za awarię.
+            let _ = file.set_len(0);
+            let _ = std::fs::remove_file(&self.marker);
+            drop(file);
+        }
     }
 
     pub fn marker_path(&self) -> &Path {
@@ -357,51 +373,85 @@ impl SessionStart {
     }
 }
 
-/// Rozpoczyna sesję: wykrywa nieczyste zamknięcie poprzedniej (pozostały znacznik bez
+/// Rozpoczyna sesję: zakłada nieblokującą wyłączną blokadę na znaczniku `session_active`
+/// (LOW-01), wykrywa nieczyste zamknięcie poprzedniej (pozostały niepusty znacznik bez
 /// świeższego `crash_*.log`), zapisuje nowy znacznik i stosuje retencję.
+///
+/// Jeśli blokadę trzyma już inna żywa instancja aplikacji, nie generuje fałszywego raportu
+/// `unclean_*.log` i nie narusza jej znacznika.
 pub fn begin_session(dir: &Path, identity: &BuildIdentity) -> SessionStart {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
     let marker = dir.join(SESSION_MARKER_FILE);
     let mut unclean_report = None;
-    if let Ok(previous) = std::fs::read_to_string(&marker) {
-        let marker_time = std::fs::metadata(&marker).and_then(|m| m.modified()).ok();
-        let explained_by_panic = marker_time.is_some_and(|since| {
-            all_reports(dir).iter().any(|(name, path)| {
-                name.starts_with(PANIC_PREFIX)
-                    && std::fs::metadata(path)
-                        .and_then(|m| m.modified())
-                        .is_ok_and(|t| t >= since)
-            })
-        });
-        if !explained_by_panic {
-            let (time, stamp) = now_utc();
-            let mut report = String::new();
-            let _ = writeln!(report, "SPLogbook crash report");
-            let _ = writeln!(report, "kind: unclean_shutdown");
-            write_identity(&mut report, identity, &time);
-            let _ = writeln!(
-                report,
-                "details: the previous session ended without a clean exit and without a \
-                 panic report (e.g. the process was killed, ran out of memory or crashed \
-                 outside Rust)."
-            );
-            let _ = writeln!(report, "previous_session:");
-            for line in previous.lines() {
-                let _ = writeln!(report, "  {line}");
+    let mut lock_file = None;
+
+    if std::fs::create_dir_all(dir).is_ok()
+        && let Ok(mut file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&marker)
+    {
+        match file.try_lock() {
+            Ok(()) => {
+                // Odczyt poprzedniej treści i czasu modyfikacji przed nadpisaniem znacznika.
+                let marker_time = file.metadata().and_then(|m| m.modified()).ok();
+                let mut previous = String::new();
+                let _ = file.read_to_string(&mut previous);
+                if !previous.trim().is_empty() {
+                    let explained_by_panic = marker_time.is_some_and(|since| {
+                        all_reports(dir).iter().any(|(name, path)| {
+                            name.starts_with(PANIC_PREFIX)
+                                && std::fs::metadata(path)
+                                    .and_then(|m| m.modified())
+                                    .is_ok_and(|t| t >= since)
+                        })
+                    });
+                    if !explained_by_panic {
+                        let (time, stamp) = now_utc();
+                        let mut report = String::new();
+                        let _ = writeln!(report, "SPLogbook crash report");
+                        let _ = writeln!(report, "kind: unclean_shutdown");
+                        write_identity(&mut report, identity, &time);
+                        let _ = writeln!(
+                            report,
+                            "details: the previous session ended without a clean exit and without a \
+                             panic report (e.g. the process was killed, ran out of memory or crashed \
+                             outside Rust)."
+                        );
+                        let _ = writeln!(report, "previous_session:");
+                        for line in previous.lines() {
+                            let _ = writeln!(report, "  {line}");
+                        }
+                        unclean_report = write_report(dir, UNCLEAN_PREFIX, &stamp, &report).ok();
+                    }
+                }
+
+                let (time, _) = now_utc();
+                let mut content = String::new();
+                write_identity(&mut content, identity, &time);
+                let _ = writeln!(content, "pid: {}", std::process::id());
+                if file.seek(SeekFrom::Start(0)).is_ok() && file.set_len(0).is_ok() {
+                    let _ = file.write_all(content.as_bytes());
+                    let _ = file.flush();
+                }
+                lock_file = Some(file);
             }
-            unclean_report = write_report(dir, UNCLEAN_PREFIX, &stamp, &report).ok();
+            Err(std::fs::TryLockError::WouldBlock | std::fs::TryLockError::Error(_)) => {
+                // LOW-01: inna żywa instancja trzyma blokadę znacznika sesji (albo system plików
+                // nie obsługuje blokad / zgłosił błąd I/O). Nie emitujemy fałszywego raportu
+                // nieczystego zamknięcia i nie ruszamy znacznika.
+            }
         }
     }
-    let (time, _) = now_utc();
-    let mut content = String::new();
-    write_identity(&mut content, identity, &time);
-    let _ = writeln!(content, "pid: {}", std::process::id());
-    if std::fs::create_dir_all(dir).is_ok() {
-        let _ = std::fs::write(&marker, content);
-    }
+
     enforce_retention(dir, MAX_KEPT_REPORTS);
     SessionStart {
         unclean_report,
         marker,
+        lock_file,
     }
 }
 
@@ -712,5 +762,146 @@ mod tests {
         );
         assert_eq!(details.anchor_address, anchor_address());
         assert_ne!(details.backtrace, "");
+    }
+
+    /// Audyt LOW-01: druga równoległa instancja przy żywej pierwszej nie emituje fałszywego
+    /// `unclean_*.log`, nie psuje znacznika pierwszej i nie usuwa go przy swoim czystym wyjściu.
+    #[test]
+    fn v150_low01_concurrent_instance_does_not_emit_false_unclean_report_or_corrupt_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(CRASHES_SUBDIR);
+
+        let first = begin_session(&dir, identity());
+        assert!(first.is_owner(), "first instance owns the session lock");
+        assert!(first.unclean_report.is_none());
+        assert!(first.marker_path().exists());
+
+        // Druga równoległa instancja: brak fałszywego alarmu i brak przejęcia znacznika.
+        let second = begin_session(&dir, identity());
+        assert!(
+            !second.is_owner(),
+            "second concurrent instance must not steal the session lock"
+        );
+        assert!(
+            second.unclean_report.is_none(),
+            "concurrent instance must not emit a false unclean_*.log"
+        );
+        assert_eq!(pending_reports(&dir), []);
+
+        // Czyste zamknięcie drugiej instancji nie może usunąć znacznika pierwszej.
+        second.end_clean();
+        assert!(
+            first.marker_path().exists(),
+            "closing the second instance must preserve the first instance's marker"
+        );
+        assert_eq!(pending_reports(&dir), []);
+
+        // Czyste zamknięcie pierwszej instancji usuwa znacznik; kolejny start jest czysty.
+        first.end_clean();
+        assert!(!dir.join(SESSION_MARKER_FILE).exists());
+        let third = begin_session(&dir, identity());
+        assert!(third.is_owner());
+        assert!(third.unclean_report.is_none());
+        assert_eq!(pending_reports(&dir), []);
+        third.end_clean();
+    }
+
+    /// Audyt LOW-01: jeśli pierwsza instancja zginie (brak `end_clean`, jak przy `SIGKILL`)
+    /// po tym, jak druga równoległa instancja już wyszła, następny start nadal wykrywa awarię.
+    #[test]
+    fn v150_low01_crash_after_concurrent_instance_still_detects_unclean_shutdown() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(CRASHES_SUBDIR);
+
+        let first = begin_session(&dir, identity());
+        assert!(first.is_owner());
+        let second = begin_session(&dir, identity());
+        assert!(!second.is_owner());
+        assert!(second.unclean_report.is_none());
+        second.end_clean();
+
+        // Zabicie pierwszej instancji: uchwyt pliku znika (system zwalnia blokadę), znacznik zostaje.
+        drop(first);
+
+        let next = begin_session(&dir, identity());
+        assert!(next.is_owner());
+        let report = next
+            .unclean_report
+            .clone()
+            .expect("unclean shutdown of the first instance must still be detected");
+        let text = std::fs::read_to_string(&report).unwrap();
+        assert!(text.contains("kind: unclean_shutdown"), "{text}");
+        assert!(text.contains("previous_session:"), "{text}");
+        assert!(
+            text.contains(&format!("pid: {}", std::process::id())),
+            "{text}"
+        );
+        assert_eq!(pending_reports(&dir).len(), 1);
+        next.end_clean();
+    }
+
+    /// Audyt LOW-01: pozostawiony, niezablokowany znacznik z martwym PID z poprzedniej sesji
+    /// (np. po `SIGKILL` lub restarcie) nadal generuje raport `unclean_*.log`.
+    #[test]
+    fn v150_low01_stale_marker_from_dead_pid_is_detected_as_unclean_shutdown() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(CRASHES_SUBDIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stale_marker = dir.join(SESSION_MARKER_FILE);
+        std::fs::write(
+            &stale_marker,
+            "format: 1\ntime_utc: 2026-12-09T10:00:00.000Z\nversion: 1.4.1\npid: 999999999\n",
+        )
+        .unwrap();
+
+        let next = begin_session(&dir, identity());
+        assert!(next.is_owner());
+        let report = next
+            .unclean_report
+            .clone()
+            .expect("stale marker from dead PID must produce unclean_*.log");
+        let text = std::fs::read_to_string(&report).unwrap();
+        assert!(text.contains("kind: unclean_shutdown"), "{text}");
+        assert!(text.contains("pid: 999999999"), "{text}");
+        assert_eq!(pending_reports(&dir).len(), 1);
+        next.end_clean();
+    }
+
+    /// Audyt LOW-01: dwa wątki startujące jednocześnie na tym samym katalogu nie wywołują
+    /// fałszywego raportu, a dokładnie jeden z nich zostaje właścicielem znacznika.
+    #[test]
+    fn v150_low01_parallel_starts_never_emit_false_unclean_reports() {
+        for _ in 0..20 {
+            let root = tempfile::tempdir().unwrap();
+            let dir = std::sync::Arc::new(root.path().join(CRASHES_SUBDIR));
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let dir = std::sync::Arc::clone(&dir);
+                    let barrier = std::sync::Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        let session = begin_session(&dir, identity());
+                        assert!(
+                            session.unclean_report.is_none(),
+                            "parallel start must not emit a false unclean report"
+                        );
+                        let owned = session.is_owner();
+                        // Utrzymujemy sesję przez chwilę równolegle, żeby drugi wątek zobaczył
+                        // aktywną blokadę, a następnie zamykamy czysto.
+                        barrier.wait();
+                        session.end_clean();
+                        owned
+                    })
+                })
+                .collect();
+            let owners: usize = handles
+                .into_iter()
+                .map(|h| usize::from(h.join().unwrap()))
+                .sum();
+            assert_eq!(owners, 1, "exactly one parallel start owns the session");
+            assert_eq!(pending_reports(&dir), []);
+            assert!(!dir.join(SESSION_MARKER_FILE).exists());
+        }
     }
 }

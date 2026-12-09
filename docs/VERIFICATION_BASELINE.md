@@ -4,8 +4,8 @@ Single source of truth for verified test counters and dependency-audit state. Co
 only here; every other document links to this file. Never update a counter without a real
 measurement, and always record the measurement date.
 
-**Data pomiaru:** 2026-11-30 (ostatni pomiar: STAGE-V140-S17D-ZIP — rozpakowanie ZIP aktualizacji Windows w procesie, po Etapie 6 F-05…F-08, na gałęzi `release/1.4.0`; komenda kanoniczna z §1 z filtrem hosta, `--no-fail-fast`)
-**Środowisko:** Windows 10/11 x86_64, `rustc 1.99.0`, `cargo 1.99.0`, `-j 1`
+**Data pomiaru:** 2026-12-09 (ostatni pomiar: `v1.5.0` Bramka `#0` na gałęzi `dev/1.5.0` — po domknięciu `v1.4.1` i 7 porządków otwierających `v1.5.0`; pełny przebieg bez filtra, `--locked --no-fail-fast`)
+**Środowisko:** Fedora Linux x86_64, `rustc 1.99.0`, `cargo 1.99.0`
 **HEAD pomiaru:** commit zawierający ten plik (`git log -1 --format=%H`)
 
 ---
@@ -13,56 +13,60 @@ measurement, and always record the measurement date.
 ## 1. Canonical counting command
 
 ```
-cargo test --workspace --all-targets -j 1 -- --skip powershell_real_execution_full_cycle_success
+cargo +1.99.0 test --locked --workspace --all-targets --no-fail-fast
 ```
 
 - Registered = the number of tests reported by `cargo test --workspace --all-targets -- --list`.
 - Executed = tests that ran (registered minus ignored minus filtered).
-- Filtered = tests excluded on this host only; in CI nothing is filtered.
-- Ignored = tests whose bodies are not run. All 10 are hardware-in-the-loop tests in
-  `tests/cat_native_7.rs` marked `#[ignore = "hardware-in-the-loop"]`.
+- Filtered = tests excluded on a restricted host only (`0` on Linux and in CI; on an interactive
+  Windows sandbox the host-limited test `windows_helper_test::powershell_real_execution_full_cycle_success`
+  may be skipped with `-- --skip powershell_real_execution_full_cycle_success`, giving `1`).
+- Ignored = tests whose bodies are not run (**11** total):
+  - **10** hardware-in-the-loop tests in `tests/cat_native_7.rs` marked `#[ignore = "hardware-in-the-loop"]`;
+  - **1** manual developer tool test in `src/core/crash_report.rs`
+    (`core::crash_report::tests::write_real_crash_report_for_the_symbolizer`, added in `v1.4.1` gate `#8`)
+    marked `#[ignore = "manual: writes a real crash report for scripts/symbolize_crash_report.py"]`.
 
 ## 2. Workspace counters
 
 | Metric | Value |
 |---|---|
-| TOTAL REGISTERED TESTS: | 4158 |
-| TOTAL EXECUTED TESTS: | 4147 |
-| TOTAL PASSED TESTS: | 4147 |
+| TOTAL REGISTERED TESTS: | 4453 |
+| TOTAL EXECUTED TESTS: | 4442 |
+| TOTAL PASSED TESTS: | 4442 |
 | TOTAL FAILED TESTS: | 0 |
-| TOTAL IGNORED TESTS: | 10 |
+| TOTAL IGNORED TESTS: | 11 |
 | HIL IGNORED TESTS: | 10 |
-| TOTAL FILTERED TESTS: | 1 |
+| MANUAL TOOL IGNORED TESTS: | 1 |
+| TOTAL FILTERED TESTS: | 0 |
 | Doc-tests | 0 |
-| Test binaries | 40 |
+| Test binaries | 43 |
 
-The host-limited test `windows_helper_test::powershell_real_execution_full_cycle_success` can
-block on a Windows security prompt in an interactive sandbox, so the canonical command filters
-it on such hosts. The 1.4.0 measurement ran it unfiltered and it passed; CI never filters it.
-In the Stage 6 run (2026-11-30) it passed after 14 285 s on this interactive host (the test
-starts the real `SPLogbook.exe`; the cause of the wait was not isolated). The following
-S17D-ZIP measurement therefore used the canonical filter (1 filtered test); CI runs it
-unfiltered.
+On Fedora Linux and in CI the full workspace runs unfiltered (`TOTAL FILTERED TESTS: 0`, including
+all 34 tests in `windows_helper_test`). On interactive Windows sandboxes where
+`windows_helper_test::powershell_real_execution_full_cycle_success` can block on a Windows security
+prompt, that single test may still be skipped locally (`filtered <= 1`); CI never filters it.
 
 ## 3. Per-suite counters
 
 | Suite | Value |
 |---|---|
-| `security_guard` (incl. `chrono_replacement_*`, `f20r4_*`, `p1_f21_*`, F-18/eQSL/F-06 rules, ADR-72 release guards, in-process Windows ZIP extraction) | 217 / 217 |
+| `security_guard` (incl. `chrono_replacement_*`, `f20r4_*`, `p1_f21_*`, F-18/eQSL/F-06 rules, ADR-72 release guards, D-36 crash/symbol guards, `v1.5.0` gate `#0` hygiene guards) | 225 / 225 |
+| `architecture_guard` (`.lock()` ratchet, D-29 module boundaries, D-35 no-new-C) | 19 / 19 |
 | `p1_f20_upload_selection` | 29 / 29 |
-| `p1_f20r_recovery` / `p1_f20r_sent_dates` / `p1_f20r_credential_safety` | 31 / 31, 21 / 21, 13 / 13 |
-| library unit tests (`--lib`) | 2803 / 2803 |
-| `p1_f21_cabrillo_export` | 4 / 4 |
+| `p1_f20r_recovery` / `p1_f20r_sent_dates` / `p1_f20r_credential_safety` | 31 / 31, 21 / 21, 14 / 14 |
+| library unit tests (`--lib`) | 3024 executed / 3024 passed (+1 manual `#[ignore]` symbolizer helper; 3025 registered) |
+| `p1_f21_cabrillo_export` | 9 / 9 |
 | `p1_f19_award_references` | 51 / 51 |
 | `p1_f16_logbook_pagination` | 55 / 55 |
 | pagination model (`gui::pagination`, lib) | 23 / 23 |
-| logbook pagination state (`gui::state::log_view`, lib) | 6 / 6 |
-| `p1_f17_ptt_gating` | 31 / 31 |
+| logbook pagination state (`gui::state::log_view`, lib) | 11 / 11 |
+| `p1_f17_ptt_gating` | 32 / 32 |
 | `cat_f14_fail_safe` | 21 / 21 |
 | `cat_f15_independent_evidence` | 9 / 9 |
-| `protocol_conformance` | 11 / 11 |
+| `protocol_conformance` | 23 / 23 |
 | `cat_018_kenwood_conformance` | 22 / 22 |
-| `cat_019_flrig_conformance` | 19 / 19 |
+| `cat_019_flrig_conformance` | 22 / 22 |
 | `linux_flatpak_packaging_test` | 29 / 29 |
 | `linux_xdg_data_preservation_test` | 7 / 7 |
 | `process_environment_isolation_test` | 12 / 12 |
@@ -72,16 +76,19 @@ unfiltered.
 | `linux_appimage_packaging_test` | 14 / 14 |
 | `linux_portable_tar_gz_test` | 7 / 7 |
 | `linux_multi_distribution_compatibility_test` | 5 / 5 |
-| `splogbook-updater` unit tests | 5 / 5 |
-| `windows_helper_test` | 33 / 33 executed (+1 host-filtered; 34 registered; 34 / 34 unfiltered in the Stage 6 run) |
-| `portable_update_archive_e2e` (S17d, F-09; the real-archive test is opt-in and reports NOT REQUESTED locally) | 13 / 13 |
+| `splogbook-updater` unit tests | 7 / 7 |
+| `windows_helper_test` | 34 / 34 (unfiltered on Fedora Linux and in CI) |
+| `portable_update_archive_e2e` (S17d, F-09; the real-archive test is opt-in and reports NOT REQUESTED locally) | 14 / 14 |
 | `windows_inno_setup_test` | 18 / 18 |
-| `windows_msi_test` | 21 / 21 |
+| `windows_msi_test` | 22 / 22 |
 | `inno_user_data_safety_test` | 8 / 8 |
 | `msi_user_data_safety_test` | 6 / 6 |
-| `cat_native_6a` / `cat_native_6b` / `cat_native_7` | 165 / 99 / 307 registered (297 executed + 10 `#[ignore]`) |
-| `i18n_guard` | 19 / 19 |
-| `theme_guard` | 1 / 1 |
+| `cat_native_6a` / `cat_native_6b` / `cat_native_7` | 167 / 99 / 307 registered (297 executed + 10 `#[ignore]` HIL) |
+| `i18n_guard` | 20 / 20 |
+| `theme_guard` | 3 / 3 |
+| `version_order_test` (D-01) | 10 / 10 |
+| `perf_v141_baseline` (contract tests; benchmark is opt-in) | 5 / 5 |
+| `scale_v140_data_layer` / `scp_correction_perf` | 1 / 1, 1 / 1 |
 
 ## 4. Static checks
 
@@ -98,9 +105,9 @@ unfiltered.
 | Metric | Value |
 |---|---|
 | `cargo audit` | **EXIT 0 — 0 vulnerabilities** |
-| Advisory database size at measurement | 1560 advisories (cached database, re-checked 2026-11-30 with `--no-fetch`) |
-| Packages scanned | 663 crate dependencies |
-| Command | `cargo audit --deny warnings --no-yanked --ignore …` (the explicit baseline in `.github/workflows/ci.yml`); the local re-measurement used `--no-fetch` against the cached database because this host cannot write the advisory-db lock file, CI always fetches |
+| Advisory database size at measurement | 1630 advisories (fetched live 2026-12-09 on Fedora Linux) |
+| Packages scanned | 663 crate dependencies (662 crates.io + `splogbook`) |
+| Command | `cargo audit --deny warnings --no-yanked --ignore …` (the explicit baseline in `.github/workflows/ci.yml`) |
 | Approved ignores | 7 (`unmaintained` / `yanked` transitive entries only) |
 | New `--ignore` entries in this measurement | none |
 | Offline re-check | `cargo audit --no-fetch …` reuses the cached advisory database and is useful when the environment forbids writing the advisory-db lock file; CI always fetches |

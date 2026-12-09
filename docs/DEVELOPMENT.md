@@ -36,7 +36,7 @@ cargo build --release            # target/release/SPLogbook
 Linux build dependencies (Debian/Ubuntu naming): `pkg-config`, `libasound2-dev`,
 `libx11-dev`, `libxcursor-dev`, `libxrandr-dev`, `libxi-dev`, `libxkbcommon-dev`,
 `libxkbcommon-x11-dev`, `libgl1-mesa-dev`, `libfontconfig1-dev`, `libwayland-dev`,
-`libgtk-3-dev`, `libusb-1.0-0-dev`, `libudev-dev`.
+`libgtk-3-dev`, `libudev-dev`.
 
 Three binaries are produced:
 

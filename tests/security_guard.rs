@@ -1914,6 +1914,7 @@ fn documentation_test_counts_match_canonical_workspace_counts() {
     let executed = extract_val("TOTAL EXECUTED TESTS");
     let ignored = extract_val("TOTAL IGNORED TESTS");
     let hil = extract_val("HIL IGNORED TESTS");
+    let manual_tool = extract_val("MANUAL TOOL IGNORED TESTS");
     let filtered = extract_val("TOTAL FILTERED TESTS");
 
     assert_eq!(executed, passed);
@@ -1923,12 +1924,27 @@ fn documentation_test_counts_match_canonical_workspace_counts() {
         "Każdy zarejestrowany test musi być wykonany, ignorowany albo jawnie przefiltrowany"
     );
     assert_eq!(
-        ignored, hil,
-        "Wszystkie ignorowane testy muszą być testami HIL"
+        hil, 10,
+        "Liczba testów HIL nie może się zmienić bez nowej bramki HIL"
     );
     assert_eq!(
-        ignored, 10,
-        "Liczba testów HIL nie może się zmienić bez nowej bramki HIL"
+        manual_tool, 1,
+        "Dokładnie jeden ręczny test narzędzia symbolizacji (write_real_crash_report_for_the_symbolizer)"
+    );
+    assert_eq!(
+        ignored,
+        hil + manual_tool,
+        "Wszystkie ignorowane testy muszą składać się wyłącznie z 10 HIL + 1 ręcznego narzędzia symbolizacji"
+    );
+    let crash_report_src = fs::read_to_string("src/core/crash_report.rs")
+        .expect("src/core/crash_report.rs must exist");
+    assert_eq!(
+        crash_report_src
+            .lines()
+            .filter(|line| line.trim_start().starts_with("#[ignore"))
+            .count(),
+        manual_tool,
+        "src/core/crash_report.rs must contain exactly {manual_tool} manual #[ignore] test"
     );
     assert!(
         filtered <= 1,
@@ -12770,6 +12786,7 @@ fn v141_local_crash_reports_guard() {
         "LOCATION_KEYS",
         ".create_new(true)",
         "IN_HOOK",
+        ".try_lock()",
     ] {
         assert!(
             production.contains(required),
@@ -12841,7 +12858,56 @@ fn v141_local_crash_reports_guard() {
         !workflow.contains("-*.map"),
         "#10f: Cargo 1.99 does not add a hash to binary names in deps\\"
     );
-    // Symbole nigdy nie trafiają do wydania.
+    // Symbole nigdy nie trafiają do wydania ani do katalogu roboczego joba `publish-release`
+    // (v1.5.0 #0: jawna lista 6 dozwolonych artefaktów zamiast pobierania wszystkiego).
+    let publish_job = workflow
+        .split("\n  publish-release:\n")
+        .nth(1)
+        .expect("publish-release job");
+    assert!(
+        !publish_job.contains("Download all artifacts"),
+        "publish-release must not download all artifacts indiscriminately"
+    );
+    let mut downloaded_names: Vec<String> = Vec::new();
+    let publish_lines: Vec<&str> = publish_job.lines().collect();
+    for (idx, line) in publish_lines.iter().enumerate() {
+        if !line.contains("uses: actions/download-artifact@") {
+            continue;
+        }
+        let step_block: Vec<&str> = publish_lines
+            .iter()
+            .skip(idx + 1)
+            .take_while(|next| !next.trim_start().starts_with("- name:"))
+            .copied()
+            .collect();
+        let name = step_block
+            .iter()
+            .find_map(|l| l.trim().strip_prefix("name:").map(str::trim))
+            .unwrap_or_else(|| {
+                panic!(
+                    "every download-artifact step in publish-release must set an explicit `name:` (near line {})",
+                    idx + 1
+                )
+            });
+        assert!(
+            !name.contains("symbols"),
+            "publish-release must never download symbol artifacts: `{name}`"
+        );
+        downloaded_names.push(name.to_string());
+    }
+    assert_eq!(
+        downloaded_names,
+        vec![
+            "SPLogbook-Linux-x86_64",
+            "SPLogbook-Windows-x64",
+            "SPLogbook-Linux-x86_64-appimage",
+            "SPLogbook-Linux-amd64-deb",
+            "SPLogbook-Linux-x86_64-rpm",
+            "SPLogbook-Linux-x86_64-flatpak",
+        ],
+        "publish-release must download strictly the six allowed release artifacts"
+    );
+
     let files = workflow
         .split("files: |")
         .nth(1)
@@ -12858,6 +12924,61 @@ fn v141_local_crash_reports_guard() {
     assert!(
         std::path::Path::new("scripts/symbolize_crash_report.py").exists(),
         "offline symbolization script"
+    );
+}
+
+/// v1.5.0 #0: pakiety budowania `libusb-1.0-0-dev` usunięte z workflowów i dokumentacji budowy
+/// oraz krok testów Windows w `build-and-release.yml` przerywa się natychmiast (`$LASTEXITCODE`)
+/// po każdym pośrednim poleceniu `cargo`.
+#[test]
+fn v150_gate0_ci_hygiene_libusb_and_windows_fail_fast_guard() {
+    for path in [
+        ".github/workflows/ci.yml",
+        ".github/workflows/build-and-release.yml",
+        ".github/workflows/perf-nightly.yml",
+        "docs/DEVELOPMENT.md",
+        "README.md",
+    ] {
+        let content = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+        assert!(
+            !content.contains("libusb-1.0-0-dev"),
+            "{path} must not request build-time `libusb-1.0-0-dev` (removed in v1.5.0 #0)"
+        );
+    }
+
+    let workflow = fs::read_to_string(".github/workflows/build-and-release.yml")
+        .unwrap()
+        .replace("\r\n", "\n");
+    let build_windows_job = workflow
+        .split("\n  build-windows:\n")
+        .nth(1)
+        .expect("build-windows job");
+    let win_tests_step = build_windows_job
+        .split("- name: Run unit and security tests\n")
+        .nth(1)
+        .expect("Windows Run unit and security tests step")
+        .split("\n      - name:")
+        .next()
+        .unwrap();
+    assert!(
+        win_tests_step.contains("shell: pwsh"),
+        "Windows test step uses pwsh"
+    );
+    let lines: Vec<&str> = win_tests_step.lines().map(str::trim).collect();
+    let mut cargo_count = 0usize;
+    for (idx, line) in lines.iter().enumerate() {
+        if line.starts_with("cargo ") {
+            cargo_count += 1;
+            let next = lines.get(idx + 1).copied().unwrap_or("");
+            assert_eq!(
+                next, "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+                "Windows pwsh step must check $LASTEXITCODE immediately after `{line}`"
+            );
+        }
+    }
+    assert!(
+        cargo_count >= 9,
+        "expected all Windows cargo commands to be guarded, found {cargo_count}"
     );
 }
 
