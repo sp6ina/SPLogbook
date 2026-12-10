@@ -83,26 +83,23 @@ pub fn render_awards_matrix_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
         ui.separator();
 
-        let awards = app
-            .services
-            .awards_engine
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        match app.gui.windows.awards_matrix_tab {
-            0 => render_tab_dxcc(app, ui, &awards, lang),
-            1 => render_tab_waz(ui, &awards, lang),
-            2 => render_tab_was(ui, &awards, lang),
-            3 => render_tab_wac(ui, &awards, lang),
-            5 => render_tab_sp_dx(ui, &awards, lang),
-            6 => render_tab_wae(ui, &awards, lang),
-            _ => render_tab_other(
-                &mut app.gui.windows.awards_other_subtab,
-                &mut app.gui.windows.awards_other_search,
-                ui,
-                &awards,
-                lang,
-            ),
+        if app.gui.windows.awards_matrix_tab == 4 {
+            // Zakładka „Inne” sama bierze krótką blokadę dyplomów i czyta wiersze bez niej.
+            render_tab_other(app, ui, lang);
+        } else {
+            let awards = app
+                .services
+                .awards_engine
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match app.gui.windows.awards_matrix_tab {
+                0 => render_tab_dxcc(app, ui, &awards, lang),
+                1 => render_tab_waz(ui, &awards, lang),
+                2 => render_tab_was(ui, &awards, lang),
+                3 => render_tab_wac(ui, &awards, lang),
+                5 => render_tab_sp_dx(ui, &awards, lang),
+                _ => render_tab_wae(ui, &awards, lang),
+            }
         }
 
         ui.separator();
@@ -134,8 +131,8 @@ fn render_tab_dxcc(
     lang: Language,
 ) {
     let palette = ui.palette();
-    let worked_dxcc = awards.worked_dxcc_all.len();
-    let conf_dxcc = awards.confirmed_dxcc.len();
+    let worked_dxcc = awards.worked_dxcc_all().len();
+    let conf_dxcc = awards.confirmed_dxcc().len();
     // H-17: statystyki dyplomów zawsze z pełnego dziennika, także przy aktywnym filtrze.
     let total_qsos = app.journal_len();
 
@@ -166,7 +163,7 @@ fn render_tab_dxcc(
                 "{}: {}",
                 tr(key::AWARDS_SLOTS_LABEL, lang),
                 Msg::new(key::AWARDS_BAND_SLOTS_COUNT)
-                    .arg("count", awards.worked_dxcc_band.len())
+                    .arg("count", awards.worked_dxcc_band().len())
                     .text(lang)
             ));
         });
@@ -240,8 +237,8 @@ fn render_tab_dxcc(
 
 fn render_tab_waz(ui: &mut egui::Ui, awards: &crate::core::awards::AwardsEngine, lang: Language) {
     let palette = ui.palette();
-    let worked_count = awards.worked_waz.len();
-    let conf_count = awards.confirmed_waz.len();
+    let worked_count = awards.worked_waz().len();
+    let conf_count = awards.confirmed_waz().len();
 
     ui.horizontal(|ui| {
         ui.group(|ui| {
@@ -271,8 +268,8 @@ fn render_tab_waz(ui: &mut egui::Ui, awards: &crate::core::awards::AwardsEngine,
             .spacing([10.0, 8.0])
             .show(ui, |ui| {
                 for zone in 1..=40 {
-                    let is_conf = awards.confirmed_waz.contains(&zone);
-                    let is_wrk = awards.worked_waz.contains(&zone);
+                    let is_conf = awards.confirmed_waz().contains(&zone);
+                    let is_wrk = awards.worked_waz().contains(&zone);
 
                     let (color, mark) = if is_conf {
                         (palette.success, "✓")
@@ -303,8 +300,8 @@ fn render_tab_waz(ui: &mut egui::Ui, awards: &crate::core::awards::AwardsEngine,
 
 fn render_tab_was(ui: &mut egui::Ui, awards: &crate::core::awards::AwardsEngine, lang: Language) {
     let palette = ui.palette();
-    let worked_count = awards.worked_was.len();
-    let conf_count = awards.confirmed_was.len();
+    let worked_count = awards.worked_was().len();
+    let conf_count = awards.confirmed_was().len();
 
     ui.horizontal(|ui| {
         ui.group(|ui| {
@@ -334,8 +331,8 @@ fn render_tab_was(ui: &mut egui::Ui, awards: &crate::core::awards::AwardsEngine,
             .spacing([10.0, 8.0])
             .show(ui, |ui| {
                 for (idx, st) in US_STATES.iter().enumerate() {
-                    let is_conf = awards.confirmed_was.contains(*st);
-                    let is_wrk = awards.worked_was.contains(*st);
+                    let is_conf = awards.confirmed_was().contains(*st);
+                    let is_wrk = awards.worked_was().contains(*st);
 
                     let (color, mark) = if is_conf {
                         (palette.success, "✓")
@@ -362,8 +359,8 @@ fn render_tab_was(ui: &mut egui::Ui, awards: &crate::core::awards::AwardsEngine,
 
 fn render_tab_wac(ui: &mut egui::Ui, awards: &crate::core::awards::AwardsEngine, lang: Language) {
     let palette = ui.palette();
-    let worked_count = awards.worked_wac.len();
-    let conf_count = awards.confirmed_wac.len();
+    let worked_count = awards.worked_wac().len();
+    let conf_count = awards.confirmed_wac().len();
 
     ui.horizontal(|ui| {
         ui.group(|ui| {
@@ -398,8 +395,8 @@ fn render_tab_wac(ui: &mut egui::Ui, awards: &crate::core::awards::AwardsEngine,
 
     ui.vertical(|ui| {
         for (code, name) in names {
-            let is_conf = awards.confirmed_wac.contains(code);
-            let is_wrk = awards.worked_wac.contains(code);
+            let is_conf = awards.confirmed_wac().contains(code);
+            let is_wrk = awards.worked_wac().contains(code);
 
             ui.group(|ui| {
                 ui.horizontal(|ui| {
@@ -432,106 +429,195 @@ fn render_tab_wac(ui: &mut egui::Ui, awards: &crate::core::awards::AwardsEngine,
     });
 }
 
-fn render_tab_other(
-    subtab: &mut usize,
-    search_query: &mut String,
-    ui: &mut egui::Ui,
-    awards: &crate::core::awards::AwardsEngine,
-    lang: Language,
-) {
+/// Wiersz zakładki „Inne”: klucz, liczba QSO, potwierdzenie (polityka programu), najnowsze
+/// QSO i `id` wszystkich QSO klucza (wyszukiwanie po polach QSO).
+#[derive(Clone)]
+struct OtherRow {
+    key: String,
+    qsos: u32,
+    confirmed: bool,
+    newest: Option<i64>,
+    ids: Vec<i64>,
+}
+
+/// Migawka zakładki „Inne” dla (dziennik, rewizja, program): kopiowana raz spod blokady
+/// dyplomów, potem rysowana bez niej (`v1.5.0` #6, zabezpieczenie 2).
+#[derive(Clone, Default)]
+struct OtherSnapshot {
+    counts: [usize; 8],
+    rows: Vec<OtherRow>,
+    confirmed: usize,
+    qsos: usize,
+}
+
+type OtherKey = (u64, usize);
+
+thread_local! {
+    /// Cache zakładki „Inne” (wyłącznie wątek UI — bez muteksu).
+    static OTHER_CACHE: std::cell::RefCell<Option<(OtherKey, OtherSnapshot)>> =
+        const { std::cell::RefCell::new(None) };
+    /// `id` QSO z `LogIndex`, których znak, pasmo, emisja albo data zawiera zapytanie.
+    static OTHER_SEARCH: std::cell::RefCell<
+        Option<((u64, String), std::collections::HashSet<i64>)>,
+    > = const { std::cell::RefCell::new(None) };
+    /// Zakres widocznych wierszy tabeli w poprzedniej klatce (doczytywanie najnowszych QSO).
+    static OTHER_VISIBLE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 64)) };
+}
+
+fn other_snapshot(app: &SpLogApp, subtab: usize) -> OtherSnapshot {
+    let awards = app
+        .services
+        .awards_engine
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Wersja stanu silnika (unikalna w procesie) — każda delta i przebudowa ją zmienia.
+    let key = (awards.version, subtab);
+    let cached = OTHER_CACHE.with_borrow(|cache| {
+        cache
+            .as_ref()
+            .filter(|(cached, _)| *cached == key)
+            .map(|(_, snapshot)| snapshot.clone())
+    });
+    if let Some(snapshot) = cached {
+        return snapshot;
+    }
+    let maps = [
+        &awards.wpx,
+        &awards.iota,
+        &awards.vucc,
+        &awards.sota,
+        &awards.pota,
+        &awards.pga,
+        &awards.wwff,
+        &awards.rda,
+    ];
+    let counts = [
+        awards.worked_wpx().len(),
+        awards.worked_iota().len(),
+        awards.worked_vucc().len(),
+        awards.worked_sota().len(),
+        awards.worked_pota().len(),
+        awards.worked_pga().len(),
+        awards.worked_wwff().len(),
+        awards.worked_rda().len(),
+    ];
+    let map = maps[subtab.min(7)];
+    let sponsor = crate::core::awards::AwardsEngine::DETAILS_SPONSORS[subtab.min(7)];
+    let mut rows: Vec<OtherRow> = map
+        .iter()
+        .map(|(k, m)| OtherRow {
+            key: k.clone(),
+            qsos: m.counters.worked,
+            confirmed: m.counters.confirmed(sponsor),
+            newest: m.newest().map(|(_, id)| id),
+            ids: m.qsos.iter().map(|(_, id)| *id).collect(),
+        })
+        .collect();
+    drop(awards);
+    rows.sort_by(|a, b| a.key.cmp(&b.key));
+    let snapshot = OtherSnapshot {
+        counts,
+        confirmed: rows.iter().filter(|r| r.confirmed).count(),
+        qsos: rows.iter().map(|r| r.qsos as usize).sum(),
+        rows,
+    };
+    OTHER_CACHE.set(Some((key, snapshot.clone())));
+    snapshot
+}
+
+/// `id` QSO pasujących do zapytania po znaku, paśmie, emisji albo dacie (cyfry daty i postać
+/// `RRRR-MM-DD`), liczone na `LogIndex` raz na (rewizja indeksu, zapytanie).
+fn other_search_ids(app: &SpLogApp, query: &str) -> std::collections::HashSet<i64> {
+    let Some(index) = app.log_index() else {
+        return std::collections::HashSet::new();
+    };
+    let key = (app.log.index_stamp, query.to_string());
+    let cached = OTHER_SEARCH.with_borrow(|cache| {
+        cache
+            .as_ref()
+            .filter(|(cached, _)| *cached == key)
+            .map(|(_, ids)| ids.clone())
+    });
+    if let Some(ids) = cached {
+        return ids;
+    }
+    let i = index.interners();
+    let calls = i.call.matching(|c| c.to_uppercase().contains(query));
+    let bands = i.band.matching(|b| b.to_uppercase().contains(query));
+    let modes = i.mode.matching(|m| m.to_uppercase().contains(query));
+    let ids: std::collections::HashSet<i64> = index
+        .entries()
+        .filter(|e| {
+            calls.get(e.call as usize).copied().unwrap_or(false)
+                || bands.get(usize::from(e.band)).copied().unwrap_or(false)
+                || modes.get(usize::from(e.mode)).copied().unwrap_or(false)
+                || {
+                    let date = crate::core::log_index::query::entry_date(index, e);
+                    let dashed = if date.len() == 8 {
+                        format!("{}-{}-{}", &date[..4], &date[4..6], &date[6..])
+                    } else {
+                        date.clone()
+                    };
+                    date.contains(query) || dashed.contains(query)
+                }
+        })
+        .map(|e| e.id)
+        .collect();
+    OTHER_SEARCH.set(Some((key, ids.clone())));
+    ids
+}
+
+fn render_tab_other(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
     let palette = ui.palette();
+    let subtab = app.gui.windows.awards_other_subtab.min(7);
+    let snapshot = other_snapshot(app, subtab);
     ui.vertical(|ui| {
         // Podmenu programów dyplomowych
         ui.horizontal_wrapped(|ui| {
-            let subtabs = [
-                (0, format!("🏷 WPX ({})", awards.worked_wpx.len())),
-                (1, format!("🏝 IOTA ({})", awards.worked_iota.len())),
-                (2, format!("📡 VUCC ({})", awards.worked_vucc.len())),
-                (3, format!("⛰ SOTA ({})", awards.worked_sota.len())),
-                (4, format!("🌲 POTA ({})", awards.worked_pota.len())),
-                (5, format!("🇵🇱 PGA ({})", awards.worked_pga.len())),
-                (6, format!("🌍 WWFF ({})", awards.worked_wwff.len())),
-                (7, format!("🇷🇺 RDA ({})", awards.worked_rda.len())),
+            let names = [
+                "🏷 WPX",
+                "🏝 IOTA",
+                "📡 VUCC",
+                "⛰ SOTA",
+                "🌲 POTA",
+                "🇵🇱 PGA",
+                "🌍 WWFF",
+                "🇷🇺 RDA",
             ];
-            for (idx, title) in subtabs {
-                if ui.selectable_label(*subtab == idx, title).clicked() {
-                    *subtab = idx;
+            for (idx, name) in names.iter().enumerate() {
+                let title = format!("{name} ({})", snapshot.counts[idx]);
+                if ui.selectable_label(subtab == idx, title).clicked() {
+                    app.gui.windows.awards_other_subtab = idx;
                 }
             }
         });
 
         ui.separator();
 
-        // Wybór aktualnego źródła danych
-        let (title, color, details_map) = match *subtab {
-            0 => (
-                tr(key::AWARDS_OTHER_WPX, lang),
-                palette.accent,
-                &awards.details_wpx,
-            ),
-            1 => (
-                tr(key::AWARDS_OTHER_IOTA, lang),
-                palette.success,
-                &awards.details_iota,
-            ),
-            2 => (
-                tr(key::AWARDS_OTHER_VUCC, lang),
-                palette.series(2),
-                &awards.details_vucc,
-            ),
-            3 => (
-                tr(key::AWARDS_OTHER_SOTA, lang),
-                palette.warning,
-                &awards.details_sota,
-            ),
-            4 => (
-                tr(key::AWARDS_OTHER_POTA, lang),
-                palette.series(1),
-                &awards.details_pota,
-            ),
-            6 => (
-                tr(key::AWARDS_OTHER_WWFF, lang),
-                palette.series(5),
-                &awards.details_wwff,
-            ),
-            7 => (
-                tr(key::AWARDS_OTHER_RDA, lang),
-                palette.series(4),
-                &awards.details_rda,
-            ),
-            _ => (
-                tr(key::AWARDS_OTHER_PGA, lang),
-                palette.danger,
-                &awards.details_pga,
-            ),
+        let (title, color) = match subtab {
+            0 => (tr(key::AWARDS_OTHER_WPX, lang), palette.accent),
+            1 => (tr(key::AWARDS_OTHER_IOTA, lang), palette.success),
+            2 => (tr(key::AWARDS_OTHER_VUCC, lang), palette.series(2)),
+            3 => (tr(key::AWARDS_OTHER_SOTA, lang), palette.warning),
+            4 => (tr(key::AWARDS_OTHER_POTA, lang), palette.series(1)),
+            6 => (tr(key::AWARDS_OTHER_WWFF, lang), palette.series(5)),
+            7 => (tr(key::AWARDS_OTHER_RDA, lang), palette.series(4)),
+            _ => (tr(key::AWARDS_OTHER_PGA, lang), palette.danger),
         };
 
-        // Obliczenia statystyczne
-        let total_entities = details_map.len();
-        let mut total_confirmed = 0;
-        let mut total_qsos = 0;
-        for qsos in details_map.values() {
-            total_qsos += qsos.len();
-            if qsos.iter().any(|q| q.is_confirmed) {
-                total_confirmed += 1;
-            }
-        }
-
-        // Pasek podsumowania i wyszukiwarka
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(title).strong().size(13.0).color(color));
             ui.separator();
             ui.label(
                 Msg::new(key::AWARDS_OTHER_SUMMARY)
-                    .arg("worked", total_entities)
-                    .arg("confirmed", total_confirmed)
-                    .arg("total", total_qsos)
+                    .arg("worked", snapshot.rows.len())
+                    .arg("confirmed", snapshot.confirmed)
+                    .arg("total", snapshot.qsos)
                     .text(lang),
             );
-
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add(
-                    egui::TextEdit::singleline(search_query)
+                    egui::TextEdit::singleline(&mut app.gui.windows.awards_other_search)
                         .hint_text(tr(key::AWARDS_SEARCH_HINT, lang))
                         .desired_width(180.0),
                 );
@@ -540,38 +626,27 @@ fn render_tab_other(
 
         ui.add_space(4.0);
 
-        // Pobieramy posortowaną listę kluczy
-        let query = search_query.trim().to_uppercase();
-        let mut keys: Vec<&String> = details_map.keys().collect();
-        keys.sort();
-
-        // Filtrowanie kluczy
-        let filtered_keys: Vec<&String> = keys
-            .into_iter()
-            .filter(|k| {
-                if query.is_empty() {
-                    return true;
-                }
-                if k.to_uppercase().contains(&query) {
-                    return true;
-                }
-                if let Some(list) = details_map.get(*k) {
-                    list.iter().any(|q| {
-                        q.callsign.to_uppercase().contains(&query)
-                            || q.band.to_uppercase().contains(&query)
-                            || q.mode.to_uppercase().contains(&query)
-                            || q.qso_date.contains(&query)
-                    })
-                } else {
-                    false
+        let query = app.gui.windows.awards_other_search.trim().to_uppercase();
+        let matching = if query.is_empty() {
+            None
+        } else {
+            Some(other_search_ids(app, &query))
+        };
+        let rows: Vec<&OtherRow> = snapshot
+            .rows
+            .iter()
+            .filter(|r| match &matching {
+                None => true,
+                Some(ids) => {
+                    r.key.to_uppercase().contains(&query) || r.ids.iter().any(|id| ids.contains(id))
                 }
             })
             .collect();
 
-        if filtered_keys.is_empty() {
+        if rows.is_empty() {
             ui.add_space(20.0);
             ui.vertical_centered(|ui| {
-                if total_entities == 0 {
+                if snapshot.rows.is_empty() {
                     ui.label(
                         egui::RichText::new(tr(key::AWARDS_EMPTY_AWARD_QSOS, lang))
                             .size(12.0)
@@ -586,92 +661,97 @@ fn render_tab_other(
                     );
                 }
             });
-        } else {
-            egui::ScrollArea::vertical()
-                .max_height(360.0)
-                .show(ui, |ui| {
-                    egui::Grid::new("awards_other_detail_grid")
-                        .striped(true)
-                        .spacing([12.0, 6.0])
-                        .min_col_width(60.0)
-                        .show(ui, |ui| {
-                            // Nagłówek tabeli
-                            ui.label(
-                                egui::RichText::new(tr(key::AWARDS_COL_CODE, lang))
-                                    .strong()
-                                    .color(palette.text_muted),
-                            );
-                            ui.label(
-                                egui::RichText::new(tr(key::AWARDS_COL_QSOS, lang))
-                                    .strong()
-                                    .color(palette.text_muted),
-                            );
-                            ui.label(
-                                egui::RichText::new(tr(key::AWARDS_COL_LAST_CALLSIGN, lang))
-                                    .strong()
-                                    .color(palette.text_muted),
-                            );
-                            ui.label(
-                                egui::RichText::new(tr(key::AWARDS_COL_BAND, lang))
-                                    .strong()
-                                    .color(palette.text_muted),
-                            );
-                            ui.label(
-                                egui::RichText::new(tr(key::AWARDS_COL_MODE, lang))
-                                    .strong()
-                                    .color(palette.text_muted),
-                            );
-                            ui.label(
-                                egui::RichText::new(tr(key::AWARDS_COL_QSO_DATE, lang))
-                                    .strong()
-                                    .color(palette.text_muted),
-                            );
-                            ui.label(
-                                egui::RichText::new(tr(key::AWARDS_COL_STATUS, lang))
-                                    .strong()
-                                    .color(palette.text_muted),
-                            );
-                            ui.end_row();
+            return;
+        }
 
-                            for key in filtered_keys {
-                                if let Some(qsos) = details_map.get(key) {
-                                    let Some(last_qso) = qsos.last() else {
-                                        continue;
-                                    };
-                                    let is_conf = qsos.iter().any(|q| q.is_confirmed);
+        // Najnowsze QSO widocznych wierszy (cache stron, pula RO) — bez blokady dyplomów.
+        let (first, last) = OTHER_VISIBLE.get();
+        let lo = first.saturating_sub(32).min(rows.len());
+        let hi = last.saturating_add(32).min(rows.len()).max(lo);
+        let wanted: Vec<i64> = rows[lo..hi].iter().filter_map(|r| r.newest).collect();
+        let newest = app.log_rows_by_id(&wanted);
+        let mut seen: Option<(usize, usize)> = None;
+        let mut missing = false;
 
-                                    ui.label(
-                                        egui::RichText::new(key.as_str())
-                                            .monospace()
-                                            .strong()
-                                            .color(color),
-                                    );
-                                    ui.label(format!("{} QSO", qsos.len()));
-                                    ui.label(
-                                        egui::RichText::new(&last_qso.callsign)
-                                            .monospace()
-                                            .strong(),
-                                    );
-                                    ui.label(&last_qso.band);
-                                    ui.label(&last_qso.mode);
-                                    ui.label(&last_qso.qso_date);
-
-                                    if is_conf {
-                                        ui.colored_label(
-                                            palette.success,
-                                            tr(key::AWARDS_STATUS_CONFIRMED, lang),
-                                        );
-                                    } else {
-                                        ui.colored_label(
-                                            palette.warning,
-                                            tr(key::AWARDS_STATUS_WORKED, lang),
-                                        );
-                                    }
-                                    ui.end_row();
-                                }
-                            }
-                        });
+        let header = |ui: &mut egui::Ui, text: &str| {
+            ui.label(egui::RichText::new(text).strong().color(palette.text_muted));
+        };
+        egui_extras::TableBuilder::new(ui)
+            .striped(true)
+            .max_scroll_height(360.0)
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .columns(egui_extras::Column::auto().at_least(70.0), 7)
+            .header(20.0, |mut h| {
+                for k in [
+                    key::AWARDS_COL_CODE,
+                    key::AWARDS_COL_QSOS,
+                    key::AWARDS_COL_LAST_CALLSIGN,
+                    key::AWARDS_COL_BAND,
+                    key::AWARDS_COL_MODE,
+                    key::AWARDS_COL_QSO_DATE,
+                    key::AWARDS_COL_STATUS,
+                ] {
+                    h.col(|ui| header(ui, tr(k, lang)));
+                }
+            })
+            .body(|body| {
+                body.rows(22.0, rows.len(), |mut row| {
+                    let position = row.index();
+                    seen = Some(seen.map_or((position, position + 1), |(a, b)| {
+                        (a.min(position), b.max(position + 1))
+                    }));
+                    let Some(item) = rows.get(position) else {
+                        return;
+                    };
+                    let last_qso = item.newest.and_then(|id| newest.get(&id));
+                    if item.newest.is_some() && last_qso.is_none() {
+                        missing = true;
+                    }
+                    let text = |value: Option<&str>| value.unwrap_or("…").to_string();
+                    row.col(|ui| {
+                        ui.label(
+                            egui::RichText::new(item.key.as_str())
+                                .monospace()
+                                .strong()
+                                .color(color),
+                        );
+                    });
+                    row.col(|ui| {
+                        ui.label(format!("{} QSO", item.qsos));
+                    });
+                    row.col(|ui| {
+                        ui.label(
+                            egui::RichText::new(text(last_qso.map(|q| q.callsign.as_str())))
+                                .monospace()
+                                .strong(),
+                        );
+                    });
+                    row.col(|ui| {
+                        ui.label(text(last_qso.map(|q| q.band.as_str())));
+                    });
+                    row.col(|ui| {
+                        ui.label(text(last_qso.map(|q| q.mode.as_str())));
+                    });
+                    row.col(|ui| {
+                        ui.label(text(last_qso.map(|q| q.qso_date.as_str())));
+                    });
+                    row.col(|ui| {
+                        if item.confirmed {
+                            ui.colored_label(
+                                palette.success,
+                                tr(key::AWARDS_STATUS_CONFIRMED, lang),
+                            );
+                        } else {
+                            ui.colored_label(palette.warning, tr(key::AWARDS_STATUS_WORKED, lang));
+                        }
+                    });
                 });
+            });
+        if let Some(range) = seen {
+            OTHER_VISIBLE.set(range);
+        }
+        if missing {
+            ui.ctx().request_repaint();
         }
     });
 }
@@ -687,8 +767,8 @@ fn render_tab_sp_dx(ui: &mut egui::Ui, awards: &crate::core::awards::AwardsEngin
             );
         });
 
-        let worked = awards.worked_sp_districts.len();
-        let confirmed = awards.confirmed_sp_districts.len();
+        let worked = awards.worked_sp_districts().len();
+        let confirmed = awards.confirmed_sp_districts().len();
         let total = 9; // SP1-SP9 districts
 
         ui.horizontal(|ui| {
@@ -733,8 +813,8 @@ fn render_tab_sp_dx(ui: &mut egui::Ui, awards: &crate::core::awards::AwardsEngin
                 .spacing([8.0, 4.0])
                 .show(ui, |ui| {
                     for (i, district) in districts.iter().enumerate() {
-                        let confirmed = awards.confirmed_sp_districts.contains(*district);
-                        let worked = awards.worked_sp_districts.contains(*district);
+                        let confirmed = awards.confirmed_sp_districts().contains(*district);
+                        let worked = awards.worked_sp_districts().contains(*district);
 
                         let color = if confirmed {
                             palette.success

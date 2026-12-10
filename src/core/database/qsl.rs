@@ -267,7 +267,13 @@ impl LogDatabase {
              WHERE id = ?2 AND journal_id = ?3
                AND ({rcvd_col} IS NOT 'Y' OR (?1 IS NOT NULL AND {rdate_col} IS NOT ?1))"
         );
-        let tx = self.conn.unchecked_transaction()?;
+        // `v1.5.0` #6: zmienione rekordy trafiają do `qso_history` (wiersze `U` z migawkami, a
+        // przy dużym raporcie jeden wiersz `B`) i do `QsoDelta::Batch` po `COMMIT` — dyplomy i
+        // `LogIndex` nie omijają potwierdzeń QSL.
+        let per_row = records.len() <= super::delta::BATCH_DELTA_LIMIT;
+        let tx = self.write_tx()?;
+        let mut set = self.begin_changeset(&tx)?;
+        let mut changed_ids = Vec::new();
         {
             let mut select = tx.prepare(QSL_CANDIDATES_SQL)?;
             let mut update = tx.prepare(&update_sql)?;
@@ -275,11 +281,36 @@ impl LogDatabase {
                 report.confirmations += 1;
                 match resolve(&mut select, journal_id, rec)? {
                     Resolution::Matched(id) => {
-                        update.execute(params![
+                        let before = if per_row {
+                            self.snapshot_qso(id)?
+                        } else {
+                            None
+                        };
+                        let changed = update.execute(params![
                             rec.rdate.map(str::trim).filter(|d| !d.is_empty()),
                             id,
                             journal_id,
                         ])?;
+                        if changed > 0 {
+                            changed_ids.push(id);
+                            match (before, per_row) {
+                                (Some(before), true) => {
+                                    if let Some(after) = self.snapshot_qso(id)? {
+                                        set.record(
+                                            &tx,
+                                            super::delta::QsoChange::Updated {
+                                                before: Box::new(before),
+                                                after: Box::new(after),
+                                            },
+                                        )?;
+                                    }
+                                }
+                                _ => set.push(super::delta::QsoChange::Updated {
+                                    before: Box::default(),
+                                    after: Box::default(),
+                                }),
+                            }
+                        }
                         report.matched += 1;
                     }
                     Resolution::Ambiguous => report.ambiguous += 1,
@@ -287,7 +318,25 @@ impl LogDatabase {
                 }
             }
         }
-        tx.commit()?;
+        if !per_row && !changed_ids.is_empty() {
+            set.batch_row(
+                &tx,
+                super::delta::BatchKind::QslMatch,
+                journal_id,
+                &changed_ids,
+            )?;
+        }
+        let own = tx.commit()?;
+        if !changed_ids.is_empty() {
+            self.publish_delta(
+                own,
+                set.into_batch_delta(
+                    super::delta::BatchKind::QslMatch,
+                    vec![journal_id.to_string()],
+                    per_row,
+                ),
+            );
+        }
         Ok(report)
     }
 

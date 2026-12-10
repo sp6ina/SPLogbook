@@ -548,9 +548,13 @@ fn v150_li_loader_publishes_every_step_and_cancels_before_a_file_swap() {
     let master = dir.path().join("MASTER.SCP");
     std::fs::write(&master, "ZZ9ZZZ\n").unwrap();
     let handle = DbHandle::new(Arc::new(Mutex::new(db)));
+    let awards = Arc::new(Mutex::new(crate::core::awards::AwardsEngine::new()));
+    let sink =
+        crate::core::awards::sink::AwardsSink::attach(&handle.delta_hub(), Arc::clone(&awards));
     let (tx, rx) = channel();
     let mut loader = LogLoader::spawn(
         handle.clone(),
+        sink,
         Box::new(move || {
             let _ = tx.send(std::thread::current().name().map(str::to_string));
         }),
@@ -581,9 +585,10 @@ fn v150_li_loader_publishes_every_step_and_cancels_before_a_file_swap() {
                 assert!(!engine.search("SP1L1", 5).is_empty(), "journal calls");
                 seen.push("scp");
             }
-            LoadEvent::Awards { engine, .. } => {
+            LoadEvent::Awards { .. } => {
+                let engine = awards.lock().unwrap();
                 assert_eq!(engine.scoped_journal_id.as_deref(), Some("DEFAULT"));
-                assert!(engine.worked_dxcc_all.contains(&269));
+                assert!(engine.worked_dxcc_all().contains(&269));
                 seen.push("awards");
             }
             LoadEvent::Finished { .. } => seen.push("finished"),

@@ -427,6 +427,8 @@ impl SpLogApp {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let result = f(&mut db);
+        // `v1.5.0` #6: nowe połączenie piszące (przywrócenie, D-10) publikuje delty jak poprzednie.
+        db.attach_delta_hub(self.services.db.delta_hub());
         drop(db);
         Ok((result, guard))
     }
@@ -491,8 +493,9 @@ impl SpLogApp {
         }
         let db_path = self.paths.active_db_path.clone();
         match LogDatabase::open_existing(&db_path) {
-            Ok(file_db) => {
+            Ok(mut file_db) => {
                 self.pause_log_workers_for_swap();
+                file_db.attach_delta_hub(self.services.db.delta_hub());
                 *self
                     .services
                     .log_db

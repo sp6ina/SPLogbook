@@ -19,12 +19,12 @@ enum RefStatus {
 impl RefStatus {
     fn of_iota(engine: &AwardsEngine, iota: &str) -> Self {
         if engine
-            .details_iota
+            .iota
             .get(iota)
-            .is_some_and(|v| v.iter().any(|r| r.is_confirmed))
+            .is_some_and(|m| m.counters.confirmed(crate::core::awards::Sponsor::ArrlCq))
         {
             RefStatus::Confirmed
-        } else if engine.worked_iota.contains(iota) {
+        } else if engine.worked_iota().contains(iota) {
             RefStatus::Worked
         } else {
             RefStatus::Needed

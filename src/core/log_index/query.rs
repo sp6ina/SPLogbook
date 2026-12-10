@@ -209,6 +209,12 @@ fn date_and_time(index: &LogIndex, entry: &IndexEntry) -> (String, String) {
     )
 }
 
+/// Data QSO bez `-` (cyfry `RRRRMMDD`; dla `chrono_utc = NULL` surowa data bez `-`).
+#[must_use]
+pub fn entry_date(index: &LogIndex, entry: &IndexEntry) -> String {
+    date_and_time(index, entry).0
+}
+
 /// Klucz sortowania kolumny daty (jak GUI: pierwsze 8 i 6 cyfr, potem `id`).
 fn date_sort_key(index: &LogIndex, entry: &IndexEntry) -> ([u8; 8], [u8; 6], i64) {
     if entry.chrono_utc == NO_CHRONO {

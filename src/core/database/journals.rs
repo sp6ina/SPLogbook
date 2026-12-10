@@ -150,18 +150,39 @@ impl LogDatabase {
             return Err(JournalError::CannotDeleteActive);
         }
 
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .map_err(|e| JournalError::Sql(e.to_string()))?;
+        let sql = |e: rusqlite::Error| JournalError::Sql(e.to_string());
+        let tx = self.write_tx().map_err(sql)?;
+        // `v1.5.0` #6: przeniesienie QSO do `DEFAULT` to wiersz `B` w `qso_history` i delta
+        // `JournalReset` obu dzienników po `COMMIT` (dyplomy i `LogIndex` przebudowują się).
+        let moved: Vec<i64> = {
+            let mut stmt = tx
+                .prepare("SELECT id FROM qso_records WHERE journal_id = ?1")
+                .map_err(sql)?;
+            let rows = stmt.query_map(params![id], |r| r.get(0)).map_err(sql)?;
+            rows.collect::<rusqlite::Result<_>>().map_err(sql)?
+        };
+        let mut set = self.begin_changeset(&tx).map_err(sql)?;
         tx.execute(
             "UPDATE qso_records SET journal_id = 'DEFAULT' WHERE journal_id = ?1",
             params![id],
         )
-        .map_err(|e| JournalError::Sql(e.to_string()))?;
+        .map_err(sql)?;
         tx.execute("DELETE FROM journals WHERE id = ?1", params![id])
-            .map_err(|e| JournalError::Sql(e.to_string()))?;
-        tx.commit().map_err(|e| JournalError::Sql(e.to_string()))?;
+            .map_err(sql)?;
+        if !moved.is_empty() {
+            set.batch_row(&tx, super::delta::BatchKind::Restore, "DEFAULT", &moved)
+                .map_err(sql)?;
+        }
+        let own = tx.commit().map_err(sql)?;
+        if !moved.is_empty() {
+            self.publish_delta(
+                own,
+                Some(super::delta::QsoDelta::JournalReset {
+                    seq: set.last_seq(),
+                    journal_ids: vec![id.to_string(), "DEFAULT".to_string()],
+                }),
+            );
+        }
         Ok(())
     }
 

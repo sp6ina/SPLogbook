@@ -209,13 +209,8 @@ impl QsoIngestor {
 
     /// Kroki 4–5: dyplomy i SCP dla zapisanych rekordów, każdy pod osobną blokadą.
     fn finish_import(&self, accepted: &[QsoRecord], counts: ImportCounts) -> ImportReport {
-        {
-            let mut awards = self.awards.lock().unwrap_or_else(PoisonError::into_inner);
-            for qso in accepted {
-                awards.register_qso_record(qso);
-            }
-        }
-
+        // Dyplomy zmieniła już delta importu przy `COMMIT` (`AwardsSink`, `v1.5.0` #6); duża
+        // partia (`JournalReset`) przebudowuje je odbiorca UI.
         {
             let mut scp = self.scp.lock().unwrap_or_else(PoisonError::into_inner);
             for qso in accepted {
@@ -613,24 +608,25 @@ mod tests {
         {
             let awards = fixture
                 .ingestor
-                .awards
+                .awards_sink()
+                .engine()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             assert_eq!(awards.worked_calls.len(), 2);
-            assert!(awards.worked_calls.contains(&(
+            assert!(awards.worked_calls.combinations().contains(&(
                 "SP6INA".to_string(),
                 "20m".to_string(),
                 "CW".to_string()
             )));
-            assert!(awards.worked_calls.contains(&(
+            assert!(awards.worked_calls.combinations().contains(&(
                 "K1ABC".to_string(),
                 "40m".to_string(),
                 "SSB".to_string()
             )));
-            assert!(awards.worked_dxcc_all.contains(&269));
-            assert!(awards.worked_dxcc_all.contains(&291));
+            assert!(awards.worked_dxcc_all().contains(&269));
+            assert!(awards.worked_dxcc_all().contains(&291));
             assert_eq!(
-                awards.details_wpx.get("SP6").map(Vec::len),
+                awards.wpx.get("SP6").map(|m| m.counters.worked),
                 Some(1),
                 "duplicate record must not be registered a second time in AwardsEngine"
             );
@@ -713,11 +709,12 @@ mod tests {
         {
             let awards = fixture
                 .ingestor
-                .awards
+                .awards_sink()
+                .engine()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             assert_eq!(awards.worked_calls.len(), 0);
-            assert_eq!(awards.worked_dxcc_all.len(), 0);
+            assert_eq!(awards.worked_dxcc_all().len(), 0);
         }
 
         {
@@ -895,7 +892,8 @@ mod tests {
         {
             let awards = fixture
                 .ingestor
-                .awards
+                .awards_sink()
+                .engine()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             assert_eq!(
@@ -963,7 +961,8 @@ mod tests {
         {
             let awards = fixture
                 .ingestor
-                .awards
+                .awards_sink()
+                .engine()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             assert_eq!(awards.worked_calls.len(), 0);
@@ -1032,7 +1031,8 @@ mod tests {
         {
             let awards = fixture
                 .ingestor
-                .awards
+                .awards_sink()
+                .engine()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             assert_eq!(awards.worked_calls.len(), 2);

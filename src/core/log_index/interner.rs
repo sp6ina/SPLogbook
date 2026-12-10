@@ -210,7 +210,7 @@ impl Interner {
         self.read().counts.get(id as usize).copied().unwrap_or(0)
     }
 
-    pub(super) fn add_count(&self, id: u32, delta: i32) {
+    pub(crate) fn add_count(&self, id: u32, delta: i32) {
         let mut data = self.write();
         if let Some(count) = data.counts.get_mut(id as usize) {
             *count = count.saturating_add_signed(delta);

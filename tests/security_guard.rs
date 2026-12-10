@@ -13287,8 +13287,9 @@ fn v150_m12_pragmas_fts_suspension_and_free_space_guard() {
         .nth(1)
         .and_then(|rest| rest.split("\n    }\n").next())
         .expect("open_reader");
+    // `v1.5.0` #6: połączenie budowane przez `Self::from_conn` (pola delt i historii).
     assert!(
-        reader.contains("Ok(Self { conn })"),
+        reader.contains("Ok(Self::from_conn(conn))"),
         "the whole body of open_reader"
     );
     assert!(!reader.contains("optimize") && !reader.contains("init_schema"));
@@ -13305,12 +13306,13 @@ fn v150_m12_pragmas_fts_suspension_and_free_space_guard() {
         .nth(1)
         .and_then(|rest| rest.split("pub fn fts_match_ids(").next())
         .expect("batch_insert_qsos");
+    // `v1.5.0` #6: transakcja zapisu `write_tx` (`BEGIN IMMEDIATE`) z wierszem `B` historii.
     let order = [
-        "let tx = self.conn.unchecked_transaction()?;",
+        "let tx = self.write_tx()?;",
         "UPDATE fts_control SET suspended = 1 WHERE id = 1",
         "{FTS_INSERT} {FTS_ROW_SELECT} WHERE r.id > ?1",
         "UPDATE fts_control SET suspended = 0 WHERE id = 1",
-        "tx.commit()?;",
+        "let own = tx.commit()?;",
     ];
     let positions: Vec<usize> = order
         .iter()

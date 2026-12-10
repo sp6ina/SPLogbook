@@ -50,8 +50,15 @@ impl SpLogApp {
                 }
             }
         };
+        if self.log.deltas.is_none() {
+            // `v1.5.0` #6: zatwierdzone zapisy (GUI, REST API, sync LAN, import) docierają do
+            // `LogIndex`, stron i bufora awaryjnego przez kanał `DeltaHub`.
+            let wake = wake.clone();
+            self.log.deltas = Some(self.services.db.delta_hub().subscribe(Box::new(wake)));
+        }
         if self.log.loader.is_none() {
-            match LogLoader::spawn(self.services.db.clone(), Box::new(wake.clone())) {
+            let sink = std::sync::Arc::clone(self.services.ingestor.awards_sink());
+            match LogLoader::spawn(self.services.db.clone(), sink, Box::new(wake.clone())) {
                 Ok(loader) => self.log.loader = Some(loader),
                 Err(e) => log::error!("the log-load worker could not start: {e}"),
             }
@@ -87,9 +94,6 @@ impl SpLogApp {
         }
         if wanted & steps::SCP != 0 {
             self.log.touched_calls.clear();
-        }
-        if wanted & steps::AWARDS != 0 {
-            self.log.awards_dirty = false;
         }
         let request = LoadRequest {
             journal_id: journal,
@@ -141,6 +145,7 @@ impl SpLogApp {
                 self.apply_load_event(event);
             }
         }
+        self.drain_log_deltas();
         self.refresh_log_view();
     }
 
@@ -175,23 +180,15 @@ impl SpLogApp {
                     .unwrap_or_else(PoisonError::into_inner) = *engine;
                 self.log.pending_steps &= !steps::SCP;
             }
-            LoadEvent::Awards { engine, .. } => {
-                *self
-                    .services
-                    .awards_engine
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = *engine;
+            LoadEvent::Awards { .. } => {
+                // Silnik podmienił już `AwardsSink` (z deltami o `seq > S`, `v1.5.0` #6).
                 self.log.pending_steps &= !steps::AWARDS;
                 // Stan nagród się zmienił — odznaki spotów klastra są nieaktualne.
                 self.invalidate_cluster_badges();
-                self.publish_deferred_qso_events();
             }
             LoadEvent::Failed { step, error, .. } => {
                 log::error!("Failed to load the logbook (step {step}): {error}");
                 self.log.pending_steps &= !step;
-                if step == steps::AWARDS {
-                    self.publish_deferred_qso_events();
-                }
                 self.gui.chrome.push_status_toast(
                     crate::gui::state::ToastSeverity::Error,
                     Msg::new(key::LOG_LOAD_ERROR)
@@ -201,9 +198,6 @@ impl SpLogApp {
             }
             LoadEvent::Finished { .. } => {
                 self.log.pending_steps = 0;
-                if std::mem::take(&mut self.log.awards_dirty) {
-                    self.request_log_load(steps::AWARDS);
-                }
             }
         }
     }
@@ -355,7 +349,7 @@ impl SpLogApp {
     /// stron, nowa rewizja widoku; w trakcie ładowania `id` trafiają do dosypania. `awards`
     /// — stan dyplomów wymaga przeliczenia (edycja, usunięcie); `stored` — zapisane rekordy
     /// (znaki dla SCP; gdy odczyt po zapisie zawiedzie, indeks i strona dostają właśnie je).
-    pub(crate) fn note_log_mutation(&mut self, ids: &[i64], awards: bool, stored: &[QsoRecord]) {
+    pub(crate) fn note_log_mutation(&mut self, ids: &[i64], stored: &[QsoRecord]) {
         if self.log.pending_steps & steps::INDEX != 0 {
             self.log.touched.extend_from_slice(ids);
         }
@@ -383,34 +377,74 @@ impl SpLogApp {
             self.log.index = Some(index);
             self.log.index_stamp += 1;
         }
-        self.finish_log_mutation(awards);
-    }
-
-    fn finish_log_mutation(&mut self, awards: bool) {
         self.log_view.bump_revision();
-        if self.log.pending_steps & steps::AWARDS != 0 {
-            // Przebudowa w toku czyta migawkę sprzed mutacji: po niej liczymy jeszcze raz.
-            self.log.awards_dirty = true;
-        } else if awards {
-            self.request_log_load(steps::AWARDS);
-        }
     }
 
-    /// Audyt MED-08: `QsoLogged` po edycji dopiero po przebudowie dyplomów (w tle).
-    pub(crate) fn defer_qso_updated_event(&mut self, qso: QsoRecord) {
-        self.log.deferred_events.push(qso);
-        if self.log.pending_steps & steps::AWARDS == 0 {
-            self.publish_deferred_qso_events();
-        }
-    }
-
-    fn publish_deferred_qso_events(&mut self) {
-        if self.log.awards_dirty {
+    /// Delty zatwierdzonych zapisów (`DeltaHub`): wiersze indeksu wprost z rekordów delty (bez
+    /// odczytu bazy), strony, bufor ścieżki awaryjnej; `JournalReset` aktywnego dziennika —
+    /// przebudowa w tle. Dyplomy zmienił już `AwardsSink` przy `COMMIT`. Idempotentne wobec
+    /// jawnych wywołań [`Self::note_log_mutation`] z widoku.
+    pub(crate) fn drain_log_deltas(&mut self) {
+        let Some(deltas) = self.log.deltas.as_ref() else {
             return;
+        };
+        let pending: Vec<_> = deltas.try_iter().collect();
+        let journal = self.active_journal.id.clone();
+        for delta in pending {
+            if !delta.touches(&journal) {
+                continue;
+            }
+            if let crate::core::database::QsoDelta::JournalReset { .. } = delta.as_ref() {
+                self.request_log_load(steps::ALL);
+                if self.log.mode == LogViewMode::Legacy {
+                    self.reload_legacy_buffer();
+                }
+                continue;
+            }
+            let mut ids = Vec::new();
+            let mut rows = Vec::new();
+            for change in delta.changes() {
+                let Some(id) = change.id() else {
+                    continue;
+                };
+                ids.push(id);
+                let after = change
+                    .after()
+                    .filter(|q| q.journal_id.as_deref().unwrap_or("DEFAULT") == journal);
+                if self.log.pending_steps & steps::INDEX != 0 {
+                    self.log.touched.push(id);
+                }
+                if let Some(after) = after {
+                    if self.log.pending_steps & steps::SCP != 0 {
+                        self.log.touched_calls.push(after.callsign.clone());
+                    }
+                    rows.extend(IndexRow::from_qso(after));
+                    if self.log.mode == LogViewMode::Legacy {
+                        self.log_view.upsert_record(after.clone());
+                    }
+                } else if self.log.mode == LogViewMode::Legacy {
+                    self.log_view.remove_records(&[id]);
+                }
+            }
+            if ids.is_empty() {
+                continue;
+            }
+            self.log.pages.invalidate(&ids);
+            if let Some(index) = self.log.index.as_mut() {
+                if let Err(e) = index.apply(&ids, &rows) {
+                    log::error!("log index delta failed: {e}");
+                }
+                self.log.index_stamp += 1;
+            }
+            self.log_view.bump_revision();
+            self.invalidate_cluster_badges();
         }
-        for qso in std::mem::take(&mut self.log.deferred_events) {
-            self.services.ingestor.publish_qso_updated(&qso);
-        }
+    }
+
+    /// Audyt MED-08: `QsoLogged` po edycji — dyplomy zmieniła już delta przy `COMMIT`
+    /// (`AwardsSink`, `v1.5.0` #6), więc zdarzenie idzie od razu po nowym stanie.
+    pub(crate) fn defer_qso_updated_event(&mut self, qso: &QsoRecord) {
+        self.services.ingestor.publish_qso_updated(qso);
     }
 
     /// Liczba QSO aktywnego dziennika (indeks; w trybie awaryjnym przed końcem ładowania —

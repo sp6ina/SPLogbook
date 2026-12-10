@@ -72,7 +72,9 @@ pub struct IngestOutcome {
 #[derive(Clone)]
 pub struct QsoIngestor {
     db: DbHandle,
-    awards: Arc<Mutex<AwardsEngine>>,
+    /// Odbiorca `QsoDelta` silnika dyplomów (`v1.5.0` #6): każdy zatwierdzony zapis przez ten
+    /// `DbHandle` (ingest, import, API, sync, GUI) zmienia liczniki przy `COMMIT`.
+    awards_sink: Arc<crate::core::awards::sink::AwardsSink>,
     scp: Arc<Mutex<ScpEngine>>,
     prefixes: Arc<PrefixMatcher>,
     events: EventBus,
@@ -87,13 +89,20 @@ impl QsoIngestor {
         prefixes: Arc<PrefixMatcher>,
         events: EventBus,
     ) -> Self {
+        let awards_sink = crate::core::awards::sink::AwardsSink::attach(&db.delta_hub(), awards);
         Self {
             db,
-            awards,
+            awards_sink,
             scp,
             prefixes,
             events,
         }
+    }
+
+    /// Odbiorca delt silnika dyplomów (przebudowa w `log-load`, `v1.5.0` #6).
+    #[must_use]
+    pub fn awards_sink(&self) -> &Arc<crate::core::awards::sink::AwardsSink> {
+        &self.awards_sink
     }
 
     /// Uchwyt bazy dziennika (`v1.5.0` #3: zapisy przez wątek-pisarz, odczyty z puli).
@@ -181,11 +190,7 @@ impl QsoIngestor {
             time_utc: qso.time_on.clone(),
         });
 
-        {
-            let mut awards = self.awards.lock().unwrap_or_else(PoisonError::into_inner);
-            awards.register_qso_record(&qso);
-        }
-
+        // Dyplomy zmieniła już delta `QsoDelta` przy `COMMIT` (`AwardsSink`, `v1.5.0` #6).
         {
             let mut scp = self.scp.lock().unwrap_or_else(PoisonError::into_inner);
             scp.insert(&qso.callsign);
@@ -224,19 +229,11 @@ impl QsoIngestor {
         journal_id: &str,
         qso: QsoRecord,
     ) -> Result<Option<QsoRecord>, IngestError> {
+        // `v1.5.0` #6: bez odczytu całego dziennika — dyplomy zmienia delta `Updated` przy
+        // `COMMIT` (O(1)–O(log N)), więc `QsoLogged` z `finish_update` idzie po nowym stanie.
         let Some(qso) = self.store_update_scoped(id, journal_id, qso)? else {
             return Ok(None);
         };
-
-        {
-            let journal = journal_id.to_string();
-            let all = self
-                .db
-                .read_blocking(move |db| db.get_all_qsos_for_journal(&journal))
-                .map_err(IngestError::Storage)?;
-            let mut awards = self.awards.lock().unwrap_or_else(PoisonError::into_inner);
-            awards.rebuild_from_qsos(&all);
-        }
 
         self.finish_update(&qso);
         Ok(Some(qso))
@@ -363,22 +360,32 @@ impl QsoIngestor {
     /// powstają z jego QSO, a SCP z jego unikalnych znaków (jedno zapytanie `DISTINCT` zamiast
     /// wstawiania znaku każdego QSO). Inne dzienniki nie przeciekają do podpowiedzi ani dyplomów.
     pub fn rebuild_derived_state(&self, journal_id: &str) -> Result<(), IngestError> {
-        // Oba odczyty w jednej transakcji odczytu — spójny obraz, jak pod jedną blokadą.
+        // `v1.5.0` #6: dyplomy z wąskiego strumienia w jednej migawce (bez `Vec<QsoRecord>`),
+        // z deltami zatwierdzonymi w trakcie (`seq > S`); SCP z `DISTINCT` znaków dziennika.
+        self.awards_sink.begin_rebuild();
         let journal = journal_id.to_string();
-        let (rows, calls) = self
+        let built = self
             .db
             .read_blocking(move |db| {
                 db.read_snapshot(|db| {
-                    let rows = db.get_all_qsos_for_journal(&journal)?;
+                    let built = AwardsEngine::build_from_db(db, &journal, &|| false)?;
                     let calls = db.get_all_distinct_callsigns_for_journal(&journal)?;
-                    Ok((rows, calls))
+                    Ok((built, calls))
                 })
             })
-            .map_err(IngestError::Storage)?;
-
+            .map_err(IngestError::Storage);
+        let (built, calls) = match built {
+            Ok(done) => done,
+            Err(e) => {
+                self.awards_sink.abort_rebuild();
+                return Err(e);
+            }
+        };
+        if let Some((seq, engine)) = built
+            && self.awards_sink.finish_rebuild(engine, seq).is_err()
         {
-            let mut awards = self.awards.lock().unwrap_or_else(PoisonError::into_inner);
-            awards.rebuild_for_journal(journal_id, &rows);
+            log::warn!("awards rebuild buffer overflowed; rebuilding again");
+            return self.rebuild_derived_state(journal_id);
         }
 
         {
@@ -615,15 +622,16 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
         {
             let awards = fixture
                 .ingestor
-                .awards
+                .awards_sink()
+                .engine()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            assert!(awards.worked_calls.contains(&(
+            assert!(awards.worked_calls.combinations().contains(&(
                 "SP6INA".to_string(),
                 "20m".to_string(),
                 "CW".to_string()
             )));
-            assert!(awards.worked_dxcc_all.contains(&269));
+            assert!(awards.worked_dxcc_all().contains(&269));
         }
 
         {
@@ -675,11 +683,12 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
         {
             let awards = fixture
                 .ingestor
-                .awards
+                .awards_sink()
+                .engine()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             assert_eq!(awards.worked_calls.len(), 0);
-            assert_eq!(awards.worked_dxcc_all.len(), 0);
+            assert_eq!(awards.worked_dxcc_all().len(), 0);
         }
 
         {
@@ -728,10 +737,11 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
         {
             let awards = fixture
                 .ingestor
-                .awards
+                .awards_sink()
+                .engine()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            assert!(awards.worked_calls.contains(&(
+            assert!(awards.worked_calls.combinations().contains(&(
                 "<PA3XYZ>".to_string(),
                 "20m".to_string(),
                 "CW".to_string()
@@ -772,7 +782,8 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
         {
             let awards = fixture
                 .ingestor
-                .awards
+                .awards_sink()
+                .engine()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             assert_eq!(awards.worked_calls.len(), 0);
@@ -812,11 +823,12 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
         {
             let awards = fixture
                 .ingestor
-                .awards
+                .awards_sink()
+                .engine()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             assert_eq!(awards.worked_calls.len(), 0);
-            assert_eq!(awards.worked_dxcc_all.len(), 0);
+            assert_eq!(awards.worked_dxcc_all().len(), 0);
         }
 
         {
@@ -935,13 +947,16 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
         );
     }
 
+    /// Kolejność kroków ingestu (`v1.5.0` #6): zapis z deltą dyplomów przy `COMMIT` →
+    /// `QsoLogged` → SCP. W chwili zdarzenia rekord jest w bazie, blokada pisarza zwolniona i
+    /// dyplomy już go znają (MED-08), a SCP jeszcze nie.
     #[test]
     fn ingest_runs_steps_in_legacy_order() {
         let mut fixture = TestFixture::new();
         let qso = sample_valid_qso("SP6INA");
         let ingestor_for_thread = fixture.ingestor.clone();
 
-        // Krok A: Trzymamy blokadę `db`, aby potwierdzić, że `event` NIE jest publikowany przed `insert`.
+        // Krok A: blokada pisarza — bez zapisu nie ma zdarzenia.
         let db_guard = fixture
             .ingestor
             .db
@@ -957,12 +972,10 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
             "event must not be published before database insert completes"
         );
 
-        // Krok B: Przed zwolnieniem `db_guard` zajmujemy `awards_guard`.
-        // Wątek `ingest` wykona `db.insert_qso`, zwolni blokadę `db`, opublikuje `AppEvent::QsoLogged`
-        // i zatrzyma się przed wejściem do `AwardsEngine`.
-        let awards_guard = fixture
+        // Krok B: SCP zajęte — ingest zatrzyma się po zdarzeniu, przed SCP.
+        let scp_guard = fixture
             .ingestor
-            .awards
+            .scp
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         drop(db_guard);
@@ -972,85 +985,39 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
             match fixture.events_rx.try_recv() {
                 Ok(ev) => break ev,
                 Err(TryRecvError::Empty) => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "timed out waiting for QsoLogged before AwardsEngine lock"
-                    );
+                    assert!(Instant::now() < deadline, "timed out waiting for QsoLogged");
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 Err(other) => panic!("unexpected broadcast receive error: {other}"),
             }
         };
-
         match logged_event {
             AppEvent::QsoLogged { ref callsign, .. } => assert_eq!(callsign, "SP6INA"),
             other => panic!("expected AppEvent::QsoLogged, got {other:?}"),
         }
-
-        // W chwili odebrania zdarzenia:
-        // 1) rekord jest już w bazie, a blokada `db` została zwolniona (`try_lock` się udaje),
-        // 2) `AwardsEngine` jeszcze NIE zarejestrował QSO (`awards_guard` jest pusty),
-        // 3) `ScpEngine` jeszcze NIE zawiera znaku (`try_lock` się udaje i jest pusty).
         {
             let Ok(db_now) = fixture.ingestor.db.legacy_writer().try_lock() else {
                 panic!("db lock must already be released when event is published");
             };
-            let count = match db_now.count_all() {
-                Ok(n) => n,
-                Err(e) => panic!("count_all failed: {e}"),
-            };
             assert_eq!(
-                count, 1,
+                db_now.count_all().unwrap(),
+                1,
                 "record must already be inserted in database when QsoLogged is observed"
             );
         }
-        assert_eq!(
-            awards_guard.worked_calls.len(),
-            0,
-            "AwardsEngine must not have registered the QSO when QsoLogged is observed"
-        );
         {
-            let Ok(scp_now) = fixture.ingestor.scp.try_lock() else {
-                panic!("scp lock must not be held when event is observed");
+            let Ok(awards_now) = fixture.ingestor.awards_sink().engine().try_lock() else {
+                panic!("awards lock must not be held when event is observed");
             };
-            assert_eq!(
-                scp_now.len(),
-                0,
-                "ScpEngine must not have registered the callsign when QsoLogged is observed"
-            );
-        }
-
-        // Krok C: Zajmujemy `scp_guard` przed zwolnieniem `awards_guard`, aby potwierdzić
-        // kolejność `awards` -> `SCP` oraz brak jednoczesnego trzymania blokad `awards` i `scp`.
-        let scp_guard = fixture
-            .ingestor
-            .scp
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        drop(awards_guard);
-
-        let awards_deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            if let Ok(awards_now) = fixture.ingestor.awards.try_lock()
-                && awards_now.worked_calls.contains(&(
-                    "SP6INA".to_string(),
-                    "20m".to_string(),
-                    "CW".to_string(),
-                ))
-            {
-                break;
-            }
             assert!(
-                Instant::now() < awards_deadline,
-                "timed out waiting for AwardsEngine registration before ScpEngine lock"
+                awards_now.worked_calls.contains("SP6INA", "20m", "CW"),
+                "AwardsEngine applied the commit delta before QsoLogged"
             );
-            std::thread::sleep(Duration::from_millis(2));
         }
-
         assert_eq!(
             scp_guard.len(),
             0,
-            "ScpEngine must still be empty after AwardsEngine registration while scp lock is held"
+            "ScpEngine must not have registered the callsign when QsoLogged is observed"
         );
         drop(scp_guard);
 
@@ -1118,10 +1085,17 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
         {
             let awards = fixture
                 .ingestor
-                .awards
+                .awards_sink()
+                .engine()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            assert!(awards.worked_calls.iter().any(|(c, _, _)| c == "SP6INA"));
+            assert!(
+                awards
+                    .worked_calls
+                    .combinations()
+                    .iter()
+                    .any(|(c, _, _)| c == "SP6INA")
+            );
         }
 
         {
@@ -1164,10 +1138,11 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
         {
             let awards = fixture
                 .ingestor
-                .awards
+                .awards_sink()
+                .engine()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            assert!(awards.worked_calls.contains(&(
+            assert!(awards.worked_calls.combinations().contains(&(
                 "SP6INA".to_string(),
                 "20m".to_string(),
                 "CW".to_string()
@@ -1206,10 +1181,11 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
         {
             let awards = fixture
                 .ingestor
-                .awards
+                .awards_sink()
+                .engine()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            assert!(awards.worked_calls.contains(&(
+            assert!(awards.worked_calls.combinations().contains(&(
                 "SP6INA".to_string(),
                 "20m".to_string(),
                 "CW".to_string()
@@ -1249,7 +1225,8 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
         {
             let awards = fixture
                 .ingestor
-                .awards
+                .awards_sink()
+                .engine()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             assert_eq!(awards.worked_calls.len(), 0);
@@ -1296,7 +1273,8 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
         {
             let awards = fixture
                 .ingestor
-                .awards
+                .awards_sink()
+                .engine()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             assert_eq!(awards.worked_calls.len(), 0);
@@ -1342,10 +1320,11 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
         {
             let awards = fixture
                 .ingestor
-                .awards
+                .awards_sink()
+                .engine()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            assert!(awards.worked_calls.contains(&(
+            assert!(awards.worked_calls.combinations().contains(&(
                 "SP6INA".to_string(),
                 "20m".to_string(),
                 "CW".to_string()
@@ -1396,10 +1375,11 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
         {
             let awards = fixture
                 .ingestor
-                .awards
+                .awards_sink()
+                .engine()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            assert!(awards.worked_calls.contains(&(
+            assert!(awards.worked_calls.combinations().contains(&(
                 "SP6INA".to_string(),
                 "20m".to_string(),
                 "CW".to_string()
@@ -1449,11 +1429,12 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
         {
             let awards = fixture
                 .ingestor
-                .awards
+                .awards_sink()
+                .engine()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             assert_eq!(awards.worked_calls.len(), 0);
-            assert_eq!(awards.worked_dxcc_all.len(), 0);
+            assert_eq!(awards.worked_dxcc_all().len(), 0);
         }
 
         let qso = sample_valid_qso("SP6INA");
@@ -1465,15 +1446,16 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
 
         let awards = fixture
             .ingestor
-            .awards
+            .awards_sink()
+            .engine()
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        assert!(awards.worked_calls.contains(&(
+        assert!(awards.worked_calls.combinations().contains(&(
             "SP6INA".to_string(),
             "20m".to_string(),
             "CW".to_string()
         )));
-        assert!(awards.worked_dxcc_all.contains(&269));
+        assert!(awards.worked_dxcc_all().contains(&269));
     }
 
     #[test]
@@ -1643,10 +1625,11 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
         {
             let awards = fixture
                 .ingestor
-                .awards
+                .awards_sink()
+                .engine()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            assert!(awards.worked_calls.contains(&(
+            assert!(awards.worked_calls.combinations().contains(&(
                 "SP6INA".to_string(),
                 "20m".to_string(),
                 "CW".to_string()
@@ -1681,11 +1664,12 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
         {
             let awards = fixture
                 .ingestor
-                .awards
+                .awards_sink()
+                .engine()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             assert!(
-                !awards.worked_calls.contains(&(
+                !awards.worked_calls.combinations().contains(&(
                     "SP6INA".to_string(),
                     "20m".to_string(),
                     "CW".to_string()
@@ -1693,7 +1677,7 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
                 "stary stan 20m CW nie może pozostać po edycji"
             );
             assert!(
-                awards.worked_calls.contains(&(
+                awards.worked_calls.combinations().contains(&(
                     "SP6INA".to_string(),
                     "40m".to_string(),
                     "SSB".to_string()
@@ -1749,7 +1733,8 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
         {
             let awards = fixture
                 .ingestor
-                .awards
+                .awards_sink()
+                .engine()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             assert_eq!(
@@ -1823,15 +1808,16 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
         {
             let awards = fixture
                 .ingestor
-                .awards
+                .awards_sink()
+                .engine()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            assert!(awards.worked_calls.contains(&(
+            assert!(awards.worked_calls.combinations().contains(&(
                 "SP6INA".to_string(),
                 "20m".to_string(),
                 "CW".to_string()
             )));
-            assert!(!awards.worked_calls.contains(&(
+            assert!(!awards.worked_calls.combinations().contains(&(
                 "FAILUPDATE".to_string(),
                 "40m".to_string(),
                 "CW".to_string()
@@ -1855,11 +1841,11 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
         {
             let mut awards = fixture
                 .ingestor
-                .awards
+                .awards_sink()
+                .engine()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            awards.worked_calls.clear();
-            awards.worked_dxcc_all.clear();
+            *awards = AwardsEngine::new();
             assert_eq!(awards.worked_calls.len(), 0);
         }
 
@@ -1870,16 +1856,17 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
         {
             let awards = fixture
                 .ingestor
-                .awards
+                .awards_sink()
+                .engine()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             assert_eq!(awards.worked_calls.len(), 2);
-            assert!(awards.worked_calls.contains(&(
+            assert!(awards.worked_calls.combinations().contains(&(
                 "SP1AAA".to_string(),
                 "20m".to_string(),
                 "CW".to_string()
             )));
-            assert!(awards.worked_calls.contains(&(
+            assert!(awards.worked_calls.combinations().contains(&(
                 "SP2BBB".to_string(),
                 "20m".to_string(),
                 "CW".to_string()
@@ -1943,7 +1930,8 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
         {
             let awards = fixture
                 .ingestor
-                .awards
+                .awards_sink()
+                .engine()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             assert_eq!(awards.scoped_journal_id.as_deref(), Some("DEFAULT"));
@@ -1951,6 +1939,7 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
             assert!(
                 awards
                     .worked_calls
+                    .combinations()
                     .iter()
                     .all(|(call, _, _)| call == "SP1AAA")
             );
@@ -1969,13 +1958,15 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
         fixture.ingestor.rebuild_derived_state("CONTEST").unwrap();
         let awards = fixture
             .ingestor
-            .awards
+            .awards_sink()
+            .engine()
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         assert_eq!(awards.scoped_journal_id.as_deref(), Some("CONTEST"));
         assert!(
             awards
                 .worked_calls
+                .combinations()
                 .iter()
                 .all(|(call, _, _)| call == "SP9ZZZ")
         );
@@ -2022,25 +2013,18 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
             other => panic!("expected QsoLogged, got {other:?}"),
         }
 
-        // Dyplomy przebudowuje wywołujący (GUI) — ścieżka odroczona ich nie dotyka.
+        // `v1.5.0` #6: dyplomy zmieniła delta `Updated` przy `COMMIT` (bez odczytu dziennika
+        // i bez przebudowy) — stary znak zniknął, nowy jest, zanim wywołujący opublikuje event.
         {
             let awards = fixture
                 .ingestor
-                .awards
+                .awards_sink()
+                .engine()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            assert!(
-                awards
-                    .worked_calls
-                    .iter()
-                    .any(|(call, _, _)| call == "SP1AAA")
-            );
-            assert!(
-                !awards
-                    .worked_calls
-                    .iter()
-                    .any(|(call, _, _)| call == "SP3XYZ")
-            );
+            let combinations = awards.worked_calls.combinations();
+            assert!(!combinations.iter().any(|(call, _, _)| call == "SP1AAA"));
+            assert!(combinations.iter().any(|(call, _, _)| call == "SP3XYZ"));
         }
 
         // Brak wiersza = Ok(None), bez błędu i bez zdarzenia.
@@ -2061,18 +2045,21 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
             .unwrap();
         let awards = fixture
             .ingestor
-            .awards
+            .awards_sink()
+            .engine()
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         assert!(
             awards
                 .worked_calls
+                .combinations()
                 .iter()
                 .any(|(call, _, _)| call == "SP3XYZ")
         );
         assert!(
             !awards
                 .worked_calls
+                .combinations()
                 .iter()
                 .any(|(call, _, _)| call == "SP1AAA")
         );

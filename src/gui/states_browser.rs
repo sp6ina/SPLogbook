@@ -18,9 +18,9 @@ enum RefStatus {
 
 impl RefStatus {
     fn of_state(engine: &AwardsEngine, code: &str) -> Self {
-        if engine.confirmed_was.contains(code) {
+        if engine.confirmed_was().contains(code) {
             RefStatus::Confirmed
-        } else if engine.worked_was.contains(code) {
+        } else if engine.worked_was().contains(code) {
             RefStatus::Worked
         } else {
             RefStatus::Needed

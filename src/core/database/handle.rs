@@ -183,6 +183,8 @@ struct Timeouts {
 
 struct Shared {
     writer: Arc<Mutex<LogDatabase>>,
+    /// Rozgłaszanie `QsoDelta` po `COMMIT` pisarza (`v1.5.0` #6).
+    hub: Arc<super::delta::DeltaHub>,
     timeouts: Timeouts,
     state: Mutex<State>,
     /// Nowe zadanie albo zmiana stanu dla wątków.
@@ -262,9 +264,14 @@ fn run_write<T>(
     f: impl FnOnce(&mut LogDatabase) -> rusqlite::Result<T>,
 ) -> DbResult<T> {
     match catch_unwind(AssertUnwindSafe(|| f(&mut *db))) {
-        Ok(result) => result.map_err(DbError::Sqlite),
+        Ok(result) => {
+            // `v1.5.0` #6: delty zapisów z transakcji zadania — po jej `COMMIT`.
+            db.flush_deferred_deltas();
+            result.map_err(DbError::Sqlite)
+        }
         Err(payload) => {
             db.roll_back_open_transaction();
+            db.discard_deferred_deltas();
             log::error!("log database operation panicked: {}", panic_text(&*payload));
             Err(DbError::Panicked(panic_text(&*payload)))
         }
@@ -515,12 +522,15 @@ impl DbHandle {
     }
 
     fn with_timeouts(writer: Arc<Mutex<LogDatabase>>, timeouts: Timeouts) -> Self {
-        let reader_path = writer
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .file_path();
+        let hub = Arc::new(super::delta::DeltaHub::default());
+        let reader_path = {
+            let mut db = writer.lock().unwrap_or_else(PoisonError::into_inner);
+            db.attach_delta_hub(Arc::clone(&hub));
+            db.file_path()
+        };
         let shared = Arc::new(Shared {
             writer,
+            hub,
             timeouts,
             state: Mutex::new(State {
                 mode: DbMode::Running,
@@ -569,6 +579,13 @@ impl DbHandle {
     #[cfg(test)]
     pub(crate) fn queued_writes(&self) -> usize {
         self.shared.lock().writer_jobs.len()
+    }
+
+    /// Rozgłaszanie `QsoDelta` pisarza (`v1.5.0` #6). Po zamianie połączenia piszącego (np.
+    /// przywrócenie kopii) nowe połączenie trzeba dopiąć: `LogDatabase::attach_delta_hub`.
+    #[must_use]
+    pub fn delta_hub(&self) -> Arc<super::delta::DeltaHub> {
+        Arc::clone(&self.shared.hub)
     }
 
     /// Jedyne połączenie piszące. Model przejściowy (O1): wyłącznie dla GUI i testów — `api`,

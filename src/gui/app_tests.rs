@@ -232,12 +232,14 @@ fn gui_import_adif_content_success_duplicates_and_state_refresh() {
         assert!(
             awards_guard
                 .worked_calls
+                .combinations()
                 .iter()
                 .any(|(call, _, _)| call == "SP6INA")
         );
         assert!(
             awards_guard
                 .worked_calls
+                .combinations()
                 .iter()
                 .any(|(call, _, _)| call == "DL1ABC")
         );
@@ -301,7 +303,13 @@ fn form_qso_save_success_and_side_effects() {
     // 3. Awards i SCP zaktualizowane
     {
         let awards = app.services.awards_engine.lock().unwrap();
-        assert!(awards.worked_calls.iter().any(|(c, _, _)| c == "SP6INA"));
+        assert!(
+            awards
+                .worked_calls
+                .combinations()
+                .iter()
+                .any(|(c, _, _)| c == "SP6INA")
+        );
     }
     {
         let scp = app.services.scp_engine.lock().unwrap();
@@ -468,7 +476,13 @@ fn wsjtx_qso_ingest_advisory_issue_persists_and_registers() {
 
     {
         let awards = app.services.awards_engine.lock().unwrap();
-        assert!(awards.worked_calls.iter().any(|(c, _, _)| c == "K1ABC"));
+        assert!(
+            awards
+                .worked_calls
+                .combinations()
+                .iter()
+                .any(|(c, _, _)| c == "K1ABC")
+        );
     }
     {
         let scp = app.services.scp_engine.lock().unwrap();
@@ -4123,8 +4137,8 @@ fn awards_after_incremental_delete_match_a_rebuild_from_the_database() {
         .awards_engine
         .lock()
         .unwrap()
-        .worked_dxcc_all
-        .clone();
+        .worked_dxcc_all()
+        .to_set();
     app.rebuild_awards_full();
     assert!(app.settle_log(SETTLE));
     let rebuilt = app
@@ -4132,8 +4146,8 @@ fn awards_after_incremental_delete_match_a_rebuild_from_the_database() {
         .awards_engine
         .lock()
         .unwrap()
-        .worked_dxcc_all
-        .clone();
+        .worked_dxcc_all()
+        .to_set();
     assert_eq!(incremental, rebuilt);
     assert!(!incremental.contains(&230));
 }
@@ -4151,10 +4165,10 @@ fn v141_awards_after_edit_match_a_rebuild_from_the_database() {
         Vec<(String, String, String)>,
     ) {
         let awards = app.services.awards_engine.lock().unwrap();
-        let mut worked: Vec<u32> = awards.worked_dxcc_all.iter().copied().collect();
-        let mut confirmed: Vec<u32> = awards.confirmed_dxcc.iter().copied().collect();
+        let mut worked: Vec<u32> = awards.worked_dxcc_all().iter().copied().collect();
+        let mut confirmed: Vec<u32> = awards.confirmed_dxcc().iter().copied().collect();
         let mut calls: Vec<(String, String, String)> =
-            awards.worked_calls.iter().cloned().collect();
+            awards.worked_calls.combinations().iter().cloned().collect();
         worked.sort_unstable();
         confirmed.sort_unstable();
         calls.sort();
@@ -4233,10 +4247,16 @@ fn v141_audit_edit_event_follows_the_awards_and_a_failed_read_keeps_the_new_reco
     edited.dxcc = Some(223);
     app.log_view.editing_qso = Some(edited.clone());
     app.save_edited_qso();
-    // MED-08: `QsoLogged` dopiero po przebudowie dyplomów (w tle, publikowane w wątku UI).
+    // MED-08 (`v1.5.0` #6): dyplomy zmieniła delta przy `COMMIT`, więc gdy `QsoLogged` jest już
+    // w kanale, silnik zna nową encję — bez czekania na przebudowę w tle.
     assert!(
-        events.try_recv().is_err(),
-        "no event before the awards are rebuilt"
+        app.services
+            .awards_engine
+            .lock()
+            .unwrap()
+            .worked_dxcc_all()
+            .contains(&223),
+        "the awards already follow the edit when the event is out"
     );
     assert!(app.settle_log(SETTLE));
     let mut logged = Vec::new();
@@ -4251,7 +4271,7 @@ fn v141_audit_edit_event_follows_the_awards_and_a_failed_read_keeps_the_new_reco
             .awards_engine
             .lock()
             .unwrap()
-            .worked_dxcc_all
+            .worked_dxcc_all()
             .contains(&223)
     );
 
@@ -9732,25 +9752,33 @@ fn v141_frame_texts(shapes: &[egui::epaint::ClippedShape]) -> String {
 fn v141_awards_matrix_shows_wwff_and_rda_tabs() {
     let mut app = qso_form_test_app();
     app.gui.appearance.language = crate::core::i18n::Language::En;
+    // `v1.5.0` #6: rekordy idą do bazy — dyplomy zmienia delta przy `COMMIT`, a kolumna
+    // ostatniego QSO czyta wiersz leniwie po `id`.
+    assert!(app.settle_log(SETTLE));
     {
-        let mut awards = app.services.awards_engine.lock().unwrap();
-        awards.register_qso_record(&QsoRecord {
+        let db = app.services.log_db.lock().unwrap();
+        db.insert_qso(&QsoRecord {
             callsign: "SP9WWF".to_string(),
             band: "40m".to_string(),
             mode: "SSB".to_string(),
             qso_date: "20261201".to_string(),
+            time_on: "1200".to_string(),
             wwff_ref: Some("SPFF-0001".to_string()),
             ..Default::default()
-        });
-        awards.register_qso_record(&QsoRecord {
+        })
+        .unwrap();
+        db.insert_qso(&QsoRecord {
             callsign: "UA3RDA".to_string(),
             band: "20m".to_string(),
             mode: "CW".to_string(),
             qso_date: "20261202".to_string(),
+            time_on: "1200".to_string(),
             state: Some("MA-01".to_string()),
             ..Default::default()
-        });
+        })
+        .unwrap();
     }
+    assert!(app.settle_log(SETTLE));
     app.gui.windows.awards_matrix_tab = 4;
 
     for (subtab, title_key, reference, callsign) in [
@@ -10151,7 +10179,7 @@ fn v150_window_first_start_reaches_readiness_without_the_whole_journal() {
             .awards_engine
             .lock()
             .unwrap()
-            .worked_dxcc_all
+            .worked_dxcc_all()
             .is_empty()
     );
 
@@ -10171,7 +10199,7 @@ fn v150_window_first_start_reaches_readiness_without_the_whole_journal() {
             .awards_engine
             .lock()
             .unwrap()
-            .worked_dxcc_all
+            .worked_dxcc_all()
             .contains(&230)
     );
     // Domyślna ścieżka nigdy nie trzyma pełnego dziennika w buforze widoku.
@@ -10231,7 +10259,7 @@ fn v150_mutations_during_the_load_are_neither_lost_nor_duplicated() {
         );
         let awards = app.services.awards_engine.lock().unwrap();
         assert!(
-            awards.worked_dxcc_all.contains(&223),
+            awards.worked_dxcc_all().contains(&223),
             "edit reached the awards"
         );
         drop(awards);
@@ -10401,4 +10429,64 @@ fn v150_legacy_log_view_is_opt_in_and_keeps_the_buffer_path() {
     );
     assert!(app.settle_log(SETTLE));
     assert_eq!(app.log_view_total(), 101);
+}
+
+/// `v1.5.0` #6: zapisy spoza widoku (REST API, sync LAN — ingest i `DbHandle`) docierają do
+/// `LogIndex` przez `DeltaHub`, a dyplomy zmieniają się przy `COMMIT`, bez przeładowania.
+#[test]
+fn v150_api_and_sync_writes_reach_the_log_index_and_the_awards() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 50)]);
+    assert!(app.settle_log(SETTLE));
+    let mut qso = QsoRecord::new("K1API", "20m", "CW");
+    qso.dxcc = Some(291);
+    qso.journal_id = Some("DEFAULT".to_string());
+    let outcome = app
+        .services
+        .ingestor
+        .ingest(qso, crate::core::ingest::QsoOrigin::RestApi)
+        .unwrap();
+    let id = outcome.qso.id.unwrap();
+    assert!(
+        app.services
+            .awards_engine
+            .lock()
+            .unwrap()
+            .worked_dxcc_all()
+            .contains(&291),
+        "awards follow the commit at once"
+    );
+    assert!(app.settle_log(SETTLE));
+    assert_eq!(app.journal_len(), 51, "the index got the API insert");
+    assert_eq!(app.previous_qsos("K1API").len(), 1);
+
+    let mut edited = outcome.qso.clone();
+    edited.callsign = "K1EDIT".to_string();
+    app.services
+        .ingestor
+        .update_existing_scoped(id, "DEFAULT", edited)
+        .unwrap()
+        .unwrap();
+    assert!(app.settle_log(SETTLE));
+    assert_eq!(app.previous_qsos("K1API"), Vec::<QsoRecord>::new());
+    assert_eq!(app.previous_qsos("K1EDIT").len(), 1);
+
+    app.services
+        .db
+        .write_blocking(move |db| db.delete_qso_scoped(id, "DEFAULT"))
+        .unwrap();
+    assert!(app.settle_log(SETTLE));
+    assert_eq!(
+        app.journal_len(),
+        50,
+        "the sync-style delete reached the index"
+    );
+    assert!(
+        !app.services
+            .awards_engine
+            .lock()
+            .unwrap()
+            .worked_dxcc_all()
+            .contains(&291)
+    );
 }

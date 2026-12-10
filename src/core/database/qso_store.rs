@@ -12,6 +12,7 @@ use super::schema::{
     for_storage, qso_from_row,
 };
 
+use super::delta::{BATCH_DELTA_LIMIT, BatchKind, QsoChange};
 use crate::core::qso::{QsoIdentity, QsoRecord};
 
 use rusqlite::{OptionalExtension, Result, params};
@@ -48,29 +49,15 @@ impl LogDatabase {
         self.with_extra_fields(row)
     }
 
-    /// Wstawia nowy rekord QSO do bazy i zwraca nadane ID
+    /// Wstawia nowy rekord QSO do bazy i zwraca nadane ID (`v1.5.0` #6: wiersz `I` w
+    /// `qso_history` w tej samej transakcji, `QsoDelta` po `COMMIT`).
     pub fn insert_qso(&self, qso: &QsoRecord) -> Result<i64> {
-        let stored = for_storage(qso);
-        let data_params = bind_params(&stored);
-        let identity_key = qso.identity().canonical_key();
-
-        let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(QSO_DATA_COLUMN_COUNT + 1);
-        params.extend_from_slice(&data_params);
-        params.push(&identity_key);
-
-        if qso.extra_fields.is_empty() {
-            let mut stmt = self.conn.prepare_cached(&QSO_SQL.insert)?;
-            stmt.execute(params.as_slice())?;
-            return Ok(self.conn.last_insert_rowid());
-        }
-        let tx = self.conn.unchecked_transaction()?;
-        let id = {
-            let mut stmt = tx.prepare_cached(&QSO_SQL.insert)?;
-            stmt.execute(params.as_slice())?;
-            tx.last_insert_rowid()
-        };
-        write_extra_fields(&tx, id, &qso.extra_fields)?;
-        tx.commit()?;
+        let tx = self.write_tx()?;
+        let mut set = self.begin_changeset(&tx)?;
+        let id = insert_row(&tx, qso, None)?;
+        set.record(&tx, QsoChange::Inserted(Box::new(stored_record(qso, id))))?;
+        let own = tx.commit()?;
+        self.publish_delta(own, set.into_delta(None));
         Ok(id)
     }
 
@@ -78,30 +65,15 @@ impl LogDatabase {
     pub fn restore_qso_scoped(&self, journal_id: &str, qso: &QsoRecord) -> Result<i64> {
         let mut owned = qso.clone();
         owned.journal_id = Some(journal_id.to_string());
-        let Some(id) = owned.id else {
-            return self.insert_qso(&owned);
-        };
-        let stored = for_storage(&owned);
-        let data_params = bind_params(&stored);
-        let identity_key = owned.identity().canonical_key();
-
-        let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(QSO_DATA_COLUMN_COUNT + 2);
-        params.extend_from_slice(&data_params);
-        params.push(&id);
-        params.push(&identity_key);
-
-        if owned.extra_fields.is_empty() {
-            let mut stmt = self.conn.prepare_cached(&QSO_SQL.insert_with_id)?;
-            stmt.execute(params.as_slice())?;
-            return Ok(id);
-        }
-        let tx = self.conn.unchecked_transaction()?;
-        {
-            let mut stmt = tx.prepare_cached(&QSO_SQL.insert_with_id)?;
-            stmt.execute(params.as_slice())?;
-        }
-        write_extra_fields(&tx, id, &owned.extra_fields)?;
-        tx.commit()?;
+        let tx = self.write_tx()?;
+        let mut set = self.begin_changeset(&tx)?;
+        let id = insert_row(&tx, &owned, owned.id)?;
+        set.record(
+            &tx,
+            QsoChange::Inserted(Box::new(stored_record(&owned, id))),
+        )?;
+        let own = tx.commit()?;
+        self.publish_delta(own, set.into_delta(None));
         Ok(id)
     }
 
@@ -114,40 +86,32 @@ impl LogDatabase {
         if qsos.is_empty() {
             return Ok(Vec::new());
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
+        let mut set = self.begin_changeset(&tx)?;
+        let per_row = qsos.len() <= BATCH_DELTA_LIMIT;
         let mut restored_ids = Vec::with_capacity(qsos.len());
-        {
-            let mut stmt_with_id = tx.prepare_cached(&QSO_SQL.insert_with_id)?;
-            let mut stmt_no_id = tx.prepare_cached(&QSO_SQL.insert)?;
-            for q in qsos {
-                let mut owned = q.clone();
-                owned.journal_id = Some(journal_id.to_string());
-                let stored = for_storage(&owned);
-                let data_params = bind_params(&stored);
-                let identity_key = owned.identity().canonical_key();
-
-                if let Some(id) = owned.id {
-                    let mut params: Vec<&dyn rusqlite::ToSql> =
-                        Vec::with_capacity(QSO_DATA_COLUMN_COUNT + 2);
-                    params.extend_from_slice(&data_params);
-                    params.push(&id);
-                    params.push(&identity_key);
-                    stmt_with_id.execute(params.as_slice())?;
-                    write_extra_fields(&tx, id, &owned.extra_fields)?;
-                    restored_ids.push(id);
-                } else {
-                    let mut params: Vec<&dyn rusqlite::ToSql> =
-                        Vec::with_capacity(QSO_DATA_COLUMN_COUNT + 1);
-                    params.extend_from_slice(&data_params);
-                    params.push(&identity_key);
-                    stmt_no_id.execute(params.as_slice())?;
-                    let new_id = tx.last_insert_rowid();
-                    write_extra_fields(&tx, new_id, &owned.extra_fields)?;
-                    restored_ids.push(new_id);
-                }
+        for q in qsos {
+            let mut owned = q.clone();
+            owned.journal_id = Some(journal_id.to_string());
+            let id = insert_row(&tx, &owned, owned.id)?;
+            if per_row {
+                set.record(
+                    &tx,
+                    QsoChange::Inserted(Box::new(stored_record(&owned, id))),
+                )?;
+            } else {
+                set.push(QsoChange::Inserted(Box::default()));
             }
+            restored_ids.push(id);
         }
-        tx.commit()?;
+        if !per_row {
+            set.batch_row(&tx, BatchKind::Restore, journal_id, &restored_ids)?;
+        }
+        let own = tx.commit()?;
+        self.publish_delta(
+            own,
+            set.into_batch_delta(BatchKind::Restore, vec![journal_id.to_string()], per_row),
+        );
         Ok(restored_ids)
     }
 
@@ -162,38 +126,50 @@ impl LogDatabase {
     /// Migracja 12 (O5): triggery `qso_fts` są wstrzymane flagą `fts_control.suspended` na czas
     /// partii, a nowe rekordy (z `NOTES` z `qso_extra` tej samej partii) trafiają do `qso_fts`
     /// jednym `INSERT … SELECT` przed zatwierdzeniem. Wszystko w jednej transakcji: błąd wycofuje
-    /// rekordy, FTS i flagę, a czytelnicy WAL nigdy nie widzą `suspended = 1`.
+    /// rekordy, FTS, flagę i wiersz `B` historii (`v1.5.0` #6), a czytelnicy WAL nigdy nie widzą
+    /// `suspended = 1`. Delta po `COMMIT`: rekordy partii do `BATCH_DELTA_LIMIT`, większa partia
+    /// to `JournalReset` dotkniętych dzienników.
     pub fn batch_insert_qsos(&self, qsos: &[QsoRecord]) -> Result<usize> {
-        let tx = self.conn.unchecked_transaction()?;
-        let mut count = 0;
-        let last_id_before: i64 =
-            tx.query_row("SELECT COALESCE(MAX(id), 0) FROM qso_records", [], |r| {
-                r.get(0)
-            })?;
+        let tx = self.write_tx()?;
+        let mut set = self.begin_changeset(&tx)?;
+        let keep_rows = qsos.len() <= BATCH_DELTA_LIMIT;
+        let last_id_before = Self::max_qso_id(&tx)?;
         tx.execute("UPDATE fts_control SET suspended = 1 WHERE id = 1", [])?;
-        {
-            let mut stmt = tx.prepare_cached(&QSO_SQL.insert)?;
-            for qso in qsos {
-                let stored = for_storage(qso);
-                let data_params = bind_params(&stored);
-                let identity_key = qso.identity().canonical_key();
-
-                let mut params: Vec<&dyn rusqlite::ToSql> =
-                    Vec::with_capacity(QSO_DATA_COLUMN_COUNT + 1);
-                params.extend_from_slice(&data_params);
-                params.push(&identity_key);
-
-                stmt.execute(params.as_slice())?;
-                write_extra_fields(&tx, tx.last_insert_rowid(), &qso.extra_fields)?;
-                count += 1;
+        let mut ids = Vec::with_capacity(qsos.len());
+        let mut journals: Vec<String> = Vec::new();
+        for qso in qsos {
+            let id = insert_row(&tx, qso, None)?;
+            ids.push(id);
+            let stored = stored_record(qso, id);
+            let journal = stored
+                .journal_id
+                .clone()
+                .unwrap_or_else(|| "DEFAULT".to_string());
+            if !journals.contains(&journal) {
+                journals.push(journal);
             }
+            set.push(QsoChange::Inserted(Box::new(if keep_rows {
+                stored
+            } else {
+                QsoRecord::default()
+            })));
         }
         tx.execute(
             &format!("{FTS_INSERT} {FTS_ROW_SELECT} WHERE r.id > ?1"),
             params![last_id_before],
         )?;
         tx.execute("UPDATE fts_control SET suspended = 0 WHERE id = 1", [])?;
-        tx.commit()?;
+        if !ids.is_empty() {
+            set.batch_row(&tx, BatchKind::Import, &journals.join(","), &ids)?;
+        }
+        let own = tx.commit()?;
+        let count = ids.len();
+        if count > 0 {
+            self.publish_delta(
+                own,
+                set.into_batch_delta(BatchKind::Import, journals, keep_rows),
+            );
+        }
         Ok(count)
     }
 
@@ -236,109 +212,151 @@ impl LogDatabase {
 
     /// Usuwa łączność z bazy po ID z wymuszeniem przynależności do journal_id
     pub fn delete_qso_scoped(&self, id: i64, journal_id: &str) -> Result<bool> {
-        let rows = self.conn.execute(
-            "DELETE FROM qso_records WHERE id = ?1 AND journal_id = ?2",
-            params![id, journal_id],
-        )?;
-        Ok(rows > 0)
+        Ok(self.delete_rows(&[id], Some(journal_id))? > 0)
     }
 
     /// Bezpieczne masowe usuwanie wielu rekordów QSO po ID z wymuszeniem przynależności do journal_id
     pub fn delete_multiple_qsos_scoped(&self, ids: &[i64], journal_id: &str) -> Result<usize> {
-        if ids.is_empty() {
-            return Ok(0);
-        }
-
-        let mut count = 0;
-        let tx = self.conn.unchecked_transaction()?;
-        {
-            let mut stmt =
-                tx.prepare("DELETE FROM qso_records WHERE id = ?1 AND journal_id = ?2")?;
-            for id in ids {
-                count += stmt.execute(params![id, journal_id])?;
-            }
-        }
-        tx.commit()?;
-        Ok(count)
+        self.delete_rows(ids, Some(journal_id))
     }
 
     /// Usuwa łączność z bazy po ID (domyślny dziennik lub bez sprawdzania)
     pub fn delete_qso(&self, id: i64) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM qso_records WHERE id = ?1", params![id])?;
-        Ok(())
+        self.delete_rows(&[id], None).map(|_| ())
     }
 
     /// Bezpieczne masowe usuwanie wielu rekordów QSO po ID
     pub fn delete_multiple_qsos(&self, ids: &[i64]) -> Result<usize> {
+        self.delete_rows(ids, None)
+    }
+
+    /// Usunięcie rekordów `ids` (opcjonalnie tylko z dziennika `journal_id`) w jednej
+    /// transakcji z wierszami `D` (do `BATCH_DELTA_LIMIT`, inaczej jeden `B`) i deltą po `COMMIT`.
+    fn delete_rows(&self, ids: &[i64], journal_id: Option<&str>) -> Result<usize> {
         if ids.is_empty() {
             return Ok(0);
         }
-        let mut count = 0;
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
+        let mut set = self.begin_changeset(&tx)?;
+        let per_row = ids.len() <= BATCH_DELTA_LIMIT;
+        let mut deleted = Vec::new();
+        let mut journals: Vec<String> = Vec::new();
         {
-            let mut stmt = tx.prepare("DELETE FROM qso_records WHERE id = ?1")?;
+            let mut stmt = tx.prepare_cached(
+                "DELETE FROM qso_records WHERE id = ?1 AND (?2 IS NULL OR journal_id = ?2)",
+            )?;
             for id in ids {
-                count += stmt.execute(params![id])?;
+                let before = if per_row {
+                    self.snapshot_qso(*id)?
+                } else {
+                    None
+                };
+                if stmt.execute(params![id, journal_id])? == 0 {
+                    continue;
+                }
+                deleted.push(*id);
+                if let Some(before) = before {
+                    let journal = before
+                        .journal_id
+                        .clone()
+                        .unwrap_or_else(|| "DEFAULT".into());
+                    if !journals.contains(&journal) {
+                        journals.push(journal);
+                    }
+                    set.record(&tx, QsoChange::Deleted(Box::new(before)))?;
+                } else {
+                    set.push(QsoChange::Deleted(Box::default()));
+                }
             }
         }
-        tx.commit()?;
+        if !per_row && !deleted.is_empty() {
+            let journal = journal_id.unwrap_or("*");
+            set.batch_row(&tx, BatchKind::Delete, journal, &deleted)?;
+            journals = match journal_id {
+                Some(journal) => vec![journal.to_string()],
+                // Usunięcie bez zakresu i bez migawek: przebudowa wszystkich dzienników.
+                None => self.journal_ids()?,
+            };
+        }
+        let own = tx.commit()?;
+        let count = deleted.len();
+        if count == 1 && per_row {
+            self.publish_delta(own, set.into_delta(None));
+        } else if count > 0 {
+            self.publish_delta(
+                own,
+                set.into_batch_delta(BatchKind::Delete, journals, per_row),
+            );
+        }
         Ok(count)
+    }
+
+    /// Wszystkie dzienniki z QSO i `DEFAULT` (delta `JournalReset` operacji bez zakresu).
+    pub(crate) fn journal_ids(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT COALESCE(journal_id, 'DEFAULT') FROM qso_records")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        let mut out: Vec<String> = rows.collect::<Result<_>>()?;
+        out.push("DEFAULT".to_string());
+        Ok(out)
     }
 
     /// Aktualizuje istniejący rekord QSO w bazie po ID pod warunkiem zgodności journal_id
     pub fn update_qso_scoped(&self, id: i64, journal_id: &str, qso: &QsoRecord) -> Result<bool> {
         let mut owned = qso.clone();
         owned.journal_id = Some(journal_id.to_string());
-        let stored = for_storage(&owned);
-        let data_params = bind_params(&stored);
-        let identity_key = qso.identity().canonical_key();
-
-        let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(QSO_DATA_COLUMN_COUNT + 3);
-        params.extend_from_slice(&data_params);
-        params.push(&identity_key);
-        params.push(&id);
-        params.push(&journal_id);
-
-        if qso.extra_fields.is_empty() {
-            let mut stmt = self.conn.prepare_cached(&QSO_SQL.update_scoped)?;
-            return Ok(stmt.execute(params.as_slice())? > 0);
-        }
-        let tx = self.conn.unchecked_transaction()?;
-        let rows = {
-            let mut stmt = tx.prepare_cached(&QSO_SQL.update_scoped)?;
-            stmt.execute(params.as_slice())?
-        };
-        if rows > 0 {
-            replace_extra_fields(&tx, id, &qso.extra_fields)?;
-        }
-        tx.commit()?;
-        Ok(rows > 0)
+        self.update_row(id, Some(journal_id), &owned)
     }
 
     /// Aktualizuje istniejący rekord QSO w bazie po ID
     pub fn update_qso(&self, id: i64, qso: &QsoRecord) -> Result<()> {
+        self.update_row(id, None, qso).map(|_| ())
+    }
+
+    /// Aktualizacja rekordu z wierszem `U` (migawki przed i po, z `qso_extra`) i deltą po
+    /// `COMMIT`. `qso_extra` jest zastępowane tylko, gdy rekord niesie pola dodatkowe (jak
+    /// dotąd).
+    fn update_row(&self, id: i64, journal_id: Option<&str>, qso: &QsoRecord) -> Result<bool> {
         let stored = for_storage(qso);
         let data_params = bind_params(&stored);
         let identity_key = qso.identity().canonical_key();
-
-        let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(QSO_DATA_COLUMN_COUNT + 2);
+        let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(QSO_DATA_COLUMN_COUNT + 3);
         params.extend_from_slice(&data_params);
         params.push(&identity_key);
         params.push(&id);
-
-        if qso.extra_fields.is_empty() {
-            let mut stmt = self.conn.prepare_cached(&QSO_SQL.update)?;
-            stmt.execute(params.as_slice())?;
-            return Ok(());
+        if let Some(journal) = journal_id.as_ref() {
+            params.push(journal);
         }
-        let tx = self.conn.unchecked_transaction()?;
-        {
-            let mut stmt = tx.prepare_cached(&QSO_SQL.update)?;
-            stmt.execute(params.as_slice())?;
+        let tx = self.write_tx()?;
+        let mut set = self.begin_changeset(&tx)?;
+        let before = self.snapshot_qso(id)?;
+        let rows = {
+            let sql = if journal_id.is_some() {
+                &QSO_SQL.update_scoped
+            } else {
+                &QSO_SQL.update
+            };
+            let mut stmt = tx.prepare_cached(sql)?;
+            stmt.execute(params.as_slice())?
+        };
+        if rows > 0 {
+            if !qso.extra_fields.is_empty() {
+                replace_extra_fields(&tx, id, &qso.extra_fields)?;
+            }
+            if let (Some(before), Some(after)) = (before, self.snapshot_qso(id)?) {
+                set.record(
+                    &tx,
+                    QsoChange::Updated {
+                        before: Box::new(before),
+                        after: Box::new(after),
+                    },
+                )?;
+            }
         }
-        replace_extra_fields(&tx, id, &qso.extra_fields)?;
-        tx.commit()
+        let own = tx.commit()?;
+        self.publish_delta(own, set.into_delta(None));
+        Ok(rows > 0)
     }
 
     /// Pobiera ostatnio zarejestrowane łączności dla wybranego profilu/dziennika
@@ -665,6 +683,36 @@ impl LogDatabase {
         let qsos = self.get_all_qsos_for_journal_with_extras(journal_id)?;
         Ok((qsos.len(), crate::core::adif::export_adx(&qsos)))
     }
+}
+
+/// Wstawia wiersz rekordu (z `id`, gdy podane) i jego `qso_extra`; zwraca `id`.
+fn insert_row(conn: &rusqlite::Connection, qso: &QsoRecord, id: Option<i64>) -> Result<i64> {
+    let stored = for_storage(qso);
+    let data_params = bind_params(&stored);
+    let identity_key = qso.identity().canonical_key();
+    let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(QSO_DATA_COLUMN_COUNT + 2);
+    params.extend_from_slice(&data_params);
+    let id = if let Some(id) = id.as_ref() {
+        params.push(id);
+        params.push(&identity_key);
+        let mut stmt = conn.prepare_cached(&QSO_SQL.insert_with_id)?;
+        stmt.execute(params.as_slice())?;
+        *id
+    } else {
+        params.push(&identity_key);
+        let mut stmt = conn.prepare_cached(&QSO_SQL.insert)?;
+        stmt.execute(params.as_slice())?;
+        conn.last_insert_rowid()
+    };
+    write_extra_fields(conn, id, &qso.extra_fields)?;
+    Ok(id)
+}
+
+/// Rekord tak, jak został zapisany (`for_storage`) z nadanym `id` — stan „po” delty.
+fn stored_record(qso: &QsoRecord, id: i64) -> QsoRecord {
+    let mut stored = for_storage(qso).into_owned();
+    stored.id = Some(id);
+    stored
 }
 
 fn write_extra_fields(

@@ -1062,6 +1062,25 @@ fn v150_gui_never_loads_the_whole_journal() {
     assert!(errors.is_empty(), "{}", errors.join("\n"));
 }
 
+/// `v1.5.0` #6: ingest (zapis, edycja z REST API, import, przebudowa stanu pochodnego) nie
+/// czyta całego dziennika do `Vec<QsoRecord>` — dyplomy zmienia `QsoDelta` przy `COMMIT`.
+#[test]
+fn v150_ingest_never_reads_the_whole_journal() {
+    let sources = production_sources();
+    let mut found = Vec::new();
+    let mut scanned = 0usize;
+    for file in sources
+        .iter()
+        .filter(|f| f.path.starts_with("src/core/ingest/"))
+    {
+        scanned += 1;
+        found.extend(full_log_reads(&file.path, &file.code));
+    }
+    assert!(scanned > 0, "src/core/ingest must be scanned");
+    let errors = full_log_violations(&found, &[]);
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
 #[test]
 fn v150_full_log_guard_detects_calls_and_ignores_comments_literals_and_tests() {
     let src = "pub(crate) fn legacy_journal_rows(&self) -> Vec<QsoRecord> {\r\n    \

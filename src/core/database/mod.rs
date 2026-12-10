@@ -18,6 +18,7 @@
 use rusqlite::{Connection, Result};
 use std::path::Path;
 
+pub mod delta;
 pub mod handle;
 pub mod journal_stream;
 pub mod journals;
@@ -37,6 +38,7 @@ pub mod upload_selection;
 #[cfg(test)]
 mod tests;
 
+pub use delta::{BatchKind, DeltaHub, DeltaSink, QsoChange, QsoDelta};
 pub use handle::{DbError, DbHandle, DbResult, SwapGuard};
 pub use journal_stream::ExportStreamError;
 pub use journals::Journal;
@@ -57,6 +59,27 @@ enum PreMigrationBackup {
 /// Menedżer bazy danych SQLite dla logu łączności
 pub struct LogDatabase {
     conn: Connection,
+    /// Rozgłaszanie `QsoDelta` po `COMMIT` (`v1.5.0` #6; tylko połączenie piszące `DbHandle`).
+    hub: Option<std::sync::Arc<delta::DeltaHub>>,
+    /// Pochodzenie zapisów w `qso_history` (`with_origin`).
+    history_origin: std::cell::Cell<&'static str>,
+    /// Następny `qso_history.action_id` (jedyny pisarz; leniwie z `MAX(action_id)`).
+    next_action: std::cell::Cell<Option<i64>>,
+    /// Delty zapisów wykonanych w transakcji wywołującego — publikowane po zadaniu pisarza,
+    /// jeśli ich wiersz historii przetrwał `COMMIT` (`v1.5.0` #6).
+    deferred: std::cell::RefCell<Vec<delta::QsoDelta>>,
+}
+
+impl LogDatabase {
+    fn from_conn(conn: Connection) -> Self {
+        Self {
+            conn,
+            hub: None,
+            history_origin: std::cell::Cell::new("app"),
+            next_action: std::cell::Cell::new(None),
+            deferred: std::cell::RefCell::new(Vec::new()),
+        }
+    }
 }
 
 /// `cache_size` połączenia piszącego: 32 MiB (wartość ujemna = KiB; O12, D-31).
@@ -67,13 +90,51 @@ pub const READER_CACHE_KIB: i64 = -16_384;
 /// nie do `RssAnon`), w przeciwieństwie do `cache_size` na stercie.
 pub const MMAP_SIZE_BYTES: i64 = 256 * 1024 * 1024;
 
-/// Ustawia `mmap_size` i loguje, gdy SQLite przyjął mniej (np. 0 na platformie bez `mmap`).
-fn apply_mmap(conn: &Connection) {
-    match conn.query_row(&format!("PRAGMA mmap_size = {MMAP_SIZE_BYTES}"), [], |r| {
+/// Polityka `mmap` połączeń bazy (`v1.5.0` #6, O14 — pomiar wariantów przed decyzją OWNER).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MmapPolicy {
+    /// A: `mmap_size` 256 MiB na pisarzu i czytelnikach puli (stan od Bramki #4).
+    All,
+    /// B: 256 MiB tylko na pisarzu, czytelnicy `mmap_size = 0`.
+    WriterOnly,
+    /// C: `mmap_size = 0` wszędzie.
+    Off,
+}
+
+static MMAP_POLICY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Ustawia politykę `mmap` dla połączeń otwieranych od teraz (domyślnie [`MmapPolicy::All`]).
+pub fn set_mmap_policy(policy: MmapPolicy) {
+    let value = match policy {
+        MmapPolicy::All => 0,
+        MmapPolicy::WriterOnly => 1,
+        MmapPolicy::Off => 2,
+    };
+    MMAP_POLICY.store(value, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Bieżąca polityka `mmap`.
+#[must_use]
+pub fn mmap_policy() -> MmapPolicy {
+    match MMAP_POLICY.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => MmapPolicy::WriterOnly,
+        2 => MmapPolicy::Off,
+        _ => MmapPolicy::All,
+    }
+}
+
+/// Ustawia `mmap_size` według polityki i roli połączenia; loguje, gdy SQLite przyjął mniej
+/// (np. 0 na platformie bez `mmap`).
+fn apply_mmap(conn: &Connection, writer: bool) {
+    let wanted = match (mmap_policy(), writer) {
+        (MmapPolicy::All, _) | (MmapPolicy::WriterOnly, true) => MMAP_SIZE_BYTES,
+        _ => 0,
+    };
+    match conn.query_row(&format!("PRAGMA mmap_size = {wanted}"), [], |r| {
         r.get::<_, i64>(0)
     }) {
-        Ok(granted) if granted >= MMAP_SIZE_BYTES => {}
-        Ok(granted) => log::warn!("mmap_size: requested {MMAP_SIZE_BYTES} B, granted {granted} B"),
+        Ok(granted) if granted >= wanted => {}
+        Ok(granted) => log::warn!("mmap_size: requested {wanted} B, granted {granted} B"),
         Err(e) => log::warn!("mmap_size: {e}"),
     }
 }
@@ -157,7 +218,7 @@ impl LogDatabase {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
 
-        let mut db = Self { conn };
+        let mut db = Self::from_conn(conn);
         db.init_schema()?;
         Ok(db)
     }
@@ -171,7 +232,7 @@ impl LogDatabase {
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        let mut db = Self { conn };
+        let mut db = Self::from_conn(conn);
         db.init_schema()?;
         Ok(db)
     }
@@ -213,7 +274,7 @@ impl LogDatabase {
         conn.pragma_update(None, "query_only", true)?;
         // O12: mniejszy cache czytelnika (16 MiB), wspólne strony pliku przez `mmap`.
         conn.pragma_update(None, "cache_size", READER_CACHE_KIB)?;
-        apply_mmap(&conn);
+        apply_mmap(&conn, false);
         let version = Self::probe_schema_version(&conn)?;
         if version != LATEST_SCHEMA_VERSION {
             return Err(rusqlite::Error::SqliteFailure(
@@ -223,7 +284,7 @@ impl LogDatabase {
                 )),
             ));
         }
-        Ok(Self { conn })
+        Ok(Self::from_conn(conn))
     }
 
     /// Wolne miejsce przed zaległymi migracjami bazy z QSO (O14): co najmniej 2× rozmiar pliku
@@ -285,7 +346,7 @@ impl LogDatabase {
             .conn
             .pragma_update(None, "cache_size", WRITER_CACHE_KIB);
         if self.file_path().is_some() {
-            apply_mmap(&self.conn);
+            apply_mmap(&self.conn, true);
         }
         let _ = self
             .conn
@@ -317,6 +378,10 @@ impl LogDatabase {
 
     /// Kilka zapytań w jednej transakcji odczytu — spójny obraz bazy (WAL).
     pub fn read_snapshot<T>(&self, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        // Wewnątrz otwartej transakcji (np. zagnieżdżona migawka) jest już spójny obraz.
+        if !self.conn.is_autocommit() {
+            return f(self);
+        }
         let snapshot = self.conn.unchecked_transaction()?;
         let out = f(self)?;
         snapshot.commit()?;

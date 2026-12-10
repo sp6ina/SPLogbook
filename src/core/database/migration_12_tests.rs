@@ -183,6 +183,7 @@ fn plan_rules() -> Vec<PlanRule> {
         // 12. 5B.2: strumień dziennika (eksporty, dyplomy, kolejka QSL), sesja zawodów, pola `qso_extra`.
         rule("journal stream newest first", journal_stream::journal_qsos_sql(true), chrono, false),
         rule("journal stream oldest first", journal_stream::journal_qsos_sql(false), chrono, false),
+        rule("awards narrow stream", journal_stream::award_rows_sql(), chrono, false),
         rule("contest session window", journal_stream::chrono_window_sql(), chrono, false),
         rule("contest session null chrono", journal_stream::chrono_null_sql(), chrono, false),
         rule("journal extra fields", journal_stream::JOURNAL_EXTRAS_SQL.to_string(), "idx_qso_journal", true),
@@ -225,7 +226,7 @@ fn v150_m12_every_chrono_query_is_covered_by_the_plan_guard() {
             ("search.rs", 1),
             ("upload_selection.rs", 3),
             ("log_index_sql.rs", 1),
-            ("journal_stream.rs", 1)
+            ("journal_stream.rs", 2)
         ],
         "a new ORDER_CHRONO query needs a rule in plan_rules()"
     );
@@ -733,10 +734,10 @@ fn v150_m12_agg_slots_agree_with_the_awards_engine() {
             .map(|e| e.unwrap().parse().unwrap())
             .collect()
     };
-    assert_eq!(entities("DXCC", false), engine.worked_dxcc_all);
-    assert_eq!(entities("DXCC", true), engine.confirmed_dxcc);
-    assert_eq!(entities("WAZ", false), engine.worked_waz);
-    assert_eq!(entities("WAZ", true), engine.confirmed_waz);
+    assert_eq!(entities("DXCC", false), engine.worked_dxcc_all().to_set());
+    assert_eq!(entities("DXCC", true), engine.confirmed_dxcc().to_set());
+    assert_eq!(entities("WAZ", false), engine.worked_waz().to_set());
+    assert_eq!(entities("WAZ", true), engine.confirmed_waz().to_set());
 }
 
 // =============================================================================================

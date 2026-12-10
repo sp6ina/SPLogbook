@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
+#[cfg(test)]
+mod delta_tests;
+#[cfg(test)]
+mod legacy_oracle;
+pub mod sink;
+
 use crate::core::qso::QsoRecord;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 
 /// Lista 50 stanów USA w programie WAS (Worked All States)
 pub const US_STATES: [&str; 50] = [
@@ -215,142 +222,644 @@ pub fn extract_rda_reference(text: &str) -> Option<String> {
     None
 }
 
-/// Silnik śledzenia postępu dyplomowego (krajowego i międzynarodowego)
-pub struct AwardsEngine {
-    pub scoped_journal_id: Option<String>,
-    pub worked_calls: HashSet<(String, String, String)>,
-    pub worked_dxcc_all: HashSet<u32>,
-    pub worked_dxcc_band: HashSet<(u32, String)>,
-    pub worked_dxcc_mode: HashSet<(u32, String)>,
-    pub confirmed_dxcc: HashSet<u32>,
-    pub worked_waz: HashSet<u32>,
-    pub confirmed_waz: HashSet<u32>,
-    pub worked_was: HashSet<String>,
-    pub confirmed_was: HashSet<String>,
-    pub worked_wac: HashSet<String>,
-    pub confirmed_wac: HashSet<String>,
-    pub worked_wpx: HashSet<String>,
-    pub worked_vucc: HashSet<String>,
-    pub worked_vucc_band: HashSet<(String, String)>,
-    pub worked_iota: HashSet<String>,
-    pub worked_sota: HashSet<String>,
-    pub worked_pota: HashSet<String>,
-    pub worked_pga: HashSet<String>,
-
-    pub worked_sp_districts: HashSet<String>,
-    pub confirmed_sp_districts: HashSet<String>,
-    pub worked_wae: HashSet<u32>,
-    pub confirmed_wae: HashSet<u32>,
-    pub worked_wae_extra: HashSet<String>,
-    pub confirmed_wae_extra: HashSet<String>,
-    pub worked_wwff: HashSet<String>,
-    pub confirmed_wwff: HashSet<String>,
-    pub worked_rda: HashSet<String>,
-    pub confirmed_rda: HashSet<String>,
-
-    // Szczegółowe mapy łączności dla programów (podgląd w zakładce Inne)
-    pub details_wpx: std::collections::HashMap<String, Vec<AwardWorkedRecord>>,
-    pub details_iota: std::collections::HashMap<String, Vec<AwardWorkedRecord>>,
-    pub details_vucc: std::collections::HashMap<String, Vec<AwardWorkedRecord>>,
-    pub details_sota: std::collections::HashMap<String, Vec<AwardWorkedRecord>>,
-    pub details_pota: std::collections::HashMap<String, Vec<AwardWorkedRecord>>,
-    pub details_pga: std::collections::HashMap<String, Vec<AwardWorkedRecord>>,
-    /// Łączności per referencja WWFF (zakładka WWFF, STAGE-V141 #6).
-    pub details_wwff: std::collections::HashMap<String, Vec<AwardWorkedRecord>>,
-    /// Łączności per referencja RDA (zakładka RDA, STAGE-V141 #6).
-    pub details_rda: std::collections::HashMap<String, Vec<AwardWorkedRecord>>,
+/// Liczniki jednego slotu dyplomu: liczba QSO i liczba QSO potwierdzonych każdym kanałem
+/// (dokładnie `'Y'`, jak triggery `agg_journal_slot`). Potwierdzenie slotu to istnienie
+/// potwierdzającego QSO, więc wynik każdej polityki sponsora wynika z liczników (`v1.5.0` #6).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counters {
+    pub worked: u32,
+    pub paper: u32,
+    pub lotw: u32,
+    pub eqsl: u32,
 }
 
-/// Szczegółowy rekord zaliczonej łączności dla dyplomów z zakładki "Inne"
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AwardWorkedRecord {
-    pub key: String, // np. "SP6", "EU-001", "JO81", "WR01", "SP/SZ-001", "SP-0001"
-    pub callsign: String,
-    pub band: String,
-    pub mode: String,
-    pub qso_date: String,
-    pub is_confirmed: bool,
+/// Polityka potwierdzenia sponsora.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sponsor {
+    /// Karta QSL.
+    Paper,
+    /// LoTW.
+    Lotw,
+    /// eQSL.
+    Eqsl,
+    /// ARRL / CQ / DARC: karta albo LoTW (bez eQSL).
+    ArrlCq,
+    /// Dowolne potwierdzenie (z eQSL) — programy terenowe i lokalne.
+    Any,
 }
 
-impl AwardWorkedRecord {
-    /// Rekord łączności `qso` zaliczającej referencję `key`.
-    fn of(qso: &QsoRecord, key: String, is_confirmed: bool) -> Self {
+/// Kanały potwierdzenia jednego QSO.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Confirmations {
+    pub paper: bool,
+    pub lotw: bool,
+    pub eqsl: bool,
+}
+
+impl Confirmations {
+    /// Kanały rekordu (dokładnie `'Y'`).
+    #[must_use]
+    pub fn of(qso: &QsoRecord) -> Self {
         Self {
-            key,
-            callsign: qso.callsign.clone(),
-            band: qso.band.clone(),
-            mode: qso.mode.clone(),
-            qso_date: qso.qso_date.clone(),
-            is_confirmed,
+            paper: qso.qsl_rcvd == "Y",
+            lotw: qso.lotw_qsl_rcvd == "Y",
+            eqsl: qso.eqsl_qsl_rcvd == "Y",
         }
     }
 }
 
+impl Counters {
+    fn step(&mut self, confirmations: Confirmations, sign: i64) {
+        let apply = |value: &mut u32, on: bool| {
+            if on {
+                *value = u32::try_from(i64::from(*value) + sign).unwrap_or(0);
+            }
+        };
+        apply(&mut self.worked, true);
+        apply(&mut self.paper, confirmations.paper);
+        apply(&mut self.lotw, confirmations.lotw);
+        apply(&mut self.eqsl, confirmations.eqsl);
+    }
+
+    /// Czy slot jest potwierdzony według polityki `sponsor`.
+    #[must_use]
+    pub fn confirmed(&self, sponsor: Sponsor) -> bool {
+        match sponsor {
+            Sponsor::Paper => self.paper > 0,
+            Sponsor::Lotw => self.lotw > 0,
+            Sponsor::Eqsl => self.eqsl > 0,
+            Sponsor::ArrlCq => self.paper > 0 || self.lotw > 0,
+            Sponsor::Any => self.paper > 0 || self.lotw > 0 || self.eqsl > 0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.worked == 0
+    }
+}
+
+/// Liczniki slotów jednego dyplomu (`HashMap<SlotKey, Counters>`).
+#[derive(Debug, Clone)]
+pub struct Tally<K: Eq + Hash> {
+    slots: HashMap<K, Counters>,
+}
+
+impl<K: Eq + Hash> Default for Tally<K> {
+    fn default() -> Self {
+        Self {
+            slots: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Eq + Hash> Tally<K> {
+    fn step(&mut self, key: K, confirmations: Confirmations, sign: i64) {
+        let entry = self.slots.entry(key);
+        match entry {
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                slot.get_mut().step(confirmations, sign);
+                if slot.get().is_empty() {
+                    slot.remove();
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                if sign > 0 {
+                    slot.insert(Counters::default()).step(confirmations, sign);
+                }
+            }
+        }
+    }
+
+    /// Liczniki slotu.
+    pub fn get<Q>(&self, key: &Q) -> Option<&Counters>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.slots.get(key)
+    }
+
+    /// Wszystkie sloty z licznikami.
+    pub fn iter(&self) -> impl Iterator<Item = (&K, &Counters)> {
+        self.slots.iter()
+    }
+
+    /// Zrobione sloty (co najmniej jedno QSO).
+    #[must_use]
+    pub fn worked(&self) -> SlotView<'_, K> {
+        SlotView {
+            tally: self,
+            sponsor: None,
+        }
+    }
+
+    /// Sloty potwierdzone według `sponsor`.
+    #[must_use]
+    pub fn confirmed(&self, sponsor: Sponsor) -> SlotView<'_, K> {
+        SlotView {
+            tally: self,
+            sponsor: Some(sponsor),
+        }
+    }
+
+    fn memory_bytes(&self) -> usize {
+        self.slots.capacity() * (std::mem::size_of::<(K, Counters)>() + 1)
+    }
+}
+
+/// Widok zbioru slotów (zrobionych albo potwierdzonych): API jak dawny `HashSet`.
+#[derive(Clone, Copy)]
+pub struct SlotView<'a, K: Eq + Hash> {
+    tally: &'a Tally<K>,
+    sponsor: Option<Sponsor>,
+}
+
+impl<'a, K: Eq + Hash> SlotView<'a, K> {
+    fn holds(&self, counters: &Counters) -> bool {
+        self.sponsor.is_none_or(|s| counters.confirmed(s))
+    }
+
+    /// Czy slot należy do widoku.
+    pub fn contains<Q>(&self, key: &Q) -> bool
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.tally.slots.get(key).is_some_and(|c| self.holds(c))
+    }
+
+    /// Liczba slotów widoku.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self.sponsor {
+            None => self.tally.slots.len(),
+            Some(_) => self.tally.slots.values().filter(|c| self.holds(c)).count(),
+        }
+    }
+
+    /// Czy widok jest pusty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Klucze widoku.
+    pub fn iter(&self) -> impl Iterator<Item = &'a K> + '_ {
+        self.tally
+            .slots
+            .iter()
+            .filter(|(_, c)| self.holds(c))
+            .map(|(k, _)| k)
+    }
+}
+
+impl<K: Eq + Hash + Clone> SlotView<'_, K> {
+    /// Kopia kluczy (testy, porównania).
+    #[must_use]
+    pub fn to_set(&self) -> HashSet<K> {
+        self.iter().cloned().collect()
+    }
+}
+
+/// Członkowie klucza dyplomu z listą szczegółów (zakładka „Inne”): liczniki i `(chrono_utc,
+/// id)` QSO posortowane rosnąco — najnowsze QSO jest ostatnie (O6). Szczegóły QSO są czytane
+/// leniwie po `id`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Members {
+    pub counters: Counters,
+    pub qsos: Vec<(i64, i64)>,
+}
+
+impl Members {
+    /// Najnowsze QSO klucza `(chrono_utc, id)`.
+    #[must_use]
+    pub fn newest(&self) -> Option<(i64, i64)> {
+        self.qsos.last().copied()
+    }
+
+    fn step(&mut self, member: Option<(i64, i64)>, confirmations: Confirmations, sign: i64) {
+        self.counters.step(confirmations, sign);
+        let Some(member) = member else {
+            return;
+        };
+        match self.qsos.binary_search(&member) {
+            Ok(at) if sign < 0 => {
+                self.qsos.remove(at);
+            }
+            Err(at) if sign > 0 => self.qsos.insert(at, member),
+            _ => {}
+        }
+    }
+}
+
+/// Mapa kluczy dyplomu na członków.
+pub type MemberMap = HashMap<String, Members>;
+
+fn step_members(
+    map: &mut MemberMap,
+    key: String,
+    member: Option<(i64, i64)>,
+    confirmations: Confirmations,
+    sign: i64,
+) {
+    let entry = map.entry(key);
+    match entry {
+        std::collections::hash_map::Entry::Occupied(mut slot) => {
+            slot.get_mut().step(member, confirmations, sign);
+            if slot.get().counters.is_empty() {
+                slot.remove();
+            }
+        }
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            if sign > 0 {
+                slot.insert(Members::default())
+                    .step(member, confirmations, sign);
+            }
+        }
+    }
+}
+
+/// Licznik „worked before” `(znak, pasmo, emisja)` (O7): klucze w jednym interneże
+/// (arena tekstu), liczba QSO na klucz — O(1), bez trzech `String` na kombinację.
+#[derive(Debug)]
+pub struct WorkedBefore {
+    keys: crate::core::log_index::interner::Interner,
+}
+
+impl Default for WorkedBefore {
+    fn default() -> Self {
+        Self {
+            keys: crate::core::log_index::interner::Interner::new(
+                "worked_before",
+                u32::MAX as usize,
+            ),
+        }
+    }
+}
+
+impl WorkedBefore {
+    fn key(call: &str, band: &str, mode: &str) -> String {
+        format!(
+            "{}\u{1f}{band}\u{1f}{}",
+            call.to_uppercase(),
+            mode.to_uppercase()
+        )
+    }
+
+    fn step(&self, call: &str, band: &str, mode: &str, sign: i32) {
+        let key = Self::key(call, band, mode);
+        if let Ok(id) = self.keys.intern(&key) {
+            self.keys.add_count(id, sign);
+        }
+    }
+
+    /// Czy jest QSO z tym znakiem na tym paśmie tą emisją (znak i emisja bez względu na
+    /// wielkość liter, pasmo dokładnie — jak dawny `worked_calls`).
+    #[must_use]
+    pub fn contains(&self, call: &str, band: &str, mode: &str) -> bool {
+        self.keys
+            .lookup(&Self::key(call, band, mode))
+            .is_some_and(|id| self.keys.count(id) > 0)
+    }
+
+    /// Zeruje licznik (testy).
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Liczba kombinacji z co najmniej jednym QSO.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        (0..self.keys.len())
+            .filter(|&id| self.keys.count(id as u32) > 0)
+            .count()
+    }
+
+    /// Czy brak kombinacji.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Kombinacje `(znak, pasmo, emisja)` z co najmniej jednym QSO (testy, diagnostyka).
+    #[must_use]
+    pub fn combinations(&self) -> HashSet<(String, String, String)> {
+        (0..self.keys.len())
+            .filter(|&id| self.keys.count(id as u32) > 0)
+            .filter_map(|id| {
+                let key = self.keys.value(id as u32);
+                let mut parts = key.split('\u{1f}');
+                Some((
+                    parts.next()?.to_string(),
+                    parts.next()?.to_string(),
+                    parts.next()?.to_string(),
+                ))
+            })
+            .collect()
+    }
+
+    fn memory_bytes(&self) -> usize {
+        self.keys.memory_bytes()
+    }
+}
+
+/// Klucze dyplomów jednego QSO (`v1.5.0` #6): wyznaczane w jednym miejscu, więc dodanie i
+/// odjęcie rekordu są dokładnie odwracalne, a każdy `(dyplom, slot)` rośnie najwyżej o 1.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AwardKeys {
+    pub call: String,
+    pub band: String,
+    pub mode: String,
+    pub confirmations: Confirmations,
+    pub member: Option<(i64, i64)>,
+    pub dxcc: Option<u32>,
+    pub waz: Option<u32>,
+    pub was: Option<String>,
+    pub wac: Option<String>,
+    pub wpx: Option<String>,
+    pub iota: Option<String>,
+    /// `(klucz pasma VUCC, lokator 4-znakowy)`.
+    pub vucc: Option<(String, String)>,
+    pub sota: Option<String>,
+    pub pota: Vec<String>,
+    pub pga: Option<String>,
+    pub wwff: Vec<String>,
+    pub rda: Vec<String>,
+    pub sp_district: Option<String>,
+    pub wae: Option<u32>,
+    pub wae_extra: Option<String>,
+}
+
+impl AwardKeys {
+    /// Klucze rekordu — te same reguły co dawne `register_qso_record` + `register_qso_full`.
+    #[must_use]
+    pub fn of(qso: &QsoRecord) -> Self {
+        let call = qso.callsign.to_uppercase();
+        let band = qso.band.clone();
+        let mode = qso.mode.to_uppercase();
+        let member = qso.id.map(|id| {
+            (
+                crate::core::database::schema::chrono_utc(&qso.qso_date, &qso.time_on)
+                    .unwrap_or(i64::MIN),
+                id,
+            )
+        });
+        let clean = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(|v| v.trim().to_uppercase())
+                .filter(|v| !v.is_empty())
+        };
+        let vucc = if is_vucc_eligible(&qso.band, qso.prop_mode.as_deref()) {
+            qso.gridsquare.as_ref().and_then(|g| {
+                let g = g.trim().to_uppercase();
+                (g.is_ascii() && g.len() >= 4).then(|| {
+                    (
+                        vucc_band_key(&qso.band, qso.prop_mode.as_deref()),
+                        g[..4].to_string(),
+                    )
+                })
+            })
+        } else {
+            None
+        };
+        let mut pota: Vec<String> = qso
+            .pota_ref
+            .as_deref()
+            .map(|p| {
+                crate::core::award_refs::split_reference_list(p)
+                    .into_iter()
+                    .map(str::to_ascii_uppercase)
+                    .collect()
+            })
+            .unwrap_or_default();
+        pota.sort_unstable();
+        pota.dedup();
+        let mut wwff: Vec<String> = Vec::new();
+        let mut rda: Vec<String> = Vec::new();
+        if let Some(ref field) = qso.wwff_ref {
+            wwff.extend(
+                crate::core::award_refs::split_reference_list(field)
+                    .into_iter()
+                    .filter_map(normalize_wwff_ref),
+            );
+        }
+        if let Some(ref comment) = qso.comment {
+            wwff.extend(extract_wwff_reference(comment));
+            rda.extend(extract_rda_reference(comment));
+        }
+        if let Some(ref p) = qso.pota_ref {
+            wwff.extend(extract_wwff_reference(p));
+        }
+        if let Some(ref state) = qso.state {
+            rda.extend(extract_rda_reference(state));
+        }
+        wwff.sort_unstable();
+        wwff.dedup();
+        rda.sort_unstable();
+        rda.dedup();
+        let wpx = Some(crate::core::prefix::extract_wpx_prefix(&call)).filter(|p| !p.is_empty());
+        let (wae, wae_extra) = match crate::core::contest_multipliers::detect_wae_entity(&call) {
+            Some(extra) if WAE_EUROPEAN_EXTRA_ENTITIES.contains(&extra) => {
+                (None, Some(extra.to_string()))
+            }
+            _ => (qso.dxcc.filter(|d| WAE_EUROPEAN_ENTITIES.contains(d)), None),
+        };
+        Self {
+            confirmations: Confirmations::of(qso),
+            member,
+            dxcc: qso.dxcc,
+            waz: qso.cqz.filter(|z| (1..=40).contains(z)),
+            was: qso
+                .state
+                .as_deref()
+                .and_then(|st| normalize_was_state(st, qso.dxcc)),
+            wac: qso
+                .continent
+                .as_deref()
+                .map(|c| c.trim().to_uppercase())
+                .filter(|c| CONTINENTS.contains(&c.as_str())),
+            wpx,
+            iota: clean(&qso.iota),
+            vucc,
+            sota: clean(&qso.sota_ref),
+            pota,
+            pga: clean(&qso.pga_ref),
+            wwff,
+            rda,
+            sp_district: extract_sp_district(&call),
+            wae,
+            wae_extra,
+            call,
+            band,
+            mode,
+        }
+    }
+}
+
+/// Silnik śledzenia postępu dyplomowego na licznikach (`v1.5.0` #6, roadmapa v3 §5.2 p. 5):
+/// sloty dyplomów z licznikami per kanał potwierdzenia, listy członków `(chrono_utc, id)` dla
+/// dyplomów ze szczegółami i licznik „worked before”. `register_qso_record` /
+/// `unregister_qso_record` są dokładnie odwrotne, więc delta `QsoDelta` daje ten sam stan co
+/// pełna przebudowa.
+#[derive(Debug)]
+pub struct AwardsEngine {
+    pub scoped_journal_id: Option<String>,
+    /// Wersja stanu — rośnie przy każdej zmianie (klucz cache widoków, `v1.5.0` #6).
+    pub version: u64,
+    pub worked_calls: WorkedBefore,
+    pub dxcc: Tally<u32>,
+    pub dxcc_band: Tally<(u32, String)>,
+    pub dxcc_mode: Tally<(u32, String)>,
+    pub waz: Tally<u32>,
+    pub was: Tally<String>,
+    pub wac: Tally<String>,
+    pub vucc_band: Tally<(String, String)>,
+    pub sp_districts: Tally<String>,
+    pub wae: Tally<u32>,
+    pub wae_extra: Tally<String>,
+    pub wpx: MemberMap,
+    pub iota: MemberMap,
+    /// Klucz `pasmo:lokator`.
+    pub vucc: MemberMap,
+    pub sota: MemberMap,
+    pub pota: MemberMap,
+    pub pga: MemberMap,
+    pub wwff: MemberMap,
+    pub rda: MemberMap,
+}
+
+/// Widok kluczy mapy członków (zrobione albo potwierdzone według polityki).
+#[derive(Clone, Copy)]
+pub struct MemberView<'a> {
+    map: &'a MemberMap,
+    sponsor: Option<Sponsor>,
+    /// VUCC: klucz mapy `pasmo:lokator`, widok po samym lokatorze.
+    grid_only: bool,
+}
+
+impl<'a> MemberView<'a> {
+    fn keys(&self) -> HashSet<&'a str> {
+        self.map
+            .iter()
+            .filter(|(_, m)| self.sponsor.is_none_or(|s| m.counters.confirmed(s)))
+            .map(|(k, _)| {
+                if self.grid_only {
+                    k.split_once(':').map_or(k.as_str(), |(_, grid)| grid)
+                } else {
+                    k.as_str()
+                }
+            })
+            .collect()
+    }
+
+    /// Czy klucz należy do widoku.
+    #[must_use]
+    pub fn contains(&self, key: &str) -> bool {
+        if self.grid_only {
+            return self.keys().contains(key);
+        }
+        self.map
+            .get(key)
+            .is_some_and(|m| self.sponsor.is_none_or(|s| m.counters.confirmed(s)))
+    }
+
+    /// Liczba kluczy.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        if self.grid_only || self.sponsor.is_some() {
+            return self.keys().len();
+        }
+        self.map.len()
+    }
+
+    /// Czy widok jest pusty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Źródło wersji stanu silników (unikalne w procesie).
+static ENGINE_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_engine_version() -> u64 {
+    ENGINE_VERSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Default for AwardsEngine {
     fn default() -> Self {
-        Self::new()
+        Self {
+            scoped_journal_id: None,
+            version: next_engine_version(),
+            worked_calls: WorkedBefore::default(),
+            dxcc: Tally::default(),
+            dxcc_band: Tally::default(),
+            dxcc_mode: Tally::default(),
+            waz: Tally::default(),
+            was: Tally::default(),
+            wac: Tally::default(),
+            vucc_band: Tally::default(),
+            sp_districts: Tally::default(),
+            wae: Tally::default(),
+            wae_extra: Tally::default(),
+            wpx: MemberMap::default(),
+            iota: MemberMap::default(),
+            vucc: MemberMap::default(),
+            sota: MemberMap::default(),
+            pota: MemberMap::default(),
+            pga: MemberMap::default(),
+            wwff: MemberMap::default(),
+            rda: MemberMap::default(),
+        }
     }
 }
 
 impl AwardsEngine {
     pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Pusty stan dyplomów ograniczony do dziennika `journal_id`.
+    #[must_use]
+    pub fn for_journal(journal_id: &str) -> Self {
         Self {
-            scoped_journal_id: None,
-            worked_calls: HashSet::new(),
-            worked_dxcc_all: HashSet::new(),
-            worked_dxcc_band: HashSet::new(),
-            worked_dxcc_mode: HashSet::new(),
-            confirmed_dxcc: HashSet::new(),
-            worked_waz: HashSet::new(),
-            confirmed_waz: HashSet::new(),
-            worked_was: HashSet::new(),
-            confirmed_was: HashSet::new(),
-            worked_wac: HashSet::new(),
-            confirmed_wac: HashSet::new(),
-            worked_wpx: HashSet::new(),
-            worked_vucc: HashSet::new(),
-            worked_vucc_band: HashSet::new(),
-            worked_iota: HashSet::new(),
-            worked_sota: HashSet::new(),
-            worked_pota: HashSet::new(),
-            worked_pga: HashSet::new(),
-            worked_sp_districts: HashSet::new(),
-            confirmed_sp_districts: HashSet::new(),
-            worked_wae: HashSet::new(),
-            confirmed_wae: HashSet::new(),
-            worked_wae_extra: HashSet::new(),
-            confirmed_wae_extra: HashSet::new(),
-            worked_wwff: HashSet::new(),
-            confirmed_wwff: HashSet::new(),
-            worked_rda: HashSet::new(),
-            confirmed_rda: HashSet::new(),
-            details_wpx: std::collections::HashMap::new(),
-            details_iota: std::collections::HashMap::new(),
-            details_vucc: std::collections::HashMap::new(),
-            details_sota: std::collections::HashMap::new(),
-            details_pota: std::collections::HashMap::new(),
-            details_pga: std::collections::HashMap::new(),
-            details_wwff: std::collections::HashMap::new(),
-            details_rda: std::collections::HashMap::new(),
+            scoped_journal_id: Some(journal_id.to_string()),
+            ..Self::default()
         }
     }
 
-    /// Pusty stan dyplomów ograniczony do dziennika `journal_id` (przebudowa strumieniowa
-    /// rekordami [`Self::register_qso_record`], `v1.5.0` #5).
-    #[must_use]
-    pub fn for_journal(journal_id: &str) -> Self {
-        let mut engine = Self::new();
-        engine.scoped_journal_id = Some(journal_id.to_string());
-        engine
+    /// Buduje silnik dziennika z wąskiego strumienia (`v1.5.0` #6) w jednej migawce odczytu;
+    /// zwraca też `qso_history.seq` migawki (O5). `None` — anulowano (`cancel` sprawdzane co
+    /// `CANCEL_CHECK_ROWS` wierszy).
+    pub fn build_from_db(
+        db: &crate::core::database::LogDatabase,
+        journal_id: &str,
+        cancel: &dyn Fn() -> bool,
+    ) -> rusqlite::Result<Option<(i64, Self)>> {
+        db.read_snapshot(|db| {
+            let seq = db.history_seq()?;
+            let mut engine = Self::for_journal(journal_id);
+            let mut cancelled = false;
+            let mut seen = 0usize;
+            db.for_each_award_row(journal_id, |qso| {
+                seen += 1;
+                if seen.is_multiple_of(crate::core::log_index::CANCEL_CHECK_ROWS) && cancel() {
+                    cancelled = true;
+                    return std::ops::ControlFlow::Break(());
+                }
+                engine.register_qso_record(&qso);
+                std::ops::ControlFlow::Continue(())
+            })?;
+            Ok((!cancelled).then_some((seq, engine)))
+        })
     }
 
-    /// Odbudowuje stan dyplomów wyłącznie dla wskazanego dziennika (DATA-005)
+    /// Odbudowuje stan dyplomów wyłącznie dla wskazanego dziennika (DATA-005).
     pub fn rebuild_for_journal(&mut self, journal_id: &str, qsos: &[QsoRecord]) {
         *self = Self::for_journal(journal_id);
         for q in qsos {
-            if q.journal_id.as_deref().unwrap_or("DEFAULT") == journal_id {
-                self.register_qso_record(q);
-            }
+            self.register_qso_record(q);
         }
     }
 
@@ -361,196 +870,283 @@ impl AwardsEngine {
         }
     }
 
-    pub fn register_qso_record(&mut self, qso: &QsoRecord) {
-        if let Some(ref scoped) = self.scoped_journal_id {
-            let q_journal = qso.journal_id.as_deref().unwrap_or("DEFAULT");
-            if q_journal != scoped {
-                return;
-            }
-        }
-
-        // Potwierdzenia honorowane przez ARRL/CQ/DARC (karta QSL lub LoTW — bez eQSL)
-        let is_arrl_cq_confirmed = qso.qsl_rcvd == "Y" || qso.lotw_qsl_rcvd == "Y";
-        // Potwierdzenia ogólne (w tym eQSL dla programów terenowych/lokalnych)
-        let is_any_confirmed = is_arrl_cq_confirmed || qso.eqsl_qsl_rcvd == "Y";
-
-        let wpx = crate::core::prefix::extract_wpx_prefix(&qso.callsign);
-        if !wpx.is_empty() {
-            self.details_wpx
-                .entry(wpx.clone())
-                .or_default()
-                .push(AwardWorkedRecord {
-                    key: wpx,
-                    callsign: qso.callsign.clone(),
-                    band: qso.band.clone(),
-                    mode: qso.mode.clone(),
-                    qso_date: qso.qso_date.clone(),
-                    is_confirmed: is_arrl_cq_confirmed,
-                });
-        }
-
-        if let Some(ref i) = qso.iota {
-            let i_clean = i.trim().to_uppercase();
-            if !i_clean.is_empty() {
-                self.details_iota
-                    .entry(i_clean.clone())
-                    .or_default()
-                    .push(AwardWorkedRecord {
-                        key: i_clean,
-                        callsign: qso.callsign.clone(),
-                        band: qso.band.clone(),
-                        mode: qso.mode.clone(),
-                        qso_date: qso.qso_date.clone(),
-                        is_confirmed: is_arrl_cq_confirmed,
-                    });
-            }
-        }
-
-        if is_vucc_eligible(&qso.band, qso.prop_mode.as_deref())
-            && let Some(ref g) = qso.gridsquare
-        {
-            let g_clean = g.trim().to_uppercase();
-            if g_clean.is_ascii() && g_clean.len() >= 4 {
-                let grid4 = g_clean[..4].to_string();
-                let band_key = vucc_band_key(&qso.band, qso.prop_mode.as_deref());
-                self.worked_vucc_band
-                    .insert((band_key.clone(), grid4.clone()));
-                self.worked_vucc.insert(grid4.clone());
-                self.details_vucc
-                    .entry(format!("{band_key}:{grid4}"))
-                    .or_default()
-                    .push(AwardWorkedRecord {
-                        key: grid4,
-                        callsign: qso.callsign.clone(),
-                        band: qso.band.clone(),
-                        mode: qso.mode.clone(),
-                        qso_date: qso.qso_date.clone(),
-                        is_confirmed: is_arrl_cq_confirmed,
-                    });
-            }
-        }
-
-        if let Some(ref s) = qso.sota_ref {
-            let s_clean = s.trim().to_uppercase();
-            if !s_clean.is_empty() {
-                self.details_sota
-                    .entry(s_clean.clone())
-                    .or_default()
-                    .push(AwardWorkedRecord {
-                        key: s_clean,
-                        callsign: qso.callsign.clone(),
-                        band: qso.band.clone(),
-                        mode: qso.mode.clone(),
-                        qso_date: qso.qso_date.clone(),
-                        is_confirmed: is_any_confirmed,
-                    });
-            }
-        }
-
-        if let Some(ref p) = qso.pota_ref {
-            for token in crate::core::award_refs::split_reference_list(p) {
-                let p_clean = token.to_ascii_uppercase();
-                self.details_pota
-                    .entry(p_clean.clone())
-                    .or_default()
-                    .push(AwardWorkedRecord {
-                        key: p_clean,
-                        callsign: qso.callsign.clone(),
-                        band: qso.band.clone(),
-                        mode: qso.mode.clone(),
-                        qso_date: qso.qso_date.clone(),
-                        is_confirmed: is_any_confirmed,
-                    });
-            }
-        }
-
-        if let Some(ref pga) = qso.pga_ref {
-            let pga_clean = pga.trim().to_uppercase();
-            if !pga_clean.is_empty() {
-                self.details_pga
-                    .entry(pga_clean.clone())
-                    .or_default()
-                    .push(AwardWorkedRecord {
-                        key: pga_clean,
-                        callsign: qso.callsign.clone(),
-                        band: qso.band.clone(),
-                        mode: qso.mode.clone(),
-                        qso_date: qso.qso_date.clone(),
-                        is_confirmed: is_any_confirmed,
-                    });
-            }
-        }
-
-        // Detekcja i rejestracja referencji WWFF oraz RDA z dedykowanych pól i komentarza.
-        // Ta sama referencja z kilku pól jednej łączności liczy się raz (szczegóły zakładek).
-        let mut wwff_refs: Vec<String> = Vec::new();
-        let mut rda_refs: Vec<String> = Vec::new();
-        if let Some(ref wwff_field) = qso.wwff_ref {
-            wwff_refs.extend(
-                crate::core::award_refs::split_reference_list(wwff_field)
-                    .into_iter()
-                    .filter_map(normalize_wwff_ref),
-            );
-        }
-        if let Some(ref comment) = qso.comment {
-            wwff_refs.extend(extract_wwff_reference(comment));
-            rda_refs.extend(extract_rda_reference(comment));
-        }
-        if let Some(ref pota) = qso.pota_ref {
-            wwff_refs.extend(extract_wwff_reference(pota));
-        }
-        if let Some(ref state) = qso.state {
-            rda_refs.extend(extract_rda_reference(state));
-        }
-        wwff_refs.sort_unstable();
-        wwff_refs.dedup();
-        rda_refs.sort_unstable();
-        rda_refs.dedup();
-        for wwff in wwff_refs {
-            self.register_wwff(&wwff, is_any_confirmed);
-            self.details_wwff
-                .entry(wwff.clone())
-                .or_default()
-                .push(AwardWorkedRecord::of(qso, wwff, is_any_confirmed));
-        }
-        for rda in rda_refs {
-            self.register_rda(&rda, is_any_confirmed);
-            self.details_rda
-                .entry(rda.clone())
-                .or_default()
-                .push(AwardWorkedRecord::of(qso, rda, is_any_confirmed));
-        }
-
-        if let Some(district) = extract_sp_district(&qso.callsign.to_uppercase()) {
-            self.worked_sp_districts.insert(district.clone());
-            if is_any_confirmed {
-                self.confirmed_sp_districts.insert(district);
-            }
-        }
-
-        let vucc_grid = if is_vucc_eligible(&qso.band, qso.prop_mode.as_deref()) {
-            qso.gridsquare.as_deref()
-        } else {
-            None
-        };
-
-        self.register_qso_full(
-            &qso.callsign,
-            &qso.band,
-            &qso.mode,
-            qso.dxcc,
-            qso.pga_ref.as_deref(),
-            qso.cqz,
-            qso.state.as_deref(),
-            qso.continent.as_deref(),
-            qso.iota.as_deref(),
-            vucc_grid,
-            qso.sota_ref.as_deref(),
-            qso.pota_ref.as_deref(),
-            is_arrl_cq_confirmed,
-        );
+    /// Czy rekord należy do dziennika silnika (silnik bez zakresu przyjmuje wszystko).
+    #[must_use]
+    pub fn in_scope(&self, qso: &QsoRecord) -> bool {
+        self.scoped_journal_id
+            .as_deref()
+            .is_none_or(|scoped| qso.journal_id.as_deref().unwrap_or("DEFAULT") == scoped)
     }
 
+    /// Dodaje rekord do liczników (rekordy innego dziennika są pomijane).
+    pub fn register_qso_record(&mut self, qso: &QsoRecord) {
+        if self.in_scope(qso) {
+            self.step(&AwardKeys::of(qso), 1);
+        }
+    }
+
+    /// Odejmuje rekord — dokładnie odwrotność [`Self::register_qso_record`].
+    pub fn unregister_qso_record(&mut self, qso: &QsoRecord) {
+        if self.in_scope(qso) {
+            self.step(&AwardKeys::of(qso), -1);
+        }
+    }
+
+    /// Zmiana jednego rekordu (`QsoDelta`): odjęcie stanu sprzed i dodanie stanu po.
+    pub fn replace_qso_record(&mut self, before: &QsoRecord, after: &QsoRecord) {
+        self.unregister_qso_record(before);
+        self.register_qso_record(after);
+    }
+
+    fn step(&mut self, keys: &AwardKeys, sign: i64) {
+        self.version = next_engine_version();
+        let arrl = keys.confirmations;
+        self.worked_calls.step(
+            &keys.call,
+            &keys.band,
+            &keys.mode,
+            i32::try_from(sign).unwrap_or(0),
+        );
+        if let Some(dxcc) = keys.dxcc {
+            self.dxcc.step(dxcc, arrl, sign);
+            self.dxcc_band.step((dxcc, keys.band.clone()), arrl, sign);
+            self.dxcc_mode.step((dxcc, keys.mode.clone()), arrl, sign);
+        }
+        if let Some(zone) = keys.waz {
+            self.waz.step(zone, arrl, sign);
+        }
+        if let Some(state) = &keys.was {
+            self.was.step(state.clone(), arrl, sign);
+        }
+        if let Some(cont) = &keys.wac {
+            self.wac.step(cont.clone(), arrl, sign);
+        }
+        if let Some((band_key, grid)) = &keys.vucc {
+            self.vucc_band
+                .step((band_key.clone(), grid.clone()), arrl, sign);
+            step_members(
+                &mut self.vucc,
+                format!("{band_key}:{grid}"),
+                keys.member,
+                arrl,
+                sign,
+            );
+        }
+        if let Some(district) = &keys.sp_district {
+            self.sp_districts.step(district.clone(), arrl, sign);
+        }
+        if let Some(wae) = keys.wae {
+            self.wae.step(wae, arrl, sign);
+        }
+        if let Some(extra) = &keys.wae_extra {
+            self.wae_extra.step(extra.clone(), arrl, sign);
+        }
+        for (map, key) in [
+            (&mut self.wpx, &keys.wpx),
+            (&mut self.iota, &keys.iota),
+            (&mut self.sota, &keys.sota),
+            (&mut self.pga, &keys.pga),
+        ] {
+            if let Some(key) = key {
+                step_members(map, key.clone(), keys.member, arrl, sign);
+            }
+        }
+        for (map, list) in [
+            (&mut self.pota, &keys.pota),
+            (&mut self.wwff, &keys.wwff),
+            (&mut self.rda, &keys.rda),
+        ] {
+            for key in list {
+                step_members(map, key.clone(), keys.member, arrl, sign);
+            }
+        }
+    }
+
+    // ---- Widoki zgodne z dawnymi zbiorami (polityki potwierdzeń sprzed `v1.5.0` #6) ----
+
+    pub fn worked_dxcc_all(&self) -> SlotView<'_, u32> {
+        self.dxcc.worked()
+    }
+    pub fn confirmed_dxcc(&self) -> SlotView<'_, u32> {
+        self.dxcc.confirmed(Sponsor::ArrlCq)
+    }
+    pub fn worked_dxcc_band(&self) -> SlotView<'_, (u32, String)> {
+        self.dxcc_band.worked()
+    }
+    pub fn worked_dxcc_mode(&self) -> SlotView<'_, (u32, String)> {
+        self.dxcc_mode.worked()
+    }
+    pub fn worked_waz(&self) -> SlotView<'_, u32> {
+        self.waz.worked()
+    }
+    pub fn confirmed_waz(&self) -> SlotView<'_, u32> {
+        self.waz.confirmed(Sponsor::ArrlCq)
+    }
+    pub fn worked_was(&self) -> SlotView<'_, String> {
+        self.was.worked()
+    }
+    pub fn confirmed_was(&self) -> SlotView<'_, String> {
+        self.was.confirmed(Sponsor::ArrlCq)
+    }
+    pub fn worked_wac(&self) -> SlotView<'_, String> {
+        self.wac.worked()
+    }
+    pub fn confirmed_wac(&self) -> SlotView<'_, String> {
+        self.wac.confirmed(Sponsor::ArrlCq)
+    }
+    pub fn worked_vucc_band(&self) -> SlotView<'_, (String, String)> {
+        self.vucc_band.worked()
+    }
+    /// Okręgi SP: jedno naliczenie na QSO, potwierdzenie dowolnym kanałem (jak suma dawnych
+    /// dwóch rejestracji).
+    pub fn worked_sp_districts(&self) -> SlotView<'_, String> {
+        self.sp_districts.worked()
+    }
+    pub fn confirmed_sp_districts(&self) -> SlotView<'_, String> {
+        self.sp_districts.confirmed(Sponsor::Any)
+    }
+    pub fn worked_wae(&self) -> SlotView<'_, u32> {
+        self.wae.worked()
+    }
+    pub fn confirmed_wae(&self) -> SlotView<'_, u32> {
+        self.wae.confirmed(Sponsor::ArrlCq)
+    }
+    pub fn worked_wae_extra(&self) -> SlotView<'_, String> {
+        self.wae_extra.worked()
+    }
+    pub fn confirmed_wae_extra(&self) -> SlotView<'_, String> {
+        self.wae_extra.confirmed(Sponsor::ArrlCq)
+    }
+
+    fn members(map: &MemberMap, sponsor: Option<Sponsor>) -> MemberView<'_> {
+        MemberView {
+            map,
+            sponsor,
+            grid_only: false,
+        }
+    }
+
+    pub fn worked_wpx(&self) -> MemberView<'_> {
+        Self::members(&self.wpx, None)
+    }
+    pub fn worked_iota(&self) -> MemberView<'_> {
+        Self::members(&self.iota, None)
+    }
+    /// Lokatory VUCC (bez pasma).
+    pub fn worked_vucc(&self) -> MemberView<'_> {
+        MemberView {
+            map: &self.vucc,
+            sponsor: None,
+            grid_only: true,
+        }
+    }
+    pub fn worked_sota(&self) -> MemberView<'_> {
+        Self::members(&self.sota, None)
+    }
+    pub fn worked_pota(&self) -> MemberView<'_> {
+        Self::members(&self.pota, None)
+    }
+    pub fn worked_pga(&self) -> MemberView<'_> {
+        Self::members(&self.pga, None)
+    }
+    pub fn worked_wwff(&self) -> MemberView<'_> {
+        Self::members(&self.wwff, None)
+    }
+    pub fn confirmed_wwff(&self) -> MemberView<'_> {
+        Self::members(&self.wwff, Some(Sponsor::Any))
+    }
+    pub fn worked_rda(&self) -> MemberView<'_> {
+        Self::members(&self.rda, None)
+    }
+    pub fn confirmed_rda(&self) -> MemberView<'_> {
+        Self::members(&self.rda, Some(Sponsor::Any))
+    }
+
+    /// Polityka potwierdzenia szczegółów dyplomów w kolejności zakładki „Inne”: WPX, IOTA,
+    /// VUCC (ARRL/CQ), SOTA, POTA, PGA, WWFF, RDA (dowolne potwierdzenie).
+    pub const DETAILS_SPONSORS: [Sponsor; 8] = [
+        Sponsor::ArrlCq,
+        Sponsor::ArrlCq,
+        Sponsor::ArrlCq,
+        Sponsor::Any,
+        Sponsor::Any,
+        Sponsor::Any,
+        Sponsor::Any,
+        Sponsor::Any,
+    ];
+
+    /// Łączna liczba zaliczonych europejskich encji WAE (DXCC + 5 encji WAE-only).
+    pub fn wae_worked_count(&self) -> usize {
+        self.worked_wae().len() + self.worked_wae_extra().len()
+    }
+
+    /// Łączna liczba potwierdzonych europejskich encji WAE (DXCC + 5 encji WAE-only).
+    pub fn wae_confirmed_count(&self) -> usize {
+        self.confirmed_wae().len() + self.confirmed_wae_extra().len()
+    }
+
+    /// Rejestruje zaliczoną referencję programu WWFF (rekord syntetyczny bez `id`).
+    pub fn register_wwff(&mut self, wwff: &str, is_confirmed: bool) {
+        if normalize_wwff_ref(wwff).is_none() {
+            return;
+        }
+        let qso = QsoRecord {
+            wwff_ref: Some(wwff.to_string()),
+            qsl_rcvd: if is_confirmed { "Y" } else { "N" }.to_string(),
+            journal_id: self.scoped_journal_id.clone(),
+            ..Default::default()
+        };
+        let mut keys = AwardKeys::of(&qso);
+        keys = AwardKeys {
+            wwff: keys.wwff,
+            confirmations: keys.confirmations,
+            ..AwardKeys::default()
+        };
+        self.step_refs_only(&keys);
+    }
+
+    /// Alias dla register_wwff
+    pub fn register_wwff_reference(&mut self, wwff: &str, is_confirmed: bool) {
+        self.register_wwff(wwff, is_confirmed);
+    }
+
+    /// Rejestruje zaliczoną referencję programu RDA (rekord syntetyczny bez `id`).
+    pub fn register_rda(&mut self, rda: &str, is_confirmed: bool) {
+        let Some(clean) = normalize_rda_ref(rda) else {
+            return;
+        };
+        let keys = AwardKeys {
+            rda: vec![clean],
+            confirmations: Confirmations {
+                paper: is_confirmed,
+                ..Confirmations::default()
+            },
+            ..AwardKeys::default()
+        };
+        self.step_refs_only(&keys);
+    }
+
+    fn step_refs_only(&mut self, keys: &AwardKeys) {
+        self.version = next_engine_version();
+        for key in &keys.wwff {
+            step_members(&mut self.wwff, key.clone(), None, keys.confirmations, 1);
+        }
+        for key in &keys.rda {
+            step_members(&mut self.rda, key.clone(), None, keys.confirmations, 1);
+        }
+    }
+
+    /// Alias dla register_rda
+    pub fn register_rda_reference(&mut self, rda: &str, is_confirmed: bool) {
+        self.register_rda(rda, is_confirmed);
+    }
+
+    /// Rejestruje rekord QSO w silniku nagród (alias dla `register_qso_record`)
+    pub fn ingest_qso(&mut self, qso: &QsoRecord) {
+        self.register_qso_record(qso);
+    }
+
+    /// Rejestracja z samych pól (testy, narzędzia): rekord syntetyczny bez `id`.
     pub fn register_qso(
         &mut self,
         call: &str,
@@ -581,161 +1177,24 @@ impl AwardsEngine {
         pota: Option<&str>,
         is_confirmed: bool,
     ) {
-        let call = call.to_uppercase();
-        let band = band.to_string();
-        let mode = mode.to_uppercase();
-
-        self.worked_calls
-            .insert((call.clone(), band.clone(), mode.clone()));
-
-        if let Some(dxcc_id) = dxcc {
-            self.worked_dxcc_all.insert(dxcc_id);
-            self.worked_dxcc_band.insert((dxcc_id, band.clone()));
-            self.worked_dxcc_mode.insert((dxcc_id, mode));
-            if is_confirmed {
-                self.confirmed_dxcc.insert(dxcc_id);
-            }
-        }
-
-        if let Some(z) = cqz
-            && (1..=40).contains(&z)
-        {
-            self.worked_waz.insert(z);
-            if is_confirmed {
-                self.confirmed_waz.insert(z);
-            }
-        }
-
-        if let Some(st) = state
-            && let Some(mapped) = normalize_was_state(st, dxcc)
-        {
-            self.worked_was.insert(mapped.clone());
-            if is_confirmed {
-                self.confirmed_was.insert(mapped);
-            }
-        }
-
-        if let Some(cont) = continent {
-            let c_clean = cont.trim().to_uppercase();
-            if CONTINENTS.contains(&c_clean.as_str()) {
-                self.worked_wac.insert(c_clean.clone());
-                if is_confirmed {
-                    self.confirmed_wac.insert(c_clean);
-                }
-            }
-        }
-
-        if let Some(i) = iota {
-            let i_clean = i.trim().to_uppercase();
-            if !i_clean.is_empty() {
-                self.worked_iota.insert(i_clean);
-            }
-        }
-
-        if is_vucc_eligible(&band, None)
-            && let Some(grid) = gridsquare
-        {
-            let g_clean = grid.trim().to_uppercase();
-            if g_clean.is_ascii() && g_clean.len() >= 4 {
-                let grid4 = g_clean[..4].to_string();
-                let band_key = vucc_band_key(&band, None);
-                self.worked_vucc_band.insert((band_key, grid4.clone()));
-                self.worked_vucc.insert(grid4);
-            }
-        }
-
-        if let Some(s) = sota {
-            let s_clean = s.trim().to_uppercase();
-            if !s_clean.is_empty() {
-                self.worked_sota.insert(s_clean);
-            }
-        }
-
-        if let Some(p) = pota {
-            for token in crate::core::award_refs::split_reference_list(p) {
-                self.worked_pota.insert(token.to_ascii_uppercase());
-            }
-        }
-
-        if let Some(pga_code) = pga {
-            let pga_clean = pga_code.trim().to_uppercase();
-            if !pga_clean.is_empty() {
-                self.worked_pga.insert(pga_clean);
-            }
-        }
-
-        let pfx = crate::core::prefix::extract_wpx_prefix(&call);
-        if !pfx.is_empty() {
-            self.worked_wpx.insert(pfx);
-        }
-
-        if let Some(district) = extract_sp_district(&call) {
-            self.worked_sp_districts.insert(district.clone());
-            if is_confirmed {
-                self.confirmed_sp_districts.insert(district);
-            }
-        }
-
-        if let Some(wae_extra) = crate::core::contest_multipliers::detect_wae_entity(&call)
-            && WAE_EUROPEAN_EXTRA_ENTITIES.contains(&wae_extra)
-        {
-            self.worked_wae_extra.insert(wae_extra.to_string());
-            if is_confirmed {
-                self.confirmed_wae_extra.insert(wae_extra.to_string());
-            }
-        } else if let Some(d) = dxcc
-            && WAE_EUROPEAN_ENTITIES.contains(&d)
-        {
-            self.worked_wae.insert(d);
-            if is_confirmed {
-                self.confirmed_wae.insert(d);
-            }
-        }
-    }
-
-    /// Łączna liczba zaliczonych europejskich encji WAE (DXCC + 5 encji WAE-only).
-    pub fn wae_worked_count(&self) -> usize {
-        self.worked_wae.len() + self.worked_wae_extra.len()
-    }
-
-    /// Łączna liczba potwierdzonych europejskich encji WAE (DXCC + 5 encji WAE-only).
-    pub fn wae_confirmed_count(&self) -> usize {
-        self.confirmed_wae.len() + self.confirmed_wae_extra.len()
-    }
-
-    /// Rejestruje zaliczoną referencję programu WWFF (World Wide Flora and Fauna)
-    pub fn register_wwff(&mut self, wwff: &str, is_confirmed: bool) {
-        if let Some(clean) = normalize_wwff_ref(wwff) {
-            self.worked_wwff.insert(clean.clone());
-            if is_confirmed {
-                self.confirmed_wwff.insert(clean);
-            }
-        }
-    }
-
-    /// Alias dla register_wwff
-    pub fn register_wwff_reference(&mut self, wwff: &str, is_confirmed: bool) {
-        self.register_wwff(wwff, is_confirmed);
-    }
-
-    /// Rejestruje zaliczoną referencję programu RDA (Russian Districts Award)
-    pub fn register_rda(&mut self, rda: &str, is_confirmed: bool) {
-        if let Some(clean) = normalize_rda_ref(rda) {
-            self.worked_rda.insert(clean.clone());
-            if is_confirmed {
-                self.confirmed_rda.insert(clean);
-            }
-        }
-    }
-
-    /// Alias dla register_rda
-    pub fn register_rda_reference(&mut self, rda: &str, is_confirmed: bool) {
-        self.register_rda(rda, is_confirmed);
-    }
-
-    /// Rejestruje rekord QSO w silniku nagród (alias dla `register_qso_record`)
-    pub fn ingest_qso(&mut self, qso: &QsoRecord) {
-        self.register_qso_record(qso);
+        let qso = QsoRecord {
+            callsign: call.to_string(),
+            band: band.to_string(),
+            mode: mode.to_string(),
+            dxcc,
+            pga_ref: pga.map(str::to_string),
+            cqz,
+            state: state.map(str::to_string),
+            continent: continent.map(str::to_string),
+            iota: iota.map(str::to_string),
+            gridsquare: gridsquare.map(str::to_string),
+            sota_ref: sota.map(str::to_string),
+            pota_ref: pota.map(str::to_string),
+            qsl_rcvd: if is_confirmed { "Y" } else { "N" }.to_string(),
+            journal_id: self.scoped_journal_id.clone(),
+            ..Default::default()
+        };
+        self.register_qso_record(&qso);
     }
 
     pub fn check_status(
@@ -762,57 +1221,26 @@ impl AwardsEngine {
         continent: Option<&str>,
         iota: Option<&str>,
     ) -> QsoAwardStatus {
-        let call = call.to_uppercase();
-        let band = band.to_string();
-        let mode = mode.to_uppercase();
-
-        let is_worked_b4 = self
-            .worked_calls
-            .contains(&(call, band.clone(), mode.clone()));
+        let mode_upper = mode.to_uppercase();
+        let is_worked_b4 = self.worked_calls.contains(call, band, mode);
 
         let (is_new_dxcc, is_new_band, is_new_mode) = match dxcc {
-            Some(dxcc_id) => {
-                let new_dxcc = !self.worked_dxcc_all.contains(&dxcc_id);
-                let new_band = !self.worked_dxcc_band.contains(&(dxcc_id, band));
-                let new_mode = !self.worked_dxcc_mode.contains(&(dxcc_id, mode));
-                (new_dxcc, new_band, new_mode)
-            }
+            Some(dxcc_id) => (
+                !self.dxcc.worked().contains(&dxcc_id),
+                !self
+                    .dxcc_band
+                    .worked()
+                    .contains(&(dxcc_id, band.to_string())),
+                !self.dxcc_mode.worked().contains(&(dxcc_id, mode_upper)),
+            ),
             None => (false, false, false),
         };
 
-        let is_new_pga = match pga {
-            Some(code) => {
-                let clean = code.trim().to_uppercase();
-                !clean.is_empty() && !self.worked_pga.contains(&clean)
-            }
-            None => false,
-        };
-
-        let is_new_waz = match cqz {
-            Some(z) => (1..=40).contains(&z) && !self.worked_waz.contains(&z),
-            None => false,
-        };
-
-        let is_new_was = match state {
-            Some(st) => normalize_was_state(st, dxcc)
-                .is_some_and(|mapped| !self.worked_was.contains(&mapped)),
-            None => false,
-        };
-
-        let is_new_wac = match continent {
-            Some(c) => {
-                let c_clean = c.trim().to_uppercase();
-                CONTINENTS.contains(&c_clean.as_str()) && !self.worked_wac.contains(&c_clean)
-            }
-            None => false,
-        };
-
-        let is_new_iota = match iota {
-            Some(i) => {
-                let i_clean = i.trim().to_uppercase();
-                !i_clean.is_empty() && !self.worked_iota.contains(&i_clean)
-            }
-            None => false,
+        let fresh_member = |map: &MemberMap, value: Option<&str>| {
+            value.is_some_and(|v| {
+                let clean = v.trim().to_uppercase();
+                !clean.is_empty() && !map.contains_key(&clean)
+            })
         };
 
         QsoAwardStatus {
@@ -820,12 +1248,51 @@ impl AwardsEngine {
             is_new_dxcc,
             is_new_band,
             is_new_mode,
-            is_new_pga,
-            is_new_waz,
-            is_new_was,
-            is_new_wac,
-            is_new_iota,
+            is_new_pga: fresh_member(&self.pga, pga),
+            is_new_waz: cqz
+                .is_some_and(|z| (1..=40).contains(&z) && !self.waz.worked().contains(&z)),
+            is_new_was: state.is_some_and(|st| {
+                normalize_was_state(st, dxcc).is_some_and(|m| !self.was.worked().contains(&m))
+            }),
+            is_new_wac: continent.is_some_and(|c| {
+                let c = c.trim().to_uppercase();
+                CONTINENTS.contains(&c.as_str()) && !self.wac.worked().contains(&c)
+            }),
+            is_new_iota: fresh_member(&self.iota, iota),
         }
+    }
+
+    /// Pamięć liczników, członków i „worked before” w bajtach (szacunek, pomiar `v1.5.0` #6).
+    #[must_use]
+    pub fn memory_bytes(&self) -> usize {
+        let members = |map: &MemberMap| {
+            map.iter()
+                .map(|(k, m)| {
+                    k.capacity()
+                        + std::mem::size_of::<(String, Members)>()
+                        + m.qsos.capacity() * std::mem::size_of::<(i64, i64)>()
+                        + 8
+                })
+                .sum::<usize>()
+        };
+        self.worked_calls.memory_bytes()
+            + self.dxcc.memory_bytes()
+            + self.dxcc_band.memory_bytes()
+            + self.dxcc_mode.memory_bytes()
+            + self.waz.memory_bytes()
+            + self.was.memory_bytes()
+            + self.wac.memory_bytes()
+            + self.vucc_band.memory_bytes()
+            + self.sp_districts.memory_bytes()
+            + self.wae.memory_bytes()
+            + self.wae_extra.memory_bytes()
+            + [
+                &self.wpx, &self.iota, &self.vucc, &self.sota, &self.pota, &self.pga, &self.wwff,
+                &self.rda,
+            ]
+            .into_iter()
+            .map(members)
+            .sum::<usize>()
     }
 
     pub fn get_polish_district(call: &str) -> Option<PolishDistrictInfo> {
@@ -864,6 +1331,7 @@ mod tests {
     fn v141_wwff_and_rda_details_count_each_qso_once() {
         let mut engine = AwardsEngine::new();
         engine.register_qso_record(&QsoRecord {
+            id: Some(1),
             callsign: "SP9WWF".to_string(),
             band: "40m".to_string(),
             mode: "SSB".to_string(),
@@ -874,6 +1342,7 @@ mod tests {
             ..Default::default()
         });
         engine.register_qso_record(&QsoRecord {
+            id: Some(2),
             callsign: "UA3RDA".to_string(),
             band: "20m".to_string(),
             mode: "CW".to_string(),
@@ -883,31 +1352,35 @@ mod tests {
             ..Default::default()
         });
 
-        assert_eq!(engine.worked_wwff.len(), 2);
+        assert_eq!(engine.worked_wwff().len(), 2);
         assert_eq!(
-            engine.details_wwff["SPFF-0001"].len(),
-            1,
+            engine.wwff["SPFF-0001"].counters.worked, 1,
             "one QSO, one record"
         );
-        assert_eq!(engine.details_wwff["SPFF-0002"].len(), 1);
-        assert!(engine.details_wwff["SPFF-0001"][0].is_confirmed);
-        assert_eq!(engine.details_wwff["SPFF-0001"][0].callsign, "SP9WWF");
-        assert_eq!(engine.worked_rda.len(), 1);
-        assert_eq!(engine.details_rda["MA-01"].len(), 1);
-        assert!(!engine.details_rda["MA-01"][0].is_confirmed);
-        assert!(engine.confirmed_rda.is_empty());
+        assert_eq!(engine.wwff["SPFF-0001"].qsos.len(), 1);
+        assert_eq!(engine.wwff["SPFF-0002"].counters.worked, 1);
+        assert!(engine.wwff["SPFF-0001"].counters.confirmed(Sponsor::Any));
+        assert_eq!(
+            engine.wwff["SPFF-0001"].newest().map(|(_, id)| id),
+            Some(1),
+            "the member is the SP9WWF QSO"
+        );
+        assert_eq!(engine.worked_rda().len(), 1);
+        assert_eq!(engine.rda["MA-01"].counters.worked, 1);
+        assert!(!engine.rda["MA-01"].counters.confirmed(Sponsor::Any));
+        assert!(engine.confirmed_rda().is_empty());
     }
 
     #[test]
     fn awards_wwff_registers_worked_and_confirmed() {
         let mut engine = AwardsEngine::new();
         engine.register_wwff("SPFF-0001", false);
-        assert!(engine.worked_wwff.contains("SPFF-0001"));
-        assert!(!engine.confirmed_wwff.contains("SPFF-0001"));
+        assert!(engine.worked_wwff().contains("SPFF-0001"));
+        assert!(!engine.confirmed_wwff().contains("SPFF-0001"));
 
         engine.register_wwff("SPFF-0001", true);
-        assert!(engine.worked_wwff.contains("SPFF-0001"));
-        assert!(engine.confirmed_wwff.contains("SPFF-0001"));
+        assert!(engine.worked_wwff().contains("SPFF-0001"));
+        assert!(engine.confirmed_wwff().contains("SPFF-0001"));
     }
 
     #[test]
@@ -937,12 +1410,12 @@ mod tests {
     fn awards_rda_registers_worked_and_confirmed() {
         let mut engine = AwardsEngine::new();
         engine.register_rda("MA-01", false);
-        assert!(engine.worked_rda.contains("MA-01"));
-        assert!(!engine.confirmed_rda.contains("MA-01"));
+        assert!(engine.worked_rda().contains("MA-01"));
+        assert!(!engine.confirmed_rda().contains("MA-01"));
 
         engine.register_rda("MA-01", true);
-        assert!(engine.worked_rda.contains("MA-01"));
-        assert!(engine.confirmed_rda.contains("MA-01"));
+        assert!(engine.worked_rda().contains("MA-01"));
+        assert!(engine.confirmed_rda().contains("MA-01"));
     }
 
     #[test]
@@ -967,13 +1440,13 @@ mod tests {
         let mut engine = AwardsEngine::new();
         engine.register_wwff("SPFF-0001", true);
         engine.register_wwff("SPFF-0001", true);
-        assert_eq!(engine.worked_wwff.len(), 1);
-        assert_eq!(engine.confirmed_wwff.len(), 1);
+        assert_eq!(engine.worked_wwff().len(), 1);
+        assert_eq!(engine.confirmed_wwff().len(), 1);
 
         engine.register_rda("MA-01", true);
         engine.register_rda("MA-01", true);
-        assert_eq!(engine.worked_rda.len(), 1);
-        assert_eq!(engine.confirmed_rda.len(), 1);
+        assert_eq!(engine.worked_rda().len(), 1);
+        assert_eq!(engine.confirmed_rda().len(), 1);
     }
 
     #[test]
@@ -981,14 +1454,14 @@ mod tests {
         let mut engine = AwardsEngine::new();
         engine.register_wwff("SPFF-0001", true);
         engine.register_rda("MA-01", true);
-        assert_eq!(engine.worked_wwff.len(), 1);
-        assert_eq!(engine.worked_rda.len(), 1);
+        assert_eq!(engine.worked_wwff().len(), 1);
+        assert_eq!(engine.worked_rda().len(), 1);
 
         engine.rebuild_from_qsos(&[]);
-        assert!(engine.worked_wwff.is_empty());
-        assert!(engine.confirmed_wwff.is_empty());
-        assert!(engine.worked_rda.is_empty());
-        assert!(engine.confirmed_rda.is_empty());
+        assert!(engine.worked_wwff().is_empty());
+        assert!(engine.confirmed_wwff().is_empty());
+        assert!(engine.worked_rda().is_empty());
+        assert!(engine.confirmed_rda().is_empty());
     }
 
     #[test]
@@ -1005,13 +1478,13 @@ mod tests {
 
         let mut engine = AwardsEngine::new();
         engine.rebuild_from_qsos(&[qso1.clone(), qso2.clone()]);
-        assert_eq!(engine.worked_wwff.len(), 1);
-        assert_eq!(engine.worked_rda.len(), 1);
+        assert_eq!(engine.worked_wwff().len(), 1);
+        assert_eq!(engine.worked_rda().len(), 1);
 
         // Usuwamy qso1 (pozostaje tylko qso2)
         engine.rebuild_from_qsos(&[qso2]);
-        assert!(engine.worked_wwff.is_empty());
-        assert_eq!(engine.worked_rda.len(), 1);
+        assert!(engine.worked_wwff().is_empty());
+        assert_eq!(engine.worked_rda().len(), 1);
     }
 
     #[test]
@@ -1030,12 +1503,12 @@ mod tests {
 
         let mut engine_a = AwardsEngine::new();
         engine_a.rebuild_for_journal("JOURNAL_A", &[qso_a.clone(), qso_b.clone()]);
-        assert!(engine_a.worked_wwff.contains("SPFF-0001"));
-        assert!(!engine_a.worked_rda.contains("MA-01"));
+        assert!(engine_a.worked_wwff().contains("SPFF-0001"));
+        assert!(!engine_a.worked_rda().contains("MA-01"));
 
         // Próba bezpośredniej rejestracji QSO z innego dziennika powinna być zignorowana
         engine_a.register_qso_record(&qso_b);
-        assert!(!engine_a.worked_rda.contains("MA-01"));
+        assert!(!engine_a.worked_rda().contains("MA-01"));
     }
 
     #[test]
@@ -1220,22 +1693,22 @@ mod tests {
         q_wwff.wwff_ref = Some("SPFF-0123".to_string());
         q_wwff.eqsl_qsl_rcvd = "Y".to_string();
         engine.register_qso_record(&q_wwff);
-        assert!(engine.worked_wwff.contains("SPFF-0123"));
-        assert!(engine.confirmed_wwff.contains("SPFF-0123"));
+        assert!(engine.worked_wwff().contains("SPFF-0123"));
+        assert!(engine.confirmed_wwff().contains("SPFF-0123"));
 
         // 2. VUCC: 20m HF ignorowane; 6m i SAT zaliczane per pasmo
         let mut q_hf = QsoRecord::new("DL1ABC", "20m", "FT8");
         q_hf.gridsquare = Some("JO62AA".to_string());
         engine.register_qso_record(&q_hf);
-        assert!(!engine.worked_vucc.contains("JO62"));
+        assert!(!engine.worked_vucc().contains("JO62"));
 
         let mut q_6m = QsoRecord::new("DL1VHF", "6m", "FT8");
         q_6m.gridsquare = Some("JO62AA".to_string());
         engine.register_qso_record(&q_6m);
-        assert!(engine.worked_vucc.contains("JO62"));
+        assert!(engine.worked_vucc().contains("JO62"));
         assert!(
             engine
-                .worked_vucc_band
+                .worked_vucc_band()
                 .contains(&("6m".to_string(), "JO62".to_string()))
         );
 
@@ -1245,7 +1718,7 @@ mod tests {
         engine.register_qso_record(&q_sat);
         assert!(
             engine
-                .worked_vucc_band
+                .worked_vucc_band()
                 .contains(&("SAT".to_string(), "IO91".to_string()))
         );
 
@@ -1254,21 +1727,21 @@ mod tests {
         q_non_us.dxcc = Some(1);
         q_non_us.state = Some("CA".to_string());
         engine.register_qso_record(&q_non_us);
-        assert!(!engine.worked_was.contains("CA"));
+        assert!(!engine.worked_was().contains("CA"));
 
         let mut q_dc = QsoRecord::new("W3DC", "20m", "CW");
         q_dc.dxcc = Some(291);
         q_dc.state = Some("DC".to_string());
         q_dc.lotw_qsl_rcvd = "Y".to_string();
         engine.register_qso_record(&q_dc);
-        assert!(engine.worked_was.contains("MD"));
-        assert!(engine.confirmed_was.contains("MD"));
+        assert!(engine.worked_was().contains("MD"));
+        assert!(engine.confirmed_was().contains("MD"));
 
         // 4. WAC: AN nie należy do 6 kontynentów WAC
         let mut q_an = QsoRecord::new("DP0GVN", "20m", "CW");
         q_an.continent = Some("AN".to_string());
         engine.register_qso_record(&q_an);
-        assert!(!engine.worked_wac.contains("AN"));
+        assert!(!engine.worked_wac().contains("AN"));
 
         // 5. eQSL nie potwierdza DXCC/WAZ/WAS/WAC, ale potwierdza programy ogólne (np. POTA/WWFF)
         let mut q_eqsl = QsoRecord::new("JA1EQSL", "20m", "FT8");
@@ -1277,31 +1750,31 @@ mod tests {
         q_eqsl.continent = Some("AS".to_string());
         q_eqsl.eqsl_qsl_rcvd = "Y".to_string();
         engine.register_qso_record(&q_eqsl);
-        assert!(engine.worked_dxcc_all.contains(&339));
-        assert!(!engine.confirmed_dxcc.contains(&339));
-        assert!(!engine.confirmed_waz.contains(&25));
-        assert!(!engine.confirmed_wac.contains("AS"));
+        assert!(engine.worked_dxcc_all().contains(&339));
+        assert!(!engine.confirmed_dxcc().contains(&339));
+        assert!(!engine.confirmed_waz().contains(&25));
+        assert!(!engine.confirmed_wac().contains("AS"));
 
         // 6. WAE: 5 europejskich encji WAE-only (IT9, TA1, 4U1V, GM/S, JW/B)
         let mut q_it9 = QsoRecord::new("IT9ABC", "20m", "CW");
         q_it9.dxcc = Some(248);
         q_it9.lotw_qsl_rcvd = "Y".to_string();
         engine.register_qso_record(&q_it9);
-        assert!(engine.worked_wae_extra.contains("IT9"));
-        assert!(engine.confirmed_wae_extra.contains("IT9"));
+        assert!(engine.worked_wae_extra().contains("IT9"));
+        assert!(engine.confirmed_wae_extra().contains("IT9"));
 
         let mut q_ta1 = QsoRecord::new("TA1XYZ", "20m", "SSB");
         q_ta1.dxcc = Some(390);
         engine.register_qso_record(&q_ta1);
-        assert!(engine.worked_wae_extra.contains("TA1"));
+        assert!(engine.worked_wae_extra().contains("TA1"));
 
         // 7. POTARefList (wiele parków po przecinku)
         let mut q_pota = QsoRecord::new("K1POTA", "20m", "CW");
         q_pota.pota_ref = Some("US-0001, US-0002".to_string());
         engine.register_qso_record(&q_pota);
-        assert!(engine.worked_pota.contains("US-0001"));
-        assert!(engine.worked_pota.contains("US-0002"));
-        assert!(engine.details_pota.contains_key("US-0001"));
-        assert!(engine.details_pota.contains_key("US-0002"));
+        assert!(engine.worked_pota().contains("US-0001"));
+        assert!(engine.worked_pota().contains("US-0002"));
+        assert!(engine.pota.contains_key("US-0001"));
+        assert!(engine.pota.contains_key("US-0002"));
     }
 }

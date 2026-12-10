@@ -89,10 +89,8 @@ pub struct LogPipeline {
     pub touched: Vec<i64>,
     /// Znaki zapisane w trakcie przebudowy SCP (dosypywane po `Scp`).
     pub touched_calls: Vec<String>,
-    /// Dyplomy trzeba przeliczyć ponownie po bieżącym ładowaniu (mutacja w jego trakcie).
-    pub awards_dirty: bool,
-    /// Rekordy po edycji, których `QsoLogged` czeka na przebudowę dyplomów (MED-08).
-    pub deferred_events: Vec<crate::core::qso::QsoRecord>,
+    /// Delty zatwierdzonych zapisów (`DeltaHub`, `v1.5.0` #6).
+    pub deltas: Option<std::sync::mpsc::Receiver<std::sync::Arc<crate::core::database::QsoDelta>>>,
     /// Ostatnio zgłoszona generacja `log-view` i jej klucz.
     pub view_generation: u64,
     pub submitted: Option<ViewKey>,
@@ -123,8 +121,7 @@ impl Default for LogPipeline {
             index_stamp: 0,
             touched: Vec::new(),
             touched_calls: Vec::new(),
-            awards_dirty: false,
-            deferred_events: Vec::new(),
+            deltas: None,
             view_generation: 0,
             submitted: None,
             result: None,

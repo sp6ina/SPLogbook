@@ -1,0 +1,604 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Mariusz Woźniak (SP6INA)
+
+//! `v1.5.0` #6 (6B.1, O2/O3/O5/O9): `QsoDelta`, `DeltaHub` i zapis `qso_history`.
+//!
+//! Każda metoda `LogDatabase` zmieniająca `qso_records` (wstawienie, edycja, usunięcie,
+//! przywrócenie, import partią, potwierdzenia QSL, przeniesienie dziennika) pracuje w jednej
+//! transakcji pisarza: czyta stan „przed”, zmienia rekordy, dopisuje `qso_history` i dopiero
+//! **po udanym `COMMIT`** publikuje [`QsoDelta`] w [`DeltaHub`]. Wycofana transakcja nie
+//! zostawia ani wiersza historii, ani delty. `seq` delty to `qso_history.seq` jej ostatniego
+//! wiersza — rośnie z każdym zatwierdzeniem, więc przebudowa z migawki `S` dosypuje dokładnie
+//! delty o `seq > S`.
+//!
+//! Subskrybenci (`DeltaSink`) dostają deltę w wątku, który zatwierdził zapis (wątek
+//! `db-writer` albo posiadacz blokady pisarza). Wolno im tylko szybkich operacji w RAM — nigdy
+//! `DbHandle` ani blokady pisarza (porządek blokad: pisarz → odbiorca).
+
+use super::LogDatabase;
+use crate::core::qso::QsoRecord;
+use rusqlite::{Connection, Result, params};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant};
+
+/// Najwięcej zmian niesionych przez jedną deltę zbiorczą i zapisywanych w historii wiersz po
+/// wierszu; większa operacja to jeden wiersz `B` z zakresami `id` i delta
+/// [`QsoDelta::JournalReset`] (odbiorcy przebudowują stan w tle).
+pub const BATCH_DELTA_LIMIT: usize = 2048;
+
+/// Retencja `qso_history` (O9): ostatnie wiersze i najstarszy wiek.
+pub const HISTORY_KEEP_ROWS: i64 = 20_000;
+pub const HISTORY_KEEP_SECS: i64 = 180 * 86_400;
+/// Wiersze usuwane jednym poleceniem przycinania (porcja po `seq`).
+pub const HISTORY_PRUNE_CHUNK: i64 = 2_000;
+
+/// Zmiana jednego rekordu.
+#[derive(Debug, Clone, PartialEq)]
+pub enum QsoChange {
+    Inserted(Box<QsoRecord>),
+    Updated {
+        before: Box<QsoRecord>,
+        after: Box<QsoRecord>,
+    },
+    Deleted(Box<QsoRecord>),
+}
+
+impl QsoChange {
+    /// `id` zmienionego rekordu.
+    #[must_use]
+    pub fn id(&self) -> Option<i64> {
+        match self {
+            Self::Inserted(q) | Self::Deleted(q) => q.id,
+            Self::Updated { after, .. } => after.id,
+        }
+    }
+
+    /// Stan po zmianie (`None` po usunięciu).
+    #[must_use]
+    pub fn after(&self) -> Option<&QsoRecord> {
+        match self {
+            Self::Inserted(q) | Self::Updated { after: q, .. } => Some(q.as_ref()),
+            Self::Deleted(_) => None,
+        }
+    }
+
+    /// Stan przed zmianą (`None` dla wstawienia).
+    #[must_use]
+    pub fn before(&self) -> Option<&QsoRecord> {
+        match self {
+            Self::Deleted(q) | Self::Updated { before: q, .. } => Some(q.as_ref()),
+            Self::Inserted(_) => None,
+        }
+    }
+}
+
+/// Rodzaj operacji zbiorczej.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchKind {
+    Import,
+    Restore,
+    Delete,
+    QslMatch,
+}
+
+impl BatchKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Import => "import",
+            Self::Restore => "restore",
+            Self::Delete => "delete",
+            Self::QslMatch => "qsl_match",
+        }
+    }
+}
+
+/// Zatwierdzona zmiana dziennika.
+#[derive(Debug, Clone, PartialEq)]
+pub enum QsoDelta {
+    Single {
+        seq: i64,
+        change: QsoChange,
+    },
+    Batch {
+        seq: i64,
+        kind: BatchKind,
+        changes: Vec<QsoChange>,
+    },
+    /// Zmiana zbyt duża na delty rekordów (import, przeniesienie dziennika): stan dzienników
+    /// `journal_ids` trzeba przebudować.
+    JournalReset {
+        seq: i64,
+        journal_ids: Vec<String>,
+    },
+}
+
+impl QsoDelta {
+    /// Numer zatwierdzenia (`qso_history.seq`).
+    #[must_use]
+    pub fn seq(&self) -> i64 {
+        match self {
+            Self::Single { seq, .. } | Self::Batch { seq, .. } | Self::JournalReset { seq, .. } => {
+                *seq
+            }
+        }
+    }
+
+    /// Zmiany rekordów (pusto dla [`Self::JournalReset`]).
+    #[must_use]
+    pub fn changes(&self) -> &[QsoChange] {
+        match self {
+            Self::Single { change, .. } => std::slice::from_ref(change),
+            Self::Batch { changes, .. } => changes,
+            Self::JournalReset { .. } => &[],
+        }
+    }
+
+    /// Czy delta dotyczy dziennika `journal_id` (zakres DATA-005).
+    #[must_use]
+    pub fn touches(&self, journal_id: &str) -> bool {
+        let of = |q: &QsoRecord| q.journal_id.as_deref().unwrap_or("DEFAULT") == journal_id;
+        match self {
+            Self::JournalReset { journal_ids, .. } => journal_ids.iter().any(|j| j == journal_id),
+            _ => self
+                .changes()
+                .iter()
+                .any(|c| c.before().is_some_and(of) || c.after().is_some_and(of)),
+        }
+    }
+}
+
+/// Odbiorca delt. Wywoływany w wątku, który zatwierdził zapis (zob. dokumentacja modułu).
+pub trait DeltaSink: Send + Sync {
+    /// Klucz odbiorcy — drugi odbiorca o tym samym kluczu nie jest dopisywany.
+    fn key(&self) -> usize;
+    fn deliver(&self, delta: &Arc<QsoDelta>);
+}
+
+/// Rozgłaszanie delt po `COMMIT` do odbiorców.
+#[derive(Default)]
+pub struct DeltaHub {
+    sinks: RwLock<Vec<Arc<dyn DeltaSink>>>,
+    /// Te same odbiorcy jako `Any` (zwracanie już dopiętego odbiorcy danego typu).
+    shared: Mutex<Vec<(usize, Arc<dyn std::any::Any + Send + Sync>)>>,
+}
+
+impl std::fmt::Debug for DeltaHub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeltaHub")
+            .field("sinks", &self.sinks.read().map_or(0, |s| s.len()))
+            .finish_non_exhaustive()
+    }
+}
+
+impl DeltaHub {
+    /// Dopisuje odbiorcę (idempotentnie po [`DeltaSink::key`]).
+    pub fn attach(&self, sink: Arc<dyn DeltaSink>) {
+        let mut sinks = self.sinks.write().unwrap_or_else(PoisonError::into_inner);
+        if !sinks.iter().any(|s| s.key() == sink.key()) {
+            sinks.push(sink);
+        }
+    }
+
+    /// Dopina odbiorcę typu `T` albo zwraca już dopiętego o tym samym kluczu.
+    pub fn attach_shared<T: DeltaSink + 'static>(&self, sink: Arc<T>) -> Arc<T> {
+        let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = shared
+            .iter()
+            .find(|(key, _)| *key == sink.key())
+            .and_then(|(_, any)| Arc::clone(any).downcast::<T>().ok())
+        {
+            return existing;
+        }
+        shared.push((
+            sink.key(),
+            Arc::clone(&sink) as Arc<dyn std::any::Any + Send + Sync>,
+        ));
+        drop(shared);
+        self.attach(Arc::clone(&sink) as Arc<dyn DeltaSink>);
+        sink
+    }
+
+    /// Kanał delt (np. dla wątku UI); `wake` jest wołane po każdej delcie.
+    pub fn subscribe(&self, wake: Box<dyn Fn() + Send + Sync>) -> Receiver<Arc<QsoDelta>> {
+        let (tx, rx) = channel();
+        self.attach(Arc::new(ChannelSink {
+            tx: Mutex::new(tx),
+            wake,
+        }));
+        rx
+    }
+
+    /// Publikuje zatwierdzoną deltę.
+    pub fn publish(&self, delta: QsoDelta) {
+        let delta = Arc::new(delta);
+        let sinks = self
+            .sinks
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        for sink in sinks {
+            sink.deliver(&delta);
+        }
+    }
+}
+
+struct ChannelSink {
+    tx: Mutex<Sender<Arc<QsoDelta>>>,
+    wake: Box<dyn Fn() + Send + Sync>,
+}
+
+impl DeltaSink for ChannelSink {
+    fn key(&self) -> usize {
+        std::ptr::from_ref(self) as usize
+    }
+
+    fn deliver(&self, delta: &Arc<QsoDelta>) {
+        let sent = self
+            .tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .send(Arc::clone(delta));
+        if sent.is_ok() {
+            (self.wake)();
+        }
+    }
+}
+
+/// Transakcja zapisu [`LogDatabase::write_tx`].
+pub(crate) struct WriteTx<'a> {
+    tx: Option<rusqlite::Transaction<'a>>,
+    conn: &'a Connection,
+}
+
+impl std::ops::Deref for WriteTx<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.conn
+    }
+}
+
+impl WriteTx<'_> {
+    /// `COMMIT` własnej transakcji; `Ok(true)`, gdy transakcja była własna.
+    pub(crate) fn commit(self) -> Result<bool> {
+        match self.tx {
+            Some(tx) => tx.commit().map(|()| true),
+            None => Ok(false),
+        }
+    }
+}
+
+/// Operacja w toku: `action_id`, wiersze historii i zmiany do opublikowania po `COMMIT`.
+pub(crate) struct Changeset {
+    action_id: i64,
+    origin: &'static str,
+    at_utc: i64,
+    pub(crate) changes: Vec<QsoChange>,
+    last_seq: i64,
+}
+
+fn now_utc() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+fn journal_of(q: &QsoRecord) -> String {
+    q.journal_id.as_deref().unwrap_or("DEFAULT").to_string()
+}
+
+fn json(q: Option<&QsoRecord>) -> Option<String> {
+    q.and_then(|q| serde_json::to_string(q).ok())
+}
+
+impl Changeset {
+    /// Wiersz `I`/`U`/`D` z pełnymi migawkami JSON (z `qso_extra`).
+    pub(crate) fn record(&mut self, conn: &Connection, change: QsoChange) -> Result<()> {
+        let (op, qso) = match &change {
+            QsoChange::Inserted(q) => ("I", q.as_ref()),
+            QsoChange::Updated { after, .. } => ("U", after.as_ref()),
+            QsoChange::Deleted(q) => ("D", q.as_ref()),
+        };
+        conn.execute(
+            "INSERT INTO qso_history (action_id, qso_id, journal_id, op, before_json, \
+             after_json, origin, at_utc) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                self.action_id,
+                qso.id.unwrap_or(0),
+                journal_of(qso),
+                op,
+                json(change.before()),
+                json(change.after()),
+                self.origin,
+                self.at_utc,
+            ],
+        )?;
+        self.last_seq = conn.last_insert_rowid();
+        self.changes.push(change);
+        Ok(())
+    }
+
+    /// Wiersz `B` operacji zbiorczej: zakresy `id` i licznik, bez migawek.
+    pub(crate) fn batch_row(
+        &mut self,
+        conn: &Connection,
+        kind: BatchKind,
+        journal_id: &str,
+        ids: &[i64],
+    ) -> Result<()> {
+        let mut sorted = ids.to_vec();
+        sorted.sort_unstable();
+        let mut ranges: Vec<[i64; 2]> = Vec::new();
+        for id in sorted {
+            match ranges.last_mut() {
+                Some(range) if range[1] + 1 == id => range[1] = id,
+                _ => ranges.push([id, id]),
+            }
+        }
+        let summary = serde_json::json!({
+            "kind": kind.label(),
+            "count": ids.len(),
+            "ranges": ranges,
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO qso_history (action_id, qso_id, journal_id, op, before_json, \
+             after_json, origin, at_utc) VALUES (?1, ?2, ?3, 'B', NULL, ?4, ?5, ?6)",
+            params![
+                self.action_id,
+                ids.first().copied().unwrap_or(0),
+                journal_id,
+                summary,
+                self.origin,
+                self.at_utc,
+            ],
+        )?;
+        self.last_seq = conn.last_insert_rowid();
+        Ok(())
+    }
+
+    /// `seq` ostatniego wiersza historii operacji.
+    pub(crate) fn last_seq(&self) -> i64 {
+        self.last_seq
+    }
+
+    /// Zmiana bez wiersza historii (operacja zbiorcza zapisana jednym wierszem `B`).
+    pub(crate) fn push(&mut self, change: QsoChange) {
+        self.changes.push(change);
+    }
+
+    /// Delta operacji zbiorczej: zmiany rekordów do [`BATCH_DELTA_LIMIT`], większa operacja
+    /// to [`QsoDelta::JournalReset`] dotkniętych dzienników.
+    /// `detailed` — zmiany niosą migawki rekordów (operacja w limicie); bez nich zawsze
+    /// `JournalReset`.
+    pub(crate) fn into_batch_delta(
+        self,
+        kind: BatchKind,
+        journal_ids: Vec<String>,
+        detailed: bool,
+    ) -> Option<QsoDelta> {
+        if !detailed || self.changes.len() > BATCH_DELTA_LIMIT {
+            let mut journal_ids = journal_ids;
+            journal_ids.sort();
+            journal_ids.dedup();
+            return Some(QsoDelta::JournalReset {
+                seq: self.last_seq,
+                journal_ids,
+            });
+        }
+        self.into_delta(Some(kind))
+    }
+
+    /// Delta operacji (po `COMMIT`).
+    pub(crate) fn into_delta(self, kind: Option<BatchKind>) -> Option<QsoDelta> {
+        let seq = self.last_seq;
+        let mut changes = self.changes;
+        match kind {
+            None => changes.pop().map(|change| QsoDelta::Single { seq, change }),
+            Some(kind) => (!changes.is_empty()).then_some(QsoDelta::Batch { seq, kind, changes }),
+        }
+    }
+}
+
+impl LogDatabase {
+    /// Dopina rozgłaszanie delt do połączenia piszącego (`DbHandle`; także po zamianie pliku).
+    pub fn attach_delta_hub(&mut self, hub: Arc<DeltaHub>) {
+        self.hub = Some(hub);
+    }
+
+    /// Wykonuje `f` z pochodzeniem zapisów `origin` w `qso_history` (`gui`, `api`, `sync`,
+    /// `import`, `qsl`, `undo`, …).
+    pub fn with_origin<T>(&self, origin: &'static str, f: impl FnOnce(&Self) -> T) -> T {
+        let previous = self.history_origin.replace(origin);
+        let out = f(self);
+        self.history_origin.set(previous);
+        out
+    }
+
+    pub(crate) fn begin_changeset(&self, conn: &Connection) -> Result<Changeset> {
+        let next = if let Some(next) = self.next_action.get() {
+            next
+        } else {
+            let max: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(action_id), 0) FROM qso_history",
+                [],
+                |r| r.get(0),
+            )?;
+            max + 1
+        };
+        self.next_action.set(Some(next + 1));
+        Ok(Changeset {
+            action_id: next,
+            origin: self.history_origin.get(),
+            at_utc: now_utc(),
+            changes: Vec::new(),
+            last_seq: 0,
+        })
+    }
+
+    /// Transakcja zapisu: własna `BEGIN IMMEDIATE` (blokada zapisu od razu, `busy_timeout`
+    /// działa; `DEFERRED` z odczytem przed zapisem kończy się `SQLITE_BUSY` przy drugim
+    /// pisarzu), albo — wewnątrz transakcji wywołującego — jej połączenie.
+    pub(crate) fn write_tx(&self) -> Result<WriteTx<'_>> {
+        if self.conn.is_autocommit() {
+            let tx = rusqlite::Transaction::new_unchecked(
+                &self.conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            Ok(WriteTx {
+                tx: Some(tx),
+                conn: &self.conn,
+            })
+        } else {
+            Ok(WriteTx {
+                tx: None,
+                conn: &self.conn,
+            })
+        }
+    }
+
+    /// Publikacja po udanym `COMMIT` własnej transakcji (`own`); zapis w transakcji
+    /// wywołującego odkłada deltę do [`Self::flush_deferred_deltas`].
+    pub(crate) fn publish_delta(&self, own: bool, delta: Option<QsoDelta>) {
+        let Some(delta) = delta else {
+            return;
+        };
+        if !own {
+            self.deferred.borrow_mut().push(delta);
+            return;
+        }
+        if let Some(hub) = self.hub.as_ref() {
+            hub.publish(delta);
+        }
+    }
+
+    /// Po zadaniu pisarza: odłożone delty, których wiersz historii istnieje (transakcja
+    /// wywołującego zatwierdzona), idą do odbiorców; wycofane — przepadają.
+    pub fn flush_deferred_deltas(&self) {
+        let deferred = std::mem::take(&mut *self.deferred.borrow_mut());
+        if deferred.is_empty() || !self.conn.is_autocommit() {
+            if !self.conn.is_autocommit() {
+                self.deferred.borrow_mut().extend(deferred);
+            }
+            return;
+        }
+        for delta in deferred {
+            let committed = self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM qso_history WHERE seq = ?1",
+                    params![delta.seq()],
+                    |_| Ok(()),
+                )
+                .is_ok();
+            if committed && let Some(hub) = self.hub.as_ref() {
+                hub.publish(delta);
+            }
+        }
+    }
+
+    /// Odrzuca odłożone delty (transakcja wycofana po panice zadania).
+    pub fn discard_deferred_deltas(&self) {
+        self.deferred.borrow_mut().clear();
+    }
+
+    /// Pełny rekord `id` (z `qso_extra`) na połączeniu transakcji.
+    pub(crate) fn snapshot_qso(&self, id: i64) -> Result<Option<QsoRecord>> {
+        self.get_qso_by_id(id)
+    }
+
+    /// Najwyższy zatwierdzony `qso_history.seq` (migawka przebudowy, O5).
+    pub fn history_seq(&self) -> Result<i64> {
+        self.conn
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM qso_history", [], |r| {
+                r.get(0)
+            })
+    }
+
+    /// Liczba wierszy `qso_history` (testy, diagnostyka).
+    pub fn history_len(&self) -> Result<i64> {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM qso_history", [], |r| r.get(0))
+    }
+
+    /// Wiersze historii po `seq` (testy, diagnostyka): `(seq, action_id, qso_id, op, before,
+    /// after, origin)`.
+    #[allow(clippy::type_complexity)]
+    pub fn history_rows(
+        &self,
+        after_seq: i64,
+    ) -> Result<
+        Vec<(
+            i64,
+            i64,
+            i64,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+        )>,
+    > {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, action_id, qso_id, op, before_json, after_json, origin FROM qso_history \
+             WHERE seq > ?1 ORDER BY seq",
+        )?;
+        let rows = stmt.query_map(params![after_seq], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })?;
+        rows.collect()
+    }
+
+    /// Przycina `qso_history` (O9): wiersze starsze niż `keep_secs` albo spoza ostatnich
+    /// `keep_rows`, porcjami po [`HISTORY_PRUNE_CHUNK`] po kluczu `seq`, najwyżej `budget`.
+    /// Zwraca liczbę usuniętych wierszy.
+    pub fn prune_history(&self, keep_rows: i64, keep_secs: i64, budget: Duration) -> Result<usize> {
+        let started = Instant::now();
+        let max_seq = self.history_seq()?;
+        let by_count = max_seq - keep_rows;
+        let cutoff = now_utc() - keep_secs;
+        let mut removed = 0usize;
+        loop {
+            if started.elapsed() >= budget {
+                break;
+            }
+            // Najstarsza porcja (po `seq`, klucz główny): ile z jej początku jest do usunięcia.
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT seq, at_utc FROM qso_history ORDER BY seq LIMIT ?1")?;
+            let chunk: Vec<(i64, i64)> = stmt
+                .query_map(params![HISTORY_PRUNE_CHUNK], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_>>()?;
+            let last = chunk
+                .iter()
+                .take_while(|(seq, at)| *seq <= by_count || *at < cutoff)
+                .last()
+                .map(|(seq, _)| *seq);
+            let Some(last) = last else {
+                break;
+            };
+            removed += self
+                .conn
+                .execute("DELETE FROM qso_history WHERE seq <= ?1", params![last])?;
+            if usize::try_from(HISTORY_PRUNE_CHUNK).is_ok_and(|n| chunk.len() < n) {
+                break;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Ostatnie `id` w `qso_records` (początek zakresu importu partią).
+    pub(crate) fn max_qso_id(conn: &Connection) -> Result<i64> {
+        conn.query_row("SELECT COALESCE(MAX(id), 0) FROM qso_records", [], |r| {
+            r.get(0)
+        })
+    }
+}

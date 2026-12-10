@@ -3842,17 +3842,17 @@ fn awards_engine_journal_scoped_rebuild() {
 
     engine.rebuild_for_journal("LOG_A", &[q1.clone(), q2.clone()]);
     assert_eq!(engine.scoped_journal_id.as_deref(), Some("LOG_A"));
-    assert!(engine.worked_dxcc_all.contains(&291));
+    assert!(engine.worked_dxcc_all().contains(&291));
     assert!(
-        !engine.worked_dxcc_all.contains(&339),
+        !engine.worked_dxcc_all().contains(&339),
         "AwardsEngine must not leak DXCC from LOG_B into LOG_A"
     );
 
     engine.rebuild_for_journal("LOG_B", &[q1, q2]);
     assert_eq!(engine.scoped_journal_id.as_deref(), Some("LOG_B"));
-    assert!(engine.worked_dxcc_all.contains(&339));
+    assert!(engine.worked_dxcc_all().contains(&339));
     assert!(
-        !engine.worked_dxcc_all.contains(&291),
+        !engine.worked_dxcc_all().contains(&291),
         "AwardsEngine must not leak DXCC from LOG_A into LOG_B"
     );
 }
@@ -5136,7 +5136,8 @@ fn s1_qsl_reconfirmation_without_change_writes_nothing_but_still_matches() {
     newer.qsl_rdate = Some("20261121".to_string());
     db.mark_lotw_confirmed_batch_report("DEFAULT", &[newer])
         .unwrap();
-    assert_eq!(total_changes(&db), after_first + 1);
+    // Rekord i jego wiersz `U` w `qso_history` (`v1.5.0` #6) — w jednej transakcji.
+    assert_eq!(total_changes(&db), after_first + 2);
     assert_eq!(
         db.get_qso_by_id(id)
             .unwrap()

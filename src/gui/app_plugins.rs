@@ -55,15 +55,15 @@ impl SpLogApp {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             [
-                guard.worked_dxcc_all.len() as i64,
-                guard.confirmed_dxcc.len() as i64,
-                guard.worked_waz.len() as i64,
-                guard.worked_was.len() as i64,
-                guard.worked_wac.len() as i64,
-                guard.worked_iota.len() as i64,
-                guard.worked_pota.len() as i64,
-                guard.worked_sota.len() as i64,
-                guard.worked_pga.len() as i64,
+                guard.worked_dxcc_all().len() as i64,
+                guard.confirmed_dxcc().len() as i64,
+                guard.worked_waz().len() as i64,
+                guard.worked_was().len() as i64,
+                guard.worked_wac().len() as i64,
+                guard.worked_iota().len() as i64,
+                guard.worked_pota().len() as i64,
+                guard.worked_sota().len() as i64,
+                guard.worked_pga().len() as i64,
             ]
         };
         let award = self.entry.active_award_status.as_ref();

@@ -650,19 +650,15 @@ impl SpLogApp {
         self.log_view
             .selected_qso_ids
             .retain(|id| !ids.contains(id));
-        self.note_log_mutation(ids, true, &[]);
+        self.note_log_mutation(ids, &[]);
         self.invalidate_cluster_badges();
     }
 
     /// Pokazuje zapisane QSO bez przeładowania dziennika: delta indeksu po `id` (O9). Rekordy
     /// innego dziennika nie należą do widoku. Gdy wiersza nie da się odczytać po zapisie,
     /// indeks i strona dostają zapisany (znormalizowany) rekord, nie stary (audyt MED-08).
-    /// `awards` — po edycji stan dyplomów przelicza się w tle (nowe QSO rejestruje ingest).
+    /// Dyplomy zmienia delta `QsoDelta` przy `COMMIT` (`AwardsSink`, `v1.5.0` #6).
     pub fn apply_stored_qso(&mut self, qso: &QsoRecord) {
-        self.apply_stored_qso_with(qso, false);
-    }
-
-    pub(crate) fn apply_stored_qso_with(&mut self, qso: &QsoRecord, awards: bool) {
         let journal_id = qso.journal_id.as_deref().unwrap_or("DEFAULT");
         if journal_id != self.active_journal.id {
             return;
@@ -674,7 +670,7 @@ impl SpLogApp {
         if self.log.mode == crate::gui::state::LogViewMode::Legacy {
             self.apply_stored_legacy(qso, id, journal_id);
         }
-        self.note_log_mutation(&[id], awards, std::slice::from_ref(qso));
+        self.note_log_mutation(&[id], std::slice::from_ref(qso));
     }
 
     /// Ścieżka awaryjna: wiersz trafia do bufora tabeli w porządku chronologicznym.
@@ -1146,9 +1142,9 @@ impl SpLogApp {
         match stored {
             Some(qso) => {
                 // Delta indeksu i przebudowa dyplomów w tle; `QsoLogged` po niej (MED-08).
-                self.apply_stored_qso_with(&qso, true);
+                self.apply_stored_qso(&qso);
                 self.invalidate_cluster_badges();
-                self.defer_qso_updated_event(qso);
+                self.defer_qso_updated_event(&qso);
             }
             None => self.rebuild_awards_full(),
         }

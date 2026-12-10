@@ -80,6 +80,18 @@ pub(crate) fn chrono_null_sql() -> String {
     )
 }
 
+/// Kolumny rekordów potrzebne dyplomom (`AwardKeys`) — wąski strumień przebudowy (`v1.5.0` #6).
+pub(crate) const AWARD_ROW_COLUMNS: &str = "id, callsign, band, mode, dxcc, cqz, state, \
+     continent, iota, sota_ref, pota_ref, pga_ref, wwff_ref, comment, gridsquare, prop_mode, \
+     qsl_rcvd, lotw_qsl_rcvd, eqsl_qsl_rcvd, qso_date, time_on, journal_id";
+
+/// Wąski strumień dyplomów dziennika (rosnąco po `chrono_utc`, indeks dziennika).
+pub(crate) fn award_rows_sql() -> String {
+    format!(
+        "SELECT {AWARD_ROW_COLUMNS} FROM qso_records WHERE journal_id = ?1 ORDER BY {ORDER_CHRONO_ASC}"
+    )
+}
+
 /// Pola spoza mapowania (`qso_extra`) wszystkich rekordów dziennika.
 pub(crate) const JOURNAL_EXTRAS_SQL: &str = "SELECT e.qso_id, e.field, e.value FROM qso_extra e \
      JOIN qso_records q ON q.id = e.qso_id \
@@ -98,6 +110,48 @@ impl LogDatabase {
         let mut rows = stmt.query(params![journal_id])?;
         while let Some(row) = rows.next()? {
             if visit(qso_from_row(row)?).is_break() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Przekazuje rekordy dziennika z samymi polami dyplomów (`AWARD_ROW_COLUMNS`; reszta
+    /// `QsoRecord` domyślna) — przebudowa `AwardsEngine` bez pełnych rekordów.
+    pub fn for_each_award_row(
+        &self,
+        journal_id: &str,
+        mut visit: impl FnMut(QsoRecord) -> ControlFlow<()>,
+    ) -> Result<()> {
+        let mut stmt = self.conn.prepare_cached(&award_rows_sql())?;
+        let mut rows = stmt.query(params![journal_id])?;
+        while let Some(r) = rows.next()? {
+            let qso = QsoRecord {
+                id: Some(r.get(0)?),
+                callsign: r.get(1)?,
+                band: r.get(2)?,
+                mode: r.get(3)?,
+                dxcc: r.get(4)?,
+                cqz: r.get(5)?,
+                state: r.get(6)?,
+                continent: r.get(7)?,
+                iota: r.get(8)?,
+                sota_ref: r.get(9)?,
+                pota_ref: r.get(10)?,
+                pga_ref: r.get(11)?,
+                wwff_ref: r.get(12)?,
+                comment: r.get(13)?,
+                gridsquare: r.get(14)?,
+                prop_mode: r.get(15)?,
+                qsl_rcvd: r.get::<_, Option<String>>(16)?.unwrap_or_default(),
+                lotw_qsl_rcvd: r.get::<_, Option<String>>(17)?.unwrap_or_default(),
+                eqsl_qsl_rcvd: r.get::<_, Option<String>>(18)?.unwrap_or_default(),
+                qso_date: r.get(19)?,
+                time_on: r.get(20)?,
+                journal_id: r.get(21)?,
+                ..QsoRecord::default()
+            };
+            if visit(qso).is_break() {
                 break;
             }
         }

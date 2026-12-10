@@ -2107,22 +2107,22 @@ async fn get_awards_summary(State(state): State<ApiState>) -> Json<AwardsSummary
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     Json(AwardsSummaryResponse {
-        dxcc_worked: awards.worked_dxcc_all.len(),
-        dxcc_confirmed: awards.confirmed_dxcc.len(),
-        waz_worked: awards.worked_waz.len(),
-        waz_confirmed: awards.confirmed_waz.len(),
-        wac_worked: awards.worked_wac.len(),
-        wac_confirmed: awards.confirmed_wac.len(),
-        was_worked: awards.worked_was.len(),
-        was_confirmed: awards.confirmed_was.len(),
-        wpx_worked: awards.worked_wpx.len(),
-        vucc_grids_worked: awards.worked_vucc.len(),
-        iota_worked: awards.worked_iota.len(),
-        sota_worked: awards.worked_sota.len(),
-        pota_worked: awards.worked_pota.len(),
-        pga_worked: awards.worked_pga.len(),
-        sp_districts_worked: awards.worked_sp_districts.len(),
-        sp_districts_confirmed: awards.confirmed_sp_districts.len(),
+        dxcc_worked: awards.worked_dxcc_all().len(),
+        dxcc_confirmed: awards.confirmed_dxcc().len(),
+        waz_worked: awards.worked_waz().len(),
+        waz_confirmed: awards.confirmed_waz().len(),
+        wac_worked: awards.worked_wac().len(),
+        wac_confirmed: awards.confirmed_wac().len(),
+        was_worked: awards.worked_was().len(),
+        was_confirmed: awards.confirmed_was().len(),
+        wpx_worked: awards.worked_wpx().len(),
+        vucc_grids_worked: awards.worked_vucc().len(),
+        iota_worked: awards.worked_iota().len(),
+        sota_worked: awards.worked_sota().len(),
+        pota_worked: awards.worked_pota().len(),
+        pga_worked: awards.worked_pga().len(),
+        sp_districts_worked: awards.worked_sp_districts().len(),
+        sp_districts_confirmed: awards.confirmed_sp_districts().len(),
     })
 }
 
@@ -2580,12 +2580,14 @@ mod tests {
             assert!(
                 awards
                     .worked_calls
+                    .combinations()
                     .iter()
                     .any(|(call, _, _)| call == "SP1ABC")
             );
             assert!(
                 awards
                     .worked_calls
+                    .combinations()
                     .iter()
                     .any(|(call, _, _)| call == "DL2DEF")
             );
@@ -2734,6 +2736,7 @@ mod tests {
             assert!(
                 awards
                     .worked_calls
+                    .combinations()
                     .iter()
                     .any(|(call, band, mode)| call == "SP1ABC" && band == "20m" && mode == "CW")
             );
@@ -2899,7 +2902,12 @@ mod tests {
         );
         // Brak wpisu w Awards
         assert_eq!(
-            state.awards_engine.lock().unwrap().worked_calls,
+            state
+                .awards_engine
+                .lock()
+                .unwrap()
+                .worked_calls
+                .combinations(),
             std::collections::HashSet::new()
         );
         // Brak wpisu w SCP
@@ -2957,7 +2965,12 @@ mod tests {
         );
         // Brak efektów ubocznych
         assert_eq!(
-            state.awards_engine.lock().unwrap().worked_calls,
+            state
+                .awards_engine
+                .lock()
+                .unwrap()
+                .worked_calls
+                .combinations(),
             std::collections::HashSet::new()
         );
         assert_eq!(
@@ -3012,7 +3025,12 @@ mod tests {
         );
         // Brak efektów ubocznych
         assert_eq!(
-            state.awards_engine.lock().unwrap().worked_calls,
+            state
+                .awards_engine
+                .lock()
+                .unwrap()
+                .worked_calls
+                .combinations(),
             std::collections::HashSet::new()
         );
         assert_eq!(

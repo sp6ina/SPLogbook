@@ -531,6 +531,129 @@ fn process_memory() -> Option<(u64, u64, u64)> {
     None
 }
 
+/// `(RssFile, RssShmem)` w bajtach (Linux; strony plikowe `mmap` i współdzielone). Na innych
+/// systemach `None` — raport ma tam tylko zestaw roboczy i pamięć prywatną.
+#[cfg(target_os = "linux")]
+fn process_memory_detail() -> Option<(u64, u64)> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let field = |name: &str| -> Option<u64> {
+        let line = status.lines().find(|l| l.starts_with(name))?;
+        let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+        Some(kb * 1024)
+    };
+    Some((field("RssFile:")?, field("RssShmem:")?))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_memory_detail() -> Option<(u64, u64)> {
+    None
+}
+
+/// Próbnik szczytu pamięci prywatnej (Linux: `RssAnon`, Windows: private bytes) co 10 ms w
+/// osobnym wątku (`v1.5.0` #6, O16). `VmHWM` obejmuje strony plikowe `mmap`, a jądro nie ma
+/// licznika szczytu `RssAnon` — stąd próbkowanie. Szczyt całego biegu i okna (scenariusza).
+struct AnonSampler {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    run_peak: Arc<std::sync::atomic::AtomicU64>,
+    window_peak: Arc<std::sync::atomic::AtomicU64>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AnonSampler {
+    fn start() -> Self {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let stop = Arc::new(AtomicBool::new(false));
+        let run_peak = Arc::new(AtomicU64::new(0));
+        let window_peak = Arc::new(AtomicU64::new(0));
+        let thread = {
+            let (stop, run_peak, window_peak) = (
+                Arc::clone(&stop),
+                Arc::clone(&run_peak),
+                Arc::clone(&window_peak),
+            );
+            std::thread::Builder::new()
+                .name("perf-mem".to_string())
+                .spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        if let Some((_, _, private)) = process_memory() {
+                            run_peak.fetch_max(private, Ordering::Relaxed);
+                            window_peak.fetch_max(private, Ordering::Relaxed);
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                })
+                .expect("PERF FAIL-CLOSED: memory sampler")
+        };
+        Self {
+            stop,
+            run_peak,
+            window_peak,
+            thread: Some(thread),
+        }
+    }
+
+    /// Szczyt od poprzedniego wywołania (okno scenariusza); bieżąca wartość też się liczy.
+    fn take_window(&self) -> u64 {
+        let now = process_memory().map_or(0, |(_, _, private)| private);
+        self.window_peak
+            .swap(0, std::sync::atomic::Ordering::Relaxed)
+            .max(now)
+    }
+
+    /// Zatrzymuje wątek (`join`) i zwraca szczyt całego biegu.
+    fn finish(mut self) -> u64 {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            thread
+                .join()
+                .expect("PERF FAIL-CLOSED: memory sampler join");
+        }
+        let now = process_memory().map_or(0, |(_, _, private)| private);
+        self.run_peak
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .max(now)
+    }
+}
+
+impl Drop for AnonSampler {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Migawka pamięci z rozbiciem (MB) i szczytem pamięci prywatnej okna.
+fn memory_snapshot(window_peak: u64) -> Value {
+    let mb = |b: u64| round3(b as f64 / 1_048_576.0);
+    let (file, shmem) = process_memory_detail().map_or((Value::Null, Value::Null), |(f, s)| {
+        (json!(mb(f)), json!(mb(s)))
+    });
+    process_memory().map_or(Value::Null, |(rss, peak, private)| {
+        json!({
+            "rss_mb": mb(rss),
+            "vm_hwm_mb": mb(peak),
+            "rss_anon_mb": mb(private),
+            "rss_file_mb": file,
+            "rss_shmem_mb": shmem,
+            "rss_anon_window_peak_mb": mb(window_peak),
+        })
+    })
+}
+
+/// Wariant `mmap` procesu dziecka (O14): `A` (wszystkie połączenia), `B` (tylko pisarz),
+/// `C` (bez `mmap`).
+const MMAP_ENV: &str = "SPLOG_PERF_MMAP";
+
+fn mmap_variant() -> &'static str {
+    match std::env::var(MMAP_ENV).as_deref() {
+        Ok("B") => "B",
+        Ok("C") => "C",
+        _ => "A",
+    }
+}
+
 #[cfg(windows)]
 mod win {
     #[repr(C)]
@@ -766,6 +889,14 @@ fn nth_id(app: &SpLogApp, position: usize) -> i64 {
 
 #[allow(clippy::too_many_lines)]
 fn run_child() -> Value {
+    let mem_sampler = AnonSampler::start();
+    let mut memory_by_scenario = Map::new();
+    let variant = mmap_variant();
+    splogbook::core::database::set_mmap_policy(match variant {
+        "B" => splogbook::core::database::MmapPolicy::WriterOnly,
+        "C" => splogbook::core::database::MmapPolicy::Off,
+        _ => splogbook::core::database::MmapPolicy::All,
+    });
     let cpu_request = requested_cpu_list();
     let effective_cpus = enforce_cpu_limit(cpu_request.as_deref());
 
@@ -864,6 +995,10 @@ fn run_child() -> Value {
     );
     let log_index_bytes = h.app.log_index().map_or(0, |i| i.memory_bytes());
     let mem_log_ready = process_memory();
+    memory_by_scenario.insert(
+        "startup_log_ready".into(),
+        memory_snapshot(mem_sampler.take_window()),
+    );
 
     // Dyplomy (stary `AwardsEngine` do Bramki #6) — informacyjnie.
     let awards_frames = h.frames_until(
@@ -874,6 +1009,10 @@ fn run_child() -> Value {
     let t_awards = t0.elapsed();
     let awards_unix_nanos = unix_nanos_now();
     let mem_start = process_memory();
+    memory_by_scenario.insert(
+        "startup_awards_ready".into(),
+        memory_snapshot(mem_sampler.take_window()),
+    );
 
     let mut scenarios = Map::new();
     let mut rng = Rng(SEED ^ 0xC0FF_EE00);
@@ -882,6 +1021,7 @@ fn run_child() -> Value {
     // ---- Idle frames (event-driven repaint of an unchanged screen).
     let idle = h.frames(120, |_, _| Vec::new());
     scenarios.insert("idle".into(), distribution(&idle));
+    memory_by_scenario.insert("idle".into(), memory_snapshot(mem_sampler.take_window()));
 
     // ---- Scroll: mouse wheel over the log column of the default layout.
     let centre = egui::pos2(SCREEN_W * 0.5, SCREEN_H * 0.55);
@@ -902,6 +1042,10 @@ fn run_child() -> Value {
         ]
     });
     scenarios.insert("scroll_wheel".into(), distribution(&scroll));
+    memory_by_scenario.insert(
+        "scroll_wheel".into(),
+        memory_snapshot(mem_sampler.take_window()),
+    );
 
     // ---- Page flips of the logbook table.
     let pages = (journal_rows / h.app.log_view.page_size.max(1)).max(1);
@@ -911,6 +1055,10 @@ fn run_child() -> Value {
     });
     h.app.log_view.page = 0;
     scenarios.insert("page_flip".into(), distribution(&page_flip));
+    memory_by_scenario.insert(
+        "page_flip".into(),
+        memory_snapshot(mem_sampler.take_window()),
+    );
 
     // ---- Typing a callsign into the QSO entry (SCP, worked-before, prefix lookup).
     h.ctx
@@ -942,6 +1090,10 @@ fn run_child() -> Value {
     h.app.entry.callsign.clear();
     h.ctx.memory_mut(egui::Memory::stop_text_input);
     scenarios.insert("typing_callsign".into(), distribution(&typing));
+    memory_by_scenario.insert(
+        "typing_callsign".into(),
+        memory_snapshot(mem_sampler.take_window()),
+    );
 
     // ---- Typing into the logbook filter: a keystroke every frame (stress). `v1.5.0` #5: the
     // filter runs on the `log-view` worker (latest wins), so a frame never waits for it;
@@ -976,6 +1128,10 @@ fn run_child() -> Value {
     filter_typing["frames_with_narrowed_result"] = json!(narrowed_while_typing);
     filter_typing["settled_sp5_rows"] = json!(narrowed_total);
     scenarios.insert("filter_typing".into(), filter_typing);
+    memory_by_scenario.insert(
+        "filter_typing".into(),
+        memory_snapshot(mem_sampler.take_window()),
+    );
 
     // ---- Czas wyniku filtra (worker `log-view`): od zmiany zapytania do gotowego wyniku.
     let mut filter_result = Vec::new();
@@ -991,6 +1147,10 @@ fn run_child() -> Value {
     h.app.log_view.search_query.clear();
     assert!(h.app.settle_log(READY_LIMIT));
     scenarios.insert("filter_result_latency".into(), distribution(&filter_result));
+    memory_by_scenario.insert(
+        "filter_result_latency".into(),
+        memory_snapshot(mem_sampler.take_window()),
+    );
 
     // ---- Switching tiles: Log / Statistics / Awards share the central leaf.
     // Modules open floating by default; the operator docks them next to the log.
@@ -1030,6 +1190,10 @@ fn run_child() -> Value {
         let _ = h.app.gui.workspace.dock_state.set_active_tab(path);
     }
     scenarios.insert("tile_switch".into(), distribution(&tile_switch));
+    memory_by_scenario.insert(
+        "tile_switch".into(),
+        memory_snapshot(mem_sampler.take_window()),
+    );
 
     // ---- 50 cluster spots per second through the production event channel.
     let (spot_tx, spot_rx) = std::sync::mpsc::channel();
@@ -1057,6 +1221,10 @@ fn run_child() -> Value {
         json!({ "frames": distribution(&spots), "spots_sent": sent,
                 "spots_in_state": h.app.cluster.spots.len() }),
     );
+    memory_by_scenario.insert(
+        "spots_50_per_s".into(),
+        memory_snapshot(mem_sampler.take_window()),
+    );
 
     // ---- Logging QSOs from the entry form (ingest + dupe + awards + view update).
     let before = h.journal_len();
@@ -1080,6 +1248,7 @@ fn run_child() -> Value {
         "log_qso".into(),
         json!({ "action": distribution(&save_actions), "next_frame": distribution(&save_frames) }),
     );
+    memory_by_scenario.insert("log_qso".into(), memory_snapshot(mem_sampler.take_window()));
 
     // ---- Editing QSOs (update + awards rebuild + view update).
     let mut edit_actions = Vec::new();
@@ -1103,6 +1272,10 @@ fn run_child() -> Value {
         "edit_qso".into(),
         json!({ "action": distribution(&edit_actions), "next_frame": distribution(&edit_frames) }),
     );
+    memory_by_scenario.insert(
+        "edit_qso".into(),
+        memory_snapshot(mem_sampler.take_window()),
+    );
 
     // ---- Deleting QSOs (delete + undo record + awards rebuild + view update).
     let mut delete_actions = Vec::new();
@@ -1124,6 +1297,10 @@ fn run_child() -> Value {
         "delete_qso".into(),
         json!({ "action": distribution(&delete_actions), "next_frame": distribution(&delete_frames) }),
     );
+    memory_by_scenario.insert(
+        "delete_qso".into(),
+        memory_snapshot(mem_sampler.take_window()),
+    );
 
     // ---- Data layer: substring search (first page) and full ADIF export.
     let journal_id = h.app.active_journal.id.clone();
@@ -1143,6 +1320,42 @@ fn run_child() -> Value {
         std::hint::black_box(rows.iter().take(50).count());
     });
     assert!(search_hits > 0, "PERF FAIL-CLOSED: search returned nothing");
+
+    // ---- FTS + pierwsza strona na ścieżce produkcyjnej (O15): filtr zaawansowany `SP5` w
+    // silniku `LogIndex` (FTS5 przez pulę RO) i wiersze pierwszej strony (50) przez pulę.
+    let mut fts_hits = 0usize;
+    let fts_first_page = repeated(5, || {
+        h.app.log.pages.clear();
+        let index = h.app.log_index().expect("PERF FAIL-CLOSED: index").clone();
+        let query = splogbook::core::log_index::query::LogQuery {
+            advanced: Some(AdvancedQsoFilter {
+                callsign_query: Some("SP5".to_string()),
+                journal_id: Some(journal_id.clone()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let found = splogbook::core::log_index::query::run_query(
+            &index,
+            &query,
+            &h.app.services.db,
+            &|| false,
+        )
+        .expect("PERF FAIL-CLOSED: fts query")
+        .expect("PERF FAIL-CLOSED: fts result");
+        fts_hits = found.total();
+        let page = found.page(0, 50).to_vec();
+        let rows = h.app.log_rows_by_id(&page);
+        assert_eq!(rows.len(), page.len(), "PERF FAIL-CLOSED: first page rows");
+    });
+    assert_eq!(
+        fts_hits, search_hits,
+        "PERF FAIL-CLOSED: the production path finds what the SQL search finds"
+    );
+    memory_by_scenario.insert(
+        "data_search".into(),
+        memory_snapshot(mem_sampler.take_window()),
+    );
 
     // ADI strumieniowo przez pulę RO (jak w programie, `v1.5.0` #5). Sonda w osobnym wątku
     // co ~1 ms bierze blokadę pisarza i mierzy czas oczekiwania: to, ile eksport blokuje zapis.
@@ -1191,7 +1404,19 @@ fn run_child() -> Value {
         "PERF FAIL-CLOSED: writer-lock probe never ran"
     );
 
+    memory_by_scenario.insert(
+        "export_adif".into(),
+        memory_snapshot(mem_sampler.take_window()),
+    );
+    let awards_bytes = h
+        .app
+        .services
+        .awards_engine
+        .lock()
+        .expect("PERF FAIL-CLOSED: awards")
+        .memory_bytes();
     let mem_end = process_memory();
+    let rss_anon_peak = mem_sampler.finish();
     let mem_json = |m: Option<(u64, u64, u64)>| {
         m.map_or(Value::Null, |(rss, peak, private)| {
             json!({ "rss_bytes": rss, "peak_rss_bytes": peak, "private_bytes": private })
@@ -1224,6 +1449,11 @@ fn run_child() -> Value {
             "awards_unix_nanos": awards_unix_nanos.to_string(),
         },
         "log_index_bytes": log_index_bytes,
+        "awards_bytes": awards_bytes,
+        "mmap_variant": variant,
+        "rss_anon_peak_bytes": rss_anon_peak,
+        "memory_by_scenario": memory_by_scenario,
+        "memory_detail_end": memory_snapshot(0),
         "memory_log_ready": mem_json(mem_log_ready),
         "memory_after_start": mem_json(mem_start),
         "memory_end": mem_json(mem_end),
@@ -1231,6 +1461,8 @@ fn run_child() -> Value {
         "data_layer": {
             "search_callsign_substring_first_page": search,
             "search_hits": search_hits,
+            "fts_first_page": fts_first_page,
+            "fts_hits": fts_hits,
             "export_adif_full": export,
             "export_adif_writer_lock_wait_ms": distribution(&lock_waits),
             "export_adif_bytes": export_bytes,
@@ -1336,6 +1568,7 @@ fn spawn_child(
     ref_dir: &Path,
     out: &Path,
     cpu_list: Option<&[usize]>,
+    mmap: &str,
 ) -> u128 {
     let exe = std::env::current_exe().expect("PERF FAIL-CLOSED: current exe");
     let profile = root.join("profile");
@@ -1370,6 +1603,7 @@ fn spawn_child(
     };
 
     cmd.env(CHILD_ENV, "1")
+        .env(MMAP_ENV, mmap)
         .env(CHILD_DB_ENV, run_db)
         .env(CHILD_REF_ENV, ref_dir)
         .env(CHILD_OUT_ENV, out)
@@ -1455,6 +1689,12 @@ fn build_summary(runs: &[Value]) -> Value {
         s.insert(key.into(), summarize(runs, &format!("/startup/{key}")));
     }
     for (key, pointer) in [
+        ("rss_anon_peak_mb", "/rss_anon_peak_mb"),
+        ("awards_mb", "/awards_mb"),
+        ("vm_hwm_end_mb", "/memory_detail_end/vm_hwm_mb"),
+        ("rss_file_end_mb", "/memory_detail_end/rss_file_mb"),
+        ("rss_shmem_end_mb", "/memory_detail_end/rss_shmem_mb"),
+        ("rss_anon_end_mb", "/memory_detail_end/rss_anon_mb"),
         ("rss_log_ready_mb", "/memory_log_ready/rss_mb"),
         ("private_log_ready_mb", "/memory_log_ready/private_mb"),
         ("log_index_mb", "/log_index_mb"),
@@ -1482,6 +1722,7 @@ fn build_summary(runs: &[Value]) -> Value {
             "export_adif_full_ms",
             "/data_layer/export_adif_full/median_ms",
         ),
+        ("fts_first_page_ms", "/data_layer/fts_first_page/median_ms"),
         (
             "export_writer_lock_wait_p99_ms",
             "/data_layer/export_adif_writer_lock_wait_ms/p99_ms",
@@ -1553,9 +1794,14 @@ fn hypothesis_check(qso_count: usize, summary: &Value) -> Value {
         ),
         ("edit_or_delete_ms", edit_delete, pick(10.0, 15.0)),
         (
-            "search_first_page_ms",
-            summary_median(summary, "search_substring_first_page_ms"),
+            "fts_first_page_ms",
+            summary_median(summary, "fts_first_page_ms"),
             pick(15.0, 40.0),
+        ),
+        (
+            "rss_anon_peak_mb",
+            summary_median(summary, "rss_anon_peak_mb"),
+            pick(120.0, 180.0),
         ),
         (
             "export_adif_full_ms",
@@ -1633,10 +1879,54 @@ fn o2_exit_criteria(qso_count: usize, summary: &Value) -> Value {
     Value::Array(out)
 }
 
+/// Tabela porównawcza wariantów `mmap` (O14): mediany kluczowych metryk na wariant.
+fn mmap_comparison(variants: &Map<String, Value>) -> Value {
+    let metrics: [(&str, &str, Option<&str>); 14] = [
+        ("vm_hwm_end_mb", "vm_hwm_end_mb", None),
+        ("rss_file_end_mb", "rss_file_end_mb", None),
+        ("rss_anon_after_start_mb", "private_after_start_mb", None),
+        ("rss_anon_peak_mb", "rss_anon_peak_mb", None),
+        ("first_frame_ms", "spawn_to_first_frame_ms", None),
+        ("log_ready_ms", "spawn_to_ready_ms", None),
+        ("full_ready_ms", "spawn_to_awards_ready_ms", None),
+        ("save_qso_p50_ms", "log_qso_action", Some("p50_ms")),
+        ("edit_qso_p50_ms", "edit_qso_action", Some("p50_ms")),
+        ("delete_qso_p50_ms", "delete_qso_action", Some("p50_ms")),
+        ("fts_first_page_ms", "fts_first_page_ms", None),
+        (
+            "filter_result_p50_ms",
+            "filter_result_latency",
+            Some("p50_ms"),
+        ),
+        ("export_adif_full_ms", "export_adif_full_ms", None),
+        ("frame_p99_scroll_ms", "scroll_wheel", Some("p99_ms")),
+    ];
+    let mut table = Map::new();
+    for (name, key, nested) in metrics {
+        let mut row = Map::new();
+        for (variant, report) in variants {
+            let summary = &report["summary"];
+            let value = match nested {
+                Some(field) => nested_median(summary, key, field),
+                None => summary_median(summary, key),
+            };
+            row.insert(variant.clone(), json!(round3(value)));
+        }
+        table.insert(name.to_string(), Value::Object(row));
+    }
+    Value::Object(table)
+}
+
 /// Adds MB fields and the spawn-to-first-frame figure to a child result.
 fn enrich_child(mut result: Value, spawned_at: u128) -> Value {
-    if let Some(bytes) = result.get("log_index_bytes").and_then(Value::as_f64) {
-        result["log_index_mb"] = json!(round3(bytes / 1_048_576.0));
+    for (src, dst) in [
+        ("log_index_bytes", "log_index_mb"),
+        ("awards_bytes", "awards_mb"),
+        ("rss_anon_peak_bytes", "rss_anon_peak_mb"),
+    ] {
+        if let Some(bytes) = result.get(src).and_then(Value::as_f64) {
+            result[dst] = json!(round3(bytes / 1_048_576.0));
+        }
     }
     for key in ["memory_log_ready", "memory_after_start", "memory_end"] {
         if let Some(Value::Object(m)) = result.get_mut(key) {
@@ -1705,6 +1995,13 @@ fn perf_v141_gui_data_baseline_e2e() {
     }
 
     let sizes = parse_sizes();
+    let variants: Vec<String> = std::env::var("SPLOG_PERF_MMAP_VARIANTS")
+        .unwrap_or_else(|_| "A".to_string())
+        .split(',')
+        .map(|v| v.trim().to_ascii_uppercase())
+        .filter(|v| matches!(v.as_str(), "A" | "B" | "C"))
+        .collect();
+    assert!(!variants.is_empty(), "PERF FAIL-CLOSED: no mmap variant");
     let runs = parse_runs();
     let cpu_list = requested_cpu_list();
     let report_path = std::env::var(REPORT_ENV).map_or_else(
@@ -1732,37 +2029,72 @@ fn perf_v141_gui_data_baseline_e2e() {
             db_bytes as f64 / 1_048_576.0
         );
 
-        let mut child_results = Vec::new();
-        for run in 0..runs {
-            let run_root = root.join(format!("run{run}"));
-            std::fs::create_dir_all(&run_root).expect("PERF FAIL-CLOSED: run dir");
-            let run_db = run_root.join("splogbook.db");
-            std::fs::copy(&pristine, &run_db).expect("PERF FAIL-CLOSED: copy db");
-            let out = run_root.join("result.json");
-            let spawned_at = spawn_child(&run_root, &run_db, &ref_dir, &out, cpu_list.as_deref());
-            let raw = std::fs::read(&out).expect("PERF FAIL-CLOSED: child result missing");
-            let parsed: Value =
-                serde_json::from_slice(&raw).expect("PERF FAIL-CLOSED: child result json");
-            assert_eq!(
-                parsed.get("journal_rows").and_then(Value::as_u64),
-                Some(rows as u64),
-                "PERF FAIL-CLOSED: child loaded an unexpected journal"
+        // O14: warianty `mmap` (A — wszystkie połączenia, B — tylko pisarz, C — bez `mmap`);
+        // pierwszy wariant jest raportem głównym (`summary`, `runs`).
+        let mut variant_reports = Map::new();
+        let mut main: Option<(Value, Vec<Value>)> = None;
+        for variant in &variants {
+            let mut child_results = Vec::new();
+            for run in 0..runs {
+                let run_root = root.join(format!("run{variant}{run}"));
+                std::fs::create_dir_all(&run_root).expect("PERF FAIL-CLOSED: run dir");
+                let run_db = run_root.join("splogbook.db");
+                std::fs::copy(&pristine, &run_db).expect("PERF FAIL-CLOSED: copy db");
+                let out = run_root.join("result.json");
+                let spawned_at = spawn_child(
+                    &run_root,
+                    &run_db,
+                    &ref_dir,
+                    &out,
+                    cpu_list.as_deref(),
+                    variant,
+                );
+                let raw = std::fs::read(&out).expect("PERF FAIL-CLOSED: child result missing");
+                let parsed: Value =
+                    serde_json::from_slice(&raw).expect("PERF FAIL-CLOSED: child result json");
+                assert_eq!(
+                    parsed.get("journal_rows").and_then(Value::as_u64),
+                    Some(rows as u64),
+                    "PERF FAIL-CLOSED: child loaded an unexpected journal"
+                );
+                assert_eq!(
+                    parsed.get("mmap_variant").and_then(Value::as_str),
+                    Some(variant.as_str()),
+                    "PERF FAIL-CLOSED: child ran another mmap variant"
+                );
+                let enriched = enrich_child(parsed, spawned_at);
+                eprintln!(
+                    "PERF {qso_count} mmap {variant} run {run}: first frame {} ms, log ready {} ms, \
+                     awards {} ms, RssAnon {} MB (peak {} MB), VmHWM {} MB, LogIndex {} MB, \
+                     awards {} MB",
+                    enriched["startup"]["spawn_to_first_frame_ms"],
+                    enriched["startup"]["spawn_to_ready_ms"],
+                    enriched["startup"]["spawn_to_awards_ready_ms"],
+                    enriched["memory_after_start"]["private_mb"],
+                    enriched["rss_anon_peak_mb"],
+                    enriched["memory_detail_end"]["vm_hwm_mb"],
+                    enriched["log_index_mb"],
+                    enriched["awards_mb"]
+                );
+                child_results.push(enriched);
+                remove_db_files(&run_db);
+                let _ = std::fs::remove_dir_all(&run_root);
+            }
+            let summary = build_summary(&child_results);
+            variant_reports.insert(
+                variant.clone(),
+                json!({
+                    "summary": summary.clone(),
+                    "o2_exit_criteria": o2_exit_criteria(qso_count, &summary),
+                    "hypotheses_5_6": hypothesis_check(qso_count, &summary),
+                    "runs": child_results.clone(),
+                }),
             );
-            let enriched = enrich_child(parsed, spawned_at);
-            eprintln!(
-                "PERF {qso_count} run {run}: first frame {} ms, log ready {} ms, awards {} ms, \
-                 RssAnon {} MB, LogIndex {} MB",
-                enriched["startup"]["spawn_to_first_frame_ms"],
-                enriched["startup"]["spawn_to_ready_ms"],
-                enriched["startup"]["spawn_to_awards_ready_ms"],
-                enriched["memory_after_start"]["private_mb"],
-                enriched["log_index_mb"]
-            );
-            child_results.push(enriched);
-            remove_db_files(&run_db);
-            let _ = std::fs::remove_dir_all(&run_root);
+            if main.is_none() {
+                main = Some((summary, child_results));
+            }
         }
-        let summary = build_summary(&child_results);
+        let (summary, child_results) = main.expect("PERF FAIL-CLOSED: no mmap variant");
         let hypotheses = hypothesis_check(qso_count, &summary);
         let exit_criteria = o2_exit_criteria(qso_count, &summary);
         size_reports.push(json!({
@@ -1771,8 +2103,11 @@ fn perf_v141_gui_data_baseline_e2e() {
             "journal_rows": rows,
             "db_bytes": db_bytes,
             "generation_s": round3(generation_s),
+            "mmap_variant_main": variants[0],
             "summary": summary,
             "hypotheses_5_6": hypotheses,
+            "mmap_comparison": mmap_comparison(&variant_reports),
+            "mmap_variants": variant_reports,
             "runs": child_results,
         }));
     }
