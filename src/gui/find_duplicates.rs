@@ -278,12 +278,13 @@ pub fn render_find_duplicates_window(app: &mut SpLogApp, ctx: &egui::Context) {
     app.duplicates.show_window = is_open;
 
     if scan_requested {
-        let db = app
+        // `v1.5.0` #5: wyszukiwanie przez pulę RO `DbHandle` (bez blokady pisarza).
+        let (journal, match_date) = (app.active_journal.id.clone(), app.duplicates.match_date);
+        let found = app
             .services
-            .log_db
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match db.find_duplicate_qsos(&app.active_journal.id, app.duplicates.match_date) {
+            .db
+            .read_blocking(move |db| db.find_duplicate_qsos(&journal, match_date));
+        match found {
             Ok(groups) => {
                 let total_dups: usize = groups.iter().map(std::vec::Vec::len).sum();
                 app.duplicates.status = Some(
@@ -308,16 +309,24 @@ pub fn render_find_duplicates_window(app: &mut SpLogApp, ctx: &egui::Context) {
     if delete_requested {
         let ids: Vec<i64> = app.duplicates.selected_ids.iter().copied().collect();
         let journal_id = app.active_journal.id.clone();
-        let db = app
+        // `v1.5.0` #5: kopie do cofnięcia przez pulę RO, usunięcie przez jedynego pisarza.
+        let (wanted, journal) = (ids.clone(), journal_id.clone());
+        let records: Vec<crate::core::qso::QsoRecord> = app
             .services
-            .log_db
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let records: Vec<crate::core::qso::QsoRecord> = ids
-            .iter()
-            .filter_map(|&id| db.get_qso_by_id_scoped(id, &journal_id).ok().flatten())
-            .collect();
-        match db.delete_multiple_qsos_scoped(&ids, &journal_id) {
+            .db
+            .read_blocking(move |db| {
+                Ok(wanted
+                    .iter()
+                    .filter_map(|&id| db.get_qso_by_id_scoped(id, &journal).ok().flatten())
+                    .collect())
+            })
+            .unwrap_or_default();
+        let (doomed, journal) = (ids.clone(), journal_id.clone());
+        let deleted = app
+            .services
+            .db
+            .write_blocking(move |db| db.delete_multiple_qsos_scoped(&doomed, &journal));
+        match deleted {
             Ok(deleted) => {
                 if !records.is_empty() {
                     if app.log_view.undo_stack.len() >= 20 {
@@ -337,12 +346,14 @@ pub fn render_find_duplicates_window(app: &mut SpLogApp, ctx: &egui::Context) {
                         .text(app.gui.appearance.language),
                 );
                 app.duplicates.selected_ids.clear();
-                if let Ok(groups) =
-                    db.find_duplicate_qsos(&app.active_journal.id, app.duplicates.match_date)
+                let (journal, match_date) = (journal_id.clone(), app.duplicates.match_date);
+                if let Ok(groups) = app
+                    .services
+                    .db
+                    .read_blocking(move |db| db.find_duplicate_qsos(&journal, match_date))
                 {
                     app.duplicates.groups = groups;
                 }
-                drop(db);
                 app.rebuild_awards_full();
             }
             Err(e) => {

@@ -11,6 +11,7 @@ use super::LogIndex;
 use super::query::{LogQuery, QueryResult, TextSource, run_query};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// Nazwa wątku workera.
 pub const LOG_VIEW_THREAD_NAME: &str = "log-view";
@@ -33,12 +34,14 @@ struct Slot {
     pending: Option<(u64, ViewRequest)>,
     latest: u64,
     result: Option<ViewResult>,
+    busy: bool,
     shutdown: bool,
 }
 
 struct Shared {
     slot: Mutex<Slot>,
     work: Condvar,
+    idle: Condvar,
 }
 
 impl Shared {
@@ -71,6 +74,7 @@ impl ViewWorker {
         let shared = Arc::new(Shared {
             slot: Mutex::new(Slot::default()),
             work: Condvar::new(),
+            idle: Condvar::new(),
         });
         let worker_shared = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
@@ -102,6 +106,55 @@ impl ViewWorker {
     #[must_use]
     pub fn latest_generation(&self) -> u64 {
         self.shared.lock().latest
+    }
+
+    /// Czy worker liczy albo ma czekające żądanie.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        let slot = self.shared.lock();
+        slot.busy || slot.pending.is_some()
+    }
+
+    /// Anuluje bieżące i czekające żądanie i czeka najwyżej `timeout`, aż worker wyjdzie z
+    /// zapytań do bazy (np. przed `suspend_for_file_swap`). `false` = nie zdążył.
+    pub fn cancel_and_wait(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut slot = self.shared.lock();
+        slot.latest += 1;
+        slot.pending = None;
+        slot.result = None;
+        while slot.busy {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            slot = self
+                .shared
+                .idle
+                .wait_timeout(slot, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        true
+    }
+
+    /// Czeka najwyżej `timeout` na koniec wszystkich żądań (testy, pomiar).
+    pub fn wait_idle(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut slot = self.shared.lock();
+        while slot.busy || slot.pending.is_some() {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            slot = self
+                .shared
+                .idle
+                .wait_timeout(slot, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        true
     }
 
     /// Zatrzymuje worker i dołącza wątek (idempotentne).
@@ -136,11 +189,16 @@ fn run(shared: &Shared, source: &dyn TextSource, notify: &dyn Fn()) {
             let mut slot = shared.lock();
             loop {
                 if slot.shutdown {
+                    slot.busy = false;
+                    shared.idle.notify_all();
                     return;
                 }
                 if let Some(pending) = slot.pending.take() {
+                    slot.busy = true;
                     break pending;
                 }
+                slot.busy = false;
+                shared.idle.notify_all();
                 slot = shared
                     .work
                     .wait(slot)

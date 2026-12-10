@@ -190,11 +190,14 @@ impl SpLogApp {
             Ok(done) => {
                 // D-10: baza ma schemat poprzedniej wersji; ta wersja może się tylko zamknąć.
                 guard.close_permanently();
+                // Workery dziennika zostają zatrzymane na stałe (bez przebudowy).
+                self.shutdown_log_workers();
                 done
             }
             Err(e) => {
                 if live {
                     super::app_backup::resume_after_swap(guard);
+                    self.resume_log_workers();
                 } else {
                     guard.halt();
                 }

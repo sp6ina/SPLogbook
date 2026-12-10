@@ -39,12 +39,6 @@ pub struct LogViewCacheKey {
 pub struct LogViewCache {
     pub key: Option<LogViewCacheKey>,
     pub sorted_indices: Vec<usize>,
-    pub worked_callsigns_revision: u64,
-    pub worked_callsigns: HashSet<String>,
-    /// Znak → pozycje jego QSO w `journal_qsos()` (od najnowszego), zbudowane dla rewizji
-    /// `previous_by_call_revision` (F-01).
-    pub previous_by_call: HashMap<String, Vec<usize>>,
-    pub previous_by_call_revision: Option<u64>,
 }
 
 /// Bezpieczne okno bieżącej strony: znormalizowany zakres i skopiowane indeksy.
@@ -56,6 +50,9 @@ pub struct PageSelection {
     pub repaired: bool,
 }
 
+/// Stan widoku dziennika. Pola `recent_qsos`, `qso_numbers`, `cache` i `buffer_is_filtered`
+/// należą wyłącznie do ścieżki awaryjnej `SPLOG_LOG_VIEW=legacy` (O13); domyślna ścieżka
+/// (`v1.5.0` #5) trzyma je puste, a wiersze tabeli bierze z `LogIndex` i cache stron.
 #[derive(Debug, Clone)]
 pub struct LogViewState {
     pub recent_qsos: Vec<QsoRecord>,
@@ -77,11 +74,8 @@ pub struct LogViewState {
     pub log_revision: u64,
     pub cache: LogViewCache,
     /// `true` while `recent_qsos` holds an advanced-filter result instead of the whole journal.
+    /// Statystyki, mapa i dyplomy czytają zawsze cały dziennik z `LogIndex` (H-17, O6).
     pub buffer_is_filtered: bool,
-    /// The whole journal while `recent_qsos` holds an advanced-filter result (H-17), so award
-    /// statistics and the world map never see the filtered subset. Read it through
-    /// [`LogViewState::journal_qsos`].
-    pub journal_rows: Option<Vec<QsoRecord>>,
 }
 
 impl Default for LogViewState {
@@ -105,7 +99,6 @@ impl Default for LogViewState {
             log_revision: 0,
             cache: LogViewCache::default(),
             buffer_is_filtered: false,
-            journal_rows: None,
         }
     }
 }
@@ -114,8 +107,6 @@ impl LogViewState {
     pub fn invalidate_cache(&mut self) {
         self.cache.key = None;
         self.cache.sorted_indices.clear();
-        self.cache.worked_callsigns.clear();
-        self.cache.worked_callsigns_revision = 0;
         self.log_revision = self.log_revision.wrapping_add(1);
     }
 
@@ -127,54 +118,16 @@ impl LogViewState {
     pub fn set_journal_rows(&mut self, rows: Vec<QsoRecord>) {
         self.recent_qsos = rows;
         self.buffer_is_filtered = false;
-        self.journal_rows = None;
         self.renumber();
         self.bump_revision();
     }
 
-    /// Replaces the buffer with an advanced-filter result; journal numbers are kept.
+    /// Replaces the buffer with an advanced-filter result; journal numbers are kept. Bez
+    /// drugiej kopii dziennika (O6): zdjęcie filtra wczytuje dziennik ponownie.
     pub fn set_filtered_rows(&mut self, rows: Vec<QsoRecord>) {
-        if self.buffer_is_filtered {
-            self.recent_qsos = rows;
-        } else {
-            self.journal_rows = Some(std::mem::replace(&mut self.recent_qsos, rows));
-        }
+        self.recent_qsos = rows;
         self.buffer_is_filtered = true;
         self.bump_revision();
-    }
-
-    /// The whole active journal, also while an advanced filter narrows the view (H-17).
-    pub fn journal_qsos(&self) -> &[QsoRecord] {
-        self.journal_rows.as_deref().unwrap_or(&self.recent_qsos)
-    }
-
-    /// Poprzednie QSO ze znakiem `callsign` (porównanie dokładne, jak w zapytaniu SQL) w
-    /// aktywnym dzienniku, od najnowszego (F-01). Indeks znak → pozycje w
-    /// [`Self::journal_qsos`] powstaje raz na rewizję dziennika, więc wpisywanie znaku nie
-    /// blokuje bazy przy każdym klawiszu.
-    pub fn previous_qsos(&mut self, callsign: &str) -> Vec<QsoRecord> {
-        if self.cache.previous_by_call_revision != Some(self.log_revision) {
-            let mut index: HashMap<String, Vec<usize>> = HashMap::new();
-            for (position, qso) in self.journal_qsos().iter().enumerate() {
-                index
-                    .entry(qso.callsign.clone())
-                    .or_default()
-                    .push(position);
-            }
-            self.cache.previous_by_call = index;
-            self.cache.previous_by_call_revision = Some(self.log_revision);
-        }
-        let rows = self.journal_qsos();
-        self.cache
-            .previous_by_call
-            .get(callsign)
-            .map(|positions| {
-                positions
-                    .iter()
-                    .filter_map(|&position| rows.get(position).cloned())
-                    .collect()
-            })
-            .unwrap_or_default()
     }
 
     /// Chronological numbers derived from the buffer order: the oldest QSO is number 1.
@@ -216,9 +169,6 @@ impl LogViewState {
         let ids: HashSet<i64> = ids.iter().copied().collect();
         self.recent_qsos
             .retain(|q| q.id.is_none_or(|id| !ids.contains(&id)));
-        if let Some(rows) = self.journal_rows.as_mut() {
-            rows.retain(|q| q.id.is_none_or(|id| !ids.contains(&id)));
-        }
         self.selected_qso_ids.retain(|id| !ids.contains(id));
         self.renumber();
         self.bump_revision();
@@ -390,20 +340,6 @@ impl LogViewState {
         self.ensure_sorted_indices_cached(log_identity, profile_id);
         &self.cache.sorted_indices
     }
-
-    pub fn get_or_compute_worked_callsigns(&mut self) -> &HashSet<String> {
-        if self.cache.worked_callsigns_revision != self.log_revision
-            || (self.cache.worked_callsigns.is_empty() && !self.recent_qsos.is_empty())
-        {
-            let mut set = HashSet::with_capacity(self.recent_qsos.len());
-            for q in &self.recent_qsos {
-                set.insert(q.callsign.to_ascii_uppercase());
-            }
-            self.cache.worked_callsigns = set;
-            self.cache.worked_callsigns_revision = self.log_revision;
-        }
-        &self.cache.worked_callsigns
-    }
 }
 
 /// Free-text filter of the log table: callsign, band, mode, country, name, QTH, locator or
@@ -445,7 +381,6 @@ mod tests {
         assert_eq!(state.lotw_users_cache.len(), 0);
         assert_eq!(state.log_revision, 0);
         assert_eq!(state.cache.sorted_indices, [] as [usize; 0]);
-        assert_eq!(state.cache.worked_callsigns.len(), 0);
     }
 
     fn synthetic_rows(count: usize) -> Vec<QsoRecord> {
@@ -650,29 +585,6 @@ mod tests {
         assert_eq!(state.qso_numbers.get(&2), Some(&2));
         state.set_journal_rows(vec![dated(1, "20261001", "1200")]);
         assert!(!state.buffer_is_filtered);
-    }
-
-    #[test]
-    fn h17_a_filtered_view_keeps_the_whole_journal_for_statistics() {
-        let mut state = LogViewState::default();
-        state.set_journal_rows(synthetic_rows(5));
-        assert_eq!(state.journal_qsos().len(), 5);
-        state.set_filtered_rows(synthetic_rows(5).into_iter().take(2).collect());
-        assert_eq!(state.recent_qsos.len(), 2);
-        assert_eq!(state.journal_qsos().len(), 5);
-        // A second filter keeps the journal, not the previous filter result.
-        state.set_filtered_rows(synthetic_rows(5).into_iter().skip(4).collect());
-        assert_eq!(state.recent_qsos.len(), 1);
-        assert_eq!(state.journal_qsos().len(), 5);
-        state.remove_records(&[1]);
-        assert_eq!(state.journal_qsos().len(), 4);
-        state.set_journal_rows(synthetic_rows(3));
-        assert!(state.journal_rows.is_none());
-        assert_eq!(state.journal_qsos().len(), 3);
-        assert!(std::ptr::eq(
-            state.journal_qsos().as_ptr(),
-            state.recent_qsos.as_ptr()
-        ));
     }
 
     #[test]

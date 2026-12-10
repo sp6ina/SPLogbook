@@ -530,3 +530,108 @@ fn v150_li_worker_reads_through_the_db_handle_pool_and_drop_joins() {
         "FTS went through the read-only pool"
     );
 }
+
+#[test]
+fn v150_li_loader_publishes_every_step_and_cancels_before_a_file_swap() {
+    use super::loader::{LOG_LOAD_THREAD_NAME, LoadEvent, LoadRequest, LogLoader, steps};
+    let dir = tempfile::tempdir().unwrap();
+    let db = LogDatabase::open(dir.path().join("log.db")).unwrap();
+    let rows: Vec<QsoRecord> = (0..3000)
+        .map(|n| {
+            let mut q = qso(&format!("SP{}L{n}", n % 10), "20m", "20261001", "1200");
+            q.time_on = format!("{:02}{:02}{:02}", (n / 3600) % 24, (n / 60) % 60, n % 60);
+            q.dxcc = Some(269);
+            q
+        })
+        .collect();
+    db.batch_insert_qsos(&rows).unwrap();
+    let master = dir.path().join("MASTER.SCP");
+    std::fs::write(&master, "ZZ9ZZZ\n").unwrap();
+    let handle = DbHandle::new(Arc::new(Mutex::new(db)));
+    let (tx, rx) = channel();
+    let mut loader = LogLoader::spawn(
+        handle.clone(),
+        Box::new(move || {
+            let _ = tx.send(std::thread::current().name().map(str::to_string));
+        }),
+    )
+    .unwrap();
+    let request = LoadRequest {
+        journal_id: "DEFAULT".into(),
+        steps: steps::ALL,
+        master_scp: Some(master),
+    };
+    let generation = loader.submit(request.clone());
+    assert!(loader.wait_idle(Duration::from_secs(60)));
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(5)).unwrap().as_deref(),
+        Some(LOG_LOAD_THREAD_NAME)
+    );
+    let events = loader.take_events();
+    assert!(events.iter().all(|e| e.generation() == generation));
+    let mut seen = Vec::new();
+    for event in events {
+        match event {
+            LoadEvent::Index { index, .. } => {
+                assert_eq!(index.len(), 3000);
+                seen.push("index");
+            }
+            LoadEvent::Scp { engine, .. } => {
+                assert!(engine.search("ZZ9", 5).contains(&"ZZ9ZZZ".to_string()));
+                assert!(!engine.search("SP1L1", 5).is_empty(), "journal calls");
+                seen.push("scp");
+            }
+            LoadEvent::Awards { engine, .. } => {
+                assert_eq!(engine.scoped_journal_id.as_deref(), Some("DEFAULT"));
+                assert!(engine.worked_dxcc_all.contains(&269));
+                seen.push("awards");
+            }
+            LoadEvent::Finished { .. } => seen.push("finished"),
+            LoadEvent::Failed { error, .. } => panic!("load failed: {error}"),
+        }
+    }
+    assert_eq!(seen, ["index", "scp", "awards", "finished"]);
+
+    // Anulowanie przed zamianą pliku: worker wychodzi z zapytań, nic nie publikuje, a
+    // `DbHandle` od razu daje się wstrzymać (bez zadań w toku).
+    loader.submit(request.clone());
+    assert!(loader.cancel_and_wait(Duration::from_secs(4)));
+    assert!(!loader.is_busy());
+    assert!(loader.take_events().is_empty());
+    let guard = handle
+        .suspend_for_file_swap(Duration::from_millis(500))
+        .unwrap();
+    guard.resume().unwrap();
+
+    loader.shutdown();
+    assert!(!loader.is_running());
+    loader.submit(request);
+    assert!(!loader.is_busy(), "a stopped loader ignores requests");
+}
+
+#[test]
+fn v150_li_positions_give_chronological_numbers() {
+    let db = LogDatabase::open_in_memory().unwrap();
+    let mut ids = Vec::new();
+    for (date, time) in [
+        ("20260103", "1200"),
+        ("20260101", "1200"),
+        ("bad", "1200"),
+        ("20260102", "1200"),
+    ] {
+        ids.push(db.insert_qso(&qso("SP1A", "20m", date, time)).unwrap());
+    }
+    let index = LogIndex::build(&db, "DEFAULT").unwrap();
+    let key = |date: &str, id: i64| {
+        (
+            crate::core::database::schema::chrono_utc(date, "1200").unwrap_or(NO_CHRONO),
+            id,
+        )
+    };
+    // Najstarsze = 1; rekord bez `chrono_utc` jest na końcu porządku malejącego (numer 1).
+    assert_eq!(index.number_of(key("20260103", ids[0])), Some(4));
+    assert_eq!(index.number_of(key("20260102", ids[3])), Some(3));
+    assert_eq!(index.number_of(key("20260101", ids[1])), Some(2));
+    assert_eq!(index.number_of(key("bad", ids[2])), Some(1));
+    assert_eq!(index.number_of(key("20260101", 999)), None);
+}

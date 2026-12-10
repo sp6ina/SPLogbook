@@ -35,6 +35,30 @@ pub struct IndexRow {
     pub time_on: String,
 }
 
+impl IndexRow {
+    /// Wąski wiersz z zapisanego rekordu (gdy odczyt po zapisie zawiódł, indeks dostaje
+    /// zapisany rekord, a nie stary — audyt MED-08). `None` dla rekordu bez `id`.
+    #[must_use]
+    pub fn from_qso(qso: &QsoRecord) -> Option<Self> {
+        Some(Self {
+            id: qso.id?,
+            chrono_utc: super::schema::chrono_utc(&qso.qso_date, &qso.time_on),
+            callsign: qso.callsign.clone(),
+            gridsquare: qso.gridsquare.clone(),
+            dxcc: qso.dxcc,
+            country: qso.country.clone(),
+            band: qso.band.clone(),
+            mode: qso.mode.clone(),
+            cqz: qso.cqz,
+            qsl_rcvd: qso.qsl_rcvd.clone(),
+            lotw_qsl_rcvd: qso.lotw_qsl_rcvd.clone(),
+            eqsl_qsl_rcvd: qso.eqsl_qsl_rcvd.clone(),
+            qso_date: qso.qso_date.clone(),
+            time_on: qso.time_on.clone(),
+        })
+    }
+}
+
 /// Kolumny [`IndexRow`] w kolejności odczytu.
 pub(crate) const INDEX_ROW_COLUMNS: &str = "id, chrono_utc, callsign, gridsquare, dxcc, country, \
      band, mode, cqz, COALESCE(qsl_rcvd, ''), COALESCE(lotw_qsl_rcvd, ''), \

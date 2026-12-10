@@ -46,12 +46,15 @@ fn write_adif_backup(
     backup_dir: &Path,
     keep: usize,
 ) -> Result<PathBuf, BackupError> {
-    let qsos = log_db
+    let _ = callsign;
+    // `v1.5.0` #5: ADI strumieniowo (bez `Vec<QsoRecord>`), bajty jak w `export_adif`.
+    let mut adif = Vec::new();
+    log_db
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .get_all_qsos_for_journal_with_extras(journal_id)
+        .export_journal_adif(journal_id, &mut adif)
         .map_err(|e| BackupError::WriteAdif(e.to_string()))?;
-    let adif = crate::core::adif::export_adif(&qsos, "SPLogbook", callsign);
+    let adif = String::from_utf8_lossy(&adif);
     BackupManager::backup_adif_keeping(&adif, backup_dir, keep)
 }
 
@@ -356,6 +359,7 @@ impl SpLogApp {
             // Baza zastępcza nie powstała: plik i połączenie bez zmian.
             Ok((Err(e), guard)) => {
                 resume_after_swap(guard);
+                self.resume_log_workers();
                 return self.fail(Msg::new(key::BACKUP_RESTORE_FAILED).arg("err", e));
             }
             Err(e) => return self.fail(Msg::new(key::BACKUP_RESTORE_FAILED).arg("err", e)),
@@ -400,13 +404,23 @@ impl SpLogApp {
     /// decyduje o wznowieniu zwróconym [`SwapGuard`] po zwolnieniu blokady; zadanie w toku
     /// dłuższe niż [`DB_SWAP_DRAIN_TIMEOUT`] przerywa operację bez zmian (`DbError::Busy`).
     pub(super) fn with_log_slot<T>(
-        &self,
+        &mut self,
         f: impl FnOnce(&mut LogDatabase) -> T,
     ) -> Result<(T, SwapGuard), DbError> {
-        let guard = self
+        // `v1.5.0` #5: workery `log-load`/`log-view` są anulowane i wychodzą z zapytań do puli,
+        // zanim `DbHandle` zacznie czekać na zadania w toku (limit `SwapGuard`).
+        self.pause_log_workers_for_swap();
+        let guard = match self
             .services
             .db
-            .suspend_for_file_swap(DB_SWAP_DRAIN_TIMEOUT)?;
+            .suspend_for_file_swap(DB_SWAP_DRAIN_TIMEOUT)
+        {
+            Ok(guard) => guard,
+            Err(e) => {
+                self.resume_log_workers();
+                return Err(e);
+            }
+        };
         let mut db = self
             .services
             .log_db
@@ -452,8 +466,14 @@ impl SpLogApp {
                     self.gui.appearance.language,
                 );
         }
-        self.rebuild_awards_full();
-        self.rebuild_scp();
+        // `v1.5.0` #5: czysta przebudowa indeksu, SCP i dyplomów w tle (nowa generacja); baza
+        // zastępcza (ponowne otwarcie zawiodło, D-10) nie jest ładowana.
+        let live = matches!(
+            self.runtime.backup.storage,
+            LogStorage::File | LogStorage::MemoryOnly
+        );
+        self.rebuild_log_after_swap(live);
+        self.invalidate_cluster_badges();
     }
 
     /// Ponowne otwarcie bazy zawiodło: blokujący modal z wyborem, a baza zastępcza odrzuca
@@ -472,6 +492,7 @@ impl SpLogApp {
         let db_path = self.paths.active_db_path.clone();
         match LogDatabase::open_existing(&db_path) {
             Ok(file_db) => {
+                self.pause_log_workers_for_swap();
                 *self
                     .services
                     .log_db
@@ -508,6 +529,7 @@ impl SpLogApp {
                 self.runtime.backup.storage = LogStorage::MemoryOnly;
                 // Baza w RAM: bez puli czytelników, odczyty idą do pisarza.
                 resume_handle(&self.services.db);
+                self.rebuild_log_after_swap(true);
             }
             Err(e) => log::error!("cannot enable writes to the in-memory log: {e}"),
         }

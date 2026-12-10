@@ -68,14 +68,17 @@ pub struct QsoMarker {
 }
 
 impl WorldMapState {
-    /// Rebuilds the marker cache when the journal or its revision changed.
-    /// `rows` are in newest-first order, so the first QSO of a locator names the tooltip.
+    /// Rebuilds the marker cache when the journal or its revision changed. Rows come from
+    /// the journal's `LogIndex` (`v1.5.0` #5) in newest-first order, so the first QSO of a
+    /// locator names the tooltip; the whole journal is used also under an advanced filter
+    /// (H-17). The locator text, LoTW `Y`/`V` and the callsign are those of the stored row.
     pub fn refresh_markers(
         &mut self,
         journal_id: &str,
         revision: u64,
-        rows: &[crate::core::qso::QsoRecord],
+        index: Option<&crate::core::log_index::LogIndex>,
     ) {
+        use crate::core::log_index::flags;
         if self
             .markers_key
             .as_ref()
@@ -83,32 +86,49 @@ impl WorldMapState {
         {
             return;
         }
-        let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         self.markers.clear();
-        for qso in rows {
-            let Some(grid) = qso.gridsquare.as_deref() else {
+        let Some(index) = index else {
+            // Dziennik jeszcze się ładuje: brak znaczników, bez zapamiętania klucza.
+            return;
+        };
+        let interners = index.interners();
+        // Każdy lokator interneru liczony raz: klucz (po `trim` i wielkich literach) i środek.
+        let mut key_ids: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let grids: Vec<Option<(usize, Option<crate::core::geo::Coordinates>)>> =
+            (0..interners.grid.len())
+                .map(|id| {
+                    let grid = interners.grid.value(id as u32);
+                    if grid.len() < 4 {
+                        return None;
+                    }
+                    let key = grid.trim().to_ascii_uppercase();
+                    let next = key_ids.len();
+                    let key_id = *key_ids.entry(key).or_insert(next);
+                    Some((key_id, crate::core::geo::locator_to_coordinates(&grid).ok()))
+                })
+                .collect();
+        let mut slots: Vec<Option<usize>> = vec![None; key_ids.len()];
+        for entry in index.entries() {
+            let Some(Some((key_id, coords))) = grids.get(entry.grid as usize) else {
                 continue;
             };
-            if grid.len() < 4 {
-                continue;
-            }
-            let confirmed = qso.lotw_qsl_rcvd == "Y" || qso.lotw_qsl_rcvd == "V";
-            let key = grid.trim().to_ascii_uppercase();
-            if let Some(&slot) = index.get(&key) {
+            let confirmed = entry.flags & (flags::LOTW_Y | flags::LOTW_V) != 0;
+            if let Some(slot) = slots[*key_id] {
                 if let Some(marker) = self.markers.get_mut(slot) {
                     marker.confirmed |= confirmed;
                 }
                 continue;
             }
-            let Ok(c) = crate::core::geo::locator_to_coordinates(grid) else {
+            let Some(c) = coords else {
                 continue;
             };
-            index.insert(key, self.markers.len());
+            slots[*key_id] = Some(self.markers.len());
             self.markers.push(QsoMarker {
                 latitude: c.latitude,
                 longitude: c.longitude,
                 confirmed,
-                callsign: qso.callsign.clone(),
+                callsign: interners.call.value(entry.call),
             });
         }
         self.markers_key = Some((journal_id.to_string(), revision));

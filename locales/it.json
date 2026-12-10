@@ -1669,6 +1669,7 @@
   "multi_op.error": "Errore: {err}",
   "multi_op.status_line": "Stato: {status}",
   "log.load_error": "Errore nel caricamento del registro: {err}",
+  "log.loading": "Caricamento del registro…",
   "msg.qso_delete_error_id": "Errore durante l'eliminazione del QSO #{id}: {err}",
   "msg.qso_deleted_multiple": "Eliminati {count} QSO dal logbook.",
   "msg.qso_deleted_id": "Eliminato QSO #{id} dal logbook.",

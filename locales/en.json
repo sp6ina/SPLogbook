@@ -1669,6 +1669,7 @@
   "multi_op.error": "Error: {err}",
   "multi_op.status_line": "Status: {status}",
   "log.load_error": "Failed to load the logbook: {err}",
+  "log.loading": "Loading the logbook…",
   "msg.qso_delete_error_id": "Failed to delete QSO #{id}: {err}",
   "msg.qso_deleted_multiple": "Deleted {count} QSOs from logbook.",
   "msg.qso_deleted_id": "Deleted QSO #{id} from logbook.",

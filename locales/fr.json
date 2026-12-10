@@ -1669,6 +1669,7 @@
   "multi_op.error": "Erreur : {err}",
   "multi_op.status_line": "État : {status}",
   "log.load_error": "Échec du chargement du journal : {err}",
+  "log.loading": "Chargement du journal…",
   "msg.qso_delete_error_id": "Échec de la suppression du QSO #{id} : {err}",
   "msg.qso_deleted_multiple": "{count} QSO supprimés du journal.",
   "msg.qso_deleted_id": "QSO #{id} supprimé du journal.",

@@ -410,7 +410,7 @@ impl SpLogApp {
             "📁 {}: {} ({} QSO)",
             tr(key::STATUSBAR_LOG, lang),
             self.active_journal.name,
-            self.log_view.recent_qsos.len()
+            self.journal_len()
         );
         let prof_name = if self.config.station.name.is_empty() {
             &self.config.station.callsign

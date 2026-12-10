@@ -775,7 +775,7 @@ pub fn render_world_map_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
         app.world_map.refresh_markers(
             &app.active_journal.id,
             app.log_view.log_revision,
-            app.log_view.journal_qsos(),
+            app.log.index.as_ref(),
         );
         let visible_area = canvas_rect.expand(4.0);
         let mut drawn_cells = std::collections::HashSet::new();

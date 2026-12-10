@@ -552,18 +552,24 @@ impl SpLogApp {
         self.entry.focus_callsign_requested = true;
     }
 
-    /// Loads the whole active journal into the log view. Numbers follow from the
-    /// chronological order of the rows, so no second query is needed.
+    /// Odświeża widok dziennika (O9, operacja masowa): przebudowa `LogIndex` w tle z nową
+    /// generacją; filtr zaawansowany jest zdejmowany (pełny dziennik, jak dawniej). W trybie
+    /// awaryjnym `SPLOG_LOG_VIEW=legacy` także bufor tabeli.
     pub fn reload_qsos(&mut self) {
-        let loaded = {
-            let db = self
-                .services
-                .log_db
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            db.get_all_qsos_for_journal(&self.active_journal.id)
-        };
-        match loaded {
+        self.log.advanced = None;
+        self.log.advanced_stamp += 1;
+        self.log_view.buffer_is_filtered = false;
+        self.log.pages.clear();
+        self.request_log_load(crate::core::log_index::loader::steps::INDEX);
+        if self.log.mode == crate::gui::state::LogViewMode::Legacy {
+            self.reload_legacy_buffer();
+        }
+    }
+
+    /// Ścieżka awaryjna (O13): cały dziennik do bufora tabeli. Numery wynikają z
+    /// chronologicznej kolejności wierszy.
+    pub(crate) fn reload_legacy_buffer(&mut self) {
+        match self.legacy_journal_rows() {
             Ok(mut rows) => {
                 rows.reverse();
                 self.log_view.set_journal_rows(rows);
@@ -620,48 +626,43 @@ impl SpLogApp {
         self.views.panel_log.visible = true;
     }
 
-    /// Reloads the journal once and rebuilds the award state from the loaded rows.
+    /// Przebudowa indeksu i stanu dyplomów w tle (operacje masowe: import, QSL, zmiana
+    /// dziennika); filtr zaawansowany jest zdejmowany jak przy [`Self::reload_qsos`].
     pub fn rebuild_awards_full(&mut self) {
         self.reload_qsos();
-        if !self.log_view.buffer_is_filtered {
-            let active_id = self.active_journal.id.clone();
-            let mut awards = self
-                .services
-                .awards_engine
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            awards.rebuild_for_journal(&active_id, &self.log_view.recent_qsos);
-        }
+        self.request_log_load(crate::core::log_index::loader::steps::AWARDS);
         // Stan nagród się zmienił — odznaki spotów klastra są nieaktualne.
         self.invalidate_cluster_badges();
     }
 
-    /// Drops deleted QSOs from the view and rebuilds the award state from the remaining rows.
+    /// Usunięte QSO znikają z indeksu (delta), zaznaczenia i — w trybie awaryjnym — z bufora;
+    /// stan dyplomów przelicza się w tle.
     fn apply_removed_qsos(&mut self, ids: &[i64]) {
-        if self.log_view.buffer_is_filtered {
-            self.rebuild_awards_full();
-            return;
+        if self.log.mode == crate::gui::state::LogViewMode::Legacy {
+            if self.log_view.buffer_is_filtered {
+                self.reload_legacy_buffer();
+            } else {
+                self.log_view.remove_records(ids);
+                let total = self.log_view.recent_qsos.len();
+                let _window = self.log_view.pagination_window(total);
+            }
         }
-        self.log_view.remove_records(ids);
-        let total = self.log_view.recent_qsos.len();
-        let _window = self.log_view.pagination_window(total);
-        {
-            let active_id = self.active_journal.id.clone();
-            let mut awards = self
-                .services
-                .awards_engine
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            awards.rebuild_for_journal(&active_id, &self.log_view.recent_qsos);
-        }
+        self.log_view
+            .selected_qso_ids
+            .retain(|id| !ids.contains(id));
+        self.note_log_mutation(ids, true, &[]);
         self.invalidate_cluster_badges();
     }
 
-    /// Shows a QSO that was just stored without reloading the journal. Rows of another
-    /// journal are not part of the view; a filtered view is refreshed in full. When the row
-    /// cannot be read back, the stored (normalized) record itself goes into the view, so the
-    /// view — and the award rebuild from it — never keeps the old version (audyt MED-08).
+    /// Pokazuje zapisane QSO bez przeładowania dziennika: delta indeksu po `id` (O9). Rekordy
+    /// innego dziennika nie należą do widoku. Gdy wiersza nie da się odczytać po zapisie,
+    /// indeks i strona dostają zapisany (znormalizowany) rekord, nie stary (audyt MED-08).
+    /// `awards` — po edycji stan dyplomów przelicza się w tle (nowe QSO rejestruje ingest).
     pub fn apply_stored_qso(&mut self, qso: &QsoRecord) {
+        self.apply_stored_qso_with(qso, false);
+    }
+
+    pub(crate) fn apply_stored_qso_with(&mut self, qso: &QsoRecord, awards: bool) {
         let journal_id = qso.journal_id.as_deref().unwrap_or("DEFAULT");
         if journal_id != self.active_journal.id {
             return;
@@ -670,54 +671,44 @@ impl SpLogApp {
             self.reload_qsos();
             return;
         };
+        if self.log.mode == crate::gui::state::LogViewMode::Legacy {
+            self.apply_stored_legacy(qso, id, journal_id);
+        }
+        self.note_log_mutation(&[id], awards, std::slice::from_ref(qso));
+    }
+
+    /// Ścieżka awaryjna: wiersz trafia do bufora tabeli w porządku chronologicznym.
+    fn apply_stored_legacy(&mut self, qso: &QsoRecord, id: i64, journal_id: &str) {
         if self.log_view.buffer_is_filtered {
-            self.reload_qsos();
+            self.reload_legacy_buffer();
             return;
         }
         let stored = {
-            let db = self
-                .services
-                .log_db
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            db.get_qso_by_id_scoped(id, journal_id)
+            let journal = journal_id.to_string();
+            self.services
+                .db
+                .read_blocking(move |db| db.get_qso_by_id_scoped(id, &journal))
         };
         match stored {
-            Ok(Some(row)) => {
-                self.log_view.upsert_record(row);
-                let total = self.log_view.recent_qsos.len();
-                let _window = self.log_view.pagination_window(total);
-            }
-            Ok(None) => self.reload_qsos(),
+            Ok(Some(row)) => self.log_view.upsert_record(row),
+            Ok(None) => self.reload_legacy_buffer(),
             Err(error) => {
                 log::warn!(
                     "stored QSO {id} could not be read back ({error}); showing the stored record"
                 );
                 self.log_view.upsert_record(qso.clone());
-                let total = self.log_view.recent_qsos.len();
-                let _window = self.log_view.pagination_window(total);
             }
         }
+        let total = self.log_view.recent_qsos.len();
+        let _window = self.log_view.pagination_window(total);
     }
 
-    /// Odbudowuje silnik podpowiedzi SCP: najpierw MASTER.SCP z katalogu bazy (H-17), potem
-    /// unikalne znaki aktywnego dziennika (DATA-005). Bez limitu i alfabetycznego ucięcia
-    /// (STAGE-V140-S1): SCP zna każdy znak dziennika. Znaki poprzedniego dziennika znikają.
+    /// Odbudowuje silnik podpowiedzi SCP w tle (worker `log-load`): najpierw MASTER.SCP z
+    /// katalogu bazy (H-17), potem unikalne znaki aktywnego dziennika (DATA-005). Bez limitu i
+    /// alfabetycznego ucięcia (STAGE-V140-S1): SCP zna każdy znak dziennika. Znaki poprzedniego
+    /// dziennika znikają.
     pub fn rebuild_scp(&mut self) {
-        let journal_id = self.active_journal.id.clone();
-        let master = std::fs::read(self.master_scp_path()).ok();
-        if let Ok(db) = self.services.log_db.lock()
-            && let Ok(calls) = db.get_all_distinct_callsigns_for_journal(&journal_id)
-            && let Ok(mut scp) = self.services.scp_engine.lock()
-        {
-            scp.clear();
-            if let Some(bytes) = master.as_deref() {
-                scp.load_from_reader(bytes);
-            }
-            for c in calls {
-                scp.insert(&c);
-            }
-        }
+        self.request_log_load(crate::core::log_index::loader::steps::SCP);
     }
 
     /// Katalog bazy danych; leżą w nim MASTER.SCP i pozostałe pobrane dane referencyjne.
@@ -766,7 +757,8 @@ impl SpLogApp {
         self.contest.cache.key = None;
         crate::gui::statistics::invalidate_stats_cache();
 
-        // 2. Odbudowa stanu pochodnego ściśle dla nowego aktywnego dziennika
+        // 2. Odbudowa stanu pochodnego ściśle dla nowego aktywnego dziennika — w tle, z nową
+        //    generacją (indeks starego dziennika jest od razu odrzucany).
         self.rebuild_awards_full();
         self.rebuild_scp();
 
@@ -787,13 +779,17 @@ impl SpLogApp {
             return;
         }
         let journal_id = self.active_journal.id.clone();
-        let records: Vec<crate::core::qso::QsoRecord> = if let Ok(db) = self.services.log_db.lock()
-        {
-            ids.iter()
-                .filter_map(|&id| db.get_qso_by_id_scoped(id, &journal_id).ok().flatten())
-                .collect()
-        } else {
-            vec![]
+        let records: Vec<crate::core::qso::QsoRecord> = {
+            let (wanted, journal) = (ids.clone(), journal_id.clone());
+            self.services
+                .db
+                .read_blocking(move |db| {
+                    Ok(wanted
+                        .iter()
+                        .filter_map(|&id| db.get_qso_by_id_scoped(id, &journal).ok().flatten())
+                        .collect())
+                })
+                .unwrap_or_default()
         };
 
         if records.is_empty() {
@@ -801,12 +797,11 @@ impl SpLogApp {
         }
 
         let result = {
-            let db = self
-                .services
-                .log_db
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            db.delete_multiple_qsos_scoped(&ids, &journal_id)
+            let (a0, a1) = (ids.clone(), journal_id.clone());
+            // `v1.5.0` #5: zapis przez jedynego pisarza `DbHandle`.
+            self.services
+                .db
+                .write_blocking(move |db| db.delete_multiple_qsos_scoped(&a0, &a1))
         };
         match result {
             Ok(count) => {
@@ -842,10 +837,13 @@ impl SpLogApp {
 
     pub fn delete_qso_by_id(&mut self, id: i64) {
         let journal_id = self.active_journal.id.clone();
-        let backup = if let Ok(db) = self.services.log_db.lock() {
-            db.get_qso_by_id_scoped(id, &journal_id).ok().flatten()
-        } else {
-            None
+        let backup = {
+            let journal = journal_id.clone();
+            self.services
+                .db
+                .read_blocking(move |db| Ok(db.get_qso_by_id_scoped(id, &journal).ok().flatten()))
+                .ok()
+                .flatten()
         };
         let Some(backup_qso) = backup else {
             self.report_error(
@@ -858,12 +856,11 @@ impl SpLogApp {
         };
 
         let result = {
-            let db = self
-                .services
-                .log_db
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            db.delete_qso_scoped(id, &journal_id)
+            let a1 = journal_id.clone();
+            // `v1.5.0` #5: zapis przez jedynego pisarza `DbHandle`.
+            self.services
+                .db
+                .write_blocking(move |db| db.delete_qso_scoped(id, &a1))
         };
         match result {
             Ok(true) => {
@@ -914,12 +911,11 @@ impl SpLogApp {
                     let callsign = qso.callsign.clone();
                     let restored = *qso;
                     let result = {
-                        let db = self
-                            .services
-                            .log_db
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        db.restore_qso_scoped(&journal_id, &restored)
+                        let (a0, a1) = (journal_id.clone(), restored.clone());
+                        // `v1.5.0` #5: zapis przez jedynego pisarza `DbHandle`.
+                        self.services
+                            .db
+                            .write_blocking(move |db| db.restore_qso_scoped(&a0, &a1))
                     };
                     match result {
                         Ok(id) => {
@@ -951,12 +947,11 @@ impl SpLogApp {
                 UndoAction::DeleteBatch { journal_id, qsos } => {
                     let count = qsos.len();
                     let result = {
-                        let db = self
-                            .services
-                            .log_db
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        db.restore_multiple_qsos_scoped(&journal_id, &qsos)
+                        let (a0, a1) = (journal_id.clone(), qsos.clone());
+                        // `v1.5.0` #5: zapis przez jedynego pisarza `DbHandle`.
+                        self.services
+                            .db
+                            .write_blocking(move |db| db.restore_multiple_qsos_scoped(&a0, &a1))
                     };
                     match result {
                         Ok(restored_ids) => {
@@ -1006,12 +1001,11 @@ impl SpLogApp {
                         return;
                     };
                     let result = {
-                        let db = self
-                            .services
-                            .log_db
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        db.delete_qso_scoped(id, &journal_id)
+                        let a1 = journal_id.clone();
+                        // `v1.5.0` #5: zapis przez jedynego pisarza `DbHandle`.
+                        self.services
+                            .db
+                            .write_blocking(move |db| db.delete_qso_scoped(id, &a1))
                     };
                     match result {
                         Ok(true) => {
@@ -1049,12 +1043,11 @@ impl SpLogApp {
                     let ids: Vec<i64> = qsos.iter().filter_map(|q| q.id).collect();
                     let count = ids.len();
                     let result = {
-                        let db = self
-                            .services
-                            .log_db
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        db.delete_multiple_qsos_scoped(&ids, &journal_id)
+                        let (a0, a1) = (ids.clone(), journal_id.clone());
+                        // `v1.5.0` #5: zapis przez jedynego pisarza `DbHandle`.
+                        self.services
+                            .db
+                            .write_blocking(move |db| db.delete_multiple_qsos_scoped(&a0, &a1))
                     };
                     match result {
                         Ok(_) => {
@@ -1150,22 +1143,14 @@ impl SpLogApp {
         }
         self.log_view.editing_qso = None;
         // MED-08: `QsoLogged` dopiero po przebudowie dyplomów.
-        let updated = stored.clone();
         match stored {
-            Some(qso) if !self.log_view.buffer_is_filtered => {
-                self.apply_stored_qso(&qso);
-                let active_id = self.active_journal.id.clone();
-                self.services
-                    .awards_engine
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .rebuild_for_journal(&active_id, &self.log_view.recent_qsos);
+            Some(qso) => {
+                // Delta indeksu i przebudowa dyplomów w tle; `QsoLogged` po niej (MED-08).
+                self.apply_stored_qso_with(&qso, true);
                 self.invalidate_cluster_badges();
+                self.defer_qso_updated_event(qso);
             }
-            _ => self.rebuild_awards_full(),
-        }
-        if let Some(qso) = updated {
-            self.services.ingestor.publish_qso_updated(&qso);
+            None => self.rebuild_awards_full(),
         }
     }
 }

@@ -9505,9 +9505,13 @@ fn p1_f16_slice_and_index_access_is_checked_guard() {
         }
     }
 
+    // `v1.5.0` #5: wiersz strony to indeks bufora (ścieżka awaryjna) albo `id` wyniku
+    // `LogIndex` z wierszem z cache stron — oba przez sprawdzane `get`.
     let table = p1_f16_read("src/gui/logbook_table.rs");
     assert!(
-        table.contains("page_indices.get(row.index())") && table.contains("recent_qsos.get(idx)"),
+        table.contains(".get(position)")
+            && table.contains(".and_then(|&idx| app.log_view.recent_qsos.get(idx))")
+            && table.contains("ids.get(position).and_then(|id| rows.get(id))"),
         "F-16: the row renderer must use checked gets"
     );
     let model = p1_f16_read("src/gui/pagination.rs");
@@ -11672,10 +11676,39 @@ fn p1_f21_cabrillo_export_is_untruncated_and_journal_scoped_guard() {
             "F-21: src/gui/app_export.rs must not contain `{forbidden}`"
         );
     }
+    // `v1.5.0` #5: PDF i GPX czytają cały dziennik strumieniowo przez pulę RO (bez limitu),
+    // Cabrillo — wszystkich kandydatów okna czasu sesji (z `chrono_utc = NULL`) z dokładnym
+    // filtrem sesji; żaden odczyt nie jest obcięty.
     assert_eq!(
-        p1_f20_count(&app_export, "get_all_qsos_for_journal(&journal_id)"),
-        3,
-        "export_cabrillo, export_pdf_log and export_gpx_log must all use get_all_qsos_for_journal(&journal_id)"
+        p1_f20_count(&app_export, "journal_qsos_where(&db, journal_id,"),
+        2,
+        "export_pdf_log and export_gpx_log must read the whole journal through journal_qsos_where"
+    );
+    assert!(
+        app_export.contains("db.for_each_qso_for_journal(&journal_id, false,"),
+        "journal_qsos_where must stream the whole journal"
+    );
+    assert_eq!(
+        p1_f20_count(
+            &app_export,
+            "db.qsos_in_chrono_window(&journal_id, from, to)"
+        ),
+        1,
+        "export_cabrillo must read the session window of the active journal"
+    );
+    assert!(
+        app_export.contains("let mut qsos = session.qsos(&candidates);"),
+        "export_cabrillo must keep the exact session filter"
+    );
+    let stream = p1_f20r_code(&p1_f20_read("src/core/database/journal_stream.rs"));
+    let stream_prod = stream.split("#[cfg(test)]").next().unwrap_or(&stream);
+    assert!(
+        !stream_prod.contains("LIMIT"),
+        "F-21: journal streams and the session window must never be truncated"
+    );
+    assert!(
+        stream_prod.contains("chrono_utc IS NULL"),
+        "the session window must also return rows without chrono_utc"
     );
     assert_eq!(
         p1_f20_count(
@@ -11722,8 +11755,10 @@ fn p1_f21_cabrillo_export_is_untruncated_and_journal_scoped_guard() {
         "F-21: compute_scoreboard must sort records with canonical_qso_sort_key before deduplication and scoring"
     );
     assert!(
-        gui_contest.contains("get_all_qsos_for_journal(&app.active_journal.id)"),
-        "F-21: render_contest_window must refresh ContestCache from get_all_qsos_for_journal(&app.active_journal.id)"
+        gui_contest.contains("let journal = app.active_journal.id.clone();")
+            && gui_contest.contains("db.qsos_in_chrono_window(&journal, from, to)")
+            && gui_contest.contains("session.qsos(&candidates)"),
+        "F-21: render_contest_window must refresh ContestCache from the active journal's session window"
     );
 }
 
@@ -12009,9 +12044,21 @@ fn r1c_r1d_legacy_databases_removed_and_xdg_precedence_guard() {
         !main_src.contains("scp.insert(\""),
         "F-11: src/main.rs nie może zawierać zahardkodowanych wywołań scp.insert(\"...\")"
     );
+    // `v1.5.0` #5 (O10): przed pierwszą klatką SCP jest pusty; znaki aktywnego dziennika
+    // dosiewa worker `log-load` (P-03 / DATA-005 bez zmian: tylko aktywny dziennik).
     assert!(
-        main_src.contains("get_all_distinct_callsigns_for_journal(&startup_journal_id)"),
+        !main_src.contains("get_all_distinct_callsigns_for_journal"),
+        "O10: src/main.rs nie może ładować SCP z dziennika przed pierwszą klatką"
+    );
+    let loader = p1_f20r_code(&p1_f20_read("src/core/log_index/loader.rs"));
+    assert!(
+        loader.contains("db.get_all_distinct_callsigns_for_journal(&journal)")
+            && loader.contains("let journal = request.journal_id.clone();"),
         "P-03: startowy SCP musi pochodzić z aktywnego dziennika"
+    );
+    assert!(
+        !loader.contains("get_distinct_callsigns()"),
+        "P-03: SCP z log-load nie może mieszać znaków wszystkich dzienników"
     );
     assert!(
         !main_src.contains("get_distinct_callsigns()"),

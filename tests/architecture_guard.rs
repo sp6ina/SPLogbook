@@ -635,10 +635,13 @@ fn ratchet(name: &str, sites: &[String], limit: usize) -> Result<(), String> {
 
 /// Produkcyjne `.lock()` w `src/gui/**` (stan 2026-12-07, po bramce #6 `v1.4.1`; potwierdzone
 /// po naprawie skanera w bramce #10b — UFCS `Mutex::lock(`, kod za polami `#[cfg(test)]`);
-/// `v1.5.0` #2: 90 → 89 i 38 → 37 (eksport ADX dziennika przeniesiony do `LogDatabase`).
-const GUI_LOCK_LIMIT: usize = 89;
+/// `v1.5.0` #2: 90 → 89 i 38 → 37 (eksport ADX dziennika przeniesiony do `LogDatabase`);
+/// `v1.5.0` #5 (5B.2): 89 → 64 i 37 → 16 — widok, statystyki, eksporty i podpowiedzi czytają
+/// przez pulę RO `DbHandle`, a mutacje widoku (usuwanie, cofnij/ponów, duplikaty) piszą przez
+/// jedynego pisarza `DbHandle`.
+const GUI_LOCK_LIMIT: usize = 64;
 /// W tym `log_db.lock()` — przed `1.5` (`DbHandle`) nie może dojść żaden nowy.
-const GUI_LOG_DB_LOCK_LIMIT: usize = 37;
+const GUI_LOG_DB_LOCK_LIMIT: usize = 16;
 
 fn gui_lock_sites(sources: &[SourceFile]) -> (Vec<String>, Vec<String>) {
     let mut all = Vec::new();
@@ -931,6 +934,169 @@ fn v150_db_handle_guard_detects_violations_and_ignores_comments_and_tests() {
     assert_eq!(sync.len(), expected.len(), "{sync:#?}");
     let ingest = db_handle_violations("src/core/ingest/x.rs", &code);
     assert_eq!(ingest.len(), 4, "ingest may block and import: {ingest:#?}");
+}
+
+// =============================================================================================
+// 2b. Pełny dziennik w GUI (`v1.5.0` #5, O13)
+// =============================================================================================
+
+/// Wyjątki zakazu pełnego odczytu dziennika w `src/gui/**`: (plik, funkcja). Dokładnie jeden —
+/// adapter ścieżki awaryjnej `SPLOG_LOG_VIEW=legacy`; do wyzerowania osobnym commitem po dwóch
+/// zielonych przebiegach nocnych CI.
+const FULL_LOG_EXCEPTIONS: &[(&str, &str)] = &[("src/gui/app_log.rs", "legacy_journal_rows")];
+
+/// Wywołania pełnego odczytu dziennika do `Vec<QsoRecord>`.
+const FULL_LOG_CALL: &str = "get_all_qsos_for_journal";
+
+/// Koniec bloku zaczynającego się nawiasem `{` na pozycji `open` (pozycja `}`).
+fn matching_brace(code: &str, open: usize) -> usize {
+    let mut depth = 0i32;
+    for (i, c) in code[open..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return open + i;
+                }
+            }
+            _ => {}
+        }
+    }
+    code.len()
+}
+
+/// Najbardziej wewnętrzna funkcja (`fn nazwa`), której ciało zawiera pozycję `at`.
+fn enclosing_fn(code: &str, at: usize) -> Option<String> {
+    let mut best = None;
+    let mut from = 0;
+    while let Some(rel) = code[from..at].find("fn ") {
+        let pos = from + rel;
+        from = pos + 3;
+        if code[..pos]
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        let name: String = code[pos + 3..]
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        let Some(open) = code[pos..].find('{').map(|rel| pos + rel) else {
+            continue;
+        };
+        if name.is_empty() || open > at || code[pos..open].contains(';') {
+            continue;
+        }
+        if at < matching_brace(code, open) {
+            best = Some(name);
+        }
+    }
+    best
+}
+
+/// Wywołania [`FULL_LOG_CALL`] (także `_with_extras`, rozbite na linie, z CRLF): `(plik, funkcja,
+/// linia)`. Komentarze, literały i kod `#[cfg(test)]` wymazuje wcześniej `scan::production_code`.
+fn full_log_reads(path: &str, code: &str) -> Vec<(String, String, usize)> {
+    code.match_indices(FULL_LOG_CALL)
+        .filter(|(i, _)| {
+            !code[..*i]
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        })
+        .map(|(i, _)| {
+            let line = code[..i].matches('\n').count() + 1;
+            let function = enclosing_fn(code, i).unwrap_or_else(|| "<module>".to_string());
+            (path.to_string(), function, line)
+        })
+        .collect()
+}
+
+/// Porównanie z listą wyjątków: każde wywołanie poza wyjątkiem jest błędem, a każdy wyjątek
+/// musi mieć dokładnie jedno wywołanie (wyjątek bez wywołania = do usunięcia z listy).
+fn full_log_violations(
+    found: &[(String, String, usize)],
+    exceptions: &[(&str, &str)],
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (file, function, line) in found {
+        if !exceptions
+            .iter()
+            .any(|(f, name)| f == file && name == function)
+        {
+            errors.push(format!(
+                "{file}:{line} in `fn {function}` reads the whole journal (`{FULL_LOG_CALL}`)"
+            ));
+        }
+    }
+    for (file, name) in exceptions {
+        let calls = found
+            .iter()
+            .filter(|(f, function, _)| f == file && function == name)
+            .count();
+        if calls != 1 {
+            errors.push(format!(
+                "exception {file} `fn {name}` must hold exactly one call, found {calls} \
+                 (remove the exception when the legacy path is gone)"
+            ));
+        }
+    }
+    errors
+}
+
+#[test]
+fn v150_gui_never_loads_the_whole_journal() {
+    let sources = production_sources();
+    let mut found = Vec::new();
+    let mut scanned = 0usize;
+    for file in sources.iter().filter(|f| f.path.starts_with("src/gui/")) {
+        scanned += 1;
+        found.extend(full_log_reads(&file.path, &file.code));
+    }
+    assert!(scanned > 50, "src/gui must be scanned ({scanned} files)");
+    let errors = full_log_violations(&found, FULL_LOG_EXCEPTIONS);
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+#[test]
+fn v150_full_log_guard_detects_calls_and_ignores_comments_literals_and_tests() {
+    let src = "pub(crate) fn legacy_journal_rows(&self) -> Vec<QsoRecord> {\r\n    \
+               db.get_all_qsos_for_journal(&j)\r\n}\r\n\
+               fn export(db: &LogDatabase) {\r\n    let rows = db\r\n        \
+               .get_all_qsos_for_journal_with_extras(&j);\r\n    \
+               let f = |x: fn(&str)| x;\r\n}\r\n\
+               // db.get_all_qsos_for_journal(&j) w komentarzu\r\n\
+               fn text() { let s = \"get_all_qsos_for_journal\"; }\r\n\
+               fn other() { my_get_all_qsos_for_journal(); }\r\n\
+               #[cfg(test)]\r\nmod tests {\r\n    fn t() { db.get_all_qsos_for_journal(&j); }\r\n}\r\n";
+    let (code, _) = scan::production_code(src);
+    let found = full_log_reads("src/gui/x.rs", &code);
+    assert_eq!(
+        found,
+        [
+            (
+                "src/gui/x.rs".to_string(),
+                "legacy_journal_rows".to_string(),
+                2
+            ),
+            ("src/gui/x.rs".to_string(), "export".to_string(), 6),
+        ]
+    );
+    let allowed = [("src/gui/x.rs", "legacy_journal_rows")];
+    assert_eq!(
+        full_log_violations(&found, &allowed),
+        ["src/gui/x.rs:6 in `fn export` reads the whole journal (`get_all_qsos_for_journal`)"]
+    );
+    // Wyjątek bez wywołania (ścieżka awaryjna usunięta) też jest błędem.
+    let stale = full_log_violations(&found[1..], &allowed);
+    assert_eq!(stale.len(), 2, "{stale:#?}");
+    assert!(stale[1].contains("must hold exactly one call, found 0"));
+    // Bez wyjątków oba wywołania są naruszeniami.
+    assert_eq!(full_log_violations(&found, &[]).len(), 2);
 }
 
 // =============================================================================================

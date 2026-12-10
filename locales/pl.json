@@ -1669,6 +1669,7 @@
   "multi_op.error": "Błąd: {err}",
   "multi_op.status_line": "Stan: {status}",
   "log.load_error": "Błąd wczytywania dziennika: {err}",
+  "log.loading": "Wczytywanie dziennika…",
   "msg.qso_delete_error_id": "Błąd usuwania łączności #{id}: {err}",
   "msg.qso_deleted_multiple": "Usunięto {count} łączności z dziennika.",
   "msg.qso_deleted_id": "Usunięto łączność #{id} z dziennika.",

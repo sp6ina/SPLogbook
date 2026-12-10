@@ -95,7 +95,8 @@ impl std::error::Error for QslValidationError {}
 
 impl QslDesignerDialog {
     pub fn queue_by_rules(&mut self, db: &LogDatabase, lang: Language, journal_id: &str) {
-        if let Ok(all) = db.get_all_qsos_for_journal(journal_id) {
+        // `v1.5.0` #5: dziennik czytany strumieniowo, w pamięci tylko karty z kolejki.
+        {
             let from = self.batch_date_from.trim();
             let to = self.batch_date_to.trim();
             let band = self.batch_band.trim().to_uppercase();
@@ -106,28 +107,39 @@ impl QslDesignerDialog {
                 self.batch_limit
             };
 
-            self.queued_qsos = all
-                .into_iter()
-                .filter(|q| {
-                    if self.only_unprinted && q.qsl_sent != "N" && q.qsl_sent != "R" {
-                        return false;
-                    }
-                    if !band.is_empty() && q.band.to_uppercase() != band {
-                        return false;
-                    }
-                    if !mode.is_empty() && q.mode.to_uppercase() != mode {
-                        return false;
-                    }
-                    if !from.is_empty() && q.qso_date.as_str() < from {
-                        return false;
-                    }
-                    if !to.is_empty() && q.qso_date.as_str() > to {
-                        return false;
-                    }
-                    true
-                })
-                .take(limit)
-                .collect();
+            let keep = |q: &QsoRecord| {
+                if self.only_unprinted && q.qsl_sent != "N" && q.qsl_sent != "R" {
+                    return false;
+                }
+                if !band.is_empty() && q.band.to_uppercase() != band {
+                    return false;
+                }
+                if !mode.is_empty() && q.mode.to_uppercase() != mode {
+                    return false;
+                }
+                if !from.is_empty() && q.qso_date.as_str() < from {
+                    return false;
+                }
+                if !to.is_empty() && q.qso_date.as_str() > to {
+                    return false;
+                }
+                true
+            };
+            let mut queued = Vec::new();
+            let read = db.for_each_qso_for_journal(journal_id, false, |q| {
+                if queued.len() >= limit {
+                    return std::ops::ControlFlow::Break(());
+                }
+                if keep(&q) {
+                    queued.push(q);
+                }
+                std::ops::ControlFlow::Continue(())
+            });
+            if let Err(e) = read {
+                log::warn!("QSL queue could not read the log: {e}");
+                return;
+            }
+            self.queued_qsos = queued;
             self.status_message = Some(
                 Msg::new(key::QSL_ADDED_TO_QUEUE)
                     .arg("count", self.queued_qsos.len())

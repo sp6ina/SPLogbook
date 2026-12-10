@@ -326,7 +326,7 @@ impl SpLogApp {
             }
             "log" => {
                 ui.label(
-                    egui::RichText::new(format!("({} QSO)", self.log_view.recent_qsos.len()))
+                    egui::RichText::new(format!("({} QSO)", self.journal_len()))
                         .size(11.0)
                         .color(palette.text_muted),
                 );
@@ -664,11 +664,15 @@ impl SpLogApp {
                 &mut |res| filter_results = Some(res),
                 &mut || clear_filter = true,
             );
-            if let Some(filtered) = filter_results {
-                self.apply_filtered_qsos(filtered);
+            if let Some(filter) = filter_results {
+                let result = self.apply_advanced_filter(filter);
+                self.gui
+                    .dialogs
+                    .advanced_filter_dialog
+                    .report_filter_result(&result, lang);
             }
             if clear_filter {
-                self.reload_qsos();
+                self.clear_advanced_filter();
             }
         }
 

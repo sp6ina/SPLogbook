@@ -1669,6 +1669,7 @@
   "multi_op.error": "Ошибка: {err}",
   "multi_op.status_line": "Состояние: {status}",
   "log.load_error": "Ошибка загрузки журнала: {err}",
+  "log.loading": "Загрузка журнала…",
   "msg.qso_delete_error_id": "Ошибка удаления QSO #{id}: {err}",
   "msg.qso_deleted_multiple": "Удалено {count} QSO из журнала.",
   "msg.qso_deleted_id": "Удалено QSO #{id} из журнала.",

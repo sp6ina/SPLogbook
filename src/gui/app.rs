@@ -63,6 +63,8 @@ pub struct SpLogApp {
     pub digital: crate::gui::state::DigitalModesState,
     pub entry: crate::gui::state::QsoEntryState,
     pub log_view: crate::gui::state::LogViewState,
+    /// `v1.5.0` #5: `LogIndex`, workery `log-load`/`log-view` i cache stron dziennika.
+    pub log: crate::gui::state::LogPipeline,
 
     // Stan transceivera CAT, S-Metra, rotora i VFO
     pub cat: crate::gui::state::CatState,
@@ -286,6 +288,10 @@ impl SpLogApp {
             digital,
             entry: crate::gui::state::QsoEntryState::new(&init.config),
             log_view: crate::gui::state::LogViewState::default(),
+            log: crate::gui::state::LogPipeline {
+                mode: crate::gui::state::LogViewMode::from_env(),
+                ..Default::default()
+            },
 
             cat: Self::initial_cat_state(&init.config),
 
@@ -344,7 +350,12 @@ impl SpLogApp {
                 app.gui.appearance.language,
             );
 
-        app.rebuild_awards_full();
+        // O10 („okno najpierw”): dziennik, SCP i dyplomy ładuje worker `log-load` w tle;
+        // `build` niczego z nich nie czyta, więc pierwsza klatka nie czeka na dziennik.
+        app.request_log_load(crate::core::log_index::loader::steps::ALL);
+        if app.log.mode == crate::gui::state::LogViewMode::Legacy {
+            app.reload_legacy_buffer();
+        }
 
         app.apply_ui_state(&init.config.ui_state);
 
@@ -435,7 +446,7 @@ impl SpLogApp {
                 .set_enabled(self.config.plugins_enabled);
             self.services.plugin_engine.load_dir(&dir);
             self.connect_plugin_api();
-            let total = self.log_view.qso_numbers.len() as i64;
+            let total = self.journal_len() as i64;
             self.services.plugin_engine.set_qso_count(total);
             self.services.plugin_engine.run_startup();
         }
@@ -469,6 +480,9 @@ impl SpLogApp {
             self.set_egui_ctx(ctx.clone());
         }
         let ctx = &ctx;
+
+        // `v1.5.0` #5: zdarzenia workerów `log-load`/`log-view` (indeks, SCP, dyplomy, widok).
+        self.poll_log_pipeline();
 
         // Śledzenie geometrii okna głównego (zapisywane przy wyjściu — obsługa multi-monitor)
         self.track_window_geometry(ctx);
@@ -662,6 +676,9 @@ impl eframe::App for SpLogApp {
         if let Some(mut sup) = self.cat.hamlib.rigctld_supervisor.take() {
             sup.stop();
         }
+        // `v1.5.0` #5: najpierw workery dziennika (anulowanie + `join`) — wychodzą z zapytań
+        // do puli, zanim zamkną się REST API, synchronizacja i uchwyt bazy.
+        self.shutdown_log_workers();
         // `v1.5.0` #3 (O9): najpierw klienci bazy (REST API, synchronizacja LAN), potem uchwyt
         // bazy — kolejki odrzucają nowe zadania, a wątki `db-*` są dołączane. Kopia przy
         // zamknięciu (`Drop`) korzysta z połączenia piszącego i własnego połączenia kopii.
@@ -685,6 +702,8 @@ impl eframe::App for SpLogApp {
 
 impl Drop for SpLogApp {
     fn drop(&mut self) {
+        // Workery dziennika są dołączane zawsze i przed kopią przy zamknięciu.
+        self.shutdown_log_workers();
         if self.runtime.shutdown_policy == ShutdownPolicy::None {
             return;
         }
@@ -706,6 +725,8 @@ mod app_contest;
 mod app_cw;
 #[path = "app_files.rs"]
 mod app_files;
+#[path = "app_log.rs"]
+pub mod app_log;
 #[path = "app_lookup.rs"]
 mod app_lookup;
 #[path = "app_plugins.rs"]

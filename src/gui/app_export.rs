@@ -289,7 +289,7 @@ impl SpLogApp {
             ))
             .save_file()
         {
-            let log_db = self.services.log_db.clone();
+            let db = self.services.db.clone();
             let prefix_matcher = self.services.prefix_matcher.clone();
             let journal_id = self.active_journal.id.clone();
             let station = self.config.station.clone();
@@ -298,22 +298,23 @@ impl SpLogApp {
             let notice_tx = self.runtime.notice_sender();
 
             std::thread::spawn(move || {
-                let journal = {
-                    let db = log_db
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    match db.get_all_qsos_for_journal(&journal_id) {
-                        Ok(list) => list,
-                        Err(e) => {
-                            notice_tx.send(
-                                crate::gui::state::ToastSeverity::Error,
-                                Msg::new(key::EXPORT_ERR_READ_LOG).arg("err", e.to_string()),
-                            );
-                            return;
-                        }
+                // `v1.5.0` #5: kandydaci z okna czasu sesji przez pulę RO, dokładny filtr sesji
+                // i porządek chronologiczny jak dawniej (cały dziennik rosnąco).
+                let (from, to) = session.chrono_window();
+                let candidates = match db
+                    .read_blocking(move |db| db.qsos_in_chrono_window(&journal_id, from, to))
+                {
+                    Ok(list) => list,
+                    Err(e) => {
+                        notice_tx.send(
+                            crate::gui::state::ToastSeverity::Error,
+                            Msg::new(key::EXPORT_ERR_READ_LOG).arg("err", e.to_string()),
+                        );
+                        return;
                     }
                 };
-                let qsos = session.qsos(&journal);
+                let mut qsos = session.qsos(&candidates);
+                qsos.sort_by_key(crate::core::database::schema::chrono_key);
 
                 let my_dxcc: u32 = prefix_matcher
                     .lookup(&station.callsign)
@@ -405,24 +406,19 @@ impl SpLogApp {
             .set_file_name("SPLogbook.pdf")
             .save_file()
         {
-            let log_db = self.services.log_db.clone();
+            let db = self.services.db.clone();
             let journal_id = self.active_journal.id.clone();
             let callsign = self.config.station.callsign.clone();
             let notice_tx = self.runtime.notice_sender();
             std::thread::spawn(move || {
-                let qsos = {
-                    let db = log_db
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    match db.get_all_qsos_for_journal(&journal_id) {
-                        Ok(list) => list,
-                        Err(e) => {
-                            notice_tx.send(
-                                crate::gui::state::ToastSeverity::Error,
-                                Msg::new(key::EXPORT_ERR_READ_LOG).arg("err", e.to_string()),
-                            );
-                            return;
-                        }
+                let qsos = match journal_qsos_where(&db, journal_id, |_| true) {
+                    Ok(list) => list,
+                    Err(e) => {
+                        notice_tx.send(
+                            crate::gui::state::ToastSeverity::Error,
+                            Msg::new(key::EXPORT_ERR_READ_LOG).arg("err", e.to_string()),
+                        );
+                        return;
                     }
                 };
                 let row_count = qsos.len();
@@ -471,26 +467,21 @@ impl SpLogApp {
             .set_file_name("SPLogbook.gpx")
             .save_file()
         {
-            let log_db = self.services.log_db.clone();
+            let db = self.services.db.clone();
             let journal_id = self.active_journal.id.clone();
             let notice_tx = self.runtime.notice_sender();
             std::thread::spawn(move || {
                 use geo_types::Point;
                 use gpx::{Gpx, GpxVersion, Waypoint};
 
-                let qsos = {
-                    let db = log_db
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    match db.get_all_qsos_for_journal(&journal_id) {
-                        Ok(list) => list,
-                        Err(e) => {
-                            notice_tx.send(
-                                crate::gui::state::ToastSeverity::Error,
-                                Msg::new(key::EXPORT_ERR_READ_LOG).arg("err", e.to_string()),
-                            );
-                            return;
-                        }
+                let qsos = match journal_qsos_where(&db, journal_id, |q| q.gridsquare.is_some()) {
+                    Ok(list) => list,
+                    Err(e) => {
+                        notice_tx.send(
+                            crate::gui::state::ToastSeverity::Error,
+                            Msg::new(key::EXPORT_ERR_READ_LOG).arg("err", e.to_string()),
+                        );
+                        return;
                     }
                 };
 
@@ -546,4 +537,24 @@ impl SpLogApp {
             });
         }
     }
+}
+
+/// Rekordy aktywnego dziennika (porządek chronologiczny rosnąco) spełniające `keep`, czytane
+/// strumieniowo przez pulę RO `DbHandle` (`v1.5.0` #5): blokada pisarza nie jest trzymana, a
+/// w pamięci zostają tylko rekordy potrzebne eksportowi.
+pub(crate) fn journal_qsos_where(
+    db: &crate::core::database::DbHandle,
+    journal_id: String,
+    keep: impl Fn(&crate::core::qso::QsoRecord) -> bool + Send + 'static,
+) -> Result<Vec<crate::core::qso::QsoRecord>, crate::core::database::DbError> {
+    db.read_blocking(move |db| {
+        let mut out = Vec::new();
+        db.for_each_qso_for_journal(&journal_id, false, |qso| {
+            if keep(&qso) {
+                out.push(qso);
+            }
+            std::ops::ControlFlow::Continue(())
+        })?;
+        Ok(out)
+    })
 }

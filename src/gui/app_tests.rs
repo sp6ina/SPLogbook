@@ -11,6 +11,23 @@ use crate::core::station::AppConfig;
 use crate::gui::{RepeatPolicy, ShortcutRegistry};
 use std::sync::{Arc, Mutex};
 
+/// Limit oczekiwania na ładowanie dziennika w tle (`log-load`/`log-view`, `v1.5.0` #5).
+const SETTLE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Aktywny dziennik po zakończeniu ładowania w tle, od najnowszego (dawny bufor `recent_qsos`).
+fn rows(app: &mut SpLogApp) -> Vec<QsoRecord> {
+    assert!(app.settle_log(SETTLE), "the log settles");
+    app.journal_rows()
+}
+
+/// Numery chronologiczne QSO aktywnego dziennika (dawne `qso_numbers`), z `LogIndex`.
+fn numbers(app: &mut SpLogApp) -> std::collections::HashMap<i64, usize> {
+    let rows = rows(app);
+    rows.iter()
+        .filter_map(|q| Some((q.id?, app.qso_number(q)?)))
+        .collect()
+}
+
 fn test_prefix_matcher() -> PrefixMatcher {
     if let Ok(dir) = tempfile::tempdir() {
         let dat = "Poland:                   15:  28:  EU:   51.10:   -17.00:    -1.0:  SP:\n    SP,=SP6INA;\n";
@@ -82,13 +99,24 @@ fn build_loads_active_journal_and_qso_numbers() {
         shutdown_policy: ShutdownPolicy::None,
     };
 
-    let app = SpLogApp::for_tests(init, deps);
+    let mut app = SpLogApp::for_tests(init, deps);
     assert_eq!(app.active_journal.name, "Test");
     assert_eq!(app.active_journal.id, "test-id");
-    assert_eq!(app.log_view.qso_numbers.len(), 2);
-    assert_eq!(app.log_view.qso_numbers.get(&first_id), Some(&1));
-    assert_eq!(app.log_view.qso_numbers.get(&second_id), Some(&2));
-    assert_eq!(app.log_view.recent_qsos.len(), 2);
+    // O10 („okno najpierw”): `build` nie czyta dziennika — ładuje go worker `log-load`.
+    assert!(app.log_index().is_none());
+    assert_eq!(
+        app.startup_status(),
+        crate::gui::state::StartupStatus::LoadingLog
+    );
+    assert!(app.settle_log(SETTLE));
+    assert_eq!(
+        app.startup_status(),
+        crate::gui::state::StartupStatus::Ready
+    );
+    assert_eq!(numbers(&mut app).len(), 2);
+    assert_eq!(numbers(&mut app).get(&first_id), Some(&1));
+    assert_eq!(numbers(&mut app).get(&second_id), Some(&2));
+    assert_eq!(rows(&mut app).len(), 2);
 }
 
 #[test]
@@ -178,8 +206,8 @@ fn gui_import_adif_content_success_duplicates_and_state_refresh() {
     // 1. Pierwszy poprawny import
     app.import_adif_content(adif, "test_file.adi");
 
-    assert_eq!(app.log_view.recent_qsos.len(), 2);
-    assert_eq!(app.log_view.qso_numbers.len(), 2);
+    assert_eq!(rows(&mut app).len(), 2);
+    assert_eq!(numbers(&mut app).len(), 2);
     assert!(
         app.gui
             .chrome
@@ -219,8 +247,8 @@ fn gui_import_adif_content_success_duplicates_and_state_refresh() {
     app.import_adif_content(adif, "test_file.adi");
 
     // Liczba rekordów nie wzrosła
-    assert_eq!(app.log_view.recent_qsos.len(), 2);
-    assert_eq!(app.log_view.qso_numbers.len(), 2);
+    assert_eq!(rows(&mut app).len(), 2);
+    assert_eq!(numbers(&mut app).len(), 2);
     assert!(
         app.gui
             .chrome
@@ -263,10 +291,10 @@ fn form_qso_save_success_and_side_effects() {
     assert_eq!(app.entry.callsign, "");
 
     // 2. Rekord zapisany w bazie z aktywnym journal_id
-    assert_eq!(app.log_view.recent_qsos.len(), 1);
-    assert_eq!(app.log_view.recent_qsos[0].callsign, "SP6INA");
+    assert_eq!(rows(&mut app).len(), 1);
+    assert_eq!(rows(&mut app)[0].callsign, "SP6INA");
     assert_eq!(
-        app.log_view.recent_qsos[0].journal_id,
+        rows(&mut app)[0].journal_id,
         Some(app.active_journal.id.clone())
     );
 
@@ -350,8 +378,8 @@ fn contest_qso_ingest_success_and_stx_increment() {
     app.reload_qsos();
 
     assert_eq!(app.contest.stx, initial_stx + 1);
-    assert_eq!(app.log_view.recent_qsos.len(), 1);
-    assert_eq!(app.log_view.recent_qsos[0].callsign, "SN0HQ");
+    assert_eq!(rows(&mut app).len(), 1);
+    assert_eq!(rows(&mut app)[0].callsign, "SN0HQ");
 
     let event = event_rx.try_recv().expect("Oczekiwano zdarzenia AppEvent");
     assert!(
@@ -432,8 +460,8 @@ fn wsjtx_qso_ingest_advisory_issue_persists_and_registers() {
 
     app.handle_wsjtx_qso(qso);
 
-    assert_eq!(app.log_view.recent_qsos.len(), 1);
-    let stored = &app.log_view.recent_qsos[0];
+    assert_eq!(rows(&mut app).len(), 1);
+    let stored = &rows(&mut app)[0];
     assert_eq!(stored.callsign, "K1ABC");
     assert_ne!(stored.qso_date, "");
     assert_ne!(stored.time_on, "");
@@ -474,19 +502,9 @@ fn js8call_qso_ingest_handles_batch_and_errors() {
     app.handle_js8call_qso(qso2);
     app.handle_js8call_qso(qso3);
 
-    assert_eq!(app.log_view.recent_qsos.len(), 2);
-    assert!(
-        app.log_view
-            .recent_qsos
-            .iter()
-            .any(|q| q.callsign == "JS8ONE")
-    );
-    assert!(
-        app.log_view
-            .recent_qsos
-            .iter()
-            .any(|q| q.callsign == "JS8TWO")
-    );
+    assert_eq!(rows(&mut app).len(), 2);
+    assert!(rows(&mut app).iter().any(|q| q.callsign == "JS8ONE"));
+    assert!(rows(&mut app).iter().any(|q| q.callsign == "JS8TWO"));
 
     let mut events_count = 0;
     while let Ok(event) = event_rx.try_recv() {
@@ -765,9 +783,10 @@ fn on_callsign_changed_fills_prefix_and_previous_qso_data() {
         .unwrap()
         .insert_qso(&qso)
         .unwrap();
-    // F-01: poprzednie QSO pochodzą z dziennika w pamięci; zapis w programie odświeża go
-    // (`apply_stored_qso` / `reload_qsos`), więc test wstawiający wprost do bazy przeładowuje.
+    // F-01: poprzednie QSO pochodzą z `LogIndex`; zapis w programie odświeża go deltą
+    // (`apply_stored_qso`), więc test wstawiający wprost do bazy przebudowuje indeks.
     app.reload_qsos();
+    assert!(app.settle_log(SETTLE));
 
     app.entry.callsign = "SP6INA".to_string();
     app.on_callsign_changed();
@@ -2153,6 +2172,9 @@ fn gui_state_lock_is_released_before_render() {
         shutdown_policy: ShutdownPolicy::None,
     };
     let mut app = SpLogApp::for_tests(init, deps);
+    // Ładowanie dziennika w tle (`log-load`; baza w RAM czyta u pisarza) kończy się przed
+    // sprawdzeniem blokad wątku GUI.
+    assert!(app.settle_log(SETTLE));
     let ctx = egui::Context::default();
     app.set_egui_ctx(ctx.clone());
 
@@ -2192,6 +2214,9 @@ fn gui_does_not_hold_lock_during_config_write() {
         shutdown_policy: ShutdownPolicy::None,
     };
     let mut app = SpLogApp::for_tests(init, deps);
+    // Ładowanie dziennika w tle (`log-load`; baza w RAM czyta u pisarza) kończy się przed
+    // sprawdzeniem blokad wątku GUI.
+    assert!(app.settle_log(SETTLE));
 
     // Perform atomic config write
     app.save_station_config();
@@ -2220,6 +2245,9 @@ fn gui_does_not_hold_lock_during_cat_command() {
         shutdown_policy: ShutdownPolicy::None,
     };
     let mut app = SpLogApp::for_tests(init, deps);
+    // Ładowanie dziennika w tle (`log-load`; baza w RAM czyta u pisarza) kończy się przed
+    // sprawdzeniem blokad wątku GUI.
+    assert!(app.settle_log(SETTLE));
 
     let mut new_st = app.cat.rig_state.clone();
     new_st.frequency_hz = 14_200_000;
@@ -2251,6 +2279,9 @@ fn slow_background_task_does_not_block_gui_state_access() {
         shutdown_policy: ShutdownPolicy::None,
     };
     let mut app = SpLogApp::for_tests(init, deps);
+    // Ładowanie dziennika w tle (`log-load`) kończy się przed pomiarem — test dotyczy
+    // osobnego, wolnego zadania w tle.
+    assert!(app.settle_log(SETTLE));
 
     // Background thread simulates slow activity
     let (tx, rx) = std::sync::mpsc::channel();
@@ -2798,6 +2829,25 @@ fn f17_gui_state_never_shows_tx_after_a_denied_or_failed_request() {
 // ======================================================================================
 // Etap 2 — ścieżka klawiaturowa formularza QSO i okna Contest (Enter / Esc / Tab / spoty)
 // ======================================================================================
+
+/// Aplikacja na bazie plikowej w `dir` (z pulą czytelników `DbHandle`, jak w programie).
+fn file_backed_app(dir: &std::path::Path) -> SpLogApp {
+    let db_path = dir.join("SPLogbook.db");
+    let deps = AppDeps {
+        log_db: Arc::new(Mutex::new(LogDatabase::open(&db_path).unwrap())),
+        prefix_matcher: Arc::new(test_prefix_matcher()),
+        scp_engine: Arc::new(Mutex::new(ScpEngine::new())),
+    };
+    let init = AppInit {
+        config: AppConfig::default(),
+        config_file_path: test_config_path(),
+        active_db_path: db_path,
+        shutdown_policy: ShutdownPolicy::None,
+    };
+    let mut app = SpLogApp::for_tests(init, deps);
+    app.gui.chrome.show_welcome_wizard = false;
+    app
+}
 
 fn qso_form_test_app() -> SpLogApp {
     let init = AppInit {
@@ -3435,18 +3485,16 @@ fn log_empty_state_distinguishes_empty_logbook_from_no_matches() {
 fn empty_logbook_renders_empty_state_message() {
     let mut app = qso_form_test_app();
     let ctx = egui::Context::default();
-    let mut texts = Vec::new();
-    for _ in 0..2 {
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            crate::gui::logbook_table::render_logbook_body(&mut app, ui);
-        });
-        output.textures_delta.clear();
-        texts.clear();
-        for clipped in &output.shapes {
-            collect_text_shapes(&clipped.shape, &mut texts);
-        }
-    }
     let lang = app.gui.appearance.language;
+    // O10: zanim worker `log-load` skończy, tabela pokazuje „Wczytywanie dziennika…”.
+    let loading = crate::core::i18n::tr(crate::core::i18n::key::LOG_LOADING, lang);
+    let texts = log_body_texts(&ctx, &mut app);
+    assert!(
+        texts.iter().any(|(t, _)| t == loading),
+        "pierwsza klatka pokazuje «{loading}»: {texts:?}"
+    );
+    assert!(app.settle_log(SETTLE));
+    let texts = log_body_texts(&ctx, &mut app);
     let title = crate::core::i18n::tr(crate::core::i18n::key::LOG_EMPTY_TITLE, lang);
     assert!(
         texts.iter().any(|(t, _)| t == title),
@@ -3454,19 +3502,12 @@ fn empty_logbook_renders_empty_state_message() {
     );
 }
 
-#[test]
-fn filter_without_matches_shows_clear_filter_state() {
-    let mut app = qso_form_test_app();
-    ready_to_save(&mut app, "SP9FIL");
-    app.save_qso();
-    assert_ne!(app.log_view.recent_qsos.len(), 0);
-    app.log_view.search_query = "ZZZZZZ-NIE-ISTNIEJE".to_string();
-
-    let ctx = egui::Context::default();
+/// Teksty dwóch klatek samej tabeli dziennika (druga po ustaleniu układu).
+fn log_body_texts(ctx: &egui::Context, app: &mut SpLogApp) -> Vec<(String, egui::Rect)> {
     let mut texts = Vec::new();
     for _ in 0..2 {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            crate::gui::logbook_table::render_logbook_body(&mut app, ui);
+            crate::gui::logbook_table::render_logbook_body(app, ui);
         });
         output.textures_delta.clear();
         texts.clear();
@@ -3474,6 +3515,22 @@ fn filter_without_matches_shows_clear_filter_state() {
             collect_text_shapes(&clipped.shape, &mut texts);
         }
     }
+    texts
+}
+
+#[test]
+fn filter_without_matches_shows_clear_filter_state() {
+    let mut app = qso_form_test_app();
+    ready_to_save(&mut app, "SP9FIL");
+    app.save_qso();
+    assert_ne!(rows(&mut app).len(), 0);
+    app.log_view.search_query = "ZZZZZZ-NIE-ISTNIEJE".to_string();
+    // Zapytanie widoku liczy worker `log-view`.
+    assert!(app.settle_log(SETTLE));
+    assert_eq!(app.log_view_total(), 0);
+
+    let ctx = egui::Context::default();
+    let texts = log_body_texts(&ctx, &mut app);
     let lang = app.gui.appearance.language;
     let title = crate::core::i18n::tr(crate::core::i18n::key::LOG_NO_MATCHES_TITLE, lang);
     let clear = crate::core::i18n::tr(crate::core::i18n::key::LOG_CLEAR_FILTER, lang);
@@ -3939,19 +3996,17 @@ fn s2_app() -> SpLogApp {
     SpLogApp::for_tests(init, test_deps())
 }
 
-fn s2_view(app: &SpLogApp) -> (Vec<i64>, Vec<(i64, usize)>) {
+/// Widok dziennika z `LogIndex` po zakończeniu ładowania: kolejność `id` (od najnowszego) i
+/// numery chronologiczne (`LogIndex::number_of`).
+fn s2_view(app: &mut SpLogApp) -> (Vec<i64>, Vec<(i64, usize)>) {
+    assert!(app.settle_log(SETTLE), "the log settles");
     let ids: Vec<i64> = app
-        .log_view
-        .recent_qsos
-        .iter()
-        .filter_map(|q| q.id)
+        .log_index()
+        .expect("the index is loaded")
+        .entries()
+        .map(|e| e.id)
         .collect();
-    let mut numbers: Vec<(i64, usize)> = app
-        .log_view
-        .qso_numbers
-        .iter()
-        .map(|(id, n)| (*id, *n))
-        .collect();
+    let mut numbers: Vec<(i64, usize)> = numbers(app).into_iter().collect();
     numbers.sort_unstable();
     (ids, numbers)
 }
@@ -3971,7 +4026,7 @@ fn incremental_log_updates_match_a_full_reload() {
         }
     }
     app.reload_qsos();
-    assert_eq!(app.log_view.recent_qsos.len(), 20);
+    assert_eq!(rows(&mut app).len(), 20);
 
     // Form save (current time, newest row).
     app.entry.callsign = "SQ9NEW".to_string();
@@ -3980,8 +4035,8 @@ fn incremental_log_updates_match_a_full_reload() {
     app.entry.rst_sent = "59".to_string();
     app.entry.rst_rcvd = "59".to_string();
     app.save_qso();
-    assert_eq!(app.log_view.recent_qsos.len(), 21);
-    assert_eq!(app.log_view.recent_qsos[0].callsign, "SQ9NEW");
+    assert_eq!(rows(&mut app).len(), 21);
+    assert_eq!(rows(&mut app)[0].callsign, "SQ9NEW");
 
     // A backdated QSO from another source lands in the middle of the journal.
     let mut backdated = QsoRecord::new("DL1OLD", "15m", "CW");
@@ -3994,7 +4049,7 @@ fn incremental_log_updates_match_a_full_reload() {
         .ingest(backdated, crate::core::ingest::QsoOrigin::LanPeer)
         .unwrap();
     app.apply_stored_qso(&outcome.qso);
-    assert_eq!(app.log_view.recent_qsos.len(), 22);
+    assert_eq!(rows(&mut app).len(), 22);
 
     // A QSO of another journal is not shown.
     {
@@ -4016,21 +4071,21 @@ fn incremental_log_updates_match_a_full_reload() {
         .ingest(foreign, crate::core::ingest::QsoOrigin::LanPeer)
         .unwrap();
     app.apply_stored_qso(&outcome.qso);
-    assert_eq!(app.log_view.recent_qsos.len(), 22);
+    assert_eq!(rows(&mut app).len(), 22);
 
     // Delete one row and edit another so it moves to a new position.
-    let delete_id = app.log_view.recent_qsos[5].id.unwrap();
+    let delete_id = rows(&mut app)[5].id.unwrap();
     app.delete_qso_by_id(delete_id);
-    let mut edited = app.log_view.recent_qsos[10].clone();
+    let mut edited = rows(&mut app)[10].clone();
     edited.qso_date = "20261031".to_string();
     app.log_view.editing_qso = Some(edited.clone());
     app.save_edited_qso();
-    assert_eq!(app.log_view.recent_qsos[1].id, edited.id);
+    assert_eq!(rows(&mut app)[1].id, edited.id);
 
-    let incremental = s2_view(&app);
+    let incremental = s2_view(&mut app);
     app.reload_qsos();
     assert_eq!(
-        s2_view(&app),
+        s2_view(&mut app),
         incremental,
         "incremental view == full reload"
     );
@@ -4056,14 +4111,13 @@ fn awards_after_incremental_delete_match_a_rebuild_from_the_database() {
         }
     }
     app.rebuild_awards_full();
-    let dl = app
-        .log_view
-        .recent_qsos
+    let dl = rows(&mut app)
         .iter()
         .find(|q| q.callsign == "DL1BBB")
         .and_then(|q| q.id)
         .unwrap();
     app.delete_qso_by_id(dl);
+    assert!(app.settle_log(SETTLE), "awards rebuilt in the background");
     let incremental = app
         .services
         .awards_engine
@@ -4072,6 +4126,7 @@ fn awards_after_incremental_delete_match_a_rebuild_from_the_database() {
         .worked_dxcc_all
         .clone();
     app.rebuild_awards_full();
+    assert!(app.settle_log(SETTLE));
     let rebuilt = app
         .services
         .awards_engine
@@ -4126,9 +4181,7 @@ fn v141_awards_after_edit_match_a_rebuild_from_the_database() {
     app.rebuild_awards_full();
 
     // Edit: DL1BBB becomes a confirmed G station on 10m — the old entity must disappear.
-    let mut edited = app
-        .log_view
-        .recent_qsos
+    let mut edited = rows(&mut app)
         .iter()
         .find(|q| q.callsign == "DL1BBB")
         .cloned()
@@ -4141,6 +4194,7 @@ fn v141_awards_after_edit_match_a_rebuild_from_the_database() {
     app.save_edited_qso();
     assert!(app.log_view.editing_qso.is_none());
 
+    assert!(app.settle_log(SETTLE), "awards rebuilt in the background");
     let incremental = award_fingerprint(&app);
     assert_eq!(incremental.0.as_deref(), Some(journal.as_str()));
     assert!(!incremental.1.contains(&230), "old entity is gone");
@@ -4153,6 +4207,7 @@ fn v141_awards_after_edit_match_a_rebuild_from_the_database() {
     );
 
     app.rebuild_awards_full();
+    assert!(app.settle_log(SETTLE));
     assert_eq!(award_fingerprint(&app), incremental, "edit == full rebuild");
 }
 
@@ -4173,11 +4228,17 @@ fn v141_audit_edit_event_follows_the_awards_and_a_failed_read_keeps_the_new_reco
     }
     app.rebuild_awards_full();
     let mut events = app.services.event_bus.subscribe();
-    let mut edited = app.log_view.recent_qsos[0].clone();
+    let mut edited = rows(&mut app)[0].clone();
     edited.callsign = "g4new".to_string();
     edited.dxcc = Some(223);
     app.log_view.editing_qso = Some(edited.clone());
     app.save_edited_qso();
+    // MED-08: `QsoLogged` dopiero po przebudowie dyplomów (w tle, publikowane w wątku UI).
+    assert!(
+        events.try_recv().is_err(),
+        "no event before the awards are rebuilt"
+    );
+    assert!(app.settle_log(SETTLE));
     let mut logged = Vec::new();
     while let Ok(event) = events.try_recv() {
         if let crate::core::events::AppEvent::QsoLogged { callsign, .. } = event {
@@ -4195,8 +4256,8 @@ fn v141_audit_edit_event_follows_the_awards_and_a_failed_read_keeps_the_new_reco
     );
 
     // Odczyt po zapisie zawodzi: widok dostaje zapisany rekord zamiast starego.
-    let id = app.log_view.recent_qsos[0].id.unwrap();
-    let mut stored = app.log_view.recent_qsos[0].clone();
+    let id = rows(&mut app)[0].id.unwrap();
+    let mut stored = rows(&mut app)[0].clone();
     stored.callsign = "G4READ".to_string();
     app.services
         .log_db
@@ -4205,14 +4266,21 @@ fn v141_audit_edit_event_follows_the_awards_and_a_failed_read_keeps_the_new_reco
         .execute_batch_for_test("ALTER TABLE qso_records RENAME TO qso_records_unreadable;")
         .unwrap();
     app.apply_stored_qso(&stored);
-    let row = app
-        .log_view
-        .recent_qsos
-        .iter()
-        .find(|q| q.id == Some(id))
-        .expect("the row stays in the view");
+    // Odczyt bazy zawodzi: indeks i strona widoku dostają zapisany rekord, nie stary.
+    let index = app.log_index().expect("the index stays");
+    let call = index
+        .entries()
+        .find(|e| e.id == id)
+        .map(|e| index.interners().call.value(e.call));
     assert_eq!(
-        row.callsign, "G4READ",
+        call.as_deref(),
+        Some("G4READ"),
+        "the row stays in the index"
+    );
+    let page = app.log_rows_by_id(&[id]);
+    assert_eq!(
+        page.get(&id).map(|q| q.callsign.as_str()),
+        Some("G4READ"),
         "the stored record replaced the old one"
     );
 }
@@ -4235,12 +4303,7 @@ fn v141_selection_set_bulk_delete_and_undo() {
         }
     }
     app.reload_qsos();
-    let ids: Vec<i64> = app
-        .log_view
-        .recent_qsos
-        .iter()
-        .filter_map(|q| q.id)
-        .collect();
+    let ids: Vec<i64> = rows(&mut app).iter().filter_map(|q| q.id).collect();
     let chosen = [ids[4], ids[1], ids[3]];
     for id in chosen.iter().chain(chosen.iter()) {
         app.log_view.selected_qso_ids.insert(*id);
@@ -4249,12 +4312,7 @@ fn v141_selection_set_bulk_delete_and_undo() {
 
     app.delete_selected_qso();
     assert!(app.log_view.selected_qso_ids.is_empty());
-    let left: Vec<i64> = app
-        .log_view
-        .recent_qsos
-        .iter()
-        .filter_map(|q| q.id)
-        .collect();
+    let left: Vec<i64> = rows(&mut app).iter().filter_map(|q| q.id).collect();
     assert_eq!(left, [ids[0], ids[2], ids[5]]);
     match app.log_view.undo_stack.front() {
         Some(crate::gui::state::log_view::UndoAction::DeleteBatch { qsos, .. }) => {
@@ -4267,7 +4325,7 @@ fn v141_selection_set_bulk_delete_and_undo() {
     }
 
     app.perform_undo();
-    assert_eq!(app.log_view.recent_qsos.len(), 6);
+    assert_eq!(rows(&mut app).len(), 6);
 }
 
 /// STAGE-V141 #2 (P-11): the plugin snapshot is rebuilt only when an input changes, and every
@@ -4308,6 +4366,8 @@ fn v141_plugin_snapshot_follows_every_input_change() {
     app.entry.rst_sent = "599".to_string();
     app.entry.rst_rcvd = "599".to_string();
     app.save_qso();
+    // Rozmiar dziennika pochodzi z `LogIndex` ładowanego w tle (`v1.5.0` #5).
+    assert!(app.settle_log(SETTLE));
     app.refresh_plugin_snapshot();
     assert_eq!(app.services.plugin_engine.snapshot().qso_count, 1);
     assert_ne!(app.plugins_ui.snapshot_signature, Some(first));
@@ -4354,7 +4414,7 @@ fn v141_gui_qso_hook_runs_on_the_plugin_worker() {
     let started = std::time::Instant::now();
     app.save_qso();
     let save = started.elapsed();
-    assert_eq!(app.log_view.recent_qsos.len(), 1);
+    assert_eq!(rows(&mut app).len(), 1);
     assert!(
         save < std::time::Duration::from_millis(300),
         "save_qso waited {save:?} for the plugin hook"
@@ -4642,12 +4702,12 @@ fn s5_restore_from_backup_replaces_the_log_and_keeps_a_copy_of_the_previous_stat
         .insert_qso(&QsoRecord::new("DL1ABC", "40m", "SSB"))
         .unwrap();
     app.rebuild_awards_full();
-    assert_eq!(app.log_view.recent_qsos.len(), 2);
+    assert_eq!(rows(&mut app).len(), 2);
 
     std::thread::sleep(std::time::Duration::from_millis(20));
     app.restore_from_backup(&backup);
-    assert_eq!(app.log_view.recent_qsos.len(), 1, "log view reloaded");
-    assert_eq!(app.log_view.recent_qsos[0].callsign, "SP6INA");
+    assert_eq!(rows(&mut app).len(), 1, "log view reloaded");
+    assert_eq!(rows(&mut app)[0].callsign, "SP6INA");
     let count: i64 = app
         .services
         .log_db
@@ -5429,9 +5489,7 @@ async fn s7_only_session_qsos_count_towards_the_contest_score() {
     app.entry.mode = "CW".to_string();
     app.save_qso();
 
-    let saved = app
-        .log_view
-        .recent_qsos
+    let saved = rows(&mut app)
         .iter()
         .find(|q| q.callsign == "W1AW")
         .cloned()
@@ -7100,6 +7158,9 @@ fn status_bar_settings_window_renders_and_saves() {
 fn plugin_queries_answer_from_the_log_and_switch_pages() {
     use crate::plugins::api::PluginQueries;
     let mut app = qso_form_test_app();
+    // `worked_before` pluginów nie czeka na bazę (`try_lock`); ładowanie dziennika w tle (baza
+    // w RAM czyta u pisarza) kończy się przed sprawdzeniem.
+    assert!(app.settle_log(SETTLE));
     {
         let db = app.services.log_db.lock().unwrap();
         let mut qso = QsoRecord::new("SP9ABC", "20m", "CW");
@@ -7385,7 +7446,7 @@ fn s17c_restore_of_the_oldest_backup_with_keep_two_keeps_every_copy() {
         1,
         "the oldest backup is the live log"
     );
-    assert_eq!(app.log_view.recent_qsos.len(), 1);
+    assert_eq!(rows(&mut app).len(), 1);
     assert_eq!(
         s5_backups(temp.path(), "log_backup_"),
         vec![oldest.clone(), newest],
@@ -7443,7 +7504,7 @@ fn s17c_restore_replaces_a_corrupt_log_and_quarantines_its_raw_files() {
         s17c_latest_toast(&app)
     );
     assert_eq!(s17c_count_qsos(&app), 1);
-    assert_eq!(app.log_view.recent_qsos[0].callsign, "SP6INA");
+    assert_eq!(rows(&mut app)[0].callsign, "SP6INA");
     assert_eq!(
         s17c_count_qsos_in(&db_path),
         1,
@@ -7502,7 +7563,7 @@ fn s17c_restore_clears_stale_ui_state_and_recovers_upload_checkpoints() {
     app.rebuild_awards_full();
 
     // Stan UI wskazujący wiersze dziennika, który zaraz zostanie zastąpiony.
-    let stale = app.log_view.recent_qsos[0].clone();
+    let stale = rows(&mut app)[0].clone();
     let stale_id = stale.id.unwrap();
     let action = crate::gui::state::log_view::UndoAction::DeleteSingle {
         journal_id: app.active_journal.id.clone(),
@@ -7577,7 +7638,7 @@ fn s17c_failed_reopen_blocks_logging_until_the_operator_retries() {
         "the error is a blocking modal"
     );
     assert!(
-        app.log_view.recent_qsos.is_empty(),
+        rows(&mut app).is_empty(),
         "the view no longer shows rows of a log that is closed"
     );
     assert!(
@@ -7605,7 +7666,7 @@ fn s17c_failed_reopen_blocks_logging_until_the_operator_retries() {
 
     assert!(matches!(app.runtime.backup.storage, LogStorage::File));
     assert!(!app.is_modal_context_open(&ctx));
-    assert_eq!(app.log_view.recent_qsos.len(), 1);
+    assert_eq!(rows(&mut app).len(), 1);
     s17c_insert(&app, "DL1ABC").unwrap();
     assert_eq!(s17c_count_qsos_in(&db_path), 2, "the QSO is in the file");
 }
@@ -7967,6 +8028,8 @@ async fn h17_rebuild_scp_keeps_the_master_scp_calls() {
     app.services.scp_engine.lock().unwrap().insert("OLD1OLD");
 
     app.rebuild_scp();
+    // `v1.5.0` #5: SCP przebudowuje worker `log-load` w tle.
+    assert!(app.settle_log(SETTLE));
 
     let scp = app.services.scp_engine.lock().unwrap();
     assert!(scp.search("ZZ9", 5).contains(&"ZZ9ZZZ".to_string()));
@@ -8018,15 +8081,19 @@ async fn h17_world_map_markers_come_from_the_whole_journal_when_filtered() {
         }
     }
     app.reload_qsos();
-    let only_k = app
-        .log_view
-        .recent_qsos
-        .iter()
-        .filter(|q| q.callsign == "K1ABC")
-        .cloned()
-        .collect();
-    app.apply_filtered_qsos(only_k);
-    assert_eq!(app.log_view.recent_qsos.len(), 1);
+    assert!(app.settle_log(SETTLE));
+    // O6: filtr zaawansowany liczy silnik na `LogIndex` (bez drugiej kopii dziennika).
+    let matches = app
+        .apply_advanced_filter(crate::core::database::AdvancedQsoFilter {
+            callsign_query: Some("K1ABC".to_string()),
+            journal_id: Some(app.active_journal.id.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(matches, 1);
+    assert!(app.settle_log(SETTLE));
+    assert_eq!(app.log_view_total(), 1);
+    assert_eq!(app.view_rows()[0].callsign, "K1ABC");
 
     let ctx = egui::Context::default();
     let raw_input = egui::RawInput {
@@ -8702,6 +8769,7 @@ fn s17g_h13_focus_context_ids_are_pinned_to_real_widgets() {
         q.journal_id = Some(app.active_journal.id.clone());
         app.services.log_db.lock().unwrap().insert_qso(&q).unwrap();
         app.reload_qsos();
+        assert!(app.settle_log(SETTLE));
         let ctx = egui::Context::default();
         let mut d = |app: &mut SpLogApp, ui: &mut egui::Ui| draw(app, ui);
         s17g_warm_up(&ctx, &mut app, &mut d);
@@ -8866,11 +8934,13 @@ fn s17g_h12_font_scale_slider_saves_the_config_once_after_the_drag() {
 // F-03 (pamięć warstwy bazowej mapy), F-04 (postęp i anulowanie wysyłki per usługa)
 // ==========================================================================================
 
-/// F-01: poprzednie QSO znaku pochodzą z dziennika w pamięci — wpisanie znaku nie czeka na
-/// blokadę bazy, a kolejność i dane są jak z zapytania SQL (od najnowszego).
+/// F-01: poprzednie QSO znaku wskazuje `LogIndex` w pamięci, a ich wiersze czyta pula RO
+/// (`v1.5.0` #5) — wpisanie znaku nie czeka na blokadę pisarza, a kolejność i dane są jak z
+/// zapytania SQL (od najnowszego). Baza plikowa: pula czytelników istnieje tylko dla pliku.
 #[test]
 fn qw_f01_previous_qsos_come_from_memory_without_the_log_lock() {
-    let mut app = qso_form_test_app();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = file_backed_app(dir.path());
     for (date, name) in [("20260101", "Old"), ("20260301", "New")] {
         let mut q = QsoRecord::new("DL1ABC", "20m", "CW");
         q.qso_date = date.to_string();
@@ -8879,6 +8949,7 @@ fn qw_f01_previous_qsos_come_from_memory_without_the_log_lock() {
         app.services.log_db.lock().unwrap().insert_qso(&q).unwrap();
     }
     app.reload_qsos();
+    assert!(app.settle_log(SETTLE));
 
     let db = app.services.log_db.clone();
     let (locked_tx, locked_rx) = std::sync::mpsc::channel();
@@ -8974,21 +9045,16 @@ fn qw_f02_command_palette_works_from_the_keyboard_only() {
 #[test]
 fn qw_f01_previous_qso_index_follows_the_journal() {
     let mut app = qso_form_test_app();
-    assert_eq!(
-        app.log_view.previous_qsos("DL1ABC"),
-        Vec::<QsoRecord>::new()
-    );
+    assert!(app.settle_log(SETTLE));
+    assert_eq!(app.previous_qsos("DL1ABC"), Vec::<QsoRecord>::new());
     let mut q = QsoRecord::new("DL1ABC", "20m", "CW");
     q.journal_id = Some(app.active_journal.id.clone());
     let id = app.services.log_db.lock().unwrap().insert_qso(&q).unwrap();
     q.id = Some(id);
     app.apply_stored_qso(&q);
-    assert_eq!(app.log_view.previous_qsos("DL1ABC").len(), 1);
-    app.log_view.remove_records(&[id]);
-    assert_eq!(
-        app.log_view.previous_qsos("DL1ABC"),
-        Vec::<QsoRecord>::new()
-    );
+    assert_eq!(app.previous_qsos("DL1ABC").len(), 1);
+    app.delete_qso_by_id(id);
+    assert_eq!(app.previous_qsos("DL1ABC"), Vec::<QsoRecord>::new());
 }
 
 /// F-03: warstwa bazowa mapy jest budowana raz dla niezmienionej klatki i ponownie po zmianie
@@ -9417,10 +9483,7 @@ fn v141_reaudit_mini_hud_keys_ignore_a_contest_tile_that_is_not_drawn() {
             "Enter saves in the Mini HUD (bar={operating_bar})"
         );
         assert!(
-            app.log_view
-                .recent_qsos
-                .iter()
-                .any(|qso| qso.callsign == "SP9HUD"),
+            rows(&mut app).iter().any(|qso| qso.callsign == "SP9HUD"),
             "the QSO is in the log"
         );
 
@@ -9469,12 +9532,7 @@ fn v141_reaudit_main_form_enter_saves_while_the_contest_tile_is_open() {
         app.entry.callsign, "",
         "Enter in the main form saves the QSO"
     );
-    assert!(
-        app.log_view
-            .recent_qsos
-            .iter()
-            .any(|qso| qso.callsign == "SP9MAIN")
-    );
+    assert!(rows(&mut app).iter().any(|qso| qso.callsign == "SP9MAIN"));
 
     // Kontekst Contest (fokus w oknie zawodów) blokuje zapis z głównego formularza.
     ready_to_save(&mut app, "SP9BLOCK");
@@ -10015,4 +10073,332 @@ fn v150_db_handle_on_exit_closes_the_handle_and_joins_its_threads() {
         db.read_blocking(LogDatabase::count_all),
         Err(DbError::Closed)
     ));
+}
+
+// ==========================================================================================
+// `v1.5.0` #5 (5B.2): start „okno najpierw”, mutacje i zmiana dziennika w trakcie ładowania,
+// `SwapGuard` przy aktywnych workerach, kolejność zamykania, ścieżka awaryjna `legacy`.
+// ==========================================================================================
+
+/// Baza plikowa z dziennikami `journals` (id, liczba QSO) zapisanymi przed startem programu.
+fn seeded_file_app(dir: &std::path::Path, journals: &[(&str, usize)]) -> SpLogApp {
+    let db_path = dir.join("SPLogbook.db");
+    {
+        let db = LogDatabase::open(&db_path).unwrap();
+        for (journal, count) in journals {
+            if *journal != "DEFAULT" {
+                db.create_journal(&Journal {
+                    id: (*journal).to_string(),
+                    name: (*journal).to_string(),
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+            let rows: Vec<QsoRecord> = (0..*count)
+                .map(|n| {
+                    let mut q = QsoRecord::new(format!("{journal}{}X{n}", n % 7), "20m", "CW");
+                    q.qso_date = format!("2025{:02}{:02}", 1 + n % 12, 1 + n % 28);
+                    q.time_on = format!("{:02}{:02}{:02}", n % 24, (n / 24) % 60, n % 60);
+                    q.dxcc = Some(if n % 2 == 0 { 269 } else { 230 });
+                    q.gridsquare = Some("JO81".to_string());
+                    q.journal_id = Some((*journal).to_string());
+                    q
+                })
+                .collect();
+            db.batch_insert_qsos(&rows).unwrap();
+        }
+    }
+    file_backed_app(dir)
+}
+
+/// Stan indeksu porównywany z budową od zera z bazy (kolejność, znak, pasmo, flagi).
+fn index_state(index: &crate::core::log_index::LogIndex) -> Vec<(i64, i64, String, u8)> {
+    index
+        .entries()
+        .map(|e| {
+            (
+                e.id,
+                e.chrono_utc,
+                index.interners().call.value(e.call),
+                e.flags,
+            )
+        })
+        .collect()
+}
+
+fn rebuilt_from_db(app: &SpLogApp) -> crate::core::log_index::LogIndex {
+    let db = app.services.log_db.lock().unwrap();
+    crate::core::log_index::LogIndex::build(&db, &app.active_journal.id).unwrap()
+}
+
+#[test]
+fn v150_window_first_start_reaches_readiness_without_the_whole_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 2000)]);
+    // Przed pierwszą klatką: tylko baza i stan GUI — bez dziennika, SCP i dyplomów.
+    assert!(app.log_index().is_none());
+    assert_eq!(
+        app.startup_status(),
+        crate::gui::state::StartupStatus::LoadingLog
+    );
+    assert_eq!(app.log_view.recent_qsos, Vec::<QsoRecord>::new());
+    assert_eq!(
+        app.services.scp_engine.lock().unwrap().search("DEFAULT", 5),
+        Vec::<String>::new()
+    );
+    assert!(
+        app.services
+            .awards_engine
+            .lock()
+            .unwrap()
+            .worked_dxcc_all
+            .is_empty()
+    );
+
+    assert!(app.settle_log(SETTLE));
+    assert_eq!(
+        app.startup_status(),
+        crate::gui::state::StartupStatus::Ready
+    );
+    assert_eq!(app.journal_len(), 2000);
+    assert_eq!(app.log_view_total(), 2000);
+    assert_ne!(
+        app.services.scp_engine.lock().unwrap().search("DEFAULT", 5),
+        Vec::<String>::new()
+    );
+    assert!(
+        app.services
+            .awards_engine
+            .lock()
+            .unwrap()
+            .worked_dxcc_all
+            .contains(&230)
+    );
+    // Domyślna ścieżka nigdy nie trzyma pełnego dziennika w buforze widoku.
+    assert_eq!(app.log_view.recent_qsos, Vec::<QsoRecord>::new());
+    assert_eq!(app.log_view.qso_numbers.len(), 0);
+    assert_eq!(
+        index_state(app.log_index().unwrap()),
+        index_state(&rebuilt_from_db(&app))
+    );
+}
+
+#[test]
+fn v150_mutations_during_the_load_are_neither_lost_nor_duplicated() {
+    use crate::core::log_index::loader::steps;
+    for round in 0..2 {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 3000)]);
+        // Zdarzenia workera trafiają do UI dopiero przy odpytaniu: mutacje poniżej dzieją
+        // się w trakcie ładowania (indeks jeszcze nie dotarł).
+        assert_ne!(app.log.pending_steps & steps::INDEX, 0);
+        let existing = app
+            .services
+            .log_db
+            .lock()
+            .unwrap()
+            .get_recent_qsos_for_journal("DEFAULT", 50)
+            .unwrap();
+        for n in 0..3 {
+            ready_to_save(&mut app, &format!("SQ{round}NEW{n}"));
+            app.save_qso();
+        }
+        let doomed = existing[round * 3].id.unwrap();
+        app.delete_qso_by_id(doomed);
+        let mut edited = existing[10 + round].clone();
+        edited.callsign = format!("G{round}EDIT");
+        edited.qso_date = "20270101".to_string();
+        edited.dxcc = Some(223);
+        app.log_view.editing_qso = Some(edited.clone());
+        app.save_edited_qso();
+        assert!(
+            app.log_index().is_none(),
+            "the mutations came before the index"
+        );
+
+        assert!(app.settle_log(SETTLE));
+        let index = app.log_index().unwrap().clone();
+        assert_eq!(index.len(), 3000 + 3 - 1, "round {round}");
+        let mut unique: Vec<i64> = index.entries().map(|e| e.id).collect();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), index.len(), "no duplicates");
+        assert_eq!(index_state(&index), index_state(&rebuilt_from_db(&app)));
+        assert_eq!(
+            index.entries().next().map(|e| e.id),
+            edited.id,
+            "edit moved"
+        );
+        let awards = app.services.awards_engine.lock().unwrap();
+        assert!(
+            awards.worked_dxcc_all.contains(&223),
+            "edit reached the awards"
+        );
+        drop(awards);
+        let scp = app.services.scp_engine.lock().unwrap();
+        assert!(
+            scp.search(&format!("SQ{round}NEW"), 5).len() == 3,
+            "saved calls in SCP"
+        );
+    }
+}
+
+#[test]
+fn v150_journal_switch_during_the_load_cancels_and_loads_the_new_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 3000), ("PORT", 50)]);
+    let port = app
+        .services
+        .log_db
+        .lock()
+        .unwrap()
+        .get_all_journals()
+        .unwrap()
+        .into_iter()
+        .find(|j| j.id == "PORT")
+        .unwrap();
+    app.switch_active_journal(port);
+    assert!(app.settle_log(SETTLE));
+    let index = app.log_index().unwrap();
+    assert_eq!(index.journal_id(), "PORT");
+    assert_eq!(index.len(), 50);
+    assert_eq!(app.log_view_total(), 50);
+    assert!(
+        app.view_rows()
+            .iter()
+            .all(|q| q.callsign.starts_with("PORT"))
+    );
+    assert_eq!(
+        app.services
+            .awards_engine
+            .lock()
+            .unwrap()
+            .scoped_journal_id
+            .as_deref(),
+        Some("PORT")
+    );
+    let scp = app.services.scp_engine.lock().unwrap();
+    assert_ne!(scp.search("PORT0X", 5), Vec::<String>::new());
+    assert!(
+        scp.search("DEFAULT0X", 5).is_empty(),
+        "the old journal is gone"
+    );
+}
+
+#[test]
+fn v150_file_swaps_pass_the_swap_guard_with_active_workers() {
+    use crate::core::log_index::loader::steps;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 20_000)]);
+    // Ładowanie w toku (start), a do tego zapytanie widoku: zamiana pliku musi je przerwać.
+    app.request_log_load(steps::ALL);
+    app.log_view.search_query = "DEF".to_string();
+    app.poll_log_pipeline();
+    let started = std::time::Instant::now();
+    let swapped = app.with_log_slot(|db| db.get_active_journal().map(|j| j.id));
+    let (journal, guard) = swapped.expect("the workers left the pool before the swap");
+    assert_eq!(journal.unwrap(), "DEFAULT");
+    assert!(
+        started.elapsed() < crate::core::database::handle::DB_SWAP_DRAIN_TIMEOUT,
+        "no SwapGuard timeout"
+    );
+    guard.resume().unwrap();
+    // Po udanej zamianie: czysta przebudowa w tle z nową generacją.
+    app.rebuild_log_after_swap(true);
+    assert!(app.log_index().is_none());
+    assert!(app.settle_log(SETTLE));
+    assert_eq!(app.journal_len(), 20_000);
+    assert_eq!(
+        app.startup_status(),
+        crate::gui::state::StartupStatus::Ready
+    );
+
+    // Zamiana nieudana (plik bez zmian): przerwane ładowanie rusza ponownie.
+    app.request_log_load(steps::ALL);
+    let ((), guard) = app.with_log_slot(|_| ()).unwrap();
+    super::app_backup::resume_after_swap(guard);
+    app.resume_log_workers();
+    assert!(app.settle_log(SETTLE));
+    assert_eq!(
+        app.startup_status(),
+        crate::gui::state::StartupStatus::Ready
+    );
+
+    // D-10: po `close_permanently` workery zostają zatrzymane na stałe.
+    let ((), guard) = app.with_log_slot(|_| ()).unwrap();
+    guard.close_permanently();
+    app.shutdown_log_workers();
+    assert!(app.log.loader.is_none() && app.log.viewer.is_none());
+    app.request_log_load(steps::ALL);
+    assert_eq!(app.log.pending_steps, 0, "no load after D-10");
+    assert!(app.settle_log(std::time::Duration::from_millis(100)));
+}
+
+#[test]
+fn v150_on_exit_joins_the_log_workers_before_the_database_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 5000)]);
+    app.request_log_load(crate::core::log_index::loader::steps::ALL);
+    assert!(
+        app.log
+            .loader
+            .as_ref()
+            .is_some_and(crate::core::log_index::loader::LogLoader::is_running)
+    );
+    eframe::App::on_exit(&mut app, None);
+    assert!(app.log.loader.is_none() && app.log.viewer.is_none());
+    assert!(app.log.halted);
+    let joined = app
+        .services
+        .db
+        .read_blocking(|db| db.get_active_journal().map(|j| j.id));
+    assert!(
+        joined.is_err(),
+        "the database handle is shut down after the workers"
+    );
+}
+
+#[test]
+fn v150_legacy_log_view_is_opt_in_and_keeps_the_buffer_path() {
+    use crate::gui::state::LogViewMode;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 100)]);
+    assert_eq!(app.log.mode, LogViewMode::Indexed);
+    assert!(app.settle_log(SETTLE));
+    assert_eq!(app.log_view.recent_qsos, Vec::<QsoRecord>::new());
+
+    app.set_log_view_mode(LogViewMode::Legacy);
+    assert_eq!(
+        app.log_view.recent_qsos.len(),
+        100,
+        "the buffer is filled at once"
+    );
+    assert_eq!(app.log_view.qso_numbers.len(), 100);
+    assert!(app.settle_log(SETTLE));
+    assert_eq!(
+        app.view_rows(),
+        app.journal_rows(),
+        "same order as the index"
+    );
+    let ctx = egui::Context::default();
+    let texts = log_body_texts(&ctx, &mut app);
+    let loading = crate::core::i18n::tr(
+        crate::core::i18n::key::LOG_LOADING,
+        app.gui.appearance.language,
+    );
+    assert!(!texts.iter().any(|(t, _)| t == loading));
+    ready_to_save(&mut app, "SP9LEG");
+    app.save_qso();
+    assert_eq!(app.log_view.recent_qsos.len(), 101);
+    assert!(app.settle_log(SETTLE));
+    assert_eq!(app.journal_len(), 101);
+    assert_eq!(app.log_view.recent_qsos[0].callsign, "SP9LEG");
+
+    app.set_log_view_mode(LogViewMode::Indexed);
+    assert!(
+        app.log_view.recent_qsos.is_empty(),
+        "no full buffer on the default path"
+    );
+    assert!(app.settle_log(SETTLE));
+    assert_eq!(app.log_view_total(), 101);
 }

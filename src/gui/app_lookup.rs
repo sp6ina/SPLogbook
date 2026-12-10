@@ -119,10 +119,10 @@ impl SpLogApp {
             self.entry.active_prefix_info = Some(info);
         }
 
-        // 3. Poprzednie łączności z tą stacją — z dziennika w pamięci (F-01), bez blokady bazy
-        //    przy każdym klawiszu.
+        // 3. Poprzednie łączności z tą stacją — interner znaków `LogIndex` (F-01): nieznany znak
+        //    kosztuje O(1) bez bazy; trafienie czyta tylko swoje wiersze przez pulę RO.
         {
-            let prevs = self.log_view.previous_qsos(&clean);
+            let prevs = self.previous_qsos(&clean);
             if let Some(last) = prevs.first() {
                 if self.entry.name.is_empty()
                     && let Some(ref n) = last.name

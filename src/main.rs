@@ -448,27 +448,10 @@ fn main() -> Result<(), eframe::Error> {
         }
     };
 
-    // Baza wzorców Super Check Partial (SCP) — najpierw MASTER.SCP z katalogu danych
-    // (jeśli pobrany), następnie znaki z lokalnego dziennika.
-    let mut scp = ScpEngine::new();
-    if let Some(scp_path) = log_db_path.parent().map(|dir| dir.join("MASTER.SCP"))
-        && let Ok(file) = std::fs::File::open(&scp_path)
-        && file.metadata().is_ok_and(|m| m.len() > 0)
-    {
-        scp.load_from_reader(std::io::BufReader::new(file));
-    }
-
-    // Wzbogać bazę podpowiedzi SCP o znaki znane z aktywnego dziennika (umożliwia lokalne
-    // podpowiadanie oraz korektę rozmytych znaków). Tylko aktywny dziennik (DATA-005,
-    // STAGE-V141 #2 P-03) — tak samo jak `rebuild_scp` po przełączeniu dziennika.
-    let startup_journal_id = log_db
-        .get_active_journal()
-        .map_or_else(|_| "DEFAULT".to_string(), |journal| journal.id);
-    if let Ok(distinct_calls) = log_db.get_all_distinct_callsigns_for_journal(&startup_journal_id) {
-        for call in distinct_calls {
-            scp.insert(&call);
-        }
-    }
+    // `v1.5.0` #5 (O10, „okno najpierw”): podpowiedzi SCP (MASTER.SCP + znaki aktywnego
+    // dziennika), `LogIndex` i dyplomy ładuje worker `log-load` po pierwszej klatce; przed nią
+    // otwierane są tylko dane referencyjne i baza.
+    let scp = ScpEngine::new();
 
     if let Err(e) = splogbook::core::database::ensure_parent_dir(&config_file_path) {
         log::warn!(

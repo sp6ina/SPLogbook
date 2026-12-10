@@ -1,4 +1,5 @@
 use super::SpLogApp;
+use crate::core::database::ExportStreamError;
 use crate::core::i18n::{Msg, key, tr};
 use crate::core::qso::QsoRecord;
 use crate::gui::csv_export_dialog::{CsvExportRequest, CsvExportScope};
@@ -138,46 +139,19 @@ impl SpLogApp {
             ))
             .save_file()
         {
-            let log_db = self.services.log_db.clone();
+            let db = self.services.db.clone();
             let journal_id = self.active_journal.id.clone();
-            let callsign = self.config.station.callsign.clone();
             let notice_tx = self.runtime.notice_sender();
+            // `v1.5.0` #5: ADI strumieniowo z puli RO prosto do pliku (bez `Vec<QsoRecord>` i bez
+            // blokady pisarza); bajty jak w dawnym `export_adif`.
             std::thread::spawn(move || {
-                let qsos = {
-                    let db = log_db
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    match db.get_all_qsos_for_journal_with_extras(&journal_id) {
-                        Ok(list) => list,
-                        Err(e) => {
-                            notice_tx.send(
-                                crate::gui::state::ToastSeverity::Error,
-                                Msg::new(key::EXPORT_ERR_READ_LOG).arg("err", e.to_string()),
-                            );
-                            return;
-                        }
-                    }
-                };
-                let count = qsos.len();
-                let adif_text = crate::core::adif::export_adif(&qsos, "SPLogbook", &callsign);
-                match write_file_atomic(&path, adif_text.as_bytes()) {
-                    Ok(()) => {
-                        notice_tx.send(
-                            crate::gui::state::ToastSeverity::Success,
-                            Msg::new(key::EXPORT_SUCCESS)
-                                .arg("count", count)
-                                .arg("path", path.display().to_string()),
-                        );
-                    }
-                    Err(e) => {
-                        notice_tx.send(
-                            crate::gui::state::ToastSeverity::Error,
-                            Msg::new(key::FILE_WRITE_ERROR)
-                                .arg("path", path.display().to_string())
-                                .arg("err", e.to_string()),
-                        );
-                    }
-                }
+                let target = path.clone();
+                let written = db.read_blocking(move |db| {
+                    Ok(write_file_atomic_with(&target, |w| {
+                        db.export_journal_adif(&journal_id, w)
+                    }))
+                });
+                report_stream_export(&notice_tx, &path, written);
             });
         }
     }
@@ -198,42 +172,18 @@ impl SpLogApp {
             ))
             .save_file()
         {
-            let log_db = self.services.log_db.clone();
+            let db = self.services.db.clone();
             let journal_id = self.active_journal.id.clone();
             let notice_tx = self.runtime.notice_sender();
+            // `v1.5.0` #5: ADX strumieniowo z puli RO (jak ADI).
             std::thread::spawn(move || {
-                let exported = log_db
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .journal_adx_export(&journal_id);
-                let (count, adx_text) = match exported {
-                    Ok(exported) => exported,
-                    Err(e) => {
-                        notice_tx.send(
-                            crate::gui::state::ToastSeverity::Error,
-                            Msg::new(key::EXPORT_ERR_READ_LOG).arg("err", e.to_string()),
-                        );
-                        return;
-                    }
-                };
-                match write_file_atomic(&path, adx_text.as_bytes()) {
-                    Ok(()) => {
-                        notice_tx.send(
-                            crate::gui::state::ToastSeverity::Success,
-                            Msg::new(key::EXPORT_SUCCESS)
-                                .arg("count", count)
-                                .arg("path", path.display().to_string()),
-                        );
-                    }
-                    Err(e) => {
-                        notice_tx.send(
-                            crate::gui::state::ToastSeverity::Error,
-                            Msg::new(key::FILE_WRITE_ERROR)
-                                .arg("path", path.display().to_string())
-                                .arg("err", e.to_string()),
-                        );
-                    }
-                }
+                let target = path.clone();
+                let written = db.read_blocking(move |db| {
+                    Ok(write_file_atomic_with(&target, |w| {
+                        db.export_journal_adx(&journal_id, w)
+                    }))
+                });
+                report_stream_export(&notice_tx, &path, written);
             });
         }
     }
@@ -251,34 +201,26 @@ impl SpLogApp {
             return;
         };
 
-        let log_db = self.services.log_db.clone();
+        let db = self.services.db.clone();
         let journal_id = self.active_journal.id.clone();
         let notice_tx = self.runtime.notice_sender();
         std::thread::spawn(move || {
-            let qsos = {
-                let db = log_db
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                match db.get_all_qsos_for_journal(&journal_id) {
-                    Ok(list) => list,
-                    Err(e) => {
-                        notice_tx.send(
-                            crate::gui::state::ToastSeverity::Error,
-                            Msg::new(key::EXPORT_ERR_READ_LOG).arg("err", e.to_string()),
-                        );
-                        return;
-                    }
+            // `v1.5.0` #5: tylko potrzebne rekordy, strumieniowo przez pulę RO.
+            let today_only = req.filter_today_only;
+            let now = jiff::Timestamp::now();
+            let today = now.strftime("%Y%m%d").to_string();
+            let today_dash = now.strftime("%Y-%m-%d").to_string();
+            let filtered = match super::app_export::journal_qsos_where(&db, journal_id, move |q| {
+                !today_only || q.qso_date == today || q.qso_date == today_dash
+            }) {
+                Ok(list) => list,
+                Err(e) => {
+                    notice_tx.send(
+                        crate::gui::state::ToastSeverity::Error,
+                        Msg::new(key::EXPORT_ERR_READ_LOG).arg("err", e.to_string()),
+                    );
+                    return;
                 }
-            };
-            let filtered: Vec<_> = if req.filter_today_only {
-                let now = jiff::Timestamp::now();
-                let today = now.strftime("%Y%m%d").to_string();
-                let today_dash = now.strftime("%Y-%m-%d").to_string();
-                qsos.into_iter()
-                    .filter(|q| q.qso_date == today || q.qso_date == today_dash)
-                    .collect()
-            } else {
-                qsos
             };
             match crate::core::sota_export::SotaExporter::export_csv_v2(
                 &filtered,
@@ -334,7 +276,7 @@ impl SpLogApp {
             return;
         };
 
-        let log_db = self.services.log_db.clone();
+        let db = self.services.db.clone();
         let journal_id = self.active_journal.id.clone();
         let scope = req.scope;
         let columns = req.columns.clone();
@@ -345,118 +287,175 @@ impl SpLogApp {
         let selected_ids = self.log_view.selected_qso_ids.clone();
         let notice_tx = self.runtime.notice_sender();
 
+        // `v1.5.0` #5: CSV strumieniowo przez pulę RO; zakres sprawdzany rekord po rekordzie, a
+        // pusty wynik nie tworzy pliku (jak dawniej).
         std::thread::spawn(move || {
-            let all_qsos = {
-                let db = log_db
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                match db.get_all_qsos_for_journal(&journal_id) {
-                    Ok(list) => list,
-                    Err(e) => {
-                        notice_tx.send(
-                            crate::gui::state::ToastSeverity::Error,
-                            Msg::new(key::EXPORT_ERR_READ_LOG).arg("err", e.to_string()),
-                        );
-                        return;
+            let target = path.clone();
+            let written = db.read_blocking(move |db| {
+                let keep = |q: &QsoRecord| match scope {
+                    CsvExportScope::All => true,
+                    CsvExportScope::Filtered => {
+                        csv_row_matches(q, &search_query, drill_filter.as_ref())
                     }
-                }
-            };
-
-            let qsos: Vec<QsoRecord> = match scope {
-                CsvExportScope::All => all_qsos,
-                CsvExportScope::Filtered => {
-                    filter_qsos_for_csv(all_qsos, &search_query, drill_filter.as_ref())
-                }
-                CsvExportScope::Selected => all_qsos
-                    .into_iter()
-                    .filter(|q| q.id.is_some_and(|id| selected_ids.contains(&id)))
-                    .collect(),
-            };
-
-            if qsos.is_empty() {
-                notice_tx.send(
+                    CsvExportScope::Selected => q.id.is_some_and(|id| selected_ids.contains(&id)),
+                };
+                Ok(write_file_atomic_if(
+                    &target,
+                    |w| {
+                        db.export_journal_csv(
+                            &journal_id,
+                            &columns,
+                            delimiter,
+                            include_header,
+                            keep,
+                            w,
+                        )
+                    },
+                    |count| *count > 0,
+                ))
+            });
+            match written {
+                Ok(Ok(None)) => notice_tx.send(
                     crate::gui::state::ToastSeverity::Warning,
                     Msg::new(key::EXPORT_NO_QSOS_IN_RANGE),
-                );
-                return;
-            }
-
-            let csv_text =
-                crate::core::csv_export::export_csv(&qsos, &columns, delimiter, include_header);
-            match write_file_atomic(&path, csv_text.as_bytes()) {
-                Ok(()) => {
-                    notice_tx.send(
-                        crate::gui::state::ToastSeverity::Success,
-                        Msg::new(key::EXPORT_SUCCESS)
-                            .arg("count", qsos.len())
-                            .arg("path", path.display().to_string()),
-                    );
-                }
-                Err(e) => {
-                    notice_tx.send(
-                        crate::gui::state::ToastSeverity::Error,
-                        Msg::new(key::FILE_WRITE_ERROR)
-                            .arg("path", path.display().to_string())
-                            .arg("err", e.to_string()),
-                    );
-                }
+                ),
+                Ok(Ok(Some(count))) => report_stream_export(&notice_tx, &path, Ok(Ok(count))),
+                Ok(Err(e)) => report_stream_export(&notice_tx, &path, Ok(Err(e))),
+                Err(e) => report_stream_export(&notice_tx, &path, Err(e)),
             }
         });
     }
 }
 
 /// Filtruje pełną listę QSO zgodnie z aktywnym zapytaniem wyszukiwania i filtrem drill-down.
+#[cfg(test)]
 pub(crate) fn filter_qsos_for_csv(
     qsos: Vec<QsoRecord>,
     search_query_upper: &str,
     drill: Option<&crate::gui::drill_filter::DrillFilter>,
 ) -> Vec<QsoRecord> {
     qsos.into_iter()
-        .filter(|qso| {
-            if let Some(d) = drill
-                && !d.matches(qso)
-            {
-                return false;
-            }
-            if search_query_upper.is_empty() {
-                return true;
-            }
-            crate::gui::logbook_table::contains_case_insensitive(&qso.callsign, search_query_upper)
-                || crate::gui::logbook_table::contains_case_insensitive(
-                    &qso.band,
-                    search_query_upper,
-                )
-                || crate::gui::logbook_table::contains_case_insensitive(
-                    &qso.mode,
-                    search_query_upper,
-                )
-                || crate::gui::logbook_table::contains_case_insensitive(
-                    qso.country.as_deref().unwrap_or(""),
-                    search_query_upper,
-                )
-                || crate::gui::logbook_table::contains_case_insensitive(
-                    qso.name.as_deref().unwrap_or(""),
-                    search_query_upper,
-                )
-                || crate::gui::logbook_table::contains_case_insensitive(
-                    qso.qth.as_deref().unwrap_or(""),
-                    search_query_upper,
-                )
-                || crate::gui::logbook_table::contains_case_insensitive(
-                    qso.gridsquare.as_deref().unwrap_or(""),
-                    search_query_upper,
-                )
-                || crate::gui::logbook_table::contains_case_insensitive(
-                    qso.comment.as_deref().unwrap_or(""),
-                    search_query_upper,
-                )
-        })
+        .filter(|qso| csv_row_matches(qso, search_query_upper, drill))
         .collect()
 }
 
-/// Zapisuje plik atomowo: zapis do pliku tymczasowego w tym samym katalogu, `sync_all` i `rename`.
-pub(crate) fn write_file_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+/// Czy rekord należy do zakresu „przefiltrowane” eksportu CSV (szybki filtr i drill-down).
+pub(crate) fn csv_row_matches(
+    qso: &QsoRecord,
+    search_query_upper: &str,
+    drill: Option<&crate::gui::drill_filter::DrillFilter>,
+) -> bool {
+    if let Some(d) = drill
+        && !d.matches(qso)
+    {
+        return false;
+    }
+    if search_query_upper.is_empty() {
+        return true;
+    }
+    crate::gui::logbook_table::contains_case_insensitive(&qso.callsign, search_query_upper)
+        || crate::gui::logbook_table::contains_case_insensitive(&qso.band, search_query_upper)
+        || crate::gui::logbook_table::contains_case_insensitive(&qso.mode, search_query_upper)
+        || crate::gui::logbook_table::contains_case_insensitive(
+            qso.country.as_deref().unwrap_or(""),
+            search_query_upper,
+        )
+        || crate::gui::logbook_table::contains_case_insensitive(
+            qso.name.as_deref().unwrap_or(""),
+            search_query_upper,
+        )
+        || crate::gui::logbook_table::contains_case_insensitive(
+            qso.qth.as_deref().unwrap_or(""),
+            search_query_upper,
+        )
+        || crate::gui::logbook_table::contains_case_insensitive(
+            qso.gridsquare.as_deref().unwrap_or(""),
+            search_query_upper,
+        )
+        || crate::gui::logbook_table::contains_case_insensitive(
+            qso.comment.as_deref().unwrap_or(""),
+            search_query_upper,
+        )
+}
+
+/// Wynik eksportu strumieniowego: liczba rekordów albo błąd odczytu/zapisu; zewnętrzny błąd to
+/// błąd uchwytu bazy.
+type StreamExport = Result<Result<usize, ExportStreamError>, crate::core::database::DbError>;
+
+/// Komunikat po eksporcie strumieniowym (sukces, błąd odczytu dziennika albo zapisu pliku).
+fn report_stream_export(
+    notice_tx: &crate::gui::state::runtime::NoticeSender,
+    path: &std::path::Path,
+    written: StreamExport,
+) {
+    match written {
+        Ok(Ok(count)) => notice_tx.send(
+            crate::gui::state::ToastSeverity::Success,
+            Msg::new(key::EXPORT_SUCCESS)
+                .arg("count", count)
+                .arg("path", path.display().to_string()),
+        ),
+        Ok(Err(ExportStreamError::Io(e))) => notice_tx.send(
+            crate::gui::state::ToastSeverity::Error,
+            Msg::new(key::FILE_WRITE_ERROR)
+                .arg("path", path.display().to_string())
+                .arg("err", e.to_string()),
+        ),
+        Ok(Err(e)) => notice_tx.send(
+            crate::gui::state::ToastSeverity::Error,
+            Msg::new(key::EXPORT_ERR_READ_LOG).arg("err", e.to_string()),
+        ),
+        Err(e) => notice_tx.send(
+            crate::gui::state::ToastSeverity::Error,
+            Msg::new(key::EXPORT_ERR_READ_LOG).arg("err", e.to_string()),
+        ),
+    }
+}
+
+/// Zapis strumieniowy do pliku tymczasowego i atomowa podmiana (jak [`write_file_atomic`]).
+pub(crate) fn write_file_atomic_with<T>(
+    path: &std::path::Path,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<T, ExportStreamError>,
+) -> Result<T, ExportStreamError> {
+    write_file_atomic_if(path, write, |_| true)?
+        .ok_or_else(|| ExportStreamError::Io(std::io::Error::other("export was not committed")))
+}
+
+/// Jak [`write_file_atomic_with`], ale plik powstaje tylko, gdy `commit` przyjmie wynik
+/// (`Ok(None)` — plik tymczasowy usunięty, cel nietknięty).
+pub(crate) fn write_file_atomic_if<T>(
+    path: &std::path::Path,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<T, ExportStreamError>,
+    commit: impl FnOnce(&T) -> bool,
+) -> Result<Option<T>, ExportStreamError> {
     use std::io::Write;
+    let tmp_path = temp_path_for(path);
+    let written = (|| -> Result<T, ExportStreamError> {
+        let mut file = std::io::BufWriter::new(std::fs::File::create(&tmp_path)?);
+        let value = write(&mut file)?;
+        file.flush()?;
+        file.get_ref().sync_all()?;
+        Ok(value)
+    })();
+    let value = match written {
+        Ok(value) => value,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    };
+    if !commit(&value) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Ok(None);
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+    Ok(Some(value))
+}
+
+fn temp_path_for(path: &std::path::Path) -> std::path::PathBuf {
     let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
     let file_name = path
         .file_name()
@@ -466,7 +465,13 @@ pub(crate) fn write_file_atomic(path: &std::path::Path, data: &[u8]) -> std::io:
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{nanos}"));
+    parent.join(format!(".{file_name}.tmp.{pid}.{nanos}"))
+}
+
+/// Zapisuje plik atomowo: zapis do pliku tymczasowego w tym samym katalogu, `sync_all` i `rename`.
+pub(crate) fn write_file_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp_path = temp_path_for(path);
 
     let write_res = (|| -> std::io::Result<()> {
         let mut file = std::fs::File::create(&tmp_path)?;

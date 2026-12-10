@@ -365,25 +365,37 @@ pub fn export_csv(
     delimiter: CsvDelimiter,
     include_header: bool,
 ) -> String {
-    let delim = delimiter.as_byte() as char;
     let mut out = String::new();
-
     if include_header {
-        let headers: Vec<&str> = columns.iter().map(|c| c.header()).collect();
-        out.push_str(&headers.join(&delim.to_string()));
-        out.push_str("\r\n");
+        out.push_str(&csv_header_line(columns, delimiter));
     }
-
     for qso in qsos {
-        let row: Vec<String> = columns
-            .iter()
-            .map(|c| escape_field(&c.value(qso), delimiter.as_byte()))
-            .collect();
-        out.push_str(&row.join(&delim.to_string()));
-        out.push_str("\r\n");
+        out.push_str(&csv_row_line(qso, columns, delimiter));
     }
-
     out
+}
+
+/// Wiersz nagłówka CSV z `\r\n` (wspólny dla eksportu z wycinka i strumieniowego).
+#[must_use]
+pub fn csv_header_line(columns: &[CsvColumn], delimiter: CsvDelimiter) -> String {
+    let delim = (delimiter.as_byte() as char).to_string();
+    let headers: Vec<&str> = columns.iter().map(|c| c.header()).collect();
+    let mut line = headers.join(&delim);
+    line.push_str("\r\n");
+    line
+}
+
+/// Jeden wiersz danych CSV z `\r\n`.
+#[must_use]
+pub fn csv_row_line(qso: &QsoRecord, columns: &[CsvColumn], delimiter: CsvDelimiter) -> String {
+    let delim = (delimiter.as_byte() as char).to_string();
+    let row: Vec<String> = columns
+        .iter()
+        .map(|c| escape_field(&c.value(qso), delimiter.as_byte()))
+        .collect();
+    let mut line = row.join(&delim);
+    line.push_str("\r\n");
+    line
 }
 
 #[cfg(test)]

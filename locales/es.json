@@ -1669,6 +1669,7 @@
   "multi_op.error": "Error: {err} (fallo)",
   "multi_op.status_line": "Estado: {status}",
   "log.load_error": "Error al cargar el libro de registro: {err}",
+  "log.loading": "Cargando el libro de registro…",
   "msg.qso_delete_error_id": "Error al eliminar QSO #{id}: {err}",
   "msg.qso_deleted_multiple": "Eliminados {count} QSO del libro de guardia.",
   "msg.qso_deleted_id": "Eliminado QSO #{id} del libro de guardia.",

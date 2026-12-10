@@ -4,7 +4,7 @@ Single source of truth for verified test counters and dependency-audit state. Co
 only here; every other document links to this file. Never update a counter without a real
 measurement, and always record the measurement date.
 
-**Data pomiaru:** 2026-12-10 (ostatni pomiar: `v1.5.0` Bramka `#5` podbramka `5B.1` na gałęzi `dev/1.5.0` — rdzeń `LogIndex`, silnik §5.3, cache stron, worker `log-view`; wcześniej tego dnia Bramki `#1` (D-10), `#2` (D-29), `#3` (`DbHandle`) i `#4` (Migracja 12); pełny przebieg bez filtra, `--locked --no-fail-fast`; poprzednio 2026-12-09, Bramka `#0`)
+**Data pomiaru:** 2026-12-10 (ostatni pomiar: `v1.5.0` Bramka `#5` podbramka `5B.2` na gałęzi `dev/1.5.0` — GUI na `LogIndex`, start „okno najpierw” (worker `log-load`), eksporty strumieniowe przez pulę RO, strażnik zakazu pełnego dziennika w `src/gui/**`; wcześniej tego dnia 5B.1 (rdzeń `LogIndex`) i Bramki `#1` (D-10), `#2` (D-29), `#3` (`DbHandle`) i `#4` (Migracja 12); pełny przebieg bez filtra, `--locked --no-fail-fast`; poprzednio 2026-12-09, Bramka `#0`)
 **Środowisko:** Fedora Linux x86_64, `rustc 1.99.0`, `cargo 1.99.0`
 **HEAD pomiaru:** commit zawierający ten plik (`git log -1 --format=%H`)
 
@@ -31,9 +31,9 @@ cargo +1.99.0 test --locked --workspace --all-targets --no-fail-fast
 
 | Metric | Value |
 |---|---|
-| TOTAL REGISTERED TESTS: | 4526 |
-| TOTAL EXECUTED TESTS: | 4515 |
-| TOTAL PASSED TESTS: | 4515 |
+| TOTAL REGISTERED TESTS: | 4539 |
+| TOTAL EXECUTED TESTS: | 4528 |
+| TOTAL PASSED TESTS: | 4528 |
 | TOTAL FAILED TESTS: | 0 |
 | TOTAL IGNORED TESTS: | 11 |
 | HIL IGNORED TESTS: | 10 |
@@ -52,10 +52,10 @@ prompt, that single test may still be skipped locally (`filtered <= 1`); CI neve
 | Suite | Value |
 |---|---|
 | `security_guard` (incl. `chrono_replacement_*`, `f20r4_*`, `p1_f21_*`, F-18/eQSL/F-06 rules, ADR-72 release guards, D-36 crash/symbol guards, `v1.5.0` gate `#0` hygiene guards, `v1.5.0` gate `#1` D-10 health-proof compatibility guard, `v1.5.0` gate `#3` `DbHandle` queue limits and read-only pool, `v1.5.0` gate `#4` Migration 12 pragmas/FTS suspension/free space) | 228 / 228 |
-| `architecture_guard` (`.lock()` ratchet GUI 89 / `log_db` 37, D-29 module boundaries with an empty exception list, `DbHandle` owns the log in api/sync/ingest, D-35 no-new-C) | 21 / 21 |
+| `architecture_guard` (`.lock()` ratchet GUI 64 / `log_db` 16, D-29 module boundaries with an empty exception list, `DbHandle` owns the log in api/sync/ingest, no `get_all_qsos_for_journal` in `src/gui/**` except the named `legacy_journal_rows` adapter, D-35 no-new-C) | 23 / 23 |
 | `p1_f20_upload_selection` | 29 / 29 |
 | `p1_f20r_recovery` / `p1_f20r_sent_dates` / `p1_f20r_credential_safety` | 31 / 31, 21 / 21, 14 / 14 |
-| library unit tests (`--lib`) | 3089 executed / 3089 passed (+1 manual `#[ignore]` symbolizer helper; 3090 registered; incl. the opt-in Migration 12 measurement fixture, skipped without `SPLOG_RUN_M12_MIGRATION_PERF=1`) |
+| library unit tests (`--lib`) | 3100 executed / 3100 passed (+1 manual `#[ignore]` symbolizer helper; 3101 registered; incl. the opt-in Migration 12 measurement fixture, skipped without `SPLOG_RUN_M12_MIGRATION_PERF=1`) |
 | `log_index_differential` (`v1.5.0` gate `#5` 5B.1: legacy `Vec` view vs `LogIndex`; 50k/200k and memory opt-in with `SPLOG_RUN_LOG_INDEX_DIFF=1`) | 3 / 3 |
 | `p1_f21_cabrillo_export` | 9 / 9 |
 | `p1_f19_award_references` | 51 / 51 |

@@ -335,10 +335,18 @@ impl AwardsEngine {
         }
     }
 
+    /// Pusty stan dyplomów ograniczony do dziennika `journal_id` (przebudowa strumieniowa
+    /// rekordami [`Self::register_qso_record`], `v1.5.0` #5).
+    #[must_use]
+    pub fn for_journal(journal_id: &str) -> Self {
+        let mut engine = Self::new();
+        engine.scoped_journal_id = Some(journal_id.to_string());
+        engine
+    }
+
     /// Odbudowuje stan dyplomów wyłącznie dla wskazanego dziennika (DATA-005)
     pub fn rebuild_for_journal(&mut self, journal_id: &str, qsos: &[QsoRecord]) {
-        *self = Self::new();
-        self.scoped_journal_id = Some(journal_id.to_string());
+        *self = Self::for_journal(journal_id);
         for q in qsos {
             if q.journal_id.as_deref().unwrap_or("DEFAULT") == journal_id {
                 self.register_qso_record(q);

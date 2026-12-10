@@ -98,6 +98,15 @@ impl PageCache {
         }
     }
 
+    /// Wstawia wiersz znany bez odczytu bazy (zapisany rekord, gdy odczyt po zapisie zawiódł).
+    pub fn insert(&mut self, qso: QsoRecord) {
+        if let Some(id) = qso.id {
+            self.clock += 1;
+            self.rows.insert(id, (Arc::new(qso), self.clock));
+            self.evict(&[id]);
+        }
+    }
+
     /// Unieważnia wiersze zmienione albo usunięte (delta `LogIndex`).
     pub fn invalidate(&mut self, ids: &[i64]) {
         for id in ids {

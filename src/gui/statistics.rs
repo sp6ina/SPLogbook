@@ -3,6 +3,7 @@
 
 //! Moduł statystyk i wykresów QSO — wykresy pasmo/emisja/godzina/miesiąc/QSL
 
+use crate::core::database::DbError;
 use crate::core::i18n::{Msg, key, tr};
 use crate::gui::app::{DrillFilter, QslDrillStatus, SpLogApp};
 use crate::gui::state::Tile;
@@ -85,7 +86,6 @@ pub fn render_statistics_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
 struct StatsCacheKey {
     journal_id: String,
     revision: u64,
-    filtered: bool,
 }
 
 #[derive(Clone, Default)]
@@ -98,113 +98,177 @@ struct StatsCacheData {
     qsl: (i64, i64, i64, i64),
 }
 
-static STATS_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(StatsCacheKey, StatsCacheData)>>> =
-    std::sync::OnceLock::new();
+/// Cache statystyk: wynik dla klucza (dziennik, rewizja) i klucz liczony właśnie w tle.
+#[derive(Default)]
+struct StatsSlot {
+    ready: Option<(StatsCacheKey, StatsCacheData)>,
+    pending: Option<StatsCacheKey>,
+    /// Komunikaty błędów zapytań do pokazania w pasku stanu (wątek UI).
+    errors: Vec<String>,
+}
+
+static STATS_CACHE: std::sync::OnceLock<std::sync::Mutex<StatsSlot>> = std::sync::OnceLock::new();
+
+fn stats_slot() -> std::sync::MutexGuard<'static, StatsSlot> {
+    STATS_CACHE
+        .get_or_init(|| std::sync::Mutex::new(StatsSlot::default()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// Unieważnia cache statystyk, np. przy zmianie aktywnego dziennika (DATA-005)
 pub fn invalidate_stats_cache() {
-    let cache_mutex = STATS_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(mut guard) = cache_mutex.lock() {
-        *guard = None;
-    }
+    *stats_slot() = StatsSlot::default();
 }
 
+/// Wyniki zapytań statystyk (każde może zawieść osobno, jak dawniej).
+struct StatsQueries {
+    band: Result<Vec<(String, i64)>, DbError>,
+    mode: Result<Vec<(String, i64)>, DbError>,
+    monthly: Result<Vec<(String, i64)>, DbError>,
+    hourly: Result<Vec<(u32, i64)>, DbError>,
+    countries: Result<Vec<(String, i64)>, DbError>,
+    qsl: Result<(i64, i64, i64, i64), DbError>,
+}
+
+/// Dane i komunikaty błędów z wyników zapytań.
+fn stats_data(
+    queried: Result<StatsQueries, DbError>,
+    lang: crate::core::i18n::Language,
+) -> (StatsCacheData, Vec<String>) {
+    let mut errors = Vec::new();
+    let Ok(q) = queried.map_err(|e| {
+        errors.push(Msg::new(key::STATS_ERR_OPEN_LOG).arg("err", &e).text(lang));
+    }) else {
+        return (StatsCacheData::default(), errors);
+    };
+    let mut fail = |msg: crate::core::i18n::Key, e: &DbError| {
+        errors.push(Msg::new(msg).arg("err", e).text(lang));
+    };
+    let band = q.band.unwrap_or_else(|e| {
+        fail(key::STATS_ERR_BANDS, &e);
+        vec![]
+    });
+    let mode = q.mode.unwrap_or_else(|e| {
+        fail(key::STATS_ERR_MODES, &e);
+        vec![]
+    });
+    let monthly = match q.monthly {
+        Ok(mut v) => {
+            v.reverse();
+            v
+        }
+        Err(e) => {
+            fail(key::STATS_ERR_MONTHS, &e);
+            vec![]
+        }
+    };
+    let hourly = q.hourly.unwrap_or_else(|e| {
+        fail(key::STATS_ERR_HOURS, &e);
+        vec![]
+    });
+    let countries = q.countries.unwrap_or_else(|e| {
+        fail(key::STATS_ERR_COUNTRIES, &e);
+        vec![]
+    });
+    let qsl = q.qsl.unwrap_or_else(|e| {
+        fail(key::STATS_ERR_QSL, &e);
+        (0, 0, 0, 0)
+    });
+    let data = StatsCacheData {
+        band,
+        mode,
+        monthly,
+        hourly,
+        countries,
+        qsl,
+    };
+    (data, errors)
+}
+
+fn query_stats(
+    db: &crate::core::database::DbHandle,
+    journal_id: String,
+) -> Result<StatsQueries, DbError> {
+    db.read_blocking(move |db| {
+        Ok(StatsQueries {
+            band: db
+                .stats_qso_per_band_for_journal(&journal_id)
+                .map_err(DbError::Sqlite),
+            mode: db
+                .stats_qso_per_mode_for_journal(&journal_id)
+                .map_err(DbError::Sqlite),
+            monthly: db
+                .stats_qso_per_month_for_journal(&journal_id)
+                .map_err(DbError::Sqlite),
+            hourly: db
+                .stats_activity_by_hour_for_journal(&journal_id)
+                .map_err(DbError::Sqlite),
+            countries: db
+                .stats_top_countries_for_journal(&journal_id, 15)
+                .map_err(DbError::Sqlite),
+            qsl: db
+                .stats_qsl_summary_for_journal(&journal_id)
+                .map_err(DbError::Sqlite),
+        })
+    })
+}
+
+/// Statystyki zawsze z całego aktywnego dziennika (H-17) — zapytaniami SQL `stats.rs` przez
+/// pulę RO `DbHandle` (`v1.5.0` #5, O12), z cache po rewizji widoku dziennika. Zapytania przy
+/// 500k QSO trwają do ~2 s, więc liczy je wątek w tle; do czasu wyniku zakładka pokazuje
+/// poprzedni stan tego dziennika (albo pusty), a wynik budzi UI.
 fn get_cached_stats(app: &mut SpLogApp) -> StatsCacheData {
     let key = StatsCacheKey {
         journal_id: app.active_journal.id.clone(),
         revision: app.log_view.log_revision,
-        filtered: app.log_view.buffer_is_filtered,
     };
-
-    let cache_mutex = STATS_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(guard) = cache_mutex.lock()
-        && let Some((cached_key, cached_data)) = guard.as_ref()
+    let mut slot = stats_slot();
+    if let Some(error) = std::mem::take(&mut slot.errors).pop() {
+        app.gui.chrome.status_message = Some(error);
+    }
+    if let Some((cached_key, cached_data)) = slot.ready.as_ref()
         && *cached_key == key
     {
         return cached_data.clone();
     }
-
-    if !key.filtered {
-        let data = stats_from_rows(&app.log_view.recent_qsos);
-        if let Ok(mut guard) = cache_mutex.lock() {
-            *guard = Some((key, data.clone()));
-        }
-        return data;
-    }
-
-    let lang = app.gui.appearance.language;
-    let journal_id = app.active_journal.id.clone();
-    let data = match app.services.log_db.lock() {
-        Ok(db) => {
-            let band = db
-                .stats_qso_per_band_for_journal(&journal_id)
-                .unwrap_or_else(|e| {
-                    app.gui.chrome.status_message =
-                        Some(Msg::new(key::STATS_ERR_BANDS).arg("err", &e).text(lang));
-                    vec![]
-                });
-            let mode = db
-                .stats_qso_per_mode_for_journal(&journal_id)
-                .unwrap_or_else(|e| {
-                    app.gui.chrome.status_message =
-                        Some(Msg::new(key::STATS_ERR_MODES).arg("err", &e).text(lang));
-                    vec![]
-                });
-            let monthly = match db.stats_qso_per_month_for_journal(&journal_id) {
-                Ok(mut v) => {
-                    v.reverse();
-                    v
+    if slot.pending.as_ref() != Some(&key) {
+        slot.pending = Some(key.clone());
+        let db = app.services.db.clone();
+        let wake = std::sync::Arc::clone(&app.runtime.egui_ctx);
+        let lang = app.gui.appearance.language;
+        let job = key.clone();
+        let spawned = std::thread::Builder::new()
+            .name("stats".to_string())
+            .spawn(move || {
+                let (data, errors) = stats_data(query_stats(&db, job.journal_id.clone()), lang);
+                let mut slot = stats_slot();
+                if slot.pending.as_ref() == Some(&job) {
+                    slot.pending = None;
+                    slot.ready = Some((job, data));
+                    slot.errors = errors;
                 }
-                Err(e) => {
-                    app.gui.chrome.status_message =
-                        Some(Msg::new(key::STATS_ERR_MONTHS).arg("err", &e).text(lang));
-                    vec![]
+                drop(slot);
+                if let Ok(guard) = wake.lock()
+                    && let Some(ctx) = guard.as_ref()
+                {
+                    ctx.request_repaint();
                 }
-            };
-            let hourly = db
-                .stats_activity_by_hour_for_journal(&journal_id)
-                .unwrap_or_else(|e| {
-                    app.gui.chrome.status_message =
-                        Some(Msg::new(key::STATS_ERR_HOURS).arg("err", &e).text(lang));
-                    vec![]
-                });
-            let countries = db
-                .stats_top_countries_for_journal(&journal_id, 15)
-                .unwrap_or_else(|e| {
-                    app.gui.chrome.status_message =
-                        Some(Msg::new(key::STATS_ERR_COUNTRIES).arg("err", &e).text(lang));
-                    vec![]
-                });
-            let qsl = db
-                .stats_qsl_summary_for_journal(&journal_id)
-                .unwrap_or_else(|e| {
-                    app.gui.chrome.status_message =
-                        Some(Msg::new(key::STATS_ERR_QSL).arg("err", &e).text(lang));
-                    (0, 0, 0, 0)
-                });
-            StatsCacheData {
-                band,
-                mode,
-                monthly,
-                hourly,
-                countries,
-                qsl,
-            }
+            });
+        if let Err(e) = spawned {
+            log::error!("the statistics worker could not start: {e}");
+            slot.pending = None;
         }
-        Err(e) => {
-            app.gui.chrome.status_message =
-                Some(Msg::new(key::STATS_ERR_OPEN_LOG).arg("err", &e).text(lang));
-            StatsCacheData::default()
-        }
-    };
-
-    if let Ok(mut guard) = cache_mutex.lock() {
-        *guard = Some((key, data.clone()));
     }
-    data
+    slot.ready
+        .as_ref()
+        .filter(|(k, _)| k.journal_id == key.journal_id)
+        .map(|(_, d)| d.clone())
+        .unwrap_or_default()
 }
 
 /// Counts sorted by count (descending), ties by key, like `GROUP BY … ORDER BY cnt DESC`.
+#[cfg(test)]
 fn ranked<K: Ord>(counts: std::collections::HashMap<K, i64>) -> Vec<(K, i64)> {
     let mut ranked: Vec<(K, i64)> = counts.into_iter().collect();
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -212,6 +276,7 @@ fn ranked<K: Ord>(counts: std::collections::HashMap<K, i64>) -> Vec<(K, i64)> {
 }
 
 /// Leading integer of a text, like SQLite `CAST(text AS INTEGER)`.
+#[cfg(test)]
 fn sqlite_leading_int(text: &str) -> i64 {
     let digits: String = text
         .trim_start()
@@ -221,8 +286,9 @@ fn sqlite_leading_int(text: &str) -> i64 {
     digits.parse().unwrap_or(0)
 }
 
-/// The statistics of the journal from the rows already in memory, with the same semantics as
-/// the `stats_*_for_journal` queries.
+/// The statistics of the journal from full rows, with the same semantics as the
+/// `stats_*_for_journal` queries (wzorzec testu zgodności SQL).
+#[cfg(test)]
 fn stats_from_rows(rows: &[crate::core::qso::QsoRecord]) -> StatsCacheData {
     use std::collections::HashMap;
     let mut band: HashMap<String, i64> = HashMap::new();
@@ -834,5 +900,57 @@ mod tests {
             memory.qsl,
             db.stats_qsl_summary_for_journal("DEFAULT").unwrap()
         );
+    }
+
+    /// `v1.5.0` #5: statystyki liczy wątek w tle zapytaniami SQL przez pulę RO; wynik po
+    /// odświeżeniu jest dokładnie wynikiem zapytania.
+    #[test]
+    fn v150_statistics_come_from_sql_in_the_background() {
+        use crate::gui::app::{AppDeps, AppInit, ShutdownPolicy, SpLogApp};
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("log.db");
+        {
+            let db = LogDatabase::open(&db_path).unwrap();
+            for n in 0..60u32 {
+                let band = ["20m", "40m", "15m"][n as usize % 3];
+                let mut q = QsoRecord::new(format!("SP{n}STA"), band, "CW");
+                q.qso_date = format!("2026{:02}{:02}", 1 + n % 12, 1 + n % 28);
+                q.time_on = "120000".to_string();
+                db.insert_qso(&q).unwrap();
+            }
+        }
+        let deps = AppDeps {
+            log_db: Arc::new(Mutex::new(LogDatabase::open(&db_path).unwrap())),
+            prefix_matcher: Arc::new(crate::core::prefix::PrefixMatcher::empty()),
+            scp_engine: Arc::new(Mutex::new(crate::core::scp::ScpEngine::new())),
+        };
+        let init = AppInit {
+            config: crate::core::station::AppConfig::default(),
+            config_file_path: dir.path().join("station_config.json"),
+            active_db_path: db_path,
+            shutdown_policy: ShutdownPolicy::None,
+        };
+        let mut app = SpLogApp::for_tests(init, deps);
+        assert!(app.settle_log(std::time::Duration::from_secs(30)));
+        let expected = {
+            let db = app.services.log_db.lock().unwrap();
+            (
+                db.stats_qso_per_band_for_journal("DEFAULT").unwrap(),
+                db.stats_qsl_summary_for_journal("DEFAULT").unwrap(),
+            )
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let got = (get_stats_band(&mut app), get_stats_qsl(&mut app));
+            if got == expected {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "statistics never arrived: {got:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 }

@@ -15,6 +15,7 @@
 //!   starą ścieżką `Vec`.
 
 pub mod interner;
+pub mod loader;
 pub mod page_cache;
 pub mod query;
 pub mod worker;
@@ -33,6 +34,8 @@ const MAX_BLOCK: usize = 2 * BLOCK;
 pub const NO_CHRONO: i64 = i64::MIN;
 /// Brak DXCC.
 pub const NO_DXCC: u16 = u16::MAX;
+/// Co ile wierszy budowa sprawdza anulowanie.
+pub const CANCEL_CHECK_ROWS: usize = 1024;
 
 /// Bity [`IndexEntry::flags`] (wartości dokładnie `'Y'`/`'V'`, jak w GUI i `AwardsEngine`).
 pub mod flags {
@@ -185,12 +188,28 @@ impl LogIndex {
 
     /// Buduje indeks strumieniowo z bazy (wąski odczyt, bez `Vec<QsoRecord>`).
     pub fn build(db: &LogDatabase, journal_id: &str) -> Result<Self, IndexError> {
+        Self::build_cancellable(db, journal_id, &|| false)
+            .map(|built| built.unwrap_or_else(|| Self::empty(journal_id)))
+    }
+
+    /// Jak [`Self::build`], ale `cancel` jest sprawdzane co [`CANCEL_CHECK_ROWS`] wierszy;
+    /// `Ok(None)` = przerwano (np. nowsza generacja albo wstrzymanie bazy przed zamianą pliku).
+    pub fn build_cancellable(
+        db: &LogDatabase,
+        journal_id: &str,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Option<Self>, IndexError> {
         let mut index = Self::empty(journal_id);
         let state = Arc::make_mut(&mut index.0);
         let mut block: Vec<IndexEntry> = Vec::with_capacity(BLOCK);
         let mut invalid = BTreeMap::new();
         let mut failure: Option<IndexError> = None;
+        let mut cancelled = false;
         db.for_each_index_row(journal_id, |row| match entry_of(&state.interners, &row) {
+            Ok(_) if state.len.is_multiple_of(CANCEL_CHECK_ROWS) && cancel() => {
+                cancelled = true;
+                Err(rusqlite::Error::InvalidQuery)
+            }
             Ok(entry) => {
                 if entry.chrono_utc == NO_CHRONO {
                     invalid.insert(entry.id, raw_time(&row));
@@ -211,13 +230,22 @@ impl LogIndex {
                 Err(rusqlite::Error::InvalidQuery)
             }
         })
-        .map_err(|e| failure.take().unwrap_or(IndexError::Sqlite(e)))?;
+        .or_else(|e| {
+            if cancelled {
+                Ok(())
+            } else {
+                Err(failure.take().unwrap_or(IndexError::Sqlite(e)))
+            }
+        })?;
+        if cancelled || cancel() {
+            return Ok(None);
+        }
         if !block.is_empty() {
             block.shrink_to_fit();
             state.blocks.push(Arc::new(block));
         }
         state.invalid = Arc::new(invalid);
-        Ok(index)
+        Ok(Some(index))
     }
 
     /// Buduje indeks przez pulę RO `DbHandle` (wątek systemowy, np. worker startu).
@@ -282,6 +310,30 @@ impl LogIndex {
             position -= block.len();
         }
         None
+    }
+
+    /// Liczba wpisów przed kluczem `(chrono_utc, id)` w porządku indeksu (od najnowszego),
+    /// O(log n). Numer chronologiczny istniejącego QSO to `len() - position(key)`.
+    #[must_use]
+    pub fn position(&self, key: (i64, i64)) -> usize {
+        let blocks = &self.0.blocks;
+        // Bloki są posortowane malejąco: pierwszy blok, którego ostatni wpis nie jest „większy”.
+        let block = blocks.partition_point(|b| b.last().is_some_and(|e| e.order_key() > key));
+        let before: usize = blocks[..block].iter().map(|b| b.len()).sum();
+        before
+            + blocks
+                .get(block)
+                .map_or(0, |b| b.partition_point(|e| e.order_key() > key))
+    }
+
+    /// Numer chronologiczny (najstarsze QSO = 1) rekordu o kluczu `(chrono_utc, id)`, jeśli
+    /// jest w indeksie.
+    #[must_use]
+    pub fn number_of(&self, key: (i64, i64)) -> Option<usize> {
+        let position = self.position(key);
+        self.entry_at(position)
+            .filter(|e| e.order_key() == key)
+            .map(|_| self.0.len - position)
     }
 
     /// Ile QSO ma znak (O(1), stan najnowszej migawki).

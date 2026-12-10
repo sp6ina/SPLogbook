@@ -137,7 +137,7 @@ fn render_tab_dxcc(
     let worked_dxcc = awards.worked_dxcc_all.len();
     let conf_dxcc = awards.confirmed_dxcc.len();
     // H-17: statystyki dyplomów zawsze z pełnego dziennika, także przy aktywnym filtrze.
-    let total_qsos = app.log_view.journal_qsos().len();
+    let total_qsos = app.journal_len();
 
     ui.horizontal(|ui| {
         ui.group(|ui| {
@@ -195,7 +195,7 @@ fn render_tab_dxcc(
     let matrix = band_mode_matrix(
         &app.active_journal.id,
         app.log_view.log_revision,
-        app.log_view.journal_qsos(),
+        app.log.index.as_ref(),
     );
 
     egui::ScrollArea::vertical().show(ui, |ui| {
@@ -843,31 +843,69 @@ fn mode_column(mode: &str) -> usize {
     }
 }
 
-fn compute_band_mode_matrix(rows: &[crate::core::qso::QsoRecord]) -> BandModeMatrix {
-    let mut matrix = BandModeMatrix {
-        worked: vec![[false; 4]; MATRIX_BANDS.len()],
-        confirmed: vec![[false; 4]; MATRIX_BANDS.len()],
-        band_counts: vec![0; MATRIX_BANDS.len()],
-    };
-    for q in rows {
-        let Some(bi) = MATRIX_BANDS
-            .iter()
-            .position(|b| b.eq_ignore_ascii_case(q.band.trim()))
-        else {
-            continue;
-        };
-        let is_confirmed = q.lotw_qsl_rcvd == "Y" || q.qsl_rcvd == "Y" || q.eqsl_qsl_rcvd == "Y";
+impl BandModeMatrix {
+    fn empty() -> Self {
+        Self {
+            worked: vec![[false; 4]; MATRIX_BANDS.len()],
+            confirmed: vec![[false; 4]; MATRIX_BANDS.len()],
+            band_counts: vec![0; MATRIX_BANDS.len()],
+        }
+    }
+
+    /// Jedno QSO: wiersz pasma `band_row` (pozycja w `MATRIX_BANDS`) i kolumna emisji.
+    fn add(&mut self, band_row: usize, mode_col: usize, is_confirmed: bool) {
         if let (Some(count), Some(worked), Some(confirmed)) = (
-            matrix.band_counts.get_mut(bi),
-            matrix.worked.get_mut(bi),
-            matrix.confirmed.get_mut(bi),
+            self.band_counts.get_mut(band_row),
+            self.worked.get_mut(band_row),
+            self.confirmed.get_mut(band_row),
         ) {
             *count += 1;
-            for column in [mode_column(&q.mode), 3] {
+            for column in [mode_col, 3] {
                 worked[column] = true;
                 confirmed[column] |= is_confirmed;
             }
         }
+    }
+}
+
+fn matrix_band_row(band: &str) -> Option<usize> {
+    MATRIX_BANDS
+        .iter()
+        .position(|b| b.eq_ignore_ascii_case(band.trim()))
+}
+
+#[cfg(test)]
+fn compute_band_mode_matrix(rows: &[crate::core::qso::QsoRecord]) -> BandModeMatrix {
+    let mut matrix = BandModeMatrix::empty();
+    for q in rows {
+        let Some(bi) = matrix_band_row(&q.band) else {
+            continue;
+        };
+        let is_confirmed = q.lotw_qsl_rcvd == "Y" || q.qsl_rcvd == "Y" || q.eqsl_qsl_rcvd == "Y";
+        matrix.add(bi, mode_column(&q.mode), is_confirmed);
+    }
+    matrix
+}
+
+/// Macierz z `LogIndex` (`v1.5.0` #5): pasmo i emisja z internerów (każda wartość liczona
+/// raz), potwierdzenie z flag `QSL`/`LoTW`/`eQSL` = `Y` — ten sam wynik co z pełnych rekordów.
+fn compute_band_mode_matrix_from_index(index: &crate::core::log_index::LogIndex) -> BandModeMatrix {
+    use crate::core::log_index::flags;
+    let interners = index.interners();
+    let bands: Vec<Option<usize>> = (0..interners.band.len())
+        .map(|id| matrix_band_row(&interners.band.value(id as u32)))
+        .collect();
+    let modes: Vec<usize> = (0..interners.mode.len())
+        .map(|id| mode_column(&interners.mode.value(id as u32)))
+        .collect();
+    let mut matrix = BandModeMatrix::empty();
+    for entry in index.entries() {
+        let Some(Some(bi)) = bands.get(usize::from(entry.band)) else {
+            continue;
+        };
+        let column = modes.get(usize::from(entry.mode)).copied().unwrap_or(2);
+        let is_confirmed = entry.flags & (flags::LOTW_Y | flags::QSL_Y | flags::EQSL_Y) != 0;
+        matrix.add(*bi, column, is_confirmed);
     }
     matrix
 }
@@ -879,8 +917,11 @@ static MATRIX_CACHE: std::sync::Mutex<Option<((String, u64), BandModeMatrix)>> =
 fn band_mode_matrix(
     journal_id: &str,
     revision: u64,
-    rows: &[crate::core::qso::QsoRecord],
+    index: Option<&crate::core::log_index::LogIndex>,
 ) -> BandModeMatrix {
+    let Some(index) = index else {
+        return BandModeMatrix::empty();
+    };
     let mut cache = MATRIX_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -890,7 +931,7 @@ fn band_mode_matrix(
     {
         return matrix.clone();
     }
-    let matrix = compute_band_mode_matrix(rows);
+    let matrix = compute_band_mode_matrix_from_index(index);
     *cache = Some(((journal_id.to_string(), revision), matrix.clone()));
     matrix
 }

@@ -22,6 +22,20 @@ use std::sync::{Arc, Mutex};
 
 const PAGE_SIZE: usize = 50;
 
+/// Limit oczekiwania na `LogIndex` i wynik widoku (`v1.5.0` #5: workery `log-load`/`log-view`).
+const SETTLE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Liczba wierszy widoku po filtrach (silnik `LogIndex` albo bufor ścieżki awaryjnej).
+fn view_total(app: &SpLogApp) -> usize {
+    app.log_view_total()
+}
+
+/// Liczba QSO aktywnego dziennika po zakończeniu ładowania w tle.
+fn journal_len(app: &mut SpLogApp) -> usize {
+    assert!(app.settle_log(SETTLE), "the log settles");
+    app.journal_len()
+}
+
 /// Test-only synthetic callsign. Never a real user callsign.
 fn synthetic_callsign(index: usize) -> String {
     format!("TST{index:04}")
@@ -72,6 +86,7 @@ fn app_with_rows(rows: usize) -> SpLogApp {
     let journal_id = app.active_journal.id.clone();
     insert_rows(&app, &journal_id, 1, rows);
     app.reload_qsos();
+    assert!(app.settle_log(SETTLE), "the log settles");
     app
 }
 
@@ -99,6 +114,8 @@ fn create_journal(app: &SpLogApp, id: &str, name: &str) -> Journal {
 }
 
 fn render_one_frame(app: &mut SpLogApp) {
+    // Zapytanie widoku liczy worker `log-view`; klatka rysuje gotowy wynik.
+    assert!(app.settle_log(SETTLE), "the log settles");
     let ctx = egui::Context::default();
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
         splogbook::gui::logbook_table::render_logbook_body(app, ui);
@@ -111,12 +128,12 @@ fn window_of(app: &SpLogApp) -> PaginationWindow {
     paginate(PaginationInput {
         requested_page: app.log_view.page,
         page_size: app.log_view.page_size,
-        total_items: app.log_view.cache.sorted_indices.len(),
+        total_items: view_total(app),
     })
 }
 
 fn assert_page_invariants(app: &SpLogApp) {
-    let total = app.log_view.cache.sorted_indices.len();
+    let total = view_total(app);
     let window = window_of(app);
     assert!(window.start <= window.end, "start > end");
     assert!(window.end <= total, "end > filtered length");
@@ -130,6 +147,16 @@ fn assert_page_invariants(app: &SpLogApp) {
 
 /// IDs of the records currently visible on the page (production selection path).
 fn current_page_ids(app: &mut SpLogApp) -> Vec<i64> {
+    if app.log.mode == splogbook::gui::state::LogViewMode::Indexed {
+        let window = app.log_view.pagination_window(view_total(app));
+        return app
+            .log
+            .result
+            .as_ref()
+            .and_then(|result| window.slice_of(&result.ids))
+            .map(<[i64]>::to_vec)
+            .unwrap_or_default();
+    }
     let log_id = app.active_journal.id.clone();
     let profile_id = app.config.active_profile_id.clone();
     let selection = app.log_view.select_page_indices(&log_id, &profile_id);
@@ -161,7 +188,7 @@ fn stale_page_after_search_contraction_is_normalized() {
     search(&mut app, &synthetic_callsign(1));
     render_one_frame(&mut app);
 
-    assert_eq!(app.log_view.cache.sorted_indices.len(), 1);
+    assert_eq!(view_total(&app), 1);
     assert_eq!(app.log_view.page, 0);
     assert_eq!(current_page_ids(&mut app).len(), 1);
     assert_page_invariants(&app);
@@ -175,7 +202,7 @@ fn empty_dataset_with_stale_page_is_safe() {
     render_one_frame(&mut app);
 
     assert_eq!(app.log_view.page, 0);
-    assert_eq!(app.log_view.cache.sorted_indices.len(), 0);
+    assert_eq!(view_total(&app), 0);
     assert_page_invariants(&app);
 }
 
@@ -199,7 +226,7 @@ fn zero_result_filter_is_explicitly_empty() {
     render_one_frame(&mut app);
 
     let window = window_of(&app);
-    assert_eq!(app.log_view.cache.sorted_indices.len(), 0);
+    assert_eq!(view_total(&app), 0);
     assert_eq!(app.log_view.page, 0);
     assert_eq!(window.page_count, 0);
     assert_eq!((window.start, window.end), (0, 0));
@@ -228,7 +255,7 @@ fn one_full_page_filter_keeps_single_page() {
     search(&mut app, "TST00");
     render_one_frame(&mut app);
     // `TST00xx` matches the first 99 synthetic callsigns.
-    assert_eq!(app.log_view.cache.sorted_indices.len(), 99);
+    assert_eq!(view_total(&app), 99);
     assert_eq!(window_of(&app).page_count, 2);
     assert_eq!(app.log_view.page, 1);
     assert_page_invariants(&app);
@@ -285,7 +312,7 @@ fn stale_page_after_journal_switch_to_empty() {
     render_one_frame(&mut app);
 
     assert_eq!(app.log_view.page, 0);
-    assert_eq!(app.log_view.recent_qsos.len(), 0);
+    assert_eq!(journal_len(&mut app), 0);
     assert_page_invariants(&app);
 }
 
@@ -301,7 +328,7 @@ fn journal_switch_to_smaller_dataset_clamps() {
     app.switch_active_journal(small);
     render_one_frame(&mut app);
 
-    assert_eq!(app.log_view.recent_qsos.len(), 10);
+    assert_eq!(journal_len(&mut app), 10);
     assert_eq!(app.log_view.page, 0);
     assert_page_invariants(&app);
 }
@@ -317,7 +344,7 @@ fn stale_page_after_deleting_last_page() {
 
     app.log_view.selected_qso_ids = last_page.into_iter().collect();
     app.delete_selected_qso();
-    assert_eq!(app.log_view.recent_qsos.len(), 100);
+    assert_eq!(journal_len(&mut app), 100);
     render_one_frame(&mut app);
 
     assert_eq!(app.log_view.page, 1);
@@ -337,7 +364,7 @@ fn deleting_all_rows_yields_explicit_empty_state() {
     app.delete_selected_qso();
     render_one_frame(&mut app);
 
-    assert_eq!(app.log_view.recent_qsos.len(), 0);
+    assert_eq!(journal_len(&mut app), 0);
     assert_eq!(app.log_view.page, 0);
     assert!(app.log_view.selected_qso_ids.is_empty());
     assert_page_invariants(&app);
@@ -425,7 +452,7 @@ fn filter_and_sort_in_one_transition() {
     app.log_view.sort_asc = false;
     render_one_frame(&mut app);
     assert_page_invariants(&app);
-    assert!(app.log_view.cache.sorted_indices.len() <= 120);
+    assert!(view_total(&app) <= 120);
 }
 
 #[test]
@@ -437,7 +464,7 @@ fn delete_and_render_in_one_transition() {
     let id = current_page_ids(&mut app)[0];
     app.delete_qso_by_id(id);
     render_one_frame(&mut app);
-    assert_eq!(app.log_view.recent_qsos.len(), 119);
+    assert_eq!(journal_len(&mut app), 119);
     assert_page_invariants(&app);
 }
 
@@ -453,7 +480,7 @@ fn import_and_render_in_one_transition() {
     app.import_adif_content(adif, "synthetic.adi");
     render_one_frame(&mut app);
 
-    assert_eq!(app.log_view.recent_qsos.len(), 121);
+    assert_eq!(journal_len(&mut app), 121);
     assert_eq!(app.log_view.page, 2);
     assert_page_invariants(&app);
 }
@@ -470,7 +497,7 @@ fn journal_switch_and_render_in_one_transition() {
     app.switch_active_journal(other);
     render_one_frame(&mut app);
 
-    assert_eq!(app.log_view.recent_qsos.len(), 5);
+    assert_eq!(journal_len(&mut app), 5);
     assert_eq!(app.log_view.page, 0);
     assert_page_invariants(&app);
 }
@@ -488,7 +515,7 @@ fn sync_add_and_render_in_one_transition() {
     app.handle_lan_qso(qso);
     render_one_frame(&mut app);
 
-    assert_eq!(app.log_view.recent_qsos.len(), 11);
+    assert_eq!(journal_len(&mut app), 11);
     assert_page_invariants(&app);
 }
 
@@ -501,11 +528,11 @@ fn undo_restores_rows_and_keeps_range_safe() {
     let id = current_page_ids(&mut app)[0];
     app.delete_qso_by_id(id);
     render_one_frame(&mut app);
-    assert_eq!(app.log_view.recent_qsos.len(), 119);
+    assert_eq!(journal_len(&mut app), 119);
 
     app.perform_undo();
     render_one_frame(&mut app);
-    assert_eq!(app.log_view.recent_qsos.len(), 120);
+    assert_eq!(journal_len(&mut app), 120);
     assert_page_invariants(&app);
 }
 
@@ -613,12 +640,12 @@ fn pages_cover_filtered_result_without_gaps() {
     search(&mut app, "TST0");
     render_one_frame(&mut app);
     let expected: Vec<i64> = app
-        .log_view
-        .cache
-        .sorted_indices
-        .iter()
-        .filter_map(|&index| app.log_view.recent_qsos.get(index).and_then(|qso| qso.id))
-        .collect();
+        .log
+        .result
+        .as_ref()
+        .map(|result| result.ids.clone())
+        .unwrap_or_default();
+    assert_eq!(expected.len(), view_total(&app));
     let mut all_ids = Vec::new();
     for page in 0..window_of(&app).page_count {
         app.log_view.page = page;
@@ -689,7 +716,9 @@ fn fault_injected_sort_column_is_safe() {
 
 #[test]
 fn inconsistent_cache_is_repaired_on_render() {
+    // Wstrzyknięcie usterki w bufor dotyczy silnika ścieżki awaryjnej (`legacy`).
     let mut app = app_with_rows(120);
+    app.set_log_view_mode(splogbook::gui::state::LogViewMode::Legacy);
     app.log_view.page = 1;
     app.log_view.page_size = PAGE_SIZE;
     render_one_frame(&mut app);
@@ -714,7 +743,9 @@ fn nonexistent_selection_id_is_safe() {
 
 #[test]
 fn malformed_optional_row_data_renders() {
+    // Wiersz wstawiany wprost do bufora: silnik ścieżki awaryjnej (`legacy`).
     let mut app = empty_app();
+    app.set_log_view_mode(splogbook::gui::state::LogViewMode::Legacy);
     app.log_view.page_size = PAGE_SIZE;
     app.log_view.recent_qsos = vec![QsoRecord {
         id: Some(1),
@@ -750,10 +781,10 @@ fn duplicate_sync_record_is_ignored_without_panic() {
     let mut app = app_with_rows(10);
     app.log_view.page_size = PAGE_SIZE;
     render_one_frame(&mut app);
-    let duplicate = app.log_view.recent_qsos[0].clone();
+    let duplicate = app.journal_rows()[0].clone();
     app.handle_lan_qso(duplicate);
     render_one_frame(&mut app);
-    assert_eq!(app.log_view.recent_qsos.len(), 10);
+    assert_eq!(journal_len(&mut app), 10);
     assert_page_invariants(&app);
 }
 
@@ -761,13 +792,18 @@ fn duplicate_sync_record_is_ignored_without_panic() {
 fn unicode_filter_matches_and_renders() {
     let mut app = app_with_rows(5);
     app.log_view.page_size = PAGE_SIZE;
-    if let Some(qso) = app.log_view.recent_qsos.first_mut() {
-        qso.name = Some("ŁÓDŹ".to_string());
-    }
-    app.log_view.bump_revision();
+    let mut renamed = app.journal_rows()[0].clone();
+    renamed.name = Some("ŁÓDŹ".to_string());
+    app.services
+        .log_db
+        .lock()
+        .expect("log_db lock")
+        .update_qso(renamed.id.expect("stored id"), &renamed)
+        .expect("rename");
+    app.apply_stored_qso(&renamed);
     search(&mut app, "łódź");
     render_one_frame(&mut app);
-    assert_eq!(app.log_view.cache.sorted_indices.len(), 1);
+    assert_eq!(view_total(&app), 1);
     assert_page_invariants(&app);
 }
 

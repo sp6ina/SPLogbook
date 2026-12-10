@@ -849,6 +849,21 @@ impl AdifEngine {
 
     /// Eksportuje listę łączności do formatu ADIF.
     pub fn export_to_writer<W: Write>(qsos: &[QsoRecord], mut writer: W) -> std::io::Result<()> {
+        let header = ExportHeader::of(qsos);
+        Self::write_adif_header(&mut writer, header.adif_pga, header.adif_qsl_manager)?;
+        for q in qsos {
+            Self::write_adif_record(&mut writer, q)?;
+        }
+        Ok(())
+    }
+
+    /// Nagłówek ADI; flagi mówią, czy któryś rekord ma niepusty `PGA_REF` / `QSL_VIA`
+    /// (pola `USERDEF`). Wspólny dla eksportu z wycinka i strumieniowego (`v1.5.0` #5).
+    pub fn write_adif_header<W: Write>(
+        mut writer: W,
+        has_pga: bool,
+        has_qsl_manager: bool,
+    ) -> std::io::Result<()> {
         writeln!(writer, "SPLogbook ADIF {ADIF_VERSION} Export")?;
         writeln!(writer, "<ADIF_VER:{}>{}", ADIF_VERSION.len(), ADIF_VERSION)?;
         writeln!(writer, "<PROGRAMID:9>SPLogbook")?;
@@ -859,41 +874,34 @@ impl AdifEngine {
             env!("CARGO_PKG_VERSION")
         )?;
         let mut userdef_idx = 1usize;
-        if qsos
-            .iter()
-            .any(|q| q.pga_ref.as_deref().is_some_and(|v| !v.is_empty()))
-        {
+        if has_pga {
             writeln!(writer, "<USERDEF{userdef_idx}:7:S>PGA_REF")?;
             userdef_idx += 1;
         }
-        if qsos
-            .iter()
-            .any(|q| q.qsl_manager.as_deref().is_some_and(|v| !v.is_empty()))
-        {
+        if has_qsl_manager {
             writeln!(writer, "<USERDEF{userdef_idx}:15:S>QSL_VIA_MANAGER")?;
         }
-        writeln!(writer, "<EOH>")?;
+        writeln!(writer, "<EOH>")
+    }
 
-        for q in qsos {
-            let fields = Self::qso_fields(q);
-            for (tag, val) in &fields {
+    /// Jeden rekord ADI zakończony `<EOR>`.
+    pub fn write_adif_record<W: Write>(mut writer: W, q: &QsoRecord) -> std::io::Result<()> {
+        let fields = Self::qso_fields(q);
+        for (tag, val) in &fields {
+            Self::write_field(&mut writer, tag, val)?;
+        }
+        for (tag, val) in &q.extra_fields {
+            let is_valid_tag =
+                !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            if is_valid_tag
+                && !fields
+                    .iter()
+                    .any(|(known, _)| known.eq_ignore_ascii_case(tag))
+            {
                 Self::write_field(&mut writer, tag, val)?;
             }
-            for (tag, val) in &q.extra_fields {
-                let is_valid_tag =
-                    !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-                if is_valid_tag
-                    && !fields
-                        .iter()
-                        .any(|(known, _)| known.eq_ignore_ascii_case(tag))
-                {
-                    Self::write_field(&mut writer, tag, val)?;
-                }
-            }
-            writeln!(writer, "<EOR>")?;
         }
-
-        Ok(())
+        writeln!(writer, "<EOR>")
     }
 
     /// Zwraca uporządkowaną listę pól ADIF rekordu QSO jako pary `(nazwa, wartość)`.
@@ -1202,6 +1210,20 @@ impl AdifEngine {
         qsos: &[QsoRecord],
         mut writer: W,
     ) -> std::io::Result<()> {
+        let header = ExportHeader::of(qsos);
+        Self::write_adx_header(&mut writer, header.adx_pga, header.adx_qsl_manager)?;
+        for q in qsos {
+            Self::write_adx_record(&mut writer, q)?;
+        }
+        Self::write_adx_footer(&mut writer)
+    }
+
+    /// Nagłówek ADX do `<RECORDS>` włącznie; flagi: któryś rekord ma `PGA_REF` / `QSL_VIA`.
+    pub fn write_adx_header<W: Write>(
+        mut writer: W,
+        has_pga: bool,
+        has_qsl_mgr: bool,
+    ) -> std::io::Result<()> {
         writeln!(writer, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>")?;
         writeln!(writer, "<ADX>")?;
         writeln!(writer, "  <HEADER>")?;
@@ -1212,8 +1234,6 @@ impl AdifEngine {
             "    <PROGRAMVERSION>{}</PROGRAMVERSION>",
             env!("CARGO_PKG_VERSION")
         )?;
-        let has_pga = qsos.iter().any(|q| q.pga_ref.is_some());
-        let has_qsl_mgr = qsos.iter().any(|q| q.qsl_manager.is_some());
         if has_pga || has_qsl_mgr {
             writeln!(writer, "    <USERDEFS>")?;
             let mut field_id = 1usize;
@@ -1233,38 +1253,41 @@ impl AdifEngine {
             writeln!(writer, "    </USERDEFS>")?;
         }
         writeln!(writer, "  </HEADER>")?;
-        writeln!(writer, "  <RECORDS>")?;
+        writeln!(writer, "  <RECORDS>")
+    }
 
-        for q in qsos {
-            writeln!(writer, "    <RECORD>")?;
-            let fields = Self::qso_fields(q);
-            for (tag, val) in &fields {
-                if *tag == "PGA_REF" || *tag == "QSL_VIA_MANAGER" {
-                    writeln!(
-                        writer,
-                        "      <USERDEF FIELDNAME=\"{tag}\">{}</USERDEF>",
-                        xml_escape(val)
-                    )?;
-                } else {
-                    Self::write_xml_field(&mut writer, tag, val)?;
-                }
+    /// Jeden rekord ADX.
+    pub fn write_adx_record<W: Write>(mut writer: W, q: &QsoRecord) -> std::io::Result<()> {
+        writeln!(writer, "    <RECORD>")?;
+        let fields = Self::qso_fields(q);
+        for (tag, val) in &fields {
+            if *tag == "PGA_REF" || *tag == "QSL_VIA_MANAGER" {
+                writeln!(
+                    writer,
+                    "      <USERDEF FIELDNAME=\"{tag}\">{}</USERDEF>",
+                    xml_escape(val)
+                )?;
+            } else {
+                Self::write_xml_field(&mut writer, tag, val)?;
             }
-            // M-01: pola bez własnej kolumny (`qso_extra`), jak w eksporcie ADI.
-            for (tag, val) in &q.extra_fields {
-                if !fields
-                    .iter()
-                    .any(|(known, _)| known.eq_ignore_ascii_case(tag))
-                {
-                    Self::write_xml_extra_field(&mut writer, tag, val)?;
-                }
-            }
-            writeln!(writer, "    </RECORD>")?;
         }
-
-        writeln!(writer, "  </RECORDS>")?;
-        writeln!(writer, "</ADX>")?;
-
+        // M-01: pola bez własnej kolumny (`qso_extra`), jak w eksporcie ADI.
+        for (tag, val) in &q.extra_fields {
+            if !fields
+                .iter()
+                .any(|(known, _)| known.eq_ignore_ascii_case(tag))
+            {
+                Self::write_xml_extra_field(&mut writer, tag, val)?;
+            }
+        }
+        writeln!(writer, "    </RECORD>")?;
         Ok(())
+    }
+
+    /// Zamknięcie dokumentu ADX.
+    pub fn write_adx_footer<W: Write>(mut writer: W) -> std::io::Result<()> {
+        writeln!(writer, "  </RECORDS>")?;
+        writeln!(writer, "</ADX>")
     }
 }
 
@@ -1362,6 +1385,40 @@ pub fn parse_adif_with_mode(content: &str, mode: AdifParseMode) -> AdifImportRes
 pub fn parse_adif_with_report(content: &str) -> AdifImportResult {
     parse_adif_with_mode(content, AdifParseMode::Compatibility)
 }
+/// Flagi nagłówków eksportu (pola `USERDEF`), zbierane rekord po rekordzie — także w eksporcie
+/// strumieniowym (`v1.5.0` #5), który liczy je pierwszym przebiegiem po dzienniku.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExportHeader {
+    /// ADI: któryś rekord ma niepusty `PGA_REF`.
+    pub adif_pga: bool,
+    /// ADI: któryś rekord ma niepusty menedżer QSL.
+    pub adif_qsl_manager: bool,
+    /// ADX: któryś rekord ma `PGA_REF` (także pusty).
+    pub adx_pga: bool,
+    /// ADX: któryś rekord ma menedżera QSL (także pustego).
+    pub adx_qsl_manager: bool,
+}
+
+impl ExportHeader {
+    /// Uwzględnia jeden rekord.
+    pub fn add(&mut self, q: &QsoRecord) {
+        self.adif_pga |= q.pga_ref.as_deref().is_some_and(|v| !v.is_empty());
+        self.adif_qsl_manager |= q.qsl_manager.as_deref().is_some_and(|v| !v.is_empty());
+        self.adx_pga |= q.pga_ref.is_some();
+        self.adx_qsl_manager |= q.qsl_manager.is_some();
+    }
+
+    /// Flagi dla wycinka rekordów.
+    #[must_use]
+    pub fn of(qsos: &[QsoRecord]) -> Self {
+        let mut header = Self::default();
+        for q in qsos {
+            header.add(q);
+        }
+        header
+    }
+}
+
 pub fn export_adif(qsos: &[QsoRecord], _prog: &str, _call: &str) -> String {
     let mut buffer = Vec::new();
     let _ = AdifEngine::export_to_writer(qsos, &mut buffer);

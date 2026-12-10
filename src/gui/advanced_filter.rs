@@ -67,6 +67,30 @@ impl AdvancedFilterDialog {
         }
     }
 
+    /// Wynik zastosowania filtra (liczba dopasowań albo błąd zapytania).
+    pub fn report_filter_result(
+        &mut self,
+        result: &Result<usize, crate::core::database::DbError>,
+        lang: Language,
+    ) {
+        match result {
+            Ok(count) => {
+                self.filtered_count = *count;
+                self.is_filtered_active = true;
+                self.status_message = Some(
+                    Msg::new(key::FILTER_MATCHES_FOUND)
+                        .arg("count", self.filtered_count)
+                        .text(lang),
+                );
+            }
+            Err(e) => {
+                log::warn!("Advanced filter query failed: {e}");
+                self.status_message =
+                    Some(Msg::new(key::EXPORT_ERR_READ_LOG).arg("err", e).text(lang));
+            }
+        }
+    }
+
     /// Rysuje okno; baza jest blokowana tylko na czas zapytania, nigdy podczas rysowania ani
     /// systemowego okna wyboru pliku (H-12).
     pub fn render(
@@ -76,7 +100,7 @@ impl AdvancedFilterDialog {
         active_journal_id: Option<&str>,
         my_callsign: &str,
         lang: Language,
-        on_filter_applied: &mut dyn FnMut(Vec<QsoRecord>),
+        on_filter_applied: &mut dyn FnMut(AdvancedQsoFilter),
         on_filter_cleared: &mut dyn FnMut(),
     ) {
         if !self.is_open {
@@ -172,29 +196,9 @@ impl AdvancedFilterDialog {
                         .button(format!("🔎 {}", tr(key::FILTER_APPLY_BTN, lang)))
                         .clicked()
                     {
-                        let filter = self.build_filter(active_journal_id);
-                        let found = db
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .search_qsos_advanced(&filter);
-                        match found {
-                            Ok(qsos) => {
-                                self.filtered_count = qsos.len();
-                                self.is_filtered_active = true;
-                                self.status_message = Some(
-                                    Msg::new(key::FILTER_MATCHES_FOUND)
-                                        .arg("count", self.filtered_count)
-                                        .text(lang),
-                                );
-                                on_filter_applied(qsos);
-                            }
-                            Err(e) => {
-                                log::warn!("Advanced filter query failed: {e}");
-                                self.status_message = Some(
-                                    Msg::new(key::EXPORT_ERR_READ_LOG).arg("err", e).text(lang),
-                                );
-                            }
-                        }
+                        // `v1.5.0` #5 (O6): filtr liczy silnik widoku na `LogIndex`; wynik
+                        // (liczbę dopasowań) podaje `report_filter_result`.
+                        on_filter_applied(self.build_filter(active_journal_id));
                     }
 
                     if ui

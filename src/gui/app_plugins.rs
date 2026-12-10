@@ -75,7 +75,7 @@ impl SpLogApp {
             rotor_azimuth_bits: self.cat.rotor_state.azimuth_deg.to_bits(),
             rotor_elevation_bits: self.cat.rotor_state.elevation_deg.to_bits(),
             my_call: &self.config.station.callsign,
-            qso_count: self.log_view.qso_numbers.len(),
+            qso_count: self.journal_len(),
             awards,
             callsign: &self.entry.callsign,
             band: &self.entry.band,

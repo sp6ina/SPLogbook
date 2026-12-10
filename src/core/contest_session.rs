@@ -244,6 +244,19 @@ impl ContestSession {
         at >= self.started_at - 60 && self.ended_at.is_none_or(|end| at <= end)
     }
 
+    /// Okno `chrono_utc` (sekundy UTC) obejmujące każde QSO, które może przyjąć
+    /// [`Self::contains`], z zapasem dwóch dób; kandydaci z tego okna (i z `chrono_utc = NULL`)
+    /// są potem filtrowani dokładnie (`v1.5.0` #5: bez wczytywania całego dziennika).
+    #[must_use]
+    pub fn chrono_window(&self) -> (i64, i64) {
+        const MARGIN: i64 = 2 * 86_400;
+        (
+            self.started_at.saturating_sub(60 + MARGIN),
+            self.ended_at
+                .map_or(i64::MAX, |end| end.saturating_add(MARGIN)),
+        )
+    }
+
     /// QSO sesji z dziennika (dowolna kolejność wejściowa, wynik w tej samej kolejności).
     pub fn qsos(&self, journal: &[QsoRecord]) -> Vec<QsoRecord> {
         journal

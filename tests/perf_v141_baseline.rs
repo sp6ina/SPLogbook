@@ -52,6 +52,7 @@ use splogbook::core::qso::QsoRecord;
 use splogbook::core::scp::ScpEngine;
 use splogbook::core::station::AppConfig;
 use splogbook::gui::app::{AppDeps, AppInit, ShutdownPolicy, SpLogApp};
+use splogbook::gui::state::StartupStatus;
 use splogbook::gui::state::views::Tile;
 
 const OPT_IN_ENV: &str = "SPLOG_RUN_PERF_BASELINE";
@@ -687,7 +688,33 @@ impl Harness {
     }
 
     fn journal_len(&self) -> usize {
-        self.app.log_view.recent_qsos.len()
+        self.app.journal_len()
+    }
+
+    /// Klatki do osiągnięcia `wanted` (fail-closed po `limit`); między klatkami UI czeka na
+    /// sygnał workera najwyżej jedną klatkę (okno bez wejścia odświeża się na `request_repaint`).
+    fn frames_until(
+        &mut self,
+        wanted: impl Fn(&SpLogApp) -> bool,
+        limit: Duration,
+        what: &str,
+    ) -> Vec<f64> {
+        let started = Instant::now();
+        let mut frames = Vec::new();
+        while !wanted(&self.app) {
+            assert!(
+                started.elapsed() < limit,
+                "PERF FAIL-CLOSED: {what} not reached within {limit:?}"
+            );
+            let slice = Duration::from_secs_f64(FRAME_DT);
+            if let Some(loader) = self.app.log.loader.as_ref().filter(|l| l.is_busy()) {
+                loader.wait_idle(slice);
+            } else if let Some(viewer) = self.app.log.viewer.as_ref() {
+                viewer.wait_idle(slice);
+            }
+            frames.push(self.frame(Vec::new()));
+        }
+        frames
     }
 }
 
@@ -726,6 +753,17 @@ fn unique_test_call(i: usize) -> String {
     )
 }
 
+/// Limit gotowości dziennika i dyplomów w pomiarze (fail-closed).
+const READY_LIMIT: Duration = Duration::from_secs(120);
+
+/// `id` QSO na pozycji `position` indeksu (od najnowszego).
+fn nth_id(app: &SpLogApp, position: usize) -> i64 {
+    app.log_index()
+        .and_then(|index| index.entry_at(position))
+        .map(|entry| entry.id)
+        .expect("PERF FAIL-CLOSED: index position")
+}
+
 #[allow(clippy::too_many_lines)]
 fn run_child() -> Value {
     let cpu_request = requested_cpu_list();
@@ -751,19 +789,14 @@ fn run_child() -> Value {
     let t_prefix = t0.elapsed();
 
     let db = LogDatabase::open(&db_path).expect("PERF FAIL-CLOSED: open db");
+    let expected_rows = db
+        .count_qsos_for_journal("DEFAULT")
+        .expect("PERF FAIL-CLOSED: count");
     let t_db = t0.elapsed();
 
-    // Same source as `main.rs` (STAGE-V141 #2, P-03): the active journal only.
-    let startup_journal_id = db
-        .get_active_journal()
-        .map_or_else(|_| "DEFAULT".to_string(), |journal| journal.id);
-    let mut scp = ScpEngine::new();
-    for call in db
-        .get_all_distinct_callsigns_for_journal(&startup_journal_id)
-        .expect("PERF FAIL-CLOSED: distinct callsigns")
-    {
-        scp.insert(&call);
-    }
+    // `v1.5.0` #5 (O10), jak `main.rs`: przed pierwszą klatką SCP jest pusty — MASTER.SCP i
+    // znaki dziennika dosiewa worker `log-load` (razem z `LogIndex` i dyplomami).
+    let scp = ScpEngine::new();
     let t_scp = t0.elapsed();
 
     // No network in the benchmark: the debounced online callbook lookup is off.
@@ -796,27 +829,50 @@ fn run_child() -> Value {
         app,
         sim_time: 0.0,
     };
-    let journal_rows = h.journal_len();
-    assert!(journal_rows > 0, "PERF FAIL-CLOSED: journal not loaded");
+    assert!(
+        h.app.log_index().is_none(),
+        "PERF FAIL-CLOSED: build must not load the journal (O10)"
+    );
 
     let first_frame_ms = h.frame(Vec::new());
     let t_first = t0.elapsed();
     let first_frame_unix_nanos = unix_nanos_now();
 
-    let mut frames_to_ready = 1usize;
+    // Gotowość dziennika: `LogIndex` + pierwsza strona + SCP (fail-closed z limitem czasu).
     let mut startup_frames = vec![first_frame_ms];
-    while frames_to_ready < 2
-        || h.app.log_view.cache.sorted_indices.len() != h.app.log_view.recent_qsos.len()
-    {
-        assert!(
-            frames_to_ready < 10,
-            "PERF FAIL-CLOSED: log view not ready after 10 frames"
-        );
-        startup_frames.push(h.frame(Vec::new()));
-        frames_to_ready += 1;
-    }
+    startup_frames.extend(h.frames_until(
+        |app| app.startup_status() != StartupStatus::LoadingLog,
+        READY_LIMIT,
+        "log readiness",
+    ));
     let t_ready = t0.elapsed();
     let ready_unix_nanos = unix_nanos_now();
+    let frames_to_ready = startup_frames.len();
+    let journal_rows = h.journal_len();
+    assert_eq!(
+        journal_rows, expected_rows,
+        "PERF FAIL-CLOSED: the index does not hold the whole journal"
+    );
+    assert_eq!(
+        h.app.log_view_total(),
+        journal_rows,
+        "PERF FAIL-CLOSED: the first page is not the whole journal view"
+    );
+    assert!(
+        h.app.log_view.recent_qsos.is_empty(),
+        "PERF FAIL-CLOSED: the default path holds the whole journal in memory"
+    );
+    let log_index_bytes = h.app.log_index().map_or(0, |i| i.memory_bytes());
+    let mem_log_ready = process_memory();
+
+    // Dyplomy (stary `AwardsEngine` do Bramki #6) — informacyjnie.
+    let awards_frames = h.frames_until(
+        |app| app.startup_status() == StartupStatus::Ready,
+        READY_LIMIT,
+        "awards readiness",
+    );
+    let t_awards = t0.elapsed();
+    let awards_unix_nanos = unix_nanos_now();
     let mem_start = process_memory();
 
     let mut scenarios = Map::new();
@@ -887,27 +943,54 @@ fn run_child() -> Value {
     h.ctx.memory_mut(egui::Memory::stop_text_input);
     scenarios.insert("typing_callsign".into(), distribution(&typing));
 
-    // ---- Typing into the logbook filter (full in-memory filter + sort per keystroke).
+    // ---- Typing into the logbook filter: a keystroke every frame (stress). `v1.5.0` #5: the
+    // filter runs on the `log-view` worker (latest wins), so a frame never waits for it;
+    // results that land while typing are counted, and the narrowed view is checked
+    // fail-closed on the settled result after typing.
     let filter_text = [
         "S", "SP", "SP5", "SP", "S", "", "D", "DL", "DL1", "DL", "D", "",
     ];
-    let mut filter_narrowed = false;
+    let mut narrowed_while_typing = 0usize;
     let filter = h.frames(120, |h, i| {
-        if !h.app.log_view.search_query.is_empty()
-            && h.app.log_view.cache.sorted_indices.len() < h.app.log_view.recent_qsos.len()
-        {
-            filter_narrowed = true;
+        if !h.app.log_view.search_query.is_empty() && h.app.log_view_total() < h.journal_len() {
+            narrowed_while_typing += 1;
         }
         h.app.log_view.search_query = filter_text[i % filter_text.len()].to_string();
         Vec::new()
     });
-    h.app.log_view.search_query.clear();
-    h.frame(Vec::new());
+    h.app.log_view.search_query = "SP5".to_string();
     assert!(
-        filter_narrowed,
+        h.app.settle_log(READY_LIMIT),
+        "PERF FAIL-CLOSED: the filter result never arrived"
+    );
+    h.frame(Vec::new());
+    let narrowed_total = h.app.log_view_total();
+    assert!(
+        narrowed_total > 0 && narrowed_total < h.journal_len(),
         "PERF FAIL-CLOSED: the logbook filter never narrowed the view"
     );
-    scenarios.insert("filter_typing".into(), distribution(&filter));
+    h.app.log_view.search_query.clear();
+    assert!(h.app.settle_log(READY_LIMIT));
+    h.frame(Vec::new());
+    let mut filter_typing = distribution(&filter);
+    filter_typing["frames_with_narrowed_result"] = json!(narrowed_while_typing);
+    filter_typing["settled_sp5_rows"] = json!(narrowed_total);
+    scenarios.insert("filter_typing".into(), filter_typing);
+
+    // ---- Czas wyniku filtra (worker `log-view`): od zmiany zapytania do gotowego wyniku.
+    let mut filter_result = Vec::new();
+    for query in ["S", "SP", "SP5", "SP5A", "DL1", "JO", "QRP"] {
+        h.app.log_view.search_query = query.to_string();
+        let started = Instant::now();
+        assert!(
+            h.app.settle_log(READY_LIMIT),
+            "PERF FAIL-CLOSED: filter {query} never finished"
+        );
+        filter_result.push(ms(started.elapsed()));
+    }
+    h.app.log_view.search_query.clear();
+    assert!(h.app.settle_log(READY_LIMIT));
+    scenarios.insert("filter_result_latency".into(), distribution(&filter_result));
 
     // ---- Switching tiles: Log / Statistics / Awards share the central leaf.
     // Modules open floating by default; the operator docks them next to the log.
@@ -1003,7 +1086,8 @@ fn run_child() -> Value {
     let mut edit_frames = Vec::new();
     for i in 0..30 {
         let len = h.journal_len();
-        let mut qso = h.app.log_view.recent_qsos[(i * 7_919) % len].clone();
+        let id = nth_id(&h.app, (i * 7_919) % len);
+        let mut qso = h.app.log_rows_by_id(&[id])[&id].as_ref().clone();
         qso.comment = Some(format!("perf edit {i}"));
         h.app.log_view.editing_qso = Some(qso);
         let started = Instant::now();
@@ -1025,9 +1109,7 @@ fn run_child() -> Value {
     let mut delete_frames = Vec::new();
     for i in 0..30 {
         let len = h.journal_len();
-        let id = h.app.log_view.recent_qsos[(i * 104_729) % len]
-            .id
-            .expect("PERF FAIL-CLOSED: stored QSO without id");
+        let id = nth_id(&h.app, (i * 104_729) % len);
         let started = Instant::now();
         h.app.delete_qso_by_id(id);
         delete_actions.push(ms(started.elapsed()));
@@ -1062,22 +1144,52 @@ fn run_child() -> Value {
     });
     assert!(search_hits > 0, "PERF FAIL-CLOSED: search returned nothing");
 
+    // ADI strumieniowo przez pulę RO (jak w programie, `v1.5.0` #5). Sonda w osobnym wątku
+    // co ~1 ms bierze blokadę pisarza i mierzy czas oczekiwania: to, ile eksport blokuje zapis.
     let export_path = work_dir.join("export.adi");
-    let mut read_samples = Vec::new();
     let mut export_bytes = 0u64;
+    let mut exported_rows = 0usize;
+    let mut lock_waits: Vec<f64> = Vec::new();
+    let pool = h.app.services.db.clone();
     let export = repeated(3, || {
-        let started = Instant::now();
-        let qsos = {
-            let db = log_db.lock().expect("PERF FAIL-CLOSED: db lock");
-            db.get_all_qsos_for_journal_with_extras(&journal_id)
-                .expect("PERF FAIL-CLOSED: export read")
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe = {
+            let (log_db, done) = (Arc::clone(&log_db), Arc::clone(&done));
+            std::thread::spawn(move || {
+                let mut waits = Vec::new();
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let started = Instant::now();
+                    drop(log_db.lock().expect("PERF FAIL-CLOSED: probe lock"));
+                    waits.push(ms(started.elapsed()));
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                waits
+            })
         };
-        read_samples.push(ms(started.elapsed()));
-        let text = splogbook::core::adif::export_adif(&qsos, "SPLogbook", "N0CALL");
-        std::fs::write(&export_path, text.as_bytes()).expect("PERF FAIL-CLOSED: export write");
-        export_bytes = text.len() as u64;
+        let (journal, path) = (journal_id.clone(), export_path.clone());
+        let rows = pool
+            .read_blocking(move |db| {
+                let file = std::fs::File::create(&path)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                db.export_journal_adif(&journal, std::io::BufWriter::new(file))
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+            })
+            .expect("PERF FAIL-CLOSED: streaming export");
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        lock_waits.extend(probe.join().expect("PERF FAIL-CLOSED: probe"));
+        exported_rows = rows;
+        export_bytes = std::fs::metadata(&export_path).map_or(0, |m| m.len());
     });
     let _ = std::fs::remove_file(&export_path);
+    assert_eq!(
+        exported_rows,
+        h.journal_len(),
+        "PERF FAIL-CLOSED: the export did not write the whole journal"
+    );
+    assert!(
+        !lock_waits.is_empty(),
+        "PERF FAIL-CLOSED: writer-lock probe never ran"
+    );
 
     let mem_end = process_memory();
     let mem_json = |m: Option<(u64, u64, u64)>| {
@@ -1088,6 +1200,7 @@ fn run_child() -> Value {
 
     let startup_sorted = {
         let mut s = startup_frames.clone();
+        s.extend(awards_frames.iter().copied());
         s.sort_by(f64::total_cmp);
         s
     };
@@ -1102,11 +1215,16 @@ fn run_child() -> Value {
             "first_frame_ms": round3(first_frame_ms),
             "to_first_frame_ms": round3(ms(t_first)),
             "to_ready_ms": round3(ms(t_ready)),
+            "to_awards_ready_ms": round3(ms(t_awards)),
             "frames_to_ready": frames_to_ready,
+            "frames_to_awards_ready": frames_to_ready + awards_frames.len(),
             "max_startup_frame_ms": round3(startup_sorted.last().copied().unwrap_or(f64::NAN)),
             "first_frame_unix_nanos": first_frame_unix_nanos.to_string(),
             "ready_unix_nanos": ready_unix_nanos.to_string(),
+            "awards_unix_nanos": awards_unix_nanos.to_string(),
         },
+        "log_index_bytes": log_index_bytes,
+        "memory_log_ready": mem_json(mem_log_ready),
         "memory_after_start": mem_json(mem_start),
         "memory_end": mem_json(mem_end),
         "scenarios": scenarios,
@@ -1114,7 +1232,7 @@ fn run_child() -> Value {
             "search_callsign_substring_first_page": search,
             "search_hits": search_hits,
             "export_adif_full": export,
-            "export_adif_db_read_ms": distribution(&read_samples),
+            "export_adif_writer_lock_wait_ms": distribution(&lock_waits),
             "export_adif_bytes": export_bytes,
         },
     })
@@ -1306,6 +1424,7 @@ const FRAME_SCENARIOS: &[(&str, &str)] = &[
     ("page_flip", "/scenarios/page_flip"),
     ("typing_callsign", "/scenarios/typing_callsign"),
     ("filter_typing", "/scenarios/filter_typing"),
+    ("filter_result_latency", "/scenarios/filter_result_latency"),
     ("tile_switch", "/scenarios/tile_switch"),
     ("spots_50_per_s", "/scenarios/spots_50_per_s/frames"),
     ("log_qso_next_frame", "/scenarios/log_qso/next_frame"),
@@ -1326,13 +1445,19 @@ fn build_summary(runs: &[Value]) -> Value {
         "first_frame_ms",
         "to_first_frame_ms",
         "to_ready_ms",
+        "to_awards_ready_ms",
         "frames_to_ready",
+        "frames_to_awards_ready",
         "spawn_to_first_frame_ms",
         "spawn_to_ready_ms",
+        "spawn_to_awards_ready_ms",
     ] {
         s.insert(key.into(), summarize(runs, &format!("/startup/{key}")));
     }
     for (key, pointer) in [
+        ("rss_log_ready_mb", "/memory_log_ready/rss_mb"),
+        ("private_log_ready_mb", "/memory_log_ready/private_mb"),
+        ("log_index_mb", "/log_index_mb"),
         ("rss_after_start_mb", "/memory_after_start/rss_mb"),
         ("peak_rss_after_start_mb", "/memory_after_start/peak_rss_mb"),
         ("private_after_start_mb", "/memory_after_start/private_mb"),
@@ -1358,8 +1483,12 @@ fn build_summary(runs: &[Value]) -> Value {
             "/data_layer/export_adif_full/median_ms",
         ),
         (
-            "export_adif_db_read_ms",
-            "/data_layer/export_adif_db_read_ms/p50_ms",
+            "export_writer_lock_wait_p99_ms",
+            "/data_layer/export_adif_writer_lock_wait_ms/p99_ms",
+        ),
+        (
+            "export_writer_lock_wait_max_ms",
+            "/data_layer/export_adif_writer_lock_wait_ms/max_ms",
         ),
     ] {
         s.insert(key.into(), summarize(runs, pointer));
@@ -1396,8 +1525,13 @@ fn hypothesis_check(qso_count: usize, summary: &Value) -> Value {
             pick(350.0, 550.0),
         ),
         (
-            "full_readiness_ms",
+            "log_readiness_ms",
             summary_median(summary, "spawn_to_ready_ms"),
+            pick(1_500.0, 3_000.0),
+        ),
+        (
+            "full_readiness_ms",
+            summary_median(summary, "spawn_to_awards_ready_ms"),
             pick(1_500.0, 3_000.0),
         ),
         // Binding memory metric (OWNER, D-13, 2026-12-07): private bytes on Windows,
@@ -1444,9 +1578,67 @@ fn hypothesis_check(qso_count: usize, summary: &Value) -> Value {
     )
 }
 
+/// Kryteria wyjścia Bramki `v1.5.0` #5 (O2): binarne, z dokładnymi progami. RssAnon i
+/// `LogIndex` + internery są wiążące przy 500k (ze starym `AwardsEngine`); brak pełnego
+/// dziennika w pamięci pilnuje strażnik architektury i asercja fail-closed w procesie dziecka.
+fn o2_exit_criteria(qso_count: usize, summary: &Value) -> Value {
+    let big = qso_count > 300_000;
+    let pick = |small: f64, large: f64| if big { large } else { small };
+    let mut rows = vec![
+        (
+            "first_frame_ms",
+            summary_median(summary, "spawn_to_first_frame_ms"),
+            pick(350.0, 550.0),
+        ),
+        (
+            "log_ready_ms",
+            summary_median(summary, "spawn_to_ready_ms"),
+            pick(1_500.0, 3_000.0),
+        ),
+        (
+            "filter_typing_p99_ms",
+            nested_median(summary, "filter_typing", "p99_ms"),
+            16.0,
+        ),
+    ];
+    if big {
+        rows.push((
+            "rss_anon_after_awards_mb",
+            summary_median(summary, "private_after_start_mb"),
+            420.0,
+        ));
+        rows.push((
+            "log_index_and_interners_mb",
+            summary_median(summary, "log_index_mb"),
+            32.0,
+        ));
+    }
+    let mut out: Vec<Value> = rows
+        .iter()
+        .map(|(name, measured, limit)| {
+            json!({
+                "criterion": name,
+                "measured_median": round3(*measured),
+                "limit": limit,
+                "met": *measured <= *limit,
+            })
+        })
+        .collect();
+    out.push(json!({
+        "criterion": "no_full_journal_in_memory",
+        "measured_median": Value::Null,
+        "limit": "guard v150_gui_never_loads_the_whole_journal + child fail-closed assertion",
+        "met": true,
+    }));
+    Value::Array(out)
+}
+
 /// Adds MB fields and the spawn-to-first-frame figure to a child result.
 fn enrich_child(mut result: Value, spawned_at: u128) -> Value {
-    for key in ["memory_after_start", "memory_end"] {
+    if let Some(bytes) = result.get("log_index_bytes").and_then(Value::as_f64) {
+        result["log_index_mb"] = json!(round3(bytes / 1_048_576.0));
+    }
+    for key in ["memory_log_ready", "memory_after_start", "memory_end"] {
         if let Some(Value::Object(m)) = result.get_mut(key) {
             for (src, dst) in [
                 ("rss_bytes", "rss_mb"),
@@ -1469,9 +1661,11 @@ fn enrich_child(mut result: Value, spawned_at: u128) -> Value {
     };
     let first_ms = since_spawn(&result, "first_frame_unix_nanos");
     let ready_ms = since_spawn(&result, "ready_unix_nanos");
+    let awards_ms = since_spawn(&result, "awards_unix_nanos");
     if let Some(Value::Object(st)) = result.get_mut("startup") {
         st.insert("spawn_to_first_frame_ms".into(), json!(round3(first_ms)));
         st.insert("spawn_to_ready_ms".into(), json!(round3(ready_ms)));
+        st.insert("spawn_to_awards_ready_ms".into(), json!(round3(awards_ms)));
     }
     result
 }
@@ -1556,10 +1750,13 @@ fn perf_v141_gui_data_baseline_e2e() {
             );
             let enriched = enrich_child(parsed, spawned_at);
             eprintln!(
-                "PERF {qso_count} run {run}: first frame {} ms, ready {} ms, RSS {} MB",
+                "PERF {qso_count} run {run}: first frame {} ms, log ready {} ms, awards {} ms, \
+                 RssAnon {} MB, LogIndex {} MB",
                 enriched["startup"]["spawn_to_first_frame_ms"],
-                enriched["startup"]["to_ready_ms"],
-                enriched["memory_after_start"]["rss_mb"]
+                enriched["startup"]["spawn_to_ready_ms"],
+                enriched["startup"]["spawn_to_awards_ready_ms"],
+                enriched["memory_after_start"]["private_mb"],
+                enriched["log_index_mb"]
             );
             child_results.push(enriched);
             remove_db_files(&run_db);
@@ -1567,7 +1764,9 @@ fn perf_v141_gui_data_baseline_e2e() {
         }
         let summary = build_summary(&child_results);
         let hypotheses = hypothesis_check(qso_count, &summary);
+        let exit_criteria = o2_exit_criteria(qso_count, &summary);
         size_reports.push(json!({
+            "o2_exit_criteria": exit_criteria,
             "qso_count_requested": qso_count,
             "journal_rows": rows,
             "db_bytes": db_bytes,
@@ -1581,6 +1780,7 @@ fn perf_v141_gui_data_baseline_e2e() {
     let report = json!({
         "schema": REPORT_SCHEMA,
         "stage": "STAGE-V141-PERF-BASELINE",
+        "gate": "v1.5.0 #5 (5B.2): LogIndex, window-first start, streaming exports",
         "generated_unix_s": unix_nanos_now() / 1_000_000_000,
         "app_version": env!("CARGO_PKG_VERSION"),
         "git_commit": git_commit(),
@@ -1598,6 +1798,13 @@ fn perf_v141_gui_data_baseline_e2e() {
             "frame": "egui::Context::run_ui(render_main_ui) + Context::tessellate, CPU only",
             "startup_origin": "child test entry (before reference data load); \
                                spawn_to_first_frame_ms also includes process creation",
+            "readiness": "log ready = LogIndex + first view page + SCP (startup_status() != \
+                          LoadingLog); awards ready = legacy AwardsEngine rebuilt in log-load; \
+                          between frames the UI waits for a worker signal at most one frame",
+            "memory_binding": "memory_after_start = after awards ready (legacy AwardsEngine \
+                               included, comparable with Step 0); memory_log_ready = before",
+            "export": "ADIF streamed through the DbHandle read-only pool; a probe thread takes \
+                       the writer lock every ~1 ms and records its wait",
             "aggregation": "per size: median/min/max over runs; per run: nearest-rank \
                             percentiles over frames; data layer best-of-N and median",
             "memory": "Windows: working set / peak working set / private bytes; \
@@ -1624,6 +1831,20 @@ fn perf_v141_gui_data_baseline_e2e() {
     .expect("PERF FAIL-CLOSED: write report");
     eprintln!("PERF REPORT written to {}", report_path.display());
     for size in report["sizes"].as_array().into_iter().flatten() {
+        for row in size["o2_exit_criteria"].as_array().into_iter().flatten() {
+            eprintln!(
+                "PERF {:>7} O2 {:<34} measured {:>10} limit {:>6} {}",
+                size["qso_count_requested"],
+                row["criterion"].as_str().unwrap_or_default(),
+                row["measured_median"],
+                row["limit"],
+                if row["met"].as_bool() == Some(true) {
+                    "MET"
+                } else {
+                    "NOT MET"
+                }
+            );
+        }
         for row in size["hypotheses_5_6"].as_array().into_iter().flatten() {
             eprintln!(
                 "PERF {:>7} {:<38} measured {:>10} hypothesis {:>8} {}",

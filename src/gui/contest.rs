@@ -251,7 +251,7 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         profile_id: app.config.active_profile_id.clone(),
         log_identity: app.active_journal.id.clone(),
         log_revision: app.log_view.log_revision,
-        journal_qso_count: app.log_view.qso_numbers.len(),
+        journal_qso_count: app.journal_len(),
         contest_name: app.contest.name.clone(),
         custom_contests_len: app.config.custom_contests.len(),
         my_dxcc,
@@ -266,28 +266,24 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
     let cache_hit = app.contest.cache.key.as_ref() == Some(&current_key);
     if !cache_hit {
-        // The log buffer already holds the whole journal; only an advanced-filter view needs
-        // the untruncated journal from the database.
-        let full_journal_qsos = if app.log_view.buffer_is_filtered {
-            app.services
-                .log_db
-                .lock()
-                .ok()
-                .and_then(|db| db.get_all_qsos_for_journal(&app.active_journal.id).ok())
-        } else {
-            None
+        // Wynik obejmuje wyłącznie QSO sesji zawodów, nie cały dziennik: kandydaci z okna
+        // `chrono_utc` sesji przez pulę RO (`v1.5.0` #5), potem dokładny filtr sesji.
+        let mut session_qsos = match app.contest.session.as_ref() {
+            Some(session) => {
+                let (from, to) = session.chrono_window();
+                let journal = app.active_journal.id.clone();
+                let candidates = app
+                    .services
+                    .db
+                    .read_blocking(move |db| db.qsos_in_chrono_window(&journal, from, to))
+                    .unwrap_or_else(|e| {
+                        log::warn!("contest session QSOs could not be read: {e}");
+                        Vec::new()
+                    });
+                session.qsos(&candidates)
+            }
+            None => Vec::new(),
         };
-        let journal_qsos: &[QsoRecord] = full_journal_qsos
-            .as_deref()
-            .unwrap_or(&app.log_view.recent_qsos);
-
-        // Wynik obejmuje wyłącznie QSO sesji zawodów, nie cały dziennik.
-        let mut session_qsos = app
-            .contest
-            .session
-            .as_ref()
-            .map(|session| session.qsos(journal_qsos))
-            .unwrap_or_default();
         // Tempo i kontrola duplikatów zakładają kolejność od najnowszego QSO.
         session_qsos
             .sort_by_key(|q| std::cmp::Reverse(crate::core::database::schema::chrono_key(q)));
@@ -704,10 +700,9 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                 ui.label("");
                                 ui.end_row();
 
-                                let worked_calls = app.log_view.get_or_compute_worked_callsigns();
                                 for spot in &app.cluster.spots {
                                     let worked =
-                                        worked_calls.contains(&spot.dx_call.to_ascii_uppercase());
+                                        app.is_worked_call(&spot.dx_call.to_ascii_uppercase());
                                     let call_color = if worked {
                                         palette.qsl_rcvd
                                     } else {
@@ -775,17 +770,11 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         app.tune_to_cluster_spot(&spot);
         let call = spot.dx_call;
         // Uzupełnij wymianę z wcześniejszego QSO z tą stacją (jeśli istnieje).
-        if let Some(prev) = app
-            .log_view
-            .recent_qsos
-            .iter()
-            .rev()
-            .find(|q| q.callsign.eq_ignore_ascii_case(&call))
-        {
+        if let Some(prev) = app.oldest_qso_with(&call) {
             if let Some(srx) = &prev.srx_string {
-                app.entry.exchange = srx.clone();
+                app.entry.exchange.clone_from(srx);
             } else if !prev.rst_rcvd.is_empty() {
-                app.entry.exchange = prev.rst_rcvd.clone();
+                app.entry.exchange.clone_from(&prev.rst_rcvd);
             }
             app.gui.chrome.push_status_toast(
                 crate::gui::state::ToastSeverity::Warning,

@@ -5,7 +5,6 @@
 //! `agg_journal_slot`, PRAGMA, `tx_id`, wolne miejsce i migracja `v11 → v12`. Wyłącznie
 //! `:memory:` i `tempdir`.
 
-use super::super::log_index_sql;
 use super::super::schema::{
     ORDER_CHRONO_ASC, ORDER_CHRONO_DESC, QSO_SQL, chrono_utc, chrono_utc_sql,
 };
@@ -13,6 +12,7 @@ use super::super::{
     DbHandle, Journal, LogDatabase, MMAP_SIZE_BYTES, READER_CACHE_KIB, WRITER_CACHE_KIB, qsl,
     qso_store::fts_phrase,
 };
+use super::super::{journal_stream, log_index_sql};
 use super::{DROPPED_INDEXES, agg_group_by_sql};
 use crate::core::qso::{QsoIssue, QsoRecord};
 use std::sync::{Arc, Mutex};
@@ -180,6 +180,12 @@ fn plan_rules() -> Vec<PlanRule> {
         rule("advanced text like", log_index_sql::like_ids_sql(&["callsign", "name", "comment"]), "idx_qso_journal", false),
         rule("partial date text", log_index_sql::date_text_ids_sql(true, true), "idx_qso_journal", false),
         rule("fts column filter", log_index_sql::FTS_IDS_SQL.to_string(), "VIRTUAL TABLE INDEX", false),
+        // 12. 5B.2: strumień dziennika (eksporty, dyplomy, kolejka QSL), sesja zawodów, pola `qso_extra`.
+        rule("journal stream newest first", journal_stream::journal_qsos_sql(true), chrono, false),
+        rule("journal stream oldest first", journal_stream::journal_qsos_sql(false), chrono, false),
+        rule("contest session window", journal_stream::chrono_window_sql(), chrono, false),
+        rule("contest session null chrono", journal_stream::chrono_null_sql(), chrono, false),
+        rule("journal extra fields", journal_stream::JOURNAL_EXTRAS_SQL.to_string(), "idx_qso_journal", true),
     ]
 }
 
@@ -202,6 +208,7 @@ fn v150_m12_every_chrono_query_is_covered_by_the_plan_guard() {
         ("search.rs", include_str!("search.rs")),
         ("upload_selection.rs", include_str!("upload_selection.rs")),
         ("log_index_sql.rs", include_str!("log_index_sql.rs")),
+        ("journal_stream.rs", include_str!("journal_stream.rs")),
     ];
     let count = |text: &str| {
         text.matches("ORDER BY {ORDER_CHRONO").count()
@@ -217,7 +224,8 @@ fn v150_m12_every_chrono_query_is_covered_by_the_plan_guard() {
             ("qso_store.rs", 9),
             ("search.rs", 1),
             ("upload_selection.rs", 3),
-            ("log_index_sql.rs", 1)
+            ("log_index_sql.rs", 1),
+            ("journal_stream.rs", 1)
         ],
         "a new ORDER_CHRONO query needs a rule in plan_rules()"
     );
