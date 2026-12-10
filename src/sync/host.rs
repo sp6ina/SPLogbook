@@ -397,7 +397,7 @@ async fn run_host_peer_session(
     let mut catchup = match (journal, store) {
         (Some(j), Some(s)) => {
             let handler = super::catchup::CatchUpHandler::new(j, s, events.clone());
-            let _ = handler.send_inventory(&session.sender());
+            let _ = handler.send_inventory(&session.sender()).await;
             Some(handler)
         }
         _ => None,
@@ -447,19 +447,19 @@ async fn run_host_peer_session(
                     Ok(Message::Inventory { journal, identities, last }) => {
                         idle_sleep.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMEOUT);
                         if let Some(ref mut c) = catchup {
-                            let _ = c.handle_inventory(&journal, identities, last, &session.sender());
+                            let _ = c.handle_inventory(&journal, identities, last, &session.sender()).await;
                         }
                     }
                     Ok(Message::Request { identities, last }) => {
                         idle_sleep.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMEOUT);
                         if let Some(ref mut c) = catchup {
-                            let _ = c.handle_request(identities, last, &session.sender());
+                            let _ = c.handle_request(identities, last, &session.sender()).await;
                         }
                     }
                     Ok(Message::Records { qsos, .. }) => {
                         idle_sleep.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMEOUT);
                         if let Some(ref mut c) = catchup {
-                            let _ = c.handle_records(qsos);
+                            let _ = c.handle_records(qsos).await;
                         }
                     }
                     Err(err) => {

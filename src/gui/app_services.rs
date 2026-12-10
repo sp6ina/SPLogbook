@@ -19,7 +19,7 @@ impl SpLogApp {
     /// bieżący stan aplikacji (baza, znak wywoławczy, port, klucz API, spoty klastra,
     /// prefiksy DXCC, stan radia CAT i silnik dyplomowy).
     pub fn start_rest_api_server(&mut self) {
-        let db = self.services.log_db.clone();
+        let db = self.services.db.clone();
         let cs = self.config.station.callsign.clone();
         let port = self.runtime.rest_api_port;
         let key = self.ensure_rest_api_key();

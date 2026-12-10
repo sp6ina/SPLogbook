@@ -25,7 +25,7 @@ use crate::cluster::telnet::DxSpot;
 use crate::core::adif::{self, ADIF_VERSION};
 use crate::core::awards::{AwardsEngine, QsoAwardStatus};
 use crate::core::clubs::{ClubAffiliation, ClubRegistry};
-use crate::core::database::{AdvancedQsoFilter, Journal, LogDatabase};
+use crate::core::database::{AdvancedQsoFilter, DbError, DbHandle, Journal, LogDatabase};
 use crate::core::events::{AppEvent, EventBus};
 use crate::core::i18n::Language;
 use crate::core::ingest::{ImportOptions, IngestError, QsoIngestor, QsoOrigin};
@@ -46,7 +46,8 @@ const MAX_SPOT_LIMIT: usize = 200;
 
 #[derive(Clone)]
 pub struct ApiState {
-    pub db: Arc<Mutex<LogDatabase>>,
+    /// Uchwyt bazy dziennika (`v1.5.0` #3): odczyty z puli, zapisy przez wątek-pisarz.
+    pub db: DbHandle,
     pub callsign: String,
     pub start_time: Instant,
     pub cluster_spots: Arc<Mutex<Vec<DxSpot>>>,
@@ -66,7 +67,7 @@ pub struct ApiState {
 
 impl ApiState {
     pub fn new(
-        db: Arc<Mutex<LogDatabase>>,
+        db: DbHandle,
         callsign: String,
         cluster_spots: Arc<Mutex<Vec<DxSpot>>>,
         api_key: String,
@@ -76,7 +77,7 @@ impl ApiState {
         let prefix_matcher = Arc::new(PrefixMatcher::empty());
         let scp_engine = Arc::new(Mutex::new(ScpEngine::new()));
         let ingestor = QsoIngestor::new(
-            Arc::clone(&db),
+            db.clone(),
             Arc::clone(&awards_engine),
             Arc::clone(&scp_engine),
             Arc::clone(&prefix_matcher),
@@ -133,7 +134,7 @@ impl ApiState {
         self.awards_engine = awards_engine;
         self.reload_flag = reload_flag;
         self.ingestor = QsoIngestor::new(
-            Arc::clone(&self.db),
+            self.db.clone(),
             Arc::clone(&self.awards_engine),
             Arc::clone(&self.scp_engine),
             Arc::clone(&self.prefix_matcher),
@@ -663,7 +664,7 @@ pub fn build_api_router(state: ApiState) -> Router {
 }
 
 pub async fn start_api_server(
-    db: Arc<Mutex<LogDatabase>>,
+    db: DbHandle,
     callsign: String,
     port: u16,
     cluster_spots: Arc<Mutex<Vec<DxSpot>>>,
@@ -831,6 +832,15 @@ impl RestApiServerHandle {
         }
     }
 
+    /// Zatrzymanie bez czekania (zamknięcie programu, `v1.5.0` #3): sygnał łagodnego
+    /// zamknięcia i przerwanie zadania serwera, zanim zostanie zamknięty uchwyt bazy.
+    pub fn shutdown_now(mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        self.task.abort();
+    }
+
     /// Zatrzymuje serwer: sygnał łagodnego zamknięcia, a po `timeout` przerwanie zadania
     /// (np. gdy klient WebSocket nie rozłącza się sam). Po powrocie port jest wolny.
     pub async fn stop(mut self, timeout: Duration) {
@@ -844,26 +854,36 @@ impl RestApiServerHandle {
     }
 }
 
-/// Wykonuje operację na bazie danych poza wątkami roboczymi Tokio.
-/// Długie zapytania SQLite nie blokują wtedy obsługi pozostałych endpointów.
-async fn with_db<T, F>(state: &ApiState, f: F) -> Result<T, (StatusCode, String)>
+/// Błąd uchwytu bazy jako odpowiedź HTTP: kolejka pełna, podmiana pliku albo zamknięcie to
+/// 503 (klient może ponowić), błąd SQLite i panika operacji to 500.
+fn db_status(e: &DbError) -> (StatusCode, String) {
+    match e {
+        DbError::Busy | DbError::Suspended | DbError::Closed => {
+            (StatusCode::SERVICE_UNAVAILABLE, e.to_string())
+        }
+        DbError::Sqlite(_) | DbError::Panicked(_) | DbError::Reentrant => {
+            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        }
+    }
+}
+
+/// Odczyt z puli czytelników `DbHandle` (`v1.5.0` #3): zapytanie działa na wątku bazy, a
+/// worker Tokio tylko czeka na wynik.
+async fn db_read<T, F>(state: &ApiState, f: F) -> Result<T, (StatusCode, String)>
+where
+    T: Send + 'static,
+    F: FnOnce(&LogDatabase) -> Result<T, rusqlite::Error> + Send + 'static,
+{
+    state.db.read(f).await.map_err(|e| db_status(&e))
+}
+
+/// Zapis przez jedynego pisarza `DbHandle`.
+async fn db_write<T, F>(state: &ApiState, f: F) -> Result<T, (StatusCode, String)>
 where
     T: Send + 'static,
     F: FnOnce(&mut LogDatabase) -> Result<T, rusqlite::Error> + Send + 'static,
 {
-    let db = state.db.clone();
-    tokio::task::spawn_blocking(move || {
-        let mut guard = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        f(&mut guard)
-    })
-    .await
-    .map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Błąd wykonania zapytania do bazy: {e}"),
-        )
-    })?
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    state.db.write(f).await.map_err(|e| db_status(&e))
 }
 
 async fn get_status(
@@ -900,7 +920,7 @@ async fn get_status(
         }));
     }
 
-    let total_qsos = with_db(&state, move |db| db.count_all()).await?;
+    let total_qsos = db_read(&state, LogDatabase::count_all).await?;
     let (rig_connected, frequency_hz, mode) = {
         let rig = state
             .rig_state
@@ -1136,7 +1156,7 @@ async fn get_qsos(
     let offset = clamp_usize(query.offset, 0, MAX_QSO_OFFSET);
     let advanced = has_advanced_filter(&query);
 
-    let qsos = with_db(&state, move |db| {
+    let qsos = db_read(&state, move |db| {
         if advanced {
             let mut filter = build_advanced_filter(&query);
             if filter.journal_id.is_none() {
@@ -1170,7 +1190,7 @@ async fn get_qso_by_id(
     Path(id): Path<i64>,
     Query(query): Query<JournalScopedQuery>,
 ) -> Result<Json<QsoRecord>, (StatusCode, String)> {
-    let qso = with_db(&state, move |db| {
+    let qso = db_read(&state, move |db| {
         let target_journal = match query.journal_id {
             Some(j) => j,
             None => db
@@ -1231,7 +1251,7 @@ async fn put_qso_by_id(
     Query(query): Query<JournalScopedQuery>,
     Json(qso): Json<QsoRecord>,
 ) -> Result<Json<QsoRecord>, (StatusCode, String)> {
-    let target_journal = with_db(&state, move |db| {
+    let target_journal = db_read(&state, move |db| {
         Ok(match query.journal_id {
             Some(j) => j,
             None => db
@@ -1282,7 +1302,7 @@ async fn delete_qso_by_id(
     Path(id): Path<i64>,
     Query(query): Query<JournalScopedQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let found = with_db(&state, move |db| {
+    let found = db_write(&state, move |db| {
         let target_journal = match query.journal_id {
             Some(j) => j,
             None => db
@@ -1315,7 +1335,7 @@ async fn get_qsos_by_callsign(
     let clean_call = call.trim().to_uppercase();
     let clean_call_for_db = clean_call.clone();
     let journal_id_opt = query.journal_id.clone();
-    let previous_qsos = with_db(&state, move |db| {
+    let previous_qsos = db_read(&state, move |db| {
         let target_journal = match journal_id_opt {
             Some(j) => j,
             None => db
@@ -1391,7 +1411,7 @@ async fn lookup_callsign(
 
     let clean_for_db = clean.clone();
     let journal_id_opt = query.journal_id.clone();
-    let previous_qso_count = with_db(&state, move |db| {
+    let previous_qso_count = db_read(&state, move |db| {
         let target_journal = match journal_id_opt {
             Some(j) => j,
             None => db
@@ -1425,7 +1445,7 @@ async fn export_adif_handler(
     State(state): State<ApiState>,
     Query(query): Query<QsoQuery>,
 ) -> Result<Response, (StatusCode, String)> {
-    let qsos = with_db(&state, move |db| {
+    let qsos = db_read(&state, move |db| {
         let mut filter = build_advanced_filter(&query);
         let has_filter = has_advanced_filter(&query);
         if has_filter {
@@ -1479,32 +1499,29 @@ async fn import_adif_handler(
         ));
     }
 
+    let journal_id = match query.journal_id {
+        Some(j) => j,
+        None => {
+            db_read(&state, |db| {
+                Ok(db
+                    .get_active_journal()
+                    .map_or_else(|_| "DEFAULT".to_string(), |j| j.id))
+            })
+            .await?
+        }
+    };
+    // Parsowanie i import dużej partii to praca CPU: wątek blokujący Tokio (nie worker);
+    // ingestor zapisuje przez kolejkę pisarza `DbHandle`.
     let ingestor = state.ingestor.clone();
-    let db = Arc::clone(&state.db);
-    let task_result = tokio::task::spawn_blocking(move || {
+    let imported = tokio::task::spawn_blocking(move || {
         let parse_report = adif::parse_adif_with_report(&body);
-        let qsos = parse_report.qsos;
-        let rejected = parse_report.rejected;
-        let errors = parse_report.errors;
-        let journal_id = if let Some(j) = query.journal_id {
-            j
-        } else {
-            let db_guard = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            db_guard
-                .get_active_journal()
-                .map_or_else(|_| "DEFAULT".to_string(), |j| j.id)
-        };
         let options = ImportOptions {
             journal_id,
             enrich: true,
             keep_probable_duplicates: false,
         };
-        let import_report = ingestor.import_batch(qsos, &options)?;
-        let total_qsos = {
-            let db_guard = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            db_guard.count_all().unwrap_or(import_report.inserted)
-        };
-        Ok::<_, IngestError>((rejected, errors, import_report, total_qsos))
+        let import_report = ingestor.import_batch(parse_report.qsos, &options)?;
+        Ok::<_, IngestError>((parse_report.rejected, parse_report.errors, import_report))
     })
     .await
     .map_err(|e| {
@@ -1513,6 +1530,18 @@ async fn import_adif_handler(
             format!("Błąd zadania asynchronicznego: {e}"),
         )
     })?;
+    let task_result = match imported {
+        Ok((rejected, errors, import_report)) => {
+            let inserted = import_report.inserted;
+            let total_qsos = state
+                .db
+                .read(LogDatabase::count_all)
+                .await
+                .unwrap_or(inserted);
+            Ok((rejected, errors, import_report, total_qsos))
+        }
+        Err(e) => Err(e),
+    };
 
     match task_result {
         Ok((adif_rejected, mut errors, import_report, total_qsos)) => {
@@ -2100,7 +2129,7 @@ async fn get_awards_summary(State(state): State<ApiState>) -> Json<AwardsSummary
 async fn get_journals(
     State(state): State<ApiState>,
 ) -> Result<Json<JournalsResponse>, (StatusCode, String)> {
-    let (journals, active_journal_id) = with_db(&state, move |db| {
+    let (journals, active_journal_id) = db_read(&state, move |db| {
         let journals = db.get_all_journals()?;
         let active_journal_id = db
             .get_active_journal()
@@ -2118,7 +2147,7 @@ async fn get_stats(
     State(state): State<ApiState>,
     Query(query): Query<JournalScopedQuery>,
 ) -> Result<Json<StatsResponse>, (StatusCode, String)> {
-    let stats = with_db(&state, move |db| {
+    let stats = db_read(&state, move |db| {
         let target_journal = match query.journal_id {
             Some(j) => j,
             None => db
@@ -2290,7 +2319,7 @@ mod tests {
     fn test_api_state() -> ApiState {
         let db = LogDatabase::open_in_memory().expect("in-memory db");
         ApiState::new(
-            Arc::new(Mutex::new(db)),
+            DbHandle::new(Arc::new(Mutex::new(db))),
             "SP6INA".to_string(),
             Arc::new(Mutex::new(Vec::new())),
             "secret-key-123".to_string(),
@@ -2689,7 +2718,7 @@ mod tests {
 
         // 1. Rekord w bazie danych
         {
-            let db = state.db.lock().unwrap();
+            let db = state.db.legacy_writer().lock().unwrap();
             let stored = db
                 .get_qso_by_id(qso_id)
                 .expect("db query failed")
@@ -2779,7 +2808,7 @@ mod tests {
         assert_eq!(created.callsign, "DL2DEF");
         assert_eq!(created.mode, "SSB");
 
-        let db = state.db.lock().unwrap();
+        let db = state.db.legacy_writer().lock().unwrap();
         let stored = db.get_qso_by_id(created.id.unwrap()).unwrap().unwrap();
         assert_eq!(stored.callsign, "DL2DEF");
         assert_eq!(stored.mode, "SSB");
@@ -2821,7 +2850,7 @@ mod tests {
         let created: QsoRecord = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(created.band, "20m");
 
-        let db = state.db.lock().unwrap();
+        let db = state.db.legacy_writer().lock().unwrap();
         let stored = db.get_qso_by_id(created.id.unwrap()).unwrap().unwrap();
         assert_eq!(stored.band, "20m");
     }
@@ -2858,7 +2887,16 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
         // Brak zapisu w bazie
-        assert_eq!(state.db.lock().unwrap().count_all().unwrap(), 0);
+        assert_eq!(
+            state
+                .db
+                .legacy_writer()
+                .lock()
+                .unwrap()
+                .count_all()
+                .unwrap(),
+            0
+        );
         // Brak wpisu w Awards
         assert_eq!(
             state.awards_engine.lock().unwrap().worked_calls,
@@ -2907,7 +2945,16 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
         // Brak autogeneracji Utc::now() i brak zapisu w bazie
-        assert_eq!(state.db.lock().unwrap().count_all().unwrap(), 0);
+        assert_eq!(
+            state
+                .db
+                .legacy_writer()
+                .lock()
+                .unwrap()
+                .count_all()
+                .unwrap(),
+            0
+        );
         // Brak efektów ubocznych
         assert_eq!(
             state.awards_engine.lock().unwrap().worked_calls,
@@ -2953,7 +3000,16 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
         // Brak autogeneracji Utc::now() i brak zapisu w bazie
-        assert_eq!(state.db.lock().unwrap().count_all().unwrap(), 0);
+        assert_eq!(
+            state
+                .db
+                .legacy_writer()
+                .lock()
+                .unwrap()
+                .count_all()
+                .unwrap(),
+            0
+        );
         // Brak efektów ubocznych
         assert_eq!(
             state.awards_engine.lock().unwrap().worked_calls,
@@ -3322,7 +3378,7 @@ mod tests {
 
         // Setup journals: DEFAULT is active, create PORTABLE
         {
-            let db = state.db.lock().unwrap();
+            let db = state.db.legacy_writer().lock().unwrap();
             db.create_journal(&crate::core::database::Journal {
                 id: "PORTABLE".to_string(),
                 name: "Portable".to_string(),
@@ -3435,7 +3491,7 @@ mod tests {
 
         // Create secondary journal PORTABLE
         {
-            let db = state.db.lock().unwrap();
+            let db = state.db.legacy_writer().lock().unwrap();
             db.create_journal(&crate::core::database::Journal {
                 id: "PORTABLE".to_string(),
                 name: "Portable Log".to_string(),
@@ -3488,7 +3544,7 @@ mod tests {
 
         // Record 2 in PORTABLE still exists
         {
-            let db = state.db.lock().unwrap();
+            let db = state.db.legacy_writer().lock().unwrap();
             assert!(db.get_qso_by_id_scoped(2, "PORTABLE").unwrap().is_some());
         }
 
@@ -3504,7 +3560,7 @@ mod tests {
 
         // Record 2 is now deleted
         {
-            let db = state.db.lock().unwrap();
+            let db = state.db.legacy_writer().lock().unwrap();
             assert!(db.get_qso_by_id_scoped(2, "PORTABLE").unwrap().is_none());
         }
     }
@@ -3516,7 +3572,7 @@ mod tests {
         let app = build_api_router(state.clone());
 
         {
-            let db = state.db.lock().unwrap();
+            let db = state.db.legacy_writer().lock().unwrap();
             db.create_journal(&crate::core::database::Journal {
                 id: "PORTABLE".to_string(),
                 name: "Portable Log".to_string(),

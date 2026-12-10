@@ -1,0 +1,847 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Mariusz Woźniak (SP6INA)
+
+//! `DbHandle` — jedyny pisarz SQLite w procesie i pula połączeń tylko do odczytu
+//! (`v1.5.0` #3, roadmapa v3 §5.2 p. 1, §8.1 p. 4).
+//!
+//! * **Pisarz** (`db-writer`) wykonuje zadania z ograniczonej kolejki na jedynym połączeniu
+//!   piszącym. W modelu przejściowym (O1) jest nim istniejący `Arc<Mutex<LogDatabase>>`, który
+//!   GUI nadal blokuje bezpośrednio (ratchet `.lock()`), więc w procesie zawsze jest dokładnie
+//!   jedno połączenie zapisujące.
+//! * **Czytelnicy** (`db-reader-N`, [`DB_READER_CONNECTIONS`]) powstają leniwie przy pierwszym
+//!   odczycie bazy plikowej (§8.1 p. 3) i używają [`LogDatabase::open_reader`] (`READ_ONLY`,
+//!   `query_only=ON`). Baza w RAM nie ma puli: odczyty idą do pisarza.
+//! * **Kolejki** mają po 64 miejsca (`Mutex<VecDeque>` + `Condvar`). Wywołania `async` przy
+//!   pełnej kolejce od razu dostają [`DbError::Busy`]; wywołania `*_blocking` czekają na miejsce
+//!   najwyżej [`DB_ENQUEUE_TIMEOUT`]. Zadanie, które nie wystartowało w [`DB_START_TIMEOUT`],
+//!   jest anulowane biletem i nigdy nie wykona się później (ochrona przed zakleszczeniem, gdy
+//!   wywołujący trzyma blokadę połączenia piszącego).
+//! * **Podmiana pliku** ([`DbHandle::suspend_for_file_swap`]) wstrzymuje przyjmowanie zadań,
+//!   czeka na zadania w toku, zamyka całą pulę i zwraca [`SwapGuard`]; `journal_mode=DELETE`
+//!   i `rename` w `PreparedRestore::commit` wymagają, by żadne inne połączenie nie było otwarte.
+//! * **Zamknięcie** ([`DbHandle::shutdown`]) odrzuca zadania z kolejek, czeka na zadania w toku
+//!   i dołącza wątki; wykonuje się też przy zniknięciu ostatniego klona uchwytu.
+//!
+//! `rusqlite` pozostaje synchroniczny (`bundled`); wywołania `async` jedynie czekają na wynik
+//! z dedykowanego wątku systemowego (`tokio::sync::oneshot`), nie blokując workerów Tokio.
+
+use super::LogDatabase;
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// Najwięcej zadań czekających na pisarza (zapisy i odczyty bazy w RAM).
+pub const DB_WRITER_QUEUE_CAPACITY: usize = 64;
+/// Najwięcej odczytów czekających na pulę czytelników.
+pub const DB_READER_QUEUE_CAPACITY: usize = 64;
+/// Liczba połączeń tylko do odczytu bazy plikowej (roadmapa: 2–4).
+pub const DB_READER_CONNECTIONS: usize = 2;
+/// Najdłuższe czekanie `*_blocking` na miejsce w kolejce.
+pub const DB_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Najdłuższe czekanie `*_blocking` na start zadania; potem zadanie jest anulowane.
+pub const DB_START_TIMEOUT: Duration = Duration::from_secs(30);
+/// Najdłuższe czekanie na zadania w toku przed podmianą pliku bazy.
+pub const DB_SWAP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Czekanie na zadania w toku przy zamknięciu.
+pub const DB_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Nazwa wątku pisarza.
+pub const DB_WRITER_THREAD_NAME: &str = "db-writer";
+/// Przedrostek nazw wątków puli czytelników (`db-reader-0`, `db-reader-1`, …).
+pub const DB_READER_THREAD_PREFIX: &str = "db-reader-";
+
+/// Błąd operacji wykonywanej przez [`DbHandle`].
+#[derive(Debug)]
+pub enum DbError {
+    /// Błąd SQLite zwrócony przez operację.
+    Sqlite(rusqlite::Error),
+    /// Kolejka pełna albo zadanie nie wystartowało w wyznaczonym czasie.
+    Busy,
+    /// Uchwyt zamknięty (`shutdown`).
+    Closed,
+    /// Trwa podmiana pliku bazy albo baza jest wstrzymana po niej.
+    Suspended,
+    /// Operacja spanikowała; transakcja została wycofana, wątek działa dalej.
+    Panicked(String),
+    /// Wywołanie z wątku `db-*` (zagnieżdżenie zakleszczyłoby wątek).
+    Reentrant,
+}
+
+impl std::fmt::Display for DbError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sqlite(e) => write!(f, "{e}"),
+            Self::Busy => write!(f, "the log database is busy, try again"),
+            Self::Closed => write!(f, "the log database is closed"),
+            Self::Suspended => write!(f, "the log database file is being replaced"),
+            Self::Panicked(detail) => write!(f, "a log database operation panicked: {detail}"),
+            Self::Reentrant => write!(f, "nested log database call from a database thread"),
+        }
+    }
+}
+
+impl std::error::Error for DbError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Sqlite(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<rusqlite::Error> for DbError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Sqlite(e)
+    }
+}
+
+/// Wynik operacji [`DbHandle`].
+pub type DbResult<T> = Result<T, DbError>;
+
+/// Stan uchwytu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DbMode {
+    /// Przyjmuje zadania.
+    Running,
+    /// Trwa podmiana pliku ([`SwapGuard`] żyje).
+    Suspended,
+    /// Wstrzymany po podmianie (nieudane ponowne otwarcie, D-10); [`DbHandle::resume`] wznawia.
+    Halted,
+    /// Zamknięty na stałe.
+    Closed,
+}
+
+const TICKET_QUEUED: u8 = 0;
+const TICKET_RUNNING: u8 = 1;
+const TICKET_CANCELLED: u8 = 2;
+
+thread_local! {
+    static IN_DB_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+fn in_db_worker() -> bool {
+    IN_DB_WORKER.with(Cell::get)
+}
+
+/// Kontekst wykonania zadania.
+enum Exec<'a> {
+    Writer(&'a Mutex<LogDatabase>),
+    Reader(Result<&'a LogDatabase, DbError>),
+    Reject(DbError),
+}
+
+type Job = Box<dyn FnOnce(Exec<'_>) + Send>;
+
+enum Reply<T> {
+    Blocking(SyncSender<DbResult<T>>),
+    Async(tokio::sync::oneshot::Sender<DbResult<T>>),
+}
+
+impl<T> Reply<T> {
+    fn send(self, result: DbResult<T>) {
+        match self {
+            Self::Blocking(tx) => {
+                let _ = tx.send(result);
+            }
+            Self::Async(tx) => {
+                let _ = tx.send(result);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Queue {
+    Write,
+    Read,
+}
+
+struct State {
+    mode: DbMode,
+    writer_jobs: VecDeque<Job>,
+    reader_jobs: VecDeque<Job>,
+    in_flight: usize,
+    /// Plik bazy dla puli; `None` = baza w RAM (odczyty do pisarza).
+    reader_path: Option<PathBuf>,
+    /// Pula działa w bieżącym pokoleniu (po podmianie pliku powstaje od nowa).
+    readers_open: bool,
+    writer_thread: Option<JoinHandle<()>>,
+    reader_threads: Vec<JoinHandle<()>>,
+}
+
+/// Limity czasu (produkcyjnie stałe `DB_*_TIMEOUT`; krótsze tylko w testach).
+#[derive(Clone, Copy)]
+struct Timeouts {
+    enqueue: Duration,
+    start: Duration,
+}
+
+struct Shared {
+    writer: Arc<Mutex<LogDatabase>>,
+    timeouts: Timeouts,
+    state: Mutex<State>,
+    /// Nowe zadanie albo zmiana stanu dla wątków.
+    work: Condvar,
+    /// Zwolnione miejsce w kolejce.
+    space: Condvar,
+    /// Zakończone zadanie (licznik `in_flight` zmalał).
+    idle: Condvar,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn reader_path(&self) -> Option<PathBuf> {
+        self.writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .file_path()
+    }
+
+    fn finish_job(&self) {
+        let mut state = self.lock();
+        state.in_flight -= 1;
+        drop(state);
+        self.idle.notify_all();
+    }
+
+    /// Ustawia tryb i odrzuca zadania z kolejek; zwraca odrzucone zadania i uchwyty puli
+    /// (do wykonania i dołączenia poza blokadą).
+    fn drain(state: &mut State, mode: DbMode) -> (Vec<Job>, Vec<JoinHandle<()>>) {
+        state.mode = mode;
+        let mut rejected: Vec<Job> = state.writer_jobs.drain(..).collect();
+        rejected.extend(state.reader_jobs.drain(..));
+        state.readers_open = false;
+        (rejected, std::mem::take(&mut state.reader_threads))
+    }
+
+    fn wait_idle<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, State>,
+        timeout: Duration,
+    ) -> (MutexGuard<'a, State>, bool) {
+        let deadline = Instant::now() + timeout;
+        while state.in_flight > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                return (state, false);
+            }
+            state = self
+                .idle
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        (state, true)
+    }
+}
+
+fn reject(jobs: Vec<Job>, error: impl Fn() -> DbError) {
+    for job in jobs {
+        job(Exec::Reject(error()));
+    }
+}
+
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".to_string())
+}
+
+fn run_write<T>(
+    db: &mut LogDatabase,
+    f: impl FnOnce(&mut LogDatabase) -> rusqlite::Result<T>,
+) -> DbResult<T> {
+    match catch_unwind(AssertUnwindSafe(|| f(&mut *db))) {
+        Ok(result) => result.map_err(DbError::Sqlite),
+        Err(payload) => {
+            db.roll_back_open_transaction();
+            log::error!("log database operation panicked: {}", panic_text(&*payload));
+            Err(DbError::Panicked(panic_text(&*payload)))
+        }
+    }
+}
+
+fn run_read<T>(
+    db: &LogDatabase,
+    f: impl FnOnce(&LogDatabase) -> rusqlite::Result<T>,
+) -> DbResult<T> {
+    match catch_unwind(AssertUnwindSafe(|| f(db))) {
+        Ok(result) => result.map_err(DbError::Sqlite),
+        Err(payload) => {
+            db.roll_back_open_transaction();
+            log::error!("log database read panicked: {}", panic_text(&*payload));
+            Err(DbError::Panicked(panic_text(&*payload)))
+        }
+    }
+}
+
+fn write_job<T, F>(f: F, ticket: Arc<AtomicU8>, reply: Reply<T>) -> Job
+where
+    T: Send + 'static,
+    F: FnOnce(&mut LogDatabase) -> rusqlite::Result<T> + Send + 'static,
+{
+    Box::new(move |exec: Exec<'_>| match exec {
+        Exec::Writer(slot) => {
+            let mut db = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            if ticket
+                .compare_exchange(
+                    TICKET_QUEUED,
+                    TICKET_RUNNING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                return;
+            }
+            reply.send(run_write(&mut db, f));
+        }
+        Exec::Reader(_) => reply.send(Err(DbError::Suspended)),
+        Exec::Reject(e) => reply.send(Err(e)),
+    })
+}
+
+fn read_job<T, F>(f: F, ticket: Arc<AtomicU8>, reply: Reply<T>) -> Job
+where
+    T: Send + 'static,
+    F: FnOnce(&LogDatabase) -> rusqlite::Result<T> + Send + 'static,
+{
+    Box::new(move |exec: Exec<'_>| {
+        let start = || {
+            ticket
+                .compare_exchange(
+                    TICKET_QUEUED,
+                    TICKET_RUNNING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+        };
+        match exec {
+            Exec::Writer(slot) => {
+                let db = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                if start() {
+                    reply.send(run_read(&db, f));
+                }
+            }
+            Exec::Reader(Ok(db)) => {
+                if start() {
+                    reply.send(run_read(db, f));
+                }
+            }
+            Exec::Reader(Err(e)) | Exec::Reject(e) => reply.send(Err(e)),
+        }
+    })
+}
+
+/// Czeka na wynik wywołania blokującego; zadanie, które nie wystartowało w
+/// [`DB_START_TIMEOUT`], jest anulowane i nigdy się nie wykona.
+fn wait_blocking<T>(
+    rx: &std::sync::mpsc::Receiver<DbResult<T>>,
+    ticket: &AtomicU8,
+    start_timeout: Duration,
+) -> DbResult<T> {
+    match rx.recv_timeout(start_timeout) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => {
+            if ticket
+                .compare_exchange(
+                    TICKET_QUEUED,
+                    TICKET_CANCELLED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                log::warn!("log database operation did not start in time and was cancelled");
+                return Err(DbError::Busy);
+            }
+            rx.recv().unwrap_or(Err(DbError::Closed))
+        }
+        Err(RecvTimeoutError::Disconnected) => Err(DbError::Closed),
+    }
+}
+
+fn writer_loop(shared: &Arc<Shared>) {
+    IN_DB_WORKER.with(|flag| flag.set(true));
+    loop {
+        let job = {
+            let mut state = shared.lock();
+            loop {
+                if let Some(job) = state.writer_jobs.pop_front() {
+                    state.in_flight += 1;
+                    break job;
+                }
+                if state.mode == DbMode::Closed {
+                    return;
+                }
+                state = shared
+                    .work
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        shared.space.notify_all();
+        job(Exec::Writer(shared.writer.as_ref()));
+        shared.finish_job();
+    }
+}
+
+fn reader_loop(shared: &Arc<Shared>) {
+    IN_DB_WORKER.with(|flag| flag.set(true));
+    let mut conn: Option<LogDatabase> = None;
+    loop {
+        let (job, path) = {
+            let mut state = shared.lock();
+            loop {
+                if !state.readers_open || state.mode == DbMode::Closed {
+                    return;
+                }
+                if let Some(job) = state.reader_jobs.pop_front() {
+                    state.in_flight += 1;
+                    break (job, state.reader_path.clone());
+                }
+                state = shared
+                    .work
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        shared.space.notify_all();
+        if conn.is_none() {
+            match path.as_deref().map(LogDatabase::open_reader) {
+                Some(Ok(opened)) => conn = Some(opened),
+                Some(Err(e)) => {
+                    job(Exec::Reader(Err(DbError::Sqlite(e))));
+                    shared.finish_job();
+                    continue;
+                }
+                None => {
+                    job(Exec::Reject(DbError::Suspended));
+                    shared.finish_job();
+                    continue;
+                }
+            }
+        }
+        if let Some(db) = conn.as_ref() {
+            job(Exec::Reader(Ok(db)));
+        }
+        shared.finish_job();
+    }
+}
+
+/// Zamyka uchwyt, gdy znika ostatni klon [`DbHandle`] (wątki trzymają tylko `Shared`).
+struct Owner {
+    shared: Arc<Shared>,
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        shutdown_shared(&self.shared, DB_SHUTDOWN_TIMEOUT);
+    }
+}
+
+fn shutdown_shared(shared: &Arc<Shared>, timeout: Duration) -> bool {
+    let mut state = shared.lock();
+    let (rejected, mut threads) = Shared::drain(&mut state, DbMode::Closed);
+    threads.extend(state.writer_thread.take());
+    drop(state);
+    shared.work.notify_all();
+    shared.space.notify_all();
+    reject(rejected, || DbError::Closed);
+    if in_db_worker() {
+        // Wątek bazy nie może dołączyć sam siebie; pozostałe zakończą się same.
+        return false;
+    }
+    let (state, idle) = shared.wait_idle(shared.lock(), timeout);
+    drop(state);
+    if !idle {
+        log::warn!("log database shutdown: an operation is still running, threads detached");
+        return false;
+    }
+    for thread in threads {
+        let _ = thread.join();
+    }
+    true
+}
+
+/// Uchwyt bazy dziennika: jedyny pisarz i pula czytelników. Klonowanie jest tanie.
+#[derive(Clone)]
+pub struct DbHandle {
+    shared: Arc<Shared>,
+    _owner: Arc<Owner>,
+}
+
+impl std::fmt::Debug for DbHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DbHandle")
+            .field("mode", &self.mode())
+            .finish()
+    }
+}
+
+impl DbHandle {
+    /// Tworzy uchwyt dla jedynego połączenia piszącego. Wątki powstają leniwie (§8.1 p. 3);
+    /// plik bazy dla puli czytelników jest odczytywany z połączenia (`None` dla RAM).
+    pub fn new(writer: Arc<Mutex<LogDatabase>>) -> Self {
+        Self::with_timeouts(
+            writer,
+            Timeouts {
+                enqueue: DB_ENQUEUE_TIMEOUT,
+                start: DB_START_TIMEOUT,
+            },
+        )
+    }
+
+    fn with_timeouts(writer: Arc<Mutex<LogDatabase>>, timeouts: Timeouts) -> Self {
+        let reader_path = writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .file_path();
+        let shared = Arc::new(Shared {
+            writer,
+            timeouts,
+            state: Mutex::new(State {
+                mode: DbMode::Running,
+                writer_jobs: VecDeque::new(),
+                reader_jobs: VecDeque::new(),
+                in_flight: 0,
+                reader_path,
+                readers_open: false,
+                writer_thread: None,
+                reader_threads: Vec::new(),
+            }),
+            work: Condvar::new(),
+            space: Condvar::new(),
+            idle: Condvar::new(),
+        });
+        let owner = Arc::new(Owner {
+            shared: Arc::clone(&shared),
+        });
+        Self {
+            shared,
+            _owner: owner,
+        }
+    }
+
+    /// Uchwyt z krótszymi limitami czasu (testy przepełnienia i anulowania).
+    #[cfg(test)]
+    pub(crate) fn new_with_test_timeouts(
+        writer: Arc<Mutex<LogDatabase>>,
+        enqueue: Duration,
+        start: Duration,
+    ) -> Self {
+        Self::with_timeouts(writer, Timeouts { enqueue, start })
+    }
+
+    /// Uchwyt bez puli czytelników: odczyty idą do pisarza. Testy modelowe „starej binarki”
+    /// (D-10), które importują do bazy o starszym schemacie — czytelnik puli odrzuca każdy
+    /// schemat inny niż bieżący.
+    #[cfg(test)]
+    pub(crate) fn new_without_pool(writer: Arc<Mutex<LogDatabase>>) -> Self {
+        let handle = Self::new(writer);
+        handle.shared.lock().reader_path = None;
+        handle
+    }
+
+    /// Liczba zadań czekających w kolejce pisarza (testy).
+    #[cfg(test)]
+    pub(crate) fn queued_writes(&self) -> usize {
+        self.shared.lock().writer_jobs.len()
+    }
+
+    /// Jedyne połączenie piszące. Model przejściowy (O1): wyłącznie dla GUI i testów — `api`,
+    /// `sync` i `core::ingest` korzystają tylko z kolejek (strażnik architektury).
+    #[must_use]
+    pub fn legacy_writer(&self) -> &Arc<Mutex<LogDatabase>> {
+        &self.shared.writer
+    }
+
+    /// Bieżący stan uchwytu.
+    #[must_use]
+    pub fn mode(&self) -> DbMode {
+        self.shared.lock().mode
+    }
+
+    /// Liczba działających wątków puli czytelników.
+    #[must_use]
+    pub fn reader_threads(&self) -> usize {
+        self.shared
+            .lock()
+            .reader_threads
+            .iter()
+            .filter(|t| !t.is_finished())
+            .count()
+    }
+
+    /// Czy działa wątek pisarza.
+    #[must_use]
+    pub fn writer_started(&self) -> bool {
+        self.shared
+            .lock()
+            .writer_thread
+            .as_ref()
+            .is_some_and(|t| !t.is_finished())
+    }
+
+    fn ensure_writer(&self, state: &mut State) -> DbResult<()> {
+        if state.writer_thread.is_none() {
+            let shared = Arc::clone(&self.shared);
+            let thread = std::thread::Builder::new()
+                .name(DB_WRITER_THREAD_NAME.to_string())
+                .spawn(move || writer_loop(&shared))
+                .map_err(|e| {
+                    DbError::Panicked(format!("cannot start {DB_WRITER_THREAD_NAME}: {e}"))
+                })?;
+            state.writer_thread = Some(thread);
+        }
+        Ok(())
+    }
+
+    fn ensure_readers(&self, state: &mut State) -> DbResult<()> {
+        if state.readers_open {
+            return Ok(());
+        }
+        state.readers_open = true;
+        for n in 0..DB_READER_CONNECTIONS {
+            let shared = Arc::clone(&self.shared);
+            let thread = std::thread::Builder::new()
+                .name(format!("{DB_READER_THREAD_PREFIX}{n}"))
+                .spawn(move || reader_loop(&shared))
+                .map_err(|e| DbError::Panicked(format!("cannot start a database reader: {e}")))?;
+            state.reader_threads.push(thread);
+        }
+        Ok(())
+    }
+
+    /// Dodaje zadanie do kolejki. `wait = None` (async): pełna kolejka to od razu `Busy`.
+    fn submit(&self, queue: Queue, job: Job, wait: Option<Duration>) -> DbResult<()> {
+        if in_db_worker() {
+            return Err(DbError::Reentrant);
+        }
+        let deadline = wait.map(|w| Instant::now() + w);
+        let mut state = self.shared.lock();
+        loop {
+            match state.mode {
+                DbMode::Running => {}
+                DbMode::Suspended | DbMode::Halted => return Err(DbError::Suspended),
+                DbMode::Closed => return Err(DbError::Closed),
+            }
+            let to_pool = queue == Queue::Read && state.reader_path.is_some();
+            let (len, cap) = if to_pool {
+                (state.reader_jobs.len(), DB_READER_QUEUE_CAPACITY)
+            } else {
+                (state.writer_jobs.len(), DB_WRITER_QUEUE_CAPACITY)
+            };
+            if len < cap {
+                if to_pool {
+                    self.ensure_readers(&mut state)?;
+                    state.reader_jobs.push_back(job);
+                } else {
+                    self.ensure_writer(&mut state)?;
+                    state.writer_jobs.push_back(job);
+                }
+                drop(state);
+                self.shared.work.notify_all();
+                return Ok(());
+            }
+            let Some(deadline) = deadline else {
+                return Err(DbError::Busy);
+            };
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(DbError::Busy);
+            }
+            state = self
+                .shared
+                .space
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// Zapis na jedynym połączeniu piszącym — z wątku systemowego (nie z workera Tokio).
+    pub fn write_blocking<T, F>(&self, f: F) -> DbResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut LogDatabase) -> rusqlite::Result<T> + Send + 'static,
+    {
+        let ticket = Arc::new(AtomicU8::new(TICKET_QUEUED));
+        let (tx, rx) = sync_channel(1);
+        let job = write_job(f, Arc::clone(&ticket), Reply::Blocking(tx));
+        let timeouts = self.shared.timeouts;
+        self.submit(Queue::Write, job, Some(timeouts.enqueue))?;
+        wait_blocking(&rx, &ticket, timeouts.start)
+    }
+
+    /// Odczyt z puli (baza plikowa) albo u pisarza (RAM) — z wątku systemowego.
+    pub fn read_blocking<T, F>(&self, f: F) -> DbResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&LogDatabase) -> rusqlite::Result<T> + Send + 'static,
+    {
+        let ticket = Arc::new(AtomicU8::new(TICKET_QUEUED));
+        let (tx, rx) = sync_channel(1);
+        let job = read_job(f, Arc::clone(&ticket), Reply::Blocking(tx));
+        let timeouts = self.shared.timeouts;
+        self.submit(Queue::Read, job, Some(timeouts.enqueue))?;
+        wait_blocking(&rx, &ticket, timeouts.start)
+    }
+
+    /// Zapis dla kodu `async` (axum, sync): pełna kolejka to od razu [`DbError::Busy`].
+    pub async fn write<T, F>(&self, f: F) -> DbResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut LogDatabase) -> rusqlite::Result<T> + Send + 'static,
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let job = write_job(f, Arc::new(AtomicU8::new(TICKET_QUEUED)), Reply::Async(tx));
+        self.submit(Queue::Write, job, None)?;
+        rx.await.unwrap_or(Err(DbError::Closed))
+    }
+
+    /// Odczyt dla kodu `async`: pełna kolejka to od razu [`DbError::Busy`].
+    pub async fn read<T, F>(&self, f: F) -> DbResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&LogDatabase) -> rusqlite::Result<T> + Send + 'static,
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let job = read_job(f, Arc::new(AtomicU8::new(TICKET_QUEUED)), Reply::Async(tx));
+        self.submit(Queue::Read, job, None)?;
+        rx.await.unwrap_or(Err(DbError::Closed))
+    }
+
+    /// Przygotowuje podmianę pliku bazy: wstrzymuje przyjmowanie zadań, odrzuca zadania z
+    /// kolejek ([`DbError::Suspended`]), czeka najwyżej `timeout` na zadania w toku i zamyka
+    /// całą pulę czytelników. Zadanie w toku dłuższe niż `timeout` przerywa operację
+    /// ([`DbError::Busy`]) bez żadnej zmiany stanu bazy.
+    ///
+    /// Wywołujący nie może trzymać blokady [`Self::legacy_writer`] (zadanie w toku mogłoby na
+    /// nią czekać).
+    pub fn suspend_for_file_swap(&self, timeout: Duration) -> DbResult<SwapGuard> {
+        if in_db_worker() {
+            return Err(DbError::Reentrant);
+        }
+        let mut state = self.shared.lock();
+        let previous = state.mode;
+        match previous {
+            DbMode::Running | DbMode::Halted => {}
+            DbMode::Suspended => return Err(DbError::Busy),
+            DbMode::Closed => return Err(DbError::Closed),
+        }
+        let (rejected, readers) = Shared::drain(&mut state, DbMode::Suspended);
+        let (mut state, idle) = self.shared.wait_idle(state, timeout);
+        if !idle {
+            state.mode = previous;
+            state.reader_threads.extend(readers);
+            // Pula wraca leniwie przy następnym odczycie; istniejące wątki kończą się same.
+            drop(state);
+            self.shared.work.notify_all();
+            reject(rejected, || DbError::Suspended);
+            return Err(DbError::Busy);
+        }
+        drop(state);
+        self.shared.work.notify_all();
+        self.shared.space.notify_all();
+        reject(rejected, || DbError::Suspended);
+        for reader in readers {
+            let _ = reader.join();
+        }
+        Ok(SwapGuard {
+            shared: Arc::clone(&self.shared),
+            decided: false,
+        })
+    }
+
+    /// Wznawia uchwyt wstrzymany po podmianie pliku ([`DbMode::Halted`]), np. po udanym
+    /// ponownym otwarciu bazy albo przejściu do pracy w RAM. Plik puli jest odczytywany z
+    /// bieżącego połączenia piszącego (wywołujący nie trzyma jego blokady).
+    pub fn resume(&self) -> DbResult<()> {
+        resume_shared(&self.shared)
+    }
+
+    /// Zamyka uchwyt: odrzuca zadania z kolejek, czeka najwyżej `timeout` na zadania w toku
+    /// i dołącza wątki. Zwraca `true` przy czystym zamknięciu. Idempotentne.
+    pub fn shutdown(&self, timeout: Duration) -> bool {
+        shutdown_shared(&self.shared, timeout)
+    }
+}
+
+fn resume_shared(shared: &Arc<Shared>) -> DbResult<()> {
+    let path = shared.reader_path();
+    let mut state = shared.lock();
+    match state.mode {
+        DbMode::Closed => Err(DbError::Closed),
+        DbMode::Running => Ok(()),
+        DbMode::Suspended | DbMode::Halted => {
+            state.mode = DbMode::Running;
+            state.reader_path = path;
+            state.readers_open = false;
+            Ok(())
+        }
+    }
+}
+
+/// Wstrzymanie uchwytu na czas podmiany pliku bazy ([`DbHandle::suspend_for_file_swap`]).
+///
+/// Decyzję podejmuje jawnie [`Self::resume`] (pula wraca leniwie dla bieżącego pliku),
+/// [`Self::halt`] albo [`Self::close_permanently`]. Upuszczenie bez decyzji (błąd pośredni,
+/// panika) przechodzi w bezpieczny stan [`DbMode::Halted`]: zadania są odrzucane, żaden wątek
+/// nie czeka, a [`DbHandle::resume`] może później wznowić pracę.
+#[must_use = "decide with resume(), halt() or close_permanently()"]
+pub struct SwapGuard {
+    shared: Arc<Shared>,
+    decided: bool,
+}
+
+impl SwapGuard {
+    /// Podmiana zakończona: uchwyt znowu przyjmuje zadania na bieżącym pliku.
+    pub fn resume(mut self) -> DbResult<()> {
+        self.decided = true;
+        resume_shared(&self.shared)
+    }
+
+    /// Ponowne otwarcie bazy nie powiodło się: zadania są odrzucane do czasu decyzji
+    /// operatora ([`DbHandle::resume`]).
+    pub fn halt(mut self) {
+        self.decided = true;
+        set_halted(&self.shared);
+    }
+
+    /// D-10: baza wróciła do schematu poprzedniej wersji, program można tylko zamknąć.
+    pub fn close_permanently(mut self) {
+        self.decided = true;
+        set_halted(&self.shared);
+    }
+}
+
+fn set_halted(shared: &Shared) {
+    let mut state = shared.lock();
+    if state.mode != DbMode::Closed {
+        state.mode = DbMode::Halted;
+    }
+}
+
+impl Drop for SwapGuard {
+    fn drop(&mut self) {
+        if !self.decided {
+            log::warn!("log database file swap ended without a decision; the handle is halted");
+            set_halted(&self.shared);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -7,63 +7,78 @@ use super::error::SyncError;
 use crate::core::ingest::{ImportOptions, QsoIngestor};
 use crate::core::qso::{QsoIdentity, QsoRecord};
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
+/// Wynik operacji magazynu: obiektowo-bezpieczne `async` bez dodatkowych crate'ów.
+pub type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, SyncError>> + Send + 'a>>;
+
 /// Obiektowo-bezpieczny interfejs magazynu synchronizacji (kompatybilny z `Arc<dyn SyncStore>`).
+///
+/// Metody są `async` (`v1.5.0` #3): procedura Catch-Up działa w zadaniach Tokio, więc magazyn
+/// SQLite czeka na wątki `DbHandle` zamiast blokować worker runtime'u.
 pub trait SyncStore: Send + Sync + 'static {
     /// Zwraca zbiór tożsamości `QsoIdentity` dla wskazanego dziennika.
-    fn inventory(&self, journal: &str) -> Result<HashSet<QsoIdentity>, SyncError>;
+    fn inventory<'a>(&'a self, journal: &'a str) -> StoreFuture<'a, HashSet<QsoIdentity>>;
 
     /// Pobiera pełne rekordy QSO dla wskazanych tożsamości z danego dziennika.
-    fn records_for(
-        &self,
-        journal: &str,
-        wanted: &HashSet<QsoIdentity>,
-    ) -> Result<Vec<QsoRecord>, SyncError>;
+    fn records_for<'a>(
+        &'a self,
+        journal: &'a str,
+        wanted: &'a HashSet<QsoIdentity>,
+    ) -> StoreFuture<'a, Vec<QsoRecord>>;
 
     /// Importuje partię rekordów QSO do wskazanego dziennika bez nadpisywania i usuwania.
     /// Zwraca liczbę nowo wstawionych rekordów.
-    fn import(&self, journal: &str, qsos: Vec<QsoRecord>) -> Result<usize, SyncError>;
+    fn import<'a>(&'a self, journal: &'a str, qsos: Vec<QsoRecord>) -> StoreFuture<'a, usize>;
 }
 
 impl SyncStore for QsoIngestor {
-    fn inventory(&self, journal: &str) -> Result<HashSet<QsoIdentity>, SyncError> {
-        let db = self
-            .db()
-            .lock()
-            .map_err(|e| SyncError::Store(e.to_string()))?;
-        db.existing_identities(journal)
-            .map_err(|e| SyncError::Store(e.to_string()))
+    fn inventory<'a>(&'a self, journal: &'a str) -> StoreFuture<'a, HashSet<QsoIdentity>> {
+        let journal = journal.to_string();
+        Box::pin(async move {
+            self.db()
+                .read(move |db| db.existing_identities(&journal))
+                .await
+                .map_err(|e| SyncError::Store(e.to_string()))
+        })
     }
 
-    fn records_for(
-        &self,
-        journal: &str,
-        wanted: &HashSet<QsoIdentity>,
-    ) -> Result<Vec<QsoRecord>, SyncError> {
-        let db = self
-            .db()
-            .lock()
-            .map_err(|e| SyncError::Store(e.to_string()))?;
-        let all_qsos = db
-            .get_all_qsos_for_journal(journal)
-            .map_err(|e| SyncError::Store(e.to_string()))?;
-        Ok(all_qsos
-            .into_iter()
-            .filter(|q| wanted.contains(&q.identity()))
-            .collect())
+    fn records_for<'a>(
+        &'a self,
+        journal: &'a str,
+        wanted: &'a HashSet<QsoIdentity>,
+    ) -> StoreFuture<'a, Vec<QsoRecord>> {
+        let journal = journal.to_string();
+        let wanted = wanted.clone();
+        Box::pin(async move {
+            self.db()
+                .read(move |db| {
+                    let all_qsos = db.get_all_qsos_for_journal(&journal)?;
+                    Ok(all_qsos
+                        .into_iter()
+                        .filter(|q| wanted.contains(&q.identity()))
+                        .collect())
+                })
+                .await
+                .map_err(|e| SyncError::Store(e.to_string()))
+        })
     }
 
-    fn import(&self, journal: &str, qsos: Vec<QsoRecord>) -> Result<usize, SyncError> {
+    fn import<'a>(&'a self, journal: &'a str, qsos: Vec<QsoRecord>) -> StoreFuture<'a, usize> {
         let options = ImportOptions {
             journal_id: journal.to_string(),
             enrich: false,
             keep_probable_duplicates: false,
         };
-        let report = self
-            .import_batch(qsos, &options)
-            .map_err(|e| SyncError::Store(e.to_string()))?;
-        Ok(report.inserted)
+        Box::pin(async move {
+            let report = self
+                .import_batch_async(qsos, &options)
+                .await
+                .map_err(|e| SyncError::Store(e.to_string()))?;
+            Ok(report.inserted)
+        })
     }
 }
 
@@ -112,49 +127,53 @@ impl MemorySyncStore {
 }
 
 impl SyncStore for MemorySyncStore {
-    fn inventory(&self, journal: &str) -> Result<HashSet<QsoIdentity>, SyncError> {
-        let d = self
-            .data
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(d.get(journal)
-            .map(|m| m.keys().cloned().collect())
-            .unwrap_or_default())
+    fn inventory<'a>(&'a self, journal: &'a str) -> StoreFuture<'a, HashSet<QsoIdentity>> {
+        Box::pin(async move {
+            let d = self
+                .data
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Ok(d.get(journal)
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default())
+        })
     }
 
-    fn records_for(
-        &self,
-        journal: &str,
-        wanted: &HashSet<QsoIdentity>,
-    ) -> Result<Vec<QsoRecord>, SyncError> {
-        let d = self
-            .data
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match d.get(journal) {
-            Some(m) => Ok(m
-                .iter()
-                .filter(|(id, _)| wanted.contains(id))
-                .map(|(_, q)| q.clone())
-                .collect()),
-            None => Ok(Vec::new()),
-        }
+    fn records_for<'a>(
+        &'a self,
+        journal: &'a str,
+        wanted: &'a HashSet<QsoIdentity>,
+    ) -> StoreFuture<'a, Vec<QsoRecord>> {
+        Box::pin(async move {
+            let d = self
+                .data
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Ok(d.get(journal).map_or_else(Vec::new, |m| {
+                m.iter()
+                    .filter(|(id, _)| wanted.contains(id))
+                    .map(|(_, q)| q.clone())
+                    .collect()
+            }))
+        })
     }
 
-    fn import(&self, journal: &str, qsos: Vec<QsoRecord>) -> Result<usize, SyncError> {
-        let mut d = self
-            .data
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let journal_map = d.entry(journal.to_string()).or_default();
-        let mut inserted = 0;
-        for q in qsos {
-            let id = q.identity();
-            if let std::collections::hash_map::Entry::Vacant(e) = journal_map.entry(id) {
-                e.insert(q);
-                inserted += 1;
+    fn import<'a>(&'a self, journal: &'a str, qsos: Vec<QsoRecord>) -> StoreFuture<'a, usize> {
+        Box::pin(async move {
+            let mut d = self
+                .data
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let journal_map = d.entry(journal.to_string()).or_default();
+            let mut inserted = 0;
+            for q in qsos {
+                let id = q.identity();
+                if let std::collections::hash_map::Entry::Vacant(e) = journal_map.entry(id) {
+                    e.insert(q);
+                    inserted += 1;
+                }
             }
-        }
-        Ok(inserted)
+            Ok(inserted)
+        })
     }
 }

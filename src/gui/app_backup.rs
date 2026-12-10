@@ -10,7 +10,8 @@ use super::SpLogApp;
 use crate::core::backup::{
     BackupError, BackupManager, DbFingerprint, RestoreOutcome, SessionMarker, SessionStart,
 };
-use crate::core::database::LogDatabase;
+use crate::core::database::handle::DB_SWAP_DRAIN_TIMEOUT;
+use crate::core::database::{DbError, DbHandle, LogDatabase, SwapGuard};
 use crate::core::i18n::{Msg, key, tr};
 use crate::gui::state::ToastSeverity;
 use crate::gui::state::runtime::LogStorage;
@@ -52,6 +53,19 @@ fn write_adif_backup(
         .map_err(|e| BackupError::WriteAdif(e.to_string()))?;
     let adif = crate::core::adif::export_adif(&qsos, "SPLogbook", callsign);
     BackupManager::backup_adif_keeping(&adif, backup_dir, keep)
+}
+
+/// Wznawia uchwyt bazy po udanej podmianie pliku.
+pub(super) fn resume_after_swap(guard: SwapGuard) {
+    if let Err(e) = guard.resume() {
+        log::error!("the log database handle could not resume after the file swap: {e}");
+    }
+}
+
+fn resume_handle(db: &DbHandle) {
+    if let Err(e) = db.resume() {
+        log::error!("the log database handle could not resume: {e}");
+    }
 }
 
 /// Decyzja operatora w oknie błędu bazy.
@@ -337,12 +351,19 @@ impl SpLogApp {
             };
             Ok::<_, String>((committed, reopened))
         });
-        let (committed, reopened) = match swapped {
-            Ok(swapped) => swapped,
+        let ((committed, reopened), guard) = match swapped {
+            Ok((Ok(swapped), guard)) => (swapped, guard),
+            // Baza zastępcza nie powstała: plik i połączenie bez zmian.
+            Ok((Err(e), guard)) => {
+                resume_after_swap(guard);
+                return self.fail(Msg::new(key::BACKUP_RESTORE_FAILED).arg("err", e));
+            }
             Err(e) => return self.fail(Msg::new(key::BACKUP_RESTORE_FAILED).arg("err", e)),
         };
 
         if let Err(error) = reopened {
+            // Uchwyt wstrzymany do decyzji operatora (ponowna próba albo praca w RAM).
+            guard.halt();
             let detail = match &committed {
                 Ok(_) => error,
                 Err(restore_error) => format!("{restore_error}; {error}"),
@@ -350,6 +371,7 @@ impl SpLogApp {
             self.enter_log_reopen_failure(detail);
             return;
         }
+        resume_after_swap(guard);
         self.reload_replaced_log();
         match committed {
             Ok(outcome) => {
@@ -372,14 +394,27 @@ impl SpLogApp {
     }
 
     /// Jedyny punkt dostępu do gniazda bazy dziennika na czas jej zamiany (przywracanie kopii,
-    /// powrót do poprzedniej wersji D-10): `f` dostaje bazę pod blokadą i może ją zastąpić.
-    pub(super) fn with_log_slot<T>(&self, f: impl FnOnce(&mut LogDatabase) -> T) -> T {
+    /// powrót do poprzedniej wersji D-10). Najpierw `DbHandle` wstrzymuje kolejki i zamyka całą
+    /// pulę czytelników (`v1.5.0` #3, `journal_mode=DELETE` i `rename` wymagają wyłączności),
+    /// potem `f` dostaje jedyne połączenie piszące pod blokadą i może je zastąpić. Wywołujący
+    /// decyduje o wznowieniu zwróconym [`SwapGuard`] po zwolnieniu blokady; zadanie w toku
+    /// dłuższe niż [`DB_SWAP_DRAIN_TIMEOUT`] przerywa operację bez zmian (`DbError::Busy`).
+    pub(super) fn with_log_slot<T>(
+        &self,
+        f: impl FnOnce(&mut LogDatabase) -> T,
+    ) -> Result<(T, SwapGuard), DbError> {
+        let guard = self
+            .services
+            .db
+            .suspend_for_file_swap(DB_SWAP_DRAIN_TIMEOUT)?;
         let mut db = self
             .services
             .log_db
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        f(&mut db)
+        let result = f(&mut db);
+        drop(db);
+        Ok((result, guard))
     }
 
     /// Po podmianie bazy stan UI wskazujący wiersze poprzedniej bazy jest nieaktualny, a
@@ -443,6 +478,7 @@ impl SpLogApp {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) = file_db;
                 self.runtime.backup.storage = LogStorage::File;
+                resume_handle(&self.services.db);
                 self.reload_replaced_log();
                 self.say(Msg::new(key::DB_REOPEN_DONE));
             }
@@ -470,6 +506,8 @@ impl SpLogApp {
             Ok(()) => {
                 log::warn!("the operator chose to continue with an in-memory log");
                 self.runtime.backup.storage = LogStorage::MemoryOnly;
+                // Baza w RAM: bez puli czytelników, odczyty idą do pisarza.
+                resume_handle(&self.services.db);
             }
             Err(e) => log::error!("cannot enable writes to the in-memory log: {e}"),
         }

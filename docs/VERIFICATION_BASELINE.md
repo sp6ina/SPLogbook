@@ -4,7 +4,7 @@ Single source of truth for verified test counters and dependency-audit state. Co
 only here; every other document links to this file. Never update a counter without a real
 measurement, and always record the measurement date.
 
-**Data pomiaru:** 2026-12-10 (ostatni pomiar: `v1.5.0` Bramka `#2` na gałęzi `dev/1.5.0` — sprzątanie granic modułów D-29 do pustej listy wyjątków; wcześniej tego dnia Bramka `#1`, D-10; pełny przebieg bez filtra, `--locked --no-fail-fast`; poprzednio 2026-12-09, Bramka `#0`)
+**Data pomiaru:** 2026-12-10 (ostatni pomiar: `v1.5.0` Bramka `#3` na gałęzi `dev/1.5.0` — `DbHandle`: jedyny pisarz SQLite i pula tylko do odczytu; wcześniej tego dnia Bramki `#1` (D-10) i `#2` (D-29); pełny przebieg bez filtra, `--locked --no-fail-fast`; poprzednio 2026-12-09, Bramka `#0`)
 **Środowisko:** Fedora Linux x86_64, `rustc 1.99.0`, `cargo 1.99.0`
 **HEAD pomiaru:** commit zawierający ten plik (`git log -1 --format=%H`)
 
@@ -31,9 +31,9 @@ cargo +1.99.0 test --locked --workspace --all-targets --no-fail-fast
 
 | Metric | Value |
 |---|---|
-| TOTAL REGISTERED TESTS: | 4468 |
-| TOTAL EXECUTED TESTS: | 4457 |
-| TOTAL PASSED TESTS: | 4457 |
+| TOTAL REGISTERED TESTS: | 4490 |
+| TOTAL EXECUTED TESTS: | 4479 |
+| TOTAL PASSED TESTS: | 4479 |
 | TOTAL FAILED TESTS: | 0 |
 | TOTAL IGNORED TESTS: | 11 |
 | HIL IGNORED TESTS: | 10 |
@@ -51,11 +51,11 @@ prompt, that single test may still be skipped locally (`filtered <= 1`); CI neve
 
 | Suite | Value |
 |---|---|
-| `security_guard` (incl. `chrono_replacement_*`, `f20r4_*`, `p1_f21_*`, F-18/eQSL/F-06 rules, ADR-72 release guards, D-36 crash/symbol guards, `v1.5.0` gate `#0` hygiene guards, `v1.5.0` gate `#1` D-10 health-proof compatibility guard) | 226 / 226 |
-| `architecture_guard` (`.lock()` ratchet GUI 89 / `log_db` 37, D-29 module boundaries with an empty exception list, D-35 no-new-C) | 19 / 19 |
+| `security_guard` (incl. `chrono_replacement_*`, `f20r4_*`, `p1_f21_*`, F-18/eQSL/F-06 rules, ADR-72 release guards, D-36 crash/symbol guards, `v1.5.0` gate `#0` hygiene guards, `v1.5.0` gate `#1` D-10 health-proof compatibility guard, `v1.5.0` gate `#3` `DbHandle` queue limits and read-only pool) | 227 / 227 |
+| `architecture_guard` (`.lock()` ratchet GUI 89 / `log_db` 37, D-29 module boundaries with an empty exception list, `DbHandle` owns the log in api/sync/ingest, D-35 no-new-C) | 21 / 21 |
 | `p1_f20_upload_selection` | 29 / 29 |
 | `p1_f20r_recovery` / `p1_f20r_sent_dates` / `p1_f20r_credential_safety` | 31 / 31, 21 / 21, 14 / 14 |
-| library unit tests (`--lib`) | 3038 executed / 3038 passed (+1 manual `#[ignore]` symbolizer helper; 3039 registered) |
+| library unit tests (`--lib`) | 3057 executed / 3057 passed (+1 manual `#[ignore]` symbolizer helper; 3058 registered) |
 | `p1_f21_cabrillo_export` | 9 / 9 |
 | `p1_f19_award_references` | 51 / 51 |
 | `p1_f16_logbook_pagination` | 55 / 55 |
@@ -105,7 +105,7 @@ prompt, that single test may still be skipped locally (`filtered <= 1`); CI neve
 | Metric | Value |
 |---|---|
 | `cargo audit` | **EXIT 0 — 0 vulnerabilities** |
-| Advisory database size at measurement | 1631 advisories (fetched live 2026-12-10 on Fedora Linux) |
+| Advisory database size at measurement | 1640 advisories (fetched live 2026-12-10 on Fedora Linux) |
 | Packages scanned | 663 crate dependencies (662 crates.io + `splogbook`) |
 | Command | `cargo audit --deny warnings --no-yanked --ignore …` (the explicit baseline in `.github/workflows/ci.yml`) |
 | Approved ignores | 7 (`unmaintained` / `yanked` transitive entries only) |

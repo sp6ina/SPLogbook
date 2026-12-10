@@ -108,7 +108,7 @@ fn id_of(db: &LogDatabase, journal: &str, call: &str) -> i64 {
 
 fn ingestor(db: Arc<Mutex<LogDatabase>>) -> QsoIngestor {
     QsoIngestor::new(
-        db,
+        crate::core::database::DbHandle::new_without_pool(db),
         Arc::new(Mutex::new(AwardsEngine::new())),
         Arc::new(Mutex::new(ScpEngine::new())),
         Arc::new(PrefixMatcher::empty()),

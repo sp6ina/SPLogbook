@@ -9890,6 +9890,11 @@ fn v150_d10_gui_automatic_rollback_restores_the_old_schema_and_blocks_work() {
     let LogStorage::SchemaRolledBack { summary } = &app.runtime.backup.storage else {
         panic!("expected the blocking rollback state");
     };
+    assert_eq!(
+        app.services.db.mode(),
+        crate::core::database::handle::DbMode::Halted,
+        "v1.5.0 #3: after D-10 the handle refuses work until the program closes"
+    );
     assert!(summary.contains(".adi"), "{summary}");
     assert!(summary.contains("pre_restore"), "{summary}");
     assert_eq!(read_schema_version(&db_path).unwrap(), Some(10));
@@ -9910,4 +9915,104 @@ fn v150_d10_gui_automatic_rollback_restores_the_old_schema_and_blocks_work() {
             .unwrap()
             .contains("DL1ABC")
     );
+}
+
+/// v1.5.0 #3 (O7): przywracanie kopii przy działającej puli czytelników — `SwapGuard`
+/// zamyka całą pulę przed podmianą pliku, a po niej pula wraca dla przywróconej bazy.
+#[test]
+fn v150_db_handle_gui_restore_closes_the_active_reader_pool_and_resumes() {
+    use crate::core::backup::BackupManager;
+    use crate::core::database::handle::{DB_READER_CONNECTIONS, DbMode};
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = s5_file_backed_app(temp.path());
+    let db_path = temp.path().join("log.db");
+    let backup = BackupManager::backup_database(&db_path, &temp.path().join("archive")).unwrap();
+    s17c_insert(&app, "DL1ABC").unwrap();
+    assert_eq!(
+        app.services
+            .db
+            .read_blocking(LogDatabase::count_all)
+            .unwrap(),
+        2
+    );
+    assert_eq!(app.services.db.reader_threads(), DB_READER_CONNECTIONS);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+
+    app.restore_from_backup(&backup);
+
+    assert_eq!(
+        s17c_latest_toast(&app).map(|t| t.0),
+        Some(crate::gui::state::ToastSeverity::Info),
+        "{:?}",
+        s17c_latest_toast(&app)
+    );
+    assert_eq!(app.services.db.mode(), DbMode::Running);
+    assert_eq!(
+        app.services
+            .db
+            .read_blocking(LogDatabase::count_all)
+            .unwrap(),
+        1,
+        "the new pool reads the restored file"
+    );
+}
+
+/// v1.5.0 #3: nieudane ponowne otwarcie wstrzymuje uchwyt (ingest i API dostają błąd), a
+/// decyzja operatora — praca w RAM — wznawia go bez puli czytelników.
+#[test]
+fn v150_db_handle_gui_failed_reopen_halts_until_the_operator_decides() {
+    use crate::core::backup::BackupManager;
+    use crate::core::database::DbError;
+    use crate::core::database::handle::DbMode;
+    use crate::core::ingest::{IngestError, QsoOrigin};
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = s5_file_backed_app(temp.path());
+    let db_path = temp.path().join("log.db");
+    let backup = BackupManager::backup_database(&db_path, &temp.path().join("archive")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let mut qso = QsoRecord::new("DL2XYZ", "40m", "SSB");
+    qso.qso_date = "20261210".to_string();
+    qso.time_on = "1200".to_string();
+
+    app.restore_from_backup_with(&backup, s17c_reopen_fails);
+
+    assert_eq!(app.services.db.mode(), DbMode::Halted);
+    assert!(matches!(
+        app.services.ingestor.ingest(qso.clone(), QsoOrigin::Form),
+        Err(IngestError::Storage(DbError::Suspended))
+    ));
+    app.continue_in_memory_only();
+    assert_eq!(app.services.db.mode(), DbMode::Running);
+    app.services
+        .ingestor
+        .ingest(qso, QsoOrigin::Form)
+        .expect("the in-memory log accepts QSOs");
+    assert_eq!(app.services.db.reader_threads(), 0, "no pool for :memory:");
+}
+
+/// v1.5.0 #3 (O9): zamknięcie programu zatrzymuje klientów bazy i dołącza wątki `db-*`.
+#[test]
+fn v150_db_handle_on_exit_closes_the_handle_and_joins_its_threads() {
+    use crate::core::database::DbError;
+    use crate::core::database::handle::DbMode;
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = s5_file_backed_app(temp.path());
+    assert_eq!(
+        app.services
+            .db
+            .read_blocking(LogDatabase::count_all)
+            .unwrap(),
+        1
+    );
+    let db = app.services.db.clone();
+
+    eframe::App::on_exit(&mut app, None);
+
+    assert_eq!(db.mode(), DbMode::Closed);
+    assert_eq!(db.reader_threads(), 0);
+    assert!(!db.writer_started());
+    assert!(matches!(
+        db.read_blocking(LogDatabase::count_all),
+        Err(DbError::Closed)
+    ));
 }

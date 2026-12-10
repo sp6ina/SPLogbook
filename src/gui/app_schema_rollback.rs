@@ -156,23 +156,50 @@ impl SpLogApp {
             Err(e) => return self.fail(fail(e)),
         };
         let out_dir = schema_rollback_dir(&db_path);
-        let swapped = self.with_log_slot(|db| -> Result<_, BackupError> {
-            let exported = export_post_migration_qsos(db, &db_path, plan, &out_dir)?;
-            let placeholder = LogDatabase::closed_placeholder()
-                .map_err(|e| BackupError::Restore(format!("Cannot close the log: {e}")))?;
+        // Wynik i to, czy pracuje plik bazy (`false` = baza zastępcza po nieudanym wycofaniu).
+        let swapped = self.with_log_slot(|db| {
+            let exported = match export_post_migration_qsos(db, &db_path, plan, &out_dir) {
+                Ok(exported) => exported,
+                Err(e) => return (Err(e), true),
+            };
+            let placeholder = match LogDatabase::closed_placeholder() {
+                Ok(placeholder) => placeholder,
+                Err(e) => {
+                    return (
+                        Err(BackupError::Restore(format!("Cannot close the log: {e}"))),
+                        true,
+                    );
+                }
+            };
             drop(std::mem::replace(db, placeholder));
-            let committed = prepared.commit(&previous);
-            if committed.is_err() {
-                // Podmiana wycofana: poprzedni (zmigrowany) plik wraca do pracy.
-                if let Ok(file_db) = LogDatabase::open_existing(&db_path) {
-                    *db = file_db;
+            match prepared.commit(&previous) {
+                Ok(outcome) => (Ok((outcome, exported)), false),
+                Err(e) => {
+                    // Podmiana wycofana: poprzedni (zmigrowany) plik wraca do pracy.
+                    let reopened =
+                        LogDatabase::open_existing(&db_path).map(|file_db| *db = file_db);
+                    (Err(e), reopened.is_ok())
                 }
             }
-            committed.map(|outcome| (outcome, exported))
         });
-        let (outcome, exported) = match swapped {
-            Ok(done) => done,
-            Err(e) => return self.fail(fail(e)),
+        let ((result, live), guard) = match swapped {
+            Ok(swapped) => swapped,
+            Err(e) => return self.fail(Msg::new(key::UPDATE_ROLLBACK_FAILED).arg("err", e)),
+        };
+        let (outcome, exported) = match result {
+            Ok(done) => {
+                // D-10: baza ma schemat poprzedniej wersji; ta wersja może się tylko zamknąć.
+                guard.close_permanently();
+                done
+            }
+            Err(e) => {
+                if live {
+                    super::app_backup::resume_after_swap(guard);
+                } else {
+                    guard.halt();
+                }
+                return self.fail(fail(e));
+            }
         };
         let saved = match (&outcome, &previous) {
             (RestoreOutcome::Saved(copy), _) | (_, PreviousDatabase::Saved(copy)) => {
@@ -231,8 +258,16 @@ impl SpLogApp {
                 return None;
             }
         };
-        let exported = match self
-            .with_log_slot(|db| export_post_migration_qsos(db, &db_path, plan, &out_dir))
+        // Tylko odczyt: eksport z puli czytelników `DbHandle`, bez wstrzymywania bazy.
+        let export = {
+            let (db_path, plan, out_dir) = (db_path.clone(), plan.clone(), out_dir.clone());
+            self.services.db.read_blocking(move |db| {
+                Ok(export_post_migration_qsos(db, &db_path, &plan, &out_dir))
+            })
+        };
+        let exported = match export
+            .map_err(|e| BackupError::WriteAdif(e.to_string()))
+            .and_then(|r| r)
         {
             Ok(exported) => exported,
             Err(e) => {

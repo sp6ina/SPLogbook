@@ -1,0 +1,439 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Mariusz Woźniak (SP6INA)
+
+//! Testy `DbHandle` (v1.5.0 #3): wyłącznie `tempdir` i `:memory:`.
+
+use super::*;
+use crate::core::backup::{BackupManager, PreviousDatabase};
+use crate::core::qso::QsoRecord;
+use std::sync::mpsc::channel;
+
+fn qso(call: &str) -> QsoRecord {
+    let mut q = QsoRecord::new(call, "20m", "CW");
+    q.qso_date = "20261210".to_string();
+    q.time_on = "120000".to_string();
+    q.journal_id = Some("DEFAULT".to_string());
+    q
+}
+
+fn file_handle(dir: &std::path::Path) -> (DbHandle, PathBuf) {
+    let path = dir.join("log.db");
+    let db = LogDatabase::open(&path).expect("open log");
+    db.insert_qso(&qso("SP1AAA")).expect("seed");
+    (DbHandle::new(Arc::new(Mutex::new(db))), path)
+}
+
+fn memory_handle() -> DbHandle {
+    DbHandle::new(Arc::new(Mutex::new(
+        LogDatabase::open_in_memory().expect("memory log"),
+    )))
+}
+
+fn count(handle: &DbHandle) -> usize {
+    handle.read_blocking(LogDatabase::count_all).expect("count")
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+}
+
+fn sidecar(path: &std::path::Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+#[test]
+fn v150_db_handle_writes_and_reads_in_wal_with_a_lazy_reader_pool() {
+    let dir = tempfile::tempdir().unwrap();
+    let (handle, _) = file_handle(dir.path());
+    assert!(!handle.writer_started(), "no worker before the first call");
+    assert_eq!(handle.reader_threads(), 0);
+
+    let id = handle
+        .write_blocking(|db| db.insert_qso(&qso("SP2BBB")))
+        .unwrap();
+    assert!(id > 0);
+    assert!(handle.writer_started());
+    assert_eq!(handle.reader_threads(), 0, "writes do not start the pool");
+
+    assert_eq!(count(&handle), 2, "a reader sees the committed write");
+    assert_eq!(handle.reader_threads(), DB_READER_CONNECTIONS);
+    let names: Vec<String> = (0..DB_READER_CONNECTIONS)
+        .map(|n| format!("{DB_READER_THREAD_PREFIX}{n}"))
+        .collect();
+    assert_eq!(names, ["db-reader-0", "db-reader-1"]);
+}
+
+#[test]
+fn v150_db_handle_long_read_does_not_block_the_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (handle, _) = file_handle(dir.path());
+    let reader = handle.clone();
+    let (started_tx, started_rx) = channel();
+    let long_read = std::thread::spawn(move || {
+        reader.read_blocking(move |db| {
+            let tx = db.raw_conn().unchecked_transaction()?;
+            let before = db.count_all()?;
+            started_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(600));
+            let after = db.count_all()?;
+            tx.commit()?;
+            Ok((before, after))
+        })
+    });
+    started_rx.recv().unwrap();
+    let started = Instant::now();
+    handle
+        .write_blocking(|db| db.insert_qso(&qso("SP3CCC")))
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(400),
+        "the write waited for the long read: {:?}",
+        started.elapsed()
+    );
+    let (before, after) = long_read.join().unwrap().unwrap();
+    assert_eq!((before, after), (1, 1), "the read keeps its WAL snapshot");
+    assert_eq!(count(&handle), 2);
+}
+
+#[test]
+fn v150_db_handle_readers_reject_writes_and_foreign_schemas() {
+    let dir = tempfile::tempdir().unwrap();
+    let (handle, path) = file_handle(dir.path());
+    let refused = handle.read_blocking(|db| db.insert_qso(&qso("SP4DDD")));
+    assert!(
+        matches!(refused, Err(DbError::Sqlite(_))),
+        "query_only reader: {refused:?}"
+    );
+    assert_eq!(count(&handle), 1);
+
+    let old = dir.path().join("old.db");
+    {
+        let db = LogDatabase::open(&old).unwrap();
+        LogDatabase::rollback_migration_11(db.raw_conn()).unwrap();
+    }
+    let err = LogDatabase::open_reader(&old).err().expect("older schema");
+    assert!(err.to_string().contains("v10"), "{err}");
+    assert!(LogDatabase::open_reader(&path).is_ok());
+}
+
+#[test]
+fn v150_db_handle_memory_log_routes_reads_to_the_writer() {
+    let handle = memory_handle();
+    handle
+        .write_blocking(|db| db.insert_qso(&qso("SP5EEE")))
+        .unwrap();
+    assert_eq!(count(&handle), 1);
+    assert_eq!(handle.reader_threads(), 0, "no pool for :memory:");
+    assert!(handle.writer_started());
+
+    let rt = runtime();
+    let n = rt
+        .block_on(handle.read(LogDatabase::count_all))
+        .expect("async read");
+    assert_eq!(n, 1);
+    let id = rt
+        .block_on(handle.write(|db| db.insert_qso(&qso("SP6FFF"))))
+        .expect("async write");
+    assert!(id > 0);
+}
+
+#[test]
+fn v150_db_handle_full_queue_is_busy_for_async_and_bounded_for_blocking() {
+    let handle = DbHandle::new_with_test_timeouts(
+        Arc::new(Mutex::new(LogDatabase::open_in_memory().unwrap())),
+        Duration::from_millis(300),
+        Duration::from_secs(30),
+    );
+    let (release_tx, release_rx) = channel::<()>();
+    let (busy_tx, busy_rx) = channel();
+    let blocker = {
+        let handle = handle.clone();
+        std::thread::spawn(move || {
+            handle.write_blocking(move |_| {
+                busy_tx.send(()).unwrap();
+                release_rx.recv().ok();
+                Ok(())
+            })
+        })
+    };
+    busy_rx.recv().unwrap();
+    let rt = runtime();
+    let mut queued = Vec::new();
+    for n in 0..DB_WRITER_QUEUE_CAPACITY {
+        let handle = handle.clone();
+        queued.push(std::thread::spawn(move || {
+            handle.write_blocking(move |db| db.insert_qso(&qso(&format!("SP7G{n:02}"))))
+        }));
+    }
+    while handle.queued_writes() < DB_WRITER_QUEUE_CAPACITY {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let started = Instant::now();
+    let refused = rt.block_on(handle.write(|_| Ok(())));
+    assert!(matches!(refused, Err(DbError::Busy)), "{refused:?}");
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "async never waits"
+    );
+
+    let started = Instant::now();
+    let refused = handle.write_blocking(|_| Ok(()));
+    assert!(matches!(refused, Err(DbError::Busy)), "{refused:?}");
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_millis(250) && waited < Duration::from_secs(3),
+        "bounded wait: {waited:?}"
+    );
+
+    release_tx.send(()).unwrap();
+    blocker.join().unwrap().unwrap();
+    for job in queued {
+        job.join().unwrap().unwrap();
+    }
+    assert_eq!(count(&handle), DB_WRITER_QUEUE_CAPACITY);
+}
+
+#[test]
+fn v150_db_handle_panic_rolls_back_and_keeps_the_worker() {
+    let handle = memory_handle();
+    let result: DbResult<()> = handle.write_blocking(|db| {
+        db.raw_conn().execute_batch("BEGIN")?;
+        db.insert_qso(&qso("SP8HHH"))?;
+        panic!("boom inside a transaction");
+    });
+    match result {
+        Err(DbError::Panicked(detail)) => assert!(detail.contains("boom"), "{detail}"),
+        other => panic!("expected Panicked, got {other:?}"),
+    }
+    assert_eq!(count(&handle), 0, "the open transaction was rolled back");
+    handle
+        .write_blocking(|db| db.insert_qso(&qso("SP9III")))
+        .expect("the writer keeps working");
+    assert_eq!(count(&handle), 1);
+    assert!(
+        handle
+            .legacy_writer()
+            .lock()
+            .unwrap()
+            .raw_conn()
+            .is_autocommit(),
+        "no transaction is left open"
+    );
+}
+
+#[test]
+fn v150_db_handle_nested_calls_from_a_db_thread_are_refused() {
+    let handle = memory_handle();
+    let nested = handle.clone();
+    let inner = handle
+        .write_blocking(move |_| Ok(nested.read_blocking(LogDatabase::count_all).err()))
+        .unwrap();
+    assert!(matches!(inner, Some(DbError::Reentrant)), "{inner:?}");
+}
+
+#[test]
+fn v150_db_handle_cancels_a_write_that_cannot_start_and_never_runs_it_later() {
+    let handle = DbHandle::new_with_test_timeouts(
+        Arc::new(Mutex::new(LogDatabase::open_in_memory().unwrap())),
+        Duration::from_secs(5),
+        Duration::from_millis(200),
+    );
+    // Model błędu, przed którym chroni bilet: wywołujący trzyma blokadę połączenia piszącego.
+    let held = handle.legacy_writer().lock().unwrap();
+    let refused = handle.write_blocking(|db| db.insert_qso(&qso("SP0JJJ")));
+    assert!(matches!(refused, Err(DbError::Busy)), "{refused:?}");
+    drop(held);
+    handle
+        .write_blocking(|db| db.insert_qso(&qso("SP0KKK")))
+        .unwrap();
+    let calls = handle
+        .read_blocking(|db| db.get_all_distinct_callsigns_for_journal("DEFAULT"))
+        .unwrap();
+    assert_eq!(
+        calls,
+        vec!["SP0KKK".to_string()],
+        "the cancelled write never ran"
+    );
+}
+
+#[test]
+fn v150_db_handle_shutdown_joins_workers_and_is_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (handle, _) = file_handle(dir.path());
+    assert_eq!(count(&handle), 1);
+    assert!(handle.writer_started() || handle.reader_threads() > 0);
+    assert!(handle.shutdown(Duration::from_secs(2)));
+    assert_eq!(handle.mode(), DbMode::Closed);
+    assert_eq!(handle.reader_threads(), 0);
+    assert!(!handle.writer_started());
+    assert!(matches!(
+        handle.write_blocking(|_| Ok(())),
+        Err(DbError::Closed)
+    ));
+    assert!(matches!(
+        runtime().block_on(handle.read(|_| Ok(()))),
+        Err(DbError::Closed)
+    ));
+    assert!(handle.shutdown(Duration::from_secs(1)), "idempotent");
+}
+
+#[test]
+fn v150_db_handle_last_clone_drop_shuts_the_workers_down() {
+    let handle = memory_handle();
+    handle.write_blocking(|_| Ok(())).unwrap();
+    let shared = Arc::clone(&handle.shared);
+    drop(handle);
+    let state = shared.lock();
+    assert_eq!(state.mode, DbMode::Closed);
+    assert!(state.writer_thread.is_none());
+}
+
+#[test]
+fn v150_db_handle_an_open_reader_blocks_the_single_file_step_of_a_restore() {
+    // Dlaczego pula musi być zamknięta przed podmianą: `journal_mode=DELETE` wymaga wyłączności.
+    let dir = tempfile::tempdir().unwrap();
+    let (handle, path) = file_handle(dir.path());
+    assert_eq!(count(&handle), 1);
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other.busy_timeout(Duration::from_millis(100)).unwrap();
+    let with_pool = other.pragma_update_and_check(None, "journal_mode", "DELETE", |row| {
+        row.get::<_, String>(0)
+    });
+    assert!(
+        !matches!(with_pool.as_deref(), Ok("delete")),
+        "an open reader must prevent leaving WAL: {with_pool:?}"
+    );
+}
+
+#[test]
+fn v150_db_handle_swap_closes_the_pool_restores_and_resumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (handle, path) = file_handle(dir.path());
+    let backup = BackupManager::backup_database(&path, &dir.path().join("archive")).unwrap();
+    handle
+        .write_blocking(|db| db.insert_qso(&qso("SP2LATE")))
+        .unwrap();
+    assert_eq!(count(&handle), 2);
+    assert_eq!(handle.reader_threads(), DB_READER_CONNECTIONS);
+
+    let prepared = BackupManager::prepare_restore(&backup, &path).unwrap();
+    let previous = BackupManager::save_before_restore(&path, &dir.path().join("pre")).unwrap();
+    assert!(matches!(previous, PreviousDatabase::Saved(_)));
+
+    let guard = handle
+        .suspend_for_file_swap(Duration::from_secs(5))
+        .expect("suspend");
+    assert_eq!(handle.mode(), DbMode::Suspended);
+    assert_eq!(
+        handle.reader_threads(),
+        0,
+        "every reader connection is closed"
+    );
+    assert!(matches!(
+        handle.read_blocking(LogDatabase::count_all),
+        Err(DbError::Suspended)
+    ));
+    {
+        let mut slot = handle.legacy_writer().lock().unwrap();
+        drop(std::mem::replace(
+            &mut *slot,
+            LogDatabase::closed_placeholder().unwrap(),
+        ));
+        prepared
+            .commit(&previous)
+            .expect("commit with the pool closed");
+        assert!(!sidecar(&path, "-wal").exists());
+        assert!(!sidecar(&path, "-shm").exists());
+        *slot = LogDatabase::open_existing(&path).unwrap();
+    }
+    guard.resume().unwrap();
+    assert_eq!(handle.mode(), DbMode::Running);
+    assert_eq!(
+        count(&handle),
+        1,
+        "the restored file is served by a new pool"
+    );
+    assert_eq!(handle.reader_threads(), DB_READER_CONNECTIONS);
+}
+
+#[test]
+fn v150_db_handle_swap_waits_for_in_flight_work_and_aborts_without_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (handle, _) = file_handle(dir.path());
+    let (started_tx, started_rx) = channel();
+    let (release_tx, release_rx) = channel::<()>();
+    let reader = handle.clone();
+    let long_read = std::thread::spawn(move || {
+        reader.read_blocking(move |db| {
+            started_tx.send(()).unwrap();
+            release_rx.recv().ok();
+            db.count_all()
+        })
+    });
+    started_rx.recv().unwrap();
+    let refused = handle.suspend_for_file_swap(Duration::from_millis(200));
+    assert!(matches!(refused, Err(DbError::Busy)), "{:?}", refused.err());
+    assert_eq!(handle.mode(), DbMode::Running, "nothing changed");
+    release_tx.send(()).unwrap();
+    assert_eq!(long_read.join().unwrap().unwrap(), 1);
+    assert_eq!(count(&handle), 1, "the pool comes back lazily");
+}
+
+#[test]
+fn v150_db_handle_dropped_swap_guard_halts_safely_and_can_resume() {
+    let handle = memory_handle();
+    {
+        let _guard = handle
+            .suspend_for_file_swap(Duration::from_secs(1))
+            .unwrap();
+        // Błąd pośredni: strażnik upuszczony bez decyzji.
+    }
+    assert_eq!(handle.mode(), DbMode::Halted);
+    assert!(matches!(
+        handle.write_blocking(|_| Ok(())),
+        Err(DbError::Suspended)
+    ));
+    handle.resume().unwrap();
+    assert_eq!(handle.mode(), DbMode::Running);
+    handle.write_blocking(|_| Ok(())).unwrap();
+
+    let guard = handle
+        .suspend_for_file_swap(Duration::from_secs(1))
+        .unwrap();
+    guard.close_permanently();
+    assert_eq!(
+        handle.mode(),
+        DbMode::Halted,
+        "D-10: the program can only close"
+    );
+    assert!(matches!(
+        handle
+            .suspend_for_file_swap(Duration::from_secs(1))
+            .map(SwapGuard::halt),
+        Ok(())
+    ));
+}
+
+#[test]
+fn v150_db_handle_swap_is_refused_twice_and_after_shutdown() {
+    let handle = memory_handle();
+    let guard = handle
+        .suspend_for_file_swap(Duration::from_secs(1))
+        .unwrap();
+    assert!(matches!(
+        handle.suspend_for_file_swap(Duration::from_secs(1)),
+        Err(DbError::Busy)
+    ));
+    guard.resume().unwrap();
+    assert!(handle.shutdown(Duration::from_secs(1)));
+    assert!(matches!(
+        handle.suspend_for_file_swap(Duration::from_secs(1)),
+        Err(DbError::Closed)
+    ));
+}

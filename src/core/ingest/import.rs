@@ -3,7 +3,7 @@
 
 //! Zbiorczy import rekordów QSO w potoku `core::ingest` (PIPE-3).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::PoisonError;
 
 use crate::core::qso::{QsoIdentity, QsoIssue, QsoRecord};
@@ -88,8 +88,8 @@ impl QsoIngestor {
     /// Przetwarza i zapisuje zbiorczo partię rekordów QSO (np. z importu ADIF).
     ///
     /// Kolejność kroków:
-    /// 1. Pobranie istniejących tożsamości `QsoIdentity` dla `options.journal_id` z bazy
-    ///    i natychmiastowe zwolnienie blokady `LogDatabase`.
+    /// 1. Pobranie istniejących tożsamości `QsoIdentity` dla `options.journal_id` z puli
+    ///    czytelników `DbHandle` (`v1.5.0` #3).
     /// 2. Dla każdego rekordu w kolejności wejściowej (bez trzymania blokad):
     ///    - przypisanie `qso.journal_id = Some(options.journal_id.clone())`,
     ///    - normalizacja pól przez `normalize_qso_fields` (dedukcja pasma z częstotliwości,
@@ -100,8 +100,8 @@ impl QsoIngestor {
     ///      pierwszego `QsoIssue`),
     ///    - deduplikacja przez `qso.identity()` względem rekordów w bazie i zaakceptowanych
     ///      wcześniej w tej samej partii (`skipped_duplicates`).
-    /// 3. Zapis zaakceptowanych rekordów przez `LogDatabase::batch_insert_qsos` pod pojedynczą
-    ///    blokadą bazy (pomijany dla pustej partii).
+    /// 3. Zapis zaakceptowanych rekordów przez `LogDatabase::batch_insert_qsos` w jednym zadaniu
+    ///    pisarza `DbHandle` (pomijany dla pustej partii).
     /// 4. Rejestracja zapisanych rekordów w `AwardsEngine` pod osobną blokadą.
     /// 5. Dodanie znaków wywoławczych zapisanych rekordów do `ScpEngine` pod osobną blokadą.
     pub fn import_batch(
@@ -109,22 +109,62 @@ impl QsoIngestor {
         qsos: Vec<QsoRecord>,
         options: &ImportOptions,
     ) -> Result<ImportReport, IngestError> {
-        let mut seen_identities = {
-            let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
-            db.existing_identities(&options.journal_id)
-                .map_err(IngestError::Storage)?
-        };
+        let journal = options.journal_id.clone();
+        let seen_identities = self
+            .db
+            .read_blocking(move |db| db.existing_identities(&journal))
+            .map_err(IngestError::Storage)?;
+        let (accepted, counts) = self.prepare_import(seen_identities, qsos, options);
+        if accepted.is_empty() {
+            return Ok(counts.report(0));
+        }
+        let accepted = self
+            .db
+            .write_blocking(move |db| db.batch_insert_qsos(&accepted).map(|_| accepted))
+            .map_err(IngestError::Storage)?;
+        Ok(self.finish_import(&accepted, counts))
+    }
 
+    /// Jak [`Self::import_batch`], dla kodu `async` (synchronizacja LAN): odczyt tożsamości i
+    /// zapis partii czekają na wątki bazy (`DbHandle::read`/`write`) bez blokowania workera
+    /// Tokio. Wynik i kolejność kroków są identyczne.
+    pub async fn import_batch_async(
+        &self,
+        qsos: Vec<QsoRecord>,
+        options: &ImportOptions,
+    ) -> Result<ImportReport, IngestError> {
+        let journal = options.journal_id.clone();
+        let seen_identities = self
+            .db
+            .read(move |db| db.existing_identities(&journal))
+            .await
+            .map_err(IngestError::Storage)?;
+        let (accepted, counts) = self.prepare_import(seen_identities, qsos, options);
+        if accepted.is_empty() {
+            return Ok(counts.report(0));
+        }
+        let accepted = self
+            .db
+            .write(move |db| db.batch_insert_qsos(&accepted).map(|_| accepted))
+            .await
+            .map_err(IngestError::Storage)?;
+        Ok(self.finish_import(&accepted, counts))
+    }
+
+    /// Krok 2: normalizacja, wzbogacenie, walidacja i deduplikacja partii (bez bazy).
+    fn prepare_import(
+        &self,
+        mut seen_identities: HashSet<QsoIdentity>,
+        qsos: Vec<QsoRecord>,
+        options: &ImportOptions,
+    ) -> (Vec<QsoRecord>, ImportCounts) {
         let mut probable = ProbableDuplicateIndex::default();
         for identity in &seen_identities {
             probable.insert(identity);
         }
 
         let mut accepted = Vec::with_capacity(qsos.len());
-        let mut rejected_invalid = 0usize;
-        let mut skipped_duplicates = 0usize;
-        let mut probable_duplicates = 0usize;
-        let mut first_issue: Option<QsoIssue> = None;
+        let mut counts = ImportCounts::default();
 
         for mut qso in qsos {
             qso.journal_id = Some(options.journal_id.clone());
@@ -139,9 +179,9 @@ impl QsoIngestor {
             }
 
             if let Err(issue) = qso.validate() {
-                rejected_invalid += 1;
-                if first_issue.is_none() {
-                    first_issue = Some(issue);
+                counts.rejected_invalid += 1;
+                if counts.first_issue.is_none() {
+                    counts.first_issue = Some(issue);
                 }
                 continue;
             }
@@ -149,11 +189,11 @@ impl QsoIngestor {
             let identity = qso.identity();
             if identity.is_complete() {
                 if seen_identities.contains(&identity) {
-                    skipped_duplicates += 1;
+                    counts.skipped_duplicates += 1;
                     continue;
                 }
                 if probable.matches(&identity) {
-                    probable_duplicates += 1;
+                    counts.probable_duplicates += 1;
                     if !options.keep_probable_duplicates {
                         continue;
                     }
@@ -164,46 +204,47 @@ impl QsoIngestor {
 
             accepted.push(qso);
         }
+        (accepted, counts)
+    }
 
-        if accepted.is_empty() {
-            return Ok(ImportReport {
-                inserted: 0,
-                rejected_invalid,
-                skipped_duplicates,
-                probable_duplicates,
-                first_issue,
-            });
-        }
-
-        {
-            let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
-            db.batch_insert_qsos(&accepted)
-                .map_err(IngestError::Storage)?;
-        }
-
-        let inserted = accepted.len();
-
+    /// Kroki 4–5: dyplomy i SCP dla zapisanych rekordów, każdy pod osobną blokadą.
+    fn finish_import(&self, accepted: &[QsoRecord], counts: ImportCounts) -> ImportReport {
         {
             let mut awards = self.awards.lock().unwrap_or_else(PoisonError::into_inner);
-            for qso in &accepted {
+            for qso in accepted {
                 awards.register_qso_record(qso);
             }
         }
 
         {
             let mut scp = self.scp.lock().unwrap_or_else(PoisonError::into_inner);
-            for qso in &accepted {
+            for qso in accepted {
                 scp.insert(&qso.callsign);
             }
         }
 
-        Ok(ImportReport {
+        counts.report(accepted.len())
+    }
+}
+
+/// Liczniki partii (wszystko poza liczbą zapisanych rekordów).
+#[derive(Default)]
+struct ImportCounts {
+    rejected_invalid: usize,
+    skipped_duplicates: usize,
+    probable_duplicates: usize,
+    first_issue: Option<QsoIssue>,
+}
+
+impl ImportCounts {
+    fn report(self, inserted: usize) -> ImportReport {
+        ImportReport {
             inserted,
-            rejected_invalid,
-            skipped_duplicates,
-            probable_duplicates,
-            first_issue,
-        })
+            rejected_invalid: self.rejected_invalid,
+            skipped_duplicates: self.skipped_duplicates,
+            probable_duplicates: self.probable_duplicates,
+            first_issue: self.first_issue,
+        }
     }
 }
 
@@ -814,6 +855,7 @@ mod tests {
             let db = fixture
                 .ingestor
                 .db
+                .legacy_writer()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             db.raw_conn()
@@ -884,6 +926,7 @@ mod tests {
             let db = fixture
                 .ingestor
                 .db
+                .legacy_writer()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             db.raw_conn()
@@ -947,6 +990,7 @@ mod tests {
             let db = fixture
                 .ingestor
                 .db
+                .legacy_writer()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             db.raw_conn()
@@ -1009,6 +1053,7 @@ mod tests {
         let db = fixture
             .ingestor
             .db
+            .legacy_writer()
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
 
@@ -1059,7 +1104,14 @@ mod probable_duplicate_tests {
     }
 
     fn stored(fixture: &TestFixture) -> usize {
-        fixture.ingestor.db().lock().unwrap().count_all().unwrap()
+        fixture
+            .ingestor
+            .db()
+            .legacy_writer()
+            .lock()
+            .unwrap()
+            .count_all()
+            .unwrap()
     }
 
     #[test]

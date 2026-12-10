@@ -32,7 +32,9 @@ use crate::gui::app::SpLogApp;
 use crate::gui::state::online_sync::UploadRun;
 use std::sync::{Arc, Mutex};
 
-type DbHandle = Arc<Mutex<LogDatabase>>;
+/// Współdzielone połączenie piszące dziennika (model przejściowy `v1.5.0` #3, O1); nie mylić
+/// z [`crate::core::database::DbHandle`].
+type SharedLog = Arc<Mutex<LogDatabase>>;
 type LogTx = std::sync::mpsc::Sender<(String, bool)>;
 
 /// Dane uwierzytelniające i konfiguracja potrzebne do wysłania paczki.
@@ -331,7 +333,7 @@ pub(crate) fn run_upload(
         );
     }
 
-    let db: DbHandle = app.services.log_db.clone();
+    let db: SharedLog = app.services.log_db.clone();
     let tx: LogTx = app.online.sync_log_tx.clone();
     tokio::spawn(async move {
         // Strażnik zwalnia usługę dopiero po raporcie końcowym.
@@ -389,7 +391,7 @@ async fn execute_plan(
     checkpoint: BatchCheckpointSet,
     transport: Transport,
     credentials: UploadCredentialsSnapshot,
-    db: DbHandle,
+    db: SharedLog,
     tx: LogTx,
     run: &UploadRun,
     lang: Language,
@@ -551,7 +553,7 @@ async fn execute_batch(
     journal_id: &JournalId,
     ordinal: usize,
     record_ids: Vec<i64>,
-    db: DbHandle,
+    db: SharedLog,
 ) -> BatchOutcome {
     let expected = record_ids.len();
 
@@ -906,7 +908,7 @@ pub(crate) fn start_upload(
 ///
 /// Zwraca plany przerwane przed końcem (F-07), które operator może wznowić albo odrzucić.
 pub(crate) fn recover_upload_checkpoints_after_restart(
-    log_db: &DbHandle,
+    log_db: &SharedLog,
     logs: &mut Vec<String>,
     lang: Language,
 ) -> Vec<InterruptedUploadPlan> {
@@ -967,7 +969,7 @@ pub(crate) fn recover_upload_checkpoints_after_restart(
 }
 
 /// Przerwane plany z bazy (F-07); błąd bazy daje pustą listę i wpis w logu.
-fn load_interrupted_plans(log_db: &DbHandle) -> Vec<InterruptedUploadPlan> {
+fn load_interrupted_plans(log_db: &SharedLog) -> Vec<InterruptedUploadPlan> {
     let Ok(db) = log_db.lock() else {
         log::error!("F-07: baza danych niedostepna - brak listy przerwanych wysylek");
         return Vec::new();
@@ -1255,7 +1257,7 @@ mod tests {
         assert_eq!(restored.batch_size(), 2);
         assert_eq!(checkpoint.resumable_ordinals(), vec![1, 2]);
 
-        let db: DbHandle = Arc::new(Mutex::new(db));
+        let db: SharedLog = Arc::new(Mutex::new(db));
         let activity = crate::gui::state::online_sync::UploadActivity::default();
         let run = activity
             .begin(UploadTarget::Lotw, restored.batch_count())

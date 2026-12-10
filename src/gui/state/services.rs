@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use crate::cloud::scheduler::UploadScheduler;
 use crate::core::awards::AwardsEngine;
 use crate::core::callbook::LocalCallbook;
-use crate::core::database::LogDatabase;
+use crate::core::database::{DbHandle, LogDatabase};
 use crate::core::events::EventBus;
 use crate::core::ingest::QsoIngestor;
 use crate::core::prefix::PrefixMatcher;
@@ -17,7 +17,11 @@ use crate::plugins::worker::PluginHost;
 
 /// Collection of service handles and domain engines used across the application.
 pub struct AppServices {
+    /// Jedyne połączenie piszące (`DbHandle::legacy_writer`) — GUI blokuje je bezpośrednio
+    /// do czasu migracji GUI na `DbHandle` (model przejściowy O1, ratchet `.lock()`).
     pub log_db: Arc<Mutex<LogDatabase>>,
+    /// Uchwyt bazy dziennika (`v1.5.0` #3): ingest, REST API i synchronizacja LAN.
+    pub db: DbHandle,
     pub prefix_matcher: Arc<PrefixMatcher>,
     pub scp_engine: Arc<Mutex<ScpEngine>>,
     pub awards_engine: Arc<Mutex<AwardsEngine>>,
@@ -32,7 +36,7 @@ pub struct AppServices {
 impl AppServices {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        log_db: Arc<Mutex<LogDatabase>>,
+        db: DbHandle,
         prefix_matcher: Arc<PrefixMatcher>,
         scp_engine: Arc<Mutex<ScpEngine>>,
         awards_engine: Arc<Mutex<AwardsEngine>>,
@@ -43,7 +47,8 @@ impl AppServices {
         ingestor: QsoIngestor,
     ) -> Self {
         Self {
-            log_db,
+            log_db: Arc::clone(db.legacy_writer()),
+            db,
             prefix_matcher,
             scp_engine,
             awards_engine,
@@ -62,7 +67,7 @@ mod tests {
 
     #[test]
     fn services_construction() {
-        let log_db = Arc::new(Mutex::new(LogDatabase::open_in_memory().unwrap()));
+        let db = DbHandle::new(Arc::new(Mutex::new(LogDatabase::open_in_memory().unwrap())));
         let prefix_matcher = Arc::new(PrefixMatcher::empty());
         let scp_engine = Arc::new(Mutex::new(ScpEngine::new()));
         let awards_engine = Arc::new(Mutex::new(AwardsEngine::new()));
@@ -71,7 +76,7 @@ mod tests {
         let event_bus = EventBus::default();
         let plugin_engine = PluginHost::new();
         let ingestor = QsoIngestor::new(
-            log_db.clone(),
+            db.clone(),
             awards_engine.clone(),
             scp_engine.clone(),
             prefix_matcher.clone(),
@@ -79,7 +84,7 @@ mod tests {
         );
 
         let services = AppServices::new(
-            log_db,
+            db,
             prefix_matcher,
             scp_engine,
             awards_engine,

@@ -96,6 +96,30 @@ poprzedniej wersji…”** (bez rozbudowy automatu stanów updatera).
   `v150_d10_stale_plan_aborts_the_export_without_files`, `v150_d10_proof_with_schema_is_accepted_by_the_v141_verifier`,
   `v150_d10_proof_without_schema_is_rejected_by_the_new_verifier`.
 
+### 1.4b. Wyłączność pliku przy podmianie (`DbHandle`, `v1.5.0` #3)
+W procesie jest dokładnie jedno połączenie zapisujące (`DbHandle` w `core::database::handle`): wątek
+`db-writer` wykonuje zapisy z ograniczonej kolejki (64 zadania), a odczyty bazy plikowej obsługuje leniwie
+tworzona pula 2 połączeń tylko do odczytu (`db-reader-0/1`, `SQLITE_OPEN_READ_ONLY`, `query_only=ON`,
+`busy_timeout` 5 s, wyłącznie bieżący schemat). REST API, synchronizacja LAN i `core::ingest` korzystają
+tylko z uchwytu; GUI w modelu przejściowym blokuje to samo połączenie piszące bezpośrednio.
+
+Podmiana pliku (przywracanie kopii §2, powrót D-10 §1.4a) wymaga wyłączności: `make_self_contained`
+przełącza bazę na `journal_mode=DELETE`, czego SQLite odmawia przy innym otwartym połączeniu, a na
+Windows otwarte uchwyty blokują `rename`. Dlatego jedyne miejsce podmiany (`with_log_slot`) najpierw
+wywołuje `DbHandle::suspend_for_file_swap`:
+1. nowe zadania są odrzucane (`Suspended`), a czekające w kolejkach — zwracane z tym błędem;
+2. zadania w toku dostają najwyżej 5 s; dłuższe przerywa operację (`Busy`) **bez żadnej zmiany** bazy;
+3. wszystkie połączenia puli są zamykane, a ich wątki dołączane;
+4. dopiero wtedy GUI podmienia połączenie piszące na bazę zastępczą i wykonuje `PreparedRestore::commit`.
+
+Decyzję podejmuje zwrócony `SwapGuard`: `resume()` (pula powstaje od nowa dla przywróconego pliku),
+`halt()` (nieudane ponowne otwarcie — zadania odrzucane do decyzji operatora; ponowna próba albo praca
+w RAM wznawia uchwyt) albo `close_permanently()` (D-10 — program można tylko zamknąć). Upuszczenie
+strażnika bez decyzji (błąd pośredni, panika) przechodzi w bezpieczny stan `Halted`, bez zakleszczenia.
+Przy zamknięciu programu `on_exit` zatrzymuje REST API i synchronizację LAN, a potem zamyka uchwyt
+(`shutdown`: odrzucenie kolejek, najwyżej 2 s na zadania w toku, dołączenie wątków). Zwykła kopia
+zapasowa (`backup_database`) nadal używa własnego połączenia tylko do odczytu i działa przy aktywnej puli.
+
 ### 1.5. Kiedy powstają kopie
 Ustawienia: menu **Ustawienia → Kopie zapasowe** (`AppConfig.backup`, `BackupSettings`). Wszystkie kopie trafiają
 do katalogu `backups/` obok pliku bazy (`backup_dir_for`).

@@ -774,6 +774,166 @@ fn v141_module_boundaries_d29() {
 }
 
 // =============================================================================================
+// 2b. `DbHandle` jest jedynym dostępem do bazy poza GUI (`v1.5.0` #3, kryterium roadmapy v3 §9)
+// =============================================================================================
+
+/// Obszary, w których baza jest dostępna wyłącznie przez `DbHandle`.
+const DB_HANDLE_AREAS: &[&str] = &["src/api/", "src/sync/", "src/core/ingest/"];
+
+/// Kod bez białych znaków z numerem linii każdego znaku (odporne na podział wywołań na linie
+/// i na CRLF; komentarze i literały są już wymazane przez `scan::production_code`).
+fn squashed(code: &str) -> (String, Vec<usize>) {
+    let mut out = String::new();
+    let mut lines = Vec::new();
+    let mut line = 1;
+    for c in code.chars() {
+        if c == '\n' {
+            line += 1;
+        }
+        if !c.is_whitespace() {
+            out.push(c);
+            lines.push(line);
+        }
+    }
+    (out, lines)
+}
+
+/// Zawartość nawiasów zaczynających się tuż przed `open` (indeks `(`), bez zewnętrznych nawiasów.
+fn balanced_after(text: &str, open: usize) -> &str {
+    let mut depth = 0i32;
+    for (i, c) in text[open..].char_indices() {
+        match c {
+            '(' | '{' | '[' => depth += 1,
+            ')' | '}' | ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &text[open + 1..open + i];
+                }
+            }
+            _ => {}
+        }
+    }
+    &text[open + 1..]
+}
+
+/// Naruszenia własności bazy w pliku produkcyjnym obszaru `DB_HANDLE_AREAS`:
+/// * `.lock()`/`.try_lock()` na `db`, `log_db` albo `db()`,
+/// * typ `Mutex<…LogDatabase>`,
+/// * `legacy_writer` (połączenie piszące GUI w modelu przejściowym O1),
+/// * w `src/api/**` i `src/sync/**`: wywołania `read_blocking`/`write_blocking` (kod `async`
+///   używa wyłącznie `read`/`write` z `.await`) oraz `spawn_blocking` wokół bazy,
+/// * w `src/sync/**`: blokujący `import_batch` (zamiast `import_batch_async`).
+fn db_handle_violations(path: &str, code: &str) -> Vec<String> {
+    let (flat, lines) = squashed(code);
+    let at = |i: usize| format!("{path}:{}", lines.get(i).copied().unwrap_or(0));
+    let mut found = Vec::new();
+    for pattern in [".lock()", ".try_lock()"] {
+        for (i, _) in flat.match_indices(pattern) {
+            let receiver = &flat[..i];
+            let ident_end = |name: &str| {
+                receiver.ends_with(name)
+                    && !receiver[..receiver.len() - name.len()]
+                        .chars()
+                        .last()
+                        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+            };
+            if ident_end("db") || ident_end("log_db") || receiver.ends_with(".db()") {
+                found.push(format!("{} database lock `{pattern}`", at(i)));
+            }
+        }
+    }
+    for (i, _) in flat.match_indices("Mutex<") {
+        let inner = flat[i + 6..].split('>').next().unwrap_or("");
+        if inner.ends_with("LogDatabase") {
+            found.push(format!("{} `Mutex<LogDatabase>`", at(i)));
+        }
+    }
+    for (i, _) in flat.match_indices("legacy_writer") {
+        found.push(format!("{} `legacy_writer` outside the GUI", at(i)));
+    }
+    let api_or_sync = path.starts_with("src/api/") || path.starts_with("src/sync/");
+    if api_or_sync {
+        for pattern in ["read_blocking(", "write_blocking("] {
+            for (i, _) in flat.match_indices(pattern) {
+                found.push(format!("{} blocking `{pattern}` in async code", at(i)));
+            }
+        }
+        for (i, _) in flat.match_indices("spawn_blocking(") {
+            let body = balanced_after(&flat, i + "spawn_blocking".len());
+            if ["LogDatabase", ".db.", ".db)", "db.read", "db.write"]
+                .iter()
+                .any(|t| body.contains(t))
+            {
+                found.push(format!("{} `spawn_blocking` around the database", at(i)));
+            }
+        }
+    }
+    if path.starts_with("src/sync/") {
+        for (i, _) in flat.match_indices(".import_batch(") {
+            found.push(format!("{} blocking `import_batch` in sync", at(i)));
+        }
+    }
+    found
+}
+
+#[test]
+fn v150_db_handle_owns_the_log_outside_gui() {
+    let sources = production_sources();
+    let mut scanned = vec![0usize; DB_HANDLE_AREAS.len()];
+    let mut violations = Vec::new();
+    for file in &sources {
+        let Some(area) = DB_HANDLE_AREAS
+            .iter()
+            .position(|prefix| file.path.starts_with(prefix))
+        else {
+            continue;
+        };
+        scanned[area] += 1;
+        violations.extend(db_handle_violations(&file.path, &file.code));
+    }
+    assert!(
+        scanned.iter().all(|n| *n > 0),
+        "every area must be scanned: {DB_HANDLE_AREAS:?} -> {scanned:?}"
+    );
+    assert!(
+        violations.is_empty(),
+        "DbHandle must own the log in api/sync/ingest:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn v150_db_handle_guard_detects_violations_and_ignores_comments_and_tests() {
+    let src = "fn a() {\r\n    let g = self.db\r\n        .lock()\r\n        .unwrap();\r\n    \
+               let h = ingestor.db().try_lock();\r\n    let d: Arc<Mutex<crate::core::database::LogDatabase>>;\r\n    \
+               let w = handle.legacy_writer();\r\n    db.read_blocking(|db| db.count_all());\r\n    \
+               tokio::task::spawn_blocking(move || state.db.count());\r\n    \
+               tokio::task::spawn_blocking(move || ingestor.ingest(q));\r\n    \
+               store.import_batch(qsos, &options);\r\n    \
+               let ok = state.awards.lock();\r\n    let ok2 = self.dbx.lock();\r\n}\r\n\
+               // self.db.lock() w komentarzu\r\n\
+               fn b() { let s = \"log_db.lock()\"; }\r\n\
+               #[cfg(test)]\r\nmod tests {\r\n    fn t() { fixture.db.lock(); }\r\n}\r\n";
+    let (code, _) = scan::production_code(src);
+    let sync = db_handle_violations("src/sync/x.rs", &code);
+    let expected = [
+        "src/sync/x.rs:3 database lock `.lock()`",
+        "src/sync/x.rs:5 database lock `.try_lock()`",
+        "src/sync/x.rs:6 `Mutex<LogDatabase>`",
+        "src/sync/x.rs:7 `legacy_writer` outside the GUI",
+        "src/sync/x.rs:8 blocking `read_blocking(` in async code",
+        "src/sync/x.rs:9 `spawn_blocking` around the database",
+        "src/sync/x.rs:11 blocking `import_batch` in sync",
+    ];
+    for line in expected {
+        assert!(sync.iter().any(|v| v == line), "missing {line}: {sync:#?}");
+    }
+    assert_eq!(sync.len(), expected.len(), "{sync:#?}");
+    let ingest = db_handle_violations("src/core/ingest/x.rs", &code);
+    assert_eq!(ingest.len(), 4, "ingest may block and import: {ingest:#?}");
+}
+
+// =============================================================================================
 // 3. „Bez nowego C” (D-35, §8.3)
 // =============================================================================================
 

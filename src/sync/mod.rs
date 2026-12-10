@@ -45,6 +45,15 @@ pub use store::{MemorySyncStore, SyncStore};
 
 #[cfg(test)]
 mod tests {
+    /// Wykonuje operację magazynu `async` w teście synchronicznym (`v1.5.0` #3).
+    fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime")
+            .block_on(future)
+    }
+
     use super::*;
     use crate::core::qso::{QsoIdentity, QsoRecord};
     use std::collections::HashSet;
@@ -63,7 +72,13 @@ mod tests {
         let scp = Arc::new(std::sync::Mutex::new(crate::core::scp::ScpEngine::new()));
         let prefixes = Arc::new(crate::core::prefix::PrefixMatcher::empty());
         let events = crate::core::events::EventBus::new(16);
-        crate::core::ingest::QsoIngestor::new(db, awards, scp, prefixes, events)
+        crate::core::ingest::QsoIngestor::new(
+            crate::core::database::DbHandle::new(db),
+            awards,
+            scp,
+            prefixes,
+            events,
+        )
     }
 
     fn sample_qso(call: &str) -> QsoRecord {
@@ -1843,8 +1858,8 @@ mod tests {
         store_b.insert_test_qso("DEFAULT", q2.clone());
         store_b.insert_test_qso("DEFAULT", q3.clone());
 
-        let inv_a = store_a.inventory("DEFAULT").unwrap();
-        let inv_b = store_b.inventory("DEFAULT").unwrap();
+        let inv_a = block_on(store_a.inventory("DEFAULT")).unwrap();
+        let inv_b = block_on(store_b.inventory("DEFAULT")).unwrap();
 
         let wanted_by_a: HashSet<_> = inv_b.difference(&inv_a).cloned().collect();
         let wanted_by_b: HashSet<_> = inv_a.difference(&inv_b).cloned().collect();
@@ -2437,11 +2452,11 @@ mod tests {
         let mut handler = CatchUpHandler::new("DEFAULT".to_string(), store.clone(), tx);
         for chunk in chunks {
             if let Message::Records { qsos, .. } = chunk {
-                let _ = handler.handle_records(qsos);
+                let _ = handler.handle_records(qsos).await;
             }
         }
 
-        let inv = store.inventory("DEFAULT").unwrap();
+        let inv = store.inventory("DEFAULT").await.unwrap();
         assert_eq!(inv.len(), 2);
         assert!(inv.contains(&rec_ok_1.identity()));
         assert!(inv.contains(&rec_ok_2.identity()));
@@ -2450,7 +2465,7 @@ mod tests {
             "Odrzucony rekord nie moze trafic do inwentarza"
         );
 
-        let imported = store.records_for("DEFAULT", &inv).unwrap();
+        let imported = store.records_for("DEFAULT", &inv).await.unwrap();
         let calls: Vec<&str> = imported.iter().map(|q| q.callsign.as_str()).collect();
         assert_eq!(calls.len(), 2);
         assert!(calls.contains(&"VALID_CALL_1"));
@@ -2704,7 +2719,7 @@ mod tests {
         let mut total_applied = 0;
         for chunk in chunks {
             if let Message::Records { qsos, .. } = chunk {
-                total_applied += handler.handle_records(qsos).unwrap();
+                total_applied += block_on(handler.handle_records(qsos)).unwrap();
             }
         }
 
@@ -2893,8 +2908,8 @@ mod tests {
         assert_eq!(store_a.count("DEFAULT"), 3);
         assert_eq!(store_b.count("DEFAULT"), 3);
 
-        let inv_a = store_a.inventory("DEFAULT").unwrap();
-        let inv_b = store_b.inventory("DEFAULT").unwrap();
+        let inv_a = store_a.inventory("DEFAULT").await.unwrap();
+        let inv_b = store_b.inventory("DEFAULT").await.unwrap();
         assert_eq!(inv_a, inv_b);
 
         peer.stop();
@@ -2992,7 +3007,7 @@ mod tests {
         let mut q_new = sample_qso("OVERWRITE_CHECK");
         q_new.comment = Some("MODIFIED_COMMENT".to_string());
 
-        let inserted = store.import("DEFAULT", vec![q_new]).unwrap();
+        let inserted = block_on(store.import("DEFAULT", vec![q_new])).unwrap();
         assert_eq!(inserted, 0, "Duplicate identity must not be inserted");
 
         let current = store.get_all("DEFAULT");
@@ -3014,10 +3029,10 @@ mod tests {
         store.insert_test_qso("DEFAULT", q2.clone());
 
         let q3 = sample_qso("CALL_THREE");
-        let inserted = store.import("DEFAULT", vec![q3.clone()]).unwrap();
+        let inserted = block_on(store.import("DEFAULT", vec![q3.clone()])).unwrap();
         assert_eq!(inserted, 1);
 
-        let inv = store.inventory("DEFAULT").unwrap();
+        let inv = block_on(store.inventory("DEFAULT")).unwrap();
         assert_eq!(inv.len(), 3);
         assert!(inv.contains(&q1.identity()));
         assert!(inv.contains(&q2.identity()));
@@ -3038,6 +3053,7 @@ mod tests {
             QsoIdentity::from_fields("FOREIGN_CALL", "20m", "CW", "20261018", "120000");
         handler
             .handle_inventory("OTHER_JOURNAL", vec![foreign_id], true, &sender)
+            .await
             .unwrap();
 
         assert!(sender_rx.try_recv().is_err(), "Must ignore other journals");
@@ -3051,18 +3067,16 @@ mod tests {
         let q1 = sample_qso("SP5TEST");
         let q2 = sample_qso("SP6TEST");
 
-        let inserted = ingestor
-            .import("DEFAULT", vec![q1.clone(), q2.clone()])
-            .unwrap();
+        let inserted = block_on(ingestor.import("DEFAULT", vec![q1.clone(), q2.clone()])).unwrap();
         assert_eq!(inserted, 2);
 
-        let inv = ingestor.inventory("DEFAULT").unwrap();
+        let inv = block_on(ingestor.inventory("DEFAULT")).unwrap();
         assert!(inv.contains(&q1.identity()));
         assert!(inv.contains(&q2.identity()));
 
         let mut wanted = HashSet::new();
         wanted.insert(q1.identity());
-        let records = ingestor.records_for("DEFAULT", &wanted).unwrap();
+        let records = block_on(ingestor.records_for("DEFAULT", &wanted)).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].callsign, "SP5TEST");
     }
@@ -3073,10 +3087,10 @@ mod tests {
 
         let q = sample_qso("SP7DUP");
 
-        let inserted_1 = ingestor.import("DEFAULT", vec![q.clone()]).unwrap();
+        let inserted_1 = block_on(ingestor.import("DEFAULT", vec![q.clone()])).unwrap();
         assert_eq!(inserted_1, 1);
 
-        let inserted_2 = ingestor.import("DEFAULT", vec![q.clone()]).unwrap();
+        let inserted_2 = block_on(ingestor.import("DEFAULT", vec![q.clone()])).unwrap();
         assert_eq!(inserted_2, 0, "Duplicate import must insert 0 records");
     }
 
@@ -3130,9 +3144,7 @@ mod tests {
 
         let id = QsoIdentity::from_fields("CALL_PARTIAL", "20m", "CW", "20261018", "120000");
 
-        handler
-            .handle_inventory("DEFAULT", vec![id], false, &sender)
-            .unwrap();
+        block_on(handler.handle_inventory("DEFAULT", vec![id], false, &sender)).unwrap();
 
         assert!(!handler.is_peer_inventory_complete());
         assert!(

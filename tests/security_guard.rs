@@ -13157,3 +13157,63 @@ fn v150_d10_health_proof_stays_compatible_with_v141_verifiers() {
         "the PowerShell fallback reads named proof fields only"
     );
 }
+
+/// v1.5.0 #3 (`DbHandle`, roadmapa v3 §8.1 p. 4): każdy worker bazy ma ograniczoną kolejkę,
+/// politykę przepełnienia i kontrolowane zamknięcie; nazwy wątków są stałe (diagnostyka),
+/// a pula czytelników otwiera bazę tylko do odczytu.
+#[test]
+fn v150_db_handle_bounded_queues_thread_names_and_read_only_pool() {
+    let handle = p1_f20r_code(&p1_f20_read("src/core/database/handle.rs"));
+    for required in [
+        "pub const DB_WRITER_QUEUE_CAPACITY: usize = 64;",
+        "pub const DB_READER_QUEUE_CAPACITY: usize = 64;",
+        "pub const DB_READER_CONNECTIONS: usize = 2;",
+        "pub const DB_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(5);",
+        "pub const DB_START_TIMEOUT: Duration = Duration::from_secs(30);",
+        "pub const DB_SWAP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);",
+        "pub const DB_WRITER_THREAD_NAME: &str = \"db-writer\";",
+        "pub const DB_READER_THREAD_PREFIX: &str = \"db-reader-\";",
+        // Async: pełna kolejka to od razu `Busy`; blokujące: ograniczone czekanie.
+        "let Some(deadline) = deadline else {",
+        "return Err(DbError::Busy);",
+        ".wait_timeout(state, deadline - now)",
+        // Nieuruchomione zadanie jest anulowane biletem i nigdy nie wykona się później.
+        "TICKET_CANCELLED,",
+        "return Err(DbError::Busy);\n            }\n            rx.recv()",
+        // Zagnieżdżone wywołanie z wątku bazy jest odrzucane zamiast zakleszczenia.
+        "return Err(DbError::Reentrant);",
+        // Upuszczony `SwapGuard` przechodzi w stan bezpieczny.
+        "impl Drop for SwapGuard {",
+        "impl Drop for Owner {",
+    ] {
+        assert!(
+            handle.contains(required),
+            "handle.rs must contain `{required}`"
+        );
+    }
+    assert!(
+        !handle.contains("unbounded_channel") && !handle.contains("std::sync::mpsc::channel("),
+        "database queues must stay bounded"
+    );
+    let db = p1_f20r_code(&p1_f20_read("src/core/database/mod.rs"));
+    let reader = db
+        .split("pub fn open_reader(path: &Path) -> Result<Self> {")
+        .nth(1)
+        .and_then(|rest| rest.split("pub fn file_path(").next())
+        .expect("open_reader");
+    for required in [
+        "SQLITE_OPEN_READ_ONLY",
+        "pragma_update(None, \"query_only\", true)",
+        "busy_timeout(std::time::Duration::from_secs(5))",
+        "version != LATEST_SCHEMA_VERSION",
+    ] {
+        assert!(
+            reader.contains(required),
+            "open_reader must contain `{required}`"
+        );
+    }
+    assert!(
+        !reader.contains("run_migrations") && !reader.contains("journal_mode"),
+        "a reader never migrates or switches the journal mode"
+    );
+}

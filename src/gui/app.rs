@@ -228,8 +228,10 @@ impl SpLogApp {
         let awards_engine = Arc::new(Mutex::new(AwardsEngine::new()));
         let event_bus = crate::core::events::EventBus::default();
         let event_bus_rx = event_bus.subscribe();
+        // `v1.5.0` #3: jedyny pisarz SQLite w procesie — połączenie z `main` za `DbHandle`.
+        let db = crate::core::database::DbHandle::new(deps.log_db.clone());
         let qso_ingestor = crate::core::ingest::QsoIngestor::new(
-            deps.log_db.clone(),
+            db.clone(),
             awards_engine.clone(),
             deps.scp_engine.clone(),
             deps.prefix_matcher.clone(),
@@ -247,7 +249,7 @@ impl SpLogApp {
             init.config.secret_store_id.clone(),
         );
         let services = crate::gui::state::AppServices::new(
-            deps.log_db,
+            db,
             deps.prefix_matcher,
             deps.scp_engine,
             awards_engine,
@@ -659,6 +661,22 @@ impl eframe::App for SpLogApp {
             .shutdown_blocking(std::time::Duration::from_millis(1500));
         if let Some(mut sup) = self.cat.hamlib.rigctld_supervisor.take() {
             sup.stop();
+        }
+        // `v1.5.0` #3 (O9): najpierw klienci bazy (REST API, synchronizacja LAN), potem uchwyt
+        // bazy — kolejki odrzucają nowe zadania, a wątki `db-*` są dołączane. Kopia przy
+        // zamknięciu (`Drop`) korzysta z połączenia piszącego i własnego połączenia kopii.
+        if let Some(server) = self.runtime.rest_api_server.take() {
+            server.shutdown_now();
+        }
+        if let Some(mut sync) = self.sync_ui.service.take() {
+            sync.stop();
+        }
+        if !self
+            .services
+            .db
+            .shutdown(crate::core::database::handle::DB_SHUTDOWN_TIMEOUT)
+        {
+            log::warn!("the log database handle did not shut down cleanly");
         }
         // Zapisanie geometrii okna głównego (i pozostałej konfiguracji) przy zamknięciu aplikacji.
         self.save_station_config();

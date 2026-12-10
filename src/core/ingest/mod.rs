@@ -10,7 +10,7 @@ mod origin;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::core::awards::AwardsEngine;
-use crate::core::database::LogDatabase;
+use crate::core::database::{DbError, DbHandle};
 use crate::core::events::{AppEvent, EventBus};
 use crate::core::i18n::{Language, Msg, key};
 use crate::core::prefix::PrefixMatcher;
@@ -27,7 +27,7 @@ pub enum IngestError {
     EmptyCallsign,
     Invalid(QsoIssue),
     Duplicate,
-    Storage(rusqlite::Error),
+    Storage(DbError),
 }
 
 impl IngestError {
@@ -71,7 +71,7 @@ pub struct IngestOutcome {
 /// Synchroniczna usługa domenowa obsługująca walidację, wzbogacenie i zapis QSO.
 #[derive(Clone)]
 pub struct QsoIngestor {
-    db: Arc<Mutex<LogDatabase>>,
+    db: DbHandle,
     awards: Arc<Mutex<AwardsEngine>>,
     scp: Arc<Mutex<ScpEngine>>,
     prefixes: Arc<PrefixMatcher>,
@@ -81,7 +81,7 @@ pub struct QsoIngestor {
 impl QsoIngestor {
     /// Tworzy nową instancję `QsoIngestor` ze współdzielonymi uchwytami serwisów domenowych.
     pub fn new(
-        db: Arc<Mutex<LogDatabase>>,
+        db: DbHandle,
         awards: Arc<Mutex<AwardsEngine>>,
         scp: Arc<Mutex<ScpEngine>>,
         prefixes: Arc<PrefixMatcher>,
@@ -96,8 +96,8 @@ impl QsoIngestor {
         }
     }
 
-    /// Zwraca referencję do współdzielonego uchwytu bazy danych.
-    pub fn db(&self) -> &Arc<Mutex<LogDatabase>> {
+    /// Uchwyt bazy dziennika (`v1.5.0` #3: zapisy przez wątek-pisarz, odczyty z puli).
+    pub fn db(&self) -> &DbHandle {
         &self.db
     }
 
@@ -147,28 +147,29 @@ impl QsoIngestor {
 
         let warnings = qso.warnings();
 
-        let id = {
-            let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
-            if policy.skip_duplicates {
-                let journal_id = qso.journal_id.as_deref().unwrap_or("DEFAULT");
-                let identity = qso.identity();
-                if identity.is_complete()
-                    && db
-                        .has_identity(journal_id, &identity)
-                        .map_err(IngestError::Storage)?
-                {
-                    return Err(IngestError::Duplicate);
+        // Sprawdzenie tożsamości i zapis w jednym zadaniu pisarza (atomowo, jak pod jedną
+        // blokadą przed `v1.5.0` #3).
+        let skip_duplicates = policy.skip_duplicates;
+        let (mut qso, stored) = self
+            .db
+            .write_blocking(move |db| {
+                if skip_duplicates {
+                    let journal_id = qso.journal_id.as_deref().unwrap_or("DEFAULT");
+                    let identity = qso.identity();
+                    if identity.is_complete() && db.has_identity(journal_id, &identity)? {
+                        return Ok((qso, Stored::Duplicate));
+                    }
                 }
-            }
-            match db.insert_qso(&qso) {
-                Ok(id) => id,
-                Err(rusqlite::Error::SqliteFailure(err, _))
-                    if err.extended_code == 2067 || err.extended_code == 1555 =>
-                {
-                    return Err(IngestError::Duplicate);
-                }
-                Err(err) => return Err(IngestError::Storage(err)),
-            }
+                let stored = match db.insert_qso(&qso) {
+                    Ok(id) => Stored::Id(id),
+                    Err(err) if is_identity_conflict(&err) => Stored::Duplicate,
+                    Err(err) => return Err(err),
+                };
+                Ok((qso, stored))
+            })
+            .map_err(IngestError::Storage)?;
+        let Stored::Id(id) = stored else {
+            return Err(IngestError::Duplicate);
         };
         qso.id = Some(id);
 
@@ -228,11 +229,11 @@ impl QsoIngestor {
         };
 
         {
-            let all = {
-                let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
-                db.get_all_qsos_for_journal(journal_id)
-                    .map_err(IngestError::Storage)?
-            };
+            let journal = journal_id.to_string();
+            let all = self
+                .db
+                .read_blocking(move |db| db.get_all_qsos_for_journal(&journal))
+                .map_err(IngestError::Storage)?;
             let mut awards = self.awards.lock().unwrap_or_else(PoisonError::into_inner);
             awards.rebuild_from_qsos(&all);
         }
@@ -290,28 +291,31 @@ impl QsoIngestor {
         qso.journal_id = Some(journal_id.to_string());
         qso.validate().map_err(IngestError::Invalid)?;
 
-        {
-            let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
-            let existing = db
-                .get_qso_by_id_scoped(id, journal_id)
-                .map_err(IngestError::Storage)?;
-            if existing.is_none() {
-                return Ok(None);
-            }
-            match db.update_qso_scoped(id, journal_id, &qso) {
-                Ok(true) => {}
-                Ok(false) => return Ok(None),
-                Err(rusqlite::Error::SqliteFailure(err, _))
-                    if err.extended_code == 2067 || err.extended_code == 1555 =>
-                {
-                    return Err(IngestError::Duplicate);
+        // Odczyt i zapis w jednym zadaniu pisarza (jak pod jedną blokadą przed `v1.5.0` #3).
+        let journal = journal_id.to_string();
+        let (mut qso, stored) = self
+            .db
+            .write_blocking(move |db| {
+                if db.get_qso_by_id_scoped(id, &journal)?.is_none() {
+                    return Ok((qso, Stored::Missing));
                 }
-                Err(err) => return Err(IngestError::Storage(err)),
+                let stored = match db.update_qso_scoped(id, &journal, &qso) {
+                    Ok(true) => Stored::Id(id),
+                    Ok(false) => Stored::Missing,
+                    Err(err) if is_identity_conflict(&err) => Stored::Duplicate,
+                    Err(err) => return Err(err),
+                };
+                Ok((qso, stored))
+            })
+            .map_err(IngestError::Storage)?;
+        match stored {
+            Stored::Id(id) => {
+                qso.id = Some(id);
+                Ok(Some(qso))
             }
+            Stored::Missing => Ok(None),
+            Stored::Duplicate => Err(IngestError::Duplicate),
         }
-
-        qso.id = Some(id);
-        Ok(Some(qso))
     }
 
     /// Wspólny koniec aktualizacji: SCP zna nowy znak, a subskrybenci dostają zdarzenie.
@@ -359,16 +363,18 @@ impl QsoIngestor {
     /// powstają z jego QSO, a SCP z jego unikalnych znaków (jedno zapytanie `DISTINCT` zamiast
     /// wstawiania znaku każdego QSO). Inne dzienniki nie przeciekają do podpowiedzi ani dyplomów.
     pub fn rebuild_derived_state(&self, journal_id: &str) -> Result<(), IngestError> {
-        let (rows, calls) = {
-            let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
-            let rows = db
-                .get_all_qsos_for_journal(journal_id)
-                .map_err(IngestError::Storage)?;
-            let calls = db
-                .get_all_distinct_callsigns_for_journal(journal_id)
-                .map_err(IngestError::Storage)?;
-            (rows, calls)
-        };
+        // Oba odczyty w jednej transakcji odczytu — spójny obraz, jak pod jedną blokadą.
+        let journal = journal_id.to_string();
+        let (rows, calls) = self
+            .db
+            .read_blocking(move |db| {
+                db.read_snapshot(|db| {
+                    let rows = db.get_all_qsos_for_journal(&journal)?;
+                    let calls = db.get_all_distinct_callsigns_for_journal(&journal)?;
+                    Ok((rows, calls))
+                })
+            })
+            .map_err(IngestError::Storage)?;
 
         {
             let mut awards = self.awards.lock().unwrap_or_else(PoisonError::into_inner);
@@ -385,6 +391,22 @@ impl QsoIngestor {
 
         Ok(())
     }
+}
+
+/// Wynik zapisu rekordu w zadaniu pisarza.
+enum Stored {
+    Id(i64),
+    Duplicate,
+    Missing,
+}
+
+/// Naruszenie unikalnej tożsamości QSO (`idx_qso_identity_unique`): `SQLITE_CONSTRAINT_UNIQUE`
+/// (2067) albo `SQLITE_CONSTRAINT_PRIMARYKEY` (1555).
+fn is_identity_conflict(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(e, _) if e.extended_code == 2067 || e.extended_code == 1555
+    )
 }
 
 #[cfg(test)]
@@ -423,7 +445,13 @@ mod tests {
             let prefixes = Arc::new(prefixes);
             let events = EventBus::new(16);
             let events_rx = events.subscribe();
-            let ingestor = QsoIngestor::new(db, awards, scp, prefixes, events);
+            let ingestor = QsoIngestor::new(
+                crate::core::database::DbHandle::new(db),
+                awards,
+                scp,
+                prefixes,
+                events,
+            );
             Self {
                 ingestor,
                 events_rx,
@@ -434,6 +462,7 @@ mod tests {
             let db = self
                 .ingestor
                 .db
+                .legacy_writer()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             match db.count_all() {
@@ -446,6 +475,7 @@ mod tests {
             let db = self
                 .ingestor
                 .db
+                .legacy_writer()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             match db.get_qso_by_id(id) {
@@ -458,6 +488,7 @@ mod tests {
             let db = self
                 .ingestor
                 .db
+                .legacy_writer()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             let journal = Journal {
@@ -475,6 +506,7 @@ mod tests {
             let db = self
                 .ingestor
                 .db
+                .legacy_writer()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             match db.get_recent_qsos_for_journal(journal_id, 1000) {
@@ -521,6 +553,29 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
         qso.freq = Some(14.025);
         qso.journal_id = Some("DEFAULT".to_string());
         qso
+    }
+
+    /// v1.5.0 #3 (O8): sprawdzenie tożsamości i zapis są jednym zadaniem pisarza `DbHandle`,
+    /// więc równoległe zapisy tego samego QSO dają dokładnie jeden rekord.
+    #[test]
+    fn v150_db_handle_concurrent_ingest_of_one_qso_stores_it_once() {
+        let fixture = TestFixture::new();
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let ingestor = fixture.ingestor.clone();
+                std::thread::spawn(move || {
+                    ingestor.ingest(sample_valid_qso("SP6INA"), QsoOrigin::Form)
+                })
+            })
+            .collect();
+        let results: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        let stored = results.iter().filter(|r| r.is_ok()).count();
+        let duplicates = results
+            .iter()
+            .filter(|r| matches!(r, Err(IngestError::Duplicate)))
+            .count();
+        assert_eq!((stored, duplicates), (1, 7), "{results:?}");
+        assert_eq!(fixture.count_qsos(), 1);
     }
 
     #[test]
@@ -890,6 +945,7 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
         let db_guard = fixture
             .ingestor
             .db
+            .legacy_writer()
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
 
@@ -936,7 +992,7 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
         // 2) `AwardsEngine` jeszcze NIE zarejestrował QSO (`awards_guard` jest pusty),
         // 3) `ScpEngine` jeszcze NIE zawiera znaku (`try_lock` się udaje i jest pusty).
         {
-            let Ok(db_now) = fixture.ingestor.db.try_lock() else {
+            let Ok(db_now) = fixture.ingestor.db.legacy_writer().try_lock() else {
                 panic!("db lock must already be released when event is published");
             };
             let count = match db_now.count_all() {
@@ -1663,6 +1719,7 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
             let db = fixture
                 .ingestor
                 .db
+                .legacy_writer()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             db.raw_conn()
@@ -1737,6 +1794,7 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
             let db = fixture
                 .ingestor
                 .db
+                .legacy_writer()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             db.raw_conn()
@@ -2059,7 +2117,11 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
         let id = outcome.qso.id.expect("id must be assigned");
 
         // Rekord w bazie danych zostal bezpiecznie i trwale zapisany
-        let db = ingestor.db.lock().unwrap_or_else(PoisonError::into_inner);
+        let db = ingestor
+            .db
+            .legacy_writer()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         assert_eq!(db.count_all().unwrap(), 1);
         let stored = db
             .get_qso_by_id(id)

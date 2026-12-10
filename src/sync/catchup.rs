@@ -557,8 +557,8 @@ impl CatchUpHandler {
     }
 
     /// Inicjuje wysłanie lokalnego inwentarza aktywnego dziennika do peera.
-    pub fn send_inventory(&self, sender: &SessionSender) -> Result<(), SyncError> {
-        let local_inv = self.store.inventory(&self.journal)?;
+    pub async fn send_inventory(&self, sender: &SessionSender) -> Result<(), SyncError> {
+        let local_inv = self.store.inventory(&self.journal).await?;
         let identities: Vec<QsoIdentity> = local_inv.into_iter().collect();
         let chunks = chunk_inventory(&self.journal, &identities);
         for chunk in chunks {
@@ -569,7 +569,7 @@ impl CatchUpHandler {
 
     /// Obsługuje odebraną porcję `Message::Inventory`.
     /// Po odebraniu ostatniej porcji (`last: true`) wylicza brakujące lokalnie rekordy i wysyła `Request`.
-    pub fn handle_inventory(
+    pub async fn handle_inventory(
         &mut self,
         journal: &str,
         identities: Vec<QsoIdentity>,
@@ -585,7 +585,7 @@ impl CatchUpHandler {
 
         if last {
             self.peer_inventory_complete = true;
-            let local_inv = self.store.inventory(&self.journal)?;
+            let local_inv = self.store.inventory(&self.journal).await?;
             let wanted: Vec<QsoIdentity> = self
                 .peer_inventory_accum
                 .difference(&local_inv)
@@ -603,7 +603,7 @@ impl CatchUpHandler {
 
     /// Obsługuje odebraną porcję `Message::Request`.
     /// Po odebraniu ostatniej porcji (`last: true`) pobiera żądane rekordy z magazynu i wysyła je w porcjach `Records`.
-    pub fn handle_request(
+    pub async fn handle_request(
         &mut self,
         identities: Vec<QsoIdentity>,
         last: bool,
@@ -615,7 +615,8 @@ impl CatchUpHandler {
             self.peer_requests_complete = true;
             let records = self
                 .store
-                .records_for(&self.journal, &self.peer_requests_accum)?;
+                .records_for(&self.journal, &self.peer_requests_accum)
+                .await?;
 
             let chunks = chunk_records(&records, Some(&self.events));
             for chunk in chunks {
@@ -627,11 +628,11 @@ impl CatchUpHandler {
     }
 
     /// Obsługuje odebraną porcję `Message::Records` i importuje ją do magazynu aktywnego dziennika.
-    pub fn handle_records(&mut self, qsos: Vec<QsoRecord>) -> Result<usize, SyncError> {
+    pub async fn handle_records(&mut self, qsos: Vec<QsoRecord>) -> Result<usize, SyncError> {
         if qsos.is_empty() {
             return Ok(0);
         }
-        let inserted = self.store.import(&self.journal, qsos)?;
+        let inserted = self.store.import(&self.journal, qsos).await?;
         if inserted > 0 {
             let _ = self.events.send(SyncEvent::CatchUpApplied { inserted });
         }

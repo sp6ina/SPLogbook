@@ -18,6 +18,7 @@
 use rusqlite::{Connection, Result};
 use std::path::Path;
 
+pub mod handle;
 pub mod journals;
 pub mod migrations;
 pub mod qsl;
@@ -32,6 +33,7 @@ pub mod upload_selection;
 #[cfg(test)]
 mod tests;
 
+pub use handle::{DbError, DbHandle, DbResult, SwapGuard};
 pub use journals::Journal;
 pub use migrations::{LATEST_SCHEMA_VERSION, pre_migration_backup_dir};
 pub use search::AdvancedQsoFilter;
@@ -167,6 +169,53 @@ impl LogDatabase {
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
             Some(format!("{} does not exist", path.display())),
         ))
+    }
+
+    /// Połączenie tylko do odczytu dla puli [`handle::DbHandle`] (v1.5.0 #3): plik otwarty z
+    /// `SQLITE_OPEN_READ_ONLY`, `query_only=ON` i `busy_timeout` 5 s, bez migracji. Schemat
+    /// musi mieć dokładnie wersję [`LATEST_SCHEMA_VERSION`] — czytelnik nigdy nie widzi bazy
+    /// sprzed migracji ani nowszej.
+    pub fn open_reader(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.pragma_update(None, "query_only", true)?;
+        let version = Self::probe_schema_version(&conn)?;
+        if version != LATEST_SCHEMA_VERSION {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_MISMATCH),
+                Some(format!(
+                    "reader schema v{version} differs from v{LATEST_SCHEMA_VERSION}"
+                )),
+            ));
+        }
+        Ok(Self { conn })
+    }
+
+    /// Kilka zapytań w jednej transakcji odczytu — spójny obraz bazy (WAL).
+    pub fn read_snapshot<T>(&self, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        let snapshot = self.conn.unchecked_transaction()?;
+        let out = f(self)?;
+        snapshot.commit()?;
+        Ok(out)
+    }
+
+    /// Wycofuje transakcję pozostawioną otwartą przez przerwaną operację (`DbHandle`).
+    pub(crate) fn roll_back_open_transaction(&self) {
+        if !self.conn.is_autocommit() {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+    }
+
+    /// Plik bazy tego połączenia; `None` dla bazy w RAM.
+    #[must_use]
+    pub fn file_path(&self) -> Option<std::path::PathBuf> {
+        self.conn
+            .path()
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from)
     }
 
     /// Baza zastępcza na czas podmiany pliku i po nieudanym ponownym otwarciu: w RAM i tylko
