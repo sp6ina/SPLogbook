@@ -904,28 +904,7 @@ pub static ALL_PROFILES: &[&RigModelProfile] = &[
 /// podłańcuchem jest zabronione, bo prowadziło do wyboru krótszego modelu (np. `IC-7300`
 /// dla `IC-7300MK2` albo `FTDX10` dla `FTDX101D`).
 pub fn find_profile_by_model(name: &str) -> Option<&'static RigModelProfile> {
-    let query = name.trim().to_ascii_uppercase();
-    if query.is_empty() {
-        return None;
-    }
-
-    if let Some(profile) = ALL_PROFILES
-        .iter()
-        .copied()
-        .find(|p| p.model_id.eq_ignore_ascii_case(&query) || p.name.eq_ignore_ascii_case(&query))
-    {
-        return Some(profile);
-    }
-
-    let tokens: Vec<&str> = query.split_whitespace().collect();
-    ALL_PROFILES
-        .iter()
-        .copied()
-        .filter(|p| {
-            let model_id = p.model_id.to_ascii_uppercase();
-            tokens.iter().any(|token| *token == model_id)
-        })
-        .max_by_key(|p| p.model_id.len())
+    crate::core::rig_models::find_by_model(ALL_PROFILES, |p| (p.model_id, p.name), name).copied()
 }
 
 /// Wyszukuje profil modelu Icom po domyślnym adresie CI-V.
@@ -948,6 +927,14 @@ pub fn profiles_by_vendor(vendor: RigVendor) -> Vec<&'static RigModelProfile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D-29: walidacja konfiguracji w `core` zna dokładnie te same modele co rejestr.
+    #[test]
+    fn registry_matches_core_rig_model_catalog() {
+        let registry: Vec<(&str, &str)> =
+            ALL_PROFILES.iter().map(|p| (p.model_id, p.name)).collect();
+        assert_eq!(registry, crate::core::rig_models::KNOWN_RIG_MODELS);
+    }
 
     #[test]
     fn test_lookup_profiles_by_name() {

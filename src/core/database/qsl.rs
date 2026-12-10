@@ -49,6 +49,22 @@ pub struct QslConfirmationRecord<'a> {
     pub rdate: Option<&'a str>,
 }
 
+/// Potwierdzenie łączności odebrane z LoTW
+#[derive(Debug, Clone, PartialEq)]
+pub struct LotwConfirmation {
+    pub callsign: String,
+    pub band: String,
+    pub mode: String,
+    pub qso_date: String,
+    /// UTC `TIME_ON` of the confirmed QSO as reported by LoTW (`HHMM`/`HHMMSS`). When present,
+    /// only a logged QSO within ±30 min UTC is confirmed (STAGE-V140-S1); `None` falls back to
+    /// "exactly one candidate that day".
+    pub qso_time: Option<String>,
+    /// Date the QSL was received from LoTW (ADIF `Date`, `YYYYMMDD`); `None` when the
+    /// report supplies no valid date. It is never invented.
+    pub qsl_rdate: Option<String>,
+}
+
 /// Wynik dopasowania partii potwierdzeń.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct QslMatchReport {
@@ -345,7 +361,7 @@ impl LogDatabase {
     pub fn mark_lotw_confirmed_batch_for_journal(
         &self,
         journal_id: &str,
-        confirmations: &[crate::cloud::lotw::LotwConfirmation],
+        confirmations: &[LotwConfirmation],
     ) -> Result<usize> {
         Ok(self
             .mark_lotw_confirmed_batch_report(journal_id, confirmations)?
@@ -356,7 +372,7 @@ impl LogDatabase {
     pub fn mark_lotw_confirmed_batch_report(
         &self,
         journal_id: &str,
-        confirmations: &[crate::cloud::lotw::LotwConfirmation],
+        confirmations: &[LotwConfirmation],
     ) -> Result<QslMatchReport> {
         let records: Vec<QslConfirmationRecord<'_>> = confirmations
             .iter()
@@ -456,7 +472,7 @@ impl LogDatabase {
 pub fn apply_lotw_confirmations_chunked(
     db: &Mutex<LogDatabase>,
     journal_id: &str,
-    confirmations: &[crate::cloud::lotw::LotwConfirmation],
+    confirmations: &[LotwConfirmation],
     mut between_chunks: impl FnMut(&QslMatchReport),
 ) -> Result<QslMatchReport> {
     let mut total = QslMatchReport::default();

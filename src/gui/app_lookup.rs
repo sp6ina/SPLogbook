@@ -285,7 +285,7 @@ impl SpLogApp {
         let tx = self.runtime.qrz_lookup_tx.clone();
 
         tokio::spawn(async move {
-            if let Some(data) = crate::core::callbook::fetch_callsign_data(
+            if let Some(data) = crate::cloud::callbook::fetch_callsign_data(
                 call, lc, hamqth_u, hamqth_p, qrz_u, qrz_p, &priority,
             )
             .await

@@ -4,21 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Potwierdzenie łączności odebrane z LoTW
-#[derive(Debug, Clone, PartialEq)]
-pub struct LotwConfirmation {
-    pub callsign: String,
-    pub band: String,
-    pub mode: String,
-    pub qso_date: String,
-    /// UTC `TIME_ON` of the confirmed QSO as reported by LoTW (`HHMM`/`HHMMSS`). When present,
-    /// only a logged QSO within ±30 min UTC is confirmed (STAGE-V140-S1); `None` falls back to
-    /// "exactly one candidate that day".
-    pub qso_time: Option<String>,
-    /// Date the QSL was received from LoTW (ADIF `Date`, `YYYYMMDD`); `None` when the
-    /// report supplies no valid date. It is never invented.
-    pub qsl_rdate: Option<String>,
-}
+pub use crate::core::database::qsl::LotwConfirmation;
 
 /// Domyślne potencjalne ścieżki do instalacji programu Trusted QSL (tqsl / tqsl.exe)
 pub const DEFAULT_TQSL_PATHS: &[&str] = &[

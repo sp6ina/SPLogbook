@@ -27,18 +27,6 @@ pub struct AdvancedFilterDialog {
     pub status_message: Option<String>,
 }
 
-/// Rekordy filtra do eksportu ADIF razem z polami spoza mapowania (`qso_extra`, M-01).
-pub fn filtered_qsos_for_export(
-    db: &LogDatabase,
-    filter: &AdvancedQsoFilter,
-) -> rusqlite::Result<Vec<QsoRecord>> {
-    let mut qsos = db.search_qsos_advanced(filter)?;
-    if let Some(journal_id) = filter.journal_id.as_deref() {
-        db.attach_extra_fields_for_journal(journal_id, &mut qsos)?;
-    }
-    Ok(qsos)
-}
-
 /// Zapisuje eksport ADIF do pliku; błąd utworzenia, zapisu i utrwalenia pliku wraca do
 /// wywołującego (M-01).
 pub fn write_adif_file(
@@ -231,10 +219,10 @@ impl AdvancedFilterDialog {
                         .clicked()
                     {
                         let filter = self.build_filter(active_journal_id);
-                        let fetched = filtered_qsos_for_export(
-                            &db.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
-                            &filter,
-                        );
+                        let fetched = db
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .search_qsos_for_export(&filter);
                         match fetched {
                             Ok(qsos) if qsos.is_empty() => {
                                 self.status_message =
@@ -304,7 +292,7 @@ mod tests {
         db.insert_qso(&q).expect("insert");
 
         let filter = AdvancedFilterDialog::default().build_filter(Some("DEFAULT"));
-        let qsos = filtered_qsos_for_export(&db, &filter).expect("filtered");
+        let qsos = db.search_qsos_for_export(&filter).expect("filtered");
         assert_eq!(qsos.len(), 1);
         assert_eq!(
             qsos[0].extra_fields,

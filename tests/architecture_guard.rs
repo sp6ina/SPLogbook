@@ -634,10 +634,11 @@ fn ratchet(name: &str, sites: &[String], limit: usize) -> Result<(), String> {
 // =============================================================================================
 
 /// Produkcyjne `.lock()` w `src/gui/**` (stan 2026-12-07, po bramce #6 `v1.4.1`; potwierdzone
-/// po naprawie skanera w bramce #10b — UFCS `Mutex::lock(`, kod za polami `#[cfg(test)]`).
-const GUI_LOCK_LIMIT: usize = 90;
+/// po naprawie skanera w bramce #10b — UFCS `Mutex::lock(`, kod za polami `#[cfg(test)]`);
+/// `v1.5.0` #2: 90 → 89 i 38 → 37 (eksport ADX dziennika przeniesiony do `LogDatabase`).
+const GUI_LOCK_LIMIT: usize = 89;
 /// W tym `log_db.lock()` — przed `1.5` (`DbHandle`) nie może dojść żaden nowy.
-const GUI_LOG_DB_LOCK_LIMIT: usize = 38;
+const GUI_LOG_DB_LOCK_LIMIT: usize = 37;
 
 fn gui_lock_sites(sources: &[SourceFile]) -> (Vec<String>, Vec<String>) {
     let mut all = Vec::new();
@@ -717,40 +718,11 @@ fn boundary_violations(path: &str, code: &str) -> Vec<BoundaryViolation> {
     violations
 }
 
-/// Istniejące naruszenia (stan 2026-12-07) — lista może tylko maleć i musi odpowiadać
-/// kodowi dokładnie (wyjątek, którego już nie ma, trzeba usunąć). Sprzątanie w `1.5`.
-///
-/// * 3 wyjątki z roadmapy v3 §8.5 (`core → cat`, konfiguracja CAT/CW),
-/// * 10 kolejnych wykrytych przez ten strażnik — zaakceptowane decyzją OWNER 2026-12-07:
-///   `core → cloud` (7) i `gui → rusqlite` (3, zniknie z `DbHandle` w `1.5`).
-const D29_EXCEPTIONS: &[(&str, &str)] = &[
-    // §8.5 (1): CwKeyerSettings w konfiguracji stacji.
-    ("src/core/station.rs", "crate::cat::cw_keyer"),
-    // §8.5 (2) + (3): CatStationConfig i migrate_legacy_cat_config.
-    ("src/core/station.rs", "crate::cat::config"),
-    // §8.5 (3): migrate_legacy_cat_config.
-    ("src/core/credentials.rs", "crate::cat::config"),
-    // Wykryte 2026-12-07 (OWNER: ratchet).
-    ("src/core/backup.rs", "crate::cloud::updater"),
-    ("src/core/callbook.rs", "crate::cloud::hamqth"),
-    ("src/core/callbook.rs", "crate::cloud::qrz"),
-    ("src/core/database/qsl.rs", "crate::cloud::lotw"),
-    (
-        "src/core/database/upload_checkpoint.rs",
-        "crate::cloud::upload_checkpoint",
-    ),
-    (
-        "src/core/database/upload_checkpoint.rs",
-        "crate::cloud::upload_plan",
-    ),
-    (
-        "src/core/database/upload_selection.rs",
-        "crate::cloud::upload_plan",
-    ),
-    ("src/gui/advanced_filter.rs", "rusqlite"),
-    ("src/gui/app_backup.rs", "rusqlite"),
-    ("src/gui/app_files.rs", "rusqlite"),
-];
+/// Wyjątki od granic modułów. Lista jest pusta od `v1.5.0` #2 (2026-12-10): 13 wyjątków ze
+/// stanu 2026-12-07 (3 z roadmapy v3 §8.5 `core → cat`, 7 `core → cloud`, 3 `gui → rusqlite`)
+/// usunięto przeniesieniem typów i funkcji na właściwą stronę granicy. Każde nowe naruszenie
+/// jest błędem; ponowne dodanie wyjątku wymaga decyzji OWNER.
+const D29_EXCEPTIONS: &[(&str, &str)] = &[];
 
 /// Porównanie naruszeń z listą wyjątków: nowe naruszenia (z liniami) i nieaktualne wyjątki.
 fn compare_with_exceptions(
@@ -797,8 +769,8 @@ fn v141_module_boundaries_d29() {
     if let Err(report) = compare_with_exceptions(&violations, D29_EXCEPTIONS) {
         panic!("D-29 module boundaries:\n{report}");
     }
-    // Lista nie może urosnąć bez decyzji OWNER (stan 2026-12-07).
-    assert_eq!(D29_EXCEPTIONS.len(), 13);
+    // Lista jest pusta od `v1.5.0` #2; nowy wyjątek wymaga decyzji OWNER.
+    assert!(D29_EXCEPTIONS.is_empty());
 }
 
 // =============================================================================================

@@ -10,8 +10,8 @@
 
 use super::LogDatabase;
 use super::schema::{ORDER_CHRONO_ASC, QSO_SQL, collect_qsos};
-use crate::cloud::upload_plan::{JournalId, PlanRecord, UploadRunReport, UploadTarget};
 use crate::core::qso::QsoRecord;
+use crate::core::upload_plan::{JournalId, PlanRecord, UploadRunReport, UploadTarget};
 use rusqlite::{Result, params};
 
 /// Kolumna statusu wysyłki dla usług, które ją posiadają.
@@ -59,7 +59,7 @@ impl LogDatabase {
     ///   znaczeniem enumeracji ADIF `QSL Sent` (`Y` = „uploaded to, and accepted
     ///   by, the online service”, `I` = „ignore or invalid”).
     /// * Brak `LIMIT` — kompletny zbiór jest materializowany, a podział na
-    ///   paczki wykonuje [`crate::cloud::upload_plan::UploadPlan`].
+    ///   paczki wykonuje [`crate::core::upload_plan::UploadPlan`].
     pub fn select_upload_candidates_for_journal(
         &self,
         journal_id: &JournalId,

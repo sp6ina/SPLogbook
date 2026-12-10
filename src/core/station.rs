@@ -375,14 +375,14 @@ pub fn default_cw_macros() -> Vec<String> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CwConfig {
-    pub keyer: crate::cat::cw_keyer::CwKeyerSettings,
+    pub keyer: crate::core::cw_keyer_settings::CwKeyerSettings,
     pub macros: Vec<String>,
 }
 
 impl Default for CwConfig {
     fn default() -> Self {
         Self {
-            keyer: crate::cat::cw_keyer::CwKeyerSettings::default(),
+            keyer: crate::core::cw_keyer_settings::CwKeyerSettings::default(),
             macros: default_cw_macros(),
         }
     }
@@ -516,7 +516,7 @@ pub struct AppConfig {
 
     /// Nowoczesny kanoniczny model konfiguracji stacji wieloradiowej CAT (NATIVE-6B).
     #[serde(default)]
-    pub cat_station: Option<crate::cat::config::CatStationConfig>,
+    pub cat_station: Option<crate::core::cat_config::CatStationConfig>,
 
     // Konfiguracja FLDigi
     #[serde(default = "default_fldigi_host")]
@@ -2041,7 +2041,7 @@ impl AppConfig {
                 ),
             ));
         }
-        let _ = crate::cat::config::migrate_legacy_cat_config(&mut config);
+        let _ = crate::core::cat_config::migrate_legacy_cat_config(&mut config);
         config
             .validate()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;

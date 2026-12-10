@@ -130,8 +130,8 @@ impl SessionMarker {
         if pid == std::process::id() {
             return None;
         }
-        match crate::cloud::updater::process::process_state(pid) {
-            Ok(crate::cloud::updater::process::ProcessState::Running { .. }) => Some(pid),
+        match crate::core::process::process_state(pid) {
+            Ok(crate::core::process::ProcessState::Running { .. }) => Some(pid),
             _ => None,
         }
     }

@@ -54,29 +54,6 @@ fn write_adif_backup(
     BackupManager::backup_adif_keeping(&adif, backup_dir, keep)
 }
 
-/// Otwiera istniejący plik bazy. Brak pliku jest błędem: ponowne otwarcie nigdy nie zakłada
-/// po cichu nowego, pustego dziennika (B-05).
-pub(super) fn open_existing_log(
-    path: &Path,
-    open: impl FnOnce(&Path) -> rusqlite::Result<LogDatabase>,
-) -> rusqlite::Result<LogDatabase> {
-    if !path.is_file() {
-        return Err(rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
-            Some(format!("{} does not exist", path.display())),
-        ));
-    }
-    open(path)
-}
-
-/// Baza zastępcza na czas podmiany pliku i po nieudanym ponownym otwarciu: w RAM i tylko do
-/// odczytu, więc żadne QSO nie trafia do niej po cichu (B-05).
-pub(super) fn closed_log_placeholder() -> rusqlite::Result<LogDatabase> {
-    let db = LogDatabase::open_in_memory()?;
-    db.set_query_only(true)?;
-    Ok(db)
-}
-
 /// Decyzja operatora w oknie błędu bazy.
 enum ReopenChoice {
     Retry,
@@ -323,10 +300,10 @@ impl SpLogApp {
     ///
     /// Nieudane ponowne otwarcie przechodzi w jawny, blokujący stan błędu zamiast cichej
     /// pracy na pustej bazie w RAM.
-    pub(crate) fn restore_from_backup_with(
+    pub(crate) fn restore_from_backup_with<E: std::fmt::Display>(
         &mut self,
         backup: &Path,
-        reopen: impl FnOnce(&Path) -> rusqlite::Result<LogDatabase>,
+        reopen: impl FnOnce(&Path) -> Result<LogDatabase, E>,
     ) {
         if self.runtime.backup.in_flight.load(Ordering::Acquire) {
             self.warn(Msg::new(key::BACKUP_RESTORE_BUSY));
@@ -347,12 +324,18 @@ impl SpLogApp {
             Err(e) => return self.fail(Msg::new(key::BACKUP_RESTORE_FAILED).arg("err", e)),
         };
 
-        let swapped = self.with_log_slot(|db| -> rusqlite::Result<_> {
-            let placeholder = closed_log_placeholder()?;
+        let swapped = self.with_log_slot(|db| {
+            let placeholder = LogDatabase::closed_placeholder().map_err(|e| e.to_string())?;
             drop(std::mem::replace(db, placeholder));
             let committed = prepared.commit(&previous);
-            let reopened = open_existing_log(&db_path, reopen).map(|file_db| *db = file_db);
-            Ok((committed, reopened))
+            // Brak pliku jest błędem (B-05), zanim `reopen` dostanie ścieżkę.
+            let reopened = match LogDatabase::require_existing_file(&db_path) {
+                Ok(()) => reopen(&db_path)
+                    .map(|file_db| *db = file_db)
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            Ok::<_, String>((committed, reopened))
         });
         let (committed, reopened) = match swapped {
             Ok(swapped) => swapped,
@@ -361,7 +344,7 @@ impl SpLogApp {
 
         if let Err(error) = reopened {
             let detail = match &committed {
-                Ok(_) => error.to_string(),
+                Ok(_) => error,
                 Err(restore_error) => format!("{restore_error}; {error}"),
             };
             self.enter_log_reopen_failure(detail);
@@ -452,7 +435,7 @@ impl SpLogApp {
             return;
         }
         let db_path = self.paths.active_db_path.clone();
-        match open_existing_log(&db_path, |path| LogDatabase::open(path)) {
+        match LogDatabase::open_existing(&db_path) {
             Ok(file_db) => {
                 *self
                     .services

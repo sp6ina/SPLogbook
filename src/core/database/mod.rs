@@ -151,6 +151,32 @@ impl LogDatabase {
         self.conn.pragma_update(None, "query_only", on)
     }
 
+    /// Otwiera istniejący plik bazy. Brak pliku jest błędem: ponowne otwarcie nigdy nie
+    /// zakłada po cichu nowego, pustego dziennika (B-05).
+    pub fn open_existing(path: &Path) -> Result<Self> {
+        Self::require_existing_file(path)?;
+        Self::open(path)
+    }
+
+    /// Błąd `SQLITE_CANTOPEN`, gdy pliku bazy nie ma (B-05).
+    pub fn require_existing_file(path: &Path) -> Result<()> {
+        if path.is_file() {
+            return Ok(());
+        }
+        Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+            Some(format!("{} does not exist", path.display())),
+        ))
+    }
+
+    /// Baza zastępcza na czas podmiany pliku i po nieudanym ponownym otwarciu: w RAM i tylko
+    /// do odczytu, więc żadne QSO nie trafia do niej po cichu (B-05).
+    pub fn closed_placeholder() -> Result<Self> {
+        let db = Self::open_in_memory()?;
+        db.set_query_only(true)?;
+        Ok(db)
+    }
+
     /// Odczyt wersji schematu przez połączenie tylko do odczytu (M-02). Plik nieistniejący,
     /// pusty albo nieczytelny w tym trybie (np. WAL do odtworzenia po awarii) przechodzi
     /// dalej — decyduje wtedy [`Self::reject_newer_schema`] na zwykłym połączeniu.

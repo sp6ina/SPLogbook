@@ -182,18 +182,6 @@ impl SpLogApp {
         }
     }
 
-    /// Liczba rekordów i treść eksportu ADX aktywnego dziennika razem z polami spoza mapowania
-    /// (`qso_extra`, M-01), jak w eksporcie ADI.
-    pub fn journal_adx_export(&self) -> rusqlite::Result<(usize, String)> {
-        let db = self
-            .services
-            .log_db
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let qsos = db.get_all_qsos_for_journal_with_extras(&self.active_journal.id)?;
-        Ok((qsos.len(), crate::core::adif::export_adx(&qsos)))
-    }
-
     pub fn trigger_export_adx(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
             .add_filter(
@@ -214,23 +202,20 @@ impl SpLogApp {
             let journal_id = self.active_journal.id.clone();
             let notice_tx = self.runtime.notice_sender();
             std::thread::spawn(move || {
-                let qsos = {
-                    let db = log_db
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    match db.get_all_qsos_for_journal_with_extras(&journal_id) {
-                        Ok(list) => list,
-                        Err(e) => {
-                            notice_tx.send(
-                                crate::gui::state::ToastSeverity::Error,
-                                Msg::new(key::EXPORT_ERR_READ_LOG).arg("err", e.to_string()),
-                            );
-                            return;
-                        }
+                let exported = log_db
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .journal_adx_export(&journal_id);
+                let (count, adx_text) = match exported {
+                    Ok(exported) => exported,
+                    Err(e) => {
+                        notice_tx.send(
+                            crate::gui::state::ToastSeverity::Error,
+                            Msg::new(key::EXPORT_ERR_READ_LOG).arg("err", e.to_string()),
+                        );
+                        return;
                     }
                 };
-                let count = qsos.len();
-                let adx_text = crate::core::adif::export_adx(&qsos);
                 match write_file_atomic(&path, adx_text.as_bytes()) {
                     Ok(()) => {
                         notice_tx.send(

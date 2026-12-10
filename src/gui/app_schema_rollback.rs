@@ -15,7 +15,7 @@
 //!   ścieżkami.
 
 use super::SpLogApp;
-use super::app_backup::{backup_dir_for, closed_log_placeholder, open_existing_log};
+use super::app_backup::backup_dir_for;
 use crate::cloud::updater::{InstallationCapabilities, InstallationType};
 use crate::core::backup::{BackupError, BackupManager, PreviousDatabase, RestoreOutcome};
 use crate::core::database::LogDatabase;
@@ -158,13 +158,13 @@ impl SpLogApp {
         let out_dir = schema_rollback_dir(&db_path);
         let swapped = self.with_log_slot(|db| -> Result<_, BackupError> {
             let exported = export_post_migration_qsos(db, &db_path, plan, &out_dir)?;
-            let placeholder = closed_log_placeholder()
+            let placeholder = LogDatabase::closed_placeholder()
                 .map_err(|e| BackupError::Restore(format!("Cannot close the log: {e}")))?;
             drop(std::mem::replace(db, placeholder));
             let committed = prepared.commit(&previous);
             if committed.is_err() {
                 // Podmiana wycofana: poprzedni (zmigrowany) plik wraca do pracy.
-                if let Ok(file_db) = open_existing_log(&db_path, |p| LogDatabase::open(p)) {
+                if let Ok(file_db) = LogDatabase::open_existing(&db_path) {
                     *db = file_db;
                 }
             }

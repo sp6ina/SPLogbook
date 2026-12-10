@@ -4,7 +4,7 @@
 //! Trwała persystencja checkpointów planu uploadu (F-20R, ryzyko **F20-R1**).
 //!
 //! Model stanów i dozwolone przejścia są zdefiniowane w
-//! [`crate::cloud::upload_checkpoint`]; ten moduł wyłącznie je utrwala.
+//! [`crate::core::upload_checkpoint`]; ten moduł wyłącznie je utrwala.
 //!
 //! Zasady, które ten moduł egzekwuje:
 //!
@@ -21,13 +21,13 @@
 //!    wywołaniem transportu i zaczyna po jego zakończeniu.
 
 use super::LogDatabase;
-use crate::cloud::upload_checkpoint::{
+use crate::core::upload_checkpoint::{
     BATCH_POLICY_VERSION, BatchCheckpoint, BatchState, CANONICAL_ORDER_VERSION,
     CHECKPOINT_SCHEMA_VERSION, ErrorClass, OutcomeSnapshot, PlanCheckpoint, PlanState,
     SELECTION_POLICY_VERSION, batch_identifier, compute_batch_digest, compute_evidence_digest,
     compute_plan_digest, derive_plan_state,
 };
-use crate::cloud::upload_plan::{
+use crate::core::upload_plan::{
     JournalId, SelectionPolicy, StoredPlanIdentity, UploadPlan, UploadTarget,
 };
 use rusqlite::{OptionalExtension, Result as SqlResult, params};
@@ -867,7 +867,7 @@ impl LogDatabase {
 
         // 4. Zapis statusu i daty. `COALESCE` chroni pierwotną, potwierdzoną
         //    datę przed nadpisaniem przez późniejszą próbę.
-        let sent_date = crate::cloud::upload_checkpoint::adif_date_from_unix(accepted_at as i64);
+        let sent_date = crate::core::upload_checkpoint::adif_date_from_unix(accepted_at as i64);
         if let Some((sent_column, date_column)) = sent_columns(batch.target) {
             let placeholders = (0..ids.len())
                 .map(|index| format!("?{}", index + 3))

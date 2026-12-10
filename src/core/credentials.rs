@@ -395,7 +395,7 @@ impl AppConfig {
                 config.schema_version
             )));
         }
-        let _ = crate::cat::config::migrate_legacy_cat_config(&mut config);
+        let _ = crate::core::cat_config::migrate_legacy_cat_config(&mut config);
         config.discard_invalid_bandplan();
         config.normalize_workspace_pages();
         config

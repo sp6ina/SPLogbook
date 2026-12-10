@@ -8052,7 +8052,13 @@ async fn m01_journal_adx_export_includes_extra_fields() {
     q.time_on = "120000".to_string();
     q.extra_fields = vec![("APP_TEST_FOO".to_string(), "bar".to_string())];
     app.services.log_db.lock().unwrap().insert_qso(&q).unwrap();
-    let (count, xml) = app.journal_adx_export().expect("adx");
+    let (count, xml) = app
+        .services
+        .log_db
+        .lock()
+        .unwrap()
+        .journal_adx_export(&app.active_journal.id)
+        .expect("adx");
     assert_eq!(count, 1);
     assert!(
         xml.contains("<APP PROGRAMID=\"TEST\" FIELDNAME=\"FOO\" TYPE=\"S\">bar</APP>"),

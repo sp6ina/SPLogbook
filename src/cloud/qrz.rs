@@ -2,24 +2,10 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 use reqwest::Client;
-use serde::{Deserialize, Serialize};
 
 use crate::core::xml::extract_tag;
 
-/// Dane korespondenta pobrane z internetowej bazy danych (QRZ.COM / HamQTH)
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
-pub struct CallbookData {
-    pub callsign: String,
-    pub name: Option<String>,
-    pub qth: Option<String>,
-    pub gridsquare: Option<String>,
-    pub state: Option<String>,
-    pub dxcc: Option<u32>,
-    pub country: Option<String>,
-    pub qsl_manager: Option<String>,
-    pub email: Option<String>,
-    pub image_url: Option<String>,
-}
+pub use crate::core::callbook::CallbookData;
 
 /// Bezpieczny klient HTTPS do QRZ.COM XML Data Service
 pub struct QrzClient {

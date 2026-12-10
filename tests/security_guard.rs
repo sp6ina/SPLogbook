@@ -11070,7 +11070,7 @@ fn p1_f20r_orchestration_is_checkpoint_driven_guard() {
 
 #[test]
 fn p1_f20r_in_flight_never_becomes_accepted_guard() {
-    let model = p1_f20r_code(&p1_f20_read("src/cloud/upload_checkpoint.rs"));
+    let model = p1_f20r_code(&p1_f20_read("src/core/upload_checkpoint.rs"));
     assert!(
         model.contains("BatchState::InFlight => RecoveryAction::FailClosedUnknown"),
         "F-20R: InFlight after restart must be fail-closed"
@@ -11126,7 +11126,7 @@ fn p1_f20r_in_flight_never_becomes_accepted_guard() {
 
 #[test]
 fn p1_f20r_unknown_not_retried_and_completed_not_resent_guard() {
-    let model = p1_f20r_code(&p1_f20_read("src/cloud/upload_checkpoint.rs"));
+    let model = p1_f20r_code(&p1_f20_read("src/core/upload_checkpoint.rs"));
     assert!(
         model.contains(
             "BatchState::Completed | BatchState::Cancelled => RecoveryAction::NeverResend"
@@ -11151,7 +11151,7 @@ fn p1_f20r_unknown_not_retried_and_completed_not_resent_guard() {
         );
     }
     // `run_plan` wywołuje transport dokładnie raz na paczkę (kontrakt F-20).
-    let plan = p1_f20r_code(&p1_f20_read("src/cloud/upload_plan.rs"));
+    let plan = p1_f20r_code(&p1_f20_read("src/core/upload_plan.rs"));
     assert!(
         !plan.contains("retry_async"),
         "F-20R: the plan runner must not retry"
@@ -11359,7 +11359,7 @@ fn p1_f20r_checkpoints_store_no_secret_guard() {
         );
     }
     // Ani model checkpointu, ani migracja nie mogą przechowywać ładunku.
-    let model = p1_f20r_code(&p1_f20_read("src/cloud/upload_checkpoint.rs"));
+    let model = p1_f20r_code(&p1_f20_read("src/core/upload_checkpoint.rs"));
     for forbidden in ["adif_content", "response_body", "full_url"] {
         assert!(
             !model.contains(forbidden),
@@ -11620,8 +11620,14 @@ fn f20r4_lotw_received_date_is_never_invented_guard() {
         !parser.contains("now()"),
         "F20-R4: the LoTW received date must never come from the wall clock"
     );
+    // `LotwConfirmation` jest w `core::database::qsl` od `v1.5.0` #2 (D-29), `cloud::lotw` go
+    // re-eksportuje.
     assert!(
-        lotw.contains("pub qsl_rdate: Option<String>"),
+        lotw.contains("pub use crate::core::database::qsl::LotwConfirmation;"),
+        "F20-R4: the LoTW parser builds the core confirmation type"
+    );
+    assert!(
+        p1_f20_read("src/core/database/qsl.rs").contains("pub qsl_rdate: Option<String>"),
         "F20-R4: a confirmation without a date must carry None"
     );
     let adif = p1_f20_read("src/core/adif.rs");
@@ -12500,13 +12506,18 @@ fn v141_cw_standalone_key_and_bounded_channel_guard() {
         "mpsc::channel(CW_TEXT_CAPACITY)",
         "self.control.abort_epoch.fetch_add(1, Ordering::AcqRel);",
         "biased;",
-        "standalone_key: false,",
     ] {
         assert!(
             keyer.contains(required),
             "cw_keyer.rs must contain `{required}`"
         );
     }
+    // Ustawienia klucza (domyślnie bez klucza samodzielnego) są w `core` od `v1.5.0` #2 (D-29).
+    let settings = p1_f20r_code(&p1_f20_read("src/core/cw_keyer_settings.rs"));
+    assert!(
+        settings.contains("standalone_key: false,"),
+        "the standalone key must stay off by default"
+    );
     // `Abort` nie trafia do kanału tekstu: gałąź przerwania kończy się przed `try_send`.
     let abort_branch = keyer
         .split("CwCommand::Abort => {")

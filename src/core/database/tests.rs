@@ -304,7 +304,7 @@ fn test_mark_lotw_and_eqsl() {
 
 #[test]
 fn f20r4_lotw_confirmation_without_date_keeps_the_stored_date() {
-    use crate::cloud::lotw::LotwConfirmation;
+    use crate::core::database::qsl::LotwConfirmation;
     let db = LogDatabase::open_in_memory().unwrap();
     let mut qso = QsoRecord::new("W1AW", "20m", "CW");
     qso.qso_date = "20260920".to_string();
@@ -3972,8 +3972,8 @@ fn f20r_plan(
     db: &LogDatabase,
     journal_id: &str,
     batch_size: usize,
-) -> crate::cloud::upload_plan::UploadPlan {
-    use crate::cloud::upload_plan::{JournalId, SelectionPolicy, UploadPlan, UploadTarget};
+) -> crate::core::upload_plan::UploadPlan {
+    use crate::core::upload_plan::{JournalId, SelectionPolicy, UploadPlan, UploadTarget};
     let journal = JournalId::new(journal_id).expect("journal id");
     let records = db
         .select_upload_candidates_for_journal(&journal, UploadTarget::Lotw)
@@ -4077,8 +4077,8 @@ fn f20r_corrupted_membership_is_detected_instead_of_silently_trusted() {
 
 #[test]
 fn f20r_checkpoint_tables_contain_no_secret_or_url() {
-    use crate::cloud::upload_checkpoint::OutcomeSnapshot;
-    use crate::cloud::upload_plan::BatchOutcome;
+    use crate::core::upload_checkpoint::OutcomeSnapshot;
+    use crate::core::upload_plan::BatchOutcome;
     let db = f20r_seeded_db("F20R_UNIT_C", 40);
     let plan = f20r_plan(&db, "F20R_UNIT_C", 10);
     db.open_or_create_upload_checkpoint(&plan)
@@ -4815,8 +4815,8 @@ fn s1_lotw(
     mode: &str,
     date: &str,
     time: Option<&str>,
-) -> crate::cloud::lotw::LotwConfirmation {
-    crate::cloud::lotw::LotwConfirmation {
+) -> crate::core::database::qsl::LotwConfirmation {
+    crate::core::database::qsl::LotwConfirmation {
         callsign: call.to_string(),
         band: band.to_string(),
         mode: mode.to_string(),
