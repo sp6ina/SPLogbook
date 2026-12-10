@@ -163,6 +163,7 @@ pub fn render_update_check_window(app: &mut SpLogApp, ctx: &egui::Context) {
     let mut is_open = app.updates.show_update_window;
     let mut close_requested = false;
     let mut do_install = false;
+    let mut do_rollback = false;
     let lang = app.gui.appearance.language;
     egui::Window::new(tr(key::UPDATE_WINDOW_TITLE, lang))
         .open(&mut is_open)
@@ -221,6 +222,10 @@ pub fn render_update_check_window(app: &mut SpLogApp, ctx: &egui::Context) {
                 if ui.button(tr(key::UPDATE_RELEASES_PAGE, lang)).clicked() {
                     let _ = open::that("https://github.com/sp6ina/SPLogbook/releases");
                 }
+                // D-10: powrót bazy do schematu poprzedniej wersji po zatwierdzonej aktualizacji.
+                if ui.button(tr(key::UPDATE_ROLLBACK_BUTTON, lang)).clicked() {
+                    do_rollback = true;
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(tr(key::BTN_CLOSE, lang)).clicked() {
                         close_requested = true;
@@ -230,6 +235,9 @@ pub fn render_update_check_window(app: &mut SpLogApp, ctx: &egui::Context) {
         });
     if do_install {
         app.trigger_update_install();
+    }
+    if do_rollback {
+        app.request_schema_rollback();
     }
     app.updates.show_update_window = is_open && !close_requested;
 }

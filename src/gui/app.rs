@@ -515,6 +515,8 @@ impl SpLogApp {
 
         // Blokujący modal po nieudanym ponownym otwarciu bazy dziennika (B-05)
         self.render_log_reopen_failure(ctx);
+        // Blokujący modal po powrocie bazy do schematu poprzedniej wersji (D-10)
+        self.render_schema_rollback_done(ctx);
 
         // Resetowanie flagi po narysowaniu i spzycjonowaniu okien w danej klatce
         self.gui.workspace.reset_layout_requested = false;
@@ -694,6 +696,8 @@ mod app_plugins;
 mod app_qso;
 #[path = "app_reference.rs"]
 pub mod app_reference;
+#[path = "app_schema_rollback.rs"]
+mod app_schema_rollback;
 #[path = "app_services.rs"]
 mod app_services;
 #[path = "app_solar.rs"]

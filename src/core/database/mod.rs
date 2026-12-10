@@ -23,6 +23,7 @@ pub mod migrations;
 pub mod qsl;
 pub mod qso_store;
 pub mod schema;
+pub mod schema_rollback;
 pub mod search;
 mod stats;
 pub mod upload_checkpoint;

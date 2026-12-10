@@ -53,6 +53,10 @@ pub enum LogStorage {
     ReopenFailed { error: String },
     /// Operator jawnie wybrał pracę tylko w RAM: trwały baner, kopie na dysk wyłączone.
     MemoryOnly,
+    /// Baza przywrócona do schematu poprzedniej wersji (D-10): ta wersja nie może jej już
+    /// otworzyć bez ponownej migracji, więc modal pozwala wyłącznie zamknąć program, a baza
+    /// zastępcza w RAM odrzuca każdy zapis.
+    SchemaRolledBack { summary: String },
 }
 
 impl LogStorage {

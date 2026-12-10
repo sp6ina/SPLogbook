@@ -63,6 +63,7 @@ impl SpLogApp {
             || matches!(
                 self.runtime.backup.storage,
                 crate::gui::state::runtime::LogStorage::ReopenFailed { .. }
+                    | crate::gui::state::runtime::LogStorage::SchemaRolledBack { .. }
             )
     }
 

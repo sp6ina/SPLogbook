@@ -276,6 +276,25 @@ impl PreparedRestore {
         BackupManager::require_log_tables(target)
     }
 
+    /// Ścieżka do ręcznego przywrócenia (D-10, formaty pakietowe): zapisuje przygotowaną
+    /// bazę pod `dest` zamiast podmieniać aktywną. Aktywna baza nie jest zmieniana.
+    pub fn keep_as(self, dest: &Path) -> Result<PathBuf, BackupError> {
+        if dest.exists() {
+            return Err(BackupError::Restore(format!(
+                "{} already exists; refusing to overwrite it",
+                dest.display()
+            )));
+        }
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|e| BackupError::CreateDir(e.to_string()))?;
+        }
+        fs::rename(&self.staging_path, dest)
+            .map_err(|e| BackupError::Restore(format!("Cannot save {}: {e}", dest.display())))?;
+        BackupManager::validate_backup_internal(dest)?;
+        BackupManager::require_log_tables(dest)?;
+        Ok(dest.to_path_buf())
+    }
+
     fn discard_staging(&self) {
         let _ = fs::remove_file(&self.staging_path);
         for side in sidecars(&self.staging_path) {
@@ -433,14 +452,14 @@ impl BackupManager {
         Self::write_validated_copy(source_db_path, backup_dir, &dest_filename)
     }
 
-    fn source_stem(source_db_path: &Path) -> &str {
+    pub(crate) fn source_stem(source_db_path: &Path) -> &str {
         source_db_path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("log")
     }
 
-    fn backup_timestamp() -> String {
+    pub(crate) fn backup_timestamp() -> String {
         jiff::Timestamp::now()
             .strftime("%Y%m%d_%H%M%S%.3f")
             .to_string()
@@ -639,6 +658,105 @@ impl BackupManager {
         Ok(prepared)
     }
 
+    /// Przygotowanie powrotu do poprzedniej wersji (D-10): kopia przedmigracyjna z planu trafia
+    /// do pliku stagingowego **bez migracji** (schemat poprzedniej wersji zostaje), a z kopii
+    /// usuwane są przedmigracyjne wersje QSO zmienionych po migracji — import ADIF wstawi je
+    /// z edycją, zamiast pominąć jako duplikat. Wynik jest samowystarczalny (bez `-wal`/`-shm`),
+    /// sprawdzony (`integrity_check`, schemat `from`, tabela `qso_records`) i gotowy do
+    /// [`PreparedRestore::commit`] (po [`Self::save_before_restore`] i zamknięciu połączeń)
+    /// albo do [`PreparedRestore::keep_as`]. Aktywna baza nie jest tu zmieniana.
+    pub fn prepare_schema_rollback(
+        plan: &crate::core::database::schema_rollback::SchemaRollbackPlan,
+        target_db_path: &Path,
+    ) -> Result<PreparedRestore, BackupError> {
+        let copy = &plan.copy;
+        if let (Ok(backup), Ok(target)) = (copy.path.canonicalize(), target_db_path.canonicalize())
+            && backup == target
+        {
+            return Err(BackupError::SamePath);
+        }
+        if let Some(pid) = SessionMarker::other_instance_pid(target_db_path) {
+            return Err(BackupError::Restore(format!(
+                "Rollback refused: the log is open in another SPLogbook instance (PID {pid}); close it first"
+            )));
+        }
+        let ver = Self::validate_backup_internal(&copy.path)?;
+        if ver != Some(copy.from) || copy.from >= copy.to {
+            return Err(BackupError::Validation(format!(
+                "Pre-migration copy {} has schema {ver:?}, expected {}",
+                copy.path.display(),
+                copy.from
+            )));
+        }
+        Self::require_log_tables(&copy.path)?;
+        let rollback = rollback_path(target_db_path);
+        if rollback.exists() {
+            return Err(BackupError::Restore(format!(
+                "A rollback copy from an earlier failed restore is still present: {}. \
+                 Move it to a safe place before restoring again",
+                rollback.display()
+            )));
+        }
+
+        let target_dir = Self::target_dir(target_db_path);
+        fs::create_dir_all(target_dir).map_err(|e| BackupError::CreateDir(e.to_string()))?;
+        let prepared = PreparedRestore {
+            staging_path: target_dir.join(format!(
+                ".{}.staging_schema_rollback.tmp",
+                Self::target_file_name(target_db_path)
+            )),
+            target_db_path: target_db_path.to_path_buf(),
+        };
+        prepared.discard_staging();
+        Self::copy_via_sqlite_backup(&copy.path, &prepared.staging_path)?;
+        Self::drop_pre_edit_versions(&prepared.staging_path, &plan.changed_ids)?;
+        Self::make_self_contained(&prepared.staging_path)?;
+        let staged = Self::validate_backup_internal(&prepared.staging_path)?;
+        if staged != Some(copy.from) {
+            return Err(BackupError::Validation(format!(
+                "Prepared database has schema {staged:?}, expected {}",
+                copy.from
+            )));
+        }
+        Self::require_log_tables(&prepared.staging_path)?;
+        Ok(prepared)
+    }
+
+    /// Usuwa w pliku stagingowym wiersze `ids` (z kaskadą kluczy obcych jak przy usuwaniu QSO
+    /// w programie); liczba usuniętych musi się zgadzać, inaczej całość jest wycofywana.
+    fn drop_pre_edit_versions(staging: &Path, ids: &[i64]) -> Result<(), BackupError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = Connection::open(staging)
+            .map_err(|e| BackupError::Restore(format!("Cannot open staging database: {e}")))?;
+        conn.busy_timeout(Duration::from_secs(5))
+            .and_then(|()| conn.pragma_update(None, "foreign_keys", "ON"))
+            .map_err(|e| BackupError::Restore(format!("Cannot prepare staging database: {e}")))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| BackupError::Restore(format!("Cannot start transaction: {e}")))?;
+        let mut removed = 0usize;
+        {
+            let mut stmt = tx
+                .prepare("DELETE FROM qso_records WHERE id = ?1")
+                .map_err(|e| BackupError::Restore(format!("Cannot prepare delete: {e}")))?;
+            for id in ids {
+                removed += stmt.execute([id]).map_err(|e| {
+                    BackupError::Restore(format!("Cannot remove the old version of QSO {id}: {e}"))
+                })?;
+            }
+        }
+        if removed != ids.len() {
+            return Err(BackupError::Restore(format!(
+                "Expected to remove {} old QSO versions, removed {removed}",
+                ids.len()
+            )));
+        }
+        tx.commit()
+            .map_err(|e| BackupError::Restore(format!("Cannot commit staging changes: {e}")))
+    }
+
     /// Etap 2 przywracania (B-04), wykonywany przy wciąż otwartej bazie, po
     /// [`Self::prepare_restore`]. Poprawna bieżąca baza trafia jako zweryfikowana kopia do
     /// `backups/pre-restore/` — bez retencji, więc żadna zwykła kopia (także ta przywracana)
@@ -668,7 +786,7 @@ impl BackupManager {
     }
 
     /// Plik jest dziennikiem SPLogbook: ma tabelę `qso_records` (H-06).
-    fn require_log_tables(path: &Path) -> Result<(), BackupError> {
+    pub(crate) fn require_log_tables(path: &Path) -> Result<(), BackupError> {
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| BackupError::Validation(format!("Cannot open the database: {e}")))?;
         let is_log = conn

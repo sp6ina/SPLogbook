@@ -1089,6 +1089,11 @@ fn detect_current_installation_type_best_effort() -> InstallationType {
     detect_current_installation_type().unwrap_or(InstallationType::UnknownInstallation)
 }
 
+/// Typ bieżącej instalacji; sprzeczne lub uszkodzone markery dają `UnknownInstallation`.
+pub fn current_installation_type() -> InstallationType {
+    detect_current_installation_type_best_effort()
+}
+
 /// Droga aktualizacji bieżącej instalacji; sprzeczne lub uszkodzone markery dają `Manual`.
 pub fn current_update_delivery() -> UpdateDelivery {
     detect_current_installation_type_best_effort().update_delivery()

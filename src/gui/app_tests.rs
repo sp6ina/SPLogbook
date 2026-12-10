@@ -9854,3 +9854,54 @@ fn v141_crash_reports_are_offered_previewed_exported_and_dismissed_once() {
         2
     );
 }
+
+/// D-10 (v1.5.0 #1, O1): ścieżka automatyczna w GUI — baza wraca do schematu poprzedniej
+/// wersji, QSO zapisane po aktualizacji trafiają do ADIF, połączenia są zamknięte (baza
+/// zastępcza odrzuca zapis), a blokujący modal pozwala tylko zamknąć program.
+#[test]
+fn v150_d10_gui_automatic_rollback_restores_the_old_schema_and_blocks_work() {
+    use crate::core::database::schema_rollback::{
+        downgrade_log_to_schema_10_for_tests, plan_schema_rollback, read_schema_version,
+    };
+    use crate::gui::state::runtime::LogStorage;
+    let temp = tempfile::tempdir().unwrap();
+    let db_path = temp.path().join("log.db");
+    {
+        let db = LogDatabase::open(&db_path).unwrap();
+        db.insert_qso(&QsoRecord::new("SP1AAA", "20m", "CW"))
+            .unwrap();
+    }
+    downgrade_log_to_schema_10_for_tests(&db_path);
+    // Pierwszy start „nowej wersji”: kopia przedmigracyjna i migracja 10 → 11.
+    let mut app = s5_file_backed_app(temp.path());
+    assert_eq!(read_schema_version(&db_path).unwrap(), Some(11));
+    s17c_insert(&app, "DL1ABC").unwrap();
+
+    let plan = plan_schema_rollback(&db_path).unwrap().expect("plan");
+    assert_eq!((plan.added_ids.len(), plan.changed_ids.len()), (1, 0));
+    app.roll_back_schema_automatically(&plan);
+
+    let LogStorage::SchemaRolledBack { summary } = &app.runtime.backup.storage else {
+        panic!("expected the blocking rollback state");
+    };
+    assert!(summary.contains(".adi"), "{summary}");
+    assert!(summary.contains("pre_restore"), "{summary}");
+    assert_eq!(read_schema_version(&db_path).unwrap(), Some(10));
+    let ctx = egui::Context::default();
+    assert!(app.is_modal_context_open(&ctx), "blocking modal");
+    assert!(
+        s17c_insert(&app, "SP9ZZZ").is_err(),
+        "the closed log placeholder rejects writes"
+    );
+    let adif_dir = temp.path().join("backups").join("schema-rollback");
+    let adif: Vec<_> = std::fs::read_dir(&adif_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(adif.len(), 1);
+    assert!(
+        std::fs::read_to_string(&adif[0])
+            .unwrap()
+            .contains("DL1ABC")
+    );
+}

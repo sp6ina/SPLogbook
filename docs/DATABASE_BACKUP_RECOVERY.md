@@ -49,6 +49,53 @@ W SPLogbook baza danych SQLite pracuje domyślnie w trybie `PRAGMA journal_mode 
   `s1_failed_migration_10_keeps_schema_9_rows_and_a_valid_pre_migration_backup`,
   `s1_pre_migration_backup_failure_blocks_the_migration`, `s1_migrations_table_is_contiguous_and_defines_latest_version`.
 
+### 1.4a. Powrót do poprzedniej wersji po migracji (D-10, `v1.5.0` #1)
+Poprzednia wersja programu odrzuca bazę o nowszym schemacie (`validate_schema`; w `v1.4.1` po potwierdzeniu
+działa wtedy na pustej bazie w RAM), więc bazę trzeba przywrócić **zanim** wystartuje stara binarka. Kontrola
+zdrowia kandydata (`--check-health-startup`) nie otwiera bazy, więc automatyczny rollback updatera (przed
+`Committed`) nigdy nie trafia na zmigrowaną bazę — migracja następuje dopiero przy pierwszym zwykłym starcie.
+Powrót jest dlatego akcją **po zatwierdzeniu aktualizacji**: **Pomoc → Sprawdź aktualizacje → „Wróć do
+poprzedniej wersji…”** (bez rozbudowy automatu stanów updatera).
+
+1. **Plan (tylko odczyt, `core::database::schema_rollback::plan_schema_rollback`):** najnowsza kopia
+   `backups/pre-migration/{stem}_pre_migration_v{from}_to_v{to}_*.db` z `to` = bieżący schemat; kopia musi
+   przejść `integrity_check`, mieć schemat `from` zgodny z nazwą i tabelę `qso_records` (inaczej błąd,
+   fail-closed). Porównanie z kopią (`ATTACH` tylko do odczytu) po `id` i po wspólnych kolumnach `qso_records`
+   (migracje są addytywne): QSO **dodane**, **zmienione** i liczba **usuniętych** po migracji.
+2. **Eksport ADIF** (`export_post_migration_qsos`): dodane i zmienione QSO z otwartej bazy, osobny plik na
+   dziennik `backups/schema-rollback/{stem}_after_v{from}_to_v{to}_{dziennik}_{czas}.adi` (zapis `.tmp` +
+   `rename`; rekord, który zniknął po zbudowaniu planu, przerywa eksport bez plików).
+3. **Przygotowanie bez migracji** (`BackupManager::prepare_schema_rollback`): kopia przedmigracyjna przez API
+   backupu SQLite do pliku stagingowego, **bez** migracji; z kopii usuwane są przedmigracyjne wersje QSO
+   zmienionych po migracji (`foreign_keys=ON`, jak przy usuwaniu w programie; liczba usuniętych musi się zgadzać,
+   inaczej błąd i usunięcie stagingu). Powód: importer ADIF (identyczny w `v1.4.1`,
+   `src/core/ingest/import.rs`) pomija rekord, którego tożsamość jest już w dzienniku — zmieniony QSO ze starą
+   wersją w bazie zostałby pominięty jako duplikat, a edycja utracona. QSO usunięte po migracji wracają z kopią
+   (liczba w komunikacie). Wynik: `journal_mode=DELETE`, bez `-wal`/`-shm`, `integrity_check`, schemat `from`.
+4. **Formaty przenośne** (ZIP, tar.gz, AppImage — `supports_sp_logbook_rollback`): kopia bieżącej bazy w
+   `backups/pre-restore/`, eksport ADIF pod blokadą bazy, zamknięcie połączeń (baza zastępcza w RAM tylko do
+   odczytu), podmiana przez `PreparedRestore::commit` (migawka `.pre_restore_bak`, `make_self_contained` usuwa
+   `-wal`/`-shm` bieżącej bazy przed `rename`, wycofanie przy błędzie). Po sukcesie baza **nie** jest ponownie
+   otwierana (zmigrowałaby się z powrotem): modal pozwala tylko zamknąć program i podaje ścieżki oraz kroki
+   (pliki programu z `.rollback`, jeśli updater go zachował, albo poprzednie wydanie; import ADIF w starej wersji).
+5. **Formaty pakietowe** (MSI, Inno Setup, DEB, RPM, Flatpak) i instalacja nierozpoznana:
+   `ManualInterventionRequired` — aktywna baza i pliki programu bez zmian. Program zapisuje tylko nowe pliki:
+   bazę gotową dla poprzedniej wersji `backups/schema-rollback/{stem}_ready_for_v{from}_{czas}.db`
+   (`PreparedRestore::keep_as`, bez nadpisywania) i ADIF; komunikat podaje ścieżkę kopii przedmigracyjnej, bazy
+   gotowej i kolejność kroków (zamknięcie, instalacja poprzedniej wersji, odłożenie bieżącej bazy z `-wal`/`-shm`,
+   skopiowanie bazy gotowej, import ADIF).
+6. **Dowód zdrowia** (`HealthProof.supported_schema_version`, pole opcjonalne przy **niezmienionym** formacie
+   dowodu `1`): kandydat deklaruje najwyższy obsługiwany schemat; weryfikator odrzuca kandydata bez deklaracji
+   albo z niższym schematem niż jego własny (downgrade przez aktualizację wraca do poprzednich plików, zanim
+   cokolwiek dotknie bazy). Weryfikatory `v1.4.1` (helper z katalogu instalacji, weryfikacja Linux portable w
+   procesie, awaryjny PowerShell) ignorują pole — aktualizacja `1.4.1 → 1.5.0` działa bez zmian.
+- Testy (modelowe, `AGENTS.md` §20 — prawdziwa para migracji `v10 → v11`, „stara binarka” jako model kontroli
+  schematu; docelowe `v11 → v12` w Bramce #4): `v150_d10_full_cycle_update_migrate_rollback_and_adif_import`,
+  `v150_d10_importer_skips_an_edited_qso_when_its_old_version_is_present`,
+  `v150_d10_manual_path_keeps_the_active_database_untouched`, `v150_d10_mismatched_old_versions_fail_closed`,
+  `v150_d10_stale_plan_aborts_the_export_without_files`, `v150_d10_proof_with_schema_is_accepted_by_the_v141_verifier`,
+  `v150_d10_proof_without_schema_is_rejected_by_the_new_verifier`.
+
 ### 1.5. Kiedy powstają kopie
 Ustawienia: menu **Ustawienia → Kopie zapasowe** (`AppConfig.backup`, `BackupSettings`). Wszystkie kopie trafiają
 do katalogu `backups/` obok pliku bazy (`backup_dir_for`).

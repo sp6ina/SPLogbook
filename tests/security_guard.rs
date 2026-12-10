@@ -13106,3 +13106,43 @@ fn walkdir_rs(root: &str) -> Vec<String> {
     out.sort();
     out
 }
+
+/// v1.5.0 #1 (D-10, O4): dowód zdrowia kandydata `1.5.0` weryfikuje kod `v1.4.1` (helper
+/// `splogbook-updater.exe` z katalogu instalacji ma pierwszeństwo przed stagingiem, a Linux
+/// portable sprawdza dowód w procesie starej wersji) i wymaga `proof_version == 1`. Format
+/// dowodu nie może więc wzrosnąć, `HealthProof` nie może dostać `deny_unknown_fields`, a nowe
+/// pole schematu musi być opcjonalne i pomijane, gdy puste.
+#[test]
+fn v150_d10_health_proof_stays_compatible_with_v141_verifiers() {
+    let health = fs::read_to_string("src/cloud/updater/health.rs").expect("health.rs");
+    assert!(
+        health.contains("pub const CURRENT_HEALTH_PROOF_VERSION: u32 = 1;"),
+        "raising the health proof format breaks self-update from v1.4.1"
+    );
+    assert!(
+        !health
+            .lines()
+            .any(|l| l.trim_start().starts_with("#[") && l.contains("deny_unknown_fields")),
+        "v1.4.1 verifiers must keep ignoring unknown proof fields"
+    );
+    let (head, _) = health
+        .split_once("pub supported_schema_version: Option<i64>,")
+        .expect("supported_schema_version field");
+    let attrs: Vec<&str> = head.lines().rev().take(3).map(str::trim).collect();
+    assert!(
+        attrs.contains(&"#[serde(default, skip_serializing_if = \"Option::is_none\")]"),
+        "the schema field must be optional on both ends: {attrs:?}"
+    );
+    assert!(
+        health.contains(
+            "self.validate_schema_support(crate::core::database::LATEST_SCHEMA_VERSION)?;"
+        ),
+        "validate() must check the candidate's supported schema"
+    );
+    let fallback =
+        fs::read_to_string("src/cloud/updater/powershell_fallback.rs").expect("fallback");
+    assert!(
+        fallback.contains("$proofJson.attempt_id -eq $attemptId"),
+        "the PowerShell fallback reads named proof fields only"
+    );
+}

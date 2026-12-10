@@ -56,7 +56,7 @@ fn write_adif_backup(
 
 /// Otwiera istniejący plik bazy. Brak pliku jest błędem: ponowne otwarcie nigdy nie zakłada
 /// po cichu nowego, pustego dziennika (B-05).
-fn open_existing_log(
+pub(super) fn open_existing_log(
     path: &Path,
     open: impl FnOnce(&Path) -> rusqlite::Result<LogDatabase>,
 ) -> rusqlite::Result<LogDatabase> {
@@ -71,7 +71,7 @@ fn open_existing_log(
 
 /// Baza zastępcza na czas podmiany pliku i po nieudanym ponownym otwarciu: w RAM i tylko do
 /// odczytu, więc żadne QSO nie trafia do niej po cichu (B-05).
-fn closed_log_placeholder() -> rusqlite::Result<LogDatabase> {
+pub(super) fn closed_log_placeholder() -> rusqlite::Result<LogDatabase> {
     let db = LogDatabase::open_in_memory()?;
     db.set_query_only(true)?;
     Ok(db)
@@ -347,23 +347,16 @@ impl SpLogApp {
             Err(e) => return self.fail(Msg::new(key::BACKUP_RESTORE_FAILED).arg("err", e)),
         };
 
-        let (committed, reopened) = {
-            let mut db = self
-                .services
-                .log_db
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let placeholder = match closed_log_placeholder() {
-                Ok(placeholder) => placeholder,
-                Err(e) => {
-                    drop(db);
-                    return self.fail(Msg::new(key::BACKUP_RESTORE_FAILED).arg("err", e));
-                }
-            };
-            drop(std::mem::replace(&mut *db, placeholder));
+        let swapped = self.with_log_slot(|db| -> rusqlite::Result<_> {
+            let placeholder = closed_log_placeholder()?;
+            drop(std::mem::replace(db, placeholder));
             let committed = prepared.commit(&previous);
             let reopened = open_existing_log(&db_path, reopen).map(|file_db| *db = file_db);
-            (committed, reopened)
+            Ok((committed, reopened))
+        });
+        let (committed, reopened) = match swapped {
+            Ok(swapped) => swapped,
+            Err(e) => return self.fail(Msg::new(key::BACKUP_RESTORE_FAILED).arg("err", e)),
         };
 
         if let Err(error) = reopened {
@@ -395,10 +388,21 @@ impl SpLogApp {
         }
     }
 
+    /// Jedyny punkt dostępu do gniazda bazy dziennika na czas jej zamiany (przywracanie kopii,
+    /// powrót do poprzedniej wersji D-10): `f` dostaje bazę pod blokadą i może ją zastąpić.
+    pub(super) fn with_log_slot<T>(&self, f: impl FnOnce(&mut LogDatabase) -> T) -> T {
+        let mut db = self
+            .services
+            .log_db
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        f(&mut db)
+    }
+
     /// Po podmianie bazy stan UI wskazujący wiersze poprzedniej bazy jest nieaktualny, a
     /// przywrócona baza przechodzi to samo odtworzenie checkpointów uploadu co po restarcie
     /// programu (H-06).
-    fn reload_replaced_log(&mut self) {
+    pub(super) fn reload_replaced_log(&mut self) {
         let view = &mut self.log_view;
         view.undo_stack.clear();
         view.redo_stack.clear();

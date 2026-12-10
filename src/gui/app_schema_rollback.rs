@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Mariusz Woźniak (SP6INA)
+
+//! „Wróć do poprzedniej wersji” po zatwierdzonej aktualizacji (D-10, `v1.5.0` #1, O1).
+//!
+//! Bez rozbudowy automatu stanów updatera: akcja działa w nowej wersji, po zatwierdzeniu.
+//! * Formaty, w których SPLogbook sam podmienia swoje pliki (ZIP, tar.gz, AppImage —
+//!   `supports_sp_logbook_rollback`): eksport ADIF przy otwartej bazie → kopia bieżącej bazy
+//!   → zamknięcie połączeń (baza zastępcza) → podmiana pliku na przygotowaną kopię
+//!   przedmigracyjną → modal pozwalający tylko zamknąć program (ponowne otwarcie zmigrowałoby
+//!   bazę z powrotem).
+//! * Formaty pakietowe (MSI, Inno, DEB, RPM, Flatpak) i instalacja nierozpoznana:
+//!   `ManualInterventionRequired` — aktywna baza i pliki programu bez zmian; program zapisuje
+//!   tylko nowe pliki (bazę gotową dla poprzedniej wersji i ADIF) i pokazuje kroki ze
+//!   ścieżkami.
+
+use super::SpLogApp;
+use super::app_backup::{backup_dir_for, closed_log_placeholder, open_existing_log};
+use crate::cloud::updater::{InstallationCapabilities, InstallationType};
+use crate::core::backup::{BackupError, BackupManager, PreviousDatabase, RestoreOutcome};
+use crate::core::database::LogDatabase;
+use crate::core::database::schema_rollback::{
+    ExportedAdif, SchemaRollbackPlan, export_post_migration_qsos, plan_schema_rollback,
+    read_schema_version, schema_rollback_dir,
+};
+use crate::core::i18n::{Language, Msg, key, tr};
+use crate::gui::state::runtime::LogStorage;
+use crate::gui::theme::SPACE_SM;
+use eframe::egui;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+
+/// Czy SPLogbook sam przywraca bazę dla tego typu instalacji (O1).
+#[must_use]
+pub(crate) fn rollback_is_automatic(installation: InstallationType) -> bool {
+    InstallationCapabilities::for_installation_type(installation).supports_sp_logbook_rollback
+}
+
+fn adif_list(files: &[ExportedAdif], lang: Language) -> String {
+    if files.is_empty() {
+        return format!("  {}", tr(key::UPDATE_ROLLBACK_NO_ADIF, lang));
+    }
+    files
+        .iter()
+        .map(|f| format!("  {} ({} QSO)", f.path.display(), f.count))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Wskazówka przywrócenia plików programu (formaty przenośne): katalog `.rollback`
+/// zachowany przez updater, jeśli istnieje, inaczej pobranie poprzedniego wydania.
+fn program_hint(lang: Language) -> String {
+    let app_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .unwrap_or_default();
+    let kept = app_dir.join(crate::cloud::updater::windows_helper::ROLLBACK_DIR_NAME);
+    if kept.is_dir() {
+        Msg::new(key::UPDATE_ROLLBACK_PROGRAM_DIR)
+            .arg("dir", kept.display())
+            .arg("app", app_dir.display())
+            .text(lang)
+    } else {
+        Msg::new(key::UPDATE_ROLLBACK_PROGRAM_DOWNLOAD)
+            .arg("app", app_dir.display())
+            .text(lang)
+    }
+}
+
+impl SpLogApp {
+    /// Przycisk „Wróć do poprzedniej wersji…”: plan (tylko odczyt), potwierdzenie, wykonanie.
+    pub fn request_schema_rollback(&mut self) {
+        let lang = self.gui.appearance.language;
+        let Some(plan) = self.schema_rollback_plan() else {
+            return;
+        };
+        let installation = crate::cloud::updater::current_installation_type();
+        let automatic = rollback_is_automatic(installation);
+        let body = if automatic {
+            Msg::new(key::UPDATE_ROLLBACK_CONFIRM_AUTO)
+        } else {
+            Msg::new(key::UPDATE_ROLLBACK_CONFIRM_MANUAL).arg("kind", installation)
+        }
+        .arg("from", plan.copy.from)
+        .arg("copy", plan.copy.path.display())
+        .arg("added", plan.added_ids.len())
+        .arg("changed", plan.changed_ids.len())
+        .arg("deleted", plan.deleted_count)
+        .text(lang);
+        let confirmed = rfd::MessageDialog::new()
+            .set_title(tr(key::UPDATE_ROLLBACK_CONFIRM_TITLE, lang))
+            .set_description(&body)
+            .set_level(rfd::MessageLevel::Warning)
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        if !matches!(confirmed, rfd::MessageDialogResult::Yes) {
+            return;
+        }
+        if automatic {
+            self.roll_back_schema_automatically(&plan);
+        } else if let Some(body) = self.prepare_manual_schema_rollback(&plan, installation) {
+            rfd::MessageDialog::new()
+                .set_title(tr(key::UPDATE_ROLLBACK_MANUAL_TITLE, lang))
+                .set_description(&body)
+                .set_level(rfd::MessageLevel::Info)
+                .set_buttons(rfd::MessageButtons::Ok)
+                .show();
+        }
+    }
+
+    /// Plan powrotu albo komunikat, dlaczego nie ma do czego wracać.
+    fn schema_rollback_plan(&mut self) -> Option<SchemaRollbackPlan> {
+        if self.runtime.backup.in_flight.load(Ordering::Acquire) {
+            self.warn(Msg::new(key::BACKUP_RESTORE_BUSY));
+            return None;
+        }
+        if !self.runtime.backup.storage.is_file() {
+            self.warn(Msg::new(key::BACKUP_MEMORY_ONLY_BLOCKED));
+            return None;
+        }
+        let db_path = self.paths.active_db_path.clone();
+        match plan_schema_rollback(&db_path) {
+            Ok(Some(plan)) => Some(plan),
+            Ok(None) => {
+                let schema = read_schema_version(&db_path)
+                    .ok()
+                    .flatten()
+                    .map_or_else(|| "?".to_string(), |v| v.to_string());
+                self.say(Msg::new(key::UPDATE_ROLLBACK_NONE).arg("schema", schema));
+                None
+            }
+            Err(e) => {
+                self.fail(Msg::new(key::UPDATE_ROLLBACK_FAILED).arg("err", e));
+                None
+            }
+        }
+    }
+
+    /// Formaty przenośne: przywraca bazę dla poprzedniej wersji i blokuje dalszą pracę.
+    ///
+    /// Kolejność: przygotowanie (kopia przedmigracyjna w stagingu, bez migracji) → kopia
+    /// bieżącej bazy → pod blokadą: eksport ADIF z otwartej bazy, zamknięcie połączeń,
+    /// podmiana. Błąd przed podmianą zostawia bazę bez zmian; błąd podmiany przywraca
+    /// poprzedni plik (`PreparedRestore::commit`) i ponownie go otwiera.
+    pub(crate) fn roll_back_schema_automatically(&mut self, plan: &SchemaRollbackPlan) {
+        let lang = self.gui.appearance.language;
+        let db_path = self.paths.active_db_path.clone();
+        let fail = |e: BackupError| Msg::new(key::UPDATE_ROLLBACK_FAILED).arg("err", e);
+        let prepared = match BackupManager::prepare_schema_rollback(plan, &db_path) {
+            Ok(prepared) => prepared,
+            Err(e) => return self.fail(fail(e)),
+        };
+        let previous = match BackupManager::save_before_restore(&db_path, &backup_dir_for(&db_path))
+        {
+            Ok(previous) => previous,
+            Err(e) => return self.fail(fail(e)),
+        };
+        let out_dir = schema_rollback_dir(&db_path);
+        let swapped = self.with_log_slot(|db| -> Result<_, BackupError> {
+            let exported = export_post_migration_qsos(db, &db_path, plan, &out_dir)?;
+            let placeholder = closed_log_placeholder()
+                .map_err(|e| BackupError::Restore(format!("Cannot close the log: {e}")))?;
+            drop(std::mem::replace(db, placeholder));
+            let committed = prepared.commit(&previous);
+            if committed.is_err() {
+                // Podmiana wycofana: poprzedni (zmigrowany) plik wraca do pracy.
+                if let Ok(file_db) = open_existing_log(&db_path, |p| LogDatabase::open(p)) {
+                    *db = file_db;
+                }
+            }
+            committed.map(|outcome| (outcome, exported))
+        });
+        let (outcome, exported) = match swapped {
+            Ok(done) => done,
+            Err(e) => return self.fail(fail(e)),
+        };
+        let saved = match (&outcome, &previous) {
+            (RestoreOutcome::Saved(copy), _) | (_, PreviousDatabase::Saved(copy)) => {
+                copy.display().to_string()
+            }
+            _ => "—".to_string(),
+        };
+        let summary = Msg::new(key::UPDATE_ROLLBACK_DONE_BODY)
+            .arg("db", db_path.display())
+            .arg("from", plan.copy.from)
+            .arg("copy", plan.copy.path.display())
+            .arg("saved", saved)
+            .arg("deleted", plan.deleted_count)
+            .arg("files", adif_list(&exported, lang))
+            .arg("program", program_hint(lang))
+            .text(lang);
+        log::warn!(
+            "the log was rolled back to schema v{} (D-10)",
+            plan.copy.from
+        );
+        self.runtime.backup.storage = LogStorage::SchemaRolledBack { summary };
+        self.reload_replaced_log();
+    }
+
+    /// Formaty pakietowe (`ManualInterventionRequired`): aktywna baza i pliki programu bez
+    /// zmian; zapisuje bazę gotową dla poprzedniej wersji i ADIF, zwraca instrukcję.
+    pub(crate) fn prepare_manual_schema_rollback(
+        &mut self,
+        plan: &SchemaRollbackPlan,
+        installation: InstallationType,
+    ) -> Option<String> {
+        let lang = self.gui.appearance.language;
+        let db_path = self.paths.active_db_path.clone();
+        let out_dir = schema_rollback_dir(&db_path);
+        let fail = |e: BackupError| Msg::new(key::UPDATE_ROLLBACK_FAILED).arg("err", e);
+        let prepared = match BackupManager::prepare_schema_rollback(plan, &db_path) {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                self.fail(fail(e));
+                return None;
+            }
+        };
+        let stem = db_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("log");
+        let ready: PathBuf = out_dir.join(format!(
+            "{stem}_ready_for_v{}_{}.db",
+            plan.copy.from,
+            BackupManager::backup_timestamp()
+        ));
+        let ready = match prepared.keep_as(&ready) {
+            Ok(ready) => ready,
+            Err(e) => {
+                self.fail(fail(e));
+                return None;
+            }
+        };
+        let exported = match self
+            .with_log_slot(|db| export_post_migration_qsos(db, &db_path, plan, &out_dir))
+        {
+            Ok(exported) => exported,
+            Err(e) => {
+                self.fail(fail(e));
+                return None;
+            }
+        };
+        let body = Msg::new(key::UPDATE_ROLLBACK_MANUAL_BODY)
+            .arg("kind", installation)
+            .arg("from", plan.copy.from)
+            .arg("ready", ready.display())
+            .arg("copy", plan.copy.path.display())
+            .arg("files", adif_list(&exported, lang))
+            .arg("deleted", plan.deleted_count)
+            .arg("db", db_path.display())
+            .text(lang);
+        log::warn!(
+            "manual rollback to schema v{} prepared at {} (ManualInterventionRequired)",
+            plan.copy.from,
+            ready.display()
+        );
+        self.say(Msg::new(key::UPDATE_ROLLBACK_MANUAL_TITLE));
+        Some(body)
+    }
+
+    /// Modal po powrocie bazy (D-10). Jedyną akcją jest zamknięcie programu.
+    pub fn render_schema_rollback_done(&mut self, ctx: &egui::Context) {
+        let LogStorage::SchemaRolledBack { summary } = &self.runtime.backup.storage else {
+            return;
+        };
+        let lang = self.gui.appearance.language;
+        let mut close = false;
+        egui::Modal::new(egui::Id::new("schema_rollback_done")).show(ctx, |ui| {
+            ui.set_max_width(640.0);
+            ui.heading(tr(key::UPDATE_ROLLBACK_DONE_TITLE, lang));
+            ui.add_space(SPACE_SM);
+            egui::ScrollArea::vertical()
+                .max_height(420.0)
+                .show(ui, |ui| ui.label(summary.as_str()));
+            ui.add_space(SPACE_SM);
+            if ui.button(tr(key::UPDATE_ROLLBACK_CLOSE, lang)).clicked() {
+                close = true;
+            }
+        });
+        if close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+}
