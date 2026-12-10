@@ -38,6 +38,63 @@ pub fn transliterate_pl(input: &str) -> String {
         .collect()
 }
 
+/// Czy `haystack` zawiera `needle_upper` (wielkimi literami) bez rozróżniania wielkości liter:
+/// bajtowo dla ASCII, a dla Unicode znak po znaku przez `char::to_uppercase`. Ta sama reguła
+/// co w szybkim filtrze dziennika GUI (`logbook_table::contains_case_insensitive`) — używa jej
+/// `core::log_index`, żeby wyniki obu ścieżek były identyczne.
+#[must_use]
+pub fn contains_case_insensitive(haystack: &str, needle_upper: &str) -> bool {
+    if needle_upper.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle_upper.len() {
+        return false;
+    }
+    if haystack.is_ascii() && needle_upper.is_ascii() {
+        let needle = needle_upper.as_bytes();
+        return haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle));
+    }
+    for (start, _) in haystack.char_indices() {
+        let mut h_chars = haystack[start..].chars();
+        let mut matched = true;
+        for nc in needle_upper.chars() {
+            match h_chars.next() {
+                Some(hc) if hc.to_uppercase().eq(nc.to_uppercase()) => {}
+                _ => {
+                    matched = false;
+                    break;
+                }
+            }
+        }
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+/// Pierwsze `N` cyfr ASCII tekstu, dopełnione zerami z prawej (klucz sortowania daty/czasu
+/// dziennika, jak `logbook_table::normalize_digits_stack` w GUI).
+#[must_use]
+pub fn leading_digits<const N: usize>(s: &str) -> [u8; N] {
+    let mut out = [b'0'; N];
+    let mut idx = 0;
+    for &b in s.as_bytes() {
+        if b.is_ascii_digit() {
+            if idx < N {
+                out[idx] = b;
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

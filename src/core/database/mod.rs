@@ -20,6 +20,7 @@ use std::path::Path;
 
 pub mod handle;
 pub mod journals;
+pub mod log_index_sql;
 mod migration_12;
 pub use migration_12::{DROPPED_INDEXES, agg_group_by_sql};
 pub mod migrations;
@@ -37,6 +38,7 @@ mod tests;
 
 pub use handle::{DbError, DbHandle, DbResult, SwapGuard};
 pub use journals::Journal;
+pub use log_index_sql::IndexRow;
 pub use migrations::{LATEST_SCHEMA_VERSION, pre_migration_backup_dir};
 pub use search::AdvancedQsoFilter;
 

@@ -5,6 +5,7 @@
 //! `agg_journal_slot`, PRAGMA, `tx_id`, wolne miejsce i migracja `v11 → v12`. Wyłącznie
 //! `:memory:` i `tempdir`.
 
+use super::super::log_index_sql;
 use super::super::schema::{
     ORDER_CHRONO_ASC, ORDER_CHRONO_DESC, QSO_SQL, chrono_utc, chrono_utc_sql,
 };
@@ -171,6 +172,14 @@ fn plan_rules() -> Vec<PlanRule> {
         rule("stats dxcc", "SELECT COUNT(DISTINCT dxcc) FROM qso_records WHERE dxcc IS NOT NULL AND dxcc > 0 AND journal_id = ?1".into(), "idx_qso_", false),
         rule("stats band", "SELECT band, COUNT(*) as cnt FROM qso_records WHERE journal_id = ?1 GROUP BY band ORDER BY cnt DESC".into(), "idx_qso_", true),
         rule("stats cqz", "SELECT cqz, COUNT(*) as cnt FROM qso_records WHERE cqz IS NOT NULL AND journal_id = ?1 GROUP BY cqz ORDER BY cnt DESC LIMIT ?2".into(), "idx_qso_", true),
+        // 11. `LogIndex` (`v1.5.0` #5, 5B.1): wąski strumień, delty i strona po `id`, tekst.
+        rule("log index stream", log_index_sql::index_rows_sql(), chrono, false),
+        rule("log index rows by id", log_index_sql::index_rows_by_ids_sql(3), "PRIMARY KEY", false),
+        rule("page rows by id", log_index_sql::qsos_by_ids_sql(3), "PRIMARY KEY", false),
+        rule("quick text like", log_index_sql::like_ids_sql(&["name", "qth", "comment"]), "idx_qso_journal", false),
+        rule("advanced text like", log_index_sql::like_ids_sql(&["callsign", "name", "comment"]), "idx_qso_journal", false),
+        rule("partial date text", log_index_sql::date_text_ids_sql(true, true), "idx_qso_journal", false),
+        rule("fts column filter", log_index_sql::FTS_IDS_SQL.to_string(), "VIRTUAL TABLE INDEX", false),
     ]
 }
 
@@ -192,6 +201,7 @@ fn v150_m12_every_chrono_query_is_covered_by_the_plan_guard() {
         ("qso_store.rs", include_str!("qso_store.rs")),
         ("search.rs", include_str!("search.rs")),
         ("upload_selection.rs", include_str!("upload_selection.rs")),
+        ("log_index_sql.rs", include_str!("log_index_sql.rs")),
     ];
     let count = |text: &str| {
         text.matches("ORDER BY {ORDER_CHRONO").count()
@@ -206,7 +216,8 @@ fn v150_m12_every_chrono_query_is_covered_by_the_plan_guard() {
         [
             ("qso_store.rs", 9),
             ("search.rs", 1),
-            ("upload_selection.rs", 3)
+            ("upload_selection.rs", 3),
+            ("log_index_sql.rs", 1)
         ],
         "a new ORDER_CHRONO query needs a rule in plan_rules()"
     );
