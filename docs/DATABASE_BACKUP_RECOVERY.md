@@ -49,6 +49,23 @@ W SPLogbook baza danych SQLite pracuje domyślnie w trybie `PRAGMA journal_mode 
   `s1_failed_migration_10_keeps_schema_9_rows_and_a_valid_pre_migration_backup`,
   `s1_pre_migration_backup_failure_blocks_the_migration`, `s1_migrations_table_is_contiguous_and_defines_latest_version`.
 
+### 1.4c. Migracja 12 i wolne miejsce (`v1.5.0` #4)
+- **Wolne miejsce przed migracją (fail-closed):** przed kopią przedmigracyjną `LogDatabase::open` sprawdza, czy na
+  wolumenie bazy jest co najmniej 2× rozmiar pliku bazy z `-wal` (kopia + WAL migracji). Pomiar: Windows
+  `GetDiskFreeSpaceExW`, Linux 64-bit `statvfs` (`core::disk_space`, bez nowych zależności). Znany brak miejsca to
+  błąd `SQLITE_FULL` z komunikatem `not enough free space … the migration was not started and the database is
+  unchanged`; platforma bez pomiaru — ostrzeżenie w logu i migracja.
+- **Migracja 12** (addytywna, jedna transakcja `BEGIN IMMEDIATE`): kolumny `chrono_utc` (sekundy UTC albo `NULL`
+  dla złej daty/czasu) i `tx_id` (identyfikator nadajnika Cabrillo `0..=9`), indeksy `(journal_id, chrono_utc, id)`
+  i `(journal_id, callsign, chrono_utc, id)`, FTS5 `qso_fts` (`trigram`, bez przechowywanej treści) z tabelą
+  `fts_control`, liczniki `agg_journal_slot` (DXCC/WAZ), `qso_history` (DDL) oraz usunięcie 14 zbędnych indeksów
+  (lista w `migration_12.rs`, `DROPPED_INDEXES`). Po migracji `PRAGMA wal_checkpoint(TRUNCATE)` oddaje miejsce WAL.
+- **Kopia przedmigracyjna** `…_pre_migration_v11_to_v12_….db` powstaje jak dla każdej migracji (§1.4) i jest
+  podstawą powrotu D-10 (§1.4a): prawdziwy cykl `v11 → v12 → zapis/edycja → powrót → import ADIF przez model
+  pisarza v11 bez migracji` jest pokryty testem `v150_d10_full_cycle_update_migrate_rollback_and_adif_import`.
+- **Kopia zapasowa z bazy v11** przywracana w wersji z migracją 12 jest migrowana w pliku stagingowym (§2) — tak
+  samo jak dotąd, z tą samą kontrolą wolnego miejsca.
+
 ### 1.4a. Powrót do poprzedniej wersji po migracji (D-10, `v1.5.0` #1)
 Poprzednia wersja programu odrzuca bazę o nowszym schemacie (`validate_schema`; w `v1.4.1` po potwierdzeniu
 działa wtedy na pustej bazie w RAM), więc bazę trzeba przywrócić **zanim** wystartuje stara binarka. Kontrola

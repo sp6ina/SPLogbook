@@ -825,6 +825,14 @@ impl AdifEngine {
         qso.wwff_ref = fields.remove("WWFF_REF");
         qso.my_wwff_ref = fields.remove("MY_WWFF_REF");
         qso.email = fields.remove("EMAIL");
+        // Migracja 12: identyfikator nadajnika Cabrillo; wartość spoza `0..=9` zostaje polem dodatkowym.
+        qso.tx_id = match fields.get(TX_ID_ADIF_FIELD).map(|v| v.trim().parse::<u8>()) {
+            Some(Ok(tx_id)) if tx_id <= 9 => {
+                fields.remove(TX_ID_ADIF_FIELD);
+                Some(tx_id)
+            }
+            _ => None,
+        };
 
         let mut extra_fields: Vec<(String, String)> = fields
             .iter()
@@ -1091,6 +1099,9 @@ impl AdifEngine {
                 f.push((tag, v.clone()));
             }
         }
+        if let Some(tx_id) = q.tx_id {
+            f.push((TX_ID_ADIF_FIELD, tx_id.to_string()));
+        }
         f.extend(crate::core::award_refs::other_sig_adif_fields(q));
         f
     }
@@ -1300,6 +1311,9 @@ fn find_tag_end_ci(bytes: &[u8], start: usize, tag: &[u8]) -> Option<usize> {
 /// a date is never invented.
 /// Record fields that `fields_to_qso` reads without removing them from the map; they are
 /// mapped to columns and must not be kept a second time as extra fields.
+/// Pole ADIF identyfikatora nadajnika (Migracja 12, `QsoRecord::tx_id`).
+pub const TX_ID_ADIF_FIELD: &str = "APP_SPLOGBOOK_TX_ID";
+
 const FIELDS_READ_IN_PLACE: &[&str] = &[
     "FREQ",
     "FREQ_RX",

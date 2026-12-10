@@ -89,6 +89,10 @@ pub struct QsoRecord {
     pub wwff_ref: Option<String>,
     pub my_wwff_ref: Option<String>,
     pub email: Option<String>,
+    /// Identyfikator nadajnika Cabrillo (`0..=9`, Multi-Two/Unlimited; Migracja 12, D-33:
+    /// pole pomijane w JSON, gdy puste).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_id: Option<u8>,
     /// ADIF fields without a dedicated column, kept verbatim (`qso_extra`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub extra_fields: Vec<(String, String)>,
@@ -169,6 +173,7 @@ impl Default for QsoRecord {
             wwff_ref: None,
             my_wwff_ref: None,
             email: None,
+            tx_id: None,
             extra_fields: Vec::new(),
         }
     }
@@ -208,6 +213,8 @@ pub enum QsoIssue {
     FreqRx(f64),
     CqZone(u32),
     ItuZone(u32),
+    /// Identyfikator nadajnika poza zakresem `0..=9`.
+    TxId(u8),
 }
 
 impl QsoIssue {
@@ -236,6 +243,7 @@ impl QsoIssue {
             Self::FreqRx(v) => Msg::new(key::QSO_ISSUE_FREQ_RX).arg("value", v),
             Self::CqZone(v) => Msg::new(key::QSO_ISSUE_CQ_ZONE).arg("value", v),
             Self::ItuZone(v) => Msg::new(key::QSO_ISSUE_ITU_ZONE).arg("value", v),
+            Self::TxId(v) => Msg::new(key::QSO_ISSUE_TX_ID).arg("value", v),
         }
     }
 }
@@ -709,6 +717,11 @@ impl QsoRecord {
             && !(1..=90).contains(&ituz)
         {
             return Err(QsoIssue::ItuZone(ituz));
+        }
+        if let Some(tx_id) = self.tx_id
+            && tx_id > 9
+        {
+            return Err(QsoIssue::TxId(tx_id));
         }
 
         Ok(())

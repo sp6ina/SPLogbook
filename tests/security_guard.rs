@@ -13217,3 +13217,60 @@ fn v150_db_handle_bounded_queues_thread_names_and_read_only_pool() {
         "a reader never migrates or switches the journal mode"
     );
 }
+
+/// v1.5.0 #4 (Migracja 12, O5/O12/O14): `PRAGMA optimize` jest ograniczony `analysis_limit` i
+/// nigdy nie działa na połączeniach `query_only`; czytelnicy puli nie migrują i nie optymalizują;
+/// import partiami wstrzymuje FTS flagą w tej samej transakcji; brak miejsca blokuje migrację.
+#[test]
+fn v150_m12_pragmas_fts_suspension_and_free_space_guard() {
+    let db = p1_f20r_code(&p1_f20_read("src/core/database/mod.rs"));
+    let optimize = db
+        .split("pub(crate) fn optimize_before_close(&self) {")
+        .nth(1)
+        .and_then(|rest| rest.split("pub(crate) fn is_query_only(").next())
+        .expect("optimize_before_close");
+    assert!(
+        optimize.contains("if self.file_path().is_none() || self.is_query_only() {"),
+        "optimize never runs on query_only connections"
+    );
+    assert!(optimize.contains("PRAGMA analysis_limit=400; PRAGMA optimize;"));
+    assert!(db.contains("PRAGMA analysis_limit=400; PRAGMA optimize=0x10002;"));
+    let reader = db
+        .split("pub fn open_reader(path: &Path) -> Result<Self> {")
+        .nth(1)
+        .and_then(|rest| rest.split("\n    }\n").next())
+        .expect("open_reader");
+    assert!(
+        reader.contains("Ok(Self { conn })"),
+        "the whole body of open_reader"
+    );
+    assert!(!reader.contains("optimize") && !reader.contains("init_schema"));
+    assert!(db.contains("Self::ensure_space_for_pending_migrations(&conn, db_path)?;"));
+    let handle = p1_f20r_code(&p1_f20_read("src/core/database/handle.rs"));
+    assert!(handle.contains("Ok(db) => db.optimize_before_close(),"));
+    assert!(
+        handle.contains("Err(std::sync::TryLockError::WouldBlock) =>"),
+        "shutdown never waits for a busy writer to optimize"
+    );
+    let store = p1_f20r_code(&p1_f20_read("src/core/database/qso_store.rs"));
+    let batch = store
+        .split("pub fn batch_insert_qsos(&self, qsos: &[QsoRecord]) -> Result<usize> {")
+        .nth(1)
+        .and_then(|rest| rest.split("pub fn fts_match_ids(").next())
+        .expect("batch_insert_qsos");
+    let order = [
+        "let tx = self.conn.unchecked_transaction()?;",
+        "UPDATE fts_control SET suspended = 1 WHERE id = 1",
+        "{FTS_INSERT} {FTS_ROW_SELECT} WHERE r.id > ?1",
+        "UPDATE fts_control SET suspended = 0 WHERE id = 1",
+        "tx.commit()?;",
+    ];
+    let positions: Vec<usize> = order
+        .iter()
+        .map(|s| batch.find(s).unwrap_or_else(|| panic!("missing `{s}`")))
+        .collect();
+    assert!(
+        positions.windows(2).all(|w| w[0] < w[1]),
+        "FTS suspension stays inside one writer transaction"
+    );
+}

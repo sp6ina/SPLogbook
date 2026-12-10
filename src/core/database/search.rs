@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 use super::LogDatabase;
-use super::schema::{ORDER_CHRONO_DESC, QSO_SQL, collect_qsos, qso_from_row};
+use super::schema::{ORDER_CHRONO_DESC, QSO_SQL, chrono_utc, collect_qsos, qso_from_row};
 use crate::core::qso::QsoRecord;
 use crate::core::text::escape_like;
 use rusqlite::Result;
@@ -110,16 +110,24 @@ impl LogDatabase {
             conditions.push(format!("journal_id = ?{}", values.len() + 1));
             values.push(Box::new(jid.clone()));
         }
+        // Migracja 12: pełna data `YYYYMMDD` to zakres `chrono_utc` (indeks dziennika);
+        // inne wejście zachowuje dotychczasowe porównanie tekstu `qso_date`.
         if let Some(ref from) = filter.date_from {
             let normalized_from: String = from.chars().filter(char::is_ascii_digit).collect();
-            if !normalized_from.is_empty() {
+            if let Some(start) = chrono_utc(&normalized_from, "000000") {
+                conditions.push(format!("chrono_utc >= ?{}", values.len() + 1));
+                values.push(Box::new(start));
+            } else if !normalized_from.is_empty() {
                 conditions.push(format!("qso_date >= ?{}", values.len() + 1));
                 values.push(Box::new(normalized_from));
             }
         }
         if let Some(ref to) = filter.date_to {
             let normalized_to: String = to.chars().filter(char::is_ascii_digit).collect();
-            if !normalized_to.is_empty() {
+            if let Some(end) = chrono_utc(&normalized_to, "235959") {
+                conditions.push(format!("chrono_utc <= ?{}", values.len() + 1));
+                values.push(Box::new(end));
+            } else if !normalized_to.is_empty() {
                 conditions.push(format!("qso_date <= ?{}", values.len() + 1));
                 values.push(Box::new(normalized_to));
             }

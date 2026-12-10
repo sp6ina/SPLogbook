@@ -44,7 +44,11 @@ fn schema_migrations_record_versions_and_are_idempotent() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(idx_count, 2);
+    // Migracja 12 (O11) usuwa oba indeksy migracji 4 — planista nie używa ich w żadnym
+    // zapytaniu produkcyjnym (strażnik `EXPLAIN QUERY PLAN`).
+    assert_eq!(idx_count, 0);
+    assert!(super::DROPPED_INDEXES.contains(&"idx_qso_country"));
+    assert!(super::DROPPED_INDEXES.contains(&"idx_qso_freq"));
 
     db.init_schema().unwrap();
     assert_eq!(db.current_schema_version().unwrap(), LATEST_SCHEMA_VERSION);
@@ -534,6 +538,7 @@ fn make_test_qso_literal(callsign: &str, qso_date: &str, time_on: &str) -> QsoRe
         wwff_ref: Some("SPFF-0001".to_string()),
         my_wwff_ref: Some("SPFF-0002".to_string()),
         email: Some("op@example.com".to_string()),
+        tx_id: None,
         extra_fields: Vec::new(),
     }
 }
@@ -612,6 +617,7 @@ fn insert_roundtrip_preserves_every_column() {
         wwff_ref: Some("SPFF-0001".to_string()),
         my_wwff_ref: Some("SPFF-0002".to_string()),
         email: Some("op@example.com".to_string()),
+        tx_id: None,
         extra_fields: Vec::new(),
     };
 
@@ -689,6 +695,7 @@ fn insert_roundtrip_preserves_every_column() {
         wwff_ref: Some("SPFF-0001".to_string()),
         my_wwff_ref: Some("SPFF-0002".to_string()),
         email: Some("op@example.com".to_string()),
+        tx_id: None,
         extra_fields: Vec::new(),
     };
 
@@ -781,6 +788,7 @@ fn update_roundtrip_preserves_every_column() {
         wwff_ref: Some("SPFF-0001".to_string()),
         my_wwff_ref: Some("SPFF-0002".to_string()),
         email: Some("op@example.com".to_string()),
+        tx_id: None,
         extra_fields: Vec::new(),
     };
     let id = db.insert_qso(&initial).unwrap();
@@ -856,6 +864,7 @@ fn update_roundtrip_preserves_every_column() {
         wwff_ref: Some("SPFF-0001".to_string()),
         my_wwff_ref: Some("SPFF-0002".to_string()),
         email: Some("op@example.com".to_string()),
+        tx_id: None,
         extra_fields: Vec::new(),
     };
 
@@ -933,6 +942,7 @@ fn update_roundtrip_preserves_every_column() {
         wwff_ref: Some("SPFF-0001".to_string()),
         my_wwff_ref: Some("SPFF-0002".to_string()),
         email: Some("op@example.com".to_string()),
+        tx_id: None,
         extra_fields: Vec::new(),
     };
 
@@ -1013,6 +1023,7 @@ fn restore_qso_keeps_id_and_columns() {
         wwff_ref: Some("SPFF-0001".to_string()),
         my_wwff_ref: Some("SPFF-0002".to_string()),
         email: Some("op@example.com".to_string()),
+        tx_id: None,
         extra_fields: Vec::new(),
     };
 
@@ -1091,6 +1102,7 @@ fn restore_qso_keeps_id_and_columns() {
         wwff_ref: Some("SPFF-0001".to_string()),
         my_wwff_ref: Some("SPFF-0002".to_string()),
         email: Some("op@example.com".to_string()),
+        tx_id: None,
         extra_fields: Vec::new(),
     };
 
@@ -1171,6 +1183,7 @@ fn batch_insert_roundtrip() {
         wwff_ref: Some("SPFF-0001".to_string()),
         my_wwff_ref: Some("SPFF-0002".to_string()),
         email: Some("op@example.com".to_string()),
+        tx_id: None,
         extra_fields: Vec::new(),
     };
 
@@ -1252,6 +1265,7 @@ fn batch_insert_roundtrip() {
         wwff_ref: Some("SPFF-0001".to_string()),
         my_wwff_ref: Some("SPFF-0002".to_string()),
         email: Some("op@example.com".to_string()),
+        tx_id: None,
         extra_fields: Vec::new(),
     };
 
@@ -1371,9 +1385,12 @@ fn table_columns_match_expected_snapshot() {
         "wwff_ref".to_string(),
         "my_wwff_ref".to_string(),
         "email".to_string(),
+        // Migracja 12.
+        "chrono_utc".to_string(),
+        "tx_id".to_string(),
     ];
 
-    assert_eq!(expected.len(), 71);
+    assert_eq!(expected.len(), 73);
     assert_eq!(columns, expected);
 }
 
@@ -4145,6 +4162,7 @@ fn f20r_migration_9_rollback_and_reapply_preserves_upload_status() {
 
     // Rollback v9: kolumny znikają, wersja wraca do 8, status `Y` zostaje.
     // Kolejność odwrotna do zastosowania: najpierw migracja 10 (STAGE-V140-S1).
+    LogDatabase::rollback_migration_12(db.raw_conn()).expect("rollback 12");
     LogDatabase::rollback_migration_11(db.raw_conn()).expect("rollback 11");
     LogDatabase::rollback_migration_10(db.raw_conn()).expect("rollback 10");
     LogDatabase::rollback_migration_9(db.raw_conn()).expect("rollback 9");
@@ -4176,6 +4194,7 @@ fn f20r_migration_8_rollback_and_reapply_preserves_qso_data() {
     assert_eq!(db.count_upload_plans().expect("count"), 1);
 
     // Rollback w kolejności odwrotnej do zastosowania: najpierw 10, 9, potem 8.
+    LogDatabase::rollback_migration_12(db.raw_conn()).expect("rollback 12");
     LogDatabase::rollback_migration_11(db.raw_conn()).expect("rollback 11");
     LogDatabase::rollback_migration_10(db.raw_conn()).expect("rollback 10");
     LogDatabase::rollback_migration_9(db.raw_conn()).expect("rollback 9");
@@ -4232,6 +4251,7 @@ fn f20r_interrupted_migration_keeps_the_previous_version_and_is_rerunnable() {
     let path = dir.path().join("f20r_interrupted.sqlite");
     {
         let db = LogDatabase::open(&path).expect("open");
+        LogDatabase::rollback_migration_12(db.raw_conn()).expect("rollback 12");
         LogDatabase::rollback_migration_11(db.raw_conn()).expect("rollback 11");
         LogDatabase::rollback_migration_10(db.raw_conn()).expect("rollback 10");
         LogDatabase::rollback_migration_9(db.raw_conn()).expect("rollback 9");
@@ -4311,6 +4331,7 @@ fn f20r_legacy_accepted_rows_keep_y_with_null_sent_date() {
     assert!(reloaded.eqsl_qslsdate.is_none());
 
     // Migracja nie wypełnia historii żadną datą.
+    LogDatabase::rollback_migration_12(db.raw_conn()).expect("rollback 12");
     LogDatabase::rollback_migration_11(db.raw_conn()).expect("rollback 11");
     LogDatabase::rollback_migration_10(db.raw_conn()).expect("rollback 10");
     LogDatabase::rollback_migration_9(db.raw_conn()).expect("rollback 9");
@@ -4456,6 +4477,7 @@ fn s1_v9_database(dir: &std::path::Path) -> std::path::PathBuf {
             ))
             .unwrap();
         }
+        LogDatabase::rollback_migration_12(db.raw_conn()).unwrap();
         LogDatabase::rollback_migration_11(db.raw_conn()).unwrap();
         LogDatabase::rollback_migration_10(db.raw_conn()).unwrap();
     }
@@ -4487,17 +4509,14 @@ fn s1_migrations_table_is_contiguous_and_defines_latest_version() {
     );
 }
 
+/// Migracja 10 pozostaje zamrożona (wycofanie migracji 12 ją odtwarza), a porządek
+/// chronologiczny od migracji 12 (O3) to `chrono_utc, id` — dokładnie kolumny indeksów
+/// `idx_qso_journal_chrono_utc` i `idx_qso_journal_call_chrono_utc`.
 #[test]
-fn s1_migration_10_index_expressions_match_order_chrono() {
+fn v150_m12_order_chrono_matches_the_chrono_utc_indexes_and_migration_10_stays_frozen() {
     use super::schema::{ORDER_CHRONO_ASC, ORDER_CHRONO_DESC};
-    assert_eq!(
-        ORDER_CHRONO_ASC,
-        format!("{S1_DATE_EXPR} ASC, {S1_TIME_EXPR} ASC, id ASC")
-    );
-    assert_eq!(
-        ORDER_CHRONO_DESC,
-        format!("{S1_DATE_EXPR} DESC, {S1_TIME_EXPR} DESC, id DESC")
-    );
+    assert_eq!(ORDER_CHRONO_ASC, "chrono_utc ASC, id ASC");
+    assert_eq!(ORDER_CHRONO_DESC, "chrono_utc DESC, id DESC");
     let sql = migrations::MIGRATION_10_SQL;
     assert!(sql.contains(&format!("(journal_id, {S1_DATE_EXPR}, {S1_TIME_EXPR}, id)")));
     assert!(sql.contains(&format!(
@@ -4505,17 +4524,42 @@ fn s1_migration_10_index_expressions_match_order_chrono() {
     )));
     assert!(sql.contains(&format!("(journal_id, callsign, band, {S1_DATE_EXPR})")));
     assert!(qsl::QSL_CANDIDATES_SQL.contains(&format!("{S1_DATE_EXPR} IN")));
+    let db = LogDatabase::open_in_memory().unwrap();
+    let columns = |index: &str| -> Vec<String> {
+        db.raw_conn()
+            .prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")
+            .unwrap()
+            .query_map([index], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(
+        columns("idx_qso_journal_chrono_utc"),
+        ["journal_id", "chrono_utc", "id"]
+    );
+    assert_eq!(
+        columns("idx_qso_journal_call_chrono_utc"),
+        ["journal_id", "callsign", "chrono_utc", "id"]
+    );
 }
 
 #[test]
-fn s1_new_database_has_migration_10_indexes() {
+fn v150_m12_new_database_has_chrono_utc_and_qsl_indexes_only() {
     let db = LogDatabase::open_in_memory().unwrap();
     for name in [
-        "idx_qso_journal_chrono",
-        "idx_qso_journal_call_chrono",
+        "idx_qso_journal_chrono_utc",
+        "idx_qso_journal_call_chrono_utc",
         "idx_qso_qsl_match",
+        "idx_qso_identity_unique",
     ] {
         assert!(s1_has_index(db.raw_conn(), name), "brak indeksu {name}");
+    }
+    for name in super::DROPPED_INDEXES {
+        assert!(
+            !s1_has_index(db.raw_conn(), name),
+            "{name} powinien być usunięty"
+        );
     }
 }
 
@@ -4724,9 +4768,11 @@ fn s1_pre_migration_backup_is_taken_before_migration_10_and_keeps_rows() {
     let db = LogDatabase::open(&path).unwrap();
     assert_eq!(db.current_schema_version().unwrap(), LATEST_SCHEMA_VERSION);
     assert_eq!(db.count_all().unwrap(), 3);
+    // Stan końcowy (schemat najnowszy): indeks QSL z migracji 10 i indeksy chronologiczne
+    // migracji 12, które zastąpiły indeksy wyrażeniowe migracji 10.
     for name in [
-        "idx_qso_journal_chrono",
-        "idx_qso_journal_call_chrono",
+        "idx_qso_journal_chrono_utc",
+        "idx_qso_journal_call_chrono_utc",
         "idx_qso_qsl_match",
     ] {
         assert!(s1_has_index(db.raw_conn(), name), "brak indeksu {name}");

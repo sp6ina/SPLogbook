@@ -26,6 +26,7 @@ pub(super) const MIGRATIONS: &[(i64, MigrationFn)] = &[
     (9, LogDatabase::migration_9_upload_sent_dates),
     (10, LogDatabase::migration_10_chrono_and_qsl_indexes),
     (11, LogDatabase::migration_11_adif_fields_and_extras),
+    (12, super::migration_12::migrate),
 ];
 
 /// Columns added by migration 11 (all `TEXT`, nullable).
@@ -348,7 +349,6 @@ impl LogDatabase {
             "PRAGMA foreign_keys=ON;
             PRAGMA journal_mode=WAL;
             PRAGMA synchronous=NORMAL;
-            PRAGMA cache_size=10000;
             PRAGMA temp_store=MEMORY;
 
             CREATE TABLE IF NOT EXISTS schema_version (
@@ -359,8 +359,10 @@ impl LogDatabase {
 
         // Migracje z jednego źródła prawdy (`MIGRATIONS`) w kolejności rosnącej; każda jest
         // wykonywana w transakcji i rejestrowana w `schema_version` dopiero po pełnym powodzeniu.
+        let mut migrated = false;
         for (version, migrate) in MIGRATIONS {
             if self.current_schema_version()? < *version {
+                migrated = true;
                 let tx = self
                     .conn
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -373,7 +375,13 @@ impl LogDatabase {
             }
         }
 
-        self.validate_schema()
+        self.validate_schema()?;
+        if migrated && self.file_path().is_some() {
+            // O14: WAL po migracji (wypełnienie `chrono_utc`, FTS, liczniki) wraca do pliku bazy.
+            let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+        self.apply_writer_pragmas();
+        Ok(())
     }
 
     /// Weryfikuje integralność schematu po migracjach. Wykrywa zawyżoną wersję
@@ -397,6 +405,9 @@ impl LogDatabase {
             "upload_batches",
             "upload_batch_members",
             "qso_extra",
+            "fts_control",
+            "agg_journal_slot",
+            "qso_history",
         ];
         for table in required_tables {
             let exists: bool = self
@@ -422,6 +433,8 @@ impl LogDatabase {
             ("qso_records", "eqsl_qslsdate"),
             ("qso_records", "station_callsign"),
             ("qso_records", "email"),
+            ("qso_records", "chrono_utc"),
+            ("qso_records", "tx_id"),
             ("upload_queue", "id"),
             ("upload_queue", "qso_id"),
             ("upload_queue", "service"),
@@ -761,6 +774,12 @@ impl LogDatabase {
         )
     }
 
+    /// Wycofuje migrację 12 (test scope): model „starej binarki” v11 (D-10).
+    #[cfg(test)]
+    pub(crate) fn rollback_migration_12(conn: &Connection) -> rusqlite::Result<()> {
+        super::migration_12::rollback(conn)
+    }
+
     /// Wycofuje migrację 11 (test scope).
     #[cfg(test)]
     pub(super) fn rollback_migration_11(conn: &Connection) -> rusqlite::Result<()> {
@@ -842,7 +861,7 @@ impl LogDatabase {
     }
 
     /// Czy baza zawiera co najmniej jedno QSO (bez modyfikowania pliku).
-    fn probe_has_qsos(conn: &Connection) -> Result<bool> {
+    pub(super) fn probe_has_qsos(conn: &Connection) -> Result<bool> {
         let has_table = conn
             .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'qso_records'")?
             .exists([])?;

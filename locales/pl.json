@@ -478,6 +478,7 @@
   "qso.issue.freq_rx": "częstotliwość RX musi być skończona i nieujemna: {value}",
   "qso.issue.freq_tx": "częstotliwość TX musi być skończona i dodatnia: {value}",
   "qso.issue.itu_zone": "strefa ITU musi być z zakresu 1–90: {value}",
+  "qso.issue.tx_id": "identyfikator nadajnika musi być z zakresu 0–9: {value}",
   "qso.issue.time_off_format": "błędny czas zakończenia (oczekiwano HHMM lub HHMMSS): {value}",
   "qso.issue.time_off_hour": "błędny czas zakończenia — godzina poza zakresem 00–23: {value}",
   "qso.issue.time_off_minute": "błędny czas zakończenia — minuty poza zakresem 00–59: {value}",

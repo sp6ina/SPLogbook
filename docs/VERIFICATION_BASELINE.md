@@ -4,7 +4,7 @@ Single source of truth for verified test counters and dependency-audit state. Co
 only here; every other document links to this file. Never update a counter without a real
 measurement, and always record the measurement date.
 
-**Data pomiaru:** 2026-12-10 (ostatni pomiar: `v1.5.0` Bramka `#3` na gałęzi `dev/1.5.0` — `DbHandle`: jedyny pisarz SQLite i pula tylko do odczytu; wcześniej tego dnia Bramki `#1` (D-10) i `#2` (D-29); pełny przebieg bez filtra, `--locked --no-fail-fast`; poprzednio 2026-12-09, Bramka `#0`)
+**Data pomiaru:** 2026-12-10 (ostatni pomiar: `v1.5.0` Bramka `#4` na gałęzi `dev/1.5.0` — Migracja 12: `chrono_utc`, FTS5, `agg_journal_slot`, `qso_history`, `tx_id`, indeksy wg `EXPLAIN`; wcześniej tego dnia Bramki `#1` (D-10), `#2` (D-29) i `#3` (`DbHandle`); pełny przebieg bez filtra, `--locked --no-fail-fast`; poprzednio 2026-12-09, Bramka `#0`)
 **Środowisko:** Fedora Linux x86_64, `rustc 1.99.0`, `cargo 1.99.0`
 **HEAD pomiaru:** commit zawierający ten plik (`git log -1 --format=%H`)
 
@@ -31,9 +31,9 @@ cargo +1.99.0 test --locked --workspace --all-targets --no-fail-fast
 
 | Metric | Value |
 |---|---|
-| TOTAL REGISTERED TESTS: | 4490 |
-| TOTAL EXECUTED TESTS: | 4479 |
-| TOTAL PASSED TESTS: | 4479 |
+| TOTAL REGISTERED TESTS: | 4511 |
+| TOTAL EXECUTED TESTS: | 4500 |
+| TOTAL PASSED TESTS: | 4500 |
 | TOTAL FAILED TESTS: | 0 |
 | TOTAL IGNORED TESTS: | 11 |
 | HIL IGNORED TESTS: | 10 |
@@ -51,11 +51,11 @@ prompt, that single test may still be skipped locally (`filtered <= 1`); CI neve
 
 | Suite | Value |
 |---|---|
-| `security_guard` (incl. `chrono_replacement_*`, `f20r4_*`, `p1_f21_*`, F-18/eQSL/F-06 rules, ADR-72 release guards, D-36 crash/symbol guards, `v1.5.0` gate `#0` hygiene guards, `v1.5.0` gate `#1` D-10 health-proof compatibility guard, `v1.5.0` gate `#3` `DbHandle` queue limits and read-only pool) | 227 / 227 |
+| `security_guard` (incl. `chrono_replacement_*`, `f20r4_*`, `p1_f21_*`, F-18/eQSL/F-06 rules, ADR-72 release guards, D-36 crash/symbol guards, `v1.5.0` gate `#0` hygiene guards, `v1.5.0` gate `#1` D-10 health-proof compatibility guard, `v1.5.0` gate `#3` `DbHandle` queue limits and read-only pool, `v1.5.0` gate `#4` Migration 12 pragmas/FTS suspension/free space) | 228 / 228 |
 | `architecture_guard` (`.lock()` ratchet GUI 89 / `log_db` 37, D-29 module boundaries with an empty exception list, `DbHandle` owns the log in api/sync/ingest, D-35 no-new-C) | 21 / 21 |
 | `p1_f20_upload_selection` | 29 / 29 |
 | `p1_f20r_recovery` / `p1_f20r_sent_dates` / `p1_f20r_credential_safety` | 31 / 31, 21 / 21, 14 / 14 |
-| library unit tests (`--lib`) | 3057 executed / 3057 passed (+1 manual `#[ignore]` symbolizer helper; 3058 registered) |
+| library unit tests (`--lib`) | 3077 executed / 3077 passed (+1 manual `#[ignore]` symbolizer helper; 3078 registered; incl. the opt-in Migration 12 measurement fixture, skipped without `SPLOG_RUN_M12_MIGRATION_PERF=1`) |
 | `p1_f21_cabrillo_export` | 9 / 9 |
 | `p1_f19_award_references` | 51 / 51 |
 | `p1_f16_logbook_pagination` | 55 / 55 |

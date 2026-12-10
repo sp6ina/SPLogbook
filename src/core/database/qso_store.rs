@@ -6,6 +6,7 @@ pub type DistinctCallsigns = Vec<String>;
 
 use super::LogDatabase;
 
+use super::migration_12::{FTS_INSERT, FTS_ROW_SELECT};
 use super::schema::{
     ORDER_CHRONO_ASC, ORDER_CHRONO_DESC, QSO_DATA_COLUMN_COUNT, QSO_SQL, bind_params, collect_qsos,
     for_storage, qso_from_row,
@@ -156,10 +157,20 @@ impl LogDatabase {
         self.restore_qso_scoped(jid, qso)
     }
 
-    /// Masowe wstawianie łączności w pojedynczej transakcji (bardzo szybki import ADIF)
+    /// Masowe wstawianie łączności w pojedynczej transakcji (bardzo szybki import ADIF).
+    ///
+    /// Migracja 12 (O5): triggery `qso_fts` są wstrzymane flagą `fts_control.suspended` na czas
+    /// partii, a nowe rekordy (z `NOTES` z `qso_extra` tej samej partii) trafiają do `qso_fts`
+    /// jednym `INSERT … SELECT` przed zatwierdzeniem. Wszystko w jednej transakcji: błąd wycofuje
+    /// rekordy, FTS i flagę, a czytelnicy WAL nigdy nie widzą `suspended = 1`.
     pub fn batch_insert_qsos(&self, qsos: &[QsoRecord]) -> Result<usize> {
         let tx = self.conn.unchecked_transaction()?;
         let mut count = 0;
+        let last_id_before: i64 =
+            tx.query_row("SELECT COALESCE(MAX(id), 0) FROM qso_records", [], |r| {
+                r.get(0)
+            })?;
+        tx.execute("UPDATE fts_control SET suspended = 1 WHERE id = 1", [])?;
         {
             let mut stmt = tx.prepare_cached(&QSO_SQL.insert)?;
             for qso in qsos {
@@ -177,8 +188,27 @@ impl LogDatabase {
                 count += 1;
             }
         }
+        tx.execute(
+            &format!("{FTS_INSERT} {FTS_ROW_SELECT} WHERE r.id > ?1"),
+            params![last_id_before],
+        )?;
+        tx.execute("UPDATE fts_control SET suspended = 0 WHERE id = 1", [])?;
         tx.commit()?;
         Ok(count)
+    }
+
+    /// Identyfikatory QSO pasujące do tekstu w `qso_fts` (FTS5 `trigram`, `MATCH`): znak,
+    /// nazwa, QTH, komentarz, notatki i referencje IOTA/SOTA/POTA, bez rozróżniania wielkości
+    /// liter. Tekst krótszy niż 3 znaki nie tworzy żadnego trigramu — pusta lista.
+    pub fn fts_match_ids(&self, text: &str) -> Result<Vec<i64>> {
+        let Some(phrase) = fts_phrase(text) else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT rowid FROM qso_fts WHERE qso_fts MATCH ?1")?;
+        let ids = stmt.query_map(params![phrase], |r| r.get(0))?;
+        ids.collect()
     }
 
     /// Pobiera listę poprzednich łączności z daną stacją (do podglądu w locie)
@@ -670,4 +700,16 @@ fn read_extra_fields(conn: &rusqlite::Connection, qso_id: i64) -> Result<Vec<(St
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?;
     rows.collect()
+}
+
+/// Fraza FTS5 dla tokenizera `trigram`: cały tekst w cudzysłowie z podwojonym `"`, więc znaki
+/// składni zapytań (`-`, `/`, `*`, `:`, `^`, nawiasy, `AND`/`OR`/`NOT`) są dosłowne.
+/// `None` dla tekstu krótszego niż 3 znaki (brak trigramu).
+#[must_use]
+pub fn fts_phrase(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.chars().count() < 3 {
+        return None;
+    }
+    Some(format!("\"{}\"", text.replace('"', "\"\"")))
 }

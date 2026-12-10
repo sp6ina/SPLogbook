@@ -93,6 +93,7 @@ qso_columns! {
     wwff_ref => "wwff_ref",
     my_wwff_ref => "my_wwff_ref",
     email => "email",
+    tx_id => "tx_id",
 }
 
 pub(super) struct QsoSql {
@@ -111,12 +112,14 @@ impl QsoSql {
             .map(|i| format!("?{i}"))
             .collect::<Vec<_>>()
             .join(", ");
+        // Migracja 12 (O2): `chrono_utc` liczony w SQL z tych samych parametrów daty i czasu.
+        let chrono = chrono_utc_sql(&param_of("qso_date"), &param_of("time_on"));
         let insert = format!(
-            "INSERT INTO qso_records ({columns_joined}, identity_key) VALUES ({placeholders}, ?{})",
+            "INSERT INTO qso_records ({columns_joined}, identity_key, chrono_utc) VALUES ({placeholders}, ?{}, {chrono})",
             QSO_DATA_COLUMN_COUNT + 1
         );
         let insert_with_id = format!(
-            "INSERT INTO qso_records ({columns_joined}, id, identity_key) VALUES ({placeholders}, ?{}, ?{})",
+            "INSERT INTO qso_records ({columns_joined}, id, identity_key, chrono_utc) VALUES ({placeholders}, ?{}, ?{}, {chrono})",
             QSO_DATA_COLUMN_COUNT + 1,
             QSO_DATA_COLUMN_COUNT + 2
         );
@@ -127,12 +130,12 @@ impl QsoSql {
             .collect::<Vec<_>>()
             .join(", ");
         let update = format!(
-            "UPDATE qso_records SET {update_set}, identity_key = ?{} WHERE id = ?{}",
+            "UPDATE qso_records SET {update_set}, identity_key = ?{}, chrono_utc = {chrono} WHERE id = ?{}",
             QSO_DATA_COLUMN_COUNT + 1,
             QSO_DATA_COLUMN_COUNT + 2
         );
         let update_scoped = format!(
-            "UPDATE qso_records SET {update_set}, identity_key = ?{} WHERE id = ?{} AND journal_id = ?{}",
+            "UPDATE qso_records SET {update_set}, identity_key = ?{}, chrono_utc = {chrono} WHERE id = ?{} AND journal_id = ?{}",
             QSO_DATA_COLUMN_COUNT + 1,
             QSO_DATA_COLUMN_COUNT + 2,
             QSO_DATA_COLUMN_COUNT + 3
@@ -148,6 +151,66 @@ impl QsoSql {
 }
 
 pub(super) static QSO_SQL: LazyLock<QsoSql> = LazyLock::new(QsoSql::new);
+
+/// Parametr `?N` kolumny danych w `QSO_DATA_COLUMNS`.
+fn param_of(column: &str) -> String {
+    let index = QSO_DATA_COLUMNS
+        .iter()
+        .position(|c| *c == column)
+        .unwrap_or_else(|| panic!("unknown QSO column {column}"));
+    format!("?{}", index + 1)
+}
+
+/// `chrono_utc` (Migracja 12, O1/O2): sekundy UTC od epoki Unix z `qso_date` i `time_on`
+/// albo `NULL`, gdy data nie jest prawdziwym dniem `YYYYMMDD` (po usunięciu `-`) lub czas nie
+/// jest poprawnym `HHMM`/`HHMMSS` (po usunięciu `:`). Jedyne źródło reguły w SQL: zapisy
+/// (`QSO_SQL`) i wypełnienie w migracji 12 używają tego wyrażenia; [`chrono_utc`] w Ruście
+/// odpowiada mu 1:1 (test różnicowy). `date()` normalizuje np. 30 lutego do 2 marca, więc
+/// wynik jest porównywany z wejściem.
+#[must_use]
+pub fn chrono_utc_sql(date: &str, time: &str) -> String {
+    format!(
+        "(SELECT CASE WHEN length(d) = 8 AND d NOT GLOB '*[^0-9]*' \
+         AND date(substr(d, 1, 4) || '-' || substr(d, 5, 2) || '-' || substr(d, 7, 2)) \
+             = substr(d, 1, 4) || '-' || substr(d, 5, 2) || '-' || substr(d, 7, 2) \
+         AND length(t) IN (4, 6) AND t NOT GLOB '*[^0-9]*' \
+         AND CAST(substr(t, 1, 2) AS INTEGER) < 24 AND CAST(substr(t, 3, 2) AS INTEGER) < 60 \
+         AND (length(t) = 4 OR CAST(substr(t, 5, 2) AS INTEGER) < 60) \
+         THEN unixepoch(substr(d, 1, 4) || '-' || substr(d, 5, 2) || '-' || substr(d, 7, 2) \
+             || ' ' || substr(t, 1, 2) || ':' || substr(t, 3, 2) || ':' \
+             || CASE WHEN length(t) = 6 THEN substr(t, 5, 2) ELSE '00' END) END \
+         FROM (SELECT REPLACE({date}, '-', '') AS d, REPLACE({time}, ':', '') AS t))"
+    )
+}
+
+/// Lustrzane odbicie [`chrono_utc_sql`] w Ruście (sortowanie w pamięci, `chrono_key`).
+#[must_use]
+pub fn chrono_utc(qso_date: &str, time_on: &str) -> Option<i64> {
+    let d = qso_date.replace('-', "");
+    let t = time_on.replace(':', "");
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if d.len() != 8 || !digits(&d) || !(t.len() == 4 || t.len() == 6) || !digits(&t) {
+        return None;
+    }
+    let num = |s: &str| s.parse::<i16>().ok();
+    let date = jiff::civil::Date::new(
+        num(&d[0..4])?,
+        i8::try_from(num(&d[4..6])?).ok()?,
+        i8::try_from(num(&d[6..8])?).ok()?,
+    )
+    .ok()?;
+    let hour = num(&t[0..2])?;
+    let minute = num(&t[2..4])?;
+    let second = if t.len() == 6 { num(&t[4..6])? } else { 0 };
+    if hour >= 24 || minute >= 60 || second >= 60 {
+        return None;
+    }
+    // Sekundy liczone arytmetycznie (dni od 1970-01-01), jak `unixepoch` w SQLite — także
+    // na krańcach zakresu, gdzie `jiff::Timestamp` kończy się przed 9999-12-31.
+    let epoch = jiff::civil::date(1970, 1, 1);
+    let days = i64::from(date.since((jiff::Unit::Day, epoch)).ok()?.get_days());
+    Some(days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))
+}
 
 pub(super) fn for_storage(qso: &QsoRecord) -> Cow<'_, QsoRecord> {
     let call_upper = qso.callsign.to_uppercase();
@@ -173,27 +236,24 @@ pub(super) fn for_storage(qso: &QsoRecord) -> Cow<'_, QsoRecord> {
     }
 }
 
-pub(super) const ORDER_CHRONO_DESC: &str = "REPLACE(qso_date, '-', '') DESC, SUBSTR(REPLACE(time_on, ':', '') || '000000', 1, 6) DESC, id DESC";
-pub(super) const ORDER_CHRONO_ASC: &str = "REPLACE(qso_date, '-', '') ASC, SUBSTR(REPLACE(time_on, ':', '') || '000000', 1, 6) ASC, id ASC";
+/// Porządek chronologiczny (Migracja 12, O3): `chrono_utc`, a przy równym czasie `id`.
+/// `NULL` (zła data/czas) jest najmniejszy: na początku `ASC`, na końcu `DESC`. Indeksy
+/// `(journal_id, chrono_utc, id)` i `(journal_id, callsign, chrono_utc, id)` obsługują go
+/// bez sortowania w pamięci (strażnik `EXPLAIN QUERY PLAN`).
+pub(super) const ORDER_CHRONO_DESC: &str = "chrono_utc DESC, id DESC";
+pub(super) const ORDER_CHRONO_ASC: &str = "chrono_utc ASC, id ASC";
 
-/// Chronological sort key that orders rows exactly like `ORDER_CHRONO_ASC`.
-///
-/// SQLite compares the two text expressions byte-wise (BINARY collation) and `SUBSTR` counts
-/// characters, which is what `String` ordering and `chars().take(6)` reproduce.
+/// Klucz sortowania w pamięci zgodny z `ORDER_CHRONO_ASC` (`None` < `Some`, jak `NULL` w SQLite).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ChronoKey {
-    date: String,
-    time: String,
+    chrono_utc: Option<i64>,
     id: i64,
 }
 
 #[must_use]
 pub fn chrono_key(qso: &QsoRecord) -> ChronoKey {
-    let mut time: String = qso.time_on.chars().filter(|c| *c != ':').collect();
-    time.push_str("000000");
     ChronoKey {
-        date: qso.qso_date.replace('-', ""),
-        time: time.chars().take(6).collect(),
+        chrono_utc: chrono_utc(&qso.qso_date, &qso.time_on),
         id: qso.id.unwrap_or(0),
     }
 }

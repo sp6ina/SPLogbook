@@ -349,11 +349,12 @@ pub fn export_post_migration_qsos(
     Ok(written)
 }
 
-/// Testy GUI (D-10): cofa plik bazy do schematu 10 (prawdziwe wycofanie migracji 11).
+/// Testy GUI (D-10): cofa plik bazy do schematu poprzedniej wersji (prawdziwe wycofanie
+/// migracji 12 → schemat 11).
 #[cfg(test)]
-pub(crate) fn downgrade_log_to_schema_10_for_tests(db_path: &Path) {
+pub(crate) fn downgrade_log_to_previous_schema_for_tests(db_path: &Path) {
     let db = LogDatabase::open(db_path).expect("open log");
-    LogDatabase::rollback_migration_11(db.raw_conn()).expect("rollback 11");
+    LogDatabase::rollback_migration_12(db.raw_conn()).expect("rollback 12");
 }
 
 #[cfg(test)]

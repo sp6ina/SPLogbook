@@ -9867,7 +9867,7 @@ fn v141_crash_reports_are_offered_previewed_exported_and_dismissed_once() {
 #[test]
 fn v150_d10_gui_automatic_rollback_restores_the_old_schema_and_blocks_work() {
     use crate::core::database::schema_rollback::{
-        downgrade_log_to_schema_10_for_tests, plan_schema_rollback, read_schema_version,
+        downgrade_log_to_previous_schema_for_tests, plan_schema_rollback, read_schema_version,
     };
     use crate::gui::state::runtime::LogStorage;
     let temp = tempfile::tempdir().unwrap();
@@ -9877,10 +9877,10 @@ fn v150_d10_gui_automatic_rollback_restores_the_old_schema_and_blocks_work() {
         db.insert_qso(&QsoRecord::new("SP1AAA", "20m", "CW"))
             .unwrap();
     }
-    downgrade_log_to_schema_10_for_tests(&db_path);
-    // Pierwszy start „nowej wersji”: kopia przedmigracyjna i migracja 10 → 11.
+    downgrade_log_to_previous_schema_for_tests(&db_path);
+    // Pierwszy start „nowej wersji”: kopia przedmigracyjna i migracja 11 → 12.
     let mut app = s5_file_backed_app(temp.path());
-    assert_eq!(read_schema_version(&db_path).unwrap(), Some(11));
+    assert_eq!(read_schema_version(&db_path).unwrap(), Some(12));
     s17c_insert(&app, "DL1ABC").unwrap();
 
     let plan = plan_schema_rollback(&db_path).unwrap().expect("plan");
@@ -9897,7 +9897,7 @@ fn v150_d10_gui_automatic_rollback_restores_the_old_schema_and_blocks_work() {
     );
     assert!(summary.contains(".adi"), "{summary}");
     assert!(summary.contains("pre_restore"), "{summary}");
-    assert_eq!(read_schema_version(&db_path).unwrap(), Some(10));
+    assert_eq!(read_schema_version(&db_path).unwrap(), Some(11));
     let ctx = egui::Context::default();
     assert!(app.is_modal_context_open(&ctx), "blocking modal");
     assert!(

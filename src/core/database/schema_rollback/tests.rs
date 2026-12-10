@@ -3,11 +3,12 @@
 
 //! Testy powrotu do poprzedniej wersji po migracji (D-10, `v1.5.0` #1).
 //!
-//! **Testy modelowe** (`AGENTS.md` §20): „aktualizację” odgrywa prawdziwa para migracji
-//! `v10 → v11` tego programu, a „starą binarkę” — model jej kontroli przy otwarciu
-//! (`schema ≤ 10`, `integrity_check`, tabela `qso_records`; `validate_schema` z `v1.4.1`
-//! odrzuca wyższy schemat). To nie jest natywne E2E poprzedniego wydania; docelowa para
-//! `v11 → v12` zostanie sprawdzona w Bramce #4 (migracja 12).
+//! **Testy modelowe** (`AGENTS.md` §20): „aktualizację” odgrywa docelowa, prawdziwa para
+//! migracji `v11 → v12` tego programu (Migracja 12, `v1.5.0` #4, O13), a „starą binarkę” —
+//! model jej kontroli przy otwarciu (`schema ≤ 11`, `integrity_check`, tabela `qso_records`;
+//! `validate_schema` z `v1.4.1` odrzuca wyższy schemat) i model jej importu ADIF **bez
+//! migracji** ([`v11_writer_import`]: kolumny v11, ta sama tożsamość QSO, pomijanie
+//! duplikatów jak w importerze `v1.4.1`). To nie jest natywne E2E poprzedniego wydania.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -21,8 +22,10 @@ use crate::core::ingest::QsoIngestor;
 use crate::core::prefix::PrefixMatcher;
 use crate::core::scp::ScpEngine;
 
-/// Schemat „poprzedniej wersji” w modelu (para `v10 → v11`).
-const OLD_SCHEMA: i64 = 10;
+/// Schemat „poprzedniej wersji” w modelu (para `v11 → v12`).
+const OLD_SCHEMA: i64 = 11;
+/// Schemat „nowej wersji” (bieżący program).
+const NEW_SCHEMA: i64 = crate::core::database::LATEST_SCHEMA_VERSION;
 
 fn qso(journal: &str, call: &str, time: &str) -> QsoRecord {
     let mut qso = QsoRecord::new(call, "20m", "CW");
@@ -76,7 +79,7 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Baza „poprzedniej wersji” (schemat 10) z czterema QSO; zwraca (ścieżka, dziennik).
+/// Baza „poprzedniej wersji” (schemat 11) z czterema QSO; zwraca (ścieżka, dziennik).
 fn old_version_database(dir: &Path) -> (PathBuf, String) {
     let path = dir.join("log.db");
     let journal = {
@@ -90,11 +93,56 @@ fn old_version_database(dir: &Path) -> (PathBuf, String) {
         ] {
             db.insert_qso(&qso(&journal, call, time)).unwrap();
         }
-        LogDatabase::rollback_migration_11(db.raw_conn()).unwrap();
+        LogDatabase::rollback_migration_12(db.raw_conn()).unwrap();
         journal
     };
     assert_eq!(read_schema_version(&path).unwrap(), Some(OLD_SCHEMA));
     (path, journal)
+}
+
+/// Model importu ADIF „starej binarki” v11 **bez migracji** (O13): surowe połączenie (schemat
+/// zostaje 11), kolumny v11 (`QSO_DATA_COLUMNS` bez kolumn migracji 12), ta sama tożsamość QSO
+/// (`identity_key`, niezmieniona w migracji 12) i pomijanie duplikatów jak w importerze `v1.4.1`.
+/// Zwraca (zapisane, pominięte).
+fn v11_writer_import(path: &Path, journal: &str, records: Vec<QsoRecord>) -> (usize, usize) {
+    use crate::core::database::schema::{QSO_DATA_COLUMNS, bind_params, for_storage};
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    let v11: Vec<(usize, &str)> = QSO_DATA_COLUMNS
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, c)| *c != "tx_id")
+        .collect();
+    let sql = format!(
+        "INSERT INTO qso_records ({}, identity_key) VALUES ({})",
+        v11.iter().map(|(_, c)| *c).collect::<Vec<_>>().join(", "),
+        (1..=v11.len() + 1)
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let (mut inserted, mut skipped) = (0, 0);
+    for mut record in records {
+        record.journal_id = Some(journal.to_string());
+        let key = record.identity().canonical_key();
+        let exists = conn
+            .prepare("SELECT 1 FROM qso_records WHERE journal_id = ?1 AND identity_key = ?2")
+            .unwrap()
+            .exists(rusqlite::params![journal, key])
+            .unwrap();
+        if exists {
+            skipped += 1;
+            continue;
+        }
+        let stored = for_storage(&record);
+        let all = bind_params(&stored);
+        let mut params: Vec<&dyn rusqlite::ToSql> = v11.iter().map(|(i, _)| all[*i]).collect();
+        params.push(&key);
+        conn.execute(&sql, params.as_slice()).unwrap();
+        inserted += 1;
+    }
+    (inserted, skipped)
 }
 
 fn id_of(db: &LogDatabase, journal: &str, call: &str) -> i64 {
@@ -124,12 +172,12 @@ fn import_options(journal: &str) -> ImportOptions {
     }
 }
 
-/// Po „aktualizacji” (migracja 10 → 11 przy otwarciu) operator: dodaje SP5EEE, zmienia
+/// Po „aktualizacji” (migracja 11 → 12 przy otwarciu) operator: dodaje SP5EEE, zmienia
 /// komentarz SP2BBB (ta sama tożsamość), poprawia znak SP3CCC → SP3CCX i usuwa SP4DDD.
 fn updated_database(dir: &Path) -> (PathBuf, String, LogDatabase) {
     let (path, journal) = old_version_database(dir);
     let db = LogDatabase::open(&path).unwrap();
-    assert_eq!(read_schema_version(&path).unwrap(), Some(11));
+    assert_eq!(read_schema_version(&path).unwrap(), Some(NEW_SCHEMA));
     db.insert_qso(&qso(&journal, "SP5EEE", "104000")).unwrap();
     let id_b = id_of(&db, &journal, "SP2BBB");
     let mut b = db.get_qso_by_id(id_b).unwrap().unwrap();
@@ -199,14 +247,14 @@ fn v150_d10_copy_whose_schema_differs_from_its_name_is_rejected() {
     drop(LogDatabase::open(&path).unwrap());
     let copies = pre_migration_backup_dir(&path);
     std::fs::create_dir_all(&copies).unwrap();
-    // Kopia w schemacie 11 udająca kopię schematu 10.
+    // Kopia w schemacie 12 udająca kopię schematu 11.
     std::fs::copy(
         &path,
-        copies.join("log_pre_migration_v10_to_v11_20261210_000000.000.db"),
+        copies.join("log_pre_migration_v11_to_v12_20261210_000000.000.db"),
     )
     .unwrap();
     let err = plan_schema_rollback(&path).unwrap_err();
-    assert!(err.to_string().contains("expected 10"), "{err}");
+    assert!(err.to_string().contains("expected 11"), "{err}");
 }
 
 /// O2: importer ADIF (logika identyczna jak w `v1.4.1`, `src/core/ingest/import.rs`) pomija
@@ -249,8 +297,8 @@ fn v150_d10_full_cycle_update_migrate_rollback_and_adif_import() {
     let plan = plan_schema_rollback(&path)
         .unwrap()
         .expect("pre-migration copy");
-    assert_eq!((plan.copy.from, plan.copy.to), (OLD_SCHEMA, 11));
-    assert_eq!(plan.current_schema, 11);
+    assert_eq!((plan.copy.from, plan.copy.to), (OLD_SCHEMA, NEW_SCHEMA));
+    assert_eq!(plan.current_schema, NEW_SCHEMA);
     assert_eq!(plan.added_ids.len(), 1, "SP5EEE");
     assert_eq!(plan.changed_ids.len(), 2, "SP2BBB comment, SP3CCC callsign");
     assert_eq!(plan.deleted_count, 1, "SP4DDD");
@@ -276,12 +324,12 @@ fn v150_d10_full_cycle_update_migrate_rollback_and_adif_import() {
     drop(db);
     let outcome = prepared.commit(&previous).unwrap();
     assert_eq!(outcome, RestoreOutcome::Saved(saved.clone()));
-    assert_eq!(read_schema_version(saved).unwrap(), Some(11));
+    assert_eq!(read_schema_version(saved).unwrap(), Some(NEW_SCHEMA));
 
     // Przywrócona baza: schemat poprzedniej wersji, bez `-wal`/`-shm`, bez stagingu.
     assert_eq!(read_schema_version(&path).unwrap(), Some(OLD_SCHEMA));
     old_binary_accepts(&path, OLD_SCHEMA).expect("old binary opens the restored log");
-    old_binary_accepts(saved, OLD_SCHEMA).expect_err("the saved v11 copy is still too new");
+    old_binary_accepts(saved, OLD_SCHEMA).expect_err("the saved v12 copy is still too new");
     assert!(!sidecar(&path, "-wal").exists() && !sidecar(&path, "-shm").exists());
     assert!(
         std::fs::read_dir(dir.path()).unwrap().all(|e| !e
@@ -297,21 +345,15 @@ fn v150_d10_full_cycle_update_migrate_rollback_and_adif_import() {
         "old versions of edited QSOs are removed; the deleted QSO is back"
     );
 
-    // „Stara wersja” importuje ADIF (model: ten sam importer co w `v1.4.1`).
+    // „Stara wersja” (v11) importuje ADIF do przywróconej bazy BEZ migracji (O13).
     let records = crate::core::adif::parse_adif(&adif);
-    let shared = Arc::new(Mutex::new(LogDatabase::open(&path).unwrap()));
-    let report = ingestor(Arc::clone(&shared))
-        .import_batch(records, &import_options(&journal))
-        .unwrap();
+    assert_eq!(v11_writer_import(&path, &journal, records), (3, 0));
     assert_eq!(
-        (
-            report.inserted,
-            report.skipped_duplicates,
-            report.rejected_invalid
-        ),
-        (3, 0, 0)
+        read_schema_version(&path).unwrap(),
+        Some(OLD_SCHEMA),
+        "the old version never migrated the log"
     );
-    drop(shared);
+    old_binary_accepts(&path, OLD_SCHEMA).expect("still a valid v11 log after the import");
     assert_eq!(
         calls(&path),
         ["SP1AAA", "SP2BBB", "SP3CCX", "SP4DDD", "SP5EEE"]
@@ -330,7 +372,7 @@ fn v150_d10_manual_path_keeps_the_active_database_untouched() {
     let plan = plan_schema_rollback(&path).unwrap().unwrap();
     drop(db);
     let before = std::fs::read(&path).unwrap();
-    let dest = schema_rollback_dir(&path).join("log_ready_v10.db");
+    let dest = schema_rollback_dir(&path).join("log_ready_v11.db");
     let prepared = BackupManager::prepare_schema_rollback(&plan, &path).unwrap();
     let kept = prepared.keep_as(&dest).unwrap();
     assert_eq!(kept, dest);
@@ -339,7 +381,7 @@ fn v150_d10_manual_path_keeps_the_active_database_untouched() {
         before,
         "active log untouched"
     );
-    assert_eq!(read_schema_version(&path).unwrap(), Some(11));
+    assert_eq!(read_schema_version(&path).unwrap(), Some(NEW_SCHEMA));
     old_binary_accepts(&dest, OLD_SCHEMA).unwrap();
     assert_eq!(calls(&dest), ["SP1AAA", "SP4DDD"]);
     // Ponowne zapisanie pod tą samą nazwą jest odrzucane (bez nadpisania).
@@ -380,5 +422,5 @@ fn v150_d10_mismatched_old_versions_fail_closed() {
             .contains("staging")),
         "staging removed after the failure"
     );
-    assert_eq!(read_schema_version(&path).unwrap(), Some(11));
+    assert_eq!(read_schema_version(&path).unwrap(), Some(NEW_SCHEMA));
 }

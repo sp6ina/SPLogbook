@@ -478,6 +478,7 @@
   "qso.issue.freq_rx": "RX-Frequenz muss endlich und nicht-negativ sein: {value}",
   "qso.issue.freq_tx": "TX-Frequenz muss endlich und positiv sein: {value}",
   "qso.issue.itu_zone": "ITU-Zone muss im Bereich 1–90 liegen: {value}",
+  "qso.issue.tx_id": "Sender-ID muss im Bereich 0–9 liegen: {value}",
   "qso.issue.time_off_format": "Ungültige Endzeit (HHMM oder HHMMSS erwartet): {value}",
   "qso.issue.time_off_hour": "Ungültige Endzeit — Stunde außerhalb des Bereichs 00–23: {value}",
   "qso.issue.time_off_minute": "Ungültige Endzeit — Minuten außerhalb des Bereichs 00–59: {value}",

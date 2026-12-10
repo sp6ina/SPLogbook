@@ -478,6 +478,7 @@
   "qso.issue.freq_rx": "la fréquence RX doit être finie et non négative: {value}",
   "qso.issue.freq_tx": "la fréquence TX doit être finie et positive: {value}",
   "qso.issue.itu_zone": "la zone ITU doit être comprise entre 1 et 90: {value}",
+  "qso.issue.tx_id": "L'identifiant d'émetteur doit être compris entre 0 et 9 : {value}",
   "qso.issue.time_off_format": "heure de fin invalide (HHMM ou HHMMSS attendu): {value}",
   "qso.issue.time_off_hour": "heure de fin invalide — heure hors plage 00–23: {value}",
   "qso.issue.time_off_minute": "heure de fin invalide — minutes hors plage 00–59: {value}",

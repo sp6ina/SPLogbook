@@ -20,6 +20,8 @@ use std::path::Path;
 
 pub mod handle;
 pub mod journals;
+mod migration_12;
+pub use migration_12::{DROPPED_INDEXES, agg_group_by_sql};
 pub mod migrations;
 pub mod qsl;
 pub mod qso_store;
@@ -51,6 +53,25 @@ enum PreMigrationBackup {
 /// Menedżer bazy danych SQLite dla logu łączności
 pub struct LogDatabase {
     conn: Connection,
+}
+
+/// `cache_size` połączenia piszącego: 32 MiB (wartość ujemna = KiB; O12, D-31).
+pub const WRITER_CACHE_KIB: i64 = -32_768;
+/// `cache_size` każdego czytelnika puli `DbHandle`: 16 MiB.
+pub const READER_CACHE_KIB: i64 = -16_384;
+/// Żądany `mmap_size`: 256 MiB. Strony z `mmap` są pamięcią plikową (liczą się do `VmRSS`,
+/// nie do `RssAnon`), w przeciwieństwie do `cache_size` na stercie.
+pub const MMAP_SIZE_BYTES: i64 = 256 * 1024 * 1024;
+
+/// Ustawia `mmap_size` i loguje, gdy SQLite przyjął mniej (np. 0 na platformie bez `mmap`).
+fn apply_mmap(conn: &Connection) {
+    match conn.query_row(&format!("PRAGMA mmap_size = {MMAP_SIZE_BYTES}"), [], |r| {
+        r.get::<_, i64>(0)
+    }) {
+        Ok(granted) if granted >= MMAP_SIZE_BYTES => {}
+        Ok(granted) => log::warn!("mmap_size: requested {MMAP_SIZE_BYTES} B, granted {granted} B"),
+        Err(e) => log::warn!("mmap_size: {e}"),
+    }
 }
 
 /// Nazwa podkatalogu danych użytkownika z bazami.
@@ -119,6 +140,10 @@ impl LogDatabase {
         // tylko do odczytu był niemożliwy) — nadal przed przełączeniem WAL i migracjami.
         Self::reject_newer_schema(&conn)?;
 
+        // O14: migracja (kopia przedmigracyjna, WAL wypełnienia, FTS) potrzebuje miejsca na dysku;
+        // przy braku miejsca nic się nie zaczyna.
+        Self::ensure_space_for_pending_migrations(&conn, db_path)?;
+
         // Kopia przedmigracyjna przed jakąkolwiek zmianą pliku (także przed przełączeniem WAL).
         if policy == PreMigrationBackup::Required {
             Self::backup_before_pending_migrations(&conn, db_path)?;
@@ -182,6 +207,9 @@ impl LogDatabase {
         )?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "query_only", true)?;
+        // O12: mniejszy cache czytelnika (16 MiB), wspólne strony pliku przez `mmap`.
+        conn.pragma_update(None, "cache_size", READER_CACHE_KIB)?;
+        apply_mmap(&conn);
         let version = Self::probe_schema_version(&conn)?;
         if version != LATEST_SCHEMA_VERSION {
             return Err(rusqlite::Error::SqliteFailure(
@@ -192,6 +220,95 @@ impl LogDatabase {
             ));
         }
         Ok(Self { conn })
+    }
+
+    /// Wolne miejsce przed zaległymi migracjami bazy z QSO (O14): co najmniej 2× rozmiar pliku
+    /// bazy z `-wal` (kopia przedmigracyjna i WAL migracji). Znany brak miejsca to błąd bez
+    /// żadnej zmiany pliku; platforma bez pomiaru — ostrzeżenie w logu.
+    fn ensure_space_for_pending_migrations(conn: &Connection, db_path: &Path) -> Result<()> {
+        if Self::probe_schema_version(conn)? >= LATEST_SCHEMA_VERSION
+            || !Self::probe_has_qsos(conn)?
+        {
+            return Ok(());
+        }
+        let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+        let mut wal = db_path.as_os_str().to_owned();
+        wal.push("-wal");
+        let needed = size(db_path)
+            .saturating_add(size(Path::new(&wal)))
+            .saturating_mul(2);
+        let dir = match db_path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        Self::check_free_space(dir, needed, crate::core::disk_space::available_space(dir))
+    }
+
+    /// Decyzja kontroli wolnego miejsca (wydzielona dla testów).
+    pub(crate) fn check_free_space(
+        dir: &Path,
+        needed: u64,
+        measured: std::io::Result<Option<u64>>,
+    ) -> Result<()> {
+        match measured {
+            Ok(Some(free)) if free < needed => Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+                Some(format!(
+                    "not enough free space in {} for the schema migration: {free} B free, \
+                     {needed} B needed; the migration was not started and the database is unchanged",
+                    dir.display()
+                )),
+            )),
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => {
+                log::warn!(
+                    "free space in {} cannot be measured on this platform; migrating anyway",
+                    dir.display()
+                );
+                Ok(())
+            }
+            Err(e) => {
+                log::warn!("free space in {}: {e}; migrating anyway", dir.display());
+                Ok(())
+            }
+        }
+    }
+
+    /// PRAGMA połączenia piszącego (O12): `cache_size` 32 MiB, `mmap_size` 256 MiB dla pliku
+    /// (z odczytem faktycznej wartości) i ograniczony `PRAGMA optimize` po migracjach.
+    fn apply_writer_pragmas(&self) {
+        let _ = self
+            .conn
+            .pragma_update(None, "cache_size", WRITER_CACHE_KIB);
+        if self.file_path().is_some() {
+            apply_mmap(&self.conn);
+        }
+        let _ = self
+            .conn
+            .execute_batch("PRAGMA analysis_limit=400; PRAGMA optimize=0x10002;");
+    }
+
+    /// `PRAGMA optimize` przed zamknięciem (O12): tylko na pliku i nigdy na połączeniu
+    /// `query_only` (czytelnicy puli, baza zastępcza).
+    pub(crate) fn optimize_before_close(&self) {
+        if self.file_path().is_none() || self.is_query_only() {
+            return;
+        }
+        if let Err(e) = self
+            .conn
+            .execute_batch("PRAGMA analysis_limit=400; PRAGMA optimize;")
+        {
+            log::warn!("PRAGMA optimize before close: {e}");
+        }
+    }
+
+    /// Czy połączenie odrzuca zapisy (`PRAGMA query_only`).
+    pub(crate) fn is_query_only(&self) -> bool {
+        !matches!(
+            self.conn
+                .query_row("PRAGMA query_only", [], |r| r.get::<_, i64>(0)),
+            Ok(0)
+        )
     }
 
     /// Kilka zapytań w jednej transakcji odczytu — spójny obraz bazy (WAL).

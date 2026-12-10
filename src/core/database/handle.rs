@@ -472,6 +472,17 @@ fn shutdown_shared(shared: &Arc<Shared>, timeout: Duration) -> bool {
     for thread in threads {
         let _ = thread.join();
     }
+    // O12: ograniczony `PRAGMA optimize` na połączeniu piszącym (nigdy na `query_only`); zajęte
+    // połączenie (GUI w trakcie operacji) jest pomijane zamiast czekania.
+    match shared.writer.try_lock() {
+        Ok(db) => db.optimize_before_close(),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+            poisoned.into_inner().optimize_before_close();
+        }
+        Err(std::sync::TryLockError::WouldBlock) => {
+            log::warn!("log database shutdown: the writer is busy, PRAGMA optimize skipped");
+        }
+    }
     true
 }
 

@@ -478,6 +478,7 @@
   "qso.issue.freq_rx": "RX frequency must be finite and non-negative: {value}",
   "qso.issue.freq_tx": "TX frequency must be finite and positive: {value}",
   "qso.issue.itu_zone": "ITU zone must be in range 1–90: {value}",
+  "qso.issue.tx_id": "Transmitter ID must be in range 0–9: {value}",
   "qso.issue.time_off_format": "invalid end time (expected HHMM or HHMMSS): {value}",
   "qso.issue.time_off_hour": "invalid end time — hour out of range 00–23: {value}",
   "qso.issue.time_off_minute": "invalid end time — minutes out of range 00–59: {value}",

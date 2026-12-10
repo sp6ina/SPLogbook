@@ -478,6 +478,7 @@
   "qso.issue.freq_rx": "la frequenza RX deve essere finita e non negativa: {value}",
   "qso.issue.freq_tx": "la frequenza TX deve essere finita e positiva: {value}",
   "qso.issue.itu_zone": "la zona ITU deve essere compresa tra 1 e 90: {value}",
+  "qso.issue.tx_id": "L'ID del trasmettitore deve essere compreso tra 0 e 9: {value}",
   "qso.issue.time_off_format": "ora di fine errata (previsto HHMM o HHMMSS): {value}",
   "qso.issue.time_off_hour": "ora di fine errata — ora fuori dall'intervallo 00–23: {value}",
   "qso.issue.time_off_minute": "ora di fine errata — minuti fuori dall'intervallo 00–59: {value}",

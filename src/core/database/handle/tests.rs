@@ -114,10 +114,10 @@ fn v150_db_handle_readers_reject_writes_and_foreign_schemas() {
     let old = dir.path().join("old.db");
     {
         let db = LogDatabase::open(&old).unwrap();
-        LogDatabase::rollback_migration_11(db.raw_conn()).unwrap();
+        LogDatabase::rollback_migration_12(db.raw_conn()).unwrap();
     }
     let err = LogDatabase::open_reader(&old).err().expect("older schema");
-    assert!(err.to_string().contains("v10"), "{err}");
+    assert!(err.to_string().contains("v11"), "{err}");
     assert!(LogDatabase::open_reader(&path).is_ok());
 }
 
