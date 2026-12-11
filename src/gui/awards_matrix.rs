@@ -2,6 +2,9 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 use crate::core::awards::US_STATES;
+use crate::core::awards::views::{
+    self, AwardCell, AwardEntity, AwardViews, BandGrid, SPONSORS, SlotStatus,
+};
 use crate::core::i18n::{Language, Msg, key, tr};
 use crate::gui::app::SpLogApp;
 use crate::gui::state::Tile;
@@ -43,63 +46,62 @@ pub fn render_awards_matrix_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         ui.add_space(2.0);
 
         // Zakładki dyplomów
-        ui.horizontal(|ui| {
-            ui.selectable_value(
-                &mut app.gui.windows.awards_matrix_tab,
-                0,
-                tr(key::AWARDS_TAB_DXCC, lang),
-            );
-            ui.selectable_value(
-                &mut app.gui.windows.awards_matrix_tab,
-                1,
-                tr(key::AWARDS_TAB_WAZ, lang),
-            );
-            ui.selectable_value(
-                &mut app.gui.windows.awards_matrix_tab,
-                2,
-                tr(key::AWARDS_TAB_WAS, lang),
-            );
-            ui.selectable_value(
-                &mut app.gui.windows.awards_matrix_tab,
-                3,
-                tr(key::AWARDS_TAB_WAC, lang),
-            );
-            ui.selectable_value(
-                &mut app.gui.windows.awards_matrix_tab,
-                4,
-                tr(key::AWARDS_TAB_OTHER, lang),
-            );
-            ui.selectable_value(
-                &mut app.gui.windows.awards_matrix_tab,
-                5,
-                tr(key::AWARDS_TAB_SP_DX, lang),
-            );
-            ui.selectable_value(
-                &mut app.gui.windows.awards_matrix_tab,
-                6,
-                tr(key::AWARDS_TAB_WAE, lang),
-            );
+        let previous_tab = app.gui.windows.awards_matrix_tab;
+        ui.horizontal_wrapped(|ui| {
+            for (index, label) in [
+                (0, key::AWARDS_TAB_DXCC),
+                (1, key::AWARDS_TAB_WAZ),
+                (2, key::AWARDS_TAB_WAS),
+                (3, key::AWARDS_TAB_WAC),
+                (4, key::AWARDS_TAB_OTHER),
+                (5, key::AWARDS_TAB_SP_DX),
+                (6, key::AWARDS_TAB_WAE),
+                (7, key::AWARDS_TAB_CHALLENGE),
+                (8, key::AWARDS_TAB_5BDXCC),
+                (9, key::AWARDS_TAB_5BWAZ),
+                (10, key::AWARDS_TAB_MARATHON),
+                (11, key::AWARDS_TAB_ENTITY_MATRIX),
+            ] {
+                ui.selectable_value(
+                    &mut app.gui.windows.awards_matrix_tab,
+                    index,
+                    tr(label, lang),
+                );
+            }
         });
+        if app.gui.windows.awards_matrix_tab != previous_tab {
+            app.gui.windows.awards_detail = None;
+        }
 
         ui.separator();
 
-        if app.gui.windows.awards_matrix_tab == 4 {
-            // Zakładka „Inne” sama bierze krótką blokadę dyplomów i czyta wiersze bez niej.
-            render_tab_other(app, ui, lang);
-        } else {
-            let awards = app
-                .services
-                .awards_engine
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match app.gui.windows.awards_matrix_tab {
-                0 => render_tab_dxcc(app, ui, &awards, lang),
-                1 => render_tab_waz(ui, &awards, lang),
-                2 => render_tab_was(ui, &awards, lang),
-                3 => render_tab_wac(ui, &awards, lang),
-                5 => render_tab_sp_dx(ui, &awards, lang),
-                _ => render_tab_wae(ui, &awards, lang),
+        let tab = app.gui.windows.awards_matrix_tab;
+        match tab {
+            // „Inne” i widoki 6B.2 nie trzymają blokady silnika dyplomów podczas rysowania.
+            4 => render_tab_other(app, ui, lang),
+            7 => render_tab_challenge(app, ui, lang),
+            8 => render_tab_five_band_dxcc(app, ui, lang),
+            9 => render_tab_five_band_waz(app, ui, lang),
+            10 => render_tab_marathon(app, ui, lang),
+            11 => render_tab_entity_matrix(app, ui, lang),
+            _ => {
+                let awards = app
+                    .services
+                    .awards_engine
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match tab {
+                    0 => render_tab_dxcc(app, ui, &awards, lang),
+                    1 => render_tab_waz(ui, &awards, lang),
+                    2 => render_tab_was(ui, &awards, lang),
+                    3 => render_tab_wac(ui, &awards, lang),
+                    5 => render_tab_sp_dx(ui, &awards, lang),
+                    _ => render_tab_wae(ui, &awards, lang),
+                }
             }
+        }
+        if matches!(tab, 4 | 7..=11) {
+            render_award_detail(app, ui, lang);
         }
 
         ui.separator();
@@ -437,7 +439,8 @@ struct OtherRow {
     qsos: u32,
     confirmed: bool,
     newest: Option<i64>,
-    ids: Vec<i64>,
+    /// `(chrono, id)` wszystkich QSO klucza (wyszukiwanie i leniwe szczegóły).
+    members: Vec<(i64, i64)>,
 }
 
 /// Migawka zakładki „Inne” dla (dziennik, rewizja, program): kopiowana raz spod blokady
@@ -510,7 +513,7 @@ fn other_snapshot(app: &SpLogApp, subtab: usize) -> OtherSnapshot {
             qsos: m.counters.worked,
             confirmed: m.counters.confirmed(sponsor),
             newest: m.newest().map(|(_, id)| id),
-            ids: m.qsos.iter().map(|(_, id)| *id).collect(),
+            members: m.qsos.clone(),
         })
         .collect();
     drop(awards);
@@ -638,7 +641,8 @@ fn render_tab_other(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
             .filter(|r| match &matching {
                 None => true,
                 Some(ids) => {
-                    r.key.to_uppercase().contains(&query) || r.ids.iter().any(|id| ids.contains(id))
+                    r.key.to_uppercase().contains(&query)
+                        || r.members.iter().any(|(_, id)| ids.contains(id))
                 }
             })
             .collect();
@@ -672,6 +676,7 @@ fn render_tab_other(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
         let newest = app.log_rows_by_id(&wanted);
         let mut seen: Option<(usize, usize)> = None;
         let mut missing = false;
+        let mut clicked_row: Option<usize> = None;
 
         let header = |ui: &mut egui::Ui, text: &str| {
             ui.label(egui::RichText::new(text).strong().color(palette.text_muted));
@@ -709,12 +714,16 @@ fn render_tab_other(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
                     }
                     let text = |value: Option<&str>| value.unwrap_or("…").to_string();
                     row.col(|ui| {
-                        ui.label(
+                        let key_label = egui::Label::new(
                             egui::RichText::new(item.key.as_str())
                                 .monospace()
                                 .strong()
                                 .color(color),
-                        );
+                        )
+                        .sense(egui::Sense::click());
+                        if ui.add(key_label).clicked() {
+                            clicked_row = Some(position);
+                        }
                     });
                     row.col(|ui| {
                         ui.label(format!("{} QSO", item.qsos));
@@ -747,6 +756,15 @@ fn render_tab_other(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
                     });
                 });
             });
+        // Kliknięty kod: leniwe szczegóły z listy członków `(chrono, id)` silnika dyplomów.
+        if let Some(item) = clicked_row.and_then(|position| rows.get(position)) {
+            app.gui.windows.awards_detail = Some(crate::gui::state::windows::AwardDetail {
+                journal_id: app.active_journal.id.clone(),
+                title: format!("{title} · {}", item.key),
+                ids: views::members_newest_first(&item.members),
+                page: 0,
+            });
+        }
         if let Some(range) = seen {
             OTHER_VISIBLE.set(range);
         }
@@ -900,9 +918,785 @@ fn render_tab_wae(ui: &mut egui::Ui, awards: &crate::core::awards::AwardsEngine,
     });
 }
 
-const MATRIX_BANDS: &[&str] = &[
-    "160m", "80m", "60m", "40m", "30m", "20m", "17m", "15m", "12m", "10m", "6m", "4m", "2m", "70cm",
-];
+// ---------------------------------------------------------------------------------------------
+// `v1.5.0` #6 (6B.2, O10–O12): DXCC Challenge, 5BDXCC, 5BWAZ, CQ DX Marathon, macierz
+// encja × pasmo × emisja, rozdział per sponsor i leniwe szczegóły (2.4). Liczniki
+// `agg_journal_slot` czyta pula RO `DbHandle` w wątku tła (cache po dzienniku i rewizji); wynik
+// wraca kanałem do wątku UI — bez blokady silnika dyplomów i bez muteksu.
+// ---------------------------------------------------------------------------------------------
+
+/// Klucz widoków: dziennik i rewizja widoku dziennika (każda mutacja i delta ją zmienia).
+type ViewsKey = (String, u64);
+
+type ViewsResult = crate::core::database::DbResult<AwardViews>;
+
+struct ViewsSlot {
+    ready: Option<(ViewsKey, std::sync::Arc<AwardViews>)>,
+    pending: Option<(ViewsKey, std::sync::mpsc::Receiver<ViewsResult>)>,
+    /// Klucz, dla którego odczyt się nie udał (bez ponawiania w każdej klatce).
+    failed: Option<ViewsKey>,
+}
+
+/// Nazwy encji DXCC z `LogIndex` (kraj pierwszego QSO encji) dla znacznika indeksu.
+type EntityNames = std::rc::Rc<std::collections::HashMap<u16, String>>;
+
+thread_local! {
+    static VIEWS: std::cell::RefCell<ViewsSlot> = const {
+        std::cell::RefCell::new(ViewsSlot {
+            ready: None,
+            pending: None,
+            failed: None,
+        })
+    };
+    static ENTITY_NAMES: std::cell::RefCell<Option<(u64, EntityNames)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Widoki dla (dziennik, rewizja); do czasu nowego wyniku — poprzedni wynik tego dziennika.
+fn award_views(app: &mut SpLogApp, ctx: &egui::Context) -> Option<std::sync::Arc<AwardViews>> {
+    let key: ViewsKey = (app.active_journal.id.clone(), app.log_view.log_revision);
+    let mut error = None;
+    let views = VIEWS.with_borrow_mut(|slot| {
+        if let Some((pending_key, rx)) = slot.pending.as_ref() {
+            match rx.try_recv() {
+                Ok(result) => {
+                    let done = pending_key.clone();
+                    slot.pending = None;
+                    match result {
+                        Ok(views) => slot.ready = Some((done, std::sync::Arc::new(views))),
+                        Err(e) => {
+                            error = Some(e);
+                            slot.failed = Some(done);
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => slot.pending = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let fresh = slot.ready.as_ref().is_some_and(|(k, _)| *k == key);
+        let in_flight = slot.pending.as_ref().is_some_and(|(k, _)| *k == key);
+        let failed = slot.failed.as_ref() == Some(&key);
+        if !fresh && !in_flight && !failed {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let db = app.services.db.clone();
+            let journal = key.0.clone();
+            let wake = ctx.clone();
+            let spawned = std::thread::Builder::new()
+                .name("award-views".to_string())
+                .spawn(move || {
+                    let result = db.read_blocking(move |db| AwardViews::load(db, &journal));
+                    let _ = tx.send(result);
+                    wake.request_repaint();
+                });
+            match spawned {
+                Ok(_) => slot.pending = Some((key.clone(), rx)),
+                Err(e) => {
+                    log::error!("the award views worker could not start: {e}");
+                    slot.failed = Some(key.clone());
+                }
+            }
+        }
+        slot.ready
+            .as_ref()
+            .filter(|(k, _)| k.0 == key.0)
+            .map(|(_, views)| std::sync::Arc::clone(views))
+    });
+    if let Some(e) = error {
+        let lang = app.gui.appearance.language;
+        app.gui.chrome.status_message =
+            Some(Msg::new(key::AWARDS_VIEWS_ERROR).arg("err", e).text(lang));
+    }
+    views
+}
+
+/// Widoki albo komunikat o liczeniu w tle.
+fn views_or_loading(
+    app: &mut SpLogApp,
+    ui: &mut egui::Ui,
+    lang: Language,
+) -> Option<std::sync::Arc<AwardViews>> {
+    let views = award_views(app, ui.ctx());
+    if views.is_none() {
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(tr(key::AWARDS_VIEWS_LOADING, lang));
+        });
+    }
+    views
+}
+
+fn entity_names(app: &SpLogApp) -> EntityNames {
+    let Some(index) = app.log_index() else {
+        return EntityNames::default();
+    };
+    let stamp = app.log.index_stamp;
+    if let Some(names) = ENTITY_NAMES.with_borrow(|cache| {
+        cache
+            .as_ref()
+            .filter(|(cached, _)| *cached == stamp)
+            .map(|(_, names)| std::rc::Rc::clone(names))
+    }) {
+        return names;
+    }
+    let countries = &index.interners().country;
+    let mut names = std::collections::HashMap::new();
+    for entry in index.entries() {
+        if entry.dxcc != crate::core::log_index::NO_DXCC {
+            names
+                .entry(entry.dxcc)
+                .or_insert_with(|| countries.value(u32::from(entry.country)));
+        }
+    }
+    let names = std::rc::Rc::new(names);
+    ENTITY_NAMES.set(Some((stamp, std::rc::Rc::clone(&names))));
+    names
+}
+
+/// Etykieta encji: numer DXCC i nazwa kraju (strefa CQ — sam numer).
+fn entity_label(names: &std::collections::HashMap<u16, String>, entity: &str) -> String {
+    match entity.parse::<u16>().ok().and_then(|code| names.get(&code)) {
+        Some(name) if !name.is_empty() => format!("{entity} {name}"),
+        _ => entity.to_string(),
+    }
+}
+
+fn sponsor_names(lang: Language) -> [&'static str; 5] {
+    [
+        tr(key::AWARDS_SPONSOR_PAPER, lang),
+        tr(key::AWARDS_SPONSOR_LOTW, lang),
+        tr(key::AWARDS_SPONSOR_EQSL, lang),
+        tr(key::AWARDS_SPONSOR_ARRL_CQ, lang),
+        tr(key::AWARDS_SPONSOR_ANY, lang),
+    ]
+}
+
+fn selected_sponsor(app: &SpLogApp) -> crate::core::awards::Sponsor {
+    SPONSORS[app.gui.windows.awards_sponsor.min(SPONSORS.len() - 1)]
+}
+
+/// Przełącznik sponsora i rozdział potwierdzeń per sponsor (encje DXCC i strefy CQ).
+fn render_sponsor_bar(app: &mut SpLogApp, ui: &mut egui::Ui, views: &AwardViews, lang: Language) {
+    let palette = ui.palette();
+    let names = sponsor_names(lang);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new(tr(key::AWARDS_SPONSOR_LABEL, lang)).strong());
+        for (i, name) in names.iter().enumerate() {
+            ui.selectable_value(&mut app.gui.windows.awards_sponsor, i, *name);
+        }
+    });
+    let selected = app.gui.windows.awards_sponsor.min(SPONSORS.len() - 1);
+    egui::Grid::new("awards_sponsor_breakdown")
+        .striped(true)
+        .spacing([12.0, 2.0])
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(tr(key::AWARDS_BREAKDOWN_TITLE, lang))
+                    .strong()
+                    .color(palette.accent),
+            );
+            ui.label(tr(key::AWARDS_STATUS_WORKED, lang));
+            for name in names {
+                ui.label(name);
+            }
+            ui.end_row();
+            for (label, breakdown) in [
+                (tr(key::AWARDS_TAB_DXCC, lang), &views.dxcc_breakdown),
+                (tr(key::AWARDS_TAB_WAZ, lang), &views.waz_breakdown),
+            ] {
+                ui.label(label);
+                ui.label(breakdown.worked.to_string());
+                for (i, confirmed) in breakdown.confirmed.iter().enumerate() {
+                    let text = egui::RichText::new(confirmed.to_string());
+                    ui.label(if i == selected {
+                        text.strong().color(palette.success)
+                    } else {
+                        text
+                    });
+                }
+                ui.end_row();
+            }
+        });
+    ui.add_space(4.0);
+}
+
+/// Komórka statusu (klikalna).
+fn status_cell(ui: &mut egui::Ui, status: SlotStatus) -> egui::Response {
+    let palette = ui.palette();
+    let text = match status {
+        SlotStatus::Confirmed => egui::RichText::new("✓").color(palette.success).strong(),
+        SlotStatus::Worked => egui::RichText::new("●").color(palette.warning),
+        SlotStatus::Needed => egui::RichText::new("-").color(palette.text_muted),
+    };
+    ui.add(egui::Label::new(text).sense(egui::Sense::click()))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GridKind {
+    Dxcc,
+    Zone,
+}
+
+fn award_entity(kind: GridKind, entity: &str) -> Option<AwardEntity> {
+    match kind {
+        GridKind::Dxcc => entity.parse().ok().map(AwardEntity::Dxcc),
+        GridKind::Zone => entity.parse().ok().map(AwardEntity::Zone),
+    }
+}
+
+/// Kliknięta komórka widoku: filtr szczegółów i tytuł.
+pub(crate) type Clicked = Option<(AwardCell, String)>;
+
+/// Encje (zrobione / potwierdzone) na każdym paśmie siatki.
+fn render_band_totals(
+    ui: &mut egui::Ui,
+    grid: &BandGrid,
+    sponsor: crate::core::awards::Sponsor,
+    lang: Language,
+    target: Option<usize>,
+) {
+    let palette = ui.palette();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new(tr(key::AWARDS_CONFIRMED_PER_BAND, lang)).strong());
+        for (band, (worked, confirmed)) in grid.bands.iter().zip(grid.band_totals(sponsor)) {
+            match target {
+                Some(target) => {
+                    ui.label(egui::RichText::new(*band).strong().color(palette.accent));
+                    let progress = (confirmed as f32 / target as f32).min(1.0);
+                    ui.add(
+                        egui::ProgressBar::new(progress)
+                            .desired_width(90.0)
+                            .text(format!("{confirmed} / {target}")),
+                    );
+                }
+                None => {
+                    ui.label(
+                        egui::RichText::new(format!("{band} {confirmed}/{worked}"))
+                            .color(palette.text_muted),
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// Siatka encja × pasmo (wirtualizowana); zwraca klikniętą komórkę albo wiersz.
+fn render_band_grid(
+    ui: &mut egui::Ui,
+    grid: &BandGrid,
+    kind: GridKind,
+    sponsor: crate::core::awards::Sponsor,
+    names: &std::collections::HashMap<u16, String>,
+    lang: Language,
+    salt: &str,
+) -> Clicked {
+    let palette = ui.palette();
+    let mut clicked: Clicked = None;
+    let entity_header = match kind {
+        GridKind::Dxcc => tr(key::AWARDS_COL_ENTITY, lang),
+        GridKind::Zone => tr(key::AWARDS_COL_ZONE, lang),
+    };
+    let label_of = |entity: &str| match kind {
+        GridKind::Dxcc => entity_label(names, entity),
+        GridKind::Zone => format!("Z{entity:0>2}"),
+    };
+    let all_bands: Vec<String> = grid.bands.iter().map(ToString::to_string).collect();
+    ui.push_id(salt, |ui| {
+        egui_extras::TableBuilder::new(ui)
+            .striped(true)
+            .max_scroll_height(300.0)
+            .cell_layout(egui::Layout::centered_and_justified(
+                egui::Direction::LeftToRight,
+            ))
+            .column(egui_extras::Column::auto().at_least(160.0))
+            .columns(egui_extras::Column::exact(40.0), grid.bands.len())
+            .column(egui_extras::Column::exact(56.0))
+            .header(20.0, |mut header| {
+                header.col(|ui| {
+                    ui.label(egui::RichText::new(entity_header).strong());
+                });
+                for band in &grid.bands {
+                    header.col(|ui| {
+                        ui.label(egui::RichText::new(*band).strong().color(palette.accent));
+                    });
+                }
+                header.col(|ui| {
+                    ui.label(egui::RichText::new(tr(key::AWARDS_COL_TOTAL, lang)).strong());
+                });
+            })
+            .body(|body| {
+                body.rows(20.0, grid.rows.len(), |mut row| {
+                    let index = row.index();
+                    let Some(item) = grid.rows.get(index) else {
+                        return;
+                    };
+                    let label = label_of(&item.entity);
+                    let entity = award_entity(kind, &item.entity);
+                    row.col(|ui| {
+                        let response = ui.add(
+                            egui::Label::new(egui::RichText::new(label.as_str()).monospace())
+                                .truncate()
+                                .sense(egui::Sense::click()),
+                        );
+                        if response.clicked()
+                            && let Some(entity) = entity
+                        {
+                            clicked = Some((
+                                AwardCell {
+                                    entity,
+                                    bands: all_bands.clone(),
+                                    mode_class: None,
+                                    year: None,
+                                },
+                                label.clone(),
+                            ));
+                        }
+                    });
+                    for (column, band) in grid.bands.iter().enumerate() {
+                        row.col(|ui| {
+                            if status_cell(ui, grid.status(index, column, sponsor)).clicked()
+                                && let Some(entity) = entity
+                            {
+                                clicked = Some((
+                                    AwardCell {
+                                        entity,
+                                        bands: vec![(*band).to_string()],
+                                        mode_class: None,
+                                        year: None,
+                                    },
+                                    format!("{label} · {band}"),
+                                ));
+                            }
+                        });
+                    }
+                    row.col(|ui| {
+                        let total = item.total();
+                        ui.label(
+                            egui::RichText::new(format!("{} QSO", total.worked))
+                                .size(11.0)
+                                .color(palette.text_muted),
+                        );
+                    });
+                });
+            });
+    });
+    clicked
+}
+
+/// Otwiera leniwe szczegóły klikniętej komórki: filtr `LogIndex` w RAM (bez SQL).
+pub(crate) fn open_detail(app: &mut SpLogApp, clicked: Clicked) {
+    let Some((cell, title)) = clicked else {
+        return;
+    };
+    let ids = app
+        .log_index()
+        .map(|index| views::award_cell_ids(index, &cell))
+        .unwrap_or_default();
+    app.gui.windows.awards_detail = Some(crate::gui::state::windows::AwardDetail {
+        journal_id: app.active_journal.id.clone(),
+        title,
+        ids,
+        page: 0,
+    });
+}
+
+fn render_tab_challenge(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
+    let Some(views) = views_or_loading(app, ui, lang) else {
+        return;
+    };
+    render_sponsor_bar(app, ui, &views, lang);
+    let sponsor = selected_sponsor(app);
+    let (worked, confirmed) = views.challenge.slot_totals(sponsor);
+    ui.label(
+        Msg::new(key::AWARDS_BAND_SLOTS_SUMMARY)
+            .arg("worked", worked)
+            .arg("confirmed", confirmed)
+            .text(lang),
+    );
+    render_band_totals(ui, &views.challenge, sponsor, lang, None);
+    let names = entity_names(app);
+    let clicked = render_band_grid(
+        ui,
+        &views.challenge,
+        GridKind::Dxcc,
+        sponsor,
+        &names,
+        lang,
+        "awards_challenge",
+    );
+    open_detail(app, clicked);
+}
+
+fn render_tab_five_band_dxcc(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
+    let Some(views) = views_or_loading(app, ui, lang) else {
+        return;
+    };
+    render_sponsor_bar(app, ui, &views, lang);
+    let sponsor = selected_sponsor(app);
+    let grid = &views.five_band_dxcc;
+    let done = grid
+        .band_totals(sponsor)
+        .iter()
+        .filter(|(_, confirmed)| *confirmed >= views::FIVE_BAND_DXCC_TARGET)
+        .count();
+    ui.label(
+        Msg::new(key::AWARDS_FIVE_DXCC_SUMMARY)
+            .arg("target", views::FIVE_BAND_DXCC_TARGET)
+            .arg("done", done)
+            .text(lang),
+    );
+    render_band_totals(ui, grid, sponsor, lang, Some(views::FIVE_BAND_DXCC_TARGET));
+    let names = entity_names(app);
+    let clicked = render_band_grid(
+        ui,
+        grid,
+        GridKind::Dxcc,
+        sponsor,
+        &names,
+        lang,
+        "awards_five_band_dxcc",
+    );
+    open_detail(app, clicked);
+}
+
+fn render_tab_five_band_waz(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
+    let Some(views) = views_or_loading(app, ui, lang) else {
+        return;
+    };
+    render_sponsor_bar(app, ui, &views, lang);
+    let sponsor = selected_sponsor(app);
+    let grid = &views.five_band_waz;
+    let (worked, confirmed) = grid.slot_totals(sponsor);
+    ui.label(
+        Msg::new(key::AWARDS_FIVE_WAZ_SUMMARY)
+            .arg("confirmed", confirmed)
+            .arg("total", views::FIVE_BAND_WAZ_SLOTS)
+            .arg("worked", worked)
+            .text(lang),
+    );
+    render_band_totals(ui, grid, sponsor, lang, Some(40));
+    let clicked = render_band_grid(
+        ui,
+        grid,
+        GridKind::Zone,
+        sponsor,
+        &std::collections::HashMap::new(),
+        lang,
+        "awards_five_band_waz",
+    );
+    open_detail(app, clicked);
+}
+
+fn render_tab_marathon(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
+    let palette = ui.palette();
+    let Some(views) = views_or_loading(app, ui, lang) else {
+        return;
+    };
+    let Some(newest) = views.marathon.first().map(|m| m.year) else {
+        ui.add_space(12.0);
+        ui.label(
+            egui::RichText::new(tr(key::AWARDS_MARATHON_EMPTY, lang)).color(palette.text_muted),
+        );
+        return;
+    };
+    let mut year = app
+        .gui
+        .windows
+        .awards_marathon_year
+        .filter(|y| views.marathon.iter().any(|m| m.year == *y))
+        .unwrap_or(newest);
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(tr(key::AWARDS_MARATHON_YEAR, lang)).strong());
+        egui::ComboBox::from_id_salt("awards_marathon_year")
+            .selected_text(year.to_string())
+            .show_ui(ui, |ui| {
+                for m in &views.marathon {
+                    ui.selectable_value(&mut year, m.year, m.year.to_string());
+                }
+            });
+    });
+    app.gui.windows.awards_marathon_year = Some(year);
+    let Some(result) = views.marathon.iter().find(|m| m.year == year) else {
+        return;
+    };
+    ui.label(
+        egui::RichText::new(
+            Msg::new(key::AWARDS_MARATHON_SUMMARY)
+                .arg("dxcc", result.dxcc)
+                .arg("waz", result.waz)
+                .arg("score", result.score())
+                .text(lang),
+        )
+        .strong()
+        .size(13.0)
+        .color(palette.accent),
+    );
+    ui.add_space(4.0);
+    let names = entity_names(app);
+    let lists = views
+        .marathon_entities
+        .get(&year)
+        .cloned()
+        .unwrap_or_default();
+    let mut clicked: Clicked = None;
+    ui.columns(2, |columns| {
+        for (side, (column, (heading, entities, kind))) in columns
+            .iter_mut()
+            .zip([
+                (key::AWARDS_MARATHON_ENTITIES, &lists.dxcc, GridKind::Dxcc),
+                (key::AWARDS_MARATHON_ZONES, &lists.waz, GridKind::Zone),
+            ])
+            .enumerate()
+        {
+            column.label(
+                egui::RichText::new(Msg::new(heading).arg("year", year).text(lang)).strong(),
+            );
+            egui::ScrollArea::vertical()
+                .id_salt(("awards_marathon_list", side))
+                .max_height(260.0)
+                .show(column, |ui| {
+                    for entity in entities {
+                        let label = match kind {
+                            GridKind::Dxcc => entity_label(&names, entity),
+                            GridKind::Zone => format!("Z{entity:0>2}"),
+                        };
+                        let response = ui.add(
+                            egui::Label::new(egui::RichText::new(label.as_str()).monospace())
+                                .sense(egui::Sense::click()),
+                        );
+                        if response.clicked()
+                            && let Some(entity) = award_entity(kind, entity)
+                        {
+                            clicked = Some((
+                                AwardCell {
+                                    entity,
+                                    bands: Vec::new(),
+                                    mode_class: None,
+                                    year: Some(year),
+                                },
+                                format!("{label} · {year}"),
+                            ));
+                        }
+                    }
+                });
+        }
+    });
+    open_detail(app, clicked);
+}
+
+fn render_tab_entity_matrix(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
+    let palette = ui.palette();
+    let Some(views) = views_or_loading(app, ui, lang) else {
+        return;
+    };
+    render_sponsor_bar(app, ui, &views, lang);
+    let Some(first) = views.entity_modes.first() else {
+        ui.label(egui::RichText::new(tr(key::AWARDS_MATRIX_EMPTY, lang)).color(palette.text_muted));
+        return;
+    };
+    let sponsor = selected_sponsor(app);
+    let names = entity_names(app);
+    let mut selected = app
+        .gui
+        .windows
+        .awards_matrix_entity
+        .clone()
+        .filter(|e| views.entity_modes.iter().any(|row| row.entity == *e))
+        .unwrap_or_else(|| first.entity.clone());
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(tr(key::AWARDS_MATRIX_ENTITY, lang)).strong());
+        egui::ComboBox::from_id_salt("awards_matrix_entity")
+            .selected_text(entity_label(&names, &selected))
+            .width(260.0)
+            .show_ui(ui, |ui| {
+                for row in &views.entity_modes {
+                    ui.selectable_value(
+                        &mut selected,
+                        row.entity.clone(),
+                        entity_label(&names, &row.entity),
+                    );
+                }
+            });
+    });
+    app.gui.windows.awards_matrix_entity = Some(selected.clone());
+    let Some(row) = views.entity_modes.iter().find(|r| r.entity == selected) else {
+        return;
+    };
+    let label = entity_label(&names, &selected);
+    let entity = award_entity(GridKind::Dxcc, &selected);
+    let mut clicked: Clicked = None;
+    egui::Grid::new("awards_entity_matrix")
+        .striped(true)
+        .spacing([18.0, 4.0])
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(tr(key::AWARDS_COL_BAND, lang)).strong());
+            for mode in &MATRIX_MODES[..views::MODE_CLASSES] {
+                ui.label(egui::RichText::new(*mode).strong());
+            }
+            ui.end_row();
+            for (band_row, band) in views::MATRIX_BANDS.iter().enumerate() {
+                ui.label(egui::RichText::new(*band).strong().color(palette.accent));
+                for (class, mode) in MATRIX_MODES[..views::MODE_CLASSES].iter().enumerate() {
+                    let counters = row
+                        .cells
+                        .get(band_row)
+                        .map(|c| c[class])
+                        .unwrap_or_default();
+                    if status_cell(ui, SlotStatus::of(&counters, sponsor)).clicked()
+                        && let Some(entity) = entity
+                    {
+                        clicked = Some((
+                            AwardCell {
+                                entity,
+                                bands: vec![(*band).to_string()],
+                                mode_class: Some(class),
+                                year: None,
+                            },
+                            format!("{label} · {band} · {mode}"),
+                        ));
+                    }
+                }
+                ui.end_row();
+            }
+        });
+    open_detail(app, clicked);
+}
+
+/// Panel leniwych szczegółów: strona `id` (od najnowszego) czytana przez cache stron i pulę RO
+/// (`qsos_by_ids`, porcje `IN ≤ 200`).
+fn render_award_detail(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
+    let palette = ui.palette();
+    let journal = app.active_journal.id.clone();
+    if app
+        .gui
+        .windows
+        .awards_detail
+        .as_ref()
+        .is_some_and(|d| d.journal_id != journal)
+    {
+        app.gui.windows.awards_detail = None;
+    }
+    ui.separator();
+    let Some(detail) = app.gui.windows.awards_detail.clone() else {
+        ui.label(egui::RichText::new(tr(key::AWARDS_DETAIL_HINT, lang)).color(palette.text_muted));
+        return;
+    };
+    let pages = views::detail_pages(detail.ids.len());
+    let mut page = detail.page.min(pages - 1);
+    let mut close = false;
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(
+                Msg::new(key::AWARDS_DETAIL_TITLE)
+                    .arg("title", &detail.title)
+                    .arg("count", detail.ids.len())
+                    .text(lang),
+            )
+            .strong()
+            .color(palette.accent),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button(tr(key::BTN_CLOSE, lang)).clicked() {
+                close = true;
+            }
+            if ui
+                .add_enabled(
+                    page + 1 < pages,
+                    egui::Button::new(tr(key::AWARDS_DETAIL_NEXT, lang)),
+                )
+                .clicked()
+            {
+                page += 1;
+            }
+            ui.label(
+                Msg::new(key::AWARDS_DETAIL_PAGE)
+                    .arg("page", page + 1)
+                    .arg("pages", pages)
+                    .text(lang),
+            );
+            if ui
+                .add_enabled(
+                    page > 0,
+                    egui::Button::new(tr(key::AWARDS_DETAIL_PREV, lang)),
+                )
+                .clicked()
+            {
+                page -= 1;
+            }
+        });
+    });
+    let ids = views::detail_page(&detail.ids, page).to_vec();
+    let rows = app.log_rows_by_id(&ids);
+    let sponsor = selected_sponsor(app);
+    let mut missing = false;
+    egui::ScrollArea::vertical()
+        .id_salt("awards_detail_scroll")
+        .max_height(200.0)
+        .show(ui, |ui| {
+            egui::Grid::new("awards_detail_grid")
+                .striped(true)
+                .spacing([14.0, 2.0])
+                .show(ui, |ui| {
+                    for k in [
+                        key::AWARDS_COL_CALLSIGN,
+                        key::AWARDS_COL_QSO_DATE,
+                        key::AWARDS_COL_BAND,
+                        key::AWARDS_COL_MODE,
+                        key::AWARDS_COL_STATUS,
+                    ] {
+                        ui.label(
+                            egui::RichText::new(tr(k, lang))
+                                .strong()
+                                .color(palette.text_muted),
+                        );
+                    }
+                    ui.end_row();
+                    for id in &ids {
+                        let Some(q) = rows.get(id) else {
+                            missing = true;
+                            ui.label("…");
+                            ui.end_row();
+                            continue;
+                        };
+                        let c = crate::core::awards::Confirmations::of(q);
+                        let counters = crate::core::awards::Counters {
+                            worked: 1,
+                            paper: u32::from(c.paper),
+                            lotw: u32::from(c.lotw),
+                            eqsl: u32::from(c.eqsl),
+                        };
+                        ui.label(
+                            egui::RichText::new(q.callsign.as_str())
+                                .monospace()
+                                .strong(),
+                        );
+                        ui.label(q.qso_date.as_str());
+                        ui.label(q.band.as_str());
+                        ui.label(q.mode.as_str());
+                        if counters.confirmed(sponsor) {
+                            ui.colored_label(
+                                palette.success,
+                                tr(key::AWARDS_STATUS_CONFIRMED, lang),
+                            );
+                        } else {
+                            ui.colored_label(palette.warning, tr(key::AWARDS_STATUS_WORKED, lang));
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+    if missing {
+        ui.ctx().request_repaint();
+    }
+    if close {
+        app.gui.windows.awards_detail = None;
+    } else if let Some(detail) = app.gui.windows.awards_detail.as_mut() {
+        detail.page = page;
+    }
+}
+
+const MATRIX_BANDS: &[&str] = &views::MATRIX_BANDS;
 const MATRIX_MODES: &[&str] = &["CW", "SSB", "DIGI", "MIXED"];
 
 /// Worked and confirmed cells of the DXCC band/mode matrix plus QSOs per band.
@@ -913,14 +1707,9 @@ struct BandModeMatrix {
     band_counts: Vec<usize>,
 }
 
-/// Matrix column for a mode: 0 CW, 1 phone, 2 data.
+/// Matrix column for a mode: 0 CW, 1 phone, 2 data (`core::awards::views::mode_class`).
 fn mode_column(mode: &str) -> usize {
-    match mode.trim().to_ascii_uppercase().as_str() {
-        "CW" | "CW-R" | "PCW" => 0,
-        "SSB" | "USB" | "LSB" | "AM" | "FM" | "DV" | "DIGITALVOICE" | "C4FM" | "DMR" | "DSTAR"
-        | "FREEDV" => 1,
-        _ => 2,
-    }
+    views::mode_class(mode)
 }
 
 impl BandModeMatrix {

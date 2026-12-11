@@ -31,10 +31,7 @@ pub(super) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
             .button(icons::FOLDER.label(tr(key::MENU_JOURNAL_MGMT, lang)))
             .clicked()
         {
-            if let Ok(db) = app.services.log_db.lock() {
-                app.gui.dialogs.journal_dialog.reload(&db);
-            }
-            app.gui.dialogs.journal_dialog.is_open = true;
+            app.open_journal_manager();
             ui.close();
         }
         if ui

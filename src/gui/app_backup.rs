@@ -463,7 +463,7 @@ impl SpLogApp {
         if self.runtime.backup.storage.is_file() {
             self.online.interrupted_plans =
                 crate::gui::online_sync_upload::recover_upload_checkpoints_after_restart(
-                    &self.services.log_db,
+                    &self.services.db,
                     &mut self.online.online_sync_logs,
                     self.gui.appearance.language,
                 );

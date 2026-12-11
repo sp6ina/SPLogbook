@@ -3,6 +3,17 @@
 
 //! Window visibility and window-specific UI state.
 
+/// Leniwe szczegóły dyplomu (`v1.5.0` #6, 2.4): `id` QSO komórki albo wiersza widoku, od
+/// najnowszego; wiersze strony czyta pula RO po `id`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AwardDetail {
+    /// Dziennik, z którego pochodzą `id` (inny dziennik zamyka szczegóły).
+    pub journal_id: String,
+    pub title: String,
+    pub ids: Vec<i64>,
+    pub page: usize,
+}
+
 /// Visibility flags and transient state for secondary and floating windows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowState {
@@ -17,6 +28,13 @@ pub struct WindowState {
     pub awards_matrix_tab: usize,
     pub awards_other_subtab: usize,
     pub awards_other_search: String,
+    /// Polityka sponsora widoków 6B.2 (pozycja w `core::awards::views::SPONSORS`).
+    pub awards_sponsor: usize,
+    /// Rok CQ DX Marathon (`None` = najnowszy z QSO).
+    pub awards_marathon_year: Option<i64>,
+    /// Encja macierzy encja × pasmo × emisja (`None` = pierwsza).
+    pub awards_matrix_entity: Option<String>,
+    pub awards_detail: Option<AwardDetail>,
     pub show_quick_access_customizer: bool,
     pub show_status_bar_settings: bool,
     /// Otwarte okno personalizacji motywu z edytowanym kolorem.
@@ -41,6 +59,10 @@ impl Default for WindowState {
             awards_matrix_tab: 0,
             awards_other_subtab: 0,
             awards_other_search: String::new(),
+            awards_sponsor: 3,
+            awards_marathon_year: None,
+            awards_matrix_entity: None,
+            awards_detail: None,
             show_quick_access_customizer: false,
             show_status_bar_settings: false,
             theme_accent_draft: None,
@@ -70,6 +92,10 @@ mod tests {
         assert_eq!(ws.awards_matrix_tab, 0);
         assert_eq!(ws.awards_other_subtab, 0);
         assert_eq!(ws.awards_other_search, "");
+        assert_eq!(ws.awards_sponsor, 3, "ARRL+CQ");
+        assert_eq!(ws.awards_marathon_year, None);
+        assert_eq!(ws.awards_matrix_entity, None);
+        assert_eq!(ws.awards_detail, None);
         assert!(!ws.show_quick_access_customizer);
         assert!(!ws.show_column_settings);
         assert_eq!(ws.column_preset_name, "");

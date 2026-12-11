@@ -1,0 +1,442 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Mariusz Woźniak (SP6INA)
+
+//! Widoki dyplomów liczone z `agg_journal_slot` (`v1.5.0` #6, 6B.2, O10–O12): DXCC Challenge,
+//! 5BDXCC, 5BWAZ, CQ DX Marathon, macierz encja × pasmo × emisja i rozdział potwierdzeń per
+//! sponsor. [`AwardViews::load`] czyta liczniki jednym spójnym odczytem (pula RO `DbHandle`,
+//! wątek tła) i liczy wszystkie widoki raz; zmiana sponsora w GUI tylko przelicza status z
+//! zachowanych [`Counters`] (bez nowego zapytania).
+
+use super::{Counters, Sponsor};
+use crate::core::database::LogDatabase;
+use crate::core::database::award_slots::{AWARD_DXCC, AWARD_WAZ, AggSlot};
+use std::collections::BTreeMap;
+
+/// DXCC Challenge (O10): 10 pasm HF + 6 m, bez 60 m.
+pub const CHALLENGE_BANDS: [&str; 10] = [
+    "160m", "80m", "40m", "30m", "20m", "17m", "15m", "12m", "10m", "6m",
+];
+
+/// 5BDXCC i 5BWAZ: pięć klasycznych pasm.
+pub const FIVE_BANDS: [&str; 5] = ["80m", "40m", "20m", "15m", "10m"];
+
+/// Pasma macierzy encja × pasmo × emisja (jak macierz zakładki DXCC).
+pub const MATRIX_BANDS: [&str; 14] = [
+    "160m", "80m", "60m", "40m", "30m", "20m", "17m", "15m", "12m", "10m", "6m", "4m", "2m", "70cm",
+];
+
+/// Klasy emisji macierzy: CW, fonia, emisje cyfrowe.
+pub const MODE_CLASSES: usize = 3;
+
+/// Polityki sponsora w kolejności przełącznika GUI: Papier, LoTW, eQSL, ARRL+CQ, Dowolne.
+pub const SPONSORS: [Sponsor; 5] = [
+    Sponsor::Paper,
+    Sponsor::Lotw,
+    Sponsor::Eqsl,
+    Sponsor::ArrlCq,
+    Sponsor::Any,
+];
+
+/// Próg 5BDXCC: 100 potwierdzonych encji na każdym z pięciu pasm.
+pub const FIVE_BAND_DXCC_TARGET: usize = 100;
+/// Próg 5BWAZ: 40 stref × 5 pasm.
+pub const FIVE_BAND_WAZ_SLOTS: usize = 200;
+
+/// Klasa emisji: 0 CW, 1 fonia, 2 cyfrowe (wszystko poza CW i fonią).
+#[must_use]
+pub fn mode_class(mode: &str) -> usize {
+    match mode.trim().to_ascii_uppercase().as_str() {
+        "CW" | "CW-R" | "PCW" => 0,
+        "SSB" | "USB" | "LSB" | "AM" | "FM" | "DV" | "DIGITALVOICE" | "C4FM" | "DMR" | "DSTAR"
+        | "FREEDV" => 1,
+        _ => 2,
+    }
+}
+
+/// Pozycja pasma na liście `bands` (bez wielkości liter i białych znaków), `None` poza listą.
+#[must_use]
+pub fn band_position(bands: &[&str], band: &str) -> Option<usize> {
+    let band = band.trim();
+    bands.iter().position(|b| b.eq_ignore_ascii_case(band))
+}
+
+/// Status slotu według polityki sponsora.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SlotStatus {
+    #[default]
+    Needed,
+    Worked,
+    Confirmed,
+}
+
+impl SlotStatus {
+    /// Status z liczników slotu.
+    #[must_use]
+    pub fn of(counters: &Counters, sponsor: Sponsor) -> Self {
+        if counters.confirmed(sponsor) {
+            Self::Confirmed
+        } else if counters.worked > 0 {
+            Self::Worked
+        } else {
+            Self::Needed
+        }
+    }
+}
+
+fn add(into: &mut Counters, slot: &AggSlot) {
+    into.worked = into.worked.saturating_add(slot.worked);
+    into.paper = into.paper.saturating_add(slot.paper);
+    into.lotw = into.lotw.saturating_add(slot.lotw);
+    into.eqsl = into.eqsl.saturating_add(slot.eqsl);
+}
+
+fn merge(into: &mut Counters, other: &Counters) {
+    into.worked = into.worked.saturating_add(other.worked);
+    into.paper = into.paper.saturating_add(other.paper);
+    into.lotw = into.lotw.saturating_add(other.lotw);
+    into.eqsl = into.eqsl.saturating_add(other.eqsl);
+}
+
+/// Klucz sortowania encji: numerycznie (DXCC, strefy), potem tekstowo.
+fn entity_order(entity: &str) -> (u64, String) {
+    (
+        entity.trim().parse::<u64>().unwrap_or(u64::MAX),
+        entity.to_string(),
+    )
+}
+
+/// Wiersz siatki encja × pasmo: liczniki zsumowane po emisjach i latach.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GridRow {
+    pub entity: String,
+    pub cells: Vec<Counters>,
+}
+
+impl GridRow {
+    /// Liczniki encji ze wszystkich pasm siatki.
+    #[must_use]
+    pub fn total(&self) -> Counters {
+        let mut total = Counters::default();
+        for cell in &self.cells {
+            merge(&mut total, cell);
+        }
+        total
+    }
+}
+
+/// Siatka encja × pasmo (DXCC Challenge, 5BDXCC, 5BWAZ).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BandGrid {
+    pub bands: Vec<&'static str>,
+    pub rows: Vec<GridRow>,
+}
+
+impl BandGrid {
+    /// Siatka ze slotów: wiersz dla każdej encji z QSO na paśmie siatki oraz dla każdej encji z
+    /// `universe` (np. strefy 1–40 w 5BWAZ, także bez QSO).
+    #[must_use]
+    pub fn build(slots: &[AggSlot], bands: &[&'static str], universe: &[String]) -> Self {
+        let mut rows: BTreeMap<(u64, String), Vec<Counters>> = BTreeMap::new();
+        for entity in universe {
+            rows.entry(entity_order(entity))
+                .or_insert_with(|| vec![Counters::default(); bands.len()]);
+        }
+        for slot in slots {
+            let Some(column) = band_position(bands, &slot.band) else {
+                continue;
+            };
+            let cells = rows
+                .entry(entity_order(&slot.entity))
+                .or_insert_with(|| vec![Counters::default(); bands.len()]);
+            add(&mut cells[column], slot);
+        }
+        Self {
+            bands: bands.to_vec(),
+            rows: rows
+                .into_iter()
+                .map(|((_, entity), cells)| GridRow { entity, cells })
+                .collect(),
+        }
+    }
+
+    /// Status komórki (wiersz, kolumna pasma).
+    #[must_use]
+    pub fn status(&self, row: usize, column: usize, sponsor: Sponsor) -> SlotStatus {
+        self.rows
+            .get(row)
+            .and_then(|r| r.cells.get(column))
+            .map_or(SlotStatus::Needed, |c| SlotStatus::of(c, sponsor))
+    }
+
+    /// Sloty (encja, pasmo): zrobione i potwierdzone.
+    #[must_use]
+    pub fn slot_totals(&self, sponsor: Sponsor) -> (usize, usize) {
+        let cells = self.rows.iter().flat_map(|r| r.cells.iter());
+        let worked = cells.clone().filter(|c| c.worked > 0).count();
+        let confirmed = cells.filter(|c| c.confirmed(sponsor)).count();
+        (worked, confirmed)
+    }
+
+    /// Encje na każdym paśmie: (zrobione, potwierdzone).
+    #[must_use]
+    pub fn band_totals(&self, sponsor: Sponsor) -> Vec<(usize, usize)> {
+        (0..self.bands.len())
+            .map(|column| {
+                let cells = self.rows.iter().filter_map(|r| r.cells.get(column));
+                let worked = cells.clone().filter(|c| c.worked > 0).count();
+                let confirmed = cells.filter(|c| c.confirmed(sponsor)).count();
+                (worked, confirmed)
+            })
+            .collect()
+    }
+}
+
+/// Wiersz macierzy encja × pasmo × emisja: `[pasmo][klasa emisji]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntityModes {
+    pub entity: String,
+    pub cells: Vec<[Counters; MODE_CLASSES]>,
+}
+
+/// Rozdział potwierdzeń per sponsor: encje zrobione i potwierdzone według każdej polityki
+/// z [`SPONSORS`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SponsorBreakdown {
+    pub worked: usize,
+    pub confirmed: [usize; 5],
+}
+
+impl SponsorBreakdown {
+    /// Encje ze slotów (wszystkie pasma, emisje i lata).
+    #[must_use]
+    pub fn of(slots: &[AggSlot]) -> Self {
+        let mut entities: BTreeMap<&str, Counters> = BTreeMap::new();
+        for slot in slots {
+            add(entities.entry(slot.entity.as_str()).or_default(), slot);
+        }
+        let mut confirmed = [0usize; 5];
+        for (i, sponsor) in SPONSORS.iter().enumerate() {
+            confirmed[i] = entities.values().filter(|c| c.confirmed(*sponsor)).count();
+        }
+        Self {
+            worked: entities.values().filter(|c| c.worked > 0).count(),
+            confirmed,
+        }
+    }
+}
+
+/// CQ DX Marathon dla roku: różne encje DXCC i strefy CQ (tylko „zrobione”).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarathonYear {
+    pub year: i64,
+    pub dxcc: usize,
+    pub waz: usize,
+}
+
+impl MarathonYear {
+    /// Wynik Marathonu: encje + strefy.
+    #[must_use]
+    pub const fn score(&self) -> usize {
+        self.dxcc + self.waz
+    }
+}
+
+/// Wszystkie widoki 6B.2 dla dziennika, policzone raz z jednego odczytu liczników.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AwardViews {
+    pub challenge: BandGrid,
+    pub five_band_dxcc: BandGrid,
+    pub five_band_waz: BandGrid,
+    pub entity_modes: Vec<EntityModes>,
+    pub dxcc_breakdown: SponsorBreakdown,
+    pub waz_breakdown: SponsorBreakdown,
+    /// Od najnowszego roku.
+    pub marathon: Vec<MarathonYear>,
+    /// Encje DXCC i strefy CQ zrobione w każdym roku (lista do kliknięcia w Marathonie).
+    pub marathon_entities: BTreeMap<i64, MarathonEntities>,
+}
+
+/// Encje DXCC i strefy CQ zrobione w roku (posortowane numerycznie).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MarathonEntities {
+    pub dxcc: Vec<String>,
+    pub waz: Vec<String>,
+}
+
+fn marathon_entities(dxcc: &[AggSlot], waz: &[AggSlot]) -> BTreeMap<i64, MarathonEntities> {
+    type Entities = std::collections::BTreeSet<(u64, String)>;
+    let mut years: BTreeMap<i64, (Entities, Entities)> = BTreeMap::new();
+    for slot in dxcc.iter().filter(|s| s.worked > 0) {
+        years
+            .entry(slot.year)
+            .or_default()
+            .0
+            .insert(entity_order(&slot.entity));
+    }
+    for slot in waz.iter().filter(|s| s.worked > 0) {
+        years
+            .entry(slot.year)
+            .or_default()
+            .1
+            .insert(entity_order(&slot.entity));
+    }
+    let names = |set: Entities| set.into_iter().map(|(_, entity)| entity).collect();
+    years
+        .into_iter()
+        .map(|(year, (d, w))| {
+            (
+                year,
+                MarathonEntities {
+                    dxcc: names(d),
+                    waz: names(w),
+                },
+            )
+        })
+        .collect()
+}
+
+impl AwardViews {
+    /// Widoki ze slotów DXCC i WAZ oraz wyników Marathonu.
+    #[must_use]
+    pub fn from_slots(dxcc: &[AggSlot], waz: &[AggSlot], marathon: Vec<MarathonYear>) -> Self {
+        let zones: Vec<String> = (1..=40).map(|z: u32| z.to_string()).collect();
+        Self {
+            challenge: BandGrid::build(dxcc, &CHALLENGE_BANDS, &[]),
+            five_band_dxcc: BandGrid::build(dxcc, &FIVE_BANDS, &[]),
+            five_band_waz: BandGrid::build(waz, &FIVE_BANDS, &zones),
+            entity_modes: entity_modes(dxcc),
+            dxcc_breakdown: SponsorBreakdown::of(dxcc),
+            waz_breakdown: SponsorBreakdown::of(waz),
+            marathon,
+            marathon_entities: marathon_entities(dxcc, waz),
+        }
+    }
+
+    /// Odczyt liczników dziennika (jedna migawka) i policzenie widoków: sloty DXCC/WAZ po
+    /// kluczu głównym, lata i `COUNT(DISTINCT entity)` Marathonu dla każdego roku.
+    pub fn load(db: &LogDatabase, journal_id: &str) -> rusqlite::Result<Self> {
+        db.read_snapshot(|db| {
+            let dxcc = db.award_slots(journal_id, AWARD_DXCC)?;
+            let waz = db.award_slots(journal_id, AWARD_WAZ)?;
+            let mut years = db.award_years(journal_id, AWARD_DXCC)?;
+            years.extend(db.award_years(journal_id, AWARD_WAZ)?);
+            years.sort_unstable_by(|a, b| b.cmp(a));
+            years.dedup();
+            let marathon = years
+                .into_iter()
+                .map(|year| {
+                    Ok(MarathonYear {
+                        year,
+                        dxcc: db.marathon_count(journal_id, AWARD_DXCC, year)?,
+                        waz: db.marathon_count(journal_id, AWARD_WAZ, year)?,
+                    })
+                })
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(Self::from_slots(&dxcc, &waz, marathon))
+        })
+    }
+}
+
+/// Macierz encja × pasmo × emisja ze slotów DXCC (wiersze tylko dla encji z QSO na paśmie
+/// macierzy).
+#[must_use]
+pub fn entity_modes(slots: &[AggSlot]) -> Vec<EntityModes> {
+    let mut rows: BTreeMap<(u64, String), Vec<[Counters; MODE_CLASSES]>> = BTreeMap::new();
+    for slot in slots {
+        let Some(band) = band_position(&MATRIX_BANDS, &slot.band) else {
+            continue;
+        };
+        let cells = rows
+            .entry(entity_order(&slot.entity))
+            .or_insert_with(|| vec![[Counters::default(); MODE_CLASSES]; MATRIX_BANDS.len()]);
+        add(&mut cells[band][mode_class(&slot.mode)], slot);
+    }
+    rows.into_iter()
+        .map(|((_, entity), cells)| EntityModes { entity, cells })
+        .collect()
+}
+
+/// Encja komórki widoku dla leniwych szczegółów.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AwardEntity {
+    /// Numer DXCC.
+    Dxcc(u16),
+    /// Strefa CQ `1..=40`.
+    Zone(u8),
+}
+
+/// Komórka albo wiersz widoku dyplomu, którego QSO pokazują leniwe szczegóły (2.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AwardCell {
+    pub entity: AwardEntity,
+    /// Dopuszczalne pasma (bez wielkości liter); puste = każde pasmo.
+    pub bands: Vec<String>,
+    /// Klasa emisji ([`mode_class`]); `None` = każda.
+    pub mode_class: Option<usize>,
+    /// Rok z daty QSO (jak kolumna `year` liczników); `None` = każdy.
+    pub year: Option<i64>,
+}
+
+/// Wiersze na stronę leniwych szczegółów (strona czytana przez pulę RO po `id`).
+pub const DETAIL_PAGE: usize = 50;
+
+/// `id` QSO komórki, od najnowszego (porządek `LogIndex`) — filtr w RAM bez SQL; maski
+/// pasm i emisji liczone raz na wartość internera.
+#[must_use]
+pub fn award_cell_ids(index: &crate::core::log_index::LogIndex, cell: &AwardCell) -> Vec<i64> {
+    let interners = index.interners();
+    let band_ok = interners.band.matching(|band| {
+        cell.bands.is_empty()
+            || cell
+                .bands
+                .iter()
+                .any(|b| b.eq_ignore_ascii_case(band.trim()))
+    });
+    let mode_ok = interners.mode.matching(|mode| {
+        cell.mode_class
+            .is_none_or(|class| mode_class(mode) == class)
+    });
+    index
+        .entries()
+        .filter(|e| match cell.entity {
+            AwardEntity::Dxcc(code) => e.dxcc == code,
+            AwardEntity::Zone(zone) => e.cqz == zone,
+        })
+        .filter(|e| band_ok.get(usize::from(e.band)).copied().unwrap_or(false))
+        .filter(|e| mode_ok.get(usize::from(e.mode)).copied().unwrap_or(false))
+        .filter(|e| {
+            cell.year.is_none_or(|year| {
+                let date = crate::core::log_index::query::entry_date(index, e);
+                date.get(..4).and_then(|y| y.parse::<i64>().ok()) == Some(year)
+            })
+        })
+        .map(|e| e.id)
+        .collect()
+}
+
+/// Liczba stron szczegółów dla `len` QSO (co najmniej 1).
+#[must_use]
+pub const fn detail_pages(len: usize) -> usize {
+    if len == 0 {
+        1
+    } else {
+        len.div_ceil(DETAIL_PAGE)
+    }
+}
+
+/// `id` strony `page` (od 0) szczegółów; poza zakresem — pusto.
+#[must_use]
+pub fn detail_page(ids: &[i64], page: usize) -> &[i64] {
+    let start = page.saturating_mul(DETAIL_PAGE).min(ids.len());
+    let end = start.saturating_add(DETAIL_PAGE).min(ids.len());
+    &ids[start..end]
+}
+
+/// `id` członków dyplomu (lista `(chrono, id)` z `AwardsEngine`) od najnowszego — ten sam
+/// porządek co `LogIndex` (`chrono_utc DESC, id DESC`).
+#[must_use]
+pub fn members_newest_first(members: &[(i64, i64)]) -> Vec<i64> {
+    let mut sorted = members.to_vec();
+    sorted.sort_unstable_by(|a, b| b.cmp(a));
+    sorted.into_iter().map(|(_, id)| id).collect()
+}

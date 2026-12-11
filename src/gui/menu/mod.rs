@@ -231,10 +231,7 @@ fn render_toolbar_item(
                 .on_hover_text(tooltip)
                 .clicked()
             {
-                if let Ok(db) = app.services.log_db.lock() {
-                    app.gui.dialogs.journal_dialog.reload(&db);
-                }
-                app.gui.dialogs.journal_dialog.is_open = true;
+                app.open_journal_manager();
             }
         }
         ToolbarItem::Wsjtx => {

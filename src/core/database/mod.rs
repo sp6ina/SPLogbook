@@ -18,6 +18,7 @@
 use rusqlite::{Connection, Result};
 use std::path::Path;
 
+pub mod award_slots;
 pub mod delta;
 pub mod handle;
 pub mod journal_stream;
@@ -90,51 +91,15 @@ pub const READER_CACHE_KIB: i64 = -16_384;
 /// nie do `RssAnon`), w przeciwieństwie do `cache_size` na stercie.
 pub const MMAP_SIZE_BYTES: i64 = 256 * 1024 * 1024;
 
-/// Polityka `mmap` połączeń bazy (`v1.5.0` #6, O14 — pomiar wariantów przed decyzją OWNER).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MmapPolicy {
-    /// A: `mmap_size` 256 MiB na pisarzu i czytelnikach puli (stan od Bramki #4).
-    All,
-    /// B: 256 MiB tylko na pisarzu, czytelnicy `mmap_size = 0`.
-    WriterOnly,
-    /// C: `mmap_size = 0` wszędzie.
-    Off,
-}
-
-static MMAP_POLICY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-/// Ustawia politykę `mmap` dla połączeń otwieranych od teraz (domyślnie [`MmapPolicy::All`]).
-pub fn set_mmap_policy(policy: MmapPolicy) {
-    let value = match policy {
-        MmapPolicy::All => 0,
-        MmapPolicy::WriterOnly => 1,
-        MmapPolicy::Off => 2,
-    };
-    MMAP_POLICY.store(value, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Bieżąca polityka `mmap`.
-#[must_use]
-pub fn mmap_policy() -> MmapPolicy {
-    match MMAP_POLICY.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => MmapPolicy::WriterOnly,
-        2 => MmapPolicy::Off,
-        _ => MmapPolicy::All,
-    }
-}
-
-/// Ustawia `mmap_size` według polityki i roli połączenia; loguje, gdy SQLite przyjął mniej
-/// (np. 0 na platformie bez `mmap`).
-fn apply_mmap(conn: &Connection, writer: bool) {
-    let wanted = match (mmap_policy(), writer) {
-        (MmapPolicy::All, _) | (MmapPolicy::WriterOnly, true) => MMAP_SIZE_BYTES,
-        _ => 0,
-    };
-    match conn.query_row(&format!("PRAGMA mmap_size = {wanted}"), [], |r| {
+/// Ustawia `mmap_size` i loguje, gdy SQLite przyjął mniej (np. 0 na platformie bez `mmap`).
+/// Wariant A decyzji O14 (`v1.5.0` #6, OWNER 2026-12-11): 256 MiB na pisarzu i na każdym
+/// czytelniku puli — najniższy szczyt `RssAnon` i najlepsze czasy (pomiar 6B.1).
+fn apply_mmap(conn: &Connection) {
+    match conn.query_row(&format!("PRAGMA mmap_size = {MMAP_SIZE_BYTES}"), [], |r| {
         r.get::<_, i64>(0)
     }) {
-        Ok(granted) if granted >= wanted => {}
-        Ok(granted) => log::warn!("mmap_size: requested {wanted} B, granted {granted} B"),
+        Ok(granted) if granted >= MMAP_SIZE_BYTES => {}
+        Ok(granted) => log::warn!("mmap_size: requested {MMAP_SIZE_BYTES} B, granted {granted} B"),
         Err(e) => log::warn!("mmap_size: {e}"),
     }
 }
@@ -274,7 +239,7 @@ impl LogDatabase {
         conn.pragma_update(None, "query_only", true)?;
         // O12: mniejszy cache czytelnika (16 MiB), wspólne strony pliku przez `mmap`.
         conn.pragma_update(None, "cache_size", READER_CACHE_KIB)?;
-        apply_mmap(&conn, false);
+        apply_mmap(&conn);
         let version = Self::probe_schema_version(&conn)?;
         if version != LATEST_SCHEMA_VERSION {
             return Err(rusqlite::Error::SqliteFailure(
@@ -346,7 +311,7 @@ impl LogDatabase {
             .conn
             .pragma_update(None, "cache_size", WRITER_CACHE_KIB);
         if self.file_path().is_some() {
-            apply_mmap(&self.conn, true);
+            apply_mmap(&self.conn);
         }
         let _ = self
             .conn

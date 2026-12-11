@@ -159,13 +159,13 @@ pub(crate) fn build_plan(
     policy: SelectionPolicy,
 ) -> Result<UploadPlan, UploadStartError> {
     let journal_id = JournalId::new(&app.active_journal.id).map_err(UploadStartError::Plan)?;
+    // `v1.5.0` #6 (O13): kandydaci z puli RO `DbHandle` (bez blokady pisarza w wątku UI).
     let records = {
-        let db = app
-            .services
-            .log_db
-            .lock()
-            .map_err(|_| UploadStartError::Database)?;
-        db.select_upload_candidates_for_journal(&journal_id, target)
+        let journal = journal_id.clone();
+        app.services
+            .db
+            .read_blocking(move |db| Ok(db.select_upload_candidates_for_journal(&journal, target)))
+            .map_err(|_| UploadStartError::Database)?
             .map_err(|_| UploadStartError::Database)?
     };
 
@@ -222,13 +222,17 @@ fn open_checkpoint(
     app: &SpLogApp,
     plan: &UploadPlan,
 ) -> Result<BatchCheckpointSet, UploadStartError> {
-    let db = app
-        .services
-        .log_db
-        .lock()
-        .map_err(|_| UploadStartError::Database)?;
-    db.open_or_create_upload_checkpoint(plan)
+    let plan = plan.clone();
+    app.services
+        .db
+        .write_blocking(move |db| Ok(db.open_or_create_upload_checkpoint(&plan)))
+        .map_err(|_| UploadStartError::Database)?
         .map_err(UploadStartError::Checkpoint)
+}
+
+/// Błąd uchwytu bazy jako błąd checkpointu (komunikat dla operatora).
+fn handle_error(error: &crate::core::database::DbError) -> CheckpointError {
+    CheckpointError::Database(error.to_string())
 }
 
 /// Uruchamia wysyłkę zmaterializowanego planu.
@@ -908,24 +912,19 @@ pub(crate) fn start_upload(
 ///
 /// Zwraca plany przerwane przed końcem (F-07), które operator może wznowić albo odrzucić.
 pub(crate) fn recover_upload_checkpoints_after_restart(
-    log_db: &SharedLog,
+    db: &crate::core::database::DbHandle,
     logs: &mut Vec<String>,
     lang: Language,
 ) -> Vec<InterruptedUploadPlan> {
     let now = crate::cloud::scheduler::now_unix();
-    let reports = {
-        let Ok(db) = log_db.lock() else {
-            log::error!(
-                "F-20R: baza danych niedostepna - nie mozna odtworzyc checkpointow uploadu"
-            );
+    let recovered = db
+        .write_blocking(move |db| Ok(db.recover_upload_checkpoints(now)))
+        .unwrap_or_else(|error| Err(handle_error(&error)));
+    let reports = match recovered {
+        Ok(reports) => reports,
+        Err(error) => {
+            log::error!("F-20R: recovery checkpointow uploadu nie powiodlo sie: {error}");
             return Vec::new();
-        };
-        match db.recover_upload_checkpoints(now) {
-            Ok(reports) => reports,
-            Err(error) => {
-                log::error!("F-20R: recovery checkpointow uploadu nie powiodlo sie: {error}");
-                return Vec::new();
-            }
         }
     };
     for report in reports {
@@ -957,7 +956,7 @@ pub(crate) fn recover_upload_checkpoints_after_restart(
             logs.push(message);
         }
     }
-    let interrupted = load_interrupted_plans(log_db);
+    let interrupted = load_interrupted_plans(db);
     if !interrupted.is_empty() {
         let message = Msg::new(key::SYNC_INTERRUPTED_FOUND)
             .arg("count", interrupted.len())
@@ -969,20 +968,18 @@ pub(crate) fn recover_upload_checkpoints_after_restart(
 }
 
 /// Przerwane plany z bazy (F-07); błąd bazy daje pustą listę i wpis w logu.
-fn load_interrupted_plans(log_db: &SharedLog) -> Vec<InterruptedUploadPlan> {
-    let Ok(db) = log_db.lock() else {
-        log::error!("F-07: baza danych niedostepna - brak listy przerwanych wysylek");
-        return Vec::new();
-    };
-    db.interrupted_upload_plans().unwrap_or_else(|error| {
-        log::error!("F-07: lista przerwanych wysylek niedostepna: {error}");
-        Vec::new()
-    })
+fn load_interrupted_plans(db: &crate::core::database::DbHandle) -> Vec<InterruptedUploadPlan> {
+    db.read_blocking(|db| Ok(db.interrupted_upload_plans()))
+        .unwrap_or_else(|error| Err(handle_error(&error)))
+        .unwrap_or_else(|error| {
+            log::error!("F-07: lista przerwanych wysylek niedostepna: {error}");
+            Vec::new()
+        })
 }
 
 /// Odświeża listę przerwanych planów w oknie Online Sync (F-07).
 pub(crate) fn refresh_interrupted_plans(app: &mut SpLogApp) {
-    app.online.interrupted_plans = load_interrupted_plans(&app.services.log_db);
+    app.online.interrupted_plans = load_interrupted_plans(&app.services.db);
     let listed = |id: &String| {
         app.online
             .interrupted_plans
@@ -998,12 +995,12 @@ pub(crate) fn refresh_interrupted_plans(app: &mut SpLogApp) {
 /// paczki, które jeszcze nie poszły. Paczki zakończone nie są wysyłane ponownie, a paczki
 /// o niepewnym wyniku są pomijane (decyzję podejmuje [`execute_plan`] ze stanu trwałego).
 pub(crate) fn resume_interrupted_plan(app: &mut SpLogApp, plan_id: &str, lang: Language) {
-    let restored = match app.services.log_db.lock() {
-        Ok(db) => db.restore_interrupted_upload_plan(plan_id),
-        Err(_) => Err(CheckpointError::Database(
-            "database unavailable".to_string(),
-        )),
-    };
+    let id = plan_id.to_string();
+    let restored = app
+        .services
+        .db
+        .write_blocking(move |db| Ok(db.restore_interrupted_upload_plan(&id)))
+        .unwrap_or_else(|error| Err(handle_error(&error)));
     match restored {
         Ok((plan, _checkpoint)) => {
             let target = plan.target();
@@ -1056,12 +1053,12 @@ pub(crate) fn discard_interrupted_plan(app: &mut SpLogApp, plan_id: &str, lang: 
         );
         return;
     }
-    let cancelled = match app.services.log_db.lock() {
-        Ok(db) => db.cancel_upload_plan(plan_id, checkpoint_now()),
-        Err(_) => Err(CheckpointError::Database(
-            "database unavailable".to_string(),
-        )),
-    };
+    let (id, now) = (plan_id.to_string(), checkpoint_now());
+    let cancelled = app
+        .services
+        .db
+        .write_blocking(move |db| Ok(db.cancel_upload_plan(&id, now)))
+        .unwrap_or_else(|error| Err(handle_error(&error)));
     let message = match cancelled {
         Ok(plan) => Msg::new(key::SYNC_PLAN_DISCARDED)
             .arg("service", plan.target.label())

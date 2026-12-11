@@ -31,9 +31,21 @@ fn lock_db(db: &std::sync::Mutex<LogDatabase>) -> std::sync::MutexGuard<'_, LogD
 impl JournalManagerDialog {
     pub fn reload(&mut self, db: &LogDatabase) {
         if let Ok(list) = db.get_all_journals() {
-            self.journals = list;
-            self.selected_index = self.journals.iter().position(|j| j.is_default).unwrap_or(0);
+            self.set_journals(list);
         }
+    }
+
+    /// Lista dzienników z puli RO `DbHandle` (`v1.5.0` #6, O13) — bez blokady pisarza.
+    pub fn reload_from(&mut self, db: &crate::core::database::DbHandle) {
+        match db.read_blocking(LogDatabase::get_all_journals) {
+            Ok(list) => self.set_journals(list),
+            Err(e) => log::warn!("the journal list could not be read: {e}"),
+        }
+    }
+
+    fn set_journals(&mut self, list: Vec<Journal>) {
+        self.journals = list;
+        self.selected_index = self.journals.iter().position(|j| j.is_default).unwrap_or(0);
     }
 
     /// Rysuje okno; baza jest blokowana tylko na czas pojedynczej operacji (H-12).

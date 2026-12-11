@@ -348,10 +348,7 @@ pub(crate) const COMMANDS: &[Command] = &[
         label_key: key::MENU_JOURNAL_MGMT,
         keywords: "journal logbook manage",
         run: |app| {
-            if let Ok(db) = app.services.log_db.lock() {
-                app.gui.dialogs.journal_dialog.reload(&db);
-            }
-            app.gui.dialogs.journal_dialog.is_open = true;
+            app.open_journal_manager();
         },
     },
     Command {

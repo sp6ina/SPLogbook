@@ -4,7 +4,7 @@ Single source of truth for verified test counters and dependency-audit state. Co
 only here; every other document links to this file. Never update a counter without a real
 measurement, and always record the measurement date.
 
-**Data pomiaru:** 2026-12-10 (ostatni pomiar: `v1.5.0` Bramka `#6` podbramka `6B.1` na gałęzi `dev/1.5.0` — rdzeń `QsoDelta`/`DeltaHub`, `qso_history` w transakcji pisarza, `AwardsEngine` na licznikach, ingest bez pełnych odczytów dziennika; wcześniej tego dnia `5B.2` — GUI na `LogIndex`, start „okno najpierw” (worker `log-load`), eksporty strumieniowe przez pulę RO, strażnik zakazu pełnego dziennika w `src/gui/**`; wcześniej tego dnia 5B.1 (rdzeń `LogIndex`) i Bramki `#1` (D-10), `#2` (D-29), `#3` (`DbHandle`) i `#4` (Migracja 12); pełny przebieg bez filtra, `--locked --no-fail-fast`; poprzednio 2026-12-09, Bramka `#0`)
+**Data pomiaru:** 2026-12-11 (ostatni pomiar: `v1.5.0` Bramka `#6` podbramka `6B.2` na gałęzi `dev/1.5.0` — widoki DXCC Challenge / 5BDXCC / 5BWAZ / CQ DX Marathon / macierz z `agg_journal_slot`, leniwe szczegóły, odczyty okna dzienników i `online_sync_upload` przez `DbHandle`, deterministyczny test astronomii; 2026-12-10 `6B.1` — rdzeń `QsoDelta`/`DeltaHub`, `qso_history` w transakcji pisarza, `AwardsEngine` na licznikach, ingest bez pełnych odczytów dziennika; wcześniej tego dnia `5B.2` — GUI na `LogIndex`, start „okno najpierw” (worker `log-load`), eksporty strumieniowe przez pulę RO, strażnik zakazu pełnego dziennika w `src/gui/**`; wcześniej tego dnia 5B.1 (rdzeń `LogIndex`) i Bramki `#1` (D-10), `#2` (D-29), `#3` (`DbHandle`) i `#4` (Migracja 12); pełny przebieg bez filtra, `--locked --no-fail-fast`; poprzednio 2026-12-09, Bramka `#0`)
 **Środowisko:** Fedora Linux x86_64, `rustc 1.99.0`, `cargo 1.99.0`
 **HEAD pomiaru:** commit zawierający ten plik (`git log -1 --format=%H`)
 
@@ -31,10 +31,10 @@ cargo +1.99.0 test --locked --workspace --all-targets --no-fail-fast
 
 | Metric | Value |
 |---|---|
-| TOTAL REGISTERED TESTS: | 4550 |
-| TOTAL EXECUTED TESTS: | 4539 |
-| TOTAL PASSED TESTS: | 4538 |
-| TOTAL FAILED TESTS: | 1 (`core::astronomy::tests::test_lunar_coordinates` — zależny od zegara, patrz niżej) |
+| TOTAL REGISTERED TESTS: | 4560 |
+| TOTAL EXECUTED TESTS: | 4549 |
+| TOTAL PASSED TESTS: | 4549 |
+| TOTAL FAILED TESTS: | 0 |
 | TOTAL IGNORED TESTS: | 11 |
 | HIL IGNORED TESTS: | 10 |
 | MANUAL TOOL IGNORED TESTS: | 1 |
@@ -47,22 +47,21 @@ all 34 tests in `windows_helper_test`). On interactive Windows sandboxes where
 `windows_helper_test::powershell_real_execution_full_cycle_success` can block on a Windows security
 prompt, that single test may still be skipped locally (`filtered <= 1`); CI never filters it.
 
-**Znany błąd zależny od zegara (2026-12-10, poza zakresem `6B.1`):**
-`core::astronomy::tests::test_lunar_coordinates` liczy pozycję Księżyca dla `Timestamp::now()` i
-wymaga odległości `<= 410 000 km`; w pobliżu apogeum (z Księżycem pod horyzontem) model
-topocentryczny daje więcej, więc test pada zależnie od chwili uruchomienia. `src/core/astronomy.rs`
-jest niezmieniony od `e0867c9`; test przechodził wcześniej tego samego dnia. Nie jest to regresja
-żadnej bramki `v1.5.0`; poprawka (stała chwila testu albo poprawny zakres) wymaga osobnej bramki.
+**Test zależny od zegara — naprawiony 2026-12-11 (`cc5875f`):**
+`core::astronomy::tests::test_lunar_coordinates` używał `Timestamp::now()` i granicy 410 000 km,
+a `calculate_eme` liczy odległość topocentryczną (do ~413 100 km w apogeum z Księżycem pod
+horyzontem). Test liczy teraz dla stałych chwil UTC (perygeum 2016-11-14, apogeum 2019-09-13,
+chwila regresji 2026-12-10) z granicami fizycznymi; drugi test przegląda rok 2026 co 6 h.
 
 ## 3. Per-suite counters
 
 | Suite | Value |
 |---|---|
 | `security_guard` (incl. `chrono_replacement_*`, `f20r4_*`, `p1_f21_*`, F-18/eQSL/F-06 rules, ADR-72 release guards, D-36 crash/symbol guards, `v1.5.0` gate `#0` hygiene guards, `v1.5.0` gate `#1` D-10 health-proof compatibility guard, `v1.5.0` gate `#3` `DbHandle` queue limits and read-only pool, `v1.5.0` gate `#4` Migration 12 pragmas/FTS suspension/free space) | 228 / 228 |
-| `architecture_guard` (`.lock()` ratchet GUI 64 / `log_db` 16, D-29 module boundaries with an empty exception list, `DbHandle` owns the log in api/sync/ingest, no `get_all_qsos_for_journal` in `src/gui/**` except the named `legacy_journal_rows` adapter, no full journal read in `src/core/ingest/**` (`v1.5.0` #6), D-35 no-new-C) | 24 / 24 |
+| `architecture_guard` (`.lock()` ratchet GUI 54 / `log_db` 6, D-29 module boundaries with an empty exception list, `DbHandle` owns the log in api/sync/ingest, no `get_all_qsos_for_journal` in `src/gui/**` except the named `legacy_journal_rows` adapter, no full journal read in `src/core/ingest/**` (`v1.5.0` #6), D-35 no-new-C) | 24 / 24 |
 | `p1_f20_upload_selection` | 29 / 29 |
 | `p1_f20r_recovery` / `p1_f20r_sent_dates` / `p1_f20r_credential_safety` | 31 / 31, 21 / 21, 14 / 14 |
-| library unit tests (`--lib`) | 3110 executed / 3109 passed / 1 failed (`test_lunar_coordinates`, clock-dependent; +1 manual `#[ignore]` symbolizer helper; 3111 registered; incl. 9 `core::awards::delta_tests` (deltas = full rebuild, legacy-engine oracle — 50k opt-in with `SPLOG_RUN_AWARDS_ORACLE=1`, rebuild race/overflow, `qso_history` atomicity and retention); incl. the opt-in Migration 12 measurement fixture, skipped without `SPLOG_RUN_M12_MIGRATION_PERF=1`) |
+| library unit tests (`--lib`) | 3120 executed / 3120 passed (+1 manual `#[ignore]` symbolizer helper; 3121 registered; incl. 7 `core::awards::views_tests` (6B.2 views vs hand-counted values and the full-record oracle, lazy details vs oracle, `IN ≤ 200` pages), 2 deterministic lunar tests, 9 `core::awards::delta_tests` (deltas = full rebuild, legacy-engine oracle — 50k opt-in with `SPLOG_RUN_AWARDS_ORACLE=1`, rebuild race/overflow, `qso_history` atomicity and retention); incl. the opt-in Migration 12 measurement fixture, skipped without `SPLOG_RUN_M12_MIGRATION_PERF=1`) |
 | `log_index_differential` (`v1.5.0` gate `#5` 5B.1: legacy `Vec` view vs `LogIndex`; 50k/200k and memory opt-in with `SPLOG_RUN_LOG_INDEX_DIFF=1`) | 3 / 3 |
 | `p1_f21_cabrillo_export` | 9 / 9 |
 | `p1_f19_award_references` | 51 / 51 |

@@ -6,6 +6,9 @@ mod delta_tests;
 #[cfg(test)]
 mod legacy_oracle;
 pub mod sink;
+pub mod views;
+#[cfg(test)]
+mod views_tests;
 
 use crate::core::qso::QsoRecord;
 use serde::{Deserialize, Serialize};

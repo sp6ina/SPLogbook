@@ -187,6 +187,10 @@ fn plan_rules() -> Vec<PlanRule> {
         rule("contest session window", journal_stream::chrono_window_sql(), chrono, false),
         rule("contest session null chrono", journal_stream::chrono_null_sql(), chrono, false),
         rule("journal extra fields", journal_stream::JOURNAL_EXTRAS_SQL.to_string(), "idx_qso_journal", true),
+        // 13. 6B.2: widoki dyplomów z `agg_journal_slot` (Challenge, 5B, macierz, Marathon).
+        rule("award view slots", crate::core::database::award_slots::AWARD_SLOTS_SQL.to_string(), "PRIMARY KEY", false),
+        rule("award view years", crate::core::database::award_slots::AWARD_YEARS_SQL.to_string(), "PRIMARY KEY", true),
+        rule("marathon distinct entities", crate::core::database::award_slots::MARATHON_SQL.to_string(), "PRIMARY KEY", true),
     ]
 }
 

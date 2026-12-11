@@ -663,4 +663,13 @@ impl SpLogApp {
     pub fn log_index(&self) -> Option<&LogIndex> {
         self.log.index.as_ref()
     }
+
+    /// Otwiera okno dzienników z listą czytaną przez pulę RO (`v1.5.0` #6, O13).
+    pub(crate) fn open_journal_manager(&mut self) {
+        self.gui
+            .dialogs
+            .journal_dialog
+            .reload_from(&self.services.db);
+        self.gui.dialogs.journal_dialog.is_open = true;
+    }
 }

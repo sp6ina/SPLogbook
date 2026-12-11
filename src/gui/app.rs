@@ -150,11 +150,11 @@ fn resolve_font_path(family: &str) -> Option<std::path::PathBuf> {
 /// Active journal only. The rows and their numbers come from the single full load in
 /// `rebuild_awards_full` at the end of `build` (STAGE-V141 #2, P-03): the former preload of
 /// 100 rows and a separate numbering query over the whole journal were always discarded.
-fn fetch_initial_journal(log_db: &std::sync::Mutex<crate::core::database::LogDatabase>) -> Journal {
-    let db = log_db
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match db.get_active_journal() {
+///
+/// `v1.5.0` #6 (O13): czytane przez `DbHandle` (pula RO dla bazy plikowej) zaraz po jego
+/// utworzeniu, bez blokady połączenia piszącego.
+fn fetch_initial_journal(db: &crate::core::database::DbHandle) -> Journal {
+    match db.read_blocking(crate::core::database::LogDatabase::get_active_journal) {
         Ok(journal) => journal,
         Err(e) => {
             log::error!("Failed to fetch active logbook: {e}");
@@ -203,8 +203,6 @@ impl SpLogApp {
     }
 
     pub fn build(mut init: AppInit, deps: AppDeps) -> Self {
-        let active_journal = fetch_initial_journal(&deps.log_db);
-
         if crate::cluster::telnet::is_dead_legacy_cluster_host(&init.config.cluster_host) {
             init.config.cluster_host = "dxcluster.pl".to_string();
             init.config.cluster_port = 8000;
@@ -232,6 +230,7 @@ impl SpLogApp {
         let event_bus_rx = event_bus.subscribe();
         // `v1.5.0` #3: jedyny pisarz SQLite w procesie — połączenie z `main` za `DbHandle`.
         let db = crate::core::database::DbHandle::new(deps.log_db.clone());
+        let active_journal = fetch_initial_journal(&db);
         let qso_ingestor = crate::core::ingest::QsoIngestor::new(
             db.clone(),
             awards_engine.clone(),
@@ -345,7 +344,7 @@ impl SpLogApp {
         // przerwane przed końcem trafiają na listę wznowień (F-07).
         app.online.interrupted_plans =
             crate::gui::online_sync_upload::recover_upload_checkpoints_after_restart(
-                &app.services.log_db,
+                &app.services.db,
                 &mut app.online.online_sync_logs,
                 app.gui.appearance.language,
             );

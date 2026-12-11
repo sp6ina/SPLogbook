@@ -642,18 +642,6 @@ fn memory_snapshot(window_peak: u64) -> Value {
     })
 }
 
-/// Wariant `mmap` procesu dziecka (O14): `A` (wszystkie połączenia), `B` (tylko pisarz),
-/// `C` (bez `mmap`).
-const MMAP_ENV: &str = "SPLOG_PERF_MMAP";
-
-fn mmap_variant() -> &'static str {
-    match std::env::var(MMAP_ENV).as_deref() {
-        Ok("B") => "B",
-        Ok("C") => "C",
-        _ => "A",
-    }
-}
-
 #[cfg(windows)]
 mod win {
     #[repr(C)]
@@ -891,12 +879,6 @@ fn nth_id(app: &SpLogApp, position: usize) -> i64 {
 fn run_child() -> Value {
     let mem_sampler = AnonSampler::start();
     let mut memory_by_scenario = Map::new();
-    let variant = mmap_variant();
-    splogbook::core::database::set_mmap_policy(match variant {
-        "B" => splogbook::core::database::MmapPolicy::WriterOnly,
-        "C" => splogbook::core::database::MmapPolicy::Off,
-        _ => splogbook::core::database::MmapPolicy::All,
-    });
     let cpu_request = requested_cpu_list();
     let effective_cpus = enforce_cpu_limit(cpu_request.as_deref());
 
@@ -1450,7 +1432,6 @@ fn run_child() -> Value {
         },
         "log_index_bytes": log_index_bytes,
         "awards_bytes": awards_bytes,
-        "mmap_variant": variant,
         "rss_anon_peak_bytes": rss_anon_peak,
         "memory_by_scenario": memory_by_scenario,
         "memory_detail_end": memory_snapshot(0),
@@ -1568,7 +1549,6 @@ fn spawn_child(
     ref_dir: &Path,
     out: &Path,
     cpu_list: Option<&[usize]>,
-    mmap: &str,
 ) -> u128 {
     let exe = std::env::current_exe().expect("PERF FAIL-CLOSED: current exe");
     let profile = root.join("profile");
@@ -1603,7 +1583,6 @@ fn spawn_child(
     };
 
     cmd.env(CHILD_ENV, "1")
-        .env(MMAP_ENV, mmap)
         .env(CHILD_DB_ENV, run_db)
         .env(CHILD_REF_ENV, ref_dir)
         .env(CHILD_OUT_ENV, out)
@@ -1879,44 +1858,6 @@ fn o2_exit_criteria(qso_count: usize, summary: &Value) -> Value {
     Value::Array(out)
 }
 
-/// Tabela porównawcza wariantów `mmap` (O14): mediany kluczowych metryk na wariant.
-fn mmap_comparison(variants: &Map<String, Value>) -> Value {
-    let metrics: [(&str, &str, Option<&str>); 14] = [
-        ("vm_hwm_end_mb", "vm_hwm_end_mb", None),
-        ("rss_file_end_mb", "rss_file_end_mb", None),
-        ("rss_anon_after_start_mb", "private_after_start_mb", None),
-        ("rss_anon_peak_mb", "rss_anon_peak_mb", None),
-        ("first_frame_ms", "spawn_to_first_frame_ms", None),
-        ("log_ready_ms", "spawn_to_ready_ms", None),
-        ("full_ready_ms", "spawn_to_awards_ready_ms", None),
-        ("save_qso_p50_ms", "log_qso_action", Some("p50_ms")),
-        ("edit_qso_p50_ms", "edit_qso_action", Some("p50_ms")),
-        ("delete_qso_p50_ms", "delete_qso_action", Some("p50_ms")),
-        ("fts_first_page_ms", "fts_first_page_ms", None),
-        (
-            "filter_result_p50_ms",
-            "filter_result_latency",
-            Some("p50_ms"),
-        ),
-        ("export_adif_full_ms", "export_adif_full_ms", None),
-        ("frame_p99_scroll_ms", "scroll_wheel", Some("p99_ms")),
-    ];
-    let mut table = Map::new();
-    for (name, key, nested) in metrics {
-        let mut row = Map::new();
-        for (variant, report) in variants {
-            let summary = &report["summary"];
-            let value = match nested {
-                Some(field) => nested_median(summary, key, field),
-                None => summary_median(summary, key),
-            };
-            row.insert(variant.clone(), json!(round3(value)));
-        }
-        table.insert(name.to_string(), Value::Object(row));
-    }
-    Value::Object(table)
-}
-
 /// Adds MB fields and the spawn-to-first-frame figure to a child result.
 fn enrich_child(mut result: Value, spawned_at: u128) -> Value {
     for (src, dst) in [
@@ -1995,13 +1936,6 @@ fn perf_v141_gui_data_baseline_e2e() {
     }
 
     let sizes = parse_sizes();
-    let variants: Vec<String> = std::env::var("SPLOG_PERF_MMAP_VARIANTS")
-        .unwrap_or_else(|_| "A".to_string())
-        .split(',')
-        .map(|v| v.trim().to_ascii_uppercase())
-        .filter(|v| matches!(v.as_str(), "A" | "B" | "C"))
-        .collect();
-    assert!(!variants.is_empty(), "PERF FAIL-CLOSED: no mmap variant");
     let runs = parse_runs();
     let cpu_list = requested_cpu_list();
     let report_path = std::env::var(REPORT_ENV).map_or_else(
@@ -2029,72 +1963,41 @@ fn perf_v141_gui_data_baseline_e2e() {
             db_bytes as f64 / 1_048_576.0
         );
 
-        // O14: warianty `mmap` (A — wszystkie połączenia, B — tylko pisarz, C — bez `mmap`);
-        // pierwszy wariant jest raportem głównym (`summary`, `runs`).
-        let mut variant_reports = Map::new();
-        let mut main: Option<(Value, Vec<Value>)> = None;
-        for variant in &variants {
-            let mut child_results = Vec::new();
-            for run in 0..runs {
-                let run_root = root.join(format!("run{variant}{run}"));
-                std::fs::create_dir_all(&run_root).expect("PERF FAIL-CLOSED: run dir");
-                let run_db = run_root.join("splogbook.db");
-                std::fs::copy(&pristine, &run_db).expect("PERF FAIL-CLOSED: copy db");
-                let out = run_root.join("result.json");
-                let spawned_at = spawn_child(
-                    &run_root,
-                    &run_db,
-                    &ref_dir,
-                    &out,
-                    cpu_list.as_deref(),
-                    variant,
-                );
-                let raw = std::fs::read(&out).expect("PERF FAIL-CLOSED: child result missing");
-                let parsed: Value =
-                    serde_json::from_slice(&raw).expect("PERF FAIL-CLOSED: child result json");
-                assert_eq!(
-                    parsed.get("journal_rows").and_then(Value::as_u64),
-                    Some(rows as u64),
-                    "PERF FAIL-CLOSED: child loaded an unexpected journal"
-                );
-                assert_eq!(
-                    parsed.get("mmap_variant").and_then(Value::as_str),
-                    Some(variant.as_str()),
-                    "PERF FAIL-CLOSED: child ran another mmap variant"
-                );
-                let enriched = enrich_child(parsed, spawned_at);
-                eprintln!(
-                    "PERF {qso_count} mmap {variant} run {run}: first frame {} ms, log ready {} ms, \
-                     awards {} ms, RssAnon {} MB (peak {} MB), VmHWM {} MB, LogIndex {} MB, \
-                     awards {} MB",
-                    enriched["startup"]["spawn_to_first_frame_ms"],
-                    enriched["startup"]["spawn_to_ready_ms"],
-                    enriched["startup"]["spawn_to_awards_ready_ms"],
-                    enriched["memory_after_start"]["private_mb"],
-                    enriched["rss_anon_peak_mb"],
-                    enriched["memory_detail_end"]["vm_hwm_mb"],
-                    enriched["log_index_mb"],
-                    enriched["awards_mb"]
-                );
-                child_results.push(enriched);
-                remove_db_files(&run_db);
-                let _ = std::fs::remove_dir_all(&run_root);
-            }
-            let summary = build_summary(&child_results);
-            variant_reports.insert(
-                variant.clone(),
-                json!({
-                    "summary": summary.clone(),
-                    "o2_exit_criteria": o2_exit_criteria(qso_count, &summary),
-                    "hypotheses_5_6": hypothesis_check(qso_count, &summary),
-                    "runs": child_results.clone(),
-                }),
+        let mut child_results = Vec::new();
+        for run in 0..runs {
+            let run_root = root.join(format!("run{run}"));
+            std::fs::create_dir_all(&run_root).expect("PERF FAIL-CLOSED: run dir");
+            let run_db = run_root.join("splogbook.db");
+            std::fs::copy(&pristine, &run_db).expect("PERF FAIL-CLOSED: copy db");
+            let out = run_root.join("result.json");
+            let spawned_at = spawn_child(&run_root, &run_db, &ref_dir, &out, cpu_list.as_deref());
+            let raw = std::fs::read(&out).expect("PERF FAIL-CLOSED: child result missing");
+            let parsed: Value =
+                serde_json::from_slice(&raw).expect("PERF FAIL-CLOSED: child result json");
+            assert_eq!(
+                parsed.get("journal_rows").and_then(Value::as_u64),
+                Some(rows as u64),
+                "PERF FAIL-CLOSED: child loaded an unexpected journal"
             );
-            if main.is_none() {
-                main = Some((summary, child_results));
-            }
+            let enriched = enrich_child(parsed, spawned_at);
+            eprintln!(
+                "PERF {qso_count} run {run}: first frame {} ms, log ready {} ms, \
+                 awards {} ms, RssAnon {} MB (peak {} MB), VmHWM {} MB, LogIndex {} MB, \
+                 awards {} MB",
+                enriched["startup"]["spawn_to_first_frame_ms"],
+                enriched["startup"]["spawn_to_ready_ms"],
+                enriched["startup"]["spawn_to_awards_ready_ms"],
+                enriched["memory_after_start"]["private_mb"],
+                enriched["rss_anon_peak_mb"],
+                enriched["memory_detail_end"]["vm_hwm_mb"],
+                enriched["log_index_mb"],
+                enriched["awards_mb"]
+            );
+            child_results.push(enriched);
+            remove_db_files(&run_db);
+            let _ = std::fs::remove_dir_all(&run_root);
         }
-        let (summary, child_results) = main.expect("PERF FAIL-CLOSED: no mmap variant");
+        let summary = build_summary(&child_results);
         let hypotheses = hypothesis_check(qso_count, &summary);
         let exit_criteria = o2_exit_criteria(qso_count, &summary);
         size_reports.push(json!({
@@ -2103,11 +2006,8 @@ fn perf_v141_gui_data_baseline_e2e() {
             "journal_rows": rows,
             "db_bytes": db_bytes,
             "generation_s": round3(generation_s),
-            "mmap_variant_main": variants[0],
             "summary": summary,
             "hypotheses_5_6": hypotheses,
-            "mmap_comparison": mmap_comparison(&variant_reports),
-            "mmap_variants": variant_reports,
             "runs": child_results,
         }));
     }

@@ -638,10 +638,14 @@ fn ratchet(name: &str, sites: &[String], limit: usize) -> Result<(), String> {
 /// `v1.5.0` #2: 90 → 89 i 38 → 37 (eksport ADX dziennika przeniesiony do `LogDatabase`);
 /// `v1.5.0` #5 (5B.2): 89 → 64 i 37 → 16 — widok, statystyki, eksporty i podpowiedzi czytają
 /// przez pulę RO `DbHandle`, a mutacje widoku (usuwanie, cofnij/ponów, duplikaty) piszą przez
-/// jedynego pisarza `DbHandle`.
-const GUI_LOCK_LIMIT: usize = 64;
+/// jedynego pisarza `DbHandle`;
+/// `v1.5.0` #6 (6B.2, O13): 64 → 54 i 16 → 6 — okno dzienników, aktywny dziennik przy
+/// starcie i `online_sync_upload` (plan, checkpointy, przerwane plany) przez `DbHandle`; widoki
+/// dyplomów 6B.2 wracają do UI kanałem, bez muteksu. Zostają: zamiana pliku bazy w
+/// `app_backup.rs` (5, z założenia) i ścieżka awaryjna `legacy` w `app_log.rs` (1).
+const GUI_LOCK_LIMIT: usize = 54;
 /// W tym `log_db.lock()` — przed `1.5` (`DbHandle`) nie może dojść żaden nowy.
-const GUI_LOG_DB_LOCK_LIMIT: usize = 16;
+const GUI_LOG_DB_LOCK_LIMIT: usize = 6;
 
 fn gui_lock_sites(sources: &[SourceFile]) -> (Vec<String>, Vec<String>) {
     let mut all = Vec::new();

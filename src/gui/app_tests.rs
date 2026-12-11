@@ -10490,3 +10490,241 @@ fn v150_api_and_sync_writes_reach_the_log_index_and_the_awards() {
             .contains(&291)
     );
 }
+
+// ==========================================================================================
+// `v1.5.0` #6 (6B.2): widoki DXCC Challenge, 5BDXCC, 5BWAZ, CQ DX Marathon, macierz i leniwe
+// szczegóły w oknie dyplomów (liczniki z `agg_journal_slot` przez pulę w tle).
+// ==========================================================================================
+
+/// Klatki okna dyplomów aż do narysowania `expected` (widoki liczy wątek w tle).
+fn v150_awards_texts_until(app: &mut SpLogApp, expected: &str) -> String {
+    let ctx = egui::Context::default();
+    let mut texts = String::new();
+    for _ in 0..400 {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::gui::awards_matrix::render_awards_matrix_body(app, ui);
+        });
+        output.textures_delta.clear();
+        texts = v141_frame_texts(&output.shapes);
+        if texts.contains(expected) {
+            return texts;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("`{expected}` is never drawn:\n{texts}");
+}
+
+#[test]
+fn v150_award_view_tabs_show_hand_counted_values_and_lazy_details() {
+    let mut app = qso_form_test_app();
+    app.gui.appearance.language = crate::core::i18n::Language::En;
+    assert!(app.settle_log(SETTLE));
+    let row =
+        |call: &str, date: &str, band: &str, mode: &str, dxcc: u32, cqz: u32, conf: [&str; 3]| {
+            let mut q = QsoRecord::new(call, band, mode);
+            q.qso_date = date.to_string();
+            q.time_on = "120000".to_string();
+            q.journal_id = Some("DEFAULT".to_string());
+            q.dxcc = Some(dxcc);
+            q.cqz = Some(cqz);
+            q.country = Some(
+                match dxcc {
+                    230 => "Poland",
+                    291 => "United States",
+                    _ => "England",
+                }
+                .to_string(),
+            );
+            q.qsl_rcvd = conf[0].to_string();
+            q.lotw_qsl_rcvd = conf[1].to_string();
+            q.eqsl_qsl_rcvd = conf[2].to_string();
+            q
+        };
+    let rows = vec![
+        row("SP6AAA", "20260105", "20m", "CW", 230, 15, ["N", "Y", "N"]),
+        row("SP6AAB", "20260106", "60m", "SSB", 230, 15, ["Y", "N", "N"]),
+        row("SP6AAC", "20260107", "40m", "FT8", 230, 15, ["N", "N", "Y"]),
+        row("K1AA", "20260201", "20m", "SSB", 291, 5, ["N", "N", "N"]),
+        row("K1AB", "20260202", "10m", "CW", 291, 5, ["Y", "N", "N"]),
+        row("K1AC", "20260203", "6m", "FT8", 291, 5, ["N", "Y", "N"]),
+        row("G1AA", "20250610", "80m", "CW", 223, 14, ["N", "N", "Y"]),
+    ];
+    app.services
+        .db
+        .write_blocking(move |db| db.batch_insert_qsos(&rows))
+        .unwrap();
+    assert!(app.settle_log(SETTLE));
+
+    // DXCC Challenge, ARRL+CQ (domyślnie): 6 slotów zrobionych, 3 potwierdzone; bez 60 m.
+    app.gui.windows.awards_matrix_tab = 7;
+    let texts = v150_awards_texts_until(&mut app, "Band slots worked: 6 · confirmed: 3");
+    for expected in [
+        "\n160m\n",
+        "\n6m\n",
+        "230 Poland",
+        "291 United States",
+        "Confirmed by sponsor",
+    ] {
+        assert!(texts.contains(expected), "`{expected}`:\n{texts}");
+    }
+    assert!(!texts.contains("\n60m\n"), "no 60 m in the Challenge");
+    // Przełączenie sponsora na „Dowolne” bez nowego odczytu: 5 potwierdzonych.
+    app.gui.windows.awards_sponsor = 4;
+    v150_awards_texts_until(&mut app, "Band slots worked: 6 · confirmed: 5");
+    app.gui.windows.awards_sponsor = 3;
+
+    app.gui.windows.awards_matrix_tab = 8;
+    v150_awards_texts_until(&mut app, "Bands with 100 confirmed entities: 0 / 5");
+    app.gui.windows.awards_matrix_tab = 9;
+    let texts = v150_awards_texts_until(&mut app, "Zone-band slots confirmed: 2 / 200 · worked: 5");
+    // Tabela jest wirtualizowana (40 wierszy stref liczy test rdzenia): widać strefy od Z01.
+    for expected in ["\nZ01\n", "\nZ05\n"] {
+        assert!(texts.contains(expected), "`{expected}`:\n{texts}");
+    }
+
+    app.gui.windows.awards_matrix_tab = 10;
+    v150_awards_texts_until(&mut app, "Entities: 2 · zones: 2 · score: 4");
+    app.gui.windows.awards_marathon_year = Some(2025);
+    let texts = v150_awards_texts_until(&mut app, "Entities: 1 · zones: 1 · score: 2");
+    assert!(texts.contains("223 England"), "{texts}");
+
+    app.gui.windows.awards_matrix_tab = 11;
+    app.gui.windows.awards_matrix_entity = Some("230".to_string());
+    let texts = v150_awards_texts_until(&mut app, "230 Poland");
+    for expected in ["\n70cm\n", "\nCW\n", "\nSSB\n", "\nDIGI\n"] {
+        assert!(texts.contains(expected), "`{expected}`:\n{texts}");
+    }
+
+    // Leniwe szczegóły komórki K · 10 m: `id` z `LogIndex`, wiersz strony przez pulę.
+    crate::gui::awards_matrix::open_detail(
+        &mut app,
+        Some((
+            crate::core::awards::views::AwardCell {
+                entity: crate::core::awards::views::AwardEntity::Dxcc(291),
+                bands: vec!["10m".to_string()],
+                mode_class: None,
+                year: None,
+            },
+            "291 United States · 10m".to_string(),
+        )),
+    );
+    let detail = app.gui.windows.awards_detail.clone().unwrap();
+    assert_eq!(detail.ids.len(), 1);
+    let texts = v150_awards_texts_until(&mut app, "K1AB");
+    assert!(
+        texts.contains("QSOs — 291 United States · 10m (1)"),
+        "{texts}"
+    );
+    assert!(texts.contains("Page 1 / 1"), "{texts}");
+}
+
+/// `v1.5.0` #6 (6B.2, O13): plan uploadu, checkpointy i przerwane plany idą przez `DbHandle`
+/// (pula RO / jedyny pisarz) — także na bazie plikowej z pulą czytelników.
+#[test]
+fn v150_online_sync_upload_runs_through_the_db_handle() {
+    use crate::cloud::upload_checkpoint::OutcomeSnapshot;
+    use crate::core::upload_plan::{BatchOutcome, SelectionPolicy, UploadTarget};
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 6)]);
+    assert!(app.settle_log(SETTLE));
+    assert!(
+        app.services.db.reader_threads() > 0,
+        "a file database reads through the pool"
+    );
+    let lang = crate::core::i18n::Language::En;
+
+    // Plan z kandydatów czytanych przez pulę: 6 QSO po 2 w paczce.
+    let plan = crate::gui::online_sync_upload::build_plan(
+        &app,
+        UploadTarget::Lotw,
+        SelectionPolicy::PendingOnly,
+    )
+    .unwrap();
+    assert_eq!(plan.total_records(), 6);
+    let plan = crate::core::upload_plan::UploadPlan::build(
+        plan.target(),
+        plan.journal_id().clone(),
+        SelectionPolicy::PendingOnly,
+        "attempt-v150",
+        1_700_000_000,
+        app.services
+            .db
+            .read_blocking({
+                let journal = plan.journal_id().clone();
+                move |db| Ok(db.select_upload_candidates_for_journal(&journal, UploadTarget::Lotw))
+            })
+            .unwrap()
+            .unwrap(),
+        2,
+    )
+    .unwrap();
+    let plan_id = plan.plan_id().to_string();
+
+    // Checkpoint i jedna zatwierdzona paczka (pisarz `DbHandle`), potem „restart”.
+    let id = plan_id.clone();
+    app.services
+        .db
+        .write_blocking(move |db| {
+            db.open_or_create_upload_checkpoint(&plan).unwrap();
+            let now = 1_700_000_010;
+            db.prepare_upload_batch(&id, 0, "digest", now).unwrap();
+            db.start_upload_batch(&id, 0, now + 1).unwrap();
+            let count = db.load_batch(&id, 0).unwrap().record_count;
+            db.record_upload_batch_outcome(
+                &id,
+                0,
+                OutcomeSnapshot::from_outcome(&BatchOutcome::Accepted, count),
+                now + 2,
+            )
+            .unwrap();
+            db.commit_batch_acceptance_with_dates(&id, 0, now + 3)
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    let mut logs = Vec::new();
+    let interrupted = crate::gui::online_sync_upload::recover_upload_checkpoints_after_restart(
+        &app.services.db,
+        &mut logs,
+        lang,
+    );
+    assert_eq!(interrupted.len(), 1);
+    assert_eq!(interrupted[0].plan.plan_id, plan_id);
+    assert_eq!(
+        (
+            interrupted[0].completed_batches,
+            interrupted[0].remaining_batches
+        ),
+        (1, 2)
+    );
+    assert!(
+        !logs.is_empty(),
+        "the recovery reports the interrupted plan"
+    );
+
+    // Lista w oknie Online Sync i odrzucenie planu — przez pulę i pisarza.
+    crate::gui::online_sync_upload::refresh_interrupted_plans(&mut app);
+    assert_eq!(app.online.interrupted_plans.len(), 1);
+    crate::gui::online_sync_upload::discard_interrupted_plan(&mut app, &plan_id, lang);
+    assert_eq!(app.online.interrupted_plans.len(), 0);
+    assert!(
+        app.online
+            .online_sync_logs
+            .last()
+            .is_some_and(|line| line.contains(&plan_id)),
+        "{:?}",
+        app.online.online_sync_logs
+    );
+
+    // Okno dzienników: lista z puli.
+    app.open_journal_manager();
+    assert!(app.gui.dialogs.journal_dialog.is_open);
+    assert!(
+        app.gui
+            .dialogs
+            .journal_dialog
+            .journals
+            .iter()
+            .any(|j| j.id == "DEFAULT")
+    );
+}
