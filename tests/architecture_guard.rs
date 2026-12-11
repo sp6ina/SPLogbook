@@ -642,8 +642,10 @@ fn ratchet(name: &str, sites: &[String], limit: usize) -> Result<(), String> {
 /// `v1.5.0` #6 (6B.2, O13): 64 → 54 i 16 → 6 — okno dzienników, aktywny dziennik przy
 /// starcie i `online_sync_upload` (plan, checkpointy, przerwane plany) przez `DbHandle`; widoki
 /// dyplomów 6B.2 wracają do UI kanałem, bez muteksu. Zostają: zamiana pliku bazy w
-/// `app_backup.rs` (5, z założenia) i ścieżka awaryjna `legacy` w `app_log.rs` (1).
-const GUI_LOCK_LIMIT: usize = 54;
+/// `app_backup.rs` (5, z założenia) i ścieżka awaryjna `legacy` w `app_log.rs` (1);
+/// `v1.5.0` #7 (7B.2, O12): 54 → 53 — eksport filtra zaawansowanego przez pulę RO `DbHandle`
+/// w tle zamiast synchronicznego `db.lock()` w oknie filtra.
+const GUI_LOCK_LIMIT: usize = 53;
 /// W tym `log_db.lock()` — przed `1.5` (`DbHandle`) nie może dojść żaden nowy.
 const GUI_LOG_DB_LOCK_LIMIT: usize = 6;
 

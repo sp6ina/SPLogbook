@@ -32,6 +32,8 @@ pub mod qso_store;
 pub mod schema;
 pub mod schema_rollback;
 pub mod search;
+#[cfg(test)]
+mod search_tests;
 mod stats;
 pub mod upload_checkpoint;
 pub mod upload_selection;
@@ -45,7 +47,7 @@ pub use journal_stream::ExportStreamError;
 pub use journals::Journal;
 pub use log_index_sql::IndexRow;
 pub use migrations::{LATEST_SCHEMA_VERSION, pre_migration_backup_dir};
-pub use search::AdvancedQsoFilter;
+pub use search::{AdvancedQsoFilter, QsoCursor, QsoPage, QsoPageStart};
 
 /// Czy otwarcie bazy plikowej ma wykonać kopię przedmigracyjną (STAGE-V140-S1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

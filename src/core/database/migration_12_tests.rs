@@ -192,6 +192,73 @@ fn plan_rules() -> Vec<PlanRule> {
         rule("award view years", crate::core::database::award_slots::AWARD_YEARS_SQL.to_string(), "PRIMARY KEY", true),
         rule("marathon distinct entities", crate::core::database::award_slots::MARATHON_SQL.to_string(), "PRIMARY KEY", true),
     ]
+    .into_iter()
+    .chain(advanced_7b2_rules())
+    .collect()
+}
+
+/// `v1.5.0` #7 (7B.2): filtr zaawansowany (FTS ≥ 3 znaki, `LIKE` krótszy) jako pełna lista,
+/// strona `LIMIT/OFFSET` i keyset REST API v1 (część z datą i ogon `chrono_utc IS NULL`).
+/// Zero `SCAN qso_records`: FTS — klucz główny po `rowid` z `qso_fts` (sortowanie strony
+/// w pamięci dozwolone, wynik ograniczony frazą) albo indeks dziennika przy keyset.
+fn advanced_7b2_rules() -> Vec<PlanRule> {
+    use crate::core::database::AdvancedQsoFilter;
+    use crate::core::database::search::{
+        advanced_base_sql, advanced_conditions, page_after_sql, page_null_tail_sql, page_offset_sql,
+    };
+    let chrono = "idx_qso_journal_chrono_utc";
+    let filter = |text: Option<&str>, band: bool| AdvancedQsoFilter {
+        journal_id: Some("DEFAULT".into()),
+        callsign_query: text.map(str::to_string),
+        bands: if band { vec!["20m".into()] } else { Vec::new() },
+        ..Default::default()
+    };
+    let mut rules = Vec::new();
+    for (label, f, fts) in [
+        ("journal", filter(None, false), false),
+        ("fts", filter(Some("SP6A"), false), true),
+        ("fts band", filter(Some("SP6A"), true), true),
+        ("like short", filter(Some("SP"), true), false),
+    ] {
+        let (conditions, values) = advanced_conditions(&f);
+        let mut list = advanced_base_sql(&conditions);
+        list.push_str(" ORDER BY ");
+        list.push_str(ORDER_CHRONO_DESC);
+        let (index, temp) = if fts {
+            ("INTEGER PRIMARY KEY", true)
+        } else {
+            (chrono, false)
+        };
+        rules.push(PlanRule {
+            name: leak(format!("7B.2 {label} list")),
+            sql: list,
+            index,
+            temp_allowed: temp,
+        });
+        rules.push(PlanRule {
+            name: leak(format!("7B.2 {label} offset page")),
+            sql: page_offset_sql(&conditions, values.len()),
+            index,
+            temp_allowed: temp,
+        });
+        rules.push(PlanRule {
+            name: leak(format!("7B.2 {label} keyset")),
+            sql: page_after_sql(&conditions, values.len()),
+            index: chrono,
+            temp_allowed: false,
+        });
+        rules.push(PlanRule {
+            name: leak(format!("7B.2 {label} null tail")),
+            sql: page_null_tail_sql(&conditions, values.len()),
+            index: chrono,
+            temp_allowed: false,
+        });
+    }
+    rules
+}
+
+fn leak(name: String) -> &'static str {
+    Box::leak(name.into_boxed_str())
 }
 
 #[test]
@@ -222,12 +289,13 @@ fn v150_m12_every_chrono_query_is_covered_by_the_plan_guard() {
     let found: Vec<(&str, usize)> = sources.iter().map(|(n, t)| (*n, count(t))).collect();
     // qso_store: 5 dziennika (strona ×2, wszystkie, poprzednie, numeracja) + 4 bez dziennika
     // (tylko testy: `find_previous_qsos`, `get_recent_qsos`, `get_qsos_paginated`,
-    // `get_all_qsos`); search: filtr zaawansowany; upload_selection: 3.
+    // `get_all_qsos`); search: filtr zaawansowany — lista, strona `OFFSET` i keyset (`v1.5.0`
+    // #7; ogon `chrono_utc IS NULL` sortuje `id DESC`); upload_selection: 3.
     assert_eq!(
         found,
         [
             ("qso_store.rs", 9),
-            ("search.rs", 1),
+            ("search.rs", 3),
             ("upload_selection.rs", 3),
             ("log_index_sql.rs", 1),
             ("journal_stream.rs", 2)

@@ -657,7 +657,7 @@ impl SpLogApp {
             let lang = self.gui.appearance.language;
             self.gui.dialogs.advanced_filter_dialog.render(
                 ctx,
-                &self.services.log_db,
+                &self.services.db,
                 Some(&journal_id),
                 &my_call,
                 lang,

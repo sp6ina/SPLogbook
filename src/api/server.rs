@@ -25,7 +25,9 @@ use crate::cluster::telnet::DxSpot;
 use crate::core::adif::{self, ADIF_VERSION};
 use crate::core::awards::{AwardsEngine, QsoAwardStatus};
 use crate::core::clubs::{ClubAffiliation, ClubRegistry};
-use crate::core::database::{AdvancedQsoFilter, DbError, DbHandle, Journal, LogDatabase};
+use crate::core::database::{
+    AdvancedQsoFilter, DbError, DbHandle, Journal, LogDatabase, QsoCursor, QsoPageStart,
+};
 use crate::core::events::{AppEvent, EventBus};
 use crate::core::i18n::Language;
 use crate::core::ingest::{ImportOptions, IngestError, QsoIngestor, QsoOrigin};
@@ -186,6 +188,9 @@ pub struct EndpointDoc {
 pub struct QsoQuery {
     pub limit: Option<usize>,
     pub offset: Option<usize>,
+    /// Kursor keyset z nagłówka `X-Next-Cursor` poprzedniej strony (`v1.5.0` #7, D-33:
+    /// parametr dodany, dotychczasowe zapytania bez zmian). Nie łączy się z `offset`.
+    pub cursor: Option<String>,
     pub callsign: Option<String>,
     pub band: Option<String>,
     pub mode: Option<String>,
@@ -489,6 +494,7 @@ async fn cors_middleware(req: axum::extract::Request, next: axum::middleware::Ne
     const METHODS: HeaderValue = HeaderValue::from_static("GET, POST, PUT, DELETE, OPTIONS");
     const HEADERS: HeaderValue = HeaderValue::from_static("Content-Type, Authorization, X-Api-Key");
     const VARY_ORIGIN: HeaderValue = HeaderValue::from_static("Origin");
+    const EXPOSE: HeaderValue = HeaderValue::from_static(NEXT_CURSOR_HEADER);
 
     let allow_origin = req
         .headers()
@@ -514,6 +520,8 @@ async fn cors_middleware(req: axum::extract::Request, next: axum::middleware::Ne
         res.headers_mut()
             .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
         res.headers_mut().insert(header::VARY, VARY_ORIGIN);
+        res.headers_mut()
+            .insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, EXPOSE);
     }
     res
 }
@@ -959,7 +967,7 @@ async fn get_endpoints() -> Json<Vec<EndpointDoc>> {
             method: "GET",
             path: "/api/v1/qsos",
             auth_required: true,
-            description: "Paginowana i filtrowana lista łączności (limit, offset, callsign, band, mode, date_from, date_to, journal_id, lotw_confirmed, eqsl_confirmed, qsl_rcvd).",
+            description: "Paginowana i filtrowana lista łączności, od najnowszej (limit, offset, cursor, callsign, band, mode, date_from, date_to, journal_id, lotw_confirmed, eqsl_confirmed, qsl_rcvd). Gdy istnieje następna strona, nagłówek X-Next-Cursor niesie kursor do parametru cursor (cursor nie łączy się z offset — 400).",
         },
         EndpointDoc {
             method: "POST",
@@ -1148,41 +1156,91 @@ fn build_advanced_filter(query: &QsoQuery) -> AdvancedQsoFilter {
     filter
 }
 
+/// Nagłówek z kursorem następnej strony `GET /api/v1/qsos` (`v1.5.0` #7, O6/O7): obecny
+/// wyłącznie wtedy, gdy za stroną jest kolejny wiersz (podgląd `LIMIT + 1`).
+pub const NEXT_CURSOR_HEADER: &str = "X-Next-Cursor";
+
+/// Kursor keyset: `base64url("v1:<chrono_utc|N>:<id>")` bez dopełnienia.
+pub fn encode_cursor(cursor: QsoCursor) -> String {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let chrono = cursor
+        .chrono
+        .map_or_else(|| "N".to_string(), |c| c.to_string());
+    URL_SAFE_NO_PAD.encode(format!("v1:{chrono}:{}", cursor.id))
+}
+
+/// Kursor, którego nie da się odczytać (odpowiedź 400).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidCursor;
+
+impl std::fmt::Display for InvalidCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid cursor")
+    }
+}
+
+impl std::error::Error for InvalidCursor {}
+
+/// Ścisły odczyt kursora (O8): zły base64url, prefiks, liczby albo `id <= 0` — błąd 400.
+pub fn decode_cursor(raw: &str) -> Result<QsoCursor, InvalidCursor> {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let invalid = || InvalidCursor;
+    let bytes = URL_SAFE_NO_PAD.decode(raw.trim()).map_err(|_| invalid())?;
+    let text = String::from_utf8(bytes).map_err(|_| invalid())?;
+    let mut parts = text.split(':');
+    let (Some("v1"), Some(chrono), Some(id), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(invalid());
+    };
+    // Liczby wyłącznie w postaci kanonicznej (bez `+`, zer wiodących i spacji).
+    let canonical = |s: &str| s.parse::<i64>().ok().filter(|n| n.to_string() == s);
+    let chrono = match chrono {
+        "N" => None,
+        other => Some(canonical(other).ok_or_else(invalid)?),
+    };
+    let id = canonical(id).filter(|id| *id > 0).ok_or_else(invalid)?;
+    Ok(QsoCursor { chrono, id })
+}
+
 async fn get_qsos(
     State(state): State<ApiState>,
     Query(query): Query<QsoQuery>,
-) -> Result<Json<Vec<QsoRecord>>, (StatusCode, String)> {
+) -> Result<Response, (StatusCode, String)> {
     let limit = clamp_usize(query.limit, 50, MAX_QSO_LIMIT);
-    let offset = clamp_usize(query.offset, 0, MAX_QSO_OFFSET);
-    let advanced = has_advanced_filter(&query);
+    let start = match (query.cursor.as_deref(), query.offset) {
+        (Some(_), Some(_)) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "cursor and offset cannot be combined".to_string(),
+            ));
+        }
+        (Some(raw), None) => QsoPageStart::After(
+            decode_cursor(raw).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?,
+        ),
+        (None, offset) => QsoPageStart::Offset(clamp_usize(offset, 0, MAX_QSO_OFFSET)),
+    };
+    let mut filter = build_advanced_filter(&query);
 
-    let qsos = db_read(&state, move |db| {
-        if advanced {
-            let mut filter = build_advanced_filter(&query);
-            if filter.journal_id.is_none() {
-                let active = db
-                    .get_active_journal()
-                    .map_or_else(|_| "DEFAULT".to_string(), |j| j.id);
-                filter.journal_id = Some(active);
-            }
-            let mut qsos = db.search_qsos_advanced(&filter)?;
-            if offset < qsos.len() {
-                qsos.drain(0..offset);
-            } else {
-                qsos.clear();
-            }
-            qsos.truncate(limit);
-            Ok(qsos)
-        } else {
+    // `v1.5.0` #7: strona w SQL (filtr, `LIMIT + 1`), bez wczytywania całego wyniku.
+    let page = db_read(&state, move |db| {
+        if filter.journal_id.is_none() {
             let active = db
                 .get_active_journal()
                 .map_or_else(|_| "DEFAULT".to_string(), |j| j.id);
-            db.get_qsos_paginated_for_journal(&active, limit, offset)
+            filter.journal_id = Some(active);
         }
+        db.search_qsos_page(&filter, start, limit)
     })
     .await?;
 
-    Ok(Json(qsos))
+    let mut response = Json(page.rows).into_response();
+    if let Some(next) = page.next
+        && let Ok(value) = HeaderValue::from_str(&encode_cursor(next))
+    {
+        response.headers_mut().insert(NEXT_CURSOR_HEADER, value);
+    }
+    Ok(response)
 }
 
 async fn get_qso_by_id(
@@ -4400,5 +4458,183 @@ mod tests {
         let resp = call_router(&app, req).await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         assert_eq!(state.rig_state.read().unwrap().frequency_hz, 7_025_000);
+    }
+
+    // ---- `v1.5.0` #7 (7B.2): keyset `GET /api/v1/qsos` (cursor, X-Next-Cursor, 400, 503).
+
+    fn v150_seed(state: &ApiState, count: u32) {
+        let db = state.db.legacy_writer().lock().unwrap();
+        for n in 0..count {
+            let mut q = QsoRecord::new(format!("SP{}K{n}", n % 5), "20m", "CW");
+            q.qso_date = if n % 6 == 0 {
+                "20260230".to_string()
+            } else {
+                format!("2026{:02}{:02}", 1 + n % 12, 1 + n % 28)
+            };
+            q.time_on = format!("{:02}0000", n % 4);
+            q.comment = Some(if n % 3 == 0 { "keyset text" } else { "x" }.to_string());
+            q.journal_id = Some("DEFAULT".to_string());
+            db.insert_qso(&q).unwrap();
+        }
+    }
+
+    async fn v150_get(app: &Router, uri: &str) -> (StatusCode, Option<String>, Vec<i64>) {
+        let resp = call_router(
+            app,
+            Request::builder()
+                .uri(uri)
+                .header("x-api-key", "secret-key-123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        let status = resp.status();
+        let next = resp
+            .headers()
+            .get(NEXT_CURSOR_HEADER)
+            .map(|v| v.to_str().unwrap().to_string());
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let ids = if status == StatusCode::OK {
+            let rows: Vec<QsoRecord> = serde_json::from_slice(&bytes).unwrap();
+            rows.iter().map(|q| q.id.unwrap()).collect()
+        } else {
+            Vec::new()
+        };
+        (status, next, ids)
+    }
+
+    #[tokio::test]
+    async fn v150_api_keyset_cursor_walks_the_whole_result_and_keeps_the_v1_shape() {
+        let state = test_api_state();
+        v150_seed(&state, 120);
+        let app = build_api_router(state.clone());
+        for query in ["", "&band=20m", "&callsign=keyset", "&callsign=K1"] {
+            let full: Vec<i64> = {
+                let db = state.db.legacy_writer().lock().unwrap();
+                let mut filter = AdvancedQsoFilter {
+                    journal_id: Some("DEFAULT".into()),
+                    ..Default::default()
+                };
+                if let Some(text) = query.strip_prefix("&callsign=") {
+                    filter.callsign_query = Some(text.to_string());
+                }
+                db.search_qsos_advanced(&filter)
+                    .unwrap()
+                    .iter()
+                    .map(|q| q.id.unwrap())
+                    .collect()
+            };
+            // Bez kursora: dotychczasowa strona (goła tablica) + nagłówek, gdy jest dalej.
+            let (status, mut next, first) =
+                v150_get(&app, &format!("/api/v1/qsos?limit=7{query}")).await;
+            assert_eq!(status, StatusCode::OK);
+            let mut walked = first.clone();
+            while let Some(cursor) = next {
+                let (status, more, page) = v150_get(
+                    &app,
+                    &format!("/api/v1/qsos?limit=7&cursor={cursor}{query}"),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+                assert!(!page.is_empty(), "no empty page behind a cursor");
+                walked.extend(page);
+                next = more;
+            }
+            assert_eq!(walked, full, "cursor walk {query}");
+            // Tryb offset: ta sama treść co strona SQL; nagłówek tylko gdy jest następny wiersz.
+            let (_, next, page) =
+                v150_get(&app, &format!("/api/v1/qsos?limit=7&offset=7{query}")).await;
+            assert_eq!(
+                page,
+                full.iter().skip(7).take(7).copied().collect::<Vec<_>>()
+            );
+            assert_eq!(next.is_some(), full.len() > 14);
+        }
+        // Dokładna wielokrotność: 120 QSO, strona 60 — druga strona bez nagłówka.
+        let (_, next, page) = v150_get(&app, "/api/v1/qsos?limit=60").await;
+        assert_eq!(page.len(), 60);
+        let (_, last, page) = v150_get(
+            &app,
+            &format!("/api/v1/qsos?limit=60&cursor={}", next.unwrap()),
+        )
+        .await;
+        assert_eq!(page.len(), 60);
+        assert_eq!(last, None, "no cursor to an empty page");
+    }
+
+    #[tokio::test]
+    async fn v150_api_keyset_rejects_bad_cursors_and_cursor_with_offset() {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let state = test_api_state();
+        v150_seed(&state, 10);
+        let app = build_api_router(state);
+        let (_, next, _) = v150_get(&app, "/api/v1/qsos?limit=3").await;
+        let good = next.unwrap();
+        let enc = |s: &str| URL_SAFE_NO_PAD.encode(s);
+        for (uri, why) in [
+            (
+                format!("/api/v1/qsos?cursor={good}&offset=0"),
+                "cursor + offset=0",
+            ),
+            (
+                format!("/api/v1/qsos?cursor={good}&offset=3"),
+                "cursor + offset",
+            ),
+            ("/api/v1/qsos?cursor=%%%".to_string(), "not base64"),
+            (format!("/api/v1/qsos?cursor={good}="), "padding"),
+            (format!("/api/v1/qsos?cursor={}", enc("v2:1:1")), "prefix"),
+            (format!("/api/v1/qsos?cursor={}", enc("v1:abc:1")), "chrono"),
+            (
+                format!("/api/v1/qsos?cursor={}", enc("v1:+5:1")),
+                "non-canonical",
+            ),
+            (format!("/api/v1/qsos?cursor={}", enc("v1:N:0")), "id 0"),
+            (
+                format!("/api/v1/qsos?cursor={}", enc("v1:N:-4")),
+                "negative id",
+            ),
+            (
+                format!("/api/v1/qsos?cursor={}", enc("v1:5:7:9")),
+                "extra field",
+            ),
+            (format!("/api/v1/qsos?cursor={}", enc("v1:5")), "missing id"),
+        ] {
+            let (status, _, _) = v150_get(&app, &uri).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{why}");
+        }
+        assert_eq!(decode_cursor(&good).map(encode_cursor), Ok(good));
+        let tail = QsoCursor {
+            chrono: None,
+            id: 42,
+        };
+        assert_eq!(decode_cursor(&encode_cursor(tail)), Ok(tail));
+    }
+
+    #[tokio::test]
+    async fn v150_api_keyset_maps_a_suspended_handle_to_503() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = LogDatabase::open(dir.path().join("log.db")).unwrap();
+        let state = ApiState::new(
+            DbHandle::new(Arc::new(Mutex::new(db))),
+            "SP6INA".to_string(),
+            Arc::new(Mutex::new(Vec::new())),
+            "secret-key-123".to_string(),
+            EventBus::default(),
+        );
+        v150_seed(&state, 5);
+        let app = build_api_router(state.clone());
+        let (status, _, page) = v150_get(&app, "/api/v1/qsos?limit=2").await;
+        assert_eq!((status, page.len()), (StatusCode::OK, 2));
+        let guard = state
+            .db
+            .suspend_for_file_swap(std::time::Duration::from_secs(5))
+            .unwrap();
+        let (status, _, _) = v150_get(&app, "/api/v1/qsos?limit=2").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        guard.resume().unwrap();
+        let (status, _, _) = v150_get(&app, "/api/v1/qsos?limit=2").await;
+        assert_eq!(status, StatusCode::OK);
     }
 }

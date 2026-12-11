@@ -47,6 +47,7 @@ use serde_json::{Map, Value, json};
 use splogbook::cluster::telnet::{ClusterEvent, DxSpot};
 use splogbook::core::database::LogDatabase;
 use splogbook::core::database::search::AdvancedQsoFilter;
+use splogbook::core::database::{QsoPage, QsoPageStart};
 use splogbook::core::prefix::PrefixMatcher;
 use splogbook::core::qso::QsoRecord;
 use splogbook::core::scp::ScpEngine;
@@ -1352,6 +1353,79 @@ fn run_child() -> Value {
         fts_hits, search_hits,
         "PERF FAIL-CLOSED: the production path finds what the SQL search finds"
     );
+
+    // ---- `v1.5.0` #7 (7B.2, O11): strona REST API v1 w SQL przez pulę RO — pierwsza strona,
+    // głęboka strona (≈ 4/5 dziennika, ~400k przy 500k) kursorem keyset i ta sama strona
+    // przez `OFFSET`; O10: plan i czas strony keyset dla rzadkiej i zerowej frazy FTS.
+    let pool_db = h.app.services.db.clone();
+    let journal_filter = AdvancedQsoFilter {
+        journal_id: Some(journal_id.clone()),
+        ..Default::default()
+    };
+    let page_of = |filter: &AdvancedQsoFilter, start: QsoPageStart, limit: usize| -> QsoPage {
+        let filter = filter.clone();
+        pool_db
+            .read_blocking(move |db| db.search_qsos_page(&filter, start, limit))
+            .expect("PERF FAIL-CLOSED: api page")
+    };
+    let deep_position = h.journal_len() * 4 / 5;
+    let deep_cursor = page_of(&journal_filter, QsoPageStart::Offset(deep_position - 1), 1)
+        .next
+        .expect("PERF FAIL-CLOSED: deep cursor");
+    let api_first = repeated(5, || {
+        let page = page_of(&journal_filter, QsoPageStart::Offset(0), 50);
+        assert!(
+            page.rows.len() == 50 && page.next.is_some(),
+            "PERF FAIL-CLOSED: first page"
+        );
+    });
+    let mut keyset_ids = Vec::new();
+    let api_deep_keyset = repeated(5, || {
+        let page = page_of(&journal_filter, QsoPageStart::After(deep_cursor), 50);
+        keyset_ids = page.rows.iter().map(|q| q.id).collect::<Vec<_>>();
+    });
+    let mut offset_ids = Vec::new();
+    let api_deep_offset = repeated(5, || {
+        let page = page_of(&journal_filter, QsoPageStart::Offset(deep_position), 50);
+        offset_ids = page.rows.iter().map(|q| q.id).collect::<Vec<_>>();
+    });
+    assert!(
+        keyset_ids.len() == 50 && keyset_ids == offset_ids,
+        "PERF FAIL-CLOSED: the keyset page equals the offset page"
+    );
+    let rare_call = page_of(&journal_filter, QsoPageStart::After(deep_cursor), 1).rows[0]
+        .callsign
+        .clone();
+    let mut phrase_report = Map::new();
+    for (label, text) in [("rare", rare_call.as_str()), ("zero", "QXZQXZQ")] {
+        let filter = AdvancedQsoFilter {
+            callsign_query: Some(text.to_string()),
+            ..journal_filter.clone()
+        };
+        let mut hits = 0usize;
+        let first = repeated(5, || {
+            hits = page_of(&filter, QsoPageStart::Offset(0), 50).rows.len();
+        });
+        let deep = repeated(5, || {
+            let _ = page_of(&filter, QsoPageStart::After(deep_cursor), 50);
+        });
+        let plan_filter = filter.clone();
+        let plan = pool_db
+            .read_blocking(move |db| {
+                db.search_page_plan(&plan_filter, QsoPageStart::After(deep_cursor))
+            })
+            .expect("PERF FAIL-CLOSED: plan");
+        assert!(
+            plan.iter()
+                .all(|step| !step.starts_with("SCAN qso_records")),
+            "PERF FAIL-CLOSED: {label} phrase scans qso_records: {plan:?}"
+        );
+        phrase_report.insert(
+            label.into(),
+            json!({ "text_len": text.chars().count(), "first_page_hits": hits,
+                    "first_page": first, "keyset_deep_page": deep, "keyset_plan": plan }),
+        );
+    }
     memory_by_scenario.insert(
         "data_search".into(),
         memory_snapshot(mem_sampler.take_window()),
@@ -1462,6 +1536,11 @@ fn run_child() -> Value {
             "search_hits": search_hits,
             "fts_first_page": fts_first_page,
             "fts_hits": fts_hits,
+            "api_keyset_first_page": api_first,
+            "api_keyset_deep_page": api_deep_keyset,
+            "api_offset_deep_page": api_deep_offset,
+            "api_deep_position": deep_position,
+            "fts_phrase_keyset": phrase_report,
             "export_adif_full": export,
             "export_adif_writer_lock_wait_ms": distribution(&lock_waits),
             "export_adif_bytes": export_bytes,
@@ -1720,6 +1799,26 @@ fn build_summary(runs: &[Value]) -> Value {
             "/data_layer/export_adif_full/median_ms",
         ),
         ("fts_first_page_ms", "/data_layer/fts_first_page/median_ms"),
+        (
+            "api_keyset_first_page_ms",
+            "/data_layer/api_keyset_first_page/median_ms",
+        ),
+        (
+            "api_keyset_deep_page_ms",
+            "/data_layer/api_keyset_deep_page/median_ms",
+        ),
+        (
+            "api_offset_deep_page_ms",
+            "/data_layer/api_offset_deep_page/median_ms",
+        ),
+        (
+            "fts_rare_keyset_deep_ms",
+            "/data_layer/fts_phrase_keyset/rare/keyset_deep_page/median_ms",
+        ),
+        (
+            "fts_zero_keyset_deep_ms",
+            "/data_layer/fts_phrase_keyset/zero/keyset_deep_page/median_ms",
+        ),
         (
             "export_writer_lock_wait_p99_ms",
             "/data_layer/export_adif_writer_lock_wait_ms/p99_ms",
