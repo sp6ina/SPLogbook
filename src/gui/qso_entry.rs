@@ -2,12 +2,16 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 use crate::core::i18n::{Msg, key, tr};
+use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
 use crate::gui::theme::{
     SPACE_MD, SPACE_SM, TEXT_BODY, TEXT_CAPTION, ThemeExt, callsign_font, primary_button,
     secondary_button,
 };
 use eframe::egui;
+
+/// Identyfikator stałego regionu `live` z ostrzeżeniem o duplikacie (AccessKit, D-07).
+pub(crate) const QSO_DUPE_STATUS_ID: &str = "qso_entry_dupe_status";
 
 /// Szerokość zarezerwowana obok pola komentarza na przycisk ● REC / ⏹ STOP (z odstępem).
 const COMMENT_BUTTON_RESERVE: f32 = 100.0;
@@ -178,16 +182,35 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 .size(TEXT_BODY),
         );
         if is_dupe {
-            ui.colored_label(palette.dupe, egui::RichText::new("⚠ DUPE!").strong());
+            let dupe = ui.colored_label(palette.dupe, egui::RichText::new("⚠ DUPE!").strong());
+            a11y::live_text(
+                &dupe,
+                egui::accesskit::Live::Assertive,
+                tr(key::QSO_DUPE_LIVE, lang),
+            );
         }
     });
+    // Stały region `live` (także pusty): czytnik ekranu ogłasza pojawienie się duplikatu.
+    a11y::status_region(
+        ui.ctx(),
+        egui::Id::new(QSO_DUPE_STATUS_ID),
+        egui::accesskit::Live::Assertive,
+        if is_dupe {
+            tr(key::QSO_DUPE_LIVE, lang)
+        } else {
+            ""
+        },
+    );
     ui.horizontal(|ui| {
-        let call_response = ui.add(
-            egui::TextEdit::singleline(&mut app.entry.callsign)
-                .id(egui::Id::new("qso_entry_callsign"))
-                .font(callsign_font())
-                .hint_text("W1AW, SP6INA, DL1ABC")
-                .desired_width(ui.available_width()),
+        let call_response = a11y::named(
+            ui.add(
+                egui::TextEdit::singleline(&mut app.entry.callsign)
+                    .id(egui::Id::new("qso_entry_callsign"))
+                    .font(callsign_font())
+                    .hint_text("W1AW, SP6INA, DL1ABC")
+                    .desired_width(ui.available_width()),
+            ),
+            tr(key::QSO_CALLSIGN, lang),
         );
 
         if app.entry.focus_callsign_requested {
@@ -206,9 +229,9 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
     // 2. Pasmo i Emisja — dwie kolumny „etykieta nad polem” (jak RST).
     ui.columns(2, |cols| {
-        cols[0].label(tr(key::QSO_BAND, lang));
+        let band_label = cols[0].label(tr(key::QSO_BAND, lang));
         let band_width = cols[0].available_width();
-        egui::ComboBox::from_id_salt("qso_band")
+        let band_combo = egui::ComboBox::from_id_salt("qso_band")
             .selected_text(&app.entry.band)
             .width(band_width)
             .show_ui(&mut cols[0], |ui| {
@@ -216,10 +239,11 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                     ui.selectable_value(&mut app.entry.band, band.to_string(), *band);
                 }
             });
+        a11y::link_label(&band_combo.response, &band_label);
 
-        cols[1].label(tr(key::QSO_MODE, lang));
+        let mode_label = cols[1].label(tr(key::QSO_MODE, lang));
         let mode_width = cols[1].available_width();
-        egui::ComboBox::from_id_salt("qso_mode")
+        let mode_combo = egui::ComboBox::from_id_salt("qso_mode")
             .selected_text(&app.entry.mode)
             .width(mode_width)
             .show_ui(&mut cols[1], |ui| {
@@ -227,21 +251,28 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                     ui.selectable_value(&mut app.entry.mode, mode.to_string(), *mode);
                 }
             });
+        a11y::link_label(&mode_combo.response, &mode_label);
     });
     // 3. Raporty RST — dwie kolumny „etykieta nad polem”, aby długie etykiety
     // (np. PL „Raport odebrany (RST)”) nie były przycinane w wąskim panelu (~340 px).
     ui.columns(2, |cols| {
-        cols[0].label(tr(key::QSO_RST_SENT, lang));
-        let rst_sent_resp = cols[0].add(
-            egui::TextEdit::singleline(&mut app.entry.rst_sent)
-                .id(egui::Id::new("qso_entry_rst_sent"))
-                .desired_width(f32::INFINITY),
+        let rst_sent_label = cols[0].label(tr(key::QSO_RST_SENT, lang));
+        let rst_sent_resp = a11y::labelled(
+            cols[0].add(
+                egui::TextEdit::singleline(&mut app.entry.rst_sent)
+                    .id(egui::Id::new("qso_entry_rst_sent"))
+                    .desired_width(f32::INFINITY),
+            ),
+            &rst_sent_label,
         );
-        cols[1].label(tr(key::QSO_RST_RCVD, lang));
-        let rst_rcvd_resp = cols[1].add(
-            egui::TextEdit::singleline(&mut app.entry.rst_rcvd)
-                .id(egui::Id::new("qso_entry_rst_rcvd"))
-                .desired_width(f32::INFINITY),
+        let rst_rcvd_label = cols[1].label(tr(key::QSO_RST_RCVD, lang));
+        let rst_rcvd_resp = a11y::labelled(
+            cols[1].add(
+                egui::TextEdit::singleline(&mut app.entry.rst_rcvd)
+                    .id(egui::Id::new("qso_entry_rst_rcvd"))
+                    .desired_width(f32::INFINITY),
+            ),
+            &rst_rcvd_label,
         );
         field_responses.push(rst_sent_resp.clone());
         field_responses.push(rst_rcvd_resp.clone());
@@ -249,19 +280,25 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     // 4. Imię operatora & Lokator, 5. Miejscowość (QTH) & Gmina PGA — dwie kolumny
     // „etykieta nad polem” (jak RST), więc długie etykiety nie przekraczają szerokości panelu.
     ui.columns(2, |cols| {
-        cols[0].label(tr(key::QSO_NAME, lang));
-        let name_resp = cols[0].add(
-            egui::TextEdit::singleline(&mut app.entry.name)
-                .id(egui::Id::new("qso_entry_name"))
-                .desired_width(f32::INFINITY),
+        let name_label = cols[0].label(tr(key::QSO_NAME, lang));
+        let name_resp = a11y::labelled(
+            cols[0].add(
+                egui::TextEdit::singleline(&mut app.entry.name)
+                    .id(egui::Id::new("qso_entry_name"))
+                    .desired_width(f32::INFINITY),
+            ),
+            &name_label,
         );
         field_responses.push(name_resp.clone());
 
-        cols[1].label(tr(key::QSO_LOCATOR, lang));
-        let loc_resp = cols[1].add(
-            egui::TextEdit::singleline(&mut app.entry.grid)
-                .id(egui::Id::new("qso_entry_grid"))
-                .desired_width(f32::INFINITY),
+        let loc_label = cols[1].label(tr(key::QSO_LOCATOR, lang));
+        let loc_resp = a11y::labelled(
+            cols[1].add(
+                egui::TextEdit::singleline(&mut app.entry.grid)
+                    .id(egui::Id::new("qso_entry_grid"))
+                    .desired_width(f32::INFINITY),
+            ),
+            &loc_label,
         );
         if loc_resp.changed() {
             app.entry.grid = app.entry.grid.to_uppercase();
@@ -270,11 +307,14 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         field_responses.push(loc_resp.clone());
     });
     ui.columns(2, |cols| {
-        cols[0].label(tr(key::QSO_QTH, lang));
-        let qth_resp = cols[0].add(
-            egui::TextEdit::singleline(&mut app.entry.qth)
-                .id(egui::Id::new("qso_entry_qth"))
-                .desired_width(f32::INFINITY),
+        let qth_label = cols[0].label(tr(key::QSO_QTH, lang));
+        let qth_resp = a11y::labelled(
+            cols[0].add(
+                egui::TextEdit::singleline(&mut app.entry.qth)
+                    .id(egui::Id::new("qso_entry_qth"))
+                    .desired_width(f32::INFINITY),
+            ),
+            &qth_label,
         );
         if qth_resp.changed()
             && app.entry.pga.is_empty()
@@ -283,11 +323,14 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             app.entry.pga = gmina.code.to_string();
         }
 
-        cols[1].label(tr(key::QSO_PGA, lang));
-        let pga_resp = cols[1].add(
-            egui::TextEdit::singleline(&mut app.entry.pga)
-                .id(egui::Id::new("qso_entry_pga"))
-                .desired_width(f32::INFINITY),
+        let pga_label = cols[1].label(tr(key::QSO_PGA, lang));
+        let pga_resp = a11y::labelled(
+            cols[1].add(
+                egui::TextEdit::singleline(&mut app.entry.pga)
+                    .id(egui::Id::new("qso_entry_pga"))
+                    .desired_width(f32::INFINITY),
+            ),
+            &pga_label,
         );
         if pga_resp.changed() {
             app.entry.pga = app.entry.pga.to_uppercase();
@@ -305,18 +348,24 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             ui.label(format!("🏝 {}:", tr(key::QSO_IOTA, lang)));
             ui.horizontal(|ui| {
-                let iota_resp = ui.add(
-                    egui::TextEdit::singleline(&mut app.entry.iota)
-                        .id(egui::Id::new("qso_entry_iota"))
-                        .desired_width(110.0)
-                        .hint_text("EU-001"),
+                let iota_resp = a11y::named(
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.entry.iota)
+                            .id(egui::Id::new("qso_entry_iota"))
+                            .desired_width(110.0)
+                            .hint_text("EU-001"),
+                    ),
+                    tr(key::QSO_IOTA, lang),
                 );
                 if iota_resp.changed() {
                     app.entry.iota = app.entry.iota.to_uppercase();
                 }
-                if side_button(ui, "🔍")
-                    .on_hover_text(tr(key::QSO_BROWSE_IOTA_TOOLTIP, lang))
-                    .clicked()
+                if a11y::named(
+                    side_button(ui, "🔍"),
+                    tr(key::QSO_BROWSE_IOTA_TOOLTIP, lang),
+                )
+                .on_hover_text(tr(key::QSO_BROWSE_IOTA_TOOLTIP, lang))
+                .clicked()
                 {
                     app.gui.dialogs.iota_dialog.open();
                 }
@@ -326,18 +375,24 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
             ui.label(format!("🗺 {}:", tr(key::QSO_STATE, lang)));
             ui.horizontal(|ui| {
-                let st_resp = ui.add(
-                    egui::TextEdit::singleline(&mut app.entry.state)
-                        .id(egui::Id::new("qso_entry_state"))
-                        .desired_width(110.0)
-                        .hint_text("CA"),
+                let st_resp = a11y::named(
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.entry.state)
+                            .id(egui::Id::new("qso_entry_state"))
+                            .desired_width(110.0)
+                            .hint_text("CA"),
+                    ),
+                    tr(key::QSO_STATE, lang),
                 );
                 if st_resp.changed() {
                     app.entry.state = app.entry.state.to_uppercase();
                 }
-                if side_button(ui, "🔍")
-                    .on_hover_text(tr(key::QSO_BROWSE_STATES_TOOLTIP, lang))
-                    .clicked()
+                if a11y::named(
+                    side_button(ui, "🔍"),
+                    tr(key::QSO_BROWSE_STATES_TOOLTIP, lang),
+                )
+                .on_hover_text(tr(key::QSO_BROWSE_STATES_TOOLTIP, lang))
+                .clicked()
                 {
                     app.gui.dialogs.states_dialog.open();
                 }
@@ -346,11 +401,14 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             ui.end_row();
 
             ui.label(format!("🏔 {}:", tr(key::QSO_SOTA, lang)));
-            let sota_resp = ui.add(
-                egui::TextEdit::singleline(&mut app.entry.sota)
-                    .id(egui::Id::new("qso_entry_sota"))
-                    .desired_width(110.0)
-                    .hint_text("SP/BZ-001"),
+            let sota_resp = a11y::named(
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.entry.sota)
+                        .id(egui::Id::new("qso_entry_sota"))
+                        .desired_width(110.0)
+                        .hint_text("SP/BZ-001"),
+                ),
+                tr(key::QSO_SOTA, lang),
             );
             if sota_resp.changed() {
                 app.entry.sota = app.entry.sota.to_uppercase();
@@ -359,11 +417,14 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             ui.end_row();
 
             ui.label(format!("🏔 {}:", tr(key::QSO_MY_SOTA, lang)));
-            let my_sota_resp = ui.add(
-                egui::TextEdit::singleline(&mut app.entry.my_refs.sota)
-                    .id(egui::Id::new("qso_entry_my_sota"))
-                    .desired_width(110.0)
-                    .hint_text("SP/BZ-001"),
+            let my_sota_resp = a11y::named(
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.entry.my_refs.sota)
+                        .id(egui::Id::new("qso_entry_my_sota"))
+                        .desired_width(110.0)
+                        .hint_text("SP/BZ-001"),
+                ),
+                tr(key::QSO_MY_SOTA, lang),
             );
             if my_sota_resp.changed() {
                 app.entry.my_refs.sota = app.entry.my_refs.sota.to_uppercase();
@@ -372,11 +433,14 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             ui.end_row();
 
             ui.label(format!("🌲 {}:", tr(key::QSO_MY_POTA, lang)));
-            let my_pota_resp = ui.add(
-                egui::TextEdit::singleline(&mut app.entry.my_refs.pota)
-                    .id(egui::Id::new("qso_entry_my_pota"))
-                    .desired_width(110.0)
-                    .hint_text("SP-0123"),
+            let my_pota_resp = a11y::named(
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.entry.my_refs.pota)
+                        .id(egui::Id::new("qso_entry_my_pota"))
+                        .desired_width(110.0)
+                        .hint_text("SP-0123"),
+                ),
+                tr(key::QSO_MY_POTA, lang),
             );
             if my_pota_resp.changed() {
                 app.entry.my_refs.pota = app.entry.my_refs.pota.to_uppercase();
@@ -386,18 +450,24 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
             ui.label(format!("📋 {}:", tr(key::QSO_QSL_VIA, lang)));
             ui.horizontal(|ui| {
-                let mgr_resp = ui.add(
-                    egui::TextEdit::singleline(&mut app.entry.qsl_manager)
-                        .id(egui::Id::new("qso_entry_qsl_via"))
-                        .desired_width(110.0)
-                        .hint_text(tr(key::QSO_QSL_MANAGER_HINT, lang)),
+                let mgr_resp = a11y::named(
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.entry.qsl_manager)
+                            .id(egui::Id::new("qso_entry_qsl_via"))
+                            .desired_width(110.0)
+                            .hint_text(tr(key::QSO_QSL_MANAGER_HINT, lang)),
+                    ),
+                    tr(key::QSO_QSL_VIA, lang),
                 );
                 if mgr_resp.changed() {
                     app.entry.qsl_manager = app.entry.qsl_manager.to_uppercase();
                 }
-                if side_button(ui, "🔍")
-                    .on_hover_text(tr(key::QSO_SEARCH_MANAGER_TOOLTIP, lang))
-                    .clicked()
+                if a11y::named(
+                    side_button(ui, "🔍"),
+                    tr(key::QSO_SEARCH_MANAGER_TOOLTIP, lang),
+                )
+                .on_hover_text(tr(key::QSO_SEARCH_MANAGER_TOOLTIP, lang))
+                .clicked()
                 {
                     let call = app.entry.callsign.clone();
                     app.gui.dialogs.qsl_manager_dialog.open_for_call(&call);
@@ -426,11 +496,14 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
     // 6. Komentarz i nagrywanie audio łączności
     ui.horizontal(|ui| {
-        ui.label(tr(key::QSO_COMMENT, lang));
-        let comment_resp = ui.add(
-            egui::TextEdit::singleline(&mut app.entry.comment)
-                .id(egui::Id::new("qso_entry_comment"))
-                .desired_width((ui.available_width() - COMMENT_BUTTON_RESERVE).max(60.0)),
+        let comment_label = ui.label(tr(key::QSO_COMMENT, lang));
+        let comment_resp = a11y::labelled(
+            ui.add(
+                egui::TextEdit::singleline(&mut app.entry.comment)
+                    .id(egui::Id::new("qso_entry_comment"))
+                    .desired_width((ui.available_width() - COMMENT_BUTTON_RESERVE).max(60.0)),
+            ),
+            &comment_label,
         );
 
         let is_rec = crate::media::audio_recorder::AudioRecorder::is_recording();
@@ -450,9 +523,12 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                     .chrome
                     .push_status_toast(crate::gui::state::ToastSeverity::Error, e.to_string());
             }
-        } else if side_button(
-            ui,
-            egui::RichText::new("● REC").color(palette.danger).strong(),
+        } else if a11y::named(
+            side_button(
+                ui,
+                egui::RichText::new("● REC").color(palette.danger).strong(),
+            ),
+            tr(key::QSO_START_RECORDING_TOOLTIP, lang),
         )
         .on_hover_text(tr(key::QSO_START_RECORDING_TOOLTIP, lang))
         .clicked()

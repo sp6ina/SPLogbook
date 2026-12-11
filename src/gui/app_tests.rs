@@ -11040,3 +11040,352 @@ fn v150_bandmap_panes_persist_and_old_configs_load_as_one_auto_pane() {
     assert_eq!(old.bandmap, BandmapConfig::default());
     assert_eq!(old.bandmap.panes[0].source, BandSource::Auto);
 }
+
+// =============================================================================================
+// v1.5.0 #8 (8B.1) — AccessKit: nazwy kontrolek, kolejność `Tab`, regiony `live`
+// =============================================================================================
+
+/// Dwie klatki (pierwsza rozgrzewa układ `Grid`), drzewo AccessKit z drugiej.
+fn v150_a11y_tree(
+    ctx: &egui::Context,
+    app: &mut SpLogApp,
+    events: Vec<egui::Event>,
+    render: fn(&mut SpLogApp, &mut egui::Ui),
+) -> crate::gui::a11y::audit::A11yTree {
+    let _ = crate::gui::a11y::audit::capture(ctx, Vec::new(), |ui| render(app, ui));
+    crate::gui::a11y::audit::capture(ctx, events, |ui| render(app, ui))
+}
+
+fn v150_render_qso_form(app: &mut SpLogApp, ui: &mut egui::Ui) {
+    crate::gui::qso_entry::render_qso_entry_body(app, ui);
+}
+
+fn v150_render_hud(app: &mut SpLogApp, ui: &mut egui::Ui) {
+    crate::gui::mini_hud::render_mini_hud_bar(app, ui);
+}
+
+/// Każda kontrolka formularza QSO ma jednoznaczną, zlokalizowaną nazwę (PL i EN).
+#[test]
+fn v150_a11y_qso_form_controls_are_named_in_pl_and_en() {
+    use crate::core::i18n::{Language, key, tr};
+    use egui::accesskit::Role;
+    for lang in [Language::Pl, Language::En] {
+        let mut app = qso_form_test_app();
+        app.gui.appearance.language = lang;
+        let ctx = egui::Context::default();
+        let tree = v150_a11y_tree(&ctx, &mut app, Vec::new(), v150_render_qso_form);
+
+        assert!(
+            tree.unnamed_controls().is_empty(),
+            "{lang:?}: kontrolki bez nazwy: {:#?}",
+            tree.unnamed_controls()
+        );
+        for (id, name_key) in [
+            ("qso_entry_callsign", key::QSO_CALLSIGN),
+            ("qso_entry_rst_sent", key::QSO_RST_SENT),
+            ("qso_entry_rst_rcvd", key::QSO_RST_RCVD),
+            ("qso_entry_name", key::QSO_NAME),
+            ("qso_entry_grid", key::QSO_LOCATOR),
+            ("qso_entry_qth", key::QSO_QTH),
+            ("qso_entry_pga", key::QSO_PGA),
+            ("qso_entry_iota", key::QSO_IOTA),
+            ("qso_entry_state", key::QSO_STATE),
+            ("qso_entry_sota", key::QSO_SOTA),
+            ("qso_entry_my_sota", key::QSO_MY_SOTA),
+            ("qso_entry_my_pota", key::QSO_MY_POTA),
+            ("qso_entry_qsl_via", key::QSO_QSL_VIA),
+            ("qso_entry_comment", key::QSO_COMMENT),
+        ] {
+            let node = tree
+                .node(egui::Id::new(id))
+                .unwrap_or_else(|| panic!("{lang:?}: brak węzła {id}"));
+            assert_eq!(node.role(), Role::TextInput, "{lang:?}: {id}");
+            assert_eq!(
+                tree.name(egui::Id::new(id)),
+                tr(name_key, lang),
+                "{lang:?}: {id}"
+            );
+        }
+        let mut combos = tree.names_with_role(Role::ComboBox);
+        combos.sort();
+        let mut expected = vec![tr(key::QSO_BAND, lang), tr(key::QSO_MODE, lang)];
+        expected.sort_unstable();
+        assert_eq!(combos, expected, "{lang:?}: pasmo i emisja");
+        let buttons = tree.names_with_role(Role::Button);
+        for name_key in [
+            key::QSO_BROWSE_IOTA_TOOLTIP,
+            key::QSO_BROWSE_STATES_TOOLTIP,
+            key::QSO_SEARCH_MANAGER_TOOLTIP,
+            key::QSO_START_RECORDING_TOOLTIP,
+        ] {
+            assert!(
+                buttons.iter().any(|b| b == tr(name_key, lang)),
+                "{lang:?}: przycisk z ikoną bez nazwy {name_key:?}: {buttons:?}"
+            );
+        }
+    }
+}
+
+/// Nazwy dostępności nie zmieniają kolejności `Tab` (znak → pasmo → emisja → RST).
+#[test]
+fn v150_a11y_names_keep_the_qso_form_tab_order() {
+    let mut app = qso_form_test_app();
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    focus_qso_field(&ctx, &mut app, "qso_entry_callsign");
+    let mut stops = Vec::new();
+    for _ in 0..3 {
+        run_qso_form_frame(
+            &ctx,
+            &mut app,
+            vec![key_press(egui::Key::Tab, egui::Modifiers::NONE)],
+        );
+        stops.push(ctx.memory(egui::Memory::focused));
+    }
+    // Znak -> Pasmo -> Tryb -> RST Sent (jak bez AccessKit, test powyżej).
+    assert_eq!(
+        stops[2],
+        Some(egui::Id::new("qso_entry_rst_sent")),
+        "{stops:?}"
+    );
+}
+
+/// Ostrzeżenie DUPE: widoczna etykieta i stały region statusu są `Assertive`; bez
+/// duplikatu region istnieje, ale jest pusty.
+#[test]
+fn v150_a11y_dupe_warning_is_an_assertive_live_region() {
+    use crate::core::i18n::{key, tr};
+    use egui::accesskit::{Live, Role};
+    let mut app = qso_form_test_app();
+    let lang = app.gui.appearance.language;
+    let ctx = egui::Context::default();
+
+    app.entry.callsign = "SP9DUP".to_string();
+    app.entry.band = "20m".to_string();
+    app.entry.mode = "CW".to_string();
+    let tree = v150_a11y_tree(&ctx, &mut app, Vec::new(), v150_render_qso_form);
+    let status = tree
+        .node(egui::Id::new(crate::gui::qso_entry::QSO_DUPE_STATUS_ID))
+        .expect("stały region DUPE");
+    assert_eq!(status.role(), Role::Status);
+    assert_eq!(status.live(), Some(Live::Assertive));
+    assert_eq!(status.value().unwrap_or_default(), "");
+    assert!(
+        tree.live_regions()
+            .iter()
+            .all(|(_, _, text)| text != tr(key::QSO_DUPE_LIVE, lang)),
+        "bez duplikatu nie ma ogłoszenia"
+    );
+
+    app.entry.past_qsos_for_active_call = vec![crate::core::qso::QsoRecord {
+        callsign: "SP9DUP".to_string(),
+        band: "20m".to_string(),
+        mode: "CW".to_string(),
+        ..Default::default()
+    }];
+    let tree = v150_a11y_tree(&ctx, &mut app, Vec::new(), v150_render_qso_form);
+    let regions = tree.live_regions();
+    let expected = tr(key::QSO_DUPE_LIVE, lang).to_string();
+    assert!(
+        regions.contains(&(Live::Assertive, Role::Status, expected.clone())),
+        "{regions:?}"
+    );
+    assert!(
+        regions.contains(&(Live::Assertive, Role::Label, expected)),
+        "widoczna etykieta DUPE też jest regionem Assertive: {regions:?}"
+    );
+}
+
+/// MiniHud (okno i pasek operacyjny): wszystkie kontrolki nazwane, pola z nazwami
+/// głównego formularza.
+#[test]
+fn v150_a11y_mini_hud_controls_are_named() {
+    use crate::core::i18n::{key, tr};
+    use egui::accesskit::Role;
+    for operating_bar in [false, true] {
+        let mut app = qso_form_test_app();
+        app.config.compact_hud_mode = true;
+        app.config.hud_operating_bar = operating_bar;
+        let lang = app.gui.appearance.language;
+        let ctx = egui::Context::default();
+        let tree = v150_a11y_tree(&ctx, &mut app, Vec::new(), v150_render_hud);
+
+        assert!(
+            tree.unnamed_controls().is_empty(),
+            "bar={operating_bar}: {:#?}",
+            tree.unnamed_controls()
+        );
+        assert_eq!(
+            tree.name(egui::Id::new("qso_entry_callsign")),
+            tr(key::QSO_CALLSIGN, lang)
+        );
+        assert_eq!(
+            tree.name(egui::Id::new("qso_entry_rst_sent")),
+            tr(key::QSO_RST_SENT, lang)
+        );
+        assert_eq!(
+            tree.name(egui::Id::new("qso_entry_rst_rcvd")),
+            tr(key::QSO_RST_RCVD, lang)
+        );
+        let mut combos = tree.names_with_role(Role::ComboBox);
+        combos.sort();
+        let mut expected = vec![tr(key::QSO_BAND, lang), tr(key::QSO_MODE, lang)];
+        expected.sort_unstable();
+        assert_eq!(combos, expected, "bar={operating_bar}");
+        if !operating_bar {
+            for (id, name_key) in [
+                ("qso_entry_name", key::QSO_NAME),
+                ("qso_entry_qth", key::QSO_QTH),
+                ("qso_entry_grid", key::QSO_LOCATOR),
+            ] {
+                assert_eq!(tree.name(egui::Id::new(id)), tr(name_key, lang), "{id}");
+            }
+            let buttons = tree.names_with_role(Role::Button);
+            for name_key in [
+                key::HUD_TUNE_DOWN_HINT,
+                key::HUD_TUNE_UP_HINT,
+                key::HUD_LOOKUP_HINT,
+            ] {
+                assert!(
+                    buttons.iter().any(|b| b == tr(name_key, lang)),
+                    "{name_key:?}: {buttons:?}"
+                );
+            }
+        }
+    }
+}
+
+/// MiniHud: `Tab` od pola znaku przechodzi przez pola w kolejności wizualnej, a każdy
+/// przystanek ma nazwę (brak ukrytych, nienazwanych stopów).
+#[test]
+fn v150_a11y_mini_hud_tab_order_is_clean() {
+    let mut app = qso_form_test_app();
+    app.config.compact_hud_mode = true;
+    let ctx = egui::Context::default();
+    let _ = v150_a11y_tree(&ctx, &mut app, Vec::new(), v150_render_hud);
+    assert!(
+        ctx.memory(|m| m.has_focus(egui::Id::new("qso_entry_callsign"))),
+        "wejście w tryb kompaktowy daje fokus w polu znaku"
+    );
+
+    let mut stops: Vec<(egui::Id, String)> = Vec::new();
+    for _ in 0..8 {
+        let tree = crate::gui::a11y::audit::capture(
+            &ctx,
+            vec![key_press(egui::Key::Tab, egui::Modifiers::NONE)],
+            |ui| v150_render_hud(&mut app, ui),
+        );
+        let focused = ctx
+            .memory(egui::Memory::focused)
+            .expect("Tab zawsze zostawia fokus na kontrolce");
+        let name = tree.name(focused);
+        assert!(
+            crate::gui::a11y::audit::has_words(&name),
+            "przystanek Tab bez nazwy: {focused:?} po {stops:?}"
+        );
+        stops.push((focused, name));
+    }
+    let position = |id: &str| {
+        stops
+            .iter()
+            .position(|(f, _)| *f == egui::Id::new(id))
+            .unwrap_or_else(|| panic!("{id} poza ścieżką Tab: {stops:?}"))
+    };
+    let order = [
+        position("qso_entry_rst_sent"),
+        position("qso_entry_rst_rcvd"),
+        position("qso_entry_name"),
+        position("qso_entry_qth"),
+        position("qso_entry_grid"),
+    ];
+    assert!(
+        order.windows(2).all(|w| w[0] < w[1]),
+        "kolejność wizualna: {stops:?}"
+    );
+    assert_eq!(order[1], order[0] + 1, "RST nadany → RST odebrany");
+}
+
+/// Toasty: ważność słownie, `Polite`/`Assertive` wg ważności, przycisk `✕` z nazwą; stałe
+/// regiony statusu istnieją także bez toastów.
+#[test]
+fn v150_a11y_toasts_announce_severity_with_politeness() {
+    use crate::core::i18n::{key, tr};
+    use crate::gui::a11y::{severity_name, toast_announcement};
+    use crate::gui::state::ToastSeverity;
+    use egui::accesskit::{Live, Role};
+    let mut app = qso_form_test_app();
+    let lang = app.gui.appearance.language;
+    let ctx = egui::Context::default();
+    let render = |app: &mut SpLogApp, ui: &mut egui::Ui| app.render_toasts(ui.ctx());
+
+    let tree = crate::gui::a11y::audit::capture(&ctx, Vec::new(), |ui| render(&mut app, ui));
+    for id in [
+        crate::gui::app::app_chrome::TOAST_STATUS_POLITE_ID,
+        crate::gui::app::app_chrome::TOAST_STATUS_ASSERTIVE_ID,
+    ] {
+        let node = tree.node(egui::Id::new(id)).expect("stały region toastów");
+        assert_eq!(node.role(), Role::Status);
+        assert_eq!(
+            node.value().unwrap_or_default(),
+            "",
+            "{id}: bez toastów pusty"
+        );
+    }
+
+    for (severity, message) in [
+        (ToastSeverity::Info, "QSO SP9A 20m"),
+        (ToastSeverity::Success, "LoTW 12/12"),
+        (ToastSeverity::Warning, "⚠ COM3 busy"),
+        (ToastSeverity::Error, "❌ DB write 42"),
+    ] {
+        app.gui.chrome.push_status_toast(severity, message);
+    }
+    let tree = crate::gui::a11y::audit::capture(&ctx, Vec::new(), |ui| render(&mut app, ui));
+    let polite = tree
+        .node(egui::Id::new(
+            crate::gui::app::app_chrome::TOAST_STATUS_POLITE_ID,
+        ))
+        .and_then(|n| n.value().map(str::to_owned))
+        .unwrap_or_default();
+    let assertive = tree
+        .node(egui::Id::new(
+            crate::gui::app::app_chrome::TOAST_STATUS_ASSERTIVE_ID,
+        ))
+        .and_then(|n| n.value().map(str::to_owned))
+        .unwrap_or_default();
+    assert_eq!(
+        polite,
+        format!(
+            "{}\n{}",
+            toast_announcement(ToastSeverity::Info, "QSO SP9A 20m", lang),
+            toast_announcement(ToastSeverity::Success, "LoTW 12/12", lang)
+        )
+    );
+    assert_eq!(
+        assertive,
+        format!(
+            "{}: COM3 busy\n{}: DB write 42",
+            severity_name(ToastSeverity::Warning, lang),
+            severity_name(ToastSeverity::Error, lang)
+        )
+    );
+    let regions = tree.live_regions();
+    for (severity, text, live) in [
+        (ToastSeverity::Info, "QSO SP9A 20m", Live::Polite),
+        (ToastSeverity::Error, "❌ DB write 42", Live::Assertive),
+    ] {
+        let expected = (live, Role::Label, toast_announcement(severity, text, lang));
+        assert!(regions.contains(&expected), "{expected:?} w {regions:?}");
+    }
+    assert!(
+        tree.unnamed_controls().is_empty(),
+        "{:#?}",
+        tree.unnamed_controls()
+    );
+    let dismiss = tree
+        .names_with_role(Role::Button)
+        .into_iter()
+        .filter(|n| n == tr(key::TOAST_DISMISS, lang))
+        .count();
+    assert!(dismiss >= 1, "przycisk ✕ musi mieć nazwę TOAST_DISMISS");
+}

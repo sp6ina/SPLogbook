@@ -10,6 +10,10 @@ use splogbook::core::station::AppConfig;
 use splogbook::gui::app::SpLogApp;
 use std::sync::{Arc, Mutex};
 
+/// Domyślny filtr logu (gdy brak `RUST_LOG`). `zbus`/`tracing` (adapter AccessKit na Linuksie,
+/// `v1.5.0` #8) logują handshake D-Bus na poziomie info — domyślnie tylko ostrzeżenia.
+const DEFAULT_LOG_FILTER: &str = "info,zbus=warn,tracing=warn";
+
 #[cfg(windows)]
 mod win32_instance_mutex {
     use std::ffi::c_void;
@@ -159,7 +163,7 @@ fn main() -> Result<(), eframe::Error> {
     // Inicjalizacja loggera diagnostycznego (RUST_LOG lub domyślnie info)
     // Nagłówek jak domyślny w env_logger: `[czas-UTC POZIOM cel] treść`, czas z jiff
     // (funkcja `humantime` w env_logger jest wyłączona, by nie dublować jiff w grafie).
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(DEFAULT_LOG_FILTER))
         .format(|buf, record| {
             use std::io::Write as _;
             let level_style = buf.default_level_style(record.level());

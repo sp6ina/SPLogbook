@@ -3,6 +3,7 @@
 // Ergonomiczny, kompaktowy pasek/okno operacyjne (Mini HUD) dla stacji SPLogbook
 
 use crate::core::i18n::{key, tr};
+use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
 use crate::gui::theme::ThemeExt;
 use eframe::egui;
@@ -169,12 +170,15 @@ pub fn render_mini_hud_bar(app: &mut SpLogApp, ui: &mut egui::Ui) {
 /// i przy wejściu w tryb kompaktowy.
 fn hud_callsign_field(app: &mut SpLogApp, ui: &mut egui::Ui, width: f32) -> egui::Response {
     let lang = app.gui.appearance.language;
-    let call_edit = ui.add(
-        egui::TextEdit::singleline(&mut app.entry.callsign)
-            .id(egui::Id::new(HUD_CALLSIGN_ID))
-            .font(egui::TextStyle::Heading)
-            .desired_width(width)
-            .hint_text(tr(key::HUD_DX_CALL_HINT, lang)),
+    let call_edit = a11y::named(
+        ui.add(
+            egui::TextEdit::singleline(&mut app.entry.callsign)
+                .id(egui::Id::new(HUD_CALLSIGN_ID))
+                .font(egui::TextStyle::Heading)
+                .desired_width(width)
+                .hint_text(tr(key::HUD_DX_CALL_HINT, lang)),
+        ),
+        tr(key::QSO_CALLSIGN, lang),
     );
     if app.entry.focus_callsign_requested {
         call_edit.request_focus();
@@ -189,18 +193,51 @@ fn hud_callsign_field(app: &mut SpLogApp, ui: &mut egui::Ui, width: f32) -> egui
 
 /// Pola RST (nadany/odebrany) z identyfikatorami głównego formularza.
 fn hud_rst_fields(app: &mut SpLogApp, ui: &mut egui::Ui, width: f32) -> [egui::Response; 2] {
+    let lang = app.gui.appearance.language;
     ui.label("RST:");
-    let sent = ui.add(
-        egui::TextEdit::singleline(&mut app.entry.rst_sent)
-            .id(egui::Id::new("qso_entry_rst_sent"))
-            .desired_width(width),
+    let sent = a11y::named(
+        ui.add(
+            egui::TextEdit::singleline(&mut app.entry.rst_sent)
+                .id(egui::Id::new("qso_entry_rst_sent"))
+                .desired_width(width),
+        ),
+        tr(key::QSO_RST_SENT, lang),
     );
-    let rcvd = ui.add(
-        egui::TextEdit::singleline(&mut app.entry.rst_rcvd)
-            .id(egui::Id::new("qso_entry_rst_rcvd"))
-            .desired_width(width),
+    let rcvd = a11y::named(
+        ui.add(
+            egui::TextEdit::singleline(&mut app.entry.rst_rcvd)
+                .id(egui::Id::new("qso_entry_rst_rcvd"))
+                .desired_width(width),
+        ),
+        tr(key::QSO_RST_RCVD, lang),
     );
     [sent, rcvd]
+}
+
+/// Lista pasma i emisji Mini HUD (okno i pasek) z nazwami dostępności.
+fn hud_band_mode(app: &mut SpLogApp, ui: &mut egui::Ui, salt: &str, widths: [f32; 2]) {
+    let lang = app.gui.appearance.language;
+    let band = egui::ComboBox::from_id_salt(format!("{salt}_band"))
+        .selected_text(&app.entry.band)
+        .width(widths[0])
+        .show_ui(ui, |ui| {
+            for band in &[
+                "160m", "80m", "40m", "30m", "20m", "17m", "15m", "12m", "10m", "6m", "2m", "70cm",
+            ] {
+                ui.selectable_value(&mut app.entry.band, band.to_string(), *band);
+            }
+        });
+    let _ = a11y::named(band.response, tr(key::QSO_BAND, lang));
+
+    let mode = egui::ComboBox::from_id_salt(format!("{salt}_mode"))
+        .selected_text(&app.entry.mode)
+        .width(widths[1])
+        .show_ui(ui, |ui| {
+            for mode in &["CW", "SSB", "FT8", "FT4", "RTTY", "AM", "FM"] {
+                ui.selectable_value(&mut app.entry.mode, mode.to_string(), *mode);
+            }
+        });
+    let _ = a11y::named(mode.response, tr(key::QSO_MODE, lang));
 }
 
 /// Wspólna treść okna Mini HUD (używana przez wariant okna oraz viewport always-on-top).
@@ -223,16 +260,14 @@ fn render_hud_body(app: &mut SpLogApp, ui: &mut egui::Ui, exit_compact: &mut boo
                     .color(palette.rx),
             );
 
-            if ui
-                .button("◀ -1k")
+            if a11y::named(ui.button("◀ -1k"), tr(key::HUD_TUNE_DOWN_HINT, lang))
                 .on_hover_text(tr(key::HUD_TUNE_DOWN_HINT, lang))
                 .clicked()
             {
                 let new_freq = app.cat.rig_state.frequency_hz.saturating_sub(1000);
                 app.set_vfo_frequency(new_freq);
             }
-            if ui
-                .button("▶ +1k")
+            if a11y::named(ui.button("▶ +1k"), tr(key::HUD_TUNE_UP_HINT, lang))
                 .on_hover_text(tr(key::HUD_TUNE_UP_HINT, lang))
                 .clicked()
             {
@@ -240,26 +275,7 @@ fn render_hud_body(app: &mut SpLogApp, ui: &mut egui::Ui, exit_compact: &mut boo
                 app.set_vfo_frequency(new_freq);
             }
 
-            egui::ComboBox::from_id_salt("hud_band")
-                .selected_text(&app.entry.band)
-                .width(55.0)
-                .show_ui(ui, |ui| {
-                    for band in &[
-                        "160m", "80m", "40m", "30m", "20m", "17m", "15m", "12m", "10m", "6m", "2m",
-                        "70cm",
-                    ] {
-                        ui.selectable_value(&mut app.entry.band, band.to_string(), *band);
-                    }
-                });
-
-            egui::ComboBox::from_id_salt("hud_mode")
-                .selected_text(&app.entry.mode)
-                .width(50.0)
-                .show_ui(ui, |ui| {
-                    for mode in &["CW", "SSB", "FT8", "FT4", "RTTY", "AM", "FM"] {
-                        ui.selectable_value(&mut app.entry.mode, mode.to_string(), *mode);
-                    }
-                });
+            hud_band_mode(app, ui, "hud", [55.0, 50.0]);
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
@@ -278,10 +294,12 @@ fn render_hud_body(app: &mut SpLogApp, ui: &mut egui::Ui, exit_compact: &mut boo
         ui.horizontal(|ui| {
             fields.push(hud_callsign_field(app, ui, 130.0));
 
-            if ui
-                .button(egui::RichText::new("🔍").strong())
-                .on_hover_text(tr(key::HUD_LOOKUP_HINT, lang))
-                .clicked()
+            if a11y::named(
+                ui.button(egui::RichText::new("🔍").strong()),
+                tr(key::HUD_LOOKUP_HINT, lang),
+            )
+            .on_hover_text(tr(key::HUD_LOOKUP_HINT, lang))
+            .clicked()
             {
                 app.lookup_active_callsign_online();
             }
@@ -303,28 +321,33 @@ fn render_hud_body(app: &mut SpLogApp, ui: &mut egui::Ui, exit_compact: &mut boo
         // 3. Dodatkowe dane korespondenta: Imię, QTH, Grid
         ui.horizontal(|ui| {
             ui.label(tr(key::HUD_NAME_LABEL, lang));
-            fields.push(
+            fields.push(a11y::named(
                 ui.add(
                     egui::TextEdit::singleline(&mut app.entry.name)
                         .id(egui::Id::new("qso_entry_name"))
                         .desired_width(85.0),
                 ),
-            );
+                tr(key::QSO_NAME, lang),
+            ));
 
             ui.label("QTH:");
-            fields.push(
+            fields.push(a11y::named(
                 ui.add(
                     egui::TextEdit::singleline(&mut app.entry.qth)
                         .id(egui::Id::new("qso_entry_qth"))
                         .desired_width(90.0),
                 ),
-            );
+                tr(key::QSO_QTH, lang),
+            ));
 
             ui.label(format!("{}:", tr(key::GEO_LOCATOR, lang)));
-            let grid_edit = ui.add(
-                egui::TextEdit::singleline(&mut app.entry.grid)
-                    .id(egui::Id::new("qso_entry_grid"))
-                    .desired_width(60.0),
+            let grid_edit = a11y::named(
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.entry.grid)
+                        .id(egui::Id::new("qso_entry_grid"))
+                        .desired_width(60.0),
+                ),
+                tr(key::QSO_LOCATOR, lang),
             );
             if grid_edit.changed() {
                 app.entry.grid = app.entry.grid.to_uppercase();
@@ -407,26 +430,7 @@ fn render_operating_bar(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
             ui.separator();
 
-            egui::ComboBox::from_id_salt("opbar_band")
-                .selected_text(&app.entry.band)
-                .width(52.0)
-                .show_ui(ui, |ui| {
-                    for band in &[
-                        "160m", "80m", "40m", "30m", "20m", "17m", "15m", "12m", "10m", "6m", "2m",
-                        "70cm",
-                    ] {
-                        ui.selectable_value(&mut app.entry.band, band.to_string(), *band);
-                    }
-                });
-
-            egui::ComboBox::from_id_salt("opbar_mode")
-                .selected_text(&app.entry.mode)
-                .width(48.0)
-                .show_ui(ui, |ui| {
-                    for mode in &["CW", "SSB", "FT8", "FT4", "RTTY", "AM", "FM"] {
-                        ui.selectable_value(&mut app.entry.mode, mode.to_string(), *mode);
-                    }
-                });
+            hud_band_mode(app, ui, "opbar", [52.0, 48.0]);
 
             ui.separator();
 

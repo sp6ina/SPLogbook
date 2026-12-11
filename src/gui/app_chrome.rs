@@ -10,6 +10,11 @@ use crate::gui::theme::{
 /// Maksymalna szerokość tekstu pojedynczego toastu (dłuższe komunikaty zawijają się).
 const TOAST_TEXT_MAX_WIDTH: f32 = 380.0;
 
+/// Stałe regiony `live` toastów (AccessKit, D-07): uprzejmy (informacja, sukces) i pilny
+/// (ostrzeżenie, błąd). Rysowane w każdej klatce, także puste.
+pub(crate) const TOAST_STATUS_POLITE_ID: &str = "status_toast_live_polite";
+pub(crate) const TOAST_STATUS_ASSERTIVE_ID: &str = "status_toast_live_assertive";
+
 /// Szerokość okna, powyżej której pasek statusu pokazuje napis wersji.
 const STATUS_BAR_VERSION_MIN_WIDTH: f32 = 1600.0;
 /// Minimalna szerokość, od której komunikat statusu jest w ogóle pokazywany (skracany wielokropkiem).
@@ -511,7 +516,7 @@ impl SpLogApp {
     }
 
     /// Rysuje widoczne toasty (maks. kilka naraz, najstarszy u góry) i obsługuje ✕.
-    fn render_toasts(&mut self, ctx: &egui::Context) {
+    pub(crate) fn render_toasts(&mut self, ctx: &egui::Context) {
         let now = std::time::Instant::now();
         self.gui.chrome.toasts.tick(now);
         let visible: Vec<(u64, crate::gui::state::ToastSeverity, String)> = self
@@ -522,11 +527,12 @@ impl SpLogApp {
             .iter()
             .map(|t| (t.id, t.severity, t.message.clone()))
             .collect();
+        let lang = self.gui.appearance.language;
+        render_toast_live_regions(ctx, &visible, lang);
         if visible.is_empty() {
             return;
         }
 
-        let lang = self.gui.appearance.language;
         let mut dismissed: Option<u64> = None;
         egui::Area::new(egui::Id::new("status_toast_area"))
             .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-20.0, -40.0))
@@ -549,18 +555,27 @@ impl SpLogApp {
                                     );
                                     ui.scope(|ui| {
                                         ui.set_max_width(TOAST_TEXT_MAX_WIDTH);
-                                        ui.add(
+                                        let text = ui.add(
                                             egui::Label::new(
                                                 egui::RichText::new(message)
                                                     .color(palette.text_primary),
                                             )
                                             .wrap(),
                                         );
+                                        crate::gui::a11y::live_text(
+                                            &text,
+                                            crate::gui::a11y::toast_live(*severity),
+                                            &crate::gui::a11y::toast_announcement(
+                                                *severity, message, lang,
+                                            ),
+                                        );
                                     });
-                                    if ui
-                                        .small_button("✕")
-                                        .on_hover_text(tr(key::TOAST_DISMISS, lang))
-                                        .clicked()
+                                    if crate::gui::a11y::named(
+                                        ui.small_button("✕"),
+                                        tr(key::TOAST_DISMISS, lang),
+                                    )
+                                    .on_hover_text(tr(key::TOAST_DISMISS, lang))
+                                    .clicked()
                                     {
                                         dismissed = Some(*id);
                                     }
@@ -834,5 +849,27 @@ impl SpLogApp {
                 self.gui.chrome.show_legend_window = false;
             }
         }
+    }
+}
+
+/// Stałe regiony `live` toastów: treść = widoczne toasty danej pilności z ważnością słownie.
+fn render_toast_live_regions(
+    ctx: &egui::Context,
+    visible: &[(u64, crate::gui::state::ToastSeverity, String)],
+    lang: crate::core::i18n::Language,
+) {
+    use crate::gui::a11y;
+    use egui::accesskit::Live;
+    for (region_id, live) in [
+        (TOAST_STATUS_POLITE_ID, Live::Polite),
+        (TOAST_STATUS_ASSERTIVE_ID, Live::Assertive),
+    ] {
+        let text = visible
+            .iter()
+            .filter(|(_, severity, _)| a11y::toast_live(*severity) == live)
+            .map(|(_, severity, message)| a11y::toast_announcement(*severity, message, lang))
+            .collect::<Vec<_>>()
+            .join("\n");
+        a11y::status_region(ctx, egui::Id::new(region_id), live, &text);
     }
 }

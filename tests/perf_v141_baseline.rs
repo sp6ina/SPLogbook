@@ -67,6 +67,14 @@ const CHILD_DB_ENV: &str = "SPLOG_PERF_DB";
 const CHILD_REF_ENV: &str = "SPLOG_PERF_REF_DIR";
 const CHILD_OUT_ENV: &str = "SPLOG_PERF_OUT";
 const CHILD_WORK_ENV: &str = "SPLOG_PERF_WORK_DIR";
+/// `v1.5.0` #8 (8B.1): `1` = the child calls `Context::enable_accesskit()`, i.e. egui builds
+/// the AccessKit tree every frame as it does while a screen reader is active (worst case).
+/// Unset = no tree, as on a desktop without an assistive technology.
+const ACCESSKIT_ENV: &str = "SPLOG_PERF_ACCESSKIT";
+
+fn accesskit_tree_requested() -> bool {
+    std::env::var(ACCESSKIT_ENV).is_ok_and(|v| v == "1")
+}
 const CHILD_TEST_NAME: &str = "perf_v141_child_worker";
 
 const DEFAULT_SIZES: &[usize] = &[200_000, 500_000];
@@ -936,6 +944,9 @@ fn run_child() -> Value {
     app.gui.chrome.show_welcome_wizard = false;
     app.solar.band_alert_enabled = false;
     let ctx = egui::Context::default();
+    if accesskit_tree_requested() {
+        ctx.enable_accesskit();
+    }
     app.set_egui_ctx(ctx.clone());
     app.configure_egui(&ctx);
     let t_build = t0.elapsed();
@@ -2146,6 +2157,7 @@ fn perf_v141_gui_data_baseline_e2e() {
         },
         "method": {
             "runs_per_size": runs,
+            "accesskit_tree": accesskit_tree_requested(),
             "screen_points": [SCREEN_W, SCREEN_H],
             "frame": "egui::Context::run_ui(render_main_ui) + Context::tessellate, CPU only",
             "startup_origin": "child test entry (before reference data load); \
