@@ -224,17 +224,102 @@ impl AstronomyEngine {
 mod tests {
     use super::*;
 
+    /// Obserwator: Wrocław (JO81WA).
+    const WROCLAW: (f64, f64) = (51.1079, 17.0385);
+    /// Promień równikowy Ziemi użyty przez model (km).
+    const EARTH_RADIUS_KM: f64 = 6378.137;
+    /// Fizyczne skrajności geocentrycznej odległości Księżyca (km): najbliższe perygeum
+    /// ~356 400 km, najdalsze apogeum ~406 700 km.
+    const PERIGEE_MIN_KM: f64 = 356_400.0;
+    const APOGEE_MAX_KM: f64 = 406_700.0;
+    /// Dokładność uproszczonego modelu (główne perturbacje) dla odległości (km).
+    const MODEL_TOLERANCE_KM: f64 = 500.0;
+
+    fn eme_at(utc: &str) -> EmeStatus {
+        let ts = utc.parse::<jiff::Timestamp>().unwrap();
+        AstronomyEngine::calculate_eme(WROCLAW.0, WROCLAW.1, ts)
+    }
+
+    /// `calculate_eme` zwraca odległość **topocentryczną** (od obserwatora, nie od środka Ziemi):
+    /// różni się od geocentrycznej najwyżej o promień Ziemi, więc fizyczny zakres to
+    /// ~350 000 km (perygeum, Księżyc w zenicie) do ~413 100 km (apogeum, Księżyc w nadirze).
+    fn assert_physical(utc: &str, eme: &EmeStatus) {
+        let min = PERIGEE_MIN_KM - EARTH_RADIUS_KM - MODEL_TOLERANCE_KM;
+        let max = APOGEE_MAX_KM + EARTH_RADIUS_KM + MODEL_TOLERANCE_KM;
+        let km = eme.moon.distance_km;
+        assert!(
+            (min..=max).contains(&km),
+            "{utc}: topocentric Moon distance {km:.0} km outside [{min:.0}, {max:.0}]"
+        );
+        assert!(eme.sun.distance_km >= 140_000_000.0, "{utc}: Sun distance");
+        assert!(
+            (250.0..=255.0).contains(&eme.path_loss_144_db),
+            "{utc}: EME path loss {} dB",
+            eme.path_loss_144_db
+        );
+    }
+
+    /// Stałe chwile UTC zamiast zegara: wynik nie zależy od dnia uruchomienia testu.
     #[test]
     fn test_lunar_coordinates() {
-        // Obliczenia dla Wrocławia (JO81WA)
-        let wroclaw_lat = 51.1079;
-        let wroclaw_lon = 17.0385;
-        let now = jiff::Timestamp::now();
-        let eme = AstronomyEngine::calculate_eme(wroclaw_lat, wroclaw_lon, now);
+        // Perygeum 2016-11-14 11:23 UTC (geocentrycznie 356 509 km), Księżyc pod horyzontem
+        // Wrocławia — odległość topocentryczna większa od geocentrycznej, ale < 1 R⊕ różnicy.
+        let utc = "2016-11-14T11:23:00Z";
+        let perigee = eme_at(utc);
+        assert_physical(utc, &perigee);
+        let km = perigee.moon.distance_km;
+        assert!(
+            (356_509.0 - EARTH_RADIUS_KM - MODEL_TOLERANCE_KM
+                ..=356_509.0 + EARTH_RADIUS_KM + MODEL_TOLERANCE_KM)
+                .contains(&km),
+            "{utc}: perigee distance {km:.0} km"
+        );
+        assert!(
+            !perigee.moon.is_visible,
+            "{utc}: the Moon is below the horizon"
+        );
 
-        assert!(eme.moon.distance_km >= 350_000.0 && eme.moon.distance_km <= 410_000.0);
-        assert!(eme.sun.distance_km >= 140_000_000.0);
-        assert!(eme.path_loss_144_db >= 250.0 && eme.path_loss_144_db <= 255.0);
+        // Apogeum 2019-09-13 13:32 UTC (geocentrycznie 406 377 km).
+        let utc = "2019-09-13T13:32:00Z";
+        let apogee = eme_at(utc);
+        assert_physical(utc, &apogee);
+        let km = apogee.moon.distance_km;
+        assert!(
+            (406_377.0 - EARTH_RADIUS_KM - MODEL_TOLERANCE_KM
+                ..=406_377.0 + EARTH_RADIUS_KM + MODEL_TOLERANCE_KM)
+                .contains(&km),
+            "{utc}: apogee distance {km:.0} km"
+        );
+        assert!(km > perigee.moon.distance_km + 40_000.0);
+
+        // Regresja 2026-12-10: blisko apogeum, Księżyc ~51° pod horyzontem — topocentrycznie
+        // ponad 410 000 km (dawna, zbyt ciasna granica testu zależnego od zegara).
+        let utc = "2026-12-10T21:26:00Z";
+        let regression = eme_at(utc);
+        assert_physical(utc, &regression);
+        assert!(regression.moon.distance_km > 410_000.0);
+        assert!(!regression.moon.is_visible);
+    }
+
+    /// Przegląd całego roku co 6 h: każda odległość mieści się w zakresie fizycznym.
+    #[test]
+    fn lunar_distance_stays_physical_over_a_year() {
+        let start = "2026-01-01T00:00:00Z".parse::<jiff::Timestamp>().unwrap();
+        let (mut min, mut max) = (f64::MAX, f64::MIN);
+        for step in 0..(365 * 4) {
+            let ts = start
+                .checked_add(jiff::SignedDuration::from_hours(6 * step))
+                .unwrap();
+            let eme = AstronomyEngine::calculate_eme(WROCLAW.0, WROCLAW.1, ts);
+            assert_physical(&ts.to_string(), &eme);
+            min = min.min(eme.moon.distance_km);
+            max = max.max(eme.moon.distance_km);
+        }
+        // Rok obejmuje kilkanaście perygeów i apogeów: zakres musi je pokazać.
+        assert!(
+            min < 362_000.0 && max > 404_000.0,
+            "range {min:.0}..{max:.0} km"
+        );
     }
 
     #[test]
