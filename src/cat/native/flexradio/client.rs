@@ -9,6 +9,7 @@
 //! pojedynczego właściciela strumienia (brak Arc<Mutex<TcpStream>>),
 //! asynchroniczne timeouty, buforowanie i idempotentne rozłączenie.
 
+use crate::cat::frame_log::{FrameDirection, FrameTap};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -93,6 +94,8 @@ pub struct FlexRadioConnection {
     version: Option<String>,
     client_handle: Option<String>,
     early_messages: Vec<FlexInboundMessage>,
+    /// Rejestracja ramek CAT (diagnostyka `v1.5.0` #9).
+    frame_tap: Option<FrameTap>,
 }
 
 impl FlexRadioConnection {
@@ -127,6 +130,7 @@ impl FlexRadioConnection {
             version: None,
             client_handle: None,
             early_messages: Vec::new(),
+            frame_tap: None,
         })
     }
 
@@ -195,6 +199,9 @@ impl FlexRadioConnection {
                 });
             }
 
+            if let Some(tap) = &self.frame_tap {
+                tap.record_lines(FrameDirection::Rx, &temp[..n]);
+            }
             self.read_buffer.extend_from_slice(&temp[..n]);
             let messages = self.codec.decode_stream(&mut self.read_buffer)?;
 
@@ -244,10 +251,18 @@ impl FlexRadioConnection {
         self.handshake_state = HandshakeState::Ready;
     }
 
+    /// Ustawia rejestrację ramek (przed powitaniem, aby objęła `V`/`H`).
+    pub fn set_frame_tap(&mut self, tap: Option<FrameTap>) {
+        self.frame_tap = tap;
+    }
+
     /// Wysyła komendę do radia przez strumień TCP z limitem czasu.
     pub async fn send_command(&mut self, cmd: &FlexCommand) -> Result<(), FlexProtocolError> {
         let line = cmd.encode();
         let bytes = line.as_bytes();
+        if let Some(tap) = &self.frame_tap {
+            tap.record_lines(FrameDirection::Tx, bytes);
+        }
 
         let write_fut = self.stream.write_all(bytes);
         match tokio::time::timeout(self.config.write_timeout, write_fut).await {
@@ -290,6 +305,9 @@ impl FlexRadioConnection {
                         max: self.config.max_buffer_size,
                         actual: self.read_buffer.len() + n,
                     });
+                }
+                if let Some(tap) = &self.frame_tap {
+                    tap.record_lines(FrameDirection::Rx, &temp[..n]);
                 }
                 self.read_buffer.extend_from_slice(&temp[..n]);
                 let more = self.codec.decode_stream(&mut self.read_buffer)?;

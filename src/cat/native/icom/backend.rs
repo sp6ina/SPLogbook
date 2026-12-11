@@ -9,6 +9,7 @@
 //! - odczyt i zapis częstotliwości BCD, emisji, filtrów, S-metra, mocy i PTT,
 //! - pełna zgodność z kontraktem [`RigBackend`] oraz typowanymi błędami [`RigError`].
 
+use crate::cat::frame_log::{FrameEncoding, FrameTap};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -32,6 +33,8 @@ pub struct IcomCiVBackend {
     radio_address: u8,
     controller_address: u8,
     transport: Option<AsyncFramedTransport<Box<dyn AsyncReaderWriter>>>,
+    /// Rejestracja ramek CAT (diagnostyka `v1.5.0` #9).
+    frame_tap: Option<FrameTap>,
     mock_stream: Option<Box<dyn AsyncReaderWriter>>,
     state: RigState,
     codec: IcomCiVCodec,
@@ -52,6 +55,7 @@ impl IcomCiVBackend {
             radio_address: addr,
             controller_address: CI_V_CONTROLLER,
             transport: None,
+            frame_tap: None,
             mock_stream: None,
             state: RigState::default(),
             codec: IcomCiVCodec::new(CI_V_CONTROLLER, addr),
@@ -76,6 +80,7 @@ impl IcomCiVBackend {
             radio_address: addr,
             controller_address: CI_V_CONTROLLER,
             transport: None,
+            frame_tap: None,
             mock_stream: Some(Box::new(stream)),
             state: RigState::default(),
             codec: IcomCiVCodec::new(CI_V_CONTROLLER, addr),
@@ -440,6 +445,14 @@ impl IcomCiVBackend {
 }
 
 impl RigBackend for IcomCiVBackend {
+    fn attach_frame_tap(&mut self, tap: FrameTap) {
+        let tap = tap.with_encoding(FrameEncoding::Binary);
+        if let Some(transport) = self.transport.as_mut() {
+            transport.set_frame_tap(Some(tap.clone()));
+        }
+        self.frame_tap = Some(tap);
+    }
+
     fn kind(&self) -> CatBackendKind {
         CatBackendKind::IcomCiV
     }
@@ -460,12 +473,15 @@ impl RigBackend for IcomCiVBackend {
             }
 
             if let Some(mock) = self.mock_stream.take() {
-                self.transport = Some(AsyncFramedTransport::from_stream(
-                    mock,
-                    self.config.max_buffer_size,
-                    self.config.read_timeout,
-                    self.config.write_timeout,
-                ));
+                self.transport = Some(
+                    (AsyncFramedTransport::from_stream(
+                        mock,
+                        self.config.max_buffer_size,
+                        self.config.read_timeout,
+                        self.config.write_timeout,
+                    ))
+                    .with_frame_tap(self.frame_tap.clone()),
+                );
             } else {
                 let stream = open_serial_stream(&self.config)
                     .map_err(|e| e.to_rig_error(CatBackendKind::IcomCiV, &self.config.port_name))?;
@@ -476,7 +492,7 @@ impl RigBackend for IcomCiVBackend {
                     self.config.read_timeout,
                     self.config.write_timeout,
                 );
-                self.transport = Some(boxed_transport);
+                self.transport = Some((boxed_transport).with_frame_tap(self.frame_tap.clone()));
             }
 
             self.state.connected = true;

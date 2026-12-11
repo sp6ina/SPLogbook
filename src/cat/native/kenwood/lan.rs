@@ -7,6 +7,7 @@
 //! Działa w oparciu o protokół TCP na porcie 60000 z sekwencją handshake `##CN`,
 //! opcjonalnym uwierzytelnianiem `##ID` oraz bezpiecznym maskowaniem haseł.
 
+use crate::cat::frame_log::{FrameEncoding, FrameTap, KNS_ID_REDACTED};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -150,6 +151,15 @@ impl std::fmt::Debug for KenwoodLanTransport {
 impl KenwoodLanTransport {
     /// Nawiązuje rzeczywiste połączenie TCP i przeprowadza sekwencję powitania.
     pub async fn connect(config: &KenwoodLanConfig) -> Result<Self, RigError> {
+        Self::connect_tapped(config, None).await
+    }
+
+    /// Jak [`Self::connect`], z rejestracją ramek od pierwszego bajtu powitania (`##CN`);
+    /// logowanie `##ID` trafia do diagnostyki wyłącznie jako `##ID[REDACTED];` (O7).
+    pub async fn connect_tapped(
+        config: &KenwoodLanConfig,
+        frame_tap: Option<FrameTap>,
+    ) -> Result<Self, RigError> {
         let endpoint = format!("{}:{}", config.host, config.port);
         let connect_fut = tokio::net::TcpStream::connect(&endpoint);
 
@@ -187,6 +197,14 @@ impl KenwoodLanTransport {
                 .is_some_and(|model| model.to_ascii_uppercase().contains("990")),
         };
 
+        let encoding = if transport.utf16 {
+            FrameEncoding::Utf16Le
+        } else {
+            FrameEncoding::Text
+        };
+        transport
+            .framed
+            .set_frame_tap(frame_tap.map(|tap| tap.with_encoding(encoding)));
         transport.handshake(config).await?;
         Ok(transport)
     }
@@ -195,6 +213,15 @@ impl KenwoodLanTransport {
     pub async fn from_stream(
         stream: Box<dyn AsyncReaderWriter>,
         config: &KenwoodLanConfig,
+    ) -> Result<Self, RigError> {
+        Self::from_stream_tapped(stream, config, None).await
+    }
+
+    /// Jak [`Self::from_stream`], z rejestracją ramek (testy i atrapy).
+    pub async fn from_stream_tapped(
+        stream: Box<dyn AsyncReaderWriter>,
+        config: &KenwoodLanConfig,
+        frame_tap: Option<FrameTap>,
     ) -> Result<Self, RigError> {
         let endpoint = format!("{}:{}", config.host, config.port);
         let framed = AsyncFramedTransport::from_stream(
@@ -214,6 +241,14 @@ impl KenwoodLanTransport {
                 .is_some_and(|model| model.to_ascii_uppercase().contains("990")),
         };
 
+        let encoding = if transport.utf16 {
+            FrameEncoding::Utf16Le
+        } else {
+            FrameEncoding::Text
+        };
+        transport
+            .framed
+            .set_frame_tap(frame_tap.map(|tap| tap.with_encoding(encoding)));
         transport.handshake(config).await?;
         Ok(transport)
     }
@@ -272,7 +307,7 @@ impl KenwoodLanTransport {
                         // Bezpieczny zapis poświadczeń (bez ich logowania)
                         let auth_bytes = self.encode_text(&auth_cmd);
                         self.framed
-                            .write_all(&auth_bytes)
+                            .write_all_redacted(&auth_bytes, KNS_ID_REDACTED)
                             .await
                             .map_err(|e| e.to_rig_error(CatBackendKind::Kenwood, &self.endpoint))?;
 

@@ -3,8 +3,10 @@
 
 pub mod backend;
 pub mod config;
+pub mod diagnostics_report;
 pub mod factory;
 pub mod flrig;
+pub mod frame_log;
 pub mod hamlib;
 pub mod hamlib_tools;
 pub mod hub;

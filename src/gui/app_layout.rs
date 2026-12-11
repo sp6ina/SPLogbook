@@ -676,6 +676,8 @@ impl SpLogApp {
             }
         }
 
+        crate::gui::cat_diagnostics::render_cat_diagnostics_window(self, ctx);
+
         if self.gui.dialogs.cw_terminal_dialog.is_open {
             let macros = self.cw.macros.clone();
             let actions = self.gui.dialogs.cw_terminal_dialog.render(

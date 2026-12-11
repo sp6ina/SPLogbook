@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 use super::tcp::{self, MAX_LINE_LEN};
+use crate::cat::frame_log::{FrameDirection, FrameEncoding, FrameTap};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -434,6 +435,8 @@ pub struct HamlibBackend {
     reader: Option<BufReader<OwnedReadHalf>>,
     writer: Option<OwnedWriteHalf>,
     last_mode: Option<String>,
+    /// Rejestracja ramek CAT (diagnostyka `v1.5.0` #9).
+    frame_tap: Option<FrameTap>,
 }
 
 impl HamlibBackend {
@@ -452,6 +455,7 @@ impl HamlibBackend {
             reader: None,
             writer: None,
             last_mode: None,
+            frame_tap: None,
         }
     }
 
@@ -468,6 +472,9 @@ impl HamlibBackend {
     }
 
     async fn write_cmd_internal(&mut self, cmd: &str) -> Result<(), RigError> {
+        if let Some(tap) = &self.frame_tap {
+            tap.record_lines(FrameDirection::Tx, cmd.as_bytes());
+        }
         let Some(writer) = self.writer.as_mut() else {
             return Err(RigError::NotConnected);
         };
@@ -520,6 +527,9 @@ impl HamlibBackend {
                             "response line exceeded maximum length of {MAX_LINE_LEN} bytes"
                         ),
                     });
+                }
+                if let Some(tap) = &self.frame_tap {
+                    tap.record_lines(FrameDirection::Rx, line.as_bytes());
                 }
                 Ok(line)
             }
@@ -782,6 +792,10 @@ fn parse_rprt(line: &str) -> Result<(), RigError> {
 }
 
 impl RigBackend for HamlibBackend {
+    fn attach_frame_tap(&mut self, tap: FrameTap) {
+        self.frame_tap = Some(tap.with_encoding(FrameEncoding::Text));
+    }
+
     fn kind(&self) -> CatBackendKind {
         CatBackendKind::Hamlib
     }

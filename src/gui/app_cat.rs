@@ -298,6 +298,8 @@ impl SpLogApp {
 
         // 3. Asynchroniczne uruchomienie CatRuntime przez warstwę Tokio
         let mut old_rt = self.cat.runtime.clone();
+        // O4: bufory diagnostyki CAT przeżywają restart środowiska (ten sam rejestr).
+        let frame_logs = self.gui.dialogs.cat_diagnostics.frame_logs.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.cat.start_rx = Some(rx);
 
@@ -305,7 +307,9 @@ impl SpLogApp {
             let _ = old_rt
                 .shutdown(std::time::Duration::from_millis(1500))
                 .await;
-            let res = crate::cat::runtime::CatRuntime::start(&station_cfg).await;
+            let res =
+                crate::cat::runtime::CatRuntime::start_with_frame_logs(&station_cfg, frame_logs)
+                    .await;
             let _ = tx.send(res);
         });
 

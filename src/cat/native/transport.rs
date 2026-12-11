@@ -11,6 +11,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::cat::backend::CatBackendKind;
+use crate::cat::frame_log::{FrameDirection, FrameTap};
 use crate::cat::rig::RigError;
 
 /// Bity danych portu szeregowego.
@@ -183,6 +184,8 @@ pub struct AsyncFramedTransport<IO> {
     read_timeout: Duration,
     write_timeout: Duration,
     closed: bool,
+    /// Rejestracja ramek CAT (diagnostyka `v1.5.0` #9); `None` = brak rejestracji.
+    frame_tap: Option<FrameTap>,
 }
 
 impl<IO> AsyncFramedTransport<IO>
@@ -203,7 +206,21 @@ where
             read_timeout,
             write_timeout,
             closed: false,
+            frame_tap: None,
         }
+    }
+
+    /// Ten sam transport z rejestracją ramek (TX przy zapisie, RX przy zdjęciu ramki
+    /// z bufora przez kodek w [`Self::consume`]).
+    #[must_use]
+    pub fn with_frame_tap(mut self, tap: Option<FrameTap>) -> Self {
+        self.frame_tap = tap;
+        self
+    }
+
+    /// Ustawia (lub zdejmuje) rejestrację ramek w działającym transporcie.
+    pub fn set_frame_tap(&mut self, tap: Option<FrameTap>) {
+        self.frame_tap = tap;
     }
 
     /// Sprawdza, czy połączenie jest otwarte.
@@ -219,6 +236,9 @@ where
     /// Usuwa `amount` przetworzonych bajtów z początku bufora.
     pub fn consume(&mut self, amount: usize) {
         let count = amount.min(self.buffer.len());
+        if let Some(tap) = &self.frame_tap {
+            tap.record(FrameDirection::Rx, &self.buffer[..count]);
+        }
         self.buffer.drain(..count);
     }
 
@@ -229,6 +249,26 @@ where
 
     /// Asynchronicznie zapisuje całość bufora danych z limitem czasu.
     pub async fn write_all(&mut self, data: &[u8]) -> Result<(), TransportError> {
+        if let Some(tap) = &self.frame_tap {
+            tap.record(FrameDirection::Tx, data);
+        }
+        self.write_untapped(data).await
+    }
+
+    /// Zapis ramki z danymi poufnymi (logowanie KNS): w buforze diagnostyki zamiast bajtów
+    /// ląduje wyłącznie `placeholder` (O7).
+    pub async fn write_all_redacted(
+        &mut self,
+        data: &[u8],
+        placeholder: &str,
+    ) -> Result<(), TransportError> {
+        if let Some(tap) = &self.frame_tap {
+            tap.record_redacted(FrameDirection::Tx, data.len(), placeholder);
+        }
+        self.write_untapped(data).await
+    }
+
+    async fn write_untapped(&mut self, data: &[u8]) -> Result<(), TransportError> {
         if self.closed {
             return Err(TransportError::Closed);
         }

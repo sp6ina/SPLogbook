@@ -10,6 +10,7 @@
 //! - Bezpieczne i asynchroniczne delegowanie poleceń domenowych,
 //! - Kontrolowany, deterministyczny i idempotentny shutdown.
 
+use crate::cat::frame_log::FrameLogRegistry;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock as StdRwLock};
@@ -112,6 +113,8 @@ pub struct CatRuntime {
     wake_signal: Arc<std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
     /// Ograniczona kolejka spotów dla panoramy SDR (H-04); zadanie powstaje przy pierwszym spocie.
     spot_queue: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::Sender<RigCommand>>>>,
+    /// Bufory diagnostyki CAT per `RigId` (`v1.5.0` #9); przekazywane między uruchomieniami.
+    frame_logs: FrameLogRegistry,
 }
 
 impl Default for CatRuntime {
@@ -136,6 +139,7 @@ impl CatRuntime {
             sync_panic_observed: Arc::new(AtomicBool::new(false)),
             wake_signal: Arc::new(std::sync::Mutex::new(None)),
             spot_queue: Arc::new(std::sync::Mutex::new(None)),
+            frame_logs: FrameLogRegistry::default(),
         }
     }
 
@@ -154,6 +158,7 @@ impl CatRuntime {
             sync_panic_observed: Arc::new(AtomicBool::new(false)),
             wake_signal: Arc::new(std::sync::Mutex::new(None)),
             spot_queue: Arc::new(std::sync::Mutex::new(None)),
+            frame_logs: FrameLogRegistry::default(),
         };
 
         runtime.spawn_sync_loop(event_rx);
@@ -172,6 +177,15 @@ impl CatRuntime {
     /// 7. Odtwarza Active TX wyłącznie po walidacji i w stanie `Idle`.
     /// 8. Publikuje początkowy snapshot.
     pub async fn start(config: &CatStationConfig) -> Result<Self, CatRuntimeError> {
+        Self::start_with_frame_logs(config, FrameLogRegistry::default()).await
+    }
+
+    /// Jak [`Self::start`], z rejestrem buforów diagnostyki CAT przeżywającym restart
+    /// środowiska (nowy `CatRuntime` po zmianie konfiguracji) — O4.
+    pub async fn start_with_frame_logs(
+        config: &CatStationConfig,
+        frame_logs: FrameLogRegistry,
+    ) -> Result<Self, CatRuntimeError> {
         config.validate()?;
         tokio::task::yield_now().await;
 
@@ -186,8 +200,12 @@ impl CatRuntime {
             match RigBackendFactory::create(rig_cfg) {
                 Ok(backend) => {
                     let poll_dur = Duration::from_millis(rig_cfg.poll_interval_ms);
-                    let (service, mut handle) =
-                        RigService::spawn(rig_cfg.id.clone(), backend, poll_dur);
+                    let (service, mut handle) = RigService::spawn_with_frame_log(
+                        rig_cfg.id.clone(),
+                        backend,
+                        poll_dur,
+                        frame_logs.log_for(&rig_cfg.id),
+                    );
 
                     let worker_jh = tokio::spawn(async move { service.run().await });
                     handle.attach_join_handle(worker_jh);
@@ -241,6 +259,7 @@ impl CatRuntime {
             sync_panic_observed: Arc::new(AtomicBool::new(false)),
             wake_signal: Arc::new(std::sync::Mutex::new(None)),
             spot_queue: Arc::new(std::sync::Mutex::new(None)),
+            frame_logs,
         };
 
         // Uruchomienie pętli synchronizującej snapshot i zdarzenia
@@ -265,6 +284,13 @@ impl CatRuntime {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Rejestr buforów diagnostyki CAT (migawka z licznikiem generacji, przełącznik,
+    /// czyszczenie). Synchronizacja wyłącznie wewnątrz `src/cat/**`.
+    #[must_use]
+    pub fn frame_logs(&self) -> &FrameLogRegistry {
+        &self.frame_logs
     }
 
     /// Zwraca subskrypcję zdarzeń emitowanych przez sesje radiowe i hub.
@@ -666,7 +692,7 @@ impl CatRuntime {
         self.shutdown(Duration::from_millis(2000)).await?;
 
         // 2. Start nowego huba i usług
-        let new_runtime = Self::start(config).await?;
+        let new_runtime = Self::start_with_frame_logs(config, self.frame_logs.clone()).await?;
         *self = new_runtime;
         Ok(())
     }

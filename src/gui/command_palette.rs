@@ -75,6 +75,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        label_key: key::CMD_CAT_DIAGNOSTICS,
+        keywords: "cat diagnostics frames trace debug diagnostyka ramki rig radio",
+        run: |app| {
+            app.gui.dialogs.cat_diagnostics.is_open = true;
+        },
+    },
+    Command {
         label_key: key::CMD_VOICE_KEYER,
         keywords: "voice keyer ssb cq audio",
         run: |app| {

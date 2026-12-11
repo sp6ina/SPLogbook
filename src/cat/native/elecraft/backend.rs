@@ -12,6 +12,7 @@
 //! - obsługa odpowiedzi błędu `?;`,
 //! - pełna zgodność z kontraktem [`RigBackend`] oraz typowanymi błędami [`RigError`].
 
+use crate::cat::frame_log::{FrameEncoding, FrameTap};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -42,6 +43,8 @@ pub struct ElecraftBackend {
     profile: ElecraftModelProfile,
     connection: ElecraftConnection,
     transport: Option<AsyncFramedTransport<Box<dyn AsyncReaderWriter>>>,
+    /// Rejestracja ramek CAT (diagnostyka `v1.5.0` #9).
+    frame_tap: Option<FrameTap>,
     mock_stream: Option<Box<dyn AsyncReaderWriter>>,
     state: RigState,
     codec: ElecraftCodec,
@@ -65,6 +68,7 @@ impl ElecraftBackend {
             profile,
             connection: ElecraftConnection::Serial(config),
             transport: None,
+            frame_tap: None,
             mock_stream: None,
             state: RigState::default(),
             codec: ElecraftCodec::new(),
@@ -85,6 +89,7 @@ impl ElecraftBackend {
             profile,
             connection: ElecraftConnection::Tcp(config),
             transport: None,
+            frame_tap: None,
             mock_stream: None,
             state: RigState::default(),
             codec: ElecraftCodec::new(),
@@ -108,6 +113,7 @@ impl ElecraftBackend {
             profile,
             connection: ElecraftConnection::None,
             transport: None,
+            frame_tap: None,
             mock_stream: Some(Box::new(stream)),
             state: RigState::default(),
             codec: ElecraftCodec::new(),
@@ -128,6 +134,7 @@ impl ElecraftBackend {
             profile,
             connection,
             transport: None,
+            frame_tap: None,
             mock_stream: None,
             state: RigState::default(),
             codec: ElecraftCodec::new(),
@@ -199,7 +206,7 @@ impl ElecraftBackend {
                 Duration::from_millis(1500),
                 Duration::from_millis(1500),
             );
-            self.transport = Some(transport);
+            self.transport = Some((transport).with_frame_tap(self.frame_tap.clone()));
             return Ok(());
         }
 
@@ -214,7 +221,7 @@ impl ElecraftBackend {
                     Duration::from_millis(1500),
                     Duration::from_millis(1500),
                 );
-                self.transport = Some(transport);
+                self.transport = Some((transport).with_frame_tap(self.frame_tap.clone()));
                 Ok(())
             }
             ElecraftConnection::Tcp(config) => {
@@ -234,7 +241,7 @@ impl ElecraftBackend {
                     config.read_timeout,
                     config.write_timeout,
                 );
-                self.transport = Some(transport);
+                self.transport = Some((transport).with_frame_tap(self.frame_tap.clone()));
                 Ok(())
             }
             ElecraftConnection::None => Err(RigError::NotConnected),
@@ -525,6 +532,14 @@ impl ElecraftBackend {
 }
 
 impl RigBackend for ElecraftBackend {
+    fn attach_frame_tap(&mut self, tap: FrameTap) {
+        let tap = tap.with_encoding(FrameEncoding::Text);
+        if let Some(transport) = self.transport.as_mut() {
+            transport.set_frame_tap(Some(tap.clone()));
+        }
+        self.frame_tap = Some(tap);
+    }
+
     fn kind(&self) -> CatBackendKind {
         CatBackendKind::Elecraft
     }

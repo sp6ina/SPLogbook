@@ -11852,3 +11852,131 @@ fn v150_a11y_storage_modals_are_named() {
         &v150_settle(&egui::Context::default(), &mut app, rollback),
     );
 }
+
+// ---- v1.5.0 #9 (9B.1): okno „Diagnostyka CAT” ----------------------------------------------
+
+fn v150_diag_app(lang: crate::core::i18n::Language) -> SpLogApp {
+    use crate::cat::frame_log::{FrameDirection, FrameEncoding, FrameTap};
+    let mut app = qso_form_test_app();
+    app.gui.appearance.language = lang;
+    app.gui.dialogs.cat_diagnostics.is_open = true;
+    let registry = app.gui.dialogs.cat_diagnostics.frame_logs.clone();
+    registry.set_enabled(true);
+    let rig = crate::cat::routing::RigId::new("ic7300").unwrap();
+    let tap = FrameTap::new(registry.log_for(&rig)).with_encoding(FrameEncoding::Binary);
+    tap.record(FrameDirection::Tx, &[0xFE, 0xFE, 0x94, 0xE0, 0x03, 0xFD]);
+    tap.record(
+        FrameDirection::Rx,
+        &[
+            0xFE, 0xFE, 0xE0, 0x94, 0x03, 0x00, 0x40, 0x07, 0x14, 0x00, 0xFD,
+        ],
+    );
+    registry
+        .log_for(&rig)
+        .event(|| "Connecting -> Ready (session 1)".to_string());
+    app
+}
+
+/// Okno jest niemodalne, w pełni nazwane (PL, EN), a stan rejestracji jest regionem `Polite`.
+#[test]
+fn v150_cat_diagnostics_window_is_named_non_modal_and_announces_status() {
+    use crate::core::i18n::{Language, Msg, key};
+    use egui::accesskit::{Live, Role};
+    let view: V150View =
+        |a, ui| crate::gui::cat_diagnostics::render_cat_diagnostics_window(a, ui.ctx());
+    for lang in [Language::Pl, Language::En] {
+        let mut app = v150_diag_app(lang);
+        app.gui.dialogs.cat_diagnostics.report =
+            Some(crate::gui::cat_diagnostics::prepare_report(&app));
+        let tree = v150_settle(&egui::Context::default(), &mut app, view);
+        v150_assert_named(&format!("diagnostyka CAT {lang:?}"), &tree);
+        assert!(
+            !app.any_modal_open(),
+            "okno diagnostyki nie blokuje programu"
+        );
+        let status = Msg::new(key::CAT_DIAG_STATUS_RECORDING)
+            .arg("count", 3)
+            .text(lang);
+        let regions = tree.live_regions();
+        assert!(
+            regions.contains(&(Live::Polite, Role::Status, status.clone())),
+            "{regions:?}"
+        );
+        assert!(
+            regions.contains(&(Live::Polite, Role::Label, status)),
+            "{regions:?}"
+        );
+    }
+}
+
+/// Podgląd = plik bajt w bajt; filtr widoku nie obcina eksportu; brak sekretów w raporcie.
+#[test]
+fn v150_cat_diagnostics_preview_equals_saved_file_and_export_ignores_view_filter() {
+    use crate::core::i18n::Language;
+    let mut app = v150_diag_app(Language::En);
+    // Widok: tylko TX.
+    app.gui.dialogs.cat_diagnostics.show = [true, false, false, false];
+    let registry = app.gui.dialogs.cat_diagnostics.frame_logs.clone();
+    app.gui
+        .dialogs
+        .cat_diagnostics
+        .refresh(&registry, std::time::Instant::now());
+    assert_eq!(app.gui.dialogs.cat_diagnostics.entry_count(), 3);
+    assert_eq!(app.gui.dialogs.cat_diagnostics.visible_count(), 1);
+
+    let report = crate::gui::cat_diagnostics::prepare_report(&app);
+    assert!(report.contains("FE FE 94 E0 03 FD"), "{report}");
+    assert!(
+        report.contains("FE FE E0 94 03 00 40 07 14 00 FD"),
+        "RX w raporcie mimo filtra widoku: {report}"
+    );
+    assert!(report.contains("Connecting -> Ready"), "{report}");
+    app.gui.dialogs.cat_diagnostics.report = Some(report.clone());
+
+    let view: V150View =
+        |a, ui| crate::gui::cat_diagnostics::render_cat_diagnostics_window(a, ui.ctx());
+    let tree = v150_settle(&egui::Context::default(), &mut app, view);
+    let preview = tree
+        .node(egui::Id::new("cat_diagnostics_preview"))
+        .and_then(|n| n.value().map(str::to_owned))
+        .expect("podgląd raportu w drzewie");
+    assert_eq!(preview, report, "podgląd pokazuje dokładnie raport");
+
+    let dir = std::env::temp_dir().join(format!(
+        "splog_cat_diag_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(crate::cat::diagnostics_report::report_file_name(
+        jiff::Timestamp::UNIX_EPOCH,
+    ));
+    crate::gui::cat_diagnostics::save_report(&path, &report).unwrap();
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        report.as_bytes(),
+        "plik = podgląd bajt w bajt"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Migawka jest kopiowana najwyżej 4 razy na sekundę i tylko po zmianie generacji.
+#[test]
+fn v150_cat_diagnostics_refresh_is_rate_limited() {
+    use crate::cat::frame_log::{FrameDirection, FrameTap};
+    let app = v150_diag_app(crate::core::i18n::Language::Pl);
+    let registry = app.gui.dialogs.cat_diagnostics.frame_logs.clone();
+    let mut ui_state = crate::gui::cat_diagnostics::CatDiagnosticsUi::default();
+    let t0 = std::time::Instant::now();
+    ui_state.refresh(&registry, t0);
+    assert_eq!(ui_state.entry_count(), 3);
+    let tap = FrameTap::new(registry.log_for(&crate::cat::routing::RigId::new("ic7300").unwrap()));
+    tap.record(FrameDirection::Tx, b"FA;");
+    ui_state.refresh(&registry, t0 + std::time::Duration::from_millis(100));
+    assert_eq!(ui_state.entry_count(), 3, "przed upływem 250 ms bez kopii");
+    ui_state.refresh(&registry, t0 + std::time::Duration::from_millis(260));
+    assert_eq!(ui_state.entry_count(), 4);
+}

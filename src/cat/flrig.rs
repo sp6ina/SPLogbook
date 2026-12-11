@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 // Klient XML-RPC dla demona FLRig (http://www.w1hkj.com/flrig-help/)
 
+use crate::cat::frame_log::{FrameDirection, FrameEncoding, FrameTap};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use std::fmt::Write as _;
@@ -379,6 +380,9 @@ pub struct FlrigClient {
     timeout: Duration,
     connection: tokio::sync::Mutex<Option<FlrigConnection>>,
     generation_counter: std::sync::atomic::AtomicU64,
+    /// Rejestracja ramek CAT (diagnostyka `v1.5.0` #9): treść XML-RPC wywołania i odpowiedzi,
+    /// bez nagłówków HTTP (nagłówek `Host` nie trafia do bufora).
+    frame_tap: Option<FrameTap>,
 }
 
 impl FlrigClient {
@@ -391,6 +395,7 @@ impl FlrigClient {
             timeout: Self::DEFAULT_TIMEOUT,
             connection: tokio::sync::Mutex::new(None),
             generation_counter: std::sync::atomic::AtomicU64::new(1),
+            frame_tap: None,
         }
     }
 
@@ -402,6 +407,7 @@ impl FlrigClient {
             timeout,
             connection: tokio::sync::Mutex::new(None),
             generation_counter: std::sync::atomic::AtomicU64::new(1),
+            frame_tap: None,
         }
     }
 
@@ -697,6 +703,9 @@ impl FlrigClient {
                 });
             };
 
+            if let Some(tap) = &self.frame_tap {
+                tap.record(FrameDirection::Tx, xml.as_bytes());
+            }
             match tokio::time::timeout(self.timeout, conn.stream.write_all(http_req.as_bytes()))
                 .await
             {
@@ -730,6 +739,9 @@ impl FlrigClient {
             let read_res = Self::read_framed_response(conn, self.timeout, &endpoint).await;
             match read_res {
                 Ok((body, conn_close)) => {
+                    if let Some(tap) = &self.frame_tap {
+                        tap.record(FrameDirection::Rx, body.as_bytes());
+                    }
                     if conn_close {
                         *conn_guard = None;
                     }
@@ -1084,6 +1096,10 @@ impl FlrigBackend {
 }
 
 impl RigBackend for FlrigBackend {
+    fn attach_frame_tap(&mut self, tap: FrameTap) {
+        self.client.frame_tap = Some(tap.with_encoding(FrameEncoding::Text));
+    }
+
     fn kind(&self) -> CatBackendKind {
         CatBackendKind::Flrig
     }

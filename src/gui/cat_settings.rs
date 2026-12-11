@@ -1291,6 +1291,11 @@ fn render_probe_section(
                 }
             }
 
+            // Diagnostyka CAT (D-17/D-18): niemodalne okno — test połączenia działa dalej.
+            if ui.button(tr(key::CAT_DIAG_OPEN, lang)).clicked() {
+                app.gui.dialogs.cat_diagnostics.is_open = true;
+            }
+
             let palette = ui.palette();
             if app.cat.probe_running {
                 ui.spinner();

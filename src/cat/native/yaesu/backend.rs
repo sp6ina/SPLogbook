@@ -11,6 +11,7 @@
 //! - wykrywanie ramek błędu `?;`,
 //! - pełna zgodność z kontraktem [`RigBackend`] oraz typowanymi błędami [`RigError`].
 
+use crate::cat::frame_log::{FrameEncoding, FrameTap};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -29,6 +30,8 @@ pub struct YaesuBackend {
     profile: RigModelProfile,
     serial_config: Option<SerialConfig>,
     transport: Option<AsyncFramedTransport<Box<dyn AsyncReaderWriter>>>,
+    /// Rejestracja ramek CAT (diagnostyka `v1.5.0` #9).
+    frame_tap: Option<FrameTap>,
     mock_stream: Option<Box<dyn AsyncReaderWriter>>,
     state: RigState,
     codec: YaesuAsciiCodec,
@@ -48,6 +51,7 @@ impl YaesuBackend {
             profile,
             serial_config: Some(config),
             transport: None,
+            frame_tap: None,
             mock_stream: None,
             state: RigState::default(),
             codec: YaesuAsciiCodec::new(),
@@ -68,6 +72,7 @@ impl YaesuBackend {
             profile,
             serial_config: None,
             transport: None,
+            frame_tap: None,
             mock_stream: Some(Box::new(stream)),
             state: RigState::default(),
             codec: YaesuAsciiCodec::new(),
@@ -126,7 +131,7 @@ impl YaesuBackend {
                     Duration::from_millis(1500),
                     Duration::from_millis(1500),
                 );
-                self.transport = Some(framed);
+                self.transport = Some((framed).with_frame_tap(self.frame_tap.clone()));
             } else if let Some(ref config) = self.serial_config {
                 let stream = open_serial_stream(config)
                     .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
@@ -137,7 +142,7 @@ impl YaesuBackend {
                     Duration::from_millis(1500),
                     Duration::from_millis(1500),
                 );
-                self.transport = Some(framed);
+                self.transport = Some((framed).with_frame_tap(self.frame_tap.clone()));
             } else {
                 return Err(RigError::Connect {
                     endpoint: "unspecified".to_string(),
@@ -409,6 +414,14 @@ impl YaesuBackend {
 }
 
 impl RigBackend for YaesuBackend {
+    fn attach_frame_tap(&mut self, tap: FrameTap) {
+        let tap = tap.with_encoding(FrameEncoding::Text);
+        if let Some(transport) = self.transport.as_mut() {
+            transport.set_frame_tap(Some(tap.clone()));
+        }
+        self.frame_tap = Some(tap);
+    }
+
     fn kind(&self) -> CatBackendKind {
         CatBackendKind::Yaesu
     }

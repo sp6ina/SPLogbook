@@ -20,6 +20,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::cat::backend::RigBackend;
+use crate::cat::frame_log::{FrameLog, FrameTap};
 use crate::cat::native::NativeRigEvent;
 use crate::cat::rig::{RigCapabilities, RigCommand, RigState};
 use crate::cat::routing::{RigCommandId, RigHubEvent, RigId, RigTarget, RoutedRigEvent};
@@ -343,6 +344,8 @@ pub struct RigService {
     tx_watchdog_fired: bool,
     /// Czy w bieżącym epizodzie telemetria potwierdziła faktyczne nadawanie.
     tx_seen_tx: bool,
+    /// Bufor diagnostyki CAT tego radia (`v1.5.0` #9): zdarzenia cyklu życia i błędy.
+    frame_log: Arc<FrameLog>,
 }
 
 impl RigService {
@@ -357,6 +360,24 @@ impl RigService {
         Self::spawn_with_policy(rig_id, backend, poll_interval, ReconnectPolicy::default())
     }
 
+    /// Jak [`Self::spawn`], z buforem diagnostyki CAT z rejestru stacji
+    /// ([`crate::cat::frame_log::FrameLogRegistry`]): transporty backendu rejestrują ramki
+    /// TX/RX, a usługa — zdarzenia cyklu życia i błędy (D-17/D-18, `v1.5.0` #9).
+    pub fn spawn_with_frame_log(
+        rig_id: RigId,
+        backend: Box<dyn RigBackend>,
+        poll_interval: Duration,
+        frame_log: Arc<FrameLog>,
+    ) -> (Self, RigServiceHandle) {
+        Self::spawn_inner(
+            rig_id,
+            backend,
+            poll_interval,
+            ReconnectPolicy::default(),
+            frame_log,
+        )
+    }
+
     /// Tworzy i uruchamia usługę z określoną polityką ponawiania połączenia ([ReconnectPolicy]).
     pub fn spawn_with_policy(
         rig_id: RigId,
@@ -364,6 +385,18 @@ impl RigService {
         poll_interval: Duration,
         reconnect_policy: ReconnectPolicy,
     ) -> (Self, RigServiceHandle) {
+        let frame_log = FrameLog::detached(rig_id.clone());
+        Self::spawn_inner(rig_id, backend, poll_interval, reconnect_policy, frame_log)
+    }
+
+    fn spawn_inner(
+        rig_id: RigId,
+        mut backend: Box<dyn RigBackend>,
+        poll_interval: Duration,
+        reconnect_policy: ReconnectPolicy,
+        frame_log: Arc<FrameLog>,
+    ) -> (Self, RigServiceHandle) {
+        backend.attach_frame_tap(FrameTap::new(Arc::clone(&frame_log)));
         let caps = backend.capabilities();
         let (cmd_tx, cmd_rx) = mpsc::channel(MAX_RIG_COMMAND_QUEUE);
         let (event_tx, _) = broadcast::channel(MAX_RIG_EVENT_QUEUE);
@@ -387,6 +420,7 @@ impl RigService {
             tx_watchdog_started: None,
             tx_watchdog_fired: false,
             tx_seen_tx: false,
+            frame_log,
         };
 
         let handle = RigServiceHandle {
@@ -519,9 +553,16 @@ impl RigService {
             });
         }
 
+        let previous = self.snapshot.lifecycle;
         self.snapshot.lifecycle = next;
         self.snapshot.session_generation = self.session_generation;
         let redacted = error.map(|s| crate::cat::tx_arbiter::redact_sensitive_info(&s));
+        let generation = self.session_generation;
+        self.frame_log
+            .event(|| format!("{previous} -> {next} (session {generation})"));
+        if let Some(detail) = &redacted {
+            self.frame_log.error(|| detail.clone());
+        }
         self.snapshot.last_error.clone_from(&redacted);
         self.snapshot.last_update = Some(tokio::time::Instant::now());
 
@@ -733,6 +774,7 @@ impl RigService {
                         reconnect_attempts + 1,
                         current_gen
                     );
+                    self.frame_log.reconnect(reconnect_attempts + 1, current_gen);
 
                     // 1. Zapewnij świeżość Stale w trakcie próby nawiązania połączenia
                     if self.snapshot.state.is_some() {
@@ -892,6 +934,7 @@ impl RigService {
                                 }
                             }
                             Err(_) => {
+                                self.frame_log.poll_timeout(poll_gen);
                                 let poll_op = SessionOperationResult::new(
                                     poll_gen,
                                     Err(RigServiceError::DeadlineExceeded),

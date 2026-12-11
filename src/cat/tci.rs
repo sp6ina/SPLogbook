@@ -19,6 +19,7 @@
 //! - "CW_MACROS": format `cw_macros:TRX,TEXT;` (nadawanie tekstu CW; TCI 1.6: `:` → `^`,
 //!   `,` → `~`, `;` → `*` w tekście), prędkość osobno: `cw_macros_speed:WPM;`
 
+use crate::cat::frame_log::{FrameDirection, FrameEncoding, FrameTap};
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -581,6 +582,14 @@ fn parse_tci_bool(s: &str) -> Option<bool> {
 }
 
 /// Backend CAT dla radiostacji SDR wspierających protokół TCI przez WebSocket.
+/// Wiadomość tekstowa TCI z rejestracją ramki TX (diagnostyka `v1.5.0` #9).
+fn tci_text_frame(tap: Option<&FrameTap>, text: String) -> tokio_tungstenite::tungstenite::Message {
+    if let Some(tap) = tap {
+        tap.record(FrameDirection::Tx, text.as_bytes());
+    }
+    tokio_tungstenite::tungstenite::Message::Text(text.into())
+}
+
 pub struct TciBackend {
     host: String,
     port: u16,
@@ -602,6 +611,8 @@ pub struct TciBackend {
     pending_messages: VecDeque<TciMessage>,
     discard_late_tx: bool,
     max_power_watts: f32,
+    /// Rejestracja ramek CAT (diagnostyka `v1.5.0` #9).
+    frame_tap: Option<FrameTap>,
 }
 
 impl TciBackend {
@@ -636,6 +647,7 @@ impl TciBackend {
             pending_messages: VecDeque::new(),
             discard_late_tx: false,
             max_power_watts: 100.0,
+            frame_tap: None,
         }
     }
 
@@ -830,6 +842,9 @@ impl TciBackend {
 
             match next_msg {
                 tokio_tungstenite::tungstenite::Message::Text(text) => {
+                    if let Some(tap) = &self.frame_tap {
+                        tap.record(FrameDirection::Rx, text.as_bytes());
+                    }
                     let instructions = TciCodec::decode_frame(&text)?;
                     let mut found_ready = false;
                     for instr in instructions {
@@ -861,7 +876,10 @@ impl TciBackend {
                         detail: "received Close frame before receiving 'ready;'".to_string(),
                     });
                 }
-                tokio_tungstenite::tungstenite::Message::Binary(_) => {
+                tokio_tungstenite::tungstenite::Message::Binary(payload) => {
+                    if let Some(tap) = &self.frame_tap {
+                        tap.record_binary_len(FrameDirection::Rx, payload.len());
+                    }
                     return Err(RigError::Protocol {
                         detail: "unexpected binary frame during handshake".to_string(),
                     });
@@ -938,6 +956,9 @@ impl TciBackend {
 
                 match next_item {
                     tokio_tungstenite::tungstenite::Message::Text(text) => {
+                        if let Some(tap) = &self.frame_tap {
+                            tap.record(FrameDirection::Rx, text.as_bytes());
+                        }
                         let instructions = TciCodec::decode_frame(&text)?;
                         for instr in instructions {
                             self.pending_messages.push_back(instr);
@@ -963,7 +984,10 @@ impl TciBackend {
                             detail: "received Close frame from TCI server".to_string(),
                         });
                     }
-                    tokio_tungstenite::tungstenite::Message::Binary(_) => {
+                    tokio_tungstenite::tungstenite::Message::Binary(payload) => {
+                        if let Some(tap) = &self.frame_tap {
+                            tap.record_binary_len(FrameDirection::Rx, payload.len());
+                        }
                         return Err(RigError::Protocol {
                             detail: "unexpected binary frame in TCI".to_string(),
                         });
@@ -1276,9 +1300,7 @@ impl TciBackend {
             return Err(RigError::NotConnected);
         };
 
-        let send_fut = stream.send(tokio_tungstenite::tungstenite::Message::Text(
-            frame_text.into(),
-        ));
+        let send_fut = stream.send(tci_text_frame(self.frame_tap.as_ref(), frame_text));
         match tokio::time::timeout(self.send_timeout, send_fut).await {
             Ok(Ok(())) => {
                 self.ws_stream = Some(stream);
@@ -1414,6 +1436,10 @@ impl Drop for TciBackend {
 }
 
 impl RigBackend for TciBackend {
+    fn attach_frame_tap(&mut self, tap: FrameTap) {
+        self.frame_tap = Some(tap.with_encoding(FrameEncoding::Text));
+    }
+
     fn kind(&self) -> CatBackendKind {
         CatBackendKind::Tci
     }

@@ -53,6 +53,11 @@ pub trait RigBackend: Send {
     /// Bezpiecznie zamyka połączenie z radiem/demonem.
     fn disconnect(&mut self) -> BoxFuture<'_, ()>;
 
+    /// Podłącza rejestrację ramek CAT (diagnostyka D-17/D-18, `v1.5.0` #9). Backend
+    /// przekazuje uchwyt swoim transportom, które rejestrują ramki TX/RX; przy wyłączonej
+    /// rejestracji kosztuje to jedno odczytanie flagi. Domyślnie nic nie robi (atrapy).
+    fn attach_frame_tap(&mut self, _tap: crate::cat::frame_log::FrameTap) {}
+
     /// Bezpieczne, wyłącznie odczytowe próbkowanie transceivera (read-only probe).
     ///
     /// Domyślna implementacja zwraca bezpieczny błąd [`RigError::Unsupported`],

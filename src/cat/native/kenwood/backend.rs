@@ -10,6 +10,7 @@
 //! - dekodowanie ramek transceivera (`FA`, `FB`, `MD`, `TX`, `SM`, `FT`, `IF`),
 //! - pełna zgodność z kontraktem [`RigBackend`] oraz typowanymi błędami [`RigError`].
 
+use crate::cat::frame_log::{FrameEncoding, FrameTap};
 use std::time::Duration;
 
 use crate::cat::backend::{BoxFuture, CatBackendKind, RigBackend, RigProbeResult};
@@ -41,6 +42,8 @@ pub struct KenwoodBackend {
     serial_config: Option<SerialConfig>,
     lan_config: Option<KenwoodLanConfig>,
     transport: Option<AsyncFramedTransport<Box<dyn AsyncReaderWriter>>>,
+    /// Rejestracja ramek CAT (diagnostyka `v1.5.0` #9).
+    frame_tap: Option<FrameTap>,
     mock_stream: Option<Box<dyn AsyncReaderWriter>>,
     state: RigState,
     codec: KenwoodCodec,
@@ -62,6 +65,7 @@ impl KenwoodBackend {
             serial_config: Some(config),
             lan_config: None,
             transport: None,
+            frame_tap: None,
             mock_stream: None,
             state: RigState::default(),
             codec: KenwoodCodec::new(),
@@ -78,6 +82,7 @@ impl KenwoodBackend {
             serial_config: None,
             lan_config: Some(lan_config),
             transport: None,
+            frame_tap: None,
             mock_stream: None,
             state: RigState::default(),
             codec: KenwoodCodec::new(),
@@ -97,6 +102,7 @@ impl KenwoodBackend {
             serial_config: None,
             lan_config: None,
             transport: None,
+            frame_tap: None,
             mock_stream: Some(Box::new(stream)),
             state: RigState::default(),
             codec: KenwoodCodec::new(),
@@ -117,6 +123,7 @@ impl KenwoodBackend {
             serial_config: None,
             lan_config: Some(lan_config),
             transport: None,
+            frame_tap: None,
             mock_stream: Some(Box::new(stream)),
             state: RigState::default(),
             codec: KenwoodCodec::new(),
@@ -689,6 +696,14 @@ impl KenwoodBackend {
 }
 
 impl RigBackend for KenwoodBackend {
+    fn attach_frame_tap(&mut self, tap: FrameTap) {
+        let tap = tap.with_encoding(FrameEncoding::Text);
+        if let Some(transport) = self.transport.as_mut() {
+            transport.set_frame_tap(Some(tap.clone()));
+        }
+        self.frame_tap = Some(tap);
+    }
+
     fn kind(&self) -> CatBackendKind {
         CatBackendKind::Kenwood
     }
@@ -715,7 +730,12 @@ impl RigBackend for KenwoodBackend {
             // 1. Inicjalizacja warstwy I/O
             if let Some(mock) = self.mock_stream.take() {
                 if let Some(ref lan_cfg) = self.lan_config {
-                    let lan = KenwoodLanTransport::from_stream(mock, lan_cfg).await?;
+                    let lan = KenwoodLanTransport::from_stream_tapped(
+                        mock,
+                        lan_cfg,
+                        self.frame_tap.clone(),
+                    )
+                    .await?;
                     self.transport = Some(lan.into_framed());
                 } else {
                     let framed = AsyncFramedTransport::from_stream(
@@ -724,10 +744,11 @@ impl RigBackend for KenwoodBackend {
                         Duration::from_millis(1000),
                         Duration::from_millis(1000),
                     );
-                    self.transport = Some(framed);
+                    self.transport = Some((framed).with_frame_tap(self.frame_tap.clone()));
                 }
             } else if let Some(ref lan_cfg) = self.lan_config {
-                let lan = KenwoodLanTransport::connect(lan_cfg).await?;
+                let lan =
+                    KenwoodLanTransport::connect_tapped(lan_cfg, self.frame_tap.clone()).await?;
                 self.transport = Some(lan.into_framed());
             } else if let Some(ref serial_cfg) = self.serial_config {
                 let stream = open_serial_stream(serial_cfg)
@@ -738,7 +759,7 @@ impl RigBackend for KenwoodBackend {
                     serial_cfg.read_timeout,
                     serial_cfg.write_timeout,
                 );
-                self.transport = Some(framed);
+                self.transport = Some((framed).with_frame_tap(self.frame_tap.clone()));
             } else {
                 return Err(RigError::Connect {
                     endpoint,
@@ -1001,9 +1022,10 @@ impl RigBackend for KenwoodBackend {
                         Duration::from_millis(1000),
                         Duration::from_millis(1000),
                     );
-                    self.transport = Some(framed);
+                    self.transport = Some((framed).with_frame_tap(self.frame_tap.clone()));
                 } else if let Some(ref lan_cfg) = self.lan_config {
-                    let lan = KenwoodLanTransport::connect(lan_cfg).await?;
+                    let lan = KenwoodLanTransport::connect_tapped(lan_cfg, self.frame_tap.clone())
+                        .await?;
                     self.transport = Some(lan.into_framed());
                 } else if let Some(ref serial_cfg) = self.serial_config {
                     let stream = open_serial_stream(serial_cfg)
@@ -1014,7 +1036,7 @@ impl RigBackend for KenwoodBackend {
                         serial_cfg.read_timeout,
                         serial_cfg.write_timeout,
                     );
-                    self.transport = Some(framed);
+                    self.transport = Some((framed).with_frame_tap(self.frame_tap.clone()));
                 } else {
                     return Err(RigError::Connect {
                         endpoint,

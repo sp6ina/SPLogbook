@@ -11,6 +11,7 @@
 //! - wysokie bezpieczeństwo PTT (brak retry, pojedyncza próba wyłączenia TX przy rozłączeniu),
 //! - całkowicie read-only probe.
 
+use crate::cat::frame_log::{FrameEncoding, FrameTap};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
@@ -164,6 +165,8 @@ pub const MINIMAL_CONTROL_SUBSCRIPTIONS: [&str; 3] =
 pub struct FlexRadioBackend {
     config: FlexRadioConfig,
     connection: Option<FlexRadioConnection>,
+    /// Rejestracja ramek CAT (diagnostyka `v1.5.0` #9).
+    frame_tap: Option<FrameTap>,
     profile: &'static RigModelProfile,
     forced_model: bool,
     seq_allocator: FlexSequenceAllocator,
@@ -221,6 +224,7 @@ impl FlexRadioBackend {
             last_state: RigState::default(),
             discard_late_tx: false,
             interlock_received_after_xmit: false,
+            frame_tap: None,
         }
     }
 
@@ -308,6 +312,8 @@ impl FlexRadioBackend {
         let mut conn = FlexRadioConnection::connect(self.config.clone())
             .await
             .map_err(|e| e.to_rig_error(&endpoint))?;
+
+        conn.set_frame_tap(self.frame_tap.clone());
 
         let (ver, handle) = conn
             .perform_handshake()
@@ -941,6 +947,14 @@ fn flex_spot_add(spot: &crate::cat::rig::PanadapterSpot) -> String {
 }
 
 impl RigBackend for FlexRadioBackend {
+    fn attach_frame_tap(&mut self, tap: FrameTap) {
+        let tap = tap.with_encoding(FrameEncoding::Text);
+        if let Some(conn) = self.connection.as_mut() {
+            conn.set_frame_tap(Some(tap.clone()));
+        }
+        self.frame_tap = Some(tap);
+    }
+
     fn kind(&self) -> CatBackendKind {
         CatBackendKind::FlexRadio
     }
@@ -986,6 +1000,8 @@ impl RigBackend for FlexRadioBackend {
             let mut conn = FlexRadioConnection::connect(self.config.clone())
                 .await
                 .map_err(|e| e.to_rig_error(&endpoint))?;
+
+            conn.set_frame_tap(self.frame_tap.clone());
 
             let (ver, handle) = conn
                 .perform_handshake()
@@ -1529,6 +1545,8 @@ impl RigBackend for FlexRadioBackend {
             let mut conn = FlexRadioConnection::connect(self.config.clone())
                 .await
                 .map_err(|e| e.to_rig_error(&endpoint))?;
+
+            conn.set_frame_tap(self.frame_tap.clone());
 
             let (ver, handle) = conn
                 .perform_handshake()

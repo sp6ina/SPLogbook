@@ -38,6 +38,8 @@ pub struct DialogState {
     pub csv_export_dialog: CsvExportDialog,
     pub waterfall_panel: WaterfallPanel,
     pub bandplan_editor: crate::gui::bandplan_editor::BandPlanEditor,
+    /// Niemodalne okno „Diagnostyka CAT” (`v1.5.0` #9).
+    pub cat_diagnostics: crate::gui::cat_diagnostics::CatDiagnosticsUi,
 }
 
 impl Default for DialogState {
@@ -60,6 +62,7 @@ impl Default for DialogState {
             csv_export_dialog: CsvExportDialog::new(),
             waterfall_panel: WaterfallPanel::new(),
             bandplan_editor: crate::gui::bandplan_editor::BandPlanEditor::default(),
+            cat_diagnostics: crate::gui::cat_diagnostics::CatDiagnosticsUi::default(),
         }
     }
 }
