@@ -8,6 +8,7 @@ use crate::core::bandmap_view::{
 };
 use crate::core::bandplan::{AMATEUR_BANDS, BandDefinition, SegmentMode, get_band_by_freq};
 use crate::core::i18n::{Msg, key, tr};
+use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
 use crate::gui::icons;
 use crate::gui::theme::ThemeExt;
@@ -421,59 +422,59 @@ fn render_pane(
                 BandSource::Auto => format!("{auto} ({})", view.band.name),
                 BandSource::Fixed(_) => format!("📌 {}", view.band.name),
             };
-            egui::ComboBox::from_id_salt("source")
-                .selected_text(shown)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(pane.source == BandSource::Auto, auto)
-                        .clicked()
-                    {
-                        actions.push(BandmapAction::SetSource(pane.id, BandSource::Auto));
-                    }
-                    for band in AMATEUR_BANDS {
-                        let fixed = matches!(&pane.source, BandSource::Fixed(b) if b == band.name);
-                        if ui.selectable_label(fixed, band.name).clicked() {
-                            actions.push(BandmapAction::SetSource(
-                                pane.id,
-                                BandSource::Fixed(band.name.to_string()),
-                            ));
+            a11y::named(
+                egui::ComboBox::from_id_salt("source")
+                    .selected_text(shown)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(pane.source == BandSource::Auto, auto)
+                            .clicked()
+                        {
+                            actions.push(BandmapAction::SetSource(pane.id, BandSource::Auto));
                         }
-                    }
-                });
-            if ui
-                .small_button("−")
+                        for band in AMATEUR_BANDS {
+                            let fixed =
+                                matches!(&pane.source, BandSource::Fixed(b) if b == band.name);
+                            if ui.selectable_label(fixed, band.name).clicked() {
+                                actions.push(BandmapAction::SetSource(
+                                    pane.id,
+                                    BandSource::Fixed(band.name.to_string()),
+                                ));
+                            }
+                        }
+                    })
+                    .response,
+                tr(key::A11Y_BANDMAP_SOURCE, lang),
+            );
+            if a11y::named(ui.small_button("−"), tr(key::BANDMAP_ZOOM_OUT, lang))
                 .on_hover_text(tr(key::BANDMAP_ZOOM_OUT, lang))
                 .clicked()
             {
                 actions.push(BandmapAction::Zoom(pane.id, -1));
             }
             ui.label(format!("{}×", pane.zoom));
-            if ui
-                .small_button("+")
+            if a11y::named(ui.small_button("+"), tr(key::BANDMAP_ZOOM_IN, lang))
                 .on_hover_text(tr(key::BANDMAP_ZOOM_IN, lang))
                 .clicked()
             {
                 actions.push(BandmapAction::Zoom(pane.id, 1));
             }
             if pane.detached {
-                if ui
-                    .small_button("⤓")
+                if a11y::named(ui.small_button("⤓"), tr(key::BANDMAP_DOCK_PANE, lang))
                     .on_hover_text(tr(key::BANDMAP_DOCK_PANE, lang))
                     .clicked()
                 {
                     actions.push(BandmapAction::Detach(pane.id, false));
                 }
             } else if can_detach
-                && ui
-                    .small_button("⧉")
+                && a11y::named(ui.small_button("⧉"), tr(key::BANDMAP_DETACH_PANE, lang))
                     .on_hover_text(tr(key::BANDMAP_DETACH_PANE, lang))
                     .clicked()
             {
                 actions.push(BandmapAction::Detach(pane.id, true));
             }
             if can_close
-                && ui
-                    .small_button("×")
+                && a11y::named(ui.small_button("×"), tr(key::BANDMAP_CLOSE_PANE, lang))
                     .on_hover_text(tr(key::BANDMAP_CLOSE_PANE, lang))
                     .clicked()
             {
@@ -509,6 +510,15 @@ fn render_pane(
         // 2. Skala częstotliwości (klik — strojenie, przeciąganie przy powiększeniu — przewijanie).
         let desired_size = egui::vec2(ui.available_width(), 100.0);
         let (rect, response) = ui.allocate_exact_size(desired_size, egui::Sense::click_and_drag());
+        // AccessKit: jedna zbiorcza etykieta płótna, składana tylko przy aktywnym czytniku.
+        a11y::canvas_summary(&response, || {
+            Msg::new(key::A11Y_BANDMAP_CANVAS)
+                .arg("band", view.band.name)
+                .arg("from", format!("{:.3}", (min_freq as f64) / 1_000_000.0))
+                .arg("to", format!("{:.3}", (max_freq as f64) / 1_000_000.0))
+                .arg("spots", view.spots.len())
+                .text(lang)
+        });
         if response.clicked()
             && let Some(pos) = response.interact_pointer_pos()
         {

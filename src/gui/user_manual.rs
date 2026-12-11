@@ -4,6 +4,7 @@
 
 pub use crate::core::i18n::ManualSection;
 use crate::core::i18n::{key, manual, tr};
+use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
 use crate::gui::theme::{ColorExt, ThemeExt};
 use eframe::egui;
@@ -11,7 +12,10 @@ use eframe::egui;
 /// Kontekstowa ikona pomocy „?” — otwiera podręcznik na wskazanej sekcji.
 pub fn help_button(app: &mut SpLogApp, ui: &mut egui::Ui, section: &'static str) {
     let tip = tr(key::MANUAL_HELP_BUTTON_TOOLTIP, app.gui.appearance.language);
-    if ui.small_button("?").on_hover_text(tip).clicked() {
+    if a11y::named(ui.small_button("?"), tip)
+        .on_hover_text(tip)
+        .clicked()
+    {
         app.gui.chrome.show_user_manual = true;
         app.gui.chrome.manual_section = Some(section.to_string());
     }

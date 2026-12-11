@@ -13,6 +13,7 @@ use crate::core::i18n::{Msg, key, tr};
 use crate::core::ingest::{IngestError, QsoOrigin};
 use crate::core::qso::QsoRecord;
 use crate::core::station::CustomContest;
+use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
 use crate::gui::state::Tile;
 use crate::gui::theme::{ThemeExt, primary_button};
@@ -77,18 +78,25 @@ pub fn render_custom_contest_editor(app: &mut SpLogApp, ctx: &egui::Context) {
 
                     ui.horizontal(|ui| {
                         ui.label(tr(key::CONTEST_NAME_LABEL, lang));
-                        ui.text_edit_singleline(&mut app.contest.custom_draft.name);
+                        a11y::named(
+                            ui.text_edit_singleline(&mut app.contest.custom_draft.name),
+                            tr(key::CONTEST_NAME_LABEL, lang),
+                        );
                     });
                     ui.horizontal(|ui| {
                         ui.label(tr(key::CONTEST_EXCHANGE_LABEL, lang));
-                        ui.text_edit_singleline(&mut app.contest.custom_draft.exchange_format);
+                        a11y::named(
+                            ui.text_edit_singleline(&mut app.contest.custom_draft.exchange_format),
+                            tr(key::CONTEST_EXCHANGE_LABEL, lang),
+                        );
                     });
 
-                    ui.label(tr(key::CONTEST_POINTS_PER_QSO_LABEL, lang));
-                    ui.add(egui::Slider::new(
-                        &mut app.contest.custom_draft.points_per_qso,
-                        1..=20,
-                    ));
+                    // Etykieta jako tekst suwaka: egui wiąże ją wtedy także z polem wartości
+                    // (AccessKit, `v1.5.0` #8) — jak suwak WPM w terminalu CW.
+                    ui.add(
+                        egui::Slider::new(&mut app.contest.custom_draft.points_per_qso, 1..=20)
+                            .text(tr(key::CONTEST_POINTS_PER_QSO_LABEL, lang)),
+                    );
 
                     ui.label(tr(key::CONTEST_BANDS_LABEL, lang));
                     let all_bands = [
@@ -110,7 +118,10 @@ pub fn render_custom_contest_editor(app: &mut SpLogApp, ctx: &egui::Context) {
                     });
 
                     ui.label(tr(key::CONTEST_DESCRIPTION_LABEL, lang));
-                    ui.text_edit_multiline(&mut app.contest.custom_draft.description);
+                    a11y::named(
+                        ui.text_edit_multiline(&mut app.contest.custom_draft.description),
+                        tr(key::CONTEST_DESCRIPTION_LABEL, lang),
+                    );
 
                     if ui.button(tr(key::BTN_SAVE, lang)).clicked()
                         && !app.contest.custom_draft.name.is_empty()
@@ -345,27 +356,31 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     ui.vertical(|ui| {
         ui.horizontal(|ui| {
             ui.label(tr(key::CONTEST_SELECT, lang));
-            egui::ComboBox::from_id_salt("contest_type")
-                .selected_text(&app.contest.name)
-                .show_ui(ui, |ui| {
-                    for rule in RULES {
-                        ui.selectable_value(
-                            &mut app.contest.name,
-                            rule.name.to_string(),
-                            rule.name,
-                        );
-                    }
-                    if !app.config.custom_contests.is_empty() {
-                        ui.separator();
-                        for contest in &app.config.custom_contests {
+            a11y::named(
+                egui::ComboBox::from_id_salt("contest_type")
+                    .selected_text(&app.contest.name)
+                    .show_ui(ui, |ui| {
+                        for rule in RULES {
                             ui.selectable_value(
                                 &mut app.contest.name,
-                                contest.name.clone(),
-                                contest.name.clone(),
+                                rule.name.to_string(),
+                                rule.name,
                             );
                         }
-                    }
-                });
+                        if !app.config.custom_contests.is_empty() {
+                            ui.separator();
+                            for contest in &app.config.custom_contests {
+                                ui.selectable_value(
+                                    &mut app.contest.name,
+                                    contest.name.clone(),
+                                    contest.name.clone(),
+                                );
+                            }
+                        }
+                    })
+                    .response,
+                tr(key::CONTEST_SELECT, lang),
+            );
 
             if ui.button(tr(key::CONTEST_ADD_CUSTOM, lang)).clicked() {
                 app.contest.show_custom_editor = true;
@@ -545,10 +560,13 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
                     let call_resp = ui
                         .horizontal(|ui| {
-                            let call_resp = ui.add(
-                                egui::TextEdit::singleline(&mut app.entry.callsign)
-                                    .id(egui::Id::new("contest_entry_callsign"))
-                                    .desired_width(140.0),
+                            let call_resp = a11y::named(
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut app.entry.callsign)
+                                        .id(egui::Id::new("contest_entry_callsign"))
+                                        .desired_width(140.0),
+                                ),
+                                tr(key::QSO_CALLSIGN, lang),
                             );
                             if app.entry.focus_callsign_requested {
                                 call_resp.request_focus();
@@ -603,10 +621,13 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                     }
 
                     ui.label(tr(key::CONTEST_RCVD_REPORT_EXCHANGE, lang));
-                    let exch_resp = ui.add(
-                        egui::TextEdit::singleline(&mut app.entry.exchange)
-                            .id(egui::Id::new("contest_entry_exchange"))
-                            .desired_width(ui.available_width().clamp(120.0, 240.0)),
+                    let exch_resp = a11y::named(
+                        ui.add(
+                            egui::TextEdit::singleline(&mut app.entry.exchange)
+                                .id(egui::Id::new("contest_entry_exchange"))
+                                .desired_width(ui.available_width().clamp(120.0, 240.0)),
+                        ),
+                        tr(key::CONTEST_RCVD_REPORT_EXCHANGE, lang),
                     );
                     if std::mem::take(&mut app.contest.focus_exchange_requested) {
                         exch_resp.request_focus();
@@ -1026,28 +1047,33 @@ fn render_session_bar(
             .on_hover_text(tr(key::CONTEST_ESM_HINT, lang))
             .changed();
         ui.label(tr(key::CONTEST_SENT_EXCHANGE, lang));
-        changed |= ui
-            .add(egui::TextEdit::singleline(&mut session.sent_exchange).desired_width(70.0))
-            .on_hover_text(tr(key::CONTEST_SENT_EXCHANGE_HINT, lang))
-            .lost_focus();
+        changed |= a11y::named(
+            ui.add(egui::TextEdit::singleline(&mut session.sent_exchange).desired_width(70.0)),
+            tr(key::CONTEST_SENT_EXCHANGE, lang),
+        )
+        .on_hover_text(tr(key::CONTEST_SENT_EXCHANGE_HINT, lang))
+        .lost_focus();
         // `v1.5.0` #7: identyfikator nadajnika stanowiska (kolumna `t`) — tylko M/2 i CQWW M/S.
         if session.uses_transmitter_id() {
             ui.label(tr(key::CONTEST_TX_ID, lang));
             let shown = session
                 .tx_id
                 .map_or_else(|| "—".to_string(), |id| id.to_string());
-            egui::ComboBox::from_id_salt("contest_tx_id")
-                .selected_text(shown)
-                .width(40.0)
-                .show_ui(ui, |ui| {
-                    for (value, label) in [(None, "—"), (Some(0), "0"), (Some(1), "1")] {
-                        changed |= ui
-                            .selectable_value(&mut session.tx_id, value, label)
-                            .changed();
-                    }
-                })
-                .response
-                .on_hover_text(tr(key::CONTEST_TX_ID_HINT, lang));
+            a11y::named(
+                egui::ComboBox::from_id_salt("contest_tx_id")
+                    .selected_text(shown)
+                    .width(40.0)
+                    .show_ui(ui, |ui| {
+                        for (value, label) in [(None, "—"), (Some(0), "0"), (Some(1), "1")] {
+                            changed |= ui
+                                .selectable_value(&mut session.tx_id, value, label)
+                                .changed();
+                        }
+                    })
+                    .response,
+                tr(key::CONTEST_TX_ID, lang),
+            )
+            .on_hover_text(tr(key::CONTEST_TX_ID_HINT, lang));
         }
     });
 
@@ -1075,15 +1101,19 @@ fn render_session_bar(
                     ];
                     for (tag, value, options) in rows {
                         ui.label(tag);
-                        egui::ComboBox::from_id_salt(tag)
-                            .selected_text(value.as_str())
-                            .show_ui(ui, |ui| {
-                                for option in options {
-                                    changed |= ui
-                                        .selectable_value(value, (*option).to_string(), *option)
-                                        .changed();
-                                }
-                            });
+                        a11y::named(
+                            egui::ComboBox::from_id_salt(tag)
+                                .selected_text(value.as_str())
+                                .show_ui(ui, |ui| {
+                                    for option in options {
+                                        changed |= ui
+                                            .selectable_value(value, (*option).to_string(), *option)
+                                            .changed();
+                                    }
+                                })
+                                .response,
+                            tag,
+                        );
                         ui.end_row();
                     }
                     for (tag, value) in [
@@ -1094,7 +1124,7 @@ fn render_session_bar(
                         ("SOAPBOX", &mut session.categories.soapbox),
                     ] {
                         ui.label(tag);
-                        changed |= ui.text_edit_singleline(value).lost_focus();
+                        changed |= a11y::named(ui.text_edit_singleline(value), tag).lost_focus();
                         ui.end_row();
                     }
                 });

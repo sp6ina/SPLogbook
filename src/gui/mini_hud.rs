@@ -215,9 +215,9 @@ fn hud_rst_fields(app: &mut SpLogApp, ui: &mut egui::Ui, width: f32) -> [egui::R
 }
 
 /// Lista pasma i emisji Mini HUD (okno i pasek) z nazwami dostępności.
-fn hud_band_mode(app: &mut SpLogApp, ui: &mut egui::Ui, salt: &str, widths: [f32; 2]) {
+fn hud_band_mode(app: &mut SpLogApp, ui: &mut egui::Ui, ids: [&str; 2], widths: [f32; 2]) {
     let lang = app.gui.appearance.language;
-    let band = egui::ComboBox::from_id_salt(format!("{salt}_band"))
+    let band = egui::ComboBox::from_id_salt(ids[0])
         .selected_text(&app.entry.band)
         .width(widths[0])
         .show_ui(ui, |ui| {
@@ -229,7 +229,7 @@ fn hud_band_mode(app: &mut SpLogApp, ui: &mut egui::Ui, salt: &str, widths: [f32
         });
     let _ = a11y::named(band.response, tr(key::QSO_BAND, lang));
 
-    let mode = egui::ComboBox::from_id_salt(format!("{salt}_mode"))
+    let mode = egui::ComboBox::from_id_salt(ids[1])
         .selected_text(&app.entry.mode)
         .width(widths[1])
         .show_ui(ui, |ui| {
@@ -275,7 +275,7 @@ fn render_hud_body(app: &mut SpLogApp, ui: &mut egui::Ui, exit_compact: &mut boo
                 app.set_vfo_frequency(new_freq);
             }
 
-            hud_band_mode(app, ui, "hud", [55.0, 50.0]);
+            hud_band_mode(app, ui, ["hud_band", "hud_mode"], [55.0, 50.0]);
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
@@ -430,7 +430,7 @@ fn render_operating_bar(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
             ui.separator();
 
-            hud_band_mode(app, ui, "opbar", [52.0, 48.0]);
+            hud_band_mode(app, ui, ["opbar_band", "opbar_mode"], [52.0, 48.0]);
 
             ui.separator();
 

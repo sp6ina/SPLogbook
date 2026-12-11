@@ -18,6 +18,7 @@ mod workspace;
 
 use crate::core::i18n::{key, tr};
 use crate::core::station::{QuickAccessConfig, ToolbarItem};
+use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
 use crate::gui::icons;
 use crate::gui::state::Tile;
@@ -174,10 +175,12 @@ pub fn render_main_toolbar(app: &mut SpLogApp, ui: &mut egui::Ui) {
             render_toolbar_item(app, ui, item, &palette);
         }
 
-        if ui
-            .button(icons::SETTINGS.rich(12.0))
-            .on_hover_text(tr(key::TOOLBAR_CUSTOMIZE_TOOLTIP, lang))
-            .clicked()
+        if a11y::named(
+            ui.button(icons::SETTINGS.rich(12.0)),
+            tr(key::TOOLBAR_CUSTOMIZE_TOOLTIP, lang),
+        )
+        .on_hover_text(tr(key::TOOLBAR_CUSTOMIZE_TOOLTIP, lang))
+        .clicked()
         {
             show_customize_popup = true;
         }
@@ -298,7 +301,10 @@ fn render_toolbar_item(
             } else {
                 (format!("{icon} {label}"), tooltip.to_string())
             };
-            if ui.button(text).on_hover_text(hover).clicked() {
+            if a11y::named(ui.button(text), label)
+                .on_hover_text(hover)
+                .clicked()
+            {
                 run_toolbar_button(app, item);
             }
         }

@@ -5,6 +5,7 @@
 use crate::cat::cw_keyer::{CwKeyerHandle, CwKeyerKind, CwKeyerSettings};
 use crate::cat::winkeyer::CwTerminalBuffer;
 use crate::core::i18n::{Language, key, tr};
+use crate::gui::a11y;
 use crate::gui::theme::ThemeExt;
 use eframe::egui;
 
@@ -52,6 +53,9 @@ impl Default for CwTerminalDialog {
     }
 }
 
+/// Stałe id okna terminala CW (AccessKit: nazwa paska tytułu, `v1.5.0` #8).
+const CW_TERMINAL_WINDOW_ID: &str = "cw_terminal_window";
+
 pub fn keyer_kind_label(kind: CwKeyerKind, lang: Language) -> &'static str {
     match kind {
         CwKeyerKind::WinKeyer => "WinKeyer (K1EL)",
@@ -96,42 +100,55 @@ impl CwTerminalDialog {
 
         let mut open = self.is_open;
         let mut close_requested = false;
+        let window_id = egui::Id::new(CW_TERMINAL_WINDOW_ID);
         egui::Window::new(tr(key::CW_TERM_WINDOW_TITLE, lang))
+            .id(window_id)
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
             .default_width(620.0)
             .show(ctx, |ui| {
+                a11y::name_window_title_bar(
+                    ui.ctx(),
+                    window_id,
+                    tr(key::CW_TERM_WINDOW_TITLE, lang),
+                );
                 let palette = ui.palette();
                 let connected = self.is_connected();
 
                 ui.horizontal(|ui| {
                     ui.add_enabled_ui(!connected, |ui| {
-                        egui::ComboBox::from_id_salt("cw_keyer_kind")
-                            .selected_text(keyer_kind_label(settings.kind, lang))
-                            .show_ui(ui, |ui| {
-                                for kind in CwKeyerKind::ALL {
-                                    if ui
-                                        .selectable_value(
-                                            &mut settings.kind,
-                                            kind,
-                                            keyer_kind_label(kind, lang),
-                                        )
-                                        .changed()
-                                    {
-                                        actions.push(CwTerminalAction::SettingsChanged);
+                        a11y::named(
+                            egui::ComboBox::from_id_salt("cw_keyer_kind")
+                                .selected_text(keyer_kind_label(settings.kind, lang))
+                                .show_ui(ui, |ui| {
+                                    for kind in CwKeyerKind::ALL {
+                                        if ui
+                                            .selectable_value(
+                                                &mut settings.kind,
+                                                kind,
+                                                keyer_kind_label(kind, lang),
+                                            )
+                                            .changed()
+                                        {
+                                            actions.push(CwTerminalAction::SettingsChanged);
+                                        }
                                     }
-                                }
-                            });
+                                })
+                                .response,
+                            tr(key::A11Y_CW_KEYER_KIND, lang),
+                        );
                         if settings.kind.needs_port() {
                             ui.label(tr(key::CW_TERM_KEY_PORT, lang));
-                            if ui
-                                .add(
+                            if a11y::named(
+                                ui.add(
                                     egui::TextEdit::singleline(&mut settings.port)
                                         .desired_width(110.0)
                                         .hint_text("COM3, /dev/ttyUSB0"),
-                                )
-                                .lost_focus()
+                                ),
+                                tr(key::CW_TERM_KEY_PORT, lang),
+                            )
+                            .lost_focus()
                             {
                                 actions.push(CwTerminalAction::SettingsChanged);
                             }
@@ -160,7 +177,7 @@ impl CwTerminalDialog {
 
                 // D-02: stały wskaźnik trybu „klucz samodzielny” (ikona + tekst).
                 if settings.standalone_key {
-                    ui.label(
+                    let indicator = ui.label(
                         egui::RichText::new(format!(
                             "⚠ {}",
                             tr(key::CW_TERM_STANDALONE_ACTIVE, lang)
@@ -168,12 +185,20 @@ impl CwTerminalDialog {
                         .color(palette.warning)
                         .strong(),
                     );
+                    a11y::live_text(
+                        &indicator,
+                        egui::accesskit::Live::Assertive,
+                        tr(key::CW_TERM_STANDALONE_ACTIVE, lang),
+                    );
                 }
 
                 ui.horizontal(|ui| {
                     ui.label(tr(key::CW_TERM_SPEED, lang));
                     let mut wpm = settings.wpm;
-                    let response = ui.add(egui::Slider::new(&mut wpm, 5..=60).text("WPM"));
+                    let response = a11y::named(
+                        ui.add(egui::Slider::new(&mut wpm, 5..=60).text("WPM")),
+                        tr(key::CW_TERM_SPEED, lang),
+                    );
                     if response.changed() {
                         settings.wpm = wpm;
                         actions.push(CwTerminalAction::SetSpeed(wpm));
@@ -192,13 +217,15 @@ impl CwTerminalDialog {
                                 CwKeyerKind::WinKeyer => {
                                     ui.horizontal(|ui| {
                                         ui.label(tr(key::CW_TERM_SIDETONE, lang));
-                                        changed |= ui
-                                            .add(
+                                        changed |= a11y::named(
+                                            ui.add(
                                                 egui::DragValue::new(&mut settings.sidetone_hz)
                                                     .range(400..=4000)
                                                     .suffix(" Hz"),
-                                            )
-                                            .changed();
+                                            ),
+                                            tr(key::CW_TERM_SIDETONE, lang),
+                                        )
+                                        .changed();
                                     });
                                     changed |= ui
                                         .checkbox(
@@ -208,21 +235,25 @@ impl CwTerminalDialog {
                                         .changed();
                                     ui.horizontal(|ui| {
                                         ui.label(tr(key::CW_TERM_PTT_LEAD, lang));
-                                        changed |= ui
-                                            .add(
+                                        changed |= a11y::named(
+                                            ui.add(
                                                 egui::DragValue::new(&mut settings.ptt_lead_ms)
                                                     .range(0..=500)
                                                     .suffix(" ms"),
-                                            )
-                                            .changed();
+                                            ),
+                                            tr(key::CW_TERM_PTT_LEAD, lang),
+                                        )
+                                        .changed();
                                         ui.label(tr(key::CW_TERM_PTT_TAIL, lang));
-                                        changed |= ui
-                                            .add(
+                                        changed |= a11y::named(
+                                            ui.add(
                                                 egui::DragValue::new(&mut settings.ptt_tail_ms)
                                                     .range(0..=2000)
                                                     .suffix(" ms"),
-                                            )
-                                            .changed();
+                                            ),
+                                            tr(key::CW_TERM_PTT_TAIL, lang),
+                                        )
+                                        .changed();
                                     });
                                 }
                                 CwKeyerKind::SerialDtr | CwKeyerKind::SerialRts => {
@@ -234,21 +265,25 @@ impl CwTerminalDialog {
                                         .changed();
                                     ui.horizontal(|ui| {
                                         ui.label(tr(key::CW_TERM_PTT_LEAD, lang));
-                                        changed |= ui
-                                            .add(
+                                        changed |= a11y::named(
+                                            ui.add(
                                                 egui::DragValue::new(&mut settings.ptt_lead_ms)
                                                     .range(0..=500)
                                                     .suffix(" ms"),
-                                            )
-                                            .changed();
+                                            ),
+                                            tr(key::CW_TERM_PTT_LEAD, lang),
+                                        )
+                                        .changed();
                                         ui.label(tr(key::CW_TERM_PTT_TAIL, lang));
-                                        changed |= ui
-                                            .add(
+                                        changed |= a11y::named(
+                                            ui.add(
                                                 egui::DragValue::new(&mut settings.ptt_tail_ms)
                                                     .range(0..=2000)
                                                     .suffix(" ms"),
-                                            )
-                                            .changed();
+                                            ),
+                                            tr(key::CW_TERM_PTT_TAIL, lang),
+                                        )
+                                        .changed();
                                     });
                                 }
                                 CwKeyerKind::Hamlib => {
@@ -335,9 +370,12 @@ impl CwTerminalDialog {
 
                 ui.add_space(6.0);
                 ui.label(tr(key::CW_TERM_INPUT_PROMPT, lang));
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut self.input_text)
-                        .id(egui::Id::new("cw_text_input")),
+                let response = a11y::named(
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.input_text)
+                            .id(egui::Id::new("cw_text_input")),
+                    ),
+                    tr(key::CW_TERM_INPUT_PROMPT, lang),
                 );
                 if response.lost_focus()
                     && ctx.input(|i| i.key_pressed(egui::Key::Enter))
@@ -417,7 +455,12 @@ impl CwTerminalDialog {
                     .color(warning),
             );
             ui.add_space(6.0);
-            ui.label(tr(key::CW_TERM_STANDALONE_WARNING, lang));
+            let warning_text = ui.label(tr(key::CW_TERM_STANDALONE_WARNING, lang));
+            a11y::live_text(
+                &warning_text,
+                egui::accesskit::Live::Assertive,
+                tr(key::CW_TERM_STANDALONE_WARNING, lang),
+            );
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if ui

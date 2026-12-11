@@ -20,11 +20,49 @@ use egui::accesskit::{Live, Role};
 /// Nazwa nadpisuje w drzewie AccessKit etykietę z widżetu (np. „✏”); zwraca tę samą
 /// odpowiedź, więc można dalej łączyć `.on_hover_text(…)` / `.clicked()`.
 pub fn named(response: egui::Response, name: &str) -> egui::Response {
-    let name = name.trim();
+    let name = clean_name(name);
     response
         .ctx
         .accesskit_node_builder(response.id, |node| node.set_label(name));
     response
+}
+
+/// Nazwa bez otaczających spacji i końcowego dwukropka etykiety („Baud Rate:”, FR „Nom :”).
+#[must_use]
+pub fn clean_name(name: &str) -> &str {
+    name.trim().trim_end_matches(':').trim_end()
+}
+
+/// Jak [`named`], ale nazwę składa domknięcie wywoływane **wyłącznie** przy aktywnym
+/// AccessKit — dla powtarzanych wierszy (tabela dziennika, paski panoramy): bez czytnika
+/// ekranu nie ma żadnej alokacji w klatce.
+pub fn named_with(response: egui::Response, name: impl FnOnce() -> String) -> egui::Response {
+    response.ctx.accesskit_node_builder(response.id, |node| {
+        let name = name();
+        node.set_label(clean_name(&name));
+    });
+    response
+}
+
+/// Zbiorcza nazwa obszaru rysowanego (płótno bez kontrolek, np. pasek panoramy): węzeł
+/// `Image` z opisem treści, budowany leniwie jak [`named_with`].
+pub fn canvas_summary(response: &egui::Response, summary: impl FnOnce() -> String) {
+    response.ctx.accesskit_node_builder(response.id, |node| {
+        node.set_role(Role::Image);
+        let summary = summary();
+        node.set_label(summary.trim());
+    });
+}
+
+/// Pasek tytułu `egui::Window` (klik / przeciąganie) jest w egui 0.36 przystankiem `Tab`
+/// bez opisu (`interact` bez `WidgetInfo`, id `<id okna>.with("__title_click")`). Nadaje mu
+/// rolę `TitleBar` i nazwę okna. Zmianę wewnętrznego id w nowszym egui wykryje test
+/// `v150_a11y_cw_terminal_is_named_and_tabbable` (przystanek `Tab` bez nazwy).
+pub fn name_window_title_bar(ctx: &egui::Context, window_id: egui::Id, title: &str) {
+    ctx.accesskit_node_builder(window_id.with("__title_click"), |node| {
+        node.set_role(Role::TitleBar);
+        node.set_label(clean_name(title));
+    });
 }
 
 /// Wiąże kontrolkę z widoczną etykietą (`labelled_by`): czytnik ekranu odczyta jako nazwę
@@ -222,6 +260,31 @@ pub(crate) mod audit {
         }
     }
 
+    impl A11yTree {
+        /// Zdarzenia kliknięcia środka pierwszego węzła o danej nazwie (np. nagłówek
+        /// zwijanej sekcji, wybór backendu) — do przejścia testem do ukrytych widoków.
+        pub(crate) fn click_events(&self, name: &str) -> Vec<egui::Event> {
+            let node = self
+                .order
+                .iter()
+                .filter_map(|id| self.nodes.get(id))
+                .find(|n| self.name_of(n) == name)
+                .unwrap_or_else(|| panic!("brak węzła o nazwie {name:?}"));
+            let r = node.bounds().expect("węzeł bez granic");
+            let pos = egui::pos2(
+                f64::midpoint(r.x0, r.x1) as f32,
+                f64::midpoint(r.y0, r.y1) as f32,
+            );
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+        }
+    }
+
     /// Nazwa zawiera choć jedną literę lub cyfrę (sama ikona „✏” to nie nazwa).
     pub(crate) fn has_words(name: &str) -> bool {
         name.chars().any(char::is_alphanumeric)
@@ -295,6 +358,13 @@ mod tests {
     }
 
     #[test]
+    fn v150_a11y_names_drop_the_label_colon() {
+        assert_eq!(clean_name(" Baud Rate: "), "Baud Rate");
+        assert_eq!(clean_name("Nom :"), "Nom");
+        assert_eq!(clean_name("Host TCP"), "Host TCP");
+    }
+
+    #[test]
     fn v150_a11y_icon_only_names_are_not_names() {
         assert!(!has_words("✏"));
         assert!(!has_words(" 🔍 "));
@@ -328,6 +398,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn v150_a11y_lazy_names_are_built_only_with_accesskit() {
+        let calls = std::cell::Cell::new(0);
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = named_with(ui.button("✏"), || {
+                calls.set(calls.get() + 1);
+                "Edit QSO SP9A".to_owned()
+            });
+            canvas_summary(&ui.label("~"), || {
+                calls.set(calls.get() + 1);
+                "20m: 3 spots".to_owned()
+            });
+        });
+        output.textures_delta.clear();
+        assert_eq!(calls.get(), 0, "bez AccessKit nazwy nie są budowane");
+
+        let tree = capture(&ctx, Vec::new(), |ui| {
+            let _ = named_with(ui.button("✏"), || {
+                calls.set(calls.get() + 1);
+                "Edit QSO SP9A".to_owned()
+            });
+            let canvas = ui.label("~");
+            canvas_summary(&canvas, || {
+                calls.set(calls.get() + 1);
+                "20m: 3 spots".to_owned()
+            });
+        });
+        assert_eq!(calls.get(), 2);
+        assert_eq!(tree.names_with_role(Role::Button), vec!["Edit QSO SP9A"]);
+        assert_eq!(tree.names_with_role(Role::Image), vec!["20m: 3 spots"]);
     }
 
     #[test]

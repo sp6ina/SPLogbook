@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 use crate::core::i18n::{Msg, key, tr};
+use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
 use crate::gui::theme::{ColorExt, ThemeExt};
 use eframe::egui;
@@ -378,10 +379,12 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .button("⚙")
-                .on_hover_text(tr(key::CAT_SETTINGS_TOOLTIP, app.gui.appearance.language))
-                .clicked()
+            if a11y::named(
+                ui.button("⚙"),
+                tr(key::CAT_SETTINGS_TOOLTIP, app.gui.appearance.language),
+            )
+            .on_hover_text(tr(key::CAT_SETTINGS_TOOLTIP, app.gui.appearance.language))
+            .clicked()
             {
                 app.gui.windows.show_cat_settings_window = true;
             }
@@ -524,10 +527,13 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             } else {
                 format!("{:.3}", (frequency_hz as f64) / 1000.0)
             };
-            let resp_txt = ui.add(
-                egui::TextEdit::singleline(&mut freq_khz_str)
-                    .id(edit_id)
-                    .desired_width(75.0),
+            let resp_txt = a11y::named(
+                ui.add(
+                    egui::TextEdit::singleline(&mut freq_khz_str)
+                        .id(edit_id)
+                        .desired_width(75.0),
+                ),
+                tr(key::A11Y_VFO_FREQUENCY_KHZ, app.gui.appearance.language),
             );
             if resp_txt.has_focus() {
                 ui.ctx()

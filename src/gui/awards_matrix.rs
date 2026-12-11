@@ -6,6 +6,7 @@ use crate::core::awards::views::{
     self, AwardCell, AwardEntity, AwardViews, BandGrid, SPONSORS, SlotStatus,
 };
 use crate::core::i18n::{Language, Msg, key, tr};
+use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
 use crate::gui::state::Tile;
 use crate::gui::theme::ThemeExt;
@@ -619,10 +620,13 @@ fn render_tab_other(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
                     .text(lang),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut app.gui.windows.awards_other_search)
-                        .hint_text(tr(key::AWARDS_SEARCH_HINT, lang))
-                        .desired_width(180.0),
+                a11y::named(
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.gui.windows.awards_other_search)
+                            .hint_text(tr(key::AWARDS_SEARCH_HINT, lang))
+                            .desired_width(180.0),
+                    ),
+                    tr(key::AWARDS_SEARCH_HINT, lang),
                 );
             });
         });
@@ -1408,13 +1412,17 @@ fn render_tab_marathon(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
         .unwrap_or(newest);
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(tr(key::AWARDS_MARATHON_YEAR, lang)).strong());
-        egui::ComboBox::from_id_salt("awards_marathon_year")
-            .selected_text(year.to_string())
-            .show_ui(ui, |ui| {
-                for m in &views.marathon {
-                    ui.selectable_value(&mut year, m.year, m.year.to_string());
-                }
-            });
+        a11y::named(
+            egui::ComboBox::from_id_salt("awards_marathon_year")
+                .selected_text(year.to_string())
+                .show_ui(ui, |ui| {
+                    for m in &views.marathon {
+                        ui.selectable_value(&mut year, m.year, m.year.to_string());
+                    }
+                })
+                .response,
+            tr(key::AWARDS_MARATHON_YEAR, lang),
+        );
     });
     app.gui.windows.awards_marathon_year = Some(year);
     let Some(result) = views.marathon.iter().find(|m| m.year == year) else {
@@ -1506,18 +1514,22 @@ fn render_tab_entity_matrix(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Languag
         .unwrap_or_else(|| first.entity.clone());
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(tr(key::AWARDS_MATRIX_ENTITY, lang)).strong());
-        egui::ComboBox::from_id_salt("awards_matrix_entity")
-            .selected_text(entity_label(&names, &selected))
-            .width(260.0)
-            .show_ui(ui, |ui| {
-                for row in &views.entity_modes {
-                    ui.selectable_value(
-                        &mut selected,
-                        row.entity.clone(),
-                        entity_label(&names, &row.entity),
-                    );
-                }
-            });
+        a11y::named(
+            egui::ComboBox::from_id_salt("awards_matrix_entity")
+                .selected_text(entity_label(&names, &selected))
+                .width(260.0)
+                .show_ui(ui, |ui| {
+                    for row in &views.entity_modes {
+                        ui.selectable_value(
+                            &mut selected,
+                            row.entity.clone(),
+                            entity_label(&names, &row.entity),
+                        );
+                    }
+                })
+                .response,
+            tr(key::AWARDS_MATRIX_ENTITY, lang),
+        );
     });
     app.gui.windows.awards_matrix_entity = Some(selected.clone());
     let Some(row) = views.entity_modes.iter().find(|r| r.entity == selected) else {

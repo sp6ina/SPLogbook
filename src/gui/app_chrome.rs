@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::core::i18n::{key, tr};
+use crate::gui::a11y;
 use crate::gui::theme::{
     SPACE_SM, TEXT_BODY, TEXT_CAPTION, TEXT_SUBHEADING, ThemeExt, toast_accent,
 };
@@ -178,8 +179,7 @@ impl SpLogApp {
                     self.trigger_country_files_import();
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .small_button("✕")
+                    if a11y::named(ui.small_button("✕"), tr(key::REF_CF_BANNER_HIDE, lang))
                         .on_hover_text(tr(key::REF_CF_BANNER_HIDE, lang))
                         .clicked()
                     {

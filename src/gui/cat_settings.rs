@@ -16,6 +16,7 @@ use crate::cat::routing::RigId;
 use crate::cat::service::RigServiceState;
 use crate::cat::tx_arbiter::{TxArbiterState, redact_sensitive_info};
 use crate::core::i18n::{Msg, key, tr};
+use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
 use crate::gui::state::CatConnection;
 use crate::gui::theme::ThemeExt;
@@ -234,10 +235,13 @@ pub fn render_cat_settings_window(app: &mut SpLogApp, ctx: &egui::Context) {
                     ui.group(|ui| {
                         ui.horizontal(|ui| {
                             ui.label(format!("{}:", tr(key::CAT_POLL_RATE, lang)));
-                            ui.add(
-                                egui::DragValue::new(&mut rig.poll_interval_ms)
-                                    .range(50..=2000)
-                                    .suffix(" ms"),
+                            a11y::named(
+                                ui.add(
+                                    egui::DragValue::new(&mut rig.poll_interval_ms)
+                                        .range(50..=2000)
+                                        .suffix(" ms"),
+                                ),
+                                tr(key::CAT_POLL_RATE, lang),
                             );
                             ui.label(
                                 egui::RichText::new(tr(key::CAT_SETTINGS_POLL_RANGE, lang))
@@ -548,13 +552,18 @@ fn render_hamlib_form(
     if app.cat.conn_type == CatConnection::Tcp {
         ui.horizontal(|ui| {
             ui.label("Host TCP:");
-            ui.add(egui::TextEdit::singleline(&mut cfg.host).desired_width(120.0));
+            a11y::named(
+                ui.add(egui::TextEdit::singleline(&mut cfg.host).desired_width(120.0)),
+                "Host TCP",
+            );
             ui.add_space(10.0);
             ui.label("Port TCP:");
             let mut port_str = cfg.port.to_string();
-            if ui
-                .add(egui::TextEdit::singleline(&mut port_str).desired_width(60.0))
-                .changed()
+            if a11y::named(
+                ui.add(egui::TextEdit::singleline(&mut port_str).desired_width(60.0)),
+                "Port TCP",
+            )
+            .changed()
                 && let Ok(p) = port_str.trim().parse::<u16>()
             {
                 cfg.port = p;
@@ -593,9 +602,12 @@ fn render_hamlib_form(
     ui.separator();
     ui.horizontal(|ui| {
         ui.label(tr(key::CAT_SETTINGS_SEARCH_MODEL, lang));
-        ui.add(
-            egui::TextEdit::singleline(&mut app.cat.model_search)
-                .hint_text("7300, FT-891, TS-590, G90, K4"),
+        a11y::named(
+            ui.add(
+                egui::TextEdit::singleline(&mut app.cat.model_search)
+                    .hint_text("7300, FT-891, TS-590, G90, K4"),
+            ),
+            tr(key::CAT_SETTINGS_SEARCH_MODEL, lang),
         );
     });
 
@@ -638,13 +650,18 @@ fn render_flrig_form(
     let palette = ui.palette();
     ui.horizontal(|ui| {
         ui.label("FLRig Host XML-RPC:");
-        ui.add(egui::TextEdit::singleline(&mut cfg.host).desired_width(120.0));
+        a11y::named(
+            ui.add(egui::TextEdit::singleline(&mut cfg.host).desired_width(120.0)),
+            "FLRig Host XML-RPC",
+        );
         ui.add_space(10.0);
         ui.label("Port:");
         let mut port_str = cfg.port.to_string();
-        if ui
-            .add(egui::TextEdit::singleline(&mut port_str).desired_width(60.0))
-            .changed()
+        if a11y::named(
+            ui.add(egui::TextEdit::singleline(&mut port_str).desired_width(60.0)),
+            "FLRig Port",
+        )
+        .changed()
             && let Ok(p) = port_str.trim().parse::<u16>()
         {
             cfg.port = p;
@@ -669,13 +686,18 @@ fn render_tci_form(
     let palette = ui.palette();
     ui.horizontal(|ui| {
         ui.label("TCI Host WebSocket:");
-        ui.add(egui::TextEdit::singleline(&mut cfg.host).desired_width(120.0));
+        a11y::named(
+            ui.add(egui::TextEdit::singleline(&mut cfg.host).desired_width(120.0)),
+            "TCI Host WebSocket",
+        );
         ui.add_space(10.0);
         ui.label("Port:");
         let mut port_str = cfg.port.to_string();
-        if ui
-            .add(egui::TextEdit::singleline(&mut port_str).desired_width(60.0))
-            .changed()
+        if a11y::named(
+            ui.add(egui::TextEdit::singleline(&mut port_str).desired_width(60.0)),
+            "TCI Port",
+        )
+        .changed()
             && let Ok(p) = port_str.trim().parse::<u16>()
         {
             cfg.port = p;
@@ -694,6 +716,7 @@ fn render_tci_form(
 
 fn render_native_model_selector(
     ui: &mut egui::Ui,
+    lang: crate::core::i18n::Language,
     id_salt: &str,
     vendor: crate::cat::native::profile::RigVendor,
     model: &mut String,
@@ -705,22 +728,26 @@ fn render_native_model_selector(
     } else {
         model.clone()
     };
-    egui::ComboBox::from_id_salt(id_salt)
-        .selected_text(selected_label)
-        .width(130.0)
-        .show_ui(ui, |ui| {
-            for profile in profiles {
-                let is_selected = model.eq_ignore_ascii_case(profile.model_id);
-                if ui
-                    .selectable_label(is_selected, profile.model_id)
-                    .on_hover_text(profile.name)
-                    .clicked()
-                {
-                    *model = profile.model_id.to_string();
-                    picked = Some(profile);
+    a11y::named(
+        egui::ComboBox::from_id_salt(id_salt)
+            .selected_text(selected_label)
+            .width(130.0)
+            .show_ui(ui, |ui| {
+                for profile in profiles {
+                    let is_selected = model.eq_ignore_ascii_case(profile.model_id);
+                    if ui
+                        .selectable_label(is_selected, profile.model_id)
+                        .on_hover_text(profile.name)
+                        .clicked()
+                    {
+                        *model = profile.model_id.to_string();
+                        picked = Some(profile);
+                    }
                 }
-            }
-        });
+            })
+            .response,
+        tr(key::CAT_SETTINGS_MODEL, lang),
+    );
     picked
 }
 
@@ -742,10 +769,13 @@ fn render_icom_form(
         } else {
             format!("0x{:02X}", cfg.civ_address)
         };
-        let resp = ui.add(
-            egui::TextEdit::singleline(&mut civ_str)
-                .id(civ_edit_id)
-                .desired_width(64.0),
+        let resp = a11y::named(
+            ui.add(
+                egui::TextEdit::singleline(&mut civ_str)
+                    .id(civ_edit_id)
+                    .desired_width(64.0),
+            ),
+            tr(key::CAT_SETTINGS_CIV_ADDRESS, lang),
         );
         if resp.changed() {
             let clean = civ_str
@@ -773,6 +803,7 @@ fn render_icom_form(
         );
         if let Some(profile) = render_native_model_selector(
             ui,
+            lang,
             "cat_icom_model_combo",
             crate::cat::native::profile::RigVendor::Icom,
             &mut cfg.model,
@@ -782,7 +813,10 @@ fn render_icom_form(
             cfg.civ_address_explicit = false;
             ui.ctx().data_mut(|d| d.remove::<String>(civ_edit_id));
         }
-        ui.add(egui::TextEdit::singleline(&mut cfg.model).desired_width(110.0));
+        a11y::named(
+            ui.add(egui::TextEdit::singleline(&mut cfg.model).desired_width(110.0)),
+            tr(key::CAT_SETTINGS_MODEL, lang),
+        );
     });
 }
 
@@ -829,13 +863,18 @@ fn render_kenwood_form(
         } => {
             ui.horizontal(|ui| {
                 ui.label("KNS Host:");
-                ui.add(egui::TextEdit::singleline(host).desired_width(120.0));
+                a11y::named(
+                    ui.add(egui::TextEdit::singleline(host).desired_width(120.0)),
+                    "KNS Host",
+                );
                 ui.add_space(10.0);
                 ui.label("Port:");
                 let mut port_str = port.to_string();
-                if ui
-                    .add(egui::TextEdit::singleline(&mut port_str).desired_width(60.0))
-                    .changed()
+                if a11y::named(
+                    ui.add(egui::TextEdit::singleline(&mut port_str).desired_width(60.0)),
+                    "KNS Port",
+                )
+                .changed()
                     && let Ok(p) = port_str.trim().parse::<u16>()
                 {
                     *port = p;
@@ -852,11 +891,15 @@ fn render_kenwood_form(
         );
         render_native_model_selector(
             ui,
+            lang,
             "cat_kenwood_model_combo",
             crate::cat::native::profile::RigVendor::Kenwood,
             &mut cfg.model,
         );
-        ui.add(egui::TextEdit::singleline(&mut cfg.model).desired_width(120.0));
+        a11y::named(
+            ui.add(egui::TextEdit::singleline(&mut cfg.model).desired_width(120.0)),
+            tr(key::CAT_SETTINGS_MODEL, lang),
+        );
     });
 }
 
@@ -875,11 +918,15 @@ fn render_yaesu_form(
         );
         render_native_model_selector(
             ui,
+            lang,
             "cat_yaesu_model_combo",
             crate::cat::native::profile::RigVendor::Yaesu,
             &mut cfg.model,
         );
-        ui.add(egui::TextEdit::singleline(&mut cfg.model).desired_width(120.0));
+        a11y::named(
+            ui.add(egui::TextEdit::singleline(&mut cfg.model).desired_width(120.0)),
+            tr(key::CAT_SETTINGS_MODEL, lang),
+        );
     });
 }
 
@@ -926,13 +973,18 @@ fn render_elecraft_form(
         } => {
             ui.horizontal(|ui| {
                 ui.label("K4 Host TCP:");
-                ui.add(egui::TextEdit::singleline(host).desired_width(120.0));
+                a11y::named(
+                    ui.add(egui::TextEdit::singleline(host).desired_width(120.0)),
+                    "K4 Host TCP",
+                );
                 ui.add_space(10.0);
                 ui.label("Port:");
                 let mut port_str = port.to_string();
-                if ui
-                    .add(egui::TextEdit::singleline(&mut port_str).desired_width(60.0))
-                    .changed()
+                if a11y::named(
+                    ui.add(egui::TextEdit::singleline(&mut port_str).desired_width(60.0)),
+                    "K4 Port",
+                )
+                .changed()
                     && let Ok(p) = port_str.trim().parse::<u16>()
                 {
                     *port = p;
@@ -949,11 +1001,15 @@ fn render_elecraft_form(
         );
         render_native_model_selector(
             ui,
+            lang,
             "cat_elecraft_model_combo",
             crate::cat::native::profile::RigVendor::Elecraft,
             &mut cfg.model,
         );
-        ui.add(egui::TextEdit::singleline(&mut cfg.model).desired_width(120.0));
+        a11y::named(
+            ui.add(egui::TextEdit::singleline(&mut cfg.model).desired_width(120.0)),
+            tr(key::CAT_SETTINGS_MODEL, lang),
+        );
     });
 }
 
@@ -991,13 +1047,18 @@ fn render_flexradio_form(
     {
         ui.horizontal(|ui| {
             ui.label("Host:");
-            ui.add(egui::TextEdit::singleline(host).desired_width(120.0));
+            a11y::named(
+                ui.add(egui::TextEdit::singleline(host).desired_width(120.0)),
+                "FlexRadio Host",
+            );
             ui.add_space(10.0);
             ui.label("Port TCP:");
             let mut port_str = port.to_string();
-            if ui
-                .add(egui::TextEdit::singleline(&mut port_str).desired_width(60.0))
-                .changed()
+            if a11y::named(
+                ui.add(egui::TextEdit::singleline(&mut port_str).desired_width(60.0)),
+                "FlexRadio Port TCP",
+            )
+            .changed()
                 && let Ok(p) = port_str.trim().parse::<u16>()
             {
                 *port = p;
@@ -1008,9 +1069,11 @@ fn render_flexradio_form(
     ui.horizontal(|ui| {
         ui.label(tr(key::CAT_SETTINGS_FLEX_SLICE, lang));
         let mut slice_val = cfg.slice_id.unwrap_or(0);
-        if ui
-            .add(egui::DragValue::new(&mut slice_val).range(0..=7))
-            .changed()
+        if a11y::named(
+            ui.add(egui::DragValue::new(&mut slice_val).range(0..=7)),
+            tr(key::CAT_SETTINGS_FLEX_SLICE, lang),
+        )
+        .changed()
         {
             cfg.slice_id = Some(slice_val);
         }
@@ -1019,14 +1082,17 @@ fn render_flexradio_form(
         let mut model_str = cfg.model.clone().unwrap_or_default();
         let combo_picked = render_native_model_selector(
             ui,
+            lang,
             "cat_flexradio_model_combo",
             crate::cat::native::profile::RigVendor::FlexRadio,
             &mut model_str,
         )
         .is_some();
-        let text_changed = ui
-            .add(egui::TextEdit::singleline(&mut model_str).desired_width(100.0))
-            .changed();
+        let text_changed = a11y::named(
+            ui.add(egui::TextEdit::singleline(&mut model_str).desired_width(100.0)),
+            tr(key::CAT_SETTINGS_MODEL, lang),
+        )
+        .changed();
         if combo_picked || text_changed {
             cfg.model = if model_str.trim().is_empty() {
                 None
@@ -1045,10 +1111,13 @@ fn render_serial_port_selector(
 ) {
     ui.horizontal(|ui| {
         ui.label(tr(key::CAT_SETTINGS_SERIAL_PORT_LABEL, lang));
-        ui.add(
-            egui::TextEdit::singleline(port_name)
-                .desired_width(95.0)
-                .hint_text("COM3, /dev/ttyUSB0"),
+        a11y::named(
+            ui.add(
+                egui::TextEdit::singleline(port_name)
+                    .desired_width(95.0)
+                    .hint_text("COM3, /dev/ttyUSB0"),
+            ),
+            tr(key::CAT_SETTINGS_SERIAL_PORT_LABEL, lang),
         );
         let port_presets: &[&str] = if cfg!(target_os = "windows") {
             &[
@@ -1064,28 +1133,36 @@ fn render_serial_port_selector(
                 "/dev/ttyS0",
             ]
         };
-        egui::ComboBox::from_id_salt("cat_serial_port_preset_combo")
-            .width(85.0)
-            .selected_text(if port_name.is_empty() {
-                "—"
-            } else {
-                port_name.as_str()
-            })
-            .show_ui(ui, |ui| {
-                for &p in port_presets {
-                    ui.selectable_value(port_name, p.to_string(), p);
-                }
-            });
+        a11y::named(
+            egui::ComboBox::from_id_salt("cat_serial_port_preset_combo")
+                .width(85.0)
+                .selected_text(if port_name.is_empty() {
+                    "—"
+                } else {
+                    port_name.as_str()
+                })
+                .show_ui(ui, |ui| {
+                    for &p in port_presets {
+                        ui.selectable_value(port_name, p.to_string(), p);
+                    }
+                })
+                .response,
+            tr(key::A11Y_SERIAL_PORT_PRESETS, lang),
+        );
 
         ui.add_space(6.0);
         ui.label(tr(key::CAT_SETTINGS_BAUD_RATE_LABEL, lang));
-        egui::ComboBox::from_id_salt("cat_baud_combo")
-            .selected_text(format!("{baud_rate} bps"))
-            .show_ui(ui, |ui| {
-                for &b in &[4800, 9600, 19200, 38400, 57600, 115_200] {
-                    ui.selectable_value(baud_rate, b, format!("{b} bps"));
-                }
-            });
+        a11y::named(
+            egui::ComboBox::from_id_salt("cat_baud_combo")
+                .selected_text(format!("{baud_rate} bps"))
+                .show_ui(ui, |ui| {
+                    for &b in &[4800, 9600, 19200, 38400, 57600, 115_200] {
+                        ui.selectable_value(baud_rate, b, format!("{b} bps"));
+                    }
+                })
+                .response,
+            tr(key::CAT_SETTINGS_BAUD_RATE_LABEL, lang),
+        );
     });
 }
 
@@ -1140,10 +1217,13 @@ fn render_rigctld_supervisor_controls(
     let palette = ui.palette();
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(tr(key::CAT_SETTINGS_CUSTOM_PATH_LABEL, lang)).size(11.0));
-        ui.add(
-            egui::TextEdit::singleline(&mut cfg.custom_rigctld_path)
-                .desired_width(220.0)
-                .hint_text(tr(key::CAT_SETTINGS_CUSTOM_PATH_HINT, lang)),
+        a11y::named(
+            ui.add(
+                egui::TextEdit::singleline(&mut cfg.custom_rigctld_path)
+                    .desired_width(220.0)
+                    .hint_text(tr(key::CAT_SETTINGS_CUSTOM_PATH_HINT, lang)),
+            ),
+            tr(key::CAT_SETTINGS_CUSTOM_PATH_LABEL, lang),
         );
     });
     app.config
@@ -1390,8 +1470,10 @@ fn render_cat_sharing_section(
             }
             ui.add_space(10.0);
             ui.label(tr(key::CAT_SETTINGS_SERVER_PORT, lang));
-            let port =
-                ui.add(egui::DragValue::new(&mut app.config.cat_sharing_port).range(1024..=65535));
+            let port = a11y::named(
+                ui.add(egui::DragValue::new(&mut app.config.cat_sharing_port).range(1024..=65535)),
+                tr(key::CAT_SETTINGS_SERVER_PORT, lang),
+            );
             // Nowy port obowiązuje od razu: działające proxy jest uruchamiane ponownie
             // (po zakończeniu przeciągania, nie przy każdym kroku).
             let port_committed = port.drag_stopped() || (port.changed() && !port.dragged());
@@ -1513,13 +1595,18 @@ fn render_rotor_section(app: &mut SpLogApp, ui: &mut egui::Ui, lang: crate::core
         );
         ui.horizontal(|ui| {
             ui.label("Host:");
-            ui.add(egui::TextEdit::singleline(&mut app.config.rotor_host).desired_width(110.0));
+            a11y::named(
+                ui.add(egui::TextEdit::singleline(&mut app.config.rotor_host).desired_width(110.0)),
+                "rotctld Host",
+            );
             ui.add_space(10.0);
             ui.label("Port TCP:");
             let mut port_str = app.config.rotor_port.to_string();
-            if ui
-                .add(egui::TextEdit::singleline(&mut port_str).desired_width(60.0))
-                .changed()
+            if a11y::named(
+                ui.add(egui::TextEdit::singleline(&mut port_str).desired_width(60.0)),
+                "rotctld Port TCP",
+            )
+            .changed()
                 && let Ok(p) = port_str.trim().parse::<u16>()
             {
                 app.config.rotor_port = p;

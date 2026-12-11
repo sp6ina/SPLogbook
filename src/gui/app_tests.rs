@@ -11389,3 +11389,466 @@ fn v150_a11y_toasts_announce_severity_with_politeness() {
         .count();
     assert!(dismiss >= 1, "przycisk ✕ musi mieć nazwę TOAST_DISMISS");
 }
+
+// ---- v1.5.0 #8 (8B.2): pozostałe widoki ----------------------------------------------------
+
+type V150View = fn(&mut SpLogApp, &mut egui::Ui);
+
+/// Trzy klatki (rozgrzewka układu, okna i siatki), drzewo z ostatniej.
+fn v150_settle(
+    ctx: &egui::Context,
+    app: &mut SpLogApp,
+    view: V150View,
+) -> crate::gui::a11y::audit::A11yTree {
+    for _ in 0..2 {
+        let _ = crate::gui::a11y::audit::capture(ctx, Vec::new(), |ui| view(app, ui));
+    }
+    crate::gui::a11y::audit::capture(ctx, Vec::new(), |ui| view(app, ui))
+}
+
+/// Klik w węzeł o danej nazwie (np. zwinięta sekcja, wybór backendu) i drzewo po nim.
+fn v150_click(
+    ctx: &egui::Context,
+    app: &mut SpLogApp,
+    view: V150View,
+    name: &str,
+) -> crate::gui::a11y::audit::A11yTree {
+    let tree = v150_settle(ctx, app, view);
+    let events = tree.click_events(name);
+    let _ = crate::gui::a11y::audit::capture(ctx, events, |ui| view(app, ui));
+    v150_settle(ctx, app, view)
+}
+
+fn v150_assert_named(label: &str, tree: &crate::gui::a11y::audit::A11yTree) {
+    assert!(
+        tree.control_count() > 0,
+        "{label}: brak kontrolek w drzewie"
+    );
+    assert!(
+        tree.unnamed_controls().is_empty(),
+        "{label}: kontrolki bez nazwy: {:#?}",
+        tree.unnamed_controls()
+    );
+}
+
+/// `Tab` od kontrolki `start`: (fokus, nazwa) kolejnych przystanków.
+fn v150_tab_walk(
+    ctx: &egui::Context,
+    app: &mut SpLogApp,
+    view: V150View,
+    start: egui::Id,
+    presses: usize,
+) -> Vec<(egui::Id, String)> {
+    for _ in 0..2 {
+        ctx.memory_mut(|m| m.request_focus(start));
+        let _ = crate::gui::a11y::audit::capture(ctx, Vec::new(), |ui| view(app, ui));
+    }
+    assert!(
+        ctx.memory(|m| m.has_focus(start)),
+        "fokus startowy {start:?}"
+    );
+    let mut stops = Vec::new();
+    for _ in 0..presses {
+        let tree = crate::gui::a11y::audit::capture(
+            ctx,
+            vec![key_press(egui::Key::Tab, egui::Modifiers::NONE)],
+            |ui| view(app, ui),
+        );
+        let focused = ctx
+            .memory(egui::Memory::focused)
+            .expect("Tab zostawia fokus na kontrolce");
+        stops.push((focused, tree.name(focused)));
+    }
+    stops
+}
+
+fn v150_log_app(lang: crate::core::i18n::Language) -> SpLogApp {
+    let mut app = qso_form_test_app();
+    app.gui.appearance.language = lang;
+    for call in ["SP9AAA", "SP9BBB"] {
+        ready_to_save(&mut app, call);
+        app.save_qso();
+    }
+    assert!(app.settle_log(SETTLE));
+    app
+}
+
+/// Tabela dziennika: wszystkie kontrolki nazwane, wiersze z kontekstem QSO (znak) — tylko
+/// przy włączonym AccessKit; paginacja i liczba wierszy bez zmian.
+#[test]
+fn v150_a11y_logbook_table_rows_carry_qso_context() {
+    use crate::core::i18n::{Language, key, tr};
+    use egui::accesskit::Role;
+    for lang in [Language::Pl, Language::En] {
+        let mut app = v150_log_app(lang);
+        let page_before = app.log_view.page;
+        let view: V150View = |a, ui| crate::gui::logbook_table::render_logbook_body(a, ui);
+        let tree = v150_settle(&egui::Context::default(), &mut app, view);
+        v150_assert_named(&format!("log {lang:?}"), &tree);
+
+        let boxes = tree.names_with_role(Role::CheckBox);
+        assert!(
+            boxes
+                .iter()
+                .any(|n| n == tr(key::A11Y_LOG_SELECT_ALL, lang)),
+            "{boxes:?}"
+        );
+        let buttons = tree.names_with_role(Role::Button);
+        for call in ["SP9AAA", "SP9BBB"] {
+            let select = format!("{}: {call}", tr(key::A11Y_LOG_SELECT_ROW, lang));
+            assert!(
+                boxes.iter().any(|n| n.starts_with(&select)),
+                "{lang:?}: {boxes:?}"
+            );
+            let edit = format!("{}: {call}", tr(key::LOG_EDIT_TOOLTIP, lang));
+            let delete = format!("{}: {call}", tr(key::LOG_DELETE_TOOLTIP, lang));
+            assert!(buttons.contains(&edit), "{lang:?}: {buttons:?}");
+            assert!(buttons.contains(&delete), "{lang:?}: {buttons:?}");
+        }
+        for name_key in [key::A11Y_PAGE_PREVIOUS, key::A11Y_PAGE_NEXT] {
+            assert!(
+                buttons.iter().any(|b| b == tr(name_key, lang)),
+                "{buttons:?}"
+            );
+        }
+        assert_eq!(
+            app.log_view.page, page_before,
+            "AccessKit nie zmienia strony"
+        );
+        assert_eq!(rows(&mut app).len(), 2, "wiersze dziennika bez zmian");
+    }
+}
+
+/// Okno edycji QSO i ustawienia kolumn: każde pole i przycisk nazwany (PL, EN).
+#[test]
+fn v150_a11y_log_dialogs_are_named() {
+    use crate::core::i18n::{Language, key, tr};
+    use egui::accesskit::Role;
+    for lang in [Language::Pl, Language::En] {
+        let mut app = v150_log_app(lang);
+        app.log_view.editing_qso = rows(&mut app).into_iter().next();
+        let edit: V150View = |a, ui| crate::gui::logbook_table::render_edit_qso_dialog(a, ui.ctx());
+        let tree = v150_settle(&egui::Context::default(), &mut app, edit);
+        v150_assert_named("edycja QSO", &tree);
+        let fields = tree.names_with_role(Role::TextInput);
+        for name_key in [
+            key::QSO_CALLSIGN,
+            key::QSO_DATE,
+            key::QSO_TIME,
+            key::QSO_COMMENT,
+        ] {
+            let name = crate::gui::a11y::clean_name(tr(name_key, lang));
+            assert!(
+                fields.iter().any(|f| f == name),
+                "{lang:?} {name_key:?}: {fields:?}"
+            );
+        }
+        let mut combos = tree.names_with_role(Role::ComboBox);
+        combos.sort();
+        let mut expected = vec![tr(key::QSO_BAND, lang), tr(key::QSO_MODE, lang)];
+        expected.sort_unstable();
+        assert_eq!(combos, expected);
+
+        app.gui.windows.show_column_settings = true;
+        let cols: V150View = |a, ui| crate::gui::logbook_table::render_column_settings(a, ui.ctx());
+        v150_assert_named(
+            "kolumny",
+            &v150_settle(&egui::Context::default(), &mut app, cols),
+        );
+    }
+}
+
+/// Panel VFO i paski programu (menu, pasek szybkiego dostępu także w trybie samych ikon,
+/// pasek stanu): wszystkie kontrolki nazwane.
+#[test]
+fn v150_a11y_vfo_and_chrome_are_named() {
+    use crate::core::i18n::{Language, key, tr};
+    use egui::accesskit::Role;
+    for lang in [Language::Pl, Language::En] {
+        let mut app = qso_form_test_app();
+        app.gui.appearance.language = lang;
+        let vfo: V150View = |a, ui| crate::gui::vfo_panel::render_vfo_body(a, ui);
+        let tree = v150_settle(&egui::Context::default(), &mut app, vfo);
+        v150_assert_named("VFO", &tree);
+        assert!(
+            tree.names_with_role(Role::TextInput)
+                .iter()
+                .any(|n| n == tr(key::A11Y_VFO_FREQUENCY_KHZ, lang))
+        );
+        let chrome: V150View = |a, ui| a.render_chrome_bars(ui);
+        v150_assert_named(
+            "chrome",
+            &v150_settle(&egui::Context::default(), &mut app, chrome),
+        );
+        app.config.quick_access.icons_only = true;
+        let tree = v150_settle(&egui::Context::default(), &mut app, chrome);
+        v150_assert_named("chrome (ikony)", &tree);
+        assert!(
+            tree.names_with_role(Role::Button)
+                .iter()
+                .any(|n| n == tr(key::TOOLBAR_LOG, lang)),
+            "przycisk z samą ikoną nosi nazwę funkcji"
+        );
+    }
+}
+
+/// Okno zawodów: pola wpisu, Run/S&P, wymiana nadana, kategorie Cabrillo (po rozwinięciu)
+/// i edytor własnych zawodów — wszystko nazwane (PL, EN).
+#[test]
+fn v150_a11y_contest_window_is_named() {
+    use crate::core::i18n::{Language, key, tr};
+    for lang in [Language::Pl, Language::En] {
+        let mut app = qso_form_test_app();
+        app.gui.appearance.language = lang;
+        app.open_tile(crate::gui::state::Tile::Contest);
+        app.start_contest_session();
+        let contest: V150View = |a, ui| crate::gui::contest::render_contest_body(a, ui);
+        let ctx = egui::Context::default();
+        let tree = v150_settle(&ctx, &mut app, contest);
+        v150_assert_named("zawody", &tree);
+        assert_eq!(
+            tree.name(egui::Id::new("contest_entry_callsign")),
+            tr(key::QSO_CALLSIGN, lang)
+        );
+        assert_eq!(
+            tree.name(egui::Id::new("contest_entry_exchange")),
+            crate::gui::a11y::clean_name(tr(key::CONTEST_RCVD_REPORT_EXCHANGE, lang))
+        );
+        let tree = v150_click(
+            &ctx,
+            &mut app,
+            contest,
+            tr(key::CONTEST_CABRILLO_CATEGORIES, lang),
+        );
+        v150_assert_named("kategorie Cabrillo", &tree);
+        assert!(
+            tree.names_with_role(egui::accesskit::Role::ComboBox)
+                .iter()
+                .any(|n| n == "CATEGORY-TRANSMITTER")
+        );
+
+        app.contest.show_custom_editor = true;
+        let editor: V150View =
+            |a, ui| crate::gui::contest::render_custom_contest_editor(a, ui.ctx());
+        v150_assert_named(
+            "edytor zawodów",
+            &v150_settle(&egui::Context::default(), &mut app, editor),
+        );
+    }
+}
+
+/// Okno zawodów: `Tab` ze znaku prowadzi prosto do wymiany, także z podpowiedziami SCP.
+#[test]
+fn v150_a11y_contest_tab_goes_from_call_to_exchange() {
+    let mut app = qso_form_test_app();
+    app.open_tile(crate::gui::state::Tile::Contest);
+    app.start_contest_session();
+    app.entry.scp_suggestions = vec!["SP6INA".to_string(), "SP6INB".to_string()];
+    let contest: V150View = |a, ui| crate::gui::contest::render_contest_body(a, ui);
+    let stops = v150_tab_walk(
+        &egui::Context::default(),
+        &mut app,
+        contest,
+        egui::Id::new("contest_entry_callsign"),
+        1,
+    );
+    assert_eq!(
+        stops[0].0,
+        egui::Id::new("contest_entry_exchange"),
+        "{stops:?}"
+    );
+}
+
+/// Terminal CW: kontrolki nazwane (także po rozwinięciu opcji), każdy przystanek `Tab`
+/// nazwany, a pole tekstu nadawania osiągalne klawiaturą.
+#[test]
+fn v150_a11y_cw_terminal_is_named_and_tabbable() {
+    use crate::core::i18n::{Language, key, tr};
+    let cw: V150View = |a, ui| {
+        let mut settings = a.config.cw.keyer.clone();
+        let macros = a.cw.macros.clone();
+        let lang = a.gui.appearance.language;
+        let _ = a
+            .gui
+            .dialogs
+            .cw_terminal_dialog
+            .render(ui.ctx(), &mut settings, &macros, lang);
+        a.config.cw.keyer = settings;
+    };
+    for lang in [Language::Pl, Language::En] {
+        let mut app = qso_form_test_app();
+        app.gui.appearance.language = lang;
+        app.gui.dialogs.cw_terminal_dialog.is_open = true;
+        let ctx = egui::Context::default();
+        let tree = v150_settle(&ctx, &mut app, cw);
+        v150_assert_named("CW", &tree);
+        assert_eq!(
+            tree.name(egui::Id::new("cw_text_input")),
+            crate::gui::a11y::clean_name(tr(key::CW_TERM_INPUT_PROMPT, lang))
+        );
+        let tree = v150_click(&ctx, &mut app, cw, tr(key::CW_TERM_OPTIONS, lang));
+        v150_assert_named("CW (opcje)", &tree);
+    }
+
+    // `Tab` od początku okna (bez fokusu) aż do pola nadawania: każdy przystanek nazwany.
+    let mut app = qso_form_test_app();
+    app.gui.dialogs.cw_terminal_dialog.is_open = true;
+    let ctx = egui::Context::default();
+    let _ = v150_settle(&ctx, &mut app, cw);
+    ctx.memory_mut(|m| {
+        if let Some(id) = m.focused() {
+            m.surrender_focus(id);
+        }
+    });
+    let input = egui::Id::new("cw_text_input");
+    let mut stops: Vec<(egui::Id, String)> = Vec::new();
+    for _ in 0..40 {
+        let tree = crate::gui::a11y::audit::capture(
+            &ctx,
+            vec![key_press(egui::Key::Tab, egui::Modifiers::NONE)],
+            |ui| cw(&mut app, ui),
+        );
+        let Some(focused) = ctx.memory(egui::Memory::focused) else {
+            break;
+        };
+        let name = tree.name(focused);
+        assert!(
+            crate::gui::a11y::audit::has_words(&name),
+            "przystanek Tab bez nazwy {focused:?} po {stops:?}"
+        );
+        stops.push((focused, name));
+        if focused == input {
+            break;
+        }
+    }
+    assert_eq!(
+        stops.last().map(|(id, _)| *id),
+        Some(input),
+        "pole nadawania osiągalne klawiszem Tab: {stops:?}"
+    );
+    assert!(
+        stops.len() >= 3,
+        "terminal ma kilka przystanków Tab: {stops:?}"
+    );
+}
+
+/// Ostrzeżenie trybu „klucz samodzielny” (D-02): modal z nazwanymi przyciskami, treść
+/// ostrzeżenia i stały wskaźnik jako regiony `Assertive`.
+#[test]
+fn v150_a11y_cw_standalone_warning_is_assertive() {
+    use crate::core::i18n::{key, tr};
+    use egui::accesskit::Live;
+    let mut app = qso_form_test_app();
+    let lang = app.gui.appearance.language;
+    app.gui.dialogs.cw_terminal_dialog.is_open = true;
+    let mut settings = app.config.cw.keyer.clone();
+    assert!(
+        !app.gui
+            .dialogs
+            .cw_terminal_dialog
+            .request_standalone(&mut settings, true)
+    );
+    app.config.cw.keyer = settings;
+    let cw: V150View = |a, ui| {
+        let mut settings = a.config.cw.keyer.clone();
+        let macros = a.cw.macros.clone();
+        let lang = a.gui.appearance.language;
+        let _ = a
+            .gui
+            .dialogs
+            .cw_terminal_dialog
+            .render(ui.ctx(), &mut settings, &macros, lang);
+        a.config.cw.keyer = settings;
+    };
+    let tree = v150_settle(&egui::Context::default(), &mut app, cw);
+    v150_assert_named("modal D-02", &tree);
+    let regions = tree.live_regions();
+    assert!(
+        regions
+            .iter()
+            .any(|(live, _, text)| *live == Live::Assertive
+                && text == tr(key::CW_TERM_STANDALONE_WARNING, lang)),
+        "{regions:?}"
+    );
+
+    app.config.cw.keyer.standalone_key = true;
+    app.gui.dialogs.cw_terminal_dialog.standalone_confirm_open = false;
+    let tree = v150_settle(&egui::Context::default(), &mut app, cw);
+    assert!(
+        tree.live_regions()
+            .iter()
+            .any(|(live, _, text)| *live == Live::Assertive
+                && text == tr(key::CW_TERM_STANDALONE_ACTIVE, lang))
+    );
+}
+
+/// Panorama pasma (kontrolki + zbiorcza etykieta płótna), macierz dyplomów (wszystkie
+/// zakładki) i ustawienia CAT (każdy backend): wszystko nazwane.
+#[test]
+fn v150_a11y_bandmap_awards_and_cat_settings_are_named() {
+    use crate::core::i18n::{Language, key, tr};
+    use egui::accesskit::Role;
+    for lang in [Language::Pl, Language::En] {
+        let mut app = qso_form_test_app();
+        app.gui.appearance.language = lang;
+        let bandmap: V150View = |a, ui| crate::gui::bandmap::render_bandmap_content(a, ui);
+        let tree = v150_settle(&egui::Context::default(), &mut app, bandmap);
+        v150_assert_named("panorama", &tree);
+        let canvas = tree.names_with_role(Role::Image);
+        assert!(
+            canvas.iter().any(|c| c.contains("MHz")),
+            "zbiorcza etykieta paska: {canvas:?}"
+        );
+
+        for tab in 0..8 {
+            app.gui.windows.awards_matrix_tab = tab;
+            let awards: V150View =
+                |a, ui| crate::gui::awards_matrix::render_awards_matrix_body(a, ui);
+            v150_assert_named(
+                &format!("dyplomy {tab}"),
+                &v150_settle(&egui::Context::default(), &mut app, awards),
+            );
+        }
+
+        app.gui.windows.show_cat_settings_window = true;
+        let cat: V150View =
+            |a, ui| crate::gui::cat_settings::render_cat_settings_window(a, ui.ctx());
+        let ctx = egui::Context::default();
+        v150_assert_named("CAT", &v150_settle(&ctx, &mut app, cat));
+        for backend in [
+            key::CAT_SETTINGS_BACKEND_FLRIG,
+            key::CAT_SETTINGS_BACKEND_TCI,
+            key::CAT_SETTINGS_BACKEND_ICOM,
+            key::CAT_SETTINGS_BACKEND_KENWOOD,
+            key::CAT_SETTINGS_BACKEND_YAESU,
+            key::CAT_SETTINGS_BACKEND_ELECRAFT,
+            key::CAT_SETTINGS_BACKEND_FLEXRADIO,
+            key::CAT_SETTINGS_BACKEND_HAMLIB,
+        ] {
+            let tree = v150_click(&ctx, &mut app, cat, tr(backend, lang));
+            v150_assert_named(tr(backend, lang), &tree);
+        }
+    }
+}
+
+/// Modale błędu ponownego otwarcia bazy i wycofania schematu: przyciski nazwane.
+#[test]
+fn v150_a11y_storage_modals_are_named() {
+    let mut app = qso_form_test_app();
+    app.runtime.backup.storage = crate::gui::state::runtime::LogStorage::ReopenFailed {
+        error: "disk full".to_string(),
+    };
+    let reopen: V150View = |a, ui| a.render_log_reopen_failure(ui.ctx());
+    v150_assert_named(
+        "modal ponownego otwarcia",
+        &v150_settle(&egui::Context::default(), &mut app, reopen),
+    );
+    app.runtime.backup.storage = crate::gui::state::runtime::LogStorage::SchemaRolledBack {
+        summary: "schema 12 -> 11".to_string(),
+    };
+    let rollback: V150View = |a, ui| a.render_schema_rollback_done(ui.ctx());
+    v150_assert_named(
+        "modal wycofania schematu",
+        &v150_settle(&egui::Context::default(), &mut app, rollback),
+    );
+}

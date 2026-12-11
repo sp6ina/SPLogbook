@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Mariusz Wozniak (SP6INA)
 
 use crate::core::i18n::{Msg, key, tr};
+use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
 use crate::gui::qso_entry::{STANDARD_BANDS, STANDARD_MODES};
 use crate::gui::theme::{
@@ -46,7 +47,7 @@ pub fn render_logbook_window(app: &mut SpLogApp, ctx: &egui::Context) {
                             dock_back = true;
                         }
                         ui.separator();
-                        if ui.button("🔄").clicked() {
+                        if a11y::named(ui.button("🔄"), tr(key::BTN_REFRESH, lang)).clicked() {
                             app.reload_qsos();
                         }
                         if ui
@@ -55,11 +56,14 @@ pub fn render_logbook_window(app: &mut SpLogApp, ctx: &egui::Context) {
                         {
                             app.gui.windows.show_column_settings = true;
                         }
-                        ui.add(
-                            egui::TextEdit::singleline(&mut app.log_view.search_query)
-                                .id(egui::Id::new("log_filter_input"))
-                                .hint_text(tr(key::QSO_SEARCH, lang))
-                                .desired_width(200.0),
+                        a11y::named(
+                            ui.add(
+                                egui::TextEdit::singleline(&mut app.log_view.search_query)
+                                    .id(egui::Id::new("log_filter_input"))
+                                    .hint_text(tr(key::QSO_SEARCH, lang))
+                                    .desired_width(200.0),
+                            ),
+                            tr(key::QSO_SEARCH, lang),
                         );
                         let palette = ui.palette();
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -132,7 +136,7 @@ pub fn render_logbook_window(app: &mut SpLogApp, ctx: &egui::Context) {
     }
     let win_res = win.show(ctx, |ui| {
         ui.horizontal(|ui| {
-            if ui.button("🔄").clicked() {
+            if a11y::named(ui.button("🔄"), tr(key::BTN_REFRESH, lang)).clicked() {
                 app.reload_qsos();
             }
             if ui
@@ -141,11 +145,14 @@ pub fn render_logbook_window(app: &mut SpLogApp, ctx: &egui::Context) {
             {
                 app.gui.windows.show_column_settings = true;
             }
-            ui.add(
-                egui::TextEdit::singleline(&mut app.log_view.search_query)
-                    .id(egui::Id::new("log_filter_input"))
-                    .hint_text(tr(key::QSO_SEARCH, lang))
-                    .desired_width(180.0),
+            a11y::named(
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.log_view.search_query)
+                        .id(egui::Id::new("log_filter_input"))
+                        .hint_text(tr(key::QSO_SEARCH, lang))
+                        .desired_width(180.0),
+                ),
+                tr(key::QSO_SEARCH, lang),
             );
             let palette = ui.palette();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -469,8 +476,7 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 .size(12.0)
                 .color(palette.accent),
             );
-            if ui
-                .small_button("✕")
+            if a11y::named(ui.small_button("✕"), tr(key::STATS_DRILLDOWN_CLEAR, lang))
                 .on_hover_text(tr(key::STATS_DRILLDOWN_CLEAR, lang))
                 .clicked()
             {
@@ -509,9 +515,11 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         }
         if app.log_view.page_size > 0 {
             let previous = window.previous_page();
-            if ui
-                .add_enabled(previous.is_some(), egui::Button::new("◀"))
-                .clicked()
+            if a11y::named(
+                ui.add_enabled(previous.is_some(), egui::Button::new("◀")),
+                tr(key::A11Y_PAGE_PREVIOUS, lang),
+            )
+            .clicked()
                 && let Some(page) = previous
             {
                 app.log_view.page = page;
@@ -522,9 +530,11 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 None => ui.label("0/0"),
             };
             let next = window.next_page();
-            if ui
-                .add_enabled(next.is_some(), egui::Button::new("▶"))
-                .clicked()
+            if a11y::named(
+                ui.add_enabled(next.is_some(), egui::Button::new("▶")),
+                tr(key::A11Y_PAGE_NEXT, lang),
+            )
+            .clicked()
                 && let Some(page) = next
             {
                 app.log_view.page = page;
@@ -575,8 +585,7 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             {
                 app.log_view.confirm_bulk_delete = true;
             }
-            if ui
-                .button("✕")
+            if a11y::named(ui.button("✕"), tr(key::LOG_CLEAR_SELECTION, lang))
                 .on_hover_text(tr(key::LOG_CLEAR_SELECTION, lang))
                 .clicked()
             {
@@ -701,7 +710,10 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                     .on_hover_text(tr(key::LEDGER_COL_ACTIONS, lang));
             });
             header.col(|ui| {
-                ui.checkbox(&mut select_all, "");
+                a11y::named(
+                    ui.checkbox(&mut select_all, ""),
+                    tr(key::A11Y_LOG_SELECT_ALL, lang),
+                );
             });
             for (id, label, _w) in &visible_cols {
                 let label = label.clone();
@@ -756,23 +768,28 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
                 row.col(|ui| {
                     ui.horizontal(|ui| {
-                        if ui
-                            .small_button("✏")
-                            .on_hover_text(tr(key::LOG_EDIT_TOOLTIP, lang))
-                            .clicked()
+                        if a11y::named_with(ui.small_button("✏"), || {
+                            format!("{}: {}", tr(key::LOG_EDIT_TOOLTIP, lang), qso.callsign)
+                        })
+                        .on_hover_text(tr(key::LOG_EDIT_TOOLTIP, lang))
+                        .clicked()
                         {
                             qso_to_edit = Some(qso.clone());
                         }
-                        if ui
-                            .small_button("🗑")
-                            .on_hover_text(tr(key::LOG_DELETE_TOOLTIP, lang))
-                            .clicked()
+                        if a11y::named_with(ui.small_button("🗑"), || {
+                            format!("{}: {}", tr(key::LOG_DELETE_TOOLTIP, lang), qso.callsign)
+                        })
+                        .on_hover_text(tr(key::LOG_DELETE_TOOLTIP, lang))
+                        .clicked()
                             && let Some(id) = qso_id
                         {
                             qso_id_to_delete = Some((id, qso.clone()));
                         }
                         if let Some(ref audio_path) = qso.audio_file
-                            && ui.small_button("🔊").clicked()
+                            && a11y::named_with(ui.small_button("🔊"), || {
+                                format!("{}: {}", tr(key::A11Y_LOG_PLAY_AUDIO, lang), qso.callsign)
+                            })
+                            .clicked()
                         {
                             let _ = crate::media::audio_recorder::AudioRecorder::play_audio(
                                 std::path::Path::new(audio_path),
@@ -784,7 +801,17 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 row.col(|ui| {
                     if let Some(id) = qso_id {
                         let mut checked = app.log_view.selected_qso_ids.contains(&id);
-                        if ui.checkbox(&mut checked, "").changed() {
+                        if a11y::named_with(ui.checkbox(&mut checked, ""), || {
+                            format!(
+                                "{}: {} {} {}",
+                                tr(key::A11Y_LOG_SELECT_ROW, lang),
+                                qso.callsign,
+                                qso.qso_date,
+                                qso.time_on
+                            )
+                        })
+                        .changed()
+                        {
                             if checked {
                                 app.log_view.selected_qso_ids.insert(id);
                             } else {
@@ -969,16 +996,26 @@ pub fn combo_options(current: &str, standard: &[&str]) -> Vec<String> {
 }
 
 /// `ComboBox` wyboru wartości tekstowej z listy standardowej (z zachowaniem wartości bieżącej).
-fn value_combo(ui: &mut egui::Ui, id_salt: &str, value: &mut String, standard: &[&str]) {
+fn value_combo(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    name: &str,
+    value: &mut String,
+    standard: &[&str],
+) {
     let options = combo_options(value, standard);
-    egui::ComboBox::from_id_salt(id_salt)
-        .selected_text(value.as_str())
-        .width(70.0)
-        .show_ui(ui, |ui| {
-            for option in options {
-                ui.selectable_value(value, option.clone(), option);
-            }
-        });
+    a11y::named(
+        egui::ComboBox::from_id_salt(id_salt)
+            .selected_text(value.as_str())
+            .width(70.0)
+            .show_ui(ui, |ui| {
+                for option in options {
+                    ui.selectable_value(value, option.clone(), option);
+                }
+            })
+            .response,
+        name,
+    );
 }
 
 /// Okno dialogowe edycji rekordu QSO
@@ -1009,23 +1046,60 @@ pub fn render_edit_qso_dialog(app: &mut SpLogApp, ctx: &egui::Context) {
                 ui.group(|ui| {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(tr(key::QSO_CALLSIGN, lang)).strong());
-                        ui.add(egui::TextEdit::singleline(&mut qso.callsign).desired_width(120.0));
+                        a11y::named(
+                            ui.add(
+                                egui::TextEdit::singleline(&mut qso.callsign).desired_width(120.0),
+                            ),
+                            tr(key::QSO_CALLSIGN, lang),
+                        );
                         ui.label(tr(key::QSO_BAND, lang));
-                        value_combo(ui, "edit_qso_band", &mut qso.band, &STANDARD_BANDS);
+                        value_combo(
+                            ui,
+                            "edit_qso_band",
+                            tr(key::QSO_BAND, lang),
+                            &mut qso.band,
+                            &STANDARD_BANDS,
+                        );
                         ui.label(tr(key::QSO_MODE, lang));
-                        value_combo(ui, "edit_qso_mode", &mut qso.mode, &STANDARD_MODES);
+                        value_combo(
+                            ui,
+                            "edit_qso_mode",
+                            tr(key::QSO_MODE, lang),
+                            &mut qso.mode,
+                            &STANDARD_MODES,
+                        );
                     });
                     ui.horizontal(|ui| {
                         ui.label(tr(key::QSO_DATE, lang));
-                        ui.add(egui::TextEdit::singleline(&mut qso.qso_date).desired_width(90.0));
+                        a11y::named(
+                            ui.add(
+                                egui::TextEdit::singleline(&mut qso.qso_date).desired_width(90.0),
+                            ),
+                            tr(key::QSO_DATE, lang),
+                        );
                         ui.label(tr(key::QSO_TIME, lang));
-                        ui.add(egui::TextEdit::singleline(&mut qso.time_on).desired_width(70.0));
+                        a11y::named(
+                            ui.add(
+                                egui::TextEdit::singleline(&mut qso.time_on).desired_width(70.0),
+                            ),
+                            tr(key::QSO_TIME, lang),
+                        );
                     });
                     ui.horizontal(|ui| {
                         ui.label(tr(key::QSO_RST_SENT, lang));
-                        ui.add(egui::TextEdit::singleline(&mut qso.rst_sent).desired_width(60.0));
+                        a11y::named(
+                            ui.add(
+                                egui::TextEdit::singleline(&mut qso.rst_sent).desired_width(60.0),
+                            ),
+                            tr(key::QSO_RST_SENT, lang),
+                        );
                         ui.label(tr(key::QSO_RST_RCVD, lang));
-                        ui.add(egui::TextEdit::singleline(&mut qso.rst_rcvd).desired_width(60.0));
+                        a11y::named(
+                            ui.add(
+                                egui::TextEdit::singleline(&mut qso.rst_rcvd).desired_width(60.0),
+                            ),
+                            tr(key::QSO_RST_RCVD, lang),
+                        );
                     });
                 });
                 ui.add_space(6.0);
@@ -1033,17 +1107,21 @@ pub fn render_edit_qso_dialog(app: &mut SpLogApp, ctx: &egui::Context) {
                     ui.horizontal(|ui| {
                         ui.label(tr(key::QSO_NAME, lang));
                         let mut value = qso.name.clone().unwrap_or_default();
-                        if ui
-                            .add(egui::TextEdit::singleline(&mut value).desired_width(130.0))
-                            .changed()
+                        if a11y::named(
+                            ui.add(egui::TextEdit::singleline(&mut value).desired_width(130.0)),
+                            tr(key::QSO_NAME, lang),
+                        )
+                        .changed()
                         {
                             qso.name = if value.is_empty() { None } else { Some(value) };
                         }
                         ui.label(tr(key::QSO_LOCATOR, lang));
                         let mut value = qso.gridsquare.clone().unwrap_or_default();
-                        if ui
-                            .add(egui::TextEdit::singleline(&mut value).desired_width(80.0))
-                            .changed()
+                        if a11y::named(
+                            ui.add(egui::TextEdit::singleline(&mut value).desired_width(80.0)),
+                            tr(key::QSO_LOCATOR, lang),
+                        )
+                        .changed()
                         {
                             qso.gridsquare = if value.is_empty() {
                                 None
@@ -1055,17 +1133,21 @@ pub fn render_edit_qso_dialog(app: &mut SpLogApp, ctx: &egui::Context) {
                     ui.horizontal(|ui| {
                         ui.label(tr(key::QSO_QTH, lang));
                         let mut value = qso.qth.clone().unwrap_or_default();
-                        if ui
-                            .add(egui::TextEdit::singleline(&mut value).desired_width(140.0))
-                            .changed()
+                        if a11y::named(
+                            ui.add(egui::TextEdit::singleline(&mut value).desired_width(140.0)),
+                            tr(key::QSO_QTH, lang),
+                        )
+                        .changed()
                         {
                             qso.qth = if value.is_empty() { None } else { Some(value) };
                         }
                         ui.label("PGA:");
                         let mut value = qso.pga_ref.clone().unwrap_or_default();
-                        if ui
-                            .add(egui::TextEdit::singleline(&mut value).desired_width(70.0))
-                            .changed()
+                        if a11y::named(
+                            ui.add(egui::TextEdit::singleline(&mut value).desired_width(70.0)),
+                            "PGA",
+                        )
+                        .changed()
                         {
                             qso.pga_ref = if value.is_empty() {
                                 None
@@ -1077,12 +1159,14 @@ pub fn render_edit_qso_dialog(app: &mut SpLogApp, ctx: &egui::Context) {
                     ui.horizontal(|ui| {
                         ui.label(tr(key::QSO_COMMENT, lang));
                         let mut value = qso.comment.clone().unwrap_or_default();
-                        if ui
-                            .add(
+                        if a11y::named(
+                            ui.add(
                                 egui::TextEdit::singleline(&mut value)
                                     .desired_width(ui.available_width()),
-                            )
-                            .changed()
+                            ),
+                            tr(key::QSO_COMMENT, lang),
+                        )
+                        .changed()
                         {
                             qso.comment = if value.is_empty() { None } else { Some(value) };
                         }
@@ -1097,28 +1181,66 @@ pub fn render_edit_qso_dialog(app: &mut SpLogApp, ctx: &egui::Context) {
                             tr(key::STATS_PAPER_QSL_LABEL, lang),
                             tr(key::QSO_PAPER_SENT, lang)
                         ));
-                        ui.add(egui::TextEdit::singleline(&mut qso.qsl_sent).desired_width(30.0));
+                        a11y::named_with(
+                            ui.add(
+                                egui::TextEdit::singleline(&mut qso.qsl_sent).desired_width(30.0),
+                            ),
+                            || {
+                                format!(
+                                    "{} {}",
+                                    tr(key::STATS_PAPER_QSL_LABEL, lang),
+                                    tr(key::QSO_PAPER_SENT, lang)
+                                )
+                            },
+                        );
                         ui.label(format!("{}:", tr(key::QSO_RECEIVED, lang)));
-                        ui.add(egui::TextEdit::singleline(&mut qso.qsl_rcvd).desired_width(30.0));
+                        a11y::named_with(
+                            ui.add(
+                                egui::TextEdit::singleline(&mut qso.qsl_rcvd).desired_width(30.0),
+                            ),
+                            || {
+                                format!(
+                                    "{} {}",
+                                    tr(key::STATS_PAPER_QSL_LABEL, lang),
+                                    tr(key::QSO_RECEIVED, lang)
+                                )
+                            },
+                        );
                     });
                     ui.horizontal(|ui| {
                         ui.label(format!("LoTW {}:", tr(key::QSO_LOTW_SENT, lang)));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut qso.lotw_qsl_sent).desired_width(30.0),
+                        a11y::named_with(
+                            ui.add(
+                                egui::TextEdit::singleline(&mut qso.lotw_qsl_sent)
+                                    .desired_width(30.0),
+                            ),
+                            || format!("LoTW {}", tr(key::QSO_LOTW_SENT, lang)),
                         );
                         ui.label(format!("{}:", tr(key::QSO_RECEIVED, lang)));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut qso.lotw_qsl_rcvd).desired_width(30.0),
+                        a11y::named_with(
+                            ui.add(
+                                egui::TextEdit::singleline(&mut qso.lotw_qsl_rcvd)
+                                    .desired_width(30.0),
+                            ),
+                            || format!("LoTW {}", tr(key::QSO_RECEIVED, lang)),
                         );
                     });
                     ui.horizontal(|ui| {
                         ui.label(format!("eQSL {}:", tr(key::QSO_EQSL_SENT, lang)));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut qso.eqsl_qsl_sent).desired_width(30.0),
+                        a11y::named_with(
+                            ui.add(
+                                egui::TextEdit::singleline(&mut qso.eqsl_qsl_sent)
+                                    .desired_width(30.0),
+                            ),
+                            || format!("eQSL {}", tr(key::QSO_EQSL_SENT, lang)),
                         );
                         ui.label(format!("{}:", tr(key::QSO_RECEIVED, lang)));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut qso.eqsl_qsl_rcvd).desired_width(30.0),
+                        a11y::named_with(
+                            ui.add(
+                                egui::TextEdit::singleline(&mut qso.eqsl_qsl_rcvd)
+                                    .desired_width(30.0),
+                            ),
+                            || format!("eQSL {}", tr(key::QSO_RECEIVED, lang)),
                         );
                     });
                 });
@@ -1178,10 +1300,18 @@ pub fn render_column_settings(app: &mut SpLogApp, ctx: &egui::Context) {
                     for (i, col) in app.config.logbook_columns.iter_mut().enumerate() {
                         let display_lbl = col_display_name(&col.id, &col.label, lang);
                         ui.horizontal(|ui| {
-                            if ui.button("⬆").clicked() {
+                            if a11y::named_with(ui.button("⬆"), || {
+                                format!("{}: {}", tr(key::A11Y_COLUMN_MOVE_UP, lang), display_lbl)
+                            })
+                            .clicked()
+                            {
                                 move_up = Some(i);
                             }
-                            if ui.button("⬇").clicked() {
+                            if a11y::named_with(ui.button("⬇"), || {
+                                format!("{}: {}", tr(key::A11Y_COLUMN_MOVE_DOWN, lang), display_lbl)
+                            })
+                            .clicked()
+                            {
                                 move_down = Some(i);
                             }
                             ui.checkbox(&mut col.visible, display_lbl);
@@ -1203,25 +1333,30 @@ pub fn render_column_settings(app: &mut SpLogApp, ctx: &egui::Context) {
             ui.separator();
             ui.label(egui::RichText::new(tr(key::LOG_COLUMN_PRESETS, lang)).strong());
             ui.horizontal(|ui| {
-                ui.text_edit_singleline(&mut app.gui.windows.column_preset_name);
+                a11y::named(
+                    ui.text_edit_singleline(&mut app.gui.windows.column_preset_name),
+                    tr(key::A11Y_PRESET_NAME, lang),
+                );
                 if ui.button(tr(key::LOG_SAVE_PRESET_BTN, lang)).clicked() {
                     save_preset = true;
                 }
             });
             for (i, preset) in app.config.logbook_column_presets.iter().enumerate() {
                 ui.horizontal(|ui| {
-                    if ui
-                        .button("↩")
-                        .on_hover_text(tr(key::LOG_LOAD_PRESET, lang))
-                        .clicked()
+                    if a11y::named_with(ui.button("↩"), || {
+                        format!("{}: {}", tr(key::LOG_LOAD_PRESET, lang), preset.name)
+                    })
+                    .on_hover_text(tr(key::LOG_LOAD_PRESET, lang))
+                    .clicked()
                     {
                         load_preset = Some(i);
                     }
                     ui.label(&preset.name);
-                    if ui
-                        .small_button("🗑")
-                        .on_hover_text(tr(key::LOG_DELETE_PRESET, lang))
-                        .clicked()
+                    if a11y::named_with(ui.small_button("🗑"), || {
+                        format!("{}: {}", tr(key::LOG_DELETE_PRESET, lang), preset.name)
+                    })
+                    .on_hover_text(tr(key::LOG_DELETE_PRESET, lang))
+                    .clicked()
                     {
                         delete_preset = Some(i);
                     }
