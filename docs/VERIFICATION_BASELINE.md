@@ -4,7 +4,7 @@ Single source of truth for verified test counters and dependency-audit state. Co
 only here; every other document links to this file. Never update a counter without a real
 measurement, and always record the measurement date.
 
-**Data pomiaru:** 2026-12-11 (ostatni pomiar: `v1.5.0` Bramka `#6` podbramka `6B.2` na gałęzi `dev/1.5.0` — widoki DXCC Challenge / 5BDXCC / 5BWAZ / CQ DX Marathon / macierz z `agg_journal_slot`, leniwe szczegóły, odczyty okna dzienników i `online_sync_upload` przez `DbHandle`, deterministyczny test astronomii; 2026-12-10 `6B.1` — rdzeń `QsoDelta`/`DeltaHub`, `qso_history` w transakcji pisarza, `AwardsEngine` na licznikach, ingest bez pełnych odczytów dziennika; wcześniej tego dnia `5B.2` — GUI na `LogIndex`, start „okno najpierw” (worker `log-load`), eksporty strumieniowe przez pulę RO, strażnik zakazu pełnego dziennika w `src/gui/**`; wcześniej tego dnia 5B.1 (rdzeń `LogIndex`) i Bramki `#1` (D-10), `#2` (D-29), `#3` (`DbHandle`) i `#4` (Migracja 12); pełny przebieg bez filtra, `--locked --no-fail-fast`; poprzednio 2026-12-09, Bramka `#0`)
+**Data pomiaru:** 2026-12-11 (ostatni pomiar: `v1.5.0` poprawka `#6b` — `DbHandle` zwalnia blokadę pisarza przed publikacją delt i odpowiedzią (wyścig wykryty w próbnym CI Linux); wcześniej tego dnia Bramka `#6` podbramka `6B.2` na gałęzi `dev/1.5.0` — widoki DXCC Challenge / 5BDXCC / 5BWAZ / CQ DX Marathon / macierz z `agg_journal_slot`, leniwe szczegóły, odczyty okna dzienników i `online_sync_upload` przez `DbHandle`, deterministyczny test astronomii; 2026-12-10 `6B.1` — rdzeń `QsoDelta`/`DeltaHub`, `qso_history` w transakcji pisarza, `AwardsEngine` na licznikach, ingest bez pełnych odczytów dziennika; wcześniej tego dnia `5B.2` — GUI na `LogIndex`, start „okno najpierw” (worker `log-load`), eksporty strumieniowe przez pulę RO, strażnik zakazu pełnego dziennika w `src/gui/**`; wcześniej tego dnia 5B.1 (rdzeń `LogIndex`) i Bramki `#1` (D-10), `#2` (D-29), `#3` (`DbHandle`) i `#4` (Migracja 12); pełny przebieg bez filtra, `--locked --no-fail-fast`; poprzednio 2026-12-09, Bramka `#0`)
 **Środowisko:** Fedora Linux x86_64, `rustc 1.99.0`, `cargo 1.99.0`
 **HEAD pomiaru:** commit zawierający ten plik (`git log -1 --format=%H`)
 
@@ -31,9 +31,9 @@ cargo +1.99.0 test --locked --workspace --all-targets --no-fail-fast
 
 | Metric | Value |
 |---|---|
-| TOTAL REGISTERED TESTS: | 4560 |
-| TOTAL EXECUTED TESTS: | 4549 |
-| TOTAL PASSED TESTS: | 4549 |
+| TOTAL REGISTERED TESTS: | 4563 |
+| TOTAL EXECUTED TESTS: | 4552 |
+| TOTAL PASSED TESTS: | 4552 |
 | TOTAL FAILED TESTS: | 0 |
 | TOTAL IGNORED TESTS: | 11 |
 | HIL IGNORED TESTS: | 10 |
@@ -61,7 +61,7 @@ chwila regresji 2026-12-10) z granicami fizycznymi; drugi test przegląda rok 20
 | `architecture_guard` (`.lock()` ratchet GUI 54 / `log_db` 6, D-29 module boundaries with an empty exception list, `DbHandle` owns the log in api/sync/ingest, no `get_all_qsos_for_journal` in `src/gui/**` except the named `legacy_journal_rows` adapter, no full journal read in `src/core/ingest/**` (`v1.5.0` #6), D-35 no-new-C) | 24 / 24 |
 | `p1_f20_upload_selection` | 29 / 29 |
 | `p1_f20r_recovery` / `p1_f20r_sent_dates` / `p1_f20r_credential_safety` | 31 / 31, 21 / 21, 14 / 14 |
-| library unit tests (`--lib`) | 3120 executed / 3120 passed (+1 manual `#[ignore]` symbolizer helper; 3121 registered; incl. 7 `core::awards::views_tests` (6B.2 views vs hand-counted values and the full-record oracle, lazy details vs oracle, `IN ≤ 200` pages), 2 deterministic lunar tests, 9 `core::awards::delta_tests` (deltas = full rebuild, legacy-engine oracle — 50k opt-in with `SPLOG_RUN_AWARDS_ORACLE=1`, rebuild race/overflow, `qso_history` atomicity and retention); incl. the opt-in Migration 12 measurement fixture, skipped without `SPLOG_RUN_M12_MIGRATION_PERF=1`) |
+| library unit tests (`--lib`) | 3123 executed / 3123 passed (+1 manual `#[ignore]` symbolizer helper; 3124 registered; incl. 3 `core::database::handle` #6b regressions (writer mutex free when `write*`/`read*` return, deltas published after unlocking and before returning, committed delta kept after a panic), 7 `core::awards::views_tests` (6B.2 views vs hand-counted values and the full-record oracle, lazy details vs oracle, `IN ≤ 200` pages), 2 deterministic lunar tests, 9 `core::awards::delta_tests` (deltas = full rebuild, legacy-engine oracle — 50k opt-in with `SPLOG_RUN_AWARDS_ORACLE=1`, rebuild race/overflow, `qso_history` atomicity and retention); incl. the opt-in Migration 12 measurement fixture, skipped without `SPLOG_RUN_M12_MIGRATION_PERF=1`) |
 | `log_index_differential` (`v1.5.0` gate `#5` 5B.1: legacy `Vec` view vs `LogIndex`; 50k/200k and memory opt-in with `SPLOG_RUN_LOG_INDEX_DIFF=1`) | 3 / 3 |
 | `p1_f21_cabrillo_export` | 9 / 9 |
 | `p1_f19_award_references` | 51 / 51 |

@@ -26,6 +26,7 @@
 //! z dedykowanego wątku systemowego (`tokio::sync::oneshot`), nie blokując workerów Tokio.
 
 use super::LogDatabase;
+use super::delta::CommittedDeltas;
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -259,21 +260,26 @@ fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "unknown panic".to_string())
 }
 
+/// Wykonuje zadanie pisarza; zwraca wynik i zatwierdzone delty, które wywołujący publikuje
+/// dopiero po zwolnieniu blokady połączenia (#6b).
 fn run_write<T>(
     db: &mut LogDatabase,
     f: impl FnOnce(&mut LogDatabase) -> rusqlite::Result<T>,
-) -> DbResult<T> {
-    match catch_unwind(AssertUnwindSafe(|| f(&mut *db))) {
-        Ok(result) => {
-            // `v1.5.0` #6: delty zapisów z transakcji zadania — po jej `COMMIT`.
-            db.flush_deferred_deltas();
-            result.map_err(DbError::Sqlite)
-        }
+) -> (DbResult<T>, CommittedDeltas) {
+    db.set_defer_publish(true);
+    let outcome = catch_unwind(AssertUnwindSafe(|| f(&mut *db)));
+    db.set_defer_publish(false);
+    match outcome {
+        // `v1.5.0` #6: delty zapisów z transakcji zadania — po jej `COMMIT`.
+        Ok(result) => (result.map_err(DbError::Sqlite), db.take_committed_deltas()),
         Err(payload) => {
             db.roll_back_open_transaction();
-            db.discard_deferred_deltas();
             log::error!("log database operation panicked: {}", panic_text(&*payload));
-            Err(DbError::Panicked(panic_text(&*payload)))
+            // Własne `COMMIT` sprzed paniki są trwałe; wycofane zapisy przepadają.
+            (
+                Err(DbError::Panicked(panic_text(&*payload))),
+                db.take_committed_deltas(),
+            )
         }
     }
 }
@@ -311,7 +317,14 @@ where
             {
                 return;
             }
-            reply.send(run_write(&mut db, f));
+            let (result, deltas) = run_write(&mut db, f);
+            // #6b: blokada połączenia zwolniona przed publikacją delt (odbiorcy biorą
+            // własne blokady, np. silnika dyplomów) i przed odpowiedzią — po powrocie
+            // `write*` blokada pisarza jest wolna. Publikacja nadal w wątku `db-writer`,
+            // w kolejności commitów i przed odpowiedzią do wywołującego.
+            drop(db);
+            deltas.publish();
+            reply.send(result);
         }
         Exec::Reader(_) => reply.send(Err(DbError::Suspended)),
         Exec::Reject(e) => reply.send(Err(e)),
@@ -338,7 +351,10 @@ where
             Exec::Writer(slot) => {
                 let db = slot.lock().unwrap_or_else(PoisonError::into_inner);
                 if start() {
-                    reply.send(run_read(&db, f));
+                    let result = run_read(&db, f);
+                    // #6b: odpowiedź dopiero po zwolnieniu blokady pisarza.
+                    drop(db);
+                    reply.send(result);
                 }
             }
             Exec::Reader(Ok(db)) => {

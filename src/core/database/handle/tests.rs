@@ -437,3 +437,124 @@ fn v150_db_handle_swap_is_refused_twice_and_after_shutdown() {
         Err(DbError::Closed)
     ));
 }
+
+/// #6b: odbiorca delt sprawdza, czy blokada pisarza jest wolna w chwili doręczenia.
+struct LockProbe {
+    writer: Arc<Mutex<LogDatabase>>,
+    seen: Mutex<Vec<(i64, bool)>>,
+}
+
+impl crate::core::database::delta::DeltaSink for LockProbe {
+    fn key(&self) -> usize {
+        std::ptr::from_ref(self) as usize
+    }
+
+    fn deliver(&self, delta: &Arc<crate::core::database::delta::QsoDelta>) {
+        let free = self.writer.try_lock().is_ok();
+        self.seen.lock().unwrap().push((delta.seq(), free));
+    }
+}
+
+fn attach_probe(handle: &DbHandle) -> Arc<LockProbe> {
+    let probe = Arc::new(LockProbe {
+        writer: Arc::clone(handle.legacy_writer()),
+        seen: Mutex::new(Vec::new()),
+    });
+    handle
+        .delta_hub()
+        .attach(Arc::clone(&probe) as Arc<dyn crate::core::database::delta::DeltaSink>);
+    probe
+}
+
+/// Unikalny QSO na rundę (`identity_key` zawiera godzinę).
+fn qso_round(call: &str, n: usize) -> QsoRecord {
+    let mut q = qso(call);
+    q.time_on = format!("12{:02}{:02}", n / 60, n % 60);
+    q
+}
+
+fn assert_writer_free(handle: &DbHandle, what: &str, n: usize) {
+    assert!(
+        handle.legacy_writer().try_lock().is_ok(),
+        "writer mutex must be free right after {what} returns (iteration {n})"
+    );
+}
+
+#[test]
+fn v150_db_handle_writer_lock_is_free_as_soon_as_a_call_returns() {
+    const ROUNDS: usize = 200;
+    let dir = tempfile::tempdir().unwrap();
+    let (file, _) = file_handle(dir.path());
+    let rt = runtime();
+    for handle in [memory_handle(), file] {
+        for n in 0..ROUNDS {
+            handle
+                .write_blocking(move |db| db.insert_qso(&qso_round("SP7GGG", n)))
+                .unwrap();
+            assert_writer_free(&handle, "write_blocking", n);
+            // `:memory:` czyta przez pisarza (blokada), baza plikowa — przez pulę.
+            handle.read_blocking(LogDatabase::count_all).unwrap();
+            assert_writer_free(&handle, "read_blocking", n);
+            rt.block_on(handle.write(move |db| db.insert_qso(&qso_round("SP8HHH", n))))
+                .unwrap();
+            assert_writer_free(&handle, "write", n);
+            rt.block_on(handle.read(LogDatabase::count_all)).unwrap();
+            assert_writer_free(&handle, "read", n);
+            // Błąd SQLite i odrzucony zapis również odpowiadają po zwolnieniu blokady.
+            let failed = handle.write_blocking(|db| {
+                db.delete_qso(-1)
+                    .and(Err::<(), _>(rusqlite::Error::InvalidQuery))
+            });
+            assert!(failed.is_err());
+            assert_writer_free(&handle, "a failed write_blocking", n);
+        }
+    }
+}
+
+#[test]
+fn v150_db_handle_publishes_deltas_after_unlocking_and_before_returning() {
+    let handle = memory_handle();
+    let probe = attach_probe(&handle);
+
+    let id = handle
+        .write_blocking(|db| db.insert_qso(&qso("SP9III")))
+        .unwrap();
+    assert_eq!(
+        probe.seen.lock().unwrap().len(),
+        1,
+        "delivered before return"
+    );
+    handle
+        .write_blocking(move |db| {
+            db.update_qso(id, &qso("SP9IIJ"))?;
+            db.delete_qso(id)
+        })
+        .unwrap();
+
+    let seen = probe.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 3, "insert, update, delete: {seen:?}");
+    assert!(
+        seen.iter().all(|(_, free)| *free),
+        "sinks run with the writer mutex released: {seen:?}"
+    );
+    assert!(
+        seen.windows(2).all(|w| w[0].0 < w[1].0),
+        "deltas keep commit order: {seen:?}"
+    );
+}
+
+#[test]
+fn v150_db_handle_panic_after_a_commit_still_publishes_the_committed_delta() {
+    let handle = memory_handle();
+    let probe = attach_probe(&handle);
+    let result: DbResult<()> = handle.write_blocking(|db| {
+        db.insert_qso(&qso("SP0KKK"))?;
+        panic!("after the own commit");
+    });
+    assert!(matches!(result, Err(DbError::Panicked(_))));
+    assert_eq!(count(&handle), 1, "the own commit is durable");
+    let seen = probe.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "the committed delta is not lost: {seen:?}");
+    assert!(seen[0].1, "delivered with the writer mutex released");
+    assert_writer_free(&handle, "a panicked write_blocking", 0);
+}

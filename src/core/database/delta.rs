@@ -223,6 +223,24 @@ impl DeltaHub {
     }
 }
 
+/// Zatwierdzone delty zadania pisarza, do publikacji poza blokadą połączenia.
+#[must_use]
+pub(crate) struct CommittedDeltas {
+    hub: Option<Arc<DeltaHub>>,
+    deltas: Vec<QsoDelta>,
+}
+
+impl CommittedDeltas {
+    /// Rozgłasza delty w kolejności zapisu.
+    pub(crate) fn publish(self) {
+        if let Some(hub) = self.hub {
+            for delta in self.deltas {
+                hub.publish(delta);
+            }
+        }
+    }
+}
+
 struct ChannelSink {
     tx: Mutex<Sender<Arc<QsoDelta>>>,
     wake: Box<dyn Fn() + Send + Sync>,
@@ -459,48 +477,56 @@ impl LogDatabase {
     }
 
     /// Publikacja po udanym `COMMIT` własnej transakcji (`own`); zapis w transakcji
-    /// wywołującego odkłada deltę do [`Self::flush_deferred_deltas`].
+    /// wywołującego odkłada deltę do [`Self::take_committed_deltas`]. W zadaniu pisarza
+    /// `DbHandle` (`defer_publish`) odkładane są wszystkie delty, żeby odbiorcy (np.
+    /// `AwardsSink` z blokadą silnika) dostali je dopiero po zwolnieniu blokady połączenia.
     pub(crate) fn publish_delta(&self, own: bool, delta: Option<QsoDelta>) {
         let Some(delta) = delta else {
             return;
         };
-        if !own {
-            self.deferred.borrow_mut().push(delta);
+        let Some(hub) = self.hub.as_ref() else {
+            return;
+        };
+        if !own || self.defer_publish.get() {
+            self.deferred.borrow_mut().push((delta, own));
             return;
         }
-        if let Some(hub) = self.hub.as_ref() {
-            hub.publish(delta);
-        }
+        hub.publish(delta);
     }
 
-    /// Po zadaniu pisarza: odłożone delty, których wiersz historii istnieje (transakcja
-    /// wywołującego zatwierdzona), idą do odbiorców; wycofane — przepadają.
-    pub fn flush_deferred_deltas(&self) {
+    /// Włącza/wyłącza odkładanie publikacji na czas zadania pisarza `DbHandle`.
+    pub(crate) fn set_defer_publish(&self, defer: bool) {
+        self.defer_publish.set(defer);
+    }
+
+    /// Po zadaniu pisarza: odłożone delty zatwierdzone — własny `COMMIT` albo wiersz
+    /// historii, który przetrwał transakcję wywołującego — w kolejności zapisu; wycofane
+    /// przepadają. Publikację ([`CommittedDeltas::publish`]) wykonuje wywołujący, już
+    /// po zwolnieniu blokady połączenia.
+    pub(crate) fn take_committed_deltas(&self) -> CommittedDeltas {
+        let mut out = CommittedDeltas {
+            hub: self.hub.clone(),
+            deltas: Vec::new(),
+        };
+        if !self.conn.is_autocommit() {
+            return out;
+        }
         let deferred = std::mem::take(&mut *self.deferred.borrow_mut());
-        if deferred.is_empty() || !self.conn.is_autocommit() {
-            if !self.conn.is_autocommit() {
-                self.deferred.borrow_mut().extend(deferred);
-            }
-            return;
-        }
-        for delta in deferred {
-            let committed = self
-                .conn
-                .query_row(
-                    "SELECT 1 FROM qso_history WHERE seq = ?1",
-                    params![delta.seq()],
-                    |_| Ok(()),
-                )
-                .is_ok();
-            if committed && let Some(hub) = self.hub.as_ref() {
-                hub.publish(delta);
+        for (delta, own) in deferred {
+            let committed = own
+                || self
+                    .conn
+                    .query_row(
+                        "SELECT 1 FROM qso_history WHERE seq = ?1",
+                        params![delta.seq()],
+                        |_| Ok(()),
+                    )
+                    .is_ok();
+            if committed {
+                out.deltas.push(delta);
             }
         }
-    }
-
-    /// Odrzuca odłożone delty (transakcja wycofana po panice zadania).
-    pub fn discard_deferred_deltas(&self) {
-        self.deferred.borrow_mut().clear();
+        out
     }
 
     /// Pełny rekord `id` (z `qso_extra`) na połączeniu transakcji.

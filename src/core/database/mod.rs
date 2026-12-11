@@ -66,9 +66,11 @@ pub struct LogDatabase {
     history_origin: std::cell::Cell<&'static str>,
     /// Następny `qso_history.action_id` (jedyny pisarz; leniwie z `MAX(action_id)`).
     next_action: std::cell::Cell<Option<i64>>,
-    /// Delty zapisów wykonanych w transakcji wywołującego — publikowane po zadaniu pisarza,
-    /// jeśli ich wiersz historii przetrwał `COMMIT` (`v1.5.0` #6).
-    deferred: std::cell::RefCell<Vec<delta::QsoDelta>>,
+    /// Delty odłożone do końca zadania pisarza (`v1.5.0` #6) z flagą „własny `COMMIT`”;
+    /// zapisy w transakcji wywołującego idą dalej, jeśli ich wiersz historii przetrwał.
+    deferred: std::cell::RefCell<Vec<(delta::QsoDelta, bool)>>,
+    /// Zadanie pisarza `DbHandle` w toku: publikacja dopiero po zwolnieniu blokady (#6b).
+    defer_publish: std::cell::Cell<bool>,
 }
 
 impl LogDatabase {
@@ -79,6 +81,7 @@ impl LogDatabase {
             history_origin: std::cell::Cell::new("app"),
             next_action: std::cell::Cell::new(None),
             deferred: std::cell::RefCell::new(Vec::new()),
+            defer_publish: std::cell::Cell::new(false),
         }
     }
 }
