@@ -601,7 +601,6 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 if ui.button(egui::RichText::new(b_name).size(10.0)).clicked() {
                     app.set_vfo_frequency(b_freq);
                     app.set_vfo_mode(b_mode);
-                    app.gui.windows.bandmap_selected_band = b_name.to_string();
                 }
             }
         });

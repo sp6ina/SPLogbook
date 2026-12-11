@@ -6,6 +6,7 @@ pub mod astronomy;
 pub mod award_refs;
 pub mod awards;
 pub mod backup;
+pub mod bandmap_view;
 pub mod bandplan;
 pub mod build_info;
 pub mod cabrillo;

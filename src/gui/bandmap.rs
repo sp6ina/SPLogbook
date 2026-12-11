@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
-use crate::core::bandplan::{AMATEUR_BANDS, SegmentMode, get_band_by_freq, get_band_by_name};
-use crate::core::i18n::{key, tr};
+use crate::cluster::telnet::DxSpot;
+use crate::core::bandmap_view::{
+    BandSource, BandmapPane, MAX_BANDMAP_PANES, marker_visible, resolve_band, step_zoom,
+    visible_range,
+};
+use crate::core::bandplan::{AMATEUR_BANDS, BandDefinition, SegmentMode, get_band_by_freq};
+use crate::core::i18n::{Msg, key, tr};
 use crate::gui::app::SpLogApp;
 use crate::gui::icons;
 use crate::gui::theme::ThemeExt;
@@ -154,278 +159,522 @@ pub fn segment_colors(
     }
 }
 
-pub fn render_bandmap_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
-    let palette = ui.palette();
-    let lang = app.gui.appearance.language;
+/// Spoty klastra pogrupowane po paśmie (pozycje w `ClusterState::spots`, rosnąco po
+/// częstotliwości). Przebudowa tylko po zmianie listy spotów (odcisk: długość oraz pierwszy i
+/// ostatni spot — lista zmienia się wyłącznie przez wstawienie na początek, usunięcie,
+/// przycięcie albo wyczyszczenie), więc N pasków nie filtruje całej listy w każdej klatce.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BandSpotIndex {
+    stamp: Option<u64>,
+    by_band: Vec<(&'static str, Vec<usize>)>,
+    /// Liczba przebudów (diagnostyka i testy).
+    pub rebuilds: u64,
+}
 
-    // 1. Pasek sterowania pasmem
-    ui.horizontal(|ui| {
-        ui.checkbox(
-            &mut app.gui.windows.bandmap_auto_track,
-            tr(key::BANDMAP_AUTO_TRACK, lang),
-        );
-        ui.separator();
+fn spot_hz(spot: &DxSpot) -> u64 {
+    (spot.frequency_khz * 1000.0).round().max(0.0) as u64
+}
 
-        if app.gui.windows.bandmap_auto_track
-            && let Some(current_band) = get_band_by_freq(app.cat.rig_state.frequency_hz)
-        {
-            app.gui.windows.bandmap_selected_band = current_band.name.to_string();
+fn spots_stamp(spots: &[DxSpot]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    spots.len().hash(&mut h);
+    for spot in [spots.first(), spots.last()].into_iter().flatten() {
+        spot.dx_call.hash(&mut h);
+        spot.time_utc.hash(&mut h);
+        spot.received_at.hash(&mut h);
+        spot.frequency_khz.to_bits().hash(&mut h);
+    }
+    h.finish()
+}
+
+impl BandSpotIndex {
+    /// Przebudowuje indeks, gdy lista spotów się zmieniła; `true` = przebudowano.
+    pub fn refresh(&mut self, spots: &[DxSpot]) -> bool {
+        let stamp = spots_stamp(spots);
+        if self.stamp == Some(stamp) {
+            return false;
         }
-
-        ui.label(format!("{}:", tr(key::QSO_BAND, lang)));
-        for band in AMATEUR_BANDS {
-            let is_selected = app.gui.windows.bandmap_selected_band == band.name;
-            if ui.selectable_label(is_selected, band.name).clicked() {
-                app.gui.windows.bandmap_selected_band = band.name.to_string();
-                app.gui.windows.bandmap_auto_track = false;
+        self.stamp = Some(stamp);
+        self.rebuilds += 1;
+        for (_, list) in &mut self.by_band {
+            list.clear();
+        }
+        for (n, spot) in spots.iter().enumerate() {
+            let Some(band) = get_band_by_freq(spot_hz(spot)) else {
+                continue;
+            };
+            match self.by_band.iter_mut().find(|(name, _)| *name == band.name) {
+                Some((_, list)) => list.push(n),
+                None => self.by_band.push((band.name, vec![n])),
             }
         }
-    });
+        for (_, list) in &mut self.by_band {
+            list.sort_by(|a, b| spots[*a].frequency_khz.total_cmp(&spots[*b].frequency_khz));
+        }
+        true
+    }
 
-    let current_band_def =
-        get_band_by_name(&app.gui.windows.bandmap_selected_band).unwrap_or(&AMATEUR_BANDS[5]); // Domyślnie 20m
+    /// Pozycje spotów pasma `band` (rosnąco po częstotliwości).
+    #[must_use]
+    pub fn in_band(&self, band: &str) -> &[usize] {
+        self.by_band
+            .iter()
+            .find(|(name, _)| *name == band)
+            .map_or(&[], |(_, list)| list.as_slice())
+    }
+}
 
-    let min_freq = current_band_def.min_freq_hz;
-    let max_freq = current_band_def.max_freq_hz;
-    let freq_span = (max_freq - min_freq) as f32;
+/// Co pokazuje pasek w tej klatce (wspólne dla rysowania i testów).
+#[derive(Debug, Clone)]
+pub struct PaneView {
+    pub band: &'static BandDefinition,
+    /// Widoczny zakres skali `[min, max]` w Hz.
+    pub range: (u64, u64),
+    /// Pozycje spotów pasma (lista stacji pod skalą).
+    pub spots: Vec<usize>,
+    /// Znacznik VFO — tylko gdy VFO leży w widocznym zakresie tego paska.
+    pub vfo_marker: bool,
+    /// Znacznik częstotliwości nadawania przy pracy split.
+    pub split_marker: Option<u64>,
+}
 
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new(format!(
-                "{} {}: {:.3} - {:.3} MHz",
-                tr(key::QSO_BAND, lang),
-                current_band_def.name,
-                (min_freq as f64) / 1_000_000.0,
-                (max_freq as f64) / 1_000_000.0
-            ))
-            .strong()
-            .color(palette.accent),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+/// Widok paska: pasmo (Auto — VFO albo formularz), zakres z powiększeniem, spoty pasma
+/// z indeksu i znaczniki VFO/split tylko na paśmie, w którym leży ich częstotliwość.
+#[must_use]
+pub fn pane_view(app: &SpLogApp, pane: &BandmapPane) -> PaneView {
+    let vfo_hz = app.cat.rig_state.frequency_hz;
+    let band = resolve_band(&pane.source, vfo_hz, &app.entry.band);
+    let range = visible_range(band, pane.zoom, pane.center_hz, vfo_hz);
+    let split_marker = app
+        .cat
+        .rig_state
+        .tx_frequency_hz
+        .filter(|hz| app.cat.rig_state.split_enabled && marker_visible(range, *hz));
+    PaneView {
+        band,
+        range,
+        spots: app.gui.windows.bandmap_spots.in_band(band.name).to_vec(),
+        vfo_marker: marker_visible(range, vfo_hz),
+        split_marker,
+    }
+}
+
+/// Zmiany z paska stosowane po narysowaniu wszystkich pasków.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BandmapAction {
+    /// Nowy pasek przypięty do pasma (domyślnie pasma VFO).
+    Add,
+    Remove(u32),
+    SetSource(u32, BandSource),
+    /// Powiększenie: +1 bliżej, −1 dalej.
+    Zoom(u32, i8),
+    /// Przewinięcie skali; `true` = koniec przeciągania (zapis konfiguracji).
+    Pan(u32, u64, bool),
+    /// Odpięcie (`true`) albo powrót do widoku głównego (`false`).
+    Detach(u32, bool),
+    /// Strojenie VFO na częstotliwość klikniętą na skali.
+    Tune(u64),
+    /// QSY na spot: VFO, znak i referencje w formularzu (pasmo przypiętego paska bez zmian).
+    TuneSpot(Box<DxSpot>),
+    OpenBandplanEditor,
+}
+
+/// Stosuje akcję paska. Strojenie zmienia tylko VFO i formularz — przypięte paski zostają
+/// na swoim paśmie, za radiem podążają paski „Auto”.
+pub fn apply_bandmap_action(app: &mut SpLogApp, action: BandmapAction) {
+    let config = &mut app.config.bandmap;
+    let save = match action {
+        BandmapAction::Add => {
+            let vfo = app.cat.rig_state.frequency_hz;
+            let band = resolve_band(&BandSource::Auto, vfo, &app.entry.band);
+            config
+                .add_pane(BandSource::Fixed(band.name.to_string()))
+                .is_some()
+        }
+        BandmapAction::Remove(id) => config.remove_pane(id),
+        BandmapAction::SetSource(id, source) => config.pane_mut(id).is_some_and(|pane| {
+            pane.source = source;
+            pane.center_hz = None;
+            true
+        }),
+        BandmapAction::Zoom(id, step) => config.pane_mut(id).is_some_and(|pane| {
+            pane.zoom = step_zoom(pane.zoom, step);
+            if pane.zoom == 1 {
+                pane.center_hz = None;
+            }
+            true
+        }),
+        BandmapAction::Pan(id, center, finished) => {
+            if let Some(pane) = config.pane_mut(id) {
+                pane.center_hz = Some(center);
+            }
+            finished
+        }
+        BandmapAction::Detach(id, detached) => {
+            let allowed = !detached || config.docked_count() > 1;
+            allowed
+                && config.pane_mut(id).is_some_and(|pane| {
+                    pane.detached = detached;
+                    true
+                })
+        }
+        BandmapAction::Tune(hz) => {
+            app.set_vfo_frequency(hz);
+            false
+        }
+        BandmapAction::TuneSpot(spot) => {
+            app.set_vfo_frequency(spot_hz(&spot));
+            app.entry.callsign.clone_from(&spot.dx_call);
+            app.on_callsign_changed();
+            // F-08: referencje POTA/SOTA spotowanej stacji trafiają do pól korespondenta.
+            app.apply_spot_award_refs(&spot);
+            app.focus_qso_entry();
+            false
+        }
+        BandmapAction::OpenBandplanEditor => {
+            app.open_bandplan_editor();
+            false
+        }
+    };
+    if save {
+        app.save_station_config();
+    }
+}
+
+/// Panorama pasma: paski obok siebie (do [`MAX_BANDMAP_PANES`]), „+” dodaje pasek, „×”
+/// zamyka dodatkowy, „⧉” odpina pasek do pływającego okna.
+pub fn render_bandmap_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
+    app.gui.windows.bandmap_spots.refresh(&app.cluster.spots);
+    let lang = app.gui.appearance.language;
+    let mut actions: Vec<BandmapAction> = Vec::new();
+    {
+        let app: &SpLogApp = app;
+        let config = &app.config.bandmap;
+        let can_close = config.panes.len() > 1;
+        let can_detach = config.docked_count() > 1;
+        ui.horizontal(|ui| {
+            let add = ui
+                .add_enabled(
+                    config.can_add(),
+                    egui::Button::new(format!("➕ {}", tr(key::BANDMAP_ADD_PANE, lang))).small(),
+                )
+                .on_hover_text(
+                    Msg::new(key::BANDMAP_ADD_PANE_HINT)
+                        .arg("max", MAX_BANDMAP_PANES)
+                        .text(lang),
+                );
+            if add.clicked() {
+                actions.push(BandmapAction::Add);
+            }
+        });
+        let docked: Vec<&BandmapPane> = config.panes.iter().filter(|p| !p.detached).collect();
+        ui.columns(docked.len().max(1), |columns| {
+            for (column, pane) in columns.iter_mut().zip(&docked) {
+                render_pane(app, column, pane, can_close, can_detach, &mut actions);
+            }
+        });
+        for pane in config.panes.iter().filter(|p| p.detached) {
+            let view_band = pane_view(app, pane).band.name;
+            let mut open = true;
+            egui::Window::new(format!("📶 {} — {view_band}", tr(key::BANDMAP_TITLE, lang)))
+                .id(egui::Id::new(("bandmap_pane_window", pane.id)))
+                .open(&mut open)
+                .default_size([360.0, 300.0])
+                .min_size([260.0, 200.0])
+                .resizable(true)
+                .show(ui.ctx(), |ui| {
+                    render_pane(app, ui, pane, can_close, false, &mut actions);
+                });
+            if !open {
+                actions.push(BandmapAction::Detach(pane.id, false));
+            }
+        }
+    }
+    for action in actions {
+        apply_bandmap_action(app, action);
+    }
+}
+
+/// Jeden pasek: wybór źródła pasma, powiększenie, odpięcie/zamknięcie, skala z planem pasm,
+/// spotami i znacznikami VFO/split oraz lista stacji pasma z QSY.
+fn render_pane(
+    app: &SpLogApp,
+    ui: &mut egui::Ui,
+    pane: &BandmapPane,
+    can_close: bool,
+    can_detach: bool,
+    actions: &mut Vec<BandmapAction>,
+) {
+    let palette = ui.palette();
+    let lang = app.gui.appearance.language;
+    let view = pane_view(app, pane);
+    let (min_freq, max_freq) = view.range;
+    let freq_span = (max_freq - min_freq).max(1) as f32;
+    let spots = &app.cluster.spots;
+
+    ui.push_id(("bandmap_pane", pane.id), |ui| {
+        // 1. Źródło pasma, powiększenie, odpięcie i zamknięcie paska.
+        ui.horizontal_wrapped(|ui| {
+            let auto = tr(key::BANDMAP_AUTO_TRACK, lang);
+            let shown = match pane.source {
+                BandSource::Auto => format!("{auto} ({})", view.band.name),
+                BandSource::Fixed(_) => format!("📌 {}", view.band.name),
+            };
+            egui::ComboBox::from_id_salt("source")
+                .selected_text(shown)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(pane.source == BandSource::Auto, auto)
+                        .clicked()
+                    {
+                        actions.push(BandmapAction::SetSource(pane.id, BandSource::Auto));
+                    }
+                    for band in AMATEUR_BANDS {
+                        let fixed = matches!(&pane.source, BandSource::Fixed(b) if b == band.name);
+                        if ui.selectable_label(fixed, band.name).clicked() {
+                            actions.push(BandmapAction::SetSource(
+                                pane.id,
+                                BandSource::Fixed(band.name.to_string()),
+                            ));
+                        }
+                    }
+                });
+            if ui
+                .small_button("−")
+                .on_hover_text(tr(key::BANDMAP_ZOOM_OUT, lang))
+                .clicked()
+            {
+                actions.push(BandmapAction::Zoom(pane.id, -1));
+            }
+            ui.label(format!("{}×", pane.zoom));
+            if ui
+                .small_button("+")
+                .on_hover_text(tr(key::BANDMAP_ZOOM_IN, lang))
+                .clicked()
+            {
+                actions.push(BandmapAction::Zoom(pane.id, 1));
+            }
+            if pane.detached {
+                if ui
+                    .small_button("⤓")
+                    .on_hover_text(tr(key::BANDMAP_DOCK_PANE, lang))
+                    .clicked()
+                {
+                    actions.push(BandmapAction::Detach(pane.id, false));
+                }
+            } else if can_detach
+                && ui
+                    .small_button("⧉")
+                    .on_hover_text(tr(key::BANDMAP_DETACH_PANE, lang))
+                    .clicked()
+            {
+                actions.push(BandmapAction::Detach(pane.id, true));
+            }
+            if can_close
+                && ui
+                    .small_button("×")
+                    .on_hover_text(tr(key::BANDMAP_CLOSE_PANE, lang))
+                    .clicked()
+            {
+                actions.push(BandmapAction::Remove(pane.id));
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} {}: {:.3} - {:.3} MHz",
+                    tr(key::QSO_BAND, lang),
+                    view.band.name,
+                    (min_freq as f64) / 1_000_000.0,
+                    (max_freq as f64) / 1_000_000.0
+                ))
+                .strong()
+                .color(palette.accent),
+            );
             if ui
                 .small_button(icons::EDIT.label(tr(key::BANDPLAN_MENU, lang)))
                 .clicked()
             {
-                app.open_bandplan_editor();
+                actions.push(BandmapAction::OpenBandplanEditor);
             }
-            ui.label(
-                egui::RichText::new(tr(key::BANDMAP_LEGEND_STATUS, lang))
-                    .size(11.0)
-                    .color(palette.text_muted),
-            );
         });
-    });
-
-    // 2. Graficzna skala częstotliwości i panorama pasma
-    let desired_size = egui::vec2(ui.available_width(), 100.0);
-    let (rect, response) = ui.allocate_exact_size(desired_size, egui::Sense::click());
-
-    let mut clicked_freq = None;
-    if response.clicked()
-        && let Some(pos) = response.interact_pointer_pos()
-    {
-        let fraction = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
-        let target_hz = min_freq + (fraction * freq_span) as u64;
-        clicked_freq = Some(target_hz);
-    }
-
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-
-        // Tło skali
-        painter.rect_filled(rect, 4.0, palette.surface_bg);
-        painter.rect_stroke(
-            rect,
-            4.0,
-            egui::Stroke::new(1.0_f32, palette.border),
-            egui::StrokeKind::Inside,
+        ui.label(
+            egui::RichText::new(tr(key::BANDMAP_LEGEND_STATUS, lang))
+                .size(11.0)
+                .color(palette.text_muted),
         );
 
-        // Wycinki pasma wg planu pasm użytkownika
-        let segments = app
-            .config
-            .active_bandplan()
-            .band(current_band_def.name)
-            .map(|band| band.segments.clone())
-            .unwrap_or_default();
-        for seg in &segments {
-            let seg_start_frac =
-                ((seg.start_hz.saturating_sub(min_freq)) as f32 / freq_span).clamp(0.0, 1.0);
-            let seg_end_frac =
-                ((seg.end_hz.saturating_sub(min_freq)) as f32 / freq_span).clamp(0.0, 1.0);
-
-            let seg_x1 = rect.min.x + seg_start_frac * rect.width();
-            let seg_x2 = rect.min.x + seg_end_frac * rect.width();
-
-            let seg_rect = egui::Rect::from_min_max(
-                egui::pos2(seg_x1, rect.min.y + 4.0),
-                egui::pos2(seg_x2, rect.min.y + 24.0),
-            );
-
-            let (color, text_color) = segment_colors(&palette.segments, seg.mode);
-
-            painter.rect_filled(seg_rect, 2.0, color);
-            painter.text(
-                seg_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                &seg.label,
-                egui::FontId::monospace(10.0),
-                text_color,
-            );
-        }
-
-        // Linie siatki częstotliwości (co 25 kHz lub 50 kHz)
-        let step_hz = if freq_span > 1_000_000.0 {
-            100_000
-        } else if freq_span > 300_000.0 {
-            50_000
-        } else {
-            10_000
-        };
-        let first_tick = min_freq.div_ceil(step_hz) * step_hz;
-
-        let mut tick_hz = first_tick;
-        while tick_hz < max_freq {
-            let frac = ((tick_hz - min_freq) as f32 / freq_span).clamp(0.0, 1.0);
-            let x_pos = rect.min.x + frac * rect.width();
-
-            painter.line_segment(
-                [
-                    egui::pos2(x_pos, rect.min.y + 26.0),
-                    egui::pos2(x_pos, rect.max.y - 18.0),
-                ],
-                egui::Stroke::new(1.0_f32, palette.border_subtle),
-            );
-
-            painter.text(
-                egui::pos2(x_pos, rect.max.y - 10.0),
-                egui::Align2::CENTER_CENTER,
-                format!("{:.3}", (tick_hz as f64) / 1_000_000.0),
-                egui::FontId::monospace(9.0),
-                palette.text_muted,
-            );
-
-            tick_hz += step_hz;
-        }
-
-        // 3. Stacje z DX Cluster na skali
-        let spots = app.cluster.spots.clone();
-
-        // Zebranie spotów w paśmie i posortowanie wg częstotliwości,
-        // a następnie rozłożenie etykiet w "liniach", aby się nie nakładały.
-        let mut in_band: Vec<(f32, String)> = spots
-            .iter()
-            .filter_map(|spot| {
-                let spot_hz = (spot.frequency_khz * 1000.0).round() as u64;
-                if spot_hz >= min_freq && spot_hz <= max_freq {
-                    let frac = ((spot_hz - min_freq) as f32 / freq_span).clamp(0.0, 1.0);
-                    let x_pos = rect.min.x + frac * rect.width();
-                    Some((x_pos, spot.dx_call.clone()))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        in_band.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-
-        // Greedy: każda etykieta trafia do pierwszej linii, w której nie koliduje z poprzednią.
-        let lane_height = 15.0_f32;
-        let gap = 6.0_f32;
-        let mut lane_ends: Vec<f32> = Vec::new();
-
-        for (spot_x, call) in &in_band {
-            let half_width = (call.len() as f32) * 5.0_f32 + 4.0;
-            let label_start = spot_x - half_width;
-            let label_end = spot_x + half_width;
-
-            let mut lane = 0;
-            while lane < lane_ends.len() && lane_ends[lane] + gap > label_start {
-                lane += 1;
-            }
-            if lane == lane_ends.len() {
-                lane_ends.push(label_end);
-            } else {
-                lane_ends[lane] = lane_ends[lane].max(label_end);
-            }
-
-            let y_offset = 32.0 + (lane as f32) * lane_height;
-            let x_pos = *spot_x;
-
-            // Pionowa kreska spotu
-            painter.line_segment(
-                [
-                    egui::pos2(x_pos, rect.min.y + 24.0),
-                    egui::pos2(x_pos, rect.max.y - 20.0),
-                ],
-                egui::Stroke::new(1.5_f32, palette.warning),
-            );
-
-            // Etykieta znaku
-            let badge_pos = egui::pos2(x_pos, rect.min.y + y_offset);
-            painter.text(
-                badge_pos,
-                egui::Align2::CENTER_CENTER,
-                call,
-                egui::FontId::proportional(10.0),
-                palette.warning,
-            );
-        }
-
-        // 4. Kursor aktualnej częstotliwości VFO
-        let vfo_hz = app.cat.rig_state.frequency_hz;
-        if vfo_hz >= min_freq && vfo_hz <= max_freq {
-            let vfo_frac = ((vfo_hz - min_freq) as f32 / freq_span).clamp(0.0, 1.0);
-            let vfo_x = rect.min.x + vfo_frac * rect.width();
-
-            // Czerwona linia kursora VFO
-            painter.line_segment(
-                [egui::pos2(vfo_x, rect.min.y), egui::pos2(vfo_x, rect.max.y)],
-                egui::Stroke::new(2.5_f32, palette.vfo_a),
-            );
-
-            // Wskaźnik VFO ze strzałką
-            let tri_pts = vec![
-                egui::pos2(vfo_x - 5.0, rect.min.y),
-                egui::pos2(vfo_x + 5.0, rect.min.y),
-                egui::pos2(vfo_x, rect.min.y + 8.0),
-            ];
-            painter.add(egui::Shape::convex_polygon(
-                tri_pts,
-                palette.vfo_a,
-                egui::Stroke::NONE,
+        // 2. Skala częstotliwości (klik — strojenie, przeciąganie przy powiększeniu — przewijanie).
+        let desired_size = egui::vec2(ui.available_width(), 100.0);
+        let (rect, response) = ui.allocate_exact_size(desired_size, egui::Sense::click_and_drag());
+        if response.clicked()
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            let fraction = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
+            actions.push(BandmapAction::Tune(
+                min_freq + (fraction * freq_span) as u64,
             ));
         }
-    }
+        if pane.zoom > 1 && (response.dragged() || response.drag_stopped()) {
+            let shift = -(response.drag_delta().x / rect.width()) * freq_span;
+            let center = (min_freq + (max_freq - min_freq) / 2) as f64 + f64::from(shift);
+            actions.push(BandmapAction::Pan(
+                pane.id,
+                center.max(0.0) as u64,
+                response.drag_stopped(),
+            ));
+        }
 
-    if let Some(target_hz) = clicked_freq {
-        app.set_vfo_frequency(target_hz);
-    }
+        if ui.is_rect_visible(rect) {
+            let painter = ui.painter();
+            let x_of = |hz: u64| {
+                rect.min.x
+                    + ((hz.saturating_sub(min_freq)) as f32 / freq_span).clamp(0.0, 1.0)
+                        * rect.width()
+            };
+            painter.rect_filled(rect, 4.0, palette.surface_bg);
+            painter.rect_stroke(
+                rect,
+                4.0,
+                egui::Stroke::new(1.0_f32, palette.border),
+                egui::StrokeKind::Inside,
+            );
 
-    // 5. Lista aktywnych stacji na wybranym paśmie z funkcją natychmiastowego QSY
-    ui.add_space(8.0);
-    ui.label(egui::RichText::new(tr(key::BANDMAP_ACTIVE_STATIONS_HEADING, lang)).strong());
+            // Wycinki pasma wg planu pasm użytkownika.
+            if let Some(band) = app.config.active_bandplan().band(view.band.name) {
+                for seg in &band.segments {
+                    if seg.end_hz < min_freq || seg.start_hz > max_freq {
+                        continue;
+                    }
+                    let seg_rect = egui::Rect::from_min_max(
+                        egui::pos2(x_of(seg.start_hz.max(min_freq)), rect.min.y + 4.0),
+                        egui::pos2(x_of(seg.end_hz.min(max_freq)), rect.min.y + 24.0),
+                    );
+                    let (color, text_color) = segment_colors(&palette.segments, seg.mode);
+                    painter.rect_filled(seg_rect, 2.0, color);
+                    painter.text(
+                        seg_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        &seg.label,
+                        egui::FontId::monospace(10.0),
+                        text_color,
+                    );
+                }
+            }
 
-    let mut tune_target: Option<(u64, crate::cluster::telnet::DxSpot)> = None;
+            // Linie siatki częstotliwości.
+            let step_hz = if freq_span > 1_000_000.0 {
+                100_000
+            } else if freq_span > 300_000.0 {
+                50_000
+            } else if freq_span > 60_000.0 {
+                10_000
+            } else {
+                5_000
+            };
+            let mut tick_hz = min_freq.div_ceil(step_hz) * step_hz;
+            while tick_hz < max_freq {
+                let x_pos = x_of(tick_hz);
+                painter.line_segment(
+                    [
+                        egui::pos2(x_pos, rect.min.y + 26.0),
+                        egui::pos2(x_pos, rect.max.y - 18.0),
+                    ],
+                    egui::Stroke::new(1.0_f32, palette.border_subtle),
+                );
+                painter.text(
+                    egui::pos2(x_pos, rect.max.y - 10.0),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{:.3}", (tick_hz as f64) / 1_000_000.0),
+                    egui::FontId::monospace(9.0),
+                    palette.text_muted,
+                );
+                tick_hz += step_hz;
+            }
 
-    egui::ScrollArea::vertical()
-        .max_height(140.0)
-        .show(ui, |ui| {
-            egui::Grid::new("band_spots_grid")
-                .striped(true)
-                .num_columns(5)
-                .spacing([12.0, 4.0])
-                .show(ui, |ui| {
-                    ui.label(egui::RichText::new(tr(key::QSO_CALLSIGN, lang)).strong());
-                    ui.label(egui::RichText::new(tr(key::CLUSTER_FREQ, lang)).strong());
-                    ui.label(egui::RichText::new(tr(key::CLUSTER_COMMENT, lang)).strong());
-                    ui.label(egui::RichText::new(tr(key::CLUSTER_TIME, lang)).strong());
-                    ui.label(egui::RichText::new(tr(key::BANDMAP_COL_TUNE, lang)).strong());
-                    ui.end_row();
+            // 3. Spoty klastra z indeksu pasma (rosnąco po częstotliwości), etykiety w liniach,
+            // żeby się nie nakładały.
+            let lane_height = 15.0_f32;
+            let gap = 6.0_f32;
+            let mut lane_ends: Vec<f32> = Vec::new();
+            for spot in view.spots.iter().map(|n| &spots[*n]) {
+                let hz = spot_hz(spot);
+                if hz < min_freq || hz > max_freq {
+                    continue;
+                }
+                let x_pos = x_of(hz);
+                let half_width = (spot.dx_call.len() as f32) * 5.0_f32 + 4.0;
+                let mut lane = 0;
+                while lane < lane_ends.len() && lane_ends[lane] + gap > x_pos - half_width {
+                    lane += 1;
+                }
+                if lane == lane_ends.len() {
+                    lane_ends.push(x_pos + half_width);
+                } else {
+                    lane_ends[lane] = lane_ends[lane].max(x_pos + half_width);
+                }
+                painter.line_segment(
+                    [
+                        egui::pos2(x_pos, rect.min.y + 24.0),
+                        egui::pos2(x_pos, rect.max.y - 20.0),
+                    ],
+                    egui::Stroke::new(1.5_f32, palette.warning),
+                );
+                painter.text(
+                    egui::pos2(x_pos, rect.min.y + 32.0 + (lane as f32) * lane_height),
+                    egui::Align2::CENTER_CENTER,
+                    &spot.dx_call,
+                    egui::FontId::proportional(10.0),
+                    palette.warning,
+                );
+            }
 
-                    for spot in &app.cluster.spots {
-                        let spot_hz = (spot.frequency_khz * 1000.0).round() as u64;
-                        if spot_hz >= min_freq && spot_hz <= max_freq {
+            // 4. Znaczniki VFO i split — tylko na paśmie, w którym leżą.
+            if view.vfo_marker {
+                let vfo_x = x_of(app.cat.rig_state.frequency_hz);
+                painter.line_segment(
+                    [egui::pos2(vfo_x, rect.min.y), egui::pos2(vfo_x, rect.max.y)],
+                    egui::Stroke::new(2.5_f32, palette.vfo_a),
+                );
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        egui::pos2(vfo_x - 5.0, rect.min.y),
+                        egui::pos2(vfo_x + 5.0, rect.min.y),
+                        egui::pos2(vfo_x, rect.min.y + 8.0),
+                    ],
+                    palette.vfo_a,
+                    egui::Stroke::NONE,
+                ));
+            }
+            if let Some(tx_hz) = view.split_marker {
+                let tx_x = x_of(tx_hz);
+                painter.line_segment(
+                    [egui::pos2(tx_x, rect.min.y), egui::pos2(tx_x, rect.max.y)],
+                    egui::Stroke::new(1.5_f32, palette.vfo_b),
+                );
+            }
+        }
+
+        // 5. Lista aktywnych stacji pasma z natychmiastowym QSY.
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new(tr(key::BANDMAP_ACTIVE_STATIONS_HEADING, lang)).strong());
+        egui::ScrollArea::vertical()
+            .max_height(140.0)
+            .show(ui, |ui| {
+                egui::Grid::new("band_spots_grid")
+                    .striped(true)
+                    .num_columns(5)
+                    .spacing([12.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new(tr(key::QSO_CALLSIGN, lang)).strong());
+                        ui.label(egui::RichText::new(tr(key::CLUSTER_FREQ, lang)).strong());
+                        ui.label(egui::RichText::new(tr(key::CLUSTER_COMMENT, lang)).strong());
+                        ui.label(egui::RichText::new(tr(key::CLUSTER_TIME, lang)).strong());
+                        ui.label(egui::RichText::new(tr(key::BANDMAP_COL_TUNE, lang)).strong());
+                        ui.end_row();
+                        for spot in view.spots.iter().map(|n| &spots[*n]) {
                             ui.label(
                                 egui::RichText::new(&spot.dx_call)
                                     .strong()
@@ -440,25 +689,77 @@ pub fn render_bandmap_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
                             );
                             ui.label(&spot.comment);
                             ui.label(egui::RichText::new(&spot.time_utc).weak());
-
                             if ui
                                 .button(egui::RichText::new("QSY 📻").color(palette.success))
                                 .clicked()
                             {
-                                tune_target = Some((spot_hz, spot.clone()));
+                                actions.push(BandmapAction::TuneSpot(Box::new(spot.clone())));
                             }
                             ui.end_row();
                         }
-                    }
-                });
-        });
+                    });
+            });
+    });
+}
 
-    if let Some((freq_hz, spot)) = tune_target {
-        app.set_vfo_frequency(freq_hz);
-        app.entry.callsign.clone_from(&spot.dx_call);
-        app.on_callsign_changed();
-        // F-08: referencje POTA/SOTA spotowanej stacji trafiają do pól korespondenta.
-        app.apply_spot_award_refs(&spot);
-        app.focus_qso_entry();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spot(call: &str, khz: f64, at: i64) -> DxSpot {
+        DxSpot {
+            spotter: "SP6INA".into(),
+            frequency_khz: khz,
+            dx_call: call.into(),
+            comment: String::new(),
+            time_utc: "1200".into(),
+            band: String::new(),
+            is_ft8: false,
+            is_skimmer: false,
+            received_at: at,
+            coords: None,
+            award: None,
+        }
+    }
+
+    #[test]
+    fn v150_band_spot_index_groups_by_band_and_rebuilds_only_on_changes() {
+        let mut spots = vec![
+            spot("B", 14_070.0, 3),
+            spot("A", 14_010.0, 2),
+            spot("C", 7_030.0, 1),
+            spot("X", 12_000.0, 0),
+        ];
+        let mut index = BandSpotIndex::default();
+        assert!(index.refresh(&spots));
+        assert!(!index.refresh(&spots), "same list — no rebuild");
+        let calls = |index: &BandSpotIndex, spots: &[DxSpot], band: &str| -> Vec<String> {
+            index
+                .in_band(band)
+                .iter()
+                .map(|n| spots[*n].dx_call.clone())
+                .collect()
+        };
+        assert_eq!(
+            calls(&index, &spots, "20m"),
+            ["A", "B"],
+            "ascending frequency"
+        );
+        assert_eq!(calls(&index, &spots, "40m"), ["C"]);
+        assert_eq!(index.in_band("10m"), [0_usize; 0]);
+        // Każda zmiana listy (nowy spot, odświeżenie, przycięcie, wyczyszczenie) przebudowuje.
+        spots.insert(0, spot("D", 7_010.0, 4));
+        assert!(index.refresh(&spots));
+        assert_eq!(calls(&index, &spots, "40m"), ["D", "C"]);
+        let replaced = spots.remove(1);
+        spots.insert(0, spot(&replaced.dx_call, replaced.frequency_khz, 5));
+        assert!(index.refresh(&spots));
+        spots.truncate(2);
+        assert!(index.refresh(&spots));
+        assert_eq!(calls(&index, &spots, "20m"), ["B"]);
+        spots.clear();
+        assert!(index.refresh(&spots));
+        assert_eq!(index.in_band("20m"), [0_usize; 0]);
+        assert_eq!(index.rebuilds, 5);
     }
 }

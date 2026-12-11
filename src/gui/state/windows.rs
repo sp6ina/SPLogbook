@@ -18,8 +18,8 @@ pub struct AwardDetail {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowState {
     pub show_bandmap_window: bool,
-    pub bandmap_selected_band: String,
-    pub bandmap_auto_track: bool,
+    /// Spoty klastra pogrupowane po paśmie dla pasków panoramy (przebudowa po zmianie listy).
+    pub bandmap_spots: crate::gui::bandmap::BandSpotIndex,
     pub show_vfo_panel: bool,
     pub show_cluster_panel: bool,
     pub show_cat_settings_window: bool,
@@ -49,8 +49,7 @@ impl Default for WindowState {
     fn default() -> Self {
         Self {
             show_bandmap_window: false,
-            bandmap_selected_band: "20m".to_string(),
-            bandmap_auto_track: true,
+            bandmap_spots: crate::gui::bandmap::BandSpotIndex::default(),
             show_vfo_panel: true,
             show_cluster_panel: true,
             show_cat_settings_window: false,
@@ -82,8 +81,10 @@ mod tests {
     fn default_matches_initial_values() {
         let ws = WindowState::default();
         assert!(!ws.show_bandmap_window);
-        assert_eq!(ws.bandmap_selected_band, "20m");
-        assert!(ws.bandmap_auto_track);
+        assert_eq!(
+            ws.bandmap_spots,
+            crate::gui::bandmap::BandSpotIndex::default()
+        );
         assert!(ws.show_vfo_panel);
         assert!(ws.show_cluster_panel);
         assert!(!ws.show_cat_settings_window);

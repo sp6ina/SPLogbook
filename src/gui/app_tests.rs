@@ -10816,3 +10816,227 @@ async fn v150_contest_session_tx_id_reaches_the_saved_qso() {
     assert_eq!(tx("W1AW"), Some(1), "M/2 station ID stored");
     assert_eq!(tx("K1ABC"), None, "single-op QSOs carry no transmitter ID");
 }
+
+// ---- Panorama pasma: kilka jednoczesnych pasków (Auto + przypięte).
+
+fn bandmap_three_pane_app() -> Box<SpLogApp> {
+    use crate::core::bandmap_view::{BandSource, BandmapConfig, BandmapPane};
+    let mut app = Box::new(qso_form_test_app());
+    app.gui.appearance.language = crate::core::i18n::Language::En;
+    app.config.bandmap = BandmapConfig {
+        panes: vec![
+            BandmapPane::default(),
+            BandmapPane {
+                id: 1,
+                source: BandSource::Fixed("40m".into()),
+                ..BandmapPane::default()
+            },
+            BandmapPane {
+                id: 2,
+                source: BandSource::Fixed("15m".into()),
+                ..BandmapPane::default()
+            },
+        ],
+    };
+    app.cat.rig_state.frequency_hz = 14_025_000;
+    app.cluster.spots = vec![
+        s9_spot("K1AAA", 14_030.0, "cq"),
+        s9_spot("DL2BBB", 7_010.0, "cq"),
+        s9_spot("JA3CCC", 21_020.0, "cq"),
+        s9_spot("VK4DDD", 28_020.0, "cq"),
+    ];
+    app
+}
+
+fn bandmap_frame_texts(app: &mut SpLogApp) -> String {
+    let ctx = egui::Context::default();
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1600.0, 900.0),
+        )),
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(input, |ui| {
+        crate::gui::bandmap::render_bandmap_content(app, ui);
+    });
+    output.textures_delta.clear();
+    v141_frame_texts(&output.shapes)
+}
+
+/// Trzy paski (Auto + 40m + 15m) w jednej klatce: każdy pokazuje spoty swojego pasma,
+/// znacznik VFO (i split) tylko tam, gdzie leży jego częstotliwość; indeks spotów nie jest
+/// przebudowywany w kolejnych klatkach bez zmiany listy.
+#[test]
+fn v150_bandmap_renders_auto_and_pinned_bands_side_by_side() {
+    use crate::gui::bandmap::pane_view;
+    let mut app = bandmap_three_pane_app();
+    let texts = bandmap_frame_texts(&mut app);
+    for call in ["K1AAA", "DL2BBB", "JA3CCC"] {
+        assert!(texts.contains(call), "{call} drawn:\n{texts}");
+    }
+    assert!(!texts.contains("VK4DDD"), "no pane shows 10m");
+    for header in ["Band 20m:", "Band 40m:", "Band 15m:"] {
+        assert!(texts.contains(header), "{header}:\n{texts}");
+    }
+    let views: Vec<_> = app
+        .config
+        .bandmap
+        .panes
+        .iter()
+        .map(|pane| pane_view(&app, pane))
+        .collect();
+    let bands: Vec<&str> = views.iter().map(|v| v.band.name).collect();
+    assert_eq!(bands, ["20m", "40m", "15m"]);
+    let calls: Vec<Vec<&str>> = views
+        .iter()
+        .map(|v| {
+            v.spots
+                .iter()
+                .map(|n| app.cluster.spots[*n].dx_call.as_str())
+                .collect()
+        })
+        .collect();
+    assert_eq!(calls, [vec!["K1AAA"], vec!["DL2BBB"], vec!["JA3CCC"]]);
+    let markers: Vec<bool> = views.iter().map(|v| v.vfo_marker).collect();
+    assert_eq!(markers, [true, false, false], "VFO marker only on 20m");
+    // Split: znacznik nadawania tylko na paśmie, w którym leży.
+    app.cat.rig_state.split_enabled = true;
+    app.cat.rig_state.tx_frequency_hz = Some(14_027_000);
+    let split: Vec<bool> = app
+        .config
+        .bandmap
+        .panes
+        .iter()
+        .map(|pane| pane_view(&app, pane).split_marker.is_some())
+        .collect();
+    assert_eq!(split, [true, false, false]);
+    // Kolejne klatki bez zmiany listy spotów nie przebudowują indeksu.
+    let rebuilds = app.gui.windows.bandmap_spots.rebuilds;
+    let _ = bandmap_frame_texts(&mut app);
+    let _ = bandmap_frame_texts(&mut app);
+    assert_eq!(app.gui.windows.bandmap_spots.rebuilds, rebuilds);
+    app.cluster
+        .spots
+        .insert(0, s9_spot("SP6NEW", 7_020.0, "new"));
+    let texts = bandmap_frame_texts(&mut app);
+    assert!(texts.contains("SP6NEW"), "a new spot reaches the 40m pane");
+    assert_eq!(app.gui.windows.bandmap_spots.rebuilds, rebuilds + 1);
+}
+
+/// Strojenie z paska przypiętego (spot albo klik w skalę) zmienia VFO i formularz, ale nie
+/// pasmo żadnego przypiętego paska; za radiem idzie tylko pasek „Auto”.
+#[tokio::test]
+async fn v150_bandmap_tuning_from_a_pinned_pane_keeps_its_band() {
+    use crate::core::bandmap_view::BandSource;
+    use crate::gui::bandmap::{BandmapAction, apply_bandmap_action, pane_view};
+    let mut app = bandmap_three_pane_app();
+    let _ = bandmap_frame_texts(&mut app);
+    let spot = app
+        .cluster
+        .spots
+        .iter()
+        .find(|s| s.dx_call == "JA3CCC")
+        .cloned()
+        .unwrap();
+    apply_bandmap_action(&mut app, BandmapAction::TuneSpot(Box::new(spot)));
+    assert_eq!(app.cat.rig_state.frequency_hz, 21_020_000);
+    assert_eq!(app.entry.callsign, "JA3CCC");
+    assert_eq!(app.entry.band, "15m");
+    let sources: Vec<BandSource> = app
+        .config
+        .bandmap
+        .panes
+        .iter()
+        .map(|p| p.source.clone())
+        .collect();
+    assert_eq!(
+        sources,
+        [
+            BandSource::Auto,
+            BandSource::Fixed("40m".into()),
+            BandSource::Fixed("15m".into())
+        ],
+        "pinned panes keep their bands"
+    );
+    let bands: Vec<&str> = app
+        .config
+        .bandmap
+        .panes
+        .iter()
+        .map(|p| pane_view(&app, p).band.name)
+        .collect();
+    assert_eq!(bands, ["15m", "40m", "15m"], "only Auto follows the radio");
+    apply_bandmap_action(&mut app, BandmapAction::Tune(7_050_000));
+    let bands: Vec<&str> = app
+        .config
+        .bandmap
+        .panes
+        .iter()
+        .map(|p| pane_view(&app, p).band.name)
+        .collect();
+    assert_eq!(bands, ["40m", "40m", "15m"]);
+    let markers: Vec<bool> = app
+        .config
+        .bandmap
+        .panes
+        .iter()
+        .map(|p| pane_view(&app, p).vfo_marker)
+        .collect();
+    assert_eq!(markers, [true, true, false], "both 40m panes show the VFO");
+}
+
+/// „+” do limitu, „×” do ostatniego paska, zmiana źródła i powiększenia — zapis konfiguracji
+/// i odczyt po restarcie; stary plik bez pola `bandmap` daje jeden pasek „Auto”.
+#[test]
+fn v150_bandmap_panes_persist_and_old_configs_load_as_one_auto_pane() {
+    use crate::core::bandmap_view::{BandSource, BandmapConfig, MAX_BANDMAP_PANES};
+    use crate::gui::bandmap::{BandmapAction, apply_bandmap_action};
+    let temp = tempfile::tempdir().unwrap();
+    let cfg_path = temp.path().join("station_config.json");
+    let mut app = s5_app_from_config(AppConfig::default());
+    app.paths.config_file_path = cfg_path.clone();
+    app.cat.rig_state.frequency_hz = 7_010_000;
+    for _ in 0..MAX_BANDMAP_PANES + 2 {
+        apply_bandmap_action(&mut app, BandmapAction::Add);
+    }
+    assert_eq!(
+        app.config.bandmap.panes.len(),
+        MAX_BANDMAP_PANES,
+        "hard limit"
+    );
+    assert_eq!(
+        app.config.bandmap.panes[1].source,
+        BandSource::Fixed("40m".into()),
+        "a new pane starts pinned to the radio band"
+    );
+    let ids: Vec<u32> = app.config.bandmap.panes.iter().map(|p| p.id).collect();
+    apply_bandmap_action(&mut app, BandmapAction::Remove(ids[2]));
+    apply_bandmap_action(
+        &mut app,
+        BandmapAction::SetSource(ids[1], BandSource::Fixed("160m".into())),
+    );
+    apply_bandmap_action(&mut app, BandmapAction::Zoom(ids[1], 1));
+    apply_bandmap_action(&mut app, BandmapAction::Detach(ids[3], true));
+    let saved = app.config.bandmap.clone();
+    assert_eq!(saved.panes.len(), MAX_BANDMAP_PANES - 1);
+    let restarted = AppConfig::load_from_file(&cfg_path).unwrap();
+    assert_eq!(
+        restarted.bandmap, saved,
+        "round trip through the config file"
+    );
+    // Zamykanie do ostatniego paska.
+    for id in ids {
+        apply_bandmap_action(&mut app, BandmapAction::Remove(id));
+    }
+    assert_eq!(app.config.bandmap.panes.len(), 1, "one pane always stays");
+    assert_eq!(app.config.bandmap.docked_count(), 1);
+    // Stary plik konfiguracji bez pola `bandmap`.
+    let mut json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    json.as_object_mut().unwrap().remove("bandmap");
+    std::fs::write(&cfg_path, json.to_string()).unwrap();
+    let old = AppConfig::load_from_file(&cfg_path).unwrap();
+    assert_eq!(old.bandmap, BandmapConfig::default());
+    assert_eq!(old.bandmap.panes[0].source, BandSource::Auto);
+}

@@ -757,6 +757,10 @@ pub struct AppConfig {
     /// Widoczność i kolejność elementów paska stanu.
     #[serde(default)]
     pub status_bar: StatusBarConfig,
+
+    /// Paski panoramy pasma (podgląd kilku pasm naraz); brak pola = jeden pasek „Auto”.
+    #[serde(default)]
+    pub bandmap: crate::core::bandmap_view::BandmapConfig,
 }
 
 impl std::fmt::Debug for AppConfig {
@@ -891,6 +895,7 @@ impl std::fmt::Debug for AppConfig {
             .field("bandplan", &self.bandplan.is_some())
             .field("theme_custom", &self.theme_custom)
             .field("status_bar", &self.status_bar)
+            .field("bandmap", &self.bandmap)
             .finish()
     }
 }
@@ -1947,6 +1952,7 @@ impl Default for AppConfig {
             bandplan: None,
             theme_custom: ThemeCustomization::default(),
             status_bar: StatusBarConfig::default(),
+            bandmap: crate::core::bandmap_view::BandmapConfig::default(),
         }
     }
 }
@@ -2042,6 +2048,7 @@ impl AppConfig {
             ));
         }
         let _ = crate::core::cat_config::migrate_legacy_cat_config(&mut config);
+        config.bandmap.normalize();
         config
             .validate()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;

@@ -398,6 +398,7 @@ impl AppConfig {
         let _ = crate::core::cat_config::migrate_legacy_cat_config(&mut config);
         config.discard_invalid_bandplan();
         config.normalize_workspace_pages();
+        config.bandmap.normalize();
         config
             .validate()
             .map_err(|e| ConfigLoadError::Invalid(e.to_string()))?;
