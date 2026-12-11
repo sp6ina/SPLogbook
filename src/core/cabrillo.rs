@@ -85,47 +85,105 @@ impl CabrilloTransmitterCategory {
     }
 }
 
-/// Waliduje kategorię nadajnika dla aktualnego wydania SPLogbook.
-/// SPLogbook w wersji 1.x wspiera wyłącznie kategorię One (jeden nadajnik).
-/// Kategorie wielonadajnikowe (Two, Unlimited) wymagają modelu wielu nadajników (Etap 8)
-/// i są jawnie odrzucane z błędem `ContestError::UnsupportedContestCategory`.
-pub fn validate_transmitter_category(cat: CabrilloTransmitterCategory) -> Result<(), ContestError> {
-    match cat {
-        CabrilloTransmitterCategory::One
-        | CabrilloTransmitterCategory::Limited
-        | CabrilloTransmitterCategory::Swl => Ok(()),
-        CabrilloTransmitterCategory::Two | CabrilloTransmitterCategory::Unlimited => {
-            Err(ContestError::UnsupportedContestCategory(format!(
-                "CATEGORY-TRANSMITTER: {} requires per-QSO transmitter ID (0/1)",
-                cat.as_str()
-            )))
+/// Kolumna identyfikatora nadajnika `t` w wierszu `QSO:` (`v1.5.0` #7, WWROF Cabrillo v3:
+/// `t` to 0 albo 1, używane w M/2 i CQWW M/S, „Not used in single-op or M/M”).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxColumn {
+    /// Bez kolumny (single-op, `LIMITED`, `SWL`, `UNLIMITED` = M/M); `tx_id` w QSO pomijany.
+    Absent,
+    /// `TWO` (M/2): każde QSO musi mieć `tx_id` 0 albo 1.
+    Required,
+    /// `ONE` + `MULTI-OP` (CQWW M/S): kolumna, gdy wszystkie QSO mają `tx_id`; żadne — bez
+    /// kolumny; część — błąd.
+    WhenComplete,
+}
+
+/// Reguła kolumny `t` dla kategorii nadajnika i operatora.
+#[must_use]
+pub const fn transmitter_column(
+    transmitter: CabrilloTransmitterCategory,
+    operator: CabrilloOperatorCategory,
+) -> TxColumn {
+    match (transmitter, operator) {
+        (CabrilloTransmitterCategory::Two, _) => TxColumn::Required,
+        (CabrilloTransmitterCategory::One, CabrilloOperatorCategory::MultiOp) => {
+            TxColumn::WhenComplete
         }
+        _ => TxColumn::Absent,
     }
 }
 
-/// Sprawdza, czy kolumna identyfikatora nadajnika (transmitter ID) powinna być emitowana w wierszu Cabrillo.
-/// W kategorii ONE (Single-Op / Multi-One) kolumna nadajnika NIE jest emitowana.
-pub const fn cabrillo_transmitter_id_is_emitted(cat: CabrilloTransmitterCategory) -> bool {
-    match cat {
-        CabrilloTransmitterCategory::Two | CabrilloTransmitterCategory::Unlimited => true,
-        CabrilloTransmitterCategory::One
-        | CabrilloTransmitterCategory::Limited
-        | CabrilloTransmitterCategory::Swl => false,
+/// Identyfikatory nadajnika do kolumny `t` w kolejności `qsos` (`None` = bez kolumny).
+/// Fail-closed: brak `tx_id` tam, gdzie jest wymagany, i wartość spoza 0/1 to błąd z
+/// nazwą korespondenta.
+pub fn transmitter_ids(
+    column: TxColumn,
+    transmitter: CabrilloTransmitterCategory,
+    qsos: &[QsoRecord],
+) -> Result<Option<Vec<u8>>, ContestError> {
+    match column {
+        TxColumn::Absent => return Ok(None),
+        TxColumn::WhenComplete if qsos.iter().all(|q| q.tx_id.is_none()) => return Ok(None),
+        TxColumn::Required | TxColumn::WhenComplete => {}
     }
+    let mut ids = Vec::with_capacity(qsos.len());
+    for qso in qsos {
+        match qso.tx_id {
+            Some(id @ (0 | 1)) => ids.push(id),
+            Some(other) => {
+                return Err(ContestError::InvalidContestExchange {
+                    contest: "Cabrillo",
+                    detail: format!(
+                        "{}: transmitter ID {other} must be 0 or 1",
+                        qso.callsign.trim()
+                    ),
+                });
+            }
+            None => {
+                return Err(ContestError::MissingTransmitterId(format!(
+                    "{}: {}",
+                    transmitter.as_str(),
+                    qso.callsign.trim()
+                )));
+            }
+        }
+    }
+    Ok(Some(ids))
 }
 
 /// Sprawdza politykę numeracji seryjnej dla kategorii zawodów CQ WPX.
 /// - Single-Op / One: jedna globalna sekwencja numerów rosnących od 001.
 /// - Multi-One: jedna sekwencja dla całej stacji (zgodnie z regulaminem CQ WPX).
-/// - Multi-Two: wymaga niezależnych sekwencji per pasmo oraz identyfikatora nadajnika.
+/// - Multi-Two: niezależna sekwencja dla każdego nadajnika (`tx_id` 0/1, wymagany).
 pub fn validate_cqwpx_serial_policy(
     cat: CabrilloTransmitterCategory,
     qsos: &[QsoRecord],
 ) -> Result<(), ContestError> {
-    validate_transmitter_category(cat)?;
-
-    let mut prev_serial: Option<u32> = None;
+    // `v1.5.0` #7 (O4): Multi-Two — osobna rosnąca sekwencja dla każdego nadajnika.
+    let per_transmitter = cat == CabrilloTransmitterCategory::Two;
+    let mut prev_serials: [Option<u32>; 2] = [None, None];
     for qso in qsos {
+        let slot = if per_transmitter {
+            match qso.tx_id {
+                Some(id @ (0 | 1)) => usize::from(id),
+                Some(other) => {
+                    return Err(ContestError::InvalidSerialNumber(format!(
+                        "{}: transmitter ID {other} must be 0 or 1",
+                        qso.callsign.trim()
+                    )));
+                }
+                None => {
+                    return Err(ContestError::MissingTransmitterId(format!(
+                        "{}: {}",
+                        cat.as_str(),
+                        qso.callsign.trim()
+                    )));
+                }
+            }
+        } else {
+            0
+        };
+        let prev_serial = &mut prev_serials[slot];
         let serial_val = if let Some(ref s) = qso.stx_string {
             s.trim().parse::<u32>().ok()
         } else {
@@ -133,14 +191,14 @@ pub fn validate_cqwpx_serial_policy(
         };
 
         if let Some(ser) = serial_val {
-            if let Some(prev) = prev_serial
+            if let Some(prev) = *prev_serial
                 && ser <= prev
             {
                 return Err(ContestError::InvalidSerialNumber(format!(
                     "Non-monotonic serial sequence: previous {prev}, current {ser}"
                 )));
             }
-            prev_serial = Some(ser);
+            *prev_serial = Some(ser);
         }
     }
     Ok(())
@@ -243,15 +301,59 @@ pub fn resolve_rcvd_exchange(qso: &QsoRecord, default_fallback: &str) -> String 
     default_fallback.to_string()
 }
 
-/// Wiersz `QSO:` (Cabrillo 3.0): częstotliwość, emisja, data i czas UTC, znaki, raporty
-/// i wymiany. Data i czas są walidowane — nigdy nie są brane z zegara.
-fn write_qso_line(
-    out: &mut String,
+/// Najdłuższa wymiana w wierszu `QSO:` (`v1.5.0` #7, O3): kolumny wymiany mają szerokość
+/// `max(6, najdłuższa)`, a pola rozdziela spacja (WWROF: szerokość nie jest ustalona).
+pub const MAX_EXCHANGE_LEN: usize = 32;
+/// Najmniejsza szerokość kolumny wymiany (dotychczasowy układ, bajt w bajt).
+const MIN_EXCHANGE_WIDTH: usize = 6;
+
+/// Wymiana po walidacji: niepusta po `trim()`, drukowalne ASCII (0x20..=0x7E), najwyżej
+/// [`MAX_EXCHANGE_LEN`] znaków.
+fn checked_exchange(raw: &str, his_call: &str, side: &str) -> Result<String, ContestError> {
+    let text = raw.trim();
+    let problem = if text.is_empty() {
+        Some("is empty".to_string())
+    } else if !text.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+        Some("must be printable ASCII".to_string())
+    } else if text.len() > MAX_EXCHANGE_LEN {
+        Some(format!("exceeds {MAX_EXCHANGE_LEN} characters"))
+    } else {
+        None
+    };
+    match problem {
+        Some(problem) => Err(ContestError::InvalidContestExchange {
+            contest: "Cabrillo",
+            detail: format!(
+                "{his_call}: {side} exchange '{}' {problem}",
+                text.escape_debug()
+            ),
+        }),
+        None => Ok(text.to_string()),
+    }
+}
+
+/// Pola wiersza `QSO:` po walidacji.
+struct QsoLine {
+    freq: String,
+    mode: &'static str,
+    date: String,
+    time: String,
+    my_call: String,
+    my_rst: String,
+    my_exch: String,
+    his_call: String,
+    his_rst: String,
+    his_exch: String,
+}
+
+/// Waliduje pola wiersza `QSO:` (Cabrillo 3.0): częstotliwość, emisja, data i czas UTC, znaki,
+/// raporty i wymiany. Data i czas są walidowane — nigdy nie są brane z zegara.
+fn qso_line(
     my_callsign: &str,
     qso: &QsoRecord,
     my_exch: &str,
     his_exch: &str,
-) -> Result<(), ContestError> {
+) -> Result<QsoLine, ContestError> {
     let my_call = my_callsign.trim();
     if my_call.is_empty() || my_call.len() > 13 {
         return Err(ContestError::InvalidContestExchange {
@@ -266,21 +368,9 @@ fn write_qso_line(
             detail: format!("worked callsign '{his_call}' must be 1..=13 characters"),
         });
     }
-    let my_exch = my_exch.trim();
-    if my_exch.len() > 6 {
-        return Err(ContestError::InvalidContestExchange {
-            contest: "Cabrillo",
-            detail: format!("{his_call}: sent exchange '{my_exch}' exceeds 6 characters"),
-        });
-    }
-    let his_exch = his_exch.trim();
-    if his_exch.len() > 6 {
-        return Err(ContestError::InvalidContestExchange {
-            contest: "Cabrillo",
-            detail: format!("{his_call}: received exchange '{his_exch}' exceeds 6 characters"),
-        });
-    }
-    let freq_field = cabrillo_frequency(qso)?;
+    let my_exch = checked_exchange(my_exch, his_call, "sent")?;
+    let his_exch = checked_exchange(his_exch, his_call, "received")?;
+    let freq = cabrillo_frequency(qso)?;
     let with_call = |err: ContestError| match err {
         ContestError::InvalidQsoTimestamp { detail, .. } => ContestError::InvalidQsoTimestamp {
             callsign: qso.callsign.clone(),
@@ -288,16 +378,56 @@ fn write_qso_line(
         },
         other => other,
     };
-    let date_str = format_and_validate_cabrillo_date(&qso.qso_date).map_err(with_call)?;
-    let time_str = format_and_validate_cabrillo_time(&qso.time_on).map_err(with_call)?;
-    let mode_cab = cabrillo_mode(&qso.mode);
-    let my_rst = format_and_validate_rst(&qso.rst_sent, mode_cab)?;
-    let his_rst = format_and_validate_rst(&qso.rst_rcvd, mode_cab)?;
-    let _ = writeln!(
-        out,
-        "QSO: {freq_field:>5} {mode_cab:2} {date_str} {time_str} {my_call:13} {my_rst:3} {my_exch:6} {his_call:13} {his_rst:3} {his_exch:6}"
-    );
-    Ok(())
+    let date = format_and_validate_cabrillo_date(&qso.qso_date).map_err(with_call)?;
+    let time = format_and_validate_cabrillo_time(&qso.time_on).map_err(with_call)?;
+    let mode = cabrillo_mode(&qso.mode);
+    let my_rst = format_and_validate_rst(&qso.rst_sent, mode)?;
+    let his_rst = format_and_validate_rst(&qso.rst_rcvd, mode)?;
+    Ok(QsoLine {
+        freq,
+        mode,
+        date,
+        time,
+        my_call: my_call.to_string(),
+        my_rst,
+        my_exch,
+        his_call: his_call.to_string(),
+        his_rst,
+        his_exch,
+    })
+}
+
+/// Zapisuje wiersze `QSO:` z kolumnami wymiany o szerokości `max(6, najdłuższa)` (osobno
+/// nadanej i odebranej) i opcjonalną kolumną `t` (identyfikator nadajnika).
+fn write_qso_lines(out: &mut String, lines: &[QsoLine], tx_ids: Option<&[u8]>) {
+    let sent_width = lines
+        .iter()
+        .map(|l| l.my_exch.len())
+        .fold(MIN_EXCHANGE_WIDTH, usize::max);
+    let rcvd_width = lines
+        .iter()
+        .map(|l| l.his_exch.len())
+        .fold(MIN_EXCHANGE_WIDTH, usize::max);
+    for (n, l) in lines.iter().enumerate() {
+        let _ = write!(
+            out,
+            "QSO: {:>5} {:2} {} {} {:13} {:3} {:sent_width$} {:13} {:3} {:rcvd_width$}",
+            l.freq,
+            l.mode,
+            l.date,
+            l.time,
+            l.my_call,
+            l.my_rst,
+            l.my_exch,
+            l.his_call,
+            l.his_rst,
+            l.his_exch
+        );
+        if let Some(t) = tx_ids.and_then(|ids| ids.get(n)) {
+            let _ = write!(out, " {t}");
+        }
+        out.push('\n');
+    }
 }
 
 /// Dane wejściowe do wygenerowania raportu zawodów w formacie Cabrillo 3.0.
@@ -584,11 +714,22 @@ pub fn build(input: &CabrilloInput) -> Result<String, ContestError> {
     let tx_category = input
         .transmitter_category
         .unwrap_or(CabrilloTransmitterCategory::One);
-    validate_transmitter_category(tx_category)?;
-
     let op_category = input
         .operator_category
         .unwrap_or(CabrilloOperatorCategory::SingleOp);
+    let mut sorted_qsos = input.qsos.to_vec();
+    sorted_qsos.sort_by_key(canonical_qso_sort_key);
+    let tx_ids = transmitter_ids(
+        transmitter_column(tx_category, op_category),
+        tx_category,
+        &sorted_qsos,
+    )?;
+    let mut lines = Vec::with_capacity(sorted_qsos.len());
+    for (idx, qso) in sorted_qsos.iter().enumerate() {
+        let my_exch = resolve_sent_exchange(qso, idx + 1);
+        let his_exch = resolve_rcvd_exchange(qso, "001");
+        lines.push(qso_line(input.callsign, qso, &my_exch, &his_exch)?);
+    }
 
     let mut out = String::new();
     out.push_str("START-OF-LOG: 3.0\n");
@@ -609,15 +750,9 @@ pub fn build(input: &CabrilloInput) -> Result<String, ContestError> {
     let _ = writeln!(out, "ADDRESS: {}, {}", input.city, input.country);
     let _ = writeln!(out, "CREATED-BY: SPLogbook {}", env!("CARGO_PKG_VERSION"));
 
-    // Kopiujemy i sortujemy łączności w kanonicznym porządku chronologicznym rosnącym (DATA-001 / FUNC-001 / F-21)
-    let mut sorted_qsos = input.qsos.to_vec();
-    sorted_qsos.sort_by_key(canonical_qso_sort_key);
-
-    for (idx, qso) in sorted_qsos.iter().enumerate() {
-        let my_exch = resolve_sent_exchange(qso, idx + 1);
-        let his_exch = resolve_rcvd_exchange(qso, "001");
-        write_qso_line(&mut out, input.callsign, qso, &my_exch, &his_exch)?;
-    }
+    // Łączności w kanonicznym porządku chronologicznym rosnącym (DATA-001 / FUNC-001 / F-21),
+    // zwalidowane przed nagłówkiem.
+    write_qso_lines(&mut out, &lines, tx_ids.as_deref());
     out.push_str("END-OF-LOG:\n");
     Ok(out)
 }
@@ -703,7 +838,9 @@ pub fn build_contest_log(log: &CabrilloLog) -> Result<String, ContestError> {
     let transmitter = CabrilloTransmitterCategory::parse(&c.transmitter).ok_or_else(|| {
         ContestError::UnsupportedContestCategory(format!("CATEGORY-TRANSMITTER: {}", c.transmitter))
     })?;
-    validate_transmitter_category(transmitter)?;
+    let operator = CabrilloOperatorCategory::parse(&c.operator).ok_or_else(|| {
+        ContestError::UnsupportedContestCategory(format!("CATEGORY-OPERATOR: {}", c.operator))
+    })?;
     check_category("CATEGORY-POWER", &c.power, allowed::POWER)?;
     check_category("CATEGORY-BAND", &c.band, allowed::BAND)?;
     check_category("CATEGORY-MODE", &c.mode, allowed::MODE)?;
@@ -782,11 +919,18 @@ pub fn build_contest_log(log: &CabrilloLog) -> Result<String, ContestError> {
 
     let mut sorted_qsos = log.qsos.to_vec();
     sorted_qsos.sort_by_key(canonical_qso_sort_key);
+    let tx_ids = transmitter_ids(
+        transmitter_column(transmitter, operator),
+        transmitter,
+        &sorted_qsos,
+    )?;
+    let mut lines = Vec::with_capacity(sorted_qsos.len());
     for qso in &sorted_qsos {
         let my_exch = exchange_or_error(sent_exchange(qso), &qso.callsign, "sent")?;
         let his_exch = exchange_or_error(rcvd_exchange(qso), &qso.callsign, "received")?;
-        write_qso_line(&mut out, &callsign, qso, &my_exch, &his_exch)?;
+        lines.push(qso_line(&callsign, qso, &my_exch, &his_exch)?);
     }
+    write_qso_lines(&mut out, &lines, tx_ids.as_deref());
     out.push_str("END-OF-LOG:\n");
     Ok(out)
 }
@@ -1177,7 +1321,7 @@ mod tests {
     }
 
     #[test]
-    fn cqwpx_multi_two_is_rejected_fail_closed() {
+    fn cqwpx_multi_two_without_transmitter_ids_is_rejected_fail_closed() {
         let qsos = vec![sample_qso("W1AW", "20m", "CW", "599", "599")];
         let input = CabrilloInput {
             contest_name: "CQ WPX CW",
@@ -1190,22 +1334,25 @@ mod tests {
             transmitter_category: Some(CabrilloTransmitterCategory::Two),
             operator_category: None,
         };
+        // `v1.5.0` #7 (O1): M/2 jest obsługiwane, ale QSO bez `tx_id` 0/1 — fail-closed.
         assert!(matches!(
             build(&input),
-            Err(ContestError::UnsupportedContestCategory(_))
+            Err(ContestError::MissingTransmitterId(m)) if m == "TWO: W1AW"
         ));
     }
 
     #[test]
-    fn cqwpx_single_tx_categories_accepted_and_multi_tx_rejected() {
+    fn cqwpx_single_tx_categories_accepted_and_multi_two_needs_tx_ids() {
         for category in [
             CabrilloTransmitterCategory::One,
             CabrilloTransmitterCategory::Limited,
             CabrilloTransmitterCategory::Swl,
+            CabrilloTransmitterCategory::Unlimited,
         ] {
-            assert!(
-                validate_transmitter_category(category).is_ok(),
-                "{category:?} must be accepted"
+            assert_eq!(
+                transmitter_column(category, CabrilloOperatorCategory::SingleOp),
+                TxColumn::Absent,
+                "{category:?}"
             );
             let qsos = vec![sample_qso("W1AW", "20m", "CW", "599", "599")];
             let input = CabrilloInput {
@@ -1225,31 +1372,43 @@ mod tests {
                 "{category:?}: {text}"
             );
         }
-        for category in [
-            CabrilloTransmitterCategory::Two,
-            CabrilloTransmitterCategory::Unlimited,
-        ] {
-            assert!(
-                matches!(
-                    validate_transmitter_category(category),
-                    Err(ContestError::UnsupportedContestCategory(_))
+        let qsos = vec![sample_qso("W1AW", "20m", "CW", "599", "599")];
+        assert!(matches!(
+            transmitter_ids(
+                transmitter_column(
+                    CabrilloTransmitterCategory::Two,
+                    CabrilloOperatorCategory::MultiOp
                 ),
-                "{category:?} must be rejected fail-closed"
-            );
-        }
+                CabrilloTransmitterCategory::Two,
+                &qsos
+            ),
+            Err(ContestError::MissingTransmitterId(_))
+        ));
     }
 
     #[test]
     fn cabrillo_transmitter_id_is_emitted_only_when_required() {
-        assert!(!cabrillo_transmitter_id_is_emitted(
-            CabrilloTransmitterCategory::One
-        ));
-        assert!(cabrillo_transmitter_id_is_emitted(
-            CabrilloTransmitterCategory::Two
-        ));
-        assert!(cabrillo_transmitter_id_is_emitted(
-            CabrilloTransmitterCategory::Unlimited
-        ));
+        use CabrilloOperatorCategory as Op;
+        use CabrilloTransmitterCategory as Tx;
+        assert_eq!(transmitter_column(Tx::One, Op::SingleOp), TxColumn::Absent);
+        assert_eq!(transmitter_column(Tx::Two, Op::MultiOp), TxColumn::Required);
+        assert_eq!(
+            transmitter_column(Tx::Two, Op::SingleOp),
+            TxColumn::Required
+        );
+        assert_eq!(
+            transmitter_column(Tx::One, Op::MultiOp),
+            TxColumn::WhenComplete
+        );
+        assert_eq!(
+            transmitter_column(Tx::Unlimited, Op::MultiOp),
+            TxColumn::Absent
+        );
+        assert_eq!(
+            transmitter_column(Tx::Limited, Op::MultiOp),
+            TxColumn::Absent
+        );
+        assert_eq!(transmitter_column(Tx::Swl, Op::Checklog), TxColumn::Absent);
 
         let qsos = vec![sample_qso("W1AW", "20m", "CW", "599", "599")];
         let input = CabrilloInput {
@@ -1349,20 +1508,20 @@ mod tests {
             transmitter_category: Some(CabrilloTransmitterCategory::Two),
             operator_category: None,
         };
-        // Brak kolumny TX ID (0/1) per QSO: kategoria wielonadajnikowa jest fail-closed.
+        // `v1.5.0` #7 (O1): M/2 wymaga `tx_id` 0/1 w każdym QSO — brak jest fail-closed
+        // z nazwą korespondenta.
         let result = build(&input);
         assert!(
             matches!(
                 &result,
-                Err(ContestError::UnsupportedContestCategory(msg))
-                    if msg.contains("CATEGORY-TRANSMITTER: TWO ")
+                Err(ContestError::MissingTransmitterId(msg)) if msg == "TWO: W1AW"
             ),
             "{result:?}"
         );
     }
 
     #[test]
-    fn cabrillo_unlimited_transmitters_is_rejected_without_tx_id() {
+    fn cabrillo_unlimited_transmitters_is_accepted_without_tx_column() {
         let qsos = vec![sample_qso("W1AW", "20m", "CW", "599", "599")];
         let input = CabrilloInput {
             contest_name: "CQ WW CW",
@@ -1375,16 +1534,11 @@ mod tests {
             transmitter_category: Some(CabrilloTransmitterCategory::Unlimited),
             operator_category: None,
         };
-        // Brak kolumny TX ID (0/1) per QSO: kategoria wielonadajnikowa jest fail-closed.
-        let result = build(&input);
-        assert!(
-            matches!(
-                &result,
-                Err(ContestError::UnsupportedContestCategory(msg))
-                    if msg.contains("CATEGORY-TRANSMITTER: UNLIMITED ")
-            ),
-            "{result:?}"
-        );
+        // `v1.5.0` #7 (O1, WWROF): `t` „Not used in … M/M” — `UNLIMITED` bez kolumny `t`.
+        let text = build(&input).expect("UNLIMITED needs no transmitter ID");
+        assert!(text.contains("CATEGORY-TRANSMITTER: UNLIMITED\n"), "{text}");
+        let line = text.lines().find(|l| l.starts_with("QSO:")).unwrap();
+        assert_eq!(line.split_whitespace().count(), 11, "no t column: {line}");
     }
 
     #[test]
@@ -1837,12 +1991,266 @@ mod tests {
                 && lines[3].contains("DL3SEC")
         );
     }
+    // ---- `v1.5.0` #7 (7B.1): kolumna nadajnika `t`, dynamiczne kolumny wymiany, seriale.
+
+    fn v150_categories(
+        operator: &str,
+        transmitter: &str,
+    ) -> crate::core::contest_session::CabrilloCategories {
+        crate::core::contest_session::CabrilloCategories {
+            operator: operator.to_string(),
+            transmitter: transmitter.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn v150_tx_qso(call: &str, time: &str, tx_id: Option<u8>) -> QsoRecord {
+        let mut q = s7_session_qso(call, time, "001", Some("002"));
+        q.tx_id = tx_id;
+        q
+    }
+
+    fn v150_export(
+        qsos: &[QsoRecord],
+        operator: &str,
+        transmitter: &str,
+    ) -> Result<String, ContestError> {
+        let categories = v150_categories(operator, transmitter);
+        build_contest_log(&s7_log(qsos, &categories, &[]))
+    }
+
+    fn v150_qso_lines(text: &str) -> Vec<&str> {
+        text.lines().filter(|l| l.starts_with("QSO:")).collect()
+    }
+
+    #[test]
+    fn v150_cabrillo_transmitter_column_follows_the_category_matrix() {
+        let both = [
+            v150_tx_qso("W1AW", "1200", Some(0)),
+            v150_tx_qso("K1ABC", "1201", Some(1)),
+        ];
+        // M/2: kolumna `t` w każdym wierszu (12 tokenów), wartości z QSO.
+        let text = v150_export(&both, "MULTI-OP", "TWO").expect("M/2 with transmitter IDs");
+        assert!(text.contains("CATEGORY-TRANSMITTER: TWO\n"), "{text}");
+        let lines = v150_qso_lines(&text);
+        assert_eq!(lines.len(), 2);
+        assert!(
+            lines[0].ends_with(" 0") && lines[1].ends_with(" 1"),
+            "{lines:?}"
+        );
+        assert!(lines.iter().all(|l| l.split_whitespace().count() == 12));
+        // M/2 bez `tx_id` albo z wartością spoza 0/1 — fail-closed ze znakiem.
+        let missing = [
+            v150_tx_qso("W1AW", "1200", Some(0)),
+            v150_tx_qso("K1ABC", "1201", None),
+        ];
+        assert!(matches!(
+            v150_export(&missing, "MULTI-OP", "TWO"),
+            Err(ContestError::MissingTransmitterId(m)) if m == "TWO: K1ABC"
+        ));
+        let out_of_range = [v150_tx_qso("W1AW", "1200", Some(2))];
+        assert!(matches!(
+            v150_export(&out_of_range, "MULTI-OP", "TWO"),
+            Err(ContestError::InvalidContestExchange { detail, .. })
+                if detail.contains("W1AW") && detail.contains("0 or 1")
+        ));
+        // CQWW M/S: kolumna, gdy wszystkie QSO mają `tx_id`; żadne — bez kolumny; część — błąd.
+        let text = v150_export(&both, "MULTI-OP", "ONE").expect("M/S complete");
+        assert!(
+            v150_qso_lines(&text)
+                .iter()
+                .all(|l| l.split_whitespace().count() == 12)
+        );
+        let none = [
+            v150_tx_qso("W1AW", "1200", None),
+            v150_tx_qso("K1ABC", "1201", None),
+        ];
+        let text = v150_export(&none, "MULTI-OP", "ONE").expect("M/S without IDs");
+        assert!(
+            v150_qso_lines(&text)
+                .iter()
+                .all(|l| l.split_whitespace().count() == 11)
+        );
+        assert!(matches!(
+            v150_export(&missing, "MULTI-OP", "ONE"),
+            Err(ContestError::MissingTransmitterId(m)) if m == "ONE: K1ABC"
+        ));
+        // Single-op, M/M (`UNLIMITED`), `LIMITED`, `SWL`: bez kolumny; `tx_id` pomijany.
+        for (operator, transmitter) in [
+            ("SINGLE-OP", "ONE"),
+            ("MULTI-OP", "UNLIMITED"),
+            ("SINGLE-OP", "LIMITED"),
+            ("SINGLE-OP", "SWL"),
+            ("CHECKLOG", "ONE"),
+        ] {
+            for qsos in [&both[..], &none[..], &missing[..]] {
+                let text = v150_export(qsos, operator, transmitter)
+                    .unwrap_or_else(|e| panic!("{operator}/{transmitter}: {e}"));
+                assert!(
+                    v150_qso_lines(&text)
+                        .iter()
+                        .all(|l| l.split_whitespace().count() == 11),
+                    "{operator}/{transmitter}: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v150_cabrillo_exchange_columns_are_dynamic_and_byte_identical_up_to_six() {
+        // Wymiany ≤ 6 znaków: dokładnie dotychczasowy układ `{:6}` (bajt w bajt).
+        let short = [
+            s7_session_qso("W1AW", "1200", "001", Some("15")),
+            s7_session_qso("K1ABC", "1201", "ABCDEF", Some("123456")),
+        ];
+        let text = v150_export(&short, "SINGLE-OP", "ONE").unwrap();
+        let expected_short = [
+            "QSO: 14000 CW 2026-04-04 1200 SP6INA        599 001    W1AW          599 15    ",
+            "QSO: 14000 CW 2026-04-04 1201 SP6INA        599 ABCDEF K1ABC         599 123456",
+        ];
+        assert_eq!(v150_qso_lines(&text), expected_short);
+
+        // Dłuższe wymiany: osobna szerokość kolumny nadanej i odebranej = najdłuższa wymiana.
+        let long = [
+            s7_session_qso("W1AW", "1200", "001 A 72 CT", Some("15")),
+            s7_session_qso("K1ABC", "1201", "002", Some("ABCDEFGHIJ")),
+        ];
+        let text = v150_export(&long, "SINGLE-OP", "ONE").unwrap();
+        let lines = v150_qso_lines(&text);
+        assert_eq!(
+            lines,
+            [
+                "QSO: 14000 CW 2026-04-04 1200 SP6INA        599 001 A 72 CT W1AW          599 15        ",
+                "QSO: 14000 CW 2026-04-04 1201 SP6INA        599 002         K1ABC         599 ABCDEFGHIJ",
+            ]
+        );
+        assert!(lines.iter().all(|l| l.len() == lines[0].len()), "aligned");
+        // Najdłuższa dopuszczalna (32) przechodzi, dłuższa — błąd ze znakiem.
+        let max = "Y".repeat(MAX_EXCHANGE_LEN);
+        assert!(
+            v150_export(
+                &[s7_session_qso("W1AW", "1200", &max, Some("1"))],
+                "SINGLE-OP",
+                "ONE"
+            )
+            .is_ok()
+        );
+        let over = "Y".repeat(MAX_EXCHANGE_LEN + 1);
+        assert!(matches!(
+            v150_export(&[s7_session_qso("W1AW", "1200", "1", Some(&over))], "SINGLE-OP", "ONE"),
+            Err(ContestError::InvalidContestExchange { detail, .. }) if detail.starts_with("W1AW: received")
+        ));
+    }
+
+    /// Testowy parser tokenów wiersza `QSO:` (O5: SPLogbook nie importuje Cabrillo).
+    fn v150_parse_qso_line(line: &str, with_t: bool) -> (Vec<String>, Option<u8>) {
+        let tokens: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+        assert_eq!(tokens[0], "QSO:");
+        let expected = if with_t { 12 } else { 11 };
+        assert_eq!(tokens.len(), expected, "{line}");
+        let t = with_t.then(|| tokens[11].parse::<u8>().expect("t is a digit"));
+        (tokens[1..11].to_vec(), t)
+    }
+
+    #[test]
+    fn v150_cabrillo_round_trip_by_tokens_and_adif_keeps_the_transmitter_id() {
+        let mut qsos = Vec::new();
+        for (n, call) in ["W1AW", "K1ABC", "DL1XYZ", "JA1AAA"].iter().enumerate() {
+            let mut q = v150_tx_qso(call, &format!("12{n:02}"), Some((n % 2) as u8));
+            q.stx_string = Some(format!("{:03}", n + 1));
+            q.srx_string = Some(format!("EXCH{n}LONGER"));
+            qsos.push(q);
+        }
+        let text = v150_export(&qsos, "MULTI-OP", "TWO").unwrap();
+        let lines = v150_qso_lines(&text);
+        assert_eq!(lines.len(), qsos.len());
+        for (line, q) in lines.iter().zip(&qsos) {
+            let (fields, t) = v150_parse_qso_line(line, true);
+            assert_eq!(fields[0], "14000");
+            assert_eq!(fields[1], "CW");
+            assert_eq!(fields[2], "2026-04-04");
+            assert_eq!(fields[4], "SP6INA");
+            assert_eq!(fields[5], q.rst_sent);
+            assert_eq!(Some(fields[6].as_str()), q.stx_string.as_deref());
+            assert_eq!(fields[7], q.callsign);
+            assert_eq!(fields[8], q.rst_rcvd);
+            assert_eq!(Some(fields[9].as_str()), q.srx_string.as_deref());
+            assert_eq!(t, q.tx_id, "{line}");
+        }
+        // ADIF przenosi `tx_id` (APP_SPLOGBOOK_TX_ID), więc eksport po imporcie ADIF jest taki sam.
+        let adif = crate::core::adif::export_adif(&qsos, "SPLogbook", "SP6INA");
+        let back = crate::core::adif::parse_adif(&adif);
+        assert_eq!(
+            back.iter().map(|q| q.tx_id).collect::<Vec<_>>(),
+            qsos.iter().map(|q| q.tx_id).collect::<Vec<_>>()
+        );
+        let mut again = back;
+        // Eksport ADIF dopisuje domyślną częstotliwość pasma — poza zakresem tego testu.
+        for (a, q) in again.iter_mut().zip(&qsos) {
+            a.freq = q.freq;
+        }
+        assert_eq!(v150_export(&again, "MULTI-OP", "TWO").unwrap(), text);
+    }
+
+    #[test]
+    fn v150_cqwpx_serials_are_checked_per_transmitter_in_multi_two() {
+        let serial = |call: &str, stx: &str, tx: Option<u8>| {
+            let mut q = sample_qso(call, "20m", "CW", "599", "599");
+            q.stx_string = Some(stx.to_string());
+            q.tx_id = tx;
+            q
+        };
+        // Dwa nadajniki, przeplatane: każdy ma własną rosnącą sekwencję.
+        let interleaved = [
+            serial("A1A", "001", Some(0)),
+            serial("B1B", "001", Some(1)),
+            serial("C1C", "002", Some(0)),
+            serial("D1D", "002", Some(1)),
+            serial("E1E", "003", Some(0)),
+        ];
+        assert!(
+            validate_cqwpx_serial_policy(CabrilloTransmitterCategory::Two, &interleaved).is_ok()
+        );
+        // Ta sama lista w ONE (jedna sekwencja) — niemonotoniczna.
+        assert!(matches!(
+            validate_cqwpx_serial_policy(CabrilloTransmitterCategory::One, &interleaved),
+            Err(ContestError::InvalidSerialNumber(_))
+        ));
+        let regress = [serial("A1A", "002", Some(0)), serial("B1B", "001", Some(0))];
+        assert!(matches!(
+            validate_cqwpx_serial_policy(CabrilloTransmitterCategory::Two, &regress),
+            Err(ContestError::InvalidSerialNumber(_))
+        ));
+        let missing = [serial("A1A", "001", Some(0)), serial("B1B", "002", None)];
+        assert!(matches!(
+            validate_cqwpx_serial_policy(CabrilloTransmitterCategory::Two, &missing),
+            Err(ContestError::MissingTransmitterId(m)) if m == "TWO: B1B"
+        ));
+        let out_of_range = [serial("A1A", "001", Some(7))];
+        assert!(matches!(
+            validate_cqwpx_serial_policy(CabrilloTransmitterCategory::Two, &out_of_range),
+            Err(ContestError::InvalidSerialNumber(_))
+        ));
+    }
 }
 
 /// STAGE-V140-S17F (H-16): raporty w dB emisji cyfrowych (D6) i oznaczenia pasm od 50 MHz.
 #[cfg(test)]
 mod s17f_tests {
     use super::*;
+
+    /// Jeden wiersz `QSO:` bez kolumny `t` (testy pól i walidacji).
+    fn write_qso_line(
+        out: &mut String,
+        my_callsign: &str,
+        qso: &QsoRecord,
+        my_exch: &str,
+        his_exch: &str,
+    ) -> Result<(), ContestError> {
+        let line = qso_line(my_callsign, qso, my_exch, his_exch)?;
+        write_qso_lines(out, &[line], None);
+        Ok(())
+    }
 
     fn qso(band: &str, mode: &str, freq: Option<f64>, rst_sent: &str, rst_rcvd: &str) -> QsoRecord {
         let mut q = QsoRecord::new("DL1XYZ", band, mode);
@@ -2003,13 +2411,30 @@ mod s17f_tests {
         qso_ok.time_on = "1200".to_string();
         qso_ok.rst_sent = "599".to_string();
         qso_ok.rst_rcvd = "599".to_string();
-        assert!(matches!(
-            write_qso_line(&mut out, "SP6INA", &qso_ok, "1234567", "002"),
-            Err(ContestError::InvalidContestExchange { .. })
-        ));
-        assert!(matches!(
-            write_qso_line(&mut out, "SP6INA", &qso_ok, "001", "ABCDEFG"),
-            Err(ContestError::InvalidContestExchange { .. })
-        ));
+        // `v1.5.0` #7 (O3): wymiana do 32 znaków drukowalnego ASCII, niepusta po `trim()`.
+        assert!(write_qso_line(&mut out, "SP6INA", &qso_ok, "1234567", "002").is_ok());
+        assert!(write_qso_line(&mut out, "SP6INA", &qso_ok, "001", "ABCDEFG").is_ok());
+        let longest = "X".repeat(MAX_EXCHANGE_LEN);
+        assert!(write_qso_line(&mut out, "SP6INA", &qso_ok, &longest, "001").is_ok());
+        let too_long = "X".repeat(MAX_EXCHANGE_LEN + 1);
+        for (sent, rcvd) in [
+            (too_long.as_str(), "001"),
+            ("001", too_long.as_str()),
+            ("  ", "001"),
+            ("001", ""),
+            ("00\t1", "001"),
+            ("001", "0\r1"),
+            ("001", "0\n1"),
+            ("ŁÓDŹ", "001"),
+            ("001", "\u{7f}"),
+        ] {
+            assert!(
+                matches!(
+                    write_qso_line(&mut out, "SP6INA", &qso_ok, sent, rcvd),
+                    Err(ContestError::InvalidContestExchange { .. })
+                ),
+                "{sent:?} / {rcvd:?} must be rejected"
+            );
+        }
     }
 }

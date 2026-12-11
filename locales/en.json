@@ -1165,6 +1165,8 @@
   "contest.esm_hint": "Works with a connected CW keyer. Macros: F1 CQ, F2 exchange, F3 TU, F4 my call.",
   "contest.sent_exchange": "Sent exchange:",
   "contest.sent_exchange_hint": "# stands for the serial number (e.g. # in WPX); a fixed exchange has no # (e.g. 15 in CQ WW).",
+  "contest.tx_id": "Transmitter (t):",
+  "contest.tx_id_hint": "Transmitter ID of this station in the Cabrillo t column: 0 or 1 in the TWO (M/2) and ONE + MULTI-OP (CQWW M/S) categories. Stored in every new QSO of the session.",
   "contest.cabrillo_categories": "Entry categories (Cabrillo)",
   "contest.categories_hint": "Values follow the Cabrillo 3.0 specification (WWROF). Check the contest rules — not every category exists in every contest.",
   "contest.exchange_format": "Exchange format: {format}",

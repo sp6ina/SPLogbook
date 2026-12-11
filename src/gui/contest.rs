@@ -1030,6 +1030,25 @@ fn render_session_bar(
             .add(egui::TextEdit::singleline(&mut session.sent_exchange).desired_width(70.0))
             .on_hover_text(tr(key::CONTEST_SENT_EXCHANGE_HINT, lang))
             .lost_focus();
+        // `v1.5.0` #7: identyfikator nadajnika stanowiska (kolumna `t`) — tylko M/2 i CQWW M/S.
+        if session.uses_transmitter_id() {
+            ui.label(tr(key::CONTEST_TX_ID, lang));
+            let shown = session
+                .tx_id
+                .map_or_else(|| "—".to_string(), |id| id.to_string());
+            egui::ComboBox::from_id_salt("contest_tx_id")
+                .selected_text(shown)
+                .width(40.0)
+                .show_ui(ui, |ui| {
+                    for (value, label) in [(None, "—"), (Some(0), "0"), (Some(1), "1")] {
+                        changed |= ui
+                            .selectable_value(&mut session.tx_id, value, label)
+                            .changed();
+                    }
+                })
+                .response
+                .on_hover_text(tr(key::CONTEST_TX_ID_HINT, lang));
+        }
     });
 
     egui::CollapsingHeader::new(tr(key::CONTEST_CABRILLO_CATEGORIES, lang))
@@ -1040,8 +1059,13 @@ fn render_session_bar(
                 .spacing([8.0, 4.0])
                 .show(ui, |ui| {
                     let c = &mut session.categories;
-                    let rows: [(&str, &mut String, &[&str]); 7] = [
+                    let rows: [(&str, &mut String, &[&str]); 8] = [
                         ("CATEGORY-OPERATOR", &mut c.operator, allowed::OPERATOR),
+                        (
+                            "CATEGORY-TRANSMITTER",
+                            &mut c.transmitter,
+                            allowed::TRANSMITTER,
+                        ),
                         ("CATEGORY-POWER", &mut c.power, allowed::POWER),
                         ("CATEGORY-BAND", &mut c.band, allowed::BAND),
                         ("CATEGORY-MODE", &mut c.mode, allowed::MODE),

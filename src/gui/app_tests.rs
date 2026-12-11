@@ -10785,3 +10785,34 @@ fn v150_own_gui_mutations_apply_their_delta_exactly_once() {
     check(&mut app, "delete", &|app| app.delete_qso_by_id(target));
     assert_eq!(app.log_index().unwrap().len(), 3000);
 }
+
+/// `v1.5.0` #7 (7B.1): kategorie M/2 w sesji zawodów — wybór nadajnika jest w pasku sesji,
+/// a zapisane QSO mają `tx_id` stanowiska.
+#[tokio::test]
+async fn v150_contest_session_tx_id_reaches_the_saved_qso() {
+    let (_config_dir, mut app) = s7_app();
+    app.contest.name = "CQ WPX Contest (CW)".to_string();
+    app.start_contest_session();
+    {
+        let session = app.contest.session.as_mut().unwrap();
+        session.categories.operator = "MULTI-OP".to_string();
+        session.categories.transmitter = "TWO".to_string();
+        session.tx_id = Some(1);
+    }
+    s7_render_contest_window(&mut app);
+    app.entry.callsign = "W1AW".to_string();
+    app.entry.band = "20m".to_string();
+    app.entry.mode = "CW".to_string();
+    app.save_qso();
+    {
+        let session = app.contest.session.as_mut().unwrap();
+        session.categories.operator = "SINGLE-OP".to_string();
+        session.categories.transmitter = "ONE".to_string();
+    }
+    app.entry.callsign = "K1ABC".to_string();
+    app.save_qso();
+    let saved = rows(&mut app);
+    let tx = |call: &str| saved.iter().find(|q| q.callsign == call).unwrap().tx_id;
+    assert_eq!(tx("W1AW"), Some(1), "M/2 station ID stored");
+    assert_eq!(tx("K1ABC"), None, "single-op QSOs carry no transmitter ID");
+}

@@ -1165,6 +1165,8 @@
   "contest.esm_hint": "Funciona con un manipulador CW conectado. Macros: F1 CQ, F2 intercambio, F3 TU, F4 mi indicativo.",
   "contest.sent_exchange": "Intercambio enviado:",
   "contest.sent_exchange_hint": "# representa el número de serie (p. ej. # en WPX); un intercambio fijo no lleva # (p. ej. 15 en CQ WW).",
+  "contest.tx_id": "Transmisor (t):",
+  "contest.tx_id_hint": "Identificador de transmisor de esta estación en la columna t de Cabrillo: 0 o 1 en las categorías TWO (M/2) y ONE + MULTI-OP (CQWW M/S). Se guarda en cada QSO nuevo de la sesión.",
   "contest.cabrillo_categories": "Categorías de participación (Cabrillo)",
   "contest.categories_hint": "Valores según la especificación Cabrillo 3.0 (WWROF). Consulte las bases — no todas las categorías existen en cada concurso.",
   "contest.exchange_format": "Formato del intercambio: {format}",

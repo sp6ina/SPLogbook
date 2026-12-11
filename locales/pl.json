@@ -1165,6 +1165,8 @@
   "contest.esm_hint": "Działa z podłączonym kluczem CW. Makra: F1 CQ, F2 wymiana, F3 TU, F4 mój znak.",
   "contest.sent_exchange": "Wymiana nadawana:",
   "contest.sent_exchange_hint": "# oznacza numer kolejny (np. # w WPX), stała wymiana bez # (np. 15 w CQ WW, kod województwa w SP DX).",
+  "contest.tx_id": "Nadajnik (t):",
+  "contest.tx_id_hint": "Identyfikator nadajnika tego stanowiska w kolumnie t logu Cabrillo: 0 albo 1 w kategoriach TWO (M/2) i ONE + MULTI-OP (CQWW M/S). Zapisywany w każdym nowym QSO sesji.",
   "contest.cabrillo_categories": "Kategorie zgłoszenia (Cabrillo)",
   "contest.categories_hint": "Wartości według specyfikacji Cabrillo 3.0 (WWROF). Sprawdź regulamin zawodów — nie każda kategoria jest w nich dostępna.",
   "contest.exchange_format": "Format wymiany: {format}",

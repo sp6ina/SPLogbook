@@ -1165,6 +1165,8 @@
   "contest.esm_hint": "Funktioniert mit verbundener CW-Taste. Makros: F1 CQ, F2 Austausch, F3 TU, F4 eigenes Rufzeichen.",
   "contest.sent_exchange": "Gesendeter Austausch:",
   "contest.sent_exchange_hint": "# steht für die laufende Nummer (z. B. # im WPX); ein fester Austausch hat kein # (z. B. 15 im CQ WW).",
+  "contest.tx_id": "Sender (t):",
+  "contest.tx_id_hint": "Senderkennung dieser Station in der Cabrillo-Spalte t: 0 oder 1 in den Kategorien TWO (M/2) und ONE + MULTI-OP (CQWW M/S). Wird in jedem neuen QSO der Sitzung gespeichert.",
   "contest.cabrillo_categories": "Teilnahmekategorien (Cabrillo)",
   "contest.categories_hint": "Werte nach der Cabrillo-3.0-Spezifikation (WWROF). Prüfen Sie die Ausschreibung — nicht jede Kategorie gibt es in jedem Contest.",
   "contest.exchange_format": "Austauschformat: {format}",

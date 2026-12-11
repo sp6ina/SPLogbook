@@ -128,6 +128,9 @@ pub struct ContestSession {
     /// Enter wysyła makro właściwe dla etapu łączności (Enter Sends Message).
     pub esm: bool,
     pub categories: CabrilloCategories,
+    /// Identyfikator nadajnika tego stanowiska (`v1.5.0` #7): 0 albo 1 w M/2 (`TWO`) i CQWW
+    /// M/S (`ONE` + `MULTI-OP`), zapisywany w `QsoRecord::tx_id` nowych QSO sesji.
+    pub tx_id: Option<u8>,
 }
 
 impl Default for ContestSession {
@@ -142,6 +145,7 @@ impl Default for ContestSession {
             sent_exchange: "#".to_string(),
             esm: true,
             categories: CabrilloCategories::default(),
+            tx_id: None,
         }
     }
 }
@@ -273,6 +277,9 @@ impl ContestSession {
             return;
         }
         qso.contest_id = Some(self.contest_id.clone());
+        if let Some(tx_id) = self.transmitter_id() {
+            qso.tx_id = Some(tx_id);
+        }
         let sent = self.sent_exchange.trim();
         if sent.contains('#') {
             qso.stx = Some(serial);
@@ -280,6 +287,29 @@ impl ContestSession {
         } else if !sent.is_empty() {
             qso.stx_string = Some(sent.to_string());
         }
+    }
+
+    /// Czy kategorie zgłoszenia używają kolumny nadajnika `t` (M/2, CQWW M/S, `v1.5.0` #7).
+    #[must_use]
+    pub fn uses_transmitter_id(&self) -> bool {
+        use crate::core::cabrillo::{
+            CabrilloOperatorCategory, CabrilloTransmitterCategory, TxColumn, transmitter_column,
+        };
+        match (
+            CabrilloTransmitterCategory::parse(&self.categories.transmitter),
+            CabrilloOperatorCategory::parse(&self.categories.operator),
+        ) {
+            (Some(tx), Some(op)) => transmitter_column(tx, op) != TxColumn::Absent,
+            _ => false,
+        }
+    }
+
+    /// Identyfikator nadajnika dla nowych QSO: tylko 0/1 i tylko w kategoriach z kolumną `t`.
+    #[must_use]
+    pub fn transmitter_id(&self) -> Option<u8> {
+        self.tx_id
+            .filter(|id| *id <= 1)
+            .filter(|_| self.uses_transmitter_id())
     }
 
     /// Czy wymiana nadawana zawiera numer kolejny (po każdym QSO rośnie licznik).
@@ -471,5 +501,39 @@ mod tests {
             crate::core::contest_session::allowed::BAND.contains(&"VHF-144"),
             "VHF designators are accepted"
         );
+    }
+
+    #[test]
+    fn v150_session_stamps_the_transmitter_id_only_for_multi_transmitter_categories() {
+        let mut session = ContestSession::start("CQ WPX Contest (CW)", "DEFAULT", "#".into(), 0);
+        session.tx_id = Some(1);
+        let tagged = |session: &ContestSession| {
+            let mut q = QsoRecord::new("K1ABC", "20m", "CW");
+            session.tag(&mut q, 1);
+            q.tx_id
+        };
+        // Domyślnie SINGLE-OP / ONE: kolumny `t` nie ma, `tx_id` nie jest zapisywany.
+        assert!(!session.uses_transmitter_id());
+        assert_eq!(tagged(&session), None);
+        session.categories.operator = "MULTI-OP".into();
+        session.categories.transmitter = "TWO".into();
+        assert!(session.uses_transmitter_id());
+        assert_eq!(tagged(&session), Some(1));
+        session.categories.transmitter = "ONE".into();
+        assert!(session.uses_transmitter_id(), "CQWW M/S");
+        assert_eq!(tagged(&session), Some(1));
+        session.categories.transmitter = "UNLIMITED".into();
+        assert!(!session.uses_transmitter_id(), "M/M has no t column");
+        assert_eq!(tagged(&session), None);
+        // Wartość spoza 0/1 (np. z ręcznie edytowanej konfiguracji) nie trafia do QSO.
+        session.categories.transmitter = "TWO".into();
+        session.tx_id = Some(5);
+        assert_eq!(tagged(&session), None);
+        // Zgodność konfiguracji: brak pola w JSON = `None`.
+        let json = serde_json::to_string(&ContestSession::default()).unwrap();
+        let legacy = json.replace(",\"tx_id\":null", "");
+        assert!(!legacy.contains("tx_id"));
+        let back: ContestSession = serde_json::from_str(&legacy).unwrap();
+        assert_eq!(back.tx_id, None);
     }
 }

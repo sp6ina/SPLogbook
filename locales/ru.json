@@ -1165,6 +1165,8 @@
   "contest.esm_hint": "Работает с подключённым CW-манипулятором. Макросы: F1 CQ, F2 обмен, F3 TU, F4 мой позывной.",
   "contest.sent_exchange": "Передаваемый обмен:",
   "contest.sent_exchange_hint": "# означает порядковый номер (например, # в WPX); постоянный обмен без # (например, 15 в CQ WW).",
+  "contest.tx_id": "Передатчик (t):",
+  "contest.tx_id_hint": "Идентификатор передатчика этого рабочего места в столбце t отчёта Cabrillo: 0 или 1 в категориях TWO (M/2) и ONE + MULTI-OP (CQWW M/S). Сохраняется в каждой новой QSO сессии.",
   "contest.cabrillo_categories": "Категории участия (Cabrillo)",
   "contest.categories_hint": "Значения по спецификации Cabrillo 3.0 (WWROF). Проверьте положение — не все категории есть в каждых соревнованиях.",
   "contest.exchange_format": "Формат обмена: {format}",
