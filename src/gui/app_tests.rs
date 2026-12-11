@@ -10728,3 +10728,60 @@ fn v150_online_sync_upload_runs_through_the_db_handle() {
             .any(|j| j.id == "DEFAULT")
     );
 }
+
+/// `v1.5.0` #6c (O2): własny zapis, edycja i usunięcie GUI nakładają deltę na `LogIndex`
+/// dokładnie raz — od razu po `write_blocking`; kolejna klatka nie ma już nic do zdrenowania
+/// i nie zmienia indeksu.
+#[test]
+fn v150_own_gui_mutations_apply_their_delta_exactly_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 3000)]);
+    assert!(app.settle_log(SETTLE));
+    let revision = |app: &SpLogApp| app.log_index().unwrap().revision();
+    let check = |app: &mut SpLogApp, what: &str, act: &dyn Fn(&mut SpLogApp)| {
+        let before = revision(app);
+        act(app);
+        assert_eq!(
+            revision(app),
+            before + 1,
+            "{what}: one delta applied by the action"
+        );
+        assert!(
+            app.log.deltas.as_ref().unwrap().try_recv().is_err(),
+            "{what}: nothing left for the next frame"
+        );
+        app.poll_log_pipeline();
+        assert_eq!(
+            revision(app),
+            before + 1,
+            "{what}: the next frame applies nothing"
+        );
+        let index = app.log_index().unwrap().clone();
+        assert_eq!(
+            index_state(&index),
+            index_state(&rebuilt_from_db(app)),
+            "{what}: index = rebuild"
+        );
+    };
+    check(&mut app, "save", &|app| {
+        ready_to_save(app, "SQ6CNEW");
+        app.save_qso();
+    });
+    let len = app.log_index().unwrap().len();
+    assert_eq!(len, 3001);
+    let target = app.log_index().unwrap().entries().nth(1500).unwrap().id;
+    check(&mut app, "edit", &|app| {
+        let mut edited = app.log_rows_by_id(&[target])[&target].as_ref().clone();
+        edited.callsign = "SQ6CEDIT".to_string();
+        edited.qso_date = "20300101".to_string();
+        app.log_view.editing_qso = Some(edited);
+        app.save_edited_qso();
+    });
+    assert_eq!(
+        app.log_index().unwrap().entries().next().map(|e| e.id),
+        Some(target),
+        "the edit moved the entry by its new time"
+    );
+    check(&mut app, "delete", &|app| app.delete_qso_by_id(target));
+    assert_eq!(app.log_index().unwrap().len(), 3000);
+}

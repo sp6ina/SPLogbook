@@ -558,3 +558,37 @@ fn v150_db_handle_panic_after_a_commit_still_publishes_the_committed_delta() {
     assert!(seen[0].1, "delivered with the writer mutex released");
     assert_writer_free(&handle, "a panicked write_blocking", 0);
 }
+
+/// `v1.5.0` #6c (O4a): `wait_quiescent` czeka na zadania w toku i w kolejce, a przy zbyt
+/// krótkim limicie zwraca `false` (fail-closed bariery pomiaru).
+#[test]
+fn v150_db_handle_wait_quiescent_waits_for_queued_and_running_jobs() {
+    let handle = memory_handle();
+    assert!(
+        handle.wait_quiescent(Duration::from_millis(10)),
+        "idle handle"
+    );
+    let (release_tx, release_rx) = channel::<()>();
+    let (started_tx, started_rx) = channel::<()>();
+    let blocker = handle.clone();
+    let worker = std::thread::spawn(move || {
+        blocker
+            .write_blocking(move |_| {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+            .unwrap();
+    });
+    started_rx.recv().unwrap();
+    assert!(
+        !handle.wait_quiescent(Duration::from_millis(30)),
+        "a running job keeps the handle busy"
+    );
+    release_tx.send(()).unwrap();
+    assert!(
+        handle.wait_quiescent(Duration::from_secs(5)),
+        "quiet after the job"
+    );
+    worker.join().unwrap();
+}

@@ -381,12 +381,14 @@ impl SpLogApp {
     }
 
     /// Delty zatwierdzonych zapisów (`DeltaHub`): wiersze indeksu wprost z rekordów delty (bez
-    /// odczytu bazy), strony, bufor ścieżki awaryjnej; `JournalReset` aktywnego dziennika —
-    /// przebudowa w tle. Dyplomy zmienił już `AwardsSink` przy `COMMIT`. Idempotentne wobec
-    /// jawnych wywołań [`Self::note_log_mutation`] z widoku.
-    pub(crate) fn drain_log_deltas(&mut self) {
+    /// odczytu bazy), usuwanie z indeksu po kluczu `(chrono_utc, id)` rekordu sprzed zmiany
+    /// (O(log n), `v1.5.0` #6c), strony, bufor ścieżki awaryjnej; `JournalReset` aktywnego
+    /// dziennika — przebudowa w tle. Dyplomy zmienił już `AwardsSink` przy `COMMIT`.
+    /// Idempotentne wobec [`Self::note_log_mutation`]. Zwraca `id` nałożone na widok.
+    pub(crate) fn drain_log_deltas(&mut self) -> Vec<i64> {
+        let mut applied = Vec::new();
         let Some(deltas) = self.log.deltas.as_ref() else {
-            return;
+            return applied;
         };
         let pending: Vec<_> = deltas.try_iter().collect();
         let journal = self.active_journal.id.clone();
@@ -402,15 +404,26 @@ impl SpLogApp {
                 continue;
             }
             let mut ids = Vec::new();
+            let mut removals = Vec::new();
             let mut rows = Vec::new();
+            let in_journal =
+                |q: &&QsoRecord| q.journal_id.as_deref().unwrap_or("DEFAULT") == journal;
+            let chrono_of = |q: &QsoRecord| {
+                crate::core::database::schema::chrono_utc(&q.qso_date, &q.time_on)
+                    .unwrap_or(NO_CHRONO)
+            };
             for change in delta.changes() {
                 let Some(id) = change.id() else {
                     continue;
                 };
                 ids.push(id);
-                let after = change
-                    .after()
-                    .filter(|q| q.journal_id.as_deref().unwrap_or("DEFAULT") == journal);
+                let before = change.before().filter(in_journal);
+                let after = change.after().filter(in_journal);
+                removals.push(crate::core::log_index::KeyedRemoval {
+                    id,
+                    keys: [before.map(chrono_of), after.map(chrono_of)],
+                    expected: before.is_some(),
+                });
                 if self.log.pending_steps & steps::INDEX != 0 {
                     self.log.touched.push(id);
                 }
@@ -431,14 +444,40 @@ impl SpLogApp {
             }
             self.log.pages.invalidate(&ids);
             if let Some(index) = self.log.index.as_mut() {
-                if let Err(e) = index.apply(&ids, &rows) {
+                if let Err(e) = index.apply_keyed(&removals, &rows) {
                     log::error!("log index delta failed: {e}");
                 }
                 self.log.index_stamp += 1;
             }
             self.log_view.bump_revision();
             self.invalidate_cluster_badges();
+            applied.extend(ids);
         }
+        applied
+    }
+
+    /// Własny zapis GUI zatwierdzony przez `DbHandle` (`v1.5.0` #6c, O2): delta jest już
+    /// doręczona (publikacja przed powrotem `write*`, #6b), więc widok i indeks dostają ją od
+    /// razu — jedno nałożenie, bez ponownego odczytu wierszy z puli. `id` bez delty (brak
+    /// `DeltaHub`, zapis poza uchwytem) idą starą ścieżką [`Self::note_log_mutation`]
+    /// (audyt MED-08: indeks dostaje wtedy wiersz z bazy albo zapisany rekord).
+    pub(crate) fn apply_own_mutation(&mut self, ids: &[i64], stored: &[QsoRecord]) {
+        // Zbiór: masowe usunięcie przekazuje tysiące `id`.
+        let applied: std::collections::HashSet<i64> = self.drain_log_deltas().into_iter().collect();
+        let missing: Vec<i64> = ids
+            .iter()
+            .copied()
+            .filter(|id| !applied.contains(id))
+            .collect();
+        if !missing.is_empty() {
+            let stored: Vec<QsoRecord> = stored
+                .iter()
+                .filter(|q| q.id.is_some_and(|id| missing.contains(&id)))
+                .cloned()
+                .collect();
+            self.note_log_mutation(&missing, &stored);
+        }
+        self.refresh_log_view();
     }
 
     /// Audyt MED-08: `QsoLogged` po edycji — dyplomy zmieniła już delta przy `COMMIT`

@@ -650,7 +650,8 @@ impl SpLogApp {
         self.log_view
             .selected_qso_ids
             .retain(|id| !ids.contains(id));
-        self.note_log_mutation(ids, &[]);
+        // `v1.5.0` #6c (O2): delta usunięcia już doręczona — jedno nałożenie na indeks.
+        self.apply_own_mutation(ids, &[]);
         self.invalidate_cluster_badges();
     }
 
@@ -670,7 +671,8 @@ impl SpLogApp {
         if self.log.mode == crate::gui::state::LogViewMode::Legacy {
             self.apply_stored_legacy(qso, id, journal_id);
         }
-        self.note_log_mutation(&[id], std::slice::from_ref(qso));
+        // `v1.5.0` #6c (O2): delta zapisu już doręczona — jedno nałożenie na indeks.
+        self.apply_own_mutation(&[id], std::slice::from_ref(qso));
     }
 
     /// Ścieżka awaryjna: wiersz trafia do bufora tabeli w porządku chronologicznym.

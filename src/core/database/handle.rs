@@ -816,6 +816,32 @@ impl DbHandle {
         resume_shared(&self.shared)
     }
 
+    /// Czeka najwyżej `timeout`, aż kolejki będą puste i żadne zadanie nie będzie w toku
+    /// (`v1.5.0` #6c, O4a: izolacja scenariuszy pomiaru od zadań tła poprzednich). Zwraca
+    /// `false`, gdy uchwyt nie ucichł w czasie. Nie wstrzymuje przyjmowania nowych zadań.
+    pub fn wait_quiescent(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.shared.lock();
+        loop {
+            if state.in_flight == 0 && state.writer_jobs.is_empty() && state.reader_jobs.is_empty()
+            {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            // `idle` budzi każde zakończone zadanie; krótki krok łapie też zadania z kolejki.
+            let step = (deadline - now).min(Duration::from_millis(10));
+            state = self
+                .shared
+                .idle
+                .wait_timeout(state, step)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
     /// Zamyka uchwyt: odrzuca zadania z kolejek, czeka najwyżej `timeout` na zadania w toku
     /// i dołącza wątki. Zwraca `true` przy czystym zamknięciu. Idempotentne.
     pub fn shutdown(&self, timeout: Duration) -> bool {

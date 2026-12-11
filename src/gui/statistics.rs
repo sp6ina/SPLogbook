@@ -80,6 +80,10 @@ pub fn render_statistics_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         4 => render_tab_countries(app, ui),
         _ => render_tab_qsl(app, ui),
     }
+    // `v1.5.0` #6c (O3a): po serii zapisów kafelek odświeża się sam po odliczeniu debounce.
+    if let Some(remaining) = stats_slot().repaint_after.take() {
+        ui.ctx().request_repaint_after(remaining);
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -105,6 +109,65 @@ struct StatsSlot {
     pending: Option<StatsCacheKey>,
     /// Komunikaty błędów zapytań do pokazania w pasku stanu (wątek UI).
     errors: Vec<String>,
+    /// Debounce (`v1.5.0` #6c, O3a): klucz nowej rewizji tego samego dziennika i chwila jej
+    /// pierwszego zauważenia; każda kolejna rewizja przesuwa odliczanie.
+    waiting: Option<(StatsCacheKey, std::time::Instant)>,
+    /// Pozostały czas odliczania do odświeżenia kafelka bez wejścia użytkownika.
+    repaint_after: Option<std::time::Duration>,
+}
+
+/// Odstęp od ostatniej zmiany rewizji do ponownego liczenia statystyk tego samego dziennika
+/// (`v1.5.0` #6c, O3a): seria zapisów nie uruchamia pełnych zapytań (~2–3 s przy 500k QSO)
+/// po każdym QSO.
+pub const STATS_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Decyzja cache statystyk dla bieżącego klucza.
+#[derive(Debug, PartialEq, Eq)]
+enum StatsPlan {
+    /// Wynik dla klucza jest gotowy albo właśnie liczony.
+    Current,
+    /// Uruchomić zapytania teraz.
+    Spawn,
+    /// Pokazać poprzedni wynik tego dziennika i odświeżyć po tym czasie.
+    Wait(std::time::Duration),
+}
+
+impl StatsSlot {
+    /// Pierwsze otwarcie (brak wyniku tego dziennika) i zmiana dziennika — od razu; nowa
+    /// rewizja dziennika z wynikiem w cache — [`STATS_DEBOUNCE`] po ostatniej zmianie.
+    fn plan(&mut self, key: &StatsCacheKey, now: std::time::Instant) -> StatsPlan {
+        if self.ready.as_ref().is_some_and(|(k, _)| k == key) || self.pending.as_ref() == Some(key)
+        {
+            self.waiting = None;
+            return StatsPlan::Current;
+        }
+        // Wynik tego dziennika w cache albo pierwsze zapytanie już w toku.
+        let has_journal_result = self
+            .ready
+            .as_ref()
+            .map(|(k, _)| k)
+            .into_iter()
+            .chain(self.pending.as_ref())
+            .any(|k| k.journal_id == key.journal_id);
+        if !has_journal_result {
+            self.waiting = None;
+            return StatsPlan::Spawn;
+        }
+        let since = match self.waiting.as_ref() {
+            Some((k, since)) if k == key => *since,
+            _ => {
+                self.waiting = Some((key.clone(), now));
+                now
+            }
+        };
+        let elapsed = now.saturating_duration_since(since);
+        if elapsed >= STATS_DEBOUNCE {
+            self.waiting = None;
+            StatsPlan::Spawn
+        } else {
+            StatsPlan::Wait(STATS_DEBOUNCE.saturating_sub(elapsed))
+        }
+    }
 }
 
 static STATS_CACHE: std::sync::OnceLock<std::sync::Mutex<StatsSlot>> = std::sync::OnceLock::new();
@@ -227,12 +290,16 @@ fn get_cached_stats(app: &mut SpLogApp) -> StatsCacheData {
     if let Some(error) = std::mem::take(&mut slot.errors).pop() {
         app.gui.chrome.status_message = Some(error);
     }
+    let plan = slot.plan(&key, std::time::Instant::now());
+    if let StatsPlan::Wait(remaining) = plan {
+        slot.repaint_after = Some(remaining);
+    }
     if let Some((cached_key, cached_data)) = slot.ready.as_ref()
         && *cached_key == key
     {
         return cached_data.clone();
     }
-    if slot.pending.as_ref() != Some(&key) {
+    if plan == StatsPlan::Spawn {
         slot.pending = Some(key.clone());
         let db = app.services.db.clone();
         let wake = std::sync::Arc::clone(&app.runtime.egui_ctx);
@@ -790,6 +857,62 @@ mod tests {
     use super::*;
     use crate::core::database::LogDatabase;
     use crate::core::qso::QsoRecord;
+
+    fn stats_key(journal: &str, revision: u64) -> StatsCacheKey {
+        StatsCacheKey {
+            journal_id: journal.to_string(),
+            revision,
+        }
+    }
+
+    /// `v1.5.0` #6c (O3a): pierwsze otwarcie i zmiana dziennika — od razu; seria zmian
+    /// rewizji tego samego dziennika — dopiero `STATS_DEBOUNCE` po ostatniej zmianie.
+    #[test]
+    fn v150_stats_debounce_waits_after_revisions_but_not_on_first_open_or_journal_change() {
+        use std::time::Duration;
+        let t0 = std::time::Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut slot = StatsSlot::default();
+
+        // Pierwsze otwarcie: brak wyniku — natychmiast.
+        assert_eq!(slot.plan(&stats_key("A", 1), ms(0)), StatsPlan::Spawn);
+        slot.pending = Some(stats_key("A", 1));
+        assert_eq!(slot.plan(&stats_key("A", 1), ms(1)), StatsPlan::Current);
+        // Mutacja w trakcie pierwszego zapytania: już debounce (zapytanie w toku).
+        assert_eq!(
+            slot.plan(&stats_key("A", 2), ms(10)),
+            StatsPlan::Wait(STATS_DEBOUNCE)
+        );
+        slot.pending = None;
+        slot.ready = Some((stats_key("A", 1), StatsCacheData::default()));
+        slot.waiting = None;
+
+        // Seria zapisów co 400 ms: każda rewizja przesuwa odliczanie, nic nie startuje.
+        for (n, at) in [(2, 100), (3, 500), (4, 900), (5, 1300)] {
+            let plan = slot.plan(&stats_key("A", n), ms(at));
+            assert_eq!(plan, StatsPlan::Wait(STATS_DEBOUNCE), "revision {n}");
+            // Kolejne klatki tej samej rewizji odliczają pozostały czas.
+            assert_eq!(
+                slot.plan(&stats_key("A", n), ms(at + 300)),
+                StatsPlan::Wait(Duration::from_millis(1200))
+            );
+        }
+        // Tuż przed upływem 1,5 s od ostatniej zmiany — nadal czeka; po nim — startuje.
+        assert_eq!(
+            slot.plan(&stats_key("A", 5), ms(1300 + 1499)),
+            StatsPlan::Wait(Duration::from_millis(1))
+        );
+        assert_eq!(
+            slot.plan(&stats_key("A", 5), ms(1300 + 1500)),
+            StatsPlan::Spawn
+        );
+        slot.pending = Some(stats_key("A", 5));
+        assert_eq!(slot.plan(&stats_key("A", 5), ms(2900)), StatsPlan::Current);
+
+        // Zmiana dziennika: wynik innego dziennika się nie liczy — od razu.
+        assert_eq!(slot.plan(&stats_key("B", 5), ms(3000)), StatsPlan::Spawn);
+        assert!(slot.waiting.is_none());
+    }
 
     fn by_count<K: Ord + Clone>(mut rows: Vec<(K, i64)>) -> Vec<(K, i64)> {
         rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));

@@ -376,49 +376,143 @@ impl LogIndex {
         self.apply(ids, &rows)
     }
 
-    /// Delta z gotowych wierszy: usuwa wpisy `ids`, potem wstawia `rows`.
+    /// Delta z gotowych wierszy: usuwa wpisy `ids` (pełny skan), potem wstawia `rows`.
     pub fn apply(&mut self, ids: &[i64], rows: &[IndexRow]) -> Result<(), IndexError> {
-        let interners = Arc::clone(&self.0.interners);
+        let entries = self.prepare(rows)?;
+        let state = Arc::make_mut(&mut self.0);
+        remove_by_scan(state, ids);
+        finish_apply(state, ids, entries.0, entries.1);
+        Ok(())
+    }
+
+    /// Delta z kluczami usuwanych wpisów (`v1.5.0` #6c, O1): każdy wpis szukany jest w
+    /// O(log n) pod kluczami `(chrono_utc, id)` z [`KeyedRemoval`]; czyste wstawienie nie
+    /// usuwa niczego poza ewentualnym duplikatem pod własnym kluczem. Wpis, którego nie ma
+    /// tam, gdzie powinien być (`expected`), usuwa awaryjny pełny skan — wynik jest zawsze
+    /// identyczny z [`Self::apply`].
+    pub fn apply_keyed(
+        &mut self,
+        removals: &[KeyedRemoval],
+        rows: &[IndexRow],
+    ) -> Result<(), IndexError> {
+        let entries = self.prepare(rows)?;
+        let state = Arc::make_mut(&mut self.0);
+        let mut fallback = Vec::new();
+        for removal in removals {
+            let mut removed = false;
+            for chrono in removal.keys.iter().flatten() {
+                if remove_at_key(state, (*chrono, removal.id)) {
+                    removed = true;
+                    break;
+                }
+            }
+            if removal.expected && !removed {
+                fallback.push(removal.id);
+            }
+        }
+        if !fallback.is_empty() {
+            log::debug!(
+                "log index: {} keyed removal(s) fell back to a full scan",
+                fallback.len()
+            );
+            remove_by_scan(state, &fallback);
+        }
+        let ids: Vec<i64> = removals.iter().map(|r| r.id).collect();
+        finish_apply(state, &ids, entries.0, entries.1);
+        Ok(())
+    }
+
+    /// Wpisy z wierszy (internery) i surowe czasy rekordów bez `chrono_utc`.
+    fn prepare(&self, rows: &[IndexRow]) -> Result<PreparedRows, IndexError> {
+        let interners = &self.0.interners;
         let mut entries = Vec::with_capacity(rows.len());
         let mut raw = Vec::new();
         for row in rows {
-            let entry = entry_of(&interners, row)?;
+            let entry = entry_of(interners, row)?;
             if entry.chrono_utc == NO_CHRONO {
                 raw.push((entry.id, raw_time(row)));
             }
             entries.push(entry);
         }
-        let state = Arc::make_mut(&mut self.0);
-        let wanted: HashSet<i64> = ids.iter().copied().collect();
-        // Usunięcie: jedno przejście; kopiowane są tylko bloki zawierające któreś `id`.
-        for block in &mut state.blocks {
-            if block.iter().any(|e| wanted.contains(&e.id)) {
-                let block = Arc::make_mut(block);
-                block.retain(|e| {
-                    let remove = wanted.contains(&e.id);
-                    if remove {
-                        interners.call.add_count(e.call, -1);
-                    }
-                    !remove
-                });
-            }
-        }
-        state.blocks.retain(|b| !b.is_empty());
-        if ids.iter().any(|id| state.invalid.contains_key(id)) || !raw.is_empty() {
-            let invalid = Arc::make_mut(&mut state.invalid);
-            for id in ids {
-                invalid.remove(id);
-            }
-            invalid.extend(raw);
-        }
-        for entry in entries {
-            interners.call.add_count(entry.call, 1);
-            insert_sorted(&mut state.blocks, entry);
-        }
-        state.len = state.blocks.iter().map(|b| b.len()).sum();
-        state.revision += 1;
-        Ok(())
+        Ok((entries, raw))
     }
+}
+
+type PreparedRows = (Vec<IndexEntry>, Vec<(i64, RawTime)>);
+
+/// Usunięcie wskazane kluczem (`v1.5.0` #6c): `keys` — `chrono_utc` sprzed zmiany i po niej
+/// ([`NO_CHRONO`] dla `NULL`); `expected` — wpis powinien być w indeksie (rekord sprzed
+/// zmiany należał do dziennika indeksu), więc jego brak pod kluczem uruchamia pełny skan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyedRemoval {
+    pub id: i64,
+    pub keys: [Option<i64>; 2],
+    pub expected: bool,
+}
+
+/// Usuwa wpis o dokładnym kluczu `(chrono_utc, id)` (O(log n)); `false` = brak.
+fn remove_at_key(state: &mut State, key: (i64, i64)) -> bool {
+    let blocks = &mut state.blocks;
+    let at = blocks.partition_point(|b| b.last().is_some_and(|e| e.order_key() > key));
+    let Some(block) = blocks.get(at) else {
+        return false;
+    };
+    let position = block.partition_point(|e| e.order_key() > key);
+    if block.get(position).is_none_or(|e| e.order_key() != key) {
+        return false;
+    }
+    let block = Arc::make_mut(&mut blocks[at]);
+    let entry = block.remove(position);
+    state.interners.call.add_count(entry.call, -1);
+    if block.is_empty() {
+        blocks.remove(at);
+    }
+    true
+}
+
+/// Usuwa wpisy `ids` jednym przejściem; kopiowane są tylko bloki zawierające któreś `id`.
+fn remove_by_scan(state: &mut State, ids: &[i64]) {
+    if ids.is_empty() {
+        return;
+    }
+    let interners = Arc::clone(&state.interners);
+    let wanted: HashSet<i64> = ids.iter().copied().collect();
+    for block in &mut state.blocks {
+        if block.iter().any(|e| wanted.contains(&e.id)) {
+            let block = Arc::make_mut(block);
+            block.retain(|e| {
+                let remove = wanted.contains(&e.id);
+                if remove {
+                    interners.call.add_count(e.call, -1);
+                }
+                !remove
+            });
+        }
+    }
+    state.blocks.retain(|b| !b.is_empty());
+}
+
+/// Mapa surowych czasów, wstawienie nowych wpisów, długość i rewizja.
+fn finish_apply(
+    state: &mut State,
+    ids: &[i64],
+    entries: Vec<IndexEntry>,
+    raw: Vec<(i64, RawTime)>,
+) {
+    if ids.iter().any(|id| state.invalid.contains_key(id)) || !raw.is_empty() {
+        let invalid = Arc::make_mut(&mut state.invalid);
+        for id in ids {
+            invalid.remove(id);
+        }
+        invalid.extend(raw);
+    }
+    let interners = Arc::clone(&state.interners);
+    for entry in entries {
+        interners.call.add_count(entry.call, 1);
+        insert_sorted(&mut state.blocks, entry);
+    }
+    state.len = state.blocks.iter().map(|b| b.len()).sum();
+    state.revision += 1;
 }
 
 fn raw_time(row: &IndexRow) -> RawTime {

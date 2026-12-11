@@ -640,3 +640,304 @@ fn v150_li_positions_give_chronological_numbers() {
     assert_eq!(index.number_of(key("bad", ids[2])), Some(1));
     assert_eq!(index.number_of(key("20260101", 999)), None);
 }
+
+/// `v1.5.0` #6c (O1): usunięcie po kluczu tak, jak robi to `drain_log_deltas` — klucze z
+/// rekordu sprzed zmiany i po niej (tylko rekordy dziennika indeksu).
+fn keyed(id: i64, before: Option<&QsoRecord>, after: Option<&QsoRecord>) -> KeyedRemoval {
+    let in_journal = |q: &&QsoRecord| q.journal_id.as_deref().unwrap_or("DEFAULT") == "DEFAULT";
+    let chrono = |q: &QsoRecord| {
+        crate::core::database::schema::chrono_utc(&q.qso_date, &q.time_on).unwrap_or(NO_CHRONO)
+    };
+    let before = before.filter(in_journal);
+    KeyedRemoval {
+        id,
+        keys: [before.map(chrono), after.filter(in_journal).map(chrono)],
+        expected: before.is_some(),
+    }
+}
+
+fn row_of(db: &LogDatabase, id: i64) -> Vec<IndexRow> {
+    db.get_qso_by_id(id)
+        .unwrap()
+        .filter(|q| q.journal_id.as_deref().unwrap_or("DEFAULT") == "DEFAULT")
+        .and_then(|q| IndexRow::from_qso(&q))
+        .into_iter()
+        .collect()
+}
+
+fn assert_same_index(keyed_index: &LogIndex, oracle: &LogIndex, what: &str) {
+    assert_eq!(readable(keyed_index), readable(oracle), "{what}");
+    assert_eq!(keyed_index.len(), oracle.len(), "{what}");
+    assert_eq!(keyed_index.0.invalid, oracle.0.invalid, "{what}");
+    for e in oracle.entries() {
+        let call = oracle.interners().call.value(e.call);
+        assert_eq!(
+            keyed_index.worked_count(&call),
+            oracle.worked_count(&call),
+            "{what}: {call}"
+        );
+    }
+}
+
+#[test]
+fn v150_li_keyed_deltas_equal_the_full_scan_oracle_and_a_rebuild() {
+    let db = LogDatabase::open_in_memory().unwrap();
+    db.create_journal(&Journal {
+        id: "OTHER".to_string(),
+        name: "Other".to_string(),
+        ..Default::default()
+    })
+    .unwrap();
+    // Trzy bloki na start: przeniesienia między blokami i podziały bloków są w grze.
+    let batch: Vec<QsoRecord> = (0..2 * BLOCK + 300)
+        .map(|n| {
+            qso(
+                &format!("SP{}B{}", n % 10, n % 97),
+                "20m",
+                &format!("2025{:02}{:02}", 1 + n % 12, 1 + n % 28),
+                &format!("{:02}{:02}{:02}", n / 3600 % 24, n / 60 % 60, n % 60),
+            )
+        })
+        .collect();
+    db.batch_insert_qsos(&batch).unwrap();
+    let mut keyed_index = LogIndex::build(&db, "DEFAULT").unwrap();
+    // Osobna budowa: migawki (`clone`) dzielą internery i liczniki znaków.
+    let mut oracle = LogIndex::build(&db, "DEFAULT").unwrap();
+    let mut live: Vec<i64> = keyed_index.entries().map(|e| e.id).collect();
+    let mut seed = 0x6C_6C_u64;
+    let mut next = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let mut kinds = [0usize; 6];
+    let mut nulls: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    for step in 0..900u64 {
+        // Co trzecia edycja/usunięcie celuje w rekord z `chrono_utc = NULL` (jeśli jest).
+        if next(3) == 0
+            && let Some(pos) = live.iter().rposition(|id| nulls.contains(id))
+        {
+            let id = live.remove(pos);
+            live.push(id);
+        }
+        let date = match next(20) {
+            0 => "20260230".to_string(), // `chrono_utc = NULL`
+            1 => "2026-13-01".to_string(),
+            _ => format!(
+                "20{:02}{:02}{:02}",
+                20 + next(7),
+                1 + next(12),
+                1 + next(28)
+            ),
+        };
+        let time = format!("{:02}{:02}{:02}", next(24), next(60), step % 60);
+        let mut q = qso(
+            &format!("SP{}K{}", next(10), next(200)),
+            ["20m", "40m", "6m"][next(3) as usize],
+            &date,
+            &time,
+        );
+        q.country = [None, Some("Poland".to_string())][next(2) as usize].clone();
+        let (id, before) = match next(7) {
+            0..=2 => {
+                let Ok(id) = db.insert_qso(&q) else { continue };
+                live.push(id);
+                kinds[0] += 1;
+                (id, None)
+            }
+            3 | 4 if !live.is_empty() => {
+                let id = *live.last().unwrap();
+                let before = db.get_qso_by_id(id).unwrap().unwrap();
+                if next(2) == 0 {
+                    // Edycja bez zmiany czasu (klucz bez zmian).
+                    q.qso_date.clone_from(&before.qso_date);
+                    q.time_on.clone_from(&before.time_on);
+                    kinds[1] += 1;
+                } else {
+                    kinds[2] += 1;
+                }
+                if db.update_qso(id, &q).is_err() {
+                    continue;
+                }
+                (id, Some(before))
+            }
+            5 if !live.is_empty() => {
+                // Przeniesienie do innego dziennika: znika z indeksu bez wstawienia.
+                let id = live.swap_remove(next(live.len() as u64) as usize);
+                let before = db.get_qso_by_id(id).unwrap().unwrap();
+                let mut moved = before.clone();
+                moved.journal_id = Some("OTHER".to_string());
+                db.update_qso(id, &moved).unwrap();
+                kinds[3] += 1;
+                (id, Some(before))
+            }
+            _ if !live.is_empty() => {
+                let id = live.pop().unwrap();
+                let before = db.get_qso_by_id(id).unwrap().unwrap();
+                db.delete_qso(id).unwrap();
+                kinds[4] += 1;
+                (id, Some(before))
+            }
+            _ => continue,
+        };
+        let after = db.get_qso_by_id(id).unwrap();
+        let null_chrono = |q: &QsoRecord| {
+            crate::core::database::schema::chrono_utc(&q.qso_date, &q.time_on).is_none()
+        };
+        if after
+            .as_ref()
+            .is_some_and(|q| null_chrono(q) && q.journal_id.as_deref() == Some("DEFAULT"))
+        {
+            nulls.insert(id);
+        } else {
+            nulls.remove(&id);
+        }
+        if before.as_ref().is_some_and(|b| {
+            crate::core::database::schema::chrono_utc(&b.qso_date, &b.time_on).is_none()
+        }) {
+            kinds[5] += 1;
+        }
+        let rows = row_of(&db, id);
+        keyed_index
+            .apply_keyed(&[keyed(id, before.as_ref(), after.as_ref())], &rows)
+            .unwrap();
+        oracle.apply(&[id], &rows).unwrap();
+        if step % 50 == 0 {
+            assert_same_index(&keyed_index, &oracle, &format!("step {step}"));
+        }
+    }
+    assert!(
+        kinds.iter().all(|&n| n > 0),
+        "every delta kind exercised (insert, edit same time, edit new time, move, delete, NULL chrono): {kinds:?}"
+    );
+    assert_same_index(&keyed_index, &oracle, "end vs oracle");
+    let rebuilt = LogIndex::build(&db, "DEFAULT").unwrap();
+    assert_same_index(&keyed_index, &rebuilt, "end vs rebuild");
+}
+
+#[test]
+fn v150_li_keyed_removal_moves_an_entry_across_blocks_and_copies_only_touched_blocks() {
+    let db = LogDatabase::open_in_memory().unwrap();
+    let batch: Vec<QsoRecord> = (0..3 * BLOCK)
+        .map(|n| {
+            qso(
+                &format!("SP{}M{n}", n % 10),
+                "20m",
+                "20261210",
+                &format!("{:02}{:02}{:02}", n / 3600 % 24, n / 60 % 60, n % 60),
+            )
+        })
+        .collect();
+    db.batch_insert_qsos(&batch).unwrap();
+    let mut index = LogIndex::build(&db, "DEFAULT").unwrap();
+    assert_eq!(index.0.blocks.len(), 3);
+    let snapshot = index.clone();
+    // Najnowszy wpis (blok 0) staje się najstarszym (ostatni blok).
+    let newest = index.entries().next().unwrap().id;
+    let before = db.get_qso_by_id(newest).unwrap().unwrap();
+    let mut moved = before.clone();
+    moved.qso_date = "20200101".to_string();
+    moved.time_on = "000000".to_string();
+    db.update_qso(newest, &moved).unwrap();
+    let after = db.get_qso_by_id(newest).unwrap();
+    index
+        .apply_keyed(
+            &[keyed(newest, Some(&before), after.as_ref())],
+            &row_of(&db, newest),
+        )
+        .unwrap();
+    assert_eq!(
+        index.entries().last().unwrap().id,
+        newest,
+        "moved to the end"
+    );
+    assert_eq!(index.len(), 3 * BLOCK);
+    assert!(
+        Arc::ptr_eq(&index.0.blocks[1], &snapshot.0.blocks[1]),
+        "an untouched middle block stays shared (no full-scan copy)"
+    );
+    assert_same_index(&index, &LogIndex::build(&db, "DEFAULT").unwrap(), "rebuild");
+
+    // Czyste wstawienie nie skanuje: wpis spoza indeksu z błędnym kluczem i `expected =
+    // false` zostaje (stan sztuczny, dowód braku skanu) …
+    let probe_id = index.entries().nth(10).unwrap().id;
+    let mut no_scan = index.clone();
+    no_scan
+        .apply_keyed(
+            &[KeyedRemoval {
+                id: probe_id,
+                keys: [None, Some(1)],
+                expected: false,
+            }],
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        no_scan.len(),
+        index.len(),
+        "keyed path without a hit removes nothing"
+    );
+    // … a `expected = true` pod złym kluczem uruchamia awaryjny pełny skan.
+    let mut fallback = index.clone();
+    fallback
+        .apply_keyed(
+            &[KeyedRemoval {
+                id: probe_id,
+                keys: [Some(1), None],
+                expected: true,
+            }],
+            &[],
+        )
+        .unwrap();
+    let mut oracle = index.clone();
+    oracle.apply(&[probe_id], &[]).unwrap();
+    assert_eq!(
+        fallback.len(),
+        index.len() - 1,
+        "fallback removed the entry"
+    );
+    assert_same_index(&fallback, &oracle, "fallback vs oracle");
+}
+
+#[test]
+fn v150_li_rust_chrono_matches_the_stored_sql_chrono_on_edge_cases() {
+    let db = LogDatabase::open_in_memory().unwrap();
+    let cases = [
+        ("20261211", "1200"),
+        ("20261211", "120000"),
+        ("2026-12-11", "12:00:00"),
+        ("20261211", "235959"),
+        ("20261211", "2400"),
+        ("20261211", "236000"),
+        ("20261211", "235960"),
+        ("20261211", "12000"),
+        ("20261211", ""),
+        ("20260230", "120000"),
+        ("20240229", "000000"),
+        ("20230229", "000000"),
+        ("2026121", "120000"),
+        ("2026121A", "120000"),
+        ("00010101", "000000"),
+        ("99991231", "235959"),
+        ("19691231", "235959"),
+        ("19700101", "0000"),
+    ];
+    let mut checked = 0;
+    for (n, (date, time)) in cases.iter().enumerate() {
+        let q = qso(&format!("SP{n}CHR"), "20m", date, time);
+        let Ok(id) = db.insert_qso(&q) else { continue };
+        let stored = db.index_rows_by_ids("DEFAULT", &[id]).unwrap();
+        let record = db.get_qso_by_id(id).unwrap().unwrap();
+        let from_rust = IndexRow::from_qso(&record).unwrap();
+        assert_eq!(
+            from_rust.chrono_utc, stored[0].chrono_utc,
+            "{date:?} {time:?}: Rust chrono_utc vs SQL column"
+        );
+        checked += 1;
+    }
+    assert!(
+        checked >= cases.len() - 2,
+        "most edge cases stored: {checked}"
+    );
+}

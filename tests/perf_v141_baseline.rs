@@ -76,6 +76,8 @@ const REPORT_SCHEMA: &str = "splogbook.perf.v141.baseline/1";
 const SCREEN_W: f32 = 1600.0;
 const SCREEN_H: f32 = 900.0;
 const FRAME_DT: f64 = 1.0 / 60.0;
+/// `v1.5.0` #6c (O4a): limit of the background-work barrier before `log_qso`.
+const QUIESCE_LIMIT: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------------------------------
 // Deterministic synthetic data
@@ -1208,6 +1210,21 @@ fn run_child() -> Value {
         memory_snapshot(mem_sampler.take_window()),
     );
 
+    // ---- `v1.5.0` #6c (O4a): scenario isolation. Background work started by the previous
+    // scenarios (statistics/award-view queries on the RO pool, `log-view` filters) must not
+    // be measured as part of the mutation frames below; fail-closed within 5 s.
+    let quiesce_started = Instant::now();
+    let quiet =
+        h.app.services.db.wait_quiescent(QUIESCE_LIMIT)
+            && h.app.log.viewer.as_ref().is_none_or(|v| {
+                v.wait_idle(QUIESCE_LIMIT.saturating_sub(quiesce_started.elapsed()))
+            });
+    assert!(
+        quiet,
+        "PERF FAIL-CLOSED: background work did not finish within {QUIESCE_LIMIT:?} before log_qso"
+    );
+    let quiesce_before_log_qso_ms = ms(quiesce_started.elapsed());
+
     // ---- Logging QSOs from the entry form (ingest + dupe + awards + view update).
     let before = h.journal_len();
     let mut save_actions = Vec::new();
@@ -1228,7 +1245,8 @@ fn run_child() -> Value {
     );
     scenarios.insert(
         "log_qso".into(),
-        json!({ "action": distribution(&save_actions), "next_frame": distribution(&save_frames) }),
+        json!({ "action": distribution(&save_actions), "next_frame": distribution(&save_frames),
+                "quiesce_before_ms": round3(quiesce_before_log_qso_ms) }),
     );
     memory_by_scenario.insert("log_qso".into(), memory_snapshot(mem_sampler.take_window()));
 
@@ -2042,6 +2060,12 @@ fn perf_v141_gui_data_baseline_e2e() {
                        the writer lock every ~1 ms and records its wait",
             "aggregation": "per size: median/min/max over runs; per run: nearest-rank \
                             percentiles over frames; data layer best-of-N and median",
+            "percentile_note": "nearest-rank: with n <= 100 samples p99 is the maximum sample \
+                                (log_qso n=40, edit_qso/delete_qso n=30)",
+            "scenario_isolation": "v1.5.0 #6c (O4a): before log_qso the harness waits (<= 5 s, \
+                                   fail-closed) for the DbHandle queues/in-flight jobs and the \
+                                   log-view worker to go idle; waited time in \
+                                   scenarios.log_qso.quiesce_before_ms",
             "memory": "Windows: working set / peak working set / private bytes; \
                        Linux: VmRSS / VmHWM / RssAnon",
             "not_covered": [
