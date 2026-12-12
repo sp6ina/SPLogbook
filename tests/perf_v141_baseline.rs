@@ -2282,6 +2282,10 @@ fn perf_v141_nightly_workflow_contract() {
         "SPLOG_RUN_PERF_BASELINE: '1'",
         "SPLOG_PERF_CPUS: '2'",
         "taskset -c 0,1 cargo test --release --locked --test perf_v141_baseline",
+        // v1.5.0 #9 (9B.2): benchmark opóźnień CAT w tym samym limicie CPU i w tym samym artefakcie.
+        "SPLOG_RUN_CAT_LATENCY: '1'",
+        "taskset -c 0,1 cargo test --release --locked --test perf_v150_cat_latency",
+        "target/perf/perf_v150_cat_latency.json",
         "actions/upload-artifact@",
         "if-no-files-found: error",
     ] {

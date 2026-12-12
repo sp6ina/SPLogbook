@@ -70,7 +70,7 @@ jobs:
           free -m
 
       - name: Build benchmark (release profile)
-        run: cargo test --release --locked --test perf_v141_baseline --no-run
+        run: cargo test --release --locked --test perf_v141_baseline --test perf_v150_cat_latency --no-run
 
       - name: Run benchmark on two CPUs (D-31)
         env:
@@ -81,11 +81,21 @@ jobs:
           SPLOG_PERF_REPORT: ${{ github.workspace }}/perf-report/perf_v141_baseline.json
         run: taskset -c 0,1 cargo test --release --locked --test perf_v141_baseline -- --nocapture --test-threads=1
 
+      # v1.5.0 #9 (9B.2): Key -> CAT / PTT OFF latency on in-memory rig doubles (no hardware,
+      # no serial port, no RF). Idle p99 budgets (5 ms CAT, 10 ms PTT OFF) fail closed;
+      # contention scenarios (F-a poll in flight, F-b busy hub, CW Abort) are report-only.
+      - name: Run CAT latency benchmark on two CPUs (D-31)
+        env:
+          SPLOG_RUN_CAT_LATENCY: '1'
+        run: taskset -c 0,1 cargo test --release --locked --test perf_v150_cat_latency -- --nocapture --test-threads=1
+
       - name: Upload JSON report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: perf-v141-baseline-${{ github.run_id }}
-          path: perf-report/perf_v141_baseline.json
+          path: |
+            perf-report/perf_v141_baseline.json
+            target/perf/perf_v150_cat_latency.json
           if-no-files-found: error
           retention-days: 90

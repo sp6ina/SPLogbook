@@ -153,6 +153,9 @@ impl KenwoodWireConfig {
 /// Handle to a running wire double.
 pub struct KenwoodWire {
     received: Arc<Mutex<Vec<String>>>,
+    /// Monotonic receive instant of every frame in `received` (same order); `v1.5.0` #9 (9B.2)
+    /// CAT latency benchmark.
+    received_at: Arc<Mutex<Vec<std::time::Instant>>>,
     notify: Arc<tokio::sync::Notify>,
     handle: tokio::task::JoinHandle<()>,
 }
@@ -161,6 +164,29 @@ impl KenwoodWire {
     /// Every frame the simulated transceiver received, in order, exactly as written on the wire.
     pub fn frames(&self) -> Vec<String> {
         self.received.lock().map(|v| v.clone()).unwrap_or_default()
+    }
+
+    /// Every received frame with the instant its terminating `;` was read from the wire.
+    pub fn frames_with_time(&self) -> Vec<(std::time::Instant, String)> {
+        let frames = self.frames();
+        let times = self
+            .received_at
+            .lock()
+            .map(|v| v.clone())
+            .unwrap_or_default();
+        times.into_iter().zip(frames).collect()
+    }
+
+    /// Instant of the first frame equal to `frame` received at or after `since`.
+    pub fn first_at_or_after(
+        &self,
+        frame: &str,
+        since: std::time::Instant,
+    ) -> Option<std::time::Instant> {
+        self.frames_with_time()
+            .into_iter()
+            .find(|(at, f)| *at >= since && f == frame)
+            .map(|(at, _)| at)
     }
 
     /// Number of received frames equal to `frame` (e.g. `"RX;"`).
@@ -223,6 +249,8 @@ pub fn documented_if_frame(tx: bool, frequency_hz: u64, mode: char) -> String {
 pub fn spawn_kenwood_wire(io: DuplexStream, cfg: KenwoodWireConfig) -> KenwoodWire {
     let received = Arc::new(Mutex::new(Vec::new()));
     let recorder = Arc::clone(&received);
+    let received_at = Arc::new(Mutex::new(Vec::new()));
+    let time_recorder = Arc::clone(&received_at);
     let notify = Arc::new(tokio::sync::Notify::new());
     let notifier = Arc::clone(&notify);
 
@@ -243,8 +271,10 @@ pub fn spawn_kenwood_wire(io: DuplexStream, cfg: KenwoodWireConfig) -> KenwoodWi
             while let Some(pos) = buffer.iter().position(|b| *b == b';') {
                 let raw: Vec<u8> = buffer.drain(..=pos).collect();
                 let frame = String::from_utf8_lossy(&raw).to_string();
-                if let Ok(mut rec) = recorder.lock() {
+                let at = std::time::Instant::now();
+                if let (Ok(mut rec), Ok(mut times)) = (recorder.lock(), time_recorder.lock()) {
                     rec.push(frame.clone());
+                    times.push(at);
                 }
                 notifier.notify_one();
 
@@ -338,6 +368,7 @@ pub fn spawn_kenwood_wire(io: DuplexStream, cfg: KenwoodWireConfig) -> KenwoodWi
 
     KenwoodWire {
         received,
+        received_at,
         notify,
         handle,
     }
