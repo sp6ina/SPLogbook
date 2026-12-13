@@ -1456,6 +1456,7 @@
   "update.rollback_button": "↩ Wróć do poprzedniej wersji…",
   "update.rollback_none": "Nie znaleziono kopii bazy sprzed aktualizacji dla bieżącego schematu (v{schema}). Baza nie wymaga przywracania albo powstała już w tej wersji.",
   "update.rollback_failed": "Nie udało się przygotować powrotu do poprzedniej wersji: {err}",
+  "update.rollback_plan_changed": "Baza zmieniła się, gdy okno potwierdzenia było otwarte (nowe lub zmienione QSO). Nic nie zostało zmienione. Uruchom ponownie „Wróć do poprzedniej wersji…”, aby sprawdzić aktualny plan.",
   "update.rollback_confirm_title": "Powrót do poprzedniej wersji",
   "update.rollback_confirm_auto": "Baza dziennika zostanie przywrócona z kopii sprzed aktualizacji (schemat v{from}):\n{copy}\n\nQSO dodane po aktualizacji: {added}, zmienione: {changed} — trafią do pliku ADIF.\nQSO usunięte po aktualizacji: {deleted} — wrócą z kopią.\nPrzed podmianą program zapisze kopię obecnej bazy; po powrocie będzie można go tylko zamknąć. Kontynuować?",
   "update.rollback_confirm_manual": "Instalacja typu {kind} jest aktualizowana przez instalator lub menedżer pakietów — program nie zmieni bazy ani swoich plików.\nPrzygotuje bazę dla poprzedniej wersji (schemat v{from}) z kopii:\n{copy}\noraz plik ADIF z QSO dodanymi ({added}) i zmienionymi ({changed}) po aktualizacji. QSO usunięte po aktualizacji ({deleted}) będą w przygotowanej bazie. Kontynuować?",

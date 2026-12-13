@@ -1456,6 +1456,7 @@
   "update.rollback_button": "↩ Volver a la versión anterior…",
   "update.rollback_none": "No se encontró ninguna copia del registro anterior a la actualización para el esquema actual (v{schema}). El registro no necesita restaurarse o se creó con esta versión.",
   "update.rollback_failed": "No se pudo preparar la vuelta a la versión anterior: {err}",
+  "update.rollback_plan_changed": "El registro cambió mientras la confirmación estaba abierta (QSO nuevos o editados). No se ha cambiado nada. Ejecuta de nuevo «Volver a la versión anterior…» para revisar un plan actualizado.",
   "update.rollback_confirm_title": "Volver a la versión anterior",
   "update.rollback_confirm_auto": "El registro se restaurará desde la copia anterior a la actualización (esquema v{from}):\n{copy}\n\nQSO añadidos después de la actualización: {added}, modificados: {changed} — se exportan a un archivo ADIF.\nQSO eliminados después de la actualización: {deleted} — vuelven con la copia.\nAntes del cambio el programa guarda una copia del registro actual; después solo podrá cerrarse. ¿Continuar?",
   "update.rollback_confirm_manual": "Una instalación {kind} se actualiza con su instalador o gestor de paquetes — el programa no cambiará el registro ni sus propios archivos.\nPreparará un registro para la versión anterior (esquema v{from}) a partir de la copia:\n{copy}\ny un archivo ADIF con los QSO añadidos ({added}) y modificados ({changed}) después de la actualización. Los QSO eliminados después de la actualización ({deleted}) estarán en el registro preparado. ¿Continuar?",

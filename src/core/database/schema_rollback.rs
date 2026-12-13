@@ -21,7 +21,7 @@
 //! wersje QSO zmienionych po migracji: import ADIF wstawia je z edycją zamiast pominąć jako
 //! duplikat. QSO usunięte po migracji wracają z kopią — ich liczba trafia do komunikatu.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -216,6 +216,14 @@ fn table_columns(conn: &Connection, schema: &str) -> rusqlite::Result<Vec<String
         .collect()
 }
 
+fn table_exists(conn: &Connection, schema: &str, table: &str) -> rusqlite::Result<bool> {
+    // `schema` pochodzi wyłącznie ze stałych w tym module (`main`, `pre`).
+    conn.prepare(&format!(
+        "SELECT 1 FROM {schema}.sqlite_master WHERE type = 'table' AND name = ?1"
+    ))?
+    .exists([table])
+}
+
 fn diff_against_copy(conn: &Connection) -> rusqlite::Result<Diff> {
     let ids = |sql: &str| -> rusqlite::Result<Vec<i64>> {
         let mut stmt = conn.prepare(sql)?;
@@ -236,7 +244,7 @@ fn diff_against_copy(conn: &Connection) -> rusqlite::Result<Diff> {
         .iter()
         .filter(|c| c.as_str() != "id" && previous.contains(c))
         .collect();
-    let changed = if shared.is_empty() {
+    let mut changed = if shared.is_empty() {
         Vec::new()
     } else {
         let differs = shared
@@ -252,6 +260,22 @@ fn diff_against_copy(conn: &Connection) -> rusqlite::Result<Diff> {
              WHERE {differs} ORDER BY m.id"
         ))?
     };
+    // `10B.1a` (`A-HIGH-04`): pola spoza kolumn (`NOTES`, pola dodatkowe ADIF) żyją w
+    // `qso_extra`. QSO obecne w obu bazach, którego zbiór `(field, value)` dodano, zmieniono
+    // albo usunięto po migracji, też jest zmienione — inaczej powrót po cichu cofa edycję.
+    if table_exists(conn, "main", "qso_extra")? && table_exists(conn, "pre", "qso_extra")? {
+        changed.extend(ids("SELECT DISTINCT d.qso_id FROM (\
+                SELECT * FROM (SELECT qso_id, field, value FROM main.qso_extra \
+                               EXCEPT SELECT qso_id, field, value FROM pre.qso_extra) \
+                UNION ALL \
+                SELECT * FROM (SELECT qso_id, field, value FROM pre.qso_extra \
+                               EXCEPT SELECT qso_id, field, value FROM main.qso_extra)\
+             ) d \
+             WHERE EXISTS (SELECT 1 FROM main.qso_records m WHERE m.id = d.qso_id) \
+               AND EXISTS (SELECT 1 FROM pre.qso_records p WHERE p.id = d.qso_id)")?);
+        changed.sort_unstable();
+        changed.dedup();
+    }
     Ok(Diff {
         added,
         changed,
@@ -312,13 +336,25 @@ pub fn export_post_migration_qsos(
     let stem = BackupManager::source_stem(db_path);
     let stamp = BackupManager::backup_timestamp();
     let mut written = Vec::with_capacity(by_journal.len());
+    // `10B.1a` (`A-HIGH-03`): różne dzienniki mogą dać tę samą bezpieczną część nazwy
+    // (`SP6/P` i `SP6_P`, wspólny 48-znakowy prefiks, `no_journal` obok `None`) — każdy plik
+    // dostaje własną nazwę (sufiks `_2`, `_3`, …), więc `rename` nigdy nie nadpisze ADIF
+    // innego dziennika ani pliku, który już jest w katalogu.
+    let mut used: BTreeSet<String> = BTreeSet::new();
     for (journal_id, qsos) in by_journal {
-        let name = format!(
-            "{stem}_after_v{}_to_v{}_{}_{stamp}.adi",
+        let base = format!(
+            "{stem}_after_v{}_to_v{}_{}_{stamp}",
             plan.copy.from,
             plan.copy.to,
             file_component(journal_id.as_deref())
         );
+        let mut name = format!("{base}.adi");
+        let mut n = 1u32;
+        while used.contains(&name) || out_dir.join(&name).exists() {
+            n += 1;
+            name = format!("{base}_{n}.adi");
+        }
+        used.insert(name.clone());
         let path = out_dir.join(&name);
         let tmp = out_dir.join(format!(".{name}.tmp"));
         let result = (|| -> std::io::Result<()> {

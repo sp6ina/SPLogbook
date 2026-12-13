@@ -295,3 +295,47 @@ fn v150_keyset_paging_survives_inserts_and_deletes_between_pages() {
         id: 1,
     };
 }
+
+/// `10B.1a` (`A-LOW-01` / `C-05`): `\0` i inne znaki sterujące w tekście wyszukiwania nie
+/// psują frazy FTS5 (wcześniej: niedomknięty cudzysłów → błąd SQLite), tekst jest ograniczony
+/// do `MAX_SEARCH_TEXT_CHARS`, a powtórzone pasma / emisje nie mnożą parametrów.
+#[test]
+fn a_low_01_control_characters_and_long_text_do_not_break_fts() {
+    use super::qso_store::{MAX_SEARCH_TEXT_CHARS, fts_phrase, sanitize_search_text};
+    let db = LogDatabase::open_in_memory().unwrap();
+    let id = db.insert_qso(&qso("SP6INA", "20261201", "1200")).unwrap();
+    assert_eq!(fts_phrase("SP6\0INA").as_deref(), Some("\"SP6INA\""));
+    assert_eq!(fts_phrase("\0\t\u{7}"), None);
+    assert_eq!(db.fts_match_ids("SP6\0INA").unwrap(), vec![id]);
+    for text in ["SP6\0INA", "abc\0def", "\0", "SP\0", "\u{1b}[31mSP6"] {
+        db.search_qsos_advanced(&text_filter(text))
+            .unwrap_or_else(|e| panic!("{text:?}: {e}"));
+    }
+    assert_eq!(
+        ids(&db.search_qsos_advanced(&text_filter("SP6\0INA")).unwrap()),
+        vec![id]
+    );
+    let long = "A".repeat(10 * MAX_SEARCH_TEXT_CHARS);
+    assert_eq!(
+        sanitize_search_text(&long).chars().count(),
+        MAX_SEARCH_TEXT_CHARS
+    );
+    assert_eq!(
+        ids(&db.search_qsos_advanced(&text_filter(&long)).unwrap()),
+        Vec::<i64>::new()
+    );
+
+    let repeated = AdvancedQsoFilter {
+        journal_id: Some("DEFAULT".into()),
+        bands: vec!["20m".into(); 50],
+        modes: vec!["CW".into(), "CW".into()],
+        ..Default::default()
+    };
+    let (conditions, values) = advanced_conditions(&repeated);
+    assert_eq!(
+        values.len(),
+        3,
+        "journal + one band + one mode: {conditions:?}"
+    );
+    assert_eq!(ids(&db.search_qsos_advanced(&repeated).unwrap()), vec![id]);
+}

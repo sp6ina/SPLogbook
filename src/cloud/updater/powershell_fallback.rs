@@ -215,6 +215,18 @@ function Test-HealthProof {
     try {
         $proofContent = Get-Content -LiteralPath $healthProofPath -Raw -Encoding UTF8
         $proofJson = ConvertFrom-Json -InputObject $proofContent
+        $proofFields = $proofJson.PSObject.Properties.Name
+        if (-not ($proofFields -contains 'proof_version') -or $proofJson.proof_version -ne 1) {
+            return $false
+        }
+        # D-10 (10B.1a, A-MED-06): kandydat musi obsługiwać schemat bazy, do którego bieżąca
+        # wersja już ją zmigrowała — jak natywne weryfikatory (health.rs, validate_schema_support).
+        if (-not ($proofFields -contains 'supported_schema_version') -or $null -eq $proofJson.supported_schema_version) {
+            return $false
+        }
+        if ([int64]$proofJson.supported_schema_version -lt [int64]$requiredSchema) {
+            return $false
+        }
         return ($proofJson.attempt_id -eq $attemptId -and $proofJson.target_version -eq $targetVer -and $proofJson.target_commit -eq $targetCommit)
     } catch {
         return $false
@@ -317,6 +329,15 @@ const SCRIPT_PRELUDE: &str = "Set-StrictMode -Version Latest\n\
                               $ErrorActionPreference = 'Stop'\n\
                               $ConfirmPreference = 'None'\n\n";
 
+/// Wymagany schemat bazy w `Test-HealthProof` (`10B.1a`, `A-MED-06`): schemat, który zna
+/// generująca skrypt (bieżąca) wersja — `LATEST_SCHEMA_VERSION`, jak w natywnych weryfikatorach.
+fn required_schema_line() -> String {
+    format!(
+        "$requiredSchema = {}\n",
+        crate::core::database::LATEST_SCHEMA_VERSION
+    )
+}
+
 /// Generuje utwardzony skrypt PowerShell wykonujący operację na podstawie pliku `WindowsHelperRequest`.
 pub fn generate_powershell_from_request_file(request_path: &Path) -> String {
     let req_str = request_path.to_string_lossy().replace('\'', "''");
@@ -331,7 +352,9 @@ pub fn generate_powershell_from_request_file(request_path: &Path) -> String {
          \n\
          $raw = Get-Content -LiteralPath $reqPath -Raw -Encoding UTF8\n\
          $req = ConvertFrom-Json -InputObject $raw\n\
-         {REQUEST_RUNNER_BODY}"
+         {schema}\
+         {REQUEST_RUNNER_BODY}",
+        schema = required_schema_line()
     )
 }
 
@@ -346,7 +369,9 @@ pub fn generate_powershell_from_request(req: &WindowsHelperRequest) -> String {
 {json_escaped}\n\
 '@\n\
          $req = ConvertFrom-Json -InputObject $raw\n\
-         {REQUEST_RUNNER_BODY}"
+         {schema}\
+         {REQUEST_RUNNER_BODY}",
+        schema = required_schema_line()
     )
 }
 
@@ -472,6 +497,39 @@ mod tests {
             !success_block.contains("Remove-Item -Recurse -Force -LiteralPath $rollback"),
             "Katalog .rollback musi być zachowany po sukcesie na potrzeby retencji"
         );
+    }
+
+    /// `10B.1a` (`A-MED-06`): oba generatory fallbacku przekazują wymagany schemat bazy, a
+    /// `Test-HealthProof` odrzuca (fail-closed) dowód bez `proof_version = 1` i bez
+    /// `supported_schema_version` albo z niższym schematem — przed porównaniem tożsamości.
+    #[test]
+    fn a_med_06_fallback_health_proof_requires_the_schema_and_proof_version() {
+        let required = format!(
+            "$requiredSchema = {}\n",
+            crate::core::database::LATEST_SCHEMA_VERSION
+        );
+        let runner = generate_powershell_from_request_file(Path::new("C:\\temp\\req.json"));
+        assert_eq!(runner.matches(&required).count(), 1, "{runner}");
+        let defined = runner.find(&required).unwrap();
+        let function = runner.find("function Test-HealthProof").unwrap();
+        assert!(
+            defined < function,
+            "the schema is defined before it is used"
+        );
+        let body = &runner[function..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        for needle in [
+            "$proofFields -contains 'proof_version'",
+            "$proofJson.proof_version -ne 1",
+            "$proofFields -contains 'supported_schema_version'",
+            "$null -eq $proofJson.supported_schema_version",
+            "[int64]$proofJson.supported_schema_version -lt [int64]$requiredSchema",
+        ] {
+            assert!(body.contains(needle), "`{needle}` missing in:\n{body}");
+        }
+        let schema_gate = body.find("supported_schema_version").unwrap();
+        let identity = body.find("$proofJson.attempt_id -eq $attemptId").unwrap();
+        assert!(schema_gate < identity, "fail-closed schema gate first");
     }
 
     #[test]

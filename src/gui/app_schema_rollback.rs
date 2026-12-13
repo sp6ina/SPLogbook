@@ -17,7 +17,9 @@
 use super::SpLogApp;
 use super::app_backup::backup_dir_for;
 use crate::cloud::updater::{InstallationCapabilities, InstallationType};
-use crate::core::backup::{BackupError, BackupManager, PreviousDatabase, RestoreOutcome};
+use crate::core::backup::{
+    BackupError, BackupManager, PreparedRestore, PreviousDatabase, RestoreOutcome,
+};
 use crate::core::database::LogDatabase;
 use crate::core::database::schema_rollback::{
     ExportedAdif, SchemaRollbackPlan, export_post_migration_qsos, plan_schema_rollback,
@@ -34,6 +36,22 @@ use std::sync::atomic::Ordering;
 #[must_use]
 pub(crate) fn rollback_is_automatic(installation: InstallationType) -> bool {
     InstallationCapabilities::for_installation_type(installation).supports_sp_logbook_rollback
+}
+
+/// Czy plan potwierdzony przez operatora nadal opisuje bazę (`10B.1a`, `A-MED-01`).
+///
+/// Plan jest liczony od nowa i porównywany w całości (dodane, zmienione, liczba usuniętych,
+/// kopia). Sama `qso_history` nie wystarcza jako odcisk: część zapisów (np. oznaczenia
+/// wysyłki, przeniesienie QSO usuniętego dziennika) zmienia `qso_records` bez wiersza historii.
+fn plan_is_current(db_path: &Path, plan: &SchemaRollbackPlan) -> Result<bool, BackupError> {
+    Ok(plan_schema_rollback(db_path)?.is_some_and(|fresh| fresh == *plan))
+}
+
+/// Powód przerwania powrotu przed podmianą pliku.
+enum Abort {
+    Failed(BackupError),
+    /// Baza zmieniła się po potwierdzeniu (`A-MED-01`).
+    PlanChanged,
 }
 
 fn adif_list(files: &[ExportedAdif], lang: Language) -> String {
@@ -96,6 +114,16 @@ impl SpLogApp {
         if !matches!(confirmed, rfd::MessageDialogResult::Yes) {
             return;
         }
+        // `10B.1a` (`A-MED-01`): usługi tła zapisywały w czasie modalnego okna. Ścieżka
+        // automatyczna sprawdza plan ponownie pod wstrzymanym `DbHandle` (ostatecznie);
+        // ręczna — tutaj, zanim zapisze bazę gotową dla poprzedniej wersji i ADIF.
+        if !automatic {
+            match plan_is_current(&self.paths.active_db_path, &plan) {
+                Ok(true) => {}
+                Ok(false) => return self.warn(Msg::new(key::UPDATE_ROLLBACK_PLAN_CHANGED)),
+                Err(e) => return self.fail(Msg::new(key::UPDATE_ROLLBACK_FAILED).arg("err", e)),
+            }
+        }
         if automatic {
             self.roll_back_schema_automatically(&plan);
         } else if let Some(body) = self.prepare_manual_schema_rollback(&plan, installation) {
@@ -143,6 +171,26 @@ impl SpLogApp {
     /// podmiana. Błąd przed podmianą zostawia bazę bez zmian; błąd podmiany przywraca
     /// poprzedni plik (`PreparedRestore::commit`) i ponownie go otwiera.
     pub(crate) fn roll_back_schema_automatically(&mut self, plan: &SchemaRollbackPlan) {
+        self.roll_back_schema_automatically_with(
+            plan,
+            PreparedRestore::commit,
+            LogDatabase::open_existing,
+        );
+    }
+
+    /// Jak [`Self::roll_back_schema_automatically`], z podmianą (`commit`) i ponownym
+    /// otwarciem bazy (`reopen`) podanymi z zewnątrz (testy ścieżek błędów).
+    ///
+    /// `10B.1a` (`A-HIGH-01`): nieudana podmiana i nieudane ponowne otwarcie pliku przechodzą
+    /// w jawny stan błędu bazy (`ReopenFailed`, jak przy przywracaniu kopii), a nie zostawiają
+    /// bazy zastępczej przy `LogStorage::File` (kopia ADIF przy zamknięciu nadpisałaby
+    /// rotację pustą bazą).
+    pub(crate) fn roll_back_schema_automatically_with<E: std::fmt::Display>(
+        &mut self,
+        plan: &SchemaRollbackPlan,
+        commit: impl FnOnce(PreparedRestore, &PreviousDatabase) -> Result<RestoreOutcome, BackupError>,
+        reopen: impl FnOnce(&Path) -> Result<LogDatabase, E>,
+    ) {
         let lang = self.gui.appearance.language;
         let db_path = self.paths.active_db_path.clone();
         let fail = |e: BackupError| Msg::new(key::UPDATE_ROLLBACK_FAILED).arg("err", e);
@@ -156,33 +204,47 @@ impl SpLogApp {
             Err(e) => return self.fail(fail(e)),
         };
         let out_dir = schema_rollback_dir(&db_path);
-        // Wynik i to, czy pracuje plik bazy (`false` = baza zastępcza po nieudanym wycofaniu).
+        // Wynik i błąd ponownego otwarcia pliku (`Some` = baza zastępcza po nieudanym wycofaniu).
         let swapped = self.with_log_slot(|db| {
+            // `10B.1a` (`A-MED-01`): pisarze wstrzymani — plan potwierdzony w modalnym oknie
+            // musi nadal opisywać bazę, inaczej QSO zapisane w trakcie okna przepadłyby.
+            match plan_is_current(&db_path, plan) {
+                Ok(true) => {}
+                Ok(false) => return (Err(Abort::PlanChanged), None),
+                Err(e) => return (Err(Abort::Failed(e)), None),
+            }
             let exported = match export_post_migration_qsos(db, &db_path, plan, &out_dir) {
                 Ok(exported) => exported,
-                Err(e) => return (Err(e), true),
+                Err(e) => return (Err(Abort::Failed(e)), None),
             };
             let placeholder = match LogDatabase::closed_placeholder() {
                 Ok(placeholder) => placeholder,
                 Err(e) => {
                     return (
-                        Err(BackupError::Restore(format!("Cannot close the log: {e}"))),
-                        true,
+                        Err(Abort::Failed(BackupError::Restore(format!(
+                            "Cannot close the log: {e}"
+                        )))),
+                        None,
                     );
                 }
             };
             drop(std::mem::replace(db, placeholder));
-            match prepared.commit(&previous) {
-                Ok(outcome) => (Ok((outcome, exported)), false),
+            match commit(prepared, &previous) {
+                Ok(outcome) => (Ok((outcome, exported)), None),
                 Err(e) => {
                     // Podmiana wycofana: poprzedni (zmigrowany) plik wraca do pracy.
-                    let reopened =
-                        LogDatabase::open_existing(&db_path).map(|file_db| *db = file_db);
-                    (Err(e), reopened.is_ok())
+                    let reopen_error = match reopen(&db_path) {
+                        Ok(file_db) => {
+                            *db = file_db;
+                            None
+                        }
+                        Err(open_error) => Some(open_error.to_string()),
+                    };
+                    (Err(Abort::Failed(e)), reopen_error)
                 }
             }
         });
-        let ((result, live), guard) = match swapped {
+        let ((result, reopen_error), guard) = match swapped {
             Ok(swapped) => swapped,
             Err(e) => return self.fail(Msg::new(key::UPDATE_ROLLBACK_FAILED).arg("err", e)),
         };
@@ -194,14 +256,33 @@ impl SpLogApp {
                 self.shutdown_log_workers();
                 done
             }
-            Err(e) => {
-                if live {
-                    super::app_backup::resume_after_swap(guard);
-                    self.resume_log_workers();
-                } else {
-                    guard.halt();
+            Err(abort) => {
+                match reopen_error {
+                    None => {
+                        super::app_backup::resume_after_swap(guard);
+                        self.resume_log_workers();
+                        match abort {
+                            Abort::Failed(e) => self.fail(fail(e)),
+                            Abort::PlanChanged => {
+                                log::warn!(
+                                    "D-10 rollback aborted: the log changed after the confirmation"
+                                );
+                                self.warn(Msg::new(key::UPDATE_ROLLBACK_PLAN_CHANGED));
+                            }
+                        }
+                    }
+                    Some(open_error) => {
+                        // Uchwyt wstrzymany do decyzji operatora (ponowna próba, wyjście
+                        // albo praca w RAM) — ta sama ścieżka co po nieudanym przywróceniu.
+                        guard.halt();
+                        let detail = match abort {
+                            Abort::Failed(e) => format!("{e}; {open_error}"),
+                            Abort::PlanChanged => open_error,
+                        };
+                        self.enter_log_reopen_failure(detail);
+                    }
                 }
-                return self.fail(fail(e));
+                return;
             }
         };
         let saved = match (&outcome, &previous) {

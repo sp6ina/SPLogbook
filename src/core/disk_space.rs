@@ -96,7 +96,17 @@ mod imp {
         if rc != 0 {
             return Err(std::io::Error::last_os_error());
         }
-        Ok(Some(buf.f_bavail.saturating_mul(buf.f_frsize)))
+        Ok(Some(
+            buf.f_bavail
+                .saturating_mul(block_unit(buf.f_frsize, buf.f_bsize)),
+        ))
+    }
+
+    /// Jednostka `f_bavail`: `f_frsize` (POSIX `statvfs`), a gdy system plików zgłasza 0 —
+    /// `f_bsize` (`10B.1a`, `A-LOW-03`; inaczej wolne miejsce wychodzi 0 B i migracja jest
+    /// fałszywie blokowana).
+    pub(super) fn block_unit(frsize: u64, bsize: u64) -> u64 {
+        if frsize > 0 { frsize } else { bsize }
     }
 }
 
@@ -115,6 +125,15 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `10B.1a` (`A-LOW-03`): `f_frsize == 0` nie zeruje wolnego miejsca.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_low_03_zero_fragment_size_falls_back_to_the_block_size() {
+        assert_eq!(imp::block_unit(4096, 65_536), 4096);
+        assert_eq!(imp::block_unit(0, 65_536), 65_536);
+        assert_eq!(imp::block_unit(0, 0), 0);
+    }
 
     #[test]
     fn v150_m12_free_space_of_a_temp_directory_is_measured_where_supported() {

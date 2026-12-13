@@ -190,3 +190,144 @@ fn v150_cat_report_file_name_and_os() {
     let os = os_description();
     assert!(os.contains(std::env::consts::ARCH), "{os}");
 }
+
+/// `10B.1a` (`C-01`): logowanie KNS nie wycieka przez komunikat błędu (`FrameLog::error`,
+/// `Last error:` z echa `##ID…` w `kenwood/lan.rs`) ani przez drugą ramkę `##ID` za krótką
+/// odpowiedzią `##ID0;`.
+#[test]
+fn c_01_kns_login_is_redacted_in_errors_and_after_a_short_answer() {
+    use crate::cat::frame_log::{KNS_ID_REDACTED, redact_kns_login};
+    assert_eq!(
+        redact_kns_login("##ID0;##ID000105admin04pass;".to_string()),
+        format!("##ID0;{KNS_ID_REDACTED}")
+    );
+    assert_eq!(
+        redact_kns_login("rx ##id1; tx ##Id00508admin12345678; ##ID;".to_string()),
+        format!("rx ##id1; tx {KNS_ID_REDACTED} ##ID;")
+    );
+    // Komunikat błędu bez `;` — do końca linii, następna linia zostaje.
+    assert_eq!(
+        redact_kns_login(
+            "unexpected Kenwood LAN login response: ##ID000105admin04pass\nnext".to_string()
+        ),
+        format!("unexpected Kenwood LAN login response: {KNS_ID_REDACTED}\nnext")
+    );
+    // Wiele krótkich odpowiedzi: bez rekursji, treść bez zmian.
+    let many = "##ID1;".repeat(100_000);
+    assert_eq!(redact_kns_login(many.clone()), many);
+
+    let registry = FrameLogRegistry::default();
+    registry.set_enabled(true);
+    let kns = RigId::new("ts890").unwrap();
+    registry
+        .log_for(&kns)
+        .error(|| "unexpected Kenwood LAN login response: ##ID000105admin04pass".to_string());
+    let frames = registry.snapshot();
+    assert!(
+        frames.rigs[0].entries[0].text.contains(KNS_ID_REDACTED),
+        "{:?}",
+        frames.rigs[0].entries
+    );
+    let report = redact_report(
+        "Last error: protocol error: ##ID0;##ID000105admin04pass;\n",
+        &redactor(),
+        &[],
+    );
+    for leak in ["admin", "04pass", "000105"] {
+        assert!(!report.contains(leak), "wyciek {leak:?}: {report}");
+    }
+}
+
+/// `10B.1a` (`C-02`): publiczne adresy po `:` doklejonym do słowa, IPv6 zakończone `::`
+/// i IPv4-mapped IPv6 z portem bez nawiasów nie wyciekają; adresy widoczne (O8), czasy,
+/// MAC i częstotliwości zostają.
+#[test]
+fn c_02_glued_trailing_and_mapped_addresses_are_redacted() {
+    let text = "peer:203.0.113.5 host:203.0.113.5:4532 error:203.0.113.5 dead:203.0.113.5 \
+                v6 2001:db8:1234:: end; mapped ::ffff:203.0.113.5:4992 x::ffff:203.0.113.6 \
+                ip:2001:db8::7 sentence 203.0.113.8: refused; \
+                keep peer:192.168.1.10:4532 ::ffff:192.168.1.1:4992 fe80::1 \
+                time 19:23:57.123 mac 00:1c:2d:3e:4f:5a freq 14.074000";
+    let out = redact_ip_addresses(text);
+    for leak in ["203.0.113", "2001:db8"] {
+        assert!(!out.contains(leak), "wyciek {leak:?}: {out}");
+    }
+    for kept in [
+        "peer:[HOST]",
+        "host:[HOST]:4532",
+        "mapped [HOST]:4992",
+        "sentence [HOST]: refused",
+        "keep peer:192.168.1.10:4532",
+        "::ffff:192.168.1.1:4992",
+        "fe80::1",
+        "time 19:23:57.123",
+        "mac 00:1c:2d:3e:4f:5a",
+        "freq 14.074000",
+    ] {
+        assert!(out.contains(kept), "brak {kept:?}: {out}");
+    }
+}
+
+/// `10B.1a` (`C-03`): nazwy z konfiguracji bez rozróżniania wielkości liter i po
+/// normalizacji (spacje, `[`/`]`), nazwy zapamiętane przez rejestr po zmianie konfiguracji
+/// oraz ogólne wzorce `scheme://host[:port]` i `fqdn:port` są redagowane; porty szeregowe,
+/// częstotliwości, znaki i miejsca w plikach źródłowych zostają.
+#[test]
+fn c_03_dns_names_are_redacted_case_insensitively_and_after_a_config_change() {
+    let text = "cannot connect to RADIO.example.COM:4532\n\
+                ws error: ws://shack.dyndns.org:40001/ closed; wss://k4\n\
+                old ERR: dial old-shack.duckdns.org:4992 refused; peer:remote.example.net:50001\n\
+                keep: localhost:4532 ws://localhost:50001 ws://192.168.1.5:50001 COM3 \
+                /dev/ttyUSB0 SP6INA/P 14.074000 panicked at src/cat/hub.rs:120:5 file log.txt:3";
+    let out = redact_report(text, &redactor(), &["  [radio.EXAMPLE.com]  ".to_string()]);
+    for leak in [
+        "radio.example",
+        "RADIO.example",
+        "shack.dyndns",
+        "old-shack",
+        "remote.example.net",
+        "//k4",
+    ] {
+        assert!(!out.contains(leak), "wyciek {leak:?}:\n{out}");
+    }
+    for kept in [
+        "[HOST]:4532",
+        "ws://[HOST]:40001/",
+        "localhost:4532",
+        "ws://localhost:50001",
+        "ws://192.168.1.5:50001",
+        "COM3",
+        "/dev/ttyUSB0",
+        "SP6INA/P",
+        "14.074000",
+        "src/cat/hub.rs:120:5",
+        "log.txt:3",
+    ] {
+        assert!(out.contains(kept), "brak {kept:?}:\n{out}");
+    }
+
+    // Host z poprzedniej konfiguracji (rejestr przeżywa restart środowiska CAT — O4).
+    let registry = FrameLogRegistry::default();
+    registry.set_enabled(true);
+    registry.remember_hidden_hosts(["myshack".to_string()]);
+    let rig = RigId::new("k4").unwrap();
+    registry
+        .log_for(&rig)
+        .error(|| "cannot resolve MyShack (no route)".to_string());
+    let frames = registry.snapshot();
+    let hub = crate::cat::hub::RigHub::new().snapshot();
+    let input = ReportInput {
+        identity: BuildIdentity::current(),
+        os: "Fedora".to_string(),
+        generated_utc: jiff::Timestamp::UNIX_EPOCH,
+        rigs: &[],
+        hub: &hub,
+        frames: &frames,
+    };
+    let report = build_report(&input, &redactor());
+    assert!(!report.to_ascii_lowercase().contains("myshack"), "{report}");
+    assert!(
+        report.contains("cannot resolve [HOST] (no route)"),
+        "{report}"
+    );
+}

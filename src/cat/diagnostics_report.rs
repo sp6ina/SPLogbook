@@ -83,14 +83,12 @@ pub fn build_report(input: &ReportInput<'_>, redactor: &Redactor) -> String {
     let _ = writeln!(raw, "TX arbiter: {}", input.hub.tx_state);
     let _ = writeln!(raw);
 
-    let mut hidden_hosts = Vec::new();
+    // `10B.1a` (`C-03`): hosty bieżącej konfiguracji i wszystkie zapamiętane przez rejestr
+    // buforów (bufor przeżywa zmianę konfiguracji — O4).
+    let mut hidden_hosts = configured_hidden_hosts(input.rigs);
+    hidden_hosts.extend(input.frames.hidden_hosts.iter().cloned());
     for rig in input.rigs {
-        let (backend, model, transport, host) = describe(&rig.backend);
-        if let Some(host) = host
-            && !host_is_visible(&host)
-        {
-            hidden_hosts.push(host);
-        }
+        let (backend, model, transport, _) = describe(&rig.backend);
         let _ = writeln!(raw, "== Rig {} ({})", rig.id, rig.display_name);
         let _ = writeln!(raw, "Backend: {backend}; model: {model}");
         let _ = writeln!(raw, "Transport: {transport}");
@@ -146,18 +144,154 @@ pub fn build_report(input: &ReportInput<'_>, redactor: &Redactor) -> String {
     redact_report(&raw, redactor, &hidden_hosts)
 }
 
+/// Hosty sieciowe z konfiguracji radiów, niewidoczne według polityki O8 (znormalizowane:
+/// bez spacji i nawiasów `[`/`]`). Rejestr buforów zapamiętuje je przy każdym starcie
+/// środowiska CAT (`10B.1a`, `C-03`).
+#[must_use]
+pub fn configured_hidden_hosts(rigs: &[RigConfig]) -> Vec<String> {
+    rigs.iter()
+        .filter_map(|rig| describe(&rig.backend).3)
+        .map(|host| normalize_host(&host).to_string())
+        .filter(|host| !host.is_empty() && !host_is_visible(host))
+        .collect()
+}
+
+fn normalize_host(host: &str) -> &str {
+    host.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim()
+}
+
 /// Redakcja D-18 całego tekstu raportu (kroki 1–4 z opisu modułu).
+///
+/// `10B.1a`: hosty z konfiguracji bez rozróżniania wielkości liter i po normalizacji
+/// (`C-03`), ogólne wzorce `scheme://host[:port]` i `fqdn:port` (`C-03`), logowanie KNS w
+/// całym tekście (`C-01`) i poprawiony parser adresów IP (`C-02`).
 #[must_use]
 pub fn redact_report(text: &str, redactor: &Redactor, hidden_hosts: &[String]) -> String {
-    let mut hosts: Vec<&String> = hidden_hosts.iter().filter(|h| !h.is_empty()).collect();
+    let mut hosts: Vec<&str> = hidden_hosts
+        .iter()
+        .map(|h| normalize_host(h))
+        .filter(|h| !h.is_empty())
+        .collect();
     hosts.sort_by_key(|h| std::cmp::Reverse(h.len()));
+    hosts.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     let mut out = text.to_string();
     for host in hosts {
-        out = out.replace(host.as_str(), HOST_PLACEHOLDER);
+        out = replace_ignore_ascii_case(&out, host, HOST_PLACEHOLDER);
     }
+    let out = crate::cat::frame_log::redact_kns_login(out);
     let out = redactor.redact(&out);
     let out = redact_keys(&out, REPORT_LOCATION_KEYS);
+    let out = redact_dns_names(&out);
     redact_ip_addresses(&out)
+}
+
+/// Zamiana wszystkich wystąpień `needle` bez rozróżniania wielkości liter ASCII (nazwy DNS).
+fn replace_ignore_ascii_case(haystack: &str, needle: &str, with: &str) -> String {
+    if needle.is_empty() {
+        return haystack.to_string();
+    }
+    // Małe litery ASCII mają tę samą długość bajtową — indeksy wspólne z oryginałem.
+    let lower = haystack.to_ascii_lowercase();
+    let needle = needle.to_ascii_lowercase();
+    let mut out = String::with_capacity(haystack.len());
+    let mut pos = 0;
+    while let Some(found) = lower[pos..].find(&needle) {
+        let start = pos + found;
+        out.push_str(&haystack[pos..start]);
+        out.push_str(with);
+        pos = start + needle.len();
+    }
+    out.push_str(&haystack[pos..]);
+    out
+}
+
+/// Rozszerzenia plików, które w `nazwa.roz:N` oznaczają miejsce w pliku (np. komunikat
+/// paniki `hub.rs:120`), a nie nazwę DNS z portem.
+const FILE_EXTENSIONS: &[&str] = &[
+    "rs", "toml", "json", "txt", "log", "adi", "adif", "adx", "db", "cfg", "ini", "xml", "csv",
+    "yaml", "yml", "md", "exe", "dll", "so", "py", "js", "html", "lock",
+];
+
+/// Ogólne wzorce nazw DNS w tekście raportu (`10B.1a`, `C-03`), także spoza konfiguracji
+/// (np. stara nazwa z bufora, nazwa z wykrywania FlexRadio, przekierowanie WebSocket):
+/// * `scheme://host[:port]` — host niebędący adresem IP ani `localhost` → [`HOST_PLACEHOLDER`];
+/// * `fqdn:port` — co najmniej dwie etykiety, ostatnia alfabetyczna (≥ 2 znaki, nie
+///   rozszerzenie pliku), port 1–5 cyfr, niepoprzedzone ścieżką ani słowem.
+///
+/// Porty szeregowe (`COM3`, `/dev/ttyUSB0`), częstotliwości (`14.074000`), czasy i znaki
+/// (`SP6INA/P`) nie pasują do żadnego wzorca. Adresy IP redaguje [`redact_ip_addresses`].
+#[must_use]
+pub fn redact_dns_names(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let is_label = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if !is_label(bytes[i]) || (i > 0 && (is_label(bytes[i - 1]) || bytes[i - 1] == b'.')) {
+            i += 1;
+            continue;
+        }
+        // Kandydat na nazwę: etykiety rozdzielone kropkami.
+        let mut end = i;
+        while end < bytes.len() && (is_label(bytes[end]) || bytes[end] == b'.') {
+            end += 1;
+        }
+        let name = text[i..end].trim_end_matches('.');
+        let name_end = i + name.len();
+        let after_scheme = text[..i].ends_with("://");
+        let prefix = if i > 0 { bytes[i - 1] } else { b' ' };
+        let port_len = bytes[name_end..].strip_prefix(b":").map_or(0, |rest| {
+            rest.iter().take_while(|b| b.is_ascii_digit()).count()
+        });
+        let has_port = (1..=5).contains(&port_len)
+            && !bytes
+                .get(name_end + 1 + port_len)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'.');
+        let hide = if after_scheme {
+            is_dns_name(name, false)
+        } else {
+            has_port && !matches!(prefix, b'/' | b'\\' | b'_') && is_dns_name(name, true)
+        };
+        if hide {
+            out.push_str(&text[copied..i]);
+            out.push_str(HOST_PLACEHOLDER);
+            copied = name_end;
+        }
+        i = end.max(i + 1);
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// Czy `name` jest nazwą DNS do ukrycia (nie IP, nie `localhost`). `need_fqdn`: co najmniej
+/// dwie etykiety, ostatnia alfabetyczna (≥ 2 znaki) i niebędąca rozszerzeniem pliku.
+fn is_dns_name(name: &str, need_fqdn: bool) -> bool {
+    if name.is_empty() || name.eq_ignore_ascii_case("localhost") || name.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    let labels: Vec<&str> = name.split('.').collect();
+    if labels
+        .iter()
+        .any(|l| l.is_empty() || l.starts_with('-') || l.ends_with('-'))
+    {
+        return false;
+    }
+    if !need_fqdn {
+        // Host w URL-u: wystarczy, że to nie jest sam numer (np. część adresu IP).
+        return !name.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    }
+    let Some(tld) = labels.last().filter(|_| labels.len() >= 2) else {
+        return false;
+    };
+    tld.len() >= 2
+        && tld.bytes().all(|b| b.is_ascii_alphabetic())
+        && !FILE_EXTENSIONS
+            .iter()
+            .any(|ext| tld.eq_ignore_ascii_case(ext))
 }
 
 /// Backend, model, opis transportu i (dla sieci) host z konfiguracji radia.
@@ -214,7 +348,7 @@ fn describe(config: &RigBackendConfig) -> (&'static str, String, String, Option<
 /// widoczny, każda inna nazwa (DNS) ukryta.
 #[must_use]
 pub fn host_is_visible(host: &str) -> bool {
-    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let host = normalize_host(host);
     if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
@@ -263,32 +397,71 @@ pub fn redact_ip_addresses(text: &str) -> String {
             .chars()
             .next_back()
             .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
-        out.push_str(&if glued {
-            token.to_string()
-        } else {
-            redact_address_token(token)
-        });
+        redact_address_run(token, glued, &mut out);
         rest = &tail[end..];
     }
     out.push_str(rest);
     out
 }
 
-fn redact_address_token(token: &str) -> String {
-    let trimmed = token.trim_end_matches(['.', ':']);
-    let suffix = &token[trimmed.len()..];
-    if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        return format!("{}{suffix}", hidden_or(trimmed, ip));
+/// Ciąg znaków adresowych (`[0-9a-fA-F.:]`). `10B.1a` (`C-02`): gdy całość nie jest
+/// adresem (albo jest doklejona do słowa, np. `peer:203.0.113.5`, `host:203.0.113.5:4532`),
+/// pojedynczy `:` dzieli ciąg — część za nim jest oceniana jak samodzielny token; `::`
+/// rozpoczyna adres IPv6 (`x::ffff:203.0.113.5`). Pętla bez rekursji.
+fn redact_address_run(token: &str, glued: bool, out: &mut String) {
+    let mut rest = token;
+    let mut glued = glued;
+    loop {
+        if !glued && let Some(rendered) = address_token(rest) {
+            out.push_str(&rendered);
+            return;
+        }
+        let Some(colon) = rest.find(':') else {
+            out.push_str(rest);
+            return;
+        };
+        if rest[colon + 1..].starts_with(':') {
+            out.push_str(&rest[..colon]);
+            let ipv6 = &rest[colon..];
+            match address_token(ipv6) {
+                Some(rendered) if colon > 0 || glued => out.push_str(&rendered),
+                _ => out.push_str(ipv6),
+            }
+            return;
+        }
+        out.push_str(&rest[..=colon]);
+        rest = &rest[colon + 1..];
+        glued = false;
     }
-    // `a.b.c.d:port`
+}
+
+/// Token adresu: `Some` z treścią po redakcji (adres widoczny zostaje), `None` — to nie
+/// adres IP. `10B.1a` (`C-02`): najpierw cały token (`2001:db8:1234::` nie traci `::`),
+/// potem bez końcowych `.` i pojedynczego `:`, na końcu `adres:port` z dowolnym adresem
+/// (`203.0.113.5:4532`, `::ffff:203.0.113.5:4992`).
+fn address_token(token: &str) -> Option<String> {
+    if let Ok(ip) = token.parse::<IpAddr>() {
+        return Some(hidden_or(token, ip).to_string());
+    }
+    let mut trimmed = token.trim_end_matches('.');
+    if trimmed.ends_with(':') && !trimmed.ends_with("::") {
+        trimmed = trimmed[..trimmed.len() - 1].trim_end_matches('.');
+    }
+    let suffix = &token[trimmed.len()..];
+    if trimmed.len() < token.len()
+        && let Ok(ip) = trimmed.parse::<IpAddr>()
+    {
+        return Some(format!("{}{suffix}", hidden_or(trimmed, ip)));
+    }
     if let Some((host, port)) = trimmed.rsplit_once(':')
         && !port.is_empty()
+        && port.len() <= 5
         && port.chars().all(|c| c.is_ascii_digit())
-        && let Ok(ip) = host.parse::<Ipv4Addr>()
+        && let Ok(ip) = host.parse::<IpAddr>()
     {
-        return format!("{}:{port}{suffix}", hidden_or(host, IpAddr::V4(ip)));
+        return Some(format!("{}:{port}{suffix}", hidden_or(host, ip)));
     }
-    token.to_string()
+    None
 }
 
 fn hidden_or(text: &str, ip: IpAddr) -> &str {

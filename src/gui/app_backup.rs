@@ -480,7 +480,7 @@ impl SpLogApp {
 
     /// Ponowne otwarcie bazy zawiodło: blokujący modal z wyborem, a baza zastępcza odrzuca
     /// każdy zapis do czasu decyzji operatora (B-05).
-    fn enter_log_reopen_failure(&mut self, error: String) {
+    pub(super) fn enter_log_reopen_failure(&mut self, error: String) {
         log::error!("the log database could not be reopened: {error}");
         self.runtime.backup.storage = LogStorage::ReopenFailed { error };
         self.reload_replaced_log();

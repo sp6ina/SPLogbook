@@ -32,6 +32,10 @@ pub const HISTORY_KEEP_ROWS: i64 = 20_000;
 pub const HISTORY_KEEP_SECS: i64 = 180 * 86_400;
 /// Wiersze usuwane jednym poleceniem przycinania (porcja po `seq`).
 pub const HISTORY_PRUNE_CHUNK: i64 = 2_000;
+/// Budżet produkcyjnego przycinania `qso_history` przy zamknięciu uchwytu bazy
+/// (`10B.1a`, `A-HIGH-02`) — mieści się w limicie zamknięcia `DB_SHUTDOWN_TIMEOUT` (2 s);
+/// nieprzycięta reszta zostaje na kolejne zamknięcie.
+pub const HISTORY_PRUNE_CLOSE_BUDGET: Duration = Duration::from_millis(100);
 
 /// Zmiana jednego rekordu.
 #[derive(Debug, Clone, PartialEq)]
@@ -210,6 +214,10 @@ impl DeltaHub {
     }
 
     /// Publikuje zatwierdzoną deltę.
+    ///
+    /// `10B.1a` (`A-MED-03`): panika odbiorcy jest przechwytywana i logowana — nie zabija
+    /// wątku `db-writer` (ani wątku GUI publikującego własny zapis) i nie odbiera delty
+    /// pozostałym odbiorcom.
     pub fn publish(&self, delta: QsoDelta) {
         let delta = Arc::new(delta);
         let sinks = self
@@ -218,7 +226,16 @@ impl DeltaHub {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         for sink in sinks {
-            sink.deliver(&delta);
+            let delivered =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink.deliver(&delta)));
+            if let Err(payload) = delivered {
+                let detail = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown panic".to_string());
+                log::error!("a QSO delta sink panicked (seq {}): {detail}", delta.seq());
+            }
         }
     }
 }
@@ -427,11 +444,24 @@ impl LogDatabase {
 
     /// Wykonuje `f` z pochodzeniem zapisów `origin` w `qso_history` (`gui`, `api`, `sync`,
     /// `import`, `qsl`, `undo`, …).
+    ///
+    /// `10B.1a` (`A-LOW-03`): poprzednie pochodzenie przywraca strażnik `Drop`, także gdy `f`
+    /// spanikuje (panikę przechwytuje `DbHandle`, a połączenie pracuje dalej).
     pub fn with_origin<T>(&self, origin: &'static str, f: impl FnOnce(&Self) -> T) -> T {
-        let previous = self.history_origin.replace(origin);
-        let out = f(self);
-        self.history_origin.set(previous);
-        out
+        struct Restore<'a> {
+            cell: &'a std::cell::Cell<&'static str>,
+            previous: &'static str,
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.cell.set(self.previous);
+            }
+        }
+        let _restore = Restore {
+            cell: &self.history_origin,
+            previous: self.history_origin.replace(origin),
+        };
+        f(self)
     }
 
     pub(crate) fn begin_changeset(&self, conn: &Connection) -> Result<Changeset> {
@@ -619,6 +649,32 @@ impl LogDatabase {
             }
         }
         Ok(removed)
+    }
+
+    /// Produkcyjna retencja `qso_history` (O9) przy zamknięciu połączenia piszącego
+    /// (`10B.1a`, `A-HIGH-02`): [`HISTORY_KEEP_ROWS`] / [`HISTORY_KEEP_SECS`] w budżecie
+    /// [`HISTORY_PRUNE_CLOSE_BUDGET`]. Pomija bazę w RAM i połączenia `query_only` (baza
+    /// zastępcza). Zwraca liczbę usuniętych wierszy (0 przy błędzie, który jest logowany).
+    pub(crate) fn prune_history_before_close(&self) -> usize {
+        if self.file_path().is_none() || self.is_query_only() {
+            return 0;
+        }
+        match self.prune_history(
+            HISTORY_KEEP_ROWS,
+            HISTORY_KEEP_SECS,
+            HISTORY_PRUNE_CLOSE_BUDGET,
+        ) {
+            Ok(removed) => {
+                if removed > 0 {
+                    log::info!("qso_history retention: {removed} rows pruned before close");
+                }
+                removed
+            }
+            Err(e) => {
+                log::warn!("qso_history retention before close: {e}");
+                0
+            }
+        }
     }
 
     /// Ostatnie `id` w `qso_records` (początek zakresu importu partią).

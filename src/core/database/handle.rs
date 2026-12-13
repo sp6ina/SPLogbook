@@ -171,6 +171,10 @@ struct State {
     reader_path: Option<PathBuf>,
     /// Pula działa w bieżącym pokoleniu (po podmianie pliku powstaje od nowa).
     readers_open: bool,
+    /// Pokolenie puli (`10B.1a`, `A-MED-04`): rośnie przy każdym zamknięciu puli; wątek
+    /// czytelnika starszego pokolenia (np. zajęty w chwili przerwanej podmiany pliku) kończy
+    /// pracę zamiast działać obok nowej puli.
+    reader_generation: u64,
     writer_thread: Option<JoinHandle<()>>,
     reader_threads: Vec<JoinHandle<()>>,
 }
@@ -215,6 +219,12 @@ impl Shared {
         self.idle.notify_all();
     }
 
+    /// Strażnik zakończenia zadania (`10B.1a`, `A-MED-03`): `in_flight` maleje i `idle` budzi
+    /// czekających także wtedy, gdy zadanie spanikuje poza `catch_unwind`.
+    fn job_guard(self: &Arc<Self>) -> JobGuard<'_> {
+        JobGuard { shared: self }
+    }
+
     /// Ustawia tryb i odrzuca zadania z kolejek; zwraca odrzucone zadania i uchwyty puli
     /// (do wykonania i dołączenia poza blokadą).
     fn drain(state: &mut State, mode: DbMode) -> (Vec<Job>, Vec<JoinHandle<()>>) {
@@ -222,6 +232,7 @@ impl Shared {
         let mut rejected: Vec<Job> = state.writer_jobs.drain(..).collect();
         rejected.extend(state.reader_jobs.drain(..));
         state.readers_open = false;
+        state.reader_generation = state.reader_generation.wrapping_add(1);
         (rejected, std::mem::take(&mut state.reader_threads))
     }
 
@@ -243,6 +254,25 @@ impl Shared {
                 .0;
         }
         (state, true)
+    }
+}
+
+struct JobGuard<'a> {
+    shared: &'a Arc<Shared>,
+}
+
+impl Drop for JobGuard<'_> {
+    fn drop(&mut self) {
+        self.shared.finish_job();
+    }
+}
+
+/// Wykonuje zadanie wątku bazy; panika poza `catch_unwind` zadania (np. w odpowiedzi) jest
+/// logowana, a wątek pracuje dalej (`10B.1a`, `A-MED-03`). Wywołujący dostaje wtedy
+/// rozłączony kanał odpowiedzi (`DbError::Closed`).
+fn run_job(job: Job, exec: Exec<'_>) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| job(exec))) {
+        log::error!("log database job panicked: {}", panic_text(&*payload));
     }
 }
 
@@ -415,19 +445,22 @@ fn writer_loop(shared: &Arc<Shared>) {
             }
         };
         shared.space.notify_all();
-        job(Exec::Writer(shared.writer.as_ref()));
-        shared.finish_job();
+        let _done = shared.job_guard();
+        run_job(job, Exec::Writer(shared.writer.as_ref()));
     }
 }
 
-fn reader_loop(shared: &Arc<Shared>) {
+fn reader_loop(shared: &Arc<Shared>, generation: u64) {
     IN_DB_WORKER.with(|flag| flag.set(true));
     let mut conn: Option<LogDatabase> = None;
     loop {
         let (job, path) = {
             let mut state = shared.lock();
             loop {
-                if !state.readers_open || state.mode == DbMode::Closed {
+                if !state.readers_open
+                    || state.reader_generation != generation
+                    || state.mode == DbMode::Closed
+                {
                     return;
                 }
                 if let Some(job) = state.reader_jobs.pop_front() {
@@ -441,25 +474,23 @@ fn reader_loop(shared: &Arc<Shared>) {
             }
         };
         shared.space.notify_all();
+        let _done = shared.job_guard();
         if conn.is_none() {
             match path.as_deref().map(LogDatabase::open_reader) {
                 Some(Ok(opened)) => conn = Some(opened),
                 Some(Err(e)) => {
-                    job(Exec::Reader(Err(DbError::Sqlite(e))));
-                    shared.finish_job();
+                    run_job(job, Exec::Reader(Err(DbError::Sqlite(e))));
                     continue;
                 }
                 None => {
-                    job(Exec::Reject(DbError::Suspended));
-                    shared.finish_job();
+                    run_job(job, Exec::Reject(DbError::Suspended));
                     continue;
                 }
             }
         }
         if let Some(db) = conn.as_ref() {
-            job(Exec::Reader(Ok(db)));
+            run_job(job, Exec::Reader(Ok(db)));
         }
-        shared.finish_job();
     }
 }
 
@@ -494,6 +525,20 @@ fn shutdown_shared(shared: &Arc<Shared>, timeout: Duration) -> bool {
     }
     for thread in threads {
         let _ = thread.join();
+    }
+    // `10B.1a` (`A-HIGH-02`): produkcyjna retencja `qso_history` (O9) na połączeniu piszącym
+    // w budżecie `HISTORY_PRUNE_CLOSE_BUDGET` (mieści się w `DB_SHUTDOWN_TIMEOUT`); zajęte
+    // połączenie jest pomijane zamiast czekania, jak przy `PRAGMA optimize`.
+    match shared.writer.try_lock() {
+        Ok(db) => {
+            db.prune_history_before_close();
+        }
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+            poisoned.into_inner().prune_history_before_close();
+        }
+        Err(std::sync::TryLockError::WouldBlock) => {
+            log::warn!("log database shutdown: the writer is busy, history retention skipped");
+        }
     }
     // O12: ograniczony `PRAGMA optimize` na połączeniu piszącym (nigdy na `query_only`); zajęte
     // połączenie (GUI w trakcie operacji) jest pomijane zamiast czekania.
@@ -555,6 +600,7 @@ impl DbHandle {
                 in_flight: 0,
                 reader_path,
                 readers_open: false,
+                reader_generation: 0,
                 writer_thread: None,
                 reader_threads: Vec::new(),
             }),
@@ -639,7 +685,14 @@ impl DbHandle {
     }
 
     fn ensure_writer(&self, state: &mut State) -> DbResult<()> {
-        if state.writer_thread.is_none() {
+        // `10B.1a` (`A-MED-03`): zakończony wątek pisarza (nie powinien się zdarzyć — zadania
+        // i odbiorcy delt są pod `catch_unwind`) jest zastępowany nowym zamiast kolejki bez
+        // konsumenta.
+        if state
+            .writer_thread
+            .as_ref()
+            .is_none_or(JoinHandle::is_finished)
+        {
             let shared = Arc::clone(&self.shared);
             let thread = std::thread::Builder::new()
                 .name(DB_WRITER_THREAD_NAME.to_string())
@@ -652,19 +705,39 @@ impl DbHandle {
         Ok(())
     }
 
+    /// Uruchamia pulę czytelników bieżącego pokolenia. `10B.1a` (`A-MED-04`): `readers_open`
+    /// staje się `true` dopiero po uruchomieniu co najmniej jednego wątku (nowe wątki czekają
+    /// na blokadę stanu trzymaną przez wywołującego); bez żadnego wątku pula zostaje zamknięta
+    /// i odczyt dostaje błąd zamiast kolejki bez konsumenta.
     fn ensure_readers(&self, state: &mut State) -> DbResult<()> {
         if state.readers_open {
             return Ok(());
         }
-        state.readers_open = true;
+        // Uchwyty zakończonych wątków poprzednich pokoleń nie są już potrzebne.
+        state.reader_threads.retain(|t| !t.is_finished());
+        let generation = state.reader_generation;
+        let mut started = 0usize;
+        let mut last_error = None;
         for n in 0..DB_READER_CONNECTIONS {
             let shared = Arc::clone(&self.shared);
-            let thread = std::thread::Builder::new()
-                .name(format!("{DB_READER_THREAD_PREFIX}{n}"))
-                .spawn(move || reader_loop(&shared))
-                .map_err(|e| DbError::Panicked(format!("cannot start a database reader: {e}")))?;
-            state.reader_threads.push(thread);
+            match spawn_reader(n, move || reader_loop(&shared, generation)) {
+                Ok(thread) => {
+                    state.reader_threads.push(thread);
+                    started += 1;
+                }
+                Err(e) => {
+                    log::error!("cannot start database reader {n}: {e}");
+                    last_error = Some(e);
+                }
+            }
         }
+        if started == 0 {
+            let detail = last_error.map_or_else(|| "no reader".to_string(), |e| e.to_string());
+            return Err(DbError::Panicked(format!(
+                "cannot start a database reader: {detail}"
+            )));
+        }
+        state.readers_open = true;
         Ok(())
     }
 
@@ -849,6 +922,28 @@ impl DbHandle {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Testy (`A-MED-04`): wymuszony błąd uruchomienia wątku czytelnika w tym wątku.
+    static FAIL_READER_SPAWN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Testy (`A-MED-04`): od teraz uruchamianie czytelników w bieżącym wątku zawodzi (`true`).
+#[cfg(test)]
+pub(crate) fn fail_reader_spawn_for_tests(fail: bool) {
+    FAIL_READER_SPAWN.with(|flag| flag.set(fail));
+}
+
+fn spawn_reader(n: usize, body: impl FnOnce() + Send + 'static) -> std::io::Result<JoinHandle<()>> {
+    #[cfg(test)]
+    if FAIL_READER_SPAWN.with(Cell::get) {
+        return Err(std::io::Error::other("injected reader spawn failure"));
+    }
+    std::thread::Builder::new()
+        .name(format!("{DB_READER_THREAD_PREFIX}{n}"))
+        .spawn(body)
+}
+
 fn resume_shared(shared: &Arc<Shared>) -> DbResult<()> {
     let path = shared.reader_path();
     let mut state = shared.lock();
@@ -859,6 +954,7 @@ fn resume_shared(shared: &Arc<Shared>) -> DbResult<()> {
             state.mode = DbMode::Running;
             state.reader_path = path;
             state.readers_open = false;
+            state.reader_generation = state.reader_generation.wrapping_add(1);
             Ok(())
         }
     }

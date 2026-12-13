@@ -184,11 +184,24 @@ pub fn validate_cqwpx_serial_policy(
             0
         };
         let prev_serial = &mut prev_serials[slot];
-        let serial_val = if let Some(ref s) = qso.stx_string {
-            s.trim().parse::<u32>().ok()
-        } else {
-            qso.stx
+        // `10B.1a` (`C-08`): nienumeryczny `stx_string` i numer 0 to błąd (numeracja od 001),
+        // a nie rekord cicho pominięty w kontroli kolejności.
+        let serial_val = match qso.stx_string.as_deref().map(str::trim) {
+            Some(text) if !text.is_empty() => Some(text.parse::<u32>().map_err(|_| {
+                ContestError::InvalidSerialNumber(format!(
+                    "{}: serial number '{}' is not a number",
+                    qso.callsign.trim(),
+                    text.escape_debug()
+                ))
+            })?),
+            _ => qso.stx,
         };
+        if serial_val == Some(0) {
+            return Err(ContestError::InvalidSerialNumber(format!(
+                "{}: serial number 0 (CQ WPX serials start at 001)",
+                qso.callsign.trim()
+            )));
+        }
 
         if let Some(ser) = serial_val {
             if let Some(prev) = *prev_serial
@@ -332,6 +345,32 @@ fn checked_exchange(raw: &str, his_call: &str, side: &str) -> Result<String, Con
     }
 }
 
+/// Znak w wierszu `QSO:` / nagłówku (`10B.1a`, `C-06`): 1..=13 bajtów, wyłącznie drukowalne
+/// ASCII bez białych znaków (`0x21..=0x7E`) — CR/LF/TAB/spacja łamałyby kolumny i strukturę
+/// pliku (np. `SP1\nEND-OF-LOG`).
+fn is_cabrillo_call(call: &str) -> bool {
+    (1..=13).contains(&call.len()) && call.bytes().all(|b| (0x21..=0x7E).contains(&b))
+}
+
+/// Pole nagłówka Cabrillo bez znaków sterujących (`10B.1a`, `C-06`, fail-closed): CR/LF
+/// wstrzyknęłyby własne wiersze (`END-OF-LOG:`, `QSO:`). `breaks_allowed` — pole dzielone na
+/// słowa (`SOAPBOX`, `OPERATORS`), w którym CR/LF/TAB są tylko separatorami słów.
+fn check_header_text(tag: &str, value: &str, breaks_allowed: bool) -> Result<(), ContestError> {
+    let bad = value
+        .chars()
+        .any(|c| c.is_control() && !(breaks_allowed && c.is_whitespace()));
+    if bad {
+        return Err(ContestError::InvalidContestExchange {
+            contest: "Cabrillo",
+            detail: format!(
+                "{tag}: '{}' must not contain control characters (CR, LF, TAB)",
+                value.escape_debug()
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Pola wiersza `QSO:` po walidacji.
 struct QsoLine {
     freq: String,
@@ -355,17 +394,23 @@ fn qso_line(
     his_exch: &str,
 ) -> Result<QsoLine, ContestError> {
     let my_call = my_callsign.trim();
-    if my_call.is_empty() || my_call.len() > 13 {
+    if !is_cabrillo_call(my_call) {
         return Err(ContestError::InvalidContestExchange {
             contest: "Cabrillo",
-            detail: format!("station callsign '{my_call}' must be 1..=13 characters"),
+            detail: format!(
+                "station callsign '{}' must be 1..=13 printable ASCII characters without spaces",
+                my_call.escape_debug()
+            ),
         });
     }
     let his_call = qso.callsign.trim();
-    if his_call.is_empty() || his_call.len() > 13 {
+    if !is_cabrillo_call(his_call) {
         return Err(ContestError::InvalidContestExchange {
             contest: "Cabrillo",
-            detail: format!("worked callsign '{his_call}' must be 1..=13 characters"),
+            detail: format!(
+                "worked callsign '{}' must be 1..=13 printable ASCII characters without spaces",
+                his_call.escape_debug()
+            ),
         });
     }
     let my_exch = checked_exchange(my_exch, his_call, "sent")?;
@@ -711,6 +756,20 @@ pub fn build(input: &CabrilloInput) -> Result<String, ContestError> {
             "CONTEST: {contest_name}"
         )));
     }
+    // `10B.1a` (`C-06`): pola nagłówka bez znaków sterujących, znak stacji jak w `QSO:`.
+    check_header_text("CALLSIGN", input.callsign, false)?;
+    if !is_cabrillo_call(input.callsign.trim()) {
+        return Err(ContestError::InvalidContestExchange {
+            contest: "Cabrillo",
+            detail: format!(
+                "CALLSIGN: '{}' must be 1..=13 printable ASCII characters without spaces",
+                input.callsign.escape_debug()
+            ),
+        });
+    }
+    check_header_text("NAME", input.operator, false)?;
+    check_header_text("ADDRESS", input.city, false)?;
+    check_header_text("ADDRESS", input.country, false)?;
     let tx_category = input
         .transmitter_category
         .unwrap_or(CabrilloTransmitterCategory::One);
@@ -835,12 +894,26 @@ pub fn build_contest_log(log: &CabrilloLog) -> Result<String, ContestError> {
     use crate::core::contest_session::allowed;
     let c = log.categories;
     check_category("CATEGORY-OPERATOR", &c.operator, allowed::OPERATOR)?;
+    // `10B.1a` (`C-09`): nadajnik ściśle według WWROF (jak operator) — bez aliasów `parse`
+    // (`SINGLE`, `MULTI-TWO`, `MULTI-MULTI`).
+    check_category("CATEGORY-TRANSMITTER", &c.transmitter, allowed::TRANSMITTER)?;
     let transmitter = CabrilloTransmitterCategory::parse(&c.transmitter).ok_or_else(|| {
         ContestError::UnsupportedContestCategory(format!("CATEGORY-TRANSMITTER: {}", c.transmitter))
     })?;
     let operator = CabrilloOperatorCategory::parse(&c.operator).ok_or_else(|| {
         ContestError::UnsupportedContestCategory(format!("CATEGORY-OPERATOR: {}", c.operator))
     })?;
+    if (operator, transmitter)
+        == (
+            CabrilloOperatorCategory::SingleOp,
+            CabrilloTransmitterCategory::Two,
+        )
+    {
+        return Err(ContestError::UnsupportedContestCategory(format!(
+            "CATEGORY-TRANSMITTER: {} contradicts CATEGORY-OPERATOR: {}",
+            c.transmitter, c.operator
+        )));
+    }
     check_category("CATEGORY-POWER", &c.power, allowed::POWER)?;
     check_category("CATEGORY-BAND", &c.band, allowed::BAND)?;
     check_category("CATEGORY-MODE", &c.mode, allowed::MODE)?;
@@ -859,11 +932,34 @@ pub fn build_contest_log(log: &CabrilloLog) -> Result<String, ContestError> {
         )));
     }
 
+    // `10B.1a` (`C-06`): pola nagłówka bez znaków sterujących (fail-closed, przed zapisem).
+    let callsign = log.callsign.trim().to_ascii_uppercase();
+    check_header_text("CALLSIGN", log.callsign, false)?;
+    if !is_cabrillo_call(&callsign) {
+        return Err(ContestError::InvalidContestExchange {
+            contest: "Cabrillo",
+            detail: format!(
+                "CALLSIGN: '{}' must be 1..=13 printable ASCII characters without spaces",
+                callsign.escape_debug()
+            ),
+        });
+    }
+    check_header_text("CREATED-BY", log.created_by, false)?;
+    check_header_text("LOCATION", &c.location, false)?;
+    check_header_text("CLUB", &c.club, false)?;
+    check_header_text("NAME", log.name, false)?;
+    for line in log.address {
+        check_header_text("ADDRESS", line, false)?;
+    }
+    check_header_text("EMAIL", log.email, false)?;
+    check_header_text("GRID-LOCATOR", log.grid_locator, false)?;
+    check_header_text("OPERATORS", &c.operators, true)?;
+    check_header_text("SOAPBOX", &c.soapbox, true)?;
+
     let mut out = String::new();
     out.push_str("START-OF-LOG: 3.0\n");
     let _ = writeln!(out, "CREATED-BY: {}", log.created_by);
     let _ = writeln!(out, "CONTEST: {contest_id}");
-    let callsign = log.callsign.trim().to_ascii_uppercase();
     let _ = writeln!(out, "CALLSIGN: {callsign}");
     if !c.location.trim().is_empty() {
         let _ = writeln!(out, "LOCATION: {}", c.location.trim());
@@ -2231,6 +2327,188 @@ mod tests {
             validate_cqwpx_serial_policy(CabrilloTransmitterCategory::Two, &out_of_range),
             Err(ContestError::InvalidSerialNumber(_))
         ));
+    }
+    fn c_06_input<'a>(
+        qsos: &'a [QsoRecord],
+        callsign: &'a str,
+        name: &'a str,
+    ) -> CabrilloInput<'a> {
+        CabrilloInput {
+            contest_name: "SP DX Contest",
+            callsign,
+            operator: name,
+            city: "Wroclaw",
+            country: "Poland",
+            claimed_score: 1,
+            qsos,
+            transmitter_category: None,
+            operator_category: None,
+        }
+    }
+
+    /// `10B.1a` (`C-06`): znak stacji i korespondenta tylko z drukowalnego ASCII bez białych
+    /// znaków, a pola nagłówka bez znaków sterujących — CR/LF nie wstrzykną `END-OF-LOG:` ani
+    /// dodatkowego `QSO:` (fail-closed w `build` i `build_contest_log`).
+    #[test]
+    fn c_06_control_characters_cannot_inject_cabrillo_lines() {
+        let good = vec![sample_qso("K1ABC", "20m", "CW", "599", "599")];
+        assert!(build(&c_06_input(&good, "SP6INA", "Mariusz")).is_ok());
+        for his in [
+            "SP1\nEND-OF-LOG",
+            "SP1 ABC",
+            "SP1\tABC",
+            "SP1\rX",
+            "SP\u{7f}1",
+        ] {
+            let qsos = vec![sample_qso(his, "20m", "CW", "599", "599")];
+            let err = build(&c_06_input(&qsos, "SP6INA", "Mariusz")).unwrap_err();
+            assert!(
+                err.to_string().contains("printable ASCII"),
+                "{his:?}: {err}"
+            );
+        }
+        for (call, name) in [
+            ("SP6\nINA", "Mariusz"),
+            ("SP6 INA", "Mariusz"),
+            (
+                "SP6INA",
+                "Mariusz\r\nQSO: 14000 CW 2026-04-04 1200 X 599 1 Y 599 1",
+            ),
+            ("SP6INA", "Tab\tName"),
+        ] {
+            assert!(
+                build(&c_06_input(&good, call, name)).is_err(),
+                "{call:?} / {name:?}"
+            );
+        }
+
+        let qsos = vec![s7_session_qso("K1ABC", "120000", "001", Some("015"))];
+        let categories = crate::core::contest_session::CabrilloCategories::default();
+        let address = vec!["Wroclaw".to_string()];
+        let base = s7_log(&qsos, &categories, &address);
+        assert!(build_contest_log(&base).is_ok());
+        let bad_address = vec!["Wroclaw\nEND-OF-LOG:".to_string()];
+        let mut header_cases = vec![
+            CabrilloLog {
+                callsign: "SP6\rINA",
+                ..base.clone()
+            },
+            CabrilloLog {
+                name: "Jan\nQSO: x",
+                ..base.clone()
+            },
+            CabrilloLog {
+                address: &bad_address,
+                ..base.clone()
+            },
+            CabrilloLog {
+                email: "a@b.pl\r\nX-LOG: 1",
+                ..base.clone()
+            },
+            CabrilloLog {
+                grid_locator: "JO81\tLC",
+                ..base.clone()
+            },
+        ];
+        let mut location = categories.clone();
+        location.location = "DX\nEND-OF-LOG:".to_string();
+        let mut club = categories.clone();
+        club.club = "Club\r".to_string();
+        let mut soapbox_nul = categories.clone();
+        soapbox_nul.soapbox = "great\u{0}conditions".to_string();
+        header_cases.push(CabrilloLog {
+            categories: &location,
+            ..base.clone()
+        });
+        header_cases.push(CabrilloLog {
+            categories: &club,
+            ..base.clone()
+        });
+        header_cases.push(CabrilloLog {
+            categories: &soapbox_nul,
+            ..base.clone()
+        });
+        for case in &header_cases {
+            assert!(build_contest_log(case).is_err(), "{case:?}");
+        }
+        // SOAPBOX z wieloma liniami (pole tekstowe) — nowe linie to tylko separatory słów.
+        let mut soapbox = categories.clone();
+        soapbox.soapbox = "Line one\nline two\r\n\tthree".to_string();
+        let text = build_contest_log(&CabrilloLog {
+            categories: &soapbox,
+            ..base.clone()
+        })
+        .unwrap();
+        assert!(
+            text.contains("SOAPBOX: Line one line two three\n"),
+            "{text}"
+        );
+        let his = vec![s7_session_qso("K1\nABC", "120000", "001", Some("015"))];
+        assert!(build_contest_log(&CabrilloLog { qsos: &his, ..base }).is_err());
+    }
+
+    /// `10B.1a` (`C-08`): numer 0 i nienumeryczny `stx_string` są odrzucane przez
+    /// `validate_cqwpx_serial_policy` (wcześniej: 0 przechodził, tekst był cicho pomijany).
+    #[test]
+    fn c_08_cqwpx_serial_policy_rejects_zero_and_non_numeric_serials() {
+        let with_serial = |call: &str, time: &str, stx: Option<u32>, text: Option<&str>| {
+            let mut q = sample_qso(call, "20m", "CW", "599", "599");
+            q.time_on = time.to_string();
+            q.stx = stx;
+            q.stx_string = text.map(str::to_string);
+            q
+        };
+        let one = CabrilloTransmitterCategory::One;
+        let zero = [with_serial("K1A", "120000", Some(0), None)];
+        let err = validate_cqwpx_serial_policy(one, &zero).unwrap_err();
+        assert!(matches!(err, ContestError::InvalidSerialNumber(_)), "{err}");
+        let zero_text = [with_serial("K1A", "120000", None, Some("000"))];
+        assert!(validate_cqwpx_serial_policy(one, &zero_text).is_err());
+        let text = [
+            with_serial("K1A", "120000", None, Some("001")),
+            with_serial("K1B", "120100", None, Some("ABC")),
+        ];
+        let err = validate_cqwpx_serial_policy(one, &text).unwrap_err();
+        assert!(err.to_string().contains("not a number"), "{err}");
+        // Pusty tekst — numer z pola `stx`; poprawna sekwencja przechodzi.
+        let ok = [
+            with_serial("K1A", "120000", None, Some("001")),
+            with_serial("K1B", "120100", Some(2), Some("  ")),
+            with_serial("K1C", "120200", Some(3), None),
+        ];
+        assert!(validate_cqwpx_serial_policy(one, &ok).is_ok());
+    }
+
+    /// `10B.1a` (`C-09`): `CATEGORY-TRANSMITTER` ściśle według WWROF (bez aliasów `SINGLE`,
+    /// `MULTI-TWO`, `MULTI-MULTI`) i bez sprzecznej pary `SINGLE-OP` + `TWO`.
+    #[test]
+    fn c_09_transmitter_category_is_strict_and_consistent() {
+        let qsos = vec![s7_session_qso("K1ABC", "120000", "001", Some("015"))];
+        let address = vec!["Wroclaw".to_string()];
+        for alias in [
+            "SINGLE",
+            "MULTI-TWO",
+            "MULTI-MULTI",
+            "MULTI-UNLIMITED",
+            "one",
+        ] {
+            let mut categories = crate::core::contest_session::CabrilloCategories::default();
+            categories.transmitter = alias.to_string();
+            let err = build_contest_log(&s7_log(&qsos, &categories, &address)).unwrap_err();
+            assert!(
+                matches!(err, ContestError::UnsupportedContestCategory(ref t) if t.contains("CATEGORY-TRANSMITTER")),
+                "{alias}: {err}"
+            );
+        }
+        let mut categories = crate::core::contest_session::CabrilloCategories::default();
+        categories.operator = "SINGLE-OP".to_string();
+        categories.transmitter = "TWO".to_string();
+        let err = build_contest_log(&s7_log(&qsos, &categories, &address)).unwrap_err();
+        assert!(err.to_string().contains("contradicts"), "{err}");
+        let mut qsos_tx = qsos.clone();
+        qsos_tx[0].tx_id = Some(0);
+        categories.operator = "MULTI-OP".to_string();
+        assert!(build_contest_log(&s7_log(&qsos_tx, &categories, &address)).is_ok());
     }
 }
 

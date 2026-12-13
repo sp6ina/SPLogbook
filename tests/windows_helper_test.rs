@@ -1603,7 +1603,23 @@ fn powershell_rollback_restarts_restored_executable_not_staging_candidate() {
         ),
     ];
 
+    // `10B.1a` (`A-MED-06`): oba generatory wiążą wymagany schemat bazy z `Test-HealthProof`.
+    let required = format!(
+        "$requiredSchema = {}\n",
+        splogbook::core::database::LATEST_SCHEMA_VERSION
+    );
     for (kind, script) in scripts {
+        assert_eq!(
+            script.matches(&required).count(),
+            1,
+            "{kind}: wymagany schemat bazy przekazany do fallbacku"
+        );
+        assert!(
+            script
+                .contains("[int64]$proofJson.supported_schema_version -lt [int64]$requiredSchema")
+                && script.contains("$proofJson.proof_version -ne 1"),
+            "{kind}: Test-HealthProof odrzuca dowód bez schematu i bez proof_version = 1"
+        );
         assert!(
             script.contains("$currentExe = $req.current_executable"),
             "{kind}: generator musi wiązać ścieżkę przywróconej binarki z current_executable"

@@ -142,17 +142,11 @@ impl SessionMarker {
         use std::io::Write as _;
 
         let path = Self::path_for(db_path);
-        let mut file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(fs::TryLockError::WouldBlock) => return Ok(SessionStart::HeldByAnotherInstance),
-            Err(fs::TryLockError::Error(e)) => return Err(e),
-        }
+        // `10B.1a` (`A-MED-02`): blokada sprawdzona względem pliku pod ścieżką (Unix) i bez
+        // `FILE_SHARE_DELETE` (Windows) — jak znacznik sesji raportów awarii.
+        let Some(mut file) = crate::core::crash_report::lock_session_marker(&path)? else {
+            return Ok(SessionStart::HeldByAnotherInstance);
+        };
         // Proces, który zamyka się poprawnie, opróżnia plik przed zwolnieniem blokady; treść
         // zostaje wyłącznie po sesji zakończonej awarią.
         let previous_left_open = file.metadata()?.len() > 0;
@@ -169,10 +163,7 @@ impl SessionMarker {
     /// zanim blokada zniknie, więc instancja startująca w tej chwili nie uzna tego zamknięcia
     /// za awarię.
     pub fn release(self) -> std::io::Result<()> {
-        self.file.set_len(0)?;
-        let removed = remove_if_exists(&self.path);
-        drop(self.file);
-        removed
+        crate::core::crash_report::release_session_marker(self.file, &self.path)
     }
 }
 

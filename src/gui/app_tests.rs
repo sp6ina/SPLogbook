@@ -9987,6 +9987,128 @@ fn v150_d10_gui_automatic_rollback_restores_the_old_schema_and_blocks_work() {
     );
 }
 
+/// Baza po „aktualizacji” do schematu 12 (z kopią przedmigracyjną) i aplikacja na pliku: 2 QSO
+/// sprzed migracji nie ma (SP1AAA jest w kopii), DL1ABC dopisany po migracji.
+fn v150_10b1a_migrated_app(dir: &std::path::Path) -> (SpLogApp, std::path::PathBuf) {
+    use crate::core::database::schema_rollback::downgrade_log_to_previous_schema_for_tests;
+    let db_path = dir.join("log.db");
+    {
+        let db = LogDatabase::open(&db_path).unwrap();
+        db.insert_qso(&QsoRecord::new("SP1AAA", "20m", "CW"))
+            .unwrap();
+    }
+    downgrade_log_to_previous_schema_for_tests(&db_path);
+    let app = s5_file_backed_app(dir);
+    s17c_insert(&app, "DL1ABC").unwrap();
+    (app, db_path)
+}
+
+/// `10B.1a` (`A-HIGH-01`): nieudana podmiana D-10 i nieudane ponowne otwarcie pliku dają
+/// jawny stan błędu bazy (modal Retry / Exit / MemoryOnly), a nie bazę zastępczą przy
+/// `LogStorage::File` (kopia ADIF przy zamknięciu nadpisałaby rotację pustą bazą).
+#[test]
+fn v150_10b1a_d10_failed_swap_and_failed_reopen_enter_the_recovery_state() {
+    use crate::core::backup::BackupError;
+    use crate::core::database::handle::DbMode;
+    use crate::core::database::schema_rollback::{plan_schema_rollback, read_schema_version};
+    use crate::gui::state::runtime::LogStorage;
+    let temp = tempfile::tempdir().unwrap();
+    let (mut app, db_path) = v150_10b1a_migrated_app(temp.path());
+    let plan = plan_schema_rollback(&db_path).unwrap().expect("plan");
+
+    app.roll_back_schema_automatically_with(
+        &plan,
+        |_prepared, _previous| Err(BackupError::Restore("injected swap failure".to_string())),
+        s17c_reopen_fails,
+    );
+
+    let LogStorage::ReopenFailed { error } = &app.runtime.backup.storage else {
+        panic!(
+            "expected the reopen-failure state, got {:?}",
+            app.runtime.backup.storage
+        );
+    };
+    assert!(error.contains("injected swap failure"), "{error}");
+    assert!(error.contains("locked by another process"), "{error}");
+    assert!(
+        !app.runtime.backup.storage.is_file(),
+        "no backups of the placeholder"
+    );
+    assert_eq!(app.services.db.mode(), DbMode::Halted);
+    let ctx = egui::Context::default();
+    assert!(app.is_modal_context_open(&ctx), "blocking recovery modal");
+
+    // Plik bazy jest nietknięty: ponowna próba wraca do pracy na zmigrowanej bazie.
+    app.retry_log_reopen();
+    assert!(matches!(app.runtime.backup.storage, LogStorage::File));
+    assert_eq!(app.services.db.mode(), DbMode::Running);
+    assert_eq!(read_schema_version(&db_path).unwrap(), Some(12));
+    assert_eq!(
+        app.services
+            .db
+            .read_blocking(LogDatabase::count_all)
+            .unwrap(),
+        2
+    );
+}
+
+/// `10B.1a` (`A-MED-01`): QSO zapisane, gdy okno potwierdzenia D-10 było otwarte, unieważnia
+/// plan — powrót przerywa się fail-closed bez żadnej zmiany, a nowy plan obejmuje to QSO.
+#[test]
+fn v150_10b1a_d10_plan_made_stale_during_the_dialog_aborts_without_changes() {
+    use crate::core::database::handle::DbMode;
+    use crate::core::database::schema_rollback::{plan_schema_rollback, read_schema_version};
+    use crate::gui::state::runtime::LogStorage;
+    let temp = tempfile::tempdir().unwrap();
+    let (mut app, db_path) = v150_10b1a_migrated_app(temp.path());
+    let plan = plan_schema_rollback(&db_path).unwrap().expect("plan");
+    assert_eq!(plan.added_ids.len(), 1);
+    // Zapis usługi tła w czasie modalnego okna.
+    s17c_insert(&app, "SP9NEW").unwrap();
+
+    app.roll_back_schema_automatically(&plan);
+
+    assert!(matches!(app.runtime.backup.storage, LogStorage::File));
+    assert_eq!(app.services.db.mode(), DbMode::Running);
+    assert_eq!(read_schema_version(&db_path).unwrap(), Some(12));
+    let expected = crate::core::i18n::tr(
+        crate::core::i18n::key::UPDATE_ROLLBACK_PLAN_CHANGED,
+        app.gui.appearance.language,
+    );
+    assert_eq!(
+        s17c_latest_toast(&app),
+        Some((
+            crate::gui::state::ToastSeverity::Warning,
+            expected.to_string()
+        ))
+    );
+    assert_eq!(
+        app.services
+            .db
+            .read_blocking(LogDatabase::count_all)
+            .unwrap(),
+        3,
+        "no QSO is lost"
+    );
+    let adif_dir = temp.path().join("backups").join("schema-rollback");
+    assert_eq!(std::fs::read_dir(&adif_dir).map_or(0, Iterator::count), 0);
+
+    // Aktualny plan: oba QSO po migracji trafiają do ADIF.
+    let plan = plan_schema_rollback(&db_path).unwrap().expect("plan");
+    assert_eq!(plan.added_ids.len(), 2);
+    app.roll_back_schema_automatically(&plan);
+    assert!(matches!(
+        app.runtime.backup.storage,
+        LogStorage::SchemaRolledBack { .. }
+    ));
+    let adif: Vec<_> = std::fs::read_dir(&adif_dir)
+        .unwrap()
+        .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+        .collect();
+    assert_eq!(adif.len(), 1);
+    assert!(adif[0].contains("DL1ABC") && adif[0].contains("SP9NEW"));
+}
+
 /// v1.5.0 #3 (O7): przywracanie kopii przy działającej puli czytelników — `SwapGuard`
 /// zamyka całą pulę przed podmianą pliku, a po niej pula wraca dla przywróconej bazy.
 #[test]

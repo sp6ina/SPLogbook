@@ -269,14 +269,42 @@ impl LogDatabase {
         let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
         let mut wal = db_path.as_os_str().to_owned();
         wal.push("-wal");
-        let needed = size(db_path)
-            .saturating_add(size(Path::new(&wal)))
-            .saturating_mul(2);
-        let dir = match db_path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent,
-            _ => Path::new("."),
-        };
-        Self::check_free_space(dir, needed, crate::core::disk_space::available_space(dir))
+        let db_bytes = size(db_path).saturating_add(size(Path::new(&wal)));
+        for (dir, needed) in Self::migration_space_checks(db_path, db_bytes) {
+            Self::check_free_space(&dir, needed, crate::core::disk_space::available_space(&dir))?;
+        }
+        Ok(())
+    }
+
+    /// Katalogi i wymagane wolne miejsce przed migracją (`10B.1a`, `A-LOW-03`): wolumen pliku
+    /// bazy po rozwiązaniu dowiązań (`canonicalize` — tam powstaje WAL migracji) — 2× rozmiar
+    /// bazy z `-wal`, jak dotąd; osobno wolumen kopii przedmigracyjnej (najbliższy istniejący
+    /// katalog na drodze do `backups/pre-migration`, np. punkt montowania albo katalog obok
+    /// dowiązania) — 1× rozmiar, gdy to inny katalog niż katalog bazy.
+    pub(crate) fn migration_space_checks(
+        db_path: &Path,
+        db_bytes: u64,
+    ) -> Vec<(std::path::PathBuf, u64)> {
+        fn parent_or_dot(path: &Path) -> &Path {
+            match path.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent,
+                _ => Path::new("."),
+            }
+        }
+        let resolved = std::fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+        let db_dir = parent_or_dot(&resolved).to_path_buf();
+        let mut checks = vec![(db_dir.clone(), db_bytes.saturating_mul(2))];
+        let backup_dir = migrations::pre_migration_backup_dir(db_path);
+        let existing = backup_dir
+            .ancestors()
+            .find(|dir| dir.is_dir())
+            .map(|dir| std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
+        if let Some(copy_dir) = existing
+            && copy_dir != db_dir
+        {
+            checks.push((copy_dir, db_bytes));
+        }
+        checks
     }
 
     /// Decyzja kontroli wolnego miejsca (wydzielona dla testów).

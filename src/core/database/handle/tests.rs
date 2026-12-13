@@ -592,3 +592,181 @@ fn v150_db_handle_wait_quiescent_waits_for_queued_and_running_jobs() {
     );
     worker.join().unwrap();
 }
+
+/// `10B.1a` (`A-HIGH-02`): produkcyjne zamknięcie uchwytu przycina `qso_history` do
+/// retencji O9 porcjami w budżecie — każde zamknięcie mieści się w `DB_SHUTDOWN_TIMEOUT`, a
+/// zaległość ponad budżet znika w kolejnych zamknięciach.
+#[test]
+fn v150_10b1a_shutdown_prunes_qso_history_within_the_close_budget() {
+    use crate::core::database::delta::HISTORY_KEEP_ROWS;
+    let dir = tempfile::tempdir().unwrap();
+    let (handle, path) = file_handle(dir.path());
+    handle
+        .write_blocking(|db| {
+            db.raw_conn().execute_batch(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60000)
+                 INSERT INTO qso_history
+                    (action_id, qso_id, journal_id, op, before_json, after_json, origin, at_utc)
+                 SELECT 1000 + i, 1, 'DEFAULT', 'U', '{}', '{}', 'test', CAST(strftime('%s', 'now') AS INTEGER)
+                 FROM n;",
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        handle.read_blocking(LogDatabase::history_len).unwrap(),
+        60_001
+    );
+    let started = Instant::now();
+    assert!(handle.shutdown(DB_SHUTDOWN_TIMEOUT));
+    assert!(
+        started.elapsed() < DB_SHUTDOWN_TIMEOUT,
+        "retention must not block shutdown: {:?}",
+        started.elapsed()
+    );
+    drop(handle);
+    let mut closes = 1;
+    loop {
+        let len = LogDatabase::open(&path).unwrap().history_len().unwrap();
+        assert!(len < 60_001, "the first close prunes something");
+        if len == HISTORY_KEEP_ROWS {
+            break;
+        }
+        assert!(closes < 50, "retention does not converge: {len} rows");
+        let handle = DbHandle::new(Arc::new(Mutex::new(LogDatabase::open(&path).unwrap())));
+        let started = Instant::now();
+        assert!(handle.shutdown(DB_SHUTDOWN_TIMEOUT));
+        assert!(started.elapsed() < DB_SHUTDOWN_TIMEOUT);
+        closes += 1;
+    }
+    // Baza w RAM: bez retencji (i bez błędu).
+    let memory = memory_handle();
+    assert!(memory.shutdown(DB_SHUTDOWN_TIMEOUT));
+}
+
+/// `10B.1a` (`A-MED-03`): odbiorca delty, który panikuje, nie zabija wątku `db-writer`, nie
+/// wiesza `in_flight` i nie odbiera delty kolejnym odbiorcom.
+#[test]
+fn v150_10b1a_panicking_delta_sink_keeps_the_writer_alive() {
+    struct PanickingSink;
+    impl crate::core::database::delta::DeltaSink for PanickingSink {
+        fn key(&self) -> usize {
+            std::ptr::from_ref(self) as usize
+        }
+        fn deliver(&self, _: &Arc<crate::core::database::delta::QsoDelta>) {
+            panic!("delta sink boom");
+        }
+    }
+    let handle = DbHandle::new_with_test_timeouts(
+        Arc::new(Mutex::new(LogDatabase::open_in_memory().unwrap())),
+        Duration::from_millis(300),
+        Duration::from_millis(800),
+    );
+    handle
+        .delta_hub()
+        .attach(Arc::new(PanickingSink) as Arc<dyn crate::core::database::delta::DeltaSink>);
+    let probe = attach_probe(&handle);
+    for n in 0..3 {
+        handle
+            .write_blocking(move |db| db.insert_qso(&qso_round("SP1PAN", n)))
+            .expect("the writer survives a panicking sink");
+    }
+    assert_eq!(
+        probe.seen.lock().unwrap().len(),
+        3,
+        "later sinks still get deltas"
+    );
+    assert!(handle.writer_started());
+    assert!(
+        handle.wait_quiescent(Duration::from_secs(1)),
+        "in_flight back to 0"
+    );
+    assert!(handle.shutdown(Duration::from_secs(1)));
+}
+
+/// `10B.1a` (`A-MED-04`): błąd uruchomienia wątków puli nie zostawia `readers_open` przy
+/// zerze wątków (kolejka bez konsumenta) — odczyt dostaje błąd, a następny uruchamia pulę.
+#[test]
+fn v150_10b1a_reader_spawn_failure_leaves_the_pool_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (seeded, path) = file_handle(dir.path());
+    drop(seeded);
+    let handle = DbHandle::new_with_test_timeouts(
+        Arc::new(Mutex::new(LogDatabase::open(&path).unwrap())),
+        Duration::from_millis(300),
+        Duration::from_millis(800),
+    );
+    fail_reader_spawn_for_tests(true);
+    let refused = handle.read_blocking(LogDatabase::count_all);
+    fail_reader_spawn_for_tests(false);
+    assert!(matches!(refused, Err(DbError::Panicked(_))), "{refused:?}");
+    assert_eq!(handle.reader_threads(), 0);
+    assert_eq!(
+        handle.read_blocking(LogDatabase::count_all).unwrap(),
+        1,
+        "the next read starts the pool"
+    );
+    assert_eq!(handle.reader_threads(), DB_READER_CONNECTIONS);
+}
+
+/// `10B.1a` (`A-MED-04`): czytelnik zajęty w chwili przerwanej podmiany pliku kończy pracę
+/// po zadaniu, zamiast działać obok nowej puli (liczba wątków wraca do `DB_READER_CONNECTIONS`).
+#[test]
+fn v150_10b1a_stale_reader_exits_after_an_aborted_swap() {
+    let dir = tempfile::tempdir().unwrap();
+    let (handle, _) = file_handle(dir.path());
+    let (started_tx, started_rx) = channel();
+    let (release_tx, release_rx) = channel::<()>();
+    let reader = handle.clone();
+    let long_read = std::thread::spawn(move || {
+        reader.read_blocking(move |db| {
+            started_tx.send(()).unwrap();
+            release_rx.recv().ok();
+            db.count_all()
+        })
+    });
+    started_rx.recv().unwrap();
+    assert!(matches!(
+        handle.suspend_for_file_swap(Duration::from_millis(100)),
+        Err(DbError::Busy)
+    ));
+    // Nowa pula powstaje, zanim stary, zajęty czytelnik skończy zadanie.
+    assert_eq!(count(&handle), 1);
+    release_tx.send(()).unwrap();
+    assert_eq!(long_read.join().unwrap().unwrap(), 1);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while handle.reader_threads() > DB_READER_CONNECTIONS && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        handle.reader_threads(),
+        DB_READER_CONNECTIONS,
+        "the stale reader of the previous pool generation exits"
+    );
+    assert_eq!(count(&handle), 1);
+}
+
+/// `10B.1a` (`A-LOW-03`): panika wewnątrz `with_origin` (przechwycona przez `DbHandle`) nie
+/// zostawia nadpisanego pochodzenia wpisów `qso_history` na połączeniu piszącym.
+#[test]
+fn v150_10b1a_with_origin_is_restored_after_a_panic() {
+    let handle = memory_handle();
+    let panicked: DbResult<()> = handle.write_blocking(|db| {
+        db.with_origin("api", |_| -> rusqlite::Result<()> {
+            panic!("inside with_origin")
+        })
+    });
+    assert!(matches!(panicked, Err(DbError::Panicked(_))));
+    handle
+        .write_blocking(|db| db.insert_qso(&qso("SP1ORG")))
+        .unwrap();
+    let origin: String = handle
+        .read_blocking(|db| {
+            db.raw_conn().query_row(
+                "SELECT origin FROM qso_history ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(origin, "app");
+}

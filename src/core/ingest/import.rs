@@ -100,8 +100,9 @@ impl QsoIngestor {
     ///      pierwszego `QsoIssue`),
     ///    - deduplikacja przez `qso.identity()` względem rekordów w bazie i zaakceptowanych
     ///      wcześniej w tej samej partii (`skipped_duplicates`).
-    /// 3. Zapis zaakceptowanych rekordów przez `LogDatabase::batch_insert_qsos` w jednym zadaniu
-    ///    pisarza `DbHandle` (pomijany dla pustej partii).
+    /// 3. Zapis zaakceptowanych rekordów przez `LogDatabase::batch_insert_new_qsos` w jednym
+    ///    zadaniu pisarza `DbHandle` (pomijany dla pustej partii); tożsamość zapisana równolegle
+    ///    po kroku 1 to pominięty duplikat, a nie błąd całej partii (`A-MED-05`).
     /// 4. Rejestracja zapisanych rekordów w `AwardsEngine` pod osobną blokadą.
     /// 5. Dodanie znaków wywoławczych zapisanych rekordów do `ScpEngine` pod osobną blokadą.
     pub fn import_batch(
@@ -118,11 +119,11 @@ impl QsoIngestor {
         if accepted.is_empty() {
             return Ok(counts.report(0));
         }
-        let accepted = self
+        let stored = self
             .db
-            .write_blocking(move |db| db.batch_insert_qsos(&accepted).map(|_| accepted))
+            .write_blocking(move |db| store_new(db, accepted))
             .map_err(IngestError::Storage)?;
-        Ok(self.finish_import(&accepted, counts))
+        Ok(self.finish_import(stored, counts))
     }
 
     /// Jak [`Self::import_batch`], dla kodu `async` (synchronizacja LAN): odczyt tożsamości i
@@ -143,12 +144,12 @@ impl QsoIngestor {
         if accepted.is_empty() {
             return Ok(counts.report(0));
         }
-        let accepted = self
+        let stored = self
             .db
-            .write(move |db| db.batch_insert_qsos(&accepted).map(|_| accepted))
+            .write(move |db| store_new(db, accepted))
             .await
             .map_err(IngestError::Storage)?;
-        Ok(self.finish_import(&accepted, counts))
+        Ok(self.finish_import(stored, counts))
     }
 
     /// Krok 2: normalizacja, wzbogacenie, walidacja i deduplikacja partii (bez bazy).
@@ -208,18 +209,40 @@ impl QsoIngestor {
     }
 
     /// Kroki 4–5: dyplomy i SCP dla zapisanych rekordów, każdy pod osobną blokadą.
-    fn finish_import(&self, accepted: &[QsoRecord], counts: ImportCounts) -> ImportReport {
+    fn finish_import(
+        &self,
+        (accepted, raced): (Vec<QsoRecord>, usize),
+        mut counts: ImportCounts,
+    ) -> ImportReport {
+        // `A-MED-05`: duplikaty zapisane równolegle po odczycie tożsamości.
+        counts.skipped_duplicates += raced;
         // Dyplomy zmieniła już delta importu przy `COMMIT` (`AwardsSink`, `v1.5.0` #6); duża
         // partia (`JournalReset`) przebudowuje je odbiorca UI.
         {
             let mut scp = self.scp.lock().unwrap_or_else(PoisonError::into_inner);
-            for qso in accepted {
+            for qso in &accepted {
                 scp.insert(&qso.callsign);
             }
         }
 
         counts.report(accepted.len())
     }
+}
+
+/// Krok 3 w zadaniu pisarza (`10B.1a`, `A-MED-05`): zapis partii z pominięciem tożsamości,
+/// które pojawiły się w bazie po odczycie z puli. Zwraca zapisane rekordy i liczbę pominiętych.
+fn store_new(
+    db: &mut crate::core::database::LogDatabase,
+    accepted: Vec<QsoRecord>,
+) -> rusqlite::Result<(Vec<QsoRecord>, usize)> {
+    let kept = db.batch_insert_new_qsos(&accepted)?;
+    let raced = kept.iter().filter(|k| !**k).count();
+    let stored = accepted
+        .into_iter()
+        .zip(kept)
+        .filter_map(|(qso, kept)| kept.then_some(qso))
+        .collect();
+    Ok((stored, raced))
 }
 
 /// Liczniki partii (wszystko poza liczbą zapisanych rekordów).
@@ -1045,6 +1068,71 @@ mod tests {
                 .unwrap_or_else(PoisonError::into_inner);
             assert_eq!(scp.len(), 2);
         }
+    }
+
+    /// `10B.1a` (`A-MED-05`): QSO o tej samej tożsamości zapisane równolegle w oknie między
+    /// odczytem tożsamości z puli a zapisem partii jest pominiętym duplikatem w raporcie —
+    /// pozostałe rekordy partii są zapisane, a import nie kończy się `IngestError::Storage`.
+    #[test]
+    fn a_med_05_identity_written_after_the_identity_read_is_a_skipped_duplicate() {
+        use crate::core::awards::AwardsEngine;
+        use crate::core::database::{DbHandle, LogDatabase};
+        use crate::core::events::EventBus;
+        use crate::core::ingest::QsoIngestor;
+        use crate::core::prefix::PrefixMatcher;
+        use crate::core::scp::ScpEngine;
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let handle = DbHandle::new(Arc::new(Mutex::new(
+            LogDatabase::open(dir.path().join("log.db")).unwrap(),
+        )));
+        let ingestor = QsoIngestor::new(
+            handle.clone(),
+            Arc::new(Mutex::new(AwardsEngine::new())),
+            Arc::new(Mutex::new(ScpEngine::new())),
+            Arc::new(PrefixMatcher::empty()),
+            EventBus::new(16),
+        );
+        let mut racer = sample_valid_qso("SP6INA");
+        racer.journal_id = Some("DEFAULT".to_string());
+        racer.time_on = "120000".to_string();
+        let duplicate = racer.clone();
+        let mut fresh = sample_valid_qso("SP1AAA");
+        fresh.time_on = "120000".to_string();
+
+        // Zapis równoległy czeka na pisarzu, aż import (po odczycie tożsamości z puli)
+        // ustawi swoją partię w kolejce, i dopiero wtedy zapisuje tę samą tożsamość.
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (outer, inner) = (handle.clone(), handle.clone());
+        let racing_writer = std::thread::spawn(move || {
+            outer.write_blocking(move |db| {
+                started_tx.send(()).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while inner.queued_writes() == 0 && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                db.insert_qso(&racer).map(|_| ())
+            })
+        });
+        started_rx.recv().unwrap();
+        let report = ingestor
+            .import_batch(vec![fresh, duplicate], &default_options(false))
+            .expect("the import survives a racing duplicate");
+        racing_writer.join().unwrap().unwrap();
+
+        assert_eq!(
+            report,
+            ImportReport {
+                inserted: 1,
+                rejected_invalid: 0,
+                skipped_duplicates: 1,
+                probable_duplicates: 0,
+                first_issue: None,
+            }
+        );
+        assert_eq!(handle.read_blocking(LogDatabase::count_all).unwrap(), 2);
     }
 
     #[test]

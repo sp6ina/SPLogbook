@@ -424,3 +424,150 @@ fn v150_d10_mismatched_old_versions_fail_closed() {
     );
     assert_eq!(read_schema_version(&path).unwrap(), Some(NEW_SCHEMA));
 }
+
+/// Plan dla zadanych QSO dodanych po migracji (bez kopii na dysku — wystarcza eksportowi).
+fn plan_for(added_ids: Vec<i64>) -> SchemaRollbackPlan {
+    SchemaRollbackPlan {
+        copy: PreMigrationCopy {
+            path: PathBuf::from("unused.db"),
+            from: OLD_SCHEMA,
+            to: NEW_SCHEMA,
+            stamp: "20261213_120000.000".to_string(),
+        },
+        current_schema: NEW_SCHEMA,
+        added_ids,
+        changed_ids: Vec::new(),
+        deleted_count: 0,
+    }
+}
+
+/// `10B.1a` (`A-HIGH-03`): dzienniki o tej samej bezpiecznej części nazwy pliku (`SP6/P`
+/// i `SP6_P`, `Contest 2026` i `Contest_2026`, wspólny 48-znakowy prefiks, `no_journal`
+/// obok rekordu bez dziennika) dostają osobne pliki ADIF — żaden eksport nie nadpisuje innego.
+#[test]
+fn v150_10b1a_d10_colliding_journal_names_get_distinct_adif_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log.db");
+    let db = LogDatabase::open(&path).unwrap();
+    let long = "J".repeat(48);
+    let journals: Vec<Option<String>> = vec![
+        Some("SP6/P".to_string()),
+        Some("SP6_P".to_string()),
+        Some("Contest 2026".to_string()),
+        Some("Contest_2026".to_string()),
+        Some(format!("{long}-A")),
+        Some(format!("{long}-B")),
+        Some("no_journal".to_string()),
+        None,
+    ];
+    for id in journals.iter().flatten() {
+        db.create_journal(&crate::core::database::journals::Journal {
+            id: id.clone(),
+            name: id.clone(),
+            is_default: false,
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    let mut ids = Vec::new();
+    for (n, journal) in journals.iter().enumerate() {
+        let mut record = QsoRecord::new(format!("SP{n}COL"), "20m", "CW");
+        record.qso_date = "20261201".to_string();
+        record.time_on = format!("10{n:02}00");
+        record.journal_id = journal.clone();
+        ids.push(db.insert_qso(&record).unwrap());
+    }
+    // Rekord bez dziennika (stan sprzed migracji dzienników) — bezpośrednio w bazie.
+    db.raw_conn()
+        .execute(
+            "UPDATE qso_records SET journal_id = NULL WHERE id = ?1",
+            [ids[ids.len() - 1]],
+        )
+        .unwrap();
+    let out_dir = dir.path().join("out");
+    let exported =
+        export_post_migration_qsos(&db, &path, &plan_for(ids.clone()), &out_dir).unwrap();
+    assert_eq!(exported.len(), journals.len(), "one file per journal");
+    let mut names: Vec<_> = exported.iter().map(|e| e.path.clone()).collect();
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), journals.len(), "distinct paths: {names:?}");
+    for (n, file) in exported.iter().enumerate() {
+        assert_eq!(file.count, 1);
+        let adif = std::fs::read_to_string(&file.path).unwrap();
+        let expected: Vec<String> = journals
+            .iter()
+            .enumerate()
+            .filter(|(_, j)| **j == file.journal_id)
+            .map(|(k, _)| format!("SP{k}COL"))
+            .collect();
+        assert_eq!(expected.len(), 1, "file {n}");
+        assert!(
+            adif.contains(&expected[0]),
+            "{:?} holds {}",
+            file.path,
+            expected[0]
+        );
+    }
+    let on_disk = std::fs::read_dir(&out_dir).unwrap().count();
+    assert_eq!(on_disk, journals.len(), "nothing was overwritten");
+}
+
+/// `10B.1a` (`A-HIGH-04`): edycja wyłącznie pól z `qso_extra` (`NOTES`, pola dodatkowe ADIF)
+/// po migracji — dodanie, zmiana i usunięcie — czyni QSO zmienionym, więc trafia do ADIF i
+/// nie przepada przy powrocie.
+#[test]
+fn v150_10b1a_d10_qso_extra_edits_count_as_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log.db");
+    let journal = {
+        let db = LogDatabase::open(&path).unwrap();
+        let journal = db.get_active_journal().unwrap().id;
+        for (call, time, extra) in [
+            ("SP1AAA", "100000", None),
+            ("SP2BBB", "101000", Some(("NOTES", "before"))),
+            ("SP3CCC", "102000", Some(("APP_TEST_FIELD", "gone soon"))),
+            ("SP4DDD", "103000", None),
+        ] {
+            let mut record = qso(&journal, call, time);
+            if let Some((field, value)) = extra {
+                record.extra_fields = vec![(field.to_string(), value.to_string())];
+            }
+            db.insert_qso(&record).unwrap();
+        }
+        LogDatabase::rollback_migration_12(db.raw_conn()).unwrap();
+        journal
+    };
+    let db = LogDatabase::open(&path).unwrap();
+    assert_eq!(read_schema_version(&path).unwrap(), Some(NEW_SCHEMA));
+    let edit = |call: &str, fields: Vec<(String, String)>| {
+        let id = id_of(&db, &journal, call);
+        let mut record = db.get_qso_by_id(id).unwrap().unwrap();
+        record.extra_fields = fields;
+        db.raw_conn()
+            .execute("DELETE FROM qso_extra WHERE qso_id = ?1", [id])
+            .unwrap();
+        db.update_qso(id, &record).unwrap();
+        id
+    };
+    // SP1AAA: nowe NOTES; SP2BBB: zmienione NOTES; SP3CCC: usunięte pole dodatkowe.
+    let a = edit(
+        "SP1AAA",
+        vec![("NOTES".to_string(), "added after update".to_string())],
+    );
+    let b = edit("SP2BBB", vec![("NOTES".to_string(), "after".to_string())]);
+    let c = edit("SP3CCC", Vec::new());
+
+    let plan = plan_schema_rollback(&path).unwrap().expect("plan");
+    let mut expected = vec![a, b, c];
+    expected.sort_unstable();
+    assert_eq!(plan.changed_ids, expected, "SP4DDD is unchanged");
+    assert_eq!(plan.added_ids, Vec::<i64>::new());
+    let exported =
+        export_post_migration_qsos(&db, &path, &plan, &schema_rollback_dir(&path)).unwrap();
+    let adif = std::fs::read_to_string(&exported[0].path).unwrap();
+    assert!(adif.contains("added after update"), "{adif}");
+    assert!(adif.contains("after"));
+    assert!(!adif.contains("gone soon"));
+    assert!(!adif.contains("SP4DDD"));
+}

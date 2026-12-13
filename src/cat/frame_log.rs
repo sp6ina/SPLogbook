@@ -21,7 +21,7 @@
 //! [`RigService`]: crate::cat::service::RigService
 
 use crate::cat::routing::RigId;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -122,6 +122,8 @@ pub struct FrameLogSnapshot {
     /// Chwila pierwszego włączenia rejestracji (UTC), jeśli nastąpiło.
     pub started_utc: Option<jiff::Timestamp>,
     pub rigs: Vec<RigFrames>,
+    /// Hosty zapamiętane przez rejestr do redakcji raportu (`C-03`).
+    pub hidden_hosts: Vec<String>,
 }
 
 /// Stan wspólny rejestru: przełącznik, licznik generacji i początek rejestracji.
@@ -195,10 +197,10 @@ impl FrameLog {
         }
     }
 
-    /// Zredagowany błąd sesji (`ERR`).
+    /// Zredagowany błąd sesji (`ERR`): ogólna redakcja i logowanie KNS (`10B.1a`, `C-01`).
     pub fn error(&self, text: impl FnOnce() -> String) {
         if self.is_enabled() {
-            let text = crate::core::redact::redact_sensitive_info(&text());
+            let text = redact_kns_login(crate::core::redact::redact_sensitive_info(&text()));
             self.push(FrameDirection::Err, text.len(), text);
         }
     }
@@ -408,24 +410,42 @@ fn push_escaped(out: &mut String, c: char, ascii_or_decoded: bool) {
 
 /// Ramka logowania KNS `##ID<konto><hasło>;` (dowolna wielkość liter, więcej niż jeden
 /// znak argumentu) → [`KNS_ID_REDACTED`]. Odpowiedzi `##ID0;`/`##ID1;` zostają.
+///
+/// Argument kończy `;` albo koniec linii (komunikat błędu bez `;`). `10B.1a` (`C-01`): krótka
+/// odpowiedź (`##ID0;`) nie przerywa skanowania — każde kolejne `##ID…` w tekście (ramka,
+/// komunikat błędu, cały raport) jest sprawdzane; pętla bez rekursji.
 #[must_use]
 pub fn redact_kns_login(text: String) -> String {
+    // `to_ascii_uppercase` nie zmienia długości bajtowej, więc indeksy są wspólne.
     let upper = text.to_ascii_uppercase();
-    let Some(start) = upper.find("##ID") else {
-        return text;
-    };
-    let arg_start = start + 4;
-    let end = upper[arg_start..]
-        .find(';')
-        .map_or(text.len(), |i| arg_start + i + 1);
-    let argument = text[arg_start..end].trim_end_matches(';');
-    if argument.chars().count() <= 1 {
+    if !upper.contains("##ID") {
         return text;
     }
     let mut out = String::with_capacity(text.len());
-    out.push_str(&text[..start]);
-    out.push_str(KNS_ID_REDACTED);
-    out.push_str(&redact_kns_login(text[end..].to_string()));
+    let mut pos = 0;
+    while let Some(found) = upper[pos..].find("##ID") {
+        let start = pos + found;
+        let arg_start = start + 4;
+        let end = upper[arg_start..]
+            .find([';', '\n'])
+            .map_or(text.len(), |i| {
+                let at = arg_start + i;
+                if upper.as_bytes()[at] == b';' {
+                    at + 1
+                } else {
+                    at
+                }
+            });
+        let argument = text[arg_start..end].trim_end_matches(';').trim_end();
+        if argument.chars().count() <= 1 {
+            out.push_str(&text[pos..end]);
+        } else {
+            out.push_str(&text[pos..start]);
+            out.push_str(KNS_ID_REDACTED);
+        }
+        pos = end;
+    }
+    out.push_str(&text[pos..]);
     out
 }
 
@@ -436,6 +456,10 @@ pub fn redact_kns_login(text: String) -> String {
 pub struct FrameLogRegistry {
     shared: Arc<Shared>,
     logs: Arc<Mutex<BTreeMap<RigId, Arc<FrameLog>>>>,
+    /// Hosty sieciowe niewidoczne według O8 ze wszystkich konfiguracji użytych z tym rejestrem
+    /// (`10B.1a`, `C-03`): bufor przeżywa zmianę konfiguracji (O4), więc raport redaguje też
+    /// nazwy, których w bieżącej konfiguracji już nie ma.
+    hidden_hosts: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl FrameLogRegistry {
@@ -448,6 +472,15 @@ impl FrameLogRegistry {
                 Arc::new(FrameLog::new(rig_id.clone(), Arc::clone(&self.shared)))
             }),
         )
+    }
+
+    /// Zapamiętuje hosty do redakcji raportu (`C-03`); puste wpisy są pomijane.
+    pub fn remember_hidden_hosts(&self, hosts: impl IntoIterator<Item = String>) {
+        let mut known = self
+            .hidden_hosts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        known.extend(hosts.into_iter().filter(|h| !h.is_empty()));
     }
 
     /// Włącza / wstrzymuje rejestrację (bufor zostaje).
@@ -521,6 +554,13 @@ impl FrameLogRegistry {
             enabled: self.is_enabled(),
             started_utc,
             rigs: logs.iter().map(|log| log.snapshot()).collect(),
+            hidden_hosts: self
+                .hidden_hosts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .cloned()
+                .collect(),
         }
     }
 }

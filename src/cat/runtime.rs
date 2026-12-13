@@ -187,6 +187,11 @@ impl CatRuntime {
         frame_logs: FrameLogRegistry,
     ) -> Result<Self, CatRuntimeError> {
         config.validate()?;
+        // `10B.1a` (`C-03`): hosty tej konfiguracji zostają w rejestrze do redakcji raportu
+        // także po późniejszej zmianie konfiguracji (bufor ramek przeżywa restart — O4).
+        frame_logs.remember_hidden_hosts(crate::cat::diagnostics_report::configured_hidden_hosts(
+            &config.rigs,
+        ));
         tokio::task::yield_now().await;
 
         let mut hub = RigHub::new();
@@ -865,6 +870,42 @@ mod tests {
             started.elapsed() < Duration::from_millis(1500),
             "PTT release waited {:?} behind the spots",
             started.elapsed()
+        );
+    }
+
+    /// `10B.1a` (`C-03`): start środowiska CAT zapamiętuje w rejestrze buforów hosty
+    /// konfiguracji niewidoczne według O8 (także radia wyłączonego), więc raport po zmianie
+    /// konfiguracji nadal je redaguje. Bez połączeń: radio jest wyłączone.
+    #[tokio::test]
+    async fn c_03_runtime_start_remembers_hidden_hosts_for_the_report() {
+        use crate::core::cat_config::{
+            CatStationConfig, KenwoodConfig, KenwoodTransportConfig, RigBackendConfig, RigConfig,
+        };
+        let config = CatStationConfig {
+            rigs: vec![RigConfig {
+                id: RigId::new("ts890").unwrap(),
+                enabled: false,
+                display_name: "TS-890S".to_string(),
+                backend: RigBackendConfig::Kenwood(KenwoodConfig {
+                    transport: KenwoodTransportConfig::Lan {
+                        host: " Shack.Example.org ".to_string(),
+                        port: 60000,
+                    },
+                    ..KenwoodConfig::default()
+                }),
+                poll_interval_ms: 500,
+                command_timeout_ms: 1500,
+            }],
+            ..CatStationConfig::default()
+        };
+        let registry = FrameLogRegistry::default();
+        let runtime = CatRuntime::start_with_frame_logs(&config, registry.clone())
+            .await
+            .expect("runtime");
+        drop(runtime);
+        assert_eq!(
+            registry.snapshot().hidden_hosts,
+            vec!["Shack.Example.org".to_string()]
         );
     }
 

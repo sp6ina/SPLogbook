@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 use super::LogDatabase;
-use super::qso_store::fts_phrase;
+use super::qso_store::{fts_phrase, sanitize_search_text};
 use super::schema::{ORDER_CHRONO_DESC, QSO_SQL, chrono_utc, collect_qsos, qso_from_row};
 use crate::core::qso::QsoRecord;
 use crate::core::text::escape_like;
@@ -238,6 +238,16 @@ pub struct QsoPage {
     pub next: Option<QsoCursor>,
 }
 
+/// Najwięcej wartości jednej listy filtra (`band`, `mode`) przyjmowanych przez REST API
+/// (`10B.1a`, `C-05`); więcej to `400 Bad Request`.
+pub const MAX_FILTER_VALUES: usize = 32;
+
+/// Wartości bez powtórzeń, w kolejności pierwszego wystąpienia.
+fn distinct(values: &[String]) -> Vec<&String> {
+    let mut seen = std::collections::HashSet::new();
+    values.iter().filter(|v| seen.insert(v.as_str())).collect()
+}
+
 /// Warunki filtra zaawansowanego (`AND …`) i ich parametry `?1..?n` — wspólne dla pełnej
 /// listy, strony `LIMIT/OFFSET` i keyset. Tekst ≥ 3 znaków (liczonych w znakach Unicode)
 /// idzie przez `qso_fts` z filtrem kolumn `{callsign name comment}` (te same kolumny co
@@ -274,23 +284,25 @@ pub(crate) fn advanced_conditions(
             values.push(Box::new(normalized_to));
         }
     }
-    if !filter.bands.is_empty() {
-        let placeholders: Vec<String> = filter
-            .bands
+    // `10B.1a` (`C-05`): powtórzone wartości nie mnożą parametrów ani wariantów
+    // `prepare_cached` (limit liczby wartości egzekwuje REST API: `MAX_FILTER_VALUES`).
+    let bands = distinct(&filter.bands);
+    let modes = distinct(&filter.modes);
+    if !bands.is_empty() {
+        let placeholders: Vec<String> = bands
             .iter()
             .map(|b| {
-                values.push(Box::new(b.clone()));
+                values.push(Box::new((*b).clone()));
                 format!("?{}", values.len())
             })
             .collect();
         conditions.push(format!("band IN ({})", placeholders.join(",")));
     }
-    if !filter.modes.is_empty() {
-        let placeholders: Vec<String> = filter
-            .modes
+    if !modes.is_empty() {
+        let placeholders: Vec<String> = modes
             .iter()
             .map(|m| {
-                values.push(Box::new(m.clone()));
+                values.push(Box::new((*m).clone()));
                 format!("?{}", values.len())
             })
             .collect();
@@ -318,7 +330,8 @@ pub(crate) fn advanced_conditions(
         });
     }
     if let Some(ref query) = filter.callsign_query {
-        let text = query.trim();
+        let text = sanitize_search_text(query);
+        let text = text.as_str();
         if let Some(phrase) = fts_phrase(text) {
             values.push(Box::new(format!(
                 "{{{}}} : {phrase}",

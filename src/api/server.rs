@@ -862,15 +862,25 @@ impl RestApiServerHandle {
     }
 }
 
+/// Ogólna treść odpowiedzi 500 dla błędu bazy (`10B.1a`, `C-05`): szczegóły tylko w logu.
+const DB_INTERNAL_ERROR_BODY: &str = "Wewnętrzny błąd bazy danych.";
+
 /// Błąd uchwytu bazy jako odpowiedź HTTP: kolejka pełna, podmiana pliku albo zamknięcie to
-/// 503 (klient może ponowić), błąd SQLite i panika operacji to 500.
+/// 503 (klient może ponowić; stałe komunikaty bez szczegółów), błąd SQLite i panika operacji
+/// to 500. `10B.1a` (`C-05`): surowy błąd SQLite / treść paniki trafia wyłącznie do logu
+/// serwera — klient dostaje [`DB_INTERNAL_ERROR_BODY`] (bez schematu, zapytań i ścieżek).
 fn db_status(e: &DbError) -> (StatusCode, String) {
     match e {
         DbError::Busy | DbError::Suspended | DbError::Closed => {
+            log::warn!("[REST API] log database unavailable: {e}");
             (StatusCode::SERVICE_UNAVAILABLE, e.to_string())
         }
         DbError::Sqlite(_) | DbError::Panicked(_) | DbError::Reentrant => {
-            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+            log::error!("[REST API] log database error: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                DB_INTERNAL_ERROR_BODY.to_string(),
+            )
         }
     }
 }
@@ -1125,10 +1135,27 @@ fn has_advanced_filter(query: &QsoQuery) -> bool {
         || query.qsl_rcvd.is_some()
 }
 
-fn build_advanced_filter(query: &QsoQuery) -> AdvancedQsoFilter {
+/// Filtr zapytania REST API. `10B.1a` (`C-05`, `A-LOW-01`): `400` dla tekstu `callsign`
+/// ze znakiem sterującym (np. `%00`) albo dłuższego niż `MAX_SEARCH_TEXT_CHARS` oraz dla
+/// więcej niż `MAX_FILTER_VALUES` wartości `band` / `mode` (limit parametrów SQLite i
+/// wariantów `prepare_cached`).
+fn build_advanced_filter(query: &QsoQuery) -> Result<AdvancedQsoFilter, (StatusCode, String)> {
+    use crate::core::database::qso_store::MAX_SEARCH_TEXT_CHARS;
+    use crate::core::database::search::MAX_FILTER_VALUES;
+    let bad = |detail: String| (StatusCode::BAD_REQUEST, detail);
     let mut filter = AdvancedQsoFilter::default();
     if let Some(ref c) = query.callsign {
         let trimmed = c.trim();
+        if trimmed.chars().any(char::is_control) {
+            return Err(bad(
+                "Parametr callsign nie może zawierać znaków sterujących.".to_string(),
+            ));
+        }
+        if trimmed.chars().count() > MAX_SEARCH_TEXT_CHARS {
+            return Err(bad(format!(
+                "Parametr callsign może mieć najwyżej {MAX_SEARCH_TEXT_CHARS} znaków."
+            )));
+        }
         if !trimmed.is_empty() {
             filter.callsign_query = Some(trimmed.to_string());
         }
@@ -1153,7 +1180,14 @@ fn build_advanced_filter(query: &QsoQuery) -> AdvancedQsoFilter {
     filter.lotw_confirmed = query.lotw_confirmed;
     filter.eqsl_confirmed = query.eqsl_confirmed;
     filter.qsl_rcvd = query.qsl_rcvd;
-    filter
+    for (name, values) in [("band", &filter.bands), ("mode", &filter.modes)] {
+        if values.len() > MAX_FILTER_VALUES {
+            return Err(bad(format!(
+                "Parametr {name} może zawierać najwyżej {MAX_FILTER_VALUES} wartości."
+            )));
+        }
+    }
+    Ok(filter)
 }
 
 /// Nagłówek z kursorem następnej strony `GET /api/v1/qsos` (`v1.5.0` #7, O6/O7): obecny
@@ -1220,7 +1254,7 @@ async fn get_qsos(
         ),
         (None, offset) => QsoPageStart::Offset(clamp_usize(offset, 0, MAX_QSO_OFFSET)),
     };
-    let mut filter = build_advanced_filter(&query);
+    let mut filter = build_advanced_filter(&query)?;
 
     // `v1.5.0` #7: strona w SQL (filtr, `LIMIT + 1`), bez wczytywania całego wyniku.
     let page = db_read(&state, move |db| {
@@ -1503,8 +1537,8 @@ async fn export_adif_handler(
     State(state): State<ApiState>,
     Query(query): Query<QsoQuery>,
 ) -> Result<Response, (StatusCode, String)> {
+    let mut filter = build_advanced_filter(&query)?;
     let qsos = db_read(&state, move |db| {
-        let mut filter = build_advanced_filter(&query);
         let has_filter = has_advanced_filter(&query);
         if has_filter {
             if filter.journal_id.is_none() {
@@ -4503,6 +4537,75 @@ mod tests {
             Vec::new()
         };
         (status, next, ids)
+    }
+
+    /// `10B.1a` (`C-05`, `A-LOW-01`): `\0` w `callsign`, zbyt długi tekst i zbyt wiele wartości
+    /// `band` / `mode` to `400` (wcześniej `\0` dawał błąd SQLite → `500`), także w eksporcie
+    /// ADIF; dopuszczalne granice działają.
+    #[tokio::test]
+    async fn c_05_api_rejects_control_characters_long_text_and_too_many_values() {
+        use crate::core::database::qso_store::MAX_SEARCH_TEXT_CHARS;
+        use crate::core::database::search::MAX_FILTER_VALUES;
+        let state = test_api_state();
+        v150_seed(&state, 10);
+        let app = build_api_router(state.clone());
+        let many = |n: usize| {
+            (0..n)
+                .map(|i| format!("{i}m"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let long = "A".repeat(MAX_SEARCH_TEXT_CHARS + 1);
+        let ok_long = "A".repeat(MAX_SEARCH_TEXT_CHARS);
+        for (query, expected) in [
+            ("callsign=SP6%00INA".to_string(), StatusCode::BAD_REQUEST),
+            ("callsign=abc%01def".to_string(), StatusCode::BAD_REQUEST),
+            (format!("callsign={long}"), StatusCode::BAD_REQUEST),
+            (format!("callsign={ok_long}"), StatusCode::OK),
+            (
+                format!("band={}", many(MAX_FILTER_VALUES + 1)),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                format!("mode={}", many(MAX_FILTER_VALUES + 1)),
+                StatusCode::BAD_REQUEST,
+            ),
+            (format!("band={}", many(MAX_FILTER_VALUES)), StatusCode::OK),
+            ("callsign=keyset".to_string(), StatusCode::OK),
+        ] {
+            let (status, _, _) = v150_get(&app, &format!("/api/v1/qsos?{query}")).await;
+            assert_eq!(status, expected, "GET /api/v1/qsos?{query}");
+            let resp = call_router(
+                &app,
+                Request::builder()
+                    .uri(format!("/api/v1/adif/export?{query}"))
+                    .header("x-api-key", "secret-key-123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(resp.status(), expected, "GET /api/v1/adif/export?{query}");
+        }
+    }
+
+    /// `10B.1a` (`C-05`): błąd SQLite i treść paniki nie trafiają do klienta (tylko do logu).
+    #[test]
+    fn c_05_db_status_hides_internal_details() {
+        let sqlite = DbError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            Some("no such column: secret_schema_column".to_string()),
+        ));
+        let panicked = DbError::Panicked("boom at /home/jan/src/db.rs:12".to_string());
+        for error in [sqlite, panicked, DbError::Reentrant] {
+            let (status, body) = db_status(&error);
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(body, DB_INTERNAL_ERROR_BODY);
+        }
+        for error in [DbError::Busy, DbError::Suspended, DbError::Closed] {
+            let (status, body) = db_status(&error);
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body, error.to_string(), "fixed, detail-free message");
+        }
     }
 
     #[tokio::test]

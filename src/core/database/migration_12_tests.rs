@@ -894,6 +894,42 @@ fn v150_m12_free_space_decision() {
     assert!(LogDatabase::check_free_space(dir, 1000, Err(std::io::Error::other("x"))).is_ok());
 }
 
+/// `10B.1a` (`A-LOW-03`): pomiar wolnego miejsca przed migracją rozwiązuje dowiązanie do
+/// pliku bazy (WAL powstaje obok celu dowiązania) i osobno sprawdza wolumen kopii
+/// przedmigracyjnej, gdy ta leży gdzie indziej (katalog obok dowiązania).
+#[cfg(unix)]
+#[test]
+fn a_low_03_free_space_checks_follow_the_symlink_and_the_copy_volume() {
+    let real = tempfile::tempdir().unwrap();
+    let link = tempfile::tempdir().unwrap();
+    let target = real.path().join("log.db");
+    std::fs::write(&target, b"db").unwrap();
+    let db_path = link.path().join("log.db");
+    std::os::unix::fs::symlink(&target, &db_path).unwrap();
+    let real_dir = std::fs::canonicalize(real.path()).unwrap();
+    let link_dir = std::fs::canonicalize(link.path()).unwrap();
+
+    // Bez katalogu kopii: najbliższy istniejący katalog na jej drodze to katalog dowiązania.
+    assert_eq!(
+        LogDatabase::migration_space_checks(&db_path, 100),
+        vec![(real_dir.clone(), 200), (link_dir.clone(), 100)]
+    );
+    let copies = link.path().join("backups").join("pre-migration");
+    std::fs::create_dir_all(&copies).unwrap();
+    assert_eq!(
+        LogDatabase::migration_space_checks(&db_path, 100),
+        vec![
+            (real_dir.clone(), 200),
+            (std::fs::canonicalize(&copies).unwrap(), 100)
+        ]
+    );
+    // Zwykły plik bazy, kopia w tym samym katalogu: jedno sprawdzenie (2×), jak dotąd.
+    assert_eq!(
+        LogDatabase::migration_space_checks(&target, 100),
+        vec![(real_dir, 200)]
+    );
+}
+
 // =============================================================================================
 // Migracja v11 → v12 (O13, O14)
 // =============================================================================================

@@ -321,11 +321,13 @@ impl KenwoodLanTransport {
                                     .to_string(),
                             })
                         } else {
+                            // `10B.1a` (`C-01`): echo ramki logowania (`##ID<konto><hasło>`)
+                            // nie może trafić do błędu sesji ani do raportu diagnostyki.
                             Err(RigError::Protocol {
-                                detail: format!(
+                                detail: crate::cat::frame_log::redact_kns_login(format!(
                                     "unexpected Kenwood LAN login response: {}{}",
                                     id_resp.command, id_resp.argument
-                                ),
+                                )),
                             })
                         }
                     }

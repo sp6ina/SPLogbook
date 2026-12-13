@@ -337,6 +337,100 @@ pub fn acknowledge(report: &PendingReport) -> std::io::Result<PathBuf> {
     Ok(target)
 }
 
+/// Najwięcej prób zablokowania znacznika, którego plik jest w tym czasie podmieniany.
+const MARKER_LOCK_ATTEMPTS: usize = 8;
+
+#[cfg(windows)]
+const FILE_SHARE_READ: u32 = 0x0000_0001;
+#[cfg(windows)]
+const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+
+/// Opcje otwarcia pliku znacznika sesji (bez obcinania przed zdobyciem blokady). Windows:
+/// bez `FILE_SHARE_DELETE` (`10B.1a`, `A-MED-02`) — nazwy pliku trzymanego przez instancję nie
+/// da się usunąć (`DELETE_PENDING`), a otwarcie przez drugą instancję się udaje.
+fn marker_open_options() -> std::fs::OpenOptions {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+    options
+}
+
+/// Czy zablokowany uchwyt wskazuje plik, który nadal leży pod `path` (`A-MED-02`). Unix:
+/// `flock` blokuje i-węzeł, nie ścieżkę — uchwyt otwarty tuż przed czystym wyjściem
+/// poprzedniego właściciela (opróżnienie, `unlink`, zwolnienie) blokuje odpięty i-węzeł.
+#[cfg(unix)]
+fn locked_file_is_at(file: &std::fs::File, path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    let held = file.metadata()?;
+    match std::fs::metadata(path) {
+        Ok(on_disk) => Ok(held.dev() == on_disk.dev() && held.ino() == on_disk.ino()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Windows: bez `FILE_SHARE_DELETE` nazwy otwartego pliku nie da się usunąć ani podmienić.
+#[cfg(not(unix))]
+fn locked_file_is_at(_: &std::fs::File, _: &Path) -> std::io::Result<bool> {
+    Ok(true)
+}
+
+/// Otwiera znacznik sesji `path` i zakłada nieblokującą, wyłączną blokadę (LOW-01, F-09).
+///
+/// `Ok(Some(_))` — blokada na pliku, który leży pod `path`; `Ok(None)` — blokadę trzyma inna
+/// instancja. `10B.1a` (`A-MED-02`): blokada na pliku odpiętym albo podmienionym w trakcie
+/// (czyste wyjście poprzedniego właściciela) jest zwalniana, a otwarcie ponawiane.
+pub(crate) fn lock_session_marker(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    lock_session_marker_with(path, |_| {})
+}
+
+/// Jak [`lock_session_marker`]; `after_open` działa między otwarciem a blokadą (testy wyścigu).
+fn lock_session_marker_with(
+    path: &Path,
+    mut after_open: impl FnMut(&Path),
+) -> std::io::Result<Option<std::fs::File>> {
+    for _ in 0..MARKER_LOCK_ATTEMPTS {
+        let file = marker_open_options().open(path)?;
+        after_open(path);
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
+        if locked_file_is_at(&file, path)? {
+            return Ok(Some(file));
+        }
+        // Plik zniknął albo został podmieniony — zwolnij blokadę martwego pliku i spróbuj znowu.
+        drop(file);
+    }
+    Err(std::io::Error::other(format!(
+        "the session marker {} kept being replaced while locking it",
+        path.display()
+    )))
+}
+
+/// Czyste zwolnienie znacznika: opróżnienie pod blokadą, potem usunięcie nazwy i zamknięcie
+/// uchwytu. Unix: `unlink` przed zamknięciem (instancja, która otworzy stary i-węzeł, wykryje
+/// to w [`lock_session_marker`]). Windows (`A-MED-02`): zamknięcie przed usunięciem —
+/// bez `FILE_SHARE_DELETE` własny uchwyt blokowałby usunięcie, a jeśli inna instancja zdążyła
+/// otworzyć opróżniony plik, usunięcie zawodzi i nie wywołuje `DELETE_PENDING`.
+pub(crate) fn release_session_marker(file: std::fs::File, path: &Path) -> std::io::Result<()> {
+    let emptied = file.set_len(0);
+    #[cfg(windows)]
+    drop(file);
+    let removed = match std::fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    };
+    #[cfg(not(windows))]
+    drop(file);
+    emptied.and(removed)
+}
+
 /// Wynik rozpoczęcia sesji.
 #[derive(Debug)]
 pub struct SessionStart {
@@ -362,9 +456,7 @@ impl SessionStart {
         if let Some(file) = self.lock_file {
             // Plik jest opróżniany pod blokadą przed usunięciem i zamknięciem uchwytu,
             // więc równoległy start nigdy nie uzna czystego wyjścia za awarię.
-            let _ = file.set_len(0);
-            let _ = std::fs::remove_file(&self.marker);
-            drop(file);
+            let _ = release_session_marker(file, &self.marker);
         }
     }
 
@@ -386,65 +478,54 @@ pub fn begin_session(dir: &Path, identity: &BuildIdentity) -> SessionStart {
     let mut unclean_report = None;
     let mut lock_file = None;
 
+    // LOW-01: gdy blokadę trzyma inna żywa instancja (albo system plików nie obsługuje blokad /
+    // zgłosił błąd I/O), nie emitujemy fałszywego raportu nieczystego zamknięcia i nie ruszamy
+    // znacznika.
     if std::fs::create_dir_all(dir).is_ok()
-        && let Ok(mut file) = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&marker)
+        && let Ok(Some(mut file)) = lock_session_marker(&marker)
     {
-        match file.try_lock() {
-            Ok(()) => {
-                // Odczyt poprzedniej treści i czasu modyfikacji przed nadpisaniem znacznika.
-                let marker_time = file.metadata().and_then(|m| m.modified()).ok();
-                let mut previous = String::new();
-                let _ = file.read_to_string(&mut previous);
-                if !previous.trim().is_empty() {
-                    let explained_by_panic = marker_time.is_some_and(|since| {
-                        all_reports(dir).iter().any(|(name, path)| {
-                            name.starts_with(PANIC_PREFIX)
-                                && std::fs::metadata(path)
-                                    .and_then(|m| m.modified())
-                                    .is_ok_and(|t| t >= since)
-                        })
-                    });
-                    if !explained_by_panic {
-                        let (time, stamp) = now_utc();
-                        let mut report = String::new();
-                        let _ = writeln!(report, "SPLogbook crash report");
-                        let _ = writeln!(report, "kind: unclean_shutdown");
-                        write_identity(&mut report, identity, &time);
-                        let _ = writeln!(
-                            report,
-                            "details: the previous session ended without a clean exit and without a \
-                             panic report (e.g. the process was killed, ran out of memory or crashed \
-                             outside Rust)."
-                        );
-                        let _ = writeln!(report, "previous_session:");
-                        for line in previous.lines() {
-                            let _ = writeln!(report, "  {line}");
-                        }
-                        unclean_report = write_report(dir, UNCLEAN_PREFIX, &stamp, &report).ok();
-                    }
+        // Odczyt poprzedniej treści i czasu modyfikacji przed nadpisaniem znacznika.
+        let marker_time = file.metadata().and_then(|m| m.modified()).ok();
+        let mut previous = String::new();
+        let _ = file.read_to_string(&mut previous);
+        if !previous.trim().is_empty() {
+            let explained_by_panic = marker_time.is_some_and(|since| {
+                all_reports(dir).iter().any(|(name, path)| {
+                    name.starts_with(PANIC_PREFIX)
+                        && std::fs::metadata(path)
+                            .and_then(|m| m.modified())
+                            .is_ok_and(|t| t >= since)
+                })
+            });
+            if !explained_by_panic {
+                let (time, stamp) = now_utc();
+                let mut report = String::new();
+                let _ = writeln!(report, "SPLogbook crash report");
+                let _ = writeln!(report, "kind: unclean_shutdown");
+                write_identity(&mut report, identity, &time);
+                let _ = writeln!(
+                    report,
+                    "details: the previous session ended without a clean exit and without a \
+                     panic report (e.g. the process was killed, ran out of memory or crashed \
+                     outside Rust)."
+                );
+                let _ = writeln!(report, "previous_session:");
+                for line in previous.lines() {
+                    let _ = writeln!(report, "  {line}");
                 }
-
-                let (time, _) = now_utc();
-                let mut content = String::new();
-                write_identity(&mut content, identity, &time);
-                let _ = writeln!(content, "pid: {}", std::process::id());
-                if file.seek(SeekFrom::Start(0)).is_ok() && file.set_len(0).is_ok() {
-                    let _ = file.write_all(content.as_bytes());
-                    let _ = file.flush();
-                }
-                lock_file = Some(file);
-            }
-            Err(std::fs::TryLockError::WouldBlock | std::fs::TryLockError::Error(_)) => {
-                // LOW-01: inna żywa instancja trzyma blokadę znacznika sesji (albo system plików
-                // nie obsługuje blokad / zgłosił błąd I/O). Nie emitujemy fałszywego raportu
-                // nieczystego zamknięcia i nie ruszamy znacznika.
+                unclean_report = write_report(dir, UNCLEAN_PREFIX, &stamp, &report).ok();
             }
         }
+
+        let (time, _) = now_utc();
+        let mut content = String::new();
+        write_identity(&mut content, identity, &time);
+        let _ = writeln!(content, "pid: {}", std::process::id());
+        if file.seek(SeekFrom::Start(0)).is_ok() && file.set_len(0).is_ok() {
+            let _ = file.write_all(content.as_bytes());
+            let _ = file.flush();
+        }
+        lock_file = Some(file);
     }
 
     enforce_retention(dir, MAX_KEPT_REPORTS);
@@ -903,5 +984,65 @@ mod tests {
             assert_eq!(pending_reports(&dir), []);
             assert!(!dir.join(SESSION_MARKER_FILE).exists());
         }
+    }
+
+    /// `10B.1a` (`A-MED-02`, Unix): uchwyt otwarty tuż przed czystym wyjściem poprzedniego
+    /// właściciela (opróżnienie, `unlink`, zwolnienie blokady) i nowy plik pod tą samą
+    /// ścieżką — blokada odpiętego i-węzła nie może dać własności. Znacznik jest otwierany
+    /// ponownie, a zwrócony uchwyt wskazuje plik, który leży pod ścieżką.
+    #[cfg(unix)]
+    #[test]
+    fn a_med_02_lock_on_an_unlinked_marker_is_retried() {
+        use std::os::unix::fs::MetadataExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join(SESSION_MARKER_FILE);
+        let mut swaps = 0;
+        let file = lock_session_marker_with(&marker, |path| {
+            if swaps < 2 {
+                // Poprzedni właściciel kończy czysto (usuwa plik), trzecia instancja zakłada
+                // nowy znacznik — zanim ta instancja zdąży założyć blokadę.
+                std::fs::remove_file(path).unwrap();
+                std::fs::write(path, b"").unwrap();
+                swaps += 1;
+            }
+        })
+        .unwrap()
+        .expect("owner after the retries");
+        assert_eq!(swaps, 2);
+        let held = file.metadata().unwrap();
+        let on_disk = std::fs::metadata(&marker).unwrap();
+        assert_eq!(
+            (held.dev(), held.ino()),
+            (on_disk.dev(), on_disk.ino()),
+            "the lock is on the file at the marker path"
+        );
+        // Inna instancja nie dostaje blokady tego samego znacznika.
+        assert!(lock_session_marker(&marker).unwrap().is_none());
+        release_session_marker(file, &marker).unwrap();
+        assert!(!marker.exists());
+
+        // Plik usunięty i niezałożony ponownie: otwarcie go odtwarza i blokuje nowy plik.
+        let mut removed = false;
+        let file = lock_session_marker_with(&marker, |path| {
+            if !removed {
+                std::fs::remove_file(path).unwrap();
+                removed = true;
+            }
+        })
+        .unwrap()
+        .expect("owner");
+        assert_eq!(
+            file.metadata().unwrap().ino(),
+            std::fs::metadata(&marker).unwrap().ino()
+        );
+
+        // Znacznik bez przerwy podmieniany: ograniczona liczba prób i błąd zamiast własności.
+        drop(file);
+        let err = lock_session_marker_with(&marker, |path| {
+            std::fs::remove_file(path).unwrap();
+            std::fs::write(path, b"").unwrap();
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("kept being replaced"), "{err}");
     }
 }

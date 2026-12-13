@@ -1456,6 +1456,7 @@
   "update.rollback_button": "↩ Torna alla versione precedente…",
   "update.rollback_none": "Nessuna copia del log precedente all'aggiornamento trovata per lo schema attuale (v{schema}). Il log non va ripristinato oppure è stato creato da questa versione.",
   "update.rollback_failed": "Impossibile preparare il ritorno alla versione precedente: {err}",
+  "update.rollback_plan_changed": "Il log è cambiato mentre la conferma era aperta (QSO nuovi o modificati). Non è stato modificato nulla. Esegui di nuovo «Torna alla versione precedente…» per verificare un piano aggiornato.",
   "update.rollback_confirm_title": "Ritorno alla versione precedente",
   "update.rollback_confirm_auto": "Il log verrà ripristinato dalla copia precedente all'aggiornamento (schema v{from}):\n{copy}\n\nQSO aggiunti dopo l'aggiornamento: {added}, modificati: {changed} — vengono esportati in un file ADIF.\nQSO eliminati dopo l'aggiornamento: {deleted} — tornano con la copia.\nPrima della sostituzione il programma salva una copia del log attuale; dopo potrà solo essere chiuso. Continuare?",
   "update.rollback_confirm_manual": "Un'installazione {kind} viene aggiornata dal suo installer o gestore di pacchetti — il programma non modificherà il log né i propri file.\nPreparerà un log per la versione precedente (schema v{from}) dalla copia:\n{copy}\ne un file ADIF con i QSO aggiunti ({added}) e modificati ({changed}) dopo l'aggiornamento. I QSO eliminati dopo l'aggiornamento ({deleted}) saranno nel log preparato. Continuare?",

@@ -199,10 +199,7 @@ impl FlexRadioConnection {
                 });
             }
 
-            if let Some(tap) = &self.frame_tap {
-                tap.record_lines(FrameDirection::Rx, &temp[..n]);
-            }
-            self.read_buffer.extend_from_slice(&temp[..n]);
+            self.extend_and_record_rx(&temp[..n]);
             let messages = self.codec.decode_stream(&mut self.read_buffer)?;
 
             for msg in messages {
@@ -249,6 +246,32 @@ impl FlexRadioConnection {
     /// Oznacza procedurę nawiązywania połączenia i subskrypcji jako zakończoną sukcesem (stan Ready).
     pub fn mark_ready(&mut self) {
         self.handshake_state = HandshakeState::Ready;
+    }
+
+    /// Dokleja odczytane bajty do `read_buffer` i rejestruje tylko **pełne** linie RX
+    /// (`10B.1a`, `C-04`): linia rozcięta między pakiety TCP (`grid=JO` + `81LC\n`, adres IP)
+    /// trafia do bufora diagnostyki w całości, więc redakcja raportu widzi całą wartość.
+    /// Niedokończona końcówka czeka w `read_buffer` na resztę linii.
+    fn extend_and_record_rx(&mut self, data: &[u8]) {
+        let old_len = self.read_buffer.len();
+        self.read_buffer.extend_from_slice(data);
+        let Some(tap) = &self.frame_tap else {
+            return;
+        };
+        // Początek pierwszej nierejestrowanej linii: za ostatnim `\n` sprzed doklejenia.
+        let start = self.read_buffer[..old_len]
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .map_or(0, |i| i + 1);
+        if let Some(last) = self.read_buffer[old_len..]
+            .iter()
+            .rposition(|b| *b == b'\n')
+        {
+            tap.record_lines(
+                FrameDirection::Rx,
+                &self.read_buffer[start..=old_len + last],
+            );
+        }
     }
 
     /// Ustawia rejestrację ramek (przed powitaniem, aby objęła `V`/`H`).
@@ -306,10 +329,7 @@ impl FlexRadioConnection {
                         actual: self.read_buffer.len() + n,
                     });
                 }
-                if let Some(tap) = &self.frame_tap {
-                    tap.record_lines(FrameDirection::Rx, &temp[..n]);
-                }
-                self.read_buffer.extend_from_slice(&temp[..n]);
+                self.extend_and_record_rx(&temp[..n]);
                 let more = self.codec.decode_stream(&mut self.read_buffer)?;
                 messages.extend(more);
             }
@@ -515,5 +535,65 @@ mod tests {
 
         server.await.expect("server join");
         conn.disconnect().await;
+    }
+
+    /// `10B.1a` (`C-04`): linia statusu rozcięta między dwa pakiety TCP (`grid=JO` +
+    /// `81LC …\n`) trafia do bufora diagnostyki jako jedna ramka RX — redakcja raportu widzi
+    /// całą wartość lokatora i adresu.
+    #[tokio::test]
+    async fn c_04_rx_frames_are_recorded_as_whole_lines() {
+        use crate::cat::frame_log::{FrameLogRegistry, FrameTap};
+        use crate::cat::routing::RigId;
+        let (listener, port) = setup_mock_socket().await;
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            sock.write_all(b"V3.7.4\nH0123ABCD\nS0123ABCD|radio grid=JO")
+                .await
+                .expect("write");
+            sock.flush().await.expect("flush");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            sock.write_all(b"81LC ip=203.0.113.5\n")
+                .await
+                .expect("write");
+            sock.flush().await.expect("flush");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+        let config = FlexRadioConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            read_timeout: Duration::from_millis(400),
+            ..Default::default()
+        };
+        let registry = FrameLogRegistry::default();
+        registry.set_enabled(true);
+        let rig = RigId::new("flex").unwrap();
+        let mut conn = FlexRadioConnection::connect(config).await.expect("connect");
+        conn.set_frame_tap(Some(FrameTap::new(registry.log_for(&rig))));
+        conn.perform_handshake().await.expect("handshake");
+        let mut statuses = 0;
+        for _ in 0..5 {
+            statuses += conn
+                .read_messages()
+                .await
+                .expect("read")
+                .iter()
+                .filter(|m| matches!(m, FlexInboundMessage::Status(_)))
+                .count();
+            if statuses > 0 {
+                break;
+            }
+        }
+        assert_eq!(statuses, 1);
+        server.await.expect("server join");
+        conn.disconnect().await;
+
+        let texts: Vec<String> = registry.snapshot().rigs[0]
+            .entries
+            .iter()
+            .map(|e| e.text.clone())
+            .collect();
+        assert_eq!(texts.len(), 3, "V, H and one whole status line: {texts:?}");
+        assert!(texts[2].contains("grid=JO81LC ip=203.0.113.5"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.starts_with("81LC")), "{texts:?}");
     }
 }

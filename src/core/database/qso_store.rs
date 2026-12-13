@@ -130,14 +130,46 @@ impl LogDatabase {
     /// `suspended = 1`. Delta po `COMMIT`: rekordy partii do `BATCH_DELTA_LIMIT`, większa partia
     /// to `JournalReset` dotkniętych dzienników.
     pub fn batch_insert_qsos(&self, qsos: &[QsoRecord]) -> Result<usize> {
+        self.batch_insert(qsos, false)
+            .map(|kept| kept.iter().filter(|k| **k).count())
+    }
+
+    /// Jak [`Self::batch_insert_qsos`] dla importu (`10B.1a`, `A-MED-05`): rekord, którego
+    /// tożsamość (`journal_id`, `identity_key` — indeks `idx_qso_identity_unique`) jest już w
+    /// bazie, jest pomijany w tej samej transakcji zamiast wycofywać całą partię. Chroni okno
+    /// między odczytem tożsamości z puli a zapisem partii (równoległy zapis WSJT-X, API, GUI,
+    /// sync). Zwraca, które rekordy (w kolejności wejścia) zapisano.
+    pub fn batch_insert_new_qsos(&self, qsos: &[QsoRecord]) -> Result<Vec<bool>> {
+        self.batch_insert(qsos, true)
+    }
+
+    fn batch_insert(&self, qsos: &[QsoRecord], skip_existing: bool) -> Result<Vec<bool>> {
         let tx = self.write_tx()?;
         let mut set = self.begin_changeset(&tx)?;
         let keep_rows = qsos.len() <= BATCH_DELTA_LIMIT;
         let last_id_before = Self::max_qso_id(&tx)?;
         tx.execute("UPDATE fts_control SET suspended = 1 WHERE id = 1", [])?;
         let mut ids = Vec::with_capacity(qsos.len());
+        let mut kept = Vec::with_capacity(qsos.len());
         let mut journals: Vec<String> = Vec::new();
         for qso in qsos {
+            if skip_existing
+                && let (Some(journal), Some(key)) =
+                    (qso.journal_id.as_deref(), qso.identity().canonical_key())
+            {
+                // NULL `journal_id` i niepełna tożsamość (NULL `identity_key`) nie podlegają
+                // unikalności indeksu — tylko pełna para jest sprawdzana.
+                let exists = tx
+                    .prepare_cached(
+                        "SELECT 1 FROM qso_records WHERE journal_id = ?1 AND identity_key = ?2",
+                    )?
+                    .exists(params![journal, key])?;
+                if exists {
+                    kept.push(false);
+                    continue;
+                }
+            }
+            kept.push(true);
             let id = insert_row(&tx, qso, None)?;
             ids.push(id);
             let stored = stored_record(qso, id);
@@ -170,7 +202,8 @@ impl LogDatabase {
                 set.into_batch_delta(BatchKind::Import, journals, keep_rows),
             );
         }
-        Ok(count)
+        debug_assert_eq!(count, kept.iter().filter(|k| **k).count());
+        Ok(kept)
     }
 
     /// Identyfikatory QSO pasujące do tekstu w `qso_fts` (FTS5 `trigram`, `MATCH`): znak,
@@ -755,9 +788,30 @@ fn read_extra_fields(conn: &rusqlite::Connection, qso_id: i64) -> Result<Vec<(St
 /// `None` dla tekstu krótszego niż 3 znaki (brak trigramu).
 #[must_use]
 pub fn fts_phrase(text: &str) -> Option<String> {
-    let text = text.trim();
+    let text = sanitize_search_text(text);
     if text.chars().count() < 3 {
         return None;
     }
     Some(format!("\"{}\"", text.replace('"', "\"\"")))
+}
+
+/// Najwięcej znaków tekstu wyszukiwania (`10B.1a`, `C-05`): dłuższe wejście tworzyłoby
+/// tysiące trigramów FTS5 (koszt CPU) bez sensu dla znaku, nazwy czy komentarza.
+pub const MAX_SEARCH_TEXT_CHARS: usize = 128;
+
+/// Tekst wyszukiwania bez znaków sterujących i ograniczony do [`MAX_SEARCH_TEXT_CHARS`]
+/// (`10B.1a`, `A-LOW-01` / `C-05`): FTS5 czyta argument `MATCH` jak łańcuch C, więc `\0`
+/// ucinał frazę w połowie cudzysłowu (błąd składni → HTTP 500 w REST API), a `LIKE` ucinał
+/// wzorzec.
+#[must_use]
+pub fn sanitize_search_text(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(MAX_SEARCH_TEXT_CHARS)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
 }
