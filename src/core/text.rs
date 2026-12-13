@@ -40,8 +40,8 @@ pub fn transliterate_pl(input: &str) -> String {
 
 /// Czy `haystack` zawiera `needle_upper` (wielkimi literami) bez rozróżniania wielkości liter:
 /// bajtowo dla ASCII, a dla Unicode znak po znaku przez `char::to_uppercase`. Ta sama reguła
-/// co w szybkim filtrze dziennika GUI (`logbook_table::contains_case_insensitive`) — używa jej
-/// `core::log_index`, żeby wyniki obu ścieżek były identyczne.
+/// co w filtrach GUI (`logbook_table::contains_case_insensitive`) — używa jej
+/// `core::log_index`, żeby wyniki były identyczne.
 #[must_use]
 pub fn contains_case_insensitive(haystack: &str, needle_upper: &str) -> bool {
     if needle_upper.is_empty() {
@@ -77,7 +77,7 @@ pub fn contains_case_insensitive(haystack: &str, needle_upper: &str) -> bool {
 }
 
 /// Pierwsze `N` cyfr ASCII tekstu, dopełnione zerami z prawej (klucz sortowania daty/czasu
-/// dziennika, jak `logbook_table::normalize_digits_stack` w GUI).
+/// dziennika `core::log_index`).
 #[must_use]
 pub fn leading_digits<const N: usize>(s: &str) -> [u8; N] {
     let mut out = [b'0'; N];

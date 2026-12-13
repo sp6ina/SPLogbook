@@ -10,13 +10,13 @@
 
 use eframe::egui;
 use splogbook::core::database::{Journal, LogDatabase};
+use splogbook::core::log_index::query::QueryResult;
 use splogbook::core::prefix::PrefixMatcher;
 use splogbook::core::qso::QsoRecord;
 use splogbook::core::scp::ScpEngine;
 use splogbook::core::station::AppConfig;
 use splogbook::gui::app::{AppDeps, AppInit, ShutdownPolicy, SpLogApp};
 use splogbook::gui::pagination::{PageMode, PaginationInput, PaginationWindow, paginate};
-use splogbook::gui::state::LogViewState;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
@@ -25,7 +25,7 @@ const PAGE_SIZE: usize = 50;
 /// Limit oczekiwania na `LogIndex` i wynik widoku (`v1.5.0` #5: workery `log-load`/`log-view`).
 const SETTLE: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Liczba wierszy widoku po filtrach (silnik `LogIndex` albo bufor ścieżki awaryjnej).
+/// Liczba wierszy widoku po filtrach (wynik silnika `LogIndex`).
 fn view_total(app: &SpLogApp) -> usize {
     app.log_view_total()
 }
@@ -147,23 +147,30 @@ fn assert_page_invariants(app: &SpLogApp) {
 
 /// IDs of the records currently visible on the page (production selection path).
 fn current_page_ids(app: &mut SpLogApp) -> Vec<i64> {
-    if app.log.mode == splogbook::gui::state::LogViewMode::Indexed {
-        let window = app.log_view.pagination_window(view_total(app));
-        return app
-            .log
-            .result
-            .as_ref()
-            .and_then(|result| window.slice_of(&result.ids))
-            .map(<[i64]>::to_vec)
-            .unwrap_or_default();
-    }
-    let log_id = app.active_journal.id.clone();
-    let profile_id = app.config.active_profile_id.clone();
-    let selection = app.log_view.select_page_indices(&log_id, &profile_id);
-    selection
-        .indices
-        .iter()
-        .filter_map(|&index| app.log_view.recent_qsos.get(index).and_then(|qso| qso.id))
+    let window = app.log_view.pagination_window(view_total(app));
+    app.log
+        .result
+        .as_ref()
+        .and_then(|result| window.slice_of(&result.ids))
+        .map(<[i64]>::to_vec)
+        .unwrap_or_default()
+}
+
+/// Renders one frame of the log table without waiting for the background workers (the state
+/// injected by a fault test is drawn as it is).
+fn render_frame_now(app: &mut SpLogApp) {
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        splogbook::gui::logbook_table::render_logbook_body(app, ui);
+    });
+    out.textures_delta.clear();
+}
+
+/// IDs of the whole active journal (index order).
+fn journal_ids(app: &mut SpLogApp) -> HashSet<i64> {
+    app.journal_rows()
+        .into_iter()
+        .filter_map(|q| q.id)
         .collect()
 }
 
@@ -716,18 +723,29 @@ fn fault_injected_sort_column_is_safe() {
 
 #[test]
 fn inconsistent_cache_is_repaired_on_render() {
-    // Wstrzyknięcie usterki w bufor dotyczy silnika ścieżki awaryjnej (`legacy`).
+    // `v1.5.0` #10 (10B.1, O3): usterka wstrzykiwana w wynik silnika `LogIndex` (`log.result`).
     let mut app = app_with_rows(120);
-    app.set_log_view_mode(splogbook::gui::state::LogViewMode::Legacy);
     app.log_view.page = 1;
     app.log_view.page_size = PAGE_SIZE;
     render_one_frame(&mut app);
+    let valid = journal_ids(&mut app);
+    assert_eq!(valid.len(), 120);
 
-    // Deterministic fault injection: a same-length cache with impossible indices.
-    app.log_view.cache.sorted_indices = vec![usize::MAX; 120];
+    // Deterministic fault injection: a same-length result with impossible ids.
+    app.log.result = Some(QueryResult {
+        ids: vec![i64::MAX; 120],
+        revision: 0,
+    });
+    render_frame_now(&mut app);
+    assert_page_invariants(&app);
+
+    // A stale result is recomputed from the index on the next settled frame.
+    app.log.result_key = None;
+    app.log.submitted = None;
     render_one_frame(&mut app);
-
-    assert_eq!(app.log_view.cache.sorted_indices.len(), 120);
+    let ids = &app.log.result.as_ref().expect("repaired result").ids;
+    assert_eq!(ids.len(), 120);
+    assert!(ids.iter().all(|id| valid.contains(id)));
     assert_page_invariants(&app);
 }
 
@@ -743,12 +761,12 @@ fn nonexistent_selection_id_is_safe() {
 
 #[test]
 fn malformed_optional_row_data_renders() {
-    // Wiersz wstawiany wprost do bufora: silnik ścieżki awaryjnej (`legacy`).
+    // `v1.5.0` #10 (10B.1, O3): wiersz z pustymi polami wstawiany przez bazę.
     let mut app = empty_app();
-    app.set_log_view_mode(splogbook::gui::state::LogViewMode::Legacy);
     app.log_view.page_size = PAGE_SIZE;
-    app.log_view.recent_qsos = vec![QsoRecord {
-        id: Some(1),
+    let journal_id = app.active_journal.id.clone();
+    let malformed = QsoRecord {
+        journal_id: Some(journal_id),
         callsign: "TST".to_string(),
         band: String::new(),
         mode: String::new(),
@@ -761,9 +779,17 @@ fn malformed_optional_row_data_renders() {
         comment: None,
         audio_file: None,
         ..Default::default()
-    }];
-    app.log_view.bump_revision();
+    };
+    app.services
+        .log_db
+        .lock()
+        .expect("log_db lock")
+        .insert_qso(&malformed)
+        .expect("synthetic QSO insert");
+    app.reload_qsos();
     render_one_frame(&mut app);
+    assert_eq!(view_total(&app), 1);
+    assert_eq!(current_page_ids(&mut app).len(), 1);
     assert_page_invariants(&app);
 }
 
@@ -924,87 +950,105 @@ fn stress_page_size_changes_5000() {
     }
 }
 
+/// Window of the current page over the settled `LogIndex` result, with the slice the table
+/// draws (`v1.5.0` #10, 10B.1, O2: the stress series run on the production flow).
+fn settled_page(app: &mut SpLogApp) -> (PaginationWindow, Vec<i64>) {
+    assert!(app.settle_log(SETTLE), "the log settles");
+    let total = view_total(app);
+    let window = app.log_view.pagination_window(total);
+    assert!(window.start <= window.end);
+    assert!(window.end <= total);
+    let page = current_page_ids(app);
+    assert_eq!(page.len(), window.end - window.start);
+    (window, page)
+}
+
 #[test]
 fn stress_deletion_on_last_page_3000() {
-    let mut state = LogViewState {
-        recent_qsos: (1..=3_000)
-            .map(|index| synthetic_qso(index, "stress"))
-            .collect(),
-        page_size: 50,
-        ..Default::default()
-    };
-    state.page = usize::MAX;
+    let mut app = app_with_rows(3_000);
+    app.log_view.page_size = 50;
+    app.log_view.page = usize::MAX;
     for _ in 0..3_000usize {
-        let total = state.recent_qsos.len();
-        let window = state.pagination_window(total);
-        assert!(window.start <= window.end);
-        assert!(window.end <= total);
-        state.recent_qsos.pop();
+        let (window, page) = settled_page(&mut app);
+        assert_eq!(window.normalized_page + 1, window.page_count);
+        let last = *page.last().expect("the last page has a row");
+        app.delete_qso_by_id(last);
+        app.log_view.page = usize::MAX;
     }
-    assert!(state.recent_qsos.is_empty());
-    assert_eq!(state.pagination_window(0).page_count, 0);
+    assert_eq!(journal_len(&mut app), 0);
+    assert_eq!(view_total(&app), 0);
+    assert_eq!(app.log_view.pagination_window(0).page_count, 0);
 }
 
 #[test]
 fn stress_rapid_filter_transitions_3000() {
-    let mut state = LogViewState {
-        recent_qsos: (1..=400)
-            .map(|index| synthetic_qso(index, "stress"))
-            .collect(),
-        page_size: 25,
-        ..Default::default()
-    };
+    let mut app = app_with_rows(400);
+    app.log_view.page_size = 25;
     for iteration in 0..3_000usize {
-        state.search_query = match iteration % 4 {
-            0 => String::new(),
-            1 => "TST00".to_string(),
-            2 => "TST0001".to_string(),
-            _ => "NO-MATCH".to_string(),
+        let (query, expected) = match iteration % 4 {
+            0 => ("", 400),
+            // TST0001..TST0099.
+            1 => ("TST00", 99),
+            2 => ("TST0001", 1),
+            _ => ("NO-MATCH", 0),
         };
-        let filtered = if state.search_query.is_empty() {
-            400
-        } else if state.search_query == "TST0001" {
-            1
-        } else if state.search_query == "NO-MATCH" {
-            0
-        } else {
-            9
-        };
-        state.page = iteration % 17;
-        let window = state.pagination_window(filtered);
-        assert!(window.end <= filtered);
-        assert!(window.start <= window.end);
+        search(&mut app, query);
+        app.log_view.page = iteration % 17;
+        settled_page(&mut app);
+        assert_eq!(view_total(&app), expected, "query {query:?}");
     }
 }
 
 #[test]
 fn stress_filter_and_sort_3000() {
+    let mut app = app_with_rows(700);
     for iteration in 0..3_000usize {
-        let total = iteration % 700;
-        for sort in 0u8..5 {
-            let window = paginate(PaginationInput {
-                requested_page: iteration % 11,
-                page_size: usize::from(sort) + 1,
-                total_items: total,
-            });
-            assert!(window.end <= total);
-        }
+        let sort = u8::try_from(iteration % 5).unwrap_or(0);
+        app.log_view.sort_column = sort;
+        app.log_view.sort_asc = iteration % 2 == 0;
+        let query = match iteration % 3 {
+            0 => String::new(),
+            1 => synthetic_callsign(1 + iteration % 700),
+            _ => "TST06".to_string(),
+        };
+        search(&mut app, &query);
+        app.log_view.page = iteration % 11;
+        app.log_view.page_size = usize::from(sort) + 1;
+        let (_, page) = settled_page(&mut app);
+        assert!(page.iter().all(|id| *id > 0));
+        // Pure model at the same boundaries (no data).
+        let window = paginate(PaginationInput {
+            requested_page: iteration % 11,
+            page_size: usize::from(sort) + 1,
+            total_items: iteration % 700,
+        });
+        assert!(window.end <= iteration % 700);
     }
 }
 
 #[test]
 fn stress_journal_switching_2000() {
-    let mut state = LogViewState::default();
+    let mut app = empty_app();
+    let sizes = [0usize, 1, 49, 50, 51, 120, 199, 7];
+    let mut journals = Vec::new();
+    let mut first = 1;
+    for (n, size) in sizes.iter().enumerate() {
+        let journal = create_journal(&app, &format!("stress-{n}"), &format!("Stress {n}"));
+        insert_rows(&app, &journal.id, first, *size);
+        first += size;
+        journals.push(journal);
+    }
     for iteration in 0..2_000usize {
-        state.recent_qsos = (1..=(iteration % 200))
-            .map(|index| synthetic_qso(index, "journal"))
-            .collect();
-        state.page = iteration;
-        state.selected_qso_ids.clear();
-        let total = state.recent_qsos.len();
-        let window = state.pagination_window(total);
-        assert!(window.start <= window.end);
-        assert!(window.end <= total);
+        let n = iteration % journals.len();
+        app.switch_active_journal(journals[n].clone());
+        app.log_view.page = iteration;
+        app.log_view.selected_qso_ids.clear();
+        settled_page(&mut app);
+        assert_eq!(view_total(&app), sizes[n]);
+        assert_eq!(
+            app.log_index().expect("index").journal_id(),
+            journals[n].id.as_str()
+        );
     }
 }
 

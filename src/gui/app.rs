@@ -287,10 +287,7 @@ impl SpLogApp {
             digital,
             entry: crate::gui::state::QsoEntryState::new(&init.config),
             log_view: crate::gui::state::LogViewState::default(),
-            log: crate::gui::state::LogPipeline {
-                mode: crate::gui::state::LogViewMode::from_env(),
-                ..Default::default()
-            },
+            log: crate::gui::state::LogPipeline::default(),
 
             cat: Self::initial_cat_state(&init.config),
 
@@ -352,9 +349,6 @@ impl SpLogApp {
         // O10 („okno najpierw”): dziennik, SCP i dyplomy ładuje worker `log-load` w tle;
         // `build` niczego z nich nie czyta, więc pierwsza klatka nie czeka na dziennik.
         app.request_log_load(crate::core::log_index::loader::steps::ALL);
-        if app.log.mode == crate::gui::state::LogViewMode::Legacy {
-            app.reload_legacy_buffer();
-        }
 
         app.apply_ui_state(&init.config.ui_state);
 

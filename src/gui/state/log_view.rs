@@ -22,41 +22,11 @@ pub enum UndoAction {
     },
 }
 
-/// Klucz bufora widoku tabeli łączności (PERF-002).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LogViewCacheKey {
-    pub profile_id: String,
-    pub log_identity: String,
-    pub log_revision: u64,
-    pub search_query: String,
-    pub drill_filter: Option<DrillFilter>,
-    pub sort_column: u8,
-    pub sort_asc: bool,
-}
-
-/// Pamięć podręczna posortowanych i przefiltrowanych indeksów oraz unikalnych znaków (PERF-002).
-#[derive(Debug, Clone, Default)]
-pub struct LogViewCache {
-    pub key: Option<LogViewCacheKey>,
-    pub sorted_indices: Vec<usize>,
-}
-
-/// Bezpieczne okno bieżącej strony: znormalizowany zakres i skopiowane indeksy.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PageSelection {
-    pub window: PaginationWindow,
-    pub indices: Vec<usize>,
-    /// `true`, gdy uszkodzony cache został jednorazowo odbudowany.
-    pub repaired: bool,
-}
-
-/// Stan widoku dziennika. Pola `recent_qsos`, `qso_numbers`, `cache` i `buffer_is_filtered`
-/// należą wyłącznie do ścieżki awaryjnej `SPLOG_LOG_VIEW=legacy` (O13); domyślna ścieżka
-/// (`v1.5.0` #5) trzyma je puste, a wiersze tabeli bierze z `LogIndex` i cache stron.
+/// Stan widoku dziennika: filtr, sortowanie, strona, zaznaczenie i historia operacji. Wiersze
+/// tabeli pochodzą z `LogIndex` i cache stron (`v1.5.0` #5); bufor całego dziennika w RAM
+/// ścieżki awaryjnej `SPLOG_LOG_VIEW=legacy` usunięto w `v1.5.0` #10 (10B.1, O1(b)).
 #[derive(Debug, Clone)]
 pub struct LogViewState {
-    pub recent_qsos: Vec<QsoRecord>,
-    pub qso_numbers: HashMap<i64, usize>,
     pub search_query: String,
     pub drill_filter: Option<DrillFilter>,
     pub editing_qso: Option<QsoRecord>,
@@ -71,18 +41,14 @@ pub struct LogViewState {
     pub undo_stack: VecDeque<UndoAction>,
     pub redo_stack: VecDeque<UndoAction>,
     pub lotw_users_cache: HashMap<String, bool>,
+    /// Rośnie przy każdej zmianie dziennika widocznej dla widoków pochodnych (statystyki,
+    /// mapa, dyplomy, okno zawodów).
     pub log_revision: u64,
-    pub cache: LogViewCache,
-    /// `true` while `recent_qsos` holds an advanced-filter result instead of the whole journal.
-    /// Statystyki, mapa i dyplomy czytają zawsze cały dziennik z `LogIndex` (H-17, O6).
-    pub buffer_is_filtered: bool,
 }
 
 impl Default for LogViewState {
     fn default() -> Self {
         Self {
-            recent_qsos: Vec::new(),
-            qso_numbers: HashMap::new(),
             search_query: String::new(),
             drill_filter: None,
             editing_qso: None,
@@ -97,188 +63,13 @@ impl Default for LogViewState {
             redo_stack: VecDeque::new(),
             lotw_users_cache: HashMap::new(),
             log_revision: 0,
-            cache: LogViewCache::default(),
-            buffer_is_filtered: false,
         }
     }
 }
 
 impl LogViewState {
-    pub fn invalidate_cache(&mut self) {
-        self.cache.key = None;
-        self.cache.sorted_indices.clear();
-        self.log_revision = self.log_revision.wrapping_add(1);
-    }
-
     pub fn bump_revision(&mut self) {
         self.log_revision = self.log_revision.wrapping_add(1);
-    }
-
-    /// Replaces the buffer with journal rows in `ORDER_CHRONO_DESC` order and numbers them.
-    pub fn set_journal_rows(&mut self, rows: Vec<QsoRecord>) {
-        self.recent_qsos = rows;
-        self.buffer_is_filtered = false;
-        self.renumber();
-        self.bump_revision();
-    }
-
-    /// Replaces the buffer with an advanced-filter result; journal numbers are kept. Bez
-    /// drugiej kopii dziennika (O6): zdjęcie filtra wczytuje dziennik ponownie.
-    pub fn set_filtered_rows(&mut self, rows: Vec<QsoRecord>) {
-        self.recent_qsos = rows;
-        self.buffer_is_filtered = true;
-        self.bump_revision();
-    }
-
-    /// Chronological numbers derived from the buffer order: the oldest QSO is number 1.
-    fn renumber(&mut self) {
-        let total = self.recent_qsos.len();
-        self.qso_numbers.clear();
-        self.qso_numbers.reserve(total);
-        for (index, qso) in self.recent_qsos.iter().enumerate() {
-            if let Some(id) = qso.id {
-                self.qso_numbers.insert(id, total - index);
-            }
-        }
-    }
-
-    /// Inserts or replaces one stored QSO at its chronological position without reloading the
-    /// journal. Rows without an id are ignored.
-    pub fn upsert_record(&mut self, qso: QsoRecord) {
-        let Some(id) = qso.id else {
-            return;
-        };
-        if let Some(existing) = self.recent_qsos.iter().position(|q| q.id == Some(id)) {
-            self.recent_qsos.remove(existing);
-        }
-        let key = crate::core::database::schema::chrono_key(&qso);
-        let position = self
-            .recent_qsos
-            .partition_point(|q| crate::core::database::schema::chrono_key(q) > key);
-        self.recent_qsos.insert(position, qso);
-        if position == 0 && !self.qso_numbers.contains_key(&id) {
-            self.qso_numbers.insert(id, self.recent_qsos.len());
-        } else {
-            self.renumber();
-        }
-        self.bump_revision();
-    }
-
-    /// Removes the given QSOs from the buffer and the selection.
-    pub fn remove_records(&mut self, ids: &[i64]) {
-        let ids: HashSet<i64> = ids.iter().copied().collect();
-        self.recent_qsos
-            .retain(|q| q.id.is_none_or(|id| !ids.contains(&id)));
-        self.selected_qso_ids.retain(|id| !ids.contains(id));
-        self.renumber();
-        self.bump_revision();
-    }
-
-    pub fn is_cache_valid(&self, log_identity: &str, profile_id: &str) -> bool {
-        if let Some(ref k) = self.cache.key {
-            k.log_identity == log_identity
-                && k.profile_id == profile_id
-                && k.log_revision == self.log_revision
-                && k.search_query == self.search_query
-                && k.drill_filter == self.drill_filter
-                && k.sort_column == self.sort_column
-                && k.sort_asc == self.sort_asc
-        } else {
-            false
-        }
-    }
-
-    /// Builds (or reuses) the filtered and sorted row indices of the log table (PERF-002).
-    ///
-    /// STAGE-V141 #2 (P-09): a valid cache costs no allocation per frame — the key is compared
-    /// field by field and only built when the result changes. When the only change is a
-    /// longer search query that contains the previous one (typing into the filter), the
-    /// previous result is narrowed in place: every row matching the longer query also
-    /// matches its substring, and filtering keeps the sort order, so no full scan or sort runs.
-    pub fn ensure_sorted_indices_cached(&mut self, log_identity: &str, profile_id: &str) {
-        if self.is_cache_valid(log_identity, profile_id) {
-            return;
-        }
-
-        let query = self.search_query.trim().to_uppercase();
-        let can_narrow = self.cache.key.as_ref().is_some_and(|k| {
-            k.log_identity == log_identity
-                && k.profile_id == profile_id
-                && k.log_revision == self.log_revision
-                && k.drill_filter == self.drill_filter
-                && k.sort_column == self.sort_column
-                && k.sort_asc == self.sort_asc
-                && query.contains(k.search_query.trim().to_uppercase().as_str())
-        });
-
-        if can_narrow {
-            let rows = &self.recent_qsos;
-            self.cache.sorted_indices.retain(|&i| {
-                rows.get(i)
-                    .is_some_and(|qso| row_matches_query(qso, &query))
-            });
-        } else {
-            let drill = self.drill_filter.as_ref();
-            let mut sorted: Vec<usize> = self
-                .recent_qsos
-                .iter()
-                .enumerate()
-                .filter(|(_, qso)| {
-                    drill.is_none_or(|d| d.matches(qso)) && row_matches_query(qso, &query)
-                })
-                .map(|(i, _)| i)
-                .collect();
-
-            let sc = self.sort_column;
-            let sa = self.sort_asc;
-            sorted.sort_by(|&a, &b| {
-                let (Some(qa), Some(qb)) = (self.recent_qsos.get(a), self.recent_qsos.get(b))
-                else {
-                    // Nieosiągalne: `a` i `b` pochodzą z `0..recent_qsos.len()`.
-                    // Deterministyczny porządek zamiast paniki.
-                    return a.cmp(&b);
-                };
-                let ord = match sc {
-                    1 => qa.callsign.cmp(&qb.callsign),
-                    2 => qa.band.cmp(&qb.band),
-                    3 => qa.mode.cmp(&qb.mode),
-                    4 => qa
-                        .country
-                        .as_deref()
-                        .unwrap_or("")
-                        .cmp(qb.country.as_deref().unwrap_or("")),
-                    _ => {
-                        let da =
-                            crate::gui::logbook_table::normalize_digits_stack::<8>(&qa.qso_date);
-                        let db =
-                            crate::gui::logbook_table::normalize_digits_stack::<8>(&qb.qso_date);
-                        da.cmp(&db)
-                            .then_with(|| {
-                                let ta = crate::gui::logbook_table::normalize_digits_stack::<6>(
-                                    &qa.time_on,
-                                );
-                                let tb = crate::gui::logbook_table::normalize_digits_stack::<6>(
-                                    &qb.time_on,
-                                );
-                                ta.cmp(&tb)
-                            })
-                            .then_with(|| qa.id.cmp(&qb.id))
-                    }
-                };
-                if sa { ord } else { ord.reverse() }
-            });
-            self.cache.sorted_indices = sorted;
-        }
-
-        self.cache.key = Some(LogViewCacheKey {
-            profile_id: profile_id.to_string(),
-            log_identity: log_identity.to_string(),
-            log_revision: self.log_revision,
-            search_query: self.search_query.clone(),
-            drill_filter: self.drill_filter.clone(),
-            sort_column: self.sort_column,
-            sort_asc: self.sort_asc,
-        });
     }
 
     /// Normalizuje `page` względem bieżącego wyniku i zwraca okno paginacji.
@@ -293,68 +84,6 @@ impl LogViewState {
         self.page = window.normalized_page;
         window
     }
-
-    /// Buduje bezpieczną listę indeksów bieżącej strony.
-    ///
-    /// Cache jest budowany z `recent_qsos`, więc indeksy powinny zawsze być w
-    /// granicach. Gdyby jednak stan był niespójny (np. po przyszłej zmianie
-    /// ścieżki danych), cache jest jednorazowo odbudowywany, a dopiero trwałe
-    /// naruszenie inwariantu daje kontrolowany pusty widok i wpis w logu.
-    pub fn select_page_indices(&mut self, log_identity: &str, profile_id: &str) -> PageSelection {
-        self.ensure_sorted_indices_cached(log_identity, profile_id);
-        let mut window = self.pagination_window(self.cache.sorted_indices.len());
-        let mut repaired = false;
-        let indices = loop {
-            let candidate = window.slice_of(&self.cache.sorted_indices);
-            let is_valid = candidate
-                .is_some_and(|slice| slice.iter().all(|&index| index < self.recent_qsos.len()));
-            if is_valid {
-                break candidate.map(<[usize]>::to_vec).unwrap_or_default();
-            }
-            if repaired {
-                log::error!(
-                    "logbook pagination invariant violated after cache repair (window {}..{} over {} cached indices)",
-                    window.start,
-                    window.end,
-                    self.cache.sorted_indices.len()
-                );
-                break Vec::new();
-            }
-            repaired = true;
-            self.invalidate_cache();
-            self.ensure_sorted_indices_cached(log_identity, profile_id);
-            window = self.pagination_window(self.cache.sorted_indices.len());
-        };
-        PageSelection {
-            window,
-            indices,
-            repaired,
-        }
-    }
-
-    pub fn get_or_compute_sorted_indices<'a>(
-        &'a mut self,
-        log_identity: &str,
-        profile_id: &str,
-    ) -> &'a [usize] {
-        self.ensure_sorted_indices_cached(log_identity, profile_id);
-        &self.cache.sorted_indices
-    }
-}
-
-/// Free-text filter of the log table: callsign, band, mode, country, name, QTH, locator or
-/// comment contains `query_upper` (already trimmed and upper-cased). An empty query matches.
-fn row_matches_query(qso: &QsoRecord, query_upper: &str) -> bool {
-    use crate::gui::logbook_table::contains_case_insensitive as has;
-    query_upper.is_empty()
-        || has(&qso.callsign, query_upper)
-        || has(&qso.band, query_upper)
-        || has(&qso.mode, query_upper)
-        || has(qso.country.as_deref().unwrap_or(""), query_upper)
-        || has(qso.name.as_deref().unwrap_or(""), query_upper)
-        || has(qso.qth.as_deref().unwrap_or(""), query_upper)
-        || has(qso.gridsquare.as_deref().unwrap_or(""), query_upper)
-        || has(qso.comment.as_deref().unwrap_or(""), query_upper)
 }
 
 #[cfg(test)]
@@ -364,8 +93,6 @@ mod tests {
     #[test]
     fn default_matches_initial_values() {
         let state = LogViewState::default();
-        assert_eq!(state.recent_qsos, [] as [QsoRecord; 0]);
-        assert_eq!(state.qso_numbers.len(), 0);
         assert_eq!(state.search_query, "");
         assert!(state.drill_filter.is_none());
         assert!(state.editing_qso.is_none());
@@ -380,80 +107,16 @@ mod tests {
         assert_eq!(state.redo_stack.len(), 0);
         assert_eq!(state.lotw_users_cache.len(), 0);
         assert_eq!(state.log_revision, 0);
-        assert_eq!(state.cache.sorted_indices, [] as [usize; 0]);
     }
 
-    fn synthetic_rows(count: usize) -> Vec<QsoRecord> {
-        (0..count)
-            .map(|index| {
-                let mut qso = QsoRecord::new(format!("TST{index:04}"), "20m", "CW");
-                qso.id = Some(index as i64 + 1);
-                qso
-            })
-            .collect()
-    }
-
-    /// STAGE-V141 #2 (P-09): narrowing the cached result while typing gives exactly the indices
-    /// of a full rebuild, for longer queries, Backspace, drill-down and sort changes.
     #[test]
-    fn v141_filter_narrowing_equals_a_full_rebuild() {
-        let calls = [
-            "SP5ABC", "SP5XYZ", "SP6INA", "DL1ABC", "SQ5SP", "OK1SPA", "sp5low", "ŻSP5Ł",
-        ];
-        let mut state = LogViewState::default();
-        let rows: Vec<QsoRecord> = (0..400)
-            .map(|index| {
-                let call = calls[index % calls.len()];
-                let band = if index % 3 == 0 { "40m" } else { "20m" };
-                let mut qso = QsoRecord::new(format!("{call}{}", index % 7), band, "CW");
-                qso.id = Some(index as i64 + 1);
-                qso.qso_date = format!("2026{:02}{:02}", 1 + index % 12, 1 + index % 28);
-                qso.time_on = format!("{:02}{:02}00", index % 24, index % 60);
-                qso.comment = (index % 5 == 0).then(|| "via SP5 bureau".to_string());
-                qso
-            })
-            .collect();
-        state.set_journal_rows(rows);
-
-        let full = |state: &LogViewState| {
-            let mut fresh = state.clone();
-            fresh.cache = LogViewCache::default();
-            fresh.ensure_sorted_indices_cached("journal", "profile");
-            fresh.cache.sorted_indices
+    fn bump_revision_wraps_without_overflow() {
+        let mut state = LogViewState {
+            log_revision: u64::MAX,
+            ..Default::default()
         };
-
-        let steps: [(&str, Option<DrillFilter>, u8, bool); 12] = [
-            ("", None, 0, false),
-            ("s", None, 0, false),
-            ("sp", None, 0, false),
-            ("sp5", None, 0, false),
-            ("SP5A", None, 0, false),
-            (" sp5a ", None, 0, false),
-            ("sp5", None, 0, false),
-            ("sp5", Some(DrillFilter::Band("20m".to_string())), 0, false),
-            ("sp5 ", Some(DrillFilter::Band("20m".to_string())), 1, true),
-            ("p5", Some(DrillFilter::Band("20m".to_string())), 1, true),
-            ("xsp5", None, 1, true),
-            ("ł", None, 0, false),
-        ];
-        for (query, drill, sort_column, sort_asc) in steps {
-            state.search_query = query.to_string();
-            state.drill_filter = drill;
-            state.sort_column = sort_column;
-            state.sort_asc = sort_asc;
-            state.ensure_sorted_indices_cached("journal", "profile");
-            assert!(state.is_cache_valid("journal", "profile"));
-            assert_eq!(state.cache.sorted_indices, full(&state), "query {query:?}");
-        }
-        assert_ne!(state.cache.sorted_indices, [] as [usize; 0]);
-
-        // A new revision never narrows a stale result.
-        state.search_query = "sp".to_string();
-        state.ensure_sorted_indices_cached("journal", "profile");
         state.bump_revision();
-        state.search_query = "sp6".to_string();
-        state.ensure_sorted_indices_cached("journal", "profile");
-        assert_eq!(state.cache.sorted_indices, full(&state));
+        assert_eq!(state.log_revision, 0);
     }
 
     #[test]
@@ -475,127 +138,5 @@ mod tests {
         let window = state.pagination_window(0);
         assert_eq!(state.page, 0);
         assert_eq!((window.page_count, window.start, window.end), (0, 0, 0));
-    }
-
-    #[test]
-    fn select_page_indices_returns_bounded_indices() {
-        let mut state = LogViewState {
-            recent_qsos: synthetic_rows(120),
-            page: 2,
-            page_size: 50,
-            ..Default::default()
-        };
-        let selection = state.select_page_indices("journal", "profile");
-        assert!(!selection.repaired);
-        assert_eq!(selection.window.normalized_page, 2);
-        assert_eq!(selection.window.page_count, 3);
-        assert_eq!(selection.indices.len(), 20);
-        assert!(selection.indices.iter().all(|&index| index < 120));
-    }
-
-    #[test]
-    fn select_page_indices_repairs_an_out_of_range_cache() {
-        let mut state = LogViewState {
-            recent_qsos: synthetic_rows(120),
-            page: 1,
-            page_size: 50,
-            ..Default::default()
-        };
-        let _ = state.select_page_indices("journal", "profile");
-        // Symulacja naruszenia inwariantu: cache wskazuje poza bufor.
-        state.cache.sorted_indices = vec![999, 1000];
-        let selection = state.select_page_indices("journal", "profile");
-        assert!(selection.repaired);
-        assert_eq!(selection.indices.len(), 50);
-        assert!(selection.indices.iter().all(|&index| index < 120));
-        assert!(selection.window.start <= selection.window.end);
-    }
-
-    fn dated(id: i64, date: &str, time: &str) -> QsoRecord {
-        let mut qso = QsoRecord::new(format!("SP{id}AA"), "20m", "CW");
-        qso.id = Some(id);
-        qso.qso_date = date.to_string();
-        qso.time_on = time.to_string();
-        qso
-    }
-
-    fn ids(state: &LogViewState) -> Vec<i64> {
-        state.recent_qsos.iter().filter_map(|q| q.id).collect()
-    }
-
-    fn assert_numbers_follow_order(state: &LogViewState) {
-        let total = state.recent_qsos.len();
-        assert_eq!(state.qso_numbers.len(), total);
-        for (index, qso) in state.recent_qsos.iter().enumerate() {
-            let number = qso.id.and_then(|id| state.qso_numbers.get(&id).copied());
-            assert_eq!(number, Some(total - index));
-        }
-    }
-
-    #[test]
-    fn upsert_record_keeps_chronological_order_and_numbers() {
-        let mut state = LogViewState::default();
-        state.set_journal_rows(vec![
-            dated(3, "20261003", "1200"),
-            dated(2, "20261002", "1200"),
-            dated(1, "20261001", "1200"),
-        ]);
-        let revision = state.log_revision;
-
-        state.upsert_record(dated(4, "20261004", "0000"));
-        assert_eq!(ids(&state), [4, 3, 2, 1]);
-        state.upsert_record(dated(5, "2026-10-02", "12:30"));
-        assert_eq!(ids(&state), [4, 3, 5, 2, 1]);
-        assert_numbers_follow_order(&state);
-        assert!(state.log_revision > revision);
-
-        // An edited row moves to its new position instead of being duplicated.
-        state.upsert_record(dated(2, "20261005", "0100"));
-        assert_eq!(ids(&state), [2, 4, 3, 5, 1]);
-        assert_numbers_follow_order(&state);
-
-        state.upsert_record(QsoRecord::new("NOID", "20m", "CW"));
-        assert_eq!(state.recent_qsos.len(), 5, "rows without an id are ignored");
-    }
-
-    #[test]
-    fn remove_records_renumbers_and_clears_the_selection() {
-        let mut state = LogViewState::default();
-        state.set_journal_rows(vec![
-            dated(3, "20261003", "1200"),
-            dated(2, "20261002", "1200"),
-            dated(1, "20261001", "1200"),
-        ]);
-        state.selected_qso_ids = HashSet::from([2, 3]);
-        state.remove_records(&[2]);
-        assert_eq!(ids(&state), [3, 1]);
-        assert_eq!(state.selected_qso_ids, HashSet::from([3]));
-        assert_numbers_follow_order(&state);
-    }
-
-    #[test]
-    fn filtered_rows_are_flagged_and_keep_journal_numbers() {
-        let mut state = LogViewState::default();
-        state.set_journal_rows(vec![
-            dated(2, "20261002", "1200"),
-            dated(1, "20261001", "1200"),
-        ]);
-        state.set_filtered_rows(vec![dated(1, "20261001", "1200")]);
-        assert!(state.buffer_is_filtered);
-        assert_eq!(state.qso_numbers.get(&2), Some(&2));
-        state.set_journal_rows(vec![dated(1, "20261001", "1200")]);
-        assert!(!state.buffer_is_filtered);
-    }
-
-    #[test]
-    fn select_page_indices_empty_dataset_is_safe() {
-        let mut state = LogViewState {
-            page: 7,
-            ..Default::default()
-        };
-        let selection = state.select_page_indices("journal", "profile");
-        assert_eq!(selection.indices, [] as [usize; 0]);
-        assert_eq!((selection.window.start, selection.window.end), (0, 0));
-        assert_eq!(state.page, 0);
     }
 }

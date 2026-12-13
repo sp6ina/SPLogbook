@@ -312,24 +312,6 @@ pub(crate) fn contains_case_insensitive(haystack: &str, needle_upper: &str) -> b
     false
 }
 
-/// Normalizuje ciąg daty/czasu na stosie (pomija `-`, `:`, `.`, `/`) i dopełnia zerami z prawej strony do `N` znaków.
-#[inline]
-pub(crate) fn normalize_digits_stack<const N: usize>(s: &str) -> [u8; N] {
-    let mut out = [b'0'; N];
-    let mut idx = 0;
-    for &b in s.as_bytes() {
-        if b.is_ascii_digit() {
-            if idx < N {
-                out[idx] = b;
-                idx += 1;
-            } else {
-                break;
-            }
-        }
-    }
-    out
-}
-
 /// Stała szerokość kolumny akcji (✏ 🗑 🔊), niezależna od języka.
 const ACTIONS_COLUMN_WIDTH: f32 = 84.0;
 
@@ -400,35 +382,19 @@ fn render_log_empty_state(
     clear_filter
 }
 
-/// Wiersze bieżącej strony: indeksy bufora (ścieżka awaryjna) albo `id` wyniku silnika z
-/// wierszami z cache stron (domyślnie, `v1.5.0` #5).
-enum PageRows {
-    Legacy(Vec<usize>),
-    Indexed {
-        ids: Vec<i64>,
-        rows: std::collections::HashMap<i64, std::sync::Arc<crate::core::qso::QsoRecord>>,
-    },
+/// Wiersze bieżącej strony: `id` wyniku silnika `LogIndex` i wiersze z cache stron
+/// (`v1.5.0` #5).
+struct PageRows {
+    ids: Vec<i64>,
+    rows: std::collections::HashMap<i64, std::sync::Arc<crate::core::qso::QsoRecord>>,
 }
 
-impl PageRows {
-    fn len(&self) -> usize {
-        match self {
-            Self::Legacy(indices) => indices.len(),
-            Self::Indexed { ids, .. } => ids.len(),
-        }
-    }
-}
-
-/// Numer chronologiczny wiersza: z bufora (ścieżka awaryjna) albo z `LogIndex`.
+/// Numer chronologiczny wiersza z `LogIndex`.
 fn qso_number(
     qso: &crate::core::qso::QsoRecord,
-    legacy: &std::collections::HashMap<i64, usize>,
     index: Option<&crate::core::log_index::LogIndex>,
 ) -> Option<usize> {
     let id = qso.id?;
-    if let Some(number) = legacy.get(&id) {
-        return Some(*number);
-    }
     let chrono = crate::core::database::schema::chrono_utc(&qso.qso_date, &qso.time_on)
         .unwrap_or(crate::core::log_index::NO_CHRONO);
     index?.number_of((chrono, id))
@@ -438,14 +404,8 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     let lang = app.gui.appearance.language;
     let palette = ui.palette();
 
-    // Pobranie zbuforowanych lub przeliczonych indeksów posortowanych i przefiltrowanych (PERF-002)
-    let log_id = app.active_journal.id.clone();
-    let prof_id = app.config.active_profile_id.clone();
-    // `v1.5.0` #5: domyślnie wynik silnika `LogIndex` z workera `log-view`; bufor w RAM tylko
-    // w ścieżce awaryjnej `SPLOG_LOG_VIEW=legacy`.
-    let indexed = app.log.mode == crate::gui::state::LogViewMode::Indexed;
-    if indexed
-        && app.log.result.is_none()
+    // `v1.5.0` #5: wiersze tabeli to wynik silnika `LogIndex` z workera `log-view`.
+    if app.log.result.is_none()
         && app.startup_status() == crate::gui::state::StartupStatus::LoadingLog
     {
         ui.horizontal(|ui| {
@@ -454,12 +414,7 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         });
         return;
     }
-    let total = if indexed {
-        app.log_view_total()
-    } else {
-        app.log_view.ensure_sorted_indices_cached(&log_id, &prof_id);
-        app.log_view.cache.sorted_indices.len()
-    };
+    let total = app.log_view_total();
     let mut window = app.log_view.pagination_window(total);
 
     // Aktywny filtr drill-down ze statystyk — widoczny pasek z przyciskiem czyszczenia
@@ -607,7 +562,7 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     }
 
     // Wyznacz zakres strony — model normalizuje page i gwarantuje start <= end <= total.
-    let page = if indexed {
+    let page = {
         let ids: Vec<i64> = app
             .log
             .result
@@ -623,20 +578,10 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             let (first, last) = app.log.visible_rows;
             let lo = first.saturating_sub(64).min(ids.len());
             let hi = last.saturating_add(64).min(ids.len()).max(lo);
-            ids[lo..hi].to_vec()
+            ids.get(lo..hi).map(<[i64]>::to_vec).unwrap_or_default()
         };
         let rows = app.log_rows_by_id(&wanted);
-        PageRows::Indexed { ids, rows }
-    } else {
-        let selection = app.log_view.select_page_indices(&log_id, &prof_id);
-        if selection.repaired {
-            log::warn!(
-                "Logbook pagination cache was rebuilt ({} -> {} indices)",
-                total,
-                selection.window.total_items
-            );
-        }
-        PageRows::Legacy(selection.indices)
+        PageRows { ids, rows }
     };
     let index_snapshot = app.log.index.clone();
     let mut visible_rows: Option<(usize, usize)> = None;
@@ -663,13 +608,7 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         .collect();
 
     // Identyfikatory QSO na bieżącej stronie (do zaznaczania zbiorowego)
-    let page_ids: Vec<i64> = match &page {
-        PageRows::Legacy(indices) => indices
-            .iter()
-            .filter_map(|&i| app.log_view.recent_qsos.get(i).and_then(|qso| qso.id))
-            .collect(),
-        PageRows::Indexed { ids, .. } => ids.clone(),
-    };
+    let page_ids: Vec<i64> = page.ids.clone();
     let all_selected = !page_ids.is_empty()
         && page_ids
             .iter()
@@ -733,37 +672,24 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             }
         })
         .body(|body| {
-            body.rows(row_height, page.len(), |mut row| {
+            body.rows(row_height, page.ids.len(), |mut row| {
                 let position = row.index();
                 visible_rows = Some(visible_rows.map_or((position, position + 1), |(a, b)| {
                     (a.min(position), b.max(position + 1))
                 }));
                 // P-12: the row is borrowed, not cloned; a copy is made only for the edit
                 // or delete action that was actually clicked.
-                let qso: &crate::core::qso::QsoRecord = match &page {
-                    PageRows::Legacy(indices) => {
-                        // Indeksy są wcześniej zwalidowane; `get` pozostaje jedynym
-                        // mechanizmem dostępu (bez bezpośredniego indeksowania slice).
-                        let Some(qso) = indices
-                            .get(position)
-                            .and_then(|&idx| app.log_view.recent_qsos.get(idx))
-                        else {
-                            return;
-                        };
-                        qso
-                    }
-                    PageRows::Indexed { ids, rows } => {
-                        let Some(qso) = ids.get(position).and_then(|id| rows.get(id)) else {
-                            // Wiersz spoza doczytanego zakresu: następna klatka go doczyta.
-                            missing_rows = true;
-                            row.col(|ui| {
-                                ui.label("…");
-                            });
-                            return;
-                        };
-                        qso
-                    }
+                // F-16: `get` jest jedynym dostępem do wiersza (bez indeksowania slice).
+                let PageRows { ids, rows } = &page;
+                let Some(qso) = ids.get(position).and_then(|id| rows.get(id)) else {
+                    // Wiersz spoza doczytanego zakresu: następna klatka go doczyta.
+                    missing_rows = true;
+                    row.col(|ui| {
+                        ui.label("…");
+                    });
+                    return;
                 };
+                let qso: &crate::core::qso::QsoRecord = qso;
                 let qso_id = qso.id;
 
                 row.col(|ui| {
@@ -825,7 +751,7 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                     row.col(|ui| match col_id.as_str() {
                         "nr" => {
                             ui.label(
-                                qso_number(qso, &app.log_view.qso_numbers, index_snapshot.as_ref())
+                                qso_number(qso, index_snapshot.as_ref())
                                     .map_or_else(|| "—".to_string(), |number| number.to_string()),
                             );
                         }
@@ -927,13 +853,11 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         }
     }
 
-    if indexed {
-        if let Some(rows) = visible_rows {
-            app.log.visible_rows = rows;
-        }
-        if missing_rows {
-            ui.ctx().request_repaint();
-        }
+    if let Some(rows) = visible_rows {
+        app.log.visible_rows = rows;
+    }
+    if missing_rows {
+        ui.ctx().request_repaint();
     }
 
     if let Some(qso) = qso_to_edit {

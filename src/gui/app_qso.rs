@@ -553,57 +553,12 @@ impl SpLogApp {
     }
 
     /// Odświeża widok dziennika (O9, operacja masowa): przebudowa `LogIndex` w tle z nową
-    /// generacją; filtr zaawansowany jest zdejmowany (pełny dziennik, jak dawniej). W trybie
-    /// awaryjnym `SPLOG_LOG_VIEW=legacy` także bufor tabeli.
+    /// generacją; filtr zaawansowany jest zdejmowany (pełny dziennik, jak dawniej).
     pub fn reload_qsos(&mut self) {
         self.log.advanced = None;
         self.log.advanced_stamp += 1;
-        self.log_view.buffer_is_filtered = false;
         self.log.pages.clear();
         self.request_log_load(crate::core::log_index::loader::steps::INDEX);
-        if self.log.mode == crate::gui::state::LogViewMode::Legacy {
-            self.reload_legacy_buffer();
-        }
-    }
-
-    /// Ścieżka awaryjna (O13): cały dziennik do bufora tabeli. Numery wynikają z
-    /// chronologicznej kolejności wierszy.
-    pub(crate) fn reload_legacy_buffer(&mut self) {
-        match self.legacy_journal_rows() {
-            Ok(mut rows) => {
-                rows.reverse();
-                self.log_view.set_journal_rows(rows);
-            }
-            Err(error) => {
-                log::error!("Failed to load the logbook: {error}");
-                self.gui.chrome.push_status_toast(
-                    crate::gui::state::ToastSeverity::Error,
-                    Msg::new(key::LOG_LOAD_ERROR)
-                        .arg("err", &error)
-                        .text(self.gui.appearance.language),
-                );
-            }
-        }
-        // Znormalizuj indeks strony względem nowej długości bufora (F-16).
-        let total = self.log_view.recent_qsos.len();
-        let window = self.log_view.pagination_window(total);
-        if window.was_clamped {
-            log::debug!(
-                "Logbook page normalized after reload: {} -> {} of {}",
-                window.normalized_page,
-                window.page_count,
-                total
-            );
-        }
-    }
-
-    /// Zastępuje bufor widoku wynikiem filtra zaawansowanego i od razu
-    /// normalizuje indeks strony (F-16). Dzięki temu żaden konsument stanu nie
-    /// widzi nieaktualnej strony jeszcze przed następną klatką renderu.
-    pub fn apply_filtered_qsos(&mut self, filtered: Vec<QsoRecord>) {
-        self.log_view.set_filtered_rows(filtered);
-        let total = self.log_view.recent_qsos.len();
-        let _window = self.log_view.pagination_window(total);
     }
 
     /// Ustawia filtr drill-down i przenosi widok do tabeli logu, aby pokazać
@@ -635,18 +590,8 @@ impl SpLogApp {
         self.invalidate_cluster_badges();
     }
 
-    /// Usunięte QSO znikają z indeksu (delta), zaznaczenia i — w trybie awaryjnym — z bufora;
-    /// stan dyplomów przelicza się w tle.
+    /// Usunięte QSO znikają z indeksu (delta) i zaznaczenia; stan dyplomów przelicza się w tle.
     fn apply_removed_qsos(&mut self, ids: &[i64]) {
-        if self.log.mode == crate::gui::state::LogViewMode::Legacy {
-            if self.log_view.buffer_is_filtered {
-                self.reload_legacy_buffer();
-            } else {
-                self.log_view.remove_records(ids);
-                let total = self.log_view.recent_qsos.len();
-                let _window = self.log_view.pagination_window(total);
-            }
-        }
         self.log_view
             .selected_qso_ids
             .retain(|id| !ids.contains(id));
@@ -668,37 +613,8 @@ impl SpLogApp {
             self.reload_qsos();
             return;
         };
-        if self.log.mode == crate::gui::state::LogViewMode::Legacy {
-            self.apply_stored_legacy(qso, id, journal_id);
-        }
         // `v1.5.0` #6c (O2): delta zapisu już doręczona — jedno nałożenie na indeks.
         self.apply_own_mutation(&[id], std::slice::from_ref(qso));
-    }
-
-    /// Ścieżka awaryjna: wiersz trafia do bufora tabeli w porządku chronologicznym.
-    fn apply_stored_legacy(&mut self, qso: &QsoRecord, id: i64, journal_id: &str) {
-        if self.log_view.buffer_is_filtered {
-            self.reload_legacy_buffer();
-            return;
-        }
-        let stored = {
-            let journal = journal_id.to_string();
-            self.services
-                .db
-                .read_blocking(move |db| db.get_qso_by_id_scoped(id, &journal))
-        };
-        match stored {
-            Ok(Some(row)) => self.log_view.upsert_record(row),
-            Ok(None) => self.reload_legacy_buffer(),
-            Err(error) => {
-                log::warn!(
-                    "stored QSO {id} could not be read back ({error}); showing the stored record"
-                );
-                self.log_view.upsert_record(qso.clone());
-            }
-        }
-        let total = self.log_view.recent_qsos.len();
-        let _window = self.log_view.pagination_window(total);
     }
 
     /// Odbudowuje silnik podpowiedzi SCP w tle (worker `log-load`): najpierw MASTER.SCP z
@@ -751,7 +667,7 @@ impl SpLogApp {
         self.log_view.editing_qso = None;
         self.log_view.undo_stack.clear();
         self.log_view.redo_stack.clear();
-        self.log_view.invalidate_cache();
+        self.log_view.bump_revision();
         self.contest.cache.key = None;
         crate::gui::statistics::invalidate_stats_cache();
 

@@ -444,7 +444,7 @@ impl SpLogApp {
         view.editing_qso = None;
         view.drill_filter = None;
         view.confirm_bulk_delete = false;
-        view.invalidate_cache();
+        view.bump_revision();
         self.duplicates.groups.clear();
         self.duplicates.selected_ids.clear();
         self.duplicates.status = None;

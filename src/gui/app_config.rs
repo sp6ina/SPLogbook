@@ -331,7 +331,7 @@ impl SpLogApp {
             // trafiają wyłącznie na stronę lokalną formularza.
             self.entry.my_refs.pota = prof.pota_ref.clone().unwrap_or_default();
             self.entry.my_refs.sota = prof.sota_ref.clone().unwrap_or_default();
-            self.log_view.invalidate_cache();
+            self.log_view.bump_revision();
             self.contest.cache.key = None;
             crate::gui::statistics::invalidate_stats_cache();
             self.save_station_config();

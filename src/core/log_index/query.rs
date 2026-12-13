@@ -455,7 +455,8 @@ pub fn run_query(
     }))
 }
 
-/// Sortowanie stabilne nad porządkiem indeksu (jak `LogViewState::ensure_sorted_indices_cached`).
+/// Sortowanie stabilne nad porządkiem indeksu (porządek dawnego bufora tabeli GUI sprzed
+/// `v1.5.0` #10 — wyrocznia w `tests/support/log_view_oracle.rs`).
 fn sort_entries(index: &LogIndex, entries: &mut [&IndexEntry], sort: SortSpec) {
     let i = index.interners();
     let by_rank = |ranks: Vec<u32>, field: fn(&IndexEntry) -> usize| {

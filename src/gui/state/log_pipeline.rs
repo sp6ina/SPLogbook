@@ -3,9 +3,9 @@
 
 //! `v1.5.0` #5 (5B.2): stan potoku dziennika GUI — `LogIndex`, worker `log-load` (start
 //! „okno najpierw”, przebudowy w tle), worker `log-view` (szybki filtr, drill-down, filtr
-//! zaawansowany, sortowanie) i cache stron LRU. Domyślna ścieżka nigdy nie trzyma pełnego
-//! `Vec<QsoRecord>`; ścieżka awaryjna `SPLOG_LOG_VIEW=legacy` (O13) wraca do bufora w RAM dla
-//! tabeli dziennika (pozostali konsumenci zawsze czytają indeks).
+//! zaawansowany, sortowanie) i cache stron LRU. GUI nigdy nie trzyma pełnego
+//! `Vec<QsoRecord>`; ścieżka awaryjna `SPLOG_LOG_VIEW=legacy` (O13) i jej bufor w RAM zostały
+//! usunięte w `v1.5.0` #10 (10B.1, O1(b)) po dwóch zielonych przebiegach nocnych.
 
 use crate::core::database::AdvancedQsoFilter;
 use crate::core::log_index::LogIndex;
@@ -14,38 +14,6 @@ use crate::core::log_index::page_cache::{PAGE_CACHE_ROWS, PageCache};
 use crate::core::log_index::query::{Drill, LogQuery, QslDrill, QueryResult, SortSpec};
 use crate::core::log_index::worker::ViewWorker;
 use crate::gui::drill_filter::{DrillFilter, QslDrillStatus};
-
-/// Zmienna środowiskowa ścieżki awaryjnej widoku dziennika (O13).
-pub const LOG_VIEW_ENV: &str = "SPLOG_LOG_VIEW";
-
-/// Tryb tabeli dziennika.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum LogViewMode {
-    /// `LogIndex` + worker `log-view` + cache stron (domyślnie).
-    #[default]
-    Indexed,
-    /// Ścieżka awaryjna: cały dziennik w `LogViewState::recent_qsos` (tylko z
-    /// `SPLOG_LOG_VIEW=legacy`, bez przełącznika w UI).
-    Legacy,
-}
-
-impl LogViewMode {
-    /// Tryb z wartości zmiennej [`LOG_VIEW_ENV`] (`legacy` bez względu na wielkość liter).
-    #[must_use]
-    pub fn from_env_value(value: Option<&str>) -> Self {
-        if value.is_some_and(|v| v.trim().eq_ignore_ascii_case("legacy")) {
-            Self::Legacy
-        } else {
-            Self::Indexed
-        }
-    }
-
-    /// Tryb procesu (czyta [`LOG_VIEW_ENV`]).
-    #[must_use]
-    pub fn from_env() -> Self {
-        Self::from_env_value(std::env::var(LOG_VIEW_ENV).ok().as_deref())
-    }
-}
 
 /// Stan startu „okno najpierw” (O10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -72,7 +40,6 @@ pub struct ViewKey {
 /// Stan potoku dziennika (workery nie są `Clone`, więc żyje obok `LogViewState`).
 #[derive(Debug)]
 pub struct LogPipeline {
-    pub mode: LogViewMode,
     pub loader: Option<LogLoader>,
     pub viewer: Option<ViewWorker>,
     /// Ostatnio zgłoszona generacja `log-load`.
@@ -111,7 +78,6 @@ pub struct LogPipeline {
 impl Default for LogPipeline {
     fn default() -> Self {
         Self {
-            mode: LogViewMode::Indexed,
             loader: None,
             viewer: None,
             load_generation: 0,
@@ -173,29 +139,5 @@ pub fn core_query(key: &ViewKey, advanced: Option<&AdvancedQsoFilter>) -> LogQue
         drill: key.drill.as_ref().map(core_drill),
         advanced: advanced.cloned(),
         sort: key.sort,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn v150_log_view_mode_needs_the_explicit_legacy_value() {
-        assert_eq!(LogViewMode::from_env_value(None), LogViewMode::Indexed);
-        assert_eq!(LogViewMode::from_env_value(Some("")), LogViewMode::Indexed);
-        assert_eq!(LogViewMode::from_env_value(Some("1")), LogViewMode::Indexed);
-        assert_eq!(
-            LogViewMode::from_env_value(Some("index")),
-            LogViewMode::Indexed
-        );
-        assert_eq!(
-            LogViewMode::from_env_value(Some("legacy")),
-            LogViewMode::Legacy
-        );
-        assert_eq!(
-            LogViewMode::from_env_value(Some(" LEGACY ")),
-            LogViewMode::Legacy
-        );
     }
 }

@@ -29,12 +29,13 @@ The audit command is inline in `.github/workflows/ci.yml` and must keep this sha
 ```bash
 cargo install cargo-audit --version 0.22.2 --locked
 cargo audit --deny warnings --no-yanked \
-  --ignore RUSTSEC-2024-0436 --ignore RUSTSEC-2025-0141 --ignore RUSTSEC-2026-0249 \
-  --ignore RUSTSEC-2026-0370 --ignore RUSTSEC-2026-0371 --ignore RUSTSEC-2026-0372 \
-  --ignore RUSTSEC-2026-0097
+  --ignore RUSTSEC-2024-0436 --ignore RUSTSEC-2025-0141 \
+  --ignore RUSTSEC-2026-0370 --ignore RUSTSEC-2026-0371 --ignore RUSTSEC-2026-0372
 ```
 
-Those seven identifiers are the approved baseline: `unmaintained` and `yanked` entries in
+Those five identifiers are the approved baseline (`v1.5.0` #10, 10B.1, OWNER O8: the stale
+`RUSTSEC-2026-0249` and `RUSTSEC-2026-0097`, which no longer matched any crate in `Cargo.lock`,
+were removed from the list): `unmaintained` and `yanked` entries in
 transitive dependencies that do not affect shipped behaviour. Any change to that list is a
 decision, not a maintenance detail. `security_guard` enforces that the list stays explicit,
 fully qualified, wildcard-free, and that `--deny warnings` and vulnerability failures stay

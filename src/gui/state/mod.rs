@@ -45,7 +45,7 @@ pub use duplicates::DuplicatesState;
 pub use entry::QsoEntryState;
 pub use gui::GuiState;
 pub use ledger::EquipmentLedgerState;
-pub use log_pipeline::{LogPipeline, LogViewMode, StartupStatus};
+pub use log_pipeline::{LogPipeline, StartupStatus};
 pub use log_view::LogViewState;
 pub use marketplace::MarketplaceState;
 pub use online_sync::{OnlineSyncUiState, SyncTab};

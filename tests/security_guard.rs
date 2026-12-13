@@ -1750,20 +1750,38 @@ fn ci_audit_uses_explicit_advisory_ids() {
 
 #[test]
 fn ci_audit_allowed_advisories_match_documented_baseline() {
-    let content = fs::read_to_string(".github/workflows/ci.yml").expect("read ci.yml");
+    // `v1.5.0` #10 (10B.1, OWNER O8): the stale RUSTSEC-2026-0249 and RUSTSEC-2026-0097 (no
+    // longer matching any crate in Cargo.lock) were removed; the list is now exact.
     let expected_ids = [
         "RUSTSEC-2024-0436",
         "RUSTSEC-2025-0141",
-        "RUSTSEC-2026-0249",
         "RUSTSEC-2026-0370",
         "RUSTSEC-2026-0371",
         "RUSTSEC-2026-0372",
-        "RUSTSEC-2026-0097",
     ];
-    for id in expected_ids {
+    for workflow in [
+        ".github/workflows/ci.yml",
+        ".github/workflows/build-and-release.yml",
+    ] {
+        let content = fs::read_to_string(workflow).expect("read workflow");
+        let audit_line = content
+            .lines()
+            .find(|l| l.trim().starts_with("cargo audit"))
+            .expect("must have cargo audit line");
+        let listed: Vec<&str> = audit_line
+            .split_whitespace()
+            .filter(|part| part.starts_with("RUSTSEC-"))
+            .collect();
+        assert_eq!(
+            listed, expected_ids,
+            "{workflow} must list exactly the baseline advisories"
+        );
+    }
+    let process = fs::read_to_string("docs/SECURITY_PROCESS.md").expect("read SECURITY_PROCESS");
+    for removed in ["RUSTSEC-2026-0249", "RUSTSEC-2026-0097"] {
         assert!(
-            content.contains(id),
-            "CI workflow must explicitly list baseline advisory {id}"
+            !process.contains(&format!("--ignore {removed}")),
+            "docs/SECURITY_PROCESS.md must not ignore the removed advisory {removed}"
         );
     }
 }
@@ -9428,9 +9446,13 @@ fn p1_f16_pagination_has_one_central_checked_model_guard() {
         "F-16: the pagination model must stay GUI-independent"
     );
 
+    // `v1.5.0` #10 (10B.1, O3): wiersze tabeli pochodzą wyłącznie z wyniku `LogIndex`; okno
+    // strony jest normalizowane modelem centralnym i wycinane sprawdzanym `slice_of`.
     let table = p1_f16_read("src/gui/logbook_table.rs");
     assert!(
-        table.contains("select_page_indices") && table.contains("pagination_window"),
+        table.contains("let total = app.log_view_total();")
+            && table.contains("app.log_view.pagination_window(total)")
+            && table.contains("window.slice_of(&r.ids)"),
         "F-16: the table must use the central pagination model"
     );
     for forbidden in [
@@ -9449,19 +9471,34 @@ fn p1_f16_pagination_has_one_central_checked_model_guard() {
 
     let state = p1_f16_read("src/gui/state/log_view.rs");
     assert!(
-        state.contains("pub fn pagination_window") && state.contains("pub fn select_page_indices"),
-        "F-16: LogViewState must expose the normalized window and safe selection"
+        state.contains("pub fn pagination_window")
+            && state.contains("self.page = window.normalized_page;"),
+        "F-16: LogViewState must expose the normalized window"
     );
     assert!(
         state.contains("paginate(PaginationInput"),
         "F-16: LogViewState must delegate to the central model"
     );
+    for buffer in ["recent_qsos", "sorted_indices", "select_page_indices"] {
+        assert!(
+            !state.contains(buffer),
+            "F-16: the removed table buffer must not come back to LogViewState: {buffer}"
+        );
+    }
 
-    let reload = p1_f16_read("src/gui/app_qso.rs");
+    // Każda zmiana danych (przeładowanie, filtr zaawansowany, delta) zmienia wynik `LogIndex`;
+    // tabela normalizuje stronę względem nowego wyniku w tej samej klatce, przed wycięciem.
+    let normalize = table
+        .find("app.log_view.pagination_window(total)")
+        .expect("normalized window");
+    let slice = table
+        .find("window.slice_of(&r.ids)")
+        .expect("checked slice");
     assert!(
-        reload.contains("pagination_window(total)"),
-        "F-16: every data reload must normalize the page through the model"
+        normalize < slice,
+        "F-16: the page is normalized before the result is sliced"
     );
+    let reload = p1_f16_read("src/gui/app_qso.rs");
     assert!(
         !reload.contains("page_size - 1"),
         "F-16: reload must not use the old ad-hoc page-count formula"
@@ -9505,24 +9542,29 @@ fn p1_f16_slice_and_index_access_is_checked_guard() {
         }
     }
 
-    // `v1.5.0` #5: wiersz strony to indeks bufora (ścieżka awaryjna) albo `id` wyniku
-    // `LogIndex` z wierszem z cache stron — oba przez sprawdzane `get`.
+    // `v1.5.0` #10 (10B.1, O3): wiersz strony to `id` wyniku `LogIndex` z wierszem z cache
+    // stron — przez sprawdzane `get`; leniwy zakres strony „wszystkie” też przez `get`.
     let table = p1_f16_read("src/gui/logbook_table.rs");
     assert!(
-        table.contains(".get(position)")
-            && table.contains(".and_then(|&idx| app.log_view.recent_qsos.get(idx))")
-            && table.contains("ids.get(position).and_then(|id| rows.get(id))"),
+        table.contains("ids.get(position).and_then(|id| rows.get(id))")
+            && table.contains("ids.get(lo..hi)"),
         "F-16: the row renderer must use checked gets"
     );
+    for line in qa_code_lines(&table) {
+        assert!(
+            !line.contains("ids[") && !line.contains("rows["),
+            "F-16: logbook_table.rs must not index page ids or rows directly: {}",
+            line.trim()
+        );
+    }
     let model = p1_f16_read("src/gui/pagination.rs");
     assert!(
         model.contains("items.get(self.start..self.end)"),
         "F-16: slice_of must use slice::get, never direct indexing"
     );
-    let state = p1_f16_read("src/gui/state/log_view.rs");
     assert!(
-        state.contains("window.slice_of(&self.cache.sorted_indices)"),
-        "F-16: page indices must be obtained through the checked model"
+        table.contains(".and_then(|r| window.slice_of(&r.ids))"),
+        "F-16: page ids must be obtained through the checked model"
     );
 }
 

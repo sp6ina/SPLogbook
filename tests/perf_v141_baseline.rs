@@ -985,9 +985,12 @@ fn run_child() -> Value {
         journal_rows,
         "PERF FAIL-CLOSED: the first page is not the whole journal view"
     );
+    // `v1.5.0` #10 (10B.1): GUI has no journal buffer any more; the bounded page cache is the
+    // only row store of the view.
     assert!(
-        h.app.log_view.recent_qsos.is_empty(),
-        "PERF FAIL-CLOSED: the default path holds the whole journal in memory"
+        h.app.log.pages.len() <= splogbook::core::log_index::page_cache::PAGE_CACHE_ROWS
+            && h.app.log.pages.len() < journal_rows,
+        "PERF FAIL-CLOSED: the GUI holds the whole journal in memory"
     );
     let log_index_bytes = h.app.log_index().map_or(0, |i| i.memory_bytes());
     let mem_log_ready = process_memory();
@@ -1225,12 +1228,17 @@ fn run_child() -> Value {
     // ---- `v1.5.0` #6c (O4a): scenario isolation. Background work started by the previous
     // scenarios (statistics/award-view queries on the RO pool, `log-view` filters) must not
     // be measured as part of the mutation frames below; fail-closed within 5 s.
+    // `v1.5.0` #10 (10B.1, O12): the wait is split into the DbHandle part and the log-view part.
     let quiesce_started = Instant::now();
+    let db_quiet = h.app.services.db.wait_quiescent(QUIESCE_LIMIT);
+    let db_quiesce_ms = ms(quiesce_started.elapsed());
+    let viewer_started = Instant::now();
     let quiet =
-        h.app.services.db.wait_quiescent(QUIESCE_LIMIT)
+        db_quiet
             && h.app.log.viewer.as_ref().is_none_or(|v| {
                 v.wait_idle(QUIESCE_LIMIT.saturating_sub(quiesce_started.elapsed()))
             });
+    let viewer_idle_ms = ms(viewer_started.elapsed());
     assert!(
         quiet,
         "PERF FAIL-CLOSED: background work did not finish within {QUIESCE_LIMIT:?} before log_qso"
@@ -1241,13 +1249,21 @@ fn run_child() -> Value {
     let before = h.journal_len();
     let mut save_actions = Vec::new();
     let mut save_frames = Vec::new();
+    // O12: start offset of every sample and whether the DbHandle had queued or in-flight work
+    // just before it (non-blocking probe, outside the measured interval).
+    let mut save_offsets = Vec::new();
+    let mut save_busy = Vec::new();
+    let scenario_started = Instant::now();
     for i in 0..40 {
         h.app.entry.callsign = unique_test_call(i);
         h.app.entry.rst_sent = "599".to_string();
         h.app.entry.rst_rcvd = "599".to_string();
+        let busy_before = !h.app.services.db.wait_quiescent(Duration::ZERO);
         let started = Instant::now();
         h.app.save_qso();
         save_actions.push(ms(started.elapsed()));
+        save_offsets.push(ms(started.duration_since(scenario_started)));
+        save_busy.push(busy_before);
         save_frames.push(h.frame(Vec::new()));
     }
     assert_eq!(
@@ -1258,7 +1274,10 @@ fn run_child() -> Value {
     scenarios.insert(
         "log_qso".into(),
         json!({ "action": distribution(&save_actions), "next_frame": distribution(&save_frames),
-                "quiesce_before_ms": round3(quiesce_before_log_qso_ms) }),
+                "quiesce_before_ms": round3(quiesce_before_log_qso_ms),
+                "db_quiesce_ms": round3(db_quiesce_ms),
+                "viewer_idle_ms": round3(viewer_idle_ms),
+                "max_diagnostics": max_diagnostics(&save_actions, &save_offsets, &save_busy) }),
     );
     memory_by_scenario.insert("log_qso".into(), memory_snapshot(mem_sampler.take_window()));
 
@@ -1853,7 +1872,10 @@ fn nested_median(summary: &Value, scenario: &str, field: &str) -> f64 {
         .unwrap_or(f64::NAN)
 }
 
-/// Informational comparison with the §5.6 hypotheses (no assertion, D-13).
+/// §5.6 hypotheses, informational (roadmap v3, before the D-13 budgets were approved; no
+/// assertion). The binding budgets are in [`d13_budgets`]. `v1.5.0` #10 (10B.1, O7): the peak
+/// `RssAnon` is no longer compared with the after-start hypothesis (120 / 180 MB) — its budget
+/// is 250 / 350 MB (OWNER O14, 2026-12-11).
 fn hypothesis_check(qso_count: usize, summary: &Value) -> Value {
     let big = qso_count > 300_000;
     let pick = |small: f64, large: f64| if big { large } else { small };
@@ -1882,8 +1904,7 @@ fn hypothesis_check(qso_count: usize, summary: &Value) -> Value {
             summary_median(summary, "spawn_to_awards_ready_ms"),
             pick(1_500.0, 3_000.0),
         ),
-        // Binding memory metric (OWNER, D-13, 2026-12-07): private bytes on Windows,
-        // anonymous RSS on Linux; the working set stays in the report as a helper metric.
+        // §5.6 hypothesis 120 / 180 MB (the binding D-13 budget is 130 / 180 MB, d13_budgets).
         (
             "private_after_start_mb",
             summary_median(summary, "private_after_start_mb"),
@@ -1906,11 +1927,6 @@ fn hypothesis_check(qso_count: usize, summary: &Value) -> Value {
             pick(15.0, 40.0),
         ),
         (
-            "rss_anon_peak_mb",
-            summary_median(summary, "rss_anon_peak_mb"),
-            pick(120.0, 180.0),
-        ),
-        (
             "export_adif_full_ms",
             summary_median(summary, "export_adif_full_ms"),
             pick(3_000.0, 8_000.0),
@@ -1921,6 +1937,7 @@ fn hypothesis_check(qso_count: usize, summary: &Value) -> Value {
             .map(|(name, measured, hypothesis)| {
                 json!({
                     "metric": name,
+                    "kind": "§5.6 hypothesis, informational",
                     "measured_median": round3(*measured),
                     "hypothesis": hypothesis,
                     "ratio": round3(measured / hypothesis),
@@ -1929,6 +1946,175 @@ fn hypothesis_check(qso_count: usize, summary: &Value) -> Value {
             })
             .collect(),
     )
+}
+
+/// O12 (`v1.5.0` #10, 10B.1): where the maximum `log_qso` action sample lies — its index,
+/// start offset within the scenario, the three slowest samples and whether the DbHandle had
+/// queued or in-flight work just before each (diagnostics only, no assertion).
+fn max_diagnostics(actions: &[f64], offsets: &[f64], busy: &[bool]) -> Value {
+    let sample = |i: usize| {
+        json!({
+            "index": i,
+            "ms": actions.get(i).copied().map(round3),
+            "offset_ms": offsets.get(i).copied().map(round3),
+            "busy_before": busy.get(i).copied(),
+        })
+    };
+    let mut order: Vec<usize> = (0..actions.len()).collect();
+    order.sort_by(|&a, &b| actions[b].total_cmp(&actions[a]).then(a.cmp(&b)));
+    let max = order.first().copied();
+    json!({
+        "max_index": max,
+        "max_ms": max.and_then(|i| actions.get(i)).copied().map(round3),
+        "max_offset_ms": max.and_then(|i| offsets.get(i)).copied().map(round3),
+        "max_busy_before": max.and_then(|i| busy.get(i)).copied(),
+        "top3": order.iter().take(3).map(|&i| sample(i)).collect::<Vec<_>>(),
+        "busy_before_samples": busy.iter().filter(|b| **b).count(),
+    })
+}
+
+/// Binding D-13 budgets (OWNER 2026-12-07, peak clarified by O14 2026-12-11; roadmap progress
+/// log §3), 200k / 500k on the D-31 profile: `met` per budget and an overall flag. Reported
+/// only — the nightly job turns blocking after the 7-night rule (`v1.5.0` #10, 10B.1, O7).
+/// `Key -> CAT / PTT OFF` is measured by `tests/perf_v150_cat_latency.rs`.
+fn d13_budgets(qso_count: usize, summary: &Value) -> Value {
+    let big = qso_count > 300_000;
+    let pick = |small: f64, large: f64| if big { large } else { small };
+    let rows: [(&str, f64, f64, &str); 19] = [
+        (
+            "cold_start_to_interactive_frame_ms",
+            summary_median(summary, "spawn_to_first_frame_ms"),
+            pick(350.0, 550.0),
+            "median",
+        ),
+        (
+            "full_readiness_ms",
+            summary_median(summary, "spawn_to_awards_ready_ms"),
+            pick(1_500.0, 3_000.0),
+            "median",
+        ),
+        (
+            "memory_after_start_mb",
+            summary_median(summary, "private_after_start_mb"),
+            pick(130.0, 180.0),
+            "median; RssAnon (Linux) / private bytes (Windows)",
+        ),
+        (
+            "rss_anon_peak_mb",
+            summary_median(summary, "rss_anon_peak_mb"),
+            pick(250.0, 350.0),
+            "median; peak RssAnon / private bytes, 10 ms sampler (O14)",
+        ),
+        (
+            "frame_p99_scroll_ms",
+            nested_median(summary, "scroll_wheel", "p99_ms"),
+            10.0,
+            "median of p99",
+        ),
+        (
+            "frame_p99_typing_ms",
+            nested_median(summary, "typing_callsign", "p99_ms"),
+            10.0,
+            "median of p99",
+        ),
+        (
+            "frame_p99_spots_50_per_s_ms",
+            nested_median(summary, "spots_50_per_s", "p99_ms"),
+            10.0,
+            "median of p99",
+        ),
+        (
+            "frame_p99_filter_typing_ms",
+            nested_median(summary, "filter_typing", "p99_ms"),
+            16.0,
+            "median of p99",
+        ),
+        (
+            "frame_max_tile_switch_ms",
+            nested_median(summary, "tile_switch", "max_ms"),
+            50.0,
+            "median of max",
+        ),
+        (
+            "frame_p99_after_save_ms",
+            nested_median(summary, "log_qso_next_frame", "p99_ms"),
+            16.0,
+            "median of p99",
+        ),
+        (
+            "frame_p99_after_edit_ms",
+            nested_median(summary, "edit_qso_next_frame", "p99_ms"),
+            16.0,
+            "median of p99",
+        ),
+        (
+            "frame_p99_after_delete_ms",
+            nested_median(summary, "delete_qso_next_frame", "p99_ms"),
+            16.0,
+            "median of p99",
+        ),
+        (
+            "save_qso_p50_ms",
+            nested_median(summary, "log_qso_action", "p50_ms"),
+            pick(5.0, 10.0),
+            "median of p50",
+        ),
+        (
+            "edit_qso_p50_ms",
+            nested_median(summary, "edit_qso_action", "p50_ms"),
+            pick(10.0, 15.0),
+            "median of p50",
+        ),
+        (
+            "delete_qso_p50_ms",
+            nested_median(summary, "delete_qso_action", "p50_ms"),
+            pick(10.0, 15.0),
+            "median of p50",
+        ),
+        (
+            "fts_first_page_ms",
+            summary_median(summary, "fts_first_page_ms"),
+            pick(15.0, 40.0),
+            "median",
+        ),
+        (
+            "export_adif_full_ms",
+            summary_median(summary, "export_adif_full_ms"),
+            pick(3_000.0, 8_000.0),
+            "median",
+        ),
+        (
+            "export_writer_lock_wait_max_ms",
+            summary_median(summary, "export_writer_lock_wait_max_ms"),
+            250.0,
+            "median of max; continuous database lock during the export",
+        ),
+        (
+            "frame_p99_idle_ms",
+            nested_median(summary, "idle", "p99_ms"),
+            pick(2.3, 3.4) * 1.15,
+            "median of p99; regression <= 15% vs the 1.4.0 baseline (Windows 11, 2.3 / 3.4 ms)",
+        ),
+    ];
+    let budgets: Vec<Value> = rows
+        .iter()
+        .map(|(name, measured, limit, basis)| {
+            json!({
+                "budget": name,
+                "measured": round3(*measured),
+                "limit": round3(*limit),
+                "basis": basis,
+                "met": *measured <= *limit,
+            })
+        })
+        .collect();
+    let all_met = rows.iter().all(|(_, measured, limit, _)| measured <= limit);
+    json!({
+        "binding": "D-13 (OWNER 2026-12-07, O14 2026-12-11); reported, no assertion until the 7-night rule",
+        "all_met": all_met,
+        "budgets": budgets,
+        "measured_elsewhere": ["key_to_cat_and_ptt_off: tests/perf_v150_cat_latency.rs (idle L1/L2 p99 <= 5 / 10 ms)"],
+    })
 }
 
 /// Kryteria wyjścia Bramki `v1.5.0` #5 (O2): binarne, z dokładnymi progami. RssAnon i
@@ -2128,7 +2314,9 @@ fn perf_v141_gui_data_baseline_e2e() {
         let summary = build_summary(&child_results);
         let hypotheses = hypothesis_check(qso_count, &summary);
         let exit_criteria = o2_exit_criteria(qso_count, &summary);
+        let budgets = d13_budgets(qso_count, &summary);
         size_reports.push(json!({
+            "d13_budgets": budgets,
             "o2_exit_criteria": exit_criteria,
             "qso_count_requested": qso_count,
             "journal_rows": rows,
@@ -2143,7 +2331,7 @@ fn perf_v141_gui_data_baseline_e2e() {
     let report = json!({
         "schema": REPORT_SCHEMA,
         "stage": "STAGE-V141-PERF-BASELINE",
-        "gate": "v1.5.0 #5 (5B.2): LogIndex, window-first start, streaming exports",
+        "gate": "v1.5.0 #10 (10B.1): final v1.5.0 measurement — D-13 budgets, O12 log_qso diagnostics",
         "generated_unix_s": unix_nanos_now() / 1_000_000_000,
         "app_version": env!("CARGO_PKG_VERSION"),
         "git_commit": git_commit(),
@@ -2176,7 +2364,9 @@ fn perf_v141_gui_data_baseline_e2e() {
             "scenario_isolation": "v1.5.0 #6c (O4a): before log_qso the harness waits (<= 5 s, \
                                    fail-closed) for the DbHandle queues/in-flight jobs and the \
                                    log-view worker to go idle; waited time in \
-                                   scenarios.log_qso.quiesce_before_ms",
+                                   scenarios.log_qso.quiesce_before_ms (v1.5.0 #10 O12: split \
+                                   into db_quiesce_ms and viewer_idle_ms; max_diagnostics \
+                                   gives index, offset and busy_before of the slowest samples)",
             "memory": "Windows: working set / peak working set / private bytes; \
                        Linux: VmRSS / VmHWM / RssAnon",
             "not_covered": [
@@ -2201,6 +2391,28 @@ fn perf_v141_gui_data_baseline_e2e() {
     .expect("PERF FAIL-CLOSED: write report");
     eprintln!("PERF REPORT written to {}", report_path.display());
     for size in report["sizes"].as_array().into_iter().flatten() {
+        for row in size["d13_budgets"]["budgets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            eprintln!(
+                "PERF {:>7} D-13 {:<34} measured {:>10} limit {:>8} {}",
+                size["qso_count_requested"],
+                row["budget"].as_str().unwrap_or_default(),
+                row["measured"],
+                row["limit"],
+                if row["met"].as_bool() == Some(true) {
+                    "MET"
+                } else {
+                    "NOT MET"
+                }
+            );
+        }
+        eprintln!(
+            "PERF {:>7} D-13 all budgets met: {}",
+            size["qso_count_requested"], size["d13_budgets"]["all_met"]
+        );
         for row in size["o2_exit_criteria"].as_array().into_iter().flatten() {
             eprintln!(
                 "PERF {:>7} O2 {:<34} measured {:>10} limit {:>6} {}",

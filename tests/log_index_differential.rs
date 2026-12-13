@@ -2,9 +2,11 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 //! `v1.5.0` #5 (5B.1): testy różnicowe stara ścieżka `Vec<QsoRecord>` vs `LogIndex`
-//! (roadmapa v3 §5.7). Wyrocznią jest prawdziwy kod GUI (`LogViewState`: szybki filtr,
-//! drill-down, sortowanie, paginacja) i `LogDatabase::search_qsos_advanced`; nowa ścieżka to
-//! `core::log_index::query::run_query`. Porównywane są identyczne zbiory `id` i kolejność.
+//! (roadmapa v3 §5.7). Wyrocznią jest kopia logiki dawnego bufora GUI (szybki filtr,
+//! drill-down, sortowanie — `tests/support/log_view_oracle.rs`, przeniesiona tam w `v1.5.0`
+//! #10, 10B.1, O2, po usunięciu ścieżki awaryjnej z `src/`), paginacja produkcyjna i
+//! `LogDatabase::search_qsos_advanced`; nowa ścieżka to `core::log_index::query::run_query`.
+//! Porównywane są identyczne zbiory `id` i kolejność.
 //!
 //! Standardowo dziennik ma kilka tysięcy QSO (szybko i lekko na 8 GB RAM). Duże rozmiary są
 //! opt-in: `SPLOG_RUN_LOG_INDEX_DIFF=1`, `SPLOG_LOG_INDEX_DIFF_SIZES=50000,200000`
@@ -15,8 +17,12 @@ use splogbook::core::log_index::LogIndex;
 use splogbook::core::log_index::query::{Drill, LogQuery, QslDrill, SortSpec, run_query};
 use splogbook::core::qso::QsoRecord;
 use splogbook::gui::drill_filter::{DrillFilter, QslDrillStatus};
-use splogbook::gui::state::log_view::LogViewState;
+use splogbook::gui::pagination::{PaginationInput, paginate};
 use std::collections::HashSet;
+
+#[path = "support/log_view_oracle.rs"]
+mod log_view_oracle;
+use log_view_oracle::LogViewOracle;
 
 struct Rng(u64);
 
@@ -146,25 +152,19 @@ fn legacy_drill(drill: &Drill) -> DrillFilter {
     }
 }
 
-/// Stara ścieżka: `LogViewState` z rzędami w porządku `ORDER_CHRONO_DESC`.
-fn legacy_ids(view: &mut LogViewState, query: &LogQuery) -> Vec<i64> {
-    view.search_query = query.quick.clone();
-    view.drill_filter = query.drill.as_ref().map(legacy_drill);
-    view.sort_column = query.sort.column;
-    view.sort_asc = query.sort.ascending;
-    view.invalidate_cache();
-    view.ensure_sorted_indices_cached("differential", "profile");
-    view.cache
-        .sorted_indices
-        .iter()
-        .map(|&i| view.recent_qsos[i].id.unwrap())
-        .collect()
+/// Stara ścieżka: wyrocznia bufora z rzędami w porządku `ORDER_CHRONO_DESC`.
+fn legacy_ids(view: &LogViewOracle, query: &LogQuery) -> Vec<i64> {
+    let drill = query.drill.as_ref().map(legacy_drill);
+    view.sorted_ids(
+        &query.quick,
+        drill.as_ref(),
+        query.sort.column,
+        query.sort.ascending,
+    )
 }
 
-fn journal_view(rows: Vec<QsoRecord>) -> LogViewState {
-    let mut view = LogViewState::default();
-    view.set_journal_rows(rows);
-    view
+fn journal_view(rows: Vec<QsoRecord>) -> LogViewOracle {
+    LogViewOracle::new(rows)
 }
 
 fn sorts() -> Vec<SortSpec> {
@@ -248,7 +248,8 @@ fn compare(size: usize, full: bool) {
         index.entries().any(|e| e.chrono_utc == i64::MIN),
         "the generated log has invalid dates"
     );
-    let mut view = journal_view(rows);
+    let view = journal_view(rows);
+    assert_eq!(view.sorted_ids("", None, 0, false).len(), index.len());
     let new_ids = |query: &LogQuery| -> Vec<i64> {
         run_query(&index, query, &db, &|| false)
             .unwrap()
@@ -270,7 +271,7 @@ fn compare(size: usize, full: bool) {
             };
             assert_eq!(
                 new_ids(&query),
-                legacy_ids(&mut view, &query),
+                legacy_ids(&view, &query),
                 "quick {text:?} {sort:?}"
             );
             checked += 1;
@@ -284,17 +285,25 @@ fn compare(size: usize, full: bool) {
                     ..Default::default()
                 };
                 let new = new_ids(&query);
-                let old = legacy_ids(&mut view, &query);
+                let old = legacy_ids(&view, &query);
                 assert_eq!(new, old, "drill {drill:?} quick {text:?} {sort:?}");
-                // Strony: te same wycinki co paginacja GUI.
+                // Strony: te same wycinki co paginacja GUI (model centralny F-16).
                 let result = splogbook::core::log_index::query::QueryResult {
                     ids: new,
                     revision: 0,
                 };
                 for page in [0, 1, 7] {
+                    let window = paginate(PaginationInput {
+                        requested_page: page,
+                        page_size: 50,
+                        total_items: old.len(),
+                    });
                     let start = (page * 50).min(old.len());
                     let end = (start + 50).min(old.len());
                     assert_eq!(result.page(page, 50), &old[start..end]);
+                    if start < end {
+                        assert_eq!(window.slice_of(&result.ids), Some(&old[start..end]));
+                    }
                 }
                 checked += 1;
             }
@@ -305,7 +314,7 @@ fn compare(size: usize, full: bool) {
     }
     for filter in advanced_filters() {
         let legacy_rows = db.search_qsos_advanced(&filter).unwrap();
-        let mut legacy_view = journal_view(legacy_rows);
+        let legacy_view = journal_view(legacy_rows);
         for sort in if full {
             sorts()
         } else {
@@ -320,7 +329,7 @@ fn compare(size: usize, full: bool) {
                 };
                 assert_eq!(
                     new_ids(&query),
-                    legacy_ids(&mut legacy_view, &query),
+                    legacy_ids(&legacy_view, &query),
                     "advanced {filter:?} quick {text:?} {sort:?}"
                 );
                 checked += 1;

@@ -644,10 +644,13 @@ fn ratchet(name: &str, sites: &[String], limit: usize) -> Result<(), String> {
 /// dyplomów 6B.2 wracają do UI kanałem, bez muteksu. Zostają: zamiana pliku bazy w
 /// `app_backup.rs` (5, z założenia) i ścieżka awaryjna `legacy` w `app_log.rs` (1);
 /// `v1.5.0` #7 (7B.2, O12): 54 → 53 — eksport filtra zaawansowanego przez pulę RO `DbHandle`
-/// w tle zamiast synchronicznego `db.lock()` w oknie filtra.
-const GUI_LOCK_LIMIT: usize = 53;
-/// W tym `log_db.lock()` — przed `1.5` (`DbHandle`) nie może dojść żaden nowy.
-const GUI_LOG_DB_LOCK_LIMIT: usize = 6;
+/// w tle zamiast synchronicznego `db.lock()` w oknie filtra;
+/// `v1.5.0` #10 (10B.1, O4): 53 → 52 i 6 → 5 — ścieżka awaryjna `SPLOG_LOG_VIEW=legacy`
+/// (`legacy_journal_rows` w `app_log.rs`) usunięta po dwóch zielonych przebiegach nocnych
+/// (`O13`). Zostaje wyłącznie zamiana pliku bazy w `app_backup.rs` (5, z założenia).
+const GUI_LOCK_LIMIT: usize = 52;
+/// W tym `log_db.lock()` — nie może dojść żaden nowy (`DbHandle`).
+const GUI_LOG_DB_LOCK_LIMIT: usize = 5;
 
 fn gui_lock_sites(sources: &[SourceFile]) -> (Vec<String>, Vec<String>) {
     let mut all = Vec::new();
@@ -946,10 +949,11 @@ fn v150_db_handle_guard_detects_violations_and_ignores_comments_and_tests() {
 // 2b. Pełny dziennik w GUI (`v1.5.0` #5, O13)
 // =============================================================================================
 
-/// Wyjątki zakazu pełnego odczytu dziennika w `src/gui/**`: (plik, funkcja). Dokładnie jeden —
-/// adapter ścieżki awaryjnej `SPLOG_LOG_VIEW=legacy`; do wyzerowania osobnym commitem po dwóch
-/// zielonych przebiegach nocnych CI.
-const FULL_LOG_EXCEPTIONS: &[(&str, &str)] = &[("src/gui/app_log.rs", "legacy_journal_rows")];
+/// Wyjątki zakazu pełnego odczytu dziennika w `src/gui/**`: (plik, funkcja). Historia: `v1.5.0`
+/// #5 (5B.2) — jeden wyjątek, adapter ścieżki awaryjnej `SPLOG_LOG_VIEW=legacy`
+/// (`app_log.rs` `legacy_journal_rows`); `v1.5.0` #10 (10B.1, O4) — wyzerowane po dwóch
+/// zielonych przebiegach nocnych (`O13`: `48815619832`, `49015453130`). Lista musi zostać pusta.
+const FULL_LOG_EXCEPTIONS: &[(&str, &str)] = &[];
 
 /// Wywołania pełnego odczytu dziennika do `Vec<QsoRecord>`.
 const FULL_LOG_CALL: &str = "get_all_qsos_for_journal";
@@ -1064,6 +1068,10 @@ fn v150_gui_never_loads_the_whole_journal() {
         found.extend(full_log_reads(&file.path, &file.code));
     }
     assert!(scanned > 50, "src/gui must be scanned ({scanned} files)");
+    assert!(
+        FULL_LOG_EXCEPTIONS.is_empty(),
+        "v1.5.0 #10: no exception may read the whole journal in src/gui"
+    );
     let errors = full_log_violations(&found, FULL_LOG_EXCEPTIONS);
     assert!(errors.is_empty(), "{}", errors.join("\n"));
 }

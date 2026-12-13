@@ -21,7 +21,7 @@ use crate::core::log_index::query::{QueryResult, SortSpec, run_query};
 use crate::core::log_index::worker::{ViewRequest, ViewWorker};
 use crate::core::log_index::{LogIndex, NO_CHRONO};
 use crate::core::qso::QsoRecord;
-use crate::gui::state::log_pipeline::{LogViewMode, StartupStatus, ViewKey, core_query};
+use crate::gui::state::log_pipeline::{StartupStatus, ViewKey, core_query};
 use std::collections::HashMap;
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
@@ -52,7 +52,7 @@ impl SpLogApp {
         };
         if self.log.deltas.is_none() {
             // `v1.5.0` #6: zatwierdzone zapisy (GUI, REST API, sync LAN, import) docierają do
-            // `LogIndex`, stron i bufora awaryjnego przez kanał `DeltaHub`.
+            // `LogIndex` i stron przez kanał `DeltaHub`.
             let wake = wake.clone();
             self.log.deltas = Some(self.services.db.delta_hub().subscribe(Box::new(wake)));
         }
@@ -121,7 +121,7 @@ impl SpLogApp {
     pub fn startup_status(&self) -> StartupStatus {
         let loading = self.log.index.is_none()
             || self.log.pending_steps & (steps::INDEX | steps::SCP) != 0
-            || (self.log.mode == LogViewMode::Indexed && self.log.result.is_none());
+            || self.log.result.is_none();
         if loading {
             StartupStatus::LoadingLog
         } else if self.log.pending_steps & steps::AWARDS != 0 {
@@ -203,7 +203,7 @@ impl SpLogApp {
     }
 
     /// Klucz bieżącego widoku (filtr, drill-down, sortowanie, indeks, filtr zaawansowany).
-    fn current_view_key(&self) -> ViewKey {
+    pub(crate) fn current_view_key(&self) -> ViewKey {
         ViewKey {
             index_stamp: self.log.index_stamp,
             quick: self.log_view.search_query.clone(),
@@ -217,9 +217,6 @@ impl SpLogApp {
     }
 
     fn refresh_log_view(&mut self) {
-        if self.log.mode != LogViewMode::Indexed {
-            return;
-        }
         let Some(index) = self.log.index.as_ref() else {
             return;
         };
@@ -255,8 +252,7 @@ impl SpLogApp {
             self.poll_log_pipeline();
             let loading = self.log.pending_steps != 0
                 || self.log.loader.as_ref().is_some_and(LogLoader::is_busy);
-            let viewing = self.log.mode == LogViewMode::Indexed
-                && self.log.viewer.is_some()
+            let viewing = self.log.viewer.is_some()
                 && self.log.index.is_some()
                 && (self.log.submitted.as_ref() != Some(&self.current_view_key())
                     || self.log.result_key != self.log.submitted);
@@ -314,13 +310,9 @@ impl SpLogApp {
         self.log.paused_steps = 0;
         self.log.advanced = None;
         self.log.advanced_stamp += 1;
-        self.log_view.buffer_is_filtered = false;
         self.drop_log_index();
         if live {
             self.request_log_load(steps::ALL);
-            if self.log.mode == LogViewMode::Legacy {
-                self.reload_legacy_buffer();
-            }
         }
     }
 
@@ -382,7 +374,7 @@ impl SpLogApp {
 
     /// Delty zatwierdzonych zapisów (`DeltaHub`): wiersze indeksu wprost z rekordów delty (bez
     /// odczytu bazy), usuwanie z indeksu po kluczu `(chrono_utc, id)` rekordu sprzed zmiany
-    /// (O(log n), `v1.5.0` #6c), strony, bufor ścieżki awaryjnej; `JournalReset` aktywnego
+    /// (O(log n), `v1.5.0` #6c) i strony; `JournalReset` aktywnego
     /// dziennika — przebudowa w tle. Dyplomy zmienił już `AwardsSink` przy `COMMIT`.
     /// Idempotentne wobec [`Self::note_log_mutation`]. Zwraca `id` nałożone na widok.
     pub(crate) fn drain_log_deltas(&mut self) -> Vec<i64> {
@@ -398,9 +390,6 @@ impl SpLogApp {
             }
             if let crate::core::database::QsoDelta::JournalReset { .. } = delta.as_ref() {
                 self.request_log_load(steps::ALL);
-                if self.log.mode == LogViewMode::Legacy {
-                    self.reload_legacy_buffer();
-                }
                 continue;
             }
             let mut ids = Vec::new();
@@ -432,11 +421,6 @@ impl SpLogApp {
                         self.log.touched_calls.push(after.callsign.clone());
                     }
                     rows.extend(IndexRow::from_qso(after));
-                    if self.log.mode == LogViewMode::Legacy {
-                        self.log_view.upsert_record(after.clone());
-                    }
-                } else if self.log.mode == LogViewMode::Legacy {
-                    self.log_view.remove_records(&[id]);
                 }
             }
             if ids.is_empty() {
@@ -486,23 +470,16 @@ impl SpLogApp {
         self.services.ingestor.publish_qso_updated(qso);
     }
 
-    /// Liczba QSO aktywnego dziennika (indeks; w trybie awaryjnym przed końcem ładowania —
-    /// bufor tabeli).
+    /// Liczba QSO aktywnego dziennika według indeksu (0 do końca ładowania).
     #[must_use]
     pub fn journal_len(&self) -> usize {
-        match self.log.index.as_ref() {
-            Some(index) => index.len(),
-            None => self.log_view.qso_numbers.len(),
-        }
+        self.log.journal_len()
     }
 
     /// Liczba wierszy widoku tabeli (po filtrach).
     #[must_use]
     pub fn log_view_total(&self) -> usize {
-        match self.log.mode {
-            LogViewMode::Indexed => self.log.result.as_ref().map_or(0, QueryResult::total),
-            LogViewMode::Legacy => self.log_view.recent_qsos.len(),
-        }
+        self.log.result.as_ref().map_or(0, QueryResult::total)
     }
 
     /// Wiersze `ids` z cache stron (brakujące doczytane przez pulę RO w porcjach ≤ 200).
@@ -529,11 +506,6 @@ impl SpLogApp {
     #[must_use]
     pub fn qso_number(&self, qso: &QsoRecord) -> Option<usize> {
         let id = qso.id?;
-        if self.log.mode == LogViewMode::Legacy
-            && let Some(number) = self.log_view.qso_numbers.get(&id)
-        {
-            return Some(*number);
-        }
         let chrono = crate::core::database::schema::chrono_utc(&qso.qso_date, &qso.time_on)
             .unwrap_or(NO_CHRONO);
         self.log.index.as_ref()?.number_of((chrono, id))
@@ -553,9 +525,6 @@ impl SpLogApp {
 
     /// Wiersze bieżącego widoku tabeli w jego kolejności (testy i diagnostyka).
     pub fn view_rows(&mut self) -> Vec<QsoRecord> {
-        if self.log.mode == LogViewMode::Legacy {
-            return self.log_view.recent_qsos.clone();
-        }
         let ids = self
             .log
             .result
@@ -633,16 +602,6 @@ impl SpLogApp {
         &mut self,
         filter: crate::core::database::AdvancedQsoFilter,
     ) -> Result<usize, DbError> {
-        if self.log.mode == LogViewMode::Legacy {
-            let journal_filter = filter.clone();
-            let rows = self
-                .services
-                .db
-                .read_blocking(move |db| db.search_qsos_advanced(&journal_filter))?;
-            let count = rows.len();
-            self.apply_filtered_qsos(rows);
-            return Ok(count);
-        }
         let count = match self.log.index.as_ref() {
             Some(index) => {
                 let query = crate::core::log_index::query::LogQuery {
@@ -657,7 +616,6 @@ impl SpLogApp {
         };
         self.log.advanced = Some(filter);
         self.log.advanced_stamp += 1;
-        self.log_view.buffer_is_filtered = true;
         self.log_view.page = 0;
         Ok(count)
     }
@@ -666,35 +624,6 @@ impl SpLogApp {
     pub fn clear_advanced_filter(&mut self) {
         self.log.advanced = None;
         self.log.advanced_stamp += 1;
-        self.log_view.buffer_is_filtered = false;
-        if self.log.mode == LogViewMode::Legacy {
-            self.reload_qsos();
-        }
-    }
-
-    /// Ścieżka awaryjna `SPLOG_LOG_VIEW=legacy` (O13): **jedyne** miejsce w `src/gui/**`, które
-    /// wczytuje cały dziennik do `Vec<QsoRecord>` (wyjątek strażnika architektury, do
-    /// wyzerowania po dwóch zielonych przebiegach nocnych).
-    pub(crate) fn legacy_journal_rows(&self) -> Result<Vec<QsoRecord>, DbError> {
-        let db = self
-            .services
-            .log_db
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        db.get_all_qsos_for_journal(&self.active_journal.id)
-            .map_err(DbError::Sqlite)
-    }
-
-    /// Przełącza tryb tabeli dziennika (testy; w programie tryb wynika z `SPLOG_LOG_VIEW`).
-    pub fn set_log_view_mode(&mut self, mode: LogViewMode) {
-        self.log.mode = mode;
-        self.log.submitted = None;
-        self.log.result = None;
-        self.log.result_key = None;
-        self.log_view.recent_qsos = Vec::new();
-        self.log_view.qso_numbers.clear();
-        self.log_view.invalidate_cache();
-        self.reload_qsos();
     }
 
     /// Indeks dziennika (mapa, dyplomy, statystyki, testy).

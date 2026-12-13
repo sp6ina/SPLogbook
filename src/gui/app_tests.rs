@@ -350,7 +350,7 @@ fn form_qso_validation_error_aborts_without_side_effects() {
     assert_eq!(app.entry.callsign, "SP6INA@");
 
     // Brak rekordu w bazie
-    assert_eq!(app.log_view.recent_qsos.len(), 0);
+    assert_eq!(rows(&mut app).len(), 0);
 
     // Brak zdarzeń
     assert!(event_rx.try_recv().is_err());
@@ -1923,8 +1923,10 @@ fn background_error_becomes_visible_without_continuous_polling() {
     assert_eq!(toast.severity, crate::gui::state::ToastSeverity::Error);
 }
 
-#[test]
-fn cache_is_reused_when_inputs_are_unchanged() {
+/// `v1.5.0` #10 (10B.1, O3): klucz wyniku tabeli `ViewKey` (`LogIndex` + worker `log-view`)
+/// zastąpił klucz bufora ścieżki awaryjnej (PERF-002) — te same kontrakty: ponowne użycie przy
+/// niezmienionych wejściach, unieważnienie po zmianie QSO, filtra, sortowania i dziennika.
+fn view_app_with(calls: &[(&str, &str, &str)]) -> SpLogApp {
     let deps = test_deps();
     let mut config = AppConfig::default();
     config.station.callsign = "SP6INA".to_string();
@@ -1936,156 +1938,142 @@ fn cache_is_reused_when_inputs_are_unchanged() {
         shutdown_policy: ShutdownPolicy::None,
     };
     let mut app = SpLogApp::for_tests(init, deps);
-    app.log_view.recent_qsos = vec![
-        crate::core::qso::QsoRecord {
-            id: Some(1),
-            callsign: "SP6INA".to_string(),
-            band: "20m".to_string(),
-            mode: "CW".to_string(),
-            qso_date: "20261106".to_string(),
-            time_on: "120000".to_string(),
-            ..Default::default()
-        },
-        crate::core::qso::QsoRecord {
-            id: Some(2),
-            callsign: "SN0HQ".to_string(),
-            band: "40m".to_string(),
-            mode: "SSB".to_string(),
-            qso_date: "20261106".to_string(),
-            time_on: "120500".to_string(),
-            ..Default::default()
-        },
-    ];
+    let journal = app.active_journal.id.clone();
+    {
+        let db = app.services.log_db.lock().unwrap();
+        for (i, (call, band, mode)) in calls.iter().enumerate() {
+            let mut qso = QsoRecord::new(*call, *band, *mode);
+            qso.journal_id = Some(journal.clone());
+            qso.qso_date = "20261106".to_string();
+            qso.time_on = format!("12{i:02}00");
+            db.insert_qso(&qso).unwrap();
+        }
+    }
+    app.reload_qsos();
+    assert!(app.settle_log(SETTLE), "the log settles");
+    app
+}
 
-    let log_id = "journal-1";
-    let prof_id = "prof-home";
+fn view_is_current(app: &SpLogApp) -> bool {
+    app.log.result_is_current(&app.current_view_key())
+}
 
-    assert!(!app.log_view.is_cache_valid(log_id, prof_id));
-    app.log_view.ensure_sorted_indices_cached(log_id, prof_id);
-    assert!(app.log_view.is_cache_valid(log_id, prof_id));
-    let initial_key = app.log_view.cache.key.clone();
+fn view_calls(app: &mut SpLogApp) -> Vec<String> {
+    app.view_rows().into_iter().map(|q| q.callsign).collect()
+}
 
-    // Calling again with unchanged inputs reuses cache
-    app.log_view.ensure_sorted_indices_cached(log_id, prof_id);
-    assert_eq!(app.log_view.cache.key, initial_key);
-    assert!(app.log_view.is_cache_valid(log_id, prof_id));
+#[test]
+fn cache_is_reused_when_inputs_are_unchanged() {
+    let mut app = view_app_with(&[("SP6INA", "20m", "CW"), ("SN0HQ", "40m", "SSB")]);
+    assert!(view_is_current(&app));
+    assert_eq!(app.log_view_total(), 2);
+    let generation = app.log.view_generation;
+    let key = app.log.result_key.clone();
+
+    // Unchanged inputs reuse the result: no new query is submitted.
+    assert!(app.settle_log(SETTLE));
+    app.poll_log_pipeline();
+    assert_eq!(app.log.view_generation, generation);
+    assert_eq!(app.log.result_key, key);
+    assert!(view_is_current(&app));
 }
 
 #[test]
 fn cache_is_invalidated_on_qso_change() {
-    let deps = test_deps();
-    let mut config = AppConfig::default();
-    config.station.callsign = "SP6INA".to_string();
-    config.is_configured = true;
-    let init = AppInit {
-        config,
-        config_file_path: test_config_path(),
-        active_db_path: std::path::PathBuf::from("db.sqlite"),
-        shutdown_policy: ShutdownPolicy::None,
-    };
-    let mut app = SpLogApp::for_tests(init, deps);
-    let log_id = "journal-1";
-    let prof_id = "prof-home";
+    let mut app = view_app_with(&[("SP6INA", "20m", "CW")]);
+    let before = app.current_view_key();
+    assert!(view_is_current(&app));
 
-    app.log_view.ensure_sorted_indices_cached(log_id, prof_id);
-    assert!(app.log_view.is_cache_valid(log_id, prof_id));
+    // A stored QSO changes the index stamp, so the old result is stale.
+    let mut qso = QsoRecord::new("SQ6KVP", "20m", "CW");
+    qso.journal_id = Some(app.active_journal.id.clone());
+    qso.qso_date = "20261107".to_string();
+    qso.time_on = "1000".to_string();
+    let id = app
+        .services
+        .log_db
+        .lock()
+        .unwrap()
+        .insert_qso(&qso)
+        .unwrap();
+    qso.id = Some(id);
+    app.apply_stored_qso(&qso);
+    // The displayed result (key `before`) no longer matches the current inputs.
+    assert_ne!(app.current_view_key(), before);
 
-    // QSO modification bumps revision
-    app.log_view.recent_qsos.push(crate::core::qso::QsoRecord {
-        id: Some(3),
-        callsign: "SQ6KVP".to_string(),
-        ..Default::default()
-    });
-    app.log_view.bump_revision();
-
-    assert!(!app.log_view.is_cache_valid(log_id, prof_id));
-    app.log_view.ensure_sorted_indices_cached(log_id, prof_id);
-    assert!(app.log_view.is_cache_valid(log_id, prof_id));
+    assert!(app.settle_log(SETTLE));
+    assert!(view_is_current(&app));
+    assert_eq!(app.log_view_total(), 2);
+    assert_eq!(view_calls(&mut app), ["SQ6KVP", "SP6INA"]);
 }
 
 #[test]
 fn cache_is_invalidated_on_filter_change() {
-    let deps = test_deps();
-    let mut config = AppConfig::default();
-    config.station.callsign = "SP6INA".to_string();
-    config.is_configured = true;
-    let init = AppInit {
-        config,
-        config_file_path: test_config_path(),
-        active_db_path: std::path::PathBuf::from("db.sqlite"),
-        shutdown_policy: ShutdownPolicy::None,
-    };
-    let mut app = SpLogApp::for_tests(init, deps);
-    let log_id = "journal-1";
-    let prof_id = "prof-home";
+    let mut app = view_app_with(&[("SP6INA", "20m", "CW"), ("SN0HQ", "40m", "SSB")]);
+    assert!(view_is_current(&app));
 
-    app.log_view.ensure_sorted_indices_cached(log_id, prof_id);
-    assert!(app.log_view.is_cache_valid(log_id, prof_id));
+    // Changing search query invalidates the result.
+    app.log_view.search_query = "SN0".to_string();
+    assert!(!view_is_current(&app));
+    assert!(app.settle_log(SETTLE));
+    assert!(view_is_current(&app));
+    assert_eq!(view_calls(&mut app), ["SN0HQ"]);
 
-    // Changing search query invalidates cache
-    app.log_view.search_query = "CW".to_string();
-    assert!(!app.log_view.is_cache_valid(log_id, prof_id));
-
-    app.log_view.ensure_sorted_indices_cached(log_id, prof_id);
-    assert!(app.log_view.is_cache_valid(log_id, prof_id));
-
-    // Changing drill filter invalidates cache
+    // Changing drill filter invalidates the result.
     app.log_view.drill_filter = Some(crate::gui::drill_filter::DrillFilter::Band(
         "20m".to_string(),
     ));
-    assert!(!app.log_view.is_cache_valid(log_id, prof_id));
+    assert!(!view_is_current(&app));
+    assert!(app.settle_log(SETTLE));
+    assert!(view_is_current(&app));
+    assert_eq!(app.log_view_total(), 0);
 }
 
 #[test]
 fn cache_is_invalidated_on_sort_change() {
-    let deps = test_deps();
-    let mut config = AppConfig::default();
-    config.station.callsign = "SP6INA".to_string();
-    config.is_configured = true;
-    let init = AppInit {
-        config,
-        config_file_path: test_config_path(),
-        active_db_path: std::path::PathBuf::from("db.sqlite"),
-        shutdown_policy: ShutdownPolicy::None,
-    };
-    let mut app = SpLogApp::for_tests(init, deps);
-    let log_id = "journal-1";
-    let prof_id = "prof-home";
+    let mut app = view_app_with(&[("SP6INA", "20m", "CW"), ("SN0HQ", "40m", "SSB")]);
+    assert!(view_is_current(&app));
 
-    app.log_view.ensure_sorted_indices_cached(log_id, prof_id);
-    assert!(app.log_view.is_cache_valid(log_id, prof_id));
+    // Changing sort column (callsign, ascending).
+    app.log_view.sort_column = 1;
+    app.log_view.sort_asc = true;
+    assert!(!view_is_current(&app));
+    assert!(app.settle_log(SETTLE));
+    assert!(view_is_current(&app));
+    assert_eq!(view_calls(&mut app), ["SN0HQ", "SP6INA"]);
 
-    // Changing sort column
-    app.log_view.sort_column = 2;
-    assert!(!app.log_view.is_cache_valid(log_id, prof_id));
-
-    app.log_view.ensure_sorted_indices_cached(log_id, prof_id);
-    assert!(app.log_view.is_cache_valid(log_id, prof_id));
-
-    // Changing sort direction
-    app.log_view.sort_asc = !app.log_view.sort_asc;
-    assert!(!app.log_view.is_cache_valid(log_id, prof_id));
+    // Changing sort direction.
+    app.log_view.sort_asc = false;
+    assert!(!view_is_current(&app));
+    assert!(app.settle_log(SETTLE));
+    assert_eq!(view_calls(&mut app), ["SP6INA", "SN0HQ"]);
 }
 
 #[test]
 fn cache_is_scoped_to_log_identity() {
-    let deps = test_deps();
-    let mut config = AppConfig::default();
-    config.station.callsign = "SP6INA".to_string();
-    config.is_configured = true;
-    let init = AppInit {
-        config,
-        config_file_path: test_config_path(),
-        active_db_path: std::path::PathBuf::from("db.sqlite"),
-        shutdown_policy: ShutdownPolicy::None,
-    };
-    let mut app = SpLogApp::for_tests(init, deps);
-    let prof_id = "prof-home";
+    let mut app = view_app_with(&[("SP6INA", "20m", "CW")]);
+    let key_a = app.current_view_key();
+    assert!(app.log.result_is_current(&key_a));
 
-    app.log_view
-        .ensure_sorted_indices_cached("journal-A", prof_id);
-    assert!(app.log_view.is_cache_valid("journal-A", prof_id));
-    assert!(!app.log_view.is_cache_valid("journal-B", prof_id));
+    let other = Journal {
+        id: "journal-B".to_string(),
+        name: "B".to_string(),
+        ..Default::default()
+    };
+    app.services
+        .log_db
+        .lock()
+        .unwrap()
+        .create_journal(&other)
+        .unwrap();
+    app.switch_active_journal(other);
+    // The result of journal A never stands for journal B.
+    assert_ne!(app.current_view_key(), key_a);
+    assert!(!app.log.result_is_current(&key_a));
+    assert!(app.settle_log(SETTLE));
+    assert!(view_is_current(&app));
+    assert_eq!(app.log_index().unwrap().journal_id(), "journal-B");
+    assert_eq!(app.log_view_total(), 0);
 }
 
 #[test]
@@ -2128,28 +2116,24 @@ fn cache_is_scoped_to_active_rig_when_required() {
 
 #[test]
 fn stale_cache_never_crosses_profiles() {
-    let deps = test_deps();
-    let mut config = AppConfig::default();
-    config.station.callsign = "SP6INA".to_string();
-    config.is_configured = true;
-    let init = AppInit {
-        config,
-        config_file_path: test_config_path(),
-        active_db_path: std::path::PathBuf::from("db.sqlite"),
-        shutdown_policy: ShutdownPolicy::None,
-    };
-    let mut app = SpLogApp::for_tests(init, deps);
-    let log_id = "journal-1";
+    let mut app = view_app_with(&[("SP6INA", "20m", "CW")]);
+    let mut field = app.config.station.clone();
+    field.id = "profile-field".to_string();
+    app.config.station_profiles.push(field);
+    let revision = app.log_view.log_revision;
 
-    app.log_view
-        .ensure_sorted_indices_cached(log_id, "profile-home");
-    assert!(app.log_view.is_cache_valid(log_id, "profile-home"));
-    assert!(!app.log_view.is_cache_valid(log_id, "profile-field"));
-
-    // Invalidate when switching profiles
-    app.log_view.invalidate_cache();
-    assert!(!app.log_view.is_cache_valid(log_id, "profile-home"));
-    assert!(!app.log_view.is_cache_valid(log_id, "profile-field"));
+    app.activate_station_profile("profile-field");
+    assert_eq!(app.config.active_profile_id, "profile-field");
+    // Views derived from the log (statistics, map, awards) recompute for the new profile; the
+    // table result belongs to the active journal, not to the profile.
+    assert!(app.log_view.log_revision > revision);
+    assert!(app.settle_log(SETTLE));
+    assert!(view_is_current(&app));
+    assert_eq!(
+        app.log_index().unwrap().journal_id(),
+        app.active_journal.id.as_str()
+    );
+    assert_eq!(view_calls(&mut app), ["SP6INA"]);
 }
 
 #[test]
@@ -10169,7 +10153,7 @@ fn v150_window_first_start_reaches_readiness_without_the_whole_journal() {
         app.startup_status(),
         crate::gui::state::StartupStatus::LoadingLog
     );
-    assert_eq!(app.log_view.recent_qsos, Vec::<QsoRecord>::new());
+    assert!(app.log.pages.is_empty());
     assert_eq!(
         app.services.scp_engine.lock().unwrap().search("DEFAULT", 5),
         Vec::<String>::new()
@@ -10202,9 +10186,9 @@ fn v150_window_first_start_reaches_readiness_without_the_whole_journal() {
             .worked_dxcc_all()
             .contains(&230)
     );
-    // Domyślna ścieżka nigdy nie trzyma pełnego dziennika w buforze widoku.
-    assert_eq!(app.log_view.recent_qsos, Vec::<QsoRecord>::new());
-    assert_eq!(app.log_view.qso_numbers.len(), 0);
+    // GUI nigdy nie trzyma pełnego dziennika: cache stron jest ograniczony.
+    assert!(app.log.pages.len() <= crate::core::log_index::page_cache::PAGE_CACHE_ROWS);
+    assert!(app.log.pages.len() < app.journal_len());
     assert_eq!(
         index_state(app.log_index().unwrap()),
         index_state(&rebuilt_from_db(&app))
@@ -10384,51 +10368,6 @@ fn v150_on_exit_joins_the_log_workers_before_the_database_handle() {
         joined.is_err(),
         "the database handle is shut down after the workers"
     );
-}
-
-#[test]
-fn v150_legacy_log_view_is_opt_in_and_keeps_the_buffer_path() {
-    use crate::gui::state::LogViewMode;
-    let dir = tempfile::tempdir().unwrap();
-    let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 100)]);
-    assert_eq!(app.log.mode, LogViewMode::Indexed);
-    assert!(app.settle_log(SETTLE));
-    assert_eq!(app.log_view.recent_qsos, Vec::<QsoRecord>::new());
-
-    app.set_log_view_mode(LogViewMode::Legacy);
-    assert_eq!(
-        app.log_view.recent_qsos.len(),
-        100,
-        "the buffer is filled at once"
-    );
-    assert_eq!(app.log_view.qso_numbers.len(), 100);
-    assert!(app.settle_log(SETTLE));
-    assert_eq!(
-        app.view_rows(),
-        app.journal_rows(),
-        "same order as the index"
-    );
-    let ctx = egui::Context::default();
-    let texts = log_body_texts(&ctx, &mut app);
-    let loading = crate::core::i18n::tr(
-        crate::core::i18n::key::LOG_LOADING,
-        app.gui.appearance.language,
-    );
-    assert!(!texts.iter().any(|(t, _)| t == loading));
-    ready_to_save(&mut app, "SP9LEG");
-    app.save_qso();
-    assert_eq!(app.log_view.recent_qsos.len(), 101);
-    assert!(app.settle_log(SETTLE));
-    assert_eq!(app.journal_len(), 101);
-    assert_eq!(app.log_view.recent_qsos[0].callsign, "SP9LEG");
-
-    app.set_log_view_mode(LogViewMode::Indexed);
-    assert!(
-        app.log_view.recent_qsos.is_empty(),
-        "no full buffer on the default path"
-    );
-    assert!(app.settle_log(SETTLE));
-    assert_eq!(app.log_view_total(), 101);
 }
 
 /// `v1.5.0` #6: zapisy spoza widoku (REST API, sync LAN — ingest i `DbHandle`) docierają do
