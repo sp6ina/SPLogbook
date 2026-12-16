@@ -167,7 +167,7 @@ never proof of a distribution kernel, and `uname -r` inside a container is not n
 | Dependency audit | pinned `cargo-audit 0.22.2`, explicit advisory baseline, `--deny warnings` |
 | Secret scan | tracked key files and PEM private keys rejected before the build |
 | Release gating | `publish-release` runs only for a pushed `v*` tag (`startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'`, `ADR-71`) and needs every verification job; every `workflow_dispatch` skips it and never reads the signing secret |
-| Artifact set | incomplete or duplicate artifact names abort the release job (4 release artifacts: Linux `tar.gz`, Windows `zip`, `inno-exe`, `msi`) |
+| Artifact set | incomplete or duplicate artifact names abort the release job (8 release artifacts, `ADR-72`: Linux `tar.gz`, `appimage`, `deb`, `rpm`, `flatpak`; Windows `zip`, `inno-exe`, `msi`) |
 | Signature checks | manifest signature, key fingerprint, and `SHA256SUMS.txt` self-verification |
 
 `security_guard` enforces each of these controls as executable assertions. If a control must

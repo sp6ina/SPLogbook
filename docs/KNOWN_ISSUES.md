@@ -504,6 +504,9 @@ Remediation (2026-11-19):
   detected `InstallationType` (`zip`, `inno-exe`, `msi`) without returning `AmbiguousArtifact`
   when distinct `package_type`s coexist.
 
+Update 2026-11-27 (`ADR-72`): the four artifacts above describe the state at closure. From v1.4.0
+`publish-release` stages eight: the AppImage, DEB, RPM and Flatpak bundle are published as well.
+
 ### F-06 (P2) — reference-data downloads are unsigned (atomic write and payload validation implemented)
 
 Third-party reference feeds (`cty.dat`, `MASTER.SCP`, `lotw-user-activity.csv`, country-file
