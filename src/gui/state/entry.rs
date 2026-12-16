@@ -23,6 +23,34 @@ pub struct MyAwardRefs {
     pub pota: String,
 }
 
+/// Wartości pól korespondenta wpisane przez program (dziennik, callbook, QRZ/HamQTH)
+/// wraz ze znakiem, którego dotyczą.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AutofilledFields {
+    callsign: String,
+    values: CorrespondentFields,
+}
+
+/// Stan wyszukiwania danych korespondenta.
+#[derive(Debug, Clone, Default)]
+pub struct EntryLookupState {
+    /// Moment uruchomienia opóźnionego zapytania online.
+    pub debounce_until: Option<Instant>,
+    /// Pola uzupełnione automatycznie; przy zmianie znaku są czyszczone.
+    pub autofilled: AutofilledFields,
+}
+
+/// Pola, które program uzupełnia danymi korespondenta.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CorrespondentFields {
+    name: String,
+    qth: String,
+    grid: String,
+    pga: String,
+    state: String,
+    qsl_manager: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct QsoEntryState {
     pub callsign: String,
@@ -57,7 +85,8 @@ pub struct QsoEntryState {
     pub active_clubs: Vec<ClubAffiliation>,
     pub past_qsos_for_active_call: Vec<QsoRecord>,
     pub focus_callsign_requested: bool,
-    pub lookup_debounce_until: Option<Instant>,
+    /// Wyszukiwanie danych korespondenta dla bieżącego znaku.
+    pub lookup: EntryLookupState,
 }
 
 impl Default for QsoEntryState {
@@ -92,7 +121,7 @@ impl Default for QsoEntryState {
             active_clubs: Vec::new(),
             past_qsos_for_active_call: Vec::new(),
             focus_callsign_requested: false,
-            lookup_debounce_until: None,
+            lookup: EntryLookupState::default(),
         }
     }
 }
@@ -112,6 +141,62 @@ impl QsoEntryState {
                 pota: config.station.pota_ref.clone().unwrap_or_default(),
             },
             ..Default::default()
+        }
+    }
+
+    /// Bieżące wartości pól, które program może uzupełnić.
+    pub fn correspondent_fields(&self) -> CorrespondentFields {
+        CorrespondentFields {
+            name: self.name.clone(),
+            qth: self.qth.clone(),
+            grid: self.grid.clone(),
+            pga: self.pga.clone(),
+            state: self.state.clone(),
+            qsl_manager: self.qsl_manager.clone(),
+        }
+    }
+
+    /// Po zmianie znaku usuwa dane poprzedniej stacji wpisane przez program.
+    /// Pole zmienione przez operatora zostaje.
+    pub fn forget_autofill_of_other_call(&mut self, callsign: &str) {
+        if self.lookup.autofilled.callsign == callsign {
+            return;
+        }
+        let old = std::mem::take(&mut self.lookup.autofilled).values;
+        for (field, filled) in [
+            (&mut self.name, old.name),
+            (&mut self.qth, old.qth),
+            (&mut self.grid, old.grid),
+            (&mut self.pga, old.pga),
+            (&mut self.state, old.state),
+            (&mut self.qsl_manager, old.qsl_manager),
+        ] {
+            if !filled.is_empty() && *field == filled {
+                field.clear();
+            }
+        }
+        self.lookup.autofilled.callsign = callsign.to_string();
+    }
+
+    /// Zapamiętuje jako automatyczne pola, które zmieniły się względem `before`.
+    pub fn remember_autofill(&mut self, before: &CorrespondentFields) {
+        let now = self.correspondent_fields();
+        let filled = &mut self.lookup.autofilled.values;
+        for (slot, old, new) in [
+            (&mut filled.name, &before.name, now.name),
+            (&mut filled.qth, &before.qth, now.qth),
+            (&mut filled.grid, &before.grid, now.grid),
+            (&mut filled.pga, &before.pga, now.pga),
+            (&mut filled.state, &before.state, now.state),
+            (
+                &mut filled.qsl_manager,
+                &before.qsl_manager,
+                now.qsl_manager,
+            ),
+        ] {
+            if *old != new {
+                *slot = new;
+            }
         }
     }
 
@@ -145,7 +230,7 @@ impl QsoEntryState {
         self.active_clubs.clear();
         self.past_qsos_for_active_call.clear();
         self.focus_callsign_requested = true;
-        self.lookup_debounce_until = None;
+        self.lookup = EntryLookupState::default();
     }
 }
 
@@ -185,7 +270,7 @@ mod tests {
         assert_eq!(state.active_clubs.len(), 0);
         assert_eq!(state.past_qsos_for_active_call.len(), 0);
         assert!(!state.focus_callsign_requested);
-        assert!(state.lookup_debounce_until.is_none());
+        assert!(state.lookup.debounce_until.is_none());
     }
 
     #[test]

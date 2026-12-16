@@ -23,6 +23,8 @@ impl SpLogApp {
     /// Aktualizuje podpowiedzi SCP, rozpoznanie DXCC, azymut i dystans po wpisaniu znaku
     pub fn on_callsign_changed(&mut self) {
         let clean = self.entry.callsign.trim().to_uppercase();
+        self.entry.forget_autofill_of_other_call(&clean);
+        let before_autofill = self.entry.correspondent_fields();
         if clean.is_empty() {
             self.entry.scp_suggestions.clear();
             self.entry.callsign_corrections.clear();
@@ -194,21 +196,22 @@ impl SpLogApp {
                 self.entry.qsl_manager = mgr;
             }
         }
+        self.entry.remember_autofill(&before_autofill);
 
         // 7. Jeśli włączono automatyczne pobieranie z serwisów online (HamQTH / Callook / QRZ)
         //    i znak ma min. 3 znaki — opóźnij o 600 ms (debounce), aby nie spamować zapytań przy szybkim pisaniu.
         if self.config.qrz_auto_lookup && clean.len() >= 3 {
-            self.entry.lookup_debounce_until =
+            self.entry.lookup.debounce_until =
                 Some(std::time::Instant::now() + std::time::Duration::from_millis(600));
         }
     }
 
     /// Wywołuje automatyczny lookup online po upływie debounce'a (wołane co klatkę w update()).
     pub fn process_debounced_lookup(&mut self) {
-        if let Some(deadline) = self.entry.lookup_debounce_until
+        if let Some(deadline) = self.entry.lookup.debounce_until
             && std::time::Instant::now() >= deadline
         {
-            self.entry.lookup_debounce_until = None;
+            self.entry.lookup.debounce_until = None;
             let clean = self.entry.callsign.trim().to_uppercase();
             if self.config.qrz_auto_lookup && clean.len() >= 3 {
                 self.lookup_active_callsign_online();
@@ -253,6 +256,7 @@ impl SpLogApp {
 
         // Natychmiastowe sprawdzenie lokalnej bazy (tabele użytkownika)
         if let Some(cb_data) = self.services.local_callbook.lookup(&call) {
+            let before_autofill = self.entry.correspondent_fields();
             if let Some(n) = cb_data.name.clone() {
                 self.entry.name = n;
             }
@@ -269,6 +273,7 @@ impl SpLogApp {
             if let Some(mgr) = cb_data.qsl_manager.clone() {
                 self.entry.qsl_manager = mgr;
             }
+            self.entry.remember_autofill(&before_autofill);
             self.gui.chrome.status_message = Some(
                 crate::core::i18n::Msg::new(crate::core::i18n::key::CALLBOOK_LOCAL_FOUND)
                     .arg("call", &call)

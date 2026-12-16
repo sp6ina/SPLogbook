@@ -693,6 +693,20 @@ fn release_workflow_references_secret_without_embedding_key_material() {
     }
 }
 
+/// Data filled in for one station must not be stored with another one.
+#[test]
+fn autofilled_fields_follow_the_callsign() {
+    let source = fs::read_to_string("src/gui/app_lookup.rs").unwrap();
+    let body = source
+        .split("pub fn on_callsign_changed(")
+        .nth(1)
+        .expect("on_callsign_changed");
+    let forget = body.find("forget_autofill_of_other_call(").unwrap();
+    let remember = body.find("remember_autofill(").unwrap();
+    let first_fill = body.find("self.entry.name = ").unwrap();
+    assert!(forget < first_fill && first_fill < remember);
+}
+
 #[test]
 fn repository_contains_no_tracked_private_key_material() {
     let output = Command::new("git")

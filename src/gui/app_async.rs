@@ -588,6 +588,7 @@ impl SpLogApp {
     pub fn poll_qrz_lookup(&mut self) {
         while let Ok(data) = self.runtime.qrz_lookup_rx.try_recv() {
             if data.callsign == self.entry.callsign.trim().to_uppercase() {
+                let before_autofill = self.entry.correspondent_fields();
                 if let Some(n) = data.name
                     && (self.entry.name.is_empty() || self.entry.name != n)
                 {
@@ -614,6 +615,7 @@ impl SpLogApp {
                 {
                     self.entry.qsl_manager = mgr;
                 }
+                self.entry.remember_autofill(&before_autofill);
                 if let Some(img) = data.image_url {
                     self.gui.dialogs.photo_viewer_dialog.photo_url = Some(img);
                 }
