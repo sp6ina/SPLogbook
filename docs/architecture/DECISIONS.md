@@ -185,7 +185,7 @@ All decisions are **Implemented** and verified by `tests/linux_flatpak_packaging
 
 | ID | Decision | Status |
 |---|---|---|
-| `ADR-72` | The HIL transmit pulse range is validated by a total, `Result`-returning helper **before** PTT ON. An inverted or below-minimum range is a typed `SafetyViolation`, never a `clamp` panic. `HIL_MIN_TEST_DURATION_MS = 10` and `HIL_MAX_TEST_DURATION_MS = 500` are manifest constants, and the manifest rejects values outside them plus non-finite power/SWR limits. | Implemented |
+| `ADR-122` | (Renumbered from a duplicate `ADR-72`.) The HIL transmit pulse range is validated by a total, `Result`-returning helper **before** PTT ON. An inverted or below-minimum range is a typed `SafetyViolation`, never a `clamp` panic. `HIL_MIN_TEST_DURATION_MS = 10` and `HIL_MAX_TEST_DURATION_MS = 500` are manifest constants, and the manifest rejects values outside them plus non-finite power/SWR limits. | Implemented |
 | `ADR-73` | Every controlled path after logical PTT ON attempts exactly one PTT OFF. A failed, timed-out or unconfirmed release is reported as an error (`HilReleaseOutcome::{Failed,Unconfirmed}`), never as success. A cancelled/abandoned transmit guard performs one non-blocking emergency release in `Drop` (single poll with `Waker::noop()`; no runtime creation, no blocking I/O, no fabricated `ConfirmedRx`), because `panic = "abort"` makes unwind-based cleanup unavailable in release. | Implemented |
 | `ADR-74` | Test-only protocol doubles are confined to `tests/`/`tests/support/` and `#[cfg(test)]`. No production enum variant, feature flag, GUI/CLI entry, configuration key, environment variable or fallback may select them; they cannot be compiled into a release artifact. | Implemented |
 

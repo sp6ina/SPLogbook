@@ -20,7 +20,7 @@ transmit path clamped against a hard-coded lower bound of 10 ms: a value in `1..
 transmitter keyed with no release path; `panic = "abort"` in the release profile removed even the
 unwinding `Drop`.
 
-Resolution (2026-11-15, `ADR-72`–`ADR-74`, software-only verification):
+Resolution (2026-11-15, `ADR-73`, `ADR-74`, `ADR-122`, software-only verification):
 
 - the range is now total and validated **before** PTT ON (`bounded_test_duration` returns
   `Result`; reversed/empty ranges are typed `SafetyViolation`, never a panic);

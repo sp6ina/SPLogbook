@@ -3,7 +3,7 @@
 //! Protocol conformance â€” SOFTWARE-ONLY verification against official documentation.
 //!
 //! Every assertion in this file is grounded in an official manufacturer / official project
-//! reference document (see `docs/HARDWARE_VALIDATION_MATRIX.md` and `ADR-72`–`ADR-74`).
+//! reference document (see `docs/HARDWARE_VALIDATION_MATRIX.md` and `ADR-73`, `ADR-74`, `ADR-122`).
 //!
 //! The tests call the **real** production codecs and clients. No hardware, no serial port, no
 //! real `rigctld`, no real transceiver and no RF is involved. Loopback TCP listeners are

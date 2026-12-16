@@ -5562,6 +5562,32 @@ fn m3_f_owner_decisions_and_support_policy_guard() {
 // oraz formalna bramka F-03 (fail-closed weryfikacja Linux).
 // ============================================================================
 
+/// Każdy identyfikator ADR oznacza dokładnie jedną decyzję; duplikat czyni odwołania
+/// z kodu, workflow i dokumentacji niejednoznacznymi.
+#[test]
+fn decision_register_has_unique_adr_ids() {
+    let decisions = fs::read_to_string("docs/architecture/DECISIONS.md")
+        .expect("docs/architecture/DECISIONS.md");
+    let mut seen = std::collections::BTreeSet::new();
+    for line in decisions.lines() {
+        let Some(id) = line
+            .strip_prefix("| `ADR-")
+            .and_then(|rest| rest.split_once("` |"))
+            .map(|(id, _)| id)
+        else {
+            continue;
+        };
+        assert!(
+            seen.insert(id),
+            "DECISIONS.md zawiera zduplikowany identyfikator ADR-{id}"
+        );
+    }
+    assert!(
+        seen.contains("72") && seen.contains("122"),
+        "DECISIONS.md musi zachować osobne rekordy ADR-72 i ADR-122"
+    );
+}
+
 #[test]
 fn m3_f_post_closure_consistency_guard() {
     // Strażnik spójności po zamknięciu M3-F. Czyta wyłącznie publiczną dokumentację
