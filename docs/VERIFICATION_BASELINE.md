@@ -101,7 +101,7 @@ unfiltered.
 | Advisory database size at measurement | 1560 advisories (cached database, re-checked 2026-11-30 with `--no-fetch`) |
 | Packages scanned | 663 crate dependencies |
 | Command | `cargo audit --deny warnings --no-yanked --ignore …` (the explicit baseline in `.github/workflows/ci.yml`); the local re-measurement used `--no-fetch` against the cached database because this host cannot write the advisory-db lock file, CI always fetches |
-| Approved ignores | 7 (`unmaintained` / `yanked` transitive entries only) |
+| Approved ignores | 7 at this measurement; reduced to 5 by `ADR-123` (see [`SECURITY_PROCESS.md`](SECURITY_PROCESS.md) §2) |
 | New `--ignore` entries in this measurement | none |
 | Offline re-check | `cargo audit --no-fetch …` reuses the cached advisory database and is useful when the environment forbids writing the advisory-db lock file; CI always fetches |
 

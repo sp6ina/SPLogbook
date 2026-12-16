@@ -1750,20 +1750,40 @@ fn ci_audit_uses_explicit_advisory_ids() {
 
 #[test]
 fn ci_audit_allowed_advisories_match_documented_baseline() {
-    let content = fs::read_to_string(".github/workflows/ci.yml").expect("read ci.yml");
-    let expected_ids = [
+    let expected: std::collections::BTreeSet<&str> = [
         "RUSTSEC-2024-0436",
         "RUSTSEC-2025-0141",
-        "RUSTSEC-2026-0249",
         "RUSTSEC-2026-0370",
         "RUSTSEC-2026-0371",
         "RUSTSEC-2026-0372",
-        "RUSTSEC-2026-0097",
-    ];
-    for id in expected_ids {
+    ]
+    .into();
+    for path in [
+        ".github/workflows/ci.yml",
+        ".github/workflows/build-and-release.yml",
+        "docs/SECURITY_PROCESS.md",
+    ] {
+        let content = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
         assert!(
-            content.contains(id),
-            "CI workflow must explicitly list baseline advisory {id}"
+            !content.contains("--ignore="),
+            "{path}: use the `--ignore RUSTSEC-YYYY-NNNN` form so that this guard sees every exception"
+        );
+        let words: Vec<&str> = content.split_whitespace().collect();
+        let ignored: std::collections::BTreeSet<&str> = words
+            .windows(2)
+            .filter(|pair| pair[0] == "--ignore")
+            .map(|pair| pair[1])
+            .collect();
+        assert_eq!(
+            ignored, expected,
+            "{path}: the audit exceptions must be exactly the approved baseline (ADR-123)"
+        );
+    }
+    let process = fs::read_to_string("docs/SECURITY_PROCESS.md").expect("SECURITY_PROCESS.md");
+    for id in expected {
+        assert!(
+            process.contains(&format!("| `{id}` |")),
+            "docs/SECURITY_PROCESS.md must justify the exception {id}"
         );
     }
 }

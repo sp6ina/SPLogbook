@@ -29,16 +29,24 @@ The audit command is inline in `.github/workflows/ci.yml` and must keep this sha
 ```bash
 cargo install cargo-audit --version 0.22.2 --locked
 cargo audit --deny warnings --no-yanked \
-  --ignore RUSTSEC-2024-0436 --ignore RUSTSEC-2025-0141 --ignore RUSTSEC-2026-0249 \
-  --ignore RUSTSEC-2026-0370 --ignore RUSTSEC-2026-0371 --ignore RUSTSEC-2026-0372 \
-  --ignore RUSTSEC-2026-0097
+  --ignore RUSTSEC-2024-0436 --ignore RUSTSEC-2025-0141 \
+  --ignore RUSTSEC-2026-0370 --ignore RUSTSEC-2026-0371 --ignore RUSTSEC-2026-0372
 ```
 
-Those seven identifiers are the approved baseline: `unmaintained` and `yanked` entries in
-transitive dependencies that do not affect shipped behaviour. Any change to that list is a
-decision, not a maintenance detail. `security_guard` enforces that the list stays explicit,
-fully qualified, wildcard-free, and that `--deny warnings` and vulnerability failures stay
-enabled.
+Those five identifiers are the approved baseline (`ADR-123`). All of them are `unmaintained`
+notices for transitive dependencies; none reports a vulnerability or unsound code:
+
+| Advisory | Crate | Pulled in by | Remove the exception when |
+|---|---|---|---|
+| `RUSTSEC-2024-0436` | `paste 1.0.15` | `egui_dock` | `egui_dock` drops `paste` |
+| `RUSTSEC-2025-0141` | `bincode 1.3.3` | `printpdf` → `azul-layout` → `hyphenation` | `hyphenation` drops `bincode` |
+| `RUSTSEC-2026-0370` | `zvariant 5.15.0` | `keyring` → `zbus-secret-service-keyring-store` → `zbus` | `zbus-secret-service-keyring-store` and `secret-service` move to `zbus` 6 |
+| `RUSTSEC-2026-0371` | `zbus_names 4.3.4` | `keyring` → `zbus-secret-service-keyring-store` → `zbus` | `zbus-secret-service-keyring-store` and `secret-service` move to `zbus` 6 |
+| `RUSTSEC-2026-0372` | `zvariant_derive 5.15.0` | `keyring` → `zbus-secret-service-keyring-store` → `zbus` → `zvariant` | `zbus-secret-service-keyring-store` and `secret-service` move to `zbus` 6 |
+
+Any change to that list is a decision, not a maintenance detail. `security_guard` enforces that
+both workflows and this document carry exactly this list, that it stays explicit, fully
+qualified and wildcard-free, and that `--deny warnings` and vulnerability failures stay enabled.
 
 ### Procedure for a new advisory
 
