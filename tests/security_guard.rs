@@ -884,6 +884,22 @@ fn security_guard_bind_policy_and_handshake_timeout() {
     assert!(validate_bind_policy(&lan_ip, "TEST_SECRET_DO_NOT_USE_GUARD").is_ok());
 }
 
+/// An exchange cancelled by its caller leaves a reply in the socket; every Hamlib exchange
+/// must go through the wrapper that replaces such a socket, or PTT state is misread.
+#[test]
+fn hamlib_exchanges_survive_cancellation() {
+    let source = fs::read_to_string("src/cat/hamlib.rs").unwrap();
+    for (method, wrapper) in [
+        ("fn poll(&mut self)", "self.poll_exchange()"),
+        ("fn execute<'a>(", "self.execute_exchange(command)"),
+    ] {
+        let body = source.split(method).nth(1).expect(method);
+        let body: String = body.chars().take(200).collect();
+        assert!(body.contains(wrapper), "{method}");
+    }
+    assert_eq!(source.matches("self.begin_exchange().await").count(), 2);
+}
+
 #[test]
 fn release_workflow_fails_closed_without_signing_secret() {
     let workflow = fs::read_to_string(".github/workflows/build-and-release.yml")
