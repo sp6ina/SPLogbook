@@ -847,6 +847,33 @@ fn configuration_debug_never_leaks_secrets() {
     );
 }
 
+/// PTT OFF travels through `rigctld`, so the CAT session is closed before that process is
+/// stopped, everywhere the app stops it.
+#[test]
+fn rigctld_is_stopped_only_after_the_cat_session() {
+    let cat = fs::read_to_string("src/gui/app_cat.rs").unwrap();
+    let app = fs::read_to_string("src/gui/app.rs").unwrap();
+    assert_eq!(cat.matches("sup.stop()").count(), 1);
+    assert_eq!(app.matches("sup.stop()").count(), 1);
+    for source in [&cat, &app] {
+        let stop = source.find("sup.stop()").unwrap();
+        assert!(
+            source[..stop]
+                .rfind(".shutdown_blocking(")
+                .is_some_and(|shutdown| stop - shutdown < 300),
+            "the session shutdown must directly precede sup.stop()"
+        );
+    }
+    for name in ["fn start_cat_service(", "fn stop_cat_service("] {
+        let body = cat.split(name).nth(1).unwrap();
+        let body = body.split("\n    pub fn ").next().unwrap();
+        assert!(
+            body.contains("self.stop_rigctld_after_session();"),
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn security_guard_bind_policy_and_handshake_timeout() {
     use splogbook::api::server::{ServerBindError, validate_bind_policy};
