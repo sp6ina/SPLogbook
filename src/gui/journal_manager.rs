@@ -24,7 +24,9 @@ pub struct JournalManagerDialog {
 }
 
 /// Blokada bazy na czas jednej operacji; zatruty mutex nie blokuje okna.
-fn lock_db(db: &std::sync::Mutex<LogDatabase>) -> std::sync::MutexGuard<'_, LogDatabase> {
+pub(crate) fn lock_db(
+    db: &std::sync::Mutex<LogDatabase>,
+) -> std::sync::MutexGuard<'_, LogDatabase> {
     db.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 

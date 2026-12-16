@@ -739,20 +739,8 @@ impl SpLogApp {
 
     /// Bezpieczne przełączenie aktywnego dziennika z pełnym unieważnieniem stanu starego dziennika (DATA-004, DATA-005)
     pub fn switch_active_journal(&mut self, journal: crate::core::database::Journal) {
-        self.config
-            .station
-            .callsign
-            .clone_from(&journal.station_callsign);
-        self.config.station.operator.clone_from(&journal.operator);
-        self.config
-            .station
-            .gridsquare
-            .clone_from(&journal.my_gridsquare);
-        self.config.station.pga_gmina = if journal.my_pga.is_empty() {
-            None
-        } else {
-            Some(journal.my_pga.clone())
-        };
+        let journal = self.store_station_and_reload(journal);
+        self.apply_journal_station(&journal);
         let journal_name = journal.name.clone();
         self.active_journal = journal;
 
@@ -776,6 +764,62 @@ impl SpLogApp {
                 .arg("name", &journal_name)
                 .text(self.gui.appearance.language),
         );
+    }
+
+    /// Zapisuje dane stacji w opuszczanym dzienniku i zwraca świeży stan docelowego.
+    ///
+    /// Dziennik `DEFAULT` powstaje z pustymi danymi stacji, więc bez tego zapisu powrót do
+    /// niego kasował znak, operatora i lokator. Lista w oknie dzienników może pochodzić
+    /// sprzed zapisu, dlatego docelowy dziennik jest czytany z bazy.
+    fn store_station_and_reload(
+        &mut self,
+        journal: crate::core::database::Journal,
+    ) -> crate::core::database::Journal {
+        let station = &self.config.station;
+        let mut leaving = self.active_journal.clone();
+        if !station.callsign.trim().is_empty() {
+            leaving.station_callsign.clone_from(&station.callsign);
+            leaving.operator.clone_from(&station.operator);
+            leaving.my_gridsquare.clone_from(&station.gridsquare);
+            leaving.my_pga = station.pga_gmina.clone().unwrap_or_default();
+        }
+        let db = crate::gui::journal_manager::lock_db(&self.services.log_db);
+        if leaving != self.active_journal
+            && let Err(e) = db.update_journal_station(&leaving)
+        {
+            log::warn!("Nie zapisano danych stacji dziennika {}: {e}", leaving.id);
+        }
+        match db.get_journal(&journal.id) {
+            Ok(Some(fresh)) => fresh,
+            Ok(None) => journal,
+            Err(e) => {
+                log::warn!("Nie odczytano dziennika {}: {e}", journal.id);
+                journal
+            }
+        }
+    }
+
+    /// Ustawia dane stacji z dziennika. Puste pola nie kasują bieżących danych, o ile
+    /// dziennik nie należy do innego znaku.
+    fn apply_journal_station(&mut self, journal: &crate::core::database::Journal) {
+        let station = &mut self.config.station;
+        let journal_call = journal.station_callsign.trim();
+        let same_station =
+            journal_call.is_empty() || journal_call.eq_ignore_ascii_case(station.callsign.trim());
+        let keep = |value: &str| same_station && value.trim().is_empty();
+
+        if !keep(&journal.station_callsign) {
+            station.callsign.clone_from(&journal.station_callsign);
+        }
+        if !keep(&journal.operator) {
+            station.operator.clone_from(&journal.operator);
+        }
+        if !keep(&journal.my_gridsquare) {
+            station.gridsquare.clone_from(&journal.my_gridsquare);
+        }
+        if !keep(&journal.my_pga) {
+            station.pga_gmina = (!journal.my_pga.is_empty()).then(|| journal.my_pga.clone());
+        }
     }
 
     pub fn delete_selected_qso(&mut self) {

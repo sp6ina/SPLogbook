@@ -127,6 +127,28 @@ impl LogDatabase {
         Ok(())
     }
 
+    /// Zapisuje dane stacji dziennika bez zmiany nazwy, opisu i znacznika aktywności.
+    pub fn update_journal_station(&self, j: &Journal) -> Result<()> {
+        self.conn.execute(
+            "UPDATE journals SET station_callsign = ?2, operator = ?3,
+             my_gridsquare = ?4, my_pga = ?5
+             WHERE id = ?1",
+            params![
+                j.id,
+                j.station_callsign,
+                j.operator,
+                j.my_gridsquare,
+                j.my_pga
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Pobiera dziennik o podanym identyfikatorze.
+    pub fn get_journal(&self, id: &str) -> Result<Option<Journal>> {
+        Ok(self.get_all_journals()?.into_iter().find(|j| j.id == id))
+    }
+
     /// Usuwa profil dziennika.
     ///
     /// Blokuje usunięcie dziennika `DEFAULT` oraz aktywnego (domyślnego) profilu;

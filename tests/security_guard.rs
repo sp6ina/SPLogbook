@@ -784,6 +784,20 @@ fn repository_contains_no_tracked_private_key_material() {
     }
 }
 
+/// Switching journals stores the station data of the journal being left before it applies
+/// the data of the next one; otherwise returning to `DEFAULT` erased the station.
+#[test]
+fn journal_switch_stores_station_data_first() {
+    let source = fs::read_to_string("src/gui/app_qso.rs").unwrap();
+    let body = source
+        .split("pub fn switch_active_journal(")
+        .nth(1)
+        .expect("switch_active_journal");
+    let store = body.find("self.store_station_and_reload(").unwrap();
+    let apply = body.find("self.apply_journal_station(").unwrap();
+    assert!(store < apply);
+}
+
 #[test]
 fn configuration_debug_never_leaks_secrets() {
     use splogbook::cloud::scheduler::UploadCredentials;
