@@ -42,12 +42,64 @@ unsafe extern "system" {
 }
 
 #[cfg(not(target_os = "windows"))]
-static LINUX_REC_CHILD: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
+static UNIX_RECORDING: std::sync::Mutex<Option<UnixRecording>> = std::sync::Mutex::new(None);
 #[cfg(not(target_os = "windows"))]
-static LINUX_PLAY_CHILD: std::sync::Mutex<Option<std::process::Child>> =
-    std::sync::Mutex::new(None);
+static UNIX_PLAY_CHILD: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
 #[cfg(not(target_os = "windows"))]
-static LINUX_TEMP_FILE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+static UNIX_TEMP_FILE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Trwające nagranie: na Linuksie proces `arecord`/`pw-record`, na macOS wątek z CoreAudio.
+#[cfg(target_os = "macos")]
+type UnixRecording = super::macos_recorder::MacRecording;
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+type UnixRecording = std::process::Child;
+
+#[cfg(target_os = "macos")]
+fn start_unix_recording(output: &Path) -> Result<UnixRecording, AudioRecorderError> {
+    super::macos_recorder::MacRecording::start(output)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn start_unix_recording(output: &Path) -> Result<UnixRecording, AudioRecorderError> {
+    std::process::Command::new("arecord")
+        .args(["-f", "cd", "-t", "wav"])
+        .arg(output)
+        .spawn()
+        .or_else(|_| std::process::Command::new("pw-record").arg(output).spawn())
+        .map_err(|e| {
+            log::warn!(
+                "Brak 'arecord' lub 'pw-record' w systemie Linux. Nagrywanie niedostępne: {e}"
+            );
+            AudioRecorderError::Io(format!("Nie udało się uruchomić nagrywania: {e}"))
+        })
+}
+
+#[cfg(target_os = "macos")]
+fn finish_unix_recording(recording: UnixRecording) -> Result<(), AudioRecorderError> {
+    recording.finish()
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[allow(clippy::unnecessary_wraps)] // wspólna sygnatura z macOS
+fn finish_unix_recording(mut recording: UnixRecording) -> Result<(), AudioRecorderError> {
+    let _ = recording.kill();
+    let _ = recording.wait();
+    Ok(())
+}
+
+/// Uruchamia odtwarzacz systemowy: `afplay` na macOS, `aplay` lub `pw-play` na Linuksie.
+#[cfg(not(target_os = "windows"))]
+fn spawn_unix_player(path: &Path) -> std::io::Result<std::process::Child> {
+    if cfg!(target_os = "macos") {
+        return std::process::Command::new("/usr/bin/afplay")
+            .arg(path)
+            .spawn();
+    }
+    std::process::Command::new("aplay")
+        .arg(path)
+        .spawn()
+        .or_else(|_| std::process::Command::new("pw-play").arg(path).spawn())
+}
 
 pub struct AudioRecorder;
 
@@ -95,36 +147,15 @@ impl AudioRecorder {
         {
             let temp_file =
                 std::env::temp_dir().join(format!("splog_rec_{}.wav", std::process::id()));
-            let child = std::process::Command::new("arecord")
-                .args(["-f", "cd", "-t", "wav"])
-                .arg(&temp_file)
-                .spawn()
-                .or_else(|_| {
-                    std::process::Command::new("pw-record")
-                        .arg(&temp_file)
-                        .spawn()
-                });
-
-            match child {
-                Ok(c) => {
-                    if let Ok(mut guard) = LINUX_REC_CHILD.lock() {
-                        *guard = Some(c);
-                    }
-                    if let Ok(mut guard) = LINUX_TEMP_FILE.lock() {
-                        *guard = Some(temp_file);
-                    }
-                    IS_RECORDING.store(true, Ordering::SeqCst);
-                    Ok(())
-                }
-                Err(e) => {
-                    log::warn!(
-                        "Brak 'arecord' lub 'pw-record' w systemie Linux. Nagrywanie niedostępne: {e}"
-                    );
-                    Err(AudioRecorderError::Io(format!(
-                        "Nie udało się uruchomić nagrywania: {e}"
-                    )))
-                }
+            let recording = start_unix_recording(&temp_file)?;
+            if let Ok(mut guard) = UNIX_RECORDING.lock() {
+                *guard = Some(recording);
             }
+            if let Ok(mut guard) = UNIX_TEMP_FILE.lock() {
+                *guard = Some(temp_file);
+            }
+            IS_RECORDING.store(true, Ordering::SeqCst);
+            Ok(())
         }
     }
 
@@ -157,12 +188,12 @@ impl AudioRecorder {
 
         #[cfg(not(target_os = "windows"))]
         {
-            if let Some(mut child) = LINUX_REC_CHILD.lock().ok().and_then(|mut g| g.take()) {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
+            let finished = match UNIX_RECORDING.lock().ok().and_then(|mut g| g.take()) {
+                Some(recording) => finish_unix_recording(recording),
+                None => Ok(()),
+            };
             IS_RECORDING.store(false, Ordering::SeqCst);
-            if let Some(temp) = LINUX_TEMP_FILE
+            if let Some(temp) = UNIX_TEMP_FILE
                 .lock()
                 .ok()
                 .and_then(|mut g| g.take())
@@ -172,6 +203,7 @@ impl AudioRecorder {
                     .map_err(|e| AudioRecorderError::Io(format!("Błąd zapisu pliku WAV: {e}")))?;
                 let _ = std::fs::remove_file(temp);
             }
+            finished?;
             info!(
                 "Pomyślnie zapisano nagranie łączności do: {}",
                 output_path.display()
@@ -199,17 +231,10 @@ impl AudioRecorder {
 
         #[cfg(not(target_os = "windows"))]
         {
-            let path = file_path.to_path_buf();
-            let child = std::process::Command::new("aplay")
-                .arg(&path)
-                .spawn()
-                .or_else(|_| std::process::Command::new("pw-play").arg(&path).spawn())
-                .map_err(|e| {
-                    AudioRecorderError::Io(format!(
-                        "Nie udało się uruchomić odtwarzacza audio: {e}"
-                    ))
-                })?;
-            if let Ok(mut guard) = LINUX_PLAY_CHILD.lock() {
+            let child = spawn_unix_player(file_path).map_err(|e| {
+                AudioRecorderError::Io(format!("Nie udało się uruchomić odtwarzacza audio: {e}"))
+            })?;
+            if let Ok(mut guard) = UNIX_PLAY_CHILD.lock() {
                 *guard = Some(child);
             }
             IS_PLAYING.store(true, Ordering::SeqCst);
@@ -227,7 +252,7 @@ impl AudioRecorder {
 
         #[cfg(not(target_os = "windows"))]
         {
-            if let Some(mut child) = LINUX_PLAY_CHILD.lock().ok().and_then(|mut g| g.take()) {
+            if let Some(mut child) = UNIX_PLAY_CHILD.lock().ok().and_then(|mut g| g.take()) {
                 let _ = child.kill();
                 let _ = child.wait();
             }
@@ -251,11 +276,12 @@ impl AudioRecorder {
 
         #[cfg(not(target_os = "windows"))]
         {
-            if let Some(mut child) = LINUX_REC_CHILD.lock().ok().and_then(|mut g| g.take()) {
-                let _ = child.kill();
-                let _ = child.wait();
+            if let Some(recording) = UNIX_RECORDING.lock().ok().and_then(|mut g| g.take())
+                && let Err(e) = finish_unix_recording(recording)
+            {
+                log::warn!("Nagrywanie zakończone z błędem: {e}");
             }
-            if let Some(temp) = LINUX_TEMP_FILE
+            if let Some(temp) = UNIX_TEMP_FILE
                 .lock()
                 .ok()
                 .and_then(|mut g| g.take())

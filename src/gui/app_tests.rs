@@ -9727,6 +9727,25 @@ fn v141_awards_matrix_shows_wwff_and_rda_tabs() {
 // STAGE-V141 #8: lokalne raporty awarii (D-36) w GUI
 // ======================================================================================
 
+/// Cmd+Q na macOS zwalnia aplikację i od razu kończy proces, bez powrotu do `main`. Samo
+/// zwolnienie aplikacji musi więc zakończyć sesję, inaczej następny start zgłosi awarię.
+#[test]
+fn dropping_the_app_ends_the_crash_session() {
+    use crate::core::{build_info::BuildIdentity, crash_report};
+    let dir = tempfile::tempdir().unwrap();
+    let session = crash_report::begin_session(dir.path(), BuildIdentity::current());
+    let marker = session.marker_path().to_path_buf();
+
+    let mut app = qso_form_test_app();
+    app.gui.chrome.crash_reports.session = Some(session);
+    assert!(marker.exists());
+    drop(app);
+
+    assert!(!marker.exists());
+    let next = crash_report::begin_session(dir.path(), BuildIdentity::current());
+    assert!(next.unclean_report.is_none());
+}
+
 /// Raporty z poprzedniej sesji: pasek przy starcie, podgląd, eksport kopii, oznaczenie jako
 /// przeczytane — przy kolejnym starcie raport już nie wraca.
 #[test]

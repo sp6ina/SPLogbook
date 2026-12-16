@@ -19,7 +19,7 @@
 <img width="1917" height="991" alt="SPLogbook main window" src="https://github.com/user-attachments/assets/465c5eda-739d-489e-ad17-c6cc89a39347" />
 
 SPLogbook is a free, open-source (**GPL-3.0-or-later**) amateur radio logbook and station
-operating console for Windows and GNU/Linux (and buildable from source on macOS). It is
+operating console for Windows and GNU/Linux (and, built from source, for macOS). It is
 designed around an **offline-first** single-crate Rust architecture using an immediate-mode
 `egui`/`eframe` interface and a bundled SQLite database in WAL mode. QSO logging, transceiver
 and rotator control, digital-mode bridges, DX cluster, band plans, propagation, satellites,
@@ -178,7 +178,8 @@ be aware of before deploying it at a station:
     Debian 13 (glibc 2.41) and openSUSE Leap 16.1 (glibc 2.40) are not supported by prebuilt
     binaries.
   - There is no mobile app, no cloud-hosted logbook sync service, and macOS binaries are not
-    published by CI (source builds only).
+    part of the GitHub release: the Apple Silicon `SPLogbook.app` is built from source or taken
+    from a CI run, is not notarized, and is updated by replacing the app.
   - **Icom IC-706MKIIG** keeps TX, RIT, split frequency, and power disabled fail-closed because
     its published manual does not document CI-V commands `0x1C`/`0x21`/`0x25`/`0x14`.
   - **Flatpak** uses a minimal sandbox without `--device=all`; native serial CAT requires an
@@ -301,6 +302,20 @@ Ubuntu/Fedora/openSUSE, `uucp` on Arch) and log in again. See
 [`LINUX_SUPPORT_SNAPSHOT_1.3.0-alpha.1.md`](LINUX_SUPPORT_SNAPSHOT_1.3.0-alpha.1.md) and the
 per-format guides under [`installer/`](installer) for details.
 
+### macOS (Apple Silicon)
+
+Releases do not contain a macOS package. Build `SPLogbook.app` and its DMG image on a Mac with
+Xcode command line tools and Rust 1.99.0:
+
+```bash
+bash scripts/build_macos_app.sh
+bash scripts/verify_macos_app.sh dist/SPLogbook-macOS-arm64-1.4.1.dmg
+```
+
+Open the image and drag `SPLogbook.app` to `Applications`. Hamlib is optional
+(`brew install hamlib`). Permissions, signing and limits are described in
+[`installer/macos/README.md`](installer/macos/README.md).
+
 ### Upgrading
 
 - **From `1.4.0`:** Configuration and database load unchanged (no migration). Portable and
@@ -319,7 +334,7 @@ per-format guides under [`installer/`](installer) for details.
 
 ## Data, Configuration and Credentials
 
-| Data | Windows | Linux |
+| Data | Windows | Linux and macOS |
 |---|---|---|
 | Configuration | `%APPDATA%\SPLogbook\` | `$XDG_CONFIG_HOME/splogbook` (`~/.config/splogbook`) |
 | Logbook database | `%APPDATA%\SPLogbook\databases\default_log.db` | `$XDG_DATA_HOME/splogbook/databases/default_log.db` |
@@ -327,8 +342,8 @@ per-format guides under [`installer/`](installer) for details.
 
 User data always lives outside the installation directory and is never removed by installers,
 updaters, or uninstallers. Service credentials, LAN sync secrets, and the local REST API key are
-stored in the operating system credential store (Windows Credential Manager or a running Linux
-Secret Service provider), not in `station_config.json`. Backup and recovery procedures are
+stored in the operating system credential store (Windows Credential Manager, macOS Keychain or a
+running Linux Secret Service provider), not in `station_config.json`. Backup and recovery procedures are
 documented in [`docs/DATABASE_BACKUP_RECOVERY.md`](docs/DATABASE_BACKUP_RECOVERY.md).
 
 ---

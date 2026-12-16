@@ -130,7 +130,10 @@ fn resolve_font_path(family: &str) -> Option<std::path::PathBuf> {
     let win_fonts = std::path::Path::new(&win_dir).join("Fonts");
     let candidates: Vec<std::path::PathBuf> = match family {
         "Segoe UI" => vec![win_fonts.join("segoeui.ttf")],
-        "Arial" => vec![win_fonts.join("arial.ttf")],
+        "Arial" => vec![
+            win_fonts.join("arial.ttf"),
+            std::path::PathBuf::from("/System/Library/Fonts/Supplemental/Arial.ttf"),
+        ],
         "Consolas" => vec![win_fonts.join("consola.ttf")],
         "DejaVu Sans" => vec![
             std::path::PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
@@ -352,7 +355,8 @@ impl SpLogApp {
     }
 
     pub fn configure_egui(&self, ctx: &egui::Context) {
-        // Rejestracja czcionki symboli systemowych (seguisym na Windows, DejaVu/Noto na Linux)
+        // Rejestracja czcionki symboli systemowych (seguisym na Windows, DejaVu/Noto na Linux,
+        // Menlo na macOS)
         // dla pełnej obsługi znaków Unicode, symboli radiowych, strzałek ▲/▼, planet, satelitów i statusów
         let mut font_defs = egui::FontDefinitions::default();
         let win_dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
@@ -365,6 +369,7 @@ impl SpLogApp {
             std::path::PathBuf::from("/usr/share/fonts/dejavu/DejaVuSans.ttf"),
             std::path::PathBuf::from("/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"),
             std::path::PathBuf::from("/usr/share/fonts/truetype/freefont/FreeSans.ttf"),
+            std::path::PathBuf::from("/System/Library/Fonts/Menlo.ttc"),
         ];
 
         for path in &font_candidates {
@@ -665,10 +670,14 @@ impl eframe::App for SpLogApp {
 
 impl Drop for SpLogApp {
     fn drop(&mut self) {
-        if self.runtime.shutdown_policy == ShutdownPolicy::None {
-            return;
+        if self.runtime.shutdown_policy != ShutdownPolicy::None {
+            self.backup_on_exit();
         }
-        self.backup_on_exit();
+        // Cmd+Q na macOS kończy proces zaraz po zwolnieniu aplikacji, bez powrotu do `main`,
+        // więc znacznik sesji (D-36) musi zniknąć już tutaj.
+        if let Some(session) = self.gui.chrome.crash_reports.session.take() {
+            session.end_clean();
+        }
     }
 }
 

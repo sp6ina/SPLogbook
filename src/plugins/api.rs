@@ -7,7 +7,7 @@
 
 use crate::core::bandplan::BandPlan;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 pub const HOOK_TIME_BUDGET: Duration = Duration::from_millis(50);
 /// Log queries (`worked_before`, `dxcc_of`) allowed in a single hook call.
 pub const MAX_QUERIES_PER_CALL: u32 = 200;
+/// How often (in queries) a script that keeps asking the log has its time budget checked.
+const QUERIES_PER_TIME_CHECK: u32 = 20;
 /// Keys a plugin may keep in its memory, and the longest value.
 pub const MAX_MEMORY_KEYS: usize = 64;
 pub const MAX_MEMORY_VALUE_CHARS: usize = 1024;
@@ -45,6 +47,8 @@ pub(crate) struct ApiState {
     current_plugin: Mutex<String>,
     deadline: Mutex<Option<Instant>>,
     queries_left: AtomicU32,
+    /// Set every [`QUERIES_PER_TIME_CHECK`] queries: the next script operation checks the time.
+    time_check_due: AtomicBool,
     memory: Mutex<HashMap<String, HashMap<String, String>>>,
 }
 
@@ -57,6 +61,7 @@ impl Default for ApiState {
             current_plugin: Mutex::new(String::new()),
             deadline: Mutex::new(None),
             queries_left: AtomicU32::new(MAX_QUERIES_PER_CALL),
+            time_check_due: AtomicBool::new(false),
             memory: Mutex::new(HashMap::new()),
         }
     }
@@ -96,6 +101,7 @@ impl ApiState {
             Some(Instant::now() + HOOK_TIME_BUDGET);
         self.queries_left
             .store(MAX_QUERIES_PER_CALL, Ordering::Relaxed);
+        self.time_check_due.store(false, Ordering::Relaxed);
     }
 
     pub(crate) fn end_call(&self) {
@@ -111,11 +117,18 @@ impl ApiState {
 
     /// Takes one query from the budget; `false` once it is used up.
     fn take_query(&self) -> bool {
-        self.queries_left
+        let Ok(left) = self
+            .queries_left
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
                 left.checked_sub(1)
             })
-            .is_ok()
+        else {
+            return false;
+        };
+        if (left - 1).is_multiple_of(QUERIES_PER_TIME_CHECK) {
+            self.time_check_due.store(true, Ordering::Relaxed);
+        }
+        true
     }
 
     fn queries(&self) -> Option<Arc<dyn PluginQueries>> {
@@ -206,8 +219,10 @@ impl ApiState {
 pub(crate) fn register(engine: &mut rhai::Engine, api: &Arc<ApiState>) {
     let a = Arc::clone(api);
     engine.on_progress(move |operations| {
-        (operations % 256 == 0 && a.out_of_time())
-            .then(|| rhai::Dynamic::from("time budget exceeded".to_string()))
+        // A slow query counts as one operation, so a loop of queries also gets its own check.
+        ((operations % 256 == 0 || a.time_check_due.swap(false, Ordering::Relaxed))
+            && a.out_of_time())
+        .then(|| rhai::Dynamic::from("time budget exceeded".to_string()))
     });
 
     let a = Arc::clone(api);

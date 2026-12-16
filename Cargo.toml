@@ -72,6 +72,11 @@ semver = "1.0.28"
 rand_core = { version = "0.6", features = ["getrandom"] }
 zip = { version = "9.6", default-features = false, features = ["deflate-flate2"] }
 
+# `SO_REUSEPORT`: macOS shares a UDP port only when every receiver sets it. The feature adds
+# no crate and stays out of the Windows and Linux builds.
+[target.'cfg(target_os = "macos")'.dependencies]
+socket2 = { version = "0.6", features = ["all"] }
+
 [build-dependencies]
 serde_json = "1.0"
 

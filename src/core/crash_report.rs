@@ -338,7 +338,7 @@ pub fn acknowledge(report: &PendingReport) -> std::io::Result<PathBuf> {
 }
 
 /// Wynik rozpoczęcia sesji.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SessionStart {
     /// Raport nieczystego zamknięcia poprzedniej sesji (jeśli powstał).
     pub unclean_report: Option<PathBuf>,

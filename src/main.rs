@@ -557,6 +557,7 @@ fn main() -> Result<(), eframe::Error> {
         splogbook::core::build_info::BuildIdentity::current(),
     );
     let gui_crash_dir = crash_dir.clone();
+    let gui_session = session.clone();
     let result = eframe::run_native(
         "SPLogbook",
         options,
@@ -572,10 +573,11 @@ fn main() -> Result<(), eframe::Error> {
                 config_auto_save_disabled,
             );
             app.load_crash_reports(gui_crash_dir);
+            app.gui.chrome.crash_reports.session = Some(gui_session);
             Ok(Box::new(app))
         }),
     );
-    // Czyste zamknięcie (także gdy okno nie wystartowało): znacznik sesji usunięty.
+    // Czyste zamknięcie, gdy okno nie wystartowało: aplikacja nie usunęła znacznika sesji.
     session.end_clean();
     result
 }

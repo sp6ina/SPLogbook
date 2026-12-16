@@ -628,6 +628,8 @@ Recorded decision identifiers and where each one is implemented are listed in
 | Hardware-in-the-loop validation (NATIVE-7B) | not executed; 10 `#[ignore]` tests; F-14 software remediation is closed but hardware validation remains NOT_EXECUTED and requires a separate owner authorisation |
 | Package signing for DEB/RPM | not implemented; integrity comes from the release manifest and SHA-256 |
 | Package signing for the Flatpak | not applicable to a local bundle; integrity comes from the bundle SHA-256 sidecar and the per-file payload manifest |
+| Published macOS package | not implemented; the app is built from source or in CI, has an ad-hoc signature and is not notarized, because that needs the maintainer's Apple Developer ID (`ADR-124`) |
+| macOS on Intel | not implemented; the package supports Apple Silicon only |
 | Signed installers for Windows | not implemented; installer artifacts are unsigned test artifacts |
 
 ## 3.1 Flatpak sandbox limitations (by design)

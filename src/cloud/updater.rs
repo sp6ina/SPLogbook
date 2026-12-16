@@ -1134,7 +1134,9 @@ pub struct LatestRelease {
     pub body: String,
     pub assets: Vec<ReleaseAsset>,
     pub verified_manifest: VerifiedReleaseManifest,
-    pub verified_asset: VerifiedReleaseAsset,
+    /// Paczka do instalacji w programie. `None` na macOS: pakiet `.app` podmienia użytkownik,
+    /// a podpisany manifest nie zawiera artefaktu tej platformy.
+    pub verified_asset: Option<VerifiedReleaseAsset>,
 }
 
 impl LatestRelease {
@@ -1142,8 +1144,8 @@ impl LatestRelease {
         &self.verified_manifest
     }
 
-    pub fn verified_asset(&self) -> &VerifiedReleaseAsset {
-        &self.verified_asset
+    pub fn verified_asset(&self) -> Option<&VerifiedReleaseAsset> {
+        self.verified_asset.as_ref()
     }
 }
 
@@ -3762,7 +3764,11 @@ pub async fn latest_release() -> Result<LatestRelease, UpdaterError> {
     }
 
     // Dobierz zweryfikowany zasób dla bieżącej platformy ze zweryfikowanego manifestu
-    let verified_asset = verified_manifest.select_asset_for_current_platform(&assets)?;
+    let verified_asset = if cfg!(target_os = "macos") {
+        None
+    } else {
+        Some(verified_manifest.select_asset_for_current_platform(&assets)?)
+    };
 
     let latest = LatestRelease {
         tag,
@@ -5018,6 +5024,14 @@ pub fn release_instance_mutex_for_installer() -> bool {
 /// Pobiera, weryfikuje i przygotowuje aktualizację. `Ok` mówi aplikacji, jak ma się zamknąć
 /// ([`UpdateHandoff`]); błąd zostawia ją działającą bez zmian w plikach programu.
 pub async fn install_update(asset: &VerifiedReleaseAsset) -> Result<UpdateHandoff, UpdaterError> {
+    // Program instaluje aktualizacje tylko na Windows i Linuksie. Bez tej bramki znacznik
+    // `.splogbook-portable` na innym systemie prowadziłby do rozpakowania paczki Linux.
+    if cfg!(not(any(target_os = "windows", target_os = "linux"))) {
+        return Err(UpdaterError::UnsupportedPlatform(
+            "Aktualizacja w programie nie jest obsługiwana na tej platformie".into(),
+        ));
+    }
+
     let current = std::env::current_exe()
         .map_err(|e| UpdaterError::ExePath(format!("Nie można ustalić ścieżki programu: {e}")))?;
 

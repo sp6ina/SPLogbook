@@ -25,6 +25,8 @@ pub enum InstallationType {
     LinuxRpm,
     /// Linux: pakiet kontenerowy Flatpak uruchomiony w sandboxie.
     LinuxFlatpak,
+    /// macOS: pakiet `SPLogbook.app` (z obrazu DMG).
+    MacOsApp,
     /// Instalacja nierozpoznana, ścieżka sieciowa lub system plików tylko do odczytu (fail-closed).
     UnknownInstallation,
 }
@@ -41,6 +43,7 @@ impl InstallationType {
             Self::LinuxDeb => "linux-deb",
             Self::LinuxRpm => "linux-rpm",
             Self::LinuxFlatpak => "linux-flatpak",
+            Self::MacOsApp => "macos-app",
             Self::UnknownInstallation => "unknown-installation",
         }
     }
@@ -55,7 +58,8 @@ impl InstallationType {
             | Self::WindowsInnoSetup
             | Self::LinuxDeb
             | Self::LinuxRpm
-            | Self::LinuxFlatpak => ManagementMode::SystemManaged,
+            | Self::LinuxFlatpak
+            | Self::MacOsApp => ManagementMode::SystemManaged,
             Self::UnknownInstallation => ManagementMode::UnsupportedOrUnknown,
         }
     }
@@ -73,6 +77,7 @@ impl InstallationType {
             Self::LinuxRpm => UpdateDelivery::Rpm,
             Self::LinuxFlatpak => UpdateDelivery::Flatpak,
             Self::LinuxAppImage => UpdateDelivery::AppImage,
+            Self::MacOsApp => UpdateDelivery::MacOsApp,
             Self::UnknownInstallation => UpdateDelivery::Manual,
         }
     }
@@ -104,6 +109,7 @@ impl InstallationType {
             "linux-deb" | "linux_deb" | "deb" => Self::LinuxDeb,
             "linux-rpm" | "linux_rpm" | "rpm" => Self::LinuxRpm,
             "linux-flatpak" | "linux_flatpak" | "flatpak" => Self::LinuxFlatpak,
+            "macos-app" | "macos_app" => Self::MacOsApp,
             _ => Self::UnknownInstallation,
         }
     }
@@ -128,6 +134,8 @@ pub enum UpdateDelivery {
     Flatpak,
     /// Plik AppImage zastępuje się nowym plikiem.
     AppImage,
+    /// Użytkownik zastępuje `SPLogbook.app` kopią z nowego obrazu DMG.
+    MacOsApp,
     /// Instalacja nierozpoznana: wydanie trzeba zainstalować ręcznie.
     Manual,
 }
@@ -587,6 +595,23 @@ fn flatpak_sandbox_marker(base_dir: &Path) -> bool {
     flatpak_info_exists(&base_dir.join(".flatpak-info"))
 }
 
+/// Identyfikator pakietu macOS (`CFBundleIdentifier` w `installer/macos/Info.plist`).
+pub const MACOS_BUNDLE_IDENTIFIER: &str = "io.github.sp6ina.SPLogbook";
+
+/// Czy `base_dir` to `Contents/MacOS` pakietu `SPLogbook.app`. Sam układ katalogów nie
+/// wystarcza: `Info.plist` pakietu musi zawierać identyfikator SPLogbook.
+fn is_macos_app_bundle(base_dir: &Path) -> bool {
+    let Some(contents) = base_dir
+        .ends_with("Contents/MacOS")
+        .then(|| base_dir.parent())
+        .flatten()
+    else {
+        return false;
+    };
+    std::fs::read_to_string(contents.join("Info.plist"))
+        .is_ok_and(|plist| plist.contains(&format!("<string>{MACOS_BUNDLE_IDENTIFIER}</string>")))
+}
+
 /// Wykrywa typ instalacji na podstawie wiarygodnych dowodów i markerów.
 ///
 /// Zasada bezpieczeństwa: Sama obecność ścieżki (np. `/usr/bin`) lub rozszerzenia binarki (`.exe`)
@@ -641,6 +666,10 @@ pub fn detect_installation_with_context(
         detected_types.push(InstallationType::WindowsPortableZip);
         #[cfg(not(target_os = "windows"))]
         detected_types.push(InstallationType::LinuxPortableTarGz);
+    }
+
+    if is_macos_app_bundle(base_dir) {
+        detected_types.push(InstallationType::MacOsApp);
     }
 
     if detected_types.len() > 1 {
@@ -744,6 +773,7 @@ mod tests {
             (InstallationType::LinuxRpm, UpdateDelivery::Rpm),
             (InstallationType::LinuxFlatpak, UpdateDelivery::Flatpak),
             (InstallationType::LinuxAppImage, UpdateDelivery::AppImage),
+            (InstallationType::MacOsApp, UpdateDelivery::MacOsApp),
             (
                 InstallationType::UnknownInstallation,
                 UpdateDelivery::Manual,
@@ -752,6 +782,51 @@ mod tests {
         for (inst, delivery) in cases {
             assert_eq!(inst.update_delivery(), delivery, "{inst:?}");
         }
+    }
+
+    #[test]
+    fn macos_app_is_detected_only_by_the_bundle_identifier() {
+        let temp = tempfile::tempdir().unwrap();
+        let contents = temp.path().join("SPLogbook.app").join("Contents");
+        let bin = contents.join("MacOS");
+        std::fs::create_dir_all(&bin).unwrap();
+        let detect = || {
+            detect_installation_with_context(&bin, &InstallationDetectionContext::default())
+                .unwrap()
+        };
+        assert_eq!(detect(), InstallationType::UnknownInstallation);
+
+        let plist = contents.join("Info.plist");
+        std::fs::write(&plist, "<string>com.example.Other</string>").unwrap();
+        assert_eq!(detect(), InstallationType::UnknownInstallation);
+
+        std::fs::write(
+            &plist,
+            format!("<string>{MACOS_BUNDLE_IDENTIFIER}</string>"),
+        )
+        .unwrap();
+        assert_eq!(detect(), InstallationType::MacOsApp);
+        assert_eq!(
+            detect_installation_with_context(&contents, &InstallationDetectionContext::default())
+                .unwrap(),
+            InstallationType::UnknownInstallation,
+            "tylko katalog z programem jest instalacją"
+        );
+
+        // Znacznik innego formatu w tym samym katalogu to sprzeczność, nie domysł.
+        std::fs::write(bin.join(".splogbook-deb-marker"), "").unwrap();
+        assert!(
+            detect_installation_with_context(&bin, &InstallationDetectionContext::default())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn macos_app_is_system_managed_and_round_trips() {
+        let app = InstallationType::MacOsApp;
+        assert!(app.is_system_managed());
+        assert!(!app.is_self_managed());
+        assert_eq!(InstallationType::parse(app.as_str()), app);
     }
 
     #[test]

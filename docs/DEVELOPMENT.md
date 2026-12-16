@@ -16,7 +16,7 @@ per-format documentation under [`installer/`](../installer); for security rules 
 | Pinned toolchain used by CI | **1.99.0** (components `rustfmt`, `clippy`) | `.github/workflows/ci.yml` |
 | Package version | `1.4.1` | `Cargo.toml` |
 | Public stable version | `1.4.1` (release tag `v1.4.1`; previous stable `v1.4.0`, `v1.3.0` and `v1.2.0`, immutable annotated tags) | `git tag` / [`CHANGELOG.md`](../CHANGELOG.md) |
-| Targets | Windows 10/11 x86_64, Linux x86_64 | [`LINUX_SUPPORT_SNAPSHOT_1.3.0-alpha.1.md`](../LINUX_SUPPORT_SNAPSHOT_1.3.0-alpha.1.md) |
+| Targets | Windows 10/11 x86_64, Linux x86_64; macOS 11+ arm64 outside the release (`ADR-124`) | [`LINUX_SUPPORT_SNAPSHOT_1.3.0-alpha.1.md`](../LINUX_SUPPORT_SNAPSHOT_1.3.0-alpha.1.md) |
 
 `Cargo.toml` and `Cargo.lock` change **only** through a dedicated, justified change
 (a version bump or a dependency security gate). Never hand-edit `Cargo.lock`; use
@@ -31,6 +31,9 @@ cargo build --release            # target/release/SPLogbook.exe
 
 # Linux (x86_64)
 cargo build --release            # target/release/SPLogbook
+
+# macOS (arm64): app bundle and DMG image in dist/
+bash scripts/build_macos_app.sh
 ```
 
 Linux build dependencies (Debian/Ubuntu naming): `pkg-config`, `libasound2-dev`,
@@ -141,6 +144,7 @@ prints its success banner only after all assertions have passed.
 | Windows `ZIP` | `.github/workflows/build-and-release.yml` | — | [`README.md`](../README.md) |
 | Windows Inno Setup | `scripts/build_windows_user_setup.ps1` | — | [`installer/windows/inno/README.md`](../installer/windows/inno/README.md) |
 | Windows MSI (WiX) | `scripts/build_windows_msi.ps1` | — | [`installer/windows/msi/README.md`](../installer/windows/msi/README.md) |
+| macOS app (DMG) | `scripts/build_macos_app.sh` | `scripts/verify_macos_app.sh` | [`installer/macos/README.md`](../installer/macos/README.md) |
 
 Negative-fixture verifiers (`scripts/verify_*_negative_fixture.sh`) mutate disposable
 copies of a real artifact and assert that every mutation is rejected. They are evidence

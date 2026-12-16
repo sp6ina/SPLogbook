@@ -64,6 +64,7 @@ impl HamlibDaemon {
                 "/usr/local/bin",
                 "/opt/hamlib/bin",
                 "/opt/local/bin",
+                "/opt/homebrew/bin",
             ]
         };
         dirs.iter()

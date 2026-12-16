@@ -13,6 +13,27 @@ releases are `1.4.0`, `1.3.0` and `1.2.0`.
 
 ## [Unreleased]
 
+### Added
+
+- **macOS app for Apple Silicon (macOS 11 or newer), built from source.** `scripts/build_macos_app.sh`
+  creates `SPLogbook.app` in a DMG image and `scripts/verify_macos_app.sh` checks it. The image
+  is not part of the GitHub release and is not notarized; see `installer/macos/README.md`.
+- On macOS the update window reports a new release and explains how to replace the app. The
+  program never replaces its own app bundle.
+
+### Fixed
+
+- **macOS:** a second running instance is detected again, so a database restore is refused while
+  another instance works. The process check read `/proc`, which macOS does not have.
+- **macOS:** WSJT-X multicast and FlexRadio discovery share their UDP port with other programs.
+- **macOS:** QSO recordings and voice keyer messages are recorded from the system audio input and
+  played with `afplay`. They needed `arecord` and `aplay`, which exist only on Linux.
+- **macOS:** Hamlib installed with Homebrew or MacPorts is found when the app starts from Finder,
+  TQSL is found in `/Applications`, and the CAT port list shows the connected `/dev/cu.*` devices.
+- **macOS:** quitting with Cmd+Q is no longer reported as a crash at the next start, and arrows,
+  check marks and other interface symbols are drawn instead of empty squares.
+- A plugin hook that keeps querying the log is stopped closer to its time budget on every system.
+
 ---
 
 ## [1.4.1] - 2026-12-08

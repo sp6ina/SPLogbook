@@ -147,6 +147,7 @@ fn delivery_hint(delivery: UpdateDelivery) -> Option<Key> {
         UpdateDelivery::Rpm => Some(key::UPDATE_VIA_RPM),
         UpdateDelivery::Flatpak => Some(key::UPDATE_VIA_FLATPAK),
         UpdateDelivery::AppImage => Some(key::UPDATE_VIA_APPIMAGE),
+        UpdateDelivery::MacOsApp => Some(key::UPDATE_VIA_MACOS),
         UpdateDelivery::Manual => Some(key::UPDATE_VIA_MANUAL),
     }
 }
@@ -255,6 +256,7 @@ mod tests {
             UpdateDelivery::Rpm,
             UpdateDelivery::Flatpak,
             UpdateDelivery::AppImage,
+            UpdateDelivery::MacOsApp,
             UpdateDelivery::Manual,
         ] {
             let hint = delivery_hint(delivery).expect("package installs need a hint");

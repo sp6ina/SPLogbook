@@ -4,6 +4,7 @@
 //!
 //! Na Windows: `OpenProcess`, `GetExitCodeProcess`, `WaitForSingleObject` i
 //! `QueryFullProcessImageNameW` z `kernel32`. Na Linuksie: `/proc/<pid>/stat` i `/proc/<pid>/exe`.
+//! Na macOS (bez `/proc`): `proc_pidinfo` i `proc_pidpath` z biblioteki systemowej.
 //! Żaden wynik nie zależy od tekstu narzędzi systemowych, więc działa tak samo w każdej
 //! wersji językowej systemu.
 
@@ -34,7 +35,7 @@ pub fn image_matches(image_name: &str, expected_image: &str) -> bool {
     if image_name.eq_ignore_ascii_case(&expected) {
         return true;
     }
-    // Linux skraca `comm` do 15 znaków; nazwa z `/proc/<pid>/exe` jest pełna.
+    // Linux i macOS skracają `comm` do 15 znaków; nazwa odczytana ze ścieżki programu jest pełna.
     cfg!(not(windows))
         && image_name.len() == 15
         && expected
@@ -127,7 +128,103 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod imp {
+    use super::ProcessState;
+    use std::ffi::{OsStr, c_int, c_void};
+    use std::os::unix::ffi::OsStrExt;
+
+    const PROC_PIDT_SHORTBSDINFO: c_int = 13;
+    const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
+    /// Proces zakończony, czeka na odebranie statusu przez rodzica.
+    const SZOMB: u32 = 5;
+    /// Brak procesu o podanym PID.
+    const ESRCH: i32 = 3;
+
+    /// `struct proc_bsdshortinfo` z `<sys/proc_info.h>`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcBsdShortInfo {
+        pid: u32,
+        ppid: u32,
+        pgid: u32,
+        status: u32,
+        comm: [u8; 16],
+        flags: u32,
+        uid: u32,
+        gid: u32,
+        ruid: u32,
+        rgid: u32,
+        svuid: u32,
+        svgid: u32,
+        rfu: u32,
+    }
+
+    // Symbole należą do libSystem, z którą linkuje się każdy program macOS.
+    unsafe extern "C" {
+        fn proc_pidinfo(
+            pid: c_int,
+            flavor: c_int,
+            arg: u64,
+            buffer: *mut c_void,
+            buffersize: c_int,
+        ) -> c_int;
+        fn proc_pidpath(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
+    }
+
+    pub fn process_state(pid: u32) -> std::io::Result<ProcessState> {
+        // PID w macOS jest dodatnią liczbą ze znakiem; inne wartości nie oznaczają procesu.
+        let Some(raw_pid) = c_int::try_from(pid).ok().filter(|p| *p > 0) else {
+            return Ok(ProcessState::Exited);
+        };
+        let mut info = ProcBsdShortInfo::default();
+        let size = std::mem::size_of::<ProcBsdShortInfo>() as c_int;
+        // SAFETY: bufor to żywa struktura `repr(C)` o układzie z nagłówka systemowego;
+        // funkcja zapisuje najwyżej `size` bajtów i zwraca ich liczbę.
+        let written = unsafe {
+            proc_pidinfo(
+                raw_pid,
+                PROC_PIDT_SHORTBSDINFO,
+                0,
+                (&raw mut info).cast::<c_void>(),
+                size,
+            )
+        };
+        if written != size {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ESRCH) {
+                return Ok(ProcessState::Exited);
+            }
+            return Err(err);
+        }
+        if info.status == SZOMB {
+            return Ok(ProcessState::Exited);
+        }
+
+        let mut path = vec![0u8; PROC_PIDPATHINFO_MAXSIZE];
+        // SAFETY: bufor ma podaną długość; funkcja zwraca liczbę zapisanych bajtów albo <= 0.
+        let len = unsafe {
+            proc_pidpath(
+                raw_pid,
+                path.as_mut_ptr().cast::<c_void>(),
+                PROC_PIDPATHINFO_MAXSIZE as u32,
+            )
+        };
+        let from_path = usize::try_from(len)
+            .ok()
+            .and_then(|len| path.get(..len))
+            .filter(|bytes| !bytes.is_empty())
+            .and_then(|bytes| std::path::Path::new(OsStr::from_bytes(bytes)).file_name())
+            .map(|name| name.to_string_lossy().into_owned());
+        let image_name = from_path.or_else(|| {
+            let end = info.comm.iter().position(|b| *b == 0).unwrap_or(16);
+            (end > 0).then(|| String::from_utf8_lossy(&info.comm[..end]).into_owned())
+        });
+        Ok(ProcessState::Running { image_name })
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod imp {
     use super::ProcessState;
 

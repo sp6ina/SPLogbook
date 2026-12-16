@@ -27,6 +27,8 @@ pub const DEFAULT_TQSL_PATHS: &[&str] = &[
     "/usr/bin/tqsl",
     "/usr/local/bin/tqsl",
     "/opt/trustedqsl/bin/tqsl",
+    "/Applications/TrustedQSL/tqsl.app/Contents/MacOS/tqsl",
+    "/Applications/tqsl.app/Contents/MacOS/tqsl",
     "tqsl.exe",
     "tqsl",
 ];

@@ -240,7 +240,9 @@ impl SpLogApp {
         let Some(release) = self.updates.update_available.clone() else {
             return;
         };
-        let verified_asset = release.verified_asset.clone();
+        let Some(verified_asset) = release.verified_asset.clone() else {
+            return;
+        };
 
         self.updates.update_install_status = Some(
             crate::core::i18n::Msg::new(crate::core::i18n::key::UPDATE_DOWNLOADING)

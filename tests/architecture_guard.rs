@@ -996,6 +996,27 @@ const D35_EXPECTED: &[D35Expectation] = &[
         bindings: &["aws-lc-sys", "libsqlite3-sys", "windows-sys"],
         links: &["aws-lc-rs", "aws-lc-sys", "libsqlite3-sys"],
     },
+    // ADR-124: pakiet macOS, zmierzone 2026-12-16. Dodatkowe powiązania to frameworki Apple.
+    D35Expectation {
+        target: "aarch64-apple-darwin",
+        c_tool_dependents: &[
+            ("cc", &["aws-lc-sys", "cmake", "libsqlite3-sys"]),
+            ("cmake", &["aws-lc-sys"]),
+        ],
+        probe_dependents: &[
+            ("pkg-config", &["libsqlite3-sys"]),
+            ("vcpkg", &["libsqlite3-sys"]),
+        ],
+        bindings: &[
+            "aws-lc-sys",
+            "core-foundation-sys",
+            "io-kit-sys",
+            "libsqlite3-sys",
+            "objc-sys",
+            "security-framework-sys",
+        ],
+        links: &["aws-lc-rs", "aws-lc-sys", "libsqlite3-sys", "objc-sys"],
+    },
 ];
 
 /// Sondy zależne od **hosta budowania** (#10f, Opcja A OWNER 2026-12-08). `build-dependencies`

@@ -129,7 +129,7 @@ impl CwTerminalDialog {
                                 .add(
                                     egui::TextEdit::singleline(&mut settings.port)
                                         .desired_width(110.0)
-                                        .hint_text("COM3, /dev/ttyUSB0"),
+                                        .hint_text(crate::gui::serial_ports::PORT_HINT),
                                 )
                                 .lost_focus()
                             {

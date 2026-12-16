@@ -100,26 +100,8 @@ impl RigctldSupervisor {
                 return Some(p);
             }
 
-            let sys_candidates: &[&str] = if cfg!(target_os = "windows") {
-                &[
-                    "C:/Program Files/hamlib/bin/rigctld.exe",
-                    "C:/Program Files (x86)/hamlib/bin/rigctld.exe",
-                    "C:/hamlib/bin/rigctld.exe",
-                ]
-            } else {
-                &[
-                    "/usr/bin/rigctld",
-                    "/usr/local/bin/rigctld",
-                    "/opt/hamlib/bin/rigctld",
-                    "/opt/local/bin/rigctld",
-                ]
-            };
-
-            for cand in sys_candidates {
-                let pb = PathBuf::from(cand);
-                if pb.is_file() {
-                    return Some(pb);
-                }
+            if let Some(p) = Self::find_in_standard_dirs() {
+                return Some(p);
             }
 
             warn!("Nie znaleziono systemowego rigctld. Sprawdzanie wersji wbudowanej...");
@@ -133,7 +115,35 @@ impl RigctldSupervisor {
 
         // Bezpieczny fallback do systemowego PATH
         warn!("Nie znaleziono wbudowanego rigctld. Próba użycia systemowego...");
-        Self::find_in_path(bin_name)
+        Self::find_in_path(bin_name).or_else(|| {
+            // Program uruchomiony z Findera dostaje skrócony PATH, bez katalogów Homebrew i MacPorts.
+            cfg!(target_os = "macos")
+                .then(Self::find_in_standard_dirs)
+                .flatten()
+        })
+    }
+
+    /// Wyszukuje rigctld w typowych katalogach instalacji poza `PATH`.
+    fn find_in_standard_dirs() -> Option<PathBuf> {
+        let sys_candidates: &[&str] = if cfg!(target_os = "windows") {
+            &[
+                "C:/Program Files/hamlib/bin/rigctld.exe",
+                "C:/Program Files (x86)/hamlib/bin/rigctld.exe",
+                "C:/hamlib/bin/rigctld.exe",
+            ]
+        } else {
+            &[
+                "/usr/bin/rigctld",
+                "/usr/local/bin/rigctld",
+                "/opt/hamlib/bin/rigctld",
+                "/opt/local/bin/rigctld",
+                "/opt/homebrew/bin/rigctld",
+            ]
+        };
+        sys_candidates
+            .iter()
+            .map(PathBuf::from)
+            .find(|candidate| candidate.is_file())
     }
 
     /// Wyszukuje plik rigctld w katalogu programu (wersja dołączona)

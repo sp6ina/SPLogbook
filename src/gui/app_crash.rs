@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 pub struct CrashReportsUi {
     /// Katalog raportów (`<dane>/crashes`).
     pub dir: Option<PathBuf>,
+    /// Bieżąca sesja; jej znacznik znika przy zwolnieniu aplikacji.
+    pub session: Option<crash_report::SessionStart>,
     /// Raporty czekające na decyzję (od najnowszego).
     pub pending: Vec<PendingReport>,
     /// Otwarte okno podglądu.

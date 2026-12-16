@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>SPLogbook</string>
+    <key>CFBundleExecutable</key>
+    <string>SPLogbook</string>
+    <key>CFBundleIconFile</key>
+    <string>SPLogbook</string>
+    <key>CFBundleIdentifier</key>
+    <string>io.github.sp6ina.SPLogbook</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>SPLogbook</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>@VERSION@</string>
+    <key>CFBundleVersion</key>
+    <string>@VERSION@</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.utilities</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>@MINIMUM_SYSTEM@</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright (C) 2026 Mariusz Woźniak (SP6INA), GPL-3.0-or-later</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>SPLogbook connects to radios, WSJT-X and other logging stations on your local network.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>SPLogbook uses the audio input for the waterfall, QSO recordings and voice keyer messages.</string>
+</dict>
+</plist>

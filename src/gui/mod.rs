@@ -43,6 +43,7 @@ pub mod qsl_manager;
 pub mod qso_entry;
 pub mod satellites;
 pub mod send_spot;
+pub(crate) mod serial_ports;
 pub mod shortcuts;
 pub use ptt_input::{
     PttActionSource, PttDispatchOutcome, PttFocusReleaseGuard, PttImeTracker, PttInputSnapshot,

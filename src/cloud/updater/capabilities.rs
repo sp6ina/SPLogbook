@@ -99,6 +99,19 @@ impl InstallationCapabilities {
                 supports_sp_logbook_rollback: false,
                 supports_package_manager_monitoring: true,
             },
+            InstallationType::MacOsApp => Self {
+                // Program nie podmienia podpisanego pakietu `.app`; robi to użytkownik z DMG.
+                supports_self_apply: false,
+                supports_native_rollback: false,
+                supports_repair: false,
+                supports_uninstall: false,
+                supports_health_confirmation: false,
+                requires_delegation: true,
+                requires_elevation_by_native_installer: false,
+                supports_in_app_cancellation_before_apply: true,
+                supports_sp_logbook_rollback: false,
+                supports_package_manager_monitoring: false,
+            },
             InstallationType::UnknownInstallation => Self {
                 // Fail-closed: brak jakichkolwiek uprawnień ani możliwości wykonawczych
                 supports_self_apply: false,

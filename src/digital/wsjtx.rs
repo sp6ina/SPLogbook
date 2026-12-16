@@ -692,6 +692,9 @@ fn shared_socket(addr: SocketAddr) -> std::io::Result<UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_reuse_address(true)?;
+    // macOS współdzieli port UDP dopiero, gdy każdy odbiorca ustawi też `SO_REUSEPORT`.
+    #[cfg(target_os = "macos")]
+    socket.set_reuse_port(true)?;
     socket.bind(&addr.into())?;
     socket.set_nonblocking(true)?;
     UdpSocket::from_std(socket.into())

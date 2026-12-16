@@ -1048,22 +1048,8 @@ fn render_serial_port_selector(
         ui.add(
             egui::TextEdit::singleline(port_name)
                 .desired_width(95.0)
-                .hint_text("COM3, /dev/ttyUSB0"),
+                .hint_text(crate::gui::serial_ports::PORT_HINT),
         );
-        let port_presets: &[&str] = if cfg!(target_os = "windows") {
-            &[
-                "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "COM10",
-                "COM11", "COM12",
-            ]
-        } else {
-            &[
-                "/dev/ttyUSB0",
-                "/dev/ttyUSB1",
-                "/dev/ttyACM0",
-                "/dev/ttyACM1",
-                "/dev/ttyS0",
-            ]
-        };
         egui::ComboBox::from_id_salt("cat_serial_port_preset_combo")
             .width(85.0)
             .selected_text(if port_name.is_empty() {
@@ -1072,8 +1058,8 @@ fn render_serial_port_selector(
                 port_name.as_str()
             })
             .show_ui(ui, |ui| {
-                for &p in port_presets {
-                    ui.selectable_value(port_name, p.to_string(), p);
+                for p in crate::gui::serial_ports::port_presets(ui.ctx()) {
+                    ui.selectable_value(port_name, p.clone(), p);
                 }
             });
 
@@ -1485,6 +1471,8 @@ fn render_hamlib_daemon_hint(
                 }
                 let message = if linux {
                     key::CAT_SETTINGS_HAMLIB_INSTALL_LINUX
+                } else if cfg!(target_os = "macos") {
+                    key::CAT_SETTINGS_HAMLIB_INSTALL_MACOS
                 } else {
                     key::CAT_SETTINGS_HAMLIB_INSTALL_OTHER
                 };
