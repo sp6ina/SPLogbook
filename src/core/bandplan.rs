@@ -532,6 +532,17 @@ pub fn get_band_by_freq(freq_hz: u64) -> Option<&'static BandDefinition> {
         .find(|b| freq_hz >= b.min_freq_hz && freq_hz <= b.max_freq_hz)
 }
 
+/// Częstotliwość w MHz, jeśli leży w podanym paśmie; `None`, gdy należy do innego pasma
+/// albo leży poza pasmami amatorskimi.
+///
+/// Bez CAT stan radia przechowuje ostatnią lub domyślną częstotliwość, która nie musi
+/// odpowiadać pasmu wybranemu w formularzu QSO.
+pub fn freq_mhz_in_band(freq_hz: u64, band: &str) -> Option<f64> {
+    get_band_by_freq(freq_hz)
+        .filter(|b| b.name.eq_ignore_ascii_case(band.trim()))
+        .map(|_| freq_hz as f64 / 1_000_000.0)
+}
+
 /// Zwraca nazwę pasma krótkofalarskiego (np. `"20m"`, `"60m"`, `"3cm"`) dla podanej
 /// częstotliwości w kHz lub `None`, jeśli częstotliwość leży poza pasmami amatorskimi.
 pub fn freq_khz_to_band(khz: f64) -> Option<&'static str> {

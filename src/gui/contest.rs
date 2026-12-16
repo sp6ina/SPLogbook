@@ -816,9 +816,10 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             if !app.config.station.gridsquare.trim().is_empty() {
                 new_qso.my_gridsquare = Some(app.config.station.gridsquare.clone());
             }
-            if app.cat.rig_state.frequency_hz > 0 {
-                new_qso.freq = Some(app.cat.rig_state.frequency_hz as f64 / 1_000_000.0);
-            }
+            new_qso.freq = crate::core::bandplan::freq_mhz_in_band(
+                app.cat.rig_state.frequency_hz,
+                &app.entry.band,
+            );
             // Parsuj wymianę, jeśli kontest ma zdefiniowane pola; w przeciwnym razie
             // zachowaj dawny tryb "sam RST" w polu `entry_rst_rcvd`.
             let mut exchange_ok = true;

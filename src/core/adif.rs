@@ -709,9 +709,7 @@ impl AdifEngine {
             qso.submode = norm_sub.map(str::to_string);
         }
         qso.time_off = fields.remove("TIME_OFF");
-        if parsed_freq.is_some() {
-            qso.freq = parsed_freq;
-        }
+        qso.freq = parsed_freq;
         if let Some(f) = fields.get("FREQ_RX") {
             qso.freq_rx = f.parse().ok();
         }

@@ -612,6 +612,23 @@ fn signer_never_prints_private_key_in_error() {
     let _ = fs::remove_dir_all(&temp_dir);
 }
 
+/// A QSO without a known frequency must not get an invented one: the value would reach the
+/// log, ADIF, Cabrillo and the online services as real data.
+#[test]
+fn qso_frequency_is_never_invented() {
+    let qso = fs::read_to_string("src/core/qso.rs").unwrap();
+    let default = qso
+        .split("impl Default for QsoRecord")
+        .nth(1)
+        .and_then(|rest| rest.split("\nimpl").next())
+        .expect("impl Default for QsoRecord");
+    assert!(default.contains("freq: None,"));
+    for path in ["src/gui/app_qso.rs", "src/gui/contest.rs"] {
+        let source = fs::read_to_string(path).unwrap();
+        assert!(source.contains("freq_mhz_in_band("), "{path}");
+    }
+}
+
 #[test]
 fn signer_fingerprint_matches_public_key() {
     let signer_bin = env!("CARGO_BIN_EXE_splogbook-signer");

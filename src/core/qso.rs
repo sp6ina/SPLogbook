@@ -107,7 +107,9 @@ impl Default for QsoRecord {
             qso_date: now.strftime("%Y%m%d").to_string(),
             time_on: now.strftime("%H%M%S").to_string(),
             time_off: None,
-            freq: Some(14.025),
+            // Nieznana częstotliwość to brak wartości: domyślna liczba trafiłaby do dziennika
+            // i eksportów jako prawdziwa, także dla QSO z innego pasma.
+            freq: None,
             freq_rx: None,
             rst_sent: "599".to_string(),
             rst_rcvd: "599".to_string(),
