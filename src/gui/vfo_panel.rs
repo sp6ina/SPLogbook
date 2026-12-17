@@ -189,17 +189,14 @@ fn render_tuning_digit(
             .text(lang),
     );
 
-    if hovered {
-        let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
-        if scroll_y > 0.0 {
-            app.step_vfo(weight_hz);
-        } else if scroll_y < 0.0 {
-            app.step_vfo(-weight_hz);
-        } else if resp.clicked() {
-            app.step_vfo(weight_hz);
-        } else if resp.secondary_clicked() {
-            app.step_vfo(-weight_hz);
-        }
+    let wheel_id = ui.id().with(("vfo_digit", weight_hz));
+    let steps = crate::gui::wheel::steps(ui, wheel_id, &resp);
+    if steps != 0 {
+        app.step_vfo(steps.saturating_mul(weight_hz));
+    } else if hovered && resp.clicked() {
+        app.step_vfo(weight_hz);
+    } else if hovered && resp.secondary_clicked() {
+        app.step_vfo(-weight_hz);
     }
 }
 

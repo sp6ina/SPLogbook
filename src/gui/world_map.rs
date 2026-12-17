@@ -571,11 +571,9 @@ pub fn render_world_map_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
             let delta = response.drag_delta();
             state.pan += egui::vec2(delta.x / rect.width(), delta.y / rect.height());
         }
-        if response.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll != 0.0 {
-                state.zoom = (state.zoom + scroll * 0.001).clamp(MIN_ZOOM, MAX_ZOOM);
-            }
+        let scroll = crate::gui::wheel::smooth_scroll(ui, id, &response);
+        if scroll != 0.0 {
+            state.zoom = (state.zoom + scroll * 0.001).clamp(MIN_ZOOM, MAX_ZOOM);
         }
 
         // Tło oceanu wypełnia całe płótno (także pasy letterboxu).

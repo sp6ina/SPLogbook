@@ -540,6 +540,51 @@ fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Miejsca czytające ruch kółka myszy bezpośrednio z wejścia egui.
+fn wheel_reads(path: &str, code: &str) -> Vec<String> {
+    let (flat, lines) = squashed(code);
+    [
+        "smooth_scroll_delta",
+        "raw_scroll_delta",
+        "translation_delta(",
+        "Event::MouseWheel",
+    ]
+    .iter()
+    .flat_map(|pattern| {
+        flat.match_indices(pattern)
+            .map(|(i, _)| {
+                // `lines` ma wpis na znak, a `i` to indeks bajtu.
+                let line = lines.get(flat[..i].chars().count()).copied().unwrap_or(0);
+                format!("{path}:{line} `{pattern}`")
+            })
+            .collect::<Vec<_>>()
+    })
+    .collect()
+}
+
+/// `10B.1d`: deltę kółka czyta tylko `src/gui/wheel.rs`. Kontrolka czytająca ją sama zostawia
+/// przewijanie nadrzędnej `ScrollArea` i liczy krok w każdej klatce wygładzania.
+#[test]
+fn v150_mouse_wheel_is_read_in_one_module() {
+    const OWNER: &str = "src/gui/wheel.rs";
+    let sources = production_sources();
+    let owner = sources
+        .iter()
+        .find(|f| f.path == OWNER)
+        .expect("the wheel module is scanned");
+    assert!(!wheel_reads(OWNER, &owner.code).is_empty());
+    let violations: Vec<String> = sources
+        .iter()
+        .filter(|f| f.path != OWNER)
+        .flat_map(|f| wheel_reads(&f.path, &f.code))
+        .collect();
+    assert!(violations.is_empty(), "{violations:#?}");
+
+    // Detektor widzi także zapis rozbity na linie.
+    let split = "let y = ui.input(|i| i\n    .smooth_scroll_delta\n    .y);";
+    assert_eq!(wheel_reads("x.rs", split).len(), 1);
+}
+
 /// Pliki produkcyjne `src/**`: bez `*_tests.rs`, `tests.rs` i modułów zadeklarowanych jako
 /// `#[cfg(test)]`; w każdym pliku usunięte elementy `#[cfg(test)]`.
 fn production_sources() -> Vec<SourceFile> {

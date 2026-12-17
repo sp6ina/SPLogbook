@@ -12579,3 +12579,141 @@ fn b_01_last_change_of_one_id_in_a_delta_wins() {
         });
     assert!(fetched, "the moved record is not served from the cache");
 }
+
+// ---- `10B.1d`: kółko myszy na cyfrach VFO i mapie świata.
+
+fn d_04_wheel(notches: f32) -> egui::Event {
+    egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, notches),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+/// Kafelek VFO w prawdziwym `egui_dock`, w oknie niższym niż jego zawartość.
+fn d_04_dock_frame(
+    ctx: &egui::Context,
+    app: &mut SpLogApp,
+    events: Vec<egui::Event>,
+) -> Vec<egui::epaint::ClippedShape> {
+    let mut dock = egui_dock::DockState::new(vec!["vfo".to_string()]);
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(520.0, 170.0),
+        )),
+        events,
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(input, |ui| {
+        egui_dock::DockArea::new(&mut dock).show_inside(ui, app);
+    });
+    output.textures_delta.clear();
+    output.shapes
+}
+
+fn d_04_digit(shapes: &[egui::epaint::ClippedShape], digit: &str) -> egui::Pos2 {
+    s17g_text_rects(shapes, digit)
+        .first()
+        .unwrap_or_else(|| panic!("digit {digit} is drawn"))
+        .center()
+}
+
+/// Jeden ząbek na cyfrze VFO: jeden krok, jedno polecenie CAT i nieruchomy kafelek — także na
+/// dolnej granicy strojenia. Kółko obok cyfr przewija kafelek jak dotąd.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d_04_one_notch_on_a_vfo_digit_is_one_cat_command() {
+    let (runtime, _rig, log) = crate::cat::test_support::counting_runtime(true).await;
+    let mut app = qso_form_test_app();
+    app.cat.runtime = runtime;
+    let tuned = |log: &crate::cat::test_support::CommandLog| {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.starts_with("SetFrequency"))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let ctx = egui::Context::default();
+
+    // 014.025.678 MHz: cyfra `5` to 1 kHz.
+    app.cat.rig_state.frequency_hz = 14_025_678;
+    d_04_dock_frame(&ctx, &mut app, Vec::new());
+    let shapes = d_04_dock_frame(&ctx, &mut app, Vec::new());
+    let digit = d_04_digit(&shapes, "5");
+    // Punkt odniesienia położenia kafelka: cyfra, której strojenie o 1 kHz nie zmienia.
+    let still = d_04_digit(&shapes, "8");
+    d_04_dock_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(digit)]);
+    d_04_dock_frame(&ctx, &mut app, vec![d_04_wheel(-1.0)]);
+    for _ in 0..30 {
+        let shapes = d_04_dock_frame(&ctx, &mut app, Vec::new());
+        assert_eq!(d_04_digit(&shapes, "8"), still, "the tile must not scroll");
+    }
+    assert_eq!(app.cat.rig_state.frequency_hz, 14_024_678);
+    assert!(crate::cat::test_support::wait_for_entry(&log, "SetFrequency(14024678)").await);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(tuned(&log), ["SetFrequency(14024678)"]);
+
+    // Dolna granica strojenia (100 kHz): częstotliwość stoi, kafelek też.
+    app.cat.rig_state.frequency_hz = 100_000;
+    let shapes = d_04_dock_frame(&ctx, &mut app, Vec::new());
+    let hundred_khz = d_04_digit(&shapes, "1");
+    for _ in 0..40 {
+        d_04_dock_frame(&ctx, &mut app, Vec::new());
+    }
+    d_04_dock_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(hundred_khz)]);
+    d_04_dock_frame(&ctx, &mut app, vec![d_04_wheel(-1.0)]);
+    for _ in 0..30 {
+        let shapes = d_04_dock_frame(&ctx, &mut app, Vec::new());
+        assert_eq!(d_04_digit(&shapes, "1"), hundred_khz);
+    }
+    assert_eq!(app.cat.rig_state.frequency_hz, 100_000);
+
+    // Poza cyframi kółko przewija kafelek i nie stroi.
+    for _ in 0..40 {
+        d_04_dock_frame(&ctx, &mut app, Vec::new());
+    }
+    let beside = egui::pos2(500.0, hundred_khz.y);
+    d_04_dock_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(beside)]);
+    d_04_dock_frame(&ctx, &mut app, vec![d_04_wheel(-1.0)]);
+    let mut shapes = Vec::new();
+    for _ in 0..30 {
+        shapes = d_04_dock_frame(&ctx, &mut app, Vec::new());
+    }
+    assert!(
+        d_04_digit(&shapes, "1").y < hundred_khz.y,
+        "the tile scrolls"
+    );
+    assert_eq!(app.cat.rig_state.frequency_hz, 100_000);
+}
+
+/// Kółko nad mapą nie przewija otoczenia, także na obu granicach przybliżenia.
+#[test]
+fn d_04_wheel_over_the_world_map_never_scrolls_the_parent() {
+    let mut app = qso_form_test_app();
+    let ctx = egui::Context::default();
+    let offset = std::cell::Cell::new(0.0_f32);
+    let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| {
+        let area = egui::ScrollArea::vertical().show(ui, |ui| {
+            crate::gui::world_map::render_world_map_content(app, ui);
+            ui.allocate_space(egui::vec2(10.0, 3000.0));
+        });
+        offset.set(area.state.offset.y);
+    };
+    s17g_warm_up(&ctx, &mut app, &mut draw);
+    let center = app.world_map.last_canvas.expect("canvas").center();
+    s17g_frame(
+        &ctx,
+        &mut app,
+        vec![egui::Event::PointerMoved(center)],
+        &mut draw,
+    );
+    for notches in [-5.0, 500.0, 500.0, -5.0] {
+        s17g_frame(&ctx, &mut app, vec![d_04_wheel(notches)], &mut draw);
+        for _ in 0..40 {
+            s17g_frame(&ctx, &mut app, Vec::new(), &mut draw);
+            assert_eq!(offset.get(), 0.0, "{notches}");
+        }
+    }
+}
