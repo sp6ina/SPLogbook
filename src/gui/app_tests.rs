@@ -827,15 +827,15 @@ async fn debounce_fires_after_600ms() {
     app.entry.callsign = "SP6".to_string();
     app.on_callsign_changed();
 
-    assert!(app.entry.lookup_debounce_until.is_some());
+    assert!(app.entry.lookup.debounce_until.is_some());
 
     // Simulate deadline passed
-    app.entry.lookup_debounce_until =
+    app.entry.lookup.debounce_until =
         std::time::Instant::now().checked_sub(std::time::Duration::from_millis(10));
 
     app.process_debounced_lookup();
 
-    assert!(app.entry.lookup_debounce_until.is_none());
+    assert!(app.entry.lookup.debounce_until.is_none());
 }
 
 fn walkdir(dir: &std::path::Path) -> Vec<std::path::PathBuf> {

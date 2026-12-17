@@ -612,6 +612,23 @@ fn signer_never_prints_private_key_in_error() {
     let _ = fs::remove_dir_all(&temp_dir);
 }
 
+/// A QSO without a known frequency must not get an invented one: the value would reach the
+/// log, ADIF, Cabrillo and the online services as real data.
+#[test]
+fn qso_frequency_is_never_invented() {
+    let qso = fs::read_to_string("src/core/qso.rs").unwrap();
+    let default = qso
+        .split("impl Default for QsoRecord")
+        .nth(1)
+        .and_then(|rest| rest.split("\nimpl").next())
+        .expect("impl Default for QsoRecord");
+    assert!(default.contains("freq: None,"));
+    for path in ["src/gui/app_qso.rs", "src/gui/contest.rs"] {
+        let source = fs::read_to_string(path).unwrap();
+        assert!(source.contains("freq_mhz_in_band("), "{path}");
+    }
+}
+
 #[test]
 fn signer_fingerprint_matches_public_key() {
     let signer_bin = env!("CARGO_BIN_EXE_splogbook-signer");
@@ -691,6 +708,20 @@ fn release_workflow_references_secret_without_embedding_key_material() {
             );
         }
     }
+}
+
+/// Data filled in for one station must not be stored with another one.
+#[test]
+fn autofilled_fields_follow_the_callsign() {
+    let source = fs::read_to_string("src/gui/app_lookup.rs").unwrap();
+    let body = source
+        .split("pub fn on_callsign_changed(")
+        .nth(1)
+        .expect("on_callsign_changed");
+    let forget = body.find("forget_autofill_of_other_call(").unwrap();
+    let remember = body.find("remember_autofill(").unwrap();
+    let first_fill = body.find("self.entry.name = ").unwrap();
+    assert!(forget < first_fill && first_fill < remember);
 }
 
 #[test]
@@ -782,6 +813,20 @@ fn repository_contains_no_tracked_private_key_material() {
             }
         }
     }
+}
+
+/// Switching journals stores the station data of the journal being left before it applies
+/// the data of the next one; otherwise returning to `DEFAULT` erased the station.
+#[test]
+fn journal_switch_stores_station_data_first() {
+    let source = fs::read_to_string("src/gui/app_qso.rs").unwrap();
+    let body = source
+        .split("pub fn switch_active_journal(")
+        .nth(1)
+        .expect("switch_active_journal");
+    let store = body.find("self.store_station_and_reload(").unwrap();
+    let apply = body.find("self.apply_journal_station(").unwrap();
+    assert!(store < apply);
 }
 
 #[test]
