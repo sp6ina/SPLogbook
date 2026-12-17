@@ -236,13 +236,25 @@ impl SpLogApp {
         crate::cat::backend::CatBackendKind::from_str(&self.config.cat_backend)
     }
 
+    /// Zatrzymuje `rigctld` uruchomiony przez program, ale dopiero po zamknięciu sesji CAT.
+    ///
+    /// Zamknięcie sesji wysyła PTT OFF przez `rigctld`. Gdy proces znika wcześniej, radio
+    /// kluczowane komendą CAT może zostać na nadawaniu. Oczekiwanie jest ograniczone czasowo,
+    /// tak jak w `on_exit`.
+    fn stop_rigctld_after_session(&mut self) {
+        if let Some(mut sup) = self.cat.hamlib.rigctld_supervisor.take() {
+            self.cat
+                .runtime
+                .shutdown_blocking(std::time::Duration::from_millis(1500));
+            sup.stop();
+        }
+    }
+
     pub fn start_cat_service(&mut self) {
         if let Some(handle) = self.cat.poll_abort.take() {
             handle.abort();
         }
-        if let Some(mut sup) = self.cat.hamlib.rigctld_supervisor.take() {
-            sup.stop();
-        }
+        self.stop_rigctld_after_session();
 
         // 1. Upewnij się, że stacja CAT jest zainicjalizowana i zsynchronizowana
         if self.config.cat_station.is_none() {
@@ -327,15 +339,13 @@ impl SpLogApp {
             handle.abort();
         }
         self.cat.start_rx = None;
+        self.stop_rigctld_after_session();
         let mut rt = self.cat.runtime.clone();
         tokio::spawn(async move {
             let _ = rt.shutdown(std::time::Duration::from_millis(1500)).await;
         });
         self.cat.connected = false;
         self.cat.rig_state.connected = false;
-        if let Some(mut sup) = self.cat.hamlib.rigctld_supervisor.take() {
-            sup.stop();
-        }
         self.cat.test_result =
             Some(tr(key::CAT_STOPPED_RIGCTLD, self.gui.appearance.language).to_string());
     }

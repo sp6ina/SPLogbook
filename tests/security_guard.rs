@@ -847,6 +847,57 @@ fn configuration_debug_never_leaks_secrets() {
     );
 }
 
+/// PTT OFF travels through `rigctld`, so the CAT session is closed before that process is
+/// stopped, everywhere the app stops it.
+#[test]
+fn rigctld_is_stopped_only_after_the_cat_session() {
+    let cat = fs::read_to_string("src/gui/app_cat.rs").unwrap();
+    let app = fs::read_to_string("src/gui/app.rs").unwrap();
+    assert_eq!(cat.matches("sup.stop()").count(), 1);
+    assert_eq!(app.matches("sup.stop()").count(), 1);
+    for source in [&cat, &app] {
+        let stop = source.find("sup.stop()").unwrap();
+        assert!(
+            source[..stop]
+                .rfind(".shutdown_blocking(")
+                .is_some_and(|shutdown| stop - shutdown < 300),
+            "the session shutdown must directly precede sup.stop()"
+        );
+    }
+    for name in ["fn start_cat_service(", "fn stop_cat_service("] {
+        let body = cat.split(name).nth(1).unwrap();
+        let body = body.split("\n    pub fn ").next().unwrap();
+        assert!(
+            body.contains("self.stop_rigctld_after_session();"),
+            "{name}"
+        );
+    }
+}
+
+/// An exchange cancelled by its caller leaves a reply in the socket; every Hamlib exchange
+/// must go through the wrapper that replaces such a socket, or PTT state is misread. PTT OFF
+/// is written to the old socket before the new connection is opened.
+#[test]
+fn hamlib_exchanges_survive_cancellation() {
+    let source = fs::read_to_string("src/cat/hamlib.rs").unwrap();
+    for (method, wrapper) in [
+        ("fn poll(&mut self)", "self.poll_exchange()"),
+        ("fn execute<'a>(", "self.execute_exchange(command)"),
+        ("fn probe(&mut self)", "self.begin_exchange().await?"),
+    ] {
+        let body = source.split(method).nth(1).expect(method);
+        let body: String = body.chars().take(400).collect();
+        assert!(body.contains(wrapper), "{method}");
+    }
+    let execute = source
+        .split("async fn execute_exchange(")
+        .nth(1)
+        .expect("execute_exchange");
+    let release = execute.find("release_ptt_on_stale_socket().await").unwrap();
+    let reopen = execute.find("open_socket().await").unwrap();
+    assert!(release < reopen);
+}
+
 #[test]
 fn security_guard_bind_policy_and_handshake_timeout() {
     use splogbook::api::server::{ServerBindError, validate_bind_policy};
