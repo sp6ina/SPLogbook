@@ -426,6 +426,36 @@ impl crate::cat::backend::CatBackend for HamlibClient {
     }
 }
 
+/// Najdłuższe oczekiwanie, aż `rigctld` odbierze `T 0` z zamykanego gniazda. Mniej niż 500 ms,
+/// które sesja daje na rozłączenie przed ponownym łączeniem.
+const RELEASE_DRAIN_LIMIT: Duration = Duration::from_millis(450);
+/// Najwięcej danych odbieranych (i odrzucanych) z zamykanego gniazda.
+const RELEASE_DRAIN_BYTES: u64 = 8 * 1024;
+
+/// Zwalnia PTT gniazdem z niedokończoną wymianą i zamyka jego kierunek zapisu.
+///
+/// Gniazda nie wolno zamknąć od razu w całości: spóźniona odpowiedź `rigctld` na poprzednie
+/// polecenie wywołałaby reset TCP, a Windows odrzuca przy nim dane jeszcze nieodczytane przez
+/// `rigctld`, czyli właśnie `T 0`. Pozostałe odpowiedzi odbiera [`drain_until_eof`].
+async fn write_release_and_half_close(mut writer: OwnedWriteHalf) -> Result<(), std::io::Error> {
+    writer.write_all(b"T 0\n").await?;
+    writer.flush().await?;
+    writer.shutdown().await
+}
+
+/// Odrzuca dane, aż druga strona zamknie połączenie, najwyżej [`RELEASE_DRAIN_BYTES`] bajtów i
+/// przez `limit`. Zwraca liczbę odrzuconych bajtów albo `None` po przekroczeniu czasu.
+async fn drain_until_eof<R>(reader: R, limit: Duration) -> Option<u64>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut rest = reader.take(RELEASE_DRAIN_BYTES);
+    tokio::time::timeout(limit, tokio::io::copy(&mut rest, &mut tokio::io::sink()))
+        .await
+        .ok()?
+        .ok()
+}
+
 /// Trwały backend protokołu Hamlib (`rigctld`) utrzymujący pojedynczą sesję TCP.
 pub struct HamlibBackend {
     host: String,
@@ -603,22 +633,24 @@ impl HamlibBackend {
     }
 
     /// PTT OFF po przerwanej wymianie: `T 0` idzie natychmiast istniejącym gniazdem, zanim
-    /// cokolwiek zacznie się łączyć — watchdog TX daje na całe zwolnienie 500 ms. Gniazdo jest
-    /// potem zamykane bez czytania, bo jego następna odpowiedź może należeć do poprzedniego
-    /// polecenia. Potwierdzenie daje dopiero `T 0` powtórzone na nowym połączeniu.
+    /// cokolwiek zacznie się łączyć — watchdog TX daje na całe zwolnienie 500 ms. Odpowiedzi
+    /// starego gniazda mogą należeć do poprzedniego polecenia, więc odrzuca je zadanie w tle z
+    /// limitem czasu i danych. Potwierdzenie daje dopiero `T 0` powtórzone na nowym połączeniu.
     async fn release_ptt_on_stale_socket(&mut self) {
-        if let Some(mut writer) = self.writer.take() {
-            const RELEASE: &[u8] = b"T 0\n";
+        let reader = self.reader.take();
+        if let Some(writer) = self.writer.take() {
             if let Some(tap) = &self.frame_tap {
-                tap.record_lines(FrameDirection::Tx, RELEASE);
+                tap.record_lines(FrameDirection::Tx, b"T 0\n");
             }
-            let _ = tokio::time::timeout(Duration::from_millis(250), async {
-                writer.write_all(RELEASE).await?;
-                writer.flush().await
-            })
+            let _ = tokio::time::timeout(
+                Duration::from_millis(250),
+                write_release_and_half_close(writer),
+            )
             .await;
         }
-        self.reader = None;
+        if let Some(reader) = reader {
+            tokio::spawn(drain_until_eof(reader, RELEASE_DRAIN_LIMIT));
+        }
     }
 
     async fn poll_exchange(&mut self) -> Result<RigState, RigError> {
@@ -640,6 +672,17 @@ impl HamlibBackend {
     }
 
     async fn disconnect_internal(&mut self) {
+        // Rozłączenie po przerwanej wymianie: `rigctld` może jeszcze nie czytać, a program zaraz
+        // potem może zatrzymać jego proces. Czekamy (z limitem), aż odbierze `T 0`.
+        if std::mem::take(&mut self.exchange_open)
+            && let (Some(writer), Some(reader)) = (self.writer.take(), self.reader.take())
+        {
+            let _ = tokio::time::timeout(RELEASE_DRAIN_LIMIT, async {
+                let _ = write_release_and_half_close(writer).await;
+                drain_until_eof(reader, RELEASE_DRAIN_LIMIT).await
+            })
+            .await;
+        }
         if let Some(writer) = self.writer.as_mut() {
             let _ = tokio::time::timeout(Duration::from_millis(500), async {
                 let _ = writer.write_all(b"T 0\n").await;
@@ -1237,6 +1280,115 @@ mod tests {
         tokio::time::sleep(LATE).await;
         assert_eq!(received(&log).last().unwrap().1, "T 0");
         assert_true_state(&backend.poll().await.unwrap(), false);
+    }
+
+    /// Rozłączenie po przerwanym odczycie: `T 0` jest odebrane, zanim rozłączenie się skończy,
+    /// bo program może zaraz potem zatrzymać proces `rigctld`.
+    #[tokio::test]
+    async fn d_10f_disconnect_after_interrupted_poll_delivers_ptt_off() {
+        let (port, log) = run_late_server("l STRENGTH", LATE).await;
+        let mut backend = HamlibBackend::new("127.0.0.1", port);
+        backend.connect().await.unwrap();
+        backend.execute(&RigCommand::SetPtt(true)).await.unwrap();
+        let cancelled = tokio::time::timeout(CALLER_LIMIT, backend.poll()).await;
+        assert!(cancelled.is_err());
+
+        // Tyle czasu daje rozłączeniu sesja przed ponownym łączeniem.
+        tokio::time::timeout(Duration::from_millis(500), backend.disconnect())
+            .await
+            .expect("the disconnect is bounded");
+        assert_eq!(received(&log).last(), Some(&(0, "T 0".to_string())));
+        assert!(!backend.is_connected());
+    }
+
+    /// Spóźniona odpowiedź `rigctld` po PTT OFF nie resetuje gniazda: przy resecie Windows gubi
+    /// nieodczytane `T 0`. Dotyczy PTT OFF i rozłączenia.
+    #[tokio::test]
+    async fn d_10f_late_replies_never_reset_the_socket_carrying_ptt_off() {
+        for disconnect in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let mut backend =
+                HamlibBackend::with_timeout("127.0.0.1", port, Duration::from_millis(300));
+            backend.connect().await.unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            interrupt(&mut backend, &RigCommand::SetPtt(true)).await;
+
+            let release = tokio::spawn(async move {
+                if disconnect {
+                    backend.disconnect().await;
+                } else {
+                    // Nowe połączenie czeka w kolejce bez odpowiedzi.
+                    let off = backend.execute(&RigCommand::SetPtt(false)).await;
+                    assert!(off.is_err(), "an unconfirmed release is never a success");
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            // `rigctld` odpowiada na poprzednie polecenie, zanim przeczyta `T 0`.
+            let (reader, mut writer) = stream.into_split();
+            for reply in [b"RPRT 0\n", b"RPRT 0\n"] {
+                writer.write_all(reply).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            let mut lines = BufReader::new(reader).lines();
+            for expected in [Some("T 1"), Some("T 0"), None] {
+                let line = tokio::time::timeout(LATE, lines.next_line()).await;
+                let line = line.expect("no waiting").expect("no reset");
+                assert_eq!(line.as_deref(), expected, "disconnect: {disconnect}");
+            }
+            drop((lines, writer));
+            tokio::time::timeout(Duration::from_secs(2), release)
+                .await
+                .expect("bounded")
+                .unwrap();
+        }
+    }
+
+    /// Odbiór reszty starego gniazda nie opóźnia PTT OFF i kończy się sam: po zamknięciu przez
+    /// `rigctld`, po limicie danych i po limicie czasu.
+    #[tokio::test]
+    async fn d_10f_draining_the_old_socket_is_bounded() {
+        let limit = Duration::from_millis(50);
+        let (mut server, client) = tokio::io::duplex(64 * 1024);
+        server.write_all(b"RPRT 0\n").await.unwrap();
+        assert_eq!(drain_until_eof(client, limit).await, None, "time limit");
+
+        let (mut server, client) = tokio::io::duplex(64 * 1024);
+        server.write_all(b"RPRT 0\n").await.unwrap();
+        drop(server);
+        assert_eq!(drain_until_eof(client, limit).await, Some(7));
+
+        let (mut server, client) = tokio::io::duplex(64 * 1024);
+        server.write_all(&vec![b'x'; 32 * 1024]).await.unwrap();
+        assert_eq!(
+            drain_until_eof(client, limit).await,
+            Some(RELEASE_DRAIN_BYTES),
+            "data limit"
+        );
+
+        // Serwer, który nigdy nie odpowiada ani nie zamyka połączeń.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut backend =
+            HamlibBackend::with_timeout("127.0.0.1", port, Duration::from_millis(250));
+        backend.connect().await.unwrap();
+        let alive = || {
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks()
+        };
+        let before = alive();
+        let poll = tokio::time::timeout(Duration::from_millis(20), backend.poll()).await;
+        assert!(poll.is_err());
+        let started = tokio::time::Instant::now();
+        assert!(backend.execute(&RigCommand::SetPtt(false)).await.is_err());
+        assert!(
+            started.elapsed() < RELEASE_DRAIN_LIMIT,
+            "PTT OFF never waits for the old socket"
+        );
+        assert_eq!(alive(), before + 1, "the old socket is drained");
+        tokio::time::sleep(RELEASE_DRAIN_LIMIT + LATE).await;
+        assert_eq!(alive(), before, "the drain ends at its limit");
     }
 
     /// Zawieszone łączenie nie opóźnia PTT OFF: `T 0` dociera starym gniazdem w limicie
