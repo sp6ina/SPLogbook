@@ -401,6 +401,7 @@ impl SpLogApp {
                 preamp_att: "OFF".to_string(),
                 nb_nr: false,
                 agc_speed: "MID".to_string(),
+                frequency_known: false,
             },
             ..Default::default()
         }

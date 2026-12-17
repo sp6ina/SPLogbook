@@ -259,26 +259,7 @@ impl SpLogApp {
         }
 
         let cat_snap = self.cat.runtime.snapshot();
-
-        if let Some(ref rx_target) = cat_snap.active_rx
-            && let Some(svc) = cat_snap.rigs.get(&rx_target.rig_id)
-        {
-            let is_conn = matches!(
-                svc.lifecycle,
-                crate::cat::service::RigServiceState::Ready
-                    | crate::cat::service::RigServiceState::Degraded
-            );
-            let mut st = svc.state.clone().unwrap_or_default();
-            st.connected = is_conn;
-
-            let is_tx = match cat_snap.tx_state {
-                crate::cat::tx_arbiter::TxArbiterState::Owned { ref rig_id, .. } => {
-                    rig_id == &rx_target.rig_id
-                }
-                _ => false,
-            };
-            self.update_cat_state_from_telemetry(st, is_tx);
-        }
+        self.apply_active_rx_telemetry(&cat_snap);
 
         // Eliminacja niejawnego fallbacku na pierwsze radio z mapy (CAT-007 / R8 / HIL-COND-18).
         // Telemetria GUI odzwierciedla wyłącznie jawnie wybrany Active RX target.
@@ -343,24 +324,7 @@ impl SpLogApp {
         }
         if lagged {
             let cat_snap = self.cat.runtime.snapshot();
-            if let Some(ref rx_target) = cat_snap.active_rx
-                && let Some(svc) = cat_snap.rigs.get(&rx_target.rig_id)
-            {
-                let is_conn = matches!(
-                    svc.lifecycle,
-                    crate::cat::service::RigServiceState::Ready
-                        | crate::cat::service::RigServiceState::Degraded
-                );
-                let mut st = svc.state.clone().unwrap_or_default();
-                st.connected = is_conn;
-                let is_tx = match cat_snap.tx_state {
-                    crate::cat::tx_arbiter::TxArbiterState::Owned { ref rig_id, .. } => {
-                        rig_id == &rx_target.rig_id
-                    }
-                    _ => false,
-                };
-                self.update_cat_state_from_telemetry(st, is_tx);
-            }
+            self.apply_active_rx_telemetry(&cat_snap);
         }
         for cmd in proxy_cmds {
             match cmd {
@@ -684,7 +648,7 @@ impl SpLogApp {
                 if state.dial_freq_hz > 0
                     && state.dial_freq_hz != self.digital.js8call_state.dial_freq_hz
                 {
-                    self.cat.rig_state.frequency_hz = state.dial_freq_hz;
+                    self.cat.set_known_frequency(state.dial_freq_hz);
                     if let Some(band_def) =
                         crate::core::bandplan::get_band_by_freq(state.dial_freq_hz)
                     {

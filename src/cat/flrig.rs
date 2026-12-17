@@ -651,6 +651,13 @@ impl FlrigClient {
         self.call_with(req, ExpectedResponse::Nil).await.map(|_| ())
     }
 
+    /// Jedna wymiana XML-RPC: żądanie i jego kompletna odpowiedź.
+    ///
+    /// Na czas wymiany połączenie jest wyjęte z klienta i wraca dopiero po pełnej odpowiedzi.
+    /// Odpowiedzi FLRig nie mają identyfikatora, więc gniazdo z nieodebraną odpowiedzią podałoby
+    /// ją następnemu zapytaniu. Błąd i przerwanie przez wywołującego (limit czasu, `select!`)
+    /// zamykają je, a następna wymiana otwiera nowe. FLRig obsługuje gniazda jednym wątkiem w
+    /// kolejności połączeń, więc późniejszy PTT OFF nie wyprzedzi wcześniejszego PTT ON.
     async fn call_with(
         &self,
         req: &XmlRpcRequest,
@@ -675,7 +682,9 @@ impl FlrigClient {
         };
 
         for attempt in 0..attempts {
-            if conn_guard.is_none() {
+            let mut conn = if let Some(open) = conn_guard.take() {
+                open
+            } else {
                 let stream = tokio::time::timeout(self.timeout, TcpStream::connect(&endpoint))
                     .await
                     .map_err(|_| RigError::Timeout {
@@ -689,18 +698,11 @@ impl FlrigClient {
                 let generation = self
                     .generation_counter
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                *conn_guard = Some(FlrigConnection {
+                FlrigConnection {
                     stream,
                     buf: Vec::new(),
                     generation,
-                });
-            }
-
-            let Some(conn) = conn_guard.as_mut() else {
-                return Err(RigError::Connect {
-                    endpoint: endpoint.clone(),
-                    detail: "missing connection after initialization".to_string(),
-                });
+                }
             };
 
             if let Some(tap) = &self.frame_tap {
@@ -711,7 +713,6 @@ impl FlrigClient {
             {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => {
-                    *conn_guard = None;
                     if attempt == 0 {
                         continue;
                     }
@@ -721,7 +722,6 @@ impl FlrigClient {
                     });
                 }
                 Err(_) => {
-                    *conn_guard = None;
                     return Err(RigError::Timeout {
                         endpoint: endpoint.clone(),
                         operation: "write",
@@ -729,35 +729,24 @@ impl FlrigClient {
                 }
             }
 
-            let Some(conn) = conn_guard.as_mut() else {
-                return Err(RigError::Connect {
-                    endpoint: endpoint.clone(),
-                    detail: "missing connection before read".to_string(),
-                });
-            };
-
-            let read_res = Self::read_framed_response(conn, self.timeout, &endpoint).await;
+            let read_res = Self::read_framed_response(&mut conn, self.timeout, &endpoint).await;
             match read_res {
                 Ok((body, conn_close)) => {
                     if let Some(tap) = &self.frame_tap {
                         tap.record(FrameDirection::Rx, body.as_bytes());
                     }
-                    if conn_close {
-                        *conn_guard = None;
-                    }
                     let parsed = match expected {
                         ExpectedResponse::Value => parse_response(&body).map(Some),
                         ExpectedResponse::Nil => parse_nil_response(&body).map(|()| None),
                     };
-                    return parsed.map_err(|detail| {
-                        *conn_guard = None;
-                        RigError::Protocol {
-                            detail: detail.to_string(),
-                        }
+                    if parsed.is_ok() && !conn_close {
+                        *conn_guard = Some(conn);
+                    }
+                    return parsed.map_err(|detail| RigError::Protocol {
+                        detail: detail.to_string(),
                     });
                 }
                 Err(e) => {
-                    *conn_guard = None;
                     if attempt == 0 && matches!(e, RigError::Connect { .. }) {
                         continue;
                     }
@@ -2572,5 +2561,115 @@ mod tests {
         assert_eq!(flrig_smeter_reading(50.0), (-73.0, "S9+00dB".to_string()));
         assert_eq!(flrig_smeter_reading(100.0), (-13.0, "S9+60dB".to_string()));
         assert_eq!(flrig_smeter_reading(0.0).1, "S0");
+    }
+
+    // ---- `10B.1e`: wymiana przerwana przez wywołującego.
+
+    use crate::cat::test_support::{FlrigLog, slow_flrig_server};
+
+    fn ptt_commands(log: &FlrigLog) -> Vec<(usize, String)> {
+        let log = log.lock().unwrap();
+        log.iter()
+            .filter(|(_, method)| method.starts_with("rig.set_ptt"))
+            .cloned()
+            .collect()
+    }
+
+    fn assert_true_state(state: &RigState, ptt: bool) {
+        assert_eq!(
+            (state.frequency_hz, state.mode.as_str(), state.ptt),
+            (7_030_000, "CW", ptt)
+        );
+    }
+
+    /// Wolny odczyt S-metra podczas nadawania przekracza limit odczytu po komendzie PTT
+    /// (500 ms). Sesja zostaje sprawna, stan jest prawdziwy, a program nie wysyła PTT OFF.
+    #[tokio::test]
+    async fn d_10e_slow_reading_while_transmitting_never_releases_ptt() {
+        use crate::cat::routing::{RigCommandId, RigId, RigTarget};
+        use crate::cat::service::{RigService, RigServiceState};
+        let (port, log) = slow_flrig_server("rig.get_smeter", Duration::from_millis(700)).await;
+        let rig = RigId::new("rig-1").unwrap();
+        let (service, handle) = RigService::spawn(
+            rig.clone(),
+            Box::new(FlrigBackend::new("127.0.0.1", port)),
+            Duration::from_millis(100),
+        );
+        let worker = tokio::spawn(service.run());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while handle.snapshot().state.is_none() {
+            assert!(tokio::time::Instant::now() < deadline, "no first reading");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        handle
+            .execute(
+                RigCommandId::new(1),
+                RigTarget::rig_only(rig),
+                RigCommand::SetPtt(true),
+                tokio::time::Instant::now() + Duration::from_millis(1500),
+            )
+            .await
+            .unwrap();
+        // Dłużej niż opóźniona odpowiedź i pierwsze automatyczne łączenie (500 ms).
+        let end = tokio::time::Instant::now() + Duration::from_millis(1800);
+        while tokio::time::Instant::now() < end {
+            let snapshot = handle.snapshot();
+            assert_eq!(
+                snapshot.lifecycle,
+                RigServiceState::Ready,
+                "{:?}",
+                snapshot.last_error
+            );
+            let state = snapshot.state.unwrap();
+            assert_eq!((state.frequency_hz, state.mode.as_str()), (7_030_000, "CW"));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_true_state(&handle.snapshot().state.unwrap(), true);
+        assert_eq!(ptt_commands(&log), [(1, "rig.set_ptt(1)".to_string())]);
+        worker.abort();
+    }
+
+    /// Spóźniona odpowiedź na przerwane PTT ON nie potwierdza PTT OFF: polecenie idzie nowym
+    /// połączeniem i czeka na własną odpowiedź.
+    #[tokio::test]
+    async fn d_10e_late_ptt_on_reply_never_confirms_ptt_off() {
+        let (port, log) = slow_flrig_server("rig.set_ptt", Duration::from_millis(300)).await;
+        let mut backend = FlrigBackend::new("127.0.0.1", port);
+        backend.connect().await.unwrap();
+        let on = RigCommand::SetPtt(true);
+        let interrupted = tokio::time::timeout(Duration::from_millis(80), backend.execute(&on));
+        assert!(interrupted.await.is_err(), "the caller must give up first");
+        assert!(
+            !backend.client.is_connected().await,
+            "the out-of-step socket is closed"
+        );
+
+        backend.execute(&RigCommand::SetPtt(false)).await.unwrap();
+        assert_eq!(
+            ptt_commands(&log),
+            [
+                (1, "rig.set_ptt(1)".to_string()),
+                (2, "rig.set_ptt(0)".to_string())
+            ]
+        );
+        for _ in 0..2 {
+            assert_true_state(&backend.poll().await.unwrap(), false);
+        }
+    }
+
+    /// Przerwany odczyt stanu nie przesuwa odpowiedzi następnych zapytań.
+    #[tokio::test]
+    async fn d_10e_interrupted_poll_does_not_shift_later_replies() {
+        for slow in ["rig.get_mode", "rig.get_ptt"] {
+            let (port, _log) = slow_flrig_server(slow, Duration::from_millis(250)).await;
+            let mut backend = FlrigBackend::new("127.0.0.1", port);
+            backend.connect().await.unwrap();
+            let interrupted = tokio::time::timeout(Duration::from_millis(80), backend.poll());
+            assert!(interrupted.await.is_err(), "{slow}");
+            for _ in 0..2 {
+                assert_true_state(&backend.poll().await.unwrap(), false);
+            }
+        }
     }
 }

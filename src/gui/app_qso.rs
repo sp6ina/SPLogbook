@@ -18,10 +18,7 @@ impl SpLogApp {
         if !self.config.station.gridsquare.trim().is_empty() {
             qso.my_gridsquare = Some(self.config.station.gridsquare.clone());
         }
-        qso.freq = crate::core::bandplan::freq_mhz_in_band(
-            self.cat.rig_state.frequency_hz,
-            &self.entry.band,
-        );
+        qso.freq = self.cat.qso_frequency_mhz(&self.entry.band);
         qso.rst_sent.clone_from(&self.entry.rst_sent);
         qso.rst_rcvd.clone_from(&self.entry.rst_rcvd);
         qso.name = if self.entry.name.is_empty() {

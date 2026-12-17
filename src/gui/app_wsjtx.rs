@@ -113,7 +113,7 @@ impl SpLogApp {
             self.digital.wsjtx_last_call = Some(status.dx_call.clone());
         }
         if status.dial_freq > 0 {
-            self.cat.rig_state.frequency_hz = status.dial_freq;
+            self.cat.set_known_frequency(status.dial_freq);
             if let Some(band_def) = crate::core::bandplan::get_band_by_freq(status.dial_freq) {
                 self.entry.band = band_def.name.to_string();
             }

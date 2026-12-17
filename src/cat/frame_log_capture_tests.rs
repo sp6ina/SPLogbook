@@ -231,6 +231,39 @@ async fn v150_capture_flrig_xml_bodies_without_http_headers() {
     );
 }
 
+/// `10B.1e`: przerwana wymiana zamyka połączenie, a ramki z nowego nadal trafiają do
+/// diagnostyki CAT.
+#[tokio::test]
+async fn d_10e_capture_flrig_continues_after_an_interrupted_exchange() {
+    use crate::cat::rig::RigCommand;
+    let (port, _log) =
+        crate::cat::test_support::slow_flrig_server("rig.set_ptt", Duration::from_millis(200))
+            .await;
+    let mut backend = crate::cat::flrig::FlrigBackend::new("127.0.0.1", port);
+    let (registry, tap) = enabled_tap("flrig");
+    backend.attach_frame_tap(tap);
+    backend.connect().await.unwrap();
+    let on = RigCommand::SetPtt(true);
+    let interrupted = tokio::time::timeout(Duration::from_millis(60), backend.execute(&on));
+    assert!(interrupted.await.is_err());
+    let before = frames(&registry).len();
+
+    backend.execute(&RigCommand::SetPtt(false)).await.unwrap();
+    backend.poll().await.unwrap();
+    let frames = frames(&registry);
+    let after = &frames[before..];
+    let expected = [
+        (FrameDirection::Tx, "rig.set_ptt"),
+        (FrameDirection::Rx, "<param></param>"),
+        (FrameDirection::Tx, "rig.get_vfo"),
+        (FrameDirection::Rx, "7030000"),
+    ];
+    assert!(after.len() >= expected.len(), "{after:?}");
+    for ((direction, text), (wanted, part)) in after.iter().zip(expected) {
+        assert!(*direction == wanted && text.contains(part), "{after:?}");
+    }
+}
+
 #[tokio::test]
 async fn v150_capture_tci_text_and_binary_length() {
     use futures_util::{SinkExt, StreamExt};

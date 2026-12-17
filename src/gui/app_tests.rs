@@ -12717,3 +12717,115 @@ fn d_04_wheel_over_the_world_map_never_scrolls_the_parent() {
         }
     }
 }
+
+// ---- `10B.1e` (#10): częstotliwość QSO bez CAT i z każdego rzeczywistego źródła.
+
+fn d_10e_stored_freq(app: &SpLogApp, call: &str) -> Option<f64> {
+    let journal = app.active_journal.id.clone();
+    let qsos = app
+        .services
+        .db
+        .read_blocking(move |db| db.get_all_qsos_for_journal(&journal))
+        .unwrap();
+    let found: Vec<_> = qsos.iter().filter(|q| q.callsign == call).collect();
+    assert_eq!(found.len(), 1, "{call}");
+    found[0].freq
+}
+
+/// Zapisuje QSO z formularza i z okna zawodów; oba muszą dostać tę samą częstotliwość.
+fn d_10e_saved(app: &mut SpLogApp, suffix: &str) -> Option<f64> {
+    let (band, mode) = (app.entry.band.clone(), app.entry.mode.clone());
+    let form = format!("SP9F{suffix}");
+    app.entry.callsign.clone_from(&form);
+    app.save_qso();
+
+    let contest = format!("SP9C{suffix}");
+    app.contest.name = "10B1e Test Contest".to_string();
+    app.entry.callsign.clone_from(&contest);
+    app.entry.band = band;
+    app.entry.mode = mode;
+    app.contest.save_requested = true;
+    s7_render_contest_window(app);
+
+    let freq = d_10e_stored_freq(app, &form);
+    assert_eq!(d_10e_stored_freq(app, &contest), freq, "{suffix}");
+    freq
+}
+
+#[test]
+fn d_10e_20m_without_cat_is_stored_without_a_frequency() {
+    for (i, mode) in ["CW", "SSB", "FT8"].into_iter().enumerate() {
+        let (_dir, mut app) = s7_app();
+        app.entry.band = "20m".to_string();
+        app.entry.mode = mode.to_string();
+        assert_eq!(app.cat.rig_state.frequency_hz, 14_025_000);
+        assert_eq!(d_10e_saved(&mut app, &format!("A{i}")), None, "{mode}");
+        assert_eq!(app.cat.rig_state.frequency_hz, 14_025_000, "VFO bez zmian");
+    }
+}
+
+#[tokio::test]
+async fn d_10e_tuning_and_spots_give_a_known_frequency() {
+    // Częstotliwość wpisana w VFO.
+    let (_dir, mut app) = s7_app();
+    app.set_vfo_frequency(14_200_000);
+    assert_eq!(d_10e_saved(&mut app, "VF"), Some(14.2));
+
+    // Kliknięcie spotu: tabela klastra, szybkie strojenie i panorama.
+    let (_dir, mut app) = s7_app();
+    app.tune_to_cluster_spot(&s9_spot("SP9ABC", 14_195.0, "ssb"));
+    assert_eq!(d_10e_saved(&mut app, "SP"), Some(14.195));
+    let (_dir, mut app) = s7_app();
+    app.tune_to_spot("SP9ABC", 14_021.5, "20m");
+    assert_eq!(d_10e_saved(&mut app, "TS"), Some(14.0215));
+
+    // Ząbek kółka na cyfrze VFO: 014.025.000, cyfra `5` to 1 kHz.
+    let (_dir, mut app) = s7_app();
+    app.entry.band = "20m".to_string();
+    let ctx = egui::Context::default();
+    d_04_dock_frame(&ctx, &mut app, Vec::new());
+    let shapes = d_04_dock_frame(&ctx, &mut app, Vec::new());
+    let digit = d_04_digit(&shapes, "5");
+    d_04_dock_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(digit)]);
+    assert_eq!(app.draft_qso_from_entry().freq, None, "samo najechanie");
+    d_04_dock_frame(&ctx, &mut app, vec![d_04_wheel(1.0)]);
+    assert_eq!(d_10e_saved(&mut app, "WH"), Some(14.026));
+}
+
+#[test]
+fn d_10e_digital_programs_give_a_known_frequency() {
+    let (_dir, mut app, _rx) = s8_app();
+    s8_feed(&mut app, vec![s8_status("WSJT-X", 14_074_000)]);
+    assert_eq!(d_10e_saved(&mut app, "WX"), Some(14.074));
+
+    let (_dir, mut app) = s7_app();
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.digital.js8call_state_rx = Some(rx);
+    tx.send(crate::digital::js8call::Js8CallState {
+        connected: true,
+        dial_freq_hz: 14_078_000,
+        ..Default::default()
+    })
+    .unwrap();
+    app.poll_js8call();
+    assert_eq!(d_10e_saved(&mut app, "JS"), Some(14.078));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d_10e_cat_frequency_counts_only_after_a_real_reading() {
+    let (runtime, _rig, _log) = crate::cat::test_support::counting_runtime(true).await;
+    let (_dir, mut app) = s7_app();
+    app.cat.runtime = runtime;
+    app.poll_cat_outcomes();
+    assert!(app.cat.connected);
+    assert_eq!(d_10e_saved(&mut app, "CT"), Some(14.074));
+
+    // Radio skonfigurowane, ale bez żadnego odczytu: VFO pokazuje wartość startową.
+    let (runtime, _rig) = crate::cat::test_support::unreachable_runtime().await;
+    let (_dir, mut app) = s7_app();
+    app.cat.runtime = runtime;
+    app.poll_cat_outcomes();
+    app.entry.band = "20m".to_string();
+    assert_eq!(app.cat.rig_state.frequency_hz, 14_025_000);
+    assert_eq!(d_10e_saved(&mut app, "NR"), None);
+}

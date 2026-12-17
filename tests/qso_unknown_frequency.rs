@@ -57,19 +57,42 @@ fn rest_payload_without_freq_keeps_it_unknown() {
     assert_eq!(qso.freq, None);
 }
 
-#[test]
-fn form_uses_the_rig_frequency_only_inside_the_selected_band() {
+#[tokio::test]
+async fn form_uses_the_rig_frequency_only_inside_the_selected_band() {
     let mut app = test_app();
     app.entry.callsign = "SP9XX".to_string();
 
     app.entry.band = "40m".to_string();
     assert_eq!(app.draft_qso_from_entry().freq, None);
 
-    app.cat.rig_state.frequency_hz = 7_030_000;
+    app.set_vfo_frequency(7_030_000);
     assert_eq!(app.draft_qso_from_entry().freq, Some(7.030));
 
     app.entry.band = "20m".to_string();
     assert_eq!(app.draft_qso_from_entry().freq, None);
+}
+
+/// Wyświetlacz VFO startuje od 14.025 MHz; bez CAT to nie jest częstotliwość łączności.
+#[tokio::test]
+async fn qso_on_20m_without_cat_has_no_frequency() {
+    let mut app = test_app();
+    app.entry.callsign = "SP9XX".to_string();
+    app.entry.band = "20m".to_string();
+    assert_eq!(app.cat.rig_state.frequency_hz, 14_025_000);
+    for mode in ["CW", "SSB", "FT8"] {
+        app.entry.mode = mode.to_string();
+        assert_eq!(app.draft_qso_from_entry().freq, None, "{mode}");
+    }
+
+    // Samo przełączanie pasma niczego nie ustala.
+    for band in ["40m", "20m"] {
+        app.entry.band = band.to_string();
+        assert_eq!(app.draft_qso_from_entry().freq, None, "{band}");
+    }
+
+    // Także dokładnie 14.025 MHz, gdy operator ustawił ją sam.
+    app.set_vfo_frequency(14_025_000);
+    assert_eq!(app.draft_qso_from_entry().freq, Some(14.025));
 }
 
 #[test]

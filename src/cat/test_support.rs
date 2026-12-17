@@ -288,3 +288,83 @@ pub(crate) async fn wait_for_entry(log: &CommandLog, entry: &str) -> bool {
 pub(crate) fn proxy_ptt_command(on: bool) -> RigServerCommand {
     RigServerCommand::SetPtt(on)
 }
+
+/// Wywołania odebrane przez [`slow_flrig_server`]: numer połączenia i metoda, a dla
+/// `rig.set_ptt` także wartość, np. `rig.set_ptt(1)`.
+pub(crate) type FlrigLog = Arc<Mutex<Vec<(usize, String)>>>;
+
+/// Atrapa serwera FLRig (keep-alive). Jak prawdziwy obsługuje wszystkie połączenia jednym
+/// wątkiem: kolejne żądanie czeka, aż poprzednie się skończy. Pierwsze wywołanie metody `slow`
+/// trwa `delay`. Dla `rig.get_smeter` opóźnienie działa dopiero podczas nadawania.
+pub(crate) async fn slow_flrig_server(slow: &'static str, delay: Duration) -> (u16, FlrigLog) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let log = FlrigLog::default();
+    let shared = Arc::clone(&log);
+    // (PTT, czy opóźnienie już wystąpiło); blokada oznacza zajęty wątek serwera.
+    let server = Arc::new(tokio::sync::Mutex::new((false, false)));
+    tokio::spawn(async move {
+        let mut connection = 0;
+        while let Ok((mut stream, _)) = listener.accept().await {
+            connection += 1;
+            let (log, server) = (Arc::clone(&shared), Arc::clone(&server));
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                loop {
+                    let text = String::from_utf8_lossy(&seen).into_owned();
+                    let Some(end) = text.find("</methodCall>") else {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => seen.extend_from_slice(&chunk[..n]),
+                        }
+                        continue;
+                    };
+                    seen.drain(..end + "</methodCall>".len());
+                    let request = &text[..end];
+                    let method = request
+                        .split("<methodName>")
+                        .nth(1)
+                        .and_then(|rest| rest.split('<').next())
+                        .unwrap()
+                        .to_string();
+
+                    let mut state = server.lock().await;
+                    let entry = if method == "rig.set_ptt" {
+                        state.0 = request.contains(">1<");
+                        format!("{method}({})", u8::from(state.0))
+                    } else {
+                        method.clone()
+                    };
+                    log.lock().unwrap().push((connection, entry));
+                    if method == slow && !state.1 && (state.0 || method != "rig.get_smeter") {
+                        state.1 = true;
+                        tokio::time::sleep(delay).await;
+                    }
+                    let value = match method.as_str() {
+                        "rig.get_vfo" => "<value>7030000</value>".to_string(),
+                        "rig.get_mode" => "<value>CW</value>".to_string(),
+                        "rig.get_smeter" => "<value>30</value>".to_string(),
+                        "rig.get_ptt" => {
+                            format!("<value><int>{}</int></value>", u8::from(state.0))
+                        }
+                        _ => String::new(),
+                    };
+                    let body = format!(
+                        "<?xml version=\"1.0\"?>\r\n<methodResponse><params><param>{value}</param></params></methodResponse>"
+                    );
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    if stream.write_all(reply.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    drop(state);
+                }
+            });
+        }
+    });
+    (port, log)
+}

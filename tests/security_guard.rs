@@ -625,7 +625,29 @@ fn qso_frequency_is_never_invented() {
     assert!(default.contains("freq: None,"));
     for path in ["src/gui/app_qso.rs", "src/gui/contest.rs"] {
         let source = fs::read_to_string(path).unwrap();
-        assert!(source.contains("freq_mhz_in_band("), "{path}");
+        assert!(source.contains(".qso_frequency_mhz("), "{path}");
+    }
+    let state = fs::read_to_string("src/gui/state/cat.rs").unwrap();
+    let rule = state
+        .split("pub fn qso_frequency_mhz(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n    }\n").next())
+        .expect("qso_frequency_mhz");
+    assert!(rule.contains("!self.vfo.frequency_known") && rule.contains("freq_mhz_in_band("));
+
+    // Every writer of the VFO frequency must also decide whether it is known.
+    for path in [
+        "src/gui/app_async.rs",
+        "src/gui/app_cat.rs",
+        "src/gui/app_lookup.rs",
+        "src/gui/app_wsjtx.rs",
+    ] {
+        let source = fs::read_to_string(path).unwrap();
+        let production = source.split("#[cfg(test)]").next().unwrap();
+        assert!(
+            !production.contains("rig_state.frequency_hz = "),
+            "{path}: use CatState::set_known_frequency"
+        );
     }
 }
 

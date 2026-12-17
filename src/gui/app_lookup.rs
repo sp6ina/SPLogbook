@@ -546,7 +546,7 @@ impl SpLogApp {
             self.entry.mode = mode.log_mode().to_string();
         }
         // Stan lokalny do czasu odczytu z radia.
-        self.cat.rig_state.frequency_hz = freq_hz;
+        self.cat.set_known_frequency(freq_hz);
         if let Some((rig_mode, passband_hz)) = rig_setting {
             self.cat.rig_state.mode = rig_mode.to_string();
             self.cat.rig_state.passband_hz = passband_hz;

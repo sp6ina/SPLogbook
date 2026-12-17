@@ -27,6 +27,9 @@ pub struct VfoState {
     pub preamp_att: String,
     pub nb_nr: bool,
     pub agc_speed: String,
+    /// Czy częstotliwość VFO pochodzi z radia, strojenia, spotu, WSJT-X albo JS8Call.
+    /// `false` oznacza wartość startową wyświetlacza, która nie może trafić do QSO.
+    pub frequency_known: bool,
 }
 
 impl Default for VfoState {
@@ -37,6 +40,7 @@ impl Default for VfoState {
             preamp_att: "OFF".to_string(),
             nb_nr: false,
             agc_speed: "FAST".to_string(),
+            frequency_known: false,
         }
     }
 }
@@ -121,6 +125,20 @@ impl Default for PttUiState {
 }
 
 impl CatState {
+    /// Ustawia rzeczywistą częstotliwość pracy (strojenie, spot, program cyfrowy).
+    pub fn set_known_frequency(&mut self, freq_hz: u64) {
+        self.rig_state.frequency_hz = freq_hz;
+        self.vfo.frequency_known = true;
+    }
+
+    /// Częstotliwość (MHz) do zapisu w QSO z pasma `band`: tylko znana i leżąca w tym paśmie.
+    pub fn qso_frequency_mhz(&self, band: &str) -> Option<f64> {
+        if !self.vfo.frequency_known {
+            return None;
+        }
+        crate::core::bandplan::freq_mhz_in_band(self.rig_state.frequency_hz, band)
+    }
+
     pub fn get_cached_rig_state(
         &self,
         rig_id: &crate::cat::routing::RigId,
@@ -194,6 +212,7 @@ mod tests {
         assert!(!state.probe_running);
         assert_eq!(state.probe_generation, 0);
         assert_eq!(state.rig_state.frequency_hz, 14_025_000);
+        assert!(!state.vfo.frequency_known);
         assert_eq!(state.rotor_state.azimuth_deg, 0.0);
         assert_eq!(state.rotor_state.elevation_deg, 0.0);
         assert_eq!(state.vfo.split_offset_khz, 1.0);

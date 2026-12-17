@@ -358,7 +358,7 @@ impl SpLogApp {
     /// Pokazuje w interfejsie częstotliwość ustawioną już na radiu (np. przez proxy Hamlib),
     /// bez wysyłania jej ponownie.
     pub fn mirror_vfo_frequency(&mut self, freq_hz: u64) {
-        self.cat.rig_state.frequency_hz = freq_hz;
+        self.cat.set_known_frequency(freq_hz);
         if let Some(band_def) = crate::core::bandplan::get_band_by_freq(freq_hz) {
             self.entry.band = band_def.name.to_string();
         }
@@ -439,6 +439,34 @@ impl SpLogApp {
         );
     }
 
+    /// Przenosi do interfejsu stan radia będącego aktywnym celem odbiorczym.
+    ///
+    /// Sesja bez pierwszego odczytu (radio wyłączone, trwa łączenie) pokazuje stan domyślny;
+    /// jego częstotliwość nie jest odczytem, więc nie może trafić do QSO.
+    pub(crate) fn apply_active_rx_telemetry(&mut self, snapshot: &crate::cat::hub::RigHubSnapshot) {
+        let Some(target) = &snapshot.active_rx else {
+            return;
+        };
+        let Some(session) = snapshot.rigs.get(&target.rig_id) else {
+            return;
+        };
+        let has_reading = session.state.is_some();
+        let mut st = session.state.clone().unwrap_or_default();
+        st.connected = matches!(
+            session.lifecycle,
+            crate::cat::service::RigServiceState::Ready
+                | crate::cat::service::RigServiceState::Degraded
+        );
+        let is_tx = match snapshot.tx_state {
+            crate::cat::tx_arbiter::TxArbiterState::Owned { ref rig_id, .. } => {
+                rig_id == &target.rig_id
+            }
+            _ => false,
+        };
+        self.update_cat_state_from_telemetry(st, is_tx);
+        self.cat.vfo.frequency_known &= has_reading;
+    }
+
     /// Aktualizuje bieżący stan radia i PTT na podstawie telemetrii z warstwy CAT.
     pub fn update_cat_state_from_telemetry(
         &mut self,
@@ -488,6 +516,7 @@ impl SpLogApp {
                 st.connected,
             );
         }
+        self.cat.vfo.frequency_known = st.frequency_hz > 0;
         self.cat.rig_state = st;
     }
 
