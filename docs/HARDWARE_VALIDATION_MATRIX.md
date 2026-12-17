@@ -18,7 +18,7 @@ wymieniony defekt (`CAT-00x`) został naprawiony w kodzie i jest strażony testa
 
 Pozostającą blokadą walidacji sprzętowej jest **dostępność fizycznych transceiverów**.
 Otwarte znalezisko **F-14 (P0)** — panika w ścieżce HIL po załączeniu PTT — zostało
-**rozwiązane programowo** 2026-11-15 (`ADR-72`–`ADR-74`): odwrócony zakres jest odrzucany
+**rozwiązane programowo** 2026-11-15 (`ADR-73`, `ADR-74`, `ADR-122`): odwrócony zakres jest odrzucany
 przed logicznym PTT ON, a każda kontrolowana ścieżka błędu po ON podejmuje próbę PTT OFF.
 To **nie** jest walidacja sprzętowa: `HARDWARE_BEHAVIOUR_NOT_VERIFIED`, a wszystkie 10 testów
 pozostaje `#[ignore = "hardware-in-the-loop"]`, dopóki NATIVE-7B nie zostanie jawnie
@@ -70,7 +70,7 @@ Przed podłączeniem fizycznego transceivera do procedury HIL należy obowiązko
 
 ## 4. Macierz zgodności protokołów — weryfikacja programowa (P0-F14, 2026-11-15)
 
-Sekcja zapisuje **programową** weryfikację ramek PTT (`ADR-72`–`ADR-80`)
+Sekcja zapisuje **programową** weryfikację ramek PTT (`ADR-73`–`ADR-80`, `ADR-122`)
 wobec oficjalnej dokumentacji producentów. Nie jest dowodem zachowania sprzętu.
 
 Flagi tej sekcji:

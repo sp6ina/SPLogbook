@@ -62,7 +62,7 @@ Rawhide, backports, release candidates) never set the minimum.
   `n:i`; the client sends the documented `<int>`, accepts only the documented nil response,
   enforces the `<int>` type for `rig.get_ptt`, rejects non-200 HTTP statuses and has no
   boolean/int fallback. Software-only verification; real FLRig/hardware behaviour = NOT_VERIFIED.
-- `F-14` (P0, panic after PTT is engaged): **F-14 = Resolved (Verified)** (2026-11-15, `ADR-72`–`ADR-74`). The inverted-range panic was removed with a total, typed range
+- `F-14` (P0, panic after PTT is engaged): **F-14 = Resolved (Verified)** (2026-11-15, `ADR-73`, `ADR-74`, `ADR-122`). The inverted-range panic was removed with a total, typed range
   validation executed before PTT ON, a manifest minimum (`HIL_MIN_TEST_DURATION_MS = 10`), and
   an explicit release attempt on every controlled post-ON path (including cancellation via a
   non-blocking `Drop` release). Verified software-only: protocol conformance software

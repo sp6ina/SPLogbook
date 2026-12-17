@@ -20,7 +20,7 @@ transmit path clamped against a hard-coded lower bound of 10 ms: a value in `1..
 transmitter keyed with no release path; `panic = "abort"` in the release profile removed even the
 unwinding `Drop`.
 
-Resolution (2026-11-15, `ADR-72`–`ADR-74`, software-only verification):
+Resolution (2026-11-15, `ADR-73`, `ADR-74`, `ADR-122`, software-only verification):
 
 - the range is now total and validated **before** PTT ON (`bounded_test_duration` returns
   `Result`; reversed/empty ranges are typed `SafetyViolation`, never a panic);
@@ -503,6 +503,9 @@ Remediation (2026-11-19):
 - `VerifiedReleaseManifest` (`src/cloud/updater.rs`) selects the Windows asset matching the
   detected `InstallationType` (`zip`, `inno-exe`, `msi`) without returning `AmbiguousArtifact`
   when distinct `package_type`s coexist.
+
+Update 2026-11-27 (`ADR-72`): the four artifacts above describe the state at closure. From v1.4.0
+`publish-release` stages eight: the AppImage, DEB, RPM and Flatpak bundle are published as well.
 
 ### F-06 (P2) — reference-data downloads are unsigned (atomic write and payload validation implemented)
 

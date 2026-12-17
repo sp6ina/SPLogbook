@@ -35,11 +35,24 @@ cargo audit --deny warnings --no-yanked \
 
 Those five identifiers are the approved baseline (`v1.5.0` #10, 10B.1, OWNER O8: the stale
 `RUSTSEC-2026-0249` and `RUSTSEC-2026-0097`, which no longer matched any crate in `Cargo.lock`,
-were removed from the list): `unmaintained` and `yanked` entries in
-transitive dependencies that do not affect shipped behaviour. Any change to that list is a
-decision, not a maintenance detail. `security_guard` enforces that the list stays explicit,
-fully qualified, wildcard-free, and that `--deny warnings` and vulnerability failures stay
-enabled.
+were removed from the list). All of them are `unmaintained` notices for transitive
+dependencies; none reports a vulnerability or unsound code:
+
+| Advisory | Crate | Pulled in by | Remove the exception when |
+|---|---|---|---|
+| `RUSTSEC-2024-0436` | `paste 1.0.15` | `egui_dock` | `egui_dock` drops `paste` |
+| `RUSTSEC-2025-0141` | `bincode 1.3.3` | `printpdf` → `azul-layout` → `hyphenation` | `hyphenation` drops `bincode` |
+| `RUSTSEC-2026-0370` | `zvariant 5.15.0` | `zbus 5` | every user of `zbus 5` moves to `zbus 6` |
+| `RUSTSEC-2026-0371` | `zbus_names 4.3.4` | `zbus 5` | every user of `zbus 5` moves to `zbus 6` |
+| `RUSTSEC-2026-0372` | `zvariant_derive 5.15.0` | `zbus 5` → `zvariant` | every user of `zbus 5` moves to `zbus 6` |
+
+`zbus 5` has two users, both on Linux: `keyring` (through `zbus-secret-service-keyring-store` and
+`secret-service`) and the AccessKit adapter of `eframe` (through `accesskit_unix` and `atspi`).
+
+Any change to that list is a decision, not a maintenance detail. `security_guard` enforces that
+both workflows and this document carry exactly this list, that every entry has its row in the
+table, that the list stays explicit, fully qualified and wildcard-free, and that
+`--deny warnings` and vulnerability failures stay enabled.
 
 ### Procedure for a new advisory
 
@@ -168,7 +181,7 @@ never proof of a distribution kernel, and `uname -r` inside a container is not n
 | Dependency audit | pinned `cargo-audit 0.22.2`, explicit advisory baseline, `--deny warnings` |
 | Secret scan | tracked key files and PEM private keys rejected before the build |
 | Release gating | `publish-release` runs only for a pushed `v*` tag (`startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'`, `ADR-71`) and needs every verification job; every `workflow_dispatch` skips it and never reads the signing secret |
-| Artifact set | incomplete or duplicate artifact names abort the release job (4 release artifacts: Linux `tar.gz`, Windows `zip`, `inno-exe`, `msi`) |
+| Artifact set | incomplete or duplicate artifact names abort the release job (8 release artifacts, `ADR-72`: Linux `tar.gz`, `appimage`, `deb`, `rpm`, `flatpak`; Windows `zip`, `inno-exe`, `msi`) |
 | Signature checks | manifest signature, key fingerprint, and `SHA256SUMS.txt` self-verification |
 
 `security_guard` enforces each of these controls as executable assertions. If a control must

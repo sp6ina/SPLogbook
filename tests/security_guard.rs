@@ -1874,6 +1874,29 @@ fn ci_audit_allowed_advisories_match_documented_baseline() {
         );
     }
     let process = fs::read_to_string("docs/SECURITY_PROCESS.md").expect("read SECURITY_PROCESS");
+    let words: Vec<&str> = process.split_whitespace().collect();
+    let documented: Vec<&str> = words
+        .windows(2)
+        .filter(|pair| pair[0] == "--ignore" && pair[1].starts_with("RUSTSEC-"))
+        .map(|pair| pair[1])
+        .collect();
+    assert_eq!(
+        documented, expected_ids,
+        "docs/SECURITY_PROCESS.md must show exactly the baseline command"
+    );
+    let justified: Vec<&str> = process
+        .lines()
+        .filter_map(|line| line.strip_prefix("| `RUSTSEC-"))
+        .filter_map(|rest| rest.split('`').next())
+        .collect();
+    let expected_rows: Vec<&str> = expected_ids
+        .iter()
+        .map(|id| id.trim_start_matches("RUSTSEC-"))
+        .collect();
+    assert_eq!(
+        justified, expected_rows,
+        "every exception needs exactly one row with its crate, path and removal condition"
+    );
     for removed in ["RUSTSEC-2026-0249", "RUSTSEC-2026-0097"] {
         assert!(
             !process.contains(&format!("--ignore {removed}")),
@@ -5720,6 +5743,32 @@ fn m3_f_owner_decisions_and_support_policy_guard() {
 // (tracked / untracked / ignored / strict), klasyfikacja dowodu natywnego
 // oraz formalna bramka F-03 (fail-closed weryfikacja Linux).
 // ============================================================================
+
+/// Każdy identyfikator ADR oznacza dokładnie jedną decyzję; duplikat czyni odwołania
+/// z kodu, workflow i dokumentacji niejednoznacznymi.
+#[test]
+fn decision_register_has_unique_adr_ids() {
+    let decisions = fs::read_to_string("docs/architecture/DECISIONS.md")
+        .expect("docs/architecture/DECISIONS.md");
+    let mut seen = std::collections::BTreeSet::new();
+    for line in decisions.lines() {
+        let Some(id) = line
+            .strip_prefix("| `ADR-")
+            .and_then(|rest| rest.split_once("` |"))
+            .map(|(id, _)| id)
+        else {
+            continue;
+        };
+        assert!(
+            seen.insert(id),
+            "DECISIONS.md zawiera zduplikowany identyfikator ADR-{id}"
+        );
+    }
+    assert!(
+        seen.contains("72") && seen.contains("122"),
+        "DECISIONS.md musi zachować osobne rekordy ADR-72 i ADR-122"
+    );
+}
 
 #[test]
 fn m3_f_post_closure_consistency_guard() {
