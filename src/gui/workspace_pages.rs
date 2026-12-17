@@ -9,6 +9,7 @@
 
 use crate::core::i18n::{Msg, key, tr};
 use crate::core::station::{WorkspacePage, WorkspaceProfile};
+use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
 use crate::gui::workspace_profiles::{apply_profile, capture_profile};
 use eframe::egui;
@@ -23,6 +24,8 @@ pub const MAX_PAGE_NAME_CHARS: usize = 32;
 pub struct PageRename {
     pub index: usize,
     pub name: String,
+    /// The field takes the keyboard focus once, when the dialog opens; `Tab` leaves it.
+    pub focus_pending: bool,
 }
 
 /// Trims a page name to [`MAX_PAGE_NAME_CHARS`] characters without control characters.
@@ -163,6 +166,7 @@ impl SpLogApp {
             self.gui.workspace.page_rename = Some(PageRename {
                 index,
                 name: page.name.clone(),
+                focus_pending: true,
             });
         }
     }
@@ -195,8 +199,7 @@ impl SpLogApp {
                 });
             }
             if self.config.workspace_pages.len() < MAX_PAGES
-                && ui
-                    .small_button("+")
+                && a11y::named(ui.small_button("+"), tr(key::WORKSPACE_PAGE_ADD, lang))
                     .on_hover_text(tr(key::WORKSPACE_PAGE_ADD, lang))
                     .clicked()
             {
@@ -231,12 +234,17 @@ impl SpLogApp {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                let field = ui.add(
-                    egui::TextEdit::singleline(&mut edit.name)
-                        .char_limit(MAX_PAGE_NAME_CHARS)
-                        .desired_width(220.0),
+                let field = a11y::named(
+                    ui.add(
+                        egui::TextEdit::singleline(&mut edit.name)
+                            .char_limit(MAX_PAGE_NAME_CHARS)
+                            .desired_width(220.0),
+                    ),
+                    tr(key::WORKSPACE_PAGE_RENAME, lang),
                 );
-                field.request_focus();
+                if std::mem::take(&mut edit.focus_pending) {
+                    field.request_focus();
+                }
                 let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 ui.horizontal(|ui| {
                     if ui

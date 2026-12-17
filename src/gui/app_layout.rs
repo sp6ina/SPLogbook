@@ -678,7 +678,10 @@ impl SpLogApp {
 
         crate::gui::cat_diagnostics::render_cat_diagnostics_window(self, ctx);
 
-        if self.gui.dialogs.cw_terminal_dialog.is_open {
+        // Zamknięty terminal z otwartym ostrzeżeniem D-02 też trafia do `render`, które zdejmuje
+        // jego bramkę modalną (`10B.1g`, `F-MED-07`).
+        let terminal = &self.gui.dialogs.cw_terminal_dialog;
+        if terminal.is_open || terminal.standalone_confirm_open {
             let macros = self.cw.macros.clone();
             let actions = self.gui.dialogs.cw_terminal_dialog.render(
                 ctx,

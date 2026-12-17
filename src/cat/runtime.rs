@@ -12,7 +12,7 @@
 
 use crate::cat::frame_log::FrameLogRegistry;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
 use tokio::sync::Mutex as TokioMutex;
@@ -115,6 +115,24 @@ pub struct CatRuntime {
     spot_queue: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::Sender<RigCommand>>>>,
     /// Bufory diagnostyki CAT per `RigId` (`v1.5.0` #9); przekazywane między uruchomieniami.
     frame_logs: FrameLogRegistry,
+    /// Żądania PTT ON z [`Self::request_tx`], które jeszcze się nie zakończyły.
+    tx_requests: Arc<AtomicUsize>,
+}
+
+/// Jedno żądanie PTT ON w toku; licznik maleje także po przerwaniu zadania.
+struct TxRequestInFlight(Arc<AtomicUsize>);
+
+impl TxRequestInFlight {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for TxRequestInFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Default for CatRuntime {
@@ -140,6 +158,7 @@ impl CatRuntime {
             wake_signal: Arc::new(std::sync::Mutex::new(None)),
             spot_queue: Arc::new(std::sync::Mutex::new(None)),
             frame_logs: FrameLogRegistry::default(),
+            tx_requests: Arc::default(),
         }
     }
 
@@ -159,6 +178,7 @@ impl CatRuntime {
             wake_signal: Arc::new(std::sync::Mutex::new(None)),
             spot_queue: Arc::new(std::sync::Mutex::new(None)),
             frame_logs: FrameLogRegistry::default(),
+            tx_requests: Arc::default(),
         };
 
         runtime.spawn_sync_loop(event_rx);
@@ -265,6 +285,7 @@ impl CatRuntime {
             wake_signal: Arc::new(std::sync::Mutex::new(None)),
             spot_queue: Arc::new(std::sync::Mutex::new(None)),
             frame_logs,
+            tx_requests: Arc::default(),
         };
 
         // Uruchomienie pętli synchronizującej snapshot i zdarzenia
@@ -530,12 +551,36 @@ impl CatRuntime {
     /// Bezpiecznie żąda załączenia nadawania (PTT on) z pełną weryfikacją w [`crate::cat::tx_arbiter::TxArbiter`].
     pub fn request_tx(&self, target_rig: RigId, timeout: Duration) {
         let hub_ref = Arc::clone(&self.hub);
+        let snapshot_cache = Arc::clone(&self.snapshot);
+        let in_flight = TxRequestInFlight::new(&self.tx_requests);
         tokio::spawn(async move {
             let mut hub = hub_ref.lock().await;
             if let Err(e) = hub.request_tx(&target_rig, timeout).await {
                 log::warn!("[CatRuntime] Odrzucono załączenie TX na '{target_rig}': {e}");
             }
+            // Migawka z wynikiem, zanim żądanie przestanie być „w toku”: GUI nie może po drodze
+            // zobaczyć stanu `Idle` sprzed żądania.
+            let snapshot = hub.snapshot();
+            *snapshot_cache
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+            drop(in_flight);
         });
+    }
+
+    /// Czy trwa żądanie PTT ON z [`Self::request_tx`] (`10B.1g`, `F-HIGH-07`).
+    ///
+    /// Hub jest zablokowany przez cały czas oczekiwania na radio, więc migawka pokazuje wtedy
+    /// jeszcze `Idle`, choć nadajnik może być już włączony.
+    #[must_use]
+    pub fn tx_request_in_flight(&self) -> bool {
+        self.tx_requests.load(Ordering::SeqCst) > 0
+    }
+
+    /// Żądanie PTT ON „w toku” aż do porzucenia uchwytu (testy bramek GUI, bez nadawania).
+    #[cfg(test)]
+    pub(crate) fn hold_pending_tx_request(&self) -> impl Drop + use<> {
+        TxRequestInFlight::new(&self.tx_requests)
     }
 
     /// Bezpiecznie żąda wyłączenia nadawania (PTT off) ze zwolnieniem blokady w arbitralnym zarządcy TX.
@@ -543,12 +588,17 @@ impl CatRuntime {
     /// Zwolnienie ma pierwszeństwo przed komendami oczekującymi w kolejce: zamiast czekać na
     /// sprawiedliwy przydział muteksu, próbuje go przejąć w krótkich odstępach. Nie przerywa
     /// jednak operacji I/O, która już trzyma blokadę — w najgorszym razie czeka na jej timeout.
+    /// Nie wyprzedza żądania PTT ON w toku: hub w stanie `Idle` odrzuciłby zwolnienie, a ON
+    /// weszłoby po nim (`10B.1g`, `F-HIGH-07`).
     pub fn release_tx(&self, target_rig: RigId, timeout: Duration) {
         let hub_ref = Arc::clone(&self.hub);
+        let tx_requests = Arc::clone(&self.tx_requests);
         tokio::spawn(async move {
             let deadline = tokio::time::Instant::now() + timeout;
             let mut hub = loop {
-                if let Ok(guard) = hub_ref.try_lock() {
+                if tx_requests.load(Ordering::SeqCst) == 0
+                    && let Ok(guard) = hub_ref.try_lock()
+                {
                     break guard;
                 }
                 if tokio::time::Instant::now() >= deadline {
@@ -923,5 +973,100 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("the sync loop kept the hub alive after the last runtime was dropped");
+    }
+
+    /// Radio, które potwierdza PTT ON dopiero po 200 ms.
+    struct SlowPttRig {
+        ptt: bool,
+        commands: Arc<std::sync::Mutex<Vec<bool>>>,
+    }
+
+    impl crate::cat::backend::RigBackend for SlowPttRig {
+        fn kind(&self) -> crate::cat::backend::CatBackendKind {
+            crate::cat::backend::CatBackendKind::Hamlib
+        }
+        fn capabilities(&self) -> crate::cat::rig::RigCapabilities {
+            crate::cat::rig::RigCapabilities::ALL
+        }
+        fn connect(
+            &mut self,
+        ) -> crate::cat::backend::BoxFuture<'_, Result<(), crate::cat::rig::RigError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn disconnect(&mut self) -> crate::cat::backend::BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn poll(
+            &mut self,
+        ) -> crate::cat::backend::BoxFuture<
+            '_,
+            Result<crate::cat::rig::RigState, crate::cat::rig::RigError>,
+        > {
+            let state = crate::cat::rig::RigState {
+                connected: true,
+                ptt: self.ptt,
+                ..Default::default()
+            };
+            Box::pin(async move { Ok(state) })
+        }
+        fn execute<'a>(
+            &'a mut self,
+            command: &'a RigCommand,
+        ) -> crate::cat::backend::BoxFuture<'a, Result<(), crate::cat::rig::RigError>> {
+            Box::pin(async move {
+                if let RigCommand::SetPtt(on) = command {
+                    self.commands.lock().unwrap().push(*on);
+                    if *on {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    self.ptt = *on;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    /// `10B.1g` (`F-HIGH-07`): oczekiwanie na potwierdzenie PTT ON jest widoczne od razu, choć
+    /// migawka huba pokazuje jeszcze `Idle`, a PTT OFF wysłane w tym czasie trafia do radia po
+    /// PTT ON i kończy nadawanie.
+    #[tokio::test]
+    async fn f_high_07_release_during_a_pending_request_follows_it() {
+        use crate::cat::tx_arbiter::TxArbiterState;
+        let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut hub = RigHub::new();
+        let rig_id = RigId::new("slow-1").unwrap();
+        let (service, mut handle) = RigService::spawn(
+            rig_id.clone(),
+            Box::new(SlowPttRig {
+                ptt: false,
+                commands: Arc::clone(&commands),
+            }),
+            Duration::from_millis(20),
+        );
+        handle.attach_join_handle(tokio::spawn(service.run()));
+        hub.register_rig(rig_id.clone(), handle).unwrap();
+        let runtime = CatRuntime::with_hub(hub);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let limit = Duration::from_millis(1500);
+        // Zadanie PTT OFF wykonuje się, zanim zadanie PTT ON w ogóle zacznie czekać na hub.
+        let pending = runtime.hold_pending_tx_request();
+        runtime.release_tx(rig_id.clone(), limit);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        runtime.request_tx(rig_id, limit);
+        drop(pending);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(runtime.tx_request_in_flight());
+        assert!(matches!(runtime.snapshot().tx_state, TxArbiterState::Idle));
+
+        let deadline = tokio::time::Instant::now() + limit;
+        while commands.lock().unwrap().len() < 2 {
+            assert!(tokio::time::Instant::now() < deadline, "PTT OFF was lost");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(*commands.lock().unwrap(), [true, false]);
+        assert!(!runtime.tx_request_in_flight());
+        assert!(matches!(runtime.snapshot().tx_state, TxArbiterState::Idle));
     }
 }

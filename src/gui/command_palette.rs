@@ -650,13 +650,15 @@ pub fn render_command_palette(app: &mut SpLogApp, ctx: &egui::Context) {
             }
         });
 
-    // H-09: zamknięcie po poleceniu zmienia lokalne `open`, które jest zapisywane na końcu
-    // (wcześniej `show_command_palette = open` przywracało otwarte okno).
+    // H-09: polecenie zamyka paletę. `10B.1g` (`F-HIGH-08`): zamyka ją przed wykonaniem i
+    // odświeża bramki, bo polecenia PTT odrzucałaby bramka modalna samej palety. Każde inne
+    // otwarte okno modalne nadal je blokuje.
+    app.gui.chrome.show_command_palette = open && run_idx.is_none();
     if let Some(idx) = run_idx {
-        (COMMANDS[idx].run)(app);
-        open = false;
         app.gui.chrome.command_palette_query.clear();
+        ctx.memory_mut(|m| m.surrender_focus(egui::Id::new("modal_dialog_focus")));
+        app.refresh_focus_gates(ctx);
+        (COMMANDS[idx].run)(app);
+        app.refresh_focus_gates(ctx);
     }
-
-    app.gui.chrome.show_command_palette = open;
 }

@@ -1286,6 +1286,8 @@
 "voice.blocked_no_focus": "Voice keyer : fenêtre sans focus — émission suspendue",
   "voice.blocked_ime": "Voice keyer : composition IME en cours — émission suspendue",
   "voice.blocked_modal": "Voice keyer : une fenêtre modale est ouverte — émission suspendue",
+  "voice.blocked_busy": "Voice keyer : un message est déjà en cours d’émission",
+  "voice.blocked_no_rig": "Voice keyer : aucun poste pour le PTT — rien n’a été émis",
   "market.installed_success": "Plugin « {id} » installé — moteur rechargé.",
   "market.window_title": "🛒 Marketplace de plugins",
   "market.refresh": "🔄 Actualiser le catalogue",

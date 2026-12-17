@@ -531,7 +531,7 @@ fn other_snapshot(app: &SpLogApp, subtab: usize) -> OtherSnapshot {
 
 /// `id` QSO pasujących do zapytania po znaku, paśmie, emisji albo dacie (cyfry daty i postać
 /// `RRRR-MM-DD`), liczone na `LogIndex` raz na (rewizja indeksu, zapytanie).
-fn other_search_ids(app: &SpLogApp, query: &str) -> std::collections::HashSet<i64> {
+pub(super) fn other_search_ids(app: &SpLogApp, query: &str) -> std::collections::HashSet<i64> {
     let Some(index) = app.log_index() else {
         return std::collections::HashSet::new();
     };
@@ -557,7 +557,8 @@ fn other_search_ids(app: &SpLogApp, query: &str) -> std::collections::HashSet<i6
                 || modes.get(usize::from(e.mode)).copied().unwrap_or(false)
                 || {
                     let date = crate::core::log_index::query::entry_date(index, e);
-                    let dashed = if date.len() == 8 {
+                    // Uszkodzona data może mieć 8 bajtów i znaki wielobajtowe (`F-HIGH-06`).
+                    let dashed = if date.len() == 8 && date.is_ascii() {
                         format!("{}-{}-{}", &date[..4], &date[4..6], &date[6..])
                     } else {
                         date.clone()

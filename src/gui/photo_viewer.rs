@@ -45,17 +45,7 @@ impl PhotoViewerDialog {
                 self.is_open = false;
                 return;
             }
-            let is_web = u.starts_with("http://") || u.starts_with("https://");
-            let is_file_uri = u.starts_with("file://");
-            let has_image_ext = std::path::Path::new(u).extension().is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("jpg")
-                    || ext.eq_ignore_ascii_case("jpeg")
-                    || ext.eq_ignore_ascii_case("png")
-                    || ext.eq_ignore_ascii_case("webp")
-                    || ext.eq_ignore_ascii_case("gif")
-            });
-
-            if !is_web && !is_file_uri && !has_image_ext {
+            if !is_public_https_url(u) {
                 self.callsign = clean_call;
                 self.photo_url = None;
                 self.error_message = Some(PhotoError::InvalidSource(u.to_string()));
@@ -68,6 +58,16 @@ impl PhotoViewerDialog {
         self.photo_url = photo_url.map(|u| u.trim().to_string());
         self.error_message = None;
         self.is_open = true;
+    }
+
+    /// Zapamiętuje adres zdjęcia z callbooka dla następnego otwarcia. Okno może być już otwarte,
+    /// więc adres jest sprawdzany tutaj, a nie dopiero w [`Self::open`].
+    pub fn remember_photo(&mut self, url: &str) {
+        let url = url.trim();
+        self.photo_url = is_public_https_url(url).then(|| url.to_string());
+        if self.photo_url.is_none() {
+            log::warn!("callbook photo address refused: only public https:// is allowed");
+        }
     }
 
     pub fn close(&mut self) {
@@ -151,7 +151,7 @@ impl PhotoViewerDialog {
                         .color(ui.palette().text_muted),
                     );
                     ui.add_space(20.0);
-                    let qrz_link = format!("https://www.qrz.com/db/{}", self.callsign);
+                    let qrz_link = qrz_page_url(&self.callsign);
                     if ui
                         .button(crate::core::i18n::tr(
                             crate::core::i18n::key::PHOTO_CHECK_QRZ,
@@ -180,6 +180,60 @@ impl PhotoViewerDialog {
             self.close();
         }
     }
+}
+
+/// Czy adres zdjęcia (dane z zewnętrznego callbooka) wolno pobrać i przekazać przeglądarce
+/// systemowej (`10B.1g`, `F-HIGH-10`): wyłącznie `https://` do publicznego hosta, bez danych
+/// logowania. Odpadają pliki lokalne, UNC, inne schematy i hosty sieci lokalnej.
+fn is_public_https_url(text: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(text) else {
+        return false;
+    };
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    // Parser zamienia też zapisy liczbowe (`https://2130706433/`) na zwykły adres IPv4.
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return is_public_ip(ip);
+    }
+    let name = host.trim_end_matches('.').to_ascii_lowercase();
+    let local = ["localhost", "local", "internal", "lan", "home.arpa"]
+        .iter()
+        .any(|zone| name == *zone || name.ends_with(&format!(".{zone}")));
+    name.contains('.') && !local
+}
+
+fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            let shared = a == 100 && (64..128).contains(&b); // CGNAT, RFC 6598
+            !(a == 0
+                || shared
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast())
+        }
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or_else(
+            || (v6.segments()[0] & 0xe000) == 0x2000, // adresy globalne: 2000::/3
+            |v4| is_public_ip(v4.into()),
+        ),
+    }
+}
+
+/// Strona stacji w QRZ.com; znak jest jednym, zakodowanym segmentem ścieżki.
+fn qrz_page_url(callsign: &str) -> String {
+    let mut url = reqwest::Url::parse("https://www.qrz.com/db").expect("a constant address");
+    if let Ok(mut path) = url.path_segments_mut() {
+        path.push(callsign);
+    }
+    url.to_string()
 }
 
 /// Powód odrzucenia źródła zdjęcia; tekst powstaje w języku interfejsu przy rysowaniu.
@@ -266,5 +320,87 @@ mod tests {
         let dialog = PhotoViewerDialog::new();
         assert!(!dialog.is_open);
         assert!(dialog.photo_url.is_none());
+    }
+
+    /// `10B.1g` (`F-HIGH-10`): adres z callbooka trafia do systemu tylko jako publiczny
+    /// `https://`; plik lokalny, UNC, inne schematy, dane logowania i hosty lokalne są odrzucane
+    /// niezależnie od rozszerzenia obrazka.
+    #[test]
+    fn f_high_10_only_public_https_photos_are_accepted() {
+        for bad in [
+            "http://example.com/a.jpg",
+            "file:///C:/Windows/System32/calc.exe",
+            "file:///home/user/a.jpg",
+            r"\\attacker\share\x.jpg",
+            "//attacker/share/x.jpg",
+            "C:\\photos\\a.png",
+            "/home/user/a.png",
+            "a.jpg",
+            "ms-msdt:/id/a.jpg",
+            "javascript:alert(1)//a.png",
+            "https://user:pass@example.com/a.jpg",
+            "https://user@example.com/a.jpg",
+            "https://localhost/a.jpg",
+            "https://LOCALHOST./a.jpg",
+            "https://radio.localhost/a.jpg",
+            "https://nas/a.jpg",
+            "https://nas.local/a.jpg",
+            "https://127.0.0.1/a.jpg",
+            "https://2130706433/a.jpg",
+            "https://10.1.2.3/a.jpg",
+            "https://172.16.0.1/a.jpg",
+            "https://192.168.1.1/a.jpg",
+            "https://169.254.169.254/latest/a.jpg",
+            "https://100.64.0.1/a.jpg",
+            "https://0.0.0.0/a.jpg",
+            "https://[::1]/a.jpg",
+            "https://[::ffff:192.168.1.1]/a.jpg",
+            "https://[fe80::1]/a.jpg",
+            "https://[fd00::1]/a.jpg",
+        ] {
+            let mut dialog = PhotoViewerDialog::new();
+            dialog.open("SP6INA", Some(bad.to_string()));
+            assert_eq!(dialog.photo_url, None, "{bad}");
+            assert_eq!(
+                dialog.error_message,
+                Some(PhotoError::InvalidSource(bad.to_string())),
+                "{bad}"
+            );
+        }
+        for good in [
+            "https://cdn-bio.qrz.com/a/sp6ina/photo.jpg",
+            "https://www.hamqth.com/userfiles/s/sp/sp6ina/_header/header.jpg?x=1",
+            "https://203.0.114.5/a.png",
+        ] {
+            let mut dialog = PhotoViewerDialog::new();
+            dialog.open("SP6INA", Some(format!("  {good} ")));
+            assert_eq!(dialog.photo_url.as_deref(), Some(good));
+            assert_eq!(dialog.error_message, None);
+        }
+    }
+
+    #[test]
+    fn f_high_10_callbook_address_is_checked_before_it_is_stored() {
+        let mut dialog = PhotoViewerDialog::new();
+        dialog.open("SP6INA", None);
+        dialog.remember_photo("file:///etc/passwd.png");
+        assert_eq!(dialog.photo_url, None, "an open window never shows it");
+        dialog.remember_photo(" https://cdn.qrz.com/x.jpg ");
+        assert_eq!(
+            dialog.photo_url.as_deref(),
+            Some("https://cdn.qrz.com/x.jpg")
+        );
+    }
+
+    #[test]
+    fn f_high_10_callsign_is_one_encoded_path_segment() {
+        assert_eq!(qrz_page_url("SP6INA"), "https://www.qrz.com/db/SP6INA");
+        assert_eq!(
+            qrz_page_url("SP6INA/P"),
+            "https://www.qrz.com/db/SP6INA%2FP"
+        );
+        let odd = qrz_page_url("../x?a=1#b c");
+        assert!(odd.starts_with("https://www.qrz.com/db/"), "{odd}");
+        assert!(!odd.contains(['?', '#', ' ']), "{odd}");
     }
 }

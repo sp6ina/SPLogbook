@@ -656,7 +656,7 @@ impl eframe::App for SpLogApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Zatrzymaj pętlę voice keyera oraz klucz CW przed zwolnieniem zasobów.
-        crate::media::voice_keyer::request_stop();
+        self.stop_voice_keyer();
         self.shutdown_cw_keyer(std::time::Duration::from_millis(500));
         drop(self.stop_wsjtx_link());
         // STAGE-V141 #6: wątek JS8Call zatrzymany i dołączony (bez wątku w tle po wyjściu).

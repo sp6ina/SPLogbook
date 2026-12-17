@@ -87,6 +87,14 @@ impl SpLogApp {
         qso
     }
 
+    /// Katalog nagrań łączności obok aktywnej bazy danych.
+    pub(crate) fn recordings_dir(&self) -> std::path::PathBuf {
+        self.paths.active_db_path.parent().map_or_else(
+            || std::path::PathBuf::from("recordings"),
+            |p| p.join("recordings"),
+        )
+    }
+
     pub fn save_qso(&mut self) {
         if self.entry.callsign.trim().is_empty() {
             let msg = Msg::new(key::QSO_ISSUE_EMPTY_CALLSIGN).text(self.gui.appearance.language);
@@ -106,15 +114,18 @@ impl SpLogApp {
 
         // Sprawdzenie czy nagrywano audio łączności (Audio Memo) — zapis obok aktywnej bazy danych
         if crate::media::audio_recorder::AudioRecorder::is_recording() {
-            let rec_dir = self.paths.active_db_path.parent().map_or_else(
-                || std::path::PathBuf::from("recordings"),
-                |p| p.join("recordings"),
-            );
+            let rec_dir = self.recordings_dir();
             let clean_call = self.entry.callsign.trim().to_uppercase().replace('/', "_");
             let filename = format!("QSO_{clean_call}_{date_str}_{time_str}.wav");
             let path = rec_dir.join(filename);
-            if let Ok(saved) = crate::media::audio_recorder::AudioRecorder::stop_and_save(&path) {
-                qso.audio_file = Some(saved.to_string_lossy().to_string());
+            match crate::media::audio_recorder::AudioRecorder::stop_and_save(&path) {
+                Ok(saved) => qso.audio_file = Some(saved.to_string_lossy().to_string()),
+                Err(e) => {
+                    log::warn!("QSO audio was not saved: {e}");
+                    self.gui
+                        .chrome
+                        .push_status_toast(crate::gui::state::ToastSeverity::Error, e.to_string());
+                }
             }
         }
 

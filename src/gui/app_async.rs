@@ -587,7 +587,7 @@ impl SpLogApp {
                 }
                 self.entry.remember_autofill(&before_autofill);
                 if let Some(img) = data.image_url {
-                    self.gui.dialogs.photo_viewer_dialog.photo_url = Some(img);
+                    self.gui.dialogs.photo_viewer_dialog.remember_photo(&img);
                 }
                 self.gui.chrome.status_message = Some(
                     crate::core::i18n::Msg::new(crate::core::i18n::key::CALLBOOK_DATA_LOADED)

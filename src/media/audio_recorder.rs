@@ -42,12 +42,376 @@ unsafe extern "system" {
 }
 
 #[cfg(not(target_os = "windows"))]
-static LINUX_REC_CHILD: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
+static RECORDING: std::sync::Mutex<Option<process::Recording>> = std::sync::Mutex::new(None);
 #[cfg(not(target_os = "windows"))]
-static LINUX_PLAY_CHILD: std::sync::Mutex<Option<std::process::Child>> =
-    std::sync::Mutex::new(None);
+static PLAYER: process::Player = process::Player::new(&IS_PLAYING);
+
+/// Nagrywanie i odtwarzanie programami systemu (`arecord`/`pw-record`, `aplay`/`pw-play`).
+///
+/// `10B.1g` (`F-HIGH-11`): plik tymczasowy ma losową nazwę i powstaje w katalogu dostępnym
+/// tylko dla użytkownika, obok docelowych nagrań, a nie pod przewidywalną nazwą w `/tmp`.
+/// Program nagrywający jest kończony sygnałem, po którym uzupełnia nagłówek WAV.
 #[cfg(not(target_os = "windows"))]
-static LINUX_TEMP_FILE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+mod process {
+    use super::AudioRecorderError;
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// Podkatalog na niedokończone nagrania.
+    const TEMP_SUBDIR: &str = ".unfinished";
+    /// Czas na zapisanie nagłówka WAV, zanim program nagrywający zostanie zabity.
+    const FINISH_LIMIT: Duration = Duration::from_millis(1000);
+    /// Nagłówek WAV bez próbek: RIFF (12 B), `fmt ` (24 B) i nagłówek `data` (8 B).
+    const EMPTY_WAV_LEN: u64 = 44;
+    const POLL: Duration = Duration::from_millis(10);
+
+    const SIGINT: i32 = 2;
+
+    fn io_error(context: &str, error: &std::io::Error) -> AudioRecorderError {
+        AudioRecorderError::Io(format!("{context}: {error}"))
+    }
+
+    /// Prosi proces o zakończenie (`SIGINT`, jak Ctrl+C); po [`FINISH_LIMIT`] zabija go.
+    fn finish(child: &mut Child) {
+        #[allow(unsafe_code)]
+        unsafe extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        if let Ok(pid) = i32::try_from(child.id()) {
+            // SAFETY: `kill` nie przyjmuje wskaźników. Proces nie został jeszcze odebrany
+            // (`try_wait` powyżej), więc jego numer nie mógł zostać użyty ponownie.
+            #[allow(unsafe_code)]
+            unsafe {
+                kill(pid, SIGINT);
+            }
+        }
+        let deadline = Instant::now() + FINISH_LIMIT;
+        while Instant::now() < deadline {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(POLL);
+        }
+        log::warn!("the audio recorder did not finish in time and was killed");
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// Rezerwuje plik o losowej nazwie (`0600`, `create_new`) w prywatnym katalogu (`0700`).
+    fn reserve_temp_file(dir: &Path) -> std::io::Result<PathBuf> {
+        let private = dir.join(TEMP_SUBDIR);
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&private)?;
+        // Katalog, nie dowiązanie: `create` akceptuje także istniejące dowiązanie do katalogu.
+        if !std::fs::symlink_metadata(&private)?.is_dir() {
+            return Err(std::io::Error::other(
+                "the recording folder is not a folder",
+            ));
+        }
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700))?;
+        let path = private.join(format!("rec_{:032x}.wav", rand::random::<u128>()));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        Ok(path)
+    }
+
+    /// Uruchamia pierwszy dostępny program; ścieżka jest ostatnim argumentem.
+    fn spawn_first(programs: &[(&str, &[&str])], path: &Path) -> std::io::Result<Child> {
+        let mut last = std::io::Error::from(std::io::ErrorKind::NotFound);
+        for (program, args) in programs {
+            match Command::new(program).args(*args).arg(path).spawn() {
+                Ok(child) => return Ok(child),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    /// Nagranie w toku.
+    pub(super) struct Recording {
+        child: Child,
+        temp: PathBuf,
+    }
+
+    impl Recording {
+        pub(super) fn start(
+            dir: &Path,
+            programs: &[(&str, &[&str])],
+        ) -> Result<Self, AudioRecorderError> {
+            let temp = reserve_temp_file(dir)
+                .map_err(|e| io_error("Nie udało się utworzyć pliku nagrania", &e))?;
+            match spawn_first(programs, &temp) {
+                Ok(child) => Ok(Self { child, temp }),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&temp);
+                    Err(io_error("Nie udało się uruchomić nagrywania", &e))
+                }
+            }
+        }
+
+        /// Kończy nagranie i przenosi je pod `output`. Brak pliku albo próbek to błąd.
+        pub(super) fn save(mut self, output: &Path) -> Result<(), AudioRecorderError> {
+            finish(&mut self.child);
+            let recorded = std::fs::symlink_metadata(&self.temp)
+                .is_ok_and(|meta| meta.is_file() && meta.len() > EMPTY_WAV_LEN);
+            if !recorded {
+                let _ = std::fs::remove_file(&self.temp);
+                return Err(AudioRecorderError::Io(
+                    "program nagrywający nie zapisał dźwięku".to_string(),
+                ));
+            }
+            // `arecord` zakłada plik od nowa z własnymi prawami.
+            let saved =
+                std::fs::set_permissions(&self.temp, std::fs::Permissions::from_mode(0o600))
+                    .and_then(|()| move_file(&self.temp, output));
+            // Nieudane przeniesienie nie kasuje nagrania; komunikat podaje jego miejsce.
+            saved.map_err(|e| {
+                let context = format!("Błąd zapisu pliku WAV (nagranie: {})", self.temp.display());
+                io_error(&context, &e)
+            })
+        }
+
+        pub(super) fn discard(mut self) {
+            finish(&mut self.child);
+            let _ = std::fs::remove_file(&self.temp);
+        }
+    }
+
+    /// Atomowe przeniesienie; między systemami plików przez kopię obok celu.
+    fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
+        if std::fs::rename(from, to).is_ok() {
+            return Ok(());
+        }
+        let mut partial = to.as_os_str().to_owned();
+        partial.push(format!(".{:016x}.part", rand::random::<u64>()));
+        let partial = PathBuf::from(partial);
+        let copied = std::fs::copy(from, &partial).and_then(|_| std::fs::rename(&partial, to));
+        let leftover = if copied.is_ok() { from } else { &partial };
+        let _ = std::fs::remove_file(leftover);
+        copied
+    }
+
+    /// Odtwarzanie w toku. Wątek pomocniczy odbiera zakończony proces (bez zombie) i zeruje
+    /// flagę odtwarzania.
+    pub(super) struct Player {
+        current: Mutex<(u64, Option<Child>)>,
+        playing: &'static AtomicBool,
+    }
+
+    impl Player {
+        pub(super) const fn new(playing: &'static AtomicBool) -> Self {
+            Self {
+                current: Mutex::new((0, None)),
+                playing,
+            }
+        }
+
+        fn lock(&self) -> std::sync::MutexGuard<'_, (u64, Option<Child>)> {
+            self.current
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
+        pub(super) fn play(
+            &'static self,
+            path: &Path,
+            programs: &[(&str, &[&str])],
+        ) -> Result<(), AudioRecorderError> {
+            self.stop();
+            let child = spawn_first(programs, path)
+                .map_err(|e| io_error("Nie udało się uruchomić odtwarzacza audio", &e))?;
+            let mut current = self.lock();
+            current.0 += 1;
+            current.1 = Some(child);
+            let generation = current.0;
+            self.playing.store(true, Ordering::SeqCst);
+            drop(current);
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(POLL * 5);
+                    let mut current = self.lock();
+                    if current.0 != generation {
+                        return;
+                    }
+                    let running = current
+                        .1
+                        .as_mut()
+                        .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+                    if !running {
+                        current.1 = None;
+                        self.playing.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                }
+            });
+            Ok(())
+        }
+
+        pub(super) fn stop(&self) {
+            let mut current = self.lock();
+            current.0 += 1;
+            if let Some(mut child) = current.1.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            self.playing.store(false, Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// „Program nagrywający”: kończy plik dopiero po `SIGINT`, jak `arecord`.
+        const RECORDER: &str = r#"rm -f "$0"; printf 'RIFF' > "$0"
+            trap 'printf "%060d" 7 >> "$0"; exit 1' INT
+            while :; do sleep 0.02; done"#;
+
+        fn entries(dir: &Path) -> Vec<PathBuf> {
+            std::fs::read_dir(dir)
+                .map(|read| read.map(|e| e.unwrap().path()).collect())
+                .unwrap_or_default()
+        }
+
+        fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !ready() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(POLL);
+            }
+        }
+
+        #[test]
+        fn f_high_11_recording_is_private_and_finished_by_the_recorder() {
+            let root = tempfile::tempdir().unwrap();
+            let private = root.path().join(TEMP_SUBDIR);
+            let programs: &[(&str, &[&str])] =
+                &[("splog-no-such-recorder", &[]), ("sh", &["-c", RECORDER])];
+            let recording = Recording::start(root.path(), programs).unwrap();
+            let temp = recording.temp.clone();
+            assert_eq!(temp.parent(), Some(private.as_path()));
+            let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&private), 0o700);
+            wait_for("the recorder starts", || {
+                std::fs::read(&temp).is_ok_and(|data| data == b"RIFF")
+            });
+
+            let output = root.path().join("f1.wav");
+            recording.save(&output).unwrap();
+            let saved = std::fs::read(&output).unwrap();
+            assert_eq!(saved.len(), 64, "the header was completed after SIGINT");
+            assert_eq!(mode(&output), 0o600);
+            assert_eq!(entries(&private), [] as [PathBuf; 0]);
+
+            // Nieudany zapis nie kasuje nagrania.
+            let kept = Recording::start(root.path(), programs).unwrap();
+            let kept_temp = kept.temp.clone();
+            wait_for("the recorder starts", || {
+                std::fs::read(&kept_temp).is_ok_and(|data| data == b"RIFF")
+            });
+            let missing = root.path().join("missing").join("f2.wav");
+            let error = kept.save(&missing).unwrap_err().to_string();
+            assert!(error.contains(&kept_temp.display().to_string()), "{error}");
+            assert_eq!(std::fs::read(&kept_temp).unwrap().len(), 64);
+            std::fs::remove_file(&kept_temp).unwrap();
+
+            // Kolejne nagranie ma inną nazwę.
+            let other = Recording::start(root.path(), programs).unwrap();
+            assert_ne!(other.temp, temp);
+            other.discard();
+            assert_eq!(entries(&private), [] as [PathBuf; 0]);
+        }
+
+        #[test]
+        fn f_high_11_reserved_file_is_new_and_readable_only_by_the_user() {
+            let root = tempfile::tempdir().unwrap();
+            let path = reserve_temp_file(root.path()).unwrap();
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            // Podstawione dowiązanie zamiast katalogu.
+            let trap = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(root.path(), trap.path().join(TEMP_SUBDIR)).unwrap();
+            assert!(reserve_temp_file(trap.path()).is_err());
+        }
+
+        #[test]
+        fn f_high_11_a_failed_recording_is_an_error() {
+            let root = tempfile::tempdir().unwrap();
+            let output = root.path().join("f1.wav");
+            // Brak urządzenia: plik usunięty, pusty albo sam nagłówek.
+            for script in ["rm -f \"$0\"", "true", "printf '%044d' 0 > \"$0\"; exit 1"] {
+                let recording = Recording::start(root.path(), &[("sh", &["-c", script])]).unwrap();
+                let result = recording.save(&output);
+                assert!(matches!(result, Err(AudioRecorderError::Io(_))), "{script}");
+                assert!(!output.exists(), "{script}");
+            }
+            let none = Recording::start(root.path(), &[("splog-no-such-recorder", &[])]);
+            assert!(none.is_err());
+            assert_eq!(entries(&root.path().join(TEMP_SUBDIR)), [] as [PathBuf; 0]);
+        }
+
+        #[test]
+        fn f_high_11_a_recorder_that_ignores_the_signal_is_killed() {
+            let root = tempfile::tempdir().unwrap();
+            let script = "trap '' INT; while :; do sleep 0.02; done";
+            let recording = Recording::start(root.path(), &[("sh", &["-c", script])]).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            let started = Instant::now();
+            recording.discard();
+            assert!(started.elapsed() < FINISH_LIMIT + Duration::from_secs(3));
+        }
+
+        #[test]
+        fn f_high_11_finished_playback_is_reaped() {
+            static PLAYING: AtomicBool = AtomicBool::new(false);
+            static PLAYER: Player = Player::new(&PLAYING);
+            let path = Path::new("x.wav");
+            PLAYER.play(path, &[("sh", &["-c", "true"])]).unwrap();
+            let pid = PLAYER.lock().1.as_ref().map(Child::id);
+            wait_for("the flag is cleared", || !PLAYING.load(Ordering::SeqCst));
+            assert!(PLAYER.lock().1.is_none());
+            if let Some(pid) = pid {
+                assert!(
+                    !Path::new(&format!("/proc/{pid}")).exists(),
+                    "no zombie process"
+                );
+            }
+
+            // Zatrzymanie i nowe odtwarzanie: wątek starego nie zeruje flagi nowego.
+            let long: &[(&str, &[&str])] = &[("sh", &["-c", "exec sleep 30"])];
+            PLAYER.play(path, long).unwrap();
+            PLAYER.play(path, long).unwrap();
+            std::thread::sleep(POLL * 12);
+            assert!(PLAYING.load(Ordering::SeqCst));
+            PLAYER.stop();
+            assert!(!PLAYING.load(Ordering::SeqCst));
+            assert!(PLAYER.lock().1.is_none());
+        }
+    }
+}
+
+/// Ścieżka w poleceniu MCI (Windows). Cudzysłów kończyłby argument, a znak nowej linii albo
+/// `NUL` polecenie, więc taka ścieżka jest odrzucana (`10B.1g`, `F-HIGH-11`).
+#[cfg(any(target_os = "windows", test))]
+fn mci_path(path: &Path) -> Result<String, AudioRecorderError> {
+    let text = path.to_string_lossy().replace('\\', "/");
+    if text.contains(['"', '\r', '\n', '\0']) {
+        return Err(AudioRecorderError::InvalidMciCommand);
+    }
+    Ok(text)
+}
 
 pub struct AudioRecorder;
 
@@ -56,7 +420,7 @@ impl AudioRecorder {
     #[cfg(target_os = "windows")]
     fn send_mci_cmd(cmd: &str) -> Result<(), AudioRecorderError> {
         use std::os::windows::ffi::OsStrExt;
-        if cmd.contains('\0') {
+        if cmd.contains(['\0', '\r', '\n']) {
             return Err(AudioRecorderError::InvalidMciCommand);
         }
         let wide: Vec<u16> = std::ffi::OsStr::new(cmd)
@@ -71,8 +435,9 @@ impl AudioRecorder {
         }
     }
 
-    /// Rozpoczyna nagrywanie audio z karty dźwiękowej
-    pub fn start_recording() -> Result<(), AudioRecorderError> {
+    /// Rozpoczyna nagrywanie audio z karty dźwiękowej. `dir` to katalog nagrań użytkownika, w
+    /// którym powstaje plik tymczasowy (Windows nagrywa do pamięci).
+    pub fn start_recording(dir: &Path) -> Result<(), AudioRecorderError> {
         if IS_RECORDING.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -81,6 +446,7 @@ impl AudioRecorder {
 
         #[cfg(target_os = "windows")]
         {
+            let _ = dir;
             Self::send_mci_cmd("close splog_rec").ok();
             Self::send_mci_cmd("open new type waveaudio alias splog_rec")?;
             if let Err(e) = Self::send_mci_cmd("record splog_rec") {
@@ -93,38 +459,19 @@ impl AudioRecorder {
 
         #[cfg(not(target_os = "windows"))]
         {
-            let temp_file =
-                std::env::temp_dir().join(format!("splog_rec_{}.wav", std::process::id()));
-            let child = std::process::Command::new("arecord")
-                .args(["-f", "cd", "-t", "wav"])
-                .arg(&temp_file)
-                .spawn()
-                .or_else(|_| {
-                    std::process::Command::new("pw-record")
-                        .arg(&temp_file)
-                        .spawn()
-                });
-
-            match child {
-                Ok(c) => {
-                    if let Ok(mut guard) = LINUX_REC_CHILD.lock() {
-                        *guard = Some(c);
-                    }
-                    if let Ok(mut guard) = LINUX_TEMP_FILE.lock() {
-                        *guard = Some(temp_file);
-                    }
-                    IS_RECORDING.store(true, Ordering::SeqCst);
-                    Ok(())
-                }
-                Err(e) => {
-                    log::warn!(
-                        "Brak 'arecord' lub 'pw-record' w systemie Linux. Nagrywanie niedostępne: {e}"
-                    );
-                    Err(AudioRecorderError::Io(format!(
-                        "Nie udało się uruchomić nagrywania: {e}"
-                    )))
-                }
-            }
+            let recording = process::Recording::start(
+                dir,
+                &[
+                    ("arecord", &["-q", "-f", "cd", "-t", "wav"]),
+                    ("pw-record", &[]),
+                ],
+            )
+            .inspect_err(|e| log::warn!("audio recording is not available: {e}"))?;
+            *RECORDING
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(recording);
+            IS_RECORDING.store(true, Ordering::SeqCst);
+            Ok(())
         }
     }
 
@@ -140,7 +487,7 @@ impl AudioRecorder {
 
         #[cfg(target_os = "windows")]
         {
-            let abs_path = output_path.to_string_lossy().replace('\\', "/");
+            let abs_path = mci_path(output_path)?;
             let save_cmd = format!("save splog_rec \"{abs_path}\"");
 
             let save_res = Self::send_mci_cmd(&save_cmd);
@@ -157,21 +504,14 @@ impl AudioRecorder {
 
         #[cfg(not(target_os = "windows"))]
         {
-            if let Some(mut child) = LINUX_REC_CHILD.lock().ok().and_then(|mut g| g.take()) {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            IS_RECORDING.store(false, Ordering::SeqCst);
-            if let Some(temp) = LINUX_TEMP_FILE
+            let recording = RECORDING
                 .lock()
-                .ok()
-                .and_then(|mut g| g.take())
-                .filter(|t| t.exists())
-            {
-                std::fs::copy(&temp, output_path)
-                    .map_err(|e| AudioRecorderError::Io(format!("Błąd zapisu pliku WAV: {e}")))?;
-                let _ = std::fs::remove_file(temp);
-            }
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            IS_RECORDING.store(false, Ordering::SeqCst);
+            recording
+                .ok_or(AudioRecorderError::NotRecording)?
+                .save(output_path)?;
             info!(
                 "Pomyślnie zapisano nagranie łączności do: {}",
                 output_path.display()
@@ -186,7 +526,7 @@ impl AudioRecorder {
 
         #[cfg(target_os = "windows")]
         {
-            let abs_path = file_path.to_string_lossy().replace('\\', "/");
+            let abs_path = mci_path(file_path)?;
             let open_cmd = format!("open \"{abs_path}\" type waveaudio alias splog_play");
             Self::send_mci_cmd(&open_cmd)?;
             if let Err(e) = Self::send_mci_cmd("play splog_play") {
@@ -199,21 +539,7 @@ impl AudioRecorder {
 
         #[cfg(not(target_os = "windows"))]
         {
-            let path = file_path.to_path_buf();
-            let child = std::process::Command::new("aplay")
-                .arg(&path)
-                .spawn()
-                .or_else(|_| std::process::Command::new("pw-play").arg(&path).spawn())
-                .map_err(|e| {
-                    AudioRecorderError::Io(format!(
-                        "Nie udało się uruchomić odtwarzacza audio: {e}"
-                    ))
-                })?;
-            if let Ok(mut guard) = LINUX_PLAY_CHILD.lock() {
-                *guard = Some(child);
-            }
-            IS_PLAYING.store(true, Ordering::SeqCst);
-            Ok(())
+            PLAYER.play(file_path, &[("aplay", &["-q"]), ("pw-play", &[])])
         }
     }
 
@@ -227,10 +553,7 @@ impl AudioRecorder {
 
         #[cfg(not(target_os = "windows"))]
         {
-            if let Some(mut child) = LINUX_PLAY_CHILD.lock().ok().and_then(|mut g| g.take()) {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
+            PLAYER.stop();
         }
 
         IS_PLAYING.store(false, Ordering::SeqCst);
@@ -251,17 +574,12 @@ impl AudioRecorder {
 
         #[cfg(not(target_os = "windows"))]
         {
-            if let Some(mut child) = LINUX_REC_CHILD.lock().ok().and_then(|mut g| g.take()) {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            if let Some(temp) = LINUX_TEMP_FILE
+            let recording = RECORDING
                 .lock()
-                .ok()
-                .and_then(|mut g| g.take())
-                .filter(|t| t.exists())
-            {
-                let _ = std::fs::remove_file(temp);
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(recording) = recording {
+                recording.discard();
             }
         }
 
@@ -523,5 +841,23 @@ mod tests {
         let session = MockAudioRecorderSession::new();
         assert!(!session.is_active());
         assert!(!AudioRecorder::is_recording());
+    }
+
+    /// `10B.1g` (`F-HIGH-11`): ścieżka nie może zakończyć argumentu ani polecenia MCI.
+    #[test]
+    fn f_high_11_mci_paths_cannot_carry_a_second_command() {
+        assert_eq!(
+            mci_path(Path::new(r"C:\Users\Jan Nowak\f1.wav")).unwrap(),
+            "C:/Users/Jan Nowak/f1.wav"
+        );
+        for bad in ["a\" alias x", "a\r\nclose all", "a\nb", "a\0b"] {
+            assert!(
+                matches!(
+                    mci_path(Path::new(bad)),
+                    Err(AudioRecorderError::InvalidMciCommand)
+                ),
+                "{bad:?}"
+            );
+        }
     }
 }

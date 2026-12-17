@@ -532,7 +532,8 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         )
         .on_hover_text(tr(key::QSO_START_RECORDING_TOOLTIP, lang))
         .clicked()
-            && let Err(e) = crate::media::audio_recorder::AudioRecorder::start_recording()
+            && let Err(e) =
+                crate::media::audio_recorder::AudioRecorder::start_recording(&app.recordings_dir())
         {
             log::warn!("Failed to start audio recording: {e}");
             app.gui

@@ -1286,6 +1286,8 @@
 "voice.blocked_no_focus": "Voice keyer: la ventana no tiene foco — transmisión en pausa",
   "voice.blocked_ime": "Voice keyer: composición IME en curso — transmisión en pausa",
   "voice.blocked_modal": "Voice keyer: hay una ventana modal abierta — transmisión en pausa",
+  "voice.blocked_busy": "Voice keyer: ya se está transmitiendo un mensaje",
+  "voice.blocked_no_rig": "Voice keyer: no hay equipo para PTT — no se transmitió nada",
   "market.installed_success": "Plugin \"{id}\" instalado: motor recargado.",
   "market.window_title": "🛒 Mercado de plugins",
   "market.refresh": "🔄 Actualizar catálogo",

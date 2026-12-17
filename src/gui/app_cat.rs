@@ -165,9 +165,19 @@ impl SpLogApp {
     }
 
     /// Projekcja stanu `TxArbiter` na stan istotny dla decyzji PTT.
+    ///
+    /// `10B.1g` (`F-HIGH-07`): w trakcie żądania PTT ON hub jest zablokowany i migawka pokazuje
+    /// jeszcze `Idle`; takie żądanie to `Requesting`, więc można je odwołać (PTT OFF, utrata
+    /// fokusu), a drugie PTT ON jest odrzucane.
     #[must_use]
     pub fn ptt_transmit_state(&self) -> crate::gui::ptt_input::PttTransmitState {
-        crate::gui::ptt_input::project_tx_state(&self.cat.runtime.snapshot().tx_state)
+        use crate::gui::ptt_input::PttTransmitState;
+        // Licznik przed migawką: żądanie zakończone pomiędzy odczytami ma już wynik w migawce.
+        let pending = self.cat.runtime.tx_request_in_flight();
+        match crate::gui::ptt_input::project_tx_state(&self.cat.runtime.snapshot().tx_state) {
+            PttTransmitState::Idle if pending => PttTransmitState::Requesting,
+            state => state,
+        }
     }
 
     /// Zapisuje jawny wynik dispatchera i sygnalizuje odmowę użytkownikowi.
@@ -191,9 +201,14 @@ impl SpLogApp {
     /// Próbuje wykonać kontrolowane zwolnienie PTT po utracie fokusu okna (F-17).
     ///
     /// Wywoływane raz na klatkę. Emituje **dokładnie jedną** intencję OFF na przejście
-    /// „fokus → brak fokusu” i tylko wtedy, gdy arbiter potwierdza lokalne nadawanie.
+    /// „fokus → brak fokusu” i tylko wtedy, gdy nadajnik może być włączony. Zatrzymuje też
+    /// nadawanie Voice Keyera, dopóki okno nie ma fokusu albo otwarte jest okno modalne
+    /// (`10B.1g`, `F-HIGH-07`).
     pub fn release_ptt_on_focus_loss(&mut self) {
         let focused = self.ptt.gates.window_focused;
+        if (!focused || self.ptt.gates.modal_open) && self.voice_keyer.tx.is_gated_active() {
+            self.stop_voice_keyer();
+        }
         let tx_state = self.ptt_transmit_state();
         if self.ptt.focus_release.observe(focused, tx_state).is_some() {
             let _ = self.dispatch_ptt(
@@ -201,6 +216,12 @@ impl SpLogApp {
                 crate::gui::ptt_input::PttIntent::RequestOff,
             );
         }
+    }
+
+    /// Zatrzymuje nadawanie i odtwarzanie Voice Keyera (przycisk STOP, utrata fokusu, modal).
+    pub fn stop_voice_keyer(&self) {
+        self.voice_keyer.tx.request_stop();
+        crate::media::voice_keyer::request_stop();
     }
 
     pub fn stop_rotor(&mut self) {
@@ -351,6 +372,7 @@ impl SpLogApp {
     }
 
     pub fn set_vfo_frequency(&mut self, freq_hz: u64) {
+        let freq_hz = freq_hz.min(MAX_VFO_HZ);
         self.mirror_vfo_frequency(freq_hz);
         self.cat.runtime.set_frequency(freq_hz);
     }
@@ -370,8 +392,8 @@ impl SpLogApp {
     }
 
     pub fn step_vfo(&mut self, step_hz: i64) {
-        let current = self.cat.rig_state.frequency_hz as i64;
-        let next = (current + step_hz).max(100_000) as u64;
+        let current = self.cat.rig_state.frequency_hz.min(MAX_VFO_HZ);
+        let next = current.saturating_add_signed(step_hz).max(100_000);
         self.set_vfo_frequency(next);
     }
 
@@ -594,6 +616,9 @@ fn rigctld_auto_start_rig(
         _ => None,
     })
 }
+
+/// Najwyższa częstotliwość VFO przyjmowana z interfejsu: 300 GHz (`10B.1g`, `F-MED-09`).
+pub(crate) const MAX_VFO_HZ: u64 = 300_000_000_000;
 
 /// Produkcyjny kanał nadawczy GUI → `TxArbiter` (F-17).
 ///

@@ -195,6 +195,18 @@ pub enum ModalPolicy {
     BlockWhenAnyModal,
 }
 
+/// Globalne skróty działające także przy otwartym oknie modalnym (`10B.1g`, `F-HIGH-09`):
+/// pełny ekran, wyjście, paleta poleceń oraz okna pomocy (tylko do odczytu; ten sam klawisz je
+/// zamyka). `Esc` ma własny kontekst `ModalDialog`. Każdy inny skrót globalny jest blokowany:
+/// zmienia dane lub widok schowany za oknem albo otwiera nad nim następne.
+pub const MODAL_SAFE_ACTIONS: &[AppAction] = &[
+    AppAction::ToggleFullscreen,
+    AppAction::QuitApp,
+    AppAction::OpenCommandPalette,
+    AppAction::ToggleShortcutsHelp,
+    AppAction::OpenManual,
+];
+
 /// Bramki wejściowe wymagane przez skróty wysokiego ryzyka (F-17).
 ///
 /// Wszystkie pola są wyliczane raz na klatkę z wiarygodnego API egui 0.36.2
@@ -355,6 +367,13 @@ impl ShortcutRegistry {
     pub fn new_standard() -> Self {
         let mut r = Self::new();
         r.register_canonical_shortcuts();
+        for binding in &mut r.bindings {
+            if binding.context == ShortcutContext::Global
+                && !MODAL_SAFE_ACTIONS.contains(&binding.action)
+            {
+                binding.modal_policy = ModalPolicy::BlockWhenAnyModal;
+            }
+        }
         r
     }
 
@@ -1407,6 +1426,22 @@ mod tests {
             ConflictPolicy::AllowInTextEditing,
             "PttOff must work while a text field has focus"
         );
+    }
+
+    #[test]
+    fn f_high_09_every_global_shortcut_outside_the_safe_list_is_blocked_by_a_modal() {
+        let registry = ShortcutRegistry::default();
+        let allowed: std::collections::HashSet<AppAction> = registry
+            .bindings()
+            .iter()
+            .filter(|b| b.enabled && b.context == ShortcutContext::Global)
+            .filter(|b| b.modal_policy == ModalPolicy::Allow)
+            .map(|b| b.action)
+            .collect();
+        assert_eq!(allowed, MODAL_SAFE_ACTIONS.iter().copied().collect());
+        for mutating in [AppAction::SaveQso, AppAction::WipeQso, AppAction::Undo] {
+            assert!(!MODAL_SAFE_ACTIONS.contains(&mutating));
+        }
     }
 
     #[test]

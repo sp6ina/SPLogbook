@@ -12829,3 +12829,359 @@ async fn d_10e_cat_frequency_counts_only_after_a_real_reading() {
     assert_eq!(app.cat.rig_state.frequency_hz, 14_025_000);
     assert_eq!(d_10e_saved(&mut app, "NR"), None);
 }
+
+// ======================================================================================
+// `10B.1g`: blokery GUI z pełnego audytu
+// ======================================================================================
+
+/// `F-HIGH-06`: uszkodzona data o długości 8 bajtów ze znakiem wielobajtowym nie kończy
+/// programu paniką przy wyszukiwaniu w dyplomach.
+#[test]
+fn f_high_06_award_search_survives_a_damaged_date() {
+    let mut app = qso_form_test_app();
+    for (call, date) in [("DL1ABC", "2026—1"), ("K1ABC", "20261217")] {
+        let mut q = QsoRecord::new(call, "20m", "CW");
+        q.qso_date = date.to_string();
+        q.journal_id = Some(app.active_journal.id.clone());
+        app.services.log_db.lock().unwrap().insert_qso(&q).unwrap();
+    }
+    app.reload_qsos();
+    assert!(app.settle_log(SETTLE));
+    let found = |query: &str| crate::gui::awards_matrix::other_search_ids(&app, query).len();
+    assert_eq!(found("2026"), 2);
+    assert_eq!(found("2026-12"), 1, "the dashed form of a good date");
+}
+
+fn f_palette_frame(app: &mut SpLogApp, ui: &mut egui::Ui) {
+    app.handle_input_and_shortcuts(ui.ctx());
+    crate::gui::command_palette::render_command_palette(app, ui.ctx());
+}
+
+/// `F-HIGH-08`: PTT ON i PTT OFF wybrane w palecie nie są odrzucane z powodu samej palety;
+/// inne otwarte okno modalne nadal je blokuje.
+#[test]
+fn f_high_08_ptt_commands_of_the_palette_pass_the_modal_gate() {
+    use crate::core::i18n::{key, tr};
+    use crate::gui::ptt_input::PttDispatchOutcome as Outcome;
+    for command in [key::CMD_PTT_ON, key::CMD_PTT_OFF] {
+        for other_modal in [false, true] {
+            let mut app = qso_form_test_app();
+            let lang = app.gui.appearance.language;
+            app.gui.dialogs.journal_dialog.is_open = other_modal;
+            app.gui.chrome.open_command_palette();
+            app.gui.chrome.command_palette_query = tr(command, lang).to_string();
+            let ctx = egui::Context::default();
+            s17g_warm_up(&ctx, &mut app, &mut f_palette_frame);
+            s17g_frame(
+                &ctx,
+                &mut app,
+                s17g_key_tap(egui::Key::Enter, egui::Modifiers::NONE),
+                &mut f_palette_frame,
+            );
+            let outcome = app.ptt.last_outcome.expect("the command was dispatched");
+            assert_eq!(
+                outcome == Outcome::IgnoredModalOpen,
+                other_modal,
+                "{}: {outcome:?}",
+                command.as_str()
+            );
+            assert!(!matches!(
+                outcome,
+                Outcome::IgnoredTextEditing | Outcome::IgnoredWindowUnfocused
+            ));
+            assert!(!app.gui.chrome.show_command_palette);
+        }
+    }
+}
+
+/// `F-HIGH-09`: za oknem modalnym, także za blokującym oknem błędu bazy, globalne skróty nie
+/// zmieniają formularza, nie otwierają okien i nie przełączają paneli.
+#[test]
+fn f_high_09_global_shortcuts_do_not_act_behind_a_modal() {
+    use egui::{Key, Modifiers};
+    let reopen_failed = |a: &mut SpLogApp| {
+        a.runtime.backup.storage = crate::gui::state::runtime::LogStorage::ReopenFailed {
+            error: "disk".to_string(),
+        };
+    };
+    let journal = |a: &mut SpLogApp| a.gui.dialogs.journal_dialog.is_open = true;
+    let opens: [(&str, &dyn Fn(&mut SpLogApp)); 2] =
+        [("storage", &reopen_failed), ("journal", &journal)];
+    for (name, open) in opens {
+        let mut app = qso_form_test_app();
+        app.entry.callsign = "SP6INA".to_string();
+        open(&mut app);
+        let ctx = egui::Context::default();
+        let mut draw =
+            |app: &mut SpLogApp, ui: &mut egui::Ui| app.handle_input_and_shortcuts(ui.ctx());
+        let tiles = |a: &SpLogApp| {
+            (
+                a.views.panel_cluster.visible,
+                a.views.panel_bandmap.visible,
+                a.views.panel_world_map.visible,
+                a.config.theme_preset.clone(),
+            )
+        };
+        let before = tiles(&app);
+        let ctrl = Modifiers::COMMAND;
+        for (key, modifiers) in [
+            (Key::F2, Modifiers::NONE),
+            (Key::F3, Modifiers::NONE),
+            (Key::F4, Modifiers::NONE),
+            (Key::F5, Modifiers::NONE),
+            (Key::F6, Modifiers::NONE),
+            (Key::F8, Modifiers::NONE),
+            (Key::L, ctrl),
+            (Key::N, ctrl),
+            (Key::F, ctrl),
+            (Key::S, ctrl),
+            (Key::S, ctrl.plus(Modifiers::SHIFT)),
+            (Key::Z, ctrl),
+            (Key::Y, ctrl),
+            (Key::E, ctrl),
+            (Key::D, ctrl),
+            (Key::B, ctrl),
+            (Key::M, ctrl),
+            (Key::K, ctrl),
+            (Key::P, ctrl),
+            (Key::T, ctrl),
+        ] {
+            s17g_frame(&ctx, &mut app, s17g_key_tap(key, modifiers), &mut draw);
+            assert_eq!(app.entry.callsign, "SP6INA", "{name}: {key:?}");
+        }
+        assert_eq!(tiles(&app), before, "{name}");
+        let dialogs = &app.gui.dialogs;
+        assert!(!dialogs.send_spot_dialog.is_open, "{name}");
+        assert!(!dialogs.advanced_filter_dialog.is_open, "{name}");
+        assert!(!dialogs.csv_export_dialog.is_open, "{name}");
+        assert!(!dialogs.cw_terminal_dialog.is_open, "{name}");
+        assert!(!app.voice_keyer.show_window, "{name}");
+        assert!(!app.gui.windows.show_station_profiles_window, "{name}");
+        assert!(!app.views.panel(crate::gui::state::Tile::Statistics).visible);
+
+        // Jawna lista bezpieczna działa dalej.
+        s17g_frame(
+            &ctx,
+            &mut app,
+            s17g_key_tap(Key::F11, Modifiers::NONE),
+            &mut draw,
+        );
+        assert!(app.gui.appearance.is_fullscreen, "{name}: F11");
+        // Paleta uruchamia dowolne polecenia, więc nie otwiera się nad błędem bazy.
+        s17g_frame(
+            &ctx,
+            &mut app,
+            s17g_key_tap(Key::P, ctrl.plus(Modifiers::SHIFT)),
+            &mut draw,
+        );
+        assert_eq!(app.gui.chrome.show_command_palette, name == "journal");
+    }
+
+    // Bez okna modalnego skrót działa.
+    let mut app = qso_form_test_app();
+    app.entry.callsign = "SP6INA".to_string();
+    let ctx = egui::Context::default();
+    let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| app.handle_input_and_shortcuts(ui.ctx());
+    s17g_frame(
+        &ctx,
+        &mut app,
+        s17g_key_tap(egui::Key::F3, egui::Modifiers::NONE),
+        &mut draw,
+    );
+    assert_eq!(app.entry.callsign, "");
+}
+
+/// `F-MED-07`: zamknięcie terminala CW z otwartym ostrzeżeniem D-02 nie zostawia ukrytej
+/// bramki modalnej.
+#[test]
+fn f_med_07_closing_the_cw_terminal_clears_the_hidden_modal_gate() {
+    let mut app = qso_form_test_app();
+    let ctx = egui::Context::default();
+    let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| app.render_dialogs(ui.ctx());
+    app.gui.dialogs.cw_terminal_dialog.is_open = true;
+    app.gui.dialogs.cw_terminal_dialog.standalone_confirm_open = true;
+    s17g_frame(&ctx, &mut app, Vec::new(), &mut draw);
+    assert!(app.any_modal_open());
+    // Przycisk paska narzędzi i Ctrl+K zmieniają tylko tę flagę.
+    app.gui.dialogs.cw_terminal_dialog.is_open = false;
+    s17g_frame(&ctx, &mut app, Vec::new(), &mut draw);
+    assert!(!app.any_modal_open());
+}
+
+/// `F-MED-08`: pole nazwy strony dostaje fokus raz, więc `Tab` prowadzi do przycisków.
+#[test]
+fn f_med_08_tab_leaves_the_page_name_field() {
+    let mut app = qso_form_test_app();
+    app.rebuild_dock_state_from_panels();
+    app.add_workspace_page();
+    app.start_page_rename(0);
+    let ctx = egui::Context::default();
+    let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| app.render_page_rename_dialog(ui.ctx());
+    s17g_warm_up(&ctx, &mut app, &mut draw);
+    let field = ctx.memory(egui::Memory::focused);
+    assert!(field.is_some(), "the field has the focus at first");
+    s17g_frame(
+        &ctx,
+        &mut app,
+        s17g_key_tap(egui::Key::Tab, egui::Modifiers::NONE),
+        &mut draw,
+    );
+    s17g_warm_up(&ctx, &mut app, &mut draw);
+    let after = ctx.memory(egui::Memory::focused);
+    assert!(after.is_some() && after != field, "{field:?} -> {after:?}");
+    assert!(app.gui.workspace.page_rename.is_some());
+}
+
+/// `F-MED-09`: częstotliwość spoza zakresu nie trafia do VFO, a skrajny odczyt z radia nie
+/// przepełnia obliczeń SPLIT.
+#[test]
+fn f_med_09_vfo_entry_and_split_stay_in_range() {
+    let tokio = tokio::runtime::Runtime::new().unwrap();
+    let _guard = tokio.enter();
+    for (typed, expected) in [
+        ("inf", None),
+        ("NaN", None),
+        ("1e25", None),
+        ("0.5", None),
+        ("300000001", None),
+        ("-7000", None),
+        ("7030,5", Some(7_030_500)),
+        ("300000000", Some(300_000_000_000)),
+    ] {
+        let mut app = qso_form_test_app();
+        app.cat.set_known_frequency(14_000_000);
+        app.cat.vfo_split = true;
+        let ctx = egui::Context::default();
+        let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| {
+            crate::gui::vfo_panel::render_vfo_body(app, ui);
+        };
+        s17g_warm_up(&ctx, &mut app, &mut draw);
+        let edit = egui::Id::new("vfo_freq_khz_input");
+        ctx.memory_mut(|m| m.request_focus(edit));
+        s17g_frame(&ctx, &mut app, Vec::new(), &mut draw);
+        ctx.data_mut(|d| d.insert_temp(edit, typed.to_string()));
+        s17g_frame(
+            &ctx,
+            &mut app,
+            s17g_key_tap(egui::Key::Enter, egui::Modifiers::NONE),
+            &mut draw,
+        );
+        s17g_warm_up(&ctx, &mut app, &mut draw);
+        assert_eq!(
+            app.cat.rig_state.frequency_hz,
+            expected.unwrap_or(14_000_000),
+            "{typed}"
+        );
+    }
+
+    let mut app = qso_form_test_app();
+    app.cat.rig_state.frequency_hz = u64::MAX;
+    app.cat.vfo_split = true;
+    app.cat.vfo.split_offset_khz = 5.0;
+    let ctx = egui::Context::default();
+    let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| {
+        crate::gui::vfo_panel::render_vfo_body(app, ui);
+    };
+    s17g_warm_up(&ctx, &mut app, &mut draw);
+    for label in ["+1k", "+5k"] {
+        s17g_click_text(&ctx, &mut app, label, 0, &mut draw);
+    }
+    app.step_vfo(1_000);
+    assert_eq!(app.cat.rig_state.frequency_hz, 300_000_000_000);
+    app.set_vfo_frequency(u64::MAX);
+    assert_eq!(app.cat.rig_state.frequency_hz, 300_000_000_000);
+}
+
+/// `F-HIGH-07`: utrata fokusu okna i otwarcie okna modalnego zatrzymują nadawanie Voice
+/// Keyera; odtwarzanie bez PTT działa dalej.
+#[test]
+fn f_high_07_focus_loss_and_modals_stop_the_voice_keyer() {
+    for (gated, focused, modal, stopped) in [
+        (true, true, false, false),
+        (true, false, false, true),
+        (true, true, true, true),
+        (false, false, true, false),
+    ] {
+        let mut app = qso_form_test_app();
+        let task = app.voice_keyer.tx.begin(gated).unwrap();
+        app.gui.dialogs.journal_dialog.is_open = modal;
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            focused,
+            ..s17g_input(Vec::new())
+        };
+        let mut output = ctx.run_ui(input, |ui| app.handle_input_and_shortcuts(ui.ctx()));
+        output.textures_delta.clear();
+        assert_eq!(
+            task.stop_requested(),
+            stopped,
+            "gated {gated}, focused {focused}, modal {modal}"
+        );
+    }
+}
+
+/// `F-HIGH-07`: drugie kliknięcie `TX` i brak radia dla PTT dają komunikat i nie uruchamiają
+/// nadawania.
+#[test]
+fn f_high_07_voice_keyer_reports_a_second_task_and_a_missing_rig() {
+    use crate::core::i18n::{key, tr};
+    let message = crate::core::station::VoiceKeyerMessage {
+        enabled: true,
+        ptt: true,
+        ..Default::default()
+    };
+    for (connected, busy, expected) in [
+        (true, false, key::VOICE_BLOCKED_NO_RIG),
+        (false, true, key::VOICE_BLOCKED_BUSY),
+    ] {
+        let mut app = qso_form_test_app();
+        app.cat.connected = connected;
+        app.ptt.gates = crate::gui::shortcuts::ShortcutGates {
+            window_focused: true,
+            ..Default::default()
+        };
+        let running = busy.then(|| app.voice_keyer.tx.begin(true).unwrap());
+        // Poza środowiskiem Tokio: uruchomienie zadania zakończyłoby test paniką.
+        crate::gui::voice_keyer::transmit_message(&message, &mut app);
+        let shown = tr(expected, app.gui.appearance.language);
+        assert!(
+            app.gui.chrome.toasts.iter().any(|t| t.message == shown),
+            "{shown}"
+        );
+        drop(running);
+        assert!(app.voice_keyer.tx.begin(true).is_some(), "the slot is free");
+    }
+}
+
+/// `F-HIGH-07`: żądanie PTT ON czekające na radio jest widoczne jako `Requesting`, choć
+/// migawka huba pokazuje `Idle`, więc utrata fokusu wysyła PTT OFF.
+#[test]
+fn f_high_07_focus_loss_during_a_pending_ptt_request_sends_ptt_off() {
+    use crate::gui::ptt_input::{PttDispatchOutcome, PttTransmitState};
+    let mut app = qso_form_test_app();
+    let frame = |app: &mut SpLogApp, focused: bool| {
+        let input = egui::RawInput {
+            focused,
+            ..s17g_input(Vec::new())
+        };
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(input, |ui| app.handle_input_and_shortcuts(ui.ctx()));
+        output.textures_delta.clear();
+    };
+    frame(&mut app, true);
+    assert_eq!(app.ptt_transmit_state(), PttTransmitState::Idle);
+    let pending = app.cat.runtime.hold_pending_tx_request();
+    assert_eq!(app.ptt_transmit_state(), PttTransmitState::Requesting);
+    frame(&mut app, false);
+    // Bez skonfigurowanego radia kanał zgłasza jego brak: PTT OFF zostało zażądane.
+    assert!(
+        matches!(
+            app.ptt.last_outcome,
+            Some(PttDispatchOutcome::RequestedOff | PttDispatchOutcome::Failed(_))
+        ),
+        "{:?}",
+        app.ptt.last_outcome
+    );
+    drop(pending);
+    assert_eq!(app.ptt_transmit_state(), PttTransmitState::Idle);
+}

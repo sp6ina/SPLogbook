@@ -343,8 +343,9 @@ impl PttImeTracker {
 /// Strażnik kontrolowanego zwolnienia PTT po utracie fokusu okna (F-17).
 ///
 /// Emituje **dokładnie jedną** intencję [`PttIntent::RequestOff`] na przejście
-/// „okno miało fokus → okno utraciło fokus”, i tylko wtedy, gdy arbiter potwierdza lokalne
-/// nadawanie. Brak ponowień, brak czasu ściennego, brak zależności od zdarzenia key-up.
+/// „okno miało fokus → okno utraciło fokus”, i tylko wtedy, gdy nadajnik może być włączony:
+/// przy potwierdzonym nadawaniu, żądaniu w toku i stanie nieznanym (`10B.1g`, `F-HIGH-07`).
+/// Brak ponowień, brak czasu ściennego, brak zależności od zdarzenia key-up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PttFocusReleaseGuard {
     was_focused: bool,
@@ -385,7 +386,12 @@ impl PttFocusReleaseGuard {
         let lost_focus = self.was_focused && !window_focused;
         self.was_focused = window_focused;
 
-        if lost_focus && tx_state == PttTransmitState::Owned {
+        if lost_focus
+            && matches!(
+                tx_state,
+                PttTransmitState::Owned | PttTransmitState::Requesting | PttTransmitState::Unknown
+            )
+        {
             self.pending = true;
         }
 
@@ -840,16 +846,30 @@ mod tests {
     }
 
     #[test]
-    fn f17_focus_release_guard_is_silent_without_confirmed_transmit() {
-        for tx_state in [
-            PttTransmitState::Idle,
-            PttTransmitState::Requesting,
-            PttTransmitState::Releasing,
-            PttTransmitState::Unknown,
-        ] {
+    fn f17_focus_release_guard_is_silent_when_nothing_transmits() {
+        for tx_state in [PttTransmitState::Idle, PttTransmitState::Releasing] {
             let mut guard = PttFocusReleaseGuard::new();
             assert_eq!(guard.observe(true, tx_state), None);
             assert_eq!(guard.observe(false, tx_state), None, "{tx_state:?}");
+            assert!(!guard.is_pending());
+        }
+    }
+
+    /// `10B.1g` (`F-HIGH-07`): żądanie w toku i stan nieznany też mogą oznaczać nadawanie —
+    /// utrata fokusu daje dokładnie jedno PTT OFF.
+    #[test]
+    fn f_high_07_focus_loss_releases_a_pending_or_unknown_transmission() {
+        for tx_state in [PttTransmitState::Requesting, PttTransmitState::Unknown] {
+            let mut guard = PttFocusReleaseGuard::new();
+            assert_eq!(guard.observe(true, tx_state), None);
+            assert_eq!(
+                guard.observe(false, tx_state),
+                Some(PttIntent::RequestOff),
+                "{tx_state:?}"
+            );
+            for later in [tx_state, PttTransmitState::Owned] {
+                assert_eq!(guard.observe(false, later), None, "one attempt");
+            }
             assert!(!guard.is_pending());
         }
     }

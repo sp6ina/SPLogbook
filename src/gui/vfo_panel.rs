@@ -283,6 +283,13 @@ fn active_rig_badge(
     }
 }
 
+/// Częstotliwość (Hz) z pola w kHz: liczba skończona od 1 kHz do 300 GHz, kropka lub przecinek.
+fn parse_vfo_khz(text: &str) -> Option<u64> {
+    let khz = text.trim().replace(',', ".").parse::<f64>().ok()?;
+    (khz.is_finite() && (1.0..=300_000_000.0).contains(&khz))
+        .then_some((khz * 1000.0).round() as u64)
+}
+
 pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     let palette = ui.palette();
     let lang = app.gui.appearance.language;
@@ -405,10 +412,9 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
         ui.separator();
         let split_freq = if app.cat.vfo_split {
-            app.cat
-                .rig_state
-                .tx_frequency_hz
-                .unwrap_or(frequency_hz + (app.cat.vfo.split_offset_khz * 1000.0) as u64)
+            app.cat.rig_state.tx_frequency_hz.unwrap_or(
+                frequency_hz.saturating_add((app.cat.vfo.split_offset_khz * 1000.0) as u64),
+            )
         } else {
             frequency_hz
         };
@@ -430,14 +436,14 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         if app.cat.vfo_split {
             if ui.button("+1k").clicked() {
                 app.cat.vfo.split_offset_khz = 1.0;
-                let target_split = frequency_hz + 1000;
+                let target_split = frequency_hz.saturating_add(1000);
                 app.cat
                     .runtime
                     .execute_cmd(crate::cat::rig::RigCommand::SetSplitFrequency(target_split));
             }
             if ui.button("+5k").clicked() {
                 app.cat.vfo.split_offset_khz = 5.0;
-                let target_split = frequency_hz + 5000;
+                let target_split = frequency_hz.saturating_add(5000);
                 app.cat
                     .runtime
                     .execute_cmd(crate::cat::rig::RigCommand::SetSplitFrequency(target_split));
@@ -537,11 +543,7 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                     .data_mut(|d| d.insert_temp(edit_id, freq_khz_str.clone()));
             }
             if resp_txt.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                let normalized = freq_khz_str.trim().replace(',', ".");
-                if let Ok(khz) = normalized.parse::<f64>()
-                    && khz > 0.0
-                {
-                    let new_hz = (khz * 1000.0).round() as u64;
+                if let Some(new_hz) = parse_vfo_khz(&freq_khz_str) {
                     app.set_vfo_frequency(new_hz);
                 }
                 ui.ctx().data_mut(|d| d.remove::<String>(edit_id));

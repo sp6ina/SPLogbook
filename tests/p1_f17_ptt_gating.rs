@@ -911,16 +911,26 @@ fn f17_ime_tracker_treats_every_ime_frame_as_closed() {
 }
 
 #[test]
-fn f17_focus_release_guard_requires_confirmed_transmit() {
+fn f17_focus_release_guard_acts_only_when_the_transmitter_may_be_on() {
+    for tx_state in [PttTransmitState::Idle, PttTransmitState::Releasing] {
+        let mut guard = PttFocusReleaseGuard::new();
+        assert_eq!(guard.observe(true, tx_state), None);
+        assert_eq!(guard.observe(false, tx_state), None, "{tx_state:?}");
+    }
+    // `10B.1g` (F-HIGH-07): a pending request and an unknown state may mean TX.
     for tx_state in [
-        PttTransmitState::Idle,
         PttTransmitState::Requesting,
-        PttTransmitState::Releasing,
+        PttTransmitState::Owned,
         PttTransmitState::Unknown,
     ] {
         let mut guard = PttFocusReleaseGuard::new();
         assert_eq!(guard.observe(true, tx_state), None);
-        assert_eq!(guard.observe(false, tx_state), None, "{tx_state:?}");
+        assert_eq!(
+            guard.observe(false, tx_state),
+            Some(PttIntent::RequestOff),
+            "{tx_state:?}"
+        );
+        assert_eq!(guard.observe(false, tx_state), None, "exactly one attempt");
     }
 }
 

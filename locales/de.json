@@ -1286,6 +1286,8 @@
 "voice.blocked_no_focus": "Sprachtasten: Fenster ohne Fokus — Sendung angehalten",
   "voice.blocked_ime": "Sprachtasten: IME-Komposition läuft — Sendung angehalten",
   "voice.blocked_modal": "Sprachtasten: modales Fenster geöffnet — Sendung angehalten",
+  "voice.blocked_busy": "Sprachtasten: Eine Nachricht wird bereits gesendet",
+  "voice.blocked_no_rig": "Sprachtasten: kein Funkgerät für PTT – nichts gesendet",
   "market.installed_success": "Plugin „{id}“ installiert — Engine neu geladen.",
   "market.window_title": "🛒 Plugin-Marktplatz",
   "market.refresh": "🔄 Katalog aktualisieren",

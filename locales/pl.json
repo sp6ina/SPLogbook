@@ -1286,6 +1286,8 @@
 "voice.blocked_no_focus": "Voice keyer: okno nie ma fokusu — nadawanie wstrzymane",
   "voice.blocked_ime": "Voice keyer: trwa kompozycja IME — nadawanie wstrzymane",
   "voice.blocked_modal": "Voice keyer: otwarte okno modalne — nadawanie wstrzymane",
+  "voice.blocked_busy": "Voice keyer: komunikat jest już nadawany",
+  "voice.blocked_no_rig": "Voice keyer: brak radia dla PTT — nic nie nadano",
   "market.installed_success": "Zainstalowano wtyczkę „{id}” — silnik przeładowany.",
   "market.window_title": "🛒 Marketplace pluginów",
   "market.refresh": "🔄 Odśwież katalog",

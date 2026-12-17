@@ -57,14 +57,7 @@ impl SpLogApp {
             || self.online.show_online_sync_window
             || self.updates.show_update_window
             || self.updates.show_changelog_window;
-        chrome_open
-            || dialog_open
-            || editor_open
-            || matches!(
-                self.runtime.backup.storage,
-                crate::gui::state::runtime::LogStorage::ReopenFailed { .. }
-                    | crate::gui::state::runtime::LogStorage::SchemaRolledBack { .. }
-            )
+        chrome_open || dialog_open || editor_open || self.storage_decision_pending()
     }
 
     /// Czy aktywny jest kontekst `ModalDialog`: otwarte okno z [`Self::any_modal_open`] albo
@@ -247,7 +240,6 @@ impl SpLogApp {
         &mut self,
         ctx: &egui::Context,
     ) -> crate::gui::shortcuts::ShortcutGates {
-        let text_editing = ctx.egui_wants_keyboard_input() || ctx.text_edit_focused();
         let window_focused = ctx.input(|input| {
             input.focused
                 && !input
@@ -255,17 +247,10 @@ impl SpLogApp {
                     .iter()
                     .any(|event| matches!(event, egui::Event::WindowFocused(false)))
         });
-        let ime_composing = ctx.input(|input| self.ptt.ime.observe_frame(&input.events));
-        let modal_open =
-            self.determine_active_focus_context(ctx) == ActiveFocusContext::ModalDialog;
-
-        let gates = crate::gui::shortcuts::ShortcutGates {
-            text_editing,
-            ime_composing,
-            window_focused,
-            modal_open,
-        };
-        self.ptt.gates = gates;
+        self.ptt.gates.window_focused = window_focused;
+        self.ptt.gates.ime_composing = ctx.input(|input| self.ptt.ime.observe_frame(&input.events));
+        self.refresh_focus_gates(ctx);
+        let gates = self.ptt.gates;
 
         // Utrata fokusu okna zeruje stan kompozycji IME — system przestaje ją dostarczać.
         if !window_focused {
@@ -273,6 +258,23 @@ impl SpLogApp {
         }
 
         gates
+    }
+
+    /// Bramki zależne od fokusu widgetów i otwartych okien: edycja tekstu i modal. Fokus okna i
+    /// IME zostają z początku klatki, więc bez [`Self::refresh_shortcut_gates`] pozostają zamknięte.
+    pub(crate) fn refresh_focus_gates(&mut self, ctx: &egui::Context) {
+        self.ptt.gates.text_editing = ctx.egui_wants_keyboard_input() || ctx.text_edit_focused();
+        self.ptt.gates.modal_open =
+            self.determine_active_focus_context(ctx) == ActiveFocusContext::ModalDialog;
+    }
+
+    /// Czy program czeka na decyzję po błędzie otwarcia bazy albo cofnięciu schematu.
+    fn storage_decision_pending(&self) -> bool {
+        matches!(
+            self.runtime.backup.storage,
+            crate::gui::state::runtime::LogStorage::ReopenFailed { .. }
+                | crate::gui::state::runtime::LogStorage::SchemaRolledBack { .. }
+        )
     }
 
     /// Faza obsługi skrótów klawiaturowych, palety poleceń i wejść globalnych (GUI-001, F-17).
@@ -337,7 +339,9 @@ impl SpLogApp {
                 AppAction::OpenCommandPalette => {
                     if self.gui.chrome.show_command_palette {
                         self.gui.chrome.show_command_palette = false;
-                    } else {
+                    } else if !self.storage_decision_pending() {
+                        // Paleta uruchamia dowolne polecenia, więc nie może ominąć okna, które
+                        // blokuje program po błędzie bazy (`10B.1g`, `F-HIGH-09`).
                         self.gui.chrome.open_command_palette();
                     }
                 }
