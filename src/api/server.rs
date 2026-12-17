@@ -470,24 +470,89 @@ pub struct ClusterQuery {
     pub call: Option<String>,
 }
 
+/// Adres `host[:port]` z nagłówka żądania.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostKind {
+    /// `127.0.0.1`, `localhost` albo `[::1]`.
+    Loopback,
+    /// Poprawny adres innego hosta.
+    Other,
+    /// Błędny zapis.
+    Malformed,
+}
+
+/// Rozpoznaje `host[:port]`. Parsowanie jest ścisłe: bez spacji, znaków `+` i `@`, a port
+/// (jeśli jest) to liczba `1..=65535` bez zer wiodących.
+fn classify_host(authority: &str) -> HostKind {
+    let (host, rest) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((inside, rest)) = bracketed.split_once(']') else {
+            return HostKind::Malformed;
+        };
+        if inside.parse::<std::net::Ipv6Addr>().is_err() {
+            return HostKind::Malformed;
+        }
+        (inside, rest)
+    } else {
+        let end = authority.find(':').unwrap_or(authority.len());
+        let host = &authority[..end];
+        let valid = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_');
+        if host.is_empty() || !host.bytes().all(valid) {
+            return HostKind::Malformed;
+        }
+        (host, &authority[end..])
+    };
+    if !rest.is_empty() {
+        let port_ok = rest.strip_prefix(':').is_some_and(|port| {
+            port.bytes().all(|b| b.is_ascii_digit())
+                && !port.starts_with('0')
+                && port.parse::<u16>().is_ok()
+        });
+        if !port_ok {
+            return HostKind::Malformed;
+        }
+    }
+    if host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost") {
+        HostKind::Loopback
+    } else {
+        HostKind::Other
+    }
+}
+
+/// Serwer odpowiada tylko na żądania skierowane do adresu lokalnego, niezależnie od klucza API
+/// i ścieżki. Wymagany jest dokładnie jeden poprawny nagłówek `Host` (RFC 9112 §3.2): brak,
+/// powtórzenie lub błędny zapis to 400, adres innego hosta to 403.
+async fn host_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<Response, StatusCode> {
+    let mut hosts = req.headers().get_all(header::HOST).iter();
+    let (Some(host), None) = (hosts.next(), hosts.next()) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    let host = host.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
+    // Forma absolutna (`GET http://host/…`) niesie drugi adres; obowiązuje go ta sama reguła.
+    let target = req
+        .uri()
+        .authority()
+        .map(axum::http::uri::Authority::as_str);
+    for authority in std::iter::once(host).chain(target) {
+        match classify_host(authority) {
+            HostKind::Loopback => {}
+            HostKind::Other => return Err(StatusCode::FORBIDDEN),
+            HostKind::Malformed => return Err(StatusCode::BAD_REQUEST),
+        }
+    }
+    Ok(next.run(req).await)
+}
+
 /// Akceptuje wyłącznie originy loopback (localhost / 127.0.0.1 / [::1]), dzięki
-/// czemu nagłówek CORS nie jest wystawiany dla dowolnej domeny (`*`), co ogranicza
-/// powierzchnię ataku typu „localhost drive-by" / DNS rebinding.
+/// czemu nagłówek CORS nie jest wystawiany dla dowolnej domeny (`*`).
 fn loopback_origin_header(origin: &HeaderValue) -> Option<HeaderValue> {
     let origin_str = origin.to_str().ok()?;
-    let rest = origin_str
+    let authority = origin_str
         .strip_prefix("http://")
         .or_else(|| origin_str.strip_prefix("https://"))?;
-    let authority = rest.split('/').next()?;
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        bracketed.split(']').next()?
-    } else {
-        authority.split(':').next()?
-    };
-    match host {
-        "localhost" | "127.0.0.1" | "::1" => Some(origin.clone()),
-        _ => None,
-    }
+    (classify_host(authority) == HostKind::Loopback).then(|| origin.clone())
 }
 
 async fn cors_middleware(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
@@ -538,24 +603,49 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Wymaga poprawnego nagłówka `X-Api-Key` dla wszystkich żądań poza publicznymi
-/// `/api/v1/status`, `/api/v1/endpoints` i preflightem CORS (OPTIONS).
-/// Dla połączeń WebSocket (`/api/v1/ws`), gdy nagłówek `X-Api-Key` jest nieobecny,
-/// dopuszcza odczyt klucza z parametru zapytania `?api_key=...`.
-/// Zapobiega to odczytowi/zapisowi dziennika przez dowolną stronę WWW lub proces
-/// lokalny, który mógłby wykorzystać otwarte CORS (`*`) do wysyłania żądań do
-/// localhost (atak typu "localhost drive-by" / DNS rebinding).
+/// Reguły trybu bez klucza API (SEC-004), wspólne dla każdej metody, WebSocket i `/status`:
+/// klient loopback, bez obcego `Origin` (także `null`) i bez `Sec-Fetch-Site: cross-site`.
+/// Odczyt oznaczony `cross-site` przechodzi tylko z lokalnym `Origin` (np. strona
+/// `http://localhost:3000`); zapis nie przechodzi nigdy. Klient spoza przeglądarki nie wysyła
+/// tych nagłówków, więc działa bez zmian.
+fn keyless_request_allowed(req: &axum::extract::Request) -> bool {
+    let mut origins = req.headers().get_all(header::ORIGIN).iter().peekable();
+    let has_origin = origins.peek().is_some();
+    if !origins.all(|origin| loopback_origin_header(origin).is_some()) {
+        return false;
+    }
+    let cross_site = req
+        .headers()
+        .get_all("sec-fetch-site")
+        .iter()
+        .any(|site| site.as_bytes().eq_ignore_ascii_case(b"cross-site"));
+    let read_only = matches!(*req.method(), Method::GET | Method::HEAD);
+    if cross_site && !(read_only && has_origin) {
+        return false;
+    }
+    req.extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_none_or(|client| client.ip().is_loopback())
+}
+
 /// Wymaga poprawnego nagłówka `X-Api-Key` lub `Authorization: Bearer` dla wszystkich żądań
 /// poza publicznymi `/api/v1/status`, `/api/v1/endpoints` i preflightem CORS (OPTIONS).
 /// Dla połączeń WebSocket (`/api/v1/ws`) dopuszcza również parametr zapytania `?api_key=...`.
-/// W przypadku pustego klucza API (SEC-004):
-/// - operacje mutujące są dozwolone WYŁĄCZNIE dla klientów loopback bez obcego Originu/cross-site,
-/// - żądania od klientów zdalnych lub z obcym nagłówkiem Origin są odrzucane ze statusem 403 Forbidden.
+/// Bez skonfigurowanego klucza obowiązuje [`keyless_request_allowed`], także na ścieżkach
+/// publicznych; odmowa to 403 Forbidden.
 async fn auth_middleware(
     State(state): State<ApiState>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Result<Response, StatusCode> {
+    if state.api_key.trim().is_empty() {
+        return if keyless_request_allowed(&req) {
+            Ok(next.run(req).await)
+        } else {
+            Err(StatusCode::FORBIDDEN)
+        };
+    }
+
     let path = req.uri().path();
     if req.method() == Method::OPTIONS || path == "/api/v1/status" || path == "/api/v1/endpoints" {
         return Ok(next.run(req).await);
@@ -585,50 +675,11 @@ async fn auth_middleware(
 
     let provided = header_key.or(bearer_key).or(query_key);
 
-    if state.api_key.trim().is_empty() {
-        let is_mutation = matches!(
-            *req.method(),
-            Method::POST | Method::PUT | Method::PATCH | Method::DELETE
-        );
-
-        if is_mutation {
-            if let Some(origin) = req.headers().get(header::ORIGIN)
-                && loopback_origin_header(origin).is_none()
-            {
-                return Err(StatusCode::FORBIDDEN);
-            }
-
-            if let Some(site) = req
-                .headers()
-                .get("sec-fetch-site")
-                .and_then(|v| v.to_str().ok())
-                && site.eq_ignore_ascii_case("cross-site")
-            {
-                return Err(StatusCode::FORBIDDEN);
-            }
-
-            if let Some(connect_info) = req.extensions().get::<ConnectInfo<SocketAddr>>()
-                && !connect_info.ip().is_loopback()
-            {
-                return Err(StatusCode::FORBIDDEN);
-            }
-
-            Ok(next.run(req).await)
-        } else {
-            if let Some(connect_info) = req.extensions().get::<ConnectInfo<SocketAddr>>()
-                && !connect_info.ip().is_loopback()
-            {
-                return Err(StatusCode::FORBIDDEN);
-            }
+    match provided {
+        Some(key) if constant_time_eq(key.as_bytes(), state.api_key.as_bytes()) => {
             Ok(next.run(req).await)
         }
-    } else {
-        match provided {
-            Some(key) if constant_time_eq(key.as_bytes(), state.api_key.as_bytes()) => {
-                Ok(next.run(req).await)
-            }
-            _ => Err(StatusCode::UNAUTHORIZED),
-        }
+        _ => Err(StatusCode::UNAUTHORIZED),
     }
 }
 
@@ -668,6 +719,7 @@ pub fn build_api_router(state: ApiState) -> Router {
             auth_middleware,
         ))
         .layer(middleware::from_fn(cors_middleware))
+        .layer(middleware::from_fn(host_middleware))
         .with_state(state)
 }
 
@@ -2419,7 +2471,16 @@ mod tests {
         )
     }
 
-    async fn call_router(app: &Router, req: Request<Body>) -> Response {
+    /// Żądanie tak, jak wysyła je klient HTTP/1.1: z lokalnym `Host`, jeśli test nie podał innego.
+    async fn call_router(app: &Router, mut req: Request<Body>) -> Response {
+        req.headers_mut()
+            .entry(header::HOST)
+            .or_insert(HeaderValue::from_static("127.0.0.1:8420"));
+        call_router_raw(app, req).await
+    }
+
+    /// Żądanie bez żadnych dodanych nagłówków.
+    async fn call_router_raw(app: &Router, req: Request<Body>) -> Response {
         let mut svc = app.clone();
         Service::call(&mut svc, req).await.unwrap()
     }
@@ -3595,7 +3656,6 @@ mod tests {
 
     #[tokio::test]
     async fn rest_api_put_and_delete_journal_isolation() {
-        use tower::ServiceExt;
         let state = test_api_state();
         let app = build_api_router(state.clone());
 
@@ -3639,7 +3699,7 @@ mod tests {
             .header("content-type", "application/json")
             .body(Body::from(serde_json::to_vec(&update_payload).unwrap()))
             .unwrap();
-        let resp = app.clone().oneshot(req).await.unwrap();
+        let resp = call_router(&app, req).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
         // 2. DELETE /api/v1/qsos/2 targeting DEFAULT: returns 404
@@ -3649,7 +3709,7 @@ mod tests {
             .header("x-api-key", "secret-key-123")
             .body(Body::empty())
             .unwrap();
-        let resp = app.clone().oneshot(req).await.unwrap();
+        let resp = call_router(&app, req).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
         // Record 2 in PORTABLE still exists
@@ -3665,7 +3725,7 @@ mod tests {
             .header("x-api-key", "secret-key-123")
             .body(Body::empty())
             .unwrap();
-        let resp = app.clone().oneshot(req).await.unwrap();
+        let resp = call_router(&app, req).await;
         assert_eq!(resp.status(), StatusCode::OK);
 
         // Record 2 is now deleted
@@ -3677,7 +3737,6 @@ mod tests {
 
     #[tokio::test]
     async fn rest_api_stats_scoped_to_journal() {
-        use tower::ServiceExt;
         let state = test_api_state();
         let app = build_api_router(state.clone());
 
@@ -3713,7 +3772,7 @@ mod tests {
             .header("x-api-key", "secret-key-123")
             .body(Body::empty())
             .unwrap();
-        let resp = app.clone().oneshot(req).await.unwrap();
+        let resp = call_router(&app, req).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -3730,7 +3789,7 @@ mod tests {
             .header("x-api-key", "secret-key-123")
             .body(Body::empty())
             .unwrap();
-        let resp = app.clone().oneshot(req).await.unwrap();
+        let resp = call_router(&app, req).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -4492,6 +4551,224 @@ mod tests {
         let resp = call_router(&app, req).await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         assert_eq!(state.rig_state.read().unwrap().frequency_hz, 7_025_000);
+    }
+
+    // ---- `v1.5.0` #10 (10B.1d): nagłówek `Host`, tryb bez klucza.
+
+    const READ_PATHS: [&str; 5] = [
+        "/api/v1/status",
+        "/api/v1/endpoints",
+        "/api/v1/qsos",
+        "/api/v1/adif/export",
+        "/api/v1/ws",
+    ];
+
+    fn keyless_app() -> Router {
+        let mut state = test_api_state();
+        state.api_key = String::new();
+        build_api_router(state)
+    }
+
+    fn get_with(path: &str, headers: &[(&str, &str)]) -> Request<Body> {
+        let mut builder = Request::builder().uri(path);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        builder.body(Body::empty()).unwrap()
+    }
+
+    /// `Host` jest sprawdzany na każdej ścieżce, także z poprawnym kluczem i dla `/status`.
+    #[tokio::test]
+    async fn d_01_host_header_is_required_and_must_be_local() {
+        let with_key = build_api_router(test_api_state());
+        for (app, key) in [
+            (with_key.clone(), Some("secret-key-123")),
+            (with_key, None),
+            (keyless_app(), None),
+        ] {
+            for path in READ_PATHS {
+                let send = |hosts: &[&str]| {
+                    let mut headers: Vec<(&str, &str)> =
+                        hosts.iter().map(|host| ("host", *host)).collect();
+                    headers.extend(key.map(|key| ("x-api-key", key)));
+                    call_router_raw(&app, get_with(path, &headers))
+                };
+                assert_eq!(send(&[]).await.status(), 400, "{path}: no Host");
+                assert_eq!(
+                    send(&["127.0.0.1", "127.0.0.1"]).await.status(),
+                    400,
+                    "{path}: repeated Host"
+                );
+                for bad in [
+                    "",
+                    "127.0.0.1:",
+                    "127.0.0.1:0",
+                    "127.0.0.1:65536",
+                    "127.0.0.1:+80",
+                    "127.0.0.1: 80",
+                    "127.0.0.1:080",
+                    "localhost:8420x",
+                    "localhost :80",
+                    "user@localhost",
+                    "::1",
+                    "[::1",
+                    "[::1]8420",
+                    "[localhost]",
+                    "a,b",
+                ] {
+                    assert_eq!(send(&[bad]).await.status(), 400, "{path}: {bad:?}");
+                }
+                for foreign in [
+                    "example.com",
+                    "example.com:8420",
+                    "localhost.example.com",
+                    "127.0.0.2",
+                    "127.0.0.1.example.com",
+                    "0.0.0.0:8420",
+                    "192.168.1.5:8420",
+                    "[::2]:8420",
+                ] {
+                    assert_eq!(send(&[foreign]).await.status(), 403, "{path}: {foreign}");
+                }
+                for local in [
+                    "127.0.0.1",
+                    "127.0.0.1:8420",
+                    "localhost",
+                    "LocalHost:65535",
+                    "[::1]",
+                    "[::1]:1",
+                ] {
+                    let status = send(&[local]).await.status();
+                    // `/ws` bez uścisku dłoni to 400 z axum; pełny uścisk sprawdza test na
+                    // prawdziwym gnieździe.
+                    let reached =
+                        status == 200 || status == 401 || (path == "/api/v1/ws" && status == 400);
+                    assert!(reached, "{path}: {local} -> {status}");
+                }
+            }
+        }
+    }
+
+    /// Drugi adres w linii żądania (forma absolutna) podlega tej samej regule.
+    #[tokio::test]
+    async fn d_01_absolute_request_target_must_be_local() {
+        let app = build_api_router(test_api_state());
+        for (uri, expected) in [
+            ("http://127.0.0.1:8420/api/v1/status", 200),
+            ("http://example.com/api/v1/status", 403),
+        ] {
+            let resp = call_router(&app, get_with(uri, &[])).await;
+            assert_eq!(resp.status(), expected, "{uri}");
+        }
+    }
+
+    /// Bez klucza obcy `Origin` i `cross-site` są odrzucane także przy odczycie.
+    #[tokio::test]
+    async fn d_01_keyless_reads_reject_foreign_pages() {
+        let app = keyless_app();
+        for path in READ_PATHS {
+            for method in [Method::GET, Method::HEAD] {
+                for headers in [
+                    &[("origin", "http://example.com")][..],
+                    &[("origin", "https://localhost.example.com")],
+                    &[("origin", "null")],
+                    &[
+                        ("origin", "http://localhost"),
+                        ("origin", "http://example.com"),
+                    ],
+                    &[("sec-fetch-site", "cross-site")],
+                    &[("origin", "null"), ("sec-fetch-site", "same-origin")],
+                ] {
+                    let mut req = get_with(path, headers);
+                    *req.method_mut() = method.clone();
+                    let status = call_router(&app, req).await.status();
+                    assert_eq!(status, 403, "{method} {path} {headers:?}");
+                }
+            }
+        }
+        let mut remote = get_with("/api/v1/status", &[]);
+        remote.extensions_mut().insert(ConnectInfo(
+            "192.168.1.50:50123".parse::<SocketAddr>().unwrap(),
+        ));
+        assert_eq!(call_router(&app, remote).await.status(), 403);
+    }
+
+    /// Klienci spoza przeglądarki i strony lokalne działają bez klucza jak dotąd.
+    #[tokio::test]
+    async fn d_01_keyless_local_clients_keep_working() {
+        let app = keyless_app();
+        for path in READ_PATHS.into_iter().filter(|p| *p != "/api/v1/ws") {
+            for headers in [
+                &[][..],
+                &[("origin", "http://localhost:3000")],
+                &[("origin", "http://[::1]:3000")],
+                &[("sec-fetch-site", "none")],
+                &[("sec-fetch-site", "same-origin")],
+                &[
+                    ("origin", "http://localhost:3000"),
+                    ("sec-fetch-site", "cross-site"),
+                ],
+            ] {
+                let status = call_router(&app, get_with(path, headers)).await.status();
+                assert_eq!(status, 200, "{path} {headers:?}");
+            }
+        }
+        // Zapis oznaczony `cross-site` pozostaje zabroniony także z lokalnym `Origin`.
+        let mut write = get_with(
+            "/api/v1/adif/import",
+            &[
+                ("origin", "http://localhost:3000"),
+                ("sec-fetch-site", "cross-site"),
+            ],
+        );
+        *write.method_mut() = Method::POST;
+        assert_eq!(call_router(&app, write).await.status(), 403);
+    }
+
+    /// Prawdziwe gniazdo: uścisk dłoni WebSocket bez klucza działa dla klienta lokalnego,
+    /// a ze strony obcego pochodzenia jest odrzucany.
+    #[tokio::test]
+    async fn d_01_websocket_handshake_checks_host_and_origin() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut state = test_api_state();
+        state.api_key = String::new();
+        let listener = bind_api_listener(&state, 0).await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let server = RestApiServerHandle::serve(listener, state);
+        for (extra, expected) in [
+            (format!("Host: {addr}\r\n"), "101"),
+            (
+                format!("Host: {addr}\r\nOrigin: http://localhost:3000\r\n"),
+                "101",
+            ),
+            (
+                format!("Host: {addr}\r\nOrigin: http://example.com\r\n"),
+                "403",
+            ),
+            (format!("Host: {addr}\r\nOrigin: null\r\n"), "403"),
+            (
+                format!("Host: {addr}\r\nSec-Fetch-Site: cross-site\r\n"),
+                "403",
+            ),
+            (format!("Host: example.com:{}\r\n", addr.port()), "403"),
+            (String::new(), "400"),
+            (format!("Host: {addr}\r\nHost: {addr}\r\n"), "400"),
+        ] {
+            let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let request = format!(
+                "GET /api/v1/ws HTTP/1.1\r\n{extra}Connection: Upgrade\r\nUpgrade: websocket\r\n\
+                 Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            );
+            socket.write_all(request.as_bytes()).await.unwrap();
+            let mut head = [0u8; 12];
+            tokio::time::timeout(Duration::from_secs(5), socket.read_exact(&mut head))
+                .await
+                .expect("reply in time")
+                .unwrap();
+            let head = String::from_utf8_lossy(&head);
+            assert_eq!(head, format!("HTTP/1.1 {expected}"), "{extra:?}");
+        }
+        server.stop(Duration::from_secs(2)).await;
     }
 
     // ---- `v1.5.0` #7 (7B.2): keyset `GET /api/v1/qsos` (cursor, X-Next-Cursor, 400, 503).

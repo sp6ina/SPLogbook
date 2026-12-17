@@ -4440,6 +4440,24 @@ fn v141_gui_qso_hook_runs_on_the_plugin_worker() {
     );
 }
 
+/// `10B.1d`: klucz REST API z samych białych znaków nie jest kluczem — start serwera generuje
+/// nowy; ustawiony klucz zostaje.
+#[test]
+fn d_01_blank_rest_api_key_is_replaced_on_start() {
+    let mut app = s2_app();
+    app.paths.config_auto_save_disabled = true;
+    for blank in ["", "   ", "\t\n", "\u{a0}"] {
+        app.config.rest_api_key = blank.to_string();
+        let key = app.ensure_rest_api_key();
+        assert_eq!(key.len(), 64, "{blank:?}");
+        assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(app.config.rest_api_key, key);
+        assert_eq!(app.ensure_rest_api_key(), key);
+    }
+    app.config.rest_api_key = " own-key ".to_string();
+    assert_eq!(app.ensure_rest_api_key(), "own-key");
+}
+
 /// STAGE-V141 #2 (P-11): the shared CAT state is copied only on change, with the same result
 /// as a copy every frame — also after another writer changed the shared state.
 #[test]

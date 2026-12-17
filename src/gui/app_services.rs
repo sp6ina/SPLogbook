@@ -8,6 +8,7 @@ impl SpLogApp {
     /// w nagłówku `X-Api-Key`, aby zapobiec dostępowi z dowolnej strony/skryptu
     /// działającego lokalnie (serwer nasłuchuje na 127.0.0.1, ale CORS jest otwarty).
     pub fn ensure_rest_api_key(&mut self) -> String {
+        self.config.normalize_rest_api_key();
         if self.config.rest_api_key.is_empty() {
             self.config.rest_api_key = crate::api::server::generate_api_key();
             self.save_station_config();

@@ -1987,6 +1987,15 @@ impl AppConfig {
         }
     }
 
+    /// Usuwa białe znaki z brzegów klucza REST API. Klucz złożony z samych białych znaków jest
+    /// pusty, więc start serwera generuje nowy (`ensure_rest_api_key`).
+    pub fn normalize_rest_api_key(&mut self) {
+        let trimmed = self.rest_api_key.trim();
+        if trimmed.len() != self.rest_api_key.len() {
+            self.rest_api_key = trimmed.to_string();
+        }
+    }
+
     pub fn load_from_file(
         path: &std::path::Path,
     ) -> Result<Self, super::credentials::ConfigLoadError> {
@@ -2049,6 +2058,7 @@ impl AppConfig {
         }
         let _ = crate::core::cat_config::migrate_legacy_cat_config(&mut config);
         config.bandmap.normalize();
+        config.normalize_rest_api_key();
         config
             .validate()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;

@@ -337,7 +337,8 @@ documented in [`docs/DATABASE_BACKUP_RECOVERY.md`](docs/DATABASE_BACKUP_RECOVERY
 
 An embedded Axum server listens on `127.0.0.1:8420` by default (loopback origins only). All
 endpoints except `/api/v1/status` and `/api/v1/endpoints` require `X-Api-Key` or
-`Authorization: Bearer`:
+`Authorization: Bearer`. Every request needs one `Host` header with a local address
+(`127.0.0.1`, `localhost` or `[::1]`, optional port), as any HTTP/1.1 client sends it:
 
 | Endpoints | Purpose |
 |---|---|

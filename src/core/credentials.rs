@@ -118,6 +118,32 @@ mod tests {
         assert!(AppConfig::load_with_store(&path, &store).is_err());
     }
 
+    /// `10B.1d`: klucz REST API z samych białych znaków jest po wczytaniu pusty — z jawnego
+    /// pliku i z magazynu poświadczeń; prawdziwy klucz traci tylko spacje na brzegach.
+    #[test]
+    fn d_01_blank_rest_api_key_is_empty_after_loading() {
+        for (written, expected) in [(" \t ", ""), (" rest-key ", "rest-key")] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("station_config.json");
+            let store = FakeStore::default();
+            let mut data = serde_json::to_value(AppConfig::default()).unwrap();
+            data["rest_api_key"] = written.into();
+            std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+            assert_eq!(
+                AppConfig::load_without_secrets(&path).unwrap().rest_api_key,
+                expected
+            );
+            let plain = AppConfig::load_with_store(&path, &store).unwrap();
+            assert_eq!(plain.rest_api_key, expected);
+
+            let mut stored = AppConfig::default();
+            stored.rest_api_key = written.into();
+            stored.save_with_store(&path, &store).unwrap();
+            let loaded = AppConfig::load_with_store(&path, &store).unwrap();
+            assert_eq!(loaded.rest_api_key, expected);
+        }
+    }
+
     #[test]
     fn keyring_failure_and_a_broken_file_are_different_load_errors() {
         let dir = tempfile::tempdir().unwrap();
@@ -399,6 +425,7 @@ impl AppConfig {
         config.discard_invalid_bandplan();
         config.normalize_workspace_pages();
         config.bandmap.normalize();
+        config.normalize_rest_api_key();
         config
             .validate()
             .map_err(|e| ConfigLoadError::Invalid(e.to_string()))?;
@@ -417,6 +444,7 @@ impl AppConfig {
             let secrets: Secrets = serde_json::from_str(&saved)
                 .map_err(|e| ConfigLoadError::Credentials(io::Error::other(e)))?;
             secrets.apply(&mut config);
+            config.normalize_rest_api_key();
         } else if !Secrets::from_config(&config).is_empty() {
             // Przeniesienie jawnych haseł do magazynu: błąd to problem magazynu poświadczeń.
             config
