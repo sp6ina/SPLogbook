@@ -555,6 +555,44 @@ pub fn apply_eqsl_confirmations_chunked(
     Ok(total)
 }
 
+/// Jak [`apply_lotw_confirmations_chunked`], przez jedynego pisarza `DbHandle` (`10B.1b`,
+/// `B-03`): każda paczka to zadanie pisarza objęte `SwapGuard` (podmiana pliku bazy czeka na
+/// nie albo je odrzuca), delty po `COMMIT` docierają do `LogIndex`, dyplomów i cache stron.
+pub fn apply_lotw_confirmations_via_handle(
+    db: &super::DbHandle,
+    journal_id: &str,
+    confirmations: &[LotwConfirmation],
+    mut between_chunks: impl FnMut(&QslMatchReport),
+) -> std::result::Result<QslMatchReport, super::DbError> {
+    let mut total = QslMatchReport::default();
+    for chunk in confirmations.chunks(QSL_MATCH_CHUNK_SIZE) {
+        let (journal, chunk) = (journal_id.to_string(), chunk.to_vec());
+        let part =
+            db.write_blocking(move |db| db.mark_lotw_confirmed_batch_report(&journal, &chunk))?;
+        total.absorb(part);
+        between_chunks(&total);
+    }
+    Ok(total)
+}
+
+/// Jak [`apply_eqsl_confirmations_chunked`], przez jedynego pisarza `DbHandle` (`B-03`).
+pub fn apply_eqsl_confirmations_via_handle(
+    db: &super::DbHandle,
+    journal_id: &str,
+    qsos: &[crate::core::qso::QsoRecord],
+    mut between_chunks: impl FnMut(&QslMatchReport),
+) -> std::result::Result<QslMatchReport, super::DbError> {
+    let mut total = QslMatchReport::default();
+    for chunk in qsos.chunks(QSL_MATCH_CHUNK_SIZE) {
+        let (journal, chunk) = (journal_id.to_string(), chunk.to_vec());
+        let part =
+            db.write_blocking(move |db| db.mark_eqsl_confirmed_batch_report(&journal, &chunk))?;
+        total.absorb(part);
+        between_chunks(&total);
+    }
+    Ok(total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -318,6 +318,74 @@ impl LogDatabase {
     }
 }
 
+impl LogDatabase {
+    /// Rekordy wyniku filtra zaawansowanego po jednym, w porządku
+    /// [`LogDatabase::search_qsos_advanced`] (od najnowszego), bez `Vec<QsoRecord>`.
+    pub fn for_each_filtered_qso(
+        &self,
+        filter: &super::AdvancedQsoFilter,
+        mut visit: impl FnMut(QsoRecord) -> ControlFlow<()>,
+    ) -> Result<()> {
+        let (conditions, values) = super::search::advanced_conditions(filter);
+        let sql = super::search::advanced_list_sql(&conditions);
+        let mut stmt = self.conn.prepare(&sql)?;
+        let params: Vec<&dyn rusqlite::ToSql> =
+            values.iter().map(std::convert::AsRef::as_ref).collect();
+        let mut rows = stmt.query(params.as_slice())?;
+        while let Some(row) = rows.next()? {
+            if visit(qso_from_row(row)?).is_break() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Eksport ADI wyniku filtra zaawansowanego strumieniowo (`10B.1b`, `B-04`): dwa
+    /// przebiegi w jednej migawce odczytu (nagłówek `USERDEF` zależy od wszystkich rekordów),
+    /// pola `qso_extra` dziennika filtra; bajt w bajt jak
+    /// `export_adif(search_qsos_for_export(filter))`. Zwraca liczbę rekordów.
+    pub fn export_filtered_adif<W: Write>(
+        &self,
+        filter: &super::AdvancedQsoFilter,
+        mut writer: W,
+    ) -> std::result::Result<usize, ExportStreamError> {
+        let snapshot = self.conn.unchecked_transaction()?;
+        let mut header = ExportHeader::default();
+        self.for_each_filtered_qso(filter, |qso| {
+            header.add(&qso);
+            ControlFlow::Continue(())
+        })?;
+        let mut extras = match filter.journal_id.as_deref() {
+            Some(journal_id) => self.extra_fields_for_journal(journal_id)?,
+            None => HashMap::new(),
+        };
+        AdifEngine::write_adif_header(&mut writer, header.adif_pga, header.adif_qsl_manager)?;
+        let mut count = 0usize;
+        let mut failure = None;
+        self.for_each_filtered_qso(filter, |mut qso| {
+            if let Some(fields) = qso.id.and_then(|id| extras.remove(&id)) {
+                qso.extra_fields = fields;
+            }
+            match AdifEngine::write_adif_record(&mut writer, &qso) {
+                Ok(()) => {
+                    count += 1;
+                    ControlFlow::Continue(())
+                }
+                Err(e) => {
+                    failure = Some(e);
+                    ControlFlow::Break(())
+                }
+            }
+        })?;
+        drop(snapshot);
+        if let Some(e) = failure {
+            return Err(e.into());
+        }
+        writer.flush()?;
+        Ok(count)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExportFormat {
     Adif,

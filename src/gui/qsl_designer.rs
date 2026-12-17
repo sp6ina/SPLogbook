@@ -94,39 +94,47 @@ impl std::fmt::Display for QslValidationError {
 impl std::error::Error for QslValidationError {}
 
 impl QslDesignerDialog {
-    pub fn queue_by_rules(&mut self, db: &LogDatabase, lang: Language, journal_id: &str) {
-        // `v1.5.0` #5: dziennik czytany strumieniowo, w pamięci tylko karty z kolejki.
-        {
-            let from = self.batch_date_from.trim();
-            let to = self.batch_date_to.trim();
-            let band = self.batch_band.trim().to_uppercase();
-            let mode = self.batch_mode.trim().to_uppercase();
-            let limit = if self.batch_limit == 0 {
-                48
-            } else {
-                self.batch_limit
-            };
-
-            let keep = |q: &QsoRecord| {
-                if self.only_unprinted && q.qsl_sent != "N" && q.qsl_sent != "R" {
-                    return false;
-                }
-                if !band.is_empty() && q.band.to_uppercase() != band {
-                    return false;
-                }
-                if !mode.is_empty() && q.mode.to_uppercase() != mode {
-                    return false;
-                }
-                if !from.is_empty() && q.qso_date.as_str() < from {
-                    return false;
-                }
-                if !to.is_empty() && q.qso_date.as_str() > to {
-                    return false;
-                }
-                true
-            };
+    /// Kolejka kart z dziennika według reguł. `v1.5.0` #5: dziennik czytany strumieniowo, w
+    /// pamięci tylko karty z kolejki; `10B.1b` (`C-07`): odczyt z puli RO `DbHandle`, bez
+    /// blokady połączenia piszącego.
+    pub fn queue_by_rules(
+        &mut self,
+        db: &crate::core::database::DbHandle,
+        lang: Language,
+        journal_id: &str,
+    ) {
+        let from = self.batch_date_from.trim().to_string();
+        let to = self.batch_date_to.trim().to_string();
+        let band = self.batch_band.trim().to_uppercase();
+        let mode = self.batch_mode.trim().to_uppercase();
+        let only_unprinted = self.only_unprinted;
+        let limit = if self.batch_limit == 0 {
+            48
+        } else {
+            self.batch_limit
+        };
+        let keep = move |q: &QsoRecord| {
+            if only_unprinted && q.qsl_sent != "N" && q.qsl_sent != "R" {
+                return false;
+            }
+            if !band.is_empty() && q.band.to_uppercase() != band {
+                return false;
+            }
+            if !mode.is_empty() && q.mode.to_uppercase() != mode {
+                return false;
+            }
+            if !from.is_empty() && q.qso_date.as_str() < from.as_str() {
+                return false;
+            }
+            if !to.is_empty() && q.qso_date.as_str() > to.as_str() {
+                return false;
+            }
+            true
+        };
+        let journal = journal_id.to_string();
+        let read = db.read_blocking(move |db: &LogDatabase| {
             let mut queued = Vec::new();
-            let read = db.for_each_qso_for_journal(journal_id, false, |q| {
+            db.for_each_qso_for_journal(&journal, false, |q| {
                 if queued.len() >= limit {
                     return std::ops::ControlFlow::Break(());
                 }
@@ -134,17 +142,19 @@ impl QslDesignerDialog {
                     queued.push(q);
                 }
                 std::ops::ControlFlow::Continue(())
-            });
-            if let Err(e) = read {
-                log::warn!("QSL queue could not read the log: {e}");
-                return;
+            })?;
+            Ok(queued)
+        });
+        match read {
+            Ok(queued) => {
+                self.queued_qsos = queued;
+                self.status_message = Some(
+                    Msg::new(key::QSL_ADDED_TO_QUEUE)
+                        .arg("count", self.queued_qsos.len())
+                        .text(lang),
+                );
             }
-            self.queued_qsos = queued;
-            self.status_message = Some(
-                Msg::new(key::QSL_ADDED_TO_QUEUE)
-                    .arg("count", self.queued_qsos.len())
-                    .text(lang),
-            );
+            Err(e) => log::warn!("QSL queue could not read the log: {e}"),
         }
     }
 
@@ -159,12 +169,12 @@ impl QslDesignerDialog {
         Ok(())
     }
 
-    /// Rysuje okno; baza jest blokowana tylko na czas dodawania kart z bazy, nie podczas
-    /// rysowania ani systemowego okna zapisu PDF (H-12).
+    /// Rysuje okno; baza jest czytana tylko na czas dodawania kart z bazy (pula RO
+    /// `DbHandle`), nie podczas rysowania ani systemowego okna zapisu PDF (H-12).
     pub fn render(
         &mut self,
         ctx: &egui::Context,
-        db: &std::sync::Mutex<LogDatabase>,
+        db: &crate::core::database::DbHandle,
         my_callsign: &str,
         lang: Language,
         journal_id: &str,
@@ -215,8 +225,7 @@ impl QslDesignerDialog {
 
                 ui.horizontal(|ui| {
                     if ui.button(tr(key::QSL_ADD_FROM_DB_RULES, lang)).clicked() {
-                        let guard = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        self.queue_by_rules(&guard, lang, journal_id);
+                        self.queue_by_rules(db, lang, journal_id);
                     }
                     if ui.button(tr(key::QSL_CLEAR_QUEUE, lang)).clicked() {
                         self.queued_qsos.clear();

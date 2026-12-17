@@ -12,6 +12,10 @@ pub struct AwardDetail {
     pub title: String,
     pub ids: Vec<i64>,
     pub page: usize,
+    /// Sponsor potwierdzeń w chwili otwarcia (`10B.1b`, `B-07`): polityka zakładki „Inne”
+    /// (`DETAILS_SPONSORS`) albo przełącznik sponsora zakładek 7–11 — status w szczegółach
+    /// zgadza się z wierszem tabeli, z którego je otwarto.
+    pub sponsor: crate::core::awards::Sponsor,
 }
 
 /// Visibility flags and transient state for secondary and floating windows.

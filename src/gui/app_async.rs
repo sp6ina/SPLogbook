@@ -440,6 +440,7 @@ impl SpLogApp {
                         }
                         self.show_spot_on_sdr(&spot);
                         self.cluster.spots.insert(0, spot);
+                        self.cluster.spots_changed();
                     } else {
                         let is_atno = if let Some(info) =
                             self.services.prefix_matcher.lookup(&spot.dx_call)
@@ -491,6 +492,7 @@ impl SpLogApp {
                             });
                         self.show_spot_on_sdr(&spot);
                         self.cluster.spots.insert(0, spot.clone());
+                        self.cluster.spots_changed();
                         // Hook pluginów Rhai na nowy spot DX.
                         self.services.plugin_engine.run_on_dx_spot(
                             &spot.spotter,
@@ -569,6 +571,7 @@ impl SpLogApp {
     /// Usuwa spoty starsze niż limit z ustawień i przycina listę do limitu liczby.
     pub fn prune_cluster_spots(&mut self, now_ts: i64) {
         let max_age = self.config.cluster_spots.max_age_secs();
+        let before = self.cluster.spots.len();
         if self
             .cluster
             .spots
@@ -582,6 +585,9 @@ impl SpLogApp {
         self.cluster
             .spots
             .truncate(self.config.cluster_spots.max_count());
+        if self.cluster.spots.len() != before {
+            self.cluster.spots_changed();
+        }
     }
 
     /// Odbiór asynchronicznych danych korespondenta z Callbook / HamQTH / Callook / QRZ
@@ -634,8 +640,12 @@ impl SpLogApp {
     }
 
     /// Odbiór asynchronicznych komunikatów z synchronizacji online (LoTW, eQSL, Club Log, QRZ, Aktualizacje baz)
+    /// Komunikaty i skutki zadań synchronizacji. `10B.1b` (`B-03`): komunikat sukcesu nie
+    /// przebudowuje już dziennika — potwierdzenia QSL docierają deltami (`DeltaHub`), upload
+    /// unieważnia tylko swoje wiersze w cache stron, a pełną przebudowę zleca wyłącznie
+    /// [`crate::gui::state::online_sync::SyncEffect::RebuildLog`].
     pub fn poll_online_sync_logs(&mut self) {
-        while let Ok((msg, rebuild_awards)) = self.online.sync_log_rx.try_recv() {
+        while let Ok((msg, success)) = self.online.sync_log_rx.try_recv() {
             self.online.online_sync_logs.push(msg.clone());
             if self.online.online_sync_logs.len() > 500 {
                 let excess = self.online.online_sync_logs.len() - 500;
@@ -643,16 +653,25 @@ impl SpLogApp {
             }
             self.gui.chrome.status_message = Some(msg.clone());
             self.gui.chrome.push_status_toast(
-                if rebuild_awards {
+                if success {
                     crate::gui::state::ToastSeverity::Success
                 } else {
                     crate::gui::state::ToastSeverity::Info
                 },
                 msg,
             );
-            if rebuild_awards {
-                self.rebuild_awards_full();
+        }
+        let mut rebuild = false;
+        while let Ok(effect) = self.online.sync_effect_rx.try_recv() {
+            match effect {
+                crate::gui::state::online_sync::SyncEffect::RebuildLog => rebuild = true,
+                crate::gui::state::online_sync::SyncEffect::InvalidateRows(ids) => {
+                    self.log.pages.invalidate(&ids);
+                }
             }
+        }
+        if rebuild {
+            self.rebuild_awards_full();
         }
     }
 

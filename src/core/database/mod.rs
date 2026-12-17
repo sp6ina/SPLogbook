@@ -75,6 +75,16 @@ pub struct LogDatabase {
     defer_publish: std::cell::Cell<bool>,
 }
 
+/// Wynik zadania odczytu przerwanego przez zlecającego (`SQLITE_INTERRUPT`): podmiana pliku
+/// bazy albo zamknięcie programu (`10B.1b`, `B-05`, `B-06`). GUI nie sięga po typy `rusqlite`
+/// (D-29).
+pub fn cancelled_read<T>() -> Result<T> {
+    Err(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+        None,
+    ))
+}
+
 impl LogDatabase {
     fn from_conn(conn: Connection) -> Self {
         Self {

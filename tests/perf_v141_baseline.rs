@@ -2331,7 +2331,7 @@ fn perf_v141_gui_data_baseline_e2e() {
     let report = json!({
         "schema": REPORT_SCHEMA,
         "stage": "STAGE-V141-PERF-BASELINE",
-        "gate": "v1.5.0 #10 (10B.1): final v1.5.0 measurement — D-13 budgets, O12 log_qso diagnostics",
+        "gate": "v1.5.0 #10 (10B.1b): after audit pass B, frame-after-save optimizations — D-13 budgets, O12 log_qso diagnostics",
         "generated_unix_s": unix_nanos_now() / 1_000_000_000,
         "app_version": env!("CARGO_PKG_VERSION"),
         "git_commit": git_commit(),

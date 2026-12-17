@@ -98,7 +98,23 @@ impl AwardsSink {
         if std::mem::take(&mut rebuild.overflowed) {
             return Err(RebuildOverflow);
         }
-        for delta in pending.unwrap_or_default() {
+        let pending = pending.unwrap_or_default();
+        // `10B.1b` (`B-02`): operacja masowa zatwierdzona w trakcie przebudowy niesie
+        // `JournalReset` bez zmian rekordów — jej treści nie ma ani w migawce, ani w buforze,
+        // więc wynik byłby nieaktualny. Odrzucenie (jak przepełnienie) ponawia przebudowę z
+        // nowej migawki (`LogLoader::rebuild_awards`).
+        let reset = pending.iter().any(|delta| {
+            delta.seq() > snapshot_seq
+                && matches!(delta.as_ref(), QsoDelta::JournalReset { .. })
+                && engine
+                    .scoped_journal_id
+                    .as_deref()
+                    .is_none_or(|journal| delta.touches(journal))
+        });
+        if reset {
+            return Err(RebuildOverflow);
+        }
+        for delta in pending {
             if delta.seq() > snapshot_seq {
                 apply_delta(&mut engine, &delta);
             }

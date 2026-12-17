@@ -2065,6 +2065,7 @@
   "ws_preset.eme.name": "EME (Mond)",
   "ws_preset.eme.desc": "Mondverbindungen: VFO, QSO, Logbuch und Sonnenbedingungen (Mondposition im Astronomiefenster).",
   "common.example": "z. B. {value}",
+  "common.retry": "Erneut versuchen",
   "js8.qso_added": "JS8Call: QSO mit {call} automatisch hinzugefügt",
   "prop.layer": "Schicht",
   "prop.status_open": "Offen",

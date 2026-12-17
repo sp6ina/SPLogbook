@@ -404,6 +404,23 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     let lang = app.gui.appearance.language;
     let palette = ui.palette();
 
+    // `10B.1b` (`B-12`): budowa indeksu zawiodła — komunikat i „Ponów” zamiast spinnera.
+    if app.log.index.is_none()
+        && let Some(error) = app.log.index_error.clone()
+    {
+        let mut retry = false;
+        ui.horizontal(|ui| {
+            ui.colored_label(
+                palette.danger,
+                Msg::new(key::LOG_LOAD_ERROR).arg("err", &error).text(lang),
+            );
+            retry = ui.button(tr(key::COMMON_RETRY, lang)).clicked();
+        });
+        if retry {
+            app.request_log_load(crate::core::log_index::loader::steps::ALL);
+        }
+        return;
+    }
     // `v1.5.0` #5: wiersze tabeli to wynik silnika `LogIndex` z workera `log-view`.
     if app.log.result.is_none()
         && app.startup_status() == crate::gui::state::StartupStatus::LoadingLog
@@ -557,6 +574,9 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         if render_log_empty_state(ui, &palette, lang, empty) {
             app.log_view.search_query.clear();
             app.clear_drill_down();
+            // `10B.1b` (`B-11`): „Wyczyść filtr” zdejmuje też filtr zaawansowany.
+            app.clear_advanced_filter();
+            app.gui.dialogs.advanced_filter_dialog.is_filtered_active = false;
         }
         return;
     }

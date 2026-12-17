@@ -23,18 +23,12 @@ pub struct JournalManagerDialog {
     pub status_message: Option<Msg>,
 }
 
-/// Blokada bazy na czas jednej operacji; zatruty mutex nie blokuje okna.
-fn lock_db(db: &std::sync::Mutex<LogDatabase>) -> std::sync::MutexGuard<'_, LogDatabase> {
-    db.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+/// Błąd operacji okna dziennika: błąd bazy (`DbHandle`/SQLite) albo odmowa domenowa.
+fn handle_error(e: &crate::core::database::DbError) -> Msg {
+    crate::core::i18n::Msg::new(key::JOURNAL_DATABASE_ERROR).arg("detail", e.to_string())
 }
 
 impl JournalManagerDialog {
-    pub fn reload(&mut self, db: &LogDatabase) {
-        if let Ok(list) = db.get_all_journals() {
-            self.set_journals(list);
-        }
-    }
-
     /// Lista dzienników z puli RO `DbHandle` (`v1.5.0` #6, O13) — bez blokady pisarza.
     pub fn reload_from(&mut self, db: &crate::core::database::DbHandle) {
         match db.read_blocking(LogDatabase::get_all_journals) {
@@ -48,11 +42,13 @@ impl JournalManagerDialog {
         self.selected_index = self.journals.iter().position(|j| j.is_default).unwrap_or(0);
     }
 
-    /// Rysuje okno; baza jest blokowana tylko na czas pojedynczej operacji (H-12).
+    /// Rysuje okno; baza jest używana tylko na czas pojedynczej operacji (H-12) — od
+    /// `10B.1b` (`C-07`) przez kolejki `DbHandle` (zapis u jedynego pisarza, lista z puli RO,
+    /// obie objęte `SwapGuard`).
     pub fn render(
         &mut self,
         ctx: &egui::Context,
-        db: &std::sync::Mutex<LogDatabase>,
+        db: &crate::core::database::DbHandle,
         lang: Language,
         on_journal_switched: &mut dyn FnMut(&Journal),
     ) {
@@ -135,12 +131,13 @@ impl JournalManagerDialog {
                                     description: self.new_journal_desc.trim().to_string(),
                                     is_default: false,
                                 };
-                                let db = lock_db(db);
-                                match db.create_journal(&journal) {
+                                let created =
+                                    db.write_blocking(move |db| db.create_journal(&journal));
+                                match created {
                                     Ok(()) => {
                                         self.status_message = None;
                                         self.show_create_form = false;
-                                        self.reload(&db);
+                                        self.reload_from(db);
                                     }
                                     Err(e) => {
                                         log::warn!("Failed to create journal: {e}");
@@ -197,16 +194,22 @@ impl JournalManagerDialog {
                                                     .button(tr(key::JOURNAL_ACTIVATE, lang))
                                                     .clicked()
                                                 {
-                                                    let activated =
-                                                        lock_db(db).set_active_journal(&journal.id);
+                                                    let id = journal.id.clone();
+                                                    let activated = db.write_blocking(move |db| {
+                                                        Ok(db.set_active_journal(&id))
+                                                    });
                                                     match activated {
-                                                        Ok(()) => {
+                                                        Ok(Ok(())) => {
                                                             self.status_message = None;
                                                             switched_journal =
                                                                 Some(journal.clone());
                                                         }
-                                                        Err(e) => {
+                                                        Ok(Err(e)) => {
                                                             self.status_message = Some(e.msg());
+                                                        }
+                                                        Err(e) => {
+                                                            self.status_message =
+                                                                Some(handle_error(&e));
                                                         }
                                                     }
                                                 }
@@ -219,15 +222,21 @@ impl JournalManagerDialog {
                                                         ))
                                                         .clicked()
                                                 {
-                                                    let deleted =
-                                                        lock_db(db).delete_journal(&journal.id);
+                                                    let id = journal.id.clone();
+                                                    let deleted = db.write_blocking(move |db| {
+                                                        Ok(db.delete_journal(&id))
+                                                    });
                                                     match deleted {
-                                                        Ok(()) => {
+                                                        Ok(Ok(())) => {
                                                             self.status_message = None;
                                                             reload_needed = true;
                                                         }
-                                                        Err(e) => {
+                                                        Ok(Err(e)) => {
                                                             self.status_message = Some(e.msg());
+                                                        }
+                                                        Err(e) => {
+                                                            self.status_message =
+                                                                Some(handle_error(&e));
                                                         }
                                                     }
                                                 }
@@ -258,7 +267,7 @@ impl JournalManagerDialog {
                     reload_needed = true;
                 }
                 if reload_needed {
-                    self.reload(&lock_db(db));
+                    self.reload_from(db);
                 }
 
                 if let Some(msg) = &self.status_message {

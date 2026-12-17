@@ -23,19 +23,52 @@ use crate::cloud::upload_plan::{
     BatchOutcome, JournalId, PlanError, SelectionPolicy, UploadPlan, UploadRunReport, UploadTarget,
     run_plan,
 };
-use crate::core::database::LogDatabase;
 use crate::core::database::upload_checkpoint::BatchCheckpointSet;
 use crate::core::database::upload_checkpoint::CheckpointError;
 use crate::core::database::upload_checkpoint::InterruptedUploadPlan;
+use crate::core::database::{DbHandle, LogDatabase};
 use crate::core::i18n::{Language, Msg, key};
 use crate::gui::app::SpLogApp;
-use crate::gui::state::online_sync::UploadRun;
+use crate::gui::state::online_sync::{SyncEffect, UploadRun};
+#[cfg(test)]
 use std::sync::{Arc, Mutex};
 
-/// Współdzielone połączenie piszące dziennika (model przejściowy `v1.5.0` #3, O1); nie mylić
-/// z [`crate::core::database::DbHandle`].
-type SharedLog = Arc<Mutex<LogDatabase>>;
 type LogTx = std::sync::mpsc::Sender<(String, bool)>;
+type EffectTx = std::sync::mpsc::Sender<SyncEffect>;
+
+/// Zadanie pisarza `DbHandle` z wątku blokującego (`10B.1b`, `B-03`): zapisy checkpointów i
+/// statusu wysyłki podlegają `SwapGuard` (podmiana pliku bazy czeka na nie albo je odrzuca),
+/// a worker Tokio nie czeka na bazę.
+async fn db_write<T, F>(db: &DbHandle, f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&LogDatabase) -> Result<T, String> + Send + 'static,
+{
+    let db = db.clone();
+    tokio::task::spawn_blocking(move || {
+        db.write_blocking(move |db| Ok(f(db)))
+            .map_err(|error| error.to_string())
+            .and_then(|result| result)
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.to_string()))
+}
+
+/// Odczyt z puli czytelników `DbHandle` z wątku blokującego (`B-03`).
+async fn db_read<T, F>(db: &DbHandle, f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&LogDatabase) -> Result<T, String> + Send + 'static,
+{
+    let db = db.clone();
+    tokio::task::spawn_blocking(move || {
+        db.read_blocking(move |db| Ok(f(db)))
+            .map_err(|error| error.to_string())
+            .and_then(|result| result)
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.to_string()))
+}
 
 /// Dane uwierzytelniające i konfiguracja potrzebne do wysłania paczki.
 ///
@@ -337,8 +370,9 @@ pub(crate) fn run_upload(
         );
     }
 
-    let db: SharedLog = app.services.log_db.clone();
+    let db: DbHandle = app.services.db.clone();
     let tx: LogTx = app.online.sync_log_tx.clone();
+    let effects: EffectTx = app.online.sync_effect_tx.clone();
     tokio::spawn(async move {
         // Strażnik zwalnia usługę dopiero po raporcie końcowym.
         let run = run;
@@ -349,6 +383,7 @@ pub(crate) fn run_upload(
             credentials,
             db,
             tx.clone(),
+            effects,
             &run,
             lang,
         )
@@ -395,8 +430,9 @@ async fn execute_plan(
     checkpoint: BatchCheckpointSet,
     transport: Transport,
     credentials: UploadCredentialsSnapshot,
-    db: SharedLog,
+    db: DbHandle,
     tx: LogTx,
+    effects: EffectTx,
     run: &UploadRun,
     lang: Language,
 ) -> UploadRunReport {
@@ -416,6 +452,7 @@ async fn execute_plan(
         let credentials = credentials.clone();
         let db = db.clone();
         let tx = tx.clone();
+        let effects = effects.clone();
         let journal_id = journal_id.clone();
         let plan_id = plan_id.clone();
         let persisted_state = persisted_states
@@ -447,27 +484,24 @@ async fn execute_plan(
                         // Dowód akceptacji jest trwały: dokańczamy wyłącznie lokalny
                         // zapis statusu i daty, bez ponownej wysyłki.
                         let committed = {
-                            let db = db.clone();
                             let plan_id = plan_id.clone();
                             let ordinal = batch.index();
-                            tokio::task::spawn_blocking(move || {
-                                db.lock()
-                                    .map_err(|_| "database unavailable".to_string())
-                                    .and_then(|guard| {
-                                        guard
-                                            .commit_batch_acceptance_with_dates(
-                                                &plan_id,
-                                                ordinal,
-                                                checkpoint_now(),
-                                            )
-                                            .map_err(|error| error.to_string())
-                                    })
+                            db_write(&db, move |db| {
+                                db.commit_batch_acceptance_with_dates(
+                                    &plan_id,
+                                    ordinal,
+                                    checkpoint_now(),
+                                )
+                                .map_err(|error| error.to_string())
                             })
                             .await
-                            .unwrap_or_else(|error| Err(error.to_string()))
                         };
                         return match committed {
                             Ok(_) => {
+                                // B-03: status wysyłki nie zmienia dyplomów ani `LogIndex` —
+                                // wyłącznie wiersze w cache stron.
+                                let _ = effects
+                                    .send(SyncEffect::InvalidateRows(batch.record_ids().to_vec()));
                                 let _ = tx.send((
                                     Msg::new(key::SYNC_UPLOAD_BATCH_COMMITTED)
                                         .arg("service", target.label())
@@ -527,6 +561,7 @@ async fn execute_plan(
                     batch.index(),
                     batch.record_ids().to_vec(),
                     db,
+                    effects,
                 )
                 .await;
                 let _ = tx.send((
@@ -557,7 +592,8 @@ async fn execute_batch(
     journal_id: &JournalId,
     ordinal: usize,
     record_ids: Vec<i64>,
-    db: SharedLog,
+    db: DbHandle,
+    effects: EffectTx,
 ) -> BatchOutcome {
     let expected = record_ids.len();
 
@@ -565,12 +601,12 @@ async fn execute_batch(
     //    Stan paczki pozostaje `Planned`, dopóki ładunek nie jest kompletny:
     //    brak wysyłki nie może zostawić trwałego śladu „w locie”.
     let qsos = {
-        let fetched = match db.lock() {
-            Ok(guard) => guard
-                .get_qsos_by_ids_for_journal(journal_id, &record_ids)
-                .map_err(|error| error.to_string()),
-            Err(_) => Err("database unavailable".to_string()),
-        };
+        let (journal, ids) = (journal_id.clone(), record_ids.clone());
+        let fetched = db_read(&db, move |db| {
+            db.get_qsos_by_ids_for_journal(&journal, &ids)
+                .map_err(|error| error.to_string())
+        })
+        .await;
         match fetched {
             Ok(qsos) => qsos,
             Err(detail) => return BatchOutcome::Failed { detail },
@@ -592,20 +628,15 @@ async fn execute_batch(
     // 3. `Prepared → InFlight`: od tego momentu przerwanie procesu oznacza
     //    `Unknown` po restarcie — nigdy `Accepted`.
     let started = {
-        let db = db.clone();
         let plan_id = plan_id.to_string();
-        tokio::task::spawn_blocking(move || {
-            let guard = db.lock().map_err(|_| "database unavailable".to_string())?;
-            guard
-                .prepare_upload_batch(&plan_id, ordinal, &payload_digest, checkpoint_now())
+        db_write(&db, move |db| {
+            db.prepare_upload_batch(&plan_id, ordinal, &payload_digest, checkpoint_now())
                 .map_err(|error| error.to_string())?;
-            guard
-                .start_upload_batch(&plan_id, ordinal, checkpoint_now())
+            db.start_upload_batch(&plan_id, ordinal, checkpoint_now())
                 .map_err(|error| error.to_string())?;
             Ok::<(), String>(())
         })
         .await
-        .unwrap_or_else(|error| Err(error.to_string()))
     };
     if let Err(detail) = started {
         return BatchOutcome::Failed { detail };
@@ -699,19 +730,12 @@ async fn execute_batch(
     //    jako `Unknown`, bo nie dowodzi, że żądanie nie dotarło do usługi.
     let snapshot = OutcomeSnapshot::from_outcome(&outcome, expected);
     let recorded = {
-        let db = db.clone();
         let plan_id = plan_id.to_string();
-        tokio::task::spawn_blocking(move || {
-            db.lock()
-                .map_err(|_| "database unavailable".to_string())
-                .and_then(|guard| {
-                    guard
-                        .record_upload_batch_outcome(&plan_id, ordinal, snapshot, checkpoint_now())
-                        .map_err(|error| error.to_string())
-                })
+        db_write(&db, move |db| {
+            db.record_upload_batch_outcome(&plan_id, ordinal, snapshot, checkpoint_now())
+                .map_err(|error| error.to_string())
         })
         .await
-        .unwrap_or_else(|error| Err(error.to_string()))
     };
     if let Err(detail) = recorded {
         return BatchOutcome::Failed { detail };
@@ -725,37 +749,34 @@ async fn execute_batch(
         return outcome;
     }
     let committed = {
-        let db = db.clone();
         let plan_id_for_commit = plan_id.to_string();
-        tokio::task::spawn_blocking(move || {
-            db.lock()
-                .map_err(|_| "database unavailable".to_string())
-                .and_then(|guard| {
-                    guard
-                        .commit_batch_acceptance_with_dates(
-                            &plan_id_for_commit,
-                            ordinal,
-                            checkpoint_now(),
-                        )
-                        .map_err(|error| error.to_string())
-                })
+        db_write(&db, move |db| {
+            db.commit_batch_acceptance_with_dates(&plan_id_for_commit, ordinal, checkpoint_now())
+                .map_err(|error| error.to_string())
         })
         .await
-        .unwrap_or_else(|error| Err(error.to_string()))
     };
     match committed {
-        Ok(_) => BatchOutcome::Accepted,
+        Ok(_) => {
+            // B-03: `*_qsl_sent` nie zmienia dyplomów ani `LogIndex` — bez pełnej przebudowy,
+            // tylko odświeżenie tych wierszy w cache stron.
+            let _ = effects.send(SyncEffect::InvalidateRows(record_ids));
+            BatchOutcome::Accepted
+        }
         Err(detail) => {
             // Trwały dowód istnieje, ale lokalny zapis się nie powiódł —
             // paczka musi wymagać rozstrzygnięcia, nigdy cichego sukcesu.
-            if let Ok(guard) = db.lock() {
-                let _ = guard.mark_batch_recovery_required(
-                    plan_id,
+            let plan_id = plan_id.to_string();
+            let _ = db_write(&db, move |db| {
+                db.mark_batch_recovery_required(
+                    &plan_id,
                     ordinal,
                     crate::cloud::upload_checkpoint::ErrorClass::RowCountMismatch,
                     checkpoint_now(),
-                );
-            }
+                )
+                .map_err(|error| error.to_string())
+            })
+            .await;
             BatchOutcome::Failed { detail }
         }
     }
@@ -1254,12 +1275,13 @@ mod tests {
         assert_eq!(restored.batch_size(), 2);
         assert_eq!(checkpoint.resumable_ordinals(), vec![1, 2]);
 
-        let db: SharedLog = Arc::new(Mutex::new(db));
+        let db = DbHandle::new(Arc::new(Mutex::new(db)));
         let activity = crate::gui::state::online_sync::UploadActivity::default();
         let run = activity
             .begin(UploadTarget::Lotw, restored.batch_count())
             .expect("run");
         let (tx, rx) = std::sync::mpsc::channel();
+        let (effects_tx, effects_rx) = std::sync::mpsc::channel();
         let sent = Arc::new(Mutex::new(Vec::new()));
         let report = execute_plan(
             restored,
@@ -1268,6 +1290,7 @@ mod tests {
             credentials(),
             db.clone(),
             tx,
+            effects_tx,
             &run,
             Language::En,
         )
@@ -1288,8 +1311,22 @@ mod tests {
         drop(run);
         let log: Vec<String> = rx.try_iter().map(|(text, _)| text).collect();
         assert!(log.iter().any(|line| line.contains("1/3")), "{log:?}");
+        // `10B.1b` (B-03): wysłane paczki unieważniają wyłącznie swoje wiersze w cache stron —
+        // żadna nie zleca pełnej przebudowy dziennika.
+        let effects: Vec<SyncEffect> = effects_rx.try_iter().collect();
+        let mut invalidated: Vec<i64> = effects
+            .iter()
+            .flat_map(|effect| match effect {
+                SyncEffect::InvalidateRows(ids) => ids.clone(),
+                SyncEffect::RebuildLog => panic!("an upload must not rebuild the log"),
+            })
+            .collect();
+        invalidated.sort_unstable();
+        let mut expected_ids = plan.record_ids()[2..].to_vec();
+        expected_ids.sort_unstable();
+        assert_eq!(invalidated, expected_ids, "batches 2 and 3 only");
 
-        let guard = db.lock().unwrap();
+        let guard = db.legacy_writer().lock().unwrap();
         let after = guard
             .load_upload_checkpoint_set(plan.plan_id())
             .expect("after");

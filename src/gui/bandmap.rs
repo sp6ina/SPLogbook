@@ -161,9 +161,10 @@ pub fn segment_colors(
 }
 
 /// Spoty klastra pogrupowane po paśmie (pozycje w `ClusterState::spots`, rosnąco po
-/// częstotliwości). Przebudowa tylko po zmianie listy spotów (odcisk: długość oraz pierwszy i
-/// ostatni spot — lista zmienia się wyłącznie przez wstawienie na początek, usunięcie,
-/// przycięcie albo wyczyszczenie), więc N pasków nie filtruje całej listy w każdej klatce.
+/// częstotliwości). Przebudowa tylko po zmianie listy spotów — `10B.1b` (`B-14`): po zmianie
+/// monotonicznej wersji `ClusterState::spots_version` (dawny odcisk długości i skrajnych
+/// spotów nie widział odświeżenia spotu ze środka listy), więc N pasków nie filtruje całej
+/// listy w każdej klatce.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BandSpotIndex {
     stamp: Option<u64>,
@@ -176,23 +177,11 @@ fn spot_hz(spot: &DxSpot) -> u64 {
     (spot.frequency_khz * 1000.0).round().max(0.0) as u64
 }
 
-fn spots_stamp(spots: &[DxSpot]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    spots.len().hash(&mut h);
-    for spot in [spots.first(), spots.last()].into_iter().flatten() {
-        spot.dx_call.hash(&mut h);
-        spot.time_utc.hash(&mut h);
-        spot.received_at.hash(&mut h);
-        spot.frequency_khz.to_bits().hash(&mut h);
-    }
-    h.finish()
-}
-
 impl BandSpotIndex {
-    /// Przebudowuje indeks, gdy lista spotów się zmieniła; `true` = przebudowano.
-    pub fn refresh(&mut self, spots: &[DxSpot]) -> bool {
-        let stamp = spots_stamp(spots);
+    /// Przebudowuje indeks, gdy wersja listy spotów (`ClusterState::spots_version`) się
+    /// zmieniła; `true` = przebudowano.
+    pub fn refresh(&mut self, spots: &[DxSpot], version: u64) -> bool {
+        let stamp = version;
         if self.stamp == Some(stamp) {
             return false;
         }
@@ -346,7 +335,10 @@ pub fn apply_bandmap_action(app: &mut SpLogApp, action: BandmapAction) {
 /// Panorama pasma: paski obok siebie (do [`MAX_BANDMAP_PANES`]), „+” dodaje pasek, „×”
 /// zamyka dodatkowy, „⧉” odpina pasek do pływającego okna.
 pub fn render_bandmap_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
-    app.gui.windows.bandmap_spots.refresh(&app.cluster.spots);
+    app.gui
+        .windows
+        .bandmap_spots
+        .refresh(&app.cluster.spots, app.cluster.spots_version);
     let lang = app.gui.appearance.language;
     let mut actions: Vec<BandmapAction> = Vec::new();
     {
@@ -741,8 +733,9 @@ mod tests {
             spot("X", 12_000.0, 0),
         ];
         let mut index = BandSpotIndex::default();
-        assert!(index.refresh(&spots));
-        assert!(!index.refresh(&spots), "same list — no rebuild");
+        let mut version = 0u64;
+        assert!(index.refresh(&spots, version));
+        assert!(!index.refresh(&spots, version), "same version — no rebuild");
         let calls = |index: &BandSpotIndex, spots: &[DxSpot], band: &str| -> Vec<String> {
             index
                 .in_band(band)
@@ -759,17 +752,43 @@ mod tests {
         assert_eq!(index.in_band("10m"), [0_usize; 0]);
         // Każda zmiana listy (nowy spot, odświeżenie, przycięcie, wyczyszczenie) przebudowuje.
         spots.insert(0, spot("D", 7_010.0, 4));
-        assert!(index.refresh(&spots));
+        version += 1;
+        assert!(index.refresh(&spots, version));
         assert_eq!(calls(&index, &spots, "40m"), ["D", "C"]);
         let replaced = spots.remove(1);
         spots.insert(0, spot(&replaced.dx_call, replaced.frequency_khz, 5));
-        assert!(index.refresh(&spots));
+        version += 1;
+        assert!(index.refresh(&spots, version));
         spots.truncate(2);
-        assert!(index.refresh(&spots));
+        version += 1;
+        assert!(index.refresh(&spots, version));
         assert_eq!(calls(&index, &spots, "20m"), ["B"]);
         spots.clear();
-        assert!(index.refresh(&spots));
+        version += 1;
+        assert!(index.refresh(&spots, version));
         assert_eq!(index.in_band("20m"), [0_usize; 0]);
         assert_eq!(index.rebuilds, 5);
+    }
+
+    /// `10B.1b` (`B-14`): spot ze środka listy zmienia pasmo, a długość i skrajne spoty są
+    /// identyczne — dawny odcisk (`len`, pierwszy, ostatni) nie widział zmiany; wersja listy
+    /// wymusza przebudowę i spot trafia do właściwego paska.
+    #[test]
+    fn b_14_a_middle_spot_change_rebuilds_the_index() {
+        let mut spots = vec![
+            spot("A", 14_010.0, 3),
+            spot("M", 14_020.0, 2),
+            spot("Z", 14_030.0, 1),
+        ];
+        let mut index = BandSpotIndex::default();
+        assert!(index.refresh(&spots, 0));
+        spots[1] = spot("M", 7_020.0, 2);
+        assert!(index.refresh(&spots, 1), "the version changed");
+        let forty: Vec<&str> = index
+            .in_band("40m")
+            .iter()
+            .map(|n| spots[*n].dx_call.as_str())
+            .collect();
+        assert_eq!(forty, ["M"]);
     }
 }

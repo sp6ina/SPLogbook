@@ -74,6 +74,12 @@ impl Default for BandmapConfig {
     }
 }
 
+/// Najmniejsze `id` paska, którego `taken` nie zgłasza zajętego (pasków jest najwyżej
+/// [`MAX_BANDMAP_PANES`], więc wynik jest zawsze mały).
+fn free_pane_id(taken: impl Fn(u32) -> bool) -> u32 {
+    (0..=u32::MAX).find(|id| !taken(*id)).unwrap_or(0)
+}
+
 impl BandmapConfig {
     /// Porządkuje wczytaną konfigurację: co najmniej jeden i najwyżej
     /// [`MAX_BANDMAP_PANES`] pasków, unikalne `id`, znane pasma, dozwolone powiększenia i co
@@ -85,11 +91,12 @@ impl BandmapConfig {
             return;
         }
         let mut seen = std::collections::HashSet::new();
-        let mut next = self.panes.iter().map(|p| p.id).max().unwrap_or(0);
+        let original: std::collections::HashSet<u32> = self.panes.iter().map(|p| p.id).collect();
         for pane in &mut self.panes {
             if !seen.insert(pane.id) {
-                next += 1;
-                pane.id = next;
+                // `10B.1b` (`B-10`): pierwsze wolne `id` zamiast `max + 1` — uszkodzony plik z
+                // `u32::MAX` nie przepełnia licznika (panika w debug, kolizja okien w release).
+                pane.id = free_pane_id(|id| seen.contains(&id) || original.contains(&id));
                 seen.insert(pane.id);
             }
             if let BandSource::Fixed(name) = &pane.source {
@@ -119,7 +126,14 @@ impl BandmapConfig {
         if !self.can_add() {
             return None;
         }
-        let id = self.panes.iter().map(|p| p.id + 1).max().unwrap_or(0);
+        // `B-10`: `max + 1` bez przepełnienia; przy `u32::MAX` — pierwsze wolne `id`.
+        let id = self
+            .panes
+            .iter()
+            .map(|p| p.id)
+            .max()
+            .map_or(Some(0), |max| max.checked_add(1))
+            .unwrap_or_else(|| free_pane_id(|id| self.panes.iter().any(|p| p.id == id)));
         self.panes.push(BandmapPane {
             id,
             source,
@@ -315,5 +329,34 @@ mod tests {
         assert_eq!(step_zoom(1, 1), 2);
         assert_eq!(step_zoom(8, 1), 8);
         assert_eq!(step_zoom(5, 1), 2, "an invalid level restarts at 1x");
+    }
+
+    /// `10B.1b` (`B-10`): uszkodzony plik z `"id": 4294967295` (i duplikatami) nie przepełnia
+    /// licznika `id` w `normalize()` ani w `add_pane()` — `id` pozostają unikalne.
+    #[test]
+    fn b_10_max_pane_id_does_not_overflow() {
+        let pane = |id: u32| BandmapPane {
+            id,
+            ..BandmapPane::default()
+        };
+        let mut config = BandmapConfig {
+            panes: vec![pane(u32::MAX), pane(u32::MAX), pane(0)],
+        };
+        config.normalize();
+        let mut ids: Vec<u32> = config.panes.iter().map(|p| p.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 3, "unique ids: {:?}", config.panes);
+        let added = config.add_pane(BandSource::Auto).expect("room for a pane");
+        assert!(!config.panes[..3].iter().any(|p| p.id == added), "{added}");
+        let mut all: Vec<u32> = config.panes.iter().map(|p| p.id).collect();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), 4);
+        // Zwykła konfiguracja: `add_pane` dalej daje `max + 1`.
+        let mut plain = BandmapConfig {
+            panes: vec![pane(0), pane(2)],
+        };
+        assert_eq!(plain.add_pane(BandSource::Auto), Some(3));
     }
 }

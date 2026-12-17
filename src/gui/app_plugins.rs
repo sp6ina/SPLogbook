@@ -1,11 +1,12 @@
 use super::SpLogApp;
 use crate::core::i18n::{Msg, key};
 
-/// Odpowiedzi aplikacji dla funkcji pluginów `worked_before` i `dxcc_of`. Baza jest
-/// pytana bez czekania: zajęta baza daje odpowiedź „nie wiadomo”, a interfejs nie
-/// zatrzymuje się na zapytaniu pluginu.
+/// Odpowiedzi aplikacji dla funkcji pluginów `worked_before` i `dxcc_of`. `10B.1b` (`C-07`):
+/// zapytanie idzie przez pulę czytelników `DbHandle` — baza plikowa odpowiada bez czekania na
+/// połączenie piszące, a baza niedostępna (podmiana pliku, wstrzymanie, zamknięcie) daje od
+/// razu odpowiedź „nie wiadomo”; interfejs nie zatrzymuje się na zapytaniu pluginu.
 pub(crate) struct AppPluginQueries {
-    pub log_db: std::sync::Arc<std::sync::Mutex<crate::core::database::LogDatabase>>,
+    pub db: crate::core::database::DbHandle,
     pub prefix_matcher: std::sync::Arc<crate::core::prefix::PrefixMatcher>,
 }
 
@@ -16,8 +17,14 @@ impl crate::plugins::api::PluginQueries for AppPluginQueries {
         band: Option<&str>,
         mode: Option<&str>,
     ) -> Option<bool> {
-        let db = self.log_db.try_lock().ok()?;
-        db.worked_before(callsign, band, mode).ok()
+        let (callsign, band, mode) = (
+            callsign.to_string(),
+            band.map(str::to_string),
+            mode.map(str::to_string),
+        );
+        self.db
+            .read_blocking(move |db| db.worked_before(&callsign, band.as_deref(), mode.as_deref()))
+            .ok()
     }
 
     fn dxcc_of(&self, callsign: &str) -> Option<crate::plugins::api::DxccInfo> {
@@ -37,7 +44,7 @@ impl SpLogApp {
     pub fn connect_plugin_api(&self) {
         let engine = &self.services.plugin_engine;
         engine.set_queries(std::sync::Arc::new(AppPluginQueries {
-            log_db: std::sync::Arc::clone(&self.services.log_db),
+            db: self.services.db.clone(),
             prefix_matcher: std::sync::Arc::clone(&self.services.prefix_matcher),
         }));
         engine.set_bandplan(self.config.active_bandplan().clone());
@@ -317,6 +324,7 @@ impl SpLogApp {
         };
         self.locate_spot(&mut spot);
         self.cluster.spots.insert(0, spot);
+        self.cluster.spots_changed();
         self.gui.chrome.push_status_toast(
             crate::gui::state::ToastSeverity::Info,
             crate::core::i18n::Msg::new(crate::core::i18n::key::PLUGINS_LOCAL_SPOT)

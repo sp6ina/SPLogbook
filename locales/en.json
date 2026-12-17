@@ -2065,6 +2065,7 @@
   "ws_preset.eme.name": "EME (Moon bounce)",
   "ws_preset.eme.desc": "Moon bounce contacts: VFO, QSO, logbook and solar conditions (the Moon position is in the astronomy window).",
   "common.example": "e.g. {value}",
+  "common.retry": "Retry",
   "js8.qso_added": "JS8Call: QSO with {call} added automatically",
   "prop.layer": "Layer",
   "prop.status_open": "Open",

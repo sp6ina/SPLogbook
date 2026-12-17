@@ -122,7 +122,7 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                                 let busy_guard = app.online.begin_lotw_download();
                                                 let user = app.config.lotw_username.clone();
                                                 let pass = app.config.lotw_password.clone();
-                                                let log_db = app.services.log_db.clone();
+                                                let db = app.services.db.clone();
                                                 let journal_id = app.active_journal.id.clone();
                                                 tokio::spawn(async move {
                                                     let _busy_guard = busy_guard;
@@ -133,11 +133,12 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                                         .map_err(|e| e.to_string());
                                                     match report_res {
                                                         Ok(adif) => {
-                                                            // STAGE-V140-S1: paczki po QSL_MATCH_CHUNK_SIZE, blokada bazy
-                                                            // oddawana między paczkami; błąd bazy jest raportowany.
+                                                            // STAGE-V140-S1: paczki po QSL_MATCH_CHUNK_SIZE; `10B.1b` (B-03): każda
+                                                            // paczka to zadanie pisarza `DbHandle` (SwapGuard), delty po COMMIT
+                                                            // aktualizują indeks, dyplomy i strony — bez pełnej przebudowy.
                                                             let outcome = tokio::task::spawn_blocking(move || {
                                                                 let confs = crate::cloud::lotw::parse_lotw_confirmations(&adif);
-                                                                crate::core::database::qsl::apply_lotw_confirmations_chunked(&log_db, &journal_id, &confs, |_| {})
+                                                                crate::core::database::qsl::apply_lotw_confirmations_via_handle(&db, &journal_id, &confs, |_| {})
                                                                     .map_err(|e| e.to_string())
                                                             })
                                                             .await
@@ -206,7 +207,7 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                                 let busy_guard = app.online.begin_eqsl_download();
                                                 let user = app.config.eqsl_username.clone();
                                                 let pass = app.config.eqsl_password.clone();
-                                                let log_db = app.services.log_db.clone();
+                                                let db = app.services.db.clone();
                                                 let journal_id = app.active_journal.id.clone();
                                                 tokio::spawn(async move {
                                                     let _busy_guard = busy_guard;
@@ -214,11 +215,12 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                                     let _ = tx.send((tr(key::SYNC_EQSL_DOWNLOADING_INBOX, lang).to_string(), false));
                                                     match client.download_inbox_adif().await {
                                                         Ok(adif) => {
-                                                            // STAGE-V140-S1: paczki po QSL_MATCH_CHUNK_SIZE, blokada bazy
-                                                            // oddawana między paczkami; błąd bazy jest raportowany.
+                                                            // STAGE-V140-S1: paczki po QSL_MATCH_CHUNK_SIZE; `10B.1b` (B-03): każda
+                                                            // paczka to zadanie pisarza `DbHandle` (SwapGuard), delty po COMMIT
+                                                            // aktualizują indeks, dyplomy i strony — bez pełnej przebudowy.
                                                             let outcome = tokio::task::spawn_blocking(move || {
                                                                 let qsos = crate::core::adif::parse_adif(&adif);
-                                                                crate::core::database::qsl::apply_eqsl_confirmations_chunked(&log_db, &journal_id, &qsos, |_| {})
+                                                                crate::core::database::qsl::apply_eqsl_confirmations_via_handle(&db, &journal_id, &qsos, |_| {})
                                                                     .map_err(|e| e.to_string())
                                                             })
                                                             .await

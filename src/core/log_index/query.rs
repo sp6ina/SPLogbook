@@ -433,6 +433,23 @@ pub fn run_query(
     if cancel() {
         return Ok(None);
     }
+    // `10B.1b` (pkt 13, klatka po zapisie @500k): bez filtrów, przy domyślnym sortowaniu (data
+    // malejąco) i bez rekordów `chrono_utc = NULL` wynik to naturalny porządek bloków indeksu —
+    // malejący klucz `(chrono_utc, id)` jest tym samym porządkiem co klucz daty
+    // `(YYYYMMDD, HHMMSS, id)` malejąco (wartości `id` są unikalne). Bez 500k par kluczy,
+    // `civil_digits()` i sortowania.
+    if quick.is_none()
+        && advanced.is_none()
+        && query.drill.is_none()
+        && query.sort.column == 0
+        && !query.sort.ascending
+        && index.has_no_invalid_chrono()
+    {
+        return Ok(Some(QueryResult {
+            ids: index.entries().map(|e| e.id).collect(),
+            revision: index.revision(),
+        }));
+    }
     let drill = query.drill.as_ref().map(|d| DrillMatcher::new(index, d));
     let mut selected: Vec<&IndexEntry> = index
         .entries()
@@ -490,5 +507,71 @@ fn sort_entries(index: &LogIndex, entries: &mut [&IndexEntry], sort: SortSpec) {
                 *slot = e;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod fast_path_tests {
+    use super::*;
+    use crate::core::database::LogDatabase;
+    use crate::core::qso::QsoRecord;
+
+    /// Wynik pełnej ścieżki (filtr + `sort_entries`) — wyrocznia szybkiej ścieżki.
+    fn slow_ids(index: &LogIndex, sort: SortSpec) -> Vec<i64> {
+        let mut entries: Vec<&IndexEntry> = index.entries().collect();
+        sort_entries(index, &mut entries, sort);
+        entries.iter().map(|e| e.id).collect()
+    }
+
+    /// `10B.1b` (pkt 13): szybka ścieżka domyślnego sortowania daje dokładnie wynik pełnego
+    /// sortowania (także remisy w tej samej sekundzie i daty sprzed 1970), a z rekordem
+    /// `chrono_utc = NULL` albo innym sortowaniem działa pełna ścieżka.
+    #[test]
+    fn default_sort_fast_path_equals_the_full_sort() {
+        let db = LogDatabase::open_in_memory().unwrap();
+        let mut rows = Vec::new();
+        for n in 0..600u32 {
+            let mut q = QsoRecord::new(format!("SP{}F{}", n % 7, n % 13), "20m", "CW");
+            q.qso_date = format!("{}{:02}{:02}", 1960 + n % 70, 1 + n % 12, 1 + n % 28);
+            // Co piąty rekord w tej samej sekundzie co poprzedni (remis rozstrzyga `id`).
+            q.time_on = format!("{:02}{:02}00", (n / 5) % 24, (n / 5) % 60);
+            q.journal_id = Some("DEFAULT".to_string());
+            rows.push(q);
+        }
+        db.batch_insert_qsos(&rows).unwrap();
+        let index = LogIndex::build(&db, "DEFAULT").unwrap();
+        assert!(index.has_no_invalid_chrono());
+        let query = LogQuery {
+            sort: SortSpec {
+                column: 0,
+                ascending: false,
+            },
+            ..LogQuery::default()
+        };
+        let fast = run_query(&index, &query, &db, &|| false).unwrap().unwrap();
+        assert_eq!(fast.ids, slow_ids(&index, query.sort));
+        assert_eq!(fast.ids.len(), 600);
+
+        // Rekord bez `chrono_utc`: szybka ścieżka nieaktywna, wynik nadal = pełne sortowanie.
+        let mut bad = QsoRecord::new("SP0BAD", "20m", "CW");
+        bad.qso_date = "2026XX01".to_string();
+        bad.time_on = "120000".to_string();
+        bad.journal_id = Some("DEFAULT".to_string());
+        db.insert_qso(&bad).unwrap();
+        let index = LogIndex::build(&db, "DEFAULT").unwrap();
+        assert!(!index.has_no_invalid_chrono());
+        let full = run_query(&index, &query, &db, &|| false).unwrap().unwrap();
+        assert_eq!(full.ids, slow_ids(&index, query.sort));
+        let ascending = LogQuery {
+            sort: SortSpec {
+                column: 0,
+                ascending: true,
+            },
+            ..LogQuery::default()
+        };
+        let asc = run_query(&index, &ascending, &db, &|| false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(asc.ids, slow_ids(&index, ascending.sort));
     }
 }

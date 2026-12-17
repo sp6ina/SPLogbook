@@ -289,6 +289,13 @@ impl LogIndex {
         &self.0.interners
     }
 
+    /// Czy każdy wpis ma `chrono_utc` (`10B.1b`, pkt 13): wtedy porządek indeksu (malejący
+    /// klucz `(chrono_utc, id)`) jest dokładnie domyślnym sortowaniem tabeli po dacie malejąco.
+    #[must_use]
+    pub fn has_no_invalid_chrono(&self) -> bool {
+        self.0.invalid.is_empty()
+    }
+
     /// Surowa data/czas rekordu z `chrono_utc = NULL`.
     #[must_use]
     pub fn raw_time(&self, id: i64) -> Option<&RawTime> {
@@ -423,11 +430,21 @@ impl LogIndex {
     }
 
     /// Wpisy z wierszy (internery) i surowe czasy rekordów bez `chrono_utc`.
+    ///
+    /// `10B.1a`/`10B.1b` (`B-01`): wiele wierszy tego samego `id` w jednej delcie (np. dwa
+    /// `Updated` jednego QSO z raportu LoTW/eQSL) daje jeden wpis — ostatni stan.
     fn prepare(&self, rows: &[IndexRow]) -> Result<PreparedRows, IndexError> {
         let interners = &self.0.interners;
         let mut entries = Vec::with_capacity(rows.len());
         let mut raw = Vec::new();
-        for row in rows {
+        let mut seen = HashSet::with_capacity(rows.len());
+        let last_rows: Vec<&IndexRow> = {
+            let mut kept: Vec<&IndexRow> =
+                rows.iter().rev().filter(|r| seen.insert(r.id)).collect();
+            kept.reverse();
+            kept
+        };
+        for row in last_rows {
             let entry = entry_of(interners, row)?;
             if entry.chrono_utc == NO_CHRONO {
                 raw.push((entry.id, raw_time(row)));

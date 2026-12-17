@@ -50,6 +50,10 @@ impl SpotBadgeKind {
 
 pub struct ClusterState {
     pub spots: Vec<DxSpot>,
+    /// Wersja listy `spots` (`10B.1b`, `B-14`): rośnie przy każdej mutacji listy
+    /// ([`Self::spots_changed`]); indeks pasków panoramy przebudowuje się po jej zmianie
+    /// zamiast zgadywać zmianę z odcisku długości i skrajnych spotów.
+    pub spots_version: u64,
     pub badge_cache: HashMap<String, SpotBadgeKind>,
     pub connected: bool,
     pub connecting: bool,
@@ -74,10 +78,19 @@ pub struct ClusterState {
     pub award_last_error: Option<(crate::cluster::award_spots::AwardProgram, String)>,
 }
 
+impl ClusterState {
+    /// Zgłasza mutację listy `spots` (wstawienie, odświeżenie, usunięcie, przycięcie,
+    /// wyczyszczenie) — `B-14`.
+    pub fn spots_changed(&mut self) {
+        self.spots_version = self.spots_version.wrapping_add(1);
+    }
+}
+
 impl Default for ClusterState {
     fn default() -> Self {
         Self {
             spots: Vec::new(),
+            spots_version: 0,
             badge_cache: HashMap::new(),
             connected: false,
             connecting: false,

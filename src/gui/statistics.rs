@@ -72,6 +72,26 @@ pub fn render_statistics_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     });
     ui.separator();
 
+    // `10B.1b` (`B-05`): błąd zapytań — komunikat i „Ponów” zamiast trwałych zer.
+    let current = StatsCacheKey {
+        journal_id: app.active_journal.id.clone(),
+        revision: app.log_view.log_revision,
+    };
+    let failure = stats_slot()
+        .failed
+        .as_ref()
+        .filter(|(k, _)| *k == current)
+        .map(|(_, error)| error.clone());
+    if let Some(error) = failure {
+        ui.horizontal(|ui| {
+            ui.colored_label(palette.danger, error);
+            if ui.button(tr(key::COMMON_RETRY, lang)).clicked() {
+                retry_stats();
+            }
+        });
+        ui.separator();
+    }
+
     match app.log_view.stats_tab {
         0 => render_tab_monthly(app, ui),
         1 => render_tab_bands(app, ui),
@@ -86,7 +106,7 @@ pub fn render_statistics_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct StatsCacheKey {
     journal_id: String,
     revision: u64,
@@ -114,6 +134,15 @@ struct StatsSlot {
     waiting: Option<(StatsCacheKey, std::time::Instant)>,
     /// Pozostały czas odliczania do odświeżenia kafelka bez wejścia użytkownika.
     repaint_after: Option<std::time::Duration>,
+    /// `10B.1b` (`B-05`): zapytania dla klucza zawiodły (np. `Suspended` w trakcie podmiany
+    /// pliku) — wynik nie jest zapisywany w `ready`, kafelek pokazuje błąd i „Ponów”, a ten
+    /// klucz nie jest liczony ponownie bez decyzji operatora.
+    failed: Option<(StatsCacheKey, String)>,
+    /// Pokolenie cache (`B-05`): rośnie przy każdym unieważnieniu (zmiana dziennika, podmiana
+    /// pliku bazy, zamknięcie programu) — wynik spóźnionego wątku `stats` jest odrzucany.
+    generation: u64,
+    /// Wątek `stats` w toku (dołączany przy zamknięciu programu).
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 /// Odstęp od ostatniej zmiany rewizji do ponownego liczenia statystyk tego samego dziennika
@@ -130,12 +159,17 @@ enum StatsPlan {
     Spawn,
     /// Pokazać poprzedni wynik tego dziennika i odświeżyć po tym czasie.
     Wait(std::time::Duration),
+    /// Zapytania dla klucza zawiodły — czekamy na „Ponów” (`B-05`).
+    Failed,
 }
 
 impl StatsSlot {
     /// Pierwsze otwarcie (brak wyniku tego dziennika) i zmiana dziennika — od razu; nowa
     /// rewizja dziennika z wynikiem w cache — [`STATS_DEBOUNCE`] po ostatniej zmianie.
     fn plan(&mut self, key: &StatsCacheKey, now: std::time::Instant) -> StatsPlan {
+        if self.failed.as_ref().is_some_and(|(k, _)| k == key) {
+            return StatsPlan::Failed;
+        }
         if self.ready.as_ref().is_some_and(|(k, _)| k == key) || self.pending.as_ref() == Some(key)
         {
             self.waiting = None;
@@ -179,9 +213,65 @@ fn stats_slot() -> std::sync::MutexGuard<'static, StatsSlot> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Unieważnia cache statystyk, np. przy zmianie aktywnego dziennika (DATA-005)
+/// Unieważnia cache statystyk, np. przy zmianie aktywnego dziennika (DATA-005) i po podmianie
+/// pliku bazy (`10B.1b`, `B-05`). Wątek w toku zostaje (dołącza go [`shutdown_stats_worker`]),
+/// ale jego wynik należy już do starego pokolenia i jest odrzucany.
 pub fn invalidate_stats_cache() {
-    *stats_slot() = StatsSlot::default();
+    let mut slot = stats_slot();
+    let generation = slot.generation.wrapping_add(1);
+    let worker = slot.worker.take();
+    *slot = StatsSlot {
+        generation,
+        worker,
+        ..StatsSlot::default()
+    };
+}
+
+/// Zamknięcie programu (`B-05`): unieważnia cache i czeka najwyżej `timeout` na wątek `stats`
+/// (po zamknięciu `DbHandle` jego zapytanie kończy się od razu). Zwraca `true`, gdy wątku nie
+/// ma albo został dołączony.
+pub fn shutdown_stats_worker(timeout: std::time::Duration) -> bool {
+    invalidate_stats_cache();
+    let Some(worker) = stats_slot().worker.take() else {
+        return true;
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    while !worker.is_finished() {
+        if std::time::Instant::now() >= deadline {
+            log::warn!("the statistics worker is still running at exit; detached");
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let _ = worker.join();
+    true
+}
+
+/// Wynik wątku `stats` w slocie (`10B.1b`, `B-05`): tylko bieżące pokolenie i oczekiwany
+/// klucz; błąd (np. `Suspended` przy podmianie pliku) nie zapisuje wyzerowanych statystyk jako
+/// wyniku klucza, tylko stan błędu do „Ponów”.
+fn store_stats_result(
+    slot: &mut StatsSlot,
+    generation: u64,
+    job: StatsCacheKey,
+    data: StatsCacheData,
+    errors: Vec<String>,
+) {
+    if slot.generation != generation || slot.pending.as_ref() != Some(&job) {
+        return;
+    }
+    slot.pending = None;
+    if let Some(first) = errors.first() {
+        slot.failed = Some((job, first.clone()));
+    } else {
+        slot.ready = Some((job, data));
+    }
+    slot.errors = errors;
+}
+
+/// „Ponów” po błędzie statystyk (`B-05`).
+fn retry_stats() {
+    stats_slot().failed = None;
 }
 
 /// Wyniki zapytań statystyk (każde może zawieść osobno, jak dawniej).
@@ -249,30 +339,41 @@ fn stats_data(
     (data, errors)
 }
 
+/// Zapytania statystyk w jednym zadaniu puli. `cancelled` jest sprawdzane przed każdym z nich
+/// (`10B.1b`, `B-05`): podmiana pliku bazy i zamknięcie programu czekają najwyżej na jedno
+/// zapytanie, a nie na całą serię (~2–3 s przy 500k QSO).
 fn query_stats(
     db: &crate::core::database::DbHandle,
     journal_id: String,
+    cancelled: impl Fn() -> bool + Send + 'static,
 ) -> Result<StatsQueries, DbError> {
     db.read_blocking(move |db| {
+        let go_on = || {
+            if cancelled() {
+                crate::core::database::cancelled_read()
+            } else {
+                Ok(())
+            }
+        };
+        go_on()?;
+        let band = db.stats_qso_per_band_for_journal(&journal_id);
+        go_on()?;
+        let mode = db.stats_qso_per_mode_for_journal(&journal_id);
+        go_on()?;
+        let monthly = db.stats_qso_per_month_for_journal(&journal_id);
+        go_on()?;
+        let hourly = db.stats_activity_by_hour_for_journal(&journal_id);
+        go_on()?;
+        let countries = db.stats_top_countries_for_journal(&journal_id, 15);
+        go_on()?;
+        let qsl = db.stats_qsl_summary_for_journal(&journal_id);
         Ok(StatsQueries {
-            band: db
-                .stats_qso_per_band_for_journal(&journal_id)
-                .map_err(DbError::Sqlite),
-            mode: db
-                .stats_qso_per_mode_for_journal(&journal_id)
-                .map_err(DbError::Sqlite),
-            monthly: db
-                .stats_qso_per_month_for_journal(&journal_id)
-                .map_err(DbError::Sqlite),
-            hourly: db
-                .stats_activity_by_hour_for_journal(&journal_id)
-                .map_err(DbError::Sqlite),
-            countries: db
-                .stats_top_countries_for_journal(&journal_id, 15)
-                .map_err(DbError::Sqlite),
-            qsl: db
-                .stats_qsl_summary_for_journal(&journal_id)
-                .map_err(DbError::Sqlite),
+            band: band.map_err(DbError::Sqlite),
+            mode: mode.map_err(DbError::Sqlite),
+            monthly: monthly.map_err(DbError::Sqlite),
+            hourly: hourly.map_err(DbError::Sqlite),
+            countries: countries.map_err(DbError::Sqlite),
+            qsl: qsl.map_err(DbError::Sqlite),
         })
     })
 }
@@ -305,26 +406,26 @@ fn get_cached_stats(app: &mut SpLogApp) -> StatsCacheData {
         let wake = std::sync::Arc::clone(&app.runtime.egui_ctx);
         let lang = app.gui.appearance.language;
         let job = key.clone();
+        let generation = slot.generation;
         let spawned = std::thread::Builder::new()
             .name("stats".to_string())
             .spawn(move || {
-                let (data, errors) = stats_data(query_stats(&db, job.journal_id.clone()), lang);
-                let mut slot = stats_slot();
-                if slot.pending.as_ref() == Some(&job) {
-                    slot.pending = None;
-                    slot.ready = Some((job, data));
-                    slot.errors = errors;
-                }
-                drop(slot);
+                let cancelled = move || stats_slot().generation != generation;
+                let queried = query_stats(&db, job.journal_id.clone(), cancelled);
+                let (data, errors) = stats_data(queried, lang);
+                store_stats_result(&mut stats_slot(), generation, job, data, errors);
                 if let Ok(guard) = wake.lock()
                     && let Some(ctx) = guard.as_ref()
                 {
                     ctx.request_repaint();
                 }
             });
-        if let Err(e) = spawned {
-            log::error!("the statistics worker could not start: {e}");
-            slot.pending = None;
+        match spawned {
+            Ok(worker) => slot.worker = Some(worker),
+            Err(e) => {
+                log::error!("the statistics worker could not start: {e}");
+                slot.pending = None;
+            }
         }
     }
     slot.ready
@@ -1023,6 +1124,51 @@ mod tests {
             memory.qsl,
             db.stats_qsl_summary_for_journal("DEFAULT").unwrap()
         );
+    }
+
+    /// `10B.1b` (`B-05`): błąd zapytań nie zapisuje zer jako wyniku klucza — slot przechodzi
+    /// w stan błędu (bez ponownego liczenia w każdej klatce), „Ponów” liczy od nowa, a wynik
+    /// spóźnionego wątku starego pokolenia (podmiana pliku, zamknięcie) jest odrzucany.
+    #[test]
+    fn b_05_failed_statistics_are_not_cached_and_can_be_retried() {
+        let key = StatsCacheKey {
+            journal_id: "DEFAULT".to_string(),
+            revision: 7,
+        };
+        let now = std::time::Instant::now();
+        let mut slot = StatsSlot::default();
+        assert_eq!(slot.plan(&key, now), StatsPlan::Spawn);
+        slot.pending = Some(key.clone());
+        let mut data = StatsCacheData::default();
+        data.band = vec![("20m".to_string(), 3)];
+        store_stats_result(
+            &mut slot,
+            0,
+            key.clone(),
+            StatsCacheData::default(),
+            vec!["database suspended".to_string()],
+        );
+        assert!(slot.ready.is_none(), "zeros are not the result of the key");
+        assert_eq!(
+            slot.failed.as_ref().map(|(k, e)| (k, e.as_str())),
+            Some((&key, "database suspended"))
+        );
+        assert_eq!(slot.plan(&key, now), StatsPlan::Failed, "no respawn loop");
+        assert_eq!(slot.errors, ["database suspended"]);
+        // „Ponów”: klucz liczy się od nowa.
+        slot.failed = None;
+        assert_eq!(slot.plan(&key, now), StatsPlan::Spawn);
+        slot.pending = Some(key.clone());
+        // Wynik starego pokolenia jest odrzucany.
+        slot.generation = 1;
+        store_stats_result(&mut slot, 0, key.clone(), data.clone(), Vec::new());
+        assert!(slot.ready.is_none() && slot.pending.is_some());
+        store_stats_result(&mut slot, 1, key.clone(), data, Vec::new());
+        assert_eq!(
+            slot.ready.as_ref().map(|(k, d)| (k, d.band.clone())),
+            Some((&key, vec![("20m".to_string(), 3)]))
+        );
+        assert_eq!(slot.plan(&key, now), StatsPlan::Current);
     }
 
     /// `v1.5.0` #5: statystyki liczy wątek w tle zapytaniami SQL przez pulę RO; wynik po

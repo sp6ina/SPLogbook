@@ -2065,6 +2065,7 @@
   "ws_preset.eme.name": "EME (Луна)",
   "ws_preset.eme.desc": "Связи с отражением от Луны: VFO, QSO, журнал и солнечная активность (положение Луны в окне астрономии).",
   "common.example": "напр. {value}",
+  "common.retry": "Повторить",
   "js8.qso_added": "JS8Call: QSO с {call} добавлено автоматически",
   "prop.layer": "Слой",
   "prop.status_open": "Открыт",

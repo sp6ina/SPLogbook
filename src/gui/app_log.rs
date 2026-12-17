@@ -30,9 +30,22 @@ use std::time::{Duration, Instant};
 /// `DB_SWAP_DRAIN_TIMEOUT`, który obejmuje też pozostałe zadania puli).
 pub const LOG_WORKER_SWAP_TIMEOUT: Duration = Duration::from_secs(4);
 
+/// Najwięcej rekordów jednej delty wstawianych do cache stron (`10B.1b`, pkt 15): zapis i
+/// edycja pojedynczych QSO trafiają tam od razu, większa partia tylko unieważnia wiersze
+/// (nie wypiera cache tysiącami niewidocznych rekordów).
+const PAGE_INSERT_MAX: usize = crate::core::database::log_index_sql::ID_CHUNK;
+
 /// Strona wczytywana w całości przed rysowaniem tabeli; dłuższa (rozmiar „wszystkie”) jest
 /// doczytywana leniwie dla wierszy widocznych na ekranie.
 pub const PREFETCH_PAGE_ROWS: usize = 512;
+
+/// Wynik drenażu delt (`10B.1b`, `B-09`): `id` nałożone na widok i to, czy któraś delta
+/// (`JournalReset`) zleciła pełne przeładowanie dziennika w tle.
+#[derive(Debug, Default)]
+pub(crate) struct DrainedDeltas {
+    pub(crate) applied: Vec<i64>,
+    pub(crate) reset: bool,
+}
 
 impl SpLogApp {
     /// Uruchamia workery `log-load` i `log-view` (idempotentne; nie po zatrzymaniu na stałe).
@@ -78,6 +91,9 @@ impl SpLogApp {
         if self.log.halted {
             return;
         }
+        if requested & steps::INDEX != 0 {
+            self.log.index_error = None;
+        }
         self.start_log_workers();
         let journal = self.active_journal.id.clone();
         if self
@@ -114,6 +130,15 @@ impl SpLogApp {
         self.log.submitted = None;
         self.log.pages.clear();
         self.log_view.bump_revision();
+    }
+
+    /// Jedyne miejsce, w którym GUI blokuje silnik SCP (podmiana po przebudowie, znaki z delt).
+    fn with_scp_engine(&self, f: impl FnOnce(&mut crate::core::scp::ScpEngine)) {
+        f(&mut self
+            .services
+            .scp_engine
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner));
     }
 
     /// Stan startu „okno najpierw” (O10).
@@ -173,11 +198,7 @@ impl SpLogApp {
                 for call in std::mem::take(&mut self.log.touched_calls) {
                     engine.insert(&call);
                 }
-                *self
-                    .services
-                    .scp_engine
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = *engine;
+                self.with_scp_engine(|current| *current = *engine);
                 self.log.pending_steps &= !steps::SCP;
             }
             LoadEvent::Awards { .. } => {
@@ -189,6 +210,10 @@ impl SpLogApp {
             LoadEvent::Failed { step, error, .. } => {
                 log::error!("Failed to load the logbook (step {step}): {error}");
                 self.log.pending_steps &= !step;
+                // `10B.1b` (`B-12`): bez indeksu tabela pokazuje błąd i „Ponów”, nie spinner.
+                if step & steps::INDEX != 0 && self.log.index.is_none() {
+                    self.log.index_error = Some(error.to_string());
+                }
                 self.gui.chrome.push_status_toast(
                     crate::gui::state::ToastSeverity::Error,
                     Msg::new(key::LOG_LOAD_ERROR)
@@ -288,6 +313,10 @@ impl SpLogApp {
         self.log.paused_steps |= self.log.pending_steps;
         self.log.pending_steps = 0;
         self.log.submitted = None;
+        // `10B.1b` (`B-05`, `B-06`): wyniki statystyk i widoków dyplomów liczone na pliku sprzed
+        // podmiany są odrzucane (nowe pokolenie / zerwany kanał).
+        crate::gui::statistics::invalidate_stats_cache();
+        crate::gui::awards_matrix::reset_award_views();
         if !(loader_idle && viewer_idle) {
             log::warn!("log workers did not leave the database in time before the file swap");
         }
@@ -377,19 +406,21 @@ impl SpLogApp {
     /// (O(log n), `v1.5.0` #6c) i strony; `JournalReset` aktywnego
     /// dziennika — przebudowa w tle. Dyplomy zmienił już `AwardsSink` przy `COMMIT`.
     /// Idempotentne wobec [`Self::note_log_mutation`]. Zwraca `id` nałożone na widok.
-    pub(crate) fn drain_log_deltas(&mut self) -> Vec<i64> {
-        let mut applied = Vec::new();
+    pub(crate) fn drain_log_deltas(&mut self) -> DrainedDeltas {
+        let mut drained = DrainedDeltas::default();
         let Some(deltas) = self.log.deltas.as_ref() else {
-            return applied;
+            return drained;
         };
         let pending: Vec<_> = deltas.try_iter().collect();
         let journal = self.active_journal.id.clone();
+        let mut scp_calls = Vec::new();
         for delta in pending {
             if !delta.touches(&journal) {
                 continue;
             }
             if let crate::core::database::QsoDelta::JournalReset { .. } = delta.as_ref() {
                 self.request_log_load(steps::ALL);
+                drained.reset = true;
                 continue;
             }
             let mut ids = Vec::new();
@@ -401,11 +432,20 @@ impl SpLogApp {
                 crate::core::database::schema::chrono_utc(&q.qso_date, &q.time_on)
                     .unwrap_or(NO_CHRONO)
             };
+            let keep_fresh = delta.changes().len() <= PAGE_INSERT_MAX;
+            let mut fresh: Vec<QsoRecord> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
             for change in delta.changes() {
                 let Some(id) = change.id() else {
                     continue;
                 };
                 ids.push(id);
+                // `B-01`: kilka zmian jednego `id` w delcie — liczy się ostatnia, także gdy
+                // jest nią usunięcie albo przeniesienie do innego dziennika.
+                if !seen.insert(id) {
+                    rows.retain(|row: &IndexRow| row.id != id);
+                    fresh.retain(|qso| qso.id != Some(id));
+                }
                 let before = change.before().filter(in_journal);
                 let after = change.after().filter(in_journal);
                 removals.push(crate::core::log_index::KeyedRemoval {
@@ -417,16 +457,30 @@ impl SpLogApp {
                     self.log.touched.push(id);
                 }
                 if let Some(after) = after {
+                    // `10B.1b` (`B-08`): znak trafia do SCP zawsze — w trakcie przebudowy do
+                    // dosypania, poza nią prosto do silnika (wynik przebudowy mógł zostać
+                    // podmieniony, zanim delta dotarła do kanału).
                     if self.log.pending_steps & steps::SCP != 0 {
                         self.log.touched_calls.push(after.callsign.clone());
+                    } else {
+                        scp_calls.push(after.callsign.clone());
                     }
                     rows.extend(IndexRow::from_qso(after));
+                    if keep_fresh {
+                        fresh.push(after.clone());
+                    }
                 }
             }
             if ids.is_empty() {
                 continue;
             }
+            // Pkt 15 (klatka po zapisie): rekord „po” z delty trafia od razu do cache stron —
+            // bez synchronicznego `qsos_by_ids` w wątku UI; usunięte i przeniesione do innego
+            // dziennika są unieważniane.
             self.log.pages.invalidate(&ids);
+            for qso in fresh {
+                self.log.pages.insert(qso);
+            }
             if let Some(index) = self.log.index.as_mut() {
                 if let Err(e) = index.apply_keyed(&removals, &rows) {
                     log::error!("log index delta failed: {e}");
@@ -435,9 +489,16 @@ impl SpLogApp {
             }
             self.log_view.bump_revision();
             self.invalidate_cluster_badges();
-            applied.extend(ids);
+            drained.applied.extend(ids);
         }
-        applied
+        if !scp_calls.is_empty() {
+            self.with_scp_engine(|engine| {
+                for call in &scp_calls {
+                    engine.insert(call);
+                }
+            });
+        }
+        drained
     }
 
     /// Własny zapis GUI zatwierdzony przez `DbHandle` (`v1.5.0` #6c, O2): delta jest już
@@ -446,8 +507,15 @@ impl SpLogApp {
     /// `DeltaHub`, zapis poza uchwytem) idą starą ścieżką [`Self::note_log_mutation`]
     /// (audyt MED-08: indeks dostaje wtedy wiersz z bazy albo zapisany rekord).
     pub(crate) fn apply_own_mutation(&mut self, ids: &[i64], stored: &[QsoRecord]) {
+        let drained = self.drain_log_deltas();
+        // `10B.1b` (`B-09`): `JournalReset` (operacja > `BATCH_DELTA_LIMIT`) zlecił już pełne
+        // przeładowanie w tle — bez `ceil(N/200)` synchronicznych odczytów i skanu indeksu.
+        if drained.reset {
+            self.refresh_log_view();
+            return;
+        }
         // Zbiór: masowe usunięcie przekazuje tysiące `id`.
-        let applied: std::collections::HashSet<i64> = self.drain_log_deltas().into_iter().collect();
+        let applied: std::collections::HashSet<i64> = drained.applied.into_iter().collect();
         let missing: Vec<i64> = ids
             .iter()
             .copied()
@@ -460,6 +528,8 @@ impl SpLogApp {
                 .cloned()
                 .collect();
             self.note_log_mutation(&missing, &stored);
+            // Zapis bez delty (brak `DeltaHub`): odznaki klastra unieważniane tutaj.
+            self.invalidate_cluster_badges();
         }
         self.refresh_log_view();
     }

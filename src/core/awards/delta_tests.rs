@@ -651,6 +651,58 @@ fn v150_rebuild_buffer_overflow_discards_the_result() {
     );
 }
 
+/// `10B.1b` (`B-02`): operacja masowa (`JournalReset`) zatwierdzona w trakcie przebudowy
+/// odrzuca wynik (jak przepełnienie) — przebudowa rusza z nowej migawki i nie gubi rekordów;
+/// `JournalReset` innego dziennika nie unieważnia przebudowy.
+#[test]
+fn b_02_journal_reset_during_a_rebuild_discards_the_result() {
+    use crate::core::database::delta::BATCH_DELTA_LIMIT;
+    let fx = fixture();
+    let batch = |journal: &str, tag: &str| -> Vec<QsoRecord> {
+        (0..=BATCH_DELTA_LIMIT)
+            .map(|n| QsoRecord {
+                journal_id: Some(journal.into()),
+                dxcc: Some(1 + (n % 300) as u32),
+                time_on: format!("{:06}", n % 235_959),
+                ..QsoRecord::new(format!("SP{n}{tag}"), "20m", "CW")
+            })
+            .collect()
+    };
+    // `JournalReset` innego dziennika — wynik przebudowy DEFAULT jest aktualny.
+    fx.sink.begin_rebuild();
+    let (seq, engine) = fx
+        .handle
+        .read_blocking(|db| AwardsEngine::build_from_db(db, "DEFAULT", &|| false))
+        .unwrap()
+        .unwrap();
+    let other = batch("PORT", "P");
+    fx.handle
+        .write_blocking(move |db| db.batch_insert_qsos(&other))
+        .unwrap();
+    assert!(fx.sink.finish_rebuild(engine, seq).is_ok());
+
+    // `JournalReset` tego dziennika w trakcie przebudowy — wynik odrzucony.
+    fx.sink.begin_rebuild();
+    let (seq, engine) = fx
+        .handle
+        .read_blocking(|db| AwardsEngine::build_from_db(db, "DEFAULT", &|| false))
+        .unwrap()
+        .unwrap();
+    let mass = batch("DEFAULT", "M");
+    fx.handle
+        .write_blocking(move |db| db.batch_insert_qsos(&mass))
+        .unwrap();
+    assert!(
+        fx.sink.finish_rebuild(engine, seq).is_err(),
+        "a mass operation during the rebuild invalidates the snapshot"
+    );
+    rebuild(&fx);
+    assert_eq!(
+        fingerprint(&fx.awards.lock().unwrap()),
+        fingerprint(&fresh(&fx))
+    );
+}
+
 #[test]
 fn v150_history_is_atomic_with_the_qso_write() {
     let db = LogDatabase::open_in_memory().unwrap();

@@ -2065,6 +2065,7 @@
   "ws_preset.eme.name": "EME (Lune)",
   "ws_preset.eme.desc": "Liaisons par réflexion lunaire : VFO, QSO, carnet et conditions solaires (position de la Lune dans la fenêtre d’astronomie).",
   "common.example": "ex. : {value}",
+  "common.retry": "Réessayer",
   "js8.qso_added": "JS8Call : QSO avec {call} ajouté automatiquement",
   "prop.layer": "Couche",
   "prop.status_open": "Ouverte",

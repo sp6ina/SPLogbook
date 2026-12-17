@@ -100,9 +100,7 @@ impl LogDatabase {
     /// (FTS5 `trigram`), krótszy — `LIKE` z escapowanymi `%`/`_`/`\` ([`advanced_conditions`]).
     pub fn search_qsos_advanced(&self, filter: &AdvancedQsoFilter) -> Result<Vec<QsoRecord>> {
         let (conditions, values) = advanced_conditions(filter);
-        let mut sql = advanced_base_sql(&conditions);
-        sql.push_str(" ORDER BY ");
-        sql.push_str(ORDER_CHRONO_DESC);
+        let sql = advanced_list_sql(&conditions);
         let mut stmt = self.conn.prepare(&sql)?;
         let param_refs: Vec<&dyn rusqlite::ToSql> =
             values.iter().map(std::convert::AsRef::as_ref).collect();
@@ -368,6 +366,15 @@ fn where_clause(conditions: &[String]) -> String {
 }
 
 /// `SELECT … WHERE 1=1 AND …` filtra (bez porządku).
+/// Pełna lista wyniku filtra od najnowszego — jedno zapytanie dla listy i eksportu
+/// strumieniowego (`10B.1b`, `B-04`), objęte regułą planu `EXPLAIN` „7B.2 … list”.
+pub(crate) fn advanced_list_sql(conditions: &[String]) -> String {
+    let mut sql = advanced_base_sql(conditions);
+    sql.push_str(" ORDER BY ");
+    sql.push_str(ORDER_CHRONO_DESC);
+    sql
+}
+
 pub(crate) fn advanced_base_sql(conditions: &[String]) -> String {
     format!(
         "SELECT {} FROM qso_records WHERE 1=1{}",

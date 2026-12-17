@@ -7162,8 +7162,8 @@ fn status_bar_settings_window_renders_and_saves() {
 fn plugin_queries_answer_from_the_log_and_switch_pages() {
     use crate::plugins::api::PluginQueries;
     let mut app = qso_form_test_app();
-    // `worked_before` pluginów nie czeka na bazę (`try_lock`); ładowanie dziennika w tle (baza
-    // w RAM czyta u pisarza) kończy się przed sprawdzeniem.
+    // `worked_before` pluginów czyta przez `DbHandle`; ładowanie dziennika w tle (baza w RAM
+    // czyta u pisarza) kończy się przed sprawdzeniem.
     assert!(app.settle_log(SETTLE));
     {
         let db = app.services.log_db.lock().unwrap();
@@ -7173,7 +7173,7 @@ fn plugin_queries_answer_from_the_log_and_switch_pages() {
         db.insert_qso(&qso).unwrap();
     }
     let queries = crate::gui::app::app_plugins::AppPluginQueries {
-        log_db: std::sync::Arc::clone(&app.services.log_db),
+        db: app.services.db.clone(),
         prefix_matcher: std::sync::Arc::clone(&app.services.prefix_matcher),
     };
     assert_eq!(queries.worked_before("SP9ABC", None, None), Some(true));
@@ -7187,13 +7187,23 @@ fn plugin_queries_answer_from_the_log_and_switch_pages() {
     );
     assert_eq!(queries.worked_before("SP1XYZ", None, None), Some(false));
     {
-        let _busy = app.services.log_db.lock().unwrap();
+        // `10B.1b` (C-07): pytanie idzie przez `DbHandle`; baza niedostępna (podmiana pliku)
+        // daje od razu „nie wiadomo” — bez czekania na bazę.
+        let guard = app
+            .services
+            .db
+            .suspend_for_file_swap(std::time::Duration::from_secs(1))
+            .unwrap();
+        let started = std::time::Instant::now();
         assert_eq!(
             queries.worked_before("SP9ABC", None, None),
             None,
-            "zajęta baza nie blokuje interfejsu"
+            "niedostępna baza nie blokuje interfejsu"
         );
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        guard.resume().unwrap();
     }
+    assert_eq!(queries.worked_before("SP9ABC", None, None), Some(true));
 
     app.rebuild_dock_state_from_panels();
     app.add_workspace_page();
@@ -10980,6 +10990,8 @@ fn v150_bandmap_renders_auto_and_pinned_bands_side_by_side() {
     app.cluster
         .spots
         .insert(0, s9_spot("SP6NEW", 7_020.0, "new"));
+    // `10B.1b` (`B-14`): każda mutacja listy zgłasza nową wersję (jak kod produkcyjny).
+    app.cluster.spots_changed();
     let texts = bandmap_frame_texts(&mut app);
     assert!(texts.contains("SP6NEW"), "a new spot reaches the 40m pane");
     assert_eq!(app.gui.windows.bandmap_spots.rebuilds, rebuilds + 1);
@@ -12040,4 +12052,512 @@ fn v150_cat_diagnostics_refresh_is_rate_limited() {
     assert_eq!(ui_state.entry_count(), 3, "przed upływem 250 ms bez kopii");
     ui_state.refresh(&registry, t0 + std::time::Duration::from_millis(260));
     assert_eq!(ui_state.entry_count(), 4);
+}
+
+// ==========================================================================================
+// `v1.5.0` #10 (10B.1b): poprawki Przebiegu B audytu i optymalizacje klatki po zapisie.
+// ==========================================================================================
+
+/// Klatki `draw` aż do narysowania `expected` (wątki w tle, kanały).
+fn b10_texts_until(
+    app: &mut SpLogApp,
+    expected: &str,
+    draw: &mut dyn FnMut(&mut SpLogApp, &mut egui::Ui),
+) -> String {
+    let ctx = egui::Context::default();
+    let mut texts = String::new();
+    for _ in 0..600 {
+        let shapes = s17g_frame(&ctx, app, Vec::new(), draw);
+        texts = v141_frame_texts(&shapes);
+        if texts.contains(expected) {
+            return texts;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("`{expected}` is never drawn:\n{texts}");
+}
+
+/// `10B.1b` (`B-01`): raport LoTW z dwoma potwierdzeniami jednego QSO (różne daty) daje dwa
+/// `Updated` tego samego `id` w jednej delcie — indeks dziennika ma nadal jeden wpis.
+#[test]
+fn b_01_double_update_of_one_qso_in_a_report_keeps_one_index_entry() {
+    use crate::core::database::qsl::LotwConfirmation;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 5)]);
+    assert!(app.settle_log(SETTLE));
+    let id = app.log_index().unwrap().entries().next().unwrap().id;
+    let target = app
+        .services
+        .db
+        .read_blocking(move |db| db.get_qso_by_id(id))
+        .unwrap()
+        .unwrap();
+    let confirmations: Vec<LotwConfirmation> = ["20261201", "20261202"]
+        .iter()
+        .map(|rdate| LotwConfirmation {
+            callsign: target.callsign.clone(),
+            band: target.band.clone(),
+            mode: target.mode.clone(),
+            qso_date: target.qso_date.clone(),
+            qso_time: Some(target.time_on.clone()),
+            qsl_rdate: Some((*rdate).to_string()),
+        })
+        .collect();
+    let report = app
+        .services
+        .db
+        .write_blocking(move |db| db.mark_lotw_confirmed_batch_report("DEFAULT", &confirmations))
+        .unwrap();
+    assert_eq!(report.matched, 2);
+    app.drain_log_deltas();
+    assert_eq!(app.journal_len(), 5);
+    let ids: Vec<i64> = app.log_index().unwrap().entries().map(|e| e.id).collect();
+    let mut unique = ids.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), ids.len(), "no duplicated entry: {ids:?}");
+}
+
+/// `10B.1b` (`B-03`): komunikat sukcesu sync nie przebudowuje dziennika (filtr zaawansowany
+/// zostaje), upload unieważnia tylko swoje wiersze w cache stron, a przebudowę zleca wyłącznie
+/// efekt `RebuildLog` (aktualizacja baz referencyjnych).
+#[test]
+fn b_03_sync_success_does_not_rebuild_the_log_and_effects_are_targeted() {
+    use crate::gui::state::online_sync::SyncEffect;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 20)]);
+    assert!(app.settle_log(SETTLE));
+    let ids: Vec<i64> = app
+        .log_index()
+        .unwrap()
+        .entries()
+        .take(3)
+        .map(|e| e.id)
+        .collect();
+    let _ = app.log_rows_by_id(&ids);
+    let cached = app.log.pages.len();
+    assert!(cached >= 3);
+    app.log.advanced = Some(crate::core::database::AdvancedQsoFilter::default());
+    let stamp = app.log.advanced_stamp;
+    app.online
+        .sync_log_tx
+        .send(("LoTW: 3 confirmations".to_string(), true))
+        .unwrap();
+    app.online
+        .sync_effect_tx
+        .send(SyncEffect::InvalidateRows(vec![ids[0]]))
+        .unwrap();
+    app.poll_online_sync_logs();
+    assert!(
+        app.log.advanced.is_some(),
+        "no full rebuild for a success message"
+    );
+    assert_eq!(app.log.advanced_stamp, stamp);
+    assert_eq!(app.log.pending_steps, 0, "no reload was requested");
+    assert_eq!(app.log.pages.len(), cached - 1, "only the uploaded row");
+    app.online
+        .sync_effect_tx
+        .send(SyncEffect::RebuildLog)
+        .unwrap();
+    app.poll_online_sync_logs();
+    assert!(app.log.advanced.is_none(), "RebuildLog rebuilds the log");
+}
+
+/// `10B.1b` (`B-03`): pobrane potwierdzenia idą przez pisarza `DbHandle` — wstrzymany uchwyt
+/// (podmiana pliku) odrzuca paczkę zamiast pisać obok `SwapGuard`, a po wznowieniu delta
+/// aktualizuje stronę bez przebudowy.
+#[test]
+fn b_03_downloaded_confirmations_go_through_the_db_handle() {
+    use crate::core::database::qsl::{LotwConfirmation, apply_lotw_confirmations_via_handle};
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 5)]);
+    assert!(app.settle_log(SETTLE));
+    let id = app.log_index().unwrap().entries().next().unwrap().id;
+    let q = app
+        .services
+        .db
+        .read_blocking(move |db| db.get_qso_by_id(id))
+        .unwrap()
+        .unwrap();
+    let confirmation = LotwConfirmation {
+        callsign: q.callsign.clone(),
+        band: q.band.clone(),
+        mode: q.mode.clone(),
+        qso_date: q.qso_date.clone(),
+        qso_time: Some(q.time_on.clone()),
+        qsl_rdate: Some("20261210".to_string()),
+    };
+    let guard = app
+        .services
+        .db
+        .suspend_for_file_swap(std::time::Duration::from_secs(1))
+        .unwrap();
+    let refused = apply_lotw_confirmations_via_handle(
+        &app.services.db,
+        "DEFAULT",
+        std::slice::from_ref(&confirmation),
+        |_| {},
+    );
+    assert!(
+        matches!(refused, Err(crate::core::database::DbError::Suspended)),
+        "{refused:?}"
+    );
+    guard.resume().unwrap();
+    let report =
+        apply_lotw_confirmations_via_handle(&app.services.db, "DEFAULT", &[confirmation], |_| {})
+            .unwrap();
+    assert_eq!(report.matched, 1);
+    app.drain_log_deltas();
+    let row = app.log_rows_by_id(&[id]);
+    assert_eq!(
+        row[&id].lotw_qsl_rcvd, "Y",
+        "the delta updated the cached row"
+    );
+    assert_eq!(app.log.pending_steps, 0, "no full rebuild");
+}
+
+/// `10B.1b` (`B-06`): błąd odczytu widoków dyplomów (uchwyt wstrzymany) — komunikat i
+/// „Ponów” zamiast wiecznego „Ładowanie…”; po wznowieniu „Ponów” wczytuje widok.
+#[test]
+fn b_06_award_views_show_an_error_with_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 5)]);
+    app.gui.appearance.language = crate::core::i18n::Language::En;
+    assert!(app.settle_log(SETTLE));
+    crate::gui::awards_matrix::reset_award_views();
+    app.gui.windows.awards_matrix_tab = 7;
+    let guard = app
+        .services
+        .db
+        .suspend_for_file_swap(std::time::Duration::from_secs(1))
+        .unwrap();
+    let retry = crate::core::i18n::tr(
+        crate::core::i18n::key::COMMON_RETRY,
+        crate::core::i18n::Language::En,
+    );
+    let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| {
+        crate::gui::awards_matrix::render_awards_matrix_body(app, ui);
+    };
+    let texts = b10_texts_until(&mut app, retry, &mut draw);
+    assert!(texts.contains("Award views could not be read"), "{texts}");
+    guard.resume().unwrap();
+    let ctx = egui::Context::default();
+    s17g_click_text(&ctx, &mut app, retry, 0, &mut draw);
+    let loading = crate::core::i18n::tr(
+        crate::core::i18n::key::AWARDS_VIEWS_LOADING,
+        crate::core::i18n::Language::En,
+    );
+    let ctx2 = egui::Context::default();
+    let deadline = std::time::Instant::now() + SETTLE;
+    loop {
+        let shapes = s17g_frame(&ctx2, &mut app, Vec::new(), &mut draw);
+        let texts = v141_frame_texts(&shapes);
+        if !texts.contains(loading) && !texts.contains(retry) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{texts}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// `10B.1b` (`B-07`): szczegóły otwarte na zakładce „Inne” (POTA: sponsor `Any`) pokazują
+/// status według sponsora z chwili otwarcia, nie ukrytego przełącznika (ARRL+CQ) — QSO
+/// potwierdzone tylko przez eQSL jest „Potwierdzone” jak w wierszu tabeli.
+#[test]
+fn b_07_award_details_keep_the_sponsor_of_the_row() {
+    use crate::core::awards::Sponsor;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 0)]);
+    app.gui.appearance.language = crate::core::i18n::Language::En;
+    assert!(app.settle_log(SETTLE));
+    let mut q = QsoRecord::new("K1EQS", "20m", "CW");
+    q.qso_date = "20260101".to_string();
+    q.time_on = "120000".to_string();
+    q.journal_id = Some("DEFAULT".to_string());
+    q.eqsl_qsl_rcvd = "Y".to_string();
+    q.pota_ref = Some("US-0001".to_string());
+    app.services
+        .db
+        .write_blocking(move |db| db.insert_qso(&q))
+        .unwrap();
+    assert!(app.settle_log(SETTLE));
+    app.gui.windows.awards_matrix_tab = 4;
+    app.gui.windows.awards_other_subtab = 4;
+    // Ukryty na tej zakładce przełącznik: ARRL+CQ (eQSL się nie liczy).
+    app.gui.windows.awards_sponsor = 3;
+    let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| {
+        crate::gui::awards_matrix::render_awards_matrix_body(app, ui);
+    };
+    let _ = b10_texts_until(&mut app, "US-0001", &mut draw);
+    let ctx = egui::Context::default();
+    s17g_warm_up(&ctx, &mut app, &mut draw);
+    s17g_click_text(&ctx, &mut app, "US-0001", 0, &mut draw);
+    let detail = app.gui.windows.awards_detail.clone().expect("details open");
+    assert_eq!(detail.sponsor, Sponsor::Any, "the policy of the POTA table");
+    let confirmed = crate::core::i18n::tr(
+        crate::core::i18n::key::AWARDS_STATUS_CONFIRMED,
+        crate::core::i18n::Language::En,
+    );
+    let mut labels = |app: &mut SpLogApp| {
+        s17g_warm_up(&ctx, app, &mut draw);
+        let shapes = s17g_frame(&ctx, app, Vec::new(), &mut draw);
+        // Znak w wierszu tabeli (najnowsze QSO programu) i w wierszu szczegółów.
+        assert_eq!(s17g_text_rects(&shapes, "K1EQS").len(), 2, "both rows");
+        s17g_text_rects(&shapes, confirmed).len()
+    };
+    let any = labels(&mut app);
+    // Te same szczegóły dla sponsora ARRL+CQ: o jeden status „Potwierdzone” mniej.
+    app.gui.windows.awards_detail = Some(crate::gui::state::windows::AwardDetail {
+        sponsor: Sponsor::ArrlCq,
+        ..detail
+    });
+    assert_eq!(
+        labels(&mut app) + 1,
+        any,
+        "eQSL-only QSO is confirmed for Any"
+    );
+}
+
+/// `10B.1b` (`B-08`): znak z delty zapisu spoza ingestu trafia do SCP także po zakończonej
+/// przebudowie (wcześniej tylko do listy dosypania, gdy krok SCP był w toku).
+#[test]
+fn b_08_delta_callsign_reaches_scp_after_the_scp_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 3)]);
+    assert!(app.settle_log(SETTLE));
+    assert_eq!(
+        app.log.pending_steps & crate::core::log_index::loader::steps::SCP,
+        0
+    );
+    let mut q = QsoRecord::new("ZS9SCP", "20m", "CW");
+    q.qso_date = "20260101".to_string();
+    q.time_on = "120000".to_string();
+    q.journal_id = Some("DEFAULT".to_string());
+    app.services
+        .db
+        .write_blocking(move |db| db.insert_qso(&q))
+        .unwrap();
+    app.drain_log_deltas();
+    let found = app.services.scp_engine.lock().unwrap().search("ZS9SC", 10);
+    assert!(found.iter().any(|c| c == "ZS9SCP"), "{found:?}");
+}
+
+/// `10B.1b` (`B-09`): usunięcie > `BATCH_DELTA_LIMIT` QSO (delta `JournalReset`) nie dosypuje
+/// tysięcy `id` do synchronicznej ścieżki `note_log_mutation`; kopia do cofnięcia jest pełna
+/// (z `qso_extra`) i odczytana wsadowo.
+#[test]
+fn b_09_bulk_delete_skips_the_synchronous_path_and_keeps_extras_for_undo() {
+    use crate::core::database::delta::BATCH_DELTA_LIMIT;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = seeded_file_app(dir.path(), &[("DEFAULT", BATCH_DELTA_LIMIT + 5)]);
+    assert!(app.settle_log(SETTLE));
+    let mut extra = QsoRecord::new("SP1EXT", "20m", "CW");
+    extra.qso_date = "20260101".to_string();
+    extra.time_on = "120000".to_string();
+    extra.journal_id = Some("DEFAULT".to_string());
+    extra.extra_fields = vec![("NOTES".to_string(), "keep me".to_string())];
+    app.services
+        .db
+        .write_blocking(move |db| db.insert_qso(&extra))
+        .unwrap();
+    assert!(app.settle_log(SETTLE));
+    app.log_view.selected_qso_ids = app.log_index().unwrap().entries().map(|e| e.id).collect();
+    app.delete_selected_qso();
+    assert!(
+        app.log.touched.is_empty(),
+        "JournalReset reloads in the background: {} touched ids",
+        app.log.touched.len()
+    );
+    let Some(crate::gui::state::log_view::UndoAction::DeleteBatch { qsos, .. }) =
+        app.log_view.undo_stack.front()
+    else {
+        panic!("undo entry");
+    };
+    assert_eq!(qsos.len(), BATCH_DELTA_LIMIT + 6);
+    let kept = qsos.iter().find(|q| q.callsign == "SP1EXT").unwrap();
+    assert_eq!(
+        kept.extra_fields,
+        vec![("NOTES".to_string(), "keep me".to_string())]
+    );
+    assert!(app.settle_log(SETTLE));
+    assert_eq!(app.journal_len(), 0);
+}
+
+/// `10B.1b` (`B-11`): „Wyczyść filtr” w pustym stanie tabeli zdejmuje filtr zaawansowany.
+#[test]
+fn b_11_clear_filter_in_the_empty_state_removes_the_advanced_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 5)]);
+    app.gui.appearance.language = crate::core::i18n::Language::En;
+    assert!(app.settle_log(SETTLE));
+    let _ = app.apply_advanced_filter(crate::core::database::AdvancedQsoFilter {
+        callsign_query: Some("NOBODY".to_string()),
+        ..Default::default()
+    });
+    assert!(app.settle_log(SETTLE));
+    let clear = crate::core::i18n::tr(
+        crate::core::i18n::key::LOG_CLEAR_FILTER,
+        crate::core::i18n::Language::En,
+    );
+    let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| {
+        crate::gui::logbook_table::render_logbook_body(app, ui);
+    };
+    let _ = b10_texts_until(&mut app, clear, &mut draw);
+    let ctx = egui::Context::default();
+    s17g_click_text(&ctx, &mut app, clear, 0, &mut draw);
+    assert!(app.log.advanced.is_none());
+}
+
+/// `10B.1b` (`B-12`): błąd budowy indeksu — komunikat i „Ponów” zamiast spinnera; „Ponów”
+/// zleca ładowanie od nowa.
+#[test]
+fn b_12_index_load_failure_shows_an_error_with_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 5)]);
+    app.gui.appearance.language = crate::core::i18n::Language::En;
+    assert!(app.settle_log(SETTLE));
+    app.log.index = None;
+    app.log.result = None;
+    app.log.index_error = Some("interner overflow".to_string());
+    let retry = crate::core::i18n::tr(
+        crate::core::i18n::key::COMMON_RETRY,
+        crate::core::i18n::Language::En,
+    );
+    let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| {
+        crate::gui::logbook_table::render_logbook_body(app, ui);
+    };
+    let texts = b10_texts_until(&mut app, retry, &mut draw);
+    assert!(texts.contains("interner overflow"), "{texts}");
+    let ctx = egui::Context::default();
+    s17g_click_text(&ctx, &mut app, retry, 0, &mut draw);
+    assert!(app.log.index_error.is_none());
+    assert!(app.settle_log(SETTLE));
+    assert_eq!(app.journal_len(), 5);
+}
+
+/// `10B.1b` (pkt 14): tabela klastra z 500 spotami rysuje i ocenia odznaką tylko widoczne
+/// wiersze (cache odznak po klatce dużo mniejszy niż lista).
+#[test]
+fn b_14_cluster_table_renders_only_the_visible_rows() {
+    let mut app = qso_form_test_app();
+    app.cluster.spots = (0..500)
+        .map(|n| s9_spot(&format!("K{n}AA"), 14_000.0 + f64::from(n) * 0.1, "cq"))
+        .collect();
+    app.cluster.spots_changed();
+    let ctx = egui::Context::default();
+    let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| {
+        crate::gui::cluster_panel::render_cluster_body(app, ui);
+    };
+    s17g_warm_up(&ctx, &mut app, &mut draw);
+    let badges = app.cluster.badge_cache.len();
+    assert!(
+        badges > 0 && badges < 100,
+        "only visible rows get a badge: {badges}"
+    );
+
+    // Przewinięcie do końca: ostatni spot jest osiągalny, a kolumny nie skaczą, choć najdłuższy
+    // znak (początek listy) nie jest już rysowany.
+    app.cluster.spots[0].dx_call = "VP8/SP6INA/QRP".to_string();
+    app.cluster.spots_changed();
+    let column_x = |shapes: &[egui::epaint::ClippedShape], text: &str| -> Option<f32> {
+        s17g_text_rects(shapes, text).first().map(egui::Rect::left)
+    };
+    // Siatka egui zna nowe szerokości kolumn od następnej klatki.
+    s17g_warm_up(&ctx, &mut app, &mut draw);
+    let top = s17g_frame(&ctx, &mut app, Vec::new(), &mut draw);
+    let top_x = column_x(&top, "14000.1 kHz").expect("second spot at the top");
+    let wheel = || {
+        vec![
+            egui::Event::PointerMoved(egui::pos2(300.0, 140.0)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -4000.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    };
+    let mut bottom = Vec::new();
+    for _ in 0..40 {
+        bottom = s17g_frame(&ctx, &mut app, wheel(), &mut draw);
+        if column_x(&bottom, "14049.9 kHz").is_some() {
+            break;
+        }
+    }
+    let bottom_x = column_x(&bottom, "14049.9 kHz").expect("the last spot is reachable");
+    assert!((top_x - bottom_x).abs() < 0.5, "{top_x} vs {bottom_x}");
+    assert!(
+        column_x(&bottom, "14000.1 kHz").is_none(),
+        "the top is not drawn"
+    );
+}
+
+/// `10B.1b` (pkt 15): rekord „po” z delty zapisu trafia od razu do cache stron — strona nie
+/// czyta bazy w wątku UI po zapisie.
+#[test]
+fn b_15_saved_record_is_inserted_into_the_page_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 5)]);
+    assert!(app.settle_log(SETTLE));
+    let mut q = QsoRecord::new("SP2PGC", "20m", "CW");
+    q.qso_date = "20260101".to_string();
+    q.time_on = "120000".to_string();
+    q.journal_id = Some("DEFAULT".to_string());
+    let id = app
+        .services
+        .db
+        .write_blocking(move |db| db.insert_qso(&q))
+        .unwrap();
+    app.drain_log_deltas();
+    let rows = app
+        .log
+        .pages
+        .page(&[id], |missing| -> Result<Vec<QsoRecord>, ()> {
+            panic!("fetched {missing:?} from the database")
+        })
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].callsign, "SP2PGC");
+}
+
+/// `10B.1b` (`B-01`): liczy się ostatnia zmiana jednego `id` w delcie — aktualizacja, po której
+/// rekord przeszedł do innego dziennika, nie zostawia wpisu w indeksie ani w cache stron.
+#[test]
+fn b_01_last_change_of_one_id_in_a_delta_wins() {
+    use crate::core::database::{BatchKind, QsoChange, QsoDelta};
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 5), ("OTHER", 1)]);
+    assert!(app.settle_log(SETTLE));
+    let id = app.log_index().unwrap().entries().next().unwrap().id;
+    let before = app
+        .services
+        .db
+        .read_blocking(move |db| db.get_qso_by_id(id))
+        .unwrap()
+        .unwrap();
+    let mut edited = before.clone();
+    edited.band = "40m".to_string();
+    let mut moved = edited.clone();
+    moved.journal_id = Some("OTHER".to_string());
+    let change = |before: &QsoRecord, after: &QsoRecord| QsoChange::Updated {
+        before: Box::new(before.clone()),
+        after: Box::new(after.clone()),
+    };
+    app.services.db.delta_hub().publish(QsoDelta::Batch {
+        seq: i64::MAX,
+        kind: BatchKind::Import,
+        changes: vec![change(&before, &edited), change(&edited, &moved)],
+    });
+    app.drain_log_deltas();
+    assert_eq!(app.journal_len(), 4);
+    assert!(app.log_index().unwrap().entries().all(|e| e.id != id));
+    let mut fetched = false;
+    let _ = app
+        .log
+        .pages
+        .page(&[id], |_| -> Result<Vec<QsoRecord>, ()> {
+            fetched = true;
+            Ok(Vec::new())
+        });
+    assert!(fetched, "the moved record is not served from the cache");
 }

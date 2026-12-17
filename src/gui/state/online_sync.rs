@@ -170,6 +170,17 @@ pub enum SyncTab {
     Logs,
 }
 
+/// Skutek zadania synchronizacji dla stanu dziennika, osobno od komunikatu w logu
+/// (`10B.1b`, `B-03`): komunikat „sukces” nie wymusza już pełnej przebudowy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncEffect {
+    /// Zmienione dane referencyjne (aktualizacja baz): przebudowa indeksu, SCP i dyplomów.
+    RebuildLog,
+    /// Zmienione kolumny spoza `LogIndex` i dyplomów (`*_qsl_sent` po uploadzie, bez delty):
+    /// wyłącznie unieważnienie tych wierszy w cache stron.
+    InvalidateRows(Vec<i64>),
+}
+
 /// State for the online synchronization window and log channel.
 #[derive(Debug)]
 pub struct OnlineSyncUiState {
@@ -177,8 +188,12 @@ pub struct OnlineSyncUiState {
     /// Aktywna zakładka okna (polecenia mogą otworzyć okno na wskazanej zakładce, H-09).
     pub active_tab: SyncTab,
     pub online_sync_logs: Vec<String>,
+    /// Komunikat logu i jego ważność (`true` = sukces); bez skutków dla dziennika.
     pub sync_log_tx: mpsc::Sender<(String, bool)>,
     pub sync_log_rx: mpsc::Receiver<(String, bool)>,
+    /// Skutki zadań synchronizacji dla dziennika ([`SyncEffect`], `B-03`).
+    pub sync_effect_tx: mpsc::Sender<SyncEffect>,
+    pub sync_effect_rx: mpsc::Receiver<SyncEffect>,
     /// Wysyłki w toku z postępem i flagą anulowania każdej usługi (F-04).
     ///
     /// Anulowanie zatrzymuje kolejne paczki, ale nigdy nie zamienia braku
@@ -198,12 +213,15 @@ pub struct OnlineSyncUiState {
 impl OnlineSyncUiState {
     pub fn new() -> Self {
         let (sync_log_tx, sync_log_rx) = mpsc::channel();
+        let (sync_effect_tx, sync_effect_rx) = mpsc::channel();
         Self {
             show_online_sync_window: false,
             active_tab: SyncTab::default(),
             online_sync_logs: Vec::new(),
             sync_log_tx,
             sync_log_rx,
+            sync_effect_tx,
+            sync_effect_rx,
             uploads: UploadActivity::default(),
             lotw_download_busy: Arc::new(AtomicBool::new(false)),
             eqsl_download_busy: Arc::new(AtomicBool::new(false)),

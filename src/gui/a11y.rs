@@ -88,6 +88,29 @@ pub fn live_text(response: &egui::Response, live: Live, text: &str) {
     });
 }
 
+/// Jak [`live_text`], ale treść jest składana dopiero wtedy, gdy adapter AccessKit jest aktywny
+/// (`10B.1b`, `B-13`: toast nie alokuje ogłoszenia w każdej klatce przy wyłączonym czytniku).
+pub fn live_text_with(response: &egui::Response, live: Live, text: impl FnOnce() -> String) {
+    response.ctx.accesskit_node_builder(response.id, |node| {
+        node.set_live(live);
+        node.set_value(text().trim());
+    });
+}
+
+/// Jak [`status_region`], z treścią składaną leniwie (tylko przy aktywnym adapterze, `B-13`).
+pub fn status_region_with(
+    ctx: &egui::Context,
+    id: egui::Id,
+    live: Live,
+    text: impl FnOnce() -> String,
+) {
+    ctx.accesskit_node_builder(id, |node| {
+        node.set_role(Role::Status);
+        node.set_live(live);
+        node.set_value(text().trim());
+    });
+}
+
 /// Stały węzeł statusu (rola `Status`) z regionem `live`, rysowany w każdej klatce — także
 /// z pustą treścią. Platformy ogłaszają zmianę treści istniejącego regionu pewniej niż
 /// pojawienie się nowego węzła, dlatego komunikaty (toasty, DUPE) trafiają tutaj.
@@ -446,5 +469,29 @@ mod tests {
             output.platform_output.accesskit_update.is_none(),
             "bez aktywacji adaptera egui nie buduje drzewa AccessKit"
         );
+    }
+
+    /// `10B.1b` (`B-13`): leniwe regiony `live` składają treść wyłącznie przy aktywnym
+    /// AccessKit — bez czytnika ekranu toast nie alokuje ogłoszeń w każdej klatce.
+    #[test]
+    fn b_13_lazy_live_regions_are_built_only_with_accesskit() {
+        let calls = std::cell::Cell::new(0);
+        let render = |ui: &mut egui::Ui| {
+            let label = ui.label("toast");
+            live_text_with(&label, Live::Polite, || {
+                calls.set(calls.get() + 1);
+                "Info: saved".to_owned()
+            });
+            status_region_with(ui.ctx(), egui::Id::new("b13"), Live::Assertive, || {
+                calls.set(calls.get() + 1);
+                "Error: failed".to_owned()
+            });
+        };
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), render);
+        output.textures_delta.clear();
+        assert_eq!(calls.get(), 0, "no announcement text without AccessKit");
+        let _tree = capture(&ctx, Vec::new(), render);
+        assert_eq!(calls.get(), 2, "built once each with AccessKit");
     }
 }

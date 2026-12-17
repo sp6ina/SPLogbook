@@ -195,6 +195,41 @@ impl LogDatabase {
         Ok(out)
     }
 
+    /// Pełne rekordy `ids` dziennika **z** polami `qso_extra` (`10B.1b`, `B-09`): porcje
+    /// ≤ [`ID_CHUNK`] zamiast zapytania na każde `id` — np. kopia rekordów do cofnięcia
+    /// masowego usunięcia. Wynik rosnąco po `id`; brakujące `id` są pomijane.
+    pub fn qsos_with_extras_by_ids(&self, journal_id: &str, ids: &[i64]) -> Result<Vec<QsoRecord>> {
+        let mut out = self.qsos_by_ids(journal_id, ids)?;
+        let mut extras: std::collections::HashMap<i64, Vec<(String, String)>> =
+            std::collections::HashMap::new();
+        for chunk in ids.chunks(ID_CHUNK) {
+            let sql = format!(
+                "SELECT qso_id, field, value FROM qso_extra WHERE qso_id IN ({}) \
+                 ORDER BY qso_id, field",
+                placeholders(1, chunk.len())
+            );
+            let mut stmt = self.conn.prepare_cached(&sql)?;
+            let rows = stmt.query_map(params_from_iter(chunk.iter()), |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, field, value) = row?;
+                extras.entry(id).or_default().push((field, value));
+            }
+        }
+        for qso in &mut out {
+            if let Some(fields) = qso.id.and_then(|id| extras.remove(&id)) {
+                qso.extra_fields = fields;
+            }
+        }
+        out.sort_by_key(|q| q.id);
+        Ok(out)
+    }
+
     /// Szybki filtr dziennika na polach poza `LogIndex` (imię, QTH, komentarz), `needle_upper`
     /// wielkimi literami: od 3 znaków FTS5 `trigram` z filtrem kolumn `{name qth comment}`, krócej
     /// `LIKE` z escapowanymi `%`, `_`, `\` (dziennik przez indeks, ASCII bez wielkości liter).

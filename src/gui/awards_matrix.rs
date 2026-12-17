@@ -767,6 +767,7 @@ fn render_tab_other(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
                 title: format!("{title} · {}", item.key),
                 ids: views::members_newest_first(&item.members),
                 page: 0,
+                sponsor: crate::core::awards::AwardsEngine::DETAILS_SPONSORS[subtab],
             });
         }
         if let Some(range) = seen {
@@ -937,8 +938,14 @@ type ViewsResult = crate::core::database::DbResult<AwardViews>;
 struct ViewsSlot {
     ready: Option<(ViewsKey, std::sync::Arc<AwardViews>)>,
     pending: Option<(ViewsKey, std::sync::mpsc::Receiver<ViewsResult>)>,
-    /// Klucz, dla którego odczyt się nie udał (bez ponawiania w każdej klatce).
-    failed: Option<ViewsKey>,
+    /// Klucz, dla którego odczyt się nie udał (bez ponawiania w każdej klatce) i treść błędu
+    /// do pokazania przy „Ponów” (`10B.1b`, `B-06`).
+    failed: Option<(ViewsKey, String)>,
+    /// Wątek `award-views` w toku (dołączany przy zamknięciu programu, `B-06`).
+    worker: Option<std::thread::JoinHandle<()>>,
+    /// Anulowanie odczytu w toku (podmiana pliku, zamknięcie): zadanie czekające w kolejce
+    /// puli kończy się bez zapytań.
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// Nazwy encji DXCC z `LogIndex` (kraj pierwszego QSO encji) dla znacznika indeksu.
@@ -950,6 +957,8 @@ thread_local! {
             ready: None,
             pending: None,
             failed: None,
+            worker: None,
+            cancel: None,
         })
     };
     static ENTITY_NAMES: std::cell::RefCell<Option<(u64, EntityNames)>> =
@@ -969,8 +978,8 @@ fn award_views(app: &mut SpLogApp, ctx: &egui::Context) -> Option<std::sync::Arc
                     match result {
                         Ok(views) => slot.ready = Some((done, std::sync::Arc::new(views))),
                         Err(e) => {
+                            slot.failed = Some((done, e.to_string()));
                             error = Some(e);
-                            slot.failed = Some(done);
                         }
                     }
                 }
@@ -980,24 +989,35 @@ fn award_views(app: &mut SpLogApp, ctx: &egui::Context) -> Option<std::sync::Arc
         }
         let fresh = slot.ready.as_ref().is_some_and(|(k, _)| *k == key);
         let in_flight = slot.pending.as_ref().is_some_and(|(k, _)| *k == key);
-        let failed = slot.failed.as_ref() == Some(&key);
+        let failed = slot.failed.as_ref().is_some_and(|(k, _)| *k == key);
         if !fresh && !in_flight && !failed {
             let (tx, rx) = std::sync::mpsc::channel();
             let db = app.services.db.clone();
             let journal = key.0.clone();
             let wake = ctx.clone();
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cancelled = std::sync::Arc::clone(&cancel);
             let spawned = std::thread::Builder::new()
                 .name("award-views".to_string())
                 .spawn(move || {
-                    let result = db.read_blocking(move |db| AwardViews::load(db, &journal));
+                    let result = db.read_blocking(move |db| {
+                        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                            return crate::core::database::cancelled_read();
+                        }
+                        AwardViews::load(db, &journal)
+                    });
                     let _ = tx.send(result);
                     wake.request_repaint();
                 });
             match spawned {
-                Ok(_) => slot.pending = Some((key.clone(), rx)),
+                Ok(worker) => {
+                    slot.pending = Some((key.clone(), rx));
+                    slot.worker = Some(worker);
+                    slot.cancel = Some(cancel);
+                }
                 Err(e) => {
                     log::error!("the award views worker could not start: {e}");
-                    slot.failed = Some(key.clone());
+                    slot.failed = Some((key.clone(), e.to_string()));
                 }
             }
         }
@@ -1014,7 +1034,8 @@ fn award_views(app: &mut SpLogApp, ctx: &egui::Context) -> Option<std::sync::Arc
     views
 }
 
-/// Widoki albo komunikat o liczeniu w tle.
+/// Widoki albo komunikat o liczeniu w tle; `10B.1b` (`B-06`): po błędzie odczytu — komunikat
+/// i „Ponów” zamiast wiecznego „Ładowanie…”.
 fn views_or_loading(
     app: &mut SpLogApp,
     ui: &mut egui::Ui,
@@ -1022,13 +1043,67 @@ fn views_or_loading(
 ) -> Option<std::sync::Arc<AwardViews>> {
     let views = award_views(app, ui.ctx());
     if views.is_none() {
+        let key: ViewsKey = (app.active_journal.id.clone(), app.log_view.log_revision);
+        let failure = VIEWS.with_borrow(|slot| {
+            slot.failed
+                .as_ref()
+                .filter(|(k, _)| *k == key)
+                .map(|(_, error)| error.clone())
+        });
         ui.add_space(12.0);
         ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(tr(key::AWARDS_VIEWS_LOADING, lang));
+            if let Some(error) = failure {
+                ui.colored_label(
+                    ui.palette().danger,
+                    Msg::new(key::AWARDS_VIEWS_ERROR)
+                        .arg("err", error)
+                        .text(lang),
+                );
+                if ui.button(tr(key::COMMON_RETRY, lang)).clicked() {
+                    VIEWS.with_borrow_mut(|slot| slot.failed = None);
+                    ui.ctx().request_repaint();
+                }
+            } else {
+                ui.spinner();
+                ui.label(tr(key::AWARDS_VIEWS_LOADING, lang));
+            }
         });
     }
     views
+}
+
+/// Widoki dyplomów starej bazy są nieaktualne po podmianie pliku (`10B.1b`, `B-06`): wynik,
+/// odczyt w toku i błąd znikają (spóźniony wynik trafia do zerwanego kanału). Wątek w toku
+/// zostaje do [`shutdown_award_views_worker`]. Wyłącznie wątek UI (stan `thread_local`).
+pub(crate) fn reset_award_views() {
+    VIEWS.with_borrow_mut(|slot| {
+        if let Some(cancel) = slot.cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+        slot.ready = None;
+        slot.pending = None;
+        slot.failed = None;
+    });
+}
+
+/// Zamknięcie programu (`B-06`): reset widoków i dołączenie wątku `award-views` w czasie
+/// `timeout` (po zamknięciu `DbHandle` jego odczyt kończy się od razu). `true` — brak wątku
+/// albo dołączony.
+pub(crate) fn shutdown_award_views_worker(timeout: std::time::Duration) -> bool {
+    reset_award_views();
+    let Some(worker) = VIEWS.with_borrow_mut(|slot| slot.worker.take()) else {
+        return true;
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    while !worker.is_finished() {
+        if std::time::Instant::now() >= deadline {
+            log::warn!("the award views worker is still running at exit; detached");
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let _ = worker.join();
+    true
 }
 
 fn entity_names(app: &SpLogApp) -> EntityNames {
@@ -1297,11 +1372,13 @@ pub(crate) fn open_detail(app: &mut SpLogApp, clicked: Clicked) {
         .log_index()
         .map(|index| views::award_cell_ids(index, &cell))
         .unwrap_or_default();
+    let sponsor = selected_sponsor(app);
     app.gui.windows.awards_detail = Some(crate::gui::state::windows::AwardDetail {
         journal_id: app.active_journal.id.clone(),
         title,
         ids,
         page: 0,
+        sponsor,
     });
 }
 
@@ -1640,7 +1717,8 @@ fn render_award_detail(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
     });
     let ids = views::detail_page(&detail.ids, page).to_vec();
     let rows = app.log_rows_by_id(&ids);
-    let sponsor = selected_sponsor(app);
+    // `B-07`: sponsor z chwili otwarcia, nie bieżący przełącznik (ukryty na zakładce „Inne”).
+    let sponsor = detail.sponsor;
     let mut missing = false;
     egui::ScrollArea::vertical()
         .id_salt("awards_detail_scroll")

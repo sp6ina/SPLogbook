@@ -449,6 +449,9 @@ impl SpLogApp {
         self.duplicates.selected_ids.clear();
         self.duplicates.status = None;
         self.runtime.backup.last_fingerprint = None;
+        // `10B.1b` (`B-05`, `B-06`): statystyki i widoki dyplomów liczą się od nowa z nowego pliku.
+        crate::gui::statistics::invalidate_stats_cache();
+        crate::gui::awards_matrix::reset_award_views();
 
         let journal = self
             .services

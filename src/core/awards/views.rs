@@ -266,14 +266,15 @@ pub struct MarathonEntities {
 fn marathon_entities(dxcc: &[AggSlot], waz: &[AggSlot]) -> BTreeMap<i64, MarathonEntities> {
     type Entities = std::collections::BTreeSet<(u64, String)>;
     let mut years: BTreeMap<i64, (Entities, Entities)> = BTreeMap::new();
-    for slot in dxcc.iter().filter(|s| s.worked > 0) {
+    // `B-15`: rok `0` (uszkodzona data) nie jest rokiem Marathonu.
+    for slot in dxcc.iter().filter(|s| s.worked > 0 && s.year > 0) {
         years
             .entry(slot.year)
             .or_default()
             .0
             .insert(entity_order(&slot.entity));
     }
-    for slot in waz.iter().filter(|s| s.worked > 0) {
+    for slot in waz.iter().filter(|s| s.worked > 0 && s.year > 0) {
         years
             .entry(slot.year)
             .or_default()
@@ -322,6 +323,9 @@ impl AwardViews {
             years.extend(db.award_years(journal_id, AWARD_WAZ)?);
             years.sort_unstable_by(|a, b| b.cmp(a));
             years.dedup();
+            // `10B.1b` (`B-15`): rok `0` (pusta albo uszkodzona data → `CAST(... AS INTEGER)`)
+            // nie jest rokiem Marathonu — szczegóły i tak nie dopasowałyby żadnego QSO.
+            years.retain(|year| *year > 0);
             let marathon = years
                 .into_iter()
                 .map(|year| {

@@ -647,8 +647,11 @@ fn ratchet(name: &str, sites: &[String], limit: usize) -> Result<(), String> {
 /// w tle zamiast synchronicznego `db.lock()` w oknie filtra;
 /// `v1.5.0` #10 (10B.1, O4): 53 → 52 i 6 → 5 — ścieżka awaryjna `SPLOG_LOG_VIEW=legacy`
 /// (`legacy_journal_rows` w `app_log.rs`) usunięta po dwóch zielonych przebiegach nocnych
-/// (`O13`). Zostaje wyłącznie zamiana pliku bazy w `app_backup.rs` (5, z założenia).
-const GUI_LOCK_LIMIT: usize = 52;
+/// (`O13`). Zostaje wyłącznie zamiana pliku bazy w `app_backup.rs` (5, z założenia);
+/// `v1.5.0` #10 (10B.1b, audyt B-03 / C-07): 52 → 44 — Online Sync (`online_sync_upload.rs`,
+/// 6 × `db.lock()` na aliasie `SharedLog`), okno dzienników i kolejka QSL przez `DbHandle`
+/// (`log_db.lock()` bez zmian: 5).
+const GUI_LOCK_LIMIT: usize = 44;
 /// W tym `log_db.lock()` — nie może dojść żaden nowy (`DbHandle`).
 const GUI_LOG_DB_LOCK_LIMIT: usize = 5;
 
@@ -679,6 +682,129 @@ fn v141_gui_lock_ratchet() {
         errors.push(e);
     }
     assert!(errors.is_empty(), "{}", errors.join("\n\n"));
+}
+
+// =============================================================================================
+// 1b. Połączenie piszące dziennika w GUI (`v1.5.0` #10, 10B.1b, audyt C-07)
+// =============================================================================================
+
+/// Jedyny plik GUI, który sięga po połączenie piszące dziennika (`services.log_db`): zamiana
+/// pliku bazy (przywracanie kopii, D-10), kopie zapasowe ADIF przy zamknięciu.
+const GUI_LOG_DB_OWNER: &str = "src/gui/app_backup.rs";
+/// Okablowanie właściciela połączenia, nie jego użycie: typ pola usług (`state/services.rs`) i
+/// parametr konstruktora aplikacji, którym połączenie przychodzi z `main.rs` (`app.rs`). Tylko
+/// tutaj (poza [`GUI_LOG_DB_OWNER`]) wolno nazwać typ `Mutex<…LogDatabase>` albo
+/// `legacy_writer`.
+const GUI_LOG_DB_WIRING: &[&str] = &["src/gui/state/services.rs", "src/gui/app.rs"];
+
+/// Naruszenia własności połączenia piszącego w produkcyjnym pliku `src/gui/**` (C-07): skaner
+/// ratchetu `.lock()` widział tylko nazwę `log_db`, więc alias (`let db =
+/// app.services.log_db.clone(); db.lock()`) i typ `SharedLog` omijały go. Poza
+/// [`GUI_LOG_DB_OWNER`] zakazane są: `services.log_db`, `SharedLog`, `.lock()`/`.try_lock()`
+/// na `db`/`log_db`/`db()`, a poza okablowaniem także `Mutex<…LogDatabase>` i `legacy_writer`.
+fn gui_log_db_violations(path: &str, code: &str) -> Vec<String> {
+    if path == GUI_LOG_DB_OWNER {
+        return Vec::new();
+    }
+    let wiring = GUI_LOG_DB_WIRING.contains(&path);
+    let (flat, lines) = squashed(code);
+    let at = |i: usize| format!("{path}:{}", lines.get(i).copied().unwrap_or(0));
+    let mut found = Vec::new();
+    for (i, _) in flat.match_indices("services.log_db") {
+        found.push(format!("{} `services.log_db`", at(i)));
+    }
+    for (i, _) in flat.match_indices("SharedLog") {
+        let before = flat[..i].chars().last();
+        let after = flat[i + "SharedLog".len()..].chars().next();
+        if !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
+            && !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
+        {
+            found.push(format!("{} `SharedLog`", at(i)));
+        }
+    }
+    for pattern in [".lock()", ".try_lock()"] {
+        for (i, _) in flat.match_indices(pattern) {
+            let receiver = &flat[..i];
+            let ident_end = |name: &str| {
+                receiver.ends_with(name)
+                    && !receiver[..receiver.len() - name.len()]
+                        .chars()
+                        .last()
+                        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+            };
+            if ident_end("db") || ident_end("log_db") || receiver.ends_with(".db()") {
+                found.push(format!("{} database lock `{pattern}`", at(i)));
+            }
+        }
+    }
+    if !wiring {
+        for (i, _) in flat.match_indices("Mutex<") {
+            let inner = flat[i + 6..].split('>').next().unwrap_or("");
+            if inner.ends_with("LogDatabase") {
+                found.push(format!("{} `Mutex<LogDatabase>`", at(i)));
+            }
+        }
+        for (i, _) in flat.match_indices("legacy_writer") {
+            found.push(format!("{} `legacy_writer`", at(i)));
+        }
+    }
+    found
+}
+
+#[test]
+fn v150_gui_reaches_the_log_writer_only_in_app_backup() {
+    let sources = production_sources();
+    let gui: Vec<&SourceFile> = sources
+        .iter()
+        .filter(|f| f.path.starts_with("src/gui/"))
+        .collect();
+    assert!(
+        gui.iter().any(|f| f.path == GUI_LOG_DB_OWNER),
+        "the owner file must be scanned"
+    );
+    let violations: Vec<String> = gui
+        .iter()
+        .flat_map(|f| gui_log_db_violations(&f.path, &f.code))
+        .collect();
+    assert!(
+        violations.is_empty(),
+        "src/gui reaches the log writer outside {GUI_LOG_DB_OWNER} (use DbHandle):\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn v150_gui_log_writer_guard_detects_aliases_and_ignores_comments_and_tests() {
+    let src = "fn upload(app: &SpLogApp) {\n    let db = app.services.log_db.clone();\n    \
+               let guard = db.lock().unwrap();\n    let shared: SharedLog = todo!();\n    \
+               let m: Arc<Mutex<crate::core::database::LogDatabase>> = todo!();\n    \
+               let w = app.services.db.legacy_writer();\n    let busy = db.try_lock();\n    \
+               let ok = app.services.db.read_blocking(LogDatabase::count_all);\n    \
+               let ok2 = self.awards_engine.lock();\n    let ok3 = SharedLogger::new();\n}\n\
+               // app.services.log_db.lock() w komentarzu\n\
+               fn s() { let t = \"services.log_db\"; }\n\
+               #[cfg(test)]\nmod tests {\n    fn t() { app.services.log_db.lock(); }\n}\n";
+    let (code, _) = scan::production_code(src);
+    let found = gui_log_db_violations("src/gui/online_sync_upload.rs", &code);
+    let expected = [
+        "src/gui/online_sync_upload.rs:2 `services.log_db`",
+        "src/gui/online_sync_upload.rs:3 database lock `.lock()`",
+        "src/gui/online_sync_upload.rs:4 `SharedLog`",
+        "src/gui/online_sync_upload.rs:5 `Mutex<LogDatabase>`",
+        "src/gui/online_sync_upload.rs:6 `legacy_writer`",
+        "src/gui/online_sync_upload.rs:7 database lock `.try_lock()`",
+    ];
+    for line in expected {
+        assert!(
+            found.iter().any(|v| v == line),
+            "missing {line}: {found:#?}"
+        );
+    }
+    assert_eq!(found.len(), expected.len(), "{found:#?}");
+    // Okablowanie może nazwać typ i `legacy_writer`, ale nie użyć połączenia.
+    let wiring = gui_log_db_violations("src/gui/state/services.rs", &code);
+    assert_eq!(wiring.len(), 4, "{wiring:#?}");
+    assert!(gui_log_db_violations(GUI_LOG_DB_OWNER, &code).is_empty());
 }
 
 // =============================================================================================

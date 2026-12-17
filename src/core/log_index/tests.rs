@@ -941,3 +941,40 @@ fn v150_li_rust_chrono_matches_the_stored_sql_chrono_on_edge_cases() {
         "most edge cases stored: {checked}"
     );
 }
+
+/// `10B.1b` (`B-01`): delta z kilkoma wierszami tego samego `id` (dwa `Updated` jednego QSO)
+/// wstawia jeden wpis — ostatni stan — w `apply` i `apply_keyed`.
+#[test]
+fn b_01_duplicate_rows_of_one_id_give_one_entry() {
+    let db = LogDatabase::open_in_memory().unwrap();
+    let id = db
+        .insert_qso(&qso("SP1DUP", "20m", "20260101", "120000"))
+        .unwrap();
+    db.insert_qso(&qso("SP2ONE", "40m", "20260102", "120000"))
+        .unwrap();
+    let mut first = row_of(&db, id);
+    let mut second = row_of(&db, id);
+    first[0].band = "15m".to_string();
+    second[0].band = "10m".to_string();
+    let rows = [first.clone(), second.clone()].concat();
+
+    let mut index = LogIndex::build(&db, "DEFAULT").unwrap();
+    index.apply(&[id, id], &rows).unwrap();
+    assert_eq!(index.len(), 2);
+    let ids: Vec<i64> = index.entries().map(|e| e.id).collect();
+    assert_eq!(ids.iter().filter(|e| **e == id).count(), 1, "{ids:?}");
+    let entry = index.entries().find(|e| e.id == id).unwrap();
+    assert_eq!(
+        index.interners().band.value(u32::from(entry.band)),
+        "10m",
+        "last state wins"
+    );
+    assert_eq!(index.worked_count("SP1DUP"), 1);
+
+    let mut keyed_index = LogIndex::build(&db, "DEFAULT").unwrap();
+    let q = db.get_qso_by_id(id).unwrap().unwrap();
+    let removal = keyed(id, Some(&q), Some(&q));
+    keyed_index.apply_keyed(&[removal, removal], &rows).unwrap();
+    assert_eq!(keyed_index.len(), 2);
+    assert_eq!(keyed_index.worked_count("SP1DUP"), 1);
+}

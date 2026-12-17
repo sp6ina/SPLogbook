@@ -672,6 +672,10 @@ impl eframe::App for SpLogApp {
         // `v1.5.0` #5: najpierw workery dziennika (anulowanie + `join`) — wychodzą z zapytań
         // do puli, zanim zamkną się REST API, synchronizacja i uchwyt bazy.
         self.shutdown_log_workers();
+        // `10B.1b` (`B-05`, `B-06`): przerwij statystyki i widoki dyplomów, zanim uchwyt bazy
+        // zacznie czekać na zadania w toku.
+        crate::gui::statistics::invalidate_stats_cache();
+        crate::gui::awards_matrix::reset_award_views();
         // `v1.5.0` #3 (O9): najpierw klienci bazy (REST API, synchronizacja LAN), potem uchwyt
         // bazy — kolejki odrzucają nowe zadania, a wątki `db-*` są dołączane. Kopia przy
         // zamknięciu (`Drop`) korzysta z połączenia piszącego i własnego połączenia kopii.
@@ -688,6 +692,10 @@ impl eframe::App for SpLogApp {
         {
             log::warn!("the log database handle did not shut down cleanly");
         }
+        // `10B.1b` (`B-05`, `B-06`): wątki `stats` i `award-views` kończą się po zamknięciu
+        // uchwytu (zapytania dostają `Closed`) i są dołączane, a ich wyniki odrzucane.
+        crate::gui::statistics::shutdown_stats_worker(std::time::Duration::from_secs(1));
+        crate::gui::awards_matrix::shutdown_award_views_worker(std::time::Duration::from_secs(1));
         // Zapisanie geometrii okna głównego (i pozostałej konfiguracji) przy zamknięciu aplikacji.
         self.save_station_config();
     }
@@ -717,7 +725,7 @@ mod app_contest;
 #[path = "app_cw.rs"]
 mod app_cw;
 #[path = "app_files.rs"]
-mod app_files;
+pub(crate) mod app_files;
 #[path = "app_log.rs"]
 pub mod app_log;
 #[path = "app_lookup.rs"]

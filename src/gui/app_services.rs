@@ -152,6 +152,7 @@ impl SpLogApp {
         let lang = self.gui.appearance.language;
         let db_dir = self.database_dir();
         let tx = self.online.sync_log_tx.clone();
+        let effects = self.online.sync_effect_tx.clone();
         let scp = self.services.scp_engine.clone();
 
         tokio::spawn(async move {
@@ -195,6 +196,7 @@ impl SpLogApp {
             } else if err_parts.is_empty() {
                 let prefix = tr(key::UPDATER_DB_UPDATE_SUCCESS, lang);
                 let _ = tx.send((format!("{prefix}: {}", ok_parts.join(", ")), true));
+                let _ = effects.send(crate::gui::state::online_sync::SyncEffect::RebuildLog);
             } else {
                 let prefix = tr(key::UPDATER_DB_UPDATE_PARTIAL, lang);
                 let text = crate::core::i18n::Msg::new(key::UPDATER_DB_UPDATE_PARTIAL_DETAIL)
@@ -203,6 +205,7 @@ impl SpLogApp {
                     .arg("err", err_parts.join("; "))
                     .text(lang);
                 let _ = tx.send((text, true));
+                let _ = effects.send(crate::gui::state::online_sync::SyncEffect::RebuildLog);
             }
         });
 

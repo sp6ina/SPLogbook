@@ -155,7 +155,8 @@ impl SpLogApp {
             }
         };
 
-        self.invalidate_cluster_badges();
+        // Pkt 14 (`10B.1b`): odznaki klastra unieważnia nałożenie delty zapisu
+        // (`apply_stored_qso` → `drain_log_deltas`), bez drugiego czyszczenia w tej klatce.
         self.apply_post_effects(&outcome);
         if uses_serial {
             self.contest.stx += 1;
@@ -693,16 +694,13 @@ impl SpLogApp {
             return;
         }
         let journal_id = self.active_journal.id.clone();
+        // `10B.1b` (`B-09`): kopia do cofnięcia wsadowo (porcje ≤ 200, z `qso_extra`) zamiast
+        // `N` zapytań po jednym `id` w wątku UI.
         let records: Vec<crate::core::qso::QsoRecord> = {
             let (wanted, journal) = (ids.clone(), journal_id.clone());
             self.services
                 .db
-                .read_blocking(move |db| {
-                    Ok(wanted
-                        .iter()
-                        .filter_map(|&id| db.get_qso_by_id_scoped(id, &journal).ok().flatten())
-                        .collect())
-                })
+                .read_blocking(move |db| db.qsos_with_extras_by_ids(&journal, &wanted))
                 .unwrap_or_default()
         };
 

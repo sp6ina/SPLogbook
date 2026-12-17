@@ -204,7 +204,7 @@ fn plan_rules() -> Vec<PlanRule> {
 fn advanced_7b2_rules() -> Vec<PlanRule> {
     use crate::core::database::AdvancedQsoFilter;
     use crate::core::database::search::{
-        advanced_base_sql, advanced_conditions, page_after_sql, page_null_tail_sql, page_offset_sql,
+        advanced_conditions, advanced_list_sql, page_after_sql, page_null_tail_sql, page_offset_sql,
     };
     let chrono = "idx_qso_journal_chrono_utc";
     let filter = |text: Option<&str>, band: bool| AdvancedQsoFilter {
@@ -221,9 +221,8 @@ fn advanced_7b2_rules() -> Vec<PlanRule> {
         ("like short", filter(Some("SP"), true), false),
     ] {
         let (conditions, values) = advanced_conditions(&f);
-        let mut list = advanced_base_sql(&conditions);
-        list.push_str(" ORDER BY ");
-        list.push_str(ORDER_CHRONO_DESC);
+        // `10B.1b`: ta sama lista co eksport strumieniowy filtra (`for_each_filtered_qso`).
+        let list = advanced_list_sql(&conditions);
         let (index, temp) = if fts {
             ("INTEGER PRIMARY KEY", true)
         } else {

@@ -504,3 +504,25 @@ fn v150_detail_paging_and_member_order() {
         [2, 3, 1, 9]
     );
 }
+
+/// `10B.1b` (`B-15`): QSO z pustą albo nienumeryczną datą (rok `0` w `agg_journal_slot`) nie
+/// tworzy roku `0` w CQ DX Marathon — ani w latach, ani w listach encji.
+#[test]
+fn b_15_marathon_skips_year_zero() {
+    let db = reference_log();
+    for (call, date) in [("ZL1BAD", ""), ("VK2BAD", "ABCD0101")] {
+        db.insert_qso(&qso(call, date, "20m", "CW", Some(170), Some(32), NONE))
+            .unwrap();
+    }
+    let views = AwardViews::load(&db, J).unwrap();
+    assert!(
+        views.marathon.iter().all(|y| y.year > 0),
+        "{:?}",
+        views.marathon
+    );
+    assert!(!views.marathon_entities.contains_key(&0));
+    assert_eq!(
+        views.marathon.iter().map(|y| y.year).collect::<Vec<_>>(),
+        [2026, 2025, 2024]
+    );
+}

@@ -32,6 +32,19 @@ pub struct NoticeSender {
 }
 
 impl NoticeSender {
+    /// Testy: nadawca bez kontekstu egui i odbiornik jego powiadomień.
+    #[cfg(test)]
+    pub(crate) fn for_tests() -> (Self, std::sync::mpsc::Receiver<BackgroundNotice>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (
+            Self {
+                tx,
+                egui_ctx: Arc::new(Mutex::new(None)),
+            },
+            rx,
+        )
+    }
+
     pub fn send(&self, severity: crate::gui::state::ToastSeverity, msg: crate::core::i18n::Msg) {
         if self.tx.send(BackgroundNotice { severity, msg }).is_ok()
             && let Ok(guard) = self.egui_ctx.lock()

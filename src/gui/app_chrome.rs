@@ -562,12 +562,16 @@ impl SpLogApp {
                                             )
                                             .wrap(),
                                         );
-                                        crate::gui::a11y::live_text(
+                                        // `10B.1b` (`B-13`): ogłoszenie składane tylko
+                                        // przy aktywnym AccessKit.
+                                        crate::gui::a11y::live_text_with(
                                             &text,
                                             crate::gui::a11y::toast_live(*severity),
-                                            &crate::gui::a11y::toast_announcement(
-                                                *severity, message, lang,
-                                            ),
+                                            || {
+                                                crate::gui::a11y::toast_announcement(
+                                                    *severity, message, lang,
+                                                )
+                                            },
                                         );
                                     });
                                     if crate::gui::a11y::named(
@@ -864,12 +868,14 @@ fn render_toast_live_regions(
         (TOAST_STATUS_POLITE_ID, Live::Polite),
         (TOAST_STATUS_ASSERTIVE_ID, Live::Assertive),
     ] {
-        let text = visible
-            .iter()
-            .filter(|(_, severity, _)| a11y::toast_live(*severity) == live)
-            .map(|(_, severity, message)| a11y::toast_announcement(*severity, message, lang))
-            .collect::<Vec<_>>()
-            .join("\n");
-        a11y::status_region(ctx, egui::Id::new(region_id), live, &text);
+        // `B-13`: treść regionu (dwa `Vec<String>` + `join`) tylko przy aktywnym AccessKit.
+        a11y::status_region_with(ctx, egui::Id::new(region_id), live, || {
+            visible
+                .iter()
+                .filter(|(_, severity, _)| a11y::toast_live(*severity) == live)
+                .map(|(_, severity, message)| a11y::toast_announcement(*severity, message, lang))
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
     }
 }

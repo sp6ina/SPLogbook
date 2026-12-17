@@ -267,6 +267,44 @@ pub fn render_cluster_window(app: &mut SpLogApp, ctx: &egui::Context) {
     }
 }
 
+/// Kolumny tabeli spotów klastra.
+const SPOT_COLUMNS: usize = 7;
+
+/// Komórki zwirtualizowanej tabeli spotów (`10B.1b`, pkt 14): siatka zna tylko widoczne wiersze,
+/// więc pierwszy narysowany wiersz rezerwuje największe dotychczasowe szerokości — kolumny nie
+/// skaczą przy przewijaniu.
+struct SpotCells {
+    widths: [f32; SPOT_COLUMNS],
+    reserve: bool,
+}
+
+impl SpotCells {
+    fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        column: usize,
+        add: impl FnOnce(&mut egui::Ui) -> egui::Response,
+    ) -> egui::Response {
+        let width = &mut self.widths[column];
+        let response = if self.reserve {
+            ui.scope(|ui| {
+                ui.set_min_width(*width);
+                add(ui)
+            })
+            .inner
+        } else {
+            add(ui)
+        };
+        *width = width.max(response.rect.width());
+        response
+    }
+
+    fn end_row(&mut self, ui: &mut egui::Ui) {
+        self.reserve = false;
+        ui.end_row();
+    }
+}
+
 pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     let palette = ui.palette();
     let lang = app.gui.appearance.language;
@@ -487,6 +525,7 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 .clicked()
             {
                 app.cluster.spots.clear();
+                app.cluster.spots_changed();
                 app.clear_sdr_spots();
             }
         });
@@ -505,9 +544,10 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     let cfg_hide_skimmers = app.config.cluster_hide_skimmers;
 
     // Pojedynczy przebieg: tanie filtry najpierw, parsowanie POTA/SOTA tylko raz na spot.
-    let mut filtered_spots: Vec<(DxSpot, Option<String>, Option<String>)> =
+    // `10B.1b` (pkt 14): pozycje w `cluster.spots` zamiast klonów 500 spotów w każdej klatce.
+    let mut filtered_spots: Vec<(usize, Option<String>, Option<String>)> =
         Vec::with_capacity(app.cluster.spots.len());
-    for spot in &app.cluster.spots {
+    for (position, spot) in app.cluster.spots.iter().enumerate() {
         if !spot_passes_config_filters(
             spot,
             &current_band,
@@ -565,7 +605,7 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             }
         }
 
-        filtered_spots.push((spot.clone(), pota, sota));
+        filtered_spots.push((position, pota, sota));
     }
 
     let total_spots = app.cluster.spots.len();
@@ -709,91 +749,142 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             ui.separator();
         }
 
-        // Tabela spotów klastra
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                egui::Grid::new("cluster_spots_grid")
-                    .striped(true)
-                    .spacing([8.0, 4.0])
-                    .show(ui, |ui| {
-                        ui.label(egui::RichText::new(tr(key::CLUSTER_DX, lang)).strong());
-                        ui.label(egui::RichText::new(tr(key::CLUSTER_FREQ, lang)).strong());
-                        ui.label(egui::RichText::new(tr(key::QSO_BAND, lang)).strong());
-                        ui.label(
-                            egui::RichText::new(tr(key::CLUSTER_COL_PROGRAM_REF, lang)).strong(),
-                        );
-                        ui.label(egui::RichText::new(tr(key::CLUSTER_SPOTTER, lang)).strong());
-                        ui.label(egui::RichText::new(tr(key::CLUSTER_COMMENT, lang)).strong());
-                        ui.label(egui::RichText::new(tr(key::CLUSTER_TIME, lang)).strong());
-                        ui.end_row();
-
-                        for (spot, pota_ref, sota_ref) in &filtered_spots {
-                            let badge = app.cluster_spot_badge(spot);
-                            let palette = ui.palette();
-                            let call_color = badge.color(&palette);
-
-                            if ui
-                                .button(
-                                    egui::RichText::new(format!(
+        // Tabela spotów klastra. `10B.1b` (pkt 14): wirtualizacja `ScrollArea::show_rows` —
+        // rysowane (i oceniane odznaką `cluster_spot_badge`) są wyłącznie widoczne wiersze, a
+        // nie 500 wierszy × 7 kolumn po każdym zapisie QSO. Wiersz 0 to nagłówek (przewija się
+        // z listą, jak dotąd).
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            let row_height = ui.spacing().interact_size.y;
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show_rows(ui, row_height, filtered_spots.len() + 1, |ui, rows| {
+                    let widths_id = egui::Id::new("cluster_spots_widths");
+                    let mut cells = SpotCells {
+                        widths: ui
+                            .data(|d| d.get_temp::<[f32; SPOT_COLUMNS]>(widths_id))
+                            .unwrap_or_default(),
+                        reserve: true,
+                    };
+                    // Układ od góry: `ui.horizontal` środkowałby widoczne wiersze w pionie.
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        egui::Grid::new("cluster_spots_grid")
+                            .striped(true)
+                            .start_row(rows.start)
+                            .spacing([8.0, 4.0])
+                            .min_row_height(row_height)
+                            .show(ui, |ui| {
+                                if rows.start == 0 {
+                                    for (column, title) in [
+                                        key::CLUSTER_DX,
+                                        key::CLUSTER_FREQ,
+                                        key::QSO_BAND,
+                                        key::CLUSTER_COL_PROGRAM_REF,
+                                        key::CLUSTER_SPOTTER,
+                                        key::CLUSTER_COMMENT,
+                                        key::CLUSTER_TIME,
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    {
+                                        cells.show(ui, column, |ui| {
+                                            ui.label(egui::RichText::new(tr(title, lang)).strong())
+                                        });
+                                    }
+                                    cells.end_row(ui);
+                                }
+                                for row in rows.start.max(1)..rows.end {
+                                    let Some((position, pota_ref, sota_ref)) =
+                                        filtered_spots.get(row - 1)
+                                    else {
+                                        continue;
+                                    };
+                                    let Some(spot) = app.cluster.spots.get(*position).cloned()
+                                    else {
+                                        continue;
+                                    };
+                                    let badge = app.cluster_spot_badge(&spot);
+                                    let palette = ui.palette();
+                                    let call = egui::RichText::new(format!(
                                         "{}{}",
                                         spot.dx_call,
                                         badge.suffix()
                                     ))
                                     .strong()
-                                    .color(call_color),
-                                )
-                                .on_hover_text(tr(key::CLUSTER_TUNE_TOOLTIP, lang))
-                                .clicked()
-                            {
-                                tune_target =
-                                    Some((spot.clone(), pota_ref.clone(), sota_ref.clone()));
-                            }
+                                    .color(badge.color(&palette));
+                                    if cells
+                                        .show(ui, 0, |ui| ui.button(call))
+                                        .on_hover_text(tr(key::CLUSTER_TUNE_TOOLTIP, lang))
+                                        .clicked()
+                                    {
+                                        tune_target = Some((
+                                            spot.clone(),
+                                            pota_ref.clone(),
+                                            sota_ref.clone(),
+                                        ));
+                                    }
 
-                            ui.label(format!("{:.1} kHz", spot.frequency_khz));
-                            ui.label(egui::RichText::new(&spot.band).color(palette.warning));
+                                    cells.show(ui, 1, |ui| {
+                                        ui.label(format!("{:.1} kHz", spot.frequency_khz))
+                                    });
+                                    cells.show(ui, 2, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(&spot.band).color(palette.warning),
+                                        )
+                                    });
 
-                            // Kolumna referencji POTA / SOTA
-                            if let Some(p) = pota_ref {
-                                ui.label(
-                                    egui::RichText::new(format!("🌲 {p}"))
-                                        .color(palette.success)
-                                        .strong()
-                                        .size(11.0),
-                                );
-                            } else if let Some(s) = sota_ref {
-                                ui.label(
-                                    egui::RichText::new(format!("⛰️ {s}"))
-                                        .color(palette.warning)
-                                        .strong()
-                                        .size(11.0),
-                                );
-                            } else {
-                                ui.label("-");
-                            }
+                                    // Kolumna referencji POTA / SOTA
+                                    let reference = match (pota_ref, sota_ref) {
+                                        (Some(p), _) => egui::RichText::new(format!("🌲 {p}"))
+                                            .color(palette.success)
+                                            .strong()
+                                            .size(11.0),
+                                        (None, Some(s)) => egui::RichText::new(format!("⛰️ {s}"))
+                                            .color(palette.warning)
+                                            .strong()
+                                            .size(11.0),
+                                        (None, None) => egui::RichText::new("-"),
+                                    };
+                                    cells.show(ui, 3, |ui| ui.label(reference));
 
-                            ui.label(egui::RichText::new(&spot.spotter).color(palette.text_muted));
-                            ui.label(egui::RichText::new(&spot.comment).size(11.0));
+                                    cells.show(ui, 4, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(&spot.spotter)
+                                                .color(palette.text_muted),
+                                        )
+                                    });
+                                    cells.show(ui, 5, |ui| {
+                                        ui.label(egui::RichText::new(&spot.comment).size(11.0))
+                                    });
 
-                            // Czas spotu + wiek (minuty/godziny od odebrania)
-                            let age_secs =
-                                (jiff::Timestamp::now().as_second() - spot.received_at).max(0);
-                            let age_text = if age_secs < 60 {
-                                format!("{age_secs}s")
-                            } else if age_secs < 3600 {
-                                format!("{}m", age_secs / 60)
-                            } else {
-                                format!("{}h", age_secs / 3600)
-                            };
-                            ui.label(
-                                egui::RichText::new(format!("{} ({})", spot.time_utc, age_text))
-                                    .size(10.0)
-                                    .color(palette.text_muted),
-                            );
-                            ui.end_row();
-                        }
+                                    // Czas spotu + wiek (minuty/godziny od odebrania)
+                                    let age_secs = (jiff::Timestamp::now().as_second()
+                                        - spot.received_at)
+                                        .max(0);
+                                    let age_text = if age_secs < 60 {
+                                        format!("{age_secs}s")
+                                    } else if age_secs < 3600 {
+                                        format!("{}m", age_secs / 60)
+                                    } else {
+                                        format!("{}h", age_secs / 3600)
+                                    };
+                                    cells.show(ui, 6, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} ({})",
+                                                spot.time_utc, age_text
+                                            ))
+                                            .size(10.0)
+                                            .color(palette.text_muted),
+                                        )
+                                    });
+                                    cells.end_row(ui);
+                                }
+                            });
                     });
-            });
+                    ui.data_mut(|d| d.insert_temp(widths_id, cells.widths));
+                });
+        });
     });
 
     if save_settings {

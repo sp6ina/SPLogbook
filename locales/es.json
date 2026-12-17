@@ -2065,6 +2065,7 @@
   "ws_preset.eme.name": "EME (Luna)",
   "ws_preset.eme.desc": "Contactos por rebote lunar: VFO, QSO, libro de guardia y condiciones solares (posición de la Luna en la ventana de astronomía).",
   "common.example": "p. ej. {value}",
+  "common.retry": "Reintentar",
   "js8.qso_added": "JS8Call: QSO con {call} añadido automáticamente",
   "prop.layer": "Capa",
   "prop.status_open": "Abierta",

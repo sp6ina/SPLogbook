@@ -2065,6 +2065,7 @@
   "ws_preset.eme.name": "EME (Księżyc)",
   "ws_preset.eme.desc": "Łączności przez odbicie od Księżyca: VFO, QSO, dziennik i warunki słoneczne (położenie Księżyca w oknie astronomii).",
   "common.example": "np. {value}",
+  "common.retry": "Ponów",
   "js8.qso_added": "JS8Call: automatycznie dodano QSO z {call}",
   "prop.layer": "Warstwa",
   "prop.status_open": "Otwarte",

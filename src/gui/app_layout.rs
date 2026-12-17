@@ -641,7 +641,7 @@ impl SpLogApp {
             self.gui
                 .dialogs
                 .journal_dialog
-                .render(ctx, &self.services.log_db, lang, &mut |j| {
+                .render(ctx, &self.services.db, lang, &mut |j| {
                     switched_journal = Some(j.clone());
                 });
             if let Some(j) = switched_journal {
@@ -653,13 +653,13 @@ impl SpLogApp {
             let mut filter_results = None;
             let mut clear_filter = false;
             let journal_id = self.active_journal.id.clone();
-            let my_call = self.config.station.callsign.clone();
+            let notice = self.runtime.notice_sender();
             let lang = self.gui.appearance.language;
             self.gui.dialogs.advanced_filter_dialog.render(
                 ctx,
                 &self.services.db,
+                &notice,
                 Some(&journal_id),
-                &my_call,
                 lang,
                 &mut |res| filter_results = Some(res),
                 &mut || clear_filter = true,
@@ -693,7 +693,7 @@ impl SpLogApp {
             let my_call = self.config.station.callsign.clone();
             self.gui.dialogs.qsl_designer_dialog.render(
                 ctx,
-                &self.services.log_db,
+                &self.services.db,
                 &my_call,
                 self.gui.appearance.language,
                 &self.active_journal.id,
@@ -848,6 +848,7 @@ impl SpLogApp {
                 };
                 self.locate_spot(&mut spot);
                 self.cluster.spots.insert(0, spot);
+                self.cluster.spots_changed();
                 let toast_msg = Msg::new(key::CLUSTER_SPOT_SENT)
                     .arg("call", &sub.dx_call)
                     .arg("freq", format!("{:.1}", sub.freq_khz))

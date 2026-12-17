@@ -111,6 +111,7 @@ pub(super) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
             .clicked()
         {
             app.cluster.spots.clear();
+            app.cluster.spots_changed();
             app.clear_sdr_spots();
             ui.close();
         }
