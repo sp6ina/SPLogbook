@@ -174,11 +174,9 @@ impl HamlibClient {
                     // 6. Odpytaj o stan PTT ('t')
                     if write_cmd(&mut writer, b"t\n").await.is_ok()
                         && read_line_timeout(&mut buf_reader, &mut line).await.is_ok()
+                        && let Some(ptt) = parse_hamlib_ptt(line.trim())
                     {
-                        let trimmed_ptt = line.trim();
-                        if !trimmed_ptt.starts_with("RPRT") {
-                            current_state.ptt = parse_hamlib_ptt(trimmed_ptt);
-                        }
+                        current_state.ptt = ptt;
                     }
 
                     if self.state_sender.send(current_state.clone()).is_err() {
@@ -470,6 +468,15 @@ pub struct HamlibBackend {
     /// Wymiana polecenie–odpowiedź w toku. Zostaje `true`, gdy wywołujący przerwał ją po
     /// swoim limicie czasu: spóźniona odpowiedź może wtedy czekać w gnieździe.
     exchange_open: bool,
+    /// Własny limit odczytu minął w trakcie bieżącej wymiany (`10B.1g`, `F-HIGH-01`).
+    reply_late: bool,
+    /// Wysłano polecenie PTT, a `rigctld` nie potwierdził jeszcze PTT OFF: nadajnik może być
+    /// włączony, więc przed porzuceniem sesji trzeba wysłać `T 0`.
+    ptt_unreleased: bool,
+    /// Ostatni poprawnie odczytany stan PTT.
+    last_ptt: bool,
+    /// Czy ostatni [`RigBackend::poll`] odczytał PTT z radia (`F-MED-01`).
+    ptt_read_in_poll: bool,
 }
 
 impl HamlibBackend {
@@ -490,6 +497,10 @@ impl HamlibBackend {
             last_mode: None,
             frame_tap: None,
             exchange_open: false,
+            reply_late: false,
+            ptt_unreleased: false,
+            last_ptt: false,
+            ptt_read_in_poll: false,
         }
     }
 
@@ -576,8 +587,14 @@ impl HamlibBackend {
                 })
             }
             Err(_) => {
-                self.reader = None;
-                self.writer = None;
+                // `10B.1g` (`F-HIGH-01`): po poleceniu PTT gniazdo zostaje wyłącznie dla PTT OFF,
+                // tak jak po przerwaniu przez wywołującego; następna wymiana otworzy nowe.
+                if self.ptt_unreleased {
+                    self.reply_late = true;
+                } else {
+                    self.reader = None;
+                    self.writer = None;
+                }
                 Err(RigError::Timeout {
                     endpoint: self.endpoint.clone(),
                     operation: "read",
@@ -588,6 +605,8 @@ impl HamlibBackend {
 
     async fn connect_internal(&mut self) -> Result<(), RigError> {
         self.disconnect_internal().await;
+        self.last_ptt = false;
+        self.ptt_read_in_poll = false;
         self.open_socket().await
     }
 
@@ -629,7 +648,13 @@ impl HamlibBackend {
             self.open_socket().await?;
         }
         self.exchange_open = true;
+        self.reply_late = false;
         Ok(())
+    }
+
+    /// Kończy wymianę. Zostaje otwarta, gdy odpowiedź nie przyszła w limicie odczytu.
+    fn end_exchange(&mut self) {
+        self.exchange_open = std::mem::take(&mut self.reply_late) && self.is_connected();
     }
 
     /// PTT OFF po przerwanej wymianie: `T 0` idzie natychmiast istniejącym gniazdem, zanim
@@ -654,44 +679,81 @@ impl HamlibBackend {
     }
 
     async fn poll_exchange(&mut self) -> Result<RigState, RigError> {
+        self.ptt_read_in_poll = false;
         self.begin_exchange().await?;
         let result = self.poll_internal().await;
-        self.exchange_open = false;
+        self.end_exchange();
         result
     }
 
     async fn execute_exchange(&mut self, command: &RigCommand) -> Result<(), RigError> {
-        if self.exchange_open && matches!(command, RigCommand::SetPtt(false)) {
-            self.release_ptt_on_stale_socket().await;
-            self.open_socket().await?;
+        if matches!(command, RigCommand::SetPtt(false)) {
+            return self.release_ptt().await;
         }
         self.begin_exchange().await?;
         let result = self.execute_cmd(command).await;
-        self.exchange_open = false;
+        self.end_exchange();
         result
     }
 
+    /// PTT OFF (`10B.1g`, `F-HIGH-01`): nigdy nie kończy się bez próby wysłania `T 0`. Stare
+    /// gniazdo z niedokończoną wymianą dostaje `T 0` od razu, a potwierdzenie daje nowe. Gdy
+    /// gniazda nie ma albo okaże się zerwane, polecenie idzie (raz) nowym połączeniem — PTT OFF
+    /// jest idempotentne.
+    async fn release_ptt(&mut self) -> Result<(), RigError> {
+        self.ptt_unreleased = true;
+        if self.is_connected() && self.exchange_open {
+            self.release_ptt_on_stale_socket().await;
+        }
+        let reused = self.is_connected();
+        if !reused {
+            self.open_socket().await?;
+        }
+        let mut result = self.send_release().await;
+        if reused && result.is_err() && !self.is_connected() {
+            self.open_socket().await?;
+            result = self.send_release().await;
+        }
+        result
+    }
+
+    async fn send_release(&mut self) -> Result<(), RigError> {
+        self.begin_exchange().await?;
+        let result = self.execute_cmd(&RigCommand::SetPtt(false)).await;
+        self.end_exchange();
+        result
+    }
+
+    /// Zamyka sesję po wysłaniu `T 0`. Program może zaraz potem zatrzymać proces `rigctld`,
+    /// więc czekamy (z limitem), aż `rigctld` odbierze polecenie i zamknie swoją stronę —
+    /// także bez przerwanej wymiany (`10B.1g`, `F-MED-03`).
     async fn disconnect_internal(&mut self) {
-        // Rozłączenie po przerwanej wymianie: `rigctld` może jeszcze nie czytać, a program zaraz
-        // potem może zatrzymać jego proces. Czekamy (z limitem), aż odbierze `T 0`.
-        if std::mem::take(&mut self.exchange_open)
-            && let (Some(writer), Some(reader)) = (self.writer.take(), self.reader.take())
-        {
-            let _ = tokio::time::timeout(RELEASE_DRAIN_LIMIT, async {
-                let _ = write_release_and_half_close(writer).await;
-                drain_until_eof(reader, RELEASE_DRAIN_LIMIT).await
-            })
-            .await;
-        }
-        if let Some(writer) = self.writer.as_mut() {
-            let _ = tokio::time::timeout(Duration::from_millis(500), async {
-                let _ = writer.write_all(b"T 0\n").await;
-                let _ = writer.flush().await;
-            })
-            .await;
-        }
+        self.exchange_open = false;
+        self.reply_late = false;
+        let _ = tokio::time::timeout(RELEASE_DRAIN_LIMIT, self.release_and_close()).await;
         self.reader = None;
         self.writer = None;
+    }
+
+    async fn release_and_close(&mut self) {
+        // Gniazdo zniknęło w trakcie nadawania: `T 0` idzie nowym (`10B.1g`, `F-HIGH-01`).
+        if !self.is_connected() && (!self.ptt_unreleased || self.open_socket().await.is_err()) {
+            return;
+        }
+        let (Some(writer), Some(reader)) = (self.writer.take(), self.reader.take()) else {
+            return;
+        };
+        if let Some(tap) = &self.frame_tap {
+            tap.record_lines(FrameDirection::Tx, b"T 0\n");
+        }
+        // Odpowiedź i zamknięcie przez `rigctld` oznaczają, że przeczytał całe wejście.
+        if write_release_and_half_close(writer).await.is_ok()
+            && drain_until_eof(reader, RELEASE_DRAIN_LIMIT)
+                .await
+                .is_some_and(|bytes| bytes > 0)
+        {
+            self.ptt_unreleased = false;
+        }
     }
 
     async fn execute_cmd(&mut self, command: &RigCommand) -> Result<(), RigError> {
@@ -738,6 +800,8 @@ impl HamlibBackend {
                 format!("S {flag} {tx_vfo}\n")
             }
             RigCommand::SetPtt(enabled) => {
+                // Przed zapisem: także przerwane polecenie mogło dotrzeć do `rigctld`.
+                self.ptt_unreleased = true;
                 let flag = i32::from(*enabled);
                 format!("T {flag}\n")
             }
@@ -757,8 +821,12 @@ impl HamlibBackend {
         let reply = self.read_line_internal().await?;
         parse_rprt(&reply)?;
 
-        if let RigCommand::SetMode { mode, .. } = command {
-            self.last_mode = Some(mode.trim().to_ascii_uppercase());
+        match command {
+            RigCommand::SetMode { mode, .. } => {
+                self.last_mode = Some(mode.trim().to_ascii_uppercase());
+            }
+            RigCommand::SetPtt(false) => self.ptt_unreleased = false,
+            _ => {}
         }
 
         Ok(())
@@ -863,18 +931,26 @@ impl HamlibBackend {
         // 6. Stan PTT ('t')
         self.write_cmd_internal("t\n").await?;
         let ptt_line = self.read_line_internal().await?;
-        let trimmed_ptt = ptt_line.trim();
-        if !trimmed_ptt.starts_with("RPRT") && !trimmed_ptt.is_empty() {
-            state.ptt = parse_hamlib_ptt(trimmed_ptt);
+        // `10B.1g` (`F-MED-01`): błąd odczytu nie jest stanem RX — zostaje ostatni znany stan,
+        // a odczyt nie jest świeży.
+        if let Some(ptt) = parse_hamlib_ptt(ptt_line.trim()) {
+            self.last_ptt = ptt;
+            self.ptt_read_in_poll = true;
         }
+        state.ptt = self.last_ptt;
 
         Ok(state)
     }
 }
 
-/// Zgodnie z `rigctld(1)`: 0 = RX, 1 = TX, 2 = TX_MIC, 3 = TX_DATA.
-fn parse_hamlib_ptt(trimmed: &str) -> bool {
-    matches!(trimmed, "1" | "2" | "3")
+/// Zgodnie z `rigctld(1)`: 0 = RX, 1 = TX, 2 = TX_MIC, 3 = TX_DATA. `None` dla innej odpowiedzi
+/// (np. `RPRT -11`: radio nie podaje stanu PTT).
+fn parse_hamlib_ptt(trimmed: &str) -> Option<bool> {
+    match trimmed {
+        "0" => Some(false),
+        "1" | "2" | "3" => Some(true),
+        _ => None,
+    }
 }
 
 /// Parsuje odpowiedź `RPRT <code>` demona rigctld.
@@ -933,6 +1009,10 @@ impl RigBackend for HamlibBackend {
         Box::pin(self.disconnect_internal())
     }
 
+    fn ptt_reading_fresh(&self) -> bool {
+        self.ptt_read_in_poll
+    }
+
     fn probe(&mut self) -> BoxFuture<'_, Result<RigProbeResult, RigError>> {
         Box::pin(async move {
             let was_connected = self.is_connected();
@@ -967,7 +1047,7 @@ impl RigBackend for HamlibBackend {
 
             state.connected = true;
             state.ptt = false;
-            self.exchange_open = false;
+            self.end_exchange();
 
             if !was_connected {
                 // Probe jest ściśle tylko do odczytu — nie wysyłamy komend zapisu przy zamknięciu.
@@ -1389,6 +1469,133 @@ mod tests {
         assert_eq!(alive(), before + 1, "the old socket is drained");
         tokio::time::sleep(RELEASE_DRAIN_LIMIT + LATE).await;
         assert_eq!(alive(), before, "the drain ends at its limit");
+    }
+
+    /// `10B.1g` (`F-HIGH-01`): własny limit odczytu po `T 1` nie gubi gniazda przed PTT OFF.
+    /// `T 0` idzie starym gniazdem i, z potwierdzeniem, nowym.
+    #[tokio::test]
+    async fn f_high_01_ptt_off_is_delivered_after_an_internal_read_timeout() {
+        let (port, log) = run_late_server("T 1", LATE).await;
+        let mut backend = HamlibBackend::with_timeout("127.0.0.1", port, CALLER_LIMIT);
+        backend.connect().await.unwrap();
+        let on = backend.execute(&RigCommand::SetPtt(true)).await;
+        assert!(matches!(on, Err(RigError::Timeout { .. })), "{on:?}");
+
+        backend.execute(&RigCommand::SetPtt(false)).await.unwrap();
+        assert!(received(&log).contains(&(1, "T 0".to_string())));
+        tokio::time::sleep(LATE).await;
+        assert!(received(&log).contains(&(0, "T 0".to_string())));
+        assert_true_state(&backend.poll().await.unwrap(), false);
+    }
+
+    /// `10B.1g` (`F-HIGH-01`): to samo przy rozłączeniu (po nim program zatrzymuje `rigctld`).
+    #[tokio::test]
+    async fn f_high_01_disconnect_after_an_internal_read_timeout_delivers_ptt_off() {
+        let (port, log) = run_late_server("T 1", LATE).await;
+        let mut backend = HamlibBackend::with_timeout("127.0.0.1", port, CALLER_LIMIT);
+        backend.connect().await.unwrap();
+        assert!(backend.execute(&RigCommand::SetPtt(true)).await.is_err());
+        tokio::time::timeout(Duration::from_millis(500), backend.disconnect())
+            .await
+            .expect("bounded");
+        assert_eq!(received(&log).last(), Some(&(0, "T 0".to_string())));
+    }
+
+    /// `10B.1g` (`F-HIGH-01`): gniazdo zerwane w trakcie PTT ON — PTT OFF i rozłączenie otwierają
+    /// nowe połączenie, żeby zwolnić nadajnik. Bez PTT w toku rozłączenie niczego nie otwiera.
+    #[tokio::test]
+    async fn f_high_01_release_uses_a_new_connection_when_the_old_one_is_gone() {
+        for (commands, disconnect) in [
+            (vec![RigCommand::SetPtt(true)], false),
+            (vec![RigCommand::SetPtt(true)], true),
+            (vec![RigCommand::SetFrequency(7_000_000)], true),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let log = RigctldLog::default();
+            let shared = std::sync::Arc::clone(&log);
+            tokio::spawn(async move {
+                let mut connection = 0;
+                while let Ok((stream, _)) = listener.accept().await {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        shared.lock().unwrap().push((connection, line));
+                        // Pierwsze połączenie znika po pierwszym poleceniu.
+                        if connection == 0 || writer.write_all(b"RPRT 0\n").await.is_err() {
+                            break;
+                        }
+                    }
+                    connection += 1;
+                }
+            });
+            let mut backend = HamlibBackend::new("127.0.0.1", port);
+            backend.connect().await.unwrap();
+            for command in &commands {
+                assert!(backend.execute(command).await.is_err());
+            }
+            assert!(!backend.is_connected());
+            if disconnect {
+                tokio::time::timeout(Duration::from_millis(500), backend.disconnect())
+                    .await
+                    .expect("bounded");
+            } else {
+                backend.execute(&RigCommand::SetPtt(false)).await.unwrap();
+            }
+            let released = received(&log).contains(&(1, "T 0".to_string()));
+            let keyed = commands == [RigCommand::SetPtt(true)];
+            assert_eq!(released, keyed, "{commands:?}, disconnect: {disconnect}");
+        }
+    }
+
+    /// `10B.1g` (`F-MED-03`): zwykłe rozłączenie kończy się dopiero po odebraniu `T 0` przez
+    /// `rigctld`, bo program zaraz potem zatrzymuje jego proces.
+    #[tokio::test]
+    async fn f_med_03_plain_disconnect_waits_until_ptt_off_is_read() {
+        let (port, log) = run_late_server("none", Duration::ZERO).await;
+        let mut backend = HamlibBackend::new("127.0.0.1", port);
+        backend.connect().await.unwrap();
+        assert_true_state(&backend.poll().await.unwrap(), false);
+        backend.disconnect().await;
+        assert_eq!(received(&log).last(), Some(&(0, "T 0".to_string())));
+        assert!(!backend.is_connected());
+    }
+
+    /// `10B.1g` (`F-MED-01`): tylko poprawna odpowiedź na `t` jest świeżym odczytem PTT; przy
+    /// błędzie zostaje ostatni znany stan, a nie zmyślone RX.
+    #[tokio::test]
+    async fn f_med_01_only_a_parsed_ptt_reply_is_a_fresh_reading() {
+        let replies = ["1\n", "RPRT -11\n", "9\n", "0\n", "RPRT -5\n"];
+        let (port, _server) = run_mock_server(move |stream| async move {
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = BufReader::new(reader).lines();
+            let mut ptt = replies.into_iter();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let reply = match line.as_str() {
+                    "f" => "7030000\n",
+                    "m" => "CW\n500\n",
+                    "l STRENGTH" => "-20\n",
+                    "s" => "0\nVFOA\n",
+                    "l RFPOWER" => "0.5\n",
+                    "t" => ptt.next().unwrap(),
+                    _ => "RPRT 0\n",
+                };
+                writer.write_all(reply.as_bytes()).await.unwrap();
+            }
+        })
+        .await;
+        let mut backend = HamlibBackend::new("127.0.0.1", port);
+        backend.connect().await.unwrap();
+        for (reply, fresh, ptt) in [
+            (replies[0], true, true),
+            (replies[1], false, true),
+            (replies[2], false, true),
+            (replies[3], true, false),
+            (replies[4], false, false),
+        ] {
+            assert_true_state(&backend.poll().await.unwrap(), ptt);
+            assert_eq!(backend.ptt_reading_fresh(), fresh, "{reply:?}");
+        }
     }
 
     /// Zawieszone łączenie nie opóźnia PTT OFF: `T 0` dociera starym gniazdem w limicie
@@ -1841,10 +2048,11 @@ mod tests {
 
     #[tokio::test]
     async fn hamlib_get_ptt_treats_states_1_2_3_as_tx_and_0_as_rx() {
-        assert!(!parse_hamlib_ptt("0"));
-        assert!(parse_hamlib_ptt("1"));
-        assert!(parse_hamlib_ptt("2"));
-        assert!(parse_hamlib_ptt("3"));
+        assert_eq!(parse_hamlib_ptt("0"), Some(false));
+        assert_eq!(parse_hamlib_ptt("1"), Some(true));
+        assert_eq!(parse_hamlib_ptt("2"), Some(true));
+        assert_eq!(parse_hamlib_ptt("3"), Some(true));
+        assert_eq!(parse_hamlib_ptt("RPRT -11"), None);
 
         for (wire, expected_ptt) in [("0\n", false), ("1\n", true), ("2\n", true), ("3\n", true)] {
             let (port, server_task) = run_mock_server(move |stream| async move {

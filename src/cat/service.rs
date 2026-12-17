@@ -344,6 +344,9 @@ pub struct RigService {
     tx_watchdog_fired: bool,
     /// Czy w bieżącym epizodzie telemetria potwierdziła faktyczne nadawanie.
     tx_seen_tx: bool,
+    /// Po PTT ON wykonano już PTT OFF: pierwszy świeży odczyt RX kończy czuwanie watchdoga,
+    /// nawet jeśli telemetria nie pokazała TX (`10B.1g`, `F-MED-04`).
+    tx_release_sent: bool,
     /// Bufor diagnostyki CAT tego radia (`v1.5.0` #9): zdarzenia cyklu życia i błędy.
     frame_log: Arc<FrameLog>,
 }
@@ -420,6 +423,7 @@ impl RigService {
             tx_watchdog_started: None,
             tx_watchdog_fired: false,
             tx_seen_tx: false,
+            tx_release_sent: false,
             frame_log,
         };
 
@@ -614,8 +618,9 @@ impl RigService {
         // bez odczytu PTT w tym cyklu) nie kasuje czuwania.
         if state.ptt {
             self.tx_seen_tx = true;
-        } else if self.tx_seen_tx && ptt_fresh {
+        } else if (self.tx_seen_tx || self.tx_release_sent) && ptt_fresh {
             self.tx_seen_tx = false;
+            self.tx_release_sent = false;
             self.tx_watchdog_started = None;
             self.tx_watchdog_fired = false;
             self.snapshot.tx_watchdog_expired = false;
@@ -1031,6 +1036,7 @@ impl RigService {
             self.tx_watchdog_started = Some(tokio::time::Instant::now());
             self.tx_watchdog_fired = false;
             self.tx_seen_tx = false;
+            self.tx_release_sent = false;
         }
         let cmd_gen = self.session_generation;
         let exec_res = tokio::time::timeout(
@@ -1062,22 +1068,17 @@ impl RigService {
                     } else {
                         Duration::from_millis(100)
                     };
+                    // `10B.1g` (`F-MED-04`): watchdog TX przestaje czuwać dopiero po świeżym
+                    // odczycie RX — w tej weryfikacji albo w jednym z następnych cykli. Stan z
+                    // bufora i nieudany odczyt nie dowodzą, że nadajnik jest wyłączony.
+                    if matches!(req.command, RigCommand::SetPtt(false)) {
+                        self.tx_release_sent = true;
+                    }
                     if self.session_generation == cmd_gen
                         && let Ok(Ok(polled_state)) =
                             tokio::time::timeout(poll_dur, self.backend.poll()).await
                     {
                         self.update_state(polled_state);
-                    }
-                    if matches!(req.command, RigCommand::SetPtt(false))
-                        && self.snapshot.state.as_ref().is_none_or(|s| !s.ptt)
-                    {
-                        self.tx_seen_tx = false;
-                        self.tx_watchdog_started = None;
-                        self.tx_watchdog_fired = false;
-                        if self.snapshot.tx_watchdog_expired {
-                            self.snapshot.tx_watchdog_expired = false;
-                            let _ = self.snapshot_tx.send(self.snapshot.clone());
-                        }
                     }
                 }
 
@@ -3722,5 +3723,63 @@ mod tests {
             service.snapshot.last_state_update
         );
         assert!(service.tx_watchdog_started.is_none());
+    }
+
+    /// `10B.1g` (`F-MED-04`): po PTT OFF watchdog TX przestaje czuwać dopiero po świeżym
+    /// odczycie RX. Nieudana weryfikacja zostawia czuwanie, a następny świeży odczyt RX je
+    /// kończy, bez czekania na zaobserwowane TX.
+    #[tokio::test]
+    async fn f_med_04_watchdog_waits_for_a_verified_receive_state() {
+        let fresh = Arc::new(AtomicBool::new(false));
+        let rig_id = RigId::new("RIG-VERIFY-RX").unwrap();
+        let (mut service, _handle) = RigService::spawn(
+            rig_id.clone(),
+            Box::new(CachedPttBackend {
+                fresh: Arc::clone(&fresh),
+            }),
+            Duration::from_millis(50),
+        );
+        for state in [
+            RigServiceState::Connecting,
+            RigServiceState::Synchronizing,
+            RigServiceState::Ready,
+        ] {
+            service.set_lifecycle(state, None);
+        }
+        assert_eq!(service.snapshot.lifecycle, RigServiceState::Ready);
+        let send = async |service: &mut RigService, on: bool| {
+            let (responder, reply) = oneshot::channel();
+            service
+                .handle_command(RigServiceRequest {
+                    command_id: RigCommandId::new(1),
+                    target: RigTarget::entire_rig(rig_id.clone()),
+                    command: RigCommand::SetPtt(on),
+                    deadline: tokio::time::Instant::now() + Duration::from_millis(500),
+                    responder,
+                })
+                .await;
+            reply.await.unwrap().unwrap();
+        };
+        send(&mut service, true).await;
+        assert!(service.tx_watchdog_started.is_some());
+        send(&mut service, false).await;
+        assert!(
+            service.tx_watchdog_started.is_some(),
+            "a cached RX does not prove that the transmitter is off"
+        );
+
+        fresh.store(true, Ordering::SeqCst);
+        service.update_state(RigState::default());
+        assert!(service.tx_watchdog_started.is_none(), "the next fresh RX");
+
+        send(&mut service, true).await;
+        assert!(service.tx_watchdog_started.is_some());
+        service.update_state(RigState::default());
+        assert!(
+            service.tx_watchdog_started.is_some(),
+            "RX before any PTT OFF keeps the watchdog"
+        );
+        send(&mut service, false).await;
+        assert!(service.tx_watchdog_started.is_none(), "verified at once");
     }
 }

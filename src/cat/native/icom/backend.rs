@@ -41,6 +41,8 @@ pub struct IcomCiVBackend {
     pending_events: Vec<NativeRigEvent>,
     /// Wysłano komendę TX, choć radio mogło jej nie potwierdzić.
     ptt_commanded: bool,
+    /// Czy ostatni [`RigBackend::poll`] odczytał PTT z radia (`10B.1g`, `F-HIGH-05`).
+    ptt_read_in_poll: bool,
 }
 
 impl IcomCiVBackend {
@@ -61,6 +63,7 @@ impl IcomCiVBackend {
             codec: IcomCiVCodec::new(CI_V_CONTROLLER, addr),
             pending_events: Vec::new(),
             ptt_commanded: false,
+            ptt_read_in_poll: false,
         }
     }
 
@@ -86,6 +89,7 @@ impl IcomCiVBackend {
             codec: IcomCiVCodec::new(CI_V_CONTROLLER, addr),
             pending_events: Vec::new(),
             ptt_commanded: false,
+            ptt_read_in_poll: false,
         }
     }
 
@@ -420,11 +424,13 @@ impl IcomCiVBackend {
             .await?;
         if frame.command == command::READ_PTT && !frame.data.is_empty() {
             self.state.ptt = frame.data[0] != 0;
+            self.ptt_read_in_poll = true;
         }
         Ok(())
     }
 
-    /// Jedna ograniczona czasowo próba powrotu do RX po niepotwierdzonym TX.
+    /// Jedna ograniczona czasowo próba powrotu do RX po niepotwierdzonym TX. Nie zmienia
+    /// `state.ptt` (`10B.1g`, `F-HIGH-05`): wysłanie ramki nie potwierdza stanu RX.
     async fn send_emergency_ptt_off(&mut self) {
         let frame = IcomCiVFrame::new(
             self.radio_address,
@@ -440,7 +446,6 @@ impl IcomCiVBackend {
             )
             .await;
         }
-        self.state.ptt = false;
     }
 }
 
@@ -505,6 +510,7 @@ impl RigBackend for IcomCiVBackend {
 
     fn poll(&mut self) -> BoxFuture<'_, Result<RigState, RigError>> {
         Box::pin(async move {
+            self.ptt_read_in_poll = false;
             if self.transport.is_none() {
                 return Err(RigError::NotConnected);
             }
@@ -525,6 +531,7 @@ impl RigBackend for IcomCiVBackend {
                 let _ = self.poll_rf_power().await;
             }
 
+            // Brak odpowiedzi nie kończy sesji, ale stan PTT nie jest wtedy świeży.
             if self.profile.capabilities.ptt {
                 let _ = self.poll_ptt().await;
             }
@@ -922,6 +929,10 @@ impl RigBackend for IcomCiVBackend {
         })
     }
 
+    fn ptt_reading_fresh(&self) -> bool {
+        self.ptt_read_in_poll
+    }
+
     fn probe(&mut self) -> BoxFuture<'_, Result<RigProbeResult, RigError>> {
         Box::pin(async move {
             let was_connected = self.transport.is_some();
@@ -953,5 +964,106 @@ impl RigBackend for IcomCiVBackend {
 
     fn drain_native_events(&mut self) -> Vec<crate::cat::native::NativeRigEvent> {
         self.drain_events()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    /// Odczytany stan PTT, na który radio ma odpowiedzieć; `None` — brak odpowiedzi.
+    type PttReply = std::sync::Arc<std::sync::Mutex<Option<u8>>>;
+
+    /// Atrapa IC-7300: odpowiada na odczyty, a na komendy PTT tylko przy `ack_ptt`.
+    fn spawn_radio(mut io: tokio::io::DuplexStream, ptt: PttReply, ack_ptt: bool) {
+        tokio::spawn(async move {
+            let codec = IcomCiVCodec::new(CI_V_CONTROLLER, 0x94);
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 64];
+            while let Ok(n @ 1..) = io.read(&mut chunk).await {
+                buffer.extend_from_slice(&chunk[..n]);
+                while let Ok(Some(frame)) = codec.extract_frame(&mut buffer) {
+                    let data = match (frame.command, frame.subcommand) {
+                        (command::READ_FREQUENCY, _) => vec![0x00, 0x40, 0x07, 0x14, 0x00],
+                        (command::READ_MODE, _) => vec![0x01, 0x01],
+                        (command::READ_METER, _) => vec![0x00, 0x50],
+                        (command::LEVEL_SET, _) => vec![0x01, 0x28],
+                        (command::READ_PTT, _) if frame.data.is_empty() => {
+                            match *ptt.lock().unwrap() {
+                                Some(state) => vec![state],
+                                None => continue,
+                            }
+                        }
+                        (command::SET_PTT, _) if !ack_ptt => continue,
+                        _ => {
+                            let ack = [0xFE, 0xFE, CI_V_CONTROLLER, 0x94, 0xFB, 0xFD];
+                            io.write_all(&ack).await.unwrap();
+                            continue;
+                        }
+                    };
+                    let reply = IcomCiVFrame::new(
+                        CI_V_CONTROLLER,
+                        0x94,
+                        frame.command,
+                        frame.subcommand,
+                        data,
+                    );
+                    io.write_all(&reply.encode()).await.unwrap();
+                }
+            }
+        });
+    }
+
+    async fn session(ptt: &PttReply, ack_ptt: bool) -> IcomCiVBackend {
+        let (client, radio) = tokio::io::duplex(1024);
+        spawn_radio(radio, std::sync::Arc::clone(ptt), ack_ptt);
+        let mut config = SerialConfig::new("mock", 115_200);
+        config.read_timeout = Duration::from_millis(60);
+        config.write_timeout = Duration::from_millis(60);
+        let mut backend = IcomCiVBackend::with_stream(
+            client,
+            config,
+            crate::cat::native::registry::ICOM_IC7300.clone(),
+            None,
+        );
+        backend.connect().await.unwrap();
+        backend
+    }
+
+    /// `10B.1g` (`F-HIGH-05`): cykl bez odpowiedzi na odczyt PTT zachowuje ostatni stan i nie
+    /// jest świeżym odczytem.
+    #[tokio::test]
+    async fn f_high_05_a_missing_ptt_reply_is_not_a_fresh_reading() {
+        let ptt = PttReply::default();
+        let mut backend = session(&ptt, true).await;
+        for (reply, fresh, expected) in [
+            (Some(1), true, true),
+            (None, false, true),
+            (Some(0), true, false),
+            (None, false, false),
+        ] {
+            *ptt.lock().unwrap() = reply;
+            assert_eq!(backend.poll().await.unwrap().ptt, expected, "{reply:?}");
+            assert_eq!(backend.ptt_reading_fresh(), fresh, "{reply:?}");
+        }
+    }
+
+    /// `10B.1g` (`F-HIGH-05`): awaryjne PTT OFF po nieudanym PTT ON nie jest potwierdzeniem RX;
+    /// stan TX zgłoszony przez radio zostaje do następnego odczytu.
+    #[tokio::test]
+    async fn f_high_05_emergency_release_does_not_invent_the_receive_state() {
+        let ptt = PttReply::default();
+        *ptt.lock().unwrap() = Some(1);
+        let mut backend = session(&ptt, false).await;
+        assert!(backend.poll().await.unwrap().ptt);
+
+        assert!(backend.execute(&RigCommand::SetPtt(true)).await.is_err());
+        assert!(backend.current_state().ptt);
+        assert!(backend.ptt_commanded, "the disconnect still releases PTT");
+
+        *ptt.lock().unwrap() = None;
+        assert!(backend.poll().await.unwrap().ptt);
+        assert!(!backend.ptt_reading_fresh());
     }
 }

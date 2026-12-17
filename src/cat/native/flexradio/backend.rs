@@ -189,6 +189,10 @@ pub struct FlexRadioBackend {
     last_state: RigState,
     discard_late_tx: bool,
     interlock_received_after_xmit: bool,
+    /// Radio zgłosiło stan interlocka w tej sesji (początkowe `READY` to tylko założenie).
+    interlock_observed: bool,
+    /// Ta sesja wysłała `xmit`, a odbiór nie został jeszcze potwierdzony.
+    xmit_unreleased: bool,
 }
 
 impl FlexRadioBackend {
@@ -224,6 +228,8 @@ impl FlexRadioBackend {
             last_state: RigState::default(),
             discard_late_tx: false,
             interlock_received_after_xmit: false,
+            interlock_observed: false,
+            xmit_unreleased: false,
             frame_tap: None,
         }
     }
@@ -380,6 +386,7 @@ impl FlexRadioBackend {
         let _ = self.drain_incoming_unprocessed().await;
 
         self.ptt_request_pending = true;
+        self.xmit_unreleased = true;
         self.xmit_command_responded = false;
         self.interlock_received_after_xmit = false;
 
@@ -504,6 +511,7 @@ impl FlexRadioBackend {
 
     async fn execute_set_ptt_false(&mut self, endpoint: &str) -> Result<(), RigError> {
         self.ptt_request_pending = false;
+        self.xmit_unreleased = true;
         self.xmit_command_responded = false;
 
         let seq = self
@@ -562,6 +570,7 @@ impl FlexRadioBackend {
                 self.confirmed_ptt_state = FlexConfirmedPttState::Rx;
                 self.ptt_initiated_by_this_session = false;
                 self.discard_late_tx = false;
+                self.xmit_unreleased = false;
                 return Ok(());
             }
         }
@@ -632,6 +641,18 @@ impl FlexRadioBackend {
         Err(FlexProtocolError::Timeout {
             operation: "wait_for_response",
         })
+    }
+
+    /// Czy nadaje inny klient SmartSDR (znany uchwyt różny od uchwytu tej sesji).
+    fn foreign_client_transmits(&self) -> bool {
+        self.interlock_state == "TRANSMITTING"
+            && match (&self.client_handle, &self.tx_client_handle) {
+                (Some(mine), Some(tx)) => {
+                    let mine = mine.strip_prefix("0x").unwrap_or(mine);
+                    !mine.eq_ignore_ascii_case(tx)
+                }
+                _ => false,
+            }
     }
 
     /// Przelicza stan potwierdzonego PTT na podstawie interlock_state, tx_client_handle,
@@ -724,6 +745,7 @@ impl FlexRadioBackend {
                 }
                 if let Some(state) = status.properties.get("state") {
                     self.interlock_state = state.to_ascii_uppercase();
+                    self.interlock_observed = true;
                 }
                 if let Some(tx_handle) = status.properties.get("tx_client_handle") {
                     let clean = tx_handle.strip_prefix("0x").unwrap_or(tx_handle);
@@ -827,7 +849,10 @@ impl FlexRadioBackend {
             } else {
                 0.0
             },
-            ptt: self.confirmed_ptt_state == FlexConfirmedPttState::Tx,
+            // `10B.1g` (`F-HIGH-03`): nadawanie innego klienta i nadawanie bez potwierdzenia też
+            // są widoczne — hub blokuje wtedy PTT ON (`ExternalTransmitActive`).
+            ptt: self.confirmed_ptt_state == FlexConfirmedPttState::Tx
+                || self.interlock_state == "TRANSMITTING",
             rit_hz,
             xit_hz,
             connected: self
@@ -1503,12 +1528,12 @@ impl RigBackend for FlexRadioBackend {
             // Bezpieczeństwo PTT w środowisku wieloklientowym:
             // Pojedynczą próbę xmit 0 wysyłamy, gdy to nasza sesja zainicjowała nadawanie —
             // także bez potwierdzonego stanu Tx, bo komenda mogła dotrzeć, a odpowiedź zaginąć.
+            // Także po `xmit 0` bez potwierdzenia (`10B.1g`, `F-HIGH-03`).
             // Nigdy nie wyłączamy nadawania należącego do innego klienta.
-            if let Some(conn) = self
-                .connection
-                .as_mut()
-                .filter(|_| self.ptt_initiated_by_this_session || self.ptt_request_pending)
-            {
+            let release = self.ptt_initiated_by_this_session
+                || self.ptt_request_pending
+                || (self.xmit_unreleased && !self.foreign_client_transmits());
+            if let Some(conn) = self.connection.as_mut().filter(|_| release) {
                 let cmd = FlexCommand::new(self.seq_allocator.next_seq(), "xmit 0");
                 let _ =
                     tokio::time::timeout(Duration::from_millis(500), conn.send_command(&cmd)).await;
@@ -1519,6 +1544,8 @@ impl RigBackend for FlexRadioBackend {
             self.xmit_command_responded = false;
             self.discard_late_tx = false;
             self.interlock_received_after_xmit = false;
+            self.interlock_observed = false;
+            self.xmit_unreleased = false;
             self.last_xmit_seq = None;
 
             // Anulowanie oczekujących poleceń przed zamknięciem gniazda
@@ -1571,6 +1598,11 @@ impl RigBackend for FlexRadioBackend {
                 ),
             })
         })
+    }
+
+    /// Stan PTT przychodzi zdarzeniami interlocka, więc jest aktualny, dopóki jest potwierdzony.
+    fn ptt_reading_fresh(&self) -> bool {
+        self.interlock_observed && self.confirmed_ptt_state != FlexConfirmedPttState::Unknown
     }
 
     fn drain_native_events(&mut self) -> Vec<crate::cat::native::NativeRigEvent> {
@@ -5372,5 +5404,106 @@ mod tests {
 
         backend2.disconnect().await;
         server2.await.expect("second session join");
+    }
+
+    fn interlock(state: &str, handle: Option<&str>) -> super::super::protocol::FlexStatus {
+        let mut properties = BTreeMap::from([("state".to_string(), state.to_string())]);
+        if let Some(handle) = handle {
+            properties.insert("tx_client_handle".to_string(), handle.to_string());
+        }
+        super::super::protocol::FlexStatus {
+            client_handle: None,
+            object_class: "interlock".to_string(),
+            object_id: None,
+            properties,
+        }
+    }
+
+    /// `10B.1g` (`F-HIGH-03`): nadawanie innego klienta SmartSDR jest widoczne jako PTT
+    /// (`ExternalTransmitActive`), ale nie jest potwierdzonym odczytem tej sesji. Stan nieznany
+    /// i sam początkowy stan domyślny nie są świeżym odczytem RX.
+    #[test]
+    fn f_high_03_foreign_transmission_is_visible_and_unknown_is_never_fresh() {
+        let mut backend = FlexRadioBackend::new(FlexRadioConfig::default(), Some("FLEX-6600"));
+        backend.client_handle = Some("0123ABCD".to_string());
+        backend.recompute_ptt_state();
+        assert!(!backend.ptt_reading_fresh(), "no interlock status yet");
+
+        backend.process_status_message(&interlock("READY", None));
+        assert!(!backend.build_rig_state().ptt);
+        assert!(backend.ptt_reading_fresh());
+
+        backend.process_status_message(&interlock("TRANSMITTING", Some("0x99999999")));
+        assert!(backend.build_rig_state().ptt, "another client transmits");
+        assert!(!backend.ptt_reading_fresh());
+        assert!(!backend.is_ptt_confirmed());
+
+        backend.process_status_message(&interlock("PTT_REQUESTED", None));
+        assert!(!backend.build_rig_state().ptt);
+        assert!(!backend.ptt_reading_fresh(), "a transitional state");
+
+        backend.process_status_message(&interlock("RECEIVE", None));
+        assert!(backend.ptt_reading_fresh());
+    }
+
+    /// `10B.1g` (`F-HIGH-03`): PTT OFF bez potwierdzenia zostawia stan nieznany i nadajnik
+    /// widoczny jako włączony, a rozłączenie ponawia `xmit 0`. Nadawania innego klienta
+    /// rozłączenie nie wyłącza.
+    #[tokio::test]
+    async fn f_high_03_unconfirmed_ptt_off_is_unknown_and_released_on_disconnect() {
+        for foreign in [false, true] {
+            let (listener, port) = setup_mock_flex_radio().await;
+            let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+            let log = Arc::clone(&recorded);
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                socket.write_all(b"V3.7.4\nH0123ABCD\n").await.unwrap();
+                let (reader, mut writer) = socket.split();
+                let mut lines =
+                    tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(reader));
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let (seq, cmd) = line.trim_start_matches('C').split_once('|').unwrap();
+                    log.lock().await.push(cmd.to_string());
+                    let reply = match cmd {
+                        "info" => format!("R{seq}|0|model=FLEX-6600\n"),
+                        "xmit 1" => format!(
+                            "R{seq}|0|\nS0123ABCD|interlock state=TRANSMITTING tx_client_handle=0x0123ABCD\n"
+                        ),
+                        // Brak odpowiedzi; w drugim wariancie nadawanie przejmuje inny klient.
+                        "xmit 0" if foreign => {
+                            "S0123ABCD|interlock state=TRANSMITTING tx_client_handle=0x99999999\n"
+                                .to_string()
+                        }
+                        "xmit 0" => continue,
+                        _ => format!("R{seq}|0|\n"),
+                    };
+                    if writer.write_all(reply.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let config = FlexRadioConfig {
+                host: "127.0.0.1".to_string(),
+                port,
+                write_timeout: Duration::from_millis(120),
+                read_timeout: Duration::from_millis(50),
+                ..Default::default()
+            };
+            let mut backend = FlexRadioBackend::new(config, Some("FLEX-6600"));
+            backend.connect().await.unwrap();
+            backend.execute(&RigCommand::SetPtt(true)).await.unwrap();
+            assert!(backend.ptt_reading_fresh() && backend.build_rig_state().ptt);
+
+            let off = backend.execute(&RigCommand::SetPtt(false)).await;
+            assert!(matches!(off, Err(RigError::Timeout { .. })), "{off:?}");
+            assert!(backend.build_rig_state().ptt);
+            assert!(!backend.ptt_reading_fresh());
+
+            backend.disconnect().await;
+            server.await.unwrap();
+            let sent = recorded.lock().await;
+            let releases = sent.iter().filter(|cmd| *cmd == "xmit 0").count();
+            assert_eq!(releases, if foreign { 1 } else { 2 }, "foreign: {foreign}");
+        }
     }
 }

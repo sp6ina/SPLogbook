@@ -55,6 +55,11 @@ pub struct KenwoodBackend {
     /// Służy wyłącznie jako obowiązek bezpiecznego `RX;` przy rozłączeniu. **Nie** jest
     /// potwierdzeniem fizycznego nadawania i nigdy nie jest raportowany jako `ConfirmedTx`.
     ptt_commanded: bool,
+    /// Ramka z udokumentowanym stanem PTT (`TX` / `RX` / `IF`) odebrana po ostatnim odczycie
+    /// stanu — w [`RigBackend::poll`] albo jako potwierdzenie komendy tuż przed nim.
+    ptt_frame_seen: bool,
+    /// Czy stan PTT z ostatniego [`RigBackend::poll`] pochodzi z takiej ramki (`F-HIGH-04`).
+    ptt_read_in_poll: bool,
 }
 
 impl KenwoodBackend {
@@ -72,6 +77,8 @@ impl KenwoodBackend {
             ai_active: false,
             confirmed_ptt: false,
             ptt_commanded: false,
+            ptt_frame_seen: false,
+            ptt_read_in_poll: false,
         }
     }
 
@@ -89,6 +96,8 @@ impl KenwoodBackend {
             ai_active: false,
             confirmed_ptt: false,
             ptt_commanded: false,
+            ptt_frame_seen: false,
+            ptt_read_in_poll: false,
         }
     }
 
@@ -109,6 +118,8 @@ impl KenwoodBackend {
             ai_active: false,
             confirmed_ptt: false,
             ptt_commanded: false,
+            ptt_frame_seen: false,
+            ptt_read_in_poll: false,
         }
     }
 
@@ -130,6 +141,8 @@ impl KenwoodBackend {
             ai_active: false,
             confirmed_ptt: false,
             ptt_commanded: false,
+            ptt_frame_seen: false,
+            ptt_read_in_poll: false,
         }
     }
 
@@ -215,6 +228,7 @@ impl KenwoodBackend {
             }
             "TX" | "RX" => {
                 if let Some(ptt) = KenwoodCat::parse_ptt_resp(&frame.raw) {
+                    self.ptt_frame_seen = true;
                     self.state.ptt = ptt;
                     self.confirmed_ptt = ptt;
                     if !ptt {
@@ -259,6 +273,7 @@ impl KenwoodBackend {
                 {
                     self.state.frequency_hz = info.frequency_hz;
                     self.state.mode = info.mode.to_string();
+                    self.ptt_frame_seen = true;
                     self.state.ptt = info.tx;
                     self.confirmed_ptt = info.tx;
                     if !info.tx {
@@ -626,7 +641,9 @@ impl KenwoodBackend {
     /// - `state.ptt`/`confirmed_ptt` ustawiane są **wyłącznie** po udokumentowanym potwierdzeniu,
     /// - samo powodzenie zapisu nigdy nie jest raportowane jako potwierdzony TX,
     /// - po przyjętej komendzie `TX;` obowiązek bezpiecznego `RX;` przy rozłączeniu pozostaje
-    ///   (`ptt_commanded`), nawet gdy stan jest niepotwierdzony.
+    ///   (`ptt_commanded`), nawet gdy stan jest niepotwierdzony,
+    /// - `RX;` bez potwierdzenia (albo z błędem) nie kasuje ani stanu, ani tego obowiązku
+    ///   (`10B.1g`, `F-HIGH-04`).
     async fn execute_set_ptt(&mut self, ptt: bool) -> Result<(), RigError> {
         // Model bez oficjalnego dokumentu jest odrzucany **przed** jakimkolwiek zapisem.
         let contract = self.ptt_contract()?;
@@ -673,7 +690,7 @@ impl KenwoodBackend {
                         self.confirmed_ptt = true;
                         self.state.ptt = true;
                     }
-                } else {
+                } else if confirmed {
                     self.ptt_commanded = false;
                     self.confirmed_ptt = false;
                     self.state.ptt = false;
@@ -684,10 +701,6 @@ impl KenwoodBackend {
                 if ptt {
                     // Zapis mógł częściowo dotrzeć do transceivera — utrzymaj obowiązek RX;.
                     self.ptt_commanded = true;
-                } else {
-                    self.ptt_commanded = false;
-                    self.confirmed_ptt = false;
-                    self.state.ptt = false;
                 }
                 Err(error)
             }
@@ -790,6 +803,8 @@ impl RigBackend for KenwoodBackend {
 
             self.confirmed_ptt = false;
             self.ptt_commanded = false;
+            self.ptt_frame_seen = false;
+            self.ptt_read_in_poll = false;
             self.state.ptt = false;
             self.state.connected = true;
             Ok(())
@@ -798,6 +813,7 @@ impl RigBackend for KenwoodBackend {
 
     fn poll(&mut self) -> BoxFuture<'_, Result<RigState, RigError>> {
         Box::pin(async move {
+            self.ptt_read_in_poll = false;
             if self.transport.is_none() {
                 return Err(RigError::NotConnected);
             }
@@ -824,8 +840,13 @@ impl RigBackend for KenwoodBackend {
             }
 
             self.state.connected = true;
+            self.ptt_read_in_poll = std::mem::take(&mut self.ptt_frame_seen);
             Ok(self.state.clone())
         })
+    }
+
+    fn ptt_reading_fresh(&self) -> bool {
+        self.ptt_read_in_poll
     }
 
     fn execute<'a>(&'a mut self, command: &'a RigCommand) -> BoxFuture<'a, Result<(), RigError>> {
@@ -1724,5 +1745,93 @@ mod tests {
         assert!(backend.state.split_enabled);
 
         server_task.await.unwrap();
+    }
+
+    // ---- `10B.1g` (`F-HIGH-04`).
+
+    /// Atrapa radia: odpowiada na każdą ramkę według `reply` i zapisuje odebrane ramki.
+    fn spawn_radio(
+        mut io: tokio::io::DuplexStream,
+        reply: impl Fn(&str) -> &'static str + Send + 'static,
+    ) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let shared = std::sync::Arc::clone(&log);
+        tokio::spawn(async move {
+            let mut frame = String::new();
+            while let Ok(byte) = io.read_u8().await {
+                frame.push(char::from(byte));
+                if byte == b';' {
+                    shared.lock().unwrap().push(frame.clone());
+                    let _ = io.write_all(reply(&frame).as_bytes()).await;
+                    frame.clear();
+                }
+            }
+        });
+        log
+    }
+
+    /// PTT OFF bez potwierdzenia (TS-890S: brak odpowiedzi AI, TS-590S: brak `IF;`) nie kasuje
+    /// stanu TX ani obowiązku `RX;` przy rozłączeniu.
+    #[tokio::test]
+    async fn f_high_04_unconfirmed_ptt_off_keeps_the_duty_to_release() {
+        for (profile, confirmed_by_error) in [
+            (crate::cat::native::registry::KENWOOD_TS890S.clone(), false),
+            (KENWOOD_TS590S.clone(), true),
+        ] {
+            let (client_io, radio_io) = duplex(512);
+            let log = spawn_radio(radio_io, |frame| match frame {
+                "FA;" => "FA00014074000;",
+                "AI2;" => "AI2;",
+                "SM;" => "SM0015;",
+                "SM0;" => "SM00015;",
+                "TX0;" | "TX;" => "TX0;",
+                _ => "",
+            });
+            let mut backend = KenwoodBackend::with_stream(client_io, profile);
+            backend.connect().await.expect("connect");
+            backend.execute(&RigCommand::SetPtt(true)).await.unwrap();
+            assert!(backend.poll().await.unwrap().ptt);
+            assert!(backend.ptt_reading_fresh(), "the confirmation frame");
+
+            let off = backend.execute(&RigCommand::SetPtt(false)).await;
+            assert_eq!(off.is_err(), confirmed_by_error, "{off:?}");
+            assert!(backend.poll().await.unwrap().ptt, "not a confirmed RX");
+            assert!(!backend.ptt_reading_fresh());
+
+            backend.disconnect().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let releases = log.lock().unwrap().iter().filter(|f| *f == "RX;").count();
+            assert_eq!(releases, 2, "the disconnect repeats RX;");
+        }
+    }
+
+    /// Świeży odczyt PTT dają tylko ramki `TX` / `RX` / `IF`, a nie sam udany odczyt miernika.
+    #[tokio::test]
+    async fn f_high_04_only_a_ptt_frame_is_a_fresh_reading() {
+        let (client_io, radio_io) = duplex(512);
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        spawn_radio(radio_io, move |frame| match frame {
+            "FA;" => "FA00014074000;",
+            "AI2;" => "AI2;",
+            // Operator naciska i puszcza PTT na mikrofonie (zdarzenia AI).
+            "SM0;" => match polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                1 => "TX0;SM00015;",
+                3 => "RX;SM00015;",
+                _ => "SM00015;",
+            },
+            _ => "",
+        });
+        let mut backend = KenwoodBackend::with_stream(client_io, KENWOOD_TS590S.clone());
+        backend.connect().await.expect("connect");
+        for (fresh, ptt) in [
+            (false, false),
+            (true, true),
+            (false, true),
+            (true, false),
+            (false, false),
+        ] {
+            assert_eq!(backend.poll().await.unwrap().ptt, ptt);
+            assert_eq!(backend.ptt_reading_fresh(), fresh);
+        }
     }
 }

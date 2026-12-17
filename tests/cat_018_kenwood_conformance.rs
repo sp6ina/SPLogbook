@@ -469,7 +469,8 @@ async fn kenwood_documented_error_frames_fail_closed_per_model() {
                 "{}: a rejected RX; is never a confirmed release",
                 model.label
             );
-            assert!(!backend.current_state().ptt);
+            // `10B.1g` (F-HIGH-04): the last documented state was TX, so it stays TX.
+            assert!(backend.current_state().ptt, "{}", model.label);
             assert_eq!(
                 wire.count("RX;"),
                 1,
@@ -478,6 +479,18 @@ async fn kenwood_documented_error_frames_fail_closed_per_model() {
                 error.wire()
             );
             backend.disconnect().await;
+            for _ in 0..100 {
+                if wire.count("RX;") == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                wire.count("RX;"),
+                2,
+                "{}: the release obligation survives a rejected RX;",
+                model.label
+            );
             wire.shutdown().await;
         }
     }
@@ -779,11 +792,16 @@ async fn kenwood_combinatorial_matrix() {
                         if model.documents_if && ptt {
                             assert!(outcome.is_err(), "{}: IF timeout", model.label);
                         }
-                        assert!(!state_ptt, "{}: silence never confirms TX", model.label);
+                        // The state before the command: RX before TX;, confirmed TX before RX;.
+                        assert_eq!(state_ptt, !ptt, "{}: silence confirms nothing", model.label);
                     }
                     PttAnswer::Error(_) => {
                         assert!(outcome.is_err(), "{}: rejection is an error", model.label);
-                        assert!(!state_ptt, "{}: rejection never confirms TX", model.label);
+                        assert_eq!(
+                            state_ptt, !ptt,
+                            "{}: rejection confirms nothing",
+                            model.label
+                        );
                     }
                 }
 

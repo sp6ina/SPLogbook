@@ -581,6 +581,9 @@ fn parse_tci_bool(s: &str) -> Option<bool> {
     }
 }
 
+/// Najwięcej ramek przetwarzanych w jednym cyklu odczytu i przed wysłaniem polecenia PTT.
+const MAX_FRAMES_PER_CYCLE: usize = 256;
+
 /// Backend CAT dla radiostacji SDR wspierających protokół TCI przez WebSocket.
 /// Wiadomość tekstowa TCI z rejestracją ramki TX (diagnostyka `v1.5.0` #9).
 fn tci_text_frame(tap: Option<&FrameTap>, text: String) -> tokio_tungstenite::tungstenite::Message {
@@ -610,6 +613,12 @@ pub struct TciBackend {
     xit_offset: i32,
     pending_messages: VecDeque<TciMessage>,
     discard_late_tx: bool,
+    /// Wysłano polecenie PTT, a serwer nie potwierdził jeszcze RX: nadajnik może być włączony.
+    ptt_unreleased: bool,
+    /// Ramka `trx` własnego odbiornika odebrana po ostatnim odczycie stanu.
+    ptt_frame_seen: bool,
+    /// Czy stan PTT z ostatniego [`RigBackend::poll`] pochodzi z takiej ramki (`F-HIGH-02`).
+    ptt_read_in_poll: bool,
     max_power_watts: f32,
     /// Rejestracja ramek CAT (diagnostyka `v1.5.0` #9).
     frame_tap: Option<FrameTap>,
@@ -628,7 +637,9 @@ impl TciBackend {
             port,
             endpoint,
             connect_timeout: Duration::from_secs(5),
-            send_timeout: Duration::from_secs(2),
+            // Mniej niż 1500 ms, po których hub przerywa polecenie: ramka zwalniająca PTT po
+            // braku potwierdzenia ma zdążyć wyjść (`10B.1g`, `F-HIGH-02`).
+            send_timeout: Duration::from_millis(1200),
             short_poll_window: Duration::from_millis(5),
             ws_stream: None,
             state: RigState {
@@ -646,6 +657,9 @@ impl TciBackend {
             xit_offset: 0,
             pending_messages: VecDeque::new(),
             discard_late_tx: false,
+            ptt_unreleased: false,
+            ptt_frame_seen: false,
+            ptt_read_in_poll: false,
             max_power_watts: 100.0,
             frame_tap: None,
         }
@@ -717,7 +731,9 @@ impl TciBackend {
                     }
                 } else {
                     self.discard_late_tx = false;
+                    self.ptt_unreleased = false;
                 }
+                self.ptt_frame_seen = true;
                 self.state.ptt = *transmitting;
             }
             TciMessage::SplitEnable { receiver, enabled } => {
@@ -790,6 +806,14 @@ impl TciBackend {
 
     async fn connect_internal(&mut self) -> Result<(), RigError> {
         self.disconnect_internal().await;
+        self.open_session().await
+    }
+
+    /// Otwiera WebSocket i czeka na `ready;`. Nie wysyła żadnego polecenia.
+    async fn open_session(&mut self) -> Result<(), RigError> {
+        self.pending_messages.clear();
+        self.discard_late_tx = false;
+        self.ptt_frame_seen = false;
 
         let url = format!("ws://{}:{}", self.host, self.port);
         let connect_fut = tokio_tungstenite::connect_async(&url);
@@ -890,17 +914,92 @@ impl TciBackend {
         }
     }
 
-    async fn disconnect_internal(&mut self) {
-        if let Some(mut stream) = self.ws_stream.take() {
-            if self.state.ptt {
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(200),
-                    stream.send(tokio_tungstenite::tungstenite::Message::Text(
-                        format!("trx:{},false;", self.trx).into(),
-                    )),
-                )
-                .await;
+    /// Gniazdo zerwane albo rozsynchronizowane. Stan PTT zostaje: utrata łącza nie dowodzi RX.
+    fn drop_connection(&mut self) {
+        self.ws_stream = None;
+        self.handshake_completed = false;
+        self.state.connected = false;
+    }
+
+    fn connection_lost(&mut self, detail: String) -> RigError {
+        self.drop_connection();
+        RigError::Connect {
+            endpoint: self.endpoint.clone(),
+            detail,
+        }
+    }
+
+    fn protocol_lost(&mut self, detail: &str) -> RigError {
+        self.drop_connection();
+        RigError::Protocol {
+            detail: detail.to_string(),
+        }
+    }
+
+    /// Następna ramka z serwera; `None` po upływie `limit`. Gniazdo zostaje w `self.ws_stream`
+    /// także wtedy, gdy wywołujący przerwie oczekiwanie (`10B.1g`, `F-HIGH-02`).
+    async fn next_frame(
+        &mut self,
+        limit: Duration,
+    ) -> Result<Option<tokio_tungstenite::tungstenite::Message>, RigError> {
+        let Some(stream) = self.ws_stream.as_mut() else {
+            return Err(RigError::NotConnected);
+        };
+        match tokio::time::timeout(limit, stream.next()).await {
+            Ok(Some(Ok(message))) => Ok(Some(message)),
+            Ok(Some(Err(e))) => Err(self.connection_lost(e.to_string())),
+            Ok(None) => Err(self.connection_lost("WebSocket stream closed".to_string())),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Wysyła ramkę w limicie `send_timeout`. Błąd i przekroczenie czasu zamykają gniazdo:
+    /// żadne z nich nie jest traktowane jak wysłane polecenie (H-02).
+    async fn send_frame(
+        &mut self,
+        message: tokio_tungstenite::tungstenite::Message,
+        operation: &'static str,
+    ) -> Result<(), RigError> {
+        let Some(stream) = self.ws_stream.as_mut() else {
+            return Err(RigError::NotConnected);
+        };
+        match tokio::time::timeout(self.send_timeout, stream.send(message)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(self.connection_lost(e.to_string())),
+            Err(_) => {
+                self.drop_connection();
+                Err(RigError::Timeout {
+                    endpoint: self.endpoint.clone(),
+                    operation,
+                })
             }
+        }
+    }
+
+    /// Jedna próba wysłania `trx:…,false;` istniejącym gniazdem, bez czekania na potwierdzenie.
+    async fn send_release_frame(&mut self) -> bool {
+        let frame = tci_text_frame(self.frame_tap.as_ref(), format!("trx:{},false;", self.trx));
+        let Some(stream) = self.ws_stream.as_mut() else {
+            return false;
+        };
+        matches!(
+            tokio::time::timeout(Duration::from_millis(200), stream.send(frame)).await,
+            Ok(Ok(()))
+        )
+    }
+
+    async fn disconnect_internal(&mut self) {
+        if self.state.ptt || self.ptt_unreleased {
+            // Gniazdo zniknęło w trakcie nadawania: zwolnienie idzie nowym połączeniem. Limit
+            // mieści się w 500 ms, które sesja daje na rozłączenie przed ponownym łączeniem.
+            if self.ws_stream.is_none() {
+                let _ = tokio::time::timeout(Duration::from_millis(250), self.open_session()).await;
+            }
+            if self.send_release_frame().await {
+                self.ptt_unreleased = false;
+            }
+        }
+        if let Some(mut stream) = self.ws_stream.take() {
             let _ = tokio::time::timeout(
                 Duration::from_millis(200),
                 stream.send(tokio_tungstenite::tungstenite::Message::Close(None)),
@@ -911,306 +1010,183 @@ impl TciBackend {
         self.state.connected = false;
         self.state.ptt = false;
         self.discard_late_tx = false;
+        self.ptt_frame_seen = false;
+        self.ptt_read_in_poll = false;
         self.pending_messages.clear();
     }
 
     async fn poll_internal(&mut self) -> Result<RigState, RigError> {
-        if !self.is_connected() || self.ws_stream.is_none() {
+        use tokio_tungstenite::tungstenite::Message;
+
+        self.ptt_read_in_poll = false;
+        if !self.is_connected() {
             return Err(RigError::NotConnected);
         }
-
-        let Some(mut stream) = self.ws_stream.take() else {
-            return Err(RigError::NotConnected);
-        };
 
         let mut messages_processed = 0;
-        let max_messages = 256;
-
-        let poll_res: Result<(), RigError> = async {
-            while messages_processed < max_messages {
-                if let Some(msg) = self.pending_messages.pop_front() {
-                    self.apply_message(&msg);
-                    messages_processed += 1;
-                    continue;
-                }
-
-                let next_item =
-                    match tokio::time::timeout(self.short_poll_window, stream.next()).await {
-                        Ok(Some(Ok(msg))) => msg,
-                        Ok(Some(Err(e))) => {
-                            return Err(RigError::Connect {
-                                endpoint: self.endpoint.clone(),
-                                detail: e.to_string(),
-                            });
-                        }
-                        Ok(None) => {
-                            return Err(RigError::Connect {
-                                endpoint: self.endpoint.clone(),
-                                detail: "WebSocket stream closed".to_string(),
-                            });
-                        }
-                        Err(_) => {
-                            break;
-                        }
-                    };
-
-                match next_item {
-                    tokio_tungstenite::tungstenite::Message::Text(text) => {
-                        if let Some(tap) = &self.frame_tap {
-                            tap.record(FrameDirection::Rx, text.as_bytes());
-                        }
-                        let instructions = TciCodec::decode_frame(&text)?;
-                        for instr in instructions {
-                            self.pending_messages.push_back(instr);
-                        }
-                        if let Some(msg) = self.pending_messages.pop_front() {
-                            self.apply_message(&msg);
-                            messages_processed += 1;
-                        }
-                    }
-                    tokio_tungstenite::tungstenite::Message::Ping(payload) => {
-                        if let Err(e) = stream
-                            .send(tokio_tungstenite::tungstenite::Message::Pong(payload))
-                            .await
-                        {
-                            return Err(RigError::Connect {
-                                endpoint: self.endpoint.clone(),
-                                detail: e.to_string(),
-                            });
-                        }
-                    }
-                    tokio_tungstenite::tungstenite::Message::Close(_) => {
-                        return Err(RigError::Protocol {
-                            detail: "received Close frame from TCI server".to_string(),
-                        });
-                    }
-                    tokio_tungstenite::tungstenite::Message::Binary(payload) => {
-                        if let Some(tap) = &self.frame_tap {
-                            tap.record_binary_len(FrameDirection::Rx, payload.len());
-                        }
-                        return Err(RigError::Protocol {
-                            detail: "unexpected binary frame in TCI".to_string(),
-                        });
-                    }
-                    tokio_tungstenite::tungstenite::Message::Pong(_)
-                    | tokio_tungstenite::tungstenite::Message::Frame(_) => {}
-                }
+        while messages_processed < MAX_FRAMES_PER_CYCLE {
+            if let Some(msg) = self.pending_messages.pop_front() {
+                self.apply_message(&msg);
+                messages_processed += 1;
+                continue;
             }
-            Ok(())
-        }
-        .await;
-
-        match poll_res {
-            Ok(()) => {
-                self.ws_stream = Some(stream);
-                Ok(self.state.clone())
-            }
-            Err(e) => {
-                self.ws_stream = None;
-                self.handshake_completed = false;
-                self.state.connected = false;
-                Err(e)
-            }
-        }
-    }
-
-    async fn execute_set_ptt(&mut self, target: bool) -> Result<(), RigError> {
-        let Some(mut stream) = self.ws_stream.take() else {
-            return Err(RigError::NotConnected);
-        };
-
-        while let Some(msg) = self.pending_messages.pop_front() {
-            match msg {
-                TciMessage::Trx { receiver, .. } if receiver == self.trx => {}
-                other => self.apply_message(&other),
-            }
-        }
-
-        while let Ok(Some(Ok(msg))) =
-            tokio::time::timeout(Duration::from_millis(5), stream.next()).await
-        {
-            match msg {
-                tokio_tungstenite::tungstenite::Message::Text(text) => {
-                    if let Ok(instructions) = TciCodec::decode_frame(&text) {
-                        for instr in instructions {
-                            match instr {
-                                TciMessage::Trx { receiver, .. } if receiver == self.trx => {}
-                                other => self.apply_message(&other),
-                            }
-                        }
-                    }
-                }
-                tokio_tungstenite::tungstenite::Message::Ping(payload) => {
-                    let _ = stream
-                        .send(tokio_tungstenite::tungstenite::Message::Pong(payload))
-                        .await;
-                }
-                tokio_tungstenite::tungstenite::Message::Close(_) => {
-                    self.ws_stream = None;
-                    self.handshake_completed = false;
-                    self.state.connected = false;
-                    self.state.ptt = false;
-                    return Err(RigError::Protocol {
-                        detail: "received Close frame before sending PTT command".to_string(),
-                    });
-                }
-                _ => {}
-            }
-        }
-
-        let frame_text = format!("trx:{},{target};", self.trx);
-        let send_fut = stream.send(tokio_tungstenite::tungstenite::Message::Text(
-            frame_text.into(),
-        ));
-        // Oba poziomy wyniku: przekroczenie czasu oraz błąd samego wysłania ramki (np. gniazdo
-        // zamknięte przez serwer) — żaden nie jest traktowany jak wysłane polecenie (H-02).
-        match tokio::time::timeout(self.send_timeout, send_fut).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                self.ws_stream = None;
-                self.handshake_completed = false;
-                self.state.connected = false;
-                self.state.ptt = false;
-                return Err(RigError::Connect {
-                    endpoint: self.endpoint.clone(),
-                    detail: format!("PTT frame could not be sent: {e}"),
-                });
-            }
-            Err(_) => {
-                self.ws_stream = None;
-                self.handshake_completed = false;
-                self.state.connected = false;
-                self.state.ptt = false;
-                return Err(RigError::Timeout {
-                    endpoint: self.endpoint.clone(),
-                    operation: "execute_set_ptt_send",
-                });
-            }
-        }
-
-        let deadline = tokio::time::Instant::now() + self.send_timeout;
-        let mut confirmed = false;
-
-        while tokio::time::Instant::now() < deadline {
-            let time_left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let next_fut = stream.next();
-            let next_item = match tokio::time::timeout(time_left, next_fut).await {
-                Ok(Some(Ok(m))) => m,
-                Ok(Some(Err(e))) => {
-                    self.ws_stream = None;
-                    self.handshake_completed = false;
-                    self.state.connected = false;
-                    self.state.ptt = false;
-                    return Err(RigError::Connect {
-                        endpoint: self.endpoint.clone(),
-                        detail: e.to_string(),
-                    });
-                }
-                Ok(None) => {
-                    self.ws_stream = None;
-                    self.handshake_completed = false;
-                    self.state.connected = false;
-                    self.state.ptt = false;
-                    return Err(RigError::Connect {
-                        endpoint: self.endpoint.clone(),
-                        detail: "WebSocket stream closed during PTT confirmation".to_string(),
-                    });
-                }
-                Err(_) => {
-                    break;
-                }
+            let Some(message) = self.next_frame(self.short_poll_window).await? else {
+                break;
             };
-
-            match next_item {
-                tokio_tungstenite::tungstenite::Message::Text(text) => {
-                    let instructions = match TciCodec::decode_frame(&text) {
-                        Ok(ins) => ins,
+            match message {
+                Message::Text(text) => {
+                    if let Some(tap) = &self.frame_tap {
+                        tap.record(FrameDirection::Rx, text.as_bytes());
+                    }
+                    match TciCodec::decode_frame(&text) {
+                        Ok(instructions) => self.pending_messages.extend(instructions),
                         Err(e) => {
-                            self.ws_stream = Some(stream);
+                            self.drop_connection();
                             return Err(e);
                         }
-                    };
-                    for instr in instructions {
-                        match instr {
-                            TciMessage::Trx {
-                                receiver,
-                                transmitting,
-                            } => {
-                                if receiver == self.trx {
-                                    if transmitting == target {
-                                        self.state.ptt = transmitting;
-                                        confirmed = true;
-                                    } else {
-                                        self.state.ptt = transmitting;
-                                        self.ws_stream = Some(stream);
-                                        return Err(RigError::Protocol {
-                                            detail: format!(
-                                                "TCI server rejected PTT transition to {target}"
-                                            ),
-                                        });
-                                    }
-                                } else {
-                                    self.pending_messages.push_back(TciMessage::Trx {
-                                        receiver,
-                                        transmitting,
-                                    });
-                                }
-                            }
-                            other => {
-                                self.apply_message(&other);
-                            }
+                    }
+                }
+                Message::Ping(payload) => {
+                    self.send_frame(Message::Pong(payload), "pong").await?;
+                }
+                Message::Close(_) => {
+                    return Err(self.protocol_lost("received Close frame from TCI server"));
+                }
+                Message::Binary(payload) => {
+                    if let Some(tap) = &self.frame_tap {
+                        tap.record_binary_len(FrameDirection::Rx, payload.len());
+                    }
+                    return Err(self.protocol_lost("unexpected binary frame in TCI"));
+                }
+                Message::Pong(_) | Message::Frame(_) => {}
+            }
+        }
+        self.ptt_read_in_poll = std::mem::take(&mut self.ptt_frame_seen);
+        Ok(self.state.clone())
+    }
+
+    /// PTT OFF (`10B.1g`, `F-HIGH-02`): gdy nadajnik może być włączony, a połączenia nie ma albo
+    /// zerwało się w trakcie polecenia, idzie (raz) nowym połączeniem, bo jest idempotentne.
+    /// PTT ON nigdy nie jest ponawiane.
+    async fn release_ptt(&mut self) -> Result<(), RigError> {
+        if self.is_connected() {
+            let result = self.exchange_ptt(false).await;
+            if result.is_ok() || self.is_connected() {
+                return result;
+            }
+        }
+        if !(self.state.ptt || self.ptt_unreleased) {
+            return Err(RigError::NotConnected);
+        }
+        self.open_session().await?;
+        self.exchange_ptt(false).await
+    }
+
+    /// Jedno polecenie PTT i potwierdzenie ramką `trx`. Stan `state.ptt` zmienia wyłącznie
+    /// ramka z serwera: brak potwierdzenia nie jest stanem RX.
+    async fn exchange_ptt(&mut self, target: bool) -> Result<(), RigError> {
+        use tokio_tungstenite::tungstenite::Message;
+
+        // Zaległe ramki `trx` nie mogą potwierdzić nowego polecenia.
+        let is_own_trx = |msg: &TciMessage, trx: u8| matches!(msg, TciMessage::Trx { receiver, .. } if *receiver == trx);
+        while let Some(msg) = self.pending_messages.pop_front() {
+            if !is_own_trx(&msg, self.trx) {
+                self.apply_message(&msg);
+            }
+        }
+        for _ in 0..MAX_FRAMES_PER_CYCLE {
+            match self.next_frame(Duration::from_millis(5)).await? {
+                None => break,
+                Some(Message::Text(text)) => {
+                    for msg in TciCodec::decode_frame(&text).unwrap_or_default() {
+                        if !is_own_trx(&msg, self.trx) {
+                            self.apply_message(&msg);
                         }
                     }
-                    if confirmed {
-                        break;
-                    }
                 }
-                tokio_tungstenite::tungstenite::Message::Ping(payload) => {
-                    let _ = stream
-                        .send(tokio_tungstenite::tungstenite::Message::Pong(payload))
-                        .await;
+                Some(Message::Ping(payload)) => {
+                    self.send_frame(Message::Pong(payload), "pong").await?;
                 }
-                tokio_tungstenite::tungstenite::Message::Close(_) => {
-                    self.ws_stream = None;
-                    self.handshake_completed = false;
-                    self.state.connected = false;
-                    self.state.ptt = false;
-                    return Err(RigError::Protocol {
-                        detail: "received Close frame during PTT confirmation".to_string(),
-                    });
+                Some(Message::Close(_)) => {
+                    return Err(
+                        self.protocol_lost("received Close frame before sending PTT command")
+                    );
                 }
-                tokio_tungstenite::tungstenite::Message::Binary(_) => {
-                    self.ws_stream = None;
-                    self.handshake_completed = false;
-                    self.state.connected = false;
-                    self.state.ptt = false;
-                    return Err(RigError::Protocol {
-                        detail: "unexpected binary frame during PTT confirmation".to_string(),
-                    });
-                }
-                tokio_tungstenite::tungstenite::Message::Pong(_)
-                | tokio_tungstenite::tungstenite::Message::Frame(_) => {}
+                Some(_) => {}
             }
         }
 
-        if confirmed {
-            self.ws_stream = Some(stream);
-            return Ok(());
+        // Przed wysłaniem: także przerwane polecenie mogło dotrzeć do serwera.
+        self.ptt_unreleased = true;
+        self.ptt_frame_seen = false;
+        let frame = tci_text_frame(
+            self.frame_tap.as_ref(),
+            format!("trx:{},{target};", self.trx),
+        );
+        self.send_frame(frame, "execute_set_ptt_send").await?;
+
+        let deadline = tokio::time::Instant::now() + self.send_timeout;
+        loop {
+            let time_left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if time_left.is_zero() {
+                break;
+            }
+            let Some(message) = self.next_frame(time_left).await? else {
+                break;
+            };
+            match message {
+                Message::Text(text) => {
+                    let mut answer = None;
+                    for msg in TciCodec::decode_frame(&text)? {
+                        if let TciMessage::Trx {
+                            receiver,
+                            transmitting,
+                        } = msg
+                            && receiver == self.trx
+                        {
+                            answer = Some(transmitting);
+                            if transmitting != target {
+                                break;
+                            }
+                        } else {
+                            self.apply_message(&msg);
+                        }
+                    }
+                    let Some(transmitting) = answer else {
+                        continue;
+                    };
+                    self.state.ptt = transmitting;
+                    self.ptt_frame_seen = true;
+                    if transmitting != target {
+                        return Err(RigError::Protocol {
+                            detail: format!("TCI server rejected PTT transition to {target}"),
+                        });
+                    }
+                    if !target {
+                        self.ptt_unreleased = false;
+                        self.discard_late_tx = false;
+                    }
+                    return Ok(());
+                }
+                Message::Ping(payload) => {
+                    self.send_frame(Message::Pong(payload), "pong").await?;
+                }
+                Message::Close(_) => {
+                    return Err(self.protocol_lost("received Close frame during PTT confirmation"));
+                }
+                Message::Binary(_) => {
+                    return Err(
+                        self.protocol_lost("unexpected binary frame during PTT confirmation")
+                    );
+                }
+                Message::Pong(_) | Message::Frame(_) => {}
+            }
         }
 
         if target {
-            let abort_frame = format!("trx:{},false;", self.trx);
-            let _ = tokio::time::timeout(
-                Duration::from_millis(200),
-                stream.send(tokio_tungstenite::tungstenite::Message::Text(
-                    abort_frame.into(),
-                )),
-            )
-            .await;
+            self.send_release_frame().await;
             self.discard_late_tx = true;
         }
-        self.state.ptt = false;
-        self.ws_stream = Some(stream);
         Err(RigError::Timeout {
             endpoint: self.endpoint.clone(),
             operation: "set_ptt_confirmation",
@@ -1218,7 +1194,10 @@ impl TciBackend {
     }
 
     async fn execute_cmd(&mut self, command: &RigCommand) -> Result<(), RigError> {
-        if !self.is_connected() || self.ws_stream.is_none() {
+        if matches!(command, RigCommand::SetPtt(false)) {
+            return self.release_ptt().await;
+        }
+        if !self.is_connected() {
             return Err(RigError::NotConnected);
         }
 
@@ -1235,7 +1214,7 @@ impl TciBackend {
 
         let frame_text = match command {
             RigCommand::SetPtt(target_ptt) => {
-                return self.execute_set_ptt(*target_ptt).await;
+                return self.exchange_ptt(*target_ptt).await;
             }
             RigCommand::SetFrequency(hz) => {
                 format!("vfo:{},{},{hz};", self.trx, self.active_vfo)
@@ -1296,35 +1275,8 @@ impl TciBackend {
             RigCommand::SetCwSpeed(wpm) => TciCodec::cmd_cw_speed(*wpm),
         };
 
-        let Some(mut stream) = self.ws_stream.take() else {
-            return Err(RigError::NotConnected);
-        };
-
-        let send_fut = stream.send(tci_text_frame(self.frame_tap.as_ref(), frame_text));
-        match tokio::time::timeout(self.send_timeout, send_fut).await {
-            Ok(Ok(())) => {
-                self.ws_stream = Some(stream);
-                Ok(())
-            }
-            Ok(Err(e)) => {
-                self.ws_stream = None;
-                self.handshake_completed = false;
-                self.state.connected = false;
-                Err(RigError::Connect {
-                    endpoint: self.endpoint.clone(),
-                    detail: e.to_string(),
-                })
-            }
-            Err(_) => {
-                self.ws_stream = None;
-                self.handshake_completed = false;
-                self.state.connected = false;
-                Err(RigError::Timeout {
-                    endpoint: self.endpoint.clone(),
-                    operation: "execute",
-                })
-            }
-        }
+        let frame = tci_text_frame(self.frame_tap.as_ref(), frame_text);
+        self.send_frame(frame, "execute").await
     }
 
     /// Asynchroniczne sprawdzenie dostępności i poprawności protokołu TCI (handshake `ready;`).
@@ -1415,7 +1367,7 @@ impl TciBackend {
 
 impl Drop for TciBackend {
     fn drop(&mut self) {
-        if self.state.ptt {
+        if self.state.ptt || self.ptt_unreleased {
             self.state.ptt = false;
             if let Some(mut stream) = self.ws_stream.take() {
                 let trx = self.trx;
@@ -1475,6 +1427,10 @@ impl RigBackend for TciBackend {
 
     fn disconnect(&mut self) -> BoxFuture<'_, ()> {
         Box::pin(self.disconnect_internal())
+    }
+
+    fn ptt_reading_fresh(&self) -> bool {
+        self.ptt_read_in_poll
     }
 
     fn probe(&mut self) -> BoxFuture<'_, Result<RigProbeResult, RigError>> {
@@ -2508,5 +2464,176 @@ mod tests {
         assert!(!backend2.poll().await.expect("poll").ptt);
         backend2.disconnect().await;
         server_handle2.await.expect("second session completed");
+    }
+
+    // ---- `10B.1g` (`F-HIGH-02`): przerwane i niepotwierdzone PTT.
+
+    /// Ramki odebrane przez atrapę serwera TCI: numer połączenia i tekst.
+    type TciLog = std::sync::Arc<std::sync::Mutex<Vec<(usize, String)>>>;
+
+    /// Serwer TCI na wiele połączeń. `reply` dostaje numer połączenia i polecenie; `None` to
+    /// brak odpowiedzi, a pusty tekst zamyka połączenie.
+    async fn spawn_tci_server(
+        reply: impl Fn(usize, &str) -> Option<&'static str> + Send + 'static,
+    ) -> (u16, TciLog) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log = TciLog::default();
+        let shared = std::sync::Arc::clone(&log);
+        tokio::spawn(async move {
+            let mut connection = 0;
+            while let Ok((tcp, _)) = listener.accept().await {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
+                    continue;
+                };
+                let _ = ws.send(Message::Text("ready;".into())).await;
+                while let Some(Ok(message)) = ws.next().await {
+                    let Message::Text(text) = message else {
+                        break;
+                    };
+                    shared.lock().unwrap().push((connection, text.to_string()));
+                    match reply(connection, &text) {
+                        Some("") => break,
+                        Some(text) => {
+                            let _ = ws.send(Message::Text(text.into())).await;
+                        }
+                        None => {}
+                    }
+                }
+                connection += 1;
+            }
+        });
+        (port, log)
+    }
+
+    fn ptt_frames(log: &TciLog) -> Vec<(usize, String)> {
+        log.lock().unwrap().clone()
+    }
+
+    async fn tci_session(port: u16, timeout_ms: u64) -> TciBackend {
+        let timeout = Duration::from_millis(timeout_ms);
+        let mut backend = TciBackend::with_timeout("127.0.0.1", port, timeout);
+        backend.connect().await.expect("connect");
+        backend
+    }
+
+    /// PTT ON przerwane przez wywołującego: gniazdo zostaje, więc PTT OFF i rozłączenie
+    /// zwalniają nadajnik.
+    #[tokio::test]
+    async fn f_high_02_release_works_after_an_interrupted_ptt_on() {
+        for disconnect in [false, true] {
+            let (port, log) =
+                spawn_tci_server(|_, cmd| (cmd == "trx:0,false;").then_some("trx:0,false;")).await;
+            let mut backend = tci_session(port, 1000).await;
+            let on = RigCommand::SetPtt(true);
+            let interrupted = tokio::time::timeout(Duration::from_millis(80), backend.execute(&on));
+            assert!(interrupted.await.is_err(), "the caller must give up first");
+            if disconnect {
+                backend.disconnect().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            } else {
+                backend.execute(&RigCommand::SetPtt(false)).await.unwrap();
+                assert!(!backend.poll().await.unwrap().ptt);
+                assert!(backend.ptt_reading_fresh());
+            }
+            assert_eq!(
+                ptt_frames(&log),
+                [
+                    (0, "trx:0,true;".to_string()),
+                    (0, "trx:0,false;".to_string())
+                ],
+                "disconnect: {disconnect}"
+            );
+        }
+    }
+
+    /// Niepotwierdzone PTT OFF nie udaje odbioru: stan zostaje TX, odczyt nie jest świeży,
+    /// a rozłączenie ponawia zwolnienie.
+    #[tokio::test]
+    async fn f_high_02_unconfirmed_ptt_off_keeps_the_transmit_state() {
+        let (port, log) =
+            spawn_tci_server(|_, cmd| (cmd == "trx:0,true;").then_some("trx:0,true;")).await;
+        let mut backend = tci_session(port, 150).await;
+        backend.execute(&RigCommand::SetPtt(true)).await.unwrap();
+        assert!(backend.poll().await.unwrap().ptt);
+        assert!(backend.ptt_reading_fresh(), "the confirmation frame");
+
+        let off = backend.execute(&RigCommand::SetPtt(false)).await;
+        assert!(matches!(off, Err(RigError::Timeout { .. })), "{off:?}");
+        assert!(backend.poll().await.unwrap().ptt);
+        assert!(!backend.ptt_reading_fresh());
+
+        backend.disconnect().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let released = ptt_frames(&log);
+        assert_eq!(
+            released.iter().filter(|(_, f)| f == "trx:0,false;").count(),
+            2
+        );
+    }
+
+    /// Połączenie zerwane w trakcie nadawania: PTT OFF i rozłączenie łączą się ponownie.
+    /// PTT ON nigdy nie łączy się samo.
+    #[tokio::test]
+    async fn f_high_02_release_reconnects_when_the_socket_is_gone() {
+        for disconnect in [false, true] {
+            let (port, log) = spawn_tci_server(|connection, cmd| match (connection, cmd) {
+                (0, _) => Some(""),
+                (_, "trx:0,false;") => Some("trx:0,false;"),
+                _ => None,
+            })
+            .await;
+            let mut backend = tci_session(port, 400).await;
+            assert!(backend.execute(&RigCommand::SetPtt(true)).await.is_err());
+            assert!(!backend.is_connected());
+            assert_eq!(
+                backend.execute(&RigCommand::SetPtt(true)).await,
+                Err(RigError::NotConnected)
+            );
+            if disconnect {
+                backend.disconnect().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            } else {
+                backend.execute(&RigCommand::SetPtt(false)).await.unwrap();
+            }
+            assert_eq!(
+                ptt_frames(&log),
+                [
+                    (0, "trx:0,true;".to_string()),
+                    (1, "trx:0,false;".to_string())
+                ],
+                "disconnect: {disconnect}"
+            );
+        }
+    }
+
+    /// Świeży odczyt PTT daje tylko ramka `trx` własnego odbiornika.
+    #[tokio::test]
+    async fn f_high_02_only_a_trx_frame_is_a_fresh_ptt_reading() {
+        let (port, _log) = spawn_tci_server(|_, cmd| match cmd {
+            "vfo:0,0,7000000;" => Some("vfo:0,0,7000000;trx:1,true;"),
+            "vfo:0,0,7010000;" => Some("trx:0,true;"),
+            "vfo:0,0,7020000;" => Some("trx:0,false;"),
+            _ => None,
+        })
+        .await;
+        let mut backend = tci_session(port, 300).await;
+        backend.poll().await.unwrap();
+        assert!(!backend.ptt_reading_fresh(), "no PTT frame yet");
+        for (hz, fresh, ptt) in [
+            (7_000_000, false, false),
+            (7_010_000, true, true),
+            (7_020_000, true, false),
+        ] {
+            backend
+                .execute(&RigCommand::SetFrequency(hz))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert_eq!(backend.poll().await.unwrap().ptt, ptt, "{hz}");
+            assert_eq!(backend.ptt_reading_fresh(), fresh, "{hz}");
+            assert_eq!(backend.poll().await.unwrap().ptt, ptt, "{hz}: cached");
+            assert!(!backend.ptt_reading_fresh(), "{hz}: cached");
+        }
     }
 }

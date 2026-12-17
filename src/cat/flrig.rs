@@ -636,7 +636,7 @@ impl FlrigClient {
 
     /// Wysyla zadanie HTTP/1.1 XML-RPC i czyta odpowiedz z zachowaniem framingu HTTP/1.1 keep-alive.
     pub async fn call(&self, req: &XmlRpcRequest) -> Result<XmlRpcValue, RigError> {
-        self.call_with(req, ExpectedResponse::Value)
+        self.call_with(req, ExpectedResponse::Value, false)
             .await?
             .ok_or_else(|| RigError::Protocol {
                 detail: "expected an XML-RPC value but the method returned nil".to_string(),
@@ -648,7 +648,9 @@ impl FlrigClient {
     /// Nigdy nie jest ponawiana: owner wymaga, aby komenda PTT nie została wysłana dwukrotnie
     /// (`NO two PTT ON`), a jedynym udokumentowanym wynikiem jest `nil`.
     pub async fn call_nil(&self, req: &XmlRpcRequest) -> Result<(), RigError> {
-        self.call_with(req, ExpectedResponse::Nil).await.map(|_| ())
+        self.call_with(req, ExpectedResponse::Nil, false)
+            .await
+            .map(|_| ())
     }
 
     /// Jedna wymiana XML-RPC: żądanie i jego kompletna odpowiedź.
@@ -662,6 +664,7 @@ impl FlrigClient {
         &self,
         req: &XmlRpcRequest,
         expected: ExpectedResponse,
+        repeat_on_stale_socket: bool,
     ) -> Result<Option<XmlRpcValue>, RigError> {
         let endpoint = self.endpoint();
         let xml = req.to_xml();
@@ -675,9 +678,12 @@ impl FlrigClient {
 
         let mut conn_guard = self.connection.lock().await;
 
-        // PTT (odpowiedź `nil`) nie jest ponawiane — brak dwóch PTT ON.
+        // PTT (odpowiedź `nil`) nie jest ponawiane — brak dwóch PTT ON. `10B.1g` (`F-MED-05`):
+        // wyjątkiem jest idempotentne PTT OFF, ale tylko po zerwaniu gniazda używanego już
+        // wcześniej (wygasły keep-alive), nigdy po błędzie świeżego połączenia.
         let attempts = match expected {
             ExpectedResponse::Value => 2,
+            ExpectedResponse::Nil if repeat_on_stale_socket && conn_guard.is_some() => 2,
             ExpectedResponse::Nil => 1,
         };
 
@@ -864,7 +870,9 @@ impl FlrigClient {
     /// Nie istnieje fallback boolean↔int: błąd typu kończy operację fail-closed.
     pub async fn set_ptt_typed(&self, ptt: bool) -> Result<(), RigError> {
         let req = XmlRpcRequest::new("rig.set_ptt").param_int(i64::from(ptt));
-        self.call_nil(&req).await
+        self.call_with(&req, ExpectedResponse::Nil, !ptt)
+            .await
+            .map(|_| ())
     }
 
     pub async fn get_smeter_typed(&self) -> Result<f32, RigError> {
@@ -2671,5 +2679,82 @@ mod tests {
                 assert_true_state(&backend.poll().await.unwrap(), false);
             }
         }
+    }
+
+    /// `10B.1g` (`F-MED-05`): PTT OFF na wygasłym gnieździe keep-alive idzie raz jeszcze nowym
+    /// połączeniem; PTT ON nigdy nie jest ponawiane, a świeże połączenie nie daje ponowienia.
+    #[tokio::test]
+    async fn f_med_05_only_ptt_off_is_repeated_after_a_stale_keep_alive_socket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log = FlrigLog::default();
+        let shared = std::sync::Arc::clone(&log);
+        tokio::spawn(async move {
+            let mut connection = 0;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                connection += 1;
+                let mut buf = vec![0u8; 4096];
+                let mut answered = 0;
+                while let Ok(n @ 1..) = stream.read(&mut buf).await {
+                    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let ptt = |v: &str| request.contains(&format!("<int>{v}</int>"));
+                    let method = match (request.contains("rig.set_ptt"), ptt("1"), ptt("0")) {
+                        (true, true, _) => "rig.set_ptt(1)",
+                        (true, _, true) => "rig.set_ptt(0)",
+                        _ => "read",
+                    };
+                    shared
+                        .lock()
+                        .unwrap()
+                        .push((connection, method.to_string()));
+                    // FLRig zamyka bezczynne gniazdo: pierwsze polecenie po odczycie przepada.
+                    if answered == 1 {
+                        break;
+                    }
+                    answered += 1;
+                    let reply = if method == "read" {
+                        ok_int_response(7_030_000)
+                    } else {
+                        nil_response()
+                    };
+                    let reply = reply.replace("Connection: close", "Connection: keep-alive");
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                }
+            }
+        });
+
+        for (ptt, expected) in [
+            (false, vec![(1, "rig.set_ptt(0)"), (2, "rig.set_ptt(0)")]),
+            (true, vec![(3, "rig.set_ptt(1)")]),
+        ] {
+            log.lock().unwrap().clear();
+            let client = FlrigClient::with_timeout("127.0.0.1", port, Duration::from_millis(500));
+            client.get_vfo_typed().await.unwrap();
+            let result = client.set_ptt_typed(ptt).await;
+            assert_eq!(result.is_ok(), !ptt, "{result:?}");
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|(n, m)| (*n, (*m).to_string()))
+                .collect();
+            assert_eq!(ptt_commands(&log), expected);
+        }
+    }
+
+    /// `10B.1g` (`F-MED-05`): błąd na nowo otwartym połączeniu nie jest ponawiany.
+    #[tokio::test]
+    async fn f_med_05_a_fresh_connection_is_tried_once() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = std::sync::Arc::clone(&accepted);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        let client = FlrigClient::with_timeout("127.0.0.1", port, Duration::from_millis(200));
+        assert!(client.set_ptt_typed(false).await.is_err());
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
