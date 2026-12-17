@@ -612,6 +612,15 @@ fn signer_never_prints_private_key_in_error() {
     let _ = fs::remove_dir_all(&temp_dir);
 }
 
+/// Body of the method that starts with `signature`, up to its closing brace. Git on Windows may
+/// check the file out with CRLF, so line ends are normalized first.
+fn method_body(source: &str, signature: &str) -> String {
+    let source = source.replace("\r\n", "\n");
+    let rest = source.split(signature).nth(1).expect(signature);
+    let (body, _) = rest.split_once("\n    }\n").expect("end of the method");
+    body.to_string()
+}
+
 /// A QSO without a known frequency must not get an invented one: the value would reach the
 /// log, ADIF, Cabrillo and the online services as real data.
 #[test]
@@ -628,12 +637,13 @@ fn qso_frequency_is_never_invented() {
         assert!(source.contains(".qso_frequency_mhz("), "{path}");
     }
     let state = fs::read_to_string("src/gui/state/cat.rs").unwrap();
-    let rule = state
-        .split("pub fn qso_frequency_mhz(")
-        .nth(1)
-        .and_then(|rest| rest.split("\n    }\n").next())
-        .expect("qso_frequency_mhz");
+    let lf = state.replace("\r\n", "\n");
+    let rule = method_body(&lf, "pub fn qso_frequency_mhz(");
     assert!(rule.contains("!self.vfo.frequency_known") && rule.contains("freq_mhz_in_band("));
+    // The rule stays limited to this one method on a CRLF checkout as well.
+    assert!(!rule.contains("pub fn "), "{rule}");
+    let crlf = lf.replace('\n', "\r\n");
+    assert_eq!(method_body(&crlf, "pub fn qso_frequency_mhz("), rule);
 
     // Every writer of the VFO frequency must also decide whether it is known.
     for path in [
@@ -912,6 +922,97 @@ fn configuration_debug_never_leaks_secrets() {
         && !station_rs.contains("#[derive(Debug, Clone, Serialize, Deserialize)]\n#[serde(default)]\npub struct AppConfig"),
         "AppConfig nie może posiadać automatycznego derive(Debug)"
     );
+}
+
+/// Uses of the `rigctld` supervisor in one GUI file that are not on the approved list. Dropping
+/// the supervisor stops the process too, so replacing or clearing the field counts as a stop.
+fn rigctld_supervisor_violations(path: &str, source: &str) -> Vec<String> {
+    let flat: String = source.chars().filter(|c| !c.is_whitespace()).collect();
+    let approved: &[&str] = match path {
+        "src/gui/app.rs" => &[".rigctld_supervisor.take(){"],
+        "src/gui/app_cat.rs" => &[
+            ".rigctld_supervisor.take(){",
+            ".rigctld_supervisor=Some(sup);",
+        ],
+        // Read-only: the state and the PID for the settings window.
+        "src/gui/cat_settings.rs" => &[".rigctld_supervisor&&sup.is_running()&&letSome(pid)="],
+        _ => &[],
+    };
+    let mut violations: Vec<String> = flat
+        .match_indices(".rigctld_supervisor")
+        .map(|(at, _)| flat[at..].chars().take(60).collect::<String>())
+        .filter(|found| !approved.iter().any(|allowed| found.starts_with(allowed)))
+        .collect();
+    violations.extend(
+        approved
+            .iter()
+            .filter(|allowed| flat.matches(**allowed).count() != 1)
+            .map(|allowed| format!("expected exactly once: {allowed}")),
+    );
+    // The whole Hamlib state holds the supervisor; only its declaration may name the type.
+    for pattern in [
+        ".cat.hamlib=",
+        "&mutself.cat.hamlib)",
+        "&mutapp.cat.hamlib)",
+    ] {
+        if flat.contains(pattern) {
+            violations.push(pattern.to_string());
+        }
+    }
+    if path != "src/gui/app_cat.rs" && flat.contains("RigctldSupervisor::new(") {
+        violations.push("RigctldSupervisor::new(".to_string());
+    }
+    if path == "src/gui/cat_settings.rs" && flat.contains("sup.stop()") {
+        violations.push("sup.stop()".to_string());
+    }
+    violations
+        .iter()
+        .map(|found| format!("{path}: {found}"))
+        .collect()
+}
+
+#[test]
+fn rigctld_supervisor_is_touched_only_in_approved_places() {
+    fn scan(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                scan(&path, files);
+            } else if path.extension().is_some_and(|e| e == "rs")
+                && !path.to_string_lossy().ends_with("_tests.rs")
+            {
+                files.push(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    scan(std::path::Path::new("src/gui"), &mut files);
+    assert!(files.len() > 50, "the GUI sources are scanned");
+    let violations: Vec<String> = files
+        .iter()
+        .flat_map(|file| {
+            let path = file.to_string_lossy().replace('\\', "/");
+            rigctld_supervisor_violations(&path, &fs::read_to_string(file).unwrap())
+        })
+        .collect();
+    assert!(violations.is_empty(), "{violations:#?}");
+
+    // The detector sees every way to stop the process outside the approved places.
+    for code in [
+        "self.cat.hamlib.rigctld_supervisor = None;",
+        "app.cat\r\n    .hamlib\r\n    .rigctld_supervisor\r\n    .take();",
+        "if let Some(s) = app.cat.hamlib.rigctld_supervisor.as_mut() { s.stop(); }",
+        "app.cat.hamlib = HamlibState::default();",
+        "std::mem::take(&mut app.cat.hamlib);",
+    ] {
+        assert!(
+            !rigctld_supervisor_violations("src/gui/menu/rig.rs", code).is_empty(),
+            "{code}"
+        );
+    }
+    let app = fs::read_to_string("src/gui/app.rs").unwrap();
+    let twice = format!("{app}\nself.cat.hamlib.rigctld_supervisor.take() {{");
+    assert!(!rigctld_supervisor_violations("src/gui/app.rs", &twice).is_empty());
 }
 
 /// PTT OFF travels through `rigctld`, so the CAT session is closed before that process is

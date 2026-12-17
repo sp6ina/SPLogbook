@@ -161,6 +161,8 @@ fn normalize_host(host: &str) -> &str {
         .trim_start_matches('[')
         .trim_end_matches(']')
         .trim()
+        // `10B.1g` (`R2-02`): kropka końcowa DNS to ta sama nazwa.
+        .trim_end_matches('.')
 }
 
 /// Redakcja D-18 całego tekstu raportu (kroki 1–4 z opisu modułu).
@@ -244,12 +246,13 @@ pub fn redact_dns_names(text: &str) -> String {
         let name_end = i + name.len();
         let after_scheme = text[..i].ends_with("://");
         let prefix = if i > 0 { bytes[i - 1] } else { b' ' };
-        let port_len = bytes[name_end..].strip_prefix(b":").map_or(0, |rest| {
+        // `10B.1g` (`R2-02`): port stoi za kropką końcową DNS (`fqdn.:4532`).
+        let port_len = bytes[end..].strip_prefix(b":").map_or(0, |rest| {
             rest.iter().take_while(|b| b.is_ascii_digit()).count()
         });
         let has_port = (1..=5).contains(&port_len)
             && !bytes
-                .get(name_end + 1 + port_len)
+                .get(end + 1 + port_len)
                 .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'.');
         let hide = if after_scheme {
             is_dns_name(name, false)
@@ -259,7 +262,7 @@ pub fn redact_dns_names(text: &str) -> String {
         if hide {
             out.push_str(&text[copied..i]);
             out.push_str(HOST_PLACEHOLDER);
-            copied = name_end;
+            copied = if has_port { end } else { name_end };
         }
         i = end.max(i + 1);
     }
@@ -397,42 +400,86 @@ pub fn redact_ip_addresses(text: &str) -> String {
             .chars()
             .next_back()
             .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
-        redact_address_run(token, glued, &mut out);
         rest = &tail[end..];
+        let word_follows = rest
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        redact_address_run(token, glued, word_follows, &mut out);
     }
     out.push_str(rest);
     out
 }
 
-/// Ciąg znaków adresowych (`[0-9a-fA-F.:]`). `10B.1a` (`C-02`): gdy całość nie jest
-/// adresem (albo jest doklejona do słowa, np. `peer:203.0.113.5`, `host:203.0.113.5:4532`),
-/// pojedynczy `:` dzieli ciąg — część za nim jest oceniana jak samodzielny token; `::`
-/// rozpoczyna adres IPv6 (`x::ffff:203.0.113.5`). Pętla bez rekursji.
-fn redact_address_run(token: &str, glued: bool, out: &mut String) {
+/// Najdłuższy fragment oceniany jako adres: IPv6 z adresem IPv4 (45 znaków), port i zapas.
+/// Ogranicza pracę przy długich ciągach znaków adresowych.
+const MAX_ADDRESS_LEN: usize = 60;
+
+/// Ciąg znaków adresowych (`[0-9a-fA-F.:]`). `10B.1a` (`C-02`), `10B.1g` (`R2-01`): adres może
+/// zaczynać się na początku ciągu (o ile nie jest doklejony do słowa — `glued`), po `:`
+/// (`peer:203.0.113.5`) albo od `::` (`x::ffff:203.0.113.5`), a za nim może stać dowolny tekst
+/// (`203.0.113.5:connection refused`, `203.0.113.5:4532:eof`). W `:::` pierwszy dwukropek jest
+/// separatorem. `word_follows` — za ciągiem stoi litera, cyfra albo `_`. Pętla bez rekursji.
+fn redact_address_run(token: &str, glued: bool, word_follows: bool, out: &mut String) {
+    let free = !glued && !word_follows;
     let mut rest = token;
     let mut glued = glued;
-    loop {
-        if !glued && let Some(rendered) = address_token(rest) {
+    while let Some(first) = rest.chars().next() {
+        let triple = rest.starts_with(":::");
+        let ipv6_start = !triple && rest.starts_with("::");
+        if (!glued || ipv6_start)
+            && let Some((len, rendered)) =
+                leading_address(rest, free && rest.len() == token.len(), word_follows)
+        {
             out.push_str(&rendered);
-            return;
+            rest = &rest[len..];
+            glued = true;
+            continue;
         }
-        let Some(colon) = rest.find(':') else {
-            out.push_str(rest);
-            return;
+        let skipped = if ipv6_start {
+            2
+        } else if first == ':' || (first == '.' && !glued) {
+            1
+        } else {
+            rest.find(':').unwrap_or(rest.len())
         };
-        if rest[colon + 1..].starts_with(':') {
-            out.push_str(&rest[..colon]);
-            let ipv6 = &rest[colon..];
-            match address_token(ipv6) {
-                Some(rendered) if colon > 0 || glued => out.push_str(&rendered),
-                _ => out.push_str(ipv6),
-            }
-            return;
-        }
-        out.push_str(&rest[..=colon]);
-        rest = &rest[colon + 1..];
-        glued = false;
+        out.push_str(&rest[..skipped]);
+        rest = &rest[skipped..];
+        glued = first != ':' && first != '.';
     }
+}
+
+/// Adres IP (ew. z portem) na początku `rest`: długość i treść po redakcji. Wygrywa najdłuższy
+/// fragment, który kończy się z końcem ciągu, przed `:` albo na `::`. `whole` — `rest` to cały
+/// ciąg bez słowa po żadnej stronie; w pozostałych przypadkach adres musi mieć cyfrę, inaczej
+/// ścieżka `RigError::Connect` (`::C`) wyglądałaby jak IPv6.
+fn leading_address(rest: &str, whole: bool, word_follows: bool) -> Option<(usize, String)> {
+    let last = rest.rsplit(':').next().unwrap_or(rest);
+    // `…:c` + `onnection`: ostatni człon należy do słowa, nie do adresu.
+    let last_is_word =
+        word_follows && !last.is_empty() && last.bytes().all(|b| b.is_ascii_alphabetic());
+    for end in (1..=rest.len().min(MAX_ADDRESS_LEN)).rev() {
+        let candidate = &rest[..end];
+        let complete = end == rest.len();
+        let boundary = if complete {
+            !last_is_word
+        } else {
+            rest[end..].starts_with(':') || candidate.ends_with("::")
+        };
+        if boundary
+            && ((whole && complete) || candidate.bytes().any(|b| b.is_ascii_digit()))
+            && let Some(rendered) = address_token(candidate)
+        {
+            return Some((end, rendered));
+        }
+    }
+    // `203.0.113.5abc`, `203.0.113.5.Disconnected`: adres IPv4 sklejony z dalszym tekstem.
+    let digits = rest
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(rest.len());
+    let ipv4 = rest[..digits].trim_end_matches('.');
+    let ip = ipv4.parse::<Ipv4Addr>().ok()?;
+    Some((ipv4.len(), hidden_or(ipv4, IpAddr::V4(ip)).to_string()))
 }
 
 /// Token adresu: `Some` z treścią po redakcji (adres widoczny zostaje), `None` — to nie

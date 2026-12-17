@@ -340,6 +340,13 @@ pub fn acknowledge(report: &PendingReport) -> std::io::Result<PathBuf> {
 /// Najwięcej prób zablokowania znacznika, którego plik jest w tym czasie podmieniany.
 const MARKER_LOCK_ATTEMPTS: usize = 8;
 
+/// Przerwa przed ponownym otwarciem znacznika, którego plik jest właśnie usuwany (Windows).
+const MARKER_BUSY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
+/// Windows: plik otwarty bez zgodnego trybu współdzielenia.
+const ERROR_SHARING_VIOLATION: i32 = 32;
+/// Windows: brak dostępu, także do pliku czekającego na usunięcie (`DELETE_PENDING`).
+const ERROR_ACCESS_DENIED: i32 = 5;
+
 #[cfg(windows)]
 const FILE_SHARE_READ: u32 = 0x0000_0001;
 #[cfg(windows)]
@@ -379,22 +386,47 @@ fn locked_file_is_at(_: &std::fs::File, _: &Path) -> std::io::Result<bool> {
     Ok(true)
 }
 
+/// Czy błąd otwarcia znacznika mija sam, gdy inna instancja kończy usuwanie pliku (`10B.1g`,
+/// `R1-MED-01`). Dotyczy tylko Windows; na Uniksie te numery znaczą co innego.
+fn marker_open_is_transient(error: &std::io::Error, windows: bool) -> bool {
+    windows
+        && matches!(
+            error.raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED)
+        )
+}
+
 /// Otwiera znacznik sesji `path` i zakłada nieblokującą, wyłączną blokadę (LOW-01, F-09).
 ///
 /// `Ok(Some(_))` — blokada na pliku, który leży pod `path`; `Ok(None)` — blokadę trzyma inna
 /// instancja. `10B.1a` (`A-MED-02`): blokada na pliku odpiętym albo podmienionym w trakcie
 /// (czyste wyjście poprzedniego właściciela) jest zwalniana, a otwarcie ponawiane.
 pub(crate) fn lock_session_marker(path: &Path) -> std::io::Result<Option<std::fs::File>> {
-    lock_session_marker_with(path, |_| {})
+    lock_session_marker_with(
+        path,
+        |path| marker_open_options().open(path),
+        cfg!(windows),
+        |_| {},
+    )
 }
 
-/// Jak [`lock_session_marker`]; `after_open` działa między otwarciem a blokadą (testy wyścigu).
+/// Jak [`lock_session_marker`]; `open` i `windows` podstawia test ponowień, a `after_open`
+/// działa między otwarciem a blokadą (testy wyścigu).
 fn lock_session_marker_with(
     path: &Path,
+    mut open: impl FnMut(&Path) -> std::io::Result<std::fs::File>,
+    windows: bool,
     mut after_open: impl FnMut(&Path),
 ) -> std::io::Result<Option<std::fs::File>> {
-    for _ in 0..MARKER_LOCK_ATTEMPTS {
-        let file = marker_open_options().open(path)?;
+    for attempt in 1..=MARKER_LOCK_ATTEMPTS {
+        let file = match open(path) {
+            Ok(file) => file,
+            Err(e) if attempt < MARKER_LOCK_ATTEMPTS && marker_open_is_transient(&e, windows) => {
+                std::thread::sleep(MARKER_BUSY_DELAY);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         after_open(path);
         match file.try_lock() {
             Ok(()) => {}
@@ -422,13 +454,26 @@ pub(crate) fn release_session_marker(file: std::fs::File, path: &Path) -> std::i
     let emptied = file.set_len(0);
     #[cfg(windows)]
     drop(file);
-    let removed = match std::fs::remove_file(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        other => other,
-    };
+    let removed = std::fs::remove_file(path);
     #[cfg(not(windows))]
     drop(file);
-    emptied.and(removed)
+    marker_release_result(emptied, removed, cfg!(windows))
+}
+
+/// Wynik zwolnienia znacznika. Brak pliku to sukces. Windows (`10B.1g`, `R1-MED-01`): plik
+/// otwarty przez inną instancję (`ERROR_SHARING_VIOLATION`) należy już do niej, a jest pusty.
+/// Nieudane opróżnienie zawsze jest błędem: niepusty znacznik wygląda jak ślad awarii.
+fn marker_release_result(
+    emptied: std::io::Result<()>,
+    removed: std::io::Result<()>,
+    windows: bool,
+) -> std::io::Result<()> {
+    emptied?;
+    match removed {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) if windows && e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Ok(()),
+        other => other,
+    }
 }
 
 /// Wynik rozpoczęcia sesji.
@@ -456,7 +501,9 @@ impl SessionStart {
         if let Some(file) = self.lock_file {
             // Plik jest opróżniany pod blokadą przed usunięciem i zamknięciem uchwytu,
             // więc równoległy start nigdy nie uzna czystego wyjścia za awarię.
-            let _ = release_session_marker(file, &self.marker);
+            if let Err(e) = release_session_marker(file, &self.marker) {
+                log::warn!("cannot release the session marker: {e}");
+            }
         }
     }
 
@@ -986,6 +1033,113 @@ mod tests {
         }
     }
 
+    /// Prawdziwe otwarcie znacznika z `after_open` między otwarciem a blokadą.
+    #[cfg(unix)]
+    fn lock_raced(
+        path: &Path,
+        after_open: impl FnMut(&Path),
+    ) -> std::io::Result<Option<std::fs::File>> {
+        lock_session_marker_with(
+            path,
+            |path| marker_open_options().open(path),
+            false,
+            after_open,
+        )
+    }
+
+    /// `10B.1g` (`R1-MED-01`): przejściowe kody Windows przy otwarciu znacznika są ponawiane w
+    /// granicy liczby prób; inne błędy i te same numery na Uniksie kończą od razu.
+    #[test]
+    fn r1_med_01_transient_windows_open_errors_are_retried() {
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join(SESSION_MARKER_FILE);
+        let attempt = |codes: &[i32], windows: bool| {
+            let mut calls = 0;
+            let result = lock_session_marker_with(
+                &marker,
+                |path| {
+                    calls += 1;
+                    match codes.get(calls - 1) {
+                        Some(code) => Err(std::io::Error::from_raw_os_error(*code)),
+                        None => marker_open_options().open(path),
+                    }
+                },
+                windows,
+                |_| {},
+            );
+            (calls, result.map(|file| file.is_some()))
+        };
+        let (calls, owned) = attempt(&[32, 5, 32], true);
+        assert_eq!((calls, owned.unwrap()), (4, true));
+
+        let (calls, owned) = attempt(&[5; 20], true);
+        assert_eq!(calls, MARKER_LOCK_ATTEMPTS);
+        assert_eq!(owned.unwrap_err().raw_os_error(), Some(5));
+
+        for (codes, windows) in [([2], true), ([32], false), ([5], false)] {
+            let (calls, owned) = attempt(&codes, windows);
+            assert_eq!(calls, 1, "{codes:?} / windows {windows}");
+            assert_eq!(owned.unwrap_err().raw_os_error(), Some(codes[0]));
+        }
+    }
+
+    /// `10B.1g` (`R1-MED-01`): plik przejęty przez inną instancję to czyste zwolnienie tylko na
+    /// Windows; nieudane opróżnienie jest błędem także wtedy, gdy usunięcie się udało.
+    #[test]
+    fn r1_med_01_release_result_reports_only_real_failures() {
+        let os = |code| Err(std::io::Error::from_raw_os_error(code));
+        let missing = || Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        for windows in [false, true] {
+            assert!(marker_release_result(Ok(()), Ok(()), windows).is_ok());
+            assert!(marker_release_result(Ok(()), missing(), windows).is_ok());
+            assert!(marker_release_result(Ok(()), os(5), windows).is_err());
+            assert!(marker_release_result(os(112), Ok(()), windows).is_err());
+            assert!(marker_release_result(os(112), os(32), windows).is_err());
+        }
+        assert!(marker_release_result(Ok(()), os(32), true).is_ok());
+        assert!(marker_release_result(Ok(()), os(32), false).is_err());
+    }
+
+    /// `10B.1g` (`R1-MED-01`, Windows): znacznik otwarty na wyłączność przez krótki czas
+    /// (usuwanie, antywirus) jest blokowany po ponowieniu, a zwolnienie pliku otwartego już
+    /// przez inną instancję kończy się sukcesem i zostawia pusty znacznik.
+    #[cfg(windows)]
+    #[test]
+    fn r1_med_01_windows_marker_survives_a_sharing_violation() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join(SESSION_MARKER_FILE);
+        std::fs::write(&marker, b"").unwrap();
+        let exclusive = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&marker)
+            .unwrap();
+        assert_eq!(
+            marker_open_options()
+                .open(&marker)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION)
+        );
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(MARKER_BUSY_DELAY * 2);
+            drop(exclusive);
+        });
+        let file = lock_session_marker(&marker).unwrap().expect("owner");
+        closer.join().unwrap();
+
+        // Druga instancja otworzyła plik przed zwolnieniem i nie dostała jeszcze blokady.
+        let second = marker_open_options().open(&marker).unwrap();
+        assert!(second.try_lock().is_err());
+        release_session_marker(file, &marker).unwrap();
+        assert_eq!(std::fs::metadata(&marker).unwrap().len(), 0);
+        second.try_lock().unwrap();
+        release_session_marker(second, &marker).unwrap();
+        assert!(!marker.exists());
+    }
+
     /// `10B.1a` (`A-MED-02`, Unix): uchwyt otwarty tuż przed czystym wyjściem poprzedniego
     /// właściciela (opróżnienie, `unlink`, zwolnienie blokady) i nowy plik pod tą samą
     /// ścieżką — blokada odpiętego i-węzła nie może dać własności. Znacznik jest otwierany
@@ -997,7 +1151,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let marker = root.path().join(SESSION_MARKER_FILE);
         let mut swaps = 0;
-        let file = lock_session_marker_with(&marker, |path| {
+        let file = lock_raced(&marker, |path| {
             if swaps < 2 {
                 // Poprzedni właściciel kończy czysto (usuwa plik), trzecia instancja zakłada
                 // nowy znacznik — zanim ta instancja zdąży założyć blokadę.
@@ -1023,7 +1177,7 @@ mod tests {
 
         // Plik usunięty i niezałożony ponownie: otwarcie go odtwarza i blokuje nowy plik.
         let mut removed = false;
-        let file = lock_session_marker_with(&marker, |path| {
+        let file = lock_raced(&marker, |path| {
             if !removed {
                 std::fs::remove_file(path).unwrap();
                 removed = true;
@@ -1038,7 +1192,7 @@ mod tests {
 
         // Znacznik bez przerwy podmieniany: ograniczona liczba prób i błąd zamiast własności.
         drop(file);
-        let err = lock_session_marker_with(&marker, |path| {
+        let err = lock_raced(&marker, |path| {
             std::fs::remove_file(path).unwrap();
             std::fs::write(path, b"").unwrap();
         })

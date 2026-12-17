@@ -4,8 +4,9 @@
 //! Kółko myszy dla kontrolek, które same na nie reagują (cyfry VFO, mapa świata).
 //!
 //! Domyślnie kółko przewija kafelek. Kontrolka z tego modułu przejmuje je, gdy kursor stoi nad
-//! nią **na początku gestu**: do końca gestu nadrzędna `ScrollArea` nie dostaje żadnej delty,
-//! także wtedy, gdy kontrolka stoi już na granicy zakresu. Gest zaczęty nad kafelkiem pozostaje
+//! nią **na początku gestu**: do końca gestu nadrzędna `ScrollArea` nie dostaje delty pionowej,
+//! także wtedy, gdy kontrolka stoi już na granicy zakresu. Ruch poziomy (`Shift` + kółko,
+//! touchpad) zawsze przewija kafelek. Okno, które zasłoni kontrolkę, odbiera jej gest. Gest zaczęty nad kafelkiem pozostaje
 //! przewijaniem, więc cyfra VFO, która wjedzie pod kursor, nie przestroi radia.
 //!
 //! `ScrollArea` (egui 0.36) czyta wyłącznie `InputState::smooth_scroll_delta`, po narysowaniu
@@ -31,6 +32,10 @@ struct Gesture {
     started: u64,
     /// Czas ostatniego ruchu kółka.
     last_motion: f64,
+    /// Czy w tej klatce jest pionowy ruch kółka bez modyfikatorów.
+    turned: bool,
+    /// Czy ostatni ruch kółka był poziomy albo z modyfikatorem; delta `x` należy do kafelka.
+    sideways: bool,
     /// Kontrolka, która przejęła gest, i jej położenie. Brak oznacza przewijanie kafelka.
     owner: Option<(egui::Id, egui::Rect)>,
     /// Niepełny krok, w ząbkach.
@@ -43,9 +48,30 @@ impl Default for Gesture {
             pass: u64::MAX,
             started: u64::MAX,
             last_motion: f64::NEG_INFINITY,
+            turned: false,
+            sideways: false,
             owner: None,
             rest: 0.0,
         }
+    }
+}
+
+/// Pionowy ruch kółka w ząbkach; `None` dla innych zdarzeń, ruchu poziomego i kółka z `Ctrl`
+/// (zoom) lub `Shift` (poziom).
+fn vertical_notches(event: &egui::Event) -> Option<f32> {
+    match event {
+        egui::Event::MouseWheel {
+            unit,
+            delta,
+            modifiers,
+            ..
+        } if delta.y != 0.0 && !(modifiers.ctrl || modifiers.command || modifiers.shift) => {
+            Some(match unit {
+                egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => delta.y,
+                egui::MouseWheelUnit::Point => delta.y / POINTS_PER_STEP,
+            })
+        }
+        _ => None,
     }
 }
 
@@ -57,13 +83,15 @@ fn own_gesture(ui: &egui::Ui, id: egui::Id, response: &egui::Response) -> Option
     let mut gesture: Gesture = ctx.data_mut(|d| d.get_temp(key)).unwrap_or_default();
     if gesture.pass != pass {
         gesture.pass = pass;
-        let (now, turned, moving, pointer) = ui.input(|i| {
-            let turned = i
+        let (now, turned, sideways, moving, pointer) = ui.input(|i| {
+            let mut wheel = i
                 .events
                 .iter()
-                .any(|e| matches!(e, egui::Event::MouseWheel { .. }));
-            let moving = turned || i.smooth_scroll_delta != egui::Vec2::ZERO;
-            (i.time, turned, moving, i.pointer.latest_pos())
+                .filter(|e| matches!(e, egui::Event::MouseWheel { .. }));
+            let turned = wheel.clone().any(|e| vertical_notches(e).is_some());
+            let sideways = wheel.next_back().map(|e| vertical_notches(e).is_none());
+            let moving = turned || i.smooth_scroll_delta.y != 0.0;
+            (i.time, turned, sideways, moving, i.pointer.latest_pos())
         });
         // Kursor zszedł z kontrolki i kółko kręci się dalej: to już inny gest.
         let left_owner = gesture
@@ -76,8 +104,17 @@ fn own_gesture(ui: &egui::Ui, id: egui::Id, response: &egui::Response) -> Option
                 ..Gesture::default()
             };
         }
+        gesture.turned = turned;
+        gesture.sideways = sideways.unwrap_or(gesture.sideways);
         if moving {
             gesture.last_motion = now;
+        }
+    }
+    if gesture.turned && gesture.owner.is_some_and(|(owner, _)| owner == id) {
+        // Kursor jest w prostokącie kontrolki, ale zasłoniło ją okno: kółko należy do okna.
+        gesture.owner = response.hovered().then_some((id, response.rect));
+        if gesture.owner.is_none() {
+            gesture.rest = 0.0;
         }
     }
     if gesture.owner.is_none() && gesture.started == pass && response.hovered() {
@@ -90,18 +127,20 @@ fn own_gesture(ui: &egui::Ui, id: egui::Id, response: &egui::Response) -> Option
         .then_some(gesture)
 }
 
-/// Zabiera deltę kółka z tej klatki, aby żadna nadrzędna `ScrollArea` jej nie użyła.
-fn take_scroll(ui: &egui::Ui) -> egui::Vec2 {
-    ui.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta))
+/// Zabiera pionową deltę kółka z tej klatki, aby żadna nadrzędna `ScrollArea` jej nie użyła.
+/// Dryf `x` gestu pionowego też znika; delta gestu poziomego zostaje dla kafelka.
+fn take_scroll(ui: &egui::Ui, gesture: &Gesture) -> f32 {
+    ui.input_mut(|i| {
+        if !gesture.sideways {
+            i.smooth_scroll_delta.x = 0.0;
+        }
+        std::mem::take(&mut i.smooth_scroll_delta.y)
+    })
 }
 
 /// Płynne przewijanie w pionie (w punktach) przejęte przez kontrolkę, np. zoom mapy.
 pub fn smooth_scroll(ui: &egui::Ui, id: egui::Id, response: &egui::Response) -> f32 {
-    if own_gesture(ui, id, response).is_some() {
-        take_scroll(ui).y
-    } else {
-        0.0
-    }
+    own_gesture(ui, id, response).map_or(0.0, |gesture| take_scroll(ui, &gesture))
 }
 
 /// Kroki przejęte przez kontrolkę: jeden ząbek kółka to dokładnie jeden krok, niezależnie od
@@ -111,38 +150,27 @@ pub fn steps(ui: &egui::Ui, id: egui::Id, response: &egui::Response) -> i64 {
     let Some(mut gesture) = own_gesture(ui, id, response) else {
         return 0;
     };
-    take_scroll(ui);
-    let notches: f32 = ui.input(|i| {
-        i.events
-            .iter()
-            .filter_map(|event| match event {
-                egui::Event::MouseWheel {
-                    unit,
-                    delta,
-                    modifiers,
-                    ..
-                } if !(modifiers.ctrl || modifiers.command || modifiers.shift) => {
-                    Some(match unit {
-                        egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => delta.y,
-                        egui::MouseWheelUnit::Point => delta.y / POINTS_PER_STEP,
-                    })
-                }
-                _ => None,
-            })
-            .sum()
-    });
-    if notches == 0.0 {
+    take_scroll(ui, &gesture);
+    let notches: f32 = ui.input(|i| i.events.iter().filter_map(vertical_notches).sum());
+    let whole = whole_steps(&mut gesture.rest, notches);
+    let key = egui::Id::new(("wheel_gesture", ui.ctx().viewport_id()));
+    ui.data_mut(|d| d.insert_temp(key, gesture));
+    whole
+}
+
+/// Całe kroki z reszty poprzednich klatek i ząbków tej klatki; nowa reszta zostaje w `rest`.
+/// Uszkodzona delta (`NaN`, nieskończoność) nie daje kroku i nie zmienia reszty.
+fn whole_steps(rest: &mut f32, notches: f32) -> i64 {
+    if !notches.is_finite() || notches == 0.0 {
         return 0;
     }
     // Zmiana kierunku zaczyna liczenie od nowa, żeby reszta nie zjadła pierwszego kroku.
-    if gesture.rest * notches < 0.0 {
-        gesture.rest = 0.0;
+    if *rest * notches < 0.0 {
+        *rest = 0.0;
     }
-    let total = gesture.rest + notches;
+    let total = *rest + notches;
     let whole = (total + ROUNDING.copysign(total)).trunc();
-    gesture.rest = total - whole;
-    let key = egui::Id::new(("wheel_gesture", ui.ctx().viewport_id()));
-    ui.data_mut(|d| d.insert_temp(key, gesture));
+    *rest = total - whole;
     whole as i64
 }
 
@@ -167,6 +195,11 @@ mod tests {
         use_smooth: bool,
         /// Położenie kontrolki w zawartości.
         knob_y: f32,
+        /// Przewijanie kafelka w poziomie; zawartość jest wtedy szersza od kafelka.
+        wide: bool,
+        offset_x: f32,
+        /// Okno zasłaniające kontrolkę.
+        covered: bool,
     }
 
     impl Bench {
@@ -179,6 +212,9 @@ mod tests {
                 offset: 0.0,
                 use_smooth: false,
                 knob_y: KNOB.min.y,
+                wide: false,
+                offset_x: 0.0,
+                covered: false,
             };
             bench.frame(vec![]);
             bench.frame(vec![]);
@@ -198,11 +234,20 @@ mod tests {
             };
             let ctx = self.ctx.clone();
             let mut output = ctx.run_ui(input, |ui| {
-                let area = egui::ScrollArea::vertical()
+                if self.covered {
+                    egui::Area::new(egui::Id::new("cover"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(pos2(0.0, 0.0))
+                        .show(ui.ctx(), |ui| {
+                            ui.allocate_response(vec2(100.0, 100.0), egui::Sense::click())
+                        });
+                }
+                let area = egui::ScrollArea::new([self.wide, true])
                     .auto_shrink(false)
                     .show(ui, |ui| {
                         let origin = ui.min_rect().min;
-                        ui.allocate_space(vec2(150.0, 1000.0));
+                        let width = if self.wide { 1000.0 } else { 150.0 };
+                        ui.allocate_space(vec2(width, 1000.0));
                         let rect = egui::Rect::from_min_size(
                             origin + vec2(KNOB.min.x, self.knob_y),
                             KNOB.size(),
@@ -219,6 +264,7 @@ mod tests {
                         }
                     });
                 self.offset = area.state.offset.y;
+                self.offset_x = area.state.offset.x;
             });
             output.textures_delta.clear();
         }
@@ -374,6 +420,89 @@ mod tests {
             bench.idle(1.0);
         }
         assert_eq!(bench.steps, [] as [i64; 0]);
+    }
+
+    /// `10B.1g` (`R1-LOW-01`): `Shift` + kółko i gest poziomy nad cyfrą przewijają kafelek w
+    /// poziomie (także w trakcie gestu strojenia), a następny zwykły ząbek od razu stroi.
+    #[test]
+    fn horizontal_scrolling_over_the_control_moves_the_tile() {
+        let shift = Event::MouseWheel {
+            unit: MouseWheelUnit::Line,
+            delta: vec2(0.0, -1.0),
+            phase: TouchPhase::Move,
+            modifiers: Modifiers::SHIFT,
+        };
+        let sideways = Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: vec2(-40.0, 0.0),
+            phase: TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        };
+        for event in [shift, sideways] {
+            for tuning_first in [false, true] {
+                let mut bench = Bench::new();
+                bench.wide = true;
+                bench.point_at(OVER_KNOB);
+                if tuning_first {
+                    bench.frame(vec![wheel(MouseWheelUnit::Line, 1.0)]);
+                    bench.idle(0.2);
+                    assert_eq!(bench.steps, [1]);
+                    assert_eq!(bench.offset_x, 0.0);
+                    bench.steps.clear();
+                }
+                // Kontrolka leży w zawartości, więc mały gest nie zsuwa jej spod kursora.
+                for _ in 0..3 {
+                    bench.frame(vec![event.clone()]);
+                }
+                bench.idle(0.2);
+                assert!(bench.offset_x > 100.0, "{event:?}: {}", bench.offset_x);
+                assert_eq!(bench.offset, 0.0);
+                assert_eq!(bench.steps, [] as [i64; 0]);
+            }
+        }
+        // Pionowy ząbek tuż po ruchu w poziomie zaczyna gest kontrolki.
+        let mut bench = Bench::new();
+        bench.point_at(OVER_KNOB);
+        bench.frame(vec![Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: vec2(1.0, 0.0),
+            phase: TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        }]);
+        bench.frame(vec![wheel(MouseWheelUnit::Line, 1.0)]);
+        assert_eq!(bench.steps, [1]);
+    }
+
+    /// `10B.1g` (`R1-LOW-01`): okno, które zasłoniło cyfrę w trakcie gestu, odbiera jej kółko.
+    #[test]
+    fn a_covered_control_gives_up_the_gesture() {
+        for use_smooth in [false, true] {
+            let mut bench = Bench::new();
+            bench.use_smooth = use_smooth;
+            bench.point_at(OVER_KNOB);
+            bench.frame(vec![wheel(MouseWheelUnit::Line, 1.0)]);
+            bench.covered = true;
+            bench.frame(vec![]);
+            bench.frame(vec![]);
+            bench.steps.clear();
+            let smooth = bench.smooth;
+            bench.frame(vec![wheel(MouseWheelUnit::Line, 1.0)]);
+            bench.frame(vec![wheel(MouseWheelUnit::Line, 1.0)]);
+            assert_eq!(bench.steps, [] as [i64; 0], "the radio under the window");
+            assert_eq!(bench.smooth, smooth, "the map under the window");
+        }
+    }
+
+    /// `10B.1g` (`R1-LOW-01`): uszkodzona delta nie stroi i nie psuje reszty gestu. Sama
+    /// funkcja, bo egui w trybie debug przerywa pracę na `NaN`.
+    #[test]
+    fn a_non_finite_delta_is_ignored() {
+        let mut rest = 0.5;
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(whole_steps(&mut rest, bad), 0, "{bad}");
+            assert_eq!(rest, 0.5, "{bad}");
+        }
+        assert_eq!(whole_steps(&mut rest, 0.5), 1);
     }
 
     /// Płynny wariant oddaje całe przewinięcie (40 punktów na ząbek), a kafelek stoi.

@@ -747,11 +747,10 @@ pub fn canonical_qso_sort_key(qso: &QsoRecord) -> (String, String, Option<i64>) 
 
 /// Czysta funkcja generująca tekst raportu Cabrillo 3.0 z pełną walidacją kategorii, znaczników czasu i raportów RST.
 pub fn build(input: &CabrilloInput) -> Result<String, ContestError> {
+    // `10B.1g` (`R2-03`): sprawdzana jest surowa nazwa, a zapisywana przycięta.
+    check_header_text("CONTEST", input.contest_name, false)?;
     let contest_name = input.contest_name.trim();
-    if contest_name.is_empty()
-        || contest_name.len() > 64
-        || contest_name.chars().any(char::is_control)
-    {
+    if contest_name.is_empty() || contest_name.len() > 64 {
         return Err(ContestError::UnsupportedContestCategory(format!(
             "CONTEST: {contest_name}"
         )));
@@ -792,7 +791,7 @@ pub fn build(input: &CabrilloInput) -> Result<String, ContestError> {
 
     let mut out = String::new();
     out.push_str("START-OF-LOG: 3.0\n");
-    let _ = writeln!(out, "CONTEST: {}", input.contest_name);
+    let _ = writeln!(out, "CONTEST: {contest_name}");
     let _ = writeln!(out, "CALLSIGN: {}", input.callsign);
     let _ = writeln!(out, "CATEGORY-OPERATOR: {}", op_category.as_str());
     let _ = writeln!(out, "CATEGORY-TRANSMITTER: {}", tx_category.as_str());
@@ -801,7 +800,7 @@ pub fn build(input: &CabrilloInput) -> Result<String, ContestError> {
     out.push_str("CATEGORY-MODE: MIXED\n");
     out.push_str("CATEGORY-STATION: FIXED\n");
     // CLAIMED-SCORE tylko dla zweryfikowanych regulaminów (D12).
-    if crate::core::contest_rules::score_rule_verified(input.contest_name) {
+    if crate::core::contest_rules::score_rule_verified(contest_name) {
         let _ = writeln!(out, "CLAIMED-SCORE: {}", input.claimed_score);
     }
     let _ = writeln!(out, "OPERATORS: {}", input.callsign);
@@ -903,12 +902,13 @@ pub fn build_contest_log(log: &CabrilloLog) -> Result<String, ContestError> {
     let operator = CabrilloOperatorCategory::parse(&c.operator).ok_or_else(|| {
         ContestError::UnsupportedContestCategory(format!("CATEGORY-OPERATOR: {}", c.operator))
     })?;
-    if (operator, transmitter)
-        == (
+    if matches!(
+        (operator, transmitter),
+        (
             CabrilloOperatorCategory::SingleOp,
-            CabrilloTransmitterCategory::Two,
+            CabrilloTransmitterCategory::Two | CabrilloTransmitterCategory::Unlimited,
         )
-    {
+    ) {
         return Err(ContestError::UnsupportedContestCategory(format!(
             "CATEGORY-TRANSMITTER: {} contradicts CATEGORY-OPERATOR: {}",
             c.transmitter, c.operator
@@ -2447,6 +2447,23 @@ mod tests {
         assert!(build_contest_log(&CabrilloLog { qsos: &his, ..base }).is_err());
     }
 
+    /// `10B.1g` (`R2-03`): nowa linia na brzegu nazwy zawodów nie przechodzi do `CONTEST:`,
+    /// a spacje z brzegów nie trafiają do pliku.
+    #[test]
+    fn r2_03_contest_name_cannot_inject_a_header_line() {
+        let qsos = vec![sample_qso("K1ABC", "20m", "CW", "599", "599")];
+        let with_name = |contest_name| CabrilloInput {
+            contest_name,
+            ..c_06_input(&qsos, "SP6INA", "Mariusz")
+        };
+        for name in ["\nCQ-WW-CW", "CQ-WW-CW\r\n", "CQ-WW-CW\t", "CQ\nWW"] {
+            assert!(build(&with_name(name)).is_err(), "{name:?}");
+        }
+        let text = build(&with_name("  CQ-WW-CW ")).unwrap();
+        assert!(text.contains("\nCONTEST: CQ-WW-CW\n"), "{text}");
+        assert_eq!(text, build(&with_name("CQ-WW-CW")).unwrap());
+    }
+
     /// `10B.1a` (`C-08`): numer 0 i nienumeryczny `stx_string` są odrzucane przez
     /// `validate_cqwpx_serial_policy` (wcześniej: 0 przechodził, tekst był cicho pomijany).
     #[test]
@@ -2480,7 +2497,7 @@ mod tests {
     }
 
     /// `10B.1a` (`C-09`): `CATEGORY-TRANSMITTER` ściśle według WWROF (bez aliasów `SINGLE`,
-    /// `MULTI-TWO`, `MULTI-MULTI`) i bez sprzecznej pary `SINGLE-OP` + `TWO`.
+    /// `MULTI-TWO`, `MULTI-MULTI`) i bez sprzecznej pary `SINGLE-OP` + `TWO` / `UNLIMITED`.
     #[test]
     fn c_09_transmitter_category_is_strict_and_consistent() {
         let qsos = vec![s7_session_qso("K1ABC", "120000", "001", Some("015"))];
@@ -2502,9 +2519,13 @@ mod tests {
         }
         let mut categories = crate::core::contest_session::CabrilloCategories::default();
         categories.operator = "SINGLE-OP".to_string();
+        // `10B.1g` (`F-MED-23`): także `UNLIMITED`.
+        for transmitter in ["TWO", "UNLIMITED"] {
+            categories.transmitter = transmitter.to_string();
+            let err = build_contest_log(&s7_log(&qsos, &categories, &address)).unwrap_err();
+            assert!(err.to_string().contains("contradicts"), "{err}");
+        }
         categories.transmitter = "TWO".to_string();
-        let err = build_contest_log(&s7_log(&qsos, &categories, &address)).unwrap_err();
-        assert!(err.to_string().contains("contradicts"), "{err}");
         let mut qsos_tx = qsos.clone();
         qsos_tx[0].tx_id = Some(0);
         categories.operator = "MULTI-OP".to_string();

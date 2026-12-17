@@ -331,3 +331,72 @@ fn c_03_dns_names_are_redacted_case_insensitively_and_after_a_config_change() {
         "{report}"
     );
 }
+
+/// `10B.1g` (`R2-01`): publiczny adres przed `:<słowo z liter a-f>` i `:port:<słowo>` oraz
+/// adres IPv6 po etykiecie z dwukropkiem (`peer:::ffff:…`) nie wyciekają; ścieżki w stylu Rust
+/// (`RigError::Connect`) i adresy widoczne zostają bez zmian.
+#[test]
+fn r2_01_addresses_followed_by_words_or_after_a_triple_colon_are_redacted() {
+    for (text, expected) in [
+        (
+            "203.0.113.5:connection refused",
+            "[HOST]:connection refused",
+        ),
+        ("203.0.113.5:failed", "[HOST]:failed"),
+        ("203.0.113.5:eof", "[HOST]:eof"),
+        ("203.0.113.5:4532:eof", "[HOST]:4532:eof"),
+        ("203.0.113.5:4532:dead:", "[HOST]:4532:dead:"),
+        ("203.0.113.5.Disconnected", "[HOST].Disconnected"),
+        ("203.0.113.5abc", "[HOST]abc"),
+        ("peer:203.0.113.5:closed", "peer:[HOST]:closed"),
+        ("peer:::ffff:203.0.113.5", "peer:[HOST]"),
+        ("host:::ffff:8.8.8.8:4992", "host:[HOST]:4992"),
+        ("host:::ffff:8.8.8.8:4992:eof", "host:[HOST]:4992:eof"),
+        ("peer:::ffff:192.168.1.5", "peer:::ffff:192.168.1.5"),
+        (
+            "2001:db8:1:2:3:4:5:6:connection refused",
+            "[HOST]:connection refused",
+        ),
+        ("2001:db8::1:failed to connect", "[HOST]:failed to connect"),
+        ("2001:db8::beefy", "[HOST]beefy"),
+        // Nie adresy.
+        ("RigError::Connect", "RigError::Connect"),
+        (
+            "core::db::error Bad::Connect",
+            "core::db::error Bad::Connect",
+        ),
+        ("10.0.0.5:connection refused", "10.0.0.5:connection refused"),
+        ("localhost ::1 19:23:57.123", "localhost ::1 19:23:57.123"),
+        (
+            "mac 00:1c:2d:3e:4f:5a 14.074000",
+            "mac 00:1c:2d:3e:4f:5a 14.074000",
+        ),
+    ] {
+        assert_eq!(redact_ip_addresses(text), expected, "{text:?}");
+    }
+    // Długi ciąg znaków adresowych: praca liniowa, treść bez zmian.
+    let long = "ab:".repeat(100_000);
+    assert_eq!(redact_ip_addresses(&long), long);
+}
+
+/// `10B.1g` (`R2-02`): nazwa z kropką końcową DNS (`fqdn.:port`) i host z taką kropką w
+/// konfiguracji są redagowane jak bez kropki.
+#[test]
+fn r2_02_dns_root_dot_is_redacted() {
+    assert_eq!(
+        redact_dns_names("dial radio.example.com.:4532 refused"),
+        "dial [HOST]:4532 refused"
+    );
+    assert_eq!(
+        redact_dns_names("ws://radio.example.com.:4532/ and ws://shack.example.com."),
+        "ws://[HOST]:4532/ and ws://[HOST]."
+    );
+    assert_eq!(redact_dns_names("file log.txt.:3"), "file log.txt.:3");
+    let out = redact_report(
+        "cannot resolve myshack (no route)",
+        &redactor(),
+        &["MyShack.".to_string()],
+    );
+    assert_eq!(out, "cannot resolve [HOST] (no route)");
+    assert!(host_is_visible("localhost."));
+}
