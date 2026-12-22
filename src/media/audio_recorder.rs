@@ -143,6 +143,19 @@ mod process {
     pub(super) struct Recording {
         child: Child,
         temp: PathBuf,
+        /// Zakończone przez [`Self::save`] albo [`Self::discard`].
+        done: bool,
+    }
+
+    /// `10B.1j` (`R3-MED-05`): nagranie porzucone bez `save`/`discard` (zamknięcie programu,
+    /// panika) kończy program nagrywający, odbiera go i usuwa niedokończony plik.
+    impl Drop for Recording {
+        fn drop(&mut self) {
+            if !self.done {
+                finish(&mut self.child);
+                let _ = std::fs::remove_file(&self.temp);
+            }
+        }
     }
 
     impl Recording {
@@ -153,7 +166,11 @@ mod process {
             let temp = reserve_temp_file(dir)
                 .map_err(|e| io_error("Nie udało się utworzyć pliku nagrania", &e))?;
             match spawn_first(programs, &temp) {
-                Ok(child) => Ok(Self { child, temp }),
+                Ok(child) => Ok(Self {
+                    child,
+                    temp,
+                    done: false,
+                }),
                 Err(e) => {
                     let _ = std::fs::remove_file(&temp);
                     Err(io_error("Nie udało się uruchomić nagrywania", &e))
@@ -164,6 +181,8 @@ mod process {
         /// Kończy nagranie i przenosi je pod `output`. Brak pliku albo próbek to błąd.
         pub(super) fn save(mut self, output: &Path) -> Result<(), AudioRecorderError> {
             finish(&mut self.child);
+            // Od tej chwili plik należy do zapisu: nieudane przeniesienie go zachowuje.
+            self.done = true;
             let recorded = std::fs::symlink_metadata(&self.temp)
                 .is_ok_and(|meta| meta.is_file() && meta.len() > EMPTY_WAV_LEN);
             if !recorded {
@@ -185,8 +204,29 @@ mod process {
 
         pub(super) fn discard(mut self) {
             finish(&mut self.child);
+            self.done = true;
             let _ = std::fs::remove_file(&self.temp);
         }
+    }
+
+    /// Rozpoczyna nagrywanie w `slot`, jeśli żadne nie trwa. `10B.1j` (`R3-MED-05`): blokada
+    /// obejmuje sprawdzenie i uruchomienie programu, więc równoległe „Nagraj” nie startuje
+    /// drugiego procesu ani nie nadpisuje uchwytu pierwszego.
+    pub(super) fn start_recording_into(
+        slot: &Mutex<Option<Recording>>,
+        active: &AtomicBool,
+        dir: &Path,
+        programs: &[(&str, &[&str])],
+    ) -> Result<(), AudioRecorderError> {
+        let mut slot = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_some() {
+            return Ok(());
+        }
+        *slot = Some(Recording::start(dir, programs)?);
+        active.store(true, Ordering::SeqCst);
+        Ok(())
     }
 
     /// Atomowe przeniesienie; między systemami plików przez kopię obok celu.
@@ -229,10 +269,12 @@ mod process {
             path: &Path,
             programs: &[(&str, &[&str])],
         ) -> Result<(), AudioRecorderError> {
-            self.stop();
+            // `10B.1j` (`R3-MED-05`): zatrzymanie poprzedniego i uruchomienie nowego pod jedną
+            // blokadą — równoległe odtwarzanie nie nadpisze uchwytu bez `kill`/`wait`.
+            let mut current = self.lock();
+            Self::stop_locked(&mut current, self.playing);
             let child = spawn_first(programs, path)
                 .map_err(|e| io_error("Nie udało się uruchomić odtwarzacza audio", &e))?;
-            let mut current = self.lock();
             current.0 += 1;
             current.1 = Some(child);
             let generation = current.0;
@@ -260,13 +302,16 @@ mod process {
         }
 
         pub(super) fn stop(&self) {
-            let mut current = self.lock();
+            Self::stop_locked(&mut self.lock(), self.playing);
+        }
+
+        fn stop_locked(current: &mut (u64, Option<Child>), playing: &AtomicBool) {
             current.0 += 1;
             if let Some(mut child) = current.1.take() {
                 let _ = child.kill();
                 let _ = child.wait();
             }
-            self.playing.store(false, Ordering::SeqCst);
+            playing.store(false, Ordering::SeqCst);
         }
     }
 
@@ -399,6 +444,119 @@ mod process {
             assert!(!PLAYING.load(Ordering::SeqCst));
             assert!(PLAYER.lock().1.is_none());
         }
+
+        /// Numery procesów zapisane przez skrypty testowe (`echo $$ >> plik`).
+        fn pids(file: &Path) -> Vec<u32> {
+            std::fs::read_to_string(file)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| line.trim().parse().ok())
+                .collect()
+        }
+
+        /// Czy proces wciąż istnieje (także jako zombie, czyli nieodebrany).
+        fn alive(pid: u32) -> bool {
+            Path::new(&format!("/proc/{pid}")).exists()
+        }
+
+        /// `10B.1j` (`R3-MED-05`): porzucone nagranie (np. przy zamknięciu programu) kończy
+        /// program nagrywający, odbiera go i usuwa niedokończony plik.
+        #[test]
+        fn r3_med_05_dropped_recording_stops_the_recorder_and_removes_the_file() {
+            let root = tempfile::tempdir().unwrap();
+            let pid_file = root.path().join("pids");
+            let script = format!(
+                "echo $$ >> '{}'; printf 'RIFF' > \"$0\"; while :; do sleep 0.02; done",
+                pid_file.display()
+            );
+            let recording = Recording::start(root.path(), &[("sh", &["-c", &script])]).unwrap();
+            let temp = recording.temp.clone();
+            wait_for("the recorder starts", || pids(&pid_file).len() == 1);
+            drop(recording);
+            let pid = pids(&pid_file)[0];
+            assert!(!alive(pid), "the recorder {pid} was left behind");
+            assert!(!temp.exists(), "the unfinished file was left behind");
+        }
+
+        /// `10B.1j` (`R3-MED-05`): równoległe odtwarzania nie gubią procesu odtwarzacza — po
+        /// `stop()` nie zostaje żaden.
+        #[test]
+        fn r3_med_05_parallel_playback_leaves_no_player_behind() {
+            static PLAYING: AtomicBool = AtomicBool::new(false);
+            static PLAYER: Player = Player::new(&PLAYING);
+            let root = tempfile::tempdir().unwrap();
+            let pid_file = root.path().join("pids");
+            let script = format!("echo $$ >> '{}'; exec sleep 30", pid_file.display());
+            let script: &'static str = Box::leak(script.into_boxed_str());
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    let barrier = std::sync::Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        for _ in 0..4 {
+                            PLAYER
+                                .play(Path::new("x.wav"), &[("sh", &["-c", script])])
+                                .unwrap();
+                        }
+                    })
+                })
+                .collect();
+            for thread in threads {
+                thread.join().unwrap();
+            }
+            // Ostatni (bieżący) odtwarzacz zdąży zapisać numer, zanim `stop()` go zakończy.
+            wait_for("the current player starts", || !pids(&pid_file).is_empty());
+            PLAYER.stop();
+            // Odtwarzacz zabity przed `echo` nie zapisze numeru; zgubiony zdąży go zapisać.
+            std::thread::sleep(Duration::from_millis(500));
+            let left: Vec<u32> = pids(&pid_file).into_iter().filter(|p| alive(*p)).collect();
+            for pid in &left {
+                let _ = std::process::Command::new("kill")
+                    .arg(pid.to_string())
+                    .status();
+            }
+            assert_eq!(left, [] as [u32; 0], "players left behind");
+        }
+
+        /// `10B.1j` (`R3-MED-05`): równoległe „Nagraj” uruchamia dokładnie jeden program
+        /// nagrywający.
+        #[test]
+        fn r3_med_05_parallel_starts_run_one_recorder() {
+            static SLOT: Mutex<Option<Recording>> = Mutex::new(None);
+            static ACTIVE: AtomicBool = AtomicBool::new(false);
+            let root = tempfile::tempdir().unwrap();
+            let pid_file = root.path().join("pids");
+            let script = format!("echo $$ >> '{}'; exec sleep 30", pid_file.display());
+            let script: &'static str = Box::leak(script.into_boxed_str());
+            let dir: &'static Path = Box::leak(root.path().to_path_buf().into_boxed_path());
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    let barrier = std::sync::Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        start_recording_into(&SLOT, &ACTIVE, dir, &[("sh", &["-c", script])])
+                            .unwrap();
+                    })
+                })
+                .collect();
+            for thread in threads {
+                thread.join().unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            let started = pids(&pid_file);
+            if let Some(recording) = SLOT.lock().unwrap().take() {
+                recording.discard();
+            }
+            for pid in started.iter().filter(|p| alive(**p)) {
+                let _ = std::process::Command::new("kill")
+                    .arg(pid.to_string())
+                    .status();
+            }
+            assert_eq!(started.len(), 1, "recorders started: {started:?}");
+            assert!(ACTIVE.load(Ordering::SeqCst));
+        }
     }
 }
 
@@ -459,19 +617,16 @@ impl AudioRecorder {
 
         #[cfg(not(target_os = "windows"))]
         {
-            let recording = process::Recording::start(
+            process::start_recording_into(
+                &RECORDING,
+                &IS_RECORDING,
                 dir,
                 &[
                     ("arecord", &["-q", "-f", "cd", "-t", "wav"]),
                     ("pw-record", &[]),
                 ],
             )
-            .inspect_err(|e| log::warn!("audio recording is not available: {e}"))?;
-            *RECORDING
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(recording);
-            IS_RECORDING.store(true, Ordering::SeqCst);
-            Ok(())
+            .inspect_err(|e| log::warn!("audio recording is not available: {e}"))
         }
     }
 

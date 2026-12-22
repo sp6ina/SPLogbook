@@ -389,6 +389,9 @@ impl FlexRadioBackend {
         self.xmit_unreleased = true;
         self.xmit_command_responded = false;
         self.interlock_received_after_xmit = false;
+        // `10B.1j` (`R3-HIGH-01`): od wysłania `xmit 1` dawny odczyt RX nie jest aktualny —
+        // także gdy wywołujący anuluje oczekiwanie, zanim radio odpowie.
+        self.confirmed_ptt_state = FlexConfirmedPttState::Unknown;
 
         let seq = match self.send_command_tracked("xmit 1").await {
             Ok(s) => s,
@@ -401,7 +404,7 @@ impl FlexRadioBackend {
         };
         self.last_xmit_seq = Some(seq);
 
-        let timeout = self.config.write_timeout;
+        let timeout = ptt_confirm_timeout(&self.config);
         let start = tokio::time::Instant::now();
 
         while start.elapsed() < timeout {
@@ -513,13 +516,15 @@ impl FlexRadioBackend {
         self.ptt_request_pending = false;
         self.xmit_unreleased = true;
         self.xmit_command_responded = false;
+        // `10B.1j` (`R3-HIGH-01`): stan nieznany do potwierdzenia RX, także po anulowaniu.
+        self.confirmed_ptt_state = FlexConfirmedPttState::Unknown;
 
         let seq = self
             .send_command_tracked("xmit 0")
             .await
             .map_err(|e| e.to_rig_error(endpoint))?;
 
-        let timeout = self.config.write_timeout;
+        let timeout = ptt_confirm_timeout(&self.config);
         let start = tokio::time::Instant::now();
         let mut ack_received = false;
 
@@ -551,6 +556,17 @@ impl FlexRadioBackend {
                     FlexInboundMessage::Response(resp) => {
                         self.pending_registry.complete(resp.seq);
                         if resp.seq == seq {
+                            // `10B.1j` (`R3-MED-01`): odrzucone `xmit 0` nie zwalnia nadajnika.
+                            if !resp.is_success() {
+                                self.confirmed_ptt_state = FlexConfirmedPttState::Unknown;
+                                self.ptt_initiated_by_this_session = false;
+                                return Err(RigError::Protocol {
+                                    detail: format!(
+                                        "xmit 0 rejected with code {}: {}",
+                                        resp.code, resp.message
+                                    ),
+                                });
+                            }
                             ack_received = true;
                         }
                     }
@@ -641,6 +657,15 @@ impl FlexRadioBackend {
         Err(FlexProtocolError::Timeout {
             operation: "wait_for_response",
         })
+    }
+
+    /// Czy zakończenie sesji (rozłączenie albo porzucenie backendu) ma wysłać `xmit 0`:
+    /// nadawanie zainicjowane przez tę sesję, `xmit 1` w toku albo `xmit 0` bez
+    /// potwierdzenia — nigdy, gdy nadaje inny klient (`F-HIGH-03`, `R3-MED-01`).
+    fn needs_release(&self) -> bool {
+        self.ptt_initiated_by_this_session
+            || self.ptt_request_pending
+            || (self.xmit_unreleased && !self.foreign_client_transmits())
     }
 
     /// Czy nadaje inny klient SmartSDR (znany uchwyt różny od uchwytu tej sesji).
@@ -889,11 +914,23 @@ impl FlexRadioBackend {
     }
 }
 
+/// Najdłuższe oczekiwanie na potwierdzenie `xmit 1` / `xmit 0` (`10B.1j`, `R3-HIGH-01`).
+///
+/// Hub i runtime anulują polecenie po 1500 ms. Ścieżka porażki — opróżnienie wejścia
+/// (≥ 5 ms), to oczekiwanie i awaryjne `xmit 0` (do 300 ms) — musi zmieścić się przed tym
+/// terminem, inaczej anulowanie przerywa ją przed zwolnieniem nadajnika.
+const PTT_CONFIRM_TIMEOUT: Duration = Duration::from_millis(1100);
+
+/// Czas oczekiwania na potwierdzenie `xmit`: `write_timeout`, ale nie dłużej niż
+/// [`PTT_CONFIRM_TIMEOUT`].
+fn ptt_confirm_timeout(config: &FlexRadioConfig) -> Duration {
+    config.write_timeout.min(PTT_CONFIRM_TIMEOUT)
+}
+
 impl Drop for FlexRadioBackend {
     fn drop(&mut self) {
-        if self.ptt_initiated_by_this_session
-            && self.confirmed_ptt_state == FlexConfirmedPttState::Tx
-        {
+        // `10B.1j` (`R3-MED-01`): ten sam warunek co w `disconnect()`.
+        if self.needs_release() {
             self.ptt_initiated_by_this_session = false;
             self.confirmed_ptt_state = FlexConfirmedPttState::Unknown;
             if let Some(mut conn) = self.connection.take() {
@@ -1530,9 +1567,7 @@ impl RigBackend for FlexRadioBackend {
             // także bez potwierdzonego stanu Tx, bo komenda mogła dotrzeć, a odpowiedź zaginąć.
             // Także po `xmit 0` bez potwierdzenia (`10B.1g`, `F-HIGH-03`).
             // Nigdy nie wyłączamy nadawania należącego do innego klienta.
-            let release = self.ptt_initiated_by_this_session
-                || self.ptt_request_pending
-                || (self.xmit_unreleased && !self.foreign_client_transmits());
+            let release = self.needs_release();
             if let Some(conn) = self.connection.as_mut().filter(|_| release) {
                 let cmd = FlexCommand::new(self.seq_allocator.next_seq(), "xmit 0");
                 let _ =
@@ -5505,5 +5540,191 @@ mod tests {
             let releases = sent.iter().filter(|cmd| *cmd == "xmit 0").count();
             assert_eq!(releases, if foreign { 1 } else { 2 }, "foreign: {foreign}");
         }
+    }
+
+    /// Atrapa radia odpowiadająca na polecenia według `reply(seq, polecenie)`; `None` = cisza.
+    /// Po uzgodnieniu wysyła `interlock state=READY`. Zwraca port, zapis poleceń i zadanie.
+    async fn r3_scripted_radio(
+        reply: fn(&str, &str) -> Option<String>,
+    ) -> (u16, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+        let (listener, port) = setup_mock_flex_radio().await;
+        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = Arc::clone(&recorded);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket
+                .write_all(b"V3.7.4\nH0123ABCD\nS0123ABCD|interlock state=READY\n")
+                .await
+                .unwrap();
+            let (reader, mut writer) = socket.split();
+            let mut lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(reader));
+            while let Ok(Some(line)) = lines.next_line().await {
+                let (seq, cmd) = line.trim_start_matches('C').split_once('|').unwrap();
+                log.lock().await.push(cmd.to_string());
+                let answer = match cmd {
+                    "info" => Some(format!("R{seq}|0|model=FLEX-6600\n")),
+                    _ => reply(seq, cmd),
+                };
+                if let Some(answer) = answer
+                    && writer.write_all(answer.as_bytes()).await.is_err()
+                {
+                    break;
+                }
+            }
+        });
+        (port, recorded, server)
+    }
+
+    fn r3_config(port: u16, write_timeout: Duration) -> FlexRadioConfig {
+        FlexRadioConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            write_timeout,
+            read_timeout: Duration::from_millis(50),
+            ..Default::default()
+        }
+    }
+
+    /// Ustala odczyt RX z radia (status `READY` po uzgodnieniu).
+    async fn r3_fresh_rx(backend: &mut FlexRadioBackend) {
+        for _ in 0..40 {
+            backend.process_status_message(&interlock("READY", None));
+            if backend.ptt_reading_fresh() && !backend.build_rig_state().ptt {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("no fresh RX reading");
+    }
+
+    /// `10B.1j` (`R3-HIGH-01`): przerwane (anulowane przez wywołującego) `xmit 1` / `xmit 0`
+    /// nie zostawia starego odczytu RX jako świeżego — stan jest nieznany, dopóki radio nie
+    /// potwierdzi RX.
+    #[tokio::test]
+    async fn r3_high_01_cancelled_ptt_command_leaves_no_fresh_rx() {
+        for on in [true, false] {
+            let (port, _, server) = r3_scripted_radio(|seq, cmd| {
+                (!cmd.starts_with("xmit")).then(|| format!("R{seq}|0|\n"))
+            })
+            .await;
+            let mut backend = FlexRadioBackend::new(
+                r3_config(port, Duration::from_millis(1000)),
+                Some("FLEX-6600"),
+            );
+            backend.connect().await.unwrap();
+            r3_fresh_rx(&mut backend).await;
+            let cancelled = tokio::time::timeout(
+                Duration::from_millis(60),
+                backend.execute(&RigCommand::SetPtt(on)),
+            )
+            .await;
+            assert!(
+                cancelled.is_err(),
+                "on: {on}: the command was still waiting"
+            );
+            assert!(
+                !backend.ptt_reading_fresh(),
+                "on: {on}: stale RX reported as fresh"
+            );
+            backend.disconnect().await;
+            server.await.unwrap();
+        }
+    }
+
+    /// `10B.1j` (`R3-HIGH-01`): przy domyślnej konfiguracji porażka `xmit 1` (radio milczy)
+    /// kończy się błędem i awaryjnym `xmit 0` przed terminem polecenia w hubie (1500 ms).
+    #[tokio::test]
+    async fn r3_high_01_ptt_failure_path_finishes_before_the_hub_deadline() {
+        assert!(ptt_confirm_timeout(&FlexRadioConfig::default()) < Duration::from_millis(1500));
+        let (port, recorded, server) = r3_scripted_radio(|seq, cmd| {
+            (!cmd.starts_with("xmit")).then(|| format!("R{seq}|0|\n"))
+        })
+        .await;
+        let config = FlexRadioConfig {
+            write_timeout: FlexRadioConfig::default().write_timeout,
+            ..r3_config(port, Duration::ZERO)
+        };
+        let mut backend = FlexRadioBackend::new(config, Some("FLEX-6600"));
+        backend.connect().await.unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_millis(1500),
+            backend.execute(&RigCommand::SetPtt(true)),
+        )
+        .await;
+        assert!(
+            matches!(result, Ok(Err(RigError::Timeout { .. }))),
+            "{result:?}"
+        );
+        // Awaryjne `xmit 0` po porażce `xmit 1` (rozłączenie może je jeszcze ponowić).
+        backend.disconnect().await;
+        server.await.unwrap();
+        let sent = recorded.lock().await;
+        assert!(sent.iter().any(|cmd| cmd == "xmit 0"), "{sent:?}");
+    }
+
+    /// `10B.1j` (`R3-MED-01`): `xmit 0` odrzucone kodem błędu nie jest potwierdzeniem RX —
+    /// nadajnik zostaje „niezwolniony” i rozłączenie ponawia `xmit 0`.
+    #[tokio::test]
+    async fn r3_med_01_rejected_ptt_off_is_not_a_release() {
+        let (port, recorded, server) = r3_scripted_radio(|seq, cmd| match cmd {
+            "xmit 1" => Some(format!(
+                "R{seq}|0|\nS0123ABCD|interlock state=TRANSMITTING tx_client_handle=0x0123ABCD\n"
+            )),
+            "xmit 0" => Some(format!("R{seq}|50000005|rejected\n")),
+            _ => Some(format!("R{seq}|0|\n")),
+        })
+        .await;
+        let mut backend = FlexRadioBackend::new(
+            r3_config(port, Duration::from_millis(300)),
+            Some("FLEX-6600"),
+        );
+        backend.connect().await.unwrap();
+        backend.execute(&RigCommand::SetPtt(true)).await.unwrap();
+        backend.process_status_message(&interlock("READY", None));
+        backend.interlock_state = "READY".to_string();
+        let off = backend.execute(&RigCommand::SetPtt(false)).await;
+        assert!(off.is_err(), "{off:?}");
+        assert!(!backend.ptt_reading_fresh());
+        assert!(backend.xmit_unreleased);
+        backend.disconnect().await;
+        server.await.unwrap();
+        let releases = recorded
+            .lock()
+            .await
+            .iter()
+            .filter(|c| *c == "xmit 0")
+            .count();
+        assert_eq!(releases, 2, "disconnect repeats the rejected release");
+    }
+
+    /// `10B.1j` (`R3-MED-01`): porzucenie backendu po niepotwierdzonym `xmit 0` ponawia
+    /// zwolnienie tak samo jak `disconnect()`.
+    #[tokio::test]
+    async fn r3_med_01_drop_releases_like_disconnect() {
+        let (port, recorded, server) = r3_scripted_radio(|seq, cmd| match cmd {
+            "xmit 1" => Some(format!(
+                "R{seq}|0|\nS0123ABCD|interlock state=TRANSMITTING tx_client_handle=0x0123ABCD\n"
+            )),
+            "xmit 0" => None,
+            _ => Some(format!("R{seq}|0|\n")),
+        })
+        .await;
+        let mut backend = FlexRadioBackend::new(
+            r3_config(port, Duration::from_millis(120)),
+            Some("FLEX-6600"),
+        );
+        backend.connect().await.unwrap();
+        backend.execute(&RigCommand::SetPtt(true)).await.unwrap();
+        let off = backend.execute(&RigCommand::SetPtt(false)).await;
+        assert!(off.is_err(), "{off:?}");
+        drop(backend);
+        server.await.unwrap();
+        let releases = recorded
+            .lock()
+            .await
+            .iter()
+            .filter(|c| *c == "xmit 0")
+            .count();
+        assert_eq!(releases, 2, "drop repeats the unconfirmed release");
     }
 }

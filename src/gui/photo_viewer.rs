@@ -38,33 +38,33 @@ impl PhotoViewerDialog {
             return;
         }
 
-        if let Some(ref url) = photo_url {
-            let u = url.trim();
-            if u.is_empty() {
-                self.error_message = Some(PhotoError::EmptySource);
-                self.is_open = false;
-                return;
-            }
-            if !is_public_https_url(u) {
-                self.callsign = clean_call;
-                self.photo_url = None;
-                self.error_message = Some(PhotoError::InvalidSource(u.to_string()));
-                self.is_open = true;
-                return;
-            }
+        let Some(url) = photo_url else {
+            self.callsign = clean_call;
+            self.photo_url = None;
+            self.error_message = None;
+            self.is_open = true;
+            return;
+        };
+        let u = url.trim();
+        if u.is_empty() {
+            self.error_message = Some(PhotoError::EmptySource);
+            self.is_open = false;
+            return;
         }
-
         self.callsign = clean_call;
-        self.photo_url = photo_url.map(|u| u.trim().to_string());
-        self.error_message = None;
         self.is_open = true;
+        // `10B.1j` (`R3-MED-04`): przechowywana jest kanoniczna postać sprawdzonego adresu.
+        self.photo_url = public_https_url(u);
+        self.error_message = self
+            .photo_url
+            .is_none()
+            .then(|| PhotoError::InvalidSource(u.to_string()));
     }
 
     /// Zapamiętuje adres zdjęcia z callbooka dla następnego otwarcia. Okno może być już otwarte,
     /// więc adres jest sprawdzany tutaj, a nie dopiero w [`Self::open`].
     pub fn remember_photo(&mut self, url: &str) {
-        let url = url.trim();
-        self.photo_url = is_public_https_url(url).then(|| url.to_string());
+        self.photo_url = public_https_url(url.trim());
         if self.photo_url.is_none() {
             log::warn!("callbook photo address refused: only public https:// is allowed");
         }
@@ -182,29 +182,33 @@ impl PhotoViewerDialog {
     }
 }
 
-/// Czy adres zdjęcia (dane z zewnętrznego callbooka) wolno pobrać i przekazać przeglądarce
+/// Adres zdjęcia (dane z zewnętrznego callbooka), który wolno pobrać i przekazać przeglądarce
 /// systemowej (`10B.1g`, `F-HIGH-10`): wyłącznie `https://` do publicznego hosta, bez danych
 /// logowania. Odpadają pliki lokalne, UNC, inne schematy i hosty sieci lokalnej.
-fn is_public_https_url(text: &str) -> bool {
-    let Ok(url) = reqwest::Url::parse(text) else {
-        return false;
-    };
+///
+/// `10B.1j` (`R3-MED-04`): zwraca kanoniczną postać adresu — tę, którą sprawdzono — i odrzuca
+/// tekst ze znakami sterującymi, które parser WHATWG po cichu usuwa (`\r`, `\n`, `\t`).
+fn public_https_url(text: &str) -> Option<String> {
+    if text.chars().any(char::is_control) {
+        return None;
+    }
+    let url = reqwest::Url::parse(text).ok()?;
     if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
-        return false;
+        return None;
     }
     // Parser zamienia też zapisy liczbowe (`https://2130706433/`) na zwykły adres IPv4.
-    let Some(host) = url.host_str() else {
-        return false;
-    };
+    let host = url.host_str()?;
     let bare = host.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
-        return is_public_ip(ip);
-    }
-    let name = host.trim_end_matches('.').to_ascii_lowercase();
-    let local = ["localhost", "local", "internal", "lan", "home.arpa"]
-        .iter()
-        .any(|zone| name == *zone || name.ends_with(&format!(".{zone}")));
-    name.contains('.') && !local
+    let public = if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        is_public_ip(ip)
+    } else {
+        let name = host.trim_end_matches('.').to_ascii_lowercase();
+        let local = ["localhost", "local", "internal", "lan", "home.arpa"]
+            .iter()
+            .any(|zone| name == *zone || name.ends_with(&format!(".{zone}")));
+        name.contains('.') && !local
+    };
+    public.then(|| url.to_string())
 }
 
 fn is_public_ip(ip: std::net::IpAddr) -> bool {
@@ -402,5 +406,40 @@ mod tests {
         let odd = qrz_page_url("../x?a=1#b c");
         assert!(odd.starts_with("https://www.qrz.com/db/"), "{odd}");
         assert!(!odd.contains(['?', '#', ' ']), "{odd}");
+    }
+
+    /// `10B.1j` (`R3-MED-04`): znaki sterujące w adresie są odrzucane (parser po cichu je
+    /// usuwa), a dalej — do okna, przeglądarki i schowka — trafia wyłącznie kanoniczna postać
+    /// sprawdzonego adresu.
+    #[test]
+    fn r3_med_04_photo_addresses_are_canonical_and_without_control_characters() {
+        for bad in [
+            "https://cdn.qrz.com/a\r\nb.jpg",
+            "https://cdn.qrz.com/a\tb.jpg",
+            "https://cdn.\nqrz.com/a.jpg",
+            "https://cdn.qrz.com/a\u{7}.jpg",
+        ] {
+            let mut dialog = PhotoViewerDialog::new();
+            dialog.open("SP6INA", Some(bad.to_string()));
+            assert_eq!(dialog.photo_url, None, "{bad:?}");
+            assert!(dialog.error_message.is_some(), "{bad:?}");
+            dialog.remember_photo(bad);
+            assert_eq!(dialog.photo_url, None, "{bad:?}");
+        }
+        for (raw, canonical) in [
+            ("https://@cdn.qrz.com/a.jpg", "https://cdn.qrz.com/a.jpg"),
+            ("HTTPS://CDN.QRZ.COM/a.jpg", "https://cdn.qrz.com/a.jpg"),
+            (
+                "https://cdn.qrz.com/a b.jpg",
+                "https://cdn.qrz.com/a%20b.jpg",
+            ),
+        ] {
+            let mut dialog = PhotoViewerDialog::new();
+            dialog.open("SP6INA", Some(raw.to_string()));
+            assert_eq!(dialog.photo_url.as_deref(), Some(canonical), "{raw}");
+            let mut remembered = PhotoViewerDialog::new();
+            remembered.remember_photo(raw);
+            assert_eq!(remembered.photo_url.as_deref(), Some(canonical), "{raw}");
+        }
     }
 }

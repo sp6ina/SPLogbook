@@ -671,10 +671,21 @@ impl CatRuntime {
         target_rig: RigId,
         timeout: Duration,
     ) -> Result<(), CatRuntimeError> {
+        // `10B.1j` (`R3-MED-02`): jak [`Self::request_tx`] — żądanie jest „w toku” od razu (także
+        // w oczekiwaniu na hub), a migawka z wynikiem trafia do GUI, zanim przestanie nim być.
+        let in_flight = TxRequestInFlight::new(&self.tx_requests);
         let mut hub = self.hub.lock().await;
-        hub.request_tx(&target_rig, timeout)
+        let result = hub
+            .request_tx(&target_rig, timeout)
             .await
-            .map_err(CatRuntimeError::Hub)
+            .map_err(CatRuntimeError::Hub);
+        let snapshot = hub.snapshot();
+        *self
+            .snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+        drop(in_flight);
+        result
     }
 
     /// Bezpiecznie i asynchronicznie żąda wyłączenia nadawania (PTT off) z potwierdzeniem z arbitra nadawania.
@@ -1068,5 +1079,51 @@ mod tests {
         assert_eq!(*commands.lock().unwrap(), [true, false]);
         assert!(!runtime.tx_request_in_flight());
         assert!(matches!(runtime.snapshot().tx_state, TxArbiterState::Idle));
+    }
+
+    /// `10B.1j` (`R3-MED-02`): PTT ON z potwierdzeniem (Voice Keyer, wtyczki, REST API) jest
+    /// „w toku” przez całe oczekiwanie, a po powrocie migawka pokazuje już wynik — utrata fokusu
+    /// w tym czasie nie widzi fałszywego `Idle`.
+    #[tokio::test]
+    async fn r3_med_02_confirmed_request_is_in_flight_and_refreshes_the_snapshot() {
+        use crate::cat::tx_arbiter::TxArbiterState;
+        let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut hub = RigHub::new();
+        let rig_id = RigId::new("slow-1").unwrap();
+        let (service, mut handle) = RigService::spawn(
+            rig_id.clone(),
+            Box::new(SlowPttRig {
+                ptt: false,
+                commands: Arc::clone(&commands),
+            }),
+            Duration::from_millis(20),
+        );
+        handle.attach_join_handle(tokio::spawn(service.run()));
+        hub.register_rig(rig_id.clone(), handle).unwrap();
+        let runtime = Arc::new(CatRuntime::with_hub(hub));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let request = {
+            let runtime = Arc::clone(&runtime);
+            let rig_id = rig_id.clone();
+            tokio::spawn(async move {
+                runtime
+                    .request_tx_confirmed(rig_id, Duration::from_millis(1500))
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(runtime.tx_request_in_flight(), "waiting for the radio");
+        request.await.unwrap().unwrap();
+        assert!(!runtime.tx_request_in_flight());
+        assert!(
+            !matches!(runtime.snapshot().tx_state, TxArbiterState::Idle),
+            "the snapshot shows the result: {:?}",
+            runtime.snapshot().tx_state
+        );
+        runtime
+            .release_tx_confirmed(rig_id, Duration::from_millis(1500))
+            .await
+            .unwrap();
     }
 }

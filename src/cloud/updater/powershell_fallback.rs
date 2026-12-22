@@ -170,7 +170,7 @@ $resultPath = $req.result_record_path
 $planDigest = $req.plan_digest
 $totalOps = $replaceFiles.Count + $createFiles.Count
 
-function Write-HelperResult($exitCode, $category, $finalState, $rollbackRes, $healthRes, $completedOps, $err) {
+function Write-HelperResult($exitCode, $category, $finalState, $rollbackRes, $healthRes, $completedOps, $err, $manual = $false) {
     if ($resultPath) {
         $errMsg = if ($err) { $err } else { "" }
         $resObj = [PSCustomObject]@{
@@ -187,7 +187,7 @@ function Write-HelperResult($exitCode, $category, $finalState, $rollbackRes, $he
             completed_operation_count = [int]$completedOps
             total_operation_count = [int]$totalOps
             backup_retained = $true
-            manual_recovery_required = $false
+            manual_recovery_required = [bool]$manual
             sanitized_diagnostic_summary = $errMsg
             completion_time = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
         }
@@ -206,6 +206,33 @@ function Unlock-UpdateAttempt {
         } catch {
         }
     }
+}
+
+# 10B.1j (R3-MED-06): przywrócenie z kopii plik po pliku. Błąd jednego pliku nie przerywa
+# pozostałych ani raportu; zwraca liczbę plików, których nie udało się przywrócić.
+function Restore-FromRollback {
+    $failed = 0
+    foreach ($rel in $createFiles) {
+        $t = Join-Path $root $rel
+        try {
+            if (Test-Path -LiteralPath $t) { Remove-Item -LiteralPath $t -Force }
+        } catch {
+            $failed++
+        }
+    }
+    foreach ($rel in $replaceFiles) {
+        $bk = Join-Path $rollback $rel
+        try {
+            if (Test-Path -LiteralPath $bk) {
+                Copy-Item -LiteralPath $bk -Destination (Join-Path $root $rel) -Force
+            } else {
+                $failed++
+            }
+        } catch {
+            $failed++
+        }
+    }
+    return [int]$failed
 }
 
 function Test-HealthProof {
@@ -281,15 +308,12 @@ try {
     }
 } catch {
     $applyError = $_.Exception.Message
-    foreach ($rel in $createFiles) {
-        $t = Join-Path $root $rel
-        if (Test-Path -LiteralPath $t) { Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue }
-    }
-    foreach ($rel in $replaceFiles) {
-        $bk = Join-Path $rollback $rel
-        if (Test-Path -LiteralPath $bk) {
-            Copy-Item -LiteralPath $bk -Destination (Join-Path $root $rel) -Force -ErrorAction SilentlyContinue
-        }
+    $restoreFailures = Restore-FromRollback
+    if ($restoreFailures -gt 0) {
+        # Instalacja nie wróciła do stanu sprzed podmiany: bez ponownego uruchomienia.
+        Write-HelperResult 21 'FailedRollbackFailed' 'FailedPostApply' 'Failed' $null 0 "Apply failed: $applyError; rollback failed for $restoreFailures file(s)" $true
+        Unlock-UpdateAttempt
+        exit 21
     }
     Write-HelperResult 19 'FailedRollbackSucceeded' 'FailedPostApply' 'Success' $null 0 "Apply failed: $applyError"
     Unlock-UpdateAttempt
@@ -332,15 +356,13 @@ if ($healthVerified) {
     exit 0
 } else {
     Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-    foreach ($rel in $createFiles) {
-        $t = Join-Path $root $rel
-        if (Test-Path -LiteralPath $t) { Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue }
-    }
-    foreach ($rel in $replaceFiles) {
-        $bk = Join-Path $rollback $rel
-        if (Test-Path -LiteralPath $bk) {
-            Copy-Item -LiteralPath $bk -Destination (Join-Path $root $rel) -Force
-        }
+    # 10B.1j (R3-MED-06): błąd przywracania nie przerywa skryptu przed raportem i zdjęciem
+    # blokady (`$ErrorActionPreference = 'Stop'`).
+    $restoreFailures = Restore-FromRollback
+    if ($restoreFailures -gt 0) {
+        Write-HelperResult 21 'FailedRollbackFailed' 'FailedPostApply' 'Failed' 'TimedOut' $totalOps "Health verification failed - rollback failed for $restoreFailures file(s)" $true
+        Unlock-UpdateAttempt
+        exit 21
     }
     Write-HelperResult 9 'FailedRollbackSucceeded' 'FailedPostApply' 'Success' 'TimedOut' $totalOps 'Health verification failed - rollback succeeded'
     Unlock-UpdateAttempt
@@ -612,12 +634,64 @@ mod tests {
         let catch = tail.find("} catch {").unwrap();
         let handler = &tail[catch..tail.find("exit 19").unwrap()];
         for step in [
-            "Copy-Item -LiteralPath $bk",
+            "Restore-FromRollback",
             "Write-HelperResult 19",
             "Unlock-UpdateAttempt",
         ] {
             assert!(handler.contains(step), "{step}");
         }
         assert!(script.contains("exit 18"), "backup failure");
+    }
+
+    /// Fragment skryptu od `start` do pierwszego `end` po nim.
+    fn section<'a>(script: &'a str, start: &str, end: &str) -> &'a str {
+        let from = script.find(start).unwrap_or_else(|| panic!("{start}"));
+        let tail = &script[from..];
+        &tail[..tail
+            .find(end)
+            .unwrap_or_else(|| panic!("{end} after {start}"))]
+    }
+
+    /// `10B.1j` (`R3-MED-06`): przywracanie nie tłumi błędów, liczy pliki, których nie udało się
+    /// przywrócić, i wtedy raportuje `FailedRollbackFailed` (kod 21, ręczna interwencja), a
+    /// raport i zdjęcie blokady wykonują się zawsze — po błędzie podmiany i po błędzie zdrowia.
+    #[test]
+    fn r3_med_06_rollback_failures_are_reported_and_always_unlock() {
+        let script = REQUEST_RUNNER_BODY;
+        let restore = section(script, "function Restore-FromRollback", "\n}\n");
+        assert!(!restore.contains("SilentlyContinue"), "{restore}");
+        assert_eq!(restore.matches("try {").count(), 2, "{restore}");
+        assert_eq!(restore.matches("$failed++").count(), 3, "{restore}");
+        assert!(restore.contains("return [int]$failed"));
+        let mut rollbacks = 0;
+        for (start, end) in [
+            ("$applyError = $_.Exception.Message", "exit 19"),
+            ("Stop-Process -Id $proc.Id", "exit 9"),
+        ] {
+            let branch = section(script, start, end);
+            assert!(
+                !branch.contains("Copy-Item"),
+                "copies only in Restore-FromRollback"
+            );
+            let failed = section(branch, "if ($restoreFailures -gt 0)", "exit 21");
+            for step in [
+                "Write-HelperResult 21 'FailedRollbackFailed' 'FailedPostApply' 'Failed'",
+                "$true",
+                "Unlock-UpdateAttempt",
+            ] {
+                assert!(failed.contains(step), "{start}: {step}");
+            }
+            assert!(
+                !failed.contains("Start-Process"),
+                "{start}: no relaunch of a broken install"
+            );
+            rollbacks += 1;
+        }
+        assert_eq!(rollbacks, 2);
+        assert!(script.contains("manual_recovery_required = [bool]$manual"));
+        assert_eq!(
+            crate::cloud::updater::helper_protocol::WindowsHelperExitCode::from_i32(21),
+            Some(crate::cloud::updater::helper_protocol::WindowsHelperExitCode::ApplyFailedRollbackFailed)
+        );
     }
 }

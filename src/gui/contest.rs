@@ -636,7 +636,10 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
                     // `Enter` zwykle trafia tu przez `AppAction::ContestSaveQso`; jednowierszowe
                     // `TextEdit` oddaje fokus przy Enter, więc zapasowo sprawdzamy `lost_focus()`.
-                    let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    // `10B.1j` (`R3-MED-03`): zapasowy `Enter` nie działa za oknem modalnym (jak
+                    // w formularzu QSO), także gdy okno nie przejęło fokusu z pola zawodów.
+                    let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        && !app.is_modal_context_open(ui.ctx());
                     let enter = std::mem::take(&mut app.contest.save_requested)
                         || ((call_resp.lost_focus() || exch_resp.lost_focus()) && enter_pressed);
                     if enter && app.contest_enter() {

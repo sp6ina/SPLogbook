@@ -13544,3 +13544,62 @@ fn b1i_bandmap_label_stack_stays_inside_the_plot() {
         }
     }
 }
+
+// ======================================================================================
+// `10B.1j`: warunki re-audytu zamknięcia `82718f8..b044c96`
+// ======================================================================================
+
+/// `R3-MED-03`: zapasowy `Enter` w oknie zawodów nie zapisuje QSO za oknem modalnym, które
+/// nie przejmuje fokusu (pytanie o masowe usunięcie); po zamknięciu okna zapisuje.
+#[test]
+fn r3_med_03_contest_enter_does_not_save_behind_a_modal() {
+    let mut app = qso_form_test_app();
+    app.open_tile(crate::gui::state::Tile::Contest);
+    app.contest.name = "Etap2 Test Contest".to_string();
+    ready_to_save(&mut app, "SP9MOD");
+    let stx = app.contest.stx;
+    let ctx = egui::Context::default();
+    let callsign = egui::Id::new("contest_entry_callsign");
+    ctx.memory_mut(|m| m.request_focus(callsign));
+    v141_contest_frame(&ctx, &mut app, Vec::new());
+    ctx.memory_mut(|m| m.request_focus(callsign));
+
+    app.log_view.confirm_bulk_delete = true;
+    v141_contest_frame(
+        &ctx,
+        &mut app,
+        vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)],
+    );
+    assert_eq!(app.contest.stx, stx, "nothing saved behind the modal");
+    assert_eq!(app.entry.callsign, "SP9MOD");
+
+    app.log_view.confirm_bulk_delete = false;
+    ctx.memory_mut(|m| m.request_focus(callsign));
+    v141_contest_frame(&ctx, &mut app, Vec::new());
+    ctx.memory_mut(|m| m.request_focus(callsign));
+    v141_contest_frame(
+        &ctx,
+        &mut app,
+        vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)],
+    );
+    assert_eq!(
+        app.contest.stx,
+        stx + 1,
+        "Enter saves once the modal is closed"
+    );
+}
+
+/// `R3-MED-05`: zamknięcie programu kończy nagrywanie i odtwarzanie (bez osieroconych procesów
+/// `arecord`/`aplay`), zanim zostaną zwolnione pozostałe zasoby.
+#[test]
+fn r3_med_05_exit_stops_recording_and_playback() {
+    let source = std::fs::read_to_string("src/gui/app.rs").unwrap();
+    let body = source.split("fn on_exit(").nth(1).unwrap();
+    let body = &body[..body.find("\n    }\n").unwrap()];
+    for call in [
+        "AudioRecorder::stop_recording()",
+        "AudioRecorder::stop_audio()",
+    ] {
+        assert!(body.contains(call), "on_exit calls {call}");
+    }
+}
