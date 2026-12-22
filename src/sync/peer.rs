@@ -5,6 +5,7 @@
 
 use super::error::SyncError;
 use super::handshake::peer_handshake;
+use super::host::stop_requested;
 use super::protocol::Message;
 use super::service::{SyncEvent, SyncState, SyncStatus};
 use super::session::{SessionSender, SyncSession};
@@ -21,6 +22,11 @@ pub const INITIAL_BACKOFF: Duration = Duration::from_secs(2);
 pub const MAX_BACKOFF: Duration = Duration::from_secs(30);
 pub const PING_INTERVAL: Duration = Duration::from_secs(15);
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+/// Limit połączenia TCP i handshake'u z Hostem (`10B.1h`, `F-HIGH-13`).
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Czas na pierwszą zaszyfrowaną wiadomość Hosta: dowód, że zna sekret. Dłuższy niż odstęp
+/// `Ping` Hosta `1.4.1`, który nie wysyła `Hello` po handshake'u.
+pub const HOST_PROOF_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Kalkulator opóźnień ponownych prób połączenia (wykładniczy backoff).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,87 +225,63 @@ async fn run_peer_loop(
             peers: 0,
         }));
 
-        // Próba połączenia TCP
-        let stream_res = tokio::select! {
+        // Połączenie, handshake i dowód Hosta, każde z limitem czasu (`F-HIGH-13`).
+        let connected = tokio::select! {
             changed = stop_rx.changed() => {
-                if changed.is_ok() && *stop_rx.borrow() {
+                if stop_requested(&changed, &stop_rx) {
                     break;
                 }
                 continue;
             }
-            res = TcpStream::connect(&target) => res,
+            res = connect_to_host(&target, &station, &secret) => res,
         };
 
-        match stream_res {
-            Ok(stream) => {
-                // Handshake z Hostem
-                let handshake_res = tokio::select! {
-                    changed = stop_rx.changed() => {
-                        if changed.is_ok() && *stop_rx.borrow() {
-                            break;
-                        }
-                        continue;
-                    }
-                    res = peer_handshake(stream, &station, &secret) => res,
-                };
+        match connected {
+            Ok((session, first)) => {
+                // Sukces: reset backoffu do wartości początkowej!
+                backoff.reset();
+                {
+                    *current_backoff
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = backoff.current();
+                }
+                {
+                    *active_sender
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(session.sender());
+                }
 
-                match handshake_res {
-                    Ok(handshake_result) => {
-                        // Sukces: reset backoffu do wartości początkowej!
-                        backoff.reset();
-                        {
-                            *current_backoff
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                backoff.current();
-                        }
+                let _ = events.send(SyncEvent::Status(SyncStatus {
+                    state: SyncState::Connected,
+                    peers: 1,
+                }));
 
-                        let session = handshake_result.session;
-                        {
-                            *active_sender
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                Some(session.sender());
-                        }
+                // Pętla sesji
+                let active_journal = journal.as_ref().map(|j| {
+                    j.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone()
+                });
+                run_peer_session(
+                    session,
+                    first,
+                    events.clone(),
+                    &mut stop_rx,
+                    active_journal,
+                    store.clone(),
+                )
+                .await;
 
-                        let _ = events.send(SyncEvent::Status(SyncStatus {
-                            state: SyncState::Connected,
-                            peers: 1,
-                        }));
-
-                        // Pętla sesji
-                        let active_journal = journal.as_ref().map(|j| {
-                            j.lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .clone()
-                        });
-                        run_peer_session(
-                            session,
-                            events.clone(),
-                            &mut stop_rx,
-                            active_journal,
-                            store.clone(),
-                        )
-                        .await;
-
-                        // Koniec sesji (rozłączenie)
-                        {
-                            *active_sender
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                        }
-
-                        if *stop_rx.borrow() {
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        let _ = events.send(SyncEvent::Error(err));
-                    }
+                // Koniec sesji (rozłączenie)
+                {
+                    *active_sender
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                 }
             }
             Err(err) => {
-                let _ = events.send(SyncEvent::Error(SyncError::Io(err.to_string())));
+                let _ = events.send(SyncEvent::Error(err));
             }
         }
 
@@ -322,7 +304,7 @@ async fn run_peer_loop(
 
         tokio::select! {
             changed = stop_rx.changed() => {
-                if changed.is_ok() && *stop_rx.borrow() {
+                if stop_requested(&changed, &stop_rx) {
                     break;
                 }
             }
@@ -336,8 +318,30 @@ async fn run_peer_loop(
     }));
 }
 
+/// Połączenie z Hostem: TCP, handshake i pierwsza zaszyfrowana wiadomość Hosta. Dopiero ona
+/// dowodzi, że Host zna sekret; zwracana jest do obsłużenia w sesji (`10B.1h`, `F-HIGH-13`).
+async fn connect_to_host(
+    target: &str,
+    station: &str,
+    secret: &str,
+) -> Result<(SyncSession, Message), SyncError> {
+    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(target))
+        .await
+        .map_err(|_| SyncError::Timeout)?
+        .map_err(|e| SyncError::Io(e.to_string()))?;
+    let joined = tokio::time::timeout(CONNECT_TIMEOUT, peer_handshake(stream, station, secret))
+        .await
+        .map_err(|_| SyncError::Timeout)??;
+    let mut session = joined.session;
+    let first = tokio::time::timeout(HOST_PROOF_TIMEOUT, session.recv())
+        .await
+        .map_err(|_| SyncError::Timeout)??;
+    Ok((session, first))
+}
+
 async fn run_peer_session(
     mut session: SyncSession,
+    first: Message,
     events: std::sync::mpsc::Sender<SyncEvent>,
     stop_rx: &mut watch::Receiver<bool>,
     journal: Option<String>,
@@ -346,7 +350,10 @@ async fn run_peer_session(
     let mut catchup = match (journal, store) {
         (Some(j), Some(s)) => {
             let handler = super::catchup::CatchUpHandler::new(j, s, events.clone());
-            let _ = handler.send_inventory(&session.sender()).await;
+            if let Err(err) = handler.send_inventory(&session.sender()).await {
+                let _ = events.send(SyncEvent::Error(err));
+                return;
+            }
             Some(handler)
         }
         _ => None,
@@ -357,64 +364,79 @@ async fn run_peer_session(
     ping_interval.tick().await;
 
     let mut idle_sleep = Box::pin(tokio::time::sleep(IDLE_TIMEOUT));
+    let mut pending = Some(first);
 
     loop {
-        tokio::select! {
-            changed = stop_rx.changed() => {
-                if changed.is_ok() && *stop_rx.borrow() {
-                    let _ = session.send(Message::Bye).await;
+        let msg = if let Some(first) = pending.take() {
+            Ok(first)
+        } else {
+            tokio::select! {
+                changed = stop_rx.changed() => {
+                    if stop_requested(&changed, stop_rx) {
+                        let _ = session.send(Message::Bye).await;
+                        break;
+                    }
+                    continue;
+                }
+                () = &mut idle_sleep => {
+                    let _ = events.send(SyncEvent::Error(SyncError::Timeout));
                     break;
                 }
+                _ = ping_interval.tick() => {
+                    if session.sender().try_send(Message::Ping).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                msg = session.recv() => msg,
             }
-            () = &mut idle_sleep => {
-                let _ = events.send(SyncEvent::Error(SyncError::Timeout));
+        };
+        let msg = match msg {
+            Ok(Message::Bye) => break,
+            Ok(msg) => msg,
+            Err(err) => {
+                let _ = events.send(SyncEvent::Error(err));
                 break;
             }
-            _ = ping_interval.tick() => {
-                if session.sender().try_send(Message::Ping).is_err() {
-                    break;
-                }
+        };
+        idle_sleep
+            .as_mut()
+            .reset(tokio::time::Instant::now() + IDLE_TIMEOUT);
+        let sender = session.sender();
+        // Błąd procedury Catch-Up kończy sesję z komunikatem (`F-HIGH-15`).
+        let handled = match msg {
+            Message::Ping => {
+                let _ = sender.try_send(Message::Pong);
+                Ok(())
             }
-            msg = session.recv() => {
-                match msg {
-                    Ok(Message::Ping) => {
-                        idle_sleep.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMEOUT);
-                        let _ = session.sender().try_send(Message::Pong);
-                    }
-                    Ok(Message::Pong | Message::Hello { .. }) => {
-                        idle_sleep.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMEOUT);
-                    }
-                    Ok(Message::Qso(qso)) => {
-                        idle_sleep.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMEOUT);
-                        let _ = events.send(SyncEvent::IncomingQso(qso));
-                    }
-                    Ok(Message::Bye) => {
-                        break;
-                    }
-                    Ok(Message::Inventory { journal, identities, last }) => {
-                        idle_sleep.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMEOUT);
-                        if let Some(ref mut c) = catchup {
-                            let _ = c.handle_inventory(&journal, identities, last, &session.sender()).await;
-                        }
-                    }
-                    Ok(Message::Request { identities, last }) => {
-                        idle_sleep.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMEOUT);
-                        if let Some(ref mut c) = catchup {
-                            let _ = c.handle_request(identities, last, &session.sender()).await;
-                        }
-                    }
-                    Ok(Message::Records { qsos, .. }) => {
-                        idle_sleep.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMEOUT);
-                        if let Some(ref mut c) = catchup {
-                            let _ = c.handle_records(qsos).await;
-                        }
-                    }
-                    Err(err) => {
-                        let _ = events.send(SyncEvent::Error(err));
-                        break;
-                    }
-                }
+            Message::Qso(qso) => {
+                let _ = events.send(SyncEvent::IncomingQso(qso));
+                Ok(())
             }
+            Message::Inventory {
+                journal,
+                identities,
+                last,
+            } => match catchup.as_mut() {
+                Some(c) => {
+                    c.handle_inventory(&journal, identities, last, &sender)
+                        .await
+                }
+                None => Ok(()),
+            },
+            Message::Request { identities, last } => match catchup.as_mut() {
+                Some(c) => c.handle_request(identities, last, &sender).await,
+                None => Ok(()),
+            },
+            Message::Records { qsos, .. } => match catchup.as_mut() {
+                Some(c) => c.handle_records(qsos).await.map(|_| ()),
+                None => Ok(()),
+            },
+            Message::Pong | Message::Hello { .. } | Message::Bye => Ok(()),
+        };
+        if let Err(err) = handled {
+            let _ = events.send(SyncEvent::Error(err));
+            break;
         }
     }
 }

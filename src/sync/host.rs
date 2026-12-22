@@ -5,14 +5,16 @@
 
 use super::crypto::random_salt;
 use super::error::SyncError;
-use super::handshake::host_handshake_with_secret;
+use super::handshake::{
+    derive_key_off_runtime, finish_host_handshake, recv_and_validate_client_hello,
+};
 use super::protocol::Message;
 use super::service::{SyncEvent, SyncState, SyncStatus};
 use super::session::{SessionSender, SyncSession};
 use super::store::SyncStore;
 use crate::core::qso::QsoRecord;
-use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -21,12 +23,97 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 
 pub const MAX_ACTIVE_PEERS: usize = 32;
+/// Najwięcej równoległych wyprowadzeń klucza Argon2id (19 MiB każde).
 pub const MAX_HANDSHAKES: usize = 5;
+/// Najwięcej połączeń w trakcie handshake'u (`10B.1h`, `F-HIGH-14`). Gniazdo, które nic nie
+/// wysyła, nie zajmuje miejsca na Argon2id i jest zamykane po [`CLIENT_HELLO_TIMEOUT`].
+pub const MAX_PENDING_HANDSHAKES: usize = 64;
+/// Najwięcej połączeń w trakcie handshake'u z jednego adresu IP: kilka instancji programu na
+/// jednym komputerze nadal łączy się od razu, a jeden adres nie zajmie wszystkich miejsc.
+pub const MAX_HANDSHAKES_PER_IP: usize = 16;
+/// Czas na `ClientHello` od nawiązania połączenia TCP.
+pub const CLIENT_HELLO_TIMEOUT: Duration = Duration::from_secs(2);
 pub const PING_INTERVAL: Duration = Duration::from_secs(15);
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 pub const HOST_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-struct PeerEntry {
+/// Połączenia w trakcie handshake'u: liczniki (ogólny i per adres IP) oraz zadania, które
+/// [`SyncHost::stop`] przerywa (`10B.1h`, `F-HIGH-12`).
+#[derive(Default)]
+struct PendingHandshakes {
+    next_id: u64,
+    active: HashSet<u64>,
+    per_ip: HashMap<IpAddr, usize>,
+    tasks: HashMap<u64, AbortHandle>,
+}
+
+type SharedPending = Arc<Mutex<PendingHandshakes>>;
+
+fn lock_pending(pending: &SharedPending) -> std::sync::MutexGuard<'_, PendingHandshakes> {
+    pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Miejsce na jeden handshake; zwalniane przy porzuceniu (koniec, błąd, przerwanie zadania).
+struct PendingSlot {
+    pending: SharedPending,
+    id: u64,
+    ip: IpAddr,
+}
+
+impl PendingSlot {
+    fn reserve(pending: &SharedPending, ip: IpAddr) -> Option<Self> {
+        let mut state = lock_pending(pending);
+        let from_ip = state.per_ip.get(&ip).copied().unwrap_or(0);
+        if state.active.len() >= MAX_PENDING_HANDSHAKES || from_ip >= MAX_HANDSHAKES_PER_IP {
+            return None;
+        }
+        state.next_id += 1;
+        let id = state.next_id;
+        state.active.insert(id);
+        *state.per_ip.entry(ip).or_default() += 1;
+        Some(Self {
+            pending: Arc::clone(pending),
+            id,
+            ip,
+        })
+    }
+
+    /// Zapamiętuje zadanie handshake'u do przerwania przez `stop`, jeśli jeszcze trwa.
+    fn attach(pending: &SharedPending, id: u64, task: AbortHandle) {
+        let mut state = lock_pending(pending);
+        if state.active.contains(&id) {
+            state.tasks.insert(id, task);
+        }
+    }
+}
+
+impl Drop for PendingSlot {
+    fn drop(&mut self) {
+        let mut state = lock_pending(&self.pending);
+        state.active.remove(&self.id);
+        state.tasks.remove(&self.id);
+        if let Some(count) = state.per_ip.get_mut(&self.ip) {
+            *count -= 1;
+            if *count == 0 {
+                state.per_ip.remove(&self.ip);
+            }
+        }
+    }
+}
+
+/// Czy pętla ma się zakończyć: zatrzymanie albo zamknięty kanał (nadawca porzucony). Zamknięty
+/// kanał zwraca błąd od razu przy każdym wywołaniu, więc bez tego pętla kręciłaby się w kółko
+/// (`10B.1h`, `F-HIGH-12`).
+pub(super) fn stop_requested(
+    changed: &Result<(), watch::error::RecvError>,
+    stop_rx: &watch::Receiver<bool>,
+) -> bool {
+    changed.is_err() || *stop_rx.borrow()
+}
+
+pub(super) struct PeerEntry {
     station: String,
     sender: SessionSender,
     abort_handle: AbortHandle,
@@ -37,6 +124,7 @@ pub struct SyncHost {
     local_addr: SocketAddr,
     peers: Arc<Mutex<HashMap<u64, PeerEntry>>>,
     handshake_sem: Arc<Semaphore>,
+    pending: SharedPending,
     stop_tx: watch::Sender<bool>,
     events: std::sync::mpsc::Sender<SyncEvent>,
     listener_handle: Option<JoinHandle<()>>,
@@ -75,11 +163,13 @@ impl SyncHost {
         let (stop_tx, stop_rx) = watch::channel(false);
 
         let journal_holder = journal.map(|j| Arc::new(Mutex::new(j)));
+        let pending = SharedPending::default();
         let listener_handle = tokio::spawn(run_listener_loop(
             listener,
             peers.clone(),
             next_peer_id,
             handshake_sem.clone(),
+            pending.clone(),
             station,
             secret,
             journal_holder,
@@ -98,6 +188,7 @@ impl SyncHost {
             local_addr,
             peers,
             handshake_sem,
+            pending,
             stop_tx,
             events,
             listener_handle: Some(listener_handle),
@@ -124,11 +215,13 @@ impl SyncHost {
         let handshake_sem = Arc::new(Semaphore::new(MAX_HANDSHAKES));
         let (stop_tx, stop_rx) = watch::channel(false);
 
+        let pending = SharedPending::default();
         let listener_handle = tokio::spawn(run_listener_loop(
             listener,
             peers.clone(),
             next_peer_id,
             handshake_sem.clone(),
+            pending.clone(),
             station,
             secret,
             journal,
@@ -147,6 +240,7 @@ impl SyncHost {
             local_addr,
             peers,
             handshake_sem,
+            pending,
             stop_tx,
             events,
             listener_handle: Some(listener_handle),
@@ -176,9 +270,14 @@ impl SyncHost {
             .collect()
     }
 
-    /// Zwraca liczbę wolnych zezwoleń semafora handshake (do celów testowych).
+    /// Zwraca liczbę wolnych zezwoleń na wyprowadzenie klucza Argon2id (do celów testowych).
     pub fn available_handshake_permits(&self) -> usize {
         self.handshake_sem.available_permits()
+    }
+
+    /// Liczba połączeń w trakcie handshake'u (do celów testowych).
+    pub fn pending_handshakes(&self) -> usize {
+        lock_pending(&self.pending).active.len()
     }
 
     /// Retransmituje lokalne QSO Hosta do wszystkich połączonych peerów.
@@ -197,6 +296,15 @@ impl SyncHost {
         let _ = self.stop_tx.send(true);
         if let Some(handle) = self.listener_handle.take() {
             handle.abort();
+        }
+        // Handshake'i w toku nie mogą po zatrzymaniu dodać peera (`F-HIGH-12`).
+        let handshakes: Vec<AbortHandle> = lock_pending(&self.pending)
+            .tasks
+            .drain()
+            .map(|(_, t)| t)
+            .collect();
+        for task in handshakes {
+            task.abort();
         }
 
         let mut p = self
@@ -227,6 +335,7 @@ async fn run_listener_loop(
     peers: Arc<Mutex<HashMap<u64, PeerEntry>>>,
     next_peer_id: Arc<AtomicU64>,
     handshake_sem: Arc<Semaphore>,
+    pending: SharedPending,
     station: String,
     secret: String,
     journal: Option<Arc<Mutex<String>>>,
@@ -236,35 +345,20 @@ async fn run_listener_loop(
     stop_tx: watch::Sender<bool>,
 ) {
     loop {
-        // Ograniczenie liczby równoległych handshake'ów: pętla czeka na wolny slot PRZED
-        // accept(), więc nadmiarowe połączenia czekają w kolejce jądra (backlog) bez alokacji
-        // zadań, buforów ani Argon2id, a poprawni peerowie z serii nie są odrzucani.
-        // Pętla nasłuchu jest jedynym miejscem pobierającym permity (zadania handshake
-        // wyłącznie je zwalniają), więc slot sprawdzony tutaj pozostaje wolny do accept().
-        tokio::select! {
+        // `10B.1h` (`F-HIGH-14`): `accept()` nie czeka na semafor Argon2id. Połączenia bez
+        // `ClientHello` nie blokują innych: każde zajmuje miejsce na liście handshake'ów (limit
+        // ogólny i per adres IP) najwyżej przez `CLIENT_HELLO_TIMEOUT`, a semafor Argon2id
+        // pobiera dopiero poprawne `ClientHello`.
+        let (stream, remote) = tokio::select! {
             changed = stop_rx.changed() => {
-                if changed.is_ok() && *stop_rx.borrow() {
-                    break;
-                }
-                continue;
-            }
-            res = handshake_sem.acquire() => {
-                if res.is_err() {
-                    break;
-                }
-            }
-        }
-
-        let stream = tokio::select! {
-            changed = stop_rx.changed() => {
-                if changed.is_ok() && *stop_rx.borrow() {
+                if stop_requested(&changed, &stop_rx) {
                     break;
                 }
                 continue;
             }
             res = listener.accept() => {
                 match res {
-                    Ok((stream, _)) => stream,
+                    Ok(accepted) => accepted,
                     Err(e) => {
                         let _ = events.send(SyncEvent::Error(SyncError::Io(e.to_string())));
                         continue;
@@ -285,16 +379,17 @@ async fn run_listener_loop(
             continue;
         }
 
-        let Ok(permit) = handshake_sem.clone().try_acquire_owned() else {
-            // Niezmiennik naruszony (slot zajęty mimo oczekiwania): odrzuć połączenie fail-closed.
+        let Some(slot) = PendingSlot::reserve(&pending, remote.ip()) else {
             let _ = events.send(SyncEvent::Error(SyncError::ClientLimitReached));
             drop(stream);
             continue;
         };
+        let slot_id = slot.id;
 
         let peers = peers.clone();
         let next_peer_id = next_peer_id.clone();
         let events = events.clone();
+        let handshake_sem = handshake_sem.clone();
         let peer_stop_rx = stop_tx.subscribe();
         let station = station.clone();
         let secret = secret.clone();
@@ -305,67 +400,84 @@ async fn run_listener_loop(
         });
         let peer_store = store.clone();
 
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let server_salt = random_salt();
-            let handshake_result = match tokio::time::timeout(
-                HOST_HANDSHAKE_TIMEOUT,
-                host_handshake_with_secret(stream, &station, &server_salt, &secret),
-            )
-            .await
-            {
-                Ok(Ok(res)) => res,
-                Ok(Err(err)) => {
-                    let _ = events.send(SyncEvent::Error(err));
-                    return;
-                }
-                Err(_) => {
-                    let _ = events.send(SyncEvent::Error(SyncError::Timeout));
-                    return;
-                }
+            let handshake = async {
+                let mut stream = stream;
+                let hello = tokio::time::timeout(
+                    CLIENT_HELLO_TIMEOUT,
+                    recv_and_validate_client_hello(&mut stream),
+                )
+                .await
+                .map_err(|_| SyncError::Timeout)??;
+                let key = {
+                    let _argon = handshake_sem
+                        .acquire()
+                        .await
+                        .map_err(|_| SyncError::ConnectionClosed)?;
+                    derive_key_off_runtime(&secret, &server_salt).await?
+                };
+                finish_host_handshake(stream, hello, &station, &server_salt, &key).await
             };
-
-            drop(permit);
+            let handshake_result =
+                match tokio::time::timeout(HOST_HANDSHAKE_TIMEOUT, handshake).await {
+                    Ok(Ok(res)) => res,
+                    Ok(Err(err)) => {
+                        let _ = events.send(SyncEvent::Error(err));
+                        return;
+                    }
+                    Err(_) => {
+                        let _ = events.send(SyncEvent::Error(SyncError::Timeout));
+                        return;
+                    }
+                };
+            drop(slot);
+            if *peer_stop_rx.borrow() {
+                return;
+            }
 
             let peer_id = next_peer_id.fetch_add(1, Ordering::Relaxed);
             let session = handshake_result.session;
             let peer_station = handshake_result.remote_station;
             let sender = session.sender();
 
-            // Uruchomienie sesji peera
-            let session_handle = tokio::spawn(run_host_peer_session(
-                peer_id,
-                session,
-                peers.clone(),
-                events.clone(),
-                peer_stop_rx,
-                peer_journal,
-                peer_store,
-            ));
-
-            let abort_handle = session_handle.abort_handle();
-
-            {
+            let session_handle = {
                 let mut p = peers
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if p.len() >= MAX_ACTIVE_PEERS {
                     let _ = events.send(SyncEvent::Error(SyncError::ClientLimitReached));
-                    abort_handle.abort();
                     return;
                 }
+                // Sprawdzone pod blokadą listy: `stop` opróżnia ją pod tą samą blokadą.
+                if *peer_stop_rx.borrow() {
+                    return;
+                }
+                // Uruchomienie sesji peera
+                let session_handle = tokio::spawn(run_host_peer_session(
+                    peer_id,
+                    session,
+                    peers.clone(),
+                    events.clone(),
+                    peer_stop_rx,
+                    peer_journal,
+                    peer_store,
+                    station,
+                ));
                 p.insert(
                     peer_id,
                     PeerEntry {
                         station: peer_station,
                         sender,
-                        abort_handle,
+                        abort_handle: session_handle.abort_handle(),
                     },
                 );
                 let _ = events.send(SyncEvent::Status(SyncStatus {
                     state: SyncState::Listening,
                     peers: p.len(),
                 }));
-            }
+                session_handle
+            };
 
             // Oczekiwanie na zakończenie sesji peera
             let _ = session_handle.await;
@@ -382,10 +494,15 @@ async fn run_listener_loop(
                 }));
             }
         });
+        PendingSlot::attach(&pending, slot_id, task.abort_handle());
     }
 }
 
-async fn run_host_peer_session(
+/// Sesja jednego peera po handshake'u. Najpierw zaszyfrowane `Hello`: dowód znajomości sekretu
+/// dla Peera, zanim uzna połączenie za nawiązane (`10B.1h`, `F-HIGH-13`); Peer `1.4.1` traktuje
+/// je jak sygnał życia. Błąd procedury Catch-Up kończy sesję (`F-HIGH-15`).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_host_peer_session(
     peer_id: u64,
     mut session: SyncSession,
     peers: Arc<Mutex<HashMap<u64, PeerEntry>>>,
@@ -393,11 +510,19 @@ async fn run_host_peer_session(
     mut stop_rx: watch::Receiver<bool>,
     journal: Option<String>,
     store: Option<Arc<dyn SyncStore>>,
+    station: String,
 ) {
+    if let Err(err) = session.send(Message::Hello { station }).await {
+        let _ = events.send(SyncEvent::Error(err));
+        return;
+    }
     let mut catchup = match (journal, store) {
         (Some(j), Some(s)) => {
             let handler = super::catchup::CatchUpHandler::new(j, s, events.clone());
-            let _ = handler.send_inventory(&session.sender()).await;
+            if let Err(err) = handler.send_inventory(&session.sender()).await {
+                let _ = events.send(SyncEvent::Error(err));
+                return;
+            }
             Some(handler)
         }
         _ => None,
@@ -412,7 +537,7 @@ async fn run_host_peer_session(
     loop {
         tokio::select! {
             changed = stop_rx.changed() => {
-                if changed.is_ok() && *stop_rx.borrow() {
+                if stop_requested(&changed, &stop_rx) {
                     let _ = session.send(Message::Bye).await;
                     break;
                 }
@@ -427,45 +552,44 @@ async fn run_host_peer_session(
                 }
             }
             msg = session.recv() => {
-                match msg {
-                    Ok(Message::Ping) => {
-                        idle_sleep.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMEOUT);
-                        let _ = session.sender().try_send(Message::Pong);
-                    }
-                    Ok(Message::Pong | Message::Hello { .. }) => {
-                        idle_sleep.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMEOUT);
-                    }
-                    Ok(Message::Qso(qso)) => {
-                        idle_sleep.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMEOUT);
-                        let _ = events.send(SyncEvent::IncomingQso(qso.clone()));
-                        // Echo-free relay: przekazanie do pozostałych peerów oprócz nadawcy!
-                        relay_to_peers(&peers, &events, Some(peer_id), &Message::Qso(qso));
-                    }
-                    Ok(Message::Bye) => {
-                        break;
-                    }
-                    Ok(Message::Inventory { journal, identities, last }) => {
-                        idle_sleep.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMEOUT);
-                        if let Some(ref mut c) = catchup {
-                            let _ = c.handle_inventory(&journal, identities, last, &session.sender()).await;
-                        }
-                    }
-                    Ok(Message::Request { identities, last }) => {
-                        idle_sleep.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMEOUT);
-                        if let Some(ref mut c) = catchup {
-                            let _ = c.handle_request(identities, last, &session.sender()).await;
-                        }
-                    }
-                    Ok(Message::Records { qsos, .. }) => {
-                        idle_sleep.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMEOUT);
-                        if let Some(ref mut c) = catchup {
-                            let _ = c.handle_records(qsos).await;
-                        }
-                    }
+                let msg = match msg {
+                    Ok(Message::Bye) => break,
+                    Ok(msg) => msg,
                     Err(err) => {
                         let _ = events.send(SyncEvent::Error(err));
                         break;
                     }
+                };
+                idle_sleep.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMEOUT);
+                let sender = session.sender();
+                let handled = match msg {
+                    Message::Ping => {
+                        let _ = sender.try_send(Message::Pong);
+                        Ok(())
+                    }
+                    Message::Qso(qso) => {
+                        let _ = events.send(SyncEvent::IncomingQso(qso.clone()));
+                        // Echo-free relay: przekazanie do pozostałych peerów oprócz nadawcy!
+                        relay_to_peers(&peers, &events, Some(peer_id), &Message::Qso(qso));
+                        Ok(())
+                    }
+                    Message::Inventory { journal, identities, last } => match catchup.as_mut() {
+                        Some(c) => c.handle_inventory(&journal, identities, last, &sender).await,
+                        None => Ok(()),
+                    },
+                    Message::Request { identities, last } => match catchup.as_mut() {
+                        Some(c) => c.handle_request(identities, last, &sender).await,
+                        None => Ok(()),
+                    },
+                    Message::Records { qsos, .. } => match catchup.as_mut() {
+                        Some(c) => c.handle_records(qsos).await.map(|_| ()),
+                        None => Ok(()),
+                    },
+                    Message::Pong | Message::Hello { .. } | Message::Bye => Ok(()),
+                };
+                if let Err(err) = handled {
+                    let _ = events.send(SyncEvent::Error(err));
+                    break;
                 }
             }
         }

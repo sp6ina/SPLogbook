@@ -946,6 +946,8 @@ mod tests {
         host.stop();
     }
 
+    /// `10B.1h` (`F-HIGH-14`): połączenia bez `ClientHello` nie zajmują miejsc na Argon2id; jest
+    /// ich najwyżej [`host::MAX_HANDSHAKES_PER_IP`] z jednego adresu, a zamknięcie zwalnia miejsca.
     #[tokio::test]
     async fn handshake_parallelism_is_limited() {
         let (host_tx, _) = std::sync::mpsc::channel();
@@ -958,45 +960,32 @@ mod tests {
         .await
         .unwrap();
         let host_addr = host.local_addr();
-
-        assert_eq!(host.available_handshake_permits(), MAX_HANDSHAKES);
+        let limit = host::MAX_HANDSHAKES_PER_IP;
 
         let mut streams = Vec::new();
-        for _ in 0..MAX_HANDSHAKES {
-            let stream = tokio::net::TcpStream::connect(host_addr).await.unwrap();
-            streams.push(stream);
+        for _ in 0..limit + 3 {
+            streams.push(tokio::net::TcpStream::connect(host_addr).await.unwrap());
         }
-
-        // Gotowość jest sygnalizowana przez kontrolowany licznik permitów, a nie
-        // przez zegar rzeczywisty. `wait_until` jest bezpiecznikiem żywotności,
-        // nie asercją wydajności: pod obciążeniem czeka dłużej, zamiast fałszywie
-        // raportować przekroczenie limitu.
         assert!(
-            wait_until(|| host.available_handshake_permits() == 0).await,
-            "host nie odebrał wszystkich {MAX_HANDSHAKES} permitów; pozostało {}",
-            host.available_handshake_permits()
+            wait_until(|| host.pending_handshakes() == limit).await,
+            "pending: {}",
+            host.pending_handshakes()
         );
-        assert_eq!(host.available_handshake_permits(), 0);
-
-        // Szóste połączenie nie może przyznać dodatkowego permita.
-        let extra_stream = tokio::net::TcpStream::connect(host_addr).await.unwrap();
         for _ in 0..64 {
             tokio::task::yield_now().await;
         }
+        assert_eq!(host.pending_handshakes(), limit, "per-address limit");
         assert_eq!(
             host.available_handshake_permits(),
-            0,
-            "limit {MAX_HANDSHAKES} równoległych handshake'ów został przekroczony"
+            MAX_HANDSHAKES,
+            "silent connections never take an Argon2id slot"
         );
 
-        // Zamknięcie wszystkich połączeń (także szóstego) musi zwrócić pełną pulę.
-        drop(streams.pop());
         drop(streams);
-        drop(extra_stream);
         assert!(
-            wait_until(|| host.available_handshake_permits() == MAX_HANDSHAKES).await,
-            "po zamknięciu połączeń pula permitów nie wróciła do {MAX_HANDSHAKES}; pozostało {}",
-            host.available_handshake_permits()
+            wait_until(|| host.pending_handshakes() == 0).await,
+            "pending: {}",
+            host.pending_handshakes()
         );
 
         host.stop();
@@ -1083,7 +1072,7 @@ mod tests {
         .unwrap();
         let host_addr = host.local_addr();
 
-        assert_eq!(host.available_handshake_permits(), MAX_HANDSHAKES);
+        assert_eq!(host.pending_handshakes(), 0);
 
         let mut streams = Vec::new();
         for _ in 0..MAX_HANDSHAKES {
@@ -1092,26 +1081,27 @@ mod tests {
         }
 
         for _ in 0..50 {
-            if host.available_handshake_permits() == 0 {
+            if host.pending_handshakes() == MAX_HANDSHAKES {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(host.available_handshake_permits(), 0);
+        assert_eq!(host.pending_handshakes(), MAX_HANDSHAKES);
+        assert_eq!(host.available_handshake_permits(), MAX_HANDSHAKES);
 
         tokio::time::pause();
         tokio::time::advance(HOST_HANDSHAKE_TIMEOUT + Duration::from_millis(100)).await;
         tokio::time::resume();
 
         for _ in 0..50 {
-            if host.available_handshake_permits() == MAX_HANDSHAKES {
+            if host.pending_handshakes() == 0 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(
-            host.available_handshake_permits(),
-            MAX_HANDSHAKES,
+            host.pending_handshakes(),
+            0,
             "Wszystkie sloty semafora handshake musza zostac zwolnione po timeout"
         );
 
@@ -1161,26 +1151,26 @@ mod tests {
         stream.flush().await.unwrap();
 
         for _ in 0..50 {
-            if host.available_handshake_permits() < MAX_HANDSHAKES {
+            if host.pending_handshakes() == 1 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(host.available_handshake_permits(), MAX_HANDSHAKES - 1);
+        assert_eq!(host.pending_handshakes(), 1);
 
         tokio::time::pause();
         tokio::time::advance(HOST_HANDSHAKE_TIMEOUT + Duration::from_millis(100)).await;
         tokio::time::resume();
 
         for _ in 0..50 {
-            if host.available_handshake_permits() == MAX_HANDSHAKES {
+            if host.pending_handshakes() == 0 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(
-            host.available_handshake_permits(),
-            MAX_HANDSHAKES,
+            host.pending_handshakes(),
+            0,
             "Slot semafora musi zostac zwolniony po timeoucie czesciowego handshake'u"
         );
 
@@ -3791,5 +3781,422 @@ mod tests {
         );
         let mut srv = srv.unwrap();
         srv.stop();
+    }
+
+    // =============================================================================================
+    // `10B.1h`: LAN Sync z pełnego audytu (`F-HIGH-12`..`15`)
+    // =============================================================================================
+
+    /// Strumień TCP do `addr` z adresu źródłowego `127.0.0.<n>` (osobny „komputer” w LAN).
+    async fn connect_from(addr: std::net::SocketAddr, n: u8) -> tokio::net::TcpStream {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket
+            .bind(std::net::SocketAddr::from(([127, 0, 0, n], 0)))
+            .unwrap();
+        socket.connect(addr).await.unwrap()
+    }
+
+    /// Czeka (w czasie rzeczywistym) na koniec strumienia; `None` po `limit`.
+    async fn eof_within(stream: &mut tokio::net::TcpStream, limit: Duration) -> Option<Duration> {
+        let started = std::time::Instant::now();
+        let mut buf = [0u8; 64];
+        loop {
+            match tokio::time::timeout(limit, stream.read(&mut buf)).await {
+                Ok(Ok(0) | Err(_)) => return Some(started.elapsed()),
+                Ok(Ok(_)) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+
+    async fn bound_host(secret: &str) -> (SyncHost, std::sync::mpsc::Receiver<SyncEvent>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let host = SyncHost::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            "HOST_STATION".to_string(),
+            secret.to_string(),
+            tx,
+        )
+        .await
+        .unwrap();
+        (host, rx)
+    }
+
+    /// `F-HIGH-12`: zatrzymanie Hosta w trakcie handshake'u nie zostawia sesji, która po
+    /// handshake'u trafiłaby do opróżnionej już listy peerów.
+    #[tokio::test]
+    async fn f_high_12_stop_during_a_handshake_leaves_no_session() {
+        let (mut host, _rx) = bound_host("shared_secret").await;
+        let addr = host.local_addr();
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        // ClientHello wysłane; Host zaczyna wyprowadzać klucz.
+        let hello = ClientHello {
+            magic: MAGIC.to_string(),
+            protocol: PROTOCOL_VERSION,
+            station: "LATE".to_string(),
+            client_nonce: [7; 16],
+        };
+        write_frame(&mut stream, &serde_json::to_vec(&hello).unwrap())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        host.stop();
+        assert!(
+            eof_within(&mut stream, Duration::from_secs(5))
+                .await
+                .is_some(),
+            "the handshake of a stopped host is cancelled"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(host.connected_peers(), 0);
+    }
+
+    /// `F-HIGH-12`: sesja kończy się, gdy zniknie nadawca sygnału zatrzymania, zamiast kręcić
+    /// pętlą do limitu bezczynności.
+    #[tokio::test]
+    async fn f_high_12_session_ends_when_the_stop_channel_closes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move {
+            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            peer_handshake(stream, "PEER", "secret").await.unwrap()
+        });
+        let (stream, _) = listener.accept().await.unwrap();
+        let host_side = host_handshake(
+            stream,
+            "HOST",
+            &[1; 16],
+            &derive_key("secret", &[1; 16]).unwrap(),
+        )
+        .await
+        .unwrap();
+        let _peer_side = client.await.unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        drop(stop_tx);
+        let (events, _rx) = std::sync::mpsc::channel();
+        let peers = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let ended = tokio::time::timeout(
+            Duration::from_secs(5),
+            host::run_host_peer_session(
+                1,
+                host_side.session,
+                peers,
+                events,
+                stop_rx,
+                None,
+                None,
+                "HOST".to_string(),
+            ),
+        )
+        .await;
+        assert!(
+            ended.is_ok(),
+            "the session must not spin until the idle limit"
+        );
+    }
+
+    /// `F-HIGH-13`: Host, który nie zna sekretu (jawny `ServerHello` i cisza), nie daje stanu
+    /// `Connected`, a QSO nie są do niego wysyłane.
+    #[tokio::test(start_paused = true)]
+    async fn f_high_13_peer_never_connects_to_a_host_without_the_secret() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _ = read_frame(&mut stream).await;
+                    let hello = ServerHello {
+                        protocol: PROTOCOL_VERSION,
+                        station: "FAKE".to_string(),
+                        salt: [3; 16],
+                        server_nonce: [4; 16],
+                    };
+                    let _ = write_frame(&mut stream, &serde_json::to_vec(&hello).unwrap()).await;
+                    let mut sink = [0u8; 1024];
+                    while matches!(stream.read(&mut sink).await, Ok(1..)) {}
+                });
+            }
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut peer = SyncPeer::start(addr, "PEER".to_string(), "secret".to_string(), tx);
+        for _ in 0..400 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!peer.is_connected(), "a host without the secret");
+            assert!(peer.broadcast_qso(sample_qso("SECRET_QSO")).is_err());
+        }
+        let connected = std::iter::from_fn(|| rx.try_recv().ok())
+            .any(|e| matches!(e, SyncEvent::Status(s) if s.state == SyncState::Connected));
+        assert!(!connected);
+        peer.stop();
+    }
+
+    /// `F-HIGH-13`: Host, który przyjmuje połączenie i milczy, nie wiesza Peera.
+    #[tokio::test(start_paused = true)]
+    async fn f_high_13_a_silent_host_does_not_hang_the_peer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut peer = SyncPeer::start(addr, "PEER".to_string(), "secret".to_string(), tx);
+        let mut timed_out = false;
+        for _ in 0..300 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            timed_out |= std::iter::from_fn(|| rx.try_recv().ok())
+                .any(|e| matches!(e, SyncEvent::Error(SyncError::Timeout)));
+            if timed_out {
+                break;
+            }
+        }
+        assert!(timed_out, "the handshake is bounded in time");
+        peer.stop();
+    }
+
+    /// `F-HIGH-14`: połączenia, które nic nie wysyłają, nie blokują handshake'u innego
+    /// komputera w sieci.
+    #[tokio::test]
+    async fn f_high_14_silent_connections_do_not_block_a_legit_peer() {
+        let (mut host, _rx) = bound_host("shared_secret").await;
+        let addr = host.local_addr();
+        let mut silent = Vec::new();
+        for n in 2..12 {
+            silent.push(connect_from(addr, n).await);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let legit = connect_from(addr, 1).await;
+        let joined = tokio::time::timeout(
+            Duration::from_secs(8),
+            peer_handshake(legit, "LEGIT", "shared_secret"),
+        )
+        .await;
+        assert!(
+            matches!(joined, Ok(Ok(_))),
+            "the legit peer is served at once"
+        );
+        drop(silent);
+        host.stop();
+    }
+
+    /// `F-HIGH-14`: połączenie bez `ClientHello` jest zamykane po krótkim czasie.
+    #[tokio::test]
+    async fn f_high_14_a_silent_connection_is_closed_quickly() {
+        let (mut host, _rx) = bound_host("shared_secret").await;
+        let mut stream = tokio::net::TcpStream::connect(host.local_addr())
+            .await
+            .unwrap();
+        let closed = eof_within(&mut stream, Duration::from_secs(6)).await;
+        assert!(
+            closed.is_some_and(|after| after < Duration::from_secs(5)),
+            "{closed:?}"
+        );
+        host.stop();
+    }
+
+    /// `F-HIGH-14`: jeden adres nie zajmie wszystkich miejsc na handshake.
+    #[tokio::test]
+    async fn f_high_14_connections_beyond_the_per_address_limit_are_closed() {
+        let (mut host, _rx) = bound_host("shared_secret").await;
+        let addr = host.local_addr();
+        let mut streams = Vec::new();
+        let limit = host::MAX_HANDSHAKES_PER_IP;
+        for _ in 0..limit + 6 {
+            streams.push(connect_from(addr, 9).await);
+        }
+        // Odczyt w czasie krótszym niż `CLIENT_HELLO_TIMEOUT`: liczą się tylko odrzucone od razu.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut closed = 0;
+        for stream in &mut streams {
+            if eof_within(stream, Duration::from_millis(20))
+                .await
+                .is_some()
+            {
+                closed += 1;
+            }
+        }
+        assert_eq!(
+            closed, 6,
+            "the connections above the limit are closed at once"
+        );
+        assert_eq!(host.pending_handshakes(), limit);
+        host.stop();
+    }
+
+    /// `F-HIGH-15`: porcja czeka na miejsce w kolejce zamiast przepadać (`try_send`).
+    #[tokio::test]
+    async fn f_high_15_catchup_waits_for_queue_space() {
+        let store = Arc::new(MemorySyncStore::new());
+        let q = sample_qso("WANTED");
+        store.insert_test_qso("DEFAULT", q.clone());
+        let (events, _rx) = std::sync::mpsc::channel();
+        let mut handler = CatchUpHandler::new("DEFAULT".to_string(), store, events);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let sender = SessionSender::from_channel(tx);
+        sender.try_send(Message::Ping).unwrap();
+        let reader = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut got = Vec::new();
+            while let Some(m) = rx.recv().await {
+                got.push(m);
+            }
+            got
+        });
+        handler
+            .handle_request(vec![q.identity()], true, &sender)
+            .await
+            .unwrap();
+        drop(sender);
+        let got = reader.await.unwrap();
+        assert!(
+            matches!(&got[..], [Message::Ping, Message::Records { qsos, last: true }] if qsos.len() == 1)
+        );
+    }
+
+    /// `F-HIGH-15`: po `last: true` zebrane tożsamości są zapominane — następna seria nie powtarza
+    /// starych żądań ani nie rośnie bez końca.
+    #[tokio::test]
+    async fn f_high_15_accumulators_start_over_after_the_last_chunk() {
+        let store = Arc::new(MemorySyncStore::new());
+        let (events, _rx) = std::sync::mpsc::channel();
+        let mut handler = CatchUpHandler::new("DEFAULT".to_string(), store, events);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let sender = SessionSender::from_channel(tx);
+        let wanted = sample_qso("REMOTE_ONLY").identity();
+        handler
+            .handle_inventory("DEFAULT", vec![wanted], true, &sender)
+            .await
+            .unwrap();
+        handler
+            .handle_inventory("DEFAULT", Vec::new(), true, &sender)
+            .await
+            .unwrap();
+        let requests: Vec<usize> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|m| match m {
+                Message::Request { identities, .. } => identities.len(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(requests, [1, 0]);
+    }
+
+    /// Magazyn, którego odczyt zawsze się nie udaje.
+    struct BrokenStore;
+
+    impl SyncStore for BrokenStore {
+        fn inventory<'a>(&'a self, _: &'a str) -> store::StoreFuture<'a, HashSet<QsoIdentity>> {
+            Box::pin(async { Err(SyncError::Store("disk".to_string())) })
+        }
+        fn records_for<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a HashSet<QsoIdentity>,
+        ) -> store::StoreFuture<'a, Vec<QsoRecord>> {
+            Box::pin(async { Err(SyncError::Store("disk".to_string())) })
+        }
+        fn import<'a>(&'a self, _: &'a str, _: Vec<QsoRecord>) -> store::StoreFuture<'a, usize> {
+            Box::pin(async { Err(SyncError::Store("disk".to_string())) })
+        }
+    }
+
+    /// `F-HIGH-15`: błąd procedury Catch-Up kończy sesję z komunikatem zamiast udawać pełną
+    /// synchronizację.
+    #[tokio::test]
+    async fn f_high_15_catchup_errors_end_the_session() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut host = SyncHost::bind_with_store(
+            "127.0.0.1:0".parse().unwrap(),
+            "HOST".to_string(),
+            "secret".to_string(),
+            Some("DEFAULT".to_string()),
+            Some(Arc::new(BrokenStore)),
+            tx,
+        )
+        .await
+        .unwrap();
+        let stream = tokio::net::TcpStream::connect(host.local_addr())
+            .await
+            .unwrap();
+        let joined = peer_handshake(stream, "PEER", "secret").await.unwrap();
+        let mut session = joined.session;
+        let ended = tokio::time::timeout(Duration::from_secs(10), async {
+            while session.recv().await.is_ok() {}
+        })
+        .await;
+        assert!(ended.is_ok(), "the host closes the session");
+        let reported = std::iter::from_fn(|| rx.try_recv().ok())
+            .any(|e| matches!(e, SyncEvent::Error(SyncError::Store(_))));
+        assert!(reported);
+        host.stop();
+    }
+
+    /// `F-HIGH-15`: seria większa niż limit jest błędem, a zebrane tożsamości są zapominane.
+    #[tokio::test]
+    async fn f_high_15_identity_limit_fails_and_clears() {
+        let store = Arc::new(MemorySyncStore::new());
+        let (events, _rx) = std::sync::mpsc::channel();
+        let mut handler =
+            CatchUpHandler::new("DEFAULT".to_string(), store, events).with_identity_limit(3);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let sender = SessionSender::from_channel(tx);
+        let ids = |prefix: &str, n: usize| -> Vec<QsoIdentity> {
+            (0..n)
+                .map(|i| sample_qso(&format!("{prefix}{i}")).identity())
+                .collect()
+        };
+        handler
+            .handle_inventory("DEFAULT", ids("A", 2), false, &sender)
+            .await
+            .unwrap();
+        let over = handler
+            .handle_inventory("DEFAULT", ids("B", 2), false, &sender)
+            .await;
+        assert!(
+            matches!(over, Err(SyncError::Deserialization(_))),
+            "{over:?}"
+        );
+        handler
+            .handle_inventory("DEFAULT", ids("C", 1), true, &sender)
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Message::Request { identities, last: true }) if identities.len() == 1
+        ));
+        for n in [3, 4] {
+            let result = handler.handle_request(ids("R", n), true, &sender).await;
+            assert_eq!(result.is_ok(), n <= 3, "{n}");
+        }
+    }
+
+    /// `F-HIGH-13`: Peer łączy się z Hostem `1.4.1`, który po handshake'u nie wysyła `Hello`,
+    /// lecz od razu inwentarz — każda poprawnie odszyfrowana wiadomość dowodzi znajomości sekretu.
+    #[tokio::test]
+    async fn f_high_13_peer_accepts_a_host_of_version_1_4_1() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let key = derive_key("secret", &[5; 16]).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let joined = host_handshake(stream, "OLD_HOST", &[5; 16], &key)
+                .await
+                .unwrap();
+            let mut session = joined.session;
+            session
+                .send(Message::Inventory {
+                    journal: "DEFAULT".to_string(),
+                    identities: Vec::new(),
+                    last: true,
+                })
+                .await
+                .unwrap();
+            while session.recv().await.is_ok() {}
+        });
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut peer = SyncPeer::start(addr, "PEER".to_string(), "secret".to_string(), tx);
+        assert!(wait_live(|| peer.is_connected()).await);
+        peer.stop();
     }
 }

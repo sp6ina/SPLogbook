@@ -24,6 +24,38 @@ pub const MAX_CHUNK_BYTES: usize = 1024 * 1024; // 1 MiB
 /// Rekordy przekraczające ten limit są odrzucane ze statusem \RecordTooLarge\ bez przerywania sesji.
 pub const MAX_RECORD_BYTES: usize = 6 * 1024 * 1024; // 6 MiB
 
+/// Najwięcej tożsamości QSO zbieranych z jednej serii `Inventory` albo `Request` (`10B.1h`,
+/// `F-HIGH-15`). Ponad dwa razy więcej niż największy mierzony dziennik (500 tys. QSO).
+pub const MAX_CATCHUP_IDENTITIES: usize = 1_000_000;
+
+/// Najdłuższe oczekiwanie na miejsce w kolejce sesji dla jednej porcji Catch-Up.
+pub const CATCHUP_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Wysyła porcję, czekając na miejsce w kolejce sesji (z limitem czasu) zamiast ją gubić.
+async fn send_chunk(sender: &SessionSender, chunk: Message) -> Result<(), SyncError> {
+    tokio::time::timeout(CATCHUP_SEND_TIMEOUT, sender.send(chunk))
+        .await
+        .map_err(|_| SyncError::Timeout)?
+}
+
+/// Dokłada porcję tożsamości do zbioru. Przekroczenie limitu czyści zbiór i jest błędem
+/// protokołu: druga strona przysłała więcej, niż może mieć jeden dziennik.
+fn accumulate(
+    accum: &mut HashSet<QsoIdentity>,
+    identities: Vec<QsoIdentity>,
+    limit: usize,
+) -> Result<(), SyncError> {
+    if accum.len().saturating_add(identities.len()) > limit {
+        accum.clear();
+        accum.shrink_to_fit();
+        return Err(SyncError::Deserialization(format!(
+            "catch-up: more than {limit} QSO identities from the other station"
+        )));
+    }
+    accum.extend(identities);
+    Ok(())
+}
+
 #[cfg(test)]
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OperationCounts {
@@ -531,6 +563,7 @@ pub struct CatchUpHandler {
     peer_inventory_complete: bool,
     peer_requests_accum: HashSet<QsoIdentity>,
     peer_requests_complete: bool,
+    identity_limit: usize,
 }
 
 impl CatchUpHandler {
@@ -548,7 +581,15 @@ impl CatchUpHandler {
             peer_inventory_complete: false,
             peer_requests_accum: HashSet::new(),
             peer_requests_complete: false,
+            identity_limit: MAX_CATCHUP_IDENTITIES,
         }
+    }
+
+    /// Inny limit tożsamości w jednej serii (testy).
+    #[must_use]
+    pub fn with_identity_limit(mut self, limit: usize) -> Self {
+        self.identity_limit = limit;
+        self
     }
 
     /// Zwraca aktywny dziennik synchronizacji.
@@ -562,7 +603,7 @@ impl CatchUpHandler {
         let identities: Vec<QsoIdentity> = local_inv.into_iter().collect();
         let chunks = chunk_inventory(&self.journal, &identities);
         for chunk in chunks {
-            sender.try_send(chunk)?;
+            send_chunk(sender, chunk).await?;
         }
         Ok(())
     }
@@ -581,20 +622,22 @@ impl CatchUpHandler {
             return Ok(());
         }
 
-        self.peer_inventory_accum.extend(identities);
+        accumulate(
+            &mut self.peer_inventory_accum,
+            identities,
+            self.identity_limit,
+        )?;
 
         if last {
             self.peer_inventory_complete = true;
+            // Seria zakończona: następna zaczyna się od pustego zbioru (`F-HIGH-15`).
+            let peer_inventory = std::mem::take(&mut self.peer_inventory_accum);
             let local_inv = self.store.inventory(&self.journal).await?;
-            let wanted: Vec<QsoIdentity> = self
-                .peer_inventory_accum
-                .difference(&local_inv)
-                .cloned()
-                .collect();
+            let wanted: Vec<QsoIdentity> = peer_inventory.difference(&local_inv).cloned().collect();
 
             let chunks = chunk_requests(&wanted);
             for chunk in chunks {
-                sender.try_send(chunk)?;
+                send_chunk(sender, chunk).await?;
             }
         }
 
@@ -609,18 +652,20 @@ impl CatchUpHandler {
         last: bool,
         sender: &SessionSender,
     ) -> Result<(), SyncError> {
-        self.peer_requests_accum.extend(identities);
+        accumulate(
+            &mut self.peer_requests_accum,
+            identities,
+            self.identity_limit,
+        )?;
 
         if last {
             self.peer_requests_complete = true;
-            let records = self
-                .store
-                .records_for(&self.journal, &self.peer_requests_accum)
-                .await?;
+            let requested = std::mem::take(&mut self.peer_requests_accum);
+            let records = self.store.records_for(&self.journal, &requested).await?;
 
             let chunks = chunk_records(&records, Some(&self.events));
             for chunk in chunks {
-                sender.try_send(chunk)?;
+                send_chunk(sender, chunk).await?;
             }
         }
 

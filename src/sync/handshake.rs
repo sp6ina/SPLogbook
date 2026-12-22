@@ -21,7 +21,9 @@ pub struct HandshakeResult {
 }
 
 /// Odbiera i waliduje wstępną ramkę `ClientHello` (z limitem 4 KiB) przed kosztownym Argon2id.
-async fn recv_and_validate_client_hello(stream: &mut TcpStream) -> Result<ClientHello, SyncError> {
+pub(super) async fn recv_and_validate_client_hello(
+    stream: &mut TcpStream,
+) -> Result<ClientHello, SyncError> {
     let client_hello_bytes = read_frame_with_limit(stream, MAX_HANDSHAKE_FRAME_BYTES).await?;
     let client_hello: ClientHello = if let Ok(h) = serde_json::from_slice(&client_hello_bytes) {
         h
@@ -61,7 +63,7 @@ async fn recv_and_validate_client_hello(stream: &mut TcpStream) -> Result<Client
     Ok(client_hello)
 }
 
-async fn finish_host_handshake(
+pub(super) async fn finish_host_handshake(
     mut stream: TcpStream,
     client_hello: ClientHello,
     server_station: &str,
@@ -115,11 +117,7 @@ pub async fn host_handshake_with_secret(
     secret: &str,
 ) -> Result<HandshakeResult, SyncError> {
     let client_hello = recv_and_validate_client_hello(&mut stream).await?;
-    let secret_owned = secret.to_string();
-    let salt_copy = *server_salt;
-    let server_key = tokio::task::spawn_blocking(move || derive_key(&secret_owned, &salt_copy))
-        .await
-        .map_err(|e| SyncError::Io(format!("key derivation task failed: {e}")))??;
+    let server_key = derive_key_off_runtime(secret, server_salt).await?;
     finish_host_handshake(
         stream,
         client_hello,
@@ -128,6 +126,18 @@ pub async fn host_handshake_with_secret(
         &server_key,
     )
     .await
+}
+
+/// Argon2id w puli wątków blokujących, poza wątkami wykonawczymi Tokio.
+pub(super) async fn derive_key_off_runtime(
+    secret: &str,
+    salt: &[u8; SALT_LEN],
+) -> Result<[u8; KEY_LEN], SyncError> {
+    let secret_owned = secret.to_string();
+    let salt_copy = *salt;
+    tokio::task::spawn_blocking(move || derive_key(&secret_owned, &salt_copy))
+        .await
+        .map_err(|e| SyncError::Io(format!("key derivation task failed: {e}")))?
 }
 
 /// Wykonuje handshake po stronie Hosta (serwera).
