@@ -389,6 +389,140 @@ pub fn render_bandmap_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
     }
 }
 
+/// Środek pierwszej linii etykiet spotów pod górną krawędzią płótna.
+const LABEL_TOP: f32 = 32.0;
+/// Odstęp kolejnych linii etykiet.
+const LABEL_LANE: f32 = 15.0;
+/// Najmniejszy poziomy odstęp etykiet w jednej linii.
+const LABEL_GAP: f32 = 6.0;
+/// Połowa wysokości etykiety (10 pt) i pas osi częstotliwości pod etykietami.
+const LABEL_HALF_HEIGHT: f32 = 6.0;
+const AXIS_BAND: f32 = 20.0;
+
+/// Liczba linii etykiet, które w całości mieszczą się nad osią płótna o wysokości `height`
+/// (co najmniej jedna).
+pub(crate) fn label_lanes(height: f32) -> usize {
+    let room = height - AXIS_BAND - LABEL_HALF_HEIGHT - LABEL_TOP;
+    if room < 0.0 {
+        1
+    } else {
+        (room / LABEL_LANE).floor() as usize + 1
+    }
+}
+
+/// Etykiety skali po ułożeniu w linie.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct LabelStack {
+    /// Linia każdej etykiety; `None` — etykieta schowana w znaczniku przepełnienia.
+    pub lanes: Vec<Option<usize>>,
+    pub overflow: Vec<StackOverflow>,
+}
+
+/// Znacznik `+N` w ostatniej linii zamiast etykiet, które się nie zmieściły.
+#[derive(Debug, PartialEq)]
+pub(crate) struct StackOverflow {
+    pub x: f32,
+    pub lane: usize,
+    /// Indeksy schowanych etykiet (w kolejności wejścia).
+    pub members: Vec<usize>,
+}
+
+/// Układa etykiety `(x, połowa szerokości)` w linie bez nakładania (pierwsza wolna linia, jak
+/// dotąd), ale w najwyżej `max_lanes` liniach. Etykiety spoza zakresu i etykiety ostatniej
+/// linii, które na nie nachodzą, chowa w znaczniku `+N` w ostatniej linii, więc żadna nie
+/// zostaje ucięta ani nie wychodzi poza płótno (`10B.1i`).
+pub(crate) fn stack_labels(labels: &[(f32, f32)], max_lanes: usize, gap: f32) -> LabelStack {
+    let last = max_lanes.max(1) - 1;
+    let mut lane_ends: Vec<f32> = Vec::new();
+    let mut lanes = Vec::with_capacity(labels.len());
+    for &(x, half_width) in labels {
+        let mut lane = 0;
+        while lane < lane_ends.len() && lane_ends[lane] + gap > x - half_width {
+            lane += 1;
+        }
+        if lane == lane_ends.len() {
+            lane_ends.push(x + half_width);
+        } else {
+            lane_ends[lane] = lane_ends[lane].max(x + half_width);
+        }
+        lanes.push(lane);
+    }
+
+    // Grupy schowanych etykiet: przedziały `[x − w, x + w]` scalane przy nakładaniu.
+    let span = |n: usize| (labels[n].0 - labels[n].1, labels[n].0 + labels[n].1);
+    let mut groups: Vec<(f32, f32, Vec<usize>)> = Vec::new();
+    for n in (0..labels.len()).filter(|n| lanes[*n] > last) {
+        let (lo, hi) = span(n);
+        groups.push((lo, hi, vec![n]));
+    }
+    if groups.is_empty() {
+        return LabelStack {
+            lanes: lanes.into_iter().map(Some).collect(),
+            overflow: Vec::new(),
+        };
+    }
+    let mut hidden = vec![false; labels.len()];
+    loop {
+        groups.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut merged: Vec<(f32, f32, Vec<usize>)> = Vec::new();
+        for group in groups {
+            match merged.last_mut() {
+                Some(prev) if prev.1 + gap > group.0 => {
+                    prev.1 = prev.1.max(group.1);
+                    prev.2.extend(group.2);
+                }
+                _ => merged.push(group),
+            }
+        }
+        groups = merged;
+        for group in &groups {
+            for n in &group.2 {
+                hidden[*n] = true;
+            }
+        }
+        // Etykieta ostatniej linii pod znacznikiem też idzie do grupy.
+        let mut grew = false;
+        let candidates: Vec<usize> = (0..labels.len())
+            .filter(|n| lanes[*n] == last && !hidden[*n])
+            .collect();
+        for n in candidates {
+            let (lo, hi) = span(n);
+            if let Some(group) = groups.iter_mut().find(|g| lo < g.1 + gap && hi + gap > g.0) {
+                group.0 = group.0.min(lo);
+                group.1 = group.1.max(hi);
+                group.2.push(n);
+                hidden[n] = true;
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let overflow = groups
+        .into_iter()
+        .map(|(_, _, mut members)| {
+            members.sort_unstable();
+            let (lo, hi) = members.iter().fold((f32::MAX, f32::MIN), |(lo, hi), n| {
+                (lo.min(labels[*n].0), hi.max(labels[*n].0))
+            });
+            StackOverflow {
+                x: f32::midpoint(lo, hi),
+                lane: last,
+                members,
+            }
+        })
+        .collect();
+    LabelStack {
+        lanes: lanes
+            .into_iter()
+            .zip(hidden)
+            .map(|(lane, hidden)| (!hidden).then_some(lane))
+            .collect(),
+        overflow,
+    }
+}
+
 /// Jeden pasek: wybór źródła pasma, powiększenie, odpięcie/zamknięcie, skala z planem pasm,
 /// spotami i znacznikami VFO/split oraz lista stacji pasma z QSY.
 fn render_pane(
@@ -530,7 +664,9 @@ fn render_pane(
         }
 
         if ui.is_rect_visible(rect) {
-            let painter = ui.painter();
+            // `10B.1i`: wszystko z płótna (etykiety, linie, znaczniki VFO/split) jest przycinane
+            // do jego prostokąta — nic nie wychodzi na listę stacji pod skalą.
+            let painter = ui.painter_at(rect);
             let x_of = |hz: u64| {
                 rect.min.x
                     + ((hz.saturating_sub(min_freq)) as f32 / freq_span).clamp(0.0, 1.0)
@@ -597,40 +733,60 @@ fn render_pane(
             }
 
             // 3. Spoty klastra z indeksu pasma (rosnąco po częstotliwości), etykiety w liniach,
-            // żeby się nie nakładały.
-            let lane_height = 15.0_f32;
-            let gap = 6.0_f32;
-            let mut lane_ends: Vec<f32> = Vec::new();
-            for spot in view.spots.iter().map(|n| &spots[*n]) {
-                let hz = spot_hz(spot);
-                if hz < min_freq || hz > max_freq {
-                    continue;
-                }
-                let x_pos = x_of(hz);
-                let half_width = (spot.dx_call.len() as f32) * 5.0_f32 + 4.0;
-                let mut lane = 0;
-                while lane < lane_ends.len() && lane_ends[lane] + gap > x_pos - half_width {
-                    lane += 1;
-                }
-                if lane == lane_ends.len() {
-                    lane_ends.push(x_pos + half_width);
-                } else {
-                    lane_ends[lane] = lane_ends[lane].max(x_pos + half_width);
-                }
+            // żeby się nie nakładały. `10B.1i`: tylko tyle linii, ile mieści się nad osią; stos
+            // wyższy niż płótno kończy w ostatniej linii znacznik `+N` (lista znaków w podpowiedzi).
+            let visible: Vec<&DxSpot> = view
+                .spots
+                .iter()
+                .map(|n| &spots[*n])
+                .filter(|spot| (min_freq..=max_freq).contains(&spot_hz(spot)))
+                .collect();
+            let placed: Vec<(f32, f32)> = visible
+                .iter()
+                .map(|spot| {
+                    let half_width = (spot.dx_call.len() as f32) * 5.0_f32 + 4.0;
+                    (x_of(spot_hz(spot)), half_width)
+                })
+                .collect();
+            let lane_y = |lane: usize| rect.min.y + LABEL_TOP + (lane as f32) * LABEL_LANE;
+            let stack = stack_labels(&placed, label_lanes(rect.height()), LABEL_GAP);
+            for ((spot, (x_pos, _)), lane) in visible.iter().zip(&placed).zip(&stack.lanes) {
                 painter.line_segment(
                     [
-                        egui::pos2(x_pos, rect.min.y + 24.0),
-                        egui::pos2(x_pos, rect.max.y - 20.0),
+                        egui::pos2(*x_pos, rect.min.y + 24.0),
+                        egui::pos2(*x_pos, rect.max.y - 20.0),
                     ],
                     egui::Stroke::new(1.5_f32, palette.warning),
                 );
-                painter.text(
-                    egui::pos2(x_pos, rect.min.y + 32.0 + (lane as f32) * lane_height),
+                if let Some(lane) = lane {
+                    painter.text(
+                        egui::pos2(*x_pos, lane_y(*lane)),
+                        egui::Align2::CENTER_CENTER,
+                        &spot.dx_call,
+                        egui::FontId::proportional(10.0),
+                        palette.warning,
+                    );
+                }
+            }
+            for overflow in &stack.overflow {
+                let marker = painter.text(
+                    egui::pos2(overflow.x, lane_y(overflow.lane)),
                     egui::Align2::CENTER_CENTER,
-                    &spot.dx_call,
+                    format!("+{}", overflow.members.len()),
                     egui::FontId::proportional(10.0),
-                    palette.warning,
+                    palette.text_primary,
                 );
+                if response
+                    .hover_pos()
+                    .is_some_and(|pos| marker.expand(3.0).contains(pos))
+                {
+                    let calls: Vec<&str> = overflow
+                        .members
+                        .iter()
+                        .map(|n| visible[*n].dx_call.as_str())
+                        .collect();
+                    response.clone().on_hover_text_at_pointer(calls.join(", "));
+                }
             }
 
             // 4. Znaczniki VFO i split — tylko na paśmie, w którym leżą.
@@ -790,5 +946,37 @@ mod tests {
             .map(|n| spots[*n].dx_call.as_str())
             .collect();
         assert_eq!(forty, ["M"]);
+    }
+
+    /// `10B.1i`: stos wyższy niż płótno kończy się znacznikiem `+N` w ostatniej linii; etykiety
+    /// obok stosu (bez nakładania) zostają widoczne w każdej linii.
+    #[test]
+    fn b1i_label_stack_overflows_into_one_marker() {
+        assert_eq!(label_lanes(100.0), 3);
+        assert_eq!(label_lanes(40.0), 1);
+        let mut labels = vec![(100.0, 20.0); 20];
+        labels.push((400.0, 20.0));
+        labels.extend([(700.0, 20.0); 3]);
+        let stack = stack_labels(&labels, 3, 6.0);
+        let shown: Vec<usize> = stack.lanes.iter().flatten().copied().collect();
+        assert!(shown.iter().all(|lane| *lane < 3), "{shown:?}");
+        assert_eq!(stack.lanes[..2], [Some(0), Some(1)]);
+        assert_eq!(stack.overflow.len(), 1);
+        let marker = &stack.overflow[0];
+        assert_eq!(
+            (marker.x, marker.lane, marker.members.len()),
+            (100.0, 2, 18)
+        );
+        assert_eq!(stack.lanes[20], Some(0), "a separate spot keeps its label");
+        assert_eq!(
+            stack.lanes[21..],
+            [Some(0), Some(1), Some(2)],
+            "a full stack fits"
+        );
+        assert_eq!(
+            stack_labels(&labels[20..], 3, 6.0).overflow,
+            Vec::new(),
+            "no marker without overflow"
+        );
     }
 }

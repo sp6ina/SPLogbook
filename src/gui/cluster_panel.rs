@@ -613,279 +613,300 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     let mut tune_target: Option<(DxSpot, Option<String>, Option<String>)> = None;
     let mut save_settings = false;
 
-    ui.horizontal(|ui| {
-        // Boczny panel filtrów
-        if app.cluster.show_filter_sidebar {
-            ui.group(|ui| {
-                ui.set_width(170.0);
-                ui.vertical(|ui| {
-                    ui.label(
-                        egui::RichText::new(tr(key::CLUSTER_FILTER_TITLE, lang))
-                            .strong()
-                            .color(palette.accent),
-                    );
-                    ui.add_space(2.0);
-
-                    ui.label(
-                        egui::RichText::new(tr(key::CLUSTER_FILTER_SEARCH, lang))
-                            .size(10.0)
-                            .color(palette.text_muted),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut app.cluster.search_query)
-                            .id(egui::Id::new("filter_text_edit"))
-                            .hint_text("SP, W1, POTA")
-                            .desired_width(155.0),
-                    );
-
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(format!("{}:", tr(key::QSO_BAND, lang)))
-                            .size(10.0)
-                            .color(palette.text_muted),
-                    );
-                    egui::ComboBox::from_id_salt("sidebar_band_combo")
-                        .selected_text(&app.cluster.filter_band_selection)
-                        .width(155.0)
-                        .show_ui(ui, |ui| {
-                            for band in &[
-                                "ALL", "VFO", "160m", "80m", "40m", "30m", "20m", "17m", "15m",
-                                "12m", "10m", "6m", "2m", "70cm",
-                            ] {
-                                ui.selectable_value(
-                                    &mut app.cluster.filter_band_selection,
-                                    band.to_string(),
-                                    *band,
+    // `10B.1i`: filtry i tabela w wierszu o pełnej pozostałej wysokości panelu. `ui.horizontal`
+    // zaczyna od wysokości jednego wiersza, więc `ScrollArea` dostawała minimalne 64 px
+    // (ok. 2,5 wiersza spotów), niezależnie od rozmiaru panelu czy okna.
+    let body_size = ui.available_size();
+    ui.allocate_ui_with_layout(
+        body_size,
+        egui::Layout::left_to_right(egui::Align::Min),
+        |ui| {
+            // Boczny panel filtrów. `10B.1i`: przewijany w granicach wysokości panelu, żeby
+            // wysoki panel filtrów nie powiększał okna klastra ani nie ucinał tabeli.
+            if app.cluster.show_filter_sidebar {
+                let sidebar_height = ui.available_height();
+                egui::ScrollArea::vertical()
+                    .id_salt("cluster_filter_sidebar")
+                    .auto_shrink([true, true])
+                    .max_height(sidebar_height)
+                    .show(ui, |ui| {
+                        ui.group(|ui| {
+                            ui.set_width(170.0);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    egui::RichText::new(tr(key::CLUSTER_FILTER_TITLE, lang))
+                                        .strong()
+                                        .color(palette.accent),
                                 );
-                            }
-                        });
+                                ui.add_space(2.0);
 
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(format!("{}:", tr(key::QSO_MODE, lang)))
-                            .size(10.0)
-                            .color(palette.text_muted),
-                    );
-                    egui::ComboBox::from_id_salt("sidebar_mode_combo")
-                        .selected_text(&app.cluster.filter_mode_selection)
-                        .width(155.0)
-                        .show_ui(ui, |ui| {
-                            for mode in &["ALL", "CW", "SSB", "DIGI"] {
-                                ui.selectable_value(
-                                    &mut app.cluster.filter_mode_selection,
-                                    mode.to_string(),
-                                    *mode,
+                                ui.label(
+                                    egui::RichText::new(tr(key::CLUSTER_FILTER_SEARCH, lang))
+                                        .size(10.0)
+                                        .color(palette.text_muted),
                                 );
-                            }
-                        });
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut app.cluster.search_query)
+                                        .id(egui::Id::new("filter_text_edit"))
+                                        .hint_text("SP, W1, POTA")
+                                        .desired_width(155.0),
+                                );
 
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(tr(key::CLUSTER_FILTER_SOURCE, lang))
-                            .size(10.0)
-                            .color(palette.text_muted),
-                    );
-                    egui::ComboBox::from_id_salt("sidebar_source_combo")
-                        .selected_text(&app.cluster.filter_source)
-                        .width(155.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut app.cluster.filter_source,
-                                "ALL".to_string(),
-                                tr(key::CLUSTER_FILTER_SOURCE_ALL, lang),
-                            );
-                            ui.selectable_value(
-                                &mut app.cluster.filter_source,
-                                "HUMAN".to_string(),
-                                tr(key::CLUSTER_FILTER_SOURCE_HUMAN, lang),
-                            );
-                            ui.selectable_value(
-                                &mut app.cluster.filter_source,
-                                "RBN".to_string(),
-                                tr(key::CLUSTER_FILTER_SOURCE_SKIMMER, lang),
-                            );
-                        });
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(format!("{}:", tr(key::QSO_BAND, lang)))
+                                        .size(10.0)
+                                        .color(palette.text_muted),
+                                );
+                                egui::ComboBox::from_id_salt("sidebar_band_combo")
+                                    .selected_text(&app.cluster.filter_band_selection)
+                                    .width(155.0)
+                                    .show_ui(ui, |ui| {
+                                        for band in &[
+                                            "ALL", "VFO", "160m", "80m", "40m", "30m", "20m",
+                                            "17m", "15m", "12m", "10m", "6m", "2m", "70cm",
+                                        ] {
+                                            ui.selectable_value(
+                                                &mut app.cluster.filter_band_selection,
+                                                band.to_string(),
+                                                *band,
+                                            );
+                                        }
+                                    });
 
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.checkbox(
-                        &mut app.cluster.filter_pota_sota_only,
-                        tr(key::CLUSTER_FILTER_POTA_SOTA_ONLY, lang),
-                    );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(format!("{}:", tr(key::QSO_MODE, lang)))
+                                        .size(10.0)
+                                        .color(palette.text_muted),
+                                );
+                                egui::ComboBox::from_id_salt("sidebar_mode_combo")
+                                    .selected_text(&app.cluster.filter_mode_selection)
+                                    .width(155.0)
+                                    .show_ui(ui, |ui| {
+                                        for mode in &["ALL", "CW", "SSB", "DIGI"] {
+                                            ui.selectable_value(
+                                                &mut app.cluster.filter_mode_selection,
+                                                mode.to_string(),
+                                                *mode,
+                                            );
+                                        }
+                                    });
 
-                    ui.add_space(8.0);
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{}\n{}/{}",
-                            tr(key::CLUSTER_FILTER_SHOWN_LABEL, lang),
-                            shown_spots,
-                            total_spots
-                        ))
-                        .size(10.0)
-                        .color(palette.text_muted),
-                    );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(tr(key::CLUSTER_FILTER_SOURCE, lang))
+                                        .size(10.0)
+                                        .color(palette.text_muted),
+                                );
+                                egui::ComboBox::from_id_salt("sidebar_source_combo")
+                                    .selected_text(&app.cluster.filter_source)
+                                    .width(155.0)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut app.cluster.filter_source,
+                                            "ALL".to_string(),
+                                            tr(key::CLUSTER_FILTER_SOURCE_ALL, lang),
+                                        );
+                                        ui.selectable_value(
+                                            &mut app.cluster.filter_source,
+                                            "HUMAN".to_string(),
+                                            tr(key::CLUSTER_FILTER_SOURCE_HUMAN, lang),
+                                        );
+                                        ui.selectable_value(
+                                            &mut app.cluster.filter_source,
+                                            "RBN".to_string(),
+                                            tr(key::CLUSTER_FILTER_SOURCE_SKIMMER, lang),
+                                        );
+                                    });
 
-                    if ui.button(tr(key::CLUSTER_FILTER_CLEAR_BTN, lang)).clicked() {
-                        app.cluster.search_query.clear();
-                        app.cluster.filter_band_selection = "ALL".to_string();
-                        app.cluster.filter_mode_selection = "ALL".to_string();
-                        app.cluster.filter_source = "ALL".to_string();
-                        app.cluster.filter_pota_sota_only = false;
-                    }
+                                ui.add_space(6.0);
+                                ui.separator();
+                                ui.checkbox(
+                                    &mut app.cluster.filter_pota_sota_only,
+                                    tr(key::CLUSTER_FILTER_POTA_SOTA_ONLY, lang),
+                                );
 
-                    ui.add_space(6.0);
-                    egui::CollapsingHeader::new(tr(key::CLUSTER_SPOT_SETTINGS, lang))
-                        .id_salt("cluster_spot_settings")
-                        .show(ui, |ui| {
-                            save_settings |= render_spot_settings(
-                                ui,
-                                &mut app.config.cluster_spots,
-                                app.cluster.award_last_error.as_ref(),
-                                lang,
-                            );
-                        });
-                });
-            });
-            ui.separator();
-        }
-
-        // Tabela spotów klastra. `10B.1b` (pkt 14): wirtualizacja `ScrollArea::show_rows` —
-        // rysowane (i oceniane odznaką `cluster_spot_badge`) są wyłącznie widoczne wiersze, a
-        // nie 500 wierszy × 7 kolumn po każdym zapisie QSO. Wiersz 0 to nagłówek (przewija się
-        // z listą, jak dotąd).
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
-            let row_height = ui.spacing().interact_size.y;
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show_rows(ui, row_height, filtered_spots.len() + 1, |ui, rows| {
-                    let widths_id = egui::Id::new("cluster_spots_widths");
-                    let mut cells = SpotCells {
-                        widths: ui
-                            .data(|d| d.get_temp::<[f32; SPOT_COLUMNS]>(widths_id))
-                            .unwrap_or_default(),
-                        reserve: true,
-                    };
-                    // Układ od góry: `ui.horizontal` środkowałby widoczne wiersze w pionie.
-                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                        egui::Grid::new("cluster_spots_grid")
-                            .striped(true)
-                            .start_row(rows.start)
-                            .spacing([8.0, 4.0])
-                            .min_row_height(row_height)
-                            .show(ui, |ui| {
-                                if rows.start == 0 {
-                                    for (column, title) in [
-                                        key::CLUSTER_DX,
-                                        key::CLUSTER_FREQ,
-                                        key::QSO_BAND,
-                                        key::CLUSTER_COL_PROGRAM_REF,
-                                        key::CLUSTER_SPOTTER,
-                                        key::CLUSTER_COMMENT,
-                                        key::CLUSTER_TIME,
-                                    ]
-                                    .into_iter()
-                                    .enumerate()
-                                    {
-                                        cells.show(ui, column, |ui| {
-                                            ui.label(egui::RichText::new(tr(title, lang)).strong())
-                                        });
-                                    }
-                                    cells.end_row(ui);
-                                }
-                                for row in rows.start.max(1)..rows.end {
-                                    let Some((position, pota_ref, sota_ref)) =
-                                        filtered_spots.get(row - 1)
-                                    else {
-                                        continue;
-                                    };
-                                    let Some(spot) = app.cluster.spots.get(*position).cloned()
-                                    else {
-                                        continue;
-                                    };
-                                    let badge = app.cluster_spot_badge(&spot);
-                                    let palette = ui.palette();
-                                    let call = egui::RichText::new(format!(
-                                        "{}{}",
-                                        spot.dx_call,
-                                        badge.suffix()
+                                ui.add_space(8.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{}\n{}/{}",
+                                        tr(key::CLUSTER_FILTER_SHOWN_LABEL, lang),
+                                        shown_spots,
+                                        total_spots
                                     ))
-                                    .strong()
-                                    .color(badge.color(&palette));
-                                    if cells
-                                        .show(ui, 0, |ui| ui.button(call))
-                                        .on_hover_text(tr(key::CLUSTER_TUNE_TOOLTIP, lang))
-                                        .clicked()
-                                    {
-                                        tune_target = Some((
-                                            spot.clone(),
-                                            pota_ref.clone(),
-                                            sota_ref.clone(),
-                                        ));
-                                    }
+                                    .size(10.0)
+                                    .color(palette.text_muted),
+                                );
 
-                                    cells.show(ui, 1, |ui| {
-                                        ui.label(format!("{:.1} kHz", spot.frequency_khz))
-                                    });
-                                    cells.show(ui, 2, |ui| {
-                                        ui.label(
-                                            egui::RichText::new(&spot.band).color(palette.warning),
-                                        )
-                                    });
-
-                                    // Kolumna referencji POTA / SOTA
-                                    let reference = match (pota_ref, sota_ref) {
-                                        (Some(p), _) => egui::RichText::new(format!("🌲 {p}"))
-                                            .color(palette.success)
-                                            .strong()
-                                            .size(11.0),
-                                        (None, Some(s)) => egui::RichText::new(format!("⛰️ {s}"))
-                                            .color(palette.warning)
-                                            .strong()
-                                            .size(11.0),
-                                        (None, None) => egui::RichText::new("-"),
-                                    };
-                                    cells.show(ui, 3, |ui| ui.label(reference));
-
-                                    cells.show(ui, 4, |ui| {
-                                        ui.label(
-                                            egui::RichText::new(&spot.spotter)
-                                                .color(palette.text_muted),
-                                        )
-                                    });
-                                    cells.show(ui, 5, |ui| {
-                                        ui.label(egui::RichText::new(&spot.comment).size(11.0))
-                                    });
-
-                                    // Czas spotu + wiek (minuty/godziny od odebrania)
-                                    let age_secs = (jiff::Timestamp::now().as_second()
-                                        - spot.received_at)
-                                        .max(0);
-                                    let age_text = if age_secs < 60 {
-                                        format!("{age_secs}s")
-                                    } else if age_secs < 3600 {
-                                        format!("{}m", age_secs / 60)
-                                    } else {
-                                        format!("{}h", age_secs / 3600)
-                                    };
-                                    cells.show(ui, 6, |ui| {
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "{} ({})",
-                                                spot.time_utc, age_text
-                                            ))
-                                            .size(10.0)
-                                            .color(palette.text_muted),
-                                        )
-                                    });
-                                    cells.end_row(ui);
+                                if ui.button(tr(key::CLUSTER_FILTER_CLEAR_BTN, lang)).clicked() {
+                                    app.cluster.search_query.clear();
+                                    app.cluster.filter_band_selection = "ALL".to_string();
+                                    app.cluster.filter_mode_selection = "ALL".to_string();
+                                    app.cluster.filter_source = "ALL".to_string();
+                                    app.cluster.filter_pota_sota_only = false;
                                 }
+
+                                ui.add_space(6.0);
+                                egui::CollapsingHeader::new(tr(key::CLUSTER_SPOT_SETTINGS, lang))
+                                    .id_salt("cluster_spot_settings")
+                                    .show(ui, |ui| {
+                                        save_settings |= render_spot_settings(
+                                            ui,
+                                            &mut app.config.cluster_spots,
+                                            app.cluster.award_last_error.as_ref(),
+                                            lang,
+                                        );
+                                    });
                             });
+                        });
                     });
-                    ui.data_mut(|d| d.insert_temp(widths_id, cells.widths));
-                });
-        });
-    });
+                ui.separator();
+            }
+
+            // Tabela spotów klastra. `10B.1b` (pkt 14): wirtualizacja `ScrollArea::show_rows` —
+            // rysowane (i oceniane odznaką `cluster_spot_badge`) są wyłącznie widoczne wiersze, a
+            // nie 500 wierszy × 7 kolumn po każdym zapisie QSO. Wiersz 0 to nagłówek (przewija się
+            // z listą, jak dotąd).
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                let row_height = ui.spacing().interact_size.y;
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show_rows(ui, row_height, filtered_spots.len() + 1, |ui, rows| {
+                        let widths_id = egui::Id::new("cluster_spots_widths");
+                        let mut cells = SpotCells {
+                            widths: ui
+                                .data(|d| d.get_temp::<[f32; SPOT_COLUMNS]>(widths_id))
+                                .unwrap_or_default(),
+                            reserve: true,
+                        };
+                        // Układ od góry: `ui.horizontal` środkowałby widoczne wiersze w pionie.
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                            egui::Grid::new("cluster_spots_grid")
+                                .striped(true)
+                                .start_row(rows.start)
+                                .spacing([8.0, 4.0])
+                                .min_row_height(row_height)
+                                .show(ui, |ui| {
+                                    if rows.start == 0 {
+                                        for (column, title) in [
+                                            key::CLUSTER_DX,
+                                            key::CLUSTER_FREQ,
+                                            key::QSO_BAND,
+                                            key::CLUSTER_COL_PROGRAM_REF,
+                                            key::CLUSTER_SPOTTER,
+                                            key::CLUSTER_COMMENT,
+                                            key::CLUSTER_TIME,
+                                        ]
+                                        .into_iter()
+                                        .enumerate()
+                                        {
+                                            cells.show(ui, column, |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(tr(title, lang)).strong(),
+                                                )
+                                            });
+                                        }
+                                        cells.end_row(ui);
+                                    }
+                                    for row in rows.start.max(1)..rows.end {
+                                        let Some((position, pota_ref, sota_ref)) =
+                                            filtered_spots.get(row - 1)
+                                        else {
+                                            continue;
+                                        };
+                                        let Some(spot) = app.cluster.spots.get(*position).cloned()
+                                        else {
+                                            continue;
+                                        };
+                                        let badge = app.cluster_spot_badge(&spot);
+                                        let palette = ui.palette();
+                                        let call = egui::RichText::new(format!(
+                                            "{}{}",
+                                            spot.dx_call,
+                                            badge.suffix()
+                                        ))
+                                        .strong()
+                                        .color(badge.color(&palette));
+                                        if cells
+                                            .show(ui, 0, |ui| ui.button(call))
+                                            .on_hover_text(tr(key::CLUSTER_TUNE_TOOLTIP, lang))
+                                            .clicked()
+                                        {
+                                            tune_target = Some((
+                                                spot.clone(),
+                                                pota_ref.clone(),
+                                                sota_ref.clone(),
+                                            ));
+                                        }
+
+                                        cells.show(ui, 1, |ui| {
+                                            ui.label(format!("{:.1} kHz", spot.frequency_khz))
+                                        });
+                                        cells.show(ui, 2, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(&spot.band)
+                                                    .color(palette.warning),
+                                            )
+                                        });
+
+                                        // Kolumna referencji POTA / SOTA
+                                        let reference = match (pota_ref, sota_ref) {
+                                            (Some(p), _) => egui::RichText::new(format!("🌲 {p}"))
+                                                .color(palette.success)
+                                                .strong()
+                                                .size(11.0),
+                                            (None, Some(s)) => {
+                                                egui::RichText::new(format!("⛰️ {s}"))
+                                                    .color(palette.warning)
+                                                    .strong()
+                                                    .size(11.0)
+                                            }
+                                            (None, None) => egui::RichText::new("-"),
+                                        };
+                                        cells.show(ui, 3, |ui| ui.label(reference));
+
+                                        cells.show(ui, 4, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(&spot.spotter)
+                                                    .color(palette.text_muted),
+                                            )
+                                        });
+                                        cells.show(ui, 5, |ui| {
+                                            ui.label(egui::RichText::new(&spot.comment).size(11.0))
+                                        });
+
+                                        // Czas spotu + wiek (minuty/godziny od odebrania)
+                                        let age_secs = (jiff::Timestamp::now().as_second()
+                                            - spot.received_at)
+                                            .max(0);
+                                        let age_text = if age_secs < 60 {
+                                            format!("{age_secs}s")
+                                        } else if age_secs < 3600 {
+                                            format!("{}m", age_secs / 60)
+                                        } else {
+                                            format!("{}h", age_secs / 3600)
+                                        };
+                                        cells.show(ui, 6, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{} ({})",
+                                                    spot.time_utc, age_text
+                                                ))
+                                                .size(10.0)
+                                                .color(palette.text_muted),
+                                            )
+                                        });
+                                        cells.end_row(ui);
+                                    }
+                                });
+                        });
+                        ui.data_mut(|d| d.insert_temp(widths_id, cells.widths));
+                    });
+            });
+        },
+    );
 
     if save_settings {
         app.prune_cluster_spots(jiff::Timestamp::now().as_second());

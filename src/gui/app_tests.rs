@@ -13320,3 +13320,227 @@ fn f_med_20_in_flight_jobs_are_saved_before_the_upload_starts() {
     let spawned = body.find("tokio::spawn(").unwrap();
     assert!(marked < saved && saved < spawned);
 }
+
+// ======================================================================================
+// `10B.1i`: układ tabeli spotów klastra i panoramy pasma
+// ======================================================================================
+
+/// Wiersze spotów (tekst „… kHz”) narysowane w panelu klastra o podanej wysokości, przy
+/// zamkniętym albo otwartym panelu filtrów; zwraca liczbę wierszy i dolną krawędź ostatniego.
+fn b1i_cluster_rows(height: f32, sidebar: bool) -> (usize, f32, egui::Rect) {
+    let mut app = qso_form_test_app();
+    app.cluster.spots = (0..30)
+        .map(|n| s9_spot(&format!("K{n}AA"), 14_000.0 + f64::from(n), "cq"))
+        .collect();
+    app.cluster.spots_changed();
+    app.cluster.show_filter_sidebar = sidebar;
+    let panel = egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(1000.0, height));
+    let ctx = egui::Context::default();
+    let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(panel), |ui| {
+            ui.set_clip_rect(panel);
+            crate::gui::cluster_panel::render_cluster_body(app, ui);
+        });
+    };
+    s17g_warm_up(&ctx, &mut app, &mut draw);
+    let shapes = s17g_frame(&ctx, &mut app, Vec::new(), &mut draw);
+    let rows: Vec<egui::Rect> = (0..30)
+        .flat_map(|n| s17g_text_rects(&shapes, &format!("{:.1} kHz", 14_000.0 + f64::from(n))))
+        .filter(|r| r.max.y <= panel.max.y + 0.5)
+        .collect();
+    let bottom = rows.iter().map(|r| r.max.y).fold(0.0_f32, f32::max);
+    (rows.len(), bottom, panel)
+}
+
+/// `10B.1i`: tabela spotów wypełnia wysokość panelu przy zamkniętym i otwartym panelu filtrów
+/// (wcześniej `ui.horizontal` dawał jej 64 px — ok. 2,5 wiersza).
+#[test]
+fn b1i_cluster_spot_table_fills_the_panel_height() {
+    for sidebar in [false, true] {
+        let (rows, bottom, panel) = b1i_cluster_rows(600.0, sidebar);
+        assert!(rows >= 15, "sidebar {sidebar}: only {rows} spot rows drawn");
+        assert!(
+            bottom - panel.min.y > 350.0,
+            "sidebar {sidebar}: rows end {} px below the panel top",
+            bottom - panel.min.y
+        );
+        // Taller panel → more rows (the table follows the panel, not a fixed height).
+        let (more, _, _) = b1i_cluster_rows(800.0, sidebar);
+        assert!(
+            more > rows,
+            "sidebar {sidebar}: {more} rows at 800 px vs {rows} at 600 px"
+        );
+    }
+}
+
+/// `10B.1i`: w oknie klastra (bez dokowania) tabela wypełnia okno, a okno nie rośnie ponad
+/// zapisany rozmiar mimo tabeli zajmującej całą dostępną wysokość.
+#[test]
+fn b1i_cluster_window_table_fills_the_window_without_growing_it() {
+    let mut app = qso_form_test_app();
+    app.cluster.spots = (0..30)
+        .map(|n| s9_spot(&format!("K{n}AA"), 14_000.0 + f64::from(n), "cq"))
+        .collect();
+    app.cluster.spots_changed();
+    app.views.panel_cluster.visible = true;
+    app.views.panel_cluster.floating = false;
+    app.views.panel_cluster.saved_pos = Some([100.0, 100.0]);
+    app.views.panel_cluster.saved_size = Some([760.0, 420.0]);
+    let ctx = egui::Context::default();
+    let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| {
+        crate::gui::cluster_panel::render_cluster_window(app, ui.ctx());
+    };
+    for sidebar in [false, true] {
+        app.cluster.show_filter_sidebar = sidebar;
+        let mut shapes = Vec::new();
+        for _ in 0..6 {
+            shapes = s17g_frame(&ctx, &mut app, Vec::new(), &mut draw);
+        }
+        let rows: Vec<egui::Rect> = (0..30)
+            .flat_map(|n| s17g_text_rects(&shapes, &format!("{:.1} kHz", 14_000.0 + f64::from(n))))
+            .collect();
+        let bottom = rows.iter().map(|r| r.max.y).fold(0.0_f32, f32::max);
+        assert!(
+            rows.len() >= 6,
+            "sidebar {sidebar}: only {} rows",
+            rows.len()
+        );
+        assert!(
+            bottom <= 100.0 + 420.0 + 40.0,
+            "sidebar {sidebar}: window grew to {bottom}"
+        );
+    }
+}
+
+/// Panorama z 20 spotami FT8 na 7,074 MHz w podanych paskach; zwraca kształty jednej klatki.
+fn b1i_bandmap_shapes(
+    panes: Vec<crate::core::bandmap_view::BandmapPane>,
+) -> Vec<egui::epaint::ClippedShape> {
+    let mut app = Box::new(qso_form_test_app());
+    app.gui.appearance.language = crate::core::i18n::Language::En;
+    app.config.bandmap = crate::core::bandmap_view::BandmapConfig { panes };
+    app.cat.rig_state.frequency_hz = 7_074_000;
+    app.cluster.spots = (0..20)
+        .map(|n| s9_spot(&format!("K{n}FT"), 7_074.0, "FT8"))
+        .collect();
+    app.cluster.spots_changed();
+    let ctx = egui::Context::default();
+    let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| {
+        crate::gui::bandmap::render_bandmap_content(app, ui);
+    };
+    s17g_warm_up(&ctx, &mut app, &mut draw);
+    s17g_frame(&ctx, &mut app, Vec::new(), &mut draw)
+}
+
+/// Teksty o rozmiarze czcionki etykiet skali (10 pt): prostokąt, obszar przycięcia i treść.
+fn b1i_plot_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(egui::Rect, egui::Rect, String)> {
+    let mut out = Vec::new();
+    for clipped in shapes {
+        let mut stack = vec![&clipped.shape];
+        while let Some(shape) = stack.pop() {
+            match shape {
+                egui::Shape::Vec(inner) => stack.extend(inner.iter()),
+                egui::Shape::Text(t) => {
+                    let text = t.galley.text().to_string();
+                    let size = t.galley.job.sections.first().map(|s| s.format.font_id.size);
+                    if size == Some(10.0) && (text.ends_with("FT") || text.starts_with('+')) {
+                        out.push((
+                            t.galley.rect.translate(t.pos.to_vec2()),
+                            clipped.clip_rect,
+                            text,
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Płótna skal (wysokość 100 px) w kolejności rysowania.
+fn b1i_plot_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Rect> {
+    shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Rect(r) if (r.rect.height() - 100.0).abs() < 0.01 => Some(r.rect),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `10B.1i`: stos 20 znaków na jednej częstotliwości mieści się w płótnie skali (twarde
+/// przycięcie i znacznik `+N`), w trybie jednego paska, kilku pasków i odpiętego okna.
+#[test]
+fn b1i_bandmap_label_stack_stays_inside_the_plot() {
+    use crate::core::bandmap_view::{BandSource, BandmapPane};
+    let pinned = |id: u32, band: &str, detached: bool| BandmapPane {
+        id,
+        source: BandSource::Fixed(band.into()),
+        detached,
+        ..BandmapPane::default()
+    };
+    let layouts = [
+        ("single", vec![pinned(0, "40m", false)]),
+        (
+            "three panes",
+            vec![
+                BandmapPane::default(),
+                pinned(1, "40m", false),
+                pinned(2, "15m", false),
+            ],
+        ),
+        (
+            "detached",
+            vec![pinned(0, "20m", false), pinned(1, "40m", true)],
+        ),
+    ];
+    let heading = crate::core::i18n::tr(
+        crate::core::i18n::key::BANDMAP_ACTIVE_STATIONS_HEADING,
+        crate::core::i18n::Language::En,
+    );
+    for (name, panes) in layouts {
+        let shapes = b1i_bandmap_shapes(panes);
+        let plots = b1i_plot_rects(&shapes);
+        let labels = b1i_plot_texts(&shapes);
+        assert!(!labels.is_empty(), "{name}: no labels on the scale");
+        // Na płótno: (etykiety, schowane w `+N`).
+        let mut counts = vec![(0_usize, 0_usize); plots.len()];
+        for (rect, clip, text) in &labels {
+            // Płótno, do którego tekst jest przycięty i w którym w całości leży (okno odpiętego
+            // paska może leżeć nad paskiem zadokowanym).
+            let index = plots
+                .iter()
+                .position(|p| {
+                    p.expand(0.5).contains_rect(*clip) && p.expand(0.5).contains_rect(*rect)
+                })
+                .unwrap_or_else(|| {
+                    panic!("{name}: {text} at {rect:?} (clip {clip:?}) leaves every plot {plots:?}")
+                });
+            match text.strip_prefix('+') {
+                Some(n) => counts[index].1 += n.parse::<usize>().unwrap(),
+                None => counts[index].0 += 1,
+            }
+        }
+        let stacks: Vec<_> = counts.into_iter().filter(|c| *c != (0, 0)).collect();
+        assert!(!stacks.is_empty(), "{name}: no 40m plot");
+        for (shown, hidden) in stacks {
+            assert!(hidden > 0, "{name}: an overflow marker +N");
+            assert_eq!(
+                shown + hidden,
+                20,
+                "{name}: every spot is a label or counted in +N"
+            );
+        }
+        // Lista stacji każdego paska zaczyna się pod jego płótnem.
+        let headings = s17g_text_rects(&shapes, heading);
+        for plot in &plots {
+            assert!(
+                headings
+                    .iter()
+                    .any(|h| plot.x_range().contains(h.left()) && h.top() >= plot.max.y),
+                "{name}: no station table below the plot {plot:?}: {headings:?}"
+            );
+        }
+    }
+}
