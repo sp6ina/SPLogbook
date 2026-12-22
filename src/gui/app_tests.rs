@@ -13593,13 +13593,21 @@ fn r3_med_03_contest_enter_does_not_save_behind_a_modal() {
 /// `arecord`/`aplay`), zanim zostaną zwolnione pozostałe zasoby.
 #[test]
 fn r3_med_05_exit_stops_recording_and_playback() {
+    /// Treść `on_exit` niezależnie od końców linii (checkout Windows ma CRLF, `10B.1k`).
+    fn on_exit_body(source: &str) -> Option<String> {
+        let source = source.replace("\r\n", "\n");
+        let body = source.split("fn on_exit(").nth(1)?;
+        Some(body[..body.find("\n    }\n")?].to_string())
+    }
     let source = std::fs::read_to_string("src/gui/app.rs").unwrap();
-    let body = source.split("fn on_exit(").nth(1).unwrap();
-    let body = &body[..body.find("\n    }\n").unwrap()];
-    for call in [
-        "AudioRecorder::stop_recording()",
-        "AudioRecorder::stop_audio()",
-    ] {
-        assert!(body.contains(call), "on_exit calls {call}");
+    let crlf = source.replace("\r\n", "\n").replace('\n', "\r\n");
+    for (endings, text) in [("as checked out", &source), ("CRLF", &crlf)] {
+        let body = on_exit_body(text).unwrap_or_else(|| panic!("{endings}: no on_exit body"));
+        for call in [
+            "AudioRecorder::stop_recording()",
+            "AudioRecorder::stop_audio()",
+        ] {
+            assert!(body.contains(call), "{endings}: on_exit calls {call}");
+        }
     }
 }
