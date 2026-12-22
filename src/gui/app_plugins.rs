@@ -184,7 +184,10 @@ impl SpLogApp {
     /// operatora, odczyt pliku przed PTT, odtwarzanie poza wątkami tokio z limitem czasu.
     fn transmit_plugin_voice(&mut self, name: &str) {
         let lang = self.gui.appearance.language;
-        let path = match crate::media::voice_keyer::plugin_recording_path(name) {
+        let path = match crate::media::voice_keyer::plugin_recording_path(
+            &self.voice_keyer_recordings_dir(),
+            name,
+        ) {
             Ok(path) => path,
             Err(e) => {
                 self.gui.chrome.push_status_toast(

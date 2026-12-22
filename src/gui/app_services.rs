@@ -296,13 +296,20 @@ impl SpLogApp {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let ids = sched.ready_jobs(now);
-            ids.into_iter()
+            let ready: Vec<_> = ids
+                .into_iter()
                 .filter_map(|id| {
                     sched.mark_in_flight(id, now);
                     let job = sched.job(id)?;
                     Some((id, job.service, job.adif.clone()))
                 })
-                .collect()
+                .collect();
+            // `10B.1h` (`F-MED-20`): stan „w toku” na dysku, zanim wysyłka ruszy — awaria w jej
+            // trakcie nie zostawi zadania jako oczekującego do ponownego wysłania po restarcie.
+            if !ready.is_empty() {
+                sched.save_to_disk();
+            }
+            ready
         };
 
         if ready.is_empty() {

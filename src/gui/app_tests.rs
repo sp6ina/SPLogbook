@@ -13185,3 +13185,138 @@ fn f_high_07_focus_loss_during_a_pending_ptt_request_sends_ptt_off() {
     drop(pending);
     assert_eq!(app.ptt_transmit_state(), PttTransmitState::Idle);
 }
+
+// ======================================================================================
+// `10B.1h`: wybrane F-MED pełnego audytu
+// ======================================================================================
+
+/// `F-MED-11`: gdy kopii do cofnięcia nie da się odczytać, nic nie jest usuwane, zaznaczenie
+/// zostaje, a operator widzi błąd; po powrocie bazy usunięcie działa i trafia do Undo.
+#[test]
+fn f_med_11_bulk_delete_needs_the_undo_copy() {
+    let mut app = qso_form_test_app();
+    let mut q = QsoRecord::new("DL1ABC", "20m", "CW");
+    q.journal_id = Some(app.active_journal.id.clone());
+    let id = app.services.log_db.lock().unwrap().insert_qso(&q).unwrap();
+    app.reload_qsos();
+    assert!(app.settle_log(SETTLE));
+    app.log_view.selected_qso_ids.insert(id);
+    let undo_before = app.log_view.undo_stack.len();
+    {
+        let guard = app
+            .services
+            .db
+            .suspend_for_file_swap(std::time::Duration::from_secs(1))
+            .unwrap();
+        app.delete_selected_qso();
+        guard.resume().unwrap();
+    }
+    assert!(
+        app.log_view.selected_qso_ids.contains(&id),
+        "selection kept"
+    );
+    assert_eq!(app.log_view.undo_stack.len(), undo_before);
+    assert!(!app.gui.chrome.toasts.is_empty(), "the error is shown");
+
+    app.delete_selected_qso();
+    assert!(app.log_view.selected_qso_ids.is_empty());
+    assert_eq!(app.log_view.undo_stack.len(), undo_before + 1);
+}
+
+/// `F-MED-14`: Undo masowego usunięcia mówi o przywróceniu, a pytanie przed usunięciem jest
+/// pytaniem, nie komunikatem o usunięciu.
+#[test]
+fn f_med_14_restore_and_confirmation_have_their_own_texts() {
+    use crate::core::i18n::{Language, Msg, key};
+    let mut app = qso_form_test_app();
+    app.gui.appearance.language = Language::En;
+    let mut ids = Vec::new();
+    for call in ["DL1ABC", "DL2ABC"] {
+        let mut q = QsoRecord::new(call, "20m", "CW");
+        q.journal_id = Some(app.active_journal.id.clone());
+        ids.push(app.services.log_db.lock().unwrap().insert_qso(&q).unwrap());
+    }
+    app.reload_qsos();
+    assert!(app.settle_log(SETTLE));
+    app.log_view.selected_qso_ids.extend(ids);
+    app.delete_selected_qso();
+    app.perform_undo();
+    let restored = Msg::new(key::MSG_QSO_RESTORED_MULTIPLE)
+        .arg("count", 2)
+        .text(Language::En);
+    assert_eq!(
+        app.gui.chrome.status_message.as_deref(),
+        Some(restored.as_str())
+    );
+    assert!(restored.starts_with("Restored"), "{restored}");
+    for lang in Language::ALL {
+        let body = Msg::new(key::LOG_CONFIRM_BULK_DELETE_BODY)
+            .arg("count", 3)
+            .text(lang);
+        assert!(body.contains('3') && body.contains('?'), "{lang:?}: {body}");
+    }
+}
+
+/// `F-MED-14`: niemodalne okno raportów awarii zamyka `Esc`, gdy jest na wierzchu.
+#[test]
+fn f_med_14_escape_closes_the_crash_reports_window() {
+    let mut app = qso_form_test_app();
+    app.gui.chrome.crash_reports.show_window = true;
+    assert!(!app.any_modal_open(), "the window stays non-modal");
+    let ctx = egui::Context::default();
+    let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| {
+        app.handle_input_and_shortcuts(ui.ctx());
+        app.render_crash_window(ui.ctx());
+    };
+    s17g_warm_up(&ctx, &mut app, &mut draw);
+    assert!(app.gui.chrome.crash_reports.show_window);
+    s17g_frame(
+        &ctx,
+        &mut app,
+        s17g_key_tap(egui::Key::Escape, egui::Modifiers::NONE),
+        &mut draw,
+    );
+    assert!(!app.gui.chrome.crash_reports.show_window);
+}
+
+/// `F-MED-15`: usunięcie slotu w trakcie nagrywania kończy nagranie tego slotu, a nagranie
+/// slotu dalej na liście idzie za nim na nowy numer; nagrania są w katalogu danych.
+#[test]
+fn f_med_15_removing_a_slot_keeps_the_recording_on_its_slot() {
+    for (recording, removed, expected) in [
+        (Some(2), 2, None),
+        (Some(2), 0, Some(1)),
+        (Some(1), 3, Some(1)),
+        (None, 1, None),
+    ] {
+        let mut app = qso_form_test_app();
+        app.config.voice_keyer_messages = (0..4)
+            .map(|_| crate::core::station::VoiceKeyerMessage::default())
+            .collect();
+        app.voice_keyer.recording = recording;
+        crate::gui::voice_keyer::remove_slot(&mut app, removed);
+        assert_eq!(
+            app.voice_keyer.recording, expected,
+            "{recording:?} - {removed}"
+        );
+        assert_eq!(app.config.voice_keyer_messages.len(), 3);
+    }
+    let app = qso_form_test_app();
+    let dir = app.voice_keyer_recordings_dir();
+    assert!(dir.starts_with(app.recordings_dir()), "{}", dir.display());
+    assert!(dir.ends_with("voice_keyer"));
+}
+
+/// `F-MED-20`: zadanie oznaczone jako wysyłane trafia na dysk, zanim ruszy wysyłka.
+#[test]
+fn f_med_20_in_flight_jobs_are_saved_before_the_upload_starts() {
+    let source = std::fs::read_to_string("src/gui/app_services.rs").unwrap();
+    let body = source
+        .split("pub fn poll_upload_scheduler(")
+        .nth(1)
+        .unwrap();
+    let marked = body.find("mark_in_flight(").unwrap();
+    let saved = body.find("save_to_disk()").unwrap();
+    let spawned = body.find("tokio::spawn(").unwrap();
+    assert!(marked < saved && saved < spawned);
+}

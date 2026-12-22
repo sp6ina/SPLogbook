@@ -320,10 +320,11 @@ pub async fn lookup_callook_info(callsign: &str) -> Result<CallbookData, Callboo
         .send()
         .await
         .map_err(|e| CallbookError::Http(e.to_string()))?;
-    let json: serde_json::Value = resp
-        .json()
+    let body = crate::core::http::read_response_capped(resp, crate::core::http::API_RESPONSE_LIMIT)
         .await
-        .map_err(|e| CallbookError::Json(e.to_string()))?;
+        .map_err(|e| CallbookError::Http(e.to_string()))?;
+    let json: serde_json::Value =
+        serde_json::from_slice(&body).map_err(|e| CallbookError::Json(e.to_string()))?;
 
     if json.get("status").and_then(|v| v.as_str()) != Some("VALID") {
         return Err(CallbookError::NotFound);

@@ -937,6 +937,16 @@ fn db_status(e: &DbError) -> (StatusCode, String) {
     }
 }
 
+/// Przerwane albo spanikowane zadanie zapisu: szczegóły (np. treść paniki) tylko w logu serwera
+/// (`10B.1h`, `F-MED-18`).
+fn join_failure(e: &tokio::task::JoinError) -> (StatusCode, String) {
+    log::error!("[REST API] database task failed: {e}");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        DB_INTERNAL_ERROR_BODY.to_string(),
+    )
+}
+
 /// Odczyt z puli czytelników `DbHandle` (`v1.5.0` #3): zapytanie działa na wątku bazy, a
 /// worker Tokio tylko czeka na wynik.
 async fn db_read<T, F>(state: &ApiState, f: F) -> Result<T, (StatusCode, String)>
@@ -1363,12 +1373,7 @@ async fn post_qso(
     let ingestor = state.ingestor.clone();
     let outcome = tokio::task::spawn_blocking(move || ingestor.ingest(qso, QsoOrigin::RestApi))
         .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Błąd zadania asynchronicznego: {e}"),
-            )
-        })?
+        .map_err(|e| join_failure(&e))?
         .map_err(|err| match err {
             IngestError::EmptyCallsign => (StatusCode::BAD_REQUEST, err.msg().text(Language::Pl)),
             IngestError::Invalid(issue) => {
@@ -1410,12 +1415,7 @@ async fn put_qso_by_id(
         ingestor.update_existing_scoped(id, &target_journal, qso)
     })
     .await
-    .map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Błąd zadania asynchronicznego: {e}"),
-        )
-    })?
+    .map_err(|e| join_failure(&e))?
     .map_err(|err| match err {
         IngestError::EmptyCallsign => (StatusCode::BAD_REQUEST, err.msg().text(Language::Pl)),
         IngestError::Invalid(issue) => (StatusCode::BAD_REQUEST, issue.msg().text(Language::Pl)),
@@ -1589,6 +1589,7 @@ async fn export_adif_handler(
     State(state): State<ApiState>,
     Query(query): Query<QsoQuery>,
 ) -> Result<Response, (StatusCode, String)> {
+    validate_page_bounds(&query)?;
     let mut filter = build_advanced_filter(&query)?;
     let qsos = db_read(&state, move |db| {
         let has_filter = has_advanced_filter(&query);
@@ -1599,7 +1600,8 @@ async fn export_adif_handler(
                     .map_or_else(|_| "DEFAULT".to_string(), |j| j.id);
                 filter.journal_id = Some(active);
             }
-            let mut list = db.search_qsos_advanced(&filter)?;
+            // `10B.1h` (`F-MED-18`): eksport z polami `qso_extra`, jak bez filtra.
+            let mut list = db.search_qsos_for_export(&filter)?;
             if let Some(lim) = query.limit {
                 list.truncate(lim);
             }
@@ -1629,6 +1631,32 @@ async fn export_adif_handler(
         HeaderValue::from_static("attachment; filename=\"splogbook_export.adi\""),
     );
     Ok(resp)
+}
+
+/// `limit` i `offset` mieszczą się w `i64` SQLite: większa wartość po rzutowaniu byłaby ujemna,
+/// a `LIMIT -1` znaczy „bez limitu” (`10B.1h`, `F-MED-18`).
+fn validate_page_bounds(query: &QsoQuery) -> Result<(), (StatusCode, String)> {
+    let too_big = |value: Option<usize>| value.is_some_and(|v| i64::try_from(v).is_err());
+    if too_big(query.limit) || too_big(query.offset) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "limit/offset poza zakresem".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Czy stan radia publikowany przez API (`rig_state`, zdarzenia) dotyczy radia `rig_id`: radia
+/// aktywnego odbioru albo — bez warstwy CAT lub bez wybranego radia — `rig-1` (`F-MED-18`).
+fn mirrors_rig_state(
+    snapshot: Option<&crate::cat::hub::RigHubSnapshot>,
+    rig_id: &crate::cat::routing::RigId,
+) -> bool {
+    snapshot
+        .and_then(|snap| snap.active_rx.as_ref())
+        .map_or(rig_id.as_str() == "rig-1", |active| {
+            &active.rig_id == rig_id
+        })
 }
 
 async fn import_adif_handler(
@@ -1668,12 +1696,7 @@ async fn import_adif_handler(
         Ok::<_, IngestError>((parse_report.rejected, parse_report.errors, import_report))
     })
     .await
-    .map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Błąd zadania asynchronicznego: {e}"),
-        )
-    })?;
+    .map_err(|e| join_failure(&e))?;
     let task_result = match imported {
         Ok((rejected, errors, import_report)) => {
             let inserted = import_report.inserted;
@@ -1712,10 +1735,13 @@ async fn import_adif_handler(
                 total_qsos,
             }))
         }
-        Err(IngestError::Storage(e)) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Błąd bazy danych podczas importu: {e}"),
-        )),
+        Err(IngestError::Storage(e)) => {
+            log::error!("[REST API] ADIF import database error: {e}");
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                DB_INTERNAL_ERROR_BODY.to_string(),
+            ))
+        }
         Err(e) => Err((
             StatusCode::BAD_REQUEST,
             format!("Błąd walidacji importu: {e}"),
@@ -2128,6 +2154,11 @@ async fn put_rig_frequency(
         return Err((StatusCode::NOT_FOUND, format!("Rig '{rig_id}' not found")));
     }
 
+    // `10B.1h` (`F-MED-18`): wspólny stan API opisuje radio aktywne, nie każde wskazane.
+    let snapshot = cat_runtime.as_ref().map(CatRuntime::snapshot);
+    if !mirrors_rig_state(snapshot.as_ref(), &rig_id) {
+        return Ok(StatusCode::NO_CONTENT);
+    }
     let mut rig = state
         .rig_state
         .write()
@@ -2183,6 +2214,11 @@ async fn put_rig_mode(
         return Err((StatusCode::NOT_FOUND, format!("Rig '{rig_id}' not found")));
     }
 
+    // `10B.1h` (`F-MED-18`): wspólny stan API opisuje radio aktywne, nie każde wskazane.
+    let snapshot = cat_runtime.as_ref().map(CatRuntime::snapshot);
+    if !mirrors_rig_state(snapshot.as_ref(), &rig_id) {
+        return Ok(StatusCode::NO_CONTENT);
+    }
     let mut rig = state
         .rig_state
         .write()
@@ -2237,6 +2273,11 @@ async fn put_rig_ptt(
         return Err((StatusCode::NOT_FOUND, format!("Rig '{rig_id}' not found")));
     }
 
+    // `10B.1h` (`F-MED-18`): wspólny stan API opisuje radio aktywne, nie każde wskazane.
+    let snapshot = cat_runtime.as_ref().map(CatRuntime::snapshot);
+    if !mirrors_rig_state(snapshot.as_ref(), &rig_id) {
+        return Ok(StatusCode::NO_CONTENT);
+    }
     let mut rig = state
         .rig_state
         .write()
@@ -5016,5 +5057,66 @@ mod tests {
         guard.resume().unwrap();
         let (status, _, _) = v150_get(&app, "/api/v1/qsos?limit=2").await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    /// `10B.1h` (`F-MED-18`): wspólny stan API opisuje radio aktywnego odbioru; bez warstwy CAT
+    /// albo bez wybranego radia — `rig-1`.
+    #[test]
+    fn f_med_18_rig_state_follows_the_active_rig_only() {
+        let rig1 = RigId::new("rig-1").unwrap();
+        let rig2 = RigId::new("rig-2").unwrap();
+        assert!(mirrors_rig_state(None, &rig1));
+        assert!(!mirrors_rig_state(None, &rig2));
+        let mut snapshot = crate::cat::hub::RigHub::new().snapshot();
+        assert!(mirrors_rig_state(Some(&snapshot), &rig1));
+        snapshot.active_rx = Some(crate::cat::routing::RigTarget::rig_only(rig2.clone()));
+        assert!(mirrors_rig_state(Some(&snapshot), &rig2));
+        assert!(!mirrors_rig_state(Some(&snapshot), &rig1));
+    }
+
+    /// `10B.1h` (`F-MED-18`): `limit`/`offset` ponad `i64` to błąd 400, a nie eksport całości.
+    #[tokio::test]
+    async fn f_med_18_export_rejects_page_bounds_beyond_i64() {
+        let app = build_api_router(test_api_state());
+        for query in [
+            "limit=9223372036854775808",
+            "offset=18446744073709551615&limit=1",
+        ] {
+            let req = Request::builder()
+                .method("GET")
+                .uri(format!("/api/v1/adif/export?{query}"))
+                .header("x-api-key", "secret-key-123")
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                call_router(&app, req).await.status(),
+                StatusCode::BAD_REQUEST,
+                "{query}"
+            );
+        }
+    }
+
+    /// `10B.1h` (`F-MED-18`): eksport z filtrem zachowuje pola spoza schematu (`qso_extra`).
+    #[tokio::test]
+    async fn f_med_18_filtered_export_keeps_extra_fields() {
+        let state = test_api_state();
+        let mut qso = QsoRecord::new("DL1ABC", "20m", "CW");
+        qso.journal_id = Some("DEFAULT".to_string());
+        qso.extra_fields = vec![("MY_CUSTOM".to_string(), "kept".to_string())];
+        state.db.write(move |db| db.insert_qso(&qso)).await.unwrap();
+        let app = build_api_router(state);
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/v1/adif/export?callsign=DL1ABC")
+            .header("x-api-key", "secret-key-123")
+            .body(Body::empty())
+            .unwrap();
+        let resp = call_router(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("<MY_CUSTOM:4>kept"), "{text}");
     }
 }

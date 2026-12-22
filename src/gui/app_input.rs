@@ -268,6 +268,23 @@ impl SpLogApp {
             self.determine_active_focus_context(ctx) == ActiveFocusContext::ModalDialog;
     }
 
+    /// `Esc` zamyka niemodalne okno raportów awarii, gdy jest ono oknem na wierzchu i nie jest
+    /// otwarte żadne okno modalne (`10B.1h`, `F-MED-14`). Klawisz jest wtedy zużyty, więc nie
+    /// czyści przy okazji formularza QSO.
+    fn close_crash_window_on_escape(&mut self, ctx: &egui::Context) {
+        if !self.gui.chrome.crash_reports.show_window || self.is_modal_context_open(ctx) {
+            return;
+        }
+        let window = egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::new(crate::gui::app::app_crash::CRASH_WINDOW_ID),
+        );
+        let on_top = ctx.memory(|m| m.areas().top_layer_id(egui::Order::Middle)) == Some(window);
+        if on_top && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.gui.chrome.crash_reports.show_window = false;
+        }
+    }
+
     /// Czy program czeka na decyzję po błędzie otwarcia bazy albo cofnięciu schematu.
     fn storage_decision_pending(&self) -> bool {
         matches!(
@@ -286,6 +303,7 @@ impl SpLogApp {
 
         // F-17: kontrolowane zwolnienie nadawania po utracie fokusu okna (dokładnie jedna próba).
         self.release_ptt_on_focus_loss();
+        self.close_crash_window_on_escape(ctx);
 
         if let Some(action) = registry.resolve(ctx, shortcut_context, &gates) {
             match action {

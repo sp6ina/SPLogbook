@@ -78,8 +78,7 @@ impl HrdlogClient {
             .map_err(|e| HrdlogError::Http(crate::core::http::sanitize_network_error(&e)))?;
 
         let status = resp.status();
-        let text = resp
-            .text()
+        let text = crate::core::http::read_text_capped(resp, crate::core::http::API_RESPONSE_LIMIT)
             .await
             .unwrap_or_else(|_| "Brak treści odpowiedzi".to_string());
 

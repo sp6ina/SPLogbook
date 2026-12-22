@@ -26,6 +26,9 @@ pub struct CrashReportsUi {
     pub preview: Option<String>,
 }
 
+/// Stałe id niemodalnego okna raportów awarii (zamykanie klawiszem `Esc`, `10B.1h`).
+pub(crate) const CRASH_WINDOW_ID: &str = "crash_reports_window";
+
 impl SpLogApp {
     /// Wczytuje raporty czekające na decyzję (raz, przy starcie).
     pub fn load_crash_reports(&mut self, dir: PathBuf) {
@@ -155,6 +158,7 @@ impl SpLogApp {
         let selected = state.selected;
         let preview = state.preview.clone().unwrap_or_default();
         egui::Window::new(tr(key::CRASH_WINDOW_TITLE, lang))
+            .id(egui::Id::new(CRASH_WINDOW_ID))
             .open(&mut open)
             .default_size([640.0, 420.0])
             .show(ctx, |ui| {

@@ -3692,8 +3692,8 @@ pub async fn latest_release() -> Result<LatestRelease, UpdaterError> {
         )));
     }
 
-    let body = resp
-        .text()
+    // Opis wydania z API GitHub; plik instalacyjny pobiera `download_release_asset`.
+    let body = crate::core::http::read_text_capped(resp, 4 * crate::core::http::API_RESPONSE_LIMIT)
         .await
         .map_err(|e| UpdaterError::Network(format!("Błąd odczytu odpowiedzi: {e}")))?;
 

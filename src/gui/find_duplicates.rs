@@ -310,17 +310,24 @@ pub fn render_find_duplicates_window(app: &mut SpLogApp, ctx: &egui::Context) {
         let ids: Vec<i64> = app.duplicates.selected_ids.iter().copied().collect();
         let journal_id = app.active_journal.id.clone();
         // `v1.5.0` #5: kopie do cofnięcia przez pulę RO, usunięcie przez jedynego pisarza.
+        // `10B.1h` (`F-MED-11`): jedno zapytanie wsadowe; bez kopii do cofnięcia nic nie jest
+        // usuwane.
         let (wanted, journal) = (ids.clone(), journal_id.clone());
-        let records: Vec<crate::core::qso::QsoRecord> = app
+        let records = app
             .services
             .db
-            .read_blocking(move |db| {
-                Ok(wanted
-                    .iter()
-                    .filter_map(|&id| db.get_qso_by_id_scoped(id, &journal).ok().flatten())
-                    .collect())
-            })
-            .unwrap_or_default();
+            .read_blocking(move |db| db.qsos_with_extras_by_ids(&journal, &wanted));
+        let records: Vec<crate::core::qso::QsoRecord> = match records {
+            Ok(records) => records,
+            Err(e) => {
+                app.duplicates.status = Some(
+                    Msg::new(key::DUPLICATES_DELETE_FAILED)
+                        .arg("err", e)
+                        .text(app.gui.appearance.language),
+                );
+                return;
+            }
+        };
         let (doomed, journal) = (ids.clone(), journal_id.clone());
         let deleted = app
             .services

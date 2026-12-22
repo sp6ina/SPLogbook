@@ -820,12 +820,12 @@ impl SpLogApp {
             self.gui.appearance.language,
         ) {
             let sent_ok = if let Some(ref tx) = self.cluster.cmd_tx {
-                let telnet_cmd = format!(
-                    "DX {:.1} {} {}\r\n",
+                let telnet_cmd = crate::cluster::telnet::telnet_line(&format!(
+                    "DX {:.1} {} {}",
                     sub.freq_khz,
                     sub.dx_call.trim().to_uppercase(),
                     sub.comment.trim()
-                );
+                ));
                 tx.send(telnet_cmd).is_ok()
             } else {
                 false

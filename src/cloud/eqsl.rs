@@ -213,13 +213,16 @@ impl EqslClient {
                 "HTTP redirect {http_status} is not allowed for an upload"
             )));
         }
-        let body = response.text().await.map_err(|e| {
-            if e.is_timeout() {
-                EqslSubmitError::Timeout
-            } else {
-                EqslSubmitError::Transport(crate::core::http::sanitize_network_error(&e))
-            }
-        })?;
+        let body =
+            crate::core::http::read_text_capped(response, crate::core::http::API_RESPONSE_LIMIT)
+                .await
+                .map_err(|e| {
+                    if e == crate::core::http::CappedReadError::Timeout {
+                        EqslSubmitError::Timeout
+                    } else {
+                        EqslSubmitError::Transport(e.to_string())
+                    }
+                })?;
 
         Ok(EqslSubmission {
             http_status,
@@ -263,13 +266,9 @@ impl EqslClient {
         )?;
 
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| {
-            format!(
-                "eQSL: błąd odczytu odpowiedzi ({}): {}",
-                status.as_u16(),
-                crate::core::http::sanitize_network_error(&e)
-            )
-        })?;
+        let body = crate::core::http::read_text_capped(resp, crate::core::http::API_RESPONSE_LIMIT)
+            .await
+            .map_err(|e| format!("eQSL: błąd odczytu odpowiedzi ({}): {}", status.as_u16(), e))?;
         let body = redact_secret(&body, &self.password);
 
         // Oficjalna dokumentacja: HTTP 200 jest zwracane także dla strony
@@ -296,13 +295,16 @@ impl EqslClient {
             },
         )?;
         let file_status = file_resp.status();
-        let adif = file_resp.text().await.map_err(|e| {
-            format!(
-                "eQSL: błąd odczytu pliku ADIF ({}): {}",
-                file_status.as_u16(),
-                crate::core::http::sanitize_network_error(&e)
-            )
-        })?;
+        let adif =
+            crate::core::http::read_text_capped(file_resp, crate::core::http::LOG_DOWNLOAD_LIMIT)
+                .await
+                .map_err(|e| {
+                    format!(
+                        "eQSL: błąd odczytu pliku ADIF ({}): {}",
+                        file_status.as_u16(),
+                        e
+                    )
+                })?;
         let adif = redact_secret(&adif, &self.password);
         if file_status != StatusCode::OK {
             return Err(format!(
@@ -505,7 +507,8 @@ pub fn eqsl_batch_outcome(
 
     match classification {
         EqslClassification::RecordsResult { added, total } => {
-            if *total != expected_records {
+            // `10B.1h` (`F-MED-17`): więcej dodanych niż wysłanych to błędna odpowiedź usługi.
+            if *total != expected_records || *added > expected_records {
                 return BatchOutcome::Failed {
                     detail: format!(
                         "eQSL zaraportował {total} rekordów, wysłano {expected_records}"
@@ -520,7 +523,7 @@ pub fn eqsl_batch_outcome(
                 }
             } else {
                 BatchOutcome::PartiallyAccepted {
-                    rejected: expected_records - added,
+                    rejected: expected_records.saturating_sub(*added),
                     detail: format!("eQSL: dodano {added} z {total}"),
                 }
             }
@@ -1225,5 +1228,23 @@ mod tests {
             LoopbackServer::start_script(script(&[("503 Service Unavailable", INBOX_PAGE)]));
         let result = inbox_client(&server).download_inbox_adif().await;
         assert!(result.is_err());
+    }
+
+    /// `10B.1h` (`F-MED-17`): więcej dodanych niż wysłanych to błąd, nie panika.
+    #[test]
+    fn f_med_17_more_added_than_sent_is_a_failure() {
+        use crate::cloud::upload_plan::BatchOutcome;
+        let outcome =
+            eqsl_batch_outcome(&EqslClassification::RecordsResult { added: 5, total: 3 }, 3);
+        assert!(
+            matches!(outcome, BatchOutcome::Failed { .. }),
+            "{outcome:?}"
+        );
+        let outcome =
+            eqsl_batch_outcome(&EqslClassification::RecordsResult { added: 4, total: 4 }, 3);
+        assert!(
+            matches!(outcome, BatchOutcome::Failed { .. }),
+            "{outcome:?}"
+        );
     }
 }

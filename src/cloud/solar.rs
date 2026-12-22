@@ -120,8 +120,7 @@ impl SpaceWeatherClient {
                 SpaceWeatherError::Http(crate::core::http::sanitize_network_error(&e))
             })?;
         let status = resp.status().as_u16();
-        let xml = resp
-            .text()
+        let xml = crate::core::http::read_text_capped(resp, crate::core::http::API_RESPONSE_LIMIT)
             .await
             .map_err(|e| SpaceWeatherError::Network(e.to_string()))?;
         parse_hamqth_solar(status, &xml)

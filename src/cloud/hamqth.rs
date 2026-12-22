@@ -84,8 +84,7 @@ impl HamQthClient {
             .map_err(|e| HamQthError::Http(crate::core::http::sanitize_network_error(&e)))?;
 
         let status = resp.status();
-        let body = resp
-            .text()
+        let body = crate::core::http::read_text_capped(resp, crate::core::http::API_RESPONSE_LIMIT)
             .await
             .unwrap_or_else(|_| "Brak treści".to_string());
 
@@ -133,10 +132,9 @@ impl HamQthXmlClient {
             .send()
             .await
             .map_err(|e| HamQthError::Http(crate::core::http::sanitize_network_error(&e)))?;
-        let xml = resp
-            .text()
+        let xml = crate::core::http::read_text_capped(resp, crate::core::http::API_RESPONSE_LIMIT)
             .await
-            .map_err(|e| HamQthError::Http(crate::core::http::sanitize_network_error(&e)))?;
+            .map_err(|e| HamQthError::Http(e.to_string()))?;
 
         if let Some(sid) = extract_tag(&xml, "session_id") {
             self.session_id = Some(sid.clone());
@@ -178,10 +176,9 @@ impl HamQthXmlClient {
             .send()
             .await
             .map_err(|e| HamQthError::Http(crate::core::http::sanitize_network_error(&e)))?;
-        let xml = resp
-            .text()
+        let xml = crate::core::http::read_text_capped(resp, crate::core::http::API_RESPONSE_LIMIT)
             .await
-            .map_err(|e| HamQthError::Http(crate::core::http::sanitize_network_error(&e)))?;
+            .map_err(|e| HamQthError::Http(e.to_string()))?;
 
         // Jeśli sesja wygasła, zaloguj się ponownie
         let is_session_error = extract_tag(&xml, "error")
@@ -208,10 +205,10 @@ impl HamQthXmlClient {
                 url2.get(&self.client).send().await.map_err(|e| {
                     HamQthError::Http(crate::core::http::sanitize_network_error(&e))
                 })?;
-            let xml2 = resp2
-                .text()
-                .await
-                .map_err(|e| HamQthError::Http(crate::core::http::sanitize_network_error(&e)))?;
+            let xml2 =
+                crate::core::http::read_text_capped(resp2, crate::core::http::API_RESPONSE_LIMIT)
+                    .await
+                    .map_err(|e| HamQthError::Http(e.to_string()))?;
             return Self::parse_hamqth_xml(&xml2, &clean);
         }
 

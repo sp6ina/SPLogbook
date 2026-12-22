@@ -237,9 +237,7 @@ impl DxClusterClient {
             if *stop_rx.borrow() {
                 break;
             }
-            let _ = writer
-                .write_all(format!("{login_call}\r\n").as_bytes())
-                .await;
+            let _ = writer.write_all(telnet_line(&login_call).as_bytes()).await;
             let _ = writer.flush().await;
 
             // Po krótkiej chwili pobierz ostatnie 25 spotów, aby tabela od razu się zapełniła
@@ -283,11 +281,7 @@ impl DxClusterClient {
                 let read_res = match action {
                     LoopAction::Stop => break,
                     LoopAction::Command(cmd) => {
-                        let formatted = if cmd.ends_with("\r\n") {
-                            cmd
-                        } else {
-                            format!("{}\r\n", cmd.trim_end_matches(['\r', '\n']))
-                        };
+                        let formatted = telnet_line(&cmd);
                         if let Err(e) = writer.write_all(formatted.as_bytes()).await {
                             let _ = event_tx.send(ClusterEvent::Disconnected(format!(
                                 "Write error ({addr}): {e}"
@@ -329,9 +323,7 @@ impl DxClusterClient {
                                 || lower.ends_with("call:")
                                 || lower.ends_with("callsign:")
                             {
-                                let _ = writer
-                                    .write_all(format!("{login_call}\r\n").as_bytes())
-                                    .await;
+                                let _ = writer.write_all(telnet_line(&login_call).as_bytes()).await;
                                 let _ = writer.flush().await;
                             }
                             if event_tx
@@ -388,9 +380,7 @@ impl DxClusterClient {
                 let mut buf_reader = BufReader::new(reader);
 
                 tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-                let _ = writer
-                    .write_all(format!("{login_call}\r\n").as_bytes())
-                    .await;
+                let _ = writer.write_all(telnet_line(&login_call).as_bytes()).await;
 
                 let mut raw_line = Vec::with_capacity(256);
                 loop {
@@ -517,6 +507,14 @@ pub fn band_for_freq_khz(khz: f64) -> String {
         .to_string()
 }
 
+/// Jedna linia polecenia Telnet: bez znaków sterujących (CR, LF, NUL, ESC, znaki C1) wewnątrz,
+/// z jednym `\r\n` na końcu — tekst spotu nie może dopisać drugiego polecenia (`10B.1h`,
+/// `F-MED-19`). Napis Rusta jest w UTF-8, więc nie zawiera bajtu `0xFF` (IAC).
+pub fn telnet_line(command: &str) -> String {
+    let clean: String = command.chars().filter(|c| !c.is_control()).collect();
+    format!("{}\r\n", clean.trim_end())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -580,5 +578,29 @@ mod tests {
         assert_eq!(band_for_freq_khz(14350.0), "20m");
         assert_eq!(band_for_freq_khz(10_489_500.0), "3cm");
         assert_eq!(band_for_freq_khz(0.0), "OTHER");
+    }
+
+    /// `10B.1h` (`F-MED-19`): pola spotu nie dopisują poleceń do DX Clustera.
+    #[test]
+    fn f_med_19_outgoing_lines_carry_one_command() {
+        assert_eq!(
+            telnet_line("DX 14025.0 SP1ABC tnx"),
+            "DX 14025.0 SP1ABC tnx\r\n"
+        );
+        assert_eq!(telnet_line("sh/dx 25\r\n"), "sh/dx 25\r\n");
+        for injected in [
+            "DX 14025.0 SP1ABC hi\r\nset/password x",
+            "DX 14025.0 SP1ABC hi\nbye",
+            "DX 14025.0 SP1ABC hi\rbye",
+            "DX 14025.0 SP1ABC \u{0}hi\u{1b}[2J\u{85}bye",
+        ] {
+            let line = telnet_line(injected);
+            assert!(line.ends_with("\r\n"), "{injected:?}");
+            let body = &line[..line.len() - 2];
+            assert!(
+                !body.chars().any(char::is_control),
+                "{injected:?} -> {line:?}"
+            );
+        }
     }
 }

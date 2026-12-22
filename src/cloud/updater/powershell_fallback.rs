@@ -247,28 +247,54 @@ Start-Sleep -Milliseconds 300
 if (Test-Path -LiteralPath $rollback) { Remove-Item -Recurse -Force -LiteralPath $rollback }
 New-Item -ItemType Directory -Force -Path $rollback | Out-Null
 
-foreach ($rel in $replaceFiles) {
-    $orig = Join-Path $root $rel
-    if (Test-Path -LiteralPath $orig) {
-        $dest = Join-Path $rollback $rel
-        $destDir = Split-Path $dest -Parent
-        if (-not (Test-Path -LiteralPath $destDir)) { New-Item -ItemType Directory -Force -Path $destDir | Out-Null }
-        Copy-Item -LiteralPath $orig -Destination $dest -Force
+try {
+    foreach ($rel in $replaceFiles) {
+        $orig = Join-Path $root $rel
+        if (Test-Path -LiteralPath $orig) {
+            $dest = Join-Path $rollback $rel
+            $destDir = Split-Path $dest -Parent
+            if (-not (Test-Path -LiteralPath $destDir)) { New-Item -ItemType Directory -Force -Path $destDir | Out-Null }
+            Copy-Item -LiteralPath $orig -Destination $dest -Force
+        }
     }
+} catch {
+    # Kopia zapasowa niepełna: instalacja nie została jeszcze zmieniona.
+    Write-HelperResult 18 'AbortedPreApply' 'FailedPreApply' $null $null 0 "Backup failed: $($_.Exception.Message)"
+    Unlock-UpdateAttempt
+    exit 18
 }
 
-foreach ($rel in $replaceFiles) {
-    $src = Join-Path $staging $rel
-    $dst = Join-Path $root $rel
-    Copy-Item -LiteralPath $src -Destination $dst -Force
-}
+# 10B.1h (F-MED-17): błąd w połowie podmiany przywraca pliki z kopii i zwalnia blokadę.
+try {
+    foreach ($rel in $replaceFiles) {
+        $src = Join-Path $staging $rel
+        $dst = Join-Path $root $rel
+        Copy-Item -LiteralPath $src -Destination $dst -Force
+    }
 
-foreach ($rel in $createFiles) {
-    $src = Join-Path $staging $rel
-    $dst = Join-Path $root $rel
-    $dstDir = Split-Path $dst -Parent
-    if (-not (Test-Path -LiteralPath $dstDir)) { New-Item -ItemType Directory -Force -Path $dstDir | Out-Null }
-    Copy-Item -LiteralPath $src -Destination $dst -Force
+    foreach ($rel in $createFiles) {
+        $src = Join-Path $staging $rel
+        $dst = Join-Path $root $rel
+        $dstDir = Split-Path $dst -Parent
+        if (-not (Test-Path -LiteralPath $dstDir)) { New-Item -ItemType Directory -Force -Path $dstDir | Out-Null }
+        Copy-Item -LiteralPath $src -Destination $dst -Force
+    }
+} catch {
+    $applyError = $_.Exception.Message
+    foreach ($rel in $createFiles) {
+        $t = Join-Path $root $rel
+        if (Test-Path -LiteralPath $t) { Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue }
+    }
+    foreach ($rel in $replaceFiles) {
+        $bk = Join-Path $rollback $rel
+        if (Test-Path -LiteralPath $bk) {
+            Copy-Item -LiteralPath $bk -Destination (Join-Path $root $rel) -Force -ErrorAction SilentlyContinue
+        }
+    }
+    Write-HelperResult 19 'FailedRollbackSucceeded' 'FailedPostApply' 'Success' $null 0 "Apply failed: $applyError"
+    Unlock-UpdateAttempt
+    if ($relaunch) { Start-Process -FilePath $currentExe -WorkingDirectory $root -ErrorAction SilentlyContinue }
+    exit 19
 }
 
 if (Test-Path -LiteralPath $healthProofPath) { Remove-Item -Force -LiteralPath $healthProofPath }
@@ -340,11 +366,11 @@ fn required_schema_line() -> String {
 
 /// Generuje utwardzony skrypt PowerShell wykonujący operację na podstawie pliku `WindowsHelperRequest`.
 pub fn generate_powershell_from_request_file(request_path: &Path) -> String {
-    let req_str = request_path.to_string_lossy().replace('\'', "''");
+    let req_str = ps_single_quoted(&request_path.to_string_lossy());
 
     format!(
         "{SCRIPT_PRELUDE}\
-         $reqPath = '{req_str}'\n\
+         $reqPath = {req_str}\n\
          if (-not (Test-Path -LiteralPath $reqPath)) {{\n\
              Write-Error \"Plik zlecenia nie istnieje: $reqPath\"\n\
              exit 1\n\
@@ -358,16 +384,32 @@ pub fn generate_powershell_from_request_file(request_path: &Path) -> String {
     )
 }
 
+/// Tekst jako literał PowerShella w pojedynczych cudzysłowach. PowerShell traktuje jak
+/// apostrof także `‘` `’` `‚` `‛`; każdy z nich jest podwajany (`10B.1h`, `F-MED-17`).
+pub(crate) fn ps_single_quoted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('\'');
+    for c in text.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
+}
+
 /// Generuje utwardzony skrypt z wbudowanego obiektu `WindowsHelperRequest`.
+///
+/// `10B.1h` (`F-MED-17`): JSON zlecenia jest zwykłym literałem w pojedynczych cudzysłowach.
+/// W here-stringu `@'...'@` apostrofów się nie podwaja, więc ścieżka z `'` zmieniała się w `''`.
 pub fn generate_powershell_from_request(req: &WindowsHelperRequest) -> String {
     let req_json = serde_json::to_string_pretty(req).unwrap_or_default();
-    let json_escaped = req_json.replace('\'', "''");
+    let literal = ps_single_quoted(&req_json);
 
     format!(
         "{SCRIPT_PRELUDE}\
-         $raw = @'\n\
-{json_escaped}\n\
-'@\n\
+         $raw = {literal}\n\
          $req = ConvertFrom-Json -InputObject $raw\n\
          {schema}\
          {REQUEST_RUNNER_BODY}",
@@ -541,5 +583,41 @@ mod tests {
         assert!(runner.contains("exit 1")); // InvalidArguments
         assert!(runner.contains("exit 2")); // ParentProcessDidNotExit
         assert!(runner.contains("exit 9")); // HealthVerificationFailedRollbackSucceeded
+    }
+
+    /// `10B.1h` (`F-MED-17`): literał PowerShella podwaja każdy znak, który PowerShell bierze za
+    /// apostrof — ścieżka z apostrofem trafia do zlecenia bez zmian.
+    #[test]
+    fn f_med_17_single_quoted_literal_keeps_apostrophes() {
+        assert_eq!(ps_single_quoted("C:\\O'Brien"), "'C:\\O''Brien'");
+        assert_eq!(
+            ps_single_quoted("a\u{2018}b\u{2019}c\u{201A}d\u{201B}e"),
+            "'a\u{2018}\u{2018}b\u{2019}\u{2019}c\u{201A}\u{201A}d\u{201B}\u{201B}e'"
+        );
+        // Odwrócenie podwojenia (jak robi PowerShell) daje tekst wejściowy.
+        let text = "{\"root\":\"C:\\\\Users\\\\O'Brien\\\\SPLogbook\"}";
+        let literal = ps_single_quoted(text);
+        let inner = &literal[1..literal.len() - 1];
+        assert_eq!(inner.replace("''", "'"), text);
+        assert!(!literal.contains("@'"));
+    }
+
+    /// `10B.1h` (`F-MED-17`): błąd kopiowania w połowie podmiany przywraca pliki i zwalnia
+    /// blokadę zamiast zostawić instalację w połowie.
+    #[test]
+    fn f_med_17_copy_failures_roll_back_and_unlock() {
+        let script = REQUEST_RUNNER_BODY;
+        let apply = script.find("# 10B.1h (F-MED-17)").unwrap();
+        let tail = &script[apply..];
+        let catch = tail.find("} catch {").unwrap();
+        let handler = &tail[catch..tail.find("exit 19").unwrap()];
+        for step in [
+            "Copy-Item -LiteralPath $bk",
+            "Write-HelperResult 19",
+            "Unlock-UpdateAttempt",
+        ] {
+            assert!(handler.contains(step), "{step}");
+        }
+        assert!(script.contains("exit 18"), "backup failure");
     }
 }

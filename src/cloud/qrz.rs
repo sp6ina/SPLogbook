@@ -37,18 +37,14 @@ impl QrzClient {
                 ("agent", "SPLogbook"),
             ],
         )?;
-        let resp = url
-            .get(&self.client)
-            .send()
-            .await
-            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+        let response = url.get(&self.client).send().await.map_err(
+            |e| -> Box<dyn std::error::Error + Send + Sync> {
                 crate::core::http::sanitize_network_error(&e).into()
-            })?
-            .text()
-            .await
-            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                crate::core::http::sanitize_network_error(&e).into()
-            })?;
+            },
+        )?;
+        let resp =
+            crate::core::http::read_text_capped(response, crate::core::http::API_RESPONSE_LIMIT)
+                .await?;
 
         if let Some(key) = extract_tag(&resp, "Key") {
             self.session_key = Some(key);
@@ -77,18 +73,14 @@ impl QrzClient {
             "https://xmldata.qrz.com/xml/current/",
             &[("s", key.as_str()), ("callsign", callsign)],
         )?;
-        let resp = url
-            .get(&self.client)
-            .send()
-            .await
-            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+        let response = url.get(&self.client).send().await.map_err(
+            |e| -> Box<dyn std::error::Error + Send + Sync> {
                 crate::core::http::sanitize_network_error(&e).into()
-            })?
-            .text()
-            .await
-            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                crate::core::http::sanitize_network_error(&e).into()
-            })?;
+            },
+        )?;
+        let resp =
+            crate::core::http::read_text_capped(response, crate::core::http::API_RESPONSE_LIMIT)
+                .await?;
 
         // Jeśli sesja wygasła, zaloguj się ponownie i ponów
         if resp.contains("Session Timeout") || resp.contains("Invalid session key") {
@@ -101,18 +93,16 @@ impl QrzClient {
                 "https://xmldata.qrz.com/xml/current/",
                 &[("s", new_key.as_str()), ("callsign", callsign)],
             )?;
-            let retry_resp = retry_url
-                .get(&self.client)
-                .send()
-                .await
-                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+            let retry_response = retry_url.get(&self.client).send().await.map_err(
+                |e| -> Box<dyn std::error::Error + Send + Sync> {
                     crate::core::http::sanitize_network_error(&e).into()
-                })?
-                .text()
-                .await
-                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                    crate::core::http::sanitize_network_error(&e).into()
-                })?;
+                },
+            )?;
+            let retry_resp = crate::core::http::read_text_capped(
+                retry_response,
+                crate::core::http::API_RESPONSE_LIMIT,
+            )
+            .await?;
             return Self::parse_qrz_response(&retry_resp, callsign);
         }
 
@@ -184,7 +174,8 @@ impl QrzClient {
             })?;
 
         let status = resp.status();
-        let body = resp.text().await?;
+        let body = crate::core::http::read_text_capped(resp, crate::core::http::API_RESPONSE_LIMIT)
+            .await?;
         classify_logbook_http_response(status, &body)?;
         Ok(format!("QRZ Logbook sukces: {}", body.trim()))
     }

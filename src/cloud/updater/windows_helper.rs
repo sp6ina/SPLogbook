@@ -1112,6 +1112,31 @@ impl<'a> WindowsHelperEngine<'a> {
         Ok(())
     }
 
+    /// Dowód zdrowia pod `path`: `Some(true)` — poprawny dla tej próby, `Some(false)` —
+    /// odczytany, lecz odrzucony, `None` — brak albo w trakcie zapisu (krótka pauza).
+    fn read_health_proof(&self, path: &std::path::Path) -> Option<bool> {
+        if !path.exists() {
+            return None;
+        }
+        let proof = fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<HealthProof>(&bytes).ok());
+        let Some(proof) = proof else {
+            sleep(Duration::from_millis(100));
+            return None;
+        };
+        Some(
+            proof
+                .validate(
+                    &self.request.attempt_id,
+                    &self.request.expected_target_version,
+                    &self.request.expected_target_commit,
+                    DEFAULT_HEALTH_PROOF_MAX_AGE_SECS,
+                )
+                .is_ok(),
+        )
+    }
+
     /// Uruchamia kandydata i czeka na zweryfikowany dowód zdrowia `HealthProof`.
     fn verify_candidate_health(&mut self) -> (HealthResultKind, WindowsHelperExitCode) {
         let root = &self.request.installation_root;
@@ -1138,24 +1163,9 @@ impl<'a> WindowsHelperEngine<'a> {
         let start = Instant::now();
 
         while start.elapsed() < timeout {
-            // Sprawdzamy czy plik dowodu zdrowia powstał
-            if health_proof_path.exists() {
-                if let Ok(bytes) = fs::read(health_proof_path)
-                    && let Ok(proof) = serde_json::from_slice::<HealthProof>(&bytes)
-                {
-                    // Weryfikacja tożsamości dowodu
-                    if proof
-                        .validate(
-                            &self.request.attempt_id,
-                            &self.request.expected_target_version,
-                            &self.request.expected_target_commit,
-                            DEFAULT_HEALTH_PROOF_MAX_AGE_SECS,
-                        )
-                        .is_ok()
-                    {
-                        // Pomyślna weryfikacja zdrowia!
-                        return (HealthResultKind::Passed, WindowsHelperExitCode::Success);
-                    }
+            match self.read_health_proof(health_proof_path) {
+                Some(true) => return (HealthResultKind::Passed, WindowsHelperExitCode::Success),
+                Some(false) => {
                     // Dowód odrzucony
                     let _ = child_handle.terminate();
                     return (
@@ -1163,18 +1173,25 @@ impl<'a> WindowsHelperEngine<'a> {
                         WindowsHelperExitCode::HealthRejectedRollbackSucceeded,
                     );
                 }
-                // Plik w trakcie zapisu lub uszkodzony - krótka pauza
-                sleep(Duration::from_millis(100));
+                None => {}
             }
 
             // Sprawdzamy czy kandydat nie uległ awarii (crash/exit)
             match child_handle.is_alive() {
                 Ok(false) => {
-                    // Kandydat zakończył się przed zapisem poprawnego dowodu zdrowia
-                    return (
-                        HealthResultKind::Crash,
-                        WindowsHelperExitCode::CandidateLaunchFailedRollbackSucceeded,
-                    );
+                    // `10B.1h` (`F-MED-17`): kandydat mógł zapisać dowód tuż przed wyjściem —
+                    // sprawdzamy go raz jeszcze, zanim uznamy wyjście za awarię (jak fallback).
+                    return match self.read_health_proof(health_proof_path) {
+                        Some(true) => (HealthResultKind::Passed, WindowsHelperExitCode::Success),
+                        Some(false) => (
+                            HealthResultKind::Rejected,
+                            WindowsHelperExitCode::HealthRejectedRollbackSucceeded,
+                        ),
+                        None => (
+                            HealthResultKind::Crash,
+                            WindowsHelperExitCode::CandidateLaunchFailedRollbackSucceeded,
+                        ),
+                    };
                 }
                 Err(code) => {
                     let _ = child_handle.terminate();
@@ -1471,6 +1488,20 @@ mod tests {
         }
     }
 
+    /// Kandydat, który zapisuje dowód zdrowia i kończy pracę między dwoma sprawdzeniami.
+    struct ExitingCandidate(Option<(PathBuf, HealthProof)>);
+    impl HelperCandidateChild for ExitingCandidate {
+        fn is_alive(&mut self) -> Result<bool, WindowsHelperExitCode> {
+            if let Some((path, proof)) = self.0.take() {
+                fs::write(path, serde_json::to_string(&proof).unwrap()).unwrap();
+            }
+            Ok(false)
+        }
+        fn terminate(&mut self) -> Result<(), WindowsHelperExitCode> {
+            Ok(())
+        }
+    }
+
     struct MockLauncher {
         create_valid_proof: bool,
     }
@@ -1497,6 +1528,45 @@ mod tests {
             }
             Ok(Box::new(MockCandidateChild))
         }
+    }
+
+    struct ExitingLauncher;
+    impl CandidateLauncher for ExitingLauncher {
+        fn launch_candidate(
+            &self,
+            _candidate_exe: &Path,
+            attempt_id: &UpdateAttemptId,
+            health_proof_path: &Path,
+            expected_version: &str,
+            expected_commit: &str,
+        ) -> Result<Box<dyn HelperCandidateChild>, WindowsHelperExitCode> {
+            let proof = HealthProof::new(
+                *attempt_id,
+                expected_version,
+                expected_commit,
+                "windows-x86_64",
+                crate::cloud::updater::InstallationType::WindowsPortableZip,
+            );
+            Ok(Box::new(ExitingCandidate(Some((
+                health_proof_path.to_path_buf(),
+                proof,
+            )))))
+        }
+    }
+
+    /// `10B.1h` (`F-MED-17`): dowód zapisany tuż przed wyjściem kandydata nie wywołuje rollbacku.
+    #[test]
+    fn f_med_17_proof_written_just_before_exit_is_accepted() {
+        let (_dir, req) = setup_test_environment();
+        let monitor = MockMonitor {
+            call_count: Arc::new(AtomicU32::new(0)),
+            terminate_after_polls: 1,
+        };
+        let launcher = ExitingLauncher;
+        let mut engine = WindowsHelperEngine::new(&req, &monitor, &launcher);
+        let (exit_code, result) = engine.execute();
+        assert_eq!(exit_code, WindowsHelperExitCode::Success);
+        assert_eq!(result.result_category, HelperResultCategory::Success);
     }
 
     fn setup_test_environment() -> (tempfile::TempDir, WindowsHelperRequest) {

@@ -95,6 +95,12 @@ impl SpLogApp {
         )
     }
 
+    /// Katalog nagrań Voice Keyera w katalogu danych użytkownika, obok bazy (ADR-25), a nie
+    /// względem katalogu roboczego, który w pakietach bywa tylko do odczytu (`10B.1h`, `F-MED-15`).
+    pub(crate) fn voice_keyer_recordings_dir(&self) -> std::path::PathBuf {
+        crate::media::voice_keyer::recordings_dir_in(&self.recordings_dir())
+    }
+
     pub fn save_qso(&mut self) {
         if self.entry.callsign.trim().is_empty() {
             let msg = Msg::new(key::QSO_ISSUE_EMPTY_CALLSIGN).text(self.gui.appearance.language);
@@ -745,25 +751,36 @@ impl SpLogApp {
     }
 
     pub fn delete_selected_qso(&mut self) {
-        let mut ids: Vec<i64> = std::mem::take(&mut self.log_view.selected_qso_ids)
-            .into_iter()
-            .collect();
+        let mut ids: Vec<i64> = self.log_view.selected_qso_ids.iter().copied().collect();
         ids.sort_unstable();
         if ids.is_empty() {
             return;
         }
         let journal_id = self.active_journal.id.clone();
         // `10B.1b` (`B-09`): kopia do cofnięcia wsadowo (porcje ≤ 200, z `qso_extra`) zamiast
-        // `N` zapytań po jednym `id` w wątku UI.
-        let records: Vec<crate::core::qso::QsoRecord> = {
+        // `N` zapytań po jednym `id` w wątku UI. `10B.1h` (`F-MED-11`): bez tej kopii nic nie jest
+        // usuwane, a zaznaczenie zostaje, żeby operator mógł spróbować ponownie.
+        let records = {
             let (wanted, journal) = (ids.clone(), journal_id.clone());
             self.services
                 .db
                 .read_blocking(move |db| db.qsos_with_extras_by_ids(&journal, &wanted))
-                .unwrap_or_default()
+        };
+        let records: Vec<crate::core::qso::QsoRecord> = match records {
+            Ok(records) => records,
+            Err(e) => {
+                self.report_error(
+                    Msg::new(key::MSG_QSO_DELETE_ERROR_ID)
+                        .arg("id", ids[0])
+                        .arg("err", e.to_string())
+                        .text(self.gui.appearance.language),
+                );
+                return;
+            }
         };
 
         if records.is_empty() {
+            self.log_view.selected_qso_ids.clear();
             return;
         }
 
@@ -776,6 +793,7 @@ impl SpLogApp {
         };
         match result {
             Ok(count) => {
+                self.log_view.selected_qso_ids.clear();
                 if self.log_view.undo_stack.len() >= 20 {
                     self.log_view.undo_stack.pop_back();
                 }
@@ -948,7 +966,7 @@ impl SpLogApp {
                     }
                     self.rebuild_awards_full();
                     self.gui.chrome.status_message = Some(
-                        Msg::new(key::MSG_QSO_DELETED_MULTIPLE)
+                        Msg::new(key::MSG_QSO_RESTORED_MULTIPLE)
                             .arg("count", count)
                             .text(self.gui.appearance.language),
                     );

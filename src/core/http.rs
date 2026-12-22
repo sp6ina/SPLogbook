@@ -217,11 +217,19 @@ impl std::fmt::Display for SecretUrl {
     }
 }
 
+/// Limit odpowiedzi usług z krótką treścią: callbooki, potwierdzenia wysyłki, pogoda
+/// kosmiczna, informacja o wydaniu (`10B.1h`, `F-MED-21`).
+pub const API_RESPONSE_LIMIT: usize = 1024 * 1024;
+/// Limit pobieranego dziennika ADIF (LoTW, skrzynka eQSL): duże stacje mają setki tysięcy QSL.
+pub const LOG_DOWNLOAD_LIMIT: usize = 256 * 1024 * 1024;
+
 /// Odpowiedź HTTP przeczytana tylko do limitu (`10B.1h`, `F-HIGH-16`, `F-MED-21`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CappedReadError {
     /// Treść (zapowiedziana albo przeczytana) jest dłuższa niż `limit` bajtów.
     TooLarge { limit: usize },
+    /// Przekroczony limit czasu podczas odczytu treści.
+    Timeout,
     /// Błąd odczytu treści (bez adresu i sekretów).
     Body(String),
 }
@@ -232,6 +240,7 @@ impl std::fmt::Display for CappedReadError {
             Self::TooLarge { limit } => {
                 write!(f, "the response is larger than {limit} bytes")
             }
+            Self::Timeout => write!(f, "timed out while reading the response"),
             Self::Body(detail) => write!(f, "failed to read the response: {detail}"),
         }
     }
@@ -254,11 +263,13 @@ pub async fn read_response_capped(
         return Err(too_large);
     }
     let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| CappedReadError::Body(sanitize_network_error(&e)))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|e| {
+        if e.is_timeout() {
+            CappedReadError::Timeout
+        } else {
+            CappedReadError::Body(sanitize_network_error(&e))
+        }
+    })? {
         if body.len().saturating_add(chunk.len()) > limit {
             return Err(too_large);
         }

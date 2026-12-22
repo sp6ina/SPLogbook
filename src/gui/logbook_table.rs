@@ -897,7 +897,7 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             .resizable(false)
             .show(&ctx, |ui| {
                 ui.label(
-                    Msg::new(key::MSG_QSO_DELETED_MULTIPLE)
+                    Msg::new(key::LOG_CONFIRM_BULK_DELETE_BODY)
                         .arg("count", count)
                         .text(lang),
                 );

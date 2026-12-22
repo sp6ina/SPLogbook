@@ -109,7 +109,14 @@ pub fn render_voice_keyer_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                     if ui.button(tr(key::VOICE_SAVE_RECORDING, lang)).clicked() {
                                         rec_idx = Some(idx);
                                     }
-                                } else if ui.button(tr(key::VOICE_RECORD, lang)).clicked() {
+                                } else if ui
+                                    // `10B.1h` (`F-MED-15`): jedno nagranie naraz.
+                                    .add_enabled(
+                                        app.voice_keyer.recording.is_none(),
+                                        egui::Button::new(tr(key::VOICE_RECORD, lang)),
+                                    )
+                                    .clicked()
+                                {
                                     rec_idx = Some(idx);
                                 }
                                 if ui
@@ -164,9 +171,7 @@ pub fn render_voice_keyer_window(app: &mut SpLogApp, ctx: &egui::Context) {
                     if let Some(idx) = remove_idx
                         && idx < app.config.voice_keyer_messages.len()
                     {
-                        app.config.voice_keyer_messages.remove(idx);
-                        app.voice_keyer.active = None;
-                        app.save_station_config();
+                        remove_slot(app, idx);
                     }
                 });
         });
@@ -345,10 +350,29 @@ pub(super) fn transmit_message(msg: &VoiceKeyerMessage, app: &mut SpLogApp) {
     });
 }
 
-/// Rozpoczyna lub kończy nagrywanie slotu do pliku recordings/voice_keyer/fN.wav.
+/// Usuwa slot. Nagranie usuwanego slotu jest przerywane, a nagranie slotu dalej na liście
+/// przechodzi na jego nowy numer — zapis nie trafi do innego slotu (`10B.1h`, `F-MED-15`).
+pub(super) fn remove_slot(app: &mut SpLogApp, idx: usize) {
+    app.config.voice_keyer_messages.remove(idx);
+    app.voice_keyer.active = None;
+    match app.voice_keyer.recording {
+        Some(recording) if recording == idx => {
+            if let Err(e) = crate::media::audio_recorder::AudioRecorder::stop_recording() {
+                log::warn!("Failed to stop the voice keyer recording: {e}");
+            }
+            app.voice_keyer.recording = None;
+        }
+        Some(recording) if recording > idx => app.voice_keyer.recording = Some(recording - 1),
+        _ => {}
+    }
+    app.save_station_config();
+}
+
+/// Rozpoczyna lub kończy nagrywanie slotu do pliku `recordings/voice_keyer/fN.wav` w katalogu
+/// danych użytkownika.
 fn toggle_recording(app: &mut SpLogApp, idx: usize) {
     if app.voice_keyer.recording == Some(idx) {
-        let rec_dir = crate::media::voice_keyer::recordings_dir();
+        let rec_dir = app.voice_keyer_recordings_dir();
         if let Err(e) = std::fs::create_dir_all(&rec_dir) {
             log::warn!("Failed to create voice keyer recordings dir: {e}");
             app.gui

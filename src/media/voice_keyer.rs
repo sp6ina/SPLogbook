@@ -40,16 +40,20 @@ impl std::error::Error for VoiceKeyerError {}
 /// Najdłuższy komunikat głosowy wtyczki; dłuższe odtwarzanie jest przerywane (B-10).
 pub const MAX_PLUGIN_VOICE_DURATION: Duration = Duration::from_secs(120);
 
-/// Katalog nagrań voice keyera (`recordings/voice_keyer`, jak przy nagrywaniu slotów).
-pub fn recordings_dir() -> std::path::PathBuf {
-    std::path::Path::new("recordings").join("voice_keyer")
+/// Katalog nagrań voice keyera w katalogu nagrań programu (`<dane>/recordings/voice_keyer`).
+pub fn recordings_dir_in(recordings: &std::path::Path) -> std::path::PathBuf {
+    recordings.join("voice_keyer")
 }
 
 /// Ścieżka nagrania dla polecenia wtyczki `send_voice` (B-10).
 ///
-/// Wtyczka może wskazać wyłącznie samą nazwę pliku `.wav` z [`recordings_dir`]: ścieżki
+/// Wtyczka może wskazać wyłącznie samą nazwę pliku `.wav` z katalogu nagrań voice keyera
+/// (`dir`, zob. [`recordings_dir_in`]): ścieżki
 /// bezwzględne, separatory katalogów, `..` i nazwy dysków są odrzucane.
-pub fn plugin_recording_path(name: &str) -> Result<std::path::PathBuf, VoiceKeyerError> {
+pub fn plugin_recording_path(
+    dir: &std::path::Path,
+    name: &str,
+) -> Result<std::path::PathBuf, VoiceKeyerError> {
     let name = name.trim();
     let mut components = std::path::Path::new(name).components();
     let single_file = matches!(
@@ -63,7 +67,7 @@ pub fn plugin_recording_path(name: &str) -> Result<std::path::PathBuf, VoiceKeye
         && !name.contains("..")
         && !name.chars().any(char::is_control);
     if valid {
-        Ok(recordings_dir().join(name))
+        Ok(dir.join(name))
     } else {
         Err(VoiceKeyerError::DisallowedPath(name.to_string()))
     }
@@ -319,16 +323,17 @@ pub fn prev_enabled_index(messages: &[VoiceKeyerMessage], current: Option<usize>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn plugin_recordings_are_confined_to_the_recordings_folder() {
         assert_eq!(
-            plugin_recording_path("f1.wav").unwrap(),
-            recordings_dir().join("f1.wav")
+            plugin_recording_path(Path::new("rec"), "f1.wav").unwrap(),
+            Path::new("rec").join("f1.wav")
         );
         assert_eq!(
-            plugin_recording_path(" CQ_Contest.WAV ").unwrap(),
-            recordings_dir().join("CQ_Contest.WAV")
+            plugin_recording_path(Path::new("rec"), " CQ_Contest.WAV ").unwrap(),
+            Path::new("rec").join("CQ_Contest.WAV")
         );
         for name in [
             "../../secret.wav",
@@ -344,7 +349,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    plugin_recording_path(name),
+                    plugin_recording_path(Path::new("rec"), name),
                     Err(VoiceKeyerError::DisallowedPath(_))
                 ),
                 "{name:?} must be refused"
@@ -354,7 +359,8 @@ mod tests {
 
     #[test]
     fn probing_a_missing_wav_fails_before_any_transmission() {
-        let missing = recordings_dir().join("s17a-does-not-exist.wav");
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("s17a-does-not-exist.wav");
         assert!(matches!(
             probe_wav_file(&missing),
             Err(VoiceKeyerError::OpenFile(_))

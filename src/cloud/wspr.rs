@@ -64,8 +64,8 @@ pub async fn fetch_wspr_spots(my_callsign: &str) -> Result<Vec<WsprSpot>, WsprEr
         return Err(WsprError::Server(resp.status().as_u16()));
     }
 
-    let body = resp
-        .text()
+    // Odpowiedź tekstowa WSPRnet; większa niż 16 MiB nie jest listą spotów.
+    let body = crate::core::http::read_text_capped(resp, 16 * 1024 * 1024)
         .await
         .map_err(|e| WsprError::Http(e.to_string()))?;
     let mut spots = Vec::new();

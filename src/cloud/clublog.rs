@@ -66,7 +66,8 @@ impl ClubLogClient {
             })?;
 
         let status = resp.status();
-        let body = resp.text().await?;
+        let body = crate::core::http::read_text_capped(resp, crate::core::http::API_RESPONSE_LIMIT)
+            .await?;
 
         if status == reqwest::StatusCode::OK {
             Ok(format!(

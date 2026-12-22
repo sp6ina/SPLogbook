@@ -436,10 +436,20 @@ impl std::fmt::Display for LotwError {
 impl std::error::Error for LotwError {}
 
 /// Klient API serwera ARRL Logbook of the World (LoTW)
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LotwClient {
     pub username: String,
     pub password: String,
+}
+
+/// Hasło nie trafia do logów ani komunikatów formatowanych przez `{:?}` (`10B.1h`, `F-MED-21`).
+impl std::fmt::Debug for LotwClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LotwClient")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish()
+    }
 }
 
 impl LotwClient {
@@ -588,11 +598,10 @@ async fn download_lotw_report_from(
     )
     .await?;
     let status = resp.status().as_u16();
-    let text = resp
-        .text()
+    let text = crate::core::http::read_text_capped(resp, crate::core::http::LOG_DOWNLOAD_LIMIT)
         .await
         .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-            let sanitized = crate::core::http::sanitize_network_error(&e);
+            let sanitized = e.to_string();
             LotwClient::redact_credentials(&sanitized).into()
         })?;
 
@@ -1228,5 +1237,14 @@ mod tqsl_contract_tests {
         assert!(run.is_success());
         let unknown = run_with_status(TqslStatus::Unknown, None, "");
         assert!(!unknown.is_success());
+    }
+
+    /// `10B.1h` (`F-MED-21`): hasło LoTW nie trafia do `{:?}`.
+    #[test]
+    fn f_med_21_debug_never_shows_the_password() {
+        let client = LotwClient::new("SP6INA", "SECRET_LOTW_PASSWORD_123");
+        let shown = format!("{client:?}");
+        assert!(!shown.contains("SECRET_LOTW_PASSWORD_123"), "{shown}");
+        assert!(shown.contains("SP6INA") && shown.contains("<redacted>"));
     }
 }
