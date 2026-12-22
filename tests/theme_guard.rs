@@ -189,7 +189,16 @@ fn marketplace_download_url_enforces_https_allowlist() {
         )
         .is_ok()
     );
-    assert!(validate_download_url("https://objects.githubusercontent.com/some/asset.rhai").is_ok());
+    // `10B.1h` (F-HIGH-16): the release-asset host only after a redirect from github.com.
+    assert!(
+        validate_download_url("https://objects.githubusercontent.com/some/asset.rhai").is_err()
+    );
+    assert!(
+        splogbook::plugins::marketplace::validate_redirect_url(
+            "https://objects.githubusercontent.com/some/asset.rhai"
+        )
+        .is_ok()
+    );
     assert!(validate_download_url("https://splogbook.org/plugins/test.rhai").is_ok());
 
     for bad in [

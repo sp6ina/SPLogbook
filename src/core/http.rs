@@ -217,6 +217,69 @@ impl std::fmt::Display for SecretUrl {
     }
 }
 
+/// Odpowiedź HTTP przeczytana tylko do limitu (`10B.1h`, `F-HIGH-16`, `F-MED-21`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CappedReadError {
+    /// Treść (zapowiedziana albo przeczytana) jest dłuższa niż `limit` bajtów.
+    TooLarge { limit: usize },
+    /// Błąd odczytu treści (bez adresu i sekretów).
+    Body(String),
+}
+
+impl std::fmt::Display for CappedReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge { limit } => {
+                write!(f, "the response is larger than {limit} bytes")
+            }
+            Self::Body(detail) => write!(f, "failed to read the response: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for CappedReadError {}
+
+/// Czyta treść odpowiedzi porcjami i przerywa po przekroczeniu `limit` bajtów, zamiast trzymać
+/// w pamięci dowolnie dużą odpowiedź serwera. Zapowiedziana zbyt długa treść jest odrzucana od
+/// razu, bez czytania.
+pub async fn read_response_capped(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, CappedReadError> {
+    let too_large = CappedReadError::TooLarge { limit };
+    if response
+        .content_length()
+        .is_some_and(|announced| announced > limit as u64)
+    {
+        return Err(too_large);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| CappedReadError::Body(sanitize_network_error(&e)))?
+    {
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Err(too_large);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// Jak [`read_response_capped`], ale jako tekst UTF-8 (błędne bajty zastępowane, jak w
+/// `reqwest::Response::text` bez funkcji `charset`).
+pub async fn read_text_capped(
+    response: reqwest::Response,
+    limit: usize,
+) -> Result<String, CappedReadError> {
+    let body = read_response_capped(response, limit).await?;
+    Ok(match String::from_utf8(body) {
+        Ok(text) => text,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,5 +424,46 @@ mod tests {
         assert!(!redacted.contains(fake_secret));
         assert!(!redacted.contains("password"));
         assert_eq!(redacted, "https://xmldata.qrz.com/xml/current/");
+    }
+
+    /// Serwer HTTP/1.1 na jedno połączenie: wysyła `body`, z nagłówkiem długości albo bez.
+    async fn serve_once(body: Vec<u8>, with_length: bool) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            let header = if with_length {
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len())
+            } else {
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string()
+            };
+            let _ = stream.write_all(header.as_bytes()).await;
+            let _ = stream.write_all(&body).await;
+        });
+        format!("http://{addr}/")
+    }
+
+    /// `10B.1h` (`F-HIGH-16`, `F-MED-21`): odpowiedź dłuższa niż limit jest odrzucana — także bez
+    /// nagłówka długości; krótsza przechodzi bez zmian.
+    #[tokio::test]
+    async fn f_high_16_responses_are_read_up_to_the_limit() {
+        let client = http_client_with_timeout(10);
+        for with_length in [true, false] {
+            for (size, fits) in [(1024, true), (1025, false), (4 * 1024 * 1024, false)] {
+                let url = serve_once(vec![b'a'; size], with_length).await;
+                let response = client.get(&url).send().await.unwrap();
+                let read = read_text_capped(response, 1024).await;
+                match read {
+                    Ok(text) => assert!(fits && text.len() == size, "{size}"),
+                    Err(e) => assert!(
+                        !fits && e == CappedReadError::TooLarge { limit: 1024 },
+                        "{size}, length header {with_length}: {e}"
+                    ),
+                }
+            }
+        }
     }
 }

@@ -126,6 +126,31 @@ impl std::fmt::Display for PluginEvalError {
 
 impl std::error::Error for PluginEvalError {}
 
+/// Największy plik skryptu `.rhai` wczytywany przez silnik i instalowany z Marketplace.
+pub const MAX_SCRIPT_BYTES: u64 = 256 * 1024;
+
+/// Odczyt skryptu z limitem [`MAX_SCRIPT_BYTES`]; większy plik jest błędem (fail-closed).
+fn read_script_capped(path: &Path) -> std::io::Result<String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)?;
+    let too_large = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("the script is larger than {MAX_SCRIPT_BYTES} bytes"),
+        )
+    };
+    if file.metadata()?.len() > MAX_SCRIPT_BYTES {
+        return Err(too_large());
+    }
+    let mut source = String::new();
+    file.take(MAX_SCRIPT_BYTES + 1)
+        .read_to_string(&mut source)?;
+    if source.len() as u64 > MAX_SCRIPT_BYTES {
+        return Err(too_large());
+    }
+    Ok(source)
+}
+
 impl PluginEngine {
     /// Tworzy pusty silnik z zarejestrowanym bezpiecznym API.
     pub fn new() -> Self {
@@ -464,8 +489,11 @@ impl PluginEngine {
     }
 
     /// Wczytuje i kompiluje pojedynczy skrypt. W razie błędu zapisuje go w `infos()`.
+    ///
+    /// `10B.1h` (`F-HIGH-17`): plik większy niż [`MAX_SCRIPT_BYTES`] nie jest wczytywany —
+    /// rozmiar jest sprawdzany przed odczytem i przy odczycie (plik mógł urosnąć w międzyczasie).
     pub fn load_script(&mut self, name: &str, path: &Path) {
-        let source = match std::fs::read_to_string(path) {
+        let source = match read_script_capped(path) {
             Ok(s) => s,
             Err(e) => {
                 self.infos.push(PluginInfo {
@@ -1034,5 +1062,64 @@ mod tests {
             vec!["Nowy spot 20m CW".to_string()]
         );
         assert_eq!(engine.drain_notifications(), Vec::<String>::new());
+    }
+
+    /// Peak RSS (Linux), KiB.
+    fn peak_rss_kib() -> u64 {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("VmHWM:"))
+                    .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
+            })
+            .unwrap_or(0)
+    }
+
+    /// `10B.1h` (`F-HIGH-17`): bomba pamięciowa z zagnieżdżonych tablic kończy się błędem szybko
+    /// i bez dużego przyrostu pamięci. `rhai` liczy rozmiar tablic, map i napisów rekurencyjnie,
+    /// więc kopie `[a, a]` nie omijają limitów — test pilnuje, by tak zostało.
+    #[test]
+    fn f_high_17_nested_array_bomb_fails_fast() {
+        let bombs = [
+            // Dokładnie wariant z audytu: napis o największej dozwolonej długości (64 KiB).
+            "let s = \"x\"; for i in 0..16 { s += s; } let a = [s]; for i in 0..20 { a = [a, a]; }",
+            "let k = \"k\"; for i in 0..15 { k += k; } let m = #{}; for i in 0..1024 { m[k + i] = i; } let a = [m]; for i in 0..20 { a = [a, a]; }",
+            "let s = \"x\"; for i in 0..14 { s += s; } let a = [s]; for i in 0..30 { a = [a, a]; }",
+            "let a = [1]; for i in 0..40 { a = [a, a]; }",
+            "let m = #{a: 1}; for i in 0..40 { m = #{a: m, b: m}; }",
+            "let s = \"x\"; for i in 0..14 { s += s; } let a = []; for i in 0..4000 { a.push(s); }",
+        ];
+        for bomb in bombs {
+            let before = peak_rss_kib();
+            let started = std::time::Instant::now();
+            let mut engine = PluginEngine::new();
+            let result = engine.eval(bomb);
+            let grown = peak_rss_kib().saturating_sub(before);
+            eprintln!("{bomb}: {result:?} {:?} +{grown} KiB", started.elapsed());
+            assert!(result.is_err(), "{bomb}");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "{bomb}"
+            );
+            assert!(grown < 256 * 1024, "{bomb}: +{grown} KiB");
+        }
+    }
+
+    /// `10B.1h` (`F-HIGH-17`): skrypt większy niż limit nie jest wczytywany ani kompilowany.
+    #[test]
+    fn f_high_17_oversized_script_is_not_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let limit = usize::try_from(MAX_SCRIPT_BYTES).unwrap();
+        for (name, size, loaded) in [("fits", limit, true), ("big", limit + 1, false)] {
+            let path = dir.path().join(format!("{name}.rhai"));
+            let mut source = "let x = 1;\n".to_string();
+            source.push_str(&"/".repeat(size - source.len()));
+            std::fs::write(&path, source).unwrap();
+            let mut engine = PluginEngine::new();
+            engine.load_script(name, &path);
+            let info = &engine.infos()[0];
+            assert_eq!(info.loaded, loaded, "{name}: {:?}", info.error);
+        }
     }
 }

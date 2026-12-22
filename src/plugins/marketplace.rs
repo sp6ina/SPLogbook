@@ -25,9 +25,65 @@ pub const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
     "splogbook.org",
 ];
 
+/// Początek ścieżki adresu wtyczki dla hostów, które obsługują wiele projektów (`10B.1h`,
+/// `F-HIGH-16`): katalog nie może wskazać repozytorium innego niż oficjalne.
+const ALLOWED_PATH_PREFIXES: &[(&str, &str)] = &[
+    ("github.com", "/sp6ina/SPLogbook/"),
+    ("raw.githubusercontent.com", "/sp6ina/SPLogbook/"),
+    ("splogbook.org", "/plugins/"),
+];
+
+/// Hosty plików wydań GitHub: ścieżka nie wskazuje repozytorium, więc wolno do nich trafić
+/// wyłącznie przekierowaniem z dozwolonego adresu `github.com`.
+const REDIRECT_ONLY_HOSTS: &[&str] = &[
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+
+/// Największy katalog wtyczek czytany z sieci.
+pub const MAX_CATALOG_BYTES: usize = 1024 * 1024;
+
 /// Waliduje adres pobierania wtyczki: wyłącznie HTTPS, bez `userinfo@`, bez adresów IP,
-/// wyłącznie na domyślnym porcie 443 i wyłącznie dla hostów z [`ALLOWED_DOWNLOAD_HOSTS`].
+/// wyłącznie na domyślnym porcie 443, wyłącznie dla hostów z [`ALLOWED_DOWNLOAD_HOSTS`] i ścieżek
+/// oficjalnego repozytorium. Hosty plików wydań GitHub są dozwolone tylko jako cel
+/// przekierowania ([`validate_redirect_url`]).
 pub fn validate_download_url(raw: &str) -> Result<reqwest::Url, MarketplaceError> {
+    let url = validate_any_allowed_url(raw)?;
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    if REDIRECT_ONLY_HOSTS.contains(&host.as_str()) {
+        return Err(MarketplaceError::DisallowedPath(format!(
+            "host plików wydań dozwolony tylko po przekierowaniu: {host}"
+        )));
+    }
+    if let Some((_, prefix)) = ALLOWED_PATH_PREFIXES.iter().find(|(h, _)| *h == host)
+        && !url.path().starts_with(prefix)
+    {
+        return Err(MarketplaceError::DisallowedPath(format!(
+            "ścieżka spoza oficjalnego repozytorium: {}",
+            url.path()
+        )));
+    }
+    Ok(url)
+}
+
+/// Waliduje cel przekierowania: jak [`validate_download_url`], a ponadto hosty plików wydań
+/// GitHub, do których prowadzą adresy `releases/download`.
+pub fn validate_redirect_url(raw: &str) -> Result<reqwest::Url, MarketplaceError> {
+    match validate_download_url(raw) {
+        Ok(url) => Ok(url),
+        Err(error) => {
+            let url = validate_any_allowed_url(raw)?;
+            let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+            if REDIRECT_ONLY_HOSTS.contains(&host.as_str()) {
+                Ok(url)
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+fn validate_any_allowed_url(raw: &str) -> Result<reqwest::Url, MarketplaceError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(MarketplaceError::MissingDownloadUrl);
@@ -714,8 +770,7 @@ async fn fetch_remote_catalog() -> Result<Vec<PluginCatalogEntry>, MarketplaceEr
         return Err(MarketplaceError::HttpStatus(resp.status().as_u16()));
     }
 
-    let body = resp
-        .text()
+    let body = crate::core::http::read_text_capped(resp, MAX_CATALOG_BYTES)
         .await
         .map_err(|e| MarketplaceError::ReadResponseBody(e.to_string()))?;
     parse_catalog(&body)
@@ -825,7 +880,7 @@ async fn obtain_source(entry: &PluginCatalogEntry) -> Result<Vec<u8>, Marketplac
                         "nieprawidłowy cel przekierowania: {loc}"
                     ))
                 })?;
-                current_url = validate_download_url(next.as_str())?;
+                current_url = validate_redirect_url(next.as_str())?;
                 hops += 1;
                 continue;
             }
@@ -837,11 +892,10 @@ async fn obtain_source(entry: &PluginCatalogEntry) -> Result<Vec<u8>, Marketplac
         return Err(MarketplaceError::HttpStatus(resp.status().as_u16()));
     }
 
-    let bytes = resp
-        .bytes()
+    let script_limit = usize::try_from(crate::plugins::MAX_SCRIPT_BYTES).unwrap_or(usize::MAX);
+    let bytes = crate::core::http::read_response_capped(resp, script_limit)
         .await
-        .map_err(|e| MarketplaceError::ReadResponseBody(e.to_string()))?
-        .to_vec();
+        .map_err(|e| MarketplaceError::ReadResponseBody(e.to_string()))?;
 
     // Zdalna zawartość musi mieć obowiązkową sumę kontrolną — bez niej nie
     // instalujemy, aby nie dopuścić do wykonania niezweryfikowanego kodu.
@@ -1301,5 +1355,37 @@ mod tests {
         );
         assert!(keep.exists(), "a non-script file is left alone");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `10B.1h` (`F-HIGH-16`): katalog może wskazać tylko oficjalne repozytorium; hosty plików
+    /// wydań GitHub są dozwolone wyłącznie po przekierowaniu.
+    #[test]
+    fn f_high_16_download_urls_stay_in_the_official_repository() {
+        for good in [
+            "https://github.com/sp6ina/SPLogbook/releases/download/v1.4.0/p.rhai",
+            "https://raw.githubusercontent.com/sp6ina/SPLogbook/main/plugins/p.rhai",
+            "https://splogbook.org/plugins/p.rhai",
+        ] {
+            assert!(validate_download_url(good).is_ok(), "{good}");
+            assert!(validate_redirect_url(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "https://github.com/attacker/SPLogbook/releases/download/v1/p.rhai",
+            "https://raw.githubusercontent.com/attacker/repo/main/p.rhai",
+            "https://github.com/sp6ina/SPLogbookX/raw/main/p.rhai",
+            "https://github.com/sp6ina/splogbook-fork/p.rhai",
+            "https://splogbook.org/other/p.rhai",
+            "https://objects.githubusercontent.com/some/asset.rhai",
+        ] {
+            assert!(validate_download_url(bad).is_err(), "{bad}");
+        }
+        assert!(
+            validate_redirect_url("https://objects.githubusercontent.com/x/asset.rhai").is_ok()
+        );
+        assert!(
+            validate_redirect_url("https://release-assets.githubusercontent.com/x/a.rhai").is_ok()
+        );
+        assert!(validate_redirect_url("https://github.com/attacker/p.rhai").is_err());
+        assert!(validate_redirect_url("https://evil.example.com/p.rhai").is_err());
     }
 }
