@@ -17,6 +17,7 @@
   "btn.save": "💾 Save Configuration",
   "btn.search": "Search",
   "cat.connect_radio": "Connect Radio",
+  "cat.no_enabled_rig": "CAT not started: no radio is enabled in the CAT settings.",
   "cat.disconnect_radio": "Disconnect",
   "cat.err.busy": "CAT command queue is full",
   "cat.err.connect": "Cannot connect to {endpoint}: {detail}",

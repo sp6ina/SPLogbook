@@ -17,6 +17,7 @@
   "btn.save": "💾 Zapisz konfigurację",
   "btn.search": "Szukaj",
   "cat.connect_radio": "Połącz z radiem",
+  "cat.no_enabled_rig": "CAT nie został uruchomiony: w ustawieniach CAT nie jest włączone żadne radio.",
   "cat.disconnect_radio": "Rozłącz",
   "cat.err.busy": "Kolejka poleceń CAT jest pełna",
   "cat.err.connect": "Nie można połączyć z {endpoint}: {detail}",

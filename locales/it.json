@@ -17,6 +17,7 @@
   "btn.save": "Salva",
   "btn.search": "Cerca",
   "cat.connect_radio": "Connetti alla radio",
+  "cat.no_enabled_rig": "CAT non avviato: nessuna radio è attivata nelle impostazioni CAT.",
   "cat.disconnect_radio": "Disconnetti dalla radio",
   "cat.err.busy": "La coda dei comandi CAT è piena",
   "cat.err.connect": "Impossibile connettersi a {endpoint}: {detail}",

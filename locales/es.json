@@ -17,6 +17,7 @@
   "btn.save": "💾 Guardar configuración",
   "btn.search": "Buscar",
   "cat.connect_radio": "Conectar radio",
+  "cat.no_enabled_rig": "CAT no iniciado: no hay ninguna radio activada en la configuración CAT.",
   "cat.disconnect_radio": "Desconectar",
   "cat.err.busy": "La cola de comandos CAT está llena",
   "cat.err.connect": "No se puede conectar a {endpoint}: {detail}",

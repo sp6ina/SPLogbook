@@ -17,6 +17,7 @@
   "btn.save": "💾 Сохранить конфигурацию",
   "btn.search": "Поиск",
   "cat.connect_radio": "Подключить трансивер",
+  "cat.no_enabled_rig": "CAT не запущен: в настройках CAT не включено ни одно радио.",
   "cat.disconnect_radio": "Отключить",
   "cat.err.busy": "Очередь команд CAT заполнена",
   "cat.err.connect": "Не удалось подключиться к {endpoint}: {detail}",

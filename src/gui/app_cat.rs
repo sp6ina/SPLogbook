@@ -291,6 +291,14 @@ impl SpLogApp {
             self.config.cat_station = Some(default_cfg.clone());
             default_cfg
         };
+        // Bez włączonego radia `CatRuntime` wystartowałby z pustym `RigHub`, a stan
+        // „połączono” bez radia okno CAT pokazuje jako wieczne „Rejestrowanie…”.
+        if !station_cfg.rigs.iter().any(|rig| rig.enabled) {
+            self.stop_cat_service();
+            self.cat.test_result =
+                Some(tr(key::CAT_NO_ENABLED_RIG, self.gui.appearance.language).to_string());
+            return;
+        }
 
         // 2. Auto-start rigctld wynika z profilu stacji (po migracji zawiera też ustawienie
         //    legacy): wyłącznie włączone radio Hamlib z zaznaczonym auto-startem.

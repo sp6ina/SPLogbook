@@ -17,6 +17,7 @@
   "btn.save": "💾 Konfiguration speichern",
   "btn.search": "Suchen",
   "cat.connect_radio": "Funkgerät verbinden",
+  "cat.no_enabled_rig": "CAT nicht gestartet: In den CAT-Einstellungen ist kein Funkgerät aktiviert.",
   "cat.disconnect_radio": "Trennen",
   "cat.err.busy": "CAT-Befehlswarteschlange ist voll",
   "cat.err.connect": "Verbindung zu {endpoint} fehlgeschlagen: {detail}",

@@ -74,6 +74,10 @@ pub fn render_cat_settings_window(app: &mut SpLogApp, ctx: &egui::Context) {
     let lang = app.gui.appearance.language;
     let mut is_open = app.gui.windows.show_cat_settings_window;
     let mut close_req = false;
+    // Usługę CAT uruchamia dopiero `finish_cat_settings_frame`, po przywróceniu
+    // `app.config.cat_station`: przy wyjętym `cat_station` `start_cat_service()` migrowałby
+    // konfigurację legacy (radio wyłączone przy rozłączonym CAT, pusty `RigHub`).
+    let mut cat_request = CatServiceRequest::None;
 
     // 1. Upewnij się, że cat_station istnieje i zawiera co najmniej jeden wpis
     if app.config.cat_station.is_none() {
@@ -217,7 +221,11 @@ pub fn render_cat_settings_window(app: &mut SpLogApp, ctx: &egui::Context) {
                     let rig = &mut station_cfg.rigs[current_idx];
 
                     // Pasek statusu połączenia i cyklu życia (Lifecycle Status Bar)
-                    render_lifecycle_status_bar(app, ui, rig, svc_snap.as_ref(), &cat_snap, lang);
+                    if render_lifecycle_status_bar(app, ui, rig, svc_snap.as_ref(), &cat_snap, lang)
+                    {
+                        prepare_rig_for_connect(app, rig);
+                        cat_request = CatServiceRequest::Connect;
+                    }
 
                     ui.separator();
 
@@ -294,7 +302,7 @@ pub fn render_cat_settings_window(app: &mut SpLogApp, ctx: &egui::Context) {
                             // Synchronizacja legacy pól w app dla kompatybilności wstecznej
                             sync_legacy_fields_from_rig(app, &station_cfg.rigs[current_idx]);
                             if app.cat.connected || app.config.cat_auto_start_rigctld {
-                                app.start_cat_service();
+                                cat_request = CatServiceRequest::ApplySaved;
                             }
                             close_req = true;
                         }
@@ -307,7 +315,37 @@ pub fn render_cat_settings_window(app: &mut SpLogApp, ctx: &egui::Context) {
         });
     });
 
-    if !is_open || close_req {
+    finish_cat_settings_frame(app, station_cfg, !is_open || close_req, cat_request);
+}
+
+/// Co zrobić z usługą CAT po zakończeniu klatki okna CAT Settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CatServiceRequest {
+    None,
+    /// „Połącz z radiem”: edytowane radio jest już włączone (`prepare_rig_for_connect`).
+    Connect,
+    /// „Zapisz” przy aktywnym CAT: stan `enabled` radiów jest taki, jak ustawił operator.
+    ApplySaved,
+}
+
+/// Przygotowuje edytowane radio do połączenia: „Połącz” to jawna intencja operatora, więc
+/// wyłączone radio zostaje włączone, a pola legacy idą za nim.
+fn prepare_rig_for_connect(app: &mut SpLogApp, rig: &mut RigConfig) {
+    rig.enabled = true;
+    sync_legacy_fields_from_rig(app, rig);
+}
+
+/// Kończy klatkę okna: najpierw przywraca edytowany `cat_station`, dopiero potem obsługuje
+/// żądanie usługi CAT. „Zapisz” nie włącza radiów: z włączonym radiem CAT startuje ponownie,
+/// a gdy operator wyłączył wszystkie, aktywny CAT jest zatrzymywany.
+fn finish_cat_settings_frame(
+    app: &mut SpLogApp,
+    station_cfg: CatStationConfig,
+    closing: bool,
+    request: CatServiceRequest,
+) {
+    let any_enabled = station_cfg.rigs.iter().any(|rig| rig.enabled);
+    if closing {
         if let Some(jh) = app.cat.probe_task.take() {
             jh.abort();
         }
@@ -322,9 +360,23 @@ pub fn render_cat_settings_window(app: &mut SpLogApp, ctx: &egui::Context) {
         app.config.cat_station = Some(station_cfg);
         app.gui.windows.show_cat_settings_window = true;
     }
+    match request {
+        CatServiceRequest::None => {}
+        CatServiceRequest::Connect => app.start_cat_service(),
+        CatServiceRequest::ApplySaved if any_enabled => app.start_cat_service(),
+        CatServiceRequest::ApplySaved => {
+            if app.cat.connected {
+                app.stop_cat_service();
+            }
+        }
+    }
 }
 
 /// Renderuje pasek stanu cyklu życia sesji ([`RigServiceState`]) oraz arbitrażu nadawania ([`TxArbiterState`]).
+///
+/// Zwraca `true`, gdy operator kliknął „Połącz z radiem”; usługę CAT uruchamia wywołujący po
+/// przywróceniu `app.config.cat_station`.
+#[must_use]
 fn render_lifecycle_status_bar(
     app: &mut SpLogApp,
     ui: &mut egui::Ui,
@@ -332,8 +384,9 @@ fn render_lifecycle_status_bar(
     svc_snap: Option<&crate::cat::service::RigServiceSnapshot>,
     cat_snap: &crate::cat::hub::RigHubSnapshot,
     lang: crate::core::i18n::Language,
-) {
+) -> bool {
     let palette = ui.palette();
+    let mut connect_req = false;
     ui.horizontal(|ui| {
         // 1. Stan połączenia i usługi
         let (color, text) = if let Some(svc) = svc_snap {
@@ -384,7 +437,7 @@ fn render_lifecycle_status_bar(
                 app.stop_cat_service();
             }
         } else if ui.button(tr(key::CAT_CONNECT_RADIO, lang)).clicked() {
-            app.start_cat_service();
+            connect_req = true;
         }
 
         ui.separator();
@@ -433,6 +486,7 @@ fn render_lifecycle_status_bar(
             }
         }
     });
+    connect_req
 }
 
 /// Renderuje wybór rodzaju backendu CAT.

@@ -13611,3 +13611,203 @@ fn r3_med_05_exit_stops_recording_and_playback() {
         }
     }
 }
+
+// ==========================================================================================
+// v1.6.0: okno CAT Settings uruchamia CAT dopiero po przywróceniu `cat_station` (PR #20)
+// ==========================================================================================
+
+/// Radio TCI na porcie efemerycznym lokalnej atrapy: test nigdy nie łączy się z prawdziwym
+/// serwerem TCI i nie koliduje z innymi testami.
+fn pr20_tci_rig(id: &str, port: u16, enabled: bool) -> crate::cat::config::RigConfig {
+    use crate::cat::config::{RigBackendConfig, RigConfig, TciConfig};
+    RigConfig {
+        id: crate::cat::RigId::new(id).expect("rig id"),
+        enabled,
+        display_name: id.to_string(),
+        poll_interval_ms: 250,
+        command_timeout_ms: 2000,
+        backend: RigBackendConfig::Tci(TciConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+        }),
+    }
+}
+
+/// Aplikacja z otwartym oknem CAT Settings i podanymi radiami (pierwsze jest edytowane).
+fn pr20_app(rigs: Vec<crate::cat::config::RigConfig>) -> SpLogApp {
+    use crate::cat::config::{CatStationConfig, RigTargetConfig};
+    let mut app = qso_form_test_app();
+    app.config.cat_station = Some(CatStationConfig {
+        active_rx: Some(RigTargetConfig::rig_only(rigs[0].id.clone())),
+        rigs,
+        ..CatStationConfig::default()
+    });
+    app.gui.windows.show_cat_settings_window = true;
+    app
+}
+
+fn pr20_draw(app: &mut SpLogApp, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    crate::gui::cat_settings::render_cat_settings_window(app, &ctx);
+}
+
+/// Czeka na wynik `CatRuntime::start` zleconego przez `start_cat_service`.
+async fn pr20_started_runtime(app: &mut SpLogApp) -> crate::cat::runtime::CatRuntime {
+    let rx = app.cat.start_rx.take().expect("CAT start was requested");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Ok(res) = rx.try_recv() {
+                break res;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("CatRuntime start finished")
+    .expect("CatRuntime started")
+}
+
+fn pr20_rig_enabled(app: &SpLogApp, id: &str) -> bool {
+    app.config
+        .cat_station
+        .as_ref()
+        .expect("cat_station restored")
+        .rigs
+        .iter()
+        .find(|r| r.id.as_str() == id)
+        .expect("rig kept")
+        .enabled
+}
+
+/// „Połącz z radiem” przy rozłączonym CAT: edytowane (wyłączone) radio zostaje włączone,
+/// a `CatRuntime` startuje z przywróconym `cat_station` i rejestruje to radio — zamiast
+/// konfiguracji legacy z wyłączonym radiem, pustego `RigHub` i wiecznego „Rejestrowanie…”.
+#[tokio::test]
+async fn pr20_connect_from_cat_settings_registers_the_edited_rig() {
+    use crate::core::i18n::{key, tr};
+    let tci = std::net::TcpListener::bind("127.0.0.1:0").expect("ephemeral TCI stand-in");
+    let port = tci.local_addr().expect("port").port();
+    let mut app = pr20_app(vec![pr20_tci_rig("tci-edited", port, false)]);
+    assert!(!app.cat.connected);
+    let lang = app.gui.appearance.language;
+    let ctx = egui::Context::default();
+    s17g_warm_up(&ctx, &mut app, &mut pr20_draw);
+    s17g_click_text(
+        &ctx,
+        &mut app,
+        tr(key::CAT_CONNECT_RADIO, lang),
+        0,
+        &mut pr20_draw,
+    );
+
+    assert!(
+        pr20_rig_enabled(&app, "tci-edited"),
+        "Connect enables the edited rig"
+    );
+    assert_eq!(
+        app.config.tci_port, port,
+        "legacy fields follow the edited rig"
+    );
+    let mut runtime = pr20_started_runtime(&mut app).await;
+    let registered: Vec<String> = runtime
+        .snapshot()
+        .rigs
+        .keys()
+        .map(|id| id.as_str().to_string())
+        .collect();
+    assert_eq!(
+        registered,
+        vec!["tci-edited".to_string()],
+        "the edited rig is registered"
+    );
+    let _ = runtime
+        .shutdown(std::time::Duration::from_millis(1500))
+        .await;
+    drop(tci);
+}
+
+/// „Zapisz” przy połączonym CAT nie włącza po cichu świadomie wyłączonego radia: CAT
+/// startuje ponownie tylko z radiami włączonymi przez operatora.
+#[tokio::test]
+async fn pr20_save_keeps_a_disabled_rig_disabled_and_restarts_with_enabled_ones() {
+    use crate::core::i18n::{key, tr};
+    let tci = std::net::TcpListener::bind("127.0.0.1:0").expect("ephemeral TCI stand-in");
+    let port = tci.local_addr().expect("port").port();
+    let mut app = pr20_app(vec![
+        pr20_tci_rig("tci-off", port, false),
+        pr20_tci_rig("tci-on", port, true),
+    ]);
+    app.cat.connected = true;
+    let lang = app.gui.appearance.language;
+    let ctx = egui::Context::default();
+    s17g_warm_up(&ctx, &mut app, &mut pr20_draw);
+    s17g_click_text(&ctx, &mut app, tr(key::BTN_SAVE, lang), 0, &mut pr20_draw);
+
+    assert!(
+        !app.gui.windows.show_cat_settings_window,
+        "Save closes the window"
+    );
+    assert!(
+        !pr20_rig_enabled(&app, "tci-off"),
+        "Save keeps the disabled rig disabled"
+    );
+    assert!(pr20_rig_enabled(&app, "tci-on"));
+    let mut runtime = pr20_started_runtime(&mut app).await;
+    let registered: Vec<String> = runtime
+        .snapshot()
+        .rigs
+        .keys()
+        .map(|id| id.as_str().to_string())
+        .collect();
+    assert_eq!(
+        registered,
+        vec!["tci-on".to_string()],
+        "only enabled rigs are started"
+    );
+    let _ = runtime
+        .shutdown(std::time::Duration::from_millis(1500))
+        .await;
+    drop(tci);
+}
+
+/// „Zapisz” przy połączonym CAT, gdy operator wyłączył wszystkie radia: CAT zostaje
+/// zatrzymany zamiast startu pustego `CatRuntime` z wiszącym „Rejestrowanie…”.
+#[tokio::test]
+async fn pr20_save_with_every_rig_disabled_stops_cat() {
+    use crate::core::i18n::{key, tr};
+    let mut app = pr20_app(vec![pr20_tci_rig("tci-off", 9, false)]);
+    app.cat.connected = true;
+    let lang = app.gui.appearance.language;
+    let ctx = egui::Context::default();
+    s17g_warm_up(&ctx, &mut app, &mut pr20_draw);
+    s17g_click_text(&ctx, &mut app, tr(key::BTN_SAVE, lang), 0, &mut pr20_draw);
+
+    assert!(
+        !pr20_rig_enabled(&app, "tci-off"),
+        "Save keeps the rig disabled"
+    );
+    assert!(
+        app.cat.start_rx.is_none(),
+        "no CatRuntime start without an enabled rig"
+    );
+    assert!(!app.cat.connected, "CAT is stopped");
+}
+
+/// `start_cat_service` bez żadnego włączonego radia (np. start programu albo konfiguracja
+/// legacy z wyłączonym radiem) nie uruchamia pustego `CatRuntime` i nie zostawia stanu
+/// „połączono” bez radia, który okno CAT pokazuje jako wieczne „Rejestrowanie…”.
+#[tokio::test]
+async fn pr20_start_without_an_enabled_rig_does_not_hang_on_registering() {
+    let mut app = pr20_app(vec![pr20_tci_rig("tci-off", 9, false)]);
+    app.gui.windows.show_cat_settings_window = false;
+    app.start_cat_service();
+    assert!(
+        app.cat.start_rx.is_none(),
+        "no CatRuntime start without an enabled rig"
+    );
+    assert!(!app.cat.connected);
+    assert!(
+        app.cat.test_result.is_some(),
+        "the operator is told why CAT did not start"
+    );
+}
