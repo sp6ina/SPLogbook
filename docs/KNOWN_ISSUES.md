@@ -1154,7 +1154,7 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   corrected automatically; a review tool that changes them only after the operator's
   confirmation is planned.
 
-## 16. `1.6.0` development line — confirmation status of older QSOs (2026-12-23)
+## 16. `1.6.0` development line — confirmations and spot marks (2026-12-23)
 
 * **V160-L1 (P3) — older QSOs stored with a `V` or lowercase `y` confirmation are not counted.**
   Up to `1.5.0` an ADIF import stored `QSL_RCVD`, `LOTW_QSL_RCVD` and `EQSL_QSL_RCVD` exactly as
@@ -1168,6 +1168,11 @@ Known limitations of `1.5.0` (each is tracked for a later release):
 * `DXCC = 0` (ADIF: no entity, for example a `/MM` station) no longer counts as a worked entity in
   the DXCC counters, the DXCC Challenge, 5BDXCC and Marathon views or the "new entity" marks. The
   value stays in the record.
+* **V160-L2 (P3) — the ATNO alert and the WSJT-X marks can differ from the mark of a cluster spot.**
+  Both still use the awards engine, which is ready later than the log. Right after the start or a
+  journal switch they can therefore report a new entity while the spot has no mark yet. The WSJT-X
+  marks know only new entity, new band and worked before. The legend in the spot settings does not
+  list the new marks `◊` (new slot) and `○` (unconfirmed) yet.
 
 ## Transmit policy and current limitations (`1.4.0`)
 

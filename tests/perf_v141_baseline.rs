@@ -869,6 +869,97 @@ fn synthetic_spot(rng: &mut Rng, pool: &[(String, usize)], n: usize) -> DxSpot {
     }
 }
 
+/// `v1.6.0` #1 (1C.1): 50 RBN skimmer lines per second (`-#`, several skimmers per station)
+/// through the production line parser and event channel, with the cluster table and its badges
+/// on screen and the "needed" snapshot of the journal loaded. Fail-closed when any part of that
+/// did not take effect.
+fn skimmer_spots_scenario(h: &mut Harness, calls: &[String]) -> Value {
+    const STATIONS: usize = 200;
+    const SKIMMERS: usize = 40;
+    const HF_BANDS: usize = 9;
+    assert!(
+        h.app.services.db.wait_quiescent(QUIESCE_LIMIT) && h.app.settle_log(READY_LIMIT),
+        "PERF FAIL-CLOSED: background work did not finish before the skimmer spots"
+    );
+    // Time of a full reload of the counters, as after a saved QSO (background thread).
+    h.app.log_view.bump_revision();
+    let started = Instant::now();
+    assert!(
+        h.app.settle_needed(READY_LIMIT),
+        "PERF FAIL-CLOSED: the needed counters never loaded"
+    );
+    let needed_reload_ms = ms(started.elapsed());
+
+    let panel = h.app.views.panel_mut(Tile::Cluster);
+    panel.visible = true;
+    panel.floating = false;
+    h.app.sync_dock_state();
+    let id = Tile::Cluster.id().to_string();
+    let dock = &mut h.app.gui.workspace.dock_state;
+    let path = dock
+        .find_tab(&id)
+        .expect("PERF FAIL-CLOSED: the cluster tile is not docked");
+    let _ = dock.set_active_tab(path);
+    h.app.config.cluster_spots.rbn_skimmer_spots = true;
+    h.app.cluster.spots.replace_all(Vec::new());
+    h.app.cluster.badge_cache.clear();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.cluster.event_rx = Some(rx);
+    let mut budget = 0.0f64;
+    let mut sent = 0usize;
+    let frames = h.frames(600, |_, _| {
+        budget += 50.0 * FRAME_DT;
+        while budget >= 1.0 {
+            // Consecutive lines: four skimmers hear the same station.
+            let station = (sent / 4) % STATIONS;
+            let (_, base) = BANDS[station % HF_BANDS];
+            let line = format!(
+                "DX de SK{}TST-#: {:.1} {} CW {} dB {} WPM CQ {:02}{:02}Z",
+                sent % SKIMMERS,
+                base * 1000.0 + (station / HF_BANDS) as f64 * 0.3,
+                calls[station * calls.len() / STATIONS],
+                5 + sent % 30,
+                18 + station % 15,
+                (sent / 60) % 24,
+                sent % 60,
+            );
+            let spot = splogbook::cluster::telnet::parse_dx_spot(&line)
+                .unwrap_or_else(|| panic!("PERF FAIL-CLOSED: skimmer line {line}"));
+            tx.send(ClusterEvent::Spot(spot))
+                .expect("PERF FAIL-CLOSED: spot channel");
+            sent += 1;
+            budget -= 1.0;
+        }
+        Vec::new()
+    });
+
+    let spots = &h.app.cluster.spots;
+    let merged = spots
+        .iter()
+        .filter(|s| s.rbn.as_ref().is_some_and(|rbn| rbn.skimmers > 1))
+        .count();
+    assert!(
+        spots.len() > 50 && merged * 2 > spots.len(),
+        "PERF FAIL-CLOSED: {merged} of {} spots have several skimmers",
+        spots.len()
+    );
+    let badges = &h.app.cluster.badge_cache;
+    let marked = badges
+        .values()
+        .filter(|badge| badge.id() != "standard")
+        .count();
+    let journal = &h.app.active_journal.id;
+    assert!(
+        badges.len() > 5 && h.app.cluster.needed.snapshot(journal).is_some(),
+        "PERF FAIL-CLOSED: the cluster table drew {} badges",
+        badges.len()
+    );
+    json!({ "frames": distribution(&frames), "lines_sent": sent, "spots_in_state": spots.len(),
+            "spots_with_several_skimmers": merged, "badges": badges.len(),
+            "badges_marked": marked, "needed_reload_ms": round3(needed_reload_ms) })
+}
+
 fn unique_test_call(i: usize) -> String {
     // `PA` + digit + two letters; the generated pool never uses `PA`.
     format!(
@@ -1020,6 +1111,7 @@ fn run_child() -> Value {
     let mut scenarios = Map::new();
     let mut rng = Rng(SEED ^ 0xC0FF_EE00);
     let pool = callsign_pool(&mut rng, 5_000);
+    let pool_of_calls: Vec<String> = pool.iter().map(|(call, _)| call.clone()).collect();
 
     // ---- Idle frames (event-driven repaint of an unchanged screen).
     let idle = h.frames(120, |_, _| Vec::new());
@@ -1525,6 +1617,11 @@ fn run_child() -> Value {
         .memory_bytes();
     let mem_end = process_memory();
     let rss_anon_peak = mem_sampler.finish();
+    // Last, so that the figures above stay comparable with the earlier reports.
+    scenarios.insert(
+        "skimmer_spots_50_per_s".into(),
+        skimmer_spots_scenario(&mut h, &pool_of_calls),
+    );
     let mem_json = |m: Option<(u64, u64, u64)>| {
         m.map_or(Value::Null, |(rss, peak, private)| {
             json!({ "rss_bytes": rss, "peak_rss_bytes": peak, "private_bytes": private })
@@ -1771,6 +1868,10 @@ const FRAME_SCENARIOS: &[(&str, &str)] = &[
     ("filter_result_latency", "/scenarios/filter_result_latency"),
     ("tile_switch", "/scenarios/tile_switch"),
     ("spots_50_per_s", "/scenarios/spots_50_per_s/frames"),
+    (
+        "skimmer_spots_50_per_s",
+        "/scenarios/skimmer_spots_50_per_s/frames",
+    ),
     ("log_qso_next_frame", "/scenarios/log_qso/next_frame"),
     ("edit_qso_next_frame", "/scenarios/edit_qso/next_frame"),
     ("delete_qso_next_frame", "/scenarios/delete_qso/next_frame"),

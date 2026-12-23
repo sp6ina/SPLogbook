@@ -11,6 +11,8 @@ use std::hash::{Hash, Hasher};
 use std::sync::{PoisonError, RwLock};
 
 const NO_NEXT: u32 = u32::MAX;
+/// Najwięcej napisów czytanych pod jedną blokadą w [`Interner::map_values`].
+const MAP_CHUNK: usize = 4096;
 
 /// Przekroczono pojemność identyfikatora (np. ponad 256 różnych pasm w polu `u8`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,6 +177,23 @@ impl Interner {
             .collect()
     }
 
+    /// Wynik `f` dla każdego napisu, w kolejności identyfikatorów. Blokada odczytu trwa najwyżej
+    /// [`MAP_CHUNK`] napisów, więc przejście w tle nie wstrzymuje dopisywania w wątku UI.
+    #[must_use]
+    pub fn map_values<T>(&self, f: impl Fn(&str) -> T) -> Vec<T> {
+        let mut values = Vec::with_capacity(self.len());
+        loop {
+            let data = self.read();
+            let end = data.ends.len().min(values.len() + MAP_CHUNK);
+            if values.len() == end {
+                return values;
+            }
+            for id in values.len()..end {
+                values.push(f(data.get(id as u32)));
+            }
+        }
+    }
+
     /// Rangi w porządku bajtowym napisów; po dopisaniu nowych wartości przeliczane od nowa,
     /// więc sortowanie po delcie daje ten sam porządek co pełna przebudowa.
     #[must_use]
@@ -227,5 +246,23 @@ impl Interner {
             + data.counts.capacity() * 4
             + data.ranks.capacity() * 4
             + data.heads.capacity() * (8 + 4 + 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Przejście porcjami zwraca każdą wartość raz, w kolejności identyfikatorów.
+    #[test]
+    fn v160_map_values_covers_every_chunk_in_id_order() {
+        for count in [0, 1, MAP_CHUNK, 2 * MAP_CHUNK + 3] {
+            let interner = Interner::new("call", usize::MAX);
+            for n in 0..count {
+                interner.intern(&format!("N{n}")).unwrap();
+            }
+            let expected: Vec<String> = (0..count).map(|n| format!("N{n}")).collect();
+            assert_eq!(interner.map_values(str::to_string), expected);
+        }
     }
 }

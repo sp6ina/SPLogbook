@@ -2170,9 +2170,9 @@ fn gui_state_lock_is_released_before_render() {
         shutdown_policy: ShutdownPolicy::None,
     };
     let mut app = SpLogApp::for_tests(init, deps);
-    // Ładowanie dziennika w tle (`log-load`; baza w RAM czyta u pisarza) kończy się przed
+    // Ładowanie dziennika w tle (`log-load`, `spot-needed`; baza w RAM czyta u pisarza) kończy się przed
     // sprawdzeniem blokad wątku GUI.
-    assert!(app.settle_log(SETTLE));
+    assert!(app.settle_log(SETTLE) && app.settle_needed(SETTLE));
     let ctx = egui::Context::default();
     app.set_egui_ctx(ctx.clone());
 
@@ -2212,9 +2212,9 @@ fn gui_does_not_hold_lock_during_config_write() {
         shutdown_policy: ShutdownPolicy::None,
     };
     let mut app = SpLogApp::for_tests(init, deps);
-    // Ładowanie dziennika w tle (`log-load`; baza w RAM czyta u pisarza) kończy się przed
+    // Ładowanie dziennika w tle (`log-load`, `spot-needed`; baza w RAM czyta u pisarza) kończy się przed
     // sprawdzeniem blokad wątku GUI.
-    assert!(app.settle_log(SETTLE));
+    assert!(app.settle_log(SETTLE) && app.settle_needed(SETTLE));
 
     // Perform atomic config write
     app.save_station_config();
@@ -2243,9 +2243,9 @@ fn gui_does_not_hold_lock_during_cat_command() {
         shutdown_policy: ShutdownPolicy::None,
     };
     let mut app = SpLogApp::for_tests(init, deps);
-    // Ładowanie dziennika w tle (`log-load`; baza w RAM czyta u pisarza) kończy się przed
+    // Ładowanie dziennika w tle (`log-load`, `spot-needed`; baza w RAM czyta u pisarza) kończy się przed
     // sprawdzeniem blokad wątku GUI.
-    assert!(app.settle_log(SETTLE));
+    assert!(app.settle_log(SETTLE) && app.settle_needed(SETTLE));
 
     let mut new_st = app.cat.rig_state.clone();
     new_st.frequency_hz = 14_200_000;
@@ -2277,9 +2277,9 @@ fn slow_background_task_does_not_block_gui_state_access() {
         shutdown_policy: ShutdownPolicy::None,
     };
     let mut app = SpLogApp::for_tests(init, deps);
-    // Ładowanie dziennika w tle (`log-load`) kończy się przed pomiarem — test dotyczy
-    // osobnego, wolnego zadania w tle.
-    assert!(app.settle_log(SETTLE));
+    // Ładowanie dziennika w tle (`log-load`, `spot-needed`) kończy się przed pomiarem — test
+    // dotyczy osobnego, wolnego zadania w tle (baza `:memory:` nie ma puli RO).
+    assert!(app.settle_log(SETTLE) && app.settle_needed(SETTLE));
 
     // Background thread simulates slow activity
     let (tx, rx) = std::sync::mpsc::channel();
@@ -6427,14 +6427,16 @@ async fn s9_badges_use_the_mode_of_the_spot() {
     qso.time_on = "120000".to_string();
     qso.freq = Some(14.025);
     app.handle_wsjtx_qso(qso);
+    assert!(app.settle_log(SETTLE) && app.settle_needed(SETTLE));
 
     assert_eq!(
         app.cluster_spot_badge(&s9_spot("SP3XYZ", 14_025.0, "CW")),
         SpotBadgeKind::Worked
     );
+    // Kraj i pasmo zrobione, ale bez karty i LoTW (emisja spotu nieznana).
     assert_eq!(
         app.cluster_spot_badge(&s9_spot("SP9ABC", 14_025.0, "")),
-        SpotBadgeKind::Standard
+        SpotBadgeKind::Unconfirmed
     );
     assert_eq!(
         app.cluster_spot_badge(&s9_spot("SP9ABC", 14_250.0, "SSB")),
@@ -6463,6 +6465,8 @@ async fn a_low_02_a_spot_without_an_entity_is_never_atno() {
     app.services.prefix_matcher.replace_rules_from(matcher);
     let info = app.services.prefix_matcher.lookup("ZL2AB").unwrap();
     assert_eq!(info.dxcc, 0);
+    // Pusty, ale wczytany dziennik: zwykły brak danych nie przesłania błędu.
+    assert!(app.settle_log(SETTLE) && app.settle_needed(SETTLE));
     assert_eq!(
         app.cluster_spot_badge(&s9_spot("ZL2AB", 14_025.0, "CW")),
         SpotBadgeKind::Standard
@@ -14802,4 +14806,200 @@ fn v160_an_rbn_row_shows_the_skimmer_data_in_its_tooltip() {
     for line in &expected {
         assert!(s17g_text_rects(&shapes, line).is_empty(), "{line}");
     }
+}
+
+// ======================================================================================
+// `v1.6.0` #1 (1C.1): odznaki spotów z migawki „needed” aktywnego dziennika
+// ======================================================================================
+
+/// Odznaka spotu stacji `call` (CW) na 20 m; w testach `SP` to DXCC 269.
+fn v160_badge_20m(app: &mut SpLogApp, call: &str) -> crate::gui::state::SpotBadgeKind {
+    app.cluster_spot_badge(&s9_spot(call, 14_025.0, "CW"))
+}
+
+/// Brak danych to nie „nowe”: przed wczytaniem dziennika spot jest zwykły, także gdy odznaka
+/// trafiła już do cache; po wczytaniu dostaje właściwy status.
+#[test]
+fn v160_a_spot_is_standard_until_the_journal_is_loaded() {
+    use crate::gui::state::SpotBadgeKind;
+    for (rows, expected) in [(0, SpotBadgeKind::NewDxcc), (5, SpotBadgeKind::Unconfirmed)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = seeded_file_app(dir.path(), &[("DEFAULT", rows)]);
+        assert!(app.cluster.needed.snapshot("DEFAULT").is_none());
+        assert_eq!(v160_badge_20m(&mut app, "SP9ABC"), SpotBadgeKind::Standard);
+        let reason = app.assess_spot("SP9ABC", "20m", Some("CW")).reason;
+        assert!(reason.is_none(), "{reason:?}");
+        assert!(app.settle_log(SETTLE) && app.settle_needed(SETTLE));
+        assert_eq!(v160_badge_20m(&mut app, "SP9ABC"), expected, "{rows} QSOs");
+    }
+}
+
+/// Migawka innego dziennika nigdy nie ocenia spotu: ani gotowa, ani liczona w tle w chwili
+/// zmiany dziennika.
+#[test]
+fn v160_a_journal_switch_never_uses_the_counters_of_the_other_journal() {
+    use crate::gui::state::SpotBadgeKind;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 5), ("OTHER", 0)]);
+    let journals = app
+        .services
+        .db
+        .read_blocking(crate::core::database::LogDatabase::get_all_journals)
+        .unwrap();
+    let journal = |id: &str| journals.iter().find(|j| j.id == id).unwrap().clone();
+    assert!(app.settle_log(SETTLE) && app.settle_needed(SETTLE));
+    assert_eq!(
+        v160_badge_20m(&mut app, "SP9ABC"),
+        SpotBadgeKind::Unconfirmed
+    );
+
+    // Odczyt starego dziennika jest w toku, gdy operator zmienia dziennik.
+    app.log_view.bump_revision();
+    app.poll_log_pipeline();
+    app.switch_active_journal(journal("OTHER"));
+    assert!(app.cluster.needed.snapshot("DEFAULT").is_none());
+    assert_eq!(v160_badge_20m(&mut app, "SP9ABC"), SpotBadgeKind::Standard);
+    assert!(app.settle_log(SETTLE) && app.settle_needed(SETTLE));
+    assert_eq!(v160_badge_20m(&mut app, "SP9ABC"), SpotBadgeKind::NewDxcc);
+
+    app.switch_active_journal(journal("DEFAULT"));
+    assert_eq!(v160_badge_20m(&mut app, "SP9ABC"), SpotBadgeKind::Standard);
+    assert!(app.settle_log(SETTLE) && app.settle_needed(SETTLE));
+    assert_eq!(
+        v160_badge_20m(&mut app, "SP9ABC"),
+        SpotBadgeKind::Unconfirmed
+    );
+}
+
+/// Zapis, edycja, import i usunięcie QSO odświeżają odznaki.
+#[test]
+fn v160_badges_follow_every_change_of_the_journal() {
+    use crate::gui::state::SpotBadgeKind;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 0)]);
+    let settle = |app: &mut SpLogApp| {
+        assert!(app.settle_log(SETTLE) && app.settle_needed(SETTLE));
+    };
+    let qso = |call: &str, band: &str| {
+        let mut q = QsoRecord::new(call, band, "CW");
+        q.qso_date = "20261122".to_string();
+        q.time_on = "120000".to_string();
+        q.journal_id = Some("DEFAULT".to_string());
+        q
+    };
+    settle(&mut app);
+    assert_eq!(v160_badge_20m(&mut app, "SP9ABC"), SpotBadgeKind::NewDxcc);
+
+    // Zapis.
+    app.handle_wsjtx_qso(qso("SP3XYZ", "20m"));
+    settle(&mut app);
+    assert_eq!(v160_badge_20m(&mut app, "SP3XYZ"), SpotBadgeKind::Worked);
+    assert_eq!(
+        v160_badge_20m(&mut app, "SP9ABC"),
+        SpotBadgeKind::Unconfirmed
+    );
+
+    // Edycja: potwierdzenie LoTW.
+    let id = app.log_index().unwrap().entries().next().unwrap().id;
+    let mut confirmed = app.log_rows_by_id(&[id])[&id].as_ref().clone();
+    confirmed.lotw_qsl_rcvd = "Y".to_string();
+    app.services
+        .ingestor
+        .update_existing_scoped(id, "DEFAULT", confirmed)
+        .unwrap()
+        .unwrap();
+    settle(&mut app);
+    assert_eq!(v160_badge_20m(&mut app, "SP9ABC"), SpotBadgeKind::Standard);
+
+    // Import.
+    let spot_40m = s9_spot("SP9ABC", 7_012.0, "CW");
+    assert_eq!(app.cluster_spot_badge(&spot_40m), SpotBadgeKind::NewBand);
+    let options = crate::core::ingest::ImportOptions {
+        journal_id: "DEFAULT".to_string(),
+        enrich: true,
+        keep_probable_duplicates: false,
+    };
+    let report = app
+        .services
+        .ingestor
+        .import_batch(vec![qso("SP5IMP", "40m")], &options)
+        .unwrap();
+    assert_eq!(report.inserted, 1);
+    settle(&mut app);
+    assert_eq!(
+        app.cluster_spot_badge(&spot_40m),
+        SpotBadgeKind::Unconfirmed
+    );
+
+    // Usunięcie wszystkich QSO.
+    let ids: Vec<i64> = app.log_index().unwrap().entries().map(|e| e.id).collect();
+    assert_eq!(ids.len(), 2);
+    for id in ids {
+        app.delete_qso_by_id(id);
+    }
+    settle(&mut app);
+    assert_eq!(v160_badge_20m(&mut app, "SP3XYZ"), SpotBadgeKind::NewDxcc);
+}
+
+/// Błąd odczytu liczników: zwykły spot zamiast nieaktualnego statusu albo fałszywego ATNO;
+/// następna zmiana dziennika wczytuje liczniki od nowa.
+#[test]
+fn v160_a_failed_read_leaves_the_spots_standard() {
+    use crate::gui::state::SpotBadgeKind;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 5)]);
+    assert!(app.settle_log(SETTLE) && app.settle_needed(SETTLE));
+    let guard = app
+        .services
+        .db
+        .suspend_for_file_swap(std::time::Duration::from_secs(1))
+        .unwrap();
+    app.log_view.bump_revision();
+    let deadline = std::time::Instant::now() + SETTLE;
+    while app.cluster.needed.snapshot("DEFAULT").is_some() {
+        assert!(std::time::Instant::now() < deadline, "the read never fails");
+        app.poll_needed_snapshot();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(v160_badge_20m(&mut app, "SP9ABC"), SpotBadgeKind::Standard);
+    guard.resume().unwrap();
+    app.log_view.bump_revision();
+    assert!(app.settle_needed(SETTLE));
+    assert_eq!(
+        v160_badge_20m(&mut app, "SP9ABC"),
+        SpotBadgeKind::Unconfirmed
+    );
+}
+
+/// Podmiana pliku bazy: migawka ze starego pliku znika przed zamianą, a jej wątek nie trzyma
+/// już bazy.
+#[test]
+fn v160_the_counters_are_dropped_before_a_file_swap() {
+    use crate::gui::state::SpotBadgeKind;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 5)]);
+    assert!(app.settle_log(SETTLE) && app.settle_needed(SETTLE));
+    app.log_view.bump_revision();
+    app.poll_log_pipeline();
+    assert!(app.pause_log_workers_for_swap());
+    assert!(app.cluster.needed.snapshot("DEFAULT").is_none());
+    assert_eq!(v160_badge_20m(&mut app, "SP9ABC"), SpotBadgeKind::Standard);
+    app.resume_log_workers();
+    assert!(app.settle_log(SETTLE) && app.settle_needed(SETTLE));
+    assert_eq!(
+        v160_badge_20m(&mut app, "SP9ABC"),
+        SpotBadgeKind::Unconfirmed
+    );
+}
+
+/// Po zatrzymaniu workerów (zamknięcie programu) nie powstaje nowy odczyt.
+#[test]
+fn v160_no_counters_are_read_after_the_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 5)]);
+    assert!(app.settle_log(SETTLE) && app.settle_needed(SETTLE));
+    app.shutdown_log_workers();
+    app.log_view.bump_revision();
+    assert!(!app.settle_needed(std::time::Duration::from_millis(100)));
+    assert!(app.cluster.needed.snapshot("DEFAULT").is_none());
 }

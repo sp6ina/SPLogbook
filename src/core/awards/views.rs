@@ -90,7 +90,7 @@ fn add(into: &mut Counters, slot: &AggSlot) {
     into.eqsl = into.eqsl.saturating_add(slot.eqsl);
 }
 
-fn merge(into: &mut Counters, other: &Counters) {
+pub(crate) fn merge(into: &mut Counters, other: &Counters) {
     into.worked = into.worked.saturating_add(other.worked);
     into.paper = into.paper.saturating_add(other.paper);
     into.lotw = into.lotw.saturating_add(other.lotw);

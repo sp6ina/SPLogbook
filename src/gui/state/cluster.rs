@@ -3,6 +3,8 @@
 
 use crate::cluster::aggregator::SpotAggregator;
 use crate::cluster::telnet::ClusterEvent;
+use crate::core::spot_need::SpotNeed;
+use crate::gui::state::needed::NeededState;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11,9 +13,27 @@ pub enum SpotBadgeKind {
     NewBand,
     /// Kraj zrobiony, ale jeszcze nigdy tą emisją.
     NewMode,
+    /// Kraj zrobiony na tym paśmie i tą klasą emisji, ale nie razem.
+    NewSlot,
     /// Ta stacja jest już w dzienniku na tym paśmie i tą emisją.
     Worked,
+    /// Kraj zrobiony, ale bez potwierdzenia (karta albo LoTW) kraju, pasma lub klasy emisji.
+    Unconfirmed,
     Standard,
+}
+
+impl From<SpotNeed> for SpotBadgeKind {
+    fn from(need: SpotNeed) -> Self {
+        match need {
+            SpotNeed::Atno => Self::NewDxcc,
+            SpotNeed::NewBand => Self::NewBand,
+            SpotNeed::NewMode => Self::NewMode,
+            SpotNeed::NewSlot => Self::NewSlot,
+            SpotNeed::Worked => Self::Worked,
+            SpotNeed::Unconfirmed => Self::Unconfirmed,
+            SpotNeed::Standard => Self::Standard,
+        }
+    }
 }
 
 impl SpotBadgeKind {
@@ -23,7 +43,9 @@ impl SpotBadgeKind {
             SpotBadgeKind::NewDxcc => "new_dxcc",
             SpotBadgeKind::NewBand => "new_band",
             SpotBadgeKind::NewMode => "new_mode",
+            SpotBadgeKind::NewSlot => "new_slot",
             SpotBadgeKind::Worked => "worked",
+            SpotBadgeKind::Unconfirmed => "unconfirmed",
             SpotBadgeKind::Standard => "standard",
         }
     }
@@ -33,7 +55,9 @@ impl SpotBadgeKind {
             SpotBadgeKind::NewDxcc => " ⭐",
             SpotBadgeKind::NewBand => " ✨",
             SpotBadgeKind::NewMode => " ◆",
+            SpotBadgeKind::NewSlot => " ◊",
             SpotBadgeKind::Worked => " ✓",
+            SpotBadgeKind::Unconfirmed => " ○",
             SpotBadgeKind::Standard => "",
         }
     }
@@ -43,7 +67,9 @@ impl SpotBadgeKind {
             SpotBadgeKind::NewDxcc => palette.accent_alt,
             SpotBadgeKind::NewBand => palette.success,
             SpotBadgeKind::NewMode => palette.info,
+            SpotBadgeKind::NewSlot => palette.series(5),
             SpotBadgeKind::Worked => palette.dupe,
+            SpotBadgeKind::Unconfirmed => palette.series(6),
             SpotBadgeKind::Standard => palette.accent,
         }
     }
@@ -56,6 +82,10 @@ pub struct ClusterState {
     /// panoramy.
     pub spots: SpotAggregator,
     pub badge_cache: HashMap<String, SpotBadgeKind>,
+    /// Wersja migawki „needed” (`NeededState::version`), z której policzono `badge_cache`.
+    pub badge_version: u64,
+    /// Migawka „needed” aktywnego dziennika do oceny spotów (`v1.6.0` #1, `1C.1`).
+    pub needed: NeededState,
     pub connected: bool,
     pub connecting: bool,
     pub status_text: String,
@@ -86,6 +116,8 @@ impl Default for ClusterState {
         Self {
             spots: SpotAggregator::new(),
             badge_cache: HashMap::new(),
+            badge_version: 0,
+            needed: NeededState::default(),
             connected: false,
             connecting: false,
             status_text: String::new(),
@@ -135,5 +167,61 @@ mod tests {
         assert!(state.event_rx.is_none());
         assert!(state.stop_tx.is_none());
         assert!(state.cmd_tx.is_none());
+        assert!(state.needed.snapshot("DEFAULT").is_none());
+    }
+
+    const BADGES: [SpotBadgeKind; 7] = [
+        SpotBadgeKind::NewDxcc,
+        SpotBadgeKind::NewBand,
+        SpotBadgeKind::NewMode,
+        SpotBadgeKind::NewSlot,
+        SpotBadgeKind::Worked,
+        SpotBadgeKind::Unconfirmed,
+        SpotBadgeKind::Standard,
+    ];
+
+    /// Nazwy odznak to API pluginów (`on_spot_badge`): dotychczasowe się nie zmieniają.
+    #[test]
+    fn v160_badge_ids_of_the_plugin_hook() {
+        assert_eq!(
+            BADGES.map(SpotBadgeKind::id),
+            [
+                "new_dxcc",
+                "new_band",
+                "new_mode",
+                "new_slot",
+                "worked",
+                "unconfirmed",
+                "standard"
+            ]
+        );
+    }
+
+    /// Każda odznaka ma własny symbol; nowe odznaki mają go we wbudowanych czcionkach, a w każdym
+    /// motywie kolor inny niż pozostałe.
+    #[test]
+    fn v160_new_badges_have_their_own_symbol_and_colour() {
+        use eframe::egui;
+        for badge in BADGES {
+            let same_symbol = BADGES.iter().filter(|b| b.suffix() == badge.suffix());
+            assert_eq!(same_symbol.count(), 1, "{badge:?}");
+        }
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+        output.textures_delta.clear();
+        let font = egui::FontId::proportional(14.0);
+        for badge in [SpotBadgeKind::NewSlot, SpotBadgeKind::Unconfirmed] {
+            let known = ctx.fonts_mut(|fonts| fonts.has_glyphs(&font, badge.suffix().trim()));
+            assert!(known, "{badge:?} has no glyph");
+        }
+        for preset in crate::gui::theme::ThemePreset::ALL {
+            let palette = preset.palette();
+            for badge in [SpotBadgeKind::NewSlot, SpotBadgeKind::Unconfirmed] {
+                let same_colour = BADGES
+                    .iter()
+                    .filter(|b| b.color(&palette) == badge.color(&palette));
+                assert_eq!(same_colour.count(), 1, "{badge:?} in {preset:?}");
+            }
+        }
     }
 }

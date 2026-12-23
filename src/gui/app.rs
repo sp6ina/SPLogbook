@@ -731,6 +731,8 @@ pub(crate) mod app_files;
 pub mod app_log;
 #[path = "app_lookup.rs"]
 mod app_lookup;
+#[path = "app_needed.rs"]
+mod app_needed;
 #[path = "app_plugins.rs"]
 mod app_plugins;
 #[path = "app_qso.rs"]

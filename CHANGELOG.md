@@ -25,6 +25,17 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   A skimmer report does not replace the comment of a human spot, so `UP 2` still sets split.
   The tooltip of such a spot shows the best SNR, the speed, the number of skimmers and the
   distance to the best one.
+- Cluster spots have two new marks: `◊` new slot (the entity is worked on this band and in this
+  mode, but not together) and `○` unconfirmed (worked, but the entity, the band or the mode has
+  no paper QSL or LoTW confirmation; eQSL does not count for DXCC). Plugins get them in
+  `on_spot_badge` as `new_slot` and `unconfirmed`.
+
+### Changed
+
+- The marks of cluster spots are computed in the background from the award counters of the
+  active journal. Modes count as CW, phone or digital, as in the DXCC award, so FT4 after FT8 is
+  not a new mode. Until the journal is loaded a spot has no mark, instead of a false "new
+  entity".
 
 ### Fixed
 

@@ -16,6 +16,7 @@ pub mod ledger;
 pub mod log_pipeline;
 pub mod log_view;
 pub mod marketplace;
+pub mod needed;
 pub mod online_sync;
 pub mod paths;
 pub mod plugins_ui;

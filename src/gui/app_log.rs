@@ -30,6 +30,9 @@ use std::time::{Duration, Instant};
 /// `DB_SWAP_DRAIN_TIMEOUT`, który obejmuje też pozostałe zadania puli).
 pub const LOG_WORKER_SWAP_TIMEOUT: Duration = Duration::from_secs(4);
 
+/// Czas na dołączenie wątku liczników „needed” przy zamknięciu programu; odczyt trwa milisekundy.
+const NEEDED_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Najwięcej rekordów jednej delty wstawianych do cache stron (`10B.1b`, pkt 15): zapis i
 /// edycja pojedynczych QSO trafiają tam od razu, większa partia tylko unieważnia wiersze
 /// (nie wypiera cache tysiącami niewidocznych rekordów).
@@ -53,16 +56,7 @@ impl SpLogApp {
         if self.log.halted {
             return;
         }
-        let wake = {
-            let ctx = Arc::clone(&self.runtime.egui_ctx);
-            move || {
-                if let Ok(guard) = ctx.lock()
-                    && let Some(ctx) = guard.as_ref()
-                {
-                    ctx.request_repaint();
-                }
-            }
-        };
+        let wake = self.repaint_waker();
         if self.log.deltas.is_none() {
             // `v1.5.0` #6: zatwierdzone zapisy (GUI, REST API, sync LAN, import) docierają do
             // `LogIndex` i stron przez kanał `DeltaHub`.
@@ -124,6 +118,7 @@ impl SpLogApp {
 
     fn drop_log_index(&mut self) {
         self.log.index = None;
+        self.cluster.needed.reset();
         self.log.index_stamp += 1;
         self.log.result = None;
         self.log.result_key = None;
@@ -172,6 +167,7 @@ impl SpLogApp {
         }
         self.drain_log_deltas();
         self.refresh_log_view();
+        self.poll_needed_snapshot();
     }
 
     fn apply_load_event(&mut self, event: LoadEvent) {
@@ -310,6 +306,8 @@ impl SpLogApp {
             .viewer
             .as_ref()
             .is_none_or(|v| v.cancel_and_wait(LOG_WORKER_SWAP_TIMEOUT));
+        // Liczniki „needed” ze starego pliku są nieważne; po zamianie wczyta je nowa klatka.
+        let needed_idle = self.cluster.needed.stop(LOG_WORKER_SWAP_TIMEOUT);
         self.log.paused_steps |= self.log.pending_steps;
         self.log.pending_steps = 0;
         self.log.submitted = None;
@@ -317,10 +315,11 @@ impl SpLogApp {
         // podmiany są odrzucane (nowe pokolenie / zerwany kanał).
         crate::gui::statistics::invalidate_stats_cache();
         crate::gui::awards_matrix::reset_award_views();
-        if !(loader_idle && viewer_idle) {
+        let idle = loader_idle && viewer_idle && needed_idle;
+        if !idle {
             log::warn!("log workers did not leave the database in time before the file swap");
         }
-        loader_idle && viewer_idle
+        idle
     }
 
     /// Po nieudanej zamianie pliku (baza bez zmian): ładowanie przerwane przez
@@ -354,6 +353,7 @@ impl SpLogApp {
         if let Some(mut viewer) = self.log.viewer.take() {
             viewer.shutdown();
         }
+        self.cluster.needed.stop(NEEDED_SHUTDOWN_TIMEOUT);
         self.log.pending_steps = 0;
     }
 

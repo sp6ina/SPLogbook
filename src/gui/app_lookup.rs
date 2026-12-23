@@ -403,8 +403,9 @@ impl SpLogApp {
         );
     }
 
-    /// Zwraca rodzaj odznaki spotu klastra (nowe DXCC, nowe pasmo, nowa emisja, zrobiona),
-    /// korzystając z cache, aby nie przeliczać prefiksu i statusu nagród co klatkę.
+    /// Zwraca rodzaj odznaki spotu klastra z migawki „needed” aktywnego dziennika
+    /// ([`crate::core::spot_need::assess`]), korzystając z cache, aby nie przeliczać prefiksu i
+    /// oceny co klatkę. Dopóki migawka nie jest wczytana, każdy spot jest zwykły.
     /// Emisja pochodzi z komentarza albo planu pasma; gdy jest nieznana, oceniane są
     /// tylko kraj i pasmo.
     pub fn cluster_spot_badge(&mut self, spot: &DxSpot) -> SpotBadgeKind {
@@ -422,42 +423,17 @@ impl SpLogApp {
             spot.band,
             mode_name.unwrap_or_default()
         );
+        let version = self.cluster.needed.version(&self.active_journal.id);
+        if self.cluster.badge_version != version {
+            self.cluster.badge_cache.clear();
+            self.cluster.badge_version = version;
+        }
         if let Some(&badge) = self.cluster.badge_cache.get(&key) {
             return badge;
         }
 
-        let badge = if let Some(info) = self.services.prefix_matcher.lookup(&spot.dx_call) {
-            let awards = self
-                .services
-                .awards_engine
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let st = awards.check_status_full(
-                &spot.dx_call,
-                &spot.band,
-                mode_name.unwrap_or_default(),
-                Some(info.dxcc),
-                None,
-                Some(info.cqz),
-                None,
-                Some(info.continent.as_str()),
-                None,
-            );
-            if st.is_new_dxcc {
-                SpotBadgeKind::NewDxcc
-            } else if st.is_new_band {
-                SpotBadgeKind::NewBand
-            } else if mode_name.is_some() && st.is_new_mode {
-                SpotBadgeKind::NewMode
-            } else if mode_name.is_some() && st.is_worked_b4 {
-                SpotBadgeKind::Worked
-            } else {
-                SpotBadgeKind::Standard
-            }
-        } else {
-            SpotBadgeKind::Standard
-        };
-
+        let assessment = self.assess_spot(&spot.dx_call, &spot.band, mode_name);
+        let badge = SpotBadgeKind::from(assessment.need);
         self.cluster.badge_cache.insert(key, badge);
         badge
     }
@@ -488,9 +464,10 @@ impl SpLogApp {
         let color_argb = match self.cluster_spot_badge(spot) {
             SpotBadgeKind::NewDxcc => spot_info::SDR_COLOR_NEW_DXCC,
             SpotBadgeKind::NewBand => spot_info::SDR_COLOR_NEW_BAND,
-            SpotBadgeKind::NewMode => spot_info::SDR_COLOR_NEW_MODE,
+            // Panorama nie ma osobnych kolorów nowego slotu i braku potwierdzenia.
+            SpotBadgeKind::NewMode | SpotBadgeKind::NewSlot => spot_info::SDR_COLOR_NEW_MODE,
             SpotBadgeKind::Worked => spot_info::SDR_COLOR_WORKED,
-            SpotBadgeKind::Standard => spot_info::SDR_COLOR_OTHER,
+            SpotBadgeKind::Unconfirmed | SpotBadgeKind::Standard => spot_info::SDR_COLOR_OTHER,
         };
         // Ograniczona kolejka (H-04): seria spotów z klastra nie opóźnia zwolnienia PTT;
         // nadmiar ponad pojemność kolejki jest pomijany.

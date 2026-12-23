@@ -695,8 +695,10 @@ fn ratchet(name: &str, sites: &[String], limit: usize) -> Result<(), String> {
 /// (`O13`). Zostaje wyłącznie zamiana pliku bazy w `app_backup.rs` (5, z założenia);
 /// `v1.5.0` #10 (10B.1b, audyt B-03 / C-07): 52 → 44 — Online Sync (`online_sync_upload.rs`,
 /// 6 × `db.lock()` na aliasie `SharedLog`), okno dzienników i kolejka QSL przez `DbHandle`
-/// (`log_db.lock()` bez zmian: 5).
-const GUI_LOCK_LIMIT: usize = 44;
+/// (`log_db.lock()` bez zmian: 5);
+/// `v1.6.0` #1 (1C.1): 44 → 43 — odznaki spotów z migawki liczników dziennika zamiast blokady
+/// silnika dyplomów w klatce.
+const GUI_LOCK_LIMIT: usize = 43;
 /// W tym `log_db.lock()` — nie może dojść żaden nowy (`DbHandle`).
 const GUI_LOG_DB_LOCK_LIMIT: usize = 5;
 

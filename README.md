@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License GPLv3">
   <img src="https://img.shields.io/badge/Platform-Windows_%7C_GNU%2FLinux-blue.svg" alt="Platform">
   <a href="https://github.com/sp6ina/SPLogbook/actions"><img src="https://github.com/sp6ina/SPLogbook/actions/workflows/build-and-release.yml/badge.svg" alt="Build and Release"></a>
-  <img src="https://img.shields.io/badge/Tests-4891%2F4891_Passed-brightgreen.svg" alt="Tests">
+  <img src="https://img.shields.io/badge/Tests-4917%2F4917_Passed-brightgreen.svg" alt="Tests">
   <img src="https://img.shields.io/badge/i18n-7_Languages-cyan.svg" alt="7 languages">
 </p>
 
@@ -107,8 +107,9 @@ contests, award tracking, and optional online QSL services live in one dockable 
   connection testing, and wizard configuration (background network polling is planned after
   `1.4.0`).
 - **DX cluster and band plans:** Telnet DX cluster with de-duplication, ATNO / new-band /
-  new-mode badges, split parsing, SDR panorama spots (TCI, SmartSDR), optional POTA activator
-  spots, and a multi-band IARU Region 1/2/3 band plan editor driving the band map and spot modes.
+  new-mode / new-slot / unconfirmed badges, split parsing, SDR panorama spots (TCI, SmartSDR),
+  optional POTA activator spots, and a multi-band IARU Region 1/2/3 band plan editor driving the
+  band map and spot modes.
   The band map shows up to 4 strips at once (following the radio or pinned to a band, each
   detachable into its own window).
 - **Propagation and satellites:** Built-in VOACAP-lite HF path model (MUF/LUF/FOT, band-opening
@@ -421,9 +422,9 @@ cargo audit --deny warnings --no-yanked
 Canonical measured baseline (see [`docs/VERIFICATION_BASELINE.md`](docs/VERIFICATION_BASELINE.md)
 for per-suite details and measurement dates):
 
-- **Total Registered Tests**: 4902
-- **Total Executed Tests**: 4891
-- **Total Passed Tests**: 4891
+- **Total Registered Tests**: 4928
+- **Total Executed Tests**: 4917
+- **Total Passed Tests**: 4917
 - **Total Failed Tests**: 0
 - **Total Ignored Tests**: 11 (10 `#[ignore = "hardware-in-the-loop"]` in `tests/cat_native_7.rs` + 1 manual symbolizer helper in `src/core/crash_report.rs`)
 - **Total Filtered Tests**: 0 (unfiltered on Linux and in CI)

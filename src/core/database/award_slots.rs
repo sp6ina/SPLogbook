@@ -10,7 +10,8 @@
 //! triggery liczą każdy rekord z wypełnionym `dxcc` (`A-LOW-02`).
 
 use super::LogDatabase;
-use rusqlite::{Result, params};
+use crate::core::awards::Counters;
+use rusqlite::{Result, Row, params};
 
 /// Dyplom DXCC w `agg_journal_slot` (encja = numer DXCC jako tekst).
 pub const AWARD_DXCC: &str = "DXCC";
@@ -29,6 +30,25 @@ pub const AWARD_YEARS_SQL: &str = "SELECT DISTINCT year FROM agg_journal_slot \
 /// CQ DX Marathon: liczba różnych encji dyplomu „zrobionych” w roku.
 pub const MARATHON_SQL: &str = "SELECT COUNT(DISTINCT entity) FROM agg_journal_slot \
      WHERE journal_id = ?1 AND award = ?2 AND year = ?3 AND worked > 0 AND entity <> '0'";
+
+/// Ocena spotów (`v1.6.0` #1): liczniki DXCC sumowane po latach. Grupowanie idzie w porządku
+/// klucza głównego, więc bez sortowania.
+pub const NEEDED_SLOTS_SQL: &str = "SELECT entity, band, mode, SUM(worked), SUM(conf_paper), \
+     SUM(conf_lotw), SUM(conf_eqsl) FROM agg_journal_slot WHERE journal_id = ?1 AND award = ?2 \
+     AND entity <> '0' GROUP BY entity, band, mode";
+
+/// Liczniki kraju na paśmie i emisji (wielkimi literami), ze wszystkich lat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeededSlot {
+    pub dxcc: u32,
+    pub band: String,
+    pub mode: String,
+    pub counters: Counters,
+}
+
+fn count(row: &Row<'_>, column: usize) -> Result<u32> {
+    Ok(u32::try_from(row.get::<_, i64>(column)?.max(0)).unwrap_or(u32::MAX))
+}
 
 /// Jeden wiersz `agg_journal_slot`: encja, pasmo (bez zmian), emisja (wielkimi literami), rok
 /// i liczniki (zrobione, potwierdzone kartą / LoTW / eQSL — dokładnie `'Y'`).
@@ -49,21 +69,43 @@ impl LogDatabase {
     pub fn award_slots(&self, journal_id: &str, award: &str) -> Result<Vec<AggSlot>> {
         let mut stmt = self.conn.prepare_cached(AWARD_SLOTS_SQL)?;
         let rows = stmt.query_map(params![journal_id, award], |r| {
-            let count = |i: usize| -> Result<u32> {
-                Ok(u32::try_from(r.get::<_, i64>(i)?.max(0)).unwrap_or(u32::MAX))
-            };
             Ok(AggSlot {
                 entity: r.get(0)?,
                 band: r.get(1)?,
                 mode: r.get(2)?,
                 year: r.get(3)?,
-                worked: count(4)?,
-                paper: count(5)?,
-                lotw: count(6)?,
-                eqsl: count(7)?,
+                worked: count(r, 4)?,
+                paper: count(r, 5)?,
+                lotw: count(r, 6)?,
+                eqsl: count(r, 7)?,
             })
         })?;
         rows.collect()
+    }
+
+    /// Liczniki DXCC dziennika do oceny spotów, bez podziału na lata.
+    pub fn needed_slots(&self, journal_id: &str) -> Result<Vec<NeededSlot>> {
+        let mut stmt = self.conn.prepare_cached(NEEDED_SLOTS_SQL)?;
+        let mut rows = stmt.query(params![journal_id, AWARD_DXCC])?;
+        let mut slots = Vec::new();
+        while let Some(r) = rows.next()? {
+            // Numer DXCC pochodzi z kolumny całkowitej; inny tekst nie jest krajem.
+            let Ok(dxcc) = r.get::<_, String>(0)?.parse() else {
+                continue;
+            };
+            slots.push(NeededSlot {
+                dxcc,
+                band: r.get(1)?,
+                mode: r.get(2)?,
+                counters: Counters {
+                    worked: count(r, 3)?,
+                    paper: count(r, 4)?,
+                    lotw: count(r, 5)?,
+                    eqsl: count(r, 6)?,
+                },
+            });
+        }
+        Ok(slots)
     }
 
     /// Lata z QSO dyplomu w dzienniku, od najnowszego.

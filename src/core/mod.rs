@@ -45,6 +45,7 @@ pub mod rig_models;
 pub mod satellite;
 pub mod scp;
 pub mod sota_export;
+pub mod spot_need;
 pub mod station;
 pub mod test_audit;
 pub mod text;

@@ -719,7 +719,10 @@ impl PluginEngine {
     }
 
     /// Wywołuje hak `on_spot_badge(dx_call, band, freq_khz, badge)` dla nowego spotu;
-    /// `badge` to `new_dxcc`, `new_band`, `new_mode`, `worked` albo `standard`.
+    /// `badge` to `new_dxcc`, `new_band`, `new_mode`, `new_slot` (kraj zrobiony na paśmie i klasą
+    /// emisji osobno, ale nie razem), `worked`, `unconfirmed` (kraj zrobiony, ale bez karty i LoTW
+    /// dla kraju, pasma albo klasy emisji) albo `standard`. Emisje liczą się klasami CW / fonia /
+    /// cyfrowe; dopóki dziennik się nie wczytał, `badge` to `standard`.
     pub fn run_on_spot_badge(&self, dx_call: &str, band: &str, freq_khz: f64, badge: &str) {
         self.run_hook(
             "on_spot_badge",

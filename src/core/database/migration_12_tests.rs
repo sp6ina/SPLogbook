@@ -189,6 +189,8 @@ fn plan_rules() -> Vec<PlanRule> {
         rule("journal extra fields", journal_stream::JOURNAL_EXTRAS_SQL.to_string(), "idx_qso_journal", true),
         // 13. 6B.2: widoki dyplomów z `agg_journal_slot` (Challenge, 5B, macierz, Marathon).
         rule("award view slots", crate::core::database::award_slots::AWARD_SLOTS_SQL.to_string(), "PRIMARY KEY", false),
+        // `v1.6.0` #1 (1C.1): liczniki do oceny spotów.
+        rule("needed slots", crate::core::database::award_slots::NEEDED_SLOTS_SQL.to_string(), "PRIMARY KEY", false),
         rule("award view years", crate::core::database::award_slots::AWARD_YEARS_SQL.to_string(), "PRIMARY KEY", true),
         rule("marathon distinct entities", crate::core::database::award_slots::MARATHON_SQL.to_string(), "PRIMARY KEY", true),
     ]
