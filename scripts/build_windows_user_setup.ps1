@@ -52,7 +52,7 @@ if (-not $pkg) {
     throw "BLOKER: Nie odnaleziono pakietu splogbook w cargo metadata"
 }
 
-$expectedVersion = "1.4.1"
+$expectedVersion = "1.5.0"
 if ($pkg.version -ne $expectedVersion) {
     throw "BLOKER: Niezgodna wersja pakietu w Cargo.toml. Oczekiwano '$expectedVersion', wykryto: '$($pkg.version)'"
 }

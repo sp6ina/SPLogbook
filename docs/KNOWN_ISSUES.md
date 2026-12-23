@@ -913,9 +913,11 @@ the migration with the cause and leaves the file untouched (`docs/DATABASE_BACKU
 
 * The log view still loads the whole journal into memory after every save (`reload_qsos`,
   ≈ 1.6 s and ≈ 322 MB at 200 000 QSOs). This is Slice 2 (`STAGE-V140-S2-LOG-WINDOW`).
+  **Resolved in `1.5.0`:** the log view runs on the in-memory `LogIndex` with an LRU page cache
+  and applies QSO deltas; `reload_qsos` and the old in-memory log view are removed.
 * At start-up `main.rs` seeds the SCP from `get_distinct_callsigns(50_000)`, a global and
   alphabetically capped query. `rebuild_scp` (journal switch) is complete; the start-up seed is
-  left for a later slice.
+  left for a later slice. **Resolved in `1.5.0`:** `get_distinct_callsigns` has no limit.
 * Band matching of confirmations compares the reported band in lower and upper case; a stored
   band with mixed case (e.g. `70Cm`) is not matched.
 * Budgets are measured on the reference host only; other hardware may differ.
@@ -1110,6 +1112,47 @@ Limitations:
   query at 1.1–1.3 ms on one thread but above 2 ms next to the parallel library tests; ASCII
   calls therefore use the bit-parallel variant, and the timing test runs in its own binary.
   Short queries (3 characters) with a distance of 2 remain the slowest case (0.9 ms).
+
+## 15. Release `1.5.0` — resolved items and known limitations (2026-12-23)
+
+Resolved in `1.5.0` (software verified; details in [`CHANGELOG.md`](../CHANGELOG.md)):
+
+* **Large logs** — the V140-S1 residual risks of §9 for the log view and the start-up SCP seed
+  are closed: one SQLite writer with a read-only pool (`DbHandle`), migration 12, `LogIndex`
+  with an LRU page cache, a window-first start and streamed exports; all 19 D-13 budgets are
+  met on 200 000 and 500 000 QSO logs (reference host only).
+* **Invented frequency** — a QSO without a known frequency is saved without one instead of
+  with `14.025 MHz` (GitHub PR #15).
+* **Return to the previous version after a migration (D-10)** — see
+  [`DATABASE_BACKUP_RECOVERY.md`](DATABASE_BACKUP_RECOVERY.md) §1.4a.
+
+Known limitations of `1.5.0` (each is tracked for a later release):
+
+* **V150-L1 (P2) — radios without a PTT state read-back stay fail-closed.** Hamlib answering
+  `RPRT -11` to the PTT query, or a Kenwood TS-890S/TS-990S that does not answer `RX;`, cannot
+  confirm RX after `PTT OFF`. The TX arbiter then stays in `TxArbiter::Unknown` until the CAT
+  connection is restarted, and a new `PTT ON` is refused until then; no RX state is assumed.
+  Workaround: reconnect CAT. An explicit operator action ("confirm RX / reset the TX lock") is
+  planned.
+* **V150-L2 (P2) — the schema migration 11 → 12 runs before the main window opens.** On a log
+  of about 500 000 QSOs the first start after upgrading takes about 30 seconds with no window or
+  progress indicator; later starts are not affected. A migration progress window is planned.
+* **V150-L3 (P3) — `PTT OFF` has no priority inside `RigHub`.** It is queued behind a command
+  already in progress and does not interrupt a running `poll()` of `RigService`; the measured
+  idle latency is well below the budget, but a slow radio can delay it.
+* **V150-L4 (P3) — the CAT diagnostics window does not record every PTT frame.** TCI PTT
+  frames (`execute_set_ptt`) and the Hamlib `T 0` sent when the connection closes are not
+  captured; the other CAT frames are.
+* **V150-L5 (P3) — no native window decorations on GNOME Wayland.** The main window does not
+  draw client-side decorations (CSD) under GNOME on Wayland.
+* **V150-L6 (P3) — FlexRadio without an active slice.** The backend reports a placeholder
+  14.000 MHz, which the program treats as a real reading, so it can reach a QSO on 20 m.
+* **V150-L7 (P3) — a configured radio that returns no readings.** The VFO falls back to its
+  start value every frame, so a frequency taken from a clicked spot or WSJT-X is lost and the
+  QSO is saved without it.
+* **V150-L8 (P3) — QSOs saved before `1.5.0` with the invented `14.025 MHz`** are not
+  corrected automatically; a review tool that changes them only after the operator's
+  confirmation is planned.
 
 ## Transmit policy and current limitations (`1.4.0`)
 

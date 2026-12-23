@@ -19,6 +19,18 @@ pub struct ChangeLogEntry {
 /// dzięki czemu jest w 100% zlokalizowana w każdym języku.
 pub const CHANGELOG: &[ChangeLogEntry] = &[
     ChangeLogEntry {
+        version: "1.5.0",
+        date: "2026-12-23",
+        items: &[
+            key::CHANGELOG_V1_5_0_0,
+            key::CHANGELOG_V1_5_0_1,
+            key::CHANGELOG_V1_5_0_2,
+            key::CHANGELOG_V1_5_0_3,
+            key::CHANGELOG_V1_5_0_4,
+            key::CHANGELOG_V1_5_0_5,
+        ],
+    },
+    ChangeLogEntry {
         version: "1.4.1",
         date: "2026-12-08",
         items: &[

@@ -5,7 +5,7 @@
 ; ==============================================================================
 
 #ifndef AppVersion
-  #define AppVersion "1.4.1"
+  #define AppVersion "1.5.0"
 #endif
 
 #ifndef GitCommit
@@ -29,7 +29,7 @@
 #endif
 
 #ifndef OutputBaseFilename
-  #define OutputBaseFilename "SPLogbook-Windows-x64-Setup-1.4.1"
+  #define OutputBaseFilename "SPLogbook-Windows-x64-Setup-1.5.0"
 #endif
 
 #define AppMutexName "SPLogbook_Instance_Mutex_{{C8E28541-7B21-4A9B-8F5C-4EF298F613C1}"

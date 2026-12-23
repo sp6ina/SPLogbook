@@ -53,7 +53,7 @@ never replaced by an unpinned `master`.
 | `io.github.sp6ina.SPLogbook.metainfo.xml` | AppStream metadata (`appstreamcli` validated) |
 | `io.github.sp6ina.SPLogbook.desktop` | desktop entry (`desktop-file-validate` validated) |
 | `icons/64x64/…png`, `icons/128x128/…png`, `icons/256x256/…png` | icons exported under the application ID |
-| `cargo-sources.json` | generated, reviewable list of the 662 pinned crates |
+| `cargo-sources.json` | generated, reviewable list of the 680 pinned crates |
 
 ## 4. Sandbox permissions (exactly)
 
@@ -112,7 +112,7 @@ must never declare `--socket=x11` explicitly.
 
 ## 5. Sources, offline build and reproducibility
 
-The Rust dependency set is the **662 crates of `Cargo.lock`**, pinned by the
+The Rust dependency set is the **680 crates of `Cargo.lock`**, pinned by the
 SHA-256 checksums Cargo itself recorded. They are listed in
 `cargo-sources.json`, generated deterministically by
 
@@ -128,7 +128,7 @@ only the generated, reviewable source list is committed.
 
 `cargo-sources.json` has two distinct roles in the manifest, and they must not be
 confused. The bare string in the `sources` list is an **include**
-(`flatpak-manifest(5)`): flatpak-builder reads the JSON, splices the 662 archive
+(`flatpak-manifest(5)`): flatpak-builder reads the JSON, splices the 680 archive
 sources into the module and **never copies the file into the module build
 directory**. The `.cargo-checksum.json` generator in `build-commands[0]`
 therefore reads the projection from its tracked path inside the repository tree
@@ -328,7 +328,7 @@ prints `FLATPAK BUILD COMPLETED SUCCESSFULLY` only as its last statement.
 
 ```sh
 EXPECTED_BUILD_COMMIT="$(git rev-parse HEAD)" \
-  bash scripts/verify_linux_flatpak.sh dist/SPLogbook-Linux-x86_64-1.4.1.flatpak
+  bash scripts/verify_linux_flatpak.sh dist/SPLogbook-Linux-x86_64-1.5.0.flatpak
 ```
 
 The verifier checks the bundle type, magic, size, both checksum sidecars, the
@@ -359,7 +359,7 @@ harness and is never evidence of a successful installation.
 ```sh
 EXPECTED_BUILD_COMMIT="$(git rev-parse HEAD)" \
   bash scripts/verify_linux_flatpak_negative_fixture.sh \
-    dist/SPLogbook-Linux-x86_64-1.4.1.flatpak
+    dist/SPLogbook-Linux-x86_64-1.5.0.flatpak
 ```
 
 The harness mutates disposable copies of the repository contract, the bundle

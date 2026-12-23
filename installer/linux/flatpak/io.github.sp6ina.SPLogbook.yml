@@ -8,7 +8,7 @@
 # * The runtime and SDK are pinned to the stable org.freedesktop branch 26.08
 #   (freedesktop-sdk release 26.08.4 at the time of the gate; verification
 #   record in installer/linux/flatpak/README.md).
-# * The Rust dependency set is the 662 crates of Cargo.lock, pinned by the
+# * The Rust dependency set is the 680 crates of Cargo.lock, pinned by the
 #   SHA-256 checksums Cargo itself recorded. They are listed in
 #   cargo-sources.json and are the only way cargo may obtain a dependency:
 #   the build uses a vendored-source replacement plus `--locked --offline`
@@ -25,8 +25,8 @@
 #   wildcard D-Bus name. Native CAT over /dev/ttyUSB* and /dev/ttyACM* is not
 #   available inside the sandbox (ADR-57); the
 #   documented user-side opt-in is in README.md section 6.
-# * The bundle is attached to GitHub releases (ADR-72). It is never submitted to Flathub
-#   and never attached to a GitHub release.
+# * The bundle is attached to GitHub releases (ADR-72, superseding ADR-63). It is
+#   never submitted to Flathub.
 
 app-id: io.github.sp6ina.SPLogbook
 runtime: org.freedesktop.Platform
@@ -235,7 +235,7 @@ modules:
           printf '  "installation_type": "LinuxFlatpak",\n'
           printf '  "management_mode": "SystemManaged",\n'
           printf '  "app_id": "io.github.sp6ina.SPLogbook",\n'
-          printf '  "package_version": "1.4.1",\n'
+          printf '  "package_version": "1.5.0",\n'
           printf '  "build_commit": "%s",\n' "$commit"
           printf '  "build_dirty": false,\n'
           printf '  "runtime": "org.freedesktop.Platform",\n'
@@ -276,5 +276,5 @@ modules:
           - dist
           - target
 
-      # 662 pinned crates (see scripts/generate_flatpak_cargo_sources.sh).
+      # 680 pinned crates (see scripts/generate_flatpak_cargo_sources.sh).
       - cargo-sources.json

@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-1.4.1-brightgreen.svg" alt="Version 1.4.1">
+  <img src="https://img.shields.io/badge/Version-1.5.0-brightgreen.svg" alt="Version 1.5.0">
   <img src="https://img.shields.io/badge/Language-Rust_2024-orange.svg" alt="Rust 2024">
   <img src="https://img.shields.io/badge/GUI-egui_%2F_eframe-blueviolet.svg" alt="egui / eframe">
   <img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License GPLv3">
@@ -28,7 +28,7 @@ contests, award tracking, and optional online QSL services live in one dockable 
 - **License:** GNU General Public License v3.0 or later ([`LICENSE`](LICENSE))
 - **Website:** [splogbook.org](https://splogbook.org)
 - **Languages:** English, Polish, German, Spanish, French, Italian, Russian
-- **Current release:** `1.4.1` — see [`CHANGELOG.md`](CHANGELOG.md)
+- **Current release:** `1.5.0` — see [`CHANGELOG.md`](CHANGELOG.md)
 
 ---
 
@@ -55,6 +55,10 @@ contests, award tracking, and optional online QSL services live in one dockable 
 - **SQLite WAL storage** (bundled SQLite via `rusqlite`, never the system library) with
   multiple independent journals, expression-indexed chronological sorting, virtualized and
   panic-free pagination, undo/redo of deletions, and duplicate detection.
+- **Built for 500,000 QSOs:** one SQLite writer thread with a read-only connection pool, an FTS5
+  trigram full-text index, an in-memory log index with an LRU page cache, a main window that
+  opens before the log is loaded, and streamed ADIF/ADX/CSV exports; all 19 D-13 performance
+  budgets are met on 200,000 and 500,000 QSO logs.
 - **Automated and manual backups** using the SQLite Online Backup API: periodic background
   backups, on-exit backups, pre-migration fail-closed backups, unclean-shutdown recovery
   backups, and in-app restore with staging and automatic rollback.
@@ -64,7 +68,9 @@ contests, award tracking, and optional online QSL services live in one dockable 
   label sheets (with embedded TrueType font support).
 - **Award tracking:** DXCC, WAZ, WAS, WAE, IOTA, SOTA, POTA, WWFF, RDA, PGA, and SP awards
   in a unified awards matrix, backed by user-managed reference data (`cty.dat`/`cty.csv`,
-  `MASTER.SCP`, regional rules, and user tables).
+  `MASTER.SCP`, regional rules, and user tables), plus DXCC Challenge, 5BDXCC, 5BWAZ, CQ DX
+  Marathon and an entity × band × mode matrix with confirmations per sponsor (paper, LoTW,
+  eQSL, ARRL/CQ), computed from per-journal counters.
 
 ### Radio Control (CAT), CW, Rotators and TX Safety
 
@@ -85,7 +91,10 @@ contests, award tracking, and optional online QSL services live in one dockable 
   3-minute service-level transmit watchdog, non-toggle PTT (`Ctrl+Shift+F7` for PTT ON,
   `Ctrl+F7` for PTT OFF) guarded by exact modifiers and input gates (text focus, IME, modal
   dialogs, window focus loss), and emergency PTT OFF available in `Requesting`, `Releasing`,
-  and `Unknown` states.
+  and `Unknown` states. A radio that cannot report its PTT state stays fail-closed in `Unknown`
+  after PTT OFF until CAT is reconnected; no RX state is ever assumed.
+- **CAT diagnostics:** a non-modal window records CAT frames per radio on demand (off by
+  default, not saved) with secrets, locators and public addresses redacted (D-17/D-18).
 
 ### Digital Bridges, DX Cluster, Band Plans, Propagation and Satellites
 
@@ -97,6 +106,8 @@ contests, award tracking, and optional online QSL services live in one dockable 
 - **DX cluster and band plans:** Telnet DX cluster with de-duplication, ATNO / new-band /
   new-mode badges, split parsing, SDR panorama spots (TCI, SmartSDR), optional POTA activator
   spots, and a multi-band IARU Region 1/2/3 band plan editor driving the band map and spot modes.
+  The band map shows up to 4 strips at once (following the radio or pinned to a band, each
+  detachable into its own window).
 - **Propagation and satellites:** Built-in VOACAP-lite HF path model (MUF/LUF/FOT, band-opening
   matrix, grayline world map with embedded Natural Earth 110m vectors) and satellite pass
   planning with a simplified circular-orbit model (no SGP4/TLE): upcoming passes,
@@ -107,7 +118,8 @@ contests, award tracking, and optional online QSL services live in one dockable 
 
 - **21 verified contest presets across 15 families** with exchange validation, live scoring,
   rate meter, dupe checks, multiplier matrices (including WAE entities and 6 regional multiplier
-  tables), and WWROF Cabrillo 3.0 export: SP DX, CQ WW CW/SSB, CQ WW RTTY, CQ WPX CW/SSB,
+  tables), and WWROF Cabrillo 3.0 export (transmitter ID column `t` for Multi-Two and CQ WW
+  Multi-Single, exchange columns as wide as their content): SP DX, CQ WW CW/SSB, CQ WW RTTY, CQ WPX CW/SSB,
   CQ WPX RTTY, CQ 160m CW/SSB, IARU HF, ARRL DX CW/SSB, WAG, Ukrainian DX, King of Spain CW/SSB,
   Helvetia, EU HF Championship, Marconi Memorial HF CW, and All Asian DX CW/SSB.
 - **Fail-closed scoring:** 10 additional contest presets in `RULES` (31 presets total) without
@@ -123,8 +135,9 @@ contests, award tracking, and optional online QSL services live in one dockable 
 - **Multi-Op LAN sync:** Encrypted TCP replication (XChaCha20-Poly1305 with Argon2id key
   derivation and CSPRNG secret generation) for new QSOs over LAN/VPN.
 - **Extensibility and UI:** Sandboxed Rhai plugins (CPU/query/memory bounded, no direct
-  filesystem/network/process access) with HTTPS allow-listed SHA-256 catalog installs, embedded
-  loopback REST API + WebSocket stream, dockable multi-page workspace (`egui_dock`), Mini HUD,
+  filesystem/network/process access) with HTTPS allow-listed SHA-256 catalog installs from the
+  official repository only, embedded loopback REST API (keyset paging, full-text search) +
+  WebSocket stream, AccessKit screen-reader support (D-07), dockable multi-page workspace (`egui_dock`), Mini HUD,
   command palette, WCAG AA themes, and 7 complete UI/manual languages (with CLDR pluralization
   rules implemented and tested in `src/core/i18n.rs`).
 - **Signed updates:** Ed25519 manifest-first verification, SHA-256/size binding, archive
@@ -142,7 +155,8 @@ contests, award tracking, and optional online QSL services live in one dockable 
   `tests/theme_guard.rs`).
 - **Predictable performance on large logs:** Bundled SQLite with expression indexes, in-memory
   bit-parallel Super Check Partial (`MASTER.SCP`), background export/queue offloading, and
-  cached world-map/waterfall rendering keep UI latency low even at 200,000+ QSOs.
+  cached world-map/waterfall rendering keep UI latency low; the D-13 budgets are measured on
+  200,000 and 500,000 QSO logs.
 - **Hardened supply chain:** Ed25519-signed release manifests, permanently enforced key
   revocation, pinned CI toolchains and actions, and fail-closed Linux/Windows package verification.
 
@@ -187,6 +201,8 @@ be aware of before deploying it at a station:
     atomic (`NOT_POWER_LOSS_ATOMIC`); a failed delegated Windows rollback can require manual
     operator intervention; Unix disk-space preflight reports `Unknown` rather than fabricating a
     byte count.
+  - **First start after upgrading** to `1.5.0` migrates the database before the main window
+    opens, without a progress window (about 30 seconds for 500,000 QSOs).
   - **Multi-Op LAN sync** replicates newly logged QSOs only; subsequent edits and deletions are
     not replicated across peers.
   - **Satellites:** pass times come from a simplified circular-orbit model and can differ from a
@@ -238,14 +254,14 @@ publishes verified packages alongside `SHA256SUMS.txt`, `release-manifest.json`,
 
 | Asset | Platform | Notes |
 |---|---|---|
-| `SPLogbook-Windows-x64-Setup-1.4.1.exe` | Windows 10/11 x64 | Inno Setup per-user installer (`%LOCALAPPDATA%\Programs\SPLogbook`, no admin rights) |
-| `SPLogbook-Windows-x64-MSI-1.4.1.msi` | Windows 10/11 x64 | WiX MSI per-machine installer (`C:\Program Files\SPLogbook`) |
+| `SPLogbook-Windows-x64-Setup-1.5.0.exe` | Windows 10/11 x64 | Inno Setup per-user installer (`%LOCALAPPDATA%\Programs\SPLogbook`, no admin rights) |
+| `SPLogbook-Windows-x64-MSI-1.5.0.msi` | Windows 10/11 x64 | WiX MSI per-machine installer (`C:\Program Files\SPLogbook`) |
 | `SPLogbook-Windows-x64.zip` | Windows 10/11 x64 | Portable archive (bundles Hamlib 4.7.2 and `splogbook-updater.exe`) |
 | `SPLogbook-Linux-x86_64.tar.gz` | Linux x86_64 | Portable archive (no root required) |
 | `SPLogbook-Linux-x86_64.AppImage` | Linux x86_64 | AppImage (requires FUSE) |
-| `SPLogbook-Linux-amd64-1.4.1.deb` | Ubuntu 26.04 LTS | DEB package (`/opt/SPLogbook` + `/usr/bin/splogbook`) |
-| `SPLogbook-Linux-x86_64-1.4.1.rpm` | Fedora 45, openSUSE Tumbleweed | RPM package (`/opt/SPLogbook` + `/usr/bin/splogbook`) |
-| `SPLogbook-Linux-x86_64-1.4.1.flatpak` | Linux x86_64 | Flatpak bundle (`io.github.sp6ina.SPLogbook`, not on Flathub) |
+| `SPLogbook-Linux-amd64-1.5.0.deb` | Ubuntu 26.04 LTS | DEB package (`/opt/SPLogbook` + `/usr/bin/splogbook`) |
+| `SPLogbook-Linux-x86_64-1.5.0.rpm` | Fedora 45, openSUSE Tumbleweed | RPM package (`/opt/SPLogbook` + `/usr/bin/splogbook`) |
+| `SPLogbook-Linux-x86_64-1.5.0.flatpak` | Linux x86_64 | Flatpak bundle (`io.github.sp6ina.SPLogbook`, not on Flathub) |
 
 From `1.4.1` the Linux packages (`tar.gz`, AppImage, DEB, RPM) do not bundle Hamlib (D-26). Users of
 a Hamlib rig or rotator install `rigctld`/`rotctld` from the distribution (`libhamlib-utils` on
@@ -262,7 +278,7 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 
 ```powershell
 # Windows (compare output against SHA256SUMS.txt)
-Get-FileHash .\SPLogbook-Windows-x64-Setup-1.4.1.exe -Algorithm SHA256
+Get-FileHash .\SPLogbook-Windows-x64-Setup-1.5.0.exe -Algorithm SHA256
 ```
 
 To verify the Ed25519 manifest signature offline against the embedded active release key
@@ -281,19 +297,19 @@ cargo build --release --bin splogbook-signer
 tar -xzf SPLogbook-Linux-x86_64.tar.gz && cd SPLogbook && ./SPLogbook
 
 # Ubuntu 26.04 LTS
-sudo apt install ./SPLogbook-Linux-amd64-1.4.1.deb
+sudo apt install ./SPLogbook-Linux-amd64-1.5.0.deb
 
 # Fedora 45
-sudo dnf install ./SPLogbook-Linux-x86_64-1.4.1.rpm
+sudo dnf install ./SPLogbook-Linux-x86_64-1.5.0.rpm
 
 # openSUSE Tumbleweed (unsigned RPM; verify SHA256SUMS.txt first)
-sudo zypper install --allow-unsigned-rpm ./SPLogbook-Linux-x86_64-1.4.1.rpm
+sudo zypper install --allow-unsigned-rpm ./SPLogbook-Linux-x86_64-1.5.0.rpm
 
 # AppImage
 chmod +x SPLogbook-Linux-x86_64.AppImage && ./SPLogbook-Linux-x86_64.AppImage
 
 # Flatpak
-flatpak --user install --reinstall ./SPLogbook-Linux-x86_64-1.4.1.flatpak
+flatpak --user install --reinstall ./SPLogbook-Linux-x86_64-1.5.0.flatpak
 ```
 
 For serial CAT and WinKeyer on Linux, add your user to the serial device group (`dialout` on
@@ -303,17 +319,27 @@ per-format guides under [`installer/`](installer) for details.
 
 ### Upgrading
 
-- **From `1.4.0`:** Configuration and database load unchanged (no migration). Portable and
-  Windows installs can update in the program; DEB/RPM/AppImage/Flatpak are updated via their
-  package tools. Linux users of Hamlib `rigctld`/`rotctld` see the D-26 note above.
+- **From `1.4.1`:** Configuration loads unchanged. On the first start the database is migrated
+  from schema 11 to 12 after a verified pre-migration copy in `backups/pre-migration/` and a
+  free-space check (at least twice the database with its `-wal` file); a failed copy or too
+  little space leaves the log untouched. The migration runs before the main window opens: a log
+  of about 500,000 QSOs takes about 30 seconds without a window. To go back, use **Help → Check
+  for updates → "Return to the previous version…"** (D-10): it restores the log for `1.4.1` from
+  the pre-migration copy and exports QSOs added or changed after the update to ADIF for import
+  into `1.4.1`; installer and package installations get a prepared log and step-by-step
+  instructions. Portable and Windows installs can update in the program; DEB/RPM/AppImage/
+  Flatpak are updated via their package tools. See the migration note in
+  [`CHANGELOG.md`](CHANGELOG.md).
+- **From `1.4.0`:** As from `1.4.1` (the same schema 11 → 12 migration). Linux users of Hamlib
+  `rigctld`/`rotctld` see the D-26 note above.
 - **From `1.3.0`:** Configuration loads unchanged and database migrations run automatically
   after a fail-closed pre-migration backup in `backups/pre-migration/`. Portable `1.3.0`
-  archives (ZIP / `tar.gz`) should be upgraded manually by extracting `1.4.1` into a clean
+  archives (ZIP / `tar.gz`) should be upgraded manually by extracting `1.5.0` into a clean
   folder (user data is stored outside the program directory). In-app self-update works from
   `1.4.0` onward for portable and Windows installs; DEB/RPM/AppImage/Flatpak are updated via
   their respective package tools.
 - **From `1.2.0`:** Not supported for direct migration; export to ADIF in `1.2.0` and import
-  into `1.4.1` (`Ctrl+I`).
+  into `1.5.0` (`Ctrl+I`).
 
 ---
 
@@ -343,7 +369,7 @@ endpoints except `/api/v1/status` and `/api/v1/endpoints` require `X-Api-Key` or
 | Endpoints | Purpose |
 |---|---|
 | `GET /api/v1/status`, `GET /api/v1/endpoints` | Health, version, and full endpoint catalog (public) |
-| `GET/POST /api/v1/qsos`, `GET/PUT/DELETE /api/v1/qsos/{id}`, `GET /api/v1/qsos/callsign/{call}` | QSO CRUD, worked-before, and dupe checks |
+| `GET/POST /api/v1/qsos`, `GET/PUT/DELETE /api/v1/qsos/{id}`, `GET /api/v1/qsos/callsign/{call}` | QSO CRUD (keyset paging with `cursor` / `X-Next-Cursor`, full-text search), worked-before, and dupe checks |
 | `GET /api/v1/lookup/{call}` | DXCC entity, zones, award needs, and club memberships |
 | `GET /api/v1/adif/export`, `POST /api/v1/adif/import` | ADIF export and batch import |
 | `GET/POST /api/v1/rig`, `/api/v1/rigs/...` | Multi-radio CAT state and control |

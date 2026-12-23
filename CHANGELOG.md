@@ -6,12 +6,116 @@ it is not a development log.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning:
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-Current state: **public stable `1.4.1`** (2026-12-08, tag `v1.4.1`); the previous stable
-releases are `1.4.0`, `1.3.0` and `1.2.0`.
+Current state: **public stable `1.5.0`** (2026-12-23, tag `v1.5.0`); the previous stable
+releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 
 ---
 
 ## [Unreleased]
+
+---
+
+## [1.5.0] - 2026-12-23
+
+Minor release, built for logs of up to 500 000 QSOs. Published by CI only when the tag
+`v1.5.0` is pushed, with the same assets as 1.4.1: the portable Linux `tar.gz`, the AppImage,
+the DEB (Ubuntu 26.04 LTS), the RPM (Fedora 45, openSUSE Tumbleweed), the Flatpak bundle, the
+Windows `zip`, the Inno Setup installer and the MSI, together with `SHA256SUMS.txt` and the
+signed release manifest. The settings format is unchanged; the database is migrated to schema
+12. The portable archives and the Windows installers can update themselves from 1.4.1.
+
+### Upgrading from 1.4.1 — migration note
+
+- **Automatic database migration 11 → 12** on the first start of 1.5.0. Before it, the program
+  writes a verified copy of the log to `backups/pre-migration/` (a failed copy stops the
+  migration and leaves the file untouched) and checks the free space: at least twice the size
+  of the database with its `-wal` file. With too little space the log is not changed. The
+  migration runs before the main window opens: on a log of about 500 000 QSOs the first start
+  takes about 30 seconds without a window (a migration progress window is planned after
+  1.5.0). Later starts are not affected.
+- **Return to the previous version (D-10)** — **Help → Check for updates → "Return to the
+  previous version…"** restores the log from the pre-migration copy for 1.4.1 and exports the
+  QSOs added or changed after the update to ADIF files (one per journal, under
+  `backups/schema-rollback/`) for import into 1.4.1. QSOs deleted after the update come back
+  with the copy. Portable archives and the AppImage swap the log themselves; installer and
+  package installations (MSI, Inno Setup, DEB, RPM, Flatpak) get a prepared log and step-by-step
+  instructions, and the active log stays untouched. Version 1.4.1 refuses a schema 12 log, so
+  restore it before starting the old version.
+- **Radios without a PTT state read-back** — for example Hamlib answering `RPRT -11` to the
+  PTT query, or a TS-890S/TS-990S that does not answer `RX;`. To keep the transmitter safe,
+  after `PTT OFF` without a confirmed RX read-back the TX arbiter stays in the `Unknown` state
+  (fail-closed) until the CAT connection is restarted, instead of releasing the lock on an
+  assumed RX; until then a new `PTT ON` is refused. Reconnect CAT to transmit again.
+
+### Added
+
+- **Award views** — DXCC Challenge, 5BDXCC, 5BWAZ, CQ DX Marathon and an entity × band × mode
+  matrix, with a sponsor switch (paper, LoTW, eQSL, ARRL/CQ, any) and a per-sponsor breakdown
+  of confirmations; clicking a cell lists the matching QSOs.
+- **Multi-band panorama** — up to 4 band map strips at once, each following the radio (Auto)
+  or pinned to a band, with zoom and pan; a strip can be detached into its own window. A shared
+  spot index keeps several strips cheap.
+- **Cabrillo transmitter ID** — the `t` column (WWROF) for Multi-Two and CQ WW Multi-Single,
+  WPX serials per transmitter, `CATEGORY-TRANSMITTER` in the contest settings and exchange
+  columns as wide as their content.
+- **REST API v1** — keyset paging (`?cursor=` with the `X-Next-Cursor` response header) and
+  full-text search on the FTS5 index.
+- **Screen readers (D-07)** — AccessKit names for the QSO form, Mini HUD, dialogs and the main
+  views, and live announcements for notifications and the DUPE warning.
+- **CAT diagnostics window (D-17/D-18)** — records CAT frames per radio while enabled (off by
+  default, not saved), with secrets, locators and public addresses redacted; the report can be
+  copied or saved.
+
+### Changed
+
+- **Foundation for 500 000 QSOs** — one SQLite writer thread with a read-only connection pool
+  (`DbHandle`); migration 12 adds a UTC sort key (`chrono_utc`), an FTS5 trigram index, award
+  counters per journal (`agg_journal_slot`), `qso_history` and `tx_id`; the log view runs on an
+  in-memory index with an LRU page cache and the main window opens before the log is loaded;
+  QSO changes travel as deltas and the awards are computed from counters; ADI, ADX, CSV and
+  filtered exports are streamed. The old in-memory log view (`legacy`) is removed. All 19
+  performance budgets (D-13) are met on 200 000 and 500 000 QSO logs.
+- **Stricter local REST API checks** — every request needs exactly one `Host` header naming a
+  local address (`127.0.0.1`, `localhost` or `[::1]`); without an API key the `Origin` and
+  `Sec-Fetch-Site` rules cover every method, WebSocket and the public paths (clients that send
+  neither header keep working); the key is trimmed and a blank key is replaced with a generated
+  one.
+- **Plugins and Marketplace** — catalogue and scripts come only from the official
+  `sp6ina/SPLogbook` repository, with size limits on downloaded catalogues and scripts.
+
+### Fixed
+
+- A QSO without a known frequency is saved without one instead of with an invented
+  `14.025 MHz`; the radio frequency is used only within the band selected in the form. QSOs
+  saved earlier with that default are not changed.
+- Data filled in for one callsign is cleared when the callsign changes (fields edited by the
+  operator stay), and switching journals keeps the station data of each journal.
+- One mouse-wheel notch over the VFO is exactly one tuning step.
+- The DX Cluster spot table fills the panel height, and the band map clips its stacked labels
+  to the plot and shows a `+N` marker for labels that do not fit.
+- `PTT OFF` is delivered before `rigctld` is stopped, and replies are no longer shifted after a
+  timeout.
+- CAT/PTT robustness for Hamlib, FLRig, TCI, FlexRadio, Kenwood and Icom: `PTT OFF` survives
+  timeouts and cancellation, a rejected `PTT OFF` is not treated as a release, no RX state is
+  invented, and focus loss, the command palette and shortcuts behind dialogs no longer reach
+  PTT or the contest `Enter`.
+- LAN Sync stops cleanly, the host proves the shared key before a peer reports Connected, and
+  catch-up no longer drops data; the protocol stays compatible with 1.4.1.
+- The audio recorder uses safe temporary files and stops recording and playback on exit.
+
+### Security
+
+- LAN Sync: limits on connections, pending handshakes and handshake time per address, and a
+  bounded catch-up.
+- Plugins and Marketplace: official sources only and bounded downloads.
+- Callbook photos are stored, shown and opened only from `https://` addresses of public hosts;
+  Cloudlog/Wavelog sends the API key over plain HTTP only to hosts on the local network.
+- REST API v1: stricter local request checks (see Changed).
+- The self-update fallback reports a failed rollback as needing manual recovery instead of
+  restarting the program.
+- Five yanked crates replaced (`async-executor`, `pin-project-lite`, `serde`, `serde_core`,
+  `serde_derive`); `cargo audit` runs with `--deny warnings` and exactly five documented
+  exceptions.
 
 ---
 
