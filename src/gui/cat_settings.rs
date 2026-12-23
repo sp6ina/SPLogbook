@@ -73,6 +73,10 @@ pub fn render_cat_settings_window(app: &mut SpLogApp, ctx: &egui::Context) {
     let lang = app.gui.appearance.language;
     let mut is_open = app.gui.windows.show_cat_settings_window;
     let mut close_req = false;
+    // Start CAT dopiero po przywróceniu `app.config.cat_station` (patrz koniec funkcji):
+    // `start_cat_service()` przy pustym `cat_station` migruje konfigurację legacy z wyłączonym
+    // radiem, co daje pusty `RigHub` i wieczne „Rejestrowanie…”.
+    let mut start_cat_req = false;
 
     // 1. Upewnij się, że cat_station istnieje i zawiera co najmniej jeden wpis
     if app.config.cat_station.is_none() {
@@ -216,7 +220,11 @@ pub fn render_cat_settings_window(app: &mut SpLogApp, ctx: &egui::Context) {
                     let rig = &mut station_cfg.rigs[current_idx];
 
                     // Pasek statusu połączenia i cyklu życia (Lifecycle Status Bar)
-                    render_lifecycle_status_bar(app, ui, rig, svc_snap.as_ref(), &cat_snap, lang);
+                    if render_lifecycle_status_bar(app, ui, rig, svc_snap.as_ref(), &cat_snap, lang)
+                    {
+                        prepare_rig_for_connect(app, rig);
+                        start_cat_req = true;
+                    }
 
                     ui.separator();
 
@@ -290,7 +298,8 @@ pub fn render_cat_settings_window(app: &mut SpLogApp, ctx: &egui::Context) {
                             // Synchronizacja legacy pól w app dla kompatybilności wstecznej
                             sync_legacy_fields_from_rig(app, &station_cfg.rigs[current_idx]);
                             if app.cat.connected || app.config.cat_auto_start_rigctld {
-                                app.start_cat_service();
+                                prepare_rig_for_connect(app, &mut station_cfg.rigs[current_idx]);
+                                start_cat_req = true;
                             }
                             close_req = true;
                         }
@@ -303,7 +312,25 @@ pub fn render_cat_settings_window(app: &mut SpLogApp, ctx: &egui::Context) {
         });
     });
 
-    if !is_open || close_req {
+    finish_cat_settings_frame(app, station_cfg, !is_open || close_req, start_cat_req);
+}
+
+/// Przygotowuje edytowane radio do połączenia z okna CAT Settings: włącza je i synchronizuje
+/// pola legacy, aby `CatRuntime` faktycznie je zarejestrował.
+fn prepare_rig_for_connect(app: &mut SpLogApp, rig: &mut RigConfig) {
+    rig.enabled = true;
+    sync_legacy_fields_from_rig(app, rig);
+}
+
+/// Kończy klatkę okna CAT Settings: przywraca edytowany `cat_station` do konfiguracji,
+/// a dopiero potem (na żądanie) uruchamia usługę CAT.
+fn finish_cat_settings_frame(
+    app: &mut SpLogApp,
+    station_cfg: CatStationConfig,
+    closing: bool,
+    start_cat_req: bool,
+) {
+    if closing {
         if let Some(jh) = app.cat.probe_task.take() {
             jh.abort();
         }
@@ -318,9 +345,16 @@ pub fn render_cat_settings_window(app: &mut SpLogApp, ctx: &egui::Context) {
         app.config.cat_station = Some(station_cfg);
         app.gui.windows.show_cat_settings_window = true;
     }
+    if start_cat_req {
+        app.start_cat_service();
+    }
 }
 
 /// Renderuje pasek stanu cyklu życia sesji ([`RigServiceState`]) oraz arbitrażu nadawania ([`TxArbiterState`]).
+///
+/// Zwraca `true`, gdy operator kliknął „Połącz”; usługę CAT uruchamia wywołujący po
+/// przywróceniu `app.config.cat_station`.
+#[must_use]
 fn render_lifecycle_status_bar(
     app: &mut SpLogApp,
     ui: &mut egui::Ui,
@@ -328,8 +362,9 @@ fn render_lifecycle_status_bar(
     svc_snap: Option<&crate::cat::service::RigServiceSnapshot>,
     cat_snap: &crate::cat::hub::RigHubSnapshot,
     lang: crate::core::i18n::Language,
-) {
+) -> bool {
     let palette = ui.palette();
+    let mut connect_req = false;
     ui.horizontal(|ui| {
         // 1. Stan połączenia i usługi
         let (color, text) = if let Some(svc) = svc_snap {
@@ -380,7 +415,7 @@ fn render_lifecycle_status_bar(
                 app.stop_cat_service();
             }
         } else if ui.button(tr(key::CAT_CONNECT_RADIO, lang)).clicked() {
-            app.start_cat_service();
+            connect_req = true;
         }
 
         ui.separator();
@@ -429,6 +464,7 @@ fn render_lifecycle_status_bar(
             }
         }
     });
+    connect_req
 }
 
 /// Renderuje wybór rodzaju backendu CAT.
@@ -1742,6 +1778,65 @@ mod sync_legacy_tests {
             )),
         );
         assert!(!app.config.cat_auto_start_rigctld);
+    }
+
+    /// „Połącz” w CAT Settings przy rozłączonym CAT: start usługi następuje po przywróceniu
+    /// edytowanego `cat_station`, więc radio (TCI :50001) jest włączone i zarejestrowane
+    /// w `CatRuntime`, zamiast pustego `RigHub` i wiecznego „Rejestrowanie…”.
+    #[tokio::test]
+    async fn connect_from_cat_settings_registers_the_edited_rig() {
+        let mut app = gui_test_app();
+        assert!(!app.cat.connected);
+        let tci = RigBackendConfig::Tci(crate::cat::config::TciConfig {
+            host: "127.0.0.1".to_string(),
+            port: 50001,
+        });
+        let mut edited = rig(tci);
+        edited.enabled = false;
+        let rig_id = edited.id.clone();
+        app.config.cat_station = Some(CatStationConfig {
+            rigs: vec![edited],
+            active_rx: Some(RigTargetConfig::rig_only(rig_id.clone())),
+            ..CatStationConfig::default()
+        });
+
+        // Klatka okna: `cat_station` jest wyjęty na czas renderowania, operator klika „Połącz”.
+        let mut station_cfg = app.config.cat_station.take().unwrap();
+        prepare_rig_for_connect(&mut app, &mut station_cfg.rigs[0]);
+        finish_cat_settings_frame(&mut app, station_cfg, false, true);
+
+        let station = app
+            .config
+            .cat_station
+            .as_ref()
+            .expect("cat_station restored");
+        assert_eq!(station.rigs.len(), 1);
+        assert!(station.rigs[0].enabled, "Connect enables the edited rig");
+        assert!(
+            matches!(&station.rigs[0].backend, RigBackendConfig::Tci(c) if c.port == 50001),
+            "the edited TCI config is kept, not replaced by a legacy migration"
+        );
+        assert_eq!(app.config.tci_port, 50001);
+
+        let rx = app.cat.start_rx.take().expect("CAT start was requested");
+        let mut runtime = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Ok(res) = rx.try_recv() {
+                    break res;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("CatRuntime start finished")
+        .expect("CatRuntime started");
+        assert!(
+            runtime.snapshot().rigs.contains_key(&rig_id),
+            "the rig is registered in the RigHub"
+        );
+        let _ = runtime
+            .shutdown(std::time::Duration::from_millis(1500))
+            .await;
     }
 
     fn render_rotor(app: &mut SpLogApp) -> std::time::Duration {
