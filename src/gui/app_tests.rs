@@ -14386,3 +14386,320 @@ fn v160_skimmer_data_is_not_part_of_the_spot_format() {
         ]
     );
 }
+
+/// `1B`: stara konfiguracja bez nowych pól ma spoty RBN wyłączone i styl `Auto`.
+#[test]
+fn v160_rbn_skimmer_spots_are_off_by_default_also_for_old_configs() {
+    use crate::cluster::skimmer_node::SkimmerCommandStyle;
+    use crate::core::station::ClusterSpotSettings;
+    let defaults = ClusterSpotSettings::default();
+    assert!(!defaults.rbn_skimmer_spots);
+    assert_eq!(defaults.rbn_node_software, SkimmerCommandStyle::Auto);
+    let old: ClusterSpotSettings =
+        serde_json::from_str(r#"{"max_age_minutes":30,"wsjtx_cq_spots":true}"#).unwrap();
+    assert!(!old.rbn_skimmer_spots);
+    assert_eq!(old.rbn_node_software, SkimmerCommandStyle::Auto);
+    assert!(old.wsjtx_cq_spots);
+    for style in SkimmerCommandStyle::ALL {
+        let chosen = ClusterSpotSettings {
+            rbn_skimmer_spots: true,
+            rbn_node_software: style,
+            ..ClusterSpotSettings::default()
+        };
+        let json = serde_json::to_string(&chosen).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ClusterSpotSettings>(&json).unwrap(),
+            chosen
+        );
+    }
+}
+
+struct V160Node {
+    events: std::sync::mpsc::Sender<crate::cluster::telnet::ClusterEvent>,
+    commands: tokio::sync::mpsc::UnboundedReceiver<String>,
+}
+
+impl V160Node {
+    /// Atrapa węzła: kanały zdarzeń i poleceń bez sieci, z podanym powitaniem.
+    fn connect(app: &mut SpLogApp, greeting: &[&str]) -> Self {
+        use crate::cluster::telnet::ClusterEvent;
+        app.solar.band_alert_enabled = false;
+        let (events, event_rx) = std::sync::mpsc::channel();
+        let (cmd_tx, commands) = tokio::sync::mpsc::unbounded_channel();
+        app.cluster.event_rx = Some(event_rx);
+        app.cluster.cmd_tx = Some(cmd_tx);
+        events
+            .send(ClusterEvent::Connected {
+                addr: "node.test:7300".to_string(),
+                login: "SP0TST".to_string(),
+            })
+            .unwrap();
+        for line in greeting {
+            events
+                .send(ClusterEvent::RawLine((*line).to_string()))
+                .unwrap();
+        }
+        app.poll_cluster_events();
+        Self { events, commands }
+    }
+
+    fn spot(&self, line: &str) {
+        let spot = crate::cluster::telnet::parse_dx_spot(line).expect(line);
+        self.events
+            .send(crate::cluster::telnet::ClusterEvent::Spot(spot))
+            .unwrap();
+    }
+
+    fn sent(&mut self) -> Vec<String> {
+        std::iter::from_fn(|| self.commands.try_recv().ok()).collect()
+    }
+}
+
+const V160_DX_SPIDER: [&str; 2] = [
+    "Hello SP0TST, this is W0TST-6 running DXSpider V1.57 build 600",
+    "SP0TST de W0TST-6 23-Dec-2026 1200Z dxspider >",
+];
+
+/// `1B`: przy wyłączonej opcji węzeł nie dostaje poleceń, a spoty skimmerów, które i tak
+/// przysyła, zostają na liście, także po zmianie innych ustawień spotów.
+#[test]
+fn v160_with_rbn_off_nothing_is_sent_and_skimmer_spots_are_still_accepted() {
+    let mut app = qso_form_test_app();
+    let mut node = V160Node::connect(&mut app, &V160_DX_SPIDER);
+    node.spot("DX de DL0TST-#: 14025.1 K0TST CW 12 dB 22 WPM CQ 1415Z");
+    app.poll_cluster_events();
+    app.config.cluster_spots.max_spots = 400;
+    app.apply_cluster_spot_settings(jiff::Timestamp::now().as_second());
+    app.poll_cluster_events();
+    assert_eq!(node.sent(), Vec::<String>::new());
+    assert_eq!(app.cluster.spots.len(), 1);
+    assert!(app.cluster.spots[0].is_skimmer);
+}
+
+/// `1B`: włączenie przy aktywnym połączeniu wysyła polecenie, wyłączenie — polecenie
+/// wyłączające i usuwa z listy tylko wpisy zgłoszone wyłącznie przez skimmery.
+#[test]
+fn v160_the_rbn_switch_commands_the_node_and_removes_only_rbn_entries() {
+    use crate::cluster::aggregator::SpotSource;
+    let mut app = qso_form_test_app();
+    let mut node = V160Node::connect(&mut app, &V160_DX_SPIDER);
+    let now = jiff::Timestamp::now().as_second();
+    assert_eq!(node.sent(), Vec::<String>::new());
+
+    app.config.cluster_spots.rbn_skimmer_spots = true;
+    app.apply_cluster_spot_settings(now);
+    assert_eq!(node.sent(), ["SET/SKIMMER"]);
+    assert!(app.cluster.status_text.contains("SET/SKIMMER"));
+
+    node.spot("DX de DL0TST-#: 14025.1 K0TST CW 12 dB 22 WPM CQ 1415Z");
+    node.spot("DX de DL0TST-#: 7010.0 G0TST CW 9 dB 25 WPM CQ 1415Z");
+    node.spot("DX de W0TST: 7010.1 G0TST tnx 1416Z");
+    node.spot("DX de W0TST: 21020.0 JA0TST up 1416Z");
+    app.poll_cluster_events();
+    assert_eq!(app.cluster.spots.len(), 3);
+    assert_eq!(app.cluster.spots.count_of(SpotSource::Rbn), 1);
+    assert_eq!(
+        node.sent(),
+        Vec::<String>::new(),
+        "sent once per connection"
+    );
+
+    app.config.cluster_spots.rbn_skimmer_spots = false;
+    app.apply_cluster_spot_settings(now);
+    assert_eq!(node.sent(), ["UNSET/SKIMMER"]);
+    let calls: Vec<&str> = app
+        .cluster
+        .spots
+        .iter()
+        .map(|s| s.dx_call.as_str())
+        .collect();
+    assert_eq!(
+        calls,
+        ["JA0TST", "G0TST"],
+        "only the pure RBN entry is gone"
+    );
+    app.poll_cluster_events();
+    assert_eq!(node.sent(), Vec::<String>::new());
+}
+
+/// `1B`: przy nowym połączeniu polecenie idzie dopiero po powitaniu węzła, w wybranym stylu,
+/// i ponownie po wznowieniu połączenia.
+#[test]
+fn v160_a_new_connection_gets_the_rbn_command_after_the_login() {
+    use crate::cluster::skimmer_node::SkimmerCommandStyle;
+    use crate::cluster::telnet::ClusterEvent;
+    let mut app = qso_form_test_app();
+    app.config.cluster_spots.rbn_skimmer_spots = true;
+    app.config.cluster_spots.rbn_node_software = SkimmerCommandStyle::ArCluster;
+    let mut node = V160Node::connect(&mut app, &["Please enter your call:"]);
+    assert_eq!(node.sent(), Vec::<String>::new(), "not logged in yet");
+    let prompt = "SP0TST de W0TST 23-Dec-2026 1200Z arc6>".to_string();
+    node.events
+        .send(ClusterEvent::RawLine(prompt.clone()))
+        .unwrap();
+    app.poll_cluster_events();
+    assert_eq!(node.sent(), ["SET DX FILTER"]);
+
+    node.events
+        .send(ClusterEvent::Disconnected("lost".to_string()))
+        .unwrap();
+    app.poll_cluster_events();
+    assert_eq!(node.sent(), Vec::<String>::new());
+    node.events
+        .send(ClusterEvent::Connected {
+            addr: "node.test:7300".to_string(),
+            login: "SP0TST".to_string(),
+        })
+        .unwrap();
+    node.events.send(ClusterEvent::RawLine(prompt)).unwrap();
+    app.poll_cluster_events();
+    assert_eq!(node.sent(), ["SET DX FILTER"], "again after a reconnection");
+
+    app.disconnect_dx_cluster();
+    app.config.cluster_spots.rbn_skimmer_spots = false;
+    app.apply_cluster_spot_settings(jiff::Timestamp::now().as_second());
+    assert_eq!(node.sent(), Vec::<String>::new(), "no node, no command");
+}
+
+/// `1B`: nierozpoznany węzeł nie dostaje żadnego polecenia, a operator widzi prośbę o wybór
+/// oprogramowania; po wyborze polecenie jest wysyłane.
+#[test]
+fn v160_an_unknown_node_gets_no_rbn_command_and_the_operator_is_told() {
+    use crate::cluster::skimmer_node::{SkimmerCommandStyle, WELCOME_TIMEOUT_SECS};
+    use crate::core::i18n::{key, tr};
+    let mut app = qso_form_test_app();
+    app.config.cluster_spots.rbn_skimmer_spots = true;
+    let mut node = V160Node::connect(
+        &mut app,
+        &["Welcome to the node", "SP0TST de W0TST 23-Dec-2026 1200Z >"],
+    );
+    let message = tr(key::CLUSTER_RBN_UNKNOWN_NODE, app.gui.appearance.language);
+    assert_ne!(app.cluster.status_text, message);
+    let later = jiff::Timestamp::now().as_second() + WELCOME_TIMEOUT_SECS + 1;
+    app.sync_skimmer_spots(later);
+    assert_eq!(app.cluster.status_text, message);
+    let shown = |app: &SpLogApp| {
+        app.gui
+            .chrome
+            .toasts
+            .iter()
+            .filter(|toast| toast.message == message)
+            .count()
+    };
+    assert_eq!(shown(&app), 1);
+    app.sync_skimmer_spots(later + 60);
+    assert_eq!(shown(&app), 1, "asked once");
+    assert_eq!(node.sent(), Vec::<String>::new());
+
+    app.config.cluster_spots.rbn_node_software = SkimmerCommandStyle::CcCluster;
+    app.apply_cluster_spot_settings(later + 61);
+    assert_eq!(node.sent(), ["SET/SKIMMER"]);
+    assert_ne!(app.cluster.status_text, message);
+}
+
+/// `1B`: przełącznik i wybór oprogramowania węzła mają zlokalizowane nazwy AccessKit we
+/// wszystkich językach, a klik zmienia ustawienie.
+#[test]
+fn v160_a11y_rbn_settings_are_named_and_toggle() {
+    use crate::cluster::skimmer_node::SkimmerCommandStyle;
+    use crate::core::i18n::{Language, key, tr};
+    use egui::accesskit::Role;
+    let view: V150View = |a, ui| {
+        let lang = a.gui.appearance.language;
+        crate::gui::cluster_panel::render_spot_settings(
+            ui,
+            &mut a.config.cluster_spots,
+            None,
+            lang,
+        );
+    };
+    for lang in Language::ALL {
+        let mut app = qso_form_test_app();
+        app.gui.appearance.language = lang;
+        let ctx = egui::Context::default();
+        let tree = v150_settle(&ctx, &mut app, view);
+        let name = tr(key::CLUSTER_RBN_SKIMMER_SPOTS, lang);
+        let boxes = tree.names_with_role(Role::CheckBox);
+        assert!(boxes.iter().any(|n| n == name), "{lang:?}: {boxes:?}");
+        let software = tr(key::CLUSTER_RBN_NODE_SOFTWARE, lang);
+        let combos = tree.names_with_role(Role::ComboBox);
+        assert!(combos.iter().any(|n| n == software), "{lang:?}: {combos:?}");
+        let _ = v150_click(&ctx, &mut app, view, name);
+        assert!(app.config.cluster_spots.rbn_skimmer_spots, "{lang:?}");
+        let ctx = egui::Context::default();
+        let mut draw = view;
+        s17g_warm_up(&ctx, &mut app, &mut draw);
+        for text in [tr(key::CLUSTER_RBN_NODE_SOFTWARE_AUTO, lang), "AR Cluster"] {
+            s17g_click_text(&ctx, &mut app, text, 0, &mut draw);
+            s17g_frame(&ctx, &mut app, Vec::new(), &mut draw);
+        }
+        assert_eq!(
+            app.config.cluster_spots.rbn_node_software,
+            SkimmerCommandStyle::ArCluster,
+            "{lang:?}"
+        );
+    }
+}
+
+/// `1B`: wiersz spotu RBN pokazuje w dymku SNR, prędkość, liczbę skimmerów i odległość;
+/// wiersz bez danych skimmera nie ma takiego dymka, a tabela nie ma nowych kolumn.
+#[test]
+fn v160_an_rbn_row_shows_the_skimmer_data_in_its_tooltip() {
+    use crate::core::i18n::Language;
+    let mut app = qso_form_test_app();
+    app.gui.appearance.language = Language::En;
+    app.services.prefix_matcher = Arc::new(v160_skimmer_prefixes());
+    app.config.station.gridsquare = "JO81".to_string();
+    v160_rbn_line(&mut app, "DX de W0TST: 7010.0 G0TST tnx 1415Z");
+    v160_rbn_line(
+        &mut app,
+        "DX de DL0TST-#: 14025.1 K0TST CW 12 dB 22 WPM CQ 1415Z",
+    );
+    v160_rbn_line(
+        &mut app,
+        "DX de W0TST-2-#: 14025.1 K0TST CW 5 dB 24 WPM CQ 1415Z",
+    );
+    let km = app.cluster.spots[0]
+        .rbn
+        .as_ref()
+        .unwrap()
+        .distance_km
+        .unwrap();
+
+    let ctx = egui::Context::default();
+    ctx.all_styles_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+    let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| {
+        crate::gui::cluster_panel::render_cluster_body(app, ui);
+    };
+    s17g_warm_up(&ctx, &mut app, &mut draw);
+    let mut hover = |app: &mut SpLogApp, text: &str| {
+        let shapes = s17g_frame(&ctx, app, Vec::new(), &mut draw);
+        let pos = s17g_text_rects(&shapes, text)[0].center();
+        s17g_frame(&ctx, app, vec![egui::Event::PointerMoved(pos)], &mut draw);
+        for _ in 0..3 {
+            s17g_frame(&ctx, app, Vec::new(), &mut draw);
+        }
+        s17g_frame(&ctx, app, Vec::new(), &mut draw)
+    };
+    let expected = [
+        "Best SNR: 12 dB (DL0TST)".to_string(),
+        "Speed: 24 WPM".to_string(),
+        "Heard by skimmers: 2".to_string(),
+        format!("Distance to DL0TST: {km} km"),
+    ];
+    let spot = app.cluster.spots[0].clone();
+    let call = format!("K0TST{}", app.cluster_spot_badge(&spot).suffix());
+    for cell in ["14025.1 kHz", "W0TST-2-#", call.as_str()] {
+        let shapes = hover(&mut app, cell);
+        for line in &expected {
+            assert_eq!(s17g_text_rects(&shapes, line).len(), 1, "{cell}: {line}");
+        }
+    }
+    let shapes = hover(&mut app, "7010.0 kHz");
+    for line in &expected {
+        assert!(s17g_text_rects(&shapes, line).is_empty(), "{line}");
+    }
+}

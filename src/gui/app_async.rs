@@ -367,6 +367,9 @@ impl SpLogApp {
                         .arg("login", &login)
                         .text(self.gui.appearance.language);
                     self.cluster.connected = true;
+                    self.cluster
+                        .skimmer_control
+                        .connected(jiff::Timestamp::now().as_second());
                     self.cluster.connecting = false;
                     self.cluster.status_text.clone_from(&msg);
                     self.gui
@@ -378,6 +381,7 @@ impl SpLogApp {
                 }
                 ClusterEvent::Disconnected(reason) => {
                     log::warn!("DX cluster disconnected: {reason}");
+                    self.cluster.skimmer_control.disconnected();
                     self.cluster.connected = false;
                     self.cluster.connecting = false;
                     self.cluster.status_text = Msg::new(key::CLUSTER_CONNECTION_LOST)
@@ -388,11 +392,13 @@ impl SpLogApp {
                         .publish(crate::core::events::AppEvent::ClusterStatus { connected: false });
                 }
                 ClusterEvent::Spot(spot) => self.accept_cluster_spot(spot),
-                ClusterEvent::RawLine(_) => {}
+                ClusterEvent::RawLine(line) => self.cluster.skimmer_control.line(&line),
             }
         }
 
-        self.prune_cluster_spots(jiff::Timestamp::now().as_second());
+        let now_ts = jiff::Timestamp::now().as_second();
+        self.sync_skimmer_spots(now_ts);
+        self.prune_cluster_spots(now_ts);
     }
 
     /// Limity listy spotów z ustawień spotów.
@@ -558,15 +564,53 @@ impl SpLogApp {
     }
 
     /// Stosuje zmienione ustawienia spotów: po wyłączeniu dekodów CQ WSJT-X usuwa wpisy
-    /// zgłoszone wyłącznie przez WSJT-X (scalone z innym źródłem zostają), potem retencja
-    /// i limity listy.
+    /// zgłoszone wyłącznie przez WSJT-X (scalone z innym źródłem zostają), uzgadnia z węzłem
+    /// spoty skimmerów RBN, potem retencja i limity listy.
     pub fn apply_cluster_spot_settings(&mut self, now_ts: i64) {
         if !self.config.cluster_spots.wsjtx_cq_spots {
             self.cluster
                 .spots
                 .remove_source_only(crate::cluster::aggregator::SpotSource::Wsjtx);
         }
+        self.sync_skimmer_spots(now_ts);
         self.prune_cluster_spots(now_ts);
+    }
+
+    /// Uzgadnia opcję spotów skimmerów RBN z węzłem klastra: wysyła polecenie właściwe dla
+    /// oprogramowania węzła albo prosi operatora o jego wybór, gdy nie udało się go rozpoznać.
+    /// Wyłączenie opcji usuwa z listy wpisy zgłoszone wyłącznie przez skimmery.
+    pub(crate) fn sync_skimmer_spots(&mut self, now_ts: i64) {
+        use crate::cluster::skimmer_node::SkimmerAction;
+        let enabled = self.config.cluster_spots.rbn_skimmer_spots;
+        let style = self.config.cluster_spots.rbn_node_software;
+        let lang = self.gui.appearance.language;
+        if self.cluster.skimmer_control.switched_off(enabled) {
+            self.cluster
+                .spots
+                .remove_source_only(crate::cluster::aggregator::SpotSource::Rbn);
+        }
+        match self.cluster.skimmer_control.poll(enabled, style, now_ts) {
+            None => {}
+            Some(SkimmerAction::Send(command)) => {
+                let Some(cmd_tx) = &self.cluster.cmd_tx else {
+                    return;
+                };
+                if cmd_tx.send(command.to_string()).is_ok() {
+                    log::info!("DX cluster skimmer spots: sent {command}");
+                    self.cluster.status_text = Msg::new(key::CLUSTER_RBN_COMMAND_SENT)
+                        .arg("command", command)
+                        .text(lang);
+                }
+            }
+            Some(SkimmerAction::AskForStyle) => {
+                log::warn!("DX cluster node software not recognised, no skimmer command sent");
+                let message = tr(key::CLUSTER_RBN_UNKNOWN_NODE, lang);
+                self.cluster.status_text = message.to_string();
+                self.gui
+                    .chrome
+                    .push_status_toast(crate::gui::state::ToastSeverity::Warning, message);
+            }
+        }
     }
 
     /// Odbiór asynchronicznych danych korespondenta z Callbook / HamQTH / Callook / QRZ

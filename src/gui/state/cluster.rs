@@ -73,6 +73,8 @@ pub struct ClusterState {
     pub event_rx: Option<std::sync::mpsc::Receiver<ClusterEvent>>,
     pub stop_tx: Option<tokio::sync::watch::Sender<bool>>,
     pub cmd_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    /// Rozpoznanie węzła i polecenia spotów skimmerów RBN w bieżącym połączeniu.
+    pub skimmer_control: crate::cluster::skimmer_node::SkimmerControl,
     /// F-08: poller spotów POTA/SOTA działający według ustawień spotów.
     pub award_poller: Option<crate::cluster::award_spots::AwardSpotPoller>,
     /// F-08: ostatni błąd pobrania spotów (usługa, opis), czyszczony po udanym pobraniu.
@@ -101,6 +103,7 @@ impl Default for ClusterState {
             event_rx: None,
             stop_tx: None,
             cmd_tx: None,
+            skimmer_control: crate::cluster::skimmer_node::SkimmerControl::default(),
             award_poller: None,
             award_last_error: None,
         }

@@ -925,6 +925,11 @@ pub struct ClusterSpotSettings {
     /// `v1.6.0` `1A.1`: dekody CQ z WSJT-X / JTDX na liście spotów klastra i na panoramie
     /// pasma (domyślnie wyłączone, także dla starych konfiguracji bez tego pola).
     pub wsjtx_cq_spots: bool,
+    /// `v1.6.0` `1B`: polecenie włączające spoty skimmerów RBN na węźle klastra (domyślnie
+    /// wyłączone; spoty, które węzeł przysyła sam, są przyjmowane zawsze).
+    pub rbn_skimmer_spots: bool,
+    /// Oprogramowanie węzła, od którego zależy polecenie.
+    pub rbn_node_software: crate::cluster::skimmer_node::SkimmerCommandStyle,
 }
 
 impl Default for ClusterSpotSettings {
@@ -940,6 +945,8 @@ impl Default for ClusterSpotSettings {
             sota_spots: false,
             award_poll_secs: 120,
             wsjtx_cq_spots: false,
+            rbn_skimmer_spots: false,
+            rbn_node_software: crate::cluster::skimmer_node::SkimmerCommandStyle::Auto,
         }
     }
 }

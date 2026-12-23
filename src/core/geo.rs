@@ -144,6 +144,15 @@ pub fn calculate_distance_km(p1: Coordinates, p2: Coordinates) -> f64 {
     EARTH_RADIUS_KM * c
 }
 
+/// Odległość w jednostce z ustawień (`km` / `mi` / `nmi`).
+pub fn distance_text(km: f64, unit: &str) -> String {
+    match unit {
+        "mi" => format!("{:.0} mi", km * 0.621_371),
+        "nmi" => format!("{:.0} NM", km * 0.539_957),
+        _ => format!("{km:.0} km"),
+    }
+}
+
 /// Oblicza azymut Short Path (krótsza droga) w stopniach (0..360) z p1 do p2
 pub fn calculate_bearing_deg(p1: Coordinates, p2: Coordinates) -> f64 {
     let lat1 = p1.latitude * DEG_TO_RAD;

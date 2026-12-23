@@ -18,6 +18,11 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 - Spot settings: a switch that shows WSJT-X / JTDX CQ decodes in the cluster spot list and
   the band map (off by default; switching it off removes the spots that came only from
   WSJT-X).
+- Reverse Beacon Network spots through the connected DX Cluster node: a switch in the spot
+  settings (off by default) sends the node the command that turns skimmer spots on or off
+  (DX Spider, CC Cluster, AR Cluster; recognised from the node greeting or chosen by hand).
+  The tooltip of such a spot shows the best SNR, the speed, the number of skimmers and the
+  distance to the best one.
 
 ---
 

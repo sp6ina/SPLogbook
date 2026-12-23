@@ -1,0 +1,5 @@
+# SYNTHETIC fixture (not a recording); see README.md.
+Please enter your call:
+Welcome to the W0TST CC Cluster node
+Users: 100  Nodes: 200
+SP0TST de W0TST-1 23-Dec-2026 1200Z   CCC >

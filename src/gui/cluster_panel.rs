@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
+use crate::cluster::skimmer_node::{NodeSoftware, SkimmerCommandStyle};
 use crate::cluster::spot_info::SpotCategory;
 use crate::cluster::telnet::{CLUSTER_PRESETS, DxSpot};
 use crate::core::i18n::{Msg, key, tr};
@@ -303,6 +304,47 @@ impl SpotCells {
         self.reserve = false;
         ui.end_row();
     }
+}
+
+/// Wiersze dymka z danymi skimmerów RBN; nieznane pola są pomijane.
+fn rbn_tooltip_lines(
+    rbn: &crate::cluster::rbn::RbnInfo,
+    distance_unit: &str,
+    lang: crate::core::i18n::Language,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(snr) = rbn.snr_db {
+        lines.push(
+            Msg::new(key::CLUSTER_RBN_TIP_SNR)
+                .arg("snr", snr)
+                .arg("skimmer", &rbn.skimmer)
+                .text(lang),
+        );
+    }
+    if let Some((speed, unit)) = rbn.speed {
+        lines.push(
+            Msg::new(key::CLUSTER_RBN_TIP_SPEED)
+                .arg("speed", format!("{speed} {}", unit.label()))
+                .text(lang),
+        );
+    }
+    lines.push(
+        Msg::new(key::CLUSTER_RBN_TIP_SKIMMERS)
+            .arg("count", rbn.skimmers)
+            .text(lang),
+    );
+    if let Some(km) = rbn.distance_km {
+        lines.push(
+            Msg::new(key::CLUSTER_RBN_TIP_DISTANCE)
+                .arg("skimmer", &rbn.skimmer)
+                .arg(
+                    "distance",
+                    crate::core::geo::distance_text(f64::from(km), distance_unit),
+                )
+                .text(lang),
+        );
+    }
+    lines
 }
 
 pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
@@ -821,6 +863,23 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                         };
                                         let badge = app.cluster_spot_badge(&spot);
                                         let palette = ui.palette();
+                                        // Dane skimmerów RBN w dymku każdej komórki wiersza
+                                        // (składane dopiero przy najechaniu).
+                                        let rbn_lines = |ui: &mut egui::Ui| {
+                                            if let Some(rbn) = &spot.rbn {
+                                                let unit = &app.config.distance_unit;
+                                                for line in rbn_tooltip_lines(rbn, unit, lang) {
+                                                    ui.label(line);
+                                                }
+                                            }
+                                        };
+                                        let with_rbn = |response: egui::Response| {
+                                            if spot.rbn.is_some() {
+                                                response.on_hover_ui(rbn_lines)
+                                            } else {
+                                                response
+                                            }
+                                        };
                                         let call = egui::RichText::new(format!(
                                             "{}{}",
                                             spot.dx_call,
@@ -830,7 +889,10 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                         .color(badge.color(&palette));
                                         if cells
                                             .show(ui, 0, |ui| ui.button(call))
-                                            .on_hover_text(tr(key::CLUSTER_TUNE_TOOLTIP, lang))
+                                            .on_hover_ui(|ui| {
+                                                ui.label(tr(key::CLUSTER_TUNE_TOOLTIP, lang));
+                                                rbn_lines(ui);
+                                            })
                                             .clicked()
                                         {
                                             tune_target = Some((
@@ -840,15 +902,15 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                             ));
                                         }
 
-                                        cells.show(ui, 1, |ui| {
+                                        with_rbn(cells.show(ui, 1, |ui| {
                                             ui.label(format!("{:.1} kHz", spot.frequency_khz))
-                                        });
-                                        cells.show(ui, 2, |ui| {
+                                        }));
+                                        with_rbn(cells.show(ui, 2, |ui| {
                                             ui.label(
                                                 egui::RichText::new(&spot.band)
                                                     .color(palette.warning),
                                             )
-                                        });
+                                        }));
 
                                         // Kolumna referencji POTA / SOTA
                                         let reference = match (pota_ref, sota_ref) {
@@ -864,17 +926,17 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                             }
                                             (None, None) => egui::RichText::new("-"),
                                         };
-                                        cells.show(ui, 3, |ui| ui.label(reference));
+                                        with_rbn(cells.show(ui, 3, |ui| ui.label(reference)));
 
-                                        cells.show(ui, 4, |ui| {
+                                        with_rbn(cells.show(ui, 4, |ui| {
                                             ui.label(
                                                 egui::RichText::new(&spot.spotter)
                                                     .color(palette.text_muted),
                                             )
-                                        });
-                                        cells.show(ui, 5, |ui| {
+                                        }));
+                                        with_rbn(cells.show(ui, 5, |ui| {
                                             ui.label(egui::RichText::new(&spot.comment).size(11.0))
-                                        });
+                                        }));
 
                                         // Czas spotu + wiek (minuty/godziny od odebrania)
                                         let age_secs = (jiff::Timestamp::now().as_second()
@@ -887,7 +949,7 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                         } else {
                                             format!("{}h", age_secs / 3600)
                                         };
-                                        cells.show(ui, 6, |ui| {
+                                        with_rbn(cells.show(ui, 6, |ui| {
                                             ui.label(
                                                 egui::RichText::new(format!(
                                                     "{} ({})",
@@ -896,7 +958,7 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                                 .size(10.0)
                                                 .color(palette.text_muted),
                                             )
-                                        });
+                                        }));
                                         cells.end_row(ui);
                                     }
                                 });
@@ -1077,6 +1139,31 @@ pub(crate) fn render_spot_settings(
             tr(key::CLUSTER_WSJTX_CQ_SPOTS, lang),
         )
         .changed();
+    changed |= ui
+        .checkbox(
+            &mut settings.rbn_skimmer_spots,
+            tr(key::CLUSTER_RBN_SKIMMER_SPOTS, lang),
+        )
+        .on_hover_text(tr(key::CLUSTER_RBN_SKIMMER_SPOTS_HINT, lang))
+        .changed();
+    let software_label = ui.label(tr(key::CLUSTER_RBN_NODE_SOFTWARE, lang));
+    let software_name = |style: SkimmerCommandStyle| {
+        style.software().map_or_else(
+            || tr(key::CLUSTER_RBN_NODE_SOFTWARE_AUTO, lang),
+            NodeSoftware::label,
+        )
+    };
+    let software_combo = egui::ComboBox::from_id_salt("cluster_rbn_node_software")
+        .selected_text(software_name(settings.rbn_node_software))
+        .width(155.0)
+        .show_ui(ui, |ui| {
+            for style in SkimmerCommandStyle::ALL {
+                changed |= ui
+                    .selectable_value(&mut settings.rbn_node_software, style, software_name(style))
+                    .changed();
+            }
+        });
+    crate::gui::a11y::link_label(&software_combo.response, &software_label);
     ui.separator();
     ui.label(egui::RichText::new(tr(key::CLUSTER_AWARD_SPOTS_HEADING, lang)).strong());
     changed |= ui

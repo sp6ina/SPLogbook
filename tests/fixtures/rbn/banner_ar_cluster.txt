@@ -1,0 +1,4 @@
+# SYNTHETIC fixture (not a recording); see README.md.
+Please enter your call:
+Welcome to the W0TST AR-Cluster node Telnet port!
+SP0TST de W0TST 23-Dec-2026 1200Z   arc6>

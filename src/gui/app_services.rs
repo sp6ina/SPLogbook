@@ -143,6 +143,7 @@ impl SpLogApp {
         }
         self.cluster.event_rx = None;
         self.cluster.cmd_tx = None;
+        self.cluster.skimmer_control.disconnected();
         self.cluster.connected = false;
         self.cluster.connecting = false;
         self.cluster.status_text =
