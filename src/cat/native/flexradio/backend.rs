@@ -814,6 +814,10 @@ impl FlexRadioBackend {
     }
 
     /// Buduje ujednolicony domenowy `RigState` z aktualnego aktywnego slice.
+    ///
+    /// Bez slice'a do odczytu radio nie ma częstotliwości ani emisji: stan zgłasza
+    /// `frequency_hz == 0` i pustą emisję zamiast wartości zastępczych, które program
+    /// uznałby za odczyt i zapisał w QSO.
     fn build_rig_state(&self) -> RigState {
         let active_slice = select_read_slice(
             &self.slices,
@@ -833,14 +837,7 @@ impl FlexRadioBackend {
                 s.xit_freq_hz,
                 format!("Slice {}", s.id),
             ),
-            None => (
-                14_000_000,
-                "USB".to_string(),
-                2700,
-                0,
-                0,
-                "Slice 0".to_string(),
-            ),
+            None => (0, String::new(), 0, 0, 0, String::new()),
         };
 
         let split_enabled = match (active_slice, tx_slice) {
@@ -3156,6 +3153,53 @@ mod tests {
 
         backend.disconnect().await;
         server.abort();
+    }
+
+    /// `3.12`: radio bez slice'a nie zgłasza zastępczych 14.000 MHz; częstotliwość i emisja
+    /// pojawiają się dopiero z odczytem slice'a.
+    #[test]
+    fn flex_without_a_slice_reports_no_frequency_until_a_slice_appears() {
+        let mut backend = FlexRadioBackend::new(FlexRadioConfig::default(), Some("FLEX-6600"));
+        let state = backend.build_rig_state();
+        assert_eq!(state.frequency_hz, 0, "no invented 14.000 MHz");
+        assert!(state.mode.is_empty(), "no invented USB");
+        assert_eq!(state.passband_hz, 0);
+        assert!(!state.split_enabled);
+        assert_eq!(state.tx_frequency_hz, None);
+
+        let slice = FlexInboundMessage::Status(super::super::protocol::FlexStatus {
+            client_handle: Some("0123ABCD".to_string()),
+            object_class: "slice".to_string(),
+            object_id: Some("0".to_string()),
+            properties: {
+                let mut map = BTreeMap::new();
+                map.insert("in_use".to_string(), "1".to_string());
+                map.insert("active".to_string(), "1".to_string());
+                map.insert("mode".to_string(), "CW".to_string());
+                map.insert("rf_frequency".to_string(), "7.025000".to_string());
+                map
+            },
+        });
+        backend.process_inbound_messages(vec![slice]);
+        let state = backend.build_rig_state();
+        assert_eq!(state.frequency_hz, 7_025_000);
+        assert_eq!(state.mode, "CW");
+        assert_eq!(state.vfo, "Slice 0");
+
+        let removed = FlexInboundMessage::Status(super::super::protocol::FlexStatus {
+            client_handle: Some("0123ABCD".to_string()),
+            object_class: "slice".to_string(),
+            object_id: Some("0".to_string()),
+            properties: {
+                let mut map = BTreeMap::new();
+                map.insert("in_use".to_string(), "0".to_string());
+                map
+            },
+        });
+        backend.process_inbound_messages(vec![removed]);
+        let state = backend.build_rig_state();
+        assert_eq!(state.frequency_hz, 0, "a closed slice leaves no frequency");
+        assert_eq!(state.mode, "");
     }
 
     #[test]

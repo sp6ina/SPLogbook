@@ -30,6 +30,9 @@ pub struct VfoState {
     /// Czy częstotliwość VFO pochodzi z radia, strojenia, spotu, WSJT-X albo JS8Call.
     /// `false` oznacza wartość startową wyświetlacza, która nie może trafić do QSO.
     pub frequency_known: bool,
+    /// Znaną częstotliwość ustawił operator (spot, strojenie, WSJT-X, JS8Call), a radio jej
+    /// jeszcze nie potwierdziło odczytem. Taka częstotliwość przetrwa brak odczytu z radia.
+    pub frequency_from_operator: bool,
 }
 
 impl Default for VfoState {
@@ -41,6 +44,7 @@ impl Default for VfoState {
             nb_nr: false,
             agc_speed: "FAST".to_string(),
             frequency_known: false,
+            frequency_from_operator: false,
         }
     }
 }
@@ -129,6 +133,29 @@ impl CatState {
     pub fn set_known_frequency(&mut self, freq_hz: u64) {
         self.rig_state.frequency_hz = freq_hz;
         self.vfo.frequency_known = true;
+        self.vfo.frequency_from_operator = true;
+    }
+
+    /// Przyjmuje częstotliwość z odczytu radia i zwraca częstotliwość do pokazania w VFO.
+    ///
+    /// Odczyt `> 0` jest rzeczywistą częstotliwością radia. Odczyt `0` (radio nie zna
+    /// częstotliwości, np. FlexRadio bez slice'a) zostawia na wyświetlaczu bieżącą wartość;
+    /// pozostaje ona znana tylko wtedy, gdy ustawił ją operator.
+    pub fn accept_radio_frequency(&mut self, freq_hz: u64) -> u64 {
+        if freq_hz > 0 {
+            self.vfo.frequency_known = true;
+            self.vfo.frequency_from_operator = false;
+            freq_hz
+        } else {
+            self.forget_unconfirmed_radio_frequency();
+            self.rig_state.frequency_hz
+        }
+    }
+
+    /// Sesja CAT bez odczytu częstotliwości: wcześniejszy odczyt radia nie jest już pewny,
+    /// a częstotliwość ustawiona przez operatora zostaje do pierwszego odczytu.
+    pub fn forget_unconfirmed_radio_frequency(&mut self) {
+        self.vfo.frequency_known &= self.vfo.frequency_from_operator;
     }
 
     /// Częstotliwość (MHz) do zapisu w QSO z pasma `band`: tylko znana i leżąca w tym paśmie.
@@ -217,5 +244,32 @@ mod tests {
         assert_eq!(state.rotor_state.elevation_deg, 0.0);
         assert_eq!(state.vfo.split_offset_khz, 1.0);
         assert!(state.form_cache.rig_cache.is_empty());
+    }
+
+    /// `3.12` / `3.13`: odczyt bez częstotliwości nie wymyśla jej i nie kasuje częstotliwości
+    /// operatora; pierwszy rzeczywisty odczyt ją zastępuje.
+    #[test]
+    fn a_reading_without_frequency_keeps_only_the_operator_frequency() {
+        let mut state = CatState::default();
+        assert_eq!(state.accept_radio_frequency(0), 14_025_000);
+        assert!(!state.vfo.frequency_known, "the start value stays unknown");
+        assert_eq!(state.qso_frequency_mhz("20m"), None);
+
+        state.set_known_frequency(7_025_000);
+        assert_eq!(state.accept_radio_frequency(0), 7_025_000);
+        state.forget_unconfirmed_radio_frequency();
+        assert!(state.vfo.frequency_known, "the spot frequency survives");
+        assert_eq!(state.qso_frequency_mhz("40m"), Some(7.025));
+        assert_eq!(state.qso_frequency_mhz("20m"), None, "another band");
+
+        assert_eq!(state.accept_radio_frequency(14_074_000), 14_074_000);
+        assert!(state.vfo.frequency_known && !state.vfo.frequency_from_operator);
+        state.rig_state.frequency_hz = 14_074_000;
+        assert_eq!(state.accept_radio_frequency(0), 14_074_000);
+        assert!(
+            !state.vfo.frequency_known,
+            "a lost radio reading is not kept"
+        );
+        assert_eq!(state.qso_frequency_mhz("20m"), None);
     }
 }

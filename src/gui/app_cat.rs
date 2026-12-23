@@ -471,8 +471,10 @@ impl SpLogApp {
 
     /// Przenosi do interfejsu stan radia będącego aktywnym celem odbiorczym.
     ///
-    /// Sesja bez pierwszego odczytu (radio wyłączone, trwa łączenie) pokazuje stan domyślny;
-    /// jego częstotliwość nie jest odczytem, więc nie może trafić do QSO.
+    /// Sesja bez pierwszego odczytu (radio wyłączone, trwa łączenie) zmienia tylko stan
+    /// połączenia i PTT: VFO zachowuje częstotliwość ustawioną przez operatora (spot,
+    /// strojenie, WSJT-X) i nie wraca co klatkę do wartości startowej, która nie jest
+    /// odczytem i nie może trafić do QSO.
     pub(crate) fn apply_active_rx_telemetry(&mut self, snapshot: &crate::cat::hub::RigHubSnapshot) {
         let Some(target) = &snapshot.active_rx else {
             return;
@@ -480,9 +482,7 @@ impl SpLogApp {
         let Some(session) = snapshot.rigs.get(&target.rig_id) else {
             return;
         };
-        let has_reading = session.state.is_some();
-        let mut st = session.state.clone().unwrap_or_default();
-        st.connected = matches!(
+        let connected = matches!(
             session.lifecycle,
             crate::cat::service::RigServiceState::Ready
                 | crate::cat::service::RigServiceState::Degraded
@@ -493,16 +493,33 @@ impl SpLogApp {
             }
             _ => false,
         };
+        // `3.13`: bez odczytu bieżący stan VFO zostaje, a odczyt nie zna częstotliwości.
+        let mut st = session
+            .state
+            .clone()
+            .unwrap_or_else(|| crate::cat::hamlib::RigState {
+                frequency_hz: 0,
+                mode: String::new(),
+                ..self.cat.rig_state.clone()
+            });
+        st.connected = connected;
         self.update_cat_state_from_telemetry(st, is_tx);
-        self.cat.vfo.frequency_known &= has_reading;
     }
 
     /// Aktualizuje bieżący stan radia i PTT na podstawie telemetrii z warstwy CAT.
+    ///
+    /// Odczyt z `frequency_hz == 0` (radio nie zna częstotliwości, np. FlexRadio bez slice'a)
+    /// nie zmienia pasma ani emisji formularza i nie wymyśla częstotliwości QSO (`3.12`).
     pub fn update_cat_state_from_telemetry(
         &mut self,
-        st: crate::cat::hamlib::RigState,
+        mut st: crate::cat::hamlib::RigState,
         is_tx: bool,
     ) {
+        let read_hz = st.frequency_hz;
+        st.frequency_hz = self.cat.accept_radio_frequency(read_hz);
+        if read_hz == 0 && st.mode.is_empty() {
+            st.mode.clone_from(&self.cat.rig_state.mode);
+        }
         let s_meter_diff = (st.s_meter_dbm - self.cat.rig_state.s_meter_dbm).abs();
         let s_meter_significant =
             s_meter_diff > 3.0 || st.s_meter_unit != self.cat.rig_state.s_meter_unit;
@@ -528,12 +545,12 @@ impl SpLogApp {
             self.services
                 .event_bus
                 .publish(crate::core::events::AppEvent::RigState {
-                    frequency_hz: st.frequency_hz,
+                    frequency_hz: read_hz,
                     mode: st.mode.clone(),
                     connected: st.connected,
                 });
-            if st.frequency_hz > 0 {
-                if let Some(band_def) = crate::core::bandplan::get_band_by_freq(st.frequency_hz) {
+            if read_hz > 0 {
+                if let Some(band_def) = crate::core::bandplan::get_band_by_freq(read_hz) {
                     self.entry.band = band_def.name.to_string();
                 }
                 if !st.mode.is_empty() {
@@ -541,12 +558,11 @@ impl SpLogApp {
                 }
             }
             self.services.plugin_engine.run_on_rig_state(
-                st.frequency_hz as f64 / 1_000_000.0,
+                read_hz as f64 / 1_000_000.0,
                 &st.mode,
                 st.connected,
             );
         }
-        self.cat.vfo.frequency_known = st.frequency_hz > 0;
         self.cat.rig_state = st;
     }
 

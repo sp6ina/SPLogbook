@@ -13811,3 +13811,164 @@ async fn pr20_start_without_an_enabled_rig_does_not_hang_on_registering() {
         "the operator is told why CAT did not start"
     );
 }
+
+// ==========================================================================================
+// v1.6.0 #1: częstotliwość VFO bez odczytu z radia (`3.12` FlexRadio bez slice'a, `3.13`)
+// ==========================================================================================
+
+/// Port, na którym nikt nie słucha: radio skonfigurowane, ale wyłączone.
+fn v160_closed_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("ephemeral port");
+    let port = listener.local_addr().expect("port").port();
+    drop(listener);
+    port
+}
+
+/// Aplikacja z działającym `CatRuntime` i włączonym radiem TCI, które nie odpowiada.
+async fn v160_app_with_a_silent_radio() -> SpLogApp {
+    let mut app = pr20_app(vec![pr20_tci_rig("tci-off-air", v160_closed_port(), true)]);
+    app.gui.windows.show_cat_settings_window = false;
+    app.start_cat_service();
+    app.cat.runtime = pr20_started_runtime(&mut app).await;
+    app.cat.connected = true;
+    app
+}
+
+/// Kolejne klatki: telemetria aktywnego radia trafia do interfejsu jak w `update()`.
+async fn v160_frames(app: &mut SpLogApp, frames: usize) {
+    for _ in 0..frames {
+        app.poll_cat_outcomes();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+fn v160_spot(dx_call: &str, frequency_khz: f64, band: &str) -> crate::cluster::telnet::DxSpot {
+    crate::cluster::telnet::DxSpot {
+        spotter: "DL1ABC".to_string(),
+        frequency_khz,
+        dx_call: dx_call.to_string(),
+        comment: String::new(),
+        time_utc: "1200Z".to_string(),
+        band: band.to_string(),
+        is_ft8: false,
+        is_skimmer: false,
+        received_at: 0,
+        coords: None,
+        award: None,
+    }
+}
+
+/// Snapshot huba z jednym aktywnym radiem w stanie `Ready` i podanym odczytem.
+fn v160_snapshot(state: Option<crate::cat::hamlib::RigState>) -> crate::cat::hub::RigHubSnapshot {
+    let rig_id = crate::cat::RigId::new("flex").expect("rig id");
+    let mut session = crate::cat::service::RigServiceSnapshot::initial(
+        rig_id.clone(),
+        crate::cat::rig::RigCapabilities::ALL,
+    );
+    session.lifecycle = crate::cat::service::RigServiceState::Ready;
+    session.state = state;
+    crate::cat::hub::RigHubSnapshot {
+        rigs: std::iter::once((rig_id.clone(), session)).collect(),
+        active_rx: Some(crate::cat::routing::RigTarget::rig_only(rig_id)),
+        active_tx: None,
+        tx_state: crate::cat::tx_arbiter::TxArbiterState::Idle,
+        shutting_down: false,
+    }
+}
+
+/// `3.13`: kliknięty spot przy skonfigurowanym, ale wyłączonym radiu CAT zostaje w VFO
+/// i w QSO; start bez spotu nadal nie ma częstotliwości.
+#[tokio::test]
+async fn v160_clicked_spot_frequency_survives_a_configured_radio_without_reading() {
+    let mut app = Box::pin(v160_app_with_a_silent_radio()).await;
+    v160_frames(&mut app, 10).await;
+    assert!(
+        app.cat
+            .runtime
+            .snapshot()
+            .rigs
+            .values()
+            .all(|session| session.state.is_none()),
+        "the radio never answered"
+    );
+    assert!(!app.cat.vfo.frequency_known, "no spot, no frequency");
+    assert_eq!(
+        app.draft_qso_from_entry().freq,
+        None,
+        "no invented 14.025 MHz"
+    );
+
+    app.tune_to_cluster_spot(&v160_spot("OH2XYZ", 7025.0, "40m"));
+    v160_frames(&mut app, 20).await;
+    assert_eq!(
+        app.cat.rig_state.frequency_hz, 7_025_000,
+        "the VFO keeps the spot"
+    );
+    assert!(app.cat.vfo.frequency_known);
+    assert_eq!(app.entry.band, "40m", "the band is not reset to 20 m");
+    assert_eq!(app.draft_qso_from_entry().freq, Some(7.025));
+
+    // Ręczne strojenie VFO działa tak samo.
+    app.set_vfo_frequency(14_074_000);
+    v160_frames(&mut app, 20).await;
+    assert_eq!(app.cat.rig_state.frequency_hz, 14_074_000);
+    assert_eq!(app.entry.band, "20m");
+    assert_eq!(app.draft_qso_from_entry().freq, Some(14.074));
+
+    // Pasmo zmienione na niezgodne z częstotliwością: QSO bez częstotliwości.
+    app.entry.band = "15m".to_string();
+    assert_eq!(app.draft_qso_from_entry().freq, None);
+
+    let _ = app
+        .cat
+        .runtime
+        .shutdown(std::time::Duration::from_millis(1500))
+        .await;
+}
+
+/// `3.12` / `3.13`: odczyt bez częstotliwości (FlexRadio bez slice'a) nie zapisuje
+/// zastępczej częstotliwości i nie przełącza pasma ani emisji; częstotliwość operatora
+/// przetrwa do pierwszego rzeczywistego odczytu, który ją zastępuje.
+#[test]
+fn v160_a_reading_without_frequency_is_never_logged_and_keeps_the_operator_frequency() {
+    let tokio = tokio::runtime::Runtime::new().unwrap();
+    let _guard = tokio.enter();
+    let mut app = qso_form_test_app();
+    app.entry.band = "40m".to_string();
+    app.entry.mode = "CW".to_string();
+    let no_slice = crate::cat::hamlib::RigState {
+        frequency_hz: 0,
+        mode: String::new(),
+        ..Default::default()
+    };
+
+    app.apply_active_rx_telemetry(&v160_snapshot(Some(no_slice.clone())));
+    assert!(app.cat.connected);
+    assert!(!app.cat.vfo.frequency_known);
+    assert_eq!(app.entry.band, "40m");
+    assert_eq!(app.entry.mode, "CW");
+    assert_eq!(app.draft_qso_from_entry().freq, None);
+
+    app.tune_to_cluster_spot(&v160_spot("OH2XYZ", 7030.0, "40m"));
+    for _ in 0..3 {
+        app.apply_active_rx_telemetry(&v160_snapshot(Some(no_slice.clone())));
+        app.apply_active_rx_telemetry(&v160_snapshot(None));
+    }
+    assert_eq!(app.cat.rig_state.frequency_hz, 7_030_000);
+    assert_eq!(app.draft_qso_from_entry().freq, Some(7.03));
+
+    let slice = crate::cat::hamlib::RigState {
+        frequency_hz: 21_074_000,
+        mode: "USB".to_string(),
+        ..Default::default()
+    };
+    app.apply_active_rx_telemetry(&v160_snapshot(Some(slice)));
+    assert_eq!(app.cat.rig_state.frequency_hz, 21_074_000);
+    assert_eq!(app.entry.band, "15m");
+    assert_eq!(app.draft_qso_from_entry().freq, Some(21.074));
+
+    // Slice zamknięty: wcześniejszy odczyt radia nie jest już częstotliwością QSO.
+    app.apply_active_rx_telemetry(&v160_snapshot(Some(no_slice)));
+    assert_eq!(app.entry.band, "15m");
+    assert_eq!(app.draft_qso_from_entry().freq, None);
+}

@@ -402,6 +402,7 @@ impl SpLogApp {
                 nb_nr: false,
                 agc_speed: "MID".to_string(),
                 frequency_known: false,
+                frequency_from_operator: false,
             },
             ..Default::default()
         }
