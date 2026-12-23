@@ -20,7 +20,9 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   WSJT-X).
 - Reverse Beacon Network spots through the connected DX Cluster node: a switch in the spot
   settings (off by default) sends the node the command that turns skimmer spots on or off
-  (DX Spider, CC Cluster, AR Cluster; recognised from the node greeting or chosen by hand).
+  (DX Spider and CC Cluster, recognised from the node greeting or chosen by hand). An AR
+  Cluster node gets no command: the operator sets skimmer spots there with their own filter.
+  A skimmer report does not replace the comment of a human spot, so `UP 2` still sets split.
   The tooltip of such a spot shows the best SNR, the speed, the number of skimmers and the
   distance to the best one.
 

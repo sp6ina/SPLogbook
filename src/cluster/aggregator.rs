@@ -13,6 +13,9 @@
 //!   [`DEDUP_WINDOW_SECS`] od poprzedniego jest z nim scalane (świeższy czas i zgłaszający,
 //!   niepusty komentarz, program POTA/SOTA i współrzędne bez utraty, suma źródeł i liczba
 //!   niezależnych zgłoszeń); późniejsze zgłoszenie zastępuje stary wpis.
+//! - **Człowiek przed automatem:** zgłoszenie automatyczne (`is_skimmer`: RBN, WSJT-X) nie
+//!   zastępuje komentarza ani zgłaszającego człowieka przez [`DEDUP_WINDOW_SECS`] od
+//!   ostatniego zgłoszenia człowieka ([`HumanReport`]), bo komentarz niesie split (`UP 2`).
 //! - **Niezależne zgłoszenia:** [`SpotOrigin::reports`] rośnie tylko przy nowej parze
 //!   (źródło, zgłaszający) w obrębie wpisu ([`SpotReporters`]); cykliczne pobranie tej samej
 //!   aktywacji z API POTA/SOTA odświeża wpis, ale nie zwiększa licznika.
@@ -38,8 +41,8 @@ pub const MAX_SPOTS_HARD: usize = 5000;
 pub const MAX_LOCAL_SPOTS: usize = 100;
 /// Limit spotów z dekodów WSJT-X / JTDX.
 pub const MAX_WSJTX_SPOTS: usize = 300;
-/// Limit spotów, których ostatnie zgłoszenie pochodzi od skimmera RBN. Po scaleniu to jeden
-/// wpis na stację i pasmo, a tyle różnych stacji naraz słychać tylko w dużych zawodach.
+/// Limit spotów RBN, których nie zgłosił też człowiek. Po scaleniu to jeden wpis na stację
+/// i pasmo, a tyle różnych stacji naraz słychać tylko w dużych zawodach.
 pub const MAX_RBN_SPOTS: usize = 1000;
 /// Największa część listy (licznik, mianownik) dla RBN: skimmery zgłaszają stacje bez przerwy,
 /// więc bez tego limitu przy domyślnych 500 spotach wypchnęłyby rzadsze zgłoszenia ludzi.
@@ -244,6 +247,15 @@ impl SpotReporters {
     }
 }
 
+/// Ostatnie zgłoszenie człowieka (nie skimmera ani dekodu), które podpisuje wpis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HumanReport {
+    /// Czas UTC (s) zgłoszenia.
+    pub at: i64,
+    /// Czy komentarz wpisu napisał człowiek (`false`: pusty albo ze zgłoszenia automatycznego).
+    pub has_comment: bool,
+}
+
 /// Pochodzenie spotu: źródło ostatniego zgłoszenia i informacja o scaleniu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpotOrigin {
@@ -258,6 +270,9 @@ pub struct SpotOrigin {
     pub first_seen: i64,
     /// Pary (źródło, zgłaszający), które już policzono w [`Self::reports`].
     pub reporters: SpotReporters,
+    /// Człowiek, od którego pochodzi zgłaszający wpisu; `None`, gdy to zgłoszenie
+    /// automatyczne. Na stercie, żeby `DxSpot` w `ClusterEvent::Spot` nie urósł.
+    pub human: Option<Box<HumanReport>>,
 }
 
 impl SpotOrigin {
@@ -269,6 +284,7 @@ impl SpotOrigin {
             reports: 1,
             first_seen: 0,
             reporters: SpotReporters::new(),
+            human: None,
         }
     }
 
@@ -485,11 +501,13 @@ impl SpotAggregator {
             .count()
     }
 
-    /// Liczby spotów według źródła ostatniego zgłoszenia (indeks: `SpotSource as usize`).
+    /// Liczby spotów objętych limitem źródła (indeks: `SpotSource as usize`).
     fn counts(&self) -> [usize; SpotSource::ALL.len()] {
         let mut counts = [0; SpotSource::ALL.len()];
         for spot in &self.spots {
-            counts[spot.origin.source as usize] += 1;
+            if counts_towards_cap(spot) {
+                counts[spot.origin.source as usize] += 1;
+            }
         }
         counts
     }
@@ -508,6 +526,12 @@ impl SpotAggregator {
         let source = spot.origin.source;
         spot.origin = SpotOrigin {
             first_seen: spot.received_at,
+            human: (!spot.is_skimmer).then(|| {
+                Box::new(HumanReport {
+                    at: spot.received_at,
+                    has_comment: !spot.comment.is_empty(),
+                })
+            }),
             ..SpotOrigin::new(source)
         };
         spot.origin
@@ -600,7 +624,7 @@ impl SpotAggregator {
                 let Some(last) = self
                     .spots
                     .iter()
-                    .rposition(|spot| spot.origin.source == source)
+                    .rposition(|spot| spot.origin.source == source && counts_towards_cap(spot))
                 else {
                     break;
                 };
@@ -612,9 +636,62 @@ impl SpotAggregator {
     }
 }
 
+/// Czy spot wlicza się do limitu źródła swojego ostatniego zgłoszenia. Spot człowieka
+/// odświeżony przez skimmer nie jest „spotem RBN”: obowiązuje go tylko limit ogólny.
+fn counts_towards_cap(spot: &DxSpot) -> bool {
+    spot.origin.source != SpotSource::Rbn || spot.is_skimmer
+}
+
+/// Wybiera komentarz i zgłaszającego scalonego wpisu (wynik w `fresh`). Między ludźmi i między
+/// zgłoszeniami automatycznymi wygrywa świeższy, a pusty komentarz nie kasuje niepustego.
+/// Komentarza człowieka (np. `UP 2`) zgłoszenie automatyczne nie zastępuje przez
+/// [`DEDUP_WINDOW_SECS`] od ostatniego zgłoszenia człowieka; później nieaktualny znika.
+fn merge_text(fresh: &mut DxSpot, stale: &mut DxSpot) {
+    let signed = |spot: &DxSpot| spot.origin.human.as_deref().copied();
+    match (signed(fresh), signed(stale)) {
+        // Ostatni zgłosił człowiek: świeższy z ludzi podpisuje wpis.
+        (Some(first), Some(second)) => {
+            let stale_is_newer = second.at > first.at;
+            if stale_is_newer {
+                std::mem::swap(&mut fresh.spotter, &mut stale.spotter);
+            }
+            let (newer, older) = if stale_is_newer {
+                (second, first)
+            } else {
+                (first, second)
+            };
+            // Komentarz nowszego człowieka, a gdy go nie ma — starszego.
+            let take_stale = if newer.has_comment || !older.has_comment {
+                stale_is_newer
+            } else {
+                !stale_is_newer
+            };
+            if (take_stale && !stale.comment.is_empty()) || fresh.comment.is_empty() {
+                std::mem::swap(&mut fresh.comment, &mut stale.comment);
+            }
+            fresh.origin.human = Some(Box::new(HumanReport {
+                at: newer.at,
+                has_comment: first.has_comment || second.has_comment,
+            }));
+        }
+        (None, Some(human)) if human.has_comment => {
+            if fresh.received_at - human.at <= DEDUP_WINDOW_SECS {
+                std::mem::swap(&mut fresh.spotter, &mut stale.spotter);
+                std::mem::swap(&mut fresh.comment, &mut stale.comment);
+                fresh.origin.human = stale.origin.human.take();
+            }
+        }
+        (_, _) => {
+            if fresh.comment.is_empty() {
+                std::mem::swap(&mut fresh.comment, &mut stale.comment);
+            }
+        }
+    }
+}
+
 /// Scala zgłoszenie `new` z wpisem `old` tej samej stacji. Świeższe zgłoszenie wyznacza
-/// czas, zgłaszającego, częstotliwość i źródło; nic, czego nie ma drugie zgłoszenie,
-/// nie ginie (komentarz, program POTA/SOTA, współrzędne, potwierdzenie człowieka, FT8).
+/// czas, częstotliwość i źródło, a zwykle też zgłaszającego ([`merge_text`]); nic, czego
+/// nie ma drugie zgłoszenie, nie ginie (komentarz, program POTA/SOTA, współrzędne, potwierdzenie człowieka, FT8).
 /// Liczba zgłoszeń rośnie tylko o pary (źródło, zgłaszający) nowe dla tego wpisu, a dane
 /// skimmerów zachowują najlepszy SNR ([`RbnInfo::merge`]).
 fn merge(mut old: DxSpot, mut new: DxSpot) -> DxSpot {
@@ -643,14 +720,12 @@ fn merge(mut old: DxSpot, mut new: DxSpot) -> DxSpot {
     };
     let is_skimmer = old.is_skimmer && new.is_skimmer;
     let is_ft8 = old.is_ft8 || new.is_ft8;
-    let (mut fresh, stale) = if new_is_fresher {
+    let (mut fresh, mut stale) = if new_is_fresher {
         (new, old)
     } else {
         (old, new)
     };
-    if fresh.comment.is_empty() {
-        fresh.comment = stale.comment;
-    }
+    merge_text(&mut fresh, &mut stale);
     if fresh.award.is_none() {
         fresh.award = stale.award;
     }
@@ -1124,6 +1199,144 @@ mod tests {
         assert_eq!(list[0].spotter, "DK1TST-#");
     }
 
+    const SPLIT_BY_A_HUMAN: &str = "DX de W0TST: 14025.0 K0TST UP 2 1415Z";
+    const SKIMMER: &str = "DX de DK1TST-#: 14025.1 K0TST CW 12 dB 22 WPM CQ 1415Z";
+
+    fn wsjtx_decode(at: i64) -> DxSpot {
+        let mut decode = spot(SpotSource::Wsjtx, "K0TST", 14_025.1, at);
+        decode.spotter = "WSJT-X".to_string();
+        decode.comment = "FT8 -05 dB CQ K0TST FN42".to_string();
+        decode.is_skimmer = true;
+        decode
+    }
+
+    /// `1B.1`: zgłoszenie automatyczne odświeża czas i częstotliwość, ale nie zastępuje
+    /// komentarza ani zgłaszającego człowieka, w obu kolejnościach i także spóźnione.
+    #[test]
+    fn an_automatic_report_keeps_the_comment_and_the_spotter_of_a_human() {
+        use crate::cluster::spot_info::{SplitHint, split_hint};
+        for automatic in [|at| heard(SKIMMER, at), wsjtx_decode] {
+            for (human_at, automatic_at) in [(NOW, NOW + 60), (NOW + 60, NOW)] {
+                for human_first in [true, false] {
+                    let human = heard(SPLIT_BY_A_HUMAN, human_at);
+                    let (first, second) = if human_first {
+                        (human, automatic(automatic_at))
+                    } else {
+                        (automatic(automatic_at), human)
+                    };
+                    let mut list = SpotAggregator::new();
+                    list.ingest(first, LIMITS);
+                    assert_eq!(list.ingest(second, LIMITS), SpotIngest::Merged);
+                    let spot = &list[0];
+                    assert_eq!(spot.comment, "UP 2");
+                    assert_eq!(spot.spotter, "W0TST");
+                    assert_eq!(spot.received_at, NOW + 60);
+                    let fresh_khz = if automatic_at > human_at {
+                        14_025.1
+                    } else {
+                        14_025.0
+                    };
+                    assert_eq!(spot.frequency_khz, fresh_khz);
+                    assert_eq!(
+                        split_hint(&spot.comment, 14_025_000),
+                        Some(SplitHint::Tx(14_027_000))
+                    );
+                }
+            }
+        }
+    }
+
+    /// `1B.1`: ochrona trwa okno deduplikacji od ostatniego zgłoszenia człowieka, choć
+    /// skimmery bez przerwy przedłużają życie wpisu; potem nieaktualny komentarz znika.
+    #[test]
+    fn the_comment_of_a_human_is_kept_only_for_the_deduplication_window() {
+        for empty_comment in [false, true] {
+            let mut list = SpotAggregator::new();
+            list.ingest(heard(SPLIT_BY_A_HUMAN, NOW), LIMITS);
+            for at in [300, 600, DEDUP_WINDOW_SECS] {
+                list.ingest(heard(SKIMMER, NOW + at), LIMITS);
+                assert_eq!(list[0].comment, "UP 2", "{at}");
+            }
+            let mut late = heard(SKIMMER, NOW + DEDUP_WINDOW_SECS + 1);
+            if empty_comment {
+                late.comment.clear();
+            }
+            let expected = late.comment.clone();
+            assert_eq!(list.ingest(late, LIMITS), SpotIngest::Merged);
+            assert_eq!(list[0].comment, expected);
+            assert_eq!(list[0].spotter, "DK1TST-#");
+
+            // Nowe zgłoszenie człowieka otwiera ochronę od nowa.
+            list.ingest(heard(SPLIT_BY_A_HUMAN, NOW + 1000), LIMITS);
+            list.ingest(heard(SKIMMER, NOW + 1800), LIMITS);
+            assert_eq!(list[0].comment, "UP 2");
+        }
+    }
+
+    /// `1B.1`: między ludźmi wygrywa nowsze zgłoszenie, także gdy starsze dotrze później albo
+    /// między nimi był skimmer.
+    #[test]
+    fn the_newest_comment_of_a_human_wins() {
+        let second = "DX de K9TST: 14025.0 K0TST UP 5 1416Z";
+        let mut list = SpotAggregator::new();
+        list.ingest(heard(SPLIT_BY_A_HUMAN, NOW), LIMITS);
+        list.ingest(heard(SKIMMER, NOW + 300), LIMITS);
+        list.ingest(heard(second, NOW + 100), LIMITS);
+        assert_eq!((&*list[0].comment, &*list[0].spotter), ("UP 5", "K9TST"));
+        assert_eq!(list[0].received_at, NOW + 300, "the entry is not older");
+        list.ingest(heard(SPLIT_BY_A_HUMAN, NOW + 50), LIMITS);
+        assert_eq!((&*list[0].comment, &*list[0].spotter), ("UP 5", "K9TST"));
+        list.ingest(heard(SPLIT_BY_A_HUMAN, NOW + 400), LIMITS);
+        assert_eq!((&*list[0].comment, &*list[0].spotter), ("UP 2", "W0TST"));
+        // Człowiek bez komentarza nie kasuje splitu, a ochrona liczy się od jego zgłoszenia.
+        let mut silent = heard(second, NOW + 1000);
+        silent.comment.clear();
+        list.ingest(silent, LIMITS);
+        assert_eq!((&*list[0].comment, &*list[0].spotter), ("UP 2", "K9TST"));
+        list.ingest(heard(SKIMMER, NOW + 1800), LIMITS);
+        assert_eq!((&*list[0].comment, &*list[0].spotter), ("UP 2", "K9TST"));
+    }
+
+    /// `1B.1`: pusty komentarz człowieka nie blokuje komentarza skimmera, a tekst skimmera nie
+    /// staje się przez to komentarzem człowieka.
+    #[test]
+    fn an_empty_comment_of_a_human_does_not_block_the_skimmer() {
+        let human = |at| {
+            let mut spot = heard(SPLIT_BY_A_HUMAN, at);
+            spot.comment.clear();
+            spot
+        };
+        let faster = "DX de DK2TST-#: 14025.1 K0TST CW 9 dB 30 WPM CQ 1416Z";
+        let mut list = SpotAggregator::new();
+        list.ingest(human(NOW), LIMITS);
+        list.ingest(heard(SKIMMER, NOW + 10), LIMITS);
+        assert!(list[0].comment.contains("22 WPM"), "{}", list[0].comment);
+        assert_eq!(list[0].spotter, "DK1TST-#");
+        list.ingest(human(NOW + 20), LIMITS);
+        list.ingest(heard(faster, NOW + 30), LIMITS);
+        assert!(list[0].comment.contains("30 WPM"), "{}", list[0].comment);
+        assert!(!list[0].is_skimmer);
+    }
+
+    /// `1B.1`: spot człowieka odświeżony przez skimmer nie jest „spotem RBN” i nie odpada, gdy
+    /// skimmery przepełnią swój limit; same skimmery nadal mają limit.
+    #[test]
+    fn a_human_spot_refreshed_by_rbn_does_not_count_towards_the_rbn_cap() {
+        let mut list = SpotAggregator::new();
+        list.ingest(heard(SPLIT_BY_A_HUMAN, NOW), LIMITS);
+        list.ingest(heard(SKIMMER, NOW + 1), LIMITS);
+        assert_eq!(list[0].origin.source, SpotSource::Rbn);
+        for n in 0..400 {
+            let mut skimmed = spot(SpotSource::Rbn, &format!("K{n}R"), 7_010.0, NOW + 2);
+            skimmed.is_skimmer = true;
+            list.ingest(skimmed, LIMITS);
+        }
+        let kept = list.iter().find(|spot| spot.dx_call == "K0TST");
+        assert_eq!(kept.expect("the human spot").comment, "UP 2");
+        assert_eq!(list.iter().filter(|spot| spot.is_skimmer).count(), 300);
+        assert_eq!(list.len(), 301);
+    }
+
     /// `1B`: zgłoszenie człowieka i skimmerów to jeden wpis człowieka z danymi RBN, niezależnie
     /// od kolejności; człowiek nie jest liczony jako skimmer.
     #[test]
@@ -1188,10 +1401,9 @@ mod tests {
                 );
             }
             for n in 0..(MAX_RBN_SPOTS + 200) {
-                list.ingest(
-                    spot(SpotSource::Rbn, &format!("K{n}R"), 7_010.0, NOW),
-                    limits,
-                );
+                let mut heard = spot(SpotSource::Rbn, &format!("K{n}R"), 7_010.0, NOW);
+                heard.is_skimmer = true;
+                list.ingest(heard, limits);
             }
             assert_eq!(list.count_of(SpotSource::Rbn), rbn_cap, "{max_spots}");
             assert_eq!(list.count_of(SpotSource::Telnet), humans, "{max_spots}");

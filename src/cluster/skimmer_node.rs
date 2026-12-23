@@ -5,7 +5,8 @@
 //!
 //! Każde oprogramowanie węzła ma inne polecenie, więc przed wysłaniem trzeba je znać: wybiera
 //! je operator albo (`Auto`) rozpoznaje [`SkimmerControl`] z linii powitalnych węzła. Gdy
-//! rozpoznanie się nie uda, nic nie jest wysyłane, a operator dostaje prośbę o wybór.
+//! rozpoznanie się nie uda, nic nie jest wysyłane, a operator dostaje prośbę o wybór. Węzeł
+//! AR Cluster nie dostaje żadnego polecenia: operator ustawia tam spoty skimmerów sam.
 //!
 //! Moduł jest czysty: bez sieci i zegara; zwraca działanie ([`SkimmerAction`]), które wykonuje
 //! wywołujący.
@@ -34,20 +35,21 @@ impl NodeSoftware {
         }
     }
 
-    /// Polecenie włączające spoty skimmerów.
-    pub const fn enable_command(self) -> &'static str {
+    /// Polecenie włączające spoty skimmerów; `None` dla AR Cluster, gdzie każde polecenie
+    /// zmieniałoby filtr spotów zapisany przez operatora na węźle.
+    pub const fn enable_command(self) -> Option<&'static str> {
         match self {
-            Self::DxSpider | Self::CcCluster => "SET/SKIMMER",
-            Self::ArCluster => "SET DX FILTER",
+            Self::DxSpider | Self::CcCluster => Some("SET/SKIMMER"),
+            Self::ArCluster => None,
         }
     }
 
-    /// Polecenie wyłączające spoty skimmerów.
-    pub const fn disable_command(self) -> &'static str {
+    /// Polecenie wyłączające spoty skimmerów; `None` jak w [`Self::enable_command`].
+    pub const fn disable_command(self) -> Option<&'static str> {
         match self {
-            Self::DxSpider => "UNSET/SKIMMER",
-            Self::CcCluster => "SET/NOSKIMMER",
-            Self::ArCluster => "SET DX FILTER NOT SKIMMER",
+            Self::DxSpider => Some("UNSET/SKIMMER"),
+            Self::CcCluster => Some("SET/NOSKIMMER"),
+            Self::ArCluster => None,
         }
     }
 
@@ -94,6 +96,8 @@ pub enum SkimmerAction {
     Send(&'static str),
     /// Nie rozpoznano oprogramowania węzła: poproś operatora o wybór stylu.
     AskForStyle,
+    /// Węzeł AR Cluster: poproś operatora o ustawienie własnego filtra na węźle.
+    AskForNodeFilter,
 }
 
 /// Jedno połączenie z węzłem.
@@ -112,6 +116,8 @@ struct Session {
     /// Oprogramowanie, dla którego wysłano polecenie włączające w tym połączeniu.
     enabled_for: Option<NodeSoftware>,
     asked: bool,
+    /// Operator dostał już w tym połączeniu prośbę o własny filtr na węźle AR Cluster.
+    asked_for_filter: bool,
 }
 
 /// Uzgadnia ustawienie operatora ze stanem węzła: decyduje, kiedy i jakie polecenie wysłać.
@@ -233,24 +239,32 @@ impl SkimmerControl {
         if !(0..WELCOME_TIMEOUT_SECS).contains(&(now - session.started_at)) {
             session.welcome_over = true;
         }
+        let chosen = style.software();
+        if chosen == Some(NodeSoftware::ArCluster) {
+            // Także polecenie wyłączające dla poprzednio wybranego stylu.
+            session.enabled_for = None;
+        }
         if !enabled {
             session.asked = false;
-            return session
-                .enabled_for
-                .take()
-                .map(|software| SkimmerAction::Send(software.disable_command()));
+            let command = session.enabled_for.take()?.disable_command()?;
+            return Some(SkimmerAction::Send(command));
         }
-        let ready = session.welcome_over || (session.logged_in && style.software().is_some());
+        let ready = session.welcome_over || (session.logged_in && chosen.is_some());
         if !ready {
             return None;
         }
-        let Some(software) = style.software().or_else(|| session.detected()) else {
+        let Some(software) = chosen.or_else(|| session.detected()) else {
             let ask = !session.asked;
             session.asked = true;
             return ask.then_some(SkimmerAction::AskForStyle);
         };
+        let Some(command) = software.enable_command() else {
+            session.enabled_for = None;
+            let ask = !std::mem::replace(&mut session.asked_for_filter, true);
+            return ask.then_some(SkimmerAction::AskForNodeFilter);
+        };
         (session.enabled_for.replace(software) != Some(software))
-            .then_some(SkimmerAction::Send(software.enable_command()))
+            .then_some(SkimmerAction::Send(command))
     }
 }
 
@@ -300,7 +314,6 @@ mod tests {
         for (fixture, enable, disable) in [
             (DX_SPIDER, "SET/SKIMMER", "UNSET/SKIMMER"),
             (CC_CLUSTER, "SET/SKIMMER", "SET/NOSKIMMER"),
-            (AR_CLUSTER, "SET DX FILTER", "SET DX FILTER NOT SKIMMER"),
         ] {
             let mut control = connected(&banner(fixture));
             assert_eq!(
@@ -320,17 +333,59 @@ mod tests {
     /// i pierwszy spot.
     #[test]
     fn auto_works_without_a_prompt_line() {
-        for (fixture, enable) in [(DX_SPIDER, "SET/SKIMMER"), (AR_CLUSTER, "SET DX FILTER")] {
+        for (fixture, action) in [
+            (DX_SPIDER, SkimmerAction::Send("SET/SKIMMER")),
+            (AR_CLUSTER, SkimmerAction::AskForNodeFilter),
+        ] {
             let mut lines = banner(fixture);
             assert!(lines.pop().unwrap().ends_with('>'));
             let mut control = connected(&lines);
             assert_eq!(control.poll(true, Auto, NOW + 1), None, "still greeting");
             control.line("DX de W0TST: 14025.0 K0TST CQ 1415Z");
-            assert_eq!(
-                control.poll(true, Auto, NOW + 2),
-                Some(SkimmerAction::Send(enable))
-            );
+            assert_eq!(control.poll(true, Auto, NOW + 2), Some(action));
         }
+    }
+
+    /// `1B.1`: AR Cluster (rozpoznany i wybrany ręcznie) nie dostaje żadnego polecenia — każde
+    /// zmieniałoby filtr zapisany przez operatora; prośba o własny filtr pada raz na połączenie.
+    #[test]
+    fn an_ar_cluster_node_gets_no_command_and_the_operator_is_told_once_per_connection() {
+        for style in [Auto, SkimmerCommandStyle::ArCluster] {
+            let mut control = connected(&banner(AR_CLUSTER));
+            for start in [NOW, NOW + 5000] {
+                assert_eq!(
+                    control.poll(true, style, start + 1),
+                    Some(SkimmerAction::AskForNodeFilter),
+                    "{style:?}"
+                );
+                for (later, enabled) in [(2, true), (3, false), (4, false), (5, true), (60, true)] {
+                    assert_eq!(control.poll(enabled, style, start + later), None);
+                }
+                control.disconnected();
+                control.connected(NOW + 5000);
+                for line in banner(AR_CLUSTER) {
+                    control.line(&line);
+                }
+            }
+        }
+    }
+
+    /// `1B.1`: po ręcznej zmianie stylu na AR Cluster węzeł nie dostaje też polecenia
+    /// wyłączającego dla poprzedniego stylu.
+    #[test]
+    fn switching_the_style_to_ar_cluster_ends_the_commands() {
+        use SkimmerCommandStyle::{ArCluster, DxSpider};
+        let send = Some(SkimmerAction::Send("SET/SKIMMER"));
+        let mut control = connected(&banner(UNKNOWN));
+        assert_eq!(control.poll(true, DxSpider, NOW + 30), send);
+        assert_eq!(control.poll(false, ArCluster, NOW + 31), None);
+        assert_eq!(control.poll(true, DxSpider, NOW + 32), send);
+        assert_eq!(
+            control.poll(true, ArCluster, NOW + 33),
+            Some(SkimmerAction::AskForNodeFilter)
+        );
+        assert_eq!(control.poll(false, ArCluster, NOW + 34), None);
+        assert_eq!(control.poll(false, DxSpider, NOW + 35), None);
     }
 
     #[test]
@@ -374,7 +429,7 @@ mod tests {
         control.line("SP0TST de W0TST 23-Dec-2026 1200Z arc6>");
         assert_eq!(
             control.poll(true, Auto, NOW + 1),
-            Some(SkimmerAction::Send("SET DX FILTER"))
+            Some(SkimmerAction::AskForNodeFilter)
         );
     }
 
@@ -398,10 +453,19 @@ mod tests {
     /// czasu powitania.
     #[test]
     fn a_chosen_style_is_sent_after_the_login() {
-        for (style, enable) in [
-            (SkimmerCommandStyle::DxSpider, "SET/SKIMMER"),
-            (SkimmerCommandStyle::CcCluster, "SET/SKIMMER"),
-            (SkimmerCommandStyle::ArCluster, "SET DX FILTER"),
+        for (style, action) in [
+            (
+                SkimmerCommandStyle::DxSpider,
+                SkimmerAction::Send("SET/SKIMMER"),
+            ),
+            (
+                SkimmerCommandStyle::CcCluster,
+                SkimmerAction::Send("SET/SKIMMER"),
+            ),
+            (
+                SkimmerCommandStyle::ArCluster,
+                SkimmerAction::AskForNodeFilter,
+            ),
         ] {
             let mut control = connected(&["Please enter your call:".to_string()]);
             assert_eq!(
@@ -410,7 +474,7 @@ mod tests {
                 "not logged in yet"
             );
             control.line("DX de W0TST: 14025.0 K0TST CQ 1415Z");
-            let send = Some(SkimmerAction::Send(enable));
+            let send = Some(action);
             assert_eq!(control.poll(true, style, NOW + 2), send);
 
             let mut silent = connected(&[]);
@@ -454,7 +518,8 @@ mod tests {
     #[test]
     fn the_commands_are_single_telnet_lines() {
         for software in NodeSoftware::ALL {
-            for command in [software.enable_command(), software.disable_command()] {
+            let commands = [software.enable_command(), software.disable_command()];
+            for command in commands.into_iter().flatten() {
                 assert!(!command.chars().any(char::is_control), "{command:?}");
                 assert_eq!(
                     crate::cluster::telnet::telnet_line(command),

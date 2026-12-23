@@ -14530,15 +14530,15 @@ fn v160_a_new_connection_gets_the_rbn_command_after_the_login() {
     use crate::cluster::telnet::ClusterEvent;
     let mut app = qso_form_test_app();
     app.config.cluster_spots.rbn_skimmer_spots = true;
-    app.config.cluster_spots.rbn_node_software = SkimmerCommandStyle::ArCluster;
+    app.config.cluster_spots.rbn_node_software = SkimmerCommandStyle::CcCluster;
     let mut node = V160Node::connect(&mut app, &["Please enter your call:"]);
     assert_eq!(node.sent(), Vec::<String>::new(), "not logged in yet");
-    let prompt = "SP0TST de W0TST 23-Dec-2026 1200Z arc6>".to_string();
+    let prompt = "SP0TST de W0TST 23-Dec-2026 1200Z CCC >".to_string();
     node.events
         .send(ClusterEvent::RawLine(prompt.clone()))
         .unwrap();
     app.poll_cluster_events();
-    assert_eq!(node.sent(), ["SET DX FILTER"]);
+    assert_eq!(node.sent(), ["SET/SKIMMER"]);
 
     node.events
         .send(ClusterEvent::Disconnected("lost".to_string()))
@@ -14553,12 +14553,89 @@ fn v160_a_new_connection_gets_the_rbn_command_after_the_login() {
         .unwrap();
     node.events.send(ClusterEvent::RawLine(prompt)).unwrap();
     app.poll_cluster_events();
-    assert_eq!(node.sent(), ["SET DX FILTER"], "again after a reconnection");
+    assert_eq!(node.sent(), ["SET/SKIMMER"], "again after a reconnection");
 
     app.disconnect_dx_cluster();
     app.config.cluster_spots.rbn_skimmer_spots = false;
     app.apply_cluster_spot_settings(jiff::Timestamp::now().as_second());
     assert_eq!(node.sent(), Vec::<String>::new(), "no node, no command");
+}
+
+/// `1B.1`: węzeł AR Cluster (rozpoznany albo wybrany) nie dostaje żadnego polecenia przy
+/// włączeniu, wyłączeniu i ponownym połączeniu; operator raz na połączenie widzi prośbę o własny
+/// filtr. Spoty skimmerów z tego węzła są przyjmowane jak dotąd.
+#[test]
+fn v160_an_ar_cluster_node_gets_no_rbn_command_and_the_operator_sets_the_filter() {
+    use crate::cluster::skimmer_node::SkimmerCommandStyle;
+    use crate::cluster::telnet::ClusterEvent;
+    use crate::core::i18n::{Language, key, tr};
+    const PROMPT: &str = "SP0TST de W0TST 23-Dec-2026 1200Z arc6>";
+    for (style, lang) in [SkimmerCommandStyle::Auto, SkimmerCommandStyle::ArCluster]
+        .into_iter()
+        .flat_map(|style| Language::ALL.into_iter().map(move |lang| (style, lang)))
+    {
+        let mut app = qso_form_test_app();
+        app.gui.appearance.language = lang;
+        app.config.cluster_spots.rbn_node_software = style;
+        let message = tr(key::CLUSTER_RBN_NODE_FILTER, lang);
+        let mut node = V160Node::connect(&mut app, &[PROMPT]);
+        let shown = |app: &SpLogApp| {
+            let toasts = app.gui.chrome.toasts.iter();
+            toasts.filter(|toast| toast.message == message).count()
+        };
+        assert_eq!(shown(&app), 0, "the option is off");
+        let now = jiff::Timestamp::now().as_second();
+        for enabled in [true, false, true] {
+            app.config.cluster_spots.rbn_skimmer_spots = enabled;
+            app.apply_cluster_spot_settings(now);
+            app.poll_cluster_events();
+            assert_eq!(node.sent(), Vec::<String>::new(), "{style:?} {enabled}");
+            assert_eq!(shown(&app), 1, "once per connection");
+        }
+        assert_eq!(app.cluster.status_text, message);
+        node.spot("DX de DL0TST-#: 14025.1 K0TST CW 12 dB 22 WPM CQ 1415Z");
+        app.poll_cluster_events();
+        assert!(app.cluster.spots[0].rbn.is_some());
+
+        app.gui.chrome.toasts = crate::gui::state::ToastQueue::default();
+        node.events
+            .send(ClusterEvent::Disconnected("lost".to_string()))
+            .unwrap();
+        app.poll_cluster_events();
+        node.events
+            .send(ClusterEvent::Connected {
+                addr: "node.test:7300".to_string(),
+                login: "SP0TST".to_string(),
+            })
+            .unwrap();
+        node.events
+            .send(ClusterEvent::RawLine(PROMPT.to_string()))
+            .unwrap();
+        app.poll_cluster_events();
+        app.poll_cluster_events();
+        assert_eq!(shown(&app), 1, "again after a reconnection");
+        assert_eq!(node.sent(), Vec::<String>::new());
+    }
+}
+
+/// `1B.1`: skimmer, który zgłosił stację po człowieku, nie gubi jego `UP 2`: kliknięcie spotu
+/// nadal ustawia split.
+#[tokio::test]
+async fn v160_a_spot_refreshed_by_a_skimmer_still_sets_the_split() {
+    let mut app = qso_form_test_app();
+    app.config.cluster_spots.tune_sets_split = true;
+    v160_rbn_line(&mut app, "DX de W0TST: 14025.0 K0TST UP 2 1415Z");
+    v160_rbn_line(
+        &mut app,
+        "DX de DL0TST-#: 14025.0 K0TST CW 12 dB 22 WPM CQ 1416Z",
+    );
+    assert_eq!(app.cluster.spots.len(), 1);
+    let spot = app.cluster.spots[0].clone();
+    assert!(spot.rbn.is_some(), "the skimmer data is there too");
+    app.tune_to_cluster_spot(&spot);
+    assert!(app.cat.rig_state.split_enabled);
+    assert!(app.cat.vfo_split);
+    assert_eq!(app.entry.callsign, "K0TST");
 }
 
 /// `1B`: nierozpoznany węzeł nie dostaje żadnego polecenia, a operator widzi prośbę o wybór

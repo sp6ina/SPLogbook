@@ -604,13 +604,21 @@ impl SpLogApp {
             }
             Some(SkimmerAction::AskForStyle) => {
                 log::warn!("DX cluster node software not recognised, no skimmer command sent");
-                let message = tr(key::CLUSTER_RBN_UNKNOWN_NODE, lang);
-                self.cluster.status_text = message.to_string();
-                self.gui
-                    .chrome
-                    .push_status_toast(crate::gui::state::ToastSeverity::Warning, message);
+                self.tell_about_skimmers(tr(key::CLUSTER_RBN_UNKNOWN_NODE, lang));
+            }
+            Some(SkimmerAction::AskForNodeFilter) => {
+                log::info!("AR Cluster node: skimmer spots are left to the operator's filter");
+                self.tell_about_skimmers(tr(key::CLUSTER_RBN_NODE_FILTER, lang));
             }
         }
+    }
+
+    /// Komunikat o spotach skimmerów, który wymaga działania operatora (status i toast).
+    fn tell_about_skimmers(&mut self, message: &str) {
+        self.cluster.status_text = message.to_string();
+        self.gui
+            .chrome
+            .push_status_toast(crate::gui::state::ToastSeverity::Warning, message);
     }
 
     /// Odbiór asynchronicznych danych korespondenta z Callbook / HamQTH / Callook / QRZ
