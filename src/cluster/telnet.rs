@@ -36,6 +36,10 @@ pub struct DxSpot {
     /// częścią formatu spotu (REST, zapis), stąd `serde(skip)`.
     #[serde(skip)]
     pub award: Option<crate::cluster::award_spots::SpotAward>,
+    /// Źródło spotu i informacja o scaleniu zgłoszeń z wielu źródeł (agregator spotów).
+    /// Nie jest częścią formatu spotu (REST, zapis), stąd `serde(skip)`.
+    #[serde(skip)]
+    pub origin: crate::cluster::aggregator::SpotOrigin,
 }
 
 #[derive(Debug, Clone)]
@@ -447,9 +451,14 @@ fn sh_dx_regex() -> &'static Regex {
 }
 
 /// Parsuje pojedynczą linię spotu DX Cluster na `DxSpot`. Zwraca `None` dla linii,
-/// które nie są spotami (powitania, informacje serwera, pusta linia itd.).
+/// które nie są spotami (powitania, informacje serwera, pusta linia itd.) oraz dla spotu
+/// z częstotliwością nieskończoną, `NaN` albo spoza zakresu pasm amatorskich (`F-LOW-10`).
+///
+/// Sekwencje ANSI (np. kolory węzła) i znaki sterujące znikają przed dopasowaniem, więc nie
+/// trafiają do pól spotu, interfejsu ani JSON API.
 pub fn parse_dx_spot(line: &str) -> Option<DxSpot> {
-    let trimmed = line.trim();
+    let clean = crate::cluster::aggregator::strip_control_sequences(line);
+    let trimmed = clean.trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -475,7 +484,10 @@ pub fn parse_dx_spot(line: &str) -> Option<DxSpot> {
         )
     };
 
-    let frequency_khz: f64 = freq_str.parse().unwrap_or(0.0);
+    let frequency_khz: f64 = freq_str.parse().ok()?;
+    if !crate::cluster::aggregator::is_valid_spot_frequency(frequency_khz) {
+        return None;
+    }
     let band = band_for_freq_khz(frequency_khz);
 
     let comment_upper = comment.to_uppercase();
@@ -497,6 +509,9 @@ pub fn parse_dx_spot(line: &str) -> Option<DxSpot> {
         received_at: jiff::Timestamp::now().as_second(),
         coords: None,
         award: None,
+        origin: crate::cluster::aggregator::SpotOrigin::new(
+            crate::cluster::aggregator::SpotSource::Telnet,
+        ),
     })
 }
 
@@ -578,6 +593,42 @@ mod tests {
         assert_eq!(band_for_freq_khz(14350.0), "20m");
         assert_eq!(band_for_freq_khz(10_489_500.0), "3cm");
         assert_eq!(band_for_freq_khz(0.0), "OTHER");
+    }
+
+    /// `F-LOW-10`: częstotliwość `INFINITY` / `NaN` / spoza zakresu nie daje spotu, a ANSI
+    /// i znaki sterujące nie trafiają do pól spotu.
+    #[test]
+    fn f_low_10_invalid_frequencies_and_ansi_never_reach_a_spot() {
+        let infinite = format!("DX de SP7PKA: {} K1ABC CW 1415Z", "9".repeat(400));
+        assert!("9".repeat(400).parse::<f64>().unwrap().is_infinite());
+        for line in [
+            infinite.as_str(),
+            "DX de SP7PKA: 0.0 K1ABC CW 1415Z",
+            "DX de SP7PKA: 99.9 K1ABC CW 1415Z",
+            "DX de SP7PKA: 300000000.1 K1ABC CW 1415Z",
+            "DX de SP7PKA: 1.2.3 K1ABC CW 1415Z",
+            "DX de SP7PKA: . K1ABC CW 1415Z",
+            " 0.0  JA1ABC      29-Sep-2026 1420Z  FT8 -10 dB      <SP6INA>",
+        ] {
+            assert_eq!(parse_dx_spot(line), None, "{line}");
+        }
+
+        let colored = "\u{1b}[1;33mDX de SP7PKA:\u{1b}[0m 14025.0 K1ABC \u{1b}[31mCQ\u{1b}]0;x\u{7} UP\u{9b}2J\u{1}\u{1b}[0m 1415Z";
+        let spot = parse_dx_spot(colored).expect("colored spot");
+        assert_eq!(spot.spotter, "SP7PKA");
+        assert_eq!(spot.dx_call, "K1ABC");
+        assert_eq!(spot.frequency_khz, 14_025.0);
+        assert_eq!(spot.comment, "CQ UP");
+        assert_eq!(spot.time_utc, "1415");
+        assert_eq!(
+            spot.origin.source,
+            crate::cluster::aggregator::SpotSource::Telnet
+        );
+        let json = serde_json::to_string(&spot).unwrap();
+        assert!(
+            !json.contains("\\u001b") && !json.contains("null"),
+            "{json}"
+        );
     }
 
     /// `10B.1h` (`F-MED-19`): pola spotu nie dopisują poleceń do DX Clustera.

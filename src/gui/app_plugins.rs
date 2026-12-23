@@ -308,11 +308,15 @@ impl SpLogApp {
 
     /// Wstawia lokalny spot DX (akcja `spot`). Kanał wysyłki telnetowej klastra
     /// nie jest dostępny dla pluginów, więc spot pojawia się w panelu klastra.
+    ///
+    /// Spot przechodzi przez agregator spotów (`F-LOW-10`): częstotliwość `NaN` /
+    /// `INFINITY` / spoza zakresu jest odrzucana, tekst traci ANSI i znaki sterujące,
+    /// a spoty lokalne mają własny limit, więc wtyczka nie powiększa listy bez końca.
     pub(crate) fn publish_local_spot(&mut self, dx_call: &str, freq_khz: f64, comment: &str) {
         let band_str = crate::core::bandplan::get_band_by_freq((freq_khz * 1000.0) as u64)
             .map_or_else(|| "HF".to_string(), |b| b.name.to_string());
         let is_ft8 = comment.to_uppercase().contains("FT8");
-        let mut spot = crate::cluster::telnet::DxSpot {
+        let spot = crate::cluster::telnet::DxSpot {
             frequency_khz: freq_khz,
             dx_call: dx_call.to_string(),
             spotter: self.config.station.callsign.clone(),
@@ -324,14 +328,19 @@ impl SpLogApp {
             received_at: jiff::Timestamp::now().as_second(),
             coords: None,
             award: None,
+            origin: crate::cluster::aggregator::SpotOrigin::new(
+                crate::cluster::aggregator::SpotSource::Local,
+            ),
         };
-        self.locate_spot(&mut spot);
-        self.cluster.spots.insert(0, spot);
-        self.cluster.spots_changed();
+        if !self.ingest_spot(spot).is_accepted() {
+            return;
+        }
+        let spot = &self.cluster.spots[0];
+        let (dx_call, freq_khz) = (spot.dx_call.clone(), spot.frequency_khz);
         self.gui.chrome.push_status_toast(
             crate::gui::state::ToastSeverity::Info,
             crate::core::i18n::Msg::new(crate::core::i18n::key::PLUGINS_LOCAL_SPOT)
-                .arg("call", dx_call)
+                .arg("call", &dx_call)
                 .arg("freq", format!("{freq_khz:.1}"))
                 .text(self.gui.appearance.language),
         );

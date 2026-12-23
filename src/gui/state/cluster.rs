@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
-use crate::cluster::telnet::{ClusterEvent, DxSpot};
+use crate::cluster::aggregator::SpotAggregator;
+use crate::cluster::telnet::ClusterEvent;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,11 +50,11 @@ impl SpotBadgeKind {
 }
 
 pub struct ClusterState {
-    pub spots: Vec<DxSpot>,
-    /// Wersja listy `spots` (`10B.1b`, `B-14`): rośnie przy każdej mutacji listy
-    /// ([`Self::spots_changed`]); indeks pasków panoramy przebudowuje się po jej zmianie
-    /// zamiast zgadywać zmianę z odcisku długości i skrajnych spotów.
-    pub spots_version: u64,
+    /// Spoty ze wszystkich źródeł (agregator `v1.6.0` #1): odczyt jak z `[DxSpot]`, a każda
+    /// zmiana przez agregator, który pilnuje limitów i podnosi wersję listy
+    /// (`spots.version()`, `10B.1b`, `B-14`) — po jej zmianie przebudowuje się indeks pasków
+    /// panoramy.
+    pub spots: SpotAggregator,
     pub badge_cache: HashMap<String, SpotBadgeKind>,
     pub connected: bool,
     pub connecting: bool,
@@ -78,19 +79,10 @@ pub struct ClusterState {
     pub award_last_error: Option<(crate::cluster::award_spots::AwardProgram, String)>,
 }
 
-impl ClusterState {
-    /// Zgłasza mutację listy `spots` (wstawienie, odświeżenie, usunięcie, przycięcie,
-    /// wyczyszczenie) — `B-14`.
-    pub fn spots_changed(&mut self) {
-        self.spots_version = self.spots_version.wrapping_add(1);
-    }
-}
-
 impl Default for ClusterState {
     fn default() -> Self {
         Self {
-            spots: Vec::new(),
-            spots_version: 0,
+            spots: SpotAggregator::new(),
             badge_cache: HashMap::new(),
             connected: false,
             connecting: false,
@@ -123,6 +115,7 @@ mod tests {
     fn cluster_state_default() {
         let state = ClusterState::default();
         assert_eq!(state.spots.len(), 0);
+        assert_eq!(state.spots.version(), 0);
         assert!(state.badge_cache.is_empty());
         assert!(!state.connected);
         assert!(!state.connecting);

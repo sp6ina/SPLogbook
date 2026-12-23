@@ -6165,6 +6165,9 @@ fn s9_spot(call: &str, frequency_khz: f64, comment: &str) -> crate::cluster::tel
         received_at: jiff::Timestamp::now().as_second(),
         coords: None,
         award: None,
+        origin: crate::cluster::aggregator::SpotOrigin::new(
+            crate::cluster::aggregator::SpotSource::Telnet,
+        ),
     }
 }
 
@@ -6183,6 +6186,7 @@ fn f08_award_spot(
         program,
         reference: reference.to_string(),
     });
+    spot.origin = crate::cluster::aggregator::SpotOrigin::new(program.source());
     spot
 }
 
@@ -6195,11 +6199,11 @@ async fn f08_spot_click_fills_the_counterpart_refs_and_never_touches_my_refs() {
     let (_dir, mut app) = s7_app();
     app.entry.my_refs.pota = "PL-0100".to_string();
     app.entry.my_refs.sota = "SP/BZ-010".to_string();
-    app.cluster.spots = vec![
+    app.cluster.spots.replace_all(vec![
         f08_award_spot("K0TST", 14_062.0, AwardProgram::Pota, "US-0001"),
         f08_award_spot("W7TST/P", 14_063.0, AwardProgram::Sota, "W7O/CN-001"),
         s9_spot("SP9ABC", 14_025.0, "CQ"),
-    ];
+    ]);
     let spots = app.cluster.spots.clone();
     let labels: Vec<String> = spots
         .iter()
@@ -6397,11 +6401,13 @@ fn s9_respot_refreshes_the_existing_spot() {
 fn s9_spot_retention_follows_the_settings() {
     let (_dir, mut app) = s7_app();
     let now = 2_000_000_000;
+    let mut spots = Vec::new();
     for minutes in [1, 10, 30] {
         let mut spot = s9_spot(&format!("SP{minutes}A"), 14_025.0, "");
         spot.received_at = now - minutes * 60;
-        app.cluster.spots.push(spot);
+        spots.push(spot);
     }
+    app.cluster.spots.replace_all(spots);
     app.config.cluster_spots.max_age_minutes = 15;
     app.prune_cluster_spots(now);
     assert_eq!(app.cluster.spots.len(), 2);
@@ -10928,12 +10934,12 @@ fn bandmap_three_pane_app() -> Box<SpLogApp> {
         ],
     };
     app.cat.rig_state.frequency_hz = 14_025_000;
-    app.cluster.spots = vec![
+    app.cluster.spots.replace_all(vec![
         s9_spot("K1AAA", 14_030.0, "cq"),
         s9_spot("DL2BBB", 7_010.0, "cq"),
         s9_spot("JA3CCC", 21_020.0, "cq"),
         s9_spot("VK4DDD", 28_020.0, "cq"),
-    ];
+    ]);
     app
 }
 
@@ -11005,11 +11011,11 @@ fn v150_bandmap_renders_auto_and_pinned_bands_side_by_side() {
     let _ = bandmap_frame_texts(&mut app);
     let _ = bandmap_frame_texts(&mut app);
     assert_eq!(app.gui.windows.bandmap_spots.rebuilds, rebuilds);
+    // `10B.1b` (`B-14`): każda zmiana listy w agregatorze podnosi jej wersję.
+    let limits = app.spot_limits();
     app.cluster
         .spots
-        .insert(0, s9_spot("SP6NEW", 7_020.0, "new"));
-    // `10B.1b` (`B-14`): każda mutacja listy zgłasza nową wersję (jak kod produkcyjny).
-    app.cluster.spots_changed();
+        .ingest(s9_spot("SP6NEW", 7_020.0, "new"), limits);
     let texts = bandmap_frame_texts(&mut app);
     assert!(texts.contains("SP6NEW"), "a new spot reaches the 40m pane");
     assert_eq!(app.gui.windows.bandmap_spots.rebuilds, rebuilds + 1);
@@ -12458,10 +12464,11 @@ fn b_12_index_load_failure_shows_an_error_with_retry() {
 #[test]
 fn b_14_cluster_table_renders_only_the_visible_rows() {
     let mut app = qso_form_test_app();
-    app.cluster.spots = (0..500)
-        .map(|n| s9_spot(&format!("K{n}AA"), 14_000.0 + f64::from(n) * 0.1, "cq"))
-        .collect();
-    app.cluster.spots_changed();
+    app.cluster.spots.replace_all(
+        (0..500)
+            .map(|n| s9_spot(&format!("K{n}AA"), 14_000.0 + f64::from(n) * 0.1, "cq"))
+            .collect(),
+    );
     let ctx = egui::Context::default();
     let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| {
         crate::gui::cluster_panel::render_cluster_body(app, ui);
@@ -12475,8 +12482,9 @@ fn b_14_cluster_table_renders_only_the_visible_rows() {
 
     // Przewinięcie do końca: ostatni spot jest osiągalny, a kolumny nie skaczą, choć najdłuższy
     // znak (początek listy) nie jest już rysowany.
-    app.cluster.spots[0].dx_call = "VP8/SP6INA/QRP".to_string();
-    app.cluster.spots_changed();
+    let mut spots = app.cluster.spots.to_vec();
+    spots[0].dx_call = "VP8/SP6INA/QRP".to_string();
+    app.cluster.spots.replace_all(spots);
     let column_x = |shapes: &[egui::epaint::ClippedShape], text: &str| -> Option<f32> {
         s17g_text_rects(shapes, text).first().map(egui::Rect::left)
     };
@@ -13329,10 +13337,11 @@ fn f_med_20_in_flight_jobs_are_saved_before_the_upload_starts() {
 /// zamkniętym albo otwartym panelu filtrów; zwraca liczbę wierszy i dolną krawędź ostatniego.
 fn b1i_cluster_rows(height: f32, sidebar: bool) -> (usize, f32, egui::Rect) {
     let mut app = qso_form_test_app();
-    app.cluster.spots = (0..30)
-        .map(|n| s9_spot(&format!("K{n}AA"), 14_000.0 + f64::from(n), "cq"))
-        .collect();
-    app.cluster.spots_changed();
+    app.cluster.spots.replace_all(
+        (0..30)
+            .map(|n| s9_spot(&format!("K{n}AA"), 14_000.0 + f64::from(n), "cq"))
+            .collect(),
+    );
     app.cluster.show_filter_sidebar = sidebar;
     let panel = egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(1000.0, height));
     let ctx = egui::Context::default();
@@ -13378,10 +13387,11 @@ fn b1i_cluster_spot_table_fills_the_panel_height() {
 #[test]
 fn b1i_cluster_window_table_fills_the_window_without_growing_it() {
     let mut app = qso_form_test_app();
-    app.cluster.spots = (0..30)
-        .map(|n| s9_spot(&format!("K{n}AA"), 14_000.0 + f64::from(n), "cq"))
-        .collect();
-    app.cluster.spots_changed();
+    app.cluster.spots.replace_all(
+        (0..30)
+            .map(|n| s9_spot(&format!("K{n}AA"), 14_000.0 + f64::from(n), "cq"))
+            .collect(),
+    );
     app.views.panel_cluster.visible = true;
     app.views.panel_cluster.floating = false;
     app.views.panel_cluster.saved_pos = Some([100.0, 100.0]);
@@ -13420,10 +13430,11 @@ fn b1i_bandmap_shapes(
     app.gui.appearance.language = crate::core::i18n::Language::En;
     app.config.bandmap = crate::core::bandmap_view::BandmapConfig { panes };
     app.cat.rig_state.frequency_hz = 7_074_000;
-    app.cluster.spots = (0..20)
-        .map(|n| s9_spot(&format!("K{n}FT"), 7_074.0, "FT8"))
-        .collect();
-    app.cluster.spots_changed();
+    app.cluster.spots.replace_all(
+        (0..20)
+            .map(|n| s9_spot(&format!("K{n}FT"), 7_074.0, "FT8"))
+            .collect(),
+    );
     let ctx = egui::Context::default();
     let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| {
         crate::gui::bandmap::render_bandmap_content(app, ui);
@@ -13855,6 +13866,7 @@ fn v160_spot(dx_call: &str, frequency_khz: f64, band: &str) -> crate::cluster::t
         received_at: 0,
         coords: None,
         award: None,
+        origin: crate::cluster::aggregator::SpotOrigin::default(),
     }
 }
 
@@ -13971,4 +13983,177 @@ fn v160_a_reading_without_frequency_is_never_logged_and_keeps_the_operator_frequ
     app.apply_active_rx_telemetry(&v160_snapshot(Some(no_slice)));
     assert_eq!(app.entry.band, "15m");
     assert_eq!(app.draft_qso_from_entry().freq, None);
+}
+
+// ==========================================================================================
+// v1.6.0 #1, podbramka 1A: wspólny agregator spotów i utwardzenie spotów (`F-LOW-10`)
+// ==========================================================================================
+
+/// Telnet, API POTA, dekod CQ z WSJT-X i spot wtyczki tej samej stacji dają jeden wpis
+/// z informacją o wszystkich źródłach; dekody Replay i wiadomości inne niż CQ nie są spotami.
+#[tokio::test]
+async fn v160_every_spot_source_feeds_one_deduplicated_list() {
+    use crate::cluster::aggregator::SpotSource;
+    use crate::cluster::award_spots::AwardProgram;
+    use crate::cluster::telnet::ClusterEvent;
+    let (_dir, mut app, _rx) = s8_app();
+    app.solar.band_alert_enabled = false;
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.cluster.event_rx = Some(rx);
+    let start = app.cluster.spots.version();
+
+    tx.send(ClusterEvent::Spot(s9_spot("SP9ABC", 14_075.0, "CQ")))
+        .unwrap();
+    tx.send(ClusterEvent::Spot(f08_award_spot(
+        "SP9ABC",
+        14_075.4,
+        AwardProgram::Pota,
+        "SP-0123",
+    )))
+    .unwrap();
+    app.poll_cluster_events();
+    assert_eq!(app.cluster.spots.len(), 1);
+
+    let mut replay = s8_decode("WSJT-X", "CQ DL1XYZ JO62");
+    replay.is_new = false;
+    s8_feed(
+        &mut app,
+        vec![
+            s8_status("WSJT-X", 14_074_000),
+            WsjtxMessage::Decode(s8_decode("WSJT-X", "CQ SP9ABC JO90")),
+            WsjtxMessage::Decode(replay),
+            WsjtxMessage::Decode(s8_decode("WSJT-X", "SP9ABC DL1XYZ -05")),
+        ],
+    );
+    app.publish_local_spot("SP9ABC", 14_075.2, "via plugin");
+
+    assert_eq!(app.cluster.spots.len(), 1, "one station, one entry");
+    let spot = &app.cluster.spots[0];
+    assert_eq!(
+        spot.origin.sources.iter().collect::<Vec<_>>(),
+        vec![
+            SpotSource::Telnet,
+            SpotSource::Pota,
+            SpotSource::Wsjtx,
+            SpotSource::Local
+        ]
+    );
+    assert_eq!(spot.origin.reports, 4);
+    assert_eq!(spot.origin.source, SpotSource::Local);
+    assert_eq!(spot.comment, "via plugin");
+    assert_eq!(
+        spot.award.as_ref().map(|a| a.reference.as_str()),
+        Some("SP-0123"),
+        "the POTA program survives the later reports"
+    );
+    assert!(app.cluster.spots.version() > start);
+
+    // Dekod CQ innej stacji jest osobnym spotem źródła WSJT-X (dial + przesunięcie audio).
+    s8_feed(
+        &mut app,
+        vec![WsjtxMessage::Decode(s8_decode("WSJT-X", "CQ DL1XYZ JO62"))],
+    );
+    let decode = &app.cluster.spots[0];
+    assert_eq!(decode.dx_call, "DL1XYZ");
+    assert_eq!(decode.frequency_khz, 14_075.5);
+    assert_eq!(decode.band, "20m");
+    assert_eq!(decode.origin.source, SpotSource::Wsjtx);
+    assert!(decode.is_ft8 && decode.is_skimmer);
+    assert_eq!(decode.comment, "FT8 -8 dB CQ DL1XYZ JO62");
+}
+
+/// `F-LOW-10`: spot wtyczki z częstotliwością `NaN` / `INFINITY` / spoza zakresu nie trafia
+/// na listę, tekst traci ANSI, a lista spotów lokalnych ma twardy limit.
+#[test]
+fn f_low_10_plugin_spots_are_validated_and_bounded() {
+    use crate::cluster::aggregator::{MAX_LOCAL_SPOTS, SpotSource};
+    let mut app = qso_form_test_app();
+    for khz in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -7_030.0, 0.0] {
+        app.publish_local_spot("SP1ABC", khz, "x");
+    }
+    assert!(
+        app.cluster.spots.is_empty(),
+        "no invalid frequency is listed"
+    );
+    for n in 0..1000 {
+        app.publish_local_spot(&format!("SP{n}PL"), 7_030.0, "\u{1b}[31mspam\u{1b}[0m\u{7}");
+    }
+    assert_eq!(
+        app.cluster.spots.count_of(SpotSource::Local),
+        MAX_LOCAL_SPOTS
+    );
+    assert_eq!(app.cluster.spots.len(), MAX_LOCAL_SPOTS);
+    assert_eq!(app.cluster.spots[0].dx_call, "SP999PL");
+    assert!(app.cluster.spots.iter().all(|s| s.comment == "spam"));
+}
+
+/// Po przejściu na agregator wersja listy, indeks pasków panoramy i tabela klastra
+/// zmieniają się razem: odświeżenie spotu ze środka listy przebudowuje indeks, klatka bez
+/// zmian go nie przebudowuje, a wyczyszczenie listy opróżnia tabelę.
+#[test]
+fn v160_spot_version_bandmap_index_and_cluster_table_stay_in_step() {
+    use crate::cluster::telnet::ClusterEvent;
+    let mut app = qso_form_test_app();
+    app.solar.band_alert_enabled = false;
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.cluster.event_rx = Some(rx);
+    for n in 0..10 {
+        tx.send(ClusterEvent::Spot(s9_spot(
+            &format!("K{n}AA"),
+            14_000.0 + f64::from(n) * 5.0,
+            "cq",
+        )))
+        .unwrap();
+    }
+    app.poll_cluster_events();
+    assert_eq!(app.cluster.spots.len(), 10);
+    assert_eq!(app.cluster.spots[0].dx_call, "K9AA", "newest first");
+    let index = &mut app.gui.windows.bandmap_spots;
+    assert!(index.refresh(&app.cluster.spots, app.cluster.spots.version()));
+    let version = app.cluster.spots.version();
+
+    tx.send(ClusterEvent::Spot(s9_spot("K3AA", 14_015.5, "up 1")))
+        .unwrap();
+    app.poll_cluster_events();
+    assert_eq!(app.cluster.spots.len(), 10, "a re-spot is merged");
+    assert_eq!(app.cluster.spots[0].dx_call, "K3AA");
+    assert_eq!(app.cluster.spots[0].origin.reports, 2);
+    assert!(app.cluster.spots.version() > version);
+    let index = &mut app.gui.windows.bandmap_spots;
+    assert!(index.refresh(&app.cluster.spots, app.cluster.spots.version()));
+    assert!(!index.refresh(&app.cluster.spots, app.cluster.spots.version()));
+
+    let version = app.cluster.spots.version();
+    app.poll_cluster_events();
+    assert_eq!(
+        app.cluster.spots.version(),
+        version,
+        "an idle frame changes nothing"
+    );
+
+    let ctx = egui::Context::default();
+    let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| {
+        crate::gui::cluster_panel::render_cluster_body(app, ui);
+    };
+    s17g_warm_up(&ctx, &mut app, &mut draw);
+    let shapes = s17g_frame(&ctx, &mut app, Vec::new(), &mut draw);
+    assert!(
+        !s17g_text_rects(&shapes, "14015.5 kHz").is_empty(),
+        "the merged spot is drawn"
+    );
+    assert!(
+        s17g_text_rects(&shapes, "14015.0 kHz").is_empty(),
+        "replaced"
+    );
+
+    app.cluster.spots.clear();
+    assert!(app.cluster.spots.version() > version);
+    s17g_warm_up(&ctx, &mut app, &mut draw);
+    let shapes = s17g_frame(&ctx, &mut app, Vec::new(), &mut draw);
+    assert!(
+        s17g_text_rects(&shapes, "14015.5 kHz").is_empty(),
+        "no rows after clearing"
+    );
+    let index = &mut app.gui.windows.bandmap_spots;
+    assert!(index.refresh(&app.cluster.spots, app.cluster.spots.version()));
 }

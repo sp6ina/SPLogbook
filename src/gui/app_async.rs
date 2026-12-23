@@ -88,7 +88,8 @@ impl SpLogApp {
                         .first()
                         .map(|s| (&s.dx_call, &s.time_utc, s.received_at));
             if changed {
-                (*guard).clone_from(&self.cluster.spots);
+                guard.clear();
+                guard.extend_from_slice(&self.cluster.spots);
             }
         }
     }
@@ -386,102 +387,119 @@ impl SpLogApp {
                         .event_bus
                         .publish(crate::core::events::AppEvent::ClusterStatus { connected: false });
                 }
-                ClusterEvent::Spot(mut spot) => {
-                    self.locate_spot(&mut spot);
-                    // Ponowne zgłoszenie tej samej stacji odświeża spot (wiek, komentarz,
-                    // zgłaszający) zamiast go pomijać — inaczej aktywna stacja znikałaby
-                    // z listy po upływie czasu od pierwszego zgłoszenia.
-                    let previous = self.cluster.spots.iter().position(|s| {
-                        s.dx_call == spot.dx_call
-                            && s.band == spot.band
-                            && (s.frequency_khz - spot.frequency_khz).abs() < 2.0
-                    });
-                    if let Some(index) = previous {
-                        let replaced = self.cluster.spots.remove(index);
-                        // Spot z Telnetu nie gubi tagu POTA/SOTA tej samej aktywacji (F-08).
-                        if spot.award.is_none() {
-                            spot.award = replaced.award;
-                        }
-                        self.show_spot_on_sdr(&spot);
-                        self.cluster.spots.insert(0, spot);
-                        self.cluster.spots_changed();
-                    } else {
-                        let is_atno = if let Some(info) =
-                            self.services.prefix_matcher.lookup(&spot.dx_call)
-                        {
-                            let awards = self
-                                .services
-                                .awards_engine
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            let st = awards.check_status_full(
-                                &spot.dx_call,
-                                &spot.band,
-                                if spot.is_ft8 { "FT8" } else { "CW" },
-                                Some(info.dxcc),
-                                None,
-                                Some(info.cqz),
-                                None,
-                                Some(&info.continent),
-                                None,
-                            );
-                            st.is_new_dxcc
-                        } else {
-                            false
-                        };
-
-                        if is_atno && self.solar.band_alert_enabled {
-                            crate::media::sounds::play_new_dxcc_alert();
-                            self.gui.chrome.push_status_toast(
-                                crate::gui::state::ToastSeverity::Info,
-                                Msg::new(key::CLUSTER_ATNO_ALERT)
-                                    .arg("call", &spot.dx_call)
-                                    .arg("band", &spot.band)
-                                    .arg("freq", format!("{:.1}", spot.frequency_khz))
-                                    .text(self.gui.appearance.language),
-                            );
-                        }
-
-                        self.services
-                            .event_bus
-                            .publish(crate::core::events::AppEvent::DxSpot {
-                                spotter: spot.spotter.clone(),
-                                dx_call: spot.dx_call.clone(),
-                                frequency_khz: spot.frequency_khz,
-                                band: spot.band.clone(),
-                                comment: spot.comment.clone(),
-                                time_utc: spot.time_utc.clone(),
-                                is_ft8: spot.is_ft8,
-                                is_skimmer: spot.is_skimmer,
-                            });
-                        self.show_spot_on_sdr(&spot);
-                        self.cluster.spots.insert(0, spot.clone());
-                        self.cluster.spots_changed();
-                        // Hook pluginów Rhai na nowy spot DX.
-                        self.services.plugin_engine.run_on_dx_spot(
-                            &spot.spotter,
-                            &spot.dx_call,
-                            spot.frequency_khz,
-                            &spot.band,
-                            &spot.comment,
-                            spot.is_ft8,
-                        );
-                        if self.services.plugin_engine.has_hook("on_spot_badge") {
-                            let badge = self.cluster_spot_badge(&spot).id();
-                            self.services.plugin_engine.run_on_spot_badge(
-                                &spot.dx_call,
-                                &spot.band,
-                                spot.frequency_khz,
-                                badge,
-                            );
-                        }
-                    }
-                }
+                ClusterEvent::Spot(spot) => self.accept_cluster_spot(spot),
                 ClusterEvent::RawLine(_) => {}
             }
         }
 
         self.prune_cluster_spots(jiff::Timestamp::now().as_second());
+    }
+
+    /// Limity listy spotów z ustawień spotów.
+    pub(crate) fn spot_limits(&self) -> crate::cluster::aggregator::SpotLimits {
+        crate::cluster::aggregator::SpotLimits {
+            max_spots: self.config.cluster_spots.max_count(),
+            max_age_secs: self.config.cluster_spots.max_age_secs(),
+        }
+    }
+
+    /// Przekazuje spot do agregatora spotów (źródło w `spot.origin.source`): współrzędne
+    /// z bazy prefiksów, walidacja, deduplikacja i limity listy.
+    pub(crate) fn ingest_spot(
+        &mut self,
+        mut spot: crate::cluster::telnet::DxSpot,
+    ) -> crate::cluster::aggregator::SpotIngest {
+        crate::cluster::aggregator::sanitize_spot(&mut spot);
+        self.locate_spot(&mut spot);
+        let limits = self.spot_limits();
+        let outcome = self.cluster.spots.ingest(spot, limits);
+        if let crate::cluster::aggregator::SpotIngest::Rejected(reason) = outcome {
+            log::debug!("Spot rejected: {reason:?}");
+        }
+        outcome
+    }
+
+    /// Spot z DX Clustera albo z API POTA/SOTA. Ponowne zgłoszenie tej samej stacji odświeża
+    /// spot w agregatorze (wiek, komentarz, zgłaszający) bez utraty tagu POTA/SOTA (F-08);
+    /// alarm ATNO i hooki pluginów działają tylko dla nowej stacji.
+    fn accept_cluster_spot(&mut self, spot: crate::cluster::telnet::DxSpot) {
+        use crate::cluster::aggregator::SpotIngest;
+        match self.ingest_spot(spot) {
+            SpotIngest::Rejected(_) => {}
+            SpotIngest::Merged => {
+                let spot = self.cluster.spots[0].clone();
+                self.show_spot_on_sdr(&spot);
+            }
+            SpotIngest::New => {
+                let spot = self.cluster.spots[0].clone();
+                let is_atno = if let Some(info) = self.services.prefix_matcher.lookup(&spot.dx_call)
+                {
+                    let awards = self
+                        .services
+                        .awards_engine
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let st = awards.check_status_full(
+                        &spot.dx_call,
+                        &spot.band,
+                        if spot.is_ft8 { "FT8" } else { "CW" },
+                        Some(info.dxcc),
+                        None,
+                        Some(info.cqz),
+                        None,
+                        Some(&info.continent),
+                        None,
+                    );
+                    st.is_new_dxcc
+                } else {
+                    false
+                };
+
+                if is_atno && self.solar.band_alert_enabled {
+                    crate::media::sounds::play_new_dxcc_alert();
+                    self.gui.chrome.push_status_toast(
+                        crate::gui::state::ToastSeverity::Info,
+                        Msg::new(key::CLUSTER_ATNO_ALERT)
+                            .arg("call", &spot.dx_call)
+                            .arg("band", &spot.band)
+                            .arg("freq", format!("{:.1}", spot.frequency_khz))
+                            .text(self.gui.appearance.language),
+                    );
+                }
+
+                self.services
+                    .event_bus
+                    .publish(crate::core::events::AppEvent::DxSpot {
+                        spotter: spot.spotter.clone(),
+                        dx_call: spot.dx_call.clone(),
+                        frequency_khz: spot.frequency_khz,
+                        band: spot.band.clone(),
+                        comment: spot.comment.clone(),
+                        time_utc: spot.time_utc.clone(),
+                        is_ft8: spot.is_ft8,
+                        is_skimmer: spot.is_skimmer,
+                    });
+                self.show_spot_on_sdr(&spot);
+                // Hook pluginów Rhai na nowy spot DX.
+                self.services.plugin_engine.run_on_dx_spot(
+                    &spot.spotter,
+                    &spot.dx_call,
+                    spot.frequency_khz,
+                    &spot.band,
+                    &spot.comment,
+                    spot.is_ft8,
+                );
+                if self.services.plugin_engine.has_hook("on_spot_badge") {
+                    let badge = self.cluster_spot_badge(&spot).id();
+                    self.services.plugin_engine.run_on_spot_badge(
+                        &spot.dx_call,
+                        &spot.band,
+                        spot.frequency_khz,
+                        badge,
+                    );
+                }
+            }
+        }
     }
 
     /// F-08: uruchamia, zatrzymuje albo przestawia poller spotów POTA/SOTA według ustawień
@@ -532,26 +550,10 @@ impl SpLogApp {
         spots
     }
 
-    /// Usuwa spoty starsze niż limit z ustawień i przycina listę do limitu liczby.
+    /// Usuwa spoty starsze niż limit z ustawień i przycina listę do limitów agregatora.
     pub fn prune_cluster_spots(&mut self, now_ts: i64) {
-        let max_age = self.config.cluster_spots.max_age_secs();
-        let before = self.cluster.spots.len();
-        if self
-            .cluster
-            .spots
-            .iter()
-            .any(|s| now_ts - s.received_at > max_age)
-        {
-            self.cluster
-                .spots
-                .retain(|s| now_ts - s.received_at <= max_age);
-        }
-        self.cluster
-            .spots
-            .truncate(self.config.cluster_spots.max_count());
-        if self.cluster.spots.len() != before {
-            self.cluster.spots_changed();
-        }
+        let limits = self.spot_limits();
+        self.cluster.spots.prune(limits, now_ts);
     }
 
     /// Odbiór asynchronicznych danych korespondenta z Callbook / HamQTH / Callook / QRZ

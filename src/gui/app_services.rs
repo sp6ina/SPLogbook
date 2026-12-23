@@ -24,7 +24,7 @@ impl SpLogApp {
         let cs = self.config.station.callsign.clone();
         let port = self.runtime.rest_api_port;
         let key = self.ensure_rest_api_key();
-        let spots_for_api = Arc::new(Mutex::new(self.cluster.spots.clone()));
+        let spots_for_api = Arc::new(Mutex::new(self.cluster.spots.to_vec()));
         self.runtime.cluster_spots_api = Some(spots_for_api.clone());
         if let Ok(mut shared_rig) = self.cat.shared_state.write() {
             *shared_rig = self.cat.rig_state.clone();

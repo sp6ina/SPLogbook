@@ -525,7 +525,6 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 .clicked()
             {
                 app.cluster.spots.clear();
-                app.cluster.spots_changed();
                 app.clear_sdr_spots();
             }
         });
@@ -1152,6 +1151,7 @@ mod tests {
             is_skimmer: false,
             received_at: 0,
             coords: None,
+            origin: crate::cluster::aggregator::SpotOrigin::default(),
             award: award.map(
                 |(program, reference)| crate::cluster::award_spots::SpotAward {
                     program,

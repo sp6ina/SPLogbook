@@ -162,7 +162,7 @@ pub fn segment_colors(
 
 /// Spoty klastra pogrupowane po paśmie (pozycje w `ClusterState::spots`, rosnąco po
 /// częstotliwości). Przebudowa tylko po zmianie listy spotów — `10B.1b` (`B-14`): po zmianie
-/// monotonicznej wersji `ClusterState::spots_version` (dawny odcisk długości i skrajnych
+/// monotonicznej wersji listy (`SpotAggregator::version`; dawny odcisk długości i skrajnych
 /// spotów nie widział odświeżenia spotu ze środka listy), więc N pasków nie filtruje całej
 /// listy w każdej klatce.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -178,7 +178,7 @@ fn spot_hz(spot: &DxSpot) -> u64 {
 }
 
 impl BandSpotIndex {
-    /// Przebudowuje indeks, gdy wersja listy spotów (`ClusterState::spots_version`) się
+    /// Przebudowuje indeks, gdy wersja listy spotów (`SpotAggregator::version`) się
     /// zmieniła; `true` = przebudowano.
     pub fn refresh(&mut self, spots: &[DxSpot], version: u64) -> bool {
         let stamp = version;
@@ -338,7 +338,7 @@ pub fn render_bandmap_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
     app.gui
         .windows
         .bandmap_spots
-        .refresh(&app.cluster.spots, app.cluster.spots_version);
+        .refresh(&app.cluster.spots, app.cluster.spots.version());
     let lang = app.gui.appearance.language;
     let mut actions: Vec<BandmapAction> = Vec::new();
     {
@@ -877,6 +877,7 @@ mod tests {
             received_at: at,
             coords: None,
             award: None,
+            origin: crate::cluster::aggregator::SpotOrigin::default(),
         }
     }
 

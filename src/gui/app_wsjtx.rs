@@ -169,6 +169,7 @@ impl SpLogApp {
                     mark: mark.id().to_string(),
                 });
         }
+        self.ingest_wsjtx_cq_spot(&decode);
         let decodes = &mut self.digital.wsjtx.decodes;
         decodes.push_front(WsjtxDecodeRow {
             decode,
@@ -178,6 +179,47 @@ impl SpLogApp {
             mark,
         });
         decodes.truncate(MAX_WSJTX_DECODES);
+    }
+
+    /// Stacja wołająca CQ w nowym dekodzie WSJT-X / JTDX trafia do agregatora spotów
+    /// (źródło `Wsjtx`, z własnym limitem listy). Dekody powtórzone (Replay), spoza eteru
+    /// i bez znanej częstotliwości wybierania są pomijane.
+    fn ingest_wsjtx_cq_spot(&mut self, decode: &WsjtxDecode) {
+        use crate::cluster::aggregator::{SpotOrigin, SpotSource};
+        if !decode.is_new || decode.off_air {
+            return;
+        }
+        let Some(caller) = decode.cq_caller() else {
+            return;
+        };
+        let Some(status) = self.digital.wsjtx.clients.get(&decode.id) else {
+            return;
+        };
+        if status.dial_freq == 0 {
+            return;
+        }
+        let freq_hz = status
+            .dial_freq
+            .saturating_add(u64::from(decode.delta_freq));
+        let frequency_khz = freq_hz as f64 / 1000.0;
+        let mode = status.mode.trim().to_ascii_uppercase();
+        let comment = format!("{mode} {:+} dB {}", decode.snr, decode.message);
+        let spot = crate::cluster::telnet::DxSpot {
+            spotter: decode.id.clone(),
+            frequency_khz,
+            dx_call: caller.to_ascii_uppercase(),
+            comment: comment.trim().to_string(),
+            time_utc: decode.time_hhmmss().chars().take(4).collect(),
+            band: crate::cluster::telnet::band_for_freq_khz(frequency_khz),
+            is_ft8: matches!(mode.as_str(), "FT8" | "FT4"),
+            // Dekod programu, nie zgłoszenie człowieka (filtr „HUMAN” klastra).
+            is_skimmer: true,
+            received_at: jiff::Timestamp::now().as_second(),
+            coords: None,
+            award: None,
+            origin: SpotOrigin::new(SpotSource::Wsjtx),
+        };
+        let _ = self.ingest_spot(spot);
     }
 
     fn forget_wsjtx_client(&mut self, id: &str) {

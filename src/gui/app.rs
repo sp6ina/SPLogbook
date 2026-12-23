@@ -208,8 +208,6 @@ impl SpLogApp {
             init.config.cluster_port = 8000;
         }
 
-        let sample_spots = Vec::new();
-
         // Cache offline wyników callbook — obok bazy dziennika (katalog zapisywalny).
         let callbook_cache_path = if init.config.callbook_cache_enabled {
             init.active_db_path
@@ -292,7 +290,6 @@ impl SpLogApp {
             cat: Self::initial_cat_state(&init.config),
 
             cluster: crate::gui::state::ClusterState {
-                spots: sample_spots,
                 status_text: tr(key::CLUSTER_DISCONNECTED, lang).to_string(),
                 ..Default::default()
             },

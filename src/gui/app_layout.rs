@@ -836,7 +836,7 @@ impl SpLogApp {
                     crate::core::bandplan::get_band_by_freq((sub.freq_khz * 1000.0) as u64)
                         .map_or_else(|| "HF".to_string(), |b| b.name.to_string());
                 let is_ft8 = sub.comment.to_uppercase().contains("FT8");
-                let mut spot = crate::cluster::telnet::DxSpot {
+                let spot = crate::cluster::telnet::DxSpot {
                     frequency_khz: sub.freq_khz,
                     dx_call: sub.dx_call.clone(),
                     spotter: self.config.station.callsign.clone(),
@@ -848,10 +848,11 @@ impl SpLogApp {
                     received_at: jiff::Timestamp::now().as_second(),
                     coords: None,
                     award: None,
+                    origin: crate::cluster::aggregator::SpotOrigin::new(
+                        crate::cluster::aggregator::SpotSource::Local,
+                    ),
                 };
-                self.locate_spot(&mut spot);
-                self.cluster.spots.insert(0, spot);
-                self.cluster.spots_changed();
+                let _ = self.ingest_spot(spot);
                 let toast_msg = Msg::new(key::CLUSTER_SPOT_SENT)
                     .arg("call", &sub.dx_call)
                     .arg("freq", format!("{:.1}", sub.freq_khz))

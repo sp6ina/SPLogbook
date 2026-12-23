@@ -51,6 +51,14 @@ impl AwardProgram {
             Self::Sota => "SOTA",
         }
     }
+
+    /// Źródło spotów tego programu w agregatorze spotów.
+    pub const fn source(self) -> crate::cluster::aggregator::SpotSource {
+        match self {
+            Self::Pota => crate::cluster::aggregator::SpotSource::Pota,
+            Self::Sota => crate::cluster::aggregator::SpotSource::Sota,
+        }
+    }
 }
 
 /// Tag dyplomu spotu: program i referencja aktywowanego parku albo szczytu.
@@ -386,6 +394,7 @@ fn award_spot(
         band: band.to_string(),
         received_at,
         coords: None,
+        origin: crate::cluster::aggregator::SpotOrigin::new(program.source()),
         award: Some(SpotAward { program, reference }),
     })
 }
