@@ -33,10 +33,10 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 ### Changed
 
 - The marks of cluster spots are computed in the background from the award counters of the
-  active journal. Modes count as CW, phone or digital, as in the DXCC award, so FT4 after FT8 is
-  not a new mode. Until the journal is loaded a spot has no mark, instead of a false "new
-  entity". A spot outside the amateur bands is compared by entity and mode only, so it is no
-  longer shown as a new band.
+  active journal and follow a saved, edited, deleted or imported QSO at once. Modes count as CW,
+  phone or digital, as in the DXCC award, so FT4 after FT8 is not a new mode. Until the journal
+  is loaded a spot has no mark, instead of a false "new entity". A spot outside the amateur
+  bands is compared by entity and mode only, so it is no longer shown as a new band.
 
 ### Fixed
 

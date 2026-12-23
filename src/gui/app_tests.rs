@@ -14868,7 +14868,7 @@ fn v160_a_journal_switch_never_uses_the_counters_of_the_other_journal() {
     );
 
     // Odczyt starego dziennika jest w toku, gdy operator zmienia dziennik.
-    app.log_view.bump_revision();
+    app.cluster.needed.request_reload();
     app.poll_log_pipeline();
     app.switch_active_journal(journal("OTHER"));
     assert!(app.cluster.needed.snapshot("DEFAULT").is_none());
@@ -14955,6 +14955,81 @@ fn v160_badges_follow_every_change_of_the_journal() {
     assert_eq!(v160_badge_20m(&mut app, "SP3XYZ"), SpotBadgeKind::NewDxcc);
 }
 
+/// Zapis, edycja i usunięcie QSO zmieniają odznaki w następnej klatce, bez ponownego odczytu
+/// liczników z bazy.
+#[test]
+fn v160_a_changed_qso_updates_the_marks_in_the_next_frame() {
+    use crate::gui::state::SpotBadgeKind;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 0)]);
+    assert!(app.settle_log(SETTLE) && app.settle_needed(SETTLE));
+    let mut qso = QsoRecord::new("SP3XYZ", "20m", "CW");
+    qso.qso_date = "20261122".to_string();
+    qso.time_on = "120000".to_string();
+    qso.journal_id = Some("DEFAULT".to_string());
+    app.handle_wsjtx_qso(qso);
+    app.poll_log_pipeline();
+    assert_eq!(v160_badge_20m(&mut app, "SP3XYZ"), SpotBadgeKind::Worked);
+
+    let id = app.log_index().unwrap().entries().next().unwrap().id;
+    let mut edited = app.log_rows_by_id(&[id])[&id].as_ref().clone();
+    edited.lotw_qsl_rcvd = "Y".to_string();
+    app.log_view.editing_qso = Some(edited);
+    app.save_edited_qso();
+    app.poll_log_pipeline();
+    assert_eq!(v160_badge_20m(&mut app, "SP9ABC"), SpotBadgeKind::Standard);
+
+    app.delete_qso_by_id(id);
+    app.poll_log_pipeline();
+    assert_eq!(v160_badge_20m(&mut app, "SP3XYZ"), SpotBadgeKind::NewDxcc);
+    assert_eq!(app.cluster.needed.loads(), 1);
+}
+
+/// Delta sprzed podmiany pliku bazy, odebrana dopiero po niej, nie zmienia liczników nowego
+/// pliku, choć jej `seq` do niego pasuje.
+#[test]
+fn v160_a_late_change_of_the_old_file_is_ignored_after_a_file_swap() {
+    use crate::gui::state::SpotBadgeKind;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 0)]);
+    assert!(app.settle_log(SETTLE) && app.settle_needed(SETTLE));
+    let mut qso = QsoRecord::new("SP3XYZ", "20m", "CW");
+    qso.id = Some(77);
+    qso.dxcc = Some(269);
+    qso.journal_id = Some("DEFAULT".to_string());
+    let seq = app
+        .services
+        .db
+        .read_blocking(crate::core::database::LogDatabase::history_seq)
+        .unwrap();
+    assert!(app.pause_log_workers_for_swap());
+    app.services
+        .db
+        .delta_hub()
+        .publish(crate::core::database::QsoDelta::Single {
+            seq: seq + 1,
+            change: crate::core::database::QsoChange::Inserted(Box::new(qso)),
+        });
+    app.rebuild_log_after_swap(true);
+    assert!(app.settle_log(SETTLE) && app.settle_needed(SETTLE));
+    assert_eq!(v160_badge_20m(&mut app, "SP3XYZ"), SpotBadgeKind::NewDxcc);
+}
+
+/// Na starcie liczniki czekają na indeks i SCP, żeby nie opóźniać tabeli dziennika.
+#[test]
+fn v160_the_counters_are_read_after_the_table_is_loaded() {
+    use crate::core::log_index::loader::steps;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 5)]);
+    assert!(app.settle_log(SETTLE) && app.settle_needed(SETTLE));
+    app.cluster.needed.reset();
+    for (pending, loads) in [(steps::INDEX, 1), (steps::SCP, 1), (steps::AWARDS, 2)] {
+        app.log.pending_steps = pending;
+        app.poll_needed_snapshot();
+        assert_eq!(app.cluster.needed.loads(), loads, "step {pending}");
+    }
+}
+
 /// Błąd odczytu liczników: zwykły spot zamiast nieaktualnego statusu albo fałszywego ATNO;
 /// następna zmiana dziennika wczytuje liczniki od nowa.
 #[test]
@@ -14968,7 +15043,7 @@ fn v160_a_failed_read_leaves_the_spots_standard() {
         .db
         .suspend_for_file_swap(std::time::Duration::from_secs(1))
         .unwrap();
-    app.log_view.bump_revision();
+    app.cluster.needed.request_reload();
     let deadline = std::time::Instant::now() + SETTLE;
     while app.cluster.needed.snapshot("DEFAULT").is_some() {
         assert!(std::time::Instant::now() < deadline, "the read never fails");
@@ -14977,7 +15052,7 @@ fn v160_a_failed_read_leaves_the_spots_standard() {
     }
     assert_eq!(v160_badge_20m(&mut app, "SP9ABC"), SpotBadgeKind::Standard);
     guard.resume().unwrap();
-    app.log_view.bump_revision();
+    app.cluster.needed.request_reload();
     assert!(app.settle_needed(SETTLE));
     assert_eq!(
         v160_badge_20m(&mut app, "SP9ABC"),
@@ -14993,7 +15068,7 @@ fn v160_the_counters_are_dropped_before_a_file_swap() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 5)]);
     assert!(app.settle_log(SETTLE) && app.settle_needed(SETTLE));
-    app.log_view.bump_revision();
+    app.cluster.needed.request_reload();
     app.poll_log_pipeline();
     assert!(app.pause_log_workers_for_swap());
     assert!(app.cluster.needed.snapshot("DEFAULT").is_none());
@@ -15013,7 +15088,7 @@ fn v160_no_counters_are_read_after_the_shutdown() {
     let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 5)]);
     assert!(app.settle_log(SETTLE) && app.settle_needed(SETTLE));
     app.shutdown_log_workers();
-    app.log_view.bump_revision();
+    app.cluster.needed.request_reload();
     assert!(!app.settle_needed(std::time::Duration::from_millis(100)));
     assert!(app.cluster.needed.snapshot("DEFAULT").is_none());
 }

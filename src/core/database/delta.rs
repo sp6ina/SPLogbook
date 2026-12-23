@@ -128,6 +128,19 @@ impl QsoDelta {
         }
     }
 
+    /// Ile wierszy `qso_history` zapisała operacja: import i operacja ponad
+    /// [`BATCH_DELTA_LIMIT`] to jeden wiersz `B`, pozostałe mają wiersz na rekord. Delta idzie
+    /// zaraz po stanie `S`, gdy `seq() == S + history_rows()`; inaczej brakuje zmiany.
+    #[must_use]
+    pub fn history_rows(&self) -> i64 {
+        match self {
+            Self::Batch { kind, changes, .. } if *kind != BatchKind::Import => {
+                i64::try_from(changes.len()).unwrap_or(i64::MAX)
+            }
+            _ => 1,
+        }
+    }
+
     /// Zmiany rekordów (pusto dla [`Self::JournalReset`]).
     #[must_use]
     pub fn changes(&self) -> &[QsoChange] {

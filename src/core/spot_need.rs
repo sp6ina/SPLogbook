@@ -5,8 +5,9 @@
 //!
 //! Czysta logika — bez GUI, sieci, bazy i zegara:
 //!
-//! * [`NeedSnapshot`] to niezmienna migawka jednego dziennika: liczniki DXCC z
-//!   `agg_journal_slot` (kraj, pasmo, klasa emisji) i zrobione stacje z `LogIndex`;
+//! * [`NeedSnapshot`] to stan jednego dziennika: liczniki DXCC z `agg_journal_slot` (kraj,
+//!   pasmo, klasa emisji) i zrobione stacje; [`NeedSnapshot::apply`] nakłada zmianę rekordu, z
+//!   wynikiem identycznym z wczytaniem od zera;
 //! * [`assess`] zwraca status i powód ([`NeedReason`]) — osobno stan kraju, pasma, klasy emisji
 //!   i slotu. Teksty dla użytkownika powstają w GUI.
 //!
@@ -16,8 +17,9 @@
 use crate::core::awards::views::{MODE_CLASSES, SlotStatus, merge, mode_class};
 use crate::core::awards::{Counters, Sponsor};
 use crate::core::database::award_slots::NeededSlot;
-use crate::core::log_index::{CANCEL_CHECK_ROWS, LogIndex};
-use std::collections::HashMap;
+use crate::core::database::delta::QsoChange;
+use crate::core::qso::QsoRecord;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// Status spotu, od najważniejszego.
@@ -95,31 +97,38 @@ fn sum(counters: &[Counters]) -> Counters {
     total
 }
 
-/// Liczniki kraju: `[klasa emisji]` dla każdego pasma i łącznie.
-#[derive(Debug, Clone, Default)]
+/// Odejmuje licznik jednego rekordu; `None`, gdy rekordu nie było w sumie.
+fn subtract(from: &Counters, other: &Counters) -> Option<Counters> {
+    Some(Counters {
+        worked: from.worked.checked_sub(other.worked)?,
+        paper: from.paper.checked_sub(other.paper)?,
+        lotw: from.lotw.checked_sub(other.lotw)?,
+        eqsl: from.eqsl.checked_sub(other.eqsl)?,
+    })
+}
+
+/// Liczniki `[klasa emisji]`.
+type Cells = [Counters; MODE_CLASSES];
+
+fn is_empty(cells: &Cells) -> bool {
+    cells.iter().all(|c| *c == Counters::default())
+}
+
+fn band_key(band: &str) -> String {
+    band.trim().to_ascii_lowercase()
+}
+
+/// Liczniki kraju: łącznie i dla każdego pasma. Pasmo bez QSO nie ma wpisu.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct EntitySlots {
-    modes: [Counters; MODE_CLASSES],
-    bands: Vec<(String, [Counters; MODE_CLASSES])>,
+    modes: Cells,
+    bands: BTreeMap<String, Cells>,
 }
 
 impl EntitySlots {
-    fn band(&self, band: &str) -> [Counters; MODE_CLASSES] {
-        let band = band.trim();
-        self.bands
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(band))
-            .map_or_else(Default::default, |(_, cells)| *cells)
+    fn band(&self, band: &str) -> Cells {
+        self.bands.get(&band_key(band)).copied().unwrap_or_default()
     }
-}
-
-/// Zrobione stacje: znak + pasmo + emisja, bez względu na wielkość liter.
-///
-/// Posortowane 64-bitowe skróty (8 B na kombinację) zamiast napisów: sprawdzenie nie sięga do
-/// internerów `LogIndex`, które mają własną blokadę. Zbieżność skrótów (rząd 10⁻⁸ przy 500 tys.
-/// QSO) dałaby najwyżej odznakę „zrobiona” zamiast „bez potwierdzenia”.
-#[derive(Debug, Clone, Default)]
-pub struct WorkedStations {
-    keys: Vec<u64>,
 }
 
 fn text_hash(text: &str) -> u64 {
@@ -128,48 +137,60 @@ fn text_hash(text: &str) -> u64 {
     hasher.finish()
 }
 
-fn station_key(call: u64, band: u64, mode: u64) -> u64 {
+/// Skrót stacji: znak + pasmo + emisja, bez względu na wielkość liter.
+#[must_use]
+pub fn station_key(call: &str, band: &str, mode: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
-    (call, band, mode).hash(&mut hasher);
+    (text_hash(call), text_hash(band), text_hash(mode)).hash(&mut hasher);
     hasher.finish()
 }
 
+/// Zrobione stacje z liczbą QSO każdej: usunięcie jednego z dwóch takich samych QSO nie kasuje
+/// stacji.
+///
+/// Wczytany dziennik to posortowane 64-bitowe skróty (8 B na QSO, z powtórzeniami), a późniejsze
+/// zmiany to mała mapa różnic. Zbieżność skrótów (rząd 10⁻⁸ przy 500 tys. QSO) dałaby najwyżej
+/// odznakę „zrobiona” zamiast „bez potwierdzenia”.
+#[derive(Debug, Clone, Default)]
+pub struct WorkedStations {
+    loaded: Vec<u64>,
+    changes: HashMap<u64, i64>,
+}
+
 impl WorkedStations {
-    /// Stacje z migawki indeksu; `None` — anulowano.
+    /// Stacje ze skrótów wszystkich QSO dziennika ([`station_key`]).
     #[must_use]
-    pub fn from_index(index: &LogIndex, cancel: &dyn Fn() -> bool) -> Option<Self> {
-        let interners = index.interners();
-        let calls = interners.call.map_values(text_hash);
-        let bands = interners.band.map_values(text_hash);
-        let modes = interners.mode.map_values(text_hash);
-        let mut keys = Vec::with_capacity(index.len());
-        for (row, entry) in index.entries().enumerate() {
-            if row.is_multiple_of(CANCEL_CHECK_ROWS) && cancel() {
-                return None;
-            }
-            if let (Some(call), Some(band), Some(mode)) = (
-                calls.get(entry.call as usize),
-                bands.get(usize::from(entry.band)),
-                modes.get(usize::from(entry.mode)),
-            ) {
-                keys.push(station_key(*call, *band, *mode));
-            }
-        }
+    pub fn from_keys(mut keys: Vec<u64>) -> Self {
         keys.sort_unstable();
-        keys.dedup();
         keys.shrink_to_fit();
-        Some(Self { keys })
+        Self {
+            loaded: keys,
+            changes: HashMap::new(),
+        }
+    }
+
+    fn count(&self, key: u64) -> i64 {
+        let start = self.loaded.partition_point(|k| *k < key);
+        let same = self.loaded[start..].partition_point(|k| *k == key);
+        i64::try_from(same).unwrap_or(i64::MAX) + self.changes.get(&key).copied().unwrap_or(0)
+    }
+
+    fn change(&mut self, key: u64, by: i64) {
+        let change = self.changes.entry(key).or_insert(0);
+        *change += by;
+        if *change == 0 {
+            self.changes.remove(&key);
+        }
     }
 
     /// Czy stacja jest w dzienniku na tym paśmie i tą emisją.
     #[must_use]
     pub fn contains(&self, call: &str, band: &str, mode: &str) -> bool {
-        let key = station_key(text_hash(call), text_hash(band), text_hash(mode));
-        self.keys.binary_search(&key).is_ok()
+        self.count(station_key(call, band, mode)) > 0
     }
 }
 
-/// Niezmienna migawka „needed” jednego dziennika.
+/// Migawka „needed” jednego dziennika.
 #[derive(Debug, Clone)]
 pub struct NeedSnapshot {
     journal_id: String,
@@ -177,37 +198,120 @@ pub struct NeedSnapshot {
     stations: WorkedStations,
 }
 
+/// Zmiana nie pasuje do migawki (usuwany rekord nie był w niej policzony) — trzeba ją wczytać
+/// od nowa.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotMismatch;
+
 impl NeedSnapshot {
     /// Migawka z liczników DXCC dziennika i zrobionych stacji.
     #[must_use]
     pub fn new(journal_id: &str, slots: &[NeededSlot], stations: WorkedStations) -> Self {
-        let mut entities: HashMap<u32, EntitySlots> = HashMap::new();
-        for slot in slots.iter().filter(|s| s.dxcc > 0) {
-            let class = mode_class(&slot.mode);
-            let entity = entities.entry(slot.dxcc).or_default();
-            merge(&mut entity.modes[class], &slot.counters);
-            let band = slot.band.trim();
-            let position = entity
-                .bands
-                .iter()
-                .position(|(name, _)| name.eq_ignore_ascii_case(band))
-                .unwrap_or_else(|| {
-                    entity.bands.push((band.to_string(), Default::default()));
-                    entity.bands.len() - 1
-                });
-            merge(&mut entity.bands[position].1[class], &slot.counters);
-        }
-        Self {
+        let mut snapshot = Self {
             journal_id: journal_id.to_string(),
-            entities,
+            entities: HashMap::new(),
             stations,
+        };
+        for slot in slots {
+            snapshot.add_slot(slot.dxcc, &slot.band, &slot.mode, &slot.counters);
         }
+        snapshot
     }
 
     /// Dziennik migawki.
     #[must_use]
     pub fn journal_id(&self) -> &str {
         &self.journal_id
+    }
+
+    fn add_slot(&mut self, dxcc: u32, band: &str, mode: &str, counters: &Counters) {
+        if dxcc == 0 {
+            return;
+        }
+        let class = mode_class(mode);
+        let entity = self.entities.entry(dxcc).or_default();
+        merge(&mut entity.modes[class], counters);
+        merge(
+            &mut entity.bands.entry(band_key(band)).or_default()[class],
+            counters,
+        );
+    }
+
+    fn remove_slot(
+        &mut self,
+        dxcc: u32,
+        band: &str,
+        mode: &str,
+        counters: &Counters,
+    ) -> Result<(), SnapshotMismatch> {
+        if dxcc == 0 {
+            return Ok(());
+        }
+        let (class, band) = (mode_class(mode), band_key(band));
+        let entity = self.entities.get_mut(&dxcc).ok_or(SnapshotMismatch)?;
+        let cells = entity.bands.get_mut(&band).ok_or(SnapshotMismatch)?;
+        cells[class] = subtract(&cells[class], counters).ok_or(SnapshotMismatch)?;
+        if is_empty(cells) {
+            entity.bands.remove(&band);
+        }
+        entity.modes[class] = subtract(&entity.modes[class], counters).ok_or(SnapshotMismatch)?;
+        if is_empty(&entity.modes) {
+            self.entities.remove(&dxcc);
+        }
+        Ok(())
+    }
+
+    /// Nakłada zatwierdzoną zmianę rekordu. `Ok(false)` — zmiana nie dotyczy tego dziennika. Po
+    /// błędzie migawka jest częściowo zmieniona i nie nadaje się do użycia.
+    pub fn apply(&mut self, change: &QsoChange) -> Result<bool, SnapshotMismatch> {
+        let journal = self.journal_id.clone();
+        let mine = |q: &&QsoRecord| q.journal_id.as_deref().unwrap_or("DEFAULT") == journal;
+        let (before, after) = (change.before().filter(mine), change.after().filter(mine));
+        if let Some(q) = before {
+            let key = station_key(&q.callsign, &q.band, &q.mode);
+            if self.stations.count(key) < 1 {
+                return Err(SnapshotMismatch);
+            }
+            self.stations.change(key, -1);
+            if let Some(dxcc) = q.dxcc {
+                self.remove_slot(dxcc, &q.band, &q.mode, &counters_of(q))?;
+            }
+        }
+        if let Some(q) = after {
+            self.stations
+                .change(station_key(&q.callsign, &q.band, &q.mode), 1);
+            if let Some(dxcc) = q.dxcc {
+                self.add_slot(dxcc, &q.band, &q.mode, &counters_of(q));
+            }
+        }
+        Ok(before.is_some() || after.is_some())
+    }
+}
+
+/// Migawki są równe, gdy mają te same liczniki i te same stacje z tą samą liczbą QSO, bez
+/// względu na to, czy powstały z wczytania, czy ze zmian.
+impl PartialEq for NeedSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        let same_stations = |a: &WorkedStations, b: &WorkedStations| {
+            a.loaded
+                .iter()
+                .chain(a.changes.keys())
+                .all(|key| a.count(*key) == b.count(*key))
+        };
+        self.journal_id == other.journal_id
+            && self.entities == other.entities
+            && same_stations(&self.stations, &other.stations)
+            && same_stations(&other.stations, &self.stations)
+    }
+}
+
+/// Licznik jednego rekordu, jak triggery `agg_slot_*`: potwierdza dokładnie `Y`.
+fn counters_of(q: &QsoRecord) -> Counters {
+    Counters {
+        worked: 1,
+        paper: u32::from(q.qsl_rcvd == "Y"),
+        lotw: u32::from(q.lotw_qsl_rcvd == "Y"),
+        eqsl: u32::from(q.eqsl_qsl_rcvd == "Y"),
     }
 }
 

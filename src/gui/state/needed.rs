@@ -3,15 +3,21 @@
 
 //! Migawka „needed” aktywnego dziennika dla odznak spotów (`v1.6.0` #1, `1C.1`).
 //!
-//! Liczniki `agg_journal_slot` czyta pula RO `DbHandle` w wątku tła `spot-needed`, a zrobione
-//! stacje liczy z migawki `LogIndex`; wynik wraca kanałem do wątku UI jako niezmienne
-//! `Arc<NeedSnapshot>` — bez muteksu i bez SQL w klatce. Klucz to dziennik i rewizja widoku
-//! dziennika (każda zmiana QSO ją podnosi). Do czasu nowego wyniku służy poprzednia migawka
-//! **tego samego** dziennika; po błędzie odczytu nie ma żadnej.
+//! Pełne wczytanie robi wątek tła `spot-needed` jedną migawką odczytu puli RO `DbHandle`:
+//! `qso_history.seq` = `S`, liczniki `agg_journal_slot` i zrobione stacje. Wynik wraca kanałem
+//! do wątku UI. Jest potrzebne tylko na starcie, po zmianie dziennika, po dużej operacji
+//! (`JournalReset`), po luce w `seq` i po błędzie.
+//!
+//! Każdy inny zapis zmienia migawkę przyrostowo: wątek UI odkłada delty z kanału `DeltaHub`
+//! ([`NeededState::push`]) i nakłada je na początku klatki ([`NeededState::poll`]), więc w
+//! trakcie klatki migawka się nie zmienia, a klatka nie używa muteksu ani SQL. Delty, które
+//! przyszły w trakcie wczytywania, czekają na wynik i wchodzą te o `seq > S` — żadna nie ginie
+//! i żadna nie liczy się dwa razy. Do czasu wyniku służy poprzednia migawka **tego samego**
+//! dziennika; po błędzie odczytu nie ma żadnej.
 
-use crate::core::database::{DbHandle, DbResult, cancelled_read};
-use crate::core::log_index::LogIndex;
-use crate::core::spot_need::{NeedSnapshot, WorkedStations};
+use crate::core::awards::sink::REBUILD_BUFFER_LIMIT;
+use crate::core::database::{DbHandle, DbResult, QsoDelta};
+use crate::core::spot_need::{NeedSnapshot, SnapshotMismatch};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -20,14 +26,17 @@ use std::time::{Duration, Instant};
 /// Po takim czasie nieudany odczyt jest ponawiany, choć dziennik się nie zmienił.
 pub const NEEDED_RETRY: Duration = Duration::from_secs(10);
 
-/// Dziennik i rewizja widoku dziennika.
-type NeededKey = (String, u64);
+/// Migawka i `qso_history.seq`, do którego jest aktualna.
+struct Loaded {
+    snapshot: Arc<NeedSnapshot>,
+    seq: i64,
+}
 
 /// `Ok(None)` — anulowano.
-type NeededResult = DbResult<Option<NeedSnapshot>>;
+type NeededResult = DbResult<Option<(i64, NeedSnapshot)>>;
 
 struct Pending {
-    key: NeededKey,
+    journal: String,
     result: Receiver<NeededResult>,
     cancel: Arc<AtomicBool>,
 }
@@ -35,12 +44,17 @@ struct Pending {
 /// Stan migawki „needed” (wyłącznie wątek UI).
 #[derive(Default)]
 pub struct NeededState {
-    ready: Option<(NeededKey, Arc<NeedSnapshot>)>,
+    ready: Option<Loaded>,
     pending: Option<Pending>,
-    failed: Option<(NeededKey, Instant)>,
+    /// Delty do nałożenia, w kolejności publikacji.
+    queued: Vec<Arc<QsoDelta>>,
+    /// Migawka wymaga pełnego wczytania.
+    reload: bool,
+    failed: Option<Instant>,
     /// Wątki `spot-needed` w toku (także anulowane), dołączane przy zamknięciu.
     workers: Vec<std::thread::JoinHandle<()>>,
     version: u64,
+    loads: u64,
 }
 
 impl NeededState {
@@ -49,7 +63,7 @@ impl NeededState {
     pub fn snapshot(&self, journal_id: &str) -> Option<&Arc<NeedSnapshot>> {
         self.ready
             .as_ref()
-            .map(|(_, snapshot)| snapshot)
+            .map(|loaded| &loaded.snapshot)
             .filter(|snapshot| snapshot.journal_id() == journal_id)
     }
 
@@ -60,15 +74,22 @@ impl NeededState {
         self.snapshot(journal_id).map_or(0, |_| self.version)
     }
 
-    /// Czy migawka odpowiada bieżącej rewizji dziennika.
+    /// Czy migawka dziennika jest gotowa i nic nie czeka na nałożenie ani wczytanie.
     #[must_use]
-    pub fn is_current(&self, journal_id: &str, revision: u64) -> bool {
-        self.ready
-            .as_ref()
-            .is_some_and(|(key, _)| key.0 == journal_id && key.1 == revision)
+    pub fn is_settled(&self, journal_id: &str) -> bool {
+        self.snapshot(journal_id).is_some()
+            && self.pending.is_none()
+            && self.queued.is_empty()
+            && !self.reload
     }
 
-    fn set_ready(&mut self, ready: Option<(NeededKey, Arc<NeedSnapshot>)>) {
+    /// Ile pełnych wczytań zlecono (testy i pomiar).
+    #[must_use]
+    pub fn loads(&self) -> u64 {
+        self.loads
+    }
+
+    fn set_ready(&mut self, ready: Option<Loaded>) {
         self.version += u64::from(ready.is_some());
         self.ready = ready;
     }
@@ -79,41 +100,63 @@ impl NeededState {
         }
     }
 
-    /// Migawka jest nieaktualna (podmiana pliku bazy, inny dziennik): wynik i odczyt w toku
-    /// znikają; spóźniony wynik trafia do zerwanego kanału.
+    /// Migawka jest nieważna (podmiana pliku bazy, inny dziennik): znika razem z odczytem w toku
+    /// i odłożonymi deltami; spóźniony wynik trafia do zerwanego kanału.
     pub fn reset(&mut self) {
         self.cancel_pending();
+        self.queued.clear();
+        self.reload = false;
         self.failed = None;
         self.set_ready(None);
     }
 
-    /// Odbiera wynik i — gdy dziennik się zmienił — zleca nowy odczyt. Najwyżej jeden odczyt
-    /// dziennika naraz: seria zapisów daje kolejne odczyty jeden po drugim, a nie równolegle.
+    /// Zleca pełne wczytanie w następnej klatce (zmiana dziennika bez delty).
+    pub fn request_reload(&mut self) {
+        self.failed = None;
+        self.reload = true;
+    }
+
+    /// Odkłada zatwierdzoną deltę (każdego dziennika — ciągłość `seq` jest wspólna).
+    pub fn push(&mut self, delta: &Arc<QsoDelta>) {
+        if self.ready.is_none() && self.pending.is_none() {
+            // Nic nie jest wczytane ani w toku: przyszły odczyt obejmie tę zmianę, a delta sprzed
+            // podmiany pliku bazy go nie dotyczy.
+            self.failed = None;
+        } else if self.pending.is_some() && self.queued.len() >= REBUILD_BUFFER_LIMIT {
+            self.queued.clear();
+            self.cancel_pending();
+            self.reload = true;
+        } else {
+            self.queued.push(Arc::clone(delta));
+        }
+    }
+
+    /// Odbiera wynik, nakłada odłożone delty i — gdy trzeba — zleca pełne wczytanie, najwyżej
+    /// jedno naraz. `may_load` — dziennik jest wczytany (tabela ma pierwszeństwo na starcie), a
+    /// kanał delt już działa.
     pub fn poll(
         &mut self,
         journal_id: &str,
-        revision: u64,
-        index: Option<&LogIndex>,
+        may_load: bool,
         db: &DbHandle,
         wake: impl FnOnce() + Send + 'static,
     ) {
+        let other = |journal: &str| journal != journal_id;
+        if self
+            .ready
+            .as_ref()
+            .is_some_and(|loaded| other(loaded.snapshot.journal_id()))
+            || self.pending.as_ref().is_some_and(|p| other(&p.journal))
+        {
+            self.reset();
+        }
         self.receive();
-        if self.ready.as_ref().is_some_and(|(k, _)| k.0 != journal_id) {
-            self.set_ready(None);
+        self.apply_queued(journal_id);
+        let failed = self.failed.is_some_and(|at| at.elapsed() < NEEDED_RETRY);
+        let wanted = self.reload || self.ready.is_none();
+        if wanted && may_load && !failed && self.pending.is_none() {
+            self.spawn(journal_id, db, wake);
         }
-        if self.pending.as_ref().is_some_and(|p| p.key.0 != journal_id) {
-            self.cancel_pending();
-        }
-        let failed = self.failed.as_ref().is_some_and(|(key, at)| {
-            key.0 == journal_id && key.1 == revision && at.elapsed() < NEEDED_RETRY
-        });
-        if self.pending.is_some() || failed || self.is_current(journal_id, revision) {
-            return;
-        }
-        let Some(index) = index.filter(|index| index.journal_id() == journal_id) else {
-            return;
-        };
-        self.spawn((journal_id.to_string(), revision), index.clone(), db, wake);
     }
 
     fn receive(&mut self) {
@@ -124,55 +167,97 @@ impl NeededState {
             Err(TryRecvError::Empty) => return,
             received => received.ok(),
         };
-        let key = pending.key.clone();
         self.pending = None;
         match result {
-            Some(Ok(Some(snapshot))) => {
+            Some(Ok(Some((seq, snapshot)))) => {
                 self.failed = None;
-                self.set_ready(Some((key, Arc::new(snapshot))));
+                self.set_ready(Some(Loaded {
+                    snapshot: Arc::new(snapshot),
+                    seq,
+                }));
             }
             Some(Ok(None)) => {}
-            Some(Err(e)) => self.fail(key, &e.to_string()),
-            None => self.fail(key, "the worker ended without a result"),
+            Some(Err(e)) => self.fail(&e.to_string()),
+            None => self.fail("the worker ended without a result"),
         }
     }
 
+    /// Nakłada odłożone delty o `seq > S`. Delta, która nie idzie zaraz po `S`, i zmiana, która
+    /// nie pasuje do migawki, zlecają pełne wczytanie; do jego końca zostaje migawka sprzed niej.
+    fn apply_queued(&mut self, journal_id: &str) {
+        if self.pending.is_some() || self.queued.is_empty() {
+            return;
+        }
+        let queued = std::mem::take(&mut self.queued);
+        let Some(loaded) = self.ready.as_mut().filter(|_| !self.reload) else {
+            return;
+        };
+        let mut changed = false;
+        for delta in queued {
+            if delta.seq() <= loaded.seq {
+                continue;
+            }
+            let reset = matches!(delta.as_ref(), QsoDelta::JournalReset { .. });
+            if delta.seq() != loaded.seq + delta.history_rows()
+                || reset && delta.touches(journal_id)
+            {
+                self.reload = true;
+                break;
+            }
+            let snapshot = Arc::make_mut(&mut loaded.snapshot);
+            let applied: Result<bool, SnapshotMismatch> = delta
+                .changes()
+                .iter()
+                .try_fold(false, |any, change| Ok(snapshot.apply(change)? || any));
+            let Ok(applied) = applied else {
+                log::warn!("a QSO change does not match the needed counters; reading them again");
+                // Częściowo zmieniona migawka nie może oceniać spotów.
+                self.request_reload();
+                self.set_ready(None);
+                return;
+            };
+            changed |= applied;
+            loaded.seq = delta.seq();
+        }
+        self.version += u64::from(changed);
+    }
+
     /// Bez aktualnych liczników nie ma oceny: stara migawka znika, odznaki są zwykłe.
-    fn fail(&mut self, key: NeededKey, error: &str) {
+    fn fail(&mut self, error: &str) {
         log::warn!("the needed counters could not be read: {error}");
-        self.failed = Some((key, Instant::now()));
+        self.queued.clear();
+        self.failed = Some(Instant::now());
         self.set_ready(None);
     }
 
-    fn spawn(
-        &mut self,
-        key: NeededKey,
-        index: LogIndex,
-        db: &DbHandle,
-        wake: impl FnOnce() + Send + 'static,
-    ) {
+    fn spawn(&mut self, journal: &str, db: &DbHandle, wake: impl FnOnce() + Send + 'static) {
         let (tx, result) = std::sync::mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::clone(&cancel);
-        let journal = key.0.clone();
+        let id = journal.to_string();
         let db = db.clone();
         let spawned = std::thread::Builder::new()
             .name("spot-needed".to_string())
             .spawn(move || {
-                let _ = tx.send(load(&db, &journal, index, &cancelled));
+                let loaded = db.read_blocking(move |db| {
+                    db.need_snapshot(&id, &|| cancelled.load(Ordering::Acquire))
+                });
+                let _ = tx.send(loaded);
                 wake();
             });
         self.workers.retain(|worker| !worker.is_finished());
+        self.reload = false;
         match spawned {
             Ok(worker) => {
+                self.loads += 1;
                 self.workers.push(worker);
                 self.pending = Some(Pending {
-                    key,
+                    journal: journal.to_string(),
                     result,
                     cancel,
                 });
             }
-            Err(e) => self.fail(key, &e.to_string()),
+            Err(e) => self.fail(&e.to_string()),
         }
     }
 
@@ -199,25 +284,6 @@ impl NeededState {
     }
 }
 
-/// Wątek tła: zrobione stacje z indeksu, potem liczniki jednym zapytaniem puli RO.
-fn load(
-    db: &DbHandle,
-    journal: &str,
-    index: LogIndex,
-    cancelled: &Arc<AtomicBool>,
-) -> NeededResult {
-    let stop = || cancelled.load(Ordering::Acquire);
-    let Some(stations) = WorkedStations::from_index(&index, &stop) else {
-        return Ok(None);
-    };
-    // Bloki indeksu wracają do jedynego właściciela przed czekaniem na bazę.
-    drop(index);
-    let (id, cancelled) = (journal.to_string(), Arc::clone(cancelled));
-    let slots = db.read_blocking(move |db| {
-        if cancelled.load(Ordering::Acquire) {
-            return cancelled_read();
-        }
-        db.needed_slots(&id)
-    })?;
-    Ok(Some(NeedSnapshot::new(journal, &slots, stations)))
-}
+#[cfg(test)]
+#[path = "needed_tests.rs"]
+mod tests;

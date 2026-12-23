@@ -11,6 +11,8 @@
 
 use super::LogDatabase;
 use crate::core::awards::Counters;
+use crate::core::log_index::CANCEL_CHECK_ROWS;
+use crate::core::spot_need::{NeedSnapshot, WorkedStations, station_key};
 use rusqlite::{Result, Row, params};
 
 /// Dyplom DXCC w `agg_journal_slot` (encja = numer DXCC jako tekst).
@@ -36,6 +38,10 @@ pub const MARATHON_SQL: &str = "SELECT COUNT(DISTINCT entity) FROM agg_journal_s
 pub const NEEDED_SLOTS_SQL: &str = "SELECT entity, band, mode, SUM(worked), SUM(conf_paper), \
      SUM(conf_lotw), SUM(conf_eqsl) FROM agg_journal_slot WHERE journal_id = ?1 AND award = ?2 \
      AND entity <> '0' GROUP BY entity, band, mode";
+
+/// Ocena spotów: znak, pasmo i emisja każdego QSO dziennika.
+pub const NEEDED_STATIONS_SQL: &str =
+    "SELECT callsign, band, mode FROM qso_records WHERE journal_id = ?1";
 
 /// Liczniki kraju na paśmie i emisji (wielkimi literami), ze wszystkich lat.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +112,49 @@ impl LogDatabase {
             });
         }
         Ok(slots)
+    }
+
+    /// Znak, pasmo i emisja każdego QSO dziennika, bez gromadzenia ich w pamięci. `visit`
+    /// zwraca `false`, żeby przerwać.
+    fn for_each_station(
+        &self,
+        journal_id: &str,
+        mut visit: impl FnMut(&str, &str, &str) -> bool,
+    ) -> Result<()> {
+        let mut stmt = self.conn.prepare_cached(NEEDED_STATIONS_SQL)?;
+        let mut rows = stmt.query(params![journal_id])?;
+        while let Some(r) = rows.next()? {
+            let text = |column| r.get_ref(column)?.as_str().map_err(rusqlite::Error::from);
+            if !visit(text(0)?, text(1)?, text(2)?) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Pełna migawka oceny spotów dziennika i jej `qso_history.seq`, w jednej migawce odczytu;
+    /// `None` — anulowano.
+    pub fn need_snapshot(
+        &self,
+        journal_id: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<(i64, NeedSnapshot)>> {
+        self.read_snapshot(|db| {
+            let seq = db.history_seq()?;
+            let slots = db.needed_slots(journal_id)?;
+            let mut keys = Vec::new();
+            let mut stopped = false;
+            db.for_each_station(journal_id, |call, band, mode| {
+                keys.push(station_key(call, band, mode));
+                stopped = keys.len().is_multiple_of(CANCEL_CHECK_ROWS) && cancelled();
+                !stopped
+            })?;
+            if stopped || cancelled() {
+                return Ok(None);
+            }
+            let stations = WorkedStations::from_keys(keys);
+            Ok(Some((seq, NeedSnapshot::new(journal_id, &slots, stations))))
+        })
     }
 
     /// Lata z QSO dyplomu w dzienniku, od najnowszego.

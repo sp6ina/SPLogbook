@@ -398,6 +398,8 @@ impl SpLogApp {
             self.log.index = Some(index);
             self.log.index_stamp += 1;
         }
+        // Zapis bez delty: przyrostowa migawka „needed” go nie zna.
+        self.cluster.needed.request_reload();
         self.log_view.bump_revision();
     }
 
@@ -415,6 +417,7 @@ impl SpLogApp {
         let journal = self.active_journal.id.clone();
         let mut scp_calls = Vec::new();
         for delta in pending {
+            self.cluster.needed.push(&delta);
             if !delta.touches(&journal) {
                 continue;
             }

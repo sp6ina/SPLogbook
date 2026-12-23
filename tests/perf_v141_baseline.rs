@@ -881,8 +881,8 @@ fn skimmer_spots_scenario(h: &mut Harness, calls: &[String]) -> Value {
         h.app.services.db.wait_quiescent(QUIESCE_LIMIT) && h.app.settle_log(READY_LIMIT),
         "PERF FAIL-CLOSED: background work did not finish before the skimmer spots"
     );
-    // Time of a full reload of the counters, as after a saved QSO (background thread).
-    h.app.log_view.bump_revision();
+    // Time of a full reload of the counters, as after a journal switch (background thread).
+    h.app.cluster.needed.request_reload();
     let started = Instant::now();
     assert!(
         h.app.settle_needed(READY_LIMIT),

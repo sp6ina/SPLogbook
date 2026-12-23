@@ -6,6 +6,7 @@
 
 use super::SpLogApp;
 use crate::core::awards::Sponsor;
+use crate::core::log_index::loader::steps;
 use crate::core::spot_need::{SpotAssessment, SpotFacts, assess};
 use std::sync::Arc;
 
@@ -25,20 +26,25 @@ impl SpLogApp {
         }
     }
 
-    /// Odbiera migawkę „needed” i zleca nową po zmianie dziennika. Wołane w każdej klatce po
-    /// nałożeniu delt na indeks; bez zmian kosztuje porównanie klucza.
+    /// Nakłada odłożone delty na migawkę „needed” albo zleca jej wczytanie. Wołane na początku
+    /// każdej klatki, po odebraniu delt; bez zmian kosztuje porównanie dziennika.
     pub(crate) fn poll_needed_snapshot(&mut self) {
         if self.log.halted {
             return;
         }
         let wake = self.repaint_waker();
-        self.cluster.needed.poll(
-            &self.active_journal.id,
-            self.log_view.log_revision,
-            self.log.index.as_ref(),
-            &self.services.db,
-            wake,
-        );
+        let journal = &self.active_journal.id;
+        let index_ready = self
+            .log
+            .index
+            .as_ref()
+            .is_some_and(|index| index.journal_id() == journal);
+        // Na starcie tabela i podpowiedzi znaków mają pierwszeństwo przed odznakami.
+        let loading = self.log.pending_steps & (steps::INDEX | steps::SCP) != 0;
+        let may_load = index_ready && !loading && self.log.deltas.is_some();
+        self.cluster
+            .needed
+            .poll(journal, may_load, &self.services.db, wake);
     }
 
     /// Czeka (najwyżej `timeout`), aż migawka „needed” odpowiada bieżącemu dziennikowi. Dla
@@ -47,8 +53,7 @@ impl SpLogApp {
         let deadline = std::time::Instant::now() + timeout;
         loop {
             self.poll_log_pipeline();
-            let needed = &self.cluster.needed;
-            if needed.is_current(&self.active_journal.id, self.log_view.log_revision) {
+            if self.cluster.needed.is_settled(&self.active_journal.id) {
                 return true;
             }
             if std::time::Instant::now() >= deadline {

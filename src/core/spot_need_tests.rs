@@ -40,9 +40,7 @@ fn qso(
 }
 
 fn snapshot_of(db: &LogDatabase) -> NeedSnapshot {
-    let index = LogIndex::build(db, J).unwrap();
-    let stations = WorkedStations::from_index(&index, &|| false).unwrap();
-    NeedSnapshot::new(J, &db.needed_slots(J).unwrap(), stations)
+    db.need_snapshot(J, &|| false).unwrap().unwrap().1
 }
 
 fn log(rows: &[QsoRecord]) -> LogDatabase {
@@ -368,12 +366,6 @@ fn v160_band_and_mode_ignore_letter_case() {
     };
     assert_eq!(need("DL1AA"), SpotNeed::Worked);
     assert_eq!(need("DL9ZZ"), SpotNeed::Standard);
-}
-
-#[test]
-fn v160_building_the_station_set_can_be_cancelled() {
-    let index = LogIndex::build(&log(&[qso(0, "DL1AA", "20m", "CW", 230, NONE)]), J).unwrap();
-    assert!(WorkedStations::from_index(&index, &|| true).is_none());
 }
 
 /// Liczniki migawki to suma liczników slotów po latach, bez encji `0`.

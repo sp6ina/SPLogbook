@@ -191,6 +191,7 @@ fn plan_rules() -> Vec<PlanRule> {
         rule("award view slots", crate::core::database::award_slots::AWARD_SLOTS_SQL.to_string(), "PRIMARY KEY", false),
         // `v1.6.0` #1 (1C.1): liczniki do oceny spotów.
         rule("needed slots", crate::core::database::award_slots::NEEDED_SLOTS_SQL.to_string(), "PRIMARY KEY", false),
+        rule("needed stations", crate::core::database::award_slots::NEEDED_STATIONS_SQL.to_string(), "idx_qso_journal", false),
         rule("award view years", crate::core::database::award_slots::AWARD_YEARS_SQL.to_string(), "PRIMARY KEY", true),
         rule("marathon distinct entities", crate::core::database::award_slots::MARATHON_SQL.to_string(), "PRIMARY KEY", true),
     ]
