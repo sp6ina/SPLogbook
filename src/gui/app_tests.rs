@@ -13998,6 +13998,8 @@ async fn v160_every_spot_source_feeds_one_deduplicated_list() {
     use crate::cluster::telnet::ClusterEvent;
     let (_dir, mut app, _rx) = s8_app();
     app.solar.band_alert_enabled = false;
+    // `1A.1`: dekody CQ WSJT-X trafiają do klastra dopiero po włączeniu w ustawieniach.
+    app.config.cluster_spots.wsjtx_cq_spots = true;
     let (tx, rx) = std::sync::mpsc::channel();
     app.cluster.event_rx = Some(rx);
     let start = app.cluster.spots.version();
@@ -14062,6 +14064,138 @@ async fn v160_every_spot_source_feeds_one_deduplicated_list() {
     assert_eq!(decode.comment, "FT8 -8 dB CQ DL1XYZ JO62");
 }
 
+/// `1A.1` (decyzja OWNER): dekody CQ WSJT-X / JTDX trafiają do listy spotów klastra
+/// i na panoramę tylko po włączeniu w ustawieniach spotów; domyślnie zostają wyłącznie
+/// na liście dekodów WSJT-X (jak w `v1.5.0`).
+#[tokio::test]
+async fn v160_wsjtx_cq_decodes_stay_out_of_the_cluster_by_default() {
+    let (_dir, mut app, _rx) = s8_app();
+    let start = app.cluster.spots.version();
+    s8_feed(
+        &mut app,
+        vec![
+            s8_status("WSJT-X", 14_074_000),
+            WsjtxMessage::Decode(s8_decode("WSJT-X", "CQ DL1XYZ JO62")),
+            WsjtxMessage::Decode(s8_decode("WSJT-X", "CQ DX SP9ABC JO90")),
+        ],
+    );
+    assert_eq!(
+        app.digital.wsjtx.decodes.len(),
+        2,
+        "the decodes list is unchanged"
+    );
+    assert!(app.cluster.spots.is_empty(), "no spot from a CQ decode");
+    assert_eq!(app.cluster.spots.version(), start);
+}
+
+/// `1A.1`: stara konfiguracja bez pola `wsjtx_cq_spots` wczytuje się z wyłączonymi dekodami
+/// WSJT-X w klastrze; zapis i odczyt zachowują włączony przełącznik.
+#[test]
+fn v160_wsjtx_cq_spots_setting_is_off_by_default_also_for_old_configs() {
+    use crate::core::station::ClusterSpotSettings;
+    assert!(!ClusterSpotSettings::default().wsjtx_cq_spots);
+    let old: ClusterSpotSettings = serde_json::from_str(
+        r#"{"max_age_minutes":30,"max_spots":800,"pota_spots":true,"award_poll_secs":120}"#,
+    )
+    .unwrap();
+    assert!(!old.wsjtx_cq_spots);
+    assert!(old.pota_spots);
+    assert_eq!(old.max_spots, 800);
+    let enabled = ClusterSpotSettings {
+        wsjtx_cq_spots: true,
+        ..ClusterSpotSettings::default()
+    };
+    let round_trip: ClusterSpotSettings =
+        serde_json::from_str(&serde_json::to_string(&enabled).unwrap()).unwrap();
+    assert!(round_trip.wsjtx_cq_spots);
+}
+
+/// `1A.1`: po włączeniu dekod CQ trafia na listę spotów (jak w `1A`); wyłączenie w trakcie
+/// pracy usuwa wpisy zgłoszone wyłącznie przez WSJT-X, zostawia wpis scalony z klastrem,
+/// podnosi wersję listy i zatrzymuje kolejne dekody.
+#[tokio::test]
+async fn v160_wsjtx_cq_spots_switch_adds_and_removes_only_wsjtx_entries() {
+    use crate::cluster::aggregator::SpotSource;
+    use crate::cluster::telnet::ClusterEvent;
+    let (_dir, mut app, _rx) = s8_app();
+    app.solar.band_alert_enabled = false;
+    app.config.cluster_spots.wsjtx_cq_spots = true;
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.cluster.event_rx = Some(rx);
+    tx.send(ClusterEvent::Spot(s9_spot("SP9ABC", 14_075.0, "CQ")))
+        .unwrap();
+    app.poll_cluster_events();
+    s8_feed(
+        &mut app,
+        vec![
+            s8_status("WSJT-X", 14_074_000),
+            WsjtxMessage::Decode(s8_decode("WSJT-X", "CQ SP9ABC JO90")),
+            WsjtxMessage::Decode(s8_decode("WSJT-X", "CQ DL1XYZ JO62")),
+        ],
+    );
+    assert_eq!(app.cluster.spots.len(), 2);
+    assert_eq!(app.cluster.spots[0].dx_call, "DL1XYZ");
+    assert_eq!(app.cluster.spots[0].origin.source, SpotSource::Wsjtx);
+    assert!(app.cluster.spots[1].origin.is_multi_source());
+
+    let before = app.cluster.spots.version();
+    app.config.cluster_spots.wsjtx_cq_spots = false;
+    app.apply_cluster_spot_settings(jiff::Timestamp::now().as_second());
+    assert!(app.cluster.spots.version() > before);
+    assert_eq!(
+        app.cluster.spots.len(),
+        1,
+        "only the pure WSJT-X entry is gone"
+    );
+    assert_eq!(app.cluster.spots[0].dx_call, "SP9ABC");
+    assert!(
+        app.cluster.spots[0]
+            .origin
+            .sources
+            .contains(SpotSource::Telnet)
+    );
+
+    s8_feed(
+        &mut app,
+        vec![WsjtxMessage::Decode(s8_decode("WSJT-X", "CQ JA1ABC PM95"))],
+    );
+    assert_eq!(app.cluster.spots.len(), 1, "no new spot while switched off");
+    assert_eq!(
+        app.digital.wsjtx.decodes.len(),
+        3,
+        "the decodes list still grows"
+    );
+}
+
+/// `1A.1`: przełącznik dekodów WSJT-X w ustawieniach spotów ma zlokalizowaną nazwę AccessKit
+/// we wszystkich językach, a klik zmienia ustawienie.
+#[test]
+fn v160_a11y_wsjtx_cq_spots_checkbox_is_named_and_toggles() {
+    use crate::core::i18n::{Language, key, tr};
+    use egui::accesskit::Role;
+    let view: V150View = |a, ui| {
+        let lang = a.gui.appearance.language;
+        crate::gui::cluster_panel::render_spot_settings(
+            ui,
+            &mut a.config.cluster_spots,
+            None,
+            lang,
+        );
+    };
+    for lang in Language::ALL {
+        let mut app = qso_form_test_app();
+        app.gui.appearance.language = lang;
+        let ctx = egui::Context::default();
+        let tree = v150_settle(&ctx, &mut app, view);
+        let name = tr(key::CLUSTER_WSJTX_CQ_SPOTS, lang);
+        let boxes = tree.names_with_role(Role::CheckBox);
+        assert!(boxes.iter().any(|n| n == name), "{lang:?}: {boxes:?}");
+        assert!(!app.config.cluster_spots.wsjtx_cq_spots);
+        let _ = v150_click(&ctx, &mut app, view, name);
+        assert!(app.config.cluster_spots.wsjtx_cq_spots, "{lang:?}");
+    }
+}
+
 /// `F-LOW-10`: spot wtyczki z częstotliwością `NaN` / `INFINITY` / spoza zakresu nie trafia
 /// na listę, tekst traci ANSI, a lista spotów lokalnych ma twardy limit.
 #[test]
@@ -14112,8 +14246,10 @@ fn v160_spot_version_bandmap_index_and_cluster_table_stay_in_step() {
     assert!(index.refresh(&app.cluster.spots, app.cluster.spots.version()));
     let version = app.cluster.spots.version();
 
-    tx.send(ClusterEvent::Spot(s9_spot("K3AA", 14_015.5, "up 1")))
-        .unwrap();
+    // `1A.1`: re-spot innego zgłaszającego to drugie niezależne zgłoszenie.
+    let mut respot = s9_spot("K3AA", 14_015.5, "up 1");
+    respot.spotter = "SP2BBB".to_string();
+    tx.send(ClusterEvent::Spot(respot)).unwrap();
     app.poll_cluster_events();
     assert_eq!(app.cluster.spots.len(), 10, "a re-spot is merged");
     assert_eq!(app.cluster.spots[0].dx_call, "K3AA");

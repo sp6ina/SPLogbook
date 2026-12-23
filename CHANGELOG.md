@@ -13,6 +13,12 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 
 ## [Unreleased]
 
+### Added
+
+- Spot settings: a switch that shows WSJT-X / JTDX CQ decodes in the cluster spot list and
+  the band map (off by default; switching it off removes the spots that came only from
+  WSJT-X).
+
 ---
 
 ## [1.5.0] - 2026-12-23

@@ -556,6 +556,18 @@ impl SpLogApp {
         self.cluster.spots.prune(limits, now_ts);
     }
 
+    /// Stosuje zmienione ustawienia spotów: po wyłączeniu dekodów CQ WSJT-X usuwa wpisy
+    /// zgłoszone wyłącznie przez WSJT-X (scalone z innym źródłem zostają), potem retencja
+    /// i limity listy.
+    pub fn apply_cluster_spot_settings(&mut self, now_ts: i64) {
+        if !self.config.cluster_spots.wsjtx_cq_spots {
+            self.cluster
+                .spots
+                .remove_source_only(crate::cluster::aggregator::SpotSource::Wsjtx);
+        }
+        self.prune_cluster_spots(now_ts);
+    }
+
     /// Odbiór asynchronicznych danych korespondenta z Callbook / HamQTH / Callook / QRZ
     pub fn poll_qrz_lookup(&mut self) {
         while let Ok(data) = self.runtime.qrz_lookup_rx.try_recv() {

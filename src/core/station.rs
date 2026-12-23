@@ -922,6 +922,9 @@ pub struct ClusterSpotSettings {
     pub sota_spots: bool,
     /// F-08: odstęp odpytywania API spotów w sekundach, najmniej 60.
     pub award_poll_secs: u32,
+    /// `v1.6.0` `1A.1`: dekody CQ z WSJT-X / JTDX na liście spotów klastra i na panoramie
+    /// pasma (domyślnie wyłączone, także dla starych konfiguracji bez tego pola).
+    pub wsjtx_cq_spots: bool,
 }
 
 impl Default for ClusterSpotSettings {
@@ -936,6 +939,7 @@ impl Default for ClusterSpotSettings {
             pota_spots: false,
             sota_spots: false,
             award_poll_secs: 120,
+            wsjtx_cq_spots: false,
         }
     }
 }

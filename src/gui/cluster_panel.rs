@@ -908,7 +908,7 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     );
 
     if save_settings {
-        app.prune_cluster_spots(jiff::Timestamp::now().as_second());
+        app.apply_cluster_spot_settings(jiff::Timestamp::now().as_second());
         app.save_station_config();
     }
     if let Some((spot, pota, sota)) = tune_target {
@@ -1021,7 +1021,7 @@ fn add_cluster_from_dialog(app: &mut SpLogApp) -> bool {
 }
 
 /// Ustawienia spotów; zwraca `true`, gdy coś się zmieniło.
-fn render_spot_settings(
+pub(crate) fn render_spot_settings(
     ui: &mut egui::Ui,
     settings: &mut ClusterSpotSettings,
     award_error: Option<&(crate::cluster::award_spots::AwardProgram, String)>,
@@ -1070,6 +1070,13 @@ fn render_spot_settings(
             .size(10.0)
             .color(ui.palette().text_muted),
     );
+    ui.separator();
+    changed |= ui
+        .checkbox(
+            &mut settings.wsjtx_cq_spots,
+            tr(key::CLUSTER_WSJTX_CQ_SPOTS, lang),
+        )
+        .changed();
     ui.separator();
     ui.label(egui::RichText::new(tr(key::CLUSTER_AWARD_SPOTS_HEADING, lang)).strong());
     changed |= ui

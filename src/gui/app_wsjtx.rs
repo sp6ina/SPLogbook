@@ -182,11 +182,12 @@ impl SpLogApp {
     }
 
     /// Stacja wołająca CQ w nowym dekodzie WSJT-X / JTDX trafia do agregatora spotów
-    /// (źródło `Wsjtx`, z własnym limitem listy). Dekody powtórzone (Replay), spoza eteru
-    /// i bez znanej częstotliwości wybierania są pomijane.
+    /// (źródło `Wsjtx`, z własnym limitem listy), jeśli operator włączył to w ustawieniach
+    /// spotów (`wsjtx_cq_spots`, domyślnie wyłączone). Dekody powtórzone (Replay), spoza
+    /// eteru i bez znanej częstotliwości wybierania są pomijane.
     fn ingest_wsjtx_cq_spot(&mut self, decode: &WsjtxDecode) {
         use crate::cluster::aggregator::{SpotOrigin, SpotSource};
-        if !decode.is_new || decode.off_air {
+        if !self.config.cluster_spots.wsjtx_cq_spots || !decode.is_new || decode.off_air {
             return;
         }
         let Some(caller) = decode.cq_caller() else {

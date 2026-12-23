@@ -11,7 +11,10 @@
 //!   mniejszej niż [`DEDUP_TOLERANCE_KHZ`] to ta sama stacja. Zgłoszenie w oknie
 //!   [`DEDUP_WINDOW_SECS`] od poprzedniego jest z nim scalane (świeższy czas i zgłaszający,
 //!   niepusty komentarz, program POTA/SOTA i współrzędne bez utraty, suma źródeł i liczba
-//!   zgłoszeń); późniejsze zgłoszenie zastępuje stary wpis.
+//!   niezależnych zgłoszeń); późniejsze zgłoszenie zastępuje stary wpis.
+//! - **Niezależne zgłoszenia:** [`SpotOrigin::reports`] rośnie tylko przy nowej parze
+//!   (źródło, zgłaszający) w obrębie wpisu ([`SpotReporters`]); cykliczne pobranie tej samej
+//!   aktywacji z API POTA/SOTA odświeża wpis, ale nie zwiększa licznika.
 //! - **Limity:** lista nigdy nie przekracza [`MAX_SPOTS_HARD`] ani limitu z ustawień,
 //!   a źródła lokalne mają własne, ciaśniejsze limity ([`SpotSource::hard_cap`]). Przy
 //!   przepełnieniu odpada spot najdawniej zgłoszony (koniec listy).
@@ -29,6 +32,8 @@ pub const MAX_SPOTS_HARD: usize = 5000;
 pub const MAX_LOCAL_SPOTS: usize = 100;
 /// Limit spotów z dekodów WSJT-X / JTDX.
 pub const MAX_WSJTX_SPOTS: usize = 300;
+/// Najwięcej par (źródło, zgłaszający) zapamiętanych w jednym wpisie ([`SpotReporters`]).
+pub const MAX_TRACKED_REPORTERS: usize = 16;
 /// Dwa zgłoszenia tego samego znaku na tym samym paśmie bliżej niż ta odległość (kHz)
 /// dotyczą tej samej stacji (jak w `v1.5.0`).
 pub const DEDUP_TOLERANCE_KHZ: f64 = 2.0;
@@ -141,17 +146,103 @@ impl SpotSources {
     }
 }
 
+/// Zgłaszający jednego wpisu: odciski par (źródło, zgłaszający), najwyżej
+/// [`MAX_TRACKED_REPORTERS`] (stała tablica na stercie, przydzielana przy pierwszym
+/// odcisku — `DxSpot` w zdarzeniu `ClusterEvent::Spot` rośnie tylko o 16 B).
+///
+/// Odcisk to 32-bitowy FNV-1a z identyfikatora źródła i znaku zgłaszającego po normalizacji
+/// (trim + wielkie litery), więc stan jest deterministyczny. Po zapełnieniu tablicy nowa
+/// para zastępuje najdawniej dodaną (pierścień): przy więcej niż [`MAX_TRACKED_REPORTERS`]
+/// różnych zgłaszających w jednym oknie powrót zapomnianej pary może zostać policzony
+/// ponownie, a kolizja odcisków może co najwyżej nie policzyć jednego zgłoszenia.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SpotReporters {
+    fingerprints: Option<Box<[u32; MAX_TRACKED_REPORTERS]>>,
+    len: u8,
+    next: u8,
+}
+
+impl SpotReporters {
+    /// Pusty zbiór (bez przydziału pamięci).
+    pub const fn new() -> Self {
+        Self {
+            fingerprints: None,
+            len: 0,
+            next: 0,
+        }
+    }
+
+    /// Odcisk pary (źródło, zgłaszający).
+    pub fn fingerprint(source: SpotSource, spotter: &str) -> u32 {
+        const OFFSET: u32 = 0x811c_9dc5;
+        const PRIME: u32 = 0x0100_0193;
+        let bytes = source
+            .id()
+            .bytes()
+            .chain(std::iter::once(0xff))
+            .chain(spotter.trim().bytes().map(|b| b.to_ascii_uppercase()));
+        bytes.fold(OFFSET, |hash, byte| {
+            (hash ^ u32::from(byte)).wrapping_mul(PRIME)
+        })
+    }
+
+    /// Zapamiętane odciski.
+    pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        let known: &[u32] = match &self.fingerprints {
+            Some(slots) => &slots[..usize::from(self.len)],
+            None => &[],
+        };
+        known.iter().copied()
+    }
+
+    pub fn contains(&self, fingerprint: u32) -> bool {
+        self.iter().any(|known| known == fingerprint)
+    }
+
+    /// Liczba zapamiętanych par (najwyżej [`MAX_TRACKED_REPORTERS`]).
+    pub const fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Dodaje odcisk; zwraca `true`, gdy para jest nowa w tym wpisie.
+    pub fn insert(&mut self, fingerprint: u32) -> bool {
+        if self.contains(fingerprint) {
+            return false;
+        }
+        let len = self.len();
+        let slots = self
+            .fingerprints
+            .get_or_insert_with(|| Box::new([0; MAX_TRACKED_REPORTERS]));
+        if len < MAX_TRACKED_REPORTERS {
+            slots[len] = fingerprint;
+            self.len += 1;
+        } else {
+            let next = usize::from(self.next);
+            slots[next] = fingerprint;
+            self.next = u8::try_from((next + 1) % MAX_TRACKED_REPORTERS).unwrap_or(0);
+        }
+        true
+    }
+}
+
 /// Pochodzenie spotu: źródło ostatniego zgłoszenia i informacja o scaleniu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpotOrigin {
     /// Źródło ostatniego zgłoszenia.
     pub source: SpotSource,
     /// Wszystkie źródła scalone w tym wpisie.
     pub sources: SpotSources,
-    /// Liczba scalonych zgłoszeń (co najmniej 1).
+    /// Liczba niezależnych zgłoszeń (co najmniej 1): różnych par (źródło, zgłaszający)
+    /// scalonych w tym wpisie.
     pub reports: u32,
     /// Czas UTC (s) pierwszego zgłoszenia scalonego w tym wpisie.
     pub first_seen: i64,
+    /// Pary (źródło, zgłaszający), które już policzono w [`Self::reports`].
+    pub reporters: SpotReporters,
 }
 
 impl SpotOrigin {
@@ -162,6 +253,7 @@ impl SpotOrigin {
             sources: SpotSources::only(source),
             reports: 1,
             first_seen: 0,
+            reporters: SpotReporters::new(),
         }
     }
 
@@ -398,6 +490,9 @@ impl SpotAggregator {
             first_seen: spot.received_at,
             ..SpotOrigin::new(source)
         };
+        spot.origin
+            .reporters
+            .insert(SpotReporters::fingerprint(source, &spot.spotter));
 
         let key = SpotKey::of(&spot);
         let previous = self.spots.iter().position(|old| {
@@ -449,6 +544,19 @@ impl SpotAggregator {
         removed
     }
 
+    /// Usuwa wpisy zgłoszone wyłącznie przez `source` (np. po wyłączeniu dekodów WSJT-X
+    /// w ustawieniach); wpis scalony z innym źródłem zostaje. Zwraca liczbę usuniętych.
+    pub fn remove_source_only(&mut self, source: SpotSource) -> usize {
+        let only = SpotSources::only(source);
+        let before = self.spots.len();
+        self.spots.retain(|spot| spot.origin.sources != only);
+        let removed = before - self.spots.len();
+        if removed > 0 {
+            self.changed();
+        }
+        removed
+    }
+
     /// Ręczne wyczyszczenie listy.
     pub fn clear(&mut self) {
         self.spots.clear();
@@ -487,10 +595,17 @@ impl SpotAggregator {
 /// Scala zgłoszenie `new` z wpisem `old` tej samej stacji. Świeższe zgłoszenie wyznacza
 /// czas, zgłaszającego, częstotliwość i źródło; nic, czego nie ma drugie zgłoszenie,
 /// nie ginie (komentarz, program POTA/SOTA, współrzędne, potwierdzenie człowieka, FT8).
-fn merge(old: DxSpot, new: DxSpot) -> DxSpot {
+/// Liczba zgłoszeń rośnie tylko o pary (źródło, zgłaszający) nowe dla tego wpisu.
+fn merge(mut old: DxSpot, new: DxSpot) -> DxSpot {
     let first_seen = old.origin.first_seen.min(new.origin.first_seen);
     let sources = old.origin.sources.union(new.origin.sources);
-    let reports = old.origin.reports.saturating_add(new.origin.reports);
+    let mut reporters = std::mem::take(&mut old.origin.reporters);
+    let mut reports = old.origin.reports;
+    for fingerprint in new.origin.reporters.iter() {
+        if reporters.insert(fingerprint) {
+            reports = reports.saturating_add(1);
+        }
+    }
     let is_skimmer = old.is_skimmer && new.is_skimmer;
     let is_ft8 = old.is_ft8 || new.is_ft8;
     let (mut fresh, stale) = if new.received_at >= old.received_at {
@@ -511,6 +626,7 @@ fn merge(old: DxSpot, new: DxSpot) -> DxSpot {
     fresh.is_ft8 = is_ft8;
     fresh.origin.sources = sources;
     fresh.origin.reports = reports;
+    fresh.origin.reporters = reporters;
     fresh.origin.first_seen = first_seen;
     fresh
 }
@@ -827,6 +943,107 @@ mod tests {
         ] {
             assert!(!field.chars().any(char::is_control), "{field:?}");
         }
+    }
+
+    /// `1A.1`: cykliczne pobrania tej samej aktywacji z API POTA (to samo źródło i ten sam
+    /// zgłaszający) to jedno zgłoszenie; licznik rośnie dopiero przy nowym zgłaszającym albo
+    /// nowym źródle, a powtórzenie odświeża czas wpisu.
+    #[test]
+    fn repeated_polls_of_one_activation_count_as_one_report() {
+        let mut list = SpotAggregator::new();
+        for poll in 0..6 {
+            let mut activation = spot(SpotSource::Pota, "N0POTA", 14_062.0, NOW + poll * 120);
+            activation.spotter = "N0POTA".to_string();
+            activation.award = Some(pota("US-0001"));
+            list.ingest(activation, LIMITS);
+        }
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].origin.reports, 1, "six polls, one report");
+        assert_eq!(
+            list[0].received_at,
+            NOW + 5 * 120,
+            "a repeat refreshes the time"
+        );
+
+        let mut telnet = spot(SpotSource::Telnet, "N0POTA", 14_062.1, NOW + 700);
+        telnet.spotter = "SP2BBB".to_string();
+        list.ingest(telnet.clone(), LIMITS);
+        assert_eq!(list[0].origin.reports, 2, "a second spotter on Telnet");
+        telnet.received_at = NOW + 760;
+        telnet.spotter = " sp2bbb ".to_string();
+        list.ingest(telnet, LIMITS);
+        assert_eq!(list[0].origin.reports, 2, "the same Telnet spotter again");
+        assert_eq!(list[0].received_at, NOW + 760);
+
+        let mut same_spotter_other_source = spot(SpotSource::Sota, "N0POTA", 14_062.0, NOW + 800);
+        same_spotter_other_source.spotter = "N0POTA".to_string();
+        list.ingest(same_spotter_other_source, LIMITS);
+        assert_eq!(
+            list[0].origin.reports, 3,
+            "the same spotter from another source"
+        );
+        assert_eq!(list[0].award, Some(pota("US-0001")));
+    }
+
+    /// Stan licznika jest ograniczony: tablica par ma stały rozmiar, każda nowa para liczy się
+    /// raz, a odciski są deterministyczne i rozróżniają źródło oraz zgłaszającego.
+    #[test]
+    fn the_reporter_state_is_bounded_and_deterministic() {
+        assert_eq!(
+            SpotReporters::fingerprint(SpotSource::Telnet, " sp2bbb "),
+            SpotReporters::fingerprint(SpotSource::Telnet, "SP2BBB")
+        );
+        assert_ne!(
+            SpotReporters::fingerprint(SpotSource::Telnet, "SP2BBB"),
+            SpotReporters::fingerprint(SpotSource::Pota, "SP2BBB")
+        );
+        let mut list = SpotAggregator::new();
+        for n in 0..40_i64 {
+            let mut report = spot(SpotSource::Telnet, "VP8DX", 14_020.0, NOW + n);
+            report.spotter = format!("DL{n}ZZ");
+            list.ingest(report, LIMITS);
+            assert!(list[0].origin.reporters.len() <= MAX_TRACKED_REPORTERS);
+        }
+        assert_eq!(list[0].origin.reports, 40, "40 different spotters");
+        assert_eq!(list[0].origin.reporters.len(), MAX_TRACKED_REPORTERS);
+        let mut recent = spot(SpotSource::Telnet, "VP8DX", 14_020.0, NOW + 50);
+        recent.spotter = "DL39ZZ".to_string();
+        list.ingest(recent, LIMITS);
+        assert_eq!(
+            list[0].origin.reports, 40,
+            "a remembered spotter is not counted twice"
+        );
+    }
+
+    /// `1A.1`: wyłączenie źródła usuwa tylko wpisy zgłoszone wyłącznie przez nie; wpis
+    /// scalony z innym źródłem zostaje, a usunięcie podnosi wersję (`B-14`).
+    #[test]
+    fn removing_a_source_drops_only_its_own_entries_and_moves_the_version() {
+        let mut list = SpotAggregator::new();
+        list.ingest(spot(SpotSource::Wsjtx, "JA1FT8", 14_074.5, NOW), LIMITS);
+        list.ingest(spot(SpotSource::Telnet, "DL1XYZ", 14_075.0, NOW), LIMITS);
+        list.ingest(
+            spot(SpotSource::Wsjtx, "DL1XYZ", 14_075.5, NOW + 15),
+            LIMITS,
+        );
+        list.ingest(spot(SpotSource::Wsjtx, "VK2FT4", 7_047.5, NOW + 30), LIMITS);
+        list.ingest(spot(SpotSource::Pota, "K1POTA", 14_062.0, NOW + 30), LIMITS);
+        assert_eq!(list.len(), 4);
+        let before = list.version();
+
+        assert_eq!(list.remove_source_only(SpotSource::Wsjtx), 2);
+        assert!(list.version() > before);
+        let calls: Vec<&str> = list.iter().map(|s| s.dx_call.as_str()).collect();
+        assert_eq!(calls, vec!["K1POTA", "DL1XYZ"]);
+        assert_eq!(
+            list[1].origin.source,
+            SpotSource::Wsjtx,
+            "the merged entry stays although its last report came from WSJT-X"
+        );
+
+        let after = list.version();
+        assert_eq!(list.remove_source_only(SpotSource::Wsjtx), 0);
+        assert_eq!(list.version(), after, "nothing removed, no new version");
     }
 
     /// Deterministyczny strumień z kolizjami: limity trzymają, a wersja rośnie monotonicznie.

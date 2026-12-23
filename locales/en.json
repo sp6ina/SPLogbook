@@ -1983,6 +1983,7 @@
   "cluster.badge_legend": "⭐ new DXCC · ✨ new band · ◆ new mode · ✓ worked",
   "cluster.show_on_sdr": "Show spots of the band on the SDR panadapter",
   "cluster.show_on_sdr_hint": "For a CAT link via TCI (ExpertSDR, Thetis) or FlexRadio SmartSDR 2.3+. The colour matches the spot badge.",
+  "cluster.wsjtx_cq_spots": "Show WSJT-X / JTDX CQ decodes in the spot list and band map",
   "cluster.award_spots_heading": "POTA / SOTA activation spots",
   "cluster.award_pota": "Fetch POTA spots (api.pota.app)",
   "cluster.award_sota": "Fetch SOTA spots (SOTAwatch)",
