@@ -2,7 +2,8 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 //! Wspólny agregator spotów: jedna lista spotów ze wszystkich źródeł (DX Cluster Telnet,
-//! POTA, SOTA, dekody WSJT-X, spoty lokalne; RBN i WWFF w kolejnych bramkach).
+//! skimmery RBN przekazywane przez węzeł, POTA, SOTA, dekody WSJT-X, spoty lokalne; WWFF
+//! w kolejnej bramce).
 //!
 //! Moduł jest czysty i deterministyczny — bez sieci, zegara i blokad; czas („teraz”)
 //! podaje wywołujący. Zasady:
@@ -16,14 +17,19 @@
 //!   (źródło, zgłaszający) w obrębie wpisu ([`SpotReporters`]); cykliczne pobranie tej samej
 //!   aktywacji z API POTA/SOTA odświeża wpis, ale nie zwiększa licznika.
 //! - **Limity:** lista nigdy nie przekracza [`MAX_SPOTS_HARD`] ani limitu z ustawień,
-//!   a źródła lokalne mają własne, ciaśniejsze limity ([`SpotSource::hard_cap`]). Przy
-//!   przepełnieniu odpada spot najdawniej zgłoszony (koniec listy).
+//!   a źródła lokalne i skimmery RBN mają własne, ciaśniejsze limity
+//!   ([`SpotSource::hard_cap`], [`RBN_LIST_SHARE`]). Przy przepełnieniu odpada spot najdawniej
+//!   zgłoszony (koniec listy).
+//! - **Dane skimmerów:** wpis z wielu skimmerów ma najlepszy SNR, najświeższą prędkość i liczbę
+//!   różnych skimmerów ([`crate::cluster::rbn::RbnInfo`]), także po scaleniu ze zgłoszeniem
+//!   człowieka.
 //! - **Retencja:** spoty starsze niż limit wieku z ustawień są usuwane.
 //! - **Wersja:** każda zmiana listy zwiększa [`SpotAggregator::version`] (`B-14`), z której
 //!   korzysta indeks pasków panoramy i wirtualizacja tabeli klastra.
 //! - **Utwardzenie (`F-LOW-10`):** częstotliwość musi być skończona i leżeć w zakresie
 //!   [`SPOT_FREQ_KHZ_RANGE`]; pola tekstowe tracą sekwencje ANSI i znaki sterujące.
 
+use crate::cluster::rbn::RbnInfo;
 use crate::cluster::telnet::DxSpot;
 
 /// Twardy górny limit liczby spotów niezależnie od ustawień (górna granica ustawień).
@@ -32,8 +38,16 @@ pub const MAX_SPOTS_HARD: usize = 5000;
 pub const MAX_LOCAL_SPOTS: usize = 100;
 /// Limit spotów z dekodów WSJT-X / JTDX.
 pub const MAX_WSJTX_SPOTS: usize = 300;
+/// Limit spotów, których ostatnie zgłoszenie pochodzi od skimmera RBN. Po scaleniu to jeden
+/// wpis na stację i pasmo, a tyle różnych stacji naraz słychać tylko w dużych zawodach.
+pub const MAX_RBN_SPOTS: usize = 1000;
+/// Największa część listy (licznik, mianownik) dla RBN: skimmery zgłaszają stacje bez przerwy,
+/// więc bez tego limitu przy domyślnych 500 spotach wypchnęłyby rzadsze zgłoszenia ludzi.
+pub const RBN_LIST_SHARE: (usize, usize) = (3, 5);
 /// Najwięcej par (źródło, zgłaszający) zapamiętanych w jednym wpisie ([`SpotReporters`]).
-pub const MAX_TRACKED_REPORTERS: usize = 16;
+/// Silną stację słyszy kilkadziesiąt skimmerów RBN, a każdy powtarza zgłoszenie co kilka
+/// minut; mniejszy stan liczyłby te same skimmery wielokrotnie.
+pub const MAX_TRACKED_REPORTERS: usize = 128;
 /// Dwa zgłoszenia tego samego znaku na tym samym paśmie bliżej niż ta odległość (kHz)
 /// dotyczą tej samej stacji (jak w `v1.5.0`).
 pub const DEDUP_TOLERANCE_KHZ: f64 = 2.0;
@@ -53,7 +67,7 @@ pub enum SpotSource {
     /// DX Cluster (Telnet).
     #[default]
     Telnet,
-    /// Reverse Beacon Network (klient w podbramce 1B).
+    /// Skimmer Reverse Beacon Network przekazany przez węzeł DX Clustera (`-#`).
     Rbn,
     /// Parks on the Air (API POTA).
     Pota,
@@ -101,7 +115,8 @@ impl SpotSource {
         match self {
             Self::Local => MAX_LOCAL_SPOTS,
             Self::Wsjtx => MAX_WSJTX_SPOTS,
-            Self::Telnet | Self::Rbn | Self::Pota | Self::Sota | Self::Wwff => MAX_SPOTS_HARD,
+            Self::Rbn => MAX_RBN_SPOTS,
+            Self::Telnet | Self::Pota | Self::Sota | Self::Wwff => MAX_SPOTS_HARD,
         }
     }
 }
@@ -284,7 +299,12 @@ impl SpotLimits {
     }
 
     fn cap_for(self, source: SpotSource) -> usize {
-        source.hard_cap().min(self.max_spots())
+        let max_spots = self.max_spots();
+        let share = match source {
+            SpotSource::Rbn => (max_spots * RBN_LIST_SHARE.0 / RBN_LIST_SHARE.1).max(1),
+            _ => max_spots,
+        };
+        source.hard_cap().min(share)
     }
 }
 
@@ -595,8 +615,9 @@ impl SpotAggregator {
 /// Scala zgłoszenie `new` z wpisem `old` tej samej stacji. Świeższe zgłoszenie wyznacza
 /// czas, zgłaszającego, częstotliwość i źródło; nic, czego nie ma drugie zgłoszenie,
 /// nie ginie (komentarz, program POTA/SOTA, współrzędne, potwierdzenie człowieka, FT8).
-/// Liczba zgłoszeń rośnie tylko o pary (źródło, zgłaszający) nowe dla tego wpisu.
-fn merge(mut old: DxSpot, new: DxSpot) -> DxSpot {
+/// Liczba zgłoszeń rośnie tylko o pary (źródło, zgłaszający) nowe dla tego wpisu, a dane
+/// skimmerów zachowują najlepszy SNR ([`RbnInfo::merge`]).
+fn merge(mut old: DxSpot, mut new: DxSpot) -> DxSpot {
     let first_seen = old.origin.first_seen.min(new.origin.first_seen);
     let sources = old.origin.sources.union(new.origin.sources);
     let mut reporters = std::mem::take(&mut old.origin.reporters);
@@ -606,9 +627,23 @@ fn merge(mut old: DxSpot, new: DxSpot) -> DxSpot {
             reports = reports.saturating_add(1);
         }
     }
+    let new_is_fresher = new.received_at >= old.received_at;
+    let new_reporter = reports > old.origin.reports;
+    let rbn = match (old.rbn.take(), new.rbn.take()) {
+        (Some(known), Some(heard)) => {
+            let skimmers = known.skimmers.saturating_add(u32::from(new_reporter));
+            let (stale, fresh) = if new_is_fresher {
+                (known, heard)
+            } else {
+                (heard, known)
+            };
+            Some(Box::new(RbnInfo::merge(*stale, *fresh, skimmers)))
+        }
+        (known, heard) => known.or(heard),
+    };
     let is_skimmer = old.is_skimmer && new.is_skimmer;
     let is_ft8 = old.is_ft8 || new.is_ft8;
-    let (mut fresh, stale) = if new.received_at >= old.received_at {
+    let (mut fresh, stale) = if new_is_fresher {
         (new, old)
     } else {
         (old, new)
@@ -622,6 +657,7 @@ fn merge(mut old: DxSpot, new: DxSpot) -> DxSpot {
     if fresh.coords.is_none() {
         fresh.coords = stale.coords;
     }
+    fresh.rbn = rbn;
     fresh.is_skimmer = is_skimmer;
     fresh.is_ft8 = is_ft8;
     fresh.origin.sources = sources;
@@ -656,6 +692,7 @@ mod tests {
             coords: None,
             award: None,
             origin: SpotOrigin::new(source),
+            rbn: None,
         }
     }
 
@@ -998,21 +1035,168 @@ mod tests {
             SpotReporters::fingerprint(SpotSource::Pota, "SP2BBB")
         );
         let mut list = SpotAggregator::new();
-        for n in 0..40_i64 {
+        let spotters = MAX_TRACKED_REPORTERS as i64 + 24;
+        for n in 0..spotters {
             let mut report = spot(SpotSource::Telnet, "VP8DX", 14_020.0, NOW + n);
             report.spotter = format!("DL{n}ZZ");
             list.ingest(report, LIMITS);
             assert!(list[0].origin.reporters.len() <= MAX_TRACKED_REPORTERS);
         }
-        assert_eq!(list[0].origin.reports, 40, "40 different spotters");
+        assert_eq!(
+            i64::from(list[0].origin.reports),
+            spotters,
+            "different spotters"
+        );
         assert_eq!(list[0].origin.reporters.len(), MAX_TRACKED_REPORTERS);
-        let mut recent = spot(SpotSource::Telnet, "VP8DX", 14_020.0, NOW + 50);
-        recent.spotter = "DL39ZZ".to_string();
+        let mut recent = spot(SpotSource::Telnet, "VP8DX", 14_020.0, NOW + spotters);
+        recent.spotter = format!("DL{}ZZ", spotters - 1);
         list.ingest(recent, LIMITS);
         assert_eq!(
-            list[0].origin.reports, 40,
+            i64::from(list[0].origin.reports),
+            spotters,
             "a remembered spotter is not counted twice"
         );
+    }
+
+    /// `1B`: `reports` to liczba skimmerów, które słyszą stację; ponowne zgłoszenia tych samych
+    /// skimmerów (RBN powtarza je co kilka minut) nie zwiększają licznika.
+    #[test]
+    fn rbn_reports_count_the_skimmers_that_hear_the_station() {
+        for skimmers in [5_i64, 60] {
+            let mut list = SpotAggregator::new();
+            for round in 0..3 {
+                for n in 0..skimmers {
+                    let mut heard = spot(SpotSource::Rbn, "K0TST", 14_025.0, NOW + round * 600 + n);
+                    heard.spotter = format!("DK{n}TST-#");
+                    heard.is_skimmer = true;
+                    list.ingest(heard, LIMITS);
+                }
+            }
+            assert_eq!(list.len(), 1);
+            assert_eq!(i64::from(list[0].origin.reports), skimmers);
+        }
+    }
+
+    fn heard(line: &str, at: i64) -> DxSpot {
+        let mut spot = crate::cluster::telnet::parse_dx_spot(line).expect(line);
+        spot.received_at = at;
+        spot
+    }
+
+    /// `1B`: wpis z wielu skimmerów ma najlepszy SNR (i skimmer, który go dał), najświeższą
+    /// prędkość i liczbę różnych skimmerów; spóźnione zgłoszenie nie cofa prędkości.
+    #[test]
+    fn reports_of_many_skimmers_keep_the_best_snr_and_the_freshest_speed() {
+        use crate::cluster::rbn::SpeedUnit::Wpm;
+        let mut list = SpotAggregator::new();
+        for (line, at) in [
+            (
+                "DX de DK1TST-#: 14025.1 K0TST CW 12 dB 22 WPM CQ 1415Z",
+                NOW,
+            ),
+            (
+                "DX de W0TST-2-#: 14025.0 K0TST CW 31 dB 23 WPM CQ 1415Z",
+                NOW + 5,
+            ),
+            (
+                "DX de DK2TST-#: 14025.1 K0TST CW 8 dB 24 WPM CQ 1416Z",
+                NOW + 60,
+            ),
+            (
+                "DX de DK1TST-#: 14025.1 K0TST CW 14 dB 25 WPM CQ 1420Z",
+                NOW + 300,
+            ),
+            (
+                "DX de DK3TST-#: 14025.1 K0TST CW 5 dB 19 WPM CQ 1414Z",
+                NOW - 60,
+            ),
+        ] {
+            assert!(list.ingest(heard(line, at), LIMITS).is_accepted());
+        }
+        assert_eq!(list.len(), 1);
+        let rbn = list[0].rbn.as_deref().expect("skimmer data");
+        assert_eq!(rbn.snr_db, Some(31));
+        assert_eq!(rbn.skimmer, "W0TST-2");
+        assert_eq!(rbn.speed, Some((25, Wpm)));
+        assert_eq!(rbn.skimmers, 4, "DK1TST reported twice");
+        assert_eq!(list[0].origin.reports, 4);
+        assert_eq!(list[0].origin.source, SpotSource::Rbn);
+        assert_eq!(list[0].spotter, "DK1TST-#");
+    }
+
+    /// `1B`: zgłoszenie człowieka i skimmerów to jeden wpis człowieka z danymi RBN, niezależnie
+    /// od kolejności; człowiek nie jest liczony jako skimmer.
+    #[test]
+    fn a_human_report_merged_with_rbn_stays_human_and_keeps_the_skimmer_data() {
+        let skimmer = "DX de DK1TST-#: 14025.1 K0TST CW 12 dB 22 WPM CQ 1415Z";
+        let human = "DX de W0TST: 14025.0 K0TST UP 2 1415Z";
+        for (first, second) in [(skimmer, human), (human, skimmer)] {
+            let mut list = SpotAggregator::new();
+            list.ingest(heard(first, NOW), LIMITS);
+            list.ingest(heard(second, NOW + 30), LIMITS);
+            assert_eq!(list.len(), 1);
+            let spot = &list[0];
+            assert!(!spot.is_skimmer, "the human report wins");
+            assert_eq!(
+                spot.origin.sources.iter().collect::<Vec<_>>(),
+                [SpotSource::Telnet, SpotSource::Rbn]
+            );
+            assert_eq!(spot.origin.reports, 2);
+            let rbn = spot.rbn.as_deref().expect("skimmer data");
+            assert_eq!(rbn.snr_db, Some(12));
+            assert_eq!(rbn.skimmers, 1);
+        }
+    }
+
+    /// `1B`: po oknie scalania dane skimmerów poprzedniego wpisu nie przechodzą dalej.
+    #[test]
+    fn skimmer_data_does_not_outlive_the_deduplication_window() {
+        let mut list = SpotAggregator::new();
+        list.ingest(
+            heard(
+                "DX de DK1TST-#: 14025.1 K0TST CW 12 dB 22 WPM CQ 1415Z",
+                NOW,
+            ),
+            LIMITS,
+        );
+        list.ingest(
+            heard(
+                "DX de W0TST: 14025.0 K0TST UP 2 1440Z",
+                NOW + DEDUP_WINDOW_SECS + 1,
+            ),
+            LIMITS,
+        );
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].rbn, None);
+    }
+
+    /// `1B`: skimmery nie wypychają spotów ludzi — RBN zajmuje najwyżej 3/5 listy i nigdy
+    /// więcej niż `MAX_RBN_SPOTS`.
+    #[test]
+    fn rbn_spots_are_capped_and_leave_room_for_other_sources() {
+        for (max_spots, rbn_cap) in [(500, 300), (50, 30), (1, 1), (5000, MAX_RBN_SPOTS)] {
+            let limits = SpotLimits {
+                max_spots,
+                ..LIMITS
+            };
+            let humans = max_spots.saturating_sub(rbn_cap).min(200);
+            let mut list = SpotAggregator::new();
+            for n in 0..humans {
+                list.ingest(
+                    spot(SpotSource::Telnet, &format!("SP{n}T"), 14_025.0, NOW),
+                    limits,
+                );
+            }
+            for n in 0..(MAX_RBN_SPOTS + 200) {
+                list.ingest(
+                    spot(SpotSource::Rbn, &format!("K{n}R"), 7_010.0, NOW),
+                    limits,
+                );
+            }
+            assert_eq!(list.count_of(SpotSource::Rbn), rbn_cap, "{max_spots}");
+            assert_eq!(list.count_of(SpotSource::Telnet), humans, "{max_spots}");
+            assert_eq!(list[0].dx_call, format!("K{}R", MAX_RBN_SPOTS + 199));
+        }
     }
 
     /// `1A.1`: wyłączenie źródła usuwa tylko wpisy zgłoszone wyłącznie przez nie; wpis

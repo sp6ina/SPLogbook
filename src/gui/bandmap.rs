@@ -878,6 +878,7 @@ mod tests {
             coords: None,
             award: None,
             origin: crate::cluster::aggregator::SpotOrigin::default(),
+            rbn: None,
         }
     }
 

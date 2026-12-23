@@ -20,6 +20,27 @@ impl SpLogApp {
             .map(|info| [info.latitude, info.longitude]);
     }
 
+    /// Odległość od stacji operatora do skimmera RBN, który zgłosił spot — raz, przy przyjęciu
+    /// spotu; bez lokatora stacji albo dla nieznanego prefiksu pozostaje nieznana.
+    pub(crate) fn locate_skimmer(&self, spot: &mut DxSpot) {
+        let Some(rbn) = spot.rbn.as_mut() else {
+            return;
+        };
+        let call = crate::cluster::rbn::skimmer_base_call(&rbn.skimmer);
+        rbn.distance_km = self
+            .distance_to_callsign_km(call)
+            .map(|km| km.round() as u32);
+    }
+
+    /// Odległość (km) od lokatora stacji do środka kraju znaku (z pliku krajów); `None` bez
+    /// lokatora stacji albo dla nieznanego prefiksu.
+    fn distance_to_callsign_km(&self, callsign: &str) -> Option<f64> {
+        let mine = locator_to_coordinates(&self.config.station.gridsquare).ok()?;
+        let info = self.services.prefix_matcher.lookup(callsign)?;
+        let there = crate::core::geo::Coordinates::new(info.latitude, info.longitude);
+        Some(calculate_distance_km(mine, there)).filter(|km| km.is_finite())
+    }
+
     /// Aktualizuje podpowiedzi SCP, rozpoznanie DXCC, azymut i dystans po wpisaniu znaku
     pub fn on_callsign_changed(&mut self) {
         let clean = self.entry.callsign.trim().to_uppercase();

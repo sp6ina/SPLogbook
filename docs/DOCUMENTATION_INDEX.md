@@ -30,6 +30,7 @@ not listed in this index.
 | `docs/KNOWN_ISSUES.md` | open defects, open decisions, not-implemented areas, environment limits | CURRENT |
 | `docs/SECURITY_PROCESS.md` | maintainer security process: audit policy, key handling, fail-closed rules, CI controls | CURRENT |
 | `docs/DOCUMENTATION_INDEX.md` | this index | CURRENT |
+| `tests/fixtures/rbn/README.md` | origin (synthetic), content and format of the skimmer spot and node greeting fixtures | CURRENT |
 
 ## 3. Architecture
 

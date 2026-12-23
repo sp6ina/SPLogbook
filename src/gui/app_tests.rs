@@ -6168,6 +6168,7 @@ fn s9_spot(call: &str, frequency_khz: f64, comment: &str) -> crate::cluster::tel
         origin: crate::cluster::aggregator::SpotOrigin::new(
             crate::cluster::aggregator::SpotSource::Telnet,
         ),
+        rbn: None,
     }
 }
 
@@ -13867,6 +13868,7 @@ fn v160_spot(dx_call: &str, frequency_khz: f64, band: &str) -> crate::cluster::t
         coords: None,
         award: None,
         origin: crate::cluster::aggregator::SpotOrigin::default(),
+        rbn: None,
     }
 }
 
@@ -14292,4 +14294,95 @@ fn v160_spot_version_bandmap_index_and_cluster_table_stay_in_step() {
     );
     let index = &mut app.gui.windows.bandmap_spots;
     assert!(index.refresh(&app.cluster.spots, app.cluster.spots.version()));
+}
+
+// ==========================================================================================
+// v1.6.0 #1, podbramka 1B: spoty skimmerów RBN przez węzeł DX Clustera
+// ==========================================================================================
+
+fn v160_rbn_line(app: &mut SpLogApp, line: &str) {
+    let spot = crate::cluster::telnet::parse_dx_spot(line).expect(line);
+    let _ = app.ingest_spot(spot);
+}
+
+/// Baza prefiksów z Niemcami i USA (długość geograficzna w `cty.dat` jest dodatnia na zachód).
+fn v160_skimmer_prefixes() -> PrefixMatcher {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cty.dat");
+    std::fs::write(
+        &path,
+        "Fed. Rep. of Germany:     14:  28:  EU:   51.00:   -10.00:    -1.0:  DL:\n    DK,DL;\n\
+         United States:            05:  08:  NA:   37.60:    91.87:     5.0:  K:\n    K,W;\n",
+    )
+    .unwrap();
+    PrefixMatcher::load_from_country_files(&path, None)
+        .unwrap()
+        .0
+}
+
+/// `1B`: odległość do skimmera z najlepszym SNR liczy się raz, przy przyjęciu spotu, z lokatora
+/// stacji i bazy prefiksów; bez lokatora albo bez prefiksu jest nieznana.
+#[test]
+fn v160_the_distance_to_the_best_skimmer_is_known_or_missing_but_never_invented() {
+    let near = "DX de DL0TST-#: 14025.1 K0TST CW 12 dB 22 WPM CQ 1415Z";
+    let far = "DX de W0TST-2-#: 14025.1 K0TST CW 31 dB 22 WPM CQ 1415Z";
+    let weak = "DX de DL0TST-#: 14025.1 K0TST CW 3 dB 22 WPM CQ 1416Z";
+    let distance = |app: &SpLogApp| app.cluster.spots[0].rbn.as_ref().unwrap().distance_km;
+
+    let mut app = qso_form_test_app();
+    app.services.prefix_matcher = Arc::new(v160_skimmer_prefixes());
+    app.config.station.gridsquare = "JO81".to_string();
+    v160_rbn_line(&mut app, near);
+    let germany = distance(&app).expect("known prefix and locator");
+    assert!((100..1000).contains(&germany), "{germany}");
+    v160_rbn_line(&mut app, far);
+    let usa = distance(&app).expect("known prefix and locator");
+    assert!((6000..10_000).contains(&usa), "{usa}");
+    v160_rbn_line(&mut app, weak);
+    assert_eq!(distance(&app), Some(usa), "the best SNR still decides");
+
+    v160_rbn_line(
+        &mut app,
+        "DX de 0QQ-#: 7010.0 G0TST CW 12 dB 22 WPM CQ 1415Z",
+    );
+    assert_eq!(app.cluster.spots[0].dx_call, "G0TST");
+    assert_eq!(distance(&app), None, "unknown prefix");
+
+    for locator in ["", "??", "ZZ99"] {
+        let mut app = qso_form_test_app();
+        app.services.prefix_matcher = Arc::new(v160_skimmer_prefixes());
+        app.config.station.gridsquare = locator.to_string();
+        v160_rbn_line(&mut app, near);
+        assert_eq!(distance(&app), None, "locator {locator:?}");
+    }
+}
+
+/// `1B`: dane skimmera nie wchodzą do formatu spotu (REST, zapis).
+#[test]
+fn v160_skimmer_data_is_not_part_of_the_spot_format() {
+    let line = "DX de DL0TST-#: 14025.1 K0TST CW 12 dB 22 WPM CQ 1415Z";
+    let spot = crate::cluster::telnet::parse_dx_spot(line).unwrap();
+    assert!(spot.rbn.is_some());
+    let json = serde_json::to_value(&spot).unwrap();
+    let mut fields: Vec<&str> = json
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        [
+            "band",
+            "comment",
+            "dx_call",
+            "frequency_khz",
+            "is_ft8",
+            "is_skimmer",
+            "received_at",
+            "spotter",
+            "time_utc"
+        ]
+    );
 }

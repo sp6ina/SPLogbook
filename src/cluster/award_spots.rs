@@ -396,6 +396,7 @@ fn award_spot(
         coords: None,
         origin: crate::cluster::aggregator::SpotOrigin::new(program.source()),
         award: Some(SpotAward { program, reference }),
+        rbn: None,
     })
 }
 

@@ -331,6 +331,7 @@ impl SpLogApp {
             origin: crate::cluster::aggregator::SpotOrigin::new(
                 crate::cluster::aggregator::SpotSource::Local,
             ),
+            rbn: None,
         };
         if !self.ingest_spot(spot).is_accepted() {
             return;

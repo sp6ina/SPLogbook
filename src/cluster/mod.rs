@@ -3,5 +3,6 @@
 
 pub mod aggregator;
 pub mod award_spots;
+pub mod rbn;
 pub mod spot_info;
 pub mod telnet;

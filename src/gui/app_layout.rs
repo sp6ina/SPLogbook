@@ -851,6 +851,7 @@ impl SpLogApp {
                     origin: crate::cluster::aggregator::SpotOrigin::new(
                         crate::cluster::aggregator::SpotSource::Local,
                     ),
+                    rbn: None,
                 };
                 let _ = self.ingest_spot(spot);
                 let toast_msg = Msg::new(key::CLUSTER_SPOT_SENT)

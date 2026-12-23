@@ -865,6 +865,7 @@ fn synthetic_spot(rng: &mut Rng, pool: &[(String, usize)], n: usize) -> DxSpot {
         origin: splogbook::cluster::aggregator::SpotOrigin::new(
             splogbook::cluster::aggregator::SpotSource::Telnet,
         ),
+        rbn: None,
     }
 }
 

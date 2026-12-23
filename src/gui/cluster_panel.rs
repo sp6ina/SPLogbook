@@ -1165,6 +1165,7 @@ mod tests {
                     reference: reference.to_string(),
                 },
             ),
+            rbn: None,
         }
     }
 

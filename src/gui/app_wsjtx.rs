@@ -219,6 +219,7 @@ impl SpLogApp {
             coords: None,
             award: None,
             origin: SpotOrigin::new(SpotSource::Wsjtx),
+            rbn: None,
         };
         let _ = self.ingest_spot(spot);
     }

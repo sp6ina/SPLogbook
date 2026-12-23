@@ -1,0 +1,15 @@
+# SYNTHETIC fixture (not a recording); see README.md.
+# Spots with missing or damaged fields.
+DX de DK0TST-#:   14025.1  K0TST        CW    25     22 WPM  CQ      1415Z
+DX de DK0TST-#:   14025.1  K0TST        CW    INFINITY dB  99999999 WPM  CQ  1415Z
+DX de DK0TST-#:   14025.1  K0TST        CW    25 dB  0 WPM  XYZZY    1415Z
+DX de DK0TST-#:   14025.1  K0TST        QQQ   NaN dB  22             1415Z
+DX de DK0TST-#:   14025.1  K0TST        CW    99999 dB  -5 WPM       1415Z
+# Lines that are not spots.
+DX de DK0TST-#:   14025.1  K0TST        CW    25 dB  22 WPM  C
+DX de DK0TST-#:   14025.1
+DX de DK0TST-#:
+DX de DK0TST-#:   INFINITY  K0TST       CW    25 dB  22 WPM  CQ      1415Z
+DX de DK0TST-#:   NaN      K0TST        CW    25 dB  22 WPM  CQ      1415Z
+DX de DK0TST-#:   0.0      K0TST        CW    25 dB  22 WPM  CQ      1415Z
+DX de DK0TST-#:   14.0.2   K0TST        CW    25 dB  22 WPM  CQ      1415Z

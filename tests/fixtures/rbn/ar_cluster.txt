@@ -1,0 +1,6 @@
+# SYNTHETIC fixture (not a recording); see README.md.
+DX de DK0TST-#:    14025.1  K0TST         CW 25 dB 22 WPM CQ               1415Z
+DX de W0TST-3-#:    3505.0  SP9TST/P      CW 6 dB 31 WPM CQ                1416Z
+DX de DK0TST-#:    14084.0  EA0TST        RTTY 17 dB 45 BPS CQ             1416Z
+DX de DK0TST-#:    14100.0  VE0TST        CW 11 dB 22 WPM NCDXF B          1417Z
+DX de W0TST-#:     14074.0  PY0TST        FT8 -12 dB CQ                    1417Z

@@ -40,6 +40,10 @@ pub struct DxSpot {
     /// Nie jest częścią formatu spotu (REST, zapis), stąd `serde(skip)`.
     #[serde(skip)]
     pub origin: crate::cluster::aggregator::SpotOrigin,
+    /// Dane skimmera RBN (SNR, prędkość, liczba skimmerów), gdy stację zgłosił skimmer.
+    /// Nie są częścią formatu spotu (REST, zapis), stąd `serde(skip)`.
+    #[serde(skip)]
+    pub rbn: Option<Box<crate::cluster::rbn::RbnInfo>>,
 }
 
 #[derive(Debug, Clone)]
@@ -497,6 +501,14 @@ pub fn parse_dx_spot(line: &str) -> Option<DxSpot> {
     let is_skimmer =
         spotter.contains("-#") || comment_upper.contains("BPS") || comment_upper.contains("WPM");
 
+    // Sufiks `-#` to pewny znacznik skimmera RBN; `WPM`/`BPS` w komentarzu tylko flaga.
+    let rbn = crate::cluster::rbn::RbnInfo::from_spot(&spotter, &comment).map(Box::new);
+    let source = if rbn.is_some() {
+        crate::cluster::aggregator::SpotSource::Rbn
+    } else {
+        crate::cluster::aggregator::SpotSource::Telnet
+    };
+
     Some(DxSpot {
         spotter,
         frequency_khz,
@@ -509,9 +521,8 @@ pub fn parse_dx_spot(line: &str) -> Option<DxSpot> {
         received_at: jiff::Timestamp::now().as_second(),
         coords: None,
         award: None,
-        origin: crate::cluster::aggregator::SpotOrigin::new(
-            crate::cluster::aggregator::SpotSource::Telnet,
-        ),
+        origin: crate::cluster::aggregator::SpotOrigin::new(source),
+        rbn,
     })
 }
 
@@ -560,6 +571,39 @@ mod tests {
         let spot = parse_dx_spot("DX de SK1MMR-#: 21074.0  DL1ABC     CW 25 dB  0800Z").unwrap();
         assert!(spot.is_skimmer);
         assert_eq!(spot.band, "15m");
+    }
+
+    /// `v1.6.0` `1B`: sufiks `-#` zgłaszającego to pewny znacznik skimmera RBN; samo `WPM`
+    /// w komentarzu zostaje spotem klastra z flagą skimmera (jak dotąd).
+    #[test]
+    fn v160_a_skimmer_suffix_marks_the_rbn_source() {
+        use crate::cluster::aggregator::SpotSource;
+        for (line, source, is_skimmer) in [
+            (
+                "DX de DK0TST-#: 14025.1 K0TST CW 25 dB 22 WPM CQ 1415Z",
+                SpotSource::Rbn,
+                true,
+            ),
+            (
+                "DX de W0TST-2-#: 14025.1 K0TST CW 9 dB 22 WPM CQ 1415Z",
+                SpotSource::Rbn,
+                true,
+            ),
+            (
+                "DX de W0TST: 14025.1 K0TST CW 25 dB 22 WPM CQ 1415Z",
+                SpotSource::Telnet,
+                true,
+            ),
+            (
+                "DX de W0TST-2: 14025.1 K0TST tnx QSO 1415Z",
+                SpotSource::Telnet,
+                false,
+            ),
+        ] {
+            let spot = parse_dx_spot(line).expect(line);
+            assert_eq!(spot.origin.source, source, "{line}");
+            assert_eq!(spot.is_skimmer, is_skimmer, "{line}");
+        }
     }
 
     #[test]

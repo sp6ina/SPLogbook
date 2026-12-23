@@ -404,13 +404,14 @@ impl SpLogApp {
     }
 
     /// Przekazuje spot do agregatora spotów (źródło w `spot.origin.source`): współrzędne
-    /// z bazy prefiksów, walidacja, deduplikacja i limity listy.
+    /// i odległość do skimmera z bazy prefiksów, walidacja, deduplikacja i limity listy.
     pub(crate) fn ingest_spot(
         &mut self,
         mut spot: crate::cluster::telnet::DxSpot,
     ) -> crate::cluster::aggregator::SpotIngest {
         crate::cluster::aggregator::sanitize_spot(&mut spot);
         self.locate_spot(&mut spot);
+        self.locate_skimmer(&mut spot);
         let limits = self.spot_limits();
         let outcome = self.cluster.spots.ingest(spot, limits);
         if let crate::cluster::aggregator::SpotIngest::Rejected(reason) = outcome {
