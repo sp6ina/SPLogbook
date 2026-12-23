@@ -7,6 +7,7 @@ pub mod app;
 pub mod astronomy_dialog;
 pub mod awards_matrix;
 pub mod bandmap;
+pub mod bandmap_spots;
 pub mod bandplan_editor;
 pub mod cat_diagnostics;
 pub mod cat_settings;

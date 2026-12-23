@@ -351,7 +351,7 @@ impl SpLogApp {
                 if uses_serial {
                     self.contest.stx += 1;
                 }
-                self.invalidate_cluster_badges();
+                self.mark_wsjtx_marks_stale();
                 self.apply_post_effects(&outcome);
                 if let Some(ref issue) = outcome.advisory_issue {
                     log::warn!(
@@ -383,7 +383,7 @@ impl SpLogApp {
 
         match self.services.ingestor.ingest(qso, QsoOrigin::Js8Call) {
             Ok(outcome) => {
-                self.invalidate_cluster_badges();
+                self.mark_wsjtx_marks_stale();
                 self.apply_post_effects(&outcome);
                 if let Some(ref issue) = outcome.advisory_issue {
                     log::warn!(
@@ -414,7 +414,7 @@ impl SpLogApp {
     pub fn handle_lan_qso(&mut self, qso: QsoRecord) {
         match self.services.ingestor.ingest(qso, QsoOrigin::LanPeer) {
             Ok(outcome) => {
-                self.invalidate_cluster_badges();
+                self.mark_wsjtx_marks_stale();
                 self.apply_post_effects(&outcome);
                 if let Some(ref issue) = outcome.advisory_issue {
                     log::warn!(
@@ -597,8 +597,8 @@ impl SpLogApp {
     pub fn rebuild_awards_full(&mut self) {
         self.reload_qsos();
         self.request_log_load(crate::core::log_index::loader::steps::AWARDS);
-        // Stan nagród się zmienił — odznaki spotów klastra są nieaktualne.
-        self.invalidate_cluster_badges();
+        // Stan nagród się zmienił — wyróżnienia w WSJT-X są nieaktualne.
+        self.mark_wsjtx_marks_stale();
     }
 
     /// Usunięte QSO znikają z indeksu (delta) i zaznaczenia; stan dyplomów przelicza się w tle.
@@ -608,7 +608,7 @@ impl SpLogApp {
             .retain(|id| !ids.contains(id));
         // `v1.5.0` #6c (O2): delta usunięcia już doręczona — jedno nałożenie na indeks.
         self.apply_own_mutation(ids, &[]);
-        self.invalidate_cluster_badges();
+        self.mark_wsjtx_marks_stale();
     }
 
     /// Pokazuje zapisane QSO bez przeładowania dziennika: delta indeksu po `id` (O9). Rekordy
@@ -1131,7 +1131,7 @@ impl SpLogApp {
             Some(qso) => {
                 // Delta indeksu i przebudowa dyplomów w tle; `QsoLogged` po niej (MED-08).
                 self.apply_stored_qso(&qso);
-                self.invalidate_cluster_badges();
+                self.mark_wsjtx_marks_stale();
                 self.defer_qso_updated_event(&qso);
             }
             None => self.rebuild_awards_full(),

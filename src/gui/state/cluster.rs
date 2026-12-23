@@ -52,6 +52,27 @@ impl SpotBadgeKind {
         Self::Standard,
     ];
 
+    /// Czy stacja jest potrzebna: nowy kraj, pasmo, emisja albo slot.
+    pub const fn is_needed(self) -> bool {
+        matches!(
+            self,
+            Self::NewDxcc | Self::NewBand | Self::NewMode | Self::NewSlot
+        )
+    }
+
+    /// Ważność na panoramie: mniejsza liczba = pierwszeństwo miejsca i rysowania.
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::NewDxcc => 0,
+            Self::NewBand => 1,
+            Self::NewMode => 2,
+            Self::NewSlot => 3,
+            Self::Unconfirmed => 4,
+            Self::Standard => 5,
+            Self::Worked => 6,
+        }
+    }
+
     /// Pełna nazwa statusu.
     pub fn name(self, lang: Language) -> &'static str {
         tr(
@@ -131,12 +152,24 @@ impl SpotBadgeKind {
     }
 }
 
-/// Dane, z których policzono oceny w `badge_cache`; po zmianie którejkolwiek cache jest pusty.
+/// Ocena spotu w cache z tym, od czego zależy: krajem i stacją (znak, pasmo i emisja).
+#[derive(Debug, Clone, Copy)]
+pub struct CachedBadge {
+    pub assessment: SpotAssessment,
+    pub dxcc: Option<u32>,
+    pub station: Option<u64>,
+}
+
+/// Dane, z których policzono oceny w `badge_cache`. Po zmianie dziennika znikają z niego oceny
+/// spotów, których zmiana mogła dotyczyć, a po zmianie zasad, plików krajów albo planu pasm —
+/// wszystkie.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BadgeBasis {
     /// Wersja migawki „needed” (`NeededState::version`).
     pub version: u64,
     pub rules: NeedRules,
+    /// Wersja plików krajów (`PrefixMatcher::rules_version`).
+    pub countries: u64,
     /// Własny plan pasm operatora (wyznacza emisję spotu bez emisji w komentarzu).
     pub bandplan: Option<BandPlan>,
 }
@@ -159,12 +192,16 @@ pub struct ClusterState {
     pub spots: SpotAggregator,
     /// Oceny spotów według skrótu ich danych (znak, częstotliwość, pasmo, komentarz). Jeden
     /// cache dla tabeli, panoramy pasma, panoramy SDR i wtyczek.
-    pub badge_cache: HashMap<u64, SpotAssessment>,
+    pub badge_cache: HashMap<u64, CachedBadge>,
     pub badge_basis: BadgeBasis,
-    /// Rośnie przy każdym opróżnieniu `badge_cache`.
+    /// Rośnie przy każdym usunięciu ocen z `badge_cache`.
     pub badge_epoch: u64,
+    /// Ile ocen policzono, zamiast wziąć je z cache (testy i pomiar).
+    pub badges_computed: u64,
     /// Oceny wszystkich spotów dla filtra statusu i panoramy.
     pub statuses: SpotStatuses,
+    /// Cel ostatniego skoku do potrzebnej stacji: częstotliwość (Hz) i znak.
+    pub last_jump: Option<(u64, String)>,
     /// Migawka „needed” aktywnego dziennika do oceny spotów (`v1.6.0` #1, `1C.1`).
     pub needed: NeededState,
     pub connected: bool,
@@ -209,7 +246,9 @@ impl Default for ClusterState {
             badge_cache: HashMap::new(),
             badge_basis: BadgeBasis::default(),
             badge_epoch: 0,
+            badges_computed: 0,
             statuses: SpotStatuses::default(),
+            last_jump: None,
             needed: NeededState::default(),
             connected: false,
             connecting: false,

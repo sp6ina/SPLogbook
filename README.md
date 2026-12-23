@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License GPLv3">
   <img src="https://img.shields.io/badge/Platform-Windows_%7C_GNU%2FLinux-blue.svg" alt="Platform">
   <a href="https://github.com/sp6ina/SPLogbook/actions"><img src="https://github.com/sp6ina/SPLogbook/actions/workflows/build-and-release.yml/badge.svg" alt="Build and Release"></a>
-  <img src="https://img.shields.io/badge/Tests-4946%2F4946_Passed-brightgreen.svg" alt="Tests">
+  <img src="https://img.shields.io/badge/Tests-4967%2F4967_Passed-brightgreen.svg" alt="Tests">
   <img src="https://img.shields.io/badge/i18n-7_Languages-cyan.svg" alt="7 languages">
 </p>
 
@@ -111,7 +111,8 @@ contests, award tracking, and optional online QSL services live in one dockable 
   optional POTA activator spots, and a multi-band IARU Region 1/2/3 band plan editor driving the
   band map and spot modes.
   The band map shows up to 4 strips at once (following the radio or pinned to a band, each
-  detachable into its own window).
+  detachable into its own window), marks every spot with its status and tunes to the next needed
+  station with one key.
 - **Propagation and satellites:** Built-in VOACAP-lite HF path model (MUF/LUF/FOT, band-opening
   matrix, grayline world map with embedded Natural Earth 110m vectors) and satellite pass
   planning with a simplified circular-orbit model (no SGP4/TLE): upcoming passes,
@@ -237,6 +238,7 @@ Press `F1` in the application for the full reference. Core bindings:
 | `F12` / `Ctrl+H` | Global | Built-in user manual |
 | `Ctrl+PgUp` / `Ctrl+PgDn` | Global | Switch workspace pages |
 | `Ctrl+D` / `Ctrl+B` / `Ctrl+M` / `Ctrl+K` | Global | Toggle DX cluster / band map / world map / CW terminal |
+| `Ctrl+J` / `Ctrl+Shift+J` | Global | Tune to the next / previous needed station on the VFO band |
 | `Ctrl+F` | Global | Advanced log filter |
 | `Ctrl+P` / `Ctrl+T` / `Ctrl+S` | Global | Station profiles / cycle theme / save configuration |
 | `Ctrl+E` / `Ctrl+I` | Global | CSV export / ADIF import |
@@ -422,9 +424,9 @@ cargo audit --deny warnings --no-yanked
 Canonical measured baseline (see [`docs/VERIFICATION_BASELINE.md`](docs/VERIFICATION_BASELINE.md)
 for per-suite details and measurement dates):
 
-- **Total Registered Tests**: 4957
-- **Total Executed Tests**: 4946
-- **Total Passed Tests**: 4946
+- **Total Registered Tests**: 4978
+- **Total Executed Tests**: 4967
+- **Total Passed Tests**: 4967
 - **Total Failed Tests**: 0
 - **Total Ignored Tests**: 11 (10 `#[ignore = "hardware-in-the-loop"]` in `tests/cat_native_7.rs` + 1 manual symbolizer helper in `src/core/crash_report.rs`)
 - **Total Filtered Tests**: 0 (unfiltered on Linux and in CI)

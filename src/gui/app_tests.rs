@@ -10960,6 +10960,7 @@ fn bandmap_three_pane_app() -> Box<SpLogApp> {
                 ..BandmapPane::default()
             },
         ],
+        ..BandmapConfig::default()
     };
     app.cat.rig_state.frequency_hz = 14_025_000;
     app.cluster.spots.replace_all(vec![
@@ -13456,7 +13457,10 @@ fn b1i_bandmap_shapes(
 ) -> Vec<egui::epaint::ClippedShape> {
     let mut app = Box::new(qso_form_test_app());
     app.gui.appearance.language = crate::core::i18n::Language::En;
-    app.config.bandmap = crate::core::bandmap_view::BandmapConfig { panes };
+    app.config.bandmap = crate::core::bandmap_view::BandmapConfig {
+        panes,
+        ..Default::default()
+    };
     app.cat.rig_state.frequency_hz = 7_074_000;
     app.cluster.spots.replace_all(
         (0..20)
@@ -14827,7 +14831,10 @@ fn v160_a_spot_is_standard_until_the_journal_is_loaded() {
         let mut app = seeded_file_app(dir.path(), &[("DEFAULT", rows)]);
         assert!(app.cluster.needed.snapshot("DEFAULT").is_none());
         assert_eq!(v160_badge_20m(&mut app, "SP9ABC"), SpotBadgeKind::Standard);
-        let reason = app.assess_spot("SP9ABC", "20m", Some("CW")).reason;
+        let reason = app
+            .assess_spot("SP9ABC", "20m", Some("CW"))
+            .assessment
+            .reason;
         assert!(reason.is_none(), "{reason:?}");
         assert!(app.settle_log(SETTLE) && app.settle_needed(SETTLE));
         assert_eq!(v160_badge_20m(&mut app, "SP9ABC"), expected, "{rows} QSOs");
@@ -15096,3 +15103,6 @@ fn v160_no_counters_are_read_after_the_shutdown() {
 // `v1.6.0` #1 (1C.2): ustawienia oceny spotów, podpowiedź, legenda, filtr statusu i panorama.
 #[path = "app_spot_status_tests.rs"]
 mod spot_status;
+
+#[path = "app_bandmap_status_tests.rs"]
+mod bandmap_status;

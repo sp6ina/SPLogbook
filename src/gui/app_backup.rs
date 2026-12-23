@@ -478,7 +478,7 @@ impl SpLogApp {
             LogStorage::File | LogStorage::MemoryOnly
         );
         self.rebuild_log_after_swap(live);
-        self.invalidate_cluster_badges();
+        self.mark_wsjtx_marks_stale();
     }
 
     /// Ponowne otwarcie bazy zawiodło: blokujący modal z wyborem, a baza zastępcza odrzuca

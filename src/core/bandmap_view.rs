@@ -64,12 +64,15 @@ impl Default for BandmapPane {
 #[serde(default)]
 pub struct BandmapConfig {
     pub panes: Vec<BandmapPane>,
+    /// `v1.6.0` `1C.2`: panorama pomija filtr statusu listy klastra.
+    pub ignore_status_filter: bool,
 }
 
 impl Default for BandmapConfig {
     fn default() -> Self {
         Self {
             panes: vec![BandmapPane::default()],
+            ignore_status_filter: false,
         }
     }
 }
@@ -87,7 +90,7 @@ impl BandmapConfig {
     pub fn normalize(&mut self) {
         self.panes.truncate(MAX_BANDMAP_PANES);
         if self.panes.is_empty() {
-            *self = Self::default();
+            self.panes = Self::default().panes;
             return;
         }
         let mut seen = std::collections::HashSet::new();
@@ -277,6 +280,7 @@ mod tests {
                     detached: true,
                 })
                 .collect(),
+            ignore_status_filter: false,
         };
         broken.normalize();
         assert_eq!(broken.panes.len(), MAX_BANDMAP_PANES);
@@ -288,7 +292,10 @@ mod tests {
         assert_eq!(broken.panes[1].source, BandSource::Auto, "unknown band");
         assert_eq!((broken.panes[2].zoom, broken.panes[2].center_hz), (1, None));
         assert_eq!(broken.docked_count(), 1, "one pane back in the main view");
-        let mut empty = BandmapConfig { panes: Vec::new() };
+        let mut empty = BandmapConfig {
+            panes: Vec::new(),
+            ignore_status_filter: false,
+        };
         empty.normalize();
         assert_eq!(empty, BandmapConfig::default());
         let json = serde_json::to_string(&broken).unwrap();
@@ -341,6 +348,7 @@ mod tests {
         };
         let mut config = BandmapConfig {
             panes: vec![pane(u32::MAX), pane(u32::MAX), pane(0)],
+            ignore_status_filter: false,
         };
         config.normalize();
         let mut ids: Vec<u32> = config.panes.iter().map(|p| p.id).collect();
@@ -356,6 +364,7 @@ mod tests {
         // Zwykła konfiguracja: `add_pane` dalej daje `max + 1`.
         let mut plain = BandmapConfig {
             panes: vec![pane(0), pane(2)],
+            ignore_status_filter: false,
         };
         assert_eq!(plain.add_pane(BandSource::Auto), Some(3));
     }

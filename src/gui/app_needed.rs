@@ -8,8 +8,8 @@ use super::SpLogApp;
 use crate::cluster::spot_info::{self, SpotMode};
 use crate::cluster::telnet::DxSpot;
 use crate::core::log_index::loader::steps;
-use crate::core::spot_need::{SpotAssessment, SpotFacts, assess};
-use crate::gui::state::cluster::BadgeBasis;
+use crate::core::spot_need::{SpotAssessment, SpotFacts, assess, station_key};
+use crate::gui::state::cluster::{BadgeBasis, CachedBadge};
 use crate::gui::state::spot_filter::StatusFilter;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
@@ -77,23 +77,23 @@ impl SpLogApp {
         }
     }
 
-    /// Ocena stacji spotu: status i powód. Bez migawki aktywnego dziennika — zwykły spot.
-    pub(crate) fn assess_spot(&self, call: &str, band: &str, mode: Option<&str>) -> SpotAssessment {
+    /// Ocena stacji spotu (status i powód) z krajem i stacją, od których zależy. Bez migawki
+    /// aktywnego dziennika — zwykły spot.
+    pub(crate) fn assess_spot(&self, call: &str, band: &str, mode: Option<&str>) -> CachedBadge {
         let snapshot = self.cluster.needed.snapshot(&self.active_journal.id);
-        let dxcc = snapshot
-            .and_then(|_| self.services.prefix_matcher.lookup(call))
-            .map(|info| info.dxcc);
+        let country = self.services.prefix_matcher.lookup(call);
         let facts = SpotFacts {
             call,
-            dxcc,
+            dxcc: country.map(|info| info.dxcc),
             band,
             mode,
         };
-        assess(
-            snapshot.map(Arc::as_ref),
-            &facts,
-            &self.config.cluster_spots.need,
-        )
+        let rules = &self.config.cluster_spots.need;
+        CachedBadge {
+            assessment: assess(snapshot.map(Arc::as_ref), &facts, rules),
+            dxcc: facts.dxcc,
+            station: mode.map(|mode| station_key(call, band, mode)),
+        }
     }
 
     /// Emisja spotu z komentarza albo planu pasm operatora.
@@ -106,19 +106,32 @@ impl SpLogApp {
         )
     }
 
-    /// Opróżnia cache ocen, gdy zmieniła się migawka dziennika, zasady oceny albo plan pasm.
+    /// Usuwa z cache oceny, które mogły się zmienić: po zmianie QSO tylko spotów tego samego
+    /// kraju i tej samej stacji, a po wczytaniu migawki, zmianie zasad oceny, plików krajów albo
+    /// planu pasm — wszystkie.
     fn refresh_badges(&mut self) {
         let version = self.cluster.needed.version(&self.active_journal.id);
-        let basis = &self.cluster.badge_basis;
-        if basis.version == version
-            && basis.rules == self.config.cluster_spots.need
-            && basis.bandplan == self.config.bandplan
-        {
+        let countries = self.services.prefix_matcher.rules_version();
+        let basis = &mut self.cluster.badge_basis;
+        let same_rules = basis.rules == self.config.cluster_spots.need
+            && basis.countries == countries
+            && basis.bandplan == self.config.bandplan;
+        if same_rules && basis.version == version {
+            return;
+        }
+        let touched = self.cluster.needed.take_touched(basis.version);
+        if let Some(touched) = touched.filter(|_| same_rules && version != 0) {
+            basis.version = version;
+            self.cluster
+                .badge_cache
+                .retain(|_, badge| !touched.affects(badge.dxcc, badge.station));
+            self.cluster.badge_epoch = self.cluster.badge_epoch.wrapping_add(1);
             return;
         }
         self.cluster.badge_basis = BadgeBasis {
             version,
             rules: self.config.cluster_spots.need.clone(),
+            countries,
             bandplan: self.config.bandplan.clone(),
         };
         self.cluster.clear_badges();
@@ -126,17 +139,18 @@ impl SpLogApp {
 
     fn cached_assessment(&mut self, spot: &DxSpot) -> SpotAssessment {
         let key = badge_key(spot);
-        if let Some(&assessment) = self.cluster.badge_cache.get(&key) {
-            return assessment;
+        if let Some(badge) = self.cluster.badge_cache.get(&key) {
+            return badge.assessment;
         }
         let mode = self.spot_mode(spot);
         let mode_name = mode.as_ref().map(SpotMode::log_mode);
-        let assessment = self.assess_spot(&spot.dx_call, &spot.band, mode_name);
+        let badge = self.assess_spot(&spot.dx_call, &spot.band, mode_name);
         if self.cluster.badge_cache.len() >= BADGE_CACHE_LIMIT {
             self.cluster.badge_cache.clear();
         }
-        self.cluster.badge_cache.insert(key, assessment);
-        assessment
+        self.cluster.badge_cache.insert(key, badge);
+        self.cluster.badges_computed += 1;
+        badge.assessment
     }
 
     /// Ocena spotu (status i powód) z cache wspólnego dla tabeli klastra, panoramy pasma,
@@ -159,6 +173,18 @@ impl SpLogApp {
         } else {
             StatusFilter::All
         }
+    }
+
+    /// Ocena spotu na pozycji `index` listy z ostatniego [`Self::refresh_spot_statuses`]; gdy
+    /// lista zmieniła się od tego czasu — zwykły spot do następnej klatki.
+    pub(crate) fn listed_assessment(&self, index: usize) -> SpotAssessment {
+        let statuses = &self.cluster.statuses;
+        let key = (self.cluster.spots.version(), self.cluster.badge_epoch);
+        if statuses.key != Some(key) {
+            return SpotAssessment::UNKNOWN;
+        }
+        let listed = statuses.list.get(index).copied();
+        listed.unwrap_or(SpotAssessment::UNKNOWN)
     }
 
     /// Oceny wszystkich spotów listy, w jej kolejności, w `cluster.statuses`. Liczone od nowa

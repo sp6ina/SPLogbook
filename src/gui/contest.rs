@@ -870,7 +870,7 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                     .text(lang),
                             );
                         }
-                        app.invalidate_cluster_badges();
+                        app.mark_wsjtx_marks_stale();
                         app.apply_post_effects(&outcome);
                         if uses_serial {
                             app.contest.stx += 1;

@@ -38,6 +38,12 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 - Status filter of the cluster spots: all, needed only, needed and not confirmed, hide worked, or
   an own selection. The number of spots it hides is shown above the table, and nothing is hidden
   before the journal is loaded.
+- Band map: every spot has the mark and the colour of its status, a tooltip with the frequency,
+  the age, the spotter and the "why needed" text, and the station list below has the same marks.
+  A spot first reported less than 3 minutes ago is bold, older ones fade with age. The status
+  filter of the cluster list applies here too and can be switched off for the band map only.
+- `Ctrl+J` / `Ctrl+Shift+J`, two buttons on the band map and two commands in the Command Palette
+  tune to the next / previous needed station on the VFO band, in the same way as the `QSY` button.
 
 ### Changed
 
@@ -50,7 +56,12 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   accept 60 m contacts for any award, including DXCC. The same applies to the bands without a
   DXCC single-band award (2190, 630, 4 and 1.25 m, 33 cm). Every band can be switched on or off
   in the spot settings.
-- The legend of the spot marks lists every mark, also `◊` and `○`.
+- The legend of the spot marks lists every mark, also `◊` and `○`, and is the same in the cluster
+  settings and on the band map.
+- Band map labels that do not fit are hidden in the `+N` marker from the least important status,
+  so a new entity is no longer covered by worked stations. The tooltip of the marker is sorted by
+  importance. The station list draws only its visible rows.
+- A screen reader gets the number of spots by status on the band map.
 
 ### Fixed
 

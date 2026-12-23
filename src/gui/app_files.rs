@@ -22,7 +22,7 @@ impl SpLogApp {
         match self.services.ingestor.import_batch(parsed, &options) {
             Ok(import_report) => {
                 self.reload_qsos();
-                self.invalidate_cluster_badges();
+                self.mark_wsjtx_marks_stale();
                 let inserted = import_report.inserted;
                 let mut msg = Msg::new(key::IMPORT_SUCCESS_SOURCE)
                     .arg("count", inserted)

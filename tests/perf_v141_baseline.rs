@@ -947,7 +947,7 @@ fn skimmer_spots_scenario(h: &mut Harness, calls: &[String]) -> Value {
     let badges = &h.app.cluster.badge_cache;
     let marked = badges
         .values()
-        .filter(|badge| badge.need != splogbook::core::spot_need::SpotNeed::Standard)
+        .filter(|badge| badge.assessment.need != splogbook::core::spot_need::SpotNeed::Standard)
         .count();
     let journal = &h.app.active_journal.id;
     assert!(
@@ -958,6 +958,133 @@ fn skimmer_spots_scenario(h: &mut Harness, calls: &[String]) -> Value {
     json!({ "frames": distribution(&frames), "lines_sent": sent, "spots_in_state": spots.len(),
             "spots_with_several_skimmers": merged, "badges": badges.len(),
             "badges_marked": marked, "needed_reload_ms": round3(needed_reload_ms) })
+}
+
+/// Four band map strips with 5 000 listed spots, the "needed only" status filter and 50 cluster
+/// lines per second. Half of the stations belong to an entity that is not in the journal, so
+/// every strip draws hundreds of needed spots and hides as many. Fail-closed when it does not.
+fn bandmap_needed_scenario(h: &mut Harness, calls: &[String], work_dir: &Path) -> Value {
+    use splogbook::core::bandmap_view::{BandSource, BandmapConfig, BandmapPane};
+    const SPOTS: usize = 5_000;
+    const STRIPS: [(&str, f64); 4] = [
+        ("80m", 3_500.0),
+        ("40m", 7_000.0),
+        ("20m", 14_000.0),
+        ("15m", 21_000.0),
+    ];
+    let dir = work_dir.join("bandmap_countries");
+    std::fs::create_dir_all(&dir).expect("PERF FAIL-CLOSED: country directory");
+    write_country_files(&dir);
+    for (file, line) in [
+        (
+            "cty.dat",
+            "New Entity:   15:   28:  OC:     7.00:   -134.00:     0.0:  T8:\n    T8;\n",
+        ),
+        (
+            "cty.csv",
+            "T8,New Entity,22,OC,15,28,7.00,-134.00,0.0,T8;\n",
+        ),
+    ] {
+        let path = dir.join(file);
+        let text = std::fs::read_to_string(&path).expect("PERF FAIL-CLOSED: country file");
+        std::fs::write(&path, text + line).expect("PERF FAIL-CLOSED: country file");
+    }
+    let (matcher, _) =
+        PrefixMatcher::load_from_country_files(&dir.join("cty.dat"), Some(&dir.join("cty.csv")))
+            .expect("PERF FAIL-CLOSED: country files with a new entity");
+    h.app.services.prefix_matcher = Arc::new(matcher);
+
+    let panel = h.app.views.panel_mut(Tile::Bandmap);
+    panel.visible = true;
+    panel.floating = false;
+    h.app.sync_dock_state();
+    let dock = &mut h.app.gui.workspace.dock_state;
+    let path = dock
+        .find_tab(&Tile::Bandmap.id().to_string())
+        .expect("PERF FAIL-CLOSED: the band map tile is not docked");
+    let _ = dock.set_active_tab(path);
+    h.app.config.bandmap = BandmapConfig {
+        panes: (0..)
+            .zip(STRIPS)
+            .map(|(id, (band, _))| BandmapPane {
+                id,
+                source: BandSource::Fixed(band.into()),
+                ..BandmapPane::default()
+            })
+            .collect(),
+        ..BandmapConfig::default()
+    };
+    h.app.config.cluster_spots.max_spots = SPOTS;
+    h.app.config.cluster_spots.max_age_minutes = 60;
+    h.app.cluster.filter_status = "NEEDED".to_string();
+    h.app.cluster.badge_cache.clear();
+
+    // Station `n`: a new entity for even numbers, a call from the journal for odd ones.
+    let line = |n: usize| {
+        let (_, start) = STRIPS[n % STRIPS.len()];
+        let khz = start + ((n / STRIPS.len()) % 1_500) as f64 * 0.2;
+        let call = if (n / STRIPS.len()).is_multiple_of(2) {
+            let letter =
+                |shift: usize| char::from(b'A' + ((n / 26_usize.pow(shift as u32)) % 26) as u8);
+            format!("T8{}{}{}{}", n % 10, letter(0), letter(1), letter(2))
+        } else {
+            calls[n % calls.len()].clone()
+        };
+        let text = format!(
+            "DX de SP{}TST: {khz:.1} {call} CW CQ {:02}{:02}Z",
+            n % 10,
+            (n / 60) % 24,
+            n % 60
+        );
+        splogbook::cluster::telnet::parse_dx_spot(&text)
+            .unwrap_or_else(|| panic!("PERF FAIL-CLOSED: cluster line {text}"))
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.cluster.event_rx = Some(rx);
+    h.app
+        .cluster
+        .spots
+        .replace_all((0..SPOTS).map(line).collect());
+    let rebuilds_before = h.app.cluster.statuses.rebuilds;
+    let mut budget = 0.0f64;
+    let mut sent = 0usize;
+    let frames = h.frames(600, |_, _| {
+        budget += 50.0 * FRAME_DT;
+        while budget >= 1.0 {
+            tx.send(ClusterEvent::Spot(line(SPOTS + sent)))
+                .expect("PERF FAIL-CLOSED: spot channel");
+            sent += 1;
+            budget -= 1.0;
+        }
+        Vec::new()
+    });
+
+    let listed = h.app.cluster.spots.len();
+    let strips: Vec<(usize, usize)> = h
+        .app
+        .config
+        .bandmap
+        .panes
+        .iter()
+        .map(|pane| splogbook::gui::bandmap::pane_view(&h.app, pane))
+        .map(|view| (view.spots.len(), view.hidden))
+        .collect();
+    assert!(
+        listed > SPOTS * 9 / 10
+            && strips
+                .iter()
+                .all(|(shown, hidden)| *shown > 200 && *hidden > 200),
+        "PERF FAIL-CLOSED: {listed} spots listed, strips (shown, hidden): {strips:?}"
+    );
+    let rebuilds = h.app.cluster.statuses.rebuilds - rebuilds_before;
+    assert!(
+        rebuilds > 100 && rebuilds <= 700,
+        "PERF FAIL-CLOSED: the spots were assessed {rebuilds} times"
+    );
+    json!({ "frames": distribution(&frames), "lines_sent": sent, "spots_in_state": listed,
+            "strips_shown": strips.iter().map(|s| s.0).collect::<Vec<_>>(),
+            "assessed_lists": rebuilds,
+            "strips_hidden": strips.iter().map(|s| s.1).collect::<Vec<_>>() })
 }
 
 fn unique_test_call(i: usize) -> String {
@@ -1622,6 +1749,10 @@ fn run_child() -> Value {
         "skimmer_spots_50_per_s".into(),
         skimmer_spots_scenario(&mut h, &pool_of_calls),
     );
+    scenarios.insert(
+        "bandmap_needed_50_per_s".into(),
+        bandmap_needed_scenario(&mut h, &pool_of_calls, &work_dir),
+    );
     let mem_json = |m: Option<(u64, u64, u64)>| {
         m.map_or(Value::Null, |(rss, peak, private)| {
             json!({ "rss_bytes": rss, "peak_rss_bytes": peak, "private_bytes": private })
@@ -1871,6 +2002,10 @@ const FRAME_SCENARIOS: &[(&str, &str)] = &[
     (
         "skimmer_spots_50_per_s",
         "/scenarios/skimmer_spots_50_per_s/frames",
+    ),
+    (
+        "bandmap_needed_50_per_s",
+        "/scenarios/bandmap_needed_50_per_s/frames",
     ),
     ("log_qso_next_frame", "/scenarios/log_qso/next_frame"),
     ("edit_qso_next_frame", "/scenarios/edit_qso/next_frame"),

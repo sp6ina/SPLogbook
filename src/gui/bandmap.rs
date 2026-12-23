@@ -10,7 +10,14 @@ use crate::core::bandplan::{AMATEUR_BANDS, BandDefinition, SegmentMode, get_band
 use crate::core::i18n::{Msg, key, tr};
 use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
+use crate::gui::bandmap_spots::{
+    FADE_LEVELS, JumpDirection, SpotAge, faded, spot_age, spot_tooltip, status_summary,
+};
+use crate::gui::cluster_panel::SpotCells;
 use crate::gui::icons;
+use crate::gui::shortcuts::{AppAction, ShortcutRegistry};
+use crate::gui::spot_status::legend_text;
+use crate::gui::state::SpotBadgeKind;
 use crate::gui::theme::ThemeExt;
 use eframe::egui;
 
@@ -173,7 +180,7 @@ pub struct BandSpotIndex {
     pub rebuilds: u64,
 }
 
-fn spot_hz(spot: &DxSpot) -> u64 {
+pub(crate) fn spot_hz(spot: &DxSpot) -> u64 {
     (spot.frequency_khz * 1000.0).round().max(0.0) as u64
 }
 
@@ -221,8 +228,10 @@ pub struct PaneView {
     pub band: &'static BandDefinition,
     /// Widoczny zakres skali `[min, max]` w Hz.
     pub range: (u64, u64),
-    /// Pozycje spotów pasma (lista stacji pod skalą).
+    /// Pozycje spotów pasma, które przepuszcza filtr statusu (lista stacji pod skalą).
     pub spots: Vec<usize>,
+    /// Ile spotów pasma ukrył filtr statusu.
+    pub hidden: usize,
     /// Znacznik VFO — tylko gdy VFO leży w widocznym zakresie tego paska.
     pub vfo_marker: bool,
     /// Znacznik częstotliwości nadawania przy pracy split.
@@ -241,10 +250,18 @@ pub fn pane_view(app: &SpLogApp, pane: &BandmapPane) -> PaneView {
         .rig_state
         .tx_frequency_hz
         .filter(|hz| app.cat.rig_state.split_enabled && marker_visible(range, *hz));
+    let in_band = app.gui.windows.bandmap_spots.in_band(band.name);
+    let filter = app.bandmap_status_filter();
+    let spots: Vec<usize> = in_band
+        .iter()
+        .copied()
+        .filter(|n| filter.shows(app.listed_assessment(*n).need.into()))
+        .collect();
     PaneView {
         band,
         range,
-        spots: app.gui.windows.bandmap_spots.in_band(band.name).to_vec(),
+        hidden: in_band.len() - spots.len(),
+        spots,
         vfo_marker: marker_visible(range, vfo_hz),
         split_marker,
     }
@@ -267,6 +284,10 @@ pub enum BandmapAction {
     Tune(u64),
     /// QSY na spot: VFO, znak i referencje w formularzu (pasmo przypiętego paska bez zmian).
     TuneSpot(Box<DxSpot>),
+    /// Skok do sąsiedniej potrzebnej stacji na paśmie VFO.
+    JumpToNeeded(JumpDirection),
+    /// Filtr statusu listy klastra także na panoramie (`false` — wyłączony tylko tutaj).
+    UseStatusFilter(bool),
     OpenBandplanEditor,
 }
 
@@ -322,6 +343,14 @@ pub fn apply_bandmap_action(app: &mut SpLogApp, action: BandmapAction) {
             app.focus_qso_entry();
             false
         }
+        BandmapAction::JumpToNeeded(direction) => {
+            app.jump_to_needed_spot(direction);
+            false
+        }
+        BandmapAction::UseStatusFilter(used) => {
+            config.ignore_status_filter = !used;
+            true
+        }
         BandmapAction::OpenBandplanEditor => {
             app.open_bandplan_editor();
             false
@@ -339,6 +368,7 @@ pub fn render_bandmap_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
         .windows
         .bandmap_spots
         .refresh(&app.cluster.spots, app.cluster.spots.version());
+    app.refresh_spot_statuses();
     let lang = app.gui.appearance.language;
     let mut actions: Vec<BandmapAction> = Vec::new();
     {
@@ -346,7 +376,7 @@ pub fn render_bandmap_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
         let config = &app.config.bandmap;
         let can_close = config.panes.len() > 1;
         let can_detach = config.docked_count() > 1;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let add = ui
                 .add_enabled(
                     config.can_add(),
@@ -359,6 +389,40 @@ pub fn render_bandmap_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 );
             if add.clicked() {
                 actions.push(BandmapAction::Add);
+            }
+            ui.separator();
+            ui.label(tr(key::BANDMAP_NEEDED_JUMP, lang));
+            for (icon, name, action, direction) in [
+                (
+                    "◀",
+                    key::SHORTCUTS_PREVIOUS_NEEDED_SPOT,
+                    AppAction::PreviousNeededSpot,
+                    JumpDirection::Previous,
+                ),
+                (
+                    "▶",
+                    key::SHORTCUTS_NEXT_NEEDED_SPOT,
+                    AppAction::NextNeededSpot,
+                    JumpDirection::Next,
+                ),
+            ] {
+                let name = tr(name, lang);
+                let shortcut = ShortcutRegistry::standard().label_for_action(action);
+                if a11y::named(ui.small_button(icon), name)
+                    .on_hover_text(format!("{name} ({})", shortcut.unwrap_or_default()))
+                    .clicked()
+                {
+                    actions.push(BandmapAction::JumpToNeeded(direction));
+                }
+            }
+            ui.separator();
+            let mut used = !config.ignore_status_filter;
+            if ui
+                .checkbox(&mut used, tr(key::BANDMAP_USE_STATUS_FILTER, lang))
+                .on_hover_text(tr(key::BANDMAP_USE_STATUS_FILTER_HINT, lang))
+                .changed()
+            {
+                actions.push(BandmapAction::UseStatusFilter(used));
             }
         });
         let docked: Vec<&BandmapPane> = config.panes.iter().filter(|p| !p.detached).collect();
@@ -410,8 +474,18 @@ pub(crate) fn label_lanes(height: f32) -> usize {
     }
 }
 
+/// Etykieta spotu do ułożenia na skali.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Label {
+    /// Środek w poziomie.
+    pub x: f32,
+    pub half_width: f32,
+    /// Ważność statusu ([`SpotBadgeKind::rank`]).
+    pub rank: u8,
+}
+
 /// Etykiety skali po ułożeniu w linie.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct LabelStack {
     /// Linia każdej etykiety; `None` — etykieta schowana w znaczniku przepełnienia.
     pub lanes: Vec<Option<usize>>,
@@ -423,104 +497,127 @@ pub(crate) struct LabelStack {
 pub(crate) struct StackOverflow {
     pub x: f32,
     pub lane: usize,
-    /// Indeksy schowanych etykiet (w kolejności wejścia).
+    /// Indeksy schowanych etykiet, od najważniejszej.
     pub members: Vec<usize>,
 }
 
-/// Układa etykiety `(x, połowa szerokości)` w linie bez nakładania (pierwsza wolna linia, jak
-/// dotąd), ale w najwyżej `max_lanes` liniach. Etykiety spoza zakresu i etykiety ostatniej
-/// linii, które na nie nachodzą, chowa w znaczniku `+N` w ostatniej linii, więc żadna nie
-/// zostaje ucięta ani nie wychodzi poza płótno (`10B.1i`).
-pub(crate) fn stack_labels(labels: &[(f32, f32)], max_lanes: usize, gap: f32) -> LabelStack {
-    let last = max_lanes.max(1) - 1;
-    let mut lane_ends: Vec<f32> = Vec::new();
-    let mut lanes = Vec::with_capacity(labels.len());
-    for &(x, half_width) in labels {
-        let mut lane = 0;
-        while lane < lane_ends.len() && lane_ends[lane] + gap > x - half_width {
-            lane += 1;
-        }
-        if lane == lane_ends.len() {
-            lane_ends.push(x + half_width);
-        } else {
-            lane_ends[lane] = lane_ends[lane].max(x + half_width);
-        }
-        lanes.push(lane);
-    }
+/// Najwięcej znaków w podpowiedzi `+N` (najważniejsze są pierwsze).
+const OVERFLOW_TOOLTIP_CALLS: usize = 40;
+/// Połowa szerokości znacznika `+N`.
+const OVERFLOW_HALF_WIDTH: f32 = 14.0;
 
-    // Grupy schowanych etykiet: przedziały `[x − w, x + w]` scalane przy nakładaniu.
-    let span = |n: usize| (labels[n].0 - labels[n].1, labels[n].0 + labels[n].1);
-    let mut groups: Vec<(f32, f32, Vec<usize>)> = Vec::new();
-    for n in (0..labels.len()).filter(|n| lanes[*n] > last) {
-        let (lo, hi) = span(n);
-        groups.push((lo, hi, vec![n]));
-    }
-    if groups.is_empty() {
-        return LabelStack {
-            lanes: lanes.into_iter().map(Some).collect(),
-            overflow: Vec::new(),
-        };
-    }
-    let mut hidden = vec![false; labels.len()];
+/// Układa etykiety w najwyżej `max_lanes` liniach bez nakładania, od najważniejszej
+/// ([`Label::rank`]; przy równej ważności w kolejności wejścia), każdą w pierwszej wolnej linii.
+/// Etykieta bez miejsca trafia do znacznika `+N` w ostatniej linii (`10B.1i`), więc ukryta jest
+/// tylko ta, której miejsce zajęły stacje co najmniej tak samo ważne. Przy jednej linii znacznik
+/// zastępuje cały stos.
+pub(crate) fn stack_labels(labels: &[Label], max_lanes: usize, gap: f32) -> LabelStack {
+    let lane_count = max_lanes.max(1);
+    let last = lane_count - 1;
+    let mut order: Vec<usize> = (0..labels.len()).collect();
+    order.sort_by_key(|n| labels[*n].rank);
+    // Miejsce w ostatniej linii zajęte przez znaczniki. Tylko rośnie, więc układ się ustala; po
+    // kilku próbach znaczniki dostają całą linię.
+    let mut reserved: Vec<(f32, f32)> = Vec::new();
+    let mut attempts = 0;
     loop {
-        groups.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut merged: Vec<(f32, f32, Vec<usize>)> = Vec::new();
-        for group in groups {
-            match merged.last_mut() {
-                Some(prev) if prev.1 + gap > group.0 => {
-                    prev.1 = prev.1.max(group.1);
-                    prev.2.extend(group.2);
-                }
-                _ => merged.push(group),
-            }
-        }
-        groups = merged;
-        for group in &groups {
-            for n in &group.2 {
-                hidden[*n] = true;
-            }
-        }
-        // Etykieta ostatniej linii pod znacznikiem też idzie do grupy.
-        let mut grew = false;
-        let candidates: Vec<usize> = (0..labels.len())
-            .filter(|n| lanes[*n] == last && !hidden[*n])
+        let lanes = place_labels(labels, &order, lane_count, &reserved, gap);
+        let overflow = overflow_markers(labels, &lanes, last, gap);
+        let span = |marker: &StackOverflow| {
+            (
+                marker.x - OVERFLOW_HALF_WIDTH,
+                marker.x + OVERFLOW_HALF_WIDTH,
+            )
+        };
+        let missing: Vec<(f32, f32)> = overflow
+            .iter()
+            .map(span)
+            .filter(|(lo, hi)| !reserved.iter().any(|r| r.0 <= *lo && *hi <= r.1))
             .collect();
-        for n in candidates {
-            let (lo, hi) = span(n);
-            if let Some(group) = groups.iter_mut().find(|g| lo < g.1 + gap && hi + gap > g.0) {
-                group.0 = group.0.min(lo);
-                group.1 = group.1.max(hi);
-                group.2.push(n);
-                hidden[n] = true;
-                grew = true;
-            }
+        if missing.is_empty() {
+            return LabelStack { lanes, overflow };
         }
-        if !grew {
-            break;
+        attempts += 1;
+        if attempts < 7 {
+            reserved.extend(missing);
+        } else {
+            reserved = vec![(f32::NEG_INFINITY, f32::INFINITY)];
         }
     }
-    let overflow = groups
+}
+
+/// Linia każdej etykiety albo `None`, gdy w żadnej nie ma miejsca.
+fn place_labels(
+    labels: &[Label],
+    order: &[usize],
+    lane_count: usize,
+    reserved: &[(f32, f32)],
+    gap: f32,
+) -> Vec<Option<usize>> {
+    let mut taken: Vec<Vec<(f32, f32)>> = vec![Vec::new(); lane_count];
+    taken[lane_count - 1].extend_from_slice(reserved);
+    let mut lanes = vec![None; labels.len()];
+    for &n in order {
+        let Label { x, half_width, .. } = labels[n];
+        let (lo, hi) = (x - half_width, x + half_width);
+        let free = taken.iter().position(|spans| {
+            spans
+                .iter()
+                .all(|span| span.1 + gap <= lo || hi + gap <= span.0)
+        });
+        if let Some(lane) = free {
+            taken[lane].push((lo, hi));
+            lanes[n] = Some(lane);
+        }
+    }
+    lanes
+}
+
+/// Znaczniki `+N`: ukryte etykiety, które by się nakładały, mają wspólny znacznik. Jego stacje są
+/// uporządkowane od najważniejszych.
+fn overflow_markers(
+    labels: &[Label],
+    lanes: &[Option<usize>],
+    lane: usize,
+    gap: f32,
+) -> Vec<StackOverflow> {
+    let mut hidden: Vec<usize> = (0..labels.len()).filter(|n| lanes[*n].is_none()).collect();
+    let left = |n: usize| labels[n].x - labels[n].half_width;
+    hidden.sort_by(|a, b| left(*a).total_cmp(&left(*b)));
+    let mut groups: Vec<(f32, Vec<usize>)> = Vec::new();
+    for n in hidden {
+        let right = labels[n].x + labels[n].half_width;
+        match groups.last_mut() {
+            Some((end, members)) if *end + gap > left(n) => {
+                *end = end.max(right);
+                members.push(n);
+            }
+            _ => groups.push((right, vec![n])),
+        }
+    }
+    groups
         .into_iter()
-        .map(|(_, _, mut members)| {
-            members.sort_unstable();
+        .map(|(_, mut members)| {
             let (lo, hi) = members.iter().fold((f32::MAX, f32::MIN), |(lo, hi), n| {
-                (lo.min(labels[*n].0), hi.max(labels[*n].0))
+                (lo.min(labels[*n].x), hi.max(labels[*n].x))
             });
+            members.sort_by_key(|n| (labels[*n].rank, *n));
             StackOverflow {
                 x: f32::midpoint(lo, hi),
-                lane: last,
+                lane,
                 members,
             }
         })
-        .collect();
-    LabelStack {
-        lanes: lanes
-            .into_iter()
-            .zip(hidden)
-            .map(|(lane, hidden)| (!hidden).then_some(lane))
-            .collect(),
-        overflow,
-    }
+        .collect()
+}
+
+/// Spot narysowany na skali.
+struct PlotSpot {
+    /// Pozycja na liście spotów.
+    index: usize,
+    x: f32,
+    kind: SpotBadgeKind,
+    age: SpotAge,
 }
 
 /// Jeden pasek: wybór źródła pasma, powiększenie, odpięcie/zamknięcie, skala z planem pasm,
@@ -539,6 +636,18 @@ fn render_pane(
     let (min_freq, max_freq) = view.range;
     let freq_span = (max_freq - min_freq).max(1) as f32;
     let spots = &app.cluster.spots;
+    let kind_of = |n: usize| SpotBadgeKind::from(app.listed_assessment(n).need);
+    let now = jiff::Timestamp::now().as_second();
+    let max_age_secs = app.config.cluster_spots.max_age_secs();
+    let age_of = |spot: &DxSpot| spot_age(spot, max_age_secs, now);
+    // Upływ czasu odświeża okno dopiero wtedy, gdy któryś spot zmieni wygląd.
+    let next_change = view
+        .spots
+        .iter()
+        .filter_map(|n| age_of(&spots[*n]).changes_in);
+    if let Some(seconds) = next_change.min() {
+        ui.request_repaint_after(std::time::Duration::from_secs(seconds.max(1) as u64));
+    }
 
     ui.push_id(("bandmap_pane", pane.id), |ui| {
         // 1. Źródło pasma, powiększenie, odpięcie i zamknięcie paska.
@@ -628,22 +737,39 @@ fn render_pane(
             }
         });
         ui.label(
-            egui::RichText::new(tr(key::BANDMAP_LEGEND_STATUS, lang))
+            egui::RichText::new(legend_text(lang))
                 .size(11.0)
                 .color(palette.text_muted),
         );
+        if view.hidden > 0 {
+            ui.label(
+                egui::RichText::new(
+                    Msg::new(key::CLUSTER_FILTER_STATUS_HIDDEN)
+                        .arg("count", view.hidden)
+                        .text(lang),
+                )
+                .size(11.0)
+                .color(palette.warning),
+            );
+        }
 
         // 2. Skala częstotliwości (klik — strojenie, przeciąganie przy powiększeniu — przewijanie).
         let desired_size = egui::vec2(ui.available_width(), 100.0);
         let (rect, response) = ui.allocate_exact_size(desired_size, egui::Sense::click_and_drag());
         // AccessKit: jedna zbiorcza etykieta płótna, składana tylko przy aktywnym czytniku.
         a11y::canvas_summary(&response, || {
-            Msg::new(key::A11Y_BANDMAP_CANVAS)
+            let kinds: Vec<SpotBadgeKind> = view.spots.iter().map(|n| kind_of(*n)).collect();
+            let summary = Msg::new(key::A11Y_BANDMAP_CANVAS)
                 .arg("band", view.band.name)
                 .arg("from", format!("{:.3}", (min_freq as f64) / 1_000_000.0))
                 .arg("to", format!("{:.3}", (max_freq as f64) / 1_000_000.0))
                 .arg("spots", view.spots.len())
-                .text(lang)
+                .text(lang);
+            if kinds.is_empty() {
+                summary
+            } else {
+                format!("{summary} ({})", status_summary(&kinds, lang))
+            }
         });
         if response.clicked()
             && let Some(pos) = response.interact_pointer_pos()
@@ -735,37 +861,85 @@ fn render_pane(
             // 3. Spoty klastra z indeksu pasma (rosnąco po częstotliwości), etykiety w liniach,
             // żeby się nie nakładały. `10B.1i`: tylko tyle linii, ile mieści się nad osią; stos
             // wyższy niż płótno kończy w ostatniej linii znacznik `+N` (lista znaków w podpowiedzi).
-            let visible: Vec<&DxSpot> = view
+            let visible: Vec<PlotSpot> = view
                 .spots
                 .iter()
-                .map(|n| &spots[*n])
-                .filter(|spot| (min_freq..=max_freq).contains(&spot_hz(spot)))
+                .filter(|n| (min_freq..=max_freq).contains(&spot_hz(&spots[**n])))
+                .map(|n| PlotSpot {
+                    index: *n,
+                    x: x_of(spot_hz(&spots[*n])),
+                    kind: kind_of(*n),
+                    age: age_of(&spots[*n]),
+                })
                 .collect();
-            let placed: Vec<(f32, f32)> = visible
+            let placed: Vec<Label> = visible
                 .iter()
                 .map(|spot| {
-                    let half_width = (spot.dx_call.len() as f32) * 5.0_f32 + 4.0;
-                    (x_of(spot_hz(spot)), half_width)
+                    let symbol = if spot.kind.symbol().is_empty() {
+                        0.0
+                    } else {
+                        6.0
+                    };
+                    Label {
+                        x: spot.x,
+                        half_width: (spots[spot.index].dx_call.len() as f32) * 5.0 + 4.0 + symbol,
+                        rank: spot.kind.rank(),
+                    }
                 })
                 .collect();
             let lane_y = |lane: usize| rect.min.y + LABEL_TOP + (lane as f32) * LABEL_LANE;
             let stack = stack_labels(&placed, label_lanes(rect.height()), LABEL_GAP);
-            for ((spot, (x_pos, _)), lane) in visible.iter().zip(&placed).zip(&stack.lanes) {
+            // Kolory liczone raz na status i poziom, a nie dla każdego spotu.
+            let shades: [[egui::Color32; FADE_LEVELS as usize]; SpotBadgeKind::ALL.len()] =
+                SpotBadgeKind::ALL.map(|kind| {
+                    std::array::from_fn(|level| {
+                        faded(kind.color(&palette), palette.surface_bg, level as u8)
+                    })
+                });
+            let color_of = |spot: &PlotSpot| {
+                let row = SpotBadgeKind::ALL.iter().position(|k| *k == spot.kind);
+                shades[row.unwrap_or(0)][usize::from(spot.age.level)]
+            };
+            // Jedna linia na kolumnę pikseli: przy kilku stacjach — najważniejszej.
+            let mut lines: std::collections::BTreeMap<i32, usize> =
+                std::collections::BTreeMap::new();
+            for (n, spot) in visible.iter().enumerate() {
+                let best = lines.entry(spot.x.round() as i32).or_insert(n);
+                if spot.kind.rank() < visible[*best].kind.rank() {
+                    *best = n;
+                }
+            }
+            for spot in lines.values().map(|n| &visible[*n]) {
                 painter.line_segment(
                     [
-                        egui::pos2(*x_pos, rect.min.y + 24.0),
-                        egui::pos2(*x_pos, rect.max.y - 20.0),
+                        egui::pos2(spot.x, rect.min.y + 24.0),
+                        egui::pos2(spot.x, rect.max.y - 20.0),
                     ],
-                    egui::Stroke::new(1.5_f32, palette.warning),
+                    egui::Stroke::new(if spot.age.is_new { 2.5 } else { 1.5 }, color_of(spot)),
                 );
-                if let Some(lane) = lane {
+            }
+            let pointer = response.hover_pos();
+            let mut hovered: Option<usize> = None;
+            for (n, (spot, lane)) in visible.iter().zip(&stack.lanes).enumerate() {
+                let Some(lane) = lane else { continue };
+                let text = format!("{}{}", spots[spot.index].dx_call, spot.kind.suffix());
+                let label = |offset: f32| {
                     painter.text(
-                        egui::pos2(*x_pos, lane_y(*lane)),
+                        egui::pos2(spot.x + offset, lane_y(*lane)),
                         egui::Align2::CENTER_CENTER,
-                        &spot.dx_call,
+                        &text,
                         egui::FontId::proportional(10.0),
-                        palette.warning,
-                    );
+                        color_of(spot),
+                    )
+                };
+                let area = label(0.0);
+                if spot.age.is_new {
+                    // Czcionki programu nie mają odmiany pogrubionej: drugi rysunek pół piksela
+                    // obok pogrubia kreski.
+                    label(0.5);
+                }
+                if pointer.is_some_and(|pos| area.expand(2.0).contains(pos)) {
+                    hovered = Some(n);
                 }
             }
             for overflow in &stack.overflow {
@@ -776,17 +950,40 @@ fn render_pane(
                     egui::FontId::proportional(10.0),
                     palette.text_primary,
                 );
-                if response
-                    .hover_pos()
-                    .is_some_and(|pos| marker.expand(3.0).contains(pos))
-                {
-                    let calls: Vec<&str> = overflow
+                if pointer.is_some_and(|pos| marker.expand(3.0).contains(pos)) {
+                    let mut calls: Vec<String> = overflow
                         .members
                         .iter()
-                        .map(|n| visible[*n].dx_call.as_str())
+                        .take(OVERFLOW_TOOLTIP_CALLS)
+                        .map(|n| &visible[*n])
+                        .map(|spot| format!("{}{}", spots[spot.index].dx_call, spot.kind.suffix()))
                         .collect();
+                    if overflow.members.len() > calls.len() {
+                        calls.push("…".to_string());
+                    }
                     response.clone().on_hover_text_at_pointer(calls.join(", "));
                 }
+            }
+            // Podpowiedź etykiety albo linii najbliższej wskaźnikowi (pod etykietami).
+            let on_line = |pos: egui::Pos2| {
+                let near = |spot: &PlotSpot| (spot.x - pos.x).abs();
+                let on_marker = stack.overflow.iter().any(|o| {
+                    (o.x - pos.x).abs() <= OVERFLOW_HALF_WIDTH
+                        && (lane_y(o.lane) - pos.y).abs() <= LABEL_LANE / 2.0
+                });
+                lines
+                    .values()
+                    .copied()
+                    .filter(|n| !on_marker && near(&visible[*n]) <= 3.0)
+                    .min_by(|a, b| near(&visible[*a]).total_cmp(&near(&visible[*b])))
+            };
+            if let Some(n) = hovered.or_else(|| pointer.and_then(on_line)) {
+                let index = visible[n].index;
+                response.clone().on_hover_ui_at_pointer(|ui| {
+                    for line in spot_tooltip(app, &spots[index], app.listed_assessment(index)) {
+                        ui.label(line);
+                    }
+                });
             }
 
             // 4. Znaczniki VFO i split — tylko na paśmie, w którym leżą.
@@ -818,45 +1015,97 @@ fn render_pane(
         // 5. Lista aktywnych stacji pasma z natychmiastowym QSY.
         ui.add_space(8.0);
         ui.label(egui::RichText::new(tr(key::BANDMAP_ACTIVE_STATIONS_HEADING, lang)).strong());
-        egui::ScrollArea::vertical()
-            .max_height(140.0)
-            .show(ui, |ui| {
+        // Wirtualizacja jak w tabeli klastra: rysowane są tylko widoczne wiersze, wiersz 0 to
+        // nagłówek.
+        ui.spacing_mut().item_spacing.y = 4.0;
+        let row_height = ui.spacing().interact_size.y;
+        let widths_id = ui.id().with("band_spots_widths");
+        egui::ScrollArea::vertical().max_height(140.0).show_rows(
+            ui,
+            row_height,
+            view.spots.len() + 1,
+            |ui, rows| {
+                let mut cells = SpotCells::<5>::load(ui, widths_id);
                 egui::Grid::new("band_spots_grid")
                     .striped(true)
                     .num_columns(5)
+                    .start_row(rows.start)
                     .spacing([12.0, 4.0])
+                    .min_row_height(row_height)
                     .show(ui, |ui| {
-                        ui.label(egui::RichText::new(tr(key::QSO_CALLSIGN, lang)).strong());
-                        ui.label(egui::RichText::new(tr(key::CLUSTER_FREQ, lang)).strong());
-                        ui.label(egui::RichText::new(tr(key::CLUSTER_COMMENT, lang)).strong());
-                        ui.label(egui::RichText::new(tr(key::CLUSTER_TIME, lang)).strong());
-                        ui.label(egui::RichText::new(tr(key::BANDMAP_COL_TUNE, lang)).strong());
-                        ui.end_row();
-                        for spot in view.spots.iter().map(|n| &spots[*n]) {
-                            ui.label(
-                                egui::RichText::new(&spot.dx_call)
-                                    .strong()
-                                    .color(palette.accent),
-                            );
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{:.3} MHz",
-                                    spot.frequency_khz / 1000.0
-                                ))
-                                .monospace(),
-                            );
-                            ui.label(&spot.comment);
-                            ui.label(egui::RichText::new(&spot.time_utc).weak());
-                            if ui
-                                .button(egui::RichText::new("QSY 📻").color(palette.success))
-                                .clicked()
+                        if rows.start == 0 {
+                            for (column, title) in [
+                                key::QSO_CALLSIGN,
+                                key::CLUSTER_FREQ,
+                                key::CLUSTER_COMMENT,
+                                key::CLUSTER_TIME,
+                                key::BANDMAP_COL_TUNE,
+                            ]
+                            .into_iter()
+                            .enumerate()
                             {
+                                cells.show(ui, column, |ui| {
+                                    ui.label(egui::RichText::new(tr(title, lang)).strong())
+                                });
+                            }
+                            cells.end_row(ui);
+                        }
+                        for row in rows.start.max(1)..rows.end {
+                            let Some(&index) = view.spots.get(row - 1) else {
+                                continue;
+                            };
+                            let spot = &spots[index];
+                            let kind = kind_of(index);
+                            let named = |response: egui::Response, prefix: &str| {
+                                a11y::named_with(response, || {
+                                    format!("{prefix}{}, {}", spot.dx_call, kind.name(lang))
+                                })
+                            };
+                            let call = cells.show(ui, 0, |ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{}{}",
+                                        spot.dx_call,
+                                        kind.suffix()
+                                    ))
+                                    .strong()
+                                    .color(kind.color(&palette)),
+                                )
+                            });
+                            named(call, "").on_hover_ui(|ui| {
+                                for line in spot_tooltip(app, spot, app.listed_assessment(index)) {
+                                    ui.label(line);
+                                }
+                            });
+                            cells.show(ui, 1, |ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{:.3} MHz",
+                                        spot.frequency_khz / 1000.0
+                                    ))
+                                    .monospace(),
+                                )
+                            });
+                            cells.show(ui, 2, |ui| ui.label(&spot.comment));
+                            let time = if age_of(spot).is_new {
+                                let new = tr(key::BANDMAP_NEW_SPOT, lang);
+                                egui::RichText::new(format!("{} · {new}", spot.time_utc)).strong()
+                            } else {
+                                egui::RichText::new(&spot.time_utc).weak()
+                            };
+                            cells.show(ui, 3, |ui| ui.label(time));
+                            let qsy = cells.show(ui, 4, |ui| {
+                                ui.button(egui::RichText::new("QSY 📻").color(palette.success))
+                            });
+                            if named(qsy, "QSY ").clicked() {
                                 actions.push(BandmapAction::TuneSpot(Box::new(spot.clone())));
                             }
-                            ui.end_row();
+                            cells.end_row(ui);
                         }
                     });
-            });
+                cells.store(ui);
+            },
+        );
     });
 }
 
@@ -956,9 +1205,14 @@ mod tests {
     fn b1i_label_stack_overflows_into_one_marker() {
         assert_eq!(label_lanes(100.0), 3);
         assert_eq!(label_lanes(40.0), 1);
-        let mut labels = vec![(100.0, 20.0); 20];
-        labels.push((400.0, 20.0));
-        labels.extend([(700.0, 20.0); 3]);
+        let label = |x: f32| Label {
+            x,
+            half_width: 20.0,
+            rank: 0,
+        };
+        let mut labels = vec![label(100.0); 20];
+        labels.push(label(400.0));
+        labels.extend([label(700.0); 3]);
         let stack = stack_labels(&labels, 3, 6.0);
         let shown: Vec<usize> = stack.lanes.iter().flatten().copied().collect();
         assert!(shown.iter().all(|lane| *lane < 3), "{shown:?}");

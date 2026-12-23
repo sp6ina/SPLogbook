@@ -278,13 +278,27 @@ const SPOT_COLUMNS: usize = 7;
 /// Komórki zwirtualizowanej tabeli spotów (`10B.1b`, pkt 14): siatka zna tylko widoczne wiersze,
 /// więc pierwszy narysowany wiersz rezerwuje największe dotychczasowe szerokości — kolumny nie
 /// skaczą przy przewijaniu.
-struct SpotCells {
-    widths: [f32; SPOT_COLUMNS],
+pub(crate) struct SpotCells<const N: usize> {
+    id: egui::Id,
+    widths: [f32; N],
     reserve: bool,
 }
 
-impl SpotCells {
-    fn show(
+impl<const N: usize> SpotCells<N> {
+    /// Szerokości zapamiętane pod `id` w poprzedniej klatce.
+    pub(crate) fn load(ui: &egui::Ui, id: egui::Id) -> Self {
+        Self {
+            id,
+            widths: ui.data(|d| d.get_temp::<[f32; N]>(id)).unwrap_or([0.0; N]),
+            reserve: true,
+        }
+    }
+
+    pub(crate) fn store(self, ui: &egui::Ui) {
+        ui.data_mut(|d| d.insert_temp(self.id, self.widths));
+    }
+
+    pub(crate) fn show(
         &mut self,
         ui: &mut egui::Ui,
         column: usize,
@@ -304,7 +318,7 @@ impl SpotCells {
         response
     }
 
-    fn end_row(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn end_row(&mut self, ui: &mut egui::Ui) {
         self.reserve = false;
         ui.end_row();
     }
@@ -852,12 +866,7 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                     .auto_shrink([false, false])
                     .show_rows(ui, row_height, filtered_spots.len() + 1, |ui, rows| {
                         let widths_id = egui::Id::new("cluster_spots_widths");
-                        let mut cells = SpotCells {
-                            widths: ui
-                                .data(|d| d.get_temp::<[f32; SPOT_COLUMNS]>(widths_id))
-                                .unwrap_or_default(),
-                            reserve: true,
-                        };
+                        let mut cells = SpotCells::<SPOT_COLUMNS>::load(ui, widths_id);
                         // Układ od góry: `ui.horizontal` środkowałby widoczne wiersze w pionie.
                         ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                             egui::Grid::new("cluster_spots_grid")
@@ -1003,7 +1012,7 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                     }
                                 });
                         });
-                        ui.data_mut(|d| d.insert_temp(widths_id, cells.widths));
+                        cells.store(ui);
                     });
             });
         },

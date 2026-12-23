@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 use super::*;
+use crate::gui::bandmap_spots::JumpDirection;
 use crate::gui::shortcuts::{ActiveFocusContext, AppAction, ShortcutRegistry};
 use eframe::egui;
 
@@ -405,6 +406,8 @@ impl SpLogApp {
                 AppAction::ToggleContestMode => self.toggle_contest_mode(),
                 AppAction::PreviousWorkspacePage => self.step_workspace_page(-1),
                 AppAction::NextWorkspacePage => self.step_workspace_page(1),
+                AppAction::PreviousNeededSpot => self.jump_to_needed_spot(JumpDirection::Previous),
+                AppAction::NextNeededSpot => self.jump_to_needed_spot(JumpDirection::Next),
                 AppAction::ContestWipeQso => {
                     self.entry.callsign.clear();
                     self.entry.rst_rcvd.clear();

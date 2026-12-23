@@ -230,6 +230,117 @@ fn v160_the_statuses_are_computed_only_after_a_change() {
     assert_eq!(rebuilds(&mut app), 4);
 }
 
+/// Oceny listy z cache są takie same, jak policzone od nowa z bieżącej migawki.
+fn assert_statuses_are_fresh(app: &mut SpLogApp, context: &str) {
+    app.refresh_spot_statuses();
+    let spots = app.cluster.spots.to_vec();
+    assert_eq!(app.cluster.statuses.list.len(), spots.len());
+    for (spot, cached) in spots.iter().zip(&app.cluster.statuses.list) {
+        let mode = app.spot_mode(spot);
+        let mode = mode
+            .as_ref()
+            .map(crate::cluster::spot_info::SpotMode::log_mode);
+        let fresh = app.assess_spot(&spot.dx_call, &spot.band, mode).assessment;
+        assert_eq!(*cached, fresh, "{context}: {}", spot.dx_call);
+    }
+}
+
+/// Zapis QSO zmienia status tylko spotów tego samego kraju i tej samej stacji, więc tylko one
+/// są oceniane od nowa.
+#[test]
+fn v160_a_logged_qso_assesses_only_the_spots_it_can_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = status_app(dir.path());
+    list_spots(&mut app);
+    app.refresh_spot_statuses();
+    let mut log = |call: &str, dxcc: u32| {
+        let before = app.cluster.badges_computed;
+        let mut q = QsoRecord::new(call, "20m", "CW");
+        q.qso_date = "20260102".to_string();
+        q.time_on = "120000".to_string();
+        q.dxcc = Some(dxcc);
+        q.journal_id = Some("DEFAULT".to_string());
+        app.services
+            .db
+            .write_blocking(move |db| db.insert_qso(&q))
+            .unwrap();
+        assert!(app.settle_needed(SETTLE));
+        assert_statuses_are_fresh(&mut app, call);
+        app.cluster.badges_computed - before
+    };
+    assert_eq!(log("JA1QQ", 339), 1, "one spot from Japan");
+    // Dziennik może mieć inny kraj niż baza prefiksów: K2XX jest „zrobiona” mimo kraju 230.
+    assert_eq!(log("K2XX", 230), 6, "five German spots and the station");
+    assert_eq!(log("VK2AA", 150), 0, "no spot from Australia");
+}
+
+/// Nowe pliki krajów (podmiana reguł w działającym programie) od razu zmieniają oceny.
+#[test]
+fn v160_new_country_files_refresh_the_statuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = status_app(dir.path());
+    list_spots(&mut app);
+    app.refresh_spot_statuses();
+    app.services
+        .prefix_matcher
+        .replace_rules_from(PrefixMatcher::empty());
+    assert_statuses_are_fresh(&mut app, "no country files");
+    let known = app.cluster.statuses.list.iter();
+    assert_eq!(known.filter(|a| a.reason.is_some()).count(), 0);
+}
+
+/// Po dowolnej serii zapisów, edycji, usunięć, wczytań i zmian zasad oceny z cache zgadzają się
+/// z policzonymi od nowa.
+#[test]
+fn v160_cached_statuses_stay_equal_to_a_fresh_assessment() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = status_app(dir.path());
+    list_spots(&mut app);
+    let calls = SPOTS.map(|(call, ..)| call);
+    let mut seed = 7_u64;
+    let mut below = |n: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        ((seed >> 33) % n) as usize
+    };
+    let mut ids: Vec<i64> = Vec::new();
+    for step in 0..60 {
+        let mut q = QsoRecord::new(
+            calls[below(7)],
+            ["20m", "15m", "40m"][below(3)],
+            ["CW", "SSB", "FT8"][below(3)],
+        );
+        q.qso_date = format!("202602{:02}", step % 28 + 1);
+        q.time_on = format!("{:02}0000", step % 24);
+        q.dxcc = Some([339, 230, 291, 0][below(4)]);
+        q.lotw_qsl_rcvd = ["Y", "N"][below(2)].to_string();
+        q.journal_id = Some("DEFAULT".to_string());
+        let db = app.services.db.clone();
+        match below(5) {
+            0 | 1 if !ids.is_empty() => {
+                let id = ids[below(ids.len() as u64)];
+                db.write_blocking(move |db| db.update_qso(id, &q)).unwrap();
+            }
+            2 if !ids.is_empty() => {
+                let id = ids.swap_remove(below(ids.len() as u64));
+                db.write_blocking(move |db| db.delete_qso(id)).unwrap();
+            }
+            _ => ids.push(db.write_blocking(move |db| db.insert_qso(&q)).unwrap()),
+        }
+        if step % 13 == 5 {
+            app.cluster.needed.request_reload();
+        }
+        if step % 17 == 9 {
+            let rules = &mut app.config.cluster_spots.need;
+            rules.show_worked = !rules.show_worked;
+        }
+        // Czasem kilka zmian przypada na jedno odświeżenie.
+        if step % 3 != 0 {
+            assert!(app.settle_needed(SETTLE));
+            assert_statuses_are_fresh(&mut app, &format!("step {step}"));
+        }
+    }
+}
+
 /// Legenda zawiera symbol i pełną nazwę każdego oznaczenia, w każdym języku.
 #[test]
 fn v160_the_legend_lists_every_mark_with_its_name() {

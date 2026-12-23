@@ -569,10 +569,9 @@ impl SpLogApp {
         self.entry.sota = sota.unwrap_or_default();
     }
 
-    /// Czyści cache odznak spotów klastra po zmianie stanu nagród (nowe/usunięte QSO)
-    /// i zleca przeliczenie wyróżnień znaków w WSJT-X.
-    pub fn invalidate_cluster_badges(&mut self) {
-        self.cluster.clear_badges();
+    /// Zleca przeliczenie wyróżnień znaków w WSJT-X po zmianie dziennika albo stanu nagród.
+    /// Odznaki spotów klastra pilnuje wersja migawki „needed” ([`Self::spot_assessment`]).
+    pub fn mark_wsjtx_marks_stale(&mut self) {
         self.digital.wsjtx.marks_stale = true;
     }
 }

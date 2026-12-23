@@ -5,6 +5,7 @@
 
 use crate::core::i18n::{key, tr};
 use crate::gui::app::SpLogApp;
+use crate::gui::bandmap_spots::JumpDirection;
 use eframe::egui;
 
 /// Pojedyncza akcja dostępna w palecie poleceń.
@@ -108,6 +109,20 @@ pub(crate) const COMMANDS: &[Command] = &[
         keywords: "disconnect dx cluster",
         run: |app| {
             app.disconnect_dx_cluster();
+        },
+    },
+    Command {
+        label_key: key::SHORTCUTS_NEXT_NEEDED_SPOT,
+        keywords: "next needed spot atno jump band map qsy",
+        run: |app| {
+            app.jump_to_needed_spot(JumpDirection::Next);
+        },
+    },
+    Command {
+        label_key: key::SHORTCUTS_PREVIOUS_NEEDED_SPOT,
+        keywords: "previous needed spot atno jump band map qsy",
+        run: |app| {
+            app.jump_to_needed_spot(JumpDirection::Previous);
         },
     },
     Command {

@@ -157,7 +157,7 @@ pub struct SpotAssessment {
 }
 
 impl SpotAssessment {
-    const UNKNOWN: Self = Self {
+    pub const UNKNOWN: Self = Self {
         need: SpotNeed::Standard,
         reason: None,
     };

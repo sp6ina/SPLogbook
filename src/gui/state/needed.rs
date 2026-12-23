@@ -17,7 +17,8 @@
 
 use crate::core::awards::sink::REBUILD_BUFFER_LIMIT;
 use crate::core::database::{DbHandle, DbResult, QsoDelta};
-use crate::core::spot_need::{NeedSnapshot, SnapshotMismatch};
+use crate::core::spot_need::{NeedSnapshot, SnapshotMismatch, station_key};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -41,6 +42,35 @@ struct Pending {
     cancel: Arc<AtomicBool>,
 }
 
+/// Kraje i stacje zmienionych QSO: tylko spoty z nich mogą zmienić status.
+#[derive(Debug, Default)]
+pub struct Touched {
+    entities: HashSet<u32>,
+    stations: HashSet<u64>,
+}
+
+impl Touched {
+    /// Najwięcej zapamiętanych stacji; przy większej zmianie taniej ocenić wszystko od nowa.
+    const LIMIT: usize = 1000;
+
+    /// Czy zmiana mogła dotyczyć spotu z kraju `dxcc` i stacji `station` ([`station_key`]).
+    #[must_use]
+    pub fn affects(&self, dxcc: Option<u32>, station: Option<u64>) -> bool {
+        dxcc.is_some_and(|d| self.entities.contains(&d))
+            || station.is_some_and(|key| self.stations.contains(&key))
+    }
+
+    fn add(&mut self, delta: &QsoDelta) {
+        for change in delta.changes() {
+            for q in change.before().into_iter().chain(change.after()) {
+                self.entities.extend(q.dxcc);
+                self.stations
+                    .insert(station_key(&q.callsign, &q.band, &q.mode));
+            }
+        }
+    }
+}
+
 /// Stan migawki „needed” (wyłącznie wątek UI).
 #[derive(Default)]
 pub struct NeededState {
@@ -55,6 +85,9 @@ pub struct NeededState {
     workers: Vec<std::thread::JoinHandle<()>>,
     version: u64,
     loads: u64,
+    /// Co zmieniły delty nałożone po wersji `touched_from`.
+    touched: Touched,
+    touched_from: u64,
 }
 
 impl NeededState {
@@ -89,9 +122,21 @@ impl NeededState {
         self.loads
     }
 
+    /// Oddaje zmiany między wersją `since` a bieżącą i zaczyna zbierać następne. `None` —
+    /// migawkę wczytano w tym czasie od nowa albo zmian było za dużo, więc zmienić się mogło
+    /// wszystko.
+    pub fn take_touched(&mut self, since: u64) -> Option<Touched> {
+        let touched = std::mem::take(&mut self.touched);
+        let from = std::mem::replace(&mut self.touched_from, self.version);
+        (from == since && self.ready.is_some() && touched.stations.len() <= Touched::LIMIT)
+            .then_some(touched)
+    }
+
     fn set_ready(&mut self, ready: Option<Loaded>) {
         self.version += u64::from(ready.is_some());
         self.ready = ready;
+        self.touched = Touched::default();
+        self.touched_from = self.version;
     }
 
     fn cancel_pending(&mut self) {
@@ -216,6 +261,9 @@ impl NeededState {
                 self.set_ready(None);
                 return;
             };
+            if applied && self.touched.stations.len() <= Touched::LIMIT {
+                self.touched.add(&delta);
+            }
             changed |= applied;
             loaded.seq = delta.seq();
         }

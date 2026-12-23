@@ -550,7 +550,9 @@ impl SpotAggregator {
                     SpotIngest::Merged
                 } else {
                     // Późne zgłoszenie zaczyna nowy wpis, ale nie gubi programu POTA/SOTA
-                    // ani współrzędnych tej samej stacji.
+                    // ani współrzędnych tej samej stacji. Stacja, która jest jeszcze na liście,
+                    // nie staje się nowością.
+                    spot.origin.first_seen = old.origin.first_seen.min(spot.origin.first_seen);
                     if spot.award.is_none() {
                         spot.award = old.award;
                     }

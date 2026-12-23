@@ -89,6 +89,8 @@ fn shortcut_description_key(action: crate::gui::shortcuts::AppAction) -> crate::
         AppAction::ToggleContestMode => key::SHORTCUTS_CONTEST_TOGGLE_MODE,
         AppAction::PreviousWorkspacePage => key::SHORTCUTS_PREVIOUS_PAGE,
         AppAction::NextWorkspacePage => key::SHORTCUTS_NEXT_PAGE,
+        AppAction::PreviousNeededSpot => key::SHORTCUTS_PREVIOUS_NEEDED_SPOT,
+        AppAction::NextNeededSpot => key::SHORTCUTS_NEXT_NEEDED_SPOT,
     }
 }
 

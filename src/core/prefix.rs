@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 
 /// Informacje o kraju, strefach i prefiksie dla danego znaku wywoławczego
@@ -117,6 +118,8 @@ pub struct PrefixMatcher {
     /// Cache wyników `lookup()` — eliminuje wielokrotne skanowanie setek regexów
     /// przy renderowaniu spotów klastra i mapy świata w każdej klatce.
     cache: Mutex<HashMap<String, Option<PrefixInfo>>>,
+    /// Rośnie przy każdym [`Self::replace_rules_from`].
+    rules_version: AtomicU64,
 }
 
 fn cty_match_to_info(
@@ -229,7 +232,14 @@ impl PrefixMatcher {
         Self {
             rules: RwLock::new(rules),
             cache: Mutex::new(HashMap::new()),
+            rules_version: AtomicU64::new(0),
         }
+    }
+
+    /// Wersja reguł: wyniki [`Self::lookup`] zapamiętane przy innej wersji są nieważne.
+    #[must_use]
+    pub fn rules_version(&self) -> u64 {
+        self.rules_version.load(Ordering::Acquire)
     }
 
     /// Tworzy pusty silnik dopasowywania prefiksów (np. gdy brak bazy danych)
@@ -282,6 +292,7 @@ impl PrefixMatcher {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = new_rules;
         self.clear_cache();
+        self.rules_version.fetch_add(1, Ordering::Release);
     }
 
     /// Aktualne źródło reguł.

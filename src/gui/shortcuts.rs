@@ -80,6 +80,9 @@ pub enum AppAction {
     ToggleContestMode,
     PreviousWorkspacePage,
     NextWorkspacePage,
+    /// Skok do potrzebnej stacji na paśmie VFO (`v1.6.0` `1C.2`).
+    PreviousNeededSpot,
+    NextNeededSpot,
 }
 
 /// Jawne konteksty fokusu interfejsu użytkownika (GUI-001).
@@ -783,6 +786,38 @@ impl ShortcutRegistry {
             )
             .blocked_when_modal(),
         );
+        // `1C.2`: litera zamiast znaku interpunkcyjnego, bo ma stałe miejsce w układach
+        // klawiatury; dokładne modyfikatory, bo oba kierunki różni tylko `Shift`. Działa w polu
+        // znaku, do którego wraca fokus po każdym dostrojeniu.
+        for (action, modifiers, label, description) in [
+            (
+                AppAction::NextNeededSpot,
+                ctrl,
+                "Ctrl+J",
+                "Tune to the next needed station on the band",
+            ),
+            (
+                AppAction::PreviousNeededSpot,
+                ctrl_shift,
+                "Ctrl+Shift+J",
+                "Tune to the previous needed station on the band",
+            ),
+        ] {
+            self.register(
+                ShortcutBinding::new(
+                    action,
+                    KeyboardShortcut::new(modifiers, Key::J),
+                    ShortcutContext::Global,
+                    5,
+                    ConflictPolicy::AllowInTextEditing,
+                    RepeatPolicy::SingleTrigger,
+                    label,
+                    description,
+                )
+                .with_exact_modifiers()
+                .blocked_when_modal(),
+            );
+        }
         self.register(ShortcutBinding::new(
             AppAction::OpenManual,
             KeyboardShortcut::new(ctrl, Key::H),
@@ -1030,7 +1065,9 @@ impl AppAction {
             | Self::ToggleCwTerminal
             | Self::ToggleCluster
             | Self::ToggleBandmap
-            | Self::ToggleWorldMap => HelpSection::Transceiver,
+            | Self::ToggleWorldMap
+            | Self::PreviousNeededSpot
+            | Self::NextNeededSpot => HelpSection::Transceiver,
             Self::ContestSaveQso
             | Self::ContestWipeQso
             | Self::ContestMacro(_)
