@@ -236,7 +236,7 @@ fn v160_every_status_has_its_place_and_its_reason() {
             result.reason,
             Some(NeedReason {
                 entity,
-                band,
+                band: Some(band),
                 mode,
                 slot,
                 station_worked
@@ -295,6 +295,46 @@ fn v160_modes_count_by_class_and_not_by_name() {
         let result = assess(Some(&snapshot), &facts, Sponsor::ArrlCq);
         assert_eq!(result.need, need, "{dxcc} {mode}");
     }
+}
+
+/// Spot spoza pasm amatorskich (`OTHER`) albo bez pasma: oceniane są kraj i klasa emisji, a stan
+/// pasma i slotu jest nieznany — nigdy fałszywe `New Band`. ATNO zostaje możliwe.
+#[test]
+fn v160_an_unknown_band_is_never_a_new_band() {
+    let snapshot = snapshot_of(&log(&[
+        // 230: CW potwierdzone, fonia bez potwierdzenia; 291: bez potwierdzenia.
+        qso(0, "DL1AA", "20m", "CW", 230, LOTW),
+        qso(1, "DL1AB", "20m", "SSB", 230, NONE),
+        qso(2, "K1AA", "20m", "CW", 291, NONE),
+        // QSO zapisane poza pasmami nie jest pasmem ani „tą samą stacją”.
+        qso(3, "DL1AC", "OTHER", "CW", 230, LOTW),
+    ]));
+    let cases = [
+        (339, Some("CW"), SpotNeed::Atno),
+        (339, None, SpotNeed::Atno),
+        (291, Some("CW"), SpotNeed::Unconfirmed),
+        (291, None, SpotNeed::Unconfirmed),
+        (291, Some("SSB"), SpotNeed::NewMode),
+        (230, Some("CW"), SpotNeed::Standard),
+        (230, None, SpotNeed::Standard),
+        (230, Some("SSB"), SpotNeed::Unconfirmed),
+        (230, Some("FT8"), SpotNeed::NewMode),
+    ];
+    for band in ["OTHER", "other", " OTHER ", "", "  "] {
+        for (dxcc, mode, need) in cases {
+            let facts = spot("DL1AC", dxcc, band, mode);
+            let result = assess(Some(&snapshot), &facts, Sponsor::ArrlCq);
+            assert_eq!(result.need, need, "{band:?} {dxcc} {mode:?}");
+            let reason = result.reason.unwrap();
+            assert_eq!((reason.band, reason.slot), (None, None), "{band:?}");
+            assert_eq!(reason.mode.is_some(), mode.is_some());
+            assert!(!reason.station_worked);
+        }
+    }
+    // Prawdziwe pasmo bez zmian.
+    let facts = spot("DL9ZZ", 230, "40m", Some("CW"));
+    let result = assess(Some(&snapshot), &facts, Sponsor::ArrlCq);
+    assert_eq!(result.need, SpotNeed::NewBand);
 }
 
 /// Brak danych to nie „nowe”: bez migawki, bez kraju i dla `DXCC = 0` nie ma ATNO.
@@ -418,7 +458,7 @@ fn v160_assessment_agrees_with_the_awards_engine_except_for_mode_classes() {
                     let reason = result.reason.unwrap();
                     let is_new = |status| status == SlotStatus::Needed;
                     assert_eq!(is_new(reason.entity), old.is_new_dxcc, "{context}");
-                    assert_eq!(is_new(reason.band), old.is_new_band, "{context}");
+                    assert_eq!(is_new(reason.band.unwrap()), old.is_new_band, "{context}");
                     assert_eq!(reason.station_worked, old.is_worked_b4, "{context}");
                     assert_eq!(result.need == SpotNeed::Atno, old.is_new_dxcc, "{context}");
                     assert_eq!(

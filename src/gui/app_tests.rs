@@ -14834,6 +14834,20 @@ fn v160_a_spot_is_standard_until_the_journal_is_loaded() {
     }
 }
 
+/// Spot spoza pasm amatorskich (`OTHER`) nie jest nowym pasmem.
+#[test]
+fn v160_a_spot_outside_the_amateur_bands_is_not_a_new_band() {
+    use crate::gui::state::SpotBadgeKind;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 5)]);
+    assert!(app.settle_log(SETTLE) && app.settle_needed(SETTLE));
+    let outside = s9_spot("SP9ABC", 13_900.0, "CW");
+    assert_eq!(outside.band, "OTHER");
+    assert_eq!(app.cluster_spot_badge(&outside), SpotBadgeKind::Unconfirmed);
+    let real = s9_spot("SP9ABC", 7_012.0, "CW");
+    assert_eq!(app.cluster_spot_badge(&real), SpotBadgeKind::NewBand);
+}
+
 /// Migawka innego dziennika nigdy nie ocenia spotu: ani gotowa, ani liczona w tle w chwili
 /// zmiany dziennika.
 #[test]

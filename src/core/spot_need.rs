@@ -43,11 +43,11 @@ pub enum SpotNeed {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NeedReason {
     pub entity: SlotStatus,
-    /// Kraj na paśmie spotu.
-    pub band: SlotStatus,
+    /// Kraj na paśmie spotu; `None`, gdy pasmo jest nieznane.
+    pub band: Option<SlotStatus>,
     /// Kraj klasą emisji spotu; `None`, gdy emisja jest nieznana.
     pub mode: Option<SlotStatus>,
-    /// Kraj na paśmie i klasą emisji razem; `None`, gdy emisja jest nieznana.
+    /// Kraj na paśmie i klasą emisji razem; `None`, gdy pasmo albo emisja są nieznane.
     pub slot: Option<SlotStatus>,
     /// Ta sama stacja na tym paśmie i tą emisją.
     pub station_worked: bool,
@@ -73,9 +73,18 @@ pub struct SpotFacts<'a> {
     pub call: &'a str,
     /// Numer DXCC z bazy prefiksów; `None` i `0` to brak kraju.
     pub dxcc: Option<u32>,
+    /// Pasmo spotu; `OTHER` (poza pasmami amatorskimi) i puste są nieznane — wtedy liczą się
+    /// tylko kraj i emisja.
     pub band: &'a str,
     /// Emisja spotu; `None`, gdy nieznana — wtedy liczą się tylko kraj i pasmo.
     pub mode: Option<&'a str>,
+}
+
+/// Pasmo spotu albo `None`, gdy nieznane ([`crate::cluster::telnet::band_for_freq_khz`] daje
+/// `OTHER` dla częstotliwości spoza pasm).
+fn known_band(band: &str) -> Option<&str> {
+    let band = band.trim();
+    (!band.is_empty() && !band.eq_ignore_ascii_case("OTHER")).then_some(band)
 }
 
 fn sum(counters: &[Counters]) -> Counters {
@@ -215,17 +224,18 @@ pub fn assess(
     };
     let empty = EntitySlots::default();
     let entity = snapshot.entities.get(&dxcc).unwrap_or(&empty);
-    let band = entity.band(spot.band);
+    let band = known_band(spot.band);
+    let cells = band.map(|band| entity.band(band));
     let status = |counters: &Counters| SlotStatus::of(counters, sponsor);
     let class = spot.mode.map(mode_class);
     let reason = NeedReason {
         entity: status(&sum(&entity.modes)),
-        band: status(&sum(&band)),
+        band: cells.map(|cells| status(&sum(&cells))),
         mode: class.map(|c| status(&entity.modes[c])),
-        slot: class.map(|c| status(&band[c])),
-        station_worked: spot
-            .mode
-            .is_some_and(|mode| snapshot.stations.contains(spot.call, spot.band, mode)),
+        slot: cells.zip(class).map(|(cells, c)| status(&cells[c])),
+        station_worked: band
+            .zip(spot.mode)
+            .is_some_and(|(band, mode)| snapshot.stations.contains(spot.call, band, mode)),
     };
     SpotAssessment {
         need: need_of(reason),
@@ -236,7 +246,7 @@ pub fn assess(
 fn need_of(reason: NeedReason) -> SpotNeed {
     if reason.entity == SlotStatus::Needed {
         SpotNeed::Atno
-    } else if reason.band == SlotStatus::Needed {
+    } else if reason.band == Some(SlotStatus::Needed) {
         SpotNeed::NewBand
     } else if reason.mode == Some(SlotStatus::Needed) {
         SpotNeed::NewMode
@@ -244,9 +254,7 @@ fn need_of(reason: NeedReason) -> SpotNeed {
         SpotNeed::NewSlot
     } else if reason.station_worked {
         SpotNeed::Worked
-    } else if [Some(reason.entity), Some(reason.band), reason.mode]
-        .contains(&Some(SlotStatus::Worked))
-    {
+    } else if [Some(reason.entity), reason.band, reason.mode].contains(&Some(SlotStatus::Worked)) {
         // Slot bez potwierdzenia nie wystarcza: nie ma odpowiednika „nowego slotu”.
         SpotNeed::Unconfirmed
     } else {
