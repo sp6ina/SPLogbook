@@ -6446,6 +6446,29 @@ async fn s9_badges_use_the_mode_of_the_spot() {
     );
 }
 
+/// `3.5` (`A-LOW-02`): prefiks z numerem DXCC `0` (tu: `cty.dat` bez `cty.csv`) nigdy nie jest
+/// „nowym krajem”.
+#[tokio::test]
+async fn a_low_02_a_spot_without_an_entity_is_never_atno() {
+    use crate::core::prefix::PrefixMatcher;
+    use crate::gui::state::cluster::SpotBadgeKind;
+    let (dir, mut app) = s7_app();
+    let dat = dir.path().join("cty.dat");
+    std::fs::write(
+        &dat,
+        "Nowhere:                  15:  28:  EU:   51.10:   -17.00:    -1.0:  ZL:\n    ZL;\n",
+    )
+    .unwrap();
+    let (matcher, _) = PrefixMatcher::load_from_country_files(&dat, None).unwrap();
+    app.services.prefix_matcher.replace_rules_from(matcher);
+    let info = app.services.prefix_matcher.lookup("ZL2AB").unwrap();
+    assert_eq!(info.dxcc, 0);
+    assert_eq!(
+        app.cluster_spot_badge(&s9_spot("ZL2AB", 14_025.0, "CW")),
+        SpotBadgeKind::Standard
+    );
+}
+
 #[tokio::test]
 async fn s9_rotor_follows_the_spot_through_a_virtual_rotctld() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};

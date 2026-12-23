@@ -8,7 +8,7 @@ use std::sync::PoisonError;
 
 use crate::core::qso::{QsoIdentity, QsoIssue, QsoRecord};
 
-use super::enrich::{apply_prefix_info, normalize_qso_fields};
+use super::enrich::{apply_prefix_info, normalize_new_confirmations, normalize_qso_fields};
 use super::{IngestError, QsoIngestor};
 
 /// Opcje sterujące zbiorczym importem rekordów QSO (`QsoIngestor::import_batch`).
@@ -171,6 +171,7 @@ impl QsoIngestor {
             qso.journal_id = Some(options.journal_id.clone());
 
             normalize_qso_fields(&mut qso);
+            normalize_new_confirmations(&mut qso);
 
             if options.enrich
                 && qso.dxcc.is_none()

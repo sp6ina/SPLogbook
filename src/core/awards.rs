@@ -671,7 +671,8 @@ impl AwardKeys {
         Self {
             confirmations: Confirmations::of(qso),
             member,
-            dxcc: qso.dxcc,
+            // ADIF: `DXCC = 0` to brak podmiotu (np. `/MM`), nie kraj.
+            dxcc: qso.dxcc.filter(|d| *d > 0),
             waz: qso.cqz.filter(|z| (1..=40).contains(z)),
             was: qso
                 .state
@@ -1227,7 +1228,7 @@ impl AwardsEngine {
         let mode_upper = mode.to_uppercase();
         let is_worked_b4 = self.worked_calls.contains(call, band, mode);
 
-        let (is_new_dxcc, is_new_band, is_new_mode) = match dxcc {
+        let (is_new_dxcc, is_new_band, is_new_mode) = match dxcc.filter(|d| *d > 0) {
             Some(dxcc_id) => (
                 !self.dxcc.worked().contains(&dxcc_id),
                 !self

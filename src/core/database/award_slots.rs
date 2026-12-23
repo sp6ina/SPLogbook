@@ -5,6 +5,9 @@
 //! Challenge, 5BDXCC, 5BWAZ, CQ DX Marathon i macierz encja × pasmo × emisja. Każde zapytanie
 //! idzie po prefiksie klucza głównego `(journal_id, award, …)` — bez `SCAN qso_records`
 //! (strażnik `EXPLAIN QUERY PLAN`).
+//!
+//! Encja `0` jest pomijana w każdym odczycie: `DXCC = 0` w ADIF to brak podmiotu (np. `/MM`), a
+//! triggery liczą każdy rekord z wypełnionym `dxcc` (`A-LOW-02`).
 
 use super::LogDatabase;
 use rusqlite::{Result, params};
@@ -16,15 +19,16 @@ pub const AWARD_WAZ: &str = "WAZ";
 
 /// Wszystkie sloty dyplomu w dzienniku.
 pub const AWARD_SLOTS_SQL: &str = "SELECT entity, band, mode, year, worked, conf_paper, \
-     conf_lotw, conf_eqsl FROM agg_journal_slot WHERE journal_id = ?1 AND award = ?2";
+     conf_lotw, conf_eqsl FROM agg_journal_slot WHERE journal_id = ?1 AND award = ?2 \
+     AND entity <> '0'";
 
 /// Lata z QSO dyplomu w dzienniku (od najnowszego).
 pub const AWARD_YEARS_SQL: &str = "SELECT DISTINCT year FROM agg_journal_slot \
-     WHERE journal_id = ?1 AND award = ?2 ORDER BY year DESC";
+     WHERE journal_id = ?1 AND award = ?2 AND entity <> '0' ORDER BY year DESC";
 
 /// CQ DX Marathon: liczba różnych encji dyplomu „zrobionych” w roku.
 pub const MARATHON_SQL: &str = "SELECT COUNT(DISTINCT entity) FROM agg_journal_slot \
-     WHERE journal_id = ?1 AND award = ?2 AND year = ?3 AND worked > 0";
+     WHERE journal_id = ?1 AND award = ?2 AND year = ?3 AND worked > 0 AND entity <> '0'";
 
 /// Jeden wiersz `agg_journal_slot`: encja, pasmo (bez zmian), emisja (wielkimi literami), rok
 /// i liczniki (zrobione, potwierdzone kartą / LoTW / eQSL — dokładnie `'Y'`).

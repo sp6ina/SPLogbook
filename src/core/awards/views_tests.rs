@@ -526,3 +526,66 @@ fn b_15_marathon_skips_year_zero() {
         [2026, 2025, 2024]
     );
 }
+
+/// Dziennik wzorcowy i jedno QSO `/MM` z `DXCC = 0` (ADIF: brak podmiotu) w osobnym roku.
+fn log_with_maritime_mobile() -> LogDatabase {
+    let db = reference_log();
+    db.insert_qso(&qso(
+        "SP6MM/MM",
+        "20230401",
+        "20m",
+        "CW",
+        Some(0),
+        None,
+        LOTW,
+    ))
+    .unwrap();
+    db
+}
+
+/// `3.5` (`A-LOW-02`): `DXCC = 0` nie jest krajem w silniku dyplomów ani w ocenie znaku.
+#[test]
+fn a_low_02_dxcc_zero_is_not_an_entity_of_the_engine() {
+    let rows = stored(&log_with_maritime_mobile());
+    assert!(
+        rows.iter().any(|q| q.dxcc == Some(0)),
+        "the record keeps its zero"
+    );
+    let mut engine = super::AwardsEngine::new();
+    engine.rebuild_from_qsos(&rows);
+    assert_eq!(engine.worked_dxcc_all().len(), 3);
+    assert!(!engine.worked_dxcc_all().contains(&0));
+    assert!(!engine.confirmed_dxcc().contains(&0));
+    assert!(!engine.worked_dxcc_band().iter().any(|(d, _)| *d == 0));
+    assert!(!engine.worked_dxcc_mode().iter().any(|(d, _)| *d == 0));
+
+    let status = super::AwardsEngine::new().check_status("K9MM/MM", "20m", "CW", Some(0), None);
+    assert!(!status.is_new_dxcc, "no entity is never a new entity");
+    assert!(!status.is_new_band);
+    assert!(!status.is_new_mode);
+}
+
+/// `3.5` (`A-LOW-02`): odczyty `agg_journal_slot` pomijają encję `0`; wiersz licznika zostaje.
+#[test]
+fn a_low_02_dxcc_zero_is_not_an_entity_of_the_slot_reads() {
+    use crate::core::database::award_slots::AWARD_DXCC;
+    let db = log_with_maritime_mobile();
+    let raw: i64 = db
+        .raw_conn()
+        .query_row(
+            "SELECT worked FROM agg_journal_slot WHERE award = 'DXCC' AND entity = '0'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(raw, 1, "the triggers are unchanged");
+    let slots = db.award_slots(J, AWARD_DXCC).unwrap();
+    assert!(slots.iter().all(|s| s.entity != "0"), "{slots:?}");
+    assert_eq!(db.award_years(J, AWARD_DXCC).unwrap(), [2026, 2025]);
+    assert_eq!(db.marathon_count(J, AWARD_DXCC, 2023).unwrap(), 0);
+    assert_eq!(
+        AwardViews::load(&db, J).unwrap(),
+        AwardViews::load(&reference_log(), J).unwrap(),
+        "a QSO without an entity changes no award view"
+    );
+}

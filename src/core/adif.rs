@@ -763,7 +763,7 @@ impl AdifEngine {
             qso.qsl_sent = q;
         }
         if let Some(q) = fields.remove("QSL_RCVD") {
-            qso.qsl_rcvd = q;
+            qso.qsl_rcvd = normalize_received_status(&q);
         }
         qso.qsl_sent_date = fields.remove("QSLSDATE");
         qso.qsl_rcvd_date = fields.remove("QSLRDATE");
@@ -771,7 +771,7 @@ impl AdifEngine {
             qso.lotw_qsl_sent = q;
         }
         if let Some(q) = fields.remove("LOTW_QSL_RCVD") {
-            qso.lotw_qsl_rcvd = q;
+            qso.lotw_qsl_rcvd = normalize_received_status(&q);
         }
         // F20-R4: the LoTW report sends `APP_LoTW_RXQSL` (`YYYY-MM-DD HH:MM:SS`), never
         // `LOTW_QSLRDATE`; an explicit `LOTW_QSLRDATE` wins. Only a valid ADIF `Date` is kept.
@@ -787,7 +787,7 @@ impl AdifEngine {
             qso.eqsl_qsl_sent = q;
         }
         if let Some(q) = fields.remove("EQSL_QSL_RCVD") {
-            qso.eqsl_qsl_rcvd = q;
+            qso.eqsl_qsl_rcvd = normalize_received_status(&q);
         }
         // H-15: `QSLRDATE` is the paper QSL date and is never copied into the eQSL date here;
         // only the eQSL inbox path (`mark_eqsl_confirmed_batch_report`) may fall back to it.
@@ -1060,7 +1060,7 @@ impl AdifEngine {
         if let Some(ref v) = q.my_state {
             f.push(("MY_STATE", v.clone()));
         }
-        let qsl_rcvd = Self::normalize_received_status(&q.qsl_rcvd);
+        let qsl_rcvd = normalize_received_status(&q.qsl_rcvd);
         f.push(("QSL_SENT", q.qsl_sent.clone()));
         f.push(("QSL_RCVD", qsl_rcvd.clone()));
         if let Some(v) = Self::adif_sent_date(&q.qsl_sent, q.qsl_sent_date.as_deref()) {
@@ -1069,7 +1069,7 @@ impl AdifEngine {
         if let Some(v) = Self::adif_received_date(&qsl_rcvd, q.qsl_rcvd_date.as_deref()) {
             f.push(("QSLRDATE", v));
         }
-        let lotw_rcvd = Self::normalize_received_status(&q.lotw_qsl_rcvd);
+        let lotw_rcvd = normalize_received_status(&q.lotw_qsl_rcvd);
         f.push(("LOTW_QSL_SENT", q.lotw_qsl_sent.clone()));
         f.push(("LOTW_QSL_RCVD", lotw_rcvd.clone()));
         if let Some(v) = Self::adif_received_date(&lotw_rcvd, q.lotw_qslrdate.as_deref()) {
@@ -1080,7 +1080,7 @@ impl AdifEngine {
         if let Some(v) = Self::adif_sent_date(&q.lotw_qsl_sent, q.lotw_qslsdate.as_deref()) {
             f.push(("LOTW_QSLSDATE", v));
         }
-        let eqsl_rcvd = Self::normalize_received_status(&q.eqsl_qsl_rcvd);
+        let eqsl_rcvd = normalize_received_status(&q.eqsl_qsl_rcvd);
         f.push(("EQSL_QSL_SENT", q.eqsl_qsl_sent.clone()));
         f.push(("EQSL_QSL_RCVD", eqsl_rcvd.clone()));
         if let Some(v) = Self::adif_received_date(&eqsl_rcvd, q.eqsl_qslrdate.as_deref()) {
@@ -1146,16 +1146,6 @@ impl AdifEngine {
             return None;
         }
         Self::valid_adif_date(date?)
-    }
-
-    /// `QSL_RCVD=V` jest wartością import-only: na eksport trafia jako `Y`.
-    fn normalize_received_status(status: &str) -> String {
-        let normalized = status.trim().to_ascii_uppercase();
-        if normalized == "V" {
-            "Y".to_string()
-        } else {
-            normalized
-        }
     }
 
     fn valid_adif_date(date: &str) -> Option<String> {
@@ -1346,6 +1336,19 @@ const FIELDS_READ_IN_PLACE: &[&str] = &[
     "SRX",
     "STX",
 ];
+
+/// Status otrzymania QSL (`*_QSL_RCVD`) w postaci zapisywanej w dzienniku i eksportowanej:
+/// bez białych znaków, wielkimi literami, a `V` (Verified, wartość tylko do importu) jako `Y`.
+/// Liczniki dyplomów i zapytania uznają dokładnie `'Y'`.
+#[must_use]
+pub fn normalize_received_status(status: &str) -> String {
+    let normalized = status.trim().to_ascii_uppercase();
+    if normalized == "V" {
+        "Y".to_string()
+    } else {
+        normalized
+    }
+}
 
 pub fn adif_date_part(raw: &str) -> Option<String> {
     let head = raw.trim().split([' ', 'T']).next()?;
@@ -2353,5 +2356,61 @@ mod s17f_tests {
             assert_eq!(mode, "PSK", "{input}");
             assert_eq!(sub.as_deref(), Some(expected), "{input}");
         }
+    }
+
+    fn received_statuses(status: &str) -> QsoRecord {
+        let len = status.len();
+        let text = format!(
+            "<CALL:4>W1AW<BAND:3>20m<MODE:2>CW<QSO_DATE:8>20260501<TIME_ON:4>1200<DXCC:3>291\
+             <QSL_RCVD:{len}>{status}<LOTW_QSL_RCVD:{len}>{status}<EQSL_QSL_RCVD:{len}>{status}<EOR>"
+        );
+        let mut parsed = parse_adif(&text);
+        assert_eq!(parsed.len(), 1, "{text}");
+        parsed.remove(0)
+    }
+
+    /// `3.5` (`A-LOW-02`): liczniki dyplomów uznają dokładnie `'Y'`, więc `V` (Verified) i małe
+    /// litery z importu ADIF muszą się stać `Y`.
+    #[test]
+    fn a_low_02_import_stores_verified_and_lowercase_confirmations_as_y() {
+        for status in ["Y", "V", "v", "y", " Y ", " v"] {
+            let q = received_statuses(status);
+            assert_eq!(
+                [&q.qsl_rcvd, &q.lotw_qsl_rcvd, &q.eqsl_qsl_rcvd],
+                ["Y", "Y", "Y"],
+                "status {status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_low_02_import_keeps_the_other_received_statuses() {
+        for (status, expected) in [("N", "N"), ("R", "R"), ("I", "I"), ("n", "N"), (" r ", "R")] {
+            let q = received_statuses(status);
+            assert_eq!(
+                [&q.qsl_rcvd, &q.lotw_qsl_rcvd, &q.eqsl_qsl_rcvd],
+                [expected, expected, expected],
+                "status {status:?}"
+            );
+        }
+    }
+
+    /// Potwierdzenie `V` liczy się od razu po imporcie i nie znika ani nie pojawia się dopiero
+    /// po eksporcie i ponownym imporcie.
+    #[test]
+    fn a_low_02_export_and_import_keep_the_confirmation() {
+        let confirmed = |qso: &QsoRecord| {
+            let mut engine = crate::core::awards::AwardsEngine::new();
+            engine.register_qso_record(qso);
+            engine.confirmed_dxcc().contains(&291)
+        };
+        let first = received_statuses("V");
+        assert!(confirmed(&first), "V confirms the entity after the import");
+        let text = export_adif(std::slice::from_ref(&first), "SPLogbook", "SP6INA");
+        let back = parse_adif(&text);
+        assert!(confirmed(&back[0]), "{text}");
+        assert_eq!(back[0].qsl_rcvd, first.qsl_rcvd);
+        assert_eq!(back[0].lotw_qsl_rcvd, first.lotw_qsl_rcvd);
+        assert_eq!(back[0].eqsl_qsl_rcvd, first.eqsl_qsl_rcvd);
     }
 }

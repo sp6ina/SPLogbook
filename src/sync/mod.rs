@@ -3663,6 +3663,49 @@ mod tests {
         assert_eq!(outcome.qso.callsign, "SP5LAN");
     }
 
+    /// `3.5` (`A-LOW-02`): stacja LAN może mieć w dzienniku surowe `V` / `y` ze starego importu
+    /// ADIF; nowy rekord z sieci ma się liczyć tak samo jak z importu.
+    #[tokio::test]
+    async fn a_low_02_confirmations_from_a_lan_peer_are_stored_as_y() {
+        use crate::sync::store::SyncStore;
+        let ingestor = test_ingestor();
+        let qso = |call: &str, time: &str, status: &str| QsoRecord {
+            callsign: call.to_string(),
+            band: "20m".to_string(),
+            mode: "CW".to_string(),
+            qso_date: "20261018".to_string(),
+            time_on: time.to_string(),
+            journal_id: Some("DEFAULT".to_string()),
+            qsl_rcvd: status.to_string(),
+            lotw_qsl_rcvd: status.to_string(),
+            eqsl_qsl_rcvd: status.to_string(),
+            ..Default::default()
+        };
+        // Transmisja na żywo i Catch-Up.
+        ingestor
+            .ingest(
+                qso("SP5LIVE", "120000", "V"),
+                crate::core::ingest::QsoOrigin::LanPeer,
+            )
+            .unwrap();
+        let batch = vec![qso("SP5CATCH", "130000", "y")];
+        assert_eq!(ingestor.import("DEFAULT", batch).await.unwrap(), 1);
+        let stored = ingestor
+            .db()
+            .read(|db| db.get_all_qsos_for_journal("DEFAULT"))
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 2);
+        for q in &stored {
+            assert_eq!(
+                [&q.qsl_rcvd, &q.lotw_qsl_rcvd, &q.eqsl_qsl_rcvd],
+                ["Y", "Y", "Y"],
+                "{}",
+                q.callsign
+            );
+        }
+    }
+
     #[test]
     fn sync_duplicate_is_ignored_silently() {
         let ingestor = test_ingestor();

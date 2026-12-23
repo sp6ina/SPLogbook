@@ -50,6 +50,19 @@ pub(super) fn normalize_qso_fields(qso: &mut QsoRecord) {
     }
 }
 
+/// Statusy otrzymania QSL **nowego** rekordu w postaci uznawanej przez liczniki dyplomów
+/// (`A-LOW-02`): stacja LAN może przysłać surowe `V` / `y` ze starego importu ADIF. Edycja
+/// istniejącego rekordu nie przechodzi tędy, więc zapisane wartości się nie zmieniają.
+pub(super) fn normalize_new_confirmations(qso: &mut QsoRecord) {
+    for status in [
+        &mut qso.qsl_rcvd,
+        &mut qso.lotw_qsl_rcvd,
+        &mut qso.eqsl_qsl_rcvd,
+    ] {
+        *status = crate::core::adif::normalize_received_status(status);
+    }
+}
+
 /// Uzupełnia brakujące pola `QsoRecord` poprawnymi wartościami z wyniku `PrefixMatcher::lookup`.
 ///
 /// Istniejące poprawne wartości w rekordzie nie są nadpisywane. Wartości zerowe (`0`) dla pól

@@ -1154,6 +1154,21 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   corrected automatically; a review tool that changes them only after the operator's
   confirmation is planned.
 
+## 16. `1.6.0` development line — confirmation status of older QSOs (2026-12-23)
+
+* **V160-L1 (P3) — older QSOs stored with a `V` or lowercase `y` confirmation are not counted.**
+  Up to `1.5.0` an ADIF import stored `QSL_RCVD`, `LOTW_QSL_RCVD` and `EQSL_QSL_RCVD` exactly as
+  written in the file, while the award counters, the log filters and the statistics accept only
+  `Y`. New records (ADIF import, LAN Sync) are now stored with `Y` for `V`, `v` and `y`. Records
+  that are already in the log are **not** changed: no start, read, import or edit of another field
+  rewrites them, so they still do not count as confirmed. Workaround: open the QSO and set the
+  field to `Y`, or export the journal to ADIF (the export writes `Y`) and import the file into a
+  new journal. A review tool that changes such records only after the operator's confirmation is
+  planned together with V150-L8.
+* `DXCC = 0` (ADIF: no entity, for example a `/MM` station) no longer counts as a worked entity in
+  the DXCC counters, the DXCC Challenge, 5BDXCC and Marathon views or the "new entity" marks. The
+  value stays in the record.
+
 ## Transmit policy and current limitations (`1.4.0`)
 
 * **GUI PTT ON is active and explicitly gated; plugin automation stays fail-closed.** Desktop

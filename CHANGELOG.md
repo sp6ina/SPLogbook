@@ -26,6 +26,14 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   The tooltip of such a spot shows the best SNR, the speed, the number of skimmers and the
   distance to the best one.
 
+### Fixed
+
+- ADIF import and LAN Sync: a confirmation written as `V` (Verified) or in lowercase is stored
+  as `Y`, so it counts for the awards, filters and statistics. QSOs already in the log are not
+  changed (see `docs/KNOWN_ISSUES.md`, V160-L1).
+- `DXCC = 0` (no entity, for example `/MM`) is no longer counted as a worked DXCC entity and
+  never gives a "new entity" mark.
+
 ---
 
 ## [1.5.0] - 2026-12-23

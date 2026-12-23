@@ -17,7 +17,7 @@ use crate::core::prefix::PrefixMatcher;
 use crate::core::qso::{QsoIssue, QsoRecord, QsoWarning};
 use crate::core::scp::ScpEngine;
 
-use self::enrich::{apply_prefix_info, normalize_qso_fields};
+use self::enrich::{apply_prefix_info, normalize_new_confirmations, normalize_qso_fields};
 pub use self::import::{ImportOptions, ImportReport};
 pub use self::origin::{IngestPolicy, PostEffects, QsoOrigin, ValidationMode};
 
@@ -134,6 +134,7 @@ impl QsoIngestor {
         origin: QsoOrigin,
     ) -> Result<IngestOutcome, IngestError> {
         normalize_qso_fields(&mut qso);
+        normalize_new_confirmations(&mut qso);
 
         if qso.callsign.is_empty() {
             return Err(IngestError::EmptyCallsign);
@@ -1607,6 +1608,43 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
             1,
             "database should contain exactly 1 QSO"
         );
+    }
+
+    /// `3.5` (`A-LOW-02`): rekord zapisany kiedyś z `V` nie zmienia się ani przy ponownym
+    /// imporcie tego samego QSO, ani przy edycji innego pola.
+    #[test]
+    fn a_low_02_a_stored_verified_status_is_left_alone() {
+        let fixture = TestFixture::new();
+        let mut old = sample_valid_qso("SP6OLD");
+        old.lotw_qsl_rcvd = "V".to_string();
+        let row = old.clone();
+        let id = fixture
+            .ingestor
+            .db()
+            .write_blocking(move |db| db.insert_qso(&row))
+            .unwrap();
+
+        let options = crate::core::ingest::ImportOptions {
+            journal_id: "DEFAULT".to_string(),
+            enrich: true,
+            keep_probable_duplicates: false,
+        };
+        let report = fixture
+            .ingestor
+            .import_batch(vec![old.clone()], &options)
+            .unwrap();
+        assert_eq!((report.inserted, report.skipped_duplicates), (0, 1));
+        assert_eq!(fixture.qsos_for_journal("DEFAULT")[0].lotw_qsl_rcvd, "V");
+
+        old.comment = Some("edited".to_string());
+        fixture
+            .ingestor
+            .update_existing_scoped(id, "DEFAULT", old)
+            .unwrap()
+            .unwrap();
+        let stored = &fixture.qsos_for_journal("DEFAULT")[0];
+        assert_eq!(stored.comment.as_deref(), Some("edited"));
+        assert_eq!(stored.lotw_qsl_rcvd, "V");
     }
 
     #[test]

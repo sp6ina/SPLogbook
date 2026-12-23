@@ -805,8 +805,15 @@ fn v150_m12_agg_slots_agree_with_the_awards_engine() {
             .map(|e| e.unwrap().parse().unwrap())
             .collect()
     };
-    assert_eq!(entities("DXCC", false), engine.worked_dxcc_all().to_set());
-    assert_eq!(entities("DXCC", true), engine.confirmed_dxcc().to_set());
+    // `A-LOW-02`: triggery liczą też `DXCC = 0` (brak podmiotu); pomija go silnik i każdy odczyt
+    // w `award_slots.rs`, więc poza `0` zbiory są identyczne.
+    let dxcc = |confirmed: bool| {
+        let mut stored = entities("DXCC", confirmed);
+        assert!(stored.remove(&0), "the triggers still count DXCC 0");
+        stored
+    };
+    assert_eq!(dxcc(false), engine.worked_dxcc_all().to_set());
+    assert_eq!(dxcc(true), engine.confirmed_dxcc().to_set());
     assert_eq!(entities("WAZ", false), engine.worked_waz().to_set());
     assert_eq!(entities("WAZ", true), engine.confirmed_waz().to_set());
 }
