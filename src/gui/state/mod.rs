@@ -24,6 +24,7 @@ pub mod runtime;
 pub mod satellite;
 pub mod services;
 pub mod solar;
+pub mod spot_filter;
 pub mod sync_ui;
 pub mod toast;
 pub mod updates;

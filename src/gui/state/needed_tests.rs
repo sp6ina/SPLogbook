@@ -6,11 +6,10 @@
 //! Wyłącznie `tempdir`.
 
 use super::*;
-use crate::core::awards::Sponsor;
 use crate::core::database::delta::{BATCH_DELTA_LIMIT, DeltaHub};
 use crate::core::database::{Journal, LogDatabase, QsoChange};
 use crate::core::qso::QsoRecord;
-use crate::core::spot_need::{SpotFacts, SpotNeed, assess};
+use crate::core::spot_need::{NeedRules, SpotFacts, SpotNeed, assess};
 use std::sync::Mutex;
 
 const LIMIT: Duration = Duration::from_secs(30);
@@ -120,7 +119,7 @@ impl Bench {
             mode: Some("CW"),
         };
         let snapshot = self.state.snapshot(self.journal).map(Arc::as_ref);
-        assess(snapshot, &facts, Sponsor::ArrlCq).need
+        assess(snapshot, &facts, &NeedRules::default()).need
     }
 }
 

@@ -15092,3 +15092,7 @@ fn v160_no_counters_are_read_after_the_shutdown() {
     assert!(!app.settle_needed(std::time::Duration::from_millis(100)));
     assert!(app.cluster.needed.snapshot("DEFAULT").is_none());
 }
+
+// `v1.6.0` #1 (1C.2): ustawienia oceny spotów, podpowiedź, legenda, filtr statusu i panorama.
+#[path = "app_spot_status_tests.rs"]
+mod spot_status;

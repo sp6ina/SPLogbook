@@ -1172,8 +1172,8 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   Both still use the awards engine, which is ready later than the log. Right after the start or a
   journal switch they can therefore report a new entity while the spot has no mark yet. The WSJT-X
   marks know only new entity, new band and worked before, and with a dial frequency outside the
-  amateur bands they can show a worked entity as a new band. The legend in the spot settings does not
-  list the new marks `◊` (new slot) and `○` (unconfirmed) yet.
+  amateur bands they can show a worked entity as a new band. The spot settings (confirmation, marks
+  shown, counted bands) do not change them either.
 
 ## Transmit policy and current limitations (`1.4.0`)
 

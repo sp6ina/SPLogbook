@@ -947,7 +947,7 @@ fn skimmer_spots_scenario(h: &mut Harness, calls: &[String]) -> Value {
     let badges = &h.app.cluster.badge_cache;
     let marked = badges
         .values()
-        .filter(|badge| badge.id() != "standard")
+        .filter(|badge| badge.need != splogbook::core::spot_need::SpotNeed::Standard)
         .count();
     let journal = &h.app.active_journal.id;
     assert!(

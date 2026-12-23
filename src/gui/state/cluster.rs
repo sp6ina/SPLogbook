@@ -3,10 +3,14 @@
 
 use crate::cluster::aggregator::SpotAggregator;
 use crate::cluster::telnet::ClusterEvent;
-use crate::core::spot_need::SpotNeed;
+use crate::core::bandplan::BandPlan;
+use crate::core::i18n::{Language, key, tr};
+use crate::core::spot_need::{NeedRules, SpotAssessment, SpotNeed};
 use crate::gui::state::needed::NeededState;
 use std::collections::HashMap;
 
+/// Status spotu na liście i panoramie. Symbol, nazwa i kolor mają tu jedno źródło, wspólne dla
+/// tabeli klastra, legendy, podpowiedzi, filtra i panoramy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpotBadgeKind {
     NewDxcc,
@@ -37,6 +41,45 @@ impl From<SpotNeed> for SpotBadgeKind {
 }
 
 impl SpotBadgeKind {
+    /// Wszystkie statusy w kolejności legendy.
+    pub const ALL: [Self; 7] = [
+        Self::NewDxcc,
+        Self::NewBand,
+        Self::NewMode,
+        Self::NewSlot,
+        Self::Unconfirmed,
+        Self::Worked,
+        Self::Standard,
+    ];
+
+    /// Pełna nazwa statusu.
+    pub fn name(self, lang: Language) -> &'static str {
+        tr(
+            match self {
+                Self::NewDxcc => key::CLUSTER_STATUS_NEW_DXCC,
+                Self::NewBand => key::CLUSTER_STATUS_NEW_BAND,
+                Self::NewMode => key::CLUSTER_STATUS_NEW_MODE,
+                Self::NewSlot => key::CLUSTER_STATUS_NEW_SLOT,
+                Self::Worked => key::CLUSTER_STATUS_WORKED,
+                Self::Unconfirmed => key::CLUSTER_STATUS_UNCONFIRMED,
+                Self::Standard => key::CLUSTER_STATUS_STANDARD,
+            },
+            lang,
+        )
+    }
+
+    /// Symbol statusu; zwykły spot nie ma symbolu.
+    pub fn symbol(self) -> &'static str {
+        self.suffix().trim_start()
+    }
+
+    /// Symbol z pełną nazwą, np. „✨ nowe pasmo”.
+    pub fn label(self, lang: Language) -> String {
+        format!("{} {}", self.symbol(), self.name(lang))
+            .trim_start()
+            .to_string()
+    }
+
     /// Nazwa odznaki przekazywana pluginom (`on_spot_badge`).
     pub const fn id(self) -> &'static str {
         match self {
@@ -62,6 +105,19 @@ impl SpotBadgeKind {
         }
     }
 
+    /// Kolor spotu na panoramie SDR. Nie ma tam osobnych kolorów nowego slotu i braku
+    /// potwierdzenia.
+    pub const fn sdr_color(self) -> u32 {
+        use crate::cluster::spot_info;
+        match self {
+            Self::NewDxcc => spot_info::SDR_COLOR_NEW_DXCC,
+            Self::NewBand => spot_info::SDR_COLOR_NEW_BAND,
+            Self::NewMode | Self::NewSlot => spot_info::SDR_COLOR_NEW_MODE,
+            Self::Worked => spot_info::SDR_COLOR_WORKED,
+            Self::Unconfirmed | Self::Standard => spot_info::SDR_COLOR_OTHER,
+        }
+    }
+
     pub fn color(self, palette: &crate::gui::theme::Palette) -> eframe::egui::Color32 {
         match self {
             SpotBadgeKind::NewDxcc => palette.accent_alt,
@@ -75,15 +131,40 @@ impl SpotBadgeKind {
     }
 }
 
+/// Dane, z których policzono oceny w `badge_cache`; po zmianie którejkolwiek cache jest pusty.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BadgeBasis {
+    /// Wersja migawki „needed” (`NeededState::version`).
+    pub version: u64,
+    pub rules: NeedRules,
+    /// Własny plan pasm operatora (wyznacza emisję spotu bez emisji w komentarzu).
+    pub bandplan: Option<BandPlan>,
+}
+
+/// Oceny całej listy spotów, w jej kolejności.
+#[derive(Debug, Default)]
+pub struct SpotStatuses {
+    /// Wersja listy spotów i `badge_epoch`, dla których policzono `list`.
+    pub key: Option<(u64, u64)>,
+    pub list: Vec<SpotAssessment>,
+    /// Ile razy policzono całą listę (testy i pomiar).
+    pub rebuilds: u64,
+}
+
 pub struct ClusterState {
     /// Spoty ze wszystkich źródeł (agregator `v1.6.0` #1): odczyt jak z `[DxSpot]`, a każda
     /// zmiana przez agregator, który pilnuje limitów i podnosi wersję listy
     /// (`spots.version()`, `10B.1b`, `B-14`) — po jej zmianie przebudowuje się indeks pasków
     /// panoramy.
     pub spots: SpotAggregator,
-    pub badge_cache: HashMap<String, SpotBadgeKind>,
-    /// Wersja migawki „needed” (`NeededState::version`), z której policzono `badge_cache`.
-    pub badge_version: u64,
+    /// Oceny spotów według skrótu ich danych (znak, częstotliwość, pasmo, komentarz). Jeden
+    /// cache dla tabeli, panoramy pasma, panoramy SDR i wtyczek.
+    pub badge_cache: HashMap<u64, SpotAssessment>,
+    pub badge_basis: BadgeBasis,
+    /// Rośnie przy każdym opróżnieniu `badge_cache`.
+    pub badge_epoch: u64,
+    /// Oceny wszystkich spotów dla filtra statusu i panoramy.
+    pub statuses: SpotStatuses,
     /// Migawka „needed” aktywnego dziennika do oceny spotów (`v1.6.0` #1, `1C.1`).
     pub needed: NeededState,
     pub connected: bool,
@@ -93,6 +174,8 @@ pub struct ClusterState {
     pub search_query: String,
     pub filter_band_selection: String,
     pub filter_mode_selection: String,
+    /// Filtr statusu w postaci zapisywanej w konfiguracji
+    /// ([`crate::gui::state::spot_filter::StatusFilter`]).
     pub filter_status: String,
     pub filter_source: String,
     pub filter_pota_sota_only: bool,
@@ -111,12 +194,22 @@ pub struct ClusterState {
     pub award_last_error: Option<(crate::cluster::award_spots::AwardProgram, String)>,
 }
 
+impl ClusterState {
+    /// Opróżnia cache ocen; następna klatka policzy je od nowa.
+    pub fn clear_badges(&mut self) {
+        self.badge_cache.clear();
+        self.badge_epoch = self.badge_epoch.wrapping_add(1);
+    }
+}
+
 impl Default for ClusterState {
     fn default() -> Self {
         Self {
             spots: SpotAggregator::new(),
             badge_cache: HashMap::new(),
-            badge_version: 0,
+            badge_basis: BadgeBasis::default(),
+            badge_epoch: 0,
+            statuses: SpotStatuses::default(),
             needed: NeededState::default(),
             connected: false,
             connecting: false,
@@ -170,28 +263,18 @@ mod tests {
         assert!(state.needed.snapshot("DEFAULT").is_none());
     }
 
-    const BADGES: [SpotBadgeKind; 7] = [
-        SpotBadgeKind::NewDxcc,
-        SpotBadgeKind::NewBand,
-        SpotBadgeKind::NewMode,
-        SpotBadgeKind::NewSlot,
-        SpotBadgeKind::Worked,
-        SpotBadgeKind::Unconfirmed,
-        SpotBadgeKind::Standard,
-    ];
-
     /// Nazwy odznak to API pluginów (`on_spot_badge`): dotychczasowe się nie zmieniają.
     #[test]
     fn v160_badge_ids_of_the_plugin_hook() {
         assert_eq!(
-            BADGES.map(SpotBadgeKind::id),
+            SpotBadgeKind::ALL.map(SpotBadgeKind::id),
             [
                 "new_dxcc",
                 "new_band",
                 "new_mode",
                 "new_slot",
-                "worked",
                 "unconfirmed",
+                "worked",
                 "standard"
             ]
         );
@@ -202,8 +285,10 @@ mod tests {
     #[test]
     fn v160_new_badges_have_their_own_symbol_and_colour() {
         use eframe::egui;
-        for badge in BADGES {
-            let same_symbol = BADGES.iter().filter(|b| b.suffix() == badge.suffix());
+        for badge in SpotBadgeKind::ALL {
+            let same_symbol = SpotBadgeKind::ALL
+                .iter()
+                .filter(|b| b.suffix() == badge.suffix());
             assert_eq!(same_symbol.count(), 1, "{badge:?}");
         }
         let ctx = egui::Context::default();
@@ -217,7 +302,7 @@ mod tests {
         for preset in crate::gui::theme::ThemePreset::ALL {
             let palette = preset.palette();
             for badge in [SpotBadgeKind::NewSlot, SpotBadgeKind::Unconfirmed] {
-                let same_colour = BADGES
+                let same_colour = SpotBadgeKind::ALL
                     .iter()
                     .filter(|b| b.color(&palette) == badge.color(&palette));
                 assert_eq!(same_colour.count(), 1, "{badge:?} in {preset:?}");

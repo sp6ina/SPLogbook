@@ -228,7 +228,7 @@ fn v160_every_status_has_its_place_and_its_reason() {
         ),
     ];
     for (name, facts, need, entity, band, mode, slot, station_worked) in cases {
-        let result = assess(Some(&snapshot), &facts, Sponsor::ArrlCq);
+        let result = assess(Some(&snapshot), &facts, &NeedRules::default());
         assert_eq!(result.need, need, "{name}");
         assert_eq!(
             result.reason,
@@ -237,6 +237,7 @@ fn v160_every_status_has_its_place_and_its_reason() {
                 band: Some(band),
                 mode,
                 slot,
+                band_ignored: false,
                 station_worked
             }),
             "{name}"
@@ -256,7 +257,7 @@ fn v160_an_unconfirmed_slot_alone_is_standard() {
     let result = assess(
         Some(&snapshot),
         &spot("DL9ZZ", 230, "40m", Some("CW")),
-        Sponsor::ArrlCq,
+        &NeedRules::default(),
     );
     assert_eq!(result.need, SpotNeed::Standard);
     assert_eq!(result.reason.unwrap().slot, Some(SlotStatus::Worked));
@@ -266,11 +267,228 @@ fn v160_an_unconfirmed_slot_alone_is_standard() {
 fn v160_the_confirmation_policy_is_a_parameter() {
     let snapshot = snapshot_of(&log(&[qso(0, "G1AA", "20m", "FT8", 223, EQSL)]));
     let facts = spot("G9ZZ", 223, "20m", Some("FT8"));
-    let need = |sponsor| assess(Some(&snapshot), &facts, sponsor).need;
-    assert_eq!(need(Sponsor::ArrlCq), SpotNeed::Unconfirmed);
-    assert_eq!(need(Sponsor::Paper), SpotNeed::Unconfirmed);
-    assert_eq!(need(Sponsor::Any), SpotNeed::Standard);
-    assert_eq!(need(Sponsor::Eqsl), SpotNeed::Standard);
+    let need = |confirmation| {
+        let rules = NeedRules {
+            confirmation,
+            ..NeedRules::default()
+        };
+        assess(Some(&snapshot), &facts, &rules).need
+    };
+    assert_eq!(need(SpotConfirmation::CardOrLotw), SpotNeed::Unconfirmed);
+    assert_eq!(need(SpotConfirmation::Card), SpotNeed::Unconfirmed);
+    assert_eq!(need(SpotConfirmation::Lotw), SpotNeed::Unconfirmed);
+    assert_eq!(need(SpotConfirmation::Any), SpotNeed::Standard);
+}
+
+/// Każda polityka potwierdzeń: które QSO (karta, LoTW, eQSL, bez) potwierdza kraj.
+#[test]
+fn v160_every_confirmation_rule_counts_its_own_confirmations() {
+    let rows = [
+        ("card", PAPER),
+        ("LoTW", LOTW),
+        ("eQSL", EQSL),
+        ("none", NONE),
+    ];
+    for (confirmation, confirmed) in [
+        (SpotConfirmation::CardOrLotw, [true, true, false, false]),
+        (SpotConfirmation::Lotw, [false, true, false, false]),
+        (SpotConfirmation::Card, [true, false, false, false]),
+        (SpotConfirmation::Any, [true, true, true, false]),
+    ] {
+        let rules = NeedRules {
+            confirmation,
+            ..NeedRules::default()
+        };
+        for ((name, confirm), confirmed) in rows.into_iter().zip(confirmed) {
+            let snapshot = snapshot_of(&log(&[qso(0, "G1AA", "20m", "CW", 223, confirm)]));
+            let facts = spot("G9ZZ", 223, "20m", Some("CW"));
+            let result = assess(Some(&snapshot), &facts, &rules);
+            let (need, entity) = if confirmed {
+                (SpotNeed::Standard, SlotStatus::Confirmed)
+            } else {
+                (SpotNeed::Unconfirmed, SlotStatus::Worked)
+            };
+            assert_eq!(result.need, need, "{confirmation:?}: {name}");
+            assert_eq!(result.reason.unwrap().entity, entity, "{confirmation:?}");
+        }
+    }
+}
+
+/// Wyłączony status ustępuje następnemu pasującemu, a powód się nie zmienia. ATNO zostaje
+/// zawsze.
+#[test]
+fn v160_a_switched_off_status_gives_way_to_the_next_one() {
+    let snapshot = snapshot_of(&log(&[
+        qso(0, "DL1AA", "20m", "CW", 230, NONE),
+        qso(1, "DL1AB", "40m", "SSB", 230, LOTW),
+        qso(2, "K1AA", "20m", "CW", 291, LOTW),
+    ]));
+    let all = NeedRules::default();
+    let off = |change: &[fn(&mut NeedRules)]| {
+        let mut rules = all.clone();
+        for change in change {
+            change(&mut rules);
+        }
+        rules
+    };
+    let band: fn(&mut NeedRules) = |r| r.show_new_band = false;
+    let mode: fn(&mut NeedRules) = |r| r.show_new_mode = false;
+    let slot: fn(&mut NeedRules) = |r| r.show_new_slot = false;
+    let worked: fn(&mut NeedRules) = |r| r.show_worked = false;
+    let unconfirmed: fn(&mut NeedRules) = |r| r.show_unconfirmed = false;
+    let every: &[fn(&mut NeedRules)] = &[band, mode, slot, worked, unconfirmed];
+
+    let atno = spot("JA1AA", 339, "20m", Some("CW"));
+    // Nowe pasmo i nowa klasa emisji naraz.
+    let new_band_and_mode = spot("DL9ZZ", 230, "15m", Some("FT8"));
+    let new_band = spot("DL9ZZ", 230, "15m", Some("SSB"));
+    let new_mode = spot("DL9ZZ", 230, "20m", Some("FT8"));
+    let new_slot = spot("DL9ZZ", 230, "20m", Some("SSB"));
+    let worked_unconfirmed = spot("DL1AA", 230, "20m", Some("CW"));
+    let worked_confirmed = spot("K1AA", 291, "20m", Some("CW"));
+    let not_confirmed = spot("DL9ZZ", 230, "20m", Some("CW"));
+    let cases: [(&str, SpotFacts<'_>, &[fn(&mut NeedRules)], SpotNeed); 16] = [
+        ("ATNO", atno, &[], SpotNeed::Atno),
+        ("ATNO stays", atno, every, SpotNeed::Atno),
+        ("band first", new_band_and_mode, &[], SpotNeed::NewBand),
+        (
+            "band -> mode",
+            new_band_and_mode,
+            &[band],
+            SpotNeed::NewMode,
+        ),
+        ("band -> slot", new_band, &[band], SpotNeed::NewSlot),
+        ("mode -> slot", new_mode, &[mode], SpotNeed::NewSlot),
+        ("slot", new_slot, &[], SpotNeed::NewSlot),
+        (
+            "slot -> unconfirmed",
+            new_slot,
+            &[slot],
+            SpotNeed::Unconfirmed,
+        ),
+        (
+            "slot -> nothing",
+            new_slot,
+            &[slot, unconfirmed],
+            SpotNeed::Standard,
+        ),
+        ("worked", worked_unconfirmed, &[], SpotNeed::Worked),
+        (
+            "worked -> unconfirmed",
+            worked_unconfirmed,
+            &[worked],
+            SpotNeed::Unconfirmed,
+        ),
+        (
+            "worked -> nothing",
+            worked_confirmed,
+            &[worked],
+            SpotNeed::Standard,
+        ),
+        ("unconfirmed", not_confirmed, &[], SpotNeed::Unconfirmed),
+        (
+            "unconfirmed off",
+            not_confirmed,
+            &[unconfirmed],
+            SpotNeed::Standard,
+        ),
+        ("all off", new_band_and_mode, every, SpotNeed::Standard),
+        (
+            "all but worked",
+            worked_unconfirmed,
+            &[band, mode, slot, unconfirmed],
+            SpotNeed::Worked,
+        ),
+    ];
+    for (name, facts, changes, need) in cases {
+        let result = assess(Some(&snapshot), &facts, &off(changes));
+        assert_eq!(result.need, need, "{name}");
+        let with_all = assess(Some(&snapshot), &facts, &all);
+        assert_eq!(result.reason, with_all.reason, "{name}: the reason stays");
+    }
+}
+
+/// 60 m domyślnie nie jest nowym pasmem ani slotem: liczą się kraj i emisja, a „ta sama
+/// stacja” nadal z prawdziwego pasma. Po włączeniu pasmo jest oceniane jak każde inne.
+#[test]
+fn v160_an_uncounted_band_is_assessed_by_country_and_mode() {
+    let snapshot = snapshot_of(&log(&[
+        qso(0, "DL1AA", "20m", "CW", 230, LOTW),
+        qso(1, "DL1AB", "60m", "CW", 230, NONE),
+        qso(2, "K1AA", "20m", "CW", 291, LOTW),
+    ]));
+    let default = NeedRules::default();
+    let mut with_60m = default.clone();
+    with_60m.set_band("60m", true);
+    let cases = [
+        (
+            "ATNO",
+            spot("JA1AA", 339, "60m", Some("CW")),
+            SpotNeed::Atno,
+            SpotNeed::Atno,
+        ),
+        (
+            "band",
+            spot("K9ZZ", 291, "60m", Some("CW")),
+            SpotNeed::Standard,
+            SpotNeed::NewBand,
+        ),
+        (
+            "mode",
+            spot("K9ZZ", 291, "60m", Some("SSB")),
+            SpotNeed::NewMode,
+            SpotNeed::NewBand,
+        ),
+        (
+            "same station",
+            spot("DL1AB", 230, "60m", Some("CW")),
+            SpotNeed::Worked,
+            SpotNeed::Worked,
+        ),
+        (
+            "other station",
+            spot("DL9ZZ", 230, "60m", Some("CW")),
+            SpotNeed::Standard,
+            SpotNeed::Unconfirmed,
+        ),
+    ];
+    for (name, facts, off, on) in cases {
+        let result = assess(Some(&snapshot), &facts, &default);
+        assert_eq!(result.need, off, "{name}: 60 m off");
+        let reason = result.reason.unwrap();
+        assert_eq!((reason.band, reason.slot), (None, None), "{name}");
+        assert!(reason.band_ignored, "{name}");
+        let result = assess(Some(&snapshot), &facts, &with_60m);
+        assert_eq!(result.need, on, "{name}: 60 m on");
+        let reason = result.reason.unwrap();
+        assert!(reason.band.is_some() && !reason.band_ignored, "{name}");
+    }
+    // Nieznane pasmo to nie „nieliczone”.
+    let unknown = spot("DL9ZZ", 230, "OTHER", Some("CW"));
+    let result = assess(Some(&snapshot), &unknown, &default);
+    assert!(!result.reason.unwrap().band_ignored);
+}
+
+/// Domyślna lista to istniejące pasma amatorskie bez 60 m; przełączanie zachowuje kolejność.
+#[test]
+fn v160_counted_bands_are_real_bands_without_60m() {
+    let mut rules = NeedRules::default();
+    let names: Vec<&str> = crate::core::bandplan::AMATEUR_BANDS
+        .iter()
+        .map(|band| band.name)
+        .collect();
+    for band in DEFAULT_COUNTED_BANDS {
+        assert!(names.contains(&band), "{band}");
+        assert!(rules.counts_band(band));
+    }
+    for band in ["60m", "2190m", "630m", "4m", "OTHER", ""] {
+        assert!(!rules.counts_band(band), "{band}");
+    }
+    assert!(rules.counts_band("20M"));
+    rules.set_band("60m", true);
+    assert_eq!(rules.counted_bands[..3], ["160m", "80m", "60m"]);
+    rules.set_band("60m", false);
+    assert_eq!(rules, NeedRules::default());
 }
 
 /// Klasy emisji: FT4 po FT8 i USB po SSB to nic nowego.
@@ -290,7 +508,7 @@ fn v160_modes_count_by_class_and_not_by_name() {
         (291, "FT8", SpotNeed::NewMode),
     ] {
         let facts = spot("XX1XX", dxcc, "20m", Some(mode));
-        let result = assess(Some(&snapshot), &facts, Sponsor::ArrlCq);
+        let result = assess(Some(&snapshot), &facts, &NeedRules::default());
         assert_eq!(result.need, need, "{dxcc} {mode}");
     }
 }
@@ -321,7 +539,7 @@ fn v160_an_unknown_band_is_never_a_new_band() {
     for band in ["OTHER", "other", " OTHER ", "", "  "] {
         for (dxcc, mode, need) in cases {
             let facts = spot("DL1AC", dxcc, band, mode);
-            let result = assess(Some(&snapshot), &facts, Sponsor::ArrlCq);
+            let result = assess(Some(&snapshot), &facts, &NeedRules::default());
             assert_eq!(result.need, need, "{band:?} {dxcc} {mode:?}");
             let reason = result.reason.unwrap();
             assert_eq!((reason.band, reason.slot), (None, None), "{band:?}");
@@ -331,7 +549,7 @@ fn v160_an_unknown_band_is_never_a_new_band() {
     }
     // Prawdziwe pasmo bez zmian.
     let facts = spot("DL9ZZ", 230, "40m", Some("CW"));
-    let result = assess(Some(&snapshot), &facts, Sponsor::ArrlCq);
+    let result = assess(Some(&snapshot), &facts, &NeedRules::default());
     assert_eq!(result.need, SpotNeed::NewBand);
 }
 
@@ -344,14 +562,14 @@ fn v160_missing_data_is_never_new() {
         need: SpotNeed::Standard,
         reason: None,
     };
-    assert_eq!(assess(None, &facts, Sponsor::ArrlCq), unknown);
+    assert_eq!(assess(None, &facts, &NeedRules::default()), unknown);
     for dxcc in [None, Some(0)] {
         let facts = SpotFacts { dxcc, ..facts };
-        assert_eq!(assess(Some(&full), &facts, Sponsor::ArrlCq), unknown);
+        assert_eq!(assess(Some(&full), &facts, &NeedRules::default()), unknown);
     }
     // Wczytany dziennik bez tego kraju to prawdziwe ATNO.
     assert_eq!(
-        assess(Some(&full), &facts, Sponsor::ArrlCq).need,
+        assess(Some(&full), &facts, &NeedRules::default()).need,
         SpotNeed::Atno
     );
 }
@@ -362,7 +580,7 @@ fn v160_band_and_mode_ignore_letter_case() {
     let snapshot = snapshot_of(&log(&[qso(0, "dl1aa", "20M", "ssb", 230, LOTW)]));
     let need = |call| {
         let facts = spot(call, 230, "20m", Some("SSB"));
-        assess(Some(&snapshot), &facts, Sponsor::ArrlCq).need
+        assess(Some(&snapshot), &facts, &NeedRules::default()).need
     };
     assert_eq!(need("DL1AA"), SpotNeed::Worked);
     assert_eq!(need("DL9ZZ"), SpotNeed::Standard);
@@ -445,7 +663,7 @@ fn v160_assessment_agrees_with_the_awards_engine_except_for_mode_classes() {
                     let result = assess(
                         Some(&snapshot),
                         &spot(&call, dxcc, band, Some(mode)),
-                        Sponsor::ArrlCq,
+                        &NeedRules::default(),
                     );
                     let reason = result.reason.unwrap();
                     let is_new = |status| status == SlotStatus::Needed;
@@ -491,7 +709,7 @@ fn v160_assessment_agrees_with_the_awards_engine_except_for_mode_classes() {
         .filter(|mode| {
             let old = engine.check_status("DL9ZZ", "20m", mode, Some(230), None);
             let facts = spot("DL9ZZ", 230, "20m", Some(mode));
-            let new = assess(Some(&snapshot), &facts, Sponsor::ArrlCq).need;
+            let new = assess(Some(&snapshot), &facts, &NeedRules::default()).need;
             old.is_new_mode != (new == SpotNeed::NewMode)
         })
         .collect();

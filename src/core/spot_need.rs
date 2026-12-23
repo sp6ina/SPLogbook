@@ -19,6 +19,7 @@ use crate::core::awards::{Counters, Sponsor};
 use crate::core::database::award_slots::NeededSlot;
 use crate::core::database::delta::QsoChange;
 use crate::core::qso::QsoRecord;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -41,16 +42,109 @@ pub enum SpotNeed {
     Standard,
 }
 
+/// Które potwierdzenie liczy się w ocenie spotów.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpotConfirmation {
+    /// Karta albo LoTW, bez eQSL (jak DXCC).
+    #[default]
+    CardOrLotw,
+    Lotw,
+    Card,
+    /// Dowolne potwierdzenie, także eQSL.
+    Any,
+}
+
+impl SpotConfirmation {
+    pub const ALL: [Self; 4] = [Self::CardOrLotw, Self::Lotw, Self::Card, Self::Any];
+
+    /// Odpowiadająca polityka potwierdzeń dyplomów.
+    #[must_use]
+    pub const fn sponsor(self) -> Sponsor {
+        match self {
+            Self::CardOrLotw => Sponsor::ArrlCq,
+            Self::Lotw => Sponsor::Lotw,
+            Self::Card => Sponsor::Paper,
+            Self::Any => Sponsor::Any,
+        }
+    }
+}
+
+/// Pasma liczone domyślnie jako „nowe pasmo” i „nowy slot”: te, na których ARRL wydaje dyplom
+/// DXCC jednego pasma. Łączności z 60 m nie liczą się do dyplomów ARRL.
+pub const DEFAULT_COUNTED_BANDS: [&str; 15] = [
+    "160m", "80m", "40m", "30m", "20m", "17m", "15m", "12m", "10m", "6m", "2m", "70cm", "23cm",
+    "13cm", "3cm",
+];
+
+/// Zasady oceny spotu ustawiane przez operatora. ATNO nie ma przełącznika.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NeedRules {
+    pub confirmation: SpotConfirmation,
+    pub show_new_band: bool,
+    pub show_new_mode: bool,
+    pub show_new_slot: bool,
+    pub show_worked: bool,
+    pub show_unconfirmed: bool,
+    /// Pasma liczone jako „nowe pasmo” i „nowy slot”.
+    pub counted_bands: Vec<String>,
+}
+
+impl Default for NeedRules {
+    fn default() -> Self {
+        Self {
+            confirmation: SpotConfirmation::default(),
+            show_new_band: true,
+            show_new_mode: true,
+            show_new_slot: true,
+            show_worked: true,
+            show_unconfirmed: true,
+            counted_bands: DEFAULT_COUNTED_BANDS.map(str::to_string).to_vec(),
+        }
+    }
+}
+
+impl NeedRules {
+    /// Czy pasmo liczy się jako „nowe pasmo” i „nowy slot”.
+    #[must_use]
+    pub fn counts_band(&self, band: &str) -> bool {
+        self.counted_bands
+            .iter()
+            .any(|counted| counted.eq_ignore_ascii_case(band.trim()))
+    }
+
+    /// Włącza albo wyłącza liczenie pasma, w kolejności pasm amatorskich.
+    pub fn set_band(&mut self, band: &str, counted: bool) {
+        let wanted: Vec<String> = crate::core::bandplan::AMATEUR_BANDS
+            .iter()
+            .map(|known| known.name)
+            .filter(|name| {
+                if name.eq_ignore_ascii_case(band) {
+                    counted
+                } else {
+                    self.counts_band(name)
+                }
+            })
+            .map(str::to_string)
+            .collect();
+        self.counted_bands = wanted;
+    }
+}
+
 /// Powód oceny: stan każdego składnika według polityki potwierdzeń.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NeedReason {
     pub entity: SlotStatus,
-    /// Kraj na paśmie spotu; `None`, gdy pasmo jest nieznane.
+    /// Kraj na paśmie spotu; `None`, gdy pasmo jest nieznane albo nieliczone.
     pub band: Option<SlotStatus>,
     /// Kraj klasą emisji spotu; `None`, gdy emisja jest nieznana.
     pub mode: Option<SlotStatus>,
-    /// Kraj na paśmie i klasą emisji razem; `None`, gdy pasmo albo emisja są nieznane.
+    /// Kraj na paśmie i klasą emisji razem; `None`, gdy pasmo albo emisja są nieznane, albo
+    /// pasmo jest nieliczone.
     pub slot: Option<SlotStatus>,
+    /// Pasmo jest znane, ale operator nie liczy go jako „nowe” ([`NeedRules::counted_bands`]).
+    pub band_ignored: bool,
     /// Ta sama stacja na tym paśmie i tą emisją.
     pub station_worked: bool,
 }
@@ -84,7 +178,7 @@ pub struct SpotFacts<'a> {
 
 /// Pasmo spotu albo `None`, gdy nieznane ([`crate::cluster::telnet::band_for_freq_khz`] daje
 /// `OTHER` dla częstotliwości spoza pasm).
-fn known_band(band: &str) -> Option<&str> {
+pub fn known_band(band: &str) -> Option<&str> {
     let band = band.trim();
     (!band.is_empty() && !band.eq_ignore_ascii_case("OTHER")).then_some(band)
 }
@@ -315,13 +409,13 @@ fn counters_of(q: &QsoRecord) -> Counters {
     }
 }
 
-/// Ocena spotu. `sponsor` to polityka potwierdzeń; `None` w miejscu migawki oznacza, że dane
-/// dziennika nie są wczytane — brak danych to nie „nowe”, więc wynik jest [`SpotNeed::Standard`].
+/// Ocena spotu według zasad `rules`. `None` w miejscu migawki oznacza, że dane dziennika nie są
+/// wczytane — brak danych to nie „nowe”, więc wynik jest [`SpotNeed::Standard`].
 #[must_use]
 pub fn assess(
     snapshot: Option<&NeedSnapshot>,
     spot: &SpotFacts<'_>,
-    sponsor: Sponsor,
+    rules: &NeedRules,
 ) -> SpotAssessment {
     let (Some(snapshot), Some(dxcc)) = (snapshot, spot.dxcc.filter(|d| *d > 0)) else {
         return SpotAssessment::UNKNOWN;
@@ -329,7 +423,10 @@ pub fn assess(
     let empty = EntitySlots::default();
     let entity = snapshot.entities.get(&dxcc).unwrap_or(&empty);
     let band = known_band(spot.band);
-    let cells = band.map(|band| entity.band(band));
+    // Na paśmie nieliczonym zostają kraj i emisja; „ta sama stacja” dalej z prawdziwego pasma.
+    let counted = band.filter(|band| rules.counts_band(band));
+    let cells = counted.map(|band| entity.band(band));
+    let sponsor = rules.confirmation.sponsor();
     let status = |counters: &Counters| SlotStatus::of(counters, sponsor);
     let class = spot.mode.map(mode_class);
     let reason = NeedReason {
@@ -337,28 +434,33 @@ pub fn assess(
         band: cells.map(|cells| status(&sum(&cells))),
         mode: class.map(|c| status(&entity.modes[c])),
         slot: cells.zip(class).map(|(cells, c)| status(&cells[c])),
+        band_ignored: band.is_some() && counted.is_none(),
         station_worked: band
             .zip(spot.mode)
             .is_some_and(|(band, mode)| snapshot.stations.contains(spot.call, band, mode)),
     };
     SpotAssessment {
-        need: need_of(reason),
+        need: need_of(reason, rules),
         reason: Some(reason),
     }
 }
 
-fn need_of(reason: NeedReason) -> SpotNeed {
+/// Pierwszy pasujący status, którego operator nie wyłączył.
+fn need_of(reason: NeedReason, rules: &NeedRules) -> SpotNeed {
+    let needed = Some(SlotStatus::Needed);
     if reason.entity == SlotStatus::Needed {
         SpotNeed::Atno
-    } else if reason.band == Some(SlotStatus::Needed) {
+    } else if rules.show_new_band && reason.band == needed {
         SpotNeed::NewBand
-    } else if reason.mode == Some(SlotStatus::Needed) {
+    } else if rules.show_new_mode && reason.mode == needed {
         SpotNeed::NewMode
-    } else if reason.slot == Some(SlotStatus::Needed) {
+    } else if rules.show_new_slot && reason.slot == needed {
         SpotNeed::NewSlot
-    } else if reason.station_worked {
+    } else if rules.show_worked && reason.station_worked {
         SpotNeed::Worked
-    } else if [Some(reason.entity), reason.band, reason.mode].contains(&Some(SlotStatus::Worked)) {
+    } else if rules.show_unconfirmed
+        && [Some(reason.entity), reason.band, reason.mode].contains(&Some(SlotStatus::Worked))
+    {
         // Slot bez potwierdzenia nie wystarcza: nie ma odpowiednika „nowego slotu”.
         SpotNeed::Unconfirmed
     } else {

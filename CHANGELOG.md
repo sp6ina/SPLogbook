@@ -29,6 +29,15 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   mode, but not together) and `○` unconfirmed (worked, but the entity, the band or the mode has
   no paper QSL or LoTW confirmation; eQSL does not count for DXCC). Plugins get them in
   `on_spot_badge` as `new_slot` and `unconfirmed`.
+- "Why needed" in the cluster table: the tooltip of a callsign lists the state of the country,
+  the band, the mode class and the slot (missing, worked without a confirmation, confirmed), and
+  says when the same station is already in the log. An unknown band or mode is shown as unknown.
+- Spot settings: which confirmation counts (card or LoTW, LoTW only, card only, any including
+  eQSL), which marks are shown (a switched-off mark gives way to the next one that fits) and
+  which bands count as a new band or a new slot.
+- Status filter of the cluster spots: all, needed only, needed and not confirmed, hide worked, or
+  an own selection. The number of spots it hides is shown above the table, and nothing is hidden
+  before the journal is loaded.
 
 ### Changed
 
@@ -37,6 +46,11 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   phone or digital, as in the DXCC award, so FT4 after FT8 is not a new mode. Until the journal
   is loaded a spot has no mark, instead of a false "new entity". A spot outside the amateur
   bands is compared by entity and mode only, so it is no longer shown as a new band.
+- 60 m no longer counts as a new band or a new slot by default, because the ARRL rules do not
+  accept 60 m contacts for any award, including DXCC. The same applies to the bands without a
+  DXCC single-band award (2190, 630, 4 and 1.25 m, 33 cm). Every band can be switched on or off
+  in the spot settings.
+- The legend of the spot marks lists every mark, also `◊` and `○`.
 
 ### Fixed
 

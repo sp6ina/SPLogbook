@@ -4,9 +4,13 @@
 use crate::cluster::skimmer_node::{NodeSoftware, SkimmerCommandStyle};
 use crate::cluster::spot_info::SpotCategory;
 use crate::cluster::telnet::{CLUSTER_PRESETS, DxSpot};
-use crate::core::i18n::{Msg, key, tr};
+use crate::core::i18n::{Key, Language, Msg, key, tr};
+use crate::core::spot_need::{NeedRules, SpotConfirmation};
 use crate::core::station::ClusterSpotSettings;
 use crate::gui::app::SpLogApp;
+use crate::gui::spot_status::{legend_text, reason_lines};
+use crate::gui::state::SpotBadgeKind;
+use crate::gui::state::spot_filter::StatusFilter;
 use crate::gui::theme::ThemeExt;
 use eframe::egui;
 
@@ -583,6 +587,12 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     let cfg_filter_current_band = app.config.cluster_filter_current_band;
     let cfg_hide_ft8 = app.config.cluster_hide_ft8;
     let cfg_hide_skimmers = app.config.cluster_hide_skimmers;
+    // Filtr statusu wymaga oceny całej listy, więc jest liczona tylko wtedy, gdy coś ukrywa.
+    let status_filter = app.active_status_filter();
+    if status_filter != StatusFilter::All {
+        app.refresh_spot_statuses();
+    }
+    let mut hidden_by_status = 0usize;
 
     // Pojedynczy przebieg: tanie filtry najpierw, parsowanie POTA/SOTA tylko raz na spot.
     // `10B.1b` (pkt 14): pozycje w `cluster.spots` zamiast klonów 500 spotów w każdej klatce.
@@ -646,6 +656,15 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             }
         }
 
+        // Na końcu: licznik podaje tylko spoty, które przeszły pozostałe filtry.
+        if status_filter != StatusFilter::All
+            && let Some(assessment) = app.cluster.statuses.list.get(position)
+            && !status_filter.shows(assessment.need.into())
+        {
+            hidden_by_status += 1;
+            continue;
+        }
+
         filtered_spots.push((position, pota, sota));
     }
 
@@ -653,6 +672,19 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     let shown_spots = filtered_spots.len();
     let mut tune_target: Option<(DxSpot, Option<String>, Option<String>)> = None;
     let mut save_settings = false;
+
+    // Nad tabelą, żeby ukryte spoty było widać także przy zamkniętym panelu filtrów.
+    if hidden_by_status > 0 {
+        ui.label(
+            egui::RichText::new(
+                Msg::new(key::CLUSTER_FILTER_STATUS_HIDDEN)
+                    .arg("count", hidden_by_status)
+                    .text(lang),
+            )
+            .size(11.0)
+            .color(palette.warning),
+        );
+    }
 
     // `10B.1i`: filtry i tabela w wierszu o pełnej pozostałej wysokości panelu. `ui.horizontal`
     // zaczyna od wysokości jednego wiersza, więc `ScrollArea` dostawała minimalne 64 px
@@ -761,6 +793,9 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                         );
                                     });
 
+                                ui.add_space(4.0);
+                                render_status_filter(ui, &mut app.cluster.filter_status, lang);
+
                                 ui.add_space(6.0);
                                 ui.separator();
                                 ui.checkbox(
@@ -785,6 +820,7 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                     app.cluster.filter_band_selection = "ALL".to_string();
                                     app.cluster.filter_mode_selection = "ALL".to_string();
                                     app.cluster.filter_source = "ALL".to_string();
+                                    app.cluster.filter_status = StatusFilter::All.to_text();
                                     app.cluster.filter_pota_sota_only = false;
                                 }
 
@@ -861,7 +897,8 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                         else {
                                             continue;
                                         };
-                                        let badge = app.cluster_spot_badge(&spot);
+                                        let assessment = app.spot_assessment(&spot);
+                                        let badge = SpotBadgeKind::from(assessment.need);
                                         let palette = ui.palette();
                                         // Dane skimmerów RBN w dymku każdej komórki wiersza
                                         // (składane dopiero przy najechaniu).
@@ -891,6 +928,9 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                             .show(ui, 0, |ui| ui.button(call))
                                             .on_hover_ui(|ui| {
                                                 ui.label(tr(key::CLUSTER_TUNE_TOOLTIP, lang));
+                                                for line in reason_lines(app, &spot, assessment) {
+                                                    ui.label(line);
+                                                }
                                                 rbn_lines(ui);
                                             })
                                             .clicked()
@@ -1082,6 +1122,106 @@ fn add_cluster_from_dialog(app: &mut SpLogApp) -> bool {
     true
 }
 
+/// Wybór statusów pokazywanych na liście i panoramie; własny zestaw ma przełącznik każdego
+/// statusu.
+fn render_status_filter(ui: &mut egui::Ui, saved: &mut String, lang: Language) {
+    let current = StatusFilter::parse(saved);
+    let mut chosen = current;
+    let label = ui.label(
+        egui::RichText::new(tr(key::CLUSTER_FILTER_STATUS, lang))
+            .size(10.0)
+            .color(ui.palette().text_muted),
+    );
+    let combo = egui::ComboBox::from_id_salt("sidebar_status_combo")
+        .selected_text(current.name(lang))
+        .width(155.0)
+        .show_ui(ui, |ui| {
+            for option in [
+                StatusFilter::All,
+                StatusFilter::Needed,
+                StatusFilter::NeededOrUnconfirmed,
+                StatusFilter::HideWorked,
+                current.to_custom(),
+            ] {
+                ui.selectable_value(&mut chosen, option, option.name(lang));
+            }
+        });
+    crate::gui::a11y::link_label(&combo.response, &label);
+    if let StatusFilter::Custom(set) = &mut chosen {
+        for kind in SpotBadgeKind::ALL {
+            let mut shown = set.contains(kind);
+            if ui.checkbox(&mut shown, kind.label(lang)).changed() {
+                set.set(kind, shown);
+            }
+        }
+    }
+    if chosen != current {
+        *saved = chosen.to_text();
+    }
+}
+
+/// Zasady oceny spotów: potwierdzenie, pokazywane statusy i liczone pasma. Zwraca `true`, gdy
+/// coś się zmieniło.
+fn render_need_rules(ui: &mut egui::Ui, rules: &mut NeedRules, lang: Language) -> bool {
+    let mut changed = false;
+    let hint = |ui: &mut egui::Ui, text: Key| {
+        ui.label(
+            egui::RichText::new(tr(text, lang))
+                .size(10.0)
+                .color(ui.palette().text_muted),
+        );
+    };
+    ui.label(egui::RichText::new(tr(key::CLUSTER_NEED_HEADING, lang)).strong());
+    let confirmation_name = |confirmation: SpotConfirmation| {
+        tr(
+            match confirmation {
+                SpotConfirmation::CardOrLotw => key::CLUSTER_NEED_CARD_OR_LOTW,
+                SpotConfirmation::Lotw => key::CLUSTER_NEED_LOTW,
+                SpotConfirmation::Card => key::CLUSTER_NEED_CARD,
+                SpotConfirmation::Any => key::CLUSTER_NEED_ANY,
+            },
+            lang,
+        )
+    };
+    let label = ui.label(tr(key::CLUSTER_NEED_CONFIRMATION, lang));
+    let combo = egui::ComboBox::from_id_salt("cluster_need_confirmation")
+        .selected_text(confirmation_name(rules.confirmation))
+        .width(155.0)
+        .show_ui(ui, |ui| {
+            for option in SpotConfirmation::ALL {
+                changed |= ui
+                    .selectable_value(&mut rules.confirmation, option, confirmation_name(option))
+                    .changed();
+            }
+        });
+    crate::gui::a11y::link_label(&combo.response, &label);
+
+    ui.label(tr(key::CLUSTER_NEED_MARKS, lang));
+    for (kind, shown) in [
+        (SpotBadgeKind::NewBand, &mut rules.show_new_band),
+        (SpotBadgeKind::NewMode, &mut rules.show_new_mode),
+        (SpotBadgeKind::NewSlot, &mut rules.show_new_slot),
+        (SpotBadgeKind::Unconfirmed, &mut rules.show_unconfirmed),
+        (SpotBadgeKind::Worked, &mut rules.show_worked),
+    ] {
+        changed |= ui.checkbox(shown, kind.label(lang)).changed();
+    }
+    hint(ui, key::CLUSTER_NEED_MARKS_HINT);
+
+    ui.label(tr(key::CLUSTER_NEED_BANDS, lang));
+    ui.horizontal_wrapped(|ui| {
+        for band in crate::core::bandplan::AMATEUR_BANDS {
+            let mut counted = rules.counts_band(band.name);
+            if ui.checkbox(&mut counted, band.name).changed() {
+                rules.set_band(band.name, counted);
+                changed = true;
+            }
+        }
+    });
+    hint(ui, key::CLUSTER_NEED_BANDS_HINT);
+    changed
+}
+
 /// Ustawienia spotów; zwraca `true`, gdy coś się zmieniło.
 pub(crate) fn render_spot_settings(
     ui: &mut egui::Ui,
@@ -1128,10 +1268,12 @@ pub(crate) fn render_spot_settings(
         .on_hover_text(tr(key::CLUSTER_ROTOR_FOLLOWS_HINT, lang))
         .changed();
     ui.label(
-        egui::RichText::new(tr(key::CLUSTER_BADGE_LEGEND, lang))
+        egui::RichText::new(legend_text(lang))
             .size(10.0)
             .color(ui.palette().text_muted),
     );
+    ui.separator();
+    changed |= render_need_rules(ui, &mut settings.need, lang);
     ui.separator();
     changed |= ui
         .checkbox(

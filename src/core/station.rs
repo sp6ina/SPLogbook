@@ -930,6 +930,8 @@ pub struct ClusterSpotSettings {
     pub rbn_skimmer_spots: bool,
     /// Oprogramowanie węzła, od którego zależy polecenie.
     pub rbn_node_software: crate::cluster::skimmer_node::SkimmerCommandStyle,
+    /// `v1.6.0` `1C.2`: co liczy się jako „potrzebne” w ocenie spotów.
+    pub need: crate::core::spot_need::NeedRules,
 }
 
 impl Default for ClusterSpotSettings {
@@ -947,6 +949,7 @@ impl Default for ClusterSpotSettings {
             wsjtx_cq_spots: false,
             rbn_skimmer_spots: false,
             rbn_node_software: crate::cluster::skimmer_node::SkimmerCommandStyle::Auto,
+            need: crate::core::spot_need::NeedRules::default(),
         }
     }
 }

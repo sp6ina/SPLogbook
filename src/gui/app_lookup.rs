@@ -4,7 +4,7 @@
 use super::*;
 use crate::cat::rig::{PanadapterSpot, RigCommand};
 use crate::cat::tune::{SplitRequest, TuneRequest};
-use crate::cluster::spot_info::{self, SplitHint, SpotMode};
+use crate::cluster::spot_info::{self, SplitHint};
 use crate::cluster::telnet::DxSpot;
 use crate::core::awards::AwardsEngine;
 use crate::core::geo::{calculate_bearing_deg, calculate_distance_km, locator_to_coordinates};
@@ -403,39 +403,9 @@ impl SpLogApp {
         );
     }
 
-    /// Zwraca rodzaj odznaki spotu klastra z migawki „needed” aktywnego dziennika
-    /// ([`crate::core::spot_need::assess`]), korzystając z cache, aby nie przeliczać prefiksu i
-    /// oceny co klatkę. Dopóki migawka nie jest wczytana, każdy spot jest zwykły.
-    /// Emisja pochodzi z komentarza albo planu pasma; gdy jest nieznana, oceniane są
-    /// tylko kraj i pasmo.
+    /// Odznaka spotu klastra: status z [`Self::spot_assessment`].
     pub fn cluster_spot_badge(&mut self, spot: &DxSpot) -> SpotBadgeKind {
-        let freq_hz = spot_info::spot_freq_hz(spot.frequency_khz);
-        let mode = spot_info::spot_mode(
-            &spot.comment,
-            freq_hz,
-            spot.is_ft8,
-            self.config.active_bandplan(),
-        );
-        let mode_name = mode.as_ref().map(SpotMode::log_mode);
-        let key = format!(
-            "{}|{}|{}",
-            spot.dx_call,
-            spot.band,
-            mode_name.unwrap_or_default()
-        );
-        let version = self.cluster.needed.version(&self.active_journal.id);
-        if self.cluster.badge_version != version {
-            self.cluster.badge_cache.clear();
-            self.cluster.badge_version = version;
-        }
-        if let Some(&badge) = self.cluster.badge_cache.get(&key) {
-            return badge;
-        }
-
-        let assessment = self.assess_spot(&spot.dx_call, &spot.band, mode_name);
-        let badge = SpotBadgeKind::from(assessment.need);
-        self.cluster.badge_cache.insert(key, badge);
-        badge
+        SpotBadgeKind::from(self.spot_assessment(spot).need)
     }
 
     /// Nanosi spot z bieżącego pasma na panoramę SDR (TCI, FlexRadio), jeśli włączono to
@@ -454,21 +424,8 @@ impl SpLogApp {
             Some(SplitHint::Tx(tx_hz)) => Some(tx_hz),
             _ => None,
         };
-        let mode = spot_info::spot_mode(
-            &spot.comment,
-            rx_hz,
-            spot.is_ft8,
-            self.config.active_bandplan(),
-        )
-        .map(|m| m.log_mode().to_string());
-        let color_argb = match self.cluster_spot_badge(spot) {
-            SpotBadgeKind::NewDxcc => spot_info::SDR_COLOR_NEW_DXCC,
-            SpotBadgeKind::NewBand => spot_info::SDR_COLOR_NEW_BAND,
-            // Panorama nie ma osobnych kolorów nowego slotu i braku potwierdzenia.
-            SpotBadgeKind::NewMode | SpotBadgeKind::NewSlot => spot_info::SDR_COLOR_NEW_MODE,
-            SpotBadgeKind::Worked => spot_info::SDR_COLOR_WORKED,
-            SpotBadgeKind::Unconfirmed | SpotBadgeKind::Standard => spot_info::SDR_COLOR_OTHER,
-        };
+        let mode = self.spot_mode(spot).map(|m| m.log_mode().to_string());
+        let color_argb = self.cluster_spot_badge(spot).sdr_color();
         // Ograniczona kolejka (H-04): seria spotów z klastra nie opóźnia zwolnienia PTT;
         // nadmiar ponad pojemność kolejki jest pomijany.
         let _ = self
@@ -615,7 +572,7 @@ impl SpLogApp {
     /// Czyści cache odznak spotów klastra po zmianie stanu nagród (nowe/usunięte QSO)
     /// i zleca przeliczenie wyróżnień znaków w WSJT-X.
     pub fn invalidate_cluster_badges(&mut self) {
-        self.cluster.badge_cache.clear();
+        self.cluster.clear_badges();
         self.digital.wsjtx.marks_stale = true;
     }
 }
