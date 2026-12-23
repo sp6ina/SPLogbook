@@ -464,8 +464,9 @@ impl SpLogApp {
         bearing.is_finite().then_some(bearing)
     }
 
-    /// Strojenie na spot klastra: znak i pasmo do formularza, częstotliwość, emisja i split
-    /// do radia jedną sekwencją, opcjonalnie obrót anteny.
+    /// Strojenie na spot, wspólne dla listy klastra, panoramy, mapy świata i okna zawodów: znak,
+    /// pasmo i referencje POTA/SOTA do formularza, częstotliwość, emisja i split do radia jedną
+    /// sekwencją, opcjonalnie obrót anteny.
     pub fn tune_to_cluster_spot(&mut self, spot: &DxSpot) {
         let settings = self.config.cluster_spots.clone();
         let freq_hz = spot_info::spot_freq_hz(spot.frequency_khz);
@@ -524,6 +525,7 @@ impl SpLogApp {
         });
 
         self.on_callsign_changed();
+        self.apply_spot_award_refs(spot);
         self.focus_qso_entry();
         let lang = self.gui.appearance.language;
         let mut status = Msg::new(key::CLUSTER_AUTO_TUNE_STATUS)
@@ -559,12 +561,6 @@ impl SpLogApp {
     /// Summit-to-Summit i nigdy nie są zmieniane spotem.
     pub fn apply_spot_award_refs(&mut self, spot: &DxSpot) {
         let (pota, sota) = crate::gui::cluster_panel::spot_award_refs(spot);
-        self.set_counterpart_award_refs(pota, sota);
-    }
-
-    /// Referencje POTA/SOTA korespondenta po wyborze spotu; brak referencji czyści pole.
-    /// Nie dotyka własnych referencji (`my_refs`).
-    pub fn set_counterpart_award_refs(&mut self, pota: Option<String>, sota: Option<String>) {
         self.entry.pota = pota.unwrap_or_default();
         self.entry.sota = sota.unwrap_or_default();
     }

@@ -70,6 +70,11 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   changed (see `docs/KNOWN_ISSUES.md`, V160-L1).
 - `DXCC = 0` (no entity, for example `/MM`) is no longer counted as a worked DXCC entity and
   never gives a "new entity" mark.
+- Band map: the `QSY` button of a station sets the mode and the split like a click in the cluster
+  list, with the same settings. Before, only the frequency changed: the split of the previous
+  station stayed on and the QSO could be logged with the wrong mode.
+- A click on a spot on the world map or in the contest window replaces the POTA/SOTA references
+  of the previous station. Before, they stayed in the form.
 
 ---
 

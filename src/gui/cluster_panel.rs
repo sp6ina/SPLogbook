@@ -684,7 +684,7 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
     let total_spots = app.cluster.spots.len();
     let shown_spots = filtered_spots.len();
-    let mut tune_target: Option<(DxSpot, Option<String>, Option<String>)> = None;
+    let mut tune_target: Option<DxSpot> = None;
     let mut save_settings = false;
 
     // Nad tabelą, żeby ukryte spoty było widać także przy zamkniętym panelu filtrów.
@@ -944,11 +944,7 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                             })
                                             .clicked()
                                         {
-                                            tune_target = Some((
-                                                spot.clone(),
-                                                pota_ref.clone(),
-                                                sota_ref.clone(),
-                                            ));
+                                            tune_target = Some(spot.clone());
                                         }
 
                                         with_rbn(cells.show(ui, 1, |ui| {
@@ -1022,13 +1018,8 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         app.apply_cluster_spot_settings(jiff::Timestamp::now().as_second());
         app.save_station_config();
     }
-    if let Some((spot, pota, sota)) = tune_target {
+    if let Some(spot) = tune_target {
         app.tune_to_cluster_spot(&spot);
-        // F-19/F-08: spot opisuje stację *spotowaną*, więc jej referencje (tag API
-        // POTA/SOTA albo komentarz) trafiają do pól korespondenta; pole bez referencji
-        // jest czyszczone. Referencja własnej stacji jest kontekstem aktywacji i nigdy
-        // nie jest nadpisywana spotem.
-        app.set_counterpart_award_refs(pota, sota);
     }
 }
 

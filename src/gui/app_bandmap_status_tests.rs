@@ -13,12 +13,12 @@ use crate::gui::bandmap_spots::NEW_SPOT_SECS;
 use crate::gui::state::SpotBadgeKind;
 use crate::gui::theme::ThemeExt;
 
-fn bandmap_view(app: &mut SpLogApp, ui: &mut egui::Ui) {
+pub(super) fn bandmap_view(app: &mut SpLogApp, ui: &mut egui::Ui) {
     crate::gui::bandmap::render_bandmap_content(app, ui);
 }
 
 /// Program z jednym paskiem na 20 m i spotami [`SPOTS`].
-fn bandmap_app(dir: &std::path::Path) -> Box<SpLogApp> {
+pub(super) fn bandmap_app(dir: &std::path::Path) -> Box<SpLogApp> {
     let mut app = status_app(dir);
     pin_to_20m(&mut app);
     list_spots(&mut app);
@@ -245,7 +245,7 @@ fn v160_the_band_map_tooltip_explains_the_spot() {
     }
 }
 
-fn press_jump(ctx: &egui::Context, app: &mut SpLogApp, modifiers: egui::Modifiers) {
+pub(super) fn press_jump(ctx: &egui::Context, app: &mut SpLogApp, modifiers: egui::Modifiers) {
     let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| {
         app.handle_input_and_shortcuts(ui.ctx());
         ui.add(egui::TextEdit::singleline(&mut app.entry.callsign).id(egui::Id::new("call")));
@@ -253,7 +253,7 @@ fn press_jump(ctx: &egui::Context, app: &mut SpLogApp, modifiers: egui::Modifier
     s17g_frame(ctx, app, s17g_key_tap(egui::Key::J, modifiers), &mut draw);
 }
 
-const NEXT: egui::Modifiers = egui::Modifiers::COMMAND;
+pub(super) const NEXT: egui::Modifiers = egui::Modifiers::COMMAND;
 
 /// `Ctrl+J` i `Ctrl+Shift+J`: potrzebne stacje pasma VFO w obie strony, z zawijaniem, także
 /// przy kursorze w polu znaku. Stacje zrobione i z innych pasm są pomijane.

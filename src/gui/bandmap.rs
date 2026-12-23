@@ -282,7 +282,8 @@ pub enum BandmapAction {
     Detach(u32, bool),
     /// Strojenie VFO na częstotliwość klikniętą na skali.
     Tune(u64),
-    /// QSY na spot: VFO, znak i referencje w formularzu (pasmo przypiętego paska bez zmian).
+    /// QSY na spot jak z listy klastra ([`SpLogApp::tune_to_cluster_spot`]); pasmo przypiętego
+    /// paska bez zmian.
     TuneSpot(Box<DxSpot>),
     /// Skok do sąsiedniej potrzebnej stacji na paśmie VFO.
     JumpToNeeded(JumpDirection),
@@ -335,12 +336,7 @@ pub fn apply_bandmap_action(app: &mut SpLogApp, action: BandmapAction) {
             false
         }
         BandmapAction::TuneSpot(spot) => {
-            app.set_vfo_frequency(spot_hz(&spot));
-            app.entry.callsign.clone_from(&spot.dx_call);
-            app.on_callsign_changed();
-            // F-08: referencje POTA/SOTA spotowanej stacji trafiają do pól korespondenta.
-            app.apply_spot_award_refs(&spot);
-            app.focus_qso_entry();
+            app.tune_to_cluster_spot(&spot);
             false
         }
         BandmapAction::JumpToNeeded(direction) => {

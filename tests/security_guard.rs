@@ -10342,18 +10342,28 @@ fn p1_f19_import_export_round_trip_is_verified_guard() {
 
 #[test]
 fn p1_f19_spot_and_activation_perspective_guard() {
-    let cluster = p1_f16_read("src/gui/cluster_panel.rs");
-    let spot_block = cluster
-        .split("if let Some((spot, pota, sota)) = tune_target")
-        .nth(1)
-        .expect("F-19: the spot-to-entry block must exist");
-    let spot_block = &spot_block[..spot_block.len().min(600)];
-    assert!(
-        !spot_block.contains("my_refs")
-            && !spot_block.contains("my_sota")
-            && !spot_block.contains("my_pota"),
-        "F-19: a spot must never write the local activation reference"
-    );
+    // Every view (cluster list, band map, world map, contest window) fills the form through
+    // these two functions.
+    let lookup = p1_f16_read("src/gui/app_lookup.rs").replace("\r\n", "\n");
+    for name in ["tune_to_cluster_spot", "apply_spot_award_refs"] {
+        let spot_block = lookup
+            .split(&format!("pub fn {name}("))
+            .nth(1)
+            .and_then(|rest| rest.split("\n    }\n").next())
+            .expect("F-19: the spot-to-entry function must exist");
+        assert!(
+            !spot_block.contains("my_refs")
+                && !spot_block.contains("my_sota")
+                && !spot_block.contains("my_pota"),
+            "F-19: a spot must never write the local activation reference ({name})"
+        );
+    }
+    for view in ["cluster_panel", "bandmap", "world_map", "contest"] {
+        assert!(
+            p1_f16_read(&format!("src/gui/{view}.rs")).contains("app.tune_to_cluster_spot(&"),
+            "F-19: {view} must tune through the shared function"
+        );
+    }
 
     let entry = p1_f16_read("src/gui/state/entry.rs");
     // The old bug shape: a QsoEntryState-level `sota`/`pota` field initialised
