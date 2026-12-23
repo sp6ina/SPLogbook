@@ -4350,8 +4350,8 @@ fn m3_git_repository_tag_v1_2_0_is_intact_and_no_automated_publishing_scripts_ex
         );
     }
 
-    // 2. Stable release tags: v1.2.0, v1.3.0, v1.4.0 and v1.4.1 stay pinned and immutable; v1.5.0
-    //    is optional until publication and, when present, is the only tag of the 1.5.0 line.
+    // 2. Stable release tags: v1.2.0, v1.3.0, v1.4.0, v1.4.1 and v1.5.0 stay pinned and immutable;
+    //    v1.6.0 is optional until publication and, when present, is the only tag of the 1.6.0 line.
     assert_stable_release_tags_are_pinned(repo_root);
 
     // 3. Verify no workflow automatically pushes tags or publishes releases on push, and
@@ -4412,10 +4412,15 @@ const PINNED_V1_4_0_COMMIT: &str = "16919a2f8f798d7c6bf3701289200880aa2ff3bf";
 const PINNED_V1_4_1_TAG_OBJECT: &str = "cd86eb18f2525fde9ac1dd260e8088bf4e6eb673";
 const PINNED_V1_4_1_COMMIT: &str = "720c4b70c5c9083aa5ed0ba8001e33427a68451e";
 
+/// Previous stable release (published 2026-12-23): annotated tag object and peeled commit,
+/// pinned in the first commit on main after its publication (v1.6.0 gate #0).
+const PINNED_V1_5_0_TAG_OBJECT: &str = "1da5d711a576ca90286bef5551de7fa72a99200c";
+const PINNED_V1_5_0_COMMIT: &str = "bca7683654adc10636c3fa585ca1676e11cbb257";
+
 /// Current stable release line. Its tag is created on the final release commit, which
 /// cannot contain the hash of its own future tag, so the tag is not pinned here; the pin
 /// is added in the first commit after the release is published.
-const CURRENT_RELEASE_TAG: &str = "v1.5.0";
+const CURRENT_RELEASE_TAG: &str = "v1.6.0";
 
 fn git_stdout(repo_root: &std::path::Path, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -4518,9 +4523,33 @@ fn assert_stable_release_tags_are_pinned(repo_root: &std::path::Path) {
         "The only tag of the 1.4.1 line must be the stable v1.4.1"
     );
 
-    // v1.5.0: absent before tagging; once tagged it must be the only tag
-    // of the 1.5.0 line and resolve to a commit of this repository.
-    let line_tags = git_stdout(repo_root, &["tag", "-l", "*1.5.0*"]);
+    // v1.5.0: published stable release, pinned like v1.4.1.
+    let peeled = git_stdout(repo_root, &["rev-parse", "v1.5.0^{commit}"]);
+    assert_eq!(
+        peeled, PINNED_V1_5_0_COMMIT,
+        "Tag v1.5.0 must stay immutable and point to commit {PINNED_V1_5_0_COMMIT}"
+    );
+    let kind = git_stdout(repo_root, &["cat-file", "-t", "refs/tags/v1.5.0"]);
+    assert_eq!(kind, "tag", "Tag v1.5.0 must remain an annotated tag");
+    let object = git_stdout(repo_root, &["rev-parse", "refs/tags/v1.5.0"]);
+    assert_eq!(
+        object, PINNED_V1_5_0_TAG_OBJECT,
+        "Tag v1.5.0 object SHA must be {PINNED_V1_5_0_TAG_OBJECT}"
+    );
+    let previous_line = git_stdout(repo_root, &["tag", "-l", "*1.5.0*"]);
+    assert_eq!(
+        previous_line
+            .lines()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>(),
+        vec!["v1.5.0"],
+        "The only tag of the 1.5.0 line must be the stable v1.5.0"
+    );
+
+    // v1.6.0: absent before tagging; once tagged it must be the only tag
+    // of the 1.6.0 line and resolve to a commit of this repository.
+    let line_tags = git_stdout(repo_root, &["tag", "-l", "*1.6.0*"]);
     let line_tags: Vec<&str> = line_tags
         .lines()
         .map(str::trim)
@@ -4532,7 +4561,7 @@ fn assert_stable_release_tags_are_pinned(repo_root: &std::path::Path) {
     assert_eq!(
         line_tags,
         vec![CURRENT_RELEASE_TAG],
-        "The only tag of the 1.5.0 line may be the stable {CURRENT_RELEASE_TAG}"
+        "The only tag of the 1.6.0 line may be the stable {CURRENT_RELEASE_TAG}"
     );
     let commit = git_stdout(
         repo_root,
@@ -13631,5 +13660,65 @@ fn v150_m12_pragmas_fts_suspension_and_free_space_guard() {
     assert!(
         positions.windows(2).all(|w| w[0] < w[1]),
         "FTS suspension stays inside one writer transaction"
+    );
+}
+
+/// Returns the top-level `on:` block of a workflow (CRLF normalised), without the `on:` line.
+fn workflow_on_block(path: &str) -> String {
+    let text = fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("{path}: {e}"))
+        .replace("\r\n", "\n");
+    let start = text
+        .find("\non:\n")
+        .unwrap_or_else(|| panic!("{path}: no top-level `on:` block"))
+        + "\non:\n".len();
+    let rest = &text[start..];
+    let end = rest
+        .lines()
+        .scan(0usize, |offset, line| {
+            let at = *offset;
+            *offset += line.len() + 1;
+            Some((at, line))
+        })
+        .find(|(_, line)| !line.is_empty() && !line.starts_with(' ') && !line.starts_with('#'))
+        .map_or(rest.len(), |(at, _)| at);
+    rest[..end].to_string()
+}
+
+/// v1.6.0 #0 (trunk-based `main`): the full release build runs only for a pushed `v*` tag and
+/// for a manual dispatch. A push or a pull request to `main` runs the fast CI only, so every
+/// trunk commit does not rebuild and re-verify all packages.
+#[test]
+fn v160_release_workflow_runs_only_on_version_tags_and_manual_dispatch() {
+    let release = workflow_on_block(".github/workflows/build-and-release.yml");
+    assert!(
+        release.contains("  push:\n    tags:\n      - 'v*'\n"),
+        "build-and-release.yml must run on pushed v* tags:\n{release}"
+    );
+    assert!(
+        release.contains("  workflow_dispatch:\n"),
+        "build-and-release.yml must keep the manual dispatch (dry run):\n{release}"
+    );
+    for forbidden in ["branches", "pull_request", "schedule"] {
+        assert!(
+            !release.contains(forbidden),
+            "build-and-release.yml must not run on `{forbidden}` (trunk-based main):\n{release}"
+        );
+    }
+
+    let ci = workflow_on_block(".github/workflows/ci.yml");
+    assert!(
+        ci.contains("  push:\n    branches: [ main"),
+        "ci.yml must run on every push to main:\n{ci}"
+    );
+    assert!(
+        ci.contains("  pull_request:\n    branches: [ main"),
+        "ci.yml must run on pull requests to main:\n{ci}"
+    );
+
+    let nightly = workflow_on_block(".github/workflows/perf-nightly.yml");
+    assert!(
+        nightly.contains("  schedule:\n") && nightly.contains("  workflow_dispatch:\n"),
+        "perf-nightly.yml must keep its schedule and manual dispatch:\n{nightly}"
     );
 }

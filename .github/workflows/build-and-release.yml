@@ -1,12 +1,11 @@
 name: Build and Release SPLogbook
 
+# Trunk-based main (v1.6.0 #0): the full release build runs only for a pushed v* tag and for a
+# manual dispatch (dry run). Pushes and pull requests to main run the fast ci.yml only.
 on:
   push:
-    branches: [ main ]
     tags:
       - 'v*'
-  pull_request:
-    branches: [ main ]
   workflow_dispatch:
     inputs:
       dry_run:
