@@ -10,7 +10,7 @@ use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
 use crate::gui::state::spot_mark::SpotMark;
 use crate::gui::theme::spot_colors::{
-    MIN_STATUS_CONTRAST, chosen_color, is_readable, similar_colors, spot_palette, used_color,
+    MIN_STATUS_CONTRAST, chosen_color, is_readable, sdr_color, similar_colors, spot_palette,
 };
 use crate::gui::theme::{SpotPalette, ThemeExt, ThemePreset, accent_contrast};
 use eframe::egui;
@@ -32,13 +32,9 @@ impl SpLogApp {
         spot_palette(&self.config.spot_colors, self.gui.appearance.theme_preset)
     }
 
-    /// Kolor spotu na panoramie SDR: wybrany przez operatora, a bez niego stały kolor statusu.
+    /// Kolor spotu na panoramie SDR; nie zależy od motywu programu.
     pub(crate) fn sdr_spot_color(&self, mark: SpotMark) -> u32 {
-        let preset = self.gui.appearance.theme_preset;
-        used_color(&self.config.spot_colors, preset, mark).map_or_else(
-            || mark.sdr_color(),
-            |color| u32::from_be_bytes([0xFF, color.r(), color.g(), color.b()]),
-        )
+        sdr_color(&self.config.spot_colors, mark)
     }
 }
 

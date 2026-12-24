@@ -83,6 +83,12 @@ impl Contest {
         }
     }
 
+    /// Ta sama sesja bez QSO.
+    fn clear(&mut self) {
+        self.log.clear();
+        self.snapshot = ContestSnapshot::new(self.snapshot.scope().clone(), &[]);
+    }
+
     /// QSO sesji numer `n` (minuta zawodów) z wymianą `exchange`, uzupełnione jak przy zapisie.
     fn qso(&self, n: i64, call: &str, band: &str, mode: &str, exchange: &str) -> QsoRecord {
         let mut q = QsoRecord::new(call, band, mode);
@@ -570,6 +576,196 @@ fn v160_1c3_only_qsos_of_the_session_count() {
         assert!(touched.is_empty());
     }
     assert_eq!(contest.need("DL1ABC", "20m", "CW"), DoubleMult);
+}
+
+/// Mnożniki, których wartość wynika z miejsca pracy stacji, a nie z samego znaku czy wymiany.
+const fn needs_a_place(kind: MultType) -> bool {
+    !matches!(kind, Prefix | CqZone | ItuZone | IaruHq)
+}
+
+const OWN_CALLS: [&str; 7] = [
+    "SP6INA", "K1ABC", "DL1ABC", "JA1ABC", "UR5AA", "HB9AA", "EA3AA",
+];
+
+fn mode_for(contest: &str) -> &'static str {
+    if contest.contains("RTTY") {
+        "RTTY"
+    } else if contest.contains("SSB") {
+        "SSB"
+    } else {
+        "CW"
+    }
+}
+
+/// CQ 160 ma jedno pasmo, pozostałe zawody mają 20 m.
+fn band_for(contest: &str) -> &'static str {
+    if contest.contains("160") {
+        "160m"
+    } else {
+        "20m"
+    }
+}
+
+/// `B-MED-01`: stacja na morzu lub w powietrzu i stacja z nieznanego kraju nie dostaje mnożnika
+/// wynikającego z kraju znaku, także wtedy, gdy jej QSO jest już w sesji. Zostają prefiks WPX
+/// i strefa, którą poda w wymianie.
+#[test]
+fn v160_1d1_b_med_01_the_call_alone_gives_no_multiplier_without_a_place() {
+    let mut wrong = Vec::new();
+    for rule in RULES.iter().filter(|rule| score_rule_verified(rule.name)) {
+        let mode = mode_for(rule.name);
+        for own in OWN_CALLS {
+            let mut contest = Contest::new(rule.name, own);
+            for base in CALLS {
+                for suffix in ["/MM", "/AM", "/MM/QRP", ""] {
+                    if suffix.is_empty() && base != "QQ1AA" {
+                        continue;
+                    }
+                    let call = format!("{base}{suffix}");
+                    contest.clear();
+                    let mut check = |contest: &Contest, when: &str| {
+                        let spot = contest.assess(&call, band_for(rule.name), Some(mode));
+                        let certain = spot.new_mults.iter().map(|m| (m.kind, true));
+                        let possible = spot.possible.iter().map(|p| (p.kind, false));
+                        for (kind, sure) in certain.chain(possible) {
+                            if needs_a_place(kind) || (sure && kind != Prefix) {
+                                wrong.push(format!(
+                                    "{} from {own}: {call} {when}: {kind:?}, certain: {sure}",
+                                    rule.name
+                                ));
+                            }
+                        }
+                    };
+                    check(&contest, "new");
+                    contest.work(&call, "40m", mode, "599");
+                    check(&contest, "worked on 40 m");
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{}: {:#?}",
+        wrong.len(),
+        &wrong[..wrong.len().min(12)]
+    );
+}
+
+/// Kontynent, którego nie da się rozpoznać, nie jest Europą.
+#[test]
+fn v160_1d1_b_med_01_an_unknown_continent_is_not_europe() {
+    let contest = Contest::new("EU HF Championship", "SP6INA");
+    let mut country = contest.matcher.lookup("DL1ABC").unwrap();
+    let assess = |country: &PrefixInfo| {
+        contest.snapshot.assess(&ContestSpot {
+            call: "DL1ABC",
+            band: "20m",
+            mode: Some("CW"),
+            country: Some(country),
+        })
+    };
+    assert_eq!(assess(&country).need, Possible);
+    (country.continent, country.cqz) = ("??".into(), 0);
+    let spot = assess(&country);
+    assert_eq!((spot.need, spot.possible), (NewQso, vec![]));
+}
+
+/// Mnożniki, które punktacja zalicza stacji `/MM` albo `/AM` według kraju znaku, bo regulamin
+/// organizatora o takich stacjach nie mówi albo mówi niejednoznacznie. Spot ich nie obiecuje.
+const UNWRITTEN: &[(&str, &str)] = &[
+    ("SP DX", "/MM"),
+    ("SP DX", "/AM"),
+    // Regulamin mówi tylko o `/MM`.
+    ("CQ World Wide", "/AM"),
+    ("CQ 160", "/AM"),
+    ("All Asian", "/AM"),
+    // OPRG.5.1: zapis nie rozstrzyga, co liczy stacja spoza USA i Kanady.
+    ("ARRL", "/MM"),
+    ("ARRL", "/AM"),
+    ("Worked All Germany", "/MM"),
+    ("Worked All Germany", "/AM"),
+    ("Ukrainian", "/MM"),
+    ("Ukrainian", "/AM"),
+    ("King of Spain", "/MM"),
+    ("King of Spain", "/AM"),
+    ("Helvetia", "/MM"),
+    ("Helvetia", "/AM"),
+    ("EU HF", "/MM"),
+    ("EU HF", "/AM"),
+    ("Marconi", "/MM"),
+    ("Marconi", "/AM"),
+];
+
+/// Status spotu stacji `/MM` i `/AM` zgadza się z tym, co po zapisaniu QSO zaliczy punktacja,
+/// a jedyne różnice to mnożniki z listy [`UNWRITTEN`].
+#[test]
+fn v160_1d1_b_med_01_the_spot_and_the_score_agree_on_mobile_stations() {
+    let mut wrong = Vec::new();
+    let mut unwritten = HashSet::new();
+    for rule in RULES.iter().filter(|rule| score_rule_verified(rule.name)) {
+        let mode = mode_for(rule.name);
+        for own in OWN_CALLS {
+            let mut contest = Contest::new(rule.name, own);
+            for base in CALLS.iter().chain(&["IT9AA", "GM/S"]) {
+                for suffix in ["/MM", "/AM"] {
+                    for exchange in EXCHANGES {
+                        let call = format!("{base}{suffix}");
+                        contest.clear();
+                        let band = band_for(rule.name);
+                        let spot = contest.assess(&call, band, Some(mode));
+                        let q = contest.work(&call, band, mode, exchange);
+                        let credit = contest.snapshot.scope().credit(&q);
+                        let points = credit.as_ref().map_or(0, |credit| credit.points);
+                        let scored = &contest.snapshot.mults;
+                        let mut fail = |what: &str| {
+                            wrong.push(format!(
+                                "{} from {own}: {call} {exchange}: {what}: {:?} and {points}, {scored:?}",
+                                rule.name, spot.need
+                            ));
+                        };
+                        if spot.need == ContestNeed::NotCounted {
+                            if points > 0 || !scored.is_empty() {
+                                fail("the score counts it");
+                            }
+                            continue;
+                        }
+                        if spot.new_mults.iter().any(|m| !scored.contains_key(m)) {
+                            fail("a certain multiplier is not scored");
+                        }
+                        for mult in scored.keys() {
+                            // W IARU HF strefa i skrót HQ to jedno pole wymiany.
+                            let field = |kind| if kind == IaruHq { ItuZone } else { kind };
+                            let mut possible = spot.possible.iter();
+                            let possible = possible.any(|p| field(p.kind) == field(mult.kind));
+                            if possible || spot.new_mults.contains(mult) {
+                                continue;
+                            }
+                            let known = UNWRITTEN
+                                .iter()
+                                .find(|(name, s)| rule.name.contains(name) && *s == suffix);
+                            match known {
+                                Some(known) if needs_a_place(mult.kind) => {
+                                    unwritten.insert(*known);
+                                }
+                                _ => fail("the score gives more"),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{}: {:#?}",
+        wrong.len(),
+        &wrong[..wrong.len().min(12)]
+    );
+    let unused: Vec<_> = UNWRITTEN
+        .iter()
+        .filter(|k| !unwritten.contains(k))
+        .collect();
+    assert!(unused.is_empty(), "{unused:?}");
 }
 
 /// xorshift64

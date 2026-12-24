@@ -17,12 +17,13 @@
 //! Status „mnożnik” jest zawsze pewny. Wartości, których znak nie wyznacza (stan, DOK, strefa w
 //! kraju z kilkoma strefami), dają najwyżej „możliwy mnożnik”.
 
+use crate::core::contest_multipliers::is_outside_countries;
 use crate::core::contest_rules::credit::{
     MultKey, MultType, QsoCredit, iaru_credit, iaru_dedup_key, is_accepted, qso_credit,
 };
 use crate::core::contest_rules::{
-    ContestId, ContestProfile, contest_dedup_key, find_rule, score_rule_verified, validate_band,
-    validate_mode,
+    ContestId, ContestProfile, cabrillo_dedup_key, contest_dedup_key, find_rule,
+    score_rule_verified, validate_band, validate_mode,
 };
 use crate::core::contest_session::ContestSession;
 use crate::core::database::delta::QsoChange;
@@ -191,15 +192,10 @@ impl ContestScope {
                 is_accepted(&profile, q).then(|| contest_dedup_key(&profile, q))
             }
             Rules::IaruHf => iaru_dedup_key(q),
-            Rules::DupesOnly { by_mode } => {
+            Rules::DupesOnly { by_mode: true } => Some(cabrillo_dedup_key(q)),
+            Rules::DupesOnly { by_mode: false } => {
                 let call = q.callsign.trim().to_ascii_uppercase();
-                let band = q.band.trim().to_ascii_lowercase();
-                let mode = if by_mode {
-                    crate::core::cabrillo::cabrillo_mode(&q.mode)
-                } else {
-                    ""
-                };
-                Some(format!("{call}:{band}:{mode}"))
+                Some(format!("{call}:{}", q.band.trim().to_ascii_lowercase()))
             }
         }
     }
@@ -255,6 +251,14 @@ impl ContestScope {
             Rules::DupesOnly { .. } => None,
         }
     }
+}
+
+/// Czy kontynent stacji jest znany: wprost albo ze strefy CQ.
+fn has_continent(q: &QsoRecord) -> bool {
+    let continent = q.continent.as_deref().unwrap_or_default().trim();
+    let written = ["AF", "AN", "AS", "EU", "NA", "OC", "SA"];
+    written.iter().any(|c| continent.eq_ignore_ascii_case(c))
+        || q.cqz.is_some_and(|zone| (1..=40).contains(&zone))
 }
 
 fn hash_of(value: impl Hash) -> u64 {
@@ -503,14 +507,17 @@ impl ContestSnapshot {
             return result.finish(ContestNeed::NewQso);
         }
 
-        // Stacja na morzu albo w powietrzu nie należy do kraju swojego znaku.
-        let mobile = q.callsign.ends_with("/MM") || q.callsign.ends_with("/AM");
+        // Stacja na morzu albo w powietrzu nie należy do kraju swojego znaku: jego dane mówią
+        // tylko, czy punktacja zaliczy QSO.
+        let mobile = is_outside_countries(&q.callsign);
+        if let Some(country) = spot.country {
+            q.dxcc = Some(country.dxcc).filter(|dxcc| *dxcc > 0);
+            q.continent = Some(country.continent.clone()).filter(|c| !c.is_empty());
+        }
         let country = spot.country.filter(|_| !mobile);
         if let Some(country) = country {
-            q.dxcc = Some(country.dxcc).filter(|dxcc| *dxcc > 0);
             q.cqz = Some(country.cqz);
             q.ituz = Some(country.ituz);
-            q.continent = Some(country.continent.clone()).filter(|c| !c.is_empty());
         }
         let prefix = country.map_or("", |country| country.arrl_prefix.as_str());
         // Co ta stacja podała już w tej sesji, jest pewne: wymiana nie zmienia się w zawodach.
@@ -528,8 +535,10 @@ impl ContestSnapshot {
             return self.assess_iaru(result, &mut q, prefix);
         }
 
+        // Bez miejsca pracy stacji nie ma mnożnika, który od niego zależy.
+        let located = !mobile && (country.is_some() || q.dxcc.is_some());
         let Some(credit) = self.scope.credit(&q) else {
-            if q.dxcc.is_none() && !mobile {
+            if q.dxcc.is_none() {
                 // Nieznany kraj: nie wiadomo, czy stacja się liczy.
                 return result.finish(ContestNeed::NewQso);
             }
@@ -537,6 +546,9 @@ impl ContestSnapshot {
         };
         let zones = &self.scope.zones;
         for mult in credit.mults {
+            if mult.kind == MultType::Country && !located {
+                continue;
+            }
             let zone = q.cqz.unwrap_or_default();
             let certain = mult.kind != MultType::CqZone
                 || zone_received
@@ -548,7 +560,13 @@ impl ContestSnapshot {
             }
         }
         for kind in credit.awaited {
-            if kind != MultType::Country || !mobile {
+            let known = match kind {
+                MultType::CqZone | MultType::ItuZone | MultType::IaruHq | MultType::Prefix => true,
+                // Punktacja uznaje nierozpoznany kontynent za Europę.
+                MultType::LicenceYear => located && has_continent(&q),
+                _ => located,
+            };
+            if known {
                 result.awaited(&q.band.trim().to_ascii_lowercase(), kind);
             }
         }

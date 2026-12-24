@@ -189,7 +189,10 @@ pub fn qso_credit(id: ContestId, my_dxcc: u32, my_cqzone: u8, q: &QsoRecord) -> 
             };
             let mut credit = QsoCredit::new(points);
             credit.add(&band, MultType::CqZone, cq_zone(q));
-            credit.add(&band, MultType::Country, country_mult_key(q, true));
+            // Regulamin IV.C.2: stacja `/MM` daje tylko strefę.
+            if !is_maritime_mobile(&q.callsign) {
+                credit.add(&band, MultType::Country, country_mult_key(q, true));
+            }
             credit
         }
         ContestId::CqWwRtty => {
@@ -202,6 +205,10 @@ pub fn qso_credit(id: ContestId, my_dxcc: u32, my_cqzone: u8, q: &QsoRecord) -> 
             };
             let mut credit = QsoCredit::new(points);
             credit.add(&band, MultType::CqZone, cq_zone(q));
+            // Regulamin IV.C.2: stacja `/MM` daje tylko strefę.
+            if is_maritime_mobile(&q.callsign) {
+                return Some(credit);
+            }
             credit.add(&band, MultType::Country, country_mult_key(q, true));
             if is_w_ve_station(q) {
                 credit.add(&band, MultType::UsStateOrProvince, state_or_province(q));
@@ -215,7 +222,10 @@ pub fn qso_credit(id: ContestId, my_dxcc: u32, my_cqzone: u8, q: &QsoRecord) -> 
             }
             let mut credit = QsoCredit::new(3);
             if my_is_wve {
-                credit.add(&band, MultType::Country, country_mult_key(q, false));
+                // Regulamin OPRG.5.1: stacja `/MM` albo `/AM` daje tylko punkty.
+                if !is_outside_countries(&q.callsign) {
+                    credit.add(&band, MultType::Country, country_mult_key(q, false));
+                }
             } else {
                 credit.add(&band, MultType::UsStateOrProvince, state_or_province(q));
             }
@@ -223,7 +233,7 @@ pub fn qso_credit(id: ContestId, my_dxcc: u32, my_cqzone: u8, q: &QsoRecord) -> 
         }
         ContestId::Cq160Cw | ContestId::Cq160Ssb => {
             // Mnożniki raz w całych zawodach.
-            if q.callsign.trim().to_ascii_uppercase().ends_with("/MM") {
+            if is_maritime_mobile(&q.callsign) {
                 return Some(QsoCredit::new(5));
             }
             let points = if own_country {
@@ -353,7 +363,13 @@ pub fn qso_credit(id: ContestId, my_dxcc: u32, my_cqzone: u8, q: &QsoRecord) -> 
                 _ => 1,
             };
             let their_is_as = qso_continent(q) == "AS";
+            // Regulamin 7(4): stacja `/MM` nie daje mnożnika, a stacji z Azji daje punkty jak
+            // druga stacja z Azji.
+            let maritime = is_maritime_mobile(&q.callsign);
             if my_cont() == "AS" {
+                if maritime {
+                    return Some(QsoCredit::new(weight));
+                }
                 if own_country {
                     return None;
                 }
@@ -365,7 +381,9 @@ pub fn qso_credit(id: ContestId, my_dxcc: u32, my_cqzone: u8, q: &QsoRecord) -> 
                     return None;
                 }
                 let mut credit = QsoCredit::new(weight);
-                credit.add(&band, MultType::Prefix, wpx_prefix(q));
+                if !maritime {
+                    credit.add(&band, MultType::Prefix, wpx_prefix(q));
+                }
                 credit
             }
         }

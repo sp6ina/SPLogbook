@@ -2,9 +2,9 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 use crate::core::contest_multipliers::{
-    country_mult_key, extract_exchange_token, extract_wag_dok_district, is_w_ve_dxcc,
-    is_w_ve_station, normalize_ea_province, normalize_hb_canton, normalize_ur_oblast,
-    normalize_us_ve_mult,
+    country_mult_key, extract_exchange_token, extract_wag_dok_district, is_maritime_mobile,
+    is_outside_countries, is_w_ve_dxcc, is_w_ve_station, normalize_ea_province,
+    normalize_hb_canton, normalize_ur_oblast, normalize_us_ve_mult,
 };
 use crate::core::contest_stats::MultKind;
 use crate::core::exchange::ExchangeField;
@@ -675,21 +675,28 @@ pub fn calculate_score(
 }
 
 /// Duplikat w zawodach (H-16): ten sam klucz co punktacja — [`contest_dedup_key`] profilu
-/// zawodów, a bez profilu znak, pasmo i grupa emisji Cabrillo. Porównanie nie rozróżnia
-/// wielkości liter, a USB/LSB/SSB to ta sama emisja.
+/// zawodów, w IARU HF [`credit::iaru_dedup_key`] (bez klucza QSO się nie liczy, więc nie jest
+/// duplikatem), a bez profilu [`cabrillo_dedup_key`]. Porównanie nie rozróżnia wielkości liter,
+/// a USB/LSB/SSB to ta sama emisja.
 pub fn detect_duplicate(rule: &ContestRule, qso: &QsoRecord, log: &[QsoRecord]) -> bool {
     let profile = ContestProfile::from_name(rule.name);
     let key_of = |q: &QsoRecord| match &profile {
-        Some(profile) => contest_dedup_key(profile, q),
-        None => format!(
-            "{}:{}:{}",
-            q.callsign.trim().to_ascii_uppercase(),
-            q.band.trim().to_ascii_lowercase(),
-            crate::core::cabrillo::cabrillo_mode(&q.mode)
-        ),
+        Some(profile) => Some(contest_dedup_key(profile, q)),
+        None if score_rule_verified(rule.name) => credit::iaru_dedup_key(q),
+        None => Some(cabrillo_dedup_key(q)),
     };
     let key = key_of(qso);
-    log.iter().any(|prev| key_of(prev) == key)
+    key.is_some() && log.iter().any(|prev| key_of(prev) == key)
+}
+
+/// Klucz duplikatu zawodów bez profilu: znak, pasmo i grupa emisji Cabrillo.
+pub fn cabrillo_dedup_key(q: &QsoRecord) -> String {
+    format!(
+        "{}:{}:{}",
+        q.callsign.trim().to_ascii_uppercase(),
+        q.band.trim().to_ascii_lowercase(),
+        crate::core::cabrillo::cabrillo_mode(&q.mode)
+    )
 }
 
 /// Pola wymiany odbieranej zależne od strony (decyzja OWNER D4): w SP DX stacja SP odbiera
@@ -3677,6 +3684,156 @@ mod s17f_tests {
         assert!(!detect_duplicate(rule("IARU HF Championship"), &cw, &log));
         let other_band = QsoRecord::new("DL1ABC", "40m", "SSB");
         assert!(!detect_duplicate(rule("SP DX Contest"), &other_band, &log));
+    }
+
+    /// `B-LOW-01`: okno zawodów uznaje za duplikat dokładnie to, czego nie liczy punktacja.
+    #[test]
+    fn v160_1d1_b_low_01_the_contest_window_and_the_score_agree_on_iaru_dupes() {
+        let iaru = rule("IARU HF Championship");
+        let modes = ["CW", "CW-R", "SSB", "USB", "AM", "FM", "RTTY", "FT8"];
+        let mut wrong = Vec::new();
+        for band in ["20m", "20M", "30m"] {
+            for first in modes {
+                for second in modes {
+                    let [a, b] = [first, second].map(|mode| {
+                        let mut q = QsoRecord::new("DL1ABC", band, mode);
+                        q.ituz = Some(28);
+                        q
+                    });
+                    let points = |log: &[QsoRecord]| score_iaru_hf(log, 8, "NA", |_| None).0;
+                    let counts = points(std::slice::from_ref(&b)) > 0;
+                    let adds = points(&[a.clone(), b.clone()]) > points(std::slice::from_ref(&a));
+                    let dupe = detect_duplicate(iaru, &b, std::slice::from_ref(&a));
+                    if dupe != (counts && !adds) {
+                        wrong.push(format!("{band} {first}, then {second}: {dupe}"));
+                    }
+                }
+            }
+        }
+        assert_eq!(wrong, Vec::<String>::new());
+    }
+
+    /// `B-MED-01`: stacje `/MM` i `/AM` tam, gdzie mówi o nich regulamin organizatora.
+    #[test]
+    fn v160_1d1_b_med_01_mobile_stations_score_as_the_organisers_rules_say() {
+        // Zawody, kraj i strefa CQ własnej stacji, znak, kraj, kontynent, wymiana, wynik.
+        type Case = (
+            &'static str,
+            (u32, u8),
+            (&'static str, u32, &'static str, &'static str),
+            (u32, u32),
+        );
+        let cases: &[Case] = &[
+            // CQ WW: tylko strefa, bez kraju i encji WAE.
+            (
+                "CQ World Wide DX Contest (CW)",
+                (269, 15),
+                ("DL1ABC/MM", 230, "EU", "14"),
+                (1, 1),
+            ),
+            (
+                "CQ World Wide DX Contest (SSB)",
+                (269, 15),
+                ("IT9AA/MM", 248, "EU", "15"),
+                (1, 1),
+            ),
+            (
+                "CQ World Wide DX Contest (CW)",
+                (269, 15),
+                ("DL1ABC/MM/QRP", 230, "EU", "14"),
+                (1, 1),
+            ),
+            (
+                "CQ World Wide DX Contest (RTTY)",
+                (269, 15),
+                ("K1ABC/MM", 291, "NA", "5 MA"),
+                (3, 1),
+            ),
+            // O `/AM` CQ WW nie mówi, a `MM/` na początku znaku to Szkocja.
+            (
+                "CQ World Wide DX Contest (CW)",
+                (269, 15),
+                ("DL1ABC/AM", 230, "EU", "14"),
+                (1, 2),
+            ),
+            (
+                "CQ World Wide DX Contest (CW)",
+                (269, 15),
+                ("MM/DL1ABC", 279, "EU", "14"),
+                (1, 2),
+            ),
+            // ARRL DX: dla stacji z USA i Kanady tylko punkty.
+            (
+                "ARRL International DX (CW)",
+                (291, 5),
+                ("DL1ABC/MM", 230, "EU", "100"),
+                (3, 0),
+            ),
+            (
+                "ARRL International DX (SSB)",
+                (1, 4),
+                ("DL1ABC/AM", 230, "EU", "100"),
+                (3, 0),
+            ),
+            (
+                "ARRL International DX (CW)",
+                (291, 5),
+                ("DL1ABC", 230, "EU", "100"),
+                (3, 1),
+            ),
+            // Dla stacji spoza USA i Kanady zapis jest niejednoznaczny: bez zmian.
+            (
+                "ARRL International DX (CW)",
+                (269, 15),
+                ("K1ABC/MM", 291, "NA", "MA"),
+                (3, 1),
+            ),
+            // All Asian: punkty jak między stacjami z Azji, bez mnożnika.
+            (
+                "All Asian DX Contest (CW)",
+                (339, 25),
+                ("DL1ABC/MM", 230, "EU", "25"),
+                (1, 0),
+            ),
+            (
+                "All Asian DX Contest (CW)",
+                (339, 25),
+                ("JA1XX/MM", 339, "AS", "25"),
+                (1, 0),
+            ),
+            (
+                "All Asian DX Contest (SSB)",
+                (269, 15),
+                ("JA1XX/MM", 339, "AS", "25"),
+                (1, 0),
+            ),
+            (
+                "All Asian DX Contest (CW)",
+                (339, 25),
+                ("DL1ABC/AM", 230, "EU", "25"),
+                (3, 1),
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (name, (dxcc, zone), (call, their_dxcc, continent, exchange), expected) in cases {
+            let mode = if name.contains("RTTY") {
+                "RTTY"
+            } else if name.contains("SSB") {
+                "SSB"
+            } else {
+                "CW"
+            };
+            let mut q = QsoRecord::new(*call, "20m", mode);
+            q.dxcc = Some(*their_dxcc);
+            q.continent = Some((*continent).to_string());
+            q.srx_string = Some((*exchange).to_string());
+            q.cqz = exchange.split(' ').next().and_then(|z| z.parse().ok());
+            let (points, mults, total) = calculate_score(rule(name), &[q], *dxcc, *zone);
+            if (points, mults) != *expected || total != points * mults {
+                wrong.push(format!("{name} from {dxcc}: {call}: {points}, {mults}"));
+            }
+        }
+        assert_eq!(wrong, Vec::<String>::new());
     }
 
     #[test]

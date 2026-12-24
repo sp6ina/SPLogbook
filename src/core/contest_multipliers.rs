@@ -229,6 +229,23 @@ pub fn detect_wae_entity(callsign: &str) -> Option<&'static str> {
     None
 }
 
+/// Czy znak ma podany sufiks, także przed innym (`DL1ABC/MM/QRP`). Pierwsza część znaku to nie
+/// sufiks: `MM/DL1ABC` pracuje ze Szkocji.
+fn has_suffix(callsign: &str, suffix: &str) -> bool {
+    let mut parts = callsign.trim().split('/').skip(1);
+    parts.any(|part| part.eq_ignore_ascii_case(suffix))
+}
+
+/// Czy stacja pracuje z pokładu statku na morzu (`/MM`).
+pub fn is_maritime_mobile(callsign: &str) -> bool {
+    has_suffix(callsign, "MM")
+}
+
+/// Czy stacja pracuje z morza (`/MM`) albo z powietrza (`/AM`), a więc nie z kraju swojego znaku.
+pub fn is_outside_countries(callsign: &str) -> bool {
+    is_maritime_mobile(callsign) || has_suffix(callsign, "AM")
+}
+
 /// Zwraca klucz mnożnika krajowego DXCC (lub `WAE:<encja>` gdy `include_wae == true` i znak należy do 6 dodatkowych encji WAE).
 /// W zawodach bez WAE (`include_wae == false`) zachowuje czyste DXCC (`D<kod>`).
 pub fn country_mult_key(q: &QsoRecord, include_wae: bool) -> Option<String> {

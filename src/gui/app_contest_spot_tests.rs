@@ -617,6 +617,35 @@ fn text_colors(app: &mut SpLogApp, view: V150View, text: &str) -> Vec<egui::Colo
     out
 }
 
+/// `B-LOW-02`: kolor na panoramie SDR nie zależy od motywu programu.
+#[test]
+fn v160_1d1_b_low_02_the_theme_does_not_change_the_panadapter() {
+    use crate::core::station::SpotColorSet;
+    use crate::gui::theme::ThemePreset;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = cq_ww_app(dir.path());
+    let own = &mut app.config.spot_colors.own;
+    own.insert("mult".to_string(), [255, 230, 90]);
+    for set in SpotColorSet::ALL {
+        app.config.spot_colors.set = set;
+        for mark in SpotMark::all() {
+            let colors = ThemePreset::ALL.map(|preset| {
+                app.gui.appearance.theme_preset = preset;
+                app.sdr_spot_color(mark)
+            });
+            assert!(
+                colors.iter().all(|c| *c == colors[0]),
+                "{set:?} {mark:?}: {colors:08X?}"
+            );
+        }
+    }
+    let mult = SpotMark::Contest {
+        need: ContestNeed::Mult,
+        atno: false,
+    };
+    assert_eq!(app.sdr_spot_color(mult), 0xFFFF_E65A);
+}
+
 /// Własny kolor statusu jest taki sam w tabeli klastra, na panoramie, mapie świata, w oknie
 /// zawodów, w legendzie i na panoramie SDR. Bez wyboru panorama SDR ma swój stały kolor.
 #[test]

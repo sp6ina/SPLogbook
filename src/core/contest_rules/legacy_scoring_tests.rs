@@ -61,6 +61,10 @@ const STATIONS: &[(&str, u32, u32, u32, &str)] = &[
     ("ZL1AA", 170, 32, 60, "OC"),
     ("PY2AA", 108, 11, 15, "SA"),
     ("SP6INA/MM", 269, 15, 28, "EU"),
+    ("JA1ABC/MM", 339, 25, 45, "AS"),
+    ("K1ABC/MM", 291, 5, 8, "NA"),
+    ("IT9AA/MM", 248, 15, 28, "EU"),
+    ("DL1ABC/AM", 230, 14, 28, "EU"),
     ("G3AA/MM", 0, 0, 0, ""),
     ("QQ1AA", 0, 0, 0, ""),
 ];
@@ -150,9 +154,104 @@ const LEGACY: &[Legacy] = &[
     (ContestId::UkrainianDx, score_ukrainian),
 ];
 
+/// Świadoma zmiana punktacji stacji `/MM` i `/AM` (`1D.1`).
+struct MobileRule {
+    contests: &'static [ContestId],
+    /// Zapis w regulaminie organizatora.
+    why: &'static str,
+    suffixes: &'static [&'static str],
+    /// Czyich wyników dotyczy (kraj, strefa CQ).
+    applies: fn(u32, u8) -> bool,
+    /// Kontynent, według którego liczą się punkty; `None` — punkty bez zmian.
+    points_as: Option<&'static str>,
+}
+
+const MOBILE_RULES: &[MobileRule] = &[
+    MobileRule {
+        contests: &[ContestId::CqWwCw, ContestId::CqWwSsb],
+        why: "cqww.com/rules, IV.C.2: maritime mobile counts only for a zone multiplier",
+        suffixes: &["/MM"],
+        applies: |_, _| true,
+        points_as: None,
+    },
+    MobileRule {
+        contests: &[ContestId::CqWwRtty],
+        why: "cqwwrtty.com, rules 2025, IV.C.2: maritime mobile counts only for a zone multiplier",
+        suffixes: &["/MM"],
+        applies: |_, _| true,
+        points_as: None,
+    },
+    MobileRule {
+        contests: &[ContestId::ArrlDxCw, ContestId::ArrlDxSsb],
+        why: "ARRL DX rules, OPRG.5.1: contact credit only for a W/VE station",
+        suffixes: &["/MM", "/AM"],
+        applies: |dxcc, _| dxcc == 291 || dxcc == 1,
+        points_as: None,
+    },
+    MobileRule {
+        contests: &[ContestId::AllAsianCw, ContestId::AllAsianSsb],
+        why: "JARL rules 2025, 7(4): points as between Asian stations, no multiplier",
+        suffixes: &["/MM"],
+        applies: |dxcc, zone| station_continent(dxcc, zone) == "AS",
+        points_as: Some("AS"),
+    },
+    MobileRule {
+        contests: &[ContestId::AllAsianCw, ContestId::AllAsianSsb],
+        why: "JARL rules 2025, 7(4): no multiplier",
+        suffixes: &["/MM"],
+        applies: |dxcc, zone| station_continent(dxcc, zone) != "AS",
+        points_as: None,
+    },
+];
+
+/// Wynik według poprzedniej punktacji ze świadomymi wyjątkami: mnożniki liczą się tak, jakby
+/// stacja `/MM` nie należała do kraju swojego znaku.
+fn expected(
+    (id, legacy): &Legacy,
+    log: &[QsoRecord],
+    dxcc: u32,
+    zone: u8,
+    used: &mut HashSet<&'static str>,
+) -> (u32, u32, u32) {
+    let before = legacy(log, dxcc, zone);
+    let rule = MOBILE_RULES
+        .iter()
+        .find(|rule| rule.contests.contains(id) && (rule.applies)(dxcc, zone));
+    let Some(rule) = rule else {
+        return before;
+    };
+    // Znak bez kraju, inny dla każdej stacji, więc powtórzenia zostają powtórzeniami.
+    let without_place = |keep_place_for_points: bool| -> Vec<QsoRecord> {
+        let mut log = log.to_vec();
+        for q in &mut log {
+            if !rule.suffixes.iter().any(|s| q.callsign.ends_with(s)) {
+                continue;
+            }
+            if let Some(continent) = rule.points_as {
+                q.dxcc = None;
+                q.continent = Some(continent.to_string());
+                q.callsign = format!("QQ1{}", q.callsign);
+            } else if !keep_place_for_points {
+                q.dxcc = None;
+                q.continent = Some("EU".to_string());
+                q.callsign = format!("QQ1{}", q.callsign.replace('/', ""));
+            }
+        }
+        log
+    };
+    let points = legacy(&without_place(true), dxcc, zone).0;
+    let mults = legacy(&without_place(false), dxcc, zone).1;
+    if (points, mults) != (before.0, before.1) {
+        used.insert(rule.why);
+    }
+    (points, mults, points * mults)
+}
+
+/// Punktacja zmieniła się tylko tam, gdzie wymienia to [`MOBILE_RULES`].
 #[test]
 fn v160_1c3_every_profile_scores_exactly_as_before() {
-    for (id, legacy) in LEGACY {
+    let mut used = HashSet::new();
+    for contest @ (id, _) in LEGACY {
         let profile = ContestProfile::for_id(*id);
         assert!(score_rule_verified(profile.name), "{}", profile.name);
         let mut random = Random(0x1C3_5EED ^ (*id as u64 + 1));
@@ -160,13 +259,16 @@ fn v160_1c3_every_profile_scores_exactly_as_before() {
         for round in 0..60 {
             let log = random_log(&mut random, 5 + round * 5);
             for (dxcc, zone) in OWN {
-                let before = legacy(&log, *dxcc, *zone);
+                let before = expected(contest, &log, *dxcc, *zone, &mut used);
                 let after = profile.score_qsos(&log, *dxcc, *zone).unwrap();
                 assert_eq!(after, before, "{} from {dxcc}/{zone}", profile.name);
                 scored += u32::from(before.2 > 0);
             }
         }
         assert!(scored > 100, "{}: only {scored} logs score", profile.name);
+    }
+    for rule in MOBILE_RULES {
+        assert!(used.contains(rule.why), "unused: {}", rule.why);
     }
 }
 

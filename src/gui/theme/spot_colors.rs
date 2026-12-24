@@ -90,6 +90,20 @@ pub fn used_color(colors: &SpotColors, preset: ThemePreset, mark: SpotMark) -> O
     chosen.map(|[r, g, b]| Color32::from_rgb(r, g, b))
 }
 
+/// Tło panoramy programu SDR jest ciemne bez względu na motyw SPLogbooka: czarne albo prawie
+/// czarne, jak w tym motywie.
+const PANADAPTER: ThemePreset = ThemePreset::HighContrast;
+
+/// Kolor spotu na panoramie SDR (ARGB): wybrany przez operatora, jeśli jest czytelny na ciemnym
+/// tle, a bez niego stały kolor statusu.
+#[must_use]
+pub fn sdr_color(colors: &SpotColors, mark: SpotMark) -> u32 {
+    used_color(colors, PANADAPTER, mark).map_or_else(
+        || mark.sdr_color(),
+        |color| u32::from_be_bytes([0xFF, color.r(), color.g(), color.b()]),
+    )
+}
+
 /// Kolory wszystkich statusów do palety motywu.
 #[must_use]
 pub fn spot_palette(colors: &SpotColors, preset: ThemePreset) -> SpotPalette {
@@ -128,6 +142,7 @@ pub fn similar_colors(colors: &SpotColors, preset: ThemePreset) -> Vec<(SpotMark
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gui::theme::contrast_ratio;
 
     fn with(set: SpotColorSet, own: &[(&str, [u8; 3])]) -> SpotColors {
         SpotColors {
@@ -192,6 +207,39 @@ mod tests {
         let set = spot_palette(&set, ThemePreset::Daylight);
         for mark in SpotMark::all().filter(|mark| *mark != MULT) {
             assert_eq!(palette[mark.index()], set[mark.index()], "{mark:?}");
+        }
+    }
+
+    /// `B-LOW-02`: tło panoramy SDR jest ciemne w każdym motywie programu, więc jej kolory nie
+    /// zależą od motywu i zawsze są na nim czytelne.
+    #[test]
+    fn v160_1d1_b_low_02_panadapter_colours_are_for_a_dark_background() {
+        // Jeden kolor czytelny tylko na jasnym tle, jeden tylko na ciemnym.
+        let (navy, yellow) = ([20, 30, 60], [255, 230, 90]);
+        let own = [("mult", navy), ("dupe", yellow), ("new_dxcc", yellow)];
+        for set in SpotColorSet::ALL {
+            for own in [&[][..], &own[..]] {
+                let colors = with(set, own);
+                for mark in SpotMark::all() {
+                    let shown = sdr_color(&colors, mark);
+                    let [alpha, r, g, b] = shown.to_be_bytes();
+                    let context = format!("{set:?} {mark:?} {shown:08X}");
+                    assert_eq!(alpha, 0xFF, "{context}");
+                    let on_black = contrast_ratio(Color32::from_rgb(r, g, b), Color32::BLACK);
+                    assert!(on_black >= MIN_STATUS_CONTRAST, "{context}: {on_black}");
+                    assert!(is_readable(PANADAPTER, [r, g, b]), "{context}");
+                    let own = own.iter().find(|(id, _)| *id == mark.id());
+                    match own {
+                        Some((_, rgb)) if *rgb == yellow => assert_eq!([r, g, b], yellow),
+                        Some(_) => assert_eq!(shown, mark.sdr_color(), "{context}"),
+                        None => {
+                            let wanted = set_color(set, true, mark);
+                            let wanted = wanted.map(|[r, g, b]| u32::from_be_bytes([255, r, g, b]));
+                            assert_eq!(shown, wanted.unwrap_or(mark.sdr_color()), "{context}");
+                        }
+                    }
+                }
+            }
         }
     }
 
