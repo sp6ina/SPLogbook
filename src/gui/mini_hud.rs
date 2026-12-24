@@ -377,6 +377,8 @@ fn render_hud_body(app: &mut SpLogApp, ui: &mut egui::Ui, exit_compact: &mut boo
             });
         }
 
+        app.render_call_suggestions(ui, 4);
+
         ui.separator();
 
         // 5. Ustawienia widoku Mini HUD

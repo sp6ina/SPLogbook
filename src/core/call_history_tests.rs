@@ -257,6 +257,24 @@ fn contest_labels_ignore_punctuation() {
     assert_ne!(contest_label("CQ-WW-SSB"), contest_label("CQ-WW-CW"));
 }
 
+/// Powtarzany znak dopisuje `UserText`, ale nie zapisuje na nowo całego dotychczasowego tekstu.
+#[test]
+fn a_repeated_call_does_not_multiply_its_user_text() {
+    use std::fmt::Write;
+    let mut text = String::from("!!Order!!,Call,UserText,Name\n");
+    for i in 0..2_000 {
+        let _ = writeln!(text, "SP6ABC,note{i:04},Jan");
+    }
+    let (history, report) = load(&text);
+    assert_eq!((report.calls, report.duplicates), (1, 1_999));
+    let row = history.get("SP6ABC").unwrap();
+    let notes = row.get(Column::UserText);
+    assert!(notes.starts_with("note0000 note0001 ") && notes.ends_with(" note1999"));
+    assert_eq!(values(&history, "SP6ABC")[1], ("Name".into(), "Jan".into()));
+    let bytes = history.memory_bytes();
+    assert!(bytes < 4 * text.len(), "{bytes} B from {} B", text.len());
+}
+
 /// Pamięć 100 000 znaków z typowymi kolumnami: kilkanaście megabajtów, nie setki.
 #[test]
 fn a_hundred_thousand_calls_stay_small() {

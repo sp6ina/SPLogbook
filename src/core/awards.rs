@@ -272,7 +272,7 @@ impl Confirmations {
 }
 
 impl Counters {
-    fn step(&mut self, confirmations: Confirmations, sign: i64) {
+    pub(crate) fn step(&mut self, confirmations: Confirmations, sign: i64) {
         let apply = |value: &mut u32, on: bool| {
             if on {
                 *value = u32::try_from(i64::from(*value) + sign).unwrap_or(0);

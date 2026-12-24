@@ -3176,6 +3176,22 @@ fn tabs_from_callsign_to(app: &mut SpLogApp, target: &str) -> Option<usize> {
     None
 }
 
+/// Podpowiedzi pasujące i poprawki, jak po wpisaniu znaku.
+fn suggested(matches: &[&str], near: &[&str]) -> crate::gui::state::entry::CallSuggestions {
+    use crate::core::call_suggestions::{Fit, Source, Suggestion};
+    let matches = matches.iter().map(|call| (call, Fit::Start));
+    let near = near.iter().map(|call| (call, Fit::Near(1)));
+    let all = matches.chain(near).map(|(call, fit)| Suggestion {
+        call: (*call).to_string(),
+        fit,
+        sources: vec![Source::MasterScp],
+    });
+    crate::gui::state::entry::CallSuggestions {
+        list: all.collect(),
+        band: "20m".to_string(),
+    }
+}
+
 #[test]
 fn tab_count_from_callsign_to_rst_is_constant_despite_dynamic_hints() {
     let mut plain = qso_form_test_app();
@@ -3183,8 +3199,7 @@ fn tab_count_from_callsign_to_rst_is_constant_despite_dynamic_hints() {
         .expect("Tab ze znaku musi dojść do RST Sent");
 
     let mut busy = qso_form_test_app();
-    busy.entry.scp_suggestions = vec!["SP6INA".to_string(), "SP6INB".to_string()];
-    busy.entry.callsign_corrections = vec![("SP6INC".to_string(), 1)];
+    busy.entry.suggestions = suggested(&["SP6INA", "SP6INB"], &["SP6INC"]);
     busy.entry.active_bearing_deg = 270.0;
     busy.entry.active_distance_km = 850.0;
     let with_hints = tabs_from_callsign_to(&mut busy, "qso_entry_rst_sent")
@@ -3216,8 +3231,7 @@ fn entry_fields_do_not_jump_when_hints_appear() {
 
     let mut busy = qso_form_test_app();
     busy.entry.callsign = "DL1ABC".to_string();
-    busy.entry.scp_suggestions = vec!["DL1ABC".to_string()];
-    busy.entry.callsign_corrections = vec![("DL1ABD".to_string(), 1)];
+    busy.entry.suggestions = suggested(&["DL1ABC"], &["DL1ABD"]);
     busy.entry.active_bearing_deg = 270.0;
     busy.entry.active_distance_km = 850.0;
     busy.entry.pga = "0101".to_string();
@@ -9737,40 +9751,23 @@ fn v141_contest_window_uppercases_and_shows_scp_suggestions() {
     v141_contest_frame(&ctx, &mut app, vec![egui::Event::Text("sp9".into())]);
     assert_eq!(app.entry.callsign, "SP9");
     assert!(
-        app.entry
-            .scp_suggestions
-            .iter()
-            .any(|call| call == "SP9SCP")
-            && app
-                .entry
-                .scp_suggestions
-                .iter()
-                .any(|call| call == "SP9XYZ"),
+        app.entry.suggestions.iter().any(|s| s.call == "SP9SCP")
+            && app.entry.suggestions.iter().any(|s| s.call == "SP9XYZ"),
         "{:?}",
-        app.entry.scp_suggestions
+        app.entry.suggestions
     );
-    assert!(
-        !app.entry
-            .scp_suggestions
-            .iter()
-            .any(|call| call == "DL1ABC")
-    );
+    assert!(!app.entry.suggestions.iter().any(|s| s.call == "DL1ABC"));
 
     // Bez zmiany pola klatki tylko czytają wynik (nowy znak w bazie SCP nie pojawia się).
     app.services.scp_engine.lock().unwrap().insert("SP9NEW");
     for _ in 0..5 {
         v141_contest_frame(&ctx, &mut app, Vec::new());
     }
-    assert!(
-        !app.entry
-            .scp_suggestions
-            .iter()
-            .any(|call| call == "SP9NEW")
-    );
+    assert!(!app.entry.suggestions.iter().any(|s| s.call == "SP9NEW"));
 
     v141_contest_frame(&ctx, &mut app, vec![egui::Event::Text("n".into())]);
     assert_eq!(app.entry.callsign, "SP9N");
-    assert_eq!(app.entry.scp_suggestions, vec!["SP9NEW".to_string()]);
+    assert_eq!(app.entry.suggestions[0].call, "SP9NEW");
 }
 
 /// D-14: `Ctrl+R` w oknie zawodów przełącza Run ↔ S&P; przy otwartym oknie modalnym i poza
@@ -11838,7 +11835,7 @@ fn v150_a11y_contest_tab_goes_from_call_to_exchange() {
     let mut app = qso_form_test_app();
     app.open_tile(crate::gui::state::Tile::Contest);
     app.start_contest_session();
-    app.entry.scp_suggestions = vec!["SP6INA".to_string(), "SP6INB".to_string()];
+    app.entry.suggestions = suggested(&["SP6INA", "SP6INB"], &[]);
     let contest: V150View = |a, ui| crate::gui::contest::render_contest_body(a, ui);
     let stops = v150_tab_walk(
         &egui::Context::default(),
@@ -15181,6 +15178,8 @@ mod bandmap_status;
 
 #[path = "app_call_history_tests.rs"]
 mod call_history;
+#[path = "app_call_panel_tests.rs"]
+mod call_panel;
 #[path = "app_contest_spot_tests.rs"]
 mod contest_spots;
 #[path = "app_cut_number_tests.rs"]

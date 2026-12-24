@@ -63,7 +63,12 @@ fn state_key(status: SlotStatus) -> Key {
 
 /// Klasa emisji, którą liczy się w ocenie: CW, fonia albo emisje cyfrowe.
 fn mode_class_name(mode: &str, lang: Language) -> &'static str {
-    match mode_class(mode) {
+    class_name(mode_class(mode), lang)
+}
+
+/// Nazwa klasy emisji ([`mode_class`]).
+pub(crate) fn class_name(class: usize, lang: Language) -> &'static str {
+    match class {
         0 => "CW",
         1 => tr(key::CLUSTER_WHY_PHONE, lang),
         _ => tr(key::CLUSTER_WHY_DIGITAL, lang),

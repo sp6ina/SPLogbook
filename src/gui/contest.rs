@@ -531,37 +531,11 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                         .inner;
                     ui.end_row();
 
-                    // D-14: podpowiedzi Super Check Partial z `ScpEngine` (wynik z ostatniej zmiany
-                    // znaku). Przyciski są poza kolejnością `Tab`, żeby Call → Exch działało dalej.
-                    if !app.entry.scp_suggestions.is_empty() {
-                        ui.label(
-                            egui::RichText::new("SCP:")
-                                .small()
-                                .color(palette.text_muted),
-                        );
-                        let mut picked = None;
-                        ui.horizontal_wrapped(|ui| {
-                            for (index, call) in app.entry.scp_suggestions.iter().enumerate() {
-                                let chip = egui::Button::new(
-                                    egui::RichText::new(call)
-                                        .color(palette.accent)
-                                        .small()
-                                        .monospace(),
-                                )
-                                .small()
-                                .sense(egui::Sense::CLICK);
-                                if ui.add(chip).clicked() {
-                                    picked = Some(index);
-                                }
-                            }
-                        });
-                        if let Some(index) = picked {
-                            app.entry
-                                .callsign
-                                .clone_from(&app.entry.scp_suggestions[index]);
-                            app.on_callsign_changed();
-                            app.entry.focus_callsign_requested = true;
-                        }
+                    // Przyciski podpowiedzi są poza kolejnością `Tab`: Znak → Wymiana działa dalej.
+                    app.refresh_suggestions_of_other_band();
+                    if !app.entry.suggestions.is_empty() {
+                        ui.label("");
+                        app.render_call_suggestions(ui, usize::MAX);
                         ui.end_row();
                     }
 
@@ -664,6 +638,7 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             }
         });
 
+        app.render_worked_panel(ui);
         app.render_call_history_section(ui);
         crate::gui::contest_spot_view::render_available(app, ui);
 

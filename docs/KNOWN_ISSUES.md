@@ -1217,6 +1217,20 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   address of the service: there are no SOTA spots, and the plugin function `sota_lookup` answers with
   an error that says why. References typed by hand, the ADIF import and export and the SOTA CSV
   export work as before.
+* **V160-L8 (P3) — commands in the callsign field and what the radio can do.** `FT8`, `FT4` and
+  `PSK…` set the data mode of the radio with rigctld, TCI and the native CAT drivers; with FLRig and
+  in the two-radio setup the mode of the radio stays as it is and the preview says so. The mode
+  button of the VFO panel still sends the name `FT8` as it is, which rigctld refuses.
+* **V160-L9 (P3) — limits of Call History.**
+  * A file has at most 64 MB and 1 000 000 lines; a larger one is refused with the reason, and a
+    line longer than 4096 bytes is skipped and listed. `UserText` joined from many lines of one
+    callsign is cut at 65 535 bytes. The history is kept in memory only while a
+    contest session is running (about 16 MB for 100 000 callsigns).
+  * The directive `!!ValidateArrlSection!!` is reported as unknown and has no effect.
+  * A quotation mark is an ordinary character: N1MM files have no quoted values.
+* **V160-L10 (P3) — cut numbers.** `4` and `6` have no cut form in the sources that were checked.
+  Some old tables use `B` for `6`; here `B` is `7`, as in most of them. The preview always shows
+  the digits before the QSO is saved.
 
 ## Transmit policy and current limitations (`1.4.0`)
 
@@ -1248,8 +1262,8 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   (`VHFUHF (SP)`, `WAE DX Contest`, `RSGB IOTA Contest`, `ARRL Field Day`, `Scandinavian Activity
   Contest`, `OK/OM DX Contest`, `JIDX Contest`, `RDA Contest`, `BARTG HF RTTY`, `NA RTTY Sprint`)
   remain explicitly fail-closed with an in-app warning banner and omit `CLAIMED-SCORE`.
-* **External feed boundaries.** The retired SOTAwatch activator spot endpoint is disabled in
-  the UI with explicit retired-source feedback (POTA spots remain active). HamQTH solar data
+* **External feed boundaries.** The program does not contact the SOTA service (V160-L7);
+  POTA spots remain active. HamQTH solar data
   fails closed with an unavailable error when missing or invalid rather than fabricating values.
   LoTW and eQSL download endpoints require credentials in query parameters per upstream
   contracts (confined via `SecretUrl`, disabled redirects, and redacted errors).

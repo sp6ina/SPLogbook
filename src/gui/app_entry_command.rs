@@ -10,6 +10,7 @@
 use super::SpLogApp;
 use crate::cat::backend::CatBackendKind;
 use crate::cat::tune::{SplitRequest, TuneRequest};
+use crate::core::call_suggestions::is_pattern;
 use crate::core::contest_session::OperatingMode;
 use crate::core::entry_command::{
     self, Entry, EntryCommand, EntryContext, ModeChange, Plan, Refusal, RigMode, SplitChange,
@@ -300,10 +301,14 @@ impl SpLogApp {
     /// Wpis będący poleceniem albo samą liczbą nie może zostać zapisany jako znak, bez względu
     /// na drogę zapisu. `true` = odmowa z komunikatem.
     pub(crate) fn refuse_command_as_callsign(&mut self) -> bool {
-        if !entry_command::is_not_a_callsign(&self.entry.callsign) {
+        let refusal = if is_pattern(&self.entry.callsign) {
+            key::SUGGEST_NOT_A_CALL
+        } else if entry_command::is_not_a_callsign(&self.entry.callsign) {
+            key::ENTRY_CMD_NOT_A_CALL
+        } else {
             return false;
-        }
-        let text = Msg::new(key::ENTRY_CMD_NOT_A_CALL)
+        };
+        let text = Msg::new(refusal)
             .arg("text", self.entry.callsign.trim())
             .text(self.gui.appearance.language);
         self.gui
@@ -406,6 +411,9 @@ impl SpLogApp {
         // Mini HUD „zawsze na wierzchu” to osobne okno systemowe bez rejestru skrótów.
         if active && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)) {
             self.run_entry_command(EntryKey::Split);
+        }
+        if active && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::G)) {
+            self.insert_best_suggestion();
         }
         let preview = if active {
             self.entry_command_preview()

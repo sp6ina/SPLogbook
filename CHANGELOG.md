@@ -121,6 +121,17 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   Only numeric fields are read this way. A field that can be a state, a province or a number keeps
   its literal meaning, and the preview shows the other one. The log, Cabrillo and the score get
   digits. `5NN` in the received report of the entry form is saved as `599`. Sending is unchanged.
+- "Worked" panel at the callsign field of the entry form and in the contest window: every band on CW,
+  phone and digital modes for the station and for its country (`●` confirmed, `○` worked, `·` not
+  worked), the current band and mode in a frame and the last QSO. The confirmation that counts is the
+  one chosen in the spot settings. In a contest each band also has the same status as a spot of the
+  station. A click on a cell shows its QSOs in the log; the panel works from the keyboard and can be
+  collapsed. An unknown country has no columns, and nothing is shown until the log is loaded.
+- Callsign suggestions in one list with the reason for each: callsigns that start with the entry,
+  callsigns that contain it, corrections; with an equal fit a recent spot on the band goes first,
+  then Call History, the own log and `MASTER.SCP`. `?` in the entry stands for one character
+  (`SP?INA`) and can never be saved. `Ctrl+G` inserts the best suggestion. The compact window has the
+  list too.
 
 ### Changed
 
@@ -173,6 +184,8 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 
 ### Fixed
 
+- A callsign of an unknown country no longer keeps the country, the distance and the award status of
+  the station typed before it.
 - Data of the other station in the entry form: an answer from an online callbook or the local
   callbook no longer replaces what the operator typed. The program fills an empty field and
   refreshes only its own value for the same callsign; a field that the operator cleared stays empty.

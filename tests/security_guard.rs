@@ -749,11 +749,27 @@ fn autofilled_fields_follow_the_callsign() {
     let body = source
         .split("pub fn on_callsign_changed(")
         .nth(1)
+        .and_then(|rest| rest.split("\n    }").next())
         .expect("on_callsign_changed");
     let forget = body.find("forget_autofill_of_other_call(").unwrap();
-    let remember = body.find("remember_autofill(").unwrap();
-    let first_fill = body.find("self.entry.name = ").unwrap();
-    assert!(forget < first_fill && first_fill < remember);
+    let first_fill = body.find("self.autofill_empty_fields(").unwrap();
+    assert!(forget < first_fill);
+    // Pola korespondenta wypełnia tylko `QsoEntryState::autofill`, które pamięta, co wpisało.
+    for field in ["name", "qth", "grid", "pga", "state", "qsl_manager"] {
+        for write in [" = ", ".clone_from("] {
+            let direct = format!("self.entry.{field}{write}");
+            assert!(!body.contains(&direct), "on_callsign_changed: {direct}");
+        }
+    }
+    let entry = fs::read_to_string("src/gui/state/entry.rs").unwrap();
+    let autofill = entry
+        .split("pub fn autofill(")
+        .nth(1)
+        .expect("QsoEntryState::autofill");
+    let forget = autofill.find("forget_autofill_of_other_call(").unwrap();
+    let fill = autofill.find("field.clone_from(&value);").unwrap();
+    let remember = autofill.find("*own = value;").unwrap();
+    assert!(forget < fill && fill < remember);
 }
 
 #[test]
@@ -13134,11 +13150,19 @@ fn v141_gate6_quick_wins_guard() {
 
     let contest = p1_f20r_code(&p1_f20_read("src/gui/contest.rs"));
     assert!(contest.contains("app.entry.callsign = app.entry.callsign.to_uppercase();"));
-    assert!(contest.contains("app.entry.scp_suggestions"));
+    assert!(contest.contains("app.render_call_suggestions("));
     assert!(
         !contest.contains("scp_engine"),
         "the contest window reads SCP results; it never queries the engine per frame"
     );
+    // Listę rysuje wspólna funkcja; silnik pyta tylko `refresh_call_suggestions` po zmianie wpisu.
+    let panel = p1_f20r_code(&p1_f20_read("src/gui/app_call_panel.rs"));
+    let render = panel
+        .split("fn render_call_suggestions(")
+        .nth(1)
+        .expect("render_call_suggestions");
+    assert!(!render.contains("scp_engine"));
+    assert_eq!(panel.matches("scp_engine").count(), 1);
 
     let shortcuts = p1_f20r_code(&p1_f20_read("src/gui/shortcuts.rs"));
     let toggle = shortcuts

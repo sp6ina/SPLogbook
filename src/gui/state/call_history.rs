@@ -5,6 +5,7 @@
 
 use crate::core::call_history::{CallHistory, NewRow, ReadError, Report};
 use crate::core::exchange_history::{Match, Proposal};
+use crate::core::scp::CallIndex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
@@ -26,6 +27,27 @@ pub struct HistoryData {
     /// Ostatnie QSO stacji w tych samych zawodach, z chwili wczytania.
     pub own: CallHistory,
     pub file: CallHistory,
+    /// Wszystkie stacje z `own` i `file` do podpowiedzi.
+    pub calls: CallIndex,
+}
+
+impl HistoryData {
+    #[must_use]
+    pub fn new(own: CallHistory, file: CallHistory) -> Self {
+        let mut calls = CallIndex::default();
+        for row in own.rows() {
+            calls.add(row.call());
+        }
+        for row in file.rows().filter(|row| own.get(row.call()).is_none()) {
+            calls.add(row.call());
+        }
+        Self { own, file, calls }
+    }
+
+    #[must_use]
+    pub fn contains(&self, call: &str) -> bool {
+        self.own.get(call).is_some() || self.file.get(call).is_some()
+    }
 }
 
 /// Postęp odczytu; upuszczenie uchwytu przerywa odczyt.

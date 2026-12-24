@@ -382,6 +382,20 @@ impl NeedSnapshot {
         &self.journal_id
     }
 
+    /// Stan kraju na paśmie osobno dla każdej klasy emisji.
+    #[must_use]
+    pub fn country_on_band(
+        &self,
+        dxcc: u32,
+        band: &str,
+        sponsor: Sponsor,
+    ) -> [SlotStatus; MODE_CLASSES] {
+        let cells = self.entities.get(&dxcc).map(|slots| slots.band(band));
+        cells
+            .unwrap_or_default()
+            .map(|counters| SlotStatus::of(&counters, sponsor))
+    }
+
     fn add_slot(&mut self, dxcc: u32, band: &str, mode: &str, counters: &Counters) {
         if dxcc == 0 {
             return;

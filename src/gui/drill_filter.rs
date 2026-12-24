@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
+use crate::core::awards::views::mode_class;
 use crate::core::qso::QsoRecord;
+use crate::gui::spot_status::class_name;
 
 /// Kategoria statusu QSL używana w drill-down z zakładki QSL statystyk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -11,6 +13,17 @@ pub enum QslDrillStatus {
     Paper,
     #[default]
     None,
+}
+
+/// Komórka panelu „zrobione”: stacja albo jej kraj na paśmie jedną klasą emisji.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkedSlot {
+    /// `None` = każda stacja z kraju `country`.
+    pub call: Option<String>,
+    /// Numer DXCC i nazwa kraju.
+    pub country: (u32, String),
+    pub band: String,
+    pub class: usize,
 }
 
 /// Filtr „drill-down”: kliknięcie słupka/wiersza w statystykach przenosi do
@@ -24,6 +37,7 @@ pub enum DrillFilter {
     Month(String), // "YYYY-MM"
     Hour(u32),     // 0..=23
     Qsl(QslDrillStatus),
+    Worked(WorkedSlot),
 }
 
 impl DrillFilter {
@@ -41,6 +55,15 @@ impl DrillFilter {
                 // Pierwsze dwie cyfry czasu to godzina (dla "HH:MM:SS" i "HHMMSS").
                 let hh = format!("{h:02}");
                 q.time_on.chars().take(2).collect::<String>() == hh
+            }
+            DrillFilter::Worked(slot) => {
+                let same_station = match &slot.call {
+                    Some(call) => q.callsign == *call,
+                    None => q.dxcc == Some(slot.country.0),
+                };
+                same_station
+                    && q.band.eq_ignore_ascii_case(&slot.band)
+                    && mode_class(&q.mode) == slot.class
             }
             DrillFilter::Qsl(st) => match st {
                 QslDrillStatus::Lotw => q.lotw_qsl_rcvd == "Y",
@@ -61,6 +84,12 @@ impl DrillFilter {
             DrillFilter::Country(c) => format!("🌍 {c}"),
             DrillFilter::Month(m) => format!("📅 {m}"),
             DrillFilter::Hour(h) => format!("⏰ {h:02}:00"),
+            DrillFilter::Worked(slot) => format!(
+                "🗂 {} · {} · {}",
+                slot.call.as_ref().unwrap_or(&slot.country.1),
+                slot.band,
+                class_name(slot.class, lang)
+            ),
             DrillFilter::Qsl(QslDrillStatus::Lotw) => "📬 LoTW".to_string(),
             DrillFilter::Qsl(QslDrillStatus::Eqsl) => "📬 eQSL".to_string(),
             DrillFilter::Qsl(QslDrillStatus::Paper) => "📬 QSL".to_string(),

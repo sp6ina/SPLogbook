@@ -16,7 +16,7 @@ use splogbook::core::database::{AdvancedQsoFilter, Journal, LogDatabase};
 use splogbook::core::log_index::LogIndex;
 use splogbook::core::log_index::query::{Drill, LogQuery, QslDrill, SortSpec, run_query};
 use splogbook::core::qso::QsoRecord;
-use splogbook::gui::drill_filter::{DrillFilter, QslDrillStatus};
+use splogbook::gui::drill_filter::{DrillFilter, QslDrillStatus, WorkedSlot};
 use splogbook::gui::pagination::{PaginationInput, paginate};
 use std::collections::HashSet;
 
@@ -145,6 +145,17 @@ fn legacy_drill(drill: &Drill) -> DrillFilter {
         Drill::Country(c) => DrillFilter::Country(c.clone()),
         Drill::Month(m) => DrillFilter::Month(m.clone()),
         Drill::Hour(h) => DrillFilter::Hour(*h),
+        Drill::Worked {
+            call,
+            dxcc,
+            band,
+            class,
+        } => DrillFilter::Worked(WorkedSlot {
+            call: call.clone(),
+            country: (*dxcc, String::new()),
+            band: band.clone(),
+            class: *class,
+        }),
         Drill::Qsl(QslDrill::Lotw) => DrillFilter::Qsl(QslDrillStatus::Lotw),
         Drill::Qsl(QslDrill::Eqsl) => DrillFilter::Qsl(QslDrillStatus::Eqsl),
         Drill::Qsl(QslDrill::Paper) => DrillFilter::Qsl(QslDrillStatus::Paper),
@@ -181,6 +192,16 @@ const QUICK: &[&str] = &[
     "japan", "73",
 ];
 
+/// Komórka panelu „zrobione”: stacja albo (bez znaku) każda stacja z kraju.
+fn worked(call: Option<&str>, dxcc: u32, band: &str, class: usize) -> Option<Drill> {
+    Some(Drill::Worked {
+        call: call.map(str::to_string),
+        dxcc,
+        band: band.to_string(),
+        class,
+    })
+}
+
 fn drills() -> Vec<Option<Drill>> {
     vec![
         None,
@@ -196,6 +217,12 @@ fn drills() -> Vec<Option<Drill>> {
         Some(Drill::Qsl(QslDrill::Eqsl)),
         Some(Drill::Qsl(QslDrill::Paper)),
         Some(Drill::Qsl(QslDrill::None)),
+        worked(Some("SP6INA"), 269, "20m", 0),
+        worked(Some("SP6INA"), 269, "40m", 2),
+        worked(Some("SP6NOT"), 269, "20m", 0),
+        worked(None, 269, "20m", 1),
+        worked(None, 230, "15m", 2),
+        worked(None, 999, "20m", 0),
     ]
 }
 

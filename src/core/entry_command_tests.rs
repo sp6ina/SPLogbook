@@ -431,11 +431,13 @@ fn no_exact_call_of_a_country_file_is_a_command() {
 }
 
 /// Pełna lista z prawdziwego `cty.dat` wskazanego przez `SPLOGBOOK_CTY_DAT` (dane nie są
-/// częścią repozytorium).
+/// częścią repozytorium); bez tej zmiennej niczego nie sprawdza.
 #[test]
-#[ignore = "needs SPLOGBOOK_CTY_DAT with a real country file"]
 fn no_exact_call_of_the_real_country_file_is_a_command() {
-    let path = std::env::var("SPLOGBOOK_CTY_DAT").expect("SPLOGBOOK_CTY_DAT");
+    let Ok(path) = std::env::var("SPLOGBOOK_CTY_DAT") else {
+        eprintln!("REAL COUNTRY FILE NOT REQUESTED: set SPLOGBOOK_CTY_DAT to its path");
+        return;
+    };
     let text = crate::core::reference::cty::read_country_file(std::path::Path::new(&path))
         .expect("country file");
     check_country_file(&text, 1000);

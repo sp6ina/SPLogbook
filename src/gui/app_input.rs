@@ -318,6 +318,7 @@ impl SpLogApp {
                 }
                 AppAction::SaveQso => self.save_qso(),
                 AppAction::EntrySplit => self.entry_split(ctx),
+                AppAction::BestSuggestion => self.insert_best_suggestion(),
                 AppAction::WipeQso | AppAction::NewQso => self.wipe_qso_form(),
                 AppAction::LookupQrz => {
                     let clean = self.entry.callsign.trim().to_uppercase();

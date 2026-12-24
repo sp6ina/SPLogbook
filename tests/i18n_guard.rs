@@ -615,6 +615,14 @@ const IDENTICAL_ALLOWED: &[(&str, &str)] = &[
         "Po niemiecku operator stacji to też „Operator”; tak samo nazywa się pole ADIF",
     ),
     (
+        "suggest.from_history",
+        "Nazwa funkcji i pliku z N1MM+, używana przez zawodników w każdym języku",
+    ),
+    (
+        "worked_grid.station",
+        "Po niemiecku i francusku stacja to też „Station”",
+    ),
+    (
         "alerts.toast",
         "Same parametry i jednostka kHz; po rosyjsku jednostka jest przetłumaczona",
     ),

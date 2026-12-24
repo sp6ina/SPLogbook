@@ -16,6 +16,7 @@
 //!   emisje dokładnie, QSL z flag, tekst przez [`TextSource`].
 
 use super::{IndexEntry, LogIndex, NO_CHRONO, flags};
+use crate::core::awards::views::mode_class;
 use crate::core::database::{AdvancedQsoFilter, DbError, DbHandle, LogDatabase};
 use crate::core::text::{contains_case_insensitive, leading_digits};
 use std::collections::HashSet;
@@ -39,6 +40,14 @@ pub enum Drill {
     Month(String),
     Hour(u32),
     Qsl(QslDrill),
+    /// Stacja (`call`) albo każda stacja z kraju `dxcc` na paśmie jedną klasą emisji
+    /// ([`mode_class`]).
+    Worked {
+        call: Option<String>,
+        dxcc: u32,
+        band: String,
+        class: usize,
+    },
 }
 
 /// Kolumna i kierunek sortowania (jak `LogViewState::sort_column`/`sort_asc`): 1 znak,
@@ -236,6 +245,9 @@ fn date_sort_key(index: &LogIndex, entry: &IndexEntry) -> ([u8; 8], [u8; 6], i64
 struct DrillMatcher {
     drill: Drill,
     mask: Vec<bool>,
+    /// Emisje klasy i numer znaku dla [`Drill::Worked`].
+    modes: Vec<bool>,
+    call: Option<u32>,
     month: String,
     hour: String,
 }
@@ -244,14 +256,25 @@ impl DrillMatcher {
     fn new(index: &LogIndex, drill: &Drill) -> Self {
         let i = index.interners();
         let mask = match drill {
-            Drill::Band(b) => i.band.matching(|v| v.eq_ignore_ascii_case(b)),
+            Drill::Band(b) | Drill::Worked { band: b, .. } => {
+                i.band.matching(|v| v.eq_ignore_ascii_case(b))
+            }
             Drill::Mode(m) => i.mode.matching(|v| v.eq_ignore_ascii_case(m)),
             Drill::Country(c) => i.country.matching(|v| v.eq_ignore_ascii_case(c)),
             _ => Vec::new(),
         };
+        let (modes, call) = match drill {
+            Drill::Worked { call, class, .. } => (
+                i.mode.matching(|v| mode_class(v) == *class),
+                call.as_deref().and_then(|call| i.call.lookup(call)),
+            ),
+            _ => (Vec::new(), None),
+        };
         Self {
             drill: drill.clone(),
             mask,
+            modes,
+            call,
             month: match drill {
                 Drill::Month(m) => m.replace('-', ""),
                 _ => String::new(),
@@ -269,6 +292,14 @@ impl DrillMatcher {
             Drill::Band(_) => hit(usize::from(e.band)),
             Drill::Mode(_) => hit(usize::from(e.mode)),
             Drill::Country(_) => hit(usize::from(e.country)),
+            Drill::Worked { call, dxcc, .. } => {
+                let same_station = match call {
+                    Some(_) => self.call == Some(e.call),
+                    None => u32::from(e.dxcc) == *dxcc,
+                };
+                let class = self.modes.get(usize::from(e.mode)).copied();
+                same_station && hit(usize::from(e.band)) && class.unwrap_or(false)
+            }
             Drill::Month(_) => date_and_time(index, e).0.starts_with(&self.month),
             Drill::Hour(_) => {
                 let (_, time) = date_and_time(index, e);

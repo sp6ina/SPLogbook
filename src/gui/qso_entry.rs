@@ -5,8 +5,7 @@ use crate::core::i18n::{Msg, key, tr};
 use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
 use crate::gui::theme::{
-    SPACE_MD, SPACE_SM, TEXT_BODY, TEXT_CAPTION, ThemeExt, callsign_font, primary_button,
-    secondary_button,
+    SPACE_MD, SPACE_SM, TEXT_BODY, ThemeExt, callsign_font, primary_button, secondary_button,
 };
 use eframe::egui;
 
@@ -614,55 +613,8 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         }
     });
 
-    // Podpowiedzi Super Check Partial (SCP)
-    if !app.entry.scp_suggestions.is_empty() {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                egui::RichText::new("SCP:")
-                    .size(TEXT_CAPTION)
-                    .color(palette.text_muted),
-            );
-            for call in app.entry.scp_suggestions.clone() {
-                if side_button(
-                    ui,
-                    egui::RichText::new(&call)
-                        .color(palette.accent)
-                        .size(TEXT_CAPTION)
-                        .monospace(),
-                )
-                .clicked()
-                {
-                    app.entry.callsign = call;
-                    app.on_callsign_changed();
-                }
-            }
-        });
-    }
-
-    // Lokalna korekta rozmyta (fuzzy) — propozycje poprawy błędnie wpisanego znaku
-    if !app.entry.callsign_corrections.is_empty() {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                egui::RichText::new(tr(key::QSO_DID_YOU_MEAN, lang))
-                    .size(11.0)
-                    .color(palette.warning),
-            );
-            for (call, _dist) in app.entry.callsign_corrections.clone() {
-                if side_button(
-                    ui,
-                    egui::RichText::new(&call)
-                        .color(palette.warning)
-                        .size(11.0)
-                        .monospace(),
-                )
-                .clicked()
-                {
-                    app.entry.callsign = call;
-                    app.on_callsign_changed();
-                }
-            }
-        });
-    }
+    app.render_call_suggestions(ui, usize::MAX);
+    app.render_worked_panel(ui);
     // Badges informacji o kraju DXCC, prefiksie WPX i dyplomach
     ui.horizontal_wrapped(|ui| {
         if let Some(ref info) = app.entry.active_prefix_info {

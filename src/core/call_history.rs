@@ -48,6 +48,8 @@ pub enum Column {
     LastUpdateNote,
 }
 
+const USER_TEXT: u16 = Column::UserText as u16;
+
 /// Granice odczytu; plik ponad limit bajtów lub wierszy jest odrzucany w całości.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -242,6 +244,15 @@ impl CallHistory {
             .take_while(move |row| row.call().starts_with(prefix))
     }
 
+    fn user_text(&self, entry: Entry) -> String {
+        let texts = self.row(entry).fields().iter();
+        texts
+            .filter(|field| field.column == USER_TEXT)
+            .fold(String::new(), |text, field| {
+                join_user_text(text, self.str(field.value))
+            })
+    }
+
     const fn row(&self, entry: Entry) -> Row<'_> {
         Row {
             history: self,
@@ -254,6 +265,9 @@ impl CallHistory {
 struct Builder {
     out: CallHistory,
     by_call: HashMap<Box<str>, usize>,
+    /// `UserText` złączony z kilku wierszy znaku, według miejsca wpisu. Do wspólnego tekstu
+    /// trafia raz, na końcu: zapisywany przy każdym wierszu rósłby z kwadratem ich liczby.
+    user_text: HashMap<usize, String>,
 }
 
 impl Builder {
@@ -264,6 +278,7 @@ impl Builder {
                 ..CallHistory::default()
             },
             by_call: HashMap::new(),
+            user_text: HashMap::new(),
         }
     }
 
@@ -289,39 +304,25 @@ impl Builder {
         }
     }
 
-    /// Dodaje wiersz; `append` dopisuje `UserText` do tekstu z poprzedniego wiersza znaku.
+    /// Dodaje wiersz; `append` dopisuje `UserText` do tekstu z poprzednich wierszy znaku.
     /// Zwraca `true`, gdy znak już był.
     fn add(&mut self, call: &str, values: &[(u16, &str)], append: bool) -> bool {
         let known = self.by_call.get(call).copied();
-        let earlier = known
-            .filter(|_| append)
-            .map(|at| self.out.row(self.out.entries[at]).get(Column::UserText))
-            .unwrap_or_default()
-            .to_string();
-        let user_text = Column::UserText as u16;
-        let first = self.out.fields.len() as u32;
-        let mut has_user_text = false;
+        if let Some(at) = known {
+            let earlier = self.user_text.remove(&at);
+            let earlier = earlier.unwrap_or_else(|| self.out.user_text(self.out.entries[at]));
+            if append && !earlier.is_empty() {
+                let new = values.iter().filter(|(column, _)| *column == USER_TEXT);
+                let joined = new.fold(earlier, |text, (_, new)| join_user_text(text, new));
+                self.user_text.insert(at, joined);
+            }
+        }
+        let first = self.out.fields.len();
         for &(column, value) in values {
-            let value = if column == user_text && !earlier.is_empty() {
-                has_user_text = true;
-                join_user_text(&earlier, value)
-            } else {
-                value.to_string()
-            };
-            let value = self.span(&value);
+            let value = self.span(value);
             self.out.fields.push(Field { column, value });
         }
-        if !has_user_text && !earlier.is_empty() {
-            let value = self.span(&earlier);
-            self.out.fields.push(Field {
-                column: user_text,
-                value,
-            });
-        }
-        let fields = Span {
-            start: first,
-            len: (self.out.fields.len() - first as usize) as u16,
-        };
+        let fields = self.fields_from(first);
         if let Some(at) = known {
             self.out.entries[at].fields = fields;
             return true;
@@ -335,7 +336,39 @@ impl Builder {
         false
     }
 
+    fn fields_from(&self, first: usize) -> Span {
+        Span {
+            start: first as u32,
+            len: (self.out.fields.len() - first) as u16,
+        }
+    }
+
+    /// Wstawia złączone teksty na miejsce `UserText` z ostatniego wiersza znaku.
+    fn write_user_texts(&mut self) {
+        for (at, text) in std::mem::take(&mut self.user_text) {
+            let Span { start, len } = self.out.entries[at].fields;
+            let last_row = start as usize..start as usize + usize::from(len);
+            let value = self.span(&text);
+            let mut joined = Some(Field {
+                column: USER_TEXT,
+                value,
+            });
+            let first = self.out.fields.len();
+            for index in last_row {
+                let field = self.out.fields[index];
+                if field.column == USER_TEXT {
+                    self.out.fields.extend(joined.take());
+                } else {
+                    self.out.fields.push(field);
+                }
+            }
+            self.out.fields.extend(joined);
+            self.out.entries[at].fields = self.fields_from(first);
+        }
+    }
+
     fn finish(mut self) -> CallHistory {
+        self.write_user_texts();
         let text = std::mem::take(&mut self.out.text);
         let call = |e: &Entry| &text[e.call.start as usize..][..e.call.len as usize];
         self.out
@@ -350,17 +383,18 @@ impl Builder {
 }
 
 /// `UserText` z kolejnego wiersza dopisany do wcześniejszego, bez powtarzania tego samego.
-fn join_user_text(earlier: &str, new: &str) -> String {
-    let mut joined = earlier.to_string();
-    if !new.is_empty() && !earlier.contains(new) {
-        joined.push(' ');
-        joined.push_str(new);
+fn join_user_text(mut text: String, new: &str) -> String {
+    if !text.contains(new) {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(new);
     }
     // Długość pola mieści się w `u16` także po bardzo wielu powtórzeniach znaku.
-    while joined.len() > usize::from(u16::MAX) {
-        joined.pop();
+    while text.len() > usize::from(u16::MAX) {
+        text.pop();
     }
-    joined
+    text
 }
 
 /// Ustawienia z dyrektyw `!!…!!`, obowiązujące od miejsca ich wystąpienia.

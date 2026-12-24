@@ -1,22 +1,142 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
+use crate::core::call_suggestions::{Best, Fit, Pattern};
+use crate::core::callsign_correction::{LevenshteinQuery, bounded_levenshtein, char_class_mask};
 use std::collections::HashSet;
 use std::io::BufRead;
 
-/// Silnik podpowiadania znaków Super Check Partial (SCP)
-pub struct ScpEngine {
-    callsigns: HashSet<String>,
-    /// Znaki pogrupowane według długości (w znakach), z maskami klas znaków (F-01): korekta
-    /// przegląda tylko kubełki `len - max_distance ..= len + max_distance`.
+/// Znaki pogrupowane według długości, z maskami klas znaków (F-01): przeszukanie czyta głównie
+/// maski, a korekta tylko kubełki `len - max_distance ..= len + max_distance`.
+#[derive(Debug, Default)]
+pub struct CallIndex {
     by_len: Vec<LengthBucket>,
 }
 
 /// Znaki jednej długości: równoległe tablice masek i znaków (szybkie przeglądanie masek).
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct LengthBucket {
     masks: Vec<u64>,
     calls: Vec<Box<str>>,
+}
+
+impl CallIndex {
+    /// Dodaje znak (po `trim` i wielkich literach), którego jeszcze nie ma.
+    pub fn add(&mut self, call: &str) {
+        let len = call.chars().count();
+        if self.by_len.len() <= len {
+            self.by_len.resize_with(len + 1, LengthBucket::default);
+        }
+        let bucket = &mut self.by_len[len];
+        bucket.masks.push(char_class_mask(call));
+        bucket.calls.push(call.into());
+    }
+
+    /// Pamięć danych w bajtach.
+    #[must_use]
+    pub fn memory_bytes(&self) -> usize {
+        let bytes = |bucket: &LengthBucket| {
+            bucket.masks.capacity() * size_of::<u64>()
+                + bucket.calls.capacity() * size_of::<Box<str>>()
+                + bucket.calls.iter().map(|call| call.len()).sum::<usize>()
+        };
+        self.by_len.iter().map(bytes).sum()
+    }
+
+    /// Znaki pasujące do wzoru, w dowolnej kolejności.
+    pub fn matching<'a>(&'a self, pattern: &Pattern, mut found: impl FnMut(Fit, &'a str)) {
+        for bucket in &self.by_len {
+            for (mask, call) in bucket.masks.iter().zip(&bucket.calls) {
+                if pattern.may_fit(*mask)
+                    && let Some(fit) = pattern.fit(call)
+                {
+                    found(fit, call);
+                }
+            }
+        }
+    }
+
+    /// Znaki różniące się od `query` (wielkie litery, co najmniej 3) o `1..=max_distance`
+    /// edycji, po odrzuceniu znaków, których maska klas znaków wyklucza dopasowanie, i z
+    /// odległością liczoną bez alokacji (bitowo-równolegle dla ASCII, wiersze na stosie w
+    /// pozostałych przypadkach).
+    pub fn near<'a>(
+        &'a self,
+        query: &str,
+        max_distance: usize,
+        mut found: impl FnMut(&'a str, usize),
+    ) {
+        if query.len() < 3 {
+            return;
+        }
+        let query_mask = char_class_mask(query);
+        let pattern = LevenshteinQuery::new(query);
+        let query_len = query.chars().count();
+        let first = query_len.saturating_sub(max_distance);
+        let last = query_len.saturating_add(max_distance);
+        let max_lower_bound = u32::try_from(max_distance).unwrap_or(u32::MAX);
+        for bucket in self.by_len.iter().take(last.saturating_add(1)).skip(first) {
+            // Pętla po indeksie: w buildzie bez optymalizacji jest wyraźnie tańsza od iteratora,
+            // a przegląda się tu każdy znak kubełka.
+            let masks = bucket.masks.as_slice();
+            let mut next = 0;
+            while next < masks.len() {
+                let index = next;
+                next += 1;
+                // Ograniczenie z `mask_distance_lower_bound`, liczone w miejscu (bez wywołania).
+                let mask = masks[index];
+                if (query_mask & !mask).count_ones() > max_lower_bound
+                    || (mask & !query_mask).count_ones() > max_lower_bound
+                {
+                    continue;
+                }
+                let call = &bucket.calls[index];
+                if let Some(distance) = distance(pattern.as_ref(), query, call, max_distance) {
+                    found(call, distance);
+                }
+            }
+        }
+    }
+
+    /// Jak [`Self::near`] dla krótkiej listy znaków bez indeksu.
+    pub fn near_in<'a>(
+        calls: impl Iterator<Item = &'a str>,
+        query: &str,
+        max_distance: usize,
+        mut found: impl FnMut(&'a str, usize),
+    ) {
+        if query.len() < 3 {
+            return;
+        }
+        let pattern = LevenshteinQuery::new(query);
+        for call in calls {
+            if let Some(distance) = distance(pattern.as_ref(), query, call, max_distance) {
+                found(call, distance);
+            }
+        }
+    }
+}
+
+/// Odległość od `query` albo `None`, gdy to ten sam znak albo różnica jest większa.
+fn distance(
+    pattern: Option<&LevenshteinQuery>,
+    query: &str,
+    call: &str,
+    max_distance: usize,
+) -> Option<usize> {
+    if call == query {
+        return None;
+    }
+    match pattern {
+        Some(pattern) if call.is_ascii() => pattern.distance_within(call, max_distance),
+        _ => bounded_levenshtein(query, call, max_distance),
+    }
+}
+
+/// Silnik podpowiadania znaków Super Check Partial (SCP)
+pub struct ScpEngine {
+    callsigns: HashSet<String>,
+    index: CallIndex,
 }
 
 impl Default for ScpEngine {
@@ -29,7 +149,7 @@ impl ScpEngine {
     pub fn new() -> Self {
         Self {
             callsigns: HashSet::new(),
-            by_len: Vec::new(),
+            index: CallIndex::default(),
         }
     }
 
@@ -38,15 +158,7 @@ impl ScpEngine {
         if self.callsigns.contains(&clean) {
             return;
         }
-        let len = clean.chars().count();
-        if self.by_len.len() <= len {
-            self.by_len.resize_with(len + 1, LengthBucket::default);
-        }
-        let bucket = &mut self.by_len[len];
-        bucket
-            .masks
-            .push(crate::core::callsign_correction::char_class_mask(&clean));
-        bucket.calls.push(clean.clone().into_boxed_str());
+        self.index.add(&clean);
         self.callsigns.insert(clean);
     }
 
@@ -69,37 +181,18 @@ impl ScpEngine {
         }
     }
 
-    /// Wyszukuje znaki pasujące do wpisanego prefiksu lub fragmentu (Super Check Partial)
+    /// Wyszukuje znaki pasujące do wpisanego prefiksu lub fragmentu (Super Check Partial):
+    /// najpierw zaczynające się od wpisu, potem pozostałe, w każdej grupie alfabetycznie. Znak
+    /// `?` we wpisie zastępuje jeden dowolny znak.
     pub fn search(&self, query: &str, limit: usize) -> Vec<String> {
-        let query_upper = query.trim().to_uppercase();
-        if query_upper.is_empty() {
+        let Some(pattern) = Pattern::new(query) else {
             return Vec::new();
-        }
-
-        let mut prefix_matches: Vec<String> = self
-            .callsigns
-            .iter()
-            .filter(|call| call.starts_with(&query_upper))
-            .cloned()
-            .collect();
-        prefix_matches.sort();
-
-        if prefix_matches.len() >= limit {
-            prefix_matches.truncate(limit);
-            return prefix_matches;
-        }
-
-        let mut contains_matches: Vec<String> = self
-            .callsigns
-            .iter()
-            .filter(|call| !call.starts_with(&query_upper) && call.contains(&query_upper))
-            .cloned()
-            .collect();
-        contains_matches.sort();
-
-        let needed = limit - prefix_matches.len();
-        prefix_matches.extend(contains_matches.into_iter().take(needed));
-        prefix_matches
+        };
+        let mut best = Best::new(limit);
+        self.index
+            .matching(&pattern, |fit, call| best.offer(fit, call, |_| ()));
+        let found = best.into_vec().into_iter();
+        found.map(|(_, (), call)| call.to_string()).collect()
     }
 
     /// Wszystkie znaki w bazie (do lokalnego dopasowania rozmytego).
@@ -108,6 +201,16 @@ impl ScpEngine {
             .iter()
             .map(std::string::String::as_str)
             .collect()
+    }
+
+    #[must_use]
+    pub fn contains(&self, call: &str) -> bool {
+        self.callsigns.contains(call)
+    }
+
+    #[must_use]
+    pub const fn index(&self) -> &CallIndex {
+        &self.index
     }
 
     pub fn len(&self) -> usize {
@@ -121,14 +224,11 @@ impl ScpEngine {
     /// Czyści bazę znaków (wykorzystywane przy pełnej odbudowie stanu pochodnego z SQLite).
     pub fn clear(&mut self) {
         self.callsigns.clear();
-        self.by_len.clear();
+        self.index = CallIndex::default();
     }
 
     /// Poprawki znaku z bazy SCP (F-01): ten sam wynik co
-    /// [`crate::core::callsign_correction::suggest_corrections`] dla wszystkich znaków
-    /// silnika, ale tylko z kubełków długości `len ± max_distance`, po odrzuceniu znaków,
-    /// których maska klas znaków wyklucza dopasowanie, i z odległością liczoną bez alokacji
-    /// (bitowo-równolegle dla ASCII, wiersze na stosie w pozostałych przypadkach).
+    /// [`crate::core::callsign_correction::suggest_corrections`] dla wszystkich znaków silnika.
     #[must_use]
     pub fn suggest_corrections(
         &self,
@@ -136,51 +236,17 @@ impl ScpEngine {
         max_distance: usize,
         limit: usize,
     ) -> Vec<(String, usize)> {
-        use crate::core::callsign_correction::{
-            LevenshteinQuery, bounded_levenshtein, char_class_mask,
-        };
         let query = input.trim().to_uppercase();
-        let mut results: Vec<(String, usize)> = Vec::new();
-        if query.len() < 3 {
-            return results;
-        }
-        let query_mask = char_class_mask(&query);
-        let pattern = LevenshteinQuery::new(&query);
-        let query_len = query.chars().count();
-        let first = query_len.saturating_sub(max_distance);
-        let last = query_len.saturating_add(max_distance);
-        let max_lower_bound = u32::try_from(max_distance).unwrap_or(u32::MAX);
-        for bucket in self.by_len.iter().take(last.saturating_add(1)).skip(first) {
-            // Pętla po indeksie: w buildzie bez optymalizacji jest wyraźnie tańsza od iteratora,
-            // a przegląda się tu każdy znak kubełka.
-            let masks = bucket.masks.as_slice();
-            let mut next = 0;
-            while next < masks.len() {
-                let index = next;
-                next += 1;
-                // Ograniczenie z `mask_distance_lower_bound`, liczone w miejscu (bez wywołania).
-                let mask = masks[index];
-                if (query_mask & !mask).count_ones() > max_lower_bound
-                    || (mask & !query_mask).count_ones() > max_lower_bound
-                {
-                    continue;
-                }
-                let call = &bucket.calls[index];
-                if call.as_ref() == query {
-                    continue;
-                }
-                let distance = match &pattern {
-                    Some(pattern) if call.is_ascii() => pattern.distance_within(call, max_distance),
-                    _ => bounded_levenshtein(&query, call, max_distance),
-                };
-                if let Some(distance) = distance {
-                    results.push((call.to_string(), distance));
-                }
-            }
-        }
-        results.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let mut results: Vec<(&str, usize)> = Vec::new();
+        self.index.near(&query, max_distance, |call, distance| {
+            results.push((call, distance));
+        });
+        results.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
         results.truncate(limit);
+        let results = results.into_iter();
         results
+            .map(|(call, distance)| (call.to_string(), distance))
+            .collect()
     }
 }
 
@@ -332,5 +398,52 @@ mod tests {
         );
         engine.load_from_reader(std::io::Cursor::new("# comment\nSP6INA\n"));
         assert_eq!(engine.suggest_corrections("SP6INB", 2, 4).len(), 1);
+    }
+    /// Dawne wyszukiwanie: pełne przejrzenie, sortowanie i kopiowanie wszystkich dopasowań.
+    fn full_search(calls: &[&str], query: &str, limit: usize) -> Vec<String> {
+        let query = query.trim().to_uppercase();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let (mut start, mut inside): (Vec<&str>, Vec<&str>) = calls
+            .iter()
+            .filter(|call| call.contains(&query))
+            .partition(|call| call.starts_with(&query));
+        start.sort_unstable();
+        inside.sort_unstable();
+        let found = start.into_iter().chain(inside).take(limit);
+        found.map(ToString::to_string).collect()
+    }
+
+    /// `v1.6.0` #2: wyszukiwanie bez sortowania całej bazy daje te same znaki w tej samej
+    /// kolejności.
+    #[test]
+    fn v160_2a_the_search_matches_the_full_scan() {
+        let mut engine = synthetic_master_scp(5_000);
+        engine.insert("SP6ŁÓDŹ");
+        let calls = engine.candidates();
+        let mut sorted = calls.clone();
+        sorted.sort_unstable();
+        let mut rng = Rng(0x5C9);
+        let mut found = 0;
+        for round in 0..600 {
+            let call: Vec<char> = sorted[rng.below(sorted.len())].chars().collect();
+            let from = if round % 2 == 0 {
+                0
+            } else {
+                rng.below(call.len())
+            };
+            let to = from + 1 + rng.below(call.len() - from);
+            let query: String = call[from..to].iter().collect();
+            for limit in [0, 1, 6, 50] {
+                let expected = full_search(&calls, &query, limit);
+                assert_eq!(engine.search(&query, limit), expected, "{query:?} {limit}");
+                found += expected.len();
+            }
+        }
+        assert!(found > 5_000, "{found}");
+        for query in ["", "  ", "łódź", " sp6 ", "ZZZZZZ", "/P"] {
+            assert_eq!(engine.search(query, 6), full_search(&calls, query, 6));
+        }
     }
 }

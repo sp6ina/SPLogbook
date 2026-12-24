@@ -222,6 +222,7 @@ fn the_exchange_finds_the_call() {
     assert_eq!(find(&rtty, "599 5 CT", ""), strings(&["K1ABC", "K3XYZ"]));
     assert_eq!(find(&rtty, "05 ct", ""), strings(&["K1ABC", "K3XYZ"]));
     assert_eq!(find(&rtty, "599 5 CT", "1AB"), strings(&["K1ABC"]));
+    assert_eq!(find(&rtty, "599 5 CT", "K?XY"), strings(&["K3XYZ"]));
     assert_eq!(find(&rtty, "5NN TE CT", ""), strings(&["K1ABC", "K3XYZ"]));
     // Jedna dana to za mało, ale z fragmentem znaku już wystarcza.
     assert_eq!(find(&rtty, "599 5", ""), None);

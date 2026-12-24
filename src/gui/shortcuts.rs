@@ -48,6 +48,8 @@ pub enum AppAction {
     SaveQso,
     /// Częstotliwość z pola znaku jako nadawanie w splicie (`v1.6.0`, polecenia pola znaku).
     EntrySplit,
+    /// Najlepsza podpowiedź stacji do pola znaku (`v1.6.0`).
+    BestSuggestion,
     WipeQso,
     LookupQrz,
     RefreshLog,
@@ -960,6 +962,26 @@ impl ShortcutRegistry {
             )
             .blocked_when_modal(),
         );
+        // `Alt+Y` nie jest wolne: na macOS `Option+Y` wpisuje do pola znak `¥`.
+        for context in [
+            ShortcutContext::MainQsoEntry,
+            ShortcutContext::ContestQsoEntry,
+        ] {
+            self.register(
+                ShortcutBinding::new(
+                    AppAction::BestSuggestion,
+                    KeyboardShortcut::new(ctrl, Key::G),
+                    context,
+                    11,
+                    ConflictPolicy::AllowInTextEditing,
+                    RepeatPolicy::SingleTrigger,
+                    "Ctrl+G",
+                    "Insert the best callsign suggestion",
+                )
+                .with_exact_modifiers()
+                .blocked_when_modal(),
+            );
+        }
         // Polecenia pola znaku: `Ctrl+Enter` stroi tylko VFO nadawczy, niczego nie nadaje.
         for context in [
             ShortcutContext::MainQsoEntry,
@@ -1082,6 +1104,7 @@ impl AppAction {
             | Self::ExportCsv => HelpSection::Logging,
             Self::SendSpot
             | Self::EntrySplit
+            | Self::BestSuggestion
             | Self::PttOn
             | Self::PttOff
             | Self::ToggleVoiceKeyer

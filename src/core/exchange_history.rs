@@ -6,6 +6,7 @@
 //! miejsca przy innym znaku tej samej stacji (`/P`) są tylko podpowiedzią.
 
 use crate::core::call_history::{CallHistory, Column, NewRow, Row};
+use crate::core::call_suggestions::Pattern;
 use crate::core::contest_multipliers::normalize_us_ve_mult;
 use crate::core::exchange::{ExchangeField, fits, read_fields, read_token};
 use crate::core::qso::QsoRecord;
@@ -270,9 +271,10 @@ pub fn reverse_search(
     fragment: &str,
     limit: usize,
 ) -> Vec<Match> {
+    let pattern = Pattern::new(fragment);
     history
         .rows()
-        .filter(|row| row.call().contains(fragment.trim()))
+        .filter(|row| pattern.as_ref().is_none_or(|p| p.fit(row.call()).is_some()))
         .filter_map(|row| {
             let mut free = from_row(fields, row);
             let mut values = Vec::new();

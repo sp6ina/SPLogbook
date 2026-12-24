@@ -2,13 +2,16 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 use crate::core::awards::{PolishDistrictInfo, QsoAwardStatus};
+use crate::core::call_suggestions::Suggestion;
 use crate::core::callbook::CallbookData;
 use crate::core::clubs::ClubAffiliation;
 use crate::core::prefix::PrefixInfo;
 use crate::core::propagation::PropagationForecast;
 use crate::core::qso::{QsoRecord, station_mode};
 use crate::core::reference::tables::QslManagerRecord;
+use crate::core::spot_need::SpotConfirmation;
 use crate::core::station::AppConfig;
+use crate::core::worked_grid::WorkedGrid;
 use std::time::Instant;
 
 /// Własne referencje stacji logującej — kontekst aktywacji (F-19).
@@ -99,10 +102,51 @@ pub enum Autofill {
     Refresh,
 }
 
+/// Podpowiedzi stacji do wpisu w polu znaku.
+#[derive(Debug, Clone, Default)]
+pub struct CallSuggestions {
+    pub list: Vec<Suggestion>,
+    /// Pasmo, na którym szukano spotów.
+    pub band: String,
+}
+
+impl std::ops::Deref for CallSuggestions {
+    type Target = [Suggestion];
+
+    fn deref(&self) -> &[Suggestion] {
+        &self.list
+    }
+}
+
+/// Wszystko, od czego zależy siatka „zrobione”.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkedGridKey {
+    pub call: String,
+    pub band: String,
+    pub mode: String,
+    pub journal: String,
+    pub confirmation: SpotConfirmation,
+    pub journal_version: u64,
+    /// `None` poza zawodami.
+    pub contest_version: Option<u64>,
+    pub qsos: usize,
+}
+
+/// Siatka „zrobione” dla znaku w polu, liczona tylko po zmianie klucza.
+#[derive(Debug, Clone, Default)]
+pub struct WorkedPanel {
+    pub key: Option<WorkedGridKey>,
+    pub grid: WorkedGrid,
+    /// Komórka (wiersz, kolumna), do której prowadzi `Tab`.
+    pub focused: (usize, usize),
+    /// Strzałka przeniosła fokus do `focused`.
+    pub focus_moved: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct QsoEntryState {
     pub callsign: String,
-    pub callsign_corrections: Vec<(String, usize)>,
+    pub suggestions: CallSuggestions,
     pub band: String,
     pub mode: String,
     pub rst_sent: String,
@@ -123,7 +167,7 @@ pub struct QsoEntryState {
     pub my_refs: MyAwardRefs,
     pub qsl_manager: String,
     pub active_qsl_manager_record: Option<QslManagerRecord>,
-    pub scp_suggestions: Vec<String>,
+    pub worked: WorkedPanel,
     pub active_prefix_info: Option<PrefixInfo>,
     pub active_polish_district: Option<PolishDistrictInfo>,
     pub active_award_status: Option<QsoAwardStatus>,
@@ -141,7 +185,7 @@ impl Default for QsoEntryState {
     fn default() -> Self {
         Self {
             callsign: String::new(),
-            callsign_corrections: Vec::new(),
+            suggestions: CallSuggestions::default(),
             band: "20m".to_string(),
             mode: "CW".to_string(),
             rst_sent: "599".to_string(),
@@ -159,7 +203,7 @@ impl Default for QsoEntryState {
             my_refs: MyAwardRefs::default(),
             qsl_manager: String::new(),
             active_qsl_manager_record: None,
-            scp_suggestions: Vec::new(),
+            worked: WorkedPanel::default(),
             active_prefix_info: None,
             active_polish_district: None,
             active_award_status: None,
@@ -222,6 +266,16 @@ impl QsoEntryState {
         self.lookup.autofilled.callsign = callsign.to_string();
     }
 
+    /// Usuwa wszystko, co wynikało z kraju poprzedniego znaku.
+    pub fn forget_country(&mut self) {
+        self.active_prefix_info = None;
+        self.active_polish_district = None;
+        self.active_award_status = None;
+        self.active_distance_km = 0.0;
+        self.active_bearing_deg = 0.0;
+        self.active_propagation = None;
+    }
+
     /// Wpisuje dane stacji `callsign` do pól formularza i zapamiętuje je jako wpisane przez
     /// program (`F-MED-10`).
     ///
@@ -264,7 +318,7 @@ impl QsoEntryState {
     /// ich nie zmieni. Referencje korespondenta są per-QSO i są czyszczone.
     pub fn clear(&mut self) {
         self.callsign.clear();
-        self.callsign_corrections.clear();
+        self.suggestions.list.clear();
         self.exchange.clear();
         self.name.clear();
         self.qth.clear();
@@ -277,7 +331,7 @@ impl QsoEntryState {
         self.pota.clear();
         self.qsl_manager.clear();
         self.active_qsl_manager_record = None;
-        self.scp_suggestions.clear();
+        self.worked = WorkedPanel::default();
         self.active_prefix_info = None;
         self.active_polish_district = None;
         self.active_award_status = None;
@@ -320,8 +374,8 @@ mod tests {
         assert_eq!(state.my_refs, MyAwardRefs::default());
         assert_eq!(state.qsl_manager, "");
         assert!(state.active_qsl_manager_record.is_none());
-        assert_eq!(state.scp_suggestions.len(), 0);
-        assert_eq!(state.callsign_corrections.len(), 0);
+        assert_eq!(state.suggestions.len(), 0);
+        assert_eq!(state.worked.grid.rows.len(), 0);
         assert!(state.active_prefix_info.is_none());
         assert!(state.active_polish_district.is_none());
         assert!(state.active_award_status.is_none());

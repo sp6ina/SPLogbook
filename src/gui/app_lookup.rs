@@ -7,6 +7,7 @@ use crate::cat::tune::{SplitRequest, TuneRequest};
 use crate::cluster::spot_info::{self, SplitHint};
 use crate::cluster::telnet::DxSpot;
 use crate::core::awards::AwardsEngine;
+use crate::core::call_suggestions::is_pattern;
 use crate::core::geo::{calculate_bearing_deg, calculate_distance_km, locator_to_coordinates};
 use crate::gui::state::entry::{Autofill, CorrespondentFields};
 
@@ -49,43 +50,24 @@ impl SpLogApp {
         self.forget_history_of_other_call(&clean);
         self.gui.dialogs.photo_viewer_dialog.follow_callsign(&clean);
         self.entry.lookup.command_done.clear();
-        // Polecenie albo liczba to nie znak: bez SCP, poprawek i zapytań do internetu.
-        if clean.is_empty() || crate::core::entry_command::is_not_a_callsign(&clean) {
+        // Polecenie albo liczba to nie znak: bez podpowiedzi i zapytań do internetu. Wzór z `?`
+        // ma tylko podpowiedzi.
+        let pattern = is_pattern(&clean);
+        if clean.is_empty() || pattern || crate::core::entry_command::is_not_a_callsign(&clean) {
             self.entry.lookup.debounce_until = None;
             self.entry.active_qsl_manager_record = None;
-            self.entry.scp_suggestions.clear();
-            self.entry.callsign_corrections.clear();
-            self.entry.active_prefix_info = None;
-            self.entry.active_polish_district = None;
-            self.entry.active_award_status = None;
-            self.entry.active_distance_km = 0.0;
-            self.entry.active_bearing_deg = 0.0;
-            self.entry.active_propagation = None;
+            self.entry.suggestions.list.clear();
+            self.entry.forget_country();
             self.entry.active_clubs.clear();
             self.entry.past_qsos_for_active_call.clear();
+            if pattern {
+                self.refresh_call_suggestions(&clean);
+            }
             return;
         }
 
-        // 1. Podpowiedzi SCP
-        {
-            let scp = self
-                .services
-                .scp_engine
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.entry.scp_suggestions = scp.search(&clean, 6);
-        }
-
-        // 1b. Lokalna korekta rozmyta (fuzzy) błędnie wpisanego/odebranego znaku — z indeksu
-        //     długości silnika SCP, bez kopiowania listy znaków (F-01).
-        {
-            let scp = self
-                .services
-                .scp_engine
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.entry.callsign_corrections = scp.suggest_corrections(&clean, 2, 4);
-        }
+        // 1. Podpowiedzi stacji: spoty, Call History, dziennik i MASTER.SCP
+        self.refresh_call_suggestions(&clean);
 
         // 2. Kluby krótkofalarskie (SP-OTC, PGA, SKCC, CWOPS, FOC)
         self.entry.active_clubs = crate::core::clubs::ClubRegistry::check(&clean);
@@ -146,6 +128,9 @@ impl SpLogApp {
             ));
 
             self.entry.active_prefix_info = Some(info);
+        } else {
+            self.entry.forget_country();
+            self.recalculate_distance_from_grid();
         }
 
         // 3. Poprzednie łączności z tą stacją — interner znaków `LogIndex` (F-01): nieznany znak
@@ -236,7 +221,10 @@ impl SpLogApp {
 
     pub fn lookup_active_callsign_online(&mut self) {
         let call = self.entry.callsign.trim().to_uppercase();
-        if call.is_empty() || crate::core::entry_command::is_not_a_callsign(&call) {
+        if call.is_empty()
+            || is_pattern(&call)
+            || crate::core::entry_command::is_not_a_callsign(&call)
+        {
             return;
         }
 

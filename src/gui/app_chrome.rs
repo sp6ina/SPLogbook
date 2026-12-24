@@ -60,6 +60,7 @@ fn shortcut_description_key(action: crate::gui::shortcuts::AppAction) -> crate::
         AppAction::ToggleShortcutsHelp => key::SHORTCUTS_SHORTCUTS_HELP,
         AppAction::SaveQso => key::SHORTCUTS_SAVE_QSO,
         AppAction::EntrySplit => key::SHORTCUTS_ENTRY_SPLIT,
+        AppAction::BestSuggestion => key::SHORTCUTS_BEST_SUGGESTION,
         AppAction::WipeQso => key::SHORTCUTS_WIPE_FORM,
         AppAction::LookupQrz => key::SHORTCUTS_CALLBOOK_LOOKUP,
         AppAction::RefreshLog => key::SHORTCUTS_REFRESH_LOG,

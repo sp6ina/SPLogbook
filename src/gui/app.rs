@@ -720,6 +720,8 @@ mod app_async;
 mod app_backup;
 #[path = "app_call_history.rs"]
 mod app_call_history;
+#[path = "app_call_panel.rs"]
+mod app_call_panel;
 #[path = "app_cat.rs"]
 mod app_cat;
 #[path = "app_config.rs"]

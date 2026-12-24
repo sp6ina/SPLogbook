@@ -168,8 +168,27 @@ impl SpLogApp {
             }
         }
         self.drain_log_deltas();
+        self.refresh_qsos_of_entered_station();
         self.refresh_log_view();
         self.poll_needed_snapshot();
+    }
+
+    /// QSO ze stacją z pola znaku, gdy dziennik wczytał się po jej wpisaniu albo jej QSO doszło
+    /// inną drogą (LAN, WSJT-X, import) lub zniknęło.
+    fn refresh_qsos_of_entered_station(&mut self) {
+        let stamp = self.log.index_stamp;
+        if std::mem::replace(&mut self.log.entry_stamp, stamp) == stamp {
+            return;
+        }
+        let call = self.entry.callsign.trim().to_uppercase();
+        let Some(index) = self.log.index.as_ref().filter(|_| !call.is_empty()) else {
+            return;
+        };
+        let calls = &index.interners().call;
+        let count = calls.lookup(&call).map_or(0, |id| calls.count(id));
+        if self.entry.past_qsos_for_active_call.len() != count as usize {
+            self.entry.past_qsos_for_active_call = self.previous_qsos(&call);
+        }
     }
 
     fn apply_load_event(&mut self, event: LoadEvent) {

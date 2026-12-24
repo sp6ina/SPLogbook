@@ -23,10 +23,10 @@ pub(super) enum Place {
     Contest,
 }
 
-const PLACES: [Place; 4] = [Place::Form, Place::Hud, Place::HudBar, Place::Contest];
+pub(super) const PLACES: [Place; 4] = [Place::Form, Place::Hud, Place::HudBar, Place::Contest];
 
 impl Place {
-    fn callsign(self) -> egui::Id {
+    pub(super) fn callsign(self) -> egui::Id {
         egui::Id::new(if self == Self::Contest {
             "contest_entry_callsign"
         } else {
@@ -258,10 +258,11 @@ async fn v160_2a_a_refused_command_keeps_the_text_and_the_radio() {
 /// Podczas nadawania polecenia radia są odrzucane, a radio nie dostaje niczego.
 #[tokio::test]
 async fn v160_2a_radio_commands_wait_until_the_transmission_ends() {
+    let transmitting = true;
     for place in PLACES {
         for command in ["14030", "+2", "SSB", "40M", "UP 2", "SPLIT", "NOSPLIT"] {
             let mut desk = Desk::new(place).await;
-            desk.app.cat.ptt_active = true;
+            desk.app.cat.ptt_active = transmitting;
             desk.enter(command);
             assert_eq!(desk.app.entry.callsign, command, "{place:?}");
             assert_eq!(
@@ -445,8 +446,7 @@ async fn v160_2a_typing_a_command_has_no_side_effects() {
         desk.app.entry.callsign = text.to_string();
         desk.app.on_callsign_changed();
         let entry = &desk.app.entry;
-        assert!(entry.scp_suggestions.is_empty(), "{text}");
-        assert!(entry.callsign_corrections.is_empty(), "{text}");
+        assert!(entry.suggestions.is_empty(), "{text}");
         assert!(entry.lookup.debounce_until.is_none(), "{text}");
         assert!(entry.active_prefix_info.is_none(), "{text}");
         assert!(entry.past_qsos_for_active_call.is_empty(), "{text}");

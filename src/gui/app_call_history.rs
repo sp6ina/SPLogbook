@@ -191,15 +191,14 @@ impl SpLogApp {
                         Vec::new()
                     });
                 let own = rows_from_log(&fields, &key.contest_id, &qsos);
-                let mut data = HistoryData {
-                    own: call_history::from_rows(&own),
-                    file: CallHistory::default(),
-                };
+                let own = call_history::from_rows(&own);
+                let mut file = CallHistory::default();
                 let report = path.map(|path| {
-                    let (file, report) = read_file(&path, progress)?;
-                    data.file = file;
+                    let (rows, report) = read_file(&path, progress)?;
+                    file = rows;
                     Ok(report)
                 });
+                let data = HistoryData::new(own, file);
                 Loaded { key, data, report }
             });
     }
