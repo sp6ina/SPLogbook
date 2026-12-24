@@ -319,9 +319,11 @@ mod process {
     mod tests {
         use super::*;
 
-        /// „Program nagrywający”: kończy plik dopiero po `SIGINT`, jak `arecord`.
-        const RECORDER: &str = r#"rm -f "$0"; printf 'RIFF' > "$0"
+        /// „Program nagrywający”: kończy plik dopiero po `SIGINT`, jak `arecord`. Test wysyła
+        /// `SIGINT`, gdy zobaczy `RIFF`, więc `trap` musi być ustawiony wcześniej.
+        const RECORDER: &str = r#"rm -f "$0"
             trap 'printf "%060d" 7 >> "$0"; exit 1' INT
+            printf 'RIFF' > "$0"
             while :; do sleep 0.02; done"#;
 
         fn entries(dir: &Path) -> Vec<PathBuf> {
