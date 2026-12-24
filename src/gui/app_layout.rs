@@ -619,6 +619,7 @@ impl SpLogApp {
         crate::gui::history_window::render_history_window(self, ctx);
         crate::gui::bulk_window::render_bulk_edit(self, ctx);
         crate::gui::history_window::render_conflict_window(self, ctx);
+        crate::gui::history_window::render_large_question(self, ctx);
         self.poll_return_focus();
         render_column_settings(self, ctx);
         render_statistics_window(self, ctx);

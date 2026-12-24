@@ -13,11 +13,10 @@ use crate::core::database::history::{
 };
 use crate::core::database::{ChangeOrigin, DbError, LogDatabase, QsoChange};
 use crate::core::i18n::{Language, Msg, key, tr};
-use crate::core::ingest::IngestError;
 use crate::core::qso_change::{OnConflict, value_text};
 use crate::gui::app::app_log_grid::ChangeResult;
 use crate::gui::state::history::{
-    HistoryEntry, HistoryLine, HistoryRequest, HistoryView, LARGE_DELETE_COPIES, LoadedStack,
+    HistoryEntry, HistoryLine, HistoryRequest, HistoryView, LargeDelete, LargeStep, LoadedStack,
     LogChange, PendingChange, ReadError,
 };
 use std::collections::HashSet;
@@ -183,12 +182,19 @@ pub fn reverse_label(app: &SpLogApp, undo: bool) -> String {
     }
 }
 
-fn refusal_message(refusal: &Refusal, lang: Language) -> Msg {
+pub(super) fn refusal_message(refusal: &Refusal, lang: Language) -> Msg {
     match refusal {
         Refusal::Missing => Msg::new(key::HISTORY_REFUSED_MISSING),
         Refusal::AlreadyInLog { callsign } => {
             Msg::new(key::HISTORY_REFUSED_IN_LOG).arg("call", callsign)
         }
+        Refusal::SomeInLog { count, total } if count == total => {
+            Msg::new(key::LARGE_UNDO_ALL_IN_LOG).arg("total", total)
+        }
+        Refusal::SomeInLog { count, total } => Msg::new(key::LARGE_UNDO_IN_LOG)
+            .arg("count", count)
+            .arg("total", total)
+            .arg("rest", total - count),
         Refusal::NoJournal => Msg::new(key::HISTORY_REFUSED_NO_JOURNAL),
         Refusal::NoVersions => Msg::new(key::HISTORY_REFUSED_NO_VERSIONS),
         Refusal::TooMany { limit } => Msg::new(key::HISTORY_REFUSED_TOO_MANY).arg("limit", limit),
@@ -260,9 +266,11 @@ impl SpLogApp {
         }
     }
 
+    /// Duże usunięcia, które można odwrócić z kopii; pominiętych nie ma na stosie.
     fn copied_deletes(&self) -> HashSet<i64> {
-        let copies = &self.log_view.history.copies;
-        copies.iter().map(|(target, _)| *target).collect()
+        let copies = self.log_view.history.copies.iter();
+        let usable = copies.filter(|copy| !copy.skipped);
+        usable.map(|copy| copy.target).collect()
     }
 
     /// Czyta stos od nowa na polecenie operatora (cofnięcie, zapis), nie w klatce.
@@ -291,14 +299,20 @@ impl SpLogApp {
     }
 
     /// Dopisuje wykonane działanie do stosu; `copies` to QSO z usunięcia bez wersji w historii.
-    fn note_action(&mut self, done: &ActionDone, copies: Option<Vec<QsoRecord>>) {
-        let history = &mut self.log_view.history;
-        if let Some(copies) = copies {
-            if history.copies.len() >= LARGE_DELETE_COPIES {
-                history.copies.pop_front();
-            }
-            history.copies.push_back((done.span.action_id, copies));
+    pub(super) fn note_action(&mut self, done: &ActionDone, copies: Option<Vec<QsoRecord>>) {
+        if let Some(records) = copies {
+            let now = jiff::Timestamp::now();
+            let copy = LargeDelete {
+                target: done.span.action_id,
+                journal_id: self.active_journal.id.clone(),
+                time: now.strftime("%Y-%m-%d %H:%M:%S").to_string(),
+                moved: records.iter().filter_map(|qso| qso.id).collect(),
+                records,
+                skipped: false,
+            };
+            self.log_view.history.keep_copy(copy);
         }
+        let history = &mut self.log_view.history;
         let Some(loaded) = history.loaded.as_mut() else {
             self.read_history_stack();
             return;
@@ -308,7 +322,7 @@ impl SpLogApp {
     }
 
     /// Opisuje najbliższe cofnięcie i ponowienie (dwa odczyty po kluczu).
-    fn refresh_history_hints(&mut self) {
+    pub(super) fn refresh_history_hints(&mut self) {
         let copied = self.copied_deletes();
         let history = &mut self.log_view.history;
         let Some(loaded) = history.loaded.as_mut() else {
@@ -321,12 +335,6 @@ impl SpLogApp {
             loaded.stack.undo.last().copied(),
             loaded.stack.redo.last().copied(),
         );
-        let used: HashSet<i64> = [&loaded.stack.undo, &loaded.stack.redo]
-            .into_iter()
-            .flatten()
-            .map(|entry| entry.target)
-            .collect();
-        history.copies.retain(|(target, _)| used.contains(target));
         let described = self.services.db.read_blocking(move |db| {
             let describe = |entry: Option<StackEntry>, undo| match entry {
                 Some(entry) => db.describe_action(entry, undo),
@@ -372,7 +380,16 @@ impl SpLogApp {
             }));
             return;
         };
-        self.run_change(LogChange::Reverse { entry, undo }, OnConflict::Ask);
+        if entry.detailed {
+            self.run_change(LogChange::Reverse { entry, undo }, OnConflict::Ask);
+        } else {
+            let step = if undo {
+                LargeStep::Undo
+            } else {
+                LargeStep::Redo
+            };
+            self.change_large_delete(entry.target, step, false);
+        }
     }
 
     /// Wykonuje zmianę dziennika. `true`, gdy dziennik ma już jej wynik; `false` po odmowie,
@@ -400,10 +417,9 @@ impl SpLogApp {
             LogChange::Edit { records, origin } => {
                 ingestor.edit_records(&journal, records.clone(), on_conflict, *origin)
             }
-            LogChange::Reverse { entry, undo } if entry.detailed => {
+            LogChange::Reverse { entry, undo } => {
                 ingestor.reverse_action(&journal, *entry, *undo, on_conflict)
             }
-            LogChange::Reverse { entry, undo } => self.reverse_large_delete(*entry, *undo),
             LogChange::Version { seq, after } => ingestor.restore_version(&journal, *seq, *after),
         };
         let lang = self.gui.appearance.language;
@@ -449,27 +465,6 @@ impl SpLogApp {
         }
     }
 
-    fn reverse_large_delete(
-        &self,
-        entry: StackEntry,
-        undo: bool,
-    ) -> Result<ChangeOutcome, IngestError> {
-        let copies = &self.log_view.history.copies;
-        let Some((_, records)) = copies.iter().find(|(target, _)| *target == entry.target) else {
-            return Ok(ChangeOutcome::Refused(Refusal::NoVersions));
-        };
-        let (journal, target) = (self.active_journal.id.clone(), entry.target);
-        let db = &self.services.db;
-        let outcome = if undo {
-            let records = records.clone();
-            db.write_blocking(move |db| db.undo_large_delete(&journal, target, &records))
-        } else {
-            let ids: Vec<i64> = records.iter().filter_map(|qso| qso.id).collect();
-            db.write_blocking(move |db| db.repeat_large_delete(&journal, target, &ids))
-        };
-        outcome.map_err(IngestError::Storage)
-    }
-
     /// Widok, zdarzenia, stos i komunikat po wykonanej zmianie.
     fn finish_change(&mut self, change: &LogChange, done: &ActionDone) {
         let lang = self.gui.appearance.language;
@@ -488,17 +483,7 @@ impl SpLogApp {
                 Msg::new(key::HISTORY_VERSION_RESTORED).arg("call", call)
             }
         };
-        let mut ids: Vec<i64> = done.changes.iter().filter_map(QsoChange::id).collect();
-        if let LogChange::Reverse { entry, .. } = change
-            && !done.detailed
-        {
-            let copies = self.log_view.history.copies.iter();
-            let mut copies = copies.filter(|(target, _)| *target == entry.target);
-            ids = copies
-                .next()
-                .map(|(_, records)| records.iter().filter_map(|qso| qso.id).collect())
-                .unwrap_or_default();
-        }
+        let ids: Vec<i64> = done.changes.iter().filter_map(QsoChange::id).collect();
         let after: Vec<QsoRecord> = done
             .changes
             .iter()

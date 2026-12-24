@@ -71,6 +71,7 @@ fn draw(app: &mut SpLogApp, ui: &mut egui::Ui) {
     crate::gui::logbook_table::render_edit_qso_dialog(app, ui.ctx());
     crate::gui::history_window::render_history_window(app, ui.ctx());
     crate::gui::history_window::render_conflict_window(app, ui.ctx());
+    crate::gui::history_window::render_large_question(app, ui.ctx());
 }
 
 /// Duży ekran, żeby całe okna były widoczne.
@@ -87,7 +88,7 @@ fn frame(ctx: &egui::Context, app: &mut SpLogApp, events: Vec<egui::Event>) -> A
     A11yTree::from_update(&output.platform_output.accesskit_update.unwrap())
 }
 
-fn shown(ctx: &egui::Context, app: &mut SpLogApp) -> A11yTree {
+pub(super) fn shown(ctx: &egui::Context, app: &mut SpLogApp) -> A11yTree {
     for _ in 0..3 {
         settle(app);
         let _ = frame(ctx, app, Vec::new());
@@ -96,13 +97,13 @@ fn shown(ctx: &egui::Context, app: &mut SpLogApp) -> A11yTree {
     frame(ctx, app, Vec::new())
 }
 
-fn click(ctx: &egui::Context, app: &mut SpLogApp, name: &str) {
+pub(super) fn click(ctx: &egui::Context, app: &mut SpLogApp, name: &str) {
     let events = shown(ctx, app).click_events(name);
     let _ = frame(ctx, app, events);
     settle(app);
 }
 
-fn press(ctx: &egui::Context, app: &mut SpLogApp, key: Key, modifiers: Modifiers) {
+pub(super) fn press(ctx: &egui::Context, app: &mut SpLogApp, key: Key, modifiers: Modifiers) {
     let _ = frame(ctx, app, s17g_key_tap(key, modifiers));
     settle(app);
 }

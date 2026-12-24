@@ -12497,7 +12497,8 @@ fn b_09_bulk_delete_skips_the_synchronous_path_and_keeps_extras_for_undo() {
         "JournalReset reloads in the background: {} touched ids",
         app.log.touched.len()
     );
-    let (_, qsos) = app.log_view.history.copies.front().expect("undo copy");
+    let copy = app.log_view.history.copies.front().expect("undo copy");
+    let qsos = &copy.records;
     assert_eq!(qsos.len(), BATCH_DELTA_LIMIT + 6);
     let kept = qsos.iter().find(|q| q.callsign == "SP1EXT").unwrap();
     assert_eq!(
@@ -15217,6 +15218,8 @@ mod cut_numbers;
 mod entry_commands;
 #[path = "app_entry_data_tests.rs"]
 mod entry_data;
+#[path = "app_large_delete_tests.rs"]
+mod large_delete;
 #[path = "app_log_grid_tests.rs"]
 mod log_grid;
 #[path = "app_palette_tests.rs"]

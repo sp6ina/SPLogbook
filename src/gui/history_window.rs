@@ -10,12 +10,14 @@ use crate::core::qso_change::{FieldChange, OnConflict};
 use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
 use crate::gui::app::app_history::{field_name, shown_value};
-use crate::gui::state::history::{HistoryEntry, HistoryLine, LogChange};
+use crate::gui::app::app_large_delete::LargeAnswer;
+use crate::gui::state::history::{HistoryEntry, HistoryLine, HistoryState, LargeStep, LogChange};
 use crate::gui::theme::ThemeExt;
 use eframe::egui;
 
 const WINDOW_ID: &str = "change_history_window";
 const CONFLICT_ID: &str = "change_conflict_window";
+const LARGE_ID: &str = "large_undo_window";
 /// Ile QSO ze sprzecznymi polami pokazać; reszta jest policzona.
 const SHOWN_CONFLICTS: usize = 20;
 
@@ -87,7 +89,7 @@ pub fn render_history_window(app: &mut SpLogApp, ctx: &egui::Context) {
 
 fn render_history(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
     let palette = ui.palette();
-    let window = &mut app.log_view.history.window;
+    let HistoryState { window, copies, .. } = &mut app.log_view.history;
     ui.horizontal_wrapped(|ui| {
         if let Some((_, call)) = &window.qso {
             ui.strong(Msg::new(key::HISTORY_OF_QSO).arg("call", call).text(lang));
@@ -106,6 +108,38 @@ fn render_history(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
         }
     });
     ui.separator();
+
+    let mut restore_copy = None;
+    let journal = &app.active_journal.id;
+    let mut copies = copies
+        .iter()
+        .rev()
+        .filter(|copy| window.qso.is_none() && copy.journal_id == *journal)
+        .peekable();
+    if copies.peek().is_some() {
+        ui.label(tr(key::HISTORY_COPIES, lang));
+        egui::ScrollArea::vertical()
+            .id_salt("large_delete_copies")
+            .max_height(96.0)
+            .show(ui, |ui| {
+                for copy in copies {
+                    let title = Msg::new(key::HISTORY_COPY_LINE)
+                        .arg("time", &copy.time)
+                        .arg("count", copy.records.len())
+                        .text(lang);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(&title);
+                        let label = tr(key::HISTORY_COPY_RESTORE, lang);
+                        if a11y::named_with(ui.small_button(label), || format!("{label}: {title}"))
+                            .clicked()
+                        {
+                            restore_copy = Some(copy.target);
+                        }
+                    });
+                }
+            });
+        ui.separator();
+    }
 
     let mut restore = None;
     let mut show_qso = None;
@@ -152,6 +186,9 @@ fn render_history(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
         );
     });
 
+    if let Some(target) = restore_copy {
+        app.change_large_delete(target, LargeStep::Restore, false);
+    }
     if let Some((seq, after)) = restore {
         app.run_change(LogChange::Version { seq, after }, OnConflict::Ask);
     }
@@ -271,6 +308,55 @@ pub fn render_conflict_window(app: &mut SpLogApp, ctx: &egui::Context) {
     }
     if let Some(answer) = answer {
         app.answer_conflict(answer);
+    }
+}
+
+/// Duże usunięcie, którego nie udało się cofnąć albo ponowić: powód i jawna decyzja.
+pub fn render_large_question(app: &mut SpLogApp, ctx: &egui::Context) {
+    let Some(question) = &app.log_view.history.large else {
+        return;
+    };
+    let lang = app.gui.appearance.language;
+    let title = tr(key::LARGE_UNDO_TITLE, lang);
+    let mut open = true;
+    let mut answer = None;
+    egui::Window::new(title)
+        .id(egui::Id::new(LARGE_ID))
+        .open(&mut open)
+        .collapsible(false)
+        .order(egui::Order::Foreground)
+        .default_width(520.0)
+        .show(ctx, |ui| {
+            ui.label(&question.reason);
+            ui.label(tr(key::LARGE_UNDO_COPY_STAYS, lang));
+            // Z okna historii nie ma czego pomijać: polecenie nie dotyczy stosu.
+            let on_stack = question.step != LargeStep::Restore;
+            if on_stack {
+                ui.label(tr(key::LARGE_UNDO_SKIP_HINT, lang));
+            }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for (shown, label, choice) in [
+                    (
+                        question.rest > 0,
+                        key::LARGE_UNDO_RESTORE_REST,
+                        LargeAnswer::RestoreRest,
+                    ),
+                    (true, key::LARGE_UNDO_LEAVE, LargeAnswer::Leave),
+                    (on_stack, key::LARGE_UNDO_SKIP, LargeAnswer::Skip),
+                ] {
+                    if shown && ui.button(tr(label, lang)).clicked() {
+                        answer = Some(choice);
+                    }
+                }
+            });
+        });
+    a11y::name_window_title_bar(ctx, egui::Id::new(LARGE_ID), title);
+    if !open {
+        answer = Some(LargeAnswer::Leave);
+    }
+    if let Some(answer) = answer {
+        app.answer_large_question(answer);
     }
 }
 

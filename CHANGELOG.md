@@ -136,7 +136,11 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   restored version. They are read from the change history in the database, so they also work after a
   restart, separately for each log. Undo returns only the fields of that change: a confirmation or an
   upload mark that arrived later stays. When the same field was changed later by another source, the
-  program refuses and says why.
+  program shows both values and asks.
+- A deletion of more than 2048 QSOs can be undone until the program is closed, also after another log
+  was opened. When some of these QSOs are already back in the log, the program says how many and
+  restores only the remaining ones, without duplicates. Its copy stays in the **Change history** window
+  also after a refusal, an error or a skipped undo.
 - **Change history** window (log menu, menu of a QSO and the Command Palette): what changed, when and
   where the change came from (form, edit, import, LAN, LoTW and eQSL confirmations, undo). An earlier
   version of a QSO can be restored, also of a deleted one.

@@ -434,9 +434,14 @@ fn v160_2b_a_large_delete_needs_the_copy_of_the_program() {
         reverse(&db, true),
         ChangeOutcome::Refused(Refusal::NoVersions)
     );
-    done(db.undo_large_delete(LOG, entry.target, &all).unwrap());
+    let back = db.undo_large_delete(LOG, entry.target, all.clone(), false);
+    let (outcome, back) = back.unwrap();
+    done(outcome);
+    assert_eq!(back, ids);
     assert_eq!(db.get_all_qsos_for_journal_with_extras(LOG).unwrap(), all);
-    done(db.repeat_large_delete(LOG, entry.target, &ids).unwrap());
+    let (outcome, gone) = db.repeat_large_delete(LOG, entry.target, &ids).unwrap();
+    done(outcome);
+    assert_eq!(gone, all);
     assert_eq!(db.count_all().unwrap(), 0);
 }
 

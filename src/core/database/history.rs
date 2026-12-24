@@ -206,6 +206,11 @@ pub enum Refusal {
     AlreadyInLog {
         callsign: String,
     },
+    /// Część QSO dużego usunięcia (`count` z `total`) jest już w dzienniku.
+    SomeInLog {
+        count: usize,
+        total: usize,
+    },
     /// Dziennik został usunięty.
     NoJournal,
     /// Historia nie ma pełnych wersji QSO: duża operacja albo przycięte wiersze.
@@ -644,40 +649,64 @@ impl LogDatabase {
     }
 
     /// Cofa usunięcie zapisane bez pełnych wersji: `records` to kopie, które ma program od czasu
-    /// usunięcia. Ponawia je [`Self::repeat_large_delete`].
+    /// usunięcia. Gdy część z nich jest już w dzienniku, odmawia ([`Refusal::SomeInLog`]), chyba
+    /// że operator chce tylko pozostałych (`rest_only`). Zwraca też `id` QSO, które wróciły.
+    /// Ponawia je [`Self::repeat_large_delete`].
     pub fn undo_large_delete(
         &self,
         journal_id: &str,
         target: i64,
-        records: &[QsoRecord],
-    ) -> Result<ChangeOutcome> {
-        self.with_origin(ChangeOrigin::Undo(target), |db| {
-            if !db.has_journal(journal_id)? {
-                return Ok(ChangeOutcome::Refused(Refusal::NoJournal));
+        mut records: Vec<QsoRecord>,
+        rest_only: bool,
+    ) -> Result<(ChangeOutcome, Vec<i64>)> {
+        let refused = |refusal| Ok((ChangeOutcome::Refused(refusal), Vec::new()));
+        if !self.has_journal(journal_id)? {
+            return refused(Refusal::NoJournal);
+        }
+        let total = records.len();
+        let mut missing = Vec::with_capacity(total);
+        for qso in &records {
+            missing.push(!self.is_in_log(journal_id, qso)?);
+        }
+        let count = missing.iter().filter(|missing| !**missing).count();
+        if count > 0 && (count == total || !rest_only) {
+            return refused(Refusal::SomeInLog { count, total });
+        }
+        let mut missing = missing.into_iter();
+        records.retain(|_| missing.next().unwrap_or_default());
+        let restored = self.with_origin(ChangeOrigin::Undo(target), |db| {
+            db.restore_rows(journal_id, &records)
+        });
+        match restored {
+            Ok((ids, done)) => Ok((
+                done.map_or(ChangeOutcome::Unchanged, ChangeOutcome::Done),
+                ids,
+            )),
+            // Zapis innego programu między sprawdzeniem a transakcją.
+            Err(e) if super::is_identity_conflict(&e) => {
+                let callsign = records.first().map(call_of).unwrap_or_default();
+                refused(Refusal::AlreadyInLog { callsign })
             }
-            match db.restore_rows(journal_id, records) {
-                Ok((_, Some(done))) => Ok(ChangeOutcome::Done(done)),
-                Ok((_, None)) => Ok(ChangeOutcome::Unchanged),
-                Err(e) if super::is_identity_conflict(&e) => {
-                    let callsign = records.first().map(call_of).unwrap_or_default();
-                    Ok(ChangeOutcome::Refused(Refusal::AlreadyInLog { callsign }))
-                }
-                Err(e) => Err(e),
-            }
-        })
+            Err(e) => Err(e),
+        }
     }
 
-    /// Ponawia usunięcie cofnięte przez [`Self::undo_large_delete`].
+    /// Ponawia usunięcie cofnięte przez [`Self::undo_large_delete`]: usuwa `ids`, które wtedy
+    /// wróciły. Zwraca ich stan sprzed usunięcia, bo historia go nie zapisze.
     pub fn repeat_large_delete(
         &self,
         journal_id: &str,
         target: i64,
         ids: &[i64],
-    ) -> Result<ChangeOutcome> {
-        self.with_origin(ChangeOrigin::Redo(target), |db| {
-            let (_, done) = db.delete_rows(ids, Some(journal_id))?;
-            Ok(done.map_or(ChangeOutcome::Unchanged, ChangeOutcome::Done))
-        })
+    ) -> Result<(ChangeOutcome, Vec<QsoRecord>)> {
+        let records = self.qsos_with_extras_by_ids(journal_id, ids)?;
+        let (_, done) = self.with_origin(ChangeOrigin::Redo(target), |db| {
+            db.delete_rows(ids, Some(journal_id))
+        })?;
+        Ok((
+            done.map_or(ChangeOutcome::Unchanged, ChangeOutcome::Done),
+            records,
+        ))
     }
 
     /// Strona historii: `limit` działań od `before_seq` w dół (`i64::MAX` = najnowsze).
@@ -745,23 +774,27 @@ impl LogDatabase {
             .exists(params![journal_id])
     }
 
+    /// Czy usunięte QSO już wróciło: jest rekord o tym `id` (baza nie nadaje ich ponownie) albo
+    /// takie samo QSO w dzienniku.
+    fn is_in_log(&self, journal_id: &str, qso: &QsoRecord) -> Result<bool> {
+        self.conn
+            .prepare_cached(
+                "SELECT 1 FROM qso_records WHERE id = ?1 OR (journal_id = ?2 AND identity_key = ?3)",
+            )?
+            .exists(params![
+                qso.id,
+                journal_id,
+                qso.identity().canonical_key()
+            ])
+    }
+
     /// Dopisuje do planu powrót usuniętego QSO, o ile jest gdzie wrócić.
     fn plan_insert(&self, plan: &mut Plan, qso: QsoRecord) -> Result<()> {
         if !self.has_journal(journal_of(&qso))? {
             plan.refuse(Refusal::NoJournal);
             return Ok(());
         }
-        let taken = self
-            .conn
-            .prepare_cached(
-                "SELECT 1 FROM qso_records WHERE id = ?1 OR (journal_id = ?2 AND identity_key = ?3)",
-            )?
-            .exists(params![
-                qso.id,
-                journal_of(&qso),
-                qso.identity().canonical_key()
-            ])?;
-        if taken {
+        if self.is_in_log(journal_of(&qso), &qso)? {
             plan.refuse(Refusal::AlreadyInLog {
                 callsign: call_of(&qso),
             });

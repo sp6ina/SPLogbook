@@ -1233,8 +1233,10 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   the digits before the QSO is saved.
 * **V160-L11 (P3) — limits of undo.** An operation on more than 2048 QSOs at once does not store the
   versions of the QSOs in the history: such a deletion can be undone only until the program is
-  closed, and the program warns about it before the deletion. An import and changes from other stations
-  are shown in the history, but `Ctrl+Z` does not undo them.
+  closed, and the program warns about it before the deletion. Until then the copy of the QSOs survives a
+  refused undo, a write error and a change of the log; only the last 20 such copies are kept. The copy
+  belongs to its log: when that log was deleted, the QSOs cannot be restored from it. An import and
+  changes from other stations are shown in the history, but `Ctrl+Z` does not undo them.
 * **V160-L12 (P3) — profiles that switch the radio.** A set is a copy of the settings: a later change
   of the CAT or CW settings does not change it until it is saved again. A CAT set keeps the programs
   to start and the network addresses in the settings file on this computer, and they never go to a

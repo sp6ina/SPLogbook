@@ -692,7 +692,7 @@ impl SpLogApp {
         self.log_view.selected_qso_ids.clear();
         self.log_view.drill_filter = None;
         self.log_view.close_editor();
-        self.log_view.history.reset();
+        self.log_view.history.change_journal();
         self.log_view.grid.reset();
         self.log_view.bump_revision();
         self.contest.invalidate_score();

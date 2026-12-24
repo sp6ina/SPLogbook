@@ -41,6 +41,7 @@ impl SpLogApp {
             || dialogs.cw_terminal_dialog.standalone_confirm_open;
         let editor_open = self.log_view.editing_qso.is_some()
             || self.log_view.history.conflict.is_some()
+            || self.log_view.history.large.is_some()
             || self.log_view.history.window.is_open
             || self.log_view.confirm_bulk_delete
             || self.log_view.grid.bulk.is_some()
@@ -81,6 +82,9 @@ impl SpLogApp {
         // Pytanie o konflikt leży nad innymi oknami; `Esc` porzuca zmianę jak „Anuluj”.
         if self.log_view.history.conflict.is_some() {
             self.answer_conflict(None);
+            return;
+        }
+        if self.log_view.history.large.take().is_some() {
             return;
         }
         if self.log_view.grid.bulk.take().is_some() {

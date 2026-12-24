@@ -9,7 +9,7 @@ use crate::core::database::history::{
 use crate::core::database::{ChangeOrigin, DbError};
 use crate::core::qso::QsoRecord;
 use crate::core::qso_change::FieldChange;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
@@ -72,6 +72,42 @@ pub enum LogChange {
 pub struct PendingChange {
     pub change: LogChange,
     pub conflicts: Vec<RecordConflict>,
+}
+
+/// Kopia QSO z dużego usunięcia. Historia nie ma ich wersji, więc jest jedyna: znika dopiero przy
+/// zamknięciu programu, podmianie bazy albo po [`LARGE_DELETE_COPIES`] następnych.
+#[derive(Debug, Clone)]
+pub struct LargeDelete {
+    /// Numer działania, które usunęło te QSO.
+    pub target: i64,
+    pub journal_id: String,
+    /// Kiedy (UTC).
+    pub time: String,
+    pub records: Vec<QsoRecord>,
+    /// `id` QSO z ostatniego wykonania: usunięte albo te, które wróciły. Następne odwraca
+    /// dokładnie je.
+    pub moved: HashSet<i64>,
+    /// Operator pominął to działanie: nie ma go na stosie, kopia zostaje w oknie historii.
+    pub skipped: bool,
+}
+
+/// Co zrobić z kopią dużego usunięcia.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LargeStep {
+    Undo,
+    Redo,
+    /// Z okna historii: przywrócić wszystkie QSO z kopii.
+    Restore,
+}
+
+/// Duże usunięcie, którego nie udało się cofnąć albo ponowić; operator decyduje, co dalej.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LargeQuestion {
+    pub target: i64,
+    pub step: LargeStep,
+    pub reason: String,
+    /// Ile QSO można mimo to przywrócić.
+    pub rest: usize,
 }
 
 /// Wiersz okna historii, policzony poza wątkiem GUI.
@@ -146,16 +182,38 @@ pub struct HistoryState {
     pub pending: Option<Receiver<Result<LoadedStack, ReadError>>>,
     /// Po błędzie odczytu następna próba nie wcześniej niż o tej porze.
     pub retry_at: Option<Instant>,
-    /// Kopie QSO z dużych usunięć po numerze działania.
-    pub copies: VecDeque<(i64, Vec<QsoRecord>)>,
+    /// Kopie dużych usunięć ze wszystkich dzienników, od najstarszej.
+    pub copies: VecDeque<LargeDelete>,
+    pub large: Option<LargeQuestion>,
     pub conflict: Option<PendingChange>,
     pub window: HistoryWindow,
 }
 
 impl HistoryState {
-    /// Zapomina stan poprzedniego dziennika albo bazy.
+    /// Zapomina wszystko po podmianie bazy.
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// Zapomina stan poprzedniego dziennika. Kopie dużych usunięć zostają.
+    pub fn change_journal(&mut self) {
+        let copies = std::mem::take(&mut self.copies);
+        *self = Self {
+            copies,
+            ..Self::default()
+        };
+    }
+
+    /// Dodaje kopię dużego usunięcia w miejsce najstarszej, gdy jest ich za dużo.
+    pub fn keep_copy(&mut self, copy: LargeDelete) {
+        while self.copies.len() >= LARGE_DELETE_COPIES {
+            self.copies.pop_front();
+        }
+        self.copies.push_back(copy);
+    }
+
+    pub fn copy_mut(&mut self, target: i64) -> Option<&mut LargeDelete> {
+        self.copies.iter_mut().find(|copy| copy.target == target)
     }
 
     #[must_use]
@@ -166,5 +224,33 @@ impl HistoryState {
     #[must_use]
     pub fn redo_hint(&self) -> Option<&ActionSummary> {
         self.loaded.as_ref()?.redo.as_ref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Kopie przetrwają zmianę dziennika, ale nie podmianę bazy ani przekroczenie limitu.
+    #[test]
+    fn v160_2b1_copies_live_until_the_limit_or_another_database() {
+        let copy = |target| LargeDelete {
+            target,
+            journal_id: "DEFAULT".to_string(),
+            time: String::new(),
+            records: Vec::new(),
+            moved: HashSet::new(),
+            skipped: false,
+        };
+        let mut state = HistoryState::default();
+        for target in 0..=20 {
+            state.keep_copy(copy(target));
+        }
+        state.change_journal();
+        assert_eq!(state.copies.len(), LARGE_DELETE_COPIES);
+        assert!(state.copy_mut(0).is_none(), "the oldest one is gone");
+        assert!(state.copy_mut(1).is_some() && state.copy_mut(20).is_some());
+        state.reset();
+        assert!(state.copies.is_empty());
     }
 }

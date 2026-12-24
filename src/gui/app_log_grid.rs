@@ -418,6 +418,7 @@ impl SpLogApp {
             || view.confirm_bulk_delete
             || view.grid.bulk.is_some()
             || view.history.conflict.is_some()
+            || view.history.large.is_some()
             || view.history.window.is_open;
         if busy {
             return;
