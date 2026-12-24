@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 pub mod appearance;
+pub mod call_history;
 pub mod cat;
 pub mod chrome;
 pub mod cluster;

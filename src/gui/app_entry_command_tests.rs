@@ -16,7 +16,7 @@ use egui::{Event, Key, Modifiers};
 
 /// Miejsca wpisu QSO.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Place {
+pub(super) enum Place {
     Form,
     Hud,
     HudBar,
@@ -35,9 +35,9 @@ impl Place {
     }
 }
 
-struct Desk {
-    app: Box<SpLogApp>,
-    ctx: egui::Context,
+pub(super) struct Desk {
+    pub(super) app: Box<SpLogApp>,
+    pub(super) ctx: egui::Context,
     place: Place,
     log: CommandLog,
     _dir: tempfile::TempDir,
@@ -45,7 +45,7 @@ struct Desk {
 
 impl Desk {
     /// Stanowisko z radiem na 14,020 MHz CW i fokusem w polu znaku.
-    async fn new(place: Place) -> Self {
+    pub(super) async fn new(place: Place) -> Self {
         let (dir, mut app) = s7_app();
         let (runtime, _rig, log) = counting_runtime(true).await;
         app.cat.runtime = runtime;
@@ -81,7 +81,7 @@ impl Desk {
         desk
     }
 
-    fn focus_callsign(&mut self) {
+    pub(super) fn focus_callsign(&mut self) {
         for _ in 0..2 {
             self.ctx
                 .memory_mut(|m| m.request_focus(self.place.callsign()));
@@ -91,12 +91,12 @@ impl Desk {
         self.log.lock().unwrap().clear();
     }
 
-    fn has_callsign_focus(&self) -> bool {
+    pub(super) fn has_callsign_focus(&self) -> bool {
         self.ctx.memory(|m| m.has_focus(self.place.callsign()))
     }
 
     /// Klatka programu: skróty, potem widok miejsca wpisu.
-    fn frame(&mut self, events: Vec<Event>) -> A11yTree {
+    pub(super) fn frame(&mut self, events: Vec<Event>) -> A11yTree {
         let (app, place) = (&mut self.app, self.place);
         capture(&self.ctx, events, |ui| {
             app.handle_input_and_shortcuts(ui.ctx());
@@ -108,29 +108,29 @@ impl Desk {
         })
     }
 
-    fn key(&mut self, key: Key, modifiers: Modifiers) {
+    pub(super) fn key(&mut self, key: Key, modifiers: Modifiers) {
         self.frame(vec![key_press(key, modifiers)]);
         self.frame(Vec::new());
     }
 
-    fn type_text(&mut self, text: &str) -> A11yTree {
+    pub(super) fn type_text(&mut self, text: &str) -> A11yTree {
         self.frame(vec![Event::Text(text.to_string())])
     }
 
     /// Wpis i `Enter` w polu, które ma fokus.
-    fn enter(&mut self, text: &str) {
+    pub(super) fn enter(&mut self, text: &str) {
         self.type_text(text);
         self.key(Key::Enter, Modifiers::NONE);
     }
 
-    async fn sent(&self) -> Vec<String> {
+    pub(super) async fn sent(&self) -> Vec<String> {
         tokio::task::yield_now().await;
         drop(self.app.cat.runtime.hub().lock().await);
         std::mem::take(&mut *self.log.lock().unwrap())
     }
 
     /// Nic z tego, co poszło do radia, nie nadaje.
-    async fn sent_without_transmitting(&self) -> Vec<String> {
+    pub(super) async fn sent_without_transmitting(&self) -> Vec<String> {
         let sent = self.sent().await;
         assert!(
             !sent
@@ -145,12 +145,12 @@ impl Desk {
         sent
     }
 
-    fn saved(&mut self) -> Vec<QsoRecord> {
+    pub(super) fn saved(&mut self) -> Vec<QsoRecord> {
         let _ = self.app.settle_log(SETTLE);
         self.app.journal_rows()
     }
 
-    fn last_toast(&self) -> (ToastSeverity, String) {
+    pub(super) fn last_toast(&self) -> (ToastSeverity, String) {
         let toasts = self.app.gui.chrome.toasts.visible();
         let toast = toasts.last().expect("toast");
         (toast.severity, toast.message.clone())

@@ -696,6 +696,9 @@ pub struct AppConfig {
     /// stacji.
     #[serde(default)]
     pub operator_on_duty: String,
+    /// Pliki Call History: identyfikator zawodów → nazwa kopii w katalogu danych programu.
+    #[serde(default)]
+    pub call_history_files: std::collections::BTreeMap<String, String>,
 
     // Konfiguracja kafelków i okien widoku
     pub panel_vfo: ViewPanelConfig,
@@ -890,6 +893,7 @@ impl std::fmt::Debug for AppConfig {
             .field("custom_clusters", &self.custom_clusters)
             .field("quick_access", &self.quick_access)
             .field("operator_on_duty", &self.operator_on_duty)
+            .field("call_history_files", &self.call_history_files)
             .field("panel_vfo", &self.panel_vfo)
             .field("panel_qso", &self.panel_qso)
             .field("panel_log", &self.panel_log)
@@ -1947,6 +1951,7 @@ impl Default for AppConfig {
             custom_clusters: Vec::new(),
             quick_access: QuickAccessConfig::default(),
             operator_on_duty: String::new(),
+            call_history_files: std::collections::BTreeMap::new(),
 
             // Kolumna 0 (lewa): VFO nad formularzem QSO — oba widoczne jednocześnie
             panel_vfo: ViewPanelConfig {

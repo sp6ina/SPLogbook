@@ -238,6 +238,7 @@ impl SpLogApp {
 
     /// Makro F1..F8 z okna zawodów.
     pub fn contest_macro(&mut self, index: usize) {
+        self.contest.history.sent_to = self.entry.callsign.trim().to_uppercase();
         if let Some(text) = self.cw.macros.get(index).cloned() {
             self.transmit_cw_macro(&text);
         }
@@ -254,7 +255,8 @@ impl SpLogApp {
         }
         let mode = session.mode;
         let has_call = !self.entry.callsign.trim().is_empty();
-        let has_exchange = !self.entry.exchange.trim().is_empty();
+        // Wymiana z historii nie jest odebrana, dopóki tej stacji niczego nie nadano.
+        let has_exchange = !self.entry.exchange.trim().is_empty() && !self.is_only_expected();
         match esm_step(mode, has_call, has_exchange) {
             EsmStep::Nothing => false,
             EsmStep::Send(index) => {

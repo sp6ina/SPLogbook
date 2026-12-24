@@ -62,6 +62,8 @@ pub struct ContestState {
     pub session: Option<crate::core::contest_session::ContestSession>,
     /// ESM: po nadaniu makra kursor przechodzi do pola wymiany.
     pub focus_exchange_requested: bool,
+    /// Wymiana znana sprzed łączności (Call History i własny dziennik).
+    pub history: super::call_history::CallHistoryState,
 }
 
 impl ContestState {
@@ -85,6 +87,7 @@ impl Default for ContestState {
             save_requested: false,
             session: None,
             focus_exchange_requested: false,
+            history: super::call_history::CallHistoryState::default(),
         }
     }
 }

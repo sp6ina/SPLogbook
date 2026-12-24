@@ -642,21 +642,6 @@ impl SpLogApp {
         self.rows_in_order(&ids)
     }
 
-    /// Najstarsze QSO ze znakiem równym `callsign` bez względu na wielkość liter ASCII.
-    pub fn oldest_qso_with(&mut self, callsign: &str) -> Option<QsoRecord> {
-        let index = self.log.index.as_ref()?;
-        let mask = index
-            .interners()
-            .call
-            .matching(|c| c.eq_ignore_ascii_case(callsign));
-        let id = index
-            .entries()
-            .filter(|e| mask.get(e.call as usize).copied().unwrap_or(false))
-            .last()
-            .map(|e| e.id)?;
-        self.rows_in_order(&[id]).pop()
-    }
-
     /// Czy znak `callsign_upper` (wielkimi literami) ma QSO w aktywnym dzienniku, O(1). Znaki
     /// są zapisywane wielkimi literami (`schema::for_storage`), więc to ten sam wynik co dawny
     /// zbiór znaków bufora po `to_ascii_uppercase`.

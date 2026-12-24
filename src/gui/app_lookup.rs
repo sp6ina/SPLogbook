@@ -46,6 +46,7 @@ impl SpLogApp {
     pub fn on_callsign_changed(&mut self) {
         let clean = self.entry.callsign.trim().to_uppercase();
         self.entry.forget_autofill_of_other_call(&clean);
+        self.forget_history_of_other_call(&clean);
         self.gui.dialogs.photo_viewer_dialog.follow_callsign(&clean);
         self.entry.lookup.command_done.clear();
         // Polecenie albo liczba to nie znak: bez SCP, poprawek i zapytań do internetu.

@@ -214,6 +214,8 @@ impl SpLogApp {
             self.entry.lookup.last_saved = Some((qso.callsign.clone(), hz));
         }
 
+        self.remember_contest_exchange(qso);
+
         // 1. Dźwięki i alerty (alert_sound)
         if effects.alert_sound && self.config.notifications.qso_saved_sound {
             if let Some(status) = &self.entry.active_award_status {

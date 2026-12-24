@@ -4,8 +4,7 @@
 use crate::core::contest_rules::{RULES, detect_duplicate, find_rule};
 use crate::core::contest_stats::{MultKind, MultMatrix, RateStats, compute_rate};
 use crate::core::exchange::{
-    ExchangeField, ExchangeIssue, ParsedExchange, apply_to_qso, fields_from_format_string,
-    parse_exchange,
+    ExchangeField, ExchangeIssue, ParsedExchange, apply_to_qso, parse_exchange,
 };
 use crate::core::i18n::{Msg, key, tr};
 use crate::core::ingest::{IngestError, QsoOrigin};
@@ -204,22 +203,7 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     }
 
     // Uporządkowane pola wymiany dla aktualnie wybranego kontestu.
-    let exchange_fields: Option<Vec<ExchangeField>> = if let Some(idx) = custom_idx {
-        Some(fields_from_format_string(
-            &app.config.custom_contests[idx].exchange_format,
-        ))
-    } else {
-        // D4: w SP DX wymiana odbierana zależy od kraju operatora (SP odbiera numer, DX województwo).
-        let own_is_sp = crate::core::contest_rules::own_station_is_sp(
-            &app.config.station.callsign,
-            app.services
-                .prefix_matcher
-                .lookup(&app.config.station.callsign)
-                .map(|m| m.dxcc),
-        );
-        find_rule(&app.contest.name)
-            .map(|rule| crate::core::contest_rules::received_exchange_fields(rule, own_is_sp))
-    };
+    let exchange_fields = app.contest_exchange_fields();
     let exchange_hint = exchange_fields
         .as_ref()
         .map(|f| {
@@ -516,6 +500,7 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                             egui::Stroke::new(2.0_f32, palette.dupe);
                     }
 
+                    app.leave_callsign_with_space(ui);
                     let call_resp = ui
                         .horizontal(|ui| {
                             let call_resp = a11y::named(
@@ -579,6 +564,9 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                         ui.end_row();
                     }
 
+                    if call_resp.lost_focus() {
+                        app.fill_exchange_from_history();
+                    }
                     ui.label(tr(key::CONTEST_RCVD_REPORT_EXCHANGE, lang));
                     let exch_resp = a11y::named(
                         ui.add(
@@ -626,6 +614,9 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                     ui.end_row();
                 });
 
+            if let Some(fields) = &exchange_fields {
+                app.render_exchange_history(ui, fields);
+            }
             if !exchange_hint.is_empty() {
                 ui.label(
                     egui::RichText::new(
@@ -672,6 +663,7 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             }
         });
 
+        app.render_call_history_section(ui);
         crate::gui::contest_spot_view::render_available(app, ui);
 
         // DX Cluster / Bandmap wbudowany w okno kontestu: spot -> wpis jednym klikiem.
@@ -703,13 +695,9 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     if let Some(spot) = spot_fill_target {
         app.tune_to_cluster_spot(&spot);
         let call = spot.dx_call;
-        // Uzupełnij wymianę z wcześniejszego QSO z tą stacją (jeśli istnieje).
-        if let Some(prev) = app.oldest_qso_with(&call) {
-            if let Some(srx) = &prev.srx_string {
-                app.entry.exchange.clone_from(srx);
-            } else if !prev.rst_rcvd.is_empty() {
-                app.entry.exchange.clone_from(&prev.rst_rcvd);
-            }
+        // Wymiana z tych samych zawodów albo z pliku Call History, tak jak po wpisaniu znaku.
+        app.fill_exchange_from_history();
+        if !app.entry.past_qsos_for_active_call.is_empty() {
             app.gui.chrome.push_status_toast(
                 crate::gui::state::ToastSeverity::Warning,
                 format!(
@@ -1160,7 +1148,10 @@ fn render_mult_matrix(ui: &mut egui::Ui, matrix: &MultMatrix, lang: crate::core:
 }
 
 /// Nazwa pola wymiany w języku interfejsu.
-fn exchange_field_label(field: ExchangeField, lang: crate::core::i18n::Language) -> &'static str {
+pub(crate) fn exchange_field_label(
+    field: ExchangeField,
+    lang: crate::core::i18n::Language,
+) -> &'static str {
     let k = match field {
         ExchangeField::Rst => return "RST",
         ExchangeField::Serial => key::EXCHANGE_FIELD_SERIAL,

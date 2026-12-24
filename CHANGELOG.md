@@ -101,12 +101,27 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   saved QSOs do not change. The operator is shown in the status bar and in the contest window. When
   the list of operators in the Cabrillo categories is empty, the line `OPERATORS` is built from the
   QSOs.
+- Call History in the contest window: a text file in the N1MM Logger+ format (comma or semicolon,
+  `!!Order!!`, `# contest`). It is checked and copied in the background; a summary lists the
+  skipped lines with the reason, the unknown columns and the unknown directives. Leaving the
+  callsign field (`Space`, `Tab`, `Enter`) fills an empty exchange with what the station sent in the
+  same contest before, from the own log first and then from the file. Only elements that are known
+  and certain are filled: never the report or a serial number of the station, and for a portable
+  station the place is only a hint. Filled text is marked until it is changed or saved, a different
+  received value is pointed out and nothing typed by the operator is changed. All other columns are
+  shown for the station.
+- A typed exchange finds the callsign: two matching elements (or one and a part of the callsign)
+  list the stations from the log and the file.
+- A Call History file can be written from the own log.
 - Theme personalization: colours of the spot statuses. Three sets (from the theme, colour-blind
   safe, like N1MM) and an own colour for each status. A colour with a contrast below 4.5:1 is not
   used and the window says why; two nearly equal colours give a warning.
 
 ### Changed
 
+- A click on a spot in the contest window fills the exchange from the same contest only, by the same
+  rules as the callsign field. Before, it used the oldest QSO with the station from any contest,
+  with its report.
 - The marks of cluster spots are computed in the background from the award counters of the
   active journal and follow a saved, edited, deleted or imported QSO at once. Modes count as CW,
   phone or digital, as in the DXCC award, so FT4 after FT8 is not a new mode. Until the journal

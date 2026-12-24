@@ -159,7 +159,7 @@ pub fn parse_exchange(
     let mut ti = 0usize;
     for field in fields.iter().copied() {
         if ti >= tokens.len() {
-            if field_is_optional(field) {
+            if field.is_optional() {
                 continue;
             }
             return Err(ExchangeError::new(ExchangeIssue::Missing(field)));
@@ -184,6 +184,24 @@ pub fn parse_exchange(
     }
 
     Ok(parsed)
+}
+
+/// Pola wymiany dopasowane po kolei do wpisu, z odczytanymi elementami. Inaczej niż
+/// [`parse_exchange`] nie wymaga kompletu: kończy się na pierwszym brakującym albo złym polu.
+#[must_use]
+pub fn read_fields(fields: &[ExchangeField], text: &str) -> Vec<(ExchangeField, String)> {
+    let mut tokens = tokenize(text.trim(), fields).into_iter();
+    fields
+        .iter()
+        .map_while(|field| Some((*field, tokens.next()?)))
+        .take_while(|(field, token)| fits(*field, token))
+        .collect()
+}
+
+/// Czy `token` (wielkie litery) jest poprawną wartością pola.
+#[must_use]
+pub fn fits(field: ExchangeField, token: &str) -> bool {
+    match_token(field, token, &mut ParsedExchange::default())
 }
 
 /// Zgaduje strukturę wymiany na podstawie opisu tekstowego (format niestandardowy).
@@ -398,10 +416,12 @@ impl ExchangeField {
     pub fn label(self) -> &'static str {
         field_label(self)
     }
-}
 
-fn field_is_optional(field: ExchangeField) -> bool {
-    matches!(field, ExchangeField::Iota | ExchangeField::OptionalState)
+    /// Czy wymiana bez tego pola jest kompletna.
+    #[must_use]
+    pub fn is_optional(self) -> bool {
+        matches!(self, Self::Iota | Self::OptionalState)
+    }
 }
 
 fn field_label(field: ExchangeField) -> &'static str {

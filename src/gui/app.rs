@@ -718,6 +718,8 @@ impl Drop for SpLogApp {
 mod app_async;
 #[path = "app_backup.rs"]
 mod app_backup;
+#[path = "app_call_history.rs"]
+mod app_call_history;
 #[path = "app_cat.rs"]
 mod app_cat;
 #[path = "app_config.rs"]
