@@ -75,7 +75,7 @@ impl SpLogApp {
         }
     }
 
-    fn lang(&self) -> Language {
+    pub(crate) fn lang(&self) -> Language {
         self.gui.appearance.language
     }
 

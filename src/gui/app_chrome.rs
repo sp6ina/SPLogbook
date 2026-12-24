@@ -84,6 +84,8 @@ fn shortcut_description_key(action: crate::gui::shortcuts::AppAction) -> crate::
         AppAction::ImportAdif => key::SHORTCUTS_IMPORT_ADIF,
         AppAction::CycleTheme => key::SHORTCUTS_TOGGLE_THEME,
         AppAction::FocusLog => key::SHORTCUTS_FOCUS_TABLE,
+        AppAction::EditCell => key::SHORTCUTS_EDIT_CELL,
+        AppAction::EditLastQso => key::SHORTCUTS_EDIT_LAST_QSO,
         AppAction::EscapeCloseContext => key::SHORTCUTS_CLOSE_DIALOG,
         AppAction::ContestSaveQso => key::SHORTCUTS_CONTEST_SAVE,
         AppAction::ContestWipeQso => key::SHORTCUTS_CONTEST_WIPE,

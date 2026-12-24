@@ -186,8 +186,10 @@ impl SpLogApp {
         };
         let calls = &index.interners().call;
         let count = calls.lookup(&call).map_or(0, |id| calls.count(id));
-        if self.entry.past_qsos_for_active_call.len() != count as usize {
+        let changed = std::mem::take(&mut self.log.entry_changed);
+        if changed || self.entry.past_qsos_for_active_call.len() != count as usize {
             self.entry.past_qsos_for_active_call = self.previous_qsos(&call);
+            self.log.entry_version += 1;
         }
     }
 
@@ -207,6 +209,7 @@ impl SpLogApp {
                 }
                 self.log.index = Some(index);
                 self.log.index_stamp += 1;
+                self.log.entry_changed = true;
                 self.log.pages.clear();
                 self.log.pending_steps &= !steps::INDEX;
                 self.log_view.bump_revision();
@@ -437,6 +440,7 @@ impl SpLogApp {
         };
         let pending: Vec<_> = deltas.try_iter().collect();
         let journal = self.active_journal.id.clone();
+        let entered = self.entry.callsign.trim().to_uppercase();
         let mut scp_calls = Vec::new();
         for delta in pending {
             self.cluster.needed.push(&delta);
@@ -474,6 +478,8 @@ impl SpLogApp {
                 }
                 let before = change.before().filter(in_journal);
                 let after = change.after().filter(in_journal);
+                let mut calls = before.iter().chain(&after).map(|qso| &qso.callsign);
+                self.log.entry_changed |= calls.any(|call| *call == entered);
                 removals.push(crate::core::log_index::KeyedRemoval {
                     id,
                     keys: [before.map(chrono_of), after.map(chrono_of)],

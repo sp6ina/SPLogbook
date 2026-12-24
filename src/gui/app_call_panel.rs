@@ -220,6 +220,7 @@ impl SpLogApp {
                 .as_ref()
                 .map(|_| self.cluster.contest.session.current_version()),
             qsos: self.entry.past_qsos_for_active_call.len(),
+            qsos_version: self.log.entry_version,
         };
         if self.entry.worked.key.as_ref() == Some(&key) {
             return true;

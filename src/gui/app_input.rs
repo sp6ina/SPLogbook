@@ -43,6 +43,7 @@ impl SpLogApp {
             || self.log_view.history.conflict.is_some()
             || self.log_view.history.window.is_open
             || self.log_view.confirm_bulk_delete
+            || self.log_view.grid.bulk.is_some()
             || windows.show_cat_settings_window
             || windows.show_workspace_profiles_window
             || windows.show_multi_op_window
@@ -78,6 +79,9 @@ impl SpLogApp {
         // Pytanie o konflikt leży nad innymi oknami; `Esc` porzuca zmianę jak „Anuluj”.
         if self.log_view.history.conflict.is_some() {
             self.answer_conflict(None);
+            return;
+        }
+        if self.log_view.grid.bulk.take().is_some() {
             return;
         }
         let chrome = &mut self.gui.chrome;
@@ -228,7 +232,8 @@ impl SpLogApp {
 
         // 7. Priorytet: LogTable
         let log_table_id = egui::Id::new("logbook_table");
-        if ctx.memory(|m| m.has_focus(log_table_id)) {
+        let log_cell_id = egui::Id::new(crate::gui::log_grid::CELL_ID);
+        if ctx.memory(|m| m.has_focus(log_table_id) || m.has_focus(log_cell_id)) {
             return ActiveFocusContext::LogTable;
         }
 
@@ -412,7 +417,9 @@ impl SpLogApp {
                 AppAction::ExportCsv => self.gui.dialogs.csv_export_dialog.open(),
                 AppAction::ImportAdif => self.trigger_import_adif(),
                 AppAction::CycleTheme => self.cycle_theme(),
-                AppAction::FocusLog => self.views.panel_log.visible = true,
+                AppAction::FocusLog => self.focus_log_table(),
+                AppAction::EditCell => self.edit_active_cell(),
+                AppAction::EditLastQso => self.edit_last_qso(),
                 AppAction::ContestSaveQso => self.contest.save_requested = true,
                 AppAction::ContestMacro(index) => self.contest_macro(usize::from(index)),
                 AppAction::ToggleContestMode => self.toggle_contest_mode(),

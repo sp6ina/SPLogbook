@@ -211,9 +211,7 @@ pub(crate) const COMMANDS: &[Command] = &[
     Command {
         label_key: key::CMD_LOGBOOK,
         keywords: "logbook table log",
-        run: |app| {
-            app.views.panel_log.visible = true;
-        },
+        run: SpLogApp::focus_log_table,
     },
     Command {
         label_key: key::CMD_CONTEST_MODULE,

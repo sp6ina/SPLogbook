@@ -15,7 +15,7 @@ use egui::{Key, Modifiers};
 
 const EN: Language = Language::En;
 
-fn station(call: &str, band: &str, dxcc: u32) -> QsoRecord {
+pub(super) fn station(call: &str, band: &str, dxcc: u32) -> QsoRecord {
     let mut qso = QsoRecord::new(call, band, "CW");
     qso.qso_date = "20261224".to_string();
     qso.time_on = "120000".to_string();
@@ -25,7 +25,7 @@ fn station(call: &str, band: &str, dxcc: u32) -> QsoRecord {
     qso
 }
 
-fn start(dir: &std::path::Path) -> SpLogApp {
+pub(super) fn start(dir: &std::path::Path) -> SpLogApp {
     let mut app = file_backed_app(dir);
     app.gui.appearance.language = EN;
     settle(&mut app);
@@ -33,7 +33,7 @@ fn start(dir: &std::path::Path) -> SpLogApp {
 }
 
 /// Dziennik z dwiema stacjami; `id` pierwszej.
-fn log_with_two(dir: &std::path::Path) -> (SpLogApp, i64) {
+pub(super) fn log_with_two(dir: &std::path::Path) -> (SpLogApp, i64) {
     let mut app = start(dir);
     let add = |app: &SpLogApp, qso| {
         let ingestor = &app.services.ingestor;
@@ -52,7 +52,7 @@ fn log_with_two(dir: &std::path::Path) -> (SpLogApp, i64) {
 }
 
 /// Czeka na dziennik i na wątki historii (stos cofania, strona okna).
-fn settle(app: &mut SpLogApp) {
+pub(super) fn settle(app: &mut SpLogApp) {
     assert!(app.settle_log(SETTLE));
     let deadline = std::time::Instant::now() + SETTLE;
     loop {
@@ -107,13 +107,18 @@ fn press(ctx: &egui::Context, app: &mut SpLogApp, key: Key, modifiers: Modifiers
     settle(app);
 }
 
-fn stored(app: &SpLogApp, id: i64) -> Option<QsoRecord> {
+pub(super) fn stored(app: &SpLogApp, id: i64) -> Option<QsoRecord> {
     let db = app.services.log_db.lock().unwrap();
     db.get_qso_by_id(id).unwrap()
 }
 
 /// Zapis spoza okna edycji, np. potwierdzenie z LoTW w trakcie edycji.
-fn write_as(app: &SpLogApp, origin: ChangeOrigin, id: i64, edit: impl FnOnce(&mut QsoRecord)) {
+pub(super) fn write_as(
+    app: &SpLogApp,
+    origin: ChangeOrigin,
+    id: i64,
+    edit: impl FnOnce(&mut QsoRecord),
+) {
     let mut qso = stored(app, id).unwrap();
     edit(&mut qso);
     let db = app.services.log_db.lock().unwrap();
@@ -152,7 +157,7 @@ fn assert_equal_to_a_rebuild(app: &mut SpLogApp) {
     assert_eq!(awards(app), incremental);
 }
 
-fn text(name: TextKey) -> &'static str {
+pub(super) fn text(name: TextKey) -> &'static str {
     tr(name, EN)
 }
 

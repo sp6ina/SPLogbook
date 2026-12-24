@@ -130,6 +130,8 @@ pub struct WorkedGridKey {
     /// `None` poza zawodami.
     pub contest_version: Option<u64>,
     pub qsos: usize,
+    /// Rośnie także po zmianie samego potwierdzenia.
+    pub qsos_version: u64,
 }
 
 /// Siatka „zrobione” dla znaku w polu, liczona tylko po zmianie klucza.

@@ -15205,6 +15205,8 @@ mod cut_numbers;
 mod entry_commands;
 #[path = "app_entry_data_tests.rs"]
 mod entry_data;
+#[path = "app_log_grid_tests.rs"]
+mod log_grid;
 #[path = "app_spot_alert_window_tests.rs"]
 mod spot_alert_window;
 #[path = "app_spot_alert_tests.rs"]

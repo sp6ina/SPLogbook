@@ -282,6 +282,12 @@ pub(crate) mod audit {
             texts.map(str::to_owned).collect()
         }
 
+        /// Nazwa węzła, który `id` wskazuje jako aktywny (np. komórka tabeli).
+        pub(crate) fn active_descendant(&self, id: egui::Id) -> Option<String> {
+            let target = self.node(id)?.active_descendant()?;
+            self.nodes.get(&target).map(|node| self.name_of(node))
+        }
+
         /// Liczba kontrolek (ról interaktywnych) w drzewie.
         pub(crate) fn control_count(&self) -> usize {
             self.nodes

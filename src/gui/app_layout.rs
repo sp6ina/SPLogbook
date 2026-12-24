@@ -617,7 +617,9 @@ impl SpLogApp {
         render_awards_matrix_window(self, ctx);
         render_edit_qso_dialog(self, ctx);
         crate::gui::history_window::render_history_window(self, ctx);
+        crate::gui::bulk_window::render_bulk_edit(self, ctx);
         crate::gui::history_window::render_conflict_window(self, ctx);
+        self.poll_return_focus();
         render_column_settings(self, ctx);
         render_statistics_window(self, ctx);
         crate::gui::cluster_panel::render_add_cluster_dialog(self, ctx);

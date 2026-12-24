@@ -16,7 +16,7 @@ use crate::gui::state::spot_mark::SpotMark;
 use std::fmt::Write as _;
 
 /// Kraje testowe: Polska, Niemcy, USA i Japonia.
-fn prefixes() -> PrefixMatcher {
+pub(super) fn prefixes() -> PrefixMatcher {
     let dir = tempfile::tempdir().unwrap();
     let (dat, csv) = (dir.path().join("cty.dat"), dir.path().join("cty.csv"));
     let countries = [

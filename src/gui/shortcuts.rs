@@ -75,6 +75,10 @@ pub enum AppAction {
     ImportAdif,
     CycleTheme,
     FocusLog,
+    /// Edycja aktywnej komórki tabeli dziennika (`v1.6.0` `2B`).
+    EditCell,
+    /// Poprawka ostatnio zapisanego QSO z pola znaku (`v1.6.0` `2B`).
+    EditLastQso,
     EscapeCloseContext,
     ContestSaveQso,
     ContestWipeQso,
@@ -453,7 +457,9 @@ impl ShortcutRegistry {
         current_context: ShortcutContext,
         gates: &ShortcutGates,
     ) -> Option<AppAction> {
-        let text_focused = gates.text_editing;
+        // Tabela dziennika ma fokus, ale nie jest polem tekstowym, więc skróty (np. `Ctrl+Z`)
+        // w niej działają. Skróty z pełnym zestawem bramek (PTT) zostają zablokowane.
+        let in_table = current_context == ShortcutContext::LogTable && !ctx.text_edit_focused();
         // Znajdź wszystkich kandydatów pasujących do bieżącego kontekstu lub kontekstu globalnego.
         let mut candidates: Vec<&ShortcutBinding> = self
             .bindings
@@ -493,7 +499,8 @@ impl ShortcutRegistry {
 
         for binding in candidates {
             // Ochrona edycji tekstu
-            if text_focused {
+            let exact = binding.modifier_policy == ModifierPolicy::ExactRequired;
+            if gates.text_editing && (exact || !in_table) {
                 match binding.conflict_policy {
                     ConflictPolicy::BlockWhenTextEditing => {
                         // Klawisz nie może być przechwycony podczas wpisywania tekstu
@@ -546,6 +553,19 @@ impl ShortcutRegistry {
         }
 
         None
+    }
+
+    /// Skróty tabeli dziennika w jej osobnym oknie, którego zdarzeń nie widzi [`Self::resolve`]:
+    /// edycja komórki, cofnięcie i ponowienie.
+    pub fn take_in_table(&self, ctx: &egui::Context) -> Option<AppAction> {
+        let wanted = [AppAction::EditCell, AppAction::Undo, AppAction::Redo];
+        let mut bindings = self
+            .bindings
+            .iter()
+            .filter(|b| b.enabled && wanted.contains(&b.action));
+        bindings
+            .find(|b| ctx.input_mut(|i| consume_exact_press(i, b.shortcut)))
+            .map(|b| b.action)
     }
 
     /// Rejestruje kanoniczne skróty klawiaturowe aplikacji SPLogbook.
@@ -947,6 +967,51 @@ impl ShortcutRegistry {
             "Redo",
         ));
 
+        // --- TABELA DZIENNIKA (`v1.6.0` `2B`) ---
+        self.register(ShortcutBinding::new(
+            AppAction::EditCell,
+            KeyboardShortcut::new(none, Key::F2),
+            ShortcutContext::LogTable,
+            10,
+            ConflictPolicy::AllowInTextEditing,
+            RepeatPolicy::SingleTrigger,
+            "F2",
+            "Edit the active cell of the log table",
+        ));
+        self.register(
+            ShortcutBinding::new(
+                AppAction::FocusLog,
+                KeyboardShortcut::new(ctrl_shift, Key::L),
+                ShortcutContext::Global,
+                7,
+                ConflictPolicy::AllowInTextEditing,
+                RepeatPolicy::SingleTrigger,
+                "Ctrl+Shift+L",
+                "Go to the log table",
+            )
+            .with_exact_modifiers()
+            .blocked_when_modal(),
+        );
+        for context in [
+            ShortcutContext::MainQsoEntry,
+            ShortcutContext::ContestQsoEntry,
+        ] {
+            self.register(
+                ShortcutBinding::new(
+                    AppAction::EditLastQso,
+                    KeyboardShortcut::new(ctrl, Key::O),
+                    context,
+                    11,
+                    ConflictPolicy::AllowInTextEditing,
+                    RepeatPolicy::SingleTrigger,
+                    "Ctrl+O",
+                    "Correct the last QSO",
+                )
+                .with_exact_modifiers()
+                .blocked_when_modal(),
+            );
+        }
+
         // --- KONTEKST ZAWODÓW (Contest Window) — Priorytet 10 ---
         // D1: Enter z ESM nadaje CW przez klucz — przy otwartym oknie modalnym nie działa.
         self.register(
@@ -1097,6 +1162,8 @@ impl AppAction {
             | Self::RefreshLog
             | Self::FocusFilter
             | Self::FocusLog
+            | Self::EditCell
+            | Self::EditLastQso
             | Self::Undo
             | Self::Redo
             | Self::SaveConfig

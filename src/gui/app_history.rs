@@ -15,6 +15,7 @@ use crate::core::database::{ChangeOrigin, DbError, LogDatabase, QsoChange};
 use crate::core::i18n::{Language, Msg, key, tr};
 use crate::core::ingest::IngestError;
 use crate::core::qso_change::{OnConflict, value_text};
+use crate::gui::app::app_log_grid::ChangeResult;
 use crate::gui::state::history::{
     HistoryEntry, HistoryLine, HistoryRequest, HistoryView, LARGE_DELETE_COPIES, LoadedStack,
     LogChange, PendingChange, ReadError,
@@ -377,6 +378,22 @@ impl SpLogApp {
     /// Wykonuje zmianę dziennika. `true`, gdy dziennik ma już jej wynik; `false` po odmowie,
     /// błędzie albo gdy trzeba zapytać o pola zmienione w międzyczasie.
     pub(crate) fn run_change(&mut self, change: LogChange, on_conflict: OnConflict) -> bool {
+        match self.try_change(change, on_conflict) {
+            ChangeResult::Saved => true,
+            ChangeResult::Asked => false,
+            ChangeResult::Failed(text) => {
+                self.report_error(text);
+                false
+            }
+        }
+    }
+
+    /// Jak [`Self::run_change`], ale powód niepowodzenia oddaje wywołującemu.
+    pub(crate) fn try_change(
+        &mut self,
+        change: LogChange,
+        on_conflict: OnConflict,
+    ) -> ChangeResult {
         let journal = self.active_journal.id.clone();
         let ingestor = &self.services.ingestor;
         let outcome = match &change {
@@ -393,15 +410,15 @@ impl SpLogApp {
         match outcome {
             Ok(ChangeOutcome::Done(done)) => {
                 self.finish_change(&change, &done);
-                true
+                ChangeResult::Saved
             }
             Ok(ChangeOutcome::Unchanged) => {
                 self.say(Msg::new(key::HISTORY_UNCHANGED));
-                true
+                ChangeResult::Saved
             }
             Ok(ChangeOutcome::Conflicts(conflicts)) => {
                 self.log_view.history.conflict = Some(PendingChange { change, conflicts });
-                false
+                ChangeResult::Asked
             }
             Ok(ChangeOutcome::Refused(refusal)) => {
                 let mut text = refusal_message(&refusal, lang).text(lang);
@@ -409,17 +426,13 @@ impl SpLogApp {
                     self.skip_action(entry, undo);
                     text = format!("{text} {}", tr(key::HISTORY_SKIPPED, lang));
                 }
-                self.report_error(text);
-                false
+                ChangeResult::Failed(text)
             }
-            Err(e) => {
-                self.report_error(
-                    Msg::new(key::MSG_QSO_CHANGES_NOT_SAVED)
-                        .arg("reason", e.msg().text(lang))
-                        .text(lang),
-                );
-                false
-            }
+            Err(e) => ChangeResult::Failed(
+                Msg::new(key::MSG_QSO_CHANGES_NOT_SAVED)
+                    .arg("reason", e.msg().text(lang))
+                    .text(lang),
+            ),
         }
     }
 
@@ -610,6 +623,16 @@ impl SpLogApp {
         let Some(id) = qso.id else {
             return;
         };
+        let texts = self.log_view.editing_text.as_ref();
+        if let Some(Err(issue)) = texts.map(|texts| texts.write(&mut qso)) {
+            let lang = self.gui.appearance.language;
+            self.report_error(
+                Msg::new(key::MSG_QSO_CHANGES_NOT_SAVED)
+                    .arg("reason", issue.msg().text(lang))
+                    .text(lang),
+            );
+            return;
+        }
         let known = self.log_view.editing_base.clone();
         let base = match known.filter(|base| base.id == Some(id)) {
             Some(base) => base,
@@ -662,15 +685,31 @@ impl SpLogApp {
         let Some(answer) = answer else {
             return;
         };
-        let from_editor = matches!(
+        let edited = match &pending.change {
+            LogChange::Edit {
+                origin: ChangeOrigin::Edit,
+                records,
+            } => records.first().map(|record| record.id),
+            _ => None,
+        };
+        let bulk = matches!(
             &pending.change,
-            LogChange::Edit { origin: ChangeOrigin::Edit, records }
-                if self.log_view.editing_qso.as_ref().is_some_and(|qso| {
-                    qso.id == records.first().map(|record| record.id)
-                })
+            LogChange::Edit {
+                origin: ChangeOrigin::BulkEdit,
+                ..
+            }
         );
-        if self.run_change(pending.change, answer) && from_editor {
+        if !self.run_change(pending.change, answer) {
+            return;
+        }
+        let view = &mut self.log_view;
+        if bulk {
+            view.grid.bulk = None;
+        } else if edited.is_some() && view.editing_qso.as_ref().and_then(|qso| qso.id) == edited {
             self.finish_editing();
+        } else if view.grid.cell.as_ref().map(|cell| cell.id) == edited {
+            view.grid.cell = None;
+            view.grid.focus_requested = true;
         }
     }
 

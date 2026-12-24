@@ -1,14 +1,49 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
+use crate::core::log_cells::{CellField, CellIssue};
 use crate::core::qso::QsoRecord;
 use crate::gui::drill_filter::DrillFilter;
 use crate::gui::pagination::{PaginationInput, PaginationWindow, paginate};
 use crate::gui::state::HistoryState;
+use crate::gui::state::log_grid::LogGrid;
 use std::collections::HashSet;
 
 /// Rozmiary strony dziennika do wyboru; 0 = wszystkie wiersze.
 pub const LOG_PAGE_SIZES: [usize; 4] = [25, 50, 100, 0];
+
+/// Pola okna edycji, które w QSO są liczbami: tekst zostaje, także gdy nie da się go odczytać.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct EditingText {
+    pub frequency: String,
+    pub cq_zone: String,
+    /// Fokus do pola znaku w następnej klatce.
+    pub focus: bool,
+}
+
+impl EditingText {
+    #[must_use]
+    pub fn of(qso: &QsoRecord) -> Self {
+        Self {
+            frequency: CellField::Freq.text(qso),
+            cq_zone: CellField::CqZone.text(qso),
+            focus: false,
+        }
+    }
+
+    /// Wpisuje pola do QSO; nietknięty tekst niczego nie zmienia.
+    pub fn write(&self, qso: &mut QsoRecord) -> Result<(), CellIssue> {
+        for (field, text) in [
+            (CellField::Freq, &self.frequency),
+            (CellField::CqZone, &self.cq_zone),
+        ] {
+            if field.text(qso) != text.trim() {
+                field.write(qso, text)?;
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Stan widoku dziennika: filtr, sortowanie, strona, zaznaczenie i historia operacji. Wiersze
 /// tabeli pochodzą z `LogIndex` i cache stron (`v1.5.0` #5); bufor całego dziennika w RAM
@@ -20,6 +55,9 @@ pub struct LogViewState {
     pub editing_qso: Option<QsoRecord>,
     /// QSO z chwili otwarcia edycji: zapis zmienia tylko pola, które różnią się od niego.
     pub editing_base: Option<QsoRecord>,
+    pub editing_text: Option<EditingText>,
+    /// Aktywna komórka tabeli, edycja w wierszu i zmiana zbiorcza.
+    pub grid: LogGrid,
     pub sort_column: u8,
     pub sort_asc: bool,
     pub page: usize,
@@ -41,6 +79,8 @@ impl Default for LogViewState {
             drill_filter: None,
             editing_qso: None,
             editing_base: None,
+            editing_text: None,
+            grid: LogGrid::default(),
             sort_column: 0,
             sort_asc: false,
             page: 0,
@@ -62,6 +102,10 @@ impl LogViewState {
     /// Otwiera edycję pełnego rekordu (z polami dodatkowymi).
     pub fn open_editor(&mut self, qso: QsoRecord) {
         self.editing_base = Some(qso.clone());
+        self.editing_text = Some(EditingText {
+            focus: true,
+            ..EditingText::of(&qso)
+        });
         self.editing_qso = Some(qso);
     }
 
@@ -69,6 +113,23 @@ impl LogViewState {
     pub fn close_editor(&mut self) {
         self.editing_qso = None;
         self.editing_base = None;
+        self.editing_text = None;
+    }
+
+    /// Wpisuje do otwartego okna edycji tekst z komórki tabeli.
+    pub fn draft(&mut self, field: CellField, text: &str) {
+        let Some(qso) = &mut self.editing_qso else {
+            return;
+        };
+        let texts = self
+            .editing_text
+            .get_or_insert_with(|| EditingText::of(qso));
+        match field {
+            CellField::Freq => texts.frequency = text.to_string(),
+            CellField::CqZone => texts.cq_zone = text.to_string(),
+            // Wpis, którego nie da się odczytać, nie zmienia pola.
+            _ => drop(field.write(qso, text)),
+        }
     }
 
     /// Normalizuje `page` względem bieżącego wyniku i zwraca okno paginacji.

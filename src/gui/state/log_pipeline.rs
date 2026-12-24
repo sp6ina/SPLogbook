@@ -54,6 +54,10 @@ pub struct LogPipeline {
     pub index_stamp: u64,
     /// Stan indeksu (`index_stamp`), z którego są QSO ze stacją wpisaną w polu znaku.
     pub entry_stamp: u64,
+    /// Zmieniło się QSO ze stacją z pola znaku (np. samo potwierdzenie).
+    pub entry_changed: bool,
+    /// Rośnie, gdy lista QSO ze stacją z pola znaku została odczytana ponownie.
+    pub entry_version: u64,
     /// `id` zmienione przez operatora w trakcie ładowania indeksu (dosypywane po `Index`).
     pub touched: Vec<i64>,
     /// Znaki zapisane w trakcie przebudowy SCP (dosypywane po `Scp`).
@@ -91,6 +95,8 @@ impl Default for LogPipeline {
             index: None,
             index_stamp: 0,
             entry_stamp: 0,
+            entry_changed: false,
+            entry_version: 0,
             touched: Vec::new(),
             touched_calls: Vec::new(),
             deltas: None,

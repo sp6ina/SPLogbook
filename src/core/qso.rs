@@ -217,6 +217,11 @@ pub enum QsoIssue {
     ItuZone(u32),
     /// Identyfikator nadajnika poza zakresem `0..=9`.
     TxId(u8),
+    /// Pasmo i częstotliwość (MHz) nie należą do siebie; tylko przy zmianie jednego z nich.
+    BandFrequency {
+        band: String,
+        mhz: f64,
+    },
 }
 
 impl QsoIssue {
@@ -246,6 +251,9 @@ impl QsoIssue {
             Self::CqZone(v) => Msg::new(key::QSO_ISSUE_CQ_ZONE).arg("value", v),
             Self::ItuZone(v) => Msg::new(key::QSO_ISSUE_ITU_ZONE).arg("value", v),
             Self::TxId(v) => Msg::new(key::QSO_ISSUE_TX_ID).arg("value", v),
+            Self::BandFrequency { band, mhz } => Msg::new(key::QSO_ISSUE_BAND_FREQUENCY)
+                .arg("band", band)
+                .arg("freq", mhz),
         }
     }
 }

@@ -738,6 +738,8 @@ pub(crate) mod app_files;
 pub mod app_history;
 #[path = "app_log.rs"]
 pub mod app_log;
+#[path = "app_log_grid.rs"]
+pub mod app_log_grid;
 #[path = "app_lookup.rs"]
 mod app_lookup;
 #[path = "app_needed.rs"]

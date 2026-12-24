@@ -336,6 +336,9 @@ pub struct HistoryPage {
     pub older_from: Option<i64>,
 }
 
+/// Ile najnowszych wierszy historii przejrzeć w poszukiwaniu ostatniego wpisu operatora.
+const LAST_QSO_ROWS: i64 = 20_000;
+
 /// Wiersz historii prosto z bazy.
 struct RawRow {
     seq: i64,
@@ -460,6 +463,31 @@ impl LogDatabase {
             callsign: row.qso().map(call_of).unwrap_or_default(),
             changes,
         }))
+    }
+
+    /// `id` QSO, które operator zapisał jako ostatnie. Gdy historia go nie pamięta, najnowszy
+    /// rekord dziennika.
+    pub fn last_own_qso(&self, journal_id: &str) -> Result<Option<i64>> {
+        let origin = ChangeOrigin::Form.to_string();
+        let own = self
+            .conn
+            .prepare_cached(
+                "SELECT h.qso_id FROM qso_history h \
+                 JOIN qso_records q ON q.id = h.qso_id AND q.journal_id = ?1 \
+                 WHERE h.journal_id = ?1 AND h.op = 'I' AND h.origin = ?2 \
+                 AND h.seq > (SELECT COALESCE(MAX(seq), 0) FROM qso_history) - ?3 \
+                 ORDER BY h.seq DESC LIMIT 1",
+            )?
+            .query_row(params![journal_id, origin, LAST_QSO_ROWS], |row| row.get(0))
+            .optional()?;
+        if own.is_some() {
+            return Ok(own);
+        }
+        self.conn.query_row(
+            "SELECT MAX(id) FROM qso_records WHERE journal_id = ?1",
+            params![journal_id],
+            |row| row.get(0),
+        )
     }
 
     fn history_row(&self, seq: i64) -> Result<Option<HistoryRow>> {

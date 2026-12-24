@@ -439,6 +439,7 @@ impl SpLogApp {
     pub(super) fn reload_replaced_log(&mut self) {
         let view = &mut self.log_view;
         view.history.reset();
+        view.grid.reset();
         view.selected_qso_ids.clear();
         view.close_editor();
         view.drill_filter = None;

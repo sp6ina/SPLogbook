@@ -36,6 +36,7 @@ pub mod geo;
 pub mod http;
 pub mod i18n;
 pub mod ingest;
+pub mod log_cells;
 pub mod log_index;
 pub mod lotw_users;
 pub mod pga;

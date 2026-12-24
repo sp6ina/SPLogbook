@@ -565,12 +565,7 @@ impl SpLogApp {
         if self.views.panel(crate::gui::state::Tile::Contest).visible {
             return;
         }
-        let dock = &mut self.gui.workspace.dock_state;
-        if let Some(path) = dock.find_tab(&"qso".to_string()) {
-            let node_path = path.node_path();
-            let _ = dock.set_active_tab(path);
-            dock.set_focused_node_and_surface(node_path);
-        }
+        self.activate_tab("qso");
     }
 
     /// Czyści formularz QSO i natychmiast przenosi kursor/fokus na pole znaku (Wipe).
@@ -604,9 +599,25 @@ impl SpLogApp {
         self.log_view.page = 0;
     }
 
-    /// Pokazuje panel logu i ustawia go jako aktywną zakładkę w swojej kolumnie.
+    /// Pokazuje panel logu i ustawia go jako aktywną zakładkę w swojej kolumnie (`F-MED-12`).
     pub fn focus_logbook(&mut self) {
         self.views.panel_log.visible = true;
+        self.activate_tab("log");
+    }
+
+    /// Pokazuje dziennik i przenosi fokus klawiatury do jego tabeli.
+    pub fn focus_log_table(&mut self) {
+        self.focus_logbook();
+        self.log_view.grid.focus_requested = true;
+    }
+
+    fn activate_tab(&mut self, tab: &str) {
+        let dock = &mut self.gui.workspace.dock_state;
+        if let Some(path) = dock.find_tab(&tab.to_string()) {
+            let node_path = path.node_path();
+            let _ = dock.set_active_tab(path);
+            dock.set_focused_node_and_surface(node_path);
+        }
     }
 
     /// Przebudowa indeksu i stanu dyplomów w tle (operacje masowe: import, QSL, zmiana
@@ -670,6 +681,7 @@ impl SpLogApp {
         self.log_view.drill_filter = None;
         self.log_view.close_editor();
         self.log_view.history.reset();
+        self.log_view.grid.reset();
         self.log_view.bump_revision();
         self.contest.invalidate_score();
         crate::gui::statistics::invalidate_stats_cache();

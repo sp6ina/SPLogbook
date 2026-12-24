@@ -7,6 +7,7 @@ mod enrich;
 mod import;
 mod origin;
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::core::awards::AwardsEngine;
@@ -14,6 +15,7 @@ use crate::core::database::history::{ChangeOutcome, RecordChange, StackEntry};
 use crate::core::database::{ChangeOrigin, DbError, DbHandle, LogDatabase, is_identity_conflict};
 use crate::core::events::{AppEvent, EventBus};
 use crate::core::i18n::{Language, Msg, key};
+use crate::core::log_cells::{BulkPlan, CellField, check_band, plan_bulk, recount_station};
 use crate::core::prefix::PrefixMatcher;
 use crate::core::qso::{QsoIssue, QsoRecord, QsoWarning};
 use crate::core::qso_change::OnConflict;
@@ -68,6 +70,24 @@ pub struct IngestOutcome {
     pub warnings: Vec<QsoWarning>,
     pub advisory_issue: Option<QsoIssue>,
     pub effects: PostEffects,
+}
+
+/// Poprawia i sprawdza QSO zmienione w oknie edycji, w tabeli albo zbiorczo; `before` to stan
+/// sprzed zmiany.
+fn finish_edit(
+    prefixes: &PrefixMatcher,
+    before: &QsoRecord,
+    qso: &mut QsoRecord,
+) -> Result<(), QsoIssue> {
+    normalize_qso_fields(qso);
+    recount_station(before, qso, &|call| prefixes.lookup(call));
+    if qso.dxcc.is_none()
+        && let Some(info) = prefixes.lookup(&qso.callsign)
+    {
+        apply_prefix_info(qso, &info);
+    }
+    check_band(before, qso)?;
+    qso.validate()
 }
 
 /// Synchroniczna usługa domenowa obsługująca walidację, wzbogacenie i zapis QSO.
@@ -261,17 +281,35 @@ impl QsoIngestor {
         let (journal, prefixes) = (journal_id.to_string(), Arc::clone(&self.prefixes));
         self.change_log(move |db| {
             db.with_origin(origin, |db| {
-                db.change_records(&journal, &records, on_conflict, &|_, qso| {
-                    normalize_qso_fields(qso);
-                    if qso.dxcc.is_none()
-                        && let Some(info) = prefixes.lookup(&qso.callsign)
-                    {
-                        apply_prefix_info(qso, &info);
-                    }
-                    qso.validate()
+                db.change_records(&journal, &records, on_conflict, &|before, qso| {
+                    finish_edit(&prefixes, before, qso)
                 })
             })
         })
+    }
+
+    /// Podgląd zmiany pola `field` w QSO `ids`: co się zmieni, a co i dlaczego nie. Niczego nie
+    /// zapisuje. Dla pól tożsamości czyta cały dziennik, więc nie z wątku GUI.
+    pub fn plan_bulk_edit(
+        &self,
+        journal_id: &str,
+        ids: Vec<i64>,
+        field: CellField,
+        text: &str,
+    ) -> Result<BulkPlan, DbError> {
+        let journal = journal_id.to_string();
+        let (records, taken) = self.db.read_blocking(move |db| {
+            let records = db.qsos_with_extras_by_ids(&journal, &ids)?;
+            let taken = if field.is_identity() {
+                db.existing_identities(&journal)?
+            } else {
+                HashSet::new()
+            };
+            Ok((records, taken))
+        })?;
+        Ok(plan_bulk(records, field, text, taken, &|before, qso| {
+            finish_edit(&self.prefixes, before, qso)
+        }))
     }
 
     /// Cofa (`undo`) albo ponawia działanie operatora z historii dziennika.

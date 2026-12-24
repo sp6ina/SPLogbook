@@ -16,6 +16,7 @@ pub mod entry;
 pub mod gui;
 pub mod history;
 pub mod ledger;
+pub mod log_grid;
 pub mod log_pipeline;
 pub mod log_view;
 pub mod marketplace;

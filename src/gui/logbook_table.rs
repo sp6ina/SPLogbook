@@ -6,7 +6,9 @@ use crate::core::i18n::{Language, Msg, key, tr};
 use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
 use crate::gui::app::app_history::reverse_label;
+use crate::gui::log_grid::{self, GridView};
 use crate::gui::qso_entry::{STANDARD_BANDS, STANDARD_MODES};
+use crate::gui::state::log_view::EditingText;
 use crate::gui::theme::{
     SPACE_MD, SPACE_XL, TEXT_BODY, TEXT_SUBHEADING, ThemeExt, danger_button, mono_table_cell,
     primary_button, secondary_button, section_header,
@@ -243,8 +245,10 @@ fn sort_header_btn(
     } else {
         ""
     };
+    // Poza kolejnością `Tab`: z klawiatury nagłówek obsługuje tabela.
+    let text = egui::RichText::new(format!("{label}{arrow}")).strong();
     let clicked = ui
-        .button(egui::RichText::new(format!("{label}{arrow}")).strong())
+        .add(egui::Button::new(text).sense(egui::Sense::CLICK))
         .clicked();
     if clicked {
         if sort_col == col_id {
@@ -257,7 +261,17 @@ fn sort_header_btn(
     }
 }
 
-fn sort_col_id_for(col_id: &str) -> Option<u8> {
+/// Nazwa kolumny `id` z ustawień tabeli.
+pub(crate) fn column_name(
+    config: &crate::core::station::AppConfig,
+    id: &str,
+    lang: Language,
+) -> String {
+    let column = config.logbook_columns.iter().find(|column| column.id == id);
+    col_display_name(id, column.map_or("", |column| &column.label), lang)
+}
+
+pub(crate) fn sort_col_id_for(col_id: &str) -> Option<u8> {
     match col_id {
         "date" => Some(0),
         "callsign" => Some(1),
@@ -384,6 +398,94 @@ fn render_log_empty_state(
     clear_filter
 }
 
+/// Treść jednej komórki tabeli.
+fn render_cell(
+    ui: &mut egui::Ui,
+    qso: &crate::core::qso::QsoRecord,
+    column: &str,
+    number: Option<usize>,
+    palette: &crate::gui::theme::Palette,
+) {
+    match column {
+        "nr" => {
+            ui.label(number.map_or_else(|| "—".to_string(), |number| number.to_string()));
+        }
+        "date" => {
+            ui.label(&qso.qso_date);
+        }
+        "time" => {
+            ui.label(mono_table_cell(&qso.time_on));
+        }
+        "callsign" => {
+            let call_color = if qso.lotw_qsl_rcvd == "Y" {
+                palette.qsl_rcvd
+            } else {
+                palette.accent
+            };
+            ui.label(mono_table_cell(&qso.callsign).strong().color(call_color));
+        }
+        "band" => {
+            ui.label(&qso.band);
+        }
+        "mode" => {
+            ui.label(egui::RichText::new(&qso.mode).color(palette.text_primary));
+        }
+        "rst_s" => {
+            ui.label(&qso.rst_sent);
+        }
+        "rst_r" => {
+            ui.label(&qso.rst_rcvd);
+        }
+        "country" => {
+            ui.label(qso.country.as_deref().unwrap_or("-"));
+        }
+        "name" => {
+            ui.label(qso.name.as_deref().unwrap_or(""));
+        }
+        "qsl" => {
+            ui.horizontal(|ui| {
+                if qso.lotw_qsl_rcvd == "Y" {
+                    ui.colored_label(palette.qsl_rcvd, "L");
+                }
+                if qso.eqsl_qsl_rcvd == "Y" {
+                    ui.colored_label(palette.qsl_sent, "E");
+                }
+                if qso.qsl_rcvd == "Y" {
+                    ui.colored_label(palette.qsl_queued, "Q");
+                }
+                if qso.lotw_qsl_rcvd != "Y" && qso.eqsl_qsl_rcvd != "Y" && qso.qsl_rcvd != "Y" {
+                    ui.label("-");
+                }
+            });
+        }
+        "freq" => {
+            let freq_str = qso
+                .freq
+                .as_ref()
+                .map(std::string::ToString::to_string)
+                .unwrap_or_default();
+            ui.label(mono_table_cell(freq_str));
+        }
+        "cqz" => {
+            let cqz_str = qso
+                .cqz
+                .as_ref()
+                .map(std::string::ToString::to_string)
+                .unwrap_or_default();
+            ui.label(cqz_str);
+        }
+        "iota" => {
+            ui.label(qso.iota.as_deref().unwrap_or(""));
+        }
+        "comment" => {
+            ui.label(qso.comment.as_deref().unwrap_or(""));
+        }
+        _ => {
+            ui.label("");
+        }
+    }
+}
+
 /// Wiersze bieżącej strony: `id` wyniku silnika `LogIndex` i wiersze z cache stron
 /// (`v1.5.0` #5).
 struct PageRows {
@@ -434,6 +536,8 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         return;
     }
     let total = app.log_view_total();
+    app.sync_grid(log_grid::is_in_use(app, ui.ctx()));
+    log_grid::handle_keys(app, ui.ctx());
     let mut window = app.log_view.pagination_window(total);
 
     // Aktywny filtr drill-down ze statystyk — widoczny pasek z przyciskiem czyszczenia
@@ -567,6 +671,9 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             {
                 app.log_view.confirm_bulk_delete = true;
             }
+            if ui.button(tr(key::BULK_TITLE, lang)).clicked() {
+                app.open_bulk_edit();
+            }
             if a11y::named(ui.button("✕"), tr(key::LOG_CLEAR_SELECTION, lang))
                 .on_hover_text(tr(key::LOG_CLEAR_SELECTION, lang))
                 .clicked()
@@ -588,6 +695,7 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             app.clear_advanced_filter();
             app.gui.dialogs.advanced_filter_dialog.is_filtered_active = false;
         }
+        app.log_view.grid.focus_requested = false;
         return;
     }
 
@@ -643,17 +751,45 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         && page_ids
             .iter()
             .all(|id| app.log_view.selected_qso_ids.contains(id));
-    let mut select_all = all_selected;
+    let mut toggle_page = false;
 
     let row_height = 22.0;
 
     // H-13: tabela jest celem kontekstu fokusu `LogTable` (osiągalna klawiszem Tab). Klik w
     // wiersz nie zabiera fokusu, więc globalne skróty działają dalej.
-    let _table_focus = ui.interact(
+    let table_focus = ui.interact(
         ui.available_rect_before_wrap(),
         egui::Id::new("logbook_table"),
         egui::Sense::focusable_noninteractive(),
     );
+
+    log_grid::keep_focus(app, &table_focus);
+    let mut grid = GridView::new(app, ui.ctx(), palette);
+    let mut editor = app.log_view.grid.cell.take();
+    let mut cell_changed = false;
+    // Klik wybiera komórkę i nie zabiera fokusu (H-13), dwuklik otwiera jej edycję.
+    let (pressed, double) = ui.input(|i| {
+        let button = egui::PointerButton::Primary;
+        (
+            i.pointer.button_clicked(button),
+            i.pointer.button_double_clicked(button),
+        )
+    });
+    let mut clicked: Option<(i64, String)> = None;
+    let mut toggled: Option<i64> = None;
+    let selected_ids = &app.log_view.selected_qso_ids;
+    let is_selected = |id: Option<i64>| id.is_some_and(|id| selected_ids.contains(&id));
+    let headers: Vec<String> = visible_cols
+        .iter()
+        .map(|(id, _, _)| log_grid::header_name(app, id))
+        .collect();
+    let scroll_to = app
+        .log_view
+        .grid
+        .scroll
+        .then(|| app.log_view.grid.position.checked_sub(window.start))
+        .flatten()
+        .filter(|row| *row < page.ids.len());
 
     let mut table = TableBuilder::new(ui)
         .striped(true)
@@ -670,6 +806,10 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         );
     }
 
+    if let Some(row) = scroll_to {
+        table = table.scroll_to_row(row, None);
+    }
+
     table
         .header(22.0, |mut header| {
             // Zwarty nagłówek ("⚙") — pełna nazwa w wybranym języku w tooltipie, aby długie
@@ -679,12 +819,10 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                     .on_hover_text(tr(key::LEDGER_COL_ACTIONS, lang));
             });
             header.col(|ui| {
-                a11y::named(
-                    ui.checkbox(&mut select_all, ""),
-                    tr(key::A11Y_LOG_SELECT_ALL, lang),
-                );
+                let name = || tr(key::A11Y_LOG_SELECT_ALL, lang).to_string();
+                toggle_page = log_grid::row_checkbox(ui, all_selected, name);
             });
-            for (id, label, _w) in &visible_cols {
+            for ((id, label, _w), spoken) in visible_cols.iter().zip(&headers) {
                 let label = label.clone();
                 let id = id.clone();
                 header.col(|ui| {
@@ -698,6 +836,7 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                     } else {
                         ui.label(egui::RichText::new(&label).strong());
                     }
+                    grid.mark_cell(ui, None, &id, || spoken.clone());
                 });
             }
         })
@@ -724,7 +863,7 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
                 row.col(|ui| {
                     ui.horizontal(|ui| {
-                        if a11y::named_with(ui.small_button("✏"), || {
+                        if a11y::named_with(log_grid::row_button(ui, "✏"), || {
                             format!("{}: {}", tr(key::LOG_EDIT_TOOLTIP, lang), qso.callsign)
                         })
                         .on_hover_text(tr(key::LOG_EDIT_TOOLTIP, lang))
@@ -732,7 +871,7 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                         {
                             qso_to_edit = qso_id;
                         }
-                        if a11y::named_with(ui.small_button("🗑"), || {
+                        if a11y::named_with(log_grid::row_button(ui, "🗑"), || {
                             format!("{}: {}", tr(key::LOG_DELETE_TOOLTIP, lang), qso.callsign)
                         })
                         .on_hover_text(tr(key::LOG_DELETE_TOOLTIP, lang))
@@ -741,7 +880,7 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                             qso_id_to_delete = qso_id;
                         }
                         if let Some(ref audio_path) = qso.audio_file
-                            && a11y::named_with(ui.small_button("🔊"), || {
+                            && a11y::named_with(log_grid::row_button(ui, "🔊"), || {
                                 format!("{}: {}", tr(key::A11Y_LOG_PLAY_AUDIO, lang), qso.callsign)
                             })
                             .clicked()
@@ -755,8 +894,7 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
                 row.col(|ui| {
                     if let Some(id) = qso_id {
-                        let mut checked = app.log_view.selected_qso_ids.contains(&id);
-                        if a11y::named_with(ui.checkbox(&mut checked, ""), || {
+                        let name = || {
                             format!(
                                 "{}: {} {} {}",
                                 tr(key::A11Y_LOG_SELECT_ROW, lang),
@@ -764,122 +902,72 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                 qso.qso_date,
                                 qso.time_on
                             )
-                        })
-                        .changed()
-                        {
-                            if checked {
-                                app.log_view.selected_qso_ids.insert(id);
-                            } else {
-                                app.log_view.selected_qso_ids.remove(&id);
-                            }
+                        };
+                        if log_grid::row_checkbox(ui, is_selected(qso_id), name) {
+                            toggled = Some(id);
                         }
                     }
                 });
 
-                for (col_id, _label, _w) in &visible_cols {
-                    row.col(|ui| match col_id.as_str() {
-                        "nr" => {
-                            ui.label(
-                                qso_number(qso, index_snapshot.as_ref())
-                                    .map_or_else(|| "—".to_string(), |number| number.to_string()),
-                            );
+                for (col_id, label, _w) in &visible_cols {
+                    let (_, cell) = row.col(|ui| {
+                        let editor = editor.as_mut().filter(|cell| {
+                            Some(cell.id) == qso_id && cell.field.column() == col_id
+                        });
+                        if let Some(editor) = editor {
+                            cell_changed |=
+                                log_grid::render_cell_editor(ui, editor, &palette, label);
+                            return;
                         }
-                        "date" => {
-                            ui.label(&qso.qso_date);
-                        }
-                        "time" => {
-                            ui.label(mono_table_cell(&qso.time_on));
-                        }
-                        "callsign" => {
-                            let call_color = if qso.lotw_qsl_rcvd == "Y" {
-                                palette.qsl_rcvd
-                            } else {
-                                palette.accent
+                        let number = (col_id == "nr")
+                            .then(|| qso_number(qso, index_snapshot.as_ref()))
+                            .flatten();
+                        render_cell(ui, qso, col_id, number, &palette);
+                        grid.mark_cell(ui, qso_id, col_id, || {
+                            let value = match number {
+                                Some(number) => number.to_string(),
+                                None => log_grid::cell_text(qso, col_id),
                             };
-                            ui.label(mono_table_cell(&qso.callsign).strong().color(call_color));
-                        }
-                        "band" => {
-                            ui.label(&qso.band);
-                        }
-                        "mode" => {
-                            ui.label(egui::RichText::new(&qso.mode).color(palette.text_primary));
-                        }
-                        "rst_s" => {
-                            ui.label(&qso.rst_sent);
-                        }
-                        "rst_r" => {
-                            ui.label(&qso.rst_rcvd);
-                        }
-                        "country" => {
-                            ui.label(qso.country.as_deref().unwrap_or("-"));
-                        }
-                        "name" => {
-                            ui.label(qso.name.as_deref().unwrap_or(""));
-                        }
-                        "qsl" => {
-                            ui.horizontal(|ui| {
-                                if qso.lotw_qsl_rcvd == "Y" {
-                                    ui.colored_label(palette.qsl_rcvd, "L");
-                                }
-                                if qso.eqsl_qsl_rcvd == "Y" {
-                                    ui.colored_label(palette.qsl_sent, "E");
-                                }
-                                if qso.qsl_rcvd == "Y" {
-                                    ui.colored_label(palette.qsl_queued, "Q");
-                                }
-                                if qso.lotw_qsl_rcvd != "Y"
-                                    && qso.eqsl_qsl_rcvd != "Y"
-                                    && qso.qsl_rcvd != "Y"
-                                {
-                                    ui.label("-");
-                                }
-                            });
-                        }
-                        "freq" => {
-                            let freq_str = qso
-                                .freq
-                                .as_ref()
-                                .map(std::string::ToString::to_string)
-                                .unwrap_or_default();
-                            ui.label(mono_table_cell(freq_str));
-                        }
-                        "cqz" => {
-                            let cqz_str = qso
-                                .cqz
-                                .as_ref()
-                                .map(std::string::ToString::to_string)
-                                .unwrap_or_default();
-                            ui.label(cqz_str);
-                        }
-                        "iota" => {
-                            ui.label(qso.iota.as_deref().unwrap_or(""));
-                        }
-                        "comment" => {
-                            ui.label(qso.comment.as_deref().unwrap_or(""));
-                        }
-                        _ => {
-                            ui.label("");
-                        }
+                            let selected = is_selected(qso_id);
+                            log_grid::spoken_cell(label, &value, &qso.callsign, selected, lang)
+                        });
                     });
+                    // Etykiety przejmują klik (da się w nich zaznaczyć tekst), więc liczy się
+                    // miejsce wskaźnika, a nie klik komórki.
+                    if (pressed || double) && cell.contains_pointer() {
+                        clicked = qso_id.map(|id| (id, col_id.clone()));
+                    }
                 }
             });
         });
+
+    grid.describe_table(&table_focus);
+    app.log_view.grid.cell = editor;
+    if scroll_to.is_some() {
+        app.log_view.grid.scroll = false;
+    }
+    if cell_changed {
+        app.note_cell_change();
+    }
+    if let Some((id, column)) = clicked {
+        app.activate_cell(id, &column);
+        if double {
+            app.edit_active_cell();
+        }
+    }
+    if let Some(id) = toggled
+        && !app.log_view.selected_qso_ids.remove(&id)
+    {
+        app.log_view.selected_qso_ids.insert(id);
+    }
 
     // Zastosuj nowe sortowanie
     app.log_view.sort_column = new_sc;
     app.log_view.sort_asc = new_sa;
 
     // Zastosuj przełączenie zaznaczenia całej strony
-    if select_all != all_selected {
-        if select_all {
-            app.log_view
-                .selected_qso_ids
-                .extend(page_ids.iter().copied());
-        } else {
-            for id in &page_ids {
-                app.log_view.selected_qso_ids.remove(id);
-            }
-        }
+    if toggle_page {
+        app.select_page();
     }
 
     if let Some(rows) = visible_rows {
@@ -896,6 +984,13 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         app.delete_qso_by_id(id);
     }
 
+    // `Esc` w osobnym oknie dziennika; w głównym obsługuje go rejestr skrótów.
+    if app.log_view.confirm_bulk_delete
+        && ui.ctx().viewport_id() != egui::ViewportId::ROOT
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        app.log_view.confirm_bulk_delete = false;
+    }
     if app.log_view.confirm_bulk_delete {
         let count = app.log_view.selected_qso_ids.len();
         let mut open = true;
@@ -913,20 +1008,26 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 ui.label(body.arg("count", count).text(lang));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui
-                        .add(danger_button(
-                            &palette,
-                            format!("🗑 {}", tr(key::QSO_DELETE, lang)),
-                        ))
-                        .clicked()
-                    {
+                    let delete = ui.add(danger_button(
+                        &palette,
+                        format!("🗑 {}", tr(key::QSO_DELETE, lang)),
+                    ));
+                    let cancel = ui.add(secondary_button(&palette, tr(key::BTN_CANCEL, lang)));
+                    // Usunięcia ponad limit nie da się cofnąć po restarcie, więc tam `Enter`
+                    // trafia najpierw na „Anuluj”.
+                    let buttons = [delete.id, cancel.id];
+                    if !ctx.memory(|m| m.focused().is_some_and(|id| buttons.contains(&id))) {
+                        if count > BATCH_DELTA_LIMIT {
+                            cancel.request_focus();
+                        } else {
+                            delete.request_focus();
+                        }
+                    }
+                    if delete.clicked() {
                         app.log_view.confirm_bulk_delete = false;
                         app.delete_selected_qso();
                     }
-                    if ui
-                        .add(secondary_button(&palette, tr(key::BTN_CANCEL, lang)))
-                        .clicked()
-                    {
+                    if cancel.clicked() {
                         app.log_view.confirm_bulk_delete = false;
                     }
                 });
@@ -996,6 +1097,19 @@ fn render_extra_fields(ui: &mut egui::Ui, fields: &mut Vec<(String, String)>, la
     }
 }
 
+/// Czy w tej klatce naciśnięto `Enter` w polu tekstowym okna `window`. Wołane przed rysowaniem
+/// okna, bo `Enter` zabiera fokus polu.
+fn enter_in_window(app: &SpLogApp, ctx: &egui::Context, window: &str) -> bool {
+    let window = egui::Id::new(window);
+    !app.ptt.gates.ime_composing
+        && ctx.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.is_none())
+        && ctx.text_edit_focused()
+        && ctx
+            .memory(egui::Memory::focused)
+            .and_then(|id| ctx.read_response(id))
+            .is_some_and(|field| field.layer_id.id == window)
+}
+
 /// Okno dialogowe edycji rekordu QSO
 pub fn render_edit_qso_dialog(app: &mut SpLogApp, ctx: &egui::Context) {
     if app.log_view.editing_qso.is_none() {
@@ -1006,8 +1120,20 @@ pub fn render_edit_qso_dialog(app: &mut SpLogApp, ctx: &egui::Context) {
     let mut should_save = false;
     let mut should_cancel = false;
     let mut history = None;
+    let entered = enter_in_window(app, ctx, "edit_qso_dialog");
+    let view = &app.log_view;
+    let note = view
+        .editing_base
+        .as_ref()
+        .zip(view.editing_qso.as_ref())
+        .filter(|(before, after)| before.callsign != after.callsign)
+        .and_then(|(before, after)| app.recount_note(before, after));
 
     if let Some(ref mut qso) = app.log_view.editing_qso {
+        let texts = app
+            .log_view
+            .editing_text
+            .get_or_insert_with(|| EditingText::of(qso));
         // H-10: stałe ID — tytuł zmienia się z każdym znakiem pola znaku, a ID z tytułu
         // zabierało fokus z pola i resetowało pozycję okna.
         egui::Window::new(format!(
@@ -1025,12 +1151,15 @@ pub fn render_edit_qso_dialog(app: &mut SpLogApp, ctx: &egui::Context) {
                 ui.group(|ui| {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(tr(key::QSO_CALLSIGN, lang)).strong());
-                        a11y::named(
+                        let call = a11y::named(
                             ui.add(
                                 egui::TextEdit::singleline(&mut qso.callsign).desired_width(120.0),
                             ),
                             tr(key::QSO_CALLSIGN, lang),
                         );
+                        if std::mem::take(&mut texts.focus) {
+                            call.request_focus();
+                        }
                         ui.label(tr(key::QSO_BAND, lang));
                         value_combo(
                             ui,
@@ -1080,6 +1209,19 @@ pub fn render_edit_qso_dialog(app: &mut SpLogApp, ctx: &egui::Context) {
                             tr(key::QSO_RST_RCVD, lang),
                         );
                     });
+                    ui.horizontal(|ui| {
+                        for (name, text, width) in [
+                            (key::QSO_FREQ, &mut texts.frequency, 90.0),
+                            (key::GEO_CQ_ZONE, &mut texts.cq_zone, 40.0),
+                        ] {
+                            let label = ui.label(tr(name, lang));
+                            let field = egui::TextEdit::singleline(text).desired_width(width);
+                            a11y::labelled(ui.add(field), &label);
+                        }
+                    });
+                    if let Some(note) = &note {
+                        ui.label(note);
+                    }
                 });
                 ui.add_space(6.0);
                 ui.group(|ui| {
@@ -1133,6 +1275,14 @@ pub fn render_edit_qso_dialog(app: &mut SpLogApp, ctx: &egui::Context) {
                             } else {
                                 Some(value.to_uppercase())
                             };
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let label = ui.label(tr(key::QSO_IOTA, lang));
+                        let mut value = qso.iota.clone().unwrap_or_default();
+                        let field = egui::TextEdit::singleline(&mut value).desired_width(80.0);
+                        if a11y::labelled(ui.add(field), &label).changed() {
+                            qso.iota = (!value.is_empty()).then(|| value.to_uppercase());
                         }
                     });
                     ui.horizontal(|ui| {
@@ -1259,7 +1409,7 @@ pub fn render_edit_qso_dialog(app: &mut SpLogApp, ctx: &egui::Context) {
     }
     if !is_open || should_cancel {
         app.log_view.close_editor();
-    } else if should_save {
+    } else if should_save || entered {
         app.save_edited_qso();
     }
 }
