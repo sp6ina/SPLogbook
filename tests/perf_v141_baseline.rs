@@ -48,6 +48,7 @@ use splogbook::cluster::telnet::{ClusterEvent, DxSpot};
 use splogbook::core::database::LogDatabase;
 use splogbook::core::database::search::AdvancedQsoFilter;
 use splogbook::core::database::{QsoPage, QsoPageStart};
+use splogbook::core::i18n::{key, tr};
 use splogbook::core::prefix::PrefixMatcher;
 use splogbook::core::qso::QsoRecord;
 use splogbook::core::scp::ScpEngine;
@@ -809,6 +810,32 @@ impl Harness {
             .collect()
     }
 
+    /// Centre of the first drawn text equal to `wanted` (one extra frame, not measured).
+    fn text_position(&mut self, wanted: &str) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::Shape, wanted: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == wanted => {
+                    Some(text.galley.rect.translate(text.pos.to_vec2()).center())
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| walk(s, wanted)),
+                _ => None,
+            }
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(SCREEN_W, SCREEN_H),
+            )),
+            time: Some(self.sim_time),
+            focused: true,
+            ..Default::default()
+        };
+        let app = &mut self.app;
+        let output = self.ctx.run_ui(input, |ui| app.render_main_ui(ui));
+        self.sim_time += FRAME_DT;
+        output.shapes.iter().find_map(|s| walk(&s.shape, wanted))
+    }
+
     fn journal_len(&self) -> usize {
         self.app.journal_len()
     }
@@ -962,18 +989,41 @@ fn skimmer_spots_scenario(h: &mut Harness, calls: &[String]) -> Value {
             "badges_marked": marked, "needed_reload_ms": round3(needed_reload_ms) })
 }
 
+/// Bands of the four band map strips and the start of each band (kHz).
+const STRIPS: [(&str, f64); 4] = [
+    ("80m", 3_500.0),
+    ("40m", 7_000.0),
+    ("20m", 14_000.0),
+    ("15m", 21_000.0),
+];
+
+/// Station `n` of the strips: a new entity for even numbers, a call from the journal for odd ones.
+fn strip_spot(calls: &[String], n: usize) -> DxSpot {
+    let (_, start) = STRIPS[n % STRIPS.len()];
+    let khz = start + ((n / STRIPS.len()) % 1_500) as f64 * 0.2;
+    let call = if (n / STRIPS.len()).is_multiple_of(2) {
+        let letter =
+            |shift: usize| char::from(b'A' + ((n / 26_usize.pow(shift as u32)) % 26) as u8);
+        format!("T8{}{}{}{}", n % 10, letter(0), letter(1), letter(2))
+    } else {
+        calls[n % calls.len()].clone()
+    };
+    let text = format!(
+        "DX de SP{}TST: {khz:.1} {call} CW CQ {:02}{:02}Z",
+        n % 10,
+        (n / 60) % 24,
+        n % 60
+    );
+    splogbook::cluster::telnet::parse_dx_spot(&text)
+        .unwrap_or_else(|| panic!("PERF FAIL-CLOSED: cluster line {text}"))
+}
+
 /// Four band map strips with 5 000 listed spots, the "needed only" status filter and 50 cluster
 /// lines per second. Half of the stations belong to an entity that is not in the journal, so
 /// every strip draws hundreds of needed spots and hides as many. Fail-closed when it does not.
 fn bandmap_needed_scenario(h: &mut Harness, calls: &[String], work_dir: &Path) -> Value {
     use splogbook::core::bandmap_view::{BandSource, BandmapConfig, BandmapPane};
     const SPOTS: usize = 5_000;
-    const STRIPS: [(&str, f64); 4] = [
-        ("80m", 3_500.0),
-        ("40m", 7_000.0),
-        ("20m", 14_000.0),
-        ("15m", 21_000.0),
-    ];
     let dir = work_dir.join("bandmap_countries");
     std::fs::create_dir_all(&dir).expect("PERF FAIL-CLOSED: country directory");
     write_country_files(&dir);
@@ -1021,39 +1071,19 @@ fn bandmap_needed_scenario(h: &mut Harness, calls: &[String], work_dir: &Path) -
     h.app.cluster.filter_status = "NEEDED".to_string();
     h.app.cluster.badge_cache.clear();
 
-    // Station `n`: a new entity for even numbers, a call from the journal for odd ones.
-    let line = |n: usize| {
-        let (_, start) = STRIPS[n % STRIPS.len()];
-        let khz = start + ((n / STRIPS.len()) % 1_500) as f64 * 0.2;
-        let call = if (n / STRIPS.len()).is_multiple_of(2) {
-            let letter =
-                |shift: usize| char::from(b'A' + ((n / 26_usize.pow(shift as u32)) % 26) as u8);
-            format!("T8{}{}{}{}", n % 10, letter(0), letter(1), letter(2))
-        } else {
-            calls[n % calls.len()].clone()
-        };
-        let text = format!(
-            "DX de SP{}TST: {khz:.1} {call} CW CQ {:02}{:02}Z",
-            n % 10,
-            (n / 60) % 24,
-            n % 60
-        );
-        splogbook::cluster::telnet::parse_dx_spot(&text)
-            .unwrap_or_else(|| panic!("PERF FAIL-CLOSED: cluster line {text}"))
-    };
     let (tx, rx) = std::sync::mpsc::channel();
     h.app.cluster.event_rx = Some(rx);
     h.app
         .cluster
         .spots
-        .replace_all((0..SPOTS).map(line).collect());
+        .replace_all((0..SPOTS).map(|n| strip_spot(calls, n)).collect());
     let rebuilds_before = h.app.cluster.statuses.rebuilds;
     let mut budget = 0.0f64;
     let mut sent = 0usize;
     let frames = h.frames(600, |_, _| {
         budget += 50.0 * FRAME_DT;
         while budget >= 1.0 {
-            tx.send(ClusterEvent::Spot(line(SPOTS + sent)))
+            tx.send(ClusterEvent::Spot(strip_spot(calls, SPOTS + sent)))
                 .expect("PERF FAIL-CLOSED: spot channel");
             sent += 1;
             budget -= 1.0;
@@ -1087,6 +1117,167 @@ fn bandmap_needed_scenario(h: &mut Harness, calls: &[String], work_dir: &Path) -
             "strips_shown": strips.iter().map(|s| s.0).collect::<Vec<_>>(),
             "assessed_lists": rebuilds,
             "strips_hidden": strips.iter().map(|s| s.1).collect::<Vec<_>>() })
+}
+
+/// `v1.6.0` #1 (1C.3): a running CQ WW session with 3 000 QSOs, the four strips of
+/// [`bandmap_needed_scenario`] and the open spot list of the contest window, 5 000 spots and 50
+/// cluster lines per second; then 40 contest QSOs saved from the entry form. Fail-closed when the
+/// contest statuses are not on screen.
+fn contest_scenario(h: &mut Harness, calls: &[String]) -> Value {
+    use splogbook::gui::state::spot_mark::SpotRating;
+    const SPOTS: usize = 5_000;
+    const SESSION_QSOS: usize = 3_000;
+    const CONTEST: &str = "CQ World Wide DX Contest (CW)";
+    const CONTEST_BANDS: [&str; 6] = ["160m", "80m", "40m", "20m", "15m", "10m"];
+    /// Frames after a saved QSO in which its background work may still arrive.
+    const FRAMES_AFTER_SAVE: usize = 4;
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("PERF FAIL-CLOSED: clock")
+        .as_secs() as i64;
+    let journal = h.app.active_journal.id.clone();
+    let rows: Vec<QsoRecord> = (0..SESSION_QSOS)
+        .map(|n| {
+            let at = now - 40 * 3_600 + 45 * n as i64;
+            let (year, month, day) = civil_from_days(at / 86_400);
+            let second = at % 86_400;
+            let band = CONTEST_BANDS[n % CONTEST_BANDS.len()];
+            let mut qso = QsoRecord::new(calls[n % calls.len()].clone(), band, "CW");
+            qso.qso_date = format!("{year:04}{month:02}{day:02}");
+            qso.time_on = format!(
+                "{:02}{:02}{:02}",
+                second / 3_600,
+                second / 60 % 60,
+                second % 60
+            );
+            if let Some(country) = h.app.services.prefix_matcher.lookup(&qso.callsign) {
+                qso.dxcc = Some(country.dxcc);
+                qso.cqz = Some(country.cqz);
+                qso.continent = Some(country.continent);
+                qso.srx_string = Some(format!("599 {:02}", country.cqz));
+            }
+            qso.contest_id = Some("CQ-WW-CW".to_string());
+            qso.journal_id = Some(journal.clone());
+            qso
+        })
+        .collect();
+    let inserted = h
+        .app
+        .services
+        .db
+        .write_blocking(move |db| db.batch_insert_qsos(&rows))
+        .expect("PERF FAIL-CLOSED: contest QSOs");
+    assert_eq!(
+        inserted, SESSION_QSOS,
+        "PERF FAIL-CLOSED: partial contest log"
+    );
+    h.app.config.station.callsign = "SP1TST".to_string();
+    h.app.contest.name = CONTEST.to_string();
+    h.app.start_contest_session();
+    if let Some(session) = h.app.contest.session.as_mut() {
+        session.started_at = now - 48 * 3_600;
+    }
+    let started = Instant::now();
+    assert!(
+        h.app.settle_log(READY_LIMIT) && h.app.settle_needed(READY_LIMIT),
+        "PERF FAIL-CLOSED: the contest session never loaded"
+    );
+    let session_load_ms = ms(started.elapsed());
+
+    let panel = h.app.views.panel_mut(Tile::Contest);
+    panel.visible = true;
+    panel.floating = true;
+    let _ = h.frames(3, |_, _| Vec::new());
+    let list = tr(key::CONTEST_SPOT_LIST, h.app.gui.appearance.language);
+    let header = h
+        .text_position(list)
+        .expect("PERF FAIL-CLOSED: the contest window has no spot list");
+    let _ = h.frame(vec![egui::Event::PointerMoved(header)]);
+    for pressed in [true, false] {
+        let _ = h.frame(vec![egui::Event::PointerButton {
+            pos: header,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.cluster.event_rx = Some(rx);
+    h.app
+        .cluster
+        .spots
+        .replace_all((0..SPOTS).map(|n| strip_spot(calls, n)).collect());
+    h.app.cluster.filter_contest = "ALL".to_string();
+    let mut budget = 0.0f64;
+    let mut sent = 0usize;
+    let mut feed = |_: &mut Harness, _: usize| {
+        budget += 50.0 * FRAME_DT;
+        while budget >= 1.0 {
+            tx.send(ClusterEvent::Spot(strip_spot(calls, SPOTS + sent)))
+                .expect("PERF FAIL-CLOSED: spot channel");
+            sent += 1;
+            budget -= 1.0;
+        }
+        Vec::new()
+    };
+    let frames = h.frames(600, &mut feed);
+    let fill = tr(key::CONTEST_SPOT_FILL_ENTRY, h.app.gui.appearance.language);
+    assert!(
+        h.text_position(fill).is_some(),
+        "PERF FAIL-CLOSED: the spot list of the contest window is closed"
+    );
+    let rated = |app: &SpLogApp, wanted: fn(&SpotRating) -> bool| {
+        let list = &app.cluster.statuses.list;
+        list.iter().filter(|rating| wanted(rating)).count()
+    };
+    let mults = rated(&h.app, |r| r.contest.is_some_and(|need| need.is_mult()));
+    let dupes = rated(&h.app, |r| {
+        r.contest.is_some_and(|need| !need.is_workable())
+    });
+    assert!(
+        mults > 1_000
+            && dupes > 10
+            && rated(&h.app, |r| r.contest.is_none()) == 0
+            && h.app.cluster.spots.len() > SPOTS * 9 / 10,
+        "PERF FAIL-CLOSED: {mults} multipliers and {dupes} duplicates among {} spots",
+        h.app.cluster.spots.len()
+    );
+
+    // Every second QSO is with the entity of half of the spots.
+    let before = h.journal_len();
+    let mut save_actions = Vec::new();
+    let mut save_frames = Vec::new();
+    for n in 0..40 {
+        let band = CONTEST_BANDS[n % CONTEST_BANDS.len()];
+        h.app.entry.callsign = if n % 2 == 0 {
+            format!("T8{}Z{}", n % 10, char::from(b'A' + (n / 2) as u8))
+        } else {
+            unique_test_call(100 + n)
+        };
+        h.app.entry.band = band.to_string();
+        h.app.entry.mode = "CW".to_string();
+        h.app.entry.rst_sent = "599".to_string();
+        h.app.entry.rst_rcvd = "599".to_string();
+        let started = Instant::now();
+        h.app.save_qso();
+        save_actions.push(ms(started.elapsed()));
+        let after = h.frames(FRAMES_AFTER_SAVE, &mut feed);
+        save_frames.push(after.into_iter().fold(0.0, f64::max));
+        let _ = h.app.settle_needed(READY_LIMIT);
+    }
+    assert_eq!(
+        h.journal_len(),
+        before + 40,
+        "PERF FAIL-CLOSED: not every contest QSO was stored"
+    );
+    json!({ "frames": distribution(&frames), "session_qsos": SESSION_QSOS,
+            "spots_in_state": h.app.cluster.spots.len(), "multipliers": mults,
+            "dupes": dupes, "session_load_ms": round3(session_load_ms),
+            "session_loads": h.app.cluster.contest.session.loads(),
+            "save_action": distribution(&save_actions),
+            "worst_frame_after_save": distribution(&save_frames) })
 }
 
 fn unique_test_call(i: usize) -> String {
@@ -1755,6 +1946,10 @@ fn run_child() -> Value {
         "bandmap_needed_50_per_s".into(),
         bandmap_needed_scenario(&mut h, &pool_of_calls, &work_dir),
     );
+    scenarios.insert(
+        "contest_50_per_s".into(),
+        contest_scenario(&mut h, &pool_of_calls),
+    );
     let mem_json = |m: Option<(u64, u64, u64)>| {
         m.map_or(Value::Null, |(rss, peak, private)| {
             json!({ "rss_bytes": rss, "peak_rss_bytes": peak, "private_bytes": private })
@@ -2008,6 +2203,15 @@ const FRAME_SCENARIOS: &[(&str, &str)] = &[
     (
         "bandmap_needed_50_per_s",
         "/scenarios/bandmap_needed_50_per_s/frames",
+    ),
+    ("contest_50_per_s", "/scenarios/contest_50_per_s/frames"),
+    (
+        "contest_save_action",
+        "/scenarios/contest_50_per_s/save_action",
+    ),
+    (
+        "contest_worst_frame_after_save",
+        "/scenarios/contest_50_per_s/worst_frame_after_save",
     ),
     ("log_qso_next_frame", "/scenarios/log_qso/next_frame"),
     ("edit_qso_next_frame", "/scenarios/edit_qso/next_frame"),

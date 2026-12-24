@@ -14,6 +14,7 @@ use crate::gui::bandmap_spots::JumpDirection;
 use crate::gui::contest_spot_view::status_lines;
 use crate::gui::spot_status::legend_text;
 use crate::gui::state::SpotBadgeKind;
+use crate::gui::state::spot_mark::SpotMark;
 
 /// Program z dziennikiem testowym i trwającą sesją zawodów `name`; okno zawodów jest zamknięte.
 fn contest_app(dir: &std::path::Path, name: &str) -> Box<SpLogApp> {
@@ -582,4 +583,136 @@ fn v160_1c3_the_contest_settings_have_defaults_for_an_old_configuration() {
     let text = serde_json::to_string(&own).unwrap();
     let read: ClusterSpotSettings = serde_json::from_str(&text).unwrap();
     assert!(!read.contest_status && read.contest_jump_all);
+}
+
+fn theme_view(app: &mut SpLogApp, ui: &mut egui::Ui) {
+    crate::gui::theme_customizer::render_theme_customizer(app, ui.ctx());
+}
+
+/// Kolory, w których widok rysuje tekst `text`.
+fn text_colors(app: &mut SpLogApp, view: V150View, text: &str) -> Vec<egui::Color32> {
+    fn walk(shape: &egui::Shape, text: &str, out: &mut Vec<egui::Color32>) {
+        match shape {
+            egui::Shape::Text(t) => {
+                let sections = t.galley.job.sections.iter();
+                let sections = sections.filter(|s| {
+                    t.galley.job.text[s.byte_range.start.0..s.byte_range.end.0] == *text
+                });
+                out.extend(sections.map(|s| s.format.color));
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, text, out)),
+            _ => {}
+        }
+    }
+    let ctx = egui::Context::default();
+    let preset = app.gui.appearance.theme_preset;
+    let custom = app.config.theme_custom;
+    crate::gui::theme::ensure_applied_custom(&ctx, preset, 1.0, &custom, &app.spot_palette());
+    let mut draw = view;
+    s17g_warm_up(&ctx, app, &mut draw);
+    let mut out = Vec::new();
+    for clipped in s17g_frame(&ctx, app, Vec::new(), &mut draw) {
+        walk(&clipped.shape, text, &mut out);
+    }
+    out
+}
+
+/// Własny kolor statusu jest taki sam w tabeli klastra, na panoramie, mapie świata, w oknie
+/// zawodów, w legendzie i na panoramie SDR. Bez wyboru panorama SDR ma swój stały kolor.
+#[test]
+fn v160_1c3_own_colours_are_the_same_in_every_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = cq_ww_app(dir.path());
+    let own = [1, 230, 200, 255];
+    let mult = SpotMark::Contest {
+        need: ContestNeed::Mult,
+        atno: true,
+    };
+    let theme = mult.color(&app.gui.appearance.theme_preset.palette());
+    let row = "JA1XX ⚑ ⭐";
+    assert_eq!(text_colors(&mut app, cluster_view, row), [theme]);
+    assert_eq!(app.sdr_spot_color(mult), mult.sdr_color());
+
+    app.config.cluster_spots.contest_status = true;
+    let colors = &mut app.config.spot_colors.own;
+    colors.insert("mult".to_string(), [own[0], own[1], own[2]]);
+    assert_eq!(app.sdr_spot_color(mult), 0xFF01_E6C8);
+    let mut wrong = Vec::new();
+    let mut expect = |app: &mut SpLogApp, name: &str, view: V150View, text: &str| {
+        let colors = text_colors(app, view, text);
+        if colors.is_empty() || colors.iter().any(|color| color.to_array() != own) {
+            wrong.push(format!("{name}, {text}: {colors:?}"));
+        }
+    };
+    expect(&mut app, "cluster", cluster_view, row);
+    expect(&mut app, "band map", bandmap_view, row);
+    expect(&mut app, "world map", map_view, "⚑ ⭐");
+    let open_list: V150View = |app, ui| {
+        crate::gui::contest_spot_view::render_spot_list(app, ui);
+    };
+    expect(&mut app, "contest window", open_list, row);
+    let legend = "⚑ multiplier";
+    expect(&mut app, "band map legend", bandmap_view, legend);
+    expect(&mut app, "world map legend", map_view, legend);
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// Okno wyglądu: zestaw, powód odrzucenia koloru, ostrzeżenie o podobnych kolorach, reset jednego
+/// i wszystkich. Wybór jest w zapisywanej konfiguracji.
+#[test]
+fn v160_1c3_the_theme_window_edits_the_status_colours() {
+    use crate::core::station::SpotColorSet;
+    let mut app = qso_form_test_app();
+    app.gui.appearance.language = Language::En;
+    app.open_theme_customizer([56, 189, 248]);
+    let ctx = egui::Context::default();
+    let _ = v150_click(&ctx, &mut app, theme_view, "Colour-blind safe");
+    assert_eq!(app.config.spot_colors.set, SpotColorSet::ColorBlind);
+    assert_eq!(
+        app.snapshot_config().spot_colors.set,
+        SpotColorSet::ColorBlind
+    );
+
+    let own = &mut app.config.spot_colors.own;
+    own.insert("new_band".to_string(), [20, 30, 60]);
+    own.insert("new_dxcc".to_string(), [0x56, 0xB4, 0xE8]);
+    let rejected = "new band: the contrast with the background is 1.1:1, at least 4.5:1 is needed. \
+                    The theme colour is used instead.";
+    let similar = "Almost the same colour: ⭐ new country (ATNO) and ◆ new mode. Only the symbol \
+                   tells them apart.";
+    assert_eq!(shown(&ctx, &mut app, theme_view, rejected), 1);
+    assert_eq!(shown(&ctx, &mut app, theme_view, similar), 1);
+
+    let restore = "Restore the status colour: new country (ATNO)";
+    let _ = v150_click(&ctx, &mut app, theme_view, restore);
+    let left: Vec<_> = app.config.spot_colors.own.keys().cloned().collect();
+    assert_eq!(left, ["new_band"]);
+    assert_eq!(shown(&ctx, &mut app, theme_view, similar), 0);
+    let all = "Remove all own status colours";
+    let _ = v150_click(&ctx, &mut app, theme_view, all);
+    assert!(app.config.spot_colors.own.is_empty());
+    assert_eq!(app.config.spot_colors.set, SpotColorSet::ColorBlind);
+}
+
+/// Próbki i przyciski mają nazwy ze statusem w każdym języku.
+#[test]
+fn v160_1c3_a11y_the_status_colours_are_named() {
+    let mut app = qso_form_test_app();
+    app.open_theme_customizer([56, 189, 248]);
+    app.config
+        .spot_colors
+        .own
+        .insert("mult".to_string(), [255, 200, 0]);
+    for lang in Language::ALL {
+        app.gui.appearance.language = lang;
+        let tree = v150_settle(&egui::Context::default(), &mut app, theme_view);
+        v150_assert_named("theme window", &tree);
+        let mut names = tree.names_with_role(egui::accesskit::Role::Button);
+        names.extend(tree.names_with_role(egui::accesskit::Role::ColorWell));
+        for title in [key::THEME_SPOTS_COLOR_OF, key::THEME_SPOTS_RESET_OF] {
+            let name = Msg::new(title).arg("status", ContestNeed::Mult.name(lang));
+            let name = name.text(lang);
+            assert!(names.contains(&name), "{lang:?}: {name} in {names:?}");
+        }
+    }
 }

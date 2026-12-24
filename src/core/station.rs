@@ -757,6 +757,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub theme_custom: ThemeCustomization,
 
+    /// Kolory statusów spotów.
+    #[serde(default)]
+    pub spot_colors: SpotColors,
+
     /// Widoczność i kolejność elementów paska stanu.
     #[serde(default)]
     pub status_bar: StatusBarConfig,
@@ -897,6 +901,7 @@ impl std::fmt::Debug for AppConfig {
             .field("cluster_spots", &self.cluster_spots)
             .field("bandplan", &self.bandplan.is_some())
             .field("theme_custom", &self.theme_custom)
+            .field("spot_colors", &self.spot_colors)
             .field("status_bar", &self.status_bar)
             .field("bandmap", &self.bandmap)
             .finish()
@@ -1523,6 +1528,33 @@ pub struct ThemeCustomization {
     pub density: UiDensity,
 }
 
+/// Gotowy zestaw kolorów statusów spotów.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpotColorSet {
+    /// Paleta Okabe-Ito, rozróżnialna przy zaburzeniach widzenia barw.
+    ColorBlind,
+    /// Statusy zawodów w kolorach znanych z N1MM Logger+.
+    N1mm,
+    /// Kolory motywu; także zestaw nieznany w tej wersji programu.
+    #[default]
+    #[serde(other)]
+    Theme,
+}
+
+impl SpotColorSet {
+    pub const ALL: [Self; 3] = [Self::Theme, Self::ColorBlind, Self::N1mm];
+}
+
+/// Kolory statusów spotów (`v1.6.0` #1): zestaw i własne kolory pojedynczych statusów (nazwa
+/// statusu → sRGB). Status bez wpisu ma kolor zestawu, a bez zestawu — motywu.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpotColors {
+    pub set: SpotColorSet,
+    pub own: std::collections::BTreeMap<String, [u8; 3]>,
+}
+
 /// Opakowanie pliku eksportu/importu workspace (`*.spws`) z polem wersji
 /// umożliwiającym przyszłe migracje schematu.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1974,6 +2006,7 @@ impl Default for AppConfig {
             cluster_spots: ClusterSpotSettings::default(),
             bandplan: None,
             theme_custom: ThemeCustomization::default(),
+            spot_colors: SpotColors::default(),
             status_bar: StatusBarConfig::default(),
             bandmap: crate::core::bandmap_view::BandmapConfig::default(),
         }
@@ -2391,6 +2424,25 @@ mod tests {
         assert_eq!(compact.accent_rgb, None);
         let old: AppConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(old.theme_custom, ThemeCustomization::default());
+    }
+
+    #[test]
+    fn v160_1c3_spot_colours_load_from_old_and_newer_configs() {
+        let old: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.spot_colors, SpotColors::default());
+        let newer: SpotColors =
+            serde_json::from_str(r#"{"set":"neon","own":{"mult":[1,2,3],"future":[4,5,6]}}"#)
+                .unwrap();
+        assert_eq!(newer.set, SpotColorSet::Theme);
+        assert_eq!(newer.own["mult"], [1, 2, 3]);
+        for set in SpotColorSet::ALL {
+            let colors = SpotColors {
+                set,
+                ..newer.clone()
+            };
+            let text = serde_json::to_string(&colors).unwrap();
+            assert_eq!(serde_json::from_str::<SpotColors>(&text).unwrap(), colors);
+        }
     }
 
     #[test]

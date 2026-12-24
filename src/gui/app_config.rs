@@ -334,7 +334,7 @@ impl SpLogApp {
             self.entry.my_refs.pota = prof.pota_ref.clone().unwrap_or_default();
             self.entry.my_refs.sota = prof.sota_ref.clone().unwrap_or_default();
             self.log_view.bump_revision();
-            self.contest.cache.key = None;
+            self.contest.invalidate_score();
             crate::gui::statistics::invalidate_stats_cache();
             self.save_station_config();
             let prof_name = if prof.name.is_empty() {

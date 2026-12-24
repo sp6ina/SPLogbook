@@ -7,6 +7,7 @@ pub mod components;
 pub mod contrast;
 pub mod ext;
 pub mod palette;
+pub mod spot_colors;
 pub mod tokens;
 
 use crate::core::station::{ThemeCustomization, UiDensity};
@@ -17,10 +18,11 @@ pub use components::{
     StatusKind, danger_button, dock_button, primary_button, readable_on, secondary_button,
     section_header, status_badge, toast_accent, undock_button, window_icon_shapes,
 };
-pub use contrast::{contrast_ratio, relative_luminance};
+pub use contrast::{color_difference, contrast_ratio, relative_luminance};
 pub use ext::{ColorExt, ThemeExt};
 pub use palette::{
-    BandColors, MapColors, Palette, SegmentColors, ThemePreset, WaterfallPalette, waterfall_color,
+    BandColors, MapColors, Palette, SegmentColors, SpotPalette, ThemePreset, WaterfallPalette,
+    waterfall_color,
 };
 pub use tokens::{
     RADIUS_MD, RADIUS_SM, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, TEXT_BODY,
@@ -50,6 +52,7 @@ pub struct AppliedTheme {
     pub preset: ThemePreset,
     pub font_scale_bits: u32,
     pub custom: ThemeCustomization,
+    pub spots: SpotPalette,
 }
 
 /// Najmniejszy kontrast akcentu z tłem paneli i okien (WCAG 2.1, kryterium 1.4.11
@@ -100,6 +103,7 @@ impl AppliedTheme {
             preset,
             font_scale_bits: clamped.to_bits(),
             custom,
+            spots: SpotPalette::default(),
         }
     }
 
@@ -111,17 +115,22 @@ impl AppliedTheme {
 /// Zapewnia, że visuals, skala UI, style i Palette są zaaplikowane w `egui::Context`.
 /// Aktualizacja następuje wyłącznie przy pierwszym wywołaniu lub przy zmianie motywu / font_scale.
 pub fn ensure_applied(ctx: &egui::Context, preset: ThemePreset, font_scale: f32) {
-    ensure_applied_custom(ctx, preset, font_scale, &ThemeCustomization::default());
+    let custom = ThemeCustomization::default();
+    ensure_applied_custom(ctx, preset, font_scale, &custom, &SpotPalette::default());
 }
 
-/// Jak [`ensure_applied`], z własnym akcentem i gęstością interfejsu.
+/// Jak [`ensure_applied`], z własnym akcentem, gęstością interfejsu i kolorami statusów spotów.
 pub fn ensure_applied_custom(
     ctx: &egui::Context,
     preset: ThemePreset,
     font_scale: f32,
     custom: &ThemeCustomization,
+    spots: &SpotPalette,
 ) {
-    let target = AppliedTheme::with_custom(preset, font_scale, *custom);
+    let target = AppliedTheme {
+        spots: *spots,
+        ..AppliedTheme::with_custom(preset, font_scale, *custom)
+    };
     let current = ctx.data(|d| d.get_temp::<AppliedTheme>(applied_theme_id()));
 
     let needs_apply = match current {
@@ -136,7 +145,10 @@ pub fn ensure_applied_custom(
         }
     }
 
-    let palette = custom_palette(preset, custom);
+    let palette = Palette {
+        spots: *spots,
+        ..custom_palette(preset, custom)
+    };
 
     let mut visuals = if palette.is_dark {
         egui::Visuals::dark()
@@ -210,6 +222,19 @@ mod tests {
         assert_eq!(palette, ThemePreset::OperatorDark.palette());
     }
 
+    /// Zmiana koloru statusu działa od razu, bez zmiany motywu.
+    #[test]
+    fn v160_1c3_changed_spot_colours_replace_the_palette() {
+        let ctx = egui::Context::default();
+        let custom = ThemeCustomization::default();
+        let mut spots = SpotPalette::default();
+        for color in [None, Some(Color32::RED), Some(Color32::GREEN), None] {
+            spots[3] = color;
+            ensure_applied_custom(&ctx, ThemePreset::Daylight, 1.0, &custom, &spots);
+            assert_eq!(ctx.palette().spots, spots);
+        }
+    }
+
     #[test]
     fn test_ensure_applied_applies_and_caches() {
         let ctx = egui::Context::default();
@@ -252,7 +277,13 @@ mod tests {
                 accent_rgb: None,
                 density,
             };
-            ensure_applied_custom(&ctx, ThemePreset::Daylight, 1.0, &custom);
+            ensure_applied_custom(
+                &ctx,
+                ThemePreset::Daylight,
+                1.0,
+                &custom,
+                &SpotPalette::default(),
+            );
             let applied = ctx.data(|d| d.get_temp::<AppliedTheme>(applied_theme_id()));
             assert_eq!(applied.map(|a| a.custom), Some(custom));
             ctx.style_of(ctx.theme()).spacing.item_spacing
@@ -300,7 +331,7 @@ mod tests {
                     accent_rgb: Some(rgb),
                     density: UiDensity::Normal,
                 };
-                ensure_applied_custom(&ctx, preset, 1.0, &custom);
+                ensure_applied_custom(&ctx, preset, 1.0, &custom, &SpotPalette::default());
                 let selection = ctx.style_of(ctx.theme()).visuals.selection;
                 let ratio = contrast_ratio(selection.stroke.color, selection.bg_fill);
                 assert!(

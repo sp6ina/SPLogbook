@@ -602,6 +602,7 @@ fn render_tab_appearance(
                     app.gui.appearance.theme_preset,
                     app.config.font_scale,
                     &app.config.theme_custom,
+                    &app.spot_palette(),
                 );
                 app.save_station_config();
             }

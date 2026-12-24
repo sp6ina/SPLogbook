@@ -173,12 +173,22 @@ impl SpotMark {
         }
     }
 
+    /// Nazwa statusu w konfiguracji.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Award(kind) => kind.id(),
+            Self::Contest { need, .. } => need.id(),
+        }
+    }
+
+    /// Kolor wybrany przez operatora, a bez niego kolor motywu.
     #[must_use]
     pub fn color(self, palette: &Palette) -> Color32 {
-        match self {
+        palette.spots[self.index()].unwrap_or_else(|| match self {
             Self::Award(kind) => kind.color(palette),
             Self::Contest { need, .. } => need.color(palette),
-        }
+        })
     }
 
     /// Ważność na panoramie: mniejsza liczba = pierwszeństwo miejsca i rysowania.
@@ -238,7 +248,7 @@ impl SpotRating {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gui::theme::ThemePreset;
+    use crate::gui::theme::{SpotPalette, ThemePreset};
     use eframe::egui;
 
     /// Każdy status zawodów ma własny symbol, który jest we wbudowanych czcionkach, i w każdym
@@ -268,6 +278,9 @@ mod tests {
     fn v160_1c3_marks_are_numbered_and_ordered_by_importance() {
         let indexes: Vec<usize> = SpotMark::all().map(SpotMark::index).collect();
         assert_eq!(indexes, (0..SpotMark::STATUSES).collect::<Vec<_>>());
+        assert_eq!(SpotPalette::default().len(), SpotMark::STATUSES);
+        let ids: std::collections::HashSet<_> = SpotMark::all().map(SpotMark::id).collect();
+        assert_eq!(ids.len(), SpotMark::STATUSES);
         let ranks = ContestNeed::ALL.map(|need| SpotMark::Contest { need, atno: false }.rank());
         assert_eq!(ranks, [0, 1, 2, 3, 4, 5]);
     }

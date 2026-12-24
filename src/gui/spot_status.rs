@@ -13,6 +13,8 @@ use crate::core::spot_need::{NeedReason, SpotAssessment, known_band};
 use crate::gui::app::SpLogApp;
 use crate::gui::state::SpotBadgeKind;
 use crate::gui::state::spot_mark::SpotMark;
+use crate::gui::theme::ThemeExt;
+use eframe::egui;
 
 /// Legenda wszystkich statusów, które mają symbol: do dyplomów albo — `contest` — zawodów. W
 /// zawodach nowy kraj (ATNO) ma swój symbol obok statusu.
@@ -28,6 +30,27 @@ pub(crate) fn legend_text(contest: bool, lang: Language) -> String {
     Msg::new(key::CLUSTER_BADGE_LEGEND)
         .arg("items", items.join(" · "))
         .text(lang)
+}
+
+/// Legenda, w której każdy status ma kolor używany na listach i panoramie.
+pub(crate) fn legend(ui: &mut egui::Ui, contest: bool, lang: Language, size: f32) {
+    let palette = ui.palette();
+    let text = legend_text(contest, lang);
+    let mut job = egui::text::LayoutJob::default();
+    let mut add = |text: &str, color| {
+        let format = egui::TextFormat::simple(egui::FontId::proportional(size), color);
+        job.append(text, 0.0, format);
+    };
+    let mut rest = text.as_str();
+    for mark in SpotMark::all() {
+        if let Some((before, after)) = rest.split_once(&mark.label(lang)) {
+            add(before, palette.text_muted);
+            add(&mark.label(lang), mark.color(&palette));
+            rest = after;
+        }
+    }
+    add(rest, palette.text_muted);
+    ui.label(job);
 }
 
 fn state_key(status: SlotStatus) -> Key {

@@ -495,6 +495,7 @@ impl SpLogApp {
             self.gui.appearance.theme_preset,
             self.config.font_scale,
             &self.config.theme_custom,
+            &self.spot_palette(),
         );
 
         // Faza Chrome: paski menu i statusu stacji

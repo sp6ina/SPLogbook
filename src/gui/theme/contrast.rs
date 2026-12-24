@@ -3,17 +3,17 @@
 
 use eframe::egui::Color32;
 
+fn srgb_to_linear(channel: u8) -> f32 {
+    let c = channel as f32 / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
 /// Oblicza względną luminancję (relative luminance) składowej sRGB zgodnie z WCAG 2.1.
 pub fn relative_luminance(color: Color32) -> f32 {
-    let srgb_to_linear = |c_u8: u8| -> f32 {
-        let c = c_u8 as f32 / 255.0;
-        if c <= 0.04045 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
-    };
-
     let r = srgb_to_linear(color.r());
     let g = srgb_to_linear(color.g());
     let b = srgb_to_linear(color.b());
@@ -28,6 +28,28 @@ pub fn contrast_ratio(c1: Color32, c2: Color32) -> f32 {
     let l2 = relative_luminance(c2);
     let (l_bright, l_dark) = if l1 > l2 { (l1, l2) } else { (l2, l1) };
     (l_bright + 0.05) / (l_dark + 0.05)
+}
+
+/// Różnica barw CIE 1976 ΔE*ab (sRGB, biel D65): 0 — ten sam kolor, około 100 — czerń i biel.
+pub fn color_difference(c1: Color32, c2: Color32) -> f32 {
+    let (a, b) = (lab(c1), lab(c2));
+    (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt()
+}
+
+/// Barwa w przestrzeni CIE L*a*b*.
+fn lab(color: Color32) -> [f32; 3] {
+    let [r, g, b] = [color.r(), color.g(), color.b()].map(srgb_to_linear);
+    let f = |t: f32| {
+        if t > 216.0 / 24389.0 {
+            t.cbrt()
+        } else {
+            (24389.0 / 27.0 * t + 16.0) / 116.0
+        }
+    };
+    let x = f((0.412_456 * r + 0.357_576 * g + 0.180_437 * b) / 0.950_47);
+    let y = f(relative_luminance(color));
+    let z = f((0.019_334 * r + 0.119_192 * g + 0.950_304 * b) / 1.088_83);
+    [116.0 * y - 16.0, 500.0 * (x - y), 200.0 * (y - z)]
 }
 
 #[cfg(test)]
@@ -48,6 +70,18 @@ mod tests {
 
         let self_ratio = contrast_ratio(white, white);
         assert!((self_ratio - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn v160_1c3_colour_difference_follows_cie_lab() {
+        let [black, white] = [Color32::BLACK, Color32::WHITE];
+        assert!((color_difference(black, white) - 100.0).abs() < 0.1);
+        assert!(color_difference(white, white) < 1e-3);
+        // Czerwień sRGB ma w CIE L*a*b* (D65) współrzędne 53,2; 80,1; 67,2.
+        let red = lab(Color32::from_rgb(255, 0, 0));
+        for (value, expected) in red.into_iter().zip([53.2, 80.1, 67.2]) {
+            assert!((value - expected).abs() < 0.2, "{red:?}");
+        }
     }
 
     #[test]

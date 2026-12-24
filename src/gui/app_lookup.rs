@@ -426,7 +426,8 @@ impl SpLogApp {
             _ => None,
         };
         let mode = self.spot_mode(spot).map(|m| m.log_mode().to_string());
-        let color_argb = self.spot_rating(spot).mark().sdr_color();
+        let mark = self.spot_rating(spot).mark();
+        let color_argb = self.sdr_spot_color(mark);
         // Ograniczona kolejka (H-04): seria spotów z klastra nie opóźnia zwolnienia PTT;
         // nadmiar ponad pojemność kolejki jest pomijany.
         let _ = self

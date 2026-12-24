@@ -1154,7 +1154,7 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   corrected automatically; a review tool that changes them only after the operator's
   confirmation is planned.
 
-## 16. `1.6.0` development line — confirmations and spot marks (2026-12-23)
+## 16. `1.6.0` development line — confirmations, spot marks and contests (2026-12-24)
 
 * **V160-L1 (P3) — older QSOs stored with a `V` or lowercase `y` confirmation are not counted.**
   Up to `1.5.0` an ADIF import stored `QSL_RCVD`, `LOTW_QSL_RCVD` and `EQSL_QSL_RCVD` exactly as
@@ -1174,6 +1174,16 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   marks know only new entity, new band and worked before, and with a dial frequency outside the
   amateur bands they can show a worked entity as a new band. The spot settings (confirmation, marks
   shown, counted bands) do not change them either.
+* **V160-L3 (P3) — a contest multiplier that is only in the exchange stays "possible".** The mark
+  `⚐` is not a promise. A US state, a Canadian or Spanish province, a Polish voivodeship, a DOK, a
+  Swiss canton, a Ukrainian oblast, a licence year and every ITU zone of the IARU HF contest are
+  known only after the exchange. A CQ zone is certain only when the country files give one zone for
+  the whole country, so stations in the USA, Canada, Russia, China, Australia and other large
+  countries have a possible zone multiplier until all zones of the country are worked on the band.
+* **V160-L4 (P3) — IARU HF headquarters stations.** Only a callsign that ends with `HQ` is shown as a
+  possible headquarters multiplier. Society stations with other calls and IARU officials (`AC`,
+  `R1`, `R2`, `R3`) are shown like any other station; the score counts them from the exchange.
+* `/MM` and `/AM` stations have no country and no zone, so they get no multiplier from them.
 
 ## Transmit policy and current limitations (`1.4.0`)
 

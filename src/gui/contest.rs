@@ -2,9 +2,7 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 use crate::core::contest_rules::{RULES, detect_duplicate, find_rule};
-use crate::core::contest_stats::{
-    MultKind, MultMatrix, RateStats, compute_mult_matrix, compute_rate,
-};
+use crate::core::contest_stats::{MultKind, MultMatrix, RateStats, compute_rate};
 use crate::core::exchange::{
     ExchangeField, ExchangeIssue, ParsedExchange, apply_to_qso, fields_from_format_string,
     parse_exchange,
@@ -270,58 +268,13 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             .map(|s| (s.contest_id.clone(), s.started_at, s.ended_at)),
     };
 
-    let cache_hit = app.contest.cache.key.as_ref() == Some(&current_key);
-    if !cache_hit {
-        // Wynik obejmuje wyłącznie QSO sesji zawodów, nie cały dziennik: kandydaci z okna
-        // `chrono_utc` sesji przez pulę RO (`v1.5.0` #5), potem dokładny filtr sesji.
-        let mut session_qsos = match app.contest.session.as_ref() {
-            Some(session) => {
-                let (from, to) = session.chrono_window();
-                let journal = app.active_journal.id.clone();
-                let candidates = app
-                    .services
-                    .db
-                    .read_blocking(move |db| db.qsos_in_chrono_window(&journal, from, to))
-                    .unwrap_or_else(|e| {
-                        log::warn!("contest session QSOs could not be read: {e}");
-                        Vec::new()
-                    });
-                session.qsos(&candidates)
-            }
-            None => Vec::new(),
-        };
-        // Tempo i kontrola duplikatów zakładają kolejność od najnowszego QSO.
-        session_qsos
-            .sort_by_key(|q| std::cmp::Reverse(crate::core::database::schema::chrono_key(q)));
-
-        let scoreboard = app.contest_score(&session_qsos, my_dxcc, my_cqzone);
-
-        let mult_matrix = if mult_kind != MultKind::None && !rule_bands.is_empty() {
-            let band_refs: Vec<&str> = rule_bands.iter().map(std::string::String::as_str).collect();
-            compute_mult_matrix(mult_kind, &band_refs, &session_qsos)
-        } else {
-            MultMatrix::default()
-        };
-
-        let mut bands = std::collections::HashMap::new();
-        for qso in &session_qsos {
-            *bands.entry(qso.band.clone()).or_insert(0) += 1;
-        }
-        let mut band_vec: Vec<_> = bands.into_iter().collect();
-        band_vec.sort_by_key(|a| std::cmp::Reverse(a.1));
-
-        app.contest.cache.scoreboard = scoreboard;
-        app.contest.cache.mult_matrix = mult_matrix;
-        app.contest.cache.band_breakdown = band_vec;
-        app.contest.cache.session_qsos = session_qsos;
-        app.contest.cache.key = Some(current_key);
-    }
+    app.refresh_contest_score(current_key, mult_kind, &rule_bands);
 
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
-    if !cache_hit || app.contest.cache.rate_cached_at_sec != now_secs {
+    if app.contest.cache.rate_cached_at_sec != now_secs {
         let rows = &app.contest.cache.session_qsos;
         let window = crate::core::contest_stats::rate_window_len(rows, now_secs);
         app.contest.cache.rate = compute_rate(rows.get(..window).unwrap_or(rows), now_secs);

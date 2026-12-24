@@ -12012,6 +12012,7 @@ fn p1_f21_cabrillo_export_is_untruncated_and_journal_scoped_guard() {
     let cabrillo = p1_f20_read("src/core/cabrillo.rs");
     let contest_stats = p1_f20_read("src/core/contest_stats.rs");
     let gui_contest = p1_f20_read("src/gui/contest.rs");
+    let app_contest = p1_f20_read("src/gui/app_contest.rs");
 
     // 1. Brak obcinających selektorów `get_recent_qsos*` i limitu 10 000 w `src/gui/app_export.rs`.
     for forbidden in [
@@ -12094,7 +12095,7 @@ fn p1_f21_cabrillo_export_is_untruncated_and_journal_scoped_guard() {
     }
 
     // 3. `compute_scoreboard` porządkuje rekordy tym samym kanonicznym kluczem rosnącym,
-    //    a okno kontestowe odświeża cache z pełnego dziennika `get_all_qsos_for_journal`.
+    //    a okno kontestowe odświeża cache z QSO sesji aktywnego dziennika.
     let contest_stats_prod = contest_stats
         .split("#[cfg(test)]")
         .next()
@@ -12104,10 +12105,19 @@ fn p1_f21_cabrillo_export_is_untruncated_and_journal_scoped_guard() {
         "F-21: compute_scoreboard must sort records with canonical_qso_sort_key before deduplication and scoring"
     );
     assert!(
-        gui_contest.contains("let journal = app.active_journal.id.clone();")
-            && gui_contest.contains("db.qsos_in_chrono_window(&journal, from, to)")
-            && gui_contest.contains("session.qsos(&candidates)"),
-        "F-21: render_contest_window must refresh ContestCache from the active journal's session window"
+        gui_contest.contains("log_identity: app.active_journal.id.clone(),")
+            && gui_contest.contains("app.refresh_contest_score(current_key,")
+            && app_contest.contains("let journal = self.key.log_identity.clone();")
+            && app_contest.contains("db.qsos_in_chrono_window(&journal, from, to)")
+            && app_contest.contains("session.qsos(&candidates)"),
+        "F-21: the contest window must refresh ContestCache from the active journal's session window"
+    );
+    // `v1.6.0` 1C.3: odczyt sesji i punktację robi wątek tła, nie klatka.
+    assert!(
+        !gui_contest.contains("qsos_in_chrono_window")
+            && !gui_contest.contains("read_blocking")
+            && !gui_contest.contains("compute_scoreboard"),
+        "F-21: the contest window must not read or score the session in a frame"
     );
 }
 

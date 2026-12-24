@@ -120,6 +120,7 @@ impl SpLogApp {
         self.log.index = None;
         self.cluster.needed.reset();
         self.cluster.contest.session.reset();
+        self.contest.invalidate_score();
         self.log.index_stamp += 1;
         self.log.result = None;
         self.log.result_key = None;

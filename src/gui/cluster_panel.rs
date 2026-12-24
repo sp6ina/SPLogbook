@@ -9,7 +9,7 @@ use crate::core::spot_need::{NeedRules, SpotConfirmation};
 use crate::core::station::ClusterSpotSettings;
 use crate::gui::app::SpLogApp;
 use crate::gui::contest_spot_view::status_lines;
-use crate::gui::spot_status::legend_text;
+use crate::gui::spot_status::legend;
 use crate::gui::state::SpotBadgeKind;
 use crate::gui::state::spot_filter::{ContestFilter, StatusFilter};
 use crate::gui::theme::ThemeExt;
@@ -1312,11 +1312,7 @@ pub(crate) fn render_spot_settings(
         )
         .on_hover_text(tr(key::CLUSTER_ROTOR_FOLLOWS_HINT, lang))
         .changed();
-    ui.label(
-        egui::RichText::new(legend_text(in_contest, lang))
-            .size(10.0)
-            .color(ui.palette().text_muted),
-    );
+    legend(ui, in_contest, lang, 10.0);
     changed |= ui
         .checkbox(
             &mut settings.contest_status,

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 use crate::core::station::CustomContest;
+use std::sync::mpsc::Receiver;
 
 /// Klucz bufora obliczeń zawodów (PERF-002 / F-21).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +20,19 @@ pub struct ContestCacheKey {
     pub session: Option<(String, i64, Option<i64>)>,
 }
 
+impl ContestCacheKey {
+    /// Czy oba klucze dotyczą tych samych zawodów i tej samej sesji, choć dziennik się zmienił.
+    #[must_use]
+    pub fn same_session(&self, other: &Self) -> bool {
+        *self
+            == Self {
+                log_revision: self.log_revision,
+                journal_qso_count: self.journal_qso_count,
+                ..other.clone()
+            }
+    }
+}
+
 /// Pamięć podręczna punktacji, mnożników i tempa zawodów (PERF-002).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ContestCache {
@@ -32,7 +46,7 @@ pub struct ContestCache {
     pub rate: crate::core::contest_stats::RateStats,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub struct ContestState {
     pub name: String,
     pub stx: u32,
@@ -40,12 +54,22 @@ pub struct ContestState {
     pub custom_edit_idx: Option<usize>,
     pub custom_draft: CustomContest,
     pub cache: ContestCache,
+    /// Wynik liczony w wątku tła.
+    pub calculation: Option<Receiver<ContestCache>>,
     /// Skrót `Enter` (`AppAction::ContestSaveQso`) prosi okno Contest o zapis QSO.
     pub save_requested: bool,
     /// Bieżąca albo ostatnia sesja zawodów.
     pub session: Option<crate::core::contest_session::ContestSession>,
     /// ESM: po nadaniu makra kursor przechodzi do pola wymiany.
     pub focus_exchange_requested: bool,
+}
+
+impl ContestState {
+    /// Zapomina wynik razem z liczonym w tle.
+    pub fn invalidate_score(&mut self) {
+        self.cache = ContestCache::default();
+        self.calculation = None;
+    }
 }
 
 impl Default for ContestState {
@@ -57,6 +81,7 @@ impl Default for ContestState {
             custom_edit_idx: None,
             custom_draft: CustomContest::default(),
             cache: ContestCache::default(),
+            calculation: None,
             save_requested: false,
             session: None,
             focus_exchange_requested: false,

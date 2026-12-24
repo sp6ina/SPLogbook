@@ -16,7 +16,7 @@ use crate::gui::bandmap_spots::{
 use crate::gui::cluster_panel::SpotCells;
 use crate::gui::icons;
 use crate::gui::shortcuts::{AppAction, ShortcutRegistry};
-use crate::gui::spot_status::legend_text;
+use crate::gui::spot_status::legend;
 use crate::gui::state::spot_mark::SpotMark;
 use crate::gui::theme::ThemeExt;
 use eframe::egui;
@@ -740,11 +740,7 @@ fn render_pane(
                 actions.push(BandmapAction::OpenBandplanEditor);
             }
         });
-        ui.label(
-            egui::RichText::new(legend_text(app.contest_spots().is_some(), lang))
-                .size(11.0)
-                .color(palette.text_muted),
-        );
+        legend(ui, app.contest_spots().is_some(), lang, 11.0);
         if view.hidden > 0 {
             ui.label(
                 egui::RichText::new(

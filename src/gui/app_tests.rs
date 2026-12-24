@@ -5475,7 +5475,24 @@ fn s7_app() -> (tempfile::TempDir, Box<SpLogApp>) {
     (temp, app)
 }
 
+/// Rysuje okno zawodów, aż pokaże wynik policzony z bieżącego dziennika.
 fn s7_render_contest_window(app: &mut SpLogApp) {
+    let deadline = std::time::Instant::now() + SETTLE;
+    loop {
+        s7_contest_frame(app);
+        let key = app.contest.cache.key.as_ref();
+        if key.is_some_and(|key| {
+            key.log_revision == app.log_view.log_revision
+                && key.journal_qso_count == app.journal_len()
+        }) {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "no contest score");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+fn s7_contest_frame(app: &mut SpLogApp) {
     app.open_tile(crate::gui::state::Tile::Contest);
     let ctx = egui::Context::default();
     let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -5537,6 +5554,54 @@ async fn s7_only_session_qsos_count_towards_the_contest_score() {
         "old and untagged QSOs are not part of the session"
     );
     assert_eq!(app.contest.cache.scoreboard.qsos, 1);
+}
+
+/// Klatka po zapisie QSO nie czeka na odczyt sesji: pokazuje poprzedni wynik, dopóki wątek tła
+/// nie policzy nowego. Wynik innej sesji nie jest pokazywany ani przez jedną klatkę.
+#[tokio::test]
+async fn v160_1c3_the_contest_score_is_calculated_outside_the_frame() {
+    let (_config_dir, mut app) = s7_app();
+    app.contest.name = "CQ WPX Contest (CW)".to_string();
+    app.start_contest_session();
+    for (call, before) in [("W1AW", 0), ("K1ABC", 1), ("K2ABC", 2)] {
+        s7_render_contest_window(&mut app);
+        app.entry.callsign = call.to_string();
+        app.entry.band = "20m".to_string();
+        app.entry.mode = "CW".to_string();
+        app.save_qso();
+        s7_contest_frame(&mut app);
+        assert_eq!(app.contest.cache.scoreboard.qsos, before, "{call}");
+        s7_render_contest_window(&mut app);
+        assert_eq!(app.contest.cache.scoreboard.qsos, before + 1, "{call}");
+    }
+
+    app.save_qso();
+    s7_contest_frame(&mut app);
+    app.contest.name = "SP DX Contest".to_string();
+    app.start_contest_session();
+    s7_contest_frame(&mut app);
+    assert_eq!(app.contest.cache.scoreboard.qsos, 0, "another session");
+    assert_eq!(app.contest.cache.session_qsos.len(), 0);
+    s7_render_contest_window(&mut app);
+    assert_eq!(app.contest.cache.scoreboard.qsos, 0);
+}
+
+/// Po podmianie pliku bazy wynik ze starego pliku znika od razu.
+#[tokio::test]
+async fn v160_1c3_a_replaced_database_forgets_the_contest_score() {
+    let (_config_dir, mut app) = s7_app();
+    app.contest.name = "CQ WPX Contest (CW)".to_string();
+    app.start_contest_session();
+    app.entry.callsign = "W1AW".to_string();
+    app.entry.band = "20m".to_string();
+    app.entry.mode = "CW".to_string();
+    app.save_qso();
+    s7_render_contest_window(&mut app);
+    assert_eq!(app.contest.cache.scoreboard.qsos, 1);
+
+    app.rebuild_log_after_swap(false);
+    assert_eq!(app.contest.cache.scoreboard.qsos, 0);
+    assert_eq!(app.contest.cache.session_qsos.len(), 0);
 }
 
 #[tokio::test]

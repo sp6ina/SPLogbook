@@ -667,7 +667,7 @@ impl SpLogApp {
         self.log_view.undo_stack.clear();
         self.log_view.redo_stack.clear();
         self.log_view.bump_revision();
-        self.contest.cache.key = None;
+        self.contest.invalidate_score();
         crate::gui::statistics::invalidate_stats_cache();
 
         // 2. Odbudowa stanu pochodnego ściśle dla nowego aktywnego dziennika — w tle, z nową

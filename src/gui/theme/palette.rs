@@ -64,6 +64,9 @@ pub struct MapColors {
     pub locator_grid: Color32,
 }
 
+/// Kolory statusów spotów w kolejności `SpotMark::index`; `None` — kolor motywu.
+pub type SpotPalette = [Option<Color32>; 13];
+
 /// Gotowy zestaw kolorów (paleta) powiązany z motywem.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Palette {
@@ -116,6 +119,9 @@ pub struct Palette {
     pub bands: BandColors,
     pub segments: SegmentColors,
     pub map: MapColors,
+
+    /// Kolory statusów spotów wybrane przez operatora.
+    pub spots: SpotPalette,
 }
 
 impl Palette {
@@ -460,6 +466,7 @@ impl ThemePreset {
                     beacon: Color32::from_rgb(161, 98, 7),
                     beacon_text: Color32::WHITE,
                 },
+                spots: SpotPalette::default(),
                 map: MapColors {
                     ocean: Color32::from_rgb(15, 23, 42),
                     land: Color32::from_rgb(33, 44, 66),
@@ -545,6 +552,7 @@ impl ThemePreset {
                     beacon: Color32::from_rgb(161, 98, 7),
                     beacon_text: Color32::WHITE,
                 },
+                spots: SpotPalette::default(),
                 map: MapColors {
                     ocean: Color32::from_rgb(240, 249, 255),
                     land: Color32::from_rgb(203, 213, 225),
@@ -630,6 +638,7 @@ impl ThemePreset {
                     beacon: Color32::from_rgb(255, 255, 255),
                     beacon_text: Color32::BLACK,
                 },
+                spots: SpotPalette::default(),
                 map: MapColors {
                     ocean: Color32::from_rgb(0, 0, 0),
                     land: Color32::from_rgb(40, 40, 40),

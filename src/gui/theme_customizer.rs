@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 //! Theme personalization: base theme, an own accent colour checked against WCAG 2.1
-//! contrast, and interface density.
+//! contrast, interface density, and the colours of the spot statuses.
 
 use crate::core::i18n::{Msg, key, tr};
 use crate::core::station::{ThemeCustomization, UiDensity};
@@ -66,6 +66,7 @@ pub fn render_theme_customizer(app: &mut SpLogApp, ctx: &egui::Context) {
     let lang = app.gui.appearance.language;
     let mut open = true;
     let mut custom = app.config.theme_custom;
+    let mut spot_colors = app.config.spot_colors.clone();
     let mut preset = app.gui.appearance.theme_preset;
     egui::Window::new(tr(key::THEME_CUSTOM_TITLE, lang))
         .id(egui::Id::new("theme_customizer"))
@@ -92,7 +93,8 @@ pub fn render_theme_customizer(app: &mut SpLogApp, ctx: &egui::Context) {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut draft.own, tr(key::THEME_CUSTOM_OWN_ACCENT, lang));
                 ui.add_enabled_ui(draft.own, |ui| {
-                    ui.color_edit_button_srgb(&mut draft.rgb);
+                    let edit = ui.color_edit_button_srgb(&mut draft.rgb);
+                    crate::gui::a11y::named(edit, tr(key::THEME_CUSTOM_ACCENT, lang));
                 });
             });
             let ratio = accent_contrast(preset, draft.rgb);
@@ -126,6 +128,9 @@ pub fn render_theme_customizer(app: &mut SpLogApp, ctx: &egui::Context) {
                     ui.radio_value(&mut custom.density, density, density_label(density, lang));
                 }
             });
+            ui.separator();
+
+            crate::gui::spot_color_editor::render(ui, &mut spot_colors, preset, lang);
             ui.separator();
 
             ui.label(
@@ -164,6 +169,10 @@ pub fn render_theme_customizer(app: &mut SpLogApp, ctx: &egui::Context) {
         app.save_station_config();
     }
     app.apply_theme_customization(custom);
+    if app.config.spot_colors != spot_colors {
+        app.config.spot_colors = spot_colors;
+        app.save_station_config();
+    }
     app.gui.windows.theme_accent_draft = open.then_some(draft);
 }
 

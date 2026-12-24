@@ -6,7 +6,7 @@ use crate::core::i18n::{Msg, key, tr};
 use crate::gui::app::SpLogApp;
 use crate::gui::bandmap_spots::spot_tooltip;
 use crate::gui::map_data;
-use crate::gui::spot_status::legend_text;
+use crate::gui::spot_status::legend;
 use crate::gui::theme::{ColorExt, ThemeExt, undock_button};
 use eframe::egui;
 
@@ -528,11 +528,7 @@ pub fn render_world_map_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
                     .color(palette.text_muted),
                 );
                 if app.contest_spots().is_some() {
-                    ui.label(
-                        egui::RichText::new(legend_text(true, lang))
-                            .size(10.0)
-                            .color(palette.text_muted),
-                    );
+                    legend(ui, true, lang, 10.0);
                 }
             });
         });

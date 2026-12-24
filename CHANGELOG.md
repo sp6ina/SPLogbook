@@ -44,6 +44,22 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   filter of the cluster list applies here too and can be switched off for the band map only.
 - `Ctrl+J` / `Ctrl+Shift+J`, two buttons on the band map and two commands in the Command Palette
   tune to the next / previous needed station on the VFO band, in the same way as the `QSY` button.
+- Contest statuses on spots. During a contest session the cluster list, the band map, the world map
+  and the list in the contest window show `⚑⚑` double multiplier, `⚑` multiplier, `⚐` possible
+  multiplier, `✚` new QSO, `⊗` duplicate and `−` not counted, by the same rules as the score and
+  only from the QSOs of the session. A new country keeps its `⭐`. A multiplier that the callsign
+  does not reveal (state, province, DOK, zone in a large country) is only "possible"; the tooltip
+  says why and what the station sent in an earlier QSO. A switch in the spot settings brings the
+  award marks back. Contests without verified rules and custom contests show only new QSOs and
+  duplicates.
+- Contest filter (all, multipliers only, hide duplicates and uncounted). It replaces the award
+  filter during a session; the award filter returns unchanged afterwards.
+- Contest window: a table of the stations available now on each contest band (new QSOs,
+  multipliers, possible multipliers). A click on a number sets the filter and the band and does not
+  tune the radio.
+- Theme personalization: colours of the spot statuses. Three sets (from the theme, colour-blind
+  safe, like N1MM) and an own colour for each status. A colour with a contrast below 4.5:1 is not
+  used and the window says why; two nearly equal colours give a warning.
 
 ### Changed
 
@@ -62,6 +78,14 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   so a new entity is no longer covered by worked stations. The tooltip of the marker is sorted by
   importance. The station list draws only its visible rows.
 - A screen reader gets the number of spots by status on the band map.
+- During a contest session `Ctrl+J` / `Ctrl+Shift+J` tune to the next / previous multiplier (or, when
+  set, to every station still to work), and `DUPE!` in the entry form follows the contest rules and
+  uses only the QSOs of the session.
+- The spot list in the contest window draws only its visible rows and, during a session, shows only
+  the contest bands. On an SDR panadapter a spot has the colour of its contest status.
+- The legend of the spot marks shows every mark in its colour.
+- The contest window reads the session and calculates the score in the background, so the window
+  does not pause after a logged QSO. Until then it shows the previous score of the same session.
 
 ### Fixed
 
