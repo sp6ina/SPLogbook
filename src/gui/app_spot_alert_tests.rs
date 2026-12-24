@@ -39,12 +39,12 @@ impl Lcg {
     }
 }
 
-fn now() -> i64 {
+pub(super) fn now() -> i64 {
     jiff::Timestamp::now().as_second()
 }
 
 /// Świeży spot innej stacji; `time_utc` to teraz.
-fn heard(call: &str, frequency_khz: f64, comment: &str) -> DxSpot {
+pub(super) fn heard(call: &str, frequency_khz: f64, comment: &str) -> DxSpot {
     let mut spot = s9_spot(call, frequency_khz, comment);
     spot.spotter = "SP9XYZ".to_string();
     spot.time_utc = jiff::Timestamp::now().strftime("%H%M").to_string();
@@ -57,13 +57,13 @@ fn line(text: &str) -> DxSpot {
 }
 
 /// Kanał zdarzeń klastra bez sieci.
-fn node(app: &mut SpLogApp) -> Sender<ClusterEvent> {
+pub(super) fn node(app: &mut SpLogApp) -> Sender<ClusterEvent> {
     let (tx, rx) = std::sync::mpsc::channel();
     app.cluster.event_rx = Some(rx);
     tx
 }
 
-fn send(app: &mut SpLogApp, node: &Sender<ClusterEvent>, spots: &[DxSpot]) {
+pub(super) fn send(app: &mut SpLogApp, node: &Sender<ClusterEvent>, spots: &[DxSpot]) {
     for spot in spots {
         node.send(ClusterEvent::Spot(spot.clone())).unwrap();
     }
@@ -514,12 +514,12 @@ fn v160_1d_only_a_new_country_alerts_by_default() {
     assert_eq!(alerted(&mut app), Vec::<String>::new(), "merged");
 }
 
-fn toasts(app: &SpLogApp) -> Vec<String> {
+pub(super) fn toasts(app: &SpLogApp) -> Vec<String> {
     let toasts = app.gui.chrome.toasts.iter();
     toasts.map(|toast| toast.message.clone()).collect()
 }
 
-fn history(app: &SpLogApp) -> Vec<(String, Vec<String>)> {
+pub(super) fn history(app: &SpLogApp) -> Vec<(String, Vec<String>)> {
     let alerts = app.cluster.alerts.engine.history().iter();
     alerts
         .map(|alert| (alert.spot.dx_call.clone(), alert.rule_names.clone()))
@@ -527,7 +527,7 @@ fn history(app: &SpLogApp) -> Vec<(String, Vec<String>)> {
 }
 
 /// Jedyna reguła aplikacji: nazwa `Mine`, dymek i dźwięk.
-fn only_rule(app: &mut SpLogApp, when: AlertConditions) {
+pub(super) fn only_rule(app: &mut SpLogApp, when: AlertConditions) {
     app.config.spot_alerts.rules = vec![
         AlertRule {
             id: 100,
@@ -544,7 +544,7 @@ fn only_rule(app: &mut SpLogApp, when: AlertConditions) {
     ];
 }
 
-fn calls(patterns: &[&str]) -> AlertConditions {
+pub(super) fn calls(patterns: &[&str]) -> AlertConditions {
     AlertConditions {
         calls: patterns.iter().map(|call| (*call).to_string()).collect(),
         ..AlertConditions::default()

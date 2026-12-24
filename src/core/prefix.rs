@@ -333,6 +333,17 @@ impl PrefixMatcher {
         self.source() != PrefixSource::None
     }
 
+    /// Nazwa kraju DXCC z plików krajów.
+    #[must_use]
+    pub fn country_name(&self, dxcc: u32) -> Option<String> {
+        let rules = self
+            .rules
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let country = rules.cty.as_ref()?.entity_for_dxcc(dxcc)?;
+        Some(country.name.clone())
+    }
+
     /// Strefy wszystkich krajów z plików krajów. Liczone od nowa przy każdym wywołaniu —
     /// wynik zachowaj do zmiany [`Self::rules_version`].
     #[must_use]

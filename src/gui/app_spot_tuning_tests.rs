@@ -11,6 +11,8 @@ use crate::cat::test_support::{CommandLog, counting_runtime};
 use crate::cluster::award_spots::AwardProgram;
 use crate::cluster::telnet::DxSpot;
 use crate::core::i18n::{Language, key, tr};
+use crate::core::spot_alert::AlertEngine;
+use crate::gui::state::spot_alerts::AlertTab;
 use crate::gui::state::{ToastQueue, ToastSeverity};
 
 /// Program z panoramą 20 m i radiem, które zapisuje polecenia.
@@ -96,7 +98,7 @@ fn palette_command(app: &mut SpLogApp, label: crate::core::i18n::Key) {
 }
 
 /// Każda droga do stacji `JA1XX`; pierwsza to lista klastra, wzorzec dla pozostałych.
-const WAYS: [TuneWay; 8] = [
+const WAYS: [TuneWay; 9] = [
     ("cluster list", |ctx, app| {
         let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| {
             crate::gui::cluster_panel::render_cluster_body(app, ui);
@@ -128,6 +130,23 @@ const WAYS: [TuneWay; 8] = [
     }),
     ("palette, previous", |_, app| {
         palette_command(app, key::SHORTCUTS_PREVIOUS_NEEDED_SPOT);
+    }),
+    ("alert history", |ctx, app| {
+        let spot = app.cluster.spots[0].clone();
+        app.cluster.alerts.engine = AlertEngine::default();
+        let report = crate::core::spot_alert::Report {
+            source: crate::cluster::aggregator::SpotSource::Telnet,
+            time_utc: String::new(),
+            ..app.spot_report(&spot)
+        };
+        app.alert_on_report(report, spot.received_at);
+        app.cluster.alerts.window.tab = AlertTab::History;
+        app.gui.chrome.toasts = ToastQueue::default();
+        let name = format!("Tune to JA1XX, {:.1} kHz", spot.frequency_khz);
+        let view: V150View = |app, ui| {
+            crate::gui::spot_alert_window::render_spot_alerts_body(app, ui);
+        };
+        let _ = v150_click(ctx, app, view, &name);
     }),
 ];
 

@@ -43,6 +43,19 @@ pub enum SpotNeed {
     Standard,
 }
 
+impl SpotNeed {
+    /// Wszystkie statusy w kolejności legendy.
+    pub const ALL: [Self; 7] = [
+        Self::Atno,
+        Self::NewBand,
+        Self::NewMode,
+        Self::NewSlot,
+        Self::Unconfirmed,
+        Self::Worked,
+        Self::Standard,
+    ];
+}
+
 /// Które potwierdzenie liczy się w ocenie spotów.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

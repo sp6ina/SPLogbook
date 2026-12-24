@@ -1301,6 +1301,150 @@ fn nth_id(app: &SpLogApp, position: usize) -> i64 {
         .expect("PERF FAIL-CLOSED: index position")
 }
 
+/// 50 enabled alert rules; together they use every kind of condition.
+fn alert_rules() -> Vec<splogbook::core::spot_alert::StoredRule> {
+    let rules: Vec<Value> = (0..50)
+        .map(|n: usize| {
+            let band = STRIPS[n % STRIPS.len()].0;
+            let when = match n % 10 {
+                0 => json!({ "needs": ["atno"], "continents": ["OC", "EU", "AS"] }),
+                1 => json!({ "calls": [format!("T8{}*", n / 10), "*/P"], "excluded_calls": ["T8?A*"] }),
+                2 => json!({ "needs": ["new_band", "new_slot"], "bands": [band], "modes": ["cw"] }),
+                3 => json!({ "lotw": { "max_days": 365, "base_call": true }, "needs": ["atno", "unconfirmed"] }),
+                4 => json!({ "contest": ["double_mult", "mult", "possible_mult"] }),
+                5 => json!({ "humans_only": true, "min_reports": 2, "spotter_continents": ["EU"] }),
+                6 => json!({ "comment": "cq", "sources": ["telnet"], "bands": [band] }),
+                7 => json!({ "max_skimmer_km": 1500, "sources": ["rbn"] }),
+                8 => json!({ "awards": ["pota", "sota"], "countries": [291, 269, 230] }),
+                _ => json!({ "own_call": true }),
+            };
+            json!({ "id": 100 + n, "name": format!("Rule {n}"), "enabled": true, "when": when,
+                    "action": { "toast": true, "sound": null, "repeat_minutes": 15 } })
+        })
+        .collect();
+    serde_json::from_value(Value::Array(rules)).expect("PERF FAIL-CLOSED: alert rules")
+}
+
+/// `v1.6.0` #1 (1D): 5 000 spots, 50 fresh cluster lines per second, 50 enabled alert rules, a
+/// **synthetic** list of 300 000 LoTW users and the open alert window with the rule preview, in
+/// the contest session of [`contest_scenario`]. Fail-closed when the rules do not work, the list
+/// is not loaded or nothing alerts.
+fn alerts_scenario(h: &mut Harness, calls: &[String]) -> Value {
+    use std::fmt::Write as _;
+    const SPOTS: usize = 5_000;
+    const LOTW_USERS: usize = 300_000;
+
+    let fresh = |n: usize| {
+        let mut spot = strip_spot(calls, n);
+        let seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("PERF FAIL-CLOSED: clock")
+            .as_secs()
+            % 86_400;
+        spot.time_utc = format!("{:02}{:02}", seconds / 3_600, seconds / 60 % 60);
+        spot
+    };
+    let sampler = AnonSampler::start();
+    let _ = h.frames(30, |_, _| Vec::new());
+    let before_list = memory_snapshot(sampler.take_window());
+    let mut list = String::new();
+    for call in calls {
+        let _ = writeln!(list, "{call},2026-11-02,10:00:00");
+    }
+    for n in calls.len()..LOTW_USERS {
+        let letter = |shift: u32| char::from(b'A' + (n / 26_usize.pow(shift) % 26) as u8);
+        let (prefix, digit) = (["W", "DL", "JA", "G"][n % 4], n / 17_576 % 10);
+        let _ = writeln!(
+            list,
+            "{prefix}{digit}{}{}{}{},2025-{:02}-{:02},12:00:00",
+            letter(0),
+            letter(1),
+            letter(2),
+            n / 175_760,
+            n % 12 + 1,
+            n % 28 + 1
+        );
+    }
+    let path = h
+        .app
+        .database_dir()
+        .join(splogbook::core::lotw_users::FILE_NAME);
+    std::fs::write(&path, list).expect("PERF FAIL-CLOSED: LoTW list");
+    h.app.cluster.alerts.lotw.reload();
+    let started = Instant::now();
+    let mut load_frames = Vec::new();
+    while h.app.cluster.alerts.lotw.users().is_none() {
+        assert!(
+            started.elapsed() < READY_LIMIT,
+            "PERF FAIL-CLOSED: the LoTW list never loaded: {:?}",
+            h.app.cluster.alerts.lotw.error()
+        );
+        load_frames.extend(h.frames(1, |_, _| Vec::new()));
+    }
+    let lotw_load_ms = ms(started.elapsed());
+    let _ = h.frames(30, |_, _| Vec::new());
+    let after_list = memory_snapshot(sampler.take_window());
+    let users = h
+        .app
+        .cluster
+        .alerts
+        .lotw
+        .users()
+        .map_or(0, splogbook::core::lotw_users::LotwUsers::len);
+
+    h.app.config.spot_alerts.rules = alert_rules();
+    let active = h.app.config.spot_alerts.active().count();
+    assert_eq!(active, 50, "PERF FAIL-CLOSED: {active} rules work");
+    h.app.config.notifications.spot_alerts = true;
+    h.app.cluster.alerts.window.open = true;
+    h.app.cluster.alerts.window.selected = 0;
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.cluster.event_rx = Some(rx);
+    h.app
+        .cluster
+        .spots
+        .replace_all((0..SPOTS).map(fresh).collect());
+    let mut budget = 0.0f64;
+    let mut sent = 0usize;
+    let frames = h.frames(600, |_, _| {
+        budget += 50.0 * FRAME_DT;
+        while budget >= 1.0 {
+            tx.send(ClusterEvent::Spot(fresh(SPOTS + sent)))
+                .expect("PERF FAIL-CLOSED: spot channel");
+            sent += 1;
+            budget -= 1.0;
+        }
+        Vec::new()
+    });
+    let with_alerts = memory_snapshot(sampler.finish());
+    let alerts = &h.app.cluster.alerts;
+    let (recorded, matching) = (
+        alerts.engine.history().len(),
+        alerts.window.preview.matching,
+    );
+    let title = tr(key::ALERTS_PREVIEW_TITLE, h.app.gui.appearance.language);
+    assert!(
+        users > LOTW_USERS * 9 / 10
+            && recorded == splogbook::core::spot_alert::engine::HISTORY_LIMIT
+            && matching > 1_000
+            && !alerts.window.preview.pending
+            && h.app.cluster.spots.len() > SPOTS * 9 / 10,
+        "PERF FAIL-CLOSED: {users} LoTW users, {recorded} alerts, {matching} spots in the preview"
+    );
+    assert!(
+        h.text_position(title).is_some(),
+        "PERF FAIL-CLOSED: the preview is not on screen"
+    );
+    json!({ "frames": distribution(&frames), "lines_sent": sent,
+            "spots_in_state": h.app.cluster.spots.len(), "enabled_rules": active,
+            "alerts_in_history": recorded, "preview_matching": matching,
+            "lotw_users_synthetic": users, "lotw_load_ms": round3(lotw_load_ms),
+            "lotw_load_frames": distribution(&load_frames),
+            "memory_before_lotw": before_list, "memory_with_lotw": after_list,
+            "memory_with_alerts": with_alerts })
+}
+
 #[allow(clippy::too_many_lines)]
 fn run_child() -> Value {
     let mem_sampler = AnonSampler::start();
@@ -1358,6 +1502,8 @@ fn run_child() -> Value {
     // An existing operator: no first-run wizard; no alert sounds.
     app.gui.chrome.show_welcome_wizard = false;
     app.config.notifications.spot_alerts = false;
+    app.config.notifications.qso_saved_sound = false;
+    app.config.notifications.band_opening = false;
     let ctx = egui::Context::default();
     if accesskit_tree_requested() {
         ctx.enable_accesskit();
@@ -1950,6 +2096,10 @@ fn run_child() -> Value {
         "contest_50_per_s".into(),
         contest_scenario(&mut h, &pool_of_calls),
     );
+    scenarios.insert(
+        "alerts_50_per_s".into(),
+        alerts_scenario(&mut h, &pool_of_calls),
+    );
     let mem_json = |m: Option<(u64, u64, u64)>| {
         m.map_or(Value::Null, |(rss, peak, private)| {
             json!({ "rss_bytes": rss, "peak_rss_bytes": peak, "private_bytes": private })
@@ -2212,6 +2362,11 @@ const FRAME_SCENARIOS: &[(&str, &str)] = &[
     (
         "contest_worst_frame_after_save",
         "/scenarios/contest_50_per_s/worst_frame_after_save",
+    ),
+    ("alerts_50_per_s", "/scenarios/alerts_50_per_s/frames"),
+    (
+        "alerts_lotw_load_frames",
+        "/scenarios/alerts_50_per_s/lotw_load_frames",
     ),
     ("log_qso_next_frame", "/scenarios/log_qso/next_frame"),
     ("edit_qso_next_frame", "/scenarios/edit_qso/next_frame"),

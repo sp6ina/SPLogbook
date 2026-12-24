@@ -1178,6 +1178,22 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   possible headquarters multiplier. Society stations with other calls and IARU officials (`AC`,
   `R1`, `R2`, `R3`) are shown like any other station; the score counts them from the exchange.
 * `/MM` and `/AM` stations have no country and no zone, so they get no multiplier from them.
+* **V160-L5 (P3) — what a spot alert does not know.** An alert is as good as the spot:
+  * It knows the callsign as it was spotted. A misspelled callsign alerts like a real one; the
+    condition "independent reports" makes this less likely.
+  * A cluster line has a time without a date and with one-minute accuracy. A spot without a readable
+    time is judged only by the time at which the program received it.
+  * Spots from before the connection to the node do not alert, also when they are really new to
+    the operator. They are in the list with their marks.
+  * The LoTW condition and filter use the public list of the last upload dates. A recent upload does
+    not mean that the station uploads every callsign or will confirm the QSO. The exact callsign is
+    checked; `SP6INA/P` is not `SP6INA` unless the rule says so. The list is as old as the last
+    manual update of the online databases, and its date is shown.
+  * The sound is silent during transmission only when the program knows about the transmission: its
+    own PTT or the state read from the radio over CAT. VOX or a foot switch without CAT is unknown,
+    and then the sound plays.
+  * WSJT-X / JTDX decodes alert only on CQ calls and only for rules that choose this source.
+  * The history is kept in memory (the latest 200 alerts) and is empty after a restart.
 
 ## Transmit policy and current limitations (`1.4.0`)
 

@@ -160,7 +160,7 @@ impl SpLogApp {
     /// Usuwa z cache oceny, które mogły się zmienić: po zmianie QSO tylko spotów tego samego
     /// kraju i tej samej stacji, a po wczytaniu migawki, zmianie zasad oceny, plików krajów albo
     /// planu pasm — wszystkie.
-    pub(super) fn refresh_badges(&mut self) {
+    pub(crate) fn refresh_badges(&mut self) {
         let version = self.cluster.needed.version(&self.active_journal.id);
         let contest = match self.contest_spots() {
             Some(_) => self.cluster.contest.session.current_version(),

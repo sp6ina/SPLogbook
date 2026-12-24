@@ -78,6 +78,16 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   alert sound plays while the station transmits (radio, voice keyer, CW, WSJT-X).
 - The list of LoTW users is read in the background from the file that **Update online databases
   (SCP, LoTW)** downloads. A damaged download does not replace the previous list.
+- **Spot alerts** window (button in the cluster panel with the number of unread alerts, and the
+  Command Palette). Rules can be added, edited, reordered, duplicated and deleted with undo. A
+  preview shows how many spots in the list match the rule now and which condition a chosen spot
+  does not meet, without a sound and without an entry in the history.
+- Alert history: the latest 200 alerts with the time, the status, the rules and the conditions that
+  caused each one. A button tunes the radio like a click on the spot; an entry says when the spot is
+  no longer in the list or the station is already worked.
+- "LoTW: last upload" date in the tooltip of a spot and in the cluster list, and a filter "LoTW
+  users only" for the list and the band map. The number of spots it hides is shown, and without the
+  list it hides nothing.
 - Plugins: a new hook `on_spot_alert(dx_call, freq_khz, band, mode, status, rules)`.
 - Theme personalization: colours of the spot statuses. Three sets (from the theme, colour-blind
   safe, like N1MM) and an own colour for each status. A colour with a contrast below 4.5:1 is not

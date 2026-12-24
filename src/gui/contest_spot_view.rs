@@ -17,6 +17,7 @@ use crate::core::prefix::PrefixInfo;
 use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
 use crate::gui::cluster_panel::SpotCells;
+use crate::gui::spot_alert_window::lotw_hidden_label;
 use crate::gui::spot_status::reason_lines;
 use crate::gui::state::cluster::{PreviousExchange, ReceivedExchange};
 use crate::gui::state::spot_filter::{ContestFilter, SpotFilter};
@@ -109,6 +110,12 @@ fn why_lines(
 /// Podpowiedź spotu: w zawodach status zawodów z uzasadnieniem i status do dyplomów, poza nimi
 /// „dlaczego potrzebna”. Składana tylko przy najechaniu.
 pub(crate) fn status_lines(app: &SpLogApp, spot: &DxSpot, rating: SpotRating) -> Vec<String> {
+    let mut lines = need_lines(app, spot, rating);
+    lines.extend(app.lotw_line(&spot.dx_call));
+    lines
+}
+
+fn need_lines(app: &SpLogApp, spot: &DxSpot, rating: SpotRating) -> Vec<String> {
     let lang = app.gui.appearance.language;
     let mut awards = reason_lines(app, spot, rating.assessment);
     let Some(snapshot) = app.contest_spots() else {
@@ -381,6 +388,7 @@ pub(crate) fn render_spot_list(app: &mut SpLogApp, ui: &mut egui::Ui) -> Option<
     let filter = app.active_status_filter();
     let filter = Some(filter).filter(|filter| matches!(filter, SpotFilter::Contest(_)));
     let mut hidden = 0usize;
+    let mut hidden_by_lotw = 0usize;
     let mut rows = Vec::new();
     for (index, spot) in app.cluster.spots.iter().enumerate() {
         if !bands.is_empty() && !bands.iter().any(|b| b.eq_ignore_ascii_case(&spot.band))
@@ -392,8 +400,13 @@ pub(crate) fn render_spot_list(app: &mut SpLogApp, ui: &mut egui::Ui) -> Option<
             hidden += 1;
             continue;
         }
+        if app.hides_without_lotw(&spot.dx_call) {
+            hidden_by_lotw += 1;
+            continue;
+        }
         rows.push(index);
     }
+    lotw_hidden_label(ui, hidden_by_lotw, lang);
     if hidden > 0 {
         ui.label(
             egui::RichText::new(

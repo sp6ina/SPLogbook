@@ -748,6 +748,7 @@ mod app_services;
 mod app_solar;
 #[path = "app_spot_alerts.rs"]
 mod app_spot_alerts;
+pub(crate) use app_spot_alerts::record_mark;
 #[path = "app_wsjtx.rs"]
 mod app_wsjtx;
 

@@ -274,6 +274,14 @@ pub(crate) mod audit {
                 .collect()
         }
 
+        /// Teksty etykiet, w kolejności drzewa. `egui` trzyma je w wartości, a nie w nazwie.
+        pub(crate) fn label_texts(&self) -> Vec<String> {
+            let nodes = self.order.iter().filter_map(|id| self.nodes.get(id));
+            let labels = nodes.filter(|node| node.role() == Role::Label);
+            let texts = labels.filter_map(|node| node.value().or_else(|| node.label()));
+            texts.map(str::to_owned).collect()
+        }
+
         /// Liczba kontrolek (ról interaktywnych) w drzewie.
         pub(crate) fn control_count(&self) -> usize {
             self.nodes

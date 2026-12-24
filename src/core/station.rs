@@ -976,6 +976,8 @@ pub struct ClusterSpotSettings {
     pub contest_status: bool,
     /// Skok w zawodach także do stacji, które nie dają mnożnika.
     pub contest_jump_all: bool,
+    /// `v1.6.0` `1D`: lista klastra i panorama pokazują tylko użytkowników LoTW.
+    pub lotw_only: bool,
 }
 
 impl Default for ClusterSpotSettings {
@@ -996,6 +998,7 @@ impl Default for ClusterSpotSettings {
             need: crate::core::spot_need::NeedRules::default(),
             contest_status: true,
             contest_jump_all: false,
+            lotw_only: false,
         }
     }
 }

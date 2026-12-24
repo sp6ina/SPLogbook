@@ -187,6 +187,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        label_key: key::ALERTS_WINDOW_TITLE,
+        keywords: "spot alerts rules atno lotw mute history sound alarm",
+        run: |app| {
+            app.open_spot_alerts();
+        },
+    },
+    Command {
         label_key: key::CMD_VFO,
         keywords: "vfo radio cat",
         run: |app| {

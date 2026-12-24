@@ -6,7 +6,8 @@
 use crate::cluster::aggregator::SpotKey;
 use crate::cluster::telnet::DxSpot;
 use crate::core::lotw_users::{LotwListError, LotwUser, LotwUsers};
-use crate::core::spot_alert::{AlertEngine, Report};
+use crate::core::spot_alert::{AlertEngine, Report, StoredRule};
+use crate::gui::spot_alert_preview::RulePreview;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -143,6 +144,39 @@ impl LotwListState {
     }
 }
 
+/// Zakładka okna alertów.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AlertTab {
+    #[default]
+    Rules,
+    History,
+    Limits,
+}
+
+/// Teksty pól wybranej reguły w trakcie pisania.
+#[derive(Debug, Default)]
+pub struct RuleDrafts {
+    pub calls: String,
+    pub excluded: String,
+    /// Znak albo prefiks kraju do dodania.
+    pub country: String,
+}
+
+/// Okno „Alerty spotów”.
+#[derive(Debug, Default)]
+pub struct AlertWindow {
+    pub open: bool,
+    pub tab: AlertTab,
+    /// Pozycja wybranej reguły.
+    pub selected: usize,
+    /// Ostatnio usunięta reguła i jej pozycja.
+    pub removed: Option<(usize, StoredRule)>,
+    pub drafts: RuleDrafts,
+    pub preview: RulePreview,
+    /// Znak stacji z listy sprawdzanej w podglądzie.
+    pub checked_call: String,
+}
+
 /// Alerty spotów (tylko w pamięci).
 #[derive(Debug, Default)]
 pub struct SpotAlertState {
@@ -154,4 +188,5 @@ pub struct SpotAlertState {
     /// Kiedy połączono się z węzłem (s, UTC).
     pub connected_at: Option<i64>,
     pub lotw: LotwListState,
+    pub window: AlertWindow,
 }
