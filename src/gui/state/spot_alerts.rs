@@ -37,7 +37,7 @@ impl AwaitingSpot {
     }
 }
 
-type LoadedList = Result<(LotwUsers, Option<SystemTime>), LotwListError>;
+pub(crate) type LoadedList = Result<(LotwUsers, Option<SystemTime>), LotwListError>;
 
 /// Lista użytkowników LoTW: czytana w tle na starcie i po pobraniu pliku, a w klatce dostępna bez
 /// blokad.
@@ -108,6 +108,15 @@ impl LotwListState {
             log::error!("LoTW user list reader did not start: {error}");
         }
         self.pending = Some(rx);
+    }
+
+    /// Trwające wczytywanie pliku `path`, które kończy test, wysyłając wynik.
+    #[cfg(test)]
+    pub(crate) fn load_from_test(&mut self, path: &Path) -> std::sync::mpsc::Sender<LoadedList> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.path = Some(path.to_path_buf());
+        self.pending = Some(rx);
+        tx
     }
 
     /// Czy znak wysyła do LoTW; `None` także bez listy.

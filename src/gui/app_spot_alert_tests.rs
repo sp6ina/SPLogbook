@@ -70,6 +70,17 @@ pub(super) fn send(app: &mut SpLogApp, node: &Sender<ClusterEvent>, spots: &[DxS
     app.poll_cluster_events();
 }
 
+/// Praca alertów w klatce aż do końca wczytywania listy LoTW w wątku `lotw-users`.
+pub(super) fn settle_lotw(app: &mut SpLogApp) {
+    let deadline = std::time::Instant::now() + SETTLE;
+    app.poll_spot_alerts(now());
+    while app.cluster.alerts.lotw.is_loading() {
+        assert!(std::time::Instant::now() < deadline, "LoTW list");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        app.poll_spot_alerts(now());
+    }
+}
+
 /// Znaki z komunikatów alertów od poprzedniego wywołania; każdy alert ma też dźwięk.
 fn alerted(app: &mut SpLogApp) -> Vec<String> {
     let toasts = std::mem::take(&mut app.gui.chrome.toasts);
@@ -867,15 +878,6 @@ fn v160_1d_the_lotw_list_is_loaded_and_replaced_safely() {
     let mut app = status_app(dir.path());
     let node = node(&mut app);
     let path = app.database_dir().join("lotw-user-activity.csv");
-    let settle = |app: &mut SpLogApp| {
-        app.poll_spot_alerts(now());
-        let deadline = std::time::Instant::now() + SETTLE;
-        while app.cluster.alerts.lotw.is_loading() {
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            app.poll_spot_alerts(now());
-        }
-    };
     let on_lotw = AlertConditions {
         lotw: Some(LotwCondition {
             max_days: 30,
@@ -884,7 +886,7 @@ fn v160_1d_the_lotw_list_is_loaded_and_replaced_safely() {
         ..calls(&["DL*"])
     };
     only_rule(&mut app, on_lotw);
-    settle(&mut app);
+    settle_lotw(&mut app);
     assert_eq!(
         app.cluster.alerts.lotw.error(),
         Some(&LotwListError::Missing)
@@ -903,7 +905,7 @@ fn v160_1d_the_lotw_list_is_loaded_and_replaced_safely() {
         .send(SyncEffect::ReloadLotwUsers)
         .unwrap();
     app.poll_online_sync_logs();
-    settle(&mut app);
+    settle_lotw(&mut app);
     assert_eq!(app.cluster.alerts.lotw.error(), None);
     assert!(app.cluster.alerts.lotw.file_time().is_some());
     let spots = ["DL5XX", "DL6XX", "DL6XX/P", "DL7XX"].map(|call| heard(call, 14_020.0, "CW"));
@@ -919,7 +921,7 @@ fn v160_1d_the_lotw_list_is_loaded_and_replaced_safely() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), list);
     std::fs::write(&path, "damaged\nfile\n").unwrap();
     app.cluster.alerts.lotw.reload();
-    settle(&mut app);
+    settle_lotw(&mut app);
     assert_eq!(
         app.cluster.alerts.lotw.error(),
         Some(&LotwListError::NotAList)
@@ -927,7 +929,7 @@ fn v160_1d_the_lotw_list_is_loaded_and_replaced_safely() {
     assert!(app.cluster.alerts.lotw.find("DL6XX").is_some(), "kept");
     DatabaseUpdater::store_lotw_users(&path, format!("DL5XX,{}\n", day(1)).as_bytes()).unwrap();
     app.cluster.alerts.lotw.reload();
-    settle(&mut app);
+    settle_lotw(&mut app);
     assert!(app.cluster.alerts.lotw.find("DL5XX").is_some());
     assert!(app.cluster.alerts.lotw.find("DL6XX").is_none(), "replaced");
 }

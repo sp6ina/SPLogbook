@@ -5,11 +5,12 @@
 //! czytnik ekranu oraz LoTW na liście spotów i panoramie.
 
 use super::bandmap_status::bandmap_app;
-use super::spot_alerts::{calls, heard, history, node, now, only_rule, send, toasts};
+use super::spot_alerts::{calls, heard, history, node, now, only_rule, send, settle_lotw, toasts};
 use super::spot_status::{SPOTS, list_spots, status_app};
 use super::*;
 use crate::cloud::updater::DatabaseUpdater;
 use crate::core::i18n::{Language, Msg, key, tr};
+use crate::core::lotw_users::LotwListError;
 use crate::core::spot_alert::rule::MAX_RULES;
 use crate::core::spot_alert::{
     AlertConditions, AlertRule, Condition, LotwCondition, RuleProblem, Silence, SpotAlertSettings,
@@ -250,6 +251,7 @@ fn v160_1d_the_preview_agrees_with_the_alerts_and_stays_silent() {
         app.unmet_conditions(&when, &spot, now()),
         [Condition::Need, Condition::Bands, Condition::Lotw]
     );
+    settle_lotw(&mut app);
     let ctx = egui::Context::default();
     only_rule(&mut app, when);
     app.cluster.alerts.window.checked_call = "dl2xx".to_string();
@@ -270,6 +272,39 @@ fn v160_1d_the_preview_agrees_with_the_alerts_and_stays_silent() {
         .arg("command", en(key::REF_UPDATE_ONLINE_DBS))
         .text(Language::En);
     assert!(texts.contains(&missing), "{texts:?}");
+}
+
+/// Dopóki wątek czyta plik LoTW, okno mówi, że lista się wczytuje; dopiero potem, że jej brakuje.
+#[test]
+fn v160_2b_the_lotw_list_is_loading_before_it_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = status_app(dir.path());
+    let when = AlertConditions {
+        lotw: Some(LotwCondition {
+            max_days: 30,
+            base_call: false,
+        }),
+        ..calls(&["DL*"])
+    };
+    only_rule(&mut app, when);
+    let path = app.database_dir().join(crate::core::lotw_users::FILE_NAME);
+    let reader = app.cluster.alerts.lotw.load_from_test(&path);
+    let text = |name| {
+        Msg::new(name)
+            .arg("command", en(key::REF_UPDATE_ONLINE_DBS))
+            .text(Language::En)
+    };
+    let loading = text(key::ALERTS_LOTW_LOADING);
+    let missing = text(key::ALERTS_LOTW_MISSING);
+    let ctx = egui::Context::default();
+    let shown = |app: &mut SpLogApp| {
+        app.poll_spot_alerts(now());
+        let texts = settle(&ctx, app, body).label_texts();
+        (texts.contains(&loading), texts.contains(&missing))
+    };
+    assert_eq!(shown(&mut app), (true, false));
+    reader.send(Err(LotwListError::Missing)).unwrap();
+    assert_eq!(shown(&mut app), (false, true));
 }
 
 /// Długa lista jest sprawdzana po kawałku, a potem tylko nowe spoty.
@@ -466,13 +501,7 @@ fn load_lotw(app: &mut SpLogApp, list: &str) {
     let path = app.database_dir().join("lotw-user-activity.csv");
     DatabaseUpdater::store_lotw_users(&path, list.as_bytes()).unwrap();
     app.cluster.alerts.lotw.reload();
-    app.poll_spot_alerts(now());
-    let deadline = std::time::Instant::now() + SETTLE;
-    while app.cluster.alerts.lotw.is_loading() {
-        assert!(std::time::Instant::now() < deadline);
-        std::thread::sleep(std::time::Duration::from_millis(1));
-        app.poll_spot_alerts(now());
-    }
+    settle_lotw(app);
 }
 
 /// Data wysłania do LoTW jest w kolumnie i podpowiedzi, a znak podstawowy to osobna odpowiedź.
