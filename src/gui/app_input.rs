@@ -49,6 +49,7 @@ impl SpLogApp {
             || windows.theme_accent_draft.is_some()
             || windows.show_column_settings
             || windows.show_station_profiles_window
+            || windows.show_entry_commands
             || self.gui.workspace.page_rename.is_some()
             || self.contest.show_custom_editor
             || self.cluster.show_add_cluster_dialog
@@ -75,7 +76,7 @@ impl SpLogApp {
         let chrome = &mut self.gui.chrome;
         let dialogs = &mut self.gui.dialogs;
         let windows = &mut self.gui.windows;
-        let flags: [&mut bool; 37] = [
+        let flags: [&mut bool; 38] = [
             &mut chrome.show_command_palette,
             &mut dialogs.advanced_filter_dialog.is_open,
             &mut dialogs.send_spot_dialog.is_open,
@@ -105,6 +106,7 @@ impl SpLogApp {
             &mut windows.show_status_bar_settings,
             &mut windows.show_column_settings,
             &mut windows.show_station_profiles_window,
+            &mut windows.show_entry_commands,
             &mut self.contest.show_custom_editor,
             &mut self.cluster.show_add_cluster_dialog,
             &mut self.duplicates.show_window,
@@ -315,6 +317,7 @@ impl SpLogApp {
                     self.gui.chrome.show_shortcuts_window = !self.gui.chrome.show_shortcuts_window;
                 }
                 AppAction::SaveQso => self.save_qso(),
+                AppAction::EntrySplit => self.entry_split(ctx),
                 AppAction::WipeQso | AppAction::NewQso => self.wipe_qso_form(),
                 AppAction::LookupQrz => {
                     let clean = self.entry.callsign.trim().to_uppercase();

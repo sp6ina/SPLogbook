@@ -25,6 +25,7 @@ pub mod csv_export;
 pub mod cw_keyer_settings;
 pub mod database;
 pub mod disk_space;
+pub mod entry_command;
 pub mod events;
 pub mod exchange;
 pub mod geo;

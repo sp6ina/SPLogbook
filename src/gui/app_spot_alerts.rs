@@ -365,7 +365,7 @@ impl SpLogApp {
 
     /// Czy stacja nadaje, według tego, co program już wie: radia, klucza głosowego, CW i WSJT-X.
     /// Tylko odczyt; nieznany stan to brak nadawania.
-    fn is_transmitting(&self) -> bool {
+    pub(crate) fn is_transmitting(&self) -> bool {
         let radio = self.cat.connected && (self.cat.ptt_active || self.cat.rig_state.ptt);
         let requested = matches!(
             self.cat.runtime.snapshot().tx_state,

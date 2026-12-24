@@ -47,7 +47,11 @@ impl SpLogApp {
         let clean = self.entry.callsign.trim().to_uppercase();
         self.entry.forget_autofill_of_other_call(&clean);
         self.gui.dialogs.photo_viewer_dialog.follow_callsign(&clean);
-        if clean.is_empty() {
+        self.entry.lookup.command_done.clear();
+        // Polecenie albo liczba to nie znak: bez SCP, poprawek i zapytań do internetu.
+        if clean.is_empty() || crate::core::entry_command::is_not_a_callsign(&clean) {
+            self.entry.lookup.debounce_until = None;
+            self.entry.active_qsl_manager_record = None;
             self.entry.scp_suggestions.clear();
             self.entry.callsign_corrections.clear();
             self.entry.active_prefix_info = None;
@@ -231,7 +235,7 @@ impl SpLogApp {
 
     pub fn lookup_active_callsign_online(&mut self) {
         let call = self.entry.callsign.trim().to_uppercase();
-        if call.is_empty() {
+        if call.is_empty() || crate::core::entry_command::is_not_a_callsign(&call) {
             return;
         }
 
@@ -297,6 +301,11 @@ impl SpLogApp {
     fn set_callsign_from_plugin(&mut self, value: &str) {
         let callsign = value.trim().to_uppercase();
         if self.entry.callsign.trim().to_uppercase() == callsign {
+            return;
+        }
+        // Wtyczka ustawia tylko znak: nie może podstawić polecenia, które operator zatwierdzi.
+        if crate::core::entry_command::is_not_a_callsign(&callsign) {
+            log::warn!("plugin callsign ignored, it is a command or a number: {callsign:?}");
             return;
         }
         self.entry.callsign = callsign;
@@ -459,21 +468,7 @@ impl SpLogApp {
         if let Some(mode) = &mode {
             self.entry.mode = mode.log_mode().to_string();
         }
-        // Stan lokalny do czasu odczytu z radia.
-        self.cat.set_known_frequency(freq_hz);
-        if let Some((rig_mode, passband_hz)) = rig_setting {
-            self.cat.rig_state.mode = rig_mode.to_string();
-            self.cat.rig_state.passband_hz = passband_hz;
-        }
-        match split_request {
-            SplitRequest::On(tx_hz) => {
-                self.cat.set_known_split(true);
-                self.cat.rig_state.tx_frequency_hz = Some(tx_hz);
-            }
-            SplitRequest::Off => self.cat.set_known_split(false),
-            SplitRequest::Keep => {}
-        }
-        self.cat.runtime.tune(TuneRequest {
+        self.tune_radio(TuneRequest {
             frequency_hz: freq_hz,
             mode: rig_setting.map(|(m, passband)| (m.to_string(), passband)),
             split: split_request,

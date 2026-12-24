@@ -59,6 +59,7 @@ fn shortcut_description_key(action: crate::gui::shortcuts::AppAction) -> crate::
         AppAction::OpenStats => key::SHORTCUTS_STATS,
         AppAction::ToggleShortcutsHelp => key::SHORTCUTS_SHORTCUTS_HELP,
         AppAction::SaveQso => key::SHORTCUTS_SAVE_QSO,
+        AppAction::EntrySplit => key::SHORTCUTS_ENTRY_SPLIT,
         AppAction::WipeQso => key::SHORTCUTS_WIPE_FORM,
         AppAction::LookupQrz => key::SHORTCUTS_CALLBOOK_LOOKUP,
         AppAction::RefreshLog => key::SHORTCUTS_REFRESH_LOG,
@@ -426,10 +427,22 @@ impl SpLogApp {
         };
         let profile_txt = format!("🏷 {}: {}", tr(key::STATUSBAR_PROFILE, lang), prof_name);
 
-        // Dobór wg priorytetu: częstotliwość (zawsze) → komunikat (skracany) →
+        let operator_txt = self.operator_on_duty().map(|call| {
+            format!(
+                "👤 {}",
+                Msg::new(key::ENTRY_CMD_OPERATOR)
+                    .arg("call", call)
+                    .text(lang)
+            )
+        });
+
+        // Dobór wg priorytetu: częstotliwość i operator przy stacji (zawsze) → komunikat (skracany) →
         // dziennik → SFI → RST → profil. Wyświetlanie zachowuje naturalną kolejność.
         let bar = self.config.status_bar.clone();
         let mut budget = ui.available_width() - measure(ui, &op_txt, true) - sep_w;
+        if let Some(text) = &operator_txt {
+            budget -= measure(ui, text, false) + sep_w;
+        }
         let msg_cap = (budget * 0.4).max(0.0);
         let msg_width =
             if bar.is_visible(StatusItem::Message) && msg_cap >= STATUS_MESSAGE_MIN_WIDTH {
@@ -459,6 +472,15 @@ impl SpLogApp {
                 .monospace()
                 .color(palette.accent),
         );
+        if let Some(text) = operator_txt {
+            ui.separator();
+            ui.label(
+                egui::RichText::new(text)
+                    .size(TEXT_CAPTION)
+                    .strong()
+                    .color(palette.warning),
+            );
+        }
         // Kolejność wyświetlania wybiera użytkownik; brak miejsca usuwa elementy
         // według stałego priorytetu ustalonego wyżej.
         for item in bar.left_ordered() {
@@ -727,6 +749,7 @@ impl SpLogApp {
         crate::gui::changelog::render_update_check_window(self, ctx);
         crate::gui::user_manual::render_user_manual_window(self, ctx);
 
+        self.render_entry_commands_window(ctx);
         if self.gui.chrome.show_shortcuts_window {
             let lang = self.gui.appearance.language;
             let mut is_open = self.gui.chrome.show_shortcuts_window;

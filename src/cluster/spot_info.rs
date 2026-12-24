@@ -7,7 +7,7 @@
 //! oznaczają. Emisję bez podpowiedzi w komentarzu wyznacza segment planu pasma.
 
 use crate::cluster::telnet::DxSpot;
-use crate::core::bandplan::{BandPlan, get_band_by_freq};
+use crate::core::bandplan::{BandPlan, same_band_tx, ssb_sideband};
 
 /// Emisja stacji ze spotu.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,11 +37,7 @@ impl SpotMode {
     pub fn rig_setting(&self, freq_hz: u64) -> Option<(&'static str, u32)> {
         match self {
             Self::Cw => Some(("CW", 500)),
-            // Konwencja: poniżej 10 MHz LSB, wyżej USB (z wyjątkiem 60 m, gdzie zawsze USB).
-            Self::Ssb if freq_hz < 10_000_000 && !(5_000_000..5_500_000).contains(&freq_hz) => {
-                Some(("LSB", 2700))
-            }
-            Self::Ssb => Some(("USB", 2700)),
+            Self::Ssb => Some((ssb_sideband(freq_hz), 2700)),
             Self::Fm => Some(("FM", 12_000)),
             Self::Am => Some(("AM", 6000)),
             Self::Digital(_) => None,
@@ -225,15 +221,7 @@ fn qsx_hz(value: &str, dx_hz: u64) -> Option<u64> {
             .map(|b| b + number)
             .min_by(|a, b| (a - dx_khz).abs().total_cmp(&(b - dx_khz).abs()))?
     };
-    in_band_of(dx_hz, tx_khz * 1000.0)
-}
-
-/// Częstotliwość nadawania `tx_hz`, jeśli leży w tym samym paśmie co stacja DX: split poza
-/// pasmem to błąd odczytu, nie wskazówka. Stacja spoza pasm nie ma splitu.
-fn in_band_of(dx_hz: u64, tx_hz: f64) -> Option<u64> {
-    let tx_hz = tx_hz.round() as u64;
-    let same_band = get_band_by_freq(tx_hz)?.name == get_band_by_freq(dx_hz)?.name;
-    same_band.then_some(tx_hz)
+    same_band_tx(dx_hz, (tx_khz * 1000.0).round() as u64)
 }
 
 /// Odczytuje split z komentarza: `UP 2`, `UP2`, `UP 5-10`, `DWN 3`, `DOWN 1`, `QSX 14025`.
@@ -275,7 +263,8 @@ pub fn split_hint(comment: &str, dx_hz: u64) -> Option<SplitHint> {
             }
             continue;
         };
-        match in_band_of(dx_hz, dx_hz as f64 + direction * offset * 1000.0) {
+        let tx_hz = (dx_hz as f64 + direction * offset * 1000.0).round() as u64;
+        match same_band_tx(dx_hz, tx_hz) {
             Some(tx) => return Some(SplitHint::Tx(tx)),
             None if direction > 0.0 => return Some(SplitHint::UpUnspecified),
             None => {}

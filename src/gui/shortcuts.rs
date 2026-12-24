@@ -46,6 +46,8 @@ pub enum AppAction {
     OpenStats,
     ToggleShortcutsHelp,
     SaveQso,
+    /// Częstotliwość z pola znaku jako nadawanie w splicie (`v1.6.0`, polecenia pola znaku).
+    EntrySplit,
     WipeQso,
     LookupQrz,
     RefreshLog,
@@ -958,6 +960,26 @@ impl ShortcutRegistry {
             )
             .blocked_when_modal(),
         );
+        // Polecenia pola znaku: `Ctrl+Enter` stroi tylko VFO nadawczy, niczego nie nadaje.
+        for context in [
+            ShortcutContext::MainQsoEntry,
+            ShortcutContext::ContestQsoEntry,
+        ] {
+            self.register(
+                ShortcutBinding::new(
+                    AppAction::EntrySplit,
+                    KeyboardShortcut::new(ctrl, Key::Enter),
+                    context,
+                    11,
+                    ConflictPolicy::AllowInTextEditing,
+                    RepeatPolicy::SingleTrigger,
+                    "Ctrl+Enter",
+                    "Use the typed frequency as the split transmit frequency",
+                )
+                .with_exact_modifiers()
+                .blocked_when_modal(),
+            );
+        }
         self.register(ShortcutBinding::new(
             AppAction::ContestWipeQso,
             KeyboardShortcut::new(none, Key::Escape),
@@ -1059,6 +1081,7 @@ impl AppAction {
             | Self::ImportAdif
             | Self::ExportCsv => HelpSection::Logging,
             Self::SendSpot
+            | Self::EntrySplit
             | Self::PttOn
             | Self::PttOff
             | Self::ToggleVoiceKeyer

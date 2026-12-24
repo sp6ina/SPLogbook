@@ -44,6 +44,13 @@ pub(super) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
             ui.close();
         }
         if ui
+            .button(icons::KEYBOARD.label(tr(key::ENTRY_CMD_HELP_TITLE, lang)))
+            .clicked()
+        {
+            app.gui.windows.show_entry_commands = true;
+            ui.close();
+        }
+        if ui
             .button(icons::SETTINGS.label(tr(key::HELP_OS_SETUP, lang)))
             .clicked()
         {

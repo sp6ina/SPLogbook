@@ -726,6 +726,8 @@ mod app_config;
 mod app_contest;
 #[path = "app_cw.rs"]
 mod app_cw;
+#[path = "app_entry_command.rs"]
+mod app_entry_command;
 #[path = "app_files.rs"]
 pub(crate) mod app_files;
 #[path = "app_log.rs"]

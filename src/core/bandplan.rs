@@ -532,6 +532,50 @@ pub fn get_band_by_freq(freq_hz: u64) -> Option<&'static BandDefinition> {
         .find(|b| freq_hz >= b.min_freq_hz && freq_hz <= b.max_freq_hz)
 }
 
+/// Przyciski pasm panelu VFO: nazwa i częstotliwość (Hz).
+pub const BAND_BUTTONS: [(&str, u64); 12] = [
+    ("160m", 1_840_000),
+    ("80m", 3_710_000),
+    ("40m", 7_150_000),
+    ("30m", 10_136_000),
+    ("20m", 14_195_000),
+    ("17m", 18_130_000),
+    ("15m", 21_250_000),
+    ("12m", 24_950_000),
+    ("10m", 28_500_000),
+    ("6m", 50_150_000),
+    ("2m", 144_300_000),
+    ("70cm", 432_200_000),
+];
+
+/// Częstotliwość przycisku pasma, a dla pasma bez przycisku jego częstotliwość domyślna.
+#[must_use]
+pub fn band_button_hz(band: &BandDefinition) -> u64 {
+    BAND_BUTTONS
+        .iter()
+        .find(|(name, _)| *name == band.name)
+        .map_or(band.default_freq_hz, |(_, hz)| *hz)
+}
+
+/// Częstotliwość nadawania `tx_hz` (Hz), jeśli leży w tym samym paśmie co odbiór. Split poza
+/// pasmem stacji to pomyłka, a odbiór spoza pasm amatorskich nie ma splitu.
+#[must_use]
+pub fn same_band_tx(rx_hz: u64, tx_hz: u64) -> Option<u64> {
+    let same_band = get_band_by_freq(tx_hz)?.name == get_band_by_freq(rx_hz)?.name;
+    same_band.then_some(tx_hz)
+}
+
+/// Zwyczajowa wstęga SSB: poniżej 10 MHz `LSB`, wyżej `USB`, a na 60 m zawsze `USB`.
+#[must_use]
+pub const fn ssb_sideband(freq_hz: u64) -> &'static str {
+    let sixty_meters = freq_hz >= 5_000_000 && freq_hz < 5_500_000;
+    if freq_hz < 10_000_000 && !sixty_meters {
+        "LSB"
+    } else {
+        "USB"
+    }
+}
+
 /// Częstotliwość w MHz, jeśli leży w podanym paśmie; `None`, gdy należy do innego pasma
 /// albo leży poza pasmami amatorskimi.
 ///
@@ -1220,6 +1264,26 @@ impl BandPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn band_buttons_split_and_sideband_stay_inside_amateur_bands() {
+        for (name, hz) in BAND_BUTTONS {
+            let band = get_band_by_freq(hz).expect(name);
+            assert_eq!((band.name, band_button_hz(band)), (name, hz));
+        }
+        assert_eq!(same_band_tx(14_195_000, 14_205_000), Some(14_205_000));
+        assert_eq!(same_band_tx(14_195_000, 14_351_000), None);
+        assert_eq!(same_band_tx(14_195_000, 21_205_000), None);
+        assert_eq!(same_band_tx(14_400_000, 14_205_000), None);
+        for (hz, sideband) in [
+            (3_710_000, "LSB"),
+            (5_354_000, "USB"),
+            (7_150_000, "LSB"),
+            (14_195_000, "USB"),
+        ] {
+            assert_eq!(ssb_sideband(hz), sideband);
+        }
+    }
 
     fn plan_20m(segments: Vec<PlanSegment>) -> BandPlan {
         let mut plan = BandPlan::iaru_region1().clone();

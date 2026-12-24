@@ -89,6 +89,18 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   users only" for the list and the band map. The number of spots it hides is shown, and without the
   list it hides nothing.
 - Plugins: a new hook `on_spot_alert(dx_call, freq_khz, band, mode, status, rules)`.
+- Commands in the callsign field of the entry form, the compact window and the contest window, for
+  a QSO without a mouse. `14025.1`, `025.1`, `74`, `0`, `+2` and `-3` set the frequency; `CW`, `SSB`,
+  `FT8`, `PSK31` and other names the mode; `20M` the band; `UP 2`, `DOWN 1`, `SPLIT 14205`, `SPLIT +5`,
+  `SPLIT`, `NOSPLIT` or a frequency with `Ctrl+Enter` the split; `RUN` and `S&P` the contest mode; `SPOT`
+  and `SPOTME` open the spot window (they never send a spot); `HELP` lists all commands. The exact
+  effect or the reason for a refusal is shown below the field before `Enter`. A command never
+  transmits, is refused while the radio transmits and outside the amateur bands, and is never saved
+  as a callsign. `SP6ABC`, `FT8WW` or `2M0ABC` are always callsigns.
+- `OPON <callsign>` / `OPOFF`: another operator at the station. New QSOs get the field `OPERATOR`,
+  saved QSOs do not change. The operator is shown in the status bar and in the contest window. When
+  the list of operators in the Cabrillo categories is empty, the line `OPERATORS` is built from the
+  QSOs.
 - Theme personalization: colours of the spot statuses. Three sets (from the theme, colour-blind
   safe, like N1MM) and an own colour for each status. A colour with a contrast below 4.5:1 is not
   used and the window says why; two nearly equal colours give a warning.
@@ -132,6 +144,8 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   the points of a QSO between two Asian stations. The other contests score as before.
 - The contest window reads the session and calculates the score in the background, so the window
   does not pause after a logged QSO. Until then it shows the previous score of the same session.
+- A digital mode chosen in the entry form stays when the radio reports a data mode.
+- A callsign made only of digits and `+ - . ,` is not saved.
 - SOTA online data stays off until the SOTA service gives its consent, which it requires before a
   program connects to it. The plugin function `sota_lookup` still exists and answers with this
   reason; the program sends no request, also with old settings. References typed by hand, imported

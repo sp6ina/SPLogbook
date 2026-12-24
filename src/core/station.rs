@@ -692,6 +692,10 @@ pub struct AppConfig {
     pub custom_clusters: Vec<CustomClusterServer>,
     #[serde(default)]
     pub quick_access: QuickAccessConfig,
+    /// Operator przy stacji (`OPON`), wpisywany do pola `OPERATOR` nowych QSO; pusty = operator
+    /// stacji.
+    #[serde(default)]
+    pub operator_on_duty: String,
 
     // Konfiguracja kafelków i okien widoku
     pub panel_vfo: ViewPanelConfig,
@@ -885,6 +889,7 @@ impl std::fmt::Debug for AppConfig {
             .field("cluster_hide_skimmers", &self.cluster_hide_skimmers)
             .field("custom_clusters", &self.custom_clusters)
             .field("quick_access", &self.quick_access)
+            .field("operator_on_duty", &self.operator_on_duty)
             .field("panel_vfo", &self.panel_vfo)
             .field("panel_qso", &self.panel_qso)
             .field("panel_log", &self.panel_log)
@@ -1941,6 +1946,7 @@ impl Default for AppConfig {
             cluster_hide_skimmers: false,
             custom_clusters: Vec::new(),
             quick_access: QuickAccessConfig::default(),
+            operator_on_duty: String::new(),
 
             // Kolumna 0 (lewa): VFO nad formularzem QSO — oba widoczne jednocześnie
             panel_vfo: ViewPanelConfig {

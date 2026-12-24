@@ -39,6 +39,10 @@ pub struct EntryLookupState {
     pub debounce_until: Option<Instant>,
     /// Pola uzupełnione automatycznie; przy zmianie znaku są czyszczone.
     pub autofilled: AutofilledFields,
+    /// Ostatnie QSO zapisane w formularzu albo oknie zawodów: znak i częstotliwość (Hz).
+    pub last_saved: Option<(String, Option<u64>)>,
+    /// Skutek ostatniego polecenia z pola znaku, dla czytnika ekranu.
+    pub command_done: String,
 }
 
 /// Pola, które program uzupełnia danymi korespondenta.
@@ -283,7 +287,11 @@ impl QsoEntryState {
         self.active_clubs.clear();
         self.past_qsos_for_active_call.clear();
         self.focus_callsign_requested = true;
-        self.lookup = EntryLookupState::default();
+        // Ostatnie zapisane QSO nie należy do formularza: `SPOT` działa po jego wyczyszczeniu.
+        self.lookup = EntryLookupState {
+            last_saved: self.lookup.last_saved.take(),
+            ..EntryLookupState::default()
+        };
     }
 }
 

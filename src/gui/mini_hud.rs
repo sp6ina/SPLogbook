@@ -188,6 +188,7 @@ fn hud_callsign_field(app: &mut SpLogApp, ui: &mut egui::Ui, width: f32) -> egui
         app.entry.callsign = app.entry.callsign.to_uppercase();
         app.on_callsign_changed();
     }
+    app.render_entry_preview(ui, &call_edit);
     call_edit
 }
 

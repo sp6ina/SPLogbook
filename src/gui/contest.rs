@@ -348,6 +348,16 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         }
 
         session_action = render_session_bar(app, ui, lang);
+        if let Some(call) = app.operator_on_duty() {
+            let text = Msg::new(key::ENTRY_CMD_OPERATOR)
+                .arg("call", call)
+                .text(lang);
+            ui.label(
+                egui::RichText::new(format!("👤 {text}"))
+                    .strong()
+                    .color(palette.warning),
+            );
+        }
 
         ui.separator();
 
@@ -526,6 +536,7 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                 app.entry.callsign = app.entry.callsign.to_uppercase();
                                 app.on_callsign_changed();
                             }
+                            app.render_entry_preview(ui, &call_resp);
                             if is_dupe && !app.entry.callsign.is_empty() {
                                 ui.label(egui::RichText::new("DUPE!").color(palette.dupe).strong());
                             }
@@ -590,8 +601,19 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                         && !app.is_modal_context_open(ui.ctx());
                     let enter = std::mem::take(&mut app.contest.save_requested)
                         || ((call_resp.lost_focus() || exch_resp.lost_focus()) && enter_pressed);
-                    if enter && app.contest_enter() {
-                        save_clicked = true;
+                    // Polecenie z pola znaku działa przed ESM i przed zapisem: `Enter` z nim nigdy
+                    // nie nadaje. Z pola wymiany takiego wpisu nie da się ani wysłać, ani zapisać.
+                    if enter {
+                        let from_callsign = call_resp.has_focus() || call_resp.lost_focus();
+                        if app.entry_enter(from_callsign) {
+                            if from_callsign {
+                                call_resp.request_focus();
+                            } else {
+                                exch_resp.request_focus();
+                            }
+                        } else if app.contest_enter() {
+                            save_clicked = true;
+                        }
                     }
 
                     ui.label("");
@@ -707,7 +729,7 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                     .arg("err", Msg::new(key::QSO_ISSUE_EMPTY_CALLSIGN).text(lang))
                     .text(lang),
             );
-        } else {
+        } else if !app.refuse_command_as_callsign() {
             if app.active_contest_session().is_none() {
                 app.start_contest_session();
             }
@@ -718,6 +740,7 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 new_qso.my_gridsquare = Some(app.config.station.gridsquare.clone());
             }
             new_qso.freq = app.cat.qso_frequency_mhz(&app.entry.band);
+            app.stamp_operator(&mut new_qso);
             // Parsuj wymianę, jeśli kontest ma zdefiniowane pola; w przeciwnym razie
             // zachowaj dawny tryb "sam RST" w polu `entry_rst_rcvd`.
             let mut exchange_ok = true;

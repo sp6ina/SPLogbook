@@ -588,24 +588,10 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                     .strong()
                     .color(palette.text_muted),
             );
-            let quick_bands = [
-                ("160m", 1_840_000, "LSB"),
-                ("80m", 3_710_000, "LSB"),
-                ("40m", 7_150_000, "LSB"),
-                ("30m", 10_136_000, "USB"),
-                ("20m", 14_195_000, "USB"),
-                ("17m", 18_130_000, "USB"),
-                ("15m", 21_250_000, "USB"),
-                ("12m", 24_950_000, "USB"),
-                ("10m", 28_500_000, "USB"),
-                ("6m", 50_150_000, "USB"),
-                ("2m", 144_300_000, "USB"),
-                ("70cm", 432_200_000, "USB"),
-            ];
-            for (b_name, b_freq, b_mode) in quick_bands {
+            for (b_name, b_freq) in crate::core::bandplan::BAND_BUTTONS {
                 if ui.button(egui::RichText::new(b_name).size(10.0)).clicked() {
                     app.set_vfo_frequency(b_freq);
-                    app.set_vfo_mode(b_mode);
+                    app.set_vfo_mode(crate::core::bandplan::ssb_sideband(b_freq));
                 }
             }
         });

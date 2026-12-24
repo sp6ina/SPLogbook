@@ -843,6 +843,31 @@ fn check_category(tag: &str, value: &str, allowed: &[&str]) -> Result<(), Contes
     }
 }
 
+/// Operatorzy z pola `OPERATOR` łączności, w kolejności pierwszego QSO. QSO bez operatora
+/// zrobił operator stacji. Pole, które nie jest znakiem (np. imię z importu), jest pomijane.
+fn operators_of(qsos: &[QsoRecord], station: &str) -> String {
+    let mut in_order: Vec<&QsoRecord> = qsos.iter().collect();
+    in_order.sort_by_key(|qso| canonical_qso_sort_key(qso));
+    let mut operators: Vec<String> = Vec::new();
+    for qso in in_order {
+        let operator = qso.operator.as_deref().unwrap_or_default().trim();
+        let operator = if operator.is_empty() {
+            station.to_string()
+        } else {
+            operator.to_ascii_uppercase()
+        };
+        let is_call =
+            is_cabrillo_call(&operator) && operator.bytes().any(|byte| byte.is_ascii_digit());
+        if is_call && !operators.contains(&operator) {
+            operators.push(operator);
+        }
+    }
+    if operators.is_empty() {
+        operators.push(station.to_string());
+    }
+    operators.join(" ")
+}
+
 /// Dzieli tekst na wiersze `TAG: ...` o długości najwyżej `width` znaków wartości.
 fn wrapped_lines(out: &mut String, tag: &str, text: &str, width: usize) {
     let mut line = String::new();
@@ -989,7 +1014,7 @@ pub fn build_contest_log(log: &CabrilloLog) -> Result<String, ContestError> {
         let _ = writeln!(out, "CLUB: {}", c.club.trim());
     }
     let operators = if c.operators.trim().is_empty() {
-        log.callsign.trim().to_ascii_uppercase()
+        operators_of(log.qsos, &callsign)
     } else {
         c.operators.trim().to_ascii_uppercase()
     };
@@ -1163,6 +1188,36 @@ mod tests {
             .collect();
         assert!(lines.len() >= 2, "{text}");
         assert!(lines.iter().all(|l| l.chars().count() <= 75));
+    }
+
+    /// Operatorzy z `OPERATOR` łączności (`OPON`), w kolejności pierwszego QSO; lista wpisana
+    /// w kategoriach ma pierwszeństwo, a imię z importu nie jest znakiem.
+    #[test]
+    fn operators_line_follows_the_operators_of_the_qsos() {
+        let qso = |call: &str, time: &str, operator: Option<&str>| QsoRecord {
+            operator: operator.map(str::to_string),
+            ..s7_session_qso(call, time, "001", Some("015"))
+        };
+        let mut categories = crate::core::contest_session::CabrilloCategories::default();
+        let operators = |qsos: &[QsoRecord], categories: &_| {
+            let text = build_contest_log(&s7_log(qsos, categories, &[])).unwrap();
+            let line = text.lines().find(|l| l.starts_with("OPERATORS: "));
+            line.unwrap().to_string()
+        };
+        // Lista QSO od najnowszego, jak w pamięci programu.
+        let qsos = [
+            qso("K1D", "120300", Some("Jan Kowalski")),
+            qso("K1C", "120200", Some("sp6abc")),
+            qso("K1B", "120100", None),
+            qso("K1A", "120000", Some("SP9XYZ")),
+        ];
+        assert_eq!(
+            operators(&qsos, &categories),
+            "OPERATORS: SP9XYZ SP6INA SP6ABC"
+        );
+        assert_eq!(operators(&qsos[2..3], &categories), "OPERATORS: SP6INA");
+        categories.operators = "SP6INA SQ6AAA".to_string();
+        assert_eq!(operators(&qsos, &categories), "OPERATORS: SP6INA SQ6AAA");
     }
 
     #[test]

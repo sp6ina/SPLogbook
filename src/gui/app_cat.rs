@@ -552,7 +552,14 @@ impl SpLogApp {
                 if let Some(band_def) = crate::core::bandplan::get_band_by_freq(read_hz) {
                     self.entry.band = band_def.name.to_string();
                 }
-                if !st.mode.is_empty() {
+                // Radio nie zna emisji cyfrowej, tylko swoje dane albo wstęgę, więc `FT8`
+                // z formularza zostaje, dopóki operator nie zmieni emisji radia.
+                let same_digital = crate::core::entry_command::radio_keeps_digital_mode(
+                    &self.entry.mode,
+                    &self.cat.rig_state.mode,
+                    &st.mode,
+                );
+                if !st.mode.is_empty() && !same_digital {
                     self.entry.mode.clone_from(&st.mode);
                 }
             }

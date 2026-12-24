@@ -139,6 +139,12 @@ impl QsoIngestor {
         if qso.callsign.is_empty() {
             return Err(IngestError::EmptyCallsign);
         }
+        // Ostatnia zapora wpisu ręcznego: polecenie albo liczba z pola znaku to nie znak.
+        if matches!(origin, QsoOrigin::Form | QsoOrigin::Contest)
+            && crate::core::entry_command::is_not_a_callsign(&qso.callsign)
+        {
+            return Err(IngestError::Invalid(QsoIssue::CallsignChars(qso.callsign)));
+        }
 
         if qso.dxcc.is_none()
             && let Some(info) = self.prefixes.lookup(&qso.callsign)

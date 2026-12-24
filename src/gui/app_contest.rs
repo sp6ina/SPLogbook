@@ -277,19 +277,28 @@ impl SpLogApp {
     /// tak samo jak przyciski RUN/S&P w oknie zawodów (audyt LOW-02). Sesja innego dziennika
     /// nie jest zmieniana.
     pub fn toggle_contest_mode(&mut self) {
+        let journal_id = &self.active_journal.id;
+        let session = self.contest.session.as_ref();
+        let Some(session) = session.filter(|s| s.belongs_to(journal_id)) else {
+            return;
+        };
+        self.set_contest_mode(match session.mode {
+            OperatingMode::Run => OperatingMode::SearchAndPounce,
+            OperatingMode::SearchAndPounce => OperatingMode::Run,
+        });
+    }
+
+    /// Ustawia tryb Run albo S&P sesji bieżącego dziennika.
+    pub(crate) fn set_contest_mode(&mut self, mode: OperatingMode) {
         let journal_id = self.active_journal.id.clone();
-        let Some(session) = self
+        if let Some(session) = self
             .contest
             .session
             .as_mut()
             .filter(|s| s.belongs_to(&journal_id))
-        else {
-            return;
-        };
-        session.mode = match session.mode {
-            OperatingMode::Run => OperatingMode::SearchAndPounce,
-            OperatingMode::SearchAndPounce => OperatingMode::Run,
-        };
-        self.save_station_config();
+        {
+            session.mode = mode;
+            self.save_station_config();
+        }
     }
 }

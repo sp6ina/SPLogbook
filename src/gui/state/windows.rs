@@ -47,6 +47,8 @@ pub struct WindowState {
     pub column_preset_name: String,
     pub show_operator_assistant: bool,
     pub show_station_profiles_window: bool,
+    /// Lista poleceń pola znaku.
+    pub show_entry_commands: bool,
 }
 
 impl Default for WindowState {
@@ -73,6 +75,7 @@ impl Default for WindowState {
             column_preset_name: String::new(),
             show_operator_assistant: false,
             show_station_profiles_window: false,
+            show_entry_commands: false,
         }
     }
 }

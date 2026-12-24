@@ -130,7 +130,10 @@ impl SendSpotDialog {
                     )
                     .fill(palette.accent);
 
-                    if ui.add(btn).clicked() && !self.dx_call.trim().is_empty() {
+                    // Bez znanej częstotliwości pole ma 0 i spotu nie da się wysłać.
+                    if ui.add_enabled(self.freq_khz > 0.0, btn).clicked()
+                        && !self.dx_call.trim().is_empty()
+                    {
                         submission = Some(SpotSubmission {
                             dx_call: self.dx_call.clone(),
                             freq_khz: self.freq_khz,

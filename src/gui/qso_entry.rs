@@ -223,6 +223,7 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             app.entry.callsign = app.entry.callsign.to_uppercase();
             app.on_callsign_changed();
         }
+        app.render_entry_preview(ui, &call_response);
 
         field_responses.push(call_response.clone());
     });
@@ -952,6 +953,8 @@ fn side_small_button(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) -> eg
 ///
 /// `Enter` ma te same bramki co `Esc` (audyt HIGH-03): otwarta lista podpowiedzi, okno
 /// modalne albo widoczne okno zawodów (które ma własny `Enter`/ESM) blokują zapis.
+///
+/// Pierwsze pole `fields` to pole znaku: `Enter` w nim wykonuje polecenie, jeśli wpis nim jest.
 pub(crate) fn handle_form_keys(
     app: &mut SpLogApp,
     ui: &egui::Ui,
@@ -975,8 +978,12 @@ pub(crate) fn handle_form_keys(
 
     if enter
         && form_keys_allowed
-        && let Some(field) = fields.iter().find(|r| r.lost_focus())
+        && let Some((index, field)) = fields.iter().enumerate().find(|(_, r)| r.lost_focus())
     {
+        if app.entry_enter(index == 0) {
+            field.request_focus();
+            return;
+        }
         app.save_qso();
         // Udany zapis sam prosi o fokus na znaku; przy błędzie walidacji formularz
         // zostaje nienaruszony, a fokus wraca do pola, w którym wciśnięto Enter.
