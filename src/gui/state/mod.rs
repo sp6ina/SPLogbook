@@ -26,6 +26,7 @@ pub mod satellite;
 pub mod services;
 pub mod snapshot;
 pub mod solar;
+pub mod spot_alerts;
 pub mod spot_filter;
 pub mod spot_mark;
 pub mod sync_ui;

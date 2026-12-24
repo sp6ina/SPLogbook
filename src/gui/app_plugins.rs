@@ -1,5 +1,6 @@
 use super::SpLogApp;
 use crate::core::i18n::{Msg, key};
+use crate::media::sounds::{self, Chime};
 
 /// Odpowiedzi aplikacji dla funkcji pluginów `worked_before` i `dxcc_of`. `10B.1b` (`C-07`):
 /// zapytanie idzie przez pulę czytelników `DbHandle` — baza plikowa odpowiada bez czekania na
@@ -350,11 +351,11 @@ impl SpLogApp {
     /// Odtwarza dźwięk powiadomienia o zadanej nazwie (akcja `play_sound`).
     pub(crate) fn play_plugin_sound(&mut self, name: &str) {
         match name.trim().to_lowercase().as_str() {
-            "new_dxcc" | "atno" => crate::media::sounds::play_new_dxcc_alert(),
-            "duplicate" | "dupe" => crate::media::sounds::play_duplicate_alert(),
-            "new_iota" | "iota" => crate::media::sounds::play_new_iota_alert(),
-            "qso_saved" | "saved" => crate::media::sounds::play_qso_saved_alert(),
-            "band_opened" | "band" => crate::media::sounds::play_band_opened_alert(),
+            "new_dxcc" | "atno" => sounds::play(Chime::NewDxcc),
+            "duplicate" | "dupe" => sounds::play(Chime::Duplicate),
+            "new_iota" | "iota" => sounds::play(Chime::NewIota),
+            "qso_saved" | "saved" => sounds::play(Chime::QsoSaved),
+            "band_opened" | "band" => sounds::play(Chime::BandOpened),
             _ => {
                 self.gui.chrome.push_status_toast(
                     crate::gui::state::ToastSeverity::Warning,

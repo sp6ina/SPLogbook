@@ -202,8 +202,6 @@ impl SpLogApp {
             LoadEvent::Awards { .. } => {
                 // Silnik podmienił już `AwardsSink` (z deltami o `seq > S`, `v1.5.0` #6).
                 self.log.pending_steps &= !steps::AWARDS;
-                // Stan nagród się zmienił — wyróżnienia w WSJT-X są nieaktualne.
-                self.mark_wsjtx_marks_stale();
             }
             LoadEvent::Failed { step, error, .. } => {
                 log::error!("Failed to load the logbook (step {step}): {error}");
@@ -497,7 +495,6 @@ impl SpLogApp {
                 self.log.index_stamp += 1;
             }
             self.log_view.bump_revision();
-            self.mark_wsjtx_marks_stale();
             drained.applied.extend(ids);
         }
         if !scp_calls.is_empty() {
@@ -537,8 +534,6 @@ impl SpLogApp {
                 .cloned()
                 .collect();
             self.note_log_mutation(&missing, &stored);
-            // Zapis bez delty (brak `DeltaHub`): wyróżnienia w WSJT-X unieważniane tutaj.
-            self.mark_wsjtx_marks_stale();
         }
         self.refresh_log_view();
     }

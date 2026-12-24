@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::gui::state::log_view::UndoAction;
+use crate::media::sounds::{self, Chime};
 
 impl SpLogApp {
     /// Buduje rekord QSO z bieżącego stanu formularza — bez znacznika czasu,
@@ -206,19 +207,19 @@ impl SpLogApp {
         let effects = &outcome.effects;
 
         // 1. Dźwięki i alerty (alert_sound)
-        if effects.alert_sound && self.solar.band_alert_enabled {
+        if effects.alert_sound && self.config.notifications.qso_saved_sound {
             if let Some(status) = &self.entry.active_award_status {
                 if status.is_new_dxcc {
-                    crate::media::sounds::play_new_dxcc_alert();
+                    sounds::play(Chime::NewDxcc);
                 } else if status.is_new_iota {
-                    crate::media::sounds::play_new_iota_alert();
+                    sounds::play(Chime::NewIota);
                 } else if status.is_worked_b4 {
-                    crate::media::sounds::play_duplicate_alert();
+                    sounds::play(Chime::Duplicate);
                 } else {
-                    crate::media::sounds::play_qso_saved_alert();
+                    sounds::play(Chime::QsoSaved);
                 }
             } else {
-                crate::media::sounds::play_qso_saved_alert();
+                sounds::play(Chime::QsoSaved);
             }
         }
 
@@ -351,7 +352,6 @@ impl SpLogApp {
                 if uses_serial {
                     self.contest.stx += 1;
                 }
-                self.mark_wsjtx_marks_stale();
                 self.apply_post_effects(&outcome);
                 if let Some(ref issue) = outcome.advisory_issue {
                     log::warn!(
@@ -383,7 +383,6 @@ impl SpLogApp {
 
         match self.services.ingestor.ingest(qso, QsoOrigin::Js8Call) {
             Ok(outcome) => {
-                self.mark_wsjtx_marks_stale();
                 self.apply_post_effects(&outcome);
                 if let Some(ref issue) = outcome.advisory_issue {
                     log::warn!(
@@ -414,7 +413,6 @@ impl SpLogApp {
     pub fn handle_lan_qso(&mut self, qso: QsoRecord) {
         match self.services.ingestor.ingest(qso, QsoOrigin::LanPeer) {
             Ok(outcome) => {
-                self.mark_wsjtx_marks_stale();
                 self.apply_post_effects(&outcome);
                 if let Some(ref issue) = outcome.advisory_issue {
                     log::warn!(
@@ -597,8 +595,6 @@ impl SpLogApp {
     pub fn rebuild_awards_full(&mut self) {
         self.reload_qsos();
         self.request_log_load(crate::core::log_index::loader::steps::AWARDS);
-        // Stan nagród się zmienił — wyróżnienia w WSJT-X są nieaktualne.
-        self.mark_wsjtx_marks_stale();
     }
 
     /// Usunięte QSO znikają z indeksu (delta) i zaznaczenia; stan dyplomów przelicza się w tle.
@@ -608,7 +604,6 @@ impl SpLogApp {
             .retain(|id| !ids.contains(id));
         // `v1.5.0` #6c (O2): delta usunięcia już doręczona — jedno nałożenie na indeks.
         self.apply_own_mutation(ids, &[]);
-        self.mark_wsjtx_marks_stale();
     }
 
     /// Pokazuje zapisane QSO bez przeładowania dziennika: delta indeksu po `id` (O9). Rekordy
@@ -1131,7 +1126,6 @@ impl SpLogApp {
             Some(qso) => {
                 // Delta indeksu i przebudowa dyplomów w tle; `QsoLogged` po niej (MED-08).
                 self.apply_stored_qso(&qso);
-                self.mark_wsjtx_marks_stale();
                 self.defer_qso_updated_event(&qso);
             }
             None => self.rebuild_awards_full(),

@@ -746,6 +746,8 @@ mod app_schema_rollback;
 mod app_services;
 #[path = "app_solar.rs"]
 mod app_solar;
+#[path = "app_spot_alerts.rs"]
+mod app_spot_alerts;
 #[path = "app_wsjtx.rs"]
 mod app_wsjtx;
 

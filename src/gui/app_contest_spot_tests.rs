@@ -488,7 +488,7 @@ fn v160_1c3_cached_contest_statuses_stay_equal_to_a_fresh_assessment() {
     };
     for step in 0..60 {
         app.refresh_spot_statuses();
-        let before = app.cluster.badges_computed;
+        let before = app.cluster.statuses.computed;
         let ids: Vec<i64> = rows(&mut app).iter().filter_map(|q| q.id).collect();
         if step % 3 == 2 {
             let id = ids[next(ids.len())];
@@ -511,7 +511,7 @@ fn v160_1c3_cached_contest_statuses_stay_equal_to_a_fresh_assessment() {
             let fresh = app.assess_spot(&spot.dx_call, &spot.band, mode).rating;
             assert_eq!(*cached, fresh, "step {step}: {}", spot.dx_call);
         }
-        let computed = app.cluster.badges_computed - before;
+        let computed = app.cluster.statuses.computed - before;
         assert!(computed < spots.len() as u64, "step {step}: {computed}");
     }
     assert_eq!(app.cluster.contest.session.loads(), 1);

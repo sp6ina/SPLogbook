@@ -73,6 +73,9 @@ pub(super) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
             }
         });
 
+        ui.menu_button(tr(key::SETTINGS_NOTIFICATIONS_MENU, lang), |ui| {
+            notification_switches(app, ui);
+        });
         backup_settings_menu(app, ui);
 
         if ui
@@ -188,6 +191,23 @@ pub(crate) fn font_scale_slider(app: &mut SpLogApp, ui: &mut egui::Ui) -> egui::
         app.save_station_config();
     }
     response
+}
+
+/// Osobne przełączniki dźwięków i komunikatów.
+pub(crate) fn notification_switches(app: &mut SpLogApp, ui: &mut egui::Ui) {
+    let lang = app.gui.appearance.language;
+    let settings = &mut app.config.notifications;
+    let mut changed = false;
+    for (switch, name) in [
+        (&mut settings.spot_alerts, key::NOTIFY_SPOT_ALERTS),
+        (&mut settings.qso_saved_sound, key::NOTIFY_QSO_SAVED_SOUND),
+        (&mut settings.band_opening, key::NOTIFY_BAND_OPENING),
+    ] {
+        changed |= ui.checkbox(switch, tr(name, lang)).changed();
+    }
+    if changed {
+        app.save_station_config();
+    }
 }
 
 /// Pola kopii zapasowych; zwraca `true`, gdy zmianę trzeba zapisać do pliku (H-12): pola

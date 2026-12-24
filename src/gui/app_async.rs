@@ -358,6 +358,7 @@ impl SpLogApp {
             .map(|rx| rx.try_iter().collect())
             .unwrap_or_default();
         events.extend(self.poll_award_spots());
+        self.alert_on_awaiting_spots(jiff::Timestamp::now().as_second());
         for evt in events {
             match evt {
                 ClusterEvent::Connected { addr, login } => {
@@ -428,7 +429,7 @@ impl SpLogApp {
 
     /// Spot z DX Clustera albo z API POTA/SOTA. Ponowne zgłoszenie tej samej stacji odświeża
     /// spot w agregatorze (wiek, komentarz, zgłaszający) bez utraty tagu POTA/SOTA (F-08);
-    /// alarm ATNO i hooki pluginów działają tylko dla nowej stacji.
+    /// alert i hooki pluginów działają tylko dla nowej stacji.
     fn accept_cluster_spot(&mut self, spot: crate::cluster::telnet::DxSpot) {
         use crate::cluster::aggregator::SpotIngest;
         match self.ingest_spot(spot) {
@@ -439,41 +440,7 @@ impl SpLogApp {
             }
             SpotIngest::New => {
                 let spot = self.cluster.spots[0].clone();
-                let is_atno = if let Some(info) = self.services.prefix_matcher.lookup(&spot.dx_call)
-                {
-                    let awards = self
-                        .services
-                        .awards_engine
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let st = awards.check_status_full(
-                        &spot.dx_call,
-                        &spot.band,
-                        if spot.is_ft8 { "FT8" } else { "CW" },
-                        Some(info.dxcc),
-                        None,
-                        Some(info.cqz),
-                        None,
-                        Some(&info.continent),
-                        None,
-                    );
-                    st.is_new_dxcc
-                } else {
-                    false
-                };
-
-                if is_atno && self.solar.band_alert_enabled {
-                    crate::media::sounds::play_new_dxcc_alert();
-                    self.gui.chrome.push_status_toast(
-                        crate::gui::state::ToastSeverity::Info,
-                        Msg::new(key::CLUSTER_ATNO_ALERT)
-                            .arg("call", &spot.dx_call)
-                            .arg("band", &spot.band)
-                            .arg("freq", format!("{:.1}", spot.frequency_khz))
-                            .text(self.gui.appearance.language),
-                    );
-                }
-
+                self.alert_on_spot(&spot);
                 self.services
                     .event_bus
                     .publish(crate::core::events::AppEvent::DxSpot {

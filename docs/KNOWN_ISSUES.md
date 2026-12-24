@@ -1168,12 +1168,6 @@ Known limitations of `1.5.0` (each is tracked for a later release):
 * `DXCC = 0` (ADIF: no entity, for example a `/MM` station) no longer counts as a worked entity in
   the DXCC counters, the DXCC Challenge, 5BDXCC and Marathon views or the "new entity" marks. The
   value stays in the record.
-* **V160-L2 (P3) — the ATNO alert and the WSJT-X marks can differ from the mark of a cluster spot.**
-  Both still use the awards engine, which is ready later than the log. Right after the start or a
-  journal switch they can therefore report a new entity while the spot has no mark yet. The WSJT-X
-  marks know only new entity, new band and worked before, and with a dial frequency outside the
-  amateur bands they can show a worked entity as a new band. The spot settings (confirmation, marks
-  shown, counted bands) do not change them either.
 * **V160-L3 (P3) — a contest multiplier that is only in the exchange stays "possible".** The mark
   `⚐` is not a promise. A US state, a Canadian or Spanish province, a Polish voivodeship, a DOK, a
   Swiss canton, a Ukrainian oblast, a licence year and every ITU zone of the IARU HF contest are

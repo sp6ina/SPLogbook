@@ -761,6 +761,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub spot_colors: SpotColors,
 
+    /// Które zdarzenia dają dźwięk i komunikat.
+    #[serde(default)]
+    pub notifications: NotificationSettings,
+
     /// Widoczność i kolejność elementów paska stanu.
     #[serde(default)]
     pub status_bar: StatusBarConfig,
@@ -902,9 +906,32 @@ impl std::fmt::Debug for AppConfig {
             .field("bandplan", &self.bandplan.is_some())
             .field("theme_custom", &self.theme_custom)
             .field("spot_colors", &self.spot_colors)
+            .field("notifications", &self.notifications)
             .field("status_bar", &self.status_bar)
             .field("bandmap", &self.bandmap)
             .finish()
+    }
+}
+
+/// Osobne przełączniki dźwięków i komunikatów o zdarzeniach (`v1.6.0` #1, `1D`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct NotificationSettings {
+    /// Alerty spotów (dzwonek w panelu klastra).
+    pub spot_alerts: bool,
+    /// Dźwięk po zapisie QSO.
+    pub qso_saved_sound: bool,
+    /// Dźwięk i komunikat o otwarciu pasma.
+    pub band_opening: bool,
+}
+
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        Self {
+            spot_alerts: true,
+            qso_saved_sound: true,
+            band_opening: true,
+        }
     }
 }
 
@@ -2007,6 +2034,7 @@ impl Default for AppConfig {
             bandplan: None,
             theme_custom: ThemeCustomization::default(),
             spot_colors: SpotColors::default(),
+            notifications: NotificationSettings::default(),
             status_bar: StatusBarConfig::default(),
             bandmap: crate::core::bandmap_view::BandmapConfig::default(),
         }

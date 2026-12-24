@@ -1115,7 +1115,7 @@
   "bandmap.tip_age_now": "Ostatnio zgłoszony mniej niż minutę temu",
   "cluster.hide_filters": "◀ Ukryj Filtry",
   "cluster.show_filters": "🔍 Panel Filtrów",
-  "cluster.alert_tooltip": "Alert przy nowym DXCC/IOTA (K-index ≥ {threshold}).",
+  "cluster.alert_tooltip": "Dźwięk i komunikat, gdy na klastrze jest stacja z nowego kraju (ATNO).",
   "solar.fetching": "Pobieranie...",
   "solar.btn_refresh": "🔄 Odśwież",
   "solar.predicted_openings": "📊 Przewidywane otwarcie pasm DX (VOACAP-lite):",
@@ -1722,9 +1722,6 @@
   "wsjtx.no_decodes": "Brak dekodów.",
   "wsjtx.col_message": "Komunikat",
   "wsjtx.col_status": "Stan",
-  "wsjtx.mark_new_dxcc": "Nowe DXCC",
-  "wsjtx.mark_new_band": "Nowe pasmo",
-  "wsjtx.mark_worked": "Zrobiona",
   "wsjtx.reply": "Odpowiedz",
   "wsjtx.reply_hint": "WSJT-X odpowie na to CQ tak jak po dwukliku w oknie Band Activity.",
   "wsjtx.reply_sent": "WSJT-X: odpowiedź do {call}",
@@ -2253,5 +2250,9 @@
   "exchange.sum_name": "Imię {v}",
   "exchange.sum_time": "Czas {v}",
   "exchange.sum_category": "Kategoria {v}",
-  "exchange.sum_district": "Okręg {v}"
+  "exchange.sum_district": "Okręg {v}",
+  "settings.notifications_menu": "Dźwięki i alerty",
+  "notify.spot_alerts": "Alerty spotów",
+  "notify.qso_saved_sound": "Dźwięk po zapisie QSO",
+  "notify.band_opening": "Otwarcie pasma: dźwięk i komunikat"
 }

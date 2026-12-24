@@ -62,36 +62,56 @@ fn chime_worker() -> &'static mpsc::SyncSender<Tones> {
     })
 }
 
-/// Kolejkuje sekwencję tonów; przy pełnej kolejce najstarszy alert jest pomijany.
-fn enqueue(tones: Tones) {
-    let _ = chime_worker().try_send(tones);
+/// Wbudowany sygnał dźwiękowy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Chime {
+    NewDxcc,
+    Duplicate,
+    NewIota,
+    QsoSaved,
+    /// Krótka, wznosząca sekwencja sygnalizująca otwarcie pasma propagacyjnego.
+    BandOpened,
 }
 
-pub fn play_new_dxcc_alert() {
-    enqueue(vec![(440.0, 0.2, 150), (660.0, 0.2, 300)]);
+impl Chime {
+    fn tones(self) -> Tones {
+        match self {
+            Self::NewDxcc => vec![(440.0, 0.2, 150), (660.0, 0.2, 300)],
+            Self::Duplicate => vec![(200.0, 0.2, 400)],
+            Self::NewIota => vec![(523.25, 0.2, 100), (659.25, 0.2, 100), (783.99, 0.2, 200)],
+            Self::QsoSaved => vec![(1000.0, 0.1, 50)],
+            Self::BandOpened => vec![(392.0, 0.18, 120), (523.25, 0.18, 120), (659.25, 0.18, 240)],
+        }
+    }
 }
 
-pub fn play_duplicate_alert() {
-    enqueue(vec![(200.0, 0.2, 400)]);
+/// Kolejkuje sygnał; przy pełnej kolejce jest pomijany. Testy jednostkowe nie grają, tylko
+/// zapisują, co by zagrało.
+pub fn play(chime: Chime) {
+    #[cfg(test)]
+    if played::record(chime) {
+        return;
+    }
+    let _ = chime_worker().try_send(chime.tones());
 }
 
-pub fn play_new_iota_alert() {
-    enqueue(vec![
-        (523.25, 0.2, 100),
-        (659.25, 0.2, 100),
-        (783.99, 0.2, 200),
-    ]);
-}
+/// Sygnały zagrane w bieżącym teście (wątku).
+#[cfg(test)]
+pub mod played {
+    use super::Chime;
+    use std::cell::RefCell;
 
-pub fn play_qso_saved_alert() {
-    enqueue(vec![(1000.0, 0.1, 50)]);
-}
+    thread_local! {
+        static LOG: RefCell<Vec<Chime>> = const { RefCell::new(Vec::new()) };
+    }
 
-/// Krótka, wznosząca sekwencja sygnalizująca otwarcie pasma propagacyjnego.
-pub fn play_band_opened_alert() {
-    enqueue(vec![
-        (392.0, 0.18, 120),
-        (523.25, 0.18, 120),
-        (659.25, 0.18, 240),
-    ]);
+    pub(super) fn record(chime: Chime) -> bool {
+        LOG.with_borrow_mut(|log| log.push(chime));
+        true
+    }
+
+    /// Oddaje sygnały od poprzedniego wywołania.
+    pub fn take() -> Vec<Chime> {
+        LOG.with_borrow_mut(std::mem::take)
+    }
 }

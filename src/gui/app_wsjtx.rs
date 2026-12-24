@@ -6,6 +6,7 @@
 
 use super::SpLogApp;
 use crate::core::i18n::{Msg, key};
+use crate::core::spot_need::SpotNeed;
 use crate::digital::wsjtx::{
     self, MAX_HIGHLIGHTS, WsjtxDecode, WsjtxMark, WsjtxMessage, WsjtxOutgoing, WsjtxStatus,
 };
@@ -102,6 +103,12 @@ impl SpLogApp {
                 WsjtxMessage::Close { id } => self.forget_wsjtx_client(&id),
                 WsjtxMessage::QsoLogged { qso, .. } => self.handle_wsjtx_qso(*qso),
             }
+        }
+        // Dziennik, zasady oceny i pliki krajów unieważniają znaki razem z odznakami spotów.
+        self.refresh_badges();
+        let epoch = self.cluster.badge_epoch;
+        if std::mem::replace(&mut self.digital.wsjtx.marks_epoch, epoch) != epoch {
+            self.digital.wsjtx.marks_stale = true;
         }
         if self.digital.wsjtx.marks_stale {
             self.refresh_wsjtx_marks();
@@ -231,35 +238,18 @@ impl SpLogApp {
         state.marks.retain(|(client, _), _| client != id);
     }
 
-    /// Ocena stacji względem dziennika: nowe DXCC, nowe pasmo albo już zrobiona.
+    /// Ocena stacji względem dziennika, taka sama jak odznaka spotu. Poza pasmami amatorskimi
+    /// liczą się tylko kraj i emisja.
     pub fn wsjtx_mark(&self, call: &str, band: &str, mode: &str) -> WsjtxMark {
-        let Some(info) = self.services.prefix_matcher.lookup(call) else {
-            return WsjtxMark::Other;
-        };
-        let awards = self
-            .services
-            .awards_engine
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let status = awards.check_status_full(
-            call,
-            band,
-            mode,
-            Some(info.dxcc),
-            None,
-            Some(info.cqz),
-            None,
-            Some(info.continent.as_str()),
-            None,
-        );
-        if status.is_new_dxcc {
-            WsjtxMark::NewDxcc
-        } else if status.is_new_band {
-            WsjtxMark::NewBand
-        } else if status.is_worked_b4 {
-            WsjtxMark::WorkedBefore
-        } else {
-            WsjtxMark::Other
+        let mode = Some(mode.trim()).filter(|mode| !mode.is_empty());
+        match self.assess_spot(call, band, mode).rating.assessment.need {
+            SpotNeed::Atno => WsjtxMark::NewDxcc,
+            SpotNeed::NewBand => WsjtxMark::NewBand,
+            SpotNeed::NewMode => WsjtxMark::NewMode,
+            SpotNeed::NewSlot => WsjtxMark::NewSlot,
+            SpotNeed::Worked => WsjtxMark::WorkedBefore,
+            SpotNeed::Unconfirmed => WsjtxMark::Unconfirmed,
+            SpotNeed::Standard => WsjtxMark::Other,
         }
     }
 
@@ -384,6 +374,8 @@ impl SpLogApp {
     }
 }
 
+/// Pasmo częstotliwości, jak na liście spotów (`OTHER` poza pasmami); `None`, dopóki instancja
+/// jej nie podała.
 fn band_of(freq_hz: u64) -> Option<String> {
-    crate::core::bandplan::get_band_by_freq(freq_hz).map(|band| band.name.to_string())
+    (freq_hz > 0).then(|| crate::cluster::telnet::band_for_freq_khz(freq_hz as f64 / 1000.0))
 }

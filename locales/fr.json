@@ -1115,7 +1115,7 @@
   "bandmap.tip_age_now": "Dernier signalement il y a moins d’une minute",
   "cluster.hide_filters": "◀ Masquer les filtres",
   "cluster.show_filters": "🔍 Panneau de filtres",
-  "cluster.alert_tooltip": "Alerte audio pour nouveau DXCC/IOTA (Indice K ≥ {threshold}).",
+  "cluster.alert_tooltip": "Son et message quand une station d’un nouveau pays (ATNO) est signalée.",
   "solar.fetching": "Téléchargement...",
   "solar.btn_refresh": "🔄 Actualiser",
   "solar.predicted_openings": "📊 Ouvertures prévues des bandes DX (VOACAP-lite) :",
@@ -1722,9 +1722,6 @@
   "wsjtx.no_decodes": "Aucun décodage.",
   "wsjtx.col_message": "Contenu",
   "wsjtx.col_status": "État",
-  "wsjtx.mark_new_dxcc": "Nouveau DXCC",
-  "wsjtx.mark_new_band": "Nouvelle bande",
-  "wsjtx.mark_worked": "Contactée",
   "wsjtx.reply": "Répondre",
   "wsjtx.reply_hint": "WSJT-X répond à cet appel CQ comme après un double-clic dans Band Activity.",
   "wsjtx.reply_sent": "WSJT-X : réponse à {call}",
@@ -2253,5 +2250,9 @@
   "exchange.sum_name": "Prénom {v}",
   "exchange.sum_time": "Heure {v}",
   "exchange.sum_category": "Catégorie {v}",
-  "exchange.sum_district": "Circonscription {v}"
+  "exchange.sum_district": "Circonscription {v}",
+  "settings.notifications_menu": "Sons et alertes",
+  "notify.spot_alerts": "Alertes de spots",
+  "notify.qso_saved_sound": "Son après l’enregistrement d’un QSO",
+  "notify.band_opening": "Ouverture de bande : son et message"
 }

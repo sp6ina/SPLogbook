@@ -1115,7 +1115,7 @@
   "bandmap.tip_age_now": "Последнее сообщение менее минуты назад",
   "cluster.hide_filters": "◀ Скрыть фильтры",
   "cluster.show_filters": "🔍 Панель фильтров",
-  "cluster.alert_tooltip": "Звуковое оповещение при новом DXCC/IOTA (K-индекс ≥ {threshold}).",
+  "cluster.alert_tooltip": "Звук и сообщение, когда в кластере есть станция из новой страны (ATNO).",
   "solar.fetching": "Загрузка...",
   "solar.btn_refresh": "🔄 Обновить",
   "solar.predicted_openings": "📊 Прогнозируемое открытие диапазонов DX (VOACAP-lite):",
@@ -1722,9 +1722,6 @@
   "wsjtx.no_decodes": "Декодов пока нет.",
   "wsjtx.col_message": "Сообщение",
   "wsjtx.col_status": "Статус",
-  "wsjtx.mark_new_dxcc": "Новая страна DXCC",
-  "wsjtx.mark_new_band": "Новый диапазон",
-  "wsjtx.mark_worked": "Сработана",
   "wsjtx.reply": "Ответить",
   "wsjtx.reply_hint": "WSJT-X ответит на этот CQ, как после двойного щелчка в Band Activity.",
   "wsjtx.reply_sent": "WSJT-X: ответ {call}",
@@ -2253,5 +2250,9 @@
   "exchange.sum_name": "Имя {v}",
   "exchange.sum_time": "Время {v}",
   "exchange.sum_category": "Категория {v}",
-  "exchange.sum_district": "Район {v}"
+  "exchange.sum_district": "Район {v}",
+  "settings.notifications_menu": "Звуки и оповещения",
+  "notify.spot_alerts": "Оповещения о спотах",
+  "notify.qso_saved_sound": "Звук после сохранения QSO",
+  "notify.band_opening": "Открытие диапазона: звук и сообщение"
 }

@@ -1357,7 +1357,7 @@ fn run_child() -> Value {
     let mut app = SpLogApp::for_tests(init, deps);
     // An existing operator: no first-run wizard; no alert sounds.
     app.gui.chrome.show_welcome_wizard = false;
-    app.solar.band_alert_enabled = false;
+    app.config.notifications.spot_alerts = false;
     let ctx = egui::Context::default();
     if accesskit_tree_requested() {
         ctx.enable_accesskit();

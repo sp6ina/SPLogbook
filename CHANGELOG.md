@@ -57,6 +57,10 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 - Contest window: a table of the stations available now on each contest band (new QSOs,
   multipliers, possible multipliers). A click on a number sets the filter and the band and does not
   tune the radio.
+- **Settings → Notifications**: three separate switches for the new-entity alert of cluster spots,
+  the sound after a saved QSO and the band opening alert. All are on by default and are stored in
+  the settings. Before, one switch that was not saved turned off all three.
+- WSJT-X window: marks for a new mode, a new slot and a worked but unconfirmed station.
 - Theme personalization: colours of the spot statuses. Three sets (from the theme, colour-blind
   safe, like N1MM) and an own colour for each status. A colour with a contrast below 4.5:1 is not
   used and the window says why; two nearly equal colours give a warning.
@@ -84,6 +88,13 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 - The spot list in the contest window draws only its visible rows and, during a session, shows only
   the contest bands. On an SDR panadapter a spot has the colour of its contest status.
 - The legend of the spot marks shows every mark in its colour.
+- The new-entity alert and the marks in the WSJT-X window use the same rating as the mark of a
+  cluster spot, with the same settings (which confirmation counts, which bands count), so they no
+  longer differ. A spot that arrives before the journal is loaded is checked after the load if it is
+  still listed and not older than 10 minutes. The marks follow a saved QSO and a journal change.
+- The bell in the cluster panel turns off only the spot alerts.
+- Plugins: `on_band_opened` runs also when the band opening alert is switched off.
+  `on_wsjtx_decode` keeps its values; a new mode, a new slot and an unconfirmed station are `other`.
 - The contest window reads the session and calculates the score in the background, so the window
   does not pause after a logged QSO. Until then it shows the previous score of the same session.
 
@@ -97,6 +108,8 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 - Band map: the `QSY` button of a station sets the mode and the split like a click in the cluster
   list, with the same settings. Before, only the frequency changed: the split of the previous
   station stayed on and the QSO could be logged with the wrong mode.
+- WSJT-X with a dial frequency outside the amateur bands no longer marks a worked entity as a new
+  band.
 - A click on a spot on the world map or in the contest window replaces the POTA/SOTA references
   of the previous station. Before, they stayed in the form.
 

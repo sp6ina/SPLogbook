@@ -588,18 +588,24 @@ pub const MAX_HIGHLIGHTS: usize = 100;
 pub enum WsjtxMark {
     NewDxcc,
     NewBand,
+    NewMode,
+    NewSlot,
     WorkedBefore,
+    Unconfirmed,
     Other,
 }
 
 impl WsjtxMark {
-    /// Nazwa oznaczenia przekazywana pluginom (`on_wsjtx_decode`).
+    /// Nazwa oznaczenia przekazywana pluginom (`on_wsjtx_decode`). Wtyczki znają cztery nazwy;
+    /// pozostałe oznaczenia to dla nich `other`.
     pub const fn id(self) -> &'static str {
         match self {
             WsjtxMark::NewDxcc => "new_dxcc",
             WsjtxMark::NewBand => "new_band",
             WsjtxMark::WorkedBefore => "worked",
-            WsjtxMark::Other => "other",
+            WsjtxMark::NewMode | WsjtxMark::NewSlot | WsjtxMark::Unconfirmed | WsjtxMark::Other => {
+                "other"
+            }
         }
     }
 
@@ -609,7 +615,7 @@ impl WsjtxMark {
             Self::NewDxcc => Some((Some((220, 40, 40)), Some((255, 255, 255)))),
             Self::NewBand => Some((Some((255, 165, 0)), Some((0, 0, 0)))),
             Self::WorkedBefore => Some((None, Some((128, 128, 128)))),
-            Self::Other => None,
+            Self::NewMode | Self::NewSlot | Self::Unconfirmed | Self::Other => None,
         }
     }
 }

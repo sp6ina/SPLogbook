@@ -9,6 +9,7 @@ use crate::core::prefix::CountryZones;
 use crate::core::spot_need::{NeedRules, SpotNeed};
 use crate::gui::state::contest_spots::ContestSpotState;
 use crate::gui::state::needed::NeededState;
+use crate::gui::state::spot_alerts::SpotAlertState;
 use crate::gui::state::spot_mark::SpotRating;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -208,6 +209,8 @@ pub struct SpotStatuses {
     pub list: Vec<SpotRating>,
     /// Ile razy policzono całą listę (testy i pomiar).
     pub rebuilds: u64,
+    /// Ile ocen policzono, zamiast wziąć je z cache (testy i pomiar).
+    pub computed: u64,
 }
 
 /// Dane statusów zawodów na spotach.
@@ -233,8 +236,6 @@ pub struct ClusterState {
     pub badge_basis: BadgeBasis,
     /// Rośnie przy każdym usunięciu ocen z `badge_cache`.
     pub badge_epoch: u64,
-    /// Ile ocen policzono, zamiast wziąć je z cache (testy i pomiar).
-    pub badges_computed: u64,
     /// Oceny wszystkich spotów dla filtra statusu i panoramy.
     pub statuses: SpotStatuses,
     /// Cel ostatniego skoku do potrzebnej stacji: częstotliwość (Hz) i znak.
@@ -243,6 +244,8 @@ pub struct ClusterState {
     pub needed: NeededState,
     /// Dane statusów zawodów (`v1.6.0` #1, `1C.3`).
     pub contest: ContestSpotData,
+    /// Alerty spotów (`v1.6.0` #1, `1D`).
+    pub alerts: SpotAlertState,
     pub connected: bool,
     pub connecting: bool,
     pub status_text: String,
@@ -288,11 +291,11 @@ impl Default for ClusterState {
             badge_cache: HashMap::new(),
             badge_basis: BadgeBasis::default(),
             badge_epoch: 0,
-            badges_computed: 0,
             statuses: SpotStatuses::default(),
             last_jump: None,
             needed: NeededState::default(),
             contest: ContestSpotData::default(),
+            alerts: SpotAlertState::default(),
             connected: false,
             connecting: false,
             status_text: String::new(),

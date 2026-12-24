@@ -256,7 +256,7 @@ fn v160_a_logged_qso_assesses_only_the_spots_it_can_change() {
     list_spots(&mut app);
     app.refresh_spot_statuses();
     let mut log = |call: &str, dxcc: u32| {
-        let before = app.cluster.badges_computed;
+        let before = app.cluster.statuses.computed;
         let mut q = QsoRecord::new(call, "20m", "CW");
         q.qso_date = "20260102".to_string();
         q.time_on = "120000".to_string();
@@ -268,7 +268,7 @@ fn v160_a_logged_qso_assesses_only_the_spots_it_can_change() {
             .unwrap();
         assert!(app.settle_needed(SETTLE));
         assert_statuses_are_fresh(&mut app, call);
-        app.cluster.badges_computed - before
+        app.cluster.statuses.computed - before
     };
     assert_eq!(log("JA1QQ", 339), 1, "one spot from Japan");
     // Dziennik może mieć inny kraj niż baza prefiksów: K2XX jest „zrobiona” mimo kraju 230.

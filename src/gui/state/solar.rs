@@ -36,8 +36,6 @@ pub struct SolarState {
     pub propagation_cache: Option<SolarCacheEntry>,
     pub propagation_history: PropagationHistory,
     pub previous_band_status: HashMap<String, BandOpeningStatus>,
-    pub band_alert_enabled: bool,
-    pub band_alert_k_index_threshold: u8,
     pub show_panel: bool,
     pub show_propagation_explain: bool,
 }
@@ -53,8 +51,6 @@ impl Default for SolarState {
             propagation_cache: None,
             propagation_history: PropagationHistory::default(),
             previous_band_status: HashMap::new(),
-            band_alert_enabled: true,
-            band_alert_k_index_threshold: 4,
             show_panel: true,
             show_propagation_explain: false,
         }
@@ -101,13 +97,10 @@ mod tests {
         assert!(state.fetch_slot.is_none());
         assert!(state.propagation_cache.is_none());
         assert!(state.previous_band_status.is_empty());
-        assert!(state.band_alert_enabled);
-        assert_eq!(state.band_alert_k_index_threshold, 4);
         assert!(state.show_panel);
         assert!(!state.show_propagation_explain);
 
         let new_state = SolarState::new();
         assert_eq!(new_state.show_panel, state.show_panel);
-        assert_eq!(new_state.band_alert_enabled, state.band_alert_enabled);
     }
 }

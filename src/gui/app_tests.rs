@@ -5787,7 +5787,8 @@ fn s8_app() -> (
 ) {
     let (dir, mut app) = s7_app();
     app.config.station.callsign = "SP6INA".to_string();
-    // Pierwsza klatka programu: przeliczenie ocen zlecone przy starcie, jeszcze bez dekodów.
+    // Dziennik jest wczytany; pierwsza klatka przelicza oceny, jeszcze bez dekodów.
+    assert!(app.settle_log(SETTLE) && app.settle_needed(SETTLE));
     app.poll_wsjtx();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     app.digital.wsjtx.out = Some(tx);
@@ -5930,6 +5931,9 @@ async fn s8_logging_a_qso_recolours_the_band_activity() {
     );
 
     s8_feed(&mut app, vec![s8_logged("SP3XYZ", "40m", 7.074)]);
+    // Następna klatka nakłada zapisane QSO na dane, z których są odznaki spotów.
+    assert!(app.settle_needed(SETTLE));
+    app.poll_wsjtx();
     assert_eq!(
         s8_sent(&mut rx),
         vec![
@@ -6326,7 +6330,7 @@ async fn f08_spot_click_fills_the_counterpart_refs_and_never_touches_my_refs() {
 fn f08_a_telnet_respot_keeps_the_award_tag_of_the_activation() {
     use crate::cluster::award_spots::AwardProgram;
     let (_dir, mut app) = s7_app();
-    app.solar.band_alert_enabled = false;
+    app.config.notifications.spot_alerts = false;
     let (tx, rx) = std::sync::mpsc::channel();
     app.cluster.event_rx = Some(rx);
     let tagged = f08_award_spot("K0TST", 14_062.0, AwardProgram::Pota, "US-0001");
@@ -6439,7 +6443,7 @@ async fn s9_switched_off_settings_keep_mode_and_split() {
 #[test]
 fn s9_respot_refreshes_the_existing_spot() {
     let (_dir, mut app) = s7_app();
-    app.solar.band_alert_enabled = false;
+    app.config.notifications.spot_alerts = false;
     let (tx, rx) = std::sync::mpsc::channel();
     app.cluster.event_rx = Some(rx);
     let mut first = s9_spot("SP9ABC", 14_025.0, "CQ");
@@ -14095,7 +14099,7 @@ async fn v160_every_spot_source_feeds_one_deduplicated_list() {
     use crate::cluster::award_spots::AwardProgram;
     use crate::cluster::telnet::ClusterEvent;
     let (_dir, mut app, _rx) = s8_app();
-    app.solar.band_alert_enabled = false;
+    app.config.notifications.spot_alerts = false;
     // `1A.1`: dekody CQ WSJT-X trafiają do klastra dopiero po włączeniu w ustawieniach.
     app.config.cluster_spots.wsjtx_cq_spots = true;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -14216,7 +14220,7 @@ async fn v160_wsjtx_cq_spots_switch_adds_and_removes_only_wsjtx_entries() {
     use crate::cluster::aggregator::SpotSource;
     use crate::cluster::telnet::ClusterEvent;
     let (_dir, mut app, _rx) = s8_app();
-    app.solar.band_alert_enabled = false;
+    app.config.notifications.spot_alerts = false;
     app.config.cluster_spots.wsjtx_cq_spots = true;
     let (tx, rx) = std::sync::mpsc::channel();
     app.cluster.event_rx = Some(rx);
@@ -14327,7 +14331,7 @@ fn f_low_10_plugin_spots_are_validated_and_bounded() {
 fn v160_spot_version_bandmap_index_and_cluster_table_stay_in_step() {
     use crate::cluster::telnet::ClusterEvent;
     let mut app = qso_form_test_app();
-    app.solar.band_alert_enabled = false;
+    app.config.notifications.spot_alerts = false;
     let (tx, rx) = std::sync::mpsc::channel();
     app.cluster.event_rx = Some(rx);
     for n in 0..10 {
@@ -14520,7 +14524,7 @@ impl V160Node {
     /// Atrapa węzła: kanały zdarzeń i poleceń bez sieci, z podanym powitaniem.
     fn connect(app: &mut SpLogApp, greeting: &[&str]) -> Self {
         use crate::cluster::telnet::ClusterEvent;
-        app.solar.band_alert_enabled = false;
+        app.config.notifications.spot_alerts = false;
         let (events, event_rx) = std::sync::mpsc::channel();
         let (cmd_tx, commands) = tokio::sync::mpsc::unbounded_channel();
         app.cluster.event_rx = Some(event_rx);
@@ -15177,5 +15181,7 @@ mod bandmap_status;
 
 #[path = "app_contest_spot_tests.rs"]
 mod contest_spots;
+#[path = "app_spot_alert_tests.rs"]
+mod spot_alerts;
 #[path = "app_spot_tuning_tests.rs"]
 mod spot_tuning;

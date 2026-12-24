@@ -2,6 +2,7 @@ use super::SpLogApp;
 use crate::cloud::solar::SpaceWeather;
 use crate::core::geo::locator_to_coordinates;
 use crate::core::i18n::{Msg, key};
+use crate::media::sounds::{self, Chime};
 use eframe::egui;
 
 impl SpLogApp {
@@ -74,22 +75,27 @@ impl SpLogApp {
                 .insert(band.to_string(), fc.status);
         }
 
-        if !newly_opened.is_empty() && self.solar.band_alert_enabled {
-            let names = newly_opened.join(", ");
-            crate::media::sounds::play_band_opened_alert();
-            self.gui.chrome.push_status_toast(
-                crate::gui::state::ToastSeverity::Info,
-                Msg::new(key::SOLAR_BAND_OPENED)
-                    .arg("bands", names)
-                    .text(self.gui.appearance.language),
-            );
-            for band in newly_opened {
-                self.services.plugin_engine.run_on_band_opened(band);
-            }
-        }
+        self.announce_band_openings(&newly_opened);
 
         self.solar.propagation_cache = Some((key, outlooks.clone()));
         outlooks
+    }
+
+    /// Dźwięk i komunikat o otwarciu pasm, jeśli operator ich nie wyłączył, oraz hak wtyczek —
+    /// zawsze.
+    pub(crate) fn announce_band_openings(&mut self, bands: &[&str]) {
+        if !bands.is_empty() && self.config.notifications.band_opening {
+            sounds::play(Chime::BandOpened);
+            self.gui.chrome.push_status_toast(
+                crate::gui::state::ToastSeverity::Info,
+                Msg::new(key::SOLAR_BAND_OPENED)
+                    .arg("bands", bands.join(", "))
+                    .text(self.gui.appearance.language),
+            );
+        }
+        for band in bands {
+            self.services.plugin_engine.run_on_band_opened(band);
+        }
     }
 
     /// Prognozy pasm w postaci (pasmo, prognoza) dla asystenta operatora.

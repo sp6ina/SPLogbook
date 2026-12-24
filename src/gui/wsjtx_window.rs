@@ -7,8 +7,8 @@
 use crate::core::i18n::{Language as Lang, Msg, key, tr};
 use crate::digital::wsjtx::{WsjtxMark, WsjtxSettings};
 use crate::gui::app::SpLogApp;
-use crate::gui::state::Tile;
 use crate::gui::state::digital::WsjtxLinkState;
+use crate::gui::state::{SpotBadgeKind, Tile};
 use crate::gui::theme::{Palette, ThemeExt};
 use eframe::egui;
 
@@ -20,13 +20,18 @@ pub enum WsjtxWindowAction {
     ApplySettings(WsjtxSettings),
 }
 
-fn mark_label(mark: WsjtxMark, lang: Lang) -> &'static str {
-    match mark {
-        WsjtxMark::NewDxcc => tr(key::WSJTX_MARK_NEW_DXCC, lang),
-        WsjtxMark::NewBand => tr(key::WSJTX_MARK_NEW_BAND, lang),
-        WsjtxMark::WorkedBefore => tr(key::WSJTX_MARK_WORKED, lang),
-        WsjtxMark::Other => "",
-    }
+/// Symbol i nazwa statusu, jak na spotach klastra.
+fn mark_label(mark: WsjtxMark, lang: Lang) -> String {
+    let kind = match mark {
+        WsjtxMark::NewDxcc => SpotBadgeKind::NewDxcc,
+        WsjtxMark::NewBand => SpotBadgeKind::NewBand,
+        WsjtxMark::NewMode => SpotBadgeKind::NewMode,
+        WsjtxMark::NewSlot => SpotBadgeKind::NewSlot,
+        WsjtxMark::WorkedBefore => SpotBadgeKind::Worked,
+        WsjtxMark::Unconfirmed => SpotBadgeKind::Unconfirmed,
+        WsjtxMark::Other => return String::new(),
+    };
+    kind.label(lang)
 }
 
 fn mark_color(mark: WsjtxMark, palette: &Palette) -> egui::Color32 {
@@ -34,6 +39,9 @@ fn mark_color(mark: WsjtxMark, palette: &Palette) -> egui::Color32 {
         WsjtxMark::NewDxcc => palette.danger,
         WsjtxMark::NewBand => palette.warning,
         WsjtxMark::WorkedBefore => palette.text_muted,
+        WsjtxMark::NewMode => SpotBadgeKind::NewMode.color(palette),
+        WsjtxMark::NewSlot => SpotBadgeKind::NewSlot.color(palette),
+        WsjtxMark::Unconfirmed => SpotBadgeKind::Unconfirmed.color(palette),
         WsjtxMark::Other => palette.text_primary,
     }
 }

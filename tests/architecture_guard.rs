@@ -697,8 +697,9 @@ fn ratchet(name: &str, sites: &[String], limit: usize) -> Result<(), String> {
 /// 6 × `db.lock()` na aliasie `SharedLog`), okno dzienników i kolejka QSL przez `DbHandle`
 /// (`log_db.lock()` bez zmian: 5);
 /// `v1.6.0` #1 (1C.1): 44 → 43 — odznaki spotów z migawki liczników dziennika zamiast blokady
-/// silnika dyplomów w klatce.
-const GUI_LOCK_LIMIT: usize = 43;
+/// silnika dyplomów w klatce;
+/// `v1.6.0` #1 (1D): 43 → 41 — alert ATNO i znaki WSJT-X z tej samej migawki co odznaki spotów.
+const GUI_LOCK_LIMIT: usize = 41;
 /// W tym `log_db.lock()` — nie może dojść żaden nowy (`DbHandle`).
 const GUI_LOG_DB_LOCK_LIMIT: usize = 5;
 

@@ -561,22 +561,19 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             app.save_station_config();
         }
 
-        // Alert dźwiękowy dla nowych DXCC
+        // Alerty spotów
         ui.separator();
         if ui
-            .button(if app.solar.band_alert_enabled {
+            .button(if app.config.notifications.spot_alerts {
                 format!("🔔 {}", tr(key::CLUSTER_ALERT_ON, lang))
             } else {
                 format!("🔕 {}", tr(key::CLUSTER_ALERT_OFF, lang))
             })
-            .on_hover_text(
-                Msg::new(key::CLUSTER_ALERT_TOOLTIP)
-                    .arg("threshold", app.solar.band_alert_k_index_threshold)
-                    .text(lang),
-            )
+            .on_hover_text(tr(key::CLUSTER_ALERT_TOOLTIP, lang))
             .clicked()
         {
-            app.solar.band_alert_enabled = !app.solar.band_alert_enabled;
+            app.config.notifications.spot_alerts = !app.config.notifications.spot_alerts;
+            app.save_station_config();
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

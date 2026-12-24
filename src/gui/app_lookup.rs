@@ -566,10 +566,4 @@ impl SpLogApp {
         self.entry.pota = pota.unwrap_or_default();
         self.entry.sota = sota.unwrap_or_default();
     }
-
-    /// Zleca przeliczenie wyróżnień znaków w WSJT-X po zmianie dziennika albo stanu nagród.
-    /// Odznaki spotów klastra pilnuje wersja migawki „needed” ([`Self::spot_assessment`]).
-    pub fn mark_wsjtx_marks_stale(&mut self) {
-        self.digital.wsjtx.marks_stale = true;
-    }
 }

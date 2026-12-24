@@ -38,8 +38,10 @@ pub struct WsjtxLinkState {
     pub decodes: VecDeque<WsjtxDecodeRow>,
     /// Wyróżnienia wysłane do WSJT-X: (instancja, znak) → rodzaj.
     pub marks: HashMap<(String, String), WsjtxMark>,
-    /// Stan nagród się zmienił (nowe QSO) — oceny i wyróżnienia trzeba przeliczyć.
+    /// Oceny i wyróżnienia trzeba przeliczyć.
     pub marks_stale: bool,
+    /// `ClusterState::badge_epoch`, dla którego policzono oceny.
+    pub marks_epoch: u64,
     pub only_cq: bool,
     /// Edytowane ustawienia; trafiają do konfiguracji dopiero po zastosowaniu.
     pub draft: Option<WsjtxSettings>,
