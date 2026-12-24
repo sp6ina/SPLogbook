@@ -2,7 +2,6 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 use super::*;
-use crate::gui::state::log_view::UndoAction;
 use crate::media::sounds::{self, Chime};
 
 impl SpLogApp {
@@ -617,15 +616,6 @@ impl SpLogApp {
         self.request_log_load(crate::core::log_index::loader::steps::AWARDS);
     }
 
-    /// Usunięte QSO znikają z indeksu (delta) i zaznaczenia; stan dyplomów przelicza się w tle.
-    fn apply_removed_qsos(&mut self, ids: &[i64]) {
-        self.log_view
-            .selected_qso_ids
-            .retain(|id| !ids.contains(id));
-        // `v1.5.0` #6c (O2): delta usunięcia już doręczona — jedno nałożenie na indeks.
-        self.apply_own_mutation(ids, &[]);
-    }
-
     /// Pokazuje zapisane QSO bez przeładowania dziennika: delta indeksu po `id` (O9). Rekordy
     /// innego dziennika nie należą do widoku. Gdy wiersza nie da się odczytać po zapisie,
     /// indeks i strona dostają zapisany (znormalizowany) rekord, nie stary (audyt MED-08).
@@ -678,9 +668,8 @@ impl SpLogApp {
         // 1. Unieważnienie stanu specyficznego dla poprzedniego dziennika
         self.log_view.selected_qso_ids.clear();
         self.log_view.drill_filter = None;
-        self.log_view.editing_qso = None;
-        self.log_view.undo_stack.clear();
-        self.log_view.redo_stack.clear();
+        self.log_view.close_editor();
+        self.log_view.history.reset();
         self.log_view.bump_revision();
         self.contest.invalidate_score();
         crate::gui::statistics::invalidate_stats_cache();
@@ -763,392 +752,51 @@ impl SpLogApp {
     pub fn delete_selected_qso(&mut self) {
         let mut ids: Vec<i64> = self.log_view.selected_qso_ids.iter().copied().collect();
         ids.sort_unstable();
-        if ids.is_empty() {
+        let Some(first) = ids.first().copied() else {
             return;
-        }
-        let journal_id = self.active_journal.id.clone();
-        // `10B.1b` (`B-09`): kopia do cofnięcia wsadowo (porcje ≤ 200, z `qso_extra`) zamiast
-        // `N` zapytań po jednym `id` w wątku UI. `10B.1h` (`F-MED-11`): bez tej kopii nic nie jest
-        // usuwane, a zaznaczenie zostaje, żeby operator mógł spróbować ponownie.
-        let records = {
-            let (wanted, journal) = (ids.clone(), journal_id.clone());
-            self.services
-                .db
-                .read_blocking(move |db| db.qsos_with_extras_by_ids(&journal, &wanted))
         };
-        let records: Vec<crate::core::qso::QsoRecord> = match records {
-            Ok(records) => records,
-            Err(e) => {
-                self.report_error(
-                    Msg::new(key::MSG_QSO_DELETE_ERROR_ID)
-                        .arg("id", ids[0])
-                        .arg("err", e.to_string())
-                        .text(self.gui.appearance.language),
-                );
-                return;
-            }
-        };
-
-        if records.is_empty() {
-            self.log_view.selected_qso_ids.clear();
-            return;
-        }
-
-        let result = {
-            let (a0, a1) = (ids.clone(), journal_id.clone());
-            // `v1.5.0` #5: zapis przez jedynego pisarza `DbHandle`.
-            self.services
-                .db
-                .write_blocking(move |db| db.delete_multiple_qsos_scoped(&a0, &a1))
-        };
-        match result {
+        let lang = self.gui.appearance.language;
+        match self.delete_qsos(&ids) {
+            Ok(0) => self.log_view.selected_qso_ids.clear(),
             Ok(count) => {
-                self.log_view.selected_qso_ids.clear();
-                if self.log_view.undo_stack.len() >= 20 {
-                    self.log_view.undo_stack.pop_back();
-                }
-                self.log_view
-                    .undo_stack
-                    .push_front(UndoAction::DeleteBatch {
-                        journal_id,
-                        qsos: records,
-                    });
-                self.log_view.redo_stack.clear();
-
                 self.gui.chrome.status_message = Some(
                     Msg::new(key::MSG_QSO_DELETED_MULTIPLE)
                         .arg("count", count)
-                        .text(self.gui.appearance.language),
+                        .text(lang),
                 );
-                self.apply_removed_qsos(&ids);
             }
-            Err(e) => {
-                self.report_error(
-                    Msg::new(key::MSG_QSO_DELETE_ERROR_ID)
-                        .arg("id", ids.first().copied().unwrap_or(0))
-                        .arg("err", e.to_string())
-                        .text(self.gui.appearance.language),
-                );
-                self.rebuild_awards_full();
-            }
+            Err(e) => self.report_delete_error(first, &e.to_string()),
         }
     }
 
     pub fn delete_qso_by_id(&mut self, id: i64) {
-        let journal_id = self.active_journal.id.clone();
-        let backup = {
-            let journal = journal_id.clone();
-            self.services
-                .db
-                .read_blocking(move |db| Ok(db.get_qso_by_id_scoped(id, &journal).ok().flatten()))
-                .ok()
-                .flatten()
-        };
-        let Some(backup_qso) = backup else {
-            self.report_error(
-                Msg::new(key::MSG_QSO_DELETE_ERROR_ID)
-                    .arg("id", id)
-                    .arg("err", "not found")
-                    .text(self.gui.appearance.language),
-            );
-            return;
-        };
-
-        let result = {
-            let a1 = journal_id.clone();
-            // `v1.5.0` #5: zapis przez jedynego pisarza `DbHandle`.
-            self.services
-                .db
-                .write_blocking(move |db| db.delete_qso_scoped(id, &a1))
-        };
-        match result {
-            Ok(true) => {
-                if self.log_view.undo_stack.len() >= 20 {
-                    self.log_view.undo_stack.pop_back();
-                }
-                self.log_view
-                    .undo_stack
-                    .push_front(UndoAction::DeleteSingle {
-                        journal_id,
-                        qso: Box::new(backup_qso),
-                    });
-                self.log_view.redo_stack.clear();
-                // Usunięte QSO nie może pozostać w zaznaczeniu (stabilne ID).
-                self.log_view.selected_qso_ids.remove(&id);
-
-                self.apply_removed_qsos(&[id]);
+        match self.delete_qsos(&[id]) {
+            Ok(0) => self.report_delete_error(id, "not found"),
+            Ok(_) => {
                 self.gui.chrome.status_message = Some(
                     Msg::new(key::MSG_QSO_DELETED_ID)
                         .arg("id", id)
                         .text(self.gui.appearance.language),
                 );
             }
-            Ok(false) => {
-                self.report_error(
-                    Msg::new(key::MSG_QSO_DELETE_ERROR_ID)
-                        .arg("id", id)
-                        .arg("err", "not found")
-                        .text(self.gui.appearance.language),
-                );
-            }
-            Err(e) => {
-                self.report_error(
-                    Msg::new(key::MSG_QSO_DELETE_ERROR_ID)
-                        .arg("id", id)
-                        .arg("err", &e)
-                        .text(self.gui.appearance.language),
-                );
-            }
+            Err(e) => self.report_delete_error(id, &e.to_string()),
         }
     }
 
-    /// Cofa ostatnią operację mutującą (Undo — pojedyncze QSO lub partia) (DATA-004)
-    pub fn perform_undo(&mut self) {
-        if let Some(action) = self.log_view.undo_stack.pop_front() {
-            match action {
-                UndoAction::DeleteSingle { journal_id, qso } => {
-                    let callsign = qso.callsign.clone();
-                    let restored = *qso;
-                    let result = {
-                        let (a0, a1) = (journal_id.clone(), restored.clone());
-                        // `v1.5.0` #5: zapis przez jedynego pisarza `DbHandle`.
-                        self.services
-                            .db
-                            .write_blocking(move |db| db.restore_qso_scoped(&a0, &a1))
-                    };
-                    match result {
-                        Ok(id) => {
-                            let mut redo_entry = restored;
-                            redo_entry.id = Some(id);
-                            self.log_view
-                                .redo_stack
-                                .push_front(UndoAction::DeleteSingle {
-                                    journal_id,
-                                    qso: Box::new(redo_entry),
-                                });
-                        }
-                        Err(e) => {
-                            self.report_error(
-                                Msg::new(key::MSG_QSO_RESTORE_ERROR)
-                                    .arg("err", e.to_string())
-                                    .text(self.gui.appearance.language),
-                            );
-                            return;
-                        }
-                    }
-                    self.rebuild_awards_full();
-                    self.gui.chrome.status_message = Some(
-                        Msg::new(key::MSG_QSO_RESTORED_CALL)
-                            .arg("call", &callsign)
-                            .text(self.gui.appearance.language),
-                    );
-                }
-                UndoAction::DeleteBatch { journal_id, qsos } => {
-                    let count = qsos.len();
-                    let result = {
-                        let (a0, a1) = (journal_id.clone(), qsos.clone());
-                        // `v1.5.0` #5: zapis przez jedynego pisarza `DbHandle`.
-                        self.services
-                            .db
-                            .write_blocking(move |db| db.restore_multiple_qsos_scoped(&a0, &a1))
-                    };
-                    match result {
-                        Ok(restored_ids) => {
-                            let mut redo_qsos = qsos;
-                            for (q, id) in redo_qsos.iter_mut().zip(restored_ids) {
-                                q.id = Some(id);
-                            }
-                            self.log_view
-                                .redo_stack
-                                .push_front(UndoAction::DeleteBatch {
-                                    journal_id,
-                                    qsos: redo_qsos,
-                                });
-                        }
-                        Err(e) => {
-                            self.report_error(
-                                Msg::new(key::MSG_QSO_RESTORE_ERROR)
-                                    .arg("err", e.to_string())
-                                    .text(self.gui.appearance.language),
-                            );
-                            return;
-                        }
-                    }
-                    self.rebuild_awards_full();
-                    self.gui.chrome.status_message = Some(
-                        Msg::new(key::MSG_QSO_RESTORED_MULTIPLE)
-                            .arg("count", count)
-                            .text(self.gui.appearance.language),
-                    );
-                }
-            }
+    /// Pyta o usunięcie zaznaczonych QSO; pytanie jest przy tabeli dziennika.
+    pub fn ask_to_delete_selected(&mut self) {
+        if !self.log_view.selected_qso_ids.is_empty() {
+            self.focus_logbook();
+            self.log_view.confirm_bulk_delete = true;
         }
     }
 
-    /// Ponawia cofniętą operację (Redo — ponowne usunięcie) (DATA-004)
-    pub fn perform_redo(&mut self) {
-        if let Some(action) = self.log_view.redo_stack.pop_front() {
-            match action {
-                UndoAction::DeleteSingle { journal_id, qso } => {
-                    let callsign = qso.callsign.clone();
-                    let Some(id) = qso.id else {
-                        self.report_error(
-                            Msg::new(key::MSG_QSO_REDO_NO_ID)
-                                .arg("callsign", &callsign)
-                                .text(self.gui.appearance.language),
-                        );
-                        return;
-                    };
-                    let result = {
-                        let a1 = journal_id.clone();
-                        // `v1.5.0` #5: zapis przez jedynego pisarza `DbHandle`.
-                        self.services
-                            .db
-                            .write_blocking(move |db| db.delete_qso_scoped(id, &a1))
-                    };
-                    match result {
-                        Ok(true) => {
-                            self.log_view
-                                .undo_stack
-                                .push_front(UndoAction::DeleteSingle { journal_id, qso });
-                        }
-                        Ok(false) => {
-                            self.report_error(
-                                Msg::new(key::MSG_QSO_REDO_DELETE_ERROR)
-                                    .arg("id", id)
-                                    .arg("err", "not found in journal")
-                                    .text(self.gui.appearance.language),
-                            );
-                            return;
-                        }
-                        Err(e) => {
-                            self.report_error(
-                                Msg::new(key::MSG_QSO_REDO_DELETE_ERROR)
-                                    .arg("id", id)
-                                    .arg("err", &e)
-                                    .text(self.gui.appearance.language),
-                            );
-                            return;
-                        }
-                    }
-                    self.rebuild_awards_full();
-                    self.gui.chrome.status_message = Some(
-                        Msg::new(key::MSG_QSO_REDO_DELETED_CALL)
-                            .arg("call", &callsign)
-                            .text(self.gui.appearance.language),
-                    );
-                }
-                UndoAction::DeleteBatch { journal_id, qsos } => {
-                    let ids: Vec<i64> = qsos.iter().filter_map(|q| q.id).collect();
-                    let count = ids.len();
-                    let result = {
-                        let (a0, a1) = (ids.clone(), journal_id.clone());
-                        // `v1.5.0` #5: zapis przez jedynego pisarza `DbHandle`.
-                        self.services
-                            .db
-                            .write_blocking(move |db| db.delete_multiple_qsos_scoped(&a0, &a1))
-                    };
-                    match result {
-                        Ok(_) => {
-                            self.log_view
-                                .undo_stack
-                                .push_front(UndoAction::DeleteBatch { journal_id, qsos });
-                        }
-                        Err(e) => {
-                            self.report_error(
-                                Msg::new(key::MSG_QSO_REDO_DELETE_ERROR)
-                                    .arg("id", ids.first().copied().unwrap_or(0))
-                                    .arg("err", e.to_string())
-                                    .text(self.gui.appearance.language),
-                            );
-                            return;
-                        }
-                    }
-                    self.rebuild_awards_full();
-                    self.gui.chrome.status_message = Some(
-                        Msg::new(key::MSG_QSO_DELETED_MULTIPLE)
-                            .arg("count", count)
-                            .text(self.gui.appearance.language),
-                    );
-                }
-            }
-        }
-    }
-
-    pub fn save_edited_qso(&mut self) {
-        let mut warnings_toast: Option<String> = None;
-        let mut stored: Option<QsoRecord> = None;
-        if let Some(ref qso) = self.log_view.editing_qso {
-            let Some(id) = qso.id else {
-                return;
-            };
-            let warnings = qso.warnings();
-            if !warnings.is_empty() {
-                let warning_texts: Vec<String> = warnings
-                    .iter()
-                    .map(|w| w.msg().text(self.gui.appearance.language))
-                    .collect();
-                warnings_toast = Some(format!(
-                    "{}: {}",
-                    tr(key::LOG_WARNINGS_LABEL, self.gui.appearance.language),
-                    warning_texts.join("; ")
-                ));
-            }
-            // P-04: the ingestor does not reload the journal for awards; the single award
-            // rebuild below runs on the in-memory view (or after a full reload when filtered).
-            match self
-                .services
-                .ingestor
-                .update_existing_scoped_deferred_awards(id, &self.active_journal.id, qso.clone())
-            {
-                Ok(Some(updated)) => {
-                    self.gui.chrome.status_message = Some(
-                        Msg::new(key::MSG_QSO_UPDATED_CALL)
-                            .arg("call", &updated.callsign)
-                            .text(self.gui.appearance.language),
-                    );
-                    stored = Some(updated);
-                }
-                Ok(None) => {
-                    self.report_error(
-                        Msg::new(key::MSG_QSO_UPDATE_ERROR_ID)
-                            .arg("id", id)
-                            .arg("err", "not found")
-                            .text(self.gui.appearance.language),
-                    );
-                    return;
-                }
-                Err(crate::core::ingest::IngestError::Invalid(e)) => {
-                    self.report_error(
-                        Msg::new(key::MSG_QSO_CHANGES_NOT_SAVED)
-                            .arg("reason", e.msg().text(self.gui.appearance.language))
-                            .text(self.gui.appearance.language),
-                    );
-                    return;
-                }
-                Err(e) => {
-                    self.report_error(
-                        Msg::new(key::MSG_QSO_UPDATE_ERROR_ID)
-                            .arg("id", id)
-                            .arg("err", e.to_string())
-                            .text(self.gui.appearance.language),
-                    );
-                    return;
-                }
-            }
-        }
-        if let Some(msg) = warnings_toast {
-            self.report_warning(msg);
-        }
-        self.log_view.editing_qso = None;
-        // MED-08: `QsoLogged` dopiero po przebudowie dyplomów.
-        match stored {
-            Some(qso) => {
-                // Delta indeksu i przebudowa dyplomów w tle; `QsoLogged` po niej (MED-08).
-                self.apply_stored_qso(&qso);
-                self.defer_qso_updated_event(&qso);
-            }
-            None => self.rebuild_awards_full(),
-        }
+    fn report_delete_error(&mut self, id: i64, err: &str) {
+        self.report_error(
+            Msg::new(key::MSG_QSO_DELETE_ERROR_ID)
+                .arg("id", id)
+                .arg("err", err)
+                .text(self.gui.appearance.language),
+        );
     }
 }

@@ -438,10 +438,9 @@ impl SpLogApp {
     /// programu (H-06).
     pub(super) fn reload_replaced_log(&mut self) {
         let view = &mut self.log_view;
-        view.undo_stack.clear();
-        view.redo_stack.clear();
+        view.history.reset();
         view.selected_qso_ids.clear();
-        view.editing_qso = None;
+        view.close_editor();
         view.drill_filter = None;
         view.confirm_bulk_delete = false;
         view.bump_revision();

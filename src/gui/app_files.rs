@@ -14,6 +14,7 @@ impl SpLogApp {
 
         let active_journal_id = self.active_journal.id.clone();
         let options = crate::core::ingest::ImportOptions {
+            origin: crate::core::database::ChangeOrigin::Import,
             journal_id: active_journal_id,
             enrich: true,
             keep_probable_duplicates: false,

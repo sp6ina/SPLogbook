@@ -40,6 +40,8 @@ impl SpLogApp {
             || dialogs.prefix_manager_dialog.is_open
             || dialogs.cw_terminal_dialog.standalone_confirm_open;
         let editor_open = self.log_view.editing_qso.is_some()
+            || self.log_view.history.conflict.is_some()
+            || self.log_view.history.window.is_open
             || self.log_view.confirm_bulk_delete
             || windows.show_cat_settings_window
             || windows.show_workspace_profiles_window
@@ -73,10 +75,15 @@ impl SpLogApp {
     /// Kreator startowy i modal nieudanego otwarcia bazy wymagają jawnej decyzji, więc `Esc`
     /// ich nie zamyka.
     pub fn close_top_modal(&mut self) {
+        // Pytanie o konflikt leży nad innymi oknami; `Esc` porzuca zmianę jak „Anuluj”.
+        if self.log_view.history.conflict.is_some() {
+            self.answer_conflict(None);
+            return;
+        }
         let chrome = &mut self.gui.chrome;
         let dialogs = &mut self.gui.dialogs;
         let windows = &mut self.gui.windows;
-        let flags: [&mut bool; 38] = [
+        let flags: [&mut bool; 39] = [
             &mut chrome.show_command_palette,
             &mut dialogs.advanced_filter_dialog.is_open,
             &mut dialogs.send_spot_dialog.is_open,
@@ -99,6 +106,7 @@ impl SpLogApp {
             &mut dialogs.prefix_manager_dialog.is_open,
             &mut dialogs.cw_terminal_dialog.standalone_confirm_open,
             &mut self.log_view.confirm_bulk_delete,
+            &mut self.log_view.history.window.is_open,
             &mut windows.show_cat_settings_window,
             &mut windows.show_workspace_profiles_window,
             &mut windows.show_multi_op_window,
@@ -119,7 +127,7 @@ impl SpLogApp {
         if let Some(flag) = flags.into_iter().find(|flag| **flag) {
             *flag = false;
         } else if self.log_view.editing_qso.is_some() {
-            self.log_view.editing_qso = None;
+            self.log_view.close_editor();
         } else if self.gui.windows.theme_accent_draft.is_some() {
             self.gui.windows.theme_accent_draft = None;
         } else if self.gui.workspace.page_rename.is_some() {

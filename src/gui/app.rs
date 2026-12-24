@@ -734,6 +734,8 @@ mod app_cw;
 mod app_entry_command;
 #[path = "app_files.rs"]
 pub(crate) mod app_files;
+#[path = "app_history.rs"]
+pub mod app_history;
 #[path = "app_log.rs"]
 pub mod app_log;
 #[path = "app_lookup.rs"]

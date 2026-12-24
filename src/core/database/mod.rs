@@ -4,6 +4,7 @@
 //! Moduł bazy danych SQLite dla logu łączności SPLogbook.
 //!
 //! Podział na wyspecjalizowane moduły:
+//! - `history`: pochodzenie zmian, trwałe cofanie i przeglądanie `qso_history`
 //! - `journals`: definicja `Journal` i operacje na profilach dzienników
 //! - `migrations`: tablica migracji schematu (`MIGRATIONS`, jedno źródło `LATEST_SCHEMA_VERSION`),
 //!   kopia przedmigracyjna i walidacja schematu
@@ -21,6 +22,7 @@ use std::path::Path;
 pub mod award_slots;
 pub mod delta;
 pub mod handle;
+pub mod history;
 pub mod journal_stream;
 pub mod journals;
 pub mod log_index_sql;
@@ -43,6 +45,7 @@ mod tests;
 
 pub use delta::{BatchKind, DeltaHub, DeltaSink, QsoChange, QsoDelta};
 pub use handle::{DbError, DbHandle, DbResult, ReadResult, SwapGuard};
+pub use history::ChangeOrigin;
 pub use journal_stream::ExportStreamError;
 pub use journals::Journal;
 pub use log_index_sql::IndexRow;
@@ -65,7 +68,7 @@ pub struct LogDatabase {
     /// Rozgłaszanie `QsoDelta` po `COMMIT` (`v1.5.0` #6; tylko połączenie piszące `DbHandle`).
     hub: Option<std::sync::Arc<delta::DeltaHub>>,
     /// Pochodzenie zapisów w `qso_history` (`with_origin`).
-    history_origin: std::cell::Cell<&'static str>,
+    history_origin: std::cell::Cell<ChangeOrigin>,
     /// Następny `qso_history.action_id` (jedyny pisarz; leniwie z `MAX(action_id)`).
     next_action: std::cell::Cell<Option<i64>>,
     /// Delty odłożone do końca zadania pisarza (`v1.5.0` #6) z flagą „własny `COMMIT`”;
@@ -85,12 +88,21 @@ pub fn cancelled_read<T>() -> Result<T> {
     ))
 }
 
+/// Naruszenie unikalnej tożsamości QSO (`idx_qso_identity_unique`): `SQLITE_CONSTRAINT_UNIQUE`
+/// (2067) albo `SQLITE_CONSTRAINT_PRIMARYKEY` (1555).
+pub(crate) fn is_identity_conflict(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(e, _) if e.extended_code == 2067 || e.extended_code == 1555
+    )
+}
+
 impl LogDatabase {
     fn from_conn(conn: Connection) -> Self {
         Self {
             conn,
             hub: None,
-            history_origin: std::cell::Cell::new("app"),
+            history_origin: std::cell::Cell::new(ChangeOrigin::Unknown),
             next_action: std::cell::Cell::new(None),
             deferred: std::cell::RefCell::new(Vec::new()),
             defer_publish: std::cell::Cell::new(false),

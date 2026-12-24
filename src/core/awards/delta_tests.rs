@@ -821,7 +821,11 @@ fn v150_history_is_atomic_with_the_qso_write() {
         .map(|n| QsoRecord::new(format!("SP{n}BAT"), "20m", "CW"))
         .collect();
     handle
-        .write_blocking(move |db| db.with_origin("import", |db| db.batch_insert_qsos(&batch)))
+        .write_blocking(move |db| {
+            db.with_origin(crate::core::database::ChangeOrigin::Import, |db| {
+                db.batch_insert_qsos(&batch)
+            })
+        })
         .unwrap();
     let rows = handle.read_blocking(|db| db.history_rows(0)).unwrap();
     let last = rows.last().unwrap();

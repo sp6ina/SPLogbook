@@ -3,6 +3,8 @@
 
 //! Typy źródeł QSO oraz polityk zapisu w potoku `core::ingest` (PIPE-1).
 
+use crate::core::database::ChangeOrigin;
+
 /// Źródło pochodzenia rekordu QSO trafiającego do potoku zapisu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum QsoOrigin {
@@ -44,6 +46,18 @@ pub struct IngestPolicy {
 }
 
 impl QsoOrigin {
+    /// Pochodzenie zapisywane w `qso_history`.
+    #[must_use]
+    pub const fn change_origin(self) -> ChangeOrigin {
+        match self {
+            Self::Form | Self::Contest => ChangeOrigin::Form,
+            Self::WsjtX => ChangeOrigin::Wsjtx,
+            Self::Js8Call => ChangeOrigin::Js8call,
+            Self::LanPeer => ChangeOrigin::Lan,
+            Self::RestApi => ChangeOrigin::Api,
+        }
+    }
+
     /// Zwraca niezmienną politykę zapisu powiązaną z danym źródłem QSO.
     pub const fn policy(self) -> IngestPolicy {
         match self {

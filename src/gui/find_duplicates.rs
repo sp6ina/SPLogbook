@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
+use crate::core::database::delta::BATCH_DELTA_LIMIT;
 use crate::core::i18n::{Msg, key, tr};
 use crate::gui::app::SpLogApp;
 use crate::gui::theme::ThemeExt;
@@ -257,6 +258,15 @@ pub fn render_find_duplicates_window(app: &mut SpLogApp, ctx: &egui::Context) {
                         close_requested = true;
                     }
 
+                    if sel_count > BATCH_DELTA_LIMIT {
+                        ui.colored_label(
+                            palette.warning,
+                            Msg::new(key::LOG_CONFIRM_LARGE_DELETE_BODY)
+                                .arg("count", sel_count)
+                                .arg("limit", BATCH_DELTA_LIMIT)
+                                .text(lang),
+                        );
+                    }
                     if sel_count > 0 {
                         let btn_text =
                             format!("{} ({})", tr(key::DUPLICATES_DELETE_BTN, lang), sel_count);
@@ -308,52 +318,16 @@ pub fn render_find_duplicates_window(app: &mut SpLogApp, ctx: &egui::Context) {
 
     if delete_requested {
         let ids: Vec<i64> = app.duplicates.selected_ids.iter().copied().collect();
-        let journal_id = app.active_journal.id.clone();
-        // `v1.5.0` #5: kopie do cofnięcia przez pulę RO, usunięcie przez jedynego pisarza.
-        // `10B.1h` (`F-MED-11`): jedno zapytanie wsadowe; bez kopii do cofnięcia nic nie jest
-        // usuwane.
-        let (wanted, journal) = (ids.clone(), journal_id.clone());
-        let records = app
-            .services
-            .db
-            .read_blocking(move |db| db.qsos_with_extras_by_ids(&journal, &wanted));
-        let records: Vec<crate::core::qso::QsoRecord> = match records {
-            Ok(records) => records,
-            Err(e) => {
-                app.duplicates.status = Some(
-                    Msg::new(key::DUPLICATES_DELETE_FAILED)
-                        .arg("err", e)
-                        .text(app.gui.appearance.language),
-                );
-                return;
-            }
-        };
-        let (doomed, journal) = (ids.clone(), journal_id.clone());
-        let deleted = app
-            .services
-            .db
-            .write_blocking(move |db| db.delete_multiple_qsos_scoped(&doomed, &journal));
-        match deleted {
+        match app.delete_qsos(&ids) {
             Ok(deleted) => {
-                if !records.is_empty() {
-                    if app.log_view.undo_stack.len() >= 20 {
-                        app.log_view.undo_stack.pop_back();
-                    }
-                    app.log_view.undo_stack.push_front(
-                        crate::gui::state::log_view::UndoAction::DeleteBatch {
-                            journal_id: journal_id.clone(),
-                            qsos: records,
-                        },
-                    );
-                    app.log_view.redo_stack.clear();
-                }
                 app.duplicates.status = Some(
                     Msg::new(key::DUPLICATES_DELETED)
                         .arg("count", deleted)
                         .text(app.gui.appearance.language),
                 );
                 app.duplicates.selected_ids.clear();
-                let (journal, match_date) = (journal_id.clone(), app.duplicates.match_date);
+                let journal = app.active_journal.id.clone();
+                let match_date = app.duplicates.match_date;
                 if let Ok(groups) = app
                     .services
                     .db
@@ -361,7 +335,6 @@ pub fn render_find_duplicates_window(app: &mut SpLogApp, ctx: &egui::Context) {
                 {
                     app.duplicates.groups = groups;
                 }
-                app.rebuild_awards_full();
             }
             Err(e) => {
                 app.duplicates.status = Some(

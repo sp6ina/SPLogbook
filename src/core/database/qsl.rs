@@ -272,7 +272,9 @@ impl LogDatabase {
         // `LogIndex` nie omijają potwierdzeń QSL.
         let per_row = records.len() <= super::delta::BATCH_DELTA_LIMIT;
         let tx = self.write_tx()?;
-        let mut set = self.begin_changeset(&tx)?;
+        let mut set = self.with_origin(super::ChangeOrigin::Confirmation, |db| {
+            db.begin_changeset(&tx)
+        })?;
         let mut changed_ids = Vec::new();
         {
             let mut select = tx.prepare(QSL_CANDIDATES_SQL)?;

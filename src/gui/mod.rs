@@ -25,6 +25,7 @@ mod spot_color_editor;
 pub use app::{SpLogApp, compute_observed_repaint_delay, duration_until_next_second};
 pub use drill_filter::{DrillFilter, QslDrillStatus};
 pub mod find_duplicates;
+pub mod history_window;
 pub mod icons;
 pub mod iota_browser;
 pub mod journal_manager;

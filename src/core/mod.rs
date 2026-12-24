@@ -45,6 +45,7 @@ pub mod propagation;
 pub mod propagation_history;
 pub mod qsl_print;
 pub mod qso;
+pub mod qso_change;
 pub mod redact;
 pub mod reference;
 pub mod rig_id;

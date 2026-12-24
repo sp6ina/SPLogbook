@@ -108,6 +108,7 @@ impl SpLogApp {
         self.poll_js8call();
         self.poll_sync_events();
         self.poll_call_history();
+        self.poll_history();
         let now = jiff::Timestamp::now().as_second();
         if let Some(secs) = self.cluster.alerts.engine.next_event_in(now) {
             ctx.request_repaint_after(std::time::Duration::from_secs(secs));

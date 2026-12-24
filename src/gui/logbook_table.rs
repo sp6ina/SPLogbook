@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mariusz Wozniak (SP6INA)
 
-use crate::core::i18n::{Msg, key, tr};
+use crate::core::database::delta::BATCH_DELTA_LIMIT;
+use crate::core::i18n::{Language, Msg, key, tr};
 use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
+use crate::gui::app::app_history::reverse_label;
 use crate::gui::qso_entry::{STANDARD_BANDS, STANDARD_MODES};
 use crate::gui::theme::{
     SPACE_MD, SPACE_XL, TEXT_BODY, TEXT_SUBHEADING, ThemeExt, danger_button, mono_table_cell,
@@ -516,22 +518,30 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         ui.separator();
         if ui
             .add_enabled(
-                !app.log_view.undo_stack.is_empty(),
+                app.log_view.history.undo_hint().is_some(),
                 egui::Button::new(format!("↩ {}", tr(key::LOG_UNDO, lang))),
             )
-            .on_hover_text(tr(key::LOG_UNDO_TOOLTIP, lang))
+            .on_hover_ui(|ui| {
+                ui.label(reverse_label(app, true));
+            })
             .clicked()
         {
             app.perform_undo();
         }
         if ui
             .add_enabled(
-                !app.log_view.redo_stack.is_empty(),
+                app.log_view.history.redo_hint().is_some(),
                 egui::Button::new(format!("↪ {}", tr(key::LOG_REDO, lang))),
             )
+            .on_hover_ui(|ui| {
+                ui.label(reverse_label(app, false));
+            })
             .clicked()
         {
             app.perform_redo();
+        }
+        if ui.button(tr(key::HISTORY_MENU, lang)).clicked() {
+            app.log_view.history.window.open(None);
         }
     });
     ui.separator();
@@ -607,8 +617,8 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     let mut visible_rows: Option<(usize, usize)> = None;
     let mut missing_rows = false;
 
-    let mut qso_to_edit: Option<crate::core::qso::QsoRecord> = None;
-    let mut qso_id_to_delete: Option<(i64, crate::core::qso::QsoRecord)> = None;
+    let mut qso_to_edit: Option<i64> = None;
+    let mut qso_id_to_delete: Option<i64> = None;
     let mut new_sc = app.log_view.sort_column;
     let mut new_sa = app.log_view.sort_asc;
 
@@ -720,16 +730,15 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                         .on_hover_text(tr(key::LOG_EDIT_TOOLTIP, lang))
                         .clicked()
                         {
-                            qso_to_edit = Some(qso.clone());
+                            qso_to_edit = qso_id;
                         }
                         if a11y::named_with(ui.small_button("🗑"), || {
                             format!("{}: {}", tr(key::LOG_DELETE_TOOLTIP, lang), qso.callsign)
                         })
                         .on_hover_text(tr(key::LOG_DELETE_TOOLTIP, lang))
                         .clicked()
-                            && let Some(id) = qso_id
                         {
-                            qso_id_to_delete = Some((id, qso.clone()));
+                            qso_id_to_delete = qso_id;
                         }
                         if let Some(ref audio_path) = qso.audio_file
                             && a11y::named_with(ui.small_button("🔊"), || {
@@ -880,10 +889,10 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         ui.ctx().request_repaint();
     }
 
-    if let Some(qso) = qso_to_edit {
-        app.log_view.editing_qso = Some(qso);
+    if let Some(id) = qso_to_edit {
+        app.open_qso_editor(id);
     }
-    if let Some((id, _backup)) = qso_id_to_delete {
+    if let Some(id) = qso_id_to_delete {
         app.delete_qso_by_id(id);
     }
 
@@ -896,11 +905,12 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             .collapsible(false)
             .resizable(false)
             .show(&ctx, |ui| {
-                ui.label(
+                let body = if count > BATCH_DELTA_LIMIT {
+                    Msg::new(key::LOG_CONFIRM_LARGE_DELETE_BODY).arg("limit", BATCH_DELTA_LIMIT)
+                } else {
                     Msg::new(key::LOG_CONFIRM_BULK_DELETE_BODY)
-                        .arg("count", count)
-                        .text(lang),
-                );
+                };
+                ui.label(body.arg("count", count).text(lang));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui
@@ -962,6 +972,30 @@ fn value_combo(
     );
 }
 
+/// Pola ADIF spoza formularza: zmiana wartości i usunięcie.
+fn render_extra_fields(ui: &mut egui::Ui, fields: &mut Vec<(String, String)>, lang: Language) {
+    let mut removed = None;
+    egui::ScrollArea::vertical()
+        .id_salt("edit_qso_extra")
+        .max_height(120.0)
+        .show(ui, |ui| {
+            for (index, (name, value)) in fields.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    let label = ui.label(name.as_str());
+                    let edit = egui::TextEdit::singleline(value).desired_width(260.0);
+                    a11y::labelled(ui.add(edit), &label);
+                    let remove = Msg::new(key::QSO_EXTRA_REMOVE).arg("field", name.as_str());
+                    if a11y::named_with(ui.small_button("🗑"), || remove.text(lang)).clicked() {
+                        removed = Some(index);
+                    }
+                });
+            }
+        });
+    if let Some(index) = removed {
+        fields.remove(index);
+    }
+}
+
 /// Okno dialogowe edycji rekordu QSO
 pub fn render_edit_qso_dialog(app: &mut SpLogApp, ctx: &egui::Context) {
     if app.log_view.editing_qso.is_none() {
@@ -971,6 +1005,7 @@ pub fn render_edit_qso_dialog(app: &mut SpLogApp, ctx: &egui::Context) {
     let mut is_open = true;
     let mut should_save = false;
     let mut should_cancel = false;
+    let mut history = None;
 
     if let Some(ref mut qso) = app.log_view.editing_qso {
         // H-10: stałe ID — tytuł zmienia się z każdym znakiem pola znaku, a ID z tytułu
@@ -1188,6 +1223,13 @@ pub fn render_edit_qso_dialog(app: &mut SpLogApp, ctx: &egui::Context) {
                         );
                     });
                 });
+                if !qso.extra_fields.is_empty() {
+                    ui.add_space(6.0);
+                    ui.group(|ui| {
+                        section_header(ui, &palette, tr(key::QSO_EXTRA_FIELDS, lang));
+                        render_extra_fields(ui, &mut qso.extra_fields, lang);
+                    });
+                }
                 ui.horizontal(|ui| {
                     let save_btn = ui.add(primary_button(
                         &palette,
@@ -1202,13 +1244,21 @@ pub fn render_edit_qso_dialog(app: &mut SpLogApp, ctx: &egui::Context) {
                     {
                         should_cancel = true;
                     }
+                    if ui.button(tr(key::HISTORY_ONLY_THIS, lang)).clicked()
+                        && let Some(id) = qso.id
+                    {
+                        history = Some((id, qso.callsign.clone()));
+                    }
                 });
             });
         });
     }
 
+    if let Some(qso) = history {
+        app.log_view.history.window.open(Some(qso));
+    }
     if !is_open || should_cancel {
-        app.log_view.editing_qso = None;
+        app.log_view.close_editor();
     } else if should_save {
         app.save_edited_qso();
     }

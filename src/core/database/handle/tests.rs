@@ -751,9 +751,10 @@ fn v150_10b1a_stale_reader_exits_after_an_aborted_swap() {
 fn v150_10b1a_with_origin_is_restored_after_a_panic() {
     let handle = memory_handle();
     let panicked: DbResult<()> = handle.write_blocking(|db| {
-        db.with_origin("api", |_| -> rusqlite::Result<()> {
-            panic!("inside with_origin")
-        })
+        db.with_origin(
+            crate::core::database::ChangeOrigin::Api,
+            |_| -> rusqlite::Result<()> { panic!("inside with_origin") },
+        )
     });
     assert!(matches!(panicked, Err(DbError::Panicked(_))));
     handle

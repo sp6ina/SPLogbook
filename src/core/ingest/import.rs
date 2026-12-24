@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::PoisonError;
 
+use crate::core::database::ChangeOrigin;
 use crate::core::qso::{QsoIdentity, QsoIssue, QsoRecord};
 
 use super::enrich::{apply_prefix_info, normalize_new_confirmations, normalize_qso_fields};
@@ -14,6 +15,8 @@ use super::{IngestError, QsoIngestor};
 /// Opcje sterujące zbiorczym importem rekordów QSO (`QsoIngestor::import_batch`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportOptions {
+    /// Skąd przychodzi partia (`qso_history.origin`).
+    pub origin: ChangeOrigin,
     pub journal_id: String,
     pub enrich: bool,
     /// Store records that only look like an existing QSO (see [`PROBABLE_DUPLICATE_WINDOW_SECS`])
@@ -119,9 +122,10 @@ impl QsoIngestor {
         if accepted.is_empty() {
             return Ok(counts.report(0));
         }
+        let origin = options.origin;
         let stored = self
             .db
-            .write_blocking(move |db| store_new(db, accepted))
+            .write_blocking(move |db| store_new(db, accepted, origin))
             .map_err(IngestError::Storage)?;
         Ok(self.finish_import(stored, counts))
     }
@@ -144,9 +148,10 @@ impl QsoIngestor {
         if accepted.is_empty() {
             return Ok(counts.report(0));
         }
+        let origin = options.origin;
         let stored = self
             .db
-            .write(move |db| store_new(db, accepted))
+            .write(move |db| store_new(db, accepted, origin))
             .await
             .map_err(IngestError::Storage)?;
         Ok(self.finish_import(stored, counts))
@@ -235,8 +240,9 @@ impl QsoIngestor {
 fn store_new(
     db: &mut crate::core::database::LogDatabase,
     accepted: Vec<QsoRecord>,
+    origin: ChangeOrigin,
 ) -> rusqlite::Result<(Vec<QsoRecord>, usize)> {
-    let kept = db.batch_insert_new_qsos(&accepted)?;
+    let kept = db.with_origin(origin, |db| db.batch_insert_new_qsos(&accepted))?;
     let raced = kept.iter().filter(|k| !**k).count();
     let stored = accepted
         .into_iter()
@@ -280,6 +286,7 @@ mod tests {
 
     fn default_options(enrich: bool) -> ImportOptions {
         ImportOptions {
+            origin: crate::core::database::ChangeOrigin::Import,
             journal_id: "DEFAULT".to_string(),
             enrich,
             keep_probable_duplicates: false,
@@ -447,6 +454,7 @@ mod tests {
         qso_other_journal.time_on = "120500".to_string();
 
         let options = ImportOptions {
+            origin: crate::core::database::ChangeOrigin::Import,
             journal_id: "CONTEST_2026".to_string(),
             enrich: false,
             keep_probable_duplicates: false,
@@ -711,6 +719,7 @@ mod tests {
         qso_2.time_on = "124000".to_string();
 
         let invalid_journal_options = ImportOptions {
+            origin: crate::core::database::ChangeOrigin::Import,
             journal_id: "NIE_ISTNIEJE".to_string(),
             enrich: true,
             keep_probable_duplicates: false,
@@ -1186,6 +1195,7 @@ mod probable_duplicate_tests {
 
     fn options(keep: bool) -> ImportOptions {
         ImportOptions {
+            origin: crate::core::database::ChangeOrigin::Import,
             journal_id: "DEFAULT".to_string(),
             enrich: false,
             keep_probable_duplicates: keep,

@@ -4,32 +4,22 @@
 use crate::core::qso::QsoRecord;
 use crate::gui::drill_filter::DrillFilter;
 use crate::gui::pagination::{PaginationInput, PaginationWindow, paginate};
-use std::collections::{HashSet, VecDeque};
+use crate::gui::state::HistoryState;
+use std::collections::HashSet;
 
-/// Atomowa akcja w historii operacji Undo/Redo (DATA-004)
 /// Rozmiary strony dziennika do wyboru; 0 = wszystkie wiersze.
 pub const LOG_PAGE_SIZES: [usize; 4] = [25, 50, 100, 0];
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum UndoAction {
-    DeleteSingle {
-        journal_id: String,
-        qso: Box<QsoRecord>,
-    },
-    DeleteBatch {
-        journal_id: String,
-        qsos: Vec<QsoRecord>,
-    },
-}
 
 /// Stan widoku dziennika: filtr, sortowanie, strona, zaznaczenie i historia operacji. Wiersze
 /// tabeli pochodzą z `LogIndex` i cache stron (`v1.5.0` #5); bufor całego dziennika w RAM
 /// ścieżki awaryjnej `SPLOG_LOG_VIEW=legacy` usunięto w `v1.5.0` #10 (10B.1, O1(b)).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct LogViewState {
     pub search_query: String,
     pub drill_filter: Option<DrillFilter>,
     pub editing_qso: Option<QsoRecord>,
+    /// QSO z chwili otwarcia edycji: zapis zmienia tylko pola, które różnią się od niego.
+    pub editing_base: Option<QsoRecord>,
     pub sort_column: u8,
     pub sort_asc: bool,
     pub page: usize,
@@ -38,8 +28,7 @@ pub struct LogViewState {
     pub selected_qso_ids: HashSet<i64>,
     pub confirm_bulk_delete: bool,
     pub stats_tab: usize,
-    pub undo_stack: VecDeque<UndoAction>,
-    pub redo_stack: VecDeque<UndoAction>,
+    pub history: HistoryState,
     /// Rośnie przy każdej zmianie dziennika widocznej dla widoków pochodnych (statystyki,
     /// mapa, dyplomy, okno zawodów).
     pub log_revision: u64,
@@ -51,6 +40,7 @@ impl Default for LogViewState {
             search_query: String::new(),
             drill_filter: None,
             editing_qso: None,
+            editing_base: None,
             sort_column: 0,
             sort_asc: false,
             page: 0,
@@ -58,8 +48,7 @@ impl Default for LogViewState {
             selected_qso_ids: HashSet::new(),
             confirm_bulk_delete: false,
             stats_tab: 0,
-            undo_stack: VecDeque::new(),
-            redo_stack: VecDeque::new(),
+            history: HistoryState::default(),
             log_revision: 0,
         }
     }
@@ -68,6 +57,18 @@ impl Default for LogViewState {
 impl LogViewState {
     pub fn bump_revision(&mut self) {
         self.log_revision = self.log_revision.wrapping_add(1);
+    }
+
+    /// Otwiera edycję pełnego rekordu (z polami dodatkowymi).
+    pub fn open_editor(&mut self, qso: QsoRecord) {
+        self.editing_base = Some(qso.clone());
+        self.editing_qso = Some(qso);
+    }
+
+    /// Zamyka edycję bez zapisu.
+    pub fn close_editor(&mut self) {
+        self.editing_qso = None;
+        self.editing_base = None;
     }
 
     /// Normalizuje `page` względem bieżącego wyniku i zwraca okno paginacji.
@@ -101,8 +102,7 @@ mod tests {
         assert!(state.selected_qso_ids.is_empty());
         assert!(!state.confirm_bulk_delete);
         assert_eq!(state.stats_tab, 0);
-        assert_eq!(state.undo_stack.len(), 0);
-        assert_eq!(state.redo_stack.len(), 0);
+        assert!(state.history.loaded.is_none());
         assert_eq!(state.log_revision, 0);
     }
 

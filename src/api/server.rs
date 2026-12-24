@@ -1453,7 +1453,9 @@ async fn delete_qso_by_id(
                 .get_active_journal()
                 .map_or_else(|_| "DEFAULT".to_string(), |j| j.id),
         };
-        db.delete_qso_scoped(id, &target_journal)
+        db.with_origin(crate::core::database::ChangeOrigin::Api, |db| {
+            db.delete_qso_scoped(id, &target_journal)
+        })
     })
     .await?;
 
@@ -1695,6 +1697,7 @@ async fn import_adif_handler(
     let imported = tokio::task::spawn_blocking(move || {
         let parse_report = adif::parse_adif_with_report(&body);
         let options = ImportOptions {
+            origin: crate::core::database::ChangeOrigin::Api,
             journal_id,
             enrich: true,
             keep_probable_duplicates: false,

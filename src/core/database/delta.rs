@@ -16,6 +16,7 @@
 //! `DbHandle` ani blokady pisarza (porządek blokad: pisarz → odbiorca).
 
 use super::LogDatabase;
+use super::history::{ActionDone, ActionSpan, ChangeOrigin};
 use crate::core::qso::QsoRecord;
 use rusqlite::{Connection, Result, params};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -84,6 +85,8 @@ pub enum BatchKind {
     Restore,
     Delete,
     QslMatch,
+    /// Zmiana, cofnięcie albo ponowienie wielu QSO naraz.
+    Edit,
 }
 
 impl BatchKind {
@@ -93,6 +96,7 @@ impl BatchKind {
             Self::Restore => "restore",
             Self::Delete => "delete",
             Self::QslMatch => "qsl_match",
+            Self::Edit => "edit",
         }
     }
 }
@@ -320,9 +324,10 @@ impl WriteTx<'_> {
 /// Operacja w toku: `action_id`, wiersze historii i zmiany do opublikowania po `COMMIT`.
 pub(crate) struct Changeset {
     action_id: i64,
-    origin: &'static str,
+    origin: ChangeOrigin,
     at_utc: i64,
     pub(crate) changes: Vec<QsoChange>,
+    first_seq: i64,
     last_seq: i64,
 }
 
@@ -358,11 +363,11 @@ impl Changeset {
                 op,
                 json(change.before()),
                 json(change.after()),
-                self.origin,
+                self.origin.to_string(),
                 self.at_utc,
             ],
         )?;
-        self.last_seq = conn.last_insert_rowid();
+        self.row_written(conn);
         self.changes.push(change);
         Ok(())
     }
@@ -398,12 +403,38 @@ impl Changeset {
                 ids.first().copied().unwrap_or(0),
                 journal_id,
                 summary,
-                self.origin,
+                self.origin.to_string(),
                 self.at_utc,
             ],
         )?;
-        self.last_seq = conn.last_insert_rowid();
+        self.row_written(conn);
         Ok(())
+    }
+
+    fn row_written(&mut self, conn: &Connection) {
+        self.last_seq = conn.last_insert_rowid();
+        if self.first_seq == 0 {
+            self.first_seq = self.last_seq;
+        }
+    }
+
+    /// Opis zapisanego działania; `None`, gdy niczego nie zapisało. `detailed`: wiersze mają
+    /// pełne wersje QSO, więc opis też je niesie.
+    pub(crate) fn done(&self, detailed: bool) -> Option<ActionDone> {
+        (self.last_seq > 0).then(|| ActionDone {
+            span: ActionSpan {
+                action_id: self.action_id,
+                first_seq: self.first_seq,
+                last_seq: self.last_seq,
+            },
+            origin: self.origin,
+            detailed,
+            changes: if detailed {
+                self.changes.clone()
+            } else {
+                Vec::new()
+            },
+        })
     }
 
     /// `seq` ostatniego wiersza historii operacji.
@@ -455,15 +486,14 @@ impl LogDatabase {
         self.hub = Some(hub);
     }
 
-    /// Wykonuje `f` z pochodzeniem zapisów `origin` w `qso_history` (`gui`, `api`, `sync`,
-    /// `import`, `qsl`, `undo`, …).
+    /// Wykonuje `f` z pochodzeniem zapisów `origin` w `qso_history`.
     ///
     /// `10B.1a` (`A-LOW-03`): poprzednie pochodzenie przywraca strażnik `Drop`, także gdy `f`
     /// spanikuje (panikę przechwytuje `DbHandle`, a połączenie pracuje dalej).
-    pub fn with_origin<T>(&self, origin: &'static str, f: impl FnOnce(&Self) -> T) -> T {
+    pub fn with_origin<T>(&self, origin: ChangeOrigin, f: impl FnOnce(&Self) -> T) -> T {
         struct Restore<'a> {
-            cell: &'a std::cell::Cell<&'static str>,
-            previous: &'static str,
+            cell: &'a std::cell::Cell<ChangeOrigin>,
+            previous: ChangeOrigin,
         }
         impl Drop for Restore<'_> {
             fn drop(&mut self) {
@@ -494,6 +524,7 @@ impl LogDatabase {
             origin: self.history_origin.get(),
             at_utc: now_utc(),
             changes: Vec::new(),
+            first_seq: 0,
             last_seq: 0,
         })
     }
@@ -628,7 +659,8 @@ impl LogDatabase {
 
     /// Przycina `qso_history` (O9): wiersze starsze niż `keep_secs` albo spoza ostatnich
     /// `keep_rows`, porcjami po [`HISTORY_PRUNE_CHUNK`] po kluczu `seq`, najwyżej `budget`.
-    /// Zwraca liczbę usuniętych wierszy.
+    /// Działanie znika w całości albo wcale (`2B`): przycięte w części dałoby się cofnąć tylko w
+    /// części. Zwraca liczbę usuniętych wierszy.
     pub fn prune_history(&self, keep_rows: i64, keep_secs: i64, budget: Duration) -> Result<usize> {
         let started = Instant::now();
         let max_seq = self.history_seq()?;
@@ -654,6 +686,9 @@ impl LogDatabase {
             let Some(last) = last else {
                 break;
             };
+            let Some(last) = self.end_of_whole_actions(last, by_count, cutoff)? else {
+                break;
+            };
             removed += self
                 .conn
                 .execute("DELETE FROM qso_history WHERE seq <= ?1", params![last])?;
@@ -662,6 +697,25 @@ impl LogDatabase {
             }
         }
         Ok(removed)
+    }
+
+    /// Ostatni wiersz do usunięcia, za którym zaczyna się nowe działanie. `None`, gdy przed `last`
+    /// nie kończy się żadne działanie, a rozpięte na `last` ma jeszcze wiersze do zachowania.
+    fn end_of_whole_actions(&self, last: i64, by_count: i64, cutoff: i64) -> Result<Option<i64>> {
+        let (first, end, at): (i64, i64, i64) = self.conn.query_row(
+            "WITH cut AS (SELECT action_id FROM qso_history WHERE seq = ?1) \
+             SELECT (SELECT COALESCE(MAX(seq), 0) FROM qso_history \
+                     WHERE seq < ?1 AND action_id <> (SELECT action_id FROM cut)), \
+                    (SELECT COALESCE(MIN(seq) - 1, (SELECT MAX(seq) FROM qso_history)) \
+                     FROM qso_history WHERE seq > ?1 AND action_id <> (SELECT action_id FROM cut)), \
+                    (SELECT at_utc FROM qso_history WHERE seq = ?1)",
+            params![last],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        if end == last || end <= by_count || at < cutoff {
+            return Ok(Some(end));
+        }
+        Ok((first > 0).then_some(first))
     }
 
     /// Produkcyjna retencja `qso_history` (O9) przy zamknięciu połączenia piszącego

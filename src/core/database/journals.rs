@@ -183,7 +183,9 @@ impl LogDatabase {
             let rows = stmt.query_map(params![id], |r| r.get(0)).map_err(sql)?;
             rows.collect::<rusqlite::Result<_>>().map_err(sql)?
         };
-        let mut set = self.begin_changeset(&tx).map_err(sql)?;
+        let mut set = self
+            .with_origin(super::ChangeOrigin::Journal, |db| db.begin_changeset(&tx))
+            .map_err(sql)?;
         tx.execute(
             "UPDATE qso_records SET journal_id = 'DEFAULT' WHERE journal_id = ?1",
             params![id],

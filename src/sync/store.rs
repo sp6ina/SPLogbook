@@ -68,6 +68,7 @@ impl SyncStore for QsoIngestor {
 
     fn import<'a>(&'a self, journal: &'a str, qsos: Vec<QsoRecord>) -> StoreFuture<'a, usize> {
         let options = ImportOptions {
+            origin: crate::core::database::ChangeOrigin::Lan,
             journal_id: journal.to_string(),
             enrich: false,
             keep_probable_duplicates: false,

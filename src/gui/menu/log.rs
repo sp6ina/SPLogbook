@@ -3,6 +3,7 @@
 
 use crate::core::i18n::{key, tr};
 use crate::gui::app::SpLogApp;
+use crate::gui::app::app_history::reverse_label;
 use crate::gui::icons;
 use crate::gui::state::Tile;
 use eframe::egui;
@@ -23,7 +24,25 @@ pub(super) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
             .button(icons::DELETE.label(tr(key::QSO_DELETE, lang)))
             .clicked()
         {
-            app.delete_selected_qso();
+            app.ask_to_delete_selected();
+            ui.close();
+        }
+        for (undo, ready) in [
+            (true, app.log_view.history.undo_hint().is_some()),
+            (false, app.log_view.history.redo_hint().is_some()),
+        ] {
+            let label = egui::Button::new(reverse_label(app, undo));
+            if ui.add_enabled(ready, label).clicked() {
+                if undo {
+                    app.perform_undo();
+                } else {
+                    app.perform_redo();
+                }
+                ui.close();
+            }
+        }
+        if ui.button(tr(key::HISTORY_MENU, lang)).clicked() {
+            app.log_view.history.window.open(None);
             ui.close();
         }
         ui.separator();

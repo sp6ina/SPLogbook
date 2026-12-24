@@ -10,11 +10,13 @@ mod origin;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::core::awards::AwardsEngine;
-use crate::core::database::{DbError, DbHandle};
+use crate::core::database::history::{ChangeOutcome, RecordChange, StackEntry};
+use crate::core::database::{ChangeOrigin, DbError, DbHandle, LogDatabase, is_identity_conflict};
 use crate::core::events::{AppEvent, EventBus};
 use crate::core::i18n::{Language, Msg, key};
 use crate::core::prefix::PrefixMatcher;
 use crate::core::qso::{QsoIssue, QsoRecord, QsoWarning};
+use crate::core::qso_change::OnConflict;
 use crate::core::scp::ScpEngine;
 
 use self::enrich::{apply_prefix_info, normalize_new_confirmations, normalize_qso_fields};
@@ -166,6 +168,7 @@ impl QsoIngestor {
         // Sprawdzenie tożsamości i zapis w jednym zadaniu pisarza (atomowo, jak pod jedną
         // blokadą przed `v1.5.0` #3).
         let skip_duplicates = policy.skip_duplicates;
+        let change = origin.change_origin();
         let (mut qso, stored) = self
             .db
             .write_blocking(move |db| {
@@ -176,7 +179,7 @@ impl QsoIngestor {
                         return Ok((qso, Stored::Duplicate));
                     }
                 }
-                let stored = match db.insert_qso(&qso) {
+                let stored = match db.with_origin(change, |db| db.insert_qso(&qso)) {
                     Ok(id) => Stored::Id(id),
                     Err(err) if is_identity_conflict(&err) => Stored::Duplicate,
                     Err(err) => return Err(err),
@@ -189,13 +192,7 @@ impl QsoIngestor {
         };
         qso.id = Some(id);
 
-        self.events.publish(AppEvent::QsoLogged {
-            callsign: qso.callsign.clone(),
-            band: qso.band.clone(),
-            mode: qso.mode.clone(),
-            frequency_hz: (qso.freq.unwrap_or(0.0) * 1_000_000.0) as u64,
-            time_utc: qso.time_on.clone(),
-        });
+        self.publish_qso_updated(&qso);
 
         // Dyplomy zmieniła już delta `QsoDelta` przy `COMMIT` (`AwardsSink`, `v1.5.0` #6).
         {
@@ -222,7 +219,8 @@ impl QsoIngestor {
     /// - `Ok(None)`, jeśli rekord o wskazanym ID nie istnieje w bazie,
     /// - `Err(IngestError)` w przypadku błędów walidacji lub operacji bazodanowych.
     ///
-    /// Aktualizuje istniejący rekord QSO w wybranym profilu/dzienniku.
+    /// Aktualizuje istniejący rekord QSO w wybranym profilu/dzienniku. To droga REST `PUT`: cały
+    /// rekord zastępuje poprzedni; okna programu zmieniają pola przez [`Self::edit_records`].
     ///
     /// Zapewnia pełną izolację wielodziennikową (DATA-004, DATA-005):
     /// - Sprawdza czy rekord o wskazanym ID należy do wskazanego journal_id;
@@ -242,35 +240,87 @@ impl QsoIngestor {
             return Ok(None);
         };
 
-        self.finish_update(&qso);
-        Ok(Some(qso))
-    }
-
-    /// Jak [`Self::update_existing_scoped`], ale **bez** odczytu całego dziennika i przebudowy
-    /// `AwardsEngine` (STAGE-V141 #2, P-04). Wywołujący, który trzyma cały dziennik w pamięci
-    /// (GUI), musi sam przebudować dyplomy z własnego widoku — dzięki temu edycja z GUI daje
-    /// jedną przebudowę zamiast dwóch i nie czyta ponownie całej bazy.
-    ///
-    /// Zdarzenie `AppEvent::QsoLogged` **nie** jest tu publikowane (audyt MED-08): wywołujący
-    /// publikuje je przez [`Self::publish_qso_updated`] dopiero po przebudowie dyplomów, więc
-    /// subskrybent (np. klient WebSocket API) nigdy nie widzi zdarzenia przed nowym stanem.
-    pub fn update_existing_scoped_deferred_awards(
-        &self,
-        id: i64,
-        journal_id: &str,
-        qso: QsoRecord,
-    ) -> Result<Option<QsoRecord>, IngestError> {
-        let Some(qso) = self.store_update_scoped(id, journal_id, qso)? else {
-            return Ok(None);
-        };
         self.insert_scp(&qso);
+        self.publish_qso_updated(&qso);
         Ok(Some(qso))
     }
 
-    /// Publikuje `AppEvent::QsoLogged` dla rekordu zmienionego przez
-    /// [`Self::update_existing_scoped_deferred_awards`] — po przebudowie dyplomów.
+    /// Zmienia pola QSO z okien programu: tylko te z `records`, na świeżym rekordzie w transakcji
+    /// pisarza (`v1.6.0` #2, `2B`). Rekord po zmianie przechodzi tę samą normalizację i kontrolę
+    /// co nowe QSO. Wszystko albo nic.
+    ///
+    /// Zdarzenie `AppEvent::QsoLogged` publikuje wywołujący ([`Self::publish_qso_updated`]), gdy
+    /// widok dziennika ma już nowy stan (audyt MED-08).
+    pub fn edit_records(
+        &self,
+        journal_id: &str,
+        records: Vec<RecordChange>,
+        on_conflict: OnConflict,
+        origin: ChangeOrigin,
+    ) -> Result<ChangeOutcome, IngestError> {
+        let (journal, prefixes) = (journal_id.to_string(), Arc::clone(&self.prefixes));
+        self.change_log(move |db| {
+            db.with_origin(origin, |db| {
+                db.change_records(&journal, &records, on_conflict, &|_, qso| {
+                    normalize_qso_fields(qso);
+                    if qso.dxcc.is_none()
+                        && let Some(info) = prefixes.lookup(&qso.callsign)
+                    {
+                        apply_prefix_info(qso, &info);
+                    }
+                    qso.validate()
+                })
+            })
+        })
+    }
+
+    /// Cofa (`undo`) albo ponawia działanie operatora z historii dziennika.
+    pub fn reverse_action(
+        &self,
+        journal_id: &str,
+        entry: StackEntry,
+        undo: bool,
+        on_conflict: OnConflict,
+    ) -> Result<ChangeOutcome, IngestError> {
+        let journal = journal_id.to_string();
+        self.change_log(move |db| db.reverse_action(&journal, entry, undo, on_conflict))
+    }
+
+    /// Przywraca wersję QSO z wiersza historii `seq`: po zmianie (`after`) albo sprzed niej.
+    pub fn restore_version(
+        &self,
+        journal_id: &str,
+        seq: i64,
+        after: bool,
+    ) -> Result<ChangeOutcome, IngestError> {
+        let journal = journal_id.to_string();
+        self.change_log(move |db| db.restore_version(&journal, seq, after))
+    }
+
+    /// Zmiana w zadaniu pisarza; znaki zmienionych QSO trafiają do SCP.
+    fn change_log(
+        &self,
+        change: impl FnOnce(&LogDatabase) -> rusqlite::Result<ChangeOutcome> + Send + 'static,
+    ) -> Result<ChangeOutcome, IngestError> {
+        let outcome = self.db.write_blocking(move |db| change(db));
+        let outcome = outcome.map_err(IngestError::Storage)?;
+        if let ChangeOutcome::Done(done) = &outcome {
+            for qso in done.changes.iter().filter_map(|change| change.after()) {
+                self.insert_scp(qso);
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Publikuje `AppEvent::QsoLogged` dla zmienionego rekordu, gdy stany pochodne są już nowe.
     pub fn publish_qso_updated(&self, qso: &QsoRecord) {
-        self.publish_logged(qso);
+        self.events.publish(AppEvent::QsoLogged {
+            callsign: qso.callsign.clone(),
+            band: qso.band.clone(),
+            mode: qso.mode.clone(),
+            frequency_hz: (qso.freq.unwrap_or(0.0) * 1_000_000.0) as u64,
+            time_utc: qso.time_on.clone(),
+        });
     }
 
     /// Normalizuje, waliduje i zapisuje zmieniony rekord w zakresie dziennika.
@@ -303,7 +353,9 @@ impl QsoIngestor {
                 if db.get_qso_by_id_scoped(id, &journal)?.is_none() {
                     return Ok((qso, Stored::Missing));
                 }
-                let stored = match db.update_qso_scoped(id, &journal, &qso) {
+                let stored = match db.with_origin(ChangeOrigin::Api, |db| {
+                    db.update_qso_scoped(id, &journal, &qso)
+                }) {
                     Ok(true) => Stored::Id(id),
                     Ok(false) => Stored::Missing,
                     Err(err) if is_identity_conflict(&err) => Stored::Duplicate,
@@ -322,25 +374,9 @@ impl QsoIngestor {
         }
     }
 
-    /// Wspólny koniec aktualizacji: SCP zna nowy znak, a subskrybenci dostają zdarzenie.
-    fn finish_update(&self, qso: &QsoRecord) {
-        self.insert_scp(qso);
-        self.publish_logged(qso);
-    }
-
     fn insert_scp(&self, qso: &QsoRecord) {
         let mut scp = self.scp.lock().unwrap_or_else(PoisonError::into_inner);
         scp.insert(&qso.callsign);
-    }
-
-    fn publish_logged(&self, qso: &QsoRecord) {
-        self.events.publish(AppEvent::QsoLogged {
-            callsign: qso.callsign.clone(),
-            band: qso.band.clone(),
-            mode: qso.mode.clone(),
-            frequency_hz: (qso.freq.unwrap_or(0.0) * 1_000_000.0) as u64,
-            time_utc: qso.time_on.clone(),
-        });
     }
 
     /// Aktualizuje istniejący rekord QSO w domyślnym lub wskazanym w rekordzie dzienniku
@@ -414,15 +450,6 @@ enum Stored {
     Missing,
 }
 
-/// Naruszenie unikalnej tożsamości QSO (`idx_qso_identity_unique`): `SQLITE_CONSTRAINT_UNIQUE`
-/// (2067) albo `SQLITE_CONSTRAINT_PRIMARYKEY` (1555).
-fn is_identity_conflict(err: &rusqlite::Error) -> bool {
-    matches!(
-        err,
-        rusqlite::Error::SqliteFailure(e, _) if e.extended_code == 2067 || e.extended_code == 1555
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex, PoisonError};
@@ -433,10 +460,13 @@ mod tests {
 
     use super::{IngestError, QsoIngestor, QsoOrigin};
     use crate::core::awards::AwardsEngine;
+    use crate::core::database::ChangeOrigin;
+    use crate::core::database::history::{ChangeOutcome, RecordChange, Refusal};
     use crate::core::database::{Journal, LogDatabase};
     use crate::core::events::{AppEvent, EventBus};
     use crate::core::prefix::PrefixMatcher;
     use crate::core::qso::{QsoIssue, QsoRecord, QsoWarning, TimeField, TimePart};
+    use crate::core::qso_change::{OnConflict, diff};
     use crate::core::scp::ScpEngine;
 
     pub(super) struct TestFixture {
@@ -1631,6 +1661,7 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
             .unwrap();
 
         let options = crate::core::ingest::ImportOptions {
+            origin: crate::core::database::ChangeOrigin::Import,
             journal_id: "DEFAULT".to_string(),
             enrich: true,
             keep_probable_duplicates: false,
@@ -2028,11 +2059,21 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
 
         let mut edited = outcome.qso.clone();
         edited.callsign = "sp3xyz".to_string();
-        let updated = fixture
-            .ingestor
-            .update_existing_scoped_deferred_awards(id, "DEFAULT", edited)
-            .unwrap()
-            .expect("the edited row exists");
+        let edit = |id| {
+            fixture.ingestor.edit_records(
+                "DEFAULT",
+                vec![RecordChange {
+                    id,
+                    changes: diff(&outcome.qso, &edited),
+                }],
+                OnConflict::Ask,
+                ChangeOrigin::Edit,
+            )
+        };
+        let ChangeOutcome::Done(done) = edit(id).unwrap() else {
+            panic!("the edited row exists");
+        };
+        let updated = done.changes[0].after().unwrap().clone();
 
         // Zapis, normalizacja i SCP działają jak w pełnej ścieżce; zdarzenie publikuje
         // wywołujący po przebudowie dyplomów (audyt MED-08).
@@ -2071,14 +2112,11 @@ K,United States,291,NA,5,8,42.00,71.00,-5.0,K =K1ABC;
             assert!(combinations.iter().any(|(call, _, _)| call == "SP3XYZ"));
         }
 
-        // Brak wiersza = Ok(None), bez błędu i bez zdarzenia.
-        assert!(
-            fixture
-                .ingestor
-                .update_existing_scoped_deferred_awards(999_999, "DEFAULT", updated.clone())
-                .unwrap()
-                .is_none()
-        );
+        // Brak wiersza to odmowa, bez zapisu i bez zdarzenia.
+        assert!(matches!(
+            edit(999_999).unwrap(),
+            ChangeOutcome::Refused(Refusal::Missing)
+        ));
         assert!(fixture.events_rx.try_recv().is_err());
 
         // Pełna ścieżka (REST API) nadal przebudowuje dyplomy z bazy.

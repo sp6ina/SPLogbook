@@ -166,6 +166,7 @@ fn ingestor(db: Arc<Mutex<LogDatabase>>) -> QsoIngestor {
 
 fn import_options(journal: &str) -> ImportOptions {
     ImportOptions {
+        origin: crate::core::database::ChangeOrigin::Import,
         journal_id: journal.to_string(),
         enrich: false,
         keep_probable_duplicates: false,

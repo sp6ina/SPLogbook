@@ -5,6 +5,7 @@ pub type DistinctCallsigns = Vec<String>;
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 use super::LogDatabase;
+use super::history::ActionDone;
 
 use super::migration_12::{FTS_INSERT, FTS_ROW_SELECT};
 use super::schema::{
@@ -83,8 +84,17 @@ impl LogDatabase {
         journal_id: &str,
         qsos: &[QsoRecord],
     ) -> Result<Vec<i64>> {
+        self.restore_rows(journal_id, qsos).map(|(ids, _)| ids)
+    }
+
+    /// Jak [`Self::restore_multiple_qsos_scoped`], razem z opisem działania w historii.
+    pub(super) fn restore_rows(
+        &self,
+        journal_id: &str,
+        qsos: &[QsoRecord],
+    ) -> Result<(Vec<i64>, Option<ActionDone>)> {
         if qsos.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         let tx = self.write_tx()?;
         let mut set = self.begin_changeset(&tx)?;
@@ -108,11 +118,12 @@ impl LogDatabase {
             set.batch_row(&tx, BatchKind::Restore, journal_id, &restored_ids)?;
         }
         let own = tx.commit()?;
+        let done = set.done(per_row);
         self.publish_delta(
             own,
             set.into_batch_delta(BatchKind::Restore, vec![journal_id.to_string()], per_row),
         );
-        Ok(restored_ids)
+        Ok((restored_ids, done))
     }
 
     /// Przywraca usunięte QSO zachowując jego oryginalny identyfikator
@@ -245,12 +256,13 @@ impl LogDatabase {
 
     /// Usuwa łączność z bazy po ID z wymuszeniem przynależności do journal_id
     pub fn delete_qso_scoped(&self, id: i64, journal_id: &str) -> Result<bool> {
-        Ok(self.delete_rows(&[id], Some(journal_id))? > 0)
+        Ok(self.delete_rows(&[id], Some(journal_id))?.0 > 0)
     }
 
     /// Bezpieczne masowe usuwanie wielu rekordów QSO po ID z wymuszeniem przynależności do journal_id
     pub fn delete_multiple_qsos_scoped(&self, ids: &[i64], journal_id: &str) -> Result<usize> {
         self.delete_rows(ids, Some(journal_id))
+            .map(|(count, _)| count)
     }
 
     /// Usuwa łączność z bazy po ID (domyślny dziennik lub bez sprawdzania)
@@ -260,14 +272,18 @@ impl LogDatabase {
 
     /// Bezpieczne masowe usuwanie wielu rekordów QSO po ID
     pub fn delete_multiple_qsos(&self, ids: &[i64]) -> Result<usize> {
-        self.delete_rows(ids, None)
+        self.delete_rows(ids, None).map(|(count, _)| count)
     }
 
     /// Usunięcie rekordów `ids` (opcjonalnie tylko z dziennika `journal_id`) w jednej
     /// transakcji z wierszami `D` (do `BATCH_DELTA_LIMIT`, inaczej jeden `B`) i deltą po `COMMIT`.
-    fn delete_rows(&self, ids: &[i64], journal_id: Option<&str>) -> Result<usize> {
+    pub(super) fn delete_rows(
+        &self,
+        ids: &[i64],
+        journal_id: Option<&str>,
+    ) -> Result<(usize, Option<ActionDone>)> {
         if ids.is_empty() {
-            return Ok(0);
+            return Ok((0, None));
         }
         let tx = self.write_tx()?;
         let mut set = self.begin_changeset(&tx)?;
@@ -313,6 +329,7 @@ impl LogDatabase {
         }
         let own = tx.commit()?;
         let count = deleted.len();
+        let done = set.done(per_row);
         if count == 1 && per_row {
             self.publish_delta(own, set.into_delta(None));
         } else if count > 0 {
@@ -321,7 +338,7 @@ impl LogDatabase {
                 set.into_batch_delta(BatchKind::Delete, journals, per_row),
             );
         }
-        Ok(count)
+        Ok((count, done))
     }
 
     /// Wszystkie dzienniki z QSO i `DEFAULT` (delta `JournalReset` operacji bez zakresu).
@@ -739,8 +756,26 @@ impl LogDatabase {
     }
 }
 
+/// Zapisuje cały rekord `id` w transakcji wywołującego; brak pól dodatkowych też jest zmianą.
+pub(super) fn overwrite_row(conn: &rusqlite::Connection, id: i64, qso: &QsoRecord) -> Result<()> {
+    let stored = for_storage(qso);
+    let data_params = bind_params(&stored);
+    let identity_key = qso.identity().canonical_key();
+    let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(QSO_DATA_COLUMN_COUNT + 2);
+    params.extend_from_slice(&data_params);
+    params.push(&identity_key);
+    params.push(&id);
+    conn.prepare_cached(&QSO_SQL.update)?
+        .execute(params.as_slice())?;
+    replace_extra_fields(conn, id, &qso.extra_fields)
+}
+
 /// Wstawia wiersz rekordu (z `id`, gdy podane) i jego `qso_extra`; zwraca `id`.
-fn insert_row(conn: &rusqlite::Connection, qso: &QsoRecord, id: Option<i64>) -> Result<i64> {
+pub(super) fn insert_row(
+    conn: &rusqlite::Connection,
+    qso: &QsoRecord,
+    id: Option<i64>,
+) -> Result<i64> {
     let stored = for_storage(qso);
     let data_params = bind_params(&stored);
     let identity_key = qso.identity().canonical_key();
@@ -763,7 +798,7 @@ fn insert_row(conn: &rusqlite::Connection, qso: &QsoRecord, id: Option<i64>) -> 
 }
 
 /// Rekord tak, jak został zapisany (`for_storage`) z nadanym `id` — stan „po” delty.
-fn stored_record(qso: &QsoRecord, id: i64) -> QsoRecord {
+pub(super) fn stored_record(qso: &QsoRecord, id: i64) -> QsoRecord {
     let mut stored = for_storage(qso).into_owned();
     stored.id = Some(id);
     stored

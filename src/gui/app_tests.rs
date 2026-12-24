@@ -4332,14 +4332,13 @@ fn v141_selection_set_bulk_delete_and_undo() {
     assert!(app.log_view.selected_qso_ids.is_empty());
     let left: Vec<i64> = rows(&mut app).iter().filter_map(|q| q.id).collect();
     assert_eq!(left, [ids[0], ids[2], ids[5]]);
-    match app.log_view.undo_stack.front() {
-        Some(crate::gui::state::log_view::UndoAction::DeleteBatch { qsos, .. }) => {
-            let mut expected = chosen.to_vec();
-            expected.sort_unstable();
-            let order: Vec<i64> = qsos.iter().filter_map(|q| q.id).collect();
-            assert_eq!(order, expected, "batch order is deterministic");
-        }
-        other => panic!("expected a batch undo entry, got {other:?}"),
+    {
+        let mut expected = chosen.to_vec();
+        expected.sort_unstable();
+        let history = app.services.log_db.lock().unwrap().history_rows(0).unwrap();
+        let deleted = history.iter().filter(|row| row.3 == "D");
+        let order: Vec<i64> = deleted.map(|row| row.2).collect();
+        assert_eq!(order, expected, "batch order is deterministic");
     }
 
     app.perform_undo();
@@ -7714,12 +7713,12 @@ fn s17c_restore_clears_stale_ui_state_and_recovers_upload_checkpoints() {
     // Stan UI wskazujący wiersze dziennika, który zaraz zostanie zastąpiony.
     let stale = rows(&mut app)[0].clone();
     let stale_id = stale.id.unwrap();
-    let action = crate::gui::state::log_view::UndoAction::DeleteSingle {
-        journal_id: app.active_journal.id.clone(),
-        qso: Box::new(stale.clone()),
-    };
-    app.log_view.undo_stack.push_back(action.clone());
-    app.log_view.redo_stack.push_back(action);
+    // Działanie po kopii: jest w historii zastąpionego pliku, a w przywróconym go nie ma.
+    let mut later = QsoRecord::new("DL9LATER", "20m", "CW");
+    later.journal_id = Some(app.active_journal.id.clone());
+    let later = app.services.log_db.lock().unwrap().insert_qso(&later);
+    assert_eq!(app.delete_qsos(&[later.unwrap()]).unwrap(), 1);
+    assert!(app.log_view.history.undo_hint().is_some());
     app.log_view.selected_qso_ids = std::collections::HashSet::from([stale_id]);
     app.log_view.editing_qso = Some(stale.clone());
     app.log_view.drill_filter = Some(crate::gui::drill_filter::DrillFilter::Band(
@@ -7738,11 +7737,12 @@ fn s17c_restore_clears_stale_ui_state_and_recovers_upload_checkpoints() {
         "{:?}",
         s17c_latest_toast(&app)
     );
+    app.perform_undo();
     assert!(
-        app.log_view.undo_stack.is_empty(),
+        app.log_view.history.undo_hint().is_none(),
         "undo cannot touch the new log"
     );
-    assert!(app.log_view.redo_stack.is_empty());
+    assert!(app.log_view.history.redo_hint().is_none());
     assert!(app.log_view.selected_qso_ids.is_empty());
     assert!(app.log_view.editing_qso.is_none());
     assert!(app.log_view.drill_filter.is_none());
@@ -8742,6 +8742,16 @@ fn s17g_h13_every_dialog_and_editor_closes_the_modal_gate() {
             a.log_view.editing_qso = Some(QsoRecord::new("SP6INA", "20m", "CW"));
         }),
         ("bulk_delete", |a| a.log_view.confirm_bulk_delete = true),
+        ("change_history", |a| a.log_view.history.window.open(None)),
+        ("change_conflict", |a| {
+            a.log_view.history.conflict = Some(crate::gui::state::history::PendingChange {
+                change: crate::gui::state::history::LogChange::Version {
+                    seq: 1,
+                    after: true,
+                },
+                conflicts: Vec::new(),
+            });
+        }),
         ("journal", |a| a.gui.dialogs.journal_dialog.is_open = true),
         ("bandplan", |a| a.open_bandplan_editor()),
         ("theme", |a| a.open_theme_customizer([10, 120, 200])),
@@ -12487,17 +12497,21 @@ fn b_09_bulk_delete_skips_the_synchronous_path_and_keeps_extras_for_undo() {
         "JournalReset reloads in the background: {} touched ids",
         app.log.touched.len()
     );
-    let Some(crate::gui::state::log_view::UndoAction::DeleteBatch { qsos, .. }) =
-        app.log_view.undo_stack.front()
-    else {
-        panic!("undo entry");
-    };
+    let (_, qsos) = app.log_view.history.copies.front().expect("undo copy");
     assert_eq!(qsos.len(), BATCH_DELTA_LIMIT + 6);
     let kept = qsos.iter().find(|q| q.callsign == "SP1EXT").unwrap();
     assert_eq!(
         kept.extra_fields,
         vec![("NOTES".to_string(), "keep me".to_string())]
     );
+    assert!(app.settle_log(SETTLE));
+    assert_eq!(app.journal_len(), 0);
+
+    // W tej samej sesji duże usunięcie da się cofnąć w całości.
+    app.perform_undo();
+    assert!(app.settle_log(SETTLE));
+    assert_eq!(app.journal_len(), BATCH_DELTA_LIMIT + 6);
+    app.perform_redo();
     assert!(app.settle_log(SETTLE));
     assert_eq!(app.journal_len(), 0);
 }
@@ -13304,7 +13318,6 @@ fn f_med_11_bulk_delete_needs_the_undo_copy() {
     app.reload_qsos();
     assert!(app.settle_log(SETTLE));
     app.log_view.selected_qso_ids.insert(id);
-    let undo_before = app.log_view.undo_stack.len();
     {
         let guard = app
             .services
@@ -13318,12 +13331,13 @@ fn f_med_11_bulk_delete_needs_the_undo_copy() {
         app.log_view.selected_qso_ids.contains(&id),
         "selection kept"
     );
-    assert_eq!(app.log_view.undo_stack.len(), undo_before);
+    assert!(app.log_view.history.undo_hint().is_none());
     assert!(!app.gui.chrome.toasts.is_empty(), "the error is shown");
 
     app.delete_selected_qso();
     assert!(app.log_view.selected_qso_ids.is_empty());
-    assert_eq!(app.log_view.undo_stack.len(), undo_before + 1);
+    let hint = app.log_view.history.undo_hint().expect("undo entry");
+    assert_eq!((hint.callsign.as_str(), hint.count), ("DL1ABC", 1));
 }
 
 /// `F-MED-14`: Undo masowego usunięcia mówi o przywróceniu, a pytanie przed usunięciem jest
@@ -15005,6 +15019,7 @@ fn v160_badges_follow_every_change_of_the_journal() {
     let spot_40m = s9_spot("SP9ABC", 7_012.0, "CW");
     assert_eq!(app.cluster_spot_badge(&spot_40m), SpotBadgeKind::NewBand);
     let options = crate::core::ingest::ImportOptions {
+        origin: crate::core::database::ChangeOrigin::Import,
         journal_id: "DEFAULT".to_string(),
         enrich: true,
         keep_probable_duplicates: false,
@@ -15180,6 +15195,8 @@ mod bandmap_status;
 mod call_history;
 #[path = "app_call_panel_tests.rs"]
 mod call_panel;
+#[path = "app_history_tests.rs"]
+mod change_history;
 #[path = "app_contest_spot_tests.rs"]
 mod contest_spots;
 #[path = "app_cut_number_tests.rs"]
