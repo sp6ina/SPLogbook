@@ -24,11 +24,15 @@ use std::sync::Arc;
 const BADGE_CACHE_LIMIT: usize = 20_000;
 
 /// Skrót wszystkiego, co wyznacza ocenę spotu przy tych samych zasadach i planie pasm: znak,
-/// pasmo i emisja (z komentarza, częstotliwości albo znacznika FT8).
+/// pasmo i emisja (ze zgłoszenia, komentarza, znacznika FT8 albo częstotliwości).
 fn badge_key(spot: &DxSpot) -> u64 {
     let mut hasher = DefaultHasher::new();
     (&spot.dx_call, &spot.band, &spot.comment).hash(&mut hasher);
     (spot.frequency_khz.to_bits(), spot.is_ft8).hash(&mut hasher);
+    let reported = spot.origin.mode.as_ref();
+    reported
+        .map(|reported| reported.mode.log_mode())
+        .hash(&mut hasher);
     hasher.finish()
 }
 
@@ -140,21 +144,16 @@ impl SpLogApp {
                 contest: contest.as_ref().map(|contest| contest.need),
             },
             dxcc: facts.dxcc,
-            station: mode.map(|mode| station_key(call, band, mode)),
+            station: mode.map(|mode| station_key(call, band, mode, None)),
             contest_basis: contest
                 .map(|contest| contest.depends_on)
                 .unwrap_or_default(),
         }
     }
 
-    /// Emisja spotu z komentarza albo planu pasm operatora.
+    /// Emisja spotu ze zgłoszeń albo planu pasm operatora.
     pub(crate) fn spot_mode(&self, spot: &DxSpot) -> Option<SpotMode> {
-        spot_info::spot_mode(
-            &spot.comment,
-            spot_info::spot_freq_hz(spot.frequency_khz),
-            spot.is_ft8,
-            self.config.active_bandplan(),
-        )
+        spot_info::mode_of(spot, self.config.active_bandplan())
     }
 
     /// Usuwa z cache oceny, które mogły się zmienić: po zmianie QSO tylko spotów tego samego

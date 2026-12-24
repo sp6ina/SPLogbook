@@ -18,7 +18,7 @@ use crate::core::awards::views::{MODE_CLASSES, SlotStatus, merge, mode_class};
 use crate::core::awards::{Counters, Sponsor};
 use crate::core::database::award_slots::NeededSlot;
 use crate::core::database::delta::QsoChange;
-use crate::core::qso::QsoRecord;
+use crate::core::qso::{QsoRecord, station_mode};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -245,12 +245,61 @@ fn text_hash(text: &str) -> u64 {
     hasher.finish()
 }
 
-/// Skrót stacji: znak + pasmo + emisja, bez względu na wielkość liter.
+/// Skrót stacji: znak + pasmo + emisja ([`station_mode`]), bez względu na wielkość liter.
 #[must_use]
-pub fn station_key(call: &str, band: &str, mode: &str) -> u64 {
+pub fn station_key(call: &str, band: &str, mode: &str, submode: Option<&str>) -> u64 {
+    key_of(call, band, text_hash(&station_mode(mode, submode)))
+}
+
+fn key_of(call: &str, band: &str, mode: u64) -> u64 {
     let mut hasher = DefaultHasher::new();
-    (text_hash(call), text_hash(band), text_hash(mode)).hash(&mut hasher);
+    (text_hash(call), text_hash(band), mode).hash(&mut hasher);
     hasher.finish()
+}
+
+/// Skrót stacji zapisanego QSO.
+#[must_use]
+pub fn qso_station_key(q: &QsoRecord) -> u64 {
+    station_key(&q.callsign, &q.band, &q.mode, q.submode.as_deref())
+}
+
+/// Skróty stacji całego dziennika ([`station_key`]): emisja każdej zapisanej pary (`MODE`,
+/// `SUBMODE`) jest liczona raz.
+#[derive(Debug, Default)]
+pub struct StationKeys {
+    keys: Vec<u64>,
+    modes: Vec<(String, String, u64)>,
+}
+
+impl StationKeys {
+    /// Najwięcej zapamiętanych par; dziennik ma ich zwykle kilkanaście.
+    const MODES: usize = 64;
+
+    pub fn push(&mut self, call: &str, band: &str, mode: &str, submode: &str) {
+        let mut modes = self.modes.iter();
+        let known = modes.find(|(known, sub, _)| known == mode && sub == submode);
+        let hash = if let Some((_, _, hash)) = known {
+            *hash
+        } else {
+            let hash = text_hash(&station_mode(mode, Some(submode)));
+            if self.modes.len() < Self::MODES {
+                let pair = (mode.to_string(), submode.to_string(), hash);
+                self.modes.push(pair);
+            }
+            hash
+        };
+        self.keys.push(key_of(call, band, hash));
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
 }
 
 /// Zrobione stacje z liczbą QSO każdej: usunięcie jednego z dwóch takich samych QSO nie kasuje
@@ -266,9 +315,9 @@ pub struct WorkedStations {
 }
 
 impl WorkedStations {
-    /// Stacje ze skrótów wszystkich QSO dziennika ([`station_key`]).
+    /// Stacje ze skrótów wszystkich QSO dziennika.
     #[must_use]
-    pub fn from_keys(mut keys: Vec<u64>) -> Self {
+    pub fn from_keys(StationKeys { mut keys, .. }: StationKeys) -> Self {
         keys.sort_unstable();
         keys.shrink_to_fit();
         Self {
@@ -294,7 +343,7 @@ impl WorkedStations {
     /// Czy stacja jest w dzienniku na tym paśmie i tą emisją.
     #[must_use]
     pub fn contains(&self, call: &str, band: &str, mode: &str) -> bool {
-        self.count(station_key(call, band, mode)) > 0
+        self.count(station_key(call, band, mode, None)) > 0
     }
 }
 
@@ -376,7 +425,7 @@ impl NeedSnapshot {
         let mine = |q: &&QsoRecord| q.journal_id.as_deref().unwrap_or("DEFAULT") == journal;
         let (before, after) = (change.before().filter(mine), change.after().filter(mine));
         if let Some(q) = before {
-            let key = station_key(&q.callsign, &q.band, &q.mode);
+            let key = qso_station_key(q);
             if self.stations.count(key) < 1 {
                 return Err(SnapshotMismatch);
             }
@@ -386,8 +435,7 @@ impl NeedSnapshot {
             }
         }
         if let Some(q) = after {
-            self.stations
-                .change(station_key(&q.callsign, &q.band, &q.mode), 1);
+            self.stations.change(qso_station_key(q), 1);
             if let Some(dxcc) = q.dxcc {
                 self.add_slot(dxcc, &q.band, &q.mode, &counters_of(q));
             }

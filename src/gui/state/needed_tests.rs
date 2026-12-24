@@ -157,9 +157,29 @@ impl Rng {
     fn fill(&mut self, q: &mut QsoRecord) {
         q.callsign = self.pick(&["SP1A", "DL1A", "K1A", "G1A"]).into();
         q.band = self.pick(&["20m", "20M", "40m", "OTHER", " 15m"]).into();
-        q.mode = self
-            .pick(&["CW", "SSB", "usb", "FT8", "FT4", "RTTY"])
-            .into();
+        // Radio, formularz i import ADIF zapisują tę samą emisję inaczej (`A-MED-02`).
+        let (mode, submode) = self.pick(&[
+            ("CW", None),
+            ("CW-R", None),
+            ("SSB", None),
+            ("usb", None),
+            ("LSB", None),
+            ("SSB", Some("USB")),
+            ("FT8", None),
+            ("FT4", None),
+            ("MFSK", Some("FT4")),
+            ("MFSK", Some("JS8")),
+            ("JS8", None),
+            ("MFSK", None),
+            ("PSK", Some("PSK31")),
+            ("PSK", Some("psk31 ")),
+            ("PSK31", None),
+            ("PSK", None),
+            ("PSK", Some("")),
+            ("RTTY", None),
+        ]);
+        q.mode = mode.into();
+        q.submode = submode.map(Into::into);
         q.dxcc = self.pick(&[None, Some(0), Some(230), Some(269), Some(291)]);
         q.qsl_rcvd = self.pick(&["N", "Y", "y"]).into();
         q.lotw_qsl_rcvd = self.pick(&["N", "Y", "V"]).into();

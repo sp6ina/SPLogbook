@@ -5,7 +5,7 @@ use crate::core::awards::{PolishDistrictInfo, QsoAwardStatus};
 use crate::core::clubs::ClubAffiliation;
 use crate::core::prefix::PrefixInfo;
 use crate::core::propagation::PropagationForecast;
-use crate::core::qso::QsoRecord;
+use crate::core::qso::{QsoRecord, station_mode};
 use crate::core::reference::tables::QslManagerRecord;
 use crate::core::station::AppConfig;
 use std::time::Instant;
@@ -127,6 +127,14 @@ impl Default for QsoEntryState {
 }
 
 impl QsoEntryState {
+    /// Czy zapisane QSO ma pasmo i emisję z formularza. Emisje porównuje [`station_mode`], bo
+    /// radio, formularz i import nazywają je różnie.
+    #[must_use]
+    pub fn is_same_slot(&self, q: &QsoRecord) -> bool {
+        q.band == self.band
+            && station_mode(&q.mode, q.submode.as_deref()) == station_mode(&self.mode, None)
+    }
+
     /// Tworzy stan formularza z kontekstem stacji (F-19).
     ///
     /// Referencja własnej stacji (profil stacji) trafia wyłącznie do pól

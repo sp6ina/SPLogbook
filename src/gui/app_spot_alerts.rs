@@ -9,7 +9,7 @@ use super::SpLogApp;
 use crate::cat::tx_arbiter::TxArbiterState;
 use crate::cluster::aggregator::{SpotKey, SpotSource};
 use crate::cluster::rbn::skimmer_base_call;
-use crate::cluster::spot_info::{SpotMode, spot_category, spot_freq_hz};
+use crate::cluster::spot_info::{SpotMode, category_of};
 use crate::cluster::telnet::DxSpot;
 use crate::core::i18n::{Language, Msg, key};
 use crate::core::lotw_users;
@@ -178,18 +178,14 @@ impl SpLogApp {
         AlertFacts {
             call: &spot.dx_call,
             band: &spot.band,
-            mode: spot_category(
-                &spot.comment,
-                spot_freq_hz(spot.frequency_khz),
-                spot.is_ft8,
-                self.config.active_bandplan(),
-            ),
+            mode: category_of(spot, self.config.active_bandplan()),
             need: rating.assessment.need,
             contest: rating.contest,
             dxcc: country.as_ref().map(|country| country.dxcc),
             continent: country.and_then(|country| Continent::from_code(&country.continent)),
             sources: spot.origin.sources,
-            human: spot.origin.human.is_some(),
+            // Jak filtr „HUMAN” listy: stację zgłosił człowiek, a nie same automaty.
+            human: !spot.is_skimmer,
             reports: spot.origin.reports,
             own_call: uses(Condition::OwnCall)
                 && self.is_own_call(&spot.dx_call)

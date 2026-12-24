@@ -139,7 +139,7 @@ fn open_contest_list(app: &mut SpLogApp) -> egui::Context {
     ctx
 }
 
-fn shown(ctx: &egui::Context, app: &mut SpLogApp, view: V150View, text: &str) -> usize {
+pub(super) fn shown(ctx: &egui::Context, app: &mut SpLogApp, view: V150View, text: &str) -> usize {
     let mut draw = view;
     s17g_warm_up(ctx, app, &mut draw);
     let shapes = s17g_frame(ctx, app, Vec::new(), &mut draw);

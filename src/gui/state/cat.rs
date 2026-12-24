@@ -136,6 +136,16 @@ impl CatState {
         self.vfo.frequency_from_operator = true;
     }
 
+    /// Ustawia split w stanie lokalnym, do czasu odczytu z radia. Bez splitu nie ma osobnej
+    /// częstotliwości nadawania.
+    pub fn set_known_split(&mut self, enabled: bool) {
+        self.rig_state.split_enabled = enabled;
+        self.vfo_split = enabled;
+        if !enabled {
+            self.rig_state.tx_frequency_hz = None;
+        }
+    }
+
     /// Przyjmuje częstotliwość z odczytu radia i zwraca częstotliwość do pokazania w VFO.
     ///
     /// Odczyt `> 0` jest rzeczywistą częstotliwością radia. Odczyt `0` (radio nie zna

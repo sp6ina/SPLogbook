@@ -15185,5 +15185,7 @@ mod contest_spots;
 mod spot_alert_window;
 #[path = "app_spot_alert_tests.rs"]
 mod spot_alerts;
+#[path = "app_spot_mode_tests.rs"]
+mod spot_modes;
 #[path = "app_spot_tuning_tests.rs"]
 mod spot_tuning;

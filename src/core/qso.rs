@@ -494,6 +494,22 @@ pub fn normalize_mode_and_submode(mode: &str, submode: Option<&str>) -> (String,
     }
 }
 
+/// Emisja stacji do porównywania QSO, spotu i dekodu: jedna nazwa bez względu na to, czy podało ją
+/// radio (`USB`, `CW-U`), spot (`SSB`, `PSK31`), czy import ADIF (`PSK` + `SUBMODE=PSK31`).
+///
+/// Liczona z [`normalize_mode_and_submode`]. Emisję z rodziny (`PSK`, `MFSK`, `DYNAMIC`) nazywa
+/// `SUBMODE`, a wstęga z radia (`CW-U`, `RTTY-R`, `FM-N`) nie jest osobną emisją.
+pub fn station_mode(mode: &str, submode: Option<&str>) -> String {
+    let (mode, submode) = normalize_mode_and_submode(mode, submode);
+    if matches!(mode.as_str(), "PSK" | "MFSK" | "DYNAMIC") {
+        return submode.unwrap_or(mode);
+    }
+    match mode.split_once('-') {
+        Some((name @ ("CW" | "RTTY" | "FM" | "AM"), _)) => name.to_string(),
+        _ => mode,
+    }
+}
+
 /// Klucz jednoznaczności łączności (znormalizowana tożsamość QSO)
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct QsoIdentity {

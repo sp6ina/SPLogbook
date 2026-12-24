@@ -7,7 +7,7 @@
 
 use super::snapshot::{DeltaSnapshot, SnapshotState};
 use crate::core::database::{LogDatabase, QsoChange, ReadResult};
-use crate::core::spot_need::{NeedSnapshot, SnapshotMismatch, station_key};
+use crate::core::spot_need::{NeedSnapshot, SnapshotMismatch, qso_station_key};
 use std::collections::HashSet;
 
 /// Stan migawki „needed” (wyłącznie wątek UI).
@@ -24,7 +24,7 @@ impl Touched {
     /// Najwięcej zapamiętanych stacji; przy większej zmianie taniej ocenić wszystko od nowa.
     const LIMIT: usize = 1000;
 
-    /// Czy zmiana mogła dotyczyć spotu z kraju `dxcc` i stacji `station` ([`station_key`]).
+    /// Czy zmiana mogła dotyczyć spotu z kraju `dxcc` i stacji `station` ([`qso_station_key`]).
     #[must_use]
     pub fn affects(&self, dxcc: Option<u32>, station: Option<u64>) -> bool {
         dxcc.is_some_and(|d| self.entities.contains(&d))
@@ -34,8 +34,7 @@ impl Touched {
     fn add(&mut self, change: &QsoChange) {
         for q in change.before().into_iter().chain(change.after()) {
             self.entities.extend(q.dxcc);
-            self.stations
-                .insert(station_key(&q.callsign, &q.band, &q.mode));
+            self.stations.insert(qso_station_key(q));
         }
     }
 }

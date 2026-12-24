@@ -6,7 +6,8 @@
 //! Komentarz jest dzielony na słowa, więc `UP` w `GROUP` ani `CW` w `CWOPS` niczego nie
 //! oznaczają. Emisję bez podpowiedzi w komentarzu wyznacza segment planu pasma.
 
-use crate::core::bandplan::BandPlan;
+use crate::cluster::telnet::DxSpot;
+use crate::core::bandplan::{BandPlan, get_band_by_freq};
 
 /// Emisja stacji ze spotu.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,7 +47,15 @@ impl SpotMode {
             Self::Digital(_) => None,
         }
     }
+
+    /// Czy to emisja, którą ukrywa filtr FT8 listy klastra i oznacza [`DxSpot::is_ft8`].
+    pub fn is_ft8_family(&self) -> bool {
+        matches!(self, Self::Digital(mode) if FT8_FAMILY.contains(&mode.as_str()))
+    }
 }
+
+/// Emisje, które węzły i programy piszą też bez odstępu (`FT8/-10dB`).
+const FT8_FAMILY: [&str; 3] = ["FT8", "FT4", "JS8"];
 
 /// Kolory spotów na panoramie SDR (ARGB): nowe DXCC, nowe pasmo, nowa emisja,
 /// stacja zrobiona i pozostałe.
@@ -80,15 +89,18 @@ pub enum SpotCategory {
     Digital,
 }
 
-/// Kategoria spotu; w segmencie danych planu pasma spot jest cyfrowy, nawet gdy nie
-/// wiadomo, jaką emisją.
-pub fn spot_category(
-    comment: &str,
-    freq_hz: u64,
-    is_ft8: bool,
-    plan: &BandPlan,
-) -> Option<SpotCategory> {
-    match spot_mode(comment, freq_hz, is_ft8, plan) {
+/// Kategoria spotu z jego emisji ([`mode_of`]); w segmencie danych planu pasma spot jest
+/// cyfrowy, nawet gdy nie wiadomo, jaką emisją.
+pub fn category_of(spot: &DxSpot, plan: &BandPlan) -> Option<SpotCategory> {
+    category(
+        mode_of(spot, plan).as_ref(),
+        spot_freq_hz(spot.frequency_khz),
+        plan,
+    )
+}
+
+fn category(mode: Option<&SpotMode>, freq_hz: u64, plan: &BandPlan) -> Option<SpotCategory> {
+    match mode {
         Some(SpotMode::Cw) => Some(SpotCategory::Cw),
         Some(SpotMode::Ssb | SpotMode::Fm | SpotMode::Am) => Some(SpotCategory::Phone),
         Some(SpotMode::Digital(_)) => Some(SpotCategory::Digital),
@@ -105,6 +117,19 @@ fn words(comment: &str) -> Vec<String> {
         .collect()
 }
 
+/// Słowa jak w [`words`], każde z informacją, czy oddziela je od poprzedniego przecinek albo
+/// średnik.
+fn words_after_commas(comment: &str) -> Vec<(String, bool)> {
+    let mut list = Vec::new();
+    for (n, part) in comment.split([',', ';']).enumerate() {
+        let mut after_comma = n > 0;
+        for word in words(part) {
+            list.push((word, std::mem::take(&mut after_comma)));
+        }
+    }
+    list
+}
+
 fn mode_word(word: &str) -> Option<SpotMode> {
     Some(match word {
         "CW" => SpotMode::Cw,
@@ -112,19 +137,45 @@ fn mode_word(word: &str) -> Option<SpotMode> {
         "FM" => SpotMode::Fm,
         "AM" => SpotMode::Am,
         "FT8" | "FT4" | "RTTY" | "JS8" | "SSTV" | "Q65" | "JT65" | "FST4" | "MSK144" | "PSK31"
-        | "PSK63" | "OLIVIA" | "VARA" => SpotMode::Digital(word.to_string()),
+        | "PSK63" | "PSK125" | "OLIVIA" | "VARA" => SpotMode::Digital(word.to_string()),
+        // Zapis RTTY w DX Spider.
+        "RTT" => SpotMode::Digital("RTTY".to_string()),
         "PSK" | "BPSK" => SpotMode::Digital("PSK31".to_string()),
         _ => return None,
     })
 }
 
-/// Emisja spotu: najpierw słowo w komentarzu, potem segment planu pasma.
-pub fn spot_mode(comment: &str, freq_hz: u64, is_ft8: bool, plan: &BandPlan) -> Option<SpotMode> {
-    if is_ft8 {
-        return Some(SpotMode::Digital("FT8".to_string()));
-    }
+/// Emisja podana w komentarzu: pierwsze słowo z emisją, a bez niego FT8, FT4 albo JS8 wewnątrz
+/// innego słowa.
+pub fn comment_mode(comment: &str) -> Option<SpotMode> {
     if let Some(mode) = words(comment).iter().find_map(|w| mode_word(w)) {
         return Some(mode);
+    }
+    let upper = comment.to_ascii_uppercase();
+    let inside = FT8_FAMILY
+        .iter()
+        .filter_map(|mode| Some((upper.find(mode)?, mode)));
+    let (_, mode) = inside.min()?;
+    Some(SpotMode::Digital((*mode).to_string()))
+}
+
+/// Emisja spotu z listy: z najświeższego zgłoszenia, które podało ją jawnie
+/// ([`crate::cluster::aggregator::SpotOrigin::mode`]), a dopiero potem z [`spot_mode`].
+pub fn mode_of(spot: &DxSpot, plan: &BandPlan) -> Option<SpotMode> {
+    if let Some(reported) = &spot.origin.mode {
+        return Some(reported.mode.clone());
+    }
+    let freq_hz = spot_freq_hz(spot.frequency_khz);
+    spot_mode(&spot.comment, freq_hz, spot.is_ft8, plan)
+}
+
+/// Emisja zgłoszenia: najpierw słowo w komentarzu, potem znacznik FT8 i segment planu pasma.
+pub fn spot_mode(comment: &str, freq_hz: u64, is_ft8: bool, plan: &BandPlan) -> Option<SpotMode> {
+    if let Some(mode) = comment_mode(comment) {
+        return Some(mode);
+    }
+    if is_ft8 {
+        return Some(SpotMode::Digital("FT8".to_string()));
     }
     // Segment danych nie mówi, która to emisja cyfrowa — wtedy emisja pozostaje nieznana.
     match plan.suggested_mode(freq_hz)? {
@@ -140,7 +191,7 @@ pub fn spot_mode(comment: &str, freq_hz: u64, is_ft8: bool, plan: &BandPlan) -> 
 pub enum SplitHint {
     /// Częstotliwość nadawania podana w komentarzu (Hz).
     Tx(u64),
-    /// Samo `UP` bez wartości — operator musi ustawić nadawanie sam.
+    /// `UP` bez wartości albo z wartością poza pasmem — operator musi ustawić nadawanie sam.
     UpUnspecified,
 }
 
@@ -174,20 +225,25 @@ fn qsx_hz(value: &str, dx_hz: u64) -> Option<u64> {
             .map(|b| b + number)
             .min_by(|a, b| (a - dx_khz).abs().total_cmp(&(b - dx_khz).abs()))?
     };
-    // Split poza pasmem stacji DX to błąd odczytu, nie wskazówka.
-    let tx_hz = (tx_khz * 1000.0).round() as u64;
-    let same_band = crate::core::bandplan::get_band_by_freq(tx_hz).map(|b| b.name)
-        == crate::core::bandplan::get_band_by_freq(dx_hz).map(|b| b.name);
+    in_band_of(dx_hz, tx_khz * 1000.0)
+}
+
+/// Częstotliwość nadawania `tx_hz`, jeśli leży w tym samym paśmie co stacja DX: split poza
+/// pasmem to błąd odczytu, nie wskazówka. Stacja spoza pasm nie ma splitu.
+fn in_band_of(dx_hz: u64, tx_hz: f64) -> Option<u64> {
+    let tx_hz = tx_hz.round() as u64;
+    let same_band = get_band_by_freq(tx_hz)?.name == get_band_by_freq(dx_hz)?.name;
     same_band.then_some(tx_hz)
 }
 
 /// Odczytuje split z komentarza: `UP 2`, `UP2`, `UP 5-10`, `DWN 3`, `DOWN 1`, `QSX 14025`.
+/// Liczba po przecinku albo średniku (`UP, 59`) to raport, a nie odstęp.
 pub fn split_hint(comment: &str, dx_hz: u64) -> Option<SplitHint> {
-    let words = words(comment);
-    for (i, word) in words.iter().enumerate() {
-        let next = words.get(i + 1).map(String::as_str);
+    let words = words_after_commas(comment);
+    for (i, (word, _)) in words.iter().enumerate() {
+        let next = words.get(i + 1);
         if word == "QSX" {
-            if let Some(tx) = next.and_then(|v| qsx_hz(v, dx_hz)) {
+            if let Some(tx) = next.and_then(|(v, _)| qsx_hz(v, dx_hz)) {
                 return Some(SplitHint::Tx(tx));
             }
             continue;
@@ -204,7 +260,8 @@ pub fn split_hint(comment: &str, dx_hz: u64) -> Option<SplitHint> {
             continue;
         };
         let offset = if inline.is_empty() {
-            next.and_then(first_of_range)
+            let next = next.filter(|(_, after_comma)| !after_comma);
+            next.and_then(|(v, _)| first_of_range(v))
         } else {
             match first_of_range(inline) {
                 Some(v) => Some(v),
@@ -218,9 +275,10 @@ pub fn split_hint(comment: &str, dx_hz: u64) -> Option<SplitHint> {
             }
             continue;
         };
-        let tx = dx_hz as f64 + direction * offset * 1000.0;
-        if tx > 0.0 {
-            return Some(SplitHint::Tx(tx.round() as u64));
+        match in_band_of(dx_hz, dx_hz as f64 + direction * offset * 1000.0) {
+            Some(tx) => return Some(SplitHint::Tx(tx)),
+            None if direction > 0.0 => return Some(SplitHint::UpUnspecified),
+            None => {}
         }
     }
     None
@@ -282,6 +340,13 @@ mod tests {
 
     #[test]
     fn categories_for_the_spot_filter() {
+        let spot_category = |comment: &str, freq_hz: u64, is_ft8: bool, plan: &BandPlan| {
+            category(
+                spot_mode(comment, freq_hz, is_ft8, plan).as_ref(),
+                freq_hz,
+                plan,
+            )
+        };
         assert_eq!(
             spot_category("UP 2", 14_025_000, false, BandPlan::iaru_region1()),
             Some(SpotCategory::Cw)
@@ -326,6 +391,54 @@ mod tests {
             split_hint("TNX QSO, UP!", dx),
             Some(SplitHint::UpUnspecified)
         );
+    }
+
+    /// `A-MED-03`: nadawanie w paśmie stacji DX, jak przy `QSX`; liczba po przecinku albo średniku
+    /// to raport, a nie odstęp.
+    #[test]
+    fn v160_1d1_a_med_03_a_split_stays_in_the_band_of_the_station() {
+        let up = Some(SplitHint::UpUnspecified);
+        let tx = |hz| Some(SplitHint::Tx(hz));
+        for (comment, dx, expected) in [
+            ("UP 10", 14_345_000, up),
+            ("UP10", 14_345_000, up),
+            ("UP 5", 14_345_000, tx(14_350_000)),
+            ("DOWN 10", 14_005_000, None),
+            ("DWN 5", 14_005_000, tx(14_000_000)),
+            ("UP 5", 13_900_000, up),
+            ("DOWN 5", 13_900_000, None),
+            ("QSX 13910", 13_900_000, None),
+            ("UP, 59", 14_025_000, up),
+            ("UP; 59", 14_025_000, up),
+            ("up , 599 tu", 14_025_000, up),
+            ("DOWN, 59", 14_025_000, None),
+            ("UP 2, 599", 14_025_000, tx(14_027_000)),
+            ("UP2, 599", 14_025_000, tx(14_027_000)),
+            ("UP 5-10", 14_195_000, tx(14_200_000)),
+            ("UP 1.5", 14_025_000, tx(14_026_500)),
+            ("QSX 14030", 14_025_000, tx(14_030_000)),
+        ] {
+            assert_eq!(split_hint(comment, dx), expected, "{comment} at {dx}");
+        }
+    }
+
+    /// `A-LOW-01` i `A-MED-01`: `RTT` to RTTY, `PSK125` jest emisją, a słowo emisji ma
+    /// pierwszeństwo przed znacznikiem FT8.
+    #[test]
+    fn v160_1d1_a_low_01_every_mode_word_is_recognised() {
+        for (comment, is_ft8, expected) in [
+            ("RTT 17dB Q:9*", false, "RTTY"),
+            ("PSK125 -3 dB", false, "PSK125"),
+            ("FT4 -10 dB", true, "FT4"),
+            ("JS8", true, "JS8"),
+            ("CW, no FT8", true, "CW"),
+            ("FT4/-10dB", true, "FT4"),
+            ("", true, "FT8"),
+        ] {
+            let mode = spot_mode(comment, 14_080_000, is_ft8, BandPlan::iaru_region1());
+            let name = mode.as_ref().map(SpotMode::log_mode);
+            assert_eq!(name, Some(expected), "{comment}");
+        }
     }
 
     #[test]

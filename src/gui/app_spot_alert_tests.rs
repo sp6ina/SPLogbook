@@ -243,7 +243,7 @@ fn v160_1d_after_a_journal_change_the_alert_uses_the_new_journal() {
     assert_eq!(alerted(&mut app), ["DL8XX"], "new in this journal");
 }
 
-fn wsjtx_app(app: &mut SpLogApp) -> tokio::sync::mpsc::UnboundedReceiver<WsjtxOutgoing> {
+pub(super) fn wsjtx_app(app: &mut SpLogApp) -> tokio::sync::mpsc::UnboundedReceiver<WsjtxOutgoing> {
     app.poll_wsjtx();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     app.digital.wsjtx.out = Some(tx);

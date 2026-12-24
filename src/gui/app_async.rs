@@ -341,8 +341,7 @@ impl SpLogApp {
                 RigServerCommand::SetPtt(_) => {}
                 RigServerCommand::SetVfo(vfo) => self.cat.rig_state.vfo = vfo,
                 RigServerCommand::SetSplit { enabled, tx_vfo } => {
-                    self.cat.vfo_split = enabled;
-                    self.cat.rig_state.split_enabled = enabled;
+                    self.cat.set_known_split(enabled);
                     self.cat.rig_state.tx_vfo = tx_vfo;
                 }
                 RigServerCommand::SetRit(rit) => self.cat.rig_state.rit_hz = rit,

@@ -12,7 +12,7 @@
 use super::LogDatabase;
 use crate::core::awards::Counters;
 use crate::core::log_index::CANCEL_CHECK_ROWS;
-use crate::core::spot_need::{NeedSnapshot, WorkedStations, station_key};
+use crate::core::spot_need::{NeedSnapshot, StationKeys, WorkedStations};
 use rusqlite::{Result, Row, params};
 
 /// Dyplom DXCC w `agg_journal_slot` (encja = numer DXCC jako tekst).
@@ -39,9 +39,9 @@ pub const NEEDED_SLOTS_SQL: &str = "SELECT entity, band, mode, SUM(worked), SUM(
      SUM(conf_lotw), SUM(conf_eqsl) FROM agg_journal_slot WHERE journal_id = ?1 AND award = ?2 \
      AND entity <> '0' GROUP BY entity, band, mode";
 
-/// Ocena spotów: znak, pasmo i emisja każdego QSO dziennika.
+/// Ocena spotów: znak, pasmo, emisja i `SUBMODE` każdego QSO dziennika.
 pub const NEEDED_STATIONS_SQL: &str =
-    "SELECT callsign, band, mode FROM qso_records WHERE journal_id = ?1";
+    "SELECT callsign, band, mode, submode FROM qso_records WHERE journal_id = ?1";
 
 /// Liczniki kraju na paśmie i emisji (wielkimi literami), ze wszystkich lat.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,18 +114,22 @@ impl LogDatabase {
         Ok(slots)
     }
 
-    /// Znak, pasmo i emisja każdego QSO dziennika, bez gromadzenia ich w pamięci. `visit`
-    /// zwraca `false`, żeby przerwać.
+    /// Znak, pasmo, emisja i `SUBMODE` (bez wartości: pusty) każdego QSO dziennika, bez
+    /// gromadzenia ich w pamięci. `visit` zwraca `false`, żeby przerwać.
     fn for_each_station(
         &self,
         journal_id: &str,
-        mut visit: impl FnMut(&str, &str, &str) -> bool,
+        mut visit: impl FnMut(&str, &str, &str, &str) -> bool,
     ) -> Result<()> {
         let mut stmt = self.conn.prepare_cached(NEEDED_STATIONS_SQL)?;
         let mut rows = stmt.query(params![journal_id])?;
         while let Some(r) = rows.next()? {
             let text = |column| r.get_ref(column)?.as_str().map_err(rusqlite::Error::from);
-            if !visit(text(0)?, text(1)?, text(2)?) {
+            let submode = r
+                .get_ref(3)?
+                .as_str_or_null()
+                .map_err(rusqlite::Error::from)?;
+            if !visit(text(0)?, text(1)?, text(2)?, submode.unwrap_or_default()) {
                 break;
             }
         }
@@ -142,10 +146,10 @@ impl LogDatabase {
         self.read_snapshot(|db| {
             let seq = db.history_seq()?;
             let slots = db.needed_slots(journal_id)?;
-            let mut keys = Vec::new();
+            let mut keys = StationKeys::default();
             let mut stopped = false;
-            db.for_each_station(journal_id, |call, band, mode| {
-                keys.push(station_key(call, band, mode));
+            db.for_each_station(journal_id, |call, band, mode, submode| {
+                keys.push(call, band, mode, submode);
                 stopped = keys.len().is_multiple_of(CANCEL_CHECK_ROWS) && cancelled();
                 !stopped
             })?;

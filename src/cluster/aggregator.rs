@@ -33,6 +33,7 @@
 //!   [`SPOT_FREQ_KHZ_RANGE`]; pola tekstowe tracą sekwencje ANSI i znaki sterujące.
 
 use crate::cluster::rbn::RbnInfo;
+use crate::cluster::spot_info::{SpotMode, comment_mode};
 use crate::cluster::telnet::DxSpot;
 
 /// Twardy górny limit liczby spotów niezależnie od ustawień (górna granica ustawień).
@@ -179,7 +180,7 @@ impl SpotSources {
 
 /// Zgłaszający jednego wpisu: odciski par (źródło, zgłaszający), najwyżej
 /// [`MAX_TRACKED_REPORTERS`] (stała tablica na stercie, przydzielana przy pierwszym
-/// odcisku — `DxSpot` w zdarzeniu `ClusterEvent::Spot` rośnie tylko o 16 B).
+/// odcisku — `DxSpot` w zdarzeniu `ClusterEvent::Spot` rośnie tylko o 8 B).
 ///
 /// Odcisk to 32-bitowy FNV-1a z identyfikatora źródła i znaku zgłaszającego po normalizacji
 /// (trim + wielkie litery), więc stan jest deterministyczny. Po zapełnieniu tablicy nowa
@@ -187,20 +188,20 @@ impl SpotSources {
 /// różnych zgłaszających w jednym oknie powrót zapomnianej pary może zostać policzony
 /// ponownie, a kolizja odcisków może co najwyżej nie policzyć jednego zgłoszenia.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct SpotReporters {
-    fingerprints: Option<Box<[u32; MAX_TRACKED_REPORTERS]>>,
-    len: u8,
-    next: u8,
+pub struct SpotReporters(Option<Box<ReporterRing>>);
+
+/// Pierścień odcisków [`SpotReporters`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReporterRing {
+    fingerprints: [u32; MAX_TRACKED_REPORTERS],
+    len: usize,
+    next: usize,
 }
 
 impl SpotReporters {
     /// Pusty zbiór (bez przydziału pamięci).
     pub const fn new() -> Self {
-        Self {
-            fingerprints: None,
-            len: 0,
-            next: 0,
-        }
+        Self(None)
     }
 
     /// Odcisk pary (źródło, zgłaszający).
@@ -219,8 +220,8 @@ impl SpotReporters {
 
     /// Zapamiętane odciski.
     pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
-        let known: &[u32] = match &self.fingerprints {
-            Some(slots) => &slots[..usize::from(self.len)],
+        let known: &[u32] = match &self.0 {
+            Some(ring) => &ring.fingerprints[..ring.len],
             None => &[],
         };
         known.iter().copied()
@@ -231,12 +232,12 @@ impl SpotReporters {
     }
 
     /// Liczba zapamiętanych par (najwyżej [`MAX_TRACKED_REPORTERS`]).
-    pub const fn len(&self) -> usize {
-        self.len as usize
+    pub fn len(&self) -> usize {
+        self.0.as_ref().map_or(0, |ring| ring.len)
     }
 
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// Dodaje odcisk; zwraca `true`, gdy para jest nowa w tym wpisie.
@@ -244,18 +245,16 @@ impl SpotReporters {
         if self.contains(fingerprint) {
             return false;
         }
-        let len = self.len();
-        let slots = self
-            .fingerprints
-            .get_or_insert_with(|| Box::new([0; MAX_TRACKED_REPORTERS]));
-        if len < MAX_TRACKED_REPORTERS {
-            slots[len] = fingerprint;
-            self.len += 1;
-        } else {
-            let next = usize::from(self.next);
-            slots[next] = fingerprint;
-            self.next = u8::try_from((next + 1) % MAX_TRACKED_REPORTERS).unwrap_or(0);
-        }
+        let ring = self.0.get_or_insert_with(|| {
+            Box::new(ReporterRing {
+                fingerprints: [0; MAX_TRACKED_REPORTERS],
+                len: 0,
+                next: 0,
+            })
+        });
+        ring.fingerprints[ring.next] = fingerprint;
+        ring.next = (ring.next + 1) % MAX_TRACKED_REPORTERS;
+        ring.len = MAX_TRACKED_REPORTERS.min(ring.len + 1);
         true
     }
 }
@@ -267,6 +266,14 @@ pub struct HumanReport {
     pub at: i64,
     /// Czy komentarz wpisu napisał człowiek (`false`: pusty albo ze zgłoszenia automatycznego).
     pub has_comment: bool,
+}
+
+/// Emisja podana jawnie w zgłoszeniu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportedMode {
+    /// Czas UTC (s) zgłoszenia.
+    pub at: i64,
+    pub mode: SpotMode,
 }
 
 /// Pochodzenie spotu: źródło ostatniego zgłoszenia i informacja o scaleniu.
@@ -286,6 +293,9 @@ pub struct SpotOrigin {
     /// Człowiek, od którego pochodzi zgłaszający wpisu; `None`, gdy to zgłoszenie
     /// automatyczne. Na stercie, żeby `DxSpot` w `ClusterEvent::Spot` nie urósł.
     pub human: Option<Box<HumanReport>>,
+    /// Emisja z najświeższego zgłoszenia, które podało ją jawnie. Komentarz wpisu może pochodzić
+    /// ze starszego zgłoszenia człowieka, więc sam nie wystarcza.
+    pub mode: Option<Box<ReportedMode>>,
     /// Wiersz historii `sh/dx`, o którą program prosi węzeł po połączeniu: stary spot z nowym
     /// czasem odbioru.
     pub history: bool,
@@ -301,6 +311,7 @@ impl SpotOrigin {
             first_seen: 0,
             reporters: SpotReporters::new(),
             human: None,
+            mode: None,
             history: false,
         }
     }
@@ -549,11 +560,18 @@ impl SpotAggregator {
                     has_comment: !spot.comment.is_empty(),
                 })
             }),
+            mode: comment_mode(&spot.comment).map(|mode| {
+                Box::new(ReportedMode {
+                    at: spot.received_at,
+                    mode,
+                })
+            }),
             ..SpotOrigin::new(source)
         };
         spot.origin
             .reporters
             .insert(SpotReporters::fingerprint(source, &spot.spotter));
+        follow_mode(&mut spot);
 
         let key = SpotKey::of(&spot);
         let previous = self.spots.iter().position(|old| {
@@ -661,6 +679,13 @@ fn counts_towards_cap(spot: &DxSpot) -> bool {
     spot.origin.source != SpotSource::Rbn || spot.is_skimmer
 }
 
+/// Znacznik FT8 zgodny z jawną emisją wpisu; bez niej zostaje znacznik ze źródła.
+fn follow_mode(spot: &mut DxSpot) {
+    if let Some(reported) = &spot.origin.mode {
+        spot.is_ft8 = reported.mode.is_ft8_family();
+    }
+}
+
 /// Wybiera komentarz i zgłaszającego scalonego wpisu (wynik w `fresh`). Między ludźmi i między
 /// zgłoszeniami automatycznymi wygrywa świeższy, a pusty komentarz nie kasuje niepustego.
 /// Komentarza człowieka (np. `UP 2`) zgłoszenie automatyczne nie zastępuje przez
@@ -710,7 +735,8 @@ fn merge_text(fresh: &mut DxSpot, stale: &mut DxSpot) {
 
 /// Scala zgłoszenie `new` z wpisem `old` tej samej stacji. Świeższe zgłoszenie wyznacza
 /// czas, częstotliwość i źródło, a zwykle też zgłaszającego ([`merge_text`]); nic, czego
-/// nie ma drugie zgłoszenie, nie ginie (komentarz, program POTA/SOTA, współrzędne, potwierdzenie człowieka, FT8).
+/// nie ma drugie zgłoszenie, nie ginie (komentarz, program POTA/SOTA, współrzędne, potwierdzenie
+/// człowieka). Emisję podaje najświeższe zgłoszenie, które ją zna ([`SpotOrigin::mode`]).
 /// Liczba zgłoszeń rośnie tylko o pary (źródło, zgłaszający) nowe dla tego wpisu, a dane
 /// skimmerów zachowują najlepszy SNR ([`RbnInfo::merge`]).
 fn merge(mut old: DxSpot, mut new: DxSpot) -> DxSpot {
@@ -739,6 +765,10 @@ fn merge(mut old: DxSpot, mut new: DxSpot) -> DxSpot {
     };
     let is_skimmer = old.is_skimmer && new.is_skimmer;
     let is_ft8 = old.is_ft8 || new.is_ft8;
+    let mode = match (old.origin.mode.take(), new.origin.mode.take()) {
+        (Some(known), Some(heard)) if known.at > heard.at => Some(known),
+        (known, heard) => heard.or(known),
+    };
     let (mut fresh, mut stale) = if new_is_fresher {
         (new, old)
     } else {
@@ -754,6 +784,8 @@ fn merge(mut old: DxSpot, mut new: DxSpot) -> DxSpot {
     fresh.rbn = rbn;
     fresh.is_skimmer = is_skimmer;
     fresh.is_ft8 = is_ft8;
+    fresh.origin.mode = mode;
+    follow_mode(&mut fresh);
     fresh.origin.sources = sources;
     fresh.origin.reports = reports;
     fresh.origin.reporters = reporters;

@@ -295,3 +295,62 @@ async fn v160_every_view_replaces_the_references_of_the_previous_station() {
     }
     assert_eq!(left, Vec::<String>::new());
 }
+
+/// `A-LOW-04`: do odczytu z radia program zna częstotliwość nadawania ze spotu (VFO B i znacznik
+/// na panoramie), a po wyłączeniu splitu, każdą drogą, już jej nie pokazuje.
+#[tokio::test]
+async fn v160_1d1_a_low_04_the_local_state_knows_the_split_frequency() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _log) = tuning_app(dir.path()).await;
+    let split = |app: &SpLogApp| {
+        let state = &app.cat.rig_state;
+        (
+            state.split_enabled,
+            app.cat.vfo_split,
+            state.tx_frequency_hz,
+        )
+    };
+    let on = s9_spot("DL9XX", 14_025.0, "CW UP 5");
+    let next = s9_spot("DL9YY", 14_030.0, "CW");
+    app.cat.rig_state.tx_frequency_hz = Some(7_000_000);
+    app.tune_to_cluster_spot(&on);
+    assert_eq!(split(&app), (true, true, Some(14_030_000)));
+    app.tune_to_cluster_spot(&next);
+    assert_eq!(split(&app), (false, false, None), "the next station");
+    app.tune_to_cluster_spot(&on);
+    app.set_vfo_split(false);
+    assert_eq!(split(&app), (false, false, None), "the SPLIT button");
+    // Bez zmiany splitu w ustawieniach stan zostaje.
+    app.tune_to_cluster_spot(&on);
+    app.config.cluster_spots.tune_sets_split = false;
+    app.tune_to_cluster_spot(&next);
+    assert_eq!(split(&app), (true, true, Some(14_030_000)), "kept");
+}
+
+/// `A-MED-03`: split poza pasmem stacji DX i odstęp po przecinku nie przestawiają nadawania.
+#[tokio::test]
+async fn v160_1d1_a_med_03_a_split_outside_the_band_is_never_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, log) = tuning_app(dir.path()).await;
+    for (khz, comment, warned) in [
+        (14_345.0, "SSB UP 10", true),
+        (14_005.0, "CW DOWN 10", false),
+        (14_025.0, "CW UP, 59", true),
+        (13_900.0, "SSB UP 5", true),
+        (13_900.0, "SSB QSX 13910", false),
+    ] {
+        app.gui.chrome.toasts = ToastQueue::default();
+        app.tune_to_cluster_spot(&s9_spot("DL9XX", khz, comment));
+        let commands = sent(&app, &log).await;
+        let split = commands.iter().any(|c| {
+            c.starts_with("SetSplitFrequency") || c.starts_with("SetSplit { enabled: true")
+        });
+        assert!(
+            !split && !app.cat.rig_state.split_enabled,
+            "{comment}: {commands:?}"
+        );
+        let message = tr(key::CLUSTER_SPLIT_UNSPECIFIED, Language::En);
+        let mut toasts = app.gui.chrome.toasts.iter();
+        assert_eq!(toasts.any(|t| t.message == message), warned, "{comment}");
+    }
+}

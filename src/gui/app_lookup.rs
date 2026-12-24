@@ -476,12 +476,7 @@ impl SpLogApp {
             return;
         }
         let mode = if settings.tune_sets_mode {
-            spot_info::spot_mode(
-                &spot.comment,
-                freq_hz,
-                spot.is_ft8,
-                self.config.active_bandplan(),
-            )
+            self.spot_mode(spot)
         } else {
             None
         };
@@ -510,14 +505,11 @@ impl SpLogApp {
             self.cat.rig_state.passband_hz = passband_hz;
         }
         match split_request {
-            SplitRequest::On(_) => {
-                self.cat.rig_state.split_enabled = true;
-                self.cat.vfo_split = true;
+            SplitRequest::On(tx_hz) => {
+                self.cat.set_known_split(true);
+                self.cat.rig_state.tx_frequency_hz = Some(tx_hz);
             }
-            SplitRequest::Off => {
-                self.cat.rig_state.split_enabled = false;
-                self.cat.vfo_split = false;
-            }
+            SplitRequest::Off => self.cat.set_known_split(false),
             SplitRequest::Keep => {}
         }
         self.cat.runtime.tune(TuneRequest {

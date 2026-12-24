@@ -425,8 +425,7 @@ impl SpLogApp {
     }
 
     pub fn set_vfo_split(&mut self, enabled: bool) {
-        self.cat.vfo_split = enabled;
-        self.cat.rig_state.split_enabled = enabled;
+        self.cat.set_known_split(enabled);
         self.cat.runtime.set_split(enabled, "VFOB".to_string());
         let split_status = if enabled {
             tr(key::CAT_SPLIT_ENABLED_VFO_B, self.gui.appearance.language)

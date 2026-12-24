@@ -172,7 +172,7 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         && app.contest_entry_dupe().unwrap_or_else(|| {
             let entry = &app.entry;
             let mut past = entry.past_qsos_for_active_call.iter();
-            past.any(|q| q.band == entry.band && q.mode == entry.mode)
+            past.any(|q| entry.is_same_slot(q))
         });
 
     // Znak korespondenta & natychmiastowe wykrywanie duplikatów
@@ -902,8 +902,7 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                     .spacing([12.0, 4.0])
                     .show(ui, |ui| {
                         for prev in &app.entry.past_qsos_for_active_call {
-                            let is_dupe =
-                                prev.band == app.entry.band && prev.mode == app.entry.mode;
+                            let is_dupe = app.entry.is_same_slot(prev);
                             let color = if is_dupe {
                                 palette.dupe
                             } else {

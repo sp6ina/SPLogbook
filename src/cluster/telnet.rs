@@ -500,12 +500,11 @@ pub fn parse_dx_spot(line: &str) -> Option<DxSpot> {
     let is_ft8 = comment_upper.contains("FT8")
         || comment_upper.contains("FT4")
         || comment_upper.contains("JS8");
-    let is_skimmer =
-        spotter.contains("-#") || comment_upper.contains("BPS") || comment_upper.contains("WPM");
 
-    // Sufiks `-#` to pewny znacznik skimmera RBN; `WPM`/`BPS` w komentarzu tylko flaga.
+    // Skimmer poznaje się po sufiksie `-#`; prędkość w komentarzu może podać też człowiek.
     let rbn = crate::cluster::rbn::RbnInfo::from_spot(&spotter, &comment).map(Box::new);
-    let source = if rbn.is_some() {
+    let is_skimmer = rbn.is_some();
+    let source = if is_skimmer {
         crate::cluster::aggregator::SpotSource::Rbn
     } else {
         crate::cluster::aggregator::SpotSource::Telnet
@@ -578,8 +577,8 @@ mod tests {
         assert_eq!(spot.band, "15m");
     }
 
-    /// `v1.6.0` `1B`: sufiks `-#` zgłaszającego to pewny znacznik skimmera RBN; samo `WPM`
-    /// w komentarzu zostaje spotem klastra z flagą skimmera (jak dotąd).
+    /// `v1.6.0` `1B`: sufiks `-#` zgłaszającego to pewny znacznik skimmera RBN. Człowiek, który
+    /// podał prędkość (`WPM`, `BPS`), zostaje człowiekiem (`A-LOW-02`).
     #[test]
     fn v160_a_skimmer_suffix_marks_the_rbn_source() {
         use crate::cluster::aggregator::SpotSource;
@@ -597,7 +596,12 @@ mod tests {
             (
                 "DX de W0TST: 14025.1 K0TST CW 25 dB 22 WPM CQ 1415Z",
                 SpotSource::Telnet,
-                true,
+                false,
+            ),
+            (
+                "DX de W0TST: 14085.1 K0TST RTTY 45 BPS 1415Z",
+                SpotSource::Telnet,
+                false,
             ),
             (
                 "DX de W0TST-2: 14025.1 K0TST tnx QSO 1415Z",
