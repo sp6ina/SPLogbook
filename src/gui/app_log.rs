@@ -119,7 +119,7 @@ impl SpLogApp {
     fn drop_log_index(&mut self) {
         self.log.index = None;
         self.cluster.needed.reset();
-        self.cluster.contest.reset();
+        self.cluster.contest.session.reset();
         self.log.index_stamp += 1;
         self.log.result = None;
         self.log.result_key = None;
@@ -309,7 +309,7 @@ impl SpLogApp {
             .is_none_or(|v| v.cancel_and_wait(LOG_WORKER_SWAP_TIMEOUT));
         // Liczniki „needed” ze starego pliku są nieważne; po zamianie wczyta je nowa klatka.
         let needed_idle = self.cluster.needed.stop(LOG_WORKER_SWAP_TIMEOUT);
-        let contest_idle = self.cluster.contest.stop(LOG_WORKER_SWAP_TIMEOUT);
+        let contest_idle = self.cluster.contest.session.stop(LOG_WORKER_SWAP_TIMEOUT);
         self.log.paused_steps |= self.log.pending_steps;
         self.log.pending_steps = 0;
         self.log.submitted = None;
@@ -356,7 +356,7 @@ impl SpLogApp {
             viewer.shutdown();
         }
         self.cluster.needed.stop(NEEDED_SHUTDOWN_TIMEOUT);
-        self.cluster.contest.stop(NEEDED_SHUTDOWN_TIMEOUT);
+        self.cluster.contest.session.stop(NEEDED_SHUTDOWN_TIMEOUT);
         self.log.pending_steps = 0;
     }
 
@@ -403,7 +403,7 @@ impl SpLogApp {
         }
         // Zapis bez delty: przyrostowe migawki go nie znają.
         self.cluster.needed.request_reload();
-        self.cluster.contest.request_reload();
+        self.cluster.contest.session.request_reload();
         self.log_view.bump_revision();
     }
 
@@ -422,7 +422,7 @@ impl SpLogApp {
         let mut scp_calls = Vec::new();
         for delta in pending {
             self.cluster.needed.push(&delta);
-            self.cluster.contest.push(&delta);
+            self.cluster.contest.session.push(&delta);
             if !delta.touches(&journal) {
                 continue;
             }

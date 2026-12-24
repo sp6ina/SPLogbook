@@ -132,6 +132,12 @@ impl<S: DeltaSnapshot> SnapshotState<S> {
         self.snapshot(key).map_or(0, |_| self.version)
     }
 
+    /// [`Self::version`] wczytanej migawki, jakikolwiek ma zakres.
+    #[must_use]
+    pub fn current_version(&self) -> u64 {
+        self.current().map_or(0, |_| self.version)
+    }
+
     /// Czy migawka zakresu jest gotowa i nic nie czeka na nałożenie ani wczytanie.
     #[must_use]
     pub fn is_settled(&self, key: &S::Key) -> bool {

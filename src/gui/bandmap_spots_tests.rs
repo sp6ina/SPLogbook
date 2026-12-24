@@ -4,6 +4,7 @@
 use super::*;
 use crate::cluster::aggregator::{SpotAggregator, SpotLimits, SpotOrigin};
 use crate::gui::bandmap::{Label, stack_labels};
+use crate::gui::state::SpotBadgeKind;
 use crate::gui::state::SpotBadgeKind::{NewBand, NewDxcc, NewMode, Standard, Worked};
 use crate::gui::theme::ThemePreset;
 

@@ -403,13 +403,14 @@ impl SpLogApp {
         );
     }
 
-    /// Odznaka spotu klastra: status z [`Self::spot_assessment`].
+    /// Odznaka spotu klastra: status do dyplomów z [`Self::spot_rating`], także w zawodach
+    /// (pluginy, `on_spot_badge`).
     pub fn cluster_spot_badge(&mut self, spot: &DxSpot) -> SpotBadgeKind {
-        SpotBadgeKind::from(self.spot_assessment(spot).need)
+        SpotBadgeKind::from(self.spot_rating(spot).assessment.need)
     }
 
     /// Nanosi spot z bieżącego pasma na panoramę SDR (TCI, FlexRadio), jeśli włączono to
-    /// w ustawieniach spotów. Kolor odpowiada odznace spotu.
+    /// w ustawieniach spotów. Kolor odpowiada statusowi spotu, w zawodach — statusowi zawodów.
     pub fn show_spot_on_sdr(&mut self, spot: &DxSpot) {
         let settings = &self.config.cluster_spots;
         if !settings.show_on_sdr || spot.band != self.entry.band {
@@ -425,7 +426,7 @@ impl SpLogApp {
             _ => None,
         };
         let mode = self.spot_mode(spot).map(|m| m.log_mode().to_string());
-        let color_argb = self.cluster_spot_badge(spot).sdr_color();
+        let color_argb = self.spot_rating(spot).mark().sdr_color();
         // Ograniczona kolejka (H-04): seria spotów z klastra nie opóźnia zwolnienia PTT;
         // nadmiar ponad pojemność kolejki jest pomijany.
         let _ = self

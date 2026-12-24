@@ -7,12 +7,12 @@
 use crate::cluster::telnet::DxSpot;
 use crate::core::bandmap_view::{BandSource, resolve_band};
 use crate::core::i18n::{Language, Msg, key, tr};
-use crate::core::spot_need::SpotAssessment;
 use crate::gui::app::SpLogApp;
 use crate::gui::bandmap::{BandmapAction, apply_bandmap_action, spot_hz};
-use crate::gui::spot_status::reason_lines;
-use crate::gui::state::spot_filter::StatusFilter;
-use crate::gui::state::{SpotBadgeKind, ToastSeverity};
+use crate::gui::contest_spot_view::status_lines;
+use crate::gui::state::ToastSeverity;
+use crate::gui::state::spot_filter::SpotFilter;
+use crate::gui::state::spot_mark::{SpotMark, SpotRating};
 use crate::gui::theme::contrast::contrast_ratio;
 use eframe::egui::Color32;
 
@@ -111,11 +111,7 @@ pub(crate) fn jump_target<'a>(
 }
 
 /// Podpowiedź spotu na panoramie: znak, częstotliwość, wiek, zgłaszający i powód.
-pub(crate) fn spot_tooltip(
-    app: &SpLogApp,
-    spot: &DxSpot,
-    assessment: SpotAssessment,
-) -> Vec<String> {
+pub(crate) fn spot_tooltip(app: &SpLogApp, spot: &DxSpot, rating: SpotRating) -> Vec<String> {
     let lang = app.gui.appearance.language;
     let now = jiff::Timestamp::now().as_second();
     let age = spot_age(spot, app.config.cluster_spots.max_age_secs(), now);
@@ -138,17 +134,17 @@ pub(crate) fn spot_tooltip(
         tr(key::CLUSTER_SPOTTER, lang),
         spot.spotter
     ));
-    lines.extend(reason_lines(app, spot, assessment));
+    lines.extend(status_lines(app, spot, rating));
     lines
 }
 
 /// Liczba spotów według statusu, np. „nowy kraj (ATNO): 2, nowe pasmo: 1”.
-pub(crate) fn status_summary(kinds: &[SpotBadgeKind], lang: Language) -> String {
-    SpotBadgeKind::ALL
-        .into_iter()
-        .filter_map(|kind| {
-            let count = kinds.iter().filter(|other| **other == kind).count();
-            (count > 0).then(|| format!("{}: {count}", kind.name(lang)))
+pub(crate) fn status_summary(marks: &[SpotMark], lang: Language) -> String {
+    SpotMark::all()
+        .filter_map(|mark| {
+            let same = |other: &&SpotMark| other.index() == mark.index();
+            let count = marks.iter().filter(same).count();
+            (count > 0).then(|| format!("{}: {count}", mark.name(lang)))
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -156,31 +152,33 @@ pub(crate) fn status_summary(kinds: &[SpotBadgeKind], lang: Language) -> String 
 
 impl SpLogApp {
     /// Filtr statusu panoramy: ten z listy klastra, chyba że operator wyłączył go na panoramie.
-    pub(crate) fn bandmap_status_filter(&self) -> StatusFilter {
+    pub(crate) fn bandmap_status_filter(&self) -> SpotFilter {
         if self.config.bandmap.ignore_status_filter {
-            StatusFilter::All
+            SpotFilter::NONE
         } else {
             self.active_status_filter()
         }
     }
 
     /// Skrót, paleta poleceń i przyciski panoramy: stroi do następnej albo poprzedniej
-    /// potrzebnej stacji na paśmie VFO. Droga jest ta sama co przycisku `QSY`
+    /// potrzebnej stacji na paśmie VFO, a w zawodach do mnożnika albo — zależnie od ustawienia —
+    /// każdej stacji do zrobienia. Droga jest ta sama co przycisku `QSY`
     /// ([`BandmapAction::TuneSpot`]); bez celu — komunikat, bez strojenia.
     pub(crate) fn jump_to_needed_spot(&mut self, direction: JumpDirection) {
         let vfo_hz = self.cat.rig_state.frequency_hz;
         let band = resolve_band(&BandSource::Auto, vfo_hz, &self.entry.band);
         self.refresh_spot_statuses();
         let filter = self.bandmap_status_filter();
+        let every_station = self.config.cluster_spots.contest_jump_all;
         let range = band.min_freq_hz..=band.max_freq_hz;
         let mut stations: Vec<(u64, &str)> = self
             .cluster
             .spots
             .iter()
             .zip(&self.cluster.statuses.list)
-            .filter(|(_, assessment)| {
-                let kind = SpotBadgeKind::from(assessment.need);
-                kind.is_needed() && filter.shows(kind)
+            .filter(|(_, rating)| {
+                let mark = rating.mark();
+                mark.is_jump_target(every_station) && filter.shows(mark)
             })
             .map(|(spot, _)| (spot_hz(spot), spot.dx_call.as_str()))
             .filter(|(hz, _)| range.contains(hz))
@@ -199,10 +197,16 @@ impl SpLogApp {
         }
         let lang = self.gui.appearance.language;
         let loaded = self.cluster.needed.snapshot(&self.active_journal.id);
-        let message = if loaded.is_some() {
-            Msg::new(key::BANDMAP_NO_NEEDED)
-                .arg("band", band.name)
-                .text(lang)
+        let in_contest = self.contest_spots().is_some();
+        let message = if in_contest || loaded.is_some() && !self.shows_contest_statuses() {
+            let text = if in_contest {
+                key::CONTEST_SPOTS_NONE_LEFT
+            } else {
+                key::BANDMAP_NO_NEEDED
+            };
+            Msg::new(text).arg("band", band.name).text(lang)
+        } else if self.shows_contest_statuses() {
+            tr(key::CONTEST_SPOTS_LOADING, lang).to_string()
         } else {
             tr(key::CLUSTER_WHY_LOADING, lang).to_string()
         };

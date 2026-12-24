@@ -167,12 +167,13 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     // nie może przy okazji wyczyścić formularza.
     let popup_open_at_start = egui::Popup::is_any_open(ui.ctx());
 
+    // W trwającej sesji zawodów duplikat wyznaczają reguły zawodów i QSO tej sesji.
     let is_dupe = !app.entry.callsign.is_empty()
-        && app
-            .entry
-            .past_qsos_for_active_call
-            .iter()
-            .any(|q| q.band == app.entry.band && q.mode == app.entry.mode);
+        && app.contest_entry_dupe().unwrap_or_else(|| {
+            let entry = &app.entry;
+            let mut past = entry.past_qsos_for_active_call.iter();
+            past.any(|q| q.band == entry.band && q.mode == entry.mode)
+        });
 
     // Znak korespondenta & natychmiastowe wykrywanie duplikatów
     ui.horizontal(|ui| {

@@ -697,73 +697,13 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             }
         });
 
+        crate::gui::contest_spot_view::render_available(app, ui);
+
         // DX Cluster / Bandmap wbudowany w okno kontestu: spot -> wpis jednym klikiem.
         egui::CollapsingHeader::new(tr(key::CONTEST_SPOT_LIST, lang))
             .default_open(false)
             .show(ui, |ui| {
-                let mut tune: Option<crate::cluster::telnet::DxSpot> = None;
-                egui::ScrollArea::vertical()
-                    .max_height(180.0)
-                    .show(ui, |ui| {
-                        egui::Grid::new("contest_spot_grid")
-                            .striped(true)
-                            .num_columns(5)
-                            .spacing([10.0, 3.0])
-                            .show(ui, |ui| {
-                                ui.label(egui::RichText::new(tr(key::CLUSTER_DX, lang)).strong());
-                                ui.label(egui::RichText::new(tr(key::CLUSTER_FREQ, lang)).strong());
-                                ui.label(egui::RichText::new(tr(key::QSO_BAND, lang)).strong());
-                                ui.label(
-                                    egui::RichText::new(tr(key::CLUSTER_COMMENT, lang)).strong(),
-                                );
-                                ui.label("");
-                                ui.end_row();
-
-                                for spot in &app.cluster.spots {
-                                    let worked =
-                                        app.is_worked_call(&spot.dx_call.to_ascii_uppercase());
-                                    let call_color = if worked {
-                                        palette.qsl_rcvd
-                                    } else {
-                                        palette.accent
-                                    };
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "{}{}",
-                                            spot.dx_call,
-                                            if worked { " ✓" } else { "" }
-                                        ))
-                                        .strong()
-                                        .color(call_color),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "{:.1} kHz",
-                                            spot.frequency_khz
-                                        ))
-                                        .monospace(),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(&spot.band).color(palette.warning),
-                                    );
-                                    ui.label(egui::RichText::new(&spot.comment).size(11.0).weak());
-                                    if ui
-                                        .button(
-                                            egui::RichText::new(tr(
-                                                key::CONTEST_SPOT_FILL_ENTRY,
-                                                lang,
-                                            ))
-                                            .color(palette.success),
-                                        )
-                                        .clicked()
-                                    {
-                                        tune = Some(spot.clone());
-                                    }
-                                    ui.end_row();
-                                }
-                            });
-                    });
-
+                let tune = crate::gui::contest_spot_view::render_spot_list(app, ui);
                 if tune.is_some() {
                     spot_fill_target = tune;
                 }

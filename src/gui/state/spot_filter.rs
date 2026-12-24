@@ -8,6 +8,8 @@
 //! ([`SpotBadgeKind::id`]). Nieznany zapis znaczy „wszystkie”.
 
 use super::SpotBadgeKind;
+use super::spot_mark::SpotMark;
+use crate::core::contest_spot::ContestNeed;
 use crate::core::i18n::{Language, key, tr};
 
 const CUSTOM_PREFIX: &str = "CUSTOM:";
@@ -129,9 +131,99 @@ impl StatusFilter {
     }
 }
 
+/// Które statusy zawodów pokazać (`UiStateConfig::cluster_contest`): `ALL`, `MULTS` albo
+/// `HIDE_DONE`. Nieznany zapis znaczy „wszystkie”.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContestFilter {
+    #[default]
+    All,
+    /// Mnożniki, także podwójne i możliwe.
+    Mults,
+    /// Bez duplikatów i stacji, które się nie liczą.
+    HideDone,
+}
+
+impl ContestFilter {
+    pub const ALL: [Self; 3] = [Self::All, Self::Mults, Self::HideDone];
+
+    /// Zapis w konfiguracji.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::All => "ALL",
+            Self::Mults => "MULTS",
+            Self::HideDone => "HIDE_DONE",
+        }
+    }
+
+    pub fn parse(text: &str) -> Self {
+        let named = |filter: &Self| filter.id() == text.trim();
+        Self::ALL.into_iter().find(named).unwrap_or_default()
+    }
+
+    pub fn name(self, lang: Language) -> &'static str {
+        tr(
+            match self {
+                Self::All => key::CLUSTER_FILTER_SOURCE_ALL,
+                Self::Mults => key::CONTEST_SPOTS_FILTER_MULTS,
+                Self::HideDone => key::CONTEST_SPOTS_FILTER_HIDE_DONE,
+            },
+            lang,
+        )
+    }
+
+    pub const fn shows(self, need: ContestNeed) -> bool {
+        match self {
+            Self::All => true,
+            Self::Mults => need.is_mult(),
+            Self::HideDone => need.is_workable(),
+        }
+    }
+}
+
+/// Filtr statusu obowiązujący teraz.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpotFilter {
+    Award(StatusFilter),
+    Contest(ContestFilter),
+}
+
+impl SpotFilter {
+    pub const NONE: Self = Self::Award(StatusFilter::All);
+
+    pub fn is_all(self) -> bool {
+        matches!(
+            self,
+            Self::Award(StatusFilter::All) | Self::Contest(ContestFilter::All)
+        )
+    }
+
+    pub fn shows(self, mark: SpotMark) -> bool {
+        match (self, mark) {
+            (Self::Award(filter), SpotMark::Award(kind)) => filter.shows(kind),
+            (Self::Contest(filter), SpotMark::Contest { need, .. }) => filter.shows(need),
+            _ => true,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v160_1c3_the_contest_filter_survives_the_configuration() {
+        for filter in ContestFilter::ALL {
+            assert_eq!(ContestFilter::parse(filter.id()), filter);
+        }
+        assert_eq!(ContestFilter::parse("?"), ContestFilter::All);
+        let shown = |filter: ContestFilter| ContestNeed::ALL.map(|need| filter.shows(need));
+        assert_eq!(shown(ContestFilter::All), [true; 6]);
+        let mults = [true, true, true, false, false, false];
+        assert_eq!(shown(ContestFilter::Mults), mults);
+        let hide_done = [true, true, true, true, false, false];
+        assert_eq!(shown(ContestFilter::HideDone), hide_done);
+    }
+
     use SpotBadgeKind::{NewBand, NewDxcc, NewMode, NewSlot, Standard, Unconfirmed, Worked};
 
     fn shown(filter: StatusFilter) -> Vec<SpotBadgeKind> {

@@ -8,9 +8,10 @@ use crate::core::i18n::{Key, Language, Msg, key, tr};
 use crate::core::spot_need::{NeedRules, SpotConfirmation};
 use crate::core::station::ClusterSpotSettings;
 use crate::gui::app::SpLogApp;
-use crate::gui::spot_status::{legend_text, reason_lines};
+use crate::gui::contest_spot_view::status_lines;
+use crate::gui::spot_status::legend_text;
 use crate::gui::state::SpotBadgeKind;
-use crate::gui::state::spot_filter::StatusFilter;
+use crate::gui::state::spot_filter::{ContestFilter, StatusFilter};
 use crate::gui::theme::ThemeExt;
 use eframe::egui;
 
@@ -603,7 +604,7 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     let cfg_hide_skimmers = app.config.cluster_hide_skimmers;
     // Filtr statusu wymaga oceny całej listy, więc jest liczona tylko wtedy, gdy coś ukrywa.
     let status_filter = app.active_status_filter();
-    if status_filter != StatusFilter::All {
+    if !status_filter.is_all() {
         app.refresh_spot_statuses();
     }
     let mut hidden_by_status = 0usize;
@@ -671,9 +672,9 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         }
 
         // Na końcu: licznik podaje tylko spoty, które przeszły pozostałe filtry.
-        if status_filter != StatusFilter::All
-            && let Some(assessment) = app.cluster.statuses.list.get(position)
-            && !status_filter.shows(assessment.need.into())
+        if !status_filter.is_all()
+            && let Some(rating) = app.cluster.statuses.list.get(position)
+            && !status_filter.shows(rating.mark())
         {
             hidden_by_status += 1;
             continue;
@@ -808,7 +809,15 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                     });
 
                                 ui.add_space(4.0);
-                                render_status_filter(ui, &mut app.cluster.filter_status, lang);
+                                if app.shows_contest_statuses() {
+                                    render_contest_filter(
+                                        ui,
+                                        &mut app.cluster.filter_contest,
+                                        lang,
+                                    );
+                                } else {
+                                    render_status_filter(ui, &mut app.cluster.filter_status, lang);
+                                }
 
                                 ui.add_space(6.0);
                                 ui.separator();
@@ -834,7 +843,13 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                     app.cluster.filter_band_selection = "ALL".to_string();
                                     app.cluster.filter_mode_selection = "ALL".to_string();
                                     app.cluster.filter_source = "ALL".to_string();
-                                    app.cluster.filter_status = StatusFilter::All.to_text();
+                                    // Filtr, którego teraz nie widać, zostaje bez zmian.
+                                    if app.shows_contest_statuses() {
+                                        app.cluster.filter_contest =
+                                            ContestFilter::All.id().to_string();
+                                    } else {
+                                        app.cluster.filter_status = StatusFilter::All.to_text();
+                                    }
                                     app.cluster.filter_pota_sota_only = false;
                                 }
 
@@ -842,8 +857,10 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                 egui::CollapsingHeader::new(tr(key::CLUSTER_SPOT_SETTINGS, lang))
                                     .id_salt("cluster_spot_settings")
                                     .show(ui, |ui| {
+                                        let in_contest = app.contest_spots().is_some();
                                         save_settings |= render_spot_settings(
                                             ui,
+                                            in_contest,
                                             &mut app.config.cluster_spots,
                                             app.cluster.award_last_error.as_ref(),
                                             lang,
@@ -906,8 +923,8 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                         else {
                                             continue;
                                         };
-                                        let assessment = app.spot_assessment(&spot);
-                                        let badge = SpotBadgeKind::from(assessment.need);
+                                        let rating = app.spot_rating(&spot);
+                                        let mark = rating.mark();
                                         let palette = ui.palette();
                                         // Dane skimmerów RBN w dymku każdej komórki wiersza
                                         // (składane dopiero przy najechaniu).
@@ -929,15 +946,18 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                         let call = egui::RichText::new(format!(
                                             "{}{}",
                                             spot.dx_call,
-                                            badge.suffix()
+                                            mark.suffix()
                                         ))
                                         .strong()
-                                        .color(badge.color(&palette));
-                                        if cells
-                                            .show(ui, 0, |ui| ui.button(call))
+                                        .color(mark.color(&palette));
+                                        let call = cells.show(ui, 0, |ui| ui.button(call));
+                                        let call = crate::gui::a11y::named_with(call, || {
+                                            format!("{}, {}", spot.dx_call, mark.name(lang))
+                                        });
+                                        if call
                                             .on_hover_ui(|ui| {
                                                 ui.label(tr(key::CLUSTER_TUNE_TOOLTIP, lang));
-                                                for line in reason_lines(app, &spot, assessment) {
+                                                for line in status_lines(app, &spot, rating) {
                                                     ui.label(line);
                                                 }
                                                 rbn_lines(ui);
@@ -1160,6 +1180,29 @@ fn render_status_filter(ui: &mut egui::Ui, saved: &mut String, lang: Language) {
     }
 }
 
+/// Wybór filtra statusu w trwających zawodach (`saved` — [`ContestFilter::id`]). Filtr do
+/// dyplomów czeka w tym czasie bez zmian.
+fn render_contest_filter(ui: &mut egui::Ui, saved: &mut String, lang: Language) {
+    let label = ui.label(
+        egui::RichText::new(tr(key::CLUSTER_FILTER_STATUS, lang))
+            .size(10.0)
+            .color(ui.palette().text_muted),
+    );
+    let current = ContestFilter::parse(saved);
+    let combo = egui::ComboBox::from_id_salt("sidebar_contest_status_combo")
+        .selected_text(current.name(lang))
+        .width(155.0)
+        .show_ui(ui, |ui| {
+            for option in ContestFilter::ALL {
+                let chosen = option == current;
+                if ui.selectable_label(chosen, option.name(lang)).clicked() {
+                    *saved = option.id().to_string();
+                }
+            }
+        });
+    crate::gui::a11y::link_label(&combo.response, &label);
+}
+
 /// Zasady oceny spotów: potwierdzenie, pokazywane statusy i liczone pasma. Zwraca `true`, gdy
 /// coś się zmieniło.
 fn render_need_rules(ui: &mut egui::Ui, rules: &mut NeedRules, lang: Language) -> bool {
@@ -1222,9 +1265,11 @@ fn render_need_rules(ui: &mut egui::Ui, rules: &mut NeedRules, lang: Language) -
     changed
 }
 
-/// Ustawienia spotów; zwraca `true`, gdy coś się zmieniło.
+/// Ustawienia spotów; zwraca `true`, gdy coś się zmieniło. `in_contest` — spoty pokazują teraz
+/// statusy zawodów.
 pub(crate) fn render_spot_settings(
     ui: &mut egui::Ui,
+    in_contest: bool,
     settings: &mut ClusterSpotSettings,
     award_error: Option<&(crate::cluster::award_spots::AwardProgram, String)>,
     lang: crate::core::i18n::Language,
@@ -1268,10 +1313,24 @@ pub(crate) fn render_spot_settings(
         .on_hover_text(tr(key::CLUSTER_ROTOR_FOLLOWS_HINT, lang))
         .changed();
     ui.label(
-        egui::RichText::new(legend_text(lang))
+        egui::RichText::new(legend_text(in_contest, lang))
             .size(10.0)
             .color(ui.palette().text_muted),
     );
+    changed |= ui
+        .checkbox(
+            &mut settings.contest_status,
+            tr(key::CONTEST_SPOTS_SHOW_STATUS, lang),
+        )
+        .on_hover_text(tr(key::CONTEST_SPOTS_SHOW_STATUS_HINT, lang))
+        .changed();
+    changed |= ui
+        .checkbox(
+            &mut settings.contest_jump_all,
+            tr(key::CONTEST_SPOTS_JUMP_ALL, lang),
+        )
+        .on_hover_text(tr(key::CONTEST_SPOTS_JUMP_ALL_HINT, lang))
+        .changed();
     ui.separator();
     changed |= render_need_rules(ui, &mut settings.need, lang);
     ui.separator();

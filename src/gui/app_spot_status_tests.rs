@@ -12,6 +12,7 @@ use crate::gui::state::SpotBadgeKind::{
     NewBand, NewDxcc, NewMode, NewSlot, Standard, Unconfirmed, Worked,
 };
 use crate::gui::state::spot_filter::{StatusFilter, StatusSet};
+use crate::gui::state::spot_mark::SpotMark;
 use std::fmt::Write as _;
 
 /// Kraje testowe: Polska, Niemcy, USA i Japonia.
@@ -78,7 +79,8 @@ pub(super) fn unloaded_app(dir: &std::path::Path) -> Box<SpLogApp> {
         .unwrap();
     let mut app = Box::new(file_backed_app(dir));
     app.paths.config_file_path = dir.join("station_config.json");
-    app.services.prefix_matcher = Arc::new(prefixes());
+    // Wspólne z zapisem QSO, który uzupełnia kraj i strefę.
+    app.services.prefix_matcher.replace_rules_from(prefixes());
     app.gui.appearance.language = Language::En;
     app
 }
@@ -188,13 +190,13 @@ fn v160_every_view_shows_the_same_status_of_a_spot() {
     app.refresh_spot_statuses();
     let spots = app.cluster.spots.to_vec();
     assert_eq!(app.cluster.statuses.list.len(), spots.len());
-    for ((spot, (call, .., expected)), assessment) in spots
+    for ((spot, (call, .., expected)), rating) in spots
         .iter()
         .zip(SPOTS)
         .zip(app.cluster.statuses.list.clone())
     {
-        assert_eq!(app.spot_assessment(spot), assessment, "{call}");
-        assert_eq!(SpotBadgeKind::from(assessment.need), expected, "{call}");
+        assert_eq!(app.spot_rating(spot), rating, "{call}");
+        assert_eq!(rating.mark(), SpotMark::Award(expected), "{call}");
         assert_eq!(app.cluster_spot_badge(spot), expected, "{call}");
     }
     assert_eq!(app.cluster.badge_cache.len(), spots.len(), "one cache");
@@ -240,7 +242,7 @@ fn assert_statuses_are_fresh(app: &mut SpLogApp, context: &str) {
         let mode = mode
             .as_ref()
             .map(crate::cluster::spot_info::SpotMode::log_mode);
-        let fresh = app.assess_spot(&spot.dx_call, &spot.band, mode).assessment;
+        let fresh = app.assess_spot(&spot.dx_call, &spot.band, mode).rating;
         assert_eq!(*cached, fresh, "{context}: {}", spot.dx_call);
     }
 }
@@ -286,7 +288,7 @@ fn v160_new_country_files_refresh_the_statuses() {
         .replace_rules_from(PrefixMatcher::empty());
     assert_statuses_are_fresh(&mut app, "no country files");
     let known = app.cluster.statuses.list.iter();
-    assert_eq!(known.filter(|a| a.reason.is_some()).count(), 0);
+    assert_eq!(known.filter(|r| r.assessment.reason.is_some()).count(), 0);
 }
 
 /// Po dowolnej serii zapisów, edycji, usunięć, wczytań i zmian zasad oceny z cache zgadzają się
@@ -345,7 +347,7 @@ fn v160_cached_statuses_stay_equal_to_a_fresh_assessment() {
 #[test]
 fn v160_the_legend_lists_every_mark_with_its_name() {
     for lang in Language::ALL {
-        let legend = crate::gui::spot_status::legend_text(lang);
+        let legend = crate::gui::spot_status::legend_text(false, lang);
         for kind in SpotBadgeKind::ALL {
             if kind == Standard {
                 assert!(!legend.contains(kind.name(lang)), "{lang:?}: {legend}");
@@ -361,6 +363,7 @@ fn v160_the_legend_lists_every_mark_with_its_name() {
         let shapes = s17g_frame(&ctx, &mut app, Vec::new(), &mut |a, ui| {
             crate::gui::cluster_panel::render_spot_settings(
                 ui,
+                false,
                 &mut a.config.cluster_spots,
                 None,
                 a.gui.appearance.language,
@@ -372,8 +375,8 @@ fn v160_the_legend_lists_every_mark_with_its_name() {
 
 fn reason(app: &mut SpLogApp, call: &str, khz: f64, mode: &str) -> Vec<String> {
     let spot = s9_spot(call, khz, mode);
-    let assessment = app.spot_assessment(&spot);
-    crate::gui::spot_status::reason_lines(app, &spot, assessment)
+    let rating = app.spot_rating(&spot);
+    crate::gui::contest_spot_view::status_lines(app, &spot, rating)
 }
 
 /// Powód rozpisany na kraj, pasmo, emisję i slot; nieznane nigdy nie jest „brakiem”.
@@ -664,6 +667,7 @@ fn v160_a11y_the_spot_rules_and_the_filter_are_named() {
         let lang = a.gui.appearance.language;
         crate::gui::cluster_panel::render_spot_settings(
             ui,
+            false,
             &mut a.config.cluster_spots,
             None,
             lang,

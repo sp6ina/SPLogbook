@@ -6,11 +6,14 @@ use crate::cluster::telnet::ClusterEvent;
 use crate::core::bandplan::BandPlan;
 use crate::core::i18n::{Language, key, tr};
 use crate::core::prefix::CountryZones;
-use crate::core::spot_need::{NeedRules, SpotAssessment, SpotNeed};
+use crate::core::spot_need::{NeedRules, SpotNeed};
 use crate::gui::state::contest_spots::ContestSpotState;
 use crate::gui::state::needed::NeededState;
+use crate::gui::state::spot_mark::SpotRating;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::mpsc::Receiver;
 
 /// Status spotu na liście i panoramie. Symbol, nazwa i kolor mają tu jedno źródło, wspólne dla
 /// tabeli klastra, legendy, podpowiedzi, filtra i panoramy.
@@ -155,12 +158,14 @@ impl SpotBadgeKind {
     }
 }
 
-/// Ocena spotu w cache z tym, od czego zależy: krajem i stacją (znak, pasmo i emisja).
-#[derive(Debug, Clone, Copy)]
+/// Ocena spotu w cache z tym, od czego zależy: krajem i stacją (znak, pasmo i emisja), a w
+/// zawodach także `ContestAssessment::depends_on`.
+#[derive(Debug, Clone)]
 pub struct CachedBadge {
-    pub assessment: SpotAssessment,
+    pub rating: SpotRating,
     pub dxcc: Option<u32>,
     pub station: Option<u64>,
+    pub contest_basis: Box<[u64]>,
 }
 
 /// Dane, z których policzono oceny w `badge_cache`. Po zmianie dziennika znikają z niego oceny
@@ -170,6 +175,8 @@ pub struct CachedBadge {
 pub struct BadgeBasis {
     /// Wersja migawki „needed” (`NeededState::version`).
     pub version: u64,
+    /// Wersja migawki sesji zawodów; `0` — bez statusów zawodów.
+    pub contest: u64,
     pub rules: NeedRules,
     /// Wersja plików krajów (`PrefixMatcher::rules_version`).
     pub countries: u64,
@@ -177,14 +184,41 @@ pub struct BadgeBasis {
     pub bandplan: Option<BandPlan>,
 }
 
+/// Ostatnia wymiana odebrana od stacji spod wskaźnika, czytana z dziennika w tle.
+#[derive(Debug, Default)]
+pub struct PreviousExchange {
+    /// Dziennik, jego rewizja i znak, których dotyczy.
+    pub key: Option<(String, u64, String)>,
+    pub pending: Option<Receiver<Option<ReceivedExchange>>>,
+    pub found: Option<ReceivedExchange>,
+}
+
+/// Odebrana wymiana i data QSO.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceivedExchange {
+    pub exchange: String,
+    pub date: String,
+}
+
 /// Oceny całej listy spotów, w jej kolejności.
 #[derive(Debug, Default)]
 pub struct SpotStatuses {
     /// Wersja listy spotów i `badge_epoch`, dla których policzono `list`.
     pub key: Option<(u64, u64)>,
-    pub list: Vec<SpotAssessment>,
+    pub list: Vec<SpotRating>,
     /// Ile razy policzono całą listę (testy i pomiar).
     pub rebuilds: u64,
+}
+
+/// Dane statusów zawodów na spotach.
+#[derive(Default)]
+pub struct ContestSpotData {
+    /// QSO bieżącej sesji zawodów.
+    pub session: ContestSpotState,
+    /// Strefy krajów i wersja plików krajów, z której pochodzą.
+    pub country_zones: (Option<u64>, Arc<CountryZones>),
+    /// Co stacja spod wskaźnika podała w poprzednich QSO (podpowiedź „możliwy mnożnik”).
+    pub previous_exchange: RefCell<PreviousExchange>,
 }
 
 pub struct ClusterState {
@@ -207,10 +241,8 @@ pub struct ClusterState {
     pub last_jump: Option<(u64, String)>,
     /// Migawka „needed” aktywnego dziennika do oceny spotów (`v1.6.0` #1, `1C.1`).
     pub needed: NeededState,
-    /// QSO bieżącej sesji zawodów do statusów spotów (`v1.6.0` #1, `1C.3`).
-    pub contest: ContestSpotState,
-    /// Strefy krajów i wersja plików krajów, z której pochodzą.
-    pub country_zones: (Option<u64>, Arc<CountryZones>),
+    /// Dane statusów zawodów (`v1.6.0` #1, `1C.3`).
+    pub contest: ContestSpotData,
     pub connected: bool,
     pub connecting: bool,
     pub status_text: String,
@@ -221,6 +253,9 @@ pub struct ClusterState {
     /// Filtr statusu w postaci zapisywanej w konfiguracji
     /// ([`crate::gui::state::spot_filter::StatusFilter`]).
     pub filter_status: String,
+    /// Filtr statusu w trwających zawodach
+    /// ([`crate::gui::state::spot_filter::ContestFilter`]).
+    pub filter_contest: String,
     pub filter_source: String,
     pub filter_pota_sota_only: bool,
     pub show_add_cluster_dialog: bool,
@@ -257,8 +292,7 @@ impl Default for ClusterState {
             statuses: SpotStatuses::default(),
             last_jump: None,
             needed: NeededState::default(),
-            contest: ContestSpotState::default(),
-            country_zones: (None, Arc::default()),
+            contest: ContestSpotData::default(),
             connected: false,
             connecting: false,
             status_text: String::new(),
@@ -267,6 +301,7 @@ impl Default for ClusterState {
             filter_band_selection: "ALL".to_string(),
             filter_mode_selection: "ALL".to_string(),
             filter_status: "ALL".to_string(),
+            filter_contest: "ALL".to_string(),
             filter_source: "ALL".to_string(),
             filter_pota_sota_only: false,
             show_add_cluster_dialog: false,

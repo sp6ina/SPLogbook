@@ -55,6 +55,12 @@ pub const SDR_COLOR_NEW_BAND: u32 = 0xFFFF_A500;
 pub const SDR_COLOR_NEW_MODE: u32 = 0xFF4A_A3FF;
 pub const SDR_COLOR_WORKED: u32 = 0xFF8C_8C8C;
 pub const SDR_COLOR_OTHER: u32 = 0xFFFF_FFFF;
+/// Kolory spotów na panoramie SDR w zawodach (ARGB). Duplikat i stacja, która się nie liczy,
+/// mają [`SDR_COLOR_WORKED`].
+pub const SDR_COLOR_DOUBLE_MULT: u32 = 0xFF34_C759;
+pub const SDR_COLOR_MULT: u32 = 0xFFFF_3B30;
+pub const SDR_COLOR_POSSIBLE_MULT: u32 = 0xFFFF_A500;
+pub const SDR_COLOR_NEW_QSO: u32 = 0xFF4A_A3FF;
 
 /// Częstotliwość spotu (kHz) w Hz.
 pub fn spot_freq_hz(frequency_khz: f64) -> u64 {

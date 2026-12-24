@@ -427,6 +427,8 @@ pub struct UiStateConfig {
     pub cluster_band: String,
     pub cluster_mode: String,
     pub cluster_status: String,
+    /// Filtr statusu spotów w trwających zawodach.
+    pub cluster_contest: String,
     pub cluster_source: String,
     pub cluster_pota_sota_only: bool,
     pub waterfall: WaterfallSettings,
@@ -445,6 +447,7 @@ impl Default for UiStateConfig {
             cluster_band: "ALL".to_string(),
             cluster_mode: "ALL".to_string(),
             cluster_status: "ALL".to_string(),
+            cluster_contest: "ALL".to_string(),
             cluster_source: "ALL".to_string(),
             cluster_pota_sota_only: false,
             waterfall: WaterfallSettings::default(),
@@ -932,6 +935,10 @@ pub struct ClusterSpotSettings {
     pub rbn_node_software: crate::cluster::skimmer_node::SkimmerCommandStyle,
     /// `v1.6.0` `1C.2`: co liczy się jako „potrzebne” w ocenie spotów.
     pub need: crate::core::spot_need::NeedRules,
+    /// `v1.6.0` `1C.3`: w trwającej sesji zawodów spoty pokazują status zawodów.
+    pub contest_status: bool,
+    /// Skok w zawodach także do stacji, które nie dają mnożnika.
+    pub contest_jump_all: bool,
 }
 
 impl Default for ClusterSpotSettings {
@@ -950,6 +957,8 @@ impl Default for ClusterSpotSettings {
             rbn_skimmer_spots: false,
             rbn_node_software: crate::cluster::skimmer_node::SkimmerCommandStyle::Auto,
             need: crate::core::spot_need::NeedRules::default(),
+            contest_status: true,
+            contest_jump_all: false,
         }
     }
 }

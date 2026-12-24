@@ -12,13 +12,18 @@ use crate::core::i18n::{Key, Language, Msg, key, tr};
 use crate::core::spot_need::{NeedReason, SpotAssessment, known_band};
 use crate::gui::app::SpLogApp;
 use crate::gui::state::SpotBadgeKind;
+use crate::gui::state::spot_mark::SpotMark;
 
-/// Legenda wszystkich statusów, które mają symbol.
-pub(crate) fn legend_text(lang: Language) -> String {
-    let items: Vec<String> = SpotBadgeKind::ALL
-        .into_iter()
-        .filter(|kind| !kind.symbol().is_empty())
-        .map(|kind| kind.label(lang))
+/// Legenda wszystkich statusów, które mają symbol: do dyplomów albo — `contest` — zawodów. W
+/// zawodach nowy kraj (ATNO) ma swój symbol obok statusu.
+pub(crate) fn legend_text(contest: bool, lang: Language) -> String {
+    let items: Vec<String> = SpotMark::all()
+        .filter(|mark| match mark {
+            SpotMark::Award(SpotBadgeKind::NewDxcc) => true,
+            SpotMark::Award(kind) => !contest && !kind.symbol().is_empty(),
+            SpotMark::Contest { .. } => contest,
+        })
+        .map(|mark| mark.label(lang))
         .collect();
     Msg::new(key::CLUSTER_BADGE_LEGEND)
         .arg("items", items.join(" · "))

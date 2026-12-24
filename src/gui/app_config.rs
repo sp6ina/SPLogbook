@@ -75,6 +75,7 @@ impl SpLogApp {
             cluster_band: self.cluster.filter_band_selection.clone(),
             cluster_mode: self.cluster.filter_mode_selection.clone(),
             cluster_status: self.cluster.filter_status.clone(),
+            cluster_contest: self.cluster.filter_contest.clone(),
             cluster_source: self.cluster.filter_source.clone(),
             cluster_pota_sota_only: self.cluster.filter_pota_sota_only,
             waterfall: self.gui.dialogs.waterfall_panel.settings(),
@@ -106,6 +107,7 @@ impl SpLogApp {
         self.cluster.filter_mode_selection =
             or_default(&state.cluster_mode, &defaults.cluster_mode);
         self.cluster.filter_status = or_default(&state.cluster_status, &defaults.cluster_status);
+        self.cluster.filter_contest = or_default(&state.cluster_contest, &defaults.cluster_contest);
         self.cluster.filter_source = or_default(&state.cluster_source, &defaults.cluster_source);
         self.cluster.filter_pota_sota_only = state.cluster_pota_sota_only;
         self.gui

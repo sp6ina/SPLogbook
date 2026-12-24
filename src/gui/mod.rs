@@ -16,6 +16,7 @@ pub mod clubs_editor;
 pub mod cluster_panel;
 pub mod command_palette;
 pub mod contest;
+mod contest_spot_view;
 pub mod csv_export_dialog;
 pub mod cw_macros;
 pub mod cw_terminal;

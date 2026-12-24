@@ -168,6 +168,15 @@ impl ContestScope {
         }
     }
 
+    /// Czy zakres dotyczy sesji `session`.
+    #[must_use]
+    pub fn is_of(&self, session: &ContestSession) -> bool {
+        let same = |s: &ContestSession| (s.started_at, s.ended_at);
+        self.session.contest_id == session.contest_id
+            && self.session.journal_id == session.journal_id
+            && same(&self.session) == same(session)
+    }
+
     #[must_use]
     pub fn session(&self) -> &ContestSession {
         &self.session

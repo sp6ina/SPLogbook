@@ -14210,6 +14210,7 @@ fn v160_a11y_wsjtx_cq_spots_checkbox_is_named_and_toggles() {
         let lang = a.gui.appearance.language;
         crate::gui::cluster_panel::render_spot_settings(
             ui,
+            false,
             &mut a.config.cluster_spots,
             None,
             lang,
@@ -14716,6 +14717,7 @@ fn v160_a11y_rbn_settings_are_named_and_toggle() {
         let lang = a.gui.appearance.language;
         crate::gui::cluster_panel::render_spot_settings(
             ui,
+            false,
             &mut a.config.cluster_spots,
             None,
             lang,
@@ -14833,6 +14835,7 @@ fn v160_a_spot_is_standard_until_the_journal_is_loaded() {
         assert_eq!(v160_badge_20m(&mut app, "SP9ABC"), SpotBadgeKind::Standard);
         let reason = app
             .assess_spot("SP9ABC", "20m", Some("CW"))
+            .rating
             .assessment
             .reason;
         assert!(reason.is_none(), "{reason:?}");

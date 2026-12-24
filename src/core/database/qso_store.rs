@@ -672,6 +672,27 @@ impl LogDatabase {
         Ok(Some(qso))
     }
 
+    /// Ostatnia niepusta wymiana odebrana od stacji `callsign` i skąd pochodzi (data i zawody).
+    pub fn last_exchange_from(
+        &self,
+        journal_id: &str,
+        callsign: &str,
+    ) -> Result<Option<(String, String)>> {
+        let mut statement = self.conn.prepare_cached(&sql_previous_for_journal())?;
+        for q in statement.query_map(params![journal_id, callsign], qso_from_row)? {
+            let q = q?;
+            let text = |value: Option<String>| value.filter(|text| !text.trim().is_empty());
+            if let Some(exchange) = text(q.srx_string) {
+                let source = match text(q.contest_id) {
+                    Some(contest) => format!("{}, {contest}", q.qso_date),
+                    None => q.qso_date,
+                };
+                return Ok(Some((exchange, source)));
+            }
+        }
+        Ok(None)
+    }
+
     /// Fills `extra_fields` of journal rows (one query for the journal), for ADIF export.
     pub fn attach_extra_fields_for_journal(
         &self,

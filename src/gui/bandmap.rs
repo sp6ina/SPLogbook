@@ -17,7 +17,7 @@ use crate::gui::cluster_panel::SpotCells;
 use crate::gui::icons;
 use crate::gui::shortcuts::{AppAction, ShortcutRegistry};
 use crate::gui::spot_status::legend_text;
-use crate::gui::state::SpotBadgeKind;
+use crate::gui::state::spot_mark::SpotMark;
 use crate::gui::theme::ThemeExt;
 use eframe::egui;
 
@@ -255,7 +255,7 @@ pub fn pane_view(app: &SpLogApp, pane: &BandmapPane) -> PaneView {
     let spots: Vec<usize> = in_band
         .iter()
         .copied()
-        .filter(|n| filter.shows(app.listed_assessment(*n).need.into()))
+        .filter(|n| filter.shows(app.listed_rating(*n).mark()))
         .collect();
     PaneView {
         band,
@@ -387,20 +387,28 @@ pub fn render_bandmap_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 actions.push(BandmapAction::Add);
             }
             ui.separator();
-            ui.label(tr(key::BANDMAP_NEEDED_JUMP, lang));
+            let (jump, previous, next) = if app.shows_contest_statuses() {
+                (
+                    key::CONTEST_SPOTS_JUMP,
+                    key::CONTEST_SPOTS_PREVIOUS,
+                    key::CONTEST_SPOTS_NEXT,
+                )
+            } else {
+                (
+                    key::BANDMAP_NEEDED_JUMP,
+                    key::SHORTCUTS_PREVIOUS_NEEDED_SPOT,
+                    key::SHORTCUTS_NEXT_NEEDED_SPOT,
+                )
+            };
+            ui.label(tr(jump, lang));
             for (icon, name, action, direction) in [
                 (
                     "◀",
-                    key::SHORTCUTS_PREVIOUS_NEEDED_SPOT,
+                    previous,
                     AppAction::PreviousNeededSpot,
                     JumpDirection::Previous,
                 ),
-                (
-                    "▶",
-                    key::SHORTCUTS_NEXT_NEEDED_SPOT,
-                    AppAction::NextNeededSpot,
-                    JumpDirection::Next,
-                ),
+                ("▶", next, AppAction::NextNeededSpot, JumpDirection::Next),
             ] {
                 let name = tr(name, lang);
                 let shortcut = ShortcutRegistry::standard().label_for_action(action);
@@ -476,7 +484,7 @@ pub(crate) struct Label {
     /// Środek w poziomie.
     pub x: f32,
     pub half_width: f32,
-    /// Ważność statusu ([`SpotBadgeKind::rank`]).
+    /// Ważność statusu ([`SpotMark::rank`]).
     pub rank: u8,
 }
 
@@ -612,7 +620,7 @@ struct PlotSpot {
     /// Pozycja na liście spotów.
     index: usize,
     x: f32,
-    kind: SpotBadgeKind,
+    mark: SpotMark,
     age: SpotAge,
 }
 
@@ -632,7 +640,7 @@ fn render_pane(
     let (min_freq, max_freq) = view.range;
     let freq_span = (max_freq - min_freq).max(1) as f32;
     let spots = &app.cluster.spots;
-    let kind_of = |n: usize| SpotBadgeKind::from(app.listed_assessment(n).need);
+    let mark_of = |n: usize| app.listed_rating(n).mark();
     let now = jiff::Timestamp::now().as_second();
     let max_age_secs = app.config.cluster_spots.max_age_secs();
     let age_of = |spot: &DxSpot| spot_age(spot, max_age_secs, now);
@@ -733,7 +741,7 @@ fn render_pane(
             }
         });
         ui.label(
-            egui::RichText::new(legend_text(lang))
+            egui::RichText::new(legend_text(app.contest_spots().is_some(), lang))
                 .size(11.0)
                 .color(palette.text_muted),
         );
@@ -754,17 +762,17 @@ fn render_pane(
         let (rect, response) = ui.allocate_exact_size(desired_size, egui::Sense::click_and_drag());
         // AccessKit: jedna zbiorcza etykieta płótna, składana tylko przy aktywnym czytniku.
         a11y::canvas_summary(&response, || {
-            let kinds: Vec<SpotBadgeKind> = view.spots.iter().map(|n| kind_of(*n)).collect();
+            let marks: Vec<SpotMark> = view.spots.iter().map(|n| mark_of(*n)).collect();
             let summary = Msg::new(key::A11Y_BANDMAP_CANVAS)
                 .arg("band", view.band.name)
                 .arg("from", format!("{:.3}", (min_freq as f64) / 1_000_000.0))
                 .arg("to", format!("{:.3}", (max_freq as f64) / 1_000_000.0))
                 .arg("spots", view.spots.len())
                 .text(lang);
-            if kinds.is_empty() {
+            if marks.is_empty() {
                 summary
             } else {
-                format!("{summary} ({})", status_summary(&kinds, lang))
+                format!("{summary} ({})", status_summary(&marks, lang))
             }
         });
         if response.clicked()
@@ -864,44 +872,44 @@ fn render_pane(
                 .map(|n| PlotSpot {
                     index: *n,
                     x: x_of(spot_hz(&spots[*n])),
-                    kind: kind_of(*n),
+                    mark: mark_of(*n),
                     age: age_of(&spots[*n]),
                 })
                 .collect();
             let placed: Vec<Label> = visible
                 .iter()
                 .map(|spot| {
-                    let symbol = if spot.kind.symbol().is_empty() {
-                        0.0
-                    } else {
-                        6.0
+                    let symbol = match spot.mark {
+                        SpotMark::Award(kind) if kind.symbol().is_empty() => 0.0,
+                        SpotMark::Award(_) => 6.0,
+                        SpotMark::Contest { need, atno } => {
+                            let count = need.symbol().chars().count() + usize::from(atno);
+                            count as f32 * 6.0
+                        }
                     };
                     Label {
                         x: spot.x,
                         half_width: (spots[spot.index].dx_call.len() as f32) * 5.0 + 4.0 + symbol,
-                        rank: spot.kind.rank(),
+                        rank: spot.mark.rank(),
                     }
                 })
                 .collect();
             let lane_y = |lane: usize| rect.min.y + LABEL_TOP + (lane as f32) * LABEL_LANE;
             let stack = stack_labels(&placed, label_lanes(rect.height()), LABEL_GAP);
             // Kolory liczone raz na status i poziom, a nie dla każdego spotu.
-            let shades: [[egui::Color32; FADE_LEVELS as usize]; SpotBadgeKind::ALL.len()] =
-                SpotBadgeKind::ALL.map(|kind| {
-                    std::array::from_fn(|level| {
-                        faded(kind.color(&palette), palette.surface_bg, level as u8)
-                    })
-                });
-            let color_of = |spot: &PlotSpot| {
-                let row = SpotBadgeKind::ALL.iter().position(|k| *k == spot.kind);
-                shades[row.unwrap_or(0)][usize::from(spot.age.level)]
-            };
+            let shades: Vec<[egui::Color32; FADE_LEVELS as usize]> = SpotMark::all()
+                .map(|mark| {
+                    let color = mark.color(&palette);
+                    std::array::from_fn(|level| faded(color, palette.surface_bg, level as u8))
+                })
+                .collect();
+            let color_of = |spot: &PlotSpot| shades[spot.mark.index()][usize::from(spot.age.level)];
             // Jedna linia na kolumnę pikseli: przy kilku stacjach — najważniejszej.
             let mut lines: std::collections::BTreeMap<i32, usize> =
                 std::collections::BTreeMap::new();
             for (n, spot) in visible.iter().enumerate() {
                 let best = lines.entry(spot.x.round() as i32).or_insert(n);
-                if spot.kind.rank() < visible[*best].kind.rank() {
+                if spot.mark.rank() < visible[*best].mark.rank() {
                     *best = n;
                 }
             }
@@ -918,7 +926,7 @@ fn render_pane(
             let mut hovered: Option<usize> = None;
             for (n, (spot, lane)) in visible.iter().zip(&stack.lanes).enumerate() {
                 let Some(lane) = lane else { continue };
-                let text = format!("{}{}", spots[spot.index].dx_call, spot.kind.suffix());
+                let text = format!("{}{}", spots[spot.index].dx_call, spot.mark.suffix());
                 let label = |offset: f32| {
                     painter.text(
                         egui::pos2(spot.x + offset, lane_y(*lane)),
@@ -952,7 +960,7 @@ fn render_pane(
                         .iter()
                         .take(OVERFLOW_TOOLTIP_CALLS)
                         .map(|n| &visible[*n])
-                        .map(|spot| format!("{}{}", spots[spot.index].dx_call, spot.kind.suffix()))
+                        .map(|spot| format!("{}{}", spots[spot.index].dx_call, spot.mark.suffix()))
                         .collect();
                     if overflow.members.len() > calls.len() {
                         calls.push("…".to_string());
@@ -976,7 +984,7 @@ fn render_pane(
             if let Some(n) = hovered.or_else(|| pointer.and_then(on_line)) {
                 let index = visible[n].index;
                 response.clone().on_hover_ui_at_pointer(|ui| {
-                    for line in spot_tooltip(app, &spots[index], app.listed_assessment(index)) {
+                    for line in spot_tooltip(app, &spots[index], app.listed_rating(index)) {
                         ui.label(line);
                     }
                 });
@@ -1051,10 +1059,10 @@ fn render_pane(
                                 continue;
                             };
                             let spot = &spots[index];
-                            let kind = kind_of(index);
+                            let mark = mark_of(index);
                             let named = |response: egui::Response, prefix: &str| {
                                 a11y::named_with(response, || {
-                                    format!("{prefix}{}, {}", spot.dx_call, kind.name(lang))
+                                    format!("{prefix}{}, {}", spot.dx_call, mark.name(lang))
                                 })
                             };
                             let call = cells.show(ui, 0, |ui| {
@@ -1062,14 +1070,14 @@ fn render_pane(
                                     egui::RichText::new(format!(
                                         "{}{}",
                                         spot.dx_call,
-                                        kind.suffix()
+                                        mark.suffix()
                                     ))
                                     .strong()
-                                    .color(kind.color(&palette)),
+                                    .color(mark.color(&palette)),
                                 )
                             });
                             named(call, "").on_hover_ui(|ui| {
-                                for line in spot_tooltip(app, spot, app.listed_assessment(index)) {
+                                for line in spot_tooltip(app, spot, app.listed_rating(index)) {
                                     ui.label(line);
                                 }
                             });

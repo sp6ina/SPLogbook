@@ -9,9 +9,13 @@ use crate::cluster::spot_info::{self, SpotMode};
 use crate::cluster::telnet::DxSpot;
 use crate::core::contest_spot::{ContestScope, OwnStation};
 use crate::core::log_index::loader::steps;
-use crate::core::spot_need::{SpotAssessment, SpotFacts, assess, station_key};
+use crate::core::spot_need::{SpotFacts, assess, station_key};
+use crate::gui::contest_spot_view::assess_contest;
 use crate::gui::state::cluster::{BadgeBasis, CachedBadge};
-use crate::gui::state::spot_filter::StatusFilter;
+use crate::gui::state::needed::Touched;
+use crate::gui::state::spot_filter::{ContestFilter, SpotFilter, StatusFilter};
+use crate::gui::state::spot_mark::SpotRating;
+use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
@@ -64,9 +68,12 @@ impl SpLogApp {
         match self.contest_scope() {
             Some(scope) => {
                 let db = &self.services.db;
-                self.cluster.contest.poll(&scope, may_load, db, wake);
+                self.cluster
+                    .contest
+                    .session
+                    .poll(&scope, may_load, db, wake);
             }
-            None => self.cluster.contest.clear(),
+            None => self.cluster.contest.session.clear(),
         }
     }
 
@@ -76,8 +83,8 @@ impl SpLogApp {
         self.active_contest_session()?;
         let matcher = &self.services.prefix_matcher;
         let version = Some(matcher.rules_version());
-        if self.cluster.country_zones.0 != version {
-            self.cluster.country_zones = (version, Arc::new(matcher.country_zones()));
+        if self.cluster.contest.country_zones.0 != version {
+            self.cluster.contest.country_zones = (version, Arc::new(matcher.country_zones()));
         }
         let station = &self.config.station;
         let country = matcher.lookup(&station.callsign);
@@ -90,7 +97,7 @@ impl SpLogApp {
         let session = self.active_contest_session()?;
         let mut custom = self.config.custom_contests.iter();
         let custom = custom.any(|contest| contest.name == session.contest_name);
-        let zones = Arc::clone(&self.cluster.country_zones.1);
+        let zones = Arc::clone(&self.cluster.contest.country_zones.1);
         Some(ContestScope::new(session, custom, own, zones))
     }
 
@@ -101,7 +108,7 @@ impl SpLogApp {
         loop {
             self.poll_log_pipeline();
             let scope = self.contest_scope();
-            let contest = scope.is_none_or(|scope| self.cluster.contest.is_settled(&scope));
+            let contest = scope.is_none_or(|scope| self.cluster.contest.session.is_settled(&scope));
             if contest && self.cluster.needed.is_settled(&self.active_journal.id) {
                 return true;
             }
@@ -119,15 +126,24 @@ impl SpLogApp {
         let country = self.services.prefix_matcher.lookup(call);
         let facts = SpotFacts {
             call,
-            dxcc: country.map(|info| info.dxcc),
+            dxcc: country.as_ref().map(|info| info.dxcc),
             band,
             mode,
         };
         let rules = &self.config.cluster_spots.need;
+        let contest = self
+            .contest_spots()
+            .map(|qsos| assess_contest(qsos, call, band, mode, country.as_ref()));
         CachedBadge {
-            assessment: assess(snapshot.map(Arc::as_ref), &facts, rules),
+            rating: SpotRating {
+                assessment: assess(snapshot.map(Arc::as_ref), &facts, rules),
+                contest: contest.as_ref().map(|contest| contest.need),
+            },
             dxcc: facts.dxcc,
             station: mode.map(|mode| station_key(call, band, mode)),
+            contest_basis: contest
+                .map(|contest| contest.depends_on)
+                .unwrap_or_default(),
         }
     }
 
@@ -146,25 +162,44 @@ impl SpLogApp {
     /// planu pasm — wszystkie.
     fn refresh_badges(&mut self) {
         let version = self.cluster.needed.version(&self.active_journal.id);
+        let contest = match self.contest_spots() {
+            Some(_) => self.cluster.contest.session.current_version(),
+            None => 0,
+        };
         let countries = self.services.prefix_matcher.rules_version();
         let basis = &mut self.cluster.badge_basis;
         let same_rules = basis.rules == self.config.cluster_spots.need
             && basis.countries == countries
             && basis.bandplan == self.config.bandplan;
-        if same_rules && basis.version == version {
+        if same_rules && basis.version == version && basis.contest == contest {
             return;
         }
-        let touched = self.cluster.needed.take_touched(basis.version);
-        if let Some(touched) = touched.filter(|_| same_rules && version != 0) {
+        // `None` — zmienić się mogło wszystko.
+        let needed_touched = if basis.version == version {
+            Some(Touched::default())
+        } else {
+            let touched = self.cluster.needed.take_touched(basis.version);
+            touched.filter(|_| version != 0)
+        };
+        let contest_touched = if basis.contest == contest {
+            Some(HashSet::default())
+        } else {
+            let touched = self.cluster.contest.session.take_touched(basis.contest);
+            touched.filter(|_| contest != 0)
+        };
+        if let (true, Some(needed), Some(session)) = (same_rules, needed_touched, contest_touched) {
             basis.version = version;
-            self.cluster
-                .badge_cache
-                .retain(|_, badge| !touched.affects(badge.dxcc, badge.station));
+            basis.contest = contest;
+            self.cluster.badge_cache.retain(|_, badge| {
+                !needed.affects(badge.dxcc, badge.station)
+                    && !badge.contest_basis.iter().any(|key| session.contains(key))
+            });
             self.cluster.badge_epoch = self.cluster.badge_epoch.wrapping_add(1);
             return;
         }
         self.cluster.badge_basis = BadgeBasis {
             version,
+            contest,
             rules: self.config.cluster_spots.need.clone(),
             countries,
             bandplan: self.config.bandplan.clone(),
@@ -172,10 +207,10 @@ impl SpLogApp {
         self.cluster.clear_badges();
     }
 
-    fn cached_assessment(&mut self, spot: &DxSpot) -> SpotAssessment {
+    fn cached_rating(&mut self, spot: &DxSpot) -> SpotRating {
         let key = badge_key(spot);
         if let Some(badge) = self.cluster.badge_cache.get(&key) {
-            return badge.assessment;
+            return badge.rating;
         }
         let mode = self.spot_mode(spot);
         let mode_name = mode.as_ref().map(SpotMode::log_mode);
@@ -183,43 +218,49 @@ impl SpLogApp {
         if self.cluster.badge_cache.len() >= BADGE_CACHE_LIMIT {
             self.cluster.badge_cache.clear();
         }
+        let rating = badge.rating;
         self.cluster.badge_cache.insert(key, badge);
         self.cluster.badges_computed += 1;
-        badge.assessment
+        rating
     }
 
     /// Ocena spotu (status i powód) z cache wspólnego dla tabeli klastra, panoramy pasma,
     /// panoramy SDR i wtyczek. Dopóki migawka dziennika nie jest wczytana, każdy spot jest
     /// zwykły. Gdy emisja jest nieznana, liczą się tylko kraj i pasmo.
-    pub(crate) fn spot_assessment(&mut self, spot: &DxSpot) -> SpotAssessment {
+    pub(crate) fn spot_rating(&mut self, spot: &DxSpot) -> SpotRating {
         self.refresh_badges();
-        self.cached_assessment(spot)
+        self.cached_rating(spot)
     }
 
-    /// Filtr statusu obowiązujący teraz: bez migawki dziennika niczego nie ukrywa.
-    pub(crate) fn active_status_filter(&self) -> StatusFilter {
-        if self
+    /// Filtr statusu obowiązujący teraz: w zawodach filtr zawodów, a poza nimi do dyplomów. Bez
+    /// wczytanych danych niczego nie ukrywa.
+    pub(crate) fn active_status_filter(&self) -> SpotFilter {
+        if self.contest_spots().is_some() {
+            SpotFilter::Contest(ContestFilter::parse(&self.cluster.filter_contest))
+        } else if self.shows_contest_statuses() {
+            SpotFilter::NONE
+        } else if self
             .cluster
             .needed
             .snapshot(&self.active_journal.id)
             .is_some()
         {
-            StatusFilter::parse(&self.cluster.filter_status)
+            SpotFilter::Award(StatusFilter::parse(&self.cluster.filter_status))
         } else {
-            StatusFilter::All
+            SpotFilter::NONE
         }
     }
 
     /// Ocena spotu na pozycji `index` listy z ostatniego [`Self::refresh_spot_statuses`]; gdy
     /// lista zmieniła się od tego czasu — zwykły spot do następnej klatki.
-    pub(crate) fn listed_assessment(&self, index: usize) -> SpotAssessment {
+    pub(crate) fn listed_rating(&self, index: usize) -> SpotRating {
         let statuses = &self.cluster.statuses;
         let key = (self.cluster.spots.version(), self.cluster.badge_epoch);
         if statuses.key != Some(key) {
-            return SpotAssessment::UNKNOWN;
+            return SpotRating::UNKNOWN;
         }
         let listed = statuses.list.get(index).copied();
-        listed.unwrap_or(SpotAssessment::UNKNOWN)
+        listed.unwrap_or(SpotRating::UNKNOWN)
     }
 
     /// Oceny wszystkich spotów listy, w jej kolejności, w `cluster.statuses`. Liczone od nowa
@@ -233,7 +274,7 @@ impl SpLogApp {
         let spots = std::mem::take(&mut self.cluster.spots);
         let mut list = std::mem::take(&mut self.cluster.statuses.list);
         list.clear();
-        list.extend(spots.iter().map(|spot| self.cached_assessment(spot)));
+        list.extend(spots.iter().map(|spot| self.cached_rating(spot)));
         self.cluster.spots = spots;
         self.cluster.statuses.list = list;
         self.cluster.statuses.key = Some(key);

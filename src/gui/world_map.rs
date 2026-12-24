@@ -4,7 +4,9 @@
 use crate::core::geo::{Coordinates, calculate_solar_position, locator_to_coordinates};
 use crate::core::i18n::{Msg, key, tr};
 use crate::gui::app::SpLogApp;
+use crate::gui::bandmap_spots::spot_tooltip;
 use crate::gui::map_data;
+use crate::gui::spot_status::legend_text;
 use crate::gui::theme::{ColorExt, ThemeExt, undock_button};
 use eframe::egui;
 
@@ -525,6 +527,13 @@ pub fn render_world_map_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
                     .size(10.0)
                     .color(palette.text_muted),
                 );
+                if app.contest_spots().is_some() {
+                    ui.label(
+                        egui::RichText::new(legend_text(true, lang))
+                            .size(10.0)
+                            .color(palette.text_muted),
+                    );
+                }
             });
         });
         // Płótno zaczyna się pod paskiem (także gdy przycisk odpinania jest wyższy od paska).
@@ -711,27 +720,54 @@ pub fn render_world_map_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
         let clicked = response.clicked();
         let mut tune_target = None;
 
+        // W zawodach symbol i kolor statusu zawodów zamiast trójkąta w kolorze pasma.
+        let in_contest = app.contest_spots().is_some();
+        if in_contest {
+            app.refresh_spot_statuses();
+        }
+        let mut hovered_spot = None;
         // F-03: współrzędne spotu są liczone raz, przy jego przyjęciu (`DxSpot::coords`).
-        for spot in &app.cluster.spots {
+        for (index, spot) in app.cluster.spots.iter().enumerate() {
             if let Some([latitude, longitude]) = spot.coords {
                 let spot_pos = project(latitude, longitude);
-                let spot_color = palette.band_color(&spot.band);
+                let mark = in_contest.then(|| app.listed_rating(index).mark());
+                let spot_color = mark.map_or_else(
+                    || palette.band_color(&spot.band),
+                    |mark| mark.color(&palette),
+                );
 
-                // Rysowanie trójkąta (Triangle) dla spotów
-                let triangle = vec![
-                    spot_pos + egui::vec2(0.0, -4.5),
-                    spot_pos + egui::vec2(-4.0, 3.5),
-                    spot_pos + egui::vec2(4.0, 3.5),
-                ];
-                painter.add(egui::Shape::convex_polygon(
-                    triangle,
-                    spot_color,
-                    egui::Stroke::new(1.0_f32, map.ocean.alpha(180)),
-                ));
+                if let Some(mark) = mark {
+                    painter.text(
+                        spot_pos,
+                        egui::Align2::CENTER_CENTER,
+                        mark.suffix().trim_start(),
+                        egui::FontId::proportional(11.0),
+                        spot_color,
+                    );
+                } else {
+                    // Rysowanie trójkąta (Triangle) dla spotów
+                    let triangle = vec![
+                        spot_pos + egui::vec2(0.0, -4.5),
+                        spot_pos + egui::vec2(-4.0, 3.5),
+                        spot_pos + egui::vec2(4.0, 3.5),
+                    ];
+                    painter.add(egui::Shape::convex_polygon(
+                        triangle,
+                        spot_color,
+                        egui::Stroke::new(1.0_f32, map.ocean.alpha(180)),
+                    ));
+                }
 
                 if let Some(hp) = hover_pos
                     && (hp - spot_pos).length() < 7.0
                 {
+                    if clicked {
+                        tune_target = Some(spot.clone());
+                    }
+                    if in_contest {
+                        hovered_spot = Some(index);
+                        continue;
+                    }
                     // Podpowiedź tooltip
                     let tip_box = egui::Rect::from_min_size(
                         spot_pos + egui::vec2(8.0, -16.0),
@@ -755,12 +791,15 @@ pub fn render_world_map_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
                         egui::FontId::proportional(9.0),
                         spot_color,
                     );
-
-                    if clicked {
-                        tune_target = Some(spot.clone());
-                    }
                 }
             }
+        }
+        if let Some(index) = hovered_spot {
+            response.clone().on_hover_ui_at_pointer(|ui| {
+                for line in spot_tooltip(app, &app.cluster.spots[index], app.listed_rating(index)) {
+                    ui.label(line);
+                }
+            });
         }
 
         if let Some(spot) = tune_target {

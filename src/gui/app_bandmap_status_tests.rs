@@ -80,7 +80,7 @@ fn v160_the_band_map_shows_the_status_of_each_spot() {
         let shown = s17g_text_rects(&shapes, &text).len();
         assert!(shown >= 2, "{text}: scale and list, found {shown}");
     }
-    let legend = crate::gui::spot_status::legend_text(Language::En);
+    let legend = crate::gui::spot_status::legend_text(false, Language::En);
     assert_eq!(s17g_text_rects(&shapes, &legend).len(), 1);
 }
 
