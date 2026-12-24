@@ -4,7 +4,7 @@
 use crate::core::contest_rules::{RULES, detect_duplicate, find_rule};
 use crate::core::contest_stats::{MultKind, MultMatrix, RateStats, compute_rate};
 use crate::core::exchange::{
-    ExchangeField, ExchangeIssue, ParsedExchange, apply_to_qso, parse_exchange,
+    ExchangeField, ExchangeIssue, ParsedExchange, apply_to_qso, parse_received,
 };
 use crate::core::i18n::{Msg, key, tr};
 use crate::core::ingest::{IngestError, QsoOrigin};
@@ -204,6 +204,7 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
     // Uporządkowane pola wymiany dla aktualnie wybranego kontestu.
     let exchange_fields = app.contest_exchange_fields();
+    let cut = crate::core::cut_numbers::used_in(&app.entry.mode);
     let exchange_hint = exchange_fields
         .as_ref()
         .map(|f| {
@@ -643,7 +644,7 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             if !app.entry.exchange.trim().is_empty()
                 && let Some(fields) = &exchange_fields
             {
-                match parse_exchange(fields, &app.entry.exchange) {
+                match parse_received(fields, &app.entry.exchange, cut) {
                     Ok(parsed) => {
                         ui.label(
                             egui::RichText::new(format!("✓ {}", exchange_summary(&parsed, lang)))
@@ -738,7 +739,7 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 } else {
                     app.entry.exchange.clone()
                 };
-                match parse_exchange(fields, &exchange_text) {
+                match parse_received(fields, &exchange_text, cut) {
                     Ok(parsed) => apply_to_qso(&parsed, &mut new_qso),
                     Err(e) => {
                         exchange_ok = false;
@@ -751,7 +752,7 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                     }
                 }
             } else {
-                new_qso.rst_rcvd.clone_from(&app.entry.rst_rcvd);
+                new_qso.rst_rcvd = app.received_rst();
             }
 
             if exchange_ok {
@@ -1252,12 +1253,28 @@ fn exchange_summary(parsed: &ParsedExchange, lang: crate::core::i18n::Language) 
     if let Some(v) = &parsed.district {
         parts.push(part(key::EXCHANGE_SUM_DISTRICT, v.clone()));
     }
+    for (field, value) in &parsed.other {
+        // Drugie znaczenie jest zawsze liczbą.
+        let field = match field {
+            ExchangeField::StateOrPower => ExchangeField::Power,
+            ExchangeField::StateOrZone => ExchangeField::Zone,
+            ExchangeField::ZoneOrHq => ExchangeField::ItuZone,
+            ExchangeField::EaProvinceOrSerial
+            | ExchangeField::CantonOrSerial
+            | ExchangeField::SerialOrVoivodeship => ExchangeField::Serial,
+            other => *other,
+        };
+        let field = exchange_field_label(field, lang);
+        let other = Msg::new(key::EXCHANGE_SUM_OTHER).arg("field", field);
+        parts.push(other.arg("v", value).text(lang));
+    }
     parts.join(" · ")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::exchange::parse_exchange;
     use crate::core::i18n::Language;
 
     #[test]
@@ -1276,6 +1293,31 @@ mod tests {
             exchange_summary(&parsed, Language::Pl),
             "RST 599 · Numer 007 · Strefa 15"
         );
+        // Drugie znaczenie pola dwuznacznego ma nazwę liczby, a nie całego pola.
+        for (field, entry, shown) in [
+            (
+                ExchangeField::StateOrPower,
+                "NE",
+                "Stan NE · możliwe też — moc: 95",
+            ),
+            (
+                ExchangeField::StateOrZone,
+                "AE",
+                "Stan AE · możliwe też — strefa CQ: 15",
+            ),
+            (
+                ExchangeField::SerialOrVoivodeship,
+                "D",
+                "Stan D · możliwe też — numer (serial): 8",
+            ),
+        ] {
+            let entry = format!("5NN {entry}");
+            let parsed = parse_received(&[ExchangeField::Rst, field], &entry, true).unwrap();
+            assert_eq!(
+                exchange_summary(&parsed, Language::Pl),
+                format!("RST 599 · {shown}")
+            );
+        }
 
         let missing = parse_exchange(&fields, "599 7").unwrap_err();
         assert_eq!(

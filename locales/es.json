@@ -2251,6 +2251,7 @@
   "exchange.sum_time": "Hora {v}",
   "exchange.sum_category": "Categoría {v}",
   "exchange.sum_district": "Distrito {v}",
+  "exchange.sum_other": "también posible: {field}: {v}",
   "settings.notifications_menu": "Sonidos y alertas",
   "notify.spot_alerts": "Alertas de spots",
   "notify.qso_saved_sound": "Sonido al guardar un QSO",

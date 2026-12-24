@@ -21,7 +21,7 @@ impl SpLogApp {
         }
         qso.freq = self.cat.qso_frequency_mhz(&self.entry.band);
         qso.rst_sent.clone_from(&self.entry.rst_sent);
-        qso.rst_rcvd.clone_from(&self.entry.rst_rcvd);
+        qso.rst_rcvd = self.received_rst();
         qso.name = if self.entry.name.is_empty() {
             None
         } else {
@@ -87,6 +87,14 @@ impl SpLogApp {
         qso.qsl_manager.clone_from(&qso.qsl_via);
         self.stamp_operator(&mut qso);
         qso
+    }
+
+    /// Raport odebrany z formularza; na CW `5NN` to `599`.
+    pub(crate) fn received_rst(&self) -> String {
+        let typed = &self.entry.rst_rcvd;
+        let cut = crate::core::cut_numbers::used_in(&self.entry.mode)
+            .then(|| crate::core::cut_numbers::report(typed));
+        cut.flatten().unwrap_or_else(|| typed.clone())
     }
 
     /// Katalog nagrań łączności obok aktywnej bazy danych.

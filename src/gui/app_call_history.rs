@@ -13,6 +13,7 @@ use crate::core::call_history::{
 };
 use crate::core::contest_rules::{RULES, find_rule};
 use crate::core::contest_session::cabrillo_id_for;
+use crate::core::cut_numbers;
 use crate::core::exchange::{ExchangeField, fields_from_format_string, fits};
 use crate::core::exchange_history::{
     Fact, Match, Origin, Source, from_log, from_row, is_of_contest, propose, reverse_query,
@@ -434,7 +435,9 @@ impl SpLogApp {
         let query = if self.exchange_is_from_history() {
             None
         } else {
-            reverse_query(fields, &self.entry.exchange, &fragment).map(|typed| (typed, fragment))
+            let cut = cut_numbers::used_in(&self.entry.mode);
+            reverse_query(fields, &self.entry.exchange, &fragment, cut)
+                .map(|typed| (typed, fragment))
         };
         let history = &mut self.contest.history;
         if history.search.query == query || history.search.running.is_some() {
@@ -483,7 +486,8 @@ impl SpLogApp {
                 let text = tr(origin_key(&fill.proposal.used), lang);
                 lines.push((format!("🕘 {text}"), palette.accent));
             } else {
-                let differences = fill.proposal.differences(fields, &self.entry.exchange);
+                let cut = cut_numbers::used_in(&self.entry.mode);
+                let differences = fill.proposal.differences(fields, &self.entry.exchange, cut);
                 if !differences.is_empty() {
                     let known: Vec<String> = differences
                         .iter()

@@ -176,7 +176,9 @@ fn place_data_of_the_base_call_is_only_a_hint() {
         assert_eq!(hints(&proposal), hint, "{fields:?}");
         assert!(proposal.hints.iter().all(|f| f.other_place));
         // Inne miejsce to nie sprzeczność z historią.
-        assert!(proposal.differences(&fields, "599 7").len() <= usize::from(hint.is_empty()));
+        assert!(
+            proposal.differences(&fields, "599 7", false).len() <= usize::from(hint.is_empty())
+        );
     }
 }
 
@@ -186,12 +188,17 @@ fn a_different_received_exchange_is_noticed() {
     let proposal = propose(&fields, "599", &[from_own_log(&fields, "05 CT")]);
     assert_eq!(proposal.text, "599 05 CT");
     let different = |text: &str| -> Vec<(String, String)> {
-        let found = proposal.differences(&fields, text).into_iter();
+        let found = proposal.differences(&fields, text, true).into_iter();
         found.map(|(fact, got)| (fact.value, got)).collect()
     };
     assert_eq!(different("599 05 CT"), []);
     assert!(different("579 5 CT").is_empty(), "the same zone");
     assert!(different("599 5").is_empty(), "not typed yet");
+    assert!(different("5NN TE CT").is_empty(), "cut numbers");
+    assert_eq!(
+        different("5NN A4 CT"),
+        [("05".to_string(), "14".to_string())]
+    );
     assert_eq!(different("599 4 CT"), [("05".to_string(), "4".to_string())]);
     assert_eq!(
         different("599 5 NY"),
@@ -206,7 +213,7 @@ fn the_exchange_finds_the_call() {
          K1ABC,Bob,CT,5,\nK2ABC,Bob,NY,5,\nK3XYZ,Al,CT,5,\nW6A,Bob,CA,3,\n",
     );
     let find = |fields: &[F], text: &str, fragment: &str| -> Option<Vec<String>> {
-        let typed = reverse_query(fields, text, fragment)?;
+        let typed = reverse_query(fields, text, fragment, true)?;
         let found = reverse_search(&history, fields, &typed, fragment, 100);
         Some(found.into_iter().map(|m| m.call).collect())
     };
@@ -215,6 +222,7 @@ fn the_exchange_finds_the_call() {
     assert_eq!(find(&rtty, "599 5 CT", ""), strings(&["K1ABC", "K3XYZ"]));
     assert_eq!(find(&rtty, "05 ct", ""), strings(&["K1ABC", "K3XYZ"]));
     assert_eq!(find(&rtty, "599 5 CT", "1AB"), strings(&["K1ABC"]));
+    assert_eq!(find(&rtty, "5NN TE CT", ""), strings(&["K1ABC", "K3XYZ"]));
     // Jedna dana to za mało, ale z fragmentem znaku już wystarcza.
     assert_eq!(find(&rtty, "599 5", ""), None);
     assert_eq!(find(&rtty, "599 5", "A"), None);

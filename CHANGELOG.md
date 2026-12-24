@@ -116,6 +116,11 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 - Theme personalization: colours of the spot statuses. Three sets (from the theme, colour-blind
   safe, like N1MM) and an own colour for each status. A colour with a contrast below 4.5:1 is not
   used and the window says why; two nearly equal colours give a warning.
+- Cut numbers in the received exchange on CW: `5NN A5`, `5NN15` and `5NNTT1` are read as `599 15`,
+  `59915` and `599001` (`T O` = 0, `A` = 1, `U` = 2, `V` = 3, `E` = 5, `B G` = 7, `D` = 8, `N` = 9).
+  Only numeric fields are read this way. A field that can be a state, a province or a number keeps
+  its literal meaning, and the preview shows the other one. The log, Cabrillo and the score get
+  digits. `5NN` in the received report of the entry form is saved as `599`. Sending is unchanged.
 
 ### Changed
 

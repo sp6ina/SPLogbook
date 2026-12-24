@@ -7,7 +7,7 @@
 
 use crate::core::call_history::{CallHistory, Column, NewRow, Row};
 use crate::core::contest_multipliers::normalize_us_ve_mult;
-use crate::core::exchange::{ExchangeField, fits, read_fields};
+use crate::core::exchange::{ExchangeField, fits, read_fields, read_token};
 use crate::core::qso::QsoRecord;
 use std::collections::HashSet;
 
@@ -87,7 +87,7 @@ pub fn from_log(fields: &[ExchangeField], qso: &QsoRecord) -> Vec<(ExchangeField
         [ExchangeField::Rst, rest @ ..] => rest,
         all => all,
     };
-    let mut values = read_fields(without_report, received);
+    let mut values = read_fields(without_report, received, false);
     values.retain(|(field, value)| is_lasting(*field, value));
     values
 }
@@ -188,9 +188,15 @@ impl Proposal {
     }
 
     /// Pola, w których odebrana wymiana `text` różni się od historii: znana i odebrana wartość.
+    /// `cut` = na CW także cyfry skrócone.
     #[must_use]
-    pub fn differences(&self, fields: &[ExchangeField], text: &str) -> Vec<(Fact, String)> {
-        read_fields(fields, text)
+    pub fn differences(
+        &self,
+        fields: &[ExchangeField],
+        text: &str,
+        cut: bool,
+    ) -> Vec<(Fact, String)> {
+        read_fields(fields, text, cut)
             .into_iter()
             .filter_map(|(field, received)| {
                 let known = self.used.iter().chain(&self.hints);
@@ -228,17 +234,29 @@ pub struct Match {
 /// Wpisane elementy wymiany do odwrotnego szukania; `None`, gdy jest ich za mało. Potrzebne są
 /// dwie zgodne dane; fragment znaku (od 2 znaków) liczy się jako jedna z nich.
 #[must_use]
-pub fn reverse_query(fields: &[ExchangeField], text: &str, fragment: &str) -> Option<Vec<String>> {
+pub fn reverse_query(
+    fields: &[ExchangeField],
+    text: &str,
+    fragment: &str,
+    cut: bool,
+) -> Option<Vec<String>> {
     let mut typed: Vec<String> = text.split_whitespace().map(str::to_uppercase).collect();
-    if fields.first() == Some(&ExchangeField::Rst)
-        && typed.first().is_some_and(|t| looks_like_a_report(t))
-    {
+    let is_report = |token: &String| {
+        read_token(ExchangeField::Rst, token, cut).is_some_and(|t| looks_like_a_report(&t))
+    };
+    if fields.first() == Some(&ExchangeField::Rst) && typed.first().is_some_and(is_report) {
         typed.remove(0);
     }
-    typed.retain(|token| {
-        let possible = |f: &ExchangeField| can_be_known(*f) && fits(*f, token);
-        fields.iter().any(|f| possible(f) && is_lasting(*f, token))
-    });
+    let typed: Vec<String> = typed
+        .iter()
+        .filter_map(|token| {
+            let possible = fields.iter().filter(|f| can_be_known(**f));
+            possible
+                .filter_map(|f| Some((*f, read_token(*f, token, cut)?)))
+                .find(|(field, value)| is_lasting(*field, value))
+                .map(|(_, value)| value)
+        })
+        .collect();
     let facts = typed.len() + usize::from(fragment.trim().len() >= 2);
     (!typed.is_empty() && facts >= 2).then_some(typed)
 }

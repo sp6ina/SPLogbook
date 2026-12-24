@@ -88,6 +88,10 @@ pub struct ParsedExchange {
     pub district: Option<String>,
     /// Oryginalny, nieprzetworzony tekst wymiany.
     pub raw: String,
+    /// Wymiana cyframi, gdy wpis miał cyfry skrócone (`5NN A5` → `599 15`).
+    pub read: Option<String>,
+    /// Drugie możliwe znaczenie pól dwuznacznych: `AE` to stan albo strefa 15.
+    pub other: Vec<(ExchangeField, String)>,
 }
 
 /// Rodzaj problemu z wymianą; interfejs buduje z niego komunikat w swoim języku.
@@ -138,6 +142,16 @@ pub fn parse_exchange(
     fields: &[ExchangeField],
     text: &str,
 ) -> Result<ParsedExchange, ExchangeError> {
+    parse_received(fields, text, false)
+}
+
+/// Jak [`parse_exchange`]; na CW (`cut`) element, który nie pasuje dosłownie do pola liczbowego,
+/// jest czytany jako cyfry skrócone.
+pub fn parse_received(
+    fields: &[ExchangeField],
+    text: &str,
+    cut: bool,
+) -> Result<ParsedExchange, ExchangeError> {
     let raw = text.trim().to_string();
     if fields.is_empty() {
         // Brak zdefiniowanej struktury wymiany — nic nie walidujemy.
@@ -150,7 +164,8 @@ pub fn parse_exchange(
         return Err(ExchangeError::new(ExchangeIssue::Empty));
     }
 
-    let tokens = tokenize(&raw, fields);
+    let (tokens, mut converted) = tokenize_received(&raw, fields, cut);
+    let mut read: Vec<String> = Vec::new();
     let mut parsed = ParsedExchange {
         raw,
         ..Default::default()
@@ -165,7 +180,17 @@ pub fn parse_exchange(
             return Err(ExchangeError::new(ExchangeIssue::Missing(field)));
         }
         let token = &tokens[ti];
+        let number = cut.then(|| cut_number(field, token)).flatten();
         if match_token(field, token, &mut parsed) {
+            read.push(token.clone());
+            if let Some(number) = number.filter(|n| n.bytes().any(|b| b != b'0')) {
+                parsed.other.push((field, number));
+            }
+            ti += 1;
+        } else if let Some(number) = number {
+            match_token(field, &number, &mut parsed);
+            read.push(number);
+            converted = true;
             ti += 1;
         } else {
             return Err(ExchangeError::new(ExchangeIssue::Invalid {
@@ -182,20 +207,74 @@ pub fn parse_exchange(
             .collect();
         return Err(ExchangeError::new(ExchangeIssue::Extra(extra.join(" "))));
     }
+    if converted {
+        parsed.read = Some(read.join(" "));
+    }
 
     Ok(parsed)
 }
 
+/// Liczba z cyfr skróconych, jeśli pole jest liczbowe i ją przyjmuje.
+fn cut_number(field: ExchangeField, token: &str) -> Option<String> {
+    use ExchangeField as F;
+    let numeric = matches!(
+        field,
+        F::Rst
+            | F::Serial
+            | F::Zone
+            | F::ZoneOrHq
+            | F::StateOrPower
+            | F::ItuZone
+            | F::StateOrZone
+            | F::EaProvinceOrSerial
+            | F::CantonOrSerial
+            | F::SerialOrVoivodeship
+            | F::Power
+            | F::Age
+            | F::Year
+            | F::Time
+    );
+    let number = numeric.then(|| crate::core::cut_numbers::digits(token))??;
+    fits(field, &number).then_some(number)
+}
+
+/// Elementy wpisu; `true`, gdy sklejony raport z numerem (`5NNTT1`) miał cyfry skrócone.
+fn tokenize_received(text: &str, fields: &[ExchangeField], cut: bool) -> (Vec<String>, bool) {
+    let tokens = tokenize(text, fields);
+    if let ([single], Some(ExchangeField::Rst), true) = (tokens.as_slice(), fields.first(), cut)
+        && let Some(number) = crate::core::cut_numbers::digits(single)
+    {
+        let split = tokenize(&number, fields);
+        if split.len() > 1 {
+            return (split, true);
+        }
+    }
+    (tokens, false)
+}
+
 /// Pola wymiany dopasowane po kolei do wpisu, z odczytanymi elementami. Inaczej niż
-/// [`parse_exchange`] nie wymaga kompletu: kończy się na pierwszym brakującym albo złym polu.
+/// [`parse_received`] nie wymaga kompletu: kończy się na pierwszym brakującym albo złym polu.
 #[must_use]
-pub fn read_fields(fields: &[ExchangeField], text: &str) -> Vec<(ExchangeField, String)> {
-    let mut tokens = tokenize(text.trim(), fields).into_iter();
+pub fn read_fields(
+    fields: &[ExchangeField],
+    text: &str,
+    cut: bool,
+) -> Vec<(ExchangeField, String)> {
+    let mut tokens = tokenize_received(text.trim(), fields, cut).0.into_iter();
     fields
         .iter()
         .map_while(|field| Some((*field, tokens.next()?)))
-        .take_while(|(field, token)| fits(*field, token))
+        .map_while(|(field, token)| Some((field, read_token(field, &token, cut)?)))
         .collect()
+}
+
+/// Wartość pola z wpisanego elementu: dosłowna, a na CW także z cyfr skróconych.
+#[must_use]
+pub fn read_token(field: ExchangeField, token: &str, cut: bool) -> Option<String> {
+    if fits(field, token) {
+        return Some(token.to_string());
+    }
+    cut.then(|| cut_number(field, token)).flatten()
 }
 
 /// Czy `token` (wielkie litery) jest poprawną wartością pola.
@@ -320,7 +399,8 @@ pub fn apply_to_qso(parsed: &ParsedExchange, qso: &mut QsoRecord) {
     // Wymiana odebrana bez raportu RST trafia do SRX_STRING (ADIF) — w Cabrillo raport ma
     // osobną kolumnę i nie może się powtórzyć w polu wymiany.
     if qso.srx_string.is_none() {
-        let exchange = exchange_without_rst(&parsed.raw, parsed.rst.as_deref());
+        let received = parsed.read.as_deref().unwrap_or(&parsed.raw);
+        let exchange = exchange_without_rst(received, parsed.rst.as_deref());
         if !exchange.is_empty() {
             qso.srx_string = Some(exchange);
         }
@@ -1090,3 +1170,7 @@ mod tests {
         assert_eq!(p.iota.as_deref(), Some("EU-115"));
     }
 }
+
+#[cfg(test)]
+#[path = "exchange_cut_tests.rs"]
+mod cut_tests;

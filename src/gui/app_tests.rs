@@ -15183,6 +15183,8 @@ mod bandmap_status;
 mod call_history;
 #[path = "app_contest_spot_tests.rs"]
 mod contest_spots;
+#[path = "app_cut_number_tests.rs"]
+mod cut_numbers;
 #[path = "app_entry_command_tests.rs"]
 mod entry_commands;
 #[path = "app_entry_data_tests.rs"]

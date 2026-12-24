@@ -23,6 +23,7 @@ pub mod contest_stats;
 pub mod crash_report;
 pub mod credentials;
 pub mod csv_export;
+pub mod cut_numbers;
 pub mod cw_keyer_settings;
 pub mod database;
 pub mod disk_space;
