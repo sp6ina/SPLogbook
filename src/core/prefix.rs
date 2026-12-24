@@ -102,6 +102,31 @@ pub struct CountryFileReport {
     pub official_attribute_changes: Vec<crate::core::reference::cty::OfficialAttributeChange>,
 }
 
+/// Strefy krajów według plików krajów, kluczem jest główny prefiks kraju
+/// ([`PrefixInfo::arrl_prefix`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CountryZones(HashMap<String, crate::core::reference::cty::EntityZones>);
+
+impl CountryZones {
+    /// Czy strefa CQ `zone` odczytana ze znaku jest pewna: cały kraj leży w tej jednej strefie,
+    /// także według wyjątków dla pełnych znaków.
+    #[must_use]
+    pub fn is_only_cq_zone(&self, prefix: &str, zone: u32) -> bool {
+        let zones = self.0.get(prefix);
+        zones.is_some_and(|z| !z.exceptions && z.cq.len() == 1 && z.cq.contains(&zone))
+    }
+
+    /// Strefy CQ, w których są prefiksy kraju.
+    pub fn cq(&self, prefix: &str) -> impl Iterator<Item = u32> {
+        self.0.get(prefix).into_iter().flat_map(|z| &z.cq).copied()
+    }
+
+    /// Strefy ITU, w których są prefiksy kraju.
+    pub fn itu(&self, prefix: &str) -> impl Iterator<Item = u32> {
+        self.0.get(prefix).into_iter().flat_map(|z| &z.itu).copied()
+    }
+}
+
 #[derive(Default)]
 struct RuleSet {
     cty: Option<crate::core::reference::cty::CtyData>,
@@ -306,6 +331,21 @@ impl PrefixMatcher {
     /// `true`, gdy załadowano jakiekolwiek dane referencyjne.
     pub fn has_data(&self) -> bool {
         self.source() != PrefixSource::None
+    }
+
+    /// Strefy wszystkich krajów z plików krajów. Liczone od nowa przy każdym wywołaniu —
+    /// wynik zachowaj do zmiany [`Self::rules_version`].
+    #[must_use]
+    pub fn country_zones(&self) -> CountryZones {
+        let rules = self
+            .rules
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let zones = rules
+            .cty
+            .as_ref()
+            .map(crate::core::reference::cty::CtyData::entity_zones);
+        CountryZones(zones.unwrap_or_default())
     }
 
     /// Znaki dokładne (wyjątki pełnych znaków) z aktualnego źródła, posortowane.

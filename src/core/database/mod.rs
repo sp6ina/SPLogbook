@@ -42,7 +42,7 @@ pub mod upload_selection;
 mod tests;
 
 pub use delta::{BatchKind, DeltaHub, DeltaSink, QsoChange, QsoDelta};
-pub use handle::{DbError, DbHandle, DbResult, SwapGuard};
+pub use handle::{DbError, DbHandle, DbResult, ReadResult, SwapGuard};
 pub use journal_stream::ExportStreamError;
 pub use journals::Journal;
 pub use log_index_sql::IndexRow;

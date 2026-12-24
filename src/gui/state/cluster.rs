@@ -5,9 +5,12 @@ use crate::cluster::aggregator::SpotAggregator;
 use crate::cluster::telnet::ClusterEvent;
 use crate::core::bandplan::BandPlan;
 use crate::core::i18n::{Language, key, tr};
+use crate::core::prefix::CountryZones;
 use crate::core::spot_need::{NeedRules, SpotAssessment, SpotNeed};
+use crate::gui::state::contest_spots::ContestSpotState;
 use crate::gui::state::needed::NeededState;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Status spotu na liście i panoramie. Symbol, nazwa i kolor mają tu jedno źródło, wspólne dla
 /// tabeli klastra, legendy, podpowiedzi, filtra i panoramy.
@@ -204,6 +207,10 @@ pub struct ClusterState {
     pub last_jump: Option<(u64, String)>,
     /// Migawka „needed” aktywnego dziennika do oceny spotów (`v1.6.0` #1, `1C.1`).
     pub needed: NeededState,
+    /// QSO bieżącej sesji zawodów do statusów spotów (`v1.6.0` #1, `1C.3`).
+    pub contest: ContestSpotState,
+    /// Strefy krajów i wersja plików krajów, z której pochodzą.
+    pub country_zones: (Option<u64>, Arc<CountryZones>),
     pub connected: bool,
     pub connecting: bool,
     pub status_text: String,
@@ -250,6 +257,8 @@ impl Default for ClusterState {
             statuses: SpotStatuses::default(),
             last_jump: None,
             needed: NeededState::default(),
+            contest: ContestSpotState::default(),
+            country_zones: (None, Arc::default()),
             connected: false,
             connecting: false,
             status_text: String::new(),

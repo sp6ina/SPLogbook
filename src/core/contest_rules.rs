@@ -16,6 +16,10 @@ use crate::core::exchange::ExchangeField::{
 use crate::core::qso::QsoRecord;
 use std::collections::HashSet;
 
+pub mod credit;
+#[cfg(test)]
+mod legacy_scoring_tests;
+
 pub type ScoringFn = fn(&[QsoRecord], u32, u8) -> (u32, u32, u32);
 
 pub const CQ_WPX_RTTY_NOT_IN_SUPPORTED_CONTEST_PROFILES: &str =
@@ -1070,61 +1074,8 @@ pub fn extract_sp_voivodeship(q: &QsoRecord) -> Option<char> {
 /// - Łączności tylko ze stacjami polskimi (SP): 3 pkt za QSO na dowolnym paśmie.
 /// - Łączności ze stacjami zagranicznymi: 0 pkt, brak mnożnika.
 /// - Mnożnik: 16 polskich województw (`B, C, D, F, G, J, K, L, M, O, P, R, S, U, W, Z`) per pasmo.
-pub fn score_sp_dx(qsos: &[QsoRecord], my_dxcc: u32, _my_cqzone: u8) -> (u32, u32, u32) {
-    let is_my_sp = my_dxcc == 269;
-    let mut pts = 0;
-    let mut mults = HashSet::new();
-    let mut seen_qsos = HashSet::new();
-    let profile = ContestProfile::for_id(ContestId::SpDx);
-
-    for q in qsos {
-        if validate_mode(&profile, &q.mode).is_err() {
-            continue;
-        }
-        if validate_band(&profile, &q.band, q.freq).is_err() {
-            continue;
-        }
-
-        let dedup = contest_dedup_key(&profile, q);
-        if !seen_qsos.insert(dedup) {
-            continue;
-        }
-        let their_is_sp = is_polish_station(q);
-
-        if is_my_sp {
-            if their_is_sp {
-                continue; // Łączności SP-SP nie dają punktów ani mnożników w SP DX Contest
-            }
-
-            let continent = q
-                .continent
-                .as_deref()
-                .unwrap_or_else(|| q.cqz.map_or("EU", |z| cqzone_to_continent(z as u8)));
-
-            if continent == "EU" {
-                pts += 1;
-            } else {
-                pts += 3;
-            }
-
-            if let Some(dxcc) = q.dxcc.filter(|&d| d > 0 && d != 269) {
-                mults.insert(format!("{}:D{}", q.band, dxcc));
-            }
-        } else {
-            if !their_is_sp {
-                continue; // Stacje zagraniczne pracują wyłącznie ze stacjami SP
-            }
-
-            pts += 3;
-
-            if let Some(voiv) = extract_sp_voivodeship(q) {
-                mults.insert(format!("{}:V_{}", q.band, voiv));
-            }
-        }
-    }
-
-    let mult_count = mults.len() as u32;
-    (pts, mult_count, pts * mult_count)
+pub fn score_sp_dx(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
+    credit::score(ContestId::SpDx, qsos, my_dxcc, my_cqzone)
 }
 
 /// Punktacja i mnożniki CQ World Wide DX Contest — `FUNC-002`:
@@ -1144,13 +1095,11 @@ pub fn score_cqww(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32,
 }
 
 fn score_cqww_cw(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
-    let profile = ContestProfile::for_id(ContestId::CqWwCw);
-    score_cqww_for_profile(&profile, qsos, my_dxcc, my_cqzone)
+    credit::score(ContestId::CqWwCw, qsos, my_dxcc, my_cqzone)
 }
 
 fn score_cqww_ssb(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
-    let profile = ContestProfile::for_id(ContestId::CqWwSsb);
-    score_cqww_for_profile(&profile, qsos, my_dxcc, my_cqzone)
+    credit::score(ContestId::CqWwSsb, qsos, my_dxcc, my_cqzone)
 }
 
 /// Kontynent własnej stacji na podstawie DXCC i strefy CQ.
@@ -1216,110 +1165,16 @@ fn qso_continent(q: &QsoRecord) -> &'static str {
     q.cqz.map_or("EU", |z| cqzone_to_continent(z as u8))
 }
 
-fn score_cqww_for_profile(
-    profile: &ContestProfile,
-    qsos: &[QsoRecord],
-    my_dxcc: u32,
-    my_cqzone: u8,
-) -> (u32, u32, u32) {
-    let my_cont = station_continent(my_dxcc, my_cqzone);
-
-    let mut pts = 0;
-    let mut mults = HashSet::new();
-    let mut seen_qsos = HashSet::new();
-
-    for q in qsos {
-        if validate_band(profile, &q.band, q.freq).is_err()
-            || validate_mode(profile, &q.mode).is_err()
-        {
-            continue;
-        }
-
-        let dedup = contest_dedup_key(profile, q);
-        if !seen_qsos.insert(dedup) {
-            continue;
-        }
-        let band = q.band.trim().to_ascii_lowercase();
-        let their_cont = qso_continent(q);
-
-        if q.dxcc == Some(my_dxcc) {
-            pts += 0;
-        } else if their_cont == my_cont {
-            if my_cont == "NA" {
-                pts += 2;
-            } else {
-                pts += 1;
-            }
-        } else {
-            pts += 3;
-        }
-
-        if let Some(z) = q.cqz
-            && (1..=40).contains(&z)
-        {
-            mults.insert(format!("{band}:Z{z:02}"));
-        }
-        if let Some(country_key) = country_mult_key(q, true) {
-            mults.insert(format!("{band}:{country_key}"));
-        }
-    }
-
-    let mult_count = mults.len() as u32;
-    (pts, mult_count, pts * mult_count)
-}
-
 /// ARRL International DX Contest (CW / SSB):
 /// - Pasma 160–10 m, osobno CW i SSB.
 /// - Ważne QSO wyłącznie W/VE (48 stanów + DC + 14 VE) ↔ DX (`KH6` i `KL7` to DX).
 /// - 3 pkt/QSO; mnożniki per pasmo: W/VE liczy kraje DXCC (bez US/VE), DX liczy 48 stanów + DC + 14 VE.
 fn score_arrl_dx_cw(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
-    let profile = ContestProfile::for_id(ContestId::ArrlDxCw);
-    score_arrl_dx_for_profile(&profile, qsos, my_dxcc, my_cqzone)
+    credit::score(ContestId::ArrlDxCw, qsos, my_dxcc, my_cqzone)
 }
 
 fn score_arrl_dx_ssb(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
-    let profile = ContestProfile::for_id(ContestId::ArrlDxSsb);
-    score_arrl_dx_for_profile(&profile, qsos, my_dxcc, my_cqzone)
-}
-
-fn score_arrl_dx_for_profile(
-    profile: &ContestProfile,
-    qsos: &[QsoRecord],
-    my_dxcc: u32,
-    _my_cqzone: u8,
-) -> (u32, u32, u32) {
-    let my_is_wve = is_w_ve_dxcc(my_dxcc);
-    let mut pts = 0;
-    let mut mults = HashSet::new();
-    let mut seen_qsos = HashSet::new();
-
-    for q in qsos {
-        if validate_band(profile, &q.band, q.freq).is_err()
-            || validate_mode(profile, &q.mode).is_err()
-        {
-            continue;
-        }
-        let dedup = contest_dedup_key(profile, q);
-        if !seen_qsos.insert(dedup) {
-            continue;
-        }
-        let their_is_wve = is_w_ve_station(q);
-        if my_is_wve == their_is_wve {
-            continue;
-        }
-        pts += 3;
-        let band = q.band.trim().to_ascii_lowercase();
-        if my_is_wve {
-            if let Some(country_key) = country_mult_key(q, false) {
-                mults.insert(format!("{band}:{country_key}"));
-            }
-        } else if let Some(st) = extract_exchange_token(q, normalize_us_ve_mult) {
-            mults.insert(format!("{band}:S:{st}"));
-        }
-    }
-
-    let mult_count = mults.len() as u32;
-    (pts, mult_count, pts * mult_count)
+    credit::score(ContestId::ArrlDxSsb, qsos, my_dxcc, my_cqzone)
 }
 
 /// CQ WW RTTY DX Contest:
@@ -1327,50 +1182,7 @@ fn score_arrl_dx_for_profile(
 /// - Punkty: inny kontynent = 3, ten sam kontynent inny kraj = 2, własny kraj = 1.
 /// - Mnożniki per pasmo: strefy CQ (1..=40) + kraje DXCC/WAE + 48 stanów US + DC + 14 obszarów VE.
 fn score_cqww_rtty(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
-    let profile = ContestProfile::for_id(ContestId::CqWwRtty);
-    let my_cont = station_continent(my_dxcc, my_cqzone);
-    let mut pts = 0;
-    let mut mults = HashSet::new();
-    let mut seen_qsos = HashSet::new();
-
-    for q in qsos {
-        if validate_band(&profile, &q.band, q.freq).is_err()
-            || validate_mode(&profile, &q.mode).is_err()
-        {
-            continue;
-        }
-        let dedup = contest_dedup_key(&profile, q);
-        if !seen_qsos.insert(dedup) {
-            continue;
-        }
-        let band = q.band.trim().to_ascii_lowercase();
-        let their_cont = qso_continent(q);
-
-        if q.dxcc == Some(my_dxcc) {
-            pts += 1;
-        } else if their_cont == my_cont {
-            pts += 2;
-        } else {
-            pts += 3;
-        }
-
-        if let Some(z) = q.cqz
-            && (1..=40).contains(&z)
-        {
-            mults.insert(format!("{band}:Z{z:02}"));
-        }
-        if let Some(country_key) = country_mult_key(q, true) {
-            mults.insert(format!("{band}:C:{country_key}"));
-        }
-        if is_w_ve_station(q)
-            && let Some(st) = extract_exchange_token(q, normalize_us_ve_mult)
-        {
-            mults.insert(format!("{band}:S:{st}"));
-        }
-    }
-
-    let mult_count = mults.len() as u32;
-    (pts, mult_count, pts * mult_count)
+    credit::score(ContestId::CqWwRtty, qsos, my_dxcc, my_cqzone)
 }
 
 /// CQ 160-Meter Contest (CW / SSB):
@@ -1378,63 +1190,11 @@ fn score_cqww_rtty(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32
 /// - Punkty: własny kraj = 2, ten sam kontynent inny kraj = 5, inny kontynent = 10, `/MM` = 5 (0 mult).
 /// - Mnożniki (raz w zawodach): 48 stanów US + DC + 14 VE + kraje DXCC/WAE (bez US/VE jako krajów; KH6/KL7 jako DX).
 fn score_cq160_cw(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
-    let profile = ContestProfile::for_id(ContestId::Cq160Cw);
-    score_cq160_for_profile(&profile, qsos, my_dxcc, my_cqzone)
+    credit::score(ContestId::Cq160Cw, qsos, my_dxcc, my_cqzone)
 }
 
 fn score_cq160_ssb(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
-    let profile = ContestProfile::for_id(ContestId::Cq160Ssb);
-    score_cq160_for_profile(&profile, qsos, my_dxcc, my_cqzone)
-}
-
-fn score_cq160_for_profile(
-    profile: &ContestProfile,
-    qsos: &[QsoRecord],
-    my_dxcc: u32,
-    my_cqzone: u8,
-) -> (u32, u32, u32) {
-    let my_cont = station_continent(my_dxcc, my_cqzone);
-    let mut pts = 0;
-    let mut mults = HashSet::new();
-    let mut seen_qsos = HashSet::new();
-
-    for q in qsos {
-        if validate_band(profile, &q.band, q.freq).is_err()
-            || validate_mode(profile, &q.mode).is_err()
-        {
-            continue;
-        }
-        let dedup = contest_dedup_key(profile, q);
-        if !seen_qsos.insert(dedup) {
-            continue;
-        }
-
-        let is_mm = q.callsign.trim().to_ascii_uppercase().ends_with("/MM");
-        if is_mm {
-            pts += 5;
-            continue;
-        }
-
-        let their_cont = qso_continent(q);
-        if q.dxcc == Some(my_dxcc) {
-            pts += 2;
-        } else if their_cont == my_cont {
-            pts += 5;
-        } else {
-            pts += 10;
-        }
-
-        if is_w_ve_station(q) {
-            if let Some(st) = extract_exchange_token(q, normalize_us_ve_mult) {
-                mults.insert(format!("S:{st}"));
-            }
-        } else if let Some(country_key) = country_mult_key(q, true) {
-            mults.insert(format!("C:{country_key}"));
-        }
-    }
-
-    let mult_count = mults.len() as u32;
-    (pts, mult_count, pts * mult_count)
+    credit::score(ContestId::Cq160Ssb, qsos, my_dxcc, my_cqzone)
 }
 
 /// CQ WPX RTTY Contest:
@@ -1442,42 +1202,7 @@ fn score_cq160_for_profile(
 /// - Punkty: wysokie (20/15/10m) 3/2/1, niskie (80/40m) 6/4/2 (inny kontynent / ten sam / własny kraj).
 /// - Mnożniki (raz w zawodach): unikalne prefiksy WPX.
 fn score_wpx_rtty(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
-    let profile = ContestProfile::for_id(ContestId::CqWpxRtty);
-    let my_cont = station_continent(my_dxcc, my_cqzone);
-    let mut pts = 0;
-    let mut mults = HashSet::new();
-    let mut seen_qsos = HashSet::new();
-
-    for q in qsos {
-        if validate_band(&profile, &q.band, q.freq).is_err()
-            || validate_mode(&profile, &q.mode).is_err()
-        {
-            continue;
-        }
-        let dedup = contest_dedup_key(&profile, q);
-        if !seen_qsos.insert(dedup) {
-            continue;
-        }
-        let band = q.band.trim().to_ascii_lowercase();
-        let low = band == "80m" || band == "40m";
-        let their_cont = qso_continent(q);
-
-        if q.dxcc == Some(my_dxcc) {
-            pts += if low { 2 } else { 1 };
-        } else if their_cont == my_cont {
-            pts += if low { 4 } else { 2 };
-        } else {
-            pts += if low { 6 } else { 3 };
-        }
-
-        let prefix = crate::core::prefix::extract_wpx_prefix(&q.callsign);
-        if !prefix.is_empty() {
-            mults.insert(prefix);
-        }
-    }
-
-    let mult_count = mults.len() as u32;
-    (pts, mult_count, pts * mult_count)
+    credit::score(ContestId::CqWpxRtty, qsos, my_dxcc, my_cqzone)
 }
 
 /// Punktacja i mnożniki CQ WPX Contest — `FUNC-002`:
@@ -1496,76 +1221,11 @@ pub fn score_wpx(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, 
 }
 
 fn score_wpx_cw(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
-    let profile = ContestProfile::for_id(ContestId::CqWpxCw);
-    score_wpx_for_profile(&profile, qsos, my_dxcc, my_cqzone)
+    credit::score(ContestId::CqWpxCw, qsos, my_dxcc, my_cqzone)
 }
 
 fn score_wpx_ssb(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
-    let profile = ContestProfile::for_id(ContestId::CqWpxSsb);
-    score_wpx_for_profile(&profile, qsos, my_dxcc, my_cqzone)
-}
-
-fn score_wpx_for_profile(
-    profile: &ContestProfile,
-    qsos: &[QsoRecord],
-    my_dxcc: u32,
-    my_cqzone: u8,
-) -> (u32, u32, u32) {
-    let my_cont = if my_dxcc == 269 {
-        "EU"
-    } else if my_dxcc == 291 || my_dxcc == 1 {
-        "NA"
-    } else {
-        cqzone_to_continent(my_cqzone)
-    };
-
-    let mut pts = 0;
-    let mut mults = HashSet::new();
-
-    let mut seen_qsos = HashSet::new();
-
-    for q in qsos {
-        if validate_band(profile, &q.band, q.freq).is_err()
-            || validate_mode(profile, &q.mode).is_err()
-        {
-            continue;
-        }
-
-        let dedup = contest_dedup_key(profile, q);
-        if !seen_qsos.insert(dedup) {
-            continue;
-        }
-
-        let low = is_low_band(&q.band);
-        let their_cont = q
-            .continent
-            .as_deref()
-            .unwrap_or_else(|| q.cqz.map_or("EU", |z| cqzone_to_continent(z as u8)));
-
-        if !is_valid_wpx_band(&q.band) {
-            continue;
-        }
-
-        if q.dxcc == Some(my_dxcc) {
-            pts += 1;
-        } else if their_cont == my_cont {
-            if my_cont == "NA" {
-                pts += if low { 4 } else { 2 };
-            } else {
-                pts += if low { 2 } else { 1 };
-            }
-        } else {
-            pts += if low { 6 } else { 3 };
-        }
-
-        let prefix = crate::core::prefix::extract_wpx_prefix(&q.callsign);
-        if !prefix.is_empty() {
-            mults.insert(prefix);
-        }
-    }
-
-    let mult_count = mults.len() as u32;
-    (pts, mult_count, pts * mult_count)
+    credit::score(ContestId::CqWpxSsb, qsos, my_dxcc, my_cqzone)
 }
 
 fn score_vhf(qsos: &[QsoRecord], _my_dxcc: u32, _my_cqzone: u8) -> (u32, u32, u32) {
@@ -1672,37 +1332,16 @@ pub fn score_iaru_hf(
     let mut mults = HashSet::new();
     let mut points = 0u32;
     for q in ordered {
-        let band = q.band.trim().to_ascii_lowercase();
-        if !IARU_HF_BANDS.contains(&band.as_str()) {
-            continue;
-        }
-        let Some(mode_group) = iaru_mode_group(&q.mode) else {
+        let Some(key) = credit::iaru_dedup_key(q) else {
             continue;
         };
-        let key = (
-            q.callsign.trim().to_ascii_uppercase(),
-            band.clone(),
-            mode_group,
-        );
         if !seen.insert(key) {
             continue;
         }
-        let Some(mult) = iaru_mult(q) else {
-            continue;
-        };
-        points += match &mult {
-            IaruMult::Hq(_) => 1,
-            IaruMult::Zone(z) if *z == my_ituz => 1,
-            IaruMult::Zone(_) => match continent_of(q) {
-                Some(cont)
-                    if !my_continent.is_empty() && !cont.eq_ignore_ascii_case(my_continent) =>
-                {
-                    5
-                }
-                _ => 3,
-            },
-        };
-        mults.insert((band, mult));
+        if let Some(credit) = credit::iaru_credit(my_ituz, my_continent, q, || continent_of(q)) {
+            points += credit.points;
+            mults.extend(credit.mults);
+        }
     }
     let mult_count = mults.len() as u32;
     (points, mult_count, points * mult_count)
@@ -1842,50 +1481,8 @@ fn extract_two_digit_year(q: &QsoRecord) -> Option<String> {
 /// - Pasma 80–10 m (bez 160 m!), CW + SSB (Mixed: 1× CW + 1× SSB na pasmo).
 /// - Stacja DL: DL=1 pkt, EU=3 pkt, DX=5 pkt; mnożniki per pasmo: kraje DXCC (w tym DL wg regulaminu DARC).
 /// - Stacja spoza DL: wyłącznie z DL = 3 pkt; mnożniki per pasmo: pierwsza litera DOK (26 liter, bez `NM`).
-fn score_wag(qsos: &[QsoRecord], my_dxcc: u32, _my_cqzone: u8) -> (u32, u32, u32) {
-    let profile = ContestProfile::for_id(ContestId::Wag);
-    let my_is_dl = my_dxcc == 230;
-    let mut pts = 0;
-    let mut mults = HashSet::new();
-    let mut seen_qsos = HashSet::new();
-
-    for q in qsos {
-        if validate_band(&profile, &q.band, q.freq).is_err()
-            || validate_mode(&profile, &q.mode).is_err()
-        {
-            continue;
-        }
-        let dedup = contest_dedup_key(&profile, q);
-        if !seen_qsos.insert(dedup) {
-            continue;
-        }
-        let band = q.band.trim().to_ascii_lowercase();
-        let their_is_dl = is_dl_station(q);
-
-        if my_is_dl {
-            if their_is_dl {
-                pts += 1;
-            } else if qso_continent(q) == "EU" {
-                pts += 3;
-            } else {
-                pts += 5;
-            }
-            if let Some(country_key) = country_mult_key(q, false) {
-                mults.insert(format!("{band}:{country_key}"));
-            }
-        } else {
-            if !their_is_dl {
-                continue;
-            }
-            pts += 3;
-            if let Some(dok_letter) = extract_exchange_token(q, extract_wag_dok_district) {
-                mults.insert(format!("{band}:DOK:{dok_letter}"));
-            }
-        }
-    }
-
-    let mult_count = mults.len() as u32;
-    (pts, mult_count, pts * mult_count)
+fn score_wag(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
+    credit::score(ContestId::Wag, qsos, my_dxcc, my_cqzone)
 }
 
 /// EU HF Championship (SCC):
@@ -1893,37 +1490,7 @@ fn score_wag(qsos: &[QsoRecord], my_dxcc: u32, _my_cqzone: u8) -> (u32, u32, u32
 /// - Wyłącznie stacje EU ↔ EU (w tym własny kraj); 1 pkt/QSO.
 /// - Mnożniki per pasmo: unikalny 2-cyfrowy rok pierwszej licencji (`00`..=`99`).
 fn score_eu_hf(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
-    let my_cont = station_continent(my_dxcc, my_cqzone);
-    if my_cont != "EU" {
-        return (0, 0, 0);
-    }
-    let profile = ContestProfile::for_id(ContestId::EuHf);
-    let mut pts = 0;
-    let mut mults = HashSet::new();
-    let mut seen_qsos = HashSet::new();
-
-    for q in qsos {
-        if validate_band(&profile, &q.band, q.freq).is_err()
-            || validate_mode(&profile, &q.mode).is_err()
-        {
-            continue;
-        }
-        let dedup = contest_dedup_key(&profile, q);
-        if !seen_qsos.insert(dedup) {
-            continue;
-        }
-        if qso_continent(q) != "EU" {
-            continue;
-        }
-        pts += 1;
-        let band = q.band.trim().to_ascii_lowercase();
-        if let Some(yy) = extract_two_digit_year(q) {
-            mults.insert(format!("{band}:Y:{yy}"));
-        }
-    }
-
-    let mult_count = mults.len() as u32;
-    (pts, mult_count, pts * mult_count)
+    credit::score(ContestId::EuHf, qsos, my_dxcc, my_cqzone)
 }
 
 fn score_3pt_dxcc(qsos: &[QsoRecord], _my_dxcc: u32, _my_cqzone: u8) -> (u32, u32, u32) {
@@ -1945,53 +1512,11 @@ fn score_3pt_dxcc(qsos: &[QsoRecord], _my_dxcc: u32, _my_cqzone: u8) -> (u32, u3
 /// - DX: z EA/6/8/9 = 3 pkt, z DX = 1 pkt.
 /// - Mnożniki per pasmo: kraje DXCC + 52 prowincje Hiszpanii.
 fn score_king_spain_cw(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
-    let profile = ContestProfile::for_id(ContestId::KingOfSpainCw);
-    score_king_spain_for_profile(&profile, qsos, my_dxcc, my_cqzone)
+    credit::score(ContestId::KingOfSpainCw, qsos, my_dxcc, my_cqzone)
 }
 
 fn score_king_spain_ssb(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
-    let profile = ContestProfile::for_id(ContestId::KingOfSpainSsb);
-    score_king_spain_for_profile(&profile, qsos, my_dxcc, my_cqzone)
-}
-
-fn score_king_spain_for_profile(
-    profile: &ContestProfile,
-    qsos: &[QsoRecord],
-    my_dxcc: u32,
-    _my_cqzone: u8,
-) -> (u32, u32, u32) {
-    let my_is_ea = is_ea_dxcc(my_dxcc);
-    let mut pts = 0;
-    let mut mults = HashSet::new();
-    let mut seen_qsos = HashSet::new();
-
-    for q in qsos {
-        if validate_band(profile, &q.band, q.freq).is_err()
-            || validate_mode(profile, &q.mode).is_err()
-        {
-            continue;
-        }
-        let dedup = contest_dedup_key(profile, q);
-        if !seen_qsos.insert(dedup) {
-            continue;
-        }
-        let their_is_ea = is_ea_station(q);
-        pts += match (my_is_ea, their_is_ea) {
-            (true, true) => 2,
-            (false, true) => 3,
-            (_, false) => 1,
-        };
-        let band = q.band.trim().to_ascii_lowercase();
-        if let Some(country_key) = country_mult_key(q, false) {
-            mults.insert(format!("{band}:C:{country_key}"));
-        }
-        if let Some(prov) = extract_exchange_token(q, normalize_ea_province) {
-            mults.insert(format!("{band}:P:{prov}"));
-        }
-    }
-
-    let mult_count = mults.len() as u32;
-    (pts, mult_count, pts * mult_count)
+    credit::score(ContestId::KingOfSpainSsb, qsos, my_dxcc, my_cqzone)
 }
 
 /// Helvetia Contest (USKA):
@@ -1999,71 +1524,13 @@ fn score_king_spain_for_profile(
 /// - QSO z HB (HB9/HB0 lub ważny kanton) = 10 pkt, ten sam kontynent (nie-HB) = 1 pkt, inny kontynent = 3 pkt.
 /// - Mnożniki per pasmo: kraje DXCC + 26 kantonów CH.
 fn score_helvetia(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
-    let profile = ContestProfile::for_id(ContestId::Helvetia);
-    let my_cont = station_continent(my_dxcc, my_cqzone);
-    let mut pts = 0;
-    let mut mults = HashSet::new();
-    let mut seen_qsos = HashSet::new();
-
-    for q in qsos {
-        if validate_band(&profile, &q.band, q.freq).is_err()
-            || validate_mode(&profile, &q.mode).is_err()
-        {
-            continue;
-        }
-        let dedup = contest_dedup_key(&profile, q);
-        if !seen_qsos.insert(dedup) {
-            continue;
-        }
-        let canton = extract_exchange_token(q, normalize_hb_canton);
-        let their_is_hb = is_hb_station(q) || canton.is_some();
-        if their_is_hb {
-            pts += 10;
-        } else if qso_continent(q) == my_cont {
-            pts += 1;
-        } else {
-            pts += 3;
-        }
-        let band = q.band.trim().to_ascii_lowercase();
-        if let Some(country_key) = country_mult_key(q, false) {
-            mults.insert(format!("{band}:C:{country_key}"));
-        }
-        if let Some(k) = canton {
-            mults.insert(format!("{band}:K:{k}"));
-        }
-    }
-
-    let mult_count = mults.len() as u32;
-    (pts, mult_count, pts * mult_count)
+    credit::score(ContestId::Helvetia, qsos, my_dxcc, my_cqzone)
 }
 
 /// Marconi Memorial HF CW (ARI):
 /// - Pasma 160–10 m, wyłącznie CW; 1 pkt/QSO, mnożniki: kraje DXCC per pasmo.
-fn score_marconi_memorial(qsos: &[QsoRecord], _my_dxcc: u32, _my_cqzone: u8) -> (u32, u32, u32) {
-    let profile = ContestProfile::for_id(ContestId::MarconiMemorial);
-    let mut pts = 0;
-    let mut mults = HashSet::new();
-    let mut seen_qsos = HashSet::new();
-
-    for q in qsos {
-        if validate_band(&profile, &q.band, q.freq).is_err()
-            || validate_mode(&profile, &q.mode).is_err()
-        {
-            continue;
-        }
-        let dedup = contest_dedup_key(&profile, q);
-        if !seen_qsos.insert(dedup) {
-            continue;
-        }
-        pts += 1;
-        let band = q.band.trim().to_ascii_lowercase();
-        if let Some(country_key) = country_mult_key(q, false) {
-            mults.insert(format!("{band}:C:{country_key}"));
-        }
-    }
-
-    let mult_count = mults.len() as u32;
-    (pts, mult_count, pts * mult_count)
+fn score_marconi_memorial(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
+    credit::score(ContestId::MarconiMemorial, qsos, my_dxcc, my_cqzone)
 }
 
 /// All Asian DX Contest (CW / SSB — JARL):
@@ -2072,70 +1539,11 @@ fn score_marconi_memorial(qsos: &[QsoRecord], _my_dxcc: u32, _my_cqzone: u8) -> 
 /// - Punkty: waga pasma (160m=3, 80m/10m=2, 40/20/15m=1) × 1 (AS–AS lub non-AS–AS) lub × 3 (AS–non-AS).
 /// - Mnożniki per pasmo: non-AS liczy prefiksy WPX stacji AS; AS liczy kraje DXCC (bez własnego).
 fn score_all_asian_cw(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
-    let profile = ContestProfile::for_id(ContestId::AllAsianCw);
-    score_all_asian_for_profile(&profile, qsos, my_dxcc, my_cqzone)
+    credit::score(ContestId::AllAsianCw, qsos, my_dxcc, my_cqzone)
 }
 
 fn score_all_asian_ssb(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
-    let profile = ContestProfile::for_id(ContestId::AllAsianSsb);
-    score_all_asian_for_profile(&profile, qsos, my_dxcc, my_cqzone)
-}
-
-fn score_all_asian_for_profile(
-    profile: &ContestProfile,
-    qsos: &[QsoRecord],
-    my_dxcc: u32,
-    my_cqzone: u8,
-) -> (u32, u32, u32) {
-    let my_is_as = station_continent(my_dxcc, my_cqzone) == "AS";
-    let mut pts = 0;
-    let mut mults = HashSet::new();
-    let mut seen_qsos = HashSet::new();
-
-    for q in qsos {
-        if validate_band(profile, &q.band, q.freq).is_err()
-            || validate_mode(profile, &q.mode).is_err()
-        {
-            continue;
-        }
-        let dedup = contest_dedup_key(profile, q);
-        if !seen_qsos.insert(dedup) {
-            continue;
-        }
-        let their_cont = qso_continent(q);
-        let band = q.band.trim().to_ascii_lowercase();
-        let weight: u32 = match band.as_str() {
-            "160m" => 3,
-            "80m" | "10m" => 2,
-            _ => 1,
-        };
-
-        if my_is_as {
-            if q.dxcc == Some(my_dxcc) {
-                continue;
-            }
-            if their_cont == "AS" {
-                pts += weight;
-            } else {
-                pts += weight * 3;
-            }
-            if let Some(country_key) = country_mult_key(q, false) {
-                mults.insert(format!("{band}:C:{country_key}"));
-            }
-        } else {
-            if their_cont != "AS" {
-                continue;
-            }
-            pts += weight;
-            let pfx = crate::core::prefix::extract_wpx_prefix(&q.callsign);
-            if !pfx.is_empty() {
-                mults.insert(format!("{band}:P:{pfx}"));
-            }
-        }
-    }
-
-    let mult_count = mults.len() as u32;
-    (pts, mult_count, pts * mult_count)
+    credit::score(ContestId::AllAsianSsb, qsos, my_dxcc, my_cqzone)
 }
 
 fn score_rda(qsos: &[QsoRecord], _my_dxcc: u32, _my_cqzone: u8) -> (u32, u32, u32) {
@@ -2170,50 +1578,7 @@ fn score_bartg(qsos: &[QsoRecord], _my_dxcc: u32, _my_cqzone: u8) -> (u32, u32, 
 ///   dla stacji spoza UR każde QSO z UR = 10 pkt.
 /// - Mnożniki per pasmo: UR liczy kraje DXCC/WAE; spoza UR liczy kraje DXCC/WAE + 27 obwodów UR.
 fn score_ukrainian(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32, u32) {
-    let profile = ContestProfile::for_id(ContestId::UkrainianDx);
-    let my_is_ur = my_dxcc == 288;
-    let my_cont = station_continent(my_dxcc, my_cqzone);
-    let mut pts = 0;
-    let mut mults = HashSet::new();
-    let mut seen_qsos = HashSet::new();
-
-    for q in qsos {
-        if validate_band(&profile, &q.band, q.freq).is_err()
-            || validate_mode(&profile, &q.mode).is_err()
-        {
-            continue;
-        }
-        let dedup = contest_dedup_key(&profile, q);
-        if !seen_qsos.insert(dedup) {
-            continue;
-        }
-        let their_is_ur = is_ur_station(q);
-        let their_cont = qso_continent(q);
-
-        if !my_is_ur && their_is_ur {
-            pts += 10;
-        } else if q.dxcc == Some(my_dxcc) {
-            pts += 1;
-        } else if their_cont == my_cont {
-            pts += 2;
-        } else {
-            pts += 3;
-        }
-
-        let band = q.band.trim().to_ascii_lowercase();
-        if let Some(country_key) = country_mult_key(q, true) {
-            mults.insert(format!("{band}:C:{country_key}"));
-        }
-        if !my_is_ur
-            && their_is_ur
-            && let Some(oblast) = extract_exchange_token(q, normalize_ur_oblast)
-        {
-            mults.insert(format!("{band}:O:{oblast}"));
-        }
-    }
-
-    let mult_count = mults.len() as u32;
-    (pts, mult_count, pts * mult_count)
+    credit::score(ContestId::UkrainianDx, qsos, my_dxcc, my_cqzone)
 }
 
 /// Wyszukuje regułę konkursu po nazwie kanonicznej lub historycznym aliasie bazowym (z v1.3.0).

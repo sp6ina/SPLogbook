@@ -119,6 +119,7 @@ impl SpLogApp {
     fn drop_log_index(&mut self) {
         self.log.index = None;
         self.cluster.needed.reset();
+        self.cluster.contest.reset();
         self.log.index_stamp += 1;
         self.log.result = None;
         self.log.result_key = None;
@@ -308,6 +309,7 @@ impl SpLogApp {
             .is_none_or(|v| v.cancel_and_wait(LOG_WORKER_SWAP_TIMEOUT));
         // Liczniki „needed” ze starego pliku są nieważne; po zamianie wczyta je nowa klatka.
         let needed_idle = self.cluster.needed.stop(LOG_WORKER_SWAP_TIMEOUT);
+        let contest_idle = self.cluster.contest.stop(LOG_WORKER_SWAP_TIMEOUT);
         self.log.paused_steps |= self.log.pending_steps;
         self.log.pending_steps = 0;
         self.log.submitted = None;
@@ -315,7 +317,7 @@ impl SpLogApp {
         // podmiany są odrzucane (nowe pokolenie / zerwany kanał).
         crate::gui::statistics::invalidate_stats_cache();
         crate::gui::awards_matrix::reset_award_views();
-        let idle = loader_idle && viewer_idle && needed_idle;
+        let idle = loader_idle && viewer_idle && needed_idle && contest_idle;
         if !idle {
             log::warn!("log workers did not leave the database in time before the file swap");
         }
@@ -354,6 +356,7 @@ impl SpLogApp {
             viewer.shutdown();
         }
         self.cluster.needed.stop(NEEDED_SHUTDOWN_TIMEOUT);
+        self.cluster.contest.stop(NEEDED_SHUTDOWN_TIMEOUT);
         self.log.pending_steps = 0;
     }
 
@@ -398,8 +401,9 @@ impl SpLogApp {
             self.log.index = Some(index);
             self.log.index_stamp += 1;
         }
-        // Zapis bez delty: przyrostowa migawka „needed” go nie zna.
+        // Zapis bez delty: przyrostowe migawki go nie znają.
         self.cluster.needed.request_reload();
+        self.cluster.contest.request_reload();
         self.log_view.bump_revision();
     }
 
@@ -418,6 +422,7 @@ impl SpLogApp {
         let mut scp_calls = Vec::new();
         for delta in pending {
             self.cluster.needed.push(&delta);
+            self.cluster.contest.push(&delta);
             if !delta.touches(&journal) {
                 continue;
             }

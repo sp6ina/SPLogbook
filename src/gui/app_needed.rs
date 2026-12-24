@@ -7,6 +7,7 @@
 use super::SpLogApp;
 use crate::cluster::spot_info::{self, SpotMode};
 use crate::cluster::telnet::DxSpot;
+use crate::core::contest_spot::{ContestScope, OwnStation};
 use crate::core::log_index::loader::steps;
 use crate::core::spot_need::{SpotAssessment, SpotFacts, assess, station_key};
 use crate::gui::state::cluster::{BadgeBasis, CachedBadge};
@@ -58,16 +59,50 @@ impl SpLogApp {
         let may_load = index_ready && !loading && self.log.deltas.is_some();
         self.cluster
             .needed
-            .poll(journal, may_load, &self.services.db, wake);
+            .poll(journal, may_load, &self.services.db, wake.clone());
+        // Sesja zawodów jest wczytywana także przy zamkniętym oknie zawodów.
+        match self.contest_scope() {
+            Some(scope) => {
+                let db = &self.services.db;
+                self.cluster.contest.poll(&scope, may_load, db, wake);
+            }
+            None => self.cluster.contest.clear(),
+        }
     }
 
-    /// Czeka (najwyżej `timeout`), aż migawka „needed” odpowiada bieżącemu dziennikowi. Dla
+    /// Zakres statusów zawodów: aktywna sesja aktywnego dziennika, własna stacja (jak w wyniku
+    /// zawodów) i strefy krajów.
+    pub(crate) fn contest_scope(&mut self) -> Option<ContestScope> {
+        self.active_contest_session()?;
+        let matcher = &self.services.prefix_matcher;
+        let version = Some(matcher.rules_version());
+        if self.cluster.country_zones.0 != version {
+            self.cluster.country_zones = (version, Arc::new(matcher.country_zones()));
+        }
+        let station = &self.config.station;
+        let country = matcher.lookup(&station.callsign);
+        let own = OwnStation {
+            dxcc: self.own_contest_dxcc(),
+            cq_zone: station.cq_zone as u8,
+            itu_zone: station.itu_zone,
+            continent: country.map(|country| country.continent).unwrap_or_default(),
+        };
+        let session = self.active_contest_session()?;
+        let mut custom = self.config.custom_contests.iter();
+        let custom = custom.any(|contest| contest.name == session.contest_name);
+        let zones = Arc::clone(&self.cluster.country_zones.1);
+        Some(ContestScope::new(session, custom, own, zones))
+    }
+
+    /// Czeka (najwyżej `timeout`), aż migawki spotów odpowiadają bieżącemu dziennikowi. Dla
     /// testów i pomiaru.
     pub fn settle_needed(&mut self, timeout: std::time::Duration) -> bool {
         let deadline = std::time::Instant::now() + timeout;
         loop {
             self.poll_log_pipeline();
-            if self.cluster.needed.is_settled(&self.active_journal.id) {
+            let scope = self.contest_scope();
+            let contest = scope.is_none_or(|scope| self.cluster.contest.is_settled(&scope));
+            if contest && self.cluster.needed.is_settled(&self.active_journal.id) {
                 return true;
             }
             if std::time::Instant::now() >= deadline {

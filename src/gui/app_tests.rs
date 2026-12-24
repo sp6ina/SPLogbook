@@ -15107,5 +15107,7 @@ mod spot_status;
 #[path = "app_bandmap_status_tests.rs"]
 mod bandmap_status;
 
+#[path = "app_contest_spot_tests.rs"]
+mod contest_spots;
 #[path = "app_spot_tuning_tests.rs"]
 mod spot_tuning;

@@ -12,6 +12,7 @@
 use super::LogDatabase;
 use super::schema::{ORDER_CHRONO_ASC, ORDER_CHRONO_DESC, QSO_SQL, qso_from_row};
 use crate::core::adif::{AdifEngine, ExportHeader};
+use crate::core::contest_spot::{ContestScope, ContestSnapshot};
 use crate::core::csv_export::{CsvColumn, CsvDelimiter, csv_header_line, csv_row_line};
 use crate::core::qso::QsoRecord;
 use rusqlite::{Result, params};
@@ -200,6 +201,27 @@ impl LogDatabase {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    /// QSO sesji zawodów gotowe do oceny spotów i `qso_history.seq`, w jednej migawce odczytu;
+    /// `None` — anulowano.
+    pub fn contest_snapshot(
+        &self,
+        scope: &ContestScope,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<(i64, ContestSnapshot)>> {
+        let session = scope.session();
+        let (from, to) = session.chrono_window();
+        let (seq, rows) = self.read_snapshot(|db| {
+            Ok((
+                db.history_seq()?,
+                db.qsos_in_chrono_window(&session.journal_id, from, to)?,
+            ))
+        })?;
+        if cancelled() {
+            return Ok(None);
+        }
+        Ok(Some((seq, ContestSnapshot::new(scope.clone(), &rows))))
     }
 
     /// Eksport ADI dziennika w porządku chronologicznym z polami `qso_extra`; zwraca liczbę

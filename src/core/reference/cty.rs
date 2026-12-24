@@ -29,7 +29,7 @@
 //! `cty.dat`. Longitudes are stored internally with the conventional sign
 //! (+ East), i.e. negated with respect to both files.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::path::Path;
 
@@ -72,6 +72,15 @@ pub struct CtyOverrides {
 struct AliasTarget {
     entity: usize,
     overrides: CtyOverrides,
+}
+
+/// Zones of one entity according to the prefixes listed for it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EntityZones {
+    pub cq: BTreeSet<u32>,
+    pub itu: BTreeSet<u32>,
+    /// `true` when a complete callsign is listed in a CQ zone its prefixes do not have.
+    pub exceptions: bool,
 }
 
 /// Fully resolved attributes for one callsign.
@@ -672,6 +681,31 @@ impl CtyData {
 
     pub fn entities(&self) -> &[CtyEntity] {
         &self.entities
+    }
+
+    /// Every zone each entity (keyed by its primary prefix) has in this file.
+    pub fn entity_zones(&self) -> HashMap<String, EntityZones> {
+        let mut zones = vec![EntityZones::default(); self.entities.len()];
+        let cq_zone = |target: &AliasTarget| {
+            let entity = &self.entities[target.entity];
+            target.overrides.cq_zone.unwrap_or(entity.cq_zone)
+        };
+        for target in self.prefixes.values() {
+            let entity = &self.entities[target.entity];
+            let of_entity = &mut zones[target.entity];
+            of_entity.cq.insert(cq_zone(target));
+            let itu = target.overrides.itu_zone.unwrap_or(entity.itu_zone);
+            of_entity.itu.insert(itu);
+        }
+        for target in self.exact.values() {
+            let of_entity = &mut zones[target.entity];
+            of_entity.exceptions |= !of_entity.cq.contains(&cq_zone(target));
+        }
+        let entities = self.entities.iter();
+        entities
+            .map(|entity| entity.primary_prefix.clone())
+            .zip(zones)
+            .collect()
     }
 
     pub fn prefix_count(&self) -> usize {

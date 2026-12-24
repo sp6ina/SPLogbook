@@ -25,6 +25,17 @@ impl SpLogApp {
             .filter(|s| s.is_active() && s.belongs_to(&self.active_journal.id))
     }
 
+    /// Kraj własnej stacji w punktacji i statusach zawodów; nieznany znak liczy się jak polski.
+    pub(crate) fn own_contest_dxcc(&self) -> u32 {
+        let own = self
+            .services
+            .prefix_matcher
+            .lookup(&self.config.station.callsign);
+        own.map(|info| info.dxcc)
+            .filter(|dxcc| *dxcc > 0)
+            .unwrap_or(269)
+    }
+
     /// Rozpoczyna sesję wybranych zawodów. Numeracja zaczyna się od 001.
     pub fn start_contest_session(&mut self) {
         let sent = default_sent_exchange(

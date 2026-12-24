@@ -104,6 +104,9 @@ impl From<rusqlite::Error> for DbError {
 /// Wynik operacji [`DbHandle`].
 pub type DbResult<T> = Result<T, DbError>;
 
+/// Wynik odczytu wewnątrz zadania [`DbHandle::read_blocking`].
+pub type ReadResult<T> = rusqlite::Result<T>;
+
 /// Stan uchwytu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DbMode {

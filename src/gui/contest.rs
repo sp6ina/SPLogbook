@@ -232,12 +232,7 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         })
         .unwrap_or_default();
 
-    let my_dxcc: u32 = app
-        .services
-        .prefix_matcher
-        .lookup(&app.config.station.callsign)
-        .and_then(|m| if m.dxcc > 0 { Some(m.dxcc) } else { None })
-        .unwrap_or(269);
+    let my_dxcc = app.own_contest_dxcc();
     let my_cqzone = app.config.station.cq_zone as u8;
 
     // Rodzaj mnożnika i pasma dla macierzy mnożników.

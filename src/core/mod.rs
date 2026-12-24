@@ -17,6 +17,7 @@ pub mod clubs;
 pub mod contest_multipliers;
 pub mod contest_rules;
 pub mod contest_session;
+pub mod contest_spot;
 pub mod contest_stats;
 pub mod crash_report;
 pub mod credentials;
