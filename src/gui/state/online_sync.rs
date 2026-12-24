@@ -176,6 +176,8 @@ pub enum SyncTab {
 pub enum SyncEffect {
     /// Zmienione dane referencyjne (aktualizacja baz): przebudowa indeksu, SCP i dyplomów.
     RebuildLog,
+    /// Pobrano nową listę użytkowników LoTW.
+    ReloadLotwUsers,
     /// Zmienione kolumny spoza `LogIndex` i dyplomów (`*_qsl_sent` po uploadzie, bez delty):
     /// wyłącznie unieważnienie tych wierszy w cache stron.
     InvalidateRows(Vec<i64>),

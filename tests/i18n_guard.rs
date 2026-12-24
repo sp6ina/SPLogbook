@@ -611,6 +611,10 @@ fn no_string_errors_in_domain() {
 /// Ograniczone do maksymalnie 40 pozycji, wyłącznie dla nazw własnych, skrótów technicznych i jednostek.
 const IDENTICAL_ALLOWED: &[(&str, &str)] = &[
     (
+        "alerts.toast",
+        "Same parametry i jednostka kHz; po rosyjsku jednostka jest przetłumaczona",
+    ),
+    (
         "app.author",
         "Nazwisko autora programu i znak krótkofalarski",
     ),

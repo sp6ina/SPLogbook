@@ -1282,7 +1282,7 @@
   "export.cabrillo_toast": "Saved Cabrillo 3.0: {file}",
   "plugins.window_title": "🧩 Plugin Manager (Rhai)",
   "plugins.heading": "🧩 User Plugin System — Rhai",
-  "plugins.description": "Safe, embedded Rhai language. Hooks: on_startup(), on_qso_logged(call_sign, band, mode, freq_mhz, is_atno), on_dx_spot(spotter, dx_call, freq_khz, band, comment, is_ft8), on_spot_badge(dx_call, band, freq_khz, badge), on_rig_state(freq_mhz, mode, connected), on_band_opened(band), on_workspace_changed(name), on_pota_info(reference, name, active), on_sota_info(reference, name, points), on_contest_qso(call_sign, band, mode, sent, received, contest), on_wsjtx_decode(call_sign, grid, snr, freq_hz, message, is_cq, mark). Functions: log(text), notify(text), qso_count(), qso_field(name), worked_before(call), worked_before(call, band, mode), dxcc_of(call), band_of(freq_mhz), bandplan_mode(freq_mhz), language(), utc_date(), utc_time(), utc_hour(), memory_get(key), memory_set(key, value), switch_page(name). Each hook call has a time and query limit.",
+  "plugins.description": "Safe, embedded Rhai language. Hooks: on_startup(), on_qso_logged(call_sign, band, mode, freq_mhz, is_atno), on_dx_spot(spotter, dx_call, freq_khz, band, comment, is_ft8), on_spot_badge(dx_call, band, freq_khz, badge), on_spot_alert(dx_call, freq_khz, band, mode, status, rules), on_rig_state(freq_mhz, mode, connected), on_band_opened(band), on_workspace_changed(name), on_pota_info(reference, name, active), on_sota_info(reference, name, points), on_contest_qso(call_sign, band, mode, sent, received, contest), on_wsjtx_decode(call_sign, grid, snr, freq_hz, message, is_cq, mark). Functions: log(text), notify(text), qso_count(), qso_field(name), worked_before(call), worked_before(call, band, mode), dxcc_of(call), band_of(freq_mhz), bandplan_mode(freq_mhz), language(), utc_date(), utc_time(), utc_hour(), memory_get(key), memory_set(key, value), switch_page(name). Each hook call has a time and query limit.",
   "plugins.enabled": "Enabled",
   "plugins.directory": "Directory:",
   "plugins.reload": "🔄 Reload",
@@ -1991,7 +1991,6 @@
   "qso.qsl_manager_hint": "QSL manager",
   "qso.rec_stop": "STOP",
   "cluster.auto_tune_status": "Auto-tune → {call} on {freq} kHz",
-  "cluster.atno_alert": "⭐ New DXCC: {call} on {band} ({freq} kHz)",
   "cluster.split_tx": "split: transmit on {freq} kHz",
   "cluster.split_unspecified": "The spot says \"UP\" without a frequency — set your transmit frequency manually.",
   "cluster.spot_settings": "Spot settings",
@@ -2254,5 +2253,15 @@
   "settings.notifications_menu": "Sounds and alerts",
   "notify.spot_alerts": "Spot alerts",
   "notify.qso_saved_sound": "Sound after a saved QSO",
-  "notify.band_opening": "Band opening: sound and message"
+  "notify.band_opening": "Band opening: sound and message",
+  "alerts.toast": "{status}: {call} · {band} · {freq} kHz — {rules}",
+  "alerts.toast_heard": "{by} hears you: {call} · {band} · {freq} kHz — {rules}",
+  "alerts.toast_more": "More alerts: {count}. All of them are in the alert history.",
+  "alerts.starter_new_country": "New country (ATNO)",
+  "alerts.starter_band_or_slot": "New band or slot",
+  "alerts.starter_unconfirmed_lotw": "Unconfirmed country, station uses LoTW",
+  "alerts.starter_multiplier": "Contest multiplier",
+  "alerts.starter_watched": "Watched callsigns",
+  "alerts.starter_own_call": "Someone hears me",
+  "alerts.rule_unreadable_name": "Rule from a newer version"
 }

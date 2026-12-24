@@ -182,6 +182,15 @@ impl SpotMark {
         }
     }
 
+    /// Nazwa statusu dla wtyczek (`on_spot_alert`): nowy kraj ma ją także w zawodach.
+    #[must_use]
+    pub const fn hook_id(self) -> &'static str {
+        match self {
+            Self::Contest { atno: true, .. } => SpotBadgeKind::NewDxcc.id(),
+            _ => self.id(),
+        }
+    }
+
     /// Kolor wybrany przez operatora, a bez niego kolor motywu.
     #[must_use]
     pub fn color(self, palette: &Palette) -> Color32 {

@@ -765,6 +765,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub notifications: NotificationSettings,
 
+    /// Reguły i cisza alertów spotów.
+    #[serde(default)]
+    pub spot_alerts: crate::core::spot_alert::SpotAlertSettings,
+
     /// Widoczność i kolejność elementów paska stanu.
     #[serde(default)]
     pub status_bar: StatusBarConfig,
@@ -907,6 +911,7 @@ impl std::fmt::Debug for AppConfig {
             .field("theme_custom", &self.theme_custom)
             .field("spot_colors", &self.spot_colors)
             .field("notifications", &self.notifications)
+            .field("spot_alerts", &self.spot_alerts)
             .field("status_bar", &self.status_bar)
             .field("bandmap", &self.bandmap)
             .finish()
@@ -2035,6 +2040,7 @@ impl Default for AppConfig {
             theme_custom: ThemeCustomization::default(),
             spot_colors: SpotColors::default(),
             notifications: NotificationSettings::default(),
+            spot_alerts: crate::core::spot_alert::SpotAlertSettings::default(),
             status_bar: StatusBarConfig::default(),
             bandmap: crate::core::bandmap_view::BandmapConfig::default(),
         }

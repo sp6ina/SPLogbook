@@ -29,7 +29,7 @@
 use super::bridge::{PluginCommand, PluginSnapshot};
 use super::{
     ContestQsoHookContext, DecodeHookContext, PluginEngine, PluginEvalError, PluginInfo,
-    PluginState, QsoHookContext, api,
+    PluginState, QsoHookContext, SpotAlertHookContext, api,
 };
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -81,6 +81,7 @@ pub enum PluginHook {
         freq_khz: f64,
         badge: String,
     },
+    SpotAlert(SpotAlertHookContext),
 }
 
 impl PluginHook {
@@ -98,6 +99,7 @@ impl PluginHook {
             Self::ContestQso(_) => "on_contest_qso",
             Self::WsjtxDecode(_) => "on_wsjtx_decode",
             Self::SpotBadge { .. } => "on_spot_badge",
+            Self::SpotAlert(_) => "on_spot_alert",
         }
     }
 
@@ -137,6 +139,7 @@ impl PluginHook {
                 freq_khz,
                 badge,
             } => engine.run_on_spot_badge(dx_call, band, *freq_khz, badge),
+            Self::SpotAlert(alert) => engine.run_on_spot_alert(alert),
         }
     }
 }
@@ -388,6 +391,13 @@ impl PluginHost {
                 freq_khz,
                 badge: badge.to_string(),
             });
+        }
+    }
+
+    /// Queues `on_spot_alert(dx_call, freq_khz, band, mode, status, rules)`.
+    pub fn run_on_spot_alert(&self, alert: impl FnOnce() -> SpotAlertHookContext) {
+        if self.has_hook("on_spot_alert") {
+            self.dispatch(PluginHook::SpotAlert(alert()));
         }
     }
 

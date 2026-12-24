@@ -466,7 +466,7 @@ pub fn parse_dx_spot(line: &str) -> Option<DxSpot> {
     if trimmed.is_empty() {
         return None;
     }
-    let (spotter, freq_str, dx_call, comment, time_utc) = if let Some(caps) = spot_regex()
+    let (spotter, freq_str, dx_call, comment, time_utc, history) = if let Some(caps) = spot_regex()
         .captures(trimmed)
         .or_else(|| spot_regex_no_z().captures(trimmed))
     {
@@ -476,6 +476,7 @@ pub fn parse_dx_spot(line: &str) -> Option<DxSpot> {
             caps.get(3)?.as_str().to_uppercase(),
             caps.get(4)?.as_str().trim().to_string(),
             caps.get(5)?.as_str().to_string(),
+            false,
         )
     } else {
         let caps = sh_dx_regex().captures(trimmed)?;
@@ -485,6 +486,7 @@ pub fn parse_dx_spot(line: &str) -> Option<DxSpot> {
             caps.get(2)?.as_str().to_uppercase(),
             caps.get(4)?.as_str().trim().to_string(),
             caps.get(3)?.as_str().to_string(),
+            true,
         )
     };
 
@@ -521,7 +523,10 @@ pub fn parse_dx_spot(line: &str) -> Option<DxSpot> {
         received_at: jiff::Timestamp::now().as_second(),
         coords: None,
         award: None,
-        origin: crate::cluster::aggregator::SpotOrigin::new(source),
+        origin: crate::cluster::aggregator::SpotOrigin {
+            history,
+            ..crate::cluster::aggregator::SpotOrigin::new(source)
+        },
         rbn,
     })
 }

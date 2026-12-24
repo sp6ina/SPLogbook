@@ -34,7 +34,7 @@ impl SpLogApp {
 
     /// Odległość (km) od lokatora stacji do środka kraju znaku (z pliku krajów); `None` bez
     /// lokatora stacji albo dla nieznanego prefiksu.
-    fn distance_to_callsign_km(&self, callsign: &str) -> Option<f64> {
+    pub(super) fn distance_to_callsign_km(&self, callsign: &str) -> Option<f64> {
         let mine = locator_to_coordinates(&self.config.station.gridsquare).ok()?;
         let info = self.services.prefix_matcher.lookup(callsign)?;
         let there = crate::core::geo::Coordinates::new(info.latitude, info.longitude);

@@ -11,6 +11,9 @@ pub const MAX_VISIBLE_TOASTS: usize = 4;
 /// Limit całej kolejki (widoczne + oczekujące).
 pub const MAX_QUEUED_TOASTS: usize = 12;
 
+/// Najwięcej dymków alertów spotów naraz: zostaje miejsce na resztę powiadomień.
+pub const MAX_ALERT_TOASTS: usize = 3;
+
 /// Ważność powiadomienia.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ToastSeverity {
@@ -75,6 +78,8 @@ pub struct Toast {
     pub message: String,
     /// Moment, w którym toast po raz pierwszy stał się widoczny (start odliczania).
     shown_at: Option<Instant>,
+    /// Alert spotu ([`ToastQueue::push_alert`]).
+    alert: bool,
 }
 
 /// Kolejka toastów w kolejności dodawania; widoczne są pierwsze [`MAX_VISIBLE_TOASTS`].
@@ -143,8 +148,28 @@ impl ToastQueue {
             severity,
             message,
             shown_at: None,
+            alert: false,
         });
         id
+    }
+
+    /// Czy jest miejsce na dymek alertu: niczego nie wypycha i nie zajmuje całej kolejki.
+    #[must_use]
+    pub fn accepts_alert(&self) -> bool {
+        let alerts = self.toasts.iter().filter(|toast| toast.alert).count();
+        alerts < MAX_ALERT_TOASTS && self.toasts.len() < MAX_QUEUED_TOASTS
+    }
+
+    /// Dodaje dymek alertu spotu; `false`, gdy nie ma na niego miejsca.
+    pub fn push_alert(&mut self, message: impl Into<String>) -> bool {
+        let accepted = self.accepts_alert();
+        if accepted {
+            let id = self.push(ToastSeverity::Info, message);
+            if let Some(toast) = self.toasts.iter_mut().find(|toast| toast.id == id) {
+                toast.alert = true;
+            }
+        }
+        accepted
     }
 
     /// Uruchamia odliczanie dla nowo widocznych toastów i usuwa wygasłe.

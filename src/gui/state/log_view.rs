@@ -4,7 +4,7 @@
 use crate::core::qso::QsoRecord;
 use crate::gui::drill_filter::DrillFilter;
 use crate::gui::pagination::{PaginationInput, PaginationWindow, paginate};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 
 /// Atomowa akcja w historii operacji Undo/Redo (DATA-004)
 /// Rozmiary strony dziennika do wyboru; 0 = wszystkie wiersze.
@@ -40,7 +40,6 @@ pub struct LogViewState {
     pub stats_tab: usize,
     pub undo_stack: VecDeque<UndoAction>,
     pub redo_stack: VecDeque<UndoAction>,
-    pub lotw_users_cache: HashMap<String, bool>,
     /// Rośnie przy każdej zmianie dziennika widocznej dla widoków pochodnych (statystyki,
     /// mapa, dyplomy, okno zawodów).
     pub log_revision: u64,
@@ -61,7 +60,6 @@ impl Default for LogViewState {
             stats_tab: 0,
             undo_stack: VecDeque::new(),
             redo_stack: VecDeque::new(),
-            lotw_users_cache: HashMap::new(),
             log_revision: 0,
         }
     }
@@ -105,7 +103,6 @@ mod tests {
         assert_eq!(state.stats_tab, 0);
         assert_eq!(state.undo_stack.len(), 0);
         assert_eq!(state.redo_stack.len(), 0);
-        assert_eq!(state.lotw_users_cache.len(), 0);
         assert_eq!(state.log_revision, 0);
     }
 

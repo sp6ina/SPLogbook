@@ -107,6 +107,10 @@ impl SpLogApp {
         self.poll_wsjtx();
         self.poll_js8call();
         self.poll_sync_events();
+        let now = jiff::Timestamp::now().as_second();
+        if let Some(secs) = self.cluster.alerts.engine.next_event_in(now) {
+            ctx.request_repaint_after(std::time::Duration::from_secs(secs));
+        }
     }
 
     /// Odbiera i aplikuje asynchroniczne zdarzenia z centralnej magistrali EventBus
@@ -358,7 +362,7 @@ impl SpLogApp {
             .map(|rx| rx.try_iter().collect())
             .unwrap_or_default();
         events.extend(self.poll_award_spots());
-        self.alert_on_awaiting_spots(jiff::Timestamp::now().as_second());
+        self.poll_spot_alerts(jiff::Timestamp::now().as_second());
         for evt in events {
             match evt {
                 ClusterEvent::Connected { addr, login } => {
@@ -368,9 +372,9 @@ impl SpLogApp {
                         .arg("login", &login)
                         .text(self.gui.appearance.language);
                     self.cluster.connected = true;
-                    self.cluster
-                        .skimmer_control
-                        .connected(jiff::Timestamp::now().as_second());
+                    let now = jiff::Timestamp::now().as_second();
+                    self.cluster.skimmer_control.connected(now);
+                    self.cluster.alerts.connected_at = Some(now);
                     self.cluster.connecting = false;
                     self.cluster.status_text.clone_from(&msg);
                     self.gui
@@ -429,10 +433,17 @@ impl SpLogApp {
 
     /// Spot z DX Clustera albo z API POTA/SOTA. Ponowne zgłoszenie tej samej stacji odświeża
     /// spot w agregatorze (wiek, komentarz, zgłaszający) bez utraty tagu POTA/SOTA (F-08);
-    /// alert i hooki pluginów działają tylko dla nowej stacji.
+    /// hooki pluginów działają tylko dla nowej stacji, a reguły alertów sprawdzają też kolejne
+    /// zgłoszenia.
     fn accept_cluster_spot(&mut self, spot: crate::cluster::telnet::DxSpot) {
         use crate::cluster::aggregator::SpotIngest;
-        match self.ingest_spot(spot) {
+        let report = self.spot_report(&spot);
+        let now = jiff::Timestamp::now().as_second();
+        let outcome = self.ingest_spot(spot);
+        if outcome.is_accepted() {
+            self.alert_on_report(report, now);
+        }
+        match outcome {
             SpotIngest::Rejected(_) => {}
             SpotIngest::Merged => {
                 let spot = self.cluster.spots[0].clone();
@@ -440,7 +451,6 @@ impl SpLogApp {
             }
             SpotIngest::New => {
                 let spot = self.cluster.spots[0].clone();
-                self.alert_on_spot(&spot);
                 self.services
                     .event_bus
                     .publish(crate::core::events::AppEvent::DxSpot {
@@ -665,6 +675,9 @@ impl SpLogApp {
         while let Ok(effect) = self.online.sync_effect_rx.try_recv() {
             match effect {
                 crate::gui::state::online_sync::SyncEffect::RebuildLog => rebuild = true,
+                crate::gui::state::online_sync::SyncEffect::ReloadLotwUsers => {
+                    self.cluster.alerts.lotw.reload();
+                }
                 crate::gui::state::online_sync::SyncEffect::InvalidateRows(ids) => {
                     self.log.pages.invalidate(&ids);
                 }

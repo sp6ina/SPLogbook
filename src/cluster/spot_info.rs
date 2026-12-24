@@ -72,7 +72,8 @@ pub fn spot_freq_hz(frequency_khz: f64) -> u64 {
 }
 
 /// Kategoria filtra listy spotów.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SpotCategory {
     Cw,
     Phone,

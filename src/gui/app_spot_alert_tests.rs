@@ -6,10 +6,19 @@
 
 use super::spot_status::{SPOTS, status_app, unloaded_app};
 use super::*;
+use crate::cloud::updater::DatabaseUpdater;
 use crate::cluster::telnet::{ClusterEvent, DxSpot};
+use crate::core::contest_spot::ContestNeed;
 use crate::core::i18n::{Language, key, tr};
+use crate::core::lotw_users::LotwListError;
+use crate::core::spot_alert::{
+    AlertAction, AlertConditions, AlertEngine, AlertRule, AlertSound, Continent, LotwCondition,
+    SpotAlertSettings,
+};
 use crate::core::station::NotificationSettings;
-use crate::gui::state::SpotBadgeKind;
+use crate::gui::state::online_sync::SyncEffect;
+use crate::gui::state::spot_alerts::AwaitingSpot;
+use crate::gui::state::{SpotBadgeKind, ToastSeverity};
 use crate::media::sounds::{Chime, played};
 use std::sync::mpsc::Sender;
 
@@ -28,6 +37,23 @@ impl Lcg {
     fn pick<'a, T: ?Sized>(&mut self, from: &[&'a T]) -> &'a T {
         from[self.below(from.len())]
     }
+}
+
+fn now() -> i64 {
+    jiff::Timestamp::now().as_second()
+}
+
+/// Świeży spot innej stacji; `time_utc` to teraz.
+fn heard(call: &str, frequency_khz: f64, comment: &str) -> DxSpot {
+    let mut spot = s9_spot(call, frequency_khz, comment);
+    spot.spotter = "SP9XYZ".to_string();
+    spot.time_utc = jiff::Timestamp::now().strftime("%H%M").to_string();
+    spot
+}
+
+/// Spot z linii węzła.
+fn line(text: &str) -> DxSpot {
+    crate::cluster::telnet::parse_dx_spot(text).unwrap()
 }
 
 /// Kanał zdarzeń klastra bez sieci.
@@ -115,7 +141,9 @@ async fn v160_1d_the_alert_and_the_wsjtx_mark_always_agree_with_the_badge() {
             let khz = khz + f64::from(n) * 0.1;
             let comment = random.pick(&["", "CW", "FT8", "SSB up 5"]);
             app.cluster.spots.clear();
-            let spot = s9_spot(&call, khz, comment);
+            // Bez pamięci powtórzeń i limitów z poprzednich spotów.
+            app.cluster.alerts.engine = AlertEngine::default();
+            let spot = heard(&call, khz, comment);
             send(&mut app, &node, std::slice::from_ref(&spot));
             let badge = app.cluster_spot_badge(&app.cluster.spots[0].clone());
             let expected: Vec<String> = (badge == SpotBadgeKind::NewDxcc)
@@ -129,7 +157,7 @@ async fn v160_1d_the_alert_and_the_wsjtx_mark_always_agree_with_the_badge() {
                 new += 1;
             }
 
-            let ft8 = app.cluster_spot_badge(&s9_spot(&call, khz, "FT8"));
+            let ft8 = app.cluster_spot_badge(&heard(&call, khz, "FT8"));
             let mark = app.wsjtx_mark(&call, &spot.band, "FT8");
             let expected = match ft8 {
                 SpotBadgeKind::NewDxcc => WsjtxMark::NewDxcc,
@@ -156,12 +184,12 @@ fn v160_1d_a_spot_before_the_log_waits_for_it() {
     let mut app = unloaded_app(dir.path());
     store(&mut app, "SP9ZZ", "20m", "CW", 269);
     let node = node(&mut app);
-    let mut stale = s9_spot("SP1OLD", 21_010.0, "CW");
+    let mut stale = heard("SP1OLD", 21_010.0, "CW");
     stale.received_at -= 11 * 60;
     let spots = [
-        s9_spot("JA1XX", 14_010.0, "CW"),
-        s9_spot("DL2XX", 21_010.0, "CW"),
-        s9_spot("SP3XX", 14_030.0, "CW"),
+        heard("JA1XX", 14_010.0, "CW"),
+        heard("DL2XX", 21_010.0, "CW"),
+        heard("SP3XX", 14_030.0, "CW"),
         stale,
     ];
     send(&mut app, &node, &spots);
@@ -181,15 +209,17 @@ fn v160_1d_waiting_spots_are_bounded_and_must_still_be_listed() {
     let mut app = unloaded_app(dir.path());
     let node = node(&mut app);
     app.config.cluster_spots.max_spots = 5000;
-    send(&mut app, &node, &[s9_spot("JA1XX", 14_010.0, "CW")]);
+    send(&mut app, &node, &[heard("JA1XX", 14_010.0, "CW")]);
     app.cluster.spots.clear();
     let many: Vec<DxSpot> = (0..3000)
-        .map(|n| s9_spot(&format!("DL{n}A"), 14_000.0 + f64::from(n % 300), "CW"))
+        .map(|n| heard(&format!("DL{n}A"), 14_000.0 + f64::from(n % 300), "CW"))
         .collect();
     send(&mut app, &node, &many);
     assert_eq!(app.cluster.alerts.awaiting.len(), 1000);
     assert!(app.settle_log(SETTLE) && app.settle_needed(SETTLE));
-    app.poll_cluster_events();
+    for _ in 0..1000 / AwaitingSpot::PER_FRAME {
+        app.poll_cluster_events();
+    }
     assert_eq!(alerted(&mut app), Vec::<String>::new());
     assert!(app.cluster.alerts.awaiting.is_empty());
 }
@@ -200,13 +230,13 @@ fn v160_1d_after_a_journal_change_the_alert_uses_the_new_journal() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = status_app(dir.path());
     let node = node(&mut app);
-    send(&mut app, &node, &[s9_spot("DL7XX", 14_010.0, "CW")]);
+    send(&mut app, &node, &[heard("DL7XX", 14_010.0, "CW")]);
     assert_eq!(alerted(&mut app), Vec::<String>::new());
 
     app.active_journal.id = "PORTABLE".to_string();
     app.rebuild_awards_full();
     app.poll_log_pipeline();
-    send(&mut app, &node, &[s9_spot("DL8XX", 14_020.0, "CW")]);
+    send(&mut app, &node, &[heard("DL8XX", 14_020.0, "CW")]);
     assert_eq!(alerted(&mut app), Vec::<String>::new(), "not loaded yet");
     assert!(app.settle_log(SETTLE) && app.settle_needed(SETTLE));
     app.poll_cluster_events();
@@ -362,7 +392,7 @@ fn v160_1d_each_switch_controls_only_its_own_event() {
         let node = node(&mut app);
         app.config.notifications = settings;
         let _ = played::take();
-        send(&mut app, &node, &[s9_spot("JA1XX", 14_010.0, "CW")]);
+        send(&mut app, &node, &[heard("JA1XX", 14_010.0, "CW")]);
         app.entry.callsign = "DL1ZZ".to_string();
         app.entry.band = "20m".to_string();
         app.entry.mode = "CW".to_string();
@@ -475,11 +505,481 @@ fn v160_1d_only_a_new_country_alerts_by_default() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = status_app(dir.path());
     let node = node(&mut app);
-    let spots = SPOTS.map(|(call, khz, comment, _)| s9_spot(call, khz, comment));
+    let spots = SPOTS.map(|(call, khz, comment, _)| heard(call, khz, comment));
     send(&mut app, &node, &spots);
     assert_eq!(alerted(&mut app), ["JA1XX"]);
     let mut respot = spots[0].clone();
     respot.spotter = "SP1AAA".to_string();
     send(&mut app, &node, &[respot]);
     assert_eq!(alerted(&mut app), Vec::<String>::new(), "merged");
+}
+
+fn toasts(app: &SpLogApp) -> Vec<String> {
+    let toasts = app.gui.chrome.toasts.iter();
+    toasts.map(|toast| toast.message.clone()).collect()
+}
+
+fn history(app: &SpLogApp) -> Vec<(String, Vec<String>)> {
+    let alerts = app.cluster.alerts.engine.history().iter();
+    alerts
+        .map(|alert| (alert.spot.dx_call.clone(), alert.rule_names.clone()))
+        .collect()
+}
+
+/// Jedyna reguła aplikacji: nazwa `Mine`, dymek i dźwięk.
+fn only_rule(app: &mut SpLogApp, when: AlertConditions) {
+    app.config.spot_alerts.rules = vec![
+        AlertRule {
+            id: 100,
+            name: "Mine".to_string(),
+            starter: None,
+            enabled: true,
+            when,
+            action: AlertAction {
+                sound: Some(AlertSound::Low),
+                ..AlertAction::default()
+            },
+        }
+        .into(),
+    ];
+}
+
+fn calls(patterns: &[&str]) -> AlertConditions {
+    AlertConditions {
+        calls: patterns.iter().map(|call| (*call).to_string()).collect(),
+        ..AlertConditions::default()
+    }
+}
+
+/// Partia, którą węzeł przysyła po połączeniu (`sh/dx` i stare linie), nie alarmuje; spoty na
+/// żywo — tak, także gdy stację znała już historia.
+#[test]
+fn v160_1d_the_first_batch_after_connecting_is_silent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = status_app(dir.path());
+    let node = node(&mut app);
+    node.send(ClusterEvent::Connected {
+        addr: "node:7300".to_string(),
+        login: "SP6INA".to_string(),
+    })
+    .unwrap();
+    let time = jiff::Timestamp::now().strftime("%H%M");
+    let before = jiff::Timestamp::from_second(now() - 5 * 60)
+        .unwrap()
+        .strftime("%H%M");
+    let batch = [
+        line(&format!(
+            " 14010.0  JA1XX       24-Dec-2026 {time}Z  CW              <SP9XYZ>"
+        )),
+        line(&format!(
+            "DX de SP9XYZ:    14020.0  JA2XX        CW                    {before}Z"
+        )),
+    ];
+    send(&mut app, &node, &batch);
+    assert_eq!(app.cluster.spots.len(), 2, "still listed");
+    assert_eq!(alerted(&mut app), Vec::<String>::new());
+    let live = |call: &str, khz: &str| {
+        line(&format!(
+            "DX de SP8AAA:    {khz}  {call}        CW                    {time}Z"
+        ))
+    };
+    send(
+        &mut app,
+        &node,
+        &[live("JA1XX", "14010.0"), live("JA3XX", "14030.0")],
+    );
+    assert_eq!(alerted(&mut app), ["JA1XX", "JA3XX"]);
+}
+
+/// Zgłoszenie scalone z wpisem listy dopiero spełnia regułę: pierwszy człowiek, drugie
+/// zgłoszenie, pierwszy skimmer z Europy.
+#[test]
+fn v160_1d_a_merged_report_can_complete_a_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = status_app(dir.path());
+    let node = node(&mut app);
+    let time = jiff::Timestamp::now().strftime("%H%M");
+    let skimmer = |by: &str, call: &str| {
+        line(&format!(
+            "DX de {by}-#:    14010.0  {call}        CW 25 dB 22 WPM CQ           {time}Z"
+        ))
+    };
+    let human = AlertConditions {
+        humans_only: true,
+        ..calls(&["DL*"])
+    };
+    only_rule(&mut app, human);
+    send(&mut app, &node, &[skimmer("K1TTT", "DL5XX")]);
+    assert_eq!(history(&app).len(), 0);
+    let mut person = heard("DL5XX", 14_010.0, "");
+    send(&mut app, &node, &[person.clone()]);
+    assert_eq!(history(&app).len(), 1);
+
+    let two = AlertConditions {
+        min_reports: Some(2),
+        ..calls(&["DL*"])
+    };
+    only_rule(&mut app, two);
+    app.cluster.alerts.engine.forget_repeats();
+    person.dx_call = "DL6XX".to_string();
+    send(&mut app, &node, &[person.clone(), person.clone()]);
+    assert_eq!(history(&app).len(), 1, "the same reporter twice");
+    person.spotter = "SP8AAA".to_string();
+    send(&mut app, &node, &[person]);
+    assert_eq!(history(&app).len(), 2);
+
+    let near = AlertConditions {
+        spotter_continents: vec![Continent::Eu],
+        ..calls(&["DL*"])
+    };
+    only_rule(&mut app, near);
+    app.cluster.alerts.engine.forget_repeats();
+    send(&mut app, &node, &[skimmer("K1TTT", "DL7XX")]);
+    assert_eq!(history(&app).len(), 2);
+    send(&mut app, &node, &[skimmer("DL9GTB", "DL7XX")]);
+    assert_eq!(history(&app).len(), 3);
+}
+
+/// QSO zapisane, zanim przyszedł spot albo wczytał się dziennik: stacja nie jest już nowa.
+#[test]
+fn v160_1d_a_qso_saved_before_the_alert_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = status_app(dir.path());
+    let node = node(&mut app);
+    store(&mut app, "JA9ZZ", "20m", "CW", 339);
+    app.poll_log_pipeline();
+    send(&mut app, &node, &[heard("JA1XX", 14_010.0, "CW")]);
+    assert_eq!(alerted(&mut app), Vec::<String>::new());
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = unloaded_app(dir.path());
+    let node = super::spot_alerts::node(&mut app);
+    send(&mut app, &node, &[heard("JA1XX", 14_010.0, "CW")]);
+    store(&mut app, "JA9ZZ", "20m", "CW", 339);
+    assert!(app.settle_log(SETTLE) && app.settle_needed(SETTLE));
+    app.poll_cluster_events();
+    assert_eq!(alerted(&mut app), Vec::<String>::new());
+}
+
+/// Własny spot i jego echo z klastra nie alarmują. „Ktoś mnie słyszy” mówi kto, gdzie i jak.
+#[test]
+fn v160_1d_the_own_call_rule_tells_who_hears_me() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = status_app(dir.path());
+    app.config.station.callsign = "SP6INA".to_string();
+    app.config.station.gridsquare = "JO81".to_string();
+    let node = node(&mut app);
+    let own = AlertConditions {
+        own_call: true,
+        ..AlertConditions::default()
+    };
+    only_rule(&mut app, own);
+    let mut echo = heard("SP6INA/P", 14_010.0, "CQ");
+    echo.spotter = "SP6INA".to_string();
+    send(&mut app, &node, &[echo, heard("DL5XX", 14_010.0, "CW")]);
+    assert_eq!(toasts(&app), Vec::<String>::new());
+    let time = jiff::Timestamp::now().strftime("%H%M");
+    let skimmer = line(&format!(
+        "DX de K1TTT-#:   14010.0  SP6INA/P     CW 23 dB 22 WPM CQ           {time}Z"
+    ));
+    send(&mut app, &node, &[skimmer]);
+    assert_eq!(
+        toasts(&app),
+        ["K1TTT (NA), 23 dB hears you: SP6INA/P · 20m · 14010.0 kHz — Mine"]
+    );
+}
+
+/// Zalew 1000 pasujących spotów: najwyżej trzy dymki naraz, ostrzeżenie zostaje, dźwięki w
+/// limicie, wszystko w historii i jeden zbiorczy komunikat. Radio i formularz bez zmian.
+#[test]
+fn v160_1d_a_flood_leaves_room_for_warnings() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = status_app(dir.path());
+    app.config.cluster_spots.max_spots = 5000;
+    let node = node(&mut app);
+    only_rule(&mut app, calls(&["JA*"]));
+    let _ = played::take();
+    let warning = "disk almost full";
+    app.gui
+        .chrome
+        .push_status_toast(ToastSeverity::Warning, warning);
+    let before = (app.cat.rig_state.frequency_hz, app.entry.callsign.clone());
+    let spots: Vec<DxSpot> = (0..1000)
+        .map(|n| heard(&format!("JA{n}X"), 14_000.0 + f64::from(n % 300), "CW"))
+        .collect();
+    send(&mut app, &node, &spots);
+    let shown = toasts(&app);
+    assert_eq!(shown.len(), 4, "{shown:?}");
+    assert_eq!(shown[0], warning);
+    assert_eq!(played::take(), vec![Chime::Duplicate; 4]);
+    assert_eq!(history(&app).len(), 200);
+    assert_eq!(app.cluster.alerts.engine.unread(), 200);
+    let after = (app.cat.rig_state.frequency_hz, app.entry.callsign.clone());
+    assert_eq!(
+        after, before,
+        "an alert never touches the radio or the form"
+    );
+
+    // Zbiorczy komunikat czeka na miejsce i pojawia się raz.
+    app.poll_spot_alerts(now() + 40);
+    assert_eq!(toasts(&app).len(), 4);
+    app.gui.chrome.toasts = crate::gui::state::ToastQueue::default();
+    app.poll_spot_alerts(now() + 40);
+    app.poll_spot_alerts(now() + 80);
+    let more = "More alerts: 997. All of them are in the alert history.";
+    assert_eq!(toasts(&app), [more]);
+}
+
+/// Podczas nadawania alert nie gra, a po nim nic nie jest odtwarzane; dymek jest zawsze.
+#[tokio::test]
+async fn v160_1d_no_sound_while_transmitting() {
+    type Change = fn(&mut SpLogApp, bool);
+    let causes: [(&str, Change); 5] = [
+        ("radio", |app, on| {
+            app.cat.connected = on;
+            app.cat.ptt_active = on;
+        }),
+        ("rig state", |app, on| {
+            app.cat.connected = on;
+            app.cat.rig_state.ptt = on;
+        }),
+        ("cw", |app, on| {
+            let buffer = &mut app.gui.dialogs.cw_terminal_dialog.buffer;
+            buffer.abort();
+            if on {
+                buffer.append_to_queue("CQ TEST");
+            }
+        }),
+        ("wsjtx", |app, on| {
+            let mut status = s8_status("WSJT-X", 14_074_000);
+            let WsjtxMessage::Status(state) = &mut status else {
+                panic!("not a status")
+            };
+            state.transmitting = on;
+            s8_feed(app, vec![status]);
+        }),
+        ("stale wsjtx", |app, on| {
+            let mut status = s8_status("WSJT-X", 14_074_000);
+            if let WsjtxMessage::Status(state) = &mut status {
+                state.transmitting = true;
+            }
+            s8_feed(app, vec![status]);
+            // Program zniknął bez pożegnania ponad minutę temu.
+            let ago = std::time::Duration::from_secs(if on { 1 } else { 61 });
+            app.digital.wsjtx.last_message = std::time::Instant::now().checked_sub(ago);
+        }),
+    ];
+    for (cause, change) in causes {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = status_app(dir.path());
+        let node = node(&mut app);
+        only_rule(&mut app, calls(&["JA*"]));
+        let _ = played::take();
+        change(&mut app, true);
+        app.gui.chrome.toasts = crate::gui::state::ToastQueue::default();
+        send(&mut app, &node, &[heard("JA1XX", 14_010.0, "CW")]);
+        assert_eq!(played::take(), [], "{cause}");
+        assert_eq!(toasts(&app).len(), 1, "{cause}");
+        change(&mut app, false);
+        app.poll_cluster_events();
+        assert_eq!(
+            played::take(),
+            [],
+            "{cause}: a skipped sound is not played later"
+        );
+        send(&mut app, &node, &[heard("JA2XX", 14_020.0, "CW")]);
+        assert_eq!(played::take(), [Chime::Duplicate], "{cause}");
+    }
+
+    // Klucz głosowy z PTT.
+    let dir = tempfile::tempdir().unwrap();
+    let app = status_app(dir.path());
+    let task = app.voice_keyer.tx.begin(true);
+    assert!(app.alert_moment(now()).transmitting);
+    drop(task);
+    assert!(!app.alert_moment(now()).transmitting);
+}
+
+/// Reguła z mnożnikiem działa tylko w trwającej sesji.
+#[test]
+fn v160_1d_a_multiplier_rule_ends_with_the_contest() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = status_app(dir.path());
+    app.config.station.callsign = "SP6INA".to_string();
+    app.config.station.cq_zone = 15;
+    let node = node(&mut app);
+    let mult = AlertConditions {
+        contest: vec![ContestNeed::DoubleMult, ContestNeed::Mult],
+        ..AlertConditions::default()
+    };
+    only_rule(&mut app, mult);
+    send(&mut app, &node, &[heard("DL5XX", 14_010.0, "CW")]);
+    assert_eq!(history(&app).len(), 0, "no session");
+    app.contest.name = "CQ World Wide DX Contest (CW)".to_string();
+    app.start_contest_session();
+    app.poll_log_pipeline();
+    send(&mut app, &node, &[heard("DL6XX", 14_020.0, "CW")]);
+    assert!(app.settle_needed(SETTLE));
+    app.poll_cluster_events();
+    assert_eq!(history(&app).len(), 1, "waited for the session");
+    let shown = toasts(&app);
+    let alert = shown.iter().find(|toast| toast.ends_with("— Mine"));
+    assert!(alert.unwrap().starts_with("⚑⚑"), "{shown:?}");
+    app.end_contest_session();
+    app.poll_log_pipeline();
+    send(&mut app, &node, &[heard("DL7XX", 14_030.0, "CW")]);
+    assert_eq!(history(&app).len(), 1, "the contest is over");
+}
+
+/// Dekod WSJT-X alarmuje tylko w regule, która wybrała to źródło.
+#[tokio::test]
+async fn v160_1d_wsjtx_decodes_need_their_own_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = status_app(dir.path());
+    let _rx = wsjtx_app(&mut app);
+    app.config.cluster_spots.wsjtx_cq_spots = true;
+    let decode = |app: &mut SpLogApp, message: &str| {
+        let mut decode = s8_decode("WSJT-X", message);
+        decode.time_ms = (now().rem_euclid(86_400) * 1000) as u32;
+        let decode = WsjtxMessage::Decode(decode);
+        s8_feed(app, vec![s8_status("WSJT-X", 14_074_000), decode]);
+    };
+    decode(&mut app, "CQ JA1XX PM95");
+    assert_eq!(app.cluster.spots.len(), 1);
+    assert_eq!(history(&app).len(), 0);
+    let selected = AlertConditions {
+        sources: vec![crate::cluster::aggregator::SpotSource::Wsjtx],
+        ..calls(&["JA*"])
+    };
+    only_rule(&mut app, selected);
+    decode(&mut app, "CQ JA2XX PM95");
+    assert_eq!(
+        history(&app),
+        [("JA2XX".to_string(), vec!["Mine".to_string()])]
+    );
+}
+
+/// Lista LoTW: bez pliku warunek jest niespełniony; plik czyta wątek w tle; zły plik nie
+/// zastępuje dobrych danych ani na dysku, ani w pamięci; nowy plik wchodzi po pobraniu.
+#[test]
+fn v160_1d_the_lotw_list_is_loaded_and_replaced_safely() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = status_app(dir.path());
+    let node = node(&mut app);
+    let path = app.database_dir().join("lotw-user-activity.csv");
+    let settle = |app: &mut SpLogApp| {
+        app.poll_spot_alerts(now());
+        let deadline = std::time::Instant::now() + SETTLE;
+        while app.cluster.alerts.lotw.is_loading() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            app.poll_spot_alerts(now());
+        }
+    };
+    let on_lotw = AlertConditions {
+        lotw: Some(LotwCondition {
+            max_days: 30,
+            base_call: false,
+        }),
+        ..calls(&["DL*"])
+    };
+    only_rule(&mut app, on_lotw);
+    settle(&mut app);
+    assert_eq!(
+        app.cluster.alerts.lotw.error(),
+        Some(&LotwListError::Missing)
+    );
+    send(&mut app, &node, &[heard("DL5XX", 14_010.0, "CW")]);
+    assert_eq!(history(&app).len(), 0);
+
+    let day = |ago: i64| {
+        let at = jiff::Timestamp::from_second(now() - ago * 86_400).unwrap();
+        at.strftime("%Y-%m-%d,%H:%M:%S").to_string()
+    };
+    let list = format!("DL6XX,{}\nDL7XX,{}\n", day(3), day(300));
+    DatabaseUpdater::store_lotw_users(&path, list.as_bytes()).unwrap();
+    app.online
+        .sync_effect_tx
+        .send(SyncEffect::ReloadLotwUsers)
+        .unwrap();
+    app.poll_online_sync_logs();
+    settle(&mut app);
+    assert_eq!(app.cluster.alerts.lotw.error(), None);
+    assert!(app.cluster.alerts.lotw.file_time().is_some());
+    let spots = ["DL5XX", "DL6XX", "DL6XX/P", "DL7XX"].map(|call| heard(call, 14_020.0, "CW"));
+    app.cluster.spots.clear();
+    send(&mut app, &node, &spots);
+    assert_eq!(
+        history(&app),
+        [("DL6XX".to_string(), vec!["Mine".to_string()])]
+    );
+
+    let refused = DatabaseUpdater::store_lotw_users(&path, b"<html>error 503</html>\n");
+    assert!(refused.is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), list);
+    std::fs::write(&path, "damaged\nfile\n").unwrap();
+    app.cluster.alerts.lotw.reload();
+    settle(&mut app);
+    assert_eq!(
+        app.cluster.alerts.lotw.error(),
+        Some(&LotwListError::NotAList)
+    );
+    assert!(app.cluster.alerts.lotw.find("DL6XX").is_some(), "kept");
+    DatabaseUpdater::store_lotw_users(&path, format!("DL5XX,{}\n", day(1)).as_bytes()).unwrap();
+    app.cluster.alerts.lotw.reload();
+    settle(&mut app);
+    assert!(app.cluster.alerts.lotw.find("DL5XX").is_some());
+    assert!(app.cluster.alerts.lotw.find("DL6XX").is_none(), "replaced");
+}
+
+/// Reguły są zapisywane w konfiguracji; plik sprzed zmiany daje zestaw startowy, a reguła z
+/// przyszłości nie psuje reszty ustawień i wraca do pliku bez zmian.
+#[test]
+fn v160_1d_the_rules_are_saved_with_the_settings() {
+    let mut value = serde_json::to_value(AppConfig::default()).unwrap();
+    value.as_object_mut().unwrap().remove("spot_alerts");
+    let old: AppConfig = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(old.spot_alerts, SpotAlertSettings::default());
+
+    let future = serde_json::json!({"id": 7, "name": "X", "enabled": true, "aurora": 5});
+    value["spot_alerts"] = serde_json::json!({ "rules": [future], "muted": true });
+    let mut loaded: AppConfig = serde_json::from_value(value).unwrap();
+    assert!(loaded.spot_alerts.muted);
+    assert_eq!(loaded.spot_alerts.active().count(), 0);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("station_config.json");
+    loaded.save_to_file(&path).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(saved["spot_alerts"]["rules"][0], future);
+}
+
+/// Hak `on_spot_alert` dostaje znak, częstotliwość, pasmo, emisję, status i nazwy reguł.
+#[test]
+fn v160_1d_the_plugin_hook_gets_the_alert() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("alert.rhai"),
+        r#"fn on_spot_alert(dx_call, freq_khz, band, mode, status, rules) {
+            notify(dx_call + " " + freq_khz + " " + band + " " + mode + " " + status + " " + rules);
+        }"#,
+    )
+    .unwrap();
+    let logs = tempfile::tempdir().unwrap();
+    let mut app = status_app(logs.path());
+    app.config.plugins_enabled = true;
+    let timeout = std::time::Duration::from_secs(10);
+    let host = &app.services.plugin_engine;
+    host.set_enabled(true);
+    host.load_dir(dir.path());
+    assert!(host.wait_idle(timeout));
+    let node = node(&mut app);
+    send(&mut app, &node, &[heard("JA1XX", 14_010.5, "CW")]);
+    assert!(app.services.plugin_engine.wait_idle(timeout));
+    app.gui.chrome.toasts = crate::gui::state::ToastQueue::default();
+    app.process_plugin_commands();
+    assert_eq!(
+        toasts(&app),
+        [r#"JA1XX 14010.5 20m CW new_dxcc ["New country (ATNO)"]"#]
+    );
 }

@@ -65,7 +65,20 @@ pub const MAX_SPOT_FIELD_CHARS: usize = 32;
 pub const SPOT_FREQ_KHZ_RANGE: std::ops::RangeInclusive<f64> = 135.0..=300_000_000.0;
 
 /// Źródło spotu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum SpotSource {
     /// DX Cluster (Telnet).
     #[default]
@@ -273,6 +286,9 @@ pub struct SpotOrigin {
     /// Człowiek, od którego pochodzi zgłaszający wpisu; `None`, gdy to zgłoszenie
     /// automatyczne. Na stercie, żeby `DxSpot` w `ClusterEvent::Spot` nie urósł.
     pub human: Option<Box<HumanReport>>,
+    /// Wiersz historii `sh/dx`, o którą program prosi węzeł po połączeniu: stary spot z nowym
+    /// czasem odbioru.
+    pub history: bool,
 }
 
 impl SpotOrigin {
@@ -285,6 +301,7 @@ impl SpotOrigin {
             first_seen: 0,
             reporters: SpotReporters::new(),
             human: None,
+            history: false,
         }
     }
 

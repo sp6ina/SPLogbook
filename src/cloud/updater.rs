@@ -419,8 +419,9 @@ impl DatabaseUpdater {
 
     /// Pobiera listę aktywnych użytkowników LoTW (lotw-user-activity.csv)
     pub async fn update_lotw_users(dest_path: &Path) -> Result<usize, UpdaterError> {
-        let url = "https://lotw.arrl.org/lotw-user-activity.csv";
-        Self::download_file(url, dest_path).await
+        let bytes = Self::download("https://lotw.arrl.org/lotw-user-activity.csv").await?;
+        Self::store_lotw_users(dest_path, &bytes)?;
+        Ok(bytes.len())
     }
 
     /// Pobiera archiwum plików krajów do pamięci z limitem rozmiaru.
@@ -453,7 +454,21 @@ impl DatabaseUpdater {
         Ok(buffer.into_inner())
     }
 
+    /// Zapisuje pobraną listę użytkowników LoTW. Plik, który nie jest listą (np. strona z błędem),
+    /// nie zastępuje dotychczasowego.
+    pub fn store_lotw_users(dest_path: &Path, bytes: &[u8]) -> Result<(), UpdaterError> {
+        crate::core::lotw_users::LotwUsers::read(bytes, bytes.len() as u64)
+            .map_err(|e| UpdaterError::Other(format!("not a LoTW user list: {e:?}")))?;
+        write_file_atomic_sync(dest_path, bytes)
+    }
+
     async fn download_file(url: &str, dest_path: &Path) -> Result<usize, UpdaterError> {
+        let bytes = Self::download(url).await?;
+        write_file_atomic_sync(dest_path, &bytes)?;
+        Ok(bytes.len())
+    }
+
+    async fn download(url: &str) -> Result<Vec<u8>, UpdaterError> {
         let client = crate::core::http::http_client_with_timeout(30);
 
         let mut resp = client
@@ -485,11 +500,7 @@ impl DatabaseUpdater {
         {
             buffer.push(&chunk)?;
         }
-        let bytes = buffer.into_inner();
-
-        write_file_atomic_sync(dest_path, &bytes)?;
-
-        Ok(bytes.len())
+        Ok(buffer.into_inner())
     }
 }
 

@@ -735,6 +735,25 @@ impl PluginEngine {
         );
     }
 
+    /// Wywołuje hak `on_spot_alert(dx_call, freq_khz, band, mode, status, rules)` dla alertu spotu;
+    /// `status` to nazwa jak w `on_spot_badge` albo — w zawodach — `double_mult`, `mult`,
+    /// `possible_mult`, `new_qso`, `dupe` lub `not_counted` (nowy kraj to zawsze `new_dxcc`), a
+    /// `rules` to tablica nazw reguł, które pasują. Nieznana emisja jest pusta.
+    pub fn run_on_spot_alert(&self, alert: &SpotAlertHookContext) {
+        let rules: rhai::Array = alert.rules.iter().map(|rule| rule.clone().into()).collect();
+        self.run_hook(
+            "on_spot_alert",
+            &[
+                alert.dx_call.clone().into(),
+                alert.freq_khz.into(),
+                alert.band.clone().into(),
+                alert.mode.clone().into(),
+                alert.status.clone().into(),
+                rules.into(),
+            ],
+        );
+    }
+
     /// Wywołuje hak `on_sota_info(reference, name, points)` po zapytaniu SOTA.
     pub fn run_on_sota_info(&self, reference: &str, name: &str, points: i64) {
         self.run_hook(
@@ -757,6 +776,17 @@ pub struct ContestQsoHookContext {
     pub sent: String,
     pub received: String,
     pub contest: String,
+}
+
+/// Dane przekazywane do haka `on_spot_alert`.
+#[derive(Debug, Clone, Default)]
+pub struct SpotAlertHookContext {
+    pub dx_call: String,
+    pub freq_khz: f64,
+    pub band: String,
+    pub mode: String,
+    pub status: String,
+    pub rules: Vec<String>,
 }
 
 /// Dane przekazywane do haka `on_wsjtx_decode`; `mark` to `new_dxcc`, `new_band`,
@@ -908,6 +938,9 @@ mod tests {
                 fn on_spot_badge(dx_call, band, freq_khz, badge) {
                     log("badge " + dx_call + " " + band + " " + badge);
                 }
+                fn on_spot_alert(dx_call, freq_khz, band, mode, status, rules) {
+                    log("alert " + dx_call + " " + band + " " + mode + " " + status + " " + rules.len + " " + rules[1]);
+                }
             "#,
         );
         assert!(engine.has_hook("on_wsjtx_decode"));
@@ -930,12 +963,21 @@ mod tests {
             mark: "new_dxcc".into(),
         });
         engine.run_on_spot_badge("JA1ABC", "15m", 21_025.0, "new_band");
+        engine.run_on_spot_alert(&SpotAlertHookContext {
+            dx_call: "JA1ABC".into(),
+            freq_khz: 21_025.0,
+            band: "15m".into(),
+            mode: "CW".into(),
+            status: "new_band".into(),
+            rules: vec!["Asia".into(), "Bands".into()],
+        });
         assert_eq!(
             engine.drain_log(),
             [
                 "contest SP9ABC 20m CW 001 015 SP-DX",
                 "decode K1ABC FN42 -12 14075500 true new_dxcc",
                 "badge JA1ABC 15m new_band",
+                "alert JA1ABC 15m CW new_band 2 Bands",
             ]
         );
     }

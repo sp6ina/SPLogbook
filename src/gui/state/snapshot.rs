@@ -138,6 +138,12 @@ impl<S: DeltaSnapshot> SnapshotState<S> {
         self.current().map_or(0, |_| self.version)
     }
 
+    /// Czy trwa pełne wczytanie.
+    #[must_use]
+    pub const fn is_loading(&self) -> bool {
+        self.pending.is_some()
+    }
+
     /// Czy migawka zakresu jest gotowa i nic nie czeka na nałożenie ani wczytanie.
     #[must_use]
     pub fn is_settled(&self, key: &S::Key) -> bool {

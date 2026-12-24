@@ -38,7 +38,8 @@ pub const MAX_SPOTS_PER_SOURCE: usize = 300;
 const MAX_COMMENT_CHARS: usize = 120;
 
 /// Program dyplomowy spotu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AwardProgram {
     Pota,
     Sota,

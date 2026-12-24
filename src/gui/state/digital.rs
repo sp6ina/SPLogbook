@@ -42,6 +42,8 @@ pub struct WsjtxLinkState {
     pub marks_stale: bool,
     /// `ClusterState::badge_epoch`, dla którego policzono oceny.
     pub marks_epoch: u64,
+    /// Kiedy odezwała się którakolwiek instancja.
+    pub last_message: Option<std::time::Instant>,
     pub only_cq: bool,
     /// Edytowane ustawienia; trafiają do konfiguracji dopiero po zastosowaniu.
     pub draft: Option<WsjtxSettings>,

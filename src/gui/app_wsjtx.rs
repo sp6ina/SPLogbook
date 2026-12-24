@@ -84,6 +84,7 @@ impl SpLogApp {
     pub fn poll_wsjtx(&mut self) {
         while let Ok(msg) = self.digital.wsjtx_rx.try_recv() {
             self.digital.wsjtx_packets_count += 1;
+            self.digital.wsjtx.last_message = Some(std::time::Instant::now());
             match msg {
                 WsjtxMessage::Heartbeat { id } => {
                     self.digital
@@ -228,7 +229,10 @@ impl SpLogApp {
             origin: SpotOrigin::new(SpotSource::Wsjtx),
             rbn: None,
         };
-        let _ = self.ingest_spot(spot);
+        let report = self.spot_report(&spot);
+        if self.ingest_spot(spot).is_accepted() {
+            self.alert_on_report(report, jiff::Timestamp::now().as_second());
+        }
     }
 
     fn forget_wsjtx_client(&mut self, id: &str) {

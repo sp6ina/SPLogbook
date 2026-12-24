@@ -1318,7 +1318,9 @@ mod tests {
             .iter()
             .flat_map(|effect| match effect {
                 SyncEffect::InvalidateRows(ids) => ids.clone(),
-                SyncEffect::RebuildLog => panic!("an upload must not rebuild the log"),
+                SyncEffect::RebuildLog | SyncEffect::ReloadLotwUsers => {
+                    panic!("an upload must not reload anything")
+                }
             })
             .collect();
         invalidated.sort_unstable();

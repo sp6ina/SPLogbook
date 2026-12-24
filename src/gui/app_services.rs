@@ -175,9 +175,13 @@ impl SpLogApp {
                     }
                 };
 
-            let lotw_path = db_dir.join("lotw-user-activity.csv");
+            let lotw_path = db_dir.join(crate::core::lotw_users::FILE_NAME);
             match crate::cloud::updater::DatabaseUpdater::update_lotw_users(&lotw_path).await {
-                Ok(bytes) => ok_parts.push(format!("LoTW ({} KB)", bytes / 1024)),
+                Ok(bytes) => {
+                    ok_parts.push(format!("LoTW ({} KB)", bytes / 1024));
+                    let _ =
+                        effects.send(crate::gui::state::online_sync::SyncEffect::ReloadLotwUsers);
+                }
                 Err(e) => err_parts.push(format!("LoTW: {e}")),
             }
 

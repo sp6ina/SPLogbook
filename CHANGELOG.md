@@ -61,6 +61,24 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   the sound after a saved QSO and the band opening alert. All are on by default and are stored in
   the settings. Before, one switch that was not saved turned off all three.
 - WSJT-X window: marks for a new mode, a new slot and a worked but unconfirmed station.
+- Alert rules for spots. A rule has conditions that must all hold: the award or contest status,
+  callsign patterns with `*` and `?` and exclusions, bands, mode class, countries, continents, the
+  source of the spot, human reports only, the number of independent reports, the continent of the
+  spotter, the distance of the nearest skimmer, a text in the comment, POTA / SOTA, the last LoTW
+  upload of the station, and the own callsign on the cluster ("someone hears me"). It also has its
+  own message, sound and repeat interval. Six rules are ready; only "New country (ATNO)" is on, so
+  the program alerts as before. A rule from a newer version that this one does not understand is
+  switched off and kept unchanged.
+- Protection against a flood of alerts: a rule stays silent about the same station on the same band
+  and mode class for its interval (15 minutes by default), several matching rules give one alert,
+  sounds and messages have a limit per minute, and one message sums up the rest. Alert messages
+  never push out warnings and errors. Old spots do not alert: a report older than 10 minutes or
+  from before the connection to the node, and the `sh/dx` history of the node.
+- Alert sounds can be muted for a time, until revoked or in quiet hours, also across midnight. No
+  alert sound plays while the station transmits (radio, voice keyer, CW, WSJT-X).
+- The list of LoTW users is read in the background from the file that **Update online databases
+  (SCP, LoTW)** downloads. A damaged download does not replace the previous list.
+- Plugins: a new hook `on_spot_alert(dx_call, freq_khz, band, mode, status, rules)`.
 - Theme personalization: colours of the spot statuses. Three sets (from the theme, colour-blind
   safe, like N1MM) and an own colour for each status. A colour with a contrast below 4.5:1 is not
   used and the window says why; two nearly equal colours give a warning.
