@@ -983,3 +983,128 @@ fn v160_1d_the_plugin_hook_gets_the_alert() {
         [r#"JA1XX 14010.5 20m CW new_dxcc ["New country (ATNO)"]"#]
     );
 }
+
+/// `C-LOW-02`: spoty, które czekały na dziennik, przepadają po wyłączeniu alertów.
+#[test]
+fn v160_1d1_c_low_02_waiting_spots_end_with_the_alerts() {
+    for on_again in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = unloaded_app(dir.path());
+        let node = node(&mut app);
+        send(&mut app, &node, &[heard("JA1XX", 14_010.0, "CW")]);
+        assert_eq!(app.cluster.alerts.awaiting.len(), 1);
+        app.config.notifications.spot_alerts = false;
+        app.poll_cluster_events();
+        app.config.notifications.spot_alerts = on_again;
+        assert!(app.settle_log(SETTLE) && app.settle_needed(SETTLE));
+        app.poll_cluster_events();
+        assert_eq!(history(&app).len(), 0, "on again: {on_again}");
+        // Następny spot alarmuje już normalnie.
+        send(&mut app, &node, &[heard("JA2XX", 14_020.0, "CW")]);
+        assert_eq!(history(&app).len(), usize::from(on_again));
+    }
+}
+
+/// `C-LOW-02`: spot czeka na QSO właściwej sesji zawodów także wtedy, gdy ich wczytywanie się
+/// jeszcze nie zaczęło albo wczytana jest poprzednia sesja.
+#[test]
+fn v160_1d1_c_low_02_an_alert_waits_for_its_own_contest_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = status_app(dir.path());
+    app.config.station.callsign = "SP6INA".to_string();
+    app.config.station.cq_zone = 15;
+    let node = node(&mut app);
+    let mult = AlertConditions {
+        contest: vec![ContestNeed::DoubleMult, ContestNeed::Mult],
+        ..AlertConditions::default()
+    };
+    only_rule(&mut app, mult);
+    let contests = ["CQ World Wide DX Contest (CW)", "SP DX Contest"];
+    for (n, contest) in contests.into_iter().enumerate() {
+        app.contest.name = contest.to_string();
+        app.start_contest_session();
+        let spot = heard(&format!("DL{}XX", n + 5), 14_010.0 + n as f64, "CW");
+        send(&mut app, &node, &[spot]);
+        assert_eq!(history(&app).len(), n, "{contest}: not loaded yet");
+        assert!(app.settle_needed(SETTLE));
+        app.poll_cluster_events();
+        assert_eq!(history(&app).len(), n + 1, "{contest}");
+        app.end_contest_session();
+    }
+}
+
+/// `C-LOW-02`: sesja, której nie da się wczytać albo której statusy są wyłączone, nie wstrzymuje
+/// alertów.
+#[test]
+fn v160_1d1_c_low_02_a_session_that_never_loads_does_not_stop_the_alerts() {
+    for unreadable in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = status_app(dir.path());
+        let node = node(&mut app);
+        app.contest.name = "CQ World Wide DX Contest (CW)".to_string();
+        app.start_contest_session();
+        if unreadable {
+            app.services
+                .log_db
+                .lock()
+                .unwrap()
+                .execute_batch_for_test("ALTER TABLE qso_records RENAME TO qso_unreadable;")
+                .unwrap();
+        } else {
+            app.config.cluster_spots.contest_status = false;
+        }
+        send(&mut app, &node, &[heard("JA1XX", 14_010.0, "CW")]);
+        let deadline = std::time::Instant::now() + SETTLE;
+        while history(&app).is_empty() && std::time::Instant::now() < deadline {
+            app.poll_log_pipeline();
+            app.poll_cluster_events();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(history(&app).len(), 1, "unreadable: {unreadable}");
+        assert!(app.contest_spots().is_none());
+    }
+}
+
+/// `C-LOW-04`: własny znak bez sufiksów pracy; sam sufiks nie jest znakiem.
+#[test]
+fn v160_1d1_c_low_04_the_own_call_is_known_without_its_suffixes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = status_app(dir.path());
+    let mut wrong = Vec::new();
+    for (own, mine, foreign) in [
+        (
+            "W1A/QRP",
+            &["W1A", "W1A/P", "W1A/QRP", "HB9/W1A"][..],
+            &["K1ABC/QRP", "W1AB", "QRP"][..],
+        ),
+        (
+            "w1a/lgt",
+            &["W1A", "W1A/LGT"],
+            &["K1ABC/LGT", "K1ABC/LGT/P"],
+        ),
+        ("HB9/W1A/QRP", &["W1A", "HB9/W1A"], &["HB9/K1ABC", "HB9AA"]),
+        (
+            "HB9/SP6INA/P",
+            &["SP6INA", "SP6INA/M", "DL/SP6INA"],
+            &["HB9/SP6ABC/P", "K1ABC/P"],
+        ),
+        ("SP6INA/M", &["SP6INA", "SP6INA/P"], &["K1ABC/M"]),
+        ("SP6INA", &["SP6INA/QRP"], &["K1ABC/QRP", "SP6IN"]),
+    ] {
+        app.config.station.callsign = own.to_string();
+        for (call, expected) in mine
+            .iter()
+            .map(|call| (call, true))
+            .chain(foreign.iter().map(|call| (call, false)))
+        {
+            let spot = heard(call, 14_010.0, "CW");
+            let report = app.spot_report(&spot);
+            let rating = app.spot_rating(&spot);
+            let facts = app.alert_facts(&spot, rating, Some(&report), now(), |_| true);
+            if facts.own_call != expected {
+                wrong.push(format!("{own}: {call} is {}", facts.own_call));
+            }
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}

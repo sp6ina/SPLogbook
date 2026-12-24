@@ -311,6 +311,16 @@ impl From<AlertRule> for StoredRule {
 }
 
 impl StoredRule {
+    /// Czy reguła ma ten numer; nieczytelna też może go mieć.
+    fn has_id(&self, id: u32) -> bool {
+        match self {
+            Self::Known(rule) => rule.id == id,
+            Self::Unreadable(value) => {
+                value.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(id))
+            }
+        }
+    }
+
     #[must_use]
     pub fn known(&self) -> Option<&AlertRule> {
         match self {
@@ -380,7 +390,8 @@ impl QuietHours {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SpotAlertSettings {
-    /// Reguły w kolejności operatora.
+    /// Reguły w kolejności operatora. Numery się nie powtarzają: powtórkami rządzi numer.
+    #[serde(deserialize_with = "read_rules")]
     pub rules: Vec<StoredRule>,
     /// Dźwięki alertów wyciszone do odwołania.
     pub muted: bool,
@@ -388,6 +399,42 @@ pub struct SpotAlertSettings {
     /// Najwięcej dźwięków i dymków alertów w ciągu minuty.
     pub max_sounds: u32,
     pub max_toasts: u32,
+}
+
+/// Pierwszy numer nowej reguły. Niższe należą do zestawu startowego.
+const FIRST_OWN_ID: u32 = 100;
+
+fn free_id_in(rules: &[StoredRule]) -> u32 {
+    let mut ids = FIRST_OWN_ID..u32::MAX;
+    let free = ids.find(|id| !rules.iter().any(|rule| rule.has_id(*id)));
+    free.unwrap_or(FIRST_OWN_ID)
+}
+
+/// Daje nowy numer każdej regule, której numer ma już reguła wcześniejsza albo nieczytelna.
+/// Nieczytelne zostają bez zmian.
+fn separate_ids(rules: &mut [StoredRule]) {
+    for index in 0..rules.len() {
+        let Some(id) = rules[index].known().map(|rule| rule.id) else {
+            continue;
+        };
+        let taken = rules
+            .iter()
+            .enumerate()
+            .any(|(other, rule)| (other < index || rule.known().is_none()) && rule.has_id(id));
+        if taken {
+            let free = free_id_in(rules);
+            if let Some(rule) = rules[index].known_mut() {
+                rule.id = free;
+            }
+        }
+    }
+}
+
+/// Reguły z pliku; powtórzone numery są naprawiane.
+fn read_rules<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<StoredRule>, D::Error> {
+    let mut rules = Vec::<StoredRule>::deserialize(from)?;
+    separate_ids(&mut rules);
+    Ok(rules)
 }
 
 /// Dozwolony limit dźwięków i dymków na minutę.
@@ -428,18 +475,25 @@ impl SpotAlertSettings {
             .filter(|rule| rule.enabled && rule.problem().is_none())
     }
 
-    /// Wolny numer nowej reguły. Niskie numery należą do zestawu startowego.
+    /// Wolny numer nowej reguły.
     #[must_use]
     pub fn free_id(&self) -> u32 {
-        let used = |id: u32| {
-            self.rules.iter().any(|rule| match rule {
-                StoredRule::Known(rule) => rule.id == id,
-                StoredRule::Unreadable(value) => {
-                    value.get("id").and_then(serde_json::Value::as_u64) == Some(u64::from(id))
-                }
-            })
-        };
-        (100..u32::MAX).find(|id| !used(*id)).unwrap_or(100)
+        free_id_in(&self.rules)
+    }
+
+    /// Czy na liście jest miejsce na jeszcze jedną regułę.
+    #[must_use]
+    pub fn has_room(&self) -> bool {
+        self.rules.len() < MAX_RULES
+    }
+
+    /// Wstawia usuniętą regułę z powrotem i zwraca jej pozycję. Jej numer mogła w tym czasie dostać
+    /// inna reguła.
+    pub fn put_back(&mut self, index: usize, rule: StoredRule) -> usize {
+        let index = index.min(self.rules.len());
+        self.rules.insert(index, rule);
+        separate_ids(&mut self.rules);
+        index
     }
 
     /// Dodaje na końcu usunięte reguły zestawu startowego; pozostałe zostają bez zmian. Zwraca
@@ -452,10 +506,11 @@ impl SpotAlertSettings {
                 .iter()
                 .filter_map(StoredRule::known)
                 .any(|rule| rule.starter == Some(starter));
-            if !present && self.rules.len() < MAX_RULES {
+            if !present && self.has_room() {
                 self.rules.push(starter.rule().into());
             }
         }
+        separate_ids(&mut self.rules);
         self.rules.len() - before
     }
 }

@@ -175,6 +175,8 @@ pub struct AlertWindow {
     pub preview: RulePreview,
     /// Znak stacji z listy sprawdzanej w podglądzie.
     pub checked_call: String,
+    /// Pasmo sprawdzanego spotu, gdy wybrano go z przykładów; wpisany znak pasma nie ma.
+    pub checked_band: Option<String>,
 }
 
 /// Alerty spotów (tylko w pamięci).

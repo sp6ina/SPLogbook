@@ -1177,7 +1177,20 @@ Known limitations of `1.5.0` (each is tracked for a later release):
 * **V160-L4 (P3) — IARU HF headquarters stations.** Only a callsign that ends with `HQ` is shown as a
   possible headquarters multiplier. Society stations with other calls and IARU officials (`AC`,
   `R1`, `R2`, `R3`) are shown like any other station; the score counts them from the exchange.
-* `/MM` and `/AM` stations have no country and no zone, so they get no multiplier from them.
+* `/MM` and `/AM` stations and callsigns of an unknown country have no country and no zone, so a spot
+  shows no multiplier that depends on them, neither certain nor possible. A zone from the exchange and
+  the WPX prefix stay.
+* **V160-L6 (P3) — mobile stations in contests with unclear rules.** The score changes only where the
+  rules of the organiser say so (CQ WW, ARRL DX for stations from the USA and Canada, All Asian DX,
+  CQ 160). Left as before, because the text can be read in more than one way or does not mention such
+  stations:
+  * ARRL DX for a station outside the USA and Canada that works `/MM` with a US or Canadian call: the
+    state still counts.
+  * IARU HF: the general ARRL rule on "contact credit only" for `/MM` and `/AM` does not say whether
+    the ITU zone counts; the program counts it.
+  * CQ WW does not mention `/AM`, so the country counts. The other contests do not mention these
+    stations; the rules of the Helvetia contest were not checked.
+  A spot shows no multiplier in these cases, while the score may count one after the QSO.
 * **V160-L5 (P3) — what a spot alert does not know.** An alert is as good as the spot:
   * It knows the callsign as it was spotted. A misspelled callsign alerts like a real one; the
     condition "independent reports" makes this less likely.
@@ -1194,6 +1207,11 @@ Known limitations of `1.5.0` (each is tracked for a later release):
     and then the sound plays.
   * WSJT-X / JTDX decodes alert only on CQ calls and only for rules that choose this source.
   * The history is kept in memory (the latest 200 alerts) and is empty after a restart.
+  * During a contest an alert waits until the QSOs of the session are loaded. If they cannot be read,
+    alerts use the award status, and rules with a contest status stay silent until the next successful
+    read (tried every 10 seconds).
+  * Only the last deleted rule can be restored with undo, and only when the list has fewer than 50
+    rules.
 
 ## Transmit policy and current limitations (`1.4.0`)
 

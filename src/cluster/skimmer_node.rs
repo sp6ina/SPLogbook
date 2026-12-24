@@ -67,12 +67,13 @@ impl NodeSoftware {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkimmerCommandStyle {
-    /// Rozpoznanie z linii powitalnych węzła.
-    #[default]
-    Auto,
     DxSpider,
     CcCluster,
     ArCluster,
+    /// Rozpoznanie z linii powitalnych węzła; także wartość nieznana w tej wersji programu.
+    #[default]
+    #[serde(other)]
+    Auto,
 }
 
 impl SkimmerCommandStyle {

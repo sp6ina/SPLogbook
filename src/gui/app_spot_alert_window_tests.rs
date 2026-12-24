@@ -10,6 +10,7 @@ use super::spot_status::{SPOTS, list_spots, status_app};
 use super::*;
 use crate::cloud::updater::DatabaseUpdater;
 use crate::core::i18n::{Language, Msg, key, tr};
+use crate::core::spot_alert::rule::MAX_RULES;
 use crate::core::spot_alert::{
     AlertConditions, AlertRule, Condition, LotwCondition, RuleProblem, Silence, SpotAlertSettings,
     StarterRule,
@@ -541,4 +542,151 @@ fn v160_1d_an_unknown_rule_is_shown_but_not_edited() {
     assert_eq!(kept, serde_json::json!([future]));
     let known = app.config.spot_alerts.rules[0].known();
     assert_eq!(known.map(|rule: &AlertRule| rule.id), None);
+}
+
+/// Numery reguł na liście, także nieczytelnych.
+fn numbers(app: &SpLogApp) -> Vec<u64> {
+    let rules = serde_json::to_value(&app.config.spot_alerts.rules).unwrap();
+    let rules = rules.as_array().unwrap().iter();
+    rules.map(|rule| rule["id"].as_u64().unwrap()).collect()
+}
+
+fn assert_unique(app: &SpLogApp) {
+    let numbers = numbers(app);
+    let unique: std::collections::HashSet<&u64> = numbers.iter().collect();
+    assert_eq!(unique.len(), numbers.len(), "{numbers:?}");
+}
+
+/// `C-MED-01`: cofnięcie usunięcia nie daje dwóch reguł z tym samym numerem na żadnej drodze.
+#[test]
+fn v160_1d1_c_med_01_undo_never_repeats_a_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = status_app(dir.path());
+    let ctx = egui::Context::default();
+    // Usuń regułę zestawu → przywróć zestaw → cofnij.
+    for command in [
+        key::ALERTS_RULE_DELETE,
+        key::ALERTS_RULE_RESTORE,
+        key::ALERTS_RULE_UNDO,
+    ] {
+        click(&ctx, &mut app, body, en(command));
+    }
+    assert_eq!(app.config.spot_alerts.rules.len(), 7);
+    assert_unique(&app);
+    // Usuń własną regułę → dodaj nową → cofnij; także z powieloną.
+    for add in [key::ALERTS_RULE_ADD, key::ALERTS_RULE_DUPLICATE] {
+        app.config.spot_alerts = SpotAlertSettings::default();
+        for command in [
+            add,
+            key::ALERTS_RULE_DELETE,
+            key::ALERTS_RULE_ADD,
+            key::ALERTS_RULE_UNDO,
+        ] {
+            click(&ctx, &mut app, body, en(command));
+        }
+        assert_eq!(app.config.spot_alerts.rules.len(), 8);
+        assert_unique(&app);
+    }
+    // Reguła nieczytelna wraca bez zmian.
+    let future = serde_json::json!({"id": 100, "name": "Aurora", "enabled": true, "aurora": 5});
+    app.config.spot_alerts.rules = serde_json::from_value(serde_json::json!([future])).unwrap();
+    for command in [
+        key::ALERTS_RULE_DELETE,
+        key::ALERTS_RULE_ADD,
+        key::ALERTS_RULE_UNDO,
+    ] {
+        click(&ctx, &mut app, body, en(command));
+    }
+    let kept = serde_json::to_value(&app.config.spot_alerts.rules).unwrap();
+    assert_eq!(kept[0], future);
+    assert_unique(&app);
+    assert_eq!(saved(&app), app.config.spot_alerts);
+}
+
+/// `C-MED-01`: przy pełnej liście przycisk cofnięcia jest nieaktywny, a okno mówi dlaczego i
+/// której reguły to dotyczy.
+#[test]
+fn v160_1d1_c_med_01_undo_does_not_exceed_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = status_app(dir.path());
+    let ctx = egui::Context::default();
+    app.config.spot_alerts.rules = (0..MAX_RULES as u32)
+        .map(|n| {
+            let mut rule = StarterRule::NewCountry.rule();
+            rule.id = 100 + n;
+            rule.starter = None;
+            rule.name = format!("Rule {n}");
+            rule.into()
+        })
+        .collect();
+    let blocked = |name: &str| {
+        Msg::new(key::ALERTS_UNDO_NO_ROOM)
+            .arg("name", name)
+            .arg("count", MAX_RULES)
+            .text(Language::En)
+    };
+    let told = |app: &mut SpLogApp, name: &str| {
+        let texts = settle(&ctx, app, body).label_texts();
+        texts.contains(&blocked(name))
+    };
+    click(&ctx, &mut app, body, en(key::ALERTS_RULE_DELETE));
+    assert!(!told(&mut app, "Rule 0"), "there is room");
+    click(&ctx, &mut app, body, en(key::ALERTS_RULE_ADD));
+    click(&ctx, &mut app, body, en(key::ALERTS_RULE_UNDO));
+    assert_eq!(app.config.spot_alerts.rules.len(), MAX_RULES);
+    assert!(!titles(&app).contains(&"Rule 0".to_string()));
+    assert!(told(&mut app, "Rule 0"));
+    // Po usunięciu innej reguły cofnięcie dotyczy właśnie jej.
+    click(&ctx, &mut app, body, "1. Rule 1");
+    click(&ctx, &mut app, body, en(key::ALERTS_RULE_DELETE));
+    assert_eq!(app.config.spot_alerts.rules.len(), MAX_RULES - 1);
+    click(&ctx, &mut app, body, en(key::ALERTS_RULE_UNDO));
+    assert_eq!(titles(&app)[0], "Rule 1");
+    assert_eq!(app.config.spot_alerts.rules.len(), MAX_RULES);
+    assert_unique(&app);
+}
+
+/// `C-LOW-01`: przykład z podglądu sprawdza pokazany spot, a nie tę samą stację na innym paśmie.
+#[test]
+fn v160_1d1_c_low_01_an_example_checks_the_spot_it_shows() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = status_app(dir.path());
+    let ctx = egui::Context::default();
+    let node = node(&mut app);
+    only_rule(
+        &mut app,
+        AlertConditions {
+            bands: vec!["20m".to_string()],
+            ..calls(&["DL*"])
+        },
+    );
+    let spots = [
+        heard("DL9A", 14_010.0, "CW"),
+        heard("DL9AB", 14_020.0, "CW"),
+        heard("DL9A", 7_010.0, "CW"),
+        heard("DL9AB", 7_020.0, "CW"),
+    ];
+    send(&mut app, &node, &spots);
+    click(&ctx, &mut app, body, "DL9A 20m");
+    let result = |app: &mut SpLogApp| {
+        let texts = settle(&ctx, app, body).label_texts();
+        let mut texts = texts.into_iter().filter(|text| text.contains(" kHz"));
+        texts.next().unwrap_or_default()
+    };
+    assert_eq!(
+        result(&mut app),
+        "The rule matches: DL9A · 20m · 14010.0 kHz"
+    );
+    // Wpisany znak nie ma pasma: liczy się najnowszy spot stacji.
+    click(&ctx, &mut app, body, en(key::ALERTS_PREVIEW_CHECK));
+    let _ = frame(
+        &ctx,
+        &mut app,
+        vec![egui::Event::Text("B".to_string())],
+        body,
+    );
+    assert_eq!(
+        result(&mut app),
+        "The rule does not match: DL9AB · 40m · 7020.0 kHz"
+    );
 }

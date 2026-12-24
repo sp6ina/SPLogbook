@@ -2291,6 +2291,7 @@
   "alerts.rule_duplicate": "Dupliquer la règle",
   "alerts.rule_delete": "Supprimer la règle",
   "alerts.rule_undo": "Annuler la suppression",
+  "alerts.undo_no_room": "La liste est pleine ({count} règles), la règle supprimée « {name} » ne peut donc pas revenir maintenant. Supprimer une autre règle libère une place, mais seule cette dernière suppression pourra alors être annulée.",
   "alerts.rule_restore": "Rétablir les règles de départ supprimées",
   "alerts.rule_enabled": "Activée : {name}",
   "alerts.rule_not_working": "sans effet",

@@ -2291,6 +2291,7 @@
   "alerts.rule_duplicate": "Powiel regułę",
   "alerts.rule_delete": "Usuń regułę",
   "alerts.rule_undo": "Cofnij usunięcie",
+  "alerts.undo_no_room": "Lista jest pełna ({count} reguł), więc usunięta reguła „{name}” nie może teraz wrócić. Usunięcie innej reguły zrobi miejsce, ale cofnąć będzie można tylko to ostatnie usunięcie.",
   "alerts.rule_restore": "Przywróć usunięte reguły startowe",
   "alerts.rule_enabled": "Włączona: {name}",
   "alerts.rule_not_working": "nie działa",

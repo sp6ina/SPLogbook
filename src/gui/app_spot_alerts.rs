@@ -7,12 +7,13 @@
 
 use super::SpLogApp;
 use crate::cat::tx_arbiter::TxArbiterState;
-use crate::cluster::aggregator::{SpotKey, SpotSource};
+use crate::cluster::aggregator::{SpotKey, SpotSource, normalize_call};
 use crate::cluster::rbn::skimmer_base_call;
 use crate::cluster::spot_info::{SpotMode, category_of};
 use crate::cluster::telnet::DxSpot;
 use crate::core::i18n::{Language, Msg, key};
 use crate::core::lotw_users;
+use crate::core::prefix::PrefixMatcher;
 use crate::core::spot_alert::{
     AlertFacts, AlertRecord, AlertSound, Condition, Continent, Moment, Report, Reporter,
 };
@@ -41,9 +42,10 @@ impl From<AlertSound> for Chime {
     }
 }
 
-/// Znak bez dodatków i prefiksu kraju: najdłuższa część między `/`.
+/// Znak bez sufiksów pracy (`/P`, `/QRP`…) i prefiksu kraju: najdłuższa część między `/`.
 fn home_call(call: &str) -> &str {
-    call.split('/')
+    PrefixMatcher::strip_operational_suffixes(call)
+        .split('/')
         .max_by_key(|part| part.len())
         .unwrap_or(call)
 }
@@ -101,7 +103,8 @@ pub(crate) fn record_mark(record: &AlertRecord) -> SpotMark {
 impl SpLogApp {
     /// Czy znak należy do operatora (także z dodatkiem albo prefiksem kraju).
     fn is_own_call(&self, call: &str) -> bool {
-        let own = home_call(self.config.station.callsign.trim());
+        let own = normalize_call(&self.config.station.callsign);
+        let own = home_call(&own);
         own.len() >= 3 && call.split('/').any(|part| part.eq_ignore_ascii_case(own))
     }
 
@@ -204,10 +207,13 @@ impl SpLogApp {
         }
     }
 
-    /// Czy dziennik jest wczytany, a w trwających zawodach także QSO sesji.
+    /// Czy dziennik jest wczytany, a w trwających zawodach także QSO właśnie tej sesji. Sesja,
+    /// której nie udało się wczytać, nie wstrzymuje alertów: spoty mają wtedy status dyplomowy.
     fn can_rate_alerts(&self) -> bool {
         let session = &self.cluster.contest.session;
-        let session_missing = session.current().is_none() && session.is_loading();
+        let session_missing = self.shows_contest_statuses()
+            && self.contest_spots().is_none()
+            && (session.is_loading() || !session.has_failed());
         let journal = &self.active_journal.id;
         self.cluster.needed.snapshot(journal).is_some() && !session_missing
     }
@@ -305,6 +311,10 @@ impl SpLogApp {
         if self.cluster.alerts.journal != *journal {
             self.cluster.alerts.journal.clone_from(journal);
             self.cluster.alerts.engine.forget_repeats();
+        }
+        if !self.config.notifications.spot_alerts {
+            // Spot sprzed wyłączenia nie alarmuje także po ponownym włączeniu.
+            self.cluster.alerts.awaiting.clear();
         }
         if !self.cluster.alerts.awaiting.is_empty() && self.can_rate_alerts() {
             self.alert_on_awaiting_spots(now);

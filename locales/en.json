@@ -2291,6 +2291,7 @@
   "alerts.rule_duplicate": "Duplicate rule",
   "alerts.rule_delete": "Delete rule",
   "alerts.rule_undo": "Undo delete",
+  "alerts.undo_no_room": "The list is full ({count} rules), so the deleted rule “{name}” cannot come back now. Deleting another rule makes room, but then only that last deletion can be undone.",
   "alerts.rule_restore": "Restore deleted ready-made rules",
   "alerts.rule_enabled": "Enabled: {name}",
   "alerts.rule_not_working": "not working",

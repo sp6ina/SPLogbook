@@ -3,6 +3,7 @@
 
 //! Okno „Alerty spotów” (`v1.6.0` #1, `1D`): reguły z podglądem, historia, cisza i limity.
 
+use crate::cluster::aggregator::SpotKey;
 use crate::cluster::telnet::DxSpot;
 use crate::core::i18n::{Language, Msg, key, tr};
 use crate::core::lotw_users::{LotwListError, LotwUser};
@@ -315,14 +316,14 @@ fn is_possible(command: RuleCommand, app: &SpLogApp, settings: &SpotAlertSetting
     let window = &app.cluster.alerts.window;
     let rules = &settings.rules;
     let selected = rules.get(window.selected);
-    let room = rules.len() < MAX_RULES;
+    let room = settings.has_room();
     match command {
         RuleCommand::Up => selected.is_some() && window.selected > 0,
         RuleCommand::Down => window.selected + 1 < rules.len(),
         RuleCommand::Add => room,
         RuleCommand::Duplicate => room && selected.is_some_and(|rule| rule.known().is_some()),
         RuleCommand::Delete => selected.is_some(),
-        RuleCommand::Undo => window.removed.is_some(),
+        RuleCommand::Undo => room && window.removed.is_some(),
         RuleCommand::RestoreStarters => room && settings.clone().restore_starters() > 0,
     }
 }
@@ -377,8 +378,7 @@ fn run_command(command: RuleCommand, app: &mut SpLogApp, settings: &mut SpotAler
         }
         RuleCommand::Undo => {
             if let Some((index, rule)) = window.removed.take() {
-                window.selected = index.min(rules.len());
-                rules.insert(window.selected, rule);
+                window.selected = settings.put_back(index, rule);
             }
         }
         RuleCommand::RestoreStarters => {
@@ -435,6 +435,14 @@ fn render_rules(app: &mut SpLogApp, ui: &mut egui::Ui, settings: &mut SpotAlertS
     });
     if let Some(command) = chosen {
         run_command(command, app, settings);
+    }
+    if let Some((_, removed)) = &app.cluster.alerts.window.removed
+        && !settings.has_room()
+    {
+        let text = Msg::new(key::ALERTS_UNDO_NO_ROOM)
+            .arg("name", removed.title(lang))
+            .arg("count", MAX_RULES);
+        ui.colored_label(palette.warning, text.text(lang));
     }
     ui.separator();
     let index = app.cluster.alerts.window.selected;
@@ -496,12 +504,13 @@ fn render_preview(app: &mut SpLogApp, ui: &mut egui::Ui, when: &AlertConditions)
         {
             let name = format!("{} {}", spot.dx_call, spot.band);
             if ui.small_button(name).clicked() {
-                checked = Some(spot.dx_call.clone());
+                checked = Some(SpotKey::of(spot));
             }
         }
     });
-    if let Some(call) = checked {
+    if let Some(SpotKey { call, band }) = checked {
         app.cluster.alerts.window.checked_call = call;
+        app.cluster.alerts.window.checked_band = Some(band);
     }
     ui.horizontal(|ui| {
         let label = ui.label(tr(key::ALERTS_PREVIEW_CHECK, lang));
@@ -510,15 +519,19 @@ fn render_preview(app: &mut SpLogApp, ui: &mut egui::Ui, when: &AlertConditions)
             .id_salt("alert_checked_call")
             .char_limit(20)
             .desired_width(120.0);
-        a11y::labelled(ui.add(edit), &label);
+        if a11y::labelled(ui.add(edit), &label).changed() {
+            app.cluster.alerts.window.checked_band = None;
+        }
     });
+    let band = app.cluster.alerts.window.checked_band.as_deref();
     let call = app.cluster.alerts.window.checked_call.trim().to_string();
     if call.is_empty() {
         return;
     }
-    let mut listed = app.cluster.spots.iter();
+    let listed = app.cluster.spots.iter();
     let Some(spot) = listed
-        .find(|spot| spot.dx_call.eq_ignore_ascii_case(&call))
+        .filter(|spot| band.is_none_or(|band| spot.band.trim().eq_ignore_ascii_case(band)))
+        .find(|spot| spot.dx_call.trim().eq_ignore_ascii_case(&call))
         .cloned()
     else {
         ui.colored_label(palette.text_muted, tr(key::ALERTS_PREVIEW_NOT_LISTED, lang));

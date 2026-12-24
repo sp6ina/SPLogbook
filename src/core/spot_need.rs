@@ -60,13 +60,14 @@ impl SpotNeed {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpotConfirmation {
-    /// Karta albo LoTW, bez eQSL (jak DXCC).
-    #[default]
-    CardOrLotw,
     Lotw,
     Card,
     /// Dowolne potwierdzenie, także eQSL.
     Any,
+    /// Karta albo LoTW, bez eQSL (jak DXCC); także wartość nieznana w tej wersji programu.
+    #[default]
+    #[serde(other)]
+    CardOrLotw,
 }
 
 impl SpotConfirmation {

@@ -2291,6 +2291,7 @@
   "alerts.rule_duplicate": "Duplica regola",
   "alerts.rule_delete": "Elimina regola",
   "alerts.rule_undo": "Annulla eliminazione",
+  "alerts.undo_no_room": "L'elenco è pieno ({count} regole), quindi la regola eliminata «{name}» ora non può tornare. Eliminare un'altra regola libera un posto, ma poi si potrà annullare solo quest'ultima eliminazione.",
   "alerts.rule_restore": "Ripristina le regole iniziali eliminate",
   "alerts.rule_enabled": "Attiva: {name}",
   "alerts.rule_not_working": "non agisce",

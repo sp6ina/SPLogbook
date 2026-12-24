@@ -2291,6 +2291,7 @@
   "alerts.rule_duplicate": "Regel duplizieren",
   "alerts.rule_delete": "Regel löschen",
   "alerts.rule_undo": "Löschen rückgängig",
+  "alerts.undo_no_room": "Die Liste ist voll ({count} Regeln), deshalb kann die gelöschte Regel „{name}“ jetzt nicht zurückkommen. Das Löschen einer anderen Regel schafft Platz, danach lässt sich aber nur diese letzte Löschung rückgängig machen.",
   "alerts.rule_restore": "Gelöschte Startregeln wiederherstellen",
   "alerts.rule_enabled": "Eingeschaltet: {name}",
   "alerts.rule_not_working": "ohne Wirkung",

@@ -114,7 +114,8 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   set, to every station still to work), and `DUPE!` in the entry form follows the contest rules and
   uses only the QSOs of the session.
 - The spot list in the contest window draws only its visible rows and, during a session, shows only
-  the contest bands. On an SDR panadapter a spot has the colour of its contest status.
+  the contest bands. On an SDR panadapter a spot has the colour of its contest status, readable on
+  its dark background with every theme of the program.
 - The legend of the spot marks shows every mark in its colour.
 - The new-entity alert and the marks in the WSJT-X window use the same rating as the mark of a
   cluster spot, with the same settings (which confirmation counts, which bands count), so they no
@@ -123,6 +124,12 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 - The bell in the cluster panel turns off only the spot alerts.
 - Plugins: `on_band_opened` runs also when the band opening alert is switched off.
   `on_wsjtx_decode` keeps its values; a new mode, a new slot and an unconfirmed station are `other`.
+- Contest scoring of mobile stations follows the rules of the organisers, so the claimed score of a
+  log with such QSOs can be lower than before: in CQ WW (CW, SSB and RTTY) a maritime mobile station
+  (`/MM`) counts only for the zone multiplier, not for the country, the WAE entity or the state; in
+  ARRL DX a `/MM` or `/AM` station gives a station from the USA or Canada points without a
+  multiplier; in All Asian DX a `/MM` station gives no multiplier, and a station from Asia gets for it
+  the points of a QSO between two Asian stations. The other contests score as before.
 - The contest window reads the session and calculates the score in the background, so the window
   does not pause after a logged QSO. Until then it shows the previous score of the same session.
 
@@ -138,6 +145,17 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   station stayed on and the QSO could be logged with the wrong mode.
 - WSJT-X with a dial frequency outside the amateur bands no longer marks a worked entity as a new
   band.
+- "Worked" marks and the `DUPE!` warning know the same mode under its other names: a QSO saved with
+  the mode of the radio (`USB`, `LSB`, `CW-R`) or imported as `PSK` / `MFSK` with a submode now matches
+  a station spotted in SSB, CW, PSK31 or JS8. QSOs in the log are not changed.
+- The mode of a spot: a mode written in the comment goes before the guess from the frequency, so an
+  FT4, JS8 or CW station on an FT8 frequency is not shown and logged as FT8. `RTT` and `PSK125` are
+  recognised.
+- Split from a spot comment: `UP` or `DOWN` that would leave the band of the station does not set the
+  split, and a report after a comma (`UP, 59`) is not an offset.
+- A person who writes the speed (`WPM`, `BPS`) in the comment is no longer taken for a skimmer.
+- The contest window marks an FM QSO after an SSB QSO with the same station on the same band as a
+  duplicate in the IARU HF Championship, like the score.
 - A click on a spot on the world map or in the contest window replaces the POTA/SOTA references
   of the previous station. Before, they stayed in the form.
 

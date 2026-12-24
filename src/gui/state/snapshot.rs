@@ -144,6 +144,12 @@ impl<S: DeltaSnapshot> SnapshotState<S> {
         self.pending.is_some()
     }
 
+    /// Czy ostatni odczyt się nie udał (następny jest za [`SNAPSHOT_RETRY`]).
+    #[must_use]
+    pub const fn has_failed(&self) -> bool {
+        self.failed.is_some()
+    }
+
     /// Czy migawka zakresu jest gotowa i nic nie czeka na nałożenie ani wczytanie.
     #[must_use]
     pub fn is_settled(&self, key: &S::Key) -> bool {
@@ -191,9 +197,9 @@ impl<S: DeltaSnapshot> SnapshotState<S> {
         self.set_ready(None);
     }
 
-    /// [`Self::reset`], gdy cokolwiek jest wczytane albo w toku (wołane co klatkę).
+    /// [`Self::reset`], gdy jest co usunąć, także błąd odczytu (wołane co klatkę).
     pub fn clear(&mut self) {
-        if self.ready.is_some() || self.pending.is_some() {
+        if self.ready.is_some() || self.pending.is_some() || self.failed.is_some() {
             self.reset();
         }
     }

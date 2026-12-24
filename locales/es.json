@@ -2291,6 +2291,7 @@
   "alerts.rule_duplicate": "Duplicar regla",
   "alerts.rule_delete": "Eliminar regla",
   "alerts.rule_undo": "Deshacer eliminación",
+  "alerts.undo_no_room": "La lista está llena ({count} reglas), así que la regla eliminada «{name}» no puede volver ahora. Eliminar otra regla deja sitio, pero entonces solo se podrá deshacer esa última eliminación.",
   "alerts.rule_restore": "Restaurar las reglas iniciales eliminadas",
   "alerts.rule_enabled": "Activada: {name}",
   "alerts.rule_not_working": "no actúa",

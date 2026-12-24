@@ -2482,6 +2482,85 @@ mod tests {
         }
     }
 
+    /// Miejsca wszystkich tekstów w zapisie JSON.
+    fn text_paths(value: &serde_json::Value, path: &str, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(_) => out.push(path.to_string()),
+            serde_json::Value::Array(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    text_paths(item, &format!("{path}/{index}"), out);
+                }
+            }
+            serde_json::Value::Object(fields) => {
+                for (name, field) in fields {
+                    text_paths(field, &format!("{path}/{name}"), out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `C-LOW-03`: wartość z nowszej wersji w ustawieniach dodanych w `v1.6.0` nie unieważnia
+    /// pliku, a w regule alertu wyłącza najwyżej tę regułę.
+    #[test]
+    fn v160_1d1_c_low_03_an_unknown_value_does_not_reject_the_settings() {
+        use crate::cluster::aggregator::SpotSource;
+        use crate::cluster::award_spots::AwardProgram;
+        use crate::cluster::skimmer_node::SkimmerCommandStyle;
+        use crate::cluster::spot_info::SpotCategory;
+        use crate::core::contest_spot::ContestNeed;
+        use crate::core::spot_alert::{Continent, StarterRule};
+        use crate::core::spot_need::{SpotConfirmation, SpotNeed};
+
+        let mut config = AppConfig::default();
+        config.station.callsign = "SP6INA".to_string();
+        config.cluster_spots.rbn_node_software = SkimmerCommandStyle::CcCluster;
+        config.cluster_spots.need.confirmation = SpotConfirmation::Lotw;
+        config.spot_colors.set = SpotColorSet::N1mm;
+        let mut full = StarterRule::NewCountry.rule();
+        full.when.needs = vec![SpotNeed::NewBand];
+        full.when.contest = vec![ContestNeed::Mult];
+        full.when.modes = vec![SpotCategory::Cw];
+        full.when.continents = vec![Continent::Eu];
+        full.when.spotter_continents = vec![Continent::Na];
+        full.when.sources = vec![SpotSource::Rbn];
+        full.when.awards = vec![AwardProgram::Pota];
+        config.spot_alerts.rules[0] = full.into();
+
+        let stored = serde_json::to_value(&config).unwrap();
+        let mut paths = Vec::new();
+        for section in [
+            "cluster_spots",
+            "spot_colors",
+            "notifications",
+            "spot_alerts",
+        ] {
+            text_paths(&stored[section], &format!("/{section}"), &mut paths);
+        }
+        assert!(paths.len() > 25, "{paths:?}");
+        let mut wrong = Vec::new();
+        for path in &paths {
+            let mut newer = stored.clone();
+            *newer.pointer_mut(path).unwrap() = "from_the_future".into();
+            let Ok(loaded) = serde_json::from_value::<AppConfig>(newer) else {
+                wrong.push(path.clone());
+                continue;
+            };
+            assert_eq!(loaded.station.callsign, "SP6INA");
+            let rules = loaded.spot_alerts.rules.iter();
+            let changed = rules
+                .zip(&config.spot_alerts.rules)
+                .filter(|(now, before)| now != before)
+                .count();
+            let in_rule = path.starts_with("/spot_alerts/rules/");
+            assert_eq!(changed, usize::from(in_rule), "{path}");
+        }
+        assert_eq!(wrong, Vec::<String>::new());
+        let newer = r#"{"cluster_spots":{"rbn_node_software":"x","need":{"confirmation":"x"}}}"#;
+        let loaded: AppConfig = serde_json::from_str(newer).unwrap();
+        assert_eq!(loaded.cluster_spots, ClusterSpotSettings::default());
+    }
+
     #[test]
     fn status_bar_settings_keep_order_and_skip_unknown_ids() {
         let mut bar = StatusBarConfig::default();

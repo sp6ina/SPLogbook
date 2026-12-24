@@ -592,7 +592,8 @@ fn v160_1d_a_rule_from_a_newer_version_is_kept_but_never_widened() {
         variants.push(rule);
     }
     let count = variants.len();
-    variants.push(good);
+    // Własny numer: powtórzony byłby naprawiony.
+    variants.push(serde_json::to_value(needed(2, SpotNeed::Atno)).unwrap());
     let stored = serde_json::json!({ "rules": variants, "max_toasts": 9 });
     let settings: SpotAlertSettings = serde_json::from_value(stored.clone()).unwrap();
     for index in 0..count {
@@ -630,4 +631,65 @@ fn v160_1d_rules_have_limits() {
     assert_eq!(settings.active().count(), MAX_RULES);
     assert_eq!(settings.problem(MAX_RULES), Some(RuleProblem::OverLimit));
     assert_eq!(settings.problem(MAX_RULES - 1), None);
+}
+
+/// Numery reguł, także nieczytelnych, w kolejności listy.
+fn numbers(settings: &SpotAlertSettings) -> Vec<u64> {
+    let rules = serde_json::to_value(&settings.rules).unwrap();
+    let rules = rules.as_array().unwrap().iter();
+    rules.map(|rule| rule["id"].as_u64().unwrap()).collect()
+}
+
+/// `C-MED-01`: wczytanie naprawia powtórzone numery. Żadna reguła nie ginie, pierwsza zachowuje
+/// swój numer, a nieczytelne wracają do pliku bez zmian.
+#[test]
+fn v160_1d1_c_med_01_loading_repairs_repeated_numbers() {
+    let known = |id: u32, name: &str| {
+        let mut rule = serde_json::to_value(needed(id, SpotNeed::Atno)).unwrap();
+        rule["name"] = name.into();
+        rule
+    };
+    let unreadable = |id: u32| serde_json::json!({"id": id, "name": "Aurora", "aurora": 5});
+    let mut rules = vec![
+        known(1, "A"),
+        known(1, "B"),
+        known(7, "C"),
+        unreadable(7),
+        unreadable(7),
+        known(100, "D"),
+        known(100, "E"),
+        unreadable(101),
+    ];
+    // Także reguły ponad limit.
+    rules.extend((0..MAX_RULES).map(|_| known(100, "F")));
+    let stored = serde_json::json!({ "rules": rules });
+    let settings: SpotAlertSettings = serde_json::from_value(stored).unwrap();
+    assert_eq!(settings.rules.len(), rules.len());
+    let ids = numbers(&settings);
+    assert_eq!((ids[0], ids[5]), (1, 100), "the first one keeps its number");
+    let mut used: std::collections::HashSet<u64> = [7, 101].into();
+    for (index, rule) in settings.rules.iter().enumerate() {
+        assert_eq!(rule.title(Language::En), rules[index]["name"]);
+        match rule.known() {
+            Some(rule) => assert!(used.insert(u64::from(rule.id)), "{index}: {ids:?}"),
+            None => assert_eq!(serde_json::to_value(rule).unwrap(), rules[index]),
+        }
+    }
+    let text = serde_json::to_string(&settings).unwrap();
+    let again: SpotAlertSettings = serde_json::from_str(&text).unwrap();
+    assert_eq!(again, settings, "nothing to repair the second time");
+}
+
+/// `C-MED-01`: reguła zestawu startowego nie dostaje numeru innej reguły.
+#[test]
+fn v160_1d1_c_med_01_the_starter_set_keeps_the_numbers_unique() {
+    let mut settings = settings(vec![
+        needed(1, SpotNeed::Atno),
+        needed(3, SpotNeed::NewBand),
+    ]);
+    assert_eq!(settings.restore_starters(), 6);
+    let ids = numbers(&settings);
+    let unique: std::collections::HashSet<&u64> = ids.iter().collect();
+    assert_eq!(unique.len(), 8, "{ids:?}");
+    assert_eq!(ids[..2], [1, 3], "the rules of the operator do not change");
 }
