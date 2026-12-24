@@ -408,13 +408,6 @@ impl SpLogApp {
     /// Region `Polite` jest rysowany w każdej klatce, a jego treść zmienia się tylko z wpisem.
     pub(crate) fn render_entry_preview(&mut self, ui: &egui::Ui, field: &egui::Response) {
         let active = field.has_focus() && !self.is_modal_context_open(ui.ctx());
-        // Mini HUD „zawsze na wierzchu” to osobne okno systemowe bez rejestru skrótów.
-        if active && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)) {
-            self.run_entry_command(EntryKey::Split);
-        }
-        if active && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::G)) {
-            self.insert_best_suggestion();
-        }
         let preview = if active {
             self.entry_command_preview()
         } else {
@@ -473,6 +466,11 @@ impl SpLogApp {
         }
         let lang = self.gui.appearance.language;
         let mut is_open = true;
+        let split_key = self
+            .gui
+            .shortcuts
+            .registry
+            .key_text(crate::gui::shortcuts::AppAction::EntrySplit, lang);
         egui::Window::new(format!("⌨ {}", tr(key::ENTRY_CMD_HELP_TITLE, lang)))
             .id(egui::Id::new("entry_commands_window"))
             .open(&mut is_open)
@@ -489,7 +487,7 @@ impl SpLogApp {
                         .show(ui, |ui| {
                             for (commands, description) in HELP_ROWS {
                                 ui.monospace(
-                                    egui::RichText::new(commands)
+                                    egui::RichText::new(commands.replace("{key}", &split_key))
                                         .strong()
                                         .color(palette.warning),
                                 );
@@ -516,7 +514,7 @@ const HELP_ROWS: [(&str, crate::core::i18n::Key); 13] = [
     ("20M   40M   70CM", key::ENTRY_CMD_HELP_BAND),
     ("UP 2   DOWN 1   UP", key::ENTRY_CMD_HELP_UP),
     (
-        "SPLIT 14205   SPLIT +5\n14205 Ctrl+Enter",
+        "SPLIT 14205   SPLIT +5\n14205 {key}",
         key::ENTRY_CMD_HELP_SPLIT,
     ),
     ("SPLIT   NOSPLIT", key::ENTRY_CMD_HELP_SPLIT_SWITCH),

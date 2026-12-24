@@ -40,7 +40,9 @@ fn status_item_label(item: StatusItem, lang: crate::core::i18n::Language) -> &'s
 }
 
 /// Tytuł grupy w oknie pomocy skrótów.
-fn shortcut_section_key(section: crate::gui::shortcuts::HelpSection) -> crate::core::i18n::Key {
+pub(crate) fn shortcut_section_key(
+    section: crate::gui::shortcuts::HelpSection,
+) -> crate::core::i18n::Key {
     use crate::gui::shortcuts::HelpSection;
     match section {
         HelpSection::Logging => key::SHORTCUTS_SEC_LOGGING,
@@ -51,7 +53,9 @@ fn shortcut_section_key(section: crate::gui::shortcuts::HelpSection) -> crate::c
 }
 
 /// Opis akcji w oknie pomocy skrótów.
-fn shortcut_description_key(action: crate::gui::shortcuts::AppAction) -> crate::core::i18n::Key {
+pub(crate) fn shortcut_description_key(
+    action: crate::gui::shortcuts::AppAction,
+) -> crate::core::i18n::Key {
     use crate::gui::shortcuts::AppAction;
     match action {
         AppAction::Undo => key::SHORTCUTS_UNDO,
@@ -752,19 +756,22 @@ impl SpLogApp {
         crate::gui::changelog::render_update_check_window(self, ctx);
         crate::gui::user_manual::render_user_manual_window(self, ctx);
 
+        crate::gui::shortcuts_window::render_shortcuts_window(self, ctx);
         self.render_entry_commands_window(ctx);
         if self.gui.chrome.show_shortcuts_window {
             let lang = self.gui.appearance.language;
             let mut is_open = self.gui.chrome.show_shortcuts_window;
+            let registry = self.gui.shortcuts.registry.clone();
+            let mut change = false;
             egui::Window::new(format!("⌨ {}", tr(key::HELP_SHORTCUTS_TITLE, lang)))
                 .open(&mut is_open)
                 .default_size([600.0, 520.0])
                 .resizable(true)
                 .show(ctx, |ui| {
+                    change = ui.button(tr(key::KEYS_OPEN, lang)).clicked();
+                    ui.label(tr(key::KEYS_HUD_NOTE, lang));
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        let rows = crate::gui::shortcuts::help_rows(
-                            crate::gui::shortcuts::ShortcutRegistry::standard(),
-                        );
+                        let rows = crate::gui::shortcuts::help_rows(&registry);
                         let palette = ui.palette();
                         for section in crate::gui::shortcuts::HelpSection::ALL {
                             let cat_title = tr(shortcut_section_key(section), lang);
@@ -802,7 +809,10 @@ impl SpLogApp {
                         }
                     });
                 });
-            if !is_open {
+            if change {
+                self.open_shortcut_editor();
+            }
+            if !is_open || change {
                 self.gui.chrome.show_shortcuts_window = false;
             }
         }

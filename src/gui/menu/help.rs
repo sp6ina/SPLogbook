@@ -4,6 +4,7 @@
 use crate::core::i18n::{key, tr};
 use crate::gui::app::SpLogApp;
 use crate::gui::icons;
+use crate::gui::shortcuts::AppAction;
 use eframe::egui;
 
 /// Menu: Pomoc
@@ -14,7 +15,7 @@ pub(super) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
         if ui
             .add(
                 egui::Button::new(icons::SEARCH_SM.label(tr(key::PALETTE_TITLE, lang)))
-                    .shortcut_text("Ctrl+Shift+P"),
+                    .shortcut_text(app.shortcut_label(AppAction::OpenCommandPalette)),
             )
             .clicked()
         {
@@ -25,7 +26,7 @@ pub(super) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
         if ui
             .add(
                 egui::Button::new(icons::MANUAL.label(tr(key::HELP_USER_MANUAL, lang)))
-                    .shortcut_text("F12"),
+                    .shortcut_text(app.shortcut_label(AppAction::OpenManual)),
             )
             .clicked()
         {
@@ -36,11 +37,18 @@ pub(super) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
         if ui
             .add(
                 egui::Button::new(icons::KEYBOARD.label(tr(key::HELP_SHORTCUTS_TITLE, lang)))
-                    .shortcut_text("F1"),
+                    .shortcut_text(app.shortcut_label(AppAction::ToggleShortcutsHelp)),
             )
             .clicked()
         {
             app.gui.chrome.show_shortcuts_window = true;
+            ui.close();
+        }
+        if ui
+            .button(icons::KEYBOARD.label(tr(key::KEYS_OPEN, lang)))
+            .clicked()
+        {
+            app.open_shortcut_editor();
             ui.close();
         }
         if ui

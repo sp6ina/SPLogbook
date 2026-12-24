@@ -869,6 +869,7 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                             in_contest,
                                             &mut app.config.cluster_spots,
                                             app.cluster.award_last_error.as_ref(),
+                                            &app.gui.shortcuts.registry,
                                             lang,
                                         );
                                     });
@@ -1293,6 +1294,7 @@ pub(crate) fn render_spot_settings(
     in_contest: bool,
     settings: &mut ClusterSpotSettings,
     award_error: Option<&(crate::cluster::award_spots::AwardProgram, String)>,
+    shortcuts: &crate::gui::shortcuts::ShortcutRegistry,
     lang: crate::core::i18n::Language,
 ) -> bool {
     let mut changed = false;
@@ -1346,7 +1348,13 @@ pub(crate) fn render_spot_settings(
             &mut settings.contest_jump_all,
             tr(key::CONTEST_SPOTS_JUMP_ALL, lang),
         )
-        .on_hover_text(tr(key::CONTEST_SPOTS_JUMP_ALL_HINT, lang))
+        .on_hover_ui(|ui| {
+            use crate::gui::shortcuts::AppAction::{NextNeededSpot, PreviousNeededSpot};
+            let text = Msg::new(key::CONTEST_SPOTS_JUMP_ALL_HINT)
+                .arg("next", shortcuts.key_text(NextNeededSpot, lang))
+                .arg("previous", shortcuts.key_text(PreviousNeededSpot, lang));
+            ui.label(text.text(lang));
+        })
         .changed();
     ui.separator();
     changed |= render_need_rules(ui, &mut settings.need, lang);

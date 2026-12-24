@@ -12,6 +12,7 @@ use crate::core::qso::QsoRecord;
 use crate::core::station::CustomContest;
 use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
+use crate::gui::shortcuts::AppAction;
 use crate::gui::state::Tile;
 use crate::gui::theme::{ThemeExt, primary_button};
 
@@ -562,7 +563,15 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                     // w formularzu QSO), także gdy okno nie przejęło fokusu z pola zawodów.
                     let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter))
                         && !app.is_modal_context_open(ui.ctx());
-                    let enter = std::mem::take(&mut app.contest.save_requested)
+                    let by_action = std::mem::take(&mut app.contest.save_requested);
+                    // Operator mógł odebrać `Enter` zapisowi i ESM; polecenia pola znaku działają.
+                    let enter_saves = by_action
+                        || app
+                            .gui
+                            .shortcuts
+                            .registry
+                            .has_key(AppAction::ContestSaveQso, egui::Key::Enter);
+                    let enter = by_action
                         || ((call_resp.lost_focus() || exch_resp.lost_focus()) && enter_pressed);
                     // Polecenie z pola znaku działa przed ESM i przed zapisem: `Enter` z nim nigdy
                     // nie nadaje. Z pola wymiany takiego wpisu nie da się ani wysłać, ani zapisać.
@@ -574,7 +583,7 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                             } else {
                                 exch_resp.request_focus();
                             }
-                        } else if app.contest_enter() {
+                        } else if enter_saves && app.contest_enter() {
                             save_clicked = true;
                         }
                     }
@@ -919,7 +928,17 @@ fn render_session_bar(
             .changed();
         changed |= ui
             .checkbox(&mut session.esm, tr(key::CONTEST_ESM, lang))
-            .on_hover_text(tr(key::CONTEST_ESM_HINT, lang))
+            .on_hover_ui(|ui| {
+                let registry = &app.gui.shortcuts.registry;
+                let mut hint = Msg::new(key::CONTEST_ESM_HINT);
+                for (index, name) in (0_u8..).zip(["f1", "f2", "f3", "f4"]) {
+                    hint = hint.arg(
+                        name,
+                        registry.key_text(AppAction::ContestMacro(index), lang),
+                    );
+                }
+                ui.label(hint.text(lang));
+            })
             .changed();
         ui.label(tr(key::CONTEST_SENT_EXCHANGE, lang));
         changed |= a11y::named(

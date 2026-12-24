@@ -178,7 +178,8 @@ impl SpLogApp {
                     let mut reason = self.suggestion_reason(suggestion, lang);
                     if is_best {
                         reason.push('\n');
-                        reason.push_str(tr(key::SUGGEST_SHORTCUT, lang));
+                        let action = crate::gui::shortcuts::AppAction::BestSuggestion;
+                        reason.push_str(&self.with_shortcut(key::SUGGEST_SHORTCUT, action));
                     }
                     reason
                 };

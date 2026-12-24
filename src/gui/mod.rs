@@ -51,7 +51,9 @@ pub mod qsl_manager;
 pub mod qso_entry;
 pub mod satellites;
 pub mod send_spot;
+pub mod shortcut_map;
 pub mod shortcuts;
+pub mod shortcuts_window;
 pub use ptt_input::{
     PttActionSource, PttDispatchOutcome, PttFocusReleaseGuard, PttImeTracker, PttInputSnapshot,
     PttIntent, PttPortError, PttTransmitPort, PttTransmitState, dispatch as dispatch_ptt_intent,

@@ -13368,6 +13368,7 @@ fn f_med_14_restore_and_confirmation_have_their_own_texts() {
     assert!(restored.starts_with("Restored"), "{restored}");
     for lang in Language::ALL {
         let body = Msg::new(key::LOG_CONFIRM_BULK_DELETE_BODY)
+            .arg("key", "Ctrl+Z")
             .arg("count", 3)
             .text(lang);
         assert!(body.contains('3') && body.contains('?'), "{lang:?}: {body}");
@@ -14293,6 +14294,7 @@ fn v160_a11y_wsjtx_cq_spots_checkbox_is_named_and_toggles() {
             false,
             &mut a.config.cluster_spots,
             None,
+            &a.gui.shortcuts.registry,
             lang,
         );
     };
@@ -14800,6 +14802,7 @@ fn v160_a11y_rbn_settings_are_named_and_toggle() {
             false,
             &mut a.config.cluster_spots,
             None,
+            &a.gui.shortcuts.registry,
             lang,
         );
     };
@@ -15207,6 +15210,8 @@ mod entry_commands;
 mod entry_data;
 #[path = "app_log_grid_tests.rs"]
 mod log_grid;
+#[path = "app_shortcuts_tests.rs"]
+mod shortcut_settings;
 #[path = "app_spot_alert_window_tests.rs"]
 mod spot_alert_window;
 #[path = "app_spot_alert_tests.rs"]

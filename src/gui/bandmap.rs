@@ -15,7 +15,7 @@ use crate::gui::bandmap_spots::{
 };
 use crate::gui::cluster_panel::SpotCells;
 use crate::gui::icons;
-use crate::gui::shortcuts::{AppAction, ShortcutRegistry};
+use crate::gui::shortcuts::AppAction;
 use crate::gui::spot_status::legend;
 use crate::gui::state::spot_mark::SpotMark;
 use crate::gui::theme::ThemeExt;
@@ -421,9 +421,13 @@ pub fn render_bandmap_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 ("▶", next, AppAction::NextNeededSpot, JumpDirection::Next),
             ] {
                 let name = tr(name, lang);
-                let shortcut = ShortcutRegistry::standard().label_for_action(action);
+                let shortcut = app.shortcut_label(action);
                 if a11y::named(ui.small_button(icon), name)
-                    .on_hover_text(format!("{name} ({})", shortcut.unwrap_or_default()))
+                    .on_hover_text(if shortcut.is_empty() {
+                        name.to_string()
+                    } else {
+                        format!("{name} ({shortcut})")
+                    })
                     .clicked()
                 {
                     actions.push(BandmapAction::JumpToNeeded(direction));

@@ -5,6 +5,7 @@ use crate::core::i18n::{key, tr};
 use crate::gui::app::SpLogApp;
 use crate::gui::app::app_history::reverse_label;
 use crate::gui::icons;
+use crate::gui::shortcuts::AppAction;
 use crate::gui::state::Tile;
 use eframe::egui;
 
@@ -31,7 +32,13 @@ pub(super) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
             (true, app.log_view.history.undo_hint().is_some()),
             (false, app.log_view.history.redo_hint().is_some()),
         ] {
-            let label = egui::Button::new(reverse_label(app, undo));
+            let action = if undo {
+                AppAction::Undo
+            } else {
+                AppAction::Redo
+            };
+            let label = egui::Button::new(reverse_label(app, undo))
+                .shortcut_text(app.shortcut_label(action));
             if ui.add_enabled(ready, label).clicked() {
                 if undo {
                     app.perform_undo();
@@ -54,7 +61,10 @@ pub(super) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
             ui.close();
         }
         if ui
-            .button(icons::SEARCH.label(tr(key::MENU_ADVANCED_FILTER, lang)))
+            .add(
+                egui::Button::new(icons::SEARCH.label(tr(key::MENU_ADVANCED_FILTER, lang)))
+                    .shortcut_text(app.shortcut_label(AppAction::FocusFilter)),
+            )
             .clicked()
         {
             app.gui.dialogs.advanced_filter_dialog.is_open = true;
@@ -83,7 +93,10 @@ pub(super) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
         }
         ui.separator();
         if ui
-            .button(icons::IMPORT.label(tr(key::MENU_IMPORT_ADIF, lang)))
+            .add(
+                egui::Button::new(icons::IMPORT.label(tr(key::MENU_IMPORT_ADIF, lang)))
+                    .shortcut_text(app.shortcut_label(AppAction::ImportAdif)),
+            )
             .clicked()
         {
             app.trigger_import_adif();

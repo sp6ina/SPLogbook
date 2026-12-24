@@ -8,6 +8,7 @@ use crate::gui::app::SpLogApp;
 use crate::gui::app::app_history::reverse_label;
 use crate::gui::log_grid::{self, GridView};
 use crate::gui::qso_entry::{STANDARD_BANDS, STANDARD_MODES};
+use crate::gui::shortcuts::AppAction;
 use crate::gui::state::log_view::EditingText;
 use crate::gui::theme::{
     SPACE_MD, SPACE_XL, TEXT_BODY, TEXT_SUBHEADING, ThemeExt, danger_button, mono_table_cell,
@@ -1004,6 +1005,7 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                     Msg::new(key::LOG_CONFIRM_LARGE_DELETE_BODY).arg("limit", BATCH_DELTA_LIMIT)
                 } else {
                     Msg::new(key::LOG_CONFIRM_BULK_DELETE_BODY)
+                        .arg("key", app.shortcut_label(AppAction::Undo))
                 };
                 ui.label(body.arg("count", count).text(lang));
                 ui.add_space(8.0);

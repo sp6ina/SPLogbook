@@ -4,6 +4,7 @@
 //! Centralny rejestr skrótów klawiaturowych, zarządzanie kontekstem i ochrona edycji tekstu (GUI-001).
 
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
+use std::borrow::Cow;
 
 /// Pomocnik sprawdzający czy wciśnięto klawisz modyfikatora Ctrl (Windows/Linux) lub Command (macOS).
 #[inline]
@@ -17,7 +18,7 @@ pub enum ShortcutConfigError {
     ConflictingBindings {
         action_a: AppAction,
         action_b: AppAction,
-        shortcut: &'static str,
+        shortcut: String,
     },
 }
 
@@ -260,7 +261,7 @@ pub struct ShortcutBinding {
     pub modifier_policy: ModifierPolicy,
     pub modal_policy: ModalPolicy,
     pub enabled: bool,
-    pub label: &'static str,
+    pub label: Cow<'static, str>,
     pub description: &'static str,
 }
 
@@ -286,7 +287,7 @@ impl ShortcutBinding {
             modifier_policy: ModifierPolicy::Logical,
             modal_policy: ModalPolicy::Allow,
             enabled: true,
-            label,
+            label: Cow::Borrowed(label),
             description,
         }
     }
@@ -401,11 +402,11 @@ impl ShortcutRegistry {
 
     /// Wyszukuje czytelną etykietę dla danej akcji w kontekście globalnym lub lokalnym.
     #[must_use]
-    pub fn label_for_action(&self, action: AppAction) -> Option<&'static str> {
+    pub fn label_for_action(&self, action: AppAction) -> Option<&str> {
         self.bindings
             .iter()
             .find(|b| b.action == action && b.enabled)
-            .map(|b| b.label)
+            .map(|b| b.label.as_ref())
     }
 
     /// Sprawdza czy w rejestrze istnieją aktywne zduplikowane powiązania dla tego samego kontekstu i skrótu.
@@ -436,7 +437,7 @@ impl ShortcutRegistry {
             return Err(ShortcutConfigError::ConflictingBindings {
                 action_a: a.action,
                 action_b: b.action,
-                shortcut: a.label,
+                shortcut: a.label.to_string(),
             });
         }
         Ok(())
@@ -457,6 +458,18 @@ impl ShortcutRegistry {
         current_context: ShortcutContext,
         gates: &ShortcutGates,
     ) -> Option<AppAction> {
+        self.resolve_if(ctx, current_context, gates, |_| true)
+    }
+
+    /// Jak [`Self::resolve`], ale tylko dla akcji, które `allowed` dopuszcza. Klawisz pozostałych
+    /// zostaje nieruszony.
+    pub fn resolve_if(
+        &self,
+        ctx: &egui::Context,
+        current_context: ShortcutContext,
+        gates: &ShortcutGates,
+        allowed: impl Fn(AppAction) -> bool,
+    ) -> Option<AppAction> {
         // Tabela dziennika ma fokus, ale nie jest polem tekstowym, więc skróty (np. `Ctrl+Z`)
         // w niej działają. Skróty z pełnym zestawem bramek (PTT) zostają zablokowane.
         let in_table = current_context == ShortcutContext::LogTable && !ctx.text_edit_focused();
@@ -464,7 +477,7 @@ impl ShortcutRegistry {
         let mut candidates: Vec<&ShortcutBinding> = self
             .bindings
             .iter()
-            .filter(|b| b.enabled)
+            .filter(|b| b.enabled && allowed(b.action))
             .filter(|b| {
                 b.context == current_context
                     || b.context == ShortcutContext::Global
@@ -479,13 +492,36 @@ impl ShortcutRegistry {
             })
             .collect();
 
+        // Skrót z dokładnie tymi modyfikatorami wygrywa z dopasowaniem logicznym: `Ctrl+L`
+        // o wyższym priorytecie nie przejmuje `Ctrl+Shift+L`, które wybrał operator.
+        let pressed: Vec<(Key, Modifiers)> = ctx.input(|input| {
+            let keys = input.events.iter().filter_map(|event| match event {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => Some((*key, *modifiers)),
+                _ => None,
+            });
+            keys.collect()
+        });
+        if pressed.is_empty() {
+            return None;
+        }
+        let exact = |b: &ShortcutBinding| {
+            pressed.iter().any(|(key, modifiers)| {
+                *key == b.shortcut.logical_key && modifiers.matches_exact(b.shortcut.modifiers)
+            })
+        };
         // Sortowanie deterministyczne: najpierw priorytet malejąco, potem więcej wymaganych
         // modyfikatorów (H-11: `Ctrl+S` dopasowuje się logicznie także do `Ctrl+Shift+S`, więc
         // bardziej szczegółowy skrót musi być sprawdzony pierwszy), na końcu kontekst lokalny
         // przed globalnym.
         candidates.sort_by(|a, b| {
-            b.priority
-                .cmp(&a.priority)
+            exact(b)
+                .cmp(&exact(a))
+                .then_with(|| b.priority.cmp(&a.priority))
                 .then_with(|| {
                     required_modifier_count(b.shortcut.modifiers)
                         .cmp(&required_modifier_count(a.shortcut.modifiers))
@@ -1194,18 +1230,18 @@ impl AppAction {
 /// się z działaniem klawiszy. Każda akcja ma jeden wiersz ze wszystkimi swoimi klawiszami;
 /// makra zawodów F1–F8 tworzą jeden wiersz.
 pub fn help_rows(registry: &ShortcutRegistry) -> Vec<(HelpSection, AppAction, String)> {
-    let mut rows: Vec<(HelpSection, AppAction, Vec<&'static str>)> = Vec::new();
+    let mut rows: Vec<(HelpSection, AppAction, Vec<&str>)> = Vec::new();
     for binding in registry.bindings().iter().filter(|b| b.enabled) {
         let action = match binding.action {
             AppAction::ContestMacro(_) => AppAction::ContestMacro(0),
             other => other,
         };
         if let Some(row) = rows.iter_mut().find(|(_, a, _)| *a == action) {
-            if !row.2.contains(&binding.label) {
-                row.2.push(binding.label);
+            if !row.2.contains(&binding.label.as_ref()) {
+                row.2.push(binding.label.as_ref());
             }
         } else {
-            rows.push((action.help_section(), action, vec![binding.label]));
+            rows.push((action.help_section(), action, vec![binding.label.as_ref()]));
         }
     }
     rows.into_iter()

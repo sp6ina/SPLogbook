@@ -12,7 +12,7 @@ use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
 use crate::gui::app::app_log_grid::GridStep;
 use crate::gui::logbook_table::column_name;
-use crate::gui::shortcuts::{AppAction, ShortcutRegistry};
+use crate::gui::shortcuts::AppAction;
 use crate::gui::state::log_grid::CellEdit;
 use crate::gui::theme::Palette;
 use eframe::egui::{self, Event, Key, Modifiers, Sense};
@@ -103,7 +103,7 @@ pub fn handle_keys(app: &mut SpLogApp, ctx: &egui::Context) {
     app.enter_grid();
     // Odpięte okno dziennika ma własne zdarzenia, których nie widzi obsługa skrótów programu.
     if ctx.viewport_id() != egui::ViewportId::ROOT {
-        match ShortcutRegistry::standard().take_in_table(ctx) {
+        match app.gui.shortcuts.registry.clone().take_in_table(ctx) {
             Some(AppAction::EditCell) => app.edit_active_cell(),
             Some(AppAction::Undo) => app.perform_undo(),
             Some(AppAction::Redo) => app.perform_redo(),

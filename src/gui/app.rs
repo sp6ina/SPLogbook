@@ -754,6 +754,8 @@ pub mod app_reference;
 mod app_schema_rollback;
 #[path = "app_services.rs"]
 mod app_services;
+#[path = "app_shortcuts.rs"]
+pub mod app_shortcuts;
 #[path = "app_solar.rs"]
 mod app_solar;
 #[path = "app_spot_alerts.rs"]
@@ -763,7 +765,7 @@ pub(crate) use app_spot_alerts::record_mark;
 mod app_wsjtx;
 
 #[path = "app_chrome.rs"]
-mod app_chrome;
+pub(crate) mod app_chrome;
 #[path = "app_crash.rs"]
 pub mod app_crash;
 #[path = "app_input.rs"]

@@ -46,10 +46,9 @@ const HUD_SHOWN_ID: &str = "mini_hud_shown_last_frame";
 /// Pola Mini HUD używają identyfikatorów głównego formularza QSO (w trybie kompaktowym
 /// formularz pulpitu nie jest rysowany), więc kontekst fokusu to `MainQsoEntry`: `Enter`/`Esc`
 /// formularza i bramki modala/fokusu oraz F-14/F-15/F-17 działają tak samo jak w pełnym
-/// pulpicie (STAGE-V141 #6). Wyjątek: w wariancie „zawsze na wierzchu”
-/// (`hud_always_on_top`, osobny viewport systemowy) globalne skróty programu z
-/// `handle_input_and_shortcuts` nie są obsługiwane w oknie HUD — odłożone do `1.7`
-/// (zero-mouse), bez zmiany zachowania w `1.4.1`.
+/// pulpicie (STAGE-V141 #6). Wariant „zawsze na wierzchu” (`hud_always_on_top`, osobne okno
+/// systemowe) używa tego samego rejestru skrótów, z wyjątkiem PTT, makr CW i Voice Keyera
+/// (`SpLogApp::handle_hud_shortcuts`, `v1.6.0` `4.2`).
 const HUD_CALLSIGN_ID: &str = "qso_entry_callsign";
 
 pub fn render_mini_hud_bar(app: &mut SpLogApp, ui: &mut egui::Ui) {
@@ -89,6 +88,7 @@ pub fn render_mini_hud_bar(app: &mut SpLogApp, ui: &mut egui::Ui) {
             egui::ViewportId::from_hash_of("mini_hud_aot_viewport"),
             builder,
             |ui, _class| {
+                app.handle_hud_shortcuts(ui.ctx());
                 egui::CentralPanel::default().show(ui, |ui| {
                     render_hud_body(app, ui, &mut exit_compact);
                 });

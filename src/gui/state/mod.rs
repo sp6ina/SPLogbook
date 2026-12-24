@@ -27,6 +27,7 @@ pub mod plugins_ui;
 pub mod runtime;
 pub mod satellite;
 pub mod services;
+pub mod shortcuts;
 pub mod snapshot;
 pub mod solar;
 pub mod spot_alerts;

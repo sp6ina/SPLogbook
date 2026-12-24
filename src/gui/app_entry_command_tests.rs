@@ -109,7 +109,7 @@ impl Desk {
     }
 
     pub(super) fn key(&mut self, key: Key, modifiers: Modifiers) {
-        self.frame(vec![key_press(key, modifiers)]);
+        self.frame(s17g_key_tap(key, modifiers));
         self.frame(Vec::new());
     }
 

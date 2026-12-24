@@ -750,6 +750,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub cw: CwConfig,
 
+    /// Skróty klawiaturowe: tylko zmiany operatora względem wzoru (`v1.6.0`).
+    #[serde(default)]
+    pub shortcuts: crate::core::shortcuts::ShortcutPrefs,
+
     #[serde(default)]
     pub wsjtx: crate::digital::wsjtx::WsjtxSettings,
 
@@ -914,6 +918,7 @@ impl std::fmt::Debug for AppConfig {
             .field("backup", &self.backup)
             .field("ui_state", &self.ui_state)
             .field("cw", &self.cw)
+            .field("shortcuts", &self.shortcuts)
             .field("wsjtx", &self.wsjtx)
             .field("cluster_spots", &self.cluster_spots)
             .field("bandplan", &self.bandplan.is_some())
@@ -2048,6 +2053,7 @@ impl Default for AppConfig {
             backup: BackupSettings::default(),
             ui_state: UiStateConfig::default(),
             cw: CwConfig::default(),
+            shortcuts: crate::core::shortcuts::ShortcutPrefs::default(),
             wsjtx: crate::digital::wsjtx::WsjtxSettings::default(),
             cluster_spots: ClusterSpotSettings::default(),
             bandplan: None,

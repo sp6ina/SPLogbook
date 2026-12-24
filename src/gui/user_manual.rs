@@ -6,6 +6,7 @@ pub use crate::core::i18n::ManualSection;
 use crate::core::i18n::{key, manual, tr};
 use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
+use crate::gui::shortcuts::ShortcutRegistry;
 use crate::gui::theme::{ColorExt, ThemeExt};
 use eframe::egui;
 
@@ -25,6 +26,35 @@ fn section_by_id(sections: &[ManualSection], id: &str) -> usize {
     sections.iter().position(|s| s.id == id).unwrap_or(0)
 }
 
+/// Treść podręcznika z bieżącymi skrótami w miejscu `{key:akcja}`, np. `{key:save_qso}`.
+fn manual_text(body: &str, registry: &ShortcutRegistry, none: &str) -> String {
+    let mut text = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some((before, after)) = rest.split_once("{key:") {
+        text.push_str(before);
+        let Some((id, after)) = after.split_once('}') else {
+            text.push_str("{key:");
+            rest = after;
+            continue;
+        };
+        let mut labels: Vec<&str> = Vec::new();
+        for binding in registry.bindings() {
+            let label = binding.label.as_ref();
+            if binding.action.id() == id && !labels.contains(&label) {
+                labels.push(label);
+            }
+        }
+        if labels.is_empty() {
+            text.push_str(none);
+        } else {
+            text.push_str(&labels.join(" / "));
+        }
+        rest = after;
+    }
+    text.push_str(rest);
+    text
+}
+
 /// Okno „Instrukcja obsługi” — panel boczny z sekcjami + przewijana, czytelnie sformatowana treść.
 pub fn render_user_manual_window(app: &mut SpLogApp, ctx: &egui::Context) {
     if !app.gui.chrome.show_user_manual {
@@ -32,6 +62,8 @@ pub fn render_user_manual_window(app: &mut SpLogApp, ctx: &egui::Context) {
     }
     let lang = app.gui.appearance.language;
     let sections = manual(lang);
+    let registry = app.gui.shortcuts.registry.clone();
+    let no_shortcut = tr(key::KEYS_NONE, lang);
     let mut is_open = app.gui.chrome.show_user_manual;
 
     let selected = if let Some(section) = app.gui.chrome.manual_section.take() {
@@ -141,7 +173,9 @@ pub fn render_user_manual_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                     for (i, sec) in sections.iter().enumerate() {
                                         if !q_lower.is_empty()
                                             && !sec.title.to_lowercase().contains(&q_lower)
-                                            && !sec.body.to_lowercase().contains(&q_lower)
+                                            && !manual_text(sec.body, &registry, no_shortcut)
+                                                .to_lowercase()
+                                                .contains(&q_lower)
                                         {
                                             continue;
                                         }
@@ -198,7 +232,8 @@ pub fn render_user_manual_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                     ui.separator();
                                     ui.add_space(8.0);
 
-                                    for paragraph in sec.body.split("\n\n") {
+                                    let body = manual_text(sec.body, &registry, no_shortcut);
+                                    for paragraph in body.split("\n\n") {
                                         for line in paragraph.lines() {
                                             let trimmed = line.trim();
                                             if trimmed.is_empty() {

@@ -53,6 +53,7 @@ pub mod rig_id;
 pub mod rig_models;
 pub mod satellite;
 pub mod scp;
+pub mod shortcuts;
 pub mod sota_export;
 pub mod spot_alert;
 pub mod spot_need;

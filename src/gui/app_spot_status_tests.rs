@@ -366,6 +366,7 @@ fn v160_the_legend_lists_every_mark_with_its_name() {
                 false,
                 &mut a.config.cluster_spots,
                 None,
+                &a.gui.shortcuts.registry,
                 a.gui.appearance.language,
             );
         });
@@ -670,6 +671,7 @@ fn v160_a11y_the_spot_rules_and_the_filter_are_named() {
             false,
             &mut a.config.cluster_spots,
             None,
+            &a.gui.shortcuts.registry,
             lang,
         );
     };

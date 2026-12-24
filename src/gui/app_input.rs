@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::gui::bandmap_spots::JumpDirection;
-use crate::gui::shortcuts::{ActiveFocusContext, AppAction, ShortcutRegistry};
+use crate::gui::shortcuts::{ActiveFocusContext, AppAction};
 use eframe::egui;
 
 impl SpLogApp {
@@ -44,6 +44,7 @@ impl SpLogApp {
             || self.log_view.history.window.is_open
             || self.log_view.confirm_bulk_delete
             || self.log_view.grid.bulk.is_some()
+            || self.gui.shortcuts.editor.is_some()
             || windows.show_cat_settings_window
             || windows.show_workspace_profiles_window
             || windows.show_multi_op_window
@@ -82,6 +83,13 @@ impl SpLogApp {
             return;
         }
         if self.log_view.grid.bulk.take().is_some() {
+            return;
+        }
+        // `Esc` najpierw zamyka pytanie okna skrótów, potem okno.
+        if let Some(editor) = &mut self.gui.shortcuts.editor {
+            if editor.pending.take().is_none() && editor.preview.take().is_none() {
+                self.gui.shortcuts.editor = None;
+            }
             return;
         }
         let chrome = &mut self.gui.chrome;
@@ -312,128 +320,139 @@ impl SpLogApp {
 
     /// Faza obsługi skrótów klawiaturowych, palety poleceń i wejść globalnych (GUI-001, F-17).
     pub fn handle_input_and_shortcuts(&mut self, ctx: &egui::Context) {
-        let registry = ShortcutRegistry::standard();
         let gates = self.refresh_shortcut_gates(ctx);
         let active_context = self.determine_active_focus_context(ctx);
         let shortcut_context = active_context.to_shortcut_context();
 
         // F-17: kontrolowane zwolnienie nadawania po utracie fokusu okna (dokładnie jedna próba).
         self.release_ptt_on_focus_loss();
+        if self.capture_shortcut(ctx) {
+            return;
+        }
         self.close_crash_window_on_escape(ctx);
 
+        let registry = self.gui.shortcuts.registry.clone();
         if let Some(action) = registry.resolve(ctx, shortcut_context, &gates) {
-            match action {
-                AppAction::Undo => self.perform_undo(),
-                AppAction::Redo => self.perform_redo(),
-                AppAction::OpenStats => self.open_tile(crate::gui::state::Tile::Statistics),
-                AppAction::ToggleShortcutsHelp => {
-                    self.gui.chrome.show_shortcuts_window = !self.gui.chrome.show_shortcuts_window;
-                }
-                AppAction::SaveQso => self.save_qso(),
-                AppAction::EntrySplit => self.entry_split(ctx),
-                AppAction::BestSuggestion => self.insert_best_suggestion(),
-                AppAction::WipeQso | AppAction::NewQso => self.wipe_qso_form(),
-                AppAction::LookupQrz => {
-                    let clean = self.entry.callsign.trim().to_uppercase();
-                    if clean.len() >= 3 {
-                        self.lookup_active_callsign_online();
-                    }
-                }
-                AppAction::RefreshLog => self.reload_qsos(),
-                AppAction::SendSpot => {
-                    let freq_khz = (self.cat.rig_state.frequency_hz as f64) / 1000.0;
-                    self.gui
-                        .dialogs
-                        .send_spot_dialog
-                        .open_with(&self.entry.callsign, freq_khz);
-                }
-                AppAction::PttOn => {
-                    let _ = self.dispatch_ptt(
-                        crate::gui::ptt_input::PttActionSource::KeyboardShortcut,
-                        crate::gui::ptt_input::PttIntent::RequestOn,
-                    );
-                }
-                AppAction::PttOff => {
-                    let _ = self.dispatch_ptt(
-                        crate::gui::ptt_input::PttActionSource::KeyboardShortcut,
-                        crate::gui::ptt_input::PttIntent::RequestOff,
-                    );
-                }
-                AppAction::ToggleVoiceKeyer => {
-                    self.voice_keyer.show_window = !self.voice_keyer.show_window;
-                }
-                AppAction::ToggleFullscreen => {
-                    self.gui.appearance.is_fullscreen = !self.gui.appearance.is_fullscreen;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
-                        self.gui.appearance.is_fullscreen,
-                    ));
-                }
-                AppAction::OpenManual => {
-                    self.gui.chrome.show_user_manual = !self.gui.chrome.show_user_manual;
-                    self.gui.chrome.manual_section = None;
-                }
-                AppAction::OpenCommandPalette => {
-                    if self.gui.chrome.show_command_palette {
-                        self.gui.chrome.show_command_palette = false;
-                    } else if !self.storage_decision_pending() {
-                        // Paleta uruchamia dowolne polecenia, więc nie może ominąć okna, które
-                        // blokuje program po błędzie bazy (`10B.1g`, `F-HIGH-09`).
-                        self.gui.chrome.open_command_palette();
-                    }
-                }
-                AppAction::SaveConfig => self.save_station_config_explicitly(),
-                AppAction::QuitApp => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                AppAction::FocusFilter => {
-                    self.gui.dialogs.advanced_filter_dialog.is_open = true;
-                }
-                // M-07: Ctrl+D/B/M przełączają panel w obie strony.
-                AppAction::ToggleCluster => {
-                    self.toggle_tile(crate::gui::state::Tile::Cluster);
-                    if self.views.panel_cluster.visible {
-                        self.gui.windows.show_cluster_panel = true;
-                    }
-                }
-                AppAction::ToggleBandmap => {
-                    self.toggle_tile(crate::gui::state::Tile::Bandmap);
-                    if self.views.panel_bandmap.visible {
-                        self.gui.windows.show_bandmap_window = true;
-                    }
-                }
-                AppAction::ToggleWorldMap => {
-                    self.toggle_tile(crate::gui::state::Tile::WorldMap);
-                    if self.views.panel_world_map.visible {
-                        self.world_map.show_window = true;
-                    }
-                }
-                // M-07: Ctrl+K otwiera i zamyka terminal CW (nie moduł makr CW).
-                AppAction::ToggleCwTerminal => {
-                    let terminal = &mut self.gui.dialogs.cw_terminal_dialog;
-                    terminal.is_open = !terminal.is_open;
-                }
-                AppAction::OpenProfiles => {
-                    self.gui.windows.show_station_profiles_window =
-                        !self.gui.windows.show_station_profiles_window;
-                }
-                AppAction::ExportCsv => self.gui.dialogs.csv_export_dialog.open(),
-                AppAction::ImportAdif => self.trigger_import_adif(),
-                AppAction::CycleTheme => self.cycle_theme(),
-                AppAction::FocusLog => self.focus_log_table(),
-                AppAction::EditCell => self.edit_active_cell(),
-                AppAction::EditLastQso => self.edit_last_qso(),
-                AppAction::ContestSaveQso => self.contest.save_requested = true,
-                AppAction::ContestMacro(index) => self.contest_macro(usize::from(index)),
-                AppAction::ToggleContestMode => self.toggle_contest_mode(),
-                AppAction::PreviousWorkspacePage => self.step_workspace_page(-1),
-                AppAction::NextWorkspacePage => self.step_workspace_page(1),
-                AppAction::PreviousNeededSpot => self.jump_to_needed_spot(JumpDirection::Previous),
-                AppAction::NextNeededSpot => self.jump_to_needed_spot(JumpDirection::Next),
-                AppAction::ContestWipeQso => {
-                    self.entry.callsign.clear();
-                    self.entry.rst_rcvd.clear();
-                    self.entry.exchange.clear();
-                }
-                AppAction::EscapeCloseContext => self.close_top_modal(),
+            self.run_action(ctx, action);
+        }
+    }
+
+    /// Wykonuje akcję skrótu, w głównym oknie albo w osobnym oknie Mini HUD.
+    pub(crate) fn run_action(&mut self, ctx: &egui::Context, action: AppAction) {
+        match action {
+            AppAction::Undo => self.perform_undo(),
+            AppAction::Redo => self.perform_redo(),
+            AppAction::OpenStats => self.open_tile(crate::gui::state::Tile::Statistics),
+            AppAction::ToggleShortcutsHelp => {
+                self.gui.chrome.show_shortcuts_window = !self.gui.chrome.show_shortcuts_window;
             }
+            AppAction::SaveQso => self.save_qso(),
+            AppAction::EntrySplit => self.entry_split(ctx),
+            AppAction::BestSuggestion => self.insert_best_suggestion(),
+            AppAction::WipeQso | AppAction::NewQso => self.wipe_qso_form(),
+            AppAction::LookupQrz => {
+                let clean = self.entry.callsign.trim().to_uppercase();
+                if clean.len() >= 3 {
+                    self.lookup_active_callsign_online();
+                }
+            }
+            AppAction::RefreshLog => self.reload_qsos(),
+            AppAction::SendSpot => {
+                let freq_khz = (self.cat.rig_state.frequency_hz as f64) / 1000.0;
+                self.gui
+                    .dialogs
+                    .send_spot_dialog
+                    .open_with(&self.entry.callsign, freq_khz);
+            }
+            AppAction::PttOn => {
+                let _ = self.dispatch_ptt(
+                    crate::gui::ptt_input::PttActionSource::KeyboardShortcut,
+                    crate::gui::ptt_input::PttIntent::RequestOn,
+                );
+            }
+            AppAction::PttOff => {
+                let _ = self.dispatch_ptt(
+                    crate::gui::ptt_input::PttActionSource::KeyboardShortcut,
+                    crate::gui::ptt_input::PttIntent::RequestOff,
+                );
+            }
+            AppAction::ToggleVoiceKeyer => {
+                self.voice_keyer.show_window = !self.voice_keyer.show_window;
+            }
+            AppAction::ToggleFullscreen => {
+                self.gui.appearance.is_fullscreen = !self.gui.appearance.is_fullscreen;
+                ctx.send_viewport_cmd_to(
+                    egui::ViewportId::ROOT,
+                    egui::ViewportCommand::Fullscreen(self.gui.appearance.is_fullscreen),
+                );
+            }
+            AppAction::OpenManual => {
+                self.gui.chrome.show_user_manual = !self.gui.chrome.show_user_manual;
+                self.gui.chrome.manual_section = None;
+            }
+            AppAction::OpenCommandPalette => {
+                if self.gui.chrome.show_command_palette {
+                    self.gui.chrome.show_command_palette = false;
+                } else if !self.storage_decision_pending() {
+                    // Paleta uruchamia dowolne polecenia, więc nie może ominąć okna, które
+                    // blokuje program po błędzie bazy (`10B.1g`, `F-HIGH-09`).
+                    self.gui.chrome.open_command_palette();
+                }
+            }
+            AppAction::SaveConfig => self.save_station_config_explicitly(),
+            AppAction::QuitApp => {
+                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+            }
+            AppAction::FocusFilter => {
+                self.gui.dialogs.advanced_filter_dialog.is_open = true;
+            }
+            // M-07: Ctrl+D/B/M przełączają panel w obie strony.
+            AppAction::ToggleCluster => {
+                self.toggle_tile(crate::gui::state::Tile::Cluster);
+                if self.views.panel_cluster.visible {
+                    self.gui.windows.show_cluster_panel = true;
+                }
+            }
+            AppAction::ToggleBandmap => {
+                self.toggle_tile(crate::gui::state::Tile::Bandmap);
+                if self.views.panel_bandmap.visible {
+                    self.gui.windows.show_bandmap_window = true;
+                }
+            }
+            AppAction::ToggleWorldMap => {
+                self.toggle_tile(crate::gui::state::Tile::WorldMap);
+                if self.views.panel_world_map.visible {
+                    self.world_map.show_window = true;
+                }
+            }
+            // M-07: Ctrl+K otwiera i zamyka terminal CW (nie moduł makr CW).
+            AppAction::ToggleCwTerminal => {
+                let terminal = &mut self.gui.dialogs.cw_terminal_dialog;
+                terminal.is_open = !terminal.is_open;
+            }
+            AppAction::OpenProfiles => {
+                self.gui.windows.show_station_profiles_window =
+                    !self.gui.windows.show_station_profiles_window;
+            }
+            AppAction::ExportCsv => self.gui.dialogs.csv_export_dialog.open(),
+            AppAction::ImportAdif => self.trigger_import_adif(),
+            AppAction::CycleTheme => self.cycle_theme(),
+            AppAction::FocusLog => self.focus_log_table(),
+            AppAction::EditCell => self.edit_active_cell(),
+            AppAction::EditLastQso => self.edit_last_qso(),
+            AppAction::ContestSaveQso => self.contest.save_requested = true,
+            AppAction::ContestMacro(index) => self.contest_macro(usize::from(index)),
+            AppAction::ToggleContestMode => self.toggle_contest_mode(),
+            AppAction::PreviousWorkspacePage => self.step_workspace_page(-1),
+            AppAction::NextWorkspacePage => self.step_workspace_page(1),
+            AppAction::PreviousNeededSpot => self.jump_to_needed_spot(JumpDirection::Previous),
+            AppAction::NextNeededSpot => self.jump_to_needed_spot(JumpDirection::Next),
+            AppAction::ContestWipeQso => {
+                self.entry.callsign.clear();
+                self.entry.rst_rcvd.clear();
+                self.entry.exchange.clear();
+            }
+            AppAction::EscapeCloseContext => self.close_top_modal(),
         }
     }
 }

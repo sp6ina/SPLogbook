@@ -368,7 +368,17 @@ impl SpLogApp {
             dialogs,
             workspace: crate::gui::state::DockWorkspace::default(),
             windows: crate::gui::state::WindowState::default(),
+            shortcuts: super::app_shortcuts::load_shortcuts(&config.shortcuts),
         };
+        let rejected = gui.shortcuts.rejected.len();
+        if rejected > 0 {
+            let text = Msg::new(key::KEYS_REJECTED_TOAST)
+                .arg("count", rejected)
+                .text(gui.appearance.language);
+            log::warn!("{text}");
+            gui.chrome
+                .push_status_toast(crate::gui::state::ToastSeverity::Warning, text);
+        }
         gui.windows.show_operator_assistant = config.operator_assistant_enabled;
         gui
     }
