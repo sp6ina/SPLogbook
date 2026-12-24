@@ -802,10 +802,7 @@ impl SpLogApp {
         }
 
         // 7. Przeglądarka fotografii i kart QSL korespondenta
-        self.gui
-            .dialogs
-            .photo_viewer_dialog
-            .show(ctx, self.gui.appearance.language);
+        self.show_photo_viewer(ctx);
 
         // 8. Menedżer prefiksów DXCC
         self.gui.dialogs.prefix_manager_dialog.show(

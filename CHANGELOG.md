@@ -132,9 +132,22 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   the points of a QSO between two Asian stations. The other contests score as before.
 - The contest window reads the session and calculates the score in the background, so the window
   does not pause after a logged QSO. Until then it shows the previous score of the same session.
+- SOTA online data stays off until the SOTA service gives its consent, which it requires before a
+  program connects to it. The plugin function `sota_lookup` still exists and answers with this
+  reason; the program sends no request, also with old settings. References typed by hand, imported
+  or exported are not affected.
 
 ### Fixed
 
+- Data of the other station in the entry form: an answer from an online callbook or the local
+  callbook no longer replaces what the operator typed. The program fills an empty field and
+  refreshes only its own value for the same callsign; a field that the operator cleared stays empty.
+- The photo window never shows the photo of the previous station.
+- "Worked before" in the entry form, the REST API (`is_dupe`, `is_worked_b4`) and the award marks use
+  one name of the mode, so a QSO saved as `USB`, `CW-U` or `PSK` with a submode matches `SSB`, `CW` or
+  `PSK31`. `CW-U`, `CW-L`, `FM-N` and `AM-N` no longer count as digital modes.
+- Plugins: a callsign set with `set_qso_field` works like a typed one: the data of the previous station
+  are removed and the country, the suggestions and the lookup follow the new callsign.
 - ADIF import and LAN Sync: a confirmation written as `V` (Verified) or in lowercase is stored
   as `Y`, so it counts for the awards, filters and statistics. QSOs already in the log are not
   changed (see `docs/KNOWN_ISSUES.md`, V160-L1).

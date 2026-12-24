@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
-//! Odpytywanie zewnętrznych baz POTA i SOTA (tryb tylko do odczytu).
-//! Używane przez akcje pluginów `pota_lookup` / `sota_lookup`; wyniki trafiają
-//! do haków `on_pota_info` / `on_sota_info` w silniku Rhai.
+//! Odpytywanie zewnętrznej bazy POTA (tryb tylko do odczytu).
+//! Używane przez akcję pluginów `pota_lookup`; wynik trafia do haka `on_pota_info` w silniku
+//! Rhai. Akcja `sota_lookup` istnieje, ale nie wysyła zapytania: serwis SOTA wymaga
+//! wcześniejszej zgody na łączenie się programów.
 
 use serde::Deserialize;
 
-/// Błędy zapytań do zewnętrznych serwisów referencyjnych (POTA / SOTA).
+/// Błędy zapytań do zewnętrznych serwisów referencyjnych.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LookupError {
     Http(String),
@@ -45,14 +46,6 @@ pub struct PotaInfo {
     pub active: bool,
 }
 
-/// Informacja o szczycie SOTA.
-#[derive(Debug, Clone, Default)]
-pub struct SotaInfo {
-    pub reference: String,
-    pub name: String,
-    pub points: i64,
-}
-
 #[derive(Debug, Deserialize)]
 struct PotaResponse {
     #[serde(default)]
@@ -61,14 +54,6 @@ struct PotaResponse {
     name: String,
     #[serde(default)]
     active: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct SotaResponse {
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    points: i64,
 }
 
 /// Pobiera dane parku POTA z `api.pota.app/park/{reference}`.
@@ -105,40 +90,5 @@ pub async fn lookup_pota(reference: &str) -> Result<PotaInfo, LookupError> {
         },
         name: data.name,
         active: data.active,
-    })
-}
-
-/// Pobiera dane szczytu SOTA z `api2.sota.org.uk/api/summits/{reference}`.
-pub async fn lookup_sota(reference: &str) -> Result<SotaInfo, LookupError> {
-    // Referencje SOTA zawierają ukośnik (np. SP/BZ-001). Filtrujemy do dozwolonych
-    // znaków (alfanumeryczne, '/' i '-'), by uniknąć wstrzyknięcia znaków do URL.
-    let clean: String = reference
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '/' || *c == '-')
-        .collect();
-    let url = format!("https://api2.sota.org.uk/api/summits/{clean}");
-    let client = crate::core::http::http_client_with_timeout(15);
-    let resp = client
-        .get(&url)
-        .header("User-Agent", crate::core::http::USER_AGENT)
-        .send()
-        .await
-        .map_err(|e| LookupError::Http(e.to_string()))?;
-
-    if !resp.status().is_success() {
-        return Err(LookupError::HttpStatus {
-            service: "SOTA",
-            status: resp.status().as_u16(),
-        });
-    }
-
-    let data: SotaResponse = resp.json().await.map_err(|e| LookupError::JsonParse {
-        service: "SOTA",
-        detail: e.to_string(),
-    })?;
-    Ok(SotaInfo {
-        reference: clean,
-        name: data.name,
-        points: data.points,
     })
 }

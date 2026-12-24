@@ -10,6 +10,8 @@ pub struct PhotoViewerDialog {
     pub callsign: String,
     pub photo_url: Option<String>,
     pub error_message: Option<PhotoError>,
+    /// Stacja, której dotyczy zapamiętane zdjęcie.
+    photo_call: String,
 }
 
 impl Default for PhotoViewerDialog {
@@ -25,11 +27,13 @@ impl PhotoViewerDialog {
             callsign: String::new(),
             photo_url: None,
             error_message: None,
+            photo_call: String::new(),
         }
     }
 
     pub fn open(&mut self, callsign: &str, photo_url: Option<String>) {
         let clean_call = callsign.trim().to_uppercase();
+        self.photo_call.clone_from(&clean_call);
         let is_url_empty = photo_url.as_ref().is_none_or(|u| u.trim().is_empty());
 
         if clean_call.is_empty() && is_url_empty {
@@ -61,9 +65,28 @@ impl PhotoViewerDialog {
             .then(|| PhotoError::InvalidSource(u.to_string()));
     }
 
-    /// Zapamiętuje adres zdjęcia z callbooka dla następnego otwarcia. Okno może być już otwarte,
-    /// więc adres jest sprawdzany tutaj, a nie dopiero w [`Self::open`].
-    pub fn remember_photo(&mut self, url: &str) {
+    /// Zdjęcie należy do jednej stacji: przy innym znaku w formularzu jest zapominane, otwarte
+    /// okno przechodzi na nową stację, a przy pustym znaku się zamyka.
+    pub fn follow_callsign(&mut self, callsign: &str) {
+        let callsign = callsign.trim();
+        if self.photo_call.eq_ignore_ascii_case(callsign) {
+            return;
+        }
+        if self.is_open && callsign.is_empty() {
+            self.close();
+        }
+        self.photo_call = callsign.to_uppercase();
+        self.photo_url = None;
+        self.error_message = None;
+        if self.is_open {
+            self.callsign.clone_from(&self.photo_call);
+        }
+    }
+
+    /// Zapamiętuje adres zdjęcia stacji z callbooka dla następnego otwarcia. Okno może być już
+    /// otwarte, więc adres jest sprawdzany tutaj, a nie dopiero w [`Self::open`].
+    pub fn remember_photo(&mut self, callsign: &str, url: &str) {
+        self.follow_callsign(callsign);
         self.photo_url = public_https_url(url.trim());
         if self.photo_url.is_none() {
             log::warn!("callbook photo address refused: only public https:// is allowed");
@@ -387,9 +410,9 @@ mod tests {
     fn f_high_10_callbook_address_is_checked_before_it_is_stored() {
         let mut dialog = PhotoViewerDialog::new();
         dialog.open("SP6INA", None);
-        dialog.remember_photo("file:///etc/passwd.png");
+        dialog.remember_photo("SP6INA", "file:///etc/passwd.png");
         assert_eq!(dialog.photo_url, None, "an open window never shows it");
-        dialog.remember_photo(" https://cdn.qrz.com/x.jpg ");
+        dialog.remember_photo("SP6INA", " https://cdn.qrz.com/x.jpg ");
         assert_eq!(
             dialog.photo_url.as_deref(),
             Some("https://cdn.qrz.com/x.jpg")
@@ -423,7 +446,7 @@ mod tests {
             dialog.open("SP6INA", Some(bad.to_string()));
             assert_eq!(dialog.photo_url, None, "{bad:?}");
             assert!(dialog.error_message.is_some(), "{bad:?}");
-            dialog.remember_photo(bad);
+            dialog.remember_photo("SP6INA", bad);
             assert_eq!(dialog.photo_url, None, "{bad:?}");
         }
         for (raw, canonical) in [
@@ -438,7 +461,7 @@ mod tests {
             dialog.open("SP6INA", Some(raw.to_string()));
             assert_eq!(dialog.photo_url.as_deref(), Some(canonical), "{raw}");
             let mut remembered = PhotoViewerDialog::new();
-            remembered.remember_photo(raw);
+            remembered.remember_photo("SP6INA", raw);
             assert_eq!(remembered.photo_url.as_deref(), Some(canonical), "{raw}");
         }
     }

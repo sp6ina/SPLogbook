@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 use crate::core::awards::{PolishDistrictInfo, QsoAwardStatus};
+use crate::core::callbook::CallbookData;
 use crate::core::clubs::ClubAffiliation;
 use crate::core::prefix::PrefixInfo;
 use crate::core::propagation::PropagationForecast;
@@ -49,6 +50,49 @@ pub struct CorrespondentFields {
     pga: String,
     state: String,
     qsl_manager: String,
+}
+
+impl CorrespondentFields {
+    /// Dane z ostatniej łączności z tą stacją.
+    pub fn from_qso(qso: &QsoRecord) -> Self {
+        Self {
+            name: qso.name.clone().unwrap_or_default(),
+            qth: qso.qth.clone().unwrap_or_default(),
+            grid: qso.gridsquare.clone().unwrap_or_default(),
+            pga: qso.pga_ref.clone().unwrap_or_default(),
+            ..Self::default()
+        }
+    }
+
+    /// Sam manager QSL (tabela użytkownika).
+    pub fn from_manager(manager: &str) -> Self {
+        Self {
+            qsl_manager: manager.to_string(),
+            ..Self::default()
+        }
+    }
+}
+
+impl From<CallbookData> for CorrespondentFields {
+    fn from(data: CallbookData) -> Self {
+        Self {
+            name: data.name.unwrap_or_default(),
+            qth: data.qth.unwrap_or_default(),
+            grid: data.gridsquare.unwrap_or_default(),
+            pga: String::new(),
+            state: data.state.unwrap_or_default(),
+            qsl_manager: data.qsl_manager.unwrap_or_default(),
+        }
+    }
+}
+
+/// Jak [`QsoEntryState::autofill`] traktuje pole, które program już wypełnił dla tego znaku.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Autofill {
+    /// Uzupełnia tylko puste pola (dziennik ma pierwszeństwo przed callbookiem).
+    OnlyEmpty,
+    /// Zastępuje też własną, wcześniejszą wartość programu (nowsze dane z serwisu).
+    Refresh,
 }
 
 #[derive(Debug, Clone)]
@@ -152,18 +196,6 @@ impl QsoEntryState {
         }
     }
 
-    /// Bieżące wartości pól, które program może uzupełnić.
-    pub fn correspondent_fields(&self) -> CorrespondentFields {
-        CorrespondentFields {
-            name: self.name.clone(),
-            qth: self.qth.clone(),
-            grid: self.grid.clone(),
-            pga: self.pga.clone(),
-            state: self.state.clone(),
-            qsl_manager: self.qsl_manager.clone(),
-        }
-    }
-
     /// Po zmianie znaku usuwa dane poprzedniej stacji wpisane przez program.
     /// Pole zmienione przez operatora zostaje.
     pub fn forget_autofill_of_other_call(&mut self, callsign: &str) {
@@ -186,26 +218,39 @@ impl QsoEntryState {
         self.lookup.autofilled.callsign = callsign.to_string();
     }
 
-    /// Zapamiętuje jako automatyczne pola, które zmieniły się względem `before`.
-    pub fn remember_autofill(&mut self, before: &CorrespondentFields) {
-        let now = self.correspondent_fields();
+    /// Wpisuje dane stacji `callsign` do pól formularza i zapamiętuje je jako wpisane przez
+    /// program (`F-MED-10`).
+    ///
+    /// Pole puste jest uzupełniane, chyba że program już je wypełnił dla tego znaku — wtedy
+    /// wyczyścił je operator i zostaje puste. Pole wypełnione zmienia się tylko przy
+    /// [`Autofill::Refresh`] i tylko wtedy, gdy nadal zawiera wartość programu dla tego znaku.
+    /// Zwraca `true`, gdy zmienił się lokator.
+    pub fn autofill(&mut self, callsign: &str, data: CorrespondentFields, mode: Autofill) -> bool {
+        self.forget_autofill_of_other_call(callsign);
         let filled = &mut self.lookup.autofilled.values;
-        for (slot, old, new) in [
-            (&mut filled.name, &before.name, now.name),
-            (&mut filled.qth, &before.qth, now.qth),
-            (&mut filled.grid, &before.grid, now.grid),
-            (&mut filled.pga, &before.pga, now.pga),
-            (&mut filled.state, &before.state, now.state),
-            (
-                &mut filled.qsl_manager,
-                &before.qsl_manager,
-                now.qsl_manager,
-            ),
-        ] {
-            if *old != new {
-                *slot = new;
+        let write = |field: &mut String, own: &mut String, value: String| {
+            let writable = if field.is_empty() {
+                own.is_empty()
+            } else {
+                mode == Autofill::Refresh && field == own
+            };
+            if !writable || value.trim().is_empty() || *field == value {
+                return false;
             }
-        }
+            field.clone_from(&value);
+            *own = value;
+            true
+        };
+        write(&mut self.name, &mut filled.name, data.name);
+        write(&mut self.qth, &mut filled.qth, data.qth);
+        write(&mut self.pga, &mut filled.pga, data.pga);
+        write(&mut self.state, &mut filled.state, data.state);
+        write(
+            &mut self.qsl_manager,
+            &mut filled.qsl_manager,
+            data.qsl_manager,
+        );
+        write(&mut self.grid, &mut filled.grid, data.grid)
     }
 
     /// Czyści formularz po zapisaniu QSO.

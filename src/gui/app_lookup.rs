@@ -8,6 +8,7 @@ use crate::cluster::spot_info::{self, SplitHint};
 use crate::cluster::telnet::DxSpot;
 use crate::core::awards::AwardsEngine;
 use crate::core::geo::{calculate_bearing_deg, calculate_distance_km, locator_to_coordinates};
+use crate::gui::state::entry::{Autofill, CorrespondentFields};
 
 impl SpLogApp {
     /// Ustawia współrzędne spotu z bazy prefiksów — raz, przy przyjęciu spotu (F-03), zamiast
@@ -45,7 +46,7 @@ impl SpLogApp {
     pub fn on_callsign_changed(&mut self) {
         let clean = self.entry.callsign.trim().to_uppercase();
         self.entry.forget_autofill_of_other_call(&clean);
-        let before_autofill = self.entry.correspondent_fields();
+        self.gui.dialogs.photo_viewer_dialog.follow_callsign(&clean);
         if clean.is_empty() {
             self.entry.scp_suggestions.clear();
             self.entry.callsign_corrections.clear();
@@ -147,27 +148,7 @@ impl SpLogApp {
         {
             let prevs = self.previous_qsos(&clean);
             if let Some(last) = prevs.first() {
-                if self.entry.name.is_empty()
-                    && let Some(ref n) = last.name
-                {
-                    self.entry.name = n.clone();
-                }
-                if self.entry.qth.is_empty()
-                    && let Some(ref q) = last.qth
-                {
-                    self.entry.qth = q.clone();
-                }
-                if self.entry.grid.is_empty()
-                    && let Some(ref g) = last.gridsquare
-                {
-                    self.entry.grid = g.clone();
-                    self.recalculate_distance_from_grid();
-                }
-                if self.entry.pga.is_empty()
-                    && let Some(ref p) = last.pga_ref
-                {
-                    self.entry.pga = p.clone();
-                }
+                self.autofill_empty_fields(&clean, CorrespondentFields::from_qso(last));
             }
             self.entry.past_qsos_for_active_call = prevs;
         }
@@ -178,9 +159,7 @@ impl SpLogApp {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .find_manager(&clean);
         if let Some(mgr_rec) = mgr_rec {
-            if self.entry.qsl_manager.is_empty() {
-                self.entry.qsl_manager.clone_from(&mgr_rec.manager);
-            }
+            self.autofill_empty_fields(&clean, CorrespondentFields::from_manager(&mgr_rec.manager));
             self.entry.active_qsl_manager_record = Some(mgr_rec);
         } else {
             self.entry.active_qsl_manager_record = None;
@@ -190,40 +169,21 @@ impl SpLogApp {
         if clean.len() >= 3
             && let Some(cb_data) = self.services.local_callbook.lookup(&clean)
         {
-            if let Some(n) = cb_data.name
-                && self.entry.name.is_empty()
-            {
-                self.entry.name = n;
-            }
-            if let Some(q) = cb_data.qth
-                && self.entry.qth.is_empty()
-            {
-                self.entry.qth = q;
-            }
-            if let Some(g) = cb_data.gridsquare
-                && self.entry.grid.is_empty()
-            {
-                self.entry.grid = g;
-                self.recalculate_distance_from_grid();
-            }
-            if let Some(s) = cb_data.state
-                && self.entry.state.is_empty()
-            {
-                self.entry.state = s;
-            }
-            if let Some(mgr) = cb_data.qsl_manager
-                && self.entry.qsl_manager.is_empty()
-            {
-                self.entry.qsl_manager = mgr;
-            }
+            self.autofill_empty_fields(&clean, cb_data.into());
         }
-        self.entry.remember_autofill(&before_autofill);
 
         // 7. Jeśli włączono automatyczne pobieranie z serwisów online (HamQTH / Callook / QRZ)
         //    i znak ma min. 3 znaki — opóźnij o 600 ms (debounce), aby nie spamować zapytań przy szybkim pisaniu.
         if self.config.qrz_auto_lookup && clean.len() >= 3 {
             self.entry.lookup.debounce_until =
                 Some(std::time::Instant::now() + std::time::Duration::from_millis(600));
+        }
+    }
+
+    /// Uzupełnia puste pola danymi stacji `callsign` i przelicza odległość po nowym lokatorze.
+    fn autofill_empty_fields(&mut self, callsign: &str, data: CorrespondentFields) {
+        if self.entry.autofill(callsign, data, Autofill::OnlyEmpty) {
+            self.recalculate_distance_from_grid();
         }
     }
 
@@ -277,24 +237,12 @@ impl SpLogApp {
 
         // Natychmiastowe sprawdzenie lokalnej bazy (tabele użytkownika)
         if let Some(cb_data) = self.services.local_callbook.lookup(&call) {
-            let before_autofill = self.entry.correspondent_fields();
-            if let Some(n) = cb_data.name.clone() {
-                self.entry.name = n;
-            }
-            if let Some(q) = cb_data.qth.clone() {
-                self.entry.qth = q;
-            }
-            if let Some(g) = cb_data.gridsquare.clone() {
-                self.entry.grid = g;
+            if self
+                .entry
+                .autofill(&call, cb_data.into(), Autofill::Refresh)
+            {
                 self.recalculate_distance_from_grid();
             }
-            if let Some(s) = cb_data.state.clone() {
-                self.entry.state = s;
-            }
-            if let Some(mgr) = cb_data.qsl_manager.clone() {
-                self.entry.qsl_manager = mgr;
-            }
-            self.entry.remember_autofill(&before_autofill);
             self.gui.chrome.status_message = Some(
                 crate::core::i18n::Msg::new(crate::core::i18n::key::CALLBOOK_LOCAL_FOUND)
                     .arg("call", &call)
@@ -324,7 +272,7 @@ impl SpLogApp {
     /// Ustawia pole formularza QSO na podstawie nazwy (akcja `set_qso_field`).
     pub(crate) fn apply_qso_field(&mut self, field: &str, value: &str) {
         match field.to_lowercase().as_str() {
-            "callsign" => self.entry.callsign = value.to_string(),
+            "callsign" => self.set_callsign_from_plugin(value),
             "name" => self.entry.name = value.to_string(),
             "qth" => self.entry.qth = value.to_string(),
             "gridsquare" | "grid" => self.entry.grid = value.to_string(),
@@ -341,6 +289,27 @@ impl SpLogApp {
             "state" => self.entry.state = value.to_string(),
             _ => {}
         }
+    }
+
+    /// Znak ustawiony przez wtyczkę idzie tą samą drogą co znak operatora: kraj, dane stacji,
+    /// podpowiedzi i zaplanowane zapytanie. Powtórzenie tego samego znaku nic nie uruchamia,
+    /// a zmiana znaku nie wysyła zdarzenia do wtyczek, więc wtyczka nie zrobi pętli.
+    fn set_callsign_from_plugin(&mut self, value: &str) {
+        let callsign = value.trim().to_uppercase();
+        if self.entry.callsign.trim().to_uppercase() == callsign {
+            return;
+        }
+        self.entry.callsign = callsign;
+        self.on_callsign_changed();
+    }
+
+    /// Okno zdjęcia stacji. Zdjęcie należy do znaku w formularzu, także po jego wyczyszczeniu
+    /// (zapis QSO, `Esc`), które nie przechodzi przez [`Self::on_callsign_changed`].
+    pub(crate) fn show_photo_viewer(&mut self, ctx: &eframe::egui::Context) {
+        let lang = self.gui.appearance.language;
+        let dialog = &mut self.gui.dialogs.photo_viewer_dialog;
+        dialog.follow_callsign(&self.entry.callsign);
+        dialog.show(ctx, lang);
     }
 
     /// Rozpoczyna asynchroniczne zapytanie POTA (akcja `pota_lookup`).
@@ -365,26 +334,18 @@ impl SpLogApp {
         });
     }
 
-    /// Rozpoczyna asynchroniczne zapytanie SOTA (akcja `sota_lookup`).
+    /// Akcja `sota_lookup`: serwis SOTA wymaga wcześniejszej zgody na łączenie się programów,
+    /// więc do tego czasu wtyczka dostaje od razu odpowiedź z powodem, bez zapytania w sieci.
     pub(crate) fn trigger_sota_lookup(&mut self, reference: &str) {
-        let reference = reference.trim().to_string();
-        if reference.is_empty() {
+        if reference.trim().is_empty() {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
         self.plugins_ui.lookup_rx = Some(rx);
-        let reference = reference.clone();
-        tokio::spawn(async move {
-            let result = match crate::plugins::lookups::lookup_sota(&reference).await {
-                Ok(info) => crate::plugins::bridge::PluginLookupResult::Sota {
-                    reference: info.reference,
-                    name: info.name,
-                    points: info.points,
-                },
-                Err(e) => crate::plugins::bridge::PluginLookupResult::Error(e.to_string()),
-            };
-            let _ = tx.send(result);
-        });
+        let reason = tr(key::SOTA_DATA_OFF, self.gui.appearance.language);
+        let _ = tx.send(crate::plugins::bridge::PluginLookupResult::Error(
+            reason.to_string(),
+        ));
     }
 
     pub fn tune_to_spot(&mut self, dx_call: &str, freq_khz: f64, band: &str) {

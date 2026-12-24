@@ -601,47 +601,30 @@ impl SpLogApp {
     pub fn poll_qrz_lookup(&mut self) {
         while let Ok(data) = self.runtime.qrz_lookup_rx.try_recv() {
             if data.callsign == self.entry.callsign.trim().to_uppercase() {
-                let before_autofill = self.entry.correspondent_fields();
-                if let Some(n) = data.name
-                    && (self.entry.name.is_empty() || self.entry.name != n)
-                {
-                    self.entry.name = n;
+                let callsign = data.callsign.clone();
+                if let Some(img) = &data.image_url {
+                    self.gui
+                        .dialogs
+                        .photo_viewer_dialog
+                        .remember_photo(&callsign, img);
                 }
-                if let Some(q) = data.qth
-                    && (self.entry.qth.is_empty() || self.entry.qth != q)
-                {
-                    self.entry.qth = q;
-                }
-                if let Some(g) = data.gridsquare
-                    && (self.entry.grid.is_empty() || self.entry.grid != g)
-                {
-                    self.entry.grid = g;
+                if self.entry.autofill(
+                    &callsign,
+                    data.into(),
+                    crate::gui::state::entry::Autofill::Refresh,
+                ) {
                     self.recalculate_distance_from_grid();
-                }
-                if let Some(st) = data.state
-                    && (self.entry.state.is_empty() || self.entry.state != st)
-                {
-                    self.entry.state = st;
-                }
-                if let Some(mgr) = data.qsl_manager
-                    && (self.entry.qsl_manager.is_empty() || self.entry.qsl_manager != mgr)
-                {
-                    self.entry.qsl_manager = mgr;
-                }
-                self.entry.remember_autofill(&before_autofill);
-                if let Some(img) = data.image_url {
-                    self.gui.dialogs.photo_viewer_dialog.remember_photo(&img);
                 }
                 self.gui.chrome.status_message = Some(
                     crate::core::i18n::Msg::new(crate::core::i18n::key::CALLBOOK_DATA_LOADED)
-                        .arg("call", &data.callsign)
+                        .arg("call", &callsign)
                         .arg("name", &self.entry.name)
                         .text(self.gui.appearance.language),
                 );
                 self.gui.chrome.push_status_toast(
                     crate::gui::state::ToastSeverity::Success,
                     crate::core::i18n::Msg::new(crate::core::i18n::key::CALLBOOK_STATION_LOADED)
-                        .arg("call", &data.callsign)
+                        .arg("call", &callsign)
                         .text(self.gui.appearance.language),
                 );
             }

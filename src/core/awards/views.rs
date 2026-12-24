@@ -42,13 +42,14 @@ pub const FIVE_BAND_DXCC_TARGET: usize = 100;
 /// Próg 5BWAZ: 40 stref × 5 pasm.
 pub const FIVE_BAND_WAZ_SLOTS: usize = 200;
 
-/// Klasa emisji: 0 CW, 1 fonia, 2 cyfrowe (wszystko poza CW i fonią).
+/// Klasa emisji: 0 CW, 1 fonia, 2 cyfrowe (wszystko poza CW i fonią). Wstęga i szerokość
+/// z radia (`CW-U`, `FM-N`) nie zmieniają klasy.
 #[must_use]
 pub fn mode_class(mode: &str) -> usize {
     match mode.trim().to_ascii_uppercase().as_str() {
-        "CW" | "CW-R" | "PCW" => 0,
-        "SSB" | "USB" | "LSB" | "AM" | "FM" | "DV" | "DIGITALVOICE" | "C4FM" | "DMR" | "DSTAR"
-        | "FREEDV" => 1,
+        "CW" | "CW-R" | "CWR" | "CW-REV" | "CW-U" | "CW-L" | "PCW" => 0,
+        "SSB" | "USB" | "LSB" | "AM" | "AM-N" | "FM" | "FM-N" | "DV" | "DIGITALVOICE" | "C4FM"
+        | "DMR" | "DSTAR" | "FREEDV" => 1,
         _ => 2,
     }
 }

@@ -386,7 +386,21 @@ fn v150_awards_deltas_equal_a_full_rebuild_property() {
     }
 }
 
-/// Zbiory wszystkich 14 programów i statusy `check_status_full` — jak dawny silnik.
+/// Zamierzone różnice „znaku zrobionego wcześniej” wobec dawnego silnika (nazwa w dzienniku,
+/// nazwa wspólna). Dawny silnik porównywał surowy tekst, więc QSO z radia (`USB`) nie było tą
+/// samą stacją co spot i formularz (`SSB`). Żadna inna wartość nie może się różnić.
+const RENAMED_MODES: &[(&str, &str)] = &[("USB", "SSB")];
+
+fn shared_mode_name(mode: &str) -> String {
+    let mode = mode.to_uppercase();
+    RENAMED_MODES
+        .iter()
+        .find(|(old, _)| *old == mode)
+        .map_or(mode, |(_, new)| (*new).to_string())
+}
+
+/// Zbiory wszystkich 14 programów i statusy `check_status_full` — jak dawny silnik, poza
+/// [`RENAMED_MODES`].
 fn compare_with_oracle(rows: &[QsoRecord], journal: &str, rng: &mut Rng) {
     let mut legacy = LegacyAwards::new();
     legacy.rebuild_for_journal(journal, rows);
@@ -419,7 +433,12 @@ fn compare_with_oracle(rows: &[QsoRecord], journal: &str, rng: &mut Rng) {
     same!(engine.confirmed_wae(), legacy.confirmed_wae);
     same!(engine.worked_wae_extra(), legacy.worked_wae_extra);
     same!(engine.confirmed_wae_extra(), legacy.confirmed_wae_extra);
-    assert_eq!(engine.worked_calls.combinations(), legacy.worked_calls);
+    let worked_calls: std::collections::HashSet<(String, String, String)> = legacy
+        .worked_calls
+        .iter()
+        .map(|(call, band, mode)| (call.clone(), band.clone(), shared_mode_name(mode)))
+        .collect();
+    assert_eq!(engine.worked_calls.combinations(), worked_calls);
     let keys = |m: &MemberMap| m.keys().cloned().collect::<std::collections::HashSet<_>>();
     assert_eq!(keys(&engine.wpx), legacy.worked_wpx);
     assert_eq!(keys(&engine.iota), legacy.worked_iota);
@@ -473,13 +492,24 @@ fn compare_with_oracle(rows: &[QsoRecord], journal: &str, rng: &mut Rng) {
             q.continent.as_deref(),
             q.iota.as_deref(),
         );
+        let mut expected = legacy.check_status_full(
+            args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8,
+        );
+        let worked = worked_calls.contains(&(
+            q.callsign.to_uppercase(),
+            q.band.clone(),
+            shared_mode_name(&q.mode),
+        ));
+        if expected.is_worked_b4 != worked {
+            assert!(worked, "one name only adds stations: {q:?}");
+            assert!(["USB", "SSB"].contains(&q.mode.as_str()), "{q:?}");
+            expected.is_worked_b4 = true;
+        }
         assert_eq!(
             engine.check_status_full(
                 args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8
             ),
-            legacy.check_status_full(
-                args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8
-            ),
+            expected,
             "{q:?}"
         );
     }
@@ -501,6 +531,38 @@ fn v150_counters_match_the_legacy_engine() {
             })
             .collect();
         compare_with_oracle(&rows, "DEFAULT", &mut rng);
+    }
+}
+
+/// „Znak zrobiony wcześniej” zna jedną nazwę emisji: wstęgi i szerokości z radia oraz `SUBMODE`
+/// z ADIF. Odjęcie rekordu jest nadal dokładną odwrotnością dodania.
+#[test]
+fn v160_2a_worked_before_uses_one_name_of_the_mode() {
+    let mut engine = AwardsEngine::for_journal("DEFAULT");
+    let qso = |mode: &str, submode: Option<&str>| {
+        let mut q = QsoRecord::new("SP6INA", "20m", "CW");
+        q.mode = mode.to_string();
+        q.submode = submode.map(str::to_string);
+        q.journal_id = Some("DEFAULT".to_string());
+        q
+    };
+    for (mode, submode, same, other) in [
+        ("USB", None, &["SSB", "LSB", "usb"][..], "FM"),
+        ("CW-U", None, &["CW", "CW-R", "cw"], "SSB"),
+        ("PSK", Some("PSK31"), &["PSK31", "BPSK31"], "PSK63"),
+        ("MFSK", Some("FT4"), &["FT4", "ft4"], "JS8"),
+        ("FM-N", None, &["FM"], "AM"),
+    ] {
+        let record = qso(mode, submode);
+        engine.register_qso_record(&record);
+        for name in same {
+            let status = engine.check_status("sp6ina", "20m", name, None, None);
+            assert!(status.is_worked_b4, "{mode} {submode:?} is {name}");
+        }
+        let status = engine.check_status("SP6INA", "20m", other, None, None);
+        assert!(!status.is_worked_b4, "{mode} {submode:?} is not {other}");
+        engine.unregister_qso_record(&record);
+        assert!(engine.worked_calls.is_empty());
     }
 }
 

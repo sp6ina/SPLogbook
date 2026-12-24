@@ -2250,3 +2250,54 @@ fn d35_catches_ring_new_c_crates_and_c_shims() {
         "{errors:?}"
     );
 }
+
+/// Kod produkcyjny z literałami: jak [`scan::production_code`], ale teksty w cudzysłowach
+/// zostają. Komentarze i elementy `#[cfg(test)]` znikają.
+fn production_code_with_literals(src: &str) -> String {
+    let src = src.replace("\r\n", "\n");
+    let (code, _) = scan::production_code(&src);
+    let blanked = scan::blank_comments_and_literals(&src);
+    let mut kept = String::with_capacity(src.len());
+    for ((line, code), blanked) in src.lines().zip(code.lines()).zip(blanked.lines()) {
+        let removed_as_test = code.trim().is_empty() && !blanked.trim().is_empty();
+        let comment = blanked.trim().is_empty() && line.trim_start().starts_with("//");
+        if !removed_as_test && !comment {
+            kept.push_str(line.split(" // ").next().unwrap_or(line));
+        }
+        kept.push('\n');
+    }
+    kept
+}
+
+/// Decyzja OWNER (2026-12-24): API SOTA wymaga wcześniejszej zgody na łączenie się programów,
+/// więc do tego czasu żadna droga w kodzie produkcyjnym nie zna jego adresu. Zapytania nie da
+/// się wysłać bez adresu, także ze starego pliku ustawień.
+#[test]
+fn v160_no_production_code_contacts_the_sota_service() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut found = Vec::new();
+    for source in production_sources() {
+        let text = std::fs::read_to_string(root.join(&source.path)).unwrap();
+        for (index, line) in production_code_with_literals(&text).lines().enumerate() {
+            let line = line.to_ascii_lowercase();
+            if line.contains("sota.org.uk") || line.contains("sotawatch.org") {
+                found.push(format!("{}:{}: {}", source.path, index + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "the SOTA service must not be contacted before its consent:\n{}",
+        found.join("\n")
+    );
+
+    // Skaner widzi adres w kodzie, a pomija komentarze i testy.
+    let sample = "/// https://api2.sota.org.uk\nconst A: &str = \"https://api2.sota.org.uk\";\n\
+                  #[cfg(test)]\nmod t { const B: &str = \"https://api2.sota.org.uk\"; }\n";
+    assert_eq!(
+        production_code_with_literals(sample)
+            .matches("sota.org.uk")
+            .count(),
+        1
+    );
+}

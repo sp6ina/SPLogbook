@@ -645,8 +645,8 @@ fn synthetic_log(count: usize) -> Vec<QsoRecord> {
 }
 
 /// Test różnicowy: ATNO i `New Band` identyczne z `AwardsEngine`; `New Mode` różni się dokładnie
-/// tam, gdzie silnik nie zna nazwy emisji, a jej klasa jest już zrobiona. „Ta sama stacja” różni
-/// się tylko dla `USB` i `SSB`, które silnik ma za różne emisje (`A-MED-02`).
+/// tam, gdzie silnik nie zna nazwy emisji, a jej klasa jest już zrobiona. „Ta sama stacja” jest
+/// identyczna, także dla `USB` i `SSB` (`A-MED-02`).
 #[test]
 fn v160_assessment_agrees_with_the_awards_engine_except_for_mode_classes() {
     let db = log(&synthetic_log(400));
@@ -655,7 +655,6 @@ fn v160_assessment_agrees_with_the_awards_engine_except_for_mode_classes() {
     engine.rebuild_for_journal(J, &rows);
     let snapshot = snapshot_of(&db);
     let (mut atno, mut new_band, mut new_mode, mut by_class) = (0, 0, 0, 0);
-    let mut by_sideband = 0;
     let phone = |mode: &str| ["SSB", "USB"].contains(&mode);
     for dxcc in 1..=45u32 {
         for band in BANDS {
@@ -677,10 +676,7 @@ fn v160_assessment_agrees_with_the_awards_engine_except_for_mode_classes() {
                         q.callsign == call && q.band == band && same_mode
                     });
                     assert_eq!(reason.station_worked, worked, "{context}");
-                    if worked != old.is_worked_b4 {
-                        assert!(worked && phone(mode), "{context}");
-                        by_sideband += 1;
-                    }
+                    assert_eq!(old.is_worked_b4, worked, "{context}");
                     assert_eq!(result.need == SpotNeed::Atno, old.is_new_dxcc, "{context}");
                     assert_eq!(
                         result.need == SpotNeed::NewBand,
@@ -705,7 +701,7 @@ fn v160_assessment_agrees_with_the_awards_engine_except_for_mode_classes() {
         }
     }
     // Każda gałąź naprawdę wystąpiła.
-    assert!(atno > 0 && new_band > 0 && new_mode > 0 && by_class > 0 && by_sideband > 0);
+    assert!(atno > 0 && new_band > 0 && new_mode > 0 && by_class > 0);
 
     // Różnice wyliczone jawnie dla kraju zrobionego tylko FT8 i SSB.
     let db = log(&[

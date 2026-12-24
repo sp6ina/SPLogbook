@@ -1491,15 +1491,22 @@ async fn get_qsos_by_callsign(
     .await?;
 
     let today = jiff::Timestamp::now().strftime("%Y%m%d").to_string();
+    // Jedna nazwa emisji w całym programie: `USB` z radia, `SSB` ze spotu i `SUBMODE` z ADIF.
+    // Pytanie samą rodziną z ADIF (`PSK`) nadal dotyczy każdego QSO z tej rodziny.
+    let asked_mode = query.mode.as_deref().map(|mode| {
+        let mode = mode.trim();
+        (mode, crate::core::qso::station_mode(mode, None))
+    });
     let is_dupe = previous_qsos.iter().any(|q| {
         let band_match = query
             .band
             .as_ref()
             .is_none_or(|b| q.band.eq_ignore_ascii_case(b.trim()));
-        let mode_match = query
-            .mode
-            .as_ref()
-            .is_none_or(|m| q.mode.eq_ignore_ascii_case(m.trim()));
+        let mode_match = asked_mode.as_ref().is_none_or(|(asked, station)| {
+            let family = matches!(station.as_str(), "PSK" | "MFSK" | "DYNAMIC");
+            crate::core::qso::station_mode(&q.mode, q.submode.as_deref()) == *station
+                || (family && q.mode.eq_ignore_ascii_case(asked))
+        });
         let day_match = if query.same_day.unwrap_or(false) {
             q.adif_date() == today
         } else {
@@ -2539,6 +2546,56 @@ mod tests {
             MAX_SPOT_LIMIT
         );
         assert_eq!(clamp_usize(Some(0), 50, MAX_QSO_LIMIT), 0);
+    }
+
+    /// `is_dupe` porównuje emisję jak formularz i spoty: jedna nazwa bez względu na zapis radia,
+    /// spotu i ADIF, z `SUBMODE`.
+    #[tokio::test]
+    async fn v160_2a_the_dupe_check_uses_one_name_of_the_mode() {
+        let state = test_api_state();
+        {
+            let db = state.db.legacy_writer().lock().unwrap();
+            for (call, mode, submode) in [
+                ("DL1SSB", "USB", None),
+                ("DL1CW", "CW-U", None),
+                ("DL1PSK", "PSK", Some("PSK31")),
+                ("DL1FT4", "MFSK", Some("FT4")),
+            ] {
+                let mut qso = QsoRecord::new(call, "20m", mode);
+                qso.mode = mode.to_string();
+                qso.submode = submode.map(str::to_string);
+                qso.qso_date = "20260101".into();
+                qso.time_on = "1200".into();
+                db.insert_qso(&qso).unwrap();
+            }
+        }
+        let app = build_api_router(state);
+        for (query, expected) in [
+            ("DL1SSB?band=20m&mode=SSB", true),
+            ("DL1SSB?band=20m&mode=lsb", true),
+            ("DL1SSB?band=20m&mode=CW", false),
+            ("DL1SSB?band=40m&mode=SSB", false),
+            ("DL1CW?band=20m&mode=CW", true),
+            ("DL1PSK?mode=PSK31", true),
+            ("DL1PSK?mode=PSK63", false),
+            // Klient, który pyta samą rodziną z ADIF, dostaje to, co dotychczas.
+            ("DL1PSK?mode=PSK", true),
+            ("DL1FT4?mode=FT4", true),
+            ("DL1FT4?mode=JS8", false),
+        ] {
+            let request = Request::builder()
+                .uri(format!("/api/v1/qsos/callsign/{query}"))
+                .header("x-api-key", "secret-key-123")
+                .body(Body::empty())
+                .unwrap();
+            let response = call_router(&app, request).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["is_dupe"], expected, "{query}");
+        }
     }
 
     #[test]

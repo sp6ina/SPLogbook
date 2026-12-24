@@ -500,6 +500,10 @@ pub fn normalize_mode_and_submode(mode: &str, submode: Option<&str>) -> (String,
 /// Liczona z [`normalize_mode_and_submode`]. Emisję z rodziny (`PSK`, `MFSK`, `DYNAMIC`) nazywa
 /// `SUBMODE`, a wstęga z radia (`CW-U`, `RTTY-R`, `FM-N`) nie jest osobną emisją.
 pub fn station_mode(mode: &str, submode: Option<&str>) -> String {
+    // Najczęstsze nazwy są już kanoniczne (pełna przebudowa dyplomów liczy je dla każdego QSO).
+    if submode.is_none() && matches!(mode, "CW" | "SSB" | "FT8" | "FT4" | "RTTY" | "FM" | "AM") {
+        return mode.to_string();
+    }
     let (mode, submode) = normalize_mode_and_submode(mode, submode);
     if matches!(mode.as_str(), "PSK" | "MFSK" | "DYNAMIC") {
         return submode.unwrap_or(mode);

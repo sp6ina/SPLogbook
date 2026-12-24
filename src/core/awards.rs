@@ -10,7 +10,7 @@ pub mod views;
 #[cfg(test)]
 mod views_tests;
 
-use crate::core::qso::QsoRecord;
+use crate::core::qso::{QsoRecord, station_mode};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
@@ -573,6 +573,8 @@ pub struct AwardKeys {
     pub call: String,
     pub band: String,
     pub mode: String,
+    /// Emisja stacji ([`station_mode`]): jedna nazwa bez względu na wstęgę z radia i zapis ADIF.
+    pub station_mode: String,
     pub confirmations: Confirmations,
     pub member: Option<(i64, i64)>,
     pub dxcc: Option<u32>,
@@ -600,6 +602,7 @@ impl AwardKeys {
         let call = qso.callsign.to_uppercase();
         let band = qso.band.clone();
         let mode = qso.mode.to_uppercase();
+        let station_mode = station_mode(&qso.mode, qso.submode.as_deref());
         let member = qso.id.map(|id| {
             (
                 crate::core::database::schema::chrono_utc(&qso.qso_date, &qso.time_on)
@@ -697,6 +700,7 @@ impl AwardKeys {
             call,
             band,
             mode,
+            station_mode,
         }
     }
 }
@@ -908,7 +912,7 @@ impl AwardsEngine {
         self.worked_calls.step(
             &keys.call,
             &keys.band,
-            &keys.mode,
+            &keys.station_mode,
             i32::try_from(sign).unwrap_or(0),
         );
         if let Some(dxcc) = keys.dxcc {
@@ -1226,7 +1230,9 @@ impl AwardsEngine {
         iota: Option<&str>,
     ) -> QsoAwardStatus {
         let mode_upper = mode.to_uppercase();
-        let is_worked_b4 = self.worked_calls.contains(call, band, mode);
+        let is_worked_b4 = self
+            .worked_calls
+            .contains(call, band, &station_mode(mode, None));
 
         let (is_new_dxcc, is_new_band, is_new_mode) = match dxcc.filter(|d| *d > 0) {
             Some(dxcc_id) => (

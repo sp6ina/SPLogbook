@@ -1212,6 +1212,11 @@ Known limitations of `1.5.0` (each is tracked for a later release):
     read (tried every 10 seconds).
   * Only the last deleted rule can be restored with undo, and only when the list has fewer than 50
     rules.
+* **V160-L7 (P3) — no SOTA online data.** The SOTA service requires prior consent before a program
+  connects to its API, and SPLogbook does not have it yet. Until then the program does not contain the
+  address of the service: there are no SOTA spots, and the plugin function `sota_lookup` answers with
+  an error that says why. References typed by hand, the ADIF import and export and the SOTA CSV
+  export work as before.
 
 ## Transmit policy and current limitations (`1.4.0`)
 

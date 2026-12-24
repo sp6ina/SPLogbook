@@ -589,3 +589,33 @@ fn a_low_02_dxcc_zero_is_not_an_entity_of_the_slot_reads() {
         "a QSO without an entity changes no award view"
     );
 }
+
+/// Wstęgi i szerokości z radia nie zmieniają klasy: `CW-U` to CW, a `FM-N` i `AM-N` to fonia.
+/// Dane nadawane przez SSB (`DATA-U`, `USB-D`) zostają cyfrowe.
+#[test]
+fn v160_2a_a_sideband_or_width_from_the_radio_keeps_the_mode_class() {
+    for (class, modes) in [
+        (
+            0,
+            &[
+                "CW", "CW-U", "CW-L", "CW-R", "CWR", "CW-REV", "PCW", " cw-u ",
+            ][..],
+        ),
+        (
+            1,
+            &[
+                "SSB", "USB", "LSB", "AM", "AM-N", "FM", "FM-N", "fm-n", "DV",
+            ],
+        ),
+        (
+            2,
+            &[
+                "FT8", "RTTY", "RTTY-R", "RTTY-L", "PSK31", "DATA-U", "USB-D", "FM-D", "",
+            ],
+        ),
+    ] {
+        for mode in modes {
+            assert_eq!(mode_class(mode), class, "{mode:?}");
+        }
+    }
+}

@@ -3,9 +3,11 @@
 
 //! Spoty aktywacji POTA i SOTA z publicznych API (F-08).
 //!
-//! Lekki poller HTTP zamienia spoty aktywatorów z `api.pota.app/spot/activator` i z
-//! SOTAwatch (`api2.sota.org.uk`) na zwykłe [`DxSpot`] z tagiem dyplomu ([`SpotAward`]),
-//! które trafiają na listę klastra i Bandmapę jak spoty z Telnetu.
+//! Lekki poller HTTP zamienia spoty aktywatorów z `api.pota.app/spot/activator` na zwykłe
+//! [`DxSpot`] z tagiem dyplomu ([`SpotAward`]), które trafiają na listę klastra i Bandmapę jak
+//! spoty z Telnetu. Serwis SOTA wymaga wcześniejszej zgody na łączenie się programów, więc do
+//! tego czasu program nie zna jego adresu i nie wysyła tam zapytania, także ze starym plikiem
+//! ustawień; zostaje tylko czytnik odpowiedzi.
 //!
 //! Polityka sieciowa:
 //!  * poller jest **domyślnie wyłączony** — każdą usługę włącza operator w ustawieniach spotów,
@@ -22,8 +24,7 @@ use std::time::Duration;
 
 /// Spoty aktywatorów POTA (oficjalne publiczne API).
 pub const POTA_SPOTS_URL: &str = "https://api.pota.app/spot/activator";
-/// Ostatnie spoty SOTAwatch (publiczne API SOTA).
-pub const SOTA_SPOTS_URL: &str = "https://api2.sota.org.uk/api/spots/50/all";
+
 /// Najkrótszy odstęp między zapytaniami do jednej usługi.
 pub const MIN_POLL_INTERVAL_SECS: u32 = 60;
 /// Najdłuższy odstęp ustawiany w konfiguracji.
@@ -150,7 +151,7 @@ impl AwardSpotPoller {
             sources.push((AwardProgram::Pota, POTA_SPOTS_URL.to_string()));
         }
         if config.sota {
-            log::warn!("SOTA spot feed is retired; no request is made");
+            log::warn!("SOTA spots are off until the service gives its consent; no request made");
         }
         let client = crate::core::http::http_client_no_redirect(REQUEST_TIMEOUT_SECS);
         spawn_poller(config, sources, config.interval(), client)
@@ -184,7 +185,7 @@ fn spawn_poller(
     if config.sota && !sources.iter().any(|(p, _)| *p == AwardProgram::Sota) {
         let _ = tx.send(AwardSpotEvent::Failed {
             program: AwardProgram::Sota,
-            error: AwardSpotError::Retired("SOTA public spot API endpoint has been retired"),
+            error: AwardSpotError::Retired("SOTA data is off until the service gives its consent"),
         });
     }
     tokio::spawn(async move {
@@ -629,7 +630,6 @@ mod tests {
         };
         assert!(!off.is_enabled());
         assert!(POTA_SPOTS_URL.starts_with("https://api.pota.app/"));
-        assert!(SOTA_SPOTS_URL.starts_with("https://api2.sota.org.uk/"));
     }
 
     /// Serwer HTTP w pamięci: `/pota` i `/sota` zwracają fixture'y, `/slow` nie odpowiada,

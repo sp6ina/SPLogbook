@@ -184,8 +184,8 @@ be aware of before deploying it at a station:
   intentionally fail-closed with an explicit UI warning until their full scoring tables and UI
   workflows are implemented.
 - **Upstream external service constraints:**
-  - The legacy SOTAwatch activator spot endpoint is retired and disabled in the UI (POTA spots
-    remain active).
+  - SOTA online data (spots and the plugin lookup) is off until the SOTA service gives the consent
+    it requires from programs; no request is sent there (POTA spots remain active).
   - HamQTH solar flux / K-index retrieval fails closed when upstream data is missing or invalid
     rather than displaying placeholder numbers.
   - LoTW (`lotwreport.adi`) and eQSL (`DownloadInBox.cfm`) download APIs require credentials in
