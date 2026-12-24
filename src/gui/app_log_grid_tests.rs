@@ -494,6 +494,7 @@ fn v160_2b_a_bulk_change_is_previewed_saved_and_undone_once() {
     app.perform_undo();
     let after: Vec<QsoRecord> = ids.iter().map(|id| stored(&app, *id).unwrap()).collect();
     assert_eq!(after, before);
+    super::change_history::assert_equal_to_a_rebuild(&mut app);
 }
 
 /// Kryterium Bramki `#2`: całe QSO, poprawka i cofnięcie bez myszy.

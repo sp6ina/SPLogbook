@@ -5,15 +5,26 @@
 //! Umożliwia zapisywanie i przywracanie widoczności / pozycji / rozmiarów
 //! paneli głównego okna oraz wybór wbudowanych presetów.
 
-use crate::core::i18n::{Language, Msg, key, tr};
+use crate::core::i18n::{Key, Language, Msg, key, tr};
+use crate::core::profile_links::{SetKind, distrust_links};
 use crate::core::station::{
     ClusterFilter, WorkspaceFile, WorkspaceProfile, workspace_profile_presets,
 };
+use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
+use crate::gui::profile_links_ui::{apply_link_edit, render_links, render_sets};
 use crate::gui::state::Tile;
 use crate::gui::theme::ThemePreset;
 use eframe::egui;
 use egui_dock::DockState;
+
+/// Przycisk z samą ikoną. Czytnik ekranu podaje, co robi i z którym profilem.
+fn icon_button(ui: &mut egui::Ui, icon: &str, hint: Key, profile: &str, lang: Language) -> bool {
+    let hint = tr(hint, lang);
+    a11y::named_with(ui.button(icon), || format!("{hint}: {profile}"))
+        .on_hover_text(hint)
+        .clicked()
+}
 
 /// Rysuje okno profili układu, jeśli jest otwarte.
 pub fn render_workspace_profiles_window(app: &mut SpLogApp, ctx: &egui::Context) {
@@ -88,13 +99,12 @@ pub fn render_workspace_profiles_window(app: &mut SpLogApp, ctx: &egui::Context)
                 .data_mut(|d| d.get_temp::<String>(name_id))
                 .unwrap_or_default();
             ui.horizontal(|ui| {
-                ui.label(tr(key::WS_PROFILES_NAME_LABEL, lang));
-                ui.add(
-                    egui::TextEdit::singleline(&mut new_name)
-                        .hint_text(tr(key::WS_PROFILES_NAME_HINT, lang))
-                        .char_limit(MAX_PROFILE_NAME_CHARS)
-                        .desired_width(220.0),
-                );
+                let label = ui.label(tr(key::WS_PROFILES_NAME_LABEL, lang));
+                let field = egui::TextEdit::singleline(&mut new_name)
+                    .hint_text(tr(key::WS_PROFILES_NAME_HINT, lang))
+                    .char_limit(MAX_PROFILE_NAME_CHARS)
+                    .desired_width(220.0);
+                a11y::labelled(ui.add(field), &label);
                 let can_save = !new_name.trim().is_empty();
                 if ui
                     .add_enabled(
@@ -111,7 +121,15 @@ pub fn render_workspace_profiles_window(app: &mut SpLogApp, ctx: &egui::Context)
                         .iter_mut()
                         .find(|p| p.name == profile.name)
                     {
-                        *existing = profile.clone();
+                        // Nowy układ nie zrywa wskazań radia, klucza i wtyczek.
+                        *existing = WorkspaceProfile {
+                            cat_profile: existing.cat_profile.take(),
+                            cw_profile: existing.cw_profile.take(),
+                            enabled_plugins: std::mem::take(&mut existing.enabled_plugins),
+                            switch_plugins: existing.switch_plugins,
+                            links_unconfirmed: existing.links_unconfirmed,
+                            ..profile.clone()
+                        };
                     } else {
                         app.config.workspace_profiles.push(profile.clone());
                     }
@@ -150,13 +168,14 @@ pub fn render_workspace_profiles_window(app: &mut SpLogApp, ctx: &egui::Context)
                         let mut delete_idx: Option<usize> = None;
                         let mut export_idx: Option<usize> = None;
                         let mut commit_rename: Option<usize> = None;
+                        let mut edited = None;
                         for (idx, profile) in app.config.workspace_profiles.iter().enumerate() {
                             ui.horizontal(|ui| {
                                 if renaming == Some(idx) {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut rename_text)
-                                            .desired_width(200.0),
-                                    );
+                                    let field = egui::TextEdit::singleline(&mut rename_text)
+                                        .desired_width(200.0);
+                                    let name = tr(key::WS_PROFILES_NAME_LABEL, lang);
+                                    a11y::named(ui.add(field), name);
                                     if ui
                                         .button(tr(key::WORKSPACE_PAGE_RENAME_APPLY, lang))
                                         .clicked()
@@ -164,10 +183,7 @@ pub fn render_workspace_profiles_window(app: &mut SpLogApp, ctx: &egui::Context)
                                     {
                                         commit_rename = Some(idx);
                                     }
-                                    if ui
-                                        .button("✖")
-                                        .on_hover_text(tr(key::BTN_CANCEL, lang))
-                                        .clicked()
+                                    if icon_button(ui, "✖", key::BTN_CANCEL, &profile.name, lang)
                                     {
                                         renaming = None;
                                     }
@@ -176,40 +192,46 @@ pub fn render_workspace_profiles_window(app: &mut SpLogApp, ctx: &egui::Context)
                                     if ui.button(tr(key::WS_PROFILES_APPLY, lang)).clicked() {
                                         apply_idx = Some(idx);
                                     }
-                                    if ui
-                                        .button("✏")
-                                        .on_hover_text(tr(key::WS_PROFILES_RENAME_HINT, lang))
-                                        .clicked()
-                                    {
+                                    if icon_button(
+                                        ui,
+                                        "✏",
+                                        key::WS_PROFILES_RENAME_HINT,
+                                        &profile.name,
+                                        lang,
+                                    ) {
                                         renaming = Some(idx);
                                         rename_text.clone_from(&profile.name);
                                     }
-                                    if ui
-                                        .button("⤓")
-                                        .on_hover_text(tr(key::WS_PROFILES_EXPORT_HINT, lang))
-                                        .clicked()
-                                    {
+                                    if icon_button(
+                                        ui,
+                                        "⤓",
+                                        key::WS_PROFILES_EXPORT_HINT,
+                                        &profile.name,
+                                        lang,
+                                    ) {
                                         export_idx = Some(idx);
                                     }
-                                    if ui
-                                        .button("🗑")
-                                        .on_hover_text(tr(key::WS_PROFILES_DELETE_HINT, lang))
-                                        .clicked()
-                                    {
+                                    if icon_button(
+                                        ui,
+                                        "🗑",
+                                        key::WS_PROFILES_DELETE_HINT,
+                                        &profile.name,
+                                        lang,
+                                    ) {
                                         delete_idx = Some(idx);
                                     }
                                 }
                             });
+                            if let Some(edit) = render_links(ui, profile, &app.config, lang) {
+                                edited = Some((idx, edit));
+                            }
+                        }
+                        if let Some((idx, edit)) = edited {
+                            apply_link_edit(app, idx, edit);
                         }
                         if let Some(idx) = apply_idx {
                             let profile = app.config.workspace_profiles[idx].clone();
-                            apply_profile(app, &profile);
-                            app.gui.chrome.push_status_toast(
-                                crate::gui::state::ToastSeverity::Info,
-                                Msg::new(key::WS_PROFILES_APPLIED_TOAST)
-                                    .arg("name", &profile.name)
-                                    .text(lang),
-                            );
+                            app.request_profile(&profile);
                         }
                         if let Some(idx) = commit_rename {
                             app.config.workspace_profiles[idx].name =
@@ -235,6 +257,9 @@ pub fn render_workspace_profiles_window(app: &mut SpLogApp, ctx: &egui::Context)
                 ctx.data_mut(|d| d.insert_temp(rename_text_id, rename_text));
             }
 
+            ui.add_space(4.0);
+            render_sets(app, ui, SetKind::Cat);
+            render_sets(app, ui, SetKind::Cw);
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 if ui.button(tr(key::WS_PROFILES_IMPORT_BTN, lang)).clicked() {
@@ -316,6 +341,7 @@ pub fn parse_workspace_file(text: &str) -> Result<WorkspaceProfile, WorkspaceImp
     if !layout_ok {
         ws.dock_layout = None;
     }
+    distrust_links(&mut ws);
     Ok(ws)
 }
 
@@ -476,7 +502,10 @@ pub(crate) fn capture_profile(app: &SpLogApp, name: &str) -> WorkspaceProfile {
         module_panels: app.views.module_panels(),
         toolbar: Some(app.config.quick_access.clone()),
         theme_preset: Some(app.gui.appearance.theme_preset.id().to_string()),
+        // Układ sam nie wskazuje radia, klucza ani wtyczek: robi to operator w oknie profili.
         enabled_plugins: Vec::new(),
+        switch_plugins: false,
+        links_unconfirmed: false,
         cat_profile: None,
         cw_profile: None,
         cluster_filter: Some(ClusterFilter {

@@ -6,6 +6,7 @@
 //! przeładowanie oraz podgląd logów i powiadomień generowanych przez pluginy.
 
 use crate::core::i18n::{key, tr};
+use crate::core::profile_links::set_plugin_enabled;
 use crate::gui::app::SpLogApp;
 use crate::gui::theme::ThemeExt;
 use eframe::egui;
@@ -99,7 +100,13 @@ pub fn render_plugin_manager(app: &mut SpLogApp, ctx: &egui::Context) {
                                     ("✖", palette.danger)
                                 };
                                 ui.label(egui::RichText::new(icon).color(color));
-                                ui.label(egui::RichText::new(&info.name).strong());
+                                let mut enabled = !app.config.disabled_plugins.contains(&info.name);
+                                let name = egui::RichText::new(&info.name).strong();
+                                if ui.checkbox(&mut enabled, name).changed() {
+                                    set_plugin_enabled(&mut app.config, &info.name, enabled);
+                                    app.apply_disabled_plugins();
+                                    app.save_station_config();
+                                }
                                 ui.label(
                                     egui::RichText::new(&info.path)
                                         .small()

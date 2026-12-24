@@ -370,6 +370,7 @@ impl SpLogApp {
             windows: crate::gui::state::WindowState::default(),
             shortcuts: super::app_shortcuts::load_shortcuts(&config.shortcuts),
             palette: crate::gui::state::palette::PaletteState::default(),
+            profiles: crate::gui::state::profiles::ProfilesState::default(),
         };
         let rejected = gui.shortcuts.rejected.len();
         if rejected > 0 {

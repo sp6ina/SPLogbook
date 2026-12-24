@@ -6,7 +6,7 @@ use crate::cat::rig::{PanadapterSpot, RigCommand};
 use crate::cat::tune::{SplitRequest, TuneRequest};
 use crate::cluster::spot_info::{self, SplitHint};
 use crate::cluster::telnet::DxSpot;
-use crate::core::awards::AwardsEngine;
+use crate::core::awards::{AwardsEngine, QsoAwardStatus};
 use crate::core::call_suggestions::is_pattern;
 use crate::core::geo::{calculate_bearing_deg, calculate_distance_km, locator_to_coordinates};
 use crate::gui::state::entry::{Autofill, CorrespondentFields};
@@ -79,54 +79,12 @@ impl SpLogApp {
                 self.entry.active_distance_km = calculate_distance_km(my_coords, dx_coords);
                 self.entry.active_bearing_deg = calculate_bearing_deg(my_coords, dx_coords);
 
-                let now = jiff::tz::TimeZone::UTC.to_datetime(jiff::Timestamp::now());
-                let utc_hour = now.hour() as f64 + (now.minute() as f64) / 60.0;
-                let day_of_year = now.day_of_year() as u32;
-                let freq_mhz = crate::core::propagation::band_to_center_mhz(&self.entry.band)
-                    .unwrap_or(14.175);
-                self.entry.active_propagation = self.solar.indices().map(|(sfi, k_index)| {
-                    crate::core::propagation::PropagationEngine::calculate(
-                        my_coords,
-                        dx_coords,
-                        freq_mhz,
-                        sfi,
-                        k_index as u8,
-                        utc_hour,
-                        day_of_year,
-                    )
-                });
+                self.entry.active_propagation = self.propagation_between(my_coords, dx_coords);
             }
 
             self.entry.active_polish_district = AwardsEngine::get_polish_district(&clean);
 
-            let awards = self
-                .services
-                .awards_engine
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // M-07: „nowa gmina PGA” dotyczy gminy korespondenta z formularza, nie własnej
-            // gminy operatora (`station.pga_gmina`).
-            let correspondent_pga = self.entry.pga.trim();
-            self.entry.active_award_status = Some(awards.check_status_full(
-                &clean,
-                &self.entry.band,
-                &self.entry.mode,
-                Some(info.dxcc),
-                (!correspondent_pga.is_empty()).then_some(correspondent_pga),
-                Some(info.cqz),
-                if self.entry.state.trim().is_empty() {
-                    None
-                } else {
-                    Some(self.entry.state.trim())
-                },
-                Some(&info.continent),
-                if self.entry.iota.trim().is_empty() {
-                    None
-                } else {
-                    Some(self.entry.iota.trim())
-                },
-            ));
-
+            self.entry.active_award_status = Some(self.award_status_of(&clean, &info));
             self.entry.active_prefix_info = Some(info);
         } else {
             self.entry.forget_country();
@@ -170,6 +128,90 @@ impl SpLogApp {
         }
     }
 
+    /// Status dyplomów dla znaku z formularza, na jego paśmie i emisji.
+    fn award_status_of(
+        &self,
+        callsign: &str,
+        info: &crate::core::prefix::PrefixInfo,
+    ) -> QsoAwardStatus {
+        let awards = self
+            .services
+            .awards_engine
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // M-07: „nowa gmina PGA” dotyczy gminy korespondenta z formularza, nie własnej
+        // gminy operatora (`station.pga_gmina`).
+        let correspondent_pga = self.entry.pga.trim();
+        awards.check_status_full(
+            callsign,
+            &self.entry.band,
+            &self.entry.mode,
+            Some(info.dxcc),
+            (!correspondent_pga.is_empty()).then_some(correspondent_pga),
+            Some(info.cqz),
+            if self.entry.state.trim().is_empty() {
+                None
+            } else {
+                Some(self.entry.state.trim())
+            },
+            Some(&info.continent),
+            if self.entry.iota.trim().is_empty() {
+                None
+            } else {
+                Some(self.entry.iota.trim())
+            },
+        )
+    }
+
+    /// Prognoza propagacji między dwoma miejscami, teraz i na paśmie z formularza.
+    fn propagation_between(
+        &self,
+        my_coords: crate::core::geo::Coordinates,
+        dx_coords: crate::core::geo::Coordinates,
+    ) -> Option<crate::core::propagation::PropagationForecast> {
+        let now = jiff::tz::TimeZone::UTC.to_datetime(jiff::Timestamp::now());
+        let utc_hour = now.hour() as f64 + (now.minute() as f64) / 60.0;
+        let day_of_year = now.day_of_year() as u32;
+        let freq_mhz =
+            crate::core::propagation::band_to_center_mhz(&self.entry.band).unwrap_or(14.175);
+        self.solar.indices().map(|(sfi, k_index)| {
+            crate::core::propagation::PropagationEngine::calculate(
+                my_coords,
+                dx_coords,
+                freq_mhz,
+                sfi,
+                k_index as u8,
+                utc_hour,
+                day_of_year,
+            )
+        })
+    }
+
+    /// `F-MED-13`: status dyplomów i propagacja zależą od pasma i emisji, a te zmienia operator,
+    /// radio, spot i polecenie. Klatka porównuje tylko dwa krótkie teksty.
+    pub(crate) fn refresh_slot_status(&mut self) {
+        let slot = &self.entry.lookup.assessed_slot;
+        if slot.0 == self.entry.band && slot.1 == self.entry.mode {
+            return;
+        }
+        self.entry.lookup.assessed_slot = (self.entry.band.clone(), self.entry.mode.clone());
+        let Some(info) = self.entry.active_prefix_info.clone() else {
+            return;
+        };
+        let callsign = self.entry.callsign.trim().to_uppercase();
+        self.entry.active_award_status = Some(self.award_status_of(&callsign, &info));
+        let Ok(mine) = locator_to_coordinates(&self.config.station.gridsquare) else {
+            return;
+        };
+        let country = crate::core::geo::Coordinates::new(info.latitude, info.longitude);
+        // Lokator stacji jest dokładniejszy niż środek kraju.
+        let there = Some(&self.entry.grid)
+            .filter(|grid| grid.len() >= 4)
+            .and_then(|grid| locator_to_coordinates(grid).ok())
+            .unwrap_or(country);
+        self.entry.active_propagation = self.propagation_between(mine, there);
+    }
+
     /// Uzupełnia puste pola danymi stacji `callsign` i przelicza odległość po nowym lokatorze.
     fn autofill_empty_fields(&mut self, callsign: &str, data: CorrespondentFields) {
         if self.entry.autofill(callsign, data, Autofill::OnlyEmpty) {
@@ -200,22 +242,7 @@ impl SpLogApp {
             self.entry.active_distance_km = calculate_distance_km(p1, p2);
             self.entry.active_bearing_deg = calculate_bearing_deg(p1, p2);
 
-            let now = jiff::tz::TimeZone::UTC.to_datetime(jiff::Timestamp::now());
-            let utc_hour = now.hour() as f64 + (now.minute() as f64) / 60.0;
-            let day_of_year = now.day_of_year() as u32;
-            let freq_mhz =
-                crate::core::propagation::band_to_center_mhz(&self.entry.band).unwrap_or(14.175);
-            self.entry.active_propagation = self.solar.indices().map(|(sfi, k_index)| {
-                crate::core::propagation::PropagationEngine::calculate(
-                    p1,
-                    p2,
-                    freq_mhz,
-                    sfi,
-                    k_index as u8,
-                    utc_hour,
-                    day_of_year,
-                )
-            });
+            self.entry.active_propagation = self.propagation_between(p1, p2);
         }
     }
 
@@ -500,7 +527,11 @@ impl SpLogApp {
     /// Summit-to-Summit i nigdy nie są zmieniane spotem.
     pub fn apply_spot_award_refs(&mut self, spot: &DxSpot) {
         let (pota, sota) = crate::gui::cluster_panel::spot_award_refs(spot);
-        self.entry.pota = pota.unwrap_or_default();
-        self.entry.sota = sota.unwrap_or_default();
+        let callsign = self.entry.callsign.trim().to_uppercase();
+        self.entry.set_spot_refs(
+            &callsign,
+            pota.unwrap_or_default(),
+            sota.unwrap_or_default(),
+        );
     }
 }

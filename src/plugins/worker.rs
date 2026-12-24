@@ -146,6 +146,7 @@ impl PluginHook {
 
 enum Job {
     SetEnabled(bool),
+    SetDisabled(HashSet<String>),
     LoadDir(PathBuf),
     Startup(Arc<PluginSnapshot>),
     Hook(PluginHook, Arc<PluginSnapshot>),
@@ -268,6 +269,13 @@ impl PluginHost {
 
     pub fn is_enabled(&self) -> bool {
         self.shared.enabled.load(Ordering::Acquire)
+    }
+
+    /// Turns single plugins off by name; the others run.
+    pub fn set_disabled(&self, disabled: HashSet<String>) {
+        // The hook list is out of date until the worker rebuilds it, as during a reload.
+        self.shared.loads_pending.fetch_add(1, Ordering::AcqRel);
+        self.push(Job::SetDisabled(disabled));
     }
 
     /// Reloads every `*.rhai` script from `dir` on the worker.
@@ -684,7 +692,7 @@ fn worker_loop(mut engine: PluginEngine, shared: &Shared) {
             }
         };
 
-        let reloads = matches!(job, Job::LoadDir(_));
+        let reloads = matches!(job, Job::LoadDir(_) | Job::SetDisabled(_));
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_job(&mut engine, shared, job);
         }));
@@ -712,6 +720,12 @@ fn worker_loop(mut engine: PluginEngine, shared: &Shared) {
 fn run_job(engine: &mut PluginEngine, shared: &Shared, job: Job) {
     match job {
         Job::SetEnabled(enabled) => engine.set_enabled(enabled),
+        Job::SetDisabled(disabled) => {
+            engine.set_disabled(disabled);
+            *shared.hooks.write().unwrap_or_else(PoisonError::into_inner) =
+                Arc::new(engine.hook_names());
+            shared.loads_pending.fetch_sub(1, Ordering::AcqRel);
+        }
         Job::LoadDir(dir) => {
             engine.load_dir(&dir);
             *shared.infos.write().unwrap_or_else(PoisonError::into_inner) =

@@ -1219,8 +1219,8 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   export work as before.
 * **V160-L8 (P3) — commands in the callsign field and what the radio can do.** `FT8`, `FT4` and
   `PSK…` set the data mode of the radio with rigctld, TCI and the native CAT drivers; with FLRig and
-  in the two-radio setup the mode of the radio stays as it is and the preview says so. The mode
-  button of the VFO panel still sends the name `FT8` as it is, which rigctld refuses.
+  in the two-radio setup the mode of the radio stays as it is and the preview says so. The `FT8` and
+  `FT4` buttons of the VFO panel work in the same way.
 * **V160-L9 (P3) — limits of Call History.**
   * A file has at most 64 MB and 1 000 000 lines; a larger one is refused with the reason, and a
     line longer than 4096 bytes is skipped and listed. `UserText` joined from many lines of one
@@ -1231,6 +1231,14 @@ Known limitations of `1.5.0` (each is tracked for a later release):
 * **V160-L10 (P3) — cut numbers.** `4` and `6` have no cut form in the sources that were checked.
   Some old tables use `B` for `6`; here `B` is `7`, as in most of them. The preview always shows
   the digits before the QSO is saved.
+* **V160-L11 (P3) — limits of undo.** An operation on more than 2048 QSOs at once does not store the
+  versions of the QSOs in the history: such a deletion can be undone only until the program is
+  closed, and the program warns about it before the deletion. An import and changes from other stations
+  are shown in the history, but `Ctrl+Z` does not undo them.
+* **V160-L12 (P3) — profiles that switch the radio.** A set is a copy of the settings: a later change
+  of the CAT or CW settings does not change it until it is saved again. A CAT set keeps the programs
+  to start and the network addresses in the settings file on this computer, and they never go to a
+  layout file. A profile does not switch the voice keyer, the rotator and the audio devices.
 
 ## Transmit policy and current limitations (`1.4.0`)
 

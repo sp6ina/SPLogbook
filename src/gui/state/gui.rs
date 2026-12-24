@@ -19,6 +19,7 @@ pub struct GuiState {
     pub windows: WindowState,
     pub shortcuts: super::shortcuts::ShortcutsState,
     pub palette: super::palette::PaletteState,
+    pub profiles: super::profiles::ProfilesState,
 }
 
 #[cfg(test)]

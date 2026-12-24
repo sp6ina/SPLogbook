@@ -46,6 +46,7 @@ pub mod palette_items;
 pub mod photo_viewer;
 pub mod plugin_manager;
 pub mod prefix_manager;
+pub mod profile_links_ui;
 pub mod ptt_input;
 pub mod qsl_designer;
 pub mod qsl_manager;

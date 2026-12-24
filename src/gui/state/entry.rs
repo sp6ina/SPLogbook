@@ -42,6 +42,8 @@ pub struct EntryLookupState {
     pub debounce_until: Option<Instant>,
     /// Pola uzupełnione automatycznie; przy zmianie znaku są czyszczone.
     pub autofilled: AutofilledFields,
+    /// Pasmo i emisja, dla których policzono status dyplomów i propagację.
+    pub assessed_slot: (String, String),
     /// Ostatnie QSO zapisane w formularzu albo oknie zawodów: znak i częstotliwość (Hz).
     pub last_saved: Option<(String, Option<u64>)>,
     /// Skutek ostatniego polecenia z pola znaku, dla czytnika ekranu.
@@ -57,6 +59,9 @@ pub struct CorrespondentFields {
     pga: String,
     state: String,
     qsl_manager: String,
+    /// Referencje ze spotu.
+    sota: String,
+    pota: String,
 }
 
 impl CorrespondentFields {
@@ -89,6 +94,7 @@ impl From<CallbookData> for CorrespondentFields {
             pga: String::new(),
             state: data.state.unwrap_or_default(),
             qsl_manager: data.qsl_manager.unwrap_or_default(),
+            ..Self::default()
         }
     }
 }
@@ -260,12 +266,24 @@ impl QsoEntryState {
             (&mut self.pga, old.pga),
             (&mut self.state, old.state),
             (&mut self.qsl_manager, old.qsl_manager),
+            (&mut self.sota, old.sota),
+            (&mut self.pota, old.pota),
         ] {
             if !filled.is_empty() && *field == filled {
                 field.clear();
             }
         }
         self.lookup.autofilled.callsign = callsign.to_string();
+    }
+
+    /// Referencje stacji ze spotu. Znikają po zmianie znaku na inny, a wpisane ręcznie
+    /// zostają, jak przy [`Self::autofill`].
+    pub fn set_spot_refs(&mut self, callsign: &str, pota: String, sota: String) {
+        self.forget_autofill_of_other_call(callsign);
+        self.pota.clone_from(&pota);
+        self.sota.clone_from(&sota);
+        let filled = &mut self.lookup.autofilled.values;
+        (filled.pota, filled.sota) = (pota, sota);
     }
 
     /// Usuwa wszystko, co wynikało z kraju poprzedniego znaku.

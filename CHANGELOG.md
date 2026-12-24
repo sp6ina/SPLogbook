@@ -132,6 +132,34 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   then Call History, the own log and `MASTER.SCP`. `?` in the entry stands for one character
   (`SP?INA`) and can never be saved. `Ctrl+G` inserts the best suggestion. The compact window has the
   list too.
+- Undo and redo of every change of the log by the operator: an edit, a deletion, a bulk change and a
+  restored version. They are read from the change history in the database, so they also work after a
+  restart, separately for each log. Undo returns only the fields of that change: a confirmation or an
+  upload mark that arrived later stays. When the same field was changed later by another source, the
+  program refuses and says why.
+- **Change history** window (log menu, menu of a QSO and the Command Palette): what changed, when and
+  where the change came from (form, edit, import, LAN, LoTW and eQSL confirmations, undo). An earlier
+  version of a QSO can be restored, also of a deleted one.
+- Work in the log table without a mouse: `Tab` enters the table, arrow keys move between cells, `Enter`
+  or `F2` corrects a cell in place with the same checks as the edit window, `Space` and `Shift+arrows`
+  select, `Shift+Enter` changes one field in many QSOs with a preview and a single undo, `Esc` returns
+  to the callsign field. `Ctrl+O` corrects the last QSO from the callsign field and `Ctrl+Shift+L` goes to
+  the table. A screen reader reads the active cell.
+- Keyboard shortcuts can be changed, turned off and restored in a window that finds an action by its
+  name or by a pressed key and shows a conflict before saving. An N1MM+ style set, export and import
+  to a file. A key that transmits needs consent. The PTT shortcuts cannot be changed or taken over,
+  also by an imported file or edited settings.
+- Command Palette: finds a name from a few of its letters and shows the matching ones, has the recently
+  used commands at the top (can be cleared or switched off) and also finds windows, pages, layout and
+  station profiles, logs, settings and commands of the callsign field with their effect. A command
+  that is not available says why. A command that transmits must be chosen with the down arrow or the
+  mouse; `Enter` alone does not run it.
+- Layout profiles can also switch the radio, the CW keyer and the plugins. The current CAT and CW
+  settings are saved as named sets, and a profile points to them by name; without that it changes
+  only the layout, as before. The changes are listed before the switch, the switch is refused while
+  the station transmits, and a connection comes back only if it was on. When the new radio does not
+  answer, the program says so and does not return to the previous one.
+- Plugins can be turned on and off one by one in the plugin manager.
 
 ### Changed
 
@@ -177,6 +205,10 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   does not pause after a logged QSO. Until then it shows the previous score of the same session.
 - A digital mode chosen in the entry form stays when the radio reports a data mode.
 - A callsign made only of digits and `+ - . ,` is not saved.
+- Saving an edited QSO writes only the corrected fields on the current record. When the same field
+  changed in the log in the meantime, the program asks which value to keep.
+- A layout file from another person brings only the names of CAT and CW sets and plugins. They have to
+  be confirmed before the first switch; passwords and radio settings are never in the file.
 - SOTA online data stays off until the SOTA service gives its consent, which it requires before a
   program connects to it. The plugin function `sota_lookup` still exists and answers with this
   reason; the program sends no request, also with old settings. References typed by hand, imported
@@ -218,6 +250,14 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   duplicate in the IARU HF Championship, like the score.
 - A click on a spot on the world map or in the contest window replaces the POTA/SOTA references
   of the previous station. Before, they stayed in the form.
+- POTA/SOTA references taken from a spot disappear when a different callsign is typed. References typed
+  by hand stay.
+- An edit of a QSO no longer removes a confirmation or an upload mark that arrived during the edit.
+- The `FT8` and `FT4` buttons of the VFO panel set the data mode of the radio, like the command `FT8`.
+- After a change or a reload of the log and a restored backup, the filter mark, the deletion question,
+  the list of duplicates and the award details of the previous log are cleared.
+- The award status and the propagation of the typed station follow a change of the band and the mode.
+- Wiping the callsign in the contest window also clears the country and the data of the station.
 
 ---
 

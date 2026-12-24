@@ -95,6 +95,8 @@ pub struct PluginEngine {
     /// Metadane o każdym pliku w katalogu pluginów (także o błędach).
     infos: Vec<PluginInfo>,
     enabled: bool,
+    /// Wtyczki wyłączone przez operatora; zostają wczytane, ale ich haki nie działają.
+    disabled: HashSet<String>,
     api: Arc<api::ApiState>,
 }
 
@@ -380,6 +382,7 @@ impl PluginEngine {
             scripts: HashMap::new(),
             infos: Vec::new(),
             enabled: true,
+            disabled: HashSet::new(),
             api,
         }
     }
@@ -415,8 +418,9 @@ impl PluginEngine {
     /// Names of every function defined by a loaded script (hooks included).
     pub fn hook_names(&self) -> HashSet<String> {
         self.scripts
-            .values()
-            .flat_map(|ast| ast.iter_functions().map(|f| f.name.to_string()))
+            .iter()
+            .filter(|(name, _)| !self.disabled.contains(*name))
+            .flat_map(|(_, ast)| ast.iter_functions().map(|f| f.name.to_string()))
             .collect()
     }
 
@@ -455,6 +459,11 @@ impl PluginEngine {
 
     pub fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Ustawia listę wyłączonych wtyczek.
+    pub fn set_disabled(&mut self, disabled: HashSet<String>) {
+        self.disabled = disabled;
     }
 
     /// Ustawia licznik łączności widoczny dla skryptów jako `qso_count()`.
@@ -572,6 +581,9 @@ impl PluginEngine {
             return;
         }
         for (name, ast) in &self.scripts {
+            if self.disabled.contains(name) {
+                continue;
+            }
             // Pomijamy skrypty bez zdefiniowanego haka — `call_fn` rzuciłby błąd.
             if !ast.iter_functions().any(|f| f.name == hook) {
                 continue;

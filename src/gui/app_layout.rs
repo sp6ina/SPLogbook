@@ -628,6 +628,7 @@ impl SpLogApp {
         crate::gui::station_profiles::render_station_profiles_window(self, ctx);
         render_voice_keyer_window(self, ctx);
         crate::gui::workspace_profiles::render_workspace_profiles_window(self, ctx);
+        crate::gui::profile_links_ui::render_profile_question(self, ctx);
         crate::gui::operator_assistant::render_operator_assistant(self, ctx);
         crate::gui::plugin_manager::render_plugin_manager(self, ctx);
         crate::gui::marketplace::render_marketplace(self, ctx);

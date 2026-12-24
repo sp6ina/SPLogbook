@@ -25,6 +25,7 @@ pub mod online_sync;
 pub mod palette;
 pub mod paths;
 pub mod plugins_ui;
+pub mod profiles;
 pub mod runtime;
 pub mod satellite;
 pub mod services;

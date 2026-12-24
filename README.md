@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License GPLv3">
   <img src="https://img.shields.io/badge/Platform-Windows_%7C_GNU%2FLinux-blue.svg" alt="Platform">
   <a href="https://github.com/sp6ina/SPLogbook/actions"><img src="https://github.com/sp6ina/SPLogbook/actions/workflows/build-and-release.yml/badge.svg" alt="Build and Release"></a>
-  <img src="https://img.shields.io/badge/Tests-5227%2F5227_Passed-brightgreen.svg" alt="Tests">
+  <img src="https://img.shields.io/badge/Tests-5338%2F5338_Passed-brightgreen.svg" alt="Tests">
   <img src="https://img.shields.io/badge/i18n-7_Languages-cyan.svg" alt="7 languages">
 </p>
 
@@ -57,7 +57,8 @@ contests, award tracking, and optional online QSL services live in one dockable 
 
 - **SQLite WAL storage** (bundled SQLite via `rusqlite`, never the system library) with
   multiple independent journals, expression-indexed chronological sorting, virtualized and
-  panic-free pagination, undo/redo of deletions, and duplicate detection.
+  panic-free pagination, undo/redo of edits and deletions that survives a restart, and
+  duplicate detection.
 - **Built for 500,000 QSOs:** one SQLite writer thread with a read-only connection pool, an FTS5
   trigram full-text index, an in-memory log index with an LRU page cache, a main window that
   opens before the log is loaded, and streamed ADIF/ADX/CSV exports; all 19 D-13 performance
@@ -222,7 +223,8 @@ Full defect history and technical details are maintained in
 
 ## Keyboard Shortcuts
 
-Press `F1` in the application for the full reference. Core bindings:
+Press `F1` in the application for the full reference and to change the shortcuts (the PTT keys are
+fixed). Core bindings:
 
 | Shortcut | Context | Action |
 |---|---|---|
@@ -242,7 +244,8 @@ Press `F1` in the application for the full reference. Core bindings:
 | `Ctrl+F` | Global | Advanced log filter |
 | `Ctrl+P` / `Ctrl+T` / `Ctrl+S` | Global | Station profiles / cycle theme / save configuration |
 | `Ctrl+E` / `Ctrl+I` | Global | CSV export / ADIF import |
-| `Ctrl+Z` / `Ctrl+Y` | Global | Undo / redo QSO deletions |
+| `Ctrl+Z` / `Ctrl+Y` | Global | Undo / redo log changes (edit, deletion, bulk change) |
+| `Ctrl+Shift+L` / `Ctrl+O` | Global | Go to the log table / correct the last QSO |
 | `Ctrl+Shift+P` / `Ctrl+Shift+S` | Global | Command palette / statistics |
 | `Ctrl+Q` | Global | Quit |
 
@@ -424,9 +427,9 @@ cargo audit --deny warnings --no-yanked
 Canonical measured baseline (see [`docs/VERIFICATION_BASELINE.md`](docs/VERIFICATION_BASELINE.md)
 for per-suite details and measurement dates):
 
-- **Total Registered Tests**: 5238
-- **Total Executed Tests**: 5227
-- **Total Passed Tests**: 5227
+- **Total Registered Tests**: 5349
+- **Total Executed Tests**: 5338
+- **Total Passed Tests**: 5338
 - **Total Failed Tests**: 0
 - **Total Ignored Tests**: 11 (10 `#[ignore = "hardware-in-the-loop"]` in `tests/cat_native_7.rs` + 1 manual symbolizer helper in `src/core/crash_report.rs`)
 - **Total Filtered Tests**: 0 (unfiltered on Linux and in CI)

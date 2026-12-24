@@ -43,6 +43,7 @@ pub mod palette_search;
 pub mod pga;
 pub mod prefix;
 pub mod process;
+pub mod profile_links;
 pub mod propagation;
 pub mod propagation_history;
 pub mod qsl_print;

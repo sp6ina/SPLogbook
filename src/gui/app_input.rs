@@ -45,6 +45,7 @@ impl SpLogApp {
             || self.log_view.confirm_bulk_delete
             || self.log_view.grid.bulk.is_some()
             || self.gui.shortcuts.editor.is_some()
+            || self.gui.profiles.question.is_some()
             || windows.show_cat_settings_window
             || windows.show_workspace_profiles_window
             || windows.show_multi_op_window
@@ -83,6 +84,9 @@ impl SpLogApp {
             return;
         }
         if self.log_view.grid.bulk.take().is_some() {
+            return;
+        }
+        if self.gui.profiles.question.take().is_some() {
             return;
         }
         // `Esc` najpierw zamyka pytanie okna skrótów, potem okno.
@@ -451,6 +455,8 @@ impl SpLogApp {
                 self.entry.callsign.clear();
                 self.entry.rst_rcvd.clear();
                 self.entry.exchange.clear();
+                // `F-MED-13`: bez znaku nie ma podpowiedzi, kraju ani danych stacji.
+                self.on_callsign_changed();
             }
             AppAction::EscapeCloseContext => self.close_top_modal(),
         }

@@ -15,6 +15,7 @@ use crate::gui::app::app_entry_command::EntryPreview;
 use crate::gui::app::app_history::reverse_label;
 use crate::gui::app::app_shortcuts::action_name;
 use crate::gui::command_palette::COMMANDS;
+use crate::gui::profile_links_ui::links_text;
 use crate::gui::shortcuts::{AppAction, HelpSection};
 use crate::gui::state::palette::PaletteRow;
 use crate::gui::state::spot_alerts::AlertTab;
@@ -316,7 +317,8 @@ impl SpLogApp {
                 named(key::PALETTE_LAYOUT, &profile.name),
                 Run::Layout(profile.id.clone()),
             );
-            let item = item.detail(profile.description.clone());
+            let links = links_text(profile, lang);
+            let item = item.detail(joined(&[&profile.description, &links]));
             items.push(item.keywords("workspace layout profile"));
         }
         for preset in workspace_profile_presets() {
@@ -567,7 +569,7 @@ impl SpLogApp {
             Run::Layout(id) => {
                 let mut profiles = self.config.workspace_profiles.iter();
                 if let Some(profile) = profiles.find(|p| p.id == *id).cloned() {
-                    apply_profile(self, &profile);
+                    self.request_profile(&profile);
                 }
             }
             Run::Preset(id) => {

@@ -39,7 +39,7 @@ pub(super) struct Desk {
     pub(super) app: Box<SpLogApp>,
     pub(super) ctx: egui::Context,
     place: Place,
-    log: CommandLog,
+    pub(super) log: CommandLog,
     _dir: tempfile::TempDir,
 }
 

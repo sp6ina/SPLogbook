@@ -578,10 +578,22 @@ impl SpLogApp {
     /// Odświeża widok dziennika (O9, operacja masowa): przebudowa `LogIndex` w tle z nową
     /// generacją; filtr zaawansowany jest zdejmowany (pełny dziennik, jak dawniej).
     pub fn reload_qsos(&mut self) {
+        self.forget_views_of_the_log();
         self.log.advanced = None;
         self.log.advanced_stamp += 1;
         self.log.pages.clear();
         self.request_log_load(crate::core::log_index::loader::steps::INDEX);
+    }
+
+    /// `F-MED-13`: wyniki policzone z poprzedniej zawartości dziennika przestają obowiązywać:
+    /// znacznik filtra, pytanie o usunięcie, lista duplikatów i szczegóły dyplomu.
+    pub(super) fn forget_views_of_the_log(&mut self) {
+        self.gui.dialogs.advanced_filter_dialog.is_filtered_active = false;
+        self.gui.windows.awards_detail = None;
+        self.log_view.confirm_bulk_delete = false;
+        self.duplicates.groups.clear();
+        self.duplicates.selected_ids.clear();
+        self.duplicates.status = None;
     }
 
     /// Ustawia filtr drill-down i przenosi widok do tabeli logu, aby pokazać

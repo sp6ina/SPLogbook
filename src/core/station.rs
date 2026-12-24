@@ -758,6 +758,15 @@ pub struct AppConfig {
     #[serde(default)]
     pub palette: PaletteSettings,
 
+    /// Nazwane zestawy ustawień CAT i CW, które może wskazać profil układu (`v1.6.0`).
+    #[serde(default)]
+    pub station_sets: crate::core::profile_links::StationSets,
+
+    /// Wyłączone wtyczki. Lista jest pusta w konfiguracji ze starszej wersji, więc działają
+    /// wszystkie, jak dotąd.
+    #[serde(default)]
+    pub disabled_plugins: Vec<String>,
+
     #[serde(default)]
     pub wsjtx: crate::digital::wsjtx::WsjtxSettings,
 
@@ -924,6 +933,8 @@ impl std::fmt::Debug for AppConfig {
             .field("cw", &self.cw)
             .field("shortcuts", &self.shortcuts)
             .field("palette", &self.palette)
+            .field("station_sets", &self.station_sets)
+            .field("disabled_plugins", &self.disabled_plugins)
             .field("wsjtx", &self.wsjtx)
             .field("cluster_spots", &self.cluster_spots)
             .field("bandplan", &self.bandplan.is_some())
@@ -1438,14 +1449,19 @@ pub struct WorkspaceProfile {
     pub toolbar: Option<QuickAccessConfig>,
     #[serde(default)]
     pub theme_preset: Option<String>,
-    /// Wtyczki Rhai, które mają być włączone w tym profilu (przyszłe
-    /// rozszerzenie per-wtyczka; obecnie silnik ma przełącznik globalny).
+    /// Wtyczki, które profil zostawia włączone, gdy `switch_plugins`.
     #[serde(default)]
     pub enabled_plugins: Vec<String>,
-    /// Opcjonalna nazwa profilu CAT (Hamlib/TCI) do zastosowania.
+    /// Profil włącza `enabled_plugins`, a pozostałe wtyczki wyłącza. Bez tego ich nie rusza.
+    #[serde(default)]
+    pub switch_plugins: bool,
+    /// Wskazania pochodzą z pliku i operator ich jeszcze nie potwierdził.
+    #[serde(default)]
+    pub links_unconfirmed: bool,
+    /// Nazwa zestawu ustawień CAT; bez niej radio się nie zmienia.
     #[serde(default)]
     pub cat_profile: Option<String>,
-    /// Opcjonalna nazwa profilu CW (kluczowanie) do zastosowania.
+    /// Nazwa zestawu ustawień CW; bez niej klucz się nie zmienia.
     #[serde(default)]
     pub cw_profile: Option<String>,
     /// Filtr spotów DX Cluster do zastosowania razem z profilem.
@@ -1459,6 +1475,12 @@ pub struct WorkspaceProfile {
 }
 
 impl WorkspaceProfile {
+    /// Czy profil wskazuje cokolwiek poza układem okien.
+    #[must_use]
+    pub fn has_links(&self) -> bool {
+        self.cat_profile.is_some() || self.cw_profile.is_some() || self.switch_plugins
+    }
+
     /// Generuje brakujący identyfikator (slug) na podstawie nazwy.
     pub fn ensure_id(&mut self) {
         if self.id.trim().is_empty() {
@@ -1854,6 +1876,8 @@ fn wp(
         toolbar: None,
         theme_preset: theme.map(std::string::ToString::to_string),
         enabled_plugins: Vec::new(),
+        switch_plugins: false,
+        links_unconfirmed: false,
         cat_profile: None,
         cw_profile: None,
         cluster_filter: None,
@@ -2077,6 +2101,8 @@ impl Default for AppConfig {
             cw: CwConfig::default(),
             shortcuts: crate::core::shortcuts::ShortcutPrefs::default(),
             palette: PaletteSettings::default(),
+            station_sets: crate::core::profile_links::StationSets::default(),
+            disabled_plugins: Vec::new(),
             wsjtx: crate::digital::wsjtx::WsjtxSettings::default(),
             cluster_spots: ClusterSpotSettings::default(),
             bandplan: None,

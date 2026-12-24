@@ -147,7 +147,7 @@ fn awards(app: &SpLogApp) -> AwardState {
 }
 
 /// Widok i dyplomy po działaniu są takie jak po pełnej przebudowie z bazy.
-fn assert_equal_to_a_rebuild(app: &mut SpLogApp) {
+pub(super) fn assert_equal_to_a_rebuild(app: &mut SpLogApp) {
     settle(app);
     let rebuilt = index_state(&rebuilt_from_db(app));
     assert_eq!(index_state(app.log_index().unwrap()), rebuilt);

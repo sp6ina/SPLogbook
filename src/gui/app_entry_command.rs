@@ -101,6 +101,11 @@ fn refusal_text(refusal: &Refusal, lang: Language) -> String {
     }
 }
 
+/// Emisje z przycisków VFO, które radio nadaje w trybie danych.
+fn is_radio_data_mode(mode: &str) -> bool {
+    matches!(mode, "FT8" | "FT4")
+}
+
 impl SpLogApp {
     fn entry_context(&self) -> EntryContext<'_> {
         let cat = &self.cat;
@@ -178,6 +183,25 @@ impl SpLogApp {
             let done = self.plan_text(&plan);
             self.execute_plan(plan);
             self.gui.chrome.status_message = Some(done);
+        }
+    }
+
+    /// Przycisk emisji w panelu VFO (`V160-L8`). Radio nie zna nazwy `FT8`, więc emisję cyfrową
+    /// ustawia polecenie pola znaku: formularz dostaje `FT8`, a radio swój tryb danych.
+    pub(crate) fn press_vfo_mode(&mut self, mode: &str) {
+        if is_radio_data_mode(mode) {
+            self.run_command_text(mode);
+        } else {
+            self.set_vfo_mode(mode);
+        }
+    }
+
+    /// Czy przycisk emisji pokazuje bieżącą emisję.
+    pub(crate) fn is_vfo_mode(&self, mode: &str) -> bool {
+        if is_radio_data_mode(mode) {
+            self.entry.mode == mode
+        } else {
+            self.cat.rig_state.mode == mode
         }
     }
 

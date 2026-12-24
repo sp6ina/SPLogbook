@@ -15221,6 +15221,8 @@ mod entry_data;
 mod log_grid;
 #[path = "app_palette_tests.rs"]
 mod palette;
+#[path = "app_profiles_tests.rs"]
+mod profiles;
 #[path = "app_shortcuts_tests.rs"]
 mod shortcut_settings;
 #[path = "app_spot_alert_window_tests.rs"]

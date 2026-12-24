@@ -443,11 +443,8 @@ impl SpLogApp {
         view.selected_qso_ids.clear();
         view.close_editor();
         view.drill_filter = None;
-        view.confirm_bulk_delete = false;
         view.bump_revision();
-        self.duplicates.groups.clear();
-        self.duplicates.selected_ids.clear();
-        self.duplicates.status = None;
+        self.forget_views_of_the_log();
         self.runtime.backup.last_fingerprint = None;
         // `10B.1b` (`B-05`, `B-06`): statystyki i widoki dyplomów liczą się od nowa z nowego pliku.
         crate::gui::statistics::invalidate_stats_cache();

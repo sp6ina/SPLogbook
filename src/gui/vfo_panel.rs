@@ -573,9 +573,9 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
             ui.separator();
             for mode in &["CW", "LSB", "USB", "FT8", "FT4", "RTTY", "AM", "FM"] {
-                let is_sel = app.cat.rig_state.mode == *mode;
+                let is_sel = app.is_vfo_mode(mode);
                 if ui.selectable_label(is_sel, *mode).clicked() {
-                    app.set_vfo_mode(mode);
+                    app.press_vfo_mode(mode);
                 }
             }
         });

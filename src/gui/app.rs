@@ -434,6 +434,7 @@ impl SpLogApp {
             self.services
                 .plugin_engine
                 .set_enabled(self.config.plugins_enabled);
+            self.apply_disabled_plugins();
             self.services.plugin_engine.load_dir(&dir);
             self.connect_plugin_api();
             let total = self.journal_len() as i64;
@@ -746,6 +747,8 @@ mod app_lookup;
 mod app_needed;
 #[path = "app_plugins.rs"]
 mod app_plugins;
+#[path = "app_profiles.rs"]
+pub(crate) mod app_profiles;
 #[path = "app_qso.rs"]
 mod app_qso;
 #[path = "app_reference.rs"]

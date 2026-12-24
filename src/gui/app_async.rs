@@ -96,6 +96,8 @@ impl SpLogApp {
 
     /// Główna faza asynchroniczna: zdarzenia EventBus, aktualizacje, CAT, REST API, proxy CAT, klaster, callbook, sync logi, WSJT-X, JS8Call, Multi-Op
     pub fn poll_main_async_events(&mut self, ctx: &egui::Context) {
+        self.poll_profile_switch(ctx);
+        self.refresh_slot_status();
         self.poll_event_bus();
         self.poll_update_outcomes(ctx);
         self.poll_cat_outcomes();
@@ -232,6 +234,8 @@ impl SpLogApp {
                     );
                 }
                 Err(e) => {
+                    // Nieudany start to CAT wyłączony, a nie oczekiwanie na połączenie.
+                    self.cat.start_rx = None;
                     self.cat.connected = false;
                     self.cat.test_result = Some(
                         Msg::new(key::CAT_START_ERROR)
@@ -240,6 +244,7 @@ impl SpLogApp {
                     );
                 }
             }
+            self.report_cat_start_after_switch();
         }
 
         if let Some(ref rx) = self.cat.probe_rx
