@@ -12989,12 +12989,21 @@ fn f_high_08_ptt_commands_of_the_palette_pass_the_modal_gate() {
             app.gui.chrome.command_palette_query = tr(command, lang).to_string();
             let ctx = egui::Context::default();
             s17g_warm_up(&ctx, &mut app, &mut f_palette_frame);
-            s17g_frame(
-                &ctx,
-                &mut app,
-                s17g_key_tap(egui::Key::Enter, egui::Modifiers::NONE),
-                &mut f_palette_frame,
-            );
+            // `2B`: polecenie, które nadaje, trzeba najpierw wskazać strzałką.
+            let keys: &[egui::Key] = if command == key::CMD_PTT_ON {
+                &[egui::Key::Enter, egui::Key::ArrowDown, egui::Key::Enter]
+            } else {
+                &[egui::Key::Enter]
+            };
+            for key in keys {
+                assert_eq!(app.ptt.last_outcome, None, "only the last key runs it");
+                s17g_frame(
+                    &ctx,
+                    &mut app,
+                    s17g_key_tap(*key, egui::Modifiers::NONE),
+                    &mut f_palette_frame,
+                );
+            }
             let outcome = app.ptt.last_outcome.expect("the command was dispatched");
             assert_eq!(
                 outcome == Outcome::IgnoredModalOpen,
@@ -15210,6 +15219,8 @@ mod entry_commands;
 mod entry_data;
 #[path = "app_log_grid_tests.rs"]
 mod log_grid;
+#[path = "app_palette_tests.rs"]
+mod palette;
 #[path = "app_shortcuts_tests.rs"]
 mod shortcut_settings;
 #[path = "app_spot_alert_window_tests.rs"]

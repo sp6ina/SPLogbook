@@ -132,7 +132,11 @@ impl SpLogApp {
 
     /// Plan polecenia z pola znaku; `None`, gdy w polu jest znak albo nic.
     fn entry_plan(&self, entry_key: EntryKey) -> Option<Result<Plan, Refusal>> {
-        Some(match entry_command::read(&self.entry.callsign) {
+        self.plan_for(&self.entry.callsign, entry_key)
+    }
+
+    fn plan_for(&self, text: &str, entry_key: EntryKey) -> Option<Result<Plan, Refusal>> {
+        Some(match entry_command::read(text) {
             Entry::Callsign => return None,
             Entry::Refused(refusal) => Err(refusal),
             Entry::Command(command) => {
@@ -156,6 +160,25 @@ impl SpLogApp {
             ),
             Err(refusal) => EntryPreview::Refusal(refusal_text(&refusal, lang)),
         })
+    }
+
+    /// Skutek polecenia wybranego w palecie; `None`, gdy tekst nie jest poleceniem.
+    pub(crate) fn command_preview(&self, text: &str) -> Option<EntryPreview> {
+        Some(match self.plan_for(text, EntryKey::Enter)? {
+            Ok(plan) => EntryPreview::Action(self.plan_text(&plan)),
+            Err(refusal) => {
+                EntryPreview::Refusal(refusal_text(&refusal, self.gui.appearance.language))
+            }
+        })
+    }
+
+    /// Wykonuje polecenie wybrane w palecie. Tekst w polu znaku zostaje.
+    pub(crate) fn run_command_text(&mut self, text: &str) {
+        if let Some(Ok(plan)) = self.plan_for(text, EntryKey::Enter) {
+            let done = self.plan_text(&plan);
+            self.execute_plan(plan);
+            self.gui.chrome.status_message = Some(done);
+        }
     }
 
     /// Nazwa emisji danych dla sterownika radia; `None`, gdy zależy ona od modelu i program

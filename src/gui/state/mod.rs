@@ -22,6 +22,7 @@ pub mod log_view;
 pub mod marketplace;
 pub mod needed;
 pub mod online_sync;
+pub mod palette;
 pub mod paths;
 pub mod plugins_ui;
 pub mod runtime;

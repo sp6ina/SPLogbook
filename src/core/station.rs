@@ -754,6 +754,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub shortcuts: crate::core::shortcuts::ShortcutPrefs,
 
+    /// Ostatnio używane polecenia palety (`v1.6.0`).
+    #[serde(default)]
+    pub palette: PaletteSettings,
+
     #[serde(default)]
     pub wsjtx: crate::digital::wsjtx::WsjtxSettings,
 
@@ -919,6 +923,7 @@ impl std::fmt::Debug for AppConfig {
             .field("ui_state", &self.ui_state)
             .field("cw", &self.cw)
             .field("shortcuts", &self.shortcuts)
+            .field("palette", &self.palette)
             .field("wsjtx", &self.wsjtx)
             .field("cluster_spots", &self.cluster_spots)
             .field("bandplan", &self.bandplan.is_some())
@@ -1382,6 +1387,23 @@ impl Default for ViewPanelConfig {
             order: 0,
             saved_pos: None,
             saved_size: None,
+        }
+    }
+}
+
+/// Ostatnio używane polecenia palety, od najnowszego (`v1.6.0`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PaletteSettings {
+    pub remember_recent: bool,
+    pub recent: Vec<String>,
+}
+
+impl Default for PaletteSettings {
+    fn default() -> Self {
+        Self {
+            remember_recent: true,
+            recent: Vec::new(),
         }
     }
 }
@@ -2054,6 +2076,7 @@ impl Default for AppConfig {
             ui_state: UiStateConfig::default(),
             cw: CwConfig::default(),
             shortcuts: crate::core::shortcuts::ShortcutPrefs::default(),
+            palette: PaletteSettings::default(),
             wsjtx: crate::digital::wsjtx::WsjtxSettings::default(),
             cluster_spots: ClusterSpotSettings::default(),
             bandplan: None,

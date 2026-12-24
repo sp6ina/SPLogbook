@@ -42,6 +42,7 @@ pub mod online_sync;
 pub mod online_sync_upload;
 pub mod operator_assistant;
 pub mod pagination;
+pub mod palette_items;
 pub mod photo_viewer;
 pub mod plugin_manager;
 pub mod prefix_manager;

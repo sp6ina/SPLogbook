@@ -18,6 +18,7 @@ pub struct GuiState {
     pub workspace: DockWorkspace,
     pub windows: WindowState,
     pub shortcuts: super::shortcuts::ShortcutsState,
+    pub palette: super::palette::PaletteState,
 }
 
 #[cfg(test)]
