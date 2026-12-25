@@ -21,6 +21,12 @@ pub const fn replaces_records(target: UploadTarget) -> bool {
     matches!(target, UploadTarget::ClubLog | UploadTarget::Qrz)
 }
 
+/// Czy nadpisanie wpisu w serwisie wymaga osobnego polecenia dla każdego QSO (`OPTION=REPLACE`).
+#[must_use]
+pub const fn replaces_one_by_one(target: UploadTarget) -> bool {
+    matches!(target, UploadTarget::Qrz)
+}
+
 /// Co stało się z jednym QSO.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendOutcome {

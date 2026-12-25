@@ -339,3 +339,39 @@ fn a_low_01_control_characters_and_long_text_do_not_break_fts() {
     );
     assert_eq!(ids(&db.search_qsos_advanced(&repeated).unwrap()), vec![id]);
 }
+
+/// Filtr „potwierdzone w QRZ” daje to samo z SQL i z indeksu.
+#[test]
+fn v160_4b_the_qrz_filter_matches_sql_and_index() {
+    let db = LogDatabase::open_in_memory().unwrap();
+    let mut ids = Vec::new();
+    for (call, status) in [("K1AA", Some("Y")), ("K2BB", Some("N")), ("K3CC", None)] {
+        let mut qso = QsoRecord::new(call, "20m", "CW");
+        qso.qso_date = "20261201".into();
+        qso.time_on = "1200".into();
+        if let Some(status) = status {
+            let field = crate::core::upload_state::QRZ_CONFIRMED.to_string();
+            qso.extra_fields.push((field, status.into()));
+        }
+        ids.push(db.insert_qso(&qso).unwrap());
+    }
+    let found = |wanted| {
+        let filter = AdvancedQsoFilter {
+            qrz_confirmed: Some(wanted),
+            journal_id: Some("DEFAULT".into()),
+            ..AdvancedQsoFilter::default()
+        };
+        let mut found: Vec<i64> = db
+            .search_qsos_advanced(&filter)
+            .unwrap()
+            .iter()
+            .filter_map(|qso| qso.id)
+            .collect();
+        found.sort_unstable();
+        found
+    };
+    assert_eq!(found(true), ids[..1]);
+    assert_eq!(found(false), ids[1..]);
+    let field = crate::core::upload_state::QRZ_CONFIRMED;
+    assert_eq!(db.marked_ids("DEFAULT", field).unwrap(), ids[..1]);
+}

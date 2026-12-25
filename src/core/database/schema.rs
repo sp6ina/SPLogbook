@@ -262,20 +262,67 @@ pub fn chrono_key(qso: &QsoRecord) -> ChronoKey {
 pub(super) enum QslChannel {
     Lotw,
     Eqsl,
+    Qrz,
+}
+
+/// Gdzie przy QSO jest potwierdzenie serwisu. Nazwy są stałe, nigdy z zewnątrz.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConfirmPlace {
+    /// Kolumny `qso_records`: stan i data.
+    Columns(&'static str, &'static str),
+    /// Pola `qso_extra` o nazwach z ADIF: stan i data.
+    Extra(&'static str, &'static str),
 }
 
 impl QslChannel {
-    pub(super) const fn rcvd_column(self) -> &'static str {
+    pub(super) const fn place(self) -> ConfirmPlace {
         match self {
-            Self::Lotw => "lotw_qsl_rcvd",
-            Self::Eqsl => "eqsl_qsl_rcvd",
+            Self::Lotw => ConfirmPlace::Columns("lotw_qsl_rcvd", "lotw_qslrdate"),
+            Self::Eqsl => ConfirmPlace::Columns("eqsl_qsl_rcvd", "eqsl_qslrdate"),
+            Self::Qrz => ConfirmPlace::Extra(
+                crate::core::upload_state::QRZ_CONFIRMED,
+                crate::core::upload_state::QRZ_CONFIRMED_DATE,
+            ),
+        }
+    }
+}
+
+impl ConfirmPlace {
+    /// Wyrażenie SQL „QSO `qso_records` jest potwierdzone”.
+    pub(super) fn confirmed_sql(self) -> String {
+        match self {
+            Self::Columns(status, _) => format!("qso_records.{status} IS 'Y'"),
+            Self::Extra(status, _) => format!(
+                "EXISTS (SELECT 1 FROM qso_extra e WHERE e.qso_id = qso_records.id \
+                 AND e.field = '{status}' AND e.value = 'Y')"
+            ),
         }
     }
 
-    pub(super) const fn rdate_column(self) -> &'static str {
+    /// Zapisy potwierdzenia: `?1` data albo `NULL`, `?2` QSO, `?3` dziennik. Każdy zmienia
+    /// wiersz tylko wtedy, gdy jest w nim coś innego.
+    pub(super) fn write_sql(self) -> Vec<String> {
         match self {
-            Self::Lotw => "lotw_qslrdate",
-            Self::Eqsl => "eqsl_qslrdate",
+            Self::Columns(status, date) => vec![format!(
+                "UPDATE qso_records
+                 SET {status} = 'Y', {date} = COALESCE(?1, {date})
+                 WHERE id = ?2 AND journal_id = ?3
+                   AND ({status} IS NOT 'Y' OR (?1 IS NOT NULL AND {date} IS NOT ?1))"
+            )],
+            Self::Extra(status, date) => [
+                (status, "'Y'", "(?1 IS NULL OR 1)"),
+                (date, "?1", "?1 IS NOT NULL"),
+            ]
+            .map(|(field, value, when)| {
+                format!(
+                    "INSERT INTO qso_extra (qso_id, field, value) \
+                         SELECT id, '{field}', {value} FROM qso_records \
+                         WHERE id = ?2 AND journal_id = ?3 AND {when} \
+                         ON CONFLICT (qso_id, field) DO UPDATE SET value = excluded.value \
+                         WHERE qso_extra.value IS NOT excluded.value"
+                )
+            })
+            .into(),
         }
     }
 }

@@ -13,6 +13,7 @@ pub mod lotw;
 pub mod noaa;
 pub mod psk_reporter;
 pub mod qrz;
+pub mod qrz_logbook;
 pub mod scheduler;
 pub mod updater;
 pub mod upload_checkpoint;

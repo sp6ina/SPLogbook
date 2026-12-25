@@ -220,6 +220,17 @@ pub struct QueueItem {
     pub note: Note,
 }
 
+/// QSO zmienione w dzienniku po wysłaniu do serwisu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedQso {
+    pub qso_id: i64,
+    pub callsign: String,
+    pub qso_date: String,
+    pub time_on: String,
+    pub band: String,
+    pub mode: String,
+}
+
 /// Decyzja operatora o pozycjach kolejki.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueueAction {
@@ -1098,6 +1109,71 @@ impl LogDatabase {
             }
         }
         Ok(counts)
+    }
+
+    /// QSO dziennika zmienione po wysłaniu, najnowsze pierwsze.
+    pub fn changed_after_upload(
+        &self,
+        journal_id: &JournalId,
+        target: UploadTarget,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<ChangedQso>> {
+        self.conn
+            .prepare(&format!(
+                "SELECT id, callsign, qso_date, time_on, band, mode FROM qso_records \
+                 WHERE journal_id = ?1 AND {} ORDER BY chrono_utc DESC, id DESC LIMIT ?2",
+                changed_sql(target)
+            ))?
+            .query_map(params![journal_id.as_str(), limit as i64], |row| {
+                Ok(ChangedQso {
+                    qso_id: row.get(0)?,
+                    callsign: row.get(1)?,
+                    qso_date: row.get(2)?,
+                    time_on: row.get(3)?,
+                    band: row.get(4)?,
+                    mode: row.get(5)?,
+                })
+            })?
+            .collect()
+    }
+
+    /// Dopisuje do kolejki QSO, których według odczytu nie ma w serwisie, choć dziennik mógł
+    /// uznać je za wysłane. QSO oznaczone „nie wysyłać” zostają. Zwraca liczbę nowych pozycji.
+    pub fn enqueue_missing(
+        &self,
+        journal_id: &JournalId,
+        target: UploadTarget,
+        ids: &[i64],
+    ) -> rusqlite::Result<usize> {
+        let tx = self.write_tx()?;
+        let field = sent_field(target);
+        let mut added = 0;
+        for id in ids {
+            let status: Option<String> = tx
+                .prepare_cached(&format!(
+                    "SELECT {} FROM qso_records WHERE id = ?1 AND journal_id = ?2",
+                    field.status_sql()
+                ))?
+                .query_row(params![id, journal_id.as_str()], |row| row.get(0))
+                .optional()?;
+            match status.as_deref() {
+                None | Some("N") => continue,
+                Some("") => {}
+                Some(_) => {
+                    if let Some(column) = field.status_column {
+                        tx.prepare_cached(&format!(
+                            "UPDATE qso_records SET {column} = NULL WHERE id = ?1"
+                        ))?
+                        .execute([id])?;
+                    }
+                    tx.prepare_cached("DELETE FROM qso_extra WHERE qso_id = ?1 AND field = ?2")?
+                        .execute(params![id, field.status_extra])?;
+                }
+            }
+            added += usize::from(self.enqueue_upload(*id, target, Enqueue::Now)?);
+        }
+        tx.commit()?;
+        Ok(added)
     }
 
     /// Dopisuje do kolejki QSO zmienione po wysłaniu, żeby serwis dostał nową treść.

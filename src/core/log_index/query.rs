@@ -83,6 +83,8 @@ pub trait TextSource {
         from: Option<&str>,
         to: Option<&str>,
     ) -> rusqlite::Result<Vec<i64>>;
+    /// QSO z wartością `Y` w polu dodatkowym `field`.
+    fn marked_ids(&self, journal_id: &str, field: &str) -> rusqlite::Result<Vec<i64>>;
 }
 
 impl TextSource for LogDatabase {
@@ -103,6 +105,9 @@ impl TextSource for LogDatabase {
         to: Option<&str>,
     ) -> rusqlite::Result<Vec<i64>> {
         LogDatabase::date_text_ids(self, journal_id, from, to)
+    }
+    fn marked_ids(&self, journal_id: &str, field: &str) -> rusqlite::Result<Vec<i64>> {
+        LogDatabase::marked_ids(self, journal_id, field)
     }
 }
 
@@ -138,6 +143,11 @@ impl TextSource for DbHandle {
         let journal = journal_id.to_string();
         let (from, to) = (from.map(str::to_string), to.map(str::to_string));
         self.read_blocking(move |db| db.date_text_ids(&journal, from.as_deref(), to.as_deref()))
+            .map_err(db_error)
+    }
+    fn marked_ids(&self, journal_id: &str, field: &str) -> rusqlite::Result<Vec<i64>> {
+        let (journal, field) = (journal_id.to_string(), field.to_string());
+        self.read_blocking(move |db| db.marked_ids(&journal, &field))
             .map_err(db_error)
     }
 }
@@ -347,6 +357,8 @@ struct AdvancedMatcher {
     lotw: Option<bool>,
     eqsl: Option<bool>,
     qsl: Option<bool>,
+    /// Pola dodatkowe: QSO z wartością `Y` i czy takich szukamy.
+    marked: Vec<(HashSet<i64>, bool)>,
     text_ids: Option<HashSet<i64>>,
 }
 
@@ -394,6 +406,11 @@ impl AdvancedMatcher {
             }
             _ => None,
         };
+        let mut marked = Vec::new();
+        for (field, wanted) in filter.marks() {
+            let ids = source.marked_ids(journal, field)?.into_iter().collect();
+            marked.push((ids, wanted));
+        }
         let i = index.interners();
         Ok(Self {
             from,
@@ -404,6 +421,7 @@ impl AdvancedMatcher {
             lotw: filter.lotw_confirmed,
             eqsl: filter.eqsl_confirmed,
             qsl: filter.qsl_rcvd,
+            marked,
             text_ids,
         })
     }
@@ -423,6 +441,10 @@ impl AdvancedMatcher {
             && flag(self.lotw, flags::LOTW_Y)
             && flag(self.eqsl, flags::EQSL_Y)
             && flag(self.qsl, flags::QSL_Y)
+            && self
+                .marked
+                .iter()
+                .all(|(ids, wanted)| ids.contains(&e.id) == *wanted)
             && self.text_ids.as_ref().is_none_or(|s| s.contains(&e.id))
     }
 }

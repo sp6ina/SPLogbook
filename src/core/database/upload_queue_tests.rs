@@ -364,3 +364,42 @@ fn v160_4b_a_rolled_back_save_leaves_no_queue_item() {
     }
     assert_eq!(queue(&db, Qrz).total(), 0);
 }
+
+/// QSO, których serwis nie ma, wracają do kolejki także ze znacznikiem „wysłane”; „nie wysyłać”
+/// i QSO innego dziennika zostają.
+#[test]
+fn v160_4b_missing_qsos_are_queued_again_unless_marked_as_private() {
+    let (db, ids) = log(&["K1AA", "K2BB", "K3CC", "K4DD"]);
+    let target = UploadTarget::Qrz;
+    for (id, status) in [(ids[0], "Y"), (ids[1], "M"), (ids[2], "N")] {
+        db.write_upload_status(target, &[id], status, None).unwrap();
+    }
+    assert_eq!(db.enqueue_missing(&journal(), target, &ids).unwrap(), 3);
+    let attempt = take(&db, target, 10, 100).unwrap();
+    assert_eq!(attempt.ids(), [ids[0], ids[1], ids[3]]);
+    assert!(!attempt.again, "a missing QSO is inserted, never replaced");
+    assert_eq!(status(&db, ids[2], target).as_deref(), Some("N"));
+    let other = JournalId::new("OTHER").unwrap();
+    assert_eq!(db.enqueue_missing(&other, target, &ids).unwrap(), 0);
+}
+
+/// Nadpisanie w QRZ dotyczy dokładnie wskazanego QSO.
+#[test]
+fn v160_4b_one_changed_qso_is_overwritten_on_command() {
+    let (db, ids) = log(&["K1AA", "K2BB", "K3CC"]);
+    let target = UploadTarget::Qrz;
+    db.write_upload_status(target, &ids[..2], "M", None)
+        .unwrap();
+    let changed = db.changed_after_upload(&journal(), target, 10).unwrap();
+    let mut listed: Vec<i64> = changed.iter().map(|qso| qso.qso_id).collect();
+    listed.sort_unstable();
+    assert_eq!(listed, ids[..2]);
+    assert!(
+        take(&db, target, 10, 100).is_none(),
+        "nothing goes out by itself"
+    );
+    db.enqueue_upload(ids[1], target, Enqueue::Again).unwrap();
+    let attempt = take(&db, target, 10, 100).unwrap();
+    assert_eq!(attempt.ids(), [ids[1]]);
+    assert!(attempt.again);
+}

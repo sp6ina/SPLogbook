@@ -122,7 +122,7 @@ enum Resolution {
 }
 
 /// Sekundy od 1970-01-01 dla daty i godziny QSO.
-pub(super) fn epoch_seconds(date: &str, time: &str) -> Option<i64> {
+pub(crate) fn epoch_seconds(date: &str, time: &str) -> Option<i64> {
     Some(epoch_day(date)? * SECS_PER_DAY + seconds_of_day(time)?)
 }
 
@@ -192,7 +192,7 @@ fn seconds_of_day(time: &str) -> Option<i64> {
 
 /// Zgodność emisji jak w dotychczasowym SQL: równość bez względu na wielkość liter oraz
 /// wspólna grupa SSB/USB/LSB.
-pub(super) fn modes_match(stored: &str, reported: &str) -> bool {
+pub(crate) fn modes_match(stored: &str, reported: &str) -> bool {
     const PHONE: [&str; 3] = ["SSB", "USB", "LSB"];
     let stored = stored.trim().to_ascii_uppercase();
     let reported = reported.trim().to_ascii_uppercase();
@@ -310,17 +310,9 @@ impl LogDatabase {
         if records.is_empty() {
             return Ok(all);
         }
-        let rcvd_col = channel.rcvd_column();
-        let rdate_col = channel.rdate_column();
         // Zapis tylko wtedy, gdy coś się zmienia: QSO już potwierdzone z tą samą datą (lub
         // raport bez daty) nie jest przepisywane — pełne pobranie raportu nie generuje wtedy
         // zapisów WAL, a potwierdzenie nadal liczy się jako dopasowane.
-        let update_sql = format!(
-            "UPDATE qso_records
-             SET {rcvd_col} = 'Y', {rdate_col} = COALESCE(?1, {rdate_col})
-             WHERE id = ?2 AND journal_id = ?3
-               AND ({rcvd_col} IS NOT 'Y' OR (?1 IS NOT NULL AND {rdate_col} IS NOT ?1))"
-        );
         // `v1.5.0` #6: zmienione rekordy trafiają do `qso_history` (wiersze `U` z migawkami, a
         // przy dużym raporcie jeden wiersz `B`) i do `QsoDelta::Batch` po `COMMIT` — dyplomy i
         // `LogIndex` nie omijają potwierdzeń QSL.
@@ -332,9 +324,13 @@ impl LogDatabase {
         let mut changed_ids = Vec::new();
         {
             let mut select = tx.prepare(QSL_CANDIDATES_SQL)?;
-            let mut update = tx.prepare(&update_sql)?;
+            let mut updates = Vec::new();
+            for sql in channel.place().write_sql() {
+                updates.push(tx.prepare(&sql)?);
+            }
             let mut known = tx.prepare(&format!(
-                "SELECT {rcvd_col} IS 'Y' FROM qso_records WHERE id = ?1"
+                "SELECT {} FROM qso_records WHERE id = ?1",
+                channel.place().confirmed_sql()
             ))?;
             for rec in records {
                 match resolve(&mut select, journal_id, journal_call, rec)? {
@@ -345,11 +341,11 @@ impl LogDatabase {
                         } else {
                             None
                         };
-                        let changed = update.execute(params![
-                            rec.rdate.map(str::trim).filter(|d| !d.is_empty()),
-                            id,
-                            journal_id,
-                        ])?;
+                        let date = rec.rdate.map(str::trim).filter(|d| !d.is_empty());
+                        let mut changed = 0;
+                        for update in &mut updates {
+                            changed += update.execute(params![date, id, journal_id])?;
+                        }
                         if changed > 0 {
                             changed_ids.push(id);
                             match (before, per_row) {

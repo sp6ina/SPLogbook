@@ -424,6 +424,9 @@ impl TextSource for GatedSource {
     ) -> rusqlite::Result<Vec<i64>> {
         self.db.lock().unwrap().date_text_ids(j, f, t)
     }
+    fn marked_ids(&self, j: &str, field: &str) -> rusqlite::Result<Vec<i64>> {
+        self.db.lock().unwrap().marked_ids(j, field)
+    }
 }
 
 #[test]

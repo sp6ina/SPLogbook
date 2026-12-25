@@ -1,19 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
-//! Pobór potwierdzeń z LoTW i eQSL (`v1.6.0` #4, `4B`): od kiedy pytać, dowód kompletności,
+//! Pobór potwierdzeń z LoTW, eQSL i QRZ (`v1.6.0` #4, `4B`): od kiedy pytać, dowód kompletności,
 //! zapis do dziennika i dopiero na końcu nowy znacznik. Przerwanie w dowolnym miejscu zostawia
 //! stary znacznik, więc następny pobór zaczyna od tego samego miejsca.
 
 use crate::cloud::eqsl::EqslClient;
 use crate::cloud::lotw::{self, LotwError};
+use crate::cloud::qrz_logbook::{self, QrzError, QrzRecord, Which};
 use crate::core::confirm_sync::{
-    ConfirmService, ConfirmStore, EVERYTHING_SINCE, FetchState, MarkerKey, Pending,
+    ConfirmService, ConfirmStore, EVERYTHING_SINCE, FetchState, FullReason, MarkerKey, Pending,
     RemoteConfirmation, Since, choose_since, merge_other_calls, merge_pending,
 };
 use crate::core::database::DbHandle;
 use crate::core::database::confirm_match::{Applied, ConfirmScope, apply_confirmations};
 use crate::core::i18n::{Msg, key};
+use crate::core::log_compare::{Comparer, Comparison};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,7 +24,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Clone)]
 pub struct FetchJob {
     pub scope: ConfirmScope,
+    /// Login; QRZ go nie potrzebuje i zostaje pusty.
     pub login: String,
+    /// Hasło albo klucz API dziennika QRZ.
     pub password: String,
     /// Dane z kart drugiej stacji do uzupełnienia pustych pól (tylko LoTW).
     pub detail: bool,
@@ -62,6 +66,7 @@ impl FetchJob {
 #[derive(Debug, Clone)]
 pub struct FetchEndpoints {
     lotw: String,
+    qrz: String,
     #[cfg(test)]
     eqsl: String,
 }
@@ -75,6 +80,7 @@ impl FetchEndpoints {
         #[cfg(not(test))]
         Self {
             lotw: lotw::LOTW_REPORT_ENDPOINT.to_string(),
+            qrz: crate::cloud::qrz::QRZ_LOGBOOK_URL.to_string(),
         }
     }
 
@@ -82,6 +88,7 @@ impl FetchEndpoints {
     pub(crate) fn fake(base: &str) -> Self {
         Self {
             lotw: format!("{base}/lotw"),
+            qrz: format!("{base}/qrz"),
             eqsl: format!("{base}/eqsl"),
         }
     }
@@ -92,6 +99,7 @@ impl FetchEndpoints {
 pub enum FetchError {
     Lotw(LotwError),
     Eqsl(String),
+    Qrz(QrzError),
     Database(String),
     /// Potwierdzenia są w dzienniku, ale pliku ze znacznikiem nie dało się zapisać.
     Marker(String),
@@ -110,6 +118,7 @@ impl FetchError {
             }
             Self::Lotw(error) => Msg::new(key::CONFIRM_ERR_SERVICE).arg("err", error),
             Self::Eqsl(error) => Msg::new(key::CONFIRM_ERR_SERVICE).arg("err", error),
+            Self::Qrz(error) => error.msg(),
             Self::Database(error) => Msg::new(key::CONFIRM_ERR_DATABASE).arg("err", error),
             Self::Marker(error) => Msg::new(key::CONFIRM_ERR_MARKER).arg("err", error),
             Self::Stopped => Msg::new(key::CONFIRM_ERR_STOPPED),
@@ -174,6 +183,9 @@ async fn since_for(
     job: &FetchJob,
     key: &MarkerKey,
 ) -> Result<Since, FetchError> {
+    if !job.scope.service.is_incremental() {
+        return Ok(Since::Everything(FullReason::Asked));
+    }
     let states = store.of_journal(&job.scope.journal);
     let check = match states.iter().find(|state| state.key == *key) {
         Some(state) => {
@@ -240,7 +252,57 @@ async fn download(
                 received,
             })
         }
+        ConfirmService::Qrz => {
+            let mut items = Vec::new();
+            let take = |page: Vec<QrzRecord>| {
+                items.extend(page.iter().filter_map(QrzRecord::confirmation));
+            };
+            let (url, key) = (&endpoints.qrz, &job.password);
+            let received = qrz_logbook::fetch_all(url, key, Which::Confirmed, &job.stop, take)
+                .await
+                .map_err(qrz_error)?;
+            Ok(Report {
+                items,
+                received,
+                marker: None,
+            })
+        }
     }
+}
+
+fn qrz_error(error: QrzError) -> FetchError {
+    match error {
+        QrzError::Stopped => FetchError::Stopped,
+        error => FetchError::Qrz(error),
+    }
+}
+
+/// Porównuje dziennik z całym dziennikiem w QRZ. Niczego nie zapisuje.
+pub async fn compare_with_qrz(
+    db: DbHandle,
+    job: FetchJob,
+    endpoints: FetchEndpoints,
+) -> Result<Comparison, FetchError> {
+    let journal = job.scope.journal.clone();
+    let (rows, mut own_calls) = db
+        .read(move |db| db.compare_rows(&journal))
+        .await
+        .map_err(|error| FetchError::Database(error.to_string()))?;
+    own_calls.insert(job.scope.journal_call.trim().to_uppercase());
+    let mut comparer = Comparer::new(rows, own_calls);
+    let take = |page: Vec<QrzRecord>| {
+        for record in page {
+            comparer.push(record.into_qso());
+        }
+    };
+    let (url, key) = (&endpoints.qrz, &job.password);
+    tokio::select! {
+        done = qrz_logbook::fetch_all(url, key, Which::Everything, &job.stop, take) => {
+            done.map_err(qrz_error)?;
+        }
+        () = stopped(&job.stop) => return Err(FetchError::Stopped),
+    }
+    blocking(move || comparer.finish()).await
 }
 
 async fn blocking<T: Send + 'static>(

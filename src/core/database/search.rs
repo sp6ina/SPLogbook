@@ -18,8 +18,21 @@ pub struct AdvancedQsoFilter {
     pub lotw_confirmed: Option<bool>,
     pub eqsl_confirmed: Option<bool>,
     pub qsl_rcvd: Option<bool>,
+    /// Potwierdzone w QRZ.com (nie liczy się do dyplomów).
+    pub qrz_confirmed: Option<bool>,
     pub callsign_query: Option<String>,
     pub journal_id: Option<String>,
+}
+
+impl AdvancedQsoFilter {
+    /// Warunki na polach dodatkowych: nazwa pola i czy ma mieć wartość `Y`.
+    #[must_use]
+    pub fn marks(&self) -> Vec<(&'static str, bool)> {
+        [(crate::core::upload_state::QRZ_CONFIRMED, self.qrz_confirmed)]
+            .into_iter()
+            .filter_map(|(field, wanted)| Some((field, wanted?)))
+            .collect()
+    }
 }
 
 impl LogDatabase {
@@ -326,6 +339,12 @@ pub(crate) fn advanced_conditions(
         } else {
             "(qsl_rcvd IS NULL OR qsl_rcvd <> 'Y')".to_string()
         });
+    }
+    for (field, wanted) in filter.marks() {
+        conditions.push(format!(
+            "id {}IN (SELECT qso_id FROM qso_extra WHERE field = '{field}' AND value = 'Y')",
+            if wanted { "" } else { "NOT " }
+        ));
     }
     if let Some(ref query) = filter.callsign_query {
         let text = sanitize_search_text(query);

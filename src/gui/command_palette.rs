@@ -424,6 +424,20 @@ pub(crate) const COMMANDS: &[Command] = &[
         run: |app| app.start_confirm_fetch(ConfirmService::Eqsl, false),
     },
     Command {
+        label_key: key::CMD_FETCH_QRZ,
+        group: key::MENU_LOG,
+        action: None,
+        keywords: "qrz confirmations download qsl logbook",
+        run: |app| app.start_confirm_fetch(ConfirmService::Qrz, true),
+    },
+    Command {
+        label_key: key::CMD_COMPARE_QRZ,
+        group: key::MENU_LOG,
+        action: None,
+        keywords: "qrz compare logbook missing difference",
+        run: SpLogApp::start_qrz_compare,
+    },
+    Command {
         label_key: key::CMD_PSK_REPORTER,
         group: key::MENU_SPOTS,
         action: None,

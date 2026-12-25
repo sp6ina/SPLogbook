@@ -7,6 +7,7 @@ use super::*;
 use crate::core::confirm_sync::{FullReason, PendingReason};
 use crate::core::database::LogDatabase;
 use crate::core::qso::QsoRecord;
+use crate::core::upload_state::{QRZ_CONFIRMED, QRZ_CONFIRMED_DATE, extra};
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
 use std::path::Path;
@@ -38,8 +39,25 @@ impl Fake {
                         Ok(n) => head.extend_from_slice(&chunk[..n]),
                     }
                 }
-                let head = String::from_utf8_lossy(&head);
-                let line = head.lines().next().unwrap_or_default().to_string();
+                // Treść formularza dochodzi do pierwszego wiersza, żeby test ją widział.
+                let split = head.windows(4).position(|w| w == b"\r\n\r\n");
+                let split = split.map_or(head.len(), |at| at + 4);
+                let text = String::from_utf8_lossy(&head[..split]).to_lowercase();
+                let length = text
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|n| n.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while head.len() < split + length {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let form = String::from_utf8_lossy(&head[split..]).into_owned();
+                let head = String::from_utf8_lossy(&head[..split]);
+                let mut line = head.lines().next().unwrap_or_default().to_string();
+                line.push_str(&form);
                 let (status, body) = answer(&line);
                 lines.lock().unwrap().push(line);
                 let _ = write!(
@@ -526,4 +544,125 @@ async fn v160_4b_incremental_downloads_equal_one_full_download() {
         assert_eq!(waiting(&bench), waiting(&full), "seed {seed}");
     }
     assert!(stopped > 5 && waited > 5, "{stopped} {waited}");
+}
+
+fn qrz_page(records: &[(&str, &str, &str, u64)]) -> String {
+    let mut adif = String::new();
+    for (call, time, status, id) in records {
+        for (name, value) in [
+            ("call", (*call).to_string()),
+            ("band", "20m".into()),
+            ("mode", "CW".into()),
+            ("qso_date", "20261201".into()),
+            ("time_on", (*time).to_string()),
+            ("app_qrzlog_logid", id.to_string()),
+            ("app_qrzlog_status", (*status).to_string()),
+            ("app_qrzlog_qsldate", "2026-12-20".into()),
+        ] {
+            let length = value.len();
+            adif.extend(["&lt;", name, ":", &length.to_string(), "&gt;", &value]);
+        }
+        adif.push_str("&lt;eor&gt;\n");
+    }
+    format!("RESULT=OK&COUNT={}&ADIF={adif}", records.len())
+}
+
+/// Zasada danych 2: potwierdzenie z QRZ ma własne pola, jest widoczne i nie rusza dyplomów.
+#[tokio::test]
+async fn v160_4b_a_qrz_confirmation_is_kept_apart_from_awards() {
+    use crate::core::database::award_slots::AWARD_DXCC;
+    let bench = Bench::new();
+    let mut us = qso("K1AA", "1200");
+    us.dxcc = Some(291);
+    let id = bench.add(&us);
+    let slots = || {
+        let read = bench.db.read_blocking(|db| db.award_slots(LOG, AWARD_DXCC));
+        format!("{:?}", read.unwrap())
+    };
+    let before = slots();
+    let fake = Fake::start(|_| {
+        let records = [("K1AA", "1203", "C", 1), ("K9ZZ", "1200", "C", 2)];
+        (200, qrz_page(&records))
+    });
+    let mut qrz = job(ConfirmService::Qrz);
+    qrz.login = String::new();
+    for new in [1, 0] {
+        let done = bench.fetch(&fake, qrz.clone()).await.unwrap();
+        assert_eq!(done.applied.new.len(), new);
+        assert_eq!(done.applied.known, 1 - new);
+        assert!(done.applied.new.iter().all(|item| item.gains.is_empty()));
+        assert_eq!(done.applied.pending[0].reason, PendingReason::NoQso);
+        let lines = fake.requests();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("STATUS%3ACONFIRMED"), "{}", lines[0]);
+    }
+    assert_eq!(slots(), before);
+    let all = bench
+        .db
+        .read_blocking(|db| db.get_all_qsos_for_journal(LOG));
+    let stored = all.unwrap().remove(0);
+    assert_eq!(stored.id, Some(id));
+    for untouched in [
+        &stored.lotw_qsl_rcvd,
+        &stored.eqsl_qsl_rcvd,
+        &stored.qsl_rcvd,
+    ] {
+        assert_ne!(untouched, "Y");
+    }
+    let full = bench
+        .db
+        .read_blocking(move |db| db.qsos_with_extras_by_ids(LOG, &[id]))
+        .unwrap()
+        .remove(0);
+    assert_eq!(extra(&full, QRZ_CONFIRMED), Some("Y"));
+    assert_eq!(extra(&full, QRZ_CONFIRMED_DATE), Some("20261220"));
+    // Plik ze stanem poboru nie zawiera klucza.
+    let file = std::fs::read_to_string(bench.dir.path().join("confirmations.json")).unwrap();
+    assert!(!file.contains(SECRET), "{file}");
+    // Czekające potwierdzenie znajduje QSO dopisane później.
+    bench.add(&qso("K9ZZ", "1200"));
+    let found = recheck_pending(&bench.db, &bench.store, LOG, "SP6INA", None).unwrap();
+    assert_eq!(found[0].1.new[0].callsign, "K9ZZ");
+}
+
+/// „Porównaj z QRZ” czyta cały dziennik, niczego nie zapisuje i rozdziela QSO na cztery grupy.
+#[tokio::test]
+async fn v160_4b_comparing_with_qrz_changes_nothing() {
+    let bench = Bench::new();
+    for (call, time) in [("K1AA", "1200"), ("K2BB", "1300"), ("K3CC", "1400")] {
+        bench.add(&qso(call, time));
+    }
+    let before = bench.rows();
+    let fake = Fake::start(|_| {
+        let mut page = qrz_page(&[
+            ("K1AA", "1201", "C", 1),
+            ("K3CC", "1400", "N", 2),
+            ("K7GG", "1500", "C", 3),
+        ]);
+        page = page.replacen(
+            "&lt;mode:2&gt;CW&lt;qso_date:8&gt;20261201&lt;time_on:4&gt;1400",
+            "&lt;mode:3&gt;FT8&lt;qso_date:8&gt;20261201&lt;time_on:4&gt;1400",
+            1,
+        );
+        (200, page)
+    });
+    let endpoints = FetchEndpoints::fake(&fake.base);
+    let compared = compare_with_qrz(bench.db.clone(), job(ConfirmService::Qrz), endpoints);
+    let result = compared.await.unwrap();
+    assert_eq!(result.same, 1);
+    assert_eq!(result.only_here[0].callsign, "K2BB");
+    assert_eq!(result.only_there[0].callsign, "K7GG");
+    assert_eq!(
+        result.only_there[0].qrzcom_upload_status.as_deref(),
+        Some("Y")
+    );
+    assert_eq!(result.different[0].there, "20m FT8");
+    assert_eq!(bench.rows(), before);
+    assert!(!fake.requests()[0].contains("STATUS"));
+    let refused = Fake::start(|_| (403, String::new()));
+    let endpoints = FetchEndpoints::fake(&refused.base);
+    let job = job(ConfirmService::Qrz);
+    let error = compare_with_qrz(bench.db.clone(), job, endpoints).await;
+    assert_eq!(error, Err(FetchError::Qrz(QrzError::BadKey)));
+    assert_eq!(refused.requests().len(), 1);
 }

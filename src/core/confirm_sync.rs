@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
-//! Przyrostowy pobór potwierdzeń z LoTW i eQSL (`v1.6.0` #4, `4B`): znacznik „od kiedy”,
+//! Pobór potwierdzeń z LoTW, eQSL i QRZ (`v1.6.0` #4, `4B`): znacznik „od kiedy”,
 //! potwierdzenia bez pary i plik, w którym czekają.
 //!
 //! Znacznik jest wartością z serwisu, nigdy z zegara komputera, i przesuwa się dopiero wtedy,
@@ -32,17 +32,27 @@ const MAX_OTHER_CALLS: usize = 100;
 pub enum ConfirmService {
     Lotw,
     Eqsl,
+    /// Potwierdzenie z QRZ.com jest osobnym rodzajem i nie liczy się do dyplomów.
+    Qrz,
 }
 
 impl ConfirmService {
-    pub const ALL: [Self; 2] = [Self::Lotw, Self::Eqsl];
+    pub const ALL: [Self; 3] = [Self::Lotw, Self::Eqsl, Self::Qrz];
 
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Lotw => "LoTW",
             Self::Eqsl => "eQSL",
+            Self::Qrz => "QRZ.com",
         }
+    }
+
+    /// Czy serwis umie oddać tylko nowe potwierdzenia. QRZ nie ma na to pewnego sposobu, więc
+    /// każdy pobór obejmuje wszystkie potwierdzone QSO.
+    #[must_use]
+    pub const fn is_incremental(self) -> bool {
+        matches!(self, Self::Lotw | Self::Eqsl)
     }
 }
 

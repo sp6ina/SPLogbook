@@ -713,6 +713,9 @@ impl SpLogApp {
                 crate::gui::state::online_sync::SyncEffect::Fetched(service, result) => {
                     self.finish_confirm_fetch(service, *result);
                 }
+                crate::gui::state::online_sync::SyncEffect::Compared(journal, result) => {
+                    self.finish_qrz_compare(journal, *result);
+                }
                 crate::gui::state::online_sync::SyncEffect::Rechecked(found) => {
                     self.finish_recheck(&found);
                 }

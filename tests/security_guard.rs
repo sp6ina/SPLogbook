@@ -12095,9 +12095,11 @@ fn f20r4_lotw_received_date_is_never_invented_guard() {
         adif.contains("fields.remove(\"APP_LOTW_RXQSL\")"),
         "F20-R4: APP_LoTW_RXQSL must feed lotw_qslrdate"
     );
-    let qsl = p1_f20_read("src/core/database/qsl.rs");
+    // Od `v1.6.0` #4 (`4B`) zapis obu kanałów i QRZ powstaje w `schema.rs`.
+    let place = p1_f20_read("src/core/database/schema.rs");
     assert!(
-        qsl.contains("{rdate_col} = COALESCE(?1, {rdate_col})"),
+        place.contains("{date} = COALESCE(?1, {date})")
+            && place.contains("\"?1\", \"?1 IS NOT NULL\""),
         "F20-R4: a confirmation without a date must not erase a stored date"
     );
     for name in [

@@ -253,6 +253,29 @@ pub(crate) fn resume_service(app: &SpLogApp, target: UploadTarget) {
     });
 }
 
+/// Dopisuje QSO, których według porównania nie ma w serwisie.
+pub(crate) fn send_missing(app: &SpLogApp, target: UploadTarget, ids: Vec<i64>) {
+    let Ok(journal) = JournalId::new(&app.active_journal.id) else {
+        return;
+    };
+    on_queue(app, target, move |db| {
+        let queued = db.enqueue_missing(&journal, target, &ids)?;
+        Ok(Done {
+            marked: ids,
+            say: Some((queued_message(target, &journal, queued), queued > 0)),
+            ask: None,
+        })
+    });
+}
+
+/// Nadpisuje w serwisie jedno QSO, które zmieniło się po wysłaniu.
+pub(crate) fn overwrite_one(app: &SpLogApp, target: UploadTarget, qso_id: i64) {
+    on_queue(app, target, move |db| {
+        db.enqueue_upload(qso_id, target, Enqueue::Again)?;
+        Ok(Done::default())
+    });
+}
+
 /// Dopisuje QSO zmienione po wysłaniu, żeby serwis dostał nową treść.
 pub(crate) fn resend_changed(app: &SpLogApp, target: UploadTarget) {
     let Ok(journal) = JournalId::new(&app.active_journal.id) else {

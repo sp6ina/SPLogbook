@@ -15,8 +15,9 @@ use crate::core::database::{ChangeOrigin, QsoDelta};
 use crate::core::i18n::{Key, Language, Msg, key, tr};
 use crate::core::qso_change::OnConflict;
 use crate::gui::app::SpLogApp;
+use crate::gui::log_compare_view::CompareResult;
 use crate::gui::state::history::LogChange;
-use crate::gui::state::online_sync::SyncEffect;
+use crate::gui::state::online_sync::{BusyGuard, SyncEffect};
 use crate::gui::theme::ThemeExt;
 use eframe::egui;
 use std::collections::HashSet;
@@ -59,10 +60,12 @@ pub struct ConfirmUi {
     /// `None`, dopóki program nie wystartował w tle.
     pub store: Option<Arc<ConfirmStore>>,
     pub endpoints: FetchEndpoints,
-    pub stop: Arc<AtomicBool>,
+    /// „Przerwij” osobno dla każdego serwisu, w kolejności [`ConfirmService::ALL`].
+    pub stop: [Arc<AtomicBool>; 3],
     pub result: Option<ConfirmResult>,
+    pub comparison: Option<CompareResult>,
     /// Podsumowania dziennika `summary_of`, w kolejności [`ConfirmService::ALL`].
-    pub summary: [Option<FetchSummary>; 2],
+    pub summary: [Option<FetchSummary>; 3],
     pub summary_of: String,
     pub recheck: Recheck,
     pub recheck_busy: Arc<AtomicBool>,
@@ -73,9 +76,10 @@ impl Default for ConfirmUi {
         Self {
             store: None,
             endpoints: FetchEndpoints::official(),
-            stop: Arc::default(),
+            stop: Default::default(),
             result: None,
-            summary: [None, None],
+            comparison: None,
+            summary: Default::default(),
             summary_of: String::new(),
             recheck: Recheck::Nothing,
             recheck_busy: Arc::default(),
@@ -106,8 +110,11 @@ impl ConfirmUi {
     }
 
     pub(crate) fn summary_for(&self, service: ConfirmService) -> Option<&FetchSummary> {
-        let at = ConfirmService::ALL.iter().position(|s| *s == service)?;
-        self.summary[at].as_ref()
+        self.summary[service as usize].as_ref()
+    }
+
+    pub(crate) const fn stop_flag(&mut self, service: ConfirmService) -> &mut Arc<AtomicBool> {
+        &mut self.stop[service as usize]
     }
 }
 
@@ -144,6 +151,7 @@ impl SpLogApp {
             let wanted = match service {
                 ConfirmService::Lotw => self.config.lotw_fetch_daily,
                 ConfirmService::Eqsl => self.config.eqsl_fetch_daily,
+                ConfirmService::Qrz => false,
             };
             if !wanted || self.confirm_login(service).is_none() {
                 continue;
@@ -158,9 +166,13 @@ impl SpLogApp {
         }
     }
 
-    /// Login i hasło serwisu; `None`, gdy czegoś brakuje.
+    /// Login i hasło serwisu; `None`, gdy czegoś brakuje. QRZ ma sam klucz dziennika.
     fn confirm_login(&self, service: ConfirmService) -> Option<(String, String)> {
         let (login, password) = match service {
+            ConfirmService::Qrz => {
+                let key = self.config.qrz_api_key.trim();
+                return (!key.is_empty()).then(|| (String::new(), key.to_string()));
+            }
             ConfirmService::Lotw => (&self.config.lotw_username, &self.config.lotw_password),
             ConfirmService::Eqsl => (&self.config.eqsl_username, &self.config.eqsl_password),
         };
@@ -168,15 +180,16 @@ impl SpLogApp {
         ready.then(|| (login.trim().to_string(), password.clone()))
     }
 
-    /// Pobiera potwierdzenia aktywnego dziennika w tle.
-    pub(crate) fn start_confirm_fetch(&mut self, service: ConfirmService, everything: bool) {
-        let lang = self.gui.appearance.language;
-        let busy = self.online.fetch_busy(service);
-        if busy.load(Ordering::SeqCst) {
-            return;
-        }
+    /// Zlecenie poboru dla aktywnego dziennika. Bez danych logowania mówi, czego brakuje.
+    pub(crate) fn confirm_job(
+        &mut self,
+        service: ConfirmService,
+        everything: bool,
+    ) -> Option<FetchJob> {
         let Some((login, password)) = self.confirm_login(service) else {
+            let lang = self.gui.appearance.language;
             let missing = match service {
+                ConfirmService::Qrz => key::SYNC_QRZ_MISSING_API_KEY,
                 ConfirmService::Lotw => key::SYNC_LOTW_MISSING_CREDS,
                 ConfirmService::Eqsl => key::SYNC_EQSL_MISSING_CREDS,
             };
@@ -184,17 +197,11 @@ impl SpLogApp {
                 .online
                 .sync_log_tx
                 .send((tr(missing, lang).to_string(), false));
-            return;
+            return None;
         };
-        let Some(store) = self.online.confirm.store.clone() else {
-            return;
-        };
-        let guard = match service {
-            ConfirmService::Lotw => self.online.begin_lotw_download(),
-            ConfirmService::Eqsl => self.online.begin_eqsl_download(),
-        };
-        self.online.confirm.stop = Arc::default();
-        let job = FetchJob {
+        let stop: Arc<AtomicBool> = Arc::default();
+        *self.online.confirm.stop_flag(service) = Arc::clone(&stop);
+        Some(FetchJob {
             scope: ConfirmScope {
                 service,
                 journal: self.active_journal.id.clone(),
@@ -204,8 +211,22 @@ impl SpLogApp {
             password,
             detail: self.config.lotw_fetch_detail,
             everything,
-            stop: Arc::clone(&self.online.confirm.stop),
+            stop,
+        })
+    }
+
+    /// Pobiera potwierdzenia aktywnego dziennika w tle.
+    pub(crate) fn start_confirm_fetch(&mut self, service: ConfirmService, everything: bool) {
+        if self.online.fetch_busy(service).load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(store) = self.online.confirm.store.clone() else {
+            return;
         };
+        let Some(job) = self.confirm_job(service, everything) else {
+            return;
+        };
+        let guard = BusyGuard::take(self.online.fetch_busy(service));
         let (db, effects) = (self.services.db.clone(), self.online.sync_effect_tx.clone());
         let endpoints = self.online.confirm.endpoints.clone();
         tokio::spawn(async move {
@@ -309,7 +330,7 @@ impl SpLogApp {
         let Some(store) = confirm.store.clone() else {
             return;
         };
-        let busy = crate::gui::state::online_sync::BusyGuard::take(&confirm.recheck_busy);
+        let busy = BusyGuard::take(&confirm.recheck_busy);
         let effects = self.online.sync_effect_tx.clone();
         let db = self.services.db.clone();
         let (journal, call) = (
@@ -431,17 +452,27 @@ pub(crate) fn fetch_controls(app: &mut SpLogApp, ui: &mut egui::Ui, service: Con
     let palette = ui.palette();
     let busy = app.online.fetch_busy(service).load(Ordering::SeqCst);
     ui.horizontal_wrapped(|ui| {
-        let new = egui::Button::new(format!("📥 {}", tr(key::CONFIRM_FETCH_NEW, lang)));
+        let new = if service.is_incremental() {
+            key::CONFIRM_FETCH_NEW
+        } else {
+            key::CONFIRM_FETCH_QRZ
+        };
+        let new = egui::Button::new(format!("📥 {}", tr(new, lang)));
         if ui.add_enabled(!busy, new).clicked() {
             app.start_confirm_fetch(service, false);
         }
-        let all = egui::Button::new(tr(key::CONFIRM_FETCH_ALL, lang));
-        let all = ui.add_enabled(!busy, all);
-        if all
-            .on_hover_text(tr(key::CONFIRM_FETCH_ALL_HINT, lang))
-            .clicked()
-        {
-            app.start_confirm_fetch(service, true);
+        let (other, hint) = if service == ConfirmService::Qrz {
+            (key::COMPARE_BTN, key::COMPARE_BTN_HINT)
+        } else {
+            (key::CONFIRM_FETCH_ALL, key::CONFIRM_FETCH_ALL_HINT)
+        };
+        let other = ui.add_enabled(!busy, egui::Button::new(tr(other, lang)));
+        if other.on_hover_text(tr(hint, lang)).clicked() {
+            if service == ConfirmService::Qrz {
+                app.start_qrz_compare();
+            } else {
+                app.start_confirm_fetch(service, true);
+            }
         }
         if busy {
             let text = tr(key::SYNC_IN_PROGRESS, lang);
@@ -452,7 +483,8 @@ pub(crate) fn fetch_controls(app: &mut SpLogApp, ui: &mut egui::Ui, service: Con
                 text,
             );
             if ui.button(tr(key::IMPORT_STOP, lang)).clicked() {
-                app.online.confirm.stop.store(true, Ordering::SeqCst);
+                let stop = app.online.confirm.stop_flag(service);
+                stop.store(true, Ordering::SeqCst);
             }
         }
     });
@@ -485,6 +517,11 @@ pub(crate) fn fetch_controls(app: &mut SpLogApp, ui: &mut egui::Ui, service: Con
     let daily = match service {
         ConfirmService::Lotw => &mut app.config.lotw_fetch_daily,
         ConfirmService::Eqsl => &mut app.config.eqsl_fetch_daily,
+        ConfirmService::Qrz => {
+            let text = tr(key::CONFIRM_QRZ_NOTE, lang);
+            ui.label(egui::RichText::new(text).small().color(palette.text_muted));
+            return;
+        }
     };
     let mut changed = ui.checkbox(daily, tr(key::CONFIRM_DAILY, lang)).changed();
     if service == ConfirmService::Lotw {
@@ -497,13 +534,13 @@ pub(crate) fn fetch_controls(app: &mut SpLogApp, ui: &mut egui::Ui, service: Con
 }
 
 /// Jeden wiersz listy i ewentualny przycisk poprawki.
-struct Line {
-    text: String,
-    edit: Option<(i64, String)>,
+pub(crate) struct Line {
+    pub text: String,
+    pub edit: Option<(i64, String)>,
 }
 
 impl Line {
-    const fn plain(text: String) -> Self {
+    pub(crate) const fn plain(text: String) -> Self {
         Self { text, edit: None }
     }
 }
@@ -576,7 +613,7 @@ fn pending_line(item: &Pending, lang: Language) -> Line {
 }
 
 /// Rozwijana część listy; rysuje tylko widoczne wiersze.
-fn section(
+pub(crate) fn section(
     ui: &mut egui::Ui,
     title: Key,
     count: usize,

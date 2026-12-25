@@ -183,7 +183,7 @@ fn v160_4b_the_result_window_lists_gains_reasons_and_fills() {
     // Wynik innego dziennika tylko do odczytu.
     app.online.confirm.result.as_mut().unwrap().journal = "OTHER".into();
     let tree = frame(&mut app);
-    assert!(words(&tree).contains("belong to the journal OTHER"));
+    assert!(words(&tree).contains("This list is for the log OTHER"));
     assert!(!tree.has_label("Correct the QSO with K2BB"));
 }
 
@@ -294,4 +294,59 @@ async fn v160_4b_the_start_download_is_off_by_default() {
     app.start_confirmations(dir.path());
     pump(&mut app, "nothing", |_| true);
     assert_eq!(failed(&app), before, "once a day, also after a failure");
+}
+
+/// Okno porównania: cztery grupy, wysyłka i import dopiero z przycisku, import do cofnięcia.
+#[tokio::test(flavor = "multi_thread")]
+async fn v160_4b_the_qrz_comparison_acts_only_on_a_click() {
+    use crate::cloud::upload_plan::UploadTarget;
+    use crate::core::log_compare::{Comparer, LocalQso};
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(dir.path());
+    let here = add(&app, "K1AA", "1200");
+    let mut comparer = Comparer::new(
+        vec![LocalQso {
+            id: here,
+            callsign: "K1AA".into(),
+            band: "20m".into(),
+            mode: "CW".into(),
+            at: Some(1_796_126_400),
+        }],
+        std::collections::HashSet::default(),
+    );
+    let mut there = QsoRecord::new("K7GG", "20m", "CW");
+    there.qso_date = "20261202".into();
+    there.time_on = "1500".into();
+    there.qrzcom_upload_status = Some("Y".into());
+    comparer.push(there);
+    let journal = app.active_journal.id.clone();
+    app.finish_qrz_compare(journal, Ok(comparer.finish()));
+    let text = words(&frame(&mut app));
+    for expected in [
+        "The same: 0. Only here: 1. Only there: 1. Different: 0.",
+        "K1AA  20261201 1200, 20m, CW",
+        "K7GG  20261202 1500, 20m, CW",
+        "Add to the upload queue (1)",
+        "Import into the log (1)",
+    ] {
+        assert!(text.contains(expected), "{expected}\n{text}");
+    }
+    let calls = |app: &SpLogApp| {
+        let id = app.active_journal.id.clone();
+        let all = app
+            .services
+            .db
+            .read_blocking(move |db| db.get_all_qsos_for_journal(&id));
+        all.unwrap().len()
+    };
+    assert_eq!(calls(&app), 1);
+    app.import_missing_from_qrz();
+    pump(&mut app, "import", |app| calls(app) == 2);
+    app.send_missing_to_qrz();
+    pump(&mut app, "queue", |app| {
+        app.services.uploads.view().of(UploadTarget::Qrz).waiting == 1
+    });
+    let text = words(&frame(&mut app));
+    assert!(!text.contains("Import into the log"), "{text}");
+    app.stop_adif_import();
 }

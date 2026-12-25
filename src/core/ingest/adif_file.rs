@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::{ImportEnd, ImportOptions, ImportReport, IngestError, QsoIngestor};
 use crate::core::adif::{AdifEngine, AdifError, AdifParseMode};
 use crate::core::database::ChangeOrigin;
+use crate::core::qso::QsoRecord;
 
 /// Skąd wziąć treść.
 #[derive(Debug, Clone)]
@@ -22,6 +23,11 @@ pub enum AdifSource {
         name: String,
         content: String,
     },
+    /// QSO już odczytane z serwisu, zaakceptowane przez operatora.
+    Records {
+        name: String,
+        qsos: Vec<QsoRecord>,
+    },
 }
 
 impl AdifSource {
@@ -29,7 +35,7 @@ impl AdifSource {
     pub fn name(&self) -> String {
         match self {
             Self::File(path) => path.display().to_string(),
-            Self::Text { name, .. } => name.clone(),
+            Self::Text { name, .. } | Self::Records { name, .. } => name.clone(),
         }
     }
 }
@@ -177,7 +183,7 @@ pub fn run(
 ) -> AdifImportOutcome {
     let source = job.source.name();
     let mut outcome = AdifImportOutcome {
-        source: source.clone(),
+        source,
         journal_id: job.journal_id.clone(),
         journal_name: job.journal_name.clone(),
         end: AdifImportEnd::Cancelled,
@@ -187,6 +193,9 @@ pub fn run(
         first_error: None,
     };
     let content = match job.source {
+        AdifSource::Records { qsos, .. } => {
+            return store(ingestor, qsos, outcome, job.marker.as_deref(), control);
+        }
         AdifSource::Text { content, .. } => content,
         AdifSource::File(path) => match std::fs::read(&path) {
             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
@@ -220,23 +229,39 @@ pub fn run(
     };
     outcome.damaged = parsed.rejected;
     outcome.first_error = parsed.errors.into_iter().next();
+    store(
+        ingestor,
+        parsed.qsos,
+        outcome,
+        job.marker.as_deref(),
+        control,
+    )
+}
 
+/// Zapisuje odczytane QSO porcjami, ze śladem na dysku.
+fn store(
+    ingestor: &QsoIngestor,
+    qsos: Vec<QsoRecord>,
+    mut outcome: AdifImportOutcome,
+    marker_path: Option<&Path>,
+    control: &ImportControl,
+) -> AdifImportOutcome {
     let options = ImportOptions {
         origin: ChangeOrigin::Import,
-        journal_id: job.journal_id,
+        journal_id: outcome.journal_id.clone(),
         enrich: true,
         keep_probable_duplicates: false,
     };
     let mut marker = ImportMarker {
-        source,
-        journal: job.journal_name,
+        source: outcome.source.clone(),
+        journal: outcome.journal_name.clone(),
         stored: 0,
         total: 0,
     };
-    let result = ingestor.import_in_chunks(parsed.qsos, &options, &mut |stored, total| {
+    let result = ingestor.import_in_chunks(qsos, &options, &mut |stored, total| {
         control.stored.store(stored, Ordering::Relaxed);
         control.total.store(total, Ordering::Release);
-        if let Some(path) = &job.marker {
+        if let Some(path) = marker_path {
             marker.stored = stored;
             marker.total = total;
             marker.save(path);
@@ -251,7 +276,7 @@ pub fn run(
         ImportEnd::Failed(e) => AdifImportEnd::Failed(e),
     };
     let unfinished = !matches!(outcome.end, AdifImportEnd::Done);
-    if let Some(path) = &job.marker
+    if let Some(path) = marker_path
         && !(unfinished && control.closing.load(Ordering::Acquire))
     {
         ImportMarker::remove(path);

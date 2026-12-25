@@ -24,6 +24,7 @@ pub struct AdvancedFilterDialog {
     pub lotw_only: bool,
     pub eqsl_only: bool,
     pub qsl_rcvd_only: bool,
+    pub qrz_only: bool,
     pub call_query: String,
     pub is_filtered_active: bool,
     pub filtered_count: usize,
@@ -83,6 +84,7 @@ impl AdvancedFilterDialog {
             lotw_confirmed: if self.lotw_only { Some(true) } else { None },
             eqsl_confirmed: if self.eqsl_only { Some(true) } else { None },
             qsl_rcvd: if self.qsl_rcvd_only { Some(true) } else { None },
+            qrz_confirmed: self.qrz_only.then_some(true),
             callsign_query: if self.call_query.is_empty() {
                 None
             } else {
@@ -252,10 +254,11 @@ impl AdvancedFilterDialog {
 
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new(tr(key::FILTER_QSL_STATUS_HEADING, lang)).strong());
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.checkbox(&mut self.lotw_only, tr(key::FILTER_LOTW_ONLY, lang));
                     ui.checkbox(&mut self.eqsl_only, tr(key::FILTER_EQSL_ONLY, lang));
                     ui.checkbox(&mut self.qsl_rcvd_only, tr(key::FILTER_PAPER_ONLY, lang));
+                    ui.checkbox(&mut self.qrz_only, tr(key::FILTER_QRZ_ONLY, lang));
                 });
 
                 ui.separator();
@@ -285,6 +288,7 @@ impl AdvancedFilterDialog {
                         self.lotw_only = false;
                         self.eqsl_only = false;
                         self.qsl_rcvd_only = false;
+                        self.qrz_only = false;
                         self.call_query.clear();
                         self.is_filtered_active = false;
                         self.status_message = Some(tr(key::FILTER_RESET_MSG, lang).to_string());

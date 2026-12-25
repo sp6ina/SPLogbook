@@ -15,6 +15,7 @@ use super::{DbError, DbHandle, LogDatabase};
 use crate::core::confirm_sync::{
     ConfirmService, DatabaseCheck, NearQso, Pending, PendingReason, RemoteConfirmation, Witness,
 };
+use crate::core::log_compare::LocalQso;
 use crate::core::qso::QsoRecord;
 use crate::core::qso_change::FieldChange;
 use rusqlite::{OptionalExtension, Result, params};
@@ -27,6 +28,7 @@ const fn channel(service: ConfirmService) -> QslChannel {
     match service {
         ConfirmService::Lotw => QslChannel::Lotw,
         ConfirmService::Eqsl => QslChannel::Eqsl,
+        ConfirmService::Qrz => QslChannel::Qrz,
     }
 }
 
@@ -138,11 +140,11 @@ impl LogDatabase {
     }
 
     fn confirmed_count(&self, journal: &str, service: ConfirmService) -> Result<usize> {
-        let column = channel(service).rcvd_column();
         let count: i64 = self
             .conn
             .prepare_cached(&format!(
-                "SELECT COUNT(*) FROM qso_records WHERE journal_id = ?1 AND {column} = 'Y'"
+                "SELECT COUNT(*) FROM qso_records WHERE journal_id = ?1 AND {}",
+                channel(service).place().confirmed_sql()
             ))?
             .query_row([journal], |row| row.get(0))?;
         Ok(usize::try_from(count).unwrap_or(0))
@@ -187,6 +189,28 @@ impl LogDatabase {
             )?
             .query_map([journal], |row| row.get(0))?
             .collect()
+    }
+
+    /// QSO dziennika do porównania z serwisem i własne znaki, pod którymi je zrobiono.
+    pub fn compare_rows(&self, journal: &str) -> Result<(Vec<LocalQso>, HashSet<String>)> {
+        let rows = self
+            .conn
+            .prepare_cached(
+                "SELECT id, callsign, band, mode, qso_date, time_on FROM qso_records \
+                 WHERE journal_id = ?1",
+            )?
+            .query_map([journal], |row| {
+                let (date, time): (String, String) = (row.get(4)?, row.get(5)?);
+                Ok(LocalQso {
+                    id: row.get(0)?,
+                    callsign: row.get(1)?,
+                    band: row.get(2)?,
+                    mode: row.get(3)?,
+                    at: epoch_seconds(&date, &time),
+                })
+            })?
+            .collect::<Result<_>>()?;
+        Ok((rows, self.own_calls(journal)?))
     }
 
     /// Co jest już potwierdzone kartą albo w LoTW, z liczników dyplomów.
@@ -416,10 +440,11 @@ fn absorb(
         applied.known += 1;
         return;
     }
-    // ARRL i CQ nie uznają eQSL w DXCC, więc zyski liczone są tylko dla LoTW.
+    // ARRL i CQ nie uznają eQSL w DXCC, a potwierdzeń z QRZ nie uznaje żaden sponsor liczonych
+    // tu dyplomów, więc zyski są tylko z LoTW.
     let gains = match service {
         ConfirmService::Lotw => places.add(&qso),
-        ConfirmService::Eqsl => Vec::new(),
+        ConfirmService::Eqsl | ConfirmService::Qrz => Vec::new(),
     };
     applied.new.push(NewConfirmation {
         qso_id,

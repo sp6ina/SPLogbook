@@ -12,6 +12,10 @@ use crate::core::qso::QsoRecord;
 use crate::core::qso_change::{EXTRA_PREFIX, is_confirmation_field};
 use crate::core::upload_plan::UploadTarget;
 
+/// Potwierdzenie z QRZ.com (ADIF 3.1.8, `Y`). Nie jest potwierdzeniem do dyplomów.
+pub const QRZ_CONFIRMED: &str = "QRZCOM_QSO_DOWNLOAD_STATUS";
+pub const QRZ_CONFIRMED_DATE: &str = "QRZCOM_QSO_DOWNLOAD_DATE";
+
 /// Gdzie jest znacznik serwisu. Nazwy kolumn i pól są stałe, nigdy z zewnątrz.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SentField {
@@ -96,7 +100,9 @@ impl SentField {
     }
 }
 
-fn extra<'a>(qso: &'a QsoRecord, name: &str) -> Option<&'a str> {
+/// Wartość pola dodatkowego; `None`, gdy go nie ma albo jest puste.
+#[must_use]
+pub fn extra<'a>(qso: &'a QsoRecord, name: &str) -> Option<&'a str> {
     qso.extra_fields
         .iter()
         .find(|(field, _)| field.eq_ignore_ascii_case(name))

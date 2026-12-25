@@ -9,7 +9,8 @@ use crate::cloud::upload_worker::UploadEvent;
 use crate::core::confirm_sync::ConfirmService;
 use crate::core::database::confirm_match::Applied;
 use crate::core::database::upload_checkpoint::InterruptedUploadPlan;
-use crate::core::database::upload_queue::QueueItem;
+use crate::core::database::upload_queue::{ChangedQso, QueueItem};
+use crate::core::log_compare::Comparison;
 use crate::gui::confirm_fetch_view::ConfirmUi;
 use crate::gui::online_sync_upload::FirstUpload;
 use std::collections::BTreeMap;
@@ -57,7 +58,7 @@ pub enum SyncTab {
 
 /// Skutek zadania synchronizacji dla stanu dziennika, osobno od komunikatu w logu
 /// (`10B.1b`, `B-03`): komunikat „sukces” nie wymusza już pełnej przebudowy.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SyncEffect {
     /// Zmienione dane referencyjne (aktualizacja baz): przebudowa indeksu, SCP i dyplomów.
     RebuildLog,
@@ -74,6 +75,8 @@ pub enum SyncEffect {
     QueueListed(QueueList),
     /// Wynik poboru potwierdzeń.
     Fetched(ConfirmService, Box<Result<FetchDone, FetchError>>),
+    /// Wynik porównania dziennika z QRZ.
+    Compared(String, Box<Result<Comparison, FetchError>>),
     /// Czekające potwierdzenia, które znalazły swoje QSO.
     Rechecked(Vec<(ConfirmService, Applied)>),
 }
@@ -84,6 +87,8 @@ pub struct QueueList {
     pub target: Option<UploadTarget>,
     pub items: Vec<QueueItem>,
     pub changed: BTreeMap<&'static str, usize>,
+    /// Zmienione QSO, które w QRZ zastępuje się pojedynczo.
+    pub overwrite: Vec<ChangedQso>,
 }
 
 /// State for the online synchronization window and log channel.
@@ -112,6 +117,8 @@ pub struct OnlineSyncUiState {
     pub lotw_download_busy: Arc<AtomicBool>,
     /// Trwa pobieranie skrzynki odbiorczej eQSL (wyłącznie informacja zwrotna w UI).
     pub eqsl_download_busy: Arc<AtomicBool>,
+    /// Trwa odczyt dziennika QRZ: potwierdzenia albo porównanie.
+    pub qrz_download_busy: Arc<AtomicBool>,
     /// Pobieranie potwierdzeń: znaczniki, wynik i czekające.
     pub confirm: ConfirmUi,
     /// Przerwane plany wysyłki z trwałych checkpointów (F-07). Odświeżane po starcie, po
@@ -140,6 +147,7 @@ impl OnlineSyncUiState {
             queue_listed: None,
             lotw_download_busy: Arc::new(AtomicBool::new(false)),
             eqsl_download_busy: Arc::new(AtomicBool::new(false)),
+            qrz_download_busy: Arc::default(),
             confirm: ConfirmUi::default(),
             interrupted_plans: Vec::new(),
             pending_discard: None,
@@ -164,6 +172,7 @@ impl OnlineSyncUiState {
         match service {
             ConfirmService::Lotw => &self.lotw_download_busy,
             ConfirmService::Eqsl => &self.eqsl_download_busy,
+            ConfirmService::Qrz => &self.qrz_download_busy,
         }
     }
 }

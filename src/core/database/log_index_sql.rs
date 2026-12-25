@@ -242,6 +242,17 @@ impl LogDatabase {
         self.text_ids(journal_id, needle_upper, &["callsign", "name", "comment"])
     }
 
+    /// QSO dziennika z wartością `Y` w polu dodatkowym (filtr stanu w serwisie).
+    pub fn marked_ids(&self, journal_id: &str, field: &str) -> Result<Vec<i64>> {
+        self.conn
+            .prepare_cached(
+                "SELECT r.id FROM qso_extra e JOIN qso_records r ON r.id = e.qso_id \
+                 WHERE e.field = ?1 AND e.value = 'Y' AND r.journal_id = ?2",
+            )?
+            .query_map([field, journal_id], |row| row.get(0))?
+            .collect()
+    }
+
     fn text_ids(&self, journal_id: &str, needle_upper: &str, columns: &[&str]) -> Result<Vec<i64>> {
         if let Some(phrase) = fts_phrase(needle_upper) {
             let query = format!("{{{}}} : {phrase}", columns.join(" "));

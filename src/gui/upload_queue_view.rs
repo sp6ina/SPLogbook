@@ -7,11 +7,11 @@
 use crate::cloud::upload_plan::UploadTarget;
 use crate::core::database::upload_queue::{ItemState, QueueAction, QueueItem, ServiceQueue};
 use crate::core::i18n::{Language, Msg, key, tr};
-use crate::core::upload_outcome::replaces_records;
+use crate::core::upload_outcome::{replaces_one_by_one, replaces_records};
 use crate::gui::app::SpLogApp;
 use crate::gui::online_sync_upload::{
     FirstUploadChoice, answer_first_upload, cancel_waiting, decide_items, history_date,
-    reason_text, resend_changed, resume_service,
+    overwrite_one, reason_text, resend_changed, resume_service,
 };
 use crate::gui::state::online_sync::{QueueList, SyncEffect};
 use crate::gui::theme::ThemeExt;
@@ -19,6 +19,8 @@ use eframe::egui;
 
 /// Ile pozycji pokazuje lista; reszta jest podana liczbą.
 const LISTED: usize = 200;
+/// Ile zmienionych QSO do nadpisania w QRZ pokazać naraz.
+const OVERWRITE_LISTED: usize = 50;
 
 /// Co operator wybrał w oknie; wykonywane po narysowaniu.
 enum Choice {
@@ -27,6 +29,7 @@ enum Choice {
     Clear(UploadTarget),
     Decide(UploadTarget, Option<i64>, QueueAction),
     Resend(UploadTarget),
+    Overwrite(UploadTarget, i64),
     Visit(UploadTarget),
 }
 
@@ -101,6 +104,12 @@ fn refresh_list(app: &mut SpLogApp, version: u64) {
                 changed: match &journal {
                     Some(journal) => db.count_changed_after_upload(journal)?,
                     None => std::collections::BTreeMap::new(),
+                },
+                overwrite: match &journal {
+                    Some(journal) => {
+                        db.changed_after_upload(journal, UploadTarget::Qrz, OVERWRITE_LISTED)?
+                    }
+                    None => Vec::new(),
                 },
             })
         });
@@ -185,6 +194,7 @@ pub(crate) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
         Some(Choice::Clear(target)) => cancel_waiting(app, target),
         Some(Choice::Decide(target, id, action)) => decide_items(app, target, id, action),
         Some(Choice::Resend(target)) => resend_changed(app, target),
+        Some(Choice::Overwrite(target, id)) => overwrite_one(app, target, id),
         Some(Choice::Visit(target)) => {
             let _ = open::that(service_page(app, target));
         }
@@ -342,7 +352,9 @@ fn changed_after_sending(app: &SpLogApp, ui: &mut egui::Ui, choice: &mut Option<
         };
         ui.horizontal_wrapped(|ui| {
             ui.label(format!("{}: {count}", target.label()));
-            if replaces_records(target) {
+            if replaces_one_by_one(target) {
+                ui.label(tr(key::QUEUE_OVERWRITE_INFO, lang));
+            } else if replaces_records(target) {
                 if ui.button(tr(key::QUEUE_RESEND_BTN, lang)).clicked() {
                     *choice = Some(Choice::Resend(target));
                 }
@@ -350,6 +362,22 @@ fn changed_after_sending(app: &SpLogApp, ui: &mut egui::Ui, choice: &mut Option<
                 ui.label(tr(key::QUEUE_CHANGED_INFO, lang));
             }
         });
+        if replaces_one_by_one(target) {
+            for qso in &app.online.queue_list.overwrite {
+                ui.horizontal_wrapped(|ui| {
+                    let name = Msg::new(key::QUEUE_OVERWRITE_BTN)
+                        .arg("call", &qso.callsign)
+                        .arg("service", target.label());
+                    if ui.small_button(name.text(lang)).clicked() {
+                        *choice = Some(Choice::Overwrite(target, qso.qso_id));
+                    }
+                    ui.label(format!(
+                        "{} {}, {}, {}",
+                        qso.qso_date, qso.time_on, qso.band, qso.mode
+                    ));
+                });
+            }
+        }
     }
 }
 

@@ -14,6 +14,7 @@ pub use crate::gui::state::SyncTab;
 pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
     crate::gui::upload_queue_view::render_first_upload(app, ctx);
     crate::gui::confirm_fetch_view::render_result(app, ctx);
+    crate::gui::log_compare_view::render(app, ctx);
     if !app.online.show_online_sync_window {
         return;
     }
@@ -362,6 +363,7 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                     ui.label(tr(key::SYNC_QRZ_API_KEY, lang));
                                     ui.add(
                                         egui::TextEdit::singleline(&mut app.config.qrz_api_key)
+                                            .password(true)
                                             .desired_width(220.0),
                                     );
                                 });
@@ -385,6 +387,12 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                         );
                                     }
                                 }
+                                ui.separator();
+                                crate::gui::confirm_fetch_view::fetch_controls(
+                                    app,
+                                    ui,
+                                    ConfirmService::Qrz,
+                                );
                             });
 
                             ui.add_space(6.0);
