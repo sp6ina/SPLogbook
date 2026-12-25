@@ -12,6 +12,7 @@ use crate::core::map_projection::{Edges, MapProjection, PlaneMesh, SurfaceMesh};
 use crate::core::station::{AppConfig, SquareLayer, WorldMapSettings};
 use crate::core::worked_squares::Square;
 use crate::gui::app::SpLogApp;
+use crate::gui::callers_panel::fit_choice;
 use crate::gui::map_layers::text_shape;
 use crate::gui::map_view::MapView;
 use crate::gui::qso_entry::STANDARD_BANDS;
@@ -27,6 +28,8 @@ pub const MAX_CELLS: usize = 2_000;
 const LEAST_WIDTH: f32 = 6.0;
 /// Od takiej szerokości w komórce mieści się liczba stacji.
 const TEXT_WIDTH: f32 = 20.0;
+/// Znak słyszanego, a niezrobionego kwadratu w opisie, z wbudowanych czcionek.
+pub(crate) const WANTED: &str = "♦";
 /// Najwięcej znaków w podpowiedzi.
 const TIP_CALLS: usize = 8;
 
@@ -404,6 +407,7 @@ pub(crate) fn controls(app: &mut SpLogApp, ui: &mut egui::Ui) {
     ];
     let text = |layer| layers.iter().find(|(known, _)| *known == layer);
     let chosen = text(settings.squares).map_or(name, |(_, text)| tr(*text, lang));
+    fit_choice(ui, name, chosen);
     ui.label(name);
     let combo = egui::ComboBox::from_id_salt("map_squares")
         .selected_text(chosen)
@@ -418,8 +422,10 @@ pub(crate) fn controls(app: &mut SpLogApp, ui: &mut egui::Ui) {
             0 => tr(key::MAP_SQUARES_SINCE_START, lang).to_string(),
             n => Msg::new(key::MAP_SQUARES_MINUTES).arg("n", n).text(lang),
         };
+        let shown = time(settings.squares_minutes);
+        fit_choice(ui, "", &shown);
         let combo = egui::ComboBox::from_id_salt("map_squares_time")
-            .selected_text(time(settings.squares_minutes))
+            .selected_text(shown)
             .show_ui(ui, |ui| {
                 for minutes in WorldMapSettings::SQUARES_MINUTES {
                     let chosen = &mut settings.squares_minutes;
@@ -432,6 +438,7 @@ pub(crate) fn controls(app: &mut SpLogApp, ui: &mut egui::Ui) {
             "" => auto,
             band => band,
         };
+        fit_choice(ui, "", shown);
         let combo = egui::ComboBox::from_id_salt("map_squares_band")
             .selected_text(shown)
             .show_ui(ui, |ui| {
@@ -442,7 +449,7 @@ pub(crate) fn controls(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 }
             });
         crate::gui::a11y::named(combo.response, tr(key::QSO_BAND, lang));
-        let legend = format!("◆ {}", tr(key::MAP_SQUARES_WANTED, lang));
+        let legend = format!("{WANTED} {}", tr(key::MAP_SQUARES_WANTED, lang));
         ui.label(egui::RichText::new(legend).small());
     }
     if app.config.world_map != before {

@@ -747,6 +747,8 @@ mod app_fldigi;
 mod app_hearing;
 #[path = "app_history.rs"]
 pub mod app_history;
+#[path = "app_js8.rs"]
+mod app_js8;
 #[path = "app_log.rs"]
 pub mod app_log;
 #[path = "app_log_grid.rs"]

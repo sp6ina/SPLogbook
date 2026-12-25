@@ -115,6 +115,7 @@ fn v160_2b_every_tile_opens_from_the_palette() {
         (Tile::Waterfall, key::CMD_WATERFALL),
         (Tile::Contest, key::CMD_CONTEST_MODULE),
         (Tile::Wsjtx, key::WSJTX_OPEN_WINDOW),
+        (Tile::Js8Call, key::JS8_OPEN_WINDOW),
         (Tile::CwMacros, key::CMD_CW_TERMINAL),
         (Tile::Statistics, key::CMD_STATISTICS),
         (Tile::Awards, key::CMD_AWARDS_MATRIX),

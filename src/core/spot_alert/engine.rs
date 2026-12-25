@@ -127,7 +127,7 @@ impl AlertEngine {
             .active()
             // Dekod może dopełnić warunki wpisu, ale sam alarmuje tylko tam, gdzie go wybrano.
             .filter(|rule| {
-                source != SpotSource::Wsjtx
+                !source.is_own_receiver()
                     || rule.when.calls_me
                     || rule.when.sources.contains(&source)
             })

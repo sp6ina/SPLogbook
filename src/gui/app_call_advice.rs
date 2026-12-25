@@ -7,7 +7,7 @@
 use super::super::SpLogApp;
 use super::super::app_solar::utc_hour_and_day;
 use super::super::app_spot_alerts::home_call;
-use crate::cluster::aggregator::{NearReport, SpotSource};
+use crate::cluster::aggregator::NearReport;
 use crate::cluster::rbn::skimmer_base_call;
 use crate::cluster::telnet::DxSpot;
 use crate::core::awards::views::mode_class;
@@ -42,7 +42,7 @@ impl SpLogApp {
     /// Zapamiętuje, kto zgłosił stację, gdy spot wchodzi na listę. Dekod z WSJT-X to własny
     /// odbiornik operatora.
     pub(crate) fn note_reporter(&self, spot: &mut DxSpot) {
-        let own = spot.origin.source == SpotSource::Wsjtx;
+        let own = spot.origin.source.is_own_receiver();
         let by = skimmer_base_call(&spot.spotter).to_string();
         let km = match &spot.rbn {
             _ if own => Some(0),

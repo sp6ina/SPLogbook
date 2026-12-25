@@ -7,7 +7,7 @@ use crate::gui::icons;
 use crate::gui::state::Tile;
 use eframe::egui;
 
-/// Menu: Emisje cyfrowe (dekody WSJT-X/JTDX, monitor WSPR)
+/// Menu: Emisje cyfrowe (dekody WSJT-X/JTDX, okno JS8Call, monitor WSPR)
 pub(super) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
     let lang = app.gui.appearance.language;
 
@@ -17,6 +17,13 @@ pub(super) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
             .clicked()
         {
             app.open_tile(Tile::Wsjtx);
+            ui.close();
+        }
+        if ui
+            .button(icons::SIGNAL_DOWN.label(tr(key::JS8_OPEN_WINDOW, lang)))
+            .clicked()
+        {
+            app.open_tile(Tile::Js8Call);
             ui.close();
         }
         if ui

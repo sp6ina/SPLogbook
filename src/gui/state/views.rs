@@ -21,6 +21,7 @@ pub enum Tile {
     Waterfall,
     Contest,
     Wsjtx,
+    Js8Call,
     CwMacros,
     Statistics,
     Awards,
@@ -29,7 +30,7 @@ pub enum Tile {
 }
 
 impl Tile {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Vfo,
         Self::Qso,
         Self::Log,
@@ -41,6 +42,7 @@ impl Tile {
         Self::Waterfall,
         Self::Contest,
         Self::Wsjtx,
+        Self::Js8Call,
         Self::CwMacros,
         Self::Statistics,
         Self::Awards,
@@ -62,6 +64,7 @@ impl Tile {
             Self::Waterfall => "waterfall",
             Self::Contest => "contest",
             Self::Wsjtx => "wsjtx",
+            Self::Js8Call => "js8call",
             Self::CwMacros => "cw_macros",
             Self::Statistics => "statistics",
             Self::Awards => "awards",
@@ -79,6 +82,7 @@ impl Tile {
             self,
             Self::Contest
                 | Self::Wsjtx
+                | Self::Js8Call
                 | Self::CwMacros
                 | Self::Statistics
                 | Self::Awards
@@ -242,7 +246,7 @@ mod tests {
         ids.dedup();
         assert_eq!(ids.len(), Tile::ALL.len());
         assert_eq!(Tile::from_id("unknown"), None);
-        assert_eq!(Tile::ALL.iter().filter(|t| t.is_module()).count(), 7);
+        assert_eq!(Tile::ALL.iter().filter(|t| t.is_module()).count(), 8);
     }
 
     #[test]

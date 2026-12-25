@@ -113,6 +113,7 @@ impl SpLogApp {
         self.poll_online_sync_logs();
         self.poll_wsjtx();
         self.poll_js8call();
+        self.poll_js8_window(std::time::Instant::now());
         self.poll_fldigi();
         self.poll_sync_events();
         self.poll_call_history();
@@ -578,6 +579,11 @@ impl SpLogApp {
             self.cluster
                 .spots
                 .remove_source_only(crate::cluster::aggregator::SpotSource::Wsjtx);
+        }
+        if !self.config.js8.spots {
+            self.cluster
+                .spots
+                .remove_source_only(crate::cluster::aggregator::SpotSource::Js8Call);
         }
         self.sync_skimmer_spots(now_ts);
         self.prune_cluster_spots(now_ts);

@@ -91,6 +91,8 @@ pub struct DigitalModesState {
     pub wsjtx: WsjtxLinkState,
     /// Które strojenie programów cyfrowych trafia do formularza.
     pub tuning: ProgramTuning,
+    /// Okno JS8Call.
+    pub js8: crate::gui::state::js8::Js8State,
     pub js8call_enabled: bool,
     pub js8call_host: String,
     pub js8call_port: u16,
@@ -120,6 +122,7 @@ impl DigitalModesState {
             wsjtx_last_call: None,
             wsjtx: WsjtxLinkState::default(),
             tuning: ProgramTuning::default(),
+            js8: crate::gui::state::js8::Js8State::default(),
             js8call_enabled: false,
             js8call_host: "127.0.0.1".to_string(),
             js8call_port: 2442,

@@ -1289,6 +1289,20 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   missing. New QSOs are stored correctly. Records that are already in the log are **not** changed: the
   program cannot tell an invented `+0` from a real one. Workaround: JS8Call keeps its own log
   (`js8call_log.adi`) with the right values; correct the QSOs by hand or compare the two files.
+* **V160-L19 (P3) — limits of the WSJT-X / JTDX window.** WSJT-X does not confirm a command: "accepted" is
+  read from its next status, and "no reaction" may mean Accept UDP requests is off. A reply goes only to
+  a decode of the last two periods. The list of stations to call is empty after a restart. In Fox mode
+  the program does not call, because WSJT-X has its own queue. Checked with simulated programs built from
+  the published message descriptions, not with recordings of real programs.
+* **V160-L20 (P3) — limits of JS8Call.** Quick replies fill in the text and need a second click to send,
+  because the exact text is shown first. An older version cannot be stopped from outside and has no
+  heartbeat command; the program says so. After a broken connection the program does not know whether the
+  message was sent. Messages are kept only until the program is closed.
+* **V160-L21 (P3) — limits of FLDigi.** FLDigi sends a logged contact as a single UDP packet without a
+  confirmation: when SPLogbook is not running, the contact stays only in the log of FLDigi and can be
+  imported from its ADIF file. "Copy from FLDigi" gives the entry form only the main mode for variants that
+  the form does not store (`QPSK63` becomes `PSK`, `MFSK16` becomes `MFSK`); a contact logged in FLDigi keeps the
+  full variant.
 
 ## Transmit policy and current limitations (`1.4.0`)
 
@@ -1309,6 +1323,11 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   time-bounded lease) and the F-17 input gates. Local WinKeyer and DTR keying, contest macros,
   the CW terminal and CAT CW text all take the same lease before keying; a refused lease sends
   nothing and shows a warning. Stop and abort are always allowed and release the lease.
+* **WSJT-X, JTDX and JS8Call transmit only after a click or a key of the operator.** One action is one
+  command; a held key counts once, and nothing is repeated later. Alerts, rules, plugins, the REST
+  API, the list of stations to call and a reconnection never send a command. The command does not go
+  out when SPLogbook transmits or does not know the state of the transmitter. JS8Call needs a separate consent and works
+  only on the same computer. FLDigi never transmits from this program. Stopping is always allowed.
 * **Watchdog.** A transmission that lasts longer than three minutes is forced back to RX by
   the rig service, and the hub marks the transmitter state as unknown.
 * **Contest rule coverage (31 presets in `RULES`: 21 verified across 15 families, 10 fail-closed).**

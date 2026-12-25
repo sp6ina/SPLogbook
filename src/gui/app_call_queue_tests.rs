@@ -48,7 +48,7 @@ pub(super) fn queued() -> Station {
     station
 }
 
-/// Ustawia fokus na przycisku, którego nazwa dla czytnika ekranu zaczyna się od `name`, i trzyma
+/// Ustawia fokus na przycisku o nazwie `name` (albo zaczynającej się od niej) i trzyma
 /// Enter: pierwsze wciśnięcie i pięć powtórzeń klawiatury.
 pub(super) fn hold_enter(
     ctx: &egui::Context,
@@ -64,8 +64,15 @@ pub(super) fn hold_enter(
         update = output.platform_output.accesskit_update;
     }
     let update = update.unwrap();
-    let mut nodes = update.nodes.iter();
-    let button = nodes.find(|(_, node)| node.label().is_some_and(|label| label.starts_with(name)));
+    let named = |exact: bool| {
+        let mut nodes = update.nodes.iter();
+        nodes.find(|(_, node)| {
+            let label = node.label().unwrap_or_default();
+            let found = label == name || (!exact && label.starts_with(name));
+            found && node.role() == egui::accesskit::Role::Button
+        })
+    };
+    let button = named(true).or_else(|| named(false));
     let focus = egui::accesskit::ActionRequest {
         action: egui::accesskit::Action::Focus,
         target_tree: update.tree_id,

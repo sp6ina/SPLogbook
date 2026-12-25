@@ -7,6 +7,7 @@
 //! `docs/DIGITAL_MODES_CONTRACT.md`.
 
 use crate::core::qso::QsoRecord;
+use crate::digital::js8_link::{Js8Event, Js8Link};
 pub use crate::digital::js8_protocol::{Js8Message, build_qso_from_js8, value_as_u64_hz};
 use crate::digital::js8_protocol::{Js8Query, dial_of, encode_query, int_of};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -27,6 +28,9 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Co ile pytać o częstotliwość: JS8Call nie wysyła klientom TCP wiadomości o jej zmianie.
 const FREQUENCY_POLL: Duration = Duration::from_secs(10);
+
+/// Co ile nowsza wersja jest pytana, czy nadaje.
+const PTT_POLL: Duration = Duration::from_secs(2);
 
 /// Przerwa po „Connections Full”: miejsce zwalnia dopiero inny program albo ustawienie.
 const FULL_RETRY: Duration = Duration::from_secs(30);
@@ -93,6 +97,8 @@ fn retry_after(failures: u32, problem: Option<Js8Problem>) -> Duration {
 pub struct Js8CallClient {
     host: String,
     port: u16,
+    /// Droga poleceń i zdarzeń; zabiera ją pierwszy uruchomiony nasłuch.
+    link: std::cell::Cell<Option<Js8Link>>,
 }
 
 /// Uchwyt do zarządzania cyklem życia workera nasłuchującego JS8Call
@@ -150,7 +156,15 @@ impl Js8CallClient {
         Self {
             host: host.into(),
             port,
+            link: std::cell::Cell::new(None),
         }
+    }
+
+    /// Dodaje polecenia operatora i zdarzenia do okna JS8Call.
+    #[must_use]
+    pub fn with_link(self, link: Js8Link) -> Self {
+        self.link.set(Some(link));
+        self
     }
 
     /// Łączy się z JS8Call i odbiera wiadomości w osobnym wątku: stan przez `state_sender`,
@@ -191,6 +205,7 @@ impl Js8CallClient {
             qso_sender,
             shutdown,
             active_socket,
+            link: self.link.take(),
         };
         std::thread::spawn(move || {
             worker.run();
@@ -216,6 +231,7 @@ struct Js8Worker {
     qso_sender: std::sync::mpsc::Sender<QsoRecord>,
     shutdown: Arc<AtomicBool>,
     active_socket: ActiveSocket,
+    link: Option<Js8Link>,
 }
 
 /// Aplikacja zamknęła kanał albo zatrzymuje wątek: koniec pracy.
@@ -224,6 +240,19 @@ struct Stopped;
 impl Js8Worker {
     fn stopping(&self) -> bool {
         self.shutdown.load(Ordering::Relaxed)
+    }
+
+    /// Bez połączenia polecenia operatora nie czekają na lepszą chwilę.
+    fn drop_orders(&self) {
+        if let Some(link) = &self.link {
+            link.drop_orders();
+        }
+    }
+
+    fn tell(&self, event: Js8Event) {
+        if let Some(link) = &self.link {
+            link.tell(event);
+        }
     }
 
     fn send(&self, state: &Js8CallState) -> Result<(), Stopped> {
@@ -248,6 +277,7 @@ impl Js8Worker {
                 if self.stopping() {
                     return;
                 }
+                self.drop_orders();
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
@@ -307,7 +337,10 @@ impl Js8Worker {
             ..Js8CallState::default()
         };
         self.send(state)?;
-        let result = self.exchange(stream, writer, state);
+        self.drop_orders();
+        self.tell(Js8Event::Connected);
+        let result = self.exchange(stream, writer, state, address.ip().is_loopback());
+        self.tell(Js8Event::Disconnected);
         self.active_socket
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -325,10 +358,12 @@ impl Js8Worker {
         stream: TcpStream,
         mut writer: TcpStream,
         state: &mut Js8CallState,
+        local: bool,
     ) -> Result<bool, Stopped> {
         const MAX_LINE_LEN: usize = 64 * 1024;
         let mut reader = BufReader::new(stream);
         let mut queries = Js8Queries::new(jiff::Timestamp::now().as_millisecond());
+        queries.linked = self.link.is_some();
         let mut got_data = false;
         // Bufor jest czyszczony dopiero po pełnej linii: część ramki odebrana przed upływem
         // limitu czasu odczytu zostaje i jest uzupełniana kolejnym odczytem (audyt MED-07).
@@ -338,7 +373,13 @@ impl Js8Worker {
         let mut listened = false;
         while !self.stopping() {
             if std::mem::replace(&mut listened, true) {
-                for line in queries.due(Instant::now()) {
+                let link = self.link.as_ref();
+                let alive = link
+                    .is_none_or(|link| link.write_orders(&mut writer, local, || queries.take_id()));
+                if !alive {
+                    return Ok(got_data);
+                }
+                for line in queries.due(Instant::now(), state.version.is_some()) {
                     if writer.write_all(line.as_bytes()).is_err() {
                         return Ok(got_data);
                     }
@@ -370,6 +411,9 @@ impl Js8Worker {
                 continue;
             };
             queries.answered(&message);
+            if let Some(link) = &self.link {
+                link.received(&message, jiff::Timestamp::now().as_second());
+            }
             match process_message(
                 &message,
                 state,
@@ -391,6 +435,11 @@ struct Js8Queries {
     started: Option<Instant>,
     waiting: Vec<i64>,
     next_frequency: Option<Instant>,
+    /// Okno JS8Call czeka na zdarzenia.
+    linked: bool,
+    /// Następne pytanie nowszej wersji o ustawienia i o nadawanie.
+    next_config: Option<Instant>,
+    next_ptt: Option<Instant>,
 }
 
 impl Js8Queries {
@@ -400,29 +449,54 @@ impl Js8Queries {
             started: None,
             waiting: Vec::new(),
             next_frequency: None,
+            linked: false,
+            next_config: None,
+            next_ptt: None,
         }
     }
 
-    fn encode(&mut self, query: Js8Query) -> (i64, String) {
+    fn take_id(&mut self) -> i64 {
         let id = self.next_id;
         self.next_id += 1;
+        id
+    }
+
+    fn encode(&mut self, query: Js8Query) -> (i64, String) {
+        let id = self.take_id();
         (id, encode_query(query, id))
     }
 
     /// Linie do wysłania teraz.
-    fn due(&mut self, now: Instant) -> Vec<String> {
+    /// `modern`: JS8Call podał wersję, więc zna też pytania API 3.0.
+    fn due(&mut self, now: Instant, modern: bool) -> Vec<String> {
         if self.started.is_none() {
             self.started = Some(now);
             self.next_frequency = Some(now + FREQUENCY_POLL);
             let queries = Js8Query::AFTER_CONNECT.map(|query| self.encode(query));
             self.waiting = queries.iter().map(|(id, _)| *id).collect();
-            return queries.into_iter().map(|(_, line)| line).collect();
+            let mut lines: Vec<String> = queries.into_iter().map(|(_, line)| line).collect();
+            if self.linked {
+                lines.push(self.encode(Js8Query::Info).1);
+                lines.push(self.encode(Js8Query::Status).1);
+            }
+            return lines;
         }
+        let mut lines = Vec::new();
         if self.next_frequency.is_some_and(|at| now >= at) {
             self.next_frequency = Some(now + FREQUENCY_POLL);
-            return vec![self.encode(Js8Query::Frequency).1];
+            lines.push(self.encode(Js8Query::Frequency).1);
         }
-        Vec::new()
+        if self.linked && modern {
+            if self.next_config.is_none_or(|at| now >= at) {
+                self.next_config = Some(now + FREQUENCY_POLL);
+                lines.push(self.encode(Js8Query::Config).1);
+            }
+            if self.next_ptt.is_none_or(|at| now >= at) {
+                self.next_ptt = Some(now + PTT_POLL);
+                lines.push(self.encode(Js8Query::Ptt).1);
+            }
+        }
+        lines
     }
 
     fn answered(&mut self, message: &Js8Message) {
@@ -508,6 +582,8 @@ fn process_message(
                 .or_else(|| msg.value.as_str().map(|v| v.trim().to_string()));
             state.version = version.filter(|v| !v.is_empty());
         }
+        // Odpowiedź na `STATION.GET_STATUS` to tekst operatora, a nie częstotliwość.
+        "STATION.STATUS" if msg.param("DIAL").or_else(|| msg.param("FREQ")).is_none() => {}
         "DIAL.FREQ" | "RIG.FREQ" | "STATION.STATUS" => {
             if let Some(dial) = dial_of(msg) {
                 state.dial_freq_hz = dial;

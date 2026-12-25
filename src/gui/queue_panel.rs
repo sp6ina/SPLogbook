@@ -7,6 +7,7 @@ use crate::core::i18n::{Language, Msg, key, tr};
 use crate::digital::call_queue::Readiness;
 use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
+use crate::gui::callers_panel::{EARLIER, LATER};
 use crate::gui::state::call_queue::{Confirm, QueueRow};
 use crate::gui::theme::ThemeExt;
 use eframe::egui;
@@ -237,13 +238,13 @@ fn row_buttons(
         }
         for (sign, text, enabled, chosen) in [
             (
-                "▲",
+                EARLIER,
                 key::QUEUE_EARLIER,
                 !by_need,
                 Action::Move(row.number, false),
             ),
             (
-                "▼",
+                LATER,
                 key::QUEUE_LATER,
                 !by_need,
                 Action::Move(row.number, true),

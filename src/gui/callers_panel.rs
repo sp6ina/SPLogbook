@@ -15,10 +15,38 @@ use crate::gui::app::SpLogApp;
 use crate::gui::cluster_panel::SpotCells;
 use crate::gui::contest_spot_view::status_lines;
 use crate::gui::solar_panel::age_text;
-use crate::gui::state::callers::{CallerRow, CallersState};
+use crate::gui::state::callers::{CallerRow, CallersState, Place};
 use crate::gui::state::spot_mark::SpotMark;
 use crate::gui::theme::ThemeExt;
 use eframe::egui;
+
+/// Strzałki z wbudowanych czcionek: wcześniej na liście albo sortowanie rosnąco.
+pub(crate) const EARLIER: &str = "⏶";
+/// Później na liście albo sortowanie malejąco.
+pub(crate) const LATER: &str = "⏷";
+
+/// Zaczyna nowy wiersz zawijanego paska, gdy lista wyboru z podpisem nie mieści się w bieżącym:
+/// `ComboBox` sam się nie zawija i wychodzi poza okno.
+pub(crate) fn fit_choice(ui: &mut egui::Ui, label: &str, selected: &str) {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let width = |text: &str| {
+        let (text, font) = (text.to_string(), font.clone());
+        ui.fonts_mut(|fonts| fonts.layout_no_wrap(text, font, egui::Color32::PLACEHOLDER))
+            .size()
+            .x
+    };
+    let spacing = ui.spacing();
+    let text = if label.is_empty() {
+        0.0
+    } else {
+        width(label) + spacing.item_spacing.x
+    };
+    let icon = spacing.icon_spacing + spacing.icon_width + 2.0 * spacing.button_padding.x;
+    let needed = text + (width(selected) + icon).max(spacing.combo_width);
+    if ui.available_size_before_wrap().x < needed {
+        ui.end_row();
+    }
+}
 
 /// Komórki wiersza: przyciski i kolumny.
 const CELLS: usize = CallerColumn::ALL.len() + 1;
@@ -99,6 +127,16 @@ pub(crate) fn doing_text(row: &CallerRow, lang: Language) -> String {
     }
 }
 
+/// Odległość i azymut; przybliżone, gdy stacja nie podała lokatora.
+pub(crate) fn place_text(app: &SpLogApp, place: Place, lang: Language) -> String {
+    let distance = distance_text(place.km, &app.config.distance_unit);
+    about(
+        &format!("{distance}, {:.0}°", place.azimuth),
+        place.exact,
+        lang,
+    )
+}
+
 /// Wiek z sekundami, bo okres FT8 to ćwierć minuty.
 pub(crate) fn short_age(secs: i64) -> String {
     match secs.max(0) {
@@ -121,6 +159,7 @@ fn choice<T: Clone + PartialEq>(
         .iter()
         .find(|(value, _)| Some(value) == chosen.as_ref())
         .map_or(all, |(_, name)| name.as_str());
+    fit_choice(ui, label, selected);
     ui.label(label);
     let combo = egui::ComboBox::from_id_salt(label)
         .selected_text(selected)
@@ -201,8 +240,13 @@ fn render_settings(ui: &mut egui::Ui, settings: &mut CallerSettings, now: i64, l
         let name = column_name(column, lang);
         ui.horizontal(|ui| {
             for (later, sign, label, enabled) in [
-                (false, "▲", key::CALLERS_COLUMN_EARLIER, index > 0),
-                (true, "▼", key::CALLERS_COLUMN_LATER, index + 1 < all.len()),
+                (false, EARLIER, key::CALLERS_COLUMN_EARLIER, index > 0),
+                (
+                    true,
+                    LATER,
+                    key::CALLERS_COLUMN_LATER,
+                    index + 1 < all.len(),
+                ),
             ] {
                 let button = ui.add_enabled(enabled, egui::Button::new(sign).small());
                 let label = tr(label, lang);
@@ -472,11 +516,11 @@ fn header(
     let name = column_name(column, lang);
     let sorted = (settings.sort == column).then_some(settings.descending);
     let arrow = match sorted {
-        Some(false) => " ▲",
-        Some(true) => " ▼",
+        Some(false) => EARLIER,
+        Some(true) => LATER,
         None => "",
     };
-    let text = egui::RichText::new(format!("{name}{arrow}")).strong();
+    let text = egui::RichText::new(format!("{name} {arrow}").trim_end()).strong();
     let button = ui
         .add(egui::Button::new(text).frame(false))
         .on_hover_text(tr(key::CALLERS_SORT_HINT, lang));

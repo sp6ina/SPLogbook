@@ -359,6 +359,7 @@ fn render_conditions(
             (SpotSource::Sota, key::ALERTS_SOURCE_SOTA),
             (SpotSource::Wwff, key::ALERTS_SOURCE_WWFF),
             (SpotSource::Wsjtx, key::ALERTS_SOURCE_WSJTX),
+            (SpotSource::Js8Call, key::ALERTS_SOURCE_JS8CALL),
         ]
         .map(|(source, name)| (source, tr(name, lang).to_string()));
         options(ui, Condition::Sources, &mut when.sources, sources, lang);

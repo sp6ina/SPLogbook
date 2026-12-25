@@ -153,16 +153,15 @@ impl Condition {
     }
 
     /// Czy spot spełnia warunek; nieustawiony jest zawsze spełniony. Wyjątek to źródło: bez
-    /// wyboru nie wystarczy dekod WSJT-X ani własny spot operatora.
+    /// wyboru nie wystarczy stacja z WSJT-X albo JS8Call ani własny spot operatora.
     #[must_use]
     pub fn check(self, when: &AlertConditions, spot: &AlertFacts<'_>) -> bool {
         // „Stacja woła mnie” wie tylko dekod, więc taka reguła przyjmuje go bez wyboru źródła.
         if self == Self::Sources && when.sources.is_empty() && !when.calls_me {
-            let automatic = [SpotSource::Wsjtx, SpotSource::Local];
             return spot
                 .sources
                 .iter()
-                .any(|source| !automatic.contains(&source));
+                .any(|source| !source.is_own_receiver() && source != SpotSource::Local);
         }
         if !self.is_set(when) {
             return true;

@@ -15237,6 +15237,8 @@ mod fldigi;
 mod hearing;
 #[path = "app_hearing_map_tests.rs"]
 mod hearing_map;
+#[path = "app_js8_tests.rs"]
+mod js8;
 #[path = "app_large_delete_tests.rs"]
 mod large_delete;
 #[path = "app_log_grid_tests.rs"]

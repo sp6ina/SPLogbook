@@ -367,7 +367,8 @@ impl SpLogApp {
         let client = crate::digital::js8call::Js8CallClient::new(
             self.digital.js8call_host.clone(),
             self.digital.js8call_port,
-        );
+        )
+        .with_link(self.new_js8_link());
         self.digital.js8call_listener = Some(client.start_managed_listener(state_tx, qso_tx));
         self.digital.js8call_state_rx = Some(state_rx);
         self.digital.js8call_qso_rx = Some(qso_rx);
@@ -384,6 +385,7 @@ impl SpLogApp {
         if let Some(mut listener) = self.digital.js8call_listener.take() {
             listener.stop();
         }
+        self.digital.js8.disconnect();
         self.digital.js8call_state_rx = None;
         self.digital.js8call_qso_rx = None;
         self.digital.js8call_state = crate::digital::js8call::Js8CallState::default();

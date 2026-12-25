@@ -134,14 +134,14 @@ impl SpLogApp {
         let mut source = spot.origin.source;
         let call = skimmer_base_call(&spot.spotter).to_ascii_uppercase();
         // Własny spot, który wrócił z klastra, nie jest wiadomością.
-        if source != SpotSource::Wsjtx && self.is_own_call(&call) {
+        if !source.is_own_receiver() && self.is_own_call(&call) {
             source = SpotSource::Local;
         }
         let rbn = spot.rbn.as_deref();
         Report {
             source,
             by: Reporter {
-                continent: (source != SpotSource::Wsjtx)
+                continent: (!source.is_own_receiver())
                     .then(|| self.continent_of(&call))
                     .flatten(),
                 skimmer_km: rbn
@@ -173,7 +173,7 @@ impl SpLogApp {
         let known_by = |condition: Condition| uses(condition) || uses(Condition::OwnCall);
         if known_by(Condition::SpotterContinents) || known_by(Condition::SkimmerDistance) {
             // Podpis wpisu z samych dekodów to nazwa programu, a nie znak.
-            let signed = spot.origin.human.is_some() || spot.origin.source != SpotSource::Wsjtx;
+            let signed = spot.origin.human.is_some() || !spot.origin.source.is_own_receiver();
             let signed = signed.then(|| skimmer_base_call(&spot.spotter).to_ascii_uppercase());
             reporters.extend(signed.map(|call| Reporter {
                 continent: self.continent_of(&call),

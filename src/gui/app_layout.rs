@@ -9,7 +9,7 @@ use crate::gui::theme::ThemeExt;
 impl SpLogApp {
     /// Kolejność paneli (identyfikatorów kafelków) używana przy budowaniu
     /// układu dokowania oraz przy synchronizacji widoczności.
-    pub fn all_tile_ids() -> [&'static str; 16] {
+    pub fn all_tile_ids() -> [&'static str; 17] {
         crate::gui::state::DockWorkspace::all_tile_ids()
     }
 
@@ -233,6 +233,13 @@ impl SpLogApp {
             Tile::Waterfall => icons::SIGNAL_UP.label(tr(key::VIEW_PANEL_WATERFALL, lang)),
             Tile::Contest => icons::MEDAL.label(tr(key::CONTEST_WINDOW_TITLE, lang)),
             Tile::Wsjtx => icons::SIGNAL_DOWN.label(tr(key::WSJTX_WINDOW_TITLE, lang)),
+            Tile::Js8Call => {
+                let title = icons::SIGNAL_DOWN.label(tr(key::JS8_WINDOW_TITLE, lang));
+                match self.digital.js8.inbox.unread() {
+                    0 => title,
+                    unread => format!("{title} ({unread})"),
+                }
+            }
             Tile::CwMacros => icons::CW_KEYER.label(tr(key::CW_MACROS_TITLE, lang)),
             Tile::Statistics => icons::STATS.label(tr(key::STATS_WINDOW_TITLE, lang)),
             Tile::Awards => icons::AWARDS.label(tr(key::AWARDS_MATRIX_TITLE, lang)),
@@ -395,6 +402,7 @@ impl SpLogApp {
                 let body: fn(&mut Self, &mut egui::Ui) = match Tile::from_id(module) {
                     Some(Tile::Contest) => crate::gui::contest::render_contest_body,
                     Some(Tile::Wsjtx) => crate::gui::wsjtx_window::render_wsjtx_body,
+                    Some(Tile::Js8Call) => crate::gui::js8_panel::render_js8_body,
                     Some(Tile::CwMacros) => crate::gui::cw_macros::render_cw_macros_body,
                     Some(Tile::Statistics) => crate::gui::statistics::render_statistics_body,
                     Some(Tile::Awards) => crate::gui::awards_matrix::render_awards_matrix_body,
@@ -613,6 +621,7 @@ impl SpLogApp {
         render_custom_contest_editor(self, ctx);
         render_cw_macros_window(self, ctx);
         crate::gui::wsjtx_window::render_wsjtx_window(self, ctx);
+        crate::gui::js8_panel::render_js8_window(self, ctx);
         crate::gui::spot_alert_window::render_spot_alerts_window(self, ctx);
         crate::gui::calendar_view::render_calendar_window(self, ctx);
         crate::gui::data_sources_view::render_data_sources_window(self, ctx);

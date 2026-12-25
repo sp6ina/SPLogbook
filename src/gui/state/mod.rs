@@ -23,6 +23,7 @@ pub mod fldigi;
 pub mod gui;
 pub mod hearing;
 pub mod history;
+pub mod js8;
 pub mod ledger;
 pub mod log_grid;
 pub mod log_pipeline;

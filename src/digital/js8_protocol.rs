@@ -46,6 +46,14 @@ pub enum Js8Query {
     Frequency,
     /// Tylko nowsza wersja (API 3.0); starsza zostawia zapytanie bez odpowiedzi.
     Version,
+    /// Opis stacji operatora.
+    Info,
+    /// Status operatora.
+    Status,
+    /// Ustawienia: Auto Reply, heartbeat, grupy (tylko nowsza wersja).
+    Config,
+    /// Czy JS8Call nadaje (tylko nowsza wersja).
+    Ptt,
 }
 
 impl Js8Query {
@@ -58,8 +66,106 @@ impl Js8Query {
             Self::Grid => "STATION.GET_GRID",
             Self::Frequency => "RIG.GET_FREQ",
             Self::Version => "STATION.VERSION",
+            Self::Info => "STATION.GET_INFO",
+            Self::Status => "STATION.GET_STATUS",
+            Self::Config => "STATION.GET_CONFIG",
+            Self::Ptt => "RIG.GET_PTT",
         }
     }
+}
+
+/// Polecenia dla JS8Call. Jedno polecenie to jedno działanie operatora.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Js8Command {
+    /// Wypełnia pole nadawania; nadaje operator w JS8Call.
+    SetText(String),
+    /// Pyta o zawartość pola nadawania.
+    ReadText,
+    /// Wiadomość do nadania.
+    Send(String),
+    /// Jeden heartbeat (nowsza wersja).
+    Heartbeat,
+    /// Zatrzymanie nadawania (nowsza wersja).
+    Halt,
+}
+
+impl Js8Command {
+    /// Polecenia, po których JS8Call może włączyć nadawanie.
+    #[must_use]
+    pub const fn transmits(&self) -> bool {
+        matches!(self, Self::Send(_) | Self::Heartbeat)
+    }
+
+    const fn message_type(&self) -> &'static str {
+        match self {
+            Self::SetText(_) => "TX.SET_TEXT",
+            Self::ReadText => "TX.GET_TEXT",
+            Self::Send(_) => "TX.SEND_MESSAGE",
+            Self::Heartbeat => "STATION.SEND_HB",
+            Self::Halt => "RIG.TX_HALT",
+        }
+    }
+}
+
+/// Wiadomość do nadania; wolno ją zbudować tylko z kliknięcia operatora.
+#[must_use]
+pub const fn order_message(text: String) -> Js8Command {
+    Js8Command::Send(text)
+}
+
+/// Jeden heartbeat; wolno go zbudować tylko z kliknięcia operatora.
+#[must_use]
+pub const fn order_heartbeat() -> Js8Command {
+    Js8Command::Heartbeat
+}
+
+/// Linia JSON polecenia zakończona `\n`.
+pub fn encode_command(command: &Js8Command, id: i64) -> String {
+    let value = match command {
+        Js8Command::SetText(text) | Js8Command::Send(text) => text.as_str(),
+        Js8Command::ReadText | Js8Command::Heartbeat | Js8Command::Halt => "",
+    };
+    let line = serde_json::json!({
+        "type": command.message_type(),
+        "value": value,
+        "params": { "_ID": id },
+    });
+    format!("{line}\n")
+}
+
+/// Ustawienia, które podaje nowsza wersja JS8Call (`STATION.CONFIG`). `None`: nie podano.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Js8Config {
+    pub auto_reply: Option<bool>,
+    /// Heartbeat nadawany co pewien czas.
+    pub heartbeat_repeats: Option<bool>,
+    /// Automatyczne potwierdzanie heartbeatów.
+    pub heartbeat_acks: Option<bool>,
+    pub tx_enabled: Option<bool>,
+    /// Czy przy tej prędkości da się nadać heartbeat.
+    pub can_heartbeat: Option<bool>,
+    pub groups: Vec<String>,
+}
+
+/// Najwięcej grup przyjętych z JS8Call.
+const MAX_GROUPS: usize = 50;
+
+/// Ustawienia z wiadomości `STATION.CONFIG`.
+pub fn config_of(message: &Js8Message) -> Option<Js8Config> {
+    if message.msg_type != "STATION.CONFIG" {
+        return None;
+    }
+    let flag = |name| message.param(name).and_then(Value::as_bool);
+    let groups = message.param("MY_GROUPS").and_then(Value::as_array);
+    let groups = groups.into_iter().flatten().filter_map(Value::as_str);
+    Some(Js8Config {
+        auto_reply: flag("AUTO_REPLY"),
+        heartbeat_repeats: flag("HB_TIMER_ACTIVE"),
+        heartbeat_acks: flag("HBACK"),
+        tx_enabled: flag("TX_ENABLED"),
+        can_heartbeat: flag("CAN_HB"),
+        groups: groups.take(MAX_GROUPS).map(str::to_string).collect(),
+    })
 }
 
 /// Linia JSON zapytania zakończona `\n`.

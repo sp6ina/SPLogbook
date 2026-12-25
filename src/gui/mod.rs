@@ -38,6 +38,7 @@ pub mod history_window;
 pub mod icons;
 pub mod iota_browser;
 pub mod journal_manager;
+pub mod js8_panel;
 pub mod log_grid;
 pub mod logbook_table;
 pub mod map_card;

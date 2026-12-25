@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License GPLv3">
   <img src="https://img.shields.io/badge/Platform-Windows_%7C_GNU%2FLinux-blue.svg" alt="Platform">
   <a href="https://github.com/sp6ina/SPLogbook/actions"><img src="https://github.com/sp6ina/SPLogbook/actions/workflows/build-and-release.yml/badge.svg" alt="Build and Release"></a>
-  <img src="https://img.shields.io/badge/Tests-5576%2F5576_Passed-brightgreen.svg" alt="Tests">
+  <img src="https://img.shields.io/badge/Tests-5735%2F5735_Passed-brightgreen.svg" alt="Tests">
   <img src="https://img.shields.io/badge/i18n-7_Languages-cyan.svg" alt="7 languages">
 </p>
 
@@ -104,9 +104,9 @@ contests, award tracking, and optional online QSL services live in one dockable 
 
 - **Digital mode bridges:** Bidirectional WSJT-X / JTDX UDP (unicast or multicast, worked-before
   decodes, CQ reply, callsign highlighting) and N1MM Logger+ UDP broadcast are fully wired in
-  the GUI and runtime. JS8Call TCP API and fldigi XML-RPC provide protocol client/parser layers,
-  connection testing, and wizard configuration (background network polling is planned after
-  `1.4.0`).
+  the GUI and runtime, with a rated station list, a list of stations to call and locator squares on
+  the maps. JS8Call has its own window (heard stations, messages, sending only with consent), and
+  FLDigi gives its state, the entry fields and the contacts it logs (receive only).
 - **DX cluster and band plans:** Telnet DX cluster with de-duplication, ATNO / new-band /
   new-mode / new-slot / unconfirmed badges, split parsing, SDR panorama spots (TCI, SmartSDR),
   optional POTA activator spots, and a multi-band IARU Region 1/2/3 band plan editor driving the
@@ -432,9 +432,9 @@ cargo audit --deny warnings --no-yanked
 Canonical measured baseline (see [`docs/VERIFICATION_BASELINE.md`](docs/VERIFICATION_BASELINE.md)
 for per-suite details and measurement dates):
 
-- **Total Registered Tests**: 5587
-- **Total Executed Tests**: 5576
-- **Total Passed Tests**: 5576
+- **Total Registered Tests**: 5746
+- **Total Executed Tests**: 5735
+- **Total Passed Tests**: 5735
 - **Total Failed Tests**: 0
 - **Total Ignored Tests**: 11 (10 `#[ignore = "hardware-in-the-loop"]` in `tests/cat_native_7.rs` + 1 manual symbolizer helper in `src/core/crash_report.rs`)
 - **Total Filtered Tests**: 0 (unfiltered on Linux and in CI)

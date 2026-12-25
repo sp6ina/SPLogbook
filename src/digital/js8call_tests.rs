@@ -221,7 +221,7 @@ fn v160_4a_retries_slow_down_and_a_full_server_waits_longer() {
 fn v160_4a_an_unanswered_query_ends_as_unknown() {
     let start = Instant::now();
     let mut queries = Js8Queries::new(1000);
-    let lines = queries.due(start);
+    let lines = queries.due(start, false);
     let asked: Vec<Js8Message> = lines
         .iter()
         .map(|l| serde_json::from_str(l).unwrap())
@@ -237,7 +237,7 @@ fn v160_4a_an_unanswered_query_ends_as_unknown() {
         ]
     );
     assert!(lines.iter().all(|line| line.ends_with('\n')));
-    assert!(queries.due(start).is_empty(), "asked once");
+    assert!(queries.due(start, false).is_empty(), "asked once");
     for (id, answer) in [
         (1000, json!(1000)),
         (1001, json!("1001")),
@@ -249,7 +249,7 @@ fn v160_4a_an_unanswered_query_ends_as_unknown() {
     }
     assert!(queries.waiting(start), "the version has no answer yet");
     assert!(!queries.waiting(start + ANSWER_TIMEOUT));
-    let again = queries.due(start + FREQUENCY_POLL);
+    let again = queries.due(start + FREQUENCY_POLL, false);
     assert_eq!(again.len(), 1, "the frequency is asked again");
     assert!(again[0].contains("RIG.GET_FREQ"));
 }

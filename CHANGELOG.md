@@ -37,6 +37,15 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 - FLDigi: optional reading of its state once a second (frequency, mode, receiving or transmitting) and
   "Copy from FLDigi to the entry form". Fields already filled in are asked about one by one, and a
   report that FLDigi does not have is never invented. The program never makes FLDigi transmit.
+- JS8Call window: the state of the connection, the stations heard with their rating, country, distance
+  and azimuth, and the messages to you, to your groups and the others. Unread messages to you are
+  counted, and a sound can announce them. Nothing is written to the disk.
+- JS8Call: "Put into JS8Call" fills its transmit box, and the program checks what is really there.
+  "Send" and "Send a heartbeat" work only after consent in the settings (off by default) and only with
+  JS8Call on the same computer: one click is one command, with the exact text shown before. When the
+  connection breaks, the program says that it is not known whether the message was sent and does not
+  repeat it. "Stop transmitting" works from API 3.0 of JS8Call.
+- JS8Call: stations heard can appear on the spot list (off by default) and in spot alert rules.
 - eQSL AG: the list of stations with Authenticity Guaranteed is downloaded together with the other
   reference files, only on a click. It is shown and filtered in the station list, the cluster, the band
   map and the contest window, and can be a condition of a spot alert rule.

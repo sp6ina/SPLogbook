@@ -42,6 +42,8 @@ pub const MAX_SPOTS_HARD: usize = 5000;
 pub const MAX_LOCAL_SPOTS: usize = 100;
 /// Limit spotów z dekodów WSJT-X / JTDX.
 pub const MAX_WSJTX_SPOTS: usize = 300;
+/// Limit spotów stacji słyszanych przez JS8Call.
+pub const MAX_JS8_SPOTS: usize = 300;
 /// Limit spotów RBN, których nie zgłosił też człowiek. Po scaleniu to jeden wpis na stację
 /// i pasmo, a tyle różnych stacji naraz słychać tylko w dużych zawodach.
 pub const MAX_RBN_SPOTS: usize = 1000;
@@ -94,19 +96,22 @@ pub enum SpotSource {
     Wwff,
     /// Dekody WSJT-X / JTDX (stacje wołające CQ).
     Wsjtx,
+    /// Stacje słyszane przez JS8Call.
+    Js8Call,
     /// Spot operatora wysłany do klastra albo spot z wtyczki.
     Local,
 }
 
 impl SpotSource {
     /// Wszystkie źródła w stałej kolejności.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Telnet,
         Self::Rbn,
         Self::Pota,
         Self::Sota,
         Self::Wwff,
         Self::Wsjtx,
+        Self::Js8Call,
         Self::Local,
     ];
 
@@ -119,8 +124,14 @@ impl SpotSource {
             Self::Sota => "sota",
             Self::Wwff => "wwff",
             Self::Wsjtx => "wsjtx",
+            Self::Js8Call => "js8call",
             Self::Local => "local",
         }
+    }
+
+    /// Stację odebrał program na tym stanowisku, a nie zgłosił ktoś inny.
+    pub const fn is_own_receiver(self) -> bool {
+        matches!(self, Self::Wsjtx | Self::Js8Call)
     }
 
     const fn bit(self) -> u8 {
@@ -132,6 +143,7 @@ impl SpotSource {
         match self {
             Self::Local => MAX_LOCAL_SPOTS,
             Self::Wsjtx => MAX_WSJTX_SPOTS,
+            Self::Js8Call => MAX_JS8_SPOTS,
             Self::Rbn => MAX_RBN_SPOTS,
             Self::Telnet | Self::Pota | Self::Sota | Self::Wwff => MAX_SPOTS_HARD,
         }
@@ -1627,7 +1639,7 @@ mod tests {
         };
         let mut version = list.version();
         for n in 0..20_000_i64 {
-            let source = SpotSource::ALL[(next() % 7) as usize];
+            let source = SpotSource::ALL[(next() % 8) as usize];
             let call = format!("EA{}Z", next() % 900);
             let khz =
                 [3_510.0, 7_025.0, 14_025.0, 21_025.0][(next() % 4) as usize] + (next() % 5) as f64;

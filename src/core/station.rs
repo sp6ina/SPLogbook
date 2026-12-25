@@ -773,6 +773,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub callers: crate::digital::callers_view::CallerSettings,
 
+    /// `v1.6.0` `4A`: okno JS8Call; nadawanie domyślnie wyłączone.
+    #[serde(default)]
+    pub js8: crate::digital::js8_settings::Js8Settings,
+
     #[serde(default)]
     pub cluster_spots: ClusterSpotSettings,
 
@@ -950,6 +954,7 @@ impl std::fmt::Debug for AppConfig {
             .field("station_sets", &self.station_sets)
             .field("disabled_plugins", &self.disabled_plugins)
             .field("wsjtx", &self.wsjtx)
+            .field("js8", &self.js8)
             .field("callers", &self.callers)
             .field("cluster_spots", &self.cluster_spots)
             .field("bandplan", &self.bandplan.is_some())
@@ -2336,6 +2341,7 @@ impl Default for AppConfig {
             disabled_plugins: Vec::new(),
             wsjtx: crate::digital::wsjtx::WsjtxSettings::default(),
             callers: crate::digital::callers_view::CallerSettings::default(),
+            js8: crate::digital::js8_settings::Js8Settings::default(),
             cluster_spots: ClusterSpotSettings::default(),
             bandplan: None,
             theme_custom: ThemeCustomization::default(),

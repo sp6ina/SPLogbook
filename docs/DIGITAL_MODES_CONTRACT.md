@@ -64,6 +64,30 @@ The older names `QSO_DATE`, `TIME_ON`, `RST_SENT`, `RST_RCVD` and `SNR`, which e
 SPLogbook read, are still accepted. Without any time the moment of receipt is used, because the
 message is sent at the moment of saving.
 
+### 1.4 Window: messages and stations
+
+* Messages come from `RX.DIRECTED`, which JS8Call has already put together. The older version repeats
+  the header `FROM: TO CMD` in `TEXT`, the newer one gives the body only; both give the same message.
+  `♢` marks the received end. A heartbeat updates the station and is not a message.
+* At most 300 messages and 300 stations are kept in memory; the oldest leaves first. Nothing is saved.
+* At most 1000 events wait for the window. More are dropped with an entry in the program log.
+* Spots of the stations heard (off by default) are automatic reports with the frequency from the message.
+
+### 1.5 Commands
+
+| Command | In the source | SPLogbook |
+|---|---|---|
+| `TX.SET_TEXT` | ignored without a word when a message is queued; `TX.TEXT` answers with what the box really holds | compares the answer with the text and says what is in the box |
+| `TX.SEND_MESSAGE` | queued, no answer. JS8Call transmits by itself only with Auto Reply on or for heartbeats, acknowledgements and high priority; otherwise the text waits in the box | needs consent and a loopback address; asks `TX.GET_TEXT` once after 2 s and says whether the text waits, was queued or transmitting has started |
+| `STATION.SEND_HB` | API 3.0, one heartbeat at once | only when `STATION.CONFIG` reports `CAN_HB`; one per click |
+| `RIG.TX_HALT` | API 3.0 | always allowed; the older version gets no command and the operator is told to stop in JS8Call |
+| `STATION.GET_CONFIG`, `RIG.GET_PTT` | API 3.0 | read every 10 s and 2 s; Auto Reply and the repeated heartbeat are shown and never changed |
+
+* A command that cannot be written at once is lost with a clear result. Nothing waits for a new
+  connection and nothing is repeated. When the connection breaks after writing, the result is "not
+  known whether it was sent".
+* The alphabet is A–Z, 0–9, space and `. - + ? ! " /`. Other characters are shown before sending.
+
 ---
 
 ## 2. WSJT-X and JTDX

@@ -2464,6 +2464,11 @@ const TRANSMIT_CALLS: &[(&str, &[&str])] = &[
             "src/gui/queue_panel.rs::render",
         ],
     ),
+    // JS8Call: wiadomość i heartbeat, tylko z przycisków okna.
+    ("order_message", &["src/gui/app_js8.rs::send_js8"]),
+    ("send_js8", &["src/gui/js8_panel.rs::render_js8_body"]),
+    ("order_heartbeat", &["src/gui/app_js8.rs::heartbeat_js8"]),
+    ("heartbeat_js8", &["src/gui/js8_panel.rs::render_js8_body"]),
     // Skrót i paleta (`run_action`).
     (
         "call_from_queue",
@@ -2504,15 +2509,63 @@ fn v160_4a_transmit_commands_have_named_call_sites() {
     }
 }
 
+/// Pliki produkcyjne, w których jest `name`: z treścią napisów, bez komentarzy i testów.
+fn files_with(name: &str) -> Vec<String> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let sources = production_sources().into_iter().map(|source| source.path);
+    let has = |path: &String| {
+        let text = std::fs::read_to_string(root.join(path)).unwrap();
+        text.contains(name) && production_code_with_literals(&text).contains(name)
+    };
+    sources.filter(has).collect()
+}
+
+/// Polecenia nadawania JS8Call można zbudować tylko przez funkcje z [`TRANSMIT_CALLS`]: samych
+/// wariantów i nazw z protokołu używa wyłącznie protokół i śledzenie losu polecenia.
+#[test]
+fn v160_4a_js8call_transmit_commands_are_built_only_in_the_protocol() {
+    let protocol = "src/digital/js8_protocol.rs";
+    let action = "src/digital/js8_action.rs";
+    for name in ["Js8Command::Send", "Js8Command::Heartbeat"] {
+        assert_eq!(files_with(name), [action, protocol], "{name}");
+    }
+    for name in ["TX.SEND_MESSAGE", "STATION.SEND_HB"] {
+        assert_eq!(files_with(name), [protocol], "{name}");
+    }
+}
+
+/// REST API, wtyczki, klaster i reguły alertów nie znają dróg do WSJT-X, JTDX, JS8Call i FLDigi.
+#[test]
+fn v160_4a_api_plugins_cluster_and_alerts_cannot_reach_a_digital_program() {
+    let apart = ["src/api/", "src/plugins/", "src/cluster/", "src/core/"];
+    let routes = [
+        "WsjtxOutgoing",
+        "encode_reply",
+        "Js8Command",
+        "js8_link",
+        "FldigiClient",
+    ];
+    for route in routes {
+        let users = files_with(route);
+        assert!(!users.is_empty(), "{route} exists");
+        for user in users {
+            let near = apart.iter().any(|dir| user.starts_with(dir));
+            assert!(!near, "{user} uses {route}");
+        }
+    }
+}
+
 /// FLDigi nie nadaje z tego programu: metod, które nadają, stroją albo dopisują tekst do
 /// nadania, nie ma w kodzie nawet jako nieużywanych nazw.
 #[test]
 fn v160_4a_fldigi_methods_that_transmit_are_not_in_the_program() {
-    let forbidden = ["main.tx", "main.tune", "main.run_macro", "text.add_tx"];
-    for source in production_sources() {
-        for method in forbidden {
-            assert!(!source.code.contains(method), "{}: {method}", source.path);
-        }
+    // Dowód, że skaner widzi nazwy metod w napisach.
+    assert_eq!(
+        files_with("\"main.get_trx_status\""),
+        ["src/digital/fldigi.rs"]
+    );
+    for method in ["main.tx", "main.tune", "main.run_macro", "text.add_tx"] {
+        assert_eq!(files_with(method), [] as [&str; 0], "{method}");
     }
 }
 

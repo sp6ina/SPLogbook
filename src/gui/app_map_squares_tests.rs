@@ -7,7 +7,7 @@ use super::callers::{Station, en, hear, station};
 use super::map::{map_view, texts};
 use super::*;
 use crate::core::awards::views::SlotStatus;
-use crate::core::i18n::{Language, key, tr};
+use crate::core::i18n::{Language, Msg, key, tr};
 use crate::core::station::{MapKind, SquareLayer, WorldMapSettings};
 use crate::core::worked_squares::Square;
 use crate::digital::callers_view::HiddenBy;
@@ -236,4 +236,91 @@ async fn v160_4a_the_square_layer_is_named_for_a_screen_reader() {
             "{combos:?}"
         );
     }
+}
+
+/// Teksty z prostokątami po ustaleniu układu w oknie o podanej szerokości.
+fn laid_out(
+    app: &mut SpLogApp,
+    width: f32,
+    draw: fn(&mut SpLogApp, &mut egui::Ui),
+) -> Vec<(String, egui::Rect)> {
+    let ctx = egui::Context::default();
+    let mut texts = Vec::new();
+    for _ in 0..3 {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 900.0));
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| draw(app, ui));
+        output.textures_delta.clear();
+        texts.clear();
+        for clipped in &output.shapes {
+            collect_text_shapes(&clipped.shape, &mut texts);
+        }
+    }
+    texts
+}
+
+/// Listy wyboru nie zawijają się same: bez pomocy wychodziły poza ekran i nie dało się ich użyć.
+#[tokio::test]
+async fn v160_4a_the_layer_and_filter_choices_fit_a_narrow_view() {
+    let Station { mut app, .. } = heard();
+    app.config.world_map.squares = SquareLayer::Worked;
+    app.config.callers.filter.min_snr = Some(-15);
+    for lang in Language::ALL {
+        app.gui.appearance.language = lang;
+        let time = Msg::new(key::MAP_SQUARES_MINUTES)
+            .arg("n", app.config.world_map.squares_minutes)
+            .text(lang);
+        let layer = tr(key::MAP_SQUARES_LAYER_WORKED, lang);
+        for width in [420.0, 700.0, 1_100.0, 1_600.0] {
+            let texts = laid_out(&mut app, width, map_view);
+            for wanted in [layer, time.as_str(), "20m"] {
+                let place = texts.iter().find(|(text, _)| text == wanted);
+                let (_, rect) = place.unwrap_or_else(|| panic!("{wanted} {lang:?} {width}"));
+                assert!(rect.right() <= width, "{wanted} {lang:?} {width}: {rect:?}");
+            }
+        }
+        for width in [420.0, 700.0] {
+            let filters: fn(&mut SpLogApp, &mut egui::Ui) = |app, ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    crate::gui::callers_panel::render(app, ui);
+                });
+            };
+            let texts = laid_out(&mut app, width, filters);
+            let all = tr(key::HEARING_ALL, lang);
+            let choices = texts.iter().filter(|(text, _)| text == all);
+            let right: Vec<f32> = choices.map(|(_, rect)| rect.right()).collect();
+            assert!(right.len() >= 3, "{lang:?} {width}");
+            assert!(
+                right.iter().all(|x| *x <= width),
+                "{lang:?} {width}: {right:?}"
+            );
+        }
+    }
+}
+
+/// Strzałki i znak kwadratu są we wbudowanych czcionkach, więc widać je bez czcionek systemu.
+#[test]
+fn v160_4a_list_and_map_symbols_have_a_glyph() {
+    let ctx = egui::Context::default();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let drawn = |text: &str| {
+            let font = egui::FontId::proportional(12.0);
+            let galley = ui.fonts_mut(|f| {
+                f.layout_no_wrap(text.to_string(), font, egui::Color32::PLACEHOLDER)
+            });
+            galley.rows[0].glyphs[0].uv_rect
+        };
+        let missing = drawn("\u{E123}");
+        for symbol in [
+            crate::gui::callers_panel::EARLIER,
+            crate::gui::callers_panel::LATER,
+            crate::gui::map_squares::WANTED,
+        ] {
+            assert_ne!(drawn(symbol), missing, "{symbol}");
+        }
+    });
+    output.textures_delta.clear();
 }

@@ -819,6 +819,15 @@ pub(crate) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        label_key: key::JS8_OPEN_WINDOW,
+        group: key::MENU_DIGITAL,
+        action: None,
+        keywords: "js8call js8 messages digital",
+        run: |app| {
+            app.open_tile(crate::gui::state::Tile::Js8Call);
+        },
+    },
+    Command {
         label_key: key::KEYS_OPEN,
         group: key::MENU_HELP,
         action: None,
