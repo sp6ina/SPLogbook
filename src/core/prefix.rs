@@ -267,6 +267,23 @@ impl PrefixMatcher {
         self.rules_version.load(Ordering::Acquire)
     }
 
+    /// Kraje i ich środki z plików krajów, bez podziałów, które nie są osobnym krajem DXCC.
+    #[must_use]
+    pub fn country_places(&self) -> Vec<(String, crate::core::geo::Coordinates)> {
+        let rules = self
+            .rules
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entities = rules.cty.as_ref().map_or(&[][..], |cty| cty.entities());
+        let countries = entities.iter().filter(|entity| !entity.wae_only);
+        countries
+            .map(|entity| {
+                let at = crate::core::geo::Coordinates::new(entity.latitude, entity.longitude);
+                (entity.name.clone(), at)
+            })
+            .collect()
+    }
+
     /// Tworzy pusty silnik dopasowywania prefiksów (np. gdy brak bazy danych)
     pub fn empty() -> Self {
         Self::with_rules(RuleSet::default())
@@ -942,6 +959,24 @@ QB,Beta Isles,902,NA,3,6,20.00,100.00,8.0,QB;
         assert_eq!(ex.len(), 1);
         assert_eq!(ex[0].callsign, "QA1EXACT");
         assert_eq!(ex[0].dxcc, 901);
+    }
+
+    /// Środki krajów do mapy: bez podziałów, które nie są osobnym krajem DXCC.
+    #[test]
+    fn v160_3b_the_centres_of_countries_come_from_the_country_files() {
+        let part = "Alpha Part:  15:  28:  EU:   45.00:   -10.00:    -1.0:  *QC:\n    QC;\n";
+        let dir = tempfile::tempdir().unwrap();
+        write_country_files(dir.path(), &format!("{SYNTH_DAT}{part}"), None);
+        let (m, _) =
+            PrefixMatcher::load_from_country_files(&dir.path().join("cty.dat"), None).unwrap();
+        assert_eq!(m.lookup("QC1A").unwrap().country, "Alpha Part");
+        let at = crate::core::geo::Coordinates::new;
+        let expected = [
+            ("Alpha Land".to_string(), at(50.0, 20.0)),
+            ("Beta Isles".to_string(), at(20.0, -100.0)),
+        ];
+        assert_eq!(m.country_places(), expected);
+        assert_eq!(PrefixMatcher::empty().country_places(), []);
     }
 
     #[test]

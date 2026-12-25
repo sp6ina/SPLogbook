@@ -786,6 +786,9 @@ pub struct AppConfig {
     pub notifications: NotificationSettings,
     /// `v1.6.0` `3A`: źródła danych pobierane w tle.
     pub data_sources: DataSourceSettings,
+    /// Widok mapy świata.
+    #[serde(default)]
+    pub world_map: WorldMapSettings,
 
     /// Reguły i cisza alertów spotów.
     #[serde(default)]
@@ -939,6 +942,7 @@ impl std::fmt::Debug for AppConfig {
             .field("spot_colors", &self.spot_colors)
             .field("notifications", &self.notifications)
             .field("data_sources", &self.data_sources)
+            .field("world_map", &self.world_map)
             .field("spot_alerts", &self.spot_alerts)
             .field("status_bar", &self.status_bar)
             .field("bandmap", &self.bandmap)
@@ -967,6 +971,51 @@ impl Default for NotificationSettings {
             qso_saved_sound: true,
             band_opening: true,
             space_weather: true,
+        }
+    }
+}
+
+/// Widok mapy świata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MapKind {
+    /// Od stacji operatora: kierunek i odległość bez zniekształceń.
+    Azimuthal,
+    /// Mapa prostokątna; także widok nieznany w tej wersji programu.
+    #[default]
+    #[serde(other)]
+    World,
+}
+
+/// Mapa świata: widok i szerokość wiązki anteny.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct WorldMapSettings {
+    pub view: MapKind,
+    pub beamwidth_deg: f32,
+}
+
+impl WorldMapSettings {
+    /// Dozwolone szerokości wiązki w stopniach.
+    pub const BEAM_WIDTHS: std::ops::RangeInclusive<f32> = 5.0..=180.0;
+    const BEAM_WIDTH: f32 = 50.0;
+
+    /// Szerokość wiązki do rysowania, także gdy plik ustawień ma liczbę spoza zakresu.
+    #[must_use]
+    pub fn beam_width(&self) -> f32 {
+        if !self.beamwidth_deg.is_finite() {
+            return Self::BEAM_WIDTH;
+        }
+        let (least, most) = (*Self::BEAM_WIDTHS.start(), *Self::BEAM_WIDTHS.end());
+        self.beamwidth_deg.clamp(least, most)
+    }
+}
+
+impl Default for WorldMapSettings {
+    fn default() -> Self {
+        Self {
+            view: MapKind::World,
+            beamwidth_deg: Self::BEAM_WIDTH,
         }
     }
 }
@@ -2150,6 +2199,7 @@ impl Default for AppConfig {
             spot_colors: SpotColors::default(),
             notifications: NotificationSettings::default(),
             data_sources: DataSourceSettings::default(),
+            world_map: WorldMapSettings::default(),
             spot_alerts: crate::core::spot_alert::SpotAlertSettings::default(),
             status_bar: StatusBarConfig::default(),
             bandmap: crate::core::bandmap_view::BandmapConfig::default(),

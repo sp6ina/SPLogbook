@@ -53,12 +53,19 @@ impl MapView {
 
     /// Linia po powierzchni Ziemi, przerwana na krawędzi mapy.
     pub fn lines(&self, points: &[Coordinates], stroke: egui::Stroke) -> Vec<egui::Shape> {
-        (self.projection.trace(points).into_iter())
-            .map(|line| {
-                let line = line.into_iter().map(|at| self.place(at)).collect();
-                egui::Shape::line(line, stroke)
-            })
-            .collect()
+        self.shown(&self.projection.trace(points), stroke).collect()
+    }
+
+    /// Linie, które są już po projekcji.
+    pub fn shown<'a>(
+        &'a self,
+        lines: &'a [Vec<[f64; 2]>],
+        stroke: egui::Stroke,
+    ) -> impl Iterator<Item = egui::Shape> + 'a {
+        lines.iter().map(move |line| {
+            let line = line.iter().map(|at| self.place(*at)).collect();
+            egui::Shape::line(line, stroke)
+        })
     }
 
     /// Siatka po projekcji; kolor wierzchołka zależy od jego wartości.

@@ -191,6 +191,31 @@ pub(crate) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        label_key: key::CMD_MAP_VIEW,
+        group: key::MENU_SPOTS,
+        action: None,
+        keywords: "world map azimuthal great circle projection",
+        run: |app| {
+            use crate::core::station::MapKind;
+            app.open_tile(crate::gui::state::Tile::WorldMap);
+            app.config.world_map.view = match app.config.world_map.view {
+                MapKind::World => MapKind::Azimuthal,
+                MapKind::Azimuthal => MapKind::World,
+            };
+            app.save_station_config();
+        },
+    },
+    Command {
+        label_key: key::CMD_MAP_CARD,
+        group: key::MENU_SPOTS,
+        action: None,
+        keywords: "world map point locator country bearing distance",
+        run: |app| {
+            app.open_tile(crate::gui::state::Tile::WorldMap);
+            app.open_map_card_from_keyboard();
+        },
+    },
+    Command {
         label_key: key::CMD_WATERFALL,
         group: key::MENU_RADIO,
         action: None,

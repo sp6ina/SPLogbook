@@ -197,6 +197,18 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   background, what it sends, the last successful read, the next query and the last error. One button
   turns off all background queries.
 
+- World map: an **azimuthal view** centred on the station, next to the flat map (switch in the map
+  toolbar and in the Command Palette, remembered). It has land, the locator grid, night and twilight,
+  azimuths every 30° and distance rings in the unit from the settings. Both views have the names of the
+  continents and both paths to the other station: the short one solid, the long one dashed, each with
+  its azimuth and distance.
+- World map: the direction of the antenna from the rotator (a filled triangle) and the direction to the
+  other station (an open circle) are two different marks. The width of the beam is now a setting.
+  Without data from the rotator only the outline of the beam is drawn.
+- World map: a click on an empty place, `Enter` on the map or a Command Palette command shows a card of the
+  point: locator, country (approximate, by the centres from the country files), light, azimuth and
+  distance of both paths, and two buttons that turn the antenna. The click itself turns nothing.
+
 ### Changed
 
 - The propagation panel has data again: NOAA SWPC replaces HamQTH, which was disabled in `1.4.0`. The

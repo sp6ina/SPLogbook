@@ -4,14 +4,19 @@
 use crate::core::geo::{
     Coordinates, calculate_solar_position, distance_text, locator_to_coordinates,
 };
-use crate::core::i18n::{Msg, key, tr};
-use crate::core::map_projection::{Edges, MapProjection, Route, path, sector, sector_outline};
+use crate::core::i18n::{Language, Msg, key, tr};
+use crate::core::map_point::subsolar_point;
+use crate::core::map_projection::{Azimuthal, MapProjection, Route};
+use crate::core::station::{MapKind, WorldMapSettings};
+use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
 use crate::gui::bandmap_spots::spot_tooltip;
 use crate::gui::map_data;
+use crate::gui::map_layers::{self, BeamPlane, MapSurface, NightPlane, Pointer, RoutePlane};
 use crate::gui::map_view::MapView;
 use crate::gui::spot_status::legend;
-use crate::gui::theme::{ColorExt, ThemeExt, undock_button};
+use crate::gui::state::world_map::{MapBaseKey, QsoMarker};
+use crate::gui::theme::{ColorExt, Palette, ThemeExt, undock_button};
 use eframe::egui;
 
 // Kontury lądów: Natural Earth 110m Land (Public Domain), patrz `map_data`.
@@ -138,19 +143,22 @@ fn push_dot(mesh: &mut egui::epaint::Mesh, center: egui::Pos2, radius: f32, colo
     }
 }
 
-/// Azymut wiązki/kompasu: z rotatora, gdy jest aktywny (podłączony, w ruchu lub z wysłaną
-/// komendą), w przeciwnym razie kierunek na korespondenta; bez żadnego źródła — `None`
+/// Kierunek anteny z rotora, gdy jest znany: rotor podłączony, w ruchu albo z wykonanym
+/// poleceniem. Bez rotora program nie zna kierunku anteny.
+#[must_use]
+pub fn antenna_azimuth(rotor: &crate::cat::rotor::RotorState) -> Option<f32> {
+    let known = rotor.connected || rotor.moving || rotor.azimuth_deg != 0.0;
+    known.then_some(rotor.azimuth_deg)
+}
+
+/// Azymut wiązki: z rotora, a bez niego kierunek na korespondenta; bez żadnego źródła `None`
 /// (żadnego mylącego „0°” na stacji domowej).
 #[must_use]
 pub fn beam_azimuth(
     rotor: &crate::cat::rotor::RotorState,
     dx_bearing_deg: Option<f32>,
 ) -> Option<f32> {
-    if rotor.connected || rotor.moving || rotor.azimuth_deg != 0.0 {
-        Some(rotor.azimuth_deg)
-    } else {
-        dx_bearing_deg.filter(|b| b.is_finite() && *b >= 0.0)
-    }
+    antenna_azimuth(rotor).or_else(|| dx_bearing_deg.filter(|b| b.is_finite() && *b >= 0.0))
 }
 
 /// Etykieta stacji domowej: znak (z lokatorem, jeśli jest), a przy pustym znaku — sam lokator
@@ -188,18 +196,27 @@ const COMPASS_MIN_CANVAS: f32 = 150.0;
 /// Najmniejszy bok płótna, przy którym pokazywane są przyciski przybliżania.
 const ZOOM_BUTTONS_MIN_CANVAS: f32 = 110.0;
 
-/// Największy prostokąt o proporcji `2:1` (360° x 180°) mieszczący się w `canvas`,
-/// wyśrodkowany (letterbox). Pozostała część płótna jest wypełniana kolorem oceanu.
-fn fit_map_rect(canvas: egui::Rect) -> egui::Rect {
-    let width = canvas.width().max(0.0);
-    let height = canvas.height().max(0.0);
-    let (map_w, map_h) = if width >= height * 2.0 {
-        (height * 2.0, height)
-    } else {
-        (width, width / 2.0)
+/// Miejsce na podpisy azymutów dookoła mapy azymutalnej.
+const RIM_MARGIN: f32 = 20.0;
+
+/// Największy prostokąt mapy mieszczący się w `canvas`, wyśrodkowany: `2:1` dla mapy
+/// prostokątnej, a dla azymutalnej kwadrat z miejscem na podpisy azymutów.
+fn fit_map_rect(canvas: egui::Rect, projection: &MapProjection) -> egui::Rect {
+    let aspect = projection.aspect();
+    let margin = match projection {
+        MapProjection::World => 0.0,
+        MapProjection::Azimuthal(_) => {
+            RIM_MARGIN.min(canvas.width().min(canvas.height()).max(0.0) * 0.08)
+        }
     };
-    let inset = egui::vec2((width - map_w) / 2.0, (height - map_h) / 2.0);
-    egui::Rect::from_min_max(canvas.min + inset, canvas.max - inset)
+    let width = (canvas.width() - 2.0 * margin).max(0.0);
+    let height = (canvas.height() - 2.0 * margin).max(0.0);
+    let (map_w, map_h) = if width >= height * aspect {
+        (height * aspect, height)
+    } else {
+        (width, width / aspect)
+    };
+    egui::Rect::from_center_size(canvas.center(), egui::vec2(map_w, map_h))
 }
 
 /// Ogranicza znormalizowane przesunięcie tak, aby przybliżona mapa zawsze pokrywała
@@ -372,839 +389,689 @@ pub fn render_world_map_window(app: &mut SpLogApp, ctx: &egui::Context) {
     }
 }
 
+/// To, co warstwy jednej klatki mapy mają wspólne.
+struct Scene {
+    view: MapView,
+    canvas: egui::Rect,
+    palette: Palette,
+    lang: Language,
+    station: Option<Coordinates>,
+    dx: Option<Coordinates>,
+    route: Option<Route>,
+    /// Kierunek anteny według rotora.
+    antenna: Option<f32>,
+    /// Kursor nad mapą, gdy nie zasłania jej kompas, przycisk ani karta.
+    pointer: Option<egui::Pos2>,
+}
+
+impl Scene {
+    fn pointers(&self) -> Vec<(Pointer, f32)> {
+        let dx = self.route.map(|route| route.short_deg as f32);
+        let antenna = self.antenna.map(|bearing| (Pointer::Antenna, bearing));
+        let marks = [antenna, dx.map(|bearing| (Pointer::Correspondent, bearing))];
+        marks.into_iter().flatten().collect()
+    }
+}
+
+/// Dzień roku i godzina UTC dla czasu uniksowego.
+fn utc_day_and_hours(unix: i64) -> (u32, f64) {
+    let at = jiff::Timestamp::from_second(unix).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+    let at = jiff::tz::TimeZone::UTC.to_datetime(at);
+    let hours = f64::from(at.hour()) + f64::from(at.minute()) / 60.0;
+    (u32::try_from(at.day_of_year()).unwrap_or(1), hours)
+}
+
 pub fn render_world_map_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
-    let lang = app.gui.appearance.language;
     let palette = ui.palette();
-    let map = palette.map;
     ui.vertical(|ui| {
-        // Obliczenie aktualnej pozycji słońca (UTC)
-        let now = jiff::tz::TimeZone::UTC.to_datetime(jiff::Timestamp::now());
-        let day_of_year = now.day_of_year() as u32;
-        let utc_hour_f64 = now.hour() as f64 + now.minute() as f64 / 60.0;
-
         // Bez lokatora nie ma stacji: ani trasy, ani dnia i nocy „u mnie”.
-        let my_coords = locator_to_coordinates(&app.config.station.gridsquare).ok();
+        let station = locator_to_coordinates(&app.config.station.gridsquare).ok();
+        let dx = app.map_correspondent();
+        let route = (station.zip(dx)).map(|(from, to)| Route::between(from, to));
+        let minute = app.feeds.clock.now().unix.div_euclid(60);
+        let time = utc_day_and_hours(minute * 60);
 
-        // Współrzędne stacji DX
-        let dx_coords = if app.entry.grid.len() >= 4 {
-            locator_to_coordinates(&app.entry.grid).ok()
-        } else {
-            app.entry
-                .active_prefix_info
-                .as_ref()
-                .map(|info| Coordinates::new(info.latitude, info.longitude))
-        };
-
-        let my_solar = my_coords.map(|at| calculate_solar_position(at, day_of_year, utc_hour_f64));
-        let route = (my_coords.zip(dx_coords)).map(|(from, to)| Route::between(from, to));
-        let beam_az = beam_azimuth(
-            &app.cat.rotor_state,
-            route.map(|route| route.short_deg as f32),
-        );
-
-        let day_of_year_f64 = day_of_year as f64;
-        let declination =
-            -23.45 * (2.0 * std::f64::consts::PI / 365.0 * (day_of_year_f64 + 10.0)).cos();
-        let subsolar_lat = declination;
-        let mut subsolar_lon = -(utc_hour_f64 * 15.0 - 180.0);
-        while subsolar_lon < -180.0 {
-            subsolar_lon += 360.0;
-        }
-        while subsolar_lon > 180.0 {
-            subsolar_lon -= 360.0;
-        }
-
-        // Pasek narzędzi mapy: Grayline, azymut DX, warstwy (z zawijaniem, więc nie wymusza
-        // szerokości większej niż kafelek); przycisk odpinania jest przypięty w prawym górnym
-        // rogu paska w zarezerwowanym pasie (bez osobnego wiersza).
-        let docked = !app.views.panel_world_map.floating;
-        let toolbar_area = ui.available_rect_before_wrap();
-        let undock_reserve = if docked { 28.0 } else { 0.0 };
-        let toolbar_rect = egui::Rect::from_min_max(
-            toolbar_area.min,
-            egui::pos2(
-                (toolbar_area.max.x - undock_reserve).max(toolbar_area.min.x + 1.0),
-                toolbar_area.max.y,
-            ),
-        );
-        if docked {
-            let button_rect = egui::Rect::from_min_size(
-                egui::pos2(toolbar_area.max.x - 26.0, toolbar_area.min.y),
-                egui::vec2(24.0, 24.0),
-            );
-            let clicked = ui
-                .scope_builder(egui::UiBuilder::new().max_rect(button_rect), |ui| {
-                    undock_button(ui, &palette, tr(key::WINDOW_POPOUT_TOOLTIP, lang)).clicked()
-                })
-                .inner;
-            if clicked {
-                app.popout_tile("world_map");
-            }
-        }
-        let toolbar = ui.scope_builder(egui::UiBuilder::new().max_rect(toolbar_rect), |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("{}:", tr(key::GEO_GRAYLINE, lang)))
-                        .strong()
-                        .size(11.0)
-                        .color(palette.accent),
-                );
-                match my_solar {
-                    None => {
-                        ui.label(tr(key::MAP_NO_LOCATOR, lang));
-                        if ui
-                            .small_button(tr(key::WIZARD_SETUP_STATION, lang))
-                            .clicked()
-                        {
-                            app.gui.chrome.show_welcome_wizard = true;
-                            app.gui.chrome.wizard_tab = 0;
-                        }
-                    }
-                    Some(solar) if solar.is_grayline => {
-                        ui.colored_label(
-                            palette.success,
-                            format!("● {}", tr(key::MAP_MY_IN_GRAYLINE, lang)),
-                        );
-                    }
-                    Some(solar) if solar.elevation > 0.0 => {
-                        icon_label(
-                            ui,
-                            MapIcon::Sun,
-                            palette.text_primary,
-                            tr(key::MAP_DAY, lang),
-                        );
-                    }
-                    Some(_) => {
-                        icon_label(ui, MapIcon::Moon, palette.accent, tr(key::MAP_NIGHT, lang));
-                    }
-                }
-
-                if let Some(dx_c) = dx_coords {
-                    let dx_solar = calculate_solar_position(dx_c, day_of_year, utc_hour_f64);
-                    ui.separator();
-                    if let Some(route) = route {
-                        let bearing = format!("{:.0}", route.short_deg);
-                        let unit = &app.config.distance_unit;
-                        ui.label(
-                            egui::RichText::new(
-                                Msg::new(key::MAP_DX_AZIMUTH)
-                                    .arg("dist", distance_text(route.short_km, unit))
-                                    .arg("bearing", &bearing)
-                                    .text(lang),
-                            )
-                            .strong()
-                            .size(11.0),
-                        );
-                        let rotate = Msg::new(key::QSO_ROTATE_BEARING).arg("bearing", bearing);
-                        if ui
-                            .small_button(rotate.text(lang))
-                            .on_hover_text(tr(key::MAP_ROTOR_TOOLTIP, lang))
-                            .clicked()
-                        {
-                            app.rotate_antenna_to(route.short_deg as f32);
-                        }
-                    }
-                    if dx_solar.is_grayline {
-                        ui.colored_label(
-                            palette.success,
-                            format!("● {}", tr(key::MAP_DX_IN_GRAYLINE, lang)),
-                        );
-                    }
-                }
-
-                ui.separator();
-                icon_checkbox(
-                    ui,
-                    MapIcon::Beam,
-                    palette.text_muted,
-                    &mut app.world_map.show_beam_lobe,
-                    tr(key::MAP_BEAM_LOBE, lang),
-                );
-                icon_checkbox(
-                    ui,
-                    MapIcon::Compass,
-                    palette.text_muted,
-                    &mut app.world_map.show_compass,
-                    tr(key::MAP_COMPASS, lang),
-                );
-                ui.checkbox(
-                    &mut app.world_map.show_grid,
-                    tr(key::MAP_LOCATOR_GRID, lang),
-                );
-                ui.separator();
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{}: {}",
-                        tr(key::MAP_SPOTS_ON_MAP, lang),
-                        app.cluster.spots.len()
-                    ))
-                    .size(10.0)
-                    .color(palette.text_muted),
-                );
-                if app.contest_spots().is_some() {
-                    legend(ui, true, lang, 10.0);
-                }
-            });
-        });
-        // Płótno zaczyna się pod paskiem (także gdy przycisk odpinania jest wyższy od paska).
-        let toolbar_bottom = toolbar
-            .response
-            .rect
-            .bottom()
-            .max(toolbar_area.min.y + if docked { 24.0 } else { 0.0 });
-        ui.advance_cursor_after_rect(egui::Rect::from_min_max(
-            toolbar_area.min,
-            egui::pos2(toolbar_area.max.x, toolbar_bottom),
-        ));
-
+        toolbar(app, ui, &palette, (station, dx, route), time);
         ui.add_space(2.0);
-
-        // Płótno Canvas Mapy Świata (Equirectangular projection)
-        // Płótno wypełnia całą dostępną przestrzeń pod paskiem narzędzi (bez sztywnych
-        // limitów); rzut `2:1` jest dopasowywany do niego i wyśrodkowany (letterbox).
-        let avail = ui.available_size();
-        let canvas_size = egui::vec2(
-            if avail.x.is_finite() { avail.x } else { 640.0 },
-            if avail.y.is_finite() { avail.y } else { 320.0 },
-        )
-        .max(egui::vec2(1.0, 1.0));
-
-        let id = ui.id().with("world_map_state");
-        let mut state = ui.data_mut(|d| d.get_temp::<MapState>(id).unwrap_or_default());
-
-        let (response, _) = ui.allocate_painter(canvas_size, egui::Sense::click_and_drag());
-        let canvas_rect = response.rect;
-        // Ścisły `clip_rect`: nic z mapy nie wystaje poza kafelek.
-        let painter = ui.painter_at(canvas_rect);
-        // Prostokąt rzutu (proporcja 2:1) wewnątrz płótna.
-        let rect = fit_map_rect(canvas_rect);
-        app.world_map.last_canvas = Some(canvas_rect);
-        app.world_map.last_map_rect = Some(rect);
-
-        state.zoom = if state.zoom.is_finite() {
-            state.zoom.clamp(MIN_ZOOM, MAX_ZOOM)
-        } else {
-            MIN_ZOOM
+        let mut scene = Scene {
+            view: MapView {
+                projection: match (app.config.world_map.view, station) {
+                    (MapKind::Azimuthal, Some(at)) => MapProjection::Azimuthal(Azimuthal::new(at)),
+                    _ => MapProjection::World,
+                },
+                rect: egui::Rect::ZERO,
+                zoom: MIN_ZOOM,
+                pan: egui::Vec2::ZERO,
+            },
+            canvas: egui::Rect::ZERO,
+            palette,
+            lang: app.gui.appearance.language,
+            station,
+            dx,
+            route,
+            antenna: antenna_azimuth(&app.cat.rotor_state),
+            pointer: None,
         };
-        if response.dragged() && rect.width() > 0.0 && rect.height() > 0.0 {
-            let delta = response.drag_delta();
-            state.pan += egui::vec2(delta.x / rect.width(), delta.y / rect.height());
-        }
-        let scroll = crate::gui::wheel::smooth_scroll(ui, id, &response);
-        if scroll != 0.0 {
-            state.zoom = (state.zoom + scroll * 0.001).clamp(MIN_ZOOM, MAX_ZOOM);
-        }
+        let response = canvas(app, ui, &mut scene);
+        let painter = ui.painter_at(scene.canvas);
+        let map = palette.map;
 
-        // Tło oceanu wypełnia całe płótno (także pasy letterboxu).
-        painter.rect_filled(canvas_rect, 4.0, map.ocean);
-
-        // Przyciski przybliżania: w pionie przy dolnej krawędzi; na niskim płótnie w poziomie;
-        // na bardzo małym kafelku ukryte (kółko myszy nadal działa).
-        let canvas_side = canvas_rect.width().min(canvas_rect.height());
-        if canvas_side >= ZOOM_BUTTONS_MIN_CANVAS {
-            let vertical = canvas_rect.height() >= 150.0;
-            let zoom_rect = if vertical {
-                egui::Rect::from_min_size(
-                    canvas_rect.left_bottom() + egui::vec2(10.0, -70.0),
-                    egui::vec2(30.0, 60.0),
-                )
-            } else {
-                egui::Rect::from_min_size(
-                    canvas_rect.left_bottom() + egui::vec2(10.0, -30.0),
-                    egui::vec2(66.0, 24.0),
-                )
-            };
-            ui.scope_builder(egui::UiBuilder::new().max_rect(zoom_rect), |ui| {
-                let mut buttons = |ui: &mut egui::Ui| {
-                    if ui.button("+").clicked() {
-                        state.zoom = (state.zoom + 0.5).clamp(MIN_ZOOM, MAX_ZOOM);
-                    }
-                    if ui.button("-").clicked() {
-                        state.zoom = (state.zoom - 0.5).clamp(MIN_ZOOM, MAX_ZOOM);
-                    }
-                };
-                if vertical {
-                    ui.vertical(&mut buttons);
-                } else {
-                    ui.horizontal(&mut buttons);
-                }
-            });
-        }
-
-        // Przesunięcie zawsze mieści się w aktualnym płótnie; przy zoom 1.0 mapa jest na środku.
-        state.pan = clamp_pan(state.pan, state.zoom, canvas_rect, rect);
-        ui.data_mut(|d| d.insert_temp(id, state));
-        let pan_px = egui::vec2(state.pan.x * rect.width(), state.pan.y * rect.height());
-
-        let view = MapView {
-            projection: MapProjection::World,
-            rect,
-            zoom: state.zoom,
-            pan: pan_px,
-        };
-        let project = |lat: f64, lon: f64| view.pos(Coordinates::new(lat, lon));
-
-        // F-03: warstwa bazowa (siatka geograficzna, nazwy oceanów, lądy, linia brzegowa,
-        // siatka lokatorów) powstaje tylko po zmianie płótna, przybliżenia, przesunięcia,
-        // kolorów motywu, siatki lokatorów lub skali; w pozostałych klatkach idzie z pamięci.
-        let show_grid = app.world_map.show_grid;
-        let base_key = crate::gui::state::world_map::MapBaseKey {
-            canvas: canvas_rect,
-            zoom: state.zoom,
-            pan: state.pan,
-            colors: map,
-            show_grid,
-            pixels_per_point: ui.ctx().pixels_per_point(),
-        };
-        let base = app.world_map.base_layer.get_or_build(base_key, || {
-            build_base_layer(&painter, &project, map, rect, state.zoom, show_grid)
+        draw_base(app, ui, &painter, &scene);
+        let projection = scene.view.projection;
+        let state = &mut app.world_map;
+        state.night.refresh((minute, projection), || {
+            NightPlane::new(&projection, subsolar_point(time.0, time.1))
         });
-        painter.extend(base.iter().cloned());
-
-        // Cień nocy i zmierzch: jeden `Mesh` ze współdzielonymi wierzchołkami (kolumny co 4°,
-        // wiersze: krzywe zenitalne 84°/90°/96°/108° i biegun nocy). Brak osobnych
-        // wielokątów półprzezroczystych = brak szwów antyaliasingu (pionowych prążków).
-        let step_deg = 4.0;
-        let num_steps = (360.0 / step_deg) as usize;
-        let night_columns: Vec<[f64; 5]> = (0..=num_steps)
-            .map(|i| {
-                map_data::night_column(-180.0 + i as f64 * step_deg, subsolar_lat, subsolar_lon)
-            })
-            .collect();
-        let mut night_mesh = egui::Mesh::default();
-        for (i, column) in night_columns.iter().enumerate() {
-            let lon = -180.0 + i as f64 * step_deg;
-            for (row, lat) in column.iter().enumerate() {
-                night_mesh.colored_vertex(
-                    project(*lat, lon),
-                    map.night_overlay
-                        .gamma_multiply(map_data::NIGHT_ALPHAS[row]),
-                );
-            }
-        }
-        for i in 0..night_columns.len().saturating_sub(1) {
-            for row in 0..4_usize {
-                let a = (i * 5 + row) as u32;
-                let b = a + 1;
-                let c = ((i + 1) * 5 + row) as u32;
-                let d = c + 1;
-                night_mesh.add_triangle(a, b, c);
-                night_mesh.add_triangle(b, d, c);
-            }
-        }
-        painter.add(egui::Shape::mesh(night_mesh));
-
-        // Pas Grayline (złocista poświata zmierzchowa wokół terminatora = krzywa zenitalna 90°)
-        let grayline_stroke = egui::Stroke::new(3.0_f32, map.terminator);
-        let grayline_outer = egui::Stroke::new(6.0_f32, map.terminator.alpha(60));
-        let screen_term_pts: Vec<egui::Pos2> = night_columns
-            .iter()
-            .enumerate()
-            .map(|(i, column)| project(column[1], -180.0 + i as f64 * step_deg))
-            .collect();
-        for pair in screen_term_pts.windows(2) {
-            let (p1, p2) = (pair[0], pair[1]);
-            if (p1.x - p2.x).abs() < rect.width() * 0.5 {
-                painter.line_segment([p1, p2], grayline_outer);
-                painter.line_segment([p1, p2], grayline_stroke);
-            }
-        }
-
-        // Słońce w zenicie (Subsolar point)
-        let sun_pos = project(subsolar_lat, subsolar_lon);
-        painter.circle_stroke(sun_pos, 11.0, egui::Stroke::new(1.5_f32, map.sun_halo));
-        paint_map_icon(&painter, MapIcon::Sun, sun_pos, 18.0, map.sun);
-
-        // Księżyc (punkt anty-słoneczny na mapie)
-        let antisolar_lat = -subsolar_lat;
-        let antisolar_lon = ((subsolar_lon + 180.0 + 180.0) % 360.0) - 180.0;
-        let moon_pos = project(antisolar_lat, antisolar_lon);
-        paint_map_icon(&painter, MapIcon::Moon, moon_pos, 14.0, map.moon);
+        let night = state.night.value();
+        (state.night_shapes).refresh((minute, scene.view, map), || night.shapes(&scene.view, map));
+        painter.extend(state.night_shapes.value().iter().cloned());
+        let sun = scene.view.place(night.sun);
+        painter.circle_stroke(sun, 11.0, egui::Stroke::new(1.5_f32, map.sun_halo));
+        paint_map_icon(&painter, MapIcon::Sun, sun, 18.0, map.sun);
+        let moon = scene.view.place(night.moon);
+        paint_map_icon(&painter, MapIcon::Moon, moon, 14.0, map.moon);
 
         // Kompas zasłania mapę pod sobą: klik w niego obraca antenę i nie trafia w spot.
         let compass = (app.world_map.show_compass)
-            .then(|| compass_radius(canvas_rect))
+            .then(|| compass_radius(scene.canvas))
             .flatten()
-            .map(|radius| (compass_center(canvas_rect, radius), radius));
-        let pointer = ui.input(|i| i.pointer.hover_pos());
+            .map(|radius| (compass_center(scene.canvas, radius), radius));
+        let pointer = (response.interact_pointer_pos()).or_else(|| response.hover_pos());
         let on_compass = compass
             .zip(pointer)
             .filter(|((center, radius), pos)| (*pos - *center).length() <= *radius)
             .map(|((center, _), pos)| pos - center);
-        let hover_pos = pointer.filter(|_| on_compass.is_none());
-        let clicked = response.clicked();
-
-        // Interaktywne spoty DX Cluster nanoszone na żywo na mapę
-        let mut tune_target = None;
-
-        // W zawodach symbol i kolor statusu zawodów zamiast trójkąta w kolorze pasma.
-        let in_contest = app.contest_spots().is_some();
-        if in_contest {
-            app.refresh_spot_statuses();
-        }
-        let mut hovered_spot = None;
-        // F-03: współrzędne spotu są liczone raz, przy jego przyjęciu (`DxSpot::coords`).
-        for (index, spot) in app.cluster.spots.iter().enumerate() {
-            if let Some([latitude, longitude]) = spot.coords {
-                let spot_pos = project(latitude, longitude);
-                let mark = in_contest.then(|| app.listed_rating(index).mark());
-                let spot_color = mark.map_or_else(
-                    || palette.band_color(&spot.band),
-                    |mark| mark.color(&palette),
-                );
-
-                if let Some(mark) = mark {
-                    painter.text(
-                        spot_pos,
-                        egui::Align2::CENTER_CENTER,
-                        mark.suffix().trim_start(),
-                        egui::FontId::proportional(11.0),
-                        spot_color,
-                    );
-                } else {
-                    // Rysowanie trójkąta (Triangle) dla spotów
-                    let triangle = vec![
-                        spot_pos + egui::vec2(0.0, -4.5),
-                        spot_pos + egui::vec2(-4.0, 3.5),
-                        spot_pos + egui::vec2(4.0, 3.5),
-                    ];
-                    painter.add(egui::Shape::convex_polygon(
-                        triangle,
-                        spot_color,
-                        egui::Stroke::new(1.0_f32, map.ocean.alpha(180)),
-                    ));
-                }
-
-                if let Some(hp) = hover_pos
-                    && (hp - spot_pos).length() < 7.0
-                {
-                    if clicked {
-                        tune_target = Some(spot.clone());
-                    }
-                    if in_contest {
-                        hovered_spot = Some(index);
-                        continue;
-                    }
-                    // Podpowiedź tooltip
-                    let tip_box = egui::Rect::from_min_size(
-                        spot_pos + egui::vec2(8.0, -16.0),
-                        egui::vec2(110.0, 26.0),
-                    );
-                    painter.rect_filled(tip_box, 3.0, map.ocean.alpha(235));
-                    painter.rect_stroke(
-                        tip_box,
-                        3.0,
-                        egui::Stroke::new(1.0_f32, spot_color),
-                        egui::StrokeKind::Inside,
-                    );
-                    painter.text(
-                        spot_pos + egui::vec2(12.0, -3.0),
-                        egui::Align2::LEFT_CENTER,
-                        format!(
-                            "{} ({:.1})
-{}",
-                            spot.dx_call, spot.frequency_khz, spot.band
-                        ),
-                        egui::FontId::proportional(9.0),
-                        spot_color,
-                    );
-                }
-            }
-        }
-        if let Some(index) = hovered_spot {
-            response.clone().on_hover_ui_at_pointer(|ui| {
-                for line in spot_tooltip(app, &app.cluster.spots[index], app.listed_rating(index)) {
-                    ui.label(line);
-                }
-            });
+        scene.pointer = pointer.filter(|_| on_compass.is_none());
+        // `clicked()` to także `Enter` na płótnie z fokusem, bez miejsca na mapie.
+        let clicked = response.clicked_by(egui::PointerButton::Primary);
+        if response.clicked() && !clicked {
+            app.open_map_card_from_keyboard();
         }
 
-        if let Some(spot) = tune_target {
-            app.tune_to_cluster_spot(&spot);
+        let spot = draw_spots(app, &painter, &scene, &response);
+        draw_markers(app, &painter, &scene);
+        draw_stations(app, &painter, &scene);
+        if let Some(compass) = compass {
+            draw_compass(&painter, &scene, compass);
         }
-
-        // QSO markers: one per locator (cached per log revision), drawn only when visible and
-        // not already covered by a marker of the same colour in the same 2-pixel cell.
-        // H-17: znaczniki z pełnego dziennika, także przy aktywnym filtrze zaawansowanym.
-        app.world_map.refresh_markers(
-            &app.active_journal.id,
-            app.log_view.log_revision,
-            app.log.index.as_ref(),
+        let pointers = scene.pointers();
+        map_layers::draw_pointers(
+            &painter,
+            &scene.view,
+            scene.canvas,
+            &palette,
+            &pointers,
+            scene.lang,
         );
-        let visible_area = canvas_rect.expand(4.0);
-        let mut drawn_cells = std::collections::HashSet::new();
-        let mut marker_mesh = egui::epaint::Mesh::default();
-        let outline = map.ocean.alpha(150);
-        let mut hovered: Option<(egui::Pos2, egui::Color32, String)> = None;
-        for marker in &app.world_map.markers {
-            let qso_pos = project(marker.latitude, marker.longitude);
-            if !visible_area.contains(qso_pos) {
-                continue;
-            }
-            let color = if marker.confirmed {
-                map.qso_marker_confirmed
-            } else {
-                map.qso_marker
-            };
-            let cell = (
-                (qso_pos.x * 0.5) as i32,
-                (qso_pos.y * 0.5) as i32,
-                marker.confirmed,
-            );
-            if drawn_cells.insert(cell) {
-                push_dot(&mut marker_mesh, qso_pos, 4.0, outline);
-                push_dot(&mut marker_mesh, qso_pos, 2.5, color);
-            }
-            if hovered.is_none()
-                && let Some(hp) = hover_pos
-                && (hp - qso_pos).length() < 5.0
-            {
-                hovered = Some((qso_pos, color, marker.callsign.clone()));
-            }
-        }
-        painter.add(egui::Shape::mesh(marker_mesh));
-        if let Some((qso_pos, color, callsign)) = hovered {
-            let tip_box =
-                egui::Rect::from_min_size(qso_pos + egui::vec2(6.0, -12.0), egui::vec2(90.0, 16.0));
-            painter.rect_filled(tip_box, 3.0, map.ocean.alpha(235));
-            painter.rect_stroke(
-                tip_box,
-                3.0,
-                egui::Stroke::new(1.0_f32, color),
-                egui::StrokeKind::Inside,
-            );
-            painter.text(
-                qso_pos + egui::vec2(10.0, -4.0),
-                egui::Align2::LEFT_CENTER,
-                format!("QSO: {callsign}"),
-                egui::FontId::proportional(9.0),
-                color,
-            );
-        }
+        a11y::canvas_summary(&response, || summary(app, &scene));
 
-        if let Some(station) = my_coords {
-            if app.world_map.show_beam_lobe
-                && let Some(az) = beam_az
-            {
-                let painter = painter.with_clip_rect(canvas_rect.intersect(view.bounds()));
-                let width = app.world_map.beamwidth_deg.clamp(20.0, 120.0);
-                draw_beam(&painter, &view, &palette, station, (az, width));
-            }
-            let my_pos = view.pos(station);
-            painter.circle_filled(my_pos, 6.0, palette.accent);
-            painter.circle_stroke(
-                my_pos,
-                9.0,
-                egui::Stroke::new(1.5_f32, palette.text_primary),
-            );
-            if let Some(label) =
-                home_label(&app.config.station.callsign, &app.config.station.gridsquare)
-            {
-                painter.text(
-                    my_pos + egui::vec2(10.0, -5.0),
-                    egui::Align2::LEFT_CENTER,
-                    label,
-                    egui::FontId::proportional(10.0),
-                    palette.accent,
-                );
-            }
-        }
-
-        // Znacznik stacji DX oraz droga krótka po powierzchni Ziemi
-        if let Some(dx_c) = dx_coords {
-            let dx_pos = project(dx_c.latitude, dx_c.longitude);
-            painter.circle_filled(dx_pos, 6.0, palette.danger);
-            painter.circle_stroke(
-                dx_pos,
-                9.0,
-                egui::Stroke::new(1.5_f32, palette.text_primary),
-            );
-
-            let dx_label = if app.entry.callsign.is_empty() {
-                "DX".to_string()
-            } else {
-                app.entry.callsign.clone()
-            };
-            painter.text(
-                dx_pos + egui::vec2(10.0, -5.0),
-                egui::Align2::LEFT_CENTER,
-                dx_label,
-                egui::FontId::proportional(10.0),
-                palette.danger,
-            );
-
-            if let Some((station, route)) = my_coords.zip(route) {
-                let points = path(station, route.short_deg, route.short_km);
-                painter.extend(view.lines(&points, egui::Stroke::new(1.5_f32, palette.success)));
-            }
-        }
-
-        // Widżet Róży Kompasu Azymutalnego (Azimuthal Compass Rose Overlay)
-        // Promień zależy od rozmiaru płótna; na bardzo małym kafelku kompas jest ukryty.
-        if let Some((compass_center, compass_radius)) = compass {
-            let cardinal_inset = compass_radius * 0.2;
-
-            // Tarcza kompasu
-            painter.circle_filled(compass_center, compass_radius, map.ocean.alpha(220));
-            painter.circle_stroke(
-                compass_center,
-                compass_radius,
-                egui::Stroke::new(1.5_f32, map.compass_ring),
-            );
-            painter.circle_stroke(
-                compass_center,
-                compass_radius * 0.65,
-                egui::Stroke::new(0.8_f32, map.graticule),
-            );
-
-            // Główne punkty kardynalne: N, E, S, W
-            let font_card = egui::FontId::proportional(10.0);
-            painter.text(
-                compass_center + egui::vec2(0.0, -compass_radius + cardinal_inset),
-                egui::Align2::CENTER_CENTER,
-                "N",
-                font_card.clone(),
-                palette.danger,
-            );
-            painter.text(
-                compass_center + egui::vec2(compass_radius - cardinal_inset, 0.0),
-                egui::Align2::CENTER_CENTER,
-                "E",
-                font_card.clone(),
-                map.compass_text,
-            );
-            painter.text(
-                compass_center + egui::vec2(0.0, compass_radius - cardinal_inset),
-                egui::Align2::CENTER_CENTER,
-                "S",
-                font_card.clone(),
-                map.compass_text,
-            );
-            painter.text(
-                compass_center + egui::vec2(-compass_radius + cardinal_inset, 0.0),
-                egui::Align2::CENTER_CENTER,
-                "W",
-                font_card,
-                map.compass_text,
-            );
-
-            // Wskazówka i odczyt cyfrowy tylko gdy znamy azymut (rotator lub kierunek na DX)
-            if let Some(az) = beam_az {
-                let needle_rad = (az - 90.0).to_radians();
-                let needle_tip = compass_center
-                    + egui::vec2(
-                        needle_rad.cos() * (compass_radius - 6.0),
-                        needle_rad.sin() * (compass_radius - 6.0),
-                    );
-                painter.line_segment(
-                    [compass_center, needle_tip],
-                    egui::Stroke::new(2.5_f32, palette.accent),
-                );
-                painter.circle_filled(compass_center, 4.0, palette.accent);
-                painter.text(
-                    compass_center + egui::vec2(0.0, compass_radius * 0.33),
-                    egui::Align2::CENTER_CENTER,
-                    format!("{az:.0}°"),
-                    egui::FontId::monospace(10.0),
-                    palette.accent,
-                );
-            }
-
-            // Klik w tarczę obraca antenę na wskazany kierunek (góra = północ).
-            if clicked && let Some(from_center) = on_compass {
+        if clicked {
+            if let Some(from_center) = on_compass {
                 let bearing = from_center.x.atan2(-from_center.y).to_degrees();
                 app.rotate_antenna_to(bearing.rem_euclid(360.0));
+            } else if let Some(index) = spot {
+                let spot = app.cluster.spots[index].clone();
+                app.tune_to_cluster_spot(&spot);
+            } else if let Some(at) = scene.pointer.and_then(|pos| scene.view.point_at(pos)) {
+                app.open_map_card(at, false);
             }
         }
+        crate::gui::map_card::render(app, ui, scene.canvas, station, time);
     });
 }
 
-/// Zasięg wiązki na mapie. To znak kierunku i szerokości, a nie zasięg łączności.
-const BEAM_REACH_KM: f64 = 5000.0;
-
-/// Wiązka anteny po powierzchni Ziemi: wycinek `width` stopni w kierunku `bearing`, oś główna
-/// i krótki odcinek w stronę tyłu anteny.
-fn draw_beam(
-    painter: &egui::Painter,
-    view: &MapView,
-    palette: &crate::gui::theme::Palette,
-    station: Coordinates,
-    (bearing, width): (f32, f32),
+/// Pasek narzędzi mapy: Grayline, azymut DX, widok i warstwy. Zawija się, więc nie wymusza
+/// szerokości większej niż kafelek; przycisk odpinania jest przypięty w prawym górnym rogu
+/// w zarezerwowanym pasie (bez osobnego wiersza).
+fn toolbar(
+    app: &mut SpLogApp,
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    (station, dx, route): (Option<Coordinates>, Option<Coordinates>, Option<Route>),
+    (day_of_year, utc_hours): (u32, f64),
 ) {
-    let (bearing, width) = (f64::from(bearing), f64::from(width));
-    let area = sector(station, bearing, width, BEAM_REACH_KM);
-    let area = view.projection.mesh(&area, Edges::Sphere);
-    painter.add(view.mesh(&area, |_| palette.map.beam_fill));
-    let outline = sector_outline(station, bearing, width, BEAM_REACH_KM);
-    let stroke = |width: f32, color| egui::Stroke::new(width, color);
-    painter.extend(view.lines(&outline, stroke(1.0, palette.map.beam_stroke)));
-    let axis = path(station, bearing, BEAM_REACH_KM * 1.2);
-    painter.extend(view.lines(&axis, stroke(2.0, palette.success)));
-    let back = path(station, bearing + 180.0, BEAM_REACH_KM * 0.4);
-    painter.extend(view.lines(&back, stroke(1.5, palette.text_muted)));
-}
-
-/// Warstwa bazowa mapy jako lista kształtów (F-03): siatka geograficzna, nazwy oceanów, lądy
-/// z linią brzegową i — gdy włączona — siatka pól Maidenhead z etykietami. Zależy wyłącznie od
-/// klucza [`crate::gui::state::world_map::MapBaseKey`], więc jest budowana tylko po jego zmianie.
-fn build_base_layer(
-    painter: &egui::Painter,
-    project: &dyn Fn(f64, f64) -> egui::Pos2,
-    map: crate::gui::theme::MapColors,
-    rect: egui::Rect,
-    zoom: f32,
-    show_grid: bool,
-) -> Vec<egui::Shape> {
-    let mut shapes = Vec::new();
-    // Jak `Painter::text` z `Align2::CENTER_CENTER`, ale do listy kształtów.
-    let text = |shapes: &mut Vec<egui::Shape>,
-                pos: egui::Pos2,
-                label: &str,
-                font: egui::FontId,
-                color: egui::Color32| {
-        let galley = painter.layout_no_wrap(label.to_string(), font, color);
-        let anchored = egui::Align2::CENTER_CENTER.anchor_size(pos, galley.size());
-        if !galley.is_empty() {
-            shapes.push(egui::Shape::galley(anchored.min, galley, color));
-        }
-    };
-    // Siatka geograficzna: Równik, Zwrotniki, Koła podbiegunowe, Południki
-    let grid_color = map.graticule;
-    let axis_color = map.axis;
-
-    // Równik (0°) i Południk zerowy (Greenwich 0°)
-    shapes.push(egui::Shape::line_segment(
-        [project(-90.0, 0.0), project(90.0, 0.0)],
-        egui::Stroke::new(1.0_f32, axis_color),
-    ));
-    shapes.push(egui::Shape::line_segment(
-        [project(0.0, -180.0), project(0.0, 180.0)],
-        egui::Stroke::new(1.0_f32, axis_color),
-    ));
-
-    // Południki co 60 stopni
-    for lon in &[-120.0, -60.0, 60.0, 120.0] {
-        shapes.push(egui::Shape::line_segment(
-            [project(-85.0, *lon), project(85.0, *lon)],
-            egui::Stroke::new(0.8_f32, grid_color),
-        ));
-    }
-
-    // Równoleżniki: Zwrotnik Raka (+23.5°), Zwrotnik Koziorożca (-23.5°), Koła podbiegunowe (±66.5°)
-    for lat in &[66.5, 23.5, -23.5, -66.5] {
-        shapes.push(egui::Shape::line_segment(
-            [project(*lat, -180.0), project(*lat, 180.0)],
-            egui::Stroke::new(0.8_f32, grid_color),
-        ));
-    }
-
-    // Subtelne oznaczenia oceanów (Watermarks)
-    let ocean_text_color = map.ocean_text;
-    let font_ocean = egui::FontId::proportional(9.0);
-    text(
-        &mut shapes,
-        project(0.0, -140.0),
-        "PACIFIC OCEAN",
-        font_ocean.clone(),
-        ocean_text_color,
+    let lang = app.gui.appearance.language;
+    let docked = !app.views.panel_world_map.floating;
+    let toolbar_area = ui.available_rect_before_wrap();
+    let undock_reserve = if docked { 28.0 } else { 0.0 };
+    let toolbar_rect = egui::Rect::from_min_max(
+        toolbar_area.min,
+        egui::pos2(
+            (toolbar_area.max.x - undock_reserve).max(toolbar_area.min.x + 1.0),
+            toolbar_area.max.y,
+        ),
     );
-    text(
-        &mut shapes,
-        project(25.0, -38.0),
-        "NORTH ATLANTIC",
-        font_ocean.clone(),
-        ocean_text_color,
-    );
-    text(
-        &mut shapes,
-        project(-25.0, -20.0),
-        "SOUTH ATLANTIC",
-        font_ocean.clone(),
-        ocean_text_color,
-    );
-    text(
-        &mut shapes,
-        project(-15.0, 75.0),
-        "INDIAN OCEAN",
-        font_ocean.clone(),
-        ocean_text_color,
-    );
-    text(
-        &mut shapes,
-        project(82.0, 0.0),
-        "ARCTIC OCEAN",
-        font_ocean,
-        ocean_text_color,
-    );
-
-    // Lądy: Natural Earth 110m Land (Public Domain) — jeden `Mesh` z poligonów
-    // triangulowanych raz (`OnceLock`) + cienki obrys linii brzegowej.
-    let geometry = map_data::land();
-    let screen_vertices: Vec<egui::Pos2> = geometry
-        .vertices
-        .iter()
-        .map(|[lon, lat]| project(f64::from(*lat), f64::from(*lon)))
-        .collect();
-    let build_mesh = |indices: &[u32], color: egui::Color32| {
-        let mut mesh = egui::Mesh::default();
-        mesh.vertices = screen_vertices
-            .iter()
-            .map(|&pos| egui::epaint::Vertex {
-                pos,
-                uv: egui::epaint::WHITE_UV,
-                color,
+    if docked {
+        let button_rect = egui::Rect::from_min_size(
+            egui::pos2(toolbar_area.max.x - 26.0, toolbar_area.min.y),
+            egui::vec2(24.0, 24.0),
+        );
+        let clicked = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(button_rect), |ui| {
+                undock_button(ui, palette, tr(key::WINDOW_POPOUT_TOOLTIP, lang)).clicked()
             })
-            .collect();
-        mesh.indices = indices.to_vec();
-        mesh
-    };
-    shapes.push(egui::Shape::mesh(build_mesh(&geometry.land, map.land)));
-    // Dziury (np. Morze Kaspijskie) w kolorze oceanu.
-    shapes.push(egui::Shape::mesh(build_mesh(&geometry.holes, map.ocean)));
-    let coast_stroke = egui::Stroke::new(1.0_f32, map.coastline);
-    for &(start, len, _hole) in &geometry.rings {
-        let mut outline: Vec<egui::Pos2> = screen_vertices[start..start + len].to_vec();
-        if let Some(first) = outline.first().copied() {
-            outline.push(first);
+            .inner;
+        if clicked {
+            app.popout_tile("world_map");
         }
-        shapes.push(egui::Shape::line(outline, coast_stroke));
     }
+    let toolbar = ui.scope_builder(egui::UiBuilder::new().max_rect(toolbar_rect), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            view_switch(app, ui);
+            ui.separator();
+            ui.label(
+                egui::RichText::new(format!("{}:", tr(key::GEO_GRAYLINE, lang)))
+                    .strong()
+                    .size(11.0)
+                    .color(palette.accent),
+            );
+            let light = station.map(|at| calculate_solar_position(at, day_of_year, utc_hours));
+            match light {
+                None => {
+                    let text = match app.config.world_map.view {
+                        MapKind::World => key::MAP_NO_LOCATOR,
+                        MapKind::Azimuthal => key::MAP_AZIMUTHAL_NO_LOCATOR,
+                    };
+                    ui.label(tr(text, lang));
+                    let settings = ui.small_button(tr(key::WIZARD_SETUP_STATION, lang));
+                    if settings.clicked() {
+                        app.gui.chrome.show_welcome_wizard = true;
+                        app.gui.chrome.wizard_tab = 0;
+                    }
+                }
+                Some(solar) if solar.is_grayline => {
+                    ui.colored_label(
+                        palette.success,
+                        format!("● {}", tr(key::MAP_MY_IN_GRAYLINE, lang)),
+                    );
+                }
+                Some(solar) if solar.elevation > 0.0 => {
+                    let text = tr(key::MAP_DAY, lang);
+                    icon_label(ui, MapIcon::Sun, palette.text_primary, text);
+                }
+                Some(_) => {
+                    icon_label(ui, MapIcon::Moon, palette.accent, tr(key::MAP_NIGHT, lang));
+                }
+            }
 
-    // Siatka pól Maidenhead (AA..RR) z etykietami, gdy pole jest dość duże na ekranie.
-    if show_grid {
-        let grid_stroke = egui::Stroke::new(0.8_f32, map.locator_grid);
-        for i in 0..=18 {
-            let lon = -180.0 + f64::from(i) * 20.0;
-            shapes.push(egui::Shape::line_segment(
-                [project(90.0, lon), project(-90.0, lon)],
-                grid_stroke,
-            ));
-        }
-        for j in 0..=18 {
-            let lat = -90.0 + f64::from(j) * 10.0;
-            shapes.push(egui::Shape::line_segment(
-                [project(lat, -180.0), project(lat, 180.0)],
-                grid_stroke,
-            ));
-        }
-        let cell_px = rect.width() / 18.0 * zoom;
-        if cell_px >= 26.0 {
-            for lon_index in 0..18_usize {
-                for lat_index in 0..18_usize {
-                    let lon = -180.0 + (lon_index as f64 + 0.5) * 20.0;
-                    let lat = -90.0 + (lat_index as f64 + 0.5) * 10.0;
-                    text(
-                        &mut shapes,
-                        project(lat, lon),
-                        &map_data::maidenhead_field(lon_index, lat_index),
-                        egui::FontId::proportional(10.0),
-                        map.locator_grid,
+            if let Some(dx) = dx {
+                ui.separator();
+                if let Some(route) = route {
+                    let bearing = format!("{:.0}", route.short_deg);
+                    let unit = &app.config.distance_unit;
+                    let text = Msg::new(key::MAP_DX_AZIMUTH)
+                        .arg("dist", distance_text(route.short_km, unit))
+                        .arg("bearing", &bearing)
+                        .text(lang);
+                    ui.label(egui::RichText::new(text).strong().size(11.0));
+                    let rotate = Msg::new(key::QSO_ROTATE_BEARING).arg("bearing", bearing);
+                    if ui
+                        .small_button(rotate.text(lang))
+                        .on_hover_text(tr(key::MAP_ROTOR_TOOLTIP, lang))
+                        .clicked()
+                    {
+                        app.rotate_antenna_to(route.short_deg as f32);
+                    }
+                }
+                if calculate_solar_position(dx, day_of_year, utc_hours).is_grayline {
+                    ui.colored_label(
+                        palette.success,
+                        format!("● {}", tr(key::MAP_DX_IN_GRAYLINE, lang)),
                     );
                 }
             }
+
+            ui.separator();
+            let (color, state) = (palette.text_muted, &mut app.world_map);
+            let beam = tr(key::MAP_BEAM_LOBE, lang);
+            icon_checkbox(ui, MapIcon::Beam, color, &mut state.show_beam_lobe, beam);
+            if state.show_beam_lobe {
+                beam_width(app, ui);
+            }
+            let (compass, state) = (tr(key::MAP_COMPASS, lang), &mut app.world_map);
+            icon_checkbox(
+                ui,
+                MapIcon::Compass,
+                color,
+                &mut state.show_compass,
+                compass,
+            );
+            ui.checkbox(&mut state.show_grid, tr(key::MAP_LOCATOR_GRID, lang));
+            ui.separator();
+            let spots = tr(key::MAP_SPOTS_ON_MAP, lang);
+            ui.label(
+                egui::RichText::new(format!("{spots}: {}", app.cluster.spots.len()))
+                    .size(10.0)
+                    .color(palette.text_muted),
+            );
+            if app.contest_spots().is_some() {
+                legend(ui, true, lang, 10.0);
+            }
+        });
+    });
+    // Płótno zaczyna się pod paskiem (także gdy przycisk odpinania jest wyższy od paska).
+    let toolbar_bottom = toolbar
+        .response
+        .rect
+        .bottom()
+        .max(toolbar_area.min.y + if docked { 24.0 } else { 0.0 });
+    ui.advance_cursor_after_rect(egui::Rect::from_min_max(
+        toolbar_area.min,
+        egui::pos2(toolbar_area.max.x, toolbar_bottom),
+    ));
+}
+
+/// Przełącznik widoku mapy, zapamiętany w ustawieniach.
+fn view_switch(app: &mut SpLogApp, ui: &mut egui::Ui) {
+    let lang = app.gui.appearance.language;
+    for (kind, text) in [
+        (MapKind::World, key::MAP_VIEW_WORLD),
+        (MapKind::Azimuthal, key::MAP_VIEW_AZIMUTHAL),
+    ] {
+        let chosen = &mut app.config.world_map.view;
+        if ui.selectable_value(chosen, kind, tr(text, lang)).changed() {
+            app.save_station_config();
         }
     }
-    shapes
+}
+
+/// Szerokość wiązki w stopniach, zapamiętana w ustawieniach.
+fn beam_width(app: &mut SpLogApp, ui: &mut egui::Ui) {
+    let lang = app.gui.appearance.language;
+    let mut width = app.config.world_map.beam_width();
+    let edit = egui::DragValue::new(&mut width)
+        .range(WorldMapSettings::BEAM_WIDTHS)
+        .speed(1.0)
+        .fixed_decimals(0)
+        .suffix("°");
+    let name = tr(key::MAP_BEAM_WIDTH, lang);
+    let edit = a11y::named(ui.add(edit).on_hover_text(name), name);
+    if edit.changed() {
+        app.config.world_map.beamwidth_deg = width;
+    }
+    if edit.drag_stopped() || edit.lost_focus() {
+        app.save_station_config();
+    }
+}
+
+/// Płótno mapy pod paskiem: przybliżanie, przesuwanie i widok tej klatki. Zajmuje całą
+/// dostępną przestrzeń, a mapa jest na nim wyśrodkowana.
+fn canvas(app: &mut SpLogApp, ui: &mut egui::Ui, scene: &mut Scene) -> egui::Response {
+    let avail = ui.available_size();
+    let canvas_size = egui::vec2(
+        if avail.x.is_finite() { avail.x } else { 640.0 },
+        if avail.y.is_finite() { avail.y } else { 320.0 },
+    )
+    .max(egui::vec2(1.0, 1.0));
+
+    let id = ui.id().with("world_map_state");
+    let mut state = ui.data_mut(|d| d.get_temp::<MapState>(id).unwrap_or_default());
+    let (response, _) = ui.allocate_painter(canvas_size, egui::Sense::click_and_drag());
+    let canvas = response.rect;
+    let rect = fit_map_rect(canvas, &scene.view.projection);
+
+    state.zoom = if state.zoom.is_finite() {
+        state.zoom.clamp(MIN_ZOOM, MAX_ZOOM)
+    } else {
+        MIN_ZOOM
+    };
+    if response.dragged() && rect.width() > 0.0 && rect.height() > 0.0 {
+        let delta = response.drag_delta();
+        state.pan += egui::vec2(delta.x / rect.width(), delta.y / rect.height());
+    }
+    let scroll = crate::gui::wheel::smooth_scroll(ui, id, &response);
+    if scroll != 0.0 {
+        state.zoom = (state.zoom + scroll * 0.001).clamp(MIN_ZOOM, MAX_ZOOM);
+    }
+
+    // Tło oceanu wypełnia całe płótno. Ścisły `clip_rect`: nic nie wystaje poza kafelek.
+    let ocean = scene.palette.map.ocean;
+    ui.painter_at(canvas).rect_filled(canvas, 4.0, ocean);
+
+    // Przyciski przybliżania: w pionie przy dolnej krawędzi; na niskim płótnie w poziomie;
+    // na bardzo małym kafelku ukryte (kółko myszy nadal działa).
+    if canvas.width().min(canvas.height()) >= ZOOM_BUTTONS_MIN_CANVAS {
+        let vertical = canvas.height() >= 150.0;
+        let (offset, size) = if vertical {
+            (egui::vec2(10.0, -70.0), egui::vec2(30.0, 60.0))
+        } else {
+            (egui::vec2(10.0, -30.0), egui::vec2(66.0, 24.0))
+        };
+        let zoom_rect = egui::Rect::from_min_size(canvas.left_bottom() + offset, size);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(zoom_rect), |ui| {
+            let mut buttons = |ui: &mut egui::Ui| {
+                for (sign, name, step) in
+                    [("+", key::MAP_ZOOM_IN, 0.5), ("-", key::MAP_ZOOM_OUT, -0.5)]
+                {
+                    let button = a11y::named(ui.button(sign), tr(name, scene.lang));
+                    if button.clicked() {
+                        state.zoom = (state.zoom + step).clamp(MIN_ZOOM, MAX_ZOOM);
+                    }
+                }
+            };
+            if vertical {
+                ui.vertical(&mut buttons);
+            } else {
+                ui.horizontal(&mut buttons);
+            }
+        });
+    }
+
+    // Przesunięcie zawsze mieści się w aktualnym płótnie; przy zoom 1.0 mapa jest na środku.
+    state.pan = clamp_pan(state.pan, state.zoom, canvas, rect);
+    ui.data_mut(|d| d.insert_temp(id, state));
+    scene.canvas = canvas;
+    scene.view.rect = rect;
+    scene.view.zoom = state.zoom;
+    scene.view.pan = state.pan * rect.size();
+    app.world_map.last_canvas = Some(canvas);
+    app.world_map.last_map_rect = Some(rect);
+    app.world_map.last_view = Some(scene.view);
+    response
+}
+
+/// F-03: warstwa bazowa powstaje tylko po zmianie widoku, kolorów motywu, siatki lokatorów,
+/// jednostki, języka lub skali; w pozostałych klatkach idzie z pamięci.
+fn draw_base(app: &mut SpLogApp, ui: &egui::Ui, painter: &egui::Painter, scene: &Scene) {
+    let (view, map, state) = (&scene.view, scene.palette.map, &mut app.world_map);
+    let unit = distance_unit(&app.config.distance_unit);
+    (state.surface).refresh(view.projection, || MapSurface::new(&view.projection));
+    let key = MapBaseKey {
+        view: *view,
+        colors: map,
+        show_grid: state.show_grid,
+        pixels_per_point: ui.ctx().pixels_per_point(),
+        unit,
+        language: scene.lang,
+    };
+    let surface = state.surface.value();
+    state.base_layer.refresh(key, || {
+        let text = (unit, scene.lang);
+        map_layers::base_shapes(painter, view, surface, map, key.show_grid, text)
+    });
+    painter.extend(state.base_layer.value().iter().cloned());
+}
+
+/// Jednostka z ustawień jako stały napis (klucz pamięci bez alokacji).
+fn distance_unit(unit: &str) -> &'static str {
+    match unit {
+        "mi" => "mi",
+        "nmi" => "nmi",
+        _ => "km",
+    }
+}
+
+/// Podpis w ramce obok znaku na mapie.
+fn tip(painter: &egui::Painter, scene: &Scene, area: egui::Rect, color: egui::Color32, text: &str) {
+    painter.rect_filled(area, 3.0, scene.palette.map.ocean.alpha(235));
+    let frame = egui::Stroke::new(1.0_f32, color);
+    painter.rect_stroke(area, 3.0, frame, egui::StrokeKind::Inside);
+    painter.text(
+        area.left_center() + egui::vec2(4.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        text,
+        egui::FontId::proportional(9.0),
+        color,
+    );
+}
+
+/// Spoty na mapie; zwraca pozycję na liście spotu pod kursorem. Miejsca na mapie są liczone
+/// tylko po zmianie listy albo projekcji.
+fn draw_spots(
+    app: &mut SpLogApp,
+    painter: &egui::Painter,
+    scene: &Scene,
+    response: &egui::Response,
+) -> Option<usize> {
+    let (map, projection) = (scene.palette.map, scene.view.projection);
+    // W zawodach symbol i kolor statusu zawodów zamiast trójkąta w kolorze pasma.
+    let in_contest = app.contest_spots().is_some();
+    if in_contest {
+        app.refresh_spot_statuses();
+    }
+    let spots = &app.cluster.spots;
+    (app.world_map.spot_places).refresh((spots.version(), projection), || {
+        let place = |[lat, lon]: [f64; 2]| projection.plane(Coordinates::new(lat, lon));
+        spots.iter().map(|spot| spot.coords.map(place)).collect()
+    });
+    let mut hovered = None;
+    let places = app.world_map.spot_places.value();
+    for (index, (spot, place)) in spots.iter().zip(places).enumerate() {
+        let Some(pos) = place.map(|at| scene.view.place(at)) else {
+            continue;
+        };
+        let mark = in_contest.then(|| app.listed_rating(index).mark());
+        let color = mark.map_or_else(
+            || scene.palette.band_color(&spot.band),
+            |mark| mark.color(&scene.palette),
+        );
+        if let Some(mark) = mark {
+            painter.text(
+                pos,
+                egui::Align2::CENTER_CENTER,
+                mark.suffix().trim_start(),
+                egui::FontId::proportional(11.0),
+                color,
+            );
+        } else {
+            let triangle = vec![
+                pos + egui::vec2(0.0, -4.5),
+                pos + egui::vec2(-4.0, 3.5),
+                pos + egui::vec2(4.0, 3.5),
+            ];
+            let edge = egui::Stroke::new(1.0_f32, map.ocean.alpha(180));
+            painter.add(egui::Shape::convex_polygon(triangle, color, edge));
+        }
+        let near = |at: egui::Pos2| (at - pos).length() < 7.0;
+        if !scene.pointer.is_some_and(near) {
+            continue;
+        }
+        hovered = Some(index);
+        if !in_contest {
+            let area =
+                egui::Rect::from_min_size(pos + egui::vec2(8.0, -16.0), egui::vec2(110.0, 26.0));
+            let khz = spot.frequency_khz;
+            let text = format!("{} ({khz:.1})\n{}", spot.dx_call, spot.band);
+            tip(painter, scene, area, color, &text);
+        }
+    }
+    if let Some(index) = hovered.filter(|_| in_contest) {
+        response.clone().on_hover_ui_at_pointer(|ui| {
+            for line in spot_tooltip(app, &app.cluster.spots[index], app.listed_rating(index)) {
+                ui.label(line);
+            }
+        });
+    }
+    hovered
+}
+
+/// QSO markers: one per locator (cached per log revision), drawn only when visible and not
+/// already covered by a marker of the same colour in the same 2-pixel cell.
+/// H-17: znaczniki z pełnego dziennika, także przy aktywnym filtrze zaawansowanym.
+fn draw_markers(app: &mut SpLogApp, painter: &egui::Painter, scene: &Scene) {
+    let (map, projection) = (scene.palette.map, scene.view.projection);
+    let (journal, revision) = (&app.active_journal.id, app.log_view.log_revision);
+    let state = &mut app.world_map;
+    state.refresh_markers(journal, revision, app.log.index.as_ref());
+    let markers = &state.markers;
+    let key = (state.markers_key.clone(), projection);
+    state.marker_places.refresh(key, || {
+        let place = |m: &QsoMarker| projection.plane(Coordinates::new(m.latitude, m.longitude));
+        markers.iter().map(place).collect()
+    });
+    let visible_area = scene.canvas.expand(4.0);
+    let mut drawn_cells = std::collections::HashSet::new();
+    let mut marker_mesh = egui::epaint::Mesh::default();
+    let outline = map.ocean.alpha(150);
+    let mut hovered: Option<(egui::Pos2, egui::Color32, &str)> = None;
+    for (marker, place) in markers.iter().zip(state.marker_places.value()) {
+        let pos = scene.view.place(*place);
+        if !visible_area.contains(pos) {
+            continue;
+        }
+        let color = if marker.confirmed {
+            map.qso_marker_confirmed
+        } else {
+            map.qso_marker
+        };
+        let cell = ((pos.x * 0.5) as i32, (pos.y * 0.5) as i32, marker.confirmed);
+        if drawn_cells.insert(cell) {
+            push_dot(&mut marker_mesh, pos, 4.0, outline);
+            push_dot(&mut marker_mesh, pos, 2.5, color);
+        }
+        let near = |at: egui::Pos2| (at - pos).length() < 5.0;
+        if hovered.is_none() && scene.pointer.is_some_and(near) {
+            hovered = Some((pos, color, &marker.callsign));
+        }
+    }
+    painter.add(egui::Shape::mesh(marker_mesh));
+    if let Some((pos, color, callsign)) = hovered {
+        let area = egui::Rect::from_min_size(pos + egui::vec2(6.0, -12.0), egui::vec2(90.0, 16.0));
+        tip(painter, scene, area, color, &format!("QSO: {callsign}"));
+    }
+}
+
+/// Znak stacji z podpisem.
+fn draw_station(
+    painter: &egui::Painter,
+    pos: egui::Pos2,
+    color: egui::Color32,
+    ring: egui::Color32,
+    label: Option<String>,
+) {
+    painter.circle_filled(pos, 6.0, color);
+    painter.circle_stroke(pos, 9.0, egui::Stroke::new(1.5_f32, ring));
+    if let Some(label) = label {
+        painter.text(
+            pos + egui::vec2(10.0, -5.0),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(10.0),
+            color,
+        );
+    }
+}
+
+/// Wiązka, obie drogi do korespondenta i znaki obu stacji.
+fn draw_stations(app: &mut SpLogApp, painter: &egui::Painter, scene: &Scene) {
+    let (palette, projection) = (&scene.palette, scene.view.projection);
+    let state = &mut app.world_map;
+    let bearing = beam_azimuth(
+        &app.cat.rotor_state,
+        scene.route.map(|route| route.short_deg as f32),
+    );
+    if let Some((station, bearing)) = scene.station.zip(bearing)
+        && state.show_beam_lobe
+    {
+        let (bearing, width) = (
+            f64::from(bearing),
+            f64::from(app.config.world_map.beam_width()),
+        );
+        let key = (station, bearing, width, projection);
+        (state.beam).refresh(key, || BeamPlane::new(&projection, station, bearing, width));
+        let clip = scene.canvas.intersect(scene.view.bounds());
+        let painter = painter.with_clip_rect(clip);
+        let measured = scene.antenna.is_some();
+        (state.beam.value()).draw(&painter, &scene.view, palette, measured);
+    }
+    if let (Some(from), Some(to), Some(route)) = (scene.station, scene.dx, &scene.route) {
+        (state.route).refresh((from, to, projection), || {
+            RoutePlane::new(&projection, from, route)
+        });
+        let text = (app.config.distance_unit.as_str(), scene.lang);
+        (state.route.value()).draw(painter, &scene.view, palette, route, text);
+    }
+    let ring = palette.text_primary;
+    if let Some(station) = scene.station {
+        let label = home_label(&app.config.station.callsign, &app.config.station.gridsquare);
+        let pos = scene.view.pos(station);
+        draw_station(painter, pos, palette.accent, ring, label);
+    }
+    if let Some(dx) = scene.dx {
+        let label = match app.entry.callsign.as_str() {
+            "" => "DX",
+            callsign => callsign,
+        };
+        let pos = scene.view.pos(dx);
+        draw_station(painter, pos, palette.danger, ring, Some(label.to_string()));
+    }
+}
+
+/// Tarcza kompasu: kierunek anteny z rotora i kierunek na korespondenta to dwa różne znaki.
+fn draw_compass(painter: &egui::Painter, scene: &Scene, (center, radius): (egui::Pos2, f32)) {
+    let (palette, map) = (&scene.palette, scene.palette.map);
+    painter.circle_filled(center, radius, map.ocean.alpha(220));
+    let ring = egui::Stroke::new(1.5_f32, map.compass_ring);
+    painter.circle_stroke(center, radius, ring);
+    let inner = egui::Stroke::new(0.8_f32, map.graticule);
+    painter.circle_stroke(center, radius * 0.65, inner);
+
+    let letters = radius * 0.8;
+    for (letter, x, y, color) in [
+        ("N", 0.0, -1.0, palette.danger),
+        ("E", 1.0, 0.0, map.compass_text),
+        ("S", 0.0, 1.0, map.compass_text),
+        ("W", -1.0, 0.0, map.compass_text),
+    ] {
+        painter.text(
+            center + egui::vec2(x, y) * letters,
+            egui::Align2::CENTER_CENTER,
+            letter,
+            egui::FontId::proportional(10.0),
+            color,
+        );
+    }
+
+    let pointers = scene.pointers();
+    for (pointer, bearing) in &pointers {
+        let turn = bearing.to_radians();
+        let out = egui::vec2(turn.sin(), -turn.cos());
+        if *pointer == Pointer::Antenna {
+            let needle = egui::Stroke::new(2.5_f32, palette.accent);
+            painter.line_segment([center, center + out * (radius - 10.0)], needle);
+            painter.circle_filled(center, 4.0, palette.accent);
+        }
+        pointer.draw(painter, center + out * (radius - 2.0), *bearing, palette);
+    }
+    // Odczyt cyfrowy: antena, a bez rotora kierunek na korespondenta.
+    if let Some((pointer, bearing)) = pointers.first() {
+        painter.text(
+            center + egui::vec2(0.0, radius * 0.33),
+            egui::Align2::CENTER_CENTER,
+            format!("{bearing:.0}°"),
+            egui::FontId::monospace(10.0),
+            pointer.color(palette),
+        );
+    }
+}
+
+/// Opis mapy dla czytnika ekranu: widok, stacja, obie drogi, antena i liczba spotów.
+fn summary(app: &SpLogApp, scene: &Scene) -> String {
+    let lang = scene.lang;
+    let view = match scene.view.projection {
+        MapProjection::World => key::MAP_VIEW_WORLD,
+        MapProjection::Azimuthal(_) => key::MAP_VIEW_AZIMUTHAL,
+    };
+    let canvas = Msg::new(key::A11Y_MAP_CANVAS)
+        .arg("view", tr(view, lang))
+        .arg("spots", app.cluster.spots.len())
+        .text(lang);
+    let station = &app.config.station;
+    let mut parts = vec![canvas];
+    parts.extend(home_label(&station.callsign, &station.gridsquare));
+    if let Some(route) = scene.route {
+        parts.push(app.entry.callsign.clone());
+        parts.extend(map_layers::route_texts(
+            &route,
+            &app.config.distance_unit,
+            lang,
+        ));
+    }
+    let antenna = scene.antenna;
+    parts.extend(antenna.map(|bearing| Pointer::Antenna.text(bearing, lang)));
+    parts.push(tr(key::MAP_CARD_HINT, lang).to_string());
+    parts.retain(|part| !part.is_empty());
+    parts.join(". ")
 }
 
 #[cfg(test)]
@@ -1231,7 +1098,7 @@ mod tests {
             (0.0, 0.0),
         ] {
             let c = canvas(w, h);
-            let map = fit_map_rect(c);
+            let map = fit_map_rect(c, &MapProjection::World);
             assert!(contains(c, map), "{w}x{h}: mapa w płótnie");
             if w > 1.0 {
                 assert!((map.width() / map.height() - 2.0).abs() < 1e-3, "{w}x{h}");
@@ -1249,7 +1116,7 @@ mod tests {
     #[test]
     fn pan_is_clamped_and_resets_to_center_at_zoom_one() {
         let c = canvas(800.0, 400.0);
-        let map = fit_map_rect(c);
+        let map = fit_map_rect(c, &MapProjection::World);
         let wild = egui::vec2(9.0, -9.0);
         assert_eq!(clamp_pan(wild, 1.0, c, map), egui::Vec2::ZERO);
         assert_eq!(clamp_pan(wild, f32::NAN, c, map), egui::Vec2::ZERO);
@@ -1270,8 +1137,8 @@ mod tests {
         let big = canvas(1600.0, 800.0);
         let small = canvas(320.0, 200.0);
         let mut pan = egui::vec2(1.2, 0.7);
-        pan = clamp_pan(pan, 3.0, big, fit_map_rect(big));
-        let map = fit_map_rect(small);
+        pan = clamp_pan(pan, 3.0, big, fit_map_rect(big, &MapProjection::World));
+        let map = fit_map_rect(small, &MapProjection::World);
         let after = clamp_pan(pan, 3.0, small, map);
         // Przesunięta mapa nadal pokrywa płótno w obu osiach.
         let left = map.center().x + after.x * map.width() - map.width() * 3.0 / 2.0;
