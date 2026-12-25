@@ -11,6 +11,9 @@ use crate::core::geo::{
     Coordinates, calculate_bearing_deg, calculate_distance_km, locator_to_coordinates,
 };
 use std::cmp::Ordering;
+
+#[path = "hearing_map.rs"]
+pub mod map;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Jak długo zgłoszenie jest pokazywane.
@@ -153,9 +156,11 @@ impl HeardSet {
         }
     }
 
-    /// Usuwa zgłoszenia starsze niż doba.
+    /// Usuwa zgłoszenia starsze niż doba, a po cofnięciu zegara także te z przyszłości: inaczej
+    /// przez wiele godzin zasłaniałyby nowe zgłoszenia tych samych odbiorców.
     pub fn prune(&mut self, now: i64) {
-        self.retain(|report| report.at >= now - MAX_AGE_SECS);
+        let times = now - MAX_AGE_SECS..=now + MAX_AHEAD_SECS;
+        self.retain(|report| times.contains(&report.at));
     }
 
     /// Zostawia tylko pasujące zgłoszenia (np. po zmianie znaku stacji).
@@ -168,15 +173,60 @@ impl HeardSet {
     }
 }
 
+/// Gdzie jest odbiorca.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeardPlace {
+    pub at: Coordinates,
+    /// Środek kraju z prefiksu znaku, bo zgłoszenie nie ma lokatora (RBN go nie podaje).
+    pub approximate: bool,
+}
+
 /// Zgłoszenie z danymi do pokazania.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeardRow {
     pub heard: Heard,
     pub band: &'static str,
     pub country: String,
-    /// Tylko z lokatora odbiorcy; bez niego nieznana.
+    /// `None`, gdy nie ma ani lokatora, ani znanego prefiksu.
+    pub place: Option<HeardPlace>,
+    /// Od stacji operatora do [`Self::place`], więc czasem też przybliżone.
     pub distance_km: Option<f64>,
     pub azimuth_deg: Option<f64>,
+}
+
+impl HeardRow {
+    #[must_use]
+    pub fn is_approximate(&self) -> bool {
+        self.place.is_some_and(|place| place.approximate)
+    }
+
+    /// Odległość liczona z lokatora odbiorcy.
+    #[must_use]
+    pub fn exact_distance_km(&self) -> Option<f64> {
+        self.distance_km.filter(|_| !self.is_approximate())
+    }
+}
+
+/// Zgłoszenia z ilu ostatnich minut pokazać.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HeardWindow {
+    Quarter,
+    Hour,
+    #[default]
+    Day,
+}
+
+impl HeardWindow {
+    pub const ALL: [Self; 3] = [Self::Quarter, Self::Hour, Self::Day];
+
+    #[must_use]
+    pub const fn secs(self) -> i64 {
+        match self {
+            Self::Quarter => 15 * 60,
+            Self::Hour => 3600,
+            Self::Day => MAX_AGE_SECS,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -198,6 +248,7 @@ pub enum HeardColumn {
 pub struct HeardView {
     pub band: Option<String>,
     pub mode: Option<String>,
+    pub window: HeardWindow,
     pub column: HeardColumn,
     pub ascending: bool,
 }
@@ -213,30 +264,27 @@ pub struct BandSummary {
     pub farthest: Option<(String, f64)>,
 }
 
-/// Wiersze zbioru z krajem, odległością i azymutem. `country` zwraca pusty napis dla nieznanego
-/// kraju.
+/// Wiersze zbioru z krajem, miejscem, odległością i azymutem. `country` zwraca nazwę i środek
+/// kraju z prefiksu znaku; dla nieznanego pusty napis.
 pub fn rows(
     set: &HeardSet,
     station: Option<Coordinates>,
-    country: impl Fn(&str) -> String,
+    country: impl Fn(&str) -> (String, Option<Coordinates>),
 ) -> Vec<HeardRow> {
-    let locate = |heard: &Heard| {
-        let there = heard.locator.as_deref()?;
-        let there = locator_to_coordinates(there).ok()?;
-        let here = station?;
-        Some((
-            calculate_distance_km(here, there),
-            calculate_bearing_deg(here, there),
-        ))
-    };
+    let locator = |heard: &Heard| locator_to_coordinates(heard.locator.as_deref()?).ok();
+    let place = |at, approximate| HeardPlace { at, approximate };
     set.iter()
         .map(|heard| {
-            let place = locate(heard);
+            let (country, centre) = country(&heard.receiver);
+            let exact = locator(heard).map(|at| place(at, false));
+            let place = exact.or_else(|| centre.map(|at| place(at, true)));
+            let route = station.zip(place).map(|(here, there)| (here, there.at));
             HeardRow {
                 band: heard.band(),
-                country: country(&heard.receiver),
-                distance_km: place.map(|(km, _)| km),
-                azimuth_deg: place.map(|(_, azimuth)| azimuth),
+                country,
+                place,
+                distance_km: route.map(|(here, there)| calculate_distance_km(here, there)),
+                azimuth_deg: route.map(|(here, there)| calculate_bearing_deg(here, there)),
                 heard: heard.clone(),
             }
         })
@@ -263,13 +311,17 @@ fn known<T: PartialOrd>(
 
 impl HeardView {
     /// Numery wierszy po filtrach, w kolejności wybranej kolumny; puste wartości są na końcu.
-    pub fn select(&self, rows: &[HeardRow]) -> Vec<usize> {
+    /// Zgłoszenie, którego zegar trochę się spieszy, należy do najnowszych.
+    pub fn select(&self, rows: &[HeardRow], now: i64) -> Vec<usize> {
+        let since = now - self.window.secs();
         let chosen = |filter: &Option<String>, value: &str| {
             filter.as_ref().is_none_or(|wanted| wanted == value)
         };
         let mut picked: Vec<usize> = (0..rows.len())
             .filter(|&i| {
-                chosen(&self.band, rows[i].band) && chosen(&self.mode, &rows[i].heard.mode)
+                rows[i].heard.at >= since
+                    && chosen(&self.band, rows[i].band)
+                    && chosen(&self.mode, &rows[i].heard.mode)
             })
             .collect();
         picked.sort_by(|&a, &b| self.compare(&rows[a], &rows[b]));
@@ -306,7 +358,7 @@ impl HeardView {
 }
 
 /// Podsumowanie na pasmo, w kolejności pasm; częstotliwości spoza pasm są pominięte.
-pub fn summary(rows: &[HeardRow]) -> Vec<BandSummary> {
+pub fn summary<'a>(rows: impl IntoIterator<Item = &'a HeardRow>) -> Vec<BandSummary> {
     #[derive(Default)]
     struct Band<'a> {
         receivers: HashSet<&'a str>,
@@ -314,13 +366,13 @@ pub fn summary(rows: &[HeardRow]) -> Vec<BandSummary> {
         farthest: Option<(&'a str, f64)>,
     }
     let mut bands: BTreeMap<(usize, &'static str), Band<'_>> = BTreeMap::new();
-    for row in rows.iter().filter(|row| !row.band.is_empty()) {
+    for row in rows.into_iter().filter(|row| !row.band.is_empty()) {
         let band = bands.entry((band_order(row.band), row.band)).or_default();
         band.receivers.insert(&row.heard.receiver);
         if !row.country.is_empty() {
             band.countries.insert(&row.country);
         }
-        if let Some(km) = row.distance_km
+        if let Some(km) = row.exact_distance_km()
             && band.farthest.is_none_or(|(_, farthest)| km > farthest)
         {
             band.farthest = Some((&row.heard.receiver, km));

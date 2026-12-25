@@ -11,8 +11,11 @@ use crate::core::station::{MapKind, WorldMapSettings};
 use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
 use crate::gui::bandmap_spots::spot_tooltip;
+use crate::gui::hearing_view;
 use crate::gui::map_data;
-use crate::gui::map_layers::{self, BeamPlane, MapSurface, NightPlane, Pointer, RoutePlane};
+use crate::gui::map_layers::{
+    self, BeamPlane, MapSurface, NightPlane, Pointer, RoutePlane, SectorPlane,
+};
 use crate::gui::map_view::MapView;
 use crate::gui::spot_status::legend;
 use crate::gui::state::world_map::{MapBaseKey, QsoMarker};
@@ -421,19 +424,14 @@ fn utc_day_and_hours(unix: i64) -> (u32, f64) {
     (u32::try_from(at.day_of_year()).unwrap_or(1), hours)
 }
 
-pub fn render_world_map_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
-    let palette = ui.palette();
-    ui.vertical(|ui| {
+impl Scene {
+    /// Scena bez płótna; dopisuje je [`canvas`].
+    fn new(app: &SpLogApp, palette: &Palette) -> Self {
         // Bez lokatora nie ma stacji: ani trasy, ani dnia i nocy „u mnie”.
         let station = locator_to_coordinates(&app.config.station.gridsquare).ok();
         let dx = app.map_correspondent();
         let route = (station.zip(dx)).map(|(from, to)| Route::between(from, to));
-        let minute = app.feeds.clock.now().unix.div_euclid(60);
-        let time = utc_day_and_hours(minute * 60);
-
-        toolbar(app, ui, &palette, (station, dx, route), time);
-        ui.add_space(2.0);
-        let mut scene = Scene {
+        Self {
             view: MapView {
                 projection: match (app.config.world_map.view, station) {
                     (MapKind::Azimuthal, Some(at)) => MapProjection::Azimuthal(Azimuthal::new(at)),
@@ -444,32 +442,31 @@ pub fn render_world_map_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 pan: egui::Vec2::ZERO,
             },
             canvas: egui::Rect::ZERO,
-            palette,
+            palette: *palette,
             lang: app.gui.appearance.language,
             station,
             dx,
             route,
             antenna: antenna_azimuth(&app.cat.rotor_state),
             pointer: None,
-        };
+        }
+    }
+}
+
+pub fn render_world_map_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
+    let palette = ui.palette();
+    ui.vertical(|ui| {
+        let mut scene = Scene::new(app, &palette);
+        let minute = app.feeds.clock.now().unix.div_euclid(60);
+        let time = utc_day_and_hours(minute * 60);
+        toolbar(app, ui, &scene, time);
+        // Pasek mógł zmienić widok mapy.
+        scene.view = Scene::new(app, &palette).view;
+        ui.add_space(2.0);
         let response = canvas(app, ui, &mut scene);
         let painter = ui.painter_at(scene.canvas);
-        let map = palette.map;
-
         draw_base(app, ui, &painter, &scene);
-        let projection = scene.view.projection;
-        let state = &mut app.world_map;
-        state.night.refresh((minute, projection), || {
-            NightPlane::new(&projection, subsolar_point(time.0, time.1))
-        });
-        let night = state.night.value();
-        (state.night_shapes).refresh((minute, scene.view, map), || night.shapes(&scene.view, map));
-        painter.extend(state.night_shapes.value().iter().cloned());
-        let sun = scene.view.place(night.sun);
-        painter.circle_stroke(sun, 11.0, egui::Stroke::new(1.5_f32, map.sun_halo));
-        paint_map_icon(&painter, MapIcon::Sun, sun, 18.0, map.sun);
-        let moon = scene.view.place(night.moon);
-        paint_map_icon(&painter, MapIcon::Moon, moon, 14.0, map.moon);
+        draw_night(app, &painter, &scene, (minute, time));
 
         // Kompas zasłania mapę pod sobą: klik w niego obraca antenę i nie trafia w spot.
         let compass = (app.world_map.show_compass)
@@ -488,6 +485,9 @@ pub fn render_world_map_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
             app.open_map_card_from_keyboard();
         }
 
+        if app.config.world_map.heard {
+            draw_heard(app, &painter, &scene, &response);
+        }
         let spot = draw_spots(app, &painter, &scene, &response);
         draw_markers(app, &painter, &scene);
         draw_stations(app, &painter, &scene);
@@ -516,7 +516,139 @@ pub fn render_world_map_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 app.open_map_card(at, false);
             }
         }
-        crate::gui::map_card::render(app, ui, scene.canvas, station, time);
+        crate::gui::map_card::render(app, ui, scene.canvas, scene.station, time);
+    });
+}
+
+/// Mapa odbiorców w oknie „Kto mnie słyszy”: te same warstwy i widok co na mapie świata, bez
+/// spotów, znaczników QSO i korespondenta. Ma własne przybliżenie i własną pamięć warstw.
+pub(crate) fn render_hearing_map(app: &mut SpLogApp, ui: &mut egui::Ui, height: f32) {
+    let size = egui::vec2(ui.available_width(), height);
+    ui.allocate_ui(size, |ui| {
+        ui.set_max_size(size);
+        std::mem::swap(&mut app.world_map, &mut app.hearing.map);
+        let mut scene = Scene::new(app, &ui.palette());
+        (scene.dx, scene.route) = (None, None);
+        let response = canvas(app, ui, &mut scene);
+        let painter = ui.painter_at(scene.canvas);
+        let minute = app.feeds.clock.now().unix.div_euclid(60);
+        draw_base(app, ui, &painter, &scene);
+        let time = utc_day_and_hours(minute * 60);
+        draw_night(app, &painter, &scene, (minute, time));
+        scene.pointer = response.hover_pos();
+        draw_heard(app, &painter, &scene, &response);
+        if let Some(station) = scene.station {
+            let (accent, ring) = (scene.palette.accent, scene.palette.text_primary);
+            let label = home_label(&app.config.station.callsign, "");
+            draw_station(&painter, scene.view.pos(station), accent, ring, label);
+        }
+        std::mem::swap(&mut app.world_map, &mut app.hearing.map);
+        a11y::canvas_summary(&response, || {
+            Msg::new(key::A11Y_HEARING_MAP)
+                .arg("marks", app.hearing.marks.len())
+                .arg("lost", app.hearing.lost)
+                .text(scene.lang)
+        });
+    });
+}
+
+/// Cień nocy, linia zmierzchu, Słońce i Księżyc; liczone raz na minutę.
+fn draw_night(
+    app: &mut SpLogApp,
+    painter: &egui::Painter,
+    scene: &Scene,
+    (minute, time): (i64, (u32, f64)),
+) {
+    let (map, projection) = (scene.palette.map, scene.view.projection);
+    let state = &mut app.world_map;
+    state.night.refresh((minute, projection), || {
+        NightPlane::new(&projection, subsolar_point(time.0, time.1))
+    });
+    let night = state.night.value();
+    (state.night_shapes).refresh((minute, scene.view, map), || night.shapes(&scene.view, map));
+    painter.extend(state.night_shapes.value().iter().cloned());
+    let sun = scene.view.place(night.sun);
+    painter.circle_stroke(sun, 11.0, egui::Stroke::new(1.5_f32, map.sun_halo));
+    paint_map_icon(painter, MapIcon::Sun, sun, 18.0, map.sun);
+    let moon = scene.view.place(night.moon);
+    paint_map_icon(painter, MapIcon::Moon, moon, 14.0, map.moon);
+}
+
+/// Najwięcej odbiorców w jednej podpowiedzi.
+const HEARD_TIP_LINES: usize = 8;
+
+/// „Kto mnie słyszy”: znaki odbiorców i zaznaczony kierunek. Miejsca i kształty są liczone
+/// tylko po zmianie zgłoszeń, filtrów albo widoku.
+fn draw_heard(
+    app: &mut SpLogApp,
+    painter: &egui::Painter,
+    scene: &Scene,
+    response: &egui::Response,
+) {
+    app.refresh_hearing_rows();
+    let (map, projection) = (scene.palette.map, scene.view.projection);
+    let (state, hearing) = (&mut app.world_map, &app.hearing);
+    let frame = painter.ctx().cumulative_frame_nr();
+    let hovered = (hearing.hovered_sector).filter(|(_, at)| frame.saturating_sub(*at) <= 1);
+    let sector = hovered.map(|(sector, _)| sector).or(hearing.sector);
+    if let Some((station, sector)) = scene.station.zip(sector) {
+        let key = (station, sector, projection);
+        (state.sector).refresh(key, || SectorPlane::new(&projection, station, sector));
+        let bounds = scene.canvas.intersect(scene.view.bounds());
+        let painter = painter.with_clip_rect(bounds);
+        (state.sector.value()).draw(&painter, &scene.view, &scene.palette);
+    }
+    let marks = &hearing.marks;
+    (state.heard_places).refresh((hearing.version, projection), || {
+        marks.iter().map(|mark| projection.plane(mark.at)).collect()
+    });
+    let places = state.heard_places.value();
+    (state.heard_shapes).refresh((hearing.version, scene.view, map), || {
+        let mut shapes = Vec::with_capacity(marks.len());
+        for (mark, place) in marks.iter().zip(places) {
+            let pos = scene.view.place(*place);
+            let color = scene.palette.band_color(mark.band);
+            let edge = map.ocean;
+            shapes.push(map_layers::heard_shape(
+                pos,
+                mark.source,
+                mark.approximate,
+                color,
+                edge,
+            ));
+            if mark.receivers > 1 {
+                let (pos, count) = (pos + egui::vec2(0.0, 12.0), mark.receivers.to_string());
+                shapes.extend(map_layers::text_shape(
+                    painter,
+                    pos,
+                    &count,
+                    9.0,
+                    map.compass_text,
+                ));
+            }
+        }
+        shapes
+    });
+    painter.extend(state.heard_shapes.value().iter().cloned());
+
+    let Some(pointer) = scene.pointer else {
+        return;
+    };
+    let near = |place: &[f64; 2]| (scene.view.place(*place) - pointer).length() < 7.0;
+    let mut under = marks.iter().zip(places).rev();
+    let Some((mark, _)) = under.find(|(_, place)| near(place)) else {
+        return;
+    };
+    let (now, unit) = (app.feeds.clock.now().unix, &app.config.distance_unit);
+    response.clone().on_hover_ui_at_pointer(|ui| {
+        for &row in mark.rows.iter().take(HEARD_TIP_LINES) {
+            let row = &hearing.rows[row];
+            ui.label(hearing_view::row_text(row, now, unit, scene.lang));
+        }
+        let more = mark.rows.len().saturating_sub(HEARD_TIP_LINES);
+        if more > 0 {
+            ui.label(Msg::new(key::HEARING_MORE).arg("n", more).text(scene.lang));
+        }
     });
 }
 
@@ -526,11 +658,11 @@ pub fn render_world_map_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
 fn toolbar(
     app: &mut SpLogApp,
     ui: &mut egui::Ui,
-    palette: &Palette,
-    (station, dx, route): (Option<Coordinates>, Option<Coordinates>, Option<Route>),
+    scene: &Scene,
     (day_of_year, utc_hours): (u32, f64),
 ) {
-    let lang = app.gui.appearance.language;
+    let (lang, palette) = (scene.lang, &scene.palette);
+    let (station, dx, route) = (scene.station, scene.dx, scene.route);
     let docked = !app.views.panel_world_map.floating;
     let toolbar_area = ui.available_rect_before_wrap();
     let undock_reserve = if docked { 28.0 } else { 0.0 };
@@ -637,6 +769,13 @@ fn toolbar(
                 compass,
             );
             ui.checkbox(&mut state.show_grid, tr(key::MAP_LOCATOR_GRID, lang));
+            let heard = &mut app.config.world_map.heard;
+            if ui.checkbox(heard, tr(key::MAP_HEARD, lang)).changed() {
+                app.save_station_config();
+            }
+            if app.config.world_map.heard {
+                hearing_view::map_controls(app, ui);
+            }
             ui.separator();
             let spots = tr(key::MAP_SPOTS_ON_MAP, lang);
             ui.label(

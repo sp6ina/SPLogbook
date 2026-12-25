@@ -21,7 +21,7 @@ use crate::cluster::aggregator::{SpotSource, sanitize_spot};
 use crate::cluster::rbn::{SKIMMER_SUFFIX, skimmer_base_call};
 use crate::cluster::telnet::DxSpot;
 use crate::core::feed::FeedStatus;
-use crate::core::geo::locator_to_coordinates;
+use crate::core::geo::{Coordinates, locator_to_coordinates};
 use crate::core::hearing::{self, Heard, HeardSource};
 
 /// Tak często nadawanie jest dopisywane; zadanie w tle nie budzi się w każdej klatce.
@@ -130,9 +130,10 @@ impl SpLogApp {
         self.feeds.gate.status(&PSK_QUERY, 0, now)
     }
 
-    /// Wiersze i podsumowanie po zmianie zgłoszeń, lokatora albo bazy prefiksów, a wybór i
-    /// kolejność także po zmianie filtrów.
+    /// Wiersze po zmianie zgłoszeń, lokatora albo bazy prefiksów, a wybór, kolejność, kierunki
+    /// i znaki na mapę także po zmianie filtrów i co minutę (okno czasu się przesuwa).
     pub(crate) fn refresh_hearing_rows(&mut self) {
+        let now = self.feeds.clock.now().unix;
         let prefixes = &self.services.prefix_matcher;
         let grid = &self.config.station.gridsquare;
         let state = &mut self.hearing;
@@ -141,13 +142,17 @@ impl SpLogApp {
         });
         if !current {
             let key = (state.set.version(), grid.clone(), prefixes.rules_version());
-            let country = |receiver: &str| {
-                let found = prefixes.lookup(skimmer_base_call(receiver));
-                found.map(|found| found.country).unwrap_or_default()
+            let country = |receiver: &str| match prefixes.lookup(skimmer_base_call(receiver)) {
+                Some(found) => {
+                    let centre = Coordinates::new(found.latitude, found.longitude);
+                    (found.country, Some(centre))
+                }
+                None => (String::new(), None),
             };
             let station = locator_to_coordinates(grid).ok();
             state.rows = hearing::rows(&state.set, station, country);
-            state.bands = hearing::summary(&state.rows);
+            let bands = hearing::summary(&state.rows);
+            state.band_names = bands.iter().map(|band| band.band).collect();
             let mut modes: Vec<String> = Vec::new();
             for row in &state.rows {
                 if !row.heard.mode.is_empty() && !modes.contains(&row.heard.mode) {
@@ -159,9 +164,18 @@ impl SpLogApp {
             state.rows_key = Some(key);
             state.picked_for = None;
         }
-        if state.picked_for.as_ref() != Some(&state.view) {
-            state.picked = state.view.select(&state.rows);
-            state.picked_for = Some(state.view.clone());
+        let minute = now.div_euclid(60);
+        let picked_for = state.picked_for.as_ref();
+        if picked_for.is_none_or(|(view, at)| *view != state.view || *at != minute) {
+            let since = now - state.view.window.secs();
+            let recent = state.rows.iter().filter(|row| row.heard.at >= since);
+            state.bands = hearing::summary(recent);
+            state.picked = state.view.select(&state.rows, now);
+            let picked = state.picked.iter().map(|&i| &state.rows[i]);
+            state.directions = hearing::map::directions(picked);
+            (state.marks, state.lost) = hearing::map::marks(&state.rows, &state.picked);
+            state.picked_for = Some((state.view.clone(), minute));
+            state.version += 1;
         }
     }
 }

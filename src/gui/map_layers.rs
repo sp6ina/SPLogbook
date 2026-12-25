@@ -5,6 +5,8 @@
 //! prostokątnej i azymutalnej. Dane po projekcji trzyma pamięć `Kept`; klatka je tylko rysuje.
 
 use crate::core::geo::{Coordinates, distance_text};
+use crate::core::hearing::HeardSource;
+use crate::core::hearing::map::{SECTOR_DEG, sector_azimuth};
 use crate::core::i18n::{Key, Language, Msg, key, tr};
 use crate::core::map_projection::{
     Edges, HALF_CIRCUMFERENCE_KM, MapProjection, PlaneMesh, Route, SurfaceMesh, destination, path,
@@ -71,7 +73,7 @@ fn is_cut(a: Coordinates, b: Coordinates) -> bool {
 }
 
 /// Tekst wyśrodkowany w `pos`, jako kształt.
-fn text_shape(
+pub(crate) fn text_shape(
     painter: &egui::Painter,
     pos: egui::Pos2,
     label: &str,
@@ -335,6 +337,57 @@ impl BeamPlane {
         painter.extend(view.shown(&self.axis, stroke(2.0, palette.success)));
         painter.extend(view.shown(&self.back, stroke(1.5, palette.text_muted)));
     }
+}
+
+/// Kierunek zaznaczony w tabeli „Kto mnie słyszy”: wycinek od stacji prawie do antypodów.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SectorPlane {
+    area: PlaneMesh,
+    outline: Vec<PlaneLine>,
+}
+
+impl SectorPlane {
+    #[must_use]
+    pub fn new(projection: &MapProjection, from: Coordinates, index: usize) -> Self {
+        let (bearing, width) = (sector_azimuth(index), SECTOR_DEG);
+        let reach = HALF_CIRCUMFERENCE_KM * 0.995;
+        let area = sector(from, bearing, width, reach);
+        let outline = sector_outline(from, bearing, width, reach);
+        Self {
+            area: projection.mesh(&area, Edges::Sphere),
+            outline: projection.trace(&outline),
+        }
+    }
+
+    pub fn draw(&self, painter: &egui::Painter, view: &MapView, palette: &Palette) {
+        painter.add(view.mesh(&self.area, |_| palette.warning.alpha(28)));
+        let outline = egui::Stroke::new(1.5_f32, palette.warning);
+        painter.extend(view.shown(&self.outline, outline));
+    }
+}
+
+/// Znak odbiorcy: kwadrat to PSK Reporter, romb to RBN. Pusty w środku = miejsce przybliżone.
+pub fn heard_shape(
+    center: egui::Pos2,
+    source: HeardSource,
+    approximate: bool,
+    color: egui::Color32,
+    edge: egui::Color32,
+) -> egui::Shape {
+    let corners = match source {
+        HeardSource::PskReporter => [(-4.0, -4.0), (4.0, -4.0), (4.0, 4.0), (-4.0, 4.0)],
+        HeardSource::Rbn => [(0.0, -6.0), (6.0, 0.0), (0.0, 6.0), (-6.0, 0.0)],
+    };
+    let points = corners.map(|(x, y)| center + egui::vec2(x, y)).to_vec();
+    let (fill, stroke) = if approximate {
+        (
+            egui::Color32::TRANSPARENT,
+            egui::Stroke::new(2.0_f32, color),
+        )
+    } else {
+        (color, egui::Stroke::new(1.0_f32, edge))
+    };
+    egui::Shape::convex_polygon(points, fill, stroke)
 }
 
 /// Droga krótka i długa po projekcji, z miejscami podpisów.

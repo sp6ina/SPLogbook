@@ -208,6 +208,14 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 - World map: a click on an empty place, `Enter` on the map or a Command Palette command shows a card of the
   point: locator, country (approximate, by the centres from the country files), light, azimuth and
   distance of both paths, and two buttons that turn the antenna. The click itself turns nothing.
+- "Who hears me" on a map: both views of the world map have a layer (off by default) with the receivers
+  that reported the station, and the same map is above the list in the PSK Reporter tab. A square is PSK
+  Reporter and a diamond is RBN; the colour is the band. RBN gives no locator, so a skimmer is drawn as an
+  open mark in the centre of its country, its distance and azimuth are marked "about", and it is never the
+  farthest receiver. Receivers with an unknown prefix are counted next to the map.
+- "Who hears me": reports of the last 15 minutes, 60 minutes or 24 hours, and a table of eight directions
+  for each band with the number of receivers, the farthest one and the time of the last report. A chosen
+  direction is highlighted on the maps.
 
 ### Changed
 

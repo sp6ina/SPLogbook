@@ -993,6 +993,8 @@ pub enum MapKind {
 pub struct WorldMapSettings {
     pub view: MapKind,
     pub beamwidth_deg: f32,
+    /// Warstwa „Kto mnie słyszy”.
+    pub heard: bool,
 }
 
 impl WorldMapSettings {
@@ -1016,6 +1018,7 @@ impl Default for WorldMapSettings {
         Self {
             view: MapKind::World,
             beamwidth_deg: Self::BEAM_WIDTH,
+            heard: false,
         }
     }
 }

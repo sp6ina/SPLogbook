@@ -5,7 +5,9 @@
 
 use crate::cloud::psk_reporter::{Activity, PskQuery};
 use crate::core::feed::FeedError;
+use crate::core::hearing::map::{Direction, HeardMark};
 use crate::core::hearing::{BandSummary, HeardRow, HeardSet, HeardView};
+use crate::gui::state::WorldMapState;
 
 /// Zgłoszenia, lokator stacji i baza prefiksów, z których powstały wiersze.
 pub type RowsKey = (u64, String, u64);
@@ -28,10 +30,25 @@ pub struct HearingState {
     pub view: HeardView,
     pub rows_key: Option<RowsKey>,
     pub rows: Vec<HeardRow>,
-    pub bands: Vec<BandSummary>,
+    /// Pasma i emisje do filtrów.
+    pub band_names: Vec<&'static str>,
     pub modes: Vec<String>,
-    /// Widok, dla którego wybrano [`Self::picked`]; `None` = wybierz od nowa.
-    pub picked_for: Option<HeardView>,
+    /// Widok i minuta, dla których wybrano [`Self::picked`]; `None` = wybierz od nowa.
+    pub picked_for: Option<(HeardView, i64)>,
     pub picked: Vec<usize>,
+    /// Podsumowanie pasm z okna czasu, bez filtra pasma i emisji.
+    pub bands: Vec<BandSummary>,
+    pub directions: Vec<Direction>,
+    pub marks: Vec<HeardMark>,
+    /// Ilu wybranych odbiorców nie ma na mapie, bo ich prefiks jest nieznany.
+    pub lost: usize,
+    /// Rośnie przy każdym liczeniu wierszy albo wyboru.
+    pub version: u64,
+    /// Mapa w oknie listy, z własnym przybliżeniem i pamięcią warstw.
+    pub map: WorldMapState,
+    /// Kierunek zaznaczony w tabeli.
+    pub sector: Option<usize>,
+    /// Kierunek pod kursorem i klatka, w której tam był; po zamknięciu okna sam wygasa.
+    pub hovered_sector: Option<(usize, u64)>,
     pub sending: super::psk_sending::PskSendingState,
 }

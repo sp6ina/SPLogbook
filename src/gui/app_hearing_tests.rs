@@ -12,7 +12,7 @@ use crate::core::feed::FeedError;
 use crate::core::hearing::{Heard, HeardColumn, HeardSource};
 use crate::core::i18n::{Language, key, tr};
 
-fn skimmer_line(skimmer: &str, call: &str, snr: i16) -> DxSpot {
+pub(super) fn skimmer_line(skimmer: &str, call: &str, snr: i16) -> DxSpot {
     let time = jiff::Timestamp::now().strftime("%H%M");
     let line = format!(
         "DX de {skimmer}-#:  14025.0  {call}        CW    {snr} dB  25 WPM  CQ      {time}Z"
@@ -20,7 +20,7 @@ fn skimmer_line(skimmer: &str, call: &str, snr: i16) -> DxSpot {
     parse_dx_spot(&line).unwrap()
 }
 
-fn psk(receiver: &str, sender: &str, locator: &str) -> Heard {
+pub(super) fn psk(receiver: &str, sender: &str, locator: &str) -> Heard {
     Heard {
         receiver: receiver.to_string(),
         locator: Some(locator.to_string()),
@@ -33,7 +33,7 @@ fn psk(receiver: &str, sender: &str, locator: &str) -> Heard {
     }
 }
 
-fn reports(call: &str, reports: Vec<Heard>) -> QueryEvent {
+pub(super) fn reports(call: &str, reports: Vec<Heard>) -> QueryEvent {
     let call = call.to_string();
     QueryEvent::Reports { call, reports }
 }

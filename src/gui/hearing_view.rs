@@ -4,11 +4,15 @@
 //! Zakładka PSK Reporter: kto słyszy stację operatora.
 
 use crate::cloud::psk_reporter::query_call;
-use crate::core::geo::distance_text;
-use crate::core::hearing::{BandSummary, HeardColumn, HeardRow, HeardView};
+use crate::core::geo::{distance_text, locator_to_coordinates};
+use crate::core::hearing::map::{Direction, SECTOR_NAMES, sector_azimuth};
+use crate::core::hearing::{
+    BandSummary, HeardColumn, HeardRow, HeardSource, HeardView, HeardWindow,
+};
 use crate::core::i18n::{Language, Msg, key, tr};
 use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
+use crate::gui::map_layers::heard_shape;
 use crate::gui::solar_panel::age_text;
 use crate::gui::theme::ThemeExt;
 use eframe::egui;
@@ -45,12 +49,14 @@ fn cell_text(row: &HeardRow, column: HeardColumn, now: i64, unit: &str, lang: La
         HeardColumn::Receiver => row.heard.receiver.clone(),
         HeardColumn::Country if row.country.is_empty() => empty(),
         HeardColumn::Country => row.country.clone(),
-        HeardColumn::Distance => row
-            .distance_km
-            .map_or_else(empty, |km| distance_text(km, unit)),
-        HeardColumn::Azimuth => row
-            .azimuth_deg
-            .map_or_else(empty, |deg| format!("{deg:.0}°")),
+        HeardColumn::Distance => {
+            let distance = row.distance_km.map(|km| distance_text(km, unit));
+            distance.map_or_else(empty, |text| about(row, text, lang))
+        }
+        HeardColumn::Azimuth => {
+            let azimuth = row.azimuth_deg.map(|deg| format!("{deg:.0}°"));
+            azimuth.map_or_else(empty, |text| about(row, text, lang))
+        }
         HeardColumn::Band if row.band.is_empty() => empty(),
         HeardColumn::Band => row.band.to_string(),
         HeardColumn::Mode if row.heard.mode.is_empty() => empty(),
@@ -59,6 +65,29 @@ fn cell_text(row: &HeardRow, column: HeardColumn, now: i64, unit: &str, lang: La
         HeardColumn::Time => age_text(now - row.heard.at, lang),
         HeardColumn::Source => row.heard.source.label().to_string(),
     }
+}
+
+/// Wartość z „ok.”, gdy miejsce odbiorcy to tylko środek kraju z prefiksu.
+fn about(row: &HeardRow, value: String, lang: Language) -> String {
+    if !row.is_approximate() {
+        return value;
+    }
+    Msg::new(key::HEARING_ABOUT).arg("value", value).text(lang)
+}
+
+/// Zgłoszenie w jednej linii (podpowiedź na mapie).
+pub(crate) fn row_text(row: &HeardRow, now: i64, unit: &str, lang: Language) -> String {
+    let columns = [
+        HeardColumn::Receiver,
+        HeardColumn::Band,
+        HeardColumn::Mode,
+        HeardColumn::Snr,
+        HeardColumn::Distance,
+        HeardColumn::Time,
+        HeardColumn::Source,
+    ];
+    let cells = columns.map(|column| cell_text(row, column, now, unit, lang));
+    cells.join(" · ")
 }
 
 /// Jedno pasmo podsumowania.
@@ -85,11 +114,23 @@ pub(crate) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) -> bool {
         ui.colored_label(ui.palette().text_muted, tr(key::HEARING_EMPTY, lang));
         return changed;
     }
+    render_filters(app, ui);
+    app.refresh_hearing_rows();
     for band in &app.hearing.bands {
         ui.label(band_text(band, &app.config.distance_unit, lang));
     }
-    render_filters(app, ui);
-    app.refresh_hearing_rows();
+    let title = tr(key::HEARING_MAP, lang);
+    egui::CollapsingHeader::new(title)
+        .id_salt("hearing_map")
+        .default_open(true)
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| legend(ui, app.hearing.lost, lang));
+            crate::gui::world_map::render_hearing_map(app, ui, 260.0);
+        });
+    egui::CollapsingHeader::new(tr(key::HEARING_DIRECTIONS, lang))
+        .id_salt("hearing_directions")
+        .default_open(true)
+        .show(ui, |ui| render_directions(app, ui));
     render_table(app, ui);
     let hint = egui::RichText::new(tr(key::HEARING_SNR_HINT, lang)).small();
     ui.colored_label(ui.palette().text_muted, hint);
@@ -155,15 +196,149 @@ fn render_query(app: &mut SpLogApp, ui: &mut egui::Ui) -> bool {
 fn render_filters(app: &mut SpLogApp, ui: &mut egui::Ui) {
     let lang = app.gui.appearance.language;
     let state = &mut app.hearing;
-    let bands: Vec<&str> = state.bands.iter().map(|band| band.band).collect();
+    let bands = &state.band_names;
     let modes: Vec<&str> = state.modes.iter().map(String::as_str).collect();
-    let HeardView { band, mode, .. } = &mut state.view;
+    let HeardView {
+        band, mode, window, ..
+    } = &mut state.view;
     ui.horizontal_wrapped(|ui| {
-        filter(ui, tr(key::QSO_BAND, lang), band, &bands, lang);
+        filter(ui, tr(key::QSO_BAND, lang), band, bands, lang);
         filter(ui, tr(key::QSO_MODE, lang), mode, &modes, lang);
+        window_switch(ui, window, lang);
         let count = Msg::new(key::HEARING_COUNT).arg("n", state.picked.len());
         ui.label(count.text(lang));
     });
+}
+
+fn window_switch(ui: &mut egui::Ui, window: &mut HeardWindow, lang: Language) {
+    for choice in HeardWindow::ALL {
+        let name = match choice {
+            HeardWindow::Quarter => key::HEARING_WINDOW_QUARTER,
+            HeardWindow::Hour => key::HEARING_WINDOW_HOUR,
+            HeardWindow::Day => key::HEARING_WINDOW_DAY,
+        };
+        ui.selectable_value(window, choice, tr(name, lang));
+    }
+}
+
+/// Co znaczą kształty i ilu odbiorców nie ma na mapie.
+fn legend(ui: &mut egui::Ui, lost: usize, lang: Language) {
+    let palette = ui.palette();
+    for (source, approximate, text) in [
+        (
+            HeardSource::PskReporter,
+            false,
+            HeardSource::PskReporter.label(),
+        ),
+        (HeardSource::Rbn, true, HeardSource::Rbn.label()),
+        (
+            HeardSource::PskReporter,
+            true,
+            tr(key::HEARING_APPROXIMATE, lang),
+        ),
+    ] {
+        let size = egui::vec2(14.0, 14.0);
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let (color, edge) = (palette.text_primary, palette.border);
+        let mark = heard_shape(rect.center(), source, approximate, color, edge);
+        ui.painter().add(mark);
+        ui.label(egui::RichText::new(text).size(10.0));
+    }
+    if lost > 0 {
+        let lost = Msg::new(key::HEARING_LOST).arg("n", lost).text(lang);
+        ui.colored_label(palette.warning, egui::RichText::new(lost).size(10.0));
+    }
+}
+
+/// Okno czasu, legenda i braki w pasku mapy świata. Filtr pasma i emisji jest przy liście.
+pub(crate) fn map_controls(app: &mut SpLogApp, ui: &mut egui::Ui) {
+    let lang = app.gui.appearance.language;
+    app.refresh_hearing_rows();
+    window_switch(ui, &mut app.hearing.view.window, lang);
+    app.refresh_hearing_rows();
+    let state = &app.hearing;
+    if state.picked.is_empty() {
+        ui.label(tr(key::HEARING_NO_REPORTS, lang));
+        return;
+    }
+    let HeardView { band, mode, .. } = &state.view;
+    let filters: Vec<&str> = [band, mode]
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .collect();
+    if !filters.is_empty() {
+        ui.label(filters.join(" · "));
+    }
+    legend(ui, state.lost, lang);
+}
+
+/// Osiem kierunków na pasmo; zaznaczony kierunek jest podświetlony na mapach.
+fn render_directions(app: &mut SpLogApp, ui: &mut egui::Ui) {
+    let lang = app.gui.appearance.language;
+    let muted = ui.palette().text_muted;
+    if app.hearing.directions.is_empty() {
+        let why = match locator_to_coordinates(&app.config.station.gridsquare) {
+            Ok(_) => key::HEARING_DIRECTIONS_EMPTY,
+            Err(_) => key::HEARING_DIRECTIONS_NO_LOCATOR,
+        };
+        ui.colored_label(muted, tr(why, lang));
+        return;
+    }
+    ui.colored_label(muted, tr(key::HEARING_DIRECTIONS_HINT, lang));
+    let now = app.feeds.clock.now().unix;
+    let unit = &app.config.distance_unit;
+    let state = &mut app.hearing;
+    let cell = |sector: usize, band: &str| {
+        let mut cells = state.directions.iter();
+        cells.find(|cell| cell.sector == sector && cell.band == band)
+    };
+    let shown = |band: &&&str| state.directions.iter().any(|cell| cell.band == **band);
+    let bands: Vec<&str> = state.band_names.iter().filter(shown).copied().collect();
+    let (mut chosen, mut hovered) = (state.sector, None);
+    egui::ScrollArea::horizontal()
+        .id_salt("hearing_directions_scroll")
+        .show(ui, |ui| {
+            egui::Grid::new("hearing_directions_grid")
+                .striped(true)
+                .spacing([14.0, 2.0])
+                .show(ui, |ui| {
+                    ui.label("");
+                    for band in &bands {
+                        ui.strong(*band);
+                    }
+                    ui.end_row();
+                    for (sector, name) in SECTOR_NAMES.into_iter().enumerate() {
+                        let text = format!("{name} {:.0}°", sector_azimuth(sector));
+                        let row = ui.selectable_label(chosen == Some(sector), text);
+                        if row.clicked() {
+                            chosen = (chosen != Some(sector)).then_some(sector);
+                        }
+                        if row.hovered() {
+                            hovered = Some((sector, ui.ctx().cumulative_frame_nr()));
+                        }
+                        for band in &bands {
+                            let text = cell(sector, band).map_or_else(
+                                || "—".to_string(),
+                                |cell| direction_text(cell, now, unit, lang),
+                            );
+                            ui.label(text);
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+    (state.sector, state.hovered_sector) = (chosen, hovered);
+}
+
+/// Ilu odbiorców, najdalszy i kiedy ostatnio.
+fn direction_text(cell: &Direction, now: i64, unit: &str, lang: Language) -> String {
+    let farthest = (cell.farthest.as_ref()).map_or_else(
+        || "—".to_string(),
+        |(call, km)| format!("{call} {}", distance_text(*km, unit)),
+    );
+    let age = age_text(now - cell.last, lang);
+    format!("{} · {farthest} · {age}", cell.receivers)
 }
 
 fn filter(

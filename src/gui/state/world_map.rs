@@ -4,7 +4,7 @@
 use crate::core::geo::Coordinates;
 use crate::core::map_point::CountryGuess;
 use crate::core::map_projection::MapProjection;
-use crate::gui::map_layers::{BeamPlane, MapSurface, NightPlane, RoutePlane};
+use crate::gui::map_layers::{BeamPlane, MapSurface, NightPlane, RoutePlane, SectorPlane};
 use crate::gui::map_view::MapView;
 
 /// Wartość z pamięci: liczona od nowa tylko po zmianie klucza (F-03).
@@ -74,6 +74,10 @@ pub struct WorldMapState {
     pub marker_places: Kept<(Option<(String, u64)>, MapProjection), Vec<Place>>,
     pub beam: Kept<(Coordinates, f64, f64, MapProjection), BeamPlane>,
     pub route: Kept<(Coordinates, Coordinates, MapProjection), RoutePlane>,
+    /// „Kto mnie słyszy”: znaki (wersja wyboru) i zaznaczony kierunek.
+    pub heard_places: Kept<(u64, MapProjection), Vec<Place>>,
+    pub heard_shapes: Kept<(u64, MapView, crate::gui::theme::MapColors), Vec<eframe::egui::Shape>>,
+    pub sector: Kept<(Coordinates, usize, MapProjection), SectorPlane>,
 }
 
 /// Karta wskazanego punktu mapy.
@@ -201,6 +205,9 @@ impl Default for WorldMapState {
             marker_places: Kept::default(),
             beam: Kept::default(),
             route: Kept::default(),
+            heard_places: Kept::default(),
+            heard_shapes: Kept::default(),
+            sector: Kept::default(),
         }
     }
 }

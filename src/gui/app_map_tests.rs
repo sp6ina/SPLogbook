@@ -17,7 +17,7 @@ use crate::gui::map_layers::route_texts;
 use crate::gui::theme::{MapColors, Palette, ThemeExt};
 use eframe::egui::accesskit::Role;
 
-fn map_view(app: &mut SpLogApp, ui: &mut egui::Ui) {
+pub(super) fn map_view(app: &mut SpLogApp, ui: &mut egui::Ui) {
     crate::gui::world_map::render_world_map_content(app, ui);
 }
 
@@ -27,7 +27,7 @@ fn draw(app: &mut SpLogApp) -> Vec<egui::epaint::ClippedShape> {
     s17g_frame(&ctx, app, Vec::new(), &mut map_view)
 }
 
-fn texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+pub(super) fn texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
     let mut out = Vec::new();
     for clipped in shapes {
         collect_text_shapes(&clipped.shape, &mut out);
@@ -36,7 +36,10 @@ fn texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
 }
 
 /// Wierzchołki wypełnione kolorem `color`: z wielokątów i z siatek.
-fn filled(shapes: &[egui::epaint::ClippedShape], color: egui::Color32) -> Vec<egui::Pos2> {
+pub(super) fn filled(
+    shapes: &[egui::epaint::ClippedShape],
+    color: egui::Color32,
+) -> Vec<egui::Pos2> {
     fn walk(shape: &egui::Shape, color: egui::Color32, out: &mut Vec<egui::Pos2>) {
         match shape {
             egui::Shape::Path(path) if path.fill == color => out.extend(&path.points),
@@ -55,7 +58,7 @@ fn filled(shapes: &[egui::epaint::ClippedShape], color: egui::Color32) -> Vec<eg
     out
 }
 
-fn shown_palette() -> Palette {
+pub(super) fn shown_palette() -> Palette {
     let ctx = egui::Context::default();
     let mut palette = None;
     let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {

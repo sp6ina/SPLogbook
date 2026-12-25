@@ -50,13 +50,13 @@ fn v160_3a_the_two_sources_are_never_mixed() {
         ],
         NOW,
     );
-    let rows = rows(&set, None, |_| String::new());
+    let rows = rows(&set, None, |_| (String::new(), None));
     let view = HeardView {
         column: HeardColumn::Snr,
         ..HeardView::default()
     };
     let listed: Vec<_> = view
-        .select(&rows)
+        .select(&rows, NOW)
         .into_iter()
         .map(|i| (rows[i].heard.source, rows[i].heard.snr_db.unwrap()))
         .collect();
@@ -118,8 +118,8 @@ fn v160_3a_without_a_receiver_locator_there_is_no_distance() {
     );
     let station = locator_to_coordinates("JO81").ok();
     let country = |call: &str| match call {
-        "XX0TST" => String::new(),
-        other => other[..1].to_string(),
+        "XX0TST" => (String::new(), None),
+        other => (other[..1].to_string(), None),
     };
     let rows = rows(&set, station, country);
     let order = |ascending| {
@@ -128,7 +128,7 @@ fn v160_3a_without_a_receiver_locator_there_is_no_distance() {
             ascending,
             ..HeardView::default()
         };
-        let picked = view.select(&rows);
+        let picked = view.select(&rows, NOW);
         let calls = picked.into_iter().map(|i| rows[i].heard.receiver.as_str());
         calls.collect::<Vec<_>>()
     };
@@ -160,17 +160,156 @@ fn v160_3a_the_view_filters_by_band_and_mode() {
         [digital, heard(PskReporter, "G0TST", 7_010_000, NOW, None)],
         NOW,
     );
-    let rows = rows(&set, None, |_| String::new());
+    let rows = rows(&set, None, |_| (String::new(), None));
     let count = |band: Option<&str>, mode: Option<&str>| {
         let view = HeardView {
             band: band.map(str::to_string),
             mode: mode.map(str::to_string),
             ..HeardView::default()
         };
-        view.select(&rows).len()
+        view.select(&rows, NOW).len()
     };
     assert_eq!(count(None, None), 2);
     assert_eq!(count(Some("20m"), None), 1);
     assert_eq!(count(None, Some("CW")), 1);
     assert_eq!(count(Some("20m"), Some("CW")), 0);
+}
+
+fn approximate(call: &str) -> (String, Option<Coordinates>) {
+    let place = |name: &str, lat, lon| (name.to_string(), Some(Coordinates::new(lat, lon)));
+    match &call[..1] {
+        "K" => place("United States", 37.6, -91.9),
+        "J" => place("Japan", 36.4, 138.4),
+        "G" => place("England", 52.8, -1.5),
+        _ => (String::new(), None),
+    }
+}
+
+/// Miejsce z prefiksu to przybliżenie: jest osobno oznaczone i nie zostaje „najdalszym”.
+/// Odbiorca o nieznanym prefiksie jest na liście, ale nie na mapie, i program go liczy.
+#[test]
+fn v160_3b_a_place_from_the_prefix_is_approximate_and_never_the_farthest() {
+    let mut set = HeardSet::default();
+    let mut near = heard(PskReporter, "G0TST", 14_025_000, NOW - 9, None);
+    near.locator = Some("IO91wm".to_string());
+    let mut no_locator = heard(PskReporter, "JA0TST", 14_025_000, NOW - 8, None);
+    no_locator.locator = None;
+    let reports = [
+        near,
+        no_locator,
+        heard(Rbn, "K0TST", 14_025_000, NOW - 7, None),
+        heard(Rbn, "K1TST", 14_025_000, NOW - 6, None),
+        heard(Rbn, "K1TST", 7_010_000, NOW - 5, None),
+        heard(Rbn, "X0TST", 7_010_000, NOW - 4, None),
+        heard(Rbn, "X0TST", 14_025_000, NOW - 3, None),
+    ];
+    set.extend(reports, NOW);
+    let station = locator_to_coordinates("JO81").ok();
+    let rows = rows(&set, station, approximate);
+    let row = |call: &str| rows.iter().find(|row| row.heard.receiver == call).unwrap();
+    assert!(!row("G0TST").is_approximate() && row("K0TST").is_approximate());
+    assert!(row("JA0TST").distance_km.unwrap() > 8000.0);
+    assert_eq!(row("JA0TST").exact_distance_km(), None);
+    assert_eq!((row("X0TST").place, row("X0TST").distance_km), (None, None));
+
+    let bands = summary(&rows);
+    let farthest = |i: usize| bands[i].farthest.as_ref().map(|(call, _)| call.as_str());
+    assert_eq!((bands[0].band, farthest(0)), ("40m", None));
+    assert_eq!((bands[1].band, farthest(1)), ("20m", Some("G0TST")));
+
+    let view = HeardView::default();
+    let (marks, lost) = map::marks(&rows, &view.select(&rows, NOW));
+    assert_eq!(lost, 1, "one receiver without a place, on two bands");
+    let shown: Vec<_> = marks
+        .iter()
+        .map(|mark| (mark.source, mark.approximate, mark.band, mark.receivers))
+        .collect();
+    let expected = [
+        (PskReporter, false, "20m", 1),
+        (PskReporter, true, "20m", 1),
+        (Rbn, true, "40m", 2),
+    ];
+    assert_eq!(shown, expected, "the newest is drawn last");
+}
+
+/// Osiem kierunków na pasmo: ilu różnych odbiorców, najdalszy z lokatorem i kiedy ostatnio.
+#[test]
+fn v160_3b_the_table_of_directions_counts_receivers_by_sector_and_band() {
+    for (azimuth, sector) in [
+        (0.0, 0),
+        (22.4, 0),
+        (22.5, 1),
+        (90.0, 2),
+        (337.4, 7),
+        (337.5, 0),
+        (360.0, 0),
+        (-1.0, 0),
+    ] {
+        assert_eq!(map::sector_of(azimuth), sector, "{azimuth}");
+    }
+    let mut set = HeardSet::default();
+    let psk = |call: &str, locator: &str, hz, at| {
+        let mut report = heard(PskReporter, call, hz, at, None);
+        report.locator = Some(locator.to_string());
+        report
+    };
+    let mut again = psk("G0TST", "IO91", 14_074_000, NOW - 40);
+    again.mode = "FT8".to_string();
+    let reports = [
+        psk("G0TST", "IO91", 14_025_000, NOW - 60),
+        again,
+        psk("G1TST", "IO81", 14_025_000, NOW - 90),
+        psk("G1TST", "IO81", 7_010_000, NOW - 95),
+        heard(Rbn, "K0TST", 14_025_000, NOW - 5, None),
+        heard(Rbn, "X0TST", 14_025_000, NOW - 5, None),
+        psk("G2TST", "IO91", 5_000, NOW),
+    ];
+    set.extend(reports, NOW);
+    let station = locator_to_coordinates("JO81").ok();
+    let rows = rows(&set, station, approximate);
+    let table = map::directions(&rows);
+    let cells: Vec<_> = table
+        .iter()
+        .map(|cell| (cell.sector, cell.band, cell.receivers, cell.last))
+        .collect();
+    let expected = [
+        (6, "40m", 1, NOW - 95),
+        (6, "20m", 2, NOW - 40),
+        (7, "20m", 1, NOW - 5),
+    ];
+    assert_eq!(cells, expected);
+    assert_eq!(table[1].farthest.as_ref().unwrap().0, "G1TST");
+    assert_eq!(table[2].farthest, None, "only a skimmer by its prefix");
+    assert_eq!(map::directions(&super::rows(&set, None, approximate)), []);
+}
+
+/// Okna czasu po cofnięciu zegara: zgłoszenia „z przyszłości” znikają i nie blokują nowych, a
+/// zegar, który trochę się spieszy, nie wypycha zgłoszenia z najnowszego okna.
+#[test]
+fn v160_3b_a_moved_clock_does_not_break_the_time_windows() {
+    let mut set = HeardSet::default();
+    let report = |call: &str, at| heard(Rbn, call, 14_025_000, at, None);
+    let reports = [
+        report("AHEAD", NOW + 300),
+        report("NEW", NOW - 60),
+        report("HALF", NOW - 1800),
+        report("OLD", NOW - 7200),
+    ];
+    set.extend(reports, NOW);
+    let count = |set: &HeardSet, window, now| {
+        let rows = rows(set, None, |_| (String::new(), None));
+        let view = HeardView {
+            window,
+            ..HeardView::default()
+        };
+        view.select(&rows, now).len()
+    };
+    let counts = HeardWindow::ALL.map(|window| count(&set, window, NOW));
+    assert_eq!(counts, [2, 3, 4]);
+
+    let back = NOW - 6 * 3600;
+    set.prune(back);
+    assert!(set.is_empty(), "nothing from the future");
+    set.extend([report("NEW", back - 5)], back);
+    assert_eq!(count(&set, HeardWindow::Quarter, back), 1);
 }

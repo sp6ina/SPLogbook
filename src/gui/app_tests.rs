@@ -15220,6 +15220,8 @@ mod entry_commands;
 mod entry_data;
 #[path = "app_hearing_tests.rs"]
 mod hearing;
+#[path = "app_hearing_map_tests.rs"]
+mod hearing_map;
 #[path = "app_large_delete_tests.rs"]
 mod large_delete;
 #[path = "app_log_grid_tests.rs"]
