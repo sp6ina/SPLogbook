@@ -743,4 +743,4 @@ pub(crate) mod app_large_delete;
 mod app_layout;
 #[cfg(test)]
 #[path = "app_tests.rs"]
-mod tests;
+pub(crate) mod tests;

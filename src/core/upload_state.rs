@@ -16,6 +16,10 @@ use crate::core::upload_plan::UploadTarget;
 pub const QRZ_CONFIRMED: &str = "QRZCOM_QSO_DOWNLOAD_STATUS";
 pub const QRZ_CONFIRMED_DATE: &str = "QRZCOM_QSO_DOWNLOAD_DATE";
 
+/// Trafienie w Club Log (`Y`): QSO jest w logu drugiej stacji. ADIF nie ma na to nazwy, a
+/// potwierdzeniem to nie jest.
+pub const CLUBLOG_MATCH: &str = "APP_SPLOGBOOK_CLUBLOG_MATCH";
+
 /// Gdzie jest znacznik serwisu. Nazwy kolumn i pól są stałe, nigdy z zewnątrz.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SentField {
@@ -192,6 +196,7 @@ mod tests {
             "HAMQTH_QSO_UPLOAD_STATUS",
             "QRZCOM_QSO_DOWNLOAD_DATE",
             "APP_SPLOGBOOK_CLOUDLOG_UPLOAD_STATUS",
+            CLUBLOG_MATCH,
         ] {
             confirmed.extra_fields.push((name.into(), "Y".into()));
         }

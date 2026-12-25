@@ -230,9 +230,10 @@ mod tests {
         config.rest_api_key = "secret-09".into();
         config.hrdlog_upload_code = "secret-10".into();
         config.hamqth_password = "secret-11".into();
+        config.clublog_token = "secret-12".into();
         config.save_with_store(&path, &store).unwrap();
         let disk = std::fs::read_to_string(&path).unwrap();
-        for index in 1..=11 {
+        for index in 1..=12 {
             assert!(!disk.contains(&format!("secret-{index:02}")));
         }
         let loaded = AppConfig::load_with_store(&path, &store).unwrap();
@@ -240,6 +241,29 @@ mod tests {
             serde_json::to_value(Secrets::from_config(&config)).unwrap(),
             serde_json::to_value(Secrets::from_config(&loaded)).unwrap()
         );
+    }
+
+    /// Wpis z pęku kluczy zapisany starszą wersją nie zna nowych pól, a ma się wczytać cały.
+    #[test]
+    fn v160_4b_a_store_entry_from_an_older_version_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("station_config.json");
+        let store = FakeStore::default();
+        let mut config = AppConfig::default();
+        config.lotw_password = "secret-02".into();
+        config.clublog_token = "secret-12".into();
+        config.save_with_store(&path, &store).unwrap();
+        for item in store.items.lock().unwrap().values_mut() {
+            let mut json: serde_json::Value = serde_json::from_str(item).unwrap();
+            json.as_object_mut()
+                .unwrap()
+                .remove("clublog_token")
+                .unwrap();
+            *item = json.to_string();
+        }
+        let loaded = AppConfig::load_with_store(&path, &store).unwrap();
+        assert_eq!(loaded.lotw_password, "secret-02");
+        assert_eq!(loaded.clublog_token, "");
     }
 
     #[test]
@@ -316,6 +340,9 @@ struct Secrets {
     eqsl_password: String,
     clublog_password: String,
     clublog_api_key: String,
+    /// Od `v1.6.0` #4; wpis w pęku kluczy zapisany wcześniej go nie ma.
+    #[serde(default)]
+    clublog_token: String,
     cloudlog_api_key: String,
     rest_api_key: String,
     hrdlog_upload_code: String,
@@ -332,6 +359,7 @@ impl Secrets {
             eqsl_password: c.eqsl_password.clone(),
             clublog_password: c.clublog_password.clone(),
             clublog_api_key: c.clublog_api_key.clone(),
+            clublog_token: c.clublog_token.clone(),
             cloudlog_api_key: c.cloudlog_api_key.clone(),
             rest_api_key: c.rest_api_key.clone(),
             hrdlog_upload_code: c.hrdlog_upload_code.clone(),
@@ -348,6 +376,7 @@ impl Secrets {
             &self.eqsl_password,
             &self.clublog_password,
             &self.clublog_api_key,
+            &self.clublog_token,
             &self.cloudlog_api_key,
             &self.rest_api_key,
             &self.hrdlog_upload_code,
@@ -365,6 +394,7 @@ impl Secrets {
         c.eqsl_password = self.eqsl_password;
         c.clublog_password = self.clublog_password;
         c.clublog_api_key = self.clublog_api_key;
+        c.clublog_token = self.clublog_token;
         c.cloudlog_api_key = self.cloudlog_api_key;
         c.rest_api_key = self.rest_api_key;
         c.hrdlog_upload_code = self.hrdlog_upload_code;

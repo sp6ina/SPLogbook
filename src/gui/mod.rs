@@ -17,6 +17,7 @@ pub mod callers_panel;
 pub mod cat_diagnostics;
 pub mod cat_settings;
 pub mod changelog;
+pub mod clublog_view;
 pub mod clubs_editor;
 pub mod cluster_panel;
 pub mod command_palette;

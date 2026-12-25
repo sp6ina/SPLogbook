@@ -340,9 +340,17 @@ fn a_low_01_control_characters_and_long_text_do_not_break_fts() {
     assert_eq!(ids(&db.search_qsos_advanced(&repeated).unwrap()), vec![id]);
 }
 
-/// Filtr „potwierdzone w QRZ” daje to samo z SQL i z indeksu.
+/// Filtry „potwierdzone w QRZ” i „jest w logu drugiej stacji” dają to samo z SQL i z indeksu.
 #[test]
-fn v160_4b_the_qrz_filter_matches_sql_and_index() {
+fn v160_4b_the_service_filters_match_sql_and_index() {
+    use crate::core::upload_state::{CLUBLOG_MATCH, QRZ_CONFIRMED};
+    for field in [QRZ_CONFIRMED, CLUBLOG_MATCH] {
+        service_filter(field);
+    }
+}
+
+fn service_filter(field: &str) {
+    let qrz = field == crate::core::upload_state::QRZ_CONFIRMED;
     let db = LogDatabase::open_in_memory().unwrap();
     let mut ids = Vec::new();
     for (call, status) in [("K1AA", Some("Y")), ("K2BB", Some("N")), ("K3CC", None)] {
@@ -350,14 +358,14 @@ fn v160_4b_the_qrz_filter_matches_sql_and_index() {
         qso.qso_date = "20261201".into();
         qso.time_on = "1200".into();
         if let Some(status) = status {
-            let field = crate::core::upload_state::QRZ_CONFIRMED.to_string();
-            qso.extra_fields.push((field, status.into()));
+            qso.extra_fields.push((field.to_string(), status.into()));
         }
         ids.push(db.insert_qso(&qso).unwrap());
     }
     let found = |wanted| {
         let filter = AdvancedQsoFilter {
-            qrz_confirmed: Some(wanted),
+            qrz_confirmed: qrz.then_some(wanted),
+            clublog_match: (!qrz).then_some(wanted),
             journal_id: Some("DEFAULT".into()),
             ..AdvancedQsoFilter::default()
         };
@@ -372,6 +380,5 @@ fn v160_4b_the_qrz_filter_matches_sql_and_index() {
     };
     assert_eq!(found(true), ids[..1]);
     assert_eq!(found(false), ids[1..]);
-    let field = crate::core::upload_state::QRZ_CONFIRMED;
     assert_eq!(db.marked_ids("DEFAULT", field).unwrap(), ids[..1]);
 }

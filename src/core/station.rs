@@ -609,6 +609,12 @@ pub struct AppConfig {
     pub clublog_password: String,
     #[serde(skip_serializing)]
     pub clublog_api_key: String,
+    /// Token REST API v1; podany wybiera nową drogę zamiast e-maila, hasła i klucza.
+    #[serde(default, skip_serializing)]
+    pub clublog_token: String,
+    /// Znak konta, do którego należy token. Wychodzi w `User-Agent` i tylko do Club Log.
+    #[serde(default)]
+    pub clublog_account_callsign: String,
 
     // Konfiguracja Cloudlog REST API
     pub cloudlog_url: String,
@@ -914,6 +920,8 @@ impl std::fmt::Debug for AppConfig {
             .field("clublog_email", &self.clublog_email)
             .field("clublog_password", &"<redacted>")
             .field("clublog_api_key", &"<redacted>")
+            .field("clublog_token", &"<redacted>")
+            .field("clublog_account_callsign", &self.clublog_account_callsign)
             .field("cloudlog_url", &self.cloudlog_url)
             .field("cloudlog_api_key", &"<redacted>")
             .field("cloudlog_station_id", &self.cloudlog_station_id)
@@ -2231,6 +2239,8 @@ impl Default for AppConfig {
             clublog_email: String::new(),
             clublog_password: String::new(),
             clublog_api_key: String::new(),
+            clublog_token: String::new(),
+            clublog_account_callsign: String::new(),
 
             cloudlog_url: String::new(),
             cloudlog_api_key: String::new(),
@@ -2672,6 +2682,7 @@ mod tests {
         cfg.rest_api_key = "TEST_SECRET_DO_NOT_USE_REST_9".into();
         cfg.hrdlog_upload_code = "TEST_SECRET_DO_NOT_USE_HRD_10".into();
         cfg.hamqth_password = "TEST_SECRET_DO_NOT_USE_HAMQTH_11".into();
+        cfg.clublog_token = "TEST_SECRET_DO_NOT_USE_CLUBTOKEN_12".into();
 
         let debug_out = format!("{cfg:?}");
 

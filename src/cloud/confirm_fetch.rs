@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
-//! Pobór potwierdzeń z LoTW, eQSL i QRZ (`v1.6.0` #4, `4B`): od kiedy pytać, dowód kompletności,
+//! Pobór potwierdzeń z LoTW, eQSL i QRZ oraz trafień z Club Log (`v1.6.0` #4, `4B`): od kiedy pytać, dowód kompletności,
 //! zapis do dziennika i dopiero na końcu nowy znacznik. Przerwanie w dowolnym miejscu zostawia
 //! stary znacznik, więc następny pobór zaczyna od tego samego miejsca.
 
+use crate::cloud::clublog::{Access, Budget, ClubLogApi, ClubLogError, List};
 use crate::cloud::eqsl::EqslClient;
 use crate::cloud::lotw::{self, LotwError};
 use crate::cloud::qrz_logbook::{self, QrzError, QrzRecord, Which};
@@ -13,7 +14,9 @@ use crate::core::confirm_sync::{
     RemoteConfirmation, Since, choose_since, merge_other_calls, merge_pending,
 };
 use crate::core::database::DbHandle;
-use crate::core::database::confirm_match::{Applied, ConfirmScope, apply_confirmations};
+use crate::core::database::confirm_match::{
+    Applied, CardRequest, ConfirmScope, apply_confirmations,
+};
 use crate::core::i18n::{Msg, key};
 use crate::core::log_compare::{Comparer, Comparison};
 use std::collections::HashSet;
@@ -28,6 +31,8 @@ pub struct FetchJob {
     pub login: String,
     /// Hasło albo klucz API dziennika QRZ.
     pub password: String,
+    /// Token i znaki Club Log; tylko dla tego serwisu.
+    pub clublog: Option<Access>,
     /// Dane z kart drugiej stacji do uzupełnienia pustych pól (tylko LoTW).
     pub detail: bool,
     /// Polecenie „Pobierz wszystko od nowa”.
@@ -41,6 +46,7 @@ impl std::fmt::Debug for FetchJob {
             .field("scope", &self.scope)
             .field("login", &self.login)
             .field("password", &"<redacted>")
+            .field("clublog", &self.clublog)
             .field("detail", &self.detail)
             .field("everything", &self.everything)
             .finish_non_exhaustive()
@@ -67,11 +73,24 @@ impl FetchJob {
 pub struct FetchEndpoints {
     lotw: String,
     qrz: String,
+    clublog: String,
+    /// Licznik żądań do Club Log, wspólny z kolejką wysyłki.
+    pub clublog_budget: Arc<Budget>,
     #[cfg(test)]
     eqsl: String,
 }
 
 impl FetchEndpoints {
+    /// Klient Club Log pod tym adresem.
+    #[must_use]
+    pub fn clublog<'a>(&'a self, access: &'a Access) -> ClubLogApi<'a> {
+        ClubLogApi {
+            base: &self.clublog,
+            budget: &self.clublog_budget,
+            access,
+        }
+    }
+
     #[must_use]
     pub fn official() -> Self {
         // Test, który zapomni o atrapie, trafia w zamknięty port, a nie do serwisu.
@@ -81,6 +100,8 @@ impl FetchEndpoints {
         Self {
             lotw: lotw::LOTW_REPORT_ENDPOINT.to_string(),
             qrz: crate::cloud::qrz::QRZ_LOGBOOK_URL.to_string(),
+            clublog: crate::cloud::clublog::CLUBLOG_API_URL.to_string(),
+            clublog_budget: Arc::default(),
         }
     }
 
@@ -89,7 +110,18 @@ impl FetchEndpoints {
         Self {
             lotw: format!("{base}/lotw"),
             qrz: format!("{base}/qrz"),
+            clublog: format!("{base}/clublog"),
+            clublog_budget: Arc::default(),
             eqsl: format!("{base}/eqsl"),
+        }
+    }
+
+    /// Atrapa samego Club Log pod dokładnym adresem.
+    #[cfg(test)]
+    pub(crate) fn fake_clublog(base: &str) -> Self {
+        Self {
+            clublog: base.to_string(),
+            ..Self::official()
         }
     }
 }
@@ -100,6 +132,7 @@ pub enum FetchError {
     Lotw(LotwError),
     Eqsl(String),
     Qrz(QrzError),
+    ClubLog(ClubLogError),
     Database(String),
     /// Potwierdzenia są w dzienniku, ale pliku ze znacznikiem nie dało się zapisać.
     Marker(String),
@@ -119,6 +152,7 @@ impl FetchError {
             Self::Lotw(error) => Msg::new(key::CONFIRM_ERR_SERVICE).arg("err", error),
             Self::Eqsl(error) => Msg::new(key::CONFIRM_ERR_SERVICE).arg("err", error),
             Self::Qrz(error) => error.msg(),
+            Self::ClubLog(error) => error.msg(),
             Self::Database(error) => Msg::new(key::CONFIRM_ERR_DATABASE).arg("err", error),
             Self::Marker(error) => Msg::new(key::CONFIRM_ERR_MARKER).arg("err", error),
             Self::Stopped => Msg::new(key::CONFIRM_ERR_STOPPED),
@@ -138,6 +172,8 @@ pub struct FetchDone {
     pub applied: Applied,
     /// Lista bez pary się nie zmieściła i potrzebny jest pełny pobór.
     pub overflow: bool,
+    /// Serwis przerwał w połowie; to, co przyszło, jest zapisane, a następny pobór zacznie dalej.
+    pub partial: Option<ClubLogError>,
 }
 
 /// Raport serwisu po odczytaniu.
@@ -146,6 +182,7 @@ struct Report {
     received: usize,
     /// Od kiedy pytać następnym razem; `None` zostawia poprzednią wartość.
     marker: Option<String>,
+    partial: Option<ClubLogError>,
 }
 
 /// Pobiera, wpisuje do dziennika i zapisuje nowy znacznik — w tej kolejności.
@@ -183,7 +220,7 @@ async fn since_for(
     job: &FetchJob,
     key: &MarkerKey,
 ) -> Result<Since, FetchError> {
-    if !job.scope.service.is_incremental() {
+    if job.scope.service == ConfirmService::Qrz {
         return Ok(Since::Everything(FullReason::Asked));
     }
     let states = store.of_journal(&job.scope.journal);
@@ -199,7 +236,13 @@ async fn since_for(
         }
         None => None,
     };
-    Ok(choose_since(&states, key, check, job.everything))
+    Ok(match choose_since(&states, key, check, job.everything) {
+        // Club Log nie ma „od kiedy”; bez miejsca do dokończenia pobiera się wszystko.
+        Since::Everything(_) if job.scope.service == ConfirmService::ClubLog => {
+            Since::Everything(FullReason::Asked)
+        }
+        since => since,
+    })
 }
 
 async fn download(
@@ -228,6 +271,7 @@ async fn download(
                 received: report.records,
                 items: report.confirmations,
                 marker: report.last_qsl,
+                partial: None,
             })
         }
         ConfirmService::Eqsl => {
@@ -250,6 +294,7 @@ async fn download(
                 marker: crate::cloud::eqsl::next_since(&items, today),
                 items,
                 received,
+                partial: None,
             })
         }
         ConfirmService::Qrz => {
@@ -265,9 +310,96 @@ async fn download(
                 items,
                 received,
                 marker: None,
+                partial: None,
             })
         }
+        ConfirmService::ClubLog => {
+            let start = match since {
+                Since::Marker(cursor) => Some(cursor.clone()),
+                Since::Everything(_) => None,
+            };
+            let access = clublog_access(job)?;
+            clublog_rows(endpoints.clublog(access), List::Matches, start).await
+        }
     }
+}
+
+fn clublog_access(job: &FetchJob) -> Result<&Access, FetchError> {
+    let missing = || FetchError::ClubLog(ClubLogError::Refused("-".to_string()));
+    job.clublog.as_ref().ok_or_else(missing)
+}
+
+/// Najwięcej stron jednej listy Club Log (zwykła strona ma tysiąc wierszy).
+const CLUBLOG_PAGES: usize = 400;
+/// Tyle najwyżej pobór czeka sam na nową minutę limitu.
+const SHORT_WAIT_SECS: u64 = 61;
+
+/// Czyta listę do końca. Gdy serwis przerwie w połowie, oddaje to, co przyszło, i miejsce, od
+/// którego trzeba dokończyć.
+async fn clublog_rows(
+    api: ClubLogApi<'_>,
+    list: List,
+    start: Option<String>,
+) -> Result<Report, FetchError> {
+    let mut report = Report {
+        items: Vec::new(),
+        received: 0,
+        marker: None,
+        partial: None,
+    };
+    let mut cursor = start;
+    let mut restarted = false;
+    for _ in 0..CLUBLOG_PAGES {
+        match api.page(list, cursor.as_deref()).await {
+            Ok(page) => {
+                report.received += page.rows.len() + page.unreadable;
+                report.items.extend(page.rows);
+                let Some(next) = page.next else {
+                    return Ok(report);
+                };
+                // Ta sama strona w kółko: serwis nie prowadzi dalej.
+                if cursor.as_ref() == Some(&next) {
+                    return Err(FetchError::ClubLog(ClubLogError::Shape));
+                }
+                cursor = Some(next);
+            }
+            Err(ClubLogError::Cursor) if !restarted => {
+                restarted = true;
+                cursor = None;
+                report.items.clear();
+                report.received = 0;
+            }
+            Err(ClubLogError::Later(secs)) if secs <= SHORT_WAIT_SECS => {
+                tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+            }
+            Err(error) if !report.items.is_empty() => {
+                report.marker = cursor;
+                report.partial = Some(error);
+                return Ok(report);
+            }
+            Err(error) => return Err(FetchError::ClubLog(error)),
+        }
+    }
+    report.marker = cursor;
+    report.partial = Some(ClubLogError::Later(0));
+    Ok(report)
+}
+
+/// Prośby o kartę z Club Log (OQRS) razem z QSO, których dotyczą. Niczego nie zapisuje.
+pub async fn fetch_card_requests(
+    db: DbHandle,
+    job: FetchJob,
+    endpoints: FetchEndpoints,
+) -> Result<Vec<CardRequest>, FetchError> {
+    let access = clublog_access(&job)?;
+    let report = tokio::select! {
+        report = clublog_rows(endpoints.clublog(access), List::Oqrs, None) => report?,
+        () = stopped(&job.stop) => return Err(FetchError::Stopped),
+    };
+    let scope = job.scope.clone();
+    db.read(move |db| db.card_requests(&scope, report.items))
+        .await
+        .map_err(|error| FetchError::Database(error.to_string()))
 }
 
 fn qrz_error(error: QrzError) -> FetchError {
@@ -347,7 +479,10 @@ fn save(
     store
         .put(FetchState {
             key,
-            marker: report.marker.or(old_marker),
+            marker: match job.scope.service {
+                ConfirmService::ClubLog => report.marker,
+                _ => report.marker.or(old_marker),
+            },
             witness,
             fetched_at: now,
             last_new: applied.new.len(),
@@ -363,6 +498,7 @@ fn save(
         refused,
         applied,
         overflow,
+        partial: report.partial,
     })
 }
 

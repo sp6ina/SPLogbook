@@ -25,6 +25,15 @@ pub async fn exchange(
     request: reqwest::RequestBuilder,
     secrets: &[&str],
 ) -> Result<Reply, SendOutcome> {
+    exchange_with(request, secrets, |_| {}).await
+}
+
+/// Jak [`exchange`], a `headers` widzi nagłówki odpowiedzi.
+pub(crate) async fn exchange_with(
+    request: reqwest::RequestBuilder,
+    secrets: &[&str],
+    headers: impl FnOnce(&reqwest::header::HeaderMap),
+) -> Result<Reply, SendOutcome> {
     let response = request.send().await.map_err(|error| {
         let reason = redact(&crate::core::http::sanitize_network_error(&error), secrets);
         // Połączenie nie powstało albo żądania nie dało się zbudować: serwis nic nie dostał.
@@ -36,6 +45,7 @@ pub async fn exchange(
     })?;
     let status = response.status().as_u16();
     let retry_after = retry_after_of(&response);
+    headers(response.headers());
     let body = crate::core::http::read_text_capped(response, crate::core::http::API_RESPONSE_LIMIT)
         .await
         .ok()
@@ -80,7 +90,7 @@ pub fn redact(text: &str, secrets: &[&str]) -> String {
 }
 
 /// Krótki powód w jednym wierszu: kod HTTP i treść bez znaczników HTML.
-fn say(status: u16, body: &str) -> String {
+pub(crate) fn say(status: u16, body: &str) -> String {
     let mut text = String::new();
     let mut in_tag = false;
     for c in body.chars() {
@@ -124,7 +134,7 @@ fn by_status(reply: &Reply) -> Option<SendOutcome> {
 }
 
 /// Kod wspólny albo reguła serwisu dla przeczytanej treści.
-fn classify(reply: &Reply, service: impl FnOnce(&str) -> SendOutcome) -> SendOutcome {
+pub(crate) fn classify(reply: &Reply, service: impl FnOnce(&str) -> SendOutcome) -> SendOutcome {
     by_status(reply).unwrap_or_else(|| match &reply.body {
         Some(body) => service(body),
         None if reply.status < 300 => SendOutcome::Unknown(format!("HTTP {}: ?", reply.status)),

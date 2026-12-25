@@ -10690,7 +10690,10 @@ fn p1_f20_preceded_by(source: &str, position: usize, needle: &str, window: usize
 
 #[test]
 fn p1_f20_upload_selection_is_journal_scoped_guard() {
-    let gui = p1_f20_read("src/gui/online_sync.rs");
+    // Zakładki okna synchronizacji leżą w kilku plikach.
+    let gui = ["src/gui/online_sync.rs", "src/gui/clublog_view.rs"]
+        .map(p1_f20_read)
+        .concat();
     let orchestration = p1_f20_read("src/gui/online_sync_upload.rs");
     let selection = p1_f20_read("src/core/database/upload_selection.rs");
 
@@ -10703,7 +10706,7 @@ fn p1_f20_upload_selection_is_journal_scoped_guard() {
     ] {
         assert!(
             !gui.contains(forbidden),
-            "F-20: src/gui/online_sync.rs must not contain `{forbidden}`"
+            "F-20: the online services window must not contain `{forbidden}`"
         );
     }
 
@@ -13858,4 +13861,49 @@ fn v160_release_workflow_runs_only_on_version_tags_and_manual_dispatch() {
         nightly.contains("  schedule:\n") && nightly.contains("  workflow_dispatch:\n"),
         "perf-nightly.yml must keep its schedule and manual dispatch:\n{nightly}"
     );
+}
+
+/// `v1.6.0` #4 (`4B`): Club Log potrafi skasować cały log jednym parametrem. Kod Club Log nie
+/// zna tego słowa, więc nie wyśle go nawet przez pomyłkę.
+#[test]
+fn v160_4b_clublog_code_never_asks_to_clear_the_log() {
+    let mut files = Vec::new();
+    for dir in ["src/cloud", "src/gui"] {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if name.starts_with("clublog") && !name.ends_with("_tests.rs") {
+                files.push((name, std::fs::read_to_string(&path).unwrap()));
+            }
+        }
+    }
+    let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+    for expected in ["clublog.rs", "clublog_file.rs", "clublog_view.rs"] {
+        assert!(names.contains(&expected), "{expected}: {names:?}");
+    }
+    for (name, source) in &files {
+        assert!(!source.to_lowercase().contains("clear"), "{name}");
+    }
+    // Adresy Club Log są tylko w kliencie, więc żaden inny plik nie ułoży własnego żądania.
+    let mut stack = vec![std::path::PathBuf::from("src")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let shown = path.to_string_lossy().replace('\\', "/");
+            if !shown.ends_with(".rs")
+                || shown.ends_with("_tests.rs")
+                || shown.contains("cloud/clublog")
+            {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            for address in ["clublog.org/putlogs", "clublog.org/api"] {
+                assert!(!source.contains(address), "{shown}: {address}");
+            }
+        }
+    }
 }

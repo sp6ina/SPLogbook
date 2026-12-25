@@ -247,6 +247,9 @@ pub(crate) fn cancel_waiting(app: &SpLogApp, target: UploadTarget) {
 
 /// „Wznów” przy serwisie wstrzymanym po odmowie.
 pub(crate) fn resume_service(app: &SpLogApp, target: UploadTarget) {
+    if target == UploadTarget::ClubLog {
+        app.services.uploads.clublog_budget().allow_again();
+    }
     on_queue(app, target, move |db| {
         db.resume_upload_service(target)?;
         Ok(Done::default())

@@ -1078,7 +1078,7 @@ fn value_combo(
 /// Pola ADIF spoza formularza: zmiana wartości i usunięcie.
 /// Co wiadomo o QSO z serwisów poza polami formularza; nie są to potwierdzenia do dyplomów.
 fn service_state_lines(qso: &crate::core::qso::QsoRecord, lang: Language) -> Vec<String> {
-    use crate::core::upload_state::{QRZ_CONFIRMED, QRZ_CONFIRMED_DATE, extra};
+    use crate::core::upload_state::{CLUBLOG_MATCH, QRZ_CONFIRMED, QRZ_CONFIRMED_DATE, extra};
     let mut lines = Vec::new();
     if extra(qso, QRZ_CONFIRMED) == Some("Y") {
         let date = extra(qso, QRZ_CONFIRMED_DATE).unwrap_or("—");
@@ -1087,6 +1087,9 @@ fn service_state_lines(qso: &crate::core::qso::QsoRecord, lang: Language) -> Vec
                 .arg("date", date)
                 .text(lang),
         );
+    }
+    if extra(qso, CLUBLOG_MATCH) == Some("Y") {
+        lines.push(tr(key::CLUBLOG_STATE_MATCH, lang).to_string());
     }
     lines
 }

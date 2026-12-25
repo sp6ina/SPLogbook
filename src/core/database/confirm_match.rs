@@ -7,8 +7,8 @@
 
 use super::history::RecordChange;
 use super::qsl::{
-    Placed, QSL_MATCH_CHUNK_SIZE, QSL_MATCH_WINDOW_SECS, QslConfirmationRecord, epoch_seconds,
-    modes_match, same_own_call,
+    Placed, QSL_MATCH_CHUNK_SIZE, QSL_MATCH_WINDOW_SECS, QslConfirmationRecord,
+    channel_modes_match, epoch_seconds, same_own_call,
 };
 use super::schema::QslChannel;
 use super::{DbError, DbHandle, LogDatabase};
@@ -29,6 +29,7 @@ const fn channel(service: ConfirmService) -> QslChannel {
         ConfirmService::Lotw => QslChannel::Lotw,
         ConfirmService::Eqsl => QslChannel::Eqsl,
         ConfirmService::Qrz => QslChannel::Qrz,
+        ConfirmService::ClubLog => QslChannel::ClubLog,
     }
 }
 
@@ -121,6 +122,28 @@ pub struct ConfirmScope {
     pub journal: String,
     /// Znak dziennika: obowiązuje dla QSO bez własnego znaku.
     pub journal_call: String,
+}
+
+/// Prośba o kartę (OQRS) i QSO, którego dotyczy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardRequest {
+    pub asked: RemoteConfirmation,
+    /// `None`, gdy w dzienniku nie ma takiego QSO.
+    pub qso_id: Option<i64>,
+    /// `QSL_SENT` tego QSO.
+    pub card: Option<String>,
+}
+
+fn record_of(item: &RemoteConfirmation) -> QslConfirmationRecord<'_> {
+    QslConfirmationRecord {
+        callsign: &item.callsign,
+        band: &item.band,
+        mode: &item.mode,
+        qso_date: &item.qso_date,
+        time_on: item.time_on.as_deref(),
+        rdate: item.rdate.as_deref(),
+        own_call: item.own_call.as_deref(),
+    }
 }
 
 impl LogDatabase {
@@ -231,20 +254,36 @@ impl LogDatabase {
     }
 
     fn place(&self, scope: &ConfirmScope, items: &[RemoteConfirmation]) -> Result<Vec<Placed>> {
-        let records: Vec<QslConfirmationRecord<'_>> = items
-            .iter()
-            .map(|item| QslConfirmationRecord {
-                callsign: &item.callsign,
-                band: &item.band,
-                mode: &item.mode,
-                qso_date: &item.qso_date,
-                time_on: item.time_on.as_deref(),
-                rdate: item.rdate.as_deref(),
-                own_call: item.own_call.as_deref(),
-            })
-            .collect();
+        let records: Vec<QslConfirmationRecord<'_>> = items.iter().map(record_of).collect();
         let channel = channel(scope.service);
         self.place_confirmations(&scope.journal, &scope.journal_call, channel, &records)
+    }
+
+    /// QSO, o których kartę proszą inne stacje, w kolejności próśb. Niczego nie zapisuje.
+    pub fn card_requests(
+        &self,
+        scope: &ConfirmScope,
+        asked: Vec<RemoteConfirmation>,
+    ) -> Result<Vec<CardRequest>> {
+        let mut requests = Vec::with_capacity(asked.len());
+        for asked in asked {
+            let id = self.find_confirmed(
+                &scope.journal,
+                &scope.journal_call,
+                channel(scope.service),
+                &record_of(&asked),
+            )?;
+            let found = match id {
+                Some(id) => self.qsos_by_ids(&scope.journal, &[id])?.pop(),
+                None => None,
+            };
+            requests.push(CardRequest {
+                qso_id: found.as_ref().and_then(|qso| qso.id),
+                card: found.map(|qso| qso.qsl_sent),
+                asked,
+            });
+        }
+        Ok(requests)
     }
 
     /// Dlaczego potwierdzenie nie ma pary i które QSO jest najbliższe.
@@ -285,7 +324,7 @@ impl LogDatabase {
             }
             let distance = (stored - at).abs();
             let band = near.band.eq_ignore_ascii_case(item.band.trim());
-            let mode = modes_match(&near.mode, &item.mode);
+            let mode = channel_modes_match(channel(scope.service), &near.mode, &item.mode);
             let reason = match (band, mode) {
                 (true, true) if distance <= NEAR_SECS => PendingReason::OtherTime,
                 (true, false) if distance <= QSL_MATCH_WINDOW_SECS => PendingReason::OtherMode,
@@ -444,7 +483,7 @@ fn absorb(
     // tu dyplomów, więc zyski są tylko z LoTW.
     let gains = match service {
         ConfirmService::Lotw => places.add(&qso),
-        ConfirmService::Eqsl | ConfirmService::Qrz => Vec::new(),
+        ConfirmService::Eqsl | ConfirmService::Qrz | ConfirmService::ClubLog => Vec::new(),
     };
     applied.new.push(NewConfirmation {
         qso_id,

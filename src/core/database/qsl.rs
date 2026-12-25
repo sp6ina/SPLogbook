@@ -192,6 +192,14 @@ fn seconds_of_day(time: &str) -> Option<i64> {
 
 /// Zgodność emisji jak w dotychczasowym SQL: równość bez względu na wielkość liter oraz
 /// wspólna grupa SSB/USB/LSB.
+/// Zgodność emisji w kanale. Club Log może podać sam rodzaj emisji (`DATA`), a trafienie i tak
+/// jest tylko informacją, więc tam wystarcza ten sam rodzaj.
+pub(super) fn channel_modes_match(channel: QslChannel, stored: &str, reported: &str) -> bool {
+    use crate::core::awards::views::mode_class;
+    modes_match(stored, reported)
+        || (channel == QslChannel::ClubLog && mode_class(stored) == mode_class(reported))
+}
+
 pub(crate) fn modes_match(stored: &str, reported: &str) -> bool {
     const PHONE: [&str; 3] = ["SSB", "USB", "LSB"];
     let stored = stored.trim().to_ascii_uppercase();
@@ -203,6 +211,7 @@ fn resolve(
     select: &mut rusqlite::Statement<'_>,
     journal_id: &str,
     journal_call: &str,
+    channel: QslChannel,
     rec: &QslConfirmationRecord<'_>,
 ) -> Result<Resolution> {
     let callsign = rec.callsign.trim().to_uppercase();
@@ -252,7 +261,8 @@ fn resolve(
     let mut candidates = Vec::new();
     for row in rows {
         let (id, mode, qso_date, time_on, own) = row?;
-        if modes_match(&mode, rec.mode) && same_own_call(own.as_deref(), journal_call, rec.own_call)
+        if channel_modes_match(channel, &mode, rec.mode)
+            && same_own_call(own.as_deref(), journal_call, rec.own_call)
         {
             candidates.push((id, qso_date, time_on));
         }
@@ -298,6 +308,22 @@ impl LogDatabase {
         Ok(report)
     }
 
+    /// QSO, którego dotyczy rekord serwisu; niczego nie zapisuje.
+    pub(super) fn find_confirmed(
+        &self,
+        journal_id: &str,
+        journal_call: &str,
+        channel: QslChannel,
+        record: &QslConfirmationRecord<'_>,
+    ) -> Result<Option<i64>> {
+        let mut select = self.conn.prepare_cached(QSL_CANDIDATES_SQL)?;
+        let found = resolve(&mut select, journal_id, journal_call, channel, record)?;
+        Ok(match found {
+            Resolution::Matched(id) => Some(id),
+            Resolution::Ambiguous | Resolution::Unmatched => None,
+        })
+    }
+
     /// Oznacza potwierdzone QSO w jednej transakcji i mówi, co stało się z każdym potwierdzeniem.
     pub(super) fn place_confirmations(
         &self,
@@ -333,7 +359,7 @@ impl LogDatabase {
                 channel.place().confirmed_sql()
             ))?;
             for rec in records {
-                match resolve(&mut select, journal_id, journal_call, rec)? {
+                match resolve(&mut select, journal_id, journal_call, channel, rec)? {
                     Resolution::Matched(id) => {
                         let known: bool = known.query_row([id], |row| row.get(0))?;
                         let before = if per_row {

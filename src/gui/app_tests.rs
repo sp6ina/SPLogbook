@@ -10245,7 +10245,7 @@ fn v150_db_handle_on_exit_closes_the_handle_and_joins_its_threads() {
 // ==========================================================================================
 
 /// Baza plikowa z dziennikami `journals` (id, liczba QSO) zapisanymi przed startem programu.
-fn seeded_file_app(dir: &std::path::Path, journals: &[(&str, usize)]) -> SpLogApp {
+pub(crate) fn seeded_file_app(dir: &std::path::Path, journals: &[(&str, usize)]) -> SpLogApp {
     let db_path = dir.join("SPLogbook.db");
     {
         let db = LogDatabase::open(&db_path).unwrap();

@@ -716,6 +716,9 @@ impl SpLogApp {
                 crate::gui::state::online_sync::SyncEffect::Compared(journal, result) => {
                     self.finish_qrz_compare(journal, *result);
                 }
+                crate::gui::state::online_sync::SyncEffect::CardRequests(journal, result) => {
+                    self.finish_clublog_cards(journal, *result);
+                }
                 crate::gui::state::online_sync::SyncEffect::Rechecked(found) => {
                     self.finish_recheck(&found);
                 }

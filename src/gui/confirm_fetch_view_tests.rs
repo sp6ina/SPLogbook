@@ -69,6 +69,7 @@ fn done(app: &SpLogApp, applied: Applied) -> FetchDone {
         refused: 1,
         applied,
         overflow: false,
+        partial: None,
     }
 }
 

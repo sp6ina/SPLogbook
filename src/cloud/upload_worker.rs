@@ -13,6 +13,7 @@
 //!
 //! Zamknięcie programu nie czeka na sieć: przerwana próba ma po starcie wynik nieznany.
 
+use crate::cloud::clublog::{Access, Budget, CLUBLOG_API_BATCH, ClubLogApi};
 use crate::core::database::upload_checkpoint::CheckpointError;
 use crate::core::database::upload_queue::{
     AttemptResult, QueueSummary, ServiceQueue, UploadAttempt,
@@ -47,6 +48,8 @@ pub struct UploadCredentials {
     pub clublog_email: String,
     pub clublog_password: String,
     pub clublog_api_key: String,
+    pub clublog_token: String,
+    pub clublog_account_callsign: String,
     pub qrz_api_key: String,
     pub hamqth_username: String,
     pub hamqth_password: String,
@@ -69,6 +72,8 @@ impl std::fmt::Debug for UploadCredentials {
             .field("clublog_email", &self.clublog_email)
             .field("clublog_password", &"<redacted>")
             .field("clublog_api_key", &"<redacted>")
+            .field("clublog_token", &"<redacted>")
+            .field("clublog_account_callsign", &self.clublog_account_callsign)
             .field("qrz_api_key", &"<redacted>")
             .field("hamqth_username", &self.hamqth_username)
             .field("hamqth_password", &"<redacted>")
@@ -94,6 +99,8 @@ impl UploadCredentials {
             clublog_email: config.clublog_email.clone(),
             clublog_password: config.clublog_password.clone(),
             clublog_api_key: config.clublog_api_key.clone(),
+            clublog_token: config.clublog_token.clone(),
+            clublog_account_callsign: config.clublog_account_callsign.clone(),
             qrz_api_key: config.qrz_api_key.clone(),
             hamqth_username: config.hamqth_username.clone(),
             hamqth_password: config.hamqth_password.clone(),
@@ -110,6 +117,11 @@ impl UploadCredentials {
         match target {
             UploadTarget::Lotw => vec![&self.lotw_tqsl_path, &self.lotw_station_location],
             UploadTarget::Eqsl => vec![&self.eqsl_username, &self.eqsl_password],
+            UploadTarget::ClubLog if self.uses_clublog_token() => vec![
+                &self.clublog_callsign,
+                &self.clublog_token,
+                &self.clublog_account_callsign,
+            ],
             UploadTarget::ClubLog => vec![
                 &self.clublog_callsign,
                 &self.clublog_email,
@@ -123,10 +135,38 @@ impl UploadCredentials {
         }
     }
 
+    /// Podany token wybiera REST API; bez niego dane sprzed `v1.6.0` #4 działają jak dotąd.
+    #[must_use]
+    pub fn uses_clublog_token(&self) -> bool {
+        !self.clublog_token.trim().is_empty()
+    }
+
+    /// Dostęp do REST API Club Log; `None`, gdy brakuje tokenu albo poprawnego znaku.
+    #[must_use]
+    pub fn clublog_access(&self) -> Option<Access> {
+        Access::new(
+            &self.clublog_token,
+            &self.clublog_account_callsign,
+            &self.clublog_callsign,
+        )
+    }
+
+    /// Ile QSO idzie do serwisu naraz.
+    #[must_use]
+    pub fn batch_limit(&self, target: UploadTarget) -> usize {
+        match target {
+            UploadTarget::ClubLog if self.uses_clublog_token() => CLUBLOG_API_BATCH,
+            _ => target.batch_size(),
+        }
+    }
+
     /// Czy operator podał dane serwisu. Bez nich QSO czekają w kolejce.
     #[must_use]
     pub fn configured(&self, target: UploadTarget) -> bool {
         self.of(target).iter().all(|value| !value.trim().is_empty())
+            && (target != UploadTarget::ClubLog
+                || !self.uses_clublog_token()
+                || self.clublog_access().is_some())
     }
 
     /// Serwisy, których dane różnią się od `other`: ich wstrzymanie przestaje obowiązywać.
@@ -147,6 +187,8 @@ impl UploadCredentials {
 #[derive(Clone, Debug)]
 pub struct Endpoints {
     clublog: String,
+    clublog_api: String,
+    clublog_budget: Arc<Budget>,
     qrz: String,
     hamqth: String,
     hrdlog: String,
@@ -159,6 +201,8 @@ impl Endpoints {
     fn official() -> Self {
         Self {
             clublog: crate::cloud::clublog::CLUBLOG_UPLOAD_URL.to_string(),
+            clublog_api: crate::cloud::clublog::CLUBLOG_API_URL.to_string(),
+            clublog_budget: Arc::default(),
             qrz: crate::cloud::qrz::QRZ_LOGBOOK_URL.to_string(),
             hamqth: crate::cloud::hamqth::HAMQTH_UPLOAD_URL.to_string(),
             hrdlog: crate::cloud::hrdlog::HRDLOG_UPLOAD_URL.to_string(),
@@ -175,18 +219,14 @@ impl Endpoints {
     pub(crate) fn fake(base: &str) -> Self {
         Self {
             clublog: format!("{base}/clublog"),
+            clublog_api: format!("{base}/clublog"),
+            clublog_budget: Arc::default(),
             qrz: format!("{base}/qrz"),
             hamqth: format!("{base}/hamqth"),
             hrdlog: format!("{base}/hrdlog"),
             eqsl: format!("{base}/eqsl"),
         }
     }
-}
-
-/// Ile QSO idzie naraz.
-#[must_use]
-pub const fn batch_limit(target: UploadTarget) -> usize {
-    target.batch_size()
 }
 
 /// Odstęp między żądaniami do serwisu, żeby długa kolejka nie zasypała go pytaniami.
@@ -222,6 +262,17 @@ pub async fn send(
             #[cfg(test)]
             let client = client.with_test_endpoint(&endpoints.eqsl);
             client.send(adif, records).await
+        }
+        UploadTarget::ClubLog if c.uses_clublog_token() => {
+            let Some(access) = c.clublog_access() else {
+                return attempt.all(&SendOutcome::Suspend("Club Log: token?".to_string()));
+            };
+            let api = ClubLogApi {
+                base: &endpoints.clublog_api,
+                budget: &endpoints.clublog_budget,
+                access: &access,
+            };
+            return api.insert(&attempt.qsos).await;
         }
         UploadTarget::ClubLog => {
             crate::cloud::clublog::send_file(
@@ -410,6 +461,12 @@ impl UploadHub {
         self.0.credentials.borrow().configured(target)
     }
 
+    /// Licznik żądań do Club Log, wspólny dla kolejki i poborów.
+    #[must_use]
+    pub fn clublog_budget(&self) -> Arc<Budget> {
+        Arc::clone(&self.0.endpoints.clublog_budget)
+    }
+
     /// W kolejce serwisu coś się zmieniło: sprawdź ją teraz.
     pub fn wake(&self, target: UploadTarget) {
         if let Some(notify) = self.0.wake.get(&target) {
@@ -486,9 +543,8 @@ impl Shared {
         let for_payload = credentials.clone();
         let attempt = self
             .write(move |db| {
-                db.take_upload_attempt(target, batch_limit(target), now, &|qsos| {
-                    payload(qsos, &for_payload)
-                })
+                let most = for_payload.batch_limit(target);
+                db.take_upload_attempt(target, most, now, &|qsos| payload(qsos, &for_payload))
             })
             .await?;
         let Some(attempt) = attempt else {

@@ -231,6 +231,8 @@ fn credentials(base: &str) -> UploadCredentials {
         clublog_email: "test@example.invalid".into(),
         clublog_password: secret("CLUBLOG"),
         clublog_api_key: secret("CLUBKEY"),
+        clublog_token: String::new(),
+        clublog_account_callsign: String::new(),
         qrz_api_key: secret("QRZ"),
         hamqth_username: "SP6INA".into(),
         hamqth_password: secret("HAMQTH"),
@@ -474,7 +476,7 @@ async fn v160_4b_a_crash_at_any_point_neither_duplicates_nor_loses() {
             if crash >= Crash::AfterState {
                 let for_payload = access.clone();
                 let attempt = on_db(&db, move |db| {
-                    db.take_upload_attempt(target, batch_limit(target), 1, &|qsos| {
+                    db.take_upload_attempt(target, for_payload.batch_limit(target), 1, &|qsos| {
                         payload(qsos, &for_payload)
                     })
                     .unwrap()
@@ -655,4 +657,71 @@ fn v160_4b_progress_counts_from_the_largest_queue() {
     assert_eq!(view.progress(target), None);
     assert_eq!((view.decisions(), view.version), (1, 3));
     assert_eq!(view.next(summary(2)).progress(target), Some((0, 2)));
+}
+
+fn token_credentials(base: &str) -> UploadCredentials {
+    UploadCredentials {
+        clublog_token: crate::cloud::clublog::tests::TOKEN.into(),
+        clublog_account_callsign: "SP6INA".into(),
+        ..credentials(base)
+    }
+}
+
+/// Zaległe QSO idą z tokenem jedną paczką, a jedno odrzucone nie zatrzymuje reszty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v160_4b_a_clublog_token_sends_the_backlog_in_one_batch() {
+    let target = UploadTarget::ClubLog;
+    let fake = crate::cloud::clublog::tests::FakeApi::start(|_| {
+        let results = r#"{"results":[{"status":"created","qsoid":1},{"status":"duplicate"},
+            {"status":"rejected","message":"Bad band"}]}"#;
+        (200, "", results.into())
+    });
+    let (db, ids) = log_with(target);
+    let mut endpoints = Endpoints::fake("http://127.0.0.1:1");
+    endpoints.clublog_api = fake.base.clone();
+    let (hub, _events) = UploadHub::with_endpoints(
+        db.clone(),
+        token_credentials("http://127.0.0.1:1"),
+        endpoints,
+    );
+    hub.start();
+    drain(&hub, &db, target).await;
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].starts_with("POST /api/v1/qso/batch "));
+    assert_eq!(marked(&db, target, &ids), 2);
+    let left = queue(&db, target);
+    assert_eq!((left.rejected, left.total()), (1, 1), "{left:?}");
+}
+
+/// Bez znaku konta z tokenem nic nie wychodzi, a odmowa zamyka też drogę zapytaniom z okna.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v160_4b_a_clublog_token_needs_its_account_callsign() {
+    let target = UploadTarget::ClubLog;
+    let fake = crate::cloud::clublog::tests::FakeApi::start(|_| (403, "", "{}".into()));
+    let (db, _) = log_with(target);
+    let mut endpoints = Endpoints::fake("http://127.0.0.1:1");
+    endpoints.clublog_api = fake.base.clone();
+    let mut incomplete = token_credentials("http://127.0.0.1:1");
+    incomplete.clublog_account_callsign.clear();
+    assert!(!incomplete.configured(target));
+    assert!(!format!("{incomplete:?}").contains("SECRET"));
+    let (hub, _events) = UploadHub::with_endpoints(db.clone(), incomplete, endpoints);
+    hub.start();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(fake.requests().len(), 0);
+    let changed = hub.set_credentials(token_credentials("http://127.0.0.1:1"));
+    assert_eq!(changed, [target]);
+    hub.wake(target);
+    until("suspended", || queue(&db, target).suspended.is_some()).await;
+    // Te same dane: odmowa zamyka drogę także odczytom.
+    let access = token_credentials("").clublog_access().unwrap();
+    let api = crate::cloud::clublog::ClubLogApi {
+        base: &fake.base,
+        budget: &hub.clublog_budget(),
+        access: &access,
+    };
+    assert!(api.test().await.is_err());
+    assert_eq!(fake.requests().len(), 1);
+    assert_eq!(queue(&db, target).total(), 3);
 }

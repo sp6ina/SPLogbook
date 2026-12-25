@@ -93,7 +93,10 @@ pub const OTHER_ADDRESSES: [(&str, &str); 22] = [
     ("xmldata.qrz.com", "callbook lookup"),
     // Dzienniki i potwierdzenia: przycisk operatora albo własny przełącznik wysyłania po QSO.
     ("logbook.qrz.com", "log upload"),
-    ("clublog.org", "log upload"),
+    (
+        "clublog.org",
+        "log upload, QSO found in other logs and card requests",
+    ),
     ("robot.hrdlog.net", "log upload"),
     ("www.hrdlog.net", "web page of the log, opened on request"),
     (

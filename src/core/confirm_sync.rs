@@ -34,10 +34,12 @@ pub enum ConfirmService {
     Eqsl,
     /// Potwierdzenie z QRZ.com jest osobnym rodzajem i nie liczy się do dyplomów.
     Qrz,
+    /// Trafienie w Club Log: QSO jest w logu drugiej stacji. To nie jest potwierdzenie.
+    ClubLog,
 }
 
 impl ConfirmService {
-    pub const ALL: [Self; 3] = [Self::Lotw, Self::Eqsl, Self::Qrz];
+    pub const ALL: [Self; 4] = [Self::Lotw, Self::Eqsl, Self::Qrz, Self::ClubLog];
 
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -45,11 +47,13 @@ impl ConfirmService {
             Self::Lotw => "LoTW",
             Self::Eqsl => "eQSL",
             Self::Qrz => "QRZ.com",
+            Self::ClubLog => "Club Log",
         }
     }
 
-    /// Czy serwis umie oddać tylko nowe potwierdzenia. QRZ nie ma na to pewnego sposobu, więc
-    /// każdy pobór obejmuje wszystkie potwierdzone QSO.
+    /// Czy serwis umie oddać tylko nowe potwierdzenia. QRZ i Club Log nie mają na to pewnego
+    /// sposobu, więc każdy pobór obejmuje wszystko. Club Log może przerwać w połowie z powodu
+    /// limitu; wtedy znacznikiem jest miejsce, od którego trzeba dokończyć.
     #[must_use]
     pub const fn is_incremental(self) -> bool {
         matches!(self, Self::Lotw | Self::Eqsl)

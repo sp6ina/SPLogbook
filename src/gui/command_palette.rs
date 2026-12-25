@@ -438,6 +438,20 @@ pub(crate) const COMMANDS: &[Command] = &[
         run: SpLogApp::start_qrz_compare,
     },
     Command {
+        label_key: key::CMD_FETCH_CLUBLOG,
+        group: key::MENU_LOG,
+        action: None,
+        keywords: "club log matches other station",
+        run: |app| app.start_confirm_fetch(ConfirmService::ClubLog, true),
+    },
+    Command {
+        label_key: key::CMD_CLUBLOG_CARDS,
+        group: key::MENU_LOG,
+        action: None,
+        keywords: "club log oqrs card request qsl direct",
+        run: SpLogApp::fetch_clublog_cards,
+    },
+    Command {
         label_key: key::CMD_PSK_REPORTER,
         group: key::MENU_SPOTS,
         action: None,

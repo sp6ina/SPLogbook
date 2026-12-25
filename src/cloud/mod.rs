@@ -5,6 +5,7 @@ pub mod callbook;
 pub mod classify;
 pub mod cloudlog;
 pub mod clublog;
+pub mod clublog_file;
 pub mod confirm_fetch;
 pub mod eqsl;
 pub mod hamqth;

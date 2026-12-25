@@ -263,6 +263,7 @@ pub(super) enum QslChannel {
     Lotw,
     Eqsl,
     Qrz,
+    ClubLog,
 }
 
 /// Gdzie przy QSO jest potwierdzenie serwisu. Nazwy są stałe, nigdy z zewnątrz.
@@ -272,6 +273,8 @@ pub(super) enum ConfirmPlace {
     Columns(&'static str, &'static str),
     /// Pola `qso_extra` o nazwach z ADIF: stan i data.
     Extra(&'static str, &'static str),
+    /// Samo pole `qso_extra` ze stanem: serwis nie podaje daty.
+    Flag(&'static str),
 }
 
 impl QslChannel {
@@ -283,8 +286,20 @@ impl QslChannel {
                 crate::core::upload_state::QRZ_CONFIRMED,
                 crate::core::upload_state::QRZ_CONFIRMED_DATE,
             ),
+            Self::ClubLog => ConfirmPlace::Flag(crate::core::upload_state::CLUBLOG_MATCH),
         }
     }
+}
+
+/// Zapis pola `qso_extra`; `when` mówi, kiedy jest co zapisać.
+fn extra_write(field: &str, value: &str, when: &str) -> String {
+    format!(
+        "INSERT INTO qso_extra (qso_id, field, value) \
+         SELECT id, '{field}', {value} FROM qso_records \
+         WHERE id = ?2 AND journal_id = ?3 AND {when} \
+         ON CONFLICT (qso_id, field) DO UPDATE SET value = excluded.value \
+         WHERE qso_extra.value IS NOT excluded.value"
+    )
 }
 
 impl ConfirmPlace {
@@ -292,7 +307,7 @@ impl ConfirmPlace {
     pub(super) fn confirmed_sql(self) -> String {
         match self {
             Self::Columns(status, _) => format!("qso_records.{status} IS 'Y'"),
-            Self::Extra(status, _) => format!(
+            Self::Extra(status, _) | Self::Flag(status) => format!(
                 "EXISTS (SELECT 1 FROM qso_extra e WHERE e.qso_id = qso_records.id \
                  AND e.field = '{status}' AND e.value = 'Y')"
             ),
@@ -309,20 +324,11 @@ impl ConfirmPlace {
                  WHERE id = ?2 AND journal_id = ?3
                    AND ({status} IS NOT 'Y' OR (?1 IS NOT NULL AND {date} IS NOT ?1))"
             )],
-            Self::Extra(status, date) => [
-                (status, "'Y'", "(?1 IS NULL OR 1)"),
-                (date, "?1", "?1 IS NOT NULL"),
-            ]
-            .map(|(field, value, when)| {
-                format!(
-                    "INSERT INTO qso_extra (qso_id, field, value) \
-                         SELECT id, '{field}', {value} FROM qso_records \
-                         WHERE id = ?2 AND journal_id = ?3 AND {when} \
-                         ON CONFLICT (qso_id, field) DO UPDATE SET value = excluded.value \
-                         WHERE qso_extra.value IS NOT excluded.value"
-                )
-            })
-            .into(),
+            Self::Extra(status, date) => vec![
+                extra_write(status, "'Y'", "(?1 IS NULL OR 1)"),
+                extra_write(date, "?1", "?1 IS NOT NULL"),
+            ],
+            Self::Flag(status) => vec![extra_write(status, "'Y'", "(?1 IS NULL OR 1)")],
         }
     }
 }

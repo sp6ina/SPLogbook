@@ -15,6 +15,7 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
     crate::gui::upload_queue_view::render_first_upload(app, ctx);
     crate::gui::confirm_fetch_view::render_result(app, ctx);
     crate::gui::log_compare_view::render(app, ctx);
+    crate::gui::clublog_view::render_cards(app, ctx);
     if !app.online.show_online_sync_window {
         return;
     }
@@ -255,77 +256,7 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                 );
                             });
                         }
-                        SyncTab::Clublog => {
-                            ui.group(|ui| {
-                                ui.label(
-                                    egui::RichText::new(tr(key::SYNC_TAB_CLUBLOG, lang))
-                                        .strong()
-                                        .size(13.0)
-                                        .color(palette.success),
-                                );
-                                ui.separator();
-
-                                ui.horizontal(|ui| {
-                                    ui.label(tr(key::SYNC_CALLSIGN, lang));
-                                    ui.add(
-                                        egui::TextEdit::singleline(
-                                            &mut app.config.clublog_callsign,
-                                        )
-                                        .desired_width(100.0),
-                                    );
-                                    ui.add_space(10.0);
-                                    ui.label(tr(key::WIZARD_EMAIL, lang));
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut app.config.clublog_email)
-                                            .desired_width(160.0),
-                                    );
-                                });
-
-                                ui.horizontal(|ui| {
-                                    ui.label(tr(key::SYNC_PASSWORD, lang));
-                                    ui.add(
-                                        egui::TextEdit::singleline(
-                                            &mut app.config.clublog_password,
-                                        )
-                                        .password(true)
-                                        .desired_width(120.0),
-                                    );
-                                    ui.add_space(10.0);
-                                    ui.label(tr(key::SYNC_API_KEY_OPTIONAL, lang));
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut app.config.clublog_api_key)
-                                            .desired_width(140.0),
-                                    );
-                                });
-
-                                ui.add_space(4.0);
-                                live_switch(ui, app, key::SYNC_LIVE_AUTO_UPLOAD_CLUBLOG, |c| {
-                                    &mut c.live_auto_upload_clublog
-                                });
-
-                                ui.add_space(6.0);
-                                if upload_button(
-                                    ui,
-                                    app,
-                                    crate::cloud::upload_plan::UploadTarget::ClubLog,
-                                    format!("📤 {}", tr(key::SYNC_CLUBLOG_UPLOAD, lang)),
-                                ) {
-                                    if app.config.clublog_callsign.is_empty()
-                                        || app.config.clublog_password.is_empty()
-                                    {
-                                        app.online.online_sync_logs.push(
-                                            tr(key::SYNC_CLUBLOG_MISSING_CREDS, lang).to_string(),
-                                        );
-                                    } else {
-                                        crate::gui::online_sync_upload::start_upload(
-                                            app,
-                                            crate::cloud::upload_plan::UploadTarget::ClubLog,
-                                            lang,
-                                        );
-                                    }
-                                }
-                            });
-                        }
+                        SyncTab::Clublog => crate::gui::clublog_view::tab(app, ui),
                         SyncTab::QrzHamqth => {
                             ui.group(|ui| {
                                 ui.label(
@@ -945,7 +876,7 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
 
 /// Przycisk wysyłki usługi (F-04): w trakcie wysyłki jest zablokowany, a obok są pasek postępu
 /// i przycisk, który usuwa z kolejki to, co jeszcze nie wyszło. Zwraca `true` po kliknięciu.
-fn upload_button(
+pub(crate) fn upload_button(
     ui: &mut egui::Ui,
     app: &mut SpLogApp,
     target: crate::cloud::upload_plan::UploadTarget,
@@ -979,7 +910,7 @@ fn upload_button(
 }
 
 /// Przełącznik „wysyłaj zaraz po zapisaniu QSO” serwisu; działa od razu.
-fn live_switch(
+pub(crate) fn live_switch(
     ui: &mut egui::Ui,
     app: &mut SpLogApp,
     label: crate::core::i18n::Key,

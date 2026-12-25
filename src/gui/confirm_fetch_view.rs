@@ -61,11 +61,11 @@ pub struct ConfirmUi {
     pub store: Option<Arc<ConfirmStore>>,
     pub endpoints: FetchEndpoints,
     /// „Przerwij” osobno dla każdego serwisu, w kolejności [`ConfirmService::ALL`].
-    pub stop: [Arc<AtomicBool>; 3],
+    pub stop: [Arc<AtomicBool>; ConfirmService::ALL.len()],
     pub result: Option<ConfirmResult>,
     pub comparison: Option<CompareResult>,
     /// Podsumowania dziennika `summary_of`, w kolejności [`ConfirmService::ALL`].
-    pub summary: [Option<FetchSummary>; 3],
+    pub summary: [Option<FetchSummary>; ConfirmService::ALL.len()],
     pub summary_of: String,
     pub recheck: Recheck,
     pub recheck_busy: Arc<AtomicBool>,
@@ -146,12 +146,14 @@ impl SpLogApp {
     pub(crate) fn start_confirmations(&mut self, data_dir: &std::path::Path) {
         let store = ConfirmStore::load(&data_dir.join("confirmations.json"));
         self.online.confirm.store = Some(Arc::new(store));
+        // Kolejka i pobory liczą żądania do Club Log razem.
+        self.online.confirm.endpoints.clublog_budget = self.services.uploads.clublog_budget();
         let now = crate::cloud::scheduler::now_unix();
         for service in ConfirmService::ALL {
             let wanted = match service {
                 ConfirmService::Lotw => self.config.lotw_fetch_daily,
                 ConfirmService::Eqsl => self.config.eqsl_fetch_daily,
-                ConfirmService::Qrz => false,
+                ConfirmService::Qrz | ConfirmService::ClubLog => false,
             };
             if !wanted || self.confirm_login(service).is_none() {
                 continue;
@@ -173,6 +175,10 @@ impl SpLogApp {
                 let key = self.config.qrz_api_key.trim();
                 return (!key.is_empty()).then(|| (String::new(), key.to_string()));
             }
+            ConfirmService::ClubLog => {
+                let access = self.clublog_access()?;
+                return Some((access.log_call().to_string(), String::new()));
+            }
             ConfirmService::Lotw => (&self.config.lotw_username, &self.config.lotw_password),
             ConfirmService::Eqsl => (&self.config.eqsl_username, &self.config.eqsl_password),
         };
@@ -192,6 +198,8 @@ impl SpLogApp {
                 ConfirmService::Qrz => key::SYNC_QRZ_MISSING_API_KEY,
                 ConfirmService::Lotw => key::SYNC_LOTW_MISSING_CREDS,
                 ConfirmService::Eqsl => key::SYNC_EQSL_MISSING_CREDS,
+                // Powiedział to już odczyt tokenu.
+                ConfirmService::ClubLog => return None,
             };
             let _ = self
                 .online
@@ -209,6 +217,9 @@ impl SpLogApp {
             },
             login,
             password,
+            clublog: (service == ConfirmService::ClubLog)
+                .then(|| self.clublog_access())
+                .flatten(),
             detail: self.config.lotw_fetch_detail,
             everything,
             stop,
@@ -255,6 +266,9 @@ impl SpLogApp {
             }
         };
         let _ = logs.send((done_text(&done, lang), true));
+        if let Some(error) = &done.partial {
+            let _ = logs.send((partial_text(&done, error, lang), false));
+        }
         if let Since::Everything(reason) = &done.since
             && let Some(reason) = reason_key(*reason)
         {
@@ -352,10 +366,14 @@ impl SpLogApp {
     pub(crate) fn finish_recheck(&mut self, found: &[(ConfirmService, Applied)]) {
         let lang = self.gui.appearance.language;
         for (service, applied) in found {
-            let text = Msg::new(key::CONFIRM_REMATCHED)
-                .arg("service", service.label())
-                .arg("count", applied.new.len())
-                .text(lang);
+            let text = Msg::new(word(
+                *service,
+                key::CONFIRM_REMATCHED,
+                key::CLUBLOG_REMATCHED,
+            ))
+            .arg("service", service.label())
+            .arg("count", applied.new.len())
+            .text(lang);
             let _ = self.online.sync_log_tx.send((text, true));
         }
         self.refresh_confirm_summary();
@@ -428,8 +446,28 @@ impl SpLogApp {
     }
 }
 
+/// Trafienie w Club Log ma własne słowa: to nie jest potwierdzenie.
+fn word(service: ConfirmService, confirmation: Key, found: Key) -> Key {
+    if service == ConfirmService::ClubLog {
+        found
+    } else {
+        confirmation
+    }
+}
+
+fn partial_text(
+    done: &FetchDone,
+    error: &crate::cloud::clublog::ClubLogError,
+    lang: Language,
+) -> String {
+    let service = done.scope.service.label();
+    let part = tr(key::CLUBLOG_PARTIAL, lang);
+    format!("{service}: {part} {}", error.msg().text(lang))
+}
+
 fn done_text(done: &FetchDone, lang: Language) -> String {
-    Msg::new(key::CONFIRM_DONE)
+    let service = done.scope.service;
+    Msg::new(word(service, key::CONFIRM_DONE, key::CLUBLOG_DONE))
         .arg("service", done.scope.service.label())
         .arg("new", done.applied.new.len())
         .arg("known", done.applied.known)
@@ -452,10 +490,10 @@ pub(crate) fn fetch_controls(app: &mut SpLogApp, ui: &mut egui::Ui, service: Con
     let palette = ui.palette();
     let busy = app.online.fetch_busy(service).load(Ordering::SeqCst);
     ui.horizontal_wrapped(|ui| {
-        let new = if service.is_incremental() {
-            key::CONFIRM_FETCH_NEW
-        } else {
-            key::CONFIRM_FETCH_QRZ
+        let new = match service {
+            ConfirmService::Lotw | ConfirmService::Eqsl => key::CONFIRM_FETCH_NEW,
+            ConfirmService::Qrz => key::CONFIRM_FETCH_QRZ,
+            ConfirmService::ClubLog => key::CLUBLOG_FETCH_BTN,
         };
         let new = egui::Button::new(format!("📥 {}", tr(new, lang)));
         if ui.add_enabled(!busy, new).clicked() {
@@ -491,18 +529,20 @@ pub(crate) fn fetch_controls(app: &mut SpLogApp, ui: &mut egui::Ui, service: Con
     let summary = app.online.confirm.summary_for(service).cloned();
     match &summary {
         None => {
-            ui.label(tr(key::CONFIRM_NEVER, lang));
+            let never = word(service, key::CONFIRM_NEVER, key::CLUBLOG_NEVER);
+            ui.label(tr(never, lang));
         }
         Some(summary) => {
             ui.label(
-                Msg::new(key::CONFIRM_LAST)
+                Msg::new(word(service, key::CONFIRM_LAST, key::CLUBLOG_LAST))
                     .arg("date", utc_text(summary.fetched_at))
                     .arg("count", summary.last_new)
                     .text(lang),
             );
             if summary.waiting > 0 {
                 ui.horizontal_wrapped(|ui| {
-                    let text = Msg::new(key::CONFIRM_WAITING).arg("count", summary.waiting);
+                    let text = word(service, key::CONFIRM_WAITING, key::CLUBLOG_WAITING);
+                    let text = Msg::new(text).arg("count", summary.waiting);
                     ui.label(text.text(lang));
                     if ui.button(tr(key::QUEUE_SHOW_BTN, lang)).clicked() {
                         app.show_waiting_confirmations(service);
@@ -517,8 +557,11 @@ pub(crate) fn fetch_controls(app: &mut SpLogApp, ui: &mut egui::Ui, service: Con
     let daily = match service {
         ConfirmService::Lotw => &mut app.config.lotw_fetch_daily,
         ConfirmService::Eqsl => &mut app.config.eqsl_fetch_daily,
-        ConfirmService::Qrz => {
-            let text = tr(key::CONFIRM_QRZ_NOTE, lang);
+        ConfirmService::Qrz | ConfirmService::ClubLog => {
+            let text = tr(
+                word(service, key::CONFIRM_QRZ_NOTE, key::CLUBLOG_NOTE),
+                lang,
+            );
             ui.label(egui::RichText::new(text).small().color(palette.text_muted));
             return;
         }
@@ -664,7 +707,12 @@ pub(crate) fn render_result(app: &mut SpLogApp, ctx: &egui::Context) {
     let mut open = true;
     let mut edit = None;
     let mut fill = false;
-    let title = Msg::new(key::CONFIRM_RESULT_TITLE).arg("service", result.service.label());
+    let title = word(
+        result.service,
+        key::CONFIRM_RESULT_TITLE,
+        key::CLUBLOG_RESULT_TITLE,
+    );
+    let title = Msg::new(title).arg("service", result.service.label());
     egui::Window::new(title.text(lang))
         .id(egui::Id::new("confirm_result"))
         .open(&mut open)
@@ -681,7 +729,11 @@ pub(crate) fn render_result(app: &mut SpLogApp, ctx: &egui::Context) {
                 let applied = &done.applied;
                 section(
                     ui,
-                    key::CONFIRM_SECTION_NEW,
+                    word(
+                        result.service,
+                        key::CONFIRM_SECTION_NEW,
+                        key::CLUBLOG_SECTION_NEW,
+                    ),
                     applied.new.len(),
                     lang,
                     false,
@@ -691,7 +743,11 @@ pub(crate) fn render_result(app: &mut SpLogApp, ctx: &egui::Context) {
             let pending = &result.pending;
             edit = section(
                 ui,
-                key::CONFIRM_SECTION_PENDING,
+                word(
+                    result.service,
+                    key::CONFIRM_SECTION_PENDING,
+                    key::CLUBLOG_SECTION_PENDING,
+                ),
                 pending.len(),
                 lang,
                 editable,

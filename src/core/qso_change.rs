@@ -41,7 +41,9 @@ pub fn is_confirmation_field(field: &str) -> bool {
         || name.contains("_QSO_UPLOAD_")
         || name.contains("_QSO_DOWNLOAD_")
         || (name.starts_with("APP_SPLOGBOOK_")
-            && (name.contains("_UPLOAD_") || name.ends_with("_CHANGED")))
+            && (name.contains("_UPLOAD_")
+                || name.ends_with("_CHANGED")
+                || name.ends_with("_MATCH")))
 }
 
 /// Zmiana jednego pola: wartość przed i po.

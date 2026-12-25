@@ -231,6 +231,15 @@ pub struct ChangedQso {
     pub mode: String,
 }
 
+/// Cały dziennik do wysłania jednym plikiem.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WholeLog {
+    pub adif: Vec<u8>,
+    pub ids: Vec<i64>,
+    /// Ostatni wpis historii w chwili odczytu: QSO zmienione później nie jest wysłane.
+    pub seq: i64,
+}
+
 /// Decyzja operatora o pozycjach kolejki.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueueAction {
@@ -983,6 +992,78 @@ impl LogDatabase {
             ),
             [],
         )
+    }
+
+    /// Dziennik jako plik ADIF, bez QSO oznaczonych „nie wysyłać”.
+    pub fn whole_log(
+        &self,
+        journal_id: &JournalId,
+        target: UploadTarget,
+    ) -> rusqlite::Result<WholeLog> {
+        use crate::core::adif::AdifEngine;
+        let mut log = WholeLog {
+            seq: self.history_seq()?,
+            ..WholeLog::default()
+        };
+        // Zapis do pamięci się nie psuje.
+        let _ = AdifEngine::write_adif_header(&mut log.adif, false, false);
+        let field = sent_field(target).status_extra;
+        let private: std::collections::HashSet<i64> = self
+            .conn
+            .prepare("SELECT qso_id FROM qso_extra WHERE field = ?1 AND value = 'N'")?
+            .query_map([field], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        self.for_each_qso_for_journal(journal_id.as_str(), false, |qso| {
+            if let Some(id) = qso.id
+                && !private.contains(&id)
+                && upload_status(&qso, target) != Some("N")
+            {
+                let _ = AdifEngine::write_adif_record(&mut log.adif, &qso);
+                log.ids.push(id);
+            }
+            std::ops::ControlFlow::Continue(())
+        })?;
+        Ok(log)
+    }
+
+    /// Oznacza QSO z [`Self::whole_log`] jako wysłane i zdejmuje je z kolejki. QSO zmienione od
+    /// tamtej chwili zostają bez zmian. Zwraca oznaczone.
+    pub fn mark_whole_log(
+        &self,
+        journal_id: &JournalId,
+        target: UploadTarget,
+        ids: &[i64],
+        seq: i64,
+        now: u64,
+    ) -> rusqlite::Result<Vec<i64>> {
+        let tx = self.write_tx()?;
+        let mut whole = true;
+        let mut changed = std::collections::HashSet::new();
+        {
+            let mut rows = tx.prepare(
+                "SELECT DISTINCT qso_id, op FROM qso_history WHERE seq > ?1 AND journal_id = ?2",
+            )?;
+            let mut rows = rows.query(params![seq, journal_id.as_str()])?;
+            while let Some(row) = rows.next()? {
+                changed.insert(row.get::<_, i64>(0)?);
+                // Zmiana zbiorcza nie wymienia QSO, więc nie wiadomo, których dotyczyła.
+                whole &= row.get::<_, String>(1)? != "B";
+            }
+        }
+        if !whole {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<i64> = ids
+            .iter()
+            .copied()
+            .filter(|id| !changed.contains(id))
+            .collect();
+        self.write_upload_status(target, &ids, "Y", Some(now))?;
+        for id in &ids {
+            self.drop_queue_item(*id, target)?;
+        }
+        tx.commit()?;
+        Ok(ids)
     }
 
     /// Usuwa z kolejki wszystko, co jeszcze nie wyszło (przycisk „Anuluj” przy wysyłce).

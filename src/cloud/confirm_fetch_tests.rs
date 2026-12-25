@@ -137,6 +137,7 @@ fn job(service: ConfirmService) -> FetchJob {
         },
         login: "sp6ina".into(),
         password: SECRET.into(),
+        clublog: (service == ConfirmService::ClubLog).then(crate::cloud::clublog::tests::access),
         detail: false,
         everything: false,
         stop: Arc::default(),
@@ -444,6 +445,7 @@ async fn v160_4b_incremental_downloads_equal_one_full_download() {
                 received: arrived - from,
                 items: confirmations[from..arrived].to_vec(),
                 marker: Some(marker(arrived - 1)),
+                partial: None,
             }
         };
         let mut bench = Bench::new();
@@ -665,4 +667,130 @@ async fn v160_4b_comparing_with_qrz_changes_nothing() {
     let error = compare_with_qrz(bench.db.clone(), job, endpoints).await;
     assert_eq!(error, Err(FetchError::Qrz(QrzError::BadKey)));
     assert_eq!(refused.requests().len(), 1);
+}
+
+fn clublog_job() -> FetchJob {
+    let mut job = job(ConfirmService::ClubLog);
+    // Znak logu z `access()`.
+    job.scope.journal_call = "SP6INA/P".into();
+    job.login = "SP6INA/P".into();
+    job.password = String::new();
+    job
+}
+
+fn clublog_row(call: &str, time: &str, mode: &str) -> String {
+    format!(
+        r#"{{"dxcall":"{call}","datetime":"2026-12-01T{time}:00Z","band":"20","mode":"{mode}"}}"#
+    )
+}
+
+fn clublog_page(rows: &[String], next: Option<&str>) -> String {
+    let next = next.map_or("null".to_string(), |next| format!("\"{next}\""));
+    format!(r#"{{"matches":[{}],"next_cursor":{next}}}"#, rows.join(","))
+}
+
+/// Zasada danych 2: trafienie w Club Log to informacja, a nie potwierdzenie.
+#[tokio::test]
+async fn v160_4b_a_clublog_match_is_only_information() {
+    use crate::core::upload_state::CLUBLOG_MATCH;
+    let bench = Bench::new();
+    let mut cw = qso("K1AA", "1200");
+    cw.dxcc = Some(291);
+    let cw = bench.add(&cw);
+    let mut digital = qso("K2BB", "1300");
+    digital.mode = "FT8".into();
+    let digital = bench.add(&digital);
+    let before = bench.rows();
+    // Krótka strona z kursorem nie jest końcem, a rodzaj emisji wystarcza za emisję.
+    let fake = Fake::start(|line| {
+        assert!(line.contains("/clublog/logs/SP6INA%2FP/matches?"), "{line}");
+        let body = if line.contains("cursor=c2") {
+            clublog_page(&[clublog_row("K2BB", "13:05", "DATA")], None)
+        } else {
+            let rows = [
+                clublog_row("K1AA", "12:03", "CW"),
+                clublog_row("K9ZZ", "12:00", "CW"),
+            ];
+            clublog_page(&rows, Some("c2"))
+        };
+        (200, body)
+    });
+    let done = bench.fetch(&fake, clublog_job()).await.unwrap();
+    assert_eq!(fake.requests().len(), 2);
+    assert_eq!((done.applied.new.len(), &done.partial), (2, &None));
+    assert!(done.applied.new.iter().all(|item| item.gains.is_empty()));
+    assert_eq!(done.applied.pending[0].confirmation.callsign, "K9ZZ");
+    assert_eq!(bench.rows(), before, "no confirmation field changed");
+    let stored = bench
+        .db
+        .read_blocking(move |db| db.qsos_with_extras_by_ids(LOG, &[cw, digital]))
+        .unwrap();
+    for qso in &stored {
+        assert_eq!(extra(qso, CLUBLOG_MATCH), Some("Y"));
+        assert_ne!(qso.qsl_rcvd, "Y");
+        assert_ne!(qso.eqsl_qsl_rcvd, "Y");
+    }
+}
+
+/// Limit w połowie listy: to, co przyszło, zostaje, a następny pobór zaczyna od tego miejsca.
+#[tokio::test]
+async fn v160_4b_a_clublog_limit_keeps_the_place() {
+    let bench = Bench::new();
+    bench.add(&qso("K1AA", "1200"));
+    bench.add(&qso("K2BB", "1300"));
+    let refuse = Arc::new(AtomicBool::new(true));
+    let refusing = Arc::clone(&refuse);
+    let fake = Fake::start(move |line| {
+        if !line.contains("cursor=c2") {
+            let rows = [clublog_row("K1AA", "12:00", "CW")];
+            return (200, clublog_page(&rows, Some("c2")));
+        }
+        if refusing.load(Ordering::SeqCst) {
+            return (500, "{}".into());
+        }
+        (
+            200,
+            clublog_page(&[clublog_row("K2BB", "13:00", "CW")], None),
+        )
+    });
+    let done = bench.fetch(&fake, clublog_job()).await.unwrap();
+    assert_eq!(done.applied.new.len(), 1);
+    assert!(matches!(done.partial, Some(ClubLogError::Failed(_))));
+    assert_eq!(bench.store.of_journal(LOG)[0].marker.as_deref(), Some("c2"));
+    fake.requests();
+    refuse.store(false, Ordering::SeqCst);
+    let done = bench.fetch(&fake, clublog_job()).await.unwrap();
+    assert_eq!((done.applied.new.len(), &done.partial), (1, &None));
+    assert_eq!(fake.requests().len(), 1, "the first page is not read again");
+    assert_eq!(bench.store.of_journal(LOG)[0].marker, None);
+    // Nieznany kształt nie jest zerem trafień i niczego nie zapisuje.
+    let strange = Fake::start(|_| (200, r#"{"matches":[{"who":"K1AA"}]}"#.into()));
+    let error = bench.fetch(&strange, clublog_job()).await;
+    assert_eq!(error, Err(FetchError::ClubLog(ClubLogError::Shape)));
+}
+
+/// Prośby o kartę: QSO i stan karty, bez żadnego zapisu.
+#[tokio::test]
+async fn v160_4b_card_requests_find_their_qsos_and_change_nothing() {
+    let bench = Bench::new();
+    let id = bench.add(&qso("K1AA", "1200"));
+    let seq = || bench.db.read_blocking(LogDatabase::history_seq).unwrap();
+    let before = seq();
+    let fake = Fake::start(|line| {
+        assert!(line.contains("/oqrs-matches?"), "{line}");
+        let rows = [
+            clublog_row("K1AA", "12:03", "CW"),
+            clublog_row("K9ZZ", "12:00", "CW"),
+        ];
+        (200, clublog_page(&rows, None))
+    });
+    let endpoints = FetchEndpoints::fake(&fake.base);
+    let found = fetch_card_requests(bench.db.clone(), clublog_job(), endpoints);
+    let found = found.await.unwrap();
+    assert_eq!(
+        (found[0].qso_id, found[0].card.as_deref()),
+        (Some(id), Some("N"))
+    );
+    assert_eq!((found[1].qso_id, &found[1].card), (None, &None));
+    assert_eq!(seq(), before);
 }
