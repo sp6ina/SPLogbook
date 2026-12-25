@@ -95,7 +95,10 @@ pub const OTHER_ADDRESSES: [(&str, &str); 21] = [
     ("logbook.qrz.com", "log upload"),
     ("clublog.org", "log upload"),
     ("robot.hrdlog.net", "log upload"),
-    ("www.eqsl.cc", "log upload and QSL download"),
+    (
+        "www.eqsl.cc",
+        "log upload, QSL download and the eQSL AG list",
+    ),
     ("lotw.arrl.org", "QSL download and the list of LoTW users"),
     ("cloudlog.twojadomena.pl", "example of an address in a hint"),
     // Pobrania na kliknięcie.

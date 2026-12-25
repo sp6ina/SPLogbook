@@ -106,20 +106,28 @@ fn pack(call: &str) -> Option<[u32; 2]> {
     Some([(packed >> 32) as u32, packed as u32])
 }
 
+/// Czy tekst wygląda na znak stacji.
+pub(super) fn is_call(call: &str) -> bool {
+    (3..=MAX_CALL_CHARS).contains(&call.len())
+        && call.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'/')
+        && call.bytes().any(|b| b.is_ascii_digit())
+}
+
+/// Dni od [`EPOCH`]; `None` dla wcześniejszych.
+pub(super) fn day_number(date: Date) -> Option<u16> {
+    u16::try_from((date - EPOCH).get_days()).ok()
+}
+
 /// Znak i dzień z jednego wiersza.
 fn parse_line(line: &str) -> Option<(&str, u16)> {
     let mut fields = line.split(',');
     let (call, date, time) = (fields.next()?, fields.next()?, fields.next()?);
     let call = call.trim();
-    let valid = (3..=MAX_CALL_CHARS).contains(&call.len())
-        && call.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'/')
-        && call.bytes().any(|b| b.is_ascii_digit());
-    if !valid || fields.next().is_some() || time.trim().parse::<jiff::civil::Time>().is_err() {
+    let time = time.trim().parse::<jiff::civil::Time>();
+    if !is_call(call) || fields.next().is_some() || time.is_err() {
         return None;
     }
-    let date: Date = date.trim().parse().ok()?;
-    let days = (date - EPOCH).get_days();
-    Some((call, u16::try_from(days).ok()?))
+    Some((call, day_number(date.trim().parse().ok()?)?))
 }
 
 impl LotwUsers {
@@ -135,7 +143,16 @@ impl LotwUsers {
 
     /// Czyta listę ze strumienia. `size_hint` to rozmiar w bajtach: miejsce jest rezerwowane raz,
     /// żeby rosnąca tablica nie podwajała szczytu pamięci.
-    pub fn read(mut input: impl BufRead, size_hint: u64) -> Result<Self, LotwListError> {
+    pub fn read(input: impl BufRead, size_hint: u64) -> Result<Self, LotwListError> {
+        Self::read_with(input, size_hint, parse_line)
+    }
+
+    /// Jak [`Self::read`], z wierszami czytanymi przez `parse`.
+    pub(super) fn read_with(
+        mut input: impl BufRead,
+        size_hint: u64,
+        parse: fn(&str) -> Option<(&str, u16)>,
+    ) -> Result<Self, LotwListError> {
         let expected = (size_hint.min(MAX_FILE_BYTES) / MIN_LINE_BYTES) as usize;
         let mut users = Self {
             entries: Vec::with_capacity(expected.min(MAX_LINES)),
@@ -163,7 +180,7 @@ impl LotwUsers {
             if text.is_empty() && complete && line.len() <= 2 {
                 continue;
             }
-            match parse_line(text).filter(|_| complete) {
+            match parse(text).filter(|_| complete) {
                 Some((call, day)) => users.add(call, day),
                 None => users.skipped += 1,
             }

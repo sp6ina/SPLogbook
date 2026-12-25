@@ -20,6 +20,7 @@ struct Basis {
     when: AlertConditions,
     badges: u64,
     lotw: u64,
+    eqsl_ag: u64,
     station: (String, String),
     day: i64,
 }
@@ -60,6 +61,7 @@ impl SpLogApp {
             when: when.clone(),
             badges: self.cluster.badge_epoch,
             lotw: self.cluster.alerts.lotw.version(),
+            eqsl_ag: self.cluster.alerts.eqsl_ag.version(),
             station: (station.callsign.clone(), station.gridsquare.clone()),
             day: now.div_euclid(86_400),
         };

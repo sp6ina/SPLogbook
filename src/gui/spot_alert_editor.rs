@@ -11,7 +11,8 @@ use crate::core::i18n::{Key, Language, Msg, key, tr};
 use crate::core::prefix::PrefixMatcher;
 use crate::core::spot_alert::rule::{MAX_NAME_CHARS, MAX_REPEAT_MINUTES, MAX_TEXT_CHARS};
 use crate::core::spot_alert::{
-    AlertAction, AlertConditions, AlertRule, AlertSound, Condition, Continent, LotwCondition,
+    AgCondition, AlertAction, AlertConditions, AlertRule, AlertSound, Condition, Continent,
+    LotwCondition,
 };
 use crate::core::spot_need::SpotNeed;
 use crate::gui::a11y;
@@ -43,7 +44,9 @@ pub(crate) fn condition_name(condition: Condition, lang: Language) -> &'static s
             Condition::Comment => key::ALERTS_COND_COMMENT,
             Condition::Awards => key::ALERTS_COND_AWARDS,
             Condition::Lotw => key::ALERTS_COND_LOTW,
+            Condition::EqslAg => key::ALERTS_COND_AG,
             Condition::OwnCall => key::ALERTS_COND_OWN_CALL,
+            Condition::CallsMe => key::ALERTS_COND_CALLS_ME,
         },
         lang,
     )
@@ -260,7 +263,9 @@ fn render_conditions(
             Condition::Countries,
             Condition::Continents,
             Condition::Lotw,
+            Condition::EqslAg,
             Condition::OwnCall,
+            Condition::CallsMe,
         ][..],
     );
     section(ui, rule, station, lang, |ui, when| {
@@ -291,7 +296,19 @@ fn render_conditions(
         if let Some(lotw) = &mut when.lotw {
             ui.checkbox(&mut lotw.base_call, tr(key::ALERTS_LOTW_BASE_CALL, lang));
         }
+        let mut on = when.eqsl_ag.is_some();
+        let name = condition_name(Condition::EqslAg, lang);
+        if ui.checkbox(&mut on, name).changed() {
+            when.eqsl_ag = on.then(AgCondition::default);
+        }
+        if let Some(ag) = &mut when.eqsl_ag {
+            ui.checkbox(&mut ag.base_call, tr(key::ALERTS_AG_BASE_CALL, lang));
+        }
         ui.checkbox(&mut when.own_call, condition_name(Condition::OwnCall, lang));
+        ui.checkbox(&mut when.calls_me, condition_name(Condition::CallsMe, lang));
+        if when.calls_me {
+            hint(ui, key::ALERTS_CALLS_ME_HINT, lang);
+        }
     });
     let band = (
         key::ALERTS_SECTION_BAND,

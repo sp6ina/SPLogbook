@@ -13,6 +13,7 @@ use super::LogDatabase;
 use crate::core::awards::Counters;
 use crate::core::log_index::CANCEL_CHECK_ROWS;
 use crate::core::spot_need::{NeedSnapshot, StationKeys, WorkedStations};
+use crate::core::worked_squares::WorkedSquares;
 use rusqlite::{Result, Row, params};
 
 /// Dyplom DXCC w `agg_journal_slot` (encja = numer DXCC jako tekst).
@@ -39,9 +40,9 @@ pub const NEEDED_SLOTS_SQL: &str = "SELECT entity, band, mode, SUM(worked), SUM(
      SUM(conf_lotw), SUM(conf_eqsl) FROM agg_journal_slot WHERE journal_id = ?1 AND award = ?2 \
      AND entity <> '0' GROUP BY entity, band, mode";
 
-/// Ocena spotów: znak, pasmo, emisja i `SUBMODE` każdego QSO dziennika.
-pub const NEEDED_STATIONS_SQL: &str =
-    "SELECT callsign, band, mode, submode FROM qso_records WHERE journal_id = ?1";
+/// Ocena spotów: znak, pasmo, emisja, `SUBMODE`, lokator i potwierdzenia każdego QSO dziennika.
+pub const NEEDED_STATIONS_SQL: &str = "SELECT callsign, band, mode, submode, gridsquare, \
+     qsl_rcvd, lotw_qsl_rcvd, eqsl_qsl_rcvd FROM qso_records WHERE journal_id = ?1";
 
 /// Liczniki kraju na paśmie i emisji (wielkimi literami), ze wszystkich lat.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,22 +115,32 @@ impl LogDatabase {
         Ok(slots)
     }
 
-    /// Znak, pasmo, emisja i `SUBMODE` (bez wartości: pusty) każdego QSO dziennika, bez
-    /// gromadzenia ich w pamięci. `visit` zwraca `false`, żeby przerwać.
+    /// Znak, pasmo, emisja, `SUBMODE`, lokator (bez wartości: puste) i potwierdzenia każdego
+    /// QSO dziennika, bez gromadzenia ich w pamięci. `visit` zwraca `false`, żeby przerwać.
     fn for_each_station(
         &self,
         journal_id: &str,
-        mut visit: impl FnMut(&str, &str, &str, &str) -> bool,
+        mut visit: impl FnMut([&str; 5], Counters) -> bool,
     ) -> Result<()> {
         let mut stmt = self.conn.prepare_cached(NEEDED_STATIONS_SQL)?;
         let mut rows = stmt.query(params![journal_id])?;
         while let Some(r) = rows.next()? {
             let text = |column| r.get_ref(column)?.as_str().map_err(rusqlite::Error::from);
-            let submode = r
-                .get_ref(3)?
-                .as_str_or_null()
-                .map_err(rusqlite::Error::from)?;
-            if !visit(text(0)?, text(1)?, text(2)?, submode.unwrap_or_default()) {
+            let optional = |column| {
+                let text = r.get_ref(column)?.as_str_or_null();
+                text.map(Option::unwrap_or_default)
+                    .map_err(rusqlite::Error::from)
+            };
+            // Jak triggery `agg_slot_*`: potwierdza dokładnie `Y`.
+            let confirmed = |column| optional(column).map(|text| u32::from(text == "Y"));
+            let counters = Counters {
+                worked: 1,
+                paper: confirmed(5)?,
+                lotw: confirmed(6)?,
+                eqsl: confirmed(7)?,
+            };
+            let texts = [text(0)?, text(1)?, text(2)?, optional(3)?, optional(4)?];
+            if !visit(texts, counters) {
                 break;
             }
         }
@@ -147,9 +158,11 @@ impl LogDatabase {
             let seq = db.history_seq()?;
             let slots = db.needed_slots(journal_id)?;
             let mut keys = StationKeys::default();
+            let mut squares = WorkedSquares::default();
             let mut stopped = false;
-            db.for_each_station(journal_id, |call, band, mode, submode| {
+            db.for_each_station(journal_id, |[call, band, mode, submode, grid], counters| {
                 keys.push(call, band, mode, submode);
+                squares.add(band, grid, counters);
                 stopped = keys.len().is_multiple_of(CANCEL_CHECK_ROWS) && cancelled();
                 !stopped
             })?;
@@ -157,7 +170,8 @@ impl LogDatabase {
                 return Ok(None);
             }
             let stations = WorkedStations::from_keys(keys);
-            Ok(Some((seq, NeedSnapshot::new(journal_id, &slots, stations))))
+            let snapshot = NeedSnapshot::new(journal_id, &slots, stations, squares);
+            Ok(Some((seq, snapshot)))
         })
     }
 

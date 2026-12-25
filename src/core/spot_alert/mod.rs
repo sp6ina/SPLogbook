@@ -17,14 +17,15 @@ pub mod rule;
 
 pub use engine::{AlertEngine, AlertRecord, Moment, Outcome, Silence};
 pub use rule::{
-    AlertAction, AlertConditions, AlertRule, AlertSound, Continent, LotwCondition, QuietHours,
-    RuleProblem, SpotAlertSettings, StarterRule, StoredRule,
+    AgCondition, AlertAction, AlertConditions, AlertRule, AlertSound, Continent, LotwCondition,
+    QuietHours, RuleProblem, SpotAlertSettings, StarterRule, StoredRule,
 };
 
 use crate::cluster::aggregator::{SpotSource, SpotSources};
 use crate::cluster::award_spots::AwardProgram;
 use crate::cluster::spot_info::SpotCategory;
 use crate::core::contest_spot::ContestNeed;
+use crate::core::eqsl_ag::AgMember;
 use crate::core::lotw_users::LotwUser;
 use crate::core::spot_need::SpotNeed;
 use jiff::civil::Date;
@@ -68,8 +69,11 @@ pub struct AlertFacts<'a> {
     pub sota: bool,
     pub wwff: bool,
     pub lotw: Option<LotwUser>,
+    pub eqsl_ag: Option<AgMember>,
     /// Ktoś inny zgłosił znak operatora.
     pub own_call: bool,
+    /// Stacja woła operatora.
+    pub calls_me: bool,
     /// Dzisiejszy dzień UTC.
     pub today: Date,
 }
@@ -93,12 +97,14 @@ pub enum Condition {
     Comment,
     Awards,
     Lotw,
+    EqslAg,
     OwnCall,
+    CallsMe,
 }
 
 impl Condition {
     /// Wszystkie warunki w kolejności okna reguł.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 19] = [
         Self::Need,
         Self::Contest,
         Self::Calls,
@@ -115,7 +121,9 @@ impl Condition {
         Self::Comment,
         Self::Awards,
         Self::Lotw,
+        Self::EqslAg,
         Self::OwnCall,
+        Self::CallsMe,
     ];
 
     /// Czy warunek coś ogranicza.
@@ -138,7 +146,9 @@ impl Condition {
             Self::Comment => !when.comment.trim().is_empty(),
             Self::Awards => !when.awards.is_empty(),
             Self::Lotw => when.lotw.is_some(),
+            Self::EqslAg => when.eqsl_ag.is_some(),
             Self::OwnCall => when.own_call,
+            Self::CallsMe => when.calls_me,
         }
     }
 
@@ -146,7 +156,8 @@ impl Condition {
     /// wyboru nie wystarczy dekod WSJT-X ani własny spot operatora.
     #[must_use]
     pub fn check(self, when: &AlertConditions, spot: &AlertFacts<'_>) -> bool {
-        if self == Self::Sources && when.sources.is_empty() {
+        // „Stacja woła mnie” wie tylko dekod, więc taka reguła przyjmuje go bez wyboru źródła.
+        if self == Self::Sources && when.sources.is_empty() && !when.calls_me {
             let automatic = [SpotSource::Wsjtx, SpotSource::Local];
             return spot
                 .sources
@@ -203,7 +214,12 @@ impl Condition {
                 let days = (spot.today - user.last_upload()).get_days();
                 right_call && i64::from(days) <= i64::from(wanted.max_days)
             }),
+            Self::EqslAg => when
+                .eqsl_ag
+                .zip(spot.eqsl_ag)
+                .is_some_and(|(wanted, member)| wanted.base_call || !member.base_call),
             Self::OwnCall => spot.own_call,
+            Self::CallsMe => spot.calls_me,
         }
     }
 }
@@ -283,6 +299,8 @@ pub struct Report {
     pub received_at: i64,
     /// Wiersz historii, o którą program sam poprosił węzeł (`sh/dx`).
     pub history: bool,
+    /// Dekod, w którym stacja woła operatora.
+    pub calls_me: bool,
 }
 
 impl Report {

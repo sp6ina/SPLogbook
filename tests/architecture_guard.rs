@@ -2436,20 +2436,25 @@ fn v160_3a_views_of_online_data_do_not_read_or_parse() {
 // `4A`: polecenia, po których inny program nadaje
 // =============================================================================================
 
-/// `(nazwa funkcji, plik, jedyna funkcja, która wolno ją wywołać)`. Każde ogniwo prowadzi od
+/// `(nazwa funkcji, jedyne miejsca, które wolno ją wywołać: plik::funkcja)`. Każde ogniwo prowadzi od
 /// pakietu do kliknięcia albo klawisza operatora; alert, reguła, wtyczka, REST API i odbiór
 /// pakietów nie są na tej liście.
-const TRANSMIT_CALLS: &[(&str, &str, &str)] = &[
-    ("encode_reply", "src/gui/app_wsjtx.rs", "send_wsjtx_reply"),
+const TRANSMIT_CALLS: &[(&str, &[&str])] = &[
+    ("encode_reply", &["src/gui/app_wsjtx.rs::send_wsjtx_reply"]),
     (
         "send_wsjtx_reply",
-        "src/gui/app_wsjtx.rs",
-        "reply_to_wsjtx_decode",
+        &[
+            "src/gui/app_callers.rs::reply_to_caller",
+            "src/gui/app_wsjtx.rs::reply_to_wsjtx_decode",
+        ],
     ),
     (
         "reply_to_wsjtx_decode",
-        "src/gui/wsjtx_window.rs",
-        "render_wsjtx_body",
+        &["src/gui/wsjtx_window.rs::render_wsjtx_body"],
+    ),
+    (
+        "reply_to_caller",
+        &["src/gui/callers_panel.rs::render_list"],
     ),
 ];
 
@@ -2471,14 +2476,15 @@ fn call_sites(name: &str, path: &str, code: &str) -> Vec<String> {
 }
 
 #[test]
-fn v160_4a_transmit_commands_have_one_call_site() {
+fn v160_4a_transmit_commands_have_named_call_sites() {
     let sources = production_sources();
-    for (name, path, function) in TRANSMIT_CALLS {
-        let sites: Vec<String> = sources
+    for (name, allowed) in TRANSMIT_CALLS {
+        let mut sites: Vec<String> = sources
             .iter()
             .flat_map(|source| call_sites(name, &source.path, &source.code))
             .collect();
-        assert_eq!(sites, [format!("{path}::{function}")], "{name}");
+        sites.sort();
+        assert_eq!(sites, *allowed, "{name}");
     }
 }
 

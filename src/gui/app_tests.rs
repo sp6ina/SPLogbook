@@ -5806,6 +5806,8 @@ fn s8_app() -> (
     app.poll_wsjtx();
     let (tx, rx) = crate::digital::wsjtx_queue::commands();
     app.digital.wsjtx.out = Some(tx);
+    // Te testy sprawdzają widok „Dekody”; „Stacje” mają własny moduł.
+    app.digital.wsjtx.callers.view = crate::gui::state::callers::WsjtxView::Decodes;
     (dir, app, rx)
 }
 
@@ -15211,6 +15213,8 @@ mod call_advice;
 mod call_history;
 #[path = "app_call_panel_tests.rs"]
 mod call_panel;
+#[path = "app_callers_tests.rs"]
+mod callers;
 #[path = "app_history_tests.rs"]
 mod change_history;
 #[path = "app_contest_spot_tests.rs"]

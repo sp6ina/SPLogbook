@@ -126,7 +126,11 @@ impl AlertEngine {
         let due: Vec<&AlertRule> = settings
             .active()
             // Dekod może dopełnić warunki wpisu, ale sam alarmuje tylko tam, gdzie go wybrano.
-            .filter(|rule| source != SpotSource::Wsjtx || rule.when.sources.contains(&source))
+            .filter(|rule| {
+                source != SpotSource::Wsjtx
+                    || rule.when.calls_me
+                    || rule.when.sources.contains(&source)
+            })
             .filter(|rule| rule.when.matches(spot))
             .filter(|rule| {
                 let last = self.repeats.get(&repeat_key(rule.id, spot));

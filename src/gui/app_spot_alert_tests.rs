@@ -70,12 +70,12 @@ pub(super) fn send(app: &mut SpLogApp, node: &Sender<ClusterEvent>, spots: &[DxS
     app.poll_cluster_events();
 }
 
-/// Praca alertów w klatce aż do końca wczytywania listy LoTW w wątku `lotw-users`.
+/// Praca alertów w klatce aż do końca wczytywania list LoTW i eQSL AG w ich wątkach.
 pub(super) fn settle_lotw(app: &mut SpLogApp) {
     let deadline = std::time::Instant::now() + SETTLE;
     app.poll_spot_alerts(now());
-    while app.cluster.alerts.lotw.is_loading() {
-        assert!(std::time::Instant::now() < deadline, "LoTW list");
+    while app.cluster.alerts.lotw.is_loading() || app.cluster.alerts.eqsl_ag.is_loading() {
+        assert!(std::time::Instant::now() < deadline, "LoTW and AG lists");
         std::thread::sleep(std::time::Duration::from_millis(1));
         app.poll_spot_alerts(now());
     }

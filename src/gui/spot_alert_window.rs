@@ -94,7 +94,7 @@ impl SpLogApp {
     }
 
     /// Stan listy użytkowników LoTW słownie i czy to ostrzeżenie.
-    fn lotw_list_text(&self) -> (String, bool) {
+    pub(crate) fn lotw_list_text(&self) -> (String, bool) {
         let lang = self.lang();
         let lotw = &self.cluster.alerts.lotw;
         let update = tr(key::REF_UPDATE_ONLINE_DBS, lang);
@@ -110,6 +110,60 @@ impl SpLogApp {
             }
             (None, None) => (key::ALERTS_LOTW_LOADING, false),
         };
+        (Msg::new(text).arg("command", update).text(lang), warning)
+    }
+
+    /// Czy ten znak ma eQSL AG: wiersz podpowiedzi. Bez listy nic, bo tego nie wiadomo.
+    pub(crate) fn ag_line(&self, call: &str) -> Option<String> {
+        let member = self.cluster.alerts.eqsl_ag.find(call)?;
+        let text = match member.last_upload {
+            _ if member.base_call => Msg::new(key::ALERTS_AG_BASE),
+            Some(date) => Msg::new(key::ALERTS_AG_MEMBER_DATE).arg("date", date),
+            None => Msg::new(key::ALERTS_AG_MEMBER),
+        };
+        Some(text.text(self.lang()))
+    }
+
+    /// Kolumna eQSL AG: `✔` dla dokładnie tego znaku, `—` dla stacji spoza listy, `?` bez listy.
+    pub(crate) fn ag_text(&self, call: &str) -> &'static str {
+        let list = &self.cluster.alerts.eqsl_ag;
+        match (list.users(), list.find(call)) {
+            (None, _) => "?",
+            (_, Some(member)) if !member.base_call => "✔",
+            _ => "—",
+        }
+    }
+
+    /// Czy działa filtr eQSL AG. Bez wczytanej listy niczego nie ukrywa.
+    pub(crate) fn ag_filter_active(&self) -> bool {
+        self.config.cluster_spots.eqsl_ag_only && self.cluster.alerts.eqsl_ag.users().is_some()
+    }
+
+    /// Czy filtr ukrywa stację. Liczy się dokładny znak, jak w [`Self::hides_without_lotw`].
+    pub(crate) fn hides_without_ag(&self, call: &str) -> bool {
+        self.ag_filter_active()
+            && (self.cluster.alerts.eqsl_ag.find(call)).is_none_or(|member| member.base_call)
+    }
+
+    /// Stan listy eQSL AG słownie i czy to ostrzeżenie. Data pochodzi z samej listy, a gdy jej
+    /// nie podaje — z pliku.
+    pub(crate) fn ag_list_text(&self) -> (String, bool) {
+        let lang = self.lang();
+        let list = &self.cluster.alerts.eqsl_ag;
+        let (text, warning) = match (list.error(), list.users()) {
+            (Some(LotwListError::Missing), None) => (key::ALERTS_AG_MISSING, true),
+            (Some(_), _) => (key::ALERTS_AG_BAD_FILE, true),
+            (None, Some(members)) => {
+                let as_of = members.as_of().map(|date| date.to_string());
+                let date = as_of.or_else(|| list.file_time().and_then(utc_date));
+                let text = Msg::new(key::ALERTS_AG_LOADED)
+                    .arg("count", members.len())
+                    .arg("date", date.unwrap_or_default());
+                return (text.text(lang), false);
+            }
+            (None, None) => (key::ALERTS_AG_LOADING, false),
+        };
+        let update = tr(key::REF_UPDATE_ONLINE_DBS, lang);
         (Msg::new(text).arg("command", update).text(lang), warning)
     }
 }
@@ -326,14 +380,53 @@ pub(crate) fn render_lotw_filter(app: &mut SpLogApp, ui: &mut egui::Ui) -> bool 
     changed
 }
 
-/// Ile spotów ukrył filtr użytkowników LoTW.
-pub(crate) fn lotw_hidden_label(ui: &mut egui::Ui, hidden: usize, lang: Language) {
-    if hidden > 0 {
-        let text = Msg::new(key::ALERTS_LOTW_HIDDEN)
-            .arg("count", hidden)
-            .text(lang);
-        let text = egui::RichText::new(text).size(11.0);
-        ui.label(text.color(ui.palette().warning));
+/// Filtr „tylko stacje z eQSL AG”; `true` po zmianie.
+pub(crate) fn render_ag_filter(app: &mut SpLogApp, ui: &mut egui::Ui) -> bool {
+    let (text, _) = app.ag_list_text();
+    let name = tr(key::ALERTS_AG_FILTER, app.lang());
+    let changed = ui
+        .checkbox(&mut app.config.cluster_spots.eqsl_ag_only, name)
+        .on_hover_text(&text)
+        .changed();
+    // Bez listy filtr niczego nie ukrywa, więc mówi dlaczego.
+    if app.config.cluster_spots.eqsl_ag_only && app.cluster.alerts.eqsl_ag.users().is_none() {
+        ui.colored_label(ui.palette().warning, text);
+    }
+    changed
+}
+
+/// Spoty ukryte przez filtry LoTW i eQSL AG.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HiddenByLists {
+    pub lotw: usize,
+    pub eqsl_ag: usize,
+}
+
+impl HiddenByLists {
+    /// Czy któryś z filtrów ukrywa stację; jeśli tak, liczy ją.
+    pub(crate) fn hides(&mut self, app: &SpLogApp, call: &str) -> bool {
+        if app.hides_without_lotw(call) {
+            self.lotw += 1;
+        } else if app.hides_without_ag(call) {
+            self.eqsl_ag += 1;
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// Ile spotów ukrył który filtr.
+    pub(crate) fn label(self, ui: &mut egui::Ui, lang: Language) {
+        for (hidden, text) in [
+            (self.lotw, key::ALERTS_LOTW_HIDDEN),
+            (self.eqsl_ag, key::ALERTS_AG_HIDDEN),
+        ] {
+            if hidden > 0 {
+                let text = Msg::new(text).arg("count", hidden).text(lang);
+                let text = egui::RichText::new(text).size(11.0);
+                ui.label(text.color(ui.palette().warning));
+            }
+        }
     }
 }
 
@@ -541,8 +634,13 @@ fn render_preview(app: &mut SpLogApp, ui: &mut egui::Ui, when: &AlertConditions)
     if Condition::Contest.is_set(when) && app.contest_spots().is_none() {
         ui.colored_label(palette.warning, tr(key::ALERTS_CONTEST_HINT, lang));
     }
-    if Condition::Lotw.is_set(when) {
-        let (text, warning) = app.lotw_list_text();
+    for (condition, (text, warning)) in [
+        (Condition::Lotw, app.lotw_list_text()),
+        (Condition::EqslAg, app.ag_list_text()),
+    ] {
+        if !condition.is_set(when) {
+            continue;
+        }
         let color = if warning {
             palette.warning
         } else {
@@ -799,11 +897,12 @@ fn render_limits(app: &SpLogApp, ui: &mut egui::Ui, settings: &mut SpotAlertSett
     }
     hint(ui, key::ALERTS_LIMITS_HINT);
     ui.separator();
-    let (text, warning) = app.lotw_list_text();
-    let color = if warning {
-        palette.warning
-    } else {
-        palette.text_primary
-    };
-    ui.colored_label(color, text);
+    for (text, warning) in [app.lotw_list_text(), app.ag_list_text()] {
+        let color = if warning {
+            palette.warning
+        } else {
+            palette.text_primary
+        };
+        ui.colored_label(color, text);
+    }
 }

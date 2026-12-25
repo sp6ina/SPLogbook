@@ -41,6 +41,20 @@ impl crate::plugins::api::PluginQueries for AppPluginQueries {
 }
 
 impl SpLogApp {
+    /// Wczytanie pluginów użytkownika (Rhai) z katalogu i uruchomienie `on_startup()`.
+    pub(super) fn start_plugins(&mut self) {
+        let dir = std::path::PathBuf::from(&self.config.plugins_dir);
+        self.services
+            .plugin_engine
+            .set_enabled(self.config.plugins_enabled);
+        self.apply_disabled_plugins();
+        self.services.plugin_engine.load_dir(&dir);
+        self.connect_plugin_api();
+        let total = self.journal_len() as i64;
+        self.services.plugin_engine.set_qso_count(total);
+        self.services.plugin_engine.run_startup();
+    }
+
     /// Podłącza do silnika pluginów odpowiedzi aplikacji, plan pasm i język.
     pub fn connect_plugin_api(&self) {
         let engine = &self.services.plugin_engine;

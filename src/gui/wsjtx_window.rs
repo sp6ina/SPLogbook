@@ -10,6 +10,7 @@ use crate::digital::wsjtx_effect::ReplyOutcome;
 use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
 use crate::gui::app::app_wsjtx::reply_text;
+use crate::gui::state::callers::WsjtxView;
 use crate::gui::state::digital::{WsjtxDecodeRow, WsjtxLinkState};
 use crate::gui::state::{SpotBadgeKind, Tile};
 use crate::gui::theme::{Palette, ThemeExt};
@@ -258,10 +259,11 @@ fn render_decodes(
                     }
                 });
         });
-    state.area = Some(drawn.inner_rect);
+    state.area = Some(crate::gui::callers_panel::rows_area(&drawn));
 }
 
-/// Rysuje okno i zwraca wybrane akcje.
+/// Rysuje stan połączenia, ustawienia i widok „Dekody”; zwraca wybrane akcje. Widok „Stacje”
+/// rysuje [`crate::gui::callers_panel`].
 pub fn render_wsjtx_contents(
     ui: &mut egui::Ui,
     state: &mut WsjtxLinkState,
@@ -271,7 +273,16 @@ pub fn render_wsjtx_contents(
     let mut actions = Vec::new();
     render_link_status(ui, state, settings.port, lang, &mut actions);
     ui.horizontal(|ui| {
-        ui.checkbox(&mut state.only_cq, tr(key::WSJTX_ONLY_CQ, lang));
+        for (view, name) in [
+            (WsjtxView::Stations, key::WSJTX_VIEW_STATIONS),
+            (WsjtxView::Decodes, key::WSJTX_VIEW_DECODES),
+        ] {
+            ui.selectable_value(&mut state.callers.view, view, tr(name, lang));
+        }
+        ui.separator();
+        if state.callers.view == WsjtxView::Decodes {
+            ui.checkbox(&mut state.only_cq, tr(key::WSJTX_ONLY_CQ, lang));
+        }
         if ui.button(tr(key::BTN_CLEAR, lang)).clicked() {
             actions.push(WsjtxWindowAction::ClearDecodes);
         }
@@ -285,7 +296,9 @@ pub fn render_wsjtx_contents(
             }
         });
     ui.separator();
-    render_decodes(ui, state, lang, &mut actions);
+    if state.callers.view == WsjtxView::Decodes {
+        render_decodes(ui, state, lang, &mut actions);
+    }
     actions
 }
 
@@ -306,11 +319,15 @@ pub fn render_wsjtx_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             WsjtxWindowAction::ClearDecodes => {
                 app.digital.wsjtx.decodes.clear();
                 app.digital.wsjtx.held = None;
+                app.digital.wsjtx.callers.list.retain(|_| false);
             }
             WsjtxWindowAction::ApplySettings(settings) => {
                 app.digital.wsjtx.draft = None;
                 app.apply_wsjtx_settings(settings);
             }
         }
+    }
+    if app.digital.wsjtx.callers.view == WsjtxView::Stations {
+        crate::gui::callers_panel::render(app, ui);
     }
 }

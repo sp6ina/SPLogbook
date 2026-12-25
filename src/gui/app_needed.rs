@@ -218,7 +218,35 @@ impl SpLogApp {
         }
         let mode = self.spot_mode(spot);
         let mode_name = mode.as_ref().map(SpotMode::log_mode);
-        let badge = self.assess_spot(&spot.dx_call, &spot.band, mode_name);
+        self.rate_and_keep(key, &spot.dx_call, &spot.band, mode_name)
+    }
+
+    /// Ocena stacji słyszanej przez program do emisji cyfrowych, z tej samej pamięci co odznaki
+    /// spotów. `mode` to emisja podana przez ten program.
+    pub(crate) fn station_rating(
+        &mut self,
+        call: &str,
+        band: &str,
+        mode: Option<&str>,
+    ) -> SpotRating {
+        self.refresh_badges();
+        let mut hasher = DefaultHasher::new();
+        ("heard station", call, band, mode).hash(&mut hasher);
+        let key = hasher.finish();
+        match self.cluster.badge_cache.get(&key) {
+            Some(badge) => badge.rating,
+            None => self.rate_and_keep(key, call, band, mode),
+        }
+    }
+
+    fn rate_and_keep(
+        &mut self,
+        key: u64,
+        call: &str,
+        band: &str,
+        mode: Option<&str>,
+    ) -> SpotRating {
+        let badge = self.assess_spot(call, band, mode);
         if self.cluster.badge_cache.len() >= BADGE_CACHE_LIMIT {
             self.cluster.badge_cache.clear();
         }

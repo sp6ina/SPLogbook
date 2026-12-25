@@ -103,6 +103,15 @@ pub struct LotwCondition {
     pub base_call: bool,
 }
 
+/// Warunek „stacja z eQSL AG”.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgCondition {
+    /// Wystarczy, że AG ma znak bez `/P`, `/M` itp.
+    #[serde(default)]
+    pub base_call: bool,
+}
+
 /// Warunki reguły: wszystkie ustawione muszą być spełnione, a pusty nie ogranicza niczego.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -136,6 +145,13 @@ pub struct AlertConditions {
     pub lotw: Option<LotwCondition>,
     /// Ktoś inny zgłosił własny znak operatora.
     pub own_call: bool,
+    /// Pole nieustawione nie trafia do pliku: starsza wersja programu, która go nie zna, nadal
+    /// czyta regułę.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eqsl_ag: Option<AgCondition>,
+    /// Stacja woła operatora (dekod WSJT-X / JTDX).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub calls_me: bool,
 }
 
 /// Co robi alert. Historia zapisuje się zawsze.
@@ -168,16 +184,18 @@ pub enum StarterRule {
     ContestMultiplier,
     WatchedCalls,
     OwnCall,
+    CallsMe,
 }
 
 impl StarterRule {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::NewCountry,
         Self::BandOrSlot,
         Self::UnconfirmedOnLotw,
         Self::ContestMultiplier,
         Self::WatchedCalls,
         Self::OwnCall,
+        Self::CallsMe,
     ];
 
     #[must_use]
@@ -190,6 +208,7 @@ impl StarterRule {
                 Self::ContestMultiplier => key::ALERTS_STARTER_MULTIPLIER,
                 Self::WatchedCalls => key::ALERTS_STARTER_WATCHED,
                 Self::OwnCall => key::ALERTS_STARTER_OWN_CALL,
+                Self::CallsMe => key::ALERTS_STARTER_CALLS_ME,
             },
             lang,
         )
@@ -214,9 +233,11 @@ impl StarterRule {
             }
             Self::WatchedCalls => {}
             Self::OwnCall => when.own_call = true,
+            Self::CallsMe => when.calls_me = true,
         }
         let sound = match self {
             Self::NewCountry => Some(AlertSound::TwoTones),
+            Self::CallsMe => Some(AlertSound::Rising),
             Self::ContestMultiplier | Self::WatchedCalls => Some(AlertSound::ThreeTones),
             Self::BandOrSlot | Self::UnconfirmedOnLotw | Self::OwnCall => None,
         };

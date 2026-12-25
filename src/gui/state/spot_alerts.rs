@@ -5,6 +5,7 @@
 
 use crate::cluster::aggregator::SpotKey;
 use crate::cluster::telnet::DxSpot;
+use crate::core::eqsl_ag::{AgMember, AgMembers};
 use crate::core::lotw_users::{LotwListError, LotwUser, LotwUsers};
 use crate::core::spot_alert::{AlertEngine, AlertRule, Report, StoredRule};
 use crate::gui::spot_alert_preview::RulePreview;
@@ -37,23 +38,77 @@ impl AwaitingSpot {
     }
 }
 
-pub(crate) type LoadedList = Result<(LotwUsers, Option<SystemTime>), LotwListError>;
+/// Lista znaków z pobranego pliku.
+pub trait CallList: Sized + Send + 'static {
+    /// Nazwa do dziennika pracy programu.
+    const NAME: &'static str;
+    /// Nazwa wątku, który czyta plik.
+    const WORKER: &'static str;
 
-/// Lista użytkowników LoTW: czytana w tle na starcie i po pobraniu pliku, a w klatce dostępna bez
-/// blokad.
-#[derive(Debug, Default)]
-pub struct LotwListState {
+    fn load(path: &Path) -> Result<Self, LotwListError>;
+    /// Liczba znaków i pominiętych wierszy.
+    fn counts(&self) -> (usize, usize);
+}
+
+impl CallList for LotwUsers {
+    const NAME: &'static str = "LoTW user list";
+    const WORKER: &'static str = "lotw-users";
+
+    fn load(path: &Path) -> Result<Self, LotwListError> {
+        Self::load(path)
+    }
+
+    fn counts(&self) -> (usize, usize) {
+        (self.len(), self.skipped())
+    }
+}
+
+impl CallList for AgMembers {
+    const NAME: &'static str = "eQSL AG list";
+    const WORKER: &'static str = "eqsl-ag";
+
+    fn load(path: &Path) -> Result<Self, LotwListError> {
+        Self::load(path)
+    }
+
+    fn counts(&self) -> (usize, usize) {
+        (self.len(), self.skipped())
+    }
+}
+
+pub(crate) type LoadedList<L> = Result<(L, Option<SystemTime>), LotwListError>;
+
+pub type LotwListState = CallListState<LotwUsers>;
+pub type AgListState = CallListState<AgMembers>;
+
+/// Lista użytkowników LoTW albo stacji eQSL AG: czytana w tle na starcie i po pobraniu pliku, a w
+/// klatce dostępna bez blokad.
+#[derive(Debug)]
+pub struct CallListState<L> {
     /// Plik, z którego pochodzi lista albo trwające wczytywanie.
     path: Option<PathBuf>,
-    pending: Option<Receiver<LoadedList>>,
-    users: Option<LotwUsers>,
+    pending: Option<Receiver<LoadedList<L>>>,
+    users: Option<L>,
     file_time: Option<SystemTime>,
     error: Option<LotwListError>,
     /// Rośnie z każdą nową listą.
     version: u64,
 }
 
-impl LotwListState {
+impl<L> Default for CallListState<L> {
+    fn default() -> Self {
+        Self {
+            path: None,
+            pending: None,
+            users: None,
+            file_time: None,
+            error: None,
+            version: 0,
+        }
+    }
+}
+
+impl<L: CallList> CallListState<L> {
     /// Odbiera wczytaną listę i zleca wczytanie nowego pliku. Zły plik nie zastępuje listy, która
     /// już jest w pamięci.
     pub fn poll(&mut self, path: &Path, wake: impl FnOnce() + Send + 'static) {
@@ -67,11 +122,8 @@ impl LotwListState {
         match loaded.try_recv() {
             Err(TryRecvError::Empty) => return,
             Ok(Ok((users, file_time))) => {
-                log::info!(
-                    "LoTW users: {}, skipped lines: {}",
-                    users.len(),
-                    users.skipped()
-                );
+                let (count, skipped) = users.counts();
+                log::info!("{}: {count} calls, skipped lines: {skipped}", L::NAME);
                 self.users = Some(users);
                 self.file_time = file_time;
                 self.error = None;
@@ -79,7 +131,7 @@ impl LotwListState {
             }
             Ok(Err(error)) => {
                 if error != LotwListError::Missing {
-                    log::warn!("LoTW user list not loaded: {error:?}");
+                    log::warn!("{} not loaded: {error:?}", L::NAME);
                 }
                 self.error = Some(error);
             }
@@ -97,36 +149,30 @@ impl LotwListState {
 
     fn load(&mut self, path: PathBuf, wake: impl FnOnce() + Send + 'static) {
         let (tx, rx) = std::sync::mpsc::channel();
-        let reader = std::thread::Builder::new().name("lotw-users".to_string());
+        let reader = std::thread::Builder::new().name(L::WORKER.to_string());
         let spawned = reader.spawn(move || {
             let time = std::fs::metadata(&path).and_then(|file| file.modified());
-            let _ = tx.send(LotwUsers::load(&path).map(|users| (users, time.ok())));
+            let _ = tx.send(L::load(&path).map(|users| (users, time.ok())));
             wake();
         });
         // Bez wątku kanał jest zamknięty i `poll` zgłosi błąd.
         if let Err(error) = spawned {
-            log::error!("LoTW user list reader did not start: {error}");
+            log::error!("{}: the reader did not start: {error}", L::NAME);
         }
         self.pending = Some(rx);
     }
 
     /// Trwające wczytywanie pliku `path`, które kończy test, wysyłając wynik.
     #[cfg(test)]
-    pub(crate) fn load_from_test(&mut self, path: &Path) -> std::sync::mpsc::Sender<LoadedList> {
+    pub(crate) fn load_from_test(&mut self, path: &Path) -> std::sync::mpsc::Sender<LoadedList<L>> {
         let (tx, rx) = std::sync::mpsc::channel();
         self.path = Some(path.to_path_buf());
         self.pending = Some(rx);
         tx
     }
 
-    /// Czy znak wysyła do LoTW; `None` także bez listy.
     #[must_use]
-    pub fn find(&self, call: &str) -> Option<LotwUser> {
-        self.users.as_ref()?.find(call)
-    }
-
-    #[must_use]
-    pub const fn users(&self) -> Option<&LotwUsers> {
+    pub const fn users(&self) -> Option<&L> {
         self.users.as_ref()
     }
 
@@ -150,6 +196,22 @@ impl LotwListState {
     #[must_use]
     pub const fn version(&self) -> u64 {
         self.version
+    }
+}
+
+impl LotwListState {
+    /// Czy znak wysyła do LoTW; `None` także bez listy.
+    #[must_use]
+    pub fn find(&self, call: &str) -> Option<LotwUser> {
+        self.users.as_ref()?.find(call)
+    }
+}
+
+impl AgListState {
+    /// Czy znak ma eQSL AG; `None` także bez listy.
+    #[must_use]
+    pub fn find(&self, call: &str) -> Option<AgMember> {
+        self.users.as_ref()?.find(call)
     }
 }
 
@@ -201,5 +263,6 @@ pub struct SpotAlertState {
     /// Kiedy połączono się z węzłem (s, UTC).
     pub connected_at: Option<i64>,
     pub lotw: LotwListState,
+    pub eqsl_ag: AgListState,
     pub window: AlertWindow,
 }

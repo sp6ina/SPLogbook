@@ -15,6 +15,17 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 
 ### Added
 
+- WSJT-X / JTDX: a "Stations" view with one row for every station heard: what it is doing (CQ, calling
+  you, in a QSO, finishing), whether and why it is needed, country, locator, distance, azimuth, SNR,
+  LoTW, eQSL AG, contest status and whether it hears you. Columns can be chosen, moved and sorted.
+  Filters say how many stations they hide, and a station can be hidden for an hour, a day or for good.
+  A CQ directed to someone else and a grid square new on the band are marked. The previous list of
+  messages is the "Decodes" view.
+- eQSL AG: the list of stations with Authenticity Guaranteed is downloaded together with the other
+  reference files, only on a click. It is shown and filtered in the station list, the cluster, the band
+  map and the contest window, and can be a condition of a spot alert rule.
+- Spot alerts can come from WSJT-X / JTDX decodes without putting them on the spot list, and there is a
+  new condition "The station is calling me". Both are off by default.
 - WSJT-X / JTDX: "Stop transmitting" and "Finish and switch off" for every connected program, also in
   the Command Palette and as shortcuts without a default key. They work at any time, and the program
   warns when the transmission is still enabled after 4 seconds.

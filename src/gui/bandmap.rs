@@ -233,7 +233,7 @@ pub struct PaneView {
     /// Ile spotów pasma ukrył filtr statusu.
     pub hidden: usize,
     /// Ile z pozostałych ukrył filtr użytkowników LoTW.
-    pub hidden_by_lotw: usize,
+    pub hidden_by_lists: crate::gui::spot_alert_window::HiddenByLists,
     /// Znacznik VFO — tylko gdy VFO leży w widocznym zakresie tego paska.
     pub vfo_marker: bool,
     /// Znacznik częstotliwości nadawania przy pracy split.
@@ -260,17 +260,18 @@ pub fn pane_view(app: &SpLogApp, pane: &BandmapPane) -> PaneView {
         .filter(|n| filter.shows(app.listed_rating(*n).mark()))
         .collect();
     let hidden = in_band.len() - spots.len();
-    if app.lotw_filter_active() {
+    let mut hidden_by_lists = crate::gui::spot_alert_window::HiddenByLists::default();
+    if app.lotw_filter_active() || app.ag_filter_active() {
         spots.retain(|n| {
             let spot = app.cluster.spots.get(*n);
-            spot.is_none_or(|spot| !app.hides_without_lotw(&spot.dx_call))
+            spot.is_none_or(|spot| !hidden_by_lists.hides(app, &spot.dx_call))
         });
     }
     PaneView {
         band,
         range,
         hidden,
-        hidden_by_lotw: in_band.len() - hidden - spots.len(),
+        hidden_by_lists,
         spots,
         vfo_marker: marker_visible(range, vfo_hz),
         split_marker,
@@ -767,7 +768,7 @@ fn render_pane(
             );
         }
 
-        crate::gui::spot_alert_window::lotw_hidden_label(ui, view.hidden_by_lotw, lang);
+        view.hidden_by_lists.label(ui, lang);
 
         // 2. Skala częstotliwości (klik — strojenie, przeciąganie przy powiększeniu — przewijanie).
         let desired_size = egui::vec2(ui.available_width(), 100.0);

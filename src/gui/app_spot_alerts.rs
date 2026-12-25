@@ -14,12 +14,12 @@ use crate::cluster::spot_awards::SpotRefs;
 use crate::cluster::spot_info::{SpotMode, category_of};
 use crate::cluster::telnet::DxSpot;
 use crate::core::i18n::{Language, Msg, key};
-use crate::core::lotw_users;
 use crate::core::prefix::PrefixMatcher;
 use crate::core::spot_alert::{
     AlertFacts, AlertRecord, AlertSound, Condition, Continent, Moment, Report, Reporter,
 };
 use crate::core::spot_need::SpotNeed;
+use crate::core::{eqsl_ag, lotw_users};
 use crate::gui::state::SpotBadgeKind;
 use crate::gui::state::spot_alerts::AwaitingSpot;
 use crate::gui::state::spot_mark::{SpotMark, SpotRating};
@@ -62,11 +62,22 @@ pub(crate) fn alert_mark(need: SpotNeed, rating: SpotRating) -> SpotMark {
     }
 }
 
+/// O czym mówi dymek alertu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AlertKind {
+    /// Stacja, której szukała reguła.
+    Station,
+    /// Ktoś słyszy operatora.
+    Heard,
+    /// Stacja woła operatora.
+    CallsMe,
+}
+
 /// Treść dymka: status, znak, pasmo, częstotliwość i reguły; dla własnego znaku także kto słyszy.
-pub(crate) fn alert_text(record: &AlertRecord, own_call: bool, lang: Language) -> String {
+pub(crate) fn alert_text(record: &AlertRecord, kind: AlertKind, lang: Language) -> String {
     let mark = record_mark(record);
     let status = format!("{} {}", mark.suffix().trim(), mark.name(lang));
-    let message = if own_call {
+    let message = if kind == AlertKind::Heard {
         let by = &record.reporter;
         let place = by
             .continent
@@ -82,7 +93,11 @@ pub(crate) fn alert_text(record: &AlertRecord, own_call: bool, lang: Language) -
             ),
         )
     } else {
-        Msg::new(key::ALERTS_TOAST).arg("status", status.trim())
+        let text = match kind {
+            AlertKind::CallsMe => key::ALERTS_TOAST_CALLS_ME,
+            AlertKind::Station | AlertKind::Heard => key::ALERTS_TOAST,
+        };
+        Msg::new(text).arg("status", status.trim())
     };
     message
         .arg("call", &record.spot.dx_call)
@@ -138,6 +153,7 @@ impl SpLogApp {
             time_utc: spot.time_utc.clone(),
             received_at: spot.received_at,
             history: spot.origin.history,
+            calls_me: false,
         }
     }
 
@@ -203,6 +219,10 @@ impl SpLogApp {
             lotw: uses(Condition::Lotw)
                 .then(|| self.cluster.alerts.lotw.find(&spot.dx_call))
                 .flatten(),
+            eqsl_ag: uses(Condition::EqslAg)
+                .then(|| self.cluster.alerts.eqsl_ag.find(&spot.dx_call))
+                .flatten(),
+            calls_me: latest.is_some_and(|latest| latest.calls_me),
             today: jiff::Timestamp::from_second(now)
                 .unwrap_or_default()
                 .to_zoned_datetime(jiff::tz::TimeZone::UTC)
@@ -246,14 +266,30 @@ impl SpLogApp {
             return;
         }
         let spot = spot.clone();
-        self.alert_on_spot(&spot, &report, now);
+        let rating = self.spot_rating(&spot);
+        self.alert_on_spot(&spot, rating, &report, now);
     }
 
-    fn alert_on_spot(&mut self, spot: &DxSpot, report: &Report, now: i64) {
+    /// Stacja z dekodu, która nie trafia na listę spotów, z oceną z listy stacji. Dekody przychodzą
+    /// co kilkanaście sekund, więc te sprzed wczytania dziennika nie czekają na niego.
+    pub(super) fn alert_on_heard_station(
+        &mut self,
+        spot: &DxSpot,
+        rating: SpotRating,
+        calls_me: bool,
+        now: i64,
+    ) {
+        if self.config.notifications.spot_alerts && self.can_rate_alerts() {
+            let mut report = self.spot_report(spot);
+            report.calls_me = calls_me;
+            self.alert_on_spot(spot, rating, &report, now);
+        }
+    }
+
+    fn alert_on_spot(&mut self, spot: &DxSpot, rating: SpotRating, report: &Report, now: i64) {
         if self.config.spot_alerts.active().next().is_none() {
             return;
         }
-        let rating = self.spot_rating(spot);
         let settings = &self.config.spot_alerts;
         let uses =
             |condition: Condition| settings.active().any(|rule| condition.is_set(&rule.when));
@@ -282,9 +318,15 @@ impl SpLogApp {
                 .collect(),
             reporter: report.by.clone(),
         };
-        let own_call = rules.iter().any(|rule| rule.when.own_call);
+        let kind = if rules.iter().any(|rule| rule.when.own_call) {
+            AlertKind::Heard
+        } else if report.calls_me {
+            AlertKind::CallsMe
+        } else {
+            AlertKind::Station
+        };
         let moment = self.alert_moment(now);
-        let text = alert_text(&record, own_call, lang);
+        let text = alert_text(&record, kind, lang);
         let hook = || SpotAlertHookContext {
             dx_call: record.spot.dx_call.clone(),
             freq_khz: record.spot.frequency_khz,
@@ -304,12 +346,15 @@ impl SpLogApp {
         }
     }
 
-    /// Praca alertów w klatce: lista LoTW, zmiana dziennika, spoty, które na niego czekały, i
+    /// Praca alertów w klatce: listy LoTW i eQSL AG, zmiana dziennika, spoty, które na niego czekały, i
     /// zbiorczy komunikat o alertach bez dymka.
     pub(crate) fn poll_spot_alerts(&mut self, now: i64) {
         let list = self.database_dir().join(lotw_users::FILE_NAME);
         let wake = self.repaint_waker();
         self.cluster.alerts.lotw.poll(&list, wake);
+        let list = self.database_dir().join(eqsl_ag::FILE_NAME);
+        let wake = self.repaint_waker();
+        self.cluster.alerts.eqsl_ag.poll(&list, wake);
         let journal = &self.active_journal.id;
         if self.cluster.alerts.journal != *journal {
             self.cluster.alerts.journal.clone_from(journal);
@@ -349,7 +394,8 @@ impl SpLogApp {
             }
             let mut listed = self.cluster.spots.iter();
             if let Some(spot) = listed.find(|spot| waiting.is_of(spot)).cloned() {
-                self.alert_on_spot(&spot, &waiting.report, now);
+                let rating = self.spot_rating(&spot);
+                self.alert_on_spot(&spot, rating, &waiting.report, now);
             }
         }
     }

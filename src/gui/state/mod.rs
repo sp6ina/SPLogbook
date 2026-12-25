@@ -6,6 +6,7 @@ pub mod appearance;
 pub mod calendar;
 pub mod call_advice;
 pub mod call_history;
+pub mod callers;
 pub mod cat;
 pub mod chrome;
 pub mod cluster;

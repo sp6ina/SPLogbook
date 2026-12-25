@@ -117,12 +117,12 @@ fn v160_1d_rules_are_edited_and_saved() {
     assert_eq!(titles(&app), starters[1..]);
     assert_eq!(saved(&app), app.config.spot_alerts);
     // Usunięta reguła startowa nie wraca sama.
-    assert_eq!(saved(&app).rules.len(), 5);
+    assert_eq!(saved(&app).rules.len(), starters.len() - 1);
     click(&ctx, &mut app, body, en(key::ALERTS_RULE_UNDO));
     assert_eq!(titles(&app), starters);
     click(&ctx, &mut app, body, en(key::ALERTS_RULE_DELETE));
     click(&ctx, &mut app, body, en(key::ALERTS_RULE_RESTORE));
-    assert_eq!(titles(&app)[5], starters[0]);
+    assert_eq!(titles(&app).last(), Some(&starters[0]));
 
     click(&ctx, &mut app, body, en(key::ALERTS_RULE_ADD));
     let added = app.config.spot_alerts.rules.last().unwrap();
@@ -536,7 +536,7 @@ fn v160_1d_lotw_users_on_the_list_and_the_band_map() {
     s17g_warm_up(&ctx, &mut app, &mut draw);
     let view = pane_view(&app, &app.config.bandmap.panes[0]);
     assert_eq!(
-        (view.spots.len(), view.hidden, view.hidden_by_lotw),
+        (view.spots.len(), view.hidden, view.hidden_by_lists.lotw),
         (2, 0, 3)
     );
 
@@ -600,7 +600,10 @@ fn v160_1d1_c_med_01_undo_never_repeats_a_number() {
     ] {
         click(&ctx, &mut app, body, en(command));
     }
-    assert_eq!(app.config.spot_alerts.rules.len(), 7);
+    assert_eq!(
+        app.config.spot_alerts.rules.len(),
+        StarterRule::ALL.len() + 1
+    );
     assert_unique(&app);
     // Usuń własną regułę → dodaj nową → cofnij; także z powieloną.
     for add in [key::ALERTS_RULE_ADD, key::ALERTS_RULE_DUPLICATE] {
@@ -613,7 +616,10 @@ fn v160_1d1_c_med_01_undo_never_repeats_a_number() {
         ] {
             click(&ctx, &mut app, body, en(command));
         }
-        assert_eq!(app.config.spot_alerts.rules.len(), 8);
+        assert_eq!(
+            app.config.spot_alerts.rules.len(),
+            StarterRule::ALL.len() + 2
+        );
         assert_unique(&app);
     }
     // Reguła nieczytelna wraca bez zmian.

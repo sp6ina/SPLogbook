@@ -34,7 +34,9 @@ fn facts(call: &str) -> AlertFacts<'_> {
         sota: false,
         wwff: false,
         lotw: None,
+        eqsl_ag: None,
         own_call: false,
+        calls_me: false,
         today: date(2026, 12, 24),
     }
 }
@@ -151,7 +153,7 @@ type Case = fn(&mut AlertConditions, &mut AlertFacts<'_>, bool);
 /// podanym powodem.
 #[test]
 fn v160_1d_every_condition_can_stop_a_rule() {
-    let cases: [(Condition, Case); 17] = [
+    let cases: [(Condition, Case); 19] = [
         (Condition::Need, |when, spot, ok| {
             when.needs = vec![SpotNeed::NewBand, SpotNeed::Atno];
             spot.need = if ok { SpotNeed::Atno } else { SpotNeed::Worked };
@@ -227,9 +229,20 @@ fn v160_1d_every_condition_can_stop_a_rule() {
             };
             spot.lotw = Some(LotwUser::Exact(day));
         }),
+        (Condition::EqslAg, |when, spot, ok| {
+            when.eqsl_ag = Some(AgCondition { base_call: false });
+            spot.eqsl_ag = Some(AgMember {
+                base_call: !ok,
+                last_upload: None,
+            });
+        }),
         (Condition::OwnCall, |when, spot, ok| {
             when.own_call = true;
             spot.own_call = ok;
+        }),
+        (Condition::CallsMe, |when, spot, ok| {
+            when.calls_me = true;
+            spot.calls_me = ok;
         }),
     ];
     assert_eq!(cases.map(|(condition, _)| condition), Condition::ALL);
@@ -499,6 +512,7 @@ fn v160_1d_old_reports_do_not_alert() {
         time_utc: time.to_string(),
         received_at: NOON,
         history: false,
+        calls_me: false,
     };
     for (time, now, fresh) in [
         ("1200", NOON, true),
@@ -550,7 +564,7 @@ fn v160_1d_old_reports_do_not_alert() {
 fn v160_1d_the_starter_set_and_its_restore() {
     let settings: SpotAlertSettings = serde_json::from_str("{}").unwrap();
     assert_eq!(settings, SpotAlertSettings::default());
-    assert_eq!(settings.rules.len(), 6);
+    assert_eq!(settings.rules.len(), StarterRule::ALL.len());
     let active: Vec<&AlertRule> = settings.active().collect();
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].starter, Some(StarterRule::NewCountry));
@@ -566,9 +580,12 @@ fn v160_1d_the_starter_set_and_its_restore() {
     assert_eq!(loaded, edited, "the deleted rule stays deleted");
     assert_eq!(loaded.restore_starters(), 1);
     assert_eq!(loaded.restore_starters(), 0);
-    assert_eq!(loaded.rules.len(), 6);
+    assert_eq!(loaded.rules.len(), StarterRule::ALL.len());
     assert_eq!(loaded.rules[0].title(Language::En), "Mine");
-    assert_eq!(loaded.rules[5].title(Language::En), "New country (ATNO)");
+    assert_eq!(
+        loaded.rules[StarterRule::ALL.len() - 1].title(Language::En),
+        "New country (ATNO)"
+    );
     assert_eq!(loaded.free_id(), 100);
 }
 
@@ -688,9 +705,9 @@ fn v160_1d1_c_med_01_the_starter_set_keeps_the_numbers_unique() {
         needed(1, SpotNeed::Atno),
         needed(3, SpotNeed::NewBand),
     ]);
-    assert_eq!(settings.restore_starters(), 6);
+    assert_eq!(settings.restore_starters(), StarterRule::ALL.len());
     let ids = numbers(&settings);
     let unique: std::collections::HashSet<&u64> = ids.iter().collect();
-    assert_eq!(unique.len(), 8, "{ids:?}");
+    assert_eq!(unique.len(), 2 + StarterRule::ALL.len(), "{ids:?}");
     assert_eq!(ids[..2], [1, 3], "the rules of the operator do not change");
 }

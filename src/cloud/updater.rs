@@ -395,6 +395,11 @@ impl DatabaseUpdater {
             Err(e) => err_parts.push(format!("LoTW: {e}")),
         }
 
+        match Self::update_eqsl_ag(&dir.join(crate::core::eqsl_ag::FILE_NAME)).await {
+            Ok(bytes) => ok_parts.push(format!("eQSL AG ({} KB)", bytes / 1024)),
+            Err(e) => err_parts.push(format!("eQSL AG: {e}")),
+        }
+
         if ok_parts.is_empty() {
             let prefix =
                 crate::core::i18n::tr(crate::core::i18n::key::UPDATER_DB_UPDATE_FAILED, lang);
@@ -422,6 +427,22 @@ impl DatabaseUpdater {
         let bytes = Self::download("https://lotw.arrl.org/lotw-user-activity.csv").await?;
         Self::store_lotw_users(dest_path, &bytes)?;
         Ok(bytes.len())
+    }
+
+    /// Pobiera listę stacji z eQSL AG (`AGMemberListDated.txt`). Zwykła lista, bez dat, bywa w
+    /// eQSL nieaktualna o wiele tygodni.
+    pub async fn update_eqsl_ag(dest_path: &Path) -> Result<usize, UpdaterError> {
+        let url = "https://www.eqsl.cc/qslcard/DownloadedFiles/AGMemberListDated.txt";
+        let bytes = Self::download(url).await?;
+        Self::store_eqsl_ag(dest_path, &bytes)?;
+        Ok(bytes.len())
+    }
+
+    /// Zapisuje pobraną listę eQSL AG. Plik, który nią nie jest, nie zastępuje dotychczasowego.
+    pub fn store_eqsl_ag(dest_path: &Path, bytes: &[u8]) -> Result<(), UpdaterError> {
+        crate::core::eqsl_ag::AgMembers::read(bytes, bytes.len() as u64)
+            .map_err(|e| UpdaterError::Other(format!("not an eQSL AG list: {e:?}")))?;
+        write_file_atomic_sync(dest_path, bytes)
     }
 
     /// Pobiera archiwum plików krajów do pamięci z limitem rozmiaru.

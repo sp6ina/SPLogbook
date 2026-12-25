@@ -440,19 +440,7 @@ impl SpLogApp {
         if let Some(data_dir) = self.paths.active_db_path.parent() {
             self.feeds = crate::gui::state::FeedsState::online(&data_dir.join("online_data"));
         }
-        // Wczytanie pluginów użytkownika (Rhai) z katalogu i uruchomienie on_startup().
-        {
-            let dir = std::path::PathBuf::from(&self.config.plugins_dir);
-            self.services
-                .plugin_engine
-                .set_enabled(self.config.plugins_enabled);
-            self.apply_disabled_plugins();
-            self.services.plugin_engine.load_dir(&dir);
-            self.connect_plugin_api();
-            let total = self.journal_len() as i64;
-            self.services.plugin_engine.set_qso_count(total);
-            self.services.plugin_engine.run_startup();
-        }
+        self.start_plugins();
 
         if self.runtime.initial_cat_enabled {
             self.start_cat_service();
@@ -735,6 +723,8 @@ mod app_backup;
 mod app_call_history;
 #[path = "app_call_panel.rs"]
 mod app_call_panel;
+#[path = "app_callers.rs"]
+mod app_callers;
 #[path = "app_cat.rs"]
 mod app_cat;
 #[path = "app_config.rs"]

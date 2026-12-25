@@ -223,8 +223,11 @@ pub fn render_cluster_window(app: &mut SpLogApp, ctx: &egui::Context) {
     }
 }
 
-/// Kolumny tabeli spotów klastra; ostatnia (LoTW) jest rysowana tylko z listą użytkowników.
-const SPOT_COLUMNS: usize = 8;
+/// Kolumny tabeli spotów klastra; dwie ostatnie (LoTW i eQSL AG) są rysowane tylko z pobraną
+/// listą.
+const SPOT_COLUMNS: usize = 9;
+const LOTW_COLUMN: usize = 7;
+const AG_COLUMN: usize = 8;
 
 /// Komórki zwirtualizowanej tabeli spotów (`10B.1b`, pkt 14): siatka zna tylko widoczne wiersze,
 /// więc pierwszy narysowany wiersz rezerwuje największe dotychczasowe szerokości — kolumny nie
@@ -556,7 +559,7 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         app.refresh_spot_statuses();
     }
     let mut hidden_by_status = 0usize;
-    let mut hidden_by_lotw = 0usize;
+    let mut hidden_by_lists = crate::gui::spot_alert_window::HiddenByLists::default();
 
     // Pojedynczy przebieg: tanie filtry najpierw.
     // `10B.1b` (pkt 14): pozycje w `cluster.spots` zamiast klonów 500 spotów w każdej klatce.
@@ -622,8 +625,7 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             hidden_by_status += 1;
             continue;
         }
-        if app.hides_without_lotw(&spot.dx_call) {
-            hidden_by_lotw += 1;
+        if hidden_by_lists.hides(app, &spot.dx_call) {
             continue;
         }
 
@@ -636,6 +638,7 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     let mut save_settings = false;
     let mut save_filter = false;
     let shows_lotw = app.cluster.alerts.lotw.users().is_some();
+    let shows_ag = app.cluster.alerts.eqsl_ag.users().is_some();
 
     // Nad tabelą, żeby ukryte spoty było widać także przy zamkniętym panelu filtrów.
     if hidden_by_status > 0 {
@@ -650,7 +653,7 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         );
     }
 
-    crate::gui::spot_alert_window::lotw_hidden_label(ui, hidden_by_lotw, lang);
+    hidden_by_lists.label(ui, lang);
 
     // `10B.1i`: filtry i tabela w wierszu o pełnej pozostałej wysokości panelu. `ui.horizontal`
     // zaczyna od wysokości jednego wiersza, więc `ScrollArea` dostawała minimalne 64 px
@@ -778,6 +781,8 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                 );
                                 save_filter |=
                                     crate::gui::spot_alert_window::render_lotw_filter(app, ui);
+                                save_filter |=
+                                    crate::gui::spot_alert_window::render_ag_filter(app, ui);
 
                                 ui.add_space(8.0);
                                 ui.label(
@@ -805,6 +810,7 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                     }
                                     app.cluster.filter_pota_sota_only = false;
                                     app.config.cluster_spots.lotw_only = false;
+                                    app.config.cluster_spots.eqsl_ag_only = false;
                                     save_filter = true;
                                 }
 
@@ -870,7 +876,12 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                         if shows_lotw {
                                             let title = tr(key::ALERTS_LOTW_COLUMN, lang);
                                             let title = egui::RichText::new(title).strong();
-                                            cells.show(ui, SPOT_COLUMNS - 1, |ui| ui.label(title));
+                                            cells.show(ui, LOTW_COLUMN, |ui| ui.label(title));
+                                        }
+                                        if shows_ag {
+                                            let title = tr(key::ALERTS_AG_COLUMN, lang);
+                                            let title = egui::RichText::new(title).strong();
+                                            cells.show(ui, AG_COLUMN, |ui| ui.label(title));
                                         }
                                         cells.end_row(ui);
                                     }
@@ -978,7 +989,14 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                             let text = egui::RichText::new(text)
                                                 .size(10.0)
                                                 .color(palette.text_muted);
-                                            cells.show(ui, SPOT_COLUMNS - 1, |ui| ui.label(text));
+                                            cells.show(ui, LOTW_COLUMN, |ui| ui.label(text));
+                                        }
+                                        if shows_ag {
+                                            let text = app.ag_text(&spot.dx_call);
+                                            let text = egui::RichText::new(text)
+                                                .size(10.0)
+                                                .color(palette.text_muted);
+                                            cells.show(ui, AG_COLUMN, |ui| ui.label(text));
                                         }
                                         cells.end_row(ui);
                                     }

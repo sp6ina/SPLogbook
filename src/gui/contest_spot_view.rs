@@ -17,7 +17,7 @@ use crate::core::prefix::PrefixInfo;
 use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
 use crate::gui::cluster_panel::SpotCells;
-use crate::gui::spot_alert_window::lotw_hidden_label;
+use crate::gui::spot_alert_window::HiddenByLists;
 use crate::gui::spot_status::reason_lines;
 use crate::gui::state::cluster::{PreviousExchange, ReceivedExchange};
 use crate::gui::state::spot_filter::{ContestFilter, SpotFilter};
@@ -113,6 +113,7 @@ pub(crate) fn status_lines(app: &SpLogApp, spot: &DxSpot, rating: SpotRating) ->
     let mut lines = need_lines(app, spot, rating);
     lines.extend(app.reference_lines(spot));
     lines.extend(app.lotw_line(&spot.dx_call));
+    lines.extend(app.ag_line(&spot.dx_call));
     lines
 }
 
@@ -389,7 +390,7 @@ pub(crate) fn render_spot_list(app: &mut SpLogApp, ui: &mut egui::Ui) -> Option<
     let filter = app.active_status_filter();
     let filter = Some(filter).filter(|filter| matches!(filter, SpotFilter::Contest(_)));
     let mut hidden = 0usize;
-    let mut hidden_by_lotw = 0usize;
+    let mut hidden_by_lists = HiddenByLists::default();
     let mut rows = Vec::new();
     for (index, spot) in app.cluster.spots.iter().enumerate() {
         if !bands.is_empty() && !bands.iter().any(|b| b.eq_ignore_ascii_case(&spot.band))
@@ -401,13 +402,12 @@ pub(crate) fn render_spot_list(app: &mut SpLogApp, ui: &mut egui::Ui) -> Option<
             hidden += 1;
             continue;
         }
-        if app.hides_without_lotw(&spot.dx_call) {
-            hidden_by_lotw += 1;
+        if hidden_by_lists.hides(app, &spot.dx_call) {
             continue;
         }
         rows.push(index);
     }
-    lotw_hidden_label(ui, hidden_by_lotw, lang);
+    hidden_by_lists.label(ui, lang);
     if hidden > 0 {
         ui.label(
             egui::RichText::new(

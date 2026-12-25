@@ -766,6 +766,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub wsjtx: crate::digital::wsjtx::WsjtxSettings,
 
+    /// `v1.6.0` `4A`: lista stacji słyszanych przez WSJT-X / JTDX.
+    #[serde(default)]
+    pub callers: crate::digital::callers_view::CallerSettings,
+
     #[serde(default)]
     pub cluster_spots: ClusterSpotSettings,
 
@@ -942,6 +946,7 @@ impl std::fmt::Debug for AppConfig {
             .field("station_sets", &self.station_sets)
             .field("disabled_plugins", &self.disabled_plugins)
             .field("wsjtx", &self.wsjtx)
+            .field("callers", &self.callers)
             .field("cluster_spots", &self.cluster_spots)
             .field("bandplan", &self.bandplan.is_some())
             .field("theme_custom", &self.theme_custom)
@@ -1178,6 +1183,8 @@ pub struct ClusterSpotSettings {
     pub contest_jump_all: bool,
     /// `v1.6.0` `1D`: lista klastra i panorama pokazują tylko użytkowników LoTW.
     pub lotw_only: bool,
+    /// `v1.6.0` `4A`: jak wyżej, tylko stacje z eQSL AG.
+    pub eqsl_ag_only: bool,
 }
 
 impl Default for ClusterSpotSettings {
@@ -1200,6 +1207,7 @@ impl Default for ClusterSpotSettings {
             contest_status: true,
             contest_jump_all: false,
             lotw_only: false,
+            eqsl_ag_only: false,
         }
     }
 }
@@ -2274,6 +2282,7 @@ impl Default for AppConfig {
             station_sets: crate::core::profile_links::StationSets::default(),
             disabled_plugins: Vec::new(),
             wsjtx: crate::digital::wsjtx::WsjtxSettings::default(),
+            callers: crate::digital::callers_view::CallerSettings::default(),
             cluster_spots: ClusterSpotSettings::default(),
             bandplan: None,
             theme_custom: ThemeCustomization::default(),

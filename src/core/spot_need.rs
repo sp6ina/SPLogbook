@@ -19,6 +19,7 @@ use crate::core::awards::{Counters, Sponsor};
 use crate::core::database::award_slots::NeededSlot;
 use crate::core::database::delta::QsoChange;
 use crate::core::qso::{QsoRecord, station_mode};
+use crate::core::worked_squares::{WorkedSquares, counters_of};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -354,6 +355,7 @@ pub struct NeedSnapshot {
     journal_id: String,
     entities: HashMap<u32, EntitySlots>,
     stations: WorkedStations,
+    squares: WorkedSquares,
 }
 
 /// Zmiana nie pasuje do migawki (usuwany rekord nie był w niej policzony) — trzeba ją wczytać
@@ -362,13 +364,19 @@ pub struct NeedSnapshot {
 pub struct SnapshotMismatch;
 
 impl NeedSnapshot {
-    /// Migawka z liczników DXCC dziennika i zrobionych stacji.
+    /// Migawka z liczników DXCC dziennika, zrobionych stacji i kwadratów.
     #[must_use]
-    pub fn new(journal_id: &str, slots: &[NeededSlot], stations: WorkedStations) -> Self {
+    pub fn new(
+        journal_id: &str,
+        slots: &[NeededSlot],
+        stations: WorkedStations,
+        squares: WorkedSquares,
+    ) -> Self {
         let mut snapshot = Self {
             journal_id: journal_id.to_string(),
             entities: HashMap::new(),
             stations,
+            squares,
         };
         for slot in slots {
             snapshot.add_slot(slot.dxcc, &slot.band, &slot.mode, &slot.counters);
@@ -380,6 +388,12 @@ impl NeedSnapshot {
     #[must_use]
     pub fn journal_id(&self) -> &str {
         &self.journal_id
+    }
+
+    /// Kwadraty lokatora zrobione na każdym paśmie.
+    #[must_use]
+    pub const fn squares(&self) -> &WorkedSquares {
+        &self.squares
     }
 
     /// Stan kraju na paśmie osobno dla każdej klasy emisji.
@@ -445,12 +459,22 @@ impl NeedSnapshot {
                 return Err(SnapshotMismatch);
             }
             self.stations.change(key, -1);
+            self.squares.remove(
+                &q.band,
+                q.gridsquare.as_deref().unwrap_or_default(),
+                counters_of(q),
+            )?;
             if let Some(dxcc) = q.dxcc {
                 self.remove_slot(dxcc, &q.band, &q.mode, &counters_of(q))?;
             }
         }
         if let Some(q) = after {
             self.stations.change(qso_station_key(q), 1);
+            self.squares.add(
+                &q.band,
+                q.gridsquare.as_deref().unwrap_or_default(),
+                counters_of(q),
+            );
             if let Some(dxcc) = q.dxcc {
                 self.add_slot(dxcc, &q.band, &q.mode, &counters_of(q));
             }
@@ -471,18 +495,9 @@ impl PartialEq for NeedSnapshot {
         };
         self.journal_id == other.journal_id
             && self.entities == other.entities
+            && self.squares == other.squares
             && same_stations(&self.stations, &other.stations)
             && same_stations(&other.stations, &self.stations)
-    }
-}
-
-/// Licznik jednego rekordu, jak triggery `agg_slot_*`: potwierdza dokładnie `Y`.
-fn counters_of(q: &QsoRecord) -> Counters {
-    Counters {
-        worked: 1,
-        paper: u32::from(q.qsl_rcvd == "Y"),
-        lotw: u32::from(q.lotw_qsl_rcvd == "Y"),
-        eqsl: u32::from(q.eqsl_qsl_rcvd == "Y"),
     }
 }
 

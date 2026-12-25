@@ -180,7 +180,9 @@ impl SpLogApp {
                 let mark = rating.mark();
                 mark.is_jump_target(every_station) && filter.shows(mark)
             })
-            .filter(|(spot, _)| !self.hides_without_lotw(&spot.dx_call))
+            .filter(|(spot, _)| {
+                !self.hides_without_lotw(&spot.dx_call) && !self.hides_without_ag(&spot.dx_call)
+            })
             .map(|(spot, _)| (spot_hz(spot), spot.dx_call.as_str()))
             .filter(|(hz, _)| range.contains(hz))
             .collect();

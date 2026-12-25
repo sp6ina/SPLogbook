@@ -86,6 +86,7 @@ impl SpLogApp {
 
     /// Odbiór pakietów WSJT-X / JTDX.
     pub fn poll_wsjtx(&mut self) {
+        let now = self.feeds.clock.now().unix;
         while let Some(msg) = self.digital.wsjtx_rx.try_recv() {
             self.digital.wsjtx_packets_count += 1;
             self.digital.wsjtx.last_message = Some(std::time::Instant::now());
@@ -101,8 +102,9 @@ impl SpLogApp {
                         });
                 }
                 WsjtxMessage::Status(status) => self.apply_wsjtx_status(*status),
-                WsjtxMessage::Decode(decode) => self.add_wsjtx_decode(decode),
+                WsjtxMessage::Decode(decode) => self.add_wsjtx_decode(decode, now),
                 WsjtxMessage::Clear { id } => {
+                    // Lista stacji zostaje: wyczyszczone okno programu nie znaczy, że umilkły.
                     self.digital.wsjtx.decodes.retain(|row| row.decode.id != id);
                 }
                 WsjtxMessage::Close { id } => self.forget_wsjtx_client(&id),
@@ -120,6 +122,7 @@ impl SpLogApp {
         if self.digital.wsjtx.marks_stale {
             self.refresh_wsjtx_marks();
         }
+        self.refresh_callers(now);
     }
 
     fn apply_wsjtx_status(&mut self, status: WsjtxStatus) {
@@ -150,7 +153,7 @@ impl SpLogApp {
         self.digital.wsjtx.clients.insert(status.id.clone(), status);
     }
 
-    fn add_wsjtx_decode(&mut self, decode: WsjtxDecode) {
+    fn add_wsjtx_decode(&mut self, decode: WsjtxDecode, now: i64) {
         // Dekod powtórzony na prośbę (Replay) uzupełnia listę; ten sam już odebrany nic nie wnosi.
         let known = |row: &WsjtxDecodeRow| {
             let old = &row.decode;
@@ -171,7 +174,10 @@ impl SpLogApp {
             .unwrap_or_default();
         let call = decode.sender().map(str::to_uppercase);
         let mark = match (&call, &band) {
-            (Some(call), Some(band)) => self.wsjtx_mark(call, band, &mode),
+            (Some(call), Some(band)) => {
+                let mode = Some(mode.trim()).filter(|mode| !mode.is_empty());
+                mark_of(self.station_rating(call, band, mode).assessment.need)
+            }
             _ => WsjtxMark::Other,
         };
         if decode.cq_caller().is_some()
@@ -199,7 +205,9 @@ impl SpLogApp {
                     mark: mark.id().to_string(),
                 });
         }
-        self.ingest_wsjtx_cq_spot(&decode);
+        self.ingest_wsjtx_cq_spot(&decode, now);
+        self.alert_on_decode(&decode, now);
+        self.add_caller(&decode, band.as_deref().unwrap_or_default(), &mode, now);
         let number = self.digital.wsjtx.next_number;
         self.digital.wsjtx.next_number += 1;
         let decodes = &mut self.digital.wsjtx.decodes;
@@ -218,45 +226,19 @@ impl SpLogApp {
     /// (źródło `Wsjtx`, z własnym limitem listy), jeśli operator włączył to w ustawieniach
     /// spotów (`wsjtx_cq_spots`, domyślnie wyłączone). Dekody powtórzone (Replay), spoza
     /// eteru i bez znanej częstotliwości wybierania są pomijane.
-    fn ingest_wsjtx_cq_spot(&mut self, decode: &WsjtxDecode) {
-        use crate::cluster::aggregator::{SpotOrigin, SpotSource};
+    fn ingest_wsjtx_cq_spot(&mut self, decode: &WsjtxDecode, now: i64) {
         if !self.config.cluster_spots.wsjtx_cq_spots || !decode.is_new || decode.off_air {
             return;
         }
         let Some(caller) = decode.cq_caller() else {
             return;
         };
-        let Some(status) = self.digital.wsjtx.clients.get(&decode.id) else {
+        let Some(spot) = self.decode_spot(decode, caller, now) else {
             return;
-        };
-        if status.dial_freq == 0 {
-            return;
-        }
-        let freq_hz = status
-            .dial_freq
-            .saturating_add(u64::from(decode.delta_freq));
-        let frequency_khz = freq_hz as f64 / 1000.0;
-        let mode = status.mode.trim().to_ascii_uppercase();
-        let comment = format!("{mode} {:+} dB {}", decode.snr, decode.message);
-        let spot = crate::cluster::telnet::DxSpot {
-            spotter: decode.id.clone(),
-            frequency_khz,
-            dx_call: caller.to_ascii_uppercase(),
-            comment: comment.trim().to_string(),
-            time_utc: decode.time_hhmmss().chars().take(4).collect(),
-            band: crate::cluster::telnet::band_for_freq_khz(frequency_khz),
-            is_ft8: matches!(mode.as_str(), "FT8" | "FT4"),
-            // Dekod programu, nie zgłoszenie człowieka (filtr „HUMAN” klastra).
-            is_skimmer: true,
-            received_at: jiff::Timestamp::now().as_second(),
-            coords: None,
-            awards: crate::cluster::spot_awards::SpotAwards::default(),
-            origin: SpotOrigin::new(SpotSource::Wsjtx),
-            rbn: None,
         };
         let report = self.spot_report(&spot);
         if self.ingest_spot(spot).is_accepted() {
-            self.alert_on_report(report, jiff::Timestamp::now().as_second());
+            self.alert_on_report(report, now);
         }
     }
 
@@ -276,6 +258,7 @@ impl SpLogApp {
             state.selected = None;
         }
         state.decodes.retain(|row| row.decode.id != id);
+        state.callers.list.retain(|row| row.client != id);
         state.marks.retain(|(client, _), _| client != id);
     }
 
@@ -283,15 +266,7 @@ impl SpLogApp {
     /// liczą się tylko kraj i emisja.
     pub fn wsjtx_mark(&self, call: &str, band: &str, mode: &str) -> WsjtxMark {
         let mode = Some(mode.trim()).filter(|mode| !mode.is_empty());
-        match self.assess_spot(call, band, mode).rating.assessment.need {
-            SpotNeed::Atno => WsjtxMark::NewDxcc,
-            SpotNeed::NewBand => WsjtxMark::NewBand,
-            SpotNeed::NewMode => WsjtxMark::NewMode,
-            SpotNeed::NewSlot => WsjtxMark::NewSlot,
-            SpotNeed::Worked => WsjtxMark::WorkedBefore,
-            SpotNeed::Unconfirmed => WsjtxMark::Unconfirmed,
-            SpotNeed::Standard => WsjtxMark::Other,
-        }
+        mark_of(self.assess_spot(call, band, mode).rating.assessment.need)
     }
 
     /// Wysyła wyróżnienie znaku, jeśli różni się od już ustawionego.
@@ -528,6 +503,18 @@ impl SpLogApp {
         self.config.wsjtx = settings;
         self.save_station_config();
         self.start_wsjtx_link();
+    }
+}
+
+const fn mark_of(need: SpotNeed) -> WsjtxMark {
+    match need {
+        SpotNeed::Atno => WsjtxMark::NewDxcc,
+        SpotNeed::NewBand => WsjtxMark::NewBand,
+        SpotNeed::NewMode => WsjtxMark::NewMode,
+        SpotNeed::NewSlot => WsjtxMark::NewSlot,
+        SpotNeed::Worked => WsjtxMark::WorkedBefore,
+        SpotNeed::Unconfirmed => WsjtxMark::Unconfirmed,
+        SpotNeed::Standard => WsjtxMark::Other,
     }
 }
 

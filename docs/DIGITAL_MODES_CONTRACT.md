@@ -130,3 +130,17 @@ A shorter packet leaves the missing fields unknown, extra bytes at the end are s
 
 Decodes sent again after Replay have `New = false`. They only fill the list: no alert, no spot, no
 plugin hook.
+
+### 2.4 Station list
+
+* One row per station, instance and band, at most 1000 rows; the station heard longest ago leaves first.
+  A row leaves after 1 to 60 minutes of silence (default 5). `Clear` empties the "Decodes" view only.
+* The rating is the one shown on cluster spots. A locator is used only when it was received in a
+  message; `RR73` is never a locator. A grid square is "new" only for the band of the instance and only
+  after the log is loaded.
+* `CQ NA`, `CQ DX`, `CQ JA` and similar are compared with the operator's own country and continent. Words
+  that are not places (`TEST`, `POTA`) and US states are not judged.
+* "Reply" answers the last CQ or QRZ line of that station, also when newer decodes moved the list.
+* The eQSL AG list is `AGMemberListDated.txt` from `www.eqsl.cc`: the first line gives the date of the
+  list, every other line a callsign and the date of the last upload. The undated file of the same
+  service was several weeks old when it was checked.

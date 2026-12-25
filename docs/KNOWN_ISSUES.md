@@ -509,10 +509,10 @@ Update 2026-11-27 (`ADR-72`): the four artifacts above describe the state at clo
 
 ### F-06 (P2) — reference-data downloads are unsigned (atomic write and payload validation implemented)
 
-Third-party reference feeds (`cty.dat`, `MASTER.SCP`, `lotw-user-activity.csv`, country-file
-archives) do not publish cryptographic signatures upstream. All reference download paths now enforce
-a streaming `BoundedBuffer` size limit (`MAX_REFERENCE_FILE_SIZE = 32 MiB`), reject empty/whitespace
-and HTML error payloads (`<!DOCTYPE html` / `<html`), and install via same-directory atomic
+Third-party reference feeds (`cty.dat`, `MASTER.SCP`, `lotw-user-activity.csv`, the eQSL AG member
+list, country-file archives) do not publish cryptographic signatures upstream. All reference
+download paths now enforce a streaming `BoundedBuffer` size limit
+(`MAX_REFERENCE_FILE_SIZE = 32 MiB`), reject empty/whitespace and HTML error payloads (`<!DOCTYPE html` / `<html`), and install via same-directory atomic
 temp-file-plus-rename (`write_file_atomic_sync` in `src/cloud/updater.rs` and `install_set` in
 `src/core/reference/country_files.rs`), while `trigger_database_update` in
 `src/gui/app_services.rs` reloads `MASTER.SCP` only when the update succeeded and the file is

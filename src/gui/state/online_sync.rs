@@ -178,6 +178,8 @@ pub enum SyncEffect {
     RebuildLog,
     /// Pobrano nową listę użytkowników LoTW.
     ReloadLotwUsers,
+    /// Pobrano nową listę eQSL AG.
+    ReloadEqslAg,
     /// Zmienione kolumny spoza `LogIndex` i dyplomów (`*_qsl_sent` po uploadzie, bez delty):
     /// wyłącznie unieważnienie tych wierszy w cache stron.
     InvalidateRows(Vec<i64>),

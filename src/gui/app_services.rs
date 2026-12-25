@@ -185,6 +185,15 @@ impl SpLogApp {
                 Err(e) => err_parts.push(format!("LoTW: {e}")),
             }
 
+            let ag_path = db_dir.join(crate::core::eqsl_ag::FILE_NAME);
+            match crate::cloud::updater::DatabaseUpdater::update_eqsl_ag(&ag_path).await {
+                Ok(bytes) => {
+                    ok_parts.push(format!("eQSL AG ({} KB)", bytes / 1024));
+                    let _ = effects.send(crate::gui::state::online_sync::SyncEffect::ReloadEqslAg);
+                }
+                Err(e) => err_parts.push(format!("eQSL AG: {e}")),
+            }
+
             // Przeładuj świeżo pobrany plik MASTER.SCP do pamięci silnika SCP
             if scp_updated
                 && let Ok(file) = std::fs::File::open(&scp_path)

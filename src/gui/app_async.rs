@@ -690,6 +690,9 @@ impl SpLogApp {
                 crate::gui::state::online_sync::SyncEffect::ReloadLotwUsers => {
                     self.cluster.alerts.lotw.reload();
                 }
+                crate::gui::state::online_sync::SyncEffect::ReloadEqslAg => {
+                    self.cluster.alerts.eqsl_ag.reload();
+                }
                 crate::gui::state::online_sync::SyncEffect::InvalidateRows(ids) => {
                     self.log.pages.invalidate(&ids);
                 }

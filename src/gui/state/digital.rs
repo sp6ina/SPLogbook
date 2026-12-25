@@ -38,6 +38,8 @@ pub struct WsjtxDecodeRow {
 /// Dwukierunkowe połączenie z WSJT-X / JTDX (STAGE-V140-S8).
 #[derive(Debug, Default)]
 pub struct WsjtxLinkState {
+    /// Lista stacji: domyślny widok okna.
+    pub callers: super::callers::CallersState,
     /// Kanał poleceń do zadania sieciowego; `None`, gdy nasłuch jest wyłączony.
     pub out: Option<CommandSender>,
     pub link: Option<tokio::task::JoinHandle<()>>,

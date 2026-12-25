@@ -13,6 +13,7 @@ pub mod bandplan_editor;
 pub mod bulk_window;
 pub mod calendar_view;
 pub mod call_advice_view;
+pub mod callers_panel;
 pub mod cat_diagnostics;
 pub mod cat_settings;
 pub mod changelog;
