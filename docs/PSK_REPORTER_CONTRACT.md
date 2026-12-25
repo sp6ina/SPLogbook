@@ -1,6 +1,6 @@
 # PSK Reporter — official contract register (current as of 2026-12-25)
 
-Status: **CURRENT** — established for `v1.6.0` gate `3A`.
+Status: **CURRENT** — established for `v1.6.0` gate `3A`, corrected in `3A.1`.
 Purpose: the single place that records *what the service documents* and what SPLogbook does with
 it, so that no code change relies on memory, on another program or on a guess.
 
@@ -50,14 +50,46 @@ ignored and is not treated as consent.
 ### Which QSOs are reported
 
 Only a QSO that the operator saves by hand in the entry form or in the contest window, at most 10
-minutes after its time, with a known frequency, on CW or phone. RTTY and PSK have a separate switch
-with a warning, because a decoding program may already report them.
+minutes after its time, with a known frequency, in CW, SSB or AM. Three modes have their own switches,
+off by default and with a warning:
+
+- **FM**, because most FM contacts go through a repeater, and then the repeater is heard, not the
+  station. It is meant for direct contacts only.
+- **RTTY** and **PSK**, because a decoding program may already report them.
 
 Never reported: QSOs from WSJT-X, JTDX and JS8Call and all their modes, ADIF imports, LAN, the REST
-API, plugins, spots, edits, undone and restored QSOs, digital voice, satellite, repeater and
-internet contacts, QSOs with an unknown, default or band-centre frequency. An edited or deleted QSO
+API, plugins, spots, edits, undone and restored QSOs, digital voice, QSOs with an unknown, default or
+band-centre frequency, QSOs on the frequencies of the next section. An edited or deleted QSO
 that still waits in the queue is withdrawn. Changing the callsign of the station, switching the
 function off or closing the program clears the queue.
+
+### Repeaters and satellites
+
+A report says that the station itself was heard. The entry form and the contest window do not ask
+whether a contact went through a repeater or a satellite and do not save `SAT_NAME` or `PROP_MODE`, so
+the program decides by the mode and the frequency. The tab shows the reason when a QSO is not reported.
+
+These frequencies are not reported in any mode, also after FM is switched on. The limits belong to the
+segments. The table is `src/core/relay_frequencies.rs`; its source is the IARU Region 1 band plans for
+[HF](https://www.iaru-r1.org/wp-content/uploads/2021/06/hf_r1_bandplan.pdf),
+[VHF](https://www.iaru-r1.org/wp-content/uploads/2020/12/VHF-Bandplan.pdf) and
+[UHF](https://www.iaru-r1.org/wp-content/uploads/2021/03/UHF-Bandplan.pdf), read on 2026-12-25.
+
+| Band | Satellites and space communication | FM repeaters |
+|---|---|---|
+| 10 m | 29 300–29 510 kHz | 29 520–29 590 kHz, 29 610 kHz (a 6 kHz channel: 29 607–29 613 kHz), 29 620–29 700 kHz |
+| 2 m | 144.000–144.025, 145.194–145.206, 145.794–146.000 MHz | 144.975–145.194, 145.575–145.7935 MHz |
+| 70 cm | 435–438 MHz | not in the table |
+| 23 cm | 1260–1270 MHz | not in the table |
+| 13 cm | 2400–2450 MHz | not in the table |
+
+**What the program does not know.** Outside this table it cannot tell whether a contact went through a
+repeater or a satellite. The repeater segments of 6 m, 70 cm and 23 cm are mixed with other use and
+differ between countries, so only the FM switch, off by default, keeps such contacts out. The same table
+is used outside Region 1: it rather leaves out a good report than sends a false one.
+
+A record that names the path itself, with a satellite name or with `PROP_MODE` `SAT`, `RPT`, `ECH`,
+`IRL` or `INTERNET` (ADIF 3.1.8, in any letter case), is not reported either.
 
 ### Consent
 

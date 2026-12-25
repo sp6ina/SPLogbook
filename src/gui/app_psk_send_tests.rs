@@ -109,6 +109,157 @@ fn v160_3a_a_qso_saved_in_the_contest_window_is_reported_without_a_locator() {
     assert_eq!(app.hearing.sending.outbox[0].record.locator, None);
 }
 
+/// Radio na częstotliwości `hz` i pola gotowe do zapisu; pasmo wynika z częstotliwości.
+fn tuned(app: &mut SpLogApp, call: &str, mode: &str, hz: u64) {
+    ready_to_save(app, call);
+    let band = crate::core::bandplan::get_band_by_freq(hz).unwrap();
+    app.entry.band = band.name.to_string();
+    app.entry.mode = mode.to_string();
+    app.cat.rig_state.frequency_hz = hz;
+}
+
+/// Zapis klawiszem Enter w formularzu QSO.
+fn save_in_the_form(app: &mut SpLogApp) {
+    let ctx = egui::Context::default();
+    focus_qso_field(&ctx, app, "qso_entry_callsign");
+    let enter = vec![key_press(egui::Key::Enter, egui::Modifiers::NONE)];
+    run_qso_form_frame(&ctx, app, enter);
+}
+
+fn save_in_the_contest_window(app: &mut SpLogApp) {
+    app.open_tile(crate::gui::state::Tile::Contest);
+    app.contest.name = "Test Contest".to_string();
+    app.contest.save_requested = true;
+    let ctx = egui::Context::default();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        crate::gui::contest::render_contest_window(app, ui.ctx());
+    });
+    output.textures_delta.clear();
+}
+
+const SAVES: [(&str, fn(&mut SpLogApp)); 2] = [
+    ("form", save_in_the_form),
+    ("contest", save_in_the_contest_window),
+];
+
+/// Formularz i okno zawodów nie zapisują `SAT_NAME` ani `PROP_MODE`, więc o przemienniku
+/// i satelicie mówi tylko emisja i częstotliwość.
+#[test]
+fn v160_3a1_a_repeater_or_satellite_qso_is_not_reported() {
+    use NotReported::{Mode, RelayFrequency};
+    for (window, save) in SAVES {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = sending_app(dir.path());
+        for (n, (mode, hz, why)) in [
+            ("FM", 145_650_000, RelayFrequency),
+            ("FM", 439_000_000, Mode),
+            ("SSB", 435_850_000, RelayFrequency),
+            ("SSB", 2_400_250_000, RelayFrequency),
+            ("CW", 29_400_000, RelayFrequency),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let call = format!("DL{n}TST");
+            tuned(&mut app, &call, mode, hz);
+            save(&mut app);
+            assert_eq!(app.entry.callsign, "", "{window} {mode} {hz} is saved");
+            let last = app.hearing.sending.last.as_ref().unwrap();
+            assert_eq!(last, &(call, Err(why)), "{window} {mode} {hz}");
+            assert_eq!(outgoing(&app), NOTHING, "{window} {mode} {hz}");
+        }
+        // Zgoda na FM nie otwiera częstotliwości przemienników.
+        app.config.data_sources.psk_send.fm = true;
+        tuned(&mut app, "G4TST", "FM", 145_650_000);
+        save(&mut app);
+        let last = app.hearing.sending.last.as_ref().unwrap();
+        assert_eq!(last, &("G4TST".to_string(), Err(RelayFrequency)));
+        assert_eq!(outgoing(&app), NOTHING, "{window}");
+    }
+}
+
+/// Łączności bezpośrednie wychodzą jak dotąd, a FM dopiero po włączeniu FM.
+#[test]
+fn v160_3a1_a_direct_qso_is_reported_and_fm_after_its_consent() {
+    for (window, save) in SAVES {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = sending_app(dir.path());
+        for (n, (mode, hz)) in [
+            ("CW", 14_025_000),
+            ("SSB", 14_250_000),
+            ("SSB", 144_300_000),
+            ("SSB", 432_200_000),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let call = format!("DL{n}TST");
+            tuned(&mut app, &call, mode, hz);
+            save(&mut app);
+            let sent = app.hearing.sending.outbox.pop().unwrap().record;
+            assert_eq!(sent.callsign, call, "{window}");
+            assert_eq!(
+                (sent.mode.as_str(), u64::from(sent.frequency_hz)),
+                (mode, hz)
+            );
+        }
+        tuned(&mut app, "G4TST", "FM", 145_500_000);
+        save(&mut app);
+        let last = app.hearing.sending.last.as_ref().unwrap();
+        assert_eq!(last, &("G4TST".to_string(), Err(NotReported::Mode)));
+        assert_eq!(outgoing(&app), NOTHING, "{window}");
+        app.config.data_sources.psk_send.fm = true;
+        tuned(&mut app, "F4TST", "FM", 145_500_000);
+        save(&mut app);
+        assert_eq!(outgoing(&app), ["F4TST"], "{window}");
+    }
+}
+
+/// Zgoda na wysyłanie zapisana przed wydzieleniem FM nie obejmuje FM.
+#[test]
+fn v160_3a1_fm_is_off_in_new_and_in_older_settings() {
+    use crate::core::station::PskSendSettings;
+    assert!(!PskSendSettings::default().fm);
+    let older = r#"{"enabled":true,"fine_locator":true,"rtty":true,"psk":true}"#;
+    let read: PskSendSettings = serde_json::from_str(older).unwrap();
+    assert!(read.enabled && read.fine_locator && read.rtty && read.psk);
+    assert!(!read.fm);
+}
+
+/// Ostrzeżenie o FM i granice tego, co program wie, są widoczne przed włączeniem.
+#[test]
+fn v160_3a1_the_window_explains_fm_and_the_relay_frequencies() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = sending_app(dir.path());
+    app.config.data_sources.psk_send.enabled = false;
+    tuned(&mut app, "DL8TST", "SSB", 435_850_000);
+    app.save_qso();
+    let view: V150View = |app, ui| {
+        crate::gui::psk_send_view::render(app, ui);
+    };
+    for lang in Language::ALL {
+        app.gui.appearance.language = lang;
+        let ctx = egui::Context::default();
+        let tree = v150_a11y_tree(&ctx, &mut app, Vec::new(), view);
+        let texts = tree.label_texts().join("\n");
+        for text in [
+            key::PSK_SEND_FM_HINT,
+            key::PSK_SEND_RELAY_HINT,
+            key::PSK_SEND_NOT_RELAY_FREQUENCY,
+        ] {
+            let text = tr(text, lang);
+            assert!(texts.contains(text), "{lang:?} {text}: {texts}");
+        }
+    }
+    app.gui.appearance.language = Language::En;
+    let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| view(app, ui);
+    let ctx = egui::Context::default();
+    s17g_warm_up(&ctx, &mut app, &mut draw);
+    s17g_click_text(&ctx, &mut app, "FM", 0, &mut draw);
+    assert!(app.config.data_sources.psk_send.fm);
+    assert!(!app.config.data_sources.psk_send.enabled);
+}
+
 /// Lokator z klawiatury idzie, a z callbooka, wtyczki i poprzedniego znaku nie.
 #[test]
 fn v160_3a_only_a_typed_locator_is_reported() {

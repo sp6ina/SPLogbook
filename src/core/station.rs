@@ -991,6 +991,8 @@ pub struct PskSendSettings {
     pub enabled: bool,
     /// Lokator stacji z sześcioma znakami zamiast czterech.
     pub fine_locator: bool,
+    /// FM osobno: większość łączności idzie przez przemiennik, a wtedy słychać przemiennik.
+    pub fm: bool,
     /// RTTY i PSK osobno: te emisje może już zgłaszać program dekodujący.
     pub rtty: bool,
     pub psk: bool,

@@ -1250,6 +1250,11 @@ Known limitations of `1.5.0` (each is tracked for a later release):
     transmission with VOX and no CAT it does not ask PSK Reporter by itself; **Check now** works.
   * The hourly limit for reporting the same station is kept in memory and is empty after a restart;
     the five-minute interval between packets is not.
+  * The entry form and the contest window do not ask whether a contact went through a repeater or a
+    satellite. Reports to PSK Reporter leave out the satellite segments (10 m to 13 cm) and the FM
+    repeater segments of 10 m and 2 m in the IARU Region 1 band plans, in every region. Outside them
+    the program does not know the path: a repeater on 6 m, 70 cm or 23 cm is kept out only by the FM
+    switch, which is off by default. Good direct contacts inside these segments are not reported.
   * WWV lines were checked with the format of DXSpider. Other node software may write them
     differently; an unknown line is ignored.
 * **V160-L14 (P3) — limits of the calendar.** The program reads only the files that the operator loads

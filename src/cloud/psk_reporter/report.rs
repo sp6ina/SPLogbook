@@ -10,6 +10,7 @@ use super::ipfix::{self, Descriptors, Header, SenderRecord, Station};
 use crate::core::feed::Moment;
 use crate::core::geo::locator_to_coordinates;
 use crate::core::qso::QsoRecord;
+use crate::core::relay_frequencies::is_relay_frequency;
 use crate::core::station::PskSendSettings;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -49,8 +50,12 @@ pub enum NotReported {
     Callsign,
     /// Emisja spoza listy albo wyłączona przez operatora.
     Mode,
-    /// Łączność przez satelitę, przemiennik albo internet: to nie jest odbiór sygnału stacji.
+    /// QSO ma wpisaną łączność przez satelitę, przemiennik albo internet: to nie jest odbiór
+    /// sygnału stacji.
     Relayed,
+    /// Częstotliwość satelitów albo przemienników. Formularz i okno zawodów nie pytają o rodzaj
+    /// łączności, więc tylko ona o nim mówi.
+    RelayFrequency,
     /// Czas QSO nieznany, starszy niż [`MAX_QSO_AGE_SECS`] albo z przyszłości.
     Time,
     /// Częstotliwość nieznana albo za duża dla formatu.
@@ -77,16 +82,26 @@ fn locator_text(locator: &str, length: usize) -> Option<String> {
     fits.then(|| locator.chars().take(length).collect())
 }
 
-/// Emisja do zgłoszenia według zgody operatora: CW i fonia zawsze, RTTY i PSK po włączeniu.
+/// Emisja do zgłoszenia według zgody operatora: CW, SSB i AM zawsze, FM, RTTY
+/// i PSK po włączeniu.
 fn reported_mode(qso: &QsoRecord, rules: &PskSendSettings) -> Option<String> {
     let mode = crate::core::adif::AdifEngine::base_mode(&qso.mode, qso.submode.as_deref());
     let allowed = match mode.as_str() {
-        "CW" | "SSB" | "AM" | "FM" => true,
+        "CW" | "SSB" | "AM" => true,
+        "FM" => rules.fm,
         "RTTY" => rules.rtty,
         "PSK" => rules.psk,
         _ => false,
     };
     allowed.then_some(mode)
+}
+
+/// Czy QSO ma wpisaną łączność przez satelitę, przemiennik albo internet (`PROP_MODE` z ADIF).
+fn is_relayed(qso: &QsoRecord) -> bool {
+    const RELAYED: [&str; 5] = ["SAT", "RPT", "ECH", "IRL", "INTERNET"];
+    let satellite = qso.sat_name.as_deref().unwrap_or_default().trim();
+    let path = qso.prop_mode.as_deref().unwrap_or_default().trim();
+    !satellite.is_empty() || RELAYED.iter().any(|name| path.eq_ignore_ascii_case(name))
 }
 
 /// Zgłoszenie z QSO albo powód, dla którego go nie ma. `typed_locator` to lokator, który
@@ -100,25 +115,23 @@ pub fn report_of(
 ) -> Result<Report, NotReported> {
     let station = station.ok_or(NotReported::Station)?;
     let callsign = super::query_call(&qso.callsign).ok_or(NotReported::Callsign)?;
-    let mode = reported_mode(qso, rules).ok_or(NotReported::Mode)?;
-    let relay = |path: &str| !path.trim().is_empty();
-    if qso.sat_name.as_deref().is_some_and(relay)
-        || matches!(
-            qso.prop_mode.as_deref().map(str::trim),
-            Some("SAT" | "RPT" | "INTERNET" | "ECH")
-        )
-    {
+    if is_relayed(qso) {
         return Err(NotReported::Relayed);
     }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let hz = qso.freq.map(|mhz| (mhz * 1_000_000.0).round() as u64);
+    // Przed emisją: tego powodu nie usuwa włączenie FM, RTTY ani PSK.
+    if hz.is_some_and(is_relay_frequency) {
+        return Err(NotReported::RelayFrequency);
+    }
+    let mode = reported_mode(qso, rules).ok_or(NotReported::Mode)?;
     let at = crate::core::database::schema::chrono_utc(&qso.qso_date, &qso.time_on)
         .filter(|at| (now - MAX_QSO_AGE_SECS..=now + MAX_AHEAD_SECS).contains(at))
         .ok_or(NotReported::Time)?;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let frequency_hz = qso
-        .freq
-        .map(|mhz| (mhz * 1_000_000.0).round())
-        .filter(|hz| (1.0..=f64::from(u32::MAX)).contains(hz))
-        .ok_or(NotReported::Frequency)? as u32;
+    let frequency_hz = hz
+        .and_then(|hz| u32::try_from(hz).ok())
+        .filter(|hz| *hz > 0)
+        .ok_or(NotReported::Frequency)?;
     Ok(Report {
         qso_id: qso.id,
         station,

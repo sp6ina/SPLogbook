@@ -11,6 +11,7 @@ fn station() -> Station {
 fn all_modes() -> PskSendSettings {
     PskSendSettings {
         enabled: true,
+        fm: true,
         rtty: true,
         psk: true,
         ..PskSendSettings::default()
@@ -98,10 +99,22 @@ fn v160_3a_an_uncertain_qso_is_not_reported() {
         refused(&|q| q.sat_name = Some("QO-100".to_string())),
         NotReported::Relayed
     );
-    assert_eq!(
-        refused(&|q| q.prop_mode = Some("RPT".to_string())),
-        NotReported::Relayed
-    );
+    for path in [
+        "SAT",
+        "RPT",
+        "ECH",
+        "IRL",
+        "INTERNET",
+        "rpt",
+        "Irl",
+        " internet ",
+    ] {
+        assert_eq!(
+            refused(&|q| q.prop_mode = Some(path.to_string())),
+            NotReported::Relayed,
+            "{path}"
+        );
+    }
     for mode in [
         "FT8", "FT4", "JS8", "JT65", "MFSK", "FST4", "WSPR", "Q65", "DMR", "C4FM", "",
     ] {
@@ -115,7 +128,37 @@ fn v160_3a_an_uncertain_qso_is_not_reported() {
     assert_eq!(no_station.unwrap_err(), NotReported::Station);
 }
 
-/// CW i fonia od razu, RTTY i PSK po osobnej zgodzie.
+/// Propagacja bez pośrednika nie blokuje zgłoszenia.
+#[test]
+fn v160_3a1_a_direct_propagation_mode_is_reported() {
+    for path in ["", "TR", "ES", "EME", "F2"] {
+        let mut record = qso("DL8TST");
+        record.prop_mode = Some(path.to_string());
+        let made = report_of(&record, None, Some(station()), &all_modes(), SAMPLE_TIME);
+        assert!(made.is_ok(), "{path}: {made:?}");
+    }
+}
+
+/// Tabela częstotliwości działa dla każdej emisji, także tuż przy granicy segmentu.
+#[test]
+fn v160_3a1_a_relay_frequency_is_not_reported_in_any_mode() {
+    let made = |mode: &str, mhz: f64| {
+        let mut record = qso("DL8TST");
+        (record.mode, record.freq) = (mode.to_string(), Some(mhz));
+        report_of(&record, None, Some(station()), &all_modes(), SAMPLE_TIME)
+    };
+    for mode in ["CW", "USB", "AM", "FM", "RTTY", "PSK31", "FT8"] {
+        for mhz in [29.3, 29.61, 145.194, 145.7935, 146.0, 438.0, 1260.0, 2450.0] {
+            let why = made(mode, mhz).unwrap_err();
+            assert_eq!(why, NotReported::RelayFrequency, "{mode} {mhz}");
+        }
+    }
+    for mhz in [29.299_999, 145.206_001, 145.793_6, 438.000_001] {
+        assert!(made("FM", mhz).is_ok(), "{mhz}");
+    }
+}
+
+/// CW, SSB i AM od razu, FM, RTTY i PSK po osobnej zgodzie.
 #[test]
 fn v160_3a_rtty_and_psk_need_their_own_consent() {
     let sent = |mode: &str, rules: &PskSendSettings| {
@@ -125,10 +168,15 @@ fn v160_3a_rtty_and_psk_need_their_own_consent() {
         made.ok().map(|report| report.record.mode)
     };
     let default = PskSendSettings::default();
-    for (mode, reported) in [("CW", "CW"), ("USB", "SSB"), ("SSB", "SSB"), ("FM", "FM")] {
+    for (mode, reported) in [("CW", "CW"), ("USB", "SSB"), ("SSB", "SSB"), ("AM", "AM")] {
         assert_eq!(sent(mode, &default).as_deref(), Some(reported));
     }
-    for (mode, reported) in [("RTTY", "RTTY"), ("PSK31", "PSK"), ("BPSK63", "PSK")] {
+    for (mode, reported) in [
+        ("FM", "FM"),
+        ("RTTY", "RTTY"),
+        ("PSK31", "PSK"),
+        ("BPSK63", "PSK"),
+    ] {
         assert_eq!(sent(mode, &default), None, "{mode}");
         assert_eq!(sent(mode, &all_modes()).as_deref(), Some(reported));
     }

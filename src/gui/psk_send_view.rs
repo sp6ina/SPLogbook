@@ -21,6 +21,7 @@ fn reason(why: NotReported, lang: Language) -> &'static str {
         NotReported::Callsign => tr(key::PSK_SEND_NOT_CALLSIGN, lang),
         NotReported::Mode => tr(key::PSK_SEND_NOT_MODE, lang),
         NotReported::Relayed => tr(key::PSK_SEND_NOT_RELAYED, lang),
+        NotReported::RelayFrequency => tr(key::PSK_SEND_NOT_RELAY_FREQUENCY, lang),
         NotReported::Time => tr(key::PSK_SEND_NOT_TIME, lang),
         NotReported::Frequency => tr(key::PSK_SEND_NOT_FREQUENCY, lang),
     }
@@ -83,9 +84,14 @@ pub(crate) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) -> bool {
     changed |= ui.add_enabled(allowed, consent).changed();
     ui.horizontal_wrapped(|ui| {
         ui.label(tr(key::PSK_SEND_ALSO, lang));
+        changed |= ui.checkbox(&mut settings.fm, "FM").changed();
         changed |= ui.checkbox(&mut settings.rtty, "RTTY").changed();
         changed |= ui.checkbox(&mut settings.psk, "PSK").changed();
     });
+    // Widoczne także przed włączeniem: od tego zależy, czy FM w ogóle włączać.
+    ui.colored_label(palette.warning, tr(key::PSK_SEND_FM_HINT, lang));
+    let limits = small(tr(key::PSK_SEND_RELAY_HINT, lang).to_string());
+    ui.colored_label(palette.text_muted, limits);
     if settings.rtty || settings.psk {
         ui.colored_label(palette.warning, tr(key::PSK_SEND_DECODER_HINT, lang));
     }

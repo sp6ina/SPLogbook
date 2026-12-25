@@ -55,6 +55,7 @@ pub mod qso;
 pub mod qso_change;
 pub mod redact;
 pub mod reference;
+pub mod relay_frequencies;
 pub mod rig_id;
 pub mod rig_models;
 pub mod satellite;
