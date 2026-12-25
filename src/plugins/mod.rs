@@ -225,6 +225,9 @@ impl PluginEngine {
         register_snapshot_getter(&mut engine, &state, "sota_summits_worked", |s| {
             s.awards.sota_summits_worked
         });
+        register_snapshot_getter(&mut engine, &state, "wwff_areas_worked", |s| {
+            s.awards.wwff_areas_worked
+        });
         register_snapshot_getter(&mut engine, &state, "pga_gminas_worked", |s| {
             s.awards.pga_gminas_worked
         });

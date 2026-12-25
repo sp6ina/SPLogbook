@@ -340,6 +340,7 @@ fn render_conditions(
             (SpotSource::Rbn, key::ALERTS_SOURCE_RBN),
             (SpotSource::Pota, key::ALERTS_SOURCE_POTA),
             (SpotSource::Sota, key::ALERTS_SOURCE_SOTA),
+            (SpotSource::Wwff, key::ALERTS_SOURCE_WWFF),
             (SpotSource::Wsjtx, key::ALERTS_SOURCE_WSJTX),
         ]
         .map(|(source, name)| (source, tr(name, lang).to_string()));
@@ -362,8 +363,7 @@ fn render_conditions(
             .char_limit(MAX_TEXT_CHARS)
             .desired_width(FIELD_WIDTH);
         a11y::labelled(ui.add(comment), &label);
-        let programs = [AwardProgram::Pota, AwardProgram::Sota]
-            .map(|program| (program, program.label().to_string()));
+        let programs = AwardProgram::ALL.map(|program| (program, program.label().to_string()));
         options(ui, Condition::Awards, &mut when.awards, programs, lang);
     });
 }

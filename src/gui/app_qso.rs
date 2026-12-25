@@ -78,6 +78,8 @@ impl SpLogApp {
         } else {
             Some(self.entry.pota.clone())
         };
+        let wwff = self.entry.wwff.trim();
+        qso.wwff_ref = (!wwff.is_empty()).then(|| wwff.to_string());
         qso.qsl_via = if self.entry.qsl_manager.is_empty() {
             None
         } else {

@@ -272,6 +272,7 @@ pub enum QsoWarning {
     Iota(String),
     Sota(String),
     Pota(String),
+    Wwff(String),
 }
 
 impl QsoWarning {
@@ -280,6 +281,7 @@ impl QsoWarning {
             Self::Iota(v) => Msg::new(key::QSO_WARNING_IOTA).arg("value", v),
             Self::Sota(v) => Msg::new(key::QSO_WARNING_SOTA).arg("value", v),
             Self::Pota(v) => Msg::new(key::QSO_WARNING_POTA).arg("value", v),
+            Self::Wwff(v) => Msg::new(key::QSO_WARNING_WWFF).arg("value", v),
         }
     }
 }
@@ -371,6 +373,14 @@ fn validate_pota_format(value: &str) -> Option<QsoWarning> {
     } else {
         Some(QsoWarning::Pota(value.to_string()))
     }
+}
+
+/// Zwraca ostrzeżenie, jeśli niepusty napis nie pasuje do formatu WWFF
+/// (XXFF-NNNN, np. SPFF-0001). Walidacja miękka — nie blokuje zapisu.
+fn validate_wwff_format(value: &str) -> Option<QsoWarning> {
+    let trimmed = value.trim();
+    let ok = trimmed.is_empty() || crate::core::awards::normalize_wwff_ref(trimmed).is_some();
+    (!ok).then(|| QsoWarning::Wwff(value.to_string()))
 }
 
 impl QsoRecord {
@@ -780,6 +790,9 @@ impl QsoRecord {
             if let Some(w) = validate_pota_format(value) {
                 warnings.push(w);
             }
+        }
+        for value in [&self.my_wwff_ref, &self.wwff_ref].into_iter().flatten() {
+            warnings.extend(validate_wwff_format(value));
         }
         warnings
     }

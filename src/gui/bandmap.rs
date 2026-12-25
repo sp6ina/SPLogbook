@@ -1141,7 +1141,7 @@ mod tests {
             is_skimmer: false,
             received_at: at,
             coords: None,
-            award: None,
+            awards: crate::cluster::spot_awards::SpotAwards::default(),
             origin: crate::cluster::aggregator::SpotOrigin::default(),
             rbn: None,
         }

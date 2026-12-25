@@ -68,6 +68,7 @@ pub struct AwardSnapshot {
     pub iota_worked: i64,
     pub pota_parks_worked: i64,
     pub sota_summits_worked: i64,
+    pub wwff_areas_worked: i64,
     pub pga_gminas_worked: i64,
 }
 
@@ -87,6 +88,8 @@ pub struct QsoSnapshot {
     pub sota_ref: String,
     /// Referencja POTA korespondenta (ADIF `SIG_INFO` w kontrakcie POTA).
     pub pota_ref: String,
+    /// Obszar WWFF korespondenta (ADIF `WWFF_REF`).
+    pub wwff_ref: String,
     /// Własna referencja SOTA stacji logującej (ADIF `MY_SOTA_REF`) — F-19.
     pub my_sota_ref: String,
     /// Własna referencja POTA stacji logującej (ADIF `MY_SIG_INFO`) — F-19.
@@ -123,6 +126,7 @@ impl QsoSnapshot {
             "dxcc" => self.dxcc.clone(),
             "sota_ref" => self.sota_ref.clone(),
             "pota_ref" => self.pota_ref.clone(),
+            "wwff_ref" => self.wwff_ref.clone(),
             "my_sota_ref" => self.my_sota_ref.clone(),
             "my_pota_ref" => self.my_pota_ref.clone(),
             "pga_ref" => self.pga_ref.clone(),

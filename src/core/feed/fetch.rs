@@ -32,6 +32,8 @@ pub struct FeedRequest<'a> {
     pub accept: &'static str,
     /// Limit treści w bajtach, także po rozpakowaniu.
     pub limit: usize,
+    /// Zapisz ostatnią dobrą odpowiedź w katalogu danych ([`FeedFetcher::with_cache`]).
+    pub keep_copy: bool,
 }
 
 /// Wynik próby pobrania.
@@ -170,7 +172,10 @@ impl FeedFetcher {
             Ok(Some((body, etag))) => match parse(&body) {
                 Ok(value) => {
                     permit.finish(Ok(()), now);
-                    self.store(request.spec, &body, etag);
+                    if request.keep_copy {
+                        self.store(request.spec, &body, etag.as_deref());
+                    }
+                    self.remember_etag(request.spec, etag);
                     FeedOutcome::Fresh(value)
                 }
                 Err(error) => {
@@ -188,12 +193,12 @@ impl FeedFetcher {
         }
     }
 
-    fn store(&self, spec: &FeedSpec, body: &[u8], etag: Option<String>) {
+    fn store(&self, spec: &FeedSpec, body: &[u8], etag: Option<&str>) {
         if let Some(path) = self.cache_file(spec)
             && let Ok(text) = std::str::from_utf8(body)
         {
             let cached = CachedBody {
-                etag: etag.clone(),
+                etag: etag.map(str::to_string),
                 body: text.to_string(),
             };
             let written = serde_json::to_vec(&cached)
@@ -203,7 +208,6 @@ impl FeedFetcher {
                 log::warn!("Cannot keep a copy of {}: {e}", spec.id);
             }
         }
-        self.remember_etag(spec, etag);
     }
 
     async fn receive(

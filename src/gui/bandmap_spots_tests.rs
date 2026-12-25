@@ -25,7 +25,7 @@ fn spot(first_seen: i64, received_at: i64) -> DxSpot {
         is_skimmer: false,
         received_at,
         coords: None,
-        award: None,
+        awards: crate::cluster::spot_awards::SpotAwards::default(),
         origin,
         rbn: None,
     }

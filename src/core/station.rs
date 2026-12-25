@@ -1010,6 +1010,8 @@ pub struct ClusterSpotSettings {
     pub pota_spots: bool,
     /// F-08: spoty aktywacji SOTA z SOTAwatch (domyślnie wyłączone).
     pub sota_spots: bool,
+    /// `v1.6.0` `3A`: spoty i zapowiedzi aktywacji WWFF (domyślnie wyłączone).
+    pub wwff_spots: bool,
     /// F-08: odstęp odpytywania API spotów w sekundach, najmniej 60.
     pub award_poll_secs: u32,
     /// `v1.6.0` `1A.1`: dekody CQ z WSJT-X / JTDX na liście spotów klastra i na panoramie
@@ -1041,6 +1043,7 @@ impl Default for ClusterSpotSettings {
             show_on_sdr: false,
             pota_spots: false,
             sota_spots: false,
+            wwff_spots: false,
             award_poll_secs: 120,
             wsjtx_cq_spots: false,
             rbn_skimmer_spots: false,
@@ -1059,11 +1062,12 @@ impl ClusterSpotSettings {
         crate::cluster::award_spots::MIN_POLL_INTERVAL_SECS
             ..=crate::cluster::award_spots::MAX_POLL_INTERVAL_SECS;
 
-    /// Ustawienia pollera spotów POTA/SOTA (F-08); odstęp nigdy poniżej minuty.
+    /// Ustawienia pobierania spotów POTA, SOTA i WWFF (F-08); odstęp nigdy poniżej minuty.
     pub fn award_spot_config(&self) -> crate::cluster::award_spots::AwardSpotConfig {
         crate::cluster::award_spots::AwardSpotConfig {
             pota: self.pota_spots,
             sota: self.sota_spots,
+            wwff: self.wwff_spots,
             interval_secs: self.award_poll_secs.clamp(
                 *Self::AWARD_POLL_RANGE.start(),
                 *Self::AWARD_POLL_RANGE.end(),
@@ -2611,7 +2615,7 @@ mod tests {
         full.when.continents = vec![Continent::Eu];
         full.when.spotter_continents = vec![Continent::Na];
         full.when.sources = vec![SpotSource::Rbn];
-        full.when.awards = vec![AwardProgram::Pota];
+        full.when.awards = vec![AwardProgram::Wwff];
         config.spot_alerts.rules[0] = full.into();
 
         let stored = serde_json::to_value(&config).unwrap();

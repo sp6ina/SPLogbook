@@ -169,7 +169,7 @@
   "cluster.tune_tooltip": "Tune radio and copy callsign to QSO form",
   "cluster.user_servers": "-- Your Servers --",
   "cluster_filter.clear_btn": "Clear filters",
-  "cluster_filter.pota_sota_only": "🌲 POTA / SOTA only",
+  "cluster_filter.pota_sota_only": "🌲 POTA / SOTA / WWFF only",
   "cluster_filter.search": "Search call/comment:",
   "cluster_filter.shown_label": "Showing:",
   "cluster_filter.source": "Spot source:",
@@ -2287,7 +2287,7 @@
   "contest_spots.col_mults": "Multipliers",
   "contest_spots.col_possible": "Possible multipliers",
   "contest_spots.loading": "The QSOs of the contest session are not loaded yet.",
-  "cluster.award_spots_heading": "POTA / SOTA activation spots",
+  "cluster.award_spots_heading": "POTA / SOTA / WWFF activation spots",
   "cluster.award_pota": "Fetch POTA spots (api.pota.app)",
   "cluster.award_sota": "Fetch SOTA spots (SOTAwatch)",
   "sota.data_off": "SOTA data is off until the service gives its consent",
@@ -2528,7 +2528,7 @@
   "alerts.cond_spotter_continents": "Continent of the spotter",
   "alerts.cond_skimmer_km": "Nearest skimmer at most (km)",
   "alerts.cond_comment": "Text in the comment",
-  "alerts.cond_awards": "POTA / SOTA activation",
+  "alerts.cond_awards": "POTA / SOTA / WWFF activation",
   "alerts.action_toast": "Show a message",
   "alerts.action_sound": "Sound",
   "alerts.sound_none": "No sound",
@@ -2683,5 +2683,10 @@
   "scale.s2": "radiation storm: HF effects on polar paths",
   "scale.s3": "strong radiation storm: degraded HF over the poles",
   "scale.s4": "severe radiation storm: HF blackout in polar regions",
-  "scale.s5": "extreme radiation storm: complete HF blackout in polar regions"
+  "scale.s5": "extreme radiation storm: complete HF blackout in polar regions",
+  "cluster.award_wwff": "Fetch WWFF spots and agendas (spots.wwff.co)",
+  "cluster.reference_new": "{program} {reference}: new for the award",
+  "alerts.source_wwff": "WWFF service",
+  "qso.wwff": "WWFF area",
+  "qso.warning.wwff": "invalid WWFF format (expected XXFF-NNNN, e.g. SPFF-0001): {value}"
 }

@@ -851,7 +851,7 @@ impl SpLogApp {
                     is_skimmer: false,
                     received_at: jiff::Timestamp::now().as_second(),
                     coords: None,
-                    award: None,
+                    awards: crate::cluster::spot_awards::SpotAwards::default(),
                     origin: crate::cluster::aggregator::SpotOrigin::new(
                         crate::cluster::aggregator::SpotSource::Local,
                     ),

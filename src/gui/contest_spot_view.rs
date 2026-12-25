@@ -111,6 +111,7 @@ fn why_lines(
 /// „dlaczego potrzebna”. Składana tylko przy najechaniu.
 pub(crate) fn status_lines(app: &SpLogApp, spot: &DxSpot, rating: SpotRating) -> Vec<String> {
     let mut lines = need_lines(app, spot, rating);
+    lines.extend(app.reference_lines(spot));
     lines.extend(app.lotw_line(&spot.dx_call));
     lines
 }

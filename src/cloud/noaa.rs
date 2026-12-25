@@ -301,6 +301,7 @@ impl Worker {
                 url: &url,
                 accept: "application/json, text/plain",
                 limit: LIMIT,
+                keep_copy: true,
             };
             let now = self.fetcher.clock.now();
             let due = self.fetcher.gate.status(&spec, 0, now).wait_secs == 0;

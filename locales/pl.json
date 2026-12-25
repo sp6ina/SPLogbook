@@ -169,7 +169,7 @@
   "cluster.tune_tooltip": "Dostrój radio i wpisz ten znak do formularza QSO",
   "cluster.user_servers": "-- Twoje serwery --",
   "cluster_filter.clear_btn": "Wyczyść filtry",
-  "cluster_filter.pota_sota_only": "🌲 Tylko POTA / SOTA",
+  "cluster_filter.pota_sota_only": "🌲 Tylko POTA / SOTA / WWFF",
   "cluster_filter.search": "Szukaj znaku/uwag:",
   "cluster_filter.shown_label": "Wyświetlono:",
   "cluster_filter.source": "Źródło spotów:",
@@ -2287,7 +2287,7 @@
   "contest_spots.col_mults": "Mnożniki",
   "contest_spots.col_possible": "Możliwe mnożniki",
   "contest_spots.loading": "QSO sesji zawodów nie są jeszcze wczytane.",
-  "cluster.award_spots_heading": "Spoty aktywacji POTA / SOTA",
+  "cluster.award_spots_heading": "Spoty aktywacji POTA / SOTA / WWFF",
   "cluster.award_pota": "Pobieraj spoty POTA (api.pota.app)",
   "cluster.award_sota": "Pobieraj spoty SOTA (SOTAwatch)",
   "sota.data_off": "dane SOTA wyłączone do czasu zgody serwisu",
@@ -2528,7 +2528,7 @@
   "alerts.cond_spotter_continents": "Kontynent zgłaszającego",
   "alerts.cond_skimmer_km": "Najbliższy skimmer najdalej (km)",
   "alerts.cond_comment": "Tekst w komentarzu",
-  "alerts.cond_awards": "Aktywacja POTA / SOTA",
+  "alerts.cond_awards": "Aktywacja POTA / SOTA / WWFF",
   "alerts.action_toast": "Pokaż powiadomienie",
   "alerts.action_sound": "Dźwięk",
   "alerts.sound_none": "Bez dźwięku",
@@ -2683,5 +2683,10 @@
   "scale.s2": "burza radiacyjna: zakłócenia HF na trasach przez bieguny",
   "scale.s3": "silna burza radiacyjna: słabe łączności HF przez bieguny",
   "scale.s4": "bardzo silna burza radiacyjna: zanik HF w rejonach polarnych",
-  "scale.s5": "ekstremalna burza radiacyjna: całkowity zanik HF w rejonach polarnych"
+  "scale.s5": "ekstremalna burza radiacyjna: całkowity zanik HF w rejonach polarnych",
+  "cluster.award_wwff": "Pobieraj spoty i zapowiedzi WWFF (spots.wwff.co)",
+  "cluster.reference_new": "{program} {reference}: nowa do dyplomu",
+  "alerts.source_wwff": "Serwis WWFF",
+  "qso.wwff": "Obszar WWFF",
+  "qso.warning.wwff": "nieprawidłowy format WWFF (oczekiwano XXFF-NNNN, np. SPFF-0001): {value}"
 }

@@ -169,7 +169,7 @@
   "cluster.tune_tooltip": "Sintonizza radio e copia nominativo nel modulo QSO",
   "cluster.user_servers": "-- Server personali --",
   "cluster_filter.clear_btn": "Azzera filtri",
-  "cluster_filter.pota_sota_only": "🌲 Solo POTA / SOTA",
+  "cluster_filter.pota_sota_only": "🌲 Solo POTA / SOTA / WWFF",
   "cluster_filter.search": "Cerca nominativo/note:",
   "cluster_filter.shown_label": "Elementi visualizzati:",
   "cluster_filter.source": "Origine spot:",
@@ -2287,7 +2287,7 @@
   "contest_spots.col_mults": "Moltiplicatori",
   "contest_spots.col_possible": "Moltiplicatori possibili",
   "contest_spots.loading": "I QSO della sessione del contest non sono ancora caricati.",
-  "cluster.award_spots_heading": "Spot di attivazione POTA / SOTA",
+  "cluster.award_spots_heading": "Spot di attivazione POTA / SOTA / WWFF",
   "cluster.award_pota": "Scarica gli spot POTA (api.pota.app)",
   "cluster.award_sota": "Scarica gli spot SOTA (SOTAwatch)",
   "sota.data_off": "dati SOTA disattivati fino al consenso del servizio",
@@ -2528,7 +2528,7 @@
   "alerts.cond_spotter_continents": "Continente di chi segnala",
   "alerts.cond_skimmer_km": "Skimmer più vicino entro (km)",
   "alerts.cond_comment": "Testo nel commento",
-  "alerts.cond_awards": "Attivazione POTA / SOTA",
+  "alerts.cond_awards": "Attivazione POTA / SOTA / WWFF",
   "alerts.action_toast": "Mostra un messaggio",
   "alerts.action_sound": "Suono",
   "alerts.sound_none": "Nessun suono",
@@ -2683,5 +2683,10 @@
   "scale.s2": "tempesta di radiazione: effetti sulle HF nei percorsi polari",
   "scale.s3": "forte tempesta di radiazione: HF degradate attraverso i poli",
   "scale.s4": "tempesta di radiazione molto forte: blackout HF nelle regioni polari",
-  "scale.s5": "tempesta di radiazione estrema: blackout HF totale nelle regioni polari"
+  "scale.s5": "tempesta di radiazione estrema: blackout HF totale nelle regioni polari",
+  "cluster.award_wwff": "Scarica gli spot e gli annunci WWFF (spots.wwff.co)",
+  "cluster.reference_new": "{program} {reference}: nuova per il diploma",
+  "alerts.source_wwff": "Servizio WWFF",
+  "qso.wwff": "Area WWFF",
+  "qso.warning.wwff": "formato WWFF non valido (previsto XXFF-NNNN, es. SPFF-0001): {value}"
 }

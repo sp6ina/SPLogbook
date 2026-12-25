@@ -169,7 +169,7 @@
   "cluster.tune_tooltip": "Accorder la radio et copier l'indicatif dans le formulaire QSO",
   "cluster.user_servers": "-- Vos serveurs --",
   "cluster_filter.clear_btn": "Effacer les filtres",
-  "cluster_filter.pota_sota_only": "🌲 POTA / SOTA uniquement",
+  "cluster_filter.pota_sota_only": "🌲 POTA / SOTA / WWFF uniquement",
   "cluster_filter.search": "Rechercher indicatif/remarque :",
   "cluster_filter.shown_label": "Affichés :",
   "cluster_filter.source": "Source des spots :",
@@ -2287,7 +2287,7 @@
   "contest_spots.col_mults": "Multiplicateurs",
   "contest_spots.col_possible": "Multiplicateurs possibles",
   "contest_spots.loading": "Les QSO de la session de concours ne sont pas encore chargés.",
-  "cluster.award_spots_heading": "Spots d’activation POTA / SOTA",
+  "cluster.award_spots_heading": "Spots d’activation POTA / SOTA / WWFF",
   "cluster.award_pota": "Récupérer les spots POTA (api.pota.app)",
   "cluster.award_sota": "Récupérer les spots SOTA (SOTAwatch)",
   "sota.data_off": "données SOTA désactivées jusqu'à l'accord du service",
@@ -2528,7 +2528,7 @@
   "alerts.cond_spotter_continents": "Continent de l'auteur du spot",
   "alerts.cond_skimmer_km": "Skimmer le plus proche à moins de (km)",
   "alerts.cond_comment": "Texte du commentaire",
-  "alerts.cond_awards": "Activation POTA / SOTA",
+  "alerts.cond_awards": "Activation POTA / SOTA / WWFF",
   "alerts.action_toast": "Afficher un message",
   "alerts.action_sound": "Son",
   "alerts.sound_none": "Aucun son",
@@ -2683,5 +2683,10 @@
   "scale.s2": "tempête de rayonnement : effets HF sur les trajets polaires",
   "scale.s3": "forte tempête de rayonnement : HF dégradée par les pôles",
   "scale.s4": "tempête de rayonnement sévère : coupure HF dans les régions polaires",
-  "scale.s5": "tempête de rayonnement extrême : coupure HF totale dans les régions polaires"
+  "scale.s5": "tempête de rayonnement extrême : coupure HF totale dans les régions polaires",
+  "cluster.award_wwff": "Récupérer les spots et annonces WWFF (spots.wwff.co)",
+  "cluster.reference_new": "{program} {reference} : nouvelle pour le diplôme",
+  "alerts.source_wwff": "Service WWFF",
+  "qso.wwff": "Zone WWFF",
+  "qso.warning.wwff": "format WWFF invalide (XXFF-NNNN attendu, ex. SPFF-0001): {value}"
 }

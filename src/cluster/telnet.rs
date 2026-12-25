@@ -32,10 +32,10 @@ pub struct DxSpot {
     /// Nie są częścią formatu spotu (REST, zapis), stąd `serde(skip)`.
     #[serde(skip)]
     pub coords: Option<[f64; 2]>,
-    /// Program dyplomowy i referencja aktywacji spotu z API POTA/SOTA (F-08). Nie jest
-    /// częścią formatu spotu (REST, zapis), stąd `serde(skip)`.
+    /// Referencje aktywacji zgłoszone przez serwisy POTA, SOTA i WWFF (F-08). Nie są częścią
+    /// formatu spotu (REST, zapis), stąd `serde(skip)`.
     #[serde(skip)]
-    pub award: Option<crate::cluster::award_spots::SpotAward>,
+    pub awards: crate::cluster::spot_awards::SpotAwards,
     /// Źródło spotu i informacja o scaleniu zgłoszeń z wielu źródeł (agregator spotów).
     /// Nie jest częścią formatu spotu (REST, zapis), stąd `serde(skip)`.
     #[serde(skip)]
@@ -530,7 +530,7 @@ pub fn parse_dx_spot(line: &str) -> Option<DxSpot> {
         is_skimmer,
         received_at: jiff::Timestamp::now().as_second(),
         coords: None,
-        award: None,
+        awards: crate::cluster::spot_awards::SpotAwards::default(),
         origin: crate::cluster::aggregator::SpotOrigin {
             history,
             ..crate::cluster::aggregator::SpotOrigin::new(source)

@@ -187,6 +187,7 @@ impl SpLogApp {
             "qso_entry_state",
             "qso_entry_sota",
             "qso_entry_my_sota",
+            "qso_entry_wwff",
             "qso_entry_my_pota",
             "qso_entry_qsl_via",
             "qso_entry_comment",

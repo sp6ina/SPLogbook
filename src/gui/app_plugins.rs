@@ -71,6 +71,7 @@ impl SpLogApp {
                 guard.worked_iota().len() as i64,
                 guard.worked_pota().len() as i64,
                 guard.worked_sota().len() as i64,
+                guard.worked_wwff().len() as i64,
                 guard.worked_pga().len() as i64,
             ]
         };
@@ -95,6 +96,7 @@ impl SpLogApp {
             dxcc: prefix.map(|i| i.dxcc),
             sota_ref: &self.entry.sota,
             pota_ref: &self.entry.pota,
+            wwff_ref: &self.entry.wwff,
             my_sota_ref: &self.entry.my_refs.sota,
             my_pota_ref: &self.entry.my_refs.pota,
             pga_ref: &self.entry.pga,
@@ -328,7 +330,7 @@ impl SpLogApp {
             is_skimmer: false,
             received_at: jiff::Timestamp::now().as_second(),
             coords: None,
-            award: None,
+            awards: crate::cluster::spot_awards::SpotAwards::default(),
             origin: crate::cluster::aggregator::SpotOrigin::new(
                 crate::cluster::aggregator::SpotSource::Local,
             ),
@@ -470,8 +472,8 @@ struct PluginSnapshotInputs<'a> {
     rotor_elevation_bits: u32,
     my_call: &'a str,
     qso_count: usize,
-    /// DXCC worked/confirmed, WAZ, WAS, WAC, IOTA, POTA, SOTA, PGA.
-    awards: [i64; 9],
+    /// DXCC worked/confirmed, WAZ, WAS, WAC, IOTA, POTA, SOTA, WWFF, PGA.
+    awards: [i64; 10],
     callsign: &'a str,
     band: &'a str,
     mode: &'a str,
@@ -482,6 +484,7 @@ struct PluginSnapshotInputs<'a> {
     dxcc: Option<u32>,
     sota_ref: &'a str,
     pota_ref: &'a str,
+    wwff_ref: &'a str,
     my_sota_ref: &'a str,
     my_pota_ref: &'a str,
     pga_ref: &'a str,
@@ -506,6 +509,7 @@ impl PluginSnapshotInputs<'_> {
             iota_worked,
             pota_parks_worked,
             sota_summits_worked,
+            wwff_areas_worked,
             pga_gminas_worked,
         ] = self.awards;
         let [
@@ -536,6 +540,7 @@ impl PluginSnapshotInputs<'_> {
                 iota_worked,
                 pota_parks_worked,
                 sota_summits_worked,
+                wwff_areas_worked,
                 pga_gminas_worked,
             },
             last_qso: crate::plugins::bridge::QsoSnapshot {
@@ -550,6 +555,7 @@ impl PluginSnapshotInputs<'_> {
                 dxcc: self.dxcc.map(|d| d.to_string()).unwrap_or_default(),
                 sota_ref: self.sota_ref.to_string(),
                 pota_ref: self.pota_ref.to_string(),
+                wwff_ref: self.wwff_ref.to_string(),
                 my_sota_ref: self.my_sota_ref.to_string(),
                 my_pota_ref: self.my_pota_ref.to_string(),
                 pga_ref: self.pga_ref.to_string(),

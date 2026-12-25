@@ -8,7 +8,9 @@
 use super::SpLogApp;
 use crate::cat::tx_arbiter::TxArbiterState;
 use crate::cluster::aggregator::{SpotKey, SpotSource, normalize_call};
+use crate::cluster::award_spots::AwardProgram;
 use crate::cluster::rbn::skimmer_base_call;
+use crate::cluster::spot_awards::SpotRefs;
 use crate::cluster::spot_info::{SpotMode, category_of};
 use crate::cluster::telnet::DxSpot;
 use crate::core::i18n::{Language, Msg, key};
@@ -18,7 +20,6 @@ use crate::core::spot_alert::{
     AlertFacts, AlertRecord, AlertSound, Condition, Continent, Moment, Report, Reporter,
 };
 use crate::core::spot_need::SpotNeed;
-use crate::gui::cluster_panel::spot_award_refs;
 use crate::gui::state::SpotBadgeKind;
 use crate::gui::state::spot_alerts::AwaitingSpot;
 use crate::gui::state::spot_mark::{SpotMark, SpotRating};
@@ -173,11 +174,12 @@ impl SpLogApp {
                 }
             }));
         }
-        let (pota, sota) = if uses(Condition::Awards) {
-            spot_award_refs(spot)
+        let refs = if uses(Condition::Awards) {
+            SpotRefs::of(spot)
         } else {
-            (None, None)
+            SpotRefs::default()
         };
+        let has = |program| refs.first(program).is_some();
         AlertFacts {
             call: &spot.dx_call,
             band: &spot.band,
@@ -195,8 +197,9 @@ impl SpLogApp {
                 && reporters.iter().any(|by| !self.is_own_call(&by.call)),
             reporters,
             comment: &spot.comment,
-            pota: pota.is_some(),
-            sota: sota.is_some(),
+            pota: has(AwardProgram::Pota),
+            sota: has(AwardProgram::Sota),
+            wwff: has(AwardProgram::Wwff),
             lotw: uses(Condition::Lotw)
                 .then(|| self.cluster.alerts.lotw.find(&spot.dx_call))
                 .flatten(),

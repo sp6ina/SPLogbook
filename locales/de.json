@@ -169,7 +169,7 @@
   "cluster.tune_tooltip": "Radio abstimmen und Rufzeichen ins QSO-Formular übernehmen",
   "cluster.user_servers": "-- Deine Server --",
   "cluster_filter.clear_btn": "Filter zurücksetzen",
-  "cluster_filter.pota_sota_only": "🌲 Nur POTA / SOTA",
+  "cluster_filter.pota_sota_only": "🌲 Nur POTA / SOTA / WWFF",
   "cluster_filter.search": "Rufzeichen/Kommentar suchen:",
   "cluster_filter.shown_label": "Angezeigt:",
   "cluster_filter.source": "Spot-Quelle:",
@@ -2287,7 +2287,7 @@
   "contest_spots.col_mults": "Multiplikatoren",
   "contest_spots.col_possible": "Mögliche Multiplikatoren",
   "contest_spots.loading": "Die QSOs der Contest-Sitzung sind noch nicht geladen.",
-  "cluster.award_spots_heading": "POTA-/SOTA-Aktivierungsspots",
+  "cluster.award_spots_heading": "POTA-/SOTA-/WWFF-Aktivierungsspots",
   "cluster.award_pota": "POTA-Spots abrufen (api.pota.app)",
   "cluster.award_sota": "SOTA-Spots abrufen (SOTAwatch)",
   "sota.data_off": "SOTA-Daten sind aus, bis der Dienst zustimmt",
@@ -2528,7 +2528,7 @@
   "alerts.cond_spotter_continents": "Kontinent des Melders",
   "alerts.cond_skimmer_km": "Nächster Skimmer höchstens (km)",
   "alerts.cond_comment": "Text im Kommentar",
-  "alerts.cond_awards": "POTA- / SOTA-Aktivierung",
+  "alerts.cond_awards": "POTA- / SOTA- / WWFF-Aktivierung",
   "alerts.action_toast": "Meldung anzeigen",
   "alerts.action_sound": "Ton",
   "alerts.sound_none": "Kein Ton",
@@ -2683,5 +2683,10 @@
   "scale.s2": "Strahlungssturm: KW-Störungen auf Polarstrecken",
   "scale.s3": "starker Strahlungssturm: schlechte KW-Verbindungen über die Pole",
   "scale.s4": "sehr starker Strahlungssturm: KW-Ausfall in Polargebieten",
-  "scale.s5": "extremer Strahlungssturm: vollständiger KW-Ausfall in Polargebieten"
+  "scale.s5": "extremer Strahlungssturm: vollständiger KW-Ausfall in Polargebieten",
+  "cluster.award_wwff": "WWFF-Spots und -Ankündigungen abrufen (spots.wwff.co)",
+  "cluster.reference_new": "{program} {reference}: neu für das Diplom",
+  "alerts.source_wwff": "WWFF-Dienst",
+  "qso.wwff": "WWFF-Gebiet",
+  "qso.warning.wwff": "Ungültiges WWFF-Format (XXFF-NNNN erwartet, z. B. SPFF-0001): {value}"
 }

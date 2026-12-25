@@ -2,6 +2,8 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 use crate::cluster::aggregator::SpotAggregator;
+use crate::cluster::award_spots::{AwardProgram, AwardSpotError};
+use crate::cluster::spot_awards::SpotAward;
 use crate::cluster::telnet::ClusterEvent;
 use crate::core::bandplan::BandPlan;
 use crate::core::i18n::{Language, key, tr};
@@ -213,6 +215,29 @@ pub struct SpotStatuses {
     pub computed: u64,
 }
 
+/// Spoty i zapowiedzi pobierane z serwisów programów dyplomowych.
+#[derive(Default)]
+pub struct AwardFeedState {
+    /// Zadanie w tle działające według ustawień spotów.
+    pub poller: Option<crate::cluster::award_spots::AwardSpotPoller>,
+    /// Ostatni błąd spotów każdej usługi, czyszczony po udanym pobraniu.
+    pub errors: Vec<(AwardProgram, AwardSpotError)>,
+    /// Zapowiedzi aktywacji WWFF; to nie spoty.
+    pub agendas: Arc<Vec<crate::cluster::wwff::Agenda>>,
+    /// Referencje spotów listy.
+    pub refs: SpotRefList,
+}
+
+/// Referencje spotów w kolejności listy: komentarze są czytane raz po zmianie listy albo
+/// dziennika, a nie w każdej klatce.
+#[derive(Default)]
+pub struct SpotRefList {
+    /// Wersja listy spotów, dziennika i to, czy dyplomy są wczytane.
+    pub key: Option<(u64, u64, bool)>,
+    /// Referencje spotu i to, czy każda jest nowa do dyplomu.
+    pub list: Vec<Vec<(SpotAward, bool)>>,
+}
+
 /// Dane statusów zawodów na spotach.
 #[derive(Default)]
 pub struct ContestSpotData {
@@ -270,10 +295,8 @@ pub struct ClusterState {
     pub cmd_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     /// Rozpoznanie węzła i polecenia spotów skimmerów RBN w bieżącym połączeniu.
     pub skimmer_control: crate::cluster::skimmer_node::SkimmerControl,
-    /// F-08: poller spotów POTA/SOTA działający według ustawień spotów.
-    pub award_poller: Option<crate::cluster::award_spots::AwardSpotPoller>,
-    /// F-08: ostatni błąd pobrania spotów (usługa, opis), czyszczony po udanym pobraniu.
-    pub award_last_error: Option<(crate::cluster::award_spots::AwardProgram, String)>,
+    /// F-08: spoty i zapowiedzi serwisów POTA i WWFF.
+    pub awards: AwardFeedState,
 }
 
 impl ClusterState {
@@ -315,8 +338,7 @@ impl Default for ClusterState {
             stop_tx: None,
             cmd_tx: None,
             skimmer_control: crate::cluster::skimmer_node::SkimmerControl::default(),
-            award_poller: None,
-            award_last_error: None,
+            awards: AwardFeedState::default(),
         }
     }
 }

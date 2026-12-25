@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
+use crate::cluster::award_spots::{AwardProgram, AwardSpotError};
 use crate::cluster::skimmer_node::{NodeSoftware, SkimmerCommandStyle};
 use crate::cluster::spot_info::SpotCategory;
 use crate::cluster::telnet::{CLUSTER_PRESETS, DxSpot};
@@ -9,63 +10,12 @@ use crate::core::spot_need::{NeedRules, SpotConfirmation};
 use crate::core::station::ClusterSpotSettings;
 use crate::gui::app::SpLogApp;
 use crate::gui::contest_spot_view::status_lines;
+use crate::gui::spot_refs::reference_cell;
 use crate::gui::spot_status::legend;
 use crate::gui::state::SpotBadgeKind;
 use crate::gui::state::spot_filter::{ContestFilter, StatusFilter};
 use crate::gui::theme::ThemeExt;
 use eframe::egui;
-
-/// Wyodrębnia referencję POTA (np. SP-0123) oraz SOTA (np. SP/BZ-001) z komentarza spotu
-pub fn extract_pota_sota(comment: &str) -> (Option<String>, Option<String>) {
-    let mut pota = None;
-    let mut sota = None;
-    let upper = comment.to_uppercase();
-
-    for word in upper.split_whitespace() {
-        let clean = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '/');
-        // POTA: [1-2 litery]-[3-5 cyfr] (z pominięciem prefiksów modeli transceiverów np. IC-7300, FT-891)
-        if let Some(dash_pos) = clean.find('-') {
-            let prefix = &clean[..dash_pos];
-            let suffix = &clean[dash_pos + 1..];
-            if !prefix.is_empty()
-                && prefix.len() <= 2
-                && prefix.chars().all(|c| c.is_ascii_alphabetic())
-                && !matches!(prefix, "IC" | "FT" | "TS" | "KX" | "TM")
-                && suffix.len() >= 3
-                && suffix.len() <= 5
-                && suffix.chars().all(|c| c.is_ascii_digit())
-            {
-                pota = Some(clean.to_string());
-            }
-        }
-        // SOTA: [1-3 znaki]/[2 znaki]-[3-4 cyfry]
-        if clean.contains('/') && clean.contains('-') {
-            let parts: Vec<&str> = clean.split('/').collect();
-            if parts.len() == 2
-                && let Some(dash) = parts[1].find('-')
-            {
-                let reg = &parts[1][..dash];
-                let num = &parts[1][dash + 1..];
-                if reg.len() == 2 && num.len() >= 3 && num.chars().all(|c| c.is_ascii_digit()) {
-                    sota = Some(clean.to_string());
-                }
-            }
-        }
-    }
-    (pota, sota)
-}
-
-/// Referencje POTA i SOTA spotu (F-08): tag z API POTA/SOTA ma pierwszeństwo, a drugi
-/// program (podwójna aktywacja) i spoty z Telnetu biorą referencję z komentarza.
-pub fn spot_award_refs(spot: &DxSpot) -> (Option<String>, Option<String>) {
-    use crate::cluster::award_spots::AwardProgram;
-    let (pota, sota) = extract_pota_sota(&spot.comment);
-    match &spot.award {
-        Some(award) if award.program == AwardProgram::Pota => (Some(award.reference.clone()), sota),
-        Some(award) if award.program == AwardProgram::Sota => (pota, Some(award.reference.clone())),
-        _ => (pota, sota),
-    }
-}
 
 pub fn render_cluster_window(app: &mut SpLogApp, ctx: &egui::Context) {
     if !app.views.panel_cluster.visible {
@@ -608,10 +558,10 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     let mut hidden_by_status = 0usize;
     let mut hidden_by_lotw = 0usize;
 
-    // Pojedynczy przebieg: tanie filtry najpierw, parsowanie POTA/SOTA tylko raz na spot.
+    // Pojedynczy przebieg: tanie filtry najpierw.
     // `10B.1b` (pkt 14): pozycje w `cluster.spots` zamiast klonów 500 spotów w każdej klatce.
-    let mut filtered_spots: Vec<(usize, Option<String>, Option<String>)> =
-        Vec::with_capacity(app.cluster.spots.len());
+    app.refresh_spot_refs();
+    let mut filtered_spots: Vec<usize> = Vec::with_capacity(app.cluster.spots.len());
     for (position, spot) in app.cluster.spots.iter().enumerate() {
         if !spot_passes_config_filters(
             spot,
@@ -650,9 +600,8 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             continue;
         }
 
-        let (pota, sota) = spot_award_refs(spot);
-
-        if filter_pota_only && pota.is_none() && sota.is_none() {
+        let refs = app.cluster.awards.refs.list.get(position);
+        if filter_pota_only && refs.is_none_or(Vec::is_empty) {
             continue;
         }
 
@@ -678,7 +627,7 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             continue;
         }
 
-        filtered_spots.push((position, pota, sota));
+        filtered_spots.push(position);
     }
 
     let total_spots = app.cluster.spots.len();
@@ -868,7 +817,7 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                             ui,
                                             in_contest,
                                             &mut app.config.cluster_spots,
-                                            app.cluster.award_last_error.as_ref(),
+                                            &app.cluster.awards.errors,
                                             &app.gui.shortcuts.registry,
                                             lang,
                                         );
@@ -926,15 +875,15 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                         cells.end_row(ui);
                                     }
                                     for row in rows.start.max(1)..rows.end {
-                                        let Some((position, pota_ref, sota_ref)) =
-                                            filtered_spots.get(row - 1)
+                                        let Some(&position) = filtered_spots.get(row - 1) else {
+                                            continue;
+                                        };
+                                        let Some(spot) = app.cluster.spots.get(position).cloned()
                                         else {
                                             continue;
                                         };
-                                        let Some(spot) = app.cluster.spots.get(*position).cloned()
-                                        else {
-                                            continue;
-                                        };
+                                        let refs = app.cluster.awards.refs.list.get(position);
+                                        let refs = refs.cloned().unwrap_or_default();
                                         let rating = app.spot_rating(&spot);
                                         let mark = rating.mark();
                                         let palette = ui.palette();
@@ -989,21 +938,9 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                             )
                                         }));
 
-                                        // Kolumna referencji POTA / SOTA
-                                        let reference = match (pota_ref, sota_ref) {
-                                            (Some(p), _) => egui::RichText::new(format!("🌲 {p}"))
-                                                .color(palette.success)
-                                                .strong()
-                                                .size(11.0),
-                                            (None, Some(s)) => {
-                                                egui::RichText::new(format!("⛰️ {s}"))
-                                                    .color(palette.warning)
-                                                    .strong()
-                                                    .size(11.0)
-                                            }
-                                            (None, None) => egui::RichText::new("-"),
-                                        };
-                                        with_rbn(cells.show(ui, 3, |ui| ui.label(reference)));
+                                        with_rbn(
+                                            cells.show(ui, 3, |ui| reference_cell(ui, &refs, lang)),
+                                        );
 
                                         with_rbn(cells.show(ui, 4, |ui| {
                                             ui.label(
@@ -1293,7 +1230,7 @@ pub(crate) fn render_spot_settings(
     ui: &mut egui::Ui,
     in_contest: bool,
     settings: &mut ClusterSpotSettings,
-    award_error: Option<&(crate::cluster::award_spots::AwardProgram, String)>,
+    award_errors: &[(AwardProgram, AwardSpotError)],
     shortcuts: &crate::gui::shortcuts::ShortcutRegistry,
     lang: crate::core::i18n::Language,
 ) -> bool {
@@ -1395,6 +1332,9 @@ pub(crate) fn render_spot_settings(
     changed |= ui
         .checkbox(&mut settings.pota_spots, tr(key::CLUSTER_AWARD_POTA, lang))
         .changed();
+    changed |= ui
+        .checkbox(&mut settings.wwff_spots, tr(key::CLUSTER_AWARD_WWFF, lang))
+        .changed();
     ui.add_enabled(
         false,
         egui::Checkbox::new(&mut settings.sota_spots, tr(key::CLUSTER_AWARD_SOTA, lang)),
@@ -1415,18 +1355,22 @@ pub(crate) fn render_spot_settings(
         egui::RichText::new(
             Msg::new(key::CLUSTER_AWARD_HINT)
                 .arg("min", crate::cluster::award_spots::MIN_POLL_INTERVAL_SECS)
-                .arg("timeout", crate::cluster::award_spots::REQUEST_TIMEOUT_SECS)
+                .arg("timeout", crate::core::feed::FEED_TIMEOUT_SECS)
                 .text(lang),
         )
         .size(10.0)
         .color(ui.palette().text_muted),
     );
-    if let Some((program, error)) = award_error {
+    // SOTA ma własny napis wyżej.
+    for (program, error) in award_errors
+        .iter()
+        .filter(|(_, error)| *error != AwardSpotError::Retired)
+    {
         ui.colored_label(
             ui.palette().warning,
             Msg::new(key::CLUSTER_AWARD_FAILED)
                 .arg("service", program.label())
-                .arg("err", error)
+                .arg("err", error.msg().text(lang))
                 .text(lang),
         );
     }
@@ -1456,10 +1400,7 @@ pub(crate) fn spot_passes_config_filters(
 mod tests {
     use super::*;
 
-    fn tagged_spot(
-        comment: &str,
-        award: Option<(crate::cluster::award_spots::AwardProgram, &str)>,
-    ) -> DxSpot {
+    fn plain_spot(comment: &str) -> DxSpot {
         DxSpot {
             spotter: "N0TST".to_string(),
             frequency_khz: 14_062.0,
@@ -1472,61 +1413,14 @@ mod tests {
             received_at: 0,
             coords: None,
             origin: crate::cluster::aggregator::SpotOrigin::default(),
-            award: award.map(
-                |(program, reference)| crate::cluster::award_spots::SpotAward {
-                    program,
-                    reference: reference.to_string(),
-                },
-            ),
+            awards: crate::cluster::spot_awards::SpotAwards::default(),
             rbn: None,
         }
     }
 
     #[test]
-    fn award_tag_wins_over_the_comment_and_dual_activations_keep_both() {
-        use crate::cluster::award_spots::AwardProgram;
-        // Tag z API POTA ma pierwszeństwo przed komentarzem.
-        let spot = tagged_spot("POTA US-9999 typo", Some((AwardProgram::Pota, "US-0001")));
-        assert_eq!(spot_award_refs(&spot), (Some("US-0001".to_string()), None));
-        // Podwójna aktywacja: SOTA z tagu, POTA z komentarza.
-        let dual = tagged_spot("also POTA K-1234", Some((AwardProgram::Sota, "W7O/CN-001")));
-        assert_eq!(
-            spot_award_refs(&dual),
-            (Some("K-1234".to_string()), Some("W7O/CN-001".to_string()))
-        );
-        // Spot z Telnetu: wyłącznie komentarz.
-        let plain = tagged_spot("CQ POTA SP-0123", None);
-        assert_eq!(spot_award_refs(&plain), (Some("SP-0123".to_string()), None));
-        assert_eq!(spot_award_refs(&tagged_spot("599 tu", None)), (None, None));
-    }
-
-    #[test]
-    fn test_extract_pota_sota() {
-        let (pota, sota) = extract_pota_sota("CQ POTA SP-0123 from park");
-        assert_eq!(pota, Some("SP-0123".to_string()));
-        assert_eq!(sota, None);
-
-        let (pota, sota) = extract_pota_sota("QRV SOTA SP/BZ-001 atop peak");
-        assert_eq!(pota, None);
-        assert_eq!(sota, Some("SP/BZ-001".to_string()));
-
-        let (pota, sota) = extract_pota_sota("Dual act: POTA K-1234 & SOTA W6/NC-421 good sig");
-        assert_eq!(pota, Some("K-1234".to_string()));
-        assert_eq!(sota, Some("W6/NC-421".to_string()));
-
-        let (pota, sota) = extract_pota_sota("Just regular 599 tu 73");
-        assert_eq!(pota, None);
-        assert_eq!(sota, None);
-
-        // Rig model names must not be misidentified as POTA references
-        let (pota, sota) = extract_pota_sota("RIG IC-7300 FT-891 TS-590 100W");
-        assert_eq!(pota, None);
-        assert_eq!(sota, None);
-    }
-
-    #[test]
     fn config_cluster_filters_apply_band_ft8_and_skimmer_flags() {
-        let mut spot = tagged_spot("CQ DX", None);
+        let mut spot = plain_spot("CQ DX");
         spot.band = "40m".to_string();
         spot.is_ft8 = false;
         spot.is_skimmer = false;

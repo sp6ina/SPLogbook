@@ -66,6 +66,7 @@ pub use shortcuts::{
 };
 pub mod solar_panel;
 pub mod sota_dialog;
+pub(crate) mod spot_refs;
 pub(crate) mod spot_status;
 pub mod state;
 pub mod states_browser;

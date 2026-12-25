@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
+use crate::cluster::award_spots::AwardProgram;
+use crate::cluster::spot_awards::{SpotAward, SpotRefs};
 use crate::core::awards::{PolishDistrictInfo, QsoAwardStatus};
 use crate::core::call_suggestions::Suggestion;
 use crate::core::callbook::CallbookData;
@@ -48,6 +50,9 @@ pub struct EntryLookupState {
     pub last_saved: Option<(String, Option<u64>)>,
     /// Skutek ostatniego polecenia z pola znaku, dla czytnika ekranu.
     pub command_done: String,
+    pub polish_district: Option<PolishDistrictInfo>,
+    /// Referencje korespondenta z formularza, których nie ma jeszcze w dzienniku.
+    pub new_references: Vec<SpotAward>,
 }
 
 /// Pola, które program uzupełnia danymi korespondenta.
@@ -62,6 +67,7 @@ pub struct CorrespondentFields {
     /// Referencje ze spotu.
     sota: String,
     pota: String,
+    wwff: String,
 }
 
 impl CorrespondentFields {
@@ -171,13 +177,14 @@ pub struct QsoEntryState {
     pub sota: String,
     /// Referencja POTA **korespondenta** (ADIF `SIG_INFO` w kontrakcie POTA).
     pub pota: String,
+    /// Obszar WWFF **korespondenta** (ADIF `WWFF_REF`).
+    pub wwff: String,
     /// Własne referencje stacji logującej — kontekst bieżącej aktywacji (F-19).
     pub my_refs: MyAwardRefs,
     pub qsl_manager: String,
     pub active_qsl_manager_record: Option<QslManagerRecord>,
     pub worked: WorkedPanel,
     pub active_prefix_info: Option<PrefixInfo>,
-    pub active_polish_district: Option<PolishDistrictInfo>,
     pub active_award_status: Option<QsoAwardStatus>,
     pub active_distance_km: f64,
     pub active_bearing_deg: f64,
@@ -208,12 +215,12 @@ impl Default for QsoEntryState {
             state: String::new(),
             sota: String::new(),
             pota: String::new(),
+            wwff: String::new(),
             my_refs: MyAwardRefs::default(),
             qsl_manager: String::new(),
             active_qsl_manager_record: None,
             worked: WorkedPanel::default(),
             active_prefix_info: None,
-            active_polish_district: None,
             active_award_status: None,
             active_distance_km: 0.0,
             active_bearing_deg: 0.0,
@@ -268,28 +275,48 @@ impl QsoEntryState {
             (&mut self.qsl_manager, old.qsl_manager),
             (&mut self.sota, old.sota),
             (&mut self.pota, old.pota),
+            (&mut self.wwff, old.wwff),
         ] {
             if !filled.is_empty() && *field == filled {
                 field.clear();
             }
         }
         self.lookup.autofilled.callsign = callsign.to_string();
+        let mut new = std::mem::take(&mut self.lookup.new_references);
+        new.retain(|a| {
+            self.references()
+                .contains(&(a.program, a.reference.as_str()))
+        });
+        self.lookup.new_references = new;
     }
 
     /// Referencje stacji ze spotu. Znikają po zmianie znaku na inny, a wpisane ręcznie
     /// zostają, jak przy [`Self::autofill`].
-    pub fn set_spot_refs(&mut self, callsign: &str, pota: String, sota: String) {
+    pub fn set_spot_refs(&mut self, callsign: &str, refs: &SpotRefs) {
         self.forget_autofill_of_other_call(callsign);
-        self.pota.clone_from(&pota);
-        self.sota.clone_from(&sota);
+        let of = |program| refs.first(program).unwrap_or_default().to_string();
+        self.pota = of(AwardProgram::Pota);
+        self.sota = of(AwardProgram::Sota);
+        self.wwff = of(AwardProgram::Wwff);
         let filled = &mut self.lookup.autofilled.values;
-        (filled.pota, filled.sota) = (pota, sota);
+        filled.pota.clone_from(&self.pota);
+        filled.sota.clone_from(&self.sota);
+        filled.wwff.clone_from(&self.wwff);
+    }
+
+    /// Referencje korespondenta z formularza.
+    pub fn references(&self) -> [(AwardProgram, &str); 3] {
+        [
+            (AwardProgram::Pota, self.pota.trim()),
+            (AwardProgram::Sota, self.sota.trim()),
+            (AwardProgram::Wwff, self.wwff.trim()),
+        ]
     }
 
     /// Usuwa wszystko, co wynikało z kraju poprzedniego znaku.
     pub fn forget_country(&mut self) {
         self.active_prefix_info = None;
-        self.active_polish_district = None;
+        self.lookup.polish_district = None;
         self.active_award_status = None;
         self.active_distance_km = 0.0;
         self.active_bearing_deg = 0.0;
@@ -349,11 +376,12 @@ impl QsoEntryState {
         self.state.clear();
         self.sota.clear();
         self.pota.clear();
+        self.wwff.clear();
         self.qsl_manager.clear();
         self.active_qsl_manager_record = None;
         self.worked = WorkedPanel::default();
         self.active_prefix_info = None;
-        self.active_polish_district = None;
+        self.lookup.polish_district = None;
         self.active_award_status = None;
         self.active_distance_km = 0.0;
         self.active_bearing_deg = 0.0;
@@ -397,7 +425,7 @@ mod tests {
         assert_eq!(state.suggestions.len(), 0);
         assert_eq!(state.worked.grid.rows.len(), 0);
         assert!(state.active_prefix_info.is_none());
-        assert!(state.active_polish_district.is_none());
+        assert!(state.lookup.polish_district.is_none());
         assert!(state.active_award_status.is_none());
         assert_eq!(state.active_distance_km, 0.0);
         assert_eq!(state.active_bearing_deg, 0.0);

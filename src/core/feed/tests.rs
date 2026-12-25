@@ -218,6 +218,7 @@ fn request(url: &str) -> FeedRequest<'_> {
         url,
         accept: "application/json",
         limit: 1000,
+        keep_copy: true,
     }
 }
 

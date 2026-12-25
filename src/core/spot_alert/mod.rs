@@ -66,6 +66,7 @@ pub struct AlertFacts<'a> {
     pub comment: &'a str,
     pub pota: bool,
     pub sota: bool,
+    pub wwff: bool,
     pub lotw: Option<LotwUser>,
     /// Ktoś inny zgłosił znak operatora.
     pub own_call: bool,
@@ -195,6 +196,7 @@ impl Condition {
             Self::Awards => when.awards.iter().any(|program| match program {
                 AwardProgram::Pota => spot.pota,
                 AwardProgram::Sota => spot.sota,
+                AwardProgram::Wwff => spot.wwff,
             }),
             Self::Lotw => when.lotw.zip(spot.lotw).is_some_and(|(wanted, user)| {
                 let right_call = wanted.base_call || matches!(user, LotwUser::Exact(_));

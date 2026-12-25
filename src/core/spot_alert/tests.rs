@@ -32,6 +32,7 @@ fn facts(call: &str) -> AlertFacts<'_> {
         comment: "",
         pota: false,
         sota: false,
+        wwff: false,
         lotw: None,
         own_call: false,
         today: date(2026, 12, 24),

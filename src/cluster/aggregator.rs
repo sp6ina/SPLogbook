@@ -583,14 +583,20 @@ impl SpotAggregator {
                 if (spot.received_at - old.received_at).abs() <= DEDUP_WINDOW_SECS {
                     spot = merge(old, spot);
                     SpotIngest::Merged
+                } else if spot.received_at < old.received_at {
+                    // Spóźnione zgłoszenie (plik WWFF, historia) dokłada tylko referencje:
+                    // świeższy wpis zostaje.
+                    let mut kept = old;
+                    kept.awards.merge(spot.awards);
+                    kept.origin.first_seen = kept.origin.first_seen.min(spot.origin.first_seen);
+                    spot = kept;
+                    SpotIngest::Merged
                 } else {
-                    // Późne zgłoszenie zaczyna nowy wpis, ale nie gubi programu POTA/SOTA
+                    // Późne zgłoszenie zaczyna nowy wpis, ale nie gubi referencji aktywacji
                     // ani współrzędnych tej samej stacji. Stacja, która jest jeszcze na liście,
                     // nie staje się nowością.
                     spot.origin.first_seen = old.origin.first_seen.min(spot.origin.first_seen);
-                    if spot.award.is_none() {
-                        spot.award = old.award;
-                    }
+                    spot.awards.merge(old.awards);
                     if spot.coords.is_none() {
                         spot.coords = old.coords;
                     }
@@ -735,8 +741,8 @@ fn merge_text(fresh: &mut DxSpot, stale: &mut DxSpot) {
 
 /// Scala zgłoszenie `new` z wpisem `old` tej samej stacji. Świeższe zgłoszenie wyznacza
 /// czas, częstotliwość i źródło, a zwykle też zgłaszającego ([`merge_text`]); nic, czego
-/// nie ma drugie zgłoszenie, nie ginie (komentarz, program POTA/SOTA, współrzędne, potwierdzenie
-/// człowieka). Emisję podaje najświeższe zgłoszenie, które ją zna ([`SpotOrigin::mode`]).
+/// nie ma drugie zgłoszenie, nie ginie (komentarz, referencje aktywacji, współrzędne,
+/// potwierdzenie człowieka). Emisję podaje najświeższe zgłoszenie, które ją zna ([`SpotOrigin::mode`]).
 /// Liczba zgłoszeń rośnie tylko o pary (źródło, zgłaszający) nowe dla tego wpisu, a dane
 /// skimmerów zachowują najlepszy SNR ([`RbnInfo::merge`]).
 fn merge(mut old: DxSpot, mut new: DxSpot) -> DxSpot {
@@ -775,9 +781,7 @@ fn merge(mut old: DxSpot, mut new: DxSpot) -> DxSpot {
         (old, new)
     };
     merge_text(&mut fresh, &mut stale);
-    if fresh.award.is_none() {
-        fresh.award = stale.award;
-    }
+    fresh.awards.merge(stale.awards);
     if fresh.coords.is_none() {
         fresh.coords = stale.coords;
     }
@@ -796,7 +800,8 @@ fn merge(mut old: DxSpot, mut new: DxSpot) -> DxSpot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cluster::award_spots::{AwardProgram, SpotAward};
+    use crate::cluster::award_spots::AwardProgram;
+    use crate::cluster::spot_awards::SpotAwards;
 
     const NOW: i64 = 1_800_000_000;
     const LIMITS: SpotLimits = SpotLimits {
@@ -816,17 +821,14 @@ mod tests {
             is_skimmer: false,
             received_at: at,
             coords: None,
-            award: None,
+            awards: SpotAwards::default(),
             origin: SpotOrigin::new(source),
             rbn: None,
         }
     }
 
-    fn pota(reference: &str) -> SpotAward {
-        SpotAward {
-            program: AwardProgram::Pota,
-            reference: reference.to_string(),
-        }
+    fn pota(reference: &str, seen: i64) -> SpotAwards {
+        SpotAwards::one(AwardProgram::Pota, reference, seen)
     }
 
     #[test]
@@ -838,7 +840,7 @@ mod tests {
         assert_eq!(list.ingest(telnet, LIMITS), SpotIngest::New);
 
         let mut from_pota = spot(SpotSource::Pota, "OH2XYZ", 14_074.5, NOW + 60);
-        from_pota.award = Some(pota("FI-0001"));
+        from_pota.awards = pota("FI-0001", NOW + 60);
         assert_eq!(list.ingest(from_pota, LIMITS), SpotIngest::Merged);
 
         let mut sota = spot(SpotSource::Sota, " OH2XYZ ", 14_075.0, NOW + 90);
@@ -857,8 +859,8 @@ mod tests {
         assert_eq!(merged.frequency_khz, 14_074.9);
         assert_eq!(merged.comment, "FT8 -05 dB CQ OH2XYZ KP20");
         assert_eq!(
-            merged.award,
-            Some(pota("FI-0001")),
+            merged.awards,
+            pota("FI-0001", NOW + 60),
             "the POTA program is kept"
         );
         assert_eq!(merged.coords, Some([60.0, 25.0]));
@@ -888,14 +890,41 @@ mod tests {
         list.ingest(fresh, LIMITS);
         let mut late = spot(SpotSource::Pota, "DL1AAA", 7_025.1, NOW - 120);
         late.comment = "old".to_string();
-        late.award = Some(pota("DE-0001"));
+        late.awards = pota("DE-0001", NOW - 120);
         assert_eq!(list.ingest(late, LIMITS), SpotIngest::Merged);
         assert_eq!(list[0].received_at, NOW);
         assert_eq!(list[0].spotter, "SP2NEW");
         assert_eq!(list[0].comment, "UP 2");
-        assert_eq!(list[0].award, Some(pota("DE-0001")));
+        assert_eq!(list[0].awards, pota("DE-0001", NOW - 120));
         assert_eq!(list[0].origin.source, SpotSource::Telnet);
         assert_eq!(list[0].origin.first_seen, NOW - 120);
+    }
+
+    /// Serwis WWFF trzyma spoty godzinami: stary spot nie cofa świeższego wpisu, a w każdej
+    /// kolejności zostają referencje wszystkich programów.
+    #[test]
+    fn v160_3a_an_old_wwff_spot_adds_its_reference_and_nothing_else() {
+        let from = |source, program: AwardProgram, reference: &str, at| {
+            let mut spot = spot(source, "N0TST", 14_062.0, at);
+            spot.awards = SpotAwards::one(program, reference, at);
+            spot.comment = format!("{} {reference}", program.label());
+            spot
+        };
+        let pota = from(SpotSource::Pota, AwardProgram::Pota, "US-0001", NOW);
+        for age in [60, 3 * DEDUP_WINDOW_SECS] {
+            let wwff = from(SpotSource::Wwff, AwardProgram::Wwff, "KFF-0001", NOW - age);
+            for order in [[&pota, &wwff], [&wwff, &pota]] {
+                let mut list = SpotAggregator::new();
+                for spot in order {
+                    list.ingest(spot.clone(), LIMITS);
+                }
+                assert_eq!(list.len(), 1);
+                assert_eq!(list[0].received_at, NOW, "{age}");
+                assert_eq!(list[0].comment, "POTA US-0001");
+                let names: Vec<_> = list[0].awards.iter().map(|a| &a.reference).collect();
+                assert_eq!(names, ["US-0001", "KFF-0001"]);
+            }
+        }
     }
 
     #[test]
@@ -918,7 +947,7 @@ mod tests {
     fn a_report_after_the_window_starts_a_new_entry_without_losing_the_program() {
         let mut list = SpotAggregator::new();
         let mut first = spot(SpotSource::Pota, "N0POTA", 14_062.0, NOW);
-        first.award = Some(pota("US-0001"));
+        first.awards = pota("US-0001", NOW);
         list.ingest(first, LIMITS);
         list.ingest(spot(SpotSource::Sota, "N0POTA", 14_062.0, NOW + 60), LIMITS);
         assert_eq!(list[0].origin.reports, 2);
@@ -936,7 +965,7 @@ mod tests {
             list[0].origin.sources,
             SpotSources::only(SpotSource::Telnet)
         );
-        assert_eq!(list[0].award, Some(pota("US-0001")));
+        assert_eq!(list[0].awards, pota("US-0001", NOW));
     }
 
     #[test]
@@ -1117,7 +1146,7 @@ mod tests {
         for poll in 0..6 {
             let mut activation = spot(SpotSource::Pota, "N0POTA", 14_062.0, NOW + poll * 120);
             activation.spotter = "N0POTA".to_string();
-            activation.award = Some(pota("US-0001"));
+            activation.awards = pota("US-0001", NOW + poll * 120);
             list.ingest(activation, LIMITS);
         }
         assert_eq!(list.len(), 1);
@@ -1145,7 +1174,7 @@ mod tests {
             list[0].origin.reports, 3,
             "the same spotter from another source"
         );
-        assert_eq!(list[0].award, Some(pota("US-0001")));
+        assert_eq!(list[0].awards, pota("US-0001", NOW + 600));
     }
 
     /// Stan licznika jest ograniczony: tablica par ma stały rozmiar, każda nowa para liczy się

@@ -493,48 +493,59 @@ impl SpLogApp {
         }
     }
 
-    /// F-08: uruchamia, zatrzymuje albo przestawia poller spotów POTA/SOTA według ustawień
-    /// spotów i zwraca spoty zebrane od ostatniej klatki jako zdarzenia klastra. Sprawdzenie
-    /// jest tanie (porównanie ustawień); sieć obsługuje zadanie pollera.
+    /// F-08: uruchamia, zatrzymuje albo przestawia pobieranie spotów POTA i WWFF według ustawień
+    /// i zwraca spoty zebrane od ostatniej klatki jako zdarzenia klastra. Sprawdzenie jest tanie
+    /// (porównanie ustawień); sieć i odczyt plików obsługuje zadanie w tle.
     fn poll_award_spots(&mut self) -> Vec<ClusterEvent> {
         use crate::cluster::award_spots::{AwardSpotConfig, AwardSpotEvent, AwardSpotPoller};
         let wanted = self.config.cluster_spots.award_spot_config();
         let running = self
             .cluster
-            .award_poller
+            .awards
+            .poller
             .as_ref()
             .map(AwardSpotPoller::config);
         if running != Some(wanted).filter(AwardSpotConfig::is_enabled) {
-            // Upuszczenie starego pollera zatrzymuje jego zadanie.
-            self.cluster.award_poller = None;
-            self.cluster.award_last_error = None;
-            if wanted.is_enabled() {
-                self.cluster.award_poller = Some(AwardSpotPoller::spawn(wanted));
+            // Upuszczenie uchwytu zatrzymuje poprzednie zadanie.
+            self.cluster.awards.poller = None;
+            self.cluster.awards.errors.clear();
+            if !wanted.wwff && !self.cluster.awards.agendas.is_empty() {
+                self.cluster.awards.agendas = std::sync::Arc::default();
+            }
+            if wanted.is_enabled()
+                && let Some(fetcher) = self.feeds.fetcher()
+            {
+                let wake = self.repaint_waker();
+                self.cluster.awards.poller = Some(AwardSpotPoller::spawn(wanted, fetcher, wake));
             }
         }
-        let Some(poller) = self.cluster.award_poller.as_ref() else {
+        let Some(poller) = self.cluster.awards.poller.as_ref() else {
             return Vec::new();
         };
+        let oldest = jiff::Timestamp::now().as_second() - self.spot_limits().max_age_secs;
+        let errors = &mut self.cluster.awards.errors;
         let mut spots = Vec::new();
         for event in poller.drain() {
             match event {
                 AwardSpotEvent::Spots {
                     program,
-                    spots: batch,
+                    spots: new,
                 } => {
-                    if self
-                        .cluster
-                        .award_last_error
-                        .as_ref()
-                        .is_some_and(|(failed, _)| *failed == program)
-                    {
-                        self.cluster.award_last_error = None;
-                    }
-                    spots.extend(batch.into_iter().map(ClusterEvent::Spot));
+                    errors.retain(|(failed, _)| *failed != program);
+                    // WWFF trzyma spoty godzinami; za stare nie wchodzą na listę.
+                    let fresh = new.into_iter().filter(|spot| spot.received_at >= oldest);
+                    spots.extend(fresh.map(ClusterEvent::Spot));
+                }
+                AwardSpotEvent::Agendas(agendas) => {
+                    self.cluster.awards.agendas = std::sync::Arc::new(agendas);
+                }
+                AwardSpotEvent::Unchanged(program) => {
+                    errors.retain(|(failed, _)| *failed != program);
                 }
                 AwardSpotEvent::Failed { program, error } => {
                     log::warn!("{} spots not fetched: {error}", program.label());
-                    self.cluster.award_last_error = Some((program, error.to_string()));
+                    errors.retain(|(failed, _)| *failed != program);
+                    errors.push((program, error));
                 }
             }
         }

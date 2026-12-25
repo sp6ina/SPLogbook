@@ -225,7 +225,7 @@ impl SpLogApp {
             is_skimmer: true,
             received_at: jiff::Timestamp::now().as_second(),
             coords: None,
-            award: None,
+            awards: crate::cluster::spot_awards::SpotAwards::default(),
             origin: SpotOrigin::new(SpotSource::Wsjtx),
             rbn: None,
         };

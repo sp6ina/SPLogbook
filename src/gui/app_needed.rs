@@ -5,13 +5,15 @@
 //! migawki „needed” ([`crate::gui::state::needed`]) do potoku dziennika i odznak.
 
 use super::SpLogApp;
+use crate::cluster::spot_awards::{SpotAward, SpotRefs};
 use crate::cluster::spot_info::{self, SpotMode};
 use crate::cluster::telnet::DxSpot;
 use crate::core::contest_spot::{ContestScope, OwnStation};
 use crate::core::log_index::loader::steps;
 use crate::core::spot_need::{SpotFacts, assess, station_key};
 use crate::gui::contest_spot_view::assess_contest;
-use crate::gui::state::cluster::{BadgeBasis, CachedBadge};
+use crate::gui::spot_refs::reference_line;
+use crate::gui::state::cluster::{BadgeBasis, CachedBadge, SpotRefList};
 use crate::gui::state::needed::Touched;
 use crate::gui::state::spot_filter::{ContestFilter, SpotFilter, StatusFilter};
 use crate::gui::state::spot_mark::SpotRating;
@@ -278,5 +280,40 @@ impl SpLogApp {
         self.cluster.statuses.list = list;
         self.cluster.statuses.key = Some(key);
         self.cluster.statuses.rebuilds += 1;
+    }
+
+    /// Referencje wszystkich spotów listy, w jej kolejności, w `cluster.awards.refs`.
+    pub(crate) fn refresh_spot_refs(&mut self) {
+        let loaded = self.log.pending_steps & steps::AWARDS == 0;
+        let version = self.cluster.spots.version();
+        let key = (version, self.log_view.log_revision, loaded);
+        if self.cluster.awards.refs.key == Some(key) {
+            return;
+        }
+        let awards = loaded.then(|| self.services.awards());
+        let is_new = |award: &SpotAward| {
+            let awards = awards.as_deref();
+            awards.is_some_and(|awards| awards.is_new_reference(award.program, &award.reference))
+        };
+        let refs = |spot: &DxSpot| {
+            let refs = SpotRefs::of(spot);
+            refs.iter().map(|a| (a.clone(), is_new(a))).collect()
+        };
+        let list = self.cluster.spots.iter().map(refs).collect();
+        drop(awards);
+        self.cluster.awards.refs = SpotRefList {
+            key: Some(key),
+            list,
+        };
+    }
+
+    /// Referencje spotu do podpowiedzi, po jednej w wierszu.
+    pub(crate) fn reference_lines(&self, spot: &DxSpot) -> Vec<String> {
+        let lang = self.gui.appearance.language;
+        let refs = SpotRefs::of(spot);
+        let new: Vec<&SpotAward> = self.new_references(refs.iter()).collect();
+        refs.iter()
+            .map(|award| reference_line(award, new.contains(&award), lang))
+            .collect()
     }
 }

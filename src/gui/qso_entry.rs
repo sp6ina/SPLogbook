@@ -413,6 +413,7 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             );
             if sota_resp.changed() {
                 app.entry.sota = app.entry.sota.to_uppercase();
+                app.refresh_new_references();
             }
             field_responses.push(sota_resp.clone());
             ui.end_row();
@@ -431,6 +432,23 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 app.entry.my_refs.sota = app.entry.my_refs.sota.to_uppercase();
             }
             field_responses.push(my_sota_resp.clone());
+            ui.end_row();
+
+            ui.label(format!("🌿 {}:", tr(key::QSO_WWFF, lang)));
+            let wwff_resp = a11y::named(
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.entry.wwff)
+                        .id(egui::Id::new("qso_entry_wwff"))
+                        .desired_width(110.0)
+                        .hint_text(crate::core::awards::WWFF_REF_EXAMPLE),
+                ),
+                tr(key::QSO_WWFF, lang),
+            );
+            if wwff_resp.changed() {
+                app.entry.wwff = app.entry.wwff.to_uppercase();
+                app.refresh_new_references();
+            }
+            field_responses.push(wwff_resp.clone());
             ui.end_row();
 
             ui.label(format!("🌲 {}:", tr(key::QSO_MY_POTA, lang)));
@@ -630,7 +648,7 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                     .text(lang),
             );
 
-            if let Some(ref dist) = app.entry.active_polish_district {
+            if let Some(ref dist) = app.entry.lookup.polish_district {
                 ui.colored_label(
                     palette.success,
                     Msg::new(key::QSO_PZK_DISTRICT_LABEL)
@@ -782,6 +800,11 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 }
             }
         });
+    }
+    for award in &app.entry.lookup.new_references {
+        let line = crate::gui::spot_refs::reference_line(award, true, lang);
+        let badge = egui::RichText::new(format!("✨ {line}"));
+        ui.label(badge.color(palette.success).strong());
     }
     // Podgląd nazwy gminy PGA jeśli kod jest wpisany
     if !app.entry.pga.is_empty()

@@ -146,6 +146,9 @@ pub fn extract_sp_district(callsign: &str) -> Option<String> {
     parse_sp_call(callsign).map(|(prefix, digit)| format!("{prefix}{digit}"))
 }
 
+/// Przykład referencji WWFF do podpowiedzi w pustym polu.
+pub const WWFF_REF_EXAMPLE: &str = "SPFF-0001";
+
 /// Waliduje format referencji programu WWFF (np. SPFF-0001, OKFF-0123).
 pub fn is_valid_wwff_ref(reference: &str) -> bool {
     let trimmed = reference.trim();
@@ -1059,6 +1062,22 @@ impl AwardsEngine {
     }
     pub fn worked_wwff(&self) -> MemberView<'_> {
         Self::members(&self.wwff, None)
+    }
+    /// Czy referencji parku, szczytu albo obszaru nie ma jeszcze w dzienniku.
+    #[must_use]
+    pub fn is_new_reference(
+        &self,
+        program: crate::cluster::award_spots::AwardProgram,
+        reference: &str,
+    ) -> bool {
+        use crate::cluster::award_spots::AwardProgram;
+        let known = match program {
+            AwardProgram::Pota => &self.pota,
+            AwardProgram::Sota => &self.sota,
+            AwardProgram::Wwff => &self.wwff,
+        };
+        let reference = reference.trim().to_uppercase();
+        !reference.is_empty() && !known.contains_key(&reference)
     }
     pub fn confirmed_wwff(&self) -> MemberView<'_> {
         Self::members(&self.wwff, Some(Sponsor::Any))

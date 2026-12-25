@@ -4,17 +4,23 @@
 use super::*;
 use crate::cat::rig::{PanadapterSpot, RigCommand};
 use crate::cat::tune::{SplitRequest, TuneRequest};
+use crate::cluster::spot_awards::{SpotAward, SpotRefs};
 use crate::cluster::spot_info::{self, SplitHint};
 use crate::cluster::telnet::DxSpot;
 use crate::core::awards::{AwardsEngine, QsoAwardStatus};
 use crate::core::call_suggestions::is_pattern;
 use crate::core::geo::{calculate_bearing_deg, calculate_distance_km, locator_to_coordinates};
+use crate::core::log_index::loader::steps;
 use crate::gui::state::entry::{Autofill, CorrespondentFields};
 
 impl SpLogApp {
     /// Ustawia współrzędne spotu z bazy prefiksów — raz, przy przyjęciu spotu (F-03), zamiast
     /// w każdej klatce mapy świata.
     pub(crate) fn locate_spot(&self, spot: &mut DxSpot) {
+        // Serwis WWFF podaje położenie samego obszaru.
+        if spot.coords.is_some() {
+            return;
+        }
         spot.coords = self
             .services
             .prefix_matcher
@@ -82,7 +88,7 @@ impl SpLogApp {
                 self.entry.active_propagation = self.propagation_between(my_coords, dx_coords);
             }
 
-            self.entry.active_polish_district = AwardsEngine::get_polish_district(&clean);
+            self.entry.lookup.polish_district = AwardsEngine::get_polish_district(&clean);
 
             self.entry.active_award_status = Some(self.award_status_of(&clean, &info));
             self.entry.active_prefix_info = Some(info);
@@ -134,11 +140,7 @@ impl SpLogApp {
         callsign: &str,
         info: &crate::core::prefix::PrefixInfo,
     ) -> QsoAwardStatus {
-        let awards = self
-            .services
-            .awards_engine
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let awards = self.services.awards();
         // M-07: „nowa gmina PGA” dotyczy gminy korespondenta z formularza, nie własnej
         // gminy operatora (`station.pga_gmina`).
         let correspondent_pga = self.entry.pga.trim();
@@ -302,6 +304,10 @@ impl SpLogApp {
             // F-19: pola bez prefiksu MY_ opisują korespondenta, pola MY_* własną stację.
             "sota_ref" | "sota" => self.entry.sota = value.to_string(),
             "pota_ref" | "pota" => self.entry.pota = value.to_string(),
+            "wwff_ref" | "wwff" => {
+                self.entry.wwff = value.to_string();
+                self.refresh_new_references();
+            }
             "my_sota_ref" | "my_sota" => self.entry.my_refs.sota = value.to_string(),
             "my_pota_ref" | "my_pota" => self.entry.my_refs.pota = value.to_string(),
             "pga_ref" | "pga" => self.entry.pga = value.to_string(),
@@ -520,18 +526,38 @@ impl SpLogApp {
         }
     }
 
-    /// F-08 (tryb Hunter): referencje POTA/SOTA **korespondenta** ze spotu — z tagu API
-    /// POTA/SOTA albo z komentarza. Spot opisuje stację spotowaną, więc pola korespondenta
+    /// F-08 (tryb Hunter): referencje POTA, SOTA i WWFF **korespondenta** ze spotu — z serwisu
+    /// programu albo z komentarza. Spot opisuje stację spotowaną, więc pola korespondenta
     /// dostają jej referencje (puste, gdy spot ich nie ma — poprzednia stacja nie zostawia
     /// swojego parku). Własne referencje (`my_refs`) to kontekst aktywacji Park-to-Park /
     /// Summit-to-Summit i nigdy nie są zmieniane spotem.
     pub fn apply_spot_award_refs(&mut self, spot: &DxSpot) {
-        let (pota, sota) = crate::gui::cluster_panel::spot_award_refs(spot);
         let callsign = self.entry.callsign.trim().to_uppercase();
-        self.entry.set_spot_refs(
-            &callsign,
-            pota.unwrap_or_default(),
-            sota.unwrap_or_default(),
-        );
+        self.entry.set_spot_refs(&callsign, &SpotRefs::of(spot));
+        self.refresh_new_references();
+    }
+
+    /// Które referencje korespondenta z formularza są nowe do dyplomu.
+    pub(crate) fn refresh_new_references(&mut self) {
+        let refs = self.entry.references();
+        let refs = refs.map(|(program, reference)| SpotAward {
+            program,
+            reference: reference.to_string(),
+        });
+        self.entry.lookup.new_references = self.new_references(refs.iter()).cloned().collect();
+    }
+
+    /// Referencje, których nie ma w dzienniku; dopóki dyplomy się wczytują, żadna nie jest nowa.
+    pub(crate) fn new_references<'a>(
+        &self,
+        refs: impl Iterator<Item = &'a SpotAward>,
+    ) -> std::vec::IntoIter<&'a SpotAward> {
+        let mut new: Vec<&SpotAward> = refs.collect();
+        if new.is_empty() || self.log.pending_steps & steps::AWARDS != 0 {
+            return Vec::new().into_iter();
+        }
+        let awards = self.services.awards();
+        new.retain(|award| awards.is_new_reference(award.program, &award.reference));
+        new.into_iter()
     }
 }

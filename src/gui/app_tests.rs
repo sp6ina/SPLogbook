@@ -1476,6 +1476,7 @@ fn qso_tab_order_is_deterministic() {
         "qso_entry_iota",
         "qso_entry_state",
         "qso_entry_sota",
+        "qso_entry_wwff",
         "qso_entry_qsl_via",
         "qso_entry_comment",
     ];
@@ -6246,7 +6247,7 @@ fn s9_spot(call: &str, frequency_khz: f64, comment: &str) -> crate::cluster::tel
         is_skimmer: false,
         received_at: jiff::Timestamp::now().as_second(),
         coords: None,
-        award: None,
+        awards: crate::cluster::spot_awards::SpotAwards::default(),
         origin: crate::cluster::aggregator::SpotOrigin::new(
             crate::cluster::aggregator::SpotSource::Telnet,
         ),
@@ -6265,10 +6266,8 @@ fn f08_award_spot(
         frequency_khz,
         &format!("{} {reference} CW", program.label()),
     );
-    spot.award = Some(crate::cluster::award_spots::SpotAward {
-        program,
-        reference: reference.to_string(),
-    });
+    spot.awards =
+        crate::cluster::spot_awards::SpotAwards::one(program, reference, spot.received_at);
     spot.origin = crate::cluster::aggregator::SpotOrigin::new(program.source());
     spot
 }
@@ -6356,14 +6355,10 @@ fn f08_a_telnet_respot_keeps_the_award_tag_of_the_activation() {
     assert_eq!(app.cluster.spots.len(), 1);
     let spot = &app.cluster.spots[0];
     assert_eq!(spot.comment, "tnx park");
-    assert_eq!(
-        spot.award.as_ref().map(|a| a.reference.as_str()),
-        Some("US-0001")
-    );
-    assert_eq!(
-        crate::gui::cluster_panel::spot_award_refs(spot),
-        (Some("US-0001".to_string()), None)
-    );
+    assert_eq!(spot.awards.iter().count(), 1);
+    let refs = crate::cluster::spot_awards::SpotRefs::of(spot);
+    assert_eq!(refs.first(AwardProgram::Pota), Some("US-0001"));
+    assert_eq!(refs.first(AwardProgram::Sota), None);
 }
 
 /// F-08: poller jest domyślnie wyłączony (także dla starych konfiguracji), a odstęp nigdy
@@ -6374,7 +6369,7 @@ fn f08_award_spot_polling_is_off_by_default_and_never_faster_than_a_minute() {
     assert!(!defaults.award_spot_config().is_enabled());
     let old: crate::core::station::ClusterSpotSettings =
         serde_json::from_str(r#"{"max_age_minutes":30,"tune_sets_mode":true}"#).unwrap();
-    assert!(!old.pota_spots && !old.sota_spots);
+    assert!(!old.pota_spots && !old.sota_spots && !old.wwff_spots);
     assert_eq!(old.max_age_minutes, 30);
     let mut fast = defaults;
     fast.pota_spots = true;
@@ -6388,7 +6383,7 @@ fn f08_award_spot_polling_is_off_by_default_and_never_faster_than_a_minute() {
     // Wyłączony poller nie startuje: obsługa zdarzeń klastra niczego nie uruchamia.
     let (_dir, mut app) = s7_app();
     app.poll_cluster_events();
-    assert!(app.cluster.award_poller.is_none());
+    assert!(app.cluster.awards.poller.is_none());
 }
 
 #[tokio::test]
@@ -11294,6 +11289,7 @@ fn v150_a11y_qso_form_controls_are_named_in_pl_and_en() {
             ("qso_entry_state", key::QSO_STATE),
             ("qso_entry_sota", key::QSO_SOTA),
             ("qso_entry_my_sota", key::QSO_MY_SOTA),
+            ("qso_entry_wwff", key::QSO_WWFF),
             ("qso_entry_my_pota", key::QSO_MY_POTA),
             ("qso_entry_qsl_via", key::QSO_QSL_VIA),
             ("qso_entry_comment", key::QSO_COMMENT),
@@ -13988,7 +13984,7 @@ fn v160_spot(dx_call: &str, frequency_khz: f64, band: &str) -> crate::cluster::t
         is_skimmer: false,
         received_at: 0,
         coords: None,
-        award: None,
+        awards: crate::cluster::spot_awards::SpotAwards::default(),
         origin: crate::cluster::aggregator::SpotOrigin::default(),
         rbn: None,
     }
@@ -14168,7 +14164,7 @@ async fn v160_every_spot_source_feeds_one_deduplicated_list() {
     assert_eq!(spot.origin.source, SpotSource::Local);
     assert_eq!(spot.comment, "via plugin");
     assert_eq!(
-        spot.award.as_ref().map(|a| a.reference.as_str()),
+        spot.awards.iter().next().map(|a| a.reference.as_str()),
         Some("SP-0123"),
         "the POTA program survives the later reports"
     );
@@ -14303,7 +14299,7 @@ fn v160_a11y_wsjtx_cq_spots_checkbox_is_named_and_toggles() {
             ui,
             false,
             &mut a.config.cluster_spots,
-            None,
+            &[],
             &a.gui.shortcuts.registry,
             lang,
         );
@@ -14811,7 +14807,7 @@ fn v160_a11y_rbn_settings_are_named_and_toggle() {
             ui,
             false,
             &mut a.config.cluster_spots,
-            None,
+            &[],
             &a.gui.shortcuts.registry,
             lang,
         );
@@ -15238,3 +15234,5 @@ mod spot_alerts;
 mod spot_modes;
 #[path = "app_spot_tuning_tests.rs"]
 mod spot_tuning;
+#[path = "app_wwff_tests.rs"]
+mod wwff;

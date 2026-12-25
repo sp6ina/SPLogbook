@@ -34,6 +34,13 @@ pub struct AppServices {
 }
 
 impl AppServices {
+    /// Silnik dyplomów; blokada tylko na czas odczytu.
+    pub fn awards(&self) -> std::sync::MutexGuard<'_, AwardsEngine> {
+        self.awards_engine
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: DbHandle,

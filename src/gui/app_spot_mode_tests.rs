@@ -169,7 +169,7 @@ async fn v160_1d1_a_med_01_an_explicit_mode_wins_on_every_path() {
         send(
             &mut app,
             &node,
-            &parse_pota_spots(body.as_bytes(), now).unwrap(),
+            &parse_pota_spots(body.as_bytes(), now).unwrap().value,
         );
         check(&mut app, "POTA", mode, true);
         let WsjtxMessage::Status(mut status) = s8_status("WSJT-X", 14_080_000) else {
