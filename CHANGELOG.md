@@ -216,6 +216,16 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 - "Who hears me": reports of the last 15 minutes, 60 minutes or 24 hours, and a table of eight directions
   for each band with the number of receivers, the farthest one and the time of the last report. A chosen
   direction is highlighted on the maps.
+- **Antenna and power comparison** window (spots menu and Command Palette): the operator says what is
+  connected now, and the program compares the SNR at the same receiver before and after each switch, for
+  each band and separately for PSK Reporter and RBN. It shows the median difference, the middle half of the
+  results, the number of pairs and receivers, eight directions and a careful verdict ("too few data", "no
+  clear difference" or the better state). The state is changed by one click, from the Command Palette or
+  with a shortcut (no key by default). Collecting is off after every start and the reports stay in memory.
+  For RBN the window tells when a new report on the same frequency is possible. See
+  `docs/ANTENNA_COMPARISON.md`.
+- `MY_ANTENNA`: a switch in the same window, off by default, writes the chosen antenna to new QSOs from the
+  entry form and the contest window.
 
 ### Changed
 

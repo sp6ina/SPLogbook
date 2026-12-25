@@ -137,7 +137,7 @@ fn save_in_the_contest_window(app: &mut SpLogApp) {
     output.textures_delta.clear();
 }
 
-const SAVES: [(&str, fn(&mut SpLogApp)); 2] = [
+pub(super) const SAVES: [(&str, fn(&mut SpLogApp)); 2] = [
     ("form", save_in_the_form),
     ("contest", save_in_the_contest_window),
 ];

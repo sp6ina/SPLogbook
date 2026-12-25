@@ -713,6 +713,7 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 new_qso.my_gridsquare = Some(app.config.station.gridsquare.clone());
             }
             new_qso.freq = app.cat.qso_frequency_mhz(&app.entry.band);
+            new_qso.my_antenna = app.my_antenna();
             app.stamp_operator(&mut new_qso);
             // Parsuj wymianę, jeśli kontest ma zdefiniowane pola; w przeciwnym razie
             // zachowaj dawny tryb "sam RST" w polu `entry_rst_rcvd`.

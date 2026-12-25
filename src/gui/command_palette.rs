@@ -395,6 +395,20 @@ pub(crate) const COMMANDS: &[Command] = &[
         run: |app| app.feeds.window = true,
     },
     Command {
+        label_key: key::COMPARE_TITLE,
+        group: key::MENU_SPOTS,
+        action: None,
+        keywords: "antenna comparison compare power dipole snr rbn psk reporter my_antenna",
+        run: |app| app.hearing.compare.window = true,
+    },
+    Command {
+        label_key: key::SHORTCUTS_TOGGLE_TX_STATE,
+        group: key::MENU_SPOTS,
+        action: Some(AppAction::ToggleTxState),
+        keywords: "antenna comparison toggle switch state a b power",
+        run: |app| app.toggle_tx_state(),
+    },
+    Command {
         label_key: key::CMD_PSK_REPORTER,
         group: key::MENU_SPOTS,
         action: None,

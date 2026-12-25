@@ -3,6 +3,8 @@
 
 //! „Kto mnie słyszy” (`v1.6.0` #3, `3A`): zgłoszenia z PSK Reporter i ze skimmerów RBN.
 
+#[path = "app_antenna_compare.rs"]
+mod antenna_compare;
 #[path = "app_calendar.rs"]
 mod calendar;
 #[path = "app_data_sources.rs"]
@@ -39,11 +41,15 @@ impl SpLogApp {
             let mut set = std::mem::take(&mut self.hearing.set);
             set.retain(|heard| self.is_own_call(&heard.sender));
             self.hearing.set = set;
+            let mut history = std::mem::take(&mut self.hearing.compare.history);
+            history.retain(|heard| self.is_own_call(&heard.sender));
+            self.hearing.compare.history = history;
             self.hearing.error = None;
         }
         if self.hearing.pruned != now.unix / 60 {
             self.hearing.pruned = now.unix / 60;
             self.hearing.set.prune(now.unix);
+            self.hearing.compare.history.prune(now.unix);
         }
         let noted = self.hearing.activity.is_some_and(|activity| {
             now.mono.saturating_sub(activity.last).as_secs() < ACTIVITY_STEP_SECS
@@ -85,6 +91,7 @@ impl SpLogApp {
             QueryEvent::Reports { call, .. } if !self.is_own_call(&call) => {}
             QueryEvent::Reports { reports, .. } => {
                 self.hearing.error = None;
+                self.note_for_comparison(&reports, now);
                 self.hearing.set.extend(reports, now);
             }
             QueryEvent::Failed(error) => self.hearing.error = Some(error),
@@ -121,6 +128,7 @@ impl SpLogApp {
             source: HeardSource::Rbn,
         };
         let now = self.feeds.clock.now().unix;
+        self.note_for_comparison(std::slice::from_ref(&heard), now);
         self.hearing.set.extend([heard], now);
     }
 

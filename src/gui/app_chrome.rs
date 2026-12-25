@@ -99,6 +99,7 @@ pub(crate) fn shortcut_description_key(
         AppAction::NextWorkspacePage => key::SHORTCUTS_NEXT_PAGE,
         AppAction::PreviousNeededSpot => key::SHORTCUTS_PREVIOUS_NEEDED_SPOT,
         AppAction::NextNeededSpot => key::SHORTCUTS_NEXT_NEEDED_SPOT,
+        AppAction::ToggleTxState => key::SHORTCUTS_TOGGLE_TX_STATE,
     }
 }
 

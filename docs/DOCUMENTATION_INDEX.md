@@ -60,6 +60,7 @@ not listed in this index.
 | `docs/REFERENCE_DATA_PARITY.md` | reference-data sources and terms, user file formats, resolution layers, differential results and functional parity matrix | CURRENT |
 | `docs/ADIF_AWARD_REFERENCES.md` | role-aware SOTA/POTA reference semantics: ADIF field mapping, POTA SIG contract, conflict handling, round-trip rules | CURRENT |
 | `docs/LOTW_EQSL_CONTRACT.md` | official current contract register for ADIF 3.1.8, LoTW/TQSL 2.8.7 and eQSL.cc: exit codes, duplicate/idempotency wording, download authentication, stale-source notes | CURRENT |
+| `docs/ANTENNA_COMPARISON.md` | method, sources, statistics and limits of the antenna and power comparison | CURRENT |
 | `docs/PSK_REPORTER_CONTRACT.md` | official current contract register for PSK Reporter: queries, IPFIX reports, limits, consent and open points | CURRENT |
 
 ## 6. Radio control (Native CAT)

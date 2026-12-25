@@ -789,6 +789,9 @@ pub struct AppConfig {
     /// Widok mapy świata.
     #[serde(default)]
     pub world_map: WorldMapSettings,
+    /// Porównanie anten i mocy.
+    #[serde(default)]
+    pub antenna_compare: AntennaCompareSettings,
 
     /// Reguły i cisza alertów spotów.
     #[serde(default)]
@@ -943,6 +946,7 @@ impl std::fmt::Debug for AppConfig {
             .field("notifications", &self.notifications)
             .field("data_sources", &self.data_sources)
             .field("world_map", &self.world_map)
+            .field("antenna_compare", &self.antenna_compare)
             .field("spot_alerts", &self.spot_alerts)
             .field("status_bar", &self.status_bar)
             .field("bandmap", &self.bandmap)
@@ -985,6 +989,43 @@ pub enum MapKind {
     #[default]
     #[serde(other)]
     World,
+}
+
+/// Stan nadawania do porównania: antena i dopisek (np. moc).
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct TxState {
+    /// Trafia do `MY_ANTENNA`, gdy operator to włączy.
+    pub antenna: String,
+    pub note: String,
+}
+
+impl TxState {
+    #[must_use]
+    pub fn name(&self) -> String {
+        let name = format!("{} {}", self.antenna.trim(), self.note.trim());
+        name.trim().to_string()
+    }
+}
+
+/// Porównanie anten: stany operatora i wpisywanie `MY_ANTENNA`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct AntennaCompareSettings {
+    pub states: Vec<TxState>,
+    /// Najwięcej minut między zgłoszeniami pary.
+    pub pair_minutes: u16,
+    pub write_my_antenna: bool,
+}
+
+impl Default for AntennaCompareSettings {
+    fn default() -> Self {
+        Self {
+            states: Vec::new(),
+            pair_minutes: crate::core::antenna_compare::PAIR_MINUTES,
+            write_my_antenna: false,
+        }
+    }
 }
 
 /// Mapa świata: widok i szerokość wiązki anteny.
@@ -2203,6 +2244,7 @@ impl Default for AppConfig {
             notifications: NotificationSettings::default(),
             data_sources: DataSourceSettings::default(),
             world_map: WorldMapSettings::default(),
+            antenna_compare: AntennaCompareSettings::default(),
             spot_alerts: crate::core::spot_alert::SpotAlertSettings::default(),
             status_bar: StatusBarConfig::default(),
             bandmap: crate::core::bandmap_view::BandmapConfig::default(),

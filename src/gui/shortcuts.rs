@@ -92,6 +92,8 @@ pub enum AppAction {
     /// Skok do potrzebnej stacji na paśmie VFO (`v1.6.0` `1C.2`).
     PreviousNeededSpot,
     NextNeededSpot,
+    /// Porównanie anten: stan A ↔ B (`v1.6.0` `3B`), bez wzorcowego klawisza.
+    ToggleTxState,
 }
 
 /// Jawne konteksty fokusu interfejsu użytkownika (GUI-001).
@@ -1216,7 +1218,8 @@ impl AppAction {
             | Self::ToggleBandmap
             | Self::ToggleWorldMap
             | Self::PreviousNeededSpot
-            | Self::NextNeededSpot => HelpSection::Transceiver,
+            | Self::NextNeededSpot
+            | Self::ToggleTxState => HelpSection::Transceiver,
             Self::ContestSaveQso
             | Self::ContestWipeQso
             | Self::ContestMacro(_)

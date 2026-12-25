@@ -21,7 +21,7 @@ pub const MAX_AGE_SECS: i64 = 24 * 3600;
 /// Najwięcej zgłoszeń; ustępują najstarsze.
 pub const MAX_REPORTS: usize = 5000;
 /// Zegar zgłaszającego może się trochę spieszyć; dalszą przyszłość program odrzuca.
-const MAX_AHEAD_SECS: i64 = 600;
+pub(crate) const MAX_AHEAD_SECS: i64 = 600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum HeardSource {
@@ -291,7 +291,7 @@ pub fn rows(
         .collect()
 }
 
-fn band_order(band: &str) -> usize {
+pub(crate) fn band_order(band: &str) -> usize {
     let bands = crate::core::bandplan::AMATEUR_BANDS.iter();
     let place = bands.enumerate().find(|(_, known)| known.name == band);
     place.map_or(usize::MAX, |(index, _)| index)

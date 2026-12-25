@@ -13,7 +13,7 @@ use std::sync::LazyLock;
 
 impl AppAction {
     /// Wszystkie akcje w kolejności okna skrótów.
-    pub const ALL: [Self; 48] = [
+    pub const ALL: [Self; 49] = [
         Self::SaveQso,
         Self::NewQso,
         Self::WipeQso,
@@ -33,6 +33,7 @@ impl AppAction {
         Self::SendSpot,
         Self::NextNeededSpot,
         Self::PreviousNeededSpot,
+        Self::ToggleTxState,
         Self::ToggleCluster,
         Self::ToggleBandmap,
         Self::ToggleWorldMap,
@@ -116,6 +117,7 @@ impl AppAction {
             Self::NextWorkspacePage => "next_page",
             Self::PreviousNeededSpot => "previous_needed_spot",
             Self::NextNeededSpot => "next_needed_spot",
+            Self::ToggleTxState => "toggle_tx_state",
         }
     }
 
@@ -219,8 +221,11 @@ fn definition(action: AppAction) -> ActionDef {
         }
     }
     if scopes[0].is_empty() {
-        // Makro 7 nie ma wzorcowego klawisza, bo `F7` należy do nadawania.
-        scopes[0].push(Scope::Contest);
+        scopes[0].push(match action {
+            AppAction::ToggleTxState => Scope::Global,
+            // Makro 7 nie ma wzorcowego klawisza, bo `F7` należy do nadawania.
+            _ => Scope::Contest,
+        });
     }
     let [first, second] = &mut scopes;
     if second.is_empty() {
@@ -262,11 +267,12 @@ impl ShortcutRegistry {
             };
             let added = (0..SLOTS).filter(|&slot| def.keys[slot].is_none());
             for key in added.filter_map(|slot| map.keys(def.id)[slot].as_ref()) {
-                // Dodatkowy klawisz działa jak pierwszy wzorcowy; makro 7 jak makro 8.
-                let pattern = if def.keys[0].is_none() {
-                    AppAction::ContestMacro(7)
-                } else {
-                    action
+                // Dodatkowy klawisz działa jak pierwszy wzorcowy. Akcja bez wzorcowego klawisza
+                // ma zasady podobnej: makro 7 jak makro 8, a zmiana anteny jak skok do stacji.
+                let pattern = match action {
+                    _ if def.keys[0].is_some() => action,
+                    AppAction::ToggleTxState => AppAction::NextNeededSpot,
+                    _ => AppAction::ContestMacro(7),
                 };
                 let first = standard
                     .bindings()

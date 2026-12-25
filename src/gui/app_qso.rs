@@ -18,6 +18,7 @@ impl SpLogApp {
         if !self.config.station.gridsquare.trim().is_empty() {
             qso.my_gridsquare = Some(self.config.station.gridsquare.clone());
         }
+        qso.my_antenna = self.my_antenna();
         qso.freq = self.cat.qso_frequency_mhz(&self.entry.band);
         qso.rst_sent.clone_from(&self.entry.rst_sent);
         qso.rst_rcvd = self.received_rst();

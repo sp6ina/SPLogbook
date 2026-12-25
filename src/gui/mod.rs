@@ -3,6 +3,7 @@
 
 pub mod a11y;
 pub mod advanced_filter;
+pub mod antenna_compare_view;
 pub mod app;
 pub mod astronomy_dialog;
 pub mod awards_matrix;

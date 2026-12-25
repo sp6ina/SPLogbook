@@ -51,4 +51,5 @@ pub struct HearingState {
     /// Kierunek pod kursorem i klatka, w której tam był; po zamknięciu okna sam wygasa.
     pub hovered_sector: Option<(usize, u64)>,
     pub sending: super::psk_sending::PskSendingState,
+    pub compare: super::antenna_compare::AntennaCompareState,
 }

@@ -612,6 +612,7 @@ impl SpLogApp {
         crate::gui::spot_alert_window::render_spot_alerts_window(self, ctx);
         crate::gui::calendar_view::render_calendar_window(self, ctx);
         crate::gui::data_sources_view::render_data_sources_window(self, ctx);
+        crate::gui::antenna_compare_view::render_antenna_compare_window(self, ctx);
         render_station_ledger_window(self, ctx);
         render_welcome_wizard(self, ctx);
         render_cat_settings_window(self, ctx);
