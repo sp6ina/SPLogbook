@@ -457,6 +457,8 @@ impl SpLogApp {
             AppAction::PreviousNeededSpot => self.jump_to_needed_spot(JumpDirection::Previous),
             AppAction::NextNeededSpot => self.jump_to_needed_spot(JumpDirection::Next),
             AppAction::ToggleTxState => self.toggle_tx_state(),
+            AppAction::HaltDigitalTx => self.halt_selected_wsjtx(false),
+            AppAction::FinishDigitalTx => self.halt_selected_wsjtx(true),
             AppAction::ContestWipeQso => {
                 self.entry.callsign.clear();
                 self.entry.rst_rcvd.clear();

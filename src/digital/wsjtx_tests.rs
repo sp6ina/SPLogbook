@@ -1,0 +1,353 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Mariusz Woźniak (SP6INA)
+
+//! Stan, polecenia i łącze WSJT-X / JTDX (`v1.6.0` #4, `4A`). Ramki są złożone według opisu
+//! w źródłach obu programów (`docs/DIGITAL_MODES_CONTRACT.md`), a nie nagrane z nich.
+
+use super::*;
+use crate::digital::wsjtx_queue::{
+    CommandSender, InboxReceiver, MAX_WAITING_OTHER, commands, inbox,
+};
+use std::net::Ipv4Addr;
+
+const WAIT: Duration = Duration::from_secs(5);
+
+/// `Status` do pola `DX grid` włącznie, takie samo w obu programach.
+fn common(id: &str) -> QtWriter {
+    let mut w = QtWriter::header(1, id);
+    w.0.extend_from_slice(&14_074_000_u64.to_be_bytes());
+    for text in ["FT8", "K1ABC", "-07", "FT8"] {
+        w.utf8(text);
+    }
+    for flag in [true, false, true] {
+        w.bool(flag);
+    }
+    w.u32(1500);
+    w.u32(1200);
+    for text in ["SP6INA", "JO81", "FN42"] {
+        w.utf8(text);
+    }
+    w
+}
+
+fn wsjtx_status(id: &str, special: u8, period: u32) -> Vec<u8> {
+    let mut w = common(id);
+    w.bool(true);
+    w.utf8("A");
+    w.bool(true);
+    w.u8(special);
+    w.u32(u32::MAX);
+    w.u32(period);
+    w.utf8("Default");
+    w.utf8("K1ABC SP6INA JO81");
+    w.0
+}
+
+fn jtdx_status(tx_first: bool) -> Vec<u8> {
+    let mut w = common("JTDX");
+    w.bool(false);
+    w.utf8("");
+    w.bool(false);
+    w.bool(tx_first);
+    w.0
+}
+
+fn status(packet: &[u8]) -> WsjtxStatus {
+    match parse_packet(packet) {
+        Some(WsjtxMessage::Status(status)) => *status,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn v160_4a_wsjtx_status_is_read_to_the_end() {
+    let read = status(&wsjtx_status("WSJT-X", 7, 15));
+    assert_eq!((read.rx_df, read.tx_df), (1500, 1200));
+    assert!(read.tx_watchdog && read.fast_mode);
+    assert_eq!(read.sub_mode, "A");
+    assert_eq!(read.special, Some(SpecialOperation::Hound));
+    assert_eq!(read.tx_first, None);
+    assert_eq!((read.freq_tolerance, read.tr_period), (None, Some(15)));
+    assert_eq!(read.config_name, "Default");
+    assert_eq!(read.tx_message, "K1ABC SP6INA JO81");
+    assert_eq!(read.period(), Duration::from_secs(15));
+
+    // Nowsza wersja: nieznany rodzaj zawodów i pole, którego jeszcze nie znamy.
+    let mut newer = wsjtx_status("WSJT-X - radio2", 42, u32::MAX);
+    newer.extend_from_slice(b"more");
+    let read = status(&newer);
+    assert_eq!(read.special, Some(SpecialOperation::Other(42)));
+    assert_eq!(
+        (read.tr_period, read.period()),
+        (None, Duration::from_secs(15))
+    );
+}
+
+/// `Tx first` z JTDX stoi tam, gdzie WSJT-X podaje rodzaj zawodów.
+#[test]
+fn v160_4a_tx_first_from_jtdx_is_never_a_contest_mode() {
+    for tx_first in [false, true] {
+        let read = status(&jtdx_status(tx_first));
+        assert_eq!((read.tx_first, read.special), (Some(tx_first), None));
+        assert_eq!(read.tr_period, None);
+    }
+    // Program, którego nie znamy, kończy ramkę tym samym bajtem: nie wiadomo, co znaczy.
+    let mut unknown = common("MyProgram");
+    unknown.bool(false);
+    unknown.utf8("");
+    unknown.bool(false);
+    unknown.bool(true);
+    let read = status(&unknown.0);
+    assert_eq!((read.tx_first, read.special), (None, None));
+    let read = status(&wsjtx_status("MyProgram", 1, 15));
+    assert_eq!(read.special, Some(SpecialOperation::NaVhf));
+}
+
+/// Ucięcie ramki w dowolnym miejscu ani losowe bajty nie kończą się paniką, a pola przed
+/// ucięciem zostają prawdziwe.
+#[test]
+fn v160_4a_truncated_and_random_packets_are_safe() {
+    let full = wsjtx_status("WSJT-X", 6, 15);
+    for len in 0..full.len() {
+        if let Some(WsjtxMessage::Status(read)) = parse_packet(&full[..len]) {
+            assert!(read.dial_freq == 14_074_000 || read.dial_freq == 0, "{len}");
+            assert!(read.special.is_none_or(|s| s == SpecialOperation::Fox));
+        }
+    }
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut random = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for _ in 0..20_000 {
+        let mut packet = full.clone();
+        packet[11] = (random() % 16) as u8;
+        for _ in 0..4 {
+            let at = 12 + (random() as usize) % (packet.len() - 12);
+            packet[at] = random() as u8;
+        }
+        packet.truncate(12 + (random() as usize) % (packet.len() - 12));
+        let _ = parse_packet(&packet);
+    }
+}
+
+#[test]
+fn v160_4a_markers_after_the_message_are_not_its_part() {
+    let grid = |message: &str| {
+        let decode = decode("X", message);
+        decode.grid().map(str::to_string)
+    };
+    assert_eq!(grid("CQ K1ABC FN42 ? a1").as_deref(), Some("FN42"));
+    assert_eq!(grid("CQ K1ABC FN42 q35").as_deref(), Some("FN42"));
+    assert_eq!(grid("SP6INA K1ABC RR73 a2"), None);
+    assert_eq!(grid("? a1"), None);
+}
+
+#[test]
+fn v160_4a_halt_and_replay_match_the_program_layout() {
+    let mut halt = QtWriter::header(8, "JTDX");
+    halt.bool(true);
+    assert_eq!(encode_halt_tx("JTDX", true), halt.0);
+    assert_eq!(encode_halt_tx("JTDX", false).last(), Some(&0));
+    assert_eq!(encode_replay("JTDX"), QtWriter::header(7, "JTDX").0);
+    // Nazwa z adresem istnieje tylko w SPLogbook; program dostaje własny identyfikator.
+    let label = "JTDX @ 127.0.0.1:50000";
+    assert_eq!(encode_replay(label), encode_replay("JTDX"));
+    assert_eq!(wire_id("Me @ home"), "Me @ home");
+}
+
+#[test]
+fn v160_4a_the_same_id_from_two_programs_gets_two_names() {
+    let start = Instant::now();
+    let (first, second): (SocketAddr, SocketAddr) = (
+        "127.0.0.1:50001".parse().unwrap(),
+        "127.0.0.1:50002".parse().unwrap(),
+    );
+    let mut peers = PeerTable::default();
+    assert_eq!(peers.label("WSJT-X", first, start), "WSJT-X");
+    let other = peers.label("WSJT-X", second, start);
+    assert_eq!(other, "WSJT-X @ 127.0.0.1:50002");
+    assert_eq!(peers.label("WSJT-X", first, start), "WSJT-X");
+    assert_eq!(peers.get("WSJT-X"), Some(first));
+    assert_eq!(peers.get(&other), Some(second));
+    // Ten sam program słyszany przez pętlę zwrotną i kartę sieciową.
+    let lan: SocketAddr = "192.168.1.5:50001".parse().unwrap();
+    assert_eq!(peers.label("WSJT-X", lan, start), "WSJT-X");
+    assert_eq!(peers.get("WSJT-X"), Some(first));
+    // Program uruchomiony ponownie po ciszy wraca do zwykłej nazwy.
+    let later = start + Duration::from_secs(61);
+    let third: SocketAddr = "127.0.0.1:50003".parse().unwrap();
+    assert_eq!(peers.label("WSJT-X", third, later), "WSJT-X");
+    assert_eq!(peers.get("WSJT-X"), Some(third));
+}
+
+fn decode(id: &str, message: &str) -> WsjtxDecode {
+    WsjtxDecode {
+        id: id.to_string(),
+        is_new: true,
+        time_ms: 45_015_000,
+        snr: -12,
+        delta_time: 0.2,
+        delta_freq: 1234,
+        mode: "~".to_string(),
+        message: message.to_string(),
+        low_confidence: false,
+        off_air: false,
+    }
+}
+
+struct Link {
+    addr: SocketAddr,
+    inbox: InboxReceiver,
+    out: CommandSender,
+    task: tokio::task::JoinHandle<()>,
+}
+
+async fn link() -> Link {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let (tx, inbox) = inbox();
+    let (out, out_rx) = commands();
+    let task = tokio::spawn(run_link(socket, tx, out_rx, || {}));
+    Link {
+        addr,
+        inbox,
+        out,
+        task,
+    }
+}
+
+impl Link {
+    async fn next(&mut self) -> WsjtxMessage {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                if let Some(message) = self.inbox.try_recv() {
+                    return message;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+}
+
+/// Atrapa programu na losowym porcie pętli zwrotnej.
+struct Program(UdpSocket);
+
+impl Program {
+    async fn new(link: &Link) -> Self {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        socket.connect(link.addr).await.unwrap();
+        Self(socket)
+    }
+
+    async fn send(&self, packet: &[u8]) {
+        self.0.send(packet).await.unwrap();
+    }
+
+    async fn next(&self) -> Vec<u8> {
+        let mut buf = [0u8; 1024];
+        let len = tokio::time::timeout(WAIT, self.0.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        buf[..len].to_vec()
+    }
+
+    async fn silent(&self) -> bool {
+        let mut buf = [0u8; 1024];
+        tokio::time::timeout(Duration::from_millis(150), self.0.recv(&mut buf))
+            .await
+            .is_err()
+    }
+}
+
+/// Dwie instancje o tym samym identyfikatorze: każda raz dostaje `Replay`, a zatrzymanie
+/// trafia tylko do wskazanej. Setki pakietów od programów nie wywołują niczego więcej.
+#[tokio::test]
+async fn v160_4a_commands_reach_only_the_chosen_program_and_replay_is_asked_once() {
+    let mut link = link().await;
+    let (a, b) = (Program::new(&link).await, Program::new(&link).await);
+    a.send(&wsjtx_status("WSJT-X", 0, 15)).await;
+    assert_eq!(a.next().await, encode_replay("WSJT-X"));
+    assert_eq!(link.next().await.client_id(), "WSJT-X");
+    b.send(&wsjtx_status("WSJT-X", 0, 15)).await;
+    assert_eq!(b.next().await, encode_replay("WSJT-X"));
+    let second = link.next().await.client_id().to_string();
+    assert!(second.starts_with("WSJT-X @ 127.0.0.1:"), "{second}");
+    for _ in 0..300 {
+        a.send(&wsjtx_status("WSJT-X", 0, 15)).await;
+        let _ = link.next().await;
+        b.send(&QtWriter::header(0, "WSJT-X").0).await;
+        let _ = link.next().await;
+    }
+    assert!(a.silent().await && b.silent().await, "nothing is sent");
+
+    let halt = encode_halt_tx(&second, false);
+    assert!(link.out.send(WsjtxOutgoing {
+        client_id: second,
+        packet: halt.clone(),
+    }));
+    assert_eq!(b.next().await, halt);
+    assert_eq!(wsjtx_id(&halt), "WSJT-X");
+    assert!(a.silent().await);
+
+    // Program zamknięty i uruchomiony ponownie jest pytany jeszcze raz.
+    a.send(&QtWriter::header(6, "WSJT-X").0).await;
+    assert!(matches!(link.next().await, WsjtxMessage::Close { .. }));
+    a.send(&wsjtx_status("WSJT-X", 0, 15)).await;
+    assert_eq!(a.next().await, encode_replay("WSJT-X"));
+    drop(link.out);
+    tokio::time::timeout(WAIT, link.task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+fn wsjtx_id(packet: &[u8]) -> String {
+    let mut rdr = Cursor::new(&packet[12..]);
+    read_utf8_string(&mut rdr).unwrap()
+}
+
+/// Gdy program długo nie czyta pakietów, zatrzymanie nadal wychodzi, a żadna łączność nie ginie.
+#[tokio::test]
+async fn v160_4a_a_full_inbox_delays_qsos_but_never_the_halt() {
+    let mut link = link().await;
+    let program = Program::new(&link).await;
+    let logged = |number: usize| {
+        let record = format!(
+            "<CALL:{}>K{number:05}A<BAND:3>20m<MODE:3>FT8<QSO_DATE:8>20261225<TIME_ON:6>120000<EOR>",
+            7
+        );
+        let mut w = QtWriter::header(12, "WSJT-X");
+        w.utf8(&record);
+        w.0
+    };
+    let total = MAX_WAITING_OTHER + 20;
+    for number in 0..total {
+        program.send(&logged(number)).await;
+        if number == 0 {
+            assert_eq!(program.next().await, encode_replay("WSJT-X"));
+        }
+        // Atrapa nie zalewa bufora gniazda; bada kolejkę programu, a nie systemu.
+        if number % 50 == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let halt = encode_halt_tx("WSJT-X", false);
+    assert!(link.out.send(WsjtxOutgoing {
+        client_id: "WSJT-X".to_string(),
+        packet: halt.clone(),
+    }));
+    assert_eq!(program.next().await, halt);
+    for number in 0..total {
+        let WsjtxMessage::QsoLogged { qso, .. } = link.next().await else {
+            panic!("{number}");
+        };
+        assert_eq!(qso.callsign, format!("K{number:05}A"));
+    }
+}

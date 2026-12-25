@@ -12,7 +12,8 @@ use std::io::{Cursor, Read};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+
+use super::wsjtx_queue::{CommandReceiver, InboxError, InboxSender};
 
 const WSJTX_MAGIC: u32 = 0xadbc_cbda;
 /// Schemat 2 (Qt 5.2) rozumie każda wersja WSJT-X od 1.5 oraz JTDX.
@@ -103,10 +104,66 @@ fn read_utf8_string(rdr: &mut Cursor<&[u8]>) -> Option<String> {
     read_qt_string(rdr).ok().flatten()
 }
 
+/// Program po drugiej stronie, rozpoznany po identyfikatorze (`WSJT-X`, `WSJT-X - radio2`,
+/// `JTDX`). Od niego zależy znaczenie końca ramki `Status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WsjtxProgram {
+    Wsjtx,
+    Jtdx,
+    Unknown,
+}
+
+impl WsjtxProgram {
+    pub fn of(id: &str) -> Self {
+        let id = id.trim().to_ascii_uppercase();
+        if id.starts_with("JTDX") {
+            Self::Jtdx
+        } else if id.starts_with("WSJT-X") {
+            Self::Wsjtx
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
+/// „Special operating activity” z WSJT-X. JTDX nie wysyła tego pola.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecialOperation {
+    None,
+    NaVhf,
+    EuVhf,
+    FieldDay,
+    RttyRoundup,
+    WwDigi,
+    Fox,
+    Hound,
+    ArrlDigi,
+    /// Wartość z nowszej wersji.
+    Other(u8),
+}
+
+impl SpecialOperation {
+    const fn of(value: u8) -> Self {
+        match value {
+            0 => Self::None,
+            1 => Self::NaVhf,
+            2 => Self::EuVhf,
+            3 => Self::FieldDay,
+            4 => Self::RttyRoundup,
+            5 => Self::WwDigi,
+            6 => Self::Fox,
+            7 => Self::Hound,
+            8 => Self::ArrlDigi,
+            other => Self::Other(other),
+        }
+    }
+}
+
 /// Stan instancji WSJT-X (typ 1). Pola dopisane w nowszych wersjach mają wartości
-/// domyślne, gdy krótsza ramka ich nie zawiera.
+/// domyślne albo `None`, gdy krótsza ramka ich nie zawiera.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WsjtxStatus {
+    /// Identyfikator instancji nadany przez [`PeerTable::label`].
     pub id: String,
     pub dial_freq: u64,
     pub mode: String,
@@ -119,6 +176,21 @@ pub struct WsjtxStatus {
     pub de_call: String,
     pub de_grid: String,
     pub dx_grid: String,
+    pub rx_df: u32,
+    pub tx_df: u32,
+    /// Nadawanie zatrzymał zegar bezpieczeństwa programu.
+    pub tx_watchdog: bool,
+    pub sub_mode: String,
+    pub fast_mode: bool,
+    /// `None`: nieznane (JTDX, krótka ramka albo nieznany program).
+    pub special: Option<SpecialOperation>,
+    /// Tylko JTDX: nadaje w pierwszym okresie.
+    pub tx_first: Option<bool>,
+    pub freq_tolerance: Option<u32>,
+    /// Okres T/R w sekundach.
+    pub tr_period: Option<u32>,
+    pub config_name: String,
+    pub tx_message: String,
 }
 
 impl WsjtxStatus {
@@ -135,12 +207,49 @@ impl WsjtxStatus {
         status.tx_enabled = read_bool(rdr).unwrap_or(false);
         status.transmitting = read_bool(rdr).unwrap_or(false);
         status.decoding = read_bool(rdr).unwrap_or(false);
-        let _rx_df = read_u32_be(rdr);
-        let _tx_df = read_u32_be(rdr);
+        status.rx_df = read_u32_be(rdr).unwrap_or(0);
+        status.tx_df = read_u32_be(rdr).unwrap_or(0);
         status.de_call = read_utf8_string(rdr).unwrap_or_default();
         status.de_grid = read_utf8_string(rdr).unwrap_or_default();
         status.dx_grid = read_utf8_string(rdr).unwrap_or_default();
+        status.tx_watchdog = read_bool(rdr).unwrap_or(false);
+        status.sub_mode = read_utf8_string(rdr).unwrap_or_default();
+        status.fast_mode = read_bool(rdr).unwrap_or(false);
+        // Następny bajt znaczy co innego w JTDX (`Tx first`) i w WSJT-X (rodzaj zawodów).
+        // Program nieznany, który kończy ramkę na tym bajcie, nie mówi, co miał na myśli.
+        let left = rdr
+            .get_ref()
+            .len()
+            .saturating_sub(usize::try_from(rdr.position()).unwrap_or(usize::MAX));
+        match WsjtxProgram::of(&status.id) {
+            WsjtxProgram::Jtdx => {
+                status.tx_first = read_bool(rdr);
+                return status;
+            }
+            WsjtxProgram::Unknown if left < 9 => return status,
+            WsjtxProgram::Wsjtx | WsjtxProgram::Unknown => {}
+        }
+        // Największa wartość `quint32` znaczy „nie dotyczy”.
+        let applicable = |value: Option<u32>| value.filter(|&v| v != u32::MAX);
+        status.special = read_u8(rdr).map(SpecialOperation::of);
+        status.freq_tolerance = applicable(read_u32_be(rdr));
+        status.tr_period = applicable(read_u32_be(rdr)).filter(|&s| s > 0);
+        status.config_name = read_utf8_string(rdr).unwrap_or_default();
+        status.tx_message = read_utf8_string(rdr).unwrap_or_default();
         status
+    }
+
+    /// Długość okresu nadawania i odbioru: z programu albo znana dla emisji.
+    pub fn period(&self) -> Duration {
+        self.tr_period.map_or_else(
+            || match self.mode.trim().to_ascii_uppercase().as_str() {
+                "FT4" => Duration::from_millis(7_500),
+                "FT2" => Duration::from_millis(3_750),
+                "FT8" | "MSK144" => Duration::from_secs(15),
+                _ => Duration::from_secs(60),
+            },
+            |seconds| Duration::from_secs(u64::from(seconds.min(3_600))),
+        )
     }
 }
 
@@ -217,9 +326,20 @@ impl WsjtxDecode {
         self.message.split_whitespace().nth(1).and_then(clean_call)
     }
 
-    /// Lokator w komunikacie (ostatni token w formacie Maidenhead 4-znakowym).
+    /// Lokator w komunikacie (ostatni token w formacie Maidenhead 4-znakowym). Znaczniki
+    /// niepewnego dekodu za nim (`?`, `a1`, `q35`) nie są częścią komunikatu.
     pub fn grid(&self) -> Option<&str> {
-        let last = self.message.split_whitespace().last()?;
+        let marker = |word: &&str| {
+            *word == "?"
+                || (word.len() <= 3
+                    && word.starts_with(['a', 'q'])
+                    && word.bytes().skip(1).all(|b| b.is_ascii_digit()))
+        };
+        let last = self
+            .message
+            .split_whitespace()
+            .rev()
+            .find(|word| !marker(word))?;
         let b = last.as_bytes();
         (b.len() == 4
             && b[0].is_ascii_uppercase()
@@ -276,6 +396,17 @@ impl WsjtxMessage {
             | Self::QsoLogged { id, .. } => id,
             Self::Status(status) => &status.id,
             Self::Decode(decode) => &decode.id,
+        }
+    }
+
+    fn set_client_id(&mut self, label: String) {
+        match self {
+            Self::Heartbeat { id }
+            | Self::Clear { id }
+            | Self::Close { id }
+            | Self::QsoLogged { id, .. } => *id = label,
+            Self::Status(status) => status.id = label,
+            Self::Decode(decode) => decode.id = label,
         }
     }
 }
@@ -418,13 +549,10 @@ pub fn parse_packet(data: &[u8]) -> Option<WsjtxMessage> {
         12 => {
             // Logged ADIF (WSJT-X 2.0+)
             let adif_text = read_utf8_string(&mut rdr)?;
-            crate::core::adif::AdifEngine::parse_reader(Cursor::new(adif_text))
-                .into_iter()
-                .next()
-                .map(|qso| WsjtxMessage::QsoLogged {
-                    id,
-                    qso: Box::new(qso),
-                })
+            super::program_adif::qso_from_record(&adif_text).map(|qso| WsjtxMessage::QsoLogged {
+                id,
+                qso: Box::new(qso),
+            })
         }
         _ => None,
     }
@@ -485,7 +613,7 @@ impl QtWriter {
         w.u32(WSJTX_MAGIC);
         w.u32(WSJTX_SCHEMA);
         w.u32(packet_type);
-        w.utf8(id);
+        w.utf8(wire_id(id));
         w
     }
 
@@ -547,6 +675,19 @@ pub fn encode_reply(decode: &WsjtxDecode, modifiers: u8) -> Vec<u8> {
     w.bool(decode.low_confidence);
     w.u8(modifiers);
     w.0
+}
+
+/// HaltTx (typ 8). `after_message == false` zatrzymuje nadawanie od razu i wyłącza Tx, a `true`
+/// tylko wyłącza „Enable Tx”, więc trwające nadawanie dobiega końca.
+pub fn encode_halt_tx(id: &str, after_message: bool) -> Vec<u8> {
+    let mut w = QtWriter::header(8, id);
+    w.bool(after_message);
+    w.0
+}
+
+/// Replay (typ 7): prośba o ponowne przysłanie dekodów z okna (z `New = false`). Nic nie nadaje.
+pub fn encode_replay(id: &str) -> Vec<u8> {
+    QtWriter::header(7, id).0
 }
 
 /// HighlightCallsign (typ 13): kolory znaku w oknie Band Activity. Brak obu kolorów
@@ -737,6 +878,35 @@ pub struct WsjtxOutgoing {
     pub packet: Vec<u8>,
 }
 
+impl WsjtxOutgoing {
+    /// Czy to `HaltTx`: ma pierwszeństwo i osobne miejsce w kolejce.
+    pub fn is_halt(&self) -> bool {
+        self.packet_type() == Some(8)
+    }
+
+    /// Czy to `Reply`, po którym program zaczyna nadawać.
+    pub fn is_reply(&self) -> bool {
+        self.packet_type() == Some(4)
+    }
+
+    /// Rodzaj pakietu z nagłówka.
+    pub fn packet_type(&self) -> Option<u32> {
+        let bytes = self.packet.get(8..12)?;
+        Some(u32::from_be_bytes(bytes.try_into().ok()?))
+    }
+}
+
+/// Oddziela identyfikator od adresu w nazwie drugiej instancji o tym samym identyfikatorze.
+const ADDRESS_MARK: &str = " @ ";
+
+/// Identyfikator, którym przedstawia się program: nazwa instancji bez dopisanego adresu.
+pub fn wire_id(label: &str) -> &str {
+    match label.rsplit_once(ADDRESS_MARK) {
+        Some((id, address)) if address.parse::<SocketAddr>().is_ok() => id,
+        _ => label,
+    }
+}
+
 /// Maksymalna liczba zapamiętanych instancji WSJT-X w tabeli peerów UDP (ochrona przed nieograniczonym wzrostem).
 pub const MAX_PEERS: usize = 64;
 
@@ -747,6 +917,38 @@ pub struct PeerTable {
 }
 
 impl PeerTable {
+    /// Po takiej ciszy instancję uważamy za zamkniętą (`Heartbeat` przychodzi co 15 s).
+    const ALIVE: Duration = Duration::from_secs(60);
+
+    /// Nazwa instancji dla pakietu z `addr`. Zwykle to jej identyfikator. Druga działająca
+    /// instancja o tym samym identyfikatorze dostaje nazwę z adresem, żeby polecenie nigdy nie
+    /// poszło do niewłaściwej.
+    pub fn label(&mut self, id: &str, addr: SocketAddr, now: Instant) -> String {
+        // Ten sam pakiet wysłany naraz przez pętlę zwrotną i kartę sieciową to jeden program.
+        if let Some((known, heard)) = self.entries.get_mut(id)
+            && known.port() == addr.port()
+            && (known.ip().is_loopback() || addr.ip().is_loopback())
+        {
+            *heard = now;
+            return id.to_string();
+        }
+        let with_address = format!("{id}{ADDRESS_MARK}{addr}");
+        let taken = self.entries.get(id).is_some_and(|(known, heard)| {
+            *known != addr && now.saturating_duration_since(*heard) < Self::ALIVE
+        });
+        let label = if taken || self.entries.contains_key(&with_address) {
+            with_address
+        } else {
+            id.to_string()
+        };
+        self.insert(label.clone(), addr, now);
+        label
+    }
+
+    pub fn remove(&mut self, client_id: &str) {
+        self.entries.remove(client_id);
+    }
+
     pub fn insert(&mut self, client_id: String, addr: SocketAddr, now: Instant) {
         if !self.entries.contains_key(&client_id)
             && self.entries.len() >= MAX_PEERS
@@ -775,18 +977,41 @@ impl PeerTable {
 }
 
 /// Odbiera pakiety WSJT-X i wysyła polecenia na adres, z którego przyszedł ostatni pakiet
-/// danej instancji. Kończy się, gdy konsument zamknie kanał odbiorczy albo nadawczy.
+/// danej instancji. Po pierwszym pakiecie instancji raz prosi ją o dekody z jej okna (Replay).
+/// `wake` budzi program po każdym pakiecie. Kończy się, gdy program zamknie którąś kolejkę.
 pub async fn run_link(
     socket: UdpSocket,
-    sender: mpsc::Sender<WsjtxMessage>,
-    mut outgoing: mpsc::UnboundedReceiver<WsjtxOutgoing>,
+    inbox: InboxSender,
+    mut outgoing: CommandReceiver,
+    wake: impl Fn() + Send,
 ) {
+    /// Przerwa, zanim program zrobi miejsce na pakiet, którego nie wolno zgubić.
+    const RETRY: Duration = Duration::from_millis(20);
     let mut buf = vec![0u8; 8192];
     let mut peers = PeerTable::default();
     let mut dedup = LoggedDedup::default();
+    let mut replayed = std::collections::HashSet::new();
+    let mut waiting: Option<WsjtxMessage> = None;
     loop {
+        if let Some(message) = waiting.take() {
+            match inbox.send(message) {
+                Ok(()) => wake(),
+                Err(InboxError::Full(message)) => waiting = Some(message),
+                Err(InboxError::Closed(_)) => break,
+            }
+        }
         tokio::select! {
-            received = socket.recv_from(&mut buf) => {
+            // `HaltTx` nie czeka na odbiór.
+            biased;
+            packet = outgoing.recv() => {
+                let Some(packet) = packet else { break };
+                match peers.get(&packet.client_id) {
+                    Some(addr) => send_packet(&socket, &packet.packet, addr).await,
+                    None => log::debug!("WSJT-X: no address for client {}", packet.client_id),
+                }
+            }
+            () = tokio::time::sleep(RETRY), if waiting.is_some() => {}
+            received = socket.recv_from(&mut buf), if waiting.is_none() => {
                 let (len, from) = match received {
                     Ok(v) => v,
                     Err(e) => {
@@ -796,36 +1021,46 @@ pub async fn run_link(
                         continue;
                     }
                 };
-                let Some(msg) = parse_packet(&buf[..len]) else {
+                let Some(mut msg) = parse_packet(&buf[..len]) else {
                     continue;
                 };
                 let now = Instant::now();
-                peers.insert(msg.client_id().to_string(), from, now);
-                if dedup.is_repeat(&msg, now) {
-                    continue;
+                let label = peers.label(msg.client_id(), from, now);
+                if matches!(msg, WsjtxMessage::Close { .. }) {
+                    peers.remove(&label);
+                    replayed.remove(&label);
+                } else if replayed.len() < MAX_PEERS && replayed.insert(label.clone()) {
+                    send_packet(&socket, &encode_replay(&label), from).await;
                 }
-                if sender.send(msg).await.is_err() {
-                    break;
-                }
-            }
-            packet = outgoing.recv() => {
-                let Some(packet) = packet else { break };
-                match peers.get(&packet.client_id) {
-                    Some(addr) => {
-                        if let Err(e) = socket.send_to(&packet.packet, addr).await {
-                            log::warn!("WSJT-X: cannot send to {addr}: {e}");
-                        }
-                    }
-                    None => log::debug!("WSJT-X: no address for client {}", packet.client_id),
+                msg.set_client_id(label);
+                if !dedup.is_repeat(&msg, now) {
+                    waiting = Some(msg);
                 }
             }
+        }
+        if inbox.is_closed() {
+            break;
         }
     }
 }
 
+/// Wysyła polecenie tylko pod adres jednej instancji, nigdy do grupy multicast.
+async fn send_packet(socket: &UdpSocket, packet: &[u8], addr: SocketAddr) {
+    if addr.ip().is_multicast() {
+        log::warn!("WSJT-X: command to a multicast address refused");
+    } else if let Err(e) = socket.send_to(packet, addr).await {
+        log::warn!("WSJT-X: cannot send to {addr}: {e}");
+    }
+}
+
+#[cfg(test)]
+#[path = "wsjtx_tests.rs"]
+mod v160_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::digital::wsjtx_queue::{commands, inbox};
 
     fn header(packet_type: u32, id: &str) -> QtWriter {
         QtWriter::header(packet_type, id)
@@ -1140,28 +1375,37 @@ mod tests {
     async fn link_forwards_decodes_and_replies_to_the_sending_instance() {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let link_addr = socket.local_addr().unwrap();
-        let (tx, mut rx) = mpsc::channel(8);
-        let (out_tx, out_rx) = mpsc::unbounded_channel();
-        let link = tokio::spawn(run_link(socket, tx, out_rx));
+        let (tx, mut rx) = inbox();
+        let (out_tx, out_rx) = commands();
+        let link = tokio::spawn(run_link(socket, tx, out_rx, || {}));
 
         let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let cq = decode("CQ K1ABC FN42");
         peer.send_to(&decode_packet(&cq), link_addr).await.unwrap();
-        let received = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        let mut buf = [0u8; 512];
+        // Pierwszy pakiet instancji: prośba o dekody z jej okna.
+        let (len, _) = tokio::time::timeout(Duration::from_secs(5), peer.recv_from(&mut buf))
             .await
+            .unwrap()
             .unwrap();
-        let Some(WsjtxMessage::Decode(received)) = received else {
+        assert_eq!(&buf[..len], encode_replay("WSJT-X").as_slice());
+        let received = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(message) = rx.try_recv() {
+                    break message;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+        let WsjtxMessage::Decode(received) = received.await.unwrap() else {
             panic!("expected Decode");
         };
         assert_eq!(received, cq);
 
-        out_tx
-            .send(WsjtxOutgoing {
-                client_id: "WSJT-X".into(),
-                packet: encode_reply(&received, 0),
-            })
-            .unwrap();
-        let mut buf = [0u8; 512];
+        assert!(out_tx.send(WsjtxOutgoing {
+            client_id: "WSJT-X".into(),
+            packet: encode_reply(&received, 0),
+        }));
         let (len, from) = tokio::time::timeout(Duration::from_secs(5), peer.recv_from(&mut buf))
             .await
             .unwrap()

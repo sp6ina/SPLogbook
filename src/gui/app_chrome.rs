@@ -100,6 +100,8 @@ pub(crate) fn shortcut_description_key(
         AppAction::PreviousNeededSpot => key::SHORTCUTS_PREVIOUS_NEEDED_SPOT,
         AppAction::NextNeededSpot => key::SHORTCUTS_NEXT_NEEDED_SPOT,
         AppAction::ToggleTxState => key::SHORTCUTS_TOGGLE_TX_STATE,
+        AppAction::HaltDigitalTx => key::SHORTCUTS_HALT_DIGITAL_TX,
+        AppAction::FinishDigitalTx => key::SHORTCUTS_FINISH_DIGITAL_TX,
     }
 }
 

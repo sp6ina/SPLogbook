@@ -94,6 +94,10 @@ pub enum AppAction {
     NextNeededSpot,
     /// Porównanie anten: stan A ↔ B (`v1.6.0` `3B`), bez wzorcowego klawisza.
     ToggleTxState,
+    /// Zatrzymanie nadawania w WSJT-X / JTDX od razu (`v1.6.0` `4A`), bez wzorcowego klawisza.
+    HaltDigitalTx,
+    /// Wyłączenie nadawania w WSJT-X / JTDX po trwającym komunikacie.
+    FinishDigitalTx,
 }
 
 /// Jawne konteksty fokusu interfejsu użytkownika (GUI-001).
@@ -1219,7 +1223,9 @@ impl AppAction {
             | Self::ToggleWorldMap
             | Self::PreviousNeededSpot
             | Self::NextNeededSpot
-            | Self::ToggleTxState => HelpSection::Transceiver,
+            | Self::ToggleTxState
+            | Self::HaltDigitalTx
+            | Self::FinishDigitalTx => HelpSection::Transceiver,
             Self::ContestSaveQso
             | Self::ContestWipeQso
             | Self::ContestMacro(_)

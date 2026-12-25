@@ -5797,14 +5797,14 @@ use crate::digital::wsjtx::{
 fn s8_app() -> (
     tempfile::TempDir,
     Box<SpLogApp>,
-    tokio::sync::mpsc::UnboundedReceiver<WsjtxOutgoing>,
+    crate::digital::wsjtx_queue::CommandReceiver,
 ) {
     let (dir, mut app) = s7_app();
     app.config.station.callsign = "SP6INA".to_string();
     // Dziennik jest wczytany; pierwsza klatka przelicza oceny, jeszcze bez dekodów.
     assert!(app.settle_log(SETTLE) && app.settle_needed(SETTLE));
     app.poll_wsjtx();
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, rx) = crate::digital::wsjtx_queue::commands();
     app.digital.wsjtx.out = Some(tx);
     (dir, app, rx)
 }
@@ -5840,7 +5840,7 @@ fn s8_feed(app: &mut SpLogApp, messages: Vec<WsjtxMessage>) {
     app.poll_wsjtx();
 }
 
-fn s8_sent(rx: &mut tokio::sync::mpsc::UnboundedReceiver<WsjtxOutgoing>) -> Vec<WsjtxOutgoing> {
+fn s8_sent(rx: &mut crate::digital::wsjtx_queue::CommandReceiver) -> Vec<WsjtxOutgoing> {
     let mut sent = Vec::new();
     while let Ok(packet) = rx.try_recv() {
         sent.push(packet);
@@ -6029,12 +6029,13 @@ async fn s8_reply_goes_back_to_the_instance_that_decoded_the_cq() {
             WsjtxMessage::Decode(s8_decode("JTDX", "SP9ABC SP3XYZ R-05")),
         ],
     );
-    app.reply_to_wsjtx_decode(0);
+    let numbers: Vec<u64> = app.digital.wsjtx.decodes.iter().map(|r| r.number).collect();
+    app.reply_to_wsjtx_decode(numbers[0]);
     assert!(
         s8_sent(&mut rx).is_empty(),
         "only CQ/QRZ decodes are answered"
     );
-    app.reply_to_wsjtx_decode(1);
+    app.reply_to_wsjtx_decode(numbers[1]);
     assert_eq!(
         s8_sent(&mut rx),
         vec![WsjtxOutgoing {

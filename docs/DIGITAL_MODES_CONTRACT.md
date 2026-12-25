@@ -63,3 +63,70 @@ A field missing in `params` is taken from the ADIF record when the record is abo
 The older names `QSO_DATE`, `TIME_ON`, `RST_SENT`, `RST_RCVD` and `SNR`, which earlier versions of
 SPLogbook read, are still accepted. Without any time the moment of receipt is used, because the
 message is sent at the moment of saving.
+
+---
+
+## 2. WSJT-X and JTDX
+
+Sources: WSJT-X 2.7.0
+([`NetworkMessage.hpp`](https://sources.debian.org/data/main/w/wsjtx/2.7.0+repack-1/Network/NetworkMessage.hpp),
+[`MessageClient.cpp`](https://sources.debian.org/data/main/w/wsjtx/2.7.0+repack-1/Network/MessageClient.cpp),
+[`mainwindow.cpp`](https://sources.debian.org/data/main/w/wsjtx/2.7.0+repack-1/widgets/mainwindow.cpp),
+[`Configuration.ui`](https://sources.debian.org/data/main/w/wsjtx/2.7.0+repack-1/Configuration.ui)) and JTDX 2.2.159
+([`NetworkMessage.hpp`](https://sources.debian.org/data/main/j/jtdx/2.2.159+improved-3/NetworkMessage.hpp),
+[`MessageClient.cpp`](https://sources.debian.org/data/main/j/jtdx/2.2.159+improved-3/MessageClient.cpp),
+[`mainwindow.cpp`](https://sources.debian.org/data/main/j/jtdx/2.2.159+improved-3/mainwindow.cpp),
+[`mainwindow.ui`](https://sources.debian.org/data/main/j/jtdx/2.2.159+improved-3/mainwindow.ui)).
+
+### 2.1 `Status` (type 1)
+
+The fields up to the DX grid are the same in both programs. The rest differs:
+
+| Order after the DX grid | WSJT-X | JTDX |
+|---|---|---|
+| 1 | Tx watchdog (bool) | Tx watchdog (bool) |
+| 2 | sub-mode (utf8) | sub-mode (utf8) |
+| 3 | fast mode (bool) | fast mode (bool) |
+| 4 | **special operation** (quint8: 0 none, 1 NA VHF, 2 EU VHF, 3 Field Day, 4 RTTY RU, 5 WW DIGI, 6 Fox, 7 Hound, 8 ARRL Digi) | **Tx first** (bool) |
+| 5–8 | frequency tolerance and T/R period (quint32, `0xffffffff` = not applicable), configuration name, Tx message (utf8) | — |
+
+The fourth field has the same place and the same size, so the program is recognised by its identifier
+(`WSJT-X…`, `JTDX…`). `Tx first` is never read as a contest mode. A program with another identifier
+that ends the packet at this byte leaves both values unknown; a longer packet is read as WSJT-X.
+A shorter packet leaves the missing fields unknown, extra bytes at the end are skipped.
+
+### 2.2 Commands sent by SPLogbook
+
+| Type | Command | When it is sent | Can it start a transmission |
+|---|---|---|---|
+| 4 | **Reply** | one click on "Reply" = one packet | **yes** |
+| 7 | Replay | once, after the first packet of an instance | no |
+| 8 | HaltTx | button, Command Palette, shortcut | no, it stops one |
+| 13 | HighlightCallsign | marks in Band Activity | no |
+
+* WSJT-X ignores **every** incoming command, HaltTx and Replay included, unless `Accept UDP requests`
+  is on (Settings → Reporting). JTDX has the same option for HaltTx and Reply, and also the menu
+  `Accept UDP Reply messages` with three levels: CQ/QRZ, also 73/RR73, any message.
+* Reply works only when the exact line is still in the Band Activity window. It sets the station; the
+  transmission is switched on only with `Double-click on call sets Tx enable` (Settings → General).
+* There is no confirmation. SPLogbook follows the next `Status` packets of the same instance:
+  accepted (the station is set and Tx is enabled), transmitting, station set without transmitting
+  (after 1.5 s), no reaction (after 4 s). The last two say what to check.
+* HaltTx with `false` stops at once, with `true` it only switches Enable Tx off, so the current message
+  ends. SPLogbook warns when Tx is still enabled after 4 s.
+* A command goes only to the exact address of one instance, never to a multicast group. Two running
+  programs with the same identifier are two instances; the second one is shown with its address.
+* A Reply is refused, with the reason, while SPLogbook transmits or does not know the state of the
+  transmitter. HaltTx never depends on any setting or state.
+
+### 2.3 Queues
+
+| Queue | Limit | When it is full |
+|---|---|---|
+| received decodes | 2000 | the oldest decode is lost |
+| other received packets | 1000 | a newer state replaces an unread older one of the same instance; if that is not enough, receiving waits. A logged QSO and Close are never lost |
+| commands | 2000 | the command is refused and the operator is told |
+| HaltTx | 256, separate | goes before every other command and removes a waiting Reply to the same instance |
+
+Decodes sent again after Replay have `New = false`. They only fill the list: no alert, no spot, no
+plugin hook.

@@ -15,6 +15,12 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 
 ### Added
 
+- WSJT-X / JTDX: "Stop transmitting" and "Finish and switch off" for every connected program, also in
+  the Command Palette and as shortcuts without a default key. They work at any time, and the program
+  warns when the transmission is still enabled after 4 seconds.
+- WSJT-X / JTDX: the window shows the state of every connected program: Tx enabled, transmitting,
+  stopped by the Tx watchdog, Fox, Hound and contest modes. After connecting, the list fills with the
+  decodes already present in the program.
 - Spot settings: a switch that shows WSJT-X / JTDX CQ decodes in the cluster spot list and
   the band map (off by default; switching it off removes the spots that came only from
   WSJT-X).
@@ -311,6 +317,16 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 - JS8Call: a message from JS8Call no longer changes the mode of the entry. The form follows JS8Call only
   when it changes its frequency, never while a QSO is being typed, and a reading from the radio goes
   first.
+- WSJT-X / JTDX: a click on "Reply" could answer another station. When a new decode arrived between
+  pressing and releasing the button, the program sent the reply to the station that had just moved
+  under the pointer. The button now belongs to the decode, and the list stands still while you point
+  at it.
+- WSJT-X / JTDX: two running programs no longer change the band, the mode and the frequency of the
+  entry in turns. The form follows a program only when that program changes its band, mode or
+  frequency, never while you type a callsign, and a real reading from the radio goes first.
+- WSJT-X / JTDX: after "Reply" the window says what the program really did: accepted, transmitting,
+  station set but not transmitting, or no reaction, and what to check in its settings. Before, it said
+  "sent" even when WSJT-X ignored the command.
 - World map: without the locator of the station the map drew the station, the path, the beam and the
   day or night from a made-up place. Now it shows none of them and leads to the station settings.
 - World map: the antenna beam is drawn along the surface of the Earth, like the path. Before, it was

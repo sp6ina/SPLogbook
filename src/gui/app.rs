@@ -779,7 +779,7 @@ mod app_solar;
 mod app_spot_alerts;
 pub(crate) use app_spot_alerts::record_mark;
 #[path = "app_wsjtx.rs"]
-mod app_wsjtx;
+pub(crate) mod app_wsjtx;
 
 #[path = "app_chrome.rs"]
 pub(crate) mod app_chrome;

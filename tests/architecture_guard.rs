@@ -2431,3 +2431,63 @@ fn v160_3a_views_of_online_data_do_not_read_or_parse() {
         }
     }
 }
+
+// =============================================================================================
+// `4A`: polecenia, po których inny program nadaje
+// =============================================================================================
+
+/// `(nazwa funkcji, plik, jedyna funkcja, która wolno ją wywołać)`. Każde ogniwo prowadzi od
+/// pakietu do kliknięcia albo klawisza operatora; alert, reguła, wtyczka, REST API i odbiór
+/// pakietów nie są na tej liście.
+const TRANSMIT_CALLS: &[(&str, &str, &str)] = &[
+    ("encode_reply", "src/gui/app_wsjtx.rs", "send_wsjtx_reply"),
+    (
+        "send_wsjtx_reply",
+        "src/gui/app_wsjtx.rs",
+        "reply_to_wsjtx_decode",
+    ),
+    (
+        "reply_to_wsjtx_decode",
+        "src/gui/wsjtx_window.rs",
+        "render_wsjtx_body",
+    ),
+];
+
+/// Miejsca wywołania funkcji `name` (bez jej definicji): `plik::funkcja`.
+fn call_sites(name: &str, path: &str, code: &str) -> Vec<String> {
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    code.match_indices(name)
+        .filter(|(at, _)| {
+            let after = &code[at + name.len()..];
+            !code[..*at].chars().last().is_some_and(is_ident)
+                && !after.chars().next().is_some_and(is_ident)
+                && !code[..*at].trim_end().ends_with("fn")
+        })
+        .map(|(at, _)| {
+            let function = enclosing_fn(code, at).unwrap_or_default();
+            format!("{path}::{function}")
+        })
+        .collect()
+}
+
+#[test]
+fn v160_4a_transmit_commands_have_one_call_site() {
+    let sources = production_sources();
+    for (name, path, function) in TRANSMIT_CALLS {
+        let sites: Vec<String> = sources
+            .iter()
+            .flat_map(|source| call_sites(name, &source.path, &source.code))
+            .collect();
+        assert_eq!(sites, [format!("{path}::{function}")], "{name}");
+    }
+}
+
+#[test]
+fn v160_4a_the_transmit_guard_sees_aliases_and_ignores_definitions() {
+    let code = "pub fn encode_reply() {}\nfn my_encode_reply() {}\nfn alert() { let f = \
+                wsjtx::encode_reply; f(); }\nfn b() { encode_reply_x(); encode_reply (1); }";
+    assert_eq!(
+        call_sites("encode_reply", "x.rs", code),
+        ["x.rs::alert", "x.rs::b"]
+    );
+}

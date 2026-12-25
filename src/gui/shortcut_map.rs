@@ -6,14 +6,16 @@
 
 use crate::core::i18n::{Language, key, tr};
 use crate::core::shortcuts::{ActionDef, KeyCombo, Keymap, Keys, SLOTS, Scope};
-use crate::gui::shortcuts::{AppAction, ShortcutBinding, ShortcutContext, ShortcutRegistry};
+use crate::gui::shortcuts::{
+    AppAction, ConflictPolicy, ModalPolicy, ShortcutBinding, ShortcutContext, ShortcutRegistry,
+};
 use eframe::egui::{Key, KeyboardShortcut, Modifiers};
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
 impl AppAction {
     /// Wszystkie akcje w kolejności okna skrótów.
-    pub const ALL: [Self; 49] = [
+    pub const ALL: [Self; 51] = [
         Self::SaveQso,
         Self::NewQso,
         Self::WipeQso,
@@ -34,6 +36,8 @@ impl AppAction {
         Self::NextNeededSpot,
         Self::PreviousNeededSpot,
         Self::ToggleTxState,
+        Self::HaltDigitalTx,
+        Self::FinishDigitalTx,
         Self::ToggleCluster,
         Self::ToggleBandmap,
         Self::ToggleWorldMap,
@@ -118,6 +122,8 @@ impl AppAction {
             Self::PreviousNeededSpot => "previous_needed_spot",
             Self::NextNeededSpot => "next_needed_spot",
             Self::ToggleTxState => "toggle_tx_state",
+            Self::HaltDigitalTx => "halt_digital_tx",
+            Self::FinishDigitalTx => "finish_digital_tx",
         }
     }
 
@@ -222,7 +228,9 @@ fn definition(action: AppAction) -> ActionDef {
     }
     if scopes[0].is_empty() {
         scopes[0].push(match action {
-            AppAction::ToggleTxState => Scope::Global,
+            AppAction::ToggleTxState | AppAction::HaltDigitalTx | AppAction::FinishDigitalTx => {
+                Scope::Global
+            }
             // Makro 7 nie ma wzorcowego klawisza, bo `F7` należy do nadawania.
             _ => Scope::Contest,
         });
@@ -271,7 +279,9 @@ impl ShortcutRegistry {
                 // ma zasady podobnej: makro 7 jak makro 8, a zmiana anteny jak skok do stacji.
                 let pattern = match action {
                     _ if def.keys[0].is_some() => action,
-                    AppAction::ToggleTxState => AppAction::NextNeededSpot,
+                    AppAction::ToggleTxState
+                    | AppAction::HaltDigitalTx
+                    | AppAction::FinishDigitalTx => AppAction::NextNeededSpot,
                     _ => AppAction::ContestMacro(7),
                 };
                 let first = standard
@@ -293,12 +303,21 @@ impl ShortcutRegistry {
         let Some(shortcut) = shortcut_of(key) else {
             return;
         };
-        self.register(ShortcutBinding {
+        let mut binding = ShortcutBinding {
             action,
             shortcut,
             label: Cow::Owned(key.to_string()),
             ..pattern.clone()
-        });
+        };
+        // Zatrzymanie nadawania działa także podczas pisania i przy otwartym oknie.
+        if matches!(
+            action,
+            AppAction::HaltDigitalTx | AppAction::FinishDigitalTx
+        ) {
+            binding.conflict_policy = ConflictPolicy::AllowInTextEditing;
+            binding.modal_policy = ModalPolicy::Allow;
+        }
+        self.register(binding);
     }
 
     /// Bieżący skrót akcji albo „brak skrótu”.

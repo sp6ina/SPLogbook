@@ -10,9 +10,9 @@ use crate::core::i18n::{Language, Msg, key, tr};
 use crate::core::qso::QsoRecord;
 use crate::digital::js8call::{Js8CallState, Js8Problem};
 use crate::digital::program_tuning::ProgramTuning;
-use crate::digital::wsjtx::{
-    WsjtxDecode, WsjtxMark, WsjtxMessage, WsjtxOutgoing, WsjtxSettings, WsjtxStatus,
-};
+use crate::digital::wsjtx::{WsjtxDecode, WsjtxMark, WsjtxSettings, WsjtxStatus};
+use crate::digital::wsjtx_effect::{HaltWatch, ReplyWatch};
+use crate::digital::wsjtx_queue::{CommandSender, InboxReceiver, InboxSender, inbox};
 
 /// Nazwa JS8Call w [`ProgramTuning`]; identyfikatory WSJT-X / JTDX nie zawierają `\0`.
 pub const JS8CALL_SOURCE: &str = "JS8Call\0";
@@ -23,6 +23,9 @@ pub const MAX_WSJTX_DECODES: usize = 300;
 /// Dekod z oceną stacji nadawcy w chwili odbioru.
 #[derive(Debug, Clone)]
 pub struct WsjtxDecodeRow {
+    /// Numer dekodu, nadany przy odbiorze. Kliknięcie wskazuje dekod po nim, nigdy po miejscu
+    /// na liście, które zmienia się z każdym nowym dekodem.
+    pub number: u64,
     pub decode: WsjtxDecode,
     /// Znak nadawcy (wielkie litery), jeśli komunikat go zawiera.
     pub call: Option<String>,
@@ -36,11 +39,23 @@ pub struct WsjtxDecodeRow {
 #[derive(Debug, Default)]
 pub struct WsjtxLinkState {
     /// Kanał poleceń do zadania sieciowego; `None`, gdy nasłuch jest wyłączony.
-    pub out: Option<tokio::sync::mpsc::UnboundedSender<WsjtxOutgoing>>,
+    pub out: Option<CommandSender>,
     pub link: Option<tokio::task::JoinHandle<()>>,
     /// Ostatni stan każdej instancji po identyfikatorze.
     pub clients: BTreeMap<String, WsjtxStatus>,
     pub decodes: VecDeque<WsjtxDecodeRow>,
+    /// Numer następnego dekodu.
+    pub next_number: u64,
+    /// Instancja wybrana dla poleceń zatrzymania z palety i skrótu; `None` to wszystkie.
+    pub selected: Option<String>,
+    /// Ostatnia odpowiedź i jej skutek.
+    pub reply: Option<ReplyWatch>,
+    /// Zatrzymania nadawania, których skutku jeszcze nie znamy.
+    pub halts: Vec<HaltWatch>,
+    /// Lista pokazana, gdy operator ją wskazuje: stoi, a nowe dekody czekają.
+    pub held: Option<Vec<WsjtxDecodeRow>>,
+    /// Miejsce listy na ekranie w poprzedniej klatce.
+    pub area: Option<eframe::egui::Rect>,
     /// Wyróżnienia wysłane do WSJT-X: (instancja, znak) → rodzaj.
     pub marks: HashMap<(String, String), WsjtxMark>,
     /// Oceny i wyróżnienia trzeba przeliczyć.
@@ -63,8 +78,8 @@ impl WsjtxLinkState {
 
 /// Runtime channels and UI state for digital mode integrations.
 pub struct DigitalModesState {
-    pub wsjtx_tx: mpsc::Sender<WsjtxMessage>,
-    pub wsjtx_rx: mpsc::Receiver<WsjtxMessage>,
+    pub wsjtx_tx: InboxSender,
+    pub wsjtx_rx: InboxReceiver,
     pub wsjtx_packets_count: u64,
     pub wsjtx_last_call: Option<String>,
     pub wsjtx: WsjtxLinkState,
@@ -90,7 +105,7 @@ impl Default for DigitalModesState {
 
 impl DigitalModesState {
     pub fn new() -> Self {
-        let (wsjtx_tx, wsjtx_rx) = mpsc::channel();
+        let (wsjtx_tx, wsjtx_rx) = inbox();
         Self {
             wsjtx_tx,
             wsjtx_rx,
