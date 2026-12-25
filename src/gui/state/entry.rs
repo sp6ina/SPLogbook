@@ -50,6 +50,8 @@ pub struct EntryLookupState {
     pub last_saved: Option<(String, Option<u64>)>,
     /// Skutek ostatniego polecenia z pola znaku, dla czytnika ekranu.
     pub command_done: String,
+    /// Lokator wpisany z klawiatury; lokator z callbooka, spotu ani wtyczki tu nie trafia.
+    pub typed_locator: String,
     pub polish_district: Option<PolishDistrictInfo>,
     /// Referencje korespondenta z formularza, których nie ma jeszcze w dzienniku.
     pub new_references: Vec<SpotAward>,
@@ -259,12 +261,25 @@ impl QsoEntryState {
         }
     }
 
+    /// Operator zmienił pole lokatora.
+    pub fn note_typed_locator(&mut self) {
+        self.lookup.typed_locator.clone_from(&self.grid);
+    }
+
+    /// Lokator korespondenta, jeżeli w polu jest to, co wpisał operator.
+    #[must_use]
+    pub fn typed_locator(&self) -> Option<&str> {
+        let typed = self.lookup.typed_locator.as_str();
+        (!typed.is_empty() && typed == self.grid).then_some(typed)
+    }
+
     /// Po zmianie znaku usuwa dane poprzedniej stacji wpisane przez program.
     /// Pole zmienione przez operatora zostaje.
     pub fn forget_autofill_of_other_call(&mut self, callsign: &str) {
         if self.lookup.autofilled.callsign == callsign {
             return;
         }
+        self.lookup.typed_locator.clear();
         let old = std::mem::take(&mut self.lookup.autofilled).values;
         for (field, filled) in [
             (&mut self.name, old.name),

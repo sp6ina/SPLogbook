@@ -26,6 +26,7 @@ impl SpLogApp {
         self.refresh_satellite_tracking();
         self.poll_space_weather();
         self.poll_hearing();
+        self.poll_psk_sending();
         self.poll_background_notices();
         self.poll_backup_results();
         self.poll_cw_keyer();

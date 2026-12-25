@@ -303,6 +303,7 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         );
         if loc_resp.changed() {
             app.entry.grid = app.entry.grid.to_uppercase();
+            app.entry.note_typed_locator();
             app.recalculate_distance_from_grid();
         }
         field_responses.push(loc_resp.clone());

@@ -15224,6 +15224,8 @@ mod log_grid;
 mod palette;
 #[path = "app_profiles_tests.rs"]
 mod profiles;
+#[path = "app_psk_send_tests.rs"]
+mod psk_send;
 #[path = "app_shortcuts_tests.rs"]
 mod shortcut_settings;
 #[path = "app_solar_tests.rs"]

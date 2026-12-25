@@ -352,6 +352,7 @@ fn render_hud_body(app: &mut SpLogApp, ui: &mut egui::Ui, exit_compact: &mut boo
             );
             if grid_edit.changed() {
                 app.entry.grid = app.entry.grid.to_uppercase();
+                app.entry.note_typed_locator();
                 app.recalculate_distance_from_grid();
             }
             fields.push(grid_edit);

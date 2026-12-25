@@ -15,7 +15,7 @@ pub mod fetch;
 pub mod gate;
 
 pub use fetch::{FEED_TIMEOUT_SECS, FeedFetcher, FeedOutcome, FeedRequest};
-pub use gate::{FeedGate, FeedSpec, FeedStatus, Permit};
+pub use gate::{FeedGate, FeedSpec, FeedStatus, Permit, Refusal};
 
 use crate::core::i18n::{Msg, key};
 use serde::{Deserialize, Serialize};

@@ -28,6 +28,7 @@ pub mod palette;
 pub mod paths;
 pub mod plugins_ui;
 pub mod profiles;
+pub mod psk_sending;
 pub mod runtime;
 pub mod satellite;
 pub mod services;

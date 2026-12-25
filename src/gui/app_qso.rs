@@ -328,8 +328,10 @@ impl SpLogApp {
             }
         }
 
-        // 5. PSK Reporter: program jeszcze niczego nie wysyła.
-        let _ = effects.psk_report;
+        // 5. PSK Reporter: tylko za zgodą operatora (psk_report)
+        if effects.psk_report {
+            self.report_qso_to_psk(qso, outcome.origin);
+        }
 
         // 6. Rozgłaszanie w sieci lokalnej Multi-Op LAN (broadcast_lan)
         if effects.broadcast_lan

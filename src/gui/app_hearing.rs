@@ -3,6 +3,9 @@
 
 //! „Kto mnie słyszy” (`v1.6.0` #3, `3A`): zgłoszenia z PSK Reporter i ze skimmerów RBN.
 
+#[path = "app_psk_send.rs"]
+mod sending;
+
 use super::SpLogApp;
 use crate::cloud::psk_reporter::{
     Activity, PSK_QUERY, PSK_QUERY_URL, PskQuery, QueryEvent, Wanted, query_call,

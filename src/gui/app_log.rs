@@ -444,6 +444,7 @@ impl SpLogApp {
         let mut scp_calls = Vec::new();
         for delta in pending {
             self.cluster.needed.push(&delta);
+            self.withdraw_psk_reports(&delta);
             self.cluster.contest.session.push(&delta);
             if !delta.touches(&journal) {
                 continue;

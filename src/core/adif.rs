@@ -902,6 +902,12 @@ impl AdifEngine {
         writeln!(writer, "<EOR>")
     }
 
+    /// Podstawowa emisja ADIF (`MODE`), np. `SSB` dla `USB` i `PSK` dla `PSK31`.
+    #[must_use]
+    pub fn base_mode(mode: &str, submode: Option<&str>) -> String {
+        Self::canonical_export_mode(mode, submode).0
+    }
+
     /// Zwraca uporządkowaną listę pól ADIF rekordu QSO jako pary `(nazwa, wartość)`.
     /// Kanoniczna para `(MODE, SUBMODE)` do eksportu wg ADIF 3.1.8.
     ///

@@ -31,4 +31,5 @@ pub struct HearingState {
     /// Widok, dla którego wybrano [`Self::picked`]; `None` = wybierz od nowa.
     pub picked_for: Option<HeardView>,
     pub picked: Vec<usize>,
+    pub sending: super::psk_sending::PskSendingState,
 }

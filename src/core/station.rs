@@ -980,6 +980,20 @@ pub struct DataSourceSettings {
     /// Pytanie PSK Reporter o to, kto słyszy stację: w zapytaniu jest znak operatora, więc
     /// domyślnie wyłączone.
     pub psk_reception: bool,
+    /// Zgłaszanie własnych QSO do PSK Reporter.
+    pub psk_send: PskSendSettings,
+}
+
+/// Zgoda na wysyłanie QSO do PSK Reporter; bez niej nic nie wychodzi.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct PskSendSettings {
+    pub enabled: bool,
+    /// Lokator stacji z sześcioma znakami zamiast czterech.
+    pub fine_locator: bool,
+    /// RTTY i PSK osobno: te emisje może już zgłaszać program dekodujący.
+    pub rtty: bool,
+    pub psk: bool,
 }
 
 impl Default for DataSourceSettings {
@@ -987,6 +1001,7 @@ impl Default for DataSourceSettings {
         Self {
             noaa: true,
             psk_reception: false,
+            psk_send: PskSendSettings::default(),
         }
     }
 }
