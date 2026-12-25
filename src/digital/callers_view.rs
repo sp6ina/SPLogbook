@@ -98,6 +98,8 @@ pub struct CallerFilter {
 pub enum HiddenBy {
     /// Operator ukrył tę stację.
     Operator,
+    /// Inny kwadrat niż wybrany na mapie.
+    Square,
     Program,
     Band,
     Continent,

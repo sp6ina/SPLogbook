@@ -17,6 +17,7 @@ use crate::gui::map_data;
 use crate::gui::map_layers::{
     self, BeamPlane, MapSurface, NightPlane, Pointer, RoutePlane, SectorPlane,
 };
+use crate::gui::map_squares;
 use crate::gui::map_view::MapView;
 use crate::gui::spot_status::legend;
 use crate::gui::state::world_map::{MapBaseKey, QsoMarker};
@@ -486,10 +487,15 @@ pub fn render_world_map_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
             app.open_map_card_from_keyboard();
         }
 
+        let (view, clip) = (&scene.view, scene.canvas);
+        let square = map_squares::draw(app, &painter, view, clip, &palette, scene.pointer);
         if app.config.world_map.heard {
             draw_heard(app, &painter, &scene, &response);
         }
         let spot = draw_spots(app, &painter, &scene, &response);
+        if let Some(square) = square.as_ref().filter(|_| spot.is_none()) {
+            map_squares::tip(app, &response, square);
+        }
         draw_markers(app, &painter, &scene);
         let advice = crate::gui::call_advice_view::marks(app, ui.ctx());
         draw_advice(&advice, &painter, &scene);
@@ -516,6 +522,8 @@ pub fn render_world_map_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 let spot = app.cluster.spots[index].clone();
                 app.cluster.advice.selected = Some(spot.dx_call.clone());
                 app.tune_to_cluster_spot(&spot);
+            } else if square.is_some_and(|square| map_squares::show_stations(app, &square)) {
+                // Lista stacji pokazuje teraz ten kwadrat.
             } else if let Some(at) = scene.pointer.and_then(|pos| scene.view.point_at(pos)) {
                 app.open_map_card(at, false);
             }
@@ -780,6 +788,8 @@ fn toolbar(
             if app.config.world_map.heard {
                 hearing_view::map_controls(app, ui);
             }
+            ui.separator();
+            map_squares::controls(app, ui);
             ui.separator();
             let spots = tr(key::MAP_SPOTS_ON_MAP, lang);
             ui.label(
@@ -1248,6 +1258,7 @@ fn summary(app: &SpLogApp, advice: &[AdviceMark], scene: &Scene) -> String {
             calls.join(", ")
         ));
     }
+    parts.extend(map_squares::summary(app));
     parts.push(tr(key::MAP_CARD_HINT, lang).to_string());
     parts.retain(|part| !part.is_empty());
     parts.join(". ")

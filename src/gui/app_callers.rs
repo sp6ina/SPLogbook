@@ -59,6 +59,10 @@ impl SpLogApp {
         };
         let row = &list.rows()[added.index];
         self.digital.wsjtx.queue.list.observe(row);
+        if let Some(grid) = &row.grid {
+            let squares = &mut self.digital.wsjtx.squares;
+            squares.add(grid, &row.band, &row.call, row.last.snr, at);
+        }
         let info = self.caller_info(added.index);
         self.digital.wsjtx.callers.list.rows_mut()[added.index].info = info;
     }
@@ -186,12 +190,13 @@ impl SpLogApp {
             hearing: self.hearing.set.version(),
             minute: now.div_euclid(60),
             settings: self.config.callers.clone(),
+            square: state.square.clone(),
         };
         let current = state.key.as_ref() == Some(&key);
         let same_settings = state
             .key
             .as_ref()
-            .is_some_and(|shown| shown.settings == key.settings);
+            .is_some_and(|shown| shown.settings == key.settings && shown.square == key.square);
         let state = &mut self.digital.wsjtx.callers;
         state.held = held;
         state.waiting = held && !current && same_settings;
@@ -228,6 +233,14 @@ impl SpLogApp {
             };
             let hidden = if settings.is_hidden(&row.call, now) {
                 Some(HiddenBy::Operator)
+            } else if state.square.as_ref().is_some_and(|(square, band)| {
+                let grid = row.grid.as_deref().unwrap_or_default();
+                !(grid.len() >= square.len()
+                    && grid.is_char_boundary(square.len())
+                    && grid[..square.len()].eq_ignore_ascii_case(square)
+                    && row.band.eq_ignore_ascii_case(band))
+            }) {
+                Some(HiddenBy::Square)
             } else {
                 settings.filter.hides(&facts)
             };

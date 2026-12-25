@@ -1000,6 +1000,20 @@ pub enum MapKind {
     World,
 }
 
+/// Warstwa kwadratów lokatora na mapie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SquareLayer {
+    /// Kwadraty słyszane teraz.
+    Heard,
+    /// Kwadraty zrobione i potwierdzone na paśmie, a słyszane i niezrobione z osobnym znakiem.
+    Worked,
+    /// Wyłączona; także warstwa nieznana w tej wersji programu.
+    #[default]
+    #[serde(other)]
+    Off,
+}
+
 /// Stan nadawania do porównania: antena i dopisek (np. moc).
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -1071,19 +1085,27 @@ impl Default for CallAdviceSettings {
 }
 
 /// Mapa świata: widok i szerokość wiązki anteny.
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct WorldMapSettings {
     pub view: MapKind,
     pub beamwidth_deg: f32,
     /// Warstwa „Kto mnie słyszy”.
     pub heard: bool,
+    /// Kwadraty lokatora z WSJT-X / JTDX i z dziennika.
+    pub squares: SquareLayer,
+    /// Z ilu ostatnich minut są słyszane kwadraty; `0` od startu programu.
+    pub squares_minutes: u32,
+    /// Pasmo warstwy kwadratów; puste to pasmo wpisu.
+    pub squares_band: String,
 }
 
 impl WorldMapSettings {
     /// Dozwolone szerokości wiązki w stopniach.
     pub const BEAM_WIDTHS: std::ops::RangeInclusive<f32> = 5.0..=180.0;
     const BEAM_WIDTH: f32 = 50.0;
+    /// Okna czasu słyszanych kwadratów w minutach; `0` od startu programu.
+    pub const SQUARES_MINUTES: [u32; 3] = [15, 60, 0];
 
     /// Szerokość wiązki do rysowania, także gdy plik ustawień ma liczbę spoza zakresu.
     #[must_use]
@@ -1102,6 +1124,9 @@ impl Default for WorldMapSettings {
             view: MapKind::World,
             beamwidth_deg: Self::BEAM_WIDTH,
             heard: false,
+            squares: SquareLayer::Off,
+            squares_minutes: 60,
+            squares_band: String::new(),
         }
     }
 }

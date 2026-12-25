@@ -5,6 +5,7 @@ pub mod call_queue;
 pub mod callers;
 pub mod callers_view;
 pub mod fldigi;
+pub mod heard_squares;
 pub mod js8_protocol;
 pub mod js8call;
 pub mod n1mm;

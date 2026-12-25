@@ -64,6 +64,7 @@ fn column_name(column: CallerColumn, lang: Language) -> &'static str {
 fn filter_name(by: HiddenBy, lang: Language) -> &'static str {
     let name = match by {
         HiddenBy::Operator => key::CALLERS_HIDDEN_BY_YOU,
+        HiddenBy::Square => key::MAP_SQUARES,
         HiddenBy::Program => key::CALLERS_COL_PROGRAM,
         HiddenBy::Band => key::QSO_BAND,
         HiddenBy::Continent => key::GEO_CONTINENT,
@@ -310,6 +311,19 @@ pub(crate) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
         if on && missing {
             ui.colored_label(palette.warning, text);
         }
+    }
+    if let Some((square, band)) = app.digital.wsjtx.callers.square.clone() {
+        ui.horizontal(|ui| {
+            let text = Msg::new(key::CALLERS_ONLY_SQUARE).arg("square", square);
+            let text = text.arg("band", band).text(lang);
+            ui.colored_label(palette.warning, text);
+            if ui
+                .small_button(tr(key::CALLERS_ALL_SQUARES, lang))
+                .clicked()
+            {
+                app.digital.wsjtx.callers.square = None;
+            }
+        });
     }
     egui::CollapsingHeader::new(tr(key::CALLERS_SETTINGS, lang))
         .id_salt("callers_settings")

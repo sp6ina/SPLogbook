@@ -42,6 +42,7 @@ pub mod logbook_table;
 pub mod map_card;
 pub mod map_data;
 pub mod map_layers;
+pub mod map_squares;
 pub mod map_view;
 pub mod marketplace;
 pub mod menu;

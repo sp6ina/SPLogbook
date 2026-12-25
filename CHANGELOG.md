@@ -26,6 +26,10 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   latest CQ once; "Call next" shows the callsign before the click. During a running contact a second
   click is needed. The program suggests needed stations but never adds or calls one by itself. A logged
   QSO takes the station off the list, and the list is empty after a restart.
+- World map and azimuthal map: a "Grid squares" layer. It shows the squares heard by WSJT-X / JTDX in
+  the last 15 or 60 minutes or since the start, stronger for more stations, or the squares worked and
+  confirmed on a chosen band with a separate mark for those heard now and not worked. Pointing at a
+  square lists its stations; a click limits the station list to it. Off by default.
 - eQSL AG: the list of stations with Authenticity Guaranteed is downloaded together with the other
   reference files, only on a click. It is shown and filtered in the station list, the cluster, the band
   map and the contest window, and can be a condition of a spot alert rule.

@@ -15241,6 +15241,8 @@ mod large_delete;
 mod log_grid;
 #[path = "app_map_tests.rs"]
 mod map;
+#[path = "app_map_squares_tests.rs"]
+mod map_squares;
 #[path = "app_palette_tests.rs"]
 mod palette;
 #[path = "app_profiles_tests.rs"]

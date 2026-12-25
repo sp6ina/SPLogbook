@@ -95,6 +95,7 @@ pub struct ViewKey {
     pub hearing: u64,
     pub minute: i64,
     pub settings: CallerSettings,
+    pub square: Option<(String, String)>,
 }
 
 #[derive(Debug, Default)]
@@ -105,6 +106,8 @@ pub struct CallersState {
     /// Kiedy ostatnio usuwano stacje, które ucichły.
     pub pruned: i64,
     pub key: Option<ViewKey>,
+    /// Kwadrat (`JO81`) albo pole (`JO`) i pasmo wybrane na mapie; do końca pracy programu.
+    pub square: Option<(String, String)>,
     /// Pokazywane stacje, już po filtrach i w kolejności.
     pub shown: Vec<CallerRow>,
     pub hidden: BTreeMap<HiddenBy, usize>,

@@ -154,3 +154,11 @@ plugin hook.
   and palette commands work only while the list is on the screen, so the callsign has been shown.
 * When the instance transmits, has Tx enabled with a callsign in `DX call`, or that station is calling the
   operator, the first click only asks. Fox has its own queue in WSJT-X, so the list is read-only there.
+
+### 2.6 Grid squares on the maps
+
+* Only locators received in messages count. A callsign prefix never makes a square and `RR73` is not one.
+* A square keeps the stations heard in the chosen time; the numbers are limited and the oldest leave
+  first. The shapes are rebuilt after a change of data, settings or view, not in every frame.
+* Squares worked and confirmed come from the log of the active journal for the chosen band. In the far
+  view squares are joined into two-letter fields.

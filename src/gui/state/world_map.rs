@@ -5,6 +5,7 @@ use crate::core::geo::Coordinates;
 use crate::core::map_point::CountryGuess;
 use crate::core::map_projection::MapProjection;
 use crate::gui::map_layers::{BeamPlane, MapSurface, NightPlane, RoutePlane, SectorPlane};
+use crate::gui::map_squares::{Cells, CellsKey, ShapesKey};
 use crate::gui::map_view::MapView;
 
 /// Wartość z pamięci: liczona od nowa tylko po zmianie klucza (F-03).
@@ -78,6 +79,9 @@ pub struct WorldMapState {
     pub heard_places: Kept<(u64, MapProjection), Vec<Place>>,
     pub heard_shapes: Kept<(u64, MapView, crate::gui::theme::MapColors), Vec<eframe::egui::Shape>>,
     pub sector: Kept<(Coordinates, usize, MapProjection), SectorPlane>,
+    /// Kwadraty lokatora: komórki po projekcji i ich kształty na ekranie.
+    pub squares: Kept<CellsKey, Cells>,
+    pub square_shapes: Kept<ShapesKey, Vec<eframe::egui::Shape>>,
 }
 
 /// Karta wskazanego punktu mapy.
@@ -208,6 +212,8 @@ impl Default for WorldMapState {
             heard_places: Kept::default(),
             heard_shapes: Kept::default(),
             sector: Kept::default(),
+            squares: Kept::default(),
+            square_shapes: Kept::default(),
         }
     }
 }

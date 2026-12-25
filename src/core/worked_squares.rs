@@ -7,6 +7,7 @@
 
 use super::awards::views::SlotStatus;
 use super::awards::{Counters, Sponsor};
+use super::geo::Coordinates;
 use super::qso::QsoRecord;
 use super::spot_need::SnapshotMismatch;
 use std::collections::HashMap;
@@ -30,6 +31,19 @@ impl Square {
         let (c, d) = (digit(bytes[2])?, digit(bytes[3])?);
         let square = Self(((a * 18 + b) * 10 + c) * 10 + d);
         (square.name() != "RR73").then_some(square)
+    }
+
+    /// Kwadrat, w którym leży punkt.
+    #[must_use]
+    pub fn at(point: Coordinates) -> Option<Self> {
+        if !point.latitude.is_finite() || !point.longitude.is_finite() {
+            return None;
+        }
+        let steps = |degrees: f64, last: f64| degrees.floor().clamp(0.0, last) as u16;
+        let latitude = steps(point.latitude + 90.0, 179.0);
+        let longitude = steps(point.longitude / 2.0 + 90.0, 179.0);
+        let field = longitude / 10 * 18 + latitude / 10;
+        Some(Self((field * 10 + longitude % 10) * 10 + latitude % 10))
     }
 
     #[must_use]
@@ -158,6 +172,21 @@ mod tests {
         lotw: 0,
         eqsl: 0,
     };
+
+    #[test]
+    fn a_point_lies_in_the_square_with_that_corner() {
+        for name in ["AA00", "JO81", "KO00", "PM95", "RR99", "FN31"] {
+            let square = Square::of(name).unwrap();
+            let (latitude, longitude) = square.corner();
+            for (up, right) in [(0.0, 0.0), (0.5, 1.0), (0.99, 1.99)] {
+                let point = Coordinates::new(latitude + up, longitude + right);
+                assert_eq!(Square::at(point), Some(square), "{name}");
+            }
+        }
+        let edge = Coordinates::new(90.0, 180.0);
+        assert_eq!(Square::at(edge).unwrap().name(), "RR99");
+        assert_eq!(Square::at(Coordinates::new(f64::NAN, 0.0)), None);
+    }
 
     #[test]
     fn a_square_is_read_only_from_a_real_locator() {
