@@ -81,6 +81,7 @@ pub type CallerRow = Caller<CallerInfo>;
 pub enum WsjtxView {
     #[default]
     Stations,
+    Queue,
     Decodes,
 }
 

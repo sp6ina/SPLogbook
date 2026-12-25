@@ -29,6 +29,8 @@ const EQSL_AG: &str = "eQSL AG";
 enum Action {
     /// Numer wiersza ([`CallerRow::number`]).
     Reply(u64),
+    /// Znak, pasmo i emisja stacji do kolejki.
+    Enqueue(String, String, String),
     HideForHour(String),
     HideForToday(String),
     Hide(String),
@@ -97,7 +99,7 @@ pub(crate) fn doing_text(row: &CallerRow, lang: Language) -> String {
 }
 
 /// Wiek z sekundami, bo okres FT8 to ćwierć minuty.
-fn short_age(secs: i64) -> String {
+pub(crate) fn short_age(secs: i64) -> String {
     match secs.max(0) {
         secs @ 0..60 => format!("{secs} s"),
         secs => format!("{}:{:02}", secs / 60, secs % 60),
@@ -430,6 +432,9 @@ fn render_list(app: &mut SpLogApp, ui: &mut egui::Ui, now: i64) {
     }
     match action {
         Some(Action::Reply(number)) => app.reply_to_caller(number),
+        Some(Action::Enqueue(call, band, mode)) => {
+            app.enqueue_call(&call, &band, &mode);
+        }
         Some(Action::HideForHour(call)) => app.hide_caller(&call, Some(now + 3600)),
         Some(Action::HideForToday(call)) => app.hide_caller(&call, Some(end_of_today(now))),
         Some(Action::Hide(call)) => app.hide_caller(&call, None),
@@ -498,9 +503,15 @@ fn buttons(ui: &mut egui::Ui, row: &CallerRow, lang: Language) -> Option<Action>
                 Some(other) => format!("{name}, {}. {other}", row.call),
                 None => format!("{name}, {}", row.call),
             });
-            if button.clicked() {
+            if a11y::clicked_once(&button) {
                 action = Some(Action::Reply(row.number));
             }
+        }
+        let name = tr(key::QUEUE_ADD, lang);
+        let button = ui.small_button("➕").on_hover_text(name);
+        if a11y::named_with(button, || format!("{name}, {}", row.call)).clicked() {
+            let (call, band, mode) = (row.call.clone(), row.band.clone(), row.mode.clone());
+            action = Some(Action::Enqueue(call, band, mode));
         }
         let name = tr(key::CALLERS_HIDE, lang);
         let menu = ui.menu_button(egui::RichText::new(name).small(), |ui| {

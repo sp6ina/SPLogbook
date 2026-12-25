@@ -99,7 +99,7 @@ A shorter packet leaves the missing fields unknown, extra bytes at the end are s
 
 | Type | Command | When it is sent | Can it start a transmission |
 |---|---|---|---|
-| 4 | **Reply** | one click on "Reply" = one packet | **yes** |
+| 4 | **Reply** | one click on "Reply" = one packet; a held Enter counts once | **yes** |
 | 7 | Replay | once, after the first packet of an instance | no |
 | 8 | HaltTx | button, Command Palette, shortcut | no, it stops one |
 | 13 | HighlightCallsign | marks in Band Activity | no |
@@ -144,3 +144,13 @@ plugin hook.
 * The eQSL AG list is `AGMemberListDated.txt` from `www.eqsl.cc`: the first line gives the date of the
   list, every other line a callsign and the date of the last upload. The undated file of the same
   service was several weeks old when it was checked.
+
+### 2.5 "To call" list
+
+* At most 100 stations, chosen by the operator only, kept until the program closes and never saved.
+* A station can be called when its last line is a CQ or QRZ and that line is from the current period or
+  one of the two before it. The period is `Tr Period` from `Status`, or 15 s for FT8 and 7.5 s for FT4.
+* One click, key press or palette command sends at most one `Reply`; a held key counts once. The keyboard
+  and palette commands work only while the list is on the screen, so the callsign has been shown.
+* When the instance transmits, has Tx enabled with a callsign in `DX call`, or that station is calling the
+  operator, the first click only asks. Fox has its own queue in WSJT-X, so the list is read-only there.

@@ -249,7 +249,7 @@ fn render_decodes(
                                     .on_hover_text(tr(key::WSJTX_REPLY_HINT, lang));
                                 a11y::named_with(button, || format!("{name}, {}", d.message))
                             });
-                            if button.inner.clicked() {
+                            if a11y::clicked_once(&button.inner) {
                                 actions.push(WsjtxWindowAction::Reply(row.number));
                             }
                         } else {
@@ -273,17 +273,19 @@ pub fn render_wsjtx_contents(
     let mut actions = Vec::new();
     render_link_status(ui, state, settings.port, lang, &mut actions);
     ui.horizontal(|ui| {
+        let queued = Msg::new(key::WSJTX_VIEW_QUEUE).arg("n", state.queue.list.items().len());
         for (view, name) in [
-            (WsjtxView::Stations, key::WSJTX_VIEW_STATIONS),
-            (WsjtxView::Decodes, key::WSJTX_VIEW_DECODES),
+            (WsjtxView::Stations, tr(key::WSJTX_VIEW_STATIONS, lang)),
+            (WsjtxView::Queue, &queued.text(lang)),
+            (WsjtxView::Decodes, tr(key::WSJTX_VIEW_DECODES, lang)),
         ] {
-            ui.selectable_value(&mut state.callers.view, view, tr(name, lang));
+            ui.selectable_value(&mut state.callers.view, view, name);
         }
         ui.separator();
         if state.callers.view == WsjtxView::Decodes {
             ui.checkbox(&mut state.only_cq, tr(key::WSJTX_ONLY_CQ, lang));
         }
-        if ui.button(tr(key::BTN_CLEAR, lang)).clicked() {
+        if state.callers.view != WsjtxView::Queue && ui.button(tr(key::BTN_CLEAR, lang)).clicked() {
             actions.push(WsjtxWindowAction::ClearDecodes);
         }
     });
@@ -327,7 +329,9 @@ pub fn render_wsjtx_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             }
         }
     }
-    if app.digital.wsjtx.callers.view == WsjtxView::Stations {
-        crate::gui::callers_panel::render(app, ui);
+    match app.digital.wsjtx.callers.view {
+        WsjtxView::Stations => crate::gui::callers_panel::render(app, ui),
+        WsjtxView::Queue => crate::gui::queue_panel::render(app, ui),
+        WsjtxView::Decodes => {}
     }
 }

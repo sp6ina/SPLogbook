@@ -27,6 +27,25 @@ pub fn named(response: egui::Response, name: &str) -> egui::Response {
     response
 }
 
+/// Kliknięcie przycisku, po którym inny program może nadać. Enter i spacja na przycisku z
+/// fokusem też są kliknięciem, ale powtórzenia trzymanego klawisza już nie: jedno działanie
+/// operatora to jedno polecenie.
+#[must_use]
+pub fn clicked_once(response: &egui::Response) -> bool {
+    let repeated = |event: &egui::Event| {
+        matches!(
+            event,
+            egui::Event::Key {
+                key: egui::Key::Enter | egui::Key::Space,
+                pressed: true,
+                repeat: true,
+                ..
+            }
+        )
+    };
+    response.clicked() && !response.ctx.input(|i| i.events.iter().any(repeated))
+}
+
 /// Nazwa bez otaczających spacji i końcowego dwukropka etykiety („Baud Rate:”, FR „Nom :”).
 #[must_use]
 pub fn clean_name(name: &str) -> &str {

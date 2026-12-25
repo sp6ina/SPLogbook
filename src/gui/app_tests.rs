@@ -15213,6 +15213,8 @@ mod call_advice;
 mod call_history;
 #[path = "app_call_panel_tests.rs"]
 mod call_panel;
+#[path = "app_call_queue_tests.rs"]
+mod call_queue;
 #[path = "app_callers_tests.rs"]
 mod callers;
 #[path = "app_history_tests.rs"]

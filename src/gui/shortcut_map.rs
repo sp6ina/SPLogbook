@@ -15,7 +15,7 @@ use std::sync::LazyLock;
 
 impl AppAction {
     /// Wszystkie akcje w kolejności okna skrótów.
-    pub const ALL: [Self; 51] = [
+    pub const ALL: [Self; 53] = [
         Self::SaveQso,
         Self::NewQso,
         Self::WipeQso,
@@ -38,6 +38,8 @@ impl AppAction {
         Self::ToggleTxState,
         Self::HaltDigitalTx,
         Self::FinishDigitalTx,
+        Self::CallQueued,
+        Self::CallNextQueued,
         Self::ToggleCluster,
         Self::ToggleBandmap,
         Self::ToggleWorldMap,
@@ -124,6 +126,8 @@ impl AppAction {
             Self::ToggleTxState => "toggle_tx_state",
             Self::HaltDigitalTx => "halt_digital_tx",
             Self::FinishDigitalTx => "finish_digital_tx",
+            Self::CallQueued => "call_queued",
+            Self::CallNextQueued => "call_next_queued",
         }
     }
 
@@ -132,7 +136,7 @@ impl AppAction {
         Self::ALL.into_iter().find(|action| action.id() == id)
     }
 
-    /// Akcja nadaje albo otwiera nadawanie głosem. Jej nowy klawisz wymaga zgody operatora,
+    /// Akcja nadaje, każe nadawać WSJT-X / JTDX albo otwiera nadawanie głosem. Jej nowy klawisz wymaga zgody operatora,
     /// a w osobnym oknie Mini HUD nie działa, bo bramki nadawania dotyczą głównego okna.
     #[must_use]
     pub const fn transmits(self) -> bool {
@@ -143,6 +147,8 @@ impl AppAction {
                 | Self::ContestMacro(_)
                 | Self::ContestSaveQso
                 | Self::ToggleVoiceKeyer
+                | Self::CallQueued
+                | Self::CallNextQueued
         )
     }
 
@@ -228,9 +234,11 @@ fn definition(action: AppAction) -> ActionDef {
     }
     if scopes[0].is_empty() {
         scopes[0].push(match action {
-            AppAction::ToggleTxState | AppAction::HaltDigitalTx | AppAction::FinishDigitalTx => {
-                Scope::Global
-            }
+            AppAction::ToggleTxState
+            | AppAction::HaltDigitalTx
+            | AppAction::FinishDigitalTx
+            | AppAction::CallQueued
+            | AppAction::CallNextQueued => Scope::Global,
             // Makro 7 nie ma wzorcowego klawisza, bo `F7` należy do nadawania.
             _ => Scope::Contest,
         });
@@ -281,7 +289,9 @@ impl ShortcutRegistry {
                     _ if def.keys[0].is_some() => action,
                     AppAction::ToggleTxState
                     | AppAction::HaltDigitalTx
-                    | AppAction::FinishDigitalTx => AppAction::NextNeededSpot,
+                    | AppAction::FinishDigitalTx
+                    | AppAction::CallQueued
+                    | AppAction::CallNextQueued => AppAction::NextNeededSpot,
                     _ => AppAction::ContestMacro(7),
                 };
                 let first = standard

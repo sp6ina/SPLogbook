@@ -40,6 +40,8 @@ pub struct WsjtxDecodeRow {
 pub struct WsjtxLinkState {
     /// Lista stacji: domyślny widok okna.
     pub callers: super::callers::CallersState,
+    /// Kolejka „Do zawołania”; żyje do końca pracy programu.
+    pub queue: super::call_queue::QueueState,
     /// Kanał poleceń do zadania sieciowego; `None`, gdy nasłuch jest wyłączony.
     pub out: Option<CommandSender>,
     pub link: Option<tokio::task::JoinHandle<()>>,

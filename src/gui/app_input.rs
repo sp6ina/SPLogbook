@@ -459,6 +459,8 @@ impl SpLogApp {
             AppAction::ToggleTxState => self.toggle_tx_state(),
             AppAction::HaltDigitalTx => self.halt_selected_wsjtx(false),
             AppAction::FinishDigitalTx => self.halt_selected_wsjtx(true),
+            AppAction::CallQueued => self.call_from_queue(false),
+            AppAction::CallNextQueued => self.call_from_queue(true),
             AppAction::ContestWipeQso => {
                 self.entry.callsign.clear();
                 self.entry.rst_rcvd.clear();

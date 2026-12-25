@@ -445,6 +445,7 @@ impl SpLogApp {
         for delta in pending {
             self.cluster.needed.push(&delta);
             self.withdraw_psk_reports(&delta);
+            self.drop_worked_from_queue(&delta);
             self.cluster.contest.session.push(&delta);
             if !delta.touches(&journal) {
                 continue;

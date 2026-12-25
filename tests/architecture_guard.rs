@@ -2444,6 +2444,7 @@ const TRANSMIT_CALLS: &[(&str, &[&str])] = &[
     (
         "send_wsjtx_reply",
         &[
+            "src/gui/app_call_queue.rs::call_queued",
             "src/gui/app_callers.rs::reply_to_caller",
             "src/gui/app_wsjtx.rs::reply_to_wsjtx_decode",
         ],
@@ -2455,6 +2456,21 @@ const TRANSMIT_CALLS: &[(&str, &[&str])] = &[
     (
         "reply_to_caller",
         &["src/gui/callers_panel.rs::render_list"],
+    ),
+    (
+        "call_queued",
+        &[
+            "src/gui/app_call_queue.rs::call_from_queue",
+            "src/gui/queue_panel.rs::render",
+        ],
+    ),
+    // Skrót i paleta (`run_action`).
+    (
+        "call_from_queue",
+        &[
+            "src/gui/app_input.rs::run_action",
+            "src/gui/app_input.rs::run_action",
+        ],
     ),
 ];
 

@@ -723,6 +723,8 @@ mod app_backup;
 mod app_call_history;
 #[path = "app_call_panel.rs"]
 mod app_call_panel;
+#[path = "app_call_queue.rs"]
+mod app_call_queue;
 #[path = "app_callers.rs"]
 mod app_callers;
 #[path = "app_cat.rs"]

@@ -21,6 +21,11 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   Filters say how many stations they hide, and a station can be hidden for an hour, a day or for good.
   A CQ directed to someone else and a grid square new on the band are marked. The previous list of
   messages is the "Decodes" view.
+- WSJT-X / JTDX: a "To call" list of stations chosen by the operator, from the station list, from FT8 and
+  FT4 spots or typed. It shows whether each one can be called now and why not. "Call" answers the
+  latest CQ once; "Call next" shows the callsign before the click. During a running contact a second
+  click is needed. The program suggests needed stations but never adds or calls one by itself. A logged
+  QSO takes the station off the list, and the list is empty after a restart.
 - eQSL AG: the list of stations with Authenticity Guaranteed is downloaded together with the other
   reference files, only on a click. It is shown and filtered in the station list, the cluster, the band
   map and the contest window, and can be a condition of a spot alert rule.
@@ -316,6 +321,8 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 
 ### Fixed
 
+- WSJT-X / JTDX: Enter held on a focused "Reply" button sent a command with every repeat of the
+  keyboard. Now it sends one.
 - JS8Call: a QSO is saved with the reports, the start and end time, the operator and the station that
   JS8Call sent. Before, both reports were always `+0` and the time was the moment of receipt. A missing
   report stays empty. QSOs already in the log are not changed (see `docs/KNOWN_ISSUES.md`, V160-L18).

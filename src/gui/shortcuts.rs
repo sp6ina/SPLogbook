@@ -98,6 +98,10 @@ pub enum AppAction {
     HaltDigitalTx,
     /// Wyłączenie nadawania w WSJT-X / JTDX po trwającym komunikacie.
     FinishDigitalTx,
+    /// Zawołanie stacji zaznaczonej w kolejce „Do zawołania” (`4A`), bez wzorcowego klawisza.
+    CallQueued,
+    /// Zawołanie następnej stacji z kolejki, której znak okno już pokazuje.
+    CallNextQueued,
 }
 
 /// Jawne konteksty fokusu interfejsu użytkownika (GUI-001).
@@ -1225,7 +1229,9 @@ impl AppAction {
             | Self::NextNeededSpot
             | Self::ToggleTxState
             | Self::HaltDigitalTx
-            | Self::FinishDigitalTx => HelpSection::Transceiver,
+            | Self::FinishDigitalTx
+            | Self::CallQueued
+            | Self::CallNextQueued => HelpSection::Transceiver,
             Self::ContestSaveQso
             | Self::ContestWipeQso
             | Self::ContestMacro(_)

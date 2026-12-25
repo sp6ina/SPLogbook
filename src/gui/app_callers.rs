@@ -57,6 +57,8 @@ impl SpLogApp {
         let Some(added) = list.add(decode, band, mode, &own_call, at) else {
             return;
         };
+        let row = &list.rows()[added.index];
+        self.digital.wsjtx.queue.list.observe(row);
         let info = self.caller_info(added.index);
         self.digital.wsjtx.callers.list.rows_mut()[added.index].info = info;
     }
@@ -323,7 +325,7 @@ impl SpLogApp {
 
 /// Czy stacja jest potrzebna: do dyplomów jak filtr spotów „potrzebne”, a w zawodach każda, z
 /// którą QSO się policzy.
-fn is_needed(mark: SpotMark) -> bool {
+pub(super) fn is_needed(mark: SpotMark) -> bool {
     match mark {
         SpotMark::Award(kind) => StatusFilter::Needed.shows(kind),
         SpotMark::Contest { need, atno } => need.is_workable() || atno,

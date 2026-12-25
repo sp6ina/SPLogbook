@@ -22,17 +22,17 @@ use crate::gui::state::{SpotBadgeKind, Tile};
 use std::sync::Arc;
 
 /// 2026-12-24 12:00:00 UTC: godzina dekodów z [`s8_decode`].
-const NOON: i64 = 1_798_113_600;
+pub(super) const NOON: i64 = 1_798_113_600;
 
-struct Station {
-    app: Box<SpLogApp>,
-    rx: CommandReceiver,
-    clock: Arc<ManualClock>,
+pub(super) struct Station {
+    pub(super) app: Box<SpLogApp>,
+    pub(super) rx: CommandReceiver,
+    pub(super) clock: Arc<ManualClock>,
     _dir: tempfile::TempDir,
 }
 
 /// Program `SP6INA` z JO81 z wczytanym dziennikiem i otwartym oknem WSJT-X.
-fn station() -> Station {
+pub(super) fn station() -> Station {
     let dir = tempfile::tempdir().unwrap();
     let mut app = status_app(dir.path());
     let clock = ManualClock::at(NOON);
@@ -52,7 +52,7 @@ fn station() -> Station {
     }
 }
 
-fn hear(app: &mut SpLogApp, id: &str, dial: u64, messages: &[&str]) {
+pub(super) fn hear(app: &mut SpLogApp, id: &str, dial: u64, messages: &[&str]) {
     let mut feed = vec![s8_status(id, dial)];
     for message in messages {
         feed.push(WsjtxMessage::Decode(s8_decode(id, message)));
@@ -68,20 +68,20 @@ fn shown(app: &mut SpLogApp) -> Vec<String> {
     rows.map(|row| row.call.clone()).collect()
 }
 
-fn row<'a>(app: &'a SpLogApp, call: &str) -> &'a CallerRow {
+pub(super) fn row<'a>(app: &'a SpLogApp, call: &str) -> &'a CallerRow {
     let rows = app.digital.wsjtx.callers.list.rows();
     rows.iter().find(|row| row.call == call).unwrap()
 }
 
-fn en(name: Key) -> &'static str {
+pub(super) fn en(name: Key) -> &'static str {
     tr(name, Language::En)
 }
 
-fn window(app: &mut SpLogApp, ui: &mut egui::Ui) {
+pub(super) fn window(app: &mut SpLogApp, ui: &mut egui::Ui) {
     crate::gui::wsjtx_window::render_wsjtx_window(app, ui.ctx());
 }
 
-fn draw(
+pub(super) fn draw(
     ctx: &egui::Context,
     app: &mut SpLogApp,
     events: Vec<egui::Event>,
@@ -89,7 +89,7 @@ fn draw(
     s17g_frame(ctx, app, events, &mut window)
 }
 
-fn reply_to(id: &str, message: &str) -> WsjtxOutgoing {
+pub(super) fn reply_to(id: &str, message: &str) -> WsjtxOutgoing {
     WsjtxOutgoing {
         client_id: id.to_string(),
         packet: wsjtx_proto::encode_reply(&s8_decode(id, message), 0),

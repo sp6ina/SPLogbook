@@ -3,7 +3,7 @@
 
 use crate::cluster::award_spots::{AwardProgram, AwardSpotError};
 use crate::cluster::skimmer_node::{NodeSoftware, SkimmerCommandStyle};
-use crate::cluster::spot_info::SpotCategory;
+use crate::cluster::spot_info::{SpotCategory, SpotMode};
 use crate::cluster::telnet::{CLUSTER_PRESETS, DxSpot};
 use crate::core::i18n::{Key, Language, Msg, key, tr};
 use crate::core::spot_need::{NeedRules, SpotConfirmation};
@@ -635,6 +635,9 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     let total_spots = app.cluster.spots.len();
     let shown_spots = filtered_spots.len();
     let mut tune_target: Option<DxSpot> = None;
+    // Znak, pasmo i emisja spotu dodanego do zawołania.
+    let mut enqueue: Option<(String, String, String)> = None;
+    let listening = app.digital.wsjtx.out.is_some();
     let mut save_settings = false;
     let mut save_filter = false;
     let shows_lotw = app.cluster.alerts.lotw.users().is_some();
@@ -922,7 +925,39 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                         ))
                                         .strong()
                                         .color(mark.color(&palette));
-                                        let call = cells.show(ui, 0, |ui| ui.button(call));
+                                        // Kolejka woła przez WSJT-X / JTDX, więc bez nasłuchu nie ma
+                                        // przycisku.
+                                        let digital = match app.spot_mode(&spot) {
+                                            Some(SpotMode::Digital(mode))
+                                                if listening
+                                                    && matches!(mode.as_str(), "FT8" | "FT4") =>
+                                            {
+                                                Some(mode)
+                                            }
+                                            _ => None,
+                                        };
+                                        let mut button = None;
+                                        cells.show(ui, 0, |ui| {
+                                            let cell = ui.horizontal(|ui| {
+                                                button = Some(ui.button(call));
+                                                let Some(mode) = digital else {
+                                                    return;
+                                                };
+                                                let name = tr(key::QUEUE_ADD, lang);
+                                                let add = ui.small_button("➕").on_hover_text(name);
+                                                let add = crate::gui::a11y::named_with(add, || {
+                                                    format!("{name}, {}", spot.dx_call)
+                                                });
+                                                if add.clicked() {
+                                                    let call = spot.dx_call.clone();
+                                                    enqueue = Some((call, spot.band.clone(), mode));
+                                                }
+                                            });
+                                            cell.response
+                                        });
+                                        let Some(call) = button else {
+                                            continue;
+                                        };
                                         let call = crate::gui::a11y::named_with(call, || {
                                             format!("{}, {}", spot.dx_call, mark.name(lang))
                                         });
@@ -1014,6 +1049,9 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     if save_settings {
         app.apply_cluster_spot_settings(jiff::Timestamp::now().as_second());
         app.save_station_config();
+    }
+    if let Some((call, band, mode)) = enqueue {
+        app.enqueue_call(&call, &band, &mode);
     }
     if let Some(spot) = tune_target {
         app.tune_to_cluster_spot(&spot);
