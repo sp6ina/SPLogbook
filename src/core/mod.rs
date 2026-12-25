@@ -34,6 +34,7 @@ pub mod exchange;
 pub mod exchange_history;
 pub mod feed;
 pub mod geo;
+pub mod hearing;
 pub mod http;
 pub mod i18n;
 pub mod ingest;

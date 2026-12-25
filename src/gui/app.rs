@@ -81,6 +81,8 @@ pub struct SpLogApp {
     pub solar: crate::gui::state::SolarState,
     /// `v1.6.0` `3A`: wspólny ogranicznik zapytań w tle; w testach bez sieci.
     pub feeds: crate::gui::state::FeedsState,
+    /// Kto słyszy stację operatora: PSK Reporter i skimmery RBN.
+    pub hearing: crate::gui::state::HearingState,
 
     // Moduł Zawodów
     pub contest: crate::gui::state::ContestState,
@@ -304,6 +306,7 @@ impl SpLogApp {
             ),
 
             feeds: crate::gui::state::FeedsState::default(),
+            hearing: crate::gui::state::HearingState::default(),
 
             contest: crate::gui::state::ContestState::default(),
 
@@ -742,6 +745,8 @@ mod app_cw;
 pub(crate) mod app_entry_command;
 #[path = "app_files.rs"]
 pub(crate) mod app_files;
+#[path = "app_hearing.rs"]
+mod app_hearing;
 #[path = "app_history.rs"]
 pub mod app_history;
 #[path = "app_log.rs"]

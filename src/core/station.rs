@@ -535,10 +535,6 @@ pub struct AppConfig {
     #[serde(default = "default_js8call_port")]
     pub js8call_port: u16,
 
-    // Konfiguracja PSK Reporter
-    #[serde(default)]
-    pub psk_reporter_enabled: bool,
-
     // Konfiguracja emisji N1MM Logger+ UDP broadcast (GridTracker, overlay itp.)
     #[serde(default)]
     pub n1mm_broadcast_enabled: bool,
@@ -840,7 +836,6 @@ impl std::fmt::Debug for AppConfig {
             .field("js8call_enabled", &self.js8call_enabled)
             .field("js8call_host", &self.js8call_host)
             .field("js8call_port", &self.js8call_port)
-            .field("psk_reporter_enabled", &self.psk_reporter_enabled)
             .field("n1mm_broadcast_enabled", &self.n1mm_broadcast_enabled)
             .field("n1mm_broadcast_host", &self.n1mm_broadcast_host)
             .field("n1mm_broadcast_port", &self.n1mm_broadcast_port)
@@ -982,11 +977,17 @@ impl Default for NotificationSettings {
 pub struct DataSourceSettings {
     /// Pogoda kosmiczna z NOAA SWPC: publiczne pliki, bez danych operatora w zapytaniu.
     pub noaa: bool,
+    /// Pytanie PSK Reporter o to, kto słyszy stację: w zapytaniu jest znak operatora, więc
+    /// domyślnie wyłączone.
+    pub psk_reception: bool,
 }
 
 impl Default for DataSourceSettings {
     fn default() -> Self {
-        Self { noaa: true }
+        Self {
+            noaa: true,
+            psk_reception: false,
+        }
     }
 }
 
@@ -1949,8 +1950,6 @@ impl Default for AppConfig {
             js8call_enabled: false,
             js8call_host: default_js8call_host(),
             js8call_port: default_js8call_port(),
-
-            psk_reporter_enabled: false,
 
             n1mm_broadcast_enabled: false,
             n1mm_broadcast_host: "127.0.0.1".to_string(),

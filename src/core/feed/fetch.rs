@@ -133,6 +133,11 @@ impl FeedFetcher {
         Some(value)
     }
 
+    /// Następne zapytanie pobierze pełną treść (źródło, którego adres się zmienia).
+    pub fn forget_etag(&self, spec: &FeedSpec) {
+        self.remember_etag(spec, None);
+    }
+
     fn remember_etag(&self, spec: &FeedSpec, etag: Option<String>) {
         let mut etags = self.etags.lock().unwrap_or_else(PoisonError::into_inner);
         match etag {

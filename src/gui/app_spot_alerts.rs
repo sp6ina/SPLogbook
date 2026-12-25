@@ -103,7 +103,7 @@ pub(crate) fn record_mark(record: &AlertRecord) -> SpotMark {
 
 impl SpLogApp {
     /// Czy znak należy do operatora (także z dodatkiem albo prefiksem kraju).
-    fn is_own_call(&self, call: &str) -> bool {
+    pub(crate) fn is_own_call(&self, call: &str) -> bool {
         let own = normalize_call(&self.config.station.callsign);
         let own = home_call(&own);
         own.len() >= 3 && call.split('/').any(|part| part.eq_ignore_ascii_case(own))

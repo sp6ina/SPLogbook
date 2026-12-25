@@ -15214,6 +15214,8 @@ mod cut_numbers;
 mod entry_commands;
 #[path = "app_entry_data_tests.rs"]
 mod entry_data;
+#[path = "app_hearing_tests.rs"]
+mod hearing;
 #[path = "app_large_delete_tests.rs"]
 mod large_delete;
 #[path = "app_log_grid_tests.rs"]

@@ -25,6 +25,7 @@ impl SpLogApp {
         self.poll_upload_scheduler();
         self.refresh_satellite_tracking();
         self.poll_space_weather();
+        self.poll_hearing();
         self.poll_background_notices();
         self.poll_backup_results();
         self.poll_cw_keyer();
@@ -444,6 +445,7 @@ impl SpLogApp {
     /// zgłoszenia.
     fn accept_cluster_spot(&mut self, spot: crate::cluster::telnet::DxSpot) {
         use crate::cluster::aggregator::SpotIngest;
+        self.note_skimmer_report(&spot);
         let report = self.spot_report(&spot);
         let now = jiff::Timestamp::now().as_second();
         let outcome = self.ingest_spot(spot);

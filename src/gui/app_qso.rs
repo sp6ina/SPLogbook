@@ -328,8 +328,7 @@ impl SpLogApp {
             }
         }
 
-        // 5. Automatyczne raportowanie do PSK Reporter jest wyłączone w 1.4.0
-        // (wymaga protokołu IPFIX/UDP i lokalnych dekodów, nie raportowania QSO).
+        // 5. PSK Reporter: program jeszcze niczego nie wysyła.
         let _ = effects.psk_report;
 
         // 6. Rozgłaszanie w sieci lokalnej Multi-Op LAN (broadcast_lan)

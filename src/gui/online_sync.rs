@@ -598,10 +598,9 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                 ui.group(|ui| {
                                     ui.label(egui::RichText::new(tr(key::SYNC_TAB_PSK_REPORTER, lang)).strong().size(13.0).color(palette.warning));
                                     ui.separator();
-                                    ui.label(egui::RichText::new(tr(key::SYNC_PSK_REPORTER_DESC, lang)).small().color(palette.text_muted));
-                                    ui.add_space(6.0);
-                                    ui.label(Msg::new(key::SYNC_REPORTING_STATION_CALL).arg("call", &app.config.station.callsign).text(lang));
-                                    ui.label(Msg::new(key::SYNC_STATION_LOCATOR).arg("grid", &app.config.station.gridsquare).text(lang));
+                                    if crate::gui::hearing_view::render(app, ui) {
+                                        app.save_station_config();
+                                    }
                                     ui.add_space(6.0);
                                     if ui.button(tr(key::SYNC_OPEN_PSK_MAP_BTN, lang)).clicked() {
                                         let url = format!("https://pskreporter.info/pskmap.html?callsign={}", app.config.station.callsign);
