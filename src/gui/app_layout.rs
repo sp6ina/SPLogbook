@@ -9,7 +9,7 @@ use crate::gui::theme::ThemeExt;
 impl SpLogApp {
     /// Kolejność paneli (identyfikatorów kafelków) używana przy budowaniu
     /// układu dokowania oraz przy synchronizacji widoczności.
-    pub fn all_tile_ids() -> [&'static str; 15] {
+    pub fn all_tile_ids() -> [&'static str; 16] {
         crate::gui::state::DockWorkspace::all_tile_ids()
     }
 
@@ -237,6 +237,7 @@ impl SpLogApp {
             Tile::Statistics => icons::STATS.label(tr(key::STATS_WINDOW_TITLE, lang)),
             Tile::Awards => icons::AWARDS.label(tr(key::AWARDS_MATRIX_TITLE, lang)),
             Tile::Ledger => icons::DOCUMENT.label(tr(key::LEDGER_TITLE, lang)),
+            Tile::Assistant => icons::AI_ASSISTANT.label(tr(key::MENU_OPERATOR_ASSISTANT, lang)),
         }
     }
 
@@ -398,6 +399,9 @@ impl SpLogApp {
                     Some(Tile::Statistics) => crate::gui::statistics::render_statistics_body,
                     Some(Tile::Awards) => crate::gui::awards_matrix::render_awards_matrix_body,
                     Some(Tile::Ledger) => crate::gui::station_ledger::render_station_ledger_body,
+                    Some(Tile::Assistant) => {
+                        crate::gui::operator_assistant::render_operator_assistant_body
+                    }
                     _ => return,
                 };
                 egui::ScrollArea::both()

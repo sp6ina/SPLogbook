@@ -315,7 +315,9 @@ fn render_directions(app: &mut SpLogApp, ui: &mut egui::Ui) {
                             chosen = (chosen != Some(sector)).then_some(sector);
                         }
                         if row.hovered() {
-                            hovered = Some((sector, ui.ctx().cumulative_frame_nr()));
+                            let root = egui::ViewportId::ROOT;
+                            let frame = ui.ctx().cumulative_frame_nr_for(root);
+                            hovered = Some((sector, frame));
                         }
                         for band in &bands {
                             let text = cell(sector, band).map_or_else(

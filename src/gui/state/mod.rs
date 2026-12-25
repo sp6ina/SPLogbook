@@ -4,6 +4,7 @@
 pub mod antenna_compare;
 pub mod appearance;
 pub mod calendar;
+pub mod call_advice;
 pub mod call_history;
 pub mod cat;
 pub mod chrome;

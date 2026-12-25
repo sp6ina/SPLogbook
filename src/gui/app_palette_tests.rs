@@ -119,6 +119,7 @@ fn v160_2b_every_tile_opens_from_the_palette() {
         (Tile::Statistics, key::CMD_STATISTICS),
         (Tile::Awards, key::CMD_AWARDS_MATRIX),
         (Tile::Ledger, key::STATION_EQUIPMENT),
+        (Tile::Assistant, key::MENU_OPERATOR_ASSISTANT),
     ] {
         app.views.panel_mut(tile).visible = false;
         open(&ctx, &mut app, "");

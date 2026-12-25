@@ -48,7 +48,7 @@ pub struct HearingState {
     pub map: WorldMapState,
     /// Kierunek zaznaczony w tabeli.
     pub sector: Option<usize>,
-    /// Kierunek pod kursorem i klatka, w której tam był; po zamknięciu okna sam wygasa.
+    /// Kierunek pod kursorem i klatka okna głównego, w której tam był; po zamknięciu okna sam wygasa.
     pub hovered_sector: Option<(usize, u64)>,
     pub sending: super::psk_sending::PskSendingState,
     pub compare: super::antenna_compare::AntennaCompareState,

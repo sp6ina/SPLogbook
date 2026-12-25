@@ -12,6 +12,7 @@ pub mod bandplan;
 pub mod build_info;
 pub mod cabrillo;
 pub mod calendar;
+pub mod call_advice;
 pub mod call_history;
 pub mod call_suggestions;
 pub mod callbook;

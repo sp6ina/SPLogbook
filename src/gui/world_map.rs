@@ -11,6 +11,7 @@ use crate::core::station::{MapKind, WorldMapSettings};
 use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
 use crate::gui::bandmap_spots::spot_tooltip;
+use crate::gui::call_advice_view::AdviceMark;
 use crate::gui::hearing_view;
 use crate::gui::map_data;
 use crate::gui::map_layers::{
@@ -490,6 +491,8 @@ pub fn render_world_map_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
         }
         let spot = draw_spots(app, &painter, &scene, &response);
         draw_markers(app, &painter, &scene);
+        let advice = crate::gui::call_advice_view::marks(app, ui.ctx());
+        draw_advice(&advice, &painter, &scene);
         draw_stations(app, &painter, &scene);
         if let Some(compass) = compass {
             draw_compass(&painter, &scene, compass);
@@ -503,7 +506,7 @@ pub fn render_world_map_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
             &pointers,
             scene.lang,
         );
-        a11y::canvas_summary(&response, || summary(app, &scene));
+        a11y::canvas_summary(&response, || summary(app, &advice, &scene));
 
         if clicked {
             if let Some(from_center) = on_compass {
@@ -511,6 +514,7 @@ pub fn render_world_map_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 app.rotate_antenna_to(bearing.rem_euclid(360.0));
             } else if let Some(index) = spot {
                 let spot = app.cluster.spots[index].clone();
+                app.cluster.advice.selected = Some(spot.dx_call.clone());
                 app.tune_to_cluster_spot(&spot);
             } else if let Some(at) = scene.pointer.and_then(|pos| scene.view.point_at(pos)) {
                 app.open_map_card(at, false);
@@ -588,7 +592,7 @@ fn draw_heard(
     app.refresh_hearing_rows();
     let (map, projection) = (scene.palette.map, scene.view.projection);
     let (state, hearing) = (&mut app.world_map, &app.hearing);
-    let frame = painter.ctx().cumulative_frame_nr();
+    let frame = (painter.ctx()).cumulative_frame_nr_for(egui::ViewportId::ROOT);
     let hovered = (hearing.hovered_sector).filter(|(_, at)| frame.saturating_sub(*at) <= 1);
     let sector = hovered.map(|(sector, _)| sector).or(hearing.sector);
     if let Some((station, sector)) = scene.station.zip(sector) {
@@ -1024,6 +1028,32 @@ fn draw_spots(
     hovered
 }
 
+/// Stacje z listy „Gdzie teraz zawołać?”: pierścień i numer z listy, zaznaczona ma grubszy.
+/// Stacje z jednego kraju stoją w tym samym miejscu, więc mają wspólny pierścień.
+fn draw_advice(advice: &[AdviceMark], painter: &egui::Painter, scene: &Scene) {
+    let mut rings: Vec<(egui::Pos2, String, bool)> = Vec::new();
+    for &(number, [lat, lon], selected) in advice {
+        let place = scene.view.projection.plane(Coordinates::new(lat, lon));
+        let pos = scene.view.place(place);
+        match rings.iter_mut().find(|(at, ..)| (*at - pos).length() < 2.0) {
+            Some((_, numbers, chosen)) => {
+                numbers.push_str(", ");
+                numbers.push_str(&number.to_string());
+                *chosen |= selected;
+            }
+            None => rings.push((pos, number.to_string(), selected)),
+        }
+    }
+    let color = scene.palette.accent;
+    for (pos, numbers, selected) in rings {
+        let width = if selected { 3.0_f32 } else { 1.5 };
+        painter.circle_stroke(pos, 10.0, egui::Stroke::new(width, color));
+        let at = pos + egui::vec2(12.0, 8.0);
+        let font = egui::FontId::proportional(11.0);
+        painter.text(at, egui::Align2::LEFT_CENTER, numbers, font, color);
+    }
+}
+
 /// QSO markers: one per locator (cached per log revision), drawn only when visible and not
 /// already covered by a marker of the same colour in the same 2-pixel cell.
 /// H-17: znaczniki z pełnego dziennika, także przy aktywnym filtrze zaawansowanym.
@@ -1185,7 +1215,7 @@ fn draw_compass(painter: &egui::Painter, scene: &Scene, (center, radius): (egui:
 }
 
 /// Opis mapy dla czytnika ekranu: widok, stacja, obie drogi, antena i liczba spotów.
-fn summary(app: &SpLogApp, scene: &Scene) -> String {
+fn summary(app: &SpLogApp, advice: &[AdviceMark], scene: &Scene) -> String {
     let lang = scene.lang;
     let view = match scene.view.projection {
         MapProjection::World => key::MAP_VIEW_WORLD,
@@ -1208,6 +1238,16 @@ fn summary(app: &SpLogApp, scene: &Scene) -> String {
     }
     let antenna = scene.antenna;
     parts.extend(antenna.map(|bearing| Pointer::Antenna.text(bearing, lang)));
+    if !advice.is_empty() {
+        let list = &app.cluster.advice.list;
+        let calls = (advice.iter()).map(|(number, ..)| list[number - 1].spot.dx_call.as_str());
+        let calls: Vec<&str> = calls.collect();
+        parts.push(format!(
+            "{} {}",
+            tr(key::ADVICE_TITLE, lang),
+            calls.join(", ")
+        ));
+    }
     parts.push(tr(key::MAP_CARD_HINT, lang).to_string());
     parts.retain(|part| !part.is_empty());
     parts.join(". ")

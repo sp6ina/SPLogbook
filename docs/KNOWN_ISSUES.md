@@ -1089,9 +1089,9 @@ Done (software verified):
 * **F-02** — the command palette search field (`modal_dialog_focus`) gets the focus in the
   first frame after opening (`ChromeState::open_command_palette`); arrows and Enter select and
   run a command without the mouse.
-* **F-03** — `WorldMapState::base_layer` caches the base-layer shapes under
-  `MapBaseKey` (canvas, zoom, pan, map colours, locator grid, pixels per point); `DxSpot::coords`
-  is filled once when a spot is accepted (cluster, own spot, plugin spot).
+* **F-03** — the shapes of the map layers are kept in `WorldMapState` and are built again only when
+  their key changes (projection, canvas, zoom, pan, map colours, locator grid, pixels per point);
+  `DxSpot::coords` is filled once when a spot is accepted (cluster, own spot, plugin spot).
 * **F-04** — `OnlineSyncUiState::uploads` allows one upload per service, each with its own
   cancel flag and batch counter; the service button is disabled during its upload and shows a
   progress bar and Cancel.
@@ -1244,8 +1244,7 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   layout file. A profile does not switch the voice keyer, the rotator and the audio devices.
 * **V160-L13 (P3) — limits of the online data.**
   * PSK Reporter does not confirm a report, so the program shows "sent", not "accepted". SNR values
-    of PSK Reporter and RBN are measured differently and are not compared. RBN gives no locator of a
-    skimmer, so there is no distance for it.
+    of PSK Reporter and RBN are measured differently and are not compared.
   * The program knows about a transmission from its own PTT or from the radio over CAT. After a
     transmission with VOX and no CAT it does not ask PSK Reporter by itself; **Check now** works.
   * The hourly limit for reporting the same station is kept in memory and is empty after a restart;
@@ -1263,6 +1262,26 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   that the program does not support shows only its first date, marked as uncertain. A contest is
   matched with the rules of the program only when the whole name is the same. A callsign is read from
   a title only when it is certain, so some DXpeditions have no "needed" information.
+* **V160-L15 (P3) — approximate places on the maps.** RBN gives no locator of a skimmer, and a cluster
+  spot gives none of the station or of the person who reported it. Such a place is the centre of the
+  country from the country files, so in a large country it can be thousands of kilometres away. The
+  program marks it with an open mark or the word "about" and never shows such a skimmer as the farthest
+  receiver. The country on the card of a point is also a guess from the nearest centres. The distance,
+  the azimuth, the model and the twilight in "Where to call now?" use the same centres.
+* **V160-L16 (P3) — limits of the antenna and power comparison.** The two states are transmitted one
+  after the other, so the difference also contains the change of propagation; the window says so. The
+  program does not know what is connected: the result is as good as the switches entered by the
+  operator. Reports are kept in memory only (24 hours, at most 10,000), and collecting is off after
+  every start. Method, sources and margins: `docs/ANTENNA_COMPARISON.md`.
+* **V160-L17 (P3) — limits of "Where to call now?".** The list is as good as the spots and the reports:
+  * A station that nobody spotted in the chosen time is not in the list. A misspelled callsign can be.
+  * The propagation model is simplified (one path, the solar flux and K of the moment, no antenna,
+    power or noise). It is worth at most 10 points, less than any measurement, and it has no value for
+    the bands above 6 m.
+  * Without reports of the own signal (PSK Reporter reading off, no RBN spots) the program cannot say
+    whether the station would hear the operator, and it says "no data".
+  * The list is counted at most every 10 seconds and waits as long as the pointer or the keyboard focus
+    is on it. The text of each position shows the age of its data.
 
 ## Transmit policy and current limitations (`1.4.0`)
 

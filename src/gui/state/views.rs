@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use crate::core::station::{AppConfig, ViewPanelConfig};
 
 /// Kafelek pulpitu. Panele (VFO … wodospad) odpinają się do własnego okna systemowego;
-/// moduły (kontest, WSJT-X, makra CW, statystyki, dyplomy, ewidencja sprzętu) odpięte
+/// moduły (kontest, WSJT-X, makra CW, statystyki, dyplomy, ewidencja sprzętu, asystent) odpięte
 /// są oknem wewnątrz okna głównego.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Tile {
@@ -25,10 +25,11 @@ pub enum Tile {
     Statistics,
     Awards,
     Ledger,
+    Assistant,
 }
 
 impl Tile {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Vfo,
         Self::Qso,
         Self::Log,
@@ -44,6 +45,7 @@ impl Tile {
         Self::Statistics,
         Self::Awards,
         Self::Ledger,
+        Self::Assistant,
     ];
 
     /// Identyfikator karty w układzie dokowania i klucz w konfiguracji.
@@ -64,6 +66,7 @@ impl Tile {
             Self::Statistics => "statistics",
             Self::Awards => "awards",
             Self::Ledger => "ledger",
+            Self::Assistant => "assistant",
         }
     }
 
@@ -80,6 +83,7 @@ impl Tile {
                 | Self::Statistics
                 | Self::Awards
                 | Self::Ledger
+                | Self::Assistant
         )
     }
 }
@@ -119,6 +123,8 @@ impl ViewsState {
             modules: BTreeMap::new(),
         };
         views.set_module_panels(&config.module_panels);
+        // Dawny przełącznik okna asystenta nadal decyduje, czy asystent jest otwarty.
+        views.panel_mut(Tile::Assistant).visible = config.operator_assistant_enabled;
         views
     }
 
@@ -162,13 +168,18 @@ impl ViewsState {
     pub fn module_panels(&self) -> BTreeMap<String, ViewPanelConfig> {
         self.modules
             .iter()
-            .filter(|(_, cfg)| **cfg != ViewPanelConfig::MODULE_DEFAULT)
+            .filter(|(tile, cfg)| {
+                // Zamknięty asystent też jest zapisany: profil bez niego to profil sprzed `3B`.
+                **tile == Tile::Assistant || **cfg != ViewPanelConfig::MODULE_DEFAULT
+            })
             .map(|(tile, cfg)| (tile.id().to_string(), cfg.clone()))
             .collect()
     }
 
-    /// Wczytuje ustawienia modułów; nieznane identyfikatory i panele są pomijane.
+    /// Wczytuje ustawienia modułów; nieznane identyfikatory i panele są pomijane. Asystent, o
+    /// którym profil nic nie wie, zostaje, jak był.
     pub fn set_module_panels(&mut self, panels: &BTreeMap<String, ViewPanelConfig>) {
+        let assistant = self.modules.remove(&Tile::Assistant);
         self.modules = panels
             .iter()
             .filter_map(|(id, cfg)| {
@@ -177,6 +188,9 @@ impl ViewsState {
                     .map(|tile| (tile, cfg.clone()))
             })
             .collect();
+        if let Some(assistant) = assistant {
+            self.modules.entry(Tile::Assistant).or_insert(assistant);
+        }
     }
 
     /// Liczba kafelków zajmujących pulpit lub własne okno systemowe; moduły liczą się
@@ -228,7 +242,7 @@ mod tests {
         ids.dedup();
         assert_eq!(ids.len(), Tile::ALL.len());
         assert_eq!(Tile::from_id("unknown"), None);
-        assert_eq!(Tile::ALL.iter().filter(|t| t.is_module()).count(), 6);
+        assert_eq!(Tile::ALL.iter().filter(|t| t.is_module()).count(), 7);
     }
 
     #[test]

@@ -226,9 +226,21 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   `docs/ANTENNA_COMPARISON.md`.
 - `MY_ANTENNA`: a switch in the same window, off by default, writes the chosen antenna to new QSOs from the
   entry form and the contest window.
+- **Where to call now?** in the Operator Assistant window: at most five needed stations from the spots of the
+  last 15 minutes (can be changed), each once, on its best band. Each one says why: the new entity, band,
+  mode, slot, reference or contest multiplier; who hears it closest to the station; whether the own signal
+  was reported near it on this band in the last hour; the propagation model; and twilight on the low bands.
+  The points of every part can be unfolded and add up to the result; missing data is named and takes no
+  points away. "Go to it" tunes like a click on the spot, and separate buttons turn the antenna along the
+  short or the long path. Nothing is tuned or turned without a click, and the list does not change its order
+  under the pointer or the keyboard focus. Bands and modes without a transmitter can be switched off, and a
+  station can be hidden for an hour. The stations of the list are marked on the world map.
 
 ### Changed
 
+- The Operator Assistant is a module like the statistics or the awards: it can be a window or a docked
+  tile, it is remembered as open or closed, and it belongs to the station profile. The box "Always visible"
+  is removed, because the program saved the open or closed state over it.
 - The propagation panel has data again: NOAA SWPC replaces HamQTH, which was disabled in `1.4.0`. The
   latitude of the auroral oval, which only HamQTH gave, is no longer shown.
 - All background queries share one limiter. The time of the last query is saved, so a restart, clicks
@@ -336,6 +348,8 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   the list of duplicates and the award details of the previous log are cleared.
 - The award status and the propagation of the typed station follow a change of the band and the mode.
 - Wiping the callsign in the contest window also clears the country and the data of the station.
+- The spot list lost the mark of a row from the `sh/dx` history of the node, so such a row looked like a
+  live report. Now it keeps the mark until somebody reports the station again.
 
 ---
 

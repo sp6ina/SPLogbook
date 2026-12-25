@@ -4,6 +4,9 @@
 //! Ocena spotów klastra względem aktywnego dziennika (`v1.6.0` #1, `1C.1`): podłączenie
 //! migawki „needed” ([`crate::gui::state::needed`]) do potoku dziennika i odznak.
 
+#[path = "app_call_advice.rs"]
+pub(crate) mod call_advice;
+
 use super::SpLogApp;
 use crate::cluster::spot_awards::{SpotAward, SpotRefs};
 use crate::cluster::spot_info::{self, SpotMode};

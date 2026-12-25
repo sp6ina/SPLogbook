@@ -208,7 +208,7 @@ impl SpLogApp {
     }
 }
 
-fn utc_hour_and_day(now: i64) -> (f64, u32) {
+pub(super) fn utc_hour_and_day(now: i64) -> (f64, u32) {
     let now = jiff::Timestamp::from_second(now).unwrap_or_default();
     let utc = jiff::tz::TimeZone::UTC.to_datetime(now);
     let hour = f64::from(utc.hour()) + f64::from(utc.minute()) / 60.0;

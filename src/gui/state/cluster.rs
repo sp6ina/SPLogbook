@@ -297,6 +297,8 @@ pub struct ClusterState {
     pub skimmer_control: crate::cluster::skimmer_node::SkimmerControl,
     /// F-08: spoty i zapowiedzi serwisów POTA i WWFF.
     pub awards: AwardFeedState,
+    /// Lista „Gdzie teraz zawołać?”.
+    pub advice: super::call_advice::CallAdviceState,
 }
 
 impl ClusterState {
@@ -339,6 +341,7 @@ impl Default for ClusterState {
             cmd_tx: None,
             skimmer_control: crate::cluster::skimmer_node::SkimmerControl::default(),
             awards: AwardFeedState::default(),
+            advice: super::call_advice::CallAdviceState::default(),
         }
     }
 }

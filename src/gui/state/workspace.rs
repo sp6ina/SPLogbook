@@ -38,7 +38,7 @@ impl DockWorkspace {
     }
 
     /// Canonical order of tile identifiers used when building or synchronizing the dock tree.
-    pub fn all_tile_ids() -> [&'static str; 15] {
+    pub fn all_tile_ids() -> [&'static str; 16] {
         Tile::ALL.map(Tile::id)
     }
 

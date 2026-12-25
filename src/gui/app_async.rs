@@ -437,6 +437,7 @@ impl SpLogApp {
         crate::cluster::aggregator::sanitize_spot(&mut spot);
         self.locate_spot(&mut spot);
         self.locate_skimmer(&mut spot);
+        self.note_reporter(&mut spot);
         let limits = self.spot_limits();
         let outcome = self.cluster.spots.ingest(spot, limits);
         if let crate::cluster::aggregator::SpotIngest::Rejected(reason) = outcome {

@@ -44,7 +44,7 @@ impl From<AlertSound> for Chime {
 }
 
 /// Znak bez sufiksów pracy (`/P`, `/QRP`…) i prefiksu kraju: najdłuższa część między `/`.
-fn home_call(call: &str) -> &str {
+pub(super) fn home_call(call: &str) -> &str {
     PrefixMatcher::strip_operational_suffixes(call)
         .split('/')
         .max_by_key(|part| part.len())

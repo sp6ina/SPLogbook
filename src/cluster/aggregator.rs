@@ -299,6 +299,33 @@ pub struct SpotOrigin {
     /// Wiersz historii `sh/dx`, o którą program prosi węzeł po połączeniu: stary spot z nowym
     /// czasem odbioru.
     pub history: bool,
+    /// Zgłaszający najbliżej operatora. Zgłoszenie starsze od nowego o ponad
+    /// [`DEDUP_WINDOW_SECS`] ustępuje nowemu, choćby było bliższe.
+    pub nearest: Option<Box<NearReport>>,
+}
+
+/// Kto zgłosił stację i jak daleko jest od operatora.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NearReport {
+    pub by: String,
+    /// Własny odbiornik operatora (dekod WSJT-X).
+    pub own: bool,
+    /// Odległość według środka kraju zgłaszającego.
+    pub km: u32,
+    pub at: i64,
+}
+
+fn nearer(old: Option<Box<NearReport>>, new: Option<Box<NearReport>>) -> Option<Box<NearReport>> {
+    let (Some(a), Some(b)) = (&old, &new) else {
+        return old.or(new);
+    };
+    let (fresh_only, old_is_fresher) = ((a.at - b.at).abs() > DEDUP_WINDOW_SECS, a.at > b.at);
+    let keep_old = if fresh_only || a.km == b.km {
+        old_is_fresher
+    } else {
+        a.km < b.km
+    };
+    if keep_old { old } else { new }
 }
 
 impl SpotOrigin {
@@ -313,6 +340,7 @@ impl SpotOrigin {
             human: None,
             mode: None,
             history: false,
+            nearest: None,
         }
     }
 
@@ -566,6 +594,8 @@ impl SpotAggregator {
                     mode,
                 })
             }),
+            history: spot.origin.history,
+            nearest: spot.origin.nearest.take(),
             ..SpotOrigin::new(source)
         };
         spot.origin
@@ -770,6 +800,8 @@ fn merge(mut old: DxSpot, mut new: DxSpot) -> DxSpot {
         (known, heard) => known.or(heard),
     };
     let is_skimmer = old.is_skimmer && new.is_skimmer;
+    let history = old.origin.history && new.origin.history;
+    let nearest = nearer(old.origin.nearest.take(), new.origin.nearest.take());
     let is_ft8 = old.is_ft8 || new.is_ft8;
     let mode = match (old.origin.mode.take(), new.origin.mode.take()) {
         (Some(known), Some(heard)) if known.at > heard.at => Some(known),
@@ -794,6 +826,8 @@ fn merge(mut old: DxSpot, mut new: DxSpot) -> DxSpot {
     fresh.origin.reports = reports;
     fresh.origin.reporters = reporters;
     fresh.origin.first_seen = first_seen;
+    fresh.origin.history = history;
+    fresh.origin.nearest = nearest;
     fresh
 }
 
@@ -829,6 +863,60 @@ mod tests {
 
     fn pota(reference: &str, seen: i64) -> SpotAwards {
         SpotAwards::one(AwardProgram::Pota, reference, seen)
+    }
+
+    fn near(by: &str, km: u32, at: i64) -> DxSpot {
+        let mut spot = spot(SpotSource::Telnet, "OH2XYZ", 14_025.0, at);
+        spot.spotter = by.to_string();
+        spot.origin.nearest = Some(Box::new(NearReport {
+            by: by.to_string(),
+            own: false,
+            km,
+            at,
+        }));
+        spot
+    }
+
+    #[test]
+    fn v160_3b_the_nearest_reporter_survives_merging() {
+        let mut list = SpotAggregator::new();
+        let nearest = |list: &SpotAggregator| {
+            let near = list[0].origin.nearest.as_ref();
+            near.map(|near| (near.by.clone(), near.km))
+        };
+        let expect = |by: &str, km: u32| Some((by.to_string(), km));
+        list.ingest(near("SP7VV", 180, NOW), LIMITS);
+        list.ingest(near("K3LR", 6900, NOW + 60), LIMITS);
+        assert_eq!(nearest(&list), expect("SP7VV", 180), "a closer one stays");
+        list.ingest(near("DL8TST", 90, NOW + 120), LIMITS);
+        assert_eq!(nearest(&list), expect("DL8TST", 90));
+        list.ingest(
+            spot(SpotSource::Pota, "OH2XYZ", 14_025.0, NOW + 180),
+            LIMITS,
+        );
+        assert_eq!(nearest(&list), expect("DL8TST", 90), "unknown distance");
+        for minutes in [10, 20] {
+            list.ingest(near("K3LR", 6900, NOW + minutes * 60), LIMITS);
+        }
+        assert_eq!(list.len(), 1);
+        assert_eq!(nearest(&list), expect("K3LR", 6900), "the old one is gone");
+    }
+
+    /// Wiersz `sh/dx` zostaje oznaczony na liście, dopóki nie zgłosi go ktoś na żywo.
+    #[test]
+    fn v160_3b_a_history_row_stays_marked_in_the_list() {
+        let mut list = SpotAggregator::new();
+        let mut row = spot(SpotSource::Telnet, "OH2XYZ", 14_025.0, NOW);
+        row.origin.history = true;
+        list.ingest(row.clone(), LIMITS);
+        assert!(list[0].origin.history);
+        list.ingest(row, LIMITS);
+        assert!(list[0].origin.history, "two rows of history");
+        list.ingest(
+            spot(SpotSource::Telnet, "OH2XYZ", 14_025.0, NOW + 5),
+            LIMITS,
+        );
+        assert!(!list[0].origin.history, "a live report");
     }
 
     #[test]

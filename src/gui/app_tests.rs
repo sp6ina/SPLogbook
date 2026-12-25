@@ -6721,7 +6721,7 @@ fn module_layout_survives_config_save_and_profiles() {
             .keys()
             .map(String::as_str)
             .collect::<Vec<_>>(),
-        ["awards", "contest"]
+        ["assistant", "awards", "contest"]
     );
     let text = serde_json::to_string(&cfg).unwrap();
     let back: AppConfig = serde_json::from_str(&text).unwrap();
@@ -15204,6 +15204,8 @@ mod bandmap_status;
 mod antenna_compare;
 #[path = "app_calendar_tests.rs"]
 mod calendar;
+#[path = "app_call_advice_tests.rs"]
+mod call_advice;
 #[path = "app_call_history_tests.rs"]
 mod call_history;
 #[path = "app_call_panel_tests.rs"]

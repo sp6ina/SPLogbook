@@ -12,6 +12,7 @@ use crate::core::propagation::{
     PropagationForecast,
 };
 use crate::gui::app::SpLogApp;
+use crate::gui::state::Tile;
 use crate::gui::theme::{Palette, ThemeExt};
 use eframe::egui;
 
@@ -151,12 +152,18 @@ fn current_band(app: &SpLogApp) -> String {
     "20m".to_string()
 }
 
-/// Rysuje okno asystenta operatora, jeśli jest włączone.
+/// Okno asystenta, gdy moduł jest otwarty i odpięty.
 pub fn render_operator_assistant(app: &mut SpLogApp, ctx: &egui::Context) {
-    if !app.gui.windows.show_operator_assistant {
-        return;
-    }
+    let lang = app.gui.appearance.language;
+    let window = egui::Window::new(tr(key::ASSISTANT_WINDOW_TITLE, lang))
+        .default_size([520.0, 640.0])
+        .vscroll(true)
+        .resizable(true);
+    app.show_module_window(ctx, Tile::Assistant, window, render_operator_assistant_body);
+}
 
+/// Treść asystenta (okno albo kafelek): „Gdzie teraz zawołać?”, a pod nią prognozy pasm.
+pub fn render_operator_assistant_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     let forecasts = app.solar_band_forecasts();
     let k_index = app.solar.k_index_now().map_or(0, u32::from);
     let band = current_band(app);
@@ -191,154 +198,127 @@ pub fn render_operator_assistant(app: &mut SpLogApp, ctx: &egui::Context) {
             _ => None,
         };
 
-    let mut open = app.gui.windows.show_operator_assistant;
-    egui::Window::new(tr(key::ASSISTANT_WINDOW_TITLE, lang))
-        .open(&mut open)
-        .default_size([460.0, 380.0])
-        .resizable(true)
-        .show(ctx, |ui| {
-            let palette = ui.palette();
-            ui.horizontal(|ui| {
-                let (icon, color) = if app.cat.rig_state.connected {
-                    ("📻", palette.accent)
-                } else {
-                    ("⛔", palette.text_muted)
-                };
-                ui.label(egui::RichText::new(icon).size(20.0));
-                if app.cat.rig_state.connected {
-                    let mhz = app.cat.rig_state.frequency_hz as f64 / 1_000_000.0;
+    let palette = ui.palette();
+    ui.horizontal(|ui| {
+        let (icon, color) = if app.cat.rig_state.connected {
+            ("📻", palette.accent)
+        } else {
+            ("⛔", palette.text_muted)
+        };
+        ui.label(egui::RichText::new(icon).size(20.0));
+        if app.cat.rig_state.connected {
+            let mhz = app.cat.rig_state.frequency_hz as f64 / 1_000_000.0;
+            ui.label(
+                egui::RichText::new(format!(
+                    "{:.3} MHz · {} · {}",
+                    mhz, app.cat.rig_state.mode, band
+                ))
+                .strong()
+                .size(15.0)
+                .color(color),
+            );
+        } else {
+            ui.label(
+                egui::RichText::new(
+                    Msg::new(key::ASSISTANT_BAND_CAT_DISCONNECTED)
+                        .arg("band", &band)
+                        .text(lang),
+                )
+                .strong()
+                .size(15.0)
+                .color(color),
+            );
+        }
+    });
+
+    ui.separator();
+    crate::gui::call_advice_view::render(app, ui);
+    ui.separator();
+    // Nagłówek rekomendacji.
+    ui.label(
+        egui::RichText::new(&rec.headline)
+            .size(16.0)
+            .strong()
+            .color(palette.accent),
+    );
+
+    ui.add_space(6.0);
+    ui.label(egui::RichText::new(tr(key::ASSISTANT_BEST_BANDS_NOW, lang)).strong());
+    if gap.is_some() {
+        ui.label(tr(key::ASSISTANT_NO_DATA, lang));
+    } else if rec.best_bands.is_empty() {
+        ui.label(
+            egui::RichText::new(tr(key::ASSISTANT_NO_BANDS_OPEN, lang))
+                .italics()
+                .color(palette.text_muted),
+        );
+    } else {
+        for band in &rec.best_bands {
+            ui.label(format!("   🟢 {band}"));
+        }
+    }
+
+    ui.add_space(4.0);
+    ui.label(format!(
+        "{}: {}",
+        tr(key::ASSISTANT_CURRENT_BAND_LBL, lang),
+        rec.current_band_status
+    ));
+
+    if !rec.advice.is_empty() {
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(tr(key::ASSISTANT_HINTS, lang)).strong());
+        for advice in &rec.advice {
+            ui.label(egui::RichText::new(advice).color(palette.warning));
+        }
+    }
+
+    // Prognozy wszystkich pasm (zwarta tabela).
+    ui.add_space(8.0);
+    ui.separator();
+    ui.label(egui::RichText::new(tr(key::ASSISTANT_BAND_FORECASTS, lang)).strong());
+    egui::ScrollArea::vertical()
+        .max_height(140.0)
+        .show(ui, |ui| {
+            egui::Grid::new("assistant_bands_grid")
+                .num_columns(4)
+                .spacing([16.0, 2.0])
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new(tr(key::ASSISTANT_COL_BAND, lang)).strong());
+                    ui.label(egui::RichText::new(tr(key::ASSISTANT_COL_STATUS, lang)).strong());
                     ui.label(
-                        egui::RichText::new(format!(
-                            "{:.3} MHz · {} · {}",
-                            mhz, app.cat.rig_state.mode, band
-                        ))
-                        .strong()
-                        .size(15.0)
-                        .color(color),
+                        egui::RichText::new(tr(key::ASSISTANT_COL_RELIABILITY, lang)).strong(),
                     );
-                } else {
-                    ui.label(
-                        egui::RichText::new(
-                            Msg::new(key::ASSISTANT_BAND_CAT_DISCONNECTED)
-                                .arg("band", &band)
-                                .text(lang),
-                        )
-                        .strong()
-                        .size(15.0)
-                        .color(color),
-                    );
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .checkbox(
-                            &mut app.config.operator_assistant_enabled,
-                            tr(key::ASSISTANT_ALWAYS_VISIBLE, lang),
-                        )
-                        .changed()
-                    {
-                        app.save_station_config();
+                    ui.label(egui::RichText::new("S").strong());
+                    ui.end_row();
+                    for (name, forecast) in &forecasts {
+                        let (icon, color) = status_style(forecast.status, &palette);
+                        ui.label(egui::RichText::new(*name).strong());
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{icon} {}",
+                                band_status_label(forecast.status, lang)
+                            ))
+                            .color(color),
+                        );
+                        ui.label(format!("{}%", forecast.reliability_pct));
+                        ui.label(&forecast.signal_s_units);
+                        ui.end_row();
                     }
                 });
-            });
-
-            ui.add_space(4.0);
-            // Nagłówek rekomendacji.
-            ui.label(
-                egui::RichText::new(&rec.headline)
-                    .size(16.0)
-                    .strong()
-                    .color(palette.accent),
-            );
-
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new(tr(key::ASSISTANT_BEST_BANDS_NOW, lang)).strong());
-            if gap.is_some() {
-                ui.label(tr(key::ASSISTANT_NO_DATA, lang));
-            } else if rec.best_bands.is_empty() {
-                ui.label(
-                    egui::RichText::new(tr(key::ASSISTANT_NO_BANDS_OPEN, lang))
-                        .italics()
-                        .color(palette.text_muted),
-                );
-            } else {
-                for band in &rec.best_bands {
-                    ui.label(format!("   🟢 {band}"));
-                }
-            }
-
-            ui.add_space(4.0);
-            ui.label(format!(
-                "{}: {}",
-                tr(key::ASSISTANT_CURRENT_BAND_LBL, lang),
-                rec.current_band_status
-            ));
-
-            if !rec.advice.is_empty() {
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new(tr(key::ASSISTANT_HINTS, lang)).strong());
-                for advice in &rec.advice {
-                    ui.label(egui::RichText::new(advice).color(palette.warning));
-                }
-            }
-
-            // Prognozy wszystkich pasm (zwarta tabela).
-            ui.add_space(8.0);
-            ui.separator();
-            ui.label(egui::RichText::new(tr(key::ASSISTANT_BAND_FORECASTS, lang)).strong());
-            egui::ScrollArea::vertical()
-                .max_height(140.0)
-                .show(ui, |ui| {
-                    egui::Grid::new("assistant_bands_grid")
-                        .num_columns(4)
-                        .spacing([16.0, 2.0])
-                        .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(tr(key::ASSISTANT_COL_BAND, lang)).strong(),
-                            );
-                            ui.label(
-                                egui::RichText::new(tr(key::ASSISTANT_COL_STATUS, lang)).strong(),
-                            );
-                            ui.label(
-                                egui::RichText::new(tr(key::ASSISTANT_COL_RELIABILITY, lang))
-                                    .strong(),
-                            );
-                            ui.label(egui::RichText::new("S").strong());
-                            ui.end_row();
-                            for (name, forecast) in &forecasts {
-                                let (icon, color) = status_style(forecast.status, &palette);
-                                ui.label(egui::RichText::new(*name).strong());
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{icon} {}",
-                                        band_status_label(forecast.status, lang)
-                                    ))
-                                    .color(color),
-                                );
-                                ui.label(format!("{}%", forecast.reliability_pct));
-                                ui.label(&forecast.signal_s_units);
-                                ui.end_row();
-                            }
-                        });
-                });
-
-            if let Some(e) = &explanation {
-                ui.add_space(6.0);
-                ui.separator();
-                ui.label(
-                    egui::RichText::new(tr(key::ASSISTANT_EXPLAINABILITY, lang))
-                        .strong()
-                        .color(palette.success),
-                );
-                for bullet in explanation_lines(e, lang) {
-                    ui.label(egui::RichText::new(format!("• {bullet}")).small());
-                }
-            }
         });
 
-    if app.gui.windows.show_operator_assistant != open {
-        app.gui.windows.show_operator_assistant = open;
-        app.config.operator_assistant_enabled = open;
-        app.save_station_config();
+    if let Some(e) = &explanation {
+        ui.add_space(6.0);
+        ui.separator();
+        ui.label(
+            egui::RichText::new(tr(key::ASSISTANT_EXPLAINABILITY, lang))
+                .strong()
+                .color(palette.success),
+        );
+        for bullet in explanation_lines(e, lang) {
+            ui.label(egui::RichText::new(format!("• {bullet}")).small());
+        }
     }
 }
 

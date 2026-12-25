@@ -758,7 +758,7 @@ pub mod app_log_grid;
 #[path = "app_lookup.rs"]
 mod app_lookup;
 #[path = "app_needed.rs"]
-mod app_needed;
+pub(crate) mod app_needed;
 #[path = "app_plugins.rs"]
 mod app_plugins;
 #[path = "app_profiles.rs"]

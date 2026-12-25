@@ -714,9 +714,9 @@ pub(crate) const COMMANDS: &[Command] = &[
         label_key: key::MENU_OPERATOR_ASSISTANT,
         group: key::MENU_TOOLS,
         action: None,
-        keywords: "assistant operator ai",
+        keywords: "assistant operator call now needed dx advice",
         run: |app| {
-            app.gui.windows.show_operator_assistant = true;
+            app.open_tile(crate::gui::state::Tile::Assistant);
         },
     },
     Command {

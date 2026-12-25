@@ -17,7 +17,7 @@ use crate::gui::state::SpotBadgeKind;
 use crate::gui::state::spot_mark::SpotMark;
 
 /// Program z dziennikiem testowym i trwającą sesją zawodów `name`; okno zawodów jest zamknięte.
-fn contest_app(dir: &std::path::Path, name: &str) -> Box<SpLogApp> {
+pub(super) fn contest_app(dir: &std::path::Path, name: &str) -> Box<SpLogApp> {
     let mut app = status_app(dir);
     app.config.station.callsign = "SP6INA".to_string();
     app.config.station.cq_zone = 15;
@@ -27,7 +27,7 @@ fn contest_app(dir: &std::path::Path, name: &str) -> Box<SpLogApp> {
     app
 }
 
-const CQ_WW: &str = "CQ World Wide DX Contest (CW)";
+pub(super) const CQ_WW: &str = "CQ World Wide DX Contest (CW)";
 
 /// Zapisuje QSO formularzem, tak jak operator.
 fn work(app: &mut SpLogApp, call: &str, band: &str, mode: &str) {

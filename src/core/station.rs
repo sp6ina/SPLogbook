@@ -792,6 +792,9 @@ pub struct AppConfig {
     /// Porównanie anten i mocy.
     #[serde(default)]
     pub antenna_compare: AntennaCompareSettings,
+    /// „Gdzie teraz zawołać?” w oknie asystenta.
+    #[serde(default)]
+    pub call_advice: CallAdviceSettings,
 
     /// Reguły i cisza alertów spotów.
     #[serde(default)]
@@ -947,6 +950,7 @@ impl std::fmt::Debug for AppConfig {
             .field("data_sources", &self.data_sources)
             .field("world_map", &self.world_map)
             .field("antenna_compare", &self.antenna_compare)
+            .field("call_advice", &self.call_advice)
             .field("spot_alerts", &self.spot_alerts)
             .field("status_bar", &self.status_bar)
             .field("bandmap", &self.bandmap)
@@ -1024,6 +1028,39 @@ impl Default for AntennaCompareSettings {
             states: Vec::new(),
             pair_minutes: crate::core::antenna_compare::PAIR_MINUTES,
             write_my_antenna: false,
+        }
+    }
+}
+
+/// Lista „Gdzie teraz zawołać?”: wiek spotów oraz pasma i emisje, na których stacja nie nadaje.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct CallAdviceSettings {
+    pub spot_minutes: u16,
+    pub excluded_bands: Vec<String>,
+    /// Klasy emisji z [`Self::MODE_IDS`].
+    pub excluded_modes: Vec<String>,
+}
+
+impl CallAdviceSettings {
+    /// Nazwy klas emisji w kolejności [`crate::core::awards::views::mode_class`].
+    pub const MODE_IDS: [&'static str; 3] = ["cw", "phone", "digital"];
+
+    /// Czy stacja nadaje na tym paśmie i tą klasą emisji; nieznana emisja nie odpada.
+    #[must_use]
+    pub fn allows(&self, band: &str, class: Option<usize>) -> bool {
+        let mode = class.and_then(|class| Self::MODE_IDS.get(class));
+        !self.excluded_bands.iter().any(|excluded| excluded == band)
+            && !mode.is_some_and(|mode| self.excluded_modes.iter().any(|excluded| excluded == mode))
+    }
+}
+
+impl Default for CallAdviceSettings {
+    fn default() -> Self {
+        Self {
+            spot_minutes: crate::core::call_advice::SPOT_MINUTES,
+            excluded_bands: Vec::new(),
+            excluded_modes: Vec::new(),
         }
     }
 }
@@ -2245,6 +2282,7 @@ impl Default for AppConfig {
             data_sources: DataSourceSettings::default(),
             world_map: WorldMapSettings::default(),
             antenna_compare: AntennaCompareSettings::default(),
+            call_advice: CallAdviceSettings::default(),
             spot_alerts: crate::core::spot_alert::SpotAlertSettings::default(),
             status_bar: StatusBarConfig::default(),
             bandmap: crate::core::bandmap_view::BandmapConfig::default(),

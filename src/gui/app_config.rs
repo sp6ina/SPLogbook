@@ -36,7 +36,8 @@ impl SpLogApp {
         cfg.theme_preset = self.gui.appearance.theme_preset.id().to_string();
         cfg.cat_enabled = self.cat.connected;
         cfg.rest_api_enabled = self.runtime.rest_api_enabled;
-        cfg.operator_assistant_enabled = self.gui.windows.show_operator_assistant;
+        cfg.operator_assistant_enabled =
+            self.views.panel(crate::gui::state::Tile::Assistant).visible;
         cfg.propagation_history
             .clone_from(&self.solar.propagation_history);
 
@@ -381,7 +382,6 @@ impl SpLogApp {
             gui.chrome
                 .push_status_toast(crate::gui::state::ToastSeverity::Warning, text);
         }
-        gui.windows.show_operator_assistant = config.operator_assistant_enabled;
         gui
     }
 
@@ -557,7 +557,7 @@ mod tests {
         let cfg_path = temp.path().join("station_config.json");
         let mut app = build_test_app(cfg_path);
 
-        app.gui.windows.show_operator_assistant = true;
+        app.open_tile(crate::gui::state::Tile::Assistant);
         let mut cat_st = crate::cat::config::CatStationConfig::default();
         cat_st.rigs.push(crate::cat::config::RigConfig {
             id: crate::cat::routing::RigId::new("rig-1").unwrap(),

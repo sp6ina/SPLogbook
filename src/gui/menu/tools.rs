@@ -24,7 +24,7 @@ pub(super) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
             .button(icons::AI_ASSISTANT.label(tr(key::MENU_OPERATOR_ASSISTANT, lang)))
             .clicked()
         {
-            app.gui.windows.show_operator_assistant = true;
+            app.open_tile(crate::gui::state::Tile::Assistant);
             ui.close();
         }
         if ui

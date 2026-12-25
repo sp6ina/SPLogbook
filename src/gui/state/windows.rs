@@ -45,7 +45,6 @@ pub struct WindowState {
     pub theme_accent_draft: Option<crate::gui::theme_customizer::AccentDraft>,
     pub show_column_settings: bool,
     pub column_preset_name: String,
-    pub show_operator_assistant: bool,
     pub show_station_profiles_window: bool,
     /// Lista poleceń pola znaku.
     pub show_entry_commands: bool,
@@ -73,7 +72,6 @@ impl Default for WindowState {
             theme_accent_draft: None,
             show_column_settings: false,
             column_preset_name: String::new(),
-            show_operator_assistant: false,
             show_station_profiles_window: false,
             show_entry_commands: false,
         }
@@ -107,7 +105,6 @@ mod tests {
         assert!(!ws.show_quick_access_customizer);
         assert!(!ws.show_column_settings);
         assert_eq!(ws.column_preset_name, "");
-        assert!(!ws.show_operator_assistant);
         assert!(!ws.show_station_profiles_window);
     }
 }
