@@ -698,6 +698,14 @@ pub struct AppConfig {
     /// sprzed pierwszej wysyłki.
     #[serde(default)]
     pub upload_history_decided: Vec<String>,
+    /// Pobieranie nowych potwierdzeń przy starcie, najwyżej raz na dobę.
+    #[serde(default)]
+    pub lotw_fetch_daily: bool,
+    #[serde(default)]
+    pub eqsl_fetch_daily: bool,
+    /// Raport LoTW razem z danymi stacji, do uzupełnienia pustych pól.
+    #[serde(default)]
+    pub lotw_fetch_detail: bool,
 
     // DX Cluster Telnet
     pub cluster_host: String,
@@ -942,6 +950,9 @@ impl std::fmt::Debug for AppConfig {
             .field("live_auto_upload_cloudlog", &self.live_auto_upload_cloudlog)
             .field("lotw_collect_minutes", &self.lotw_collect_minutes)
             .field("upload_history_decided", &self.upload_history_decided)
+            .field("lotw_fetch_daily", &self.lotw_fetch_daily)
+            .field("eqsl_fetch_daily", &self.eqsl_fetch_daily)
+            .field("lotw_fetch_detail", &self.lotw_fetch_detail)
             .field("cluster_host", &self.cluster_host)
             .field("cluster_port", &self.cluster_port)
             .field("cluster_callsign", &self.cluster_callsign)
@@ -2261,6 +2272,9 @@ impl Default for AppConfig {
             live_auto_upload_cloudlog: false,
             lotw_collect_minutes: default_lotw_collect_minutes(),
             upload_history_decided: Vec::new(),
+            lotw_fetch_daily: false,
+            eqsl_fetch_daily: false,
+            lotw_fetch_detail: false,
 
             cluster_host: "dxcluster.pl".to_string(),
             cluster_port: 8000,

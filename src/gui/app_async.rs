@@ -710,11 +710,18 @@ impl SpLogApp {
                 crate::gui::state::online_sync::SyncEffect::QueueListed(list) => {
                     self.online.queue_list = list;
                 }
+                crate::gui::state::online_sync::SyncEffect::Fetched(service, result) => {
+                    self.finish_confirm_fetch(service, *result);
+                }
+                crate::gui::state::online_sync::SyncEffect::Rechecked(found) => {
+                    self.finish_recheck(&found);
+                }
             }
         }
         if rebuild {
             self.rebuild_awards_full();
         }
+        self.poll_confirmations();
     }
 
     /// Odbiór aktualizacji stanu i zalogowanych QSO z modułu JS8Call przez TCP API

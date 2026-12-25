@@ -33,7 +33,8 @@ const SECS_PER_DAY: i64 = 86_400;
 /// Zapytanie kandydatów: równości na `journal_id` i `callsign`, `IN` na pasmo (wariant małych
 /// i wielkich liter) oraz na datę (dzień potwierdzenia i ewentualnie dni sąsiednie). Wyrażenie
 /// daty jest identyczne z indeksem `idx_qso_qsl_match` (migracja 10).
-pub(super) const QSL_CANDIDATES_SQL: &str = "SELECT id, mode, qso_date, time_on FROM qso_records \
+pub(super) const QSL_CANDIDATES_SQL: &str = "SELECT id, mode, qso_date, time_on, station_callsign \
+     FROM qso_records \
      WHERE journal_id = ?1 AND callsign = ?2 AND band IN (?3, ?4) \
      AND REPLACE(qso_date, '-', '') IN (?5, ?6, ?7)";
 
@@ -47,6 +48,31 @@ pub struct QslConfirmationRecord<'a> {
     pub time_on: Option<&'a str>,
     /// Received date; `None` (or blank) keeps the date already stored (F20-R4).
     pub rdate: Option<&'a str>,
+    /// Własny znak, którego dotyczy potwierdzenie; `None` pasuje do każdego QSO dziennika.
+    pub own_call: Option<&'a str>,
+}
+
+/// Co stało się z potwierdzeniem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Placed {
+    /// QSO nie było dotąd potwierdzone w tym serwisie.
+    New(i64),
+    Known(i64),
+    Ambiguous,
+    Unmatched,
+}
+
+/// Czy QSO zrobiono pod znakiem `reported`. QSO bez własnego znaku ma znak dziennika, a gdy i
+/// tego nie ma, nie ma czego porównać.
+pub(super) fn same_own_call(
+    stored: Option<&str>,
+    journal_call: &str,
+    reported: Option<&str>,
+) -> bool {
+    let reported = reported.map(str::trim).unwrap_or_default();
+    let stored = stored.map(str::trim).filter(|call| !call.is_empty());
+    let own = stored.unwrap_or(journal_call.trim());
+    reported.is_empty() || own.is_empty() || own.eq_ignore_ascii_case(reported)
 }
 
 /// Potwierdzenie łączności odebrane z LoTW
@@ -93,6 +119,11 @@ enum Resolution {
     Matched(i64),
     Ambiguous,
     Unmatched,
+}
+
+/// Sekundy od 1970-01-01 dla daty i godziny QSO.
+pub(super) fn epoch_seconds(date: &str, time: &str) -> Option<i64> {
+    Some(epoch_day(date)? * SECS_PER_DAY + seconds_of_day(time)?)
 }
 
 /// Numer dnia od 1970-01-01 dla daty `YYYYMMDD` (myślniki są pomijane); `None` dla daty
@@ -161,7 +192,7 @@ fn seconds_of_day(time: &str) -> Option<i64> {
 
 /// Zgodność emisji jak w dotychczasowym SQL: równość bez względu na wielkość liter oraz
 /// wspólna grupa SSB/USB/LSB.
-fn modes_match(stored: &str, reported: &str) -> bool {
+pub(super) fn modes_match(stored: &str, reported: &str) -> bool {
     const PHONE: [&str; 3] = ["SSB", "USB", "LSB"];
     let stored = stored.trim().to_ascii_uppercase();
     let reported = reported.trim().to_ascii_uppercase();
@@ -171,6 +202,7 @@ fn modes_match(stored: &str, reported: &str) -> bool {
 fn resolve(
     select: &mut rusqlite::Statement<'_>,
     journal_id: &str,
+    journal_call: &str,
     rec: &QslConfirmationRecord<'_>,
 ) -> Result<Resolution> {
     let callsign = rec.callsign.trim().to_uppercase();
@@ -213,13 +245,15 @@ fn resolve(
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
             ))
         },
     )?;
     let mut candidates = Vec::new();
     for row in rows {
-        let (id, mode, qso_date, time_on) = row?;
-        if modes_match(&mode, rec.mode) {
+        let (id, mode, qso_date, time_on, own) = row?;
+        if modes_match(&mode, rec.mode) && same_own_call(own.as_deref(), journal_call, rec.own_call)
+        {
             candidates.push((id, qso_date, time_on));
         }
     }
@@ -230,7 +264,7 @@ fn resolve(
             let nearest = candidates
                 .iter()
                 .filter_map(|(id, qso_date, time_on)| {
-                    let at = epoch_day(qso_date)? * SECS_PER_DAY + seconds_of_day(time_on)?;
+                    let at = epoch_seconds(qso_date, time_on)?;
                     let distance = (at - reported_at).abs();
                     (distance <= QSL_MATCH_WINDOW_SECS).then_some((distance, *id))
                 })
@@ -253,8 +287,28 @@ impl LogDatabase {
         records: &[QslConfirmationRecord<'_>],
     ) -> Result<QslMatchReport> {
         let mut report = QslMatchReport::default();
+        for placed in self.place_confirmations(journal_id, "", channel, records)? {
+            report.confirmations += 1;
+            match placed {
+                Placed::New(_) | Placed::Known(_) => report.matched += 1,
+                Placed::Ambiguous => report.ambiguous += 1,
+                Placed::Unmatched => report.unmatched += 1,
+            }
+        }
+        Ok(report)
+    }
+
+    /// Oznacza potwierdzone QSO w jednej transakcji i mówi, co stało się z każdym potwierdzeniem.
+    pub(super) fn place_confirmations(
+        &self,
+        journal_id: &str,
+        journal_call: &str,
+        channel: QslChannel,
+        records: &[QslConfirmationRecord<'_>],
+    ) -> Result<Vec<Placed>> {
+        let mut all = Vec::with_capacity(records.len());
         if records.is_empty() {
-            return Ok(report);
+            return Ok(all);
         }
         let rcvd_col = channel.rcvd_column();
         let rdate_col = channel.rdate_column();
@@ -279,10 +333,13 @@ impl LogDatabase {
         {
             let mut select = tx.prepare(QSL_CANDIDATES_SQL)?;
             let mut update = tx.prepare(&update_sql)?;
+            let mut known = tx.prepare(&format!(
+                "SELECT {rcvd_col} IS 'Y' FROM qso_records WHERE id = ?1"
+            ))?;
             for rec in records {
-                report.confirmations += 1;
-                match resolve(&mut select, journal_id, rec)? {
+                match resolve(&mut select, journal_id, journal_call, rec)? {
                     Resolution::Matched(id) => {
+                        let known: bool = known.query_row([id], |row| row.get(0))?;
                         let before = if per_row {
                             self.snapshot_qso(id)?
                         } else {
@@ -313,10 +370,14 @@ impl LogDatabase {
                                 }),
                             }
                         }
-                        report.matched += 1;
+                        all.push(if known {
+                            Placed::Known(id)
+                        } else {
+                            Placed::New(id)
+                        });
                     }
-                    Resolution::Ambiguous => report.ambiguous += 1,
-                    Resolution::Unmatched => report.unmatched += 1,
+                    Resolution::Ambiguous => all.push(Placed::Ambiguous),
+                    Resolution::Unmatched => all.push(Placed::Unmatched),
                 }
             }
         }
@@ -339,7 +400,7 @@ impl LogDatabase {
                 ),
             );
         }
-        Ok(report)
+        Ok(all)
     }
 
     fn mark_confirmed_scoped(
@@ -359,6 +420,7 @@ impl LogDatabase {
             qso_date,
             time_on: None,
             rdate: Some(rdate),
+            own_call: None,
         };
         Ok(self
             .mark_confirmed_batch_report(journal_id, channel, &[rec])?
@@ -434,6 +496,7 @@ impl LogDatabase {
                 qso_date: &c.qso_date,
                 time_on: c.qso_time.as_deref(),
                 rdate: c.qsl_rdate.as_deref(),
+                own_call: None,
             })
             .collect();
         self.mark_confirmed_batch_report(journal_id, QslChannel::Lotw, &records)
@@ -487,6 +550,7 @@ impl LogDatabase {
                 qso_date: &q.qso_date,
                 time_on: Some(q.time_on.as_str()),
                 rdate: rdate.as_deref(),
+                own_call: None,
             })
             .collect();
         self.mark_confirmed_batch_report(journal_id, QslChannel::Eqsl, &records)
@@ -551,44 +615,6 @@ pub fn apply_eqsl_confirmations_chunked(
             let guard = db.lock().unwrap_or_else(PoisonError::into_inner);
             guard.mark_eqsl_confirmed_batch_report(journal_id, chunk)?
         };
-        total.absorb(part);
-        between_chunks(&total);
-    }
-    Ok(total)
-}
-
-/// Jak [`apply_lotw_confirmations_chunked`], przez jedynego pisarza `DbHandle` (`10B.1b`,
-/// `B-03`): każda paczka to zadanie pisarza objęte `SwapGuard` (podmiana pliku bazy czeka na
-/// nie albo je odrzuca), delty po `COMMIT` docierają do `LogIndex`, dyplomów i cache stron.
-pub fn apply_lotw_confirmations_via_handle(
-    db: &super::DbHandle,
-    journal_id: &str,
-    confirmations: &[LotwConfirmation],
-    mut between_chunks: impl FnMut(&QslMatchReport),
-) -> std::result::Result<QslMatchReport, super::DbError> {
-    let mut total = QslMatchReport::default();
-    for chunk in confirmations.chunks(QSL_MATCH_CHUNK_SIZE) {
-        let (journal, chunk) = (journal_id.to_string(), chunk.to_vec());
-        let part =
-            db.write_blocking(move |db| db.mark_lotw_confirmed_batch_report(&journal, &chunk))?;
-        total.absorb(part);
-        between_chunks(&total);
-    }
-    Ok(total)
-}
-
-/// Jak [`apply_eqsl_confirmations_chunked`], przez jedynego pisarza `DbHandle` (`B-03`).
-pub fn apply_eqsl_confirmations_via_handle(
-    db: &super::DbHandle,
-    journal_id: &str,
-    qsos: &[crate::core::qso::QsoRecord],
-    mut between_chunks: impl FnMut(&QslMatchReport),
-) -> std::result::Result<QslMatchReport, super::DbError> {
-    let mut total = QslMatchReport::default();
-    for chunk in qsos.chunks(QSL_MATCH_CHUNK_SIZE) {
-        let (journal, chunk) = (journal_id.to_string(), chunk.to_vec());
-        let part =
-            db.write_blocking(move |db| db.mark_eqsl_confirmed_batch_report(&journal, &chunk))?;
         total.absorb(part);
         between_chunks(&total);
     }

@@ -3,10 +3,14 @@
 
 //! Online synchronization UI state (LoTW, eQSL, Club Log, etc.).
 
+use crate::cloud::confirm_fetch::{FetchDone, FetchError};
 use crate::cloud::upload_plan::UploadTarget;
 use crate::cloud::upload_worker::UploadEvent;
+use crate::core::confirm_sync::ConfirmService;
+use crate::core::database::confirm_match::Applied;
 use crate::core::database::upload_checkpoint::InterruptedUploadPlan;
 use crate::core::database::upload_queue::QueueItem;
+use crate::gui::confirm_fetch_view::ConfirmUi;
 use crate::gui::online_sync_upload::FirstUpload;
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
@@ -17,6 +21,15 @@ use std::sync::{Arc, atomic::Ordering};
 /// (sukces, błąd lub anulowanie), więc przycisk w UI nie zostaje zablokowany na stałe.
 #[derive(Debug)]
 pub struct BusyGuard(Arc<AtomicBool>);
+
+impl BusyGuard {
+    /// Zapala znacznik do zwolnienia strażnika.
+    #[must_use]
+    pub fn take(flag: &Arc<AtomicBool>) -> Self {
+        flag.store(true, Ordering::SeqCst);
+        Self(Arc::clone(flag))
+    }
+}
 
 impl Drop for BusyGuard {
     fn drop(&mut self) {
@@ -59,6 +72,10 @@ pub enum SyncEffect {
     AskFirstUpload(FirstUpload),
     /// Lista pozycji kolejki do okna.
     QueueListed(QueueList),
+    /// Wynik poboru potwierdzeń.
+    Fetched(ConfirmService, Box<Result<FetchDone, FetchError>>),
+    /// Czekające potwierdzenia, które znalazły swoje QSO.
+    Rechecked(Vec<(ConfirmService, Applied)>),
 }
 
 /// Pozycje jednego serwisu i liczby QSO zmienionych po wysłaniu, wczytane w tle.
@@ -95,6 +112,8 @@ pub struct OnlineSyncUiState {
     pub lotw_download_busy: Arc<AtomicBool>,
     /// Trwa pobieranie skrzynki odbiorczej eQSL (wyłącznie informacja zwrotna w UI).
     pub eqsl_download_busy: Arc<AtomicBool>,
+    /// Pobieranie potwierdzeń: znaczniki, wynik i czekające.
+    pub confirm: ConfirmUi,
     /// Przerwane plany wysyłki z trwałych checkpointów (F-07). Odświeżane po starcie, po
     /// przejściu na zakładkę kolejki, przyciskiem i po każdej akcji — nigdy przy rysowaniu.
     pub interrupted_plans: Vec<InterruptedUploadPlan>,
@@ -121,6 +140,7 @@ impl OnlineSyncUiState {
             queue_listed: None,
             lotw_download_busy: Arc::new(AtomicBool::new(false)),
             eqsl_download_busy: Arc::new(AtomicBool::new(false)),
+            confirm: ConfirmUi::default(),
             interrupted_plans: Vec::new(),
             pending_discard: None,
         }
@@ -129,15 +149,22 @@ impl OnlineSyncUiState {
     /// Oznacza pobieranie LoTW jako „w toku”; flaga wraca do `false` po zwolnieniu strażnika.
     #[must_use]
     pub fn begin_lotw_download(&self) -> BusyGuard {
-        self.lotw_download_busy.store(true, Ordering::SeqCst);
-        BusyGuard(Arc::clone(&self.lotw_download_busy))
+        BusyGuard::take(&self.lotw_download_busy)
     }
 
     /// Oznacza pobieranie eQSL jako „w toku”; flaga wraca do `false` po zwolnieniu strażnika.
     #[must_use]
     pub fn begin_eqsl_download(&self) -> BusyGuard {
-        self.eqsl_download_busy.store(true, Ordering::SeqCst);
-        BusyGuard(Arc::clone(&self.eqsl_download_busy))
+        BusyGuard::take(&self.eqsl_download_busy)
+    }
+
+    /// Znacznik trwającego poboru serwisu.
+    #[must_use]
+    pub const fn fetch_busy(&self, service: ConfirmService) -> &Arc<AtomicBool> {
+        match service {
+            ConfirmService::Lotw => &self.lotw_download_busy,
+            ConfirmService::Eqsl => &self.eqsl_download_busy,
+        }
     }
 }
 

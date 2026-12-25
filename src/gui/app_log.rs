@@ -450,6 +450,7 @@ impl SpLogApp {
             if !delta.touches(&journal) {
                 continue;
             }
+            self.online.confirm.note_delta(&delta);
             if let crate::core::database::QsoDelta::JournalReset { .. } = delta.as_ref() {
                 self.request_log_load(steps::ALL);
                 drained.reset = true;

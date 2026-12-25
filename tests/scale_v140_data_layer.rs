@@ -13,8 +13,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use splogbook::cloud::lotw::LotwConfirmation;
-use splogbook::core::database::qsl::{QSL_MATCH_CHUNK_SIZE, apply_lotw_confirmations_chunked};
+use splogbook::core::database::qsl::{
+    LotwConfirmation, QSL_MATCH_CHUNK_SIZE, apply_lotw_confirmations_chunked,
+};
 use splogbook::core::database::{LATEST_SCHEMA_VERSION, LogDatabase};
 use splogbook::core::qso::QsoRecord;
 

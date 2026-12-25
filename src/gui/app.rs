@@ -377,7 +377,9 @@ impl SpLogApp {
         self.start_wsjtx_link();
         self.start_uploads();
         if let Some(data_dir) = self.paths.active_db_path.parent() {
+            let data_dir = data_dir.to_path_buf();
             self.feeds = crate::gui::state::FeedsState::online(&data_dir.join("online_data"));
+            self.start_confirmations(&data_dir);
         }
         self.start_plugins();
 

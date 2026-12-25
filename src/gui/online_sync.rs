@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 use crate::cloud::lotw::detect_tqsl_path;
+use crate::core::confirm_sync::ConfirmService;
 use crate::core::i18n::{Msg, key, tr};
 use crate::gui::app::SpLogApp;
 use crate::gui::theme::ThemeExt;
@@ -12,6 +13,7 @@ pub use crate::gui::state::SyncTab;
 /// Kompaktowe okno dialogowe synchronizacji z serwisami online i ARRL LoTW
 pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
     crate::gui::upload_queue_view::render_first_upload(app, ctx);
+    crate::gui::confirm_fetch_view::render_result(app, ctx);
     if !app.online.show_online_sync_window {
         return;
     }
@@ -36,7 +38,11 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
             ui.vertical(|ui| {
                 // Nagłówek i status
                 ui.horizontal(|ui| {
-                    ui.heading(egui::RichText::new(tr(key::SYNC_WINDOW_TITLE, lang)).size(15.0).color(palette.accent));
+                    ui.heading(
+                        egui::RichText::new(tr(key::SYNC_WINDOW_TITLE, lang))
+                            .size(15.0)
+                            .color(palette.accent),
+                    );
                 });
                 ui.separator();
 
@@ -46,14 +52,32 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                     ui.selectable_value(&mut active_tab, SyncTab::Eqsl, "📨 eQSL.cc");
                     ui.selectable_value(&mut active_tab, SyncTab::Clublog, "📡 Club Log");
                     ui.selectable_value(&mut active_tab, SyncTab::QrzHamqth, "📖 QRZ & HamQTH");
-                    ui.selectable_value(&mut active_tab, SyncTab::CloudlogHrdlog, "☁ Cloudlog / HRDLog");
+                    ui.selectable_value(
+                        &mut active_tab,
+                        SyncTab::CloudlogHrdlog,
+                        "☁ Cloudlog / HRDLog",
+                    );
                     ui.selectable_value(&mut active_tab, SyncTab::Fldigi, "💻 FLDigi");
                     ui.selectable_value(&mut active_tab, SyncTab::Js8Call, "📻 JS8Call");
                     ui.selectable_value(&mut active_tab, SyncTab::PskReporter, "📡 PSK Reporter");
                     ui.selectable_value(&mut active_tab, SyncTab::N1mm, "📻 N1MM Broadcast");
-                    ui.selectable_value(&mut active_tab, SyncTab::Databases, tr(key::SYNC_TAB_DATABASES, lang));
-                    ui.selectable_value(&mut active_tab, SyncTab::Queue, tr(key::SYNC_TAB_QUEUE, lang));
-                    ui.selectable_value(&mut active_tab, SyncTab::Logs, Msg::new(key::SYNC_TAB_LOGS).arg("count", app.online.online_sync_logs.len()).text(lang));
+                    ui.selectable_value(
+                        &mut active_tab,
+                        SyncTab::Databases,
+                        tr(key::SYNC_TAB_DATABASES, lang),
+                    );
+                    ui.selectable_value(
+                        &mut active_tab,
+                        SyncTab::Queue,
+                        tr(key::SYNC_TAB_QUEUE, lang),
+                    );
+                    ui.selectable_value(
+                        &mut active_tab,
+                        SyncTab::Logs,
+                        Msg::new(key::SYNC_TAB_LOGS)
+                            .arg("count", app.online.online_sync_logs.len())
+                            .text(lang),
+                    );
                 });
                 ui.separator();
 
@@ -61,566 +85,830 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                 egui::ScrollArea::vertical()
                     .max_height(max_h - 135.0)
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        match active_tab {
-                            SyncTab::Lotw => {
-                                ui.group(|ui| {
-                                    ui.label(egui::RichText::new(tr(key::SYNC_TAB_LOTW, lang)).strong().size(13.0).color(palette.warning));
-                                    ui.separator();
+                    .show(ui, |ui| match active_tab {
+                        SyncTab::Lotw => {
+                            ui.group(|ui| {
+                                ui.label(
+                                    egui::RichText::new(tr(key::SYNC_TAB_LOTW, lang))
+                                        .strong()
+                                        .size(13.0)
+                                        .color(palette.warning),
+                                );
+                                ui.separator();
 
-                                    ui.horizontal(|ui| {
-                                        ui.label(tr(key::SYNC_TQSL_PATH, lang));
-                                        ui.add(egui::TextEdit::singleline(&mut app.config.lotw_tqsl_path).desired_width(260.0));
-                                        if ui.button(tr(key::SYNC_DETECT_BTN, lang)).clicked() {
-                                            if let Some(detected) = detect_tqsl_path() {
-                                                app.config.lotw_tqsl_path = detected.to_string_lossy().to_string();
-                                                app.online.online_sync_logs.push(Msg::new(key::SYNC_TQSL_DETECTED).arg("path", &app.config.lotw_tqsl_path).text(lang));
-                                            } else {
-                                                app.online.online_sync_logs.push(tr(key::SYNC_TQSL_NOT_FOUND, lang).to_string());
-                                            }
-                                        }
-                                    });
-
-                                    ui.horizontal(|ui| {
-                                        ui.label(tr(key::SYNC_STATION_LOCATION, lang));
-                                        ui.add(egui::TextEdit::singleline(&mut app.config.lotw_station_name).desired_width(180.0));
-                                    });
-
-                                    ui.horizontal(|ui| {
-                                        ui.label(tr(key::SYNC_LOTW_LOGIN, lang));
-                                        ui.add(egui::TextEdit::singleline(&mut app.config.lotw_username).desired_width(120.0));
-                                        ui.add_space(10.0);
-                                        ui.label(tr(key::SYNC_PASSWORD, lang));
-                                        ui.add(egui::TextEdit::singleline(&mut app.config.lotw_password).password(true).desired_width(120.0));
-                                    });
-
-                                    ui.horizontal(|ui| {
-                                        live_switch(ui, app, key::SYNC_LIVE_AUTO_UPLOAD, |c| &mut c.live_auto_upload_lotw);
-                                        let label = ui.label(tr(key::QUEUE_LOTW_COLLECT, lang));
-                                        if ui.add(egui::DragValue::new(&mut app.config.lotw_collect_minutes).range(0..=1440)).labelled_by(label.id).changed() {
-                                            app.apply_upload_settings();
-                                        }
-                                    });
-                                    ui.add_space(6.0);
-                                    let lotw_busy = app.online.lotw_download_busy.load(std::sync::atomic::Ordering::SeqCst);
-                                    if lotw_busy {
-                                        crate::gui::theme::status_badge(ui, &palette, crate::gui::theme::StatusKind::Busy, tr(key::SYNC_IN_PROGRESS, lang));
-                                    }
-                                    ui.horizontal(|ui| {
-                                        if upload_button(ui, app, crate::cloud::upload_plan::UploadTarget::Lotw, egui::RichText::new(format!("📤 {}", tr(key::SYNC_LOTW_TQSL, lang))).strong()) {
-                                            if app.config.lotw_tqsl_path.trim().is_empty() {
-                                                app.online.online_sync_logs.push(tr(key::SYNC_TQSL_NOT_FOUND, lang).to_string());
-                                            } else {
-                                                crate::gui::online_sync_upload::start_upload(app, crate::cloud::upload_plan::UploadTarget::Lotw, lang);
-                                            }
-                                        }
-
-                                        if ui.add_enabled(!lotw_busy, egui::Button::new(egui::RichText::new(format!("📥 {}", tr(key::SYNC_LOTW_DOWNLOAD, lang))))).clicked() {
-                                            if app.config.lotw_username.is_empty() || app.config.lotw_password.is_empty() {
-                                                app.online.online_sync_logs.push(tr(key::SYNC_LOTW_MISSING_CREDS, lang).to_string());
-                                            } else {
-                                                let tx = app.online.sync_log_tx.clone();
-                                                let busy_guard = app.online.begin_lotw_download();
-                                                let user = app.config.lotw_username.clone();
-                                                let pass = app.config.lotw_password.clone();
-                                                let db = app.services.db.clone();
-                                                let journal_id = app.active_journal.id.clone();
-                                                tokio::spawn(async move {
-                                                    let _busy_guard = busy_guard;
-                                                    let _ = tx.send((tr(key::SYNC_LOTW_DOWNLOADING, lang).to_string(), false));
-                                                    let lotw_client = crate::cloud::lotw::LotwClient::new(&user, &pass);
-                                                    let report_res = lotw_client.fetch_confirmations(None)
-                                                        .await
-                                                        .map_err(|e| e.to_string());
-                                                    match report_res {
-                                                        Ok(adif) => {
-                                                            // STAGE-V140-S1: paczki po QSL_MATCH_CHUNK_SIZE; `10B.1b` (B-03): każda
-                                                            // paczka to zadanie pisarza `DbHandle` (SwapGuard), delty po COMMIT
-                                                            // aktualizują indeks, dyplomy i strony — bez pełnej przebudowy.
-                                                            let outcome = tokio::task::spawn_blocking(move || {
-                                                                let confs = crate::cloud::lotw::parse_lotw_confirmations(&adif);
-                                                                crate::core::database::qsl::apply_lotw_confirmations_via_handle(&db, &journal_id, &confs, |_| {})
-                                                                    .map_err(|e| e.to_string())
-                                                            })
-                                                            .await
-                                                            .map_err(|e| e.to_string())
-                                                            .and_then(|result| result);
-                                                            match outcome {
-                                                                Ok(report) => {
-                                                                    let _ = tx.send((Msg::new(key::SYNC_LOTW_DOWNLOAD_SUCCESS).arg("count", report.confirmations).arg("updated", report.matched).text(lang), true));
-                                                                    if report.unmatched + report.ambiguous > 0 {
-                                                                        let _ = tx.send((Msg::new(key::SYNC_QSL_MATCH_SKIPPED).arg("service", "LoTW").arg("unmatched", report.unmatched).arg("ambiguous", report.ambiguous).text(lang), false));
-                                                                    }
-                                                                }
-                                                                Err(e) => {
-                                                                    let _ = tx.send((Msg::new(key::SYNC_LOTW_ERROR).arg("err", &e).text(lang), false));
-                                                                }
-                                                            }
-                                                        }
-                                                        Err(e) => {
-                                                            let _ = tx.send((Msg::new(key::SYNC_LOTW_ERROR).arg("err", &e).text(lang), false));
-                                                        }
-                                                    }
-                                                });
-                                            }
-                                        }
-                                    });
-                                });
-                            }
-                            SyncTab::Eqsl => {
-                                ui.group(|ui| {
-                                    ui.label(egui::RichText::new(tr(key::SYNC_TAB_EQSL, lang)).strong().size(13.0).color(palette.accent));
-                                    ui.separator();
-
-                                    ui.horizontal(|ui| {
-                                        ui.label(tr(key::SYNC_EQSL_USER, lang));
-                                        ui.add(egui::TextEdit::singleline(&mut app.config.eqsl_username).desired_width(120.0));
-                                        ui.add_space(10.0);
-                                        ui.label(tr(key::SYNC_EQSL_PASSWORD, lang));
-                                        ui.add(egui::TextEdit::singleline(&mut app.config.eqsl_password).password(true).desired_width(120.0));
-                                    });
-
-                                    live_switch(ui, app, key::SYNC_LIVE_AUTO_UPLOAD, |c| &mut c.live_auto_upload_eqsl);
-                                    ui.add_space(6.0);
-                                    let eqsl_busy = app.online.eqsl_download_busy.load(std::sync::atomic::Ordering::SeqCst);
-                                    if eqsl_busy {
-                                        crate::gui::theme::status_badge(ui, &palette, crate::gui::theme::StatusKind::Busy, tr(key::SYNC_IN_PROGRESS, lang));
-                                    }
-                                    ui.horizontal(|ui| {
-                                        if upload_button(ui, app, crate::cloud::upload_plan::UploadTarget::Eqsl, format!("📤 {}", tr(key::SYNC_EQSL_UPLOAD, lang))) {
-                                            if app.config.eqsl_username.is_empty() || app.config.eqsl_password.is_empty() {
-                                                app.online.online_sync_logs.push(tr(key::SYNC_EQSL_MISSING_CREDS, lang).to_string());
-                                            } else {
-                                                crate::gui::online_sync_upload::start_upload(app, crate::cloud::upload_plan::UploadTarget::Eqsl, lang);
-                                            }
-                                        }
-                                        if ui.add_enabled(!eqsl_busy, egui::Button::new(format!("📥 {}", tr(key::SYNC_EQSL_DOWNLOAD, lang)))).clicked() {
-                                            if app.config.eqsl_username.is_empty() || app.config.eqsl_password.is_empty() {
-                                                app.online.online_sync_logs.push(tr(key::SYNC_EQSL_MISSING_CREDS, lang).to_string());
-                                            } else {
-                                                let tx = app.online.sync_log_tx.clone();
-                                                let busy_guard = app.online.begin_eqsl_download();
-                                                let user = app.config.eqsl_username.clone();
-                                                let pass = app.config.eqsl_password.clone();
-                                                let db = app.services.db.clone();
-                                                let journal_id = app.active_journal.id.clone();
-                                                tokio::spawn(async move {
-                                                    let _busy_guard = busy_guard;
-                                                    let client = crate::cloud::eqsl::EqslClient::new(user, pass);
-                                                    let _ = tx.send((tr(key::SYNC_EQSL_DOWNLOADING_INBOX, lang).to_string(), false));
-                                                    match client.download_inbox_adif().await {
-                                                        Ok(adif) => {
-                                                            // STAGE-V140-S1: paczki po QSL_MATCH_CHUNK_SIZE; `10B.1b` (B-03): każda
-                                                            // paczka to zadanie pisarza `DbHandle` (SwapGuard), delty po COMMIT
-                                                            // aktualizują indeks, dyplomy i strony — bez pełnej przebudowy.
-                                                            let outcome = tokio::task::spawn_blocking(move || {
-                                                                let qsos = crate::core::adif::parse_adif(&adif);
-                                                                crate::core::database::qsl::apply_eqsl_confirmations_via_handle(&db, &journal_id, &qsos, |_| {})
-                                                                    .map_err(|e| e.to_string())
-                                                            })
-                                                            .await
-                                                            .map_err(|e| e.to_string())
-                                                            .and_then(|result| result);
-                                                            match outcome {
-                                                                Ok(report) => {
-                                                                    let _ = tx.send((Msg::new(key::SYNC_EQSL_DOWNLOAD_SUCCESS).arg("count", report.confirmations).arg("updated", report.matched).text(lang), true));
-                                                                    if report.unmatched + report.ambiguous > 0 {
-                                                                        let _ = tx.send((Msg::new(key::SYNC_QSL_MATCH_SKIPPED).arg("service", "eQSL").arg("unmatched", report.unmatched).arg("ambiguous", report.ambiguous).text(lang), false));
-                                                                    }
-                                                                }
-                                                                Err(e) => {
-                                                                    let _ = tx.send((Msg::new(key::SYNC_EQSL_ERROR).arg("err", &e).text(lang), false));
-                                                                }
-                                                            }
-                                                        }
-                                                        Err(e) => {
-                                                            let _ = tx.send((Msg::new(key::SYNC_EQSL_ERROR).arg("err", &e).text(lang), false));
-                                                        }
-                                                    }
-                                                });
-                                            }
-                                        }
-                                    });
-                                });
-                            }
-                            SyncTab::Clublog => {
-                                ui.group(|ui| {
-                                    ui.label(egui::RichText::new(tr(key::SYNC_TAB_CLUBLOG, lang)).strong().size(13.0).color(palette.success));
-                                    ui.separator();
-
-                                    ui.horizontal(|ui| {
-                                        ui.label(tr(key::SYNC_CALLSIGN, lang));
-                                        ui.add(egui::TextEdit::singleline(&mut app.config.clublog_callsign).desired_width(100.0));
-                                        ui.add_space(10.0);
-                                        ui.label(tr(key::WIZARD_EMAIL, lang));
-                                        ui.add(egui::TextEdit::singleline(&mut app.config.clublog_email).desired_width(160.0));
-                                    });
-
-                                    ui.horizontal(|ui| {
-                                        ui.label(tr(key::SYNC_PASSWORD, lang));
-                                        ui.add(egui::TextEdit::singleline(&mut app.config.clublog_password).password(true).desired_width(120.0));
-                                        ui.add_space(10.0);
-                                        ui.label(tr(key::SYNC_API_KEY_OPTIONAL, lang));
-                                        ui.add(egui::TextEdit::singleline(&mut app.config.clublog_api_key).desired_width(140.0));
-                                    });
-
-                                    ui.add_space(4.0);
-                                    live_switch(ui, app, key::SYNC_LIVE_AUTO_UPLOAD_CLUBLOG, |c| &mut c.live_auto_upload_clublog);
-
-                                    ui.add_space(6.0);
-                                    if upload_button(ui, app, crate::cloud::upload_plan::UploadTarget::ClubLog, format!("📤 {}", tr(key::SYNC_CLUBLOG_UPLOAD, lang))) {
-                                        if app.config.clublog_callsign.is_empty() || app.config.clublog_password.is_empty() {
-                                            app.online.online_sync_logs.push(tr(key::SYNC_CLUBLOG_MISSING_CREDS, lang).to_string());
-                                        } else {
-                                            crate::gui::online_sync_upload::start_upload(app, crate::cloud::upload_plan::UploadTarget::ClubLog, lang);
-                                        }
-                                    }
-                                });
-                            }
-                            SyncTab::QrzHamqth => {
-                                ui.group(|ui| {
-                                    ui.label(egui::RichText::new(tr(key::SYNC_TAB_QRZ, lang)).strong().size(13.0).color(palette.series(6)));
-                                    ui.separator();
-
-                                    ui.checkbox(&mut app.config.qrz_auto_lookup, tr(key::SYNC_AUTO_LOOKUP, lang));
-                                    live_switch(ui, app, key::SYNC_LIVE_AUTO_UPLOAD_QRZ, |c| &mut c.live_auto_upload_qrz);
-
-                                    ui.horizontal(|ui| {
-                                        ui.label(tr(key::SYNC_QRZ_LOGIN, lang));
-                                        ui.add(egui::TextEdit::singleline(&mut app.config.qrz_username).desired_width(120.0));
-                                        ui.add_space(10.0);
-                                        ui.label(tr(key::SYNC_QRZ_PASSWORD, lang));
-                                        ui.add(egui::TextEdit::singleline(&mut app.config.qrz_password).password(true).desired_width(120.0));
-                                    });
-
-                                    ui.horizontal(|ui| {
-                                        ui.label(tr(key::SYNC_QRZ_API_KEY, lang));
-                                        ui.add(egui::TextEdit::singleline(&mut app.config.qrz_api_key).desired_width(220.0));
-                                    });
-
-                                    ui.add_space(4.0);
-                                    if upload_button(ui, app, crate::cloud::upload_plan::UploadTarget::Qrz, format!("📤 {}", tr(key::SYNC_QRZ_UPLOAD, lang))) {
-                                        if app.config.qrz_api_key.is_empty() {
-                                            app.online.online_sync_logs.push(tr(key::SYNC_QRZ_MISSING_API_KEY, lang).to_string());
-                                        } else {
-                                            crate::gui::online_sync_upload::start_upload(app, crate::cloud::upload_plan::UploadTarget::Qrz, lang);
-                                        }
-                                    }
-                                });
-
-                                ui.add_space(6.0);
-
-                                ui.group(|ui| {
-                                    ui.label(egui::RichText::new(tr(key::SYNC_TAB_HAMQTH, lang)).strong().size(13.0).color(palette.series(1)));
-                                    ui.separator();
-                                    ui.horizontal(|ui| {
-                                        ui.label(tr(key::SYNC_HAMQTH_LOGIN, lang));
-                                        ui.add(egui::TextEdit::singleline(&mut app.config.hamqth_username).desired_width(120.0));
-                                        ui.add_space(10.0);
-                                        ui.label(tr(key::SYNC_HAMQTH_PASSWORD, lang));
-                                        ui.add(egui::TextEdit::singleline(&mut app.config.hamqth_password).password(true).desired_width(120.0));
-                                    });
-                                    live_switch(ui, app, key::SYNC_LIVE_AUTO_UPLOAD, |c| &mut c.live_auto_upload_hamqth);
-                                    if upload_button(ui, app, crate::cloud::upload_plan::UploadTarget::HamQth, tr(key::SYNC_HAMQTH_UPLOAD_BTN, lang)) {
-                                        if app.config.hamqth_username.is_empty() || app.config.hamqth_password.is_empty() {
-                                            app.online.online_sync_logs.push(tr(key::SYNC_HAMQTH_MISSING_CREDS, lang).to_string());
-                                        } else {
-                                            crate::gui::online_sync_upload::start_upload(app, crate::cloud::upload_plan::UploadTarget::HamQth, lang);
-                                        }
-                                    }
-                                });
-
-                                ui.add_space(6.0);
-
-                                ui.group(|ui| {
-                                    ui.label(egui::RichText::new(tr(key::SYNC_TAB_CALLBOOK_AGG, lang)).strong().size(13.0).color(palette.series(7)));
-                                    ui.separator();
-                                    let mut cache_changed = ui
-                                        .checkbox(
-                                            &mut app.config.callbook_cache_enabled,
-                                            tr(key::SYNC_CACHE_ENABLE, lang),
-                                        )
-                                        .changed();
-                                    if app.config.callbook_cache_enabled {
-                                        ui.horizontal(|ui| {
-                                            ui.label(tr(key::SYNC_CACHE_TTL_DAYS, lang));
-                                            if ui
-                                                .add(
-                                                    egui::DragValue::new(
-                                                        &mut app.config.callbook_cache_ttl_days,
-                                                    )
-                                                    .range(1..=365)
-                                                    .speed(0.1),
-                                                )
-                                                .changed()
-                                            {
-                                                cache_changed = true;
-                                            }
-                                        });
-                                    }
-                                    if cache_changed {
-                                        app.reload_local_callbook();
-                                        app.save_station_config();
-                                    }
-                                    ui.add_space(4.0);
-                                    ui.label(tr(key::SYNC_SOURCE_PRIORITY, lang));
-                                    let mut move_up: Option<usize> = None;
-                                    let mut move_down: Option<usize> = None;
-                                    let len = app.config.callbook_priority.len();
-                                    for (i, src) in app.config.callbook_priority.iter().enumerate() {
-                                        ui.horizontal(|ui| {
-                                            ui.label(format!("{}. {}", i + 1, callbook_source_label(*src, lang)));
-                                            if i > 0 && ui.small_button("⏶").clicked() {
-                                                move_up = Some(i);
-                                            }
-                                            if i + 1 < len && ui.small_button("⏷").clicked() {
-                                                move_down = Some(i);
-                                            }
-                                        });
-                                    }
-                                    if let Some(i) = move_up {
-                                        app.config.callbook_priority.swap(i, i - 1);
-                                    }
-                                    if let Some(i) = move_down {
-                                        app.config.callbook_priority.swap(i, i + 1);
-                                    }
-                                    if ui.button(tr(key::SYNC_RESET_PRIORITY_BTN, lang)).clicked() {
-                                        app.config.callbook_priority = crate::core::callbook::default_callbook_priority();
-                                    }
-                                });
-                            }
-                            SyncTab::CloudlogHrdlog => {
-                                ui.group(|ui| {
-                                    ui.label(egui::RichText::new(tr(key::SYNC_TAB_CLOUDLOG, lang)).strong().size(13.0).color(palette.accent));
-                                    ui.separator();
-                                    ui.horizontal(|ui| {
-                                        ui.label(tr(key::SYNC_SERVER_URL, lang));
-                                        ui.add(egui::TextEdit::singleline(&mut app.config.cloudlog_url).desired_width(220.0).hint_text("https://cloudlog.twojadomena.pl"));
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.label(tr(key::SYNC_CLOUDLOG_API_KEY, lang));
-                                        ui.add(egui::TextEdit::singleline(&mut app.config.cloudlog_api_key).password(true).desired_width(220.0));
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.label(tr(key::SYNC_CLOUDLOG_STATION_ID, lang));
-                                        ui.add(egui::TextEdit::singleline(&mut app.config.cloudlog_station_id).desired_width(80.0).hint_text("1"));
-                                    });
-                                    live_switch(ui, app, key::SYNC_LIVE_AUTO_UPLOAD, |c| &mut c.live_auto_upload_cloudlog);
-                                    if upload_button(ui, app, crate::cloud::upload_plan::UploadTarget::Cloudlog, tr(key::SYNC_CLOUDLOG_UPLOAD_BTN, lang)) {
-                                        if app.config.cloudlog_url.trim().is_empty() || app.config.cloudlog_api_key.trim().is_empty() {
-                                            app.online.online_sync_logs.push(tr(key::SYNC_CLOUDLOG_MISSING_CREDS, lang).to_string());
-                                        } else {
-                                            crate::gui::online_sync_upload::start_upload(app, crate::cloud::upload_plan::UploadTarget::Cloudlog, lang);
-                                        }
-                                    }
-                                });
-
-                                ui.add_space(6.0);
-
-                                ui.group(|ui| {
-                                    ui.label(egui::RichText::new(tr(key::SYNC_TAB_HRDLOG, lang)).strong().size(13.0).color(palette.warning));
-                                    ui.separator();
-                                    ui.horizontal(|ui| {
-                                        ui.label(tr(key::SYNC_CALLSIGN, lang));
-                                        ui.add(egui::TextEdit::singleline(&mut app.config.hrdlog_username).desired_width(100.0));
-                                        ui.add_space(10.0);
-                                        ui.label("Upload Code:");
-                                        ui.add(egui::TextEdit::singleline(&mut app.config.hrdlog_upload_code).password(true).desired_width(120.0));
-                                    });
-                                    live_switch(ui, app, key::SYNC_LIVE_AUTO_UPLOAD, |c| &mut c.live_auto_upload_hrdlog);
-                                    if upload_button(ui, app, crate::cloud::upload_plan::UploadTarget::HrdLog, tr(key::SYNC_HRDLOG_UPLOAD_BTN, lang)) {
-                                        if app.config.hrdlog_username.trim().is_empty() || app.config.hrdlog_upload_code.trim().is_empty() {
-                                            app.online.online_sync_logs.push(tr(key::SYNC_HRDLOG_MISSING_CREDS, lang).to_string());
-                                        } else {
-                                            crate::gui::online_sync_upload::start_upload(app, crate::cloud::upload_plan::UploadTarget::HrdLog, lang);
-                                        }
-                                    }
-                                });
-                            }
-                            SyncTab::N1mm => {
-                                ui.group(|ui| {
-                                    ui.label(egui::RichText::new(tr(key::SYNC_TAB_N1MM, lang)).strong().size(13.0).color(palette.accent));
-                                    ui.separator();
-                                    if ui.checkbox(&mut app.config.n1mm_broadcast_enabled, tr(key::SYNC_N1MM_ENABLE, lang)).changed() {
-                                        app.save_station_config();
-                                    }
-                                    ui.label(egui::RichText::new(tr(key::SYNC_N1MM_DESCRIPTION, lang)).small().color(palette.text_muted));
-                                    ui.add_space(6.0);
-                                    ui.horizontal(|ui| {
-                                        ui.label(tr(key::SYNC_LISTEN_ADDRESS, lang));
-                                        ui.add(egui::TextEdit::singleline(&mut app.config.n1mm_broadcast_host).desired_width(140.0));
-                                        ui.label("Port:");
-                                        ui.add(egui::DragValue::new(&mut app.config.n1mm_broadcast_port).range(1..=65535));
-                                    });
-                        ui.label(egui::RichText::new(Msg::new(key::SYNC_N1MM_DEFAULT_HINT).arg("port", crate::digital::n1mm::N1MM_DEFAULT_PORT).text(lang)).small().color(palette.text_muted));
-                                    ui.add_space(6.0);
-                                    if ui.button(tr(key::SYNC_SAVE_SETTINGS_BTN, lang)).clicked() {
-                                        app.save_station_config();
-                                        app.online.online_sync_logs.push(tr(key::SYNC_N1MM_SAVED, lang).to_string());
-                                    }
-                                });
-                            }
-                            SyncTab::Databases => {
-                                ui.group(|ui| {
-                                    ui.label(egui::RichText::new(tr(key::SYNC_TAB_REFERENCE_DATA, lang)).strong().size(13.0).color(palette.success));
-                                    ui.separator();
-                                    ui.label(tr(key::SYNC_REF_DATA_DESC, lang));
-                                    ui.add_space(4.0);
-                                    if ui.button(egui::RichText::new(tr(key::SYNC_REF_DATA_UPDATE_BTN, lang)).strong()).clicked() {
-                                        app.trigger_database_update();
-                                        app.online.online_sync_logs.push(tr(key::SYNC_REF_DATA_STARTED, lang).to_string());
-                                    }
-                                });
-                            }
-                            SyncTab::Fldigi => {
-                                ui.group(|ui| {
-                                    ui.label(egui::RichText::new(tr(key::SYNC_TAB_FLDIGI, lang)).strong().size(13.0).color(palette.accent));
-                                    ui.separator();
-                                    ui.horizontal(|ui| {
-                                        ui.label("Host FLDigi XML-RPC:");
-                                        ui.add(egui::TextEdit::singleline(&mut app.config.fldigi_host).desired_width(120.0));
-                                        ui.add_space(10.0);
-                                        ui.label("Port XML-RPC:");
-                                        let mut port_str = app.config.fldigi_port.to_string();
-                                        if ui.add(egui::TextEdit::singleline(&mut port_str).desired_width(60.0)).changed()
-                                            && let Ok(p) = port_str.trim().parse::<u16>() {
-                                                app.config.fldigi_port = p;
-                                            }
-                                    });
-                                    ui.add_space(6.0);
-                                    if ui.button(tr(key::SYNC_FLDIGI_TEST_BTN, lang)).clicked() {
-                                        let host = app.config.fldigi_host.clone();
-                                        let port = app.config.fldigi_port;
-                                        let sync_tx = app.online.sync_log_tx.clone();
-                                        tokio::spawn(async move {
-                                            let client = crate::digital::fldigi::FldigiClient::new(&host, port);
-                                            match client.get_version().await {
-                                                Ok(v) => {
-                                                    log::info!("FLDigi connected: {v}");
-                                                    let _ = sync_tx.send((Msg::new(key::SYNC_FLDIGI_CONNECTED).arg("version", &v).text(lang), false));
-                                                }
-                                                Err(e) => {
-                                                    log::warn!("FLDigi error: {e}");
-                                                    let _ = sync_tx.send((Msg::new(key::SYNC_FLDIGI_ERROR).arg("err", &e).text(lang), false));
-                                                }
-                                            }
-                                        });
-                                        app.save_station_config();
-                                        app.restart_fldigi();
-                                        app.digital.fldigi_test_result = Some(Msg::new(key::SYNC_FLDIGI_QUERY_SENT).arg("host", &app.config.fldigi_host).arg("port", app.config.fldigi_port).text(lang));
-                                    }
-                                    if let Some(ref res) = app.digital.fldigi_test_result {
-                                        ui.colored_label(palette.accent, res);
-                                    }
-                                    ui.separator();
-                                    crate::gui::fldigi_panel::settings(app, ui);
-                                });
-                            }
-                            SyncTab::Js8Call => {
-                                ui.group(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(tr(key::WIZARD_ENABLE_JS8CALL, lang))
-                                            .strong()
-                                            .size(13.0)
-                                            .color(palette.accent),
+                                ui.horizontal(|ui| {
+                                    ui.label(tr(key::SYNC_TQSL_PATH, lang));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut app.config.lotw_tqsl_path)
+                                            .desired_width(260.0),
                                     );
-                                    ui.separator();
-                                    if ui
-                                        .checkbox(
-                                            &mut app.digital.js8call_enabled,
-                                            tr(key::WIZARD_ENABLE_JS8CALL, lang),
+                                    if ui.button(tr(key::SYNC_DETECT_BTN, lang)).clicked() {
+                                        if let Some(detected) = detect_tqsl_path() {
+                                            app.config.lotw_tqsl_path =
+                                                detected.to_string_lossy().to_string();
+                                            app.online.online_sync_logs.push(
+                                                Msg::new(key::SYNC_TQSL_DETECTED)
+                                                    .arg("path", &app.config.lotw_tqsl_path)
+                                                    .text(lang),
+                                            );
+                                        } else {
+                                            app.online.online_sync_logs.push(
+                                                tr(key::SYNC_TQSL_NOT_FOUND, lang).to_string(),
+                                            );
+                                        }
+                                    }
+                                });
+
+                                ui.horizontal(|ui| {
+                                    ui.label(tr(key::SYNC_STATION_LOCATION, lang));
+                                    ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut app.config.lotw_station_name,
                                         )
+                                        .desired_width(180.0),
+                                    );
+                                });
+
+                                ui.horizontal(|ui| {
+                                    ui.label(tr(key::SYNC_LOTW_LOGIN, lang));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut app.config.lotw_username)
+                                            .desired_width(120.0),
+                                    );
+                                    ui.add_space(10.0);
+                                    ui.label(tr(key::SYNC_PASSWORD, lang));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut app.config.lotw_password)
+                                            .password(true)
+                                            .desired_width(120.0),
+                                    );
+                                });
+
+                                ui.horizontal(|ui| {
+                                    live_switch(ui, app, key::SYNC_LIVE_AUTO_UPLOAD, |c| {
+                                        &mut c.live_auto_upload_lotw
+                                    });
+                                    let label = ui.label(tr(key::QUEUE_LOTW_COLLECT, lang));
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(
+                                                &mut app.config.lotw_collect_minutes,
+                                            )
+                                            .range(0..=1440),
+                                        )
+                                        .labelled_by(label.id)
                                         .changed()
                                     {
-                                        if app.digital.js8call_enabled {
-                                            app.start_js8call_listener();
-                                        } else {
-                                            app.stop_js8call_listener();
-                                        }
-                                        app.save_station_config();
-                                    }
-                                    ui.horizontal(|ui| {
-                                        ui.label("Host:");
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut app.digital.js8call_host)
-                                                .desired_width(140.0),
-                                        );
-                                        ui.label("Port:");
-                                        ui.add(
-                                            egui::DragValue::new(&mut app.digital.js8call_port)
-                                                .range(1..=65535),
-                                        );
-                                    });
-                                    if app.digital.js8call_enabled {
-                                        ui.add_space(4.0);
-                                        ui.label(app.digital.js8call_status_text(lang));
-                                    }
-                                    ui.separator();
-                                    crate::gui::js8_panel::settings(app, ui);
-                                    ui.add_space(6.0);
-                                    if ui.button(tr(key::SYNC_SAVE_SETTINGS_BTN, lang)).clicked() {
-                                        app.save_station_config();
-                                        if app.digital.js8call_enabled {
-                                            app.stop_js8call_listener();
-                                            app.start_js8call_listener();
-                                        }
+                                        app.apply_upload_settings();
                                     }
                                 });
-                            }
-                            SyncTab::PskReporter => {
-                                ui.group(|ui| {
-                                    ui.label(egui::RichText::new(tr(key::SYNC_TAB_PSK_REPORTER, lang)).strong().size(13.0).color(palette.warning));
-                                    ui.separator();
-                                    let mut changed = crate::gui::hearing_view::render(app, ui);
-                                    ui.separator();
-                                    changed |= crate::gui::psk_send_view::render(app, ui);
-                                    if changed {
-                                        app.save_station_config();
-                                    }
-                                    ui.add_space(6.0);
-                                    if ui.button(tr(key::SYNC_OPEN_PSK_MAP_BTN, lang)).clicked() {
-                                        let url = format!("https://pskreporter.info/pskmap.html?callsign={}", app.config.station.callsign);
-                                        let _ = open::that(url);
-                                    }
-                                });
-                            }
-                            SyncTab::Queue => {
-                                ui.group(|ui| {
-                                    ui.label(egui::RichText::new(tr(key::SYNC_QUEUE_HEADING, lang)).strong().size(13.0).color(palette.accent));
-                                    ui.separator();
-                                    crate::gui::upload_queue_view::render(app, ui);
-                                    interrupted_plans_section(ui, app, lang, &mut plan_action);
-                                });
-                            }
-                            SyncTab::Logs => {
+                                ui.add_space(6.0);
                                 ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new(tr(key::SYNC_LOG_TITLE, lang)).strong());
-                                    if ui.button(tr(key::SYNC_CLEAR_LOGS_BTN, lang)).clicked() {
-                                        app.online.online_sync_logs.clear();
+                                    if upload_button(
+                                        ui,
+                                        app,
+                                        crate::cloud::upload_plan::UploadTarget::Lotw,
+                                        egui::RichText::new(format!(
+                                            "📤 {}",
+                                            tr(key::SYNC_LOTW_TQSL, lang)
+                                        ))
+                                        .strong(),
+                                    ) {
+                                        if app.config.lotw_tqsl_path.trim().is_empty() {
+                                            app.online.online_sync_logs.push(
+                                                tr(key::SYNC_TQSL_NOT_FOUND, lang).to_string(),
+                                            );
+                                        } else {
+                                            crate::gui::online_sync_upload::start_upload(
+                                                app,
+                                                crate::cloud::upload_plan::UploadTarget::Lotw,
+                                                lang,
+                                            );
+                                        }
                                     }
                                 });
                                 ui.separator();
-                                ui.group(|ui| {
-                                    egui::ScrollArea::vertical()
-                                        .max_height(200.0)
-                                        .stick_to_bottom(true)
-                                        .show(ui, |ui| {
-                                            if app.online.online_sync_logs.is_empty() {
-                                                ui.label(egui::RichText::new(tr(key::SYNC_NO_OPERATION_IDLE, lang)).italics().color(palette.text_muted));
-                                            } else {
-                                                for log_entry in &app.online.online_sync_logs {
-                                                    ui.label(egui::RichText::new(log_entry).size(11.0).monospace());
-                                                }
-                                            }
-                                        });
+                                crate::gui::confirm_fetch_view::fetch_controls(
+                                    app,
+                                    ui,
+                                    ConfirmService::Lotw,
+                                );
+                            });
+                        }
+                        SyncTab::Eqsl => {
+                            ui.group(|ui| {
+                                ui.label(
+                                    egui::RichText::new(tr(key::SYNC_TAB_EQSL, lang))
+                                        .strong()
+                                        .size(13.0)
+                                        .color(palette.accent),
+                                );
+                                ui.separator();
+
+                                ui.horizontal(|ui| {
+                                    ui.label(tr(key::SYNC_EQSL_USER, lang));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut app.config.eqsl_username)
+                                            .desired_width(120.0),
+                                    );
+                                    ui.add_space(10.0);
+                                    ui.label(tr(key::SYNC_EQSL_PASSWORD, lang));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut app.config.eqsl_password)
+                                            .password(true)
+                                            .desired_width(120.0),
+                                    );
                                 });
-                            }
+
+                                live_switch(ui, app, key::SYNC_LIVE_AUTO_UPLOAD, |c| {
+                                    &mut c.live_auto_upload_eqsl
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    if upload_button(
+                                        ui,
+                                        app,
+                                        crate::cloud::upload_plan::UploadTarget::Eqsl,
+                                        format!("📤 {}", tr(key::SYNC_EQSL_UPLOAD, lang)),
+                                    ) {
+                                        if app.config.eqsl_username.is_empty()
+                                            || app.config.eqsl_password.is_empty()
+                                        {
+                                            app.online.online_sync_logs.push(
+                                                tr(key::SYNC_EQSL_MISSING_CREDS, lang).to_string(),
+                                            );
+                                        } else {
+                                            crate::gui::online_sync_upload::start_upload(
+                                                app,
+                                                crate::cloud::upload_plan::UploadTarget::Eqsl,
+                                                lang,
+                                            );
+                                        }
+                                    }
+                                });
+                                ui.separator();
+                                crate::gui::confirm_fetch_view::fetch_controls(
+                                    app,
+                                    ui,
+                                    ConfirmService::Eqsl,
+                                );
+                            });
+                        }
+                        SyncTab::Clublog => {
+                            ui.group(|ui| {
+                                ui.label(
+                                    egui::RichText::new(tr(key::SYNC_TAB_CLUBLOG, lang))
+                                        .strong()
+                                        .size(13.0)
+                                        .color(palette.success),
+                                );
+                                ui.separator();
+
+                                ui.horizontal(|ui| {
+                                    ui.label(tr(key::SYNC_CALLSIGN, lang));
+                                    ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut app.config.clublog_callsign,
+                                        )
+                                        .desired_width(100.0),
+                                    );
+                                    ui.add_space(10.0);
+                                    ui.label(tr(key::WIZARD_EMAIL, lang));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut app.config.clublog_email)
+                                            .desired_width(160.0),
+                                    );
+                                });
+
+                                ui.horizontal(|ui| {
+                                    ui.label(tr(key::SYNC_PASSWORD, lang));
+                                    ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut app.config.clublog_password,
+                                        )
+                                        .password(true)
+                                        .desired_width(120.0),
+                                    );
+                                    ui.add_space(10.0);
+                                    ui.label(tr(key::SYNC_API_KEY_OPTIONAL, lang));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut app.config.clublog_api_key)
+                                            .desired_width(140.0),
+                                    );
+                                });
+
+                                ui.add_space(4.0);
+                                live_switch(ui, app, key::SYNC_LIVE_AUTO_UPLOAD_CLUBLOG, |c| {
+                                    &mut c.live_auto_upload_clublog
+                                });
+
+                                ui.add_space(6.0);
+                                if upload_button(
+                                    ui,
+                                    app,
+                                    crate::cloud::upload_plan::UploadTarget::ClubLog,
+                                    format!("📤 {}", tr(key::SYNC_CLUBLOG_UPLOAD, lang)),
+                                ) {
+                                    if app.config.clublog_callsign.is_empty()
+                                        || app.config.clublog_password.is_empty()
+                                    {
+                                        app.online.online_sync_logs.push(
+                                            tr(key::SYNC_CLUBLOG_MISSING_CREDS, lang).to_string(),
+                                        );
+                                    } else {
+                                        crate::gui::online_sync_upload::start_upload(
+                                            app,
+                                            crate::cloud::upload_plan::UploadTarget::ClubLog,
+                                            lang,
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                        SyncTab::QrzHamqth => {
+                            ui.group(|ui| {
+                                ui.label(
+                                    egui::RichText::new(tr(key::SYNC_TAB_QRZ, lang))
+                                        .strong()
+                                        .size(13.0)
+                                        .color(palette.series(6)),
+                                );
+                                ui.separator();
+
+                                ui.checkbox(
+                                    &mut app.config.qrz_auto_lookup,
+                                    tr(key::SYNC_AUTO_LOOKUP, lang),
+                                );
+                                live_switch(ui, app, key::SYNC_LIVE_AUTO_UPLOAD_QRZ, |c| {
+                                    &mut c.live_auto_upload_qrz
+                                });
+
+                                ui.horizontal(|ui| {
+                                    ui.label(tr(key::SYNC_QRZ_LOGIN, lang));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut app.config.qrz_username)
+                                            .desired_width(120.0),
+                                    );
+                                    ui.add_space(10.0);
+                                    ui.label(tr(key::SYNC_QRZ_PASSWORD, lang));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut app.config.qrz_password)
+                                            .password(true)
+                                            .desired_width(120.0),
+                                    );
+                                });
+
+                                ui.horizontal(|ui| {
+                                    ui.label(tr(key::SYNC_QRZ_API_KEY, lang));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut app.config.qrz_api_key)
+                                            .desired_width(220.0),
+                                    );
+                                });
+
+                                ui.add_space(4.0);
+                                if upload_button(
+                                    ui,
+                                    app,
+                                    crate::cloud::upload_plan::UploadTarget::Qrz,
+                                    format!("📤 {}", tr(key::SYNC_QRZ_UPLOAD, lang)),
+                                ) {
+                                    if app.config.qrz_api_key.is_empty() {
+                                        app.online.online_sync_logs.push(
+                                            tr(key::SYNC_QRZ_MISSING_API_KEY, lang).to_string(),
+                                        );
+                                    } else {
+                                        crate::gui::online_sync_upload::start_upload(
+                                            app,
+                                            crate::cloud::upload_plan::UploadTarget::Qrz,
+                                            lang,
+                                        );
+                                    }
+                                }
+                            });
+
+                            ui.add_space(6.0);
+
+                            ui.group(|ui| {
+                                ui.label(
+                                    egui::RichText::new(tr(key::SYNC_TAB_HAMQTH, lang))
+                                        .strong()
+                                        .size(13.0)
+                                        .color(palette.series(1)),
+                                );
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.label(tr(key::SYNC_HAMQTH_LOGIN, lang));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut app.config.hamqth_username)
+                                            .desired_width(120.0),
+                                    );
+                                    ui.add_space(10.0);
+                                    ui.label(tr(key::SYNC_HAMQTH_PASSWORD, lang));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut app.config.hamqth_password)
+                                            .password(true)
+                                            .desired_width(120.0),
+                                    );
+                                });
+                                live_switch(ui, app, key::SYNC_LIVE_AUTO_UPLOAD, |c| {
+                                    &mut c.live_auto_upload_hamqth
+                                });
+                                if upload_button(
+                                    ui,
+                                    app,
+                                    crate::cloud::upload_plan::UploadTarget::HamQth,
+                                    tr(key::SYNC_HAMQTH_UPLOAD_BTN, lang),
+                                ) {
+                                    if app.config.hamqth_username.is_empty()
+                                        || app.config.hamqth_password.is_empty()
+                                    {
+                                        app.online.online_sync_logs.push(
+                                            tr(key::SYNC_HAMQTH_MISSING_CREDS, lang).to_string(),
+                                        );
+                                    } else {
+                                        crate::gui::online_sync_upload::start_upload(
+                                            app,
+                                            crate::cloud::upload_plan::UploadTarget::HamQth,
+                                            lang,
+                                        );
+                                    }
+                                }
+                            });
+
+                            ui.add_space(6.0);
+
+                            ui.group(|ui| {
+                                ui.label(
+                                    egui::RichText::new(tr(key::SYNC_TAB_CALLBOOK_AGG, lang))
+                                        .strong()
+                                        .size(13.0)
+                                        .color(palette.series(7)),
+                                );
+                                ui.separator();
+                                let mut cache_changed = ui
+                                    .checkbox(
+                                        &mut app.config.callbook_cache_enabled,
+                                        tr(key::SYNC_CACHE_ENABLE, lang),
+                                    )
+                                    .changed();
+                                if app.config.callbook_cache_enabled {
+                                    ui.horizontal(|ui| {
+                                        ui.label(tr(key::SYNC_CACHE_TTL_DAYS, lang));
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(
+                                                    &mut app.config.callbook_cache_ttl_days,
+                                                )
+                                                .range(1..=365)
+                                                .speed(0.1),
+                                            )
+                                            .changed()
+                                        {
+                                            cache_changed = true;
+                                        }
+                                    });
+                                }
+                                if cache_changed {
+                                    app.reload_local_callbook();
+                                    app.save_station_config();
+                                }
+                                ui.add_space(4.0);
+                                ui.label(tr(key::SYNC_SOURCE_PRIORITY, lang));
+                                let mut move_up: Option<usize> = None;
+                                let mut move_down: Option<usize> = None;
+                                let len = app.config.callbook_priority.len();
+                                for (i, src) in app.config.callbook_priority.iter().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        ui.label(format!(
+                                            "{}. {}",
+                                            i + 1,
+                                            callbook_source_label(*src, lang)
+                                        ));
+                                        if i > 0 && ui.small_button("⏶").clicked() {
+                                            move_up = Some(i);
+                                        }
+                                        if i + 1 < len && ui.small_button("⏷").clicked() {
+                                            move_down = Some(i);
+                                        }
+                                    });
+                                }
+                                if let Some(i) = move_up {
+                                    app.config.callbook_priority.swap(i, i - 1);
+                                }
+                                if let Some(i) = move_down {
+                                    app.config.callbook_priority.swap(i, i + 1);
+                                }
+                                if ui.button(tr(key::SYNC_RESET_PRIORITY_BTN, lang)).clicked() {
+                                    app.config.callbook_priority =
+                                        crate::core::callbook::default_callbook_priority();
+                                }
+                            });
+                        }
+                        SyncTab::CloudlogHrdlog => {
+                            ui.group(|ui| {
+                                ui.label(
+                                    egui::RichText::new(tr(key::SYNC_TAB_CLOUDLOG, lang))
+                                        .strong()
+                                        .size(13.0)
+                                        .color(palette.accent),
+                                );
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.label(tr(key::SYNC_SERVER_URL, lang));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut app.config.cloudlog_url)
+                                            .desired_width(220.0)
+                                            .hint_text("https://cloudlog.twojadomena.pl"),
+                                    );
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(tr(key::SYNC_CLOUDLOG_API_KEY, lang));
+                                    ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut app.config.cloudlog_api_key,
+                                        )
+                                        .password(true)
+                                        .desired_width(220.0),
+                                    );
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(tr(key::SYNC_CLOUDLOG_STATION_ID, lang));
+                                    ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut app.config.cloudlog_station_id,
+                                        )
+                                        .desired_width(80.0)
+                                        .hint_text("1"),
+                                    );
+                                });
+                                live_switch(ui, app, key::SYNC_LIVE_AUTO_UPLOAD, |c| {
+                                    &mut c.live_auto_upload_cloudlog
+                                });
+                                if upload_button(
+                                    ui,
+                                    app,
+                                    crate::cloud::upload_plan::UploadTarget::Cloudlog,
+                                    tr(key::SYNC_CLOUDLOG_UPLOAD_BTN, lang),
+                                ) {
+                                    if app.config.cloudlog_url.trim().is_empty()
+                                        || app.config.cloudlog_api_key.trim().is_empty()
+                                    {
+                                        app.online.online_sync_logs.push(
+                                            tr(key::SYNC_CLOUDLOG_MISSING_CREDS, lang).to_string(),
+                                        );
+                                    } else {
+                                        crate::gui::online_sync_upload::start_upload(
+                                            app,
+                                            crate::cloud::upload_plan::UploadTarget::Cloudlog,
+                                            lang,
+                                        );
+                                    }
+                                }
+                            });
+
+                            ui.add_space(6.0);
+
+                            ui.group(|ui| {
+                                ui.label(
+                                    egui::RichText::new(tr(key::SYNC_TAB_HRDLOG, lang))
+                                        .strong()
+                                        .size(13.0)
+                                        .color(palette.warning),
+                                );
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.label(tr(key::SYNC_CALLSIGN, lang));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut app.config.hrdlog_username)
+                                            .desired_width(100.0),
+                                    );
+                                    ui.add_space(10.0);
+                                    ui.label("Upload Code:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut app.config.hrdlog_upload_code,
+                                        )
+                                        .password(true)
+                                        .desired_width(120.0),
+                                    );
+                                });
+                                live_switch(ui, app, key::SYNC_LIVE_AUTO_UPLOAD, |c| {
+                                    &mut c.live_auto_upload_hrdlog
+                                });
+                                if upload_button(
+                                    ui,
+                                    app,
+                                    crate::cloud::upload_plan::UploadTarget::HrdLog,
+                                    tr(key::SYNC_HRDLOG_UPLOAD_BTN, lang),
+                                ) {
+                                    if app.config.hrdlog_username.trim().is_empty()
+                                        || app.config.hrdlog_upload_code.trim().is_empty()
+                                    {
+                                        app.online.online_sync_logs.push(
+                                            tr(key::SYNC_HRDLOG_MISSING_CREDS, lang).to_string(),
+                                        );
+                                    } else {
+                                        crate::gui::online_sync_upload::start_upload(
+                                            app,
+                                            crate::cloud::upload_plan::UploadTarget::HrdLog,
+                                            lang,
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                        SyncTab::N1mm => {
+                            ui.group(|ui| {
+                                ui.label(
+                                    egui::RichText::new(tr(key::SYNC_TAB_N1MM, lang))
+                                        .strong()
+                                        .size(13.0)
+                                        .color(palette.accent),
+                                );
+                                ui.separator();
+                                if ui
+                                    .checkbox(
+                                        &mut app.config.n1mm_broadcast_enabled,
+                                        tr(key::SYNC_N1MM_ENABLE, lang),
+                                    )
+                                    .changed()
+                                {
+                                    app.save_station_config();
+                                }
+                                ui.label(
+                                    egui::RichText::new(tr(key::SYNC_N1MM_DESCRIPTION, lang))
+                                        .small()
+                                        .color(palette.text_muted),
+                                );
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(tr(key::SYNC_LISTEN_ADDRESS, lang));
+                                    ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut app.config.n1mm_broadcast_host,
+                                        )
+                                        .desired_width(140.0),
+                                    );
+                                    ui.label("Port:");
+                                    ui.add(
+                                        egui::DragValue::new(&mut app.config.n1mm_broadcast_port)
+                                            .range(1..=65535),
+                                    );
+                                });
+                                ui.label(
+                                    egui::RichText::new(
+                                        Msg::new(key::SYNC_N1MM_DEFAULT_HINT)
+                                            .arg("port", crate::digital::n1mm::N1MM_DEFAULT_PORT)
+                                            .text(lang),
+                                    )
+                                    .small()
+                                    .color(palette.text_muted),
+                                );
+                                ui.add_space(6.0);
+                                if ui.button(tr(key::SYNC_SAVE_SETTINGS_BTN, lang)).clicked() {
+                                    app.save_station_config();
+                                    app.online
+                                        .online_sync_logs
+                                        .push(tr(key::SYNC_N1MM_SAVED, lang).to_string());
+                                }
+                            });
+                        }
+                        SyncTab::Databases => {
+                            ui.group(|ui| {
+                                ui.label(
+                                    egui::RichText::new(tr(key::SYNC_TAB_REFERENCE_DATA, lang))
+                                        .strong()
+                                        .size(13.0)
+                                        .color(palette.success),
+                                );
+                                ui.separator();
+                                ui.label(tr(key::SYNC_REF_DATA_DESC, lang));
+                                ui.add_space(4.0);
+                                if ui
+                                    .button(
+                                        egui::RichText::new(tr(
+                                            key::SYNC_REF_DATA_UPDATE_BTN,
+                                            lang,
+                                        ))
+                                        .strong(),
+                                    )
+                                    .clicked()
+                                {
+                                    app.trigger_database_update();
+                                    app.online
+                                        .online_sync_logs
+                                        .push(tr(key::SYNC_REF_DATA_STARTED, lang).to_string());
+                                }
+                            });
+                        }
+                        SyncTab::Fldigi => {
+                            ui.group(|ui| {
+                                ui.label(
+                                    egui::RichText::new(tr(key::SYNC_TAB_FLDIGI, lang))
+                                        .strong()
+                                        .size(13.0)
+                                        .color(palette.accent),
+                                );
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.label("Host FLDigi XML-RPC:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut app.config.fldigi_host)
+                                            .desired_width(120.0),
+                                    );
+                                    ui.add_space(10.0);
+                                    ui.label("Port XML-RPC:");
+                                    let mut port_str = app.config.fldigi_port.to_string();
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut port_str)
+                                                .desired_width(60.0),
+                                        )
+                                        .changed()
+                                        && let Ok(p) = port_str.trim().parse::<u16>()
+                                    {
+                                        app.config.fldigi_port = p;
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                if ui.button(tr(key::SYNC_FLDIGI_TEST_BTN, lang)).clicked() {
+                                    let host = app.config.fldigi_host.clone();
+                                    let port = app.config.fldigi_port;
+                                    let sync_tx = app.online.sync_log_tx.clone();
+                                    tokio::spawn(async move {
+                                        let client =
+                                            crate::digital::fldigi::FldigiClient::new(&host, port);
+                                        match client.get_version().await {
+                                            Ok(v) => {
+                                                log::info!("FLDigi connected: {v}");
+                                                let _ = sync_tx.send((
+                                                    Msg::new(key::SYNC_FLDIGI_CONNECTED)
+                                                        .arg("version", &v)
+                                                        .text(lang),
+                                                    false,
+                                                ));
+                                            }
+                                            Err(e) => {
+                                                log::warn!("FLDigi error: {e}");
+                                                let _ = sync_tx.send((
+                                                    Msg::new(key::SYNC_FLDIGI_ERROR)
+                                                        .arg("err", &e)
+                                                        .text(lang),
+                                                    false,
+                                                ));
+                                            }
+                                        }
+                                    });
+                                    app.save_station_config();
+                                    app.restart_fldigi();
+                                    app.digital.fldigi_test_result = Some(
+                                        Msg::new(key::SYNC_FLDIGI_QUERY_SENT)
+                                            .arg("host", &app.config.fldigi_host)
+                                            .arg("port", app.config.fldigi_port)
+                                            .text(lang),
+                                    );
+                                }
+                                if let Some(ref res) = app.digital.fldigi_test_result {
+                                    ui.colored_label(palette.accent, res);
+                                }
+                                ui.separator();
+                                crate::gui::fldigi_panel::settings(app, ui);
+                            });
+                        }
+                        SyncTab::Js8Call => {
+                            ui.group(|ui| {
+                                ui.label(
+                                    egui::RichText::new(tr(key::WIZARD_ENABLE_JS8CALL, lang))
+                                        .strong()
+                                        .size(13.0)
+                                        .color(palette.accent),
+                                );
+                                ui.separator();
+                                if ui
+                                    .checkbox(
+                                        &mut app.digital.js8call_enabled,
+                                        tr(key::WIZARD_ENABLE_JS8CALL, lang),
+                                    )
+                                    .changed()
+                                {
+                                    if app.digital.js8call_enabled {
+                                        app.start_js8call_listener();
+                                    } else {
+                                        app.stop_js8call_listener();
+                                    }
+                                    app.save_station_config();
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.label("Host:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut app.digital.js8call_host)
+                                            .desired_width(140.0),
+                                    );
+                                    ui.label("Port:");
+                                    ui.add(
+                                        egui::DragValue::new(&mut app.digital.js8call_port)
+                                            .range(1..=65535),
+                                    );
+                                });
+                                if app.digital.js8call_enabled {
+                                    ui.add_space(4.0);
+                                    ui.label(app.digital.js8call_status_text(lang));
+                                }
+                                ui.separator();
+                                crate::gui::js8_panel::settings(app, ui);
+                                ui.add_space(6.0);
+                                if ui.button(tr(key::SYNC_SAVE_SETTINGS_BTN, lang)).clicked() {
+                                    app.save_station_config();
+                                    if app.digital.js8call_enabled {
+                                        app.stop_js8call_listener();
+                                        app.start_js8call_listener();
+                                    }
+                                }
+                            });
+                        }
+                        SyncTab::PskReporter => {
+                            ui.group(|ui| {
+                                ui.label(
+                                    egui::RichText::new(tr(key::SYNC_TAB_PSK_REPORTER, lang))
+                                        .strong()
+                                        .size(13.0)
+                                        .color(palette.warning),
+                                );
+                                ui.separator();
+                                let mut changed = crate::gui::hearing_view::render(app, ui);
+                                ui.separator();
+                                changed |= crate::gui::psk_send_view::render(app, ui);
+                                if changed {
+                                    app.save_station_config();
+                                }
+                                ui.add_space(6.0);
+                                if ui.button(tr(key::SYNC_OPEN_PSK_MAP_BTN, lang)).clicked() {
+                                    let url = format!(
+                                        "https://pskreporter.info/pskmap.html?callsign={}",
+                                        app.config.station.callsign
+                                    );
+                                    let _ = open::that(url);
+                                }
+                            });
+                        }
+                        SyncTab::Queue => {
+                            ui.group(|ui| {
+                                ui.label(
+                                    egui::RichText::new(tr(key::SYNC_QUEUE_HEADING, lang))
+                                        .strong()
+                                        .size(13.0)
+                                        .color(palette.accent),
+                                );
+                                ui.separator();
+                                crate::gui::upload_queue_view::render(app, ui);
+                                interrupted_plans_section(ui, app, lang, &mut plan_action);
+                            });
+                        }
+                        SyncTab::Logs => {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(tr(key::SYNC_LOG_TITLE, lang)).strong(),
+                                );
+                                if ui.button(tr(key::SYNC_CLEAR_LOGS_BTN, lang)).clicked() {
+                                    app.online.online_sync_logs.clear();
+                                }
+                            });
+                            ui.separator();
+                            ui.group(|ui| {
+                                egui::ScrollArea::vertical()
+                                    .max_height(200.0)
+                                    .stick_to_bottom(true)
+                                    .show(ui, |ui| {
+                                        if app.online.online_sync_logs.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new(tr(
+                                                    key::SYNC_NO_OPERATION_IDLE,
+                                                    lang,
+                                                ))
+                                                .italics()
+                                                .color(palette.text_muted),
+                                            );
+                                        } else {
+                                            for log_entry in &app.online.online_sync_logs {
+                                                ui.label(
+                                                    egui::RichText::new(log_entry)
+                                                        .size(11.0)
+                                                        .monospace(),
+                                                );
+                                            }
+                                        }
+                                    });
+                            });
                         }
                     });
 
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button(egui::RichText::new(tr(key::BTN_SAVE, lang)).strong()).clicked() {
+                    if ui
+                        .button(egui::RichText::new(tr(key::BTN_SAVE, lang)).strong())
+                        .clicked()
+                    {
                         app.save_station_config();
                         close_req = true;
                     }

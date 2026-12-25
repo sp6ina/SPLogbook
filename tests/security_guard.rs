@@ -11775,13 +11775,28 @@ fn p1_f20r_download_credentials_are_confined_guard() {
     }
     // Pełny adres z hasłem nie może być zwracany przez produkcyjne API.
     let lotw = p1_f20r_code(&p1_f20_read("src/cloud/lotw.rs"));
-    let index = lotw
-        .find("pub fn build_report_url")
-        .expect("build_report_url exists");
-    let attribute = lotw[..index].rfind("#[cfg(test)]");
+    // Od `v1.6.0` #4 (`4B`) nie ma nawet testowej funkcji, która taki adres budowała: hasło
+    // trafia do parametrów w jednym miejscu, a zaraz potem do `SecretUrl`.
+    for forbidden in ["build_report_url", "-> reqwest::Url", "-> Url"] {
+        assert!(
+            !lotw.contains(forbidden),
+            "F-20R: the LoTW client must not build a readable address (`{forbidden}`)"
+        );
+    }
+    let production = lotw.split("#[cfg(test)]\nmod tests").next().unwrap_or("");
+    let credentials: Vec<_> = production
+        .match_indices("(\"password\", password)")
+        .collect();
+    assert_eq!(
+        credentials.len(),
+        1,
+        "F-20R: the LoTW password goes to one place only"
+    );
+    let index = credentials[0].0;
+    let secret = production[index..].find("SecretUrl::parse_with_params");
     assert!(
-        attribute.is_some_and(|position| index - position <= 240),
-        "F-20R: build_report_url must not exist in production builds"
+        secret.is_some_and(|distance| distance <= 240),
+        "F-20R: the LoTW password must go straight into a SecretUrl"
     );
 }
 
@@ -12064,14 +12079,15 @@ fn f20r4_lotw_received_date_is_never_invented_guard() {
         !parser.contains("now()"),
         "F20-R4: the LoTW received date must never come from the wall clock"
     );
-    // `LotwConfirmation` jest w `core::database::qsl` od `v1.5.0` #2 (D-29), `cloud::lotw` go
-    // re-eksportuje.
+    // Od `v1.6.0` #4 (`4B`) LoTW i eQSL dają jeden typ, `RemoteConfirmation`.
     assert!(
-        lotw.contains("pub use crate::core::database::qsl::LotwConfirmation;"),
+        parser.contains("Option<RemoteConfirmation>")
+            && lotw.contains("use crate::core::confirm_sync::RemoteConfirmation;"),
         "F20-R4: the LoTW parser builds the core confirmation type"
     );
     assert!(
-        p1_f20_read("src/core/database/qsl.rs").contains("pub qsl_rdate: Option<String>"),
+        p1_f20_read("src/core/confirm_sync.rs").contains("pub rdate: Option<String>")
+            && p1_f20_read("src/core/database/qsl.rs").contains("pub qsl_rdate: Option<String>"),
         "F20-R4: a confirmation without a date must carry None"
     );
     let adif = p1_f20_read("src/core/adif.rs");

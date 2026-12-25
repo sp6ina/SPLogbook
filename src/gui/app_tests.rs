@@ -12168,7 +12168,8 @@ fn b_03_sync_success_does_not_rebuild_the_log_and_effects_are_targeted() {
 /// aktualizuje stronę bez przebudowy.
 #[test]
 fn b_03_downloaded_confirmations_go_through_the_db_handle() {
-    use crate::core::database::qsl::{LotwConfirmation, apply_lotw_confirmations_via_handle};
+    use crate::core::confirm_sync::{ConfirmService, RemoteConfirmation};
+    use crate::core::database::confirm_match::{ConfirmScope, apply_confirmations};
     let dir = tempfile::tempdir().unwrap();
     let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 5)]);
     assert!(app.settle_log(SETTLE));
@@ -12179,34 +12180,36 @@ fn b_03_downloaded_confirmations_go_through_the_db_handle() {
         .read_blocking(move |db| db.get_qso_by_id(id))
         .unwrap()
         .unwrap();
-    let confirmation = LotwConfirmation {
+    let confirmation = RemoteConfirmation {
         callsign: q.callsign.clone(),
         band: q.band.clone(),
         mode: q.mode.clone(),
         qso_date: q.qso_date.clone(),
-        qso_time: Some(q.time_on.clone()),
-        qsl_rdate: Some("20261210".to_string()),
+        time_on: Some(q.time_on.clone()),
+        rdate: Some("20261210".to_string()),
+        ..RemoteConfirmation::default()
+    };
+    let scope = ConfirmScope {
+        service: ConfirmService::Lotw,
+        journal: "DEFAULT".to_string(),
+        journal_call: String::new(),
     };
     let guard = app
         .services
         .db
         .suspend_for_file_swap(std::time::Duration::from_secs(1))
         .unwrap();
-    let refused = apply_lotw_confirmations_via_handle(
-        &app.services.db,
-        "DEFAULT",
-        std::slice::from_ref(&confirmation),
-        |_| {},
-    );
+    let items = vec![confirmation.clone()];
+    let refused = apply_confirmations(&app.services.db, &scope, items, &|| false);
     assert!(
         matches!(refused, Err(crate::core::database::DbError::Suspended)),
         "{refused:?}"
     );
     guard.resume().unwrap();
-    let report =
-        apply_lotw_confirmations_via_handle(&app.services.db, "DEFAULT", &[confirmation], |_| {})
-            .unwrap();
-    assert_eq!(report.matched, 1);
+    let applied = apply_confirmations(&app.services.db, &scope, vec![confirmation], &|| false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(applied.new.len(), 1);
     app.drain_log_deltas();
     let row = app.log_rows_by_id(&[id]);
     assert_eq!(
@@ -15079,6 +15082,8 @@ mod call_queue;
 mod callers;
 #[path = "app_history_tests.rs"]
 mod change_history;
+#[path = "confirm_fetch_view_tests.rs"]
+mod confirm_fetch_view_tests;
 #[path = "app_contest_spot_tests.rs"]
 mod contest_spots;
 #[path = "app_cut_number_tests.rs"]
@@ -15107,6 +15112,7 @@ mod log_grid;
 mod map;
 #[path = "app_map_squares_tests.rs"]
 mod map_squares;
+
 #[path = "online_sync_upload_tests.rs"]
 mod online_sync_upload;
 #[path = "app_palette_tests.rs"]

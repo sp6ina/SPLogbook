@@ -1,0 +1,529 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Mariusz Woźniak (SP6INA)
+
+//! Pobór potwierdzeń na atrapach LoTW i eQSL (`127.0.0.1`), a nie na nagraniach z serwisów.
+
+use super::*;
+use crate::core::confirm_sync::{FullReason, PendingReason};
+use crate::core::database::LogDatabase;
+use crate::core::qso::QsoRecord;
+use std::collections::BTreeMap;
+use std::io::{Read as _, Write as _};
+use std::path::Path;
+use std::sync::Mutex;
+
+const LOG: &str = "DEFAULT";
+const SECRET: &str = "TEST_CONFIRM_SECRET_4B";
+
+/// Odpowiada na każde żądanie wynikiem funkcji i zapamiętuje pierwsze wiersze żądań.
+struct Fake {
+    base: String,
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+impl Fake {
+    fn start(answer: impl Fn(&str) -> (u16, String) + Send + 'static) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let lines = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut head = Vec::new();
+                let mut chunk = [0_u8; 2048];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&head);
+                let line = head.lines().next().unwrap_or_default().to_string();
+                let (status, body) = answer(&line);
+                lines.lock().unwrap().push(line);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        Self { base, seen }
+    }
+
+    fn requests(&self) -> Vec<String> {
+        std::mem::take(&mut self.seen.lock().unwrap())
+    }
+}
+
+struct Bench {
+    dir: tempfile::TempDir,
+    db: DbHandle,
+    store: Arc<ConfirmStore>,
+}
+
+impl Bench {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, store) = open(dir.path());
+        Self { dir, db, store }
+    }
+
+    fn restart(&mut self) {
+        (self.db, self.store) = open(self.dir.path());
+    }
+
+    fn add(&self, qso: &QsoRecord) -> i64 {
+        let qso = qso.clone();
+        let insert = self.db.write_blocking(move |db| db.insert_qso(&qso));
+        insert.unwrap()
+    }
+
+    /// Znak, pasmo i to, co zmieniają potwierdzenia.
+    fn rows(&self) -> BTreeMap<String, (String, String, Option<String>)> {
+        let all = self
+            .db
+            .read_blocking(|db| db.get_all_qsos_for_journal(LOG))
+            .unwrap();
+        all.into_iter()
+            .map(|qso| {
+                (
+                    format!("{} {} {}", qso.callsign, qso.qso_date, qso.time_on),
+                    (qso.band, qso.lotw_qsl_rcvd, qso.lotw_qslrdate),
+                )
+            })
+            .collect()
+    }
+
+    async fn fetch(&self, fake: &Fake, job: FetchJob) -> Result<FetchDone, FetchError> {
+        let endpoints = FetchEndpoints::fake(&fake.base);
+        fetch(self.db.clone(), Arc::clone(&self.store), job, endpoints).await
+    }
+}
+
+fn open(dir: &Path) -> (DbHandle, Arc<ConfirmStore>) {
+    let db = LogDatabase::open(dir.join("log.db")).unwrap();
+    (
+        DbHandle::new(Arc::new(Mutex::new(db))),
+        Arc::new(ConfirmStore::load(&dir.join("confirmations.json"))),
+    )
+}
+
+fn job(service: ConfirmService) -> FetchJob {
+    FetchJob {
+        scope: ConfirmScope {
+            service,
+            journal: LOG.into(),
+            journal_call: "SP6INA".into(),
+        },
+        login: "sp6ina".into(),
+        password: SECRET.into(),
+        detail: false,
+        everything: false,
+        stop: Arc::default(),
+    }
+}
+
+fn qso(call: &str, time: &str) -> QsoRecord {
+    let mut qso = QsoRecord::new(call, "20m", "CW");
+    qso.qso_date = "20261201".into();
+    qso.time_on = time.into();
+    qso.journal_id = Some(LOG.into());
+    qso
+}
+
+fn record(call: &str, time: &str, received: &str) -> String {
+    format!(
+        "<CALL:{}>{call}<BAND:3>20M<MODE:2>CW<QSO_DATE:8>20261201<TIME_ON:{}>{time}\
+         <STATION_CALLSIGN:6>SP6INA<QSL_RCVD:1>Y<QSLRDATE:8>{received}<eor>\n",
+        call.len(),
+        time.len()
+    )
+}
+
+fn report(last: &str, records: &[String]) -> String {
+    format!(
+        "ARRL Logbook of the World Status Report\n<PROGRAMID:4>LoTW\n\
+         <APP_LoTW_LASTQSL:{}>{last}\n<APP_LoTW_NUMREC:{}>{}\n<eoh>\n{}<APP_LoTW_EOF>\n",
+        last.len(),
+        records.len().to_string().len(),
+        records.len(),
+        records.concat()
+    )
+}
+
+/// Błąd H: pierwszy pobór pyta od jawnej starej daty, następny dokładnie od wartości z raportu,
+/// także po ponownym uruchomieniu. Zegar komputera w niczym nie uczestniczy.
+#[tokio::test]
+async fn v160_4b_the_second_download_asks_from_the_date_in_the_report() {
+    let mut bench = Bench::new();
+    bench.add(&qso("K1AA", "1200"));
+    bench.add(&qso("K2BB", "1300"));
+    let fake = Fake::start(|line| {
+        let body = if line.contains("qso_qslsince=1900-01-01&") || line.contains("1900-01-01 ") {
+            report("1999-05-06 07:08:09", &[record("K1AA", "1200", "20261202")])
+        } else {
+            report("1999-05-07 00:00:00", &[record("K2BB", "1300", "20261203")])
+        };
+        (200, body)
+    });
+    let first = bench.fetch(&fake, job(ConfirmService::Lotw)).await.unwrap();
+    assert_eq!(first.since, Since::Everything(FullReason::First));
+    assert_eq!(first.applied.new.len(), 1);
+    bench.restart();
+    let second = bench.fetch(&fake, job(ConfirmService::Lotw)).await.unwrap();
+    assert_eq!(second.since, Since::Marker("1999-05-06 07:08:09".into()));
+    assert_eq!(second.applied.new.len(), 1);
+    let mut again = job(ConfirmService::Lotw);
+    again.everything = true;
+    let third = bench.fetch(&fake, again).await.unwrap();
+    assert_eq!(third.since, Since::Everything(FullReason::Asked));
+    let lines = fake.requests();
+    assert!(lines[0].contains("qso_qslsince=1900-01-01"), "{}", lines[0]);
+    assert!(
+        lines[1].contains("qso_qslsince=1999-05-06+07%3A08%3A09"),
+        "{}",
+        lines[1]
+    );
+    assert!(lines[2].contains("qso_qslsince=1900-01-01"), "{}", lines[2]);
+    // Inny zakres danych to inne pytanie.
+    let mut detail = job(ConfirmService::Lotw);
+    detail.detail = true;
+    let fourth = bench.fetch(&fake, detail).await.unwrap();
+    assert_eq!(fourth.since, Since::Everything(FullReason::OtherQuery));
+    assert!(fake.requests()[0].contains("qso_qsldetail=yes"));
+}
+
+/// Zła odpowiedź niczego nie zapisuje, nie przesuwa znacznika i nie zdradza hasła; odmowa
+/// logowania to dokładnie jedno pytanie.
+#[tokio::test]
+async fn v160_4b_a_bad_answer_keeps_the_marker() {
+    let bench = Bench::new();
+    bench.add(&qso("K1AA", "1200"));
+    let good = Fake::start(|_| (200, report("2026-12-02 00:00:00", &[])));
+    let lotw = || job(ConfirmService::Lotw);
+    bench.fetch(&good, lotw()).await.unwrap();
+    let before = bench.store.of_journal(LOG);
+    let whole = report("2026-12-09 00:00:00", &[record("K1AA", "1200", "20261202")]);
+    let cut = whole.replace("NUMREC:1>1", "NUMREC:1>2");
+    let half = whole[..whole.find("<QSL_RCVD").unwrap()].to_string();
+    let login = format!("<html>Username/password incorrect {SECRET}</html>");
+    let html = format!("<html>Down for maintenance {SECRET}</html>");
+    for (status, body) in [
+        (200, cut),
+        (200, half),
+        (200, login),
+        (200, html),
+        (200, String::new()),
+        (401, whole.clone()),
+        (403, whole.clone()),
+        (429, whole.clone()),
+        (500, whole.clone()),
+    ] {
+        let fake = Fake::start({
+            let body = body.clone();
+            move |_| (status, body.clone())
+        });
+        let error = bench.fetch(&fake, lotw()).await.unwrap_err();
+        assert!(matches!(error, FetchError::Lotw(_)), "{status}: {error:?}");
+        assert_eq!(fake.requests().len(), 1, "{status}: {error:?}");
+        let text = error.msg().text(crate::core::i18n::Language::En);
+        assert!(!format!("{error:?} {text}").contains(SECRET), "{text}");
+        assert_eq!(bench.store.of_journal(LOG), before);
+        assert!(bench.rows().values().all(|(_, rcvd, _)| rcvd == "N"));
+    }
+    assert!(!format!("{:?}", lotw()).contains(SECRET));
+}
+
+/// Przerwany pobór kończy się od razu, choć serwis jeszcze buduje raport.
+#[tokio::test]
+async fn v160_4b_a_stopped_download_keeps_the_marker() {
+    let bench = Bench::new();
+    bench.add(&qso("K1AA", "1200"));
+    let fake = Fake::start(|_| {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        (200, report("2026-12-02", &[]))
+    });
+    let job = job(ConfirmService::Lotw);
+    let stop = Arc::clone(&job.stop);
+    let started = std::time::Instant::now();
+    let (result, ()) = tokio::join!(bench.fetch(&fake, job), async {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        stop.store(true, Ordering::SeqCst);
+    });
+    assert_eq!(result, Err(FetchError::Stopped));
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    assert_eq!(bench.store.of_journal(LOG).len(), 0);
+}
+
+/// Potwierdzenia są w bazie, ale plik ze znacznikiem nie: błąd jest nazwany, a pobór powtarza to
+/// samo pytanie.
+#[tokio::test]
+async fn v160_4b_the_marker_moves_only_after_the_whole_report_is_saved() {
+    let mut bench = Bench::new();
+    bench.add(&qso("K1AA", "1200"));
+    let missing = bench.dir.path().join("gone");
+    std::fs::write(&missing, b"not a folder").unwrap();
+    bench.store = Arc::new(ConfirmStore::load(&missing.join("confirmations.json")));
+    let fake = Fake::start(|_| {
+        let records = [record("K1AA", "1200", "20261202")];
+        (200, report("2026-12-02", &records))
+    });
+    let result = bench.fetch(&fake, job(ConfirmService::Lotw)).await;
+    assert!(matches!(result, Err(FetchError::Marker(_))), "{result:?}");
+    assert!(bench.rows().values().all(|(_, rcvd, _)| rcvd == "Y"));
+    bench.restart();
+    let done = bench.fetch(&fake, job(ConfirmService::Lotw)).await.unwrap();
+    assert_eq!(done.since, Since::Everything(FullReason::First));
+    assert_eq!((done.applied.new.len(), done.applied.known), (0, 1));
+}
+
+/// eQSL: cała skrzynka, potem `RcvdSince` z dnia przed najnowszą datą z raportu.
+#[tokio::test]
+async fn v160_4b_eqsl_asks_from_the_day_before_the_last_received_card() {
+    let bench = Bench::new();
+    bench.add(&qso("K1AA", "1200"));
+    let fake = Fake::start(|line| {
+        if line.contains("/file.adi") {
+            let adif = format!(
+                "eQSL\n<EOH>\n{}{}",
+                record("K1AA", "1200", "20261202"),
+                record("K9ZZ", "1200", "20261130")
+            );
+            return (200, adif);
+        }
+        if line.contains("RcvdSince=") {
+            return (200, "<html>You have no log entries</html>".to_string());
+        }
+        let page = "Your ADIF log file has been built <A HREF=\"/file.adi\">.ADI file</A>";
+        (200, page.to_string())
+    });
+    let first = bench.fetch(&fake, job(ConfirmService::Eqsl)).await.unwrap();
+    assert_eq!(first.applied.new.len(), 1);
+    assert_eq!(first.applied.pending.len(), 1);
+    let second = bench.fetch(&fake, job(ConfirmService::Eqsl)).await.unwrap();
+    assert_eq!(second.since, Since::Marker("202612010000".into()));
+    assert_eq!(second.received, 0);
+    assert_eq!(second.applied.pending.len(), 1, "it still waits");
+    let state = bench.store.of_journal(LOG).remove(0);
+    assert_eq!(state.marker.as_deref(), Some("202612010000"));
+    let lines = fake.requests();
+    assert!(!lines[0].contains("RcvdSince"), "{}", lines[0]);
+    assert!(lines[2].contains("RcvdSince=202612010000"), "{}", lines[2]);
+}
+
+#[test]
+fn v160_4b_the_eqsl_date_comes_from_the_cards_and_never_from_the_future() {
+    let card = |rdate: Option<&str>| RemoteConfirmation {
+        rdate: rdate.map(str::to_string),
+        ..RemoteConfirmation::default()
+    };
+    let today = jiff::civil::date(2026, 12, 25);
+    let next = |dates: &[Option<&str>]| {
+        let cards: Vec<_> = dates.iter().map(|date| card(*date)).collect();
+        crate::cloud::eqsl::next_since(&cards, today)
+    };
+    assert_eq!(next(&[]), None);
+    assert_eq!(next(&[None, Some("bad")]), None);
+    assert_eq!(
+        next(&[Some("20260301"), Some("20200101"), Some("20991231")]),
+        Some("202602280000".into())
+    );
+}
+
+/// QSO dopisane albo poprawione po poborze dostaje czekające potwierdzenie bez sieci.
+#[tokio::test]
+async fn v160_4b_a_waiting_confirmation_finds_a_qso_added_later() {
+    let bench = Bench::new();
+    let wrong = bench.add(&qso("K2BB", "0900"));
+    let fake = Fake::start(|_| {
+        let records = [
+            record("K1AA", "1200", "20261202"),
+            record("K2BB", "1200", "20261203"),
+        ];
+        (200, report("2026-12-03", &records))
+    });
+    let done = bench.fetch(&fake, job(ConfirmService::Lotw)).await.unwrap();
+    let reasons: Vec<_> = done.applied.pending.iter().map(|p| p.reason).collect();
+    assert_eq!(reasons, [PendingReason::NoQso, PendingReason::OtherTime]);
+    bench.add(&qso("K1AA", "1201"));
+    let corrected = bench.db.write_blocking(move |db| {
+        let mut qso = db.get_qso_by_id(wrong)?.unwrap();
+        qso.time_on = "1200".into();
+        db.update_qso(wrong, &qso)
+    });
+    corrected.unwrap();
+    let recheck = |calls: Option<HashSet<String>>| {
+        recheck_pending(&bench.db, &bench.store, LOG, "SP6INA", calls.as_ref()).unwrap()
+    };
+    assert_eq!(recheck(Some(HashSet::from(["SP9XX".into()]))).len(), 0);
+    let found = recheck(Some(HashSet::from(["K1AA".into()])));
+    assert_eq!(found[0].1.new[0].callsign, "K1AA");
+    let found = recheck(None);
+    assert_eq!(found[0].1.new[0].callsign, "K2BB");
+    assert_eq!(recheck(None).len(), 0);
+    assert_eq!(bench.store.of_journal(LOG)[0].pending.len(), 0);
+    assert!(bench.rows().values().all(|(_, rcvd, _)| rcvd == "Y"));
+    assert_eq!(fake.requests().len(), 1);
+}
+
+/// Generator liczb do testu losowego (xorshift64).
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        usize::try_from(self.0 % limit as u64).unwrap()
+    }
+}
+
+/// Kryterium 2 Bramki #4: pobory przyrostowe w dowolnych porcjach, z przerwami, ponownymi
+/// uruchomieniami i QSO dopisywanymi albo poprawianymi pomiędzy dają taką samą bazę jak jeden
+/// pełny pobór na końcu.
+#[tokio::test]
+async fn v160_4b_incremental_downloads_equal_one_full_download() {
+    let mut stopped = 0;
+    let mut waited = 0;
+    for seed in 1..=12 {
+        let mut random = Random(seed * 7_919);
+        // Jedna stacja ma QSO co dwie godziny, więc pary nie zależą od kolejności.
+        let qsos: Vec<QsoRecord> = (0..60)
+            .map(|n| {
+                let time = format!("{:02}{:02}", (n % 12) * 2, random.below(20));
+                qso(&format!("K{}AA", n / 12), &time)
+            })
+            .collect();
+        // Potwierdzenia w kolejności przyjścia; część dotyczy stacji spoza dziennika.
+        let mut confirmations: Vec<RemoteConfirmation> = Vec::new();
+        for _ in 0..70 {
+            let pick = random.below(qsos.len() + 8);
+            let (call, time) = qsos.get(pick).map_or_else(
+                || (format!("SP{pick}XX"), "1000".to_string()),
+                |qso| (qso.callsign.clone(), qso.time_on.clone()),
+            );
+            confirmations.push(RemoteConfirmation {
+                callsign: call,
+                band: "20m".into(),
+                mode: "CW".into(),
+                qso_date: "20261201".into(),
+                time_on: Some(time),
+                rdate: Some(format!("2027{:02}01", 1 + confirmations.len() / 6)),
+                own_call: Some("SP6INA".into()),
+                ..RemoteConfirmation::default()
+            });
+        }
+        let marker = |n: usize| format!("2027-01-01 00:{:02}:{:02}", n / 60, n % 60);
+        // Atrapa serwisu: wszystko, co przyszło nie wcześniej niż znacznik.
+        let answer = |arrived: usize, since: &Since| {
+            let from = match since {
+                Since::Everything(_) => 0,
+                Since::Marker(from) => (0..arrived).find(|n| marker(*n) == *from).unwrap(),
+            };
+            Report {
+                received: arrived - from,
+                items: confirmations[from..arrived].to_vec(),
+                marker: Some(marker(arrived - 1)),
+            }
+        };
+        let mut bench = Bench::new();
+        let mut missing: Vec<usize> = (0..qsos.len()).collect();
+        let mut wrong: Vec<(i64, usize)> = Vec::new();
+        let mut arrived = 1;
+        for step in 0..40 {
+            match random.below(6) {
+                0 | 1 if !missing.is_empty() => {
+                    for _ in 0..=random.below(4) {
+                        if missing.is_empty() {
+                            break;
+                        }
+                        let at = missing.swap_remove(random.below(missing.len()));
+                        let mut added = qsos[at].clone();
+                        if random.below(4) == 0 {
+                            added.band = "40m".into();
+                            wrong.push((bench.add(&added), at));
+                        } else {
+                            bench.add(&added);
+                        }
+                    }
+                }
+                2 if !wrong.is_empty() => {
+                    let (id, at) = wrong.swap_remove(random.below(wrong.len()));
+                    let fixed = qsos[at].clone();
+                    let update = bench.db.write_blocking(move |db| db.update_qso(id, &fixed));
+                    update.unwrap();
+                }
+                3 => bench.restart(),
+                4 => {
+                    let found = recheck_pending(&bench.db, &bench.store, LOG, "SP6INA", None);
+                    waited += found.unwrap().len();
+                }
+                _ => {
+                    arrived = (arrived + random.below(9)).min(confirmations.len());
+                    let job = job(ConfirmService::Lotw);
+                    let key = job.key();
+                    let since = since_for(&bench.db, &bench.store, &job, &key)
+                        .await
+                        .unwrap();
+                    if step > 20 {
+                        // Znacznik zapisany przy pustej historii nie dowodzi, że baza jest ta
+                        // sama, więc raz wymusza pełny pobór.
+                        let proven = |state: FetchState| state.witness.history_seq > 0;
+                        assert!(
+                            matches!(since, Since::Marker(_))
+                                || !bench.store.get(&key).is_some_and(proven),
+                            "seed {seed}: {since:?}"
+                        );
+                    }
+                    let stop = random.below(4) == 0;
+                    job.stop.store(stop, Ordering::SeqCst);
+                    let report = answer(arrived, &since);
+                    let result = save(&bench.db, &bench.store, job, key, since, report, 1);
+                    assert_eq!(result.is_err(), stop, "seed {seed}: {result:?}");
+                    stopped += usize::from(stop);
+                }
+            }
+        }
+        for at in missing {
+            bench.add(&qsos[at]);
+        }
+        for (id, at) in wrong {
+            let fixed = qsos[at].clone();
+            let update = bench.db.write_blocking(move |db| db.update_qso(id, &fixed));
+            update.unwrap();
+        }
+        let last = |bench: &Bench, everything: bool| {
+            let mut job = job(ConfirmService::Lotw);
+            job.everything = everything;
+            let key = job.key();
+            let (db, store) = (bench.db.clone(), Arc::clone(&bench.store));
+            async move {
+                let since = since_for(&db, &store, &job, &key).await.unwrap();
+                (db, store, job, key, since)
+            }
+        };
+        let (db, store, job, key, since) = last(&bench, false).await;
+        let report = answer(confirmations.len(), &since);
+        save(&db, &store, job, key, since, report, 2).unwrap();
+
+        let full = Bench::new();
+        for qso in &qsos {
+            full.add(qso);
+        }
+        let (db, store, job, key, since) = last(&full, true).await;
+        let report = answer(confirmations.len(), &since);
+        save(&db, &store, job, key, since, report, 2).unwrap();
+        assert_eq!(bench.rows(), full.rows(), "seed {seed}");
+        let waiting = |bench: &Bench| {
+            let state = bench.store.of_journal(LOG).remove(0);
+            let calls = state.pending.into_iter();
+            let mut calls: Vec<_> = calls.map(|item| item.confirmation.callsign).collect();
+            calls.sort();
+            calls
+        };
+        assert_eq!(waiting(&bench), waiting(&full), "seed {seed}");
+    }
+    assert!(stopped > 5 && waited > 5, "{stopped} {waited}");
+}

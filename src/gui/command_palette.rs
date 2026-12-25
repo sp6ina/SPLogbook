@@ -3,6 +3,7 @@
 // Wyszukiwarka poleceń (Command Palette) — szybkie uruchamianie akcji i okien
 // przez Ctrl+Shift+P, na wzór edytorów kodu i nowoczesnych aplikacji.
 
+use crate::core::confirm_sync::ConfirmService;
 use crate::core::i18n::{Key, Language, key, tr};
 use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
@@ -407,6 +408,20 @@ pub(crate) const COMMANDS: &[Command] = &[
         action: Some(AppAction::ToggleTxState),
         keywords: "antenna comparison toggle switch state a b power",
         run: |app| app.toggle_tx_state(),
+    },
+    Command {
+        label_key: key::CMD_FETCH_LOTW,
+        group: key::MENU_LOG,
+        action: None,
+        keywords: "lotw confirmations download qsl",
+        run: |app| app.start_confirm_fetch(ConfirmService::Lotw, false),
+    },
+    Command {
+        label_key: key::CMD_FETCH_EQSL,
+        group: key::MENU_LOG,
+        action: None,
+        keywords: "eqsl confirmations download inbox qsl",
+        run: |app| app.start_confirm_fetch(ConfirmService::Eqsl, false),
     },
     Command {
         label_key: key::CMD_PSK_REPORTER,

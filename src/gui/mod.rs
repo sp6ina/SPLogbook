@@ -51,6 +51,7 @@ pub mod menu;
 pub mod mini_hud;
 pub mod multi_op_window;
 pub use multi_op_window::SyncUiState;
+pub mod confirm_fetch_view;
 pub mod online_sync;
 pub mod online_sync_upload;
 pub mod operator_assistant;

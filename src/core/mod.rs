@@ -19,6 +19,7 @@ pub mod callbook;
 pub mod callsign_correction;
 pub mod cat_config;
 pub mod clubs;
+pub mod confirm_sync;
 pub mod contest_multipliers;
 pub mod contest_rules;
 pub mod contest_session;

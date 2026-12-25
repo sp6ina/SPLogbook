@@ -4,7 +4,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub use crate::core::database::qsl::LotwConfirmation;
+use crate::core::confirm_sync::RemoteConfirmation;
+use crate::core::database::confirm_match::{DETAIL_FIELDS, field_text};
 
 /// Domyślne potencjalne ścieżki do instalacji programu Trusted QSL (tqsl / tqsl.exe)
 pub const DEFAULT_TQSL_PATHS: &[&str] = &[
@@ -430,18 +431,26 @@ pub enum LotwError {
     /// Status HTTP inny niż 200 — raport nie jest dowodem potwierdzeń (B-11).
     HttpStatus(u16),
     UnknownResponse(String),
+    /// W raporcie jest inna liczba rekordów, niż podał jego nagłówek.
+    Incomplete {
+        declared: usize,
+        counted: usize,
+    },
 }
 
 impl std::fmt::Display for LotwError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidDateFormat(d) => {
-                write!(f, "Invalid LoTW date format '{d}', expected YYYY-MM-DD")
+                write!(f, "Invalid LoTW date '{d}'")
             }
             Self::Network(msg) => write!(f, "LoTW network error: {msg}"),
             Self::AuthFailed => write!(f, "Błąd logowania do LoTW: Nieprawidłowy login lub hasło."),
             Self::HttpStatus(code) => write!(f, "Serwer LoTW odrzucił zapytanie (HTTP {code})"),
             Self::UnknownResponse(msg) => write!(f, "Nieznana odpowiedź z serwera LoTW: {msg}"),
+            Self::Incomplete { declared, counted } => {
+                write!(f, "LoTW: niepełny raport ({counted} z {declared} rekordów)")
+            }
         }
     }
 }
@@ -473,59 +482,6 @@ impl LotwClient {
         }
     }
 
-    /// Waliduje format daty qso_qslsince (YYYY-MM-DD)
-    pub fn validate_date(date_str: &str) -> Result<String, LotwError> {
-        let trimmed = date_str.trim();
-        let parts: Vec<&str> = trimmed.split('-').collect();
-        if parts.len() != 3 {
-            return Err(LotwError::InvalidDateFormat(trimmed.to_string()));
-        }
-        let (y, m, d) = (parts[0], parts[1], parts[2]);
-        if y.len() != 4 || m.len() != 2 || d.len() != 2 {
-            return Err(LotwError::InvalidDateFormat(trimmed.to_string()));
-        }
-        let year: u32 = y
-            .parse()
-            .map_err(|_| LotwError::InvalidDateFormat(trimmed.to_string()))?;
-        let month: u32 = m
-            .parse()
-            .map_err(|_| LotwError::InvalidDateFormat(trimmed.to_string()))?;
-        let day: u32 = d
-            .parse()
-            .map_err(|_| LotwError::InvalidDateFormat(trimmed.to_string()))?;
-
-        if !(1900..=2100).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day)
-        {
-            return Err(LotwError::InvalidDateFormat(trimmed.to_string()));
-        }
-        Ok(format!("{year:04}-{month:02}-{day:02}"))
-    }
-
-    /// Buduje pełny URL zapytania raportu LoTW z parametrami, w tym poprawnie zakodowanym qso_qslsince.
-    ///
-    /// **Wyłącznie do testów.** W kompilacji produkcyjnej funkcja nie istnieje,
-    /// ponieważ zwracała adres zawierający hasło jako zwykły `String` — czyli
-    /// dokładnie tę postać, która mogła wyciec do logu, błędu lub telemetrii.
-    /// Produkcja buduje [`crate::core::http::SecretUrl`] i nigdy nie zamienia go
-    /// na tekst.
-    #[cfg(test)]
-    pub fn build_report_url(&self, since_date: Option<&str>) -> Result<String, LotwError> {
-        let mut params = vec![
-            ("login", self.username.as_str()),
-            ("password", self.password.as_str()),
-        ];
-        params.extend_from_slice(LOTW_REPORT_QUERY);
-        let validated_date;
-        if let Some(since) = since_date {
-            validated_date = Self::validate_date(since)?;
-            params.push(("qso_qslsince", validated_date.as_str()));
-        }
-        let url = reqwest::Url::parse_with_params(LOTW_REPORT_ENDPOINT, &params)
-            .map_err(|e| LotwError::Network(e.to_string()))?;
-
-        Ok(url.to_string())
-    }
-
     /// Cenzuruje wrażliwe dane uwierzytelniające (hasło) w logach błędów
     pub fn redact_credentials(text: &str) -> String {
         let mut result = text.to_string();
@@ -536,14 +492,50 @@ impl LotwClient {
         }
         result
     }
+}
 
-    /// Pobiera raport potwierdzeń z LoTW za pomocą zapytania HTTP.
-    pub async fn fetch_confirmations(
-        &self,
-        since_date: Option<&str>,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        download_lotw_report(&self.username, &self.password, since_date).await
+/// Oficjalny endpoint raportu QSO/QSL LoTW (developer query).
+pub const LOTW_REPORT_ENDPOINT: &str = "https://lotw.arrl.org/lotwuser/lotwreport.adi";
+
+/// Parametry zapytania obowiązkowe według dokumentacji LoTW (B-11): bez `qso_query=1` raport
+/// nie zawiera rekordów QSO, `qso_qsl=yes` ogranicza go do potwierdzeń, a `qso_withown=yes`
+/// dodaje własny znak, bo jedno konto obsługuje kilka znaków.
+pub const LOTW_REPORT_QUERY: &[(&str, &str)] = &[
+    ("qso_query", "1"),
+    ("qso_qsl", "yes"),
+    ("qso_withown", "yes"),
+];
+
+/// Limit czasu raportu: pełny raport dużego dziennika LoTW buduje długo.
+const LOTW_REPORT_TIMEOUT_SECS: u64 = 300;
+
+/// Sprawdza wartość `qso_qslsince`: `RRRR-MM-DD` albo `RRRR-MM-DD GG:MM:SS`.
+pub fn validate_since(since: &str) -> Result<String, LotwError> {
+    let since = since.trim();
+    let valid = match since.len() {
+        10 => jiff::civil::Date::strptime("%Y-%m-%d", since).is_ok(),
+        19 => jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M:%S", since).is_ok(),
+        _ => false,
+    };
+    if valid {
+        Ok(since.to_string())
+    } else {
+        Err(LotwError::InvalidDateFormat(since.to_string()))
     }
+}
+
+/// Parametry raportu bez danych logowania. Data jest zawsze: bez niej LoTW oddaje tylko
+/// potwierdzenia nowsze niż w poprzednim zapytaniu, także zrobionym innym programem.
+fn report_query(since: &str, detail: bool) -> Result<Vec<(&'static str, String)>, LotwError> {
+    let mut query: Vec<_> = LOTW_REPORT_QUERY
+        .iter()
+        .map(|(name, value)| (*name, (*value).to_string()))
+        .collect();
+    query.push(("qso_qslsince", validate_since(since)?));
+    if detail {
+        query.push(("qso_qsldetail", "yes".to_string()));
+    }
+    Ok(query)
 }
 
 /// Pobiera raport potwierdzeń (QSL report) z serwerów ARRL LoTW w formacie ADIF.
@@ -558,72 +550,46 @@ impl LotwClient {
 ///    przeniesiony do innego adresu,
 ///  * każdy błąd transportu jest sanowany, zanim opuści tę funkcję,
 ///  * adres nie jest logowany, zapisywany ani emitowany w błędzie.
-pub async fn download_lotw_report(
-    username: &str,
-    password: &str,
-    since_date: Option<&str>,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    download_lotw_report_from(LOTW_REPORT_ENDPOINT, username, password, since_date).await
-}
-
-/// Oficjalny endpoint raportu QSO/QSL LoTW (developer query).
-pub const LOTW_REPORT_ENDPOINT: &str = "https://lotw.arrl.org/lotwuser/lotwreport.adi";
-
-/// Parametry zapytania obowiązkowe według dokumentacji LoTW (B-11): bez `qso_query=1` raport
-/// nie zawiera rekordów QSO, a `qso_qsl=yes` ogranicza go do potwierdzeń.
-pub const LOTW_REPORT_QUERY: &[(&str, &str)] = &[("qso_query", "1"), ("qso_qsl", "yes")];
-
-/// Wspólna ścieżka pobierania raportu; produkcja woła ją wyłącznie z [`LOTW_REPORT_ENDPOINT`].
-async fn download_lotw_report_from(
+///
+/// Produkcja woła ją wyłącznie z [`LOTW_REPORT_ENDPOINT`].
+pub(crate) async fn download_lotw_report_from(
     endpoint: &str,
     username: &str,
     password: &str,
-    since_date: Option<&str>,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    since: &str,
+    detail: bool,
+) -> Result<String, LotwError> {
     use crate::core::http::{SecretUrl, http_client_no_redirect, retry_async};
 
-    let client = http_client_no_redirect(30);
-
-    let mut query: Vec<(&str, &str)> = vec![("login", username), ("password", password)];
-    query.extend_from_slice(LOTW_REPORT_QUERY);
-    let validated;
-    if let Some(since) = since_date {
-        validated = LotwClient::validate_date(since)?;
-        query.push(("qso_qslsince", validated.as_str()));
-    }
-
-    let secret_url = SecretUrl::parse_with_params(endpoint, &query)?;
+    let client = http_client_no_redirect(LOTW_REPORT_TIMEOUT_SECS);
+    let query = report_query(since, detail)?;
+    let mut params: Vec<(&str, &str)> = vec![("login", username), ("password", password)];
+    params.extend(query.iter().map(|(name, value)| (*name, value.as_str())));
+    let secret_url = SecretUrl::parse_with_params(endpoint, &params)
+        .map_err(|e| LotwError::Network(e.to_string()))?;
+    let network = |text: String| LotwError::Network(LotwClient::redact_credentials(&text));
 
     let resp = retry_async(
         || {
             let client = client.clone();
             let secret_url = secret_url.clone();
-            async move {
-                secret_url.get(&client).send().await.map_err(
-                    |e| -> Box<dyn std::error::Error + Send + Sync> {
-                        let sanitized = crate::core::http::sanitize_network_error(&e);
-                        LotwClient::redact_credentials(&sanitized).into()
-                    },
-                )
-            }
+            async move { secret_url.get(&client).send().await }
         },
         3,
     )
-    .await?;
+    .await
+    .map_err(|e| network(crate::core::http::sanitize_network_error(&e)))?;
     let status = resp.status().as_u16();
     let text = crate::core::http::read_text_capped(resp, crate::core::http::LOG_DOWNLOAD_LIMIT)
         .await
-        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-            let sanitized = e.to_string();
-            LotwClient::redact_credentials(&sanitized).into()
-        })?;
+        .map_err(|e| network(e.to_string()))?;
 
     match classify_lotw_report(status, &text) {
         Ok(()) => Ok(text),
-        Err(LotwError::UnknownResponse(snippet)) => Err(Box::new(LotwError::UnknownResponse(
+        Err(LotwError::UnknownResponse(snippet)) => Err(LotwError::UnknownResponse(
             crate::cloud::eqsl::redact_secret(&snippet, password),
-        ))),
-        Err(error) => Err(Box::new(error)),
+        )),
+        Err(error) => Err(error),
     }
 }
 
@@ -640,7 +606,8 @@ const LOTW_AUTH_FAILURE_MARKERS: &[&str] = &[
 ];
 
 /// Ocenia odpowiedź raportu LoTW (B-11). Sukces wymaga HTTP 200, nagłówka ADIF zakończonego
-/// `<EOH>` oraz znacznika końca `<APP_LoTW_EOF>` po nagłówku (ochrona przed uciętym raportem).
+/// `<EOH>` oraz dowodu kompletności: znacznika końca `<APP_LoTW_EOF>` albo, gdy LoTW kiedyś go
+/// usunie, liczby rekordów w nagłówku, którą sprawdza [`read_lotw_report`].
 /// Strona logowania i każda inna strona HTML są błędem, sprawdzanym przed `<EOH>`
 /// i tylko w części przed nagłówkiem ADIF (rekordy nie mogą udawać błędu).
 pub fn classify_lotw_report(status: u16, text: &str) -> Result<(), LotwError> {
@@ -669,7 +636,7 @@ pub fn classify_lotw_report(status: u16, text: &str) -> Result<(), LotwError> {
         )));
     }
     let body = &lower[eoh_pos + "<eoh>".len()..];
-    if !body.contains("<app_lotw_eof>") {
+    if !body.contains("<app_lotw_eof>") && header_field(header, NUMREC).is_none() {
         let excerpt: String = text.trim().chars().take(200).collect();
         return Err(LotwError::UnknownResponse(LotwClient::redact_credentials(
             &excerpt,
@@ -678,108 +645,144 @@ pub fn classify_lotw_report(status: u16, text: &str) -> Result<(), LotwError> {
     Ok(())
 }
 
+const NUMREC: &str = "APP_LoTW_NUMREC";
+const LAST_QSL: &str = "APP_LoTW_LASTQSL";
+
+/// Wartość pola nagłówka ADIF; pusta to brak.
+fn header_field<'a>(header: &'a str, name: &str) -> Option<&'a str> {
+    let tag = format!("<{}:", name.to_ascii_lowercase());
+    let start = header.to_ascii_lowercase().find(&tag)? + tag.len();
+    let (length, rest) = header.get(start..)?.split_once('>')?;
+    let length: usize = length.split(':').next()?.trim().parse().ok()?;
+    let value = rest.get(..length)?.trim();
+    (!value.is_empty()).then_some(value)
+}
+
+/// Kompletny raport potwierdzeń.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LotwReport {
+    pub confirmations: Vec<RemoteConfirmation>,
+    /// Wszystkie rekordy, także odrzucone przez parser i niepotwierdzone.
+    pub records: usize,
+    /// `APP_LoTW_LASTQSL`: od tej chwili pytać następnym razem.
+    pub last_qsl: Option<String>,
+}
+
+/// Czy po ostatnim `<EOR>` jest jeszcze pole rekordu, czyli raport urwał się w jego środku.
+fn ends_inside_a_record(body: &str) -> bool {
+    let closed = body
+        .as_bytes()
+        .windows(5)
+        .rposition(|window| window.eq_ignore_ascii_case(b"<eor>"));
+    let tail = &body[closed.map_or(0, |at| at + 5)..];
+    let mut tags = tail.split('<').skip(1);
+    tags.any(|tag| tag.split('>').next().is_some_and(|name| name.contains(':')))
+}
+
+/// Czyta raport i sprawdza, czy jest cały: liczba rekordów musi zgadzać się z nagłówkiem.
+pub fn read_lotw_report(adif: &str) -> Result<LotwReport, LotwError> {
+    let end = adif.to_ascii_lowercase().find("<eoh>").unwrap_or(0);
+    let header = &adif[..end];
+    let parsed = crate::core::adif::parse_adif_with_report(adif);
+    let records = parsed.qsos.len() + parsed.rejected;
+    // Urwany ostatni rekord też jest „odrzucony”, więc sama liczba by się zgadzała.
+    let whole = records - usize::from(records > 0 && ends_inside_a_record(&adif[end..]));
+    let declared = header_field(header, NUMREC).and_then(|n| n.parse::<usize>().ok());
+    if declared.unwrap_or(records) != whole {
+        return Err(LotwError::Incomplete {
+            declared: declared.unwrap_or(records),
+            counted: whole,
+        });
+    }
+    Ok(LotwReport {
+        confirmations: parsed.qsos.into_iter().filter_map(confirmation).collect(),
+        records,
+        last_qsl: header_field(header, LAST_QSL).and_then(|text| validate_since(text).ok()),
+    })
+}
+
 /// Parsuje raport ADIF z LoTW i wyciąga potwierdzone łączności.
-///
+#[must_use]
+pub fn parse_lotw_confirmations(adif: &str) -> Vec<RemoteConfirmation> {
+    let qsos = crate::core::adif::parse_adif(adif);
+    qsos.into_iter().filter_map(confirmation).collect()
+}
+
 /// B-11: potwierdzeniem jest wyłącznie rekord z `QSL_RCVD=Y` albo `LOTW_QSL_RCVD=Y`; zapytanie
 /// `qso_qsl=yes` zwraca tylko takie rekordy, a ten filtr jest obroną w głąb.
 ///
 /// F20-R4: the received date is, in order, `LOTW_QSLRDATE`, the date part of
 /// `APP_LoTW_RXQSL` (both resolved by the ADIF import), then `QSLRDATE` when the report says
 /// `QSL_RCVD=Y`. Without a valid date it stays `None`.
-pub fn parse_lotw_confirmations(adif: &str) -> Vec<LotwConfirmation> {
-    let mut confirmations = Vec::new();
-    let qsos = crate::core::adif::parse_adif(adif);
-
-    for qso in qsos {
-        let confirmed = qso.qsl_rcvd.trim().eq_ignore_ascii_case("Y")
-            || qso.lotw_qsl_rcvd.trim().eq_ignore_ascii_case("Y");
-        if !confirmed {
-            continue;
-        }
-        let rdate = qso.lotw_qslrdate.or_else(|| {
-            if qso.qsl_rcvd.trim().eq_ignore_ascii_case("Y") {
-                qso.qsl_rcvd_date
-                    .as_deref()
-                    .and_then(crate::core::adif::adif_date_part)
-            } else {
-                None
-            }
-        });
-        // The ADIF parser rejects records without TIME_ON, so the time is the report's own value.
-        let qso_time = Some(qso.time_on).filter(|time| !time.trim().is_empty());
-        confirmations.push(LotwConfirmation {
-            callsign: qso.callsign,
-            band: qso.band.to_lowercase(),
-            mode: qso.mode,
-            qso_date: qso.qso_date,
-            qso_time,
-            qsl_rdate: rdate,
-        });
+fn confirmation(qso: crate::core::qso::QsoRecord) -> Option<RemoteConfirmation> {
+    let paper = qso.qsl_rcvd.trim().eq_ignore_ascii_case("Y");
+    if !paper && !qso.lotw_qsl_rcvd.trim().eq_ignore_ascii_case("Y") {
+        return None;
     }
-
-    confirmations
+    let detail = DETAIL_FIELDS
+        .iter()
+        .map(|field| ((*field).to_string(), field_text(&qso, field)))
+        .filter(|(_, value)| !value.is_empty())
+        .collect();
+    let mut extra = qso.extra_fields.into_iter();
+    let credit = extra.find(|(name, _)| name.eq_ignore_ascii_case("CREDIT_GRANTED"));
+    let rdate = qso.lotw_qslrdate.or_else(|| {
+        let date = qso.qsl_rcvd_date.filter(|_| paper);
+        date.as_deref().and_then(crate::core::adif::adif_date_part)
+    });
+    Some(RemoteConfirmation {
+        callsign: qso.callsign,
+        band: qso.band.to_lowercase(),
+        mode: qso.mode,
+        qso_date: qso.qso_date,
+        // The ADIF parser rejects records without TIME_ON, so the time is the report's own value.
+        time_on: Some(qso.time_on).filter(|time| !time.trim().is_empty()),
+        rdate,
+        own_call: qso.station_callsign,
+        detail,
+        credit: credit.map(|(_, value)| value),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::confirm_sync::EVERYTHING_SINCE;
 
+    /// Błąd H: data jest w każdym zapytaniu, dokładnie raz, w formacie z opisu LoTW.
     #[test]
-    fn lotw_fetch_confirmations_includes_qso_qslsince_when_provided() {
-        let client = LotwClient::new("SP6INA", "secret_pass");
-        let url = client.build_report_url(Some("2026-05-15")).unwrap();
-        assert!(url.contains("qso_qslsince=2026-05-15"));
-    }
-
-    #[test]
-    fn lotw_report_includes_qso_qslsince_parameter() {
-        let client = LotwClient::new("SP6INA", "secret_pass");
-        let url = client.build_report_url(Some("2026-05-15")).unwrap();
-        assert!(url.contains("qso_qslsince=2026-05-15"));
-    }
-
-    #[test]
-    fn lotw_report_formats_date_as_yyyy_mm_dd() {
-        let date = LotwClient::validate_date("2026-05-15").unwrap();
-        assert_eq!(date, "2026-05-15");
-    }
-
-    #[test]
-    fn lotw_report_omits_qso_qslsince_when_none() {
-        let client = LotwClient::new("SP6INA", "secret_pass");
-        let url = client.build_report_url(None).unwrap();
-        assert!(!url.contains("qso_qslsince="));
-    }
-
-    #[test]
-    fn lotw_report_url_encodes_parameter_properly() {
-        let client = LotwClient::new("SP6 INA", "p@ss&word=123");
-        let url = client.build_report_url(Some("2026-05-15")).unwrap();
-        assert!(url.contains("SP6+INA") || url.contains("SP6%20INA"));
-        assert!(url.contains("%40"));
-        assert!(url.contains("%26"));
-    }
-
-    #[test]
-    fn lotw_report_does_not_duplicate_parameter() {
-        let client = LotwClient::new("SP6INA", "secret_pass");
-        let url = client.build_report_url(Some("2026-05-15")).unwrap();
-        assert_eq!(url.matches("qso_qslsince=").count(), 1);
+    fn lotw_report_always_asks_from_an_explicit_date() {
+        for since in ["2026-05-15", "2026-05-15 07:08:09", EVERYTHING_SINCE] {
+            let query = report_query(since, false).unwrap();
+            let dates: Vec<_> = query.iter().filter(|(n, _)| *n == "qso_qslsince").collect();
+            assert_eq!(dates, [&("qso_qslsince", since.to_string())]);
+            assert!(query.contains(&("qso_withown", "yes".to_string())));
+            assert!(!query.iter().any(|(name, _)| *name == "qso_qsldetail"));
+        }
+        let query = report_query("2026-05-15", true).unwrap();
+        assert!(query.contains(&("qso_qsldetail", "yes".to_string())));
     }
 
     #[test]
     fn lotw_report_handles_utc_day_boundary() {
         let utc_today = jiff::Timestamp::now().strftime("%Y-%m-%d").to_string();
-        let valid = LotwClient::validate_date(&utc_today).unwrap();
-        assert_eq!(valid, utc_today);
+        assert_eq!(validate_since(&utc_today), Ok(utc_today));
     }
 
     #[test]
     fn lotw_report_rejects_invalid_date_format() {
-        assert!(LotwClient::validate_date("15-05-2026").is_err());
-        assert!(LotwClient::validate_date("2026/05/15").is_err());
-        assert!(LotwClient::validate_date("NOT_A_DATE").is_err());
-        assert!(LotwClient::validate_date("").is_err());
+        for bad in [
+            "15-05-2026",
+            "2026/05/15",
+            "NOT_A_DATE",
+            "",
+            "2026-02-30",
+            "2026-05-15 25:00:00",
+            "2026-05-15&login=X",
+        ] {
+            assert!(validate_since(bad).is_err(), "{bad}");
+            assert!(report_query(bad, false).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -788,13 +791,6 @@ mod tests {
         let redacted = LotwClient::redact_credentials(sensitive);
         assert!(!redacted.contains("SuperSecretPassword123"));
         assert!(redacted.contains("password=***"));
-    }
-
-    #[test]
-    fn lotw_report_test_does_not_call_real_lotw() {
-        let client = LotwClient::new("TEST_CALL", "TEST_PASS");
-        let url = client.build_report_url(Some("2026-01-01")).unwrap();
-        assert!(url.starts_with("https://lotw.arrl.org/lotwuser/lotwreport.adi"));
     }
 
     #[test]
@@ -807,7 +803,7 @@ mod tests {
         assert_eq!(confs[0].band, "20m");
         assert_eq!(confs[0].mode, "CW");
         assert_eq!(confs[0].qso_date, "20260920");
-        assert_eq!(confs[0].qsl_rdate.as_deref(), Some("20260920"));
+        assert_eq!(confs[0].rdate.as_deref(), Some("20260920"));
     }
 
     fn rdate_of(fields: &str) -> Option<String> {
@@ -818,7 +814,7 @@ mod tests {
         );
         let confs = parse_lotw_confirmations(&adif);
         assert_eq!(confs.len(), 1);
-        confs[0].qsl_rdate.clone()
+        confs[0].rdate.clone()
     }
 
     #[test]
@@ -966,13 +962,8 @@ mod b11_report_tests {
     }
 
     async fn download(server: &MockLotwServer) -> Result<String, LotwError> {
-        download_lotw_report_from(&server.endpoint, "TSTCALL", SECRET, None)
-            .await
-            .map_err(|e| {
-                e.downcast_ref::<LotwError>()
-                    .cloned()
-                    .unwrap_or_else(|| LotwError::Network(e.to_string()))
-            })
+        let since = "2026-05-15 07:08:09";
+        download_lotw_report_from(&server.endpoint, "TST&CALL", SECRET, since, true).await
     }
 
     const REPORT: &str = "ARRL Logbook of the World Status Report\n\
@@ -991,7 +982,14 @@ mod b11_report_tests {
         assert!(line.starts_with("GET /lotwuser/lotwreport.adi?"), "{line}");
         assert!(line.contains("qso_query=1"), "{line}");
         assert!(line.contains("qso_qsl=yes"), "{line}");
-        assert!(line.contains("login=TSTCALL"), "{line}");
+        assert!(line.contains("login=TST%26CALL"), "{line}");
+        assert!(line.contains("qso_withown=yes"), "{line}");
+        assert!(line.contains("qso_qsldetail=yes"), "{line}");
+        assert_eq!(line.matches("qso_qslsince=").count(), 1, "{line}");
+        assert!(
+            line.contains("qso_qslsince=2026-05-15+07%3A08%3A09"),
+            "{line}"
+        );
     }
 
     #[tokio::test]
@@ -1079,6 +1077,67 @@ mod b11_report_tests {
             classify_lotw_report(200, "<eoh><CALL:4>W1AW<QSL_RCVD:1>Y<eor>"),
             Err(LotwError::UnknownResponse(_))
         ));
+    }
+
+    /// Kompletność: znacznik końca albo zgodna liczba; liczba liczy też rekordy odrzucone.
+    #[test]
+    fn v160_4b_a_report_is_whole_when_the_count_agrees() {
+        let report = |numrec: &str, records: &str, end: &str| {
+            format!("ARRL\n<APP_LoTW_LASTQSL:19>2026-12-24 10:11:12\n{numrec}<eoh>\n{records}{end}")
+        };
+        let good = "<CALL:5>W1AAA<BAND:3>20M<MODE:2>CW<QSO_DATE:8>20260920<TIME_ON:4>1200\
+            <STATION_CALLSIGN:6>SP6INA<QSL_RCVD:1>Y<QSLRDATE:8>20260921\
+            <CREDIT_GRANTED:4>DXCC<GRIDSQUARE:4>FN31<CQZ:1>5<eor>\n";
+        // Bez `CALL`: parser go odrzuca, ale rekord w raporcie był.
+        let broken = "<BAND:3>20M<MODE:2>CW<QSO_DATE:8>20260920<TIME_ON:4>1200<eor>\n";
+        let both = format!("{good}{broken}");
+        let eof = "<APP_LoTW_EOF>\n";
+        for (text, records) in [
+            (report("<APP_LoTW_NUMREC:1>2\n", &both, eof), 2),
+            (report("<APP_LoTW_NUMREC:1>2\n", &both, ""), 2),
+            (report("", good, eof), 1),
+            (report("<APP_LoTW_NUMREC:1>0\n", "", eof), 0),
+        ] {
+            assert_eq!(classify_lotw_report(200, &text), Ok(()));
+            let read = read_lotw_report(&text).unwrap();
+            assert_eq!(read.records, records);
+            assert_eq!(read.last_qsl.as_deref(), Some("2026-12-24 10:11:12"));
+            if let Some(first) = read.confirmations.first() {
+                assert_eq!(first.own_call.as_deref(), Some("SP6INA"));
+                assert_eq!(first.credit.as_deref(), Some("DXCC"));
+                assert_eq!(first.rdate.as_deref(), Some("20260921"));
+                let detail = [("cqz", "5"), ("gridsquare", "FN31")];
+                assert_eq!(
+                    first.detail,
+                    detail.map(|(field, value)| (field.to_string(), value.to_string()))
+                );
+            }
+        }
+        // Raport urwany w dowolnym miejscu przed końcem ostatniego rekordu nie jest cały.
+        let whole = report("<APP_LoTW_NUMREC:1>2\n", &both, "");
+        let start = whole.find("<eoh>").unwrap() + 5;
+        for cut in start..whole.rfind("<eor>").unwrap() + 5 {
+            let read = read_lotw_report(&whole[..cut]);
+            assert!(
+                matches!(read, Err(LotwError::Incomplete { declared: 2, .. })),
+                "{cut}: {read:?}"
+            );
+        }
+        // Ucięty raport: z końcem albo bez, liczba się nie zgadza.
+        for end in ["", eof] {
+            let text = report("<APP_LoTW_NUMREC:1>3\n", &both, end);
+            assert_eq!(
+                read_lotw_report(&text),
+                Err(LotwError::Incomplete {
+                    declared: 3,
+                    counted: 2
+                })
+            );
+        }
+        assert!(classify_lotw_report(200, &report("", good, "")).is_err());
+        // Zła data w nagłówku nie staje się znacznikiem.
+        let text = report("", good, eof).replace("2026-12-24 10:11:12", "2026-13-24 10:11:12");
+        assert_eq!(read_lotw_report(&text).unwrap().last_qsl, None);
     }
 
     #[test]

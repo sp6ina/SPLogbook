@@ -23,6 +23,7 @@
 //! Dlatego ten moduł nigdy nie uznaje odpowiedzi za sukces bez jawnego dowodu
 //! (`Result:`), a nieznaną odpowiedź klasyfikuje jako niejednoznaczną.
 
+use crate::core::confirm_sync::RemoteConfirmation;
 use crate::core::upload_outcome::SendOutcome;
 use reqwest::Client;
 
@@ -271,20 +272,22 @@ impl EqslClient {
     ///    przeniesiony do innego adresu,
     ///  * błąd transportu jest sanowany, a treść odpowiedzi jest redagowana
     ///    z hasła, zanim opuści tę funkcję.
+    ///
+    /// `since` to `RcvdSince` (`RRRRMMDDGGMM`); `None` pobiera całą skrzynkę.
     pub async fn download_inbox_adif(
         &self,
+        since: Option<&str>,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         use crate::core::http::{SecretUrl, http_client_no_redirect};
         use reqwest::StatusCode;
 
-        let client = http_client_no_redirect(30);
-        let secret_url = SecretUrl::parse_with_params(
-            self.inbox_endpoint(),
-            &[
-                ("UserName", self.username.as_str()),
-                ("Password", self.password.as_str()),
-            ],
-        )?;
+        let client = http_client_no_redirect(INBOX_TIMEOUT_SECS);
+        let mut query = vec![
+            ("UserName", self.username.as_str()),
+            ("Password", self.password.as_str()),
+        ];
+        query.extend(since.map(|since| ("RcvdSince", since)));
+        let secret_url = SecretUrl::parse_with_params(self.inbox_endpoint(), &query)?;
 
         let resp = secret_url.get(&client).send().await.map_err(
             |e| -> Box<dyn std::error::Error + Send + Sync> {
@@ -306,6 +309,11 @@ impl EqslClient {
                 status.as_u16()
             )
             .into());
+        }
+
+        // Opis podaje ten tekst dla nadawczej; przy pytaniu o nowsze niż ostatnio znaczy to samo.
+        if since.is_some() && body.to_ascii_lowercase().contains(EQSL_EMPTY_MARKER) {
+            return Ok(String::new());
         }
 
         // B-11, krok 1: strona HTML z komunikatem o zbudowanym pliku i łączem do pliku `.adi`
@@ -340,8 +348,14 @@ impl EqslClient {
             )
             .into());
         }
-        if !adif.to_ascii_lowercase().contains("<eoh>") {
+        let lower = adif.to_ascii_lowercase();
+        let Some(header) = lower.find("<eoh>") else {
             return Err("eQSL: pobrany plik nie jest plikiem ADIF (brak <EOH>)".into());
+        };
+        // Plik nie ma liczby rekordów; ucięty kończy się w środku rekordu.
+        let rest = lower[header + 5..].rsplit("<eor>").next();
+        if rest.is_some_and(|rest| rest.contains("<call:")) {
+            return Err("eQSL: pobrany plik ADIF jest ucięty".into());
         }
         Ok(adif)
     }
@@ -362,6 +376,54 @@ impl EqslClient {
         }
         is_eqsl_download_url(url)
     }
+}
+
+/// Budowanie i pobranie dużej skrzynki trwa.
+const INBOX_TIMEOUT_SECS: u64 = 120;
+
+const EQSL_EMPTY_MARKER: &str = "you have no log entries";
+
+/// Czyta skrzynkę: potwierdzenia i liczba wszystkich rekordów. Data otrzymania to
+/// `EQSL_QSLRDATE`, a bez niej `QSLRDATE` przy `*_QSL_RCVD=Y` (F20-R4).
+#[must_use]
+pub fn read_inbox(adif: &str) -> (Vec<RemoteConfirmation>, usize) {
+    let parsed = crate::core::adif::parse_adif_with_report(adif);
+    let records = parsed.qsos.len() + parsed.rejected;
+    let items = parsed.qsos.into_iter().map(|qso| {
+        let received = [&qso.eqsl_qsl_rcvd, &qso.qsl_rcvd]
+            .iter()
+            .any(|status| status.trim().eq_ignore_ascii_case("Y"));
+        let part =
+            |date: &Option<String>| date.as_deref().and_then(crate::core::adif::adif_date_part);
+        RemoteConfirmation {
+            rdate: part(&qso.eqsl_qslrdate)
+                .or_else(|| part(&qso.qsl_rcvd_date).filter(|_| received)),
+            callsign: qso.callsign,
+            band: qso.band.to_lowercase(),
+            mode: qso.mode,
+            qso_date: qso.qso_date,
+            time_on: Some(qso.time_on).filter(|time| !time.trim().is_empty()),
+            own_call: qso.station_callsign,
+            detail: Vec::new(),
+            credit: None,
+        }
+    });
+    (items.collect(), records)
+}
+
+/// `RcvdSince` na następny raz: dzień przed najnowszą datą otrzymania z raportu. Opis nie podaje
+/// strefy czasu, a daty są bez godziny, stąd dzień zapasu; powtórzone eQSL niczego nie zmieniają.
+/// Data z przyszłości nie może przesunąć znacznika, dlatego `today` ją odsiewa.
+#[must_use]
+pub fn next_since(items: &[RemoteConfirmation], today: jiff::civil::Date) -> Option<String> {
+    let last = items
+        .iter()
+        .filter_map(|item| item.rdate.as_deref())
+        .filter_map(|date| jiff::civil::Date::strptime("%Y%m%d", date).ok())
+        .filter(|date| *date <= today.tomorrow().unwrap_or(today))
+        .max()?;
+    let day = last.yesterday().ok()?;
+    Some(format!("{}0000", day.strftime("%Y%m%d")))
 }
 
 /// Komunikat strony `DownloadInBox`, który jedyny dowodzi zbudowania pliku ADIF.
@@ -1112,7 +1174,7 @@ mod tests {
         let server =
             LoopbackServer::start_script(script(&[("200 OK", INBOX_PAGE), ("200 OK", INBOX_ADIF)]));
         let adif = inbox_client(&server)
-            .download_inbox_adif()
+            .download_inbox_adif(None)
             .await
             .expect("two-step inbox download");
         assert!(adif.contains("<CALL:4>W1AW"), "{adif}");
@@ -1138,7 +1200,7 @@ mod tests {
         ] {
             let server =
                 LoopbackServer::start_script(script(&[("200 OK", page), ("200 OK", INBOX_ADIF)]));
-            let result = inbox_client(&server).download_inbox_adif().await;
+            let result = inbox_client(&server).download_inbox_adif(None).await;
             assert!(result.is_err(), "{page}");
             assert_eq!(server.request_lines().len(), 1, "{page}");
         }
@@ -1158,7 +1220,7 @@ mod tests {
                 ("200 OK".to_string(), page),
                 ("200 OK".to_string(), INBOX_ADIF.to_string()),
             ]);
-            let result = inbox_client(&server).download_inbox_adif().await;
+            let result = inbox_client(&server).download_inbox_adif(None).await;
             assert!(result.is_err(), "{link}");
             assert_eq!(server.request_lines().len(), 1, "{link}");
         }
@@ -1173,7 +1235,7 @@ mod tests {
         ] {
             let server =
                 LoopbackServer::start_script(script(&[("200 OK", INBOX_PAGE), (status, body)]));
-            let result = inbox_client(&server).download_inbox_adif().await;
+            let result = inbox_client(&server).download_inbox_adif(None).await;
             assert!(result.is_err(), "{status}: {body}");
             assert_eq!(server.request_lines().len(), 2, "{status}");
         }
@@ -1253,7 +1315,7 @@ mod tests {
     async fn b11_inbox_http_error_on_the_page_is_an_error() {
         let server =
             LoopbackServer::start_script(script(&[("503 Service Unavailable", INBOX_PAGE)]));
-        let result = inbox_client(&server).download_inbox_adif().await;
+        let result = inbox_client(&server).download_inbox_adif(None).await;
         assert!(result.is_err());
     }
 
