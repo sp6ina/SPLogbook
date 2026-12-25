@@ -4,7 +4,7 @@
 //! Warstwy mapy świata. Każda dostaje widok ([`MapView`]) i działa tak samo na mapie
 //! prostokątnej i azymutalnej. Dane po projekcji trzyma pamięć `Kept`; klatka je tylko rysuje.
 
-use crate::core::geo::{Coordinates, distance_text};
+use crate::core::geo::{Coordinates, calculate_distance_km, distance_text};
 use crate::core::hearing::HeardSource;
 use crate::core::hearing::map::{SECTOR_DEG, sector_azimuth};
 use crate::core::i18n::{Key, Language, Msg, key, tr};
@@ -256,8 +256,10 @@ pub struct NightPlane {
 }
 
 impl NightPlane {
-    /// Jedna siatka ze wspólnymi wierzchołkami: kolumny co 4°, wiersze to krzywe zenitalne
-    /// 84°/90°/96°/108° i biegun nocy. Osobne wielokąty miałyby na łączeniach widoczne szwy.
+    /// Na mapie prostokątnej jedna siatka ze wspólnymi wierzchołkami: kolumny co 4°, wiersze to
+    /// krzywe zenitalne 84°/90°/96°/108° i biegun nocy. Osobne wielokąty miałyby na łączeniach
+    /// widoczne szwy. Na azymutalnej południki zbiegałyby się przy biegunie i antypodach w
+    /// dziesiątki tysięcy trójkątów, więc cień jest liczony wprost na tarczy.
     #[must_use]
     pub fn new(projection: &MapProjection, sun: Coordinates) -> Self {
         const STEP_DEG: u32 = 4;
@@ -283,7 +285,13 @@ impl NightPlane {
             crate::core::map_projection::wrap_lon(sun.longitude + 180.0),
         );
         Self {
-            shade: projection.mesh(&surface, Edges::Chart),
+            shade: match projection {
+                MapProjection::World => projection.mesh(&surface, Edges::Chart),
+                MapProjection::Azimuthal(azimuthal) => azimuthal.disc(|at| {
+                    let zenith = calculate_distance_km(at, sun) / HALF_CIRCUMFERENCE_KM * 180.0;
+                    map_data::night_shade(zenith)
+                }),
+            },
             terminator: projection.trace(&terminator),
             sun: projection.plane(sun),
             moon: projection.plane(moon),

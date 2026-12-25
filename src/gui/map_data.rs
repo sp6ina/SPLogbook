@@ -231,6 +231,19 @@ pub fn land() -> &'static LandGeometry {
 pub const NIGHT_ZENITHS_DEG: [f64; 4] = [84.0, 90.0, 96.0, 108.0];
 pub const NIGHT_ALPHAS: [f32; 5] = [0.0, 0.45, 0.8, 1.0, 1.0];
 
+/// Siła cienia dla kąta zenitalnego Słońca; między strefami zmienia się równomiernie.
+#[must_use]
+#[allow(clippy::cast_possible_truncation)]
+pub fn night_shade(zenith_deg: f64) -> f32 {
+    let next = NIGHT_ZENITHS_DEG.partition_point(|zenith| *zenith <= zenith_deg);
+    let (Some(last), Some(&to)) = (next.checked_sub(1), NIGHT_ZENITHS_DEG.get(next)) else {
+        return if next == 0 { 0.0 } else { 1.0 };
+    };
+    let from = NIGHT_ZENITHS_DEG[last];
+    let part = ((zenith_deg - from) / (to - from)) as f32;
+    NIGHT_ALPHAS[last] + (NIGHT_ALPHAS[next] - NIGHT_ALPHAS[last]) * part
+}
+
 /// Szerokość geograficzna, na której Słońce ma kąt zenitalny `zenith_deg` dla długości `lon_deg`.
 /// Gdy południk jest w całości po jednej stronie krzywej, zwraca odpowiedni biegun.
 #[must_use]

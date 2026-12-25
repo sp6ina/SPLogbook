@@ -10,10 +10,10 @@ use crate::cat::test_support::counting_runtime;
 use crate::core::feed::testing::ManualClock;
 use crate::core::geo::{Coordinates, calculate_bearing_deg, calculate_distance_km};
 use crate::core::i18n::{Language, key, tr};
-use crate::core::map_projection::{HALF_CIRCUMFERENCE_KM, MapProjection, Route};
+use crate::core::map_projection::{Azimuthal, HALF_CIRCUMFERENCE_KM, MapProjection, Route};
 use crate::core::station::{AppConfig, MapKind, WorldMapSettings};
 use crate::gui::a11y::audit::{A11yTree, capture as capture_tree};
-use crate::gui::map_layers::route_texts;
+use crate::gui::map_layers::{NightPlane, route_texts};
 use crate::gui::theme::{MapColors, Palette, ThemeExt};
 use eframe::egui::accesskit::Role;
 
@@ -624,5 +624,50 @@ fn v160_3b_unchanged_frames_rebuild_nothing_on_the_map() {
         app.cat.rotor_state.azimuth_deg = 41.0;
         s17g_frame(&ctx, &mut app, Vec::new(), &mut map_view);
         assert_eq!(changed(&app, first), [0, 0, 1, 1, 1, 0, 1, 0], "the rotor");
+    }
+}
+
+/// Cień nocy liczy się w klatce raz na minutę, więc jego siatka ma stałą, małą wielkość, także
+/// gdy antypody stacji leżą w nocy. W każdym miejscu ma siłę zgodną z wysokością Słońca.
+#[test]
+fn v160_3b_the_night_on_the_azimuthal_map_is_light_and_true() {
+    let expected = |at, sun| {
+        let zenith = calculate_distance_km(at, sun) / HALF_CIRCUMFERENCE_KM * 180.0;
+        let steps = [(84.0, 0.0), (90.0, 0.45), (96.0, 0.8), (108.0, 1.0)];
+        let step = steps.windows(2).find(|pair| zenith <= pair[1].0);
+        step.map_or(1.0, |pair| {
+            let part = (zenith - pair[0].0) / (pair[1].0 - pair[0].0);
+            pair[0].1 + (pair[1].1 - pair[0].1) * part.max(0.0)
+        })
+    };
+    let place = Coordinates::new;
+    for (station, sun) in [
+        (place(51.5, 17.0), place(-23.4, 0.0)),
+        (place(-41.5, 175.0), place(-23.4, 170.0)),
+        (place(-41.5, 175.0), place(23.4, -100.0)),
+        (place(0.1, 30.0), place(0.0, 75.0)),
+    ] {
+        let projection = MapProjection::Azimuthal(Azimuthal::new(station));
+        let shade = NightPlane::new(&projection, sun).shade;
+        let triangles = shade.indices.as_chunks::<3>().0;
+        assert!(triangles.len() <= 22_000, "{station:?} {}", triangles.len());
+        for (lat, lon) in (-8..=8).flat_map(|i| (-7..=7).map(move |j| (i, j))) {
+            let at = place(f64::from(lat) * 10.7, f64::from(lon) * 23.9);
+            let [x, y] = projection.plane(at);
+            let drawn = triangles.iter().find_map(|triangle| {
+                let [a, b, c] = triangle.map(|i| shade.positions[i as usize]);
+                let side = |a: [f64; 2], b: [f64; 2], [x, y]: [f64; 2]| {
+                    (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0])
+                };
+                let area = side(a, b, c);
+                let parts = [side(b, c, [x, y]), side(c, a, [x, y]), side(a, b, [x, y])];
+                let parts = parts.map(|part| part / area);
+                let values = triangle.map(|i| f64::from(shade.values[i as usize]));
+                (parts.iter().all(|part| *part >= -1e-9))
+                    .then(|| parts.iter().zip(values).map(|(p, v)| p * v).sum::<f64>())
+            });
+            let (drawn, expected) = (drawn.unwrap_or(0.0), expected(at, sun));
+            assert!((drawn - expected).abs() < 0.06, "{at:?} {drawn} {expected}");
+        }
     }
 }

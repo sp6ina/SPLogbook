@@ -92,6 +92,47 @@ impl Azimuthal {
             wrap_lon(self.center.longitude + lon.to_degrees()),
         ))
     }
+
+    /// Cała tarcza jako siatka z wartością w każdym punkcie; trójkąty z samymi zerami odpadają.
+    /// Oczka co 2° odległości i 3° kierunku leżą wprost na mapie, więc nic nie trzeba dzielić,
+    /// a wielkość siatki nie zależy od miejsca antypodów i biegunów.
+    #[must_use]
+    pub fn disc(&self, value: impl Fn(Coordinates) -> f32) -> PlaneMesh {
+        const RINGS: u32 = 90;
+        const COLUMNS: u32 = 120;
+        let mut mesh = PlaneMesh {
+            positions: vec![[0.0, 0.0]],
+            values: vec![value(self.center)],
+            indices: Vec::new(),
+        };
+        for ring in 1..=RINGS {
+            let part = f64::from(ring) / f64::from(RINGS);
+            for column in 0..COLUMNS {
+                let bearing = f64::from(column) / f64::from(COLUMNS) * 360.0;
+                let (east, north) = bearing.to_radians().sin_cos();
+                let at = destination(self.center, bearing, HALF_CIRCUMFERENCE_KM * part);
+                mesh.positions
+                    .push([east * part / 2.0, -north * part / 2.0]);
+                mesh.values.push(value(at));
+            }
+        }
+        let at = |ring: u32, column: u32| 1 + (ring - 1) * COLUMNS + column % COLUMNS;
+        let mut push = |triangle: [u32; 3]| {
+            if triangle.iter().any(|&i| mesh.values[i as usize] > 0.0) {
+                mesh.indices.extend(triangle);
+            }
+        };
+        for column in 0..COLUMNS {
+            push([0, at(1, column), at(1, column + 1)]);
+            for ring in 1..RINGS {
+                let (a, b) = (at(ring, column), at(ring, column + 1));
+                let (c, d) = (at(ring + 1, column), at(ring + 1, column + 1));
+                push([a, c, b]);
+                push([b, c, d]);
+            }
+        }
+        mesh
+    }
 }
 
 /// Długość geograficzna sprowadzona do `-180..=180`.
