@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License GPLv3">
   <img src="https://img.shields.io/badge/Platform-Windows_%7C_GNU%2FLinux-blue.svg" alt="Platform">
   <a href="https://github.com/sp6ina/SPLogbook/actions"><img src="https://github.com/sp6ina/SPLogbook/actions/workflows/build-and-release.yml/badge.svg" alt="Build and Release"></a>
-  <img src="https://img.shields.io/badge/Tests-5347%2F5347_Passed-brightgreen.svg" alt="Tests">
+  <img src="https://img.shields.io/badge/Tests-5497%2F5497_Passed-brightgreen.svg" alt="Tests">
   <img src="https://img.shields.io/badge/i18n-7_Languages-cyan.svg" alt="7 languages">
 </p>
 
@@ -138,6 +138,10 @@ contests, award tracking, and optional online QSL services live in one dockable 
   Cloudlog, PSK Reporter, and WSPR, backed by journal-scoped lossless upload plans, durable
   crash-recoverable upload checkpoints, strict no-redirect credential POSTs, and OS credential
   storage (Windows Credential Manager / Linux Secret Service).
+- **Propagation and DX information:** space weather from NOAA SWPC with the age of every value, POTA and
+  WWFF activation spots, "who hears me" from PSK Reporter and RBN, and a calendar of contests and
+  DXpeditions from `.ics` files. Everything that carries the callsign of the operator is off by default,
+  and one window lists the services that the program contacts in the background.
 - **Multi-Op LAN sync:** Encrypted TCP replication (XChaCha20-Poly1305 with Argon2id key
   derivation and CSPRNG secret generation) for new QSOs over LAN/VPN.
 - **Extensibility and UI:** Sandboxed Rhai plugins (CPU/query/memory bounded, no direct
@@ -187,8 +191,9 @@ be aware of before deploying it at a station:
 - **Upstream external service constraints:**
   - SOTA online data (spots and the plugin lookup) is off until the SOTA service gives the consent
     it requires from programs; no request is sent there (POTA spots remain active).
-  - HamQTH solar flux / K-index retrieval fails closed when upstream data is missing or invalid
-    rather than displaying placeholder numbers.
+  - Space weather from NOAA SWPC is shown with its age; a missing, outdated or invalid value is
+    marked and never replaced with a placeholder number.
+  - PSK Reporter does not answer reports, so the program can only say that a packet was sent.
   - LoTW (`lotwreport.adi`) and eQSL (`DownloadInBox.cfm`) download APIs require credentials in
     query parameters per their official documentation; SPLogbook confines exposure using
     `SecretUrl`, disabled redirects, and redacted errors, but cannot alter upstream protocols.
@@ -427,9 +432,9 @@ cargo audit --deny warnings --no-yanked
 Canonical measured baseline (see [`docs/VERIFICATION_BASELINE.md`](docs/VERIFICATION_BASELINE.md)
 for per-suite details and measurement dates):
 
-- **Total Registered Tests**: 5358
-- **Total Executed Tests**: 5347
-- **Total Passed Tests**: 5347
+- **Total Registered Tests**: 5508
+- **Total Executed Tests**: 5497
+- **Total Passed Tests**: 5497
 - **Total Failed Tests**: 0
 - **Total Ignored Tests**: 11 (10 `#[ignore = "hardware-in-the-loop"]` in `tests/cat_native_7.rs` + 1 manual symbolizer helper in `src/core/crash_report.rs`)
 - **Total Filtered Tests**: 0 (unfiltered on Linux and in CI)
@@ -458,6 +463,7 @@ for per-suite details and measurement dates):
 | [`docs/HARDWARE_VALIDATION_MATRIX.md`](docs/HARDWARE_VALIDATION_MATRIX.md) | CAT protocol conformance matrix and hardware/HIL requirements |
 | [`docs/ADIF_AWARD_REFERENCES.md`](docs/ADIF_AWARD_REFERENCES.md) | Role-aware SOTA/POTA ADIF mapping contract |
 | [`docs/LOTW_EQSL_CONTRACT.md`](docs/LOTW_EQSL_CONTRACT.md) | Official ADIF 3.1.8, LoTW/TQSL, and eQSL.cc contract register |
+| [`docs/PSK_REPORTER_CONTRACT.md`](docs/PSK_REPORTER_CONTRACT.md) | Official PSK Reporter contract register: queries, reports, consent |
 | [`docs/UPLOAD_SELECTION.md`](docs/UPLOAD_SELECTION.md) | Journal-scoped upload selection, batching, and checkpoints |
 | [`Native CAT.md`](Native%20CAT.md) | Native CAT architecture, PTT invariants, and RF safety |
 | [`LINUX_SUPPORT_SNAPSHOT_1.3.0-alpha.1.md`](LINUX_SUPPORT_SNAPSHOT_1.3.0-alpha.1.md) | Linux kernel/glibc policy and supported distributions |

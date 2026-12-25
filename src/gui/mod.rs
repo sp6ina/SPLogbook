@@ -22,6 +22,7 @@ mod contest_spot_view;
 pub mod csv_export_dialog;
 pub mod cw_macros;
 pub mod cw_terminal;
+pub mod data_sources_view;
 pub mod drill_filter;
 mod spot_color_editor;
 pub use app::{SpLogApp, compute_observed_repaint_delay, duration_until_next_second};

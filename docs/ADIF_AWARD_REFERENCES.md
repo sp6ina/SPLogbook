@@ -172,7 +172,9 @@ are omitted (ADIF permits omission; it does not require it).
 - No historical record is rewritten, migrated or repaired automatically.
 - No schema change: each role already has its own nullable column.
 - No generic `SIG`/`MY_SIG` storage is added; an uninterpretable SIG value is reported, not guessed.
-- WWFF/IOTA/PGA/`GRIDSQUARE`/`STATE` handling is unchanged.
+- IOTA/PGA/`GRIDSQUARE`/`STATE` handling is unchanged. Since `v1.6.0` gate `3A` the WWFF reference of
+  the other station can also come from the entry form (typed by the operator or taken from a WWFF spot)
+  and from a plugin. It uses the existing column and the field `WWFF_REF`; export rules did not change.
 
 ## 9. Official sources
 

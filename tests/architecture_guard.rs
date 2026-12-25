@@ -2303,3 +2303,131 @@ fn v160_no_production_code_contacts_the_sota_service() {
         1
     );
 }
+
+// =============================================================================================
+// Adresy sieciowe (`v1.6.0` `3A`)
+// =============================================================================================
+
+fn is_host_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '.')
+}
+
+/// Nazwy hostów z literałów: po `://`, w `"host:port"` i w parze `"host", port`.
+fn hosts_in(code: &str) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let mut add = |host: &str| {
+        let host = host.trim_matches('.').to_ascii_lowercase();
+        if host.contains('.') {
+            found.insert(host);
+        }
+    };
+    for (at, _) in code.match_indices("://") {
+        let host: String = code[at + 3..]
+            .chars()
+            .take_while(|c| is_host_char(*c))
+            .collect();
+        add(&host);
+    }
+    for (at, _) in code.match_indices('"') {
+        let rest = &code[at + 1..];
+        let host: String = rest.chars().take_while(|c| is_host_char(*c)).collect();
+        let after = &rest[host.len()..];
+        let port = match after.strip_prefix(':') {
+            Some(port) => port,
+            None => after.strip_prefix("\",").unwrap_or_default().trim_start(),
+        };
+        if !host.is_empty() && port.starts_with(|c: char| c.is_ascii_digit()) {
+            add(&host);
+        }
+    }
+    found
+}
+
+/// Każdy adres w kodzie produkcyjnym jest w oknie „Źródła danych”, wśród węzłów klastra do
+/// wyboru albo na liście wyjątków z powodem. Lista bez zapasu: nieużywany wpis też jest błędem.
+#[test]
+fn v160_3a_every_network_address_is_listed() {
+    use splogbook::core::data_sources::{DataSource, OTHER_ADDRESSES};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut used: BTreeMap<String, String> = BTreeMap::new();
+    for source in production_sources() {
+        // Własne pomoce testów, bez nazwy z końcówką `_tests.rs`.
+        if source.code.trim().is_empty() {
+            continue;
+        }
+        let text = std::fs::read_to_string(root.join(&source.path)).unwrap();
+        // Wiersz z samym literałem nie zdradza, że jest w teście: testy wypadają w całości.
+        let mut text = text.replace("\r\n", "\n");
+        for test in scan::production_code(&text).1 {
+            text = text.replacen(&test, "", 1);
+        }
+        for host in hosts_in(&production_code_with_literals(&text)) {
+            used.entry(host).or_insert_with(|| source.path.clone());
+        }
+    }
+    let nodes = splogbook::cluster::telnet::CLUSTER_PRESETS;
+    let mut listed: BTreeSet<String> = nodes.iter().map(|(_, host, _)| (*host).into()).collect();
+    for source in DataSource::ALL {
+        listed.extend(source.hosts().iter().map(|host| (*host).to_string()));
+    }
+    for (host, reason) in OTHER_ADDRESSES {
+        assert!(!reason.is_empty());
+        assert!(listed.insert(host.to_string()), "{host} is listed twice");
+    }
+    listed.insert("127.0.0.1".to_string());
+    let unknown: Vec<_> = used
+        .iter()
+        .filter(|(host, _)| !listed.contains(*host))
+        .collect();
+    assert!(
+        unknown.is_empty(),
+        "addresses outside the list: {unknown:?}"
+    );
+    let unused: Vec<_> = listed
+        .iter()
+        .filter(|host| !used.contains_key(*host))
+        .collect();
+    assert!(unused.is_empty(), "listed but not in the code: {unused:?}");
+}
+
+#[test]
+fn v160_3a_the_address_scanner_sees_every_notation() {
+    let code = "const A: &str = \"https://a.example.org/x\";\nconst B: &str = \"b.example.org:4739\";\n\
+                (\"Node\", \"c.example.org\", 7300),\nlet d = \"queries.json\";\nlet e = \"1.5\", 3;\n";
+    let found = hosts_in(code);
+    for host in ["a.example.org", "b.example.org", "c.example.org"] {
+        assert!(found.contains(host), "{host}: {found:?}");
+    }
+    assert!(!found.contains("queries.json"));
+}
+
+/// Widoki źródeł danych tylko rysują: plików, sieci i parserów używa zadanie w tle.
+#[test]
+fn v160_3a_views_of_online_data_do_not_read_or_parse() {
+    const VIEWS: [&str; 5] = [
+        "src/gui/solar_panel.rs",
+        "src/gui/hearing_view.rs",
+        "src/gui/psk_send_view.rs",
+        "src/gui/calendar_view.rs",
+        "src/gui/data_sources_view.rs",
+    ];
+    const FORBIDDEN: [&str; 9] = [
+        "std::fs",
+        "File::",
+        "reqwest",
+        "serde_json",
+        "quick_xml",
+        "UdpSocket",
+        "block_on",
+        "ics::parse",
+        "parse::",
+    ];
+    let sources = production_sources();
+    for view in VIEWS {
+        let source = sources.iter().find(|source| source.path == view);
+        let code = &source.unwrap_or_else(|| panic!("{view} is a source")).code;
+        for name in FORBIDDEN {
+            assert!(!code.contains(name), "{view} uses {name}");
+        }
+    }
+}

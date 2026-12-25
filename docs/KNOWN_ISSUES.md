@@ -997,7 +997,8 @@ Fixed (software verified; LoTW, eQSL and HamQTH only against local test servers)
   value.
 * **H-16** — Cabrillo band designators from 50 MHz, signed dB reports for digital modes
   (decision D6), dupes through the contest dedup key, `journal_id` in the contest session.
-* **H-17** — HamQTH solar data need HTTP 200 and the solar flux or K index; `rebuild_scp`
+* **H-17** — HamQTH solar data need HTTP 200 and the solar flux or K index (replaced by NOAA SWPC in
+  `v1.6.0` gate `3A`); `rebuild_scp`
   reloads MASTER.SCP; the awards matrix and the world map read the whole journal while the
   advanced filter is on.
 * **M-01 / M-03 / M-08** — filtered ADIF export reports write errors and keeps `qso_extra`,
@@ -1014,8 +1015,8 @@ Limitations:
   Cabrillo `CLAIMED-SCORE` by the newly selected rules (H-16, not in this stage).
 * **V140-S17F-L4 (P3)** — there is one contest session slot: starting a session in another log
   replaces the session of the previous log (its QSOs keep their `CONTEST_ID`).
-* **V140-S17F-L5 (P3)** — a HamQTH report with only one of the solar flux and the K index shows
-  the missing index as 0 (no data).
+* **V140-S17F-L5 (P3)** — closed in `v1.6.0` gate `3A`: HamQTH is no longer the source of space
+  weather, and a missing index is shown as missing.
 * **V140-S17F-L6 (P3)** — the IARU multiplier matrix shows only worked zones and HQ stations,
   not all 90 ITU zones.
 
@@ -1241,6 +1242,22 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   of the CAT or CW settings does not change it until it is saved again. A CAT set keeps the programs
   to start and the network addresses in the settings file on this computer, and they never go to a
   layout file. A profile does not switch the voice keyer, the rotator and the audio devices.
+* **V160-L13 (P3) — limits of the online data.**
+  * PSK Reporter does not confirm a report, so the program shows "sent", not "accepted". SNR values
+    of PSK Reporter and RBN are measured differently and are not compared. RBN gives no locator of a
+    skimmer, so there is no distance for it.
+  * The program knows about a transmission from its own PTT or from the radio over CAT. After a
+    transmission with VOX and no CAT it does not ask PSK Reporter by itself; **Check now** works.
+  * The hourly limit for reporting the same station is kept in memory and is empty after a restart;
+    the five-minute interval between packets is not.
+  * WWV lines were checked with the format of DXSpider. Other node software may write them
+    differently; an unknown line is ignored.
+* **V160-L14 (P3) — limits of the calendar.** The program reads only the files that the operator loads
+  and does not refresh them; a file older than 30 days is marked. An event with a time without a zone
+  or with an unknown zone is shown as uncertain and cannot have a reminder. A recurrence with rules
+  that the program does not support shows only its first date, marked as uncertain. A contest is
+  matched with the rules of the program only when the whole name is the same. A callsign is read from
+  a title only when it is certain, so some DXpeditions have no "needed" information.
 
 ## Transmit policy and current limitations (`1.4.0`)
 
@@ -1273,8 +1290,9 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   Contest`, `OK/OM DX Contest`, `JIDX Contest`, `RDA Contest`, `BARTG HF RTTY`, `NA RTTY Sprint`)
   remain explicitly fail-closed with an in-app warning banner and omit `CLAIMED-SCORE`.
 * **External feed boundaries.** The program does not contact the SOTA service (V160-L7);
-  POTA spots remain active. HamQTH solar data
-  fails closed with an unavailable error when missing or invalid rather than fabricating values.
+  POTA and WWFF spots are available and off by default. Space weather from NOAA SWPC is shown with
+  its age, and a missing, outdated or invalid value is marked and never invented. The services
+  contacted in the background are listed in the **Data sources** window.
   LoTW and eQSL download endpoints require credentials in query parameters per upstream
   contracts (confined via `SecretUrl`, disabled redirects, and redacted errors).
 * **Hardware, packaging and updater boundaries.** `Icom IC-706MKIIG` keeps TX, RIT, split

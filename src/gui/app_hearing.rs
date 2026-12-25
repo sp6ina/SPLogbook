@@ -5,6 +5,8 @@
 
 #[path = "app_calendar.rs"]
 mod calendar;
+#[path = "app_data_sources.rs"]
+mod data_sources;
 #[path = "app_psk_send.rs"]
 mod sending;
 
@@ -92,7 +94,11 @@ impl SpLogApp {
     /// Zgłoszenie własnego znaku przez skimmer RBN, zanim agregator je scali. Własny skimmer
     /// operatora nie mówi, że ktoś go słyszy.
     pub(crate) fn note_skimmer_report(&mut self, spot: &DxSpot) {
-        if spot.origin.source != SpotSource::Rbn || !self.is_own_call(spot.dx_call.trim()) {
+        if spot.origin.source != SpotSource::Rbn {
+            return;
+        }
+        self.hearing.last_skimmer = Some(self.feeds.clock.now().unix);
+        if !self.is_own_call(spot.dx_call.trim()) {
             return;
         }
         let mut spot = spot.clone();

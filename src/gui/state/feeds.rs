@@ -11,6 +11,8 @@ use std::sync::Arc;
 pub struct FeedsState {
     pub gate: Arc<FeedGate>,
     pub clock: Arc<dyn FeedClock>,
+    /// Okno „Źródła danych”.
+    pub window: bool,
     dir: Option<PathBuf>,
 }
 
@@ -19,6 +21,7 @@ impl Default for FeedsState {
         Self {
             gate: FeedGate::in_memory(),
             clock: Arc::new(SystemClock::default()),
+            window: false,
             dir: None,
         }
     }
@@ -31,6 +34,7 @@ impl FeedsState {
         Self {
             gate: FeedGate::open(dir.join("queries.json"), clock.now()),
             clock,
+            window: false,
             dir: Some(dir.to_path_buf()),
         }
     }

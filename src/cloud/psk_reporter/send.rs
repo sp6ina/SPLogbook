@@ -106,7 +106,17 @@ impl PskSender {
         let task = tokio::spawn(async move {
             loop {
                 let now_wanted = changes.borrow_and_update().clone();
-                worker.step(&now_wanted).await;
+                // Wyłączenie i zmiana stacji przerywają także pakiet w przygotowaniu.
+                tokio::select! {
+                    biased;
+                    changed = changes.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    () = worker.step(&now_wanted) => {}
+                }
                 let changed = publish.send_if_modified(|status| {
                     let changed = *status != worker.status;
                     if changed {

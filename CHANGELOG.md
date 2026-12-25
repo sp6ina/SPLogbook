@@ -164,9 +164,40 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   the station transmits, and a connection comes back only if it was on. When the new radio does not
   answer, the program says so and does not return to the previous one.
 - Plugins can be turned on and off one by one in the plugin manager.
+- Space weather comes from NOAA SWPC (`services.swpc.noaa.gov`): solar flux, sunspot number, Kp and
+  A, X-ray flux with the latest flare, the R, S and G scales with their outlook, a Kp forecast and
+  charts of the last 30 days. The program reads it by itself in the background every 15 minutes
+  (daily tables every 3 hours) and sends nothing about the operator. Every number shows its age; an
+  outdated or missing value is marked and is never used in the band forecast. SFI, A and K can also
+  come from WWV lines of the DX cluster. A message about a geomagnetic storm or a radio blackout can
+  be switched off in **Settings → Notifications**.
+- WWFF: activation spots and announced activations (agendas) from `spots.wwff.co`, off by default,
+  with the reference on the spot, in the tooltip, in the alert rules and in the plugins, like POTA.
+  The entry form has a field for the WWFF reference of the other station.
+- "Who hears me" in the PSK Reporter tab: the receivers that reported the callsign of the station in
+  the last 24 hours, with the country, distance, azimuth, band, mode, SNR, age and source, and a
+  summary for each band. RBN skimmers from the DX cluster are in the same list. Asking PSK Reporter is
+  off by default.
+- Reporting own QSOs to PSK Reporter, off by default and with a preview of the data. Only QSOs saved
+  by hand in the entry form or in the contest window are reported, at most one packet every 5 minutes.
+  RTTY and PSK need a separate switch. See `docs/PSK_REPORTER_CONTRACT.md`.
+- **Calendar and announcements** window (spots menu and Command Palette): contests and DXpeditions from
+  `.ics` files chosen by the operator, and the WWFF agendas. Views: now, today, 7 days, everything.
+  Loading a calendar again replaces it and lists what was added, removed and changed. A DXpedition
+  shows the country, the distance, the azimuth and the bands on which it is needed; one click
+  prepares an alert rule that is saved only after a review. Reminders before the start respect the
+  quiet hours of the alerts. The program downloads no calendars.
+- **Data sources** window (settings menu and Command Palette): what the program connects to in the
+  background, what it sends, the last successful read, the next query and the last error. One button
+  turns off all background queries.
 
 ### Changed
 
+- The propagation panel has data again: NOAA SWPC replaces HamQTH, which was disabled in `1.4.0`. The
+  latitude of the auroral oval, which only HamQTH gave, is no longer shown.
+- All background queries share one limiter. The time of the last query is saved, so a restart, clicks
+  or a moved computer clock do not shorten the interval, and `Retry-After` of a service is respected.
+- PSK Reporter: the old switch, which never sent anything, is removed. The new switches are off.
 - A click on a spot in the contest window fills the exchange from the same contest only, by the same
   rules as the callsign field. Before, it used the oldest QSO with the station from any contest,
   with its report.

@@ -12,6 +12,10 @@ pub(super) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
     let lang = app.gui.appearance.language;
 
     ui.menu_button(tr(key::MENU_SETTINGS, lang), |ui| {
+        if ui.button(tr(key::DATA_SOURCES_TITLE, lang)).clicked() {
+            app.feeds.window = true;
+            ui.close();
+        }
         // Język interfejsu
         ui.menu_button(icons::GLOBE.label(tr(key::SETTINGS_LANGUAGE, lang)), |ui| {
             let langs = [

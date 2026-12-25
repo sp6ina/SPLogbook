@@ -27,6 +27,7 @@ pub mod credentials;
 pub mod csv_export;
 pub mod cut_numbers;
 pub mod cw_keyer_settings;
+pub mod data_sources;
 pub mod database;
 pub mod disk_space;
 pub mod entry_command;

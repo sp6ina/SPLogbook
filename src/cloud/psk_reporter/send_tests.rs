@@ -217,3 +217,46 @@ async fn v160_3a_a_failed_packet_is_not_reported_as_sent() {
     assert_eq!((status.last_sent, status.queue.len()), (None, 1));
     assert_eq!(status.error, Some(FeedError::Network));
 }
+
+/// Wyłączenie zatrzymuje także pakiet, dla którego program dopiero ustala adres serwisu.
+#[tokio::test]
+async fn v160_3a_switching_off_stops_a_packet_in_preparation() {
+    let desk = desk();
+    let gate = FeedGate::in_memory();
+    // Nazwa zamiast adresu: ustalanie adresu trwa, tak jak przy prawdziwym serwisie.
+    let port = desk.service.local_addr().unwrap().port();
+    let targets = Targets {
+        report: format!("localhost:{port}"),
+        ..desk.worker.targets.clone()
+    };
+    let (clock, wanted) = (desk.clock.clone(), on("SP6INA"));
+    let sender = PskSender::spawn(
+        Arc::clone(&gate),
+        clock.clone(),
+        targets,
+        wanted.clone(),
+        || {},
+    );
+    sender.report(desk.report("SP6INA", "DL8TST"));
+    let work = async {
+        while sender.status().queue.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        clock.advance(300);
+        // Każde polecenie budzi zadanie.
+        sender.withdraw(0);
+        while !gate.status(&PSK_REPORT, 0, clock.now()).in_flight {
+            tokio::task::yield_now().await;
+        }
+        sender.set(&SendWanted {
+            enabled: false,
+            ..wanted
+        });
+        while !sender.status().queue.is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let limit = Duration::from_secs(20);
+    tokio::time::timeout(limit, work).await.unwrap();
+    assert_eq!(desk.received().len(), 0);
+}

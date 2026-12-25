@@ -16,6 +16,8 @@ pub struct HearingState {
     /// Zadanie pytające PSK Reporter; tylko przy włączonym odbiorze.
     pub query: Option<PskQuery>,
     pub activity: Option<Activity>,
+    /// Kiedy klaster przysłał ostatni spot skimmera, także cudzy.
+    pub last_skimmer: Option<i64>,
     /// Kliknięcia „Sprawdź teraz”.
     pub checks: u64,
     pub error: Option<FeedError>,

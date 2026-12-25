@@ -363,6 +363,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        label_key: key::DATA_SOURCES_TITLE,
+        group: key::MENU_SETTINGS,
+        action: None,
+        keywords: "data sources privacy network online noaa wwff pota rbn sota psk reporter",
+        run: |app| app.feeds.window = true,
+    },
+    Command {
         label_key: key::CMD_PSK_REPORTER,
         group: key::MENU_SPOTS,
         action: None,
