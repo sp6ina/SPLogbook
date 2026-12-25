@@ -15228,6 +15228,8 @@ mod palette;
 mod profiles;
 #[path = "app_shortcuts_tests.rs"]
 mod shortcut_settings;
+#[path = "app_solar_tests.rs"]
+mod solar;
 #[path = "app_spot_alert_window_tests.rs"]
 mod spot_alert_window;
 #[path = "app_spot_alert_tests.rs"]

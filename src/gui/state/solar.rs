@@ -1,41 +1,100 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
-use crate::cloud::solar::{SpaceWeather, SpaceWeatherError};
-use crate::core::propagation::BandOpeningStatus;
+use crate::cloud::noaa::{NoaaFeed, NoaaState};
+use crate::core::propagation::{BandOpeningStatus, BandOutlook};
 use crate::core::propagation_history::PropagationHistory;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-
-pub type SolarFetchSlot = Arc<Mutex<Option<Result<SpaceWeather, SpaceWeatherError>>>>;
+use crate::core::space_weather::wwv::WwvReport;
+use crate::core::space_weather::{Indices, MissingIndices, Source, SpaceWeather};
+use std::sync::Arc;
 
 /// Od czego zależą prognozy pasm: wskaźniki, czas (z dokładnością do minuty),
 /// lokator operatora i lokator korespondenta (pusty = kontynenty).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SolarCacheKey {
-    pub sfi: u32,
-    pub k_index: u32,
-    pub hour: u32,
-    pub minute: u32,
-    pub day_of_year: u32,
+    pub indices: Indices,
+    pub minute: i64,
     pub my_locator: String,
     pub dx_locator: String,
 }
 
-pub type SolarCacheEntry = (SolarCacheKey, Vec<crate::core::propagation::BandOutlook>);
+pub type SolarCacheEntry = (SolarCacheKey, Vec<BandOutlook>);
 
-/// Stan modułu pogody kosmicznej i prognoz propagacyjnych (HamQTH / VOACAP-lite).
+/// Pilnuje, które pasma się otworzyły: porównuje tylko prognozy tego samego pytania.
+#[derive(Debug, Clone, Default)]
+pub struct BandWatch {
+    previous: Option<Watched>,
+}
+
+/// Lokator operatora i źródła wskaźników; ich zmiana to nowy punkt odniesienia.
+type WatchBasis = (String, (Source, Source));
+
 #[derive(Debug, Clone)]
+struct Watched {
+    minute: i64,
+    basis: WatchBasis,
+    bands: Vec<(&'static str, BandOpeningStatus)>,
+}
+
+impl BandWatch {
+    /// Po dłuższej przerwie (uśpiony komputer) porównanie nie mówi, kiedy pasmo się otworzyło.
+    const MAX_GAP_MINUTES: i64 = 10;
+
+    /// Prognoza na tę minutę już była.
+    pub fn is_done(&self, minute: i64) -> bool {
+        self.previous.as_ref().is_some_and(|p| p.minute == minute)
+    }
+
+    /// Pasma otwarte od poprzedniej minuty. Pierwsze dane, dane po przerwie, zmiana lokatora
+    /// stacji albo źródła tylko ustalają punkt odniesienia.
+    pub fn observe(
+        &mut self,
+        minute: i64,
+        basis: WatchBasis,
+        outlooks: &[BandOutlook],
+    ) -> Vec<&'static str> {
+        let bands: Vec<_> = outlooks
+            .iter()
+            .map(|o| (o.band, o.forecast.status))
+            .collect();
+        let comparable = self.previous.take().filter(|p| {
+            p.basis == basis && (0..=Self::MAX_GAP_MINUTES).contains(&(minute - p.minute))
+        });
+        let opened = comparable.map_or_else(Vec::new, |previous| {
+            let open = |(_, status): &(&str, BandOpeningStatus)| *status == BandOpeningStatus::Open;
+            bands
+                .iter()
+                .filter(|now| open(now))
+                .filter(|now| previous.bands.iter().any(|b| b.0 == now.0 && !open(b)))
+                .map(|now| now.0)
+                .collect()
+        });
+        self.previous = Some(Watched {
+            minute,
+            basis,
+            bands,
+        });
+        opened
+    }
+
+    /// Brak aktualnych danych: następna prognoza zacznie porównanie od nowa.
+    pub fn reset(&mut self) {
+        self.previous = None;
+    }
+}
+
+/// Stan pogody kosmicznej i prognoz propagacji.
+#[derive(Debug)]
 pub struct SolarState {
-    /// Ostatnie pobrane dane; `None`, dopóki pobranie się nie uda.
-    pub space_weather: Option<SpaceWeather>,
-    pub history: Vec<SpaceWeather>,
-    pub loading: bool,
-    pub last_alert: Option<String>,
-    pub fetch_slot: Option<SolarFetchSlot>,
+    /// Dane z NOAA i linia WWV z klastra; bez danych pola są puste.
+    pub weather: Arc<SpaceWeather>,
+    /// Zadanie pobierające dane z NOAA.
+    pub feed: Option<NoaaFeed>,
+    /// Stan pobierania z ostatniej wiadomości zadania.
+    pub fetch: NoaaState,
     pub propagation_cache: Option<SolarCacheEntry>,
     pub propagation_history: PropagationHistory,
-    pub previous_band_status: HashMap<String, BandOpeningStatus>,
+    pub band_watch: BandWatch,
     pub show_panel: bool,
     pub show_propagation_explain: bool,
 }
@@ -43,18 +102,20 @@ pub struct SolarState {
 impl Default for SolarState {
     fn default() -> Self {
         Self {
-            space_weather: None,
-            history: Vec::new(),
-            loading: false,
-            last_alert: None,
-            fetch_slot: None,
+            weather: Arc::default(),
+            feed: None,
+            fetch: NoaaState::default(),
             propagation_cache: None,
             propagation_history: PropagationHistory::default(),
-            previous_band_status: HashMap::new(),
+            band_watch: BandWatch::default(),
             show_panel: true,
             show_propagation_explain: false,
         }
     }
+}
+
+fn now() -> i64 {
+    jiff::Timestamp::now().as_second()
 }
 
 impl SolarState {
@@ -62,13 +123,37 @@ impl SolarState {
         Self::default()
     }
 
-    /// SFI i indeks K z prawdziwych danych; `None`, gdy danych jeszcze nie ma albo
-    /// źródło nie podało SFI. Prognozy propagacji bez tych danych nie są liczone.
-    pub fn indices(&self) -> Option<(u32, u32)> {
-        self.space_weather
-            .as_ref()
-            .filter(|w| w.sfi > 0)
-            .map(|w| (w.sfi, w.k_index))
+    /// SFI i Kp do obliczeń; `Err` mówi, czego brakuje. Bez obu prognozy nie są liczone.
+    pub fn indices(&self) -> Result<Indices, MissingIndices> {
+        self.weather.indices(now())
+    }
+
+    pub fn k_index_now(&self) -> Option<u8> {
+        Some(self.weather.kp_now(now())?.value.index)
+    }
+
+    /// Dane z zadania NOAA; linia WWV z klastra zostaje.
+    pub fn set_noaa(&mut self, state: NoaaState) {
+        let wwv = self.weather.wwv;
+        self.weather = Arc::clone(&state.weather);
+        if wwv.is_some() {
+            Arc::make_mut(&mut self.weather).wwv = wwv;
+        }
+        self.fetch = state;
+    }
+
+    pub fn set_wwv(&mut self, report: WwvReport) {
+        Arc::make_mut(&mut self.weather).wwv = Some(report);
+    }
+
+    /// Skrót na pasek stanu; brak aktualnej wartości to kreska.
+    pub fn status_bar_text(&self) -> String {
+        let now = now();
+        let flux = self.weather.flux_now(now);
+        let kp = self.weather.kp_now(now);
+        let flux = flux.map_or_else(|| "—".to_string(), |f| format!("{:.0}", f.value));
+        let kp = kp.map_or_else(|| "—".to_string(), |k| k.value.index.to_string());
+        format!("🌞 SFI {flux} | K {kp}")
     }
 
     pub fn with_propagation_history(propagation_history: PropagationHistory) -> Self {
@@ -87,16 +172,15 @@ mod tests {
     fn default_matches_initial_values() {
         let state = SolarState::default();
         assert!(
-            state.space_weather.is_none(),
+            state.weather.is_empty(),
             "no invented values before a fetch"
         );
-        assert!(state.indices().is_none());
-        assert_eq!(state.history.len(), 0);
-        assert!(!state.loading);
-        assert!(state.last_alert.is_none());
-        assert!(state.fetch_slot.is_none());
+        assert_eq!(state.indices(), Err(MissingIndices::Both));
+        assert_eq!(state.status_bar_text(), "🌞 SFI — | K —");
+        assert!(!state.fetch.loading);
+        assert!(state.fetch.error.is_none());
+        assert!(state.feed.is_none());
         assert!(state.propagation_cache.is_none());
-        assert!(state.previous_band_status.is_empty());
         assert!(state.show_panel);
         assert!(!state.show_propagation_explain);
 

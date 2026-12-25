@@ -1,32 +1,30 @@
 use super::SpLogApp;
-use crate::cloud::solar::SpaceWeather;
-use crate::core::geo::locator_to_coordinates;
-use crate::core::i18n::{Msg, key};
+use crate::cloud::noaa::{NOAA_URL, NoaaFeed, NoaaState};
+use crate::core::geo::{Coordinates, locator_to_coordinates};
+use crate::core::i18n::{Key, Msg, key};
+use crate::core::propagation::{BandOutlook, band_outlooks};
+use crate::core::space_weather::events::SpaceEvent;
+use crate::core::space_weather::{Indices, MissingIndices};
+use crate::gui::state::solar::SolarCacheKey;
 use crate::media::sounds::{self, Chime};
-use eframe::egui;
 
 impl SpLogApp {
     /// Prognozy pasm z QTH operatora (lokator aktywnego profilu): do korespondenta,
     /// jeśli w formularzu jest jego lokator, w przeciwnym razie do kontynentów.
-    /// Bez prawdziwych danych słonecznych albo bez lokatora operatora lista jest pusta.
-    pub fn solar_band_outlooks(&mut self) -> Vec<crate::core::propagation::BandOutlook> {
-        let Some((sfi, k_index)) = self.solar.indices() else {
+    /// Bez aktualnego SFI i Kp albo bez lokatora operatora lista jest pusta, a powód podaje
+    /// [`Self::forecast_gap`].
+    pub fn solar_band_outlooks(&mut self) -> Vec<BandOutlook> {
+        let now = jiff::Timestamp::now().as_second();
+        let Ok(indices) = self.solar.weather.indices(now) else {
             return Vec::new();
         };
         let Ok(origin) = locator_to_coordinates(&self.config.station.gridsquare) else {
             return Vec::new();
         };
         let target = locator_to_coordinates(&self.entry.grid).ok();
-        let now = jiff::tz::TimeZone::UTC.to_datetime(jiff::Timestamp::now());
-        let hour = now.hour() as u32;
-        let minute = now.minute() as u32;
-        let doy = now.day_of_year() as u32;
-        let key = crate::gui::state::solar::SolarCacheKey {
-            sfi,
-            k_index,
-            hour,
-            minute,
-            day_of_year: doy,
+        let key = SolarCacheKey {
+            indices,
+            minute: now.div_euclid(60),
             my_locator: self.config.station.gridsquare.trim().to_uppercase(),
             dx_locator: if target.is_some() {
                 self.entry.grid.trim().to_uppercase()
@@ -34,51 +32,59 @@ impl SpLogApp {
                 String::new()
             },
         };
-
         if let Some((cached_key, cached)) = &self.solar.propagation_cache
             && *cached_key == key
         {
             return cached.clone();
         }
-
-        let utc_h = hour as f64 + (minute as f64) / 60.0;
-        let outlooks =
-            crate::core::propagation::band_outlooks(origin, target, sfi, k_index as u8, utc_h, doy);
-        let forecasts: Vec<(&'static str, crate::core::propagation::PropagationForecast)> =
-            outlooks
-                .iter()
-                .map(|o| (o.band, o.forecast.clone()))
-                .collect();
-
-        // Zapis prognoz do historii dokładności oraz wykrywanie przejść
-        // otwarcia/zamknięcia pasm (dla alertów dźwiękowych i pluginów).
-        let mut newly_opened: Vec<&'static str> = Vec::new();
-        for (name, fc) in &forecasts {
-            let band = *name;
-            self.solar.propagation_history.record_forecast(
-                band,
-                utc_h,
-                sfi,
-                k_index as u8,
-                fc.reliability_pct,
-                fc.status,
-            );
-            if let Some(prev) = self.solar.previous_band_status.get(band).copied() {
-                let was_open = prev == crate::core::propagation::BandOpeningStatus::Open;
-                let is_open = fc.status == crate::core::propagation::BandOpeningStatus::Open;
-                if !was_open && is_open {
-                    newly_opened.push(band);
-                }
-            }
-            self.solar
-                .previous_band_status
-                .insert(band.to_string(), fc.status);
-        }
-
-        self.announce_band_openings(&newly_opened);
-
+        let outlooks = outlooks_at(origin, target, indices, now);
         self.solar.propagation_cache = Some((key, outlooks.clone()));
         outlooks
+    }
+
+    /// Dlaczego nie ma prognozy pasm; `None`, gdy jest.
+    pub(crate) fn forecast_gap(&self) -> Option<Key> {
+        match self.solar.indices() {
+            Err(MissingIndices::Flux) => Some(key::SOLAR_GAP_FLUX),
+            Err(MissingIndices::Kp) => Some(key::SOLAR_GAP_KP),
+            Err(MissingIndices::Both) => Some(key::SOLAR_GAP_BOTH),
+            Ok(_) => locator_to_coordinates(&self.config.station.gridsquare)
+                .is_err()
+                .then_some(key::SOLAR_NEED_LOCATOR),
+        }
+    }
+
+    /// Raz na minutę, także przy zamkniętym panelu: zapisuje prognozę do historii dokładności i
+    /// ogłasza otwarcia pasm. Liczy zawsze w stronę kontynentów, więc wpisanie lokatora
+    /// korespondenta niczego nie „otwiera”.
+    pub(crate) fn watch_band_openings(&mut self, now: i64) {
+        let minute = now.div_euclid(60);
+        if self.solar.band_watch.is_done(minute) {
+            return;
+        }
+        let locator = self.config.station.gridsquare.trim().to_uppercase();
+        let (Ok(indices), Ok(origin)) = (
+            self.solar.weather.indices(now),
+            locator_to_coordinates(&locator),
+        ) else {
+            self.solar.band_watch.reset();
+            return;
+        };
+        let outlooks = outlooks_at(origin, None, indices, now);
+        let (hour, _) = utc_hour_and_day(now);
+        for outlook in &outlooks {
+            self.solar.propagation_history.record_forecast(
+                outlook.band,
+                hour,
+                indices.sfi,
+                indices.k_index,
+                outlook.forecast.reliability_pct,
+                outlook.forecast.status,
+            );
+        }
+        let basis = (locator, indices.sources);
+        let opened = self.solar.band_watch.observe(minute, basis, &outlooks);
+        self.announce_band_openings(&opened);
     }
 
     /// Dźwięk i komunikat o otwarciu pasm, jeśli operator ich nie wyłączył, oraz hak wtyczek —
@@ -160,96 +166,61 @@ impl SpLogApp {
         }
     }
 
-    /// Uruchamia asynchroniczne pobranie warunków solarnych (HamQTH).
-    pub fn refresh_solar_weather(&mut self, ctx: &egui::Context) {
-        if self.solar.loading {
-            return;
+    /// Faza zdarzeń w tle: dane z NOAA, powiadomienia o burzy i zaniku, otwarcia pasm. Klatka
+    /// tylko odbiera gotowe wyniki; pobiera i czyta je zadanie w tle.
+    pub(crate) fn poll_space_weather(&mut self) {
+        let wanted = self.config.data_sources.noaa && self.feeds.is_online();
+        if wanted != self.solar.feed.is_some() {
+            self.solar.feed = None;
+            self.solar.set_noaa(NoaaState::default());
+            if wanted && let Some(fetcher) = self.feeds.fetcher() {
+                let wake = self.runtime.repaint_waker();
+                self.solar.feed = Some(NoaaFeed::spawn(fetcher, NOAA_URL, wake));
+            }
         }
-        self.solar.loading = true;
-
-        let slot: std::sync::Arc<
-            std::sync::Mutex<Option<Result<SpaceWeather, crate::cloud::solar::SpaceWeatherError>>>,
-        > = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let slot_clone = slot.clone();
-        let ctx_clone = ctx.clone();
-
-        tokio::spawn(async move {
-            let result = crate::cloud::solar::SpaceWeatherClient::new()
-                .fetch_hamqth_solar()
-                .await;
-            *slot_clone
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
-            ctx_clone.request_repaint();
-        });
-
-        self.solar.fetch_slot = Some(slot);
+        if let Some(feed) = &mut self.solar.feed {
+            let events: Vec<_> = feed.events().collect();
+            if let Some(state) = feed.take_changed() {
+                self.solar.set_noaa(state);
+            }
+            for event in events {
+                self.announce_space_event(event);
+            }
+        }
+        self.watch_band_openings(jiff::Timestamp::now().as_second());
     }
 
-    /// Odbiera wynik asynchronicznego pobrania warunków solarnych.
-    pub fn poll_solar_fetch(&mut self) {
-        if !self.solar.loading {
+    /// Komunikat o burzy albo zaniku radiowym, jeżeli operator go nie wyłączył.
+    pub(crate) fn announce_space_event(&mut self, event: SpaceEvent) {
+        if !self.config.notifications.space_weather {
             return;
         }
-        if let Some(ref slot) = self.solar.fetch_slot.clone()
-            && let Ok(mut guard) = slot.try_lock()
-            && let Some(result) = guard.take()
-        {
-            self.solar.loading = false;
-            self.solar.fetch_slot = None;
-            match result {
-                Ok(weather) => self.record_solar_sample(weather),
-                Err(e) => {
-                    self.solar.last_alert = Some(
-                        Msg::new(key::SOLAR_FETCH_ERROR)
-                            .arg("err", e.to_string())
-                            .text(self.gui.appearance.language),
-                    );
-                }
-            }
-        }
-    }
-
-    /// Zapisuje próbkę warunków solarnych do historii i wykrywa istotne zmiany.
-    pub fn record_solar_sample(&mut self, weather: SpaceWeather) {
-        if let Some(prev) = self.solar.history.last() {
-            let k_delta = weather.k_index as i64 - prev.k_index as i64;
-            let sfi_delta = weather.sfi as i64 - prev.sfi as i64;
-            if k_delta.abs() >= 2 {
-                self.solar.last_alert = Some(
-                    Msg::new(key::SOLAR_K_INDEX_ALERT)
-                        .arg("prev", prev.k_index)
-                        .arg("curr", weather.k_index)
-                        .text(self.gui.appearance.language),
-                );
-            } else if sfi_delta.abs() >= 20 {
-                self.solar.last_alert = Some(
-                    Msg::new(key::SOLAR_SFI_CHANGE)
-                        .arg("prev", prev.sfi)
-                        .arg("curr", weather.sfi)
-                        .text(self.gui.appearance.language),
-                );
-            } else {
-                self.solar.last_alert = None;
-            }
-        }
-
-        self.solar.space_weather = Some(weather.clone());
-
-        let differs = match self.solar.history.last() {
-            Some(p) => {
-                p.sfi != weather.sfi
-                    || p.ssn != weather.ssn
-                    || p.k_index != weather.k_index
-                    || p.a_index != weather.a_index
-            }
-            None => true,
+        let lang = self.gui.appearance.language;
+        let (scale, level) = match event {
+            SpaceEvent::Storm(level) => ('G', level),
+            SpaceEvent::Blackout(level) => ('R', level),
         };
-        if differs {
-            self.solar.history.push(weather);
-            if self.solar.history.len() > 96 {
-                self.solar.history.remove(0);
-            }
-        }
+        let text = crate::gui::solar_panel::scale_text(scale, level, lang);
+        self.gui.chrome.push_status_toast(
+            crate::gui::state::ToastSeverity::Warning,
+            format!("NOAA {scale}{level}: {text}"),
+        );
     }
+}
+
+fn utc_hour_and_day(now: i64) -> (f64, u32) {
+    let now = jiff::Timestamp::from_second(now).unwrap_or_default();
+    let utc = jiff::tz::TimeZone::UTC.to_datetime(now);
+    let hour = f64::from(utc.hour()) + f64::from(utc.minute()) / 60.0;
+    (hour, utc.day_of_year() as u32)
+}
+
+fn outlooks_at(
+    origin: Coordinates,
+    target: Option<Coordinates>,
+    indices: Indices,
+    now: i64,
+) -> Vec<BandOutlook> {
+    let (hour, day) = utc_hour_and_day(now);
+    band_outlooks(origin, target, indices.sfi, indices.k_index, hour, day)
 }

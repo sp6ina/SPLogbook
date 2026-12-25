@@ -788,6 +788,8 @@ pub struct AppConfig {
     /// Które zdarzenia dają dźwięk i komunikat.
     #[serde(default)]
     pub notifications: NotificationSettings,
+    /// `v1.6.0` `3A`: źródła danych pobierane w tle.
+    pub data_sources: DataSourceSettings,
 
     /// Reguły i cisza alertów spotów.
     #[serde(default)]
@@ -941,6 +943,7 @@ impl std::fmt::Debug for AppConfig {
             .field("theme_custom", &self.theme_custom)
             .field("spot_colors", &self.spot_colors)
             .field("notifications", &self.notifications)
+            .field("data_sources", &self.data_sources)
             .field("spot_alerts", &self.spot_alerts)
             .field("status_bar", &self.status_bar)
             .field("bandmap", &self.bandmap)
@@ -958,6 +961,8 @@ pub struct NotificationSettings {
     pub qso_saved_sound: bool,
     /// Dźwięk i komunikat o otwarciu pasma.
     pub band_opening: bool,
+    /// `v1.6.0` `3A`: komunikat o burzy geomagnetycznej (od G1) i zaniku radiowym (od R1).
+    pub space_weather: bool,
 }
 
 impl Default for NotificationSettings {
@@ -966,7 +971,22 @@ impl Default for NotificationSettings {
             spot_alerts: true,
             qso_saved_sound: true,
             band_opening: true,
+            space_weather: true,
         }
+    }
+}
+
+/// Źródła danych pobierane w tle (`v1.6.0` #3, `3A`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct DataSourceSettings {
+    /// Pogoda kosmiczna z NOAA SWPC: publiczne pliki, bez danych operatora w zapytaniu.
+    pub noaa: bool,
+}
+
+impl Default for DataSourceSettings {
+    fn default() -> Self {
+        Self { noaa: true }
     }
 }
 
@@ -2109,6 +2129,7 @@ impl Default for AppConfig {
             theme_custom: ThemeCustomization::default(),
             spot_colors: SpotColors::default(),
             notifications: NotificationSettings::default(),
+            data_sources: DataSourceSettings::default(),
             spot_alerts: crate::core::spot_alert::SpotAlertSettings::default(),
             status_bar: StatusBarConfig::default(),
             bandmap: crate::core::bandmap_view::BandmapConfig::default(),

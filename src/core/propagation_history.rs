@@ -98,8 +98,10 @@ impl PropagationHistory {
             timestamp_unix: jiff::Timestamp::now().as_second(),
         });
         if self.records.len() > self.max_records {
-            let overflow = self.records.len() - self.max_records;
-            self.records.drain(0..overflow);
+            // Najpierw wypadają prognozy bez obserwacji: co minutę przybywa ich po jednej na
+            // pasmo, więc inaczej wynik sprawdzenia znikałby po niecałej godzinie.
+            let oldest = self.records.iter().position(|r| r.observed.is_none());
+            self.records.remove(oldest.unwrap_or(0));
         }
     }
 
@@ -181,6 +183,18 @@ mod tests {
             assert!(h.records.len() <= 3);
         }
         assert_eq!(h.records.len(), 3);
+    }
+
+    #[test]
+    fn v160_3a_new_forecasts_do_not_push_out_verified_ones() {
+        let mut h = PropagationHistory::with_capacity(10);
+        h.record_forecast("20m", 14.0, 150, 2, 80, BandOpeningStatus::Open);
+        h.record_observation("20m", ObservedOutcome::ConfirmedOpen);
+        for _ in 0..50 {
+            h.record_forecast("10m", 14.0, 150, 2, 5, BandOpeningStatus::Closed);
+        }
+        assert_eq!((h.records.len(), h.verified_count()), (10, 1));
+        assert_eq!(h.accuracy_pct(), Some(100.0));
     }
 
     #[test]

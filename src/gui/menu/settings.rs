@@ -202,6 +202,7 @@ pub(crate) fn notification_switches(app: &mut SpLogApp, ui: &mut egui::Ui) {
         (&mut settings.spot_alerts, key::NOTIFY_SPOT_ALERTS),
         (&mut settings.qso_saved_sound, key::NOTIFY_QSO_SAVED_SOUND),
         (&mut settings.band_opening, key::NOTIFY_BAND_OPENING),
+        (&mut settings.space_weather, key::NOTIFY_SPACE_WEATHER),
     ] {
         changed |= ui.checkbox(switch, tr(name, lang)).changed();
     }

@@ -174,13 +174,13 @@ impl SpLogApp {
         let day_of_year = now.day_of_year() as u32;
         let freq_mhz =
             crate::core::propagation::band_to_center_mhz(&self.entry.band).unwrap_or(14.175);
-        self.solar.indices().map(|(sfi, k_index)| {
+        self.solar.indices().ok().map(|indices| {
             crate::core::propagation::PropagationEngine::calculate(
                 my_coords,
                 dx_coords,
                 freq_mhz,
-                sfi,
-                k_index as u8,
+                indices.sfi,
+                indices.k_index,
                 utc_hour,
                 day_of_year,
             )

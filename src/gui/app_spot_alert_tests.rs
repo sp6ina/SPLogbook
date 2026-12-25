@@ -373,6 +373,7 @@ fn switches(spot_alerts: bool, qso_saved_sound: bool, band_opening: bool) -> Not
         spot_alerts,
         qso_saved_sound,
         band_opening,
+        space_weather: true,
     }
 }
 
@@ -474,7 +475,7 @@ fn v160_1d_the_switches_are_saved_and_on_by_default() {
 }
 
 /// Dzwonek w panelu klastra zmienia i zapisuje tylko alerty spotów, a jego podpowiedź mówi o
-/// spotach. Wszystkie trzy przełączniki są w menu ustawień.
+/// spotach. Wszystkie przełączniki są w menu ustawień.
 #[test]
 fn v160_1d_the_switches_have_their_place_in_the_interface() {
     use egui::accesskit::Role;
@@ -493,20 +494,27 @@ fn v160_1d_the_switches_have_their_place_in_the_interface() {
 
         let menu: V150View = crate::gui::menu::settings::notification_switches;
         let ctx = egui::Context::default();
-        let boxes = v150_settle(&ctx, &mut app, menu).names_with_role(Role::CheckBox);
-        let names = [
+        let mut boxes = v150_settle(&ctx, &mut app, menu).names_with_role(Role::CheckBox);
+        let mut names = [
             key::NOTIFY_SPOT_ALERTS,
             key::NOTIFY_QSO_SAVED_SOUND,
             key::NOTIFY_BAND_OPENING,
+            key::NOTIFY_SPACE_WEATHER,
         ]
         .map(|name| tr(name, lang).to_string());
+        boxes.sort();
+        names.sort();
         assert_eq!(boxes, names, "{lang:?}");
         for name in &names {
             let _ = v150_click(&ctx, &mut app, menu, name);
         }
-        assert_eq!(app.config.notifications, switches(true, false, false));
+        let expected = NotificationSettings {
+            space_weather: false,
+            ..switches(true, false, false)
+        };
+        assert_eq!(app.config.notifications, expected);
         let saved = AppConfig::load_from_file(&app.paths.config_file_path).unwrap();
-        assert_eq!(saved.notifications, switches(true, false, false));
+        assert_eq!(saved.notifications, expected);
     }
 }
 

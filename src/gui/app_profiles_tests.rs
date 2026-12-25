@@ -412,16 +412,7 @@ fn v160_2b_f_med_13_band_and_mode_refresh_the_status() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = super::change_history::start(dir.path());
     app.config.station.gridsquare = "JO81".to_string();
-    app.solar.space_weather = Some(crate::cloud::solar::SpaceWeather {
-        sfi: 150,
-        ssn: 100,
-        a_index: 5,
-        k_index: 2,
-        x_ray: String::new(),
-        geomagnetic_field: String::new(),
-        aurora_latitude: 67,
-        updated_utc: String::new(),
-    });
+    super::solar::give(&mut app, 150, 2);
     app.entry.callsign = "SP6ABC".to_string();
     app.entry.band = "20m".to_string();
     app.on_callsign_changed();

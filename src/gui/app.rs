@@ -79,6 +79,8 @@ pub struct SpLogApp {
 
     // Moduł Pogody Kosmicznej i Propagacji Słonecznej
     pub solar: crate::gui::state::SolarState,
+    /// `v1.6.0` `3A`: wspólny ogranicznik zapytań w tle; w testach bez sieci.
+    pub feeds: crate::gui::state::FeedsState,
 
     // Moduł Zawodów
     pub contest: crate::gui::state::ContestState,
@@ -301,6 +303,8 @@ impl SpLogApp {
                 init.config.propagation_history,
             ),
 
+            feeds: crate::gui::state::FeedsState::default(),
+
             contest: crate::gui::state::ContestState::default(),
 
             cw: crate::gui::state::CwMacroState::from_config(&init.config.cw),
@@ -428,6 +432,9 @@ impl SpLogApp {
 
     pub fn start_background(&mut self) {
         self.start_wsjtx_link();
+        if let Some(data_dir) = self.paths.active_db_path.parent() {
+            self.feeds = crate::gui::state::FeedsState::online(&data_dir.join("online_data"));
+        }
         // Wczytanie pluginów użytkownika (Rhai) z katalogu i uruchomienie on_startup().
         {
             let dir = std::path::PathBuf::from(&self.config.plugins_dir);

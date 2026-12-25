@@ -24,7 +24,7 @@ impl SpLogApp {
         self.sync_cluster_spots_api();
         self.poll_upload_scheduler();
         self.refresh_satellite_tracking();
-        self.poll_solar_fetch();
+        self.poll_space_weather();
         self.poll_background_notices();
         self.poll_backup_results();
         self.poll_cw_keyer();
@@ -404,6 +404,7 @@ impl SpLogApp {
                 }
                 ClusterEvent::Spot(spot) => self.accept_cluster_spot(spot),
                 ClusterEvent::RawLine(line) => self.cluster.skimmer_control.line(&line),
+                ClusterEvent::Wwv(report) => self.solar.set_wwv(report),
             }
         }
 

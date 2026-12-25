@@ -187,13 +187,21 @@ impl AppRuntime {
         }
     }
 
+    /// Budzik ekranu dla zadania w tle, które oddaje wynik własnym kanałem.
+    pub fn repaint_waker(&self) -> impl Fn() + Send + Sync + 'static {
+        let egui_ctx = Arc::clone(&self.egui_ctx);
+        move || {
+            if let Ok(guard) = egui_ctx.lock()
+                && let Some(ctx) = guard.as_ref()
+            {
+                ctx.request_repaint();
+            }
+        }
+    }
+
     /// Zgłasza żądanie odświeżenia ramki GUI (repaint) jeśli kontekst egui jest dostępny.
     pub fn request_repaint(&self) {
-        if let Ok(guard) = self.egui_ctx.lock()
-            && let Some(ctx) = guard.as_ref()
-        {
-            ctx.request_repaint();
-        }
+        self.repaint_waker()();
     }
 }
 

@@ -56,6 +56,8 @@ pub enum ClusterEvent {
     Disconnected(String),
     Spot(DxSpot),
     RawLine(String),
+    /// Wskaźniki słoneczne z linii `WWV de …`.
+    Wwv(crate::core::space_weather::wwv::WwvReport),
 }
 
 pub const CLUSTER_PRESETS: &[(&str, &str, u16)] = &[
@@ -340,6 +342,13 @@ impl DxClusterClient {
                             {
                                 break;
                             }
+                        }
+                        let now = jiff::Timestamp::now().as_second();
+                        if let Some(report) =
+                            crate::core::space_weather::wwv::parse_line(trimmed, now)
+                            && event_tx.send(ClusterEvent::Wwv(report)).is_err()
+                        {
+                            break;
                         }
                         if let Some(spot) = parse_dx_spot(trimmed)
                             && event_tx.send(ClusterEvent::Spot(spot)).is_err()

@@ -158,16 +158,21 @@ pub fn render_operator_assistant(app: &mut SpLogApp, ctx: &egui::Context) {
     }
 
     let forecasts = app.solar_band_forecasts();
-    let k_index = app.solar.indices().map_or(0, |(_, k)| k);
+    let k_index = app.solar.k_index_now().map_or(0, u32::from);
     let band = current_band(app);
     let lang = app.gui.appearance.language;
-    let rec = recommend(&forecasts, &band, k_index, lang);
+    let mut rec = recommend(&forecasts, &band, k_index, lang);
+    // Bez prognozy asystent mówi, czego brakuje, zamiast „wszystkie pasma zamknięte”.
+    let gap = app.forecast_gap();
+    if let Some(gap) = gap {
+        rec.headline = tr(gap, lang).to_string();
+    }
 
     // Wytłumaczalność aktualnego pasma: tylko dla prawdziwej trasy (lokator operatora i
     // korespondenta) i prawdziwych danych słonecznych.
     let explanation: Option<crate::core::propagation::PropagationExplanation> =
         match app.solar.indices() {
-            Some((sfi, k)) if !app.entry.grid.is_empty() => {
+            Ok(indices) if !app.entry.grid.is_empty() => {
                 let now = jiff::tz::TimeZone::UTC.to_datetime(jiff::Timestamp::now());
                 let utc_h = now.hour() as f64 + (now.minute() as f64) / 60.0;
                 let doy = now.day_of_year() as u32;
@@ -175,8 +180,8 @@ pub fn render_operator_assistant(app: &mut SpLogApp, ctx: &egui::Context) {
                     &app.config.station.gridsquare,
                     &app.entry.grid,
                     &band,
-                    sfi,
-                    k as u8,
+                    indices.sfi,
+                    indices.k_index,
                     utc_h,
                     doy,
                 )
@@ -247,7 +252,9 @@ pub fn render_operator_assistant(app: &mut SpLogApp, ctx: &egui::Context) {
 
             ui.add_space(6.0);
             ui.label(egui::RichText::new(tr(key::ASSISTANT_BEST_BANDS_NOW, lang)).strong());
-            if rec.best_bands.is_empty() {
+            if gap.is_some() {
+                ui.label(tr(key::ASSISTANT_NO_DATA, lang));
+            } else if rec.best_bands.is_empty() {
                 ui.label(
                     egui::RichText::new(tr(key::ASSISTANT_NO_BANDS_OPEN, lang))
                         .italics()
