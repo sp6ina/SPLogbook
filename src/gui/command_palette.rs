@@ -249,6 +249,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        label_key: key::CALENDAR_TITLE,
+        group: key::MENU_SPOTS,
+        action: None,
+        keywords: "calendar contests dxpeditions agenda wwff ics reminder",
+        run: |app| app.calendar.open = true,
+    },
+    Command {
         label_key: key::CMD_VFO,
         group: key::MENU_RADIO,
         action: None,

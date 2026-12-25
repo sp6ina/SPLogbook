@@ -27,6 +27,7 @@ impl SpLogApp {
         self.poll_space_weather();
         self.poll_hearing();
         self.poll_psk_sending();
+        self.poll_calendar();
         self.poll_background_notices();
         self.poll_backup_results();
         self.poll_cw_keyer();
@@ -114,7 +115,11 @@ impl SpLogApp {
         self.poll_call_history();
         self.poll_history();
         let now = jiff::Timestamp::now().as_second();
-        if let Some(secs) = self.cluster.alerts.engine.next_event_in(now) {
+        let next = [
+            self.cluster.alerts.engine.next_event_in(now),
+            self.next_reminder_in(now),
+        ];
+        if let Some(secs) = next.into_iter().flatten().min() {
             ctx.request_repaint_after(std::time::Duration::from_secs(secs));
         }
     }

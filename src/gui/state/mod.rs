@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 pub mod appearance;
+pub mod calendar;
 pub mod call_history;
 pub mod cat;
 pub mod chrome;
@@ -49,6 +50,7 @@ pub mod world_map;
 pub mod wspr;
 
 pub use appearance::AppearanceState;
+pub use calendar::CalendarState;
 pub use cat::{CatConnection, CatState, PttUiState, VfoState};
 pub use chrome::ChromeState;
 pub use cluster::{ClusterState, SpotBadgeKind};

@@ -10,6 +10,7 @@ pub mod bandmap;
 pub mod bandmap_spots;
 pub mod bandplan_editor;
 pub mod bulk_window;
+pub mod calendar_view;
 pub mod cat_diagnostics;
 pub mod cat_settings;
 pub mod changelog;

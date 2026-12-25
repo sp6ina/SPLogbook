@@ -83,6 +83,7 @@ pub struct SpLogApp {
     pub feeds: crate::gui::state::FeedsState,
     /// Kto słyszy stację operatora: PSK Reporter i skimmery RBN.
     pub hearing: crate::gui::state::HearingState,
+    pub calendar: crate::gui::state::CalendarState,
 
     // Moduł Zawodów
     pub contest: crate::gui::state::ContestState,
@@ -307,6 +308,7 @@ impl SpLogApp {
 
             feeds: crate::gui::state::FeedsState::default(),
             hearing: crate::gui::state::HearingState::default(),
+            calendar: crate::gui::state::CalendarState::default(),
 
             contest: crate::gui::state::ContestState::default(),
 

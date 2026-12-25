@@ -132,6 +132,7 @@ pub fn render_spot_alerts_window(app: &mut SpLogApp, ctx: &egui::Context) {
     a11y::name_window_title_bar(ctx, egui::Id::new(WINDOW_ID), title);
     if !open {
         app.cluster.alerts.window.open = false;
+        app.cluster.alerts.window.proposed = None;
     }
 }
 
@@ -141,6 +142,11 @@ pub(crate) fn render_spot_alerts_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     let mut settings = app.config.spot_alerts.clone();
     if !app.config.notifications.spot_alerts {
         ui.colored_label(palette.warning, tr(key::ALERTS_SWITCHED_OFF, lang));
+    }
+    if let Some(rule) = app.cluster.alerts.window.proposed.take() {
+        render_proposed(app, ui, &mut settings, rule);
+        save_changes(app, settings);
+        return;
     }
     render_silence(app, ui, &mut settings);
     ui.separator();
@@ -166,12 +172,70 @@ pub(crate) fn render_spot_alerts_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         AlertTab::History => tune = render_history(app, ui),
         AlertTab::Limits => render_limits(app, ui, &mut settings),
     }
+    save_changes(app, settings);
+    if let Some(spot) = tune {
+        app.tune_to_cluster_spot(&spot);
+    }
+}
+
+fn save_changes(app: &mut SpLogApp, settings: SpotAlertSettings) {
     if settings != app.config.spot_alerts {
         app.config.spot_alerts = settings;
         app.save_station_config();
     }
-    if let Some(spot) = tune {
-        app.tune_to_cluster_spot(&spot);
+}
+
+/// Gotowa reguła do sprawdzenia: zapisuje się dopiero po zatwierdzeniu.
+fn render_proposed(
+    app: &mut SpLogApp,
+    ui: &mut egui::Ui,
+    settings: &mut SpotAlertSettings,
+    mut rule: AlertRule,
+) {
+    let lang = app.lang();
+    let palette = ui.palette();
+    ui.strong(tr(key::ALERTS_PROPOSED, lang));
+    if !settings.has_room() {
+        let text = Msg::new(key::ALERTS_PROPOSED_NO_ROOM).arg("n", MAX_RULES);
+        ui.colored_label(palette.warning, text.text(lang));
+    }
+    if let Some(problem) = rule.problem() {
+        ui.colored_label(palette.warning, problem_text(problem, lang));
+    }
+    let mut decision = None;
+    ui.horizontal(|ui| {
+        let save = egui::Button::new(tr(key::ALERTS_PROPOSED_SAVE, lang));
+        if ui.add_enabled(settings.has_room(), save).clicked() {
+            decision = Some(true);
+        }
+        if ui.button(tr(key::ALERTS_PROPOSED_DROP, lang)).clicked() {
+            decision = Some(false);
+        }
+    });
+    ui.separator();
+    let transmitting = app.alert_moment(0).transmitting;
+    let drafts = &mut app.cluster.alerts.window.drafts;
+    let prefixes = &app.services.prefix_matcher;
+    egui::ScrollArea::vertical()
+        .id_salt("alert_proposed")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let sound =
+                spot_alert_editor::render(ui, &mut rule, drafts, prefixes, transmitting, lang);
+            if let Some(sound) = sound {
+                sounds::play(sound.into());
+            }
+        });
+    let window = &mut app.cluster.alerts.window;
+    match decision {
+        None => window.proposed = Some(rule),
+        Some(false) => {}
+        Some(true) => {
+            rule.id = settings.free_id();
+            settings.rules.push(rule.into());
+            window.selected = settings.rules.len() - 1;
+            window.tab = AlertTab::Rules;
+        }
     }
 }
 

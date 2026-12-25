@@ -3,8 +3,13 @@
 
 //! „Kto mnie słyszy” (`v1.6.0` #3, `3A`): zgłoszenia z PSK Reporter i ze skimmerów RBN.
 
+#[path = "app_calendar.rs"]
+mod calendar;
 #[path = "app_psk_send.rs"]
 mod sending;
+
+#[cfg(test)]
+pub(crate) use calendar::CALENDAR_BANDS;
 
 use super::SpLogApp;
 use crate::cloud::psk_reporter::{

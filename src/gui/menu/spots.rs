@@ -51,6 +51,10 @@ pub(super) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
             app.world_map.show_window = true;
             ui.close();
         }
+        if ui.button(tr(key::CALENDAR_TITLE, lang)).clicked() {
+            app.calendar.open = true;
+            ui.close();
+        }
 
         ui.separator();
         ui.menu_button(

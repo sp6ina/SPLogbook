@@ -6,7 +6,7 @@
 use crate::cluster::aggregator::SpotKey;
 use crate::cluster::telnet::DxSpot;
 use crate::core::lotw_users::{LotwListError, LotwUser, LotwUsers};
-use crate::core::spot_alert::{AlertEngine, Report, StoredRule};
+use crate::core::spot_alert::{AlertEngine, AlertRule, Report, StoredRule};
 use crate::gui::spot_alert_preview::RulePreview;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -180,6 +180,8 @@ pub struct AlertWindow {
     pub selected: usize,
     /// Ostatnio usunięta reguła i jej pozycja.
     pub removed: Option<(usize, StoredRule)>,
+    /// Reguła z kalendarza albo zapowiedzi, która czeka na zatwierdzenie.
+    pub proposed: Option<AlertRule>,
     pub drafts: RuleDrafts,
     pub preview: RulePreview,
     /// Znak stacji z listy sprawdzanej w podglądzie.

@@ -15200,6 +15200,8 @@ mod spot_status;
 #[path = "app_bandmap_status_tests.rs"]
 mod bandmap_status;
 
+#[path = "app_calendar_tests.rs"]
+mod calendar;
 #[path = "app_call_history_tests.rs"]
 mod call_history;
 #[path = "app_call_panel_tests.rs"]
