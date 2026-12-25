@@ -542,11 +542,15 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                                 }
                                             }
                                         });
+                                        app.save_station_config();
+                                        app.restart_fldigi();
                                         app.digital.fldigi_test_result = Some(Msg::new(key::SYNC_FLDIGI_QUERY_SENT).arg("host", &app.config.fldigi_host).arg("port", app.config.fldigi_port).text(lang));
                                     }
                                     if let Some(ref res) = app.digital.fldigi_test_result {
                                         ui.colored_label(palette.accent, res);
                                     }
+                                    ui.separator();
+                                    crate::gui::fldigi_panel::settings(app, ui);
                                 });
                             }
                             SyncTab::Js8Call => {

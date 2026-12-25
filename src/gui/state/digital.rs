@@ -101,6 +101,7 @@ pub struct DigitalModesState {
     /// `on_exit` i upuszczeniu stanu (STAGE-V141 #6).
     pub js8call_listener: Option<crate::digital::js8call::Js8ListenerHandle>,
     pub fldigi_test_result: Option<String>,
+    pub fldigi: super::fldigi::FldigiState,
 }
 
 impl Default for DigitalModesState {
@@ -127,6 +128,7 @@ impl DigitalModesState {
             js8call_qso_rx: None,
             js8call_listener: None,
             fldigi_test_result: None,
+            fldigi: super::fldigi::FldigiState::default(),
         }
     }
 

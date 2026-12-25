@@ -624,6 +624,7 @@ impl SpLogApp {
         render_awards_matrix_window(self, ctx);
         render_edit_qso_dialog(self, ctx);
         crate::gui::history_window::render_history_window(self, ctx);
+        crate::gui::fldigi_panel::render_questions(self, ctx);
         crate::gui::bulk_window::render_bulk_edit(self, ctx);
         crate::gui::history_window::render_conflict_window(self, ctx);
         crate::gui::history_window::render_large_question(self, ctx);

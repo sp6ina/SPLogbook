@@ -15231,6 +15231,8 @@ mod digital;
 mod entry_commands;
 #[path = "app_entry_data_tests.rs"]
 mod entry_data;
+#[path = "app_fldigi_tests.rs"]
+mod fldigi;
 #[path = "app_hearing_tests.rs"]
 mod hearing;
 #[path = "app_hearing_map_tests.rs"]

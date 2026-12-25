@@ -104,6 +104,7 @@ pub(crate) fn shortcut_description_key(
         AppAction::FinishDigitalTx => key::SHORTCUTS_FINISH_DIGITAL_TX,
         AppAction::CallQueued => key::SHORTCUTS_CALL_QUEUED,
         AppAction::CallNextQueued => key::SHORTCUTS_CALL_NEXT_QUEUED,
+        AppAction::FetchFromFldigi => key::SHORTCUTS_FLDIGI_FETCH,
     }
 }
 

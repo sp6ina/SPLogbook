@@ -162,3 +162,36 @@ plugin hook.
   first. The shapes are rebuilt after a change of data, settings or view, not in every frame.
 * Squares worked and confirmed come from the log of the active journal for the chosen band. In the far
   view squares are joined into two-letter fields.
+
+---
+
+## 3. FLDigi
+
+Sources: FLDigi 4.2.13
+([`xmlrpc.cxx`](https://sources.debian.org/data/main/f/fldigi/4.2.13-1/src/misc/xmlrpc.cxx),
+[`xmlrpc_log.cxx`](https://sources.debian.org/data/main/f/fldigi/4.2.13-1/src/logbook/xmlrpc_log.cxx),
+[`logsupport.cxx`](https://sources.debian.org/data/main/f/fldigi/4.2.13-1/src/logbook/logsupport.cxx),
+[`adif_io.cxx`](https://sources.debian.org/data/main/f/fldigi/4.2.13-1/src/logbook/adif_io.cxx)).
+
+### 3.1 Reading the state (XML-RPC)
+
+* Default address `127.0.0.1:7362`, off by default. One reading a second; without an answer the pause
+  grows up to 30 s.
+* The client can call only the methods on its fixed list: `fldigi.version`, `main.get_frequency`,
+  `main.get_trx_status`, `modem.get_name`, the `log.get_*` fields, and the existing `main.set_frequency`
+  and `main.rx` (back to receiving). Methods that transmit, tune, run
+  a macro or add transmit text are not in the program, and a request to transmit is refused.
+* A field that could not be read is missing. It is never replaced by a default value.
+
+### 3.2 Saved contacts (UDP)
+
+* FLDigi can send every saved contact as one ADIF record ending with `<EOR>`, by default to
+  `127.0.0.1:9876`. It is off by default in both programs. It was chosen instead of comparing the entry
+  fields, because it is sent exactly when the operator saves the contact and has the fields of the record.
+* The record holds only the fields ticked in the FLDigi settings. `TIME_OFF` of this version repeats
+  `TIME_ON`, so an end time equal to the start is not stored. The test datagram of FLDigi is ignored.
+* SPLogbook listens on `127.0.0.1` only. A record without a callsign, a date or a time is not a
+  contact: it is not stored, and the program says so. The contact is also written to the log of FLDigi;
+  SPLogbook does not change that log.
+* `MODE` and `SUBMODE` go through one table to the common mode names of the program, and from there to
+  ADIF 3.1.8 names on export.

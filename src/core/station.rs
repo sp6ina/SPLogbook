@@ -526,6 +526,9 @@ pub struct AppConfig {
     pub fldigi_host: String,
     #[serde(default = "default_fldigi_port")]
     pub fldigi_port: u16,
+    /// Praca w tle z FLDigi.
+    #[serde(default)]
+    pub fldigi: FldigiSettings,
 
     // Konfiguracja JS8Call (TCP API)
     #[serde(default)]
@@ -846,6 +849,7 @@ impl std::fmt::Debug for AppConfig {
             .field("cat_station", &self.cat_station)
             .field("fldigi_host", &self.fldigi_host)
             .field("fldigi_port", &self.fldigi_port)
+            .field("fldigi", &self.fldigi)
             .field("js8call_enabled", &self.js8call_enabled)
             .field("js8call_host", &self.js8call_host)
             .field("js8call_port", &self.js8call_port)
@@ -998,6 +1002,29 @@ pub enum MapKind {
     #[default]
     #[serde(other)]
     World,
+}
+
+/// Praca w tle z FLDigi; domyślnie wyłączona.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct FldigiSettings {
+    /// Odczyt stanu przez XML-RPC.
+    pub read: bool,
+    /// Zapis QSO, które operator zapisał w FLDigi.
+    pub log: bool,
+    /// Port UDP, na który FLDigi wysyła zapisane QSO.
+    pub log_port: u16,
+}
+
+impl Default for FldigiSettings {
+    fn default() -> Self {
+        Self {
+            read: false,
+            log: false,
+            // Wartość domyślna w FLDigi.
+            log_port: 9876,
+        }
+    }
 }
 
 /// Warstwa kwadratów lokatora na mapie.
@@ -2126,6 +2153,7 @@ impl Default for AppConfig {
 
             fldigi_host: "127.0.0.1".to_string(),
             fldigi_port: 7362,
+            fldigi: FldigiSettings::default(),
 
             js8call_enabled: false,
             js8call_host: default_js8call_host(),

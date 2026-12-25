@@ -39,22 +39,48 @@ pub fn default_rst_for_mode(mode: &str) -> &'static str {
 
 impl std::error::Error for FldigiError {}
 
+/// Metody XML-RPC, których program używa. Innych nie umie wywołać; nadawania wśród nich nie ma.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FldigiMethod {
+    Version,
+    Frequency,
+    SetFrequency,
+    Modem,
+    TrxStatus,
+    Call,
+    Name,
+    Qth,
+    Locator,
+    RstSent,
+    RstRcvd,
+    /// Powrót na odbiór, zawsze dozwolony.
+    Receive,
+}
+
+impl FldigiMethod {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Version => "fldigi.version",
+            Self::Frequency => "main.get_frequency",
+            Self::SetFrequency => "main.set_frequency",
+            Self::Modem => "modem.get_name",
+            Self::TrxStatus => "main.get_trx_status",
+            Self::Call => "log.get_call",
+            Self::Name => "log.get_name",
+            Self::Qth => "log.get_qth",
+            Self::Locator => "log.get_locator",
+            Self::RstSent => "log.get_rst_out",
+            Self::RstRcvd => "log.get_rst_in",
+            Self::Receive => "main.rx",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FldigiClient {
     pub endpoint: String,
     client: reqwest::Client,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct FldigiQsoState {
-    pub call: String,
-    pub name: String,
-    pub qth: String,
-    pub locator: String,
-    pub rst_sent: String,
-    pub rst_rcvd: String,
-    pub freq_hz: f64,
-    pub mode: String,
 }
 
 impl FldigiClient {
@@ -79,12 +105,12 @@ impl FldigiClient {
 
     /// Sprawdza czy FLDIGI jest uruchomiony i zwraca wersję programu
     pub async fn get_version(&self) -> Result<String, FldigiError> {
-        self.call_xmlrpc("fldigi.version", "").await
+        self.call_xmlrpc(FldigiMethod::Version, "").await
     }
 
     /// Pobiera bieżącą częstotliwość odbiornika/nadajnika z FLDIGI (w Hz)
     pub async fn get_frequency(&self) -> Result<f64, FldigiError> {
-        let resp = self.call_xmlrpc("main.get_frequency", "").await?;
+        let resp = self.call_xmlrpc(FldigiMethod::Frequency, "").await?;
         resp.trim()
             .parse::<f64>()
             .map_err(|e| FldigiError::Parse(e.to_string()))
@@ -93,59 +119,21 @@ impl FldigiClient {
     /// Ustawia częstotliwość w FLDIGI (w Hz)
     pub async fn set_frequency(&self, freq_hz: f64) -> Result<(), FldigiError> {
         let param = format!("<param><value><double>{freq_hz}</double></value></param>");
-        self.call_xmlrpc("main.set_frequency", &param).await?;
+        self.call_xmlrpc(FldigiMethod::SetFrequency, &param).await?;
         Ok(())
     }
 
     /// Pobiera aktywną modulację (PSK31, RTTY, Olivia itd.)
     pub async fn get_mode(&self) -> Result<String, FldigiError> {
-        self.call_xmlrpc("modem.get_name", "").await
+        self.call_xmlrpc(FldigiMethod::Modem, "").await
     }
 
-    /// Pobiera aktualnie wprowadzane dane łączności z okna logu FLDIGI
-    pub async fn get_qso_data(&self) -> Result<FldigiQsoState, FldigiError> {
-        let freq_hz = self.get_frequency().await?;
-        let mode = self.get_mode().await.unwrap_or_default();
-        let call = self
-            .call_xmlrpc("log.get_call", "")
-            .await
-            .unwrap_or_default();
-        let name = self
-            .call_xmlrpc("log.get_name", "")
-            .await
-            .unwrap_or_default();
-        let qth = self
-            .call_xmlrpc("log.get_qth", "")
-            .await
-            .unwrap_or_default();
-        let locator = self
-            .call_xmlrpc("log.get_locator", "")
-            .await
-            .unwrap_or_default();
-        let default_rst = default_rst_for_mode(&mode);
-        let rst_sent = self
-            .call_xmlrpc("log.get_rst_out", "")
-            .await
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| default_rst.to_string());
-        let rst_rcvd = self
-            .call_xmlrpc("log.get_rst_in", "")
-            .await
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| default_rst.to_string());
-
-        Ok(FldigiQsoState {
-            call,
-            name,
-            qth,
-            locator,
-            rst_sent,
-            rst_rcvd,
-            freq_hz,
-            mode,
-        })
+    /// Odczyt jednej wartości bez parametrów.
+    ///
+    /// # Errors
+    /// Brak połączenia, przekroczony czas albo błąd metody.
+    pub async fn ask(&self, method: FldigiMethod) -> Result<String, FldigiError> {
+        self.call_xmlrpc(method, "").await
     }
 
     /// Odmawia nieautoryzowanego załączenia TX poza `TxArbiter` (fail-closed).
@@ -155,16 +143,17 @@ impl FldigiClient {
 
     /// Przełącza FLDIGI w tryb odbioru RX (zawsze dozwolone i bezpieczne).
     pub async fn rx(&self) -> Result<(), FldigiError> {
-        self.call_xmlrpc("main.rx", "").await?;
+        self.call_xmlrpc(FldigiMethod::Receive, "").await?;
         Ok(())
     }
 
     /// Wysyła surowe wywołanie metody XML-RPC do FLDIGI
     async fn call_xmlrpc(
         &self,
-        method_name: &str,
+        method: FldigiMethod,
         params_xml: &str,
     ) -> Result<String, FldigiError> {
+        let method_name = method.name();
         let body = format!(
             r#"<?xml version="1.0"?><methodCall><methodName>{method_name}</methodName><params>{params_xml}</params></methodCall>"#
         );

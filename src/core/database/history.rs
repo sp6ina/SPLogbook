@@ -35,6 +35,7 @@ pub enum ChangeOrigin {
     Lan,
     Wsjtx,
     Js8call,
+    Fldigi,
     /// Potwierdzenia LoTW i eQSL.
     Confirmation,
     /// Usunięcie dziennika przenosi jego QSO do domyślnego.
@@ -58,6 +59,7 @@ impl std::fmt::Display for ChangeOrigin {
             Self::Lan => "lan",
             Self::Wsjtx => "wsjtx",
             Self::Js8call => "js8call",
+            Self::Fldigi => "fldigi",
             Self::Confirmation => "qsl",
             Self::Journal => "journal",
             Self::Version(seq) => return write!(f, "version:{seq}"),
@@ -69,7 +71,7 @@ impl std::fmt::Display for ChangeOrigin {
 }
 
 impl ChangeOrigin {
-    const PLAIN: [Self; 11] = [
+    const PLAIN: [Self; 12] = [
         Self::Form,
         Self::Edit,
         Self::BulkEdit,
@@ -79,6 +81,7 @@ impl ChangeOrigin {
         Self::Lan,
         Self::Wsjtx,
         Self::Js8call,
+        Self::Fldigi,
         Self::Confirmation,
         Self::Journal,
     ];

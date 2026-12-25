@@ -35,6 +35,7 @@ pub fn origin_name(origin: ChangeOrigin, lang: Language) -> String {
         ChangeOrigin::Lan => key::HISTORY_FROM_LAN,
         ChangeOrigin::Wsjtx => return "WSJT-X".to_string(),
         ChangeOrigin::Js8call => return "JS8Call".to_string(),
+        ChangeOrigin::Fldigi => return "FLDigi".to_string(),
         ChangeOrigin::Confirmation => key::HISTORY_FROM_QSL,
         ChangeOrigin::Journal => key::HISTORY_FROM_JOURNAL,
         ChangeOrigin::Version(_) => key::HISTORY_FROM_VERSION,

@@ -462,6 +462,7 @@ impl SpLogApp {
         if self.digital.js8call_enabled {
             self.start_js8call_listener();
         }
+        self.restart_fldigi();
     }
 
     /// Główna metoda renderowania i przepływu klatki GUI aplikacji SPLogbook.
@@ -664,6 +665,7 @@ impl eframe::App for SpLogApp {
         drop(self.stop_wsjtx_link());
         // STAGE-V141 #6: wątek JS8Call zatrzymany i dołączony (bez wątku w tle po wyjściu).
         self.stop_js8call_listener();
+        self.stop_fldigi();
         // Rhai worker: queued hooks are dropped, the running one ends within its budget.
         self.services.plugin_engine.shutdown();
         self.cat
@@ -739,6 +741,8 @@ mod app_cw;
 pub(crate) mod app_entry_command;
 #[path = "app_files.rs"]
 pub(crate) mod app_files;
+#[path = "app_fldigi.rs"]
+mod app_fldigi;
 #[path = "app_hearing.rs"]
 mod app_hearing;
 #[path = "app_history.rs"]

@@ -2504,6 +2504,18 @@ fn v160_4a_transmit_commands_have_named_call_sites() {
     }
 }
 
+/// FLDigi nie nadaje z tego programu: metod, które nadają, stroją albo dopisują tekst do
+/// nadania, nie ma w kodzie nawet jako nieużywanych nazw.
+#[test]
+fn v160_4a_fldigi_methods_that_transmit_are_not_in_the_program() {
+    let forbidden = ["main.tx", "main.tune", "main.run_macro", "text.add_tx"];
+    for source in production_sources() {
+        for method in forbidden {
+            assert!(!source.code.contains(method), "{}: {method}", source.path);
+        }
+    }
+}
+
 #[test]
 fn v160_4a_the_transmit_guard_sees_aliases_and_ignores_definitions() {
     let code = "pub fn encode_reply() {}\nfn my_encode_reply() {}\nfn alert() { let f = \

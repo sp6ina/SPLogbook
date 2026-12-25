@@ -12,6 +12,7 @@ pub enum QsoOrigin {
     Contest,
     WsjtX,
     Js8Call,
+    Fldigi,
     LanPeer,
     RestApi,
 }
@@ -53,6 +54,7 @@ impl QsoOrigin {
             Self::Form | Self::Contest => ChangeOrigin::Form,
             Self::WsjtX => ChangeOrigin::Wsjtx,
             Self::Js8Call => ChangeOrigin::Js8call,
+            Self::Fldigi => ChangeOrigin::Fldigi,
             Self::LanPeer => ChangeOrigin::Lan,
             Self::RestApi => ChangeOrigin::Api,
         }
@@ -87,7 +89,7 @@ impl QsoOrigin {
                 },
                 skip_duplicates: false,
             },
-            Self::WsjtX | Self::Js8Call => IngestPolicy {
+            Self::WsjtX | Self::Js8Call | Self::Fldigi => IngestPolicy {
                 validation: ValidationMode::Advisory,
                 effects: PostEffects {
                     plugin_hook: true,
@@ -202,6 +204,22 @@ mod tests {
                 },
             ),
             (
+                QsoOrigin::Fldigi,
+                IngestPolicy {
+                    validation: ValidationMode::Advisory,
+                    effects: PostEffects {
+                        plugin_hook: true,
+                        enqueue_uploads: true,
+                        broadcast_lan: true,
+                        broadcast_n1mm: false,
+                        psk_report: false,
+                        alert_sound: false,
+                        propagation_observation: false,
+                    },
+                    skip_duplicates: false,
+                },
+            ),
+            (
                 QsoOrigin::LanPeer,
                 IngestPolicy {
                     validation: ValidationMode::Advisory,
@@ -235,7 +253,7 @@ mod tests {
             ),
         ];
 
-        assert_eq!(CASES.len(), 6, "all 6 QsoOrigin variants must be checked");
+        assert_eq!(CASES.len(), 7, "all 7 QsoOrigin variants must be checked");
 
         for &(origin, expected) in CASES {
             let actual = origin.policy();
@@ -284,8 +302,12 @@ mod tests {
 
     #[test]
     fn external_origins_never_reject() {
-        const EXTERNAL_ORIGINS: [QsoOrigin; 3] =
-            [QsoOrigin::WsjtX, QsoOrigin::Js8Call, QsoOrigin::LanPeer];
+        const EXTERNAL_ORIGINS: [QsoOrigin; 4] = [
+            QsoOrigin::WsjtX,
+            QsoOrigin::Js8Call,
+            QsoOrigin::Fldigi,
+            QsoOrigin::LanPeer,
+        ];
 
         for origin in EXTERNAL_ORIGINS {
             assert_eq!(

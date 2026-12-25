@@ -102,6 +102,7 @@ pub enum AppAction {
     CallQueued,
     /// Zawołanie następnej stacji z kolejki, której znak okno już pokazuje.
     CallNextQueued,
+    FetchFromFldigi,
 }
 
 /// Jawne konteksty fokusu interfejsu użytkownika (GUI-001).
@@ -1231,7 +1232,8 @@ impl AppAction {
             | Self::HaltDigitalTx
             | Self::FinishDigitalTx
             | Self::CallQueued
-            | Self::CallNextQueued => HelpSection::Transceiver,
+            | Self::CallNextQueued
+            | Self::FetchFromFldigi => HelpSection::Transceiver,
             Self::ContestSaveQso
             | Self::ContestWipeQso
             | Self::ContestMacro(_)

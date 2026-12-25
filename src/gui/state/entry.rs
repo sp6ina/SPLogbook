@@ -373,6 +373,13 @@ impl QsoEntryState {
         write(&mut self.grid, &mut filled.grid, data.grid)
     }
 
+    /// Imię, QTH i lokator, które wpisał program, a nie operator.
+    #[must_use]
+    pub fn filled_by_program(&self) -> [&str; 3] {
+        let own = &self.lookup.autofilled.values;
+        [&own.name, &own.qth, &own.grid].map(|value| value.trim())
+    }
+
     /// Czyści formularz po zapisaniu QSO.
     ///
     /// Własne referencje (`my_sota`, `my_pota`) **nie** są czyszczone: opisują

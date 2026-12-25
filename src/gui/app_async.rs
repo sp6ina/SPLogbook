@@ -113,6 +113,7 @@ impl SpLogApp {
         self.poll_online_sync_logs();
         self.poll_wsjtx();
         self.poll_js8call();
+        self.poll_fldigi();
         self.poll_sync_events();
         self.poll_call_history();
         self.poll_history();

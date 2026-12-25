@@ -630,6 +630,9 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         {
             app.lookup_active_callsign_online();
         }
+        if app.digital.fldigi.reading.connected {
+            crate::gui::fldigi_panel::fetch_button(app, ui);
+        }
     });
 
     app.render_call_suggestions(ui, usize::MAX);

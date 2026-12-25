@@ -30,6 +30,13 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   the last 15 or 60 minutes or since the start, stronger for more stations, or the squares worked and
   confirmed on a chosen band with a separate mark for those heard now and not worked. Pointing at a
   square lists its stations; a click limits the station list to it. Off by default.
+- FLDigi: a contact logged in FLDigi can be saved here at once (UDP log broadcast of FLDigi, off by
+  default). The contact also stays in the log of FLDigi, and the same contact arriving twice is stored
+  once. During a contest it belongs to the running session. Its place of origin is "FLDigi" in the
+  history.
+- FLDigi: optional reading of its state once a second (frequency, mode, receiving or transmitting) and
+  "Copy from FLDigi to the entry form". Fields already filled in are asked about one by one, and a
+  report that FLDigi does not have is never invented. The program never makes FLDigi transmit.
 - eQSL AG: the list of stations with Authenticity Guaranteed is downloaded together with the other
   reference files, only on a click. It is shown and filtered in the station list, the cluster, the band
   map and the contest window, and can be a condition of a spot alert rule.

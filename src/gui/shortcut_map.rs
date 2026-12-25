@@ -15,7 +15,7 @@ use std::sync::LazyLock;
 
 impl AppAction {
     /// Wszystkie akcje w kolejności okna skrótów.
-    pub const ALL: [Self; 53] = [
+    pub const ALL: [Self; 54] = [
         Self::SaveQso,
         Self::NewQso,
         Self::WipeQso,
@@ -40,6 +40,7 @@ impl AppAction {
         Self::FinishDigitalTx,
         Self::CallQueued,
         Self::CallNextQueued,
+        Self::FetchFromFldigi,
         Self::ToggleCluster,
         Self::ToggleBandmap,
         Self::ToggleWorldMap,
@@ -128,6 +129,7 @@ impl AppAction {
             Self::FinishDigitalTx => "finish_digital_tx",
             Self::CallQueued => "call_queued",
             Self::CallNextQueued => "call_next_queued",
+            Self::FetchFromFldigi => "fetch_from_fldigi",
         }
     }
 
@@ -238,7 +240,8 @@ fn definition(action: AppAction) -> ActionDef {
             | AppAction::HaltDigitalTx
             | AppAction::FinishDigitalTx
             | AppAction::CallQueued
-            | AppAction::CallNextQueued => Scope::Global,
+            | AppAction::CallNextQueued
+            | AppAction::FetchFromFldigi => Scope::Global,
             // Makro 7 nie ma wzorcowego klawisza, bo `F7` należy do nadawania.
             _ => Scope::Contest,
         });
@@ -291,7 +294,8 @@ impl ShortcutRegistry {
                     | AppAction::HaltDigitalTx
                     | AppAction::FinishDigitalTx
                     | AppAction::CallQueued
-                    | AppAction::CallNextQueued => AppAction::NextNeededSpot,
+                    | AppAction::CallNextQueued
+                    | AppAction::FetchFromFldigi => AppAction::NextNeededSpot,
                     _ => AppAction::ContestMacro(7),
                 };
                 let first = standard
