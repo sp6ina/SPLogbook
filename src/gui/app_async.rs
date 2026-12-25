@@ -4,6 +4,8 @@
 use super::*;
 use crate::cluster::telnet::ClusterEvent;
 use crate::core::i18n::{Msg, key, tr};
+use crate::digital::program_tuning::{FormState, Tuning};
+use crate::gui::state::digital::JS8CALL_SOURCE;
 use eframe::egui;
 
 impl SpLogApp {
@@ -700,24 +702,25 @@ impl SpLogApp {
 
     /// Odbiór aktualizacji stanu i zalogowanych QSO z modułu JS8Call przez TCP API
     pub fn poll_js8call(&mut self) {
+        let mut states = Vec::new();
         if let Some(ref rx) = self.digital.js8call_state_rx {
-            while let Ok(state) = rx.try_recv() {
-                if state.dial_freq_hz > 0
-                    && state.dial_freq_hz != self.digital.js8call_state.dial_freq_hz
-                {
-                    self.cat.set_known_frequency(state.dial_freq_hz);
-                    if let Some(band_def) =
-                        crate::core::bandplan::get_band_by_freq(state.dial_freq_hz)
-                    {
-                        self.entry.band = band_def.name.to_string();
-                    }
-                }
-                if state.connected && self.entry.mode != "JS8" {
-                    self.entry.mode = "JS8".to_string();
-                }
-                self.digital.js8call_state = state;
-            }
+            states.extend(rx.try_iter());
         }
+        for state in states {
+            // Bez częstotliwości emisja trafia do formularza dopiero, gdy wiadomo, że JS8Call
+            // jej nie poda.
+            if state.connected && (state.dial_freq_hz > 0 || !state.asking) {
+                self.digital.tuning.report(
+                    JS8CALL_SOURCE,
+                    &Tuning {
+                        dial_hz: state.dial_freq_hz,
+                        mode: "JS8".to_string(),
+                    },
+                );
+            }
+            self.digital.js8call_state = state;
+        }
+        self.apply_program_tuning();
 
         let mut js8_new_qsos = Vec::new();
         if let Some(ref rx) = self.digital.js8call_qso_rx {
@@ -727,6 +730,38 @@ impl SpLogApp {
         }
         for qso in js8_new_qsos {
             self.handle_js8call_qso(qso);
+        }
+    }
+
+    /// Wpisuje do formularza strojenie, które zmienił program cyfrowy. Prawdziwy odczyt z radia
+    /// ma pierwszeństwo: radio na innym paśmie znaczy, że program pracuje na innym radiu, a na
+    /// tym samym paśmie program dodaje tylko emisję, której radio nie zna.
+    pub(crate) fn apply_program_tuning(&mut self) {
+        let Some(tuning) = self.digital.tuning.take(FormState {
+            typing: !self.entry.callsign.trim().is_empty(),
+            band: &self.entry.band,
+            mode: &self.entry.mode,
+        }) else {
+            return;
+        };
+        let band = crate::core::bandplan::get_band_by_freq(tuning.dial_hz).map(|band| band.name);
+        let radio_hz = (self.cat.connected
+            && self.cat.vfo.frequency_known
+            && !self.cat.vfo.frequency_from_operator)
+            .then_some(self.cat.rig_state.frequency_hz);
+        if let Some(radio_hz) = radio_hz {
+            let radio_band = crate::core::bandplan::get_band_by_freq(radio_hz).map(|b| b.name);
+            if tuning.dial_hz > 0 && radio_band != band {
+                return;
+            }
+        } else if tuning.dial_hz > 0 {
+            self.cat.set_known_frequency(tuning.dial_hz);
+            if let Some(band) = band {
+                self.entry.band = band.to_string();
+            }
+        }
+        if !tuning.mode.is_empty() {
+            self.entry.mode = tuning.mode;
         }
     }
 }

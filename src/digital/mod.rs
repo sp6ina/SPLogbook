@@ -2,6 +2,9 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 pub mod fldigi;
+pub mod js8_protocol;
 pub mod js8call;
 pub mod n1mm;
+pub mod program_adif;
+pub mod program_tuning;
 pub mod wsjtx;

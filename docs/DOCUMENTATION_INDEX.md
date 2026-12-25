@@ -62,6 +62,7 @@ not listed in this index.
 | `docs/LOTW_EQSL_CONTRACT.md` | official current contract register for ADIF 3.1.8, LoTW/TQSL 2.8.7 and eQSL.cc: exit codes, duplicate/idempotency wording, download authentication, stale-source notes | CURRENT |
 | `docs/ANTENNA_COMPARISON.md` | method, sources, statistics and limits of the antenna and power comparison | CURRENT |
 | `docs/PSK_REPORTER_CONTRACT.md` | official current contract register for PSK Reporter: queries, IPFIX reports, limits, consent and open points | CURRENT |
+| `docs/DIGITAL_MODES_CONTRACT.md` | contract register for WSJT-X, JTDX, JS8Call and FLDigi: messages, versions, commands that can transmit and their limits | CURRENT |
 
 ## 6. Radio control (Native CAT)
 

@@ -464,6 +464,7 @@ for per-suite details and measurement dates):
 | [`docs/ADIF_AWARD_REFERENCES.md`](docs/ADIF_AWARD_REFERENCES.md) | Role-aware SOTA/POTA ADIF mapping contract |
 | [`docs/LOTW_EQSL_CONTRACT.md`](docs/LOTW_EQSL_CONTRACT.md) | Official ADIF 3.1.8, LoTW/TQSL, and eQSL.cc contract register |
 | [`docs/PSK_REPORTER_CONTRACT.md`](docs/PSK_REPORTER_CONTRACT.md) | Official PSK Reporter contract register: queries, reports, consent |
+| [`docs/DIGITAL_MODES_CONTRACT.md`](docs/DIGITAL_MODES_CONTRACT.md) | WSJT-X, JTDX, JS8Call and FLDigi contract register: messages, commands, limits |
 | [`docs/UPLOAD_SELECTION.md`](docs/UPLOAD_SELECTION.md) | Journal-scoped upload selection, batching, and checkpoints |
 | [`Native CAT.md`](Native%20CAT.md) | Native CAT architecture, PTT invariants, and RF safety |
 | [`LINUX_SUPPORT_SNAPSHOT_1.3.0-alpha.1.md`](LINUX_SUPPORT_SNAPSHOT_1.3.0-alpha.1.md) | Linux kernel/glibc policy and supported distributions |

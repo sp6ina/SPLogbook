@@ -1029,7 +1029,7 @@ fn wsjtx_clear_encoding_qdatetime_timespecs_and_peer_table_cap() {
 #[tokio::test]
 async fn js8call_zero_freq_fldigi_tx_rst_and_n1mm_broadcast() {
     use splogbook::digital::fldigi::{FldigiClient, FldigiError, default_rst_for_mode};
-    use splogbook::digital::js8call::{Js8CallState, build_qso_from_js8, value_as_u64_hz};
+    use splogbook::digital::js8call::{build_qso_from_js8, value_as_u64_hz};
     use splogbook::digital::n1mm::{radioinfo_xml, send_broadcast};
     use tokio::net::UdpSocket;
 
@@ -1043,22 +1043,13 @@ async fn js8call_zero_freq_fldigi_tx_rst_and_n1mm_broadcast() {
         Some(14_078_000)
     );
 
-    let empty_state = Js8CallState::default();
-    let qso_zero = build_qso_from_js8(
-        &serde_json::json!({ "CALL": "SP6ABC", "FREQ": 0 }),
-        &empty_state,
-    );
-    assert_eq!(qso_zero.freq, None, "0 Hz must produce freq = None");
-
-    let valid_state = Js8CallState {
-        dial_freq_hz: 7_078_000,
-        ..Default::default()
+    let build = |dial_hz: u64| {
+        let params = serde_json::json!({ "CALL": "SP6ABC", "FREQ": 0 });
+        build_qso_from_js8(&params, "", dial_hz, "", jiff::Timestamp::UNIX_EPOCH)
+            .expect("a callsign is enough")
     };
-    let qso_fallback = build_qso_from_js8(
-        &serde_json::json!({ "CALL": "SP6ABC", "FREQ": 0 }),
-        &valid_state,
-    );
-    assert_eq!(qso_fallback.freq, Some(7.078));
+    assert_eq!(build(0).freq, None, "0 Hz must produce freq = None");
+    assert_eq!(build(7_078_000).freq, Some(7.078));
 
     // 2. fldigi: mode-aware default RST + fail-closed tx().
     assert_eq!(default_rst_for_mode("USB"), "59");

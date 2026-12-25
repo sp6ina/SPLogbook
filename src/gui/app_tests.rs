@@ -15218,6 +15218,8 @@ mod contest_spots;
 mod cut_numbers;
 #[path = "app_data_sources_tests.rs"]
 mod data_sources;
+#[path = "app_digital_tests.rs"]
+mod digital;
 #[path = "app_entry_command_tests.rs"]
 mod entry_commands;
 #[path = "app_entry_data_tests.rs"]

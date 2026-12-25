@@ -584,6 +584,10 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                                 .range(1..=65535),
                                         );
                                     });
+                                    if app.digital.js8call_enabled {
+                                        ui.add_space(4.0);
+                                        ui.label(app.digital.js8call_status_text(lang));
+                                    }
                                     ui.add_space(6.0);
                                     if ui.button(tr(key::SYNC_SAVE_SETTINGS_BTN, lang)).clicked() {
                                         app.save_station_config();

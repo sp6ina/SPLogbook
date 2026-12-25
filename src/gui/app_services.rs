@@ -377,7 +377,10 @@ impl SpLogApp {
         }
         self.digital.js8call_state_rx = None;
         self.digital.js8call_qso_rx = None;
-        self.digital.js8call_state.connected = false;
+        self.digital.js8call_state = crate::digital::js8call::Js8CallState::default();
+        self.digital
+            .tuning
+            .forget(crate::gui::state::digital::JS8CALL_SOURCE);
         log::info!("JS8Call listener stopped");
     }
 }

@@ -6,11 +6,16 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::mpsc;
 
+use crate::core::i18n::{Language, Msg, key, tr};
 use crate::core::qso::QsoRecord;
-use crate::digital::js8call::Js8CallState;
+use crate::digital::js8call::{Js8CallState, Js8Problem};
+use crate::digital::program_tuning::ProgramTuning;
 use crate::digital::wsjtx::{
     WsjtxDecode, WsjtxMark, WsjtxMessage, WsjtxOutgoing, WsjtxSettings, WsjtxStatus,
 };
+
+/// Nazwa JS8Call w [`ProgramTuning`]; identyfikatory WSJT-X / JTDX nie zawierają `\0`.
+pub const JS8CALL_SOURCE: &str = "JS8Call\0";
 
 /// Najwięcej dekodów trzymanych w oknie (najnowsze na początku).
 pub const MAX_WSJTX_DECODES: usize = 300;
@@ -63,6 +68,8 @@ pub struct DigitalModesState {
     pub wsjtx_packets_count: u64,
     pub wsjtx_last_call: Option<String>,
     pub wsjtx: WsjtxLinkState,
+    /// Które strojenie programów cyfrowych trafia do formularza.
+    pub tuning: ProgramTuning,
     pub js8call_enabled: bool,
     pub js8call_host: String,
     pub js8call_port: u16,
@@ -90,6 +97,7 @@ impl DigitalModesState {
             wsjtx_packets_count: 0,
             wsjtx_last_call: None,
             wsjtx: WsjtxLinkState::default(),
+            tuning: ProgramTuning::default(),
             js8call_enabled: false,
             js8call_host: "127.0.0.1".to_string(),
             js8call_port: 2442,
@@ -112,6 +120,55 @@ impl DigitalModesState {
         }
         state
     }
+
+    /// Stan połączenia z JS8Call jednym zdaniem; przy problemie mówi też, co z nim zrobić.
+    pub fn js8call_status_text(&self, lang: Language) -> String {
+        let state = &self.js8call_state;
+        if !state.connected {
+            return match state.problem {
+                None => tr(key::JS8_CONNECTING, lang).to_string(),
+                Some(Js8Problem::UnknownHost) => Msg::new(key::JS8_UNKNOWN_HOST)
+                    .arg("host", self.js8call_host.trim())
+                    .text(lang),
+                Some(Js8Problem::Refused) => Msg::new(key::JS8_REFUSED)
+                    .arg(
+                        "address",
+                        format!("{}:{}", self.js8call_host.trim(), self.js8call_port),
+                    )
+                    .text(lang),
+                Some(Js8Problem::ConnectionsFull) => {
+                    tr(key::JS8_CONNECTIONS_FULL, lang).to_string()
+                }
+                Some(Js8Problem::Closing) => tr(key::JS8_CLOSING, lang).to_string(),
+            };
+        }
+        let missing = if state.asking {
+            tr(key::JS8_ASKING, lang)
+        } else {
+            tr(key::JS8_UNKNOWN, lang)
+        };
+        let known = |value: &str| {
+            if value.is_empty() {
+                missing.to_string()
+            } else {
+                value.to_string()
+            }
+        };
+        let freq = if state.dial_freq_hz > 0 {
+            format!("{:.3} MHz", state.dial_freq_hz as f64 / 1_000_000.0)
+        } else {
+            missing.to_string()
+        };
+        Msg::new(key::JS8_CONNECTED)
+            .arg("call", known(&state.callsign))
+            .arg("grid", known(&state.grid))
+            .arg("freq", freq)
+            .arg(
+                "version",
+                known(state.version.as_deref().unwrap_or_default()),
+            )
+            .text(lang)
+    }
 }
 
 #[cfg(test)]
@@ -132,5 +189,30 @@ mod tests {
         assert!(state.js8call_state_rx.is_none());
         assert!(state.js8call_qso_rx.is_none());
         assert!(state.fldigi_test_result.is_none());
+    }
+
+    /// `4A`: każdy stan ma zrozumiałe zdanie, a brak odpowiedzi to „nieznane”.
+    #[test]
+    fn v160_4a_js8call_status_says_what_is_wrong() {
+        let mut state = DigitalModesState::new();
+        state.js8call_host = " radio-pc ".to_string();
+        let text = |state: &DigitalModesState| state.js8call_status_text(Language::Pl);
+        assert_eq!(text(&state), "Łączenie z JS8Call…");
+        state.js8call_state.problem = Some(Js8Problem::UnknownHost);
+        assert!(text(&state).contains("„radio-pc”"));
+        state.js8call_state.problem = Some(Js8Problem::Refused);
+        assert!(text(&state).contains("radio-pc:2442") && text(&state).contains("Accept TCP"));
+        state.js8call_state.problem = Some(Js8Problem::ConnectionsFull);
+        assert!(text(&state).contains("TCP Max Connections"));
+        state.js8call_state = Js8CallState {
+            connected: true,
+            asking: true,
+            callsign: "SP6INA".to_string(),
+            ..Js8CallState::default()
+        };
+        assert!(text(&state).contains("SP6INA, lokator: czekam na odpowiedź"));
+        state.js8call_state.asking = false;
+        state.js8call_state.dial_freq_hz = 14_078_000;
+        assert!(text(&state).contains("częstotliwość: 14.078 MHz, wersja: nieznane."));
     }
 }

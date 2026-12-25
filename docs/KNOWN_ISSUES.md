@@ -1282,6 +1282,13 @@ Known limitations of `1.5.0` (each is tracked for a later release):
     whether the station would hear the operator, and it says "no data".
   * The list is counted at most every 10 seconds and waits as long as the pointer or the keyboard focus
     is on it. The text of each position shows the age of its data.
+* **V160-L18 (P2) — JS8Call QSOs stored by `1.5.0` and earlier have invented reports and times.** Those
+  versions read field names that JS8Call does not send. Every QSO received from JS8Call was stored with
+  the report `+0` in both directions (or the received SNR, when there was one), and with the moment of
+  receipt as the start time; the end time, the operator and the station callsign from JS8Call are
+  missing. New QSOs are stored correctly. Records that are already in the log are **not** changed: the
+  program cannot tell an invented `+0` from a real one. Workaround: JS8Call keeps its own log
+  (`js8call_log.adi`) with the right values; correct the QSOs by hand or compare the two files.
 
 ## Transmit policy and current limitations (`1.4.0`)
 

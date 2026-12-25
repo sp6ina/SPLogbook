@@ -299,6 +299,18 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 
 ### Fixed
 
+- JS8Call: a QSO is saved with the reports, the start and end time, the operator and the station that
+  JS8Call sent. Before, both reports were always `+0` and the time was the moment of receipt. A missing
+  report stays empty. QSOs already in the log are not changed (see `docs/KNOWN_ISSUES.md`, V160-L18).
+- JS8Call: the frequency shown is the dial frequency, without the audio offset. The program asks
+  JS8Call for the callsign, the locator, the frequency and the version, and the settings tab shows them
+  and says what to do when there is no connection, also when JS8Call already has its only connection
+  in use.
+- JS8Call: a wrong computer name is now an error. Before, the program silently connected to JS8Call on
+  the same computer.
+- JS8Call: a message from JS8Call no longer changes the mode of the entry. The form follows JS8Call only
+  when it changes its frequency, never while a QSO is being typed, and a reading from the radio goes
+  first.
 - World map: without the locator of the station the map drew the station, the path, the beam and the
   day or night from a made-up place. Now it shows none of them and leads to the station settings.
 - World map: the antenna beam is drawn along the surface of the Earth, like the path. Before, it was
