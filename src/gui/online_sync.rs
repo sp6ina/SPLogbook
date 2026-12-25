@@ -395,10 +395,10 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                     for (i, src) in app.config.callbook_priority.iter().enumerate() {
                                         ui.horizontal(|ui| {
                                             ui.label(format!("{}. {}", i + 1, callbook_source_label(*src, lang)));
-                                            if i > 0 && ui.small_button("▲").clicked() {
+                                            if i > 0 && ui.small_button("⏶").clicked() {
                                                 move_up = Some(i);
                                             }
-                                            if i + 1 < len && ui.small_button("▼").clicked() {
+                                            if i + 1 < len && ui.small_button("⏷").clicked() {
                                                 move_down = Some(i);
                                             }
                                         });

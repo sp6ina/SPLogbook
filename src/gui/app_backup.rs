@@ -101,6 +101,9 @@ impl SpLogApp {
                 previous_left_open,
             }) => {
                 self.runtime.backup.session_marker = Some(marker);
+                if let Some(dir) = db_path.parent() {
+                    self.watch_interrupted_imports(dir);
+                }
                 previous_left_open
             }
             // F-09: druga instancja na tym samym dzienniku to nie awaria — bez kontroli „po
@@ -326,6 +329,10 @@ impl SpLogApp {
             self.warn(Msg::new(key::BACKUP_RESTORE_BUSY));
             return;
         }
+        if self.runtime.adif_import.is_running() {
+            self.warn(Msg::new(key::BACKUP_RESTORE_IMPORT_RUNNING));
+            return;
+        }
         if !self.runtime.backup.storage.is_file() {
             self.warn(Msg::new(key::BACKUP_MEMORY_ONLY_BLOCKED));
             return;
@@ -407,6 +414,10 @@ impl SpLogApp {
         &mut self,
         f: impl FnOnce(&mut LogDatabase) -> T,
     ) -> Result<(T, SwapGuard), DbError> {
+        // Reszta importu nie może trafić do podstawionej bazy.
+        if self.runtime.adif_import.is_running() {
+            return Err(DbError::Busy);
+        }
         // `v1.5.0` #5: workery `log-load`/`log-view` są anulowane i wychodzą z zapytań do puli,
         // zanim `DbHandle` zacznie czekać na zadania w toku (limit `SwapGuard`).
         self.pause_log_workers_for_swap();

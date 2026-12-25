@@ -15203,6 +15203,8 @@ mod spot_status;
 #[path = "app_bandmap_status_tests.rs"]
 mod bandmap_status;
 
+#[path = "app_adif_import_tests.rs"]
+mod adif_import;
 #[path = "app_antenna_compare_tests.rs"]
 mod antenna_compare;
 #[path = "app_calendar_tests.rs"]

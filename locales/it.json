@@ -1902,7 +1902,6 @@
   "import.probable_duplicates": "{count} probabili duplicati saltati (stessa banda e modo, entro 2 min)",
   "import.first_validation_error": "primo errore di validazione",
   "import.db_save_error": "Errore salvataggio import nel database: {err}",
-  "import.done_toast": "{count} QSO importati",
   "file.read_error": "Errore lettura file {path}: {err}",
   "file.write_error": "Errore scrittura file {path}: {err}",
   "file.filter_adif": "File ADIF (*.adi, *.adif)",
@@ -3131,5 +3130,18 @@
   "advice.part_heard_there": "Ti sentono là",
   "advice.part_model": "Modello di propagazione",
   "advice.part_twilight": "Crepuscolo o alba",
-  "advice.part_freshness": "Età dello spot"
+  "advice.part_freshness": "Età dello spot",
+  "sota.err_field": "Esportazione SOTA interrotta: il QSO con {call} contiene caratteri non ammessi nel nominativo o nel riferimento della cima («{value}»). Correggi la voce ed esporta di nuovo.",
+  "import.window_title": "Importazione ADIF",
+  "import.progress_reading": "Record letti: {count} ({percent}%)",
+  "import.progress_storing": "Salvati {stored} QSO su {total}",
+  "import.stop": "Interrompi",
+  "import.stopping": "Interruzione…",
+  "import.cancelled": "Importazione interrotta: salvati {stored} QSO su {total} da {source}. Una nuova importazione aggiunge il resto.",
+  "import.failed_partly": "Importazione interrotta da un errore del database: salvati {stored} QSO su {total}. {err}",
+  "import.into_journal": "registro: {journal}",
+  "import.already_running": "Un’importazione ADIF è già in corso. Attendi la fine o interrompila.",
+  "import.interrupted": "La chiusura del programma ha interrotto l’importazione di {source} nel registro «{journal}». Sono stati salvati almeno {stored} QSO su {total}. Importa di nuovo il file: i QSO salvati saranno saltati come duplicati.",
+  "import.interrupted_ok": "Ho capito",
+  "backup.restore_import_running": "È in corso un’importazione ADIF. Attendi la fine o interrompila, poi ripristina la copia."
 }

@@ -3,6 +3,7 @@
 
 //! Moduł potoku zapisu QSO (`core::ingest`).
 
+pub mod adif_file;
 mod enrich;
 mod import;
 mod origin;
@@ -22,7 +23,7 @@ use crate::core::qso_change::OnConflict;
 use crate::core::scp::ScpEngine;
 
 use self::enrich::{apply_prefix_info, normalize_new_confirmations, normalize_qso_fields};
-pub use self::import::{ImportOptions, ImportReport};
+pub use self::import::{ChunkedImport, IMPORT_CHUNK, ImportEnd, ImportOptions, ImportReport};
 pub use self::origin::{IngestPolicy, PostEffects, QsoOrigin, ValidationMode};
 
 /// Błąd domenowego potoku zapisu QSO (`core::ingest`).

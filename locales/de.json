@@ -1902,7 +1902,6 @@
   "import.probable_duplicates": "{count} wahrscheinliche Duplikate übersprungen (gleiches Band und gleiche Betriebsart, bis 2 Min.)",
   "import.first_validation_error": "erster Validierungsfehler",
   "import.db_save_error": "Fehler beim Speichern des Imports in die Datenbank: {err}",
-  "import.done_toast": "{count} QSOs importiert",
   "file.read_error": "Fehler beim Lesen der Datei {path}: {err}",
   "file.write_error": "Fehler beim Schreiben der Datei {path}: {err}",
   "file.filter_adif": "ADIF-Dateien (*.adi, *.adif)",
@@ -3131,5 +3130,18 @@
   "advice.part_heard_there": "Sie werden dort gehört",
   "advice.part_model": "Ausbreitungsmodell",
   "advice.part_twilight": "Dämmerung",
-  "advice.part_freshness": "Alter des Spots"
+  "advice.part_freshness": "Alter des Spots",
+  "sota.err_field": "SOTA-Export abgebrochen: Das QSO mit {call} enthält unzulässige Zeichen im Rufzeichen oder in der Gipfelreferenz („{value}“). Eintrag korrigieren und erneut exportieren.",
+  "import.window_title": "ADIF-Import",
+  "import.progress_reading": "Gelesene Datensätze: {count} ({percent} %)",
+  "import.progress_storing": "{stored} von {total} QSOs gespeichert",
+  "import.stop": "Abbrechen",
+  "import.stopping": "Wird abgebrochen…",
+  "import.cancelled": "Import abgebrochen: {stored} von {total} QSOs aus {source} gespeichert. Ein erneuter Import ergänzt den Rest.",
+  "import.failed_partly": "Import durch einen Datenbankfehler abgebrochen: {stored} von {total} QSOs gespeichert. {err}",
+  "import.into_journal": "Logbuch: {journal}",
+  "import.already_running": "Ein ADIF-Import läuft bereits. Warten Sie auf das Ende oder brechen Sie ihn ab.",
+  "import.interrupted": "Der Import von {source} in das Logbuch „{journal}“ wurde durch das Schließen des Programms unterbrochen. Mindestens {stored} von {total} QSOs wurden gespeichert. Importieren Sie die Datei erneut: Gespeicherte QSOs werden als Duplikate übersprungen.",
+  "import.interrupted_ok": "Verstanden",
+  "backup.restore_import_running": "Ein ADIF-Import läuft. Warten Sie auf das Ende oder brechen Sie ihn ab und stellen Sie dann die Sicherung wieder her."
 }

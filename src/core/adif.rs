@@ -86,6 +86,15 @@ impl std::error::Error for AdifRecordError {}
 /// Parser i generator formatu ADIF.
 pub struct AdifEngine;
 
+/// Postęp parsowania pliku ADIF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParseProgress {
+    /// Przeczytane rekordy, także odrzucone.
+    pub records: usize,
+    pub bytes: usize,
+    pub total_bytes: usize,
+}
+
 /// Wynik importu ADIF wraz z pełnym raportem odrzuconych rekordów i błędów.
 /// Tryb interpretacji długości pól w parserze ADIF.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -161,8 +170,18 @@ impl AdifEngine {
 
     /// Parsuje strumień ADIF w zadanym trybie (Strict lub Compatibility) i zwraca rekordy wraz z raportem.
     pub fn parse_reader_with_mode<R: BufRead>(
+        reader: R,
+        mode: AdifParseMode,
+    ) -> Result<AdifImportResult, AdifError> {
+        Self::parse_reader_with_progress(reader, mode, &mut |_| true)
+    }
+
+    /// Jak [`Self::parse_reader_with_mode`]; po każdym rekordzie `on_record` dostaje postęp i
+    /// zwraca `false`, gdy parsowanie ma się skończyć (wynik obejmuje wtedy tylko początek).
+    pub fn parse_reader_with_progress<R: BufRead>(
         mut reader: R,
         mode: AdifParseMode,
+        on_record: &mut dyn FnMut(ParseProgress) -> bool,
     ) -> Result<AdifImportResult, AdifError> {
         let mut content = String::new();
         reader
@@ -247,6 +266,14 @@ impl AdifEngine {
                     }
                     current_fields.clear();
                     record_has_error = false;
+                    let progress = ParseProgress {
+                        records: record_index,
+                        bytes: idx,
+                        total_bytes: bytes.len(),
+                    };
+                    if !on_record(progress) {
+                        break;
+                    }
                     continue;
                 }
 

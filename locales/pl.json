@@ -1902,7 +1902,6 @@
   "import.probable_duplicates": "{count} prawdopodobnych duplikatów pominiętych (to samo pasmo i emisja, różnica do 2 min)",
   "import.first_validation_error": "pierwszy błąd walidacji",
   "import.db_save_error": "Błąd zapisu łączności do bazy: {err}",
-  "import.done_toast": "Zaimportowano {count} QSO",
   "file.read_error": "Błąd odczytu pliku {path}: {err}",
   "file.write_error": "Błąd zapisu pliku {path}: {err}",
   "file.filter_adif": "Pliki ADIF (*.adi, *.adif)",
@@ -3131,5 +3130,18 @@
   "advice.part_heard_there": "Słychać Ciebie u niego",
   "advice.part_model": "Model propagacji",
   "advice.part_twilight": "Zmierzch lub świt",
-  "advice.part_freshness": "Świeżość spotu"
+  "advice.part_freshness": "Świeżość spotu",
+  "sota.err_field": "Eksport SOTA przerwany: QSO z {call} ma niedozwolone znaki w znaku lub referencji szczytu („{value}”). Popraw wpis i wyeksportuj ponownie.",
+  "import.window_title": "Import ADIF",
+  "import.progress_reading": "Przeczytano rekordów: {count} ({percent}%)",
+  "import.progress_storing": "Zapisano {stored} z {total} QSO",
+  "import.stop": "Przerwij",
+  "import.stopping": "Przerywanie…",
+  "import.cancelled": "Import przerwany: zapisano {stored} z {total} QSO z pliku {source}. Ponowny import dopisze resztę.",
+  "import.failed_partly": "Import przerwany przez błąd bazy: zapisano {stored} z {total} QSO. {err}",
+  "import.into_journal": "dziennik: {journal}",
+  "import.already_running": "Import ADIF już trwa. Poczekaj na koniec albo go przerwij.",
+  "import.interrupted": "Import z pliku {source} do dziennika „{journal}” przerwało zamknięcie programu. Zapisano co najmniej {stored} z {total} QSO. Zaimportuj plik jeszcze raz: zapisane QSO zostaną pominięte jako duplikaty.",
+  "import.interrupted_ok": "Rozumiem",
+  "backup.restore_import_running": "Trwa import ADIF. Poczekaj na jego koniec albo go przerwij, a potem przywróć kopię."
 }

@@ -55,14 +55,15 @@ const NOON: i64 = 1_782_043_200; // 2026-06-21 12:00 UTC
 fn v160_3a_a_correspondent_locator_never_announces_an_opening() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = station(dir.path());
-    give(&mut app, 180, 1);
+    // Stały czas: prawdziwy zegar mógłby trafić w tych 12 minutach na zmianę warunków.
+    app.solar.weather = Arc::new(weather(180, 1, NOON));
     // Obserwacja jest co minutę, więc każdy lokator dostaje własną minutę.
     let grids = [
         "RE78", "", "GG66", "", "BL11", "", "QF56", "", "JO90", "PM95", "KG33", "",
     ];
-    for (at, grid) in (now()..).step_by(60).zip(grids) {
+    for (at, grid) in (NOON..).step_by(60).zip(grids) {
         app.entry.grid = grid.to_string();
-        let _ = app.solar_band_outlooks();
+        let _ = app.solar_band_outlooks_at(at);
         app.watch_band_openings(at);
         assert_eq!(openings(), 0, "after the locator {grid:?}");
     }

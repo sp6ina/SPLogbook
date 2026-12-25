@@ -34,6 +34,11 @@ pub fn embed_unicode_font(doc: &mut printpdf::PdfDocument) -> PdfUnicodeFont {
             "DejaVuSans",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         ),
+        // Fedora.
+        (
+            "DejaVuSans",
+            "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+        ),
         (
             "LiberationSans",
             "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",

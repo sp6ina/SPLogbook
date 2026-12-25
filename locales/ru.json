@@ -1902,7 +1902,6 @@
   "import.probable_duplicates": "{count} вероятных дубликатов пропущено (тот же диапазон и вид излучения, в пределах 2 мин)",
   "import.first_validation_error": "первая ошибка валидации",
   "import.db_save_error": "Ошибка сохранения импорта в базу данных: {err}",
-  "import.done_toast": "Импортировано QSO: {count}",
   "file.read_error": "Ошибка чтения файла {path}: {err}",
   "file.write_error": "Ошибка записи файла {path}: {err}",
   "file.filter_adif": "Файлы ADIF (*.adi, *.adif)",
@@ -3131,5 +3130,18 @@
   "advice.part_heard_there": "Вас слышно там",
   "advice.part_model": "Модель распространения",
   "advice.part_twilight": "Сумерки или рассвет",
-  "advice.part_freshness": "Свежесть спота"
+  "advice.part_freshness": "Свежесть спота",
+  "sota.err_field": "Экспорт SOTA остановлен: в QSO с {call} есть недопустимые символы в позывном или в обозначении вершины («{value}»). Исправьте запись и повторите экспорт.",
+  "import.window_title": "Импорт ADIF",
+  "import.progress_reading": "Прочитано записей: {count} ({percent} %)",
+  "import.progress_storing": "Сохранено QSO: {stored} из {total}",
+  "import.stop": "Прервать",
+  "import.stopping": "Прерывание…",
+  "import.cancelled": "Импорт прерван: сохранено {stored} из {total} QSO из файла {source}. Повторный импорт добавит остальные.",
+  "import.failed_partly": "Импорт остановлен из-за ошибки базы: сохранено {stored} из {total} QSO. {err}",
+  "import.into_journal": "журнал: {journal}",
+  "import.already_running": "Импорт ADIF уже идёт. Дождитесь окончания или прервите его.",
+  "import.interrupted": "Закрытие программы прервало импорт файла {source} в журнал «{journal}». Сохранено не менее {stored} из {total} QSO. Импортируйте файл ещё раз: сохранённые QSO будут пропущены как дубликаты.",
+  "import.interrupted_ok": "Понятно",
+  "backup.restore_import_running": "Идёт импорт ADIF. Дождитесь окончания или прервите его, затем восстановите копию."
 }

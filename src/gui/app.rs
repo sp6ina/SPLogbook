@@ -131,27 +131,6 @@ pub struct SpLogApp {
     pub duplicates: crate::gui::state::DuplicatesState,
 }
 
-/// Zwraca ścieżkę do pliku czcionki dla wybranej rodziny (o ile istnieje w systemie).
-fn resolve_font_path(family: &str) -> Option<std::path::PathBuf> {
-    let win_dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
-    let win_fonts = std::path::Path::new(&win_dir).join("Fonts");
-    let candidates: Vec<std::path::PathBuf> = match family {
-        "Segoe UI" => vec![win_fonts.join("segoeui.ttf")],
-        "Arial" => vec![win_fonts.join("arial.ttf")],
-        "Consolas" => vec![win_fonts.join("consola.ttf")],
-        "DejaVu Sans" => vec![
-            std::path::PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
-            std::path::PathBuf::from("/usr/share/fonts/TTF/DejaVuSans.ttf"),
-        ],
-        "Noto Sans" => vec![
-            std::path::PathBuf::from("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
-            std::path::PathBuf::from("/usr/share/fonts/noto/NotoSans-Regular.ttf"),
-        ],
-        _ => return None,
-    };
-    candidates.into_iter().find(|p| p.exists())
-}
-
 /// Active journal only. The rows and their numbers come from the single full load in
 /// `rebuild_awards_full` at the end of `build` (STAGE-V141 #2, P-03): the former preload of
 /// 100 rows and a separate numbering query over the whole journal were always discarded.
@@ -364,58 +343,7 @@ impl SpLogApp {
     }
 
     pub fn configure_egui(&self, ctx: &egui::Context) {
-        // Rejestracja czcionki symboli systemowych (seguisym na Windows, DejaVu/Noto na Linux)
-        // dla pełnej obsługi znaków Unicode, symboli radiowych, strzałek ▲/▼, planet, satelitów i statusów
-        let mut font_defs = egui::FontDefinitions::default();
-        let win_dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
-        let font_candidates = [
-            std::path::Path::new(&win_dir)
-                .join("Fonts")
-                .join("seguisym.ttf"),
-            std::path::PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
-            std::path::PathBuf::from("/usr/share/fonts/TTF/DejaVuSans.ttf"),
-            std::path::PathBuf::from("/usr/share/fonts/dejavu/DejaVuSans.ttf"),
-            std::path::PathBuf::from("/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"),
-            std::path::PathBuf::from("/usr/share/fonts/truetype/freefont/FreeSans.ttf"),
-        ];
-
-        for path in &font_candidates {
-            if let Ok(bytes) = std::fs::read(path) {
-                font_defs.font_data.insert(
-                    "symbol_font".to_owned(),
-                    egui::FontData::from_owned(bytes).into(),
-                );
-                if let Some(prop) = font_defs.families.get_mut(&egui::FontFamily::Proportional) {
-                    prop.push("symbol_font".to_owned());
-                }
-                if let Some(mono) = font_defs.families.get_mut(&egui::FontFamily::Monospace) {
-                    mono.push("symbol_font".to_owned());
-                }
-                break;
-            }
-        }
-
-        // Wybrana przez użytkownika rodzina czcionek (zmiana wymaga ponownego uruchomienia).
-        if !self.config.font_family.is_empty()
-            && let Some(path) = resolve_font_path(&self.config.font_family)
-            && let Ok(bytes) = std::fs::read(&path)
-        {
-            font_defs.font_data.insert(
-                "custom_ui_font".to_owned(),
-                egui::FontData::from_owned(bytes).into(),
-            );
-            if let Some(prop) = font_defs.families.get_mut(&egui::FontFamily::Proportional) {
-                prop.insert(0, "custom_ui_font".to_owned());
-            }
-            let mono_family = self.config.font_family == "Consolas";
-            if mono_family
-                && let Some(mono) = font_defs.families.get_mut(&egui::FontFamily::Monospace)
-            {
-                mono.insert(0, "custom_ui_font".to_owned());
-            }
-        }
-
-        ctx.set_fonts(font_defs);
+        ctx.set_fonts(app_fonts::font_definitions(&self.config.font_family));
     }
 
     /// Rejestruje kontekst egui oraz instaluje sygnały wybudzania w EventBus i CatRuntime.
@@ -537,6 +465,7 @@ impl SpLogApp {
         let has_active_spinner = self.cluster.connecting
             || self.cat.probe_running
             || self.wspr.loading
+            || self.runtime.adif_import.is_running()
             || self.updates.update_check_rx.is_some()
             || self.updates.update_install_rx.is_some();
 
@@ -657,6 +586,7 @@ impl eframe::App for SpLogApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Zatrzymaj pętlę voice keyera oraz klucz CW przed zwolnieniem zasobów.
         self.stop_voice_keyer();
+        self.stop_adif_import();
         // `10B.1j` (`R3-MED-05`): nagrywanie i odtwarzanie kończą się z programem — bez
         // osieroconych `arecord`/`pw-record`/`aplay` i niedokończonych plików `.unfinished`.
         let _ = crate::media::audio_recorder::AudioRecorder::stop_recording();
@@ -708,6 +638,7 @@ impl eframe::App for SpLogApp {
 
 impl Drop for SpLogApp {
     fn drop(&mut self) {
+        self.stop_adif_import();
         // Workery dziennika są dołączane zawsze i przed kopią przy zamknięciu.
         self.shutdown_log_workers();
         if self.runtime.shutdown_policy == ShutdownPolicy::None {
@@ -717,6 +648,8 @@ impl Drop for SpLogApp {
     }
 }
 
+#[path = "app_adif_import.rs"]
+pub(crate) mod app_adif_import;
 #[path = "app_async.rs"]
 mod app_async;
 #[path = "app_backup.rs"]
@@ -789,6 +722,8 @@ mod app_input;
 #[path = "app_export.rs"]
 pub mod app_export;
 
+#[path = "app_fonts.rs"]
+mod app_fonts;
 #[path = "app_large_delete.rs"]
 pub(crate) mod app_large_delete;
 #[path = "app_layout.rs"]

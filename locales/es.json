@@ -1902,7 +1902,6 @@
   "import.probable_duplicates": "{count} probables duplicados omitidos (misma banda y modo, hasta 2 min)",
   "import.first_validation_error": "primer error de validación",
   "import.db_save_error": "Error al guardar importación en base de datos: {err}",
-  "import.done_toast": "{count} QSO importados",
   "file.read_error": "Error al leer archivo {path}: {err}",
   "file.write_error": "Error al escribir archivo {path}: {err}",
   "file.filter_adif": "Archivos ADIF (*.adi, *.adif)",
@@ -3131,5 +3130,18 @@
   "advice.part_heard_there": "Lo oyen a usted allí",
   "advice.part_model": "Modelo de propagación",
   "advice.part_twilight": "Crepúsculo o alba",
-  "advice.part_freshness": "Antigüedad del spot"
+  "advice.part_freshness": "Antigüedad del spot",
+  "sota.err_field": "Exportación SOTA detenida: el QSO con {call} tiene caracteres no permitidos en el indicativo o en la referencia de la cima («{value}»). Corrija la entrada y exporte de nuevo.",
+  "import.window_title": "Importación ADIF",
+  "import.progress_reading": "Registros leídos: {count} ({percent} %)",
+  "import.progress_storing": "Guardados {stored} de {total} QSO",
+  "import.stop": "Detener",
+  "import.stopping": "Deteniendo…",
+  "import.cancelled": "Importación detenida: se guardaron {stored} de {total} QSO de {source}. Al importar de nuevo se añade el resto.",
+  "import.failed_partly": "Importación detenida por un error de la base de datos: guardados {stored} de {total} QSO. {err}",
+  "import.into_journal": "libro: {journal}",
+  "import.already_running": "Ya hay una importación ADIF en curso. Espere a que termine o deténgala.",
+  "import.interrupted": "El cierre del programa interrumpió la importación de {source} al libro «{journal}». Se guardaron al menos {stored} de {total} QSO. Importe el archivo otra vez: los QSO guardados se omitirán como duplicados.",
+  "import.interrupted_ok": "Entendido",
+  "backup.restore_import_running": "Hay una importación ADIF en curso. Espere a que termine o deténgala y luego restaure la copia."
 }

@@ -1,96 +1,10 @@
 use super::SpLogApp;
 use crate::core::database::ExportStreamError;
-use crate::core::i18n::{Msg, key, tr};
+use crate::core::i18n::{Msg, key};
 use crate::core::qso::QsoRecord;
 use crate::gui::csv_export_dialog::{CsvExportRequest, CsvExportScope};
-use std::fmt::Write as _;
 
 impl SpLogApp {
-    pub fn import_adif_content(&mut self, content: &str, source_name: &str) {
-        let report = crate::core::adif::parse_adif_with_report(content);
-        let parsed = report.qsos;
-        let rejected = report.rejected;
-        let errors = report.errors;
-
-        let active_journal_id = self.active_journal.id.clone();
-        let options = crate::core::ingest::ImportOptions {
-            origin: crate::core::database::ChangeOrigin::Import,
-            journal_id: active_journal_id,
-            enrich: true,
-            keep_probable_duplicates: false,
-        };
-
-        match self.services.ingestor.import_batch(parsed, &options) {
-            Ok(import_report) => {
-                self.reload_qsos();
-                let inserted = import_report.inserted;
-                let mut msg = Msg::new(key::IMPORT_SUCCESS_SOURCE)
-                    .arg("count", inserted)
-                    .arg("source", source_name)
-                    .text(self.gui.appearance.language);
-                let mut details: Vec<String> = Vec::new();
-                if rejected > 0 {
-                    details.push(
-                        Msg::new(key::IMPORT_REJECTED_DAMAGED)
-                            .arg("count", rejected)
-                            .text(self.gui.appearance.language),
-                    );
-                }
-                if import_report.rejected_invalid > 0 {
-                    details.push(
-                        Msg::new(key::IMPORT_REJECTED_VALIDATION)
-                            .arg("count", import_report.rejected_invalid)
-                            .text(self.gui.appearance.language),
-                    );
-                }
-                if import_report.skipped_duplicates > 0 {
-                    details.push(
-                        Msg::new(key::IMPORT_SKIPPED_DUPLICATES)
-                            .arg("count", import_report.skipped_duplicates)
-                            .text(self.gui.appearance.language),
-                    );
-                }
-                if import_report.probable_duplicates > 0 {
-                    details.push(
-                        Msg::new(key::IMPORT_PROBABLE_DUPLICATES)
-                            .arg("count", import_report.probable_duplicates)
-                            .text(self.gui.appearance.language),
-                    );
-                }
-                if !details.is_empty() {
-                    let _ = write!(msg, " ({})", details.join(", "));
-                }
-                if let Some(first_error) = errors.first()
-                    && (rejected > 0 || !errors.is_empty())
-                {
-                    let _ = write!(msg, " | {first_error}");
-                }
-                if let Some(issue) = import_report.first_issue {
-                    let reason = issue.msg().text(self.gui.appearance.language);
-                    let first_err_prefix = tr(
-                        key::IMPORT_FIRST_VALIDATION_ERROR,
-                        self.gui.appearance.language,
-                    );
-                    let _ = write!(msg, " | {first_err_prefix}: {reason}");
-                }
-                self.gui.chrome.status_message = Some(msg);
-                self.gui.chrome.push_status_toast(
-                    crate::gui::state::ToastSeverity::Success,
-                    crate::core::i18n::Msg::new(crate::core::i18n::key::IMPORT_DONE_TOAST)
-                        .arg("count", inserted)
-                        .text(self.gui.appearance.language),
-                );
-            }
-            Err(e) => {
-                let err_text = Msg::new(key::IMPORT_DB_SAVE_ERROR)
-                    .arg("err", &e)
-                    .text(self.gui.appearance.language);
-                self.gui.chrome.status_message = Some(err_text.clone());
-                self.report_error(err_text);
-            }
-        }
-    }
-
     pub fn trigger_import_adif(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
             .add_filter(
@@ -106,20 +20,7 @@ impl SpLogApp {
             ))
             .pick_file()
         {
-            match std::fs::read(&path) {
-                Ok(bytes) => {
-                    let content = String::from_utf8_lossy(&bytes);
-                    self.import_adif_content(&content, &path.display().to_string());
-                }
-                Err(e) => {
-                    self.gui.chrome.status_message = Some(
-                        Msg::new(key::FILE_READ_ERROR)
-                            .arg("path", path.display().to_string())
-                            .arg("err", e.to_string())
-                            .text(self.gui.appearance.language),
-                    );
-                }
-            }
+            self.start_adif_import(crate::core::ingest::adif_file::AdifSource::File(path));
         }
     }
 

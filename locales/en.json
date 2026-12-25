@@ -1902,7 +1902,6 @@
   "import.probable_duplicates": "{count} probable duplicates skipped (same band and mode, within 2 min)",
   "import.first_validation_error": "first validation error",
   "import.db_save_error": "Database import save error: {err}",
-  "import.done_toast": "{count} QSOs imported",
   "file.read_error": "Failed to read file {path}: {err}",
   "file.write_error": "Failed to write file {path}: {err}",
   "file.filter_adif": "ADIF files (*.adi, *.adif)",
@@ -3131,5 +3130,18 @@
   "advice.part_heard_there": "You are heard near it",
   "advice.part_model": "Propagation model",
   "advice.part_twilight": "Dusk or dawn",
-  "advice.part_freshness": "Age of the spot"
+  "advice.part_freshness": "Age of the spot",
+  "sota.err_field": "SOTA export stopped: the QSO with {call} has characters that are not allowed in a callsign or summit reference (“{value}”). Correct the entry and export again.",
+  "import.window_title": "ADIF import",
+  "import.progress_reading": "Records read: {count} ({percent}%)",
+  "import.progress_storing": "Saved {stored} of {total} QSOs",
+  "import.stop": "Stop",
+  "import.stopping": "Stopping…",
+  "import.cancelled": "Import stopped: {stored} of {total} QSOs saved from {source}. Importing the file again adds the rest.",
+  "import.failed_partly": "Import stopped by a database error: {stored} of {total} QSOs saved. {err}",
+  "import.into_journal": "logbook: {journal}",
+  "import.already_running": "An ADIF import is already running. Wait for it to finish or stop it.",
+  "import.interrupted": "Closing the program interrupted the import of {source} into the logbook “{journal}”. At least {stored} of {total} QSOs were saved. Import the file again: the saved QSOs will be skipped as duplicates.",
+  "import.interrupted_ok": "Understood",
+  "backup.restore_import_running": "An ADIF import is running. Wait for it to finish or stop it, then restore the backup."
 }

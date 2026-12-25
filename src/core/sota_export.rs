@@ -8,8 +8,17 @@ use std::fmt::Write as _;
 
 #[derive(Debug)]
 pub enum SotaExportError {
-    InvalidDate { callsign: String },
-    InvalidTime { callsign: String },
+    InvalidDate {
+        callsign: String,
+    },
+    InvalidTime {
+        callsign: String,
+    },
+    /// Znak albo szczyt z niedozwolonym znakiem (`F-MED-22`); znaki sterujące zapisane jawnie.
+    InvalidField {
+        callsign: String,
+        value: String,
+    },
 }
 
 impl std::fmt::Display for SotaExportError {
@@ -17,6 +26,12 @@ impl std::fmt::Display for SotaExportError {
         match self {
             Self::InvalidDate { callsign } => write!(f, "Invalid date in QSO with {callsign}"),
             Self::InvalidTime { callsign } => write!(f, "Invalid time in QSO with {callsign}"),
+            Self::InvalidField { callsign, value } => {
+                write!(
+                    f,
+                    "Invalid characters in \"{value}\" in QSO with {callsign}"
+                )
+            }
         }
     }
 }
@@ -25,7 +40,14 @@ impl std::error::Error for SotaExportError {}
 
 impl SotaExportError {
     pub fn msg(&self) -> Msg {
-        Msg::new(key::SOTA_ERR_EXPORT).arg("err", self.to_string())
+        match self {
+            Self::InvalidField { callsign, value } => Msg::new(key::SOTA_ERR_FIELD)
+                .arg("call", callsign)
+                .arg("value", value),
+            Self::InvalidDate { .. } | Self::InvalidTime { .. } => {
+                Msg::new(key::SOTA_ERR_EXPORT).arg("err", self.to_string())
+            }
+        }
     }
 }
 
@@ -39,6 +61,9 @@ impl SotaExportError {
 /// domyślną kontekstu aktywacji — używana tylko wtedy, gdy rekord nie niesie
 /// własnej referencji. Dzięki temu log z wieloma szczytami i log S2S eksportują
 /// rzeczywistą referencję każdego rekordu, a nie jedną wartość dla całego pliku.
+///
+/// `F-MED-22`: V2 nie ma cytowania pól, więc uwagi, pasmo i emisja są czyszczone ze znaków, które
+/// zaczęłyby nowe pole albo wiersz, a znak lub szczyt z takim znakiem to błąd z nazwą QSO.
 pub fn export_sota_csv(
     qsos: &[QsoRecord],
     my_call: &str,
@@ -47,28 +72,26 @@ pub fn export_sota_csv(
     let mut out = String::new();
 
     for q in qsos {
-        let clean_my_call = my_call.trim().to_uppercase();
-        let clean_my_sota = q
+        let clean_my_call = reference(my_call, q)?;
+        let own_summit = q
             .my_sota_ref
             .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or(my_sota)
-            .trim()
-            .to_uppercase();
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(my_sota);
+        let clean_my_sota = reference(own_summit, q)?;
         let date_formatted =
             format_sota_date(&q.qso_date).map_err(|()| SotaExportError::InvalidDate {
-                callsign: q.callsign.clone(),
+                callsign: visible(&q.callsign),
             })?;
         let time_formatted =
             format_sota_time(&q.time_on).map_err(|()| SotaExportError::InvalidTime {
-                callsign: q.callsign.clone(),
+                callsign: visible(&q.callsign),
             })?;
-        let band_formatted = format_sota_band(&q.band);
-        let mode_formatted = q.mode.trim().to_uppercase();
-        let his_call = q.callsign.trim().to_uppercase();
-        let his_sota = q.sota_ref.as_deref().unwrap_or("").trim().to_uppercase();
-        let notes = q.comment.as_deref().unwrap_or("").trim().replace(',', ";");
+        let band_formatted = format_sota_band(&free_text(&q.band));
+        let mode_formatted = free_text(&q.mode).to_uppercase();
+        let his_call = reference(&q.callsign, q)?;
+        let his_sota = reference(q.sota_ref.as_deref().unwrap_or(""), q)?;
+        let notes = free_text(q.comment.as_deref().unwrap_or(""));
 
         let _ = writeln!(
             out,
@@ -77,6 +100,53 @@ pub fn export_sota_csv(
     }
 
     Ok(out)
+}
+
+/// Znak albo szczyt: litery i cyfry ASCII, `/` i `-`. Inny znak to błąd, a nie cicha zmiana.
+fn reference(value: &str, qso: &QsoRecord) -> Result<String, SotaExportError> {
+    let value = value.trim();
+    if value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-'))
+    {
+        Ok(value.to_ascii_uppercase())
+    } else {
+        Err(SotaExportError::InvalidField {
+            callsign: visible(&qso.callsign),
+            value: visible(value),
+        })
+    }
+}
+
+/// Tekst operatora: przecinek zmienia się w średnik, a ciąg pozostałych znaków łamiących wiersz
+/// w jedną spację.
+fn free_text(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut gap = false;
+    for c in value.chars() {
+        if c != ',' && breaks_the_row(c) {
+            gap = true;
+            continue;
+        }
+        if std::mem::take(&mut gap) && !out.ends_with(' ') && c != ' ' {
+            out.push(' ');
+        }
+        out.push(if c == ',' { ';' } else { c });
+    }
+    out.trim().to_string()
+}
+
+/// Wartość do komunikatu: znaki niewidoczne jako `\n`, `\u{2028}` itd.
+fn visible(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        if c != ',' && breaks_the_row(c) {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn format_sota_date(adif_date: &str) -> Result<String, ()> {
@@ -135,6 +205,11 @@ fn format_sota_band(band: &str) -> String {
             }
         }
     }
+}
+
+/// Znaki, które w pliku mogłyby zacząć nowe pole albo wiersz lub są niewidoczne.
+fn breaks_the_row(c: char) -> bool {
+    c.is_control() || matches!(c, ',' | '\u{2028}' | '\u{2029}')
 }
 
 pub struct SotaExporter;
@@ -227,5 +302,88 @@ mod tests {
         let lines: Vec<&str> = csv.lines().collect();
         assert!(lines[0].contains(",AA/BB-001,"));
         assert!(lines[1].contains(",EE/FF-002,"));
+    }
+
+    fn sota_qso(call: &str) -> QsoRecord {
+        let mut q = QsoRecord::new(call, "20m", "CW");
+        q.qso_date = "20260101".to_string();
+        q.time_on = "1200".to_string();
+        q
+    }
+
+    /// `F-MED-22`: nowa linia, tabulator i przecinek w uwagach nie tworzą pola ani wiersza.
+    #[test]
+    fn v160_4b_notes_never_add_a_field_or_a_row() {
+        let mut q = sota_qso("TSTREMOTE");
+        q.comment = Some("pierwsza\r\nV2,FAKE,\tdruga\u{2028}trzecia\u{85}".to_string());
+        let csv = export_sota_csv(&[q], "TSTLOCAL", "").expect("csv");
+        assert_eq!(csv.lines().count(), 1, "{csv:?}");
+        assert_eq!(csv.matches(',').count(), 9, "{csv:?}");
+        assert!(csv.contains("pierwsza V2;FAKE; druga trzecia"), "{csv:?}");
+    }
+
+    /// Znak i szczyt z niedozwolonym znakiem to błąd z nazwą QSO, a nie cicha zmiana.
+    #[test]
+    fn v160_4b_a_damaged_call_or_summit_names_the_qso() {
+        let mut call = sota_qso("TST,REMOTE");
+        let error = export_sota_csv(&[call.clone()], "TSTLOCAL", "").unwrap_err();
+        assert!(error.to_string().contains("TST,REMOTE"), "{error}");
+        call.callsign = "TSTREMOTE".to_string();
+        call.sota_ref = Some("SP/BZ-001\nV2".to_string());
+        let error = export_sota_csv(&[call.clone()], "TSTLOCAL", "").unwrap_err();
+        assert!(error.to_string().contains("TSTREMOTE"), "{error}");
+        assert!(!error.to_string().contains('\n'), "{error}");
+        call.sota_ref = None;
+        call.my_sota_ref = Some("SP BZ".to_string());
+        assert!(export_sota_csv(&[call.clone()], "TSTLOCAL", "").is_err());
+        call.my_sota_ref = None;
+        assert!(export_sota_csv(&[call.clone()], "TST;LOCAL", "").is_err());
+        assert!(export_sota_csv(&[call], "TSTLOCAL", "SP/BZ,001").is_err());
+    }
+
+    /// Losowe dane w każdym polu: błąd albo dokładnie jeden wiersz z 10 polami na QSO.
+    #[test]
+    fn v160_4b_random_fields_keep_ten_columns_and_one_row() {
+        const ALPHABET: &[char] = &[
+            'A', 'z', '0', '9', '/', '-', ' ', ',', ';', '"', '\'', '\r', '\n', '\t', '\0',
+            '\u{b}', '\u{c}', '\u{1b}', '\u{7f}', '\u{85}', '\u{2028}', '\u{2029}', 'ł', 'Ż',
+        ];
+        let mut seed = 0x4b_u64;
+        let mut next = move |limit: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % limit as u64) as usize
+        };
+        let mut exported = 0;
+        for _ in 0..20_000 {
+            let mut text = |max: usize| -> String {
+                let length = next(max + 1);
+                (0..length)
+                    .map(|_| ALPHABET[next(ALPHABET.len())])
+                    .collect()
+            };
+            let mut q = sota_qso("TSTREMOTE");
+            q.band = text(5);
+            q.mode = text(5);
+            q.comment = Some(text(30));
+            q.sota_ref = Some(text(1));
+            q.my_sota_ref = Some(text(1));
+            let Ok(csv) = export_sota_csv(&[q.clone(), q], "TSTLOCAL", "") else {
+                continue;
+            };
+            exported += 1;
+            assert!(csv.ends_with('\n'));
+            let rows: Vec<&str> = csv[..csv.len() - 1].split('\n').collect();
+            assert_eq!(rows.len(), 2, "{csv:?}");
+            for row in rows {
+                assert_eq!(row.split(',').count(), 10, "{csv:?}");
+                assert!(
+                    !row.chars().any(|c| c != ',' && breaks_the_row(c)),
+                    "{csv:?}"
+                );
+            }
+        }
+        assert!(exported > 5_000, "{exported}");
     }
 }

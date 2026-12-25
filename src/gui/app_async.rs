@@ -31,6 +31,7 @@ impl SpLogApp {
         self.poll_psk_sending();
         self.poll_calendar();
         self.poll_background_notices();
+        self.poll_adif_import();
         self.poll_backup_results();
         self.poll_cw_keyer();
         self.run_backup_schedule(std::time::Instant::now());

@@ -410,8 +410,8 @@ fn render_table(app: &mut SpLogApp, ui: &mut egui::Ui) {
 fn header(ui: &mut egui::Ui, view: &mut HeardView, column: HeardColumn, lang: Language) {
     let arrow = match (view.column == column, view.ascending) {
         (false, _) => "",
-        (true, true) => " ▲",
-        (true, false) => " ▼",
+        (true, true) => " ⏶",
+        (true, false) => " ⏷",
     };
     let text = format!("{}{arrow}", column_name(column, lang));
     let button = egui::Button::new(egui::RichText::new(text).strong()).frame(false);

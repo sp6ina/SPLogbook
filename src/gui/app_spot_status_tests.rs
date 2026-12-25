@@ -433,7 +433,7 @@ fn v160_the_reason_spells_out_country_band_mode_and_slot() {
             7_074.0,
             "FT8",
             &[
-                "◆ new mode",
+                "♦ new mode",
                 germany,
                 "Country: confirmed",
                 "Band 40m: confirmed",

@@ -127,7 +127,7 @@ impl SpotBadgeKind {
         match self {
             SpotBadgeKind::NewDxcc => " ⭐",
             SpotBadgeKind::NewBand => " ✨",
-            SpotBadgeKind::NewMode => " ◆",
+            SpotBadgeKind::NewMode => " ♦",
             SpotBadgeKind::NewSlot => " ◊",
             SpotBadgeKind::Worked => " ✓",
             SpotBadgeKind::Unconfirmed => " ○",

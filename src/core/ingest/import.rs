@@ -25,7 +25,7 @@ pub struct ImportOptions {
 }
 
 /// Raport z wykonania zbiorczego importu rekordów QSO (`QsoIngestor::import_batch`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ImportReport {
     pub inserted: usize,
     pub rejected_invalid: usize,
@@ -34,6 +34,27 @@ pub struct ImportReport {
     /// call, band and mode exists within the tolerance window.
     pub probable_duplicates: usize,
     pub first_issue: Option<QsoIssue>,
+}
+
+/// Tyle QSO zapisuje jedno zadanie pisarza w [`QsoIngestor::import_in_chunks`]; mniej niż
+/// `BATCH_DELTA_LIMIT`, więc widok i dyplomy dostają zmiany bez przebudowy całego dziennika.
+pub const IMPORT_CHUNK: usize = 1000;
+
+/// Jak skończył się import porcjami.
+#[derive(Debug)]
+pub enum ImportEnd {
+    Done,
+    Cancelled,
+    Failed(IngestError),
+}
+
+/// Wynik [`QsoIngestor::import_in_chunks`].
+#[derive(Debug)]
+pub struct ChunkedImport {
+    pub report: ImportReport,
+    /// Ile QSO miało zostać zapisanych (bez duplikatów i odrzuconych).
+    pub total: usize,
+    pub end: ImportEnd,
 }
 
 /// Same call, band and mode closer than this are treated as the same contact, which is what
@@ -130,6 +151,68 @@ impl QsoIngestor {
         Ok(self.finish_import(stored, counts))
     }
 
+    /// Jak [`Self::import_batch`], ale zapis idzie porcjami po [`IMPORT_CHUNK`], każda w osobnym
+    /// zadaniu pisarza (`F-MED-24`): zapis z formularza wchodzi między porcje, a delty zostają
+    /// rekordowe. `on_stored` po każdej porcji dostaje `(zapisane, wszystkie do zapisu)` — pierwszy
+    /// raz przed zapisem, z zerem — i zwraca `false`, gdy operator przerwał. Raport zawsze podaje
+    /// dokładną liczbę zapisanych QSO, także po błędzie.
+    pub fn import_in_chunks(
+        &self,
+        qsos: Vec<QsoRecord>,
+        options: &ImportOptions,
+        on_stored: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> ChunkedImport {
+        let journal = options.journal_id.clone();
+        let seen = self
+            .db
+            .read_blocking(move |db| db.existing_identities(&journal));
+        let seen = match seen {
+            Ok(seen) => seen,
+            Err(e) => {
+                return ChunkedImport {
+                    report: ImportCounts::default().report(0),
+                    total: 0,
+                    end: ImportEnd::Failed(IngestError::Storage(e)),
+                };
+            }
+        };
+        let (mut accepted, mut counts) = self.prepare_import(seen, qsos, options);
+        let total = accepted.len();
+        let origin = options.origin;
+        let mut inserted = 0;
+        let mut end = ImportEnd::Done;
+        while !accepted.is_empty() {
+            if !on_stored(inserted, total) {
+                end = ImportEnd::Cancelled;
+                break;
+            }
+            let rest = accepted.split_off(accepted.len().min(IMPORT_CHUNK));
+            let chunk = std::mem::replace(&mut accepted, rest);
+            match self
+                .db
+                .write_blocking(move |db| store_new(db, chunk, origin))
+            {
+                Ok((stored, raced)) => {
+                    inserted += stored.len();
+                    counts.skipped_duplicates += raced;
+                    self.learn_calls(&stored);
+                }
+                Err(e) => {
+                    end = ImportEnd::Failed(IngestError::Storage(e));
+                    break;
+                }
+            }
+        }
+        if matches!(end, ImportEnd::Done) && total > 0 {
+            on_stored(inserted, total);
+        }
+        ChunkedImport {
+            report: counts.report(inserted),
+            total,
+            end,
+        }
+    }
+
     /// Jak [`Self::import_batch`], dla kodu `async` (synchronizacja LAN): odczyt tożsamości i
     /// zapis partii czekają na wątki bazy (`DbHandle::read`/`write`) bez blokowania workera
     /// Tokio. Wynik i kolejność kroków są identyczne.
@@ -224,14 +307,16 @@ impl QsoIngestor {
         counts.skipped_duplicates += raced;
         // Dyplomy zmieniła już delta importu przy `COMMIT` (`AwardsSink`, `v1.5.0` #6); duża
         // partia (`JournalReset`) przebudowuje je odbiorca UI.
-        {
-            let mut scp = self.scp.lock().unwrap_or_else(PoisonError::into_inner);
-            for qso in &accepted {
-                scp.insert(&qso.callsign);
-            }
-        }
+        self.learn_calls(&accepted);
 
         counts.report(accepted.len())
+    }
+
+    fn learn_calls(&self, stored: &[QsoRecord]) {
+        let mut scp = self.scp.lock().unwrap_or_else(PoisonError::into_inner);
+        for qso in stored {
+            scp.insert(&qso.callsign);
+        }
     }
 }
 

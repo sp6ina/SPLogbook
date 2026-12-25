@@ -242,7 +242,7 @@ fn sort_header_btn(
     sort_asc: bool,
 ) -> (bool, bool) {
     let arrow = if sort_col == col_id {
-        if sort_asc { " ▲" } else { " ▼" }
+        if sort_asc { " ⏶" } else { " ⏷" }
     } else {
         ""
     };

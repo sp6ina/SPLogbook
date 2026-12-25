@@ -14,7 +14,10 @@ impl SpLogApp {
     /// Bez aktualnego SFI i Kp albo bez lokatora operatora lista jest pusta, a powód podaje
     /// [`Self::forecast_gap`].
     pub fn solar_band_outlooks(&mut self) -> Vec<BandOutlook> {
-        let now = jiff::Timestamp::now().as_second();
+        self.solar_band_outlooks_at(jiff::Timestamp::now().as_second())
+    }
+
+    pub(crate) fn solar_band_outlooks_at(&mut self, now: i64) -> Vec<BandOutlook> {
         let Ok(indices) = self.solar.weather.indices(now) else {
             return Vec::new();
         };

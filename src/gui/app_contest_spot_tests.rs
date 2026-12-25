@@ -707,7 +707,7 @@ fn v160_1c3_the_theme_window_edits_the_status_colours() {
     own.insert("new_dxcc".to_string(), [0x56, 0xB4, 0xE8]);
     let rejected = "new band: the contrast with the background is 1.1:1, at least 4.5:1 is needed. \
                     The theme colour is used instead.";
-    let similar = "Almost the same colour: ⭐ new country (ATNO) and ◆ new mode. Only the symbol \
+    let similar = "Almost the same colour: ⭐ new country (ATNO) and ♦ new mode. Only the symbol \
                    tells them apart.";
     assert_eq!(shown(&ctx, &mut app, theme_view, rejected), 1);
     assert_eq!(shown(&ctx, &mut app, theme_view, similar), 1);

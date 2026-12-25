@@ -126,6 +126,7 @@ pub struct AppRuntime {
     notice_tx: std::sync::mpsc::Sender<BackgroundNotice>,
     pub notice_rx: std::sync::mpsc::Receiver<BackgroundNotice>,
     pub backup: BackupRuntime,
+    pub adif_import: crate::gui::app::app_adif_import::AdifImportState,
     /// Działający serwer REST API (H-03): zatrzymywany po wyłączeniu i przed restartem.
     pub rest_api_server: Option<crate::api::server::RestApiServerHandle>,
     /// Sygnał z wątku bindowania REST API, że port nie został zajęty.
@@ -164,6 +165,7 @@ impl AppRuntime {
             notice_tx,
             notice_rx,
             backup: BackupRuntime::default(),
+            adif_import: crate::gui::app::app_adif_import::AdifImportState::default(),
             rest_api_server: None,
             rest_api_bind_failed: Arc::new(AtomicBool::new(false)),
             cat_runtime_slot: crate::cat::runtime::shared_runtime(
