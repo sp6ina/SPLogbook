@@ -359,6 +359,8 @@ impl SpLogApp {
                         ui.separator();
                     }
 
+                    crate::gui::upload_queue_view::status_item(self, ui);
+
                     // Globalny wskaźnik nadawania: tekst + kolor (nie tylko kolorem).
                     let (tx_label, tx_color) = if self.cat.ptt_active {
                         ("🔴 TX ON", palette.tx)

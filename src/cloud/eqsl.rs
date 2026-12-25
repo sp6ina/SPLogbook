@@ -23,6 +23,7 @@
 //! Dlatego ten moduł nigdy nie uznaje odpowiedzi za sukces bez jawnego dowodu
 //! (`Result:`), a nieznaną odpowiedź klasyfikuje jako niejednoznaczną.
 
+use crate::core::upload_outcome::SendOutcome;
 use reqwest::Client;
 
 /// Oficjalny endpoint procesora `ImportADIF` (dokumentacja eQSL).
@@ -38,6 +39,8 @@ pub const EQSL_INBOX_ENDPOINT: &str = "https://www.eqsl.cc/qslcard/DownloadInBox
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EqslSubmission {
     pub http_status: u16,
+    /// Kiedy serwis pozwala spróbować znowu (`Retry-After`, sekundy).
+    pub retry_after: Option<u64>,
     pub body: String,
 }
 
@@ -58,6 +61,8 @@ impl EqslSubmission {
 pub enum EqslSubmitError {
     /// Przekroczono limit czasu — wynik jest niejednoznaczny.
     Timeout,
+    /// Połączenie nie powstało: eQSL niczego nie dostał.
+    NotSent(String),
     /// Błąd połączenia/transportu.
     Transport(String),
 }
@@ -66,7 +71,9 @@ impl std::fmt::Display for EqslSubmitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Timeout => write!(f, "eQSL: przekroczono limit czasu połączenia"),
-            Self::Transport(detail) => write!(f, "eQSL: błąd połączenia: {detail}"),
+            Self::NotSent(detail) | Self::Transport(detail) => {
+                write!(f, "eQSL: błąd połączenia: {detail}")
+            }
         }
     }
 }
@@ -183,6 +190,22 @@ impl EqslClient {
         self
     }
 
+    /// Wysyła paczkę i klasyfikuje odpowiedź dla kolejki.
+    pub async fn send(&self, adif: &str, records: usize) -> SendOutcome {
+        match self.upload_adif(adif).await {
+            Ok(submission) => crate::cloud::classify::eqsl(
+                &crate::cloud::classify::Reply {
+                    status: submission.http_status,
+                    retry_after: submission.retry_after,
+                    body: Some(submission.body),
+                },
+                records,
+            ),
+            Err(EqslSubmitError::NotSent(detail)) => SendOutcome::NotSent(detail),
+            Err(error) => SendOutcome::Unknown(error.to_string()),
+        }
+    }
+
     /// Wysyła jeden pakiet ADIF do procesora eQSL.
     ///
     /// Świadomie **bez automatycznego ponawiania**: wynik niejednoznaczny
@@ -200,7 +223,9 @@ impl EqslClient {
             .send()
             .await
             .map_err(|e| {
-                if e.is_timeout() {
+                if e.is_connect() {
+                    EqslSubmitError::NotSent(crate::core::http::sanitize_network_error(&e))
+                } else if e.is_timeout() {
                     EqslSubmitError::Timeout
                 } else {
                     EqslSubmitError::Transport(crate::core::http::sanitize_network_error(&e))
@@ -208,6 +233,7 @@ impl EqslClient {
             })?;
 
         let http_status = response.status().as_u16();
+        let retry_after = crate::cloud::classify::retry_after_of(&response);
         if (300..400).contains(&http_status) {
             return Err(EqslSubmitError::Transport(format!(
                 "HTTP redirect {http_status} is not allowed for an upload"
@@ -226,6 +252,7 @@ impl EqslClient {
 
         Ok(EqslSubmission {
             http_status,
+            retry_after,
             body: redact_secret(&body, &self.password),
         })
     }

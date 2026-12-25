@@ -181,6 +181,7 @@ impl SpLogApp {
         // H-07: w trybie awaryjnym plik czeka na jawny zapis operatora; zmiany są w pamięci.
         if self.paths.config_auto_save_disabled {
             self.config = cfg;
+            self.apply_upload_settings();
             return;
         }
         if let Err(e) = cfg.save_to_file(&self.paths.config_file_path) {
@@ -192,6 +193,7 @@ impl SpLogApp {
         } else {
             self.paths.secret_store_id.clone_from(&cfg.secret_store_id);
             self.config = cfg;
+            self.apply_upload_settings();
             self.runtime.request_repaint();
         }
     }

@@ -269,65 +269,7 @@ impl SpLogApp {
                 });
         }
 
-        // 4. Kolejka uploadów chmurowych (enqueue_uploads)
-        if effects.enqueue_uploads {
-            let mut enqueued_any = false;
-            // Automatyczny przesył na żywo do Club Log — przez wspólną kolejkę wysyłki
-            if self.config.live_auto_upload_clublog
-                && !self.config.clublog_callsign.is_empty()
-                && !self.config.clublog_password.is_empty()
-            {
-                let adif_record = crate::core::adif::export_adif(
-                    std::slice::from_ref(qso),
-                    "SPLogbook",
-                    &self.config.station.callsign,
-                );
-                let now = crate::cloud::scheduler::now_unix();
-                let mut sched = self
-                    .services
-                    .upload_scheduler
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                sched.enqueue(
-                    crate::cloud::scheduler::UploadService::ClubLog,
-                    adif_record,
-                    now,
-                );
-                enqueued_any = true;
-            }
-
-            // Automatyczny przesył na żywo do logbooka QRZ.com — przez wspólną kolejkę wysyłki
-            if self.config.live_auto_upload_qrz && !self.config.qrz_api_key.is_empty() {
-                let adif_record = crate::core::adif::export_adif(
-                    std::slice::from_ref(qso),
-                    "SPLogbook",
-                    &self.config.station.callsign,
-                );
-                let now = crate::cloud::scheduler::now_unix();
-                let mut sched = self
-                    .services
-                    .upload_scheduler
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                sched.enqueue(
-                    crate::cloud::scheduler::UploadService::Qrz,
-                    adif_record,
-                    now,
-                );
-                enqueued_any = true;
-            }
-
-            // Zapis kolejki na dysk w tle, aby nie blokować wątku renderowania UI.
-            if enqueued_any {
-                let sched_arc = std::sync::Arc::clone(&self.services.upload_scheduler);
-                std::thread::spawn(move || {
-                    let sched = sched_arc
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    sched.save_to_disk();
-                });
-            }
-        }
+        // 4. Wysyłka do serwisów: pozycje kolejki zapisał `QsoIngestor` w transakcji QSO.
 
         // 5. PSK Reporter: tylko za zgodą operatora (psk_report)
         if effects.psk_report {

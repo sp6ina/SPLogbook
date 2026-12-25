@@ -25,6 +25,13 @@ fn sent_column(target: UploadTarget) -> Option<&'static str> {
     }
 }
 
+/// Warunek „nie wysłane” dla pozostałych usług (ADIF „QSO Upload Status”): `Y` wysłane, `M`
+/// zmienione po wysłaniu (ponawia tylko operator), `N` nie wysyłać.
+fn not_sent(target: UploadTarget) -> String {
+    let status = crate::core::upload_state::sent_field(target).status_sql();
+    format!("{status} NOT IN ('Y', 'M', 'N')")
+}
+
 /// Błąd zapisu dowodu akceptacji paczki.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BatchCommitError {
@@ -57,7 +64,8 @@ impl LogDatabase {
     ///   walidacji [`JournalId`], nie „wyborem globalnym”.
     /// * Dla LoTW/eQSL obowiązuje predykat `NOT IN ('Y','I')` zgodny ze
     ///   znaczeniem enumeracji ADIF `QSL Sent` (`Y` = „uploaded to, and accepted
-    ///   by, the online service”, `I` = „ignore or invalid”).
+    ///   by, the online service”, `I` = „ignore or invalid”), a dla pozostałych usług
+    ///   `NOT IN ('Y','M','N')` („QSO Upload Status”).
     /// * Brak `LIMIT` — kompletny zbiór jest materializowany, a podział na
     ///   paczki wykonuje [`crate::core::upload_plan::UploadPlan`].
     pub fn select_upload_candidates_for_journal(
@@ -73,7 +81,8 @@ impl LogDatabase {
             ),
             None => format!(
                 "SELECT id, qso_date, time_on FROM qso_records \
-                 WHERE journal_id = ?1 ORDER BY {ORDER_CHRONO_ASC}"
+                 WHERE journal_id = ?1 AND {} ORDER BY {ORDER_CHRONO_ASC}",
+                not_sent(target)
             ),
         };
 
@@ -273,7 +282,10 @@ impl LogDatabase {
                 |row| row.get(0),
             )?,
             None => self.conn.query_row(
-                "SELECT COUNT(*) FROM qso_records WHERE journal_id = ?1",
+                &format!(
+                    "SELECT COUNT(*) FROM qso_records WHERE journal_id = ?1 AND {}",
+                    not_sent(target)
+                ),
                 [journal_id.as_str()],
                 |row| row.get(0),
             )?,

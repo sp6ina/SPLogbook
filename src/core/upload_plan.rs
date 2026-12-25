@@ -50,9 +50,9 @@ pub const CLUBLOG_BATCH_SIZE: usize = 5000;
 /// częściowa akceptacja nie może zniknąć bez raportu.
 pub const QRZ_BATCH_SIZE: usize = 1;
 
-/// Rozmiar porcji dla usług wysyłających pojedyncze QSO (HamQTH, Cloudlog,
-/// HRDLog): ogranicza liczbę rekordów pobieranych z bazy naraz, nie zakres.
-pub const PER_QSO_CHUNK_SIZE: usize = 100;
+/// Usługi, które przyjmują jedno QSO w żądaniu (HamQTH, Cloudlog, HRDLog): paczka to jedno QSO,
+/// więc wynik i znacznik wysłania dotyczą dokładnie jego.
+pub const PER_QSO_BATCH_SIZE: usize = 1;
 
 /// Usługa docelowa planu uploadu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -67,6 +67,23 @@ pub enum UploadTarget {
 }
 
 impl UploadTarget {
+    /// Wszystkie serwisy, w kolejności pokazywanej w oknie.
+    pub const ALL: [Self; 7] = [
+        Self::Lotw,
+        Self::Eqsl,
+        Self::ClubLog,
+        Self::Qrz,
+        Self::HamQth,
+        Self::Cloudlog,
+        Self::HrdLog,
+    ];
+
+    /// Serwis o identyfikatorze [`Self::as_str`].
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|target| target.as_str() == id)
+    }
+
     /// Stabilny identyfikator tekstowy używany w `plan_id` (nigdy nie tłumaczony).
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -100,12 +117,12 @@ impl UploadTarget {
             Self::Eqsl => EQSL_BATCH_SIZE,
             Self::ClubLog => CLUBLOG_BATCH_SIZE,
             Self::Qrz => QRZ_BATCH_SIZE,
-            Self::HamQth | Self::Cloudlog | Self::HrdLog => PER_QSO_CHUNK_SIZE,
+            Self::HamQth | Self::Cloudlog | Self::HrdLog => PER_QSO_BATCH_SIZE,
         }
     }
 
-    /// Czy usługa ma kolumnę statusu wysyłki, której wolno użyć jako predykatu
-    /// kwalifikowalności (`LOTW_QSL_SENT` / `EQSL_QSL_SENT`).
+    /// Czy usługa ma kolumny stanu i daty wysłania (`LOTW_QSL_SENT` / `EQSL_QSL_SENT`). Znacznik
+    /// wysłania ma każda usługa: [`crate::core::upload_state::sent_field`].
     pub const fn has_sent_status(self) -> bool {
         matches!(self, Self::Lotw | Self::Eqsl)
     }

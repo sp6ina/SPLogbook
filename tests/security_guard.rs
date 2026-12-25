@@ -879,7 +879,7 @@ fn journal_switch_stores_station_data_first() {
 
 #[test]
 fn configuration_debug_never_leaks_secrets() {
-    use splogbook::cloud::scheduler::UploadCredentials;
+    use splogbook::cloud::upload_worker::UploadCredentials;
     use splogbook::core::station::AppConfig;
     use splogbook::sync::service::{SyncConfig, SyncRole};
 
@@ -912,6 +912,10 @@ fn configuration_debug_never_leaks_secrets() {
         qrz_api_key: "TEST_SECRET_GUARD_14".into(),
         eqsl_username: "SP6INA".into(),
         eqsl_password: "TEST_SECRET_GUARD_15".into(),
+        cloudlog_api_key: "TEST_SECRET_GUARD_17".into(),
+        hamqth_password: "TEST_SECRET_GUARD_18".into(),
+        hrdlog_upload_code: "TEST_SECRET_GUARD_19".into(),
+        ..UploadCredentials::default()
     };
     let debug_creds = format!("{creds:?}");
     assert!(!debug_creds.contains("TEST_SECRET_GUARD"));
@@ -10724,23 +10728,52 @@ fn p1_f20_upload_selection_is_journal_scoped_guard() {
         );
     }
 
-    // The orchestrator must use the central model, never a bare selector.
-    for required in [
-        "UploadPlan",
-        "run_plan",
-        "JournalId::new",
-        "select_upload_candidates_for_journal",
-        "commit_batch_acceptance",
+    // The orchestrator only fills the shared queue; the queue uses the central model, never a
+    // bare selector. The payload is built in one place, just before sending.
+    let queue = p1_f20_read("src/core/database/upload_queue.rs");
+    let worker = p1_f20_read("src/cloud/upload_worker.rs");
+    for (path, source, required) in [
+        (
+            "src/gui/online_sync_upload.rs",
+            &orchestration,
+            &["JournalId::new", "enqueue_unsent("][..],
+        ),
+        (
+            "src/core/database/upload_queue.rs",
+            &queue,
+            &[
+                "UploadPlan::restore(",
+                "JournalId::new",
+                "select_upload_candidates_for_journal",
+                "commit_batch_acceptance",
+            ][..],
+        ),
+        (
+            "src/cloud/upload_worker.rs",
+            &worker,
+            &["take_upload_attempt(", "finish_upload_attempt("][..],
+        ),
     ] {
+        for required in required {
+            assert!(
+                source.contains(required),
+                "F-20: {path} must use `{required}`"
+            );
+        }
         assert!(
-            orchestration.contains(required),
-            "F-20: src/gui/online_sync_upload.rs must use `{required}`"
+            !source.contains("get_recent_qsos"),
+            "F-20: {path} must not use a recent-QSO selector"
         );
     }
-    assert!(
-        !orchestration.contains("get_recent_qsos"),
-        "F-20: the orchestrator must not use a recent-QSO selector"
-    );
+    for (path, source) in [
+        ("src/gui/online_sync_upload.rs", &orchestration),
+        ("src/core/database/upload_queue.rs", &queue),
+    ] {
+        assert!(
+            !source.contains("export_adif("),
+            "F-20: {path} must not build the payload"
+        );
+    }
 
     // Every selection statement is journal scoped and none of them truncates.
     assert!(
@@ -11396,44 +11429,65 @@ fn p1_f20r_persistent_checkpoint_schema_guard() {
 
 #[test]
 fn p1_f20r_orchestration_is_checkpoint_driven_guard() {
-    let orchestration = p1_f20r_code(&p1_f20_read("src/gui/online_sync_upload.rs"));
+    // `v1.6.0` #4: one queue for every service; its checkpoints live next to the queue rows.
+    let orchestration = p1_f20r_code(&p1_f20_read("src/core/database/upload_queue.rs"));
     for required in [
         "open_or_create_upload_checkpoint",
         "prepare_upload_batch",
         "start_upload_batch",
         "record_upload_batch_outcome",
         "commit_batch_acceptance_with_dates",
-        "recovery_action",
-        "RecoveryAction::NeverResend",
-        "RecoveryAction::ManualReconciliation",
-        "RecoveryAction::CommitLocalOnly",
-        "RecoveryAction::FailClosedUnknown",
+        "ErrorClass::InterruptedInFlight",
+        "SendOutcome::Unknown(REASON_INTERRUPTED",
     ] {
         assert!(
             orchestration.contains(required),
             "F-20R: the upload orchestrator must use `{required}`"
         );
     }
-    // Checkpoint powstaje przed uruchomieniem transportu.
-    let spawn = orchestration
-        .find("tokio::spawn")
-        .expect("orchestrator spawns a task");
-    let checkpoint = orchestration
-        .find("open_checkpoint(app, &plan)")
-        .expect("checkpoint is opened");
+    // Każdy stan paczki po przerwaniu ma jawny los.
+    let model = p1_f20r_code(&p1_f20_read("src/core/upload_checkpoint.rs"));
+    for required in [
+        "RecoveryAction::NeverResend",
+        "RecoveryAction::ManualReconciliation",
+        "RecoveryAction::CommitLocalOnly",
+        "RecoveryAction::FailClosedUnknown",
+    ] {
+        assert!(model.contains(required), "F-20R: `{required}`");
+    }
+    // Checkpoint powstaje przed uruchomieniem transportu, a wysyła tylko jedno miejsce.
+    let worker = p1_f20r_code(&p1_f20_read("src/cloud/upload_worker.rs"));
+    let step = worker.split("async fn step(").nth(1).expect("step");
+    let checkpoint = step.find("take_upload_attempt(").expect("checkpoint");
+    let sent = step.find("send(&attempt").expect("transport");
+    let saved = step.find("self.save(").expect("result");
     assert!(
-        checkpoint < spawn,
-        "F-20R: the durable checkpoint must be written before the upload task starts"
+        checkpoint < sent && sent < saved,
+        "F-20R: checkpoint, then transport, then the result"
     );
+    assert_eq!(p1_f20_count(&worker, "send(&attempt"), 1);
     // Recovery jest wywoływane przy starcie aplikacji.
     let app = p1_f20r_code(&p1_f20_read("src/gui/app.rs"));
     assert!(
         app.contains("recover_upload_checkpoints"),
         "F-20R: startup must run the checkpoint recovery"
     );
+    let recovered = app
+        .find("recover_upload_checkpoints_after_restart")
+        .expect("F-20R: startup recovery must be wired into the GUI bootstrap");
+    let started = app.find("start_uploads(").expect("uploads start");
     assert!(
-        app.contains("recover_upload_checkpoints_after_restart"),
-        "F-20R: startup recovery must be wired into the GUI bootstrap"
+        recovered < started,
+        "F-20R: nothing is sent before the recovery"
+    );
+    let gui = p1_f20r_code(&p1_f20_read("src/gui/online_sync_upload.rs"));
+    let recovery = gui
+        .split("fn recover_upload_checkpoints_after_restart(")
+        .nth(1)
+        .expect("recovery");
+    assert!(
+        recovery.contains("recover_queue(") && recovery.contains("recover_upload_checkpoints("),
+        "F-20R: startup recovers the queue and the older plans"
     );
 }
 
@@ -11507,18 +11561,39 @@ fn p1_f20r_unknown_not_retried_and_completed_not_resent_guard() {
         "F-20R: ambiguous states must require manual reconciliation"
     );
     // Ścieżka uploadu nie może zawierać automatycznego ponawiania.
-    let orchestration = p1_f20r_code(&p1_f20_read("src/gui/online_sync_upload.rs"));
-    for forbidden in [
-        "retry_async",
-        "retry_failed",
-        ".retry(",
-        "tokio::time::sleep",
+    for (path, forbidden) in [
+        (
+            "src/gui/online_sync_upload.rs",
+            &[
+                "retry_async",
+                "retry_failed",
+                ".retry(",
+                "tokio::time::sleep",
+            ][..],
+        ),
+        (
+            "src/core/database/upload_queue.rs",
+            &["retry_async", "retry_failed", ".retry(", "tokio::"][..],
+        ),
+        (
+            "src/cloud/upload_worker.rs",
+            &["retry_async", "retry_failed", ".retry("][..],
+        ),
     ] {
-        assert!(
-            !orchestration.contains(forbidden),
-            "F-20R: the upload path must not contain `{forbidden}`"
-        );
+        let code = p1_f20r_code(&p1_f20_read(path));
+        for forbidden in forbidden {
+            assert!(
+                !code.contains(forbidden),
+                "F-20R: {path} must not contain `{forbidden}`"
+            );
+        }
     }
+    // Los QSO rozstrzyga jedna tabela decyzji: nieznany wynik wraca sam wyłącznie tam, gdzie
+    // serwis rozpoznaje duplikaty.
+    let decide = p1_f20r_code(&p1_f20_read("src/core/upload_outcome.rs"));
+    assert!(decide.contains("detects_duplicates(target)"));
+    let queue = p1_f20r_code(&p1_f20_read("src/core/database/upload_queue.rs"));
+    assert_eq!(p1_f20_count(&queue, "match decide("), 1);
     // `run_plan` wywołuje transport dokładnie raz na paczkę (kontrakt F-20).
     let plan = p1_f20r_code(&p1_f20_read("src/core/upload_plan.rs"));
     assert!(

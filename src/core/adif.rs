@@ -816,6 +816,9 @@ impl AdifEngine {
         if let Some(q) = fields.remove("EQSL_QSL_RCVD") {
             qso.eqsl_qsl_rcvd = normalize_received_status(&q);
         }
+        // ADIF 3.1.8 „QSO Upload Status”: `Y` wysłane, `N` nie wysyłać, `M` zmienione po wysłaniu.
+        qso.clublog_upload_status = fields.remove("CLUBLOG_QSO_UPLOAD_STATUS");
+        qso.qrzcom_upload_status = fields.remove("QRZCOM_QSO_UPLOAD_STATUS");
         // H-15: `QSLRDATE` is the paper QSL date and is never copied into the eQSL date here;
         // only the eQSL inbox path (`mark_eqsl_confirmed_batch_report`) may fall back to it.
         qso.eqsl_qslrdate = fields
@@ -1133,6 +1136,8 @@ impl AdifEngine {
             ("WWFF_REF", &q.wwff_ref),
             ("MY_WWFF_REF", &q.my_wwff_ref),
             ("EMAIL", &q.email),
+            ("CLUBLOG_QSO_UPLOAD_STATUS", &q.clublog_upload_status),
+            ("QRZCOM_QSO_UPLOAD_STATUS", &q.qrzcom_upload_status),
         ] {
             if let Some(v) = value {
                 f.push((tag, v.clone()));

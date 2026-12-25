@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::cloud::scheduler::UploadScheduler;
+use crate::cloud::upload_worker::UploadHub;
 use crate::core::awards::AwardsEngine;
 use crate::core::callbook::LocalCallbook;
 use crate::core::database::{DbHandle, LogDatabase};
@@ -26,7 +26,8 @@ pub struct AppServices {
     pub scp_engine: Arc<Mutex<ScpEngine>>,
     pub awards_engine: Arc<Mutex<AwardsEngine>>,
     pub local_callbook: Arc<LocalCallbook>,
-    pub upload_scheduler: Arc<Mutex<UploadScheduler>>,
+    /// Kolejka wysyłki do serwisów (`v1.6.0` #4, `4B`).
+    pub uploads: UploadHub,
     pub event_bus: EventBus,
     /// Plugin scripts run on their own worker thread (STAGE-V141 #3).
     pub plugin_engine: PluginHost,
@@ -48,7 +49,7 @@ impl AppServices {
         scp_engine: Arc<Mutex<ScpEngine>>,
         awards_engine: Arc<Mutex<AwardsEngine>>,
         local_callbook: Arc<LocalCallbook>,
-        upload_scheduler: Arc<Mutex<UploadScheduler>>,
+        uploads: UploadHub,
         event_bus: EventBus,
         plugin_engine: PluginHost,
         ingestor: QsoIngestor,
@@ -60,7 +61,7 @@ impl AppServices {
             scp_engine,
             awards_engine,
             local_callbook,
-            upload_scheduler,
+            uploads,
             event_bus,
             plugin_engine,
             ingestor,
@@ -79,7 +80,10 @@ mod tests {
         let scp_engine = Arc::new(Mutex::new(ScpEngine::new()));
         let awards_engine = Arc::new(Mutex::new(AwardsEngine::new()));
         let local_callbook = Arc::new(LocalCallbook::new());
-        let upload_scheduler = Arc::new(Mutex::new(UploadScheduler::new()));
+        let (uploads, _events) = UploadHub::new(
+            db.clone(),
+            crate::cloud::upload_worker::UploadCredentials::default(),
+        );
         let event_bus = EventBus::default();
         let plugin_engine = PluginHost::new();
         let ingestor = QsoIngestor::new(
@@ -96,7 +100,7 @@ mod tests {
             scp_engine,
             awards_engine,
             local_callbook,
-            upload_scheduler,
+            uploads,
             event_bus,
             plugin_engine,
             ingestor,

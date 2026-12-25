@@ -221,11 +221,21 @@ impl SpLogApp {
             event_bus.clone(),
         );
 
+        let (uploads, upload_events) = crate::cloud::upload_worker::UploadHub::new(
+            db.clone(),
+            crate::cloud::upload_worker::UploadCredentials::from_config(&init.config),
+        );
+        let hub = uploads.clone();
+        qso_ingestor
+            .live_uploads()
+            .on_enqueued(move |target| hub.wake(target));
+
         let gui = Self::gui_state_from_config(&init.config);
         let lang = gui.appearance.language;
 
         let views = crate::gui::state::ViewsState::from_config(&init.config);
-        let online = crate::gui::state::OnlineSyncUiState::new();
+        let mut online = crate::gui::state::OnlineSyncUiState::new();
+        online.upload_events = Some(upload_events);
         let paths = crate::gui::state::AppPaths::new(
             init.config_file_path,
             init.active_db_path,
@@ -237,9 +247,7 @@ impl SpLogApp {
             deps.scp_engine,
             awards_engine,
             local_callbook,
-            Arc::new(Mutex::new(
-                crate::cloud::scheduler::UploadScheduler::load_from_disk(),
-            )),
+            uploads,
             event_bus,
             crate::plugins::worker::PluginHost::new(),
             qso_ingestor,
@@ -331,6 +339,8 @@ impl SpLogApp {
                 app.gui.appearance.language,
             );
 
+        app.apply_upload_settings();
+
         // O10 („okno najpierw”): dziennik, SCP i dyplomy ładuje worker `log-load` w tle;
         // `build` niczego z nich nie czyta, więc pierwsza klatka nie czeka na dziennik.
         app.request_log_load(crate::core::log_index::loader::steps::ALL);
@@ -365,6 +375,7 @@ impl SpLogApp {
 
     pub fn start_background(&mut self) {
         self.start_wsjtx_link();
+        self.start_uploads();
         if let Some(data_dir) = self.paths.active_db_path.parent() {
             self.feeds = crate::gui::state::FeedsState::online(&data_dir.join("online_data"));
         }

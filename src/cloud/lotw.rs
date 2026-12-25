@@ -321,6 +321,19 @@ fn excerpt(bytes: &[u8]) -> String {
     out
 }
 
+/// Podpisuje i wysyła paczkę, a wynik klasyfikuje dla kolejki. Błąd przed uruchomieniem TQSL
+/// (brak programu, plik tymczasowy) wstrzymuje serwis: ponawianie nic nie zmieni.
+pub async fn send(
+    tqsl_path: &str,
+    station_location: &str,
+    adif: &str,
+) -> crate::core::upload_outcome::SendOutcome {
+    match run_tqsl_async(tqsl_path, station_location, adif).await {
+        Ok(run) => crate::cloud::classify::lotw(&run),
+        Err(error) => crate::core::upload_outcome::SendOutcome::Suspend(error.to_string()),
+    }
+}
+
 /// Asynchronicznie podpisuje i wysyła jeden pakiet ADIF przez TQSL.
 ///
 /// Parametry wywołania TQSL są zgodne z oficjalnym kontraktem CLI:

@@ -251,7 +251,7 @@ impl LogDatabase {
         }
 
         let batches = plan.batches();
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
         {
             tx.execute(
                 "INSERT INTO upload_plans (
@@ -622,7 +622,7 @@ impl LogDatabase {
         ordinal: usize,
         now: u64,
     ) -> Result<BatchCheckpoint, CheckpointError> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
         let affected = tx.execute(
             "UPDATE upload_batches
              SET state = ?3, started_at = ?4, updated_at = ?4
@@ -667,7 +667,7 @@ impl LogDatabase {
         now: u64,
         evidence_digest: Option<&str>,
     ) -> Result<BatchCheckpoint, CheckpointError> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
         let affected = tx.execute(
             "UPDATE upload_batches
              SET state = ?4, updated_at = ?5,
@@ -762,7 +762,7 @@ impl LogDatabase {
         );
         let accepted_at = matches!(snapshot.state, BatchState::Accepted).then_some(now as i64);
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
         let affected = tx.execute(
             "UPDATE upload_batches
              SET state = ?3, accepted_at = ?4, accepted_count = ?5, rejected_count = ?6,
@@ -863,7 +863,7 @@ impl LogDatabase {
             });
         };
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
 
         // 4. Zapis statusu i daty. `COALESCE` chroni pierwotną, potwierdzoną
         //    datę przed nadpisaniem przez późniejszą próbę.
@@ -954,7 +954,7 @@ impl LogDatabase {
         error_class: ErrorClass,
         now: u64,
     ) -> Result<BatchCheckpoint, CheckpointError> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
         let affected = tx.execute(
             "UPDATE upload_batches
              SET state = ?3, error_class = ?4, retry_eligible = 0, updated_at = ?5
@@ -988,7 +988,7 @@ impl LogDatabase {
         plan_id: &str,
         now: u64,
     ) -> Result<PlanCheckpoint, CheckpointError> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
         tx.execute(
             "UPDATE upload_batches
              SET state = ?2, error_class = ?3, retry_eligible = 0, updated_at = ?4
@@ -1040,7 +1040,7 @@ impl LogDatabase {
         plan_id: &str,
         now: u64,
     ) -> Result<PlanCheckpoint, CheckpointError> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.write_tx()?;
         Self::recompute_plan_state_within(&tx, plan_id, now, false)?;
         tx.commit()?;
         self.load_upload_plan(plan_id)?
@@ -1103,6 +1103,8 @@ impl LogDatabase {
     /// * `Completed` ⇒ nigdy nie wysyłane ponownie,
     /// * stan planu jest przeliczany z paczek.
     ///
+    /// Próby wspólnej kolejki (`q-…`) rozlicza [`Self::recover_upload_queue`].
+    ///
     /// Funkcja nigdy nie wywołuje transportu i nigdy nie ustawia daty
     /// wysłania na „teraz”.
     pub fn recover_upload_checkpoints(
@@ -1111,11 +1113,11 @@ impl LogDatabase {
     ) -> Result<Vec<PlanRecoveryReport>, CheckpointError> {
         // 1. Stany przerwane w locie → Unknown / RecoveryRequired.
         {
-            let tx = self.conn.unchecked_transaction()?;
+            let tx = self.write_tx()?;
             tx.execute(
                 "UPDATE upload_batches
                  SET state = ?1, error_class = ?2, retry_eligible = 0, updated_at = ?3
-                 WHERE state = ?4",
+                 WHERE state = ?4 AND plan_id NOT GLOB 'q-*'",
                 params![
                     BatchState::Unknown.as_str(),
                     ErrorClass::InterruptedInFlight.as_str(),
@@ -1169,9 +1171,10 @@ impl LogDatabase {
 
         // 3. Przelicz stan każdego planu i zbuduj raport.
         let plan_ids: Vec<String> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT plan_id FROM upload_plans ORDER BY created_at ASC, plan_id ASC")?;
+            let mut stmt = self.conn.prepare(
+                "SELECT plan_id FROM upload_plans WHERE plan_id NOT GLOB 'q-*' \
+                     ORDER BY created_at ASC, plan_id ASC",
+            )?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             let mut collected = Vec::new();
             for row in rows {
@@ -1186,7 +1189,7 @@ impl LogDatabase {
                 continue;
             };
             let batches = self.load_upload_batches(&plan_id)?;
-            let tx = self.conn.unchecked_transaction()?;
+            let tx = self.write_tx()?;
             Self::recompute_plan_state_within(&tx, &plan_id, now, false)?;
             tx.commit()?;
             let after =
@@ -1253,6 +1256,7 @@ impl LogDatabase {
     pub fn interrupted_upload_plans(&self) -> Result<Vec<InterruptedUploadPlan>, CheckpointError> {
         let mut stmt = self.conn.prepare(
             "SELECT plan_id FROM upload_plans WHERE state IN (?1, ?2, ?3)
+             AND plan_id NOT GLOB 'q-*'
              ORDER BY created_at ASC, plan_id ASC",
         )?;
         let rows = stmt.query_map(

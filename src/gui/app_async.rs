@@ -24,7 +24,7 @@ impl SpLogApp {
         // Odbieranie wyników asynchronicznych operacji
         self.poll_wspr_results();
         self.sync_cluster_spots_api();
-        self.poll_upload_scheduler();
+        self.poll_upload_events();
         self.refresh_satellite_tracking();
         self.poll_space_weather();
         self.poll_hearing();
@@ -703,6 +703,12 @@ impl SpLogApp {
                 }
                 crate::gui::state::online_sync::SyncEffect::InvalidateRows(ids) => {
                     self.log.pages.invalidate(&ids);
+                }
+                crate::gui::state::online_sync::SyncEffect::AskFirstUpload(question) => {
+                    self.online.first_upload = Some(question);
+                }
+                crate::gui::state::online_sync::SyncEffect::QueueListed(list) => {
+                    self.online.queue_list = list;
                 }
             }
         }

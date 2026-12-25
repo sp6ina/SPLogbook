@@ -307,6 +307,20 @@ pub(crate) mod audit {
             self.nodes.get(&target).map(|node| self.name_of(node))
         }
 
+        /// Węzły o podanej nazwie albo treści.
+        fn called<'a>(&'a self, text: &'a str) -> impl Iterator<Item = &'a Node> {
+            let nodes = self.order.iter().filter_map(|id| self.nodes.get(id));
+            nodes.filter(move |node| self.name_of(node) == text || node.value() == Some(text))
+        }
+
+        pub(crate) fn has_label(&self, text: &str) -> bool {
+            self.called(text).next().is_some()
+        }
+
+        pub(crate) fn is_disabled(&self, text: &str) -> bool {
+            self.called(text).any(Node::is_disabled)
+        }
+
         /// Liczba kontrolek (ról interaktywnych) w drzewie.
         pub(crate) fn control_count(&self) -> usize {
             self.nodes

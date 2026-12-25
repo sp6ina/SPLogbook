@@ -2,41 +2,9 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 // Klient Cloudlog API (Cloudlog REST API JSON)
 
-use crate::core::adif::export_adif;
-use crate::core::i18n::{Msg, key};
-use crate::core::qso::QsoRecord;
+use crate::cloud::classify;
+use crate::core::upload_outcome::{REASON_HTTPS, SendOutcome};
 use serde_json::json;
-
-#[derive(Debug)]
-pub enum CloudlogError {
-    NotConfigured,
-    Http(String),
-    Server { status: u16, body: String },
-}
-
-impl std::fmt::Display for CloudlogError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotConfigured => write!(f, "Cloudlog server URL or API key is not configured"),
-            Self::Http(detail) => write!(f, "HTTP error: {detail}"),
-            Self::Server { status, body } => write!(f, "Cloudlog server error [{status}]: {body}"),
-        }
-    }
-}
-
-impl std::error::Error for CloudlogError {}
-
-impl CloudlogError {
-    pub fn msg(&self) -> Msg {
-        match self {
-            Self::NotConfigured => Msg::new(key::CLOUDLOG_ERR_NOT_CONFIGURED),
-            Self::Http(detail) => Msg::new(key::CLOUDLOG_ERR_HTTP).arg("detail", detail),
-            Self::Server { status, body } => Msg::new(key::CLOUDLOG_ERR_SERVER)
-                .arg("status", *status)
-                .arg("body", body),
-        }
-    }
-}
 
 /// Czy klucz API wolno wysłać pod ten adres (`10B.1h`, `F-MED-21`): `https://` zawsze, a
 /// `http://` tylko w sieci lokalnej — adres pętli zwrotnej, prywatny (RFC 1918, ULA),
@@ -88,53 +56,27 @@ impl CloudlogClient {
         }
     }
 
-    /// Wysyła łączność do Cloudlog przez oficjalne REST API
-    pub async fn upload_qso(&self, qso: &QsoRecord) -> Result<String, CloudlogError> {
-        if self.server_url.is_empty() || self.api_key.is_empty() {
-            return Err(CloudlogError::NotConfigured);
-        }
+    /// Wysyła `records` QSO jednym żądaniem, bez ponawiania i bez przekierowań. Klucz API jest w
+    /// treści JSON, więc `http://` jest dozwolone tylko w sieci lokalnej.
+    pub async fn send(&self, adif: &str, records: usize) -> SendOutcome {
         if !cleartext_allowed(&self.server_url) {
-            return Err(CloudlogError::Http(
-                "Cloudlog: serwer w internecie wymaga adresu https:// (klucz API)".to_string(),
-            ));
+            return SendOutcome::Suspend(REASON_HTTPS.to_string());
         }
-
-        let station_call = if self.station_id.trim().is_empty() {
-            "SPLogbook"
-        } else {
-            self.station_id.trim()
+        let profile = match self.station_id.trim() {
+            "" => "1",
+            profile => profile,
         };
-        let adif_record = export_adif(std::slice::from_ref(qso), "SPLogbook", station_call);
-        let endpoint = format!("{}/index.php/api/qso", self.server_url);
-
-        let payload = json!({
-            "key": self.api_key,
-            "station_profile_id": self.station_id,
-            "type": "adif",
-            "string": adif_record
-        });
-
-        // Klucz API jest wysyłany w JSON: bez przekierowań i bez ponawiania POST.
-        let resp = crate::core::http::http_client_no_redirect(30)
-            .post(&endpoint)
-            .header("Content-Type", "application/json")
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| CloudlogError::Http(crate::core::http::sanitize_network_error(&e)))?;
-
-        let status = resp.status();
-        let body = crate::core::http::read_text_capped(resp, crate::core::http::API_RESPONSE_LIMIT)
-            .await
-            .unwrap_or_else(|_| "Brak treści odpowiedzi".to_string());
-
-        if status.is_success() {
-            Ok(format!("Pomyślnie przesłano do Cloudlog: {body}"))
-        } else {
-            Err(CloudlogError::Server {
-                status: status.as_u16(),
-                body,
-            })
+        let request = crate::core::http::http_client_no_redirect(30)
+            .post(format!("{}/index.php/api/qso", self.server_url))
+            .json(&json!({
+                "key": self.api_key,
+                "station_profile_id": profile,
+                "type": "adif",
+                "string": adif
+            }));
+        match classify::exchange(request, &[&self.api_key]).await {
+            Ok(reply) => classify::cloudlog(&reply, records),
+            Err(outcome) => outcome,
         }
     }
 }

@@ -2,10 +2,10 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 // Klient HamQTH.com (Realtime ADIF Upload & XML Callbook)
 
+use crate::cloud::classify;
 use crate::cloud::qrz::CallbookData;
-use crate::core::adif::export_adif;
 use crate::core::i18n::{Msg, key};
-use crate::core::qso::QsoRecord;
+use crate::core::upload_outcome::SendOutcome;
 
 #[derive(Debug)]
 pub enum HamQthError {
@@ -49,54 +49,20 @@ impl HamQthError {
     }
 }
 
-pub struct HamQthClient {
-    pub username: String,
-    pub password: String,
-}
+/// Oficjalny endpoint dopisania jednego QSO.
+pub(crate) const HAMQTH_UPLOAD_URL: &str = "https://www.hamqth.com/qso_realtime.php";
 
-impl HamQthClient {
-    pub fn new(username: String, password: String) -> Self {
-        Self { username, password }
-    }
-
-    /// Wysyła łączność do serwisu HamQTH w czasie rzeczywistym
-    pub async fn upload_qso(&self, qso: &QsoRecord) -> Result<String, HamQthError> {
-        if self.username.is_empty() || self.password.is_empty() {
-            return Err(HamQthError::NotConfigured);
-        }
-
-        let adif_text = export_adif(std::slice::from_ref(qso), "SPLogbook", &self.username);
-        let endpoint = "https://www.hamqth.com/qso_realtime.php";
-
-        let params = [
-            ("u", self.username.as_str()),
-            ("p", self.password.as_str()),
-            ("adif", adif_text.as_str()),
-        ];
-
-        // HamQTH klasyfikuje wynik kodem HTTP; żądanie nie jest ponawiane ani
-        // przekierowywane, bo ponowny POST mógłby zdublować QSO lub ujawnić hasło.
-        let resp = crate::core::http::http_client_no_redirect(30)
-            .post(endpoint)
-            .form(&params)
-            .send()
-            .await
-            .map_err(|e| HamQthError::Http(crate::core::http::sanitize_network_error(&e)))?;
-
-        let status = resp.status();
-        let body = crate::core::http::read_text_capped(resp, crate::core::http::API_RESPONSE_LIMIT)
-            .await
-            .unwrap_or_else(|_| "Brak treści".to_string());
-
-        if status.is_success() {
-            Ok("Pomyślnie dodano łączność do HamQTH.com".to_string())
-        } else {
-            Err(HamQthError::Server(format!("{status}: {body}")))
-        }
+/// Wysyła jedno QSO do HamQTH: jeden POST bez ponawiania i bez przekierowań.
+pub async fn send(endpoint: &str, username: &str, password: &str, adif: &str) -> SendOutcome {
+    let request = crate::core::http::http_client_no_redirect(30)
+        .post(endpoint)
+        .form(&[("u", username.trim()), ("p", password), ("adif", adif)]);
+    match classify::exchange(request, &[password]).await {
+        Ok(reply) => classify::hamqth(&reply),
+        Err(outcome) => outcome,
     }
 }
 
-/// Darmowy klient XML Callbook do serwisu HamQTH.com (OK1RR)
 pub struct HamQthXmlClient {
     client: reqwest::Client,
     pub username: String,

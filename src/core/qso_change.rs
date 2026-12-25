@@ -32,6 +32,18 @@ pub const CONFIRMATION_FIELDS: [&str; 14] = [
     "qrzcom_upload_status",
 ];
 
+/// Czy pole (nazwa z [`diff`]) opisuje potwierdzenie albo stan wymiany z serwisem, a nie treść QSO:
+/// kolumny [`CONFIRMATION_FIELDS`] i ich odpowiedniki w `qso_extra`.
+#[must_use]
+pub fn is_confirmation_field(field: &str) -> bool {
+    let name = field.trim_start_matches(EXTRA_PREFIX);
+    CONFIRMATION_FIELDS.contains(&name)
+        || name.contains("_QSO_UPLOAD_")
+        || name.contains("_QSO_DOWNLOAD_")
+        || (name.starts_with("APP_SPLOGBOOK_")
+            && (name.contains("_UPLOAD_") || name.ends_with("_CHANGED")))
+}
+
 /// Zmiana jednego pola: wartość przed i po.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FieldChange {

@@ -17,7 +17,7 @@ use super::delta::{BATCH_DELTA_LIMIT, BatchKind, Changeset, QsoChange, QsoDelta,
 use super::qso_store::{insert_row, stored_record};
 use crate::core::qso::{QsoIssue, QsoRecord};
 use crate::core::qso_change::{
-    CONFIRMATION_FIELDS, FieldChange, FieldConflict, OnConflict, diff, from_snapshot, merge,
+    FieldChange, FieldConflict, OnConflict, diff, from_snapshot, is_confirmation_field, merge,
 };
 use rusqlite::{OptionalExtension, Result, params};
 
@@ -634,7 +634,7 @@ impl LogDatabase {
             match db.snapshot_qso(version.id.unwrap_or_default())? {
                 Some(current) if journal_of(&current) == journal_id => {
                     let mut changes = diff(&current, &version);
-                    changes.retain(|c| !CONFIRMATION_FIELDS.contains(&c.field.as_str()));
+                    changes.retain(|c| !is_confirmation_field(&c.field));
                     plan.change(current, &changes, OnConflict::Overwrite, &|_, _| Ok(()));
                 }
                 Some(_) => plan.refuse(Refusal::Missing),
@@ -883,6 +883,8 @@ impl LogDatabase {
                 let id = before.id.unwrap_or_default();
                 super::qso_store::overwrite_row(tx, id, &after)?;
                 let after = self.snapshot_qso(id)?.map_or(after, Box::new);
+                // Znacznik wysyłki nie jest zmianą operatora, więc nie trafia do historii.
+                self.note_change_after_upload(&before, &after)?;
                 set.record(tx, QsoChange::Updated { before, after })
             }
             Step::Insert(qso) => {
@@ -943,7 +945,7 @@ impl Plan {
     /// potwierdzeniami, które i tak zostają w historii razem z całym rekordem.
     fn delete(&mut self, current: QsoRecord, known: &QsoRecord, on_conflict: OnConflict) {
         let mut changed = diff(known, &current);
-        changed.retain(|c| !CONFIRMATION_FIELDS.contains(&c.field.as_str()));
+        changed.retain(|c| !is_confirmation_field(&c.field));
         match on_conflict {
             OnConflict::Ask if !changed.is_empty() => self.conflicts.push(RecordConflict {
                 id: current.id.unwrap_or_default(),

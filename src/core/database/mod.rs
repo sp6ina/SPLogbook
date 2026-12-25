@@ -14,6 +14,7 @@
 //! - `search`: zaawansowane filtrowanie i wyszukiwanie duplikatów
 //! - `stats`: statystyki bazy danych
 //! - `upload_checkpoint`: trwałe checkpointy planu uploadu (F-20R / F20-R1)
+//! - `upload_queue`: jedna kolejka wysyłki dla wszystkich serwisów (`4B`)
 //! - `upload_selection`: dziennikowo ograniczony wybór i zapis statusu uploadu (F-20)
 
 use rusqlite::{Connection, Result};
@@ -38,6 +39,7 @@ pub mod search;
 mod search_tests;
 mod stats;
 pub mod upload_checkpoint;
+pub mod upload_queue;
 pub mod upload_selection;
 
 #[cfg(test)]

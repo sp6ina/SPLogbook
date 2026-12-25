@@ -11,6 +11,7 @@ pub use crate::gui::state::SyncTab;
 
 /// Kompaktowe okno dialogowe synchronizacji z serwisami online i ARRL LoTW
 pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
+    crate::gui::upload_queue_view::render_first_upload(app, ctx);
     if !app.online.show_online_sync_window {
         return;
     }
@@ -93,6 +94,13 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                         ui.add(egui::TextEdit::singleline(&mut app.config.lotw_password).password(true).desired_width(120.0));
                                     });
 
+                                    ui.horizontal(|ui| {
+                                        live_switch(ui, app, key::SYNC_LIVE_AUTO_UPLOAD, |c| &mut c.live_auto_upload_lotw);
+                                        let label = ui.label(tr(key::QUEUE_LOTW_COLLECT, lang));
+                                        if ui.add(egui::DragValue::new(&mut app.config.lotw_collect_minutes).range(0..=1440)).labelled_by(label.id).changed() {
+                                            app.apply_upload_settings();
+                                        }
+                                    });
                                     ui.add_space(6.0);
                                     let lotw_busy = app.online.lotw_download_busy.load(std::sync::atomic::Ordering::SeqCst);
                                     if lotw_busy {
@@ -103,14 +111,7 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                             if app.config.lotw_tqsl_path.trim().is_empty() {
                                                 app.online.online_sync_logs.push(tr(key::SYNC_TQSL_NOT_FOUND, lang).to_string());
                                             } else {
-                                                let credentials = crate::gui::online_sync_upload::UploadCredentialsSnapshot::from_app(app);
-                                                crate::gui::online_sync_upload::start_upload(
-                                                    app,
-                                                    crate::cloud::upload_plan::UploadTarget::Lotw,
-                                                    crate::gui::online_sync_upload::Transport::Tqsl,
-                                                    credentials,
-                                                    lang,
-                                                );
+                                                crate::gui::online_sync_upload::start_upload(app, crate::cloud::upload_plan::UploadTarget::Lotw, lang);
                                             }
                                         }
 
@@ -179,6 +180,7 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                         ui.add(egui::TextEdit::singleline(&mut app.config.eqsl_password).password(true).desired_width(120.0));
                                     });
 
+                                    live_switch(ui, app, key::SYNC_LIVE_AUTO_UPLOAD, |c| &mut c.live_auto_upload_eqsl);
                                     ui.add_space(6.0);
                                     let eqsl_busy = app.online.eqsl_download_busy.load(std::sync::atomic::Ordering::SeqCst);
                                     if eqsl_busy {
@@ -189,14 +191,7 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                             if app.config.eqsl_username.is_empty() || app.config.eqsl_password.is_empty() {
                                                 app.online.online_sync_logs.push(tr(key::SYNC_EQSL_MISSING_CREDS, lang).to_string());
                                             } else {
-                                                let credentials = crate::gui::online_sync_upload::UploadCredentialsSnapshot::from_app(app);
-                                                crate::gui::online_sync_upload::start_upload(
-                                                    app,
-                                                    crate::cloud::upload_plan::UploadTarget::Eqsl,
-                                                    crate::gui::online_sync_upload::Transport::Eqsl,
-                                                    credentials,
-                                                    lang,
-                                                );
+                                                crate::gui::online_sync_upload::start_upload(app, crate::cloud::upload_plan::UploadTarget::Eqsl, lang);
                                             }
                                         }
                                         if ui.add_enabled(!eqsl_busy, egui::Button::new(format!("📥 {}", tr(key::SYNC_EQSL_DOWNLOAD, lang)))).clicked() {
@@ -270,21 +265,14 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                     });
 
                                     ui.add_space(4.0);
-                                    ui.checkbox(&mut app.config.live_auto_upload_clublog, tr(key::SYNC_LIVE_AUTO_UPLOAD_CLUBLOG, lang));
+                                    live_switch(ui, app, key::SYNC_LIVE_AUTO_UPLOAD_CLUBLOG, |c| &mut c.live_auto_upload_clublog);
 
                                     ui.add_space(6.0);
                                     if upload_button(ui, app, crate::cloud::upload_plan::UploadTarget::ClubLog, format!("📤 {}", tr(key::SYNC_CLUBLOG_UPLOAD, lang))) {
                                         if app.config.clublog_callsign.is_empty() || app.config.clublog_password.is_empty() {
                                             app.online.online_sync_logs.push(tr(key::SYNC_CLUBLOG_MISSING_CREDS, lang).to_string());
                                         } else {
-                                            let credentials = crate::gui::online_sync_upload::UploadCredentialsSnapshot::from_app(app);
-                                            crate::gui::online_sync_upload::start_upload(
-                                                app,
-                                                crate::cloud::upload_plan::UploadTarget::ClubLog,
-                                                crate::gui::online_sync_upload::Transport::AdifRequest,
-                                                credentials,
-                                                lang,
-                                            );
+                                            crate::gui::online_sync_upload::start_upload(app, crate::cloud::upload_plan::UploadTarget::ClubLog, lang);
                                         }
                                     }
                                 });
@@ -295,7 +283,7 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                     ui.separator();
 
                                     ui.checkbox(&mut app.config.qrz_auto_lookup, tr(key::SYNC_AUTO_LOOKUP, lang));
-                                    ui.checkbox(&mut app.config.live_auto_upload_qrz, tr(key::SYNC_LIVE_AUTO_UPLOAD_QRZ, lang));
+                                    live_switch(ui, app, key::SYNC_LIVE_AUTO_UPLOAD_QRZ, |c| &mut c.live_auto_upload_qrz);
 
                                     ui.horizontal(|ui| {
                                         ui.label(tr(key::SYNC_QRZ_LOGIN, lang));
@@ -315,14 +303,7 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                         if app.config.qrz_api_key.is_empty() {
                                             app.online.online_sync_logs.push(tr(key::SYNC_QRZ_MISSING_API_KEY, lang).to_string());
                                         } else {
-                                            let credentials = crate::gui::online_sync_upload::UploadCredentialsSnapshot::from_app(app);
-                                            crate::gui::online_sync_upload::start_upload(
-                                                app,
-                                                crate::cloud::upload_plan::UploadTarget::Qrz,
-                                                crate::gui::online_sync_upload::Transport::AdifRequest,
-                                                credentials,
-                                                lang,
-                                            );
+                                            crate::gui::online_sync_upload::start_upload(app, crate::cloud::upload_plan::UploadTarget::Qrz, lang);
                                         }
                                     }
                                 });
@@ -339,18 +320,12 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                         ui.label(tr(key::SYNC_HAMQTH_PASSWORD, lang));
                                         ui.add(egui::TextEdit::singleline(&mut app.config.hamqth_password).password(true).desired_width(120.0));
                                     });
+                                    live_switch(ui, app, key::SYNC_LIVE_AUTO_UPLOAD, |c| &mut c.live_auto_upload_hamqth);
                                     if upload_button(ui, app, crate::cloud::upload_plan::UploadTarget::HamQth, tr(key::SYNC_HAMQTH_UPLOAD_BTN, lang)) {
                                         if app.config.hamqth_username.is_empty() || app.config.hamqth_password.is_empty() {
                                             app.online.online_sync_logs.push(tr(key::SYNC_HAMQTH_MISSING_CREDS, lang).to_string());
                                         } else {
-                                            let credentials = crate::gui::online_sync_upload::UploadCredentialsSnapshot::from_app(app);
-                                            crate::gui::online_sync_upload::start_upload(
-                                                app,
-                                                crate::cloud::upload_plan::UploadTarget::HamQth,
-                                                crate::gui::online_sync_upload::Transport::PerQso,
-                                                credentials,
-                                                lang,
-                                            );
+                                            crate::gui::online_sync_upload::start_upload(app, crate::cloud::upload_plan::UploadTarget::HamQth, lang);
                                         }
                                     }
                                 });
@@ -430,18 +405,12 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                         ui.label(tr(key::SYNC_CLOUDLOG_STATION_ID, lang));
                                         ui.add(egui::TextEdit::singleline(&mut app.config.cloudlog_station_id).desired_width(80.0).hint_text("1"));
                                     });
+                                    live_switch(ui, app, key::SYNC_LIVE_AUTO_UPLOAD, |c| &mut c.live_auto_upload_cloudlog);
                                     if upload_button(ui, app, crate::cloud::upload_plan::UploadTarget::Cloudlog, tr(key::SYNC_CLOUDLOG_UPLOAD_BTN, lang)) {
                                         if app.config.cloudlog_url.trim().is_empty() || app.config.cloudlog_api_key.trim().is_empty() {
                                             app.online.online_sync_logs.push(tr(key::SYNC_CLOUDLOG_MISSING_CREDS, lang).to_string());
                                         } else {
-                                            let credentials = crate::gui::online_sync_upload::UploadCredentialsSnapshot::from_app(app);
-                                            crate::gui::online_sync_upload::start_upload(
-                                                app,
-                                                crate::cloud::upload_plan::UploadTarget::Cloudlog,
-                                                crate::gui::online_sync_upload::Transport::PerQso,
-                                                credentials,
-                                                lang,
-                                            );
+                                            crate::gui::online_sync_upload::start_upload(app, crate::cloud::upload_plan::UploadTarget::Cloudlog, lang);
                                         }
                                     }
                                 });
@@ -458,18 +427,12 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                         ui.label("Upload Code:");
                                         ui.add(egui::TextEdit::singleline(&mut app.config.hrdlog_upload_code).password(true).desired_width(120.0));
                                     });
+                                    live_switch(ui, app, key::SYNC_LIVE_AUTO_UPLOAD, |c| &mut c.live_auto_upload_hrdlog);
                                     if upload_button(ui, app, crate::cloud::upload_plan::UploadTarget::HrdLog, tr(key::SYNC_HRDLOG_UPLOAD_BTN, lang)) {
                                         if app.config.hrdlog_username.trim().is_empty() || app.config.hrdlog_upload_code.trim().is_empty() {
                                             app.online.online_sync_logs.push(tr(key::SYNC_HRDLOG_MISSING_CREDS, lang).to_string());
                                         } else {
-                                            let credentials = crate::gui::online_sync_upload::UploadCredentialsSnapshot::from_app(app);
-                                            crate::gui::online_sync_upload::start_upload(
-                                                app,
-                                                crate::cloud::upload_plan::UploadTarget::HrdLog,
-                                                crate::gui::online_sync_upload::Transport::PerQso,
-                                                credentials,
-                                                lang,
-                                            );
+                                            crate::gui::online_sync_upload::start_upload(app, crate::cloud::upload_plan::UploadTarget::HrdLog, lang);
                                         }
                                     }
                                 });
@@ -625,77 +588,7 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                 ui.group(|ui| {
                                     ui.label(egui::RichText::new(tr(key::SYNC_QUEUE_HEADING, lang)).strong().size(13.0).color(palette.accent));
                                     ui.separator();
-                                    ui.label(egui::RichText::new(
-                                        tr(key::SYNC_QUEUE_DESCRIPTION, lang)
-                                    ).small().color(palette.text_muted));
-                                    ui.add_space(6.0);
-
-                                    let status = app.services.upload_scheduler.lock().map(|s| s.status_all()).unwrap_or_default();
-                                    egui::Grid::new("upload_queue_grid")
-                                        .num_columns(6)
-                                        .striped(true)
-                                        .spacing([12.0, 4.0])
-                                        .show(ui, |ui| {
-                                             ui.label(egui::RichText::new(tr(key::SYNC_QUEUE_COL_SERVICE, lang)).strong());
-                                             ui.label(egui::RichText::new(tr(key::SYNC_QUEUE_STATUS_PENDING, lang)).strong());
-                                             ui.label(egui::RichText::new(tr(key::SYNC_QUEUE_STATUS_SENDING, lang)).strong());
-                                             ui.label(egui::RichText::new(tr(key::SYNC_QUEUE_STATUS_SENT, lang)).strong());
-                                             ui.label(egui::RichText::new(tr(key::SYNC_QUEUE_STATUS_ERRORS, lang)).strong());
-                                             ui.label(egui::RichText::new(tr(key::SYNC_QUEUE_COL_LAST_ERROR, lang)).strong());
-                                             ui.end_row();
-
-                                             for svc in crate::cloud::scheduler::UploadService::all() {
-                                                 let st = status.get(&svc).cloned().unwrap_or_default();
-                                                 if svc == crate::cloud::scheduler::UploadService::Eqsl
-                                                     && st.pending == 0
-                                                     && st.in_flight == 0
-                                                     && st.done == 0
-                                                     && st.failed == 0
-                                                 {
-                                                     continue;
-                                                 }
-                                                 ui.label(svc.label());
-                                                 ui.label(st.pending.to_string());
-                                                 ui.label(st.in_flight.to_string());
-                                                 ui.label(st.done.to_string());
-                                                 ui.colored_label(
-                                                     if st.failed > 0 { palette.danger } else { palette.text_muted },
-                                                     st.failed.to_string(),
-                                                 );
-                                                 ui.label(st.last_error.clone().unwrap_or_else(|| "—".to_string()));
-                                                 ui.end_row();
-                                             }
-                                         });
-
-                                    ui.add_space(6.0);
-                                    ui.horizontal(|ui| {
-                                        if ui.button(tr(key::SYNC_UPLOAD_CANCEL_BTN, lang)).clicked() {
-                                            app.online.request_upload_cancel();
-                                            let msg = tr(key::SYNC_UPLOAD_CANCEL_REQUESTED, lang).to_string();
-                                            app.online.online_sync_logs.push(msg);
-                                        }
-                                        if ui.button(tr(key::SYNC_RETRY_FAILED_BTN, lang)).clicked() {
-                                            let now = crate::cloud::scheduler::now_unix();
-                                            let retry_count = app.services.upload_scheduler.lock().map_or(0, |mut s| {
-                                                let retried = s.retry_failed(now);
-                                                s.save_to_disk();
-                                                retried
-                                            });
-                                            if retry_count > 0 {
-                        app.online.online_sync_logs.push(Msg::new(key::SYNC_RETRIED_TOAST).arg("count", retry_count).text(lang));
-                                            }
-                                        }
-                                        if ui.button(tr(key::SYNC_CLEAR_SENT_BTN, lang)).clicked() {
-                                            let purged_count = app.services.upload_scheduler.lock().map_or(0, |mut s| {
-                                                let purged = s.purge_done();
-                                                s.save_to_disk();
-                                                purged
-                                            });
-                                            if purged_count > 0 {
-                        app.online.online_sync_logs.push(Msg::new(key::SYNC_PURGED_TOAST).arg("count", purged_count).text(lang));
-                                            }
-                                        }
-                                    });
+                                    crate::gui::upload_queue_view::render(app, ui);
                                     interrupted_plans_section(ui, app, lang, &mut plan_action);
                                 });
                             }
@@ -755,7 +648,7 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
 }
 
 /// Przycisk wysyłki usługi (F-04): w trakcie wysyłki jest zablokowany, a obok są pasek postępu
-/// paczek i przycisk anulowania tej wysyłki. Zwraca `true` po kliknięciu wysyłki.
+/// i przycisk, który usuwa z kolejki to, co jeszcze nie wyszło. Zwraca `true` po kliknięciu.
 fn upload_button(
     ui: &mut egui::Ui,
     app: &mut SpLogApp,
@@ -763,38 +656,46 @@ fn upload_button(
     label: impl Into<egui::WidgetText>,
 ) -> bool {
     let lang = app.gui.appearance.language;
-    let progress = app.online.uploads.progress(target);
+    let progress = app.services.uploads.view().progress(target);
     let clicked = ui
         .add_enabled(progress.is_none(), egui::Button::new(label))
         .clicked();
-    if let Some(progress) = progress {
-        let fraction = if progress.total_batches == 0 {
-            0.0
-        } else {
-            progress.done_batches as f32 / progress.total_batches as f32
-        };
+    if let Some((done, total)) = progress {
         ui.add(
-            egui::ProgressBar::new(fraction).desired_width(110.0).text(
-                Msg::new(key::SYNC_UPLOAD_PROGRESS)
-                    .arg("done", progress.done_batches)
-                    .arg("total", progress.total_batches)
-                    .text(lang),
-            ),
+            egui::ProgressBar::new(done as f32 / total.max(1) as f32)
+                .desired_width(110.0)
+                .text(
+                    Msg::new(key::SYNC_UPLOAD_PROGRESS)
+                        .arg("done", done)
+                        .arg("total", total)
+                        .text(lang),
+                ),
         );
         if ui
-            .add_enabled(
-                !progress.cancel_requested,
-                egui::Button::new(tr(key::SYNC_UPLOAD_CANCEL_BTN, lang)),
-            )
+            .button(tr(key::SYNC_UPLOAD_CANCEL_BTN, lang))
+            .on_hover_text(tr(key::QUEUE_CANCEL_HINT, lang))
             .clicked()
-            && app.online.uploads.cancel(target)
         {
-            app.online
-                .online_sync_logs
-                .push(tr(key::SYNC_UPLOAD_CANCEL_REQUESTED, lang).to_string());
+            crate::gui::online_sync_upload::cancel_waiting(app, target);
         }
     }
     clicked
+}
+
+/// Przełącznik „wysyłaj zaraz po zapisaniu QSO” serwisu; działa od razu.
+fn live_switch(
+    ui: &mut egui::Ui,
+    app: &mut SpLogApp,
+    label: crate::core::i18n::Key,
+    value: fn(&mut crate::core::station::AppConfig) -> &mut bool,
+) {
+    let lang = app.gui.appearance.language;
+    if ui
+        .checkbox(value(&mut app.config), tr(label, lang))
+        .changed()
+    {
+        app.apply_upload_settings();
+    }
 }
 
 /// Działanie operatora na liście przerwanych wysyłek (F-07).
@@ -882,7 +783,6 @@ fn interrupted_plans_section(
             ui.end_row();
             for item in plans {
                 let plan_id = &item.plan.plan_id;
-                let busy = app.online.uploads.progress(item.plan.target).is_some();
                 ui.label(item.plan.target.label())
                     .on_hover_text(plan_id.as_str());
                 ui.label(item.plan.journal_id.as_str());
@@ -913,15 +813,10 @@ fn interrupted_plans_section(
                             *action = Some(InterruptedPlanAction::CancelDiscard);
                         }
                     } else {
-                        let resume = ui
-                            .add_enabled(!busy, egui::Button::new(tr(key::SYNC_RESUME_BTN, lang)));
-                        let discard = ui
-                            .add_enabled(!busy, egui::Button::new(tr(key::SYNC_DISCARD_BTN, lang)));
-                        if busy {
-                            resume.on_disabled_hover_text(tr(key::SYNC_INTERRUPTED_BUSY, lang));
-                        } else if resume.clicked() {
+                        if ui.button(tr(key::SYNC_RESUME_BTN, lang)).clicked() {
                             *action = Some(InterruptedPlanAction::Resume(plan_id.clone()));
-                        } else if discard.clicked() {
+                        }
+                        if ui.button(tr(key::SYNC_DISCARD_BTN, lang)).clicked() {
                             *action = Some(InterruptedPlanAction::AskDiscard(plan_id.clone()));
                         }
                     }

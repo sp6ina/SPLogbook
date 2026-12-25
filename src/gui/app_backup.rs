@@ -383,6 +383,14 @@ impl SpLogApp {
             return;
         }
         resume_after_swap(guard);
+        // Po zrobieniu kopii QSO mogło już wyjść: serwisy bez kontroli duplikatów czekają.
+        if let Err(e) = self
+            .services
+            .db
+            .write_blocking(|db| db.distrust_restored_queue())
+        {
+            log::error!("upload queue after a restore: {e}");
+        }
         self.reload_replaced_log();
         match committed {
             Ok(outcome) => {

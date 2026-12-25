@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 pub mod callbook;
+pub mod classify;
 pub mod cloudlog;
 pub mod clublog;
 pub mod eqsl;
@@ -15,4 +16,5 @@ pub mod scheduler;
 pub mod updater;
 pub mod upload_checkpoint;
 pub mod upload_plan;
+pub mod upload_worker;
 pub mod wspr;

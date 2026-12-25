@@ -1067,10 +1067,7 @@ fn domain_errors_substitute_all_parameters() {
             detail: "connection refused".into(),
         }
         .msg(),
-        splogbook::cloud::cloudlog::CloudlogError::NotConfigured.msg(),
-        splogbook::cloud::cloudlog::CloudlogError::Http("connection reset".into()).msg(),
         splogbook::cloud::hamqth::HamQthError::NotConfigured.msg(),
-        splogbook::cloud::hrdlog::HrdlogError::NotConfigured.msg(),
         splogbook::core::feed::FeedError::Status(503).msg(),
         splogbook::cloud::wspr::WsprError::InvalidCallsign.msg(),
         splogbook::core::adif::AdifError::Read("unexpected EOF".into()).msg(),

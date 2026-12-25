@@ -94,6 +94,9 @@ impl EquipmentCategory {
     }
 }
 
+fn default_lotw_collect_minutes() -> u32 {
+    60
+}
 fn default_rotor_host() -> String {
     "127.0.0.1".to_string()
 }
@@ -678,6 +681,23 @@ pub struct AppConfig {
     // Live Auto-Upload
     pub live_auto_upload_clublog: bool,
     pub live_auto_upload_qrz: bool,
+    #[serde(default)]
+    pub live_auto_upload_lotw: bool,
+    #[serde(default)]
+    pub live_auto_upload_eqsl: bool,
+    #[serde(default)]
+    pub live_auto_upload_hamqth: bool,
+    #[serde(default)]
+    pub live_auto_upload_hrdlog: bool,
+    #[serde(default)]
+    pub live_auto_upload_cloudlog: bool,
+    /// Ile minut zbierać QSO do jednej paczki LoTW.
+    #[serde(default = "default_lotw_collect_minutes")]
+    pub lotw_collect_minutes: u32,
+    /// Dzienniki i serwisy (`dziennik/serwis`), dla których operator zdecydował, co zrobić z QSO
+    /// sprzed pierwszej wysyłki.
+    #[serde(default)]
+    pub upload_history_decided: Vec<String>,
 
     // DX Cluster Telnet
     pub cluster_host: String,
@@ -915,6 +935,13 @@ impl std::fmt::Debug for AppConfig {
             .field("main_window_maximized", &self.main_window_maximized)
             .field("live_auto_upload_clublog", &self.live_auto_upload_clublog)
             .field("live_auto_upload_qrz", &self.live_auto_upload_qrz)
+            .field("live_auto_upload_lotw", &self.live_auto_upload_lotw)
+            .field("live_auto_upload_eqsl", &self.live_auto_upload_eqsl)
+            .field("live_auto_upload_hamqth", &self.live_auto_upload_hamqth)
+            .field("live_auto_upload_hrdlog", &self.live_auto_upload_hrdlog)
+            .field("live_auto_upload_cloudlog", &self.live_auto_upload_cloudlog)
+            .field("lotw_collect_minutes", &self.lotw_collect_minutes)
+            .field("upload_history_decided", &self.upload_history_decided)
             .field("cluster_host", &self.cluster_host)
             .field("cluster_port", &self.cluster_port)
             .field("cluster_callsign", &self.cluster_callsign)
@@ -2227,6 +2254,13 @@ impl Default for AppConfig {
 
             live_auto_upload_clublog: false,
             live_auto_upload_qrz: false,
+            live_auto_upload_lotw: false,
+            live_auto_upload_eqsl: false,
+            live_auto_upload_hamqth: false,
+            live_auto_upload_hrdlog: false,
+            live_auto_upload_cloudlog: false,
+            lotw_collect_minutes: default_lotw_collect_minutes(),
+            upload_history_decided: Vec::new(),
 
             cluster_host: "dxcluster.pl".to_string(),
             cluster_port: 8000,

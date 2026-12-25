@@ -3,6 +3,8 @@
 
 use reqwest::Client;
 
+use crate::cloud::classify;
+use crate::core::upload_outcome::SendOutcome;
 use crate::core::xml::extract_tag;
 
 pub use crate::core::callbook::CallbookData;
@@ -148,120 +150,27 @@ impl QrzClient {
             image_url,
         })
     }
-
-    /// Przesyła rekordy ADIF do QRZ.com Logbook API za pomocą klucza API.
-    ///
-    /// QRZ potwierdza pojedynczy przebieg `RESULT=OK` oraz `COUNT=1`; `COUNT=0` oznacza
-    /// odrzucenie. Żądania nie są ponawiane automatycznie, bo ponowienie `INSERT` po
-    /// utracie odpowiedzi mogłoby zdublować QSO.
-    pub async fn upload_to_logbook(
-        api_key: &str,
-        adif_content: &str,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        let client = crate::core::http::http_client_no_redirect(30);
-
-        let resp = client
-            .post("https://logbook.qrz.com/api")
-            .form(&[
-                ("KEY", api_key),
-                ("ACTION", "INSERT"),
-                ("ADIF", adif_content),
-            ])
-            .send()
-            .await
-            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                crate::core::http::sanitize_network_error(&e).into()
-            })?;
-
-        let status = resp.status();
-        let body = crate::core::http::read_text_capped(resp, crate::core::http::API_RESPONSE_LIMIT)
-            .await?;
-        classify_logbook_http_response(status, &body)?;
-        Ok(format!("QRZ Logbook sukces: {}", body.trim()))
-    }
 }
 
-/// Weryfikuje kod HTTP i treść odpowiedzi QRZ Logbook.
-pub(crate) fn classify_logbook_http_response(
-    status: reqwest::StatusCode,
-    body: &str,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if !status.is_success() {
-        return Err(format!("QRZ Logbook błąd HTTP {}: {}", status.as_u16(), body.trim()).into());
+/// Adres QRZ Logbook API.
+pub(crate) const QRZ_LOGBOOK_URL: &str = "https://logbook.qrz.com/api";
+
+/// Dopisuje jedno QSO do dziennika QRZ (`ACTION=INSERT`), bez ponawiania i bez przekierowań.
+/// `replace` zastępuje QSO, które już tam jest; tylko na wyraźne polecenie operatora.
+pub async fn insert(endpoint: &str, api_key: &str, adif: &str, replace: bool) -> SendOutcome {
+    let mut form = vec![
+        ("KEY", api_key.trim()),
+        ("ACTION", "INSERT"),
+        ("ADIF", adif),
+    ];
+    if replace {
+        form.push(("OPTION", "REPLACE"));
     }
-    parse_logbook_response(body).map_err(|error| -> Box<dyn std::error::Error + Send + Sync> {
-        format!("QRZ Logbook błąd: {error}; odpowiedź: {}", body.trim()).into()
-    })
-}
-
-/// Błąd klasyfikacji odpowiedzi QRZ Logbook.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LogbookResponseError {
-    /// Radio odrzuciło operację (`RESULT=FAIL`/`RESULT=REPLACE`).
-    Rejected,
-    /// Brak wymaganego potwierdzenia `RESULT=OK` i `COUNT=1`.
-    MissingConfirmation,
-}
-
-impl std::fmt::Display for LogbookResponseError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Rejected => write!(f, "operacja odrzucona"),
-            Self::MissingConfirmation => {
-                write!(f, "brak potwierdzenia RESULT=OK i COUNT=1")
-            }
-        }
-    }
-}
-
-/// Klasyfikuje odpowiedź QRZ Logbook: sukces wymaga dokładnie `RESULT=OK` i `COUNT=1`.
-pub(crate) fn parse_logbook_response(body: &str) -> Result<(), LogbookResponseError> {
-    let mut result_val: Option<String> = None;
-    let mut count_val: Option<String> = None;
-
-    for pair in body.trim().split('&') {
-        let Some((key, val)) = pair.split_once('=') else {
-            continue;
-        };
-        let key_upper = key.trim().to_ascii_uppercase();
-        let val_upper = val.trim().to_ascii_uppercase();
-        match key_upper.as_str() {
-            "RESULT" => result_val = Some(val_upper),
-            "COUNT" => count_val = Some(val_upper),
-            _ => {}
-        }
-    }
-
-    match result_val.as_deref() {
-        Some("FAIL" | "REPLACE") => Err(LogbookResponseError::Rejected),
-        Some("OK") if count_val.as_deref() == Some("1") => Ok(()),
-        _ => Err(LogbookResponseError::MissingConfirmation),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{classify_logbook_http_response, parse_logbook_response};
-
-    #[test]
-    fn logbook_response_requires_ok_and_one_inserted_record() {
-        assert!(parse_logbook_response("RESULT=OK&COUNT=1&LOGID=123").is_ok());
-        assert!(parse_logbook_response("RESULT=FAIL&COUNT=0&REASON=bad").is_err());
-        assert!(parse_logbook_response("RESULT=OK&COUNT=0").is_err());
-        assert!(parse_logbook_response("RESULT=OK&COUNT=10").is_err());
-        assert!(parse_logbook_response("RESULT=OK&COUNT=11&LOGID=99").is_err());
-        assert!(parse_logbook_response("STATUS=OK").is_err());
-        assert!(parse_logbook_response("RESULT=REPLACE&COUNT=1").is_err());
-
-        assert!(
-            classify_logbook_http_response(
-                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
-                "RESULT=OK&COUNT=1"
-            )
-            .is_err()
-        );
-        assert!(
-            classify_logbook_http_response(reqwest::StatusCode::OK, "RESULT=OK&COUNT=1").is_ok()
-        );
+    let request = crate::core::http::http_client_no_redirect(30)
+        .post(endpoint)
+        .form(&form);
+    match classify::exchange(request, &[api_key]).await {
+        Ok(reply) => classify::qrz_insert(&reply, replace),
+        Err(outcome) => outcome,
     }
 }

@@ -281,6 +281,8 @@ pub enum ErrorClass {
     InterruptedInFlight,
     InterruptedInCommit,
     UnknownOutcome,
+    /// Usługa odmówiła całemu kontu; kolejka czeka na operatora.
+    Suspended,
 }
 
 impl ErrorClass {
@@ -297,6 +299,7 @@ impl ErrorClass {
             Self::InterruptedInFlight => "interrupted_in_flight",
             Self::InterruptedInCommit => "interrupted_in_commit",
             Self::UnknownOutcome => "unknown_outcome",
+            Self::Suspended => "suspended",
         }
     }
 
@@ -313,6 +316,7 @@ impl ErrorClass {
             "interrupted_in_flight" => Some(Self::InterruptedInFlight),
             "interrupted_in_commit" => Some(Self::InterruptedInCommit),
             "unknown_outcome" => Some(Self::UnknownOutcome),
+            "suspended" => Some(Self::Suspended),
             _ => None,
         }
     }

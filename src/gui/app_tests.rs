@@ -8523,11 +8523,40 @@ fn s17g_h09_psk_reporter_command_opens_the_psk_reporter_tab() {
     );
 }
 
+/// Plan LoTW taki, jaki program sprzed `4B` zostawiał po przerwanej wysyłce.
+fn plan_of_an_older_version(
+    app: &SpLogApp,
+    attempt: &str,
+    batch: usize,
+) -> crate::core::upload_plan::UploadPlan {
+    use crate::core::upload_plan::{JournalId, SelectionPolicy, UploadPlan, UploadTarget};
+    let journal = JournalId::new(&app.active_journal.id).unwrap();
+    let candidates = {
+        let journal = journal.clone();
+        app.services
+            .db
+            .read_blocking(move |db| {
+                Ok(db.select_upload_candidates_for_journal(&journal, UploadTarget::Lotw))
+            })
+            .unwrap()
+            .unwrap()
+    };
+    UploadPlan::build(
+        UploadTarget::Lotw,
+        journal,
+        SelectionPolicy::PendingOnly,
+        attempt,
+        1_700_000_000,
+        candidates,
+        batch,
+    )
+    .unwrap()
+}
+
 /// F-07: zakładka kolejki pokazuje przerwany plan z przyciskami „Wznów pozostałe partie”
 /// i „Odrzuć plan”; odrzucenie wymaga potwierdzenia i anuluje plan w bazie.
 #[test]
 fn f07_queue_tab_lists_an_interrupted_plan_and_discards_it_after_confirmation() {
-    use crate::cloud::upload_plan::{SelectionPolicy, UploadTarget};
     use crate::core::i18n::{key, tr};
     use crate::gui::online_sync::{InterruptedPlanAction, handle_interrupted_plan_action};
     let mut app = s2_app();
@@ -8543,12 +8572,7 @@ fn f07_queue_tab_lists_an_interrupted_plan_and_discards_it_after_confirmation() 
             db.insert_qso(&qso).unwrap();
         }
     }
-    let plan = crate::gui::online_sync_upload::build_plan(
-        &app,
-        UploadTarget::Lotw,
-        SelectionPolicy::PendingOnly,
-    )
-    .expect("plan");
+    let plan = plan_of_an_older_version(&app, "attempt-f07", 500);
     app.services
         .log_db
         .lock()
@@ -9292,136 +9316,6 @@ fn qw_f03_spot_coordinates_are_set_when_the_spot_arrives() {
     let mut unknown = s9_spot("ZZ0ZZZ", 14025.0, "CW");
     app.locate_spot(&mut unknown);
     assert_eq!(unknown.coords, None, "no prefix, no position");
-}
-
-/// F-04: przy trwającej wysyłce jej przycisk jest zablokowany, „Anuluj” ustawia flagę tej
-/// wysyłki, a druga wysyłka tej samej usługi jest odrzucana.
-#[test]
-fn qw_f04_active_upload_blocks_its_button_and_cancel_flags_it() {
-    use crate::cloud::upload_plan::UploadTarget;
-    use crate::core::i18n::{key, tr};
-    let mut app = qso_form_test_app();
-    let lang = app.gui.appearance.language;
-    app.config.lotw_tqsl_path = "C:/nonexistent/tqsl.exe".into();
-    app.online.show_online_sync_window = true;
-    let run = app
-        .online
-        .uploads
-        .begin(UploadTarget::Lotw, 4)
-        .expect("LoTW run");
-    run.tracker().batch_finished();
-
-    let ctx = egui::Context::default();
-    let mut draw = |app: &mut SpLogApp, ui: &mut egui::Ui| {
-        crate::gui::online_sync::render_online_sync_window(app, ui.ctx());
-    };
-    s17g_warm_up(&ctx, &mut app, &mut draw);
-    let logs_before = app.online.online_sync_logs.len();
-    let upload_label = format!("📤 {}", tr(key::SYNC_LOTW_TQSL, lang));
-    s17g_click_text(&ctx, &mut app, &upload_label, 0, &mut draw);
-    assert_eq!(
-        app.online.online_sync_logs.len(),
-        logs_before,
-        "the upload button of the running service is disabled"
-    );
-    let progress_label = crate::core::i18n::Msg::new(key::SYNC_UPLOAD_PROGRESS)
-        .arg("done", 1)
-        .arg("total", 4)
-        .text(lang);
-    let shapes = s17g_frame(&ctx, &mut app, Vec::new(), &mut draw);
-    assert!(
-        !s17g_text_rects(&shapes, &progress_label).is_empty(),
-        "batch progress is shown"
-    );
-
-    s17g_click_text(
-        &ctx,
-        &mut app,
-        tr(key::SYNC_UPLOAD_CANCEL_BTN, lang),
-        0,
-        &mut draw,
-    );
-    assert!(
-        run.cancel_flag().load(std::sync::atomic::Ordering::SeqCst),
-        "Cancel flags this upload"
-    );
-    assert_eq!(
-        app.online.online_sync_logs.last().map(String::as_str),
-        Some(tr(key::SYNC_UPLOAD_CANCEL_REQUESTED, lang))
-    );
-
-    // Druga wysyłka tej samej usługi nie startuje.
-    let plan = crate::cloud::upload_plan::UploadPlan::build(
-        UploadTarget::Lotw,
-        crate::cloud::upload_plan::JournalId::new(&app.active_journal.id).unwrap(),
-        crate::cloud::upload_plan::SelectionPolicy::PendingOnly,
-        "qw-f04",
-        0,
-        vec![crate::cloud::upload_plan::PlanRecord::new(
-            1, "20260101", "120000",
-        )],
-        1,
-    )
-    .unwrap();
-    let credentials = crate::gui::online_sync_upload::UploadCredentialsSnapshot::from_app(&app);
-    crate::gui::online_sync_upload::run_upload(
-        &mut app,
-        plan,
-        crate::gui::online_sync_upload::Transport::Tqsl,
-        credentials,
-        lang,
-    );
-    let refused = crate::core::i18n::Msg::new(key::SYNC_UPLOAD_ALREADY_RUNNING)
-        .arg("service", UploadTarget::Lotw.label())
-        .text(lang);
-    assert_eq!(
-        app.online.online_sync_logs.last(),
-        Some(&refused),
-        "a second LoTW upload is refused"
-    );
-    drop(run);
-    assert_eq!(app.online.uploads.progress(UploadTarget::Lotw), None);
-}
-
-/// F-04: „Anuluj” w trakcie wysyłki przerywa pętlę paczek — kolejne paczki nie są wysyłane.
-#[tokio::test]
-async fn qw_f04_cancel_stops_the_batch_loop() {
-    use crate::cloud::upload_plan::{
-        BatchOutcome, JournalId, PlanRecord, SelectionPolicy, UploadPlan, UploadTarget, run_plan,
-    };
-    let app = qso_form_test_app();
-    let records = (1..=4)
-        .map(|id| PlanRecord::new(id, "20260101", format!("12000{id}")))
-        .collect();
-    let plan = UploadPlan::build(
-        UploadTarget::Eqsl,
-        JournalId::new("DEFAULT").unwrap(),
-        SelectionPolicy::PendingOnly,
-        "qw-f04-loop",
-        0,
-        records,
-        1,
-    )
-    .unwrap();
-    let run = app
-        .online
-        .uploads
-        .begin(UploadTarget::Eqsl, plan.batch_count())
-        .unwrap();
-    let cancel = run.cancel_flag();
-    let sent = std::cell::Cell::new(0);
-    let report = run_plan(&plan, &cancel, |_batch| {
-        sent.set(sent.get() + 1);
-        // To samo, co robi przycisk „Anuluj” podczas pierwszej paczki.
-        app.online.uploads.cancel(UploadTarget::Eqsl);
-        async { BatchOutcome::Accepted }
-    })
-    .await;
-    assert_eq!(sent.get(), 1, "only the batch in flight is sent");
-    assert!(
-        !report.status.is_success(),
-        "a cancelled upload is never a success"
-    );
 }
 
 #[tokio::test]
@@ -10820,7 +10714,7 @@ fn v150_award_view_tabs_show_hand_counted_values_and_lazy_details() {
 #[test]
 fn v150_online_sync_upload_runs_through_the_db_handle() {
     use crate::cloud::upload_checkpoint::OutcomeSnapshot;
-    use crate::core::upload_plan::{BatchOutcome, SelectionPolicy, UploadTarget};
+    use crate::core::upload_plan::BatchOutcome;
     let dir = tempfile::tempdir().unwrap();
     let mut app = seeded_file_app(dir.path(), &[("DEFAULT", 6)]);
     assert!(app.settle_log(SETTLE));
@@ -10831,30 +10725,8 @@ fn v150_online_sync_upload_runs_through_the_db_handle() {
     let lang = crate::core::i18n::Language::En;
 
     // Plan z kandydatów czytanych przez pulę: 6 QSO po 2 w paczce.
-    let plan = crate::gui::online_sync_upload::build_plan(
-        &app,
-        UploadTarget::Lotw,
-        SelectionPolicy::PendingOnly,
-    )
-    .unwrap();
+    let plan = plan_of_an_older_version(&app, "attempt-v150", 2);
     assert_eq!(plan.total_records(), 6);
-    let plan = crate::core::upload_plan::UploadPlan::build(
-        plan.target(),
-        plan.journal_id().clone(),
-        SelectionPolicy::PendingOnly,
-        "attempt-v150",
-        1_700_000_000,
-        app.services
-            .db
-            .read_blocking({
-                let journal = plan.journal_id().clone();
-                move |db| Ok(db.select_upload_candidates_for_journal(&journal, UploadTarget::Lotw))
-            })
-            .unwrap()
-            .unwrap(),
-        2,
-    )
-    .unwrap();
     let plan_id = plan.plan_id().to_string();
 
     // Checkpoint i jedna zatwierdzona paczka (pisarz `DbHandle`), potem „restart”.
@@ -13434,20 +13306,6 @@ fn f_med_15_removing_a_slot_keeps_the_recording_on_its_slot() {
     assert!(dir.ends_with("voice_keyer"));
 }
 
-/// `F-MED-20`: zadanie oznaczone jako wysyłane trafia na dysk, zanim ruszy wysyłka.
-#[test]
-fn f_med_20_in_flight_jobs_are_saved_before_the_upload_starts() {
-    let source = std::fs::read_to_string("src/gui/app_services.rs").unwrap();
-    let body = source
-        .split("pub fn poll_upload_scheduler(")
-        .nth(1)
-        .unwrap();
-    let marked = body.find("mark_in_flight(").unwrap();
-    let saved = body.find("save_to_disk()").unwrap();
-    let spawned = body.find("tokio::spawn(").unwrap();
-    assert!(marked < saved && saved < spawned);
-}
-
 // ======================================================================================
 // `10B.1i`: układ tabeli spotów klastra i panoramy pasma
 // ======================================================================================
@@ -15249,6 +15107,8 @@ mod log_grid;
 mod map;
 #[path = "app_map_squares_tests.rs"]
 mod map_squares;
+#[path = "online_sync_upload_tests.rs"]
+mod online_sync_upload;
 #[path = "app_palette_tests.rs"]
 mod palette;
 #[path = "app_profiles_tests.rs"]

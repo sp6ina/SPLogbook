@@ -6,6 +6,7 @@
 pub mod adif_file;
 mod enrich;
 mod import;
+pub mod live_uploads;
 mod origin;
 
 use std::collections::HashSet;
@@ -24,6 +25,7 @@ use crate::core::scp::ScpEngine;
 
 use self::enrich::{apply_prefix_info, normalize_new_confirmations, normalize_qso_fields};
 pub use self::import::{ChunkedImport, IMPORT_CHUNK, ImportEnd, ImportOptions, ImportReport};
+use self::live_uploads::LiveUploads;
 pub use self::origin::{IngestPolicy, PostEffects, QsoOrigin, ValidationMode};
 
 /// Błąd domenowego potoku zapisu QSO (`core::ingest`).
@@ -101,6 +103,14 @@ pub struct QsoIngestor {
     scp: Arc<Mutex<ScpEngine>>,
     prefixes: Arc<PrefixMatcher>,
     events: EventBus,
+    live_uploads: LiveUploads,
+}
+
+/// Chwila zapisu (sekundy uniksowe) dla kolejki wysyłki.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 impl QsoIngestor {
@@ -119,7 +129,14 @@ impl QsoIngestor {
             scp,
             prefixes,
             events,
+            live_uploads: LiveUploads::default(),
         }
+    }
+
+    /// Serwisy, do których QSO idzie zaraz po zapisie.
+    #[must_use]
+    pub fn live_uploads(&self) -> &LiveUploads {
+        &self.live_uploads
     }
 
     /// Odbiorca delt silnika dyplomów (przebudowa w `log-load`, `v1.5.0` #6).
@@ -190,6 +207,12 @@ impl QsoIngestor {
         // blokadą przed `v1.5.0` #3).
         let skip_duplicates = policy.skip_duplicates;
         let change = origin.change_origin();
+        let uploads = if policy.effects.enqueue_uploads {
+            self.live_uploads.enabled()
+        } else {
+            Vec::new()
+        };
+        let (live, targets) = (self.live_uploads.clone(), uploads.clone());
         let (mut qso, stored) = self
             .db
             .write_blocking(move |db| {
@@ -200,7 +223,14 @@ impl QsoIngestor {
                         return Ok((qso, Stored::Duplicate));
                     }
                 }
-                let stored = match db.with_origin(change, |db| db.insert_qso(&qso)) {
+                // QSO i jego pozycje w kolejkach wysyłki to jedna transakcja.
+                let saved = db.with_origin(change, |db| {
+                    let tx = db.write_tx()?;
+                    let id = db.insert_qso(&qso)?;
+                    live.enqueue(db, id, &targets)?;
+                    tx.commit().map(|_| id)
+                });
+                let stored = match saved {
                     Ok(id) => Stored::Id(id),
                     Err(err) if is_identity_conflict(&err) => Stored::Duplicate,
                     Err(err) => return Err(err),
@@ -214,6 +244,7 @@ impl QsoIngestor {
         qso.id = Some(id);
 
         self.publish_qso_updated(&qso);
+        self.live_uploads.wake(&uploads);
 
         // Dyplomy zmieniła już delta `QsoDelta` przy `COMMIT` (`AwardsSink`, `v1.5.0` #6).
         {

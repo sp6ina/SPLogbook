@@ -1,0 +1,658 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Mariusz Woźniak (SP6INA)
+
+//! Wykonawca kolejki na atrapach serwisów na `127.0.0.1`. Odpowiedzi są ułożone według opisów
+//! serwisów, nie nagrane z serwisów.
+
+use super::*;
+use crate::core::database::upload_queue::{Enqueue, QueueAction};
+use crate::core::qso::QsoRecord;
+use crate::core::upload_outcome::detects_duplicates;
+use crate::core::upload_state::upload_status;
+use std::io::{Read, Write};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+const HTTP_SERVICES: [UploadTarget; 6] = [
+    UploadTarget::Eqsl,
+    UploadTarget::ClubLog,
+    UploadTarget::Qrz,
+    UploadTarget::HamQth,
+    UploadTarget::Cloudlog,
+    UploadTarget::HrdLog,
+];
+
+/// Co atrapa robi z najbliższym żądaniem; bez wpisu odpowiada jak zdrowy serwis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    /// Zapisuje QSO i zrywa połączenie bez odpowiedzi.
+    LostReply,
+    /// Zapisuje QSO i ucina treść odpowiedzi.
+    CutReply,
+    /// Zapisuje QSO i odpowiada stroną HTML z kodem 200.
+    Html,
+    /// Niczego nie zapisuje i odpowiada kodem (z `Retry-After`).
+    Status(u16, Option<u64>),
+}
+
+#[derive(Default)]
+struct State {
+    /// QSO zapisane w serwisie; powtórzenie znaku to duplikat.
+    records: Vec<String>,
+    faults: Vec<Fault>,
+    requests: usize,
+}
+
+/// Serwis na `127.0.0.1`: czyta QSO z żądania i rozpoznaje duplikaty tylko tam, gdzie robi to
+/// prawdziwy serwis.
+struct Fake {
+    base: String,
+    state: Arc<Mutex<State>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(self.base.trim_start_matches("http://"));
+    }
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.replace('+', " ").into_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = bytes
+            .get(i + 1..i + 3)
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match (bytes[i], hex) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (byte, _) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn calls(body: &str) -> Vec<String> {
+    let body = if body.contains("<CALL:") {
+        body.to_string()
+    } else {
+        percent_decode(body)
+    };
+    body.split("<CALL:")
+        .skip(1)
+        .filter_map(|rest| rest.split_once('>'))
+        .filter_map(|(len, rest)| rest.get(..len.parse::<usize>().ok()?).map(str::to_string))
+        .collect()
+}
+
+fn read_request(stream: &mut std::net::TcpStream) -> Option<(String, String)> {
+    let mut data = Vec::new();
+    let mut buffer = [0; 8192];
+    loop {
+        let text = String::from_utf8_lossy(&data).into_owned();
+        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            let length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            if data.len() >= head.len() + 4 + length {
+                return Some((head.to_string(), body.to_string()));
+            }
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => data.extend_from_slice(&buffer[..n]),
+        }
+    }
+}
+
+/// Odpowiedź zdrowego serwisu po zapisaniu `added` z `total` QSO.
+fn healthy(path: &str, added: usize, total: usize) -> (u16, String) {
+    let duplicate = added < total;
+    match path {
+        p if p.contains("eqsl") => (
+            200,
+            format!(
+                "<!-- Reply form eQSL.cc ADIF Real-time Interface -->{}Result: {added} out of \
+                 {total} records added<BR>",
+                "Warning: Bad record: Duplicate<BR>\n".repeat(total - added)
+            ),
+        ),
+        p if p.contains("qrz") && duplicate => (
+            200,
+            "RESULT=FAIL&REASON=Unable to add QSO to database: duplicate&COUNT=0".into(),
+        ),
+        p if p.contains("qrz") => (200, "RESULT=OK&LOGID=77&COUNT=1".into()),
+        p if p.contains("hrdlog") => (
+            200,
+            "<HrdLog><NewEntry><insert>1</insert></NewEntry></HrdLog>".into(),
+        ),
+        p if p.contains("api/qso") => (201, r#"{"status":"created","messages":[]}"#.into()),
+        _ => (200, "OK".into()),
+    }
+}
+
+impl Fake {
+    fn start(faults: &[Fault]) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let state = Arc::new(Mutex::new(State {
+            faults: faults.iter().rev().copied().collect(),
+            ..State::default()
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (shared, stopped) = (Arc::clone(&state), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stopped.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { continue };
+                let Some((head, body)) = read_request(&mut stream) else {
+                    continue;
+                };
+                let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                let mut state = shared.lock().unwrap();
+                state.requests += 1;
+                let fault = state.faults.pop();
+                if let Some(Fault::Status(status, retry)) = fault {
+                    let retry = retry.map_or(String::new(), |s| format!("Retry-After: {s}\r\n"));
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} X\r\n{retry}Content-Length: 2\r\n\
+                         Connection: close\r\n\r\nno"
+                    );
+                    continue;
+                }
+                let sent = calls(&body);
+                let recognises = ["eqsl", "clublog", "qrz"].iter().any(|s| path.contains(s));
+                let mut added = 0;
+                for call in &sent {
+                    if !(recognises && state.records.contains(call)) {
+                        state.records.push(call.clone());
+                        added += 1;
+                    }
+                }
+                let (status, text) = match fault {
+                    Some(Fault::LostReply) => continue,
+                    Some(Fault::Html) => (200, "<html><body>Welcome</body></html>".to_string()),
+                    _ => healthy(&path, added, sent.len()),
+                };
+                let length = text.len()
+                    + if fault == Some(Fault::CutReply) {
+                        40
+                    } else {
+                        0
+                    };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} OK\r\nContent-Length: {length}\r\n\
+                     Connection: close\r\n\r\n{text}"
+                );
+            }
+        });
+        Self { base, state, stop }
+    }
+
+    fn records(&self) -> Vec<String> {
+        let mut records = self.state.lock().unwrap().records.clone();
+        records.sort();
+        records
+    }
+
+    fn requests(&self) -> usize {
+        self.state.lock().unwrap().requests
+    }
+}
+
+fn credentials(base: &str) -> UploadCredentials {
+    let secret = |name: &str| format!("TEST_SECRET_DO_NOT_USE_{name}");
+    UploadCredentials {
+        station_callsign: "SP6INA".into(),
+        lotw_tqsl_path: "/nonexistent/tqsl".into(),
+        lotw_station_location: "TEST".into(),
+        eqsl_username: "SP6INA".into(),
+        eqsl_password: secret("EQSL"),
+        clublog_callsign: "SP6INA".into(),
+        clublog_email: "test@example.invalid".into(),
+        clublog_password: secret("CLUBLOG"),
+        clublog_api_key: secret("CLUBKEY"),
+        qrz_api_key: secret("QRZ"),
+        hamqth_username: "SP6INA".into(),
+        hamqth_password: secret("HAMQTH"),
+        cloudlog_url: base.to_string(),
+        cloudlog_api_key: secret("CLOUDLOG"),
+        cloudlog_station_id: "1".into(),
+        hrdlog_username: "SP6INA".into(),
+        hrdlog_upload_code: secret("HRDLOG"),
+    }
+}
+
+const CALLS: [&str; 3] = ["SP1AAA", "SP2BBB", "SP3CCC"];
+
+fn log_with(target: UploadTarget) -> (DbHandle, Vec<i64>) {
+    let db = LogDatabase::open_in_memory().unwrap();
+    let ids = CALLS
+        .iter()
+        .enumerate()
+        .map(|(n, call)| {
+            let mut qso = QsoRecord::new(*call, "20m", "CW");
+            qso.qso_date = "20261225".into();
+            qso.time_on = format!("12{n:02}00");
+            let id = db.insert_qso(&qso).unwrap();
+            db.enqueue_upload(id, target, Enqueue::Now).unwrap();
+            id
+        })
+        .collect();
+    (DbHandle::new(Arc::new(Mutex::new(db))), ids)
+}
+
+fn on_db<T: Send + 'static>(
+    db: &DbHandle,
+    f: impl FnOnce(&LogDatabase) -> T + Send + 'static,
+) -> T {
+    db.write_blocking(move |db| Ok(f(db))).unwrap()
+}
+
+fn queue(db: &DbHandle, target: UploadTarget) -> crate::core::database::upload_queue::ServiceQueue {
+    on_db(db, move |db| {
+        db.upload_queue_summary()
+            .unwrap()
+            .remove(target.as_str())
+            .unwrap_or_default()
+    })
+}
+
+fn marked(db: &DbHandle, target: UploadTarget, ids: &[i64]) -> usize {
+    let ids = ids.to_vec();
+    on_db(db, move |db| {
+        ids.iter()
+            .filter(|id| {
+                let qso = db.get_qso_by_id(**id).unwrap().unwrap();
+                upload_status(&qso, target) == Some("Y")
+            })
+            .count()
+    })
+}
+
+/// Każda odłożona próba ma wyjść teraz, żeby test nie czekał minut.
+fn skip_waiting(db: &DbHandle) {
+    on_db(db, |db| db.skip_queue_delays().unwrap());
+}
+
+async fn until(what: &str, mut ready: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !ready() {
+        assert!(start.elapsed() < Duration::from_secs(20), "timeout: {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Uruchamia wykonawcę, aż kolejka serwisu nie ma czego wysłać; odłożone próby przyspiesza.
+async fn drain(hub: &UploadHub, db: &DbHandle, target: UploadTarget) {
+    until("queue", || {
+        let queue = queue(db, target);
+        if queue.waiting + queue.sending == 0 || queue.suspended.is_some() {
+            return true;
+        }
+        skip_waiting(db);
+        hub.wake(target);
+        false
+    })
+    .await;
+}
+
+fn hub(db: &DbHandle, base: &str) -> (UploadHub, mpsc::Receiver<UploadEvent>) {
+    UploadHub::with_endpoints(db.clone(), credentials(base), Endpoints::fake(base))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v160_4b_every_service_gets_each_qso_once() {
+    for target in HTTP_SERVICES {
+        let fake = Fake::start(&[]);
+        let (db, ids) = log_with(target);
+        let (hub, events) = hub(&db, &fake.base);
+        hub.start();
+        drain(&hub, &db, target).await;
+        assert_eq!(fake.records(), CALLS, "{target:?}");
+        assert_eq!(marked(&db, target, &ids), 3, "{target:?}");
+        until("view", || hub.view().of(target).total() == 0).await;
+        let mut sent = Vec::new();
+        until("events", || {
+            sent.extend(events.try_iter());
+            matches!(sent.last(), Some(UploadEvent::Settled { .. }))
+        })
+        .await;
+        let rows: usize = sent
+            .iter()
+            .map(|event| match event {
+                UploadEvent::Marked(ids) => ids.len(),
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(rows, 3, "{target:?}");
+    }
+}
+
+/// Zerwanie, ucięta treść, HTML i 5xx: QSO nigdy nie jest w serwisie dwa razy ani nie znika.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v160_4b_uncertain_answers_never_duplicate_nor_lose_a_qso() {
+    for target in HTTP_SERVICES {
+        for fault in [
+            Fault::LostReply,
+            Fault::CutReply,
+            Fault::Html,
+            Fault::Status(500, None),
+        ] {
+            let fake = Fake::start(&[fault]);
+            let (db, ids) = log_with(target);
+            let (hub, _events) = hub(&db, &fake.base);
+            hub.start();
+            drain(&hub, &db, target).await;
+            let left = queue(&db, target);
+            let label = format!("{target:?} {fault:?} {left:?}");
+            if detects_duplicates(target) {
+                assert_eq!(left.total(), 0, "{label}");
+            } else {
+                // Bez kontroli duplikatów decyduje operator, a pozostałe QSO idą dalej.
+                assert_eq!((left.unknown, left.total()), (1, 1), "{label}");
+                let arrived = !matches!(fault, Fault::Status(..));
+                assert_eq!(fake.records().len(), if arrived { 3 } else { 2 }, "{label}");
+                let action = if arrived {
+                    QueueAction::TreatAsSent
+                } else {
+                    QueueAction::SendAgain
+                };
+                on_db(&db, move |db| db.decide_queue_items(target, None, action)).unwrap();
+                drain(&hub, &db, target).await;
+            }
+            assert_eq!(fake.records(), CALLS, "{label}");
+            assert_eq!(marked(&db, target, &ids), 3, "{label}");
+        }
+    }
+}
+
+/// 401, 403 i 444 zatrzymują serwis po jednym żądaniu, także po ponownym uruchomieniu.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v160_4b_a_refusal_is_exactly_one_request() {
+    for target in HTTP_SERVICES {
+        for status in [401, 403, 444] {
+            let fake = Fake::start(&[Fault::Status(status, None)]);
+            let (db, ids) = log_with(target);
+            let (first, events) = hub(&db, &fake.base);
+            first.start();
+            until("suspended", || queue(&db, target).suspended.is_some()).await;
+            for _ in 0..5 {
+                skip_waiting(&db);
+                first.wake_all();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // „Restart”: nowy wykonawca na tej samej bazie.
+            on_db(&db, |db| db.recover_upload_queue(1).unwrap());
+            let (second, _events) = hub(&db, &fake.base);
+            second.start();
+            second.wake_all();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert_eq!(fake.requests(), 1, "{target:?} {status}");
+            assert!(
+                events
+                    .try_iter()
+                    .any(|event| matches!(event, UploadEvent::Suspended { .. })),
+                "{target:?}"
+            );
+            assert_eq!(queue(&db, target).total(), 3, "{target:?}: nothing lost");
+            on_db(&db, move |db| db.resume_upload_service(target).unwrap());
+            drain(&second, &db, target).await;
+            assert_eq!(fake.records(), CALLS, "{target:?} {status}");
+            assert_eq!(marked(&db, target, &ids), 3);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v160_4b_retry_after_is_respected() {
+    for target in HTTP_SERVICES {
+        let fake = Fake::start(&[Fault::Status(429, Some(900))]);
+        let (db, _) = log_with(target);
+        let (hub, _events) = hub(&db, &fake.base);
+        let before = crate::cloud::scheduler::now_unix();
+        let mut tally = AttemptResult::default();
+        assert_eq!(hub.0.step(target, &mut tally).await, Ok(true));
+        let batch = tally.sent.len();
+        assert_eq!(batch, 0);
+        // Pozostałe pozycje tej samej kolejki też nie idą wcześniej.
+        let queue = queue(&db, target);
+        assert_eq!(queue.total(), 3, "{target:?}");
+        assert!(
+            queue.next_at.unwrap() >= before + 900,
+            "{target:?} {queue:?}"
+        );
+        assert_eq!(
+            hub.0.step(target, &mut tally).await,
+            Ok(false),
+            "{target:?}"
+        );
+        assert_eq!(fake.requests(), 1, "{target:?}");
+    }
+}
+
+/// Awaria w każdym miejscu próby: po starcie w serwisie jest dokładnie jedno wystąpienie QSO,
+/// a wynik niepewny jest widoczny.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v160_4b_a_crash_at_any_point_neither_duplicates_nor_loses() {
+    #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+    enum Crash {
+        BeforeState,
+        AfterState,
+        AfterSending,
+        AfterResult,
+    }
+    for target in HTTP_SERVICES {
+        for crash in [
+            Crash::BeforeState,
+            Crash::AfterState,
+            Crash::AfterSending,
+            Crash::AfterResult,
+        ] {
+            let fake = Fake::start(&[]);
+            let (db, ids) = log_with(target);
+            let access = credentials(&fake.base);
+            if crash >= Crash::AfterState {
+                let for_payload = access.clone();
+                let attempt = on_db(&db, move |db| {
+                    db.take_upload_attempt(target, batch_limit(target), 1, &|qsos| {
+                        payload(qsos, &for_payload)
+                    })
+                    .unwrap()
+                    .unwrap()
+                });
+                if crash >= Crash::AfterSending {
+                    let outcomes = send(&attempt, &access, &Endpoints::fake(&fake.base)).await;
+                    if crash == Crash::AfterResult {
+                        on_db(&db, move |db| {
+                            db.finish_upload_attempt(&attempt.plan_id, &outcomes, 2)
+                                .unwrap()
+                        });
+                    }
+                }
+            }
+            let sent_before = fake.records().len();
+            on_db(&db, |db| db.recover_upload_queue(3).unwrap());
+            let (hub, _events) = hub(&db, &fake.base);
+            hub.start();
+            drain(&hub, &db, target).await;
+            let left = queue(&db, target);
+            let label = format!("{target:?} {crash:?} {left:?}");
+            let uncertain = matches!(crash, Crash::AfterState | Crash::AfterSending);
+            if detects_duplicates(target) || !uncertain {
+                assert_eq!(left.total(), 0, "{label}");
+            } else {
+                assert_eq!((left.unknown, left.total()), (1, 1), "{label}");
+                let action = if sent_before > 0 {
+                    QueueAction::TreatAsSent
+                } else {
+                    QueueAction::SendAgain
+                };
+                on_db(&db, move |db| db.decide_queue_items(target, None, action)).unwrap();
+                drain(&hub, &db, target).await;
+            }
+            assert_eq!(fake.records(), CALLS, "{label}");
+            assert_eq!(marked(&db, target, &ids), 3, "{label}");
+        }
+    }
+}
+
+/// LoTW: atrapą jest skrypt w miejscu TQSL, który dopisuje plik do „serwisu”.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v160_4b_lotw_goes_through_tqsl_in_one_batch() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (tqsl, code, received) = (
+        dir.path().join("tqsl"),
+        dir.path().join("code"),
+        dir.path().join("received"),
+    );
+    std::fs::write(
+        &tqsl,
+        format!(
+            "#!/bin/sh\nfor last; do :; done\ncat \"$last\" >> '{}'\necho x >> '{}.runs'\n\
+             exit \"$(cat '{}')\"\n",
+            received.display(),
+            received.display(),
+            code.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&tqsl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut access = credentials("http://127.0.0.1:1");
+    access.lotw_tqsl_path = tqsl.display().to_string();
+    let runs = || {
+        std::fs::read_to_string(format!("{}.runs", received.display()))
+            .map_or(0, |text| text.lines().count())
+    };
+
+    std::fs::write(&code, "0").unwrap();
+    let (db, ids) = log_with(UploadTarget::Lotw);
+    let endpoints = || Endpoints::fake("http://127.0.0.1:1");
+    let (hub, _events) = UploadHub::with_endpoints(db.clone(), access.clone(), endpoints());
+    hub.start();
+    drain(&hub, &db, UploadTarget::Lotw).await;
+    assert_eq!(runs(), 1);
+    assert_eq!(calls(&std::fs::read_to_string(&received).unwrap()), CALLS);
+    assert_eq!(marked(&db, UploadTarget::Lotw, &ids), 3);
+
+    // Odmowa LoTW (kod 2): jedno uruchomienie i wstrzymanie.
+    std::fs::write(&code, "2").unwrap();
+    let (db, ids) = log_with(UploadTarget::Lotw);
+    let (hub, _events) = UploadHub::with_endpoints(db.clone(), access, endpoints());
+    hub.start();
+    until("suspended", || {
+        queue(&db, UploadTarget::Lotw).suspended.is_some()
+    })
+    .await;
+    hub.wake(UploadTarget::Lotw);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(runs(), 2);
+    assert_eq!(marked(&db, UploadTarget::Lotw, &ids), 0);
+}
+
+/// Adresy serwisów są stałe; atrapa zastępuje je tylko w testach.
+#[test]
+fn v160_4b_service_addresses_are_the_official_ones() {
+    for (address, official) in [
+        (
+            crate::cloud::clublog::CLUBLOG_UPLOAD_URL,
+            "https://clublog.org/putlogs.php",
+        ),
+        (
+            crate::cloud::qrz::QRZ_LOGBOOK_URL,
+            "https://logbook.qrz.com/api",
+        ),
+        (
+            crate::cloud::hamqth::HAMQTH_UPLOAD_URL,
+            "https://www.hamqth.com/qso_realtime.php",
+        ),
+        (
+            crate::cloud::hrdlog::HRDLOG_UPLOAD_URL,
+            "https://robot.hrdlog.net/NewEntry.aspx",
+        ),
+    ] {
+        assert_eq!(address, official);
+    }
+}
+
+#[test]
+fn v160_4b_a_changed_login_is_seen_per_service() {
+    let old = credentials("http://127.0.0.1:1");
+    assert_eq!(old.changed_from(&old), Vec::<UploadTarget>::new());
+    let mut new = old.clone();
+    new.qrz_api_key = "TEST_SECRET_DO_NOT_USE_NEW".into();
+    new.station_callsign = "SP6XYZ".into();
+    assert_eq!(new.changed_from(&old), [UploadTarget::Qrz]);
+    new.cloudlog_station_id = "2".into();
+    assert_eq!(
+        new.changed_from(&old),
+        [UploadTarget::Qrz, UploadTarget::Cloudlog]
+    );
+    for target in UploadTarget::ALL {
+        assert!(old.configured(target), "{target:?}");
+        assert!(!UploadCredentials::default().configured(target));
+    }
+    assert!(!format!("{old:?}").contains("TEST_SECRET"));
+}
+
+/// Bez danych logowania kolejka czeka, a po ich podaniu rusza sama.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v160_4b_the_queue_waits_for_the_login() {
+    let fake = Fake::start(&[]);
+    let (db, _) = log_with(UploadTarget::Qrz);
+    let mut access = credentials(&fake.base);
+    access.qrz_api_key.clear();
+    let (hub, _events) = UploadHub::with_endpoints(db.clone(), access, Endpoints::fake(&fake.base));
+    hub.start();
+    until("snapshot", || hub.view().of(UploadTarget::Qrz).waiting == 3).await;
+    assert_eq!(fake.requests(), 0);
+    assert_eq!(
+        hub.set_credentials(credentials(&fake.base)),
+        [UploadTarget::Qrz]
+    );
+    hub.wake(UploadTarget::Qrz);
+    drain(&hub, &db, UploadTarget::Qrz).await;
+    assert_eq!(fake.records(), CALLS);
+}
+
+#[test]
+fn v160_4b_progress_counts_from_the_largest_queue() {
+    let summary = |waiting: usize| {
+        let queue = crate::core::database::upload_queue::ServiceQueue {
+            waiting,
+            rejected: 1,
+            ..Default::default()
+        };
+        QueueSummary::from([(UploadTarget::Qrz.as_str(), queue)])
+    };
+    let target = UploadTarget::Qrz;
+    let view = QueueView::default().next(summary(10));
+    assert_eq!(view.progress(target), Some((0, 10)));
+    let view = view.next(summary(4));
+    assert_eq!(view.progress(target), Some((6, 10)));
+    let view = view.next(summary(0));
+    assert_eq!(view.progress(target), None);
+    assert_eq!((view.decisions(), view.version), (1, 3));
+    assert_eq!(view.next(summary(2)).progress(target), Some((0, 2)));
+}

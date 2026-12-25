@@ -623,7 +623,8 @@ fn production_sources() -> Vec<SourceFile> {
 /// Audyt HIGH-02: kod produkcyjny za polem/wariantem `#[cfg(test)]` jest skanowany. Stary
 /// skaner ukrywał `impl EqslClient` (~209 linii, `src/cloud/eqsl.rs`) i `transport_for`
 /// (`src/gui/online_sync_upload.rs`); po naprawie oba bloki są widoczne — bez nowych `.lock()`
-/// ani naruszeń D-29 (limity 90 / 38 i 13 wyjątków bez zmian, pomiar 2026-12-07).
+/// ani naruszeń D-29 (limity 90 / 38 i 13 wyjątków bez zmian, pomiar 2026-12-07). Od
+/// `v1.6.0` #4 zamiast `transport_for` sprawdzany jest wykonawca kolejki, bo wysyła za niego.
 #[test]
 fn v141_audit_production_code_after_test_fields_is_scanned() {
     let sources = production_sources();
@@ -647,11 +648,12 @@ fn v141_audit_production_code_after_test_fields_is_scanned() {
         !eqsl.contains("endpoint: Option<String>"),
         "the test-only field is cut"
     );
-    let upload = code_of("src/gui/online_sync_upload.rs");
-    assert!(upload.contains("pub(crate) fn transport_for(target: UploadTarget)"));
+    let upload = code_of("src/cloud/upload_worker.rs");
+    assert!(upload.contains("pub struct UploadHub("));
+    assert!(upload.contains("async fn serve(&self, target: UploadTarget)"));
     assert!(
-        !upload.contains("Recording(Arc<Mutex"),
-        "the test-only variant is cut"
+        !upload.contains("eqsl: String"),
+        "the test-only endpoint is cut"
     );
 }
 
@@ -700,8 +702,9 @@ fn ratchet(name: &str, sites: &[String], limit: usize) -> Result<(), String> {
 /// silnika dyplomów w klatce;
 /// `v1.6.0` #1 (1D): 43 → 41 — alert ATNO i znaki WSJT-X z tej samej migawki co odznaki spotów;
 /// `v1.6.0` #2 (2A): 41 → 40 — jedna lista podpowiedzi stacji zamiast SCP i poprawek osobno;
-/// `v1.6.0` #3 (3A): 40 → 39 — dane słoneczne przychodzą z zadania w tle kanałem.
-const GUI_LOCK_LIMIT: usize = 39;
+/// `v1.6.0` #3 (3A): 40 → 39 — dane słoneczne przychodzą z zadania w tle kanałem;
+/// `v1.6.0` #4 (4B): 39 → 29 — kolejka wysyłki jest w bazie, a okno czyta gotową migawkę.
+const GUI_LOCK_LIMIT: usize = 29;
 /// W tym `log_db.lock()` — nie może dojść żaden nowy (`DbHandle`).
 const GUI_LOG_DB_LOCK_LIMIT: usize = 5;
 

@@ -1,82 +1,36 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
-use reqwest::Client;
+use crate::cloud::classify;
+use crate::core::upload_outcome::SendOutcome;
 
 /// Oficjalny endpoint uploadu ADIF w Club Log.
-const CLUBLOG_UPLOAD_URL: &str = "https://clublog.org/putlogs.php";
+pub(crate) const CLUBLOG_UPLOAD_URL: &str = "https://clublog.org/putlogs.php";
 
-/// Klient API serwisu Club Log (https://clublog.org)
-pub struct ClubLogClient {
-    client: Client,
-}
-
-impl Default for ClubLogClient {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ClubLogClient {
-    pub fn new() -> Self {
-        let client = crate::core::http::http_client_no_redirect(30);
-
-        Self { client }
-    }
-
-    /// Przesyła plik łączności ADIF do serwisu Club Log
-    pub async fn upload_adif(
-        &self,
-        callsign: &str,
-        email: &str,
-        password: &str,
-        api_key: &str,
-        adif_content: &str,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        if api_key.trim().is_empty() {
-            return Err("Brak klucza API ClubLog".into());
-        }
-        let client = self.client.clone();
-        let email = email.to_string();
-        let password = password.to_string();
-        let callsign = callsign.to_uppercase();
-        let api = api_key.trim().to_string();
-        let adif_bytes = adif_content.as_bytes().to_vec();
-
-        let form = reqwest::multipart::Form::new()
-            .text("email", email)
-            .text("password", password)
-            .text("callsign", callsign)
-            .text("api", api)
-            .part(
-                "file",
-                reqwest::multipart::Part::bytes(adif_bytes)
-                    .file_name("clublog_upload.adi")
-                    .mime_str("application/octet-stream")?,
-            );
-
-        // Oficjalny endpoint uploadu; pojedynczy POST bez automatycznego ponawiania.
-        let resp = client
-            .post(CLUBLOG_UPLOAD_URL)
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                crate::core::http::sanitize_network_error(&e).into()
-            })?;
-
-        let status = resp.status();
-        let body = crate::core::http::read_text_capped(resp, crate::core::http::API_RESPONSE_LIMIT)
-            .await?;
-
-        if status == reqwest::StatusCode::OK {
-            Ok(format!(
-                "Club Log: Łączności przyjęte pomyślnie. ({})",
-                body.trim()
-            ))
-        } else {
-            Err(format!("Club Log błąd: {} - {}", status, body.trim()).into())
-        }
+/// Wysyła plik ADIF do Club Log: jeden POST bez ponawiania i bez przekierowań. Plik jest
+/// dopisywany do logu; niczego w nim nie usuwa.
+pub async fn send_file(
+    endpoint: &str,
+    callsign: &str,
+    email: &str,
+    password: &str,
+    api_key: &str,
+    adif: &str,
+) -> SendOutcome {
+    let file =
+        reqwest::multipart::Part::bytes(adif.as_bytes().to_vec()).file_name("clublog_upload.adi");
+    let form = reqwest::multipart::Form::new()
+        .text("email", email.trim().to_string())
+        .text("password", password.to_string())
+        .text("callsign", callsign.trim().to_uppercase())
+        .text("api", api_key.trim().to_string())
+        .part("file", file);
+    let request = crate::core::http::http_client_no_redirect(60)
+        .post(endpoint)
+        .multipart(form);
+    match classify::exchange(request, &[password, api_key]).await {
+        Ok(reply) => classify::clublog_file(&reply),
+        Err(outcome) => outcome,
     }
 }
 

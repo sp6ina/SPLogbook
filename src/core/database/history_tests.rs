@@ -567,7 +567,8 @@ fn change_from_outside(db: &LogDatabase, random: &mut Random, step: usize, state
 
 /// Losowe edycje, zmiany zbiorcze i usunięcia przeplatane zmianami z zewnątrz: cofnięcie
 /// wszystkich daje stan początkowy ze zmianami z zewnątrz, a ponowienie końcowy, też gdy stos
-/// co krok jest liczony od nowa z historii.
+/// co krok jest liczony od nowa z historii. Znacznik „zmienione po wysłaniu” (`4B`) nie jest
+/// zmianą operatora ani częścią historii: cofnięcie po wysłaniu też zmienia wysłane QSO.
 #[test]
 fn v160_2b_undoing_everything_returns_to_the_start() {
     let mut asked = 0;
@@ -578,7 +579,13 @@ fn v160_2b_undoing_everything_returns_to_the_start() {
         let (db, ids) = log(&calls);
         let content = || -> State {
             let all = db.get_all_qsos_for_journal_with_extras(LOG).unwrap();
-            all.into_iter().map(|qso| (qso.id.unwrap(), qso)).collect()
+            all.into_iter()
+                .map(|mut qso| {
+                    qso.extra_fields
+                        .retain(|(name, _)| name != "APP_SPLOGBOOK_EQSL_CHANGED");
+                    (qso.id.unwrap(), qso)
+                })
+                .collect()
         };
         let mut states = vec![content()];
         let mut noted = HistoryStack::default();

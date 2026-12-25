@@ -395,6 +395,7 @@ impl LogDatabase {
                 replace_extra_fields(&tx, id, &qso.extra_fields)?;
             }
             if let (Some(before), Some(after)) = (before, self.snapshot_qso(id)?) {
+                self.note_change_after_upload(&before, &after)?;
                 set.record(
                     &tx,
                     QsoChange::Updated {

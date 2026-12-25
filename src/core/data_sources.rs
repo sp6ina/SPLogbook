@@ -86,7 +86,7 @@ impl DataSource {
 /// Serwisy, z którymi program łączy się tylko na polecenie operatora albo przy własnym
 /// przełączniku, więc nie ma ich w oknie „Źródła danych”. Nowy adres w kodzie trzeba
 /// dopisać tutaj z powodem albo do [`DataSource::hosts`].
-pub const OTHER_ADDRESSES: [(&str, &str); 21] = [
+pub const OTHER_ADDRESSES: [(&str, &str); 22] = [
     // Sprawdzenie znaku wpisanego przez operatora.
     ("callook.info", "callbook lookup of a typed callsign"),
     ("www.hamqth.com", "callbook lookup and log upload"),
@@ -95,6 +95,7 @@ pub const OTHER_ADDRESSES: [(&str, &str); 21] = [
     ("logbook.qrz.com", "log upload"),
     ("clublog.org", "log upload"),
     ("robot.hrdlog.net", "log upload"),
+    ("www.hrdlog.net", "web page of the log, opened on request"),
     (
         "www.eqsl.cc",
         "log upload, QSL download and the eQSL AG list",
