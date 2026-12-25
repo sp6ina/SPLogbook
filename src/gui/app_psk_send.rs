@@ -22,15 +22,15 @@ impl SpLogApp {
 
     /// Faza zdarzeń w tle: przekazuje zadaniu ustawienia i zgłoszenia.
     pub(crate) fn poll_psk_sending(&mut self) {
-        let enabled = self.config.data_sources.psk_send.enabled;
-        if !enabled {
-            self.hearing.sending.outbox.clear();
-        }
+        let rules = &self.config.data_sources.psk_send;
+        let enabled = rules.enabled;
+        let outbox = &mut self.hearing.sending.outbox;
+        outbox.retain(|report| report.is_allowed(rules));
         if enabled && self.hearing.sending.sender.is_none() {
             self.start_psk_sender();
         }
         let wanted = SendWanted {
-            enabled,
+            rules: self.config.data_sources.psk_send.clone(),
             station: self.psk_station(),
         };
         let sending = &mut self.hearing.sending;

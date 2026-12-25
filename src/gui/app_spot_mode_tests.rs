@@ -16,7 +16,7 @@ use crate::core::spot_alert::Condition;
 use crate::gui::state::SpotBadgeKind;
 
 /// Emisja i `SUBMODE` w dzienniku, a potem spot (kHz, komentarz) tej samej emisji.
-const SAME_MODE: [(&str, Option<&str>, f64, &str); 15] = [
+const SAME_MODE: [(&str, Option<&str>, f64, &str); 17] = [
     ("USB", None, 14_250.0, "SSB"),
     ("LSB", None, 7_150.0, "SSB"),
     ("SSB", Some("USB"), 14_250.0, "SSB"),
@@ -32,6 +32,8 @@ const SAME_MODE: [(&str, Option<&str>, f64, &str); 15] = [
     ("FT8", None, 14_074.0, "FT8"),
     ("RTTY-R", None, 14_085.0, "RTTY"),
     ("RTTY", Some("ASCI"), 14_085.0, "RTT"),
+    ("CWN", None, 14_020.0, "CW"),
+    ("RTTYR", None, 14_085.0, "RTTY"),
 ];
 
 fn stored(call: &str, khz: f64, mode: &str, submode: Option<&str>) -> QsoRecord {

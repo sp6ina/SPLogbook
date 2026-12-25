@@ -180,7 +180,9 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   off by default.
 - Reporting own QSOs to PSK Reporter, off by default and with a preview of the data. Only QSOs saved
   by hand in the entry form or in the contest window are reported, at most one packet every 5 minutes.
-  CW, SSB and AM are covered by the consent; FM, RTTY and PSK have separate switches. FM is off, because
+  CW, SSB and AM are covered by the consent; FM, RTTY and PSK have separate switches. Switching one of
+  them off withdraws its waiting reports at once. Mode names of a radio (`CW-U`, `FM-N`, `AM-N`) count as
+  CW, FM and AM; data variants (`USB-D`) are not reported. FM is off, because
   most FM contacts go through a repeater, and then the repeater is heard, not the station. The satellite
   segments (10 m to 13 cm) and the FM repeater segments of 10 m and 2 m in the IARU Region 1 band plans
   are not reported in any mode. On other frequencies the program does not know whether a contact went

@@ -501,3 +501,18 @@ fn all_calls(app: &SpLogApp) -> Vec<String> {
     let all = db.get_all_qsos_for_journal_with_extras(&app.active_journal.id);
     all.unwrap().into_iter().map(|qso| qso.callsign).collect()
 }
+
+/// Zgoda na emisję wycofana, zanim zgłoszenie trafiło do zadania, które wysyła pakiety.
+#[test]
+fn v160_3b_a_withdrawn_mode_leaves_the_outbox_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = sending_app(dir.path());
+    app.config.data_sources.psk_send.fm = true;
+    save(&mut app, "DL8TST");
+    tuned(&mut app, "F4TST", "FM", 145_500_000);
+    save_in_the_form(&mut app);
+    assert_eq!(outgoing(&app), ["DL8TST", "F4TST"]);
+    app.config.data_sources.psk_send.fm = false;
+    app.poll_psk_sending();
+    assert_eq!(outgoing(&app), ["DL8TST"]);
+}

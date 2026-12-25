@@ -8,6 +8,7 @@
 use super::ipfix::Station;
 use super::report::{Report, Reporter};
 use crate::core::feed::{FeedClock, FeedError, FeedGate, FeedSpec, Refusal};
+use crate::core::station::PskSendSettings;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -54,10 +55,11 @@ impl Default for Targets {
     }
 }
 
-/// Czego chce ekran. Wyłączenie i zmiana stacji czyszczą kolejkę.
+/// Czego chce ekran. Wyłączenie i zmiana stacji czyszczą kolejkę, a wycofanie zgody na jedną
+/// emisję usuwa z niej tylko tę emisję.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SendWanted {
-    pub enabled: bool,
+    pub rules: PskSendSettings,
     pub station: Option<Station>,
 }
 
@@ -223,9 +225,11 @@ impl Worker {
 
     async fn apply(&mut self, command: Command, wanted: &SendWanted) {
         match command {
-            // Zgłoszenie z chwili sprzed wyłączenia albo zmiany stacji przepada.
+            // Zgłoszenie z chwili sprzed wycofania zgody albo zmiany stacji przepada.
             Command::Report(report) => {
-                if wanted.enabled && wanted.station.as_ref() == Some(&report.station) {
+                if report.is_allowed(&wanted.rules)
+                    && wanted.station.as_ref() == Some(&report.station)
+                {
                     let offset = rand::random_range(0..=PSK_REPORT.jitter_secs);
                     self.reporter.add(*report, self.clock.now().mono, offset);
                 }
@@ -236,10 +240,11 @@ impl Worker {
     }
 
     async fn step(&mut self, wanted: &SendWanted) {
-        if !wanted.enabled || self.station != wanted.station {
+        if self.station != wanted.station {
             self.reporter.clear();
             self.station.clone_from(&wanted.station);
         }
+        self.reporter.keep_allowed(&wanted.rules);
         if self.wait_secs() == Some(0) {
             self.send_reports().await;
         }

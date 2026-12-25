@@ -297,3 +297,59 @@ fn v160_3a_a_test_packet_is_marked_and_holds_no_qso() {
     assert!(holds(b"\x02CW\x82"), "log source with the test bit");
     assert_eq!(reporter.queue().len(), 1);
 }
+
+/// Nazwy, które naprawdę podają sterowniki CAT, Hamlib i TCI. Wstęga jest tą samą emisją,
+/// a wariant danych nie jest fonią i nie wychodzi.
+#[test]
+fn v160_3b_mode_names_of_a_radio_are_recognised() {
+    let sent = |mode: &str, rules: &PskSendSettings| {
+        let mut record = qso("DL8TST");
+        record.mode = mode.to_string();
+        report_of(&record, None, Some(station()), rules, SAMPLE_TIME).map(|r| r.record.mode)
+    };
+    let default = PskSendSettings::default();
+    for mode in ["CW-U", "CW-L", "CW-R", "CWR", "CWU", "CWL", "CWN", "cw-u"] {
+        assert_eq!(sent(mode, &default).as_deref(), Ok("CW"), "{mode}");
+    }
+    for mode in ["AM-N", "AMN"] {
+        assert_eq!(sent(mode, &default).as_deref(), Ok("AM"), "{mode}");
+    }
+    for (mode, reported) in [
+        ("FM-N", "FM"),
+        ("FMN", "FM"),
+        ("NFM", "FM"),
+        ("RTTY-L", "RTTY"),
+        ("RTTY-R", "RTTY"),
+        ("RTTYR", "RTTY"),
+        ("PSK-R", "PSK"),
+    ] {
+        assert_eq!(sent(mode, &default), Err(NotReported::Mode), "{mode}");
+        assert_eq!(sent(mode, &all_modes()).as_deref(), Ok(reported), "{mode}");
+    }
+    for mode in [
+        "USB-D",
+        "LSB-D",
+        "AM-D",
+        "FM-D",
+        "DATA",
+        "DATA-U",
+        "DATA-L",
+        "DATA-R",
+        "DATA-FM",
+        "DATA-FM-N",
+        "PKTUSB",
+        "PKTLSB",
+        "PKTFM",
+        "DIGU",
+        "DIGL",
+        "DV",
+        "DD",
+        "C4FM",
+        "WFM",
+        "SAM",
+        "AFSK",
+        "UNKNOWN",
+    ] {
+        assert_eq!(sent(mode, &all_modes()), Err(NotReported::Mode), "{mode}");
+    }
+}

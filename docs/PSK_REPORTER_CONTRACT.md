@@ -1,6 +1,6 @@
 # PSK Reporter — official contract register (current as of 2026-12-25)
 
-Status: **CURRENT** — established for `v1.6.0` gate `3A`, corrected in `3A.1`.
+Status: **CURRENT** — established for `v1.6.0` gate `3A`, corrected in `3A.1` and `3B`.
 Purpose: the single place that records *what the service documents* and what SPLogbook does with
 it, so that no code change relies on memory, on another program or on a guess.
 
@@ -56,6 +56,13 @@ off by default and with a warning:
 - **FM**, because most FM contacts go through a repeater, and then the repeater is heard, not the
   station. It is meant for direct contacts only.
 - **RTTY** and **PSK**, because a decoding program may already report them.
+
+Switching one of them off withdraws the waiting reports of that mode at once; the others stay.
+
+A radio adds the sideband or the filter to the name of the mode. `CW-U`, `CW-R`, `CWR`, `FM-N` or
+`AM-N` are therefore reported as CW, FM and AM, by the same function that compares a spot with the log
+(`core::qso::station_mode`). A data variant (`USB-D`, `AM-D`, `DATA-U`, `PKTUSB`, `DIGU`) is not
+phone and is not reported.
 
 Never reported: QSOs from WSJT-X, JTDX and JS8Call and all their modes, ADIF imports, LAN, the REST
 API, plugins, spots, edits, undone and restored QSOs, digital voice, QSOs with an unknown, default or

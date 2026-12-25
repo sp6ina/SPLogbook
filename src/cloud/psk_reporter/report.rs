@@ -82,18 +82,27 @@ fn locator_text(locator: &str, length: usize) -> Option<String> {
     fits.then(|| locator.chars().take(length).collect())
 }
 
-/// Emisja do zgłoszenia według zgody operatora: CW, SSB i AM zawsze, FM, RTTY
-/// i PSK po włączeniu.
-fn reported_mode(qso: &QsoRecord, rules: &PskSendSettings) -> Option<String> {
-    let mode = crate::core::adif::AdifEngine::base_mode(&qso.mode, qso.submode.as_deref());
-    let allowed = match mode.as_str() {
+/// Czy operator zgadza się na zgłaszanie emisji `mode` (nazwa `MODE` z ADIF): CW, SSB i AM
+/// zawsze, FM, RTTY i PSK po włączeniu.
+fn is_allowed(mode: &str, rules: &PskSendSettings) -> bool {
+    match mode {
         "CW" | "SSB" | "AM" => true,
         "FM" => rules.fm,
         "RTTY" => rules.rtty,
         "PSK" => rules.psk,
         _ => false,
-    };
-    allowed.then_some(mode)
+    }
+}
+
+/// Emisja do zgłoszenia. Wstęga z radia (`CW-U`, `FM-N`) to ta sama emisja, a wariant danych
+/// (`AM-D`, `DATA-U`) nie jest fonią i nie jest zgłaszany.
+fn reported_mode(qso: &QsoRecord, rules: &PskSendSettings) -> Option<String> {
+    let mode = crate::core::adif::AdifEngine::base_mode(&qso.mode, qso.submode.as_deref());
+    if mode.ends_with("-D") {
+        return None;
+    }
+    let mode = crate::core::qso::station_mode(&mode, None);
+    is_allowed(&mode, rules).then_some(mode)
 }
 
 /// Czy QSO ma wpisaną łączność przez satelitę, przemiennik albo internet (`PROP_MODE` z ADIF).
@@ -192,6 +201,14 @@ pub struct Reporter {
     located: DescriptorUse,
 }
 
+impl Report {
+    /// Czy zgoda operatora nadal obejmuje emisję tego zgłoszenia.
+    #[must_use]
+    pub fn is_allowed(&self, rules: &PskSendSettings) -> bool {
+        rules.enabled && is_allowed(&self.record.mode, rules)
+    }
+}
+
 impl Reporter {
     #[must_use]
     pub fn new(session: u32) -> Self {
@@ -234,6 +251,11 @@ impl Reporter {
     /// Wycofuje zgłoszenie QSO, które operator zmienił albo usunął.
     pub fn withdraw(&mut self, qso_id: i64) {
         self.queue.retain(|report| report.qso_id != Some(qso_id));
+    }
+
+    /// Wycofuje zgłoszenia emisji, na które operator już się nie zgadza.
+    pub fn keep_allowed(&mut self, rules: &PskSendSettings) {
+        self.queue.retain(|report| report.is_allowed(rules));
     }
 
     pub fn clear(&mut self) {

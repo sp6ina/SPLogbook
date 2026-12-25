@@ -909,35 +909,36 @@ mod tests {
         .unwrap();
         let host_addr = host.local_addr();
 
+        // Stacje dołączają partiami tej wielkości, ile Host naraz liczy kluczy. 32 naraz z jednego
+        // adresu czekałyby w kolejce do Argon2id dłużej, niż trwa limit uścisku dłoni, i ponawiały
+        // próby: o wyniku decydowałaby szybkość komputera, a nie limit klientów.
         let mut peers = Vec::new();
-        for i in 0..MAX_ACTIVE_PEERS {
-            let (tx, _) = std::sync::mpsc::channel();
-            let p = SyncPeer::start(
-                host_addr,
-                format!("PEER_{i}"),
-                "shared_secret".to_string(),
-                tx,
-            );
-            peers.push(p);
+        while peers.len() < MAX_ACTIVE_PEERS {
+            let batch = MAX_HANDSHAKES.min(MAX_ACTIVE_PEERS - peers.len());
+            for _ in 0..batch {
+                let (tx, _) = std::sync::mpsc::channel();
+                peers.push(SyncPeer::start(
+                    host_addr,
+                    format!("PEER_{}", peers.len()),
+                    "shared_secret".to_string(),
+                    tx,
+                ));
+            }
+            wait_live(|| host.connected_peers() == peers.len()).await;
+            assert_eq!(host.connected_peers(), peers.len());
         }
-
-        wait_live(|| host.connected_peers() == MAX_ACTIVE_PEERS).await;
-        assert_eq!(host.connected_peers(), MAX_ACTIVE_PEERS);
+        let limit_reports = || {
+            (host_rx.try_iter())
+                .filter(|evt| matches!(evt, SyncEvent::Error(SyncError::ClientLimitReached)))
+                .count()
+        };
+        assert_eq!(limit_reports(), 0, "nobody was turned away below the limit");
 
         let s33 = tokio::net::TcpStream::connect(host_addr).await.unwrap();
         let p33_res = peer_handshake(s33, "PEER_33", "shared_secret").await;
 
-        let mut limit_reported = false;
-        while let Ok(evt) = host_rx.try_recv() {
-            if let SyncEvent::Error(SyncError::ClientLimitReached) = evt {
-                limit_reported = true;
-            }
-        }
-
-        assert!(
-            p33_res.is_err() || limit_reported,
-            "33rd peer connection must be rejected or reported as limit reached"
-        );
+        assert!(p33_res.is_err(), "33rd peer connection must be rejected");
+        assert_eq!(limit_reports(), 1, "the host reports why");
         assert_eq!(host.connected_peers(), MAX_ACTIVE_PEERS);
 
         for mut p in peers {

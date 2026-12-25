@@ -41,8 +41,19 @@ fn station(call: &str) -> Station {
 
 fn on(call: &str) -> SendWanted {
     SendWanted {
-        enabled: true,
+        rules: PskSendSettings {
+            enabled: true,
+            ..PskSendSettings::default()
+        },
         station: Some(station(call)),
+    }
+}
+
+/// Ta sama stacja z wyłączonym wysyłaniem.
+fn off(call: &str) -> SendWanted {
+    SendWanted {
+        rules: PskSendSettings::default(),
+        ..on(call)
     }
 }
 
@@ -121,10 +132,7 @@ async fn v160_3a_packets_leave_no_more_often_than_every_five_minutes() {
 #[tokio::test]
 async fn v160_3a_switched_off_nothing_leaves_and_the_queue_is_dropped() {
     let mut desk = desk();
-    let off = SendWanted {
-        enabled: false,
-        ..on("SP6INA")
-    };
+    let off = off("SP6INA");
     desk.add(&off, "DL8TST").await;
     assert_eq!(desk.worker.status.queue.len(), 0);
 
@@ -248,10 +256,7 @@ async fn v160_3a_switching_off_stops_a_packet_in_preparation() {
         while !gate.status(&PSK_REPORT, 0, clock.now()).in_flight {
             tokio::task::yield_now().await;
         }
-        sender.set(&SendWanted {
-            enabled: false,
-            ..wanted
-        });
+        sender.set(&off("SP6INA"));
         while !sender.status().queue.is_empty() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -259,4 +264,43 @@ async fn v160_3a_switching_off_stops_a_packet_in_preparation() {
     let limit = Duration::from_secs(20);
     tokio::time::timeout(limit, work).await.unwrap();
     assert_eq!(desk.received().len(), 0);
+}
+
+/// Wycofana zgoda na jedną emisję usuwa z kolejki tylko tę emisję, także zgłoszenie, które
+/// dopiero idzie do zadania.
+#[tokio::test]
+async fn v160_3b_a_withdrawn_mode_leaves_the_queue_and_the_rest_stays() {
+    let modes = [("FM", 0), ("RTTY", 1), ("PSK", 2)];
+    for (mode, switch) in modes {
+        let mut desk = desk();
+        let mut wanted = on("SP6INA");
+        (wanted.rules.fm, wanted.rules.rtty, wanted.rules.psk) = (true, true, true);
+        desk.worker.step(&wanted).await;
+        for (n, name) in ["CW", "SSB", "FM", "RTTY", "PSK"].into_iter().enumerate() {
+            let mut report = desk.report("SP6INA", &format!("DL{n}TST"));
+            report.record.mode = name.to_string();
+            let report = Command::Report(Box::new(report));
+            desk.worker.apply(report, &wanted).await;
+        }
+        let rules = &mut wanted.rules;
+        *[&mut rules.fm, &mut rules.rtty, &mut rules.psk][switch] = false;
+        desk.worker.step(&wanted).await;
+        let mut late = desk.report("SP6INA", "G4TST");
+        late.record.mode = mode.to_string();
+        let late = Command::Report(Box::new(late));
+        desk.worker.apply(late, &wanted).await;
+        desk.worker.step(&wanted).await;
+        let left: Vec<&str> = (desk.worker.status.queue.iter())
+            .map(|report| report.record.mode.as_str())
+            .collect();
+        let expected: Vec<&str> = (["CW", "SSB", "FM", "RTTY", "PSK"].into_iter())
+            .filter(|name| *name != mode)
+            .collect();
+        assert_eq!(left, expected, "{mode} switched off");
+        desk.clock.advance(300);
+        desk.worker.step(&wanted).await;
+        let packets = desk.received();
+        assert_eq!(packets.len(), 1);
+        assert!(!holds(&packets[0].1, mode), "{mode} left the station");
+    }
 }

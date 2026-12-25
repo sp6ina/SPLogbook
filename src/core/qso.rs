@@ -526,6 +526,15 @@ pub fn station_mode(mode: &str, submode: Option<&str>) -> String {
     if matches!(mode.as_str(), "PSK" | "MFSK" | "DYNAMIC") {
         return submode.unwrap_or(mode);
     }
+    // Hamlib, FlexRadio i TCI zapisują wstęgę bez kreski.
+    match mode.as_str() {
+        "CWU" | "CWL" | "CWN" => return "CW".to_string(),
+        "FMN" | "NFM" => return "FM".to_string(),
+        "AMN" => return "AM".to_string(),
+        "RTTYR" => return "RTTY".to_string(),
+        "PSK-R" | "PSKR" => return "PSK".to_string(),
+        _ => {}
+    }
     match mode.split_once('-') {
         Some((name @ ("CW" | "RTTY" | "FM" | "AM"), _)) => name.to_string(),
         _ => mode,
