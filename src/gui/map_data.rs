@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
-//! Dane i geometria mapy świata: kontury lądów, cień nocy, Wielkie Koło.
+//! Dane i geometria mapy świata: kontury lądów i cień nocy.
 //!
 //! Kontury lądów pochodzą z **Natural Earth 110m Land (Public Domain)**,
 //! <https://www.naturalearthdata.com/>. Zasób `assets/maps/ne_110m_land.bin` jest zwartym
@@ -310,61 +310,6 @@ pub fn night_column(lon_deg: f64, sub_lat_deg: f64, sub_lon_deg: f64) -> [f64; 5
     column
 }
 
-/// Łuk Wielkiego Koła (najkrótsza ścieżka) między dwoma punktami `(lat, lon)`, podzielony na
-/// segmenty na antypołudniku `±180°` (z punktami granicznymi interpolowanymi na krawędzi mapy).
-#[must_use]
-pub fn great_circle_segments(
-    from: (f64, f64),
-    to: (f64, f64),
-    steps: usize,
-) -> Vec<Vec<(f64, f64)>> {
-    let to_vec = |(lat, lon): (f64, f64)| {
-        let (la, lo) = (lat.to_radians(), lon.to_radians());
-        [la.cos() * lo.cos(), la.cos() * lo.sin(), la.sin()]
-    };
-    let v1 = to_vec(from);
-    let v2 = to_vec(to);
-    let dot = (v1[0] * v2[0] + v1[1] * v2[1] + v1[2] * v2[2]).clamp(-1.0, 1.0);
-    let omega = dot.acos();
-    let sin_omega = omega.sin();
-    let steps = steps.max(2);
-
-    let points: Vec<(f64, f64)> = (0..=steps)
-        .map(|i| {
-            let t = i as f64 / steps as f64;
-            if sin_omega.abs() < 1e-9 {
-                return (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
-            }
-            let w1 = ((1.0 - t) * omega).sin() / sin_omega;
-            let w2 = (t * omega).sin() / sin_omega;
-            let x = w1 * v1[0] + w2 * v2[0];
-            let y = w1 * v1[1] + w2 * v2[1];
-            let z = w1 * v1[2] + w2 * v2[2];
-            (z.atan2(x.hypot(y)).to_degrees(), y.atan2(x).to_degrees())
-        })
-        .collect();
-
-    let mut segments: Vec<Vec<(f64, f64)>> = vec![vec![points[0]]];
-    for pair in points.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        if (b.1 - a.1).abs() > 180.0 {
-            // Przejście przez antypołudnik: dosuń `b` do ciągłości i znajdź punkt graniczny.
-            let b_shifted = if b.1 < a.1 { b.1 + 360.0 } else { b.1 - 360.0 };
-            let edge = if b.1 < a.1 { 180.0 } else { -180.0 };
-            let t = (edge - a.1) / (b_shifted - a.1);
-            let lat_edge = a.0 + (b.0 - a.0) * t;
-            if let Some(last) = segments.last_mut() {
-                last.push((lat_edge, edge));
-            }
-            segments.push(vec![(lat_edge, -edge), b]);
-        } else if let Some(last) = segments.last_mut() {
-            last.push(b);
-        }
-    }
-    segments.retain(|segment| segment.len() >= 2);
-    segments
-}
-
 /// Etykieta pola Maidenhead (`AA`..`RR`) dla pola o indeksach `(kolumna lon 0..18, wiersz lat 0..18)`.
 #[must_use]
 pub fn maidenhead_field(lon_index: usize, lat_index: usize) -> String {
@@ -487,28 +432,6 @@ mod tests {
                 "lon {lon}: {classic} vs {ours}"
             );
         }
-    }
-
-    #[test]
-    fn great_circle_splits_at_the_antimeridian() {
-        // Tokio -> Honolulu przechodzi przez 180°.
-        let segments = great_circle_segments((35.7, 139.7), (21.3, -157.9), 48);
-        assert!(segments.len() >= 2, "łuk dzieli się na antypołudniku");
-        let first_end = segments[0].last().unwrap();
-        let second_start = segments[1].first().unwrap();
-        assert!((first_end.1.abs() - 180.0).abs() < 1e-6);
-        assert!((second_start.1.abs() - 180.0).abs() < 1e-6);
-        assert!((first_end.0 - second_start.0).abs() < 1e-6);
-        for segment in &segments {
-            for pair in segment.windows(2) {
-                assert!((pair[1].1 - pair[0].1).abs() < 180.0, "skok w segmencie");
-            }
-        }
-        // Bez przejścia: jeden segment.
-        assert_eq!(
-            great_circle_segments((51.1, 17.0), (40.7, -74.0), 36).len(),
-            1
-        );
     }
 
     #[test]

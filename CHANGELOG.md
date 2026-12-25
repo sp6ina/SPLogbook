@@ -257,6 +257,13 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 
 ### Fixed
 
+- World map: without the locator of the station the map drew the station, the path, the beam and the
+  day or night from a made-up place. Now it shows none of them and leads to the station settings.
+- World map: the antenna beam is drawn along the surface of the Earth, like the path. Before, it was
+  drawn by its angle on the screen, which a flat map does not keep (for Poland and 40° it was more than
+  30° off).
+- World map: a click on the compass turned the antenna and also tuned the radio to a spot under the
+  compass. Now it only turns the antenna.
 - A callsign of an unknown country no longer keeps the country, the distance and the award status of
   the station typed before it.
 - Data of the other station in the entry form: an answer from an online callbook or the local

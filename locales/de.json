@@ -2793,5 +2793,6 @@
   "data_sources.last_sent": "Zuletzt gesendet: {age}",
   "data_sources.last_error": "Letzter Fehler: {error}",
   "data_sources.open_psk": "Vorschau und Zustimmung…",
-  "data_sources.other": "Andere Verbindungen entstehen auf Ihren Befehl oder haben einen eigenen Schalter: Callbook, Log-Upload und Abruf von Bestätigungen, WSPR, Datenbanken, Plugins und neue Programmversionen. Der Kalender lädt nichts herunter."
+  "data_sources.other": "Andere Verbindungen entstehen auf Ihren Befehl oder haben einen eigenen Schalter: Callbook, Log-Upload und Abruf von Bestätigungen, WSPR, Datenbanken, Plugins und neue Programmversionen. Der Kalender lädt nichts herunter.",
+  "map.no_locator": "Kein Stationslocator: Die Karte zeigt weder Station noch Funkweg noch Antennenkeule."
 }

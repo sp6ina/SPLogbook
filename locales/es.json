@@ -2793,5 +2793,6 @@
   "data_sources.last_sent": "Último envío: {age}",
   "data_sources.last_error": "Último error: {error}",
   "data_sources.open_psk": "Vista previa y permiso…",
-  "data_sources.other": "Las demás conexiones se hacen por orden suya o tienen su propio interruptor: callbook, envío del log y descarga de confirmaciones, WSPR, bases de datos, complementos y versiones nuevas. El calendario no descarga nada."
+  "data_sources.other": "Las demás conexiones se hacen por orden suya o tienen su propio interruptor: callbook, envío del log y descarga de confirmaciones, WSPR, bases de datos, complementos y versiones nuevas. El calendario no descarga nada.",
+  "map.no_locator": "Falta el localizador de la estación: el mapa no muestra la estación, el trayecto ni el haz."
 }

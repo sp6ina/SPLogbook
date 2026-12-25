@@ -3,7 +3,8 @@
 
 use std::f64::consts::PI;
 
-const EARTH_RADIUS_KM: f64 = 6371.0;
+/// Średni promień Ziemi.
+pub const EARTH_RADIUS_KM: f64 = 6371.0;
 const DEG_TO_RAD: f64 = PI / 180.0;
 const RAD_TO_DEG: f64 = 180.0 / PI;
 

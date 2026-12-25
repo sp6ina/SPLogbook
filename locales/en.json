@@ -2793,5 +2793,6 @@
   "data_sources.last_sent": "Last sent: {age}",
   "data_sources.last_error": "Last error: {error}",
   "data_sources.open_psk": "Preview and consent…",
-  "data_sources.other": "Other connections are made on your command or have their own switch: callbook lookup, log upload and confirmation download, WSPR, databases, plugins and new versions of the program. The calendar downloads nothing."
+  "data_sources.other": "Other connections are made on your command or have their own switch: callbook lookup, log upload and confirmation download, WSPR, databases, plugins and new versions of the program. The calendar downloads nothing.",
+  "map.no_locator": "No station locator: the map does not show the station, the path or the beam."
 }

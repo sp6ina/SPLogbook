@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
-use crate::core::geo::{Coordinates, calculate_solar_position, locator_to_coordinates};
+use crate::core::geo::{
+    Coordinates, calculate_solar_position, distance_text, locator_to_coordinates,
+};
 use crate::core::i18n::{Msg, key, tr};
+use crate::core::map_projection::{Edges, MapProjection, Route, path, sector, sector_outline};
 use crate::gui::app::SpLogApp;
 use crate::gui::bandmap_spots::spot_tooltip;
 use crate::gui::map_data;
+use crate::gui::map_view::MapView;
 use crate::gui::spot_status::legend;
 use crate::gui::theme::{ColorExt, ThemeExt, undock_button};
 use eframe::egui;
@@ -229,11 +233,6 @@ fn compass_center(canvas: egui::Rect, radius: f32) -> egui::Pos2 {
     canvas.right_top() + egui::vec2(-(radius + 8.0), radius + 8.0)
 }
 
-/// Współczynnik skali nakładek (wiązka, bum) względem mniejszego boku płótna.
-fn overlay_scale(canvas: egui::Rect) -> f32 {
-    (canvas.width().min(canvas.height()) / 400.0).clamp(0.5, 1.0)
-}
-
 pub fn render_world_map_window(app: &mut SpLogApp, ctx: &egui::Context) {
     if !app.views.panel_world_map.visible {
         return;
@@ -383,9 +382,8 @@ pub fn render_world_map_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
         let day_of_year = now.day_of_year() as u32;
         let utc_hour_f64 = now.hour() as f64 + now.minute() as f64 / 60.0;
 
-        // Współrzędne mojej stacji
-        let my_coords = locator_to_coordinates(&app.config.station.gridsquare)
-            .unwrap_or(Coordinates::new(51.1079, 17.0385));
+        // Bez lokatora nie ma stacji: ani trasy, ani dnia i nocy „u mnie”.
+        let my_coords = locator_to_coordinates(&app.config.station.gridsquare).ok();
 
         // Współrzędne stacji DX
         let dx_coords = if app.entry.grid.len() >= 4 {
@@ -397,10 +395,11 @@ pub fn render_world_map_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 .map(|info| Coordinates::new(info.latitude, info.longitude))
         };
 
-        let my_solar = calculate_solar_position(my_coords, day_of_year, utc_hour_f64);
+        let my_solar = my_coords.map(|at| calculate_solar_position(at, day_of_year, utc_hour_f64));
+        let route = (my_coords.zip(dx_coords)).map(|(from, to)| Route::between(from, to));
         let beam_az = beam_azimuth(
             &app.cat.rotor_state,
-            dx_coords.map(|_| app.entry.active_bearing_deg as f32),
+            route.map(|route| route.short_deg as f32),
         );
 
         let day_of_year_f64 = day_of_year as f64;
@@ -450,45 +449,60 @@ pub fn render_world_map_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
                         .size(11.0)
                         .color(palette.accent),
                 );
-                if my_solar.is_grayline {
-                    ui.colored_label(
-                        palette.success,
-                        format!("● {}", tr(key::MAP_MY_IN_GRAYLINE, lang)),
-                    );
-                } else if my_solar.elevation > 0.0 {
-                    icon_label(
-                        ui,
-                        MapIcon::Sun,
-                        palette.text_primary,
-                        tr(key::MAP_DAY, lang),
-                    );
-                } else {
-                    icon_label(ui, MapIcon::Moon, palette.accent, tr(key::MAP_NIGHT, lang));
+                match my_solar {
+                    None => {
+                        ui.label(tr(key::MAP_NO_LOCATOR, lang));
+                        if ui
+                            .small_button(tr(key::WIZARD_SETUP_STATION, lang))
+                            .clicked()
+                        {
+                            app.gui.chrome.show_welcome_wizard = true;
+                            app.gui.chrome.wizard_tab = 0;
+                        }
+                    }
+                    Some(solar) if solar.is_grayline => {
+                        ui.colored_label(
+                            palette.success,
+                            format!("● {}", tr(key::MAP_MY_IN_GRAYLINE, lang)),
+                        );
+                    }
+                    Some(solar) if solar.elevation > 0.0 => {
+                        icon_label(
+                            ui,
+                            MapIcon::Sun,
+                            palette.text_primary,
+                            tr(key::MAP_DAY, lang),
+                        );
+                    }
+                    Some(_) => {
+                        icon_label(ui, MapIcon::Moon, palette.accent, tr(key::MAP_NIGHT, lang));
+                    }
                 }
 
                 if let Some(dx_c) = dx_coords {
                     let dx_solar = calculate_solar_position(dx_c, day_of_year, utc_hour_f64);
                     ui.separator();
-                    ui.label(
-                        egui::RichText::new(
-                            Msg::new(key::MAP_DX_AZIMUTH)
-                                .arg("dist", app.active_distance_display())
-                                .arg("bearing", format!("{:.0}", app.entry.active_bearing_deg))
-                                .text(lang),
-                        )
-                        .strong()
-                        .size(11.0),
-                    );
-                    if ui
-                        .small_button(
-                            Msg::new(key::QSO_ROTATE_BEARING)
-                                .arg("bearing", format!("{:.0}", app.entry.active_bearing_deg))
-                                .text(lang),
-                        )
-                        .on_hover_text(tr(key::MAP_ROTOR_TOOLTIP, lang))
-                        .clicked()
-                    {
-                        app.rotate_antenna_to(app.entry.active_bearing_deg as f32);
+                    if let Some(route) = route {
+                        let bearing = format!("{:.0}", route.short_deg);
+                        let unit = &app.config.distance_unit;
+                        ui.label(
+                            egui::RichText::new(
+                                Msg::new(key::MAP_DX_AZIMUTH)
+                                    .arg("dist", distance_text(route.short_km, unit))
+                                    .arg("bearing", &bearing)
+                                    .text(lang),
+                            )
+                            .strong()
+                            .size(11.0),
+                        );
+                        let rotate = Msg::new(key::QSO_ROTATE_BEARING).arg("bearing", bearing);
+                        if ui
+                            .small_button(rotate.text(lang))
+                            .on_hover_text(tr(key::MAP_ROTOR_TOOLTIP, lang))
+                            .clicked()
+                        {
+                            app.rotate_antenna_to(route.short_deg as f32);
+                        }
                     }
                     if dx_solar.is_grayline {
                         ui.colored_label(
@@ -622,17 +636,13 @@ pub fn render_world_map_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
         ui.data_mut(|d| d.insert_temp(id, state));
         let pan_px = egui::vec2(state.pan.x * rect.width(), state.pan.y * rect.height());
 
-        // Pomocnik projekcji: (lat, lon) -> Pos2
-        let project = |lat: f64, lon: f64| -> egui::Pos2 {
-            let base_x = ((lon + 180.0) / 360.0) as f32 * rect.width();
-            let base_y = ((90.0 - lat) / 180.0) as f32 * rect.height();
-            let center_x = rect.width() / 2.0;
-            let center_y = rect.height() / 2.0;
-            let zoomed_x = (base_x - center_x) * state.zoom + center_x + pan_px.x;
-            let zoomed_y = (base_y - center_y) * state.zoom + center_y + pan_px.y;
-            egui::pos2(rect.min.x + zoomed_x, rect.min.y + zoomed_y)
+        let view = MapView {
+            projection: MapProjection::World,
+            rect,
+            zoom: state.zoom,
+            pan: pan_px,
         };
-        let overlay = overlay_scale(canvas_rect);
+        let project = |lat: f64, lon: f64| view.pos(Coordinates::new(lat, lon));
 
         // F-03: warstwa bazowa (siatka geograficzna, nazwy oceanów, lądy, linia brzegowa,
         // siatka lokatorów) powstaje tylko po zmianie płótna, przybliżenia, przesunięcia,
@@ -711,9 +721,20 @@ pub fn render_world_map_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
         let moon_pos = project(antisolar_lat, antisolar_lon);
         paint_map_icon(&painter, MapIcon::Moon, moon_pos, 14.0, map.moon);
 
-        // Interaktywne spoty DX Cluster nanoszone na żywo na mapę
-        let hover_pos = ui.input(|i| i.pointer.hover_pos());
+        // Kompas zasłania mapę pod sobą: klik w niego obraca antenę i nie trafia w spot.
+        let compass = (app.world_map.show_compass)
+            .then(|| compass_radius(canvas_rect))
+            .flatten()
+            .map(|radius| (compass_center(canvas_rect, radius), radius));
+        let pointer = ui.input(|i| i.pointer.hover_pos());
+        let on_compass = compass
+            .zip(pointer)
+            .filter(|((center, radius), pos)| (*pos - *center).length() <= *radius)
+            .map(|((center, _), pos)| pos - center);
+        let hover_pos = pointer.filter(|_| on_compass.is_none());
         let clicked = response.clicked();
+
+        // Interaktywne spoty DX Cluster nanoszone na żywo na mapę
         let mut tune_target = None;
 
         // W zawodach symbol i kolor statusu zawodów zamiast trójkąta w kolorze pasma.
@@ -861,76 +882,35 @@ pub fn render_world_map_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
             );
         }
 
-        // Znacznik stacji własnej (My QTH) i punkt początkowy wiązki
-        let my_pos = project(my_coords.latitude, my_coords.longitude);
-
-        // Rysowanie wiązki promieniowania anteny (Beam Lobe) oraz mechanicznego boomu
-        if app.world_map.show_beam_lobe
-            && let Some(az) = beam_az
-        {
-            let half_beam = (app.world_map.beamwidth_deg * 0.5).clamp(10.0, 60.0);
-            let lobe_len = 65.0_f32 * overlay;
-
-            // Rysowanie wachlarza wiązki (Polygon)
-            let mut lobe_pts = vec![my_pos];
-            let steps = 12;
-            for i in 0..=steps {
-                let frac = i as f32 / steps as f32;
-                let angle_deg = (az - half_beam) + (half_beam * 2.0) * frac;
-                let rad = (angle_deg - 90.0).to_radians();
-                let pt = my_pos + egui::vec2(rad.cos() * lobe_len, rad.sin() * lobe_len);
-                lobe_pts.push(pt);
+        if let Some(station) = my_coords {
+            if app.world_map.show_beam_lobe
+                && let Some(az) = beam_az
+            {
+                let painter = painter.with_clip_rect(canvas_rect.intersect(view.bounds()));
+                let width = app.world_map.beamwidth_deg.clamp(20.0, 120.0);
+                draw_beam(&painter, &view, &palette, station, (az, width));
             }
-            let lobe_fill = map.beam_fill;
-            painter.add(egui::Shape::convex_polygon(
-                lobe_pts,
-                lobe_fill,
-                egui::Stroke::new(1.0_f32, map.beam_stroke),
-            ));
-
-            // Oś główna wiązki (Promieniowanie główne - szmaragdowy kolor)
-            let main_rad = (az - 90.0).to_radians();
-            let main_tip = my_pos
-                + egui::vec2(
-                    main_rad.cos() * (lobe_len + 15.0),
-                    main_rad.sin() * (lobe_len + 15.0),
+            let my_pos = view.pos(station);
+            painter.circle_filled(my_pos, 6.0, palette.accent);
+            painter.circle_stroke(
+                my_pos,
+                9.0,
+                egui::Stroke::new(1.5_f32, palette.text_primary),
+            );
+            if let Some(label) =
+                home_label(&app.config.station.callsign, &app.config.station.gridsquare)
+            {
+                painter.text(
+                    my_pos + egui::vec2(10.0, -5.0),
+                    egui::Align2::LEFT_CENTER,
+                    label,
+                    egui::FontId::proportional(10.0),
+                    palette.accent,
                 );
-            painter.line_segment(
-                [my_pos, main_tip],
-                egui::Stroke::new(2.0_f32, palette.success),
-            );
-
-            // Oś mechaniczna (Boom anteny / tył 180° - subtelny szary)
-            let boom_rad = (az + 90.0).to_radians();
-            let boom_len = 32.0 * overlay;
-            let boom_tip =
-                my_pos + egui::vec2(boom_rad.cos() * boom_len, boom_rad.sin() * boom_len);
-            painter.line_segment(
-                [my_pos, boom_tip],
-                egui::Stroke::new(1.5_f32, palette.text_muted),
-            );
+            }
         }
 
-        // Znacznik stacji własnej (My QTH)
-        painter.circle_filled(my_pos, 6.0, palette.accent);
-        painter.circle_stroke(
-            my_pos,
-            9.0,
-            egui::Stroke::new(1.5_f32, palette.text_primary),
-        );
-        if let Some(label) =
-            home_label(&app.config.station.callsign, &app.config.station.gridsquare)
-        {
-            painter.text(
-                my_pos + egui::vec2(10.0, -5.0),
-                egui::Align2::LEFT_CENTER,
-                label,
-                egui::FontId::proportional(10.0),
-                palette.accent,
-            );
-        }
-
-        // Znacznik stacji DX oraz linia ortodromy (Great Circle trajectory - sferyczna interpolacja SLERP)
+        // Znacznik stacji DX oraz droga krótka po powierzchni Ziemi
         if let Some(dx_c) = dx_coords {
             let dx_pos = project(dx_c.latitude, dx_c.longitude);
             painter.circle_filled(dx_pos, 6.0, palette.danger);
@@ -953,30 +933,15 @@ pub fn render_world_map_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 palette.danger,
             );
 
-            // Wielkie Koło (najkrótsza ścieżka) ze stacji własnej do DX, dzielone na
-            // antypołudniku ±180° (łuk dochodzi do krawędzi mapy i wraca po drugiej stronie).
-            for segment in map_data::great_circle_segments(
-                (my_coords.latitude, my_coords.longitude),
-                (dx_c.latitude, dx_c.longitude),
-                72,
-            ) {
-                let pts: Vec<egui::Pos2> = segment
-                    .iter()
-                    .map(|(lat, lon)| project(*lat, *lon))
-                    .collect();
-                painter.add(egui::Shape::line(
-                    pts,
-                    egui::Stroke::new(1.5_f32, palette.success),
-                ));
+            if let Some((station, route)) = my_coords.zip(route) {
+                let points = path(station, route.short_deg, route.short_km);
+                painter.extend(view.lines(&points, egui::Stroke::new(1.5_f32, palette.success)));
             }
         }
 
         // Widżet Róży Kompasu Azymutalnego (Azimuthal Compass Rose Overlay)
         // Promień zależy od rozmiaru płótna; na bardzo małym kafelku kompas jest ukryty.
-        if app.world_map.show_compass
-            && let Some(compass_radius) = compass_radius(canvas_rect)
-        {
-            let compass_center = compass_center(canvas_rect, compass_radius);
+        if let Some((compass_center, compass_radius)) = compass {
             let cardinal_inset = compass_radius * 0.2;
 
             // Tarcza kompasu
@@ -1045,23 +1010,38 @@ pub fn render_world_map_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 );
             }
 
-            // Interaktywny klik na tarczy kompasu -> bezpośredni obrót rotatora na kliknięty kąt
-            if clicked && let Some(pos) = hover_pos {
-                let diff = pos - compass_center;
-                if diff.length() <= compass_radius {
-                    // Kąt w radianach względem osi X (prawo)
-                    let click_rad = diff.y.atan2(diff.x);
-                    // Konwersja na azymut geograficzny (0° = Północ/góra, 90° = Wschód/prawo)
-                    let mut click_az = click_rad.to_degrees() + 90.0;
-                    if click_az < 0.0 {
-                        click_az += 360.0;
-                    }
-                    click_az %= 360.0;
-                    app.rotate_antenna_to(click_az);
-                }
+            // Klik w tarczę obraca antenę na wskazany kierunek (góra = północ).
+            if clicked && let Some(from_center) = on_compass {
+                let bearing = from_center.x.atan2(-from_center.y).to_degrees();
+                app.rotate_antenna_to(bearing.rem_euclid(360.0));
             }
         }
     });
+}
+
+/// Zasięg wiązki na mapie. To znak kierunku i szerokości, a nie zasięg łączności.
+const BEAM_REACH_KM: f64 = 5000.0;
+
+/// Wiązka anteny po powierzchni Ziemi: wycinek `width` stopni w kierunku `bearing`, oś główna
+/// i krótki odcinek w stronę tyłu anteny.
+fn draw_beam(
+    painter: &egui::Painter,
+    view: &MapView,
+    palette: &crate::gui::theme::Palette,
+    station: Coordinates,
+    (bearing, width): (f32, f32),
+) {
+    let (bearing, width) = (f64::from(bearing), f64::from(width));
+    let area = sector(station, bearing, width, BEAM_REACH_KM);
+    let area = view.projection.mesh(&area, Edges::Sphere);
+    painter.add(view.mesh(&area, |_| palette.map.beam_fill));
+    let outline = sector_outline(station, bearing, width, BEAM_REACH_KM);
+    let stroke = |width: f32, color| egui::Stroke::new(width, color);
+    painter.extend(view.lines(&outline, stroke(1.0, palette.map.beam_stroke)));
+    let axis = path(station, bearing, BEAM_REACH_KM * 1.2);
+    painter.extend(view.lines(&axis, stroke(2.0, palette.success)));
+    let back = path(station, bearing + 180.0, BEAM_REACH_KM * 0.4);
+    painter.extend(view.lines(&back, stroke(1.5, palette.text_muted)));
 }
 
 /// Warstwa bazowa mapy jako lista kształtów (F-03): siatka geograficzna, nazwy oceanów, lądy
@@ -1325,13 +1305,5 @@ mod tests {
             // Tarcza nie zasłania więcej niż ułamek mniejszego boku.
             assert!(radius * 2.0 <= side * 0.5, "{side}");
         }
-    }
-
-    #[test]
-    fn overlay_scale_is_bounded() {
-        assert_eq!(overlay_scale(canvas(100.0, 80.0)), 0.5);
-        assert_eq!(overlay_scale(canvas(3000.0, 2000.0)), 1.0);
-        let mid = overlay_scale(canvas(600.0, 300.0));
-        assert!((0.5..=1.0).contains(&mid));
     }
 }

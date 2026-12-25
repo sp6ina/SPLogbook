@@ -2793,5 +2793,6 @@
   "data_sources.last_sent": "Ostatnio wysłano: {age}",
   "data_sources.last_error": "Ostatni błąd: {error}",
   "data_sources.open_psk": "Podgląd i zgoda…",
-  "data_sources.other": "Pozostałe połączenia powstają na Twoje polecenie albo mają własny przełącznik: sprawdzanie znaku w callbooku, wysyłanie dziennika i pobieranie potwierdzeń, WSPR, bazy danych, wtyczki i nowe wersje programu. Kalendarz niczego nie pobiera."
+  "data_sources.other": "Pozostałe połączenia powstają na Twoje polecenie albo mają własny przełącznik: sprawdzanie znaku w callbooku, wysyłanie dziennika i pobieranie potwierdzeń, WSPR, bazy danych, wtyczki i nowe wersje programu. Kalendarz niczego nie pobiera.",
+  "map.no_locator": "Brak lokatora stacji: mapa nie pokazuje stacji, trasy ani wiązki."
 }

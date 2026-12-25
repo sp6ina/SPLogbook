@@ -2793,5 +2793,6 @@
   "data_sources.last_sent": "Dernier envoi : {age}",
   "data_sources.last_error": "Dernière erreur : {error}",
   "data_sources.open_psk": "Aperçu et accord…",
-  "data_sources.other": "Les autres connexions se font sur votre ordre ou ont leur propre réglage : callbook, envoi du journal et réception des confirmations, WSPR, bases de données, extensions et nouvelles versions. Le calendrier ne télécharge rien."
+  "data_sources.other": "Les autres connexions se font sur votre ordre ou ont leur propre réglage : callbook, envoi du journal et réception des confirmations, WSPR, bases de données, extensions et nouvelles versions. Le calendrier ne télécharge rien.",
+  "map.no_locator": "Aucun locator de station : la carte n'affiche ni la station, ni le trajet, ni le faisceau."
 }

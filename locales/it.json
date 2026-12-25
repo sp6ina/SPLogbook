@@ -2793,5 +2793,6 @@
   "data_sources.last_sent": "Ultimo invio: {age}",
   "data_sources.last_error": "Ultimo errore: {error}",
   "data_sources.open_psk": "Anteprima e consenso…",
-  "data_sources.other": "Le altre connessioni avvengono su tuo comando o hanno un proprio interruttore: callbook, invio del log e scarico delle conferme, WSPR, database, plugin e nuove versioni. Il calendario non scarica nulla."
+  "data_sources.other": "Le altre connessioni avvengono su tuo comando o hanno un proprio interruttore: callbook, invio del log e scarico delle conferme, WSPR, database, plugin e nuove versioni. Il calendario non scarica nulla.",
+  "map.no_locator": "Manca il locatore della stazione: la mappa non mostra la stazione, il percorso né il fascio."
 }

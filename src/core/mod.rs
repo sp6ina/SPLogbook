@@ -43,6 +43,7 @@ pub mod ingest;
 pub mod log_cells;
 pub mod log_index;
 pub mod lotw_users;
+pub mod map_projection;
 pub mod palette_search;
 pub mod pga;
 pub mod prefix;

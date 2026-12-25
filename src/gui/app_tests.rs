@@ -15224,6 +15224,8 @@ mod hearing;
 mod large_delete;
 #[path = "app_log_grid_tests.rs"]
 mod log_grid;
+#[path = "app_map_tests.rs"]
+mod map;
 #[path = "app_palette_tests.rs"]
 mod palette;
 #[path = "app_profiles_tests.rs"]

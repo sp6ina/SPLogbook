@@ -36,6 +36,7 @@ pub mod journal_manager;
 pub mod log_grid;
 pub mod logbook_table;
 pub mod map_data;
+pub mod map_view;
 pub mod marketplace;
 pub mod menu;
 pub mod mini_hud;
