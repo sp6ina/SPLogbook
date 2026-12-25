@@ -3,9 +3,11 @@
 
 //! Online synchronization UI state (LoTW, eQSL, Club Log, etc.).
 
+use crate::cloud::confirm_fetch::NewQsosMark;
 use crate::cloud::confirm_fetch::{FetchDone, FetchError};
 use crate::cloud::upload_plan::UploadTarget;
 use crate::cloud::upload_worker::UploadEvent;
+use crate::cloud::wavelog::{ServerInfo, WavelogError};
 use crate::core::confirm_sync::ConfirmService;
 use crate::core::database::confirm_match::{Applied, CardRequest};
 use crate::core::database::upload_checkpoint::InterruptedUploadPlan;
@@ -14,6 +16,7 @@ use crate::core::log_compare::Comparison;
 use crate::gui::clublog_view::ClubLogUi;
 use crate::gui::confirm_fetch_view::ConfirmUi;
 use crate::gui::online_sync_upload::FirstUpload;
+use crate::gui::wavelog_view::WavelogUi;
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
@@ -78,6 +81,9 @@ pub enum SyncEffect {
     Fetched(ConfirmService, Box<Result<FetchDone, FetchError>>),
     /// Wynik porównania dziennika z QRZ.
     Compared(String, Box<Result<Comparison, FetchError>>),
+    WavelogChecked(Box<Result<ServerInfo, WavelogError>>),
+    /// QSO dopisane w Wavelog, porównane z dziennikiem.
+    WavelogNew(String, Box<Result<(Comparison, NewQsosMark), FetchError>>),
     /// Prośby o kartę z Club Log dla dziennika.
     CardRequests(String, Box<Result<Vec<CardRequest>, FetchError>>),
     /// Czekające potwierdzenia, które znalazły swoje QSO.
@@ -128,6 +134,9 @@ pub struct OnlineSyncUiState {
     pub confirm: ConfirmUi,
     /// Zakładka Club Log: praca w tle i prośby o kartę.
     pub clublog: ClubLogUi,
+    /// Trwa odczyt potwierdzeń z Wavelog.
+    pub wavelog_download_busy: Arc<AtomicBool>,
+    pub wavelog: WavelogUi,
     /// Przerwane plany wysyłki z trwałych checkpointów (F-07). Odświeżane po starcie, po
     /// przejściu na zakładkę kolejki, przyciskiem i po każdej akcji — nigdy przy rysowaniu.
     pub interrupted_plans: Vec<InterruptedUploadPlan>,
@@ -158,6 +167,8 @@ impl OnlineSyncUiState {
             clublog_download_busy: Arc::default(),
             confirm: ConfirmUi::default(),
             clublog: ClubLogUi::default(),
+            wavelog_download_busy: Arc::default(),
+            wavelog: WavelogUi::default(),
             interrupted_plans: Vec::new(),
             pending_discard: None,
         }
@@ -183,6 +194,7 @@ impl OnlineSyncUiState {
             ConfirmService::Eqsl => &self.eqsl_download_busy,
             ConfirmService::Qrz => &self.qrz_download_busy,
             ConfirmService::ClubLog => &self.clublog_download_busy,
+            ConfirmService::Wavelog => &self.wavelog_download_busy,
         }
     }
 }

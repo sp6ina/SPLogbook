@@ -341,7 +341,7 @@ async fn v160_4b_the_qrz_comparison_acts_only_on_a_click() {
         all.unwrap().len()
     };
     assert_eq!(calls(&app), 1);
-    app.import_missing_from_qrz();
+    app.import_missing();
     pump(&mut app, "import", |app| calls(app) == 2);
     app.send_missing_to_qrz();
     pump(&mut app, "queue", |app| {

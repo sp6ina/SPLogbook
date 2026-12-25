@@ -716,6 +716,12 @@ impl SpLogApp {
                 crate::gui::state::online_sync::SyncEffect::Compared(journal, result) => {
                     self.finish_qrz_compare(journal, *result);
                 }
+                crate::gui::state::online_sync::SyncEffect::WavelogChecked(result) => {
+                    self.finish_wavelog_check(*result);
+                }
+                crate::gui::state::online_sync::SyncEffect::WavelogNew(journal, result) => {
+                    self.finish_wavelog_qsos(journal, *result);
+                }
                 crate::gui::state::online_sync::SyncEffect::CardRequests(journal, result) => {
                     self.finish_clublog_cards(journal, *result);
                 }

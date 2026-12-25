@@ -358,3 +358,39 @@ async fn v160_4b_exchange_tells_unsent_from_unknown() {
     );
     served.join().unwrap();
 }
+
+/// Wavelog odrzuca paczkę kodem 400 `abort`, choć dobre QSO z niej zapisał. Wynik paczki nie jest
+/// więc odrzuceniem wszystkich, a pojedynczy duplikat to „już było”.
+#[test]
+fn v160_4b_a_wavelog_abort_is_not_a_refusal_of_the_whole_batch() {
+    let body = r#"{"status":"abort","type":"adif","string":"x","adif_count":3,"adif_errors":1,
+        "messages":["Date/Time: 2026-12-25 12:00 Callsign: K1AA Band: 20m Mode: CW Duplicate for SP6INA<br>"]}"#;
+    // Reszta paczki jest zapisana, a duplikat już tam był: w serwisie są wszystkie.
+    assert_eq!(cloudlog(&reply(400, body), 3), SendOutcome::Accepted);
+    assert_eq!(cloudlog(&reply(400, body), 1), SendOutcome::AlreadyThere);
+    let both = body.replace("SP6INA<br>", "SP6INA<br>K2BB: band is missing<br>");
+    assert!(matches!(
+        cloudlog(&reply(400, &both), 3),
+        SendOutcome::Mixed(_)
+    ));
+    let silent = r#"{"status":"abort","messages":[""]}"#;
+    assert!(matches!(
+        cloudlog(&reply(400, silent), 3),
+        SendOutcome::Mixed(_)
+    ));
+    let bad = r#"{"status":"abort","messages":["K1AA: band is missing<br>"]}"#;
+    assert!(matches!(
+        cloudlog(&reply(400, bad), 1),
+        SendOutcome::Rejected(_)
+    ));
+    // Klucz tylko do odczytu albo cudzy profil wstrzymuje serwis.
+    for status in [401, 403] {
+        let refused = reply(status, r#"{"status":"failed","reason":"wrong key"}"#);
+        assert!(matches!(cloudlog(&refused, 3), SendOutcome::Suspend(_)));
+    }
+    // Pusta treść ze stanem 200 nie jest sukcesem.
+    assert!(matches!(
+        cloudlog(&reply(200, ""), 3),
+        SendOutcome::Unknown(_)
+    ));
+}

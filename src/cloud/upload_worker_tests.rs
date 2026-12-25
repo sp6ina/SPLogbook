@@ -40,6 +40,8 @@ enum Fault {
 struct State {
     /// QSO zapisane w serwisie; powtórzenie znaku to duplikat.
     records: Vec<String>,
+    /// Treść każdego żądania, w kolejności.
+    bodies: Vec<String>,
     faults: Vec<Fault>,
     requests: usize,
 }
@@ -179,6 +181,7 @@ impl Fake {
                     continue;
                 }
                 let sent = calls(&body);
+                state.bodies.push(percent_decode(&body));
                 let recognises = ["eqsl", "clublog", "qrz"].iter().any(|s| path.contains(s));
                 let mut added = 0;
                 for call in &sent {
@@ -222,7 +225,6 @@ impl Fake {
 fn credentials(base: &str) -> UploadCredentials {
     let secret = |name: &str| format!("TEST_SECRET_DO_NOT_USE_{name}");
     UploadCredentials {
-        station_callsign: "SP6INA".into(),
         lotw_tqsl_path: "/nonexistent/tqsl".into(),
         lotw_station_location: "TEST".into(),
         eqsl_username: "SP6INA".into(),
@@ -239,6 +241,7 @@ fn credentials(base: &str) -> UploadCredentials {
         cloudlog_url: base.to_string(),
         cloudlog_api_key: secret("CLOUDLOG"),
         cloudlog_station_id: "1".into(),
+        cloudlog_is_wavelog: false,
         hrdlog_username: "SP6INA".into(),
         hrdlog_upload_code: secret("HRDLOG"),
     }
@@ -474,13 +477,11 @@ async fn v160_4b_a_crash_at_any_point_neither_duplicates_nor_loses() {
             let (db, ids) = log_with(target);
             let access = credentials(&fake.base);
             if crash >= Crash::AfterState {
-                let for_payload = access.clone();
+                let most = access.batch_limit(target);
                 let attempt = on_db(&db, move |db| {
-                    db.take_upload_attempt(target, for_payload.batch_limit(target), 1, &|qsos| {
-                        payload(qsos, &for_payload)
-                    })
-                    .unwrap()
-                    .unwrap()
+                    db.take_upload_attempt(target, most, 1, &payload)
+                        .unwrap()
+                        .unwrap()
                 });
                 if crash >= Crash::AfterSending {
                     let outcomes = send(&attempt, &access, &Endpoints::fake(&fake.base)).await;
@@ -604,7 +605,6 @@ fn v160_4b_a_changed_login_is_seen_per_service() {
     assert_eq!(old.changed_from(&old), Vec::<UploadTarget>::new());
     let mut new = old.clone();
     new.qrz_api_key = "TEST_SECRET_DO_NOT_USE_NEW".into();
-    new.station_callsign = "SP6XYZ".into();
     assert_eq!(new.changed_from(&old), [UploadTarget::Qrz]);
     new.cloudlog_station_id = "2".into();
     assert_eq!(
@@ -724,4 +724,60 @@ async fn v160_4b_a_clublog_token_needs_its_account_callsign() {
     assert!(api.test().await.is_err());
     assert_eq!(fake.requests().len(), 1);
     assert_eq!(queue(&db, target).total(), 3);
+}
+
+/// Znak stacji pochodzi z QSO, a gdy go tam nie ma, z dziennika. Nigdy nie jest nim numer
+/// profilu na serwerze.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v160_4b_the_station_callsign_is_never_a_profile_number() {
+    for target in UploadTarget::ALL {
+        let fake = Fake::start(&[]);
+        let db = LogDatabase::open_in_memory().unwrap();
+        let mut journal = db.get_all_journals().unwrap().remove(0);
+        journal.station_callsign = "sp6ina".into();
+        db.update_journal_station(&journal).unwrap();
+        for (call, own) in [("SP1AAA", None), ("SP2BBB", Some("SP6INA/P"))] {
+            let mut qso = QsoRecord::new(call, "20m", "CW");
+            qso.qso_date = "20261201".into();
+            qso.time_on = "1200".into();
+            qso.station_callsign = own.map(str::to_string);
+            let id = db.insert_qso(&qso).unwrap();
+            db.enqueue_upload(id, target, Enqueue::Now).unwrap();
+        }
+        let mut credentials = credentials(&fake.base);
+        credentials.cloudlog_station_id = "17".into();
+        let mut payloads = String::new();
+        while let Some(attempt) = db
+            .take_upload_attempt(target, 1, u64::MAX / 4, &payload)
+            .unwrap()
+        {
+            payloads.push_str(&attempt.payload);
+            if target != UploadTarget::Lotw {
+                send(&attempt, &credentials, &Endpoints::fake(&fake.base)).await;
+            }
+        }
+        // TQSL sam wpisuje znak z lokalizacji stacji.
+        if target == UploadTarget::Lotw {
+            assert!(!payloads.contains("<STATION_CALLSIGN:6>"), "{payloads}");
+            continue;
+        }
+        let bodies = fake.state.lock().unwrap().bodies.concat();
+        for own in ["<STATION_CALLSIGN:6>SP6INA", "<STATION_CALLSIGN:8>SP6INA/P"] {
+            assert!(bodies.contains(own), "{target:?}: {own}\n{bodies}");
+        }
+        assert!(!bodies.contains("<STATION_CALLSIGN:2>17"), "{target:?}");
+    }
+}
+
+/// Wavelog dostaje paczki, a Cloudlog i nierozpoznany serwer po jednym QSO.
+#[test]
+fn v160_4b_only_a_checked_wavelog_gets_batches() {
+    let mut credentials = credentials("https://log.example.com");
+    assert_eq!(credentials.batch_limit(UploadTarget::Cloudlog), 1);
+    credentials.cloudlog_is_wavelog = true;
+    assert_eq!(
+        credentials.batch_limit(UploadTarget::Cloudlog),
+        WAVELOG_BATCH
+    );
+    assert_eq!(credentials.batch_limit(UploadTarget::Qrz), 1);
 }

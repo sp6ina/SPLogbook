@@ -106,6 +106,12 @@ impl Comparer {
             .map(|(_, index)| index)
     }
 
+    /// Ile rekordów czeka bez dokładnej pary.
+    #[must_use]
+    pub fn unmatched(&self) -> usize {
+        self.left.len()
+    }
+
     pub fn push(&mut self, qso: QsoRecord) {
         let own = qso.station_callsign.as_deref().unwrap_or_default().trim();
         if !own.is_empty()

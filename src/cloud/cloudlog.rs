@@ -9,7 +9,7 @@ use serde_json::json;
 /// Czy klucz API wolno wysłać pod ten adres (`10B.1h`, `F-MED-21`): `https://` zawsze, a
 /// `http://` tylko w sieci lokalnej — adres pętli zwrotnej, prywatny (RFC 1918, ULA),
 /// link-local albo nazwa bez domeny / w strefie lokalnej (`.local`, `.lan`, `.home.arpa`).
-fn cleartext_allowed(server_url: &str) -> bool {
+pub(crate) fn cleartext_allowed(server_url: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(server_url) else {
         return false;
     };
@@ -67,7 +67,10 @@ impl CloudlogClient {
             profile => profile,
         };
         let request = crate::core::http::http_client_no_redirect(30)
-            .post(format!("{}/index.php/api/qso", self.server_url))
+            .post(format!(
+                "{}/qso",
+                crate::cloud::wavelog::api_base(&self.server_url)
+            ))
             .json(&json!({
                 "key": self.api_key,
                 "station_profile_id": profile,

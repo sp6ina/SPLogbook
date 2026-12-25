@@ -30,6 +30,7 @@ const fn channel(service: ConfirmService) -> QslChannel {
         ConfirmService::Eqsl => QslChannel::Eqsl,
         ConfirmService::Qrz => QslChannel::Qrz,
         ConfirmService::ClubLog => QslChannel::ClubLog,
+        ConfirmService::Wavelog => QslChannel::Paper,
     }
 }
 
@@ -253,10 +254,16 @@ impl LogDatabase {
         Ok(places)
     }
 
-    fn place(&self, scope: &ConfirmScope, items: &[RemoteConfirmation]) -> Result<Vec<Placed>> {
+    fn place(
+        &self,
+        scope: &ConfirmScope,
+        items: &[RemoteConfirmation],
+        keep_known: bool,
+    ) -> Result<Vec<Placed>> {
         let records: Vec<QslConfirmationRecord<'_>> = items.iter().map(record_of).collect();
         let channel = channel(scope.service);
-        self.place_confirmations(&scope.journal, &scope.journal_call, channel, &records)
+        let (journal, call) = (&scope.journal, &scope.journal_call);
+        self.place_confirmations(journal, call, channel, &records, keep_known)
     }
 
     /// QSO, o których kartę proszą inne stacje, w kolejności próśb. Niczego nie zapisuje.
@@ -352,6 +359,27 @@ pub fn apply_confirmations(
     items: Vec<RemoteConfirmation>,
     stop: &dyn Fn() -> bool,
 ) -> std::result::Result<Option<Applied>, DbError> {
+    apply(db, scope, items, false, stop)
+}
+
+/// Potwierdzenia z drugiej ręki (z serwera, który sam pobrał je z LoTW, eQSL albo QRZ): wpisuje
+/// brakujące, a przy już potwierdzonym QSO niczego nie zmienia.
+pub fn apply_secondhand(
+    db: &DbHandle,
+    scope: &ConfirmScope,
+    items: Vec<RemoteConfirmation>,
+    stop: &dyn Fn() -> bool,
+) -> std::result::Result<Option<Applied>, DbError> {
+    apply(db, scope, items, true, stop)
+}
+
+fn apply(
+    db: &DbHandle,
+    scope: &ConfirmScope,
+    items: Vec<RemoteConfirmation>,
+    keep_known: bool,
+    stop: &dyn Fn() -> bool,
+) -> std::result::Result<Option<Applied>, DbError> {
     let journal = scope.journal.clone();
     let (own_calls, mut places) =
         db.read_blocking(move |db| Ok((db.own_calls(&journal)?, db.confirmed_places(&journal)?)))?;
@@ -379,7 +407,7 @@ pub fn apply_confirmations(
         let chunk: Vec<_> = mine.by_ref().take(QSL_MATCH_CHUNK_SIZE).collect();
         let writer = scope.clone();
         let (chunk, placed) = db.write_blocking(move |db| {
-            let placed = db.place(&writer, &chunk)?;
+            let placed = db.place(&writer, &chunk, keep_known)?;
             Ok((chunk, placed))
         })?;
         let reader = scope.clone();
@@ -483,7 +511,10 @@ fn absorb(
     // tu dyplomów, więc zyski są tylko z LoTW.
     let gains = match service {
         ConfirmService::Lotw => places.add(&qso),
-        ConfirmService::Eqsl | ConfirmService::Qrz | ConfirmService::ClubLog => Vec::new(),
+        ConfirmService::Eqsl
+        | ConfirmService::Qrz
+        | ConfirmService::ClubLog
+        | ConfirmService::Wavelog => Vec::new(),
     };
     applied.new.push(NewConfirmation {
         qso_id,

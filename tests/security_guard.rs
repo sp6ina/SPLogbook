@@ -10691,9 +10691,13 @@ fn p1_f20_preceded_by(source: &str, position: usize, needle: &str, window: usize
 #[test]
 fn p1_f20_upload_selection_is_journal_scoped_guard() {
     // Zakładki okna synchronizacji leżą w kilku plikach.
-    let gui = ["src/gui/online_sync.rs", "src/gui/clublog_view.rs"]
-        .map(p1_f20_read)
-        .concat();
+    let gui = [
+        "src/gui/online_sync.rs",
+        "src/gui/clublog_view.rs",
+        "src/gui/wavelog_view.rs",
+    ]
+    .map(p1_f20_read)
+    .concat();
     let orchestration = p1_f20_read("src/gui/online_sync_upload.rs");
     let selection = p1_f20_read("src/core/database/upload_selection.rs");
 

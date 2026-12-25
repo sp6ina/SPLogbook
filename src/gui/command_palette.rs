@@ -452,6 +452,20 @@ pub(crate) const COMMANDS: &[Command] = &[
         run: SpLogApp::fetch_clublog_cards,
     },
     Command {
+        label_key: key::CMD_WAVELOG_NEW,
+        group: key::MENU_LOG,
+        action: None,
+        keywords: "wavelog download new qso import server",
+        run: SpLogApp::fetch_wavelog_qsos,
+    },
+    Command {
+        label_key: key::CMD_WAVELOG_CONFIRMATIONS,
+        group: key::MENU_LOG,
+        action: None,
+        keywords: "wavelog download confirmations qsl lotw eqsl server",
+        run: |app| app.start_confirm_fetch(ConfirmService::Wavelog, true),
+    },
+    Command {
         label_key: key::CMD_PSK_REPORTER,
         group: key::MENU_SPOTS,
         action: None,

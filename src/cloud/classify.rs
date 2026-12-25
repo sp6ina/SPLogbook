@@ -244,6 +244,17 @@ pub fn hrdlog(reply: &Reply) -> SendOutcome {
     })
 }
 
+/// Czy każdy wiersz komunikatów mówi o duplikacie; jeden tekst może mieć ich kilka po `<br>`.
+fn only_duplicates(messages: &[String]) -> bool {
+    let mut lines = messages
+        .iter()
+        .flat_map(|message| message.split("<br"))
+        .map(|line| line.trim_start_matches([' ', '/', '>']).trim())
+        .filter(|line| !line.is_empty())
+        .peekable();
+    lines.peek().is_some() && lines.all(|line| has(line, &["duplicate"]))
+}
+
 /// Wavelog i Cloudlog `api/qso`: 201 `created`; `messages` przy 201 znaczą „sprawdź”, bo program
 /// zapisuje w nich duplikaty i błędy pojedynczych QSO.
 #[must_use]
@@ -279,7 +290,14 @@ pub fn cloudlog(reply: &Reply, records: usize) -> SendOutcome {
                     SendOutcome::Accepted
                 }
             }
-            Some("created") if records > 1 => SendOutcome::Mixed(told()),
+            // Wavelog odpowiada 400 `abort`, gdy choć jedno QSO się nie nadaje albo już jest,
+            // a dobre z tej samej paczki zapisuje. Same duplikaty znaczą więc, że w serwisie
+            // są już wszystkie; przy innym błędzie mniejsze paczki pokażą, które QSO jest złe.
+            Some("abort") if records > 1 && only_duplicates(&messages) => SendOutcome::Accepted,
+            Some("abort" | "created") if records > 1 => SendOutcome::Mixed(told()),
+            Some("abort") if messages.iter().any(|message| has(message, &["duplicate"])) => {
+                SendOutcome::AlreadyThere
+            }
             Some("created") => SendOutcome::Unknown(told()),
             _ if reply.status >= 400 => SendOutcome::Rejected(say(reply.status, body)),
             _ => SendOutcome::Unknown(say(reply.status, body)),

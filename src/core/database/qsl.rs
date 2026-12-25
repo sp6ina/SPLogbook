@@ -297,7 +297,7 @@ impl LogDatabase {
         records: &[QslConfirmationRecord<'_>],
     ) -> Result<QslMatchReport> {
         let mut report = QslMatchReport::default();
-        for placed in self.place_confirmations(journal_id, "", channel, records)? {
+        for placed in self.place_confirmations(journal_id, "", channel, records, false)? {
             report.confirmations += 1;
             match placed {
                 Placed::New(_) | Placed::Known(_) => report.matched += 1,
@@ -325,12 +325,14 @@ impl LogDatabase {
     }
 
     /// Oznacza potwierdzone QSO w jednej transakcji i mówi, co stało się z każdym potwierdzeniem.
+    /// `keep_known` zostawia już potwierdzone bez zmian, także z inną datą.
     pub(super) fn place_confirmations(
         &self,
         journal_id: &str,
         journal_call: &str,
         channel: QslChannel,
         records: &[QslConfirmationRecord<'_>],
+        keep_known: bool,
     ) -> Result<Vec<Placed>> {
         let mut all = Vec::with_capacity(records.len());
         if records.is_empty() {
@@ -362,6 +364,10 @@ impl LogDatabase {
                 match resolve(&mut select, journal_id, journal_call, channel, rec)? {
                     Resolution::Matched(id) => {
                         let known: bool = known.query_row([id], |row| row.get(0))?;
+                        if known && keep_known {
+                            all.push(Placed::Known(id));
+                            continue;
+                        }
                         let before = if per_row {
                             self.snapshot_qso(id)?
                         } else {

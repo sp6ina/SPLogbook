@@ -676,10 +676,6 @@ const IDENTICAL_ALLOWED: &[(&str, &str)] = &[
         "Uniwersalny standard czasu koordynowanego UTC",
     ),
     (
-        "sync.tab_cloudlog",
-        "Nazwa własna usługi Cloudlog i protokół REST API",
-    ),
-    (
         "sync.tab_clublog",
         "Nazwa własna serwisu Club Log i terminologia klastra",
     ),

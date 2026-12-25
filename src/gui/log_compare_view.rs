@@ -4,7 +4,7 @@
 //! „Porównaj z QRZ” (`v1.6.0` #4, `4B`): czego brakuje tu, czego tam i co się różni. Samo
 //! porównanie niczego nie zmienia; wysyłka i import ruszają dopiero z przycisków w wyniku.
 
-use crate::cloud::confirm_fetch::{FetchError, compare_with_qrz};
+use crate::cloud::confirm_fetch::{FetchError, NEW_QSOS_AT_ONCE, NewQsosMark, compare_with_qrz};
 use crate::cloud::upload_plan::UploadTarget;
 use crate::core::confirm_sync::ConfirmService;
 use crate::core::i18n::{Language, Msg, key, tr};
@@ -23,6 +23,19 @@ use std::sync::atomic::Ordering;
 pub struct CompareResult {
     pub journal: String,
     pub comparison: Comparison,
+    /// Tylko dla Wavelog: co zapamiętać po imporcie. Porównanie obejmuje wtedy same QSO dopisane
+    /// na serwerze, więc nic nie mówi o tym, czego tam brakuje.
+    pub wavelog: Option<NewQsosMark>,
+}
+
+impl CompareResult {
+    const fn service(&self) -> &'static str {
+        if self.wavelog.is_some() {
+            crate::gui::wavelog_view::SOURCE
+        } else {
+            "QRZ.com"
+        }
+    }
 }
 
 impl SpLogApp {
@@ -56,6 +69,7 @@ impl SpLogApp {
                 self.online.confirm.comparison = Some(CompareResult {
                     journal,
                     comparison,
+                    wavelog: None,
                 });
             }
             Err(error) => {
@@ -77,17 +91,16 @@ impl SpLogApp {
         crate::gui::online_sync_upload::send_missing(self, UploadTarget::Qrz, ids);
     }
 
-    /// Importuje do dziennika QSO, które są tylko w QRZ, tą samą drogą co plik ADIF.
-    pub(crate) fn import_missing_from_qrz(&mut self) {
+    /// Importuje do dziennika QSO, które są tylko w serwisie, tą samą drogą co plik ADIF.
+    pub(crate) fn import_missing(&mut self) {
         // Drugi import w trakcie pierwszego jest odmową, więc lista musi zostać.
         if !self.runtime.adif_import.is_running()
             && let Some(result) = self.online.confirm.comparison.as_mut()
         {
             let qsos = std::mem::take(&mut result.comparison.only_there);
-            self.start_adif_import(AdifSource::Records {
-                name: "QRZ.com".to_string(),
-                qsos,
-            });
+            let name = result.service().to_string();
+            self.online.wavelog.importing.clone_from(&result.wavelog);
+            self.start_adif_import(AdifSource::Records { name, qsos });
         }
     }
 }
@@ -129,7 +142,7 @@ pub(crate) fn render(app: &mut SpLogApp, ctx: &egui::Context) {
     let importing = app.runtime.adif_import.is_running();
     let mut open = true;
     let (mut send, mut import, mut edit) = (false, false, None);
-    let title = Msg::new(key::COMPARE_TITLE).arg("service", "QRZ.com");
+    let title = Msg::new(key::COMPARE_TITLE).arg("service", result.service());
     let comparison = &result.comparison;
     egui::Window::new(title.text(lang))
         .id(egui::Id::new("log_compare"))
@@ -142,7 +155,11 @@ pub(crate) fn render(app: &mut SpLogApp, ctx: &egui::Context) {
                 let text = Msg::new(key::CONFIRM_OTHER_JOURNAL).arg("journal", &result.journal);
                 ui.label(text.text(lang));
             }
-            ui.label(summary_text(comparison, lang));
+            if result.wavelog.is_none() {
+                ui.label(summary_text(comparison, lang));
+            } else if comparison.only_there_count >= NEW_QSOS_AT_ONCE {
+                ui.label(tr(key::WAVELOG_MORE, lang));
+            }
             let small = |ui: &mut egui::Ui, text: String| {
                 let muted = ui.palette().text_muted;
                 ui.label(egui::RichText::new(text).small().color(muted));
@@ -156,7 +173,11 @@ pub(crate) fn render(app: &mut SpLogApp, ctx: &egui::Context) {
                     small(ui, Msg::new(text).arg("count", count).text(lang));
                 }
             }
-            let here = &comparison.only_here;
+            let here: &[LocalQso] = if result.wavelog.is_none() {
+                &comparison.only_here
+            } else {
+                &[]
+            };
             section(ui, key::COMPARE_ONLY_HERE, here.len(), lang, false, |at| {
                 Line::plain(here_line(&here[at]))
             });
@@ -209,7 +230,7 @@ pub(crate) fn render(app: &mut SpLogApp, ctx: &egui::Context) {
         app.send_missing_to_qrz();
     }
     if import {
-        app.import_missing_from_qrz();
+        app.import_missing();
     }
     if let Some(id) = edit {
         app.open_qso_editor(id);

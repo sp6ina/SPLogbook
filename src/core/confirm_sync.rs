@@ -20,6 +20,9 @@ pub const EVERYTHING_SINCE: &str = "1900-01-01";
 /// Najwięcej potwierdzeń bez pary na jeden znacznik.
 pub const MAX_PENDING: usize = 5_000;
 
+/// `MarkerKey::query` znacznika „nowe QSO z Wavelog”; to nie jest pobór potwierdzeń.
+pub const NEW_QSOS: &str = "new_qsos";
+
 /// Najwięcej znaczników w pliku; najdawniej używany ustępuje miejsca.
 const MAX_MARKERS: usize = 64;
 
@@ -36,10 +39,19 @@ pub enum ConfirmService {
     Qrz,
     /// Trafienie w Club Log: QSO jest w logu drugiej stacji. To nie jest potwierdzenie.
     ClubLog,
+    /// Własny serwer Wavelog: sam jest źródłem tylko dla kart papierowych, a potwierdzenia LoTW,
+    /// eQSL i QRZ, które przechowuje, trafiają do swoich pól.
+    Wavelog,
 }
 
 impl ConfirmService {
-    pub const ALL: [Self; 4] = [Self::Lotw, Self::Eqsl, Self::Qrz, Self::ClubLog];
+    pub const ALL: [Self; 5] = [
+        Self::Lotw,
+        Self::Eqsl,
+        Self::Qrz,
+        Self::ClubLog,
+        Self::Wavelog,
+    ];
 
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -48,6 +60,7 @@ impl ConfirmService {
             Self::Eqsl => "eQSL",
             Self::Qrz => "QRZ.com",
             Self::ClubLog => "Club Log",
+            Self::Wavelog => "Wavelog",
         }
     }
 

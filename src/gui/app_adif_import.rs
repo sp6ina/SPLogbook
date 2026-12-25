@@ -140,6 +140,7 @@ impl SpLogApp {
     fn report_adif_import(&mut self, outcome: &AdifImportOutcome) {
         let lang = self.gui.appearance.language;
         let report = &outcome.report;
+        self.finish_wavelog_import(outcome);
         if report.inserted > 0 && outcome.journal_id == self.active_journal.id {
             self.reload_qsos();
         }

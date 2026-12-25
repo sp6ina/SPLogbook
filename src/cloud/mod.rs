@@ -20,4 +20,5 @@ pub mod updater;
 pub mod upload_checkpoint;
 pub mod upload_plan;
 pub mod upload_worker;
+pub mod wavelog;
 pub mod wspr;

@@ -57,7 +57,7 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                     ui.selectable_value(
                         &mut active_tab,
                         SyncTab::CloudlogHrdlog,
-                        "☁ Cloudlog / HRDLog",
+                        "☁ Wavelog / Cloudlog / HRDLog",
                     );
                     ui.selectable_value(&mut active_tab, SyncTab::Fldigi, "💻 FLDigi");
                     ui.selectable_value(&mut active_tab, SyncTab::Js8Call, "📻 JS8Call");
@@ -445,66 +445,7 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                             });
                         }
                         SyncTab::CloudlogHrdlog => {
-                            ui.group(|ui| {
-                                ui.label(
-                                    egui::RichText::new(tr(key::SYNC_TAB_CLOUDLOG, lang))
-                                        .strong()
-                                        .size(13.0)
-                                        .color(palette.accent),
-                                );
-                                ui.separator();
-                                ui.horizontal(|ui| {
-                                    ui.label(tr(key::SYNC_SERVER_URL, lang));
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut app.config.cloudlog_url)
-                                            .desired_width(220.0)
-                                            .hint_text("https://cloudlog.twojadomena.pl"),
-                                    );
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label(tr(key::SYNC_CLOUDLOG_API_KEY, lang));
-                                    ui.add(
-                                        egui::TextEdit::singleline(
-                                            &mut app.config.cloudlog_api_key,
-                                        )
-                                        .password(true)
-                                        .desired_width(220.0),
-                                    );
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label(tr(key::SYNC_CLOUDLOG_STATION_ID, lang));
-                                    ui.add(
-                                        egui::TextEdit::singleline(
-                                            &mut app.config.cloudlog_station_id,
-                                        )
-                                        .desired_width(80.0)
-                                        .hint_text("1"),
-                                    );
-                                });
-                                live_switch(ui, app, key::SYNC_LIVE_AUTO_UPLOAD, |c| {
-                                    &mut c.live_auto_upload_cloudlog
-                                });
-                                if upload_button(
-                                    ui,
-                                    app,
-                                    crate::cloud::upload_plan::UploadTarget::Cloudlog,
-                                    tr(key::SYNC_CLOUDLOG_UPLOAD_BTN, lang),
-                                ) {
-                                    if app.config.cloudlog_url.trim().is_empty()
-                                        || app.config.cloudlog_api_key.trim().is_empty()
-                                    {
-                                        app.online.online_sync_logs.push(
-                                            tr(key::SYNC_CLOUDLOG_MISSING_CREDS, lang).to_string(),
-                                        );
-                                    } else {
-                                        crate::gui::online_sync_upload::start_upload(
-                                            app,
-                                            crate::cloud::upload_plan::UploadTarget::Cloudlog,
-                                            lang,
-                                        );
-                                    }
-                                }
-                            });
+                            crate::gui::wavelog_view::section(app, ui);
 
                             ui.add_space(6.0);
 

@@ -138,6 +138,7 @@ fn job(service: ConfirmService) -> FetchJob {
         login: "sp6ina".into(),
         password: SECRET.into(),
         clublog: (service == ConfirmService::ClubLog).then(crate::cloud::clublog::tests::access),
+        wavelog: None,
         detail: false,
         everything: false,
         stop: Arc::default(),
@@ -793,4 +794,148 @@ async fn v160_4b_card_requests_find_their_qsos_and_change_nothing() {
     );
     assert_eq!((found[1].qso_id, &found[1].card), (None, &None));
     assert_eq!(seq(), before);
+}
+
+fn wavelog_job(fake: &Fake) -> FetchJob {
+    let mut job = job(ConfirmService::Wavelog);
+    job.password = String::new();
+    job.wavelog = Server::new(&fake.base, SECRET, "1");
+    job.login = job.wavelog.as_ref().unwrap().login();
+    job
+}
+
+fn wavelog_log(records: &[(&str, &str)], last: i64) -> String {
+    let mut adif = String::new();
+    for (call, more) in records {
+        let _ = std::fmt::Write::write_fmt(
+            &mut adif,
+            format_args!(
+                "<CALL:{}>{call}<QSO_DATE:8>20261201<TIME_ON:4>1200<BAND:3>20m<MODE:2>CW\
+                 <STATION_CALLSIGN:6>SP6INA{more}<EOR>",
+                call.len()
+            ),
+        );
+    }
+    serde_json::json!({
+        "status": "successful", "lastfetchedid": last,
+        "exported_qsos": records.len(), "adif": format!("x<EOH>{adif}"),
+    })
+    .to_string()
+}
+
+/// Potwierdzenia z Wavelog trafiają do swoich pól, znane zostają bez zmian, a decyzja operatora
+/// o karcie jest nietykalna.
+#[tokio::test]
+async fn v160_4b_wavelog_confirmations_go_to_their_own_fields() {
+    let bench = Bench::new();
+    let add = |call: &str, change: &dyn Fn(&mut QsoRecord)| {
+        let mut new = qso(call, "1200");
+        change(&mut new);
+        bench.add(&new)
+    };
+    let none = |_: &mut QsoRecord| {};
+    let ids = [
+        add("K1AA", &none),
+        add("K2BB", &none),
+        add("K3CC", &none),
+        add("K4DD", &none),
+        add("K5EE", &|qso| {
+            qso.lotw_qsl_rcvd = "Y".into();
+            qso.lotw_qslrdate = Some("20261205".into());
+            qso.qsl_rcvd = "I".into();
+        }),
+    ];
+    let page = wavelog_log(
+        &[
+            ("K1AA", "<LOTW_QSL_RCVD:1>Y<LOTW_QSLRDATE:8>20261220"),
+            ("K2BB", "<EQSL_QSL_RCVD:1>Y<EQSL_QSLRDATE:8>20261221"),
+            ("K3CC", "<QSL_RCVD:1>Y<QSLRDATE:8>20261222"),
+            (
+                "K4DD",
+                "<QRZCOM_QSO_DOWNLOAD_STATUS:1>Y<QRZCOM_QSO_DOWNLOAD_DATE:8>20261223",
+            ),
+            (
+                "K5EE",
+                "<LOTW_QSL_RCVD:1>Y<LOTW_QSLRDATE:8>20261224<QSL_RCVD:1>Y",
+            ),
+            ("K9ZZ", "<LOTW_QSL_RCVD:1>Y"),
+        ],
+        6,
+    );
+    let fake = Fake::start(move |line| {
+        assert!(line.contains("/get_contacts_adif"), "{line}");
+        assert!(
+            line.contains(r#""fetchfromid":0"#),
+            "always the whole log: {line}"
+        );
+        (200, page.clone())
+    });
+    let states = || {
+        let read = bench
+            .db
+            .read_blocking(move |db| db.qsos_with_extras_by_ids(LOG, &ids));
+        read.unwrap()
+    };
+    for new in [4, 0] {
+        let done = bench.fetch(&fake, wavelog_job(&fake)).await.unwrap();
+        assert_eq!(done.applied.new.len(), new);
+        assert_eq!(done.applied.pending.len(), 1);
+        let read = states();
+        let of = |n: usize| {
+            let qso = &read[n];
+            let short = [&qso.lotw_qsl_rcvd, &qso.eqsl_qsl_rcvd, &qso.qsl_rcvd];
+            let places = short.map(|status| status == "Y");
+            (places, extra(qso, QRZ_CONFIRMED) == Some("Y"))
+        };
+        assert_eq!(of(0), ([true, false, false], false));
+        assert_eq!(of(1), ([false, true, false], false));
+        assert_eq!(of(2), ([false, false, true], false));
+        assert_eq!(of(3), ([false, false, false], true));
+        assert_eq!(read[4].lotw_qslrdate.as_deref(), Some("20261205"));
+        assert_eq!(
+            read[4].qsl_rcvd, "I",
+            "the operator's decision about the card"
+        );
+    }
+    let file = std::fs::read_to_string(bench.dir.path().join("confirmations.json")).unwrap();
+    assert!(!file.contains(SECRET), "{file}");
+}
+
+/// Znacznik nowych QSO przesuwa się dopiero po imporcie, a przerwany albo zły odczyt go nie
+/// rusza.
+#[tokio::test]
+async fn v160_4b_the_wavelog_marker_waits_for_the_import() {
+    let bench = Bench::new();
+    bench.add(&qso("K1AA", "1200"));
+    let fake = Fake::start(|line| {
+        if line.contains(r#""fetchfromid":0"#) {
+            (200, wavelog_log(&[("K1AA", ""), ("K2BB", "")], 7))
+        } else {
+            assert!(line.contains(r#""fetchfromid":7"#), "{line}");
+            (
+                200,
+                r#"{"status":"successful","lastfetchedid":7,"exported_qsos":0,"adif":null}"#.into(),
+            )
+        }
+    });
+    let read = || {
+        let (db, store) = (bench.db.clone(), Arc::clone(&bench.store));
+        new_wavelog_qsos(db, store, wavelog_job(&fake))
+    };
+    // Dwa odczyty bez importu zaczynają od tego samego miejsca.
+    for _ in 0..2 {
+        let (found, _) = read().await.unwrap();
+        assert_eq!(found.only_there.len(), 1);
+        assert_eq!(found.only_there[0].callsign, "K2BB");
+    }
+    let (_, mark) = read().await.unwrap();
+    keep_new_qsos_mark(&bench.db, &bench.store, mark).unwrap();
+    let (found, _) = read().await.unwrap();
+    assert_eq!(found.only_there.len(), 0);
+    let broken = Fake::start(|_| (200, r#"{"status":"successful","adif":"<CALL:4>K1"#.into()));
+    let before = bench.store.of_journal(LOG);
+    let (db, store) = (bench.db.clone(), Arc::clone(&bench.store));
+    let error = new_wavelog_qsos(db, store, wavelog_job(&broken)).await;
+    assert!(matches!(error, Err(FetchError::Wavelog(_))), "{error:?}");
+    assert_eq!(bench.store.of_journal(LOG), before);
 }

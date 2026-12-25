@@ -101,6 +101,7 @@ pub mod user_manual;
 pub mod vfo_panel;
 pub mod voice_keyer;
 pub mod waterfall_panel;
+pub mod wavelog_view;
 pub mod welcome_wizard;
 pub mod wheel;
 pub mod wol_dialog;

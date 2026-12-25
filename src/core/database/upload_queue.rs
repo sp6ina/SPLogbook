@@ -440,6 +440,10 @@ impl LogDatabase {
             if qsos.is_empty() {
                 continue;
             }
+            // TQSL bierze znak z lokalizacji stacji, a niezgodny z nią zatrzymałby całą paczkę.
+            if target != UploadTarget::Lotw {
+                self.fill_own_call(&journal, &mut qsos)?;
+            }
             let payload = payload(&qsos);
             let attempt = UploadAttempt {
                 plan_id: format!("q-{}", uuid::Uuid::new_v4().simple()),
@@ -453,6 +457,24 @@ impl LogDatabase {
             tx.commit()?;
             return Ok(Some(attempt));
         }
+    }
+
+    /// QSO bez własnego znaku idzie ze znakiem swojego dziennika; w bazie nic się nie zmienia.
+    fn fill_own_call(&self, journal: &str, qsos: &mut [QsoRecord]) -> rusqlite::Result<()> {
+        let call: String = self
+            .conn
+            .prepare_cached("SELECT COALESCE(station_callsign, '') FROM journals WHERE id = ?1")?
+            .query_row([journal], |row| row.get(0))
+            .optional()?
+            .unwrap_or_default();
+        let call = call.trim().to_uppercase();
+        for qso in qsos {
+            let own = qso.station_callsign.as_deref().unwrap_or_default();
+            if own.trim().is_empty() && !call.is_empty() {
+                qso.station_callsign = Some(call.clone());
+            }
+        }
+        Ok(())
     }
 
     fn open_attempt(

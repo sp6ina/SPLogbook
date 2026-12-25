@@ -39,7 +39,6 @@ const SAVE_ATTEMPTS: usize = 5;
 /// Dane logowania i ustawienia wysyłki. `Debug` ukrywa każdy sekret.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct UploadCredentials {
-    pub station_callsign: String,
     pub lotw_tqsl_path: String,
     pub lotw_station_location: String,
     pub eqsl_username: String,
@@ -56,6 +55,8 @@ pub struct UploadCredentials {
     pub cloudlog_url: String,
     pub cloudlog_api_key: String,
     pub cloudlog_station_id: String,
+    /// Sprawdzone: to Wavelog, który przyjmuje paczki.
+    pub cloudlog_is_wavelog: bool,
     pub hrdlog_username: String,
     pub hrdlog_upload_code: String,
 }
@@ -63,7 +64,6 @@ pub struct UploadCredentials {
 impl std::fmt::Debug for UploadCredentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UploadCredentials")
-            .field("station_callsign", &self.station_callsign)
             .field("lotw_tqsl_path", &self.lotw_tqsl_path)
             .field("lotw_station_location", &self.lotw_station_location)
             .field("eqsl_username", &self.eqsl_username)
@@ -80,17 +80,21 @@ impl std::fmt::Debug for UploadCredentials {
             .field("cloudlog_url", &self.cloudlog_url)
             .field("cloudlog_api_key", &"<redacted>")
             .field("cloudlog_station_id", &self.cloudlog_station_id)
+            .field("cloudlog_is_wavelog", &self.cloudlog_is_wavelog)
             .field("hrdlog_username", &self.hrdlog_username)
             .field("hrdlog_upload_code", &"<redacted>")
             .finish()
     }
 }
 
+/// Ile QSO naraz do Wavelog. Cloudlog dostaje po jednym, bo błąd w środku paczki przerywa ją, a
+/// wcześniejsze QSO są już zapisane.
+const WAVELOG_BATCH: usize = 50;
+
 impl UploadCredentials {
     #[must_use]
     pub fn from_config(config: &AppConfig) -> Self {
         Self {
-            station_callsign: config.station.callsign.clone(),
             lotw_tqsl_path: config.lotw_tqsl_path.clone(),
             lotw_station_location: config.lotw_station_name.clone(),
             eqsl_username: config.eqsl_username.clone(),
@@ -107,6 +111,7 @@ impl UploadCredentials {
             cloudlog_url: config.cloudlog_url.clone(),
             cloudlog_api_key: config.cloudlog_api_key.clone(),
             cloudlog_station_id: config.cloudlog_station_id.clone(),
+            cloudlog_is_wavelog: config.cloudlog_is_wavelog,
             hrdlog_username: config.hrdlog_username.clone(),
             hrdlog_upload_code: config.hrdlog_upload_code.clone(),
         }
@@ -156,6 +161,7 @@ impl UploadCredentials {
     pub fn batch_limit(&self, target: UploadTarget) -> usize {
         match target {
             UploadTarget::ClubLog if self.uses_clublog_token() => CLUBLOG_API_BATCH,
+            UploadTarget::Cloudlog if self.cloudlog_is_wavelog => WAVELOG_BATCH,
             _ => target.batch_size(),
         }
     }
@@ -240,8 +246,8 @@ const fn spacing(target: UploadTarget) -> Duration {
 
 /// Treść do wysłania: powstaje z bieżącego stanu dziennika.
 #[must_use]
-pub fn payload(qsos: &[crate::core::qso::QsoRecord], credentials: &UploadCredentials) -> String {
-    crate::core::adif::export_adif(qsos, "SPLogbook", &credentials.station_callsign)
+pub fn payload(qsos: &[crate::core::qso::QsoRecord]) -> String {
+    crate::core::adif::export_adif(qsos, "SPLogbook", "")
 }
 
 /// Wysyła jedną paczkę jednym żądaniem i klasyfikuje odpowiedź.
@@ -540,12 +546,9 @@ impl Shared {
             return Ok(false);
         }
         let now = crate::cloud::scheduler::now_unix();
-        let for_payload = credentials.clone();
+        let most = credentials.batch_limit(target);
         let attempt = self
-            .write(move |db| {
-                let most = for_payload.batch_limit(target);
-                db.take_upload_attempt(target, most, now, &|qsos| payload(qsos, &for_payload))
-            })
+            .write(move |db| db.take_upload_attempt(target, most, now, &payload))
             .await?;
         let Some(attempt) = attempt else {
             return Ok(false);

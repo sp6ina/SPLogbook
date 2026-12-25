@@ -83,6 +83,12 @@ pub const fn detects_duplicates(target: UploadTarget) -> bool {
     }
 }
 
+/// Czy paczkę o wyniku mieszanym wolno wysłać jeszcze raz w mniejszych częściach. Wavelog, jedyny
+/// cel tego rodzaju z paczkami, rozpoznaje swoje QSO; Cloudlog dostaje zawsze po jednym.
+const fn splits_batches(target: UploadTarget) -> bool {
+    detects_duplicates(target) || matches!(target, UploadTarget::Cloudlog)
+}
+
 /// Ile razy z rzędu kolejka sama powtarza wynik nieznany; potem decyduje operator.
 pub const MAX_UNKNOWN_REPEATS: u32 = 5;
 
@@ -141,7 +147,7 @@ pub fn decide(
             batch: None,
         },
         // Połowa paczki, aż zostanie jedno QSO: wtedy odpowiedź dotyczy dokładnie jego.
-        SendOutcome::Mixed(_) if detects_duplicates(target) && batch > 1 => Decision::Retry {
+        SendOutcome::Mixed(_) if splits_batches(target) && batch > 1 => Decision::Retry {
             at: now,
             batch: Some(batch.div_ceil(2)),
         },
@@ -245,6 +251,12 @@ mod tests {
         assert_eq!((batch, steps), (1, 9));
         assert_eq!(decide(Lotw, &mixed, 1, 1, 7), Decision::Unknown);
         assert_eq!(decide(HamQth, &mixed, 1, 8, 7), Decision::Unknown);
+        let halved = Decision::Retry {
+            at: 7,
+            batch: Some(25),
+        };
+        assert_eq!(decide(Cloudlog, &mixed, 1, 50, 7), halved);
+        assert_eq!(decide(Cloudlog, &mixed, 1, 1, 7), Decision::Unknown);
     }
 
     #[test]

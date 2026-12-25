@@ -1,25 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
-//! Pobór potwierdzeń z LoTW, eQSL i QRZ oraz trafień z Club Log (`v1.6.0` #4, `4B`): od kiedy pytać, dowód kompletności,
-//! zapis do dziennika i dopiero na końcu nowy znacznik. Przerwanie w dowolnym miejscu zostawia
-//! stary znacznik, więc następny pobór zaczyna od tego samego miejsca.
+//! Pobór potwierdzeń z LoTW, eQSL, QRZ i Wavelog oraz trafień z Club Log (`v1.6.0` #4, `4B`):
+//! od kiedy pytać, dowód kompletności, zapis do dziennika i dopiero na końcu nowy znacznik.
+//! Przerwanie w dowolnym miejscu zostawia stary znacznik, więc następny pobór zaczyna od tego
+//! samego miejsca.
 
 use crate::cloud::clublog::{Access, Budget, ClubLogApi, ClubLogError, List};
 use crate::cloud::eqsl::EqslClient;
 use crate::cloud::lotw::{self, LotwError};
 use crate::cloud::qrz_logbook::{self, QrzError, QrzRecord, Which};
+use crate::cloud::wavelog::{Server, WavelogError, WavelogRecord};
 use crate::core::confirm_sync::{
-    ConfirmService, ConfirmStore, EVERYTHING_SINCE, FetchState, FullReason, MarkerKey, Pending,
-    RemoteConfirmation, Since, choose_since, merge_other_calls, merge_pending,
+    ConfirmService, ConfirmStore, EVERYTHING_SINCE, FetchState, FullReason, MarkerKey, NEW_QSOS,
+    Pending, RemoteConfirmation, Since, Witness, choose_since, merge_other_calls, merge_pending,
 };
 use crate::core::database::DbHandle;
 use crate::core::database::confirm_match::{
-    Applied, CardRequest, ConfirmScope, apply_confirmations,
+    Applied, CardRequest, ConfirmScope, apply_confirmations, apply_secondhand,
 };
 use crate::core::i18n::{Msg, key};
 use crate::core::log_compare::{Comparer, Comparison};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -33,6 +35,8 @@ pub struct FetchJob {
     pub password: String,
     /// Token i znaki Club Log; tylko dla tego serwisu.
     pub clublog: Option<Access>,
+    /// Serwer Wavelog z kluczem i profilem.
+    pub wavelog: Option<Server>,
     /// Dane z kart drugiej stacji do uzupełnienia pustych pól (tylko LoTW).
     pub detail: bool,
     /// Polecenie „Pobierz wszystko od nowa”.
@@ -47,6 +51,7 @@ impl std::fmt::Debug for FetchJob {
             .field("login", &self.login)
             .field("password", &"<redacted>")
             .field("clublog", &self.clublog)
+            .field("wavelog", &self.wavelog)
             .field("detail", &self.detail)
             .field("everything", &self.everything)
             .finish_non_exhaustive()
@@ -133,6 +138,7 @@ pub enum FetchError {
     Eqsl(String),
     Qrz(QrzError),
     ClubLog(ClubLogError),
+    Wavelog(WavelogError),
     Database(String),
     /// Potwierdzenia są w dzienniku, ale pliku ze znacznikiem nie dało się zapisać.
     Marker(String),
@@ -153,6 +159,7 @@ impl FetchError {
             Self::Eqsl(error) => Msg::new(key::CONFIRM_ERR_SERVICE).arg("err", error),
             Self::Qrz(error) => error.msg(),
             Self::ClubLog(error) => error.msg(),
+            Self::Wavelog(error) => error.msg(),
             Self::Database(error) => Msg::new(key::CONFIRM_ERR_DATABASE).arg("err", error),
             Self::Marker(error) => Msg::new(key::CONFIRM_ERR_MARKER).arg("err", error),
             Self::Stopped => Msg::new(key::CONFIRM_ERR_STOPPED),
@@ -192,6 +199,9 @@ pub async fn fetch(
     job: FetchJob,
     endpoints: FetchEndpoints,
 ) -> Result<FetchDone, FetchError> {
+    if job.scope.service == ConfirmService::Wavelog {
+        return fetch_wavelog_confirmations(db, store, job).await;
+    }
     let key = job.key();
     let since = since_for(&db, &store, &job, &key).await?;
     let report = tokio::select! {
@@ -321,6 +331,8 @@ async fn download(
             let access = clublog_access(job)?;
             clublog_rows(endpoints.clublog(access), List::Matches, start).await
         }
+        // Ma własną drogę: jeden odczyt daje potwierdzenia kilku serwisów.
+        ConfirmService::Wavelog => Err(FetchError::Wavelog(WavelogError::Missing)),
     }
 }
 
@@ -402,6 +414,174 @@ pub async fn fetch_card_requests(
         .map_err(|error| FetchError::Database(error.to_string()))
 }
 
+fn wavelog_error(error: WavelogError) -> FetchError {
+    match error {
+        WavelogError::Stopped => FetchError::Stopped,
+        error => FetchError::Wavelog(error),
+    }
+}
+
+fn wavelog_server(job: &FetchJob) -> Result<Server, FetchError> {
+    let server = job.wavelog.clone();
+    server.ok_or(FetchError::Wavelog(WavelogError::Missing))
+}
+
+/// Potwierdzenia zapisane w Wavelog. Serwer oddaje QSO po numerach, więc potwierdzenie dopisane
+/// później do starego QSO nie pojawia się w przyroście i każdy pobór czyta cały profil.
+async fn fetch_wavelog_confirmations(
+    db: DbHandle,
+    store: Arc<ConfirmStore>,
+    job: FetchJob,
+) -> Result<FetchDone, FetchError> {
+    let server = wavelog_server(&job)?;
+    let mut found: BTreeMap<ConfirmService, Vec<RemoteConfirmation>> = BTreeMap::new();
+    let mut received = 0;
+    let take = |page: Vec<WavelogRecord>| {
+        received += page.len();
+        for (service, item) in page.iter().flat_map(WavelogRecord::confirmations) {
+            found.entry(service).or_default().push(item);
+        }
+        true
+    };
+    tokio::select! {
+        read = server.read_log(0, &job.stop, take) => read.map_err(wavelog_error)?,
+        () = stopped(&job.stop) => return Err(FetchError::Stopped),
+    };
+    let now = crate::cloud::scheduler::now_unix();
+    blocking(move || save_wavelog(&db, &store, job, found, received, now)).await?
+}
+
+fn save_wavelog(
+    db: &DbHandle,
+    store: &ConfirmStore,
+    job: FetchJob,
+    found: BTreeMap<ConfirmService, Vec<RemoteConfirmation>>,
+    received: usize,
+    now: u64,
+) -> Result<FetchDone, FetchError> {
+    let stop = || job.stop.load(Ordering::SeqCst);
+    let mut all = Applied::default();
+    for (service, items) in found {
+        let scope = ConfirmScope {
+            service,
+            ..job.scope.clone()
+        };
+        let applied = apply_secondhand(db, &scope, items, &stop)
+            .map_err(|error| FetchError::Database(error.to_string()))?
+            .ok_or(FetchError::Stopped)?;
+        all.new.extend(applied.new);
+        all.known += applied.known;
+        all.pending.extend(applied.pending);
+        merge_other_calls(&mut all.other_calls, applied.other_calls);
+    }
+    let witness = witness_of(db, &job.scope)?;
+    store
+        .put(FetchState {
+            key: job.key(),
+            marker: None,
+            witness,
+            fetched_at: now,
+            last_new: all.new.len(),
+            // Następny pobór i tak czyta wszystko, więc nic nie musi czekać.
+            pending: Vec::new(),
+            overflow: false,
+            other_calls: BTreeMap::new(),
+        })
+        .map_err(|error| FetchError::Marker(error.to_string()))?;
+    Ok(FetchDone {
+        scope: job.scope,
+        since: Since::Everything(FullReason::Asked),
+        received,
+        refused: 0,
+        applied: all,
+        overflow: false,
+        partial: None,
+    })
+}
+
+fn witness_of(db: &DbHandle, scope: &ConfirmScope) -> Result<Witness, FetchError> {
+    let scope = scope.clone();
+    db.read_blocking(move |db| db.confirm_witness(&scope.journal, scope.service))
+        .map_err(|error| FetchError::Database(error.to_string()))
+}
+
+/// Do kiedy sięga odczyt nowych QSO z Wavelog; zapamiętywane dopiero po imporcie.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewQsosMark {
+    scope: ConfirmScope,
+    key: MarkerKey,
+    last: i64,
+}
+
+/// Ile QSO „tylko tam” pokazać naraz; reszta przyjdzie następnym razem.
+pub const NEW_QSOS_AT_ONCE: usize = 10_000;
+
+/// QSO dopisane w Wavelog od ostatniego razu, porównane z dziennikiem. Niczego nie zapisuje.
+pub async fn new_wavelog_qsos(
+    db: DbHandle,
+    store: Arc<ConfirmStore>,
+    job: FetchJob,
+) -> Result<(Comparison, NewQsosMark), FetchError> {
+    let server = wavelog_server(&job)?;
+    let key = MarkerKey {
+        query: NEW_QSOS.to_string(),
+        ..job.key()
+    };
+    let after = match since_for(&db, &store, &job, &key).await? {
+        Since::Marker(marker) => marker.parse().unwrap_or(0),
+        Since::Everything(_) => 0,
+    };
+    let mut comparer = comparer_for(&db, &job.scope).await?;
+    let take = |page: Vec<WavelogRecord>| {
+        for record in page {
+            comparer.push(record.into_qso());
+        }
+        comparer.unmatched() < NEW_QSOS_AT_ONCE
+    };
+    let last = tokio::select! {
+        read = server.read_log(after, &job.stop, take) => read.map_err(wavelog_error)?,
+        () = stopped(&job.stop) => return Err(FetchError::Stopped),
+    };
+    let comparison = blocking(move || comparer.finish()).await?;
+    let mark = NewQsosMark {
+        scope: job.scope,
+        key,
+        last,
+    };
+    Ok((comparison, mark))
+}
+
+/// Zapamiętuje, że QSO do `mark` są już w dzienniku.
+pub fn keep_new_qsos_mark(
+    db: &DbHandle,
+    store: &ConfirmStore,
+    mark: NewQsosMark,
+) -> Result<(), FetchError> {
+    let witness = witness_of(db, &mark.scope)?;
+    store
+        .put(FetchState {
+            key: mark.key,
+            marker: Some(mark.last.to_string()),
+            witness,
+            fetched_at: crate::cloud::scheduler::now_unix(),
+            last_new: 0,
+            pending: Vec::new(),
+            overflow: false,
+            other_calls: BTreeMap::new(),
+        })
+        .map_err(|error| FetchError::Marker(error.to_string()))
+}
+
+async fn comparer_for(db: &DbHandle, scope: &ConfirmScope) -> Result<Comparer, FetchError> {
+    let journal = scope.journal.clone();
+    let (rows, mut own_calls) = db
+        .read(move |db| db.compare_rows(&journal))
+        .await
+        .map_err(|error| FetchError::Database(error.to_string()))?;
+    own_calls.insert(scope.journal_call.trim().to_uppercase());
+    Ok(Comparer::new(rows, own_calls))
+}
+
 fn qrz_error(error: QrzError) -> FetchError {
     match error {
         QrzError::Stopped => FetchError::Stopped,
@@ -415,13 +595,7 @@ pub async fn compare_with_qrz(
     job: FetchJob,
     endpoints: FetchEndpoints,
 ) -> Result<Comparison, FetchError> {
-    let journal = job.scope.journal.clone();
-    let (rows, mut own_calls) = db
-        .read(move |db| db.compare_rows(&journal))
-        .await
-        .map_err(|error| FetchError::Database(error.to_string()))?;
-    own_calls.insert(job.scope.journal_call.trim().to_uppercase());
-    let mut comparer = Comparer::new(rows, own_calls);
+    let mut comparer = comparer_for(&db, &job.scope).await?;
     let take = |page: Vec<QrzRecord>| {
         for record in page {
             comparer.push(record.into_qso());
@@ -472,10 +646,7 @@ fn save(
     waiting.clear();
     let overflow = merge_pending(&mut waiting, applied.pending.clone());
     merge_other_calls(&mut other_calls, applied.other_calls.clone());
-    let scope = job.scope.clone();
-    let witness = db
-        .read_blocking(move |db| db.confirm_witness(&scope.journal, scope.service))
-        .map_err(|error| FetchError::Database(error.to_string()))?;
+    let witness = witness_of(db, &job.scope)?;
     store
         .put(FetchState {
             key,

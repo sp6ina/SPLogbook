@@ -264,6 +264,8 @@ pub(super) enum QslChannel {
     Eqsl,
     Qrz,
     ClubLog,
+    /// Karta papierowa.
+    Paper,
 }
 
 /// Gdzie przy QSO jest potwierdzenie serwisu. Nazwy są stałe, nigdy z zewnątrz.
@@ -271,6 +273,8 @@ pub(super) enum QslChannel {
 pub(super) enum ConfirmPlace {
     /// Kolumny `qso_records`: stan i data.
     Columns(&'static str, &'static str),
+    /// Kolumny, które prowadzi operator: `V` (sprawdzone) i `I` (bez karty) to też decyzja.
+    Operator(&'static str, &'static str),
     /// Pola `qso_extra` o nazwach z ADIF: stan i data.
     Extra(&'static str, &'static str),
     /// Samo pole `qso_extra` ze stanem: serwis nie podaje daty.
@@ -286,6 +290,7 @@ impl QslChannel {
                 crate::core::upload_state::QRZ_CONFIRMED,
                 crate::core::upload_state::QRZ_CONFIRMED_DATE,
             ),
+            Self::Paper => ConfirmPlace::Operator("qsl_rcvd", "qsl_rcvd_date"),
             Self::ClubLog => ConfirmPlace::Flag(crate::core::upload_state::CLUBLOG_MATCH),
         }
     }
@@ -307,6 +312,9 @@ impl ConfirmPlace {
     pub(super) fn confirmed_sql(self) -> String {
         match self {
             Self::Columns(status, _) => format!("qso_records.{status} IS 'Y'"),
+            Self::Operator(status, _) => {
+                format!("COALESCE(qso_records.{status}, '') IN ('Y', 'V', 'I')")
+            }
             Self::Extra(status, _) | Self::Flag(status) => format!(
                 "EXISTS (SELECT 1 FROM qso_extra e WHERE e.qso_id = qso_records.id \
                  AND e.field = '{status}' AND e.value = 'Y')"
@@ -318,6 +326,12 @@ impl ConfirmPlace {
     /// wiersz tylko wtedy, gdy jest w nim coś innego.
     pub(super) fn write_sql(self) -> Vec<String> {
         match self {
+            Self::Operator(status, date) => vec![format!(
+                "UPDATE qso_records
+                 SET {status} = 'Y', {date} = COALESCE(NULLIF({date}, ''), ?1)
+                 WHERE id = ?2 AND journal_id = ?3
+                   AND COALESCE({status}, '') NOT IN ('Y', 'V', 'I')"
+            )],
             Self::Columns(status, date) => vec![format!(
                 "UPDATE qso_records
                  SET {status} = 'Y', {date} = COALESCE(?1, {date})

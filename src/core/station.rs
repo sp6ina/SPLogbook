@@ -622,6 +622,12 @@ pub struct AppConfig {
     pub cloudlog_api_key: String,
     #[serde(default = "default_cloudlog_station_id")]
     pub cloudlog_station_id: String,
+    /// Sprawdzone „Sprawdź połączenie”: pod adresem jest Wavelog, a nie Cloudlog.
+    #[serde(default)]
+    pub cloudlog_is_wavelog: bool,
+    /// Znak wybranego profilu; pusty, gdy profilu nie wybrano z listy.
+    #[serde(default)]
+    pub cloudlog_station_callsign: String,
 
     // Klucz uwierzytelniający i stan dla wbudowanego serwera REST API (menu Narzędzia -> REST API).
     // Generowany losowo przy pierwszym włączeniu serwera; wymagany w nagłówku X-Api-Key.
@@ -925,6 +931,8 @@ impl std::fmt::Debug for AppConfig {
             .field("cloudlog_url", &self.cloudlog_url)
             .field("cloudlog_api_key", &"<redacted>")
             .field("cloudlog_station_id", &self.cloudlog_station_id)
+            .field("cloudlog_is_wavelog", &self.cloudlog_is_wavelog)
+            .field("cloudlog_station_callsign", &self.cloudlog_station_callsign)
             .field("rest_api_key", &"<redacted>")
             .field("rest_api_enabled", &self.rest_api_enabled)
             .field("hrdlog_username", &self.hrdlog_username)
@@ -2245,6 +2253,8 @@ impl Default for AppConfig {
             cloudlog_url: String::new(),
             cloudlog_api_key: String::new(),
             cloudlog_station_id: default_cloudlog_station_id(),
+            cloudlog_is_wavelog: false,
+            cloudlog_station_callsign: String::new(),
             rest_api_key: String::new(),
             rest_api_enabled: false,
             hrdlog_username: String::new(),

@@ -8,7 +8,7 @@ use crate::cloud::confirm_fetch::{
     FetchDone, FetchEndpoints, FetchError, FetchJob, fetch, recheck_pending,
 };
 use crate::core::confirm_sync::{
-    ConfirmService, ConfirmStore, FullReason, Pending, PendingReason, Since,
+    ConfirmService, ConfirmStore, FullReason, NEW_QSOS, Pending, PendingReason, Since,
 };
 use crate::core::database::confirm_match::{Applied, ConfirmScope, Gain, fill_changes};
 use crate::core::database::{ChangeOrigin, QsoDelta};
@@ -153,7 +153,7 @@ impl SpLogApp {
             let wanted = match service {
                 ConfirmService::Lotw => self.config.lotw_fetch_daily,
                 ConfirmService::Eqsl => self.config.eqsl_fetch_daily,
-                ConfirmService::Qrz | ConfirmService::ClubLog => false,
+                ConfirmService::Qrz | ConfirmService::ClubLog | ConfirmService::Wavelog => false,
             };
             if !wanted || self.confirm_login(service).is_none() {
                 continue;
@@ -179,6 +179,10 @@ impl SpLogApp {
                 let access = self.clublog_access()?;
                 return Some((access.log_call().to_string(), String::new()));
             }
+            ConfirmService::Wavelog => {
+                let server = self.wavelog_server()?;
+                return Some((server.login(), String::new()));
+            }
             ConfirmService::Lotw => (&self.config.lotw_username, &self.config.lotw_password),
             ConfirmService::Eqsl => (&self.config.eqsl_username, &self.config.eqsl_password),
         };
@@ -198,6 +202,7 @@ impl SpLogApp {
                 ConfirmService::Qrz => key::SYNC_QRZ_MISSING_API_KEY,
                 ConfirmService::Lotw => key::SYNC_LOTW_MISSING_CREDS,
                 ConfirmService::Eqsl => key::SYNC_EQSL_MISSING_CREDS,
+                ConfirmService::Wavelog => key::SYNC_CLOUDLOG_MISSING_CREDS,
                 // Powiedział to już odczyt tokenu.
                 ConfirmService::ClubLog => return None,
             };
@@ -219,6 +224,9 @@ impl SpLogApp {
             password,
             clublog: (service == ConfirmService::ClubLog)
                 .then(|| self.clublog_access())
+                .flatten(),
+            wavelog: (service == ConfirmService::Wavelog)
+                .then(|| self.wavelog_server())
                 .flatten(),
             detail: self.config.lotw_fetch_detail,
             everything,
@@ -300,7 +308,9 @@ impl SpLogApp {
             .map(|store| store.of_journal(&journal))
             .unwrap_or_default();
         self.online.confirm.summary = ConfirmService::ALL.map(|service| {
-            let of_service = states.iter().filter(|state| state.key.service == service);
+            let of_service = states
+                .iter()
+                .filter(|state| state.key.service == service && state.key.query != NEW_QSOS);
             let last = of_service.max_by_key(|state| state.fetched_at)?;
             Some(FetchSummary {
                 fetched_at: last.fetched_at,
@@ -492,7 +502,7 @@ pub(crate) fn fetch_controls(app: &mut SpLogApp, ui: &mut egui::Ui, service: Con
     ui.horizontal_wrapped(|ui| {
         let new = match service {
             ConfirmService::Lotw | ConfirmService::Eqsl => key::CONFIRM_FETCH_NEW,
-            ConfirmService::Qrz => key::CONFIRM_FETCH_QRZ,
+            ConfirmService::Qrz | ConfirmService::Wavelog => key::CONFIRM_FETCH_QRZ,
             ConfirmService::ClubLog => key::CLUBLOG_FETCH_BTN,
         };
         let new = egui::Button::new(format!("📥 {}", tr(new, lang)));
@@ -504,8 +514,14 @@ pub(crate) fn fetch_controls(app: &mut SpLogApp, ui: &mut egui::Ui, service: Con
         } else {
             (key::CONFIRM_FETCH_ALL, key::CONFIRM_FETCH_ALL_HINT)
         };
-        let other = ui.add_enabled(!busy, egui::Button::new(tr(other, lang)));
-        if other.on_hover_text(tr(hint, lang)).clicked() {
+        // Wavelog zawsze czyta wszystko, więc drugi przycisk robiłby to samo.
+        let other = egui::Button::new(tr(other, lang));
+        if service != ConfirmService::Wavelog
+            && ui
+                .add_enabled(!busy, other)
+                .on_hover_text(tr(hint, lang))
+                .clicked()
+        {
             if service == ConfirmService::Qrz {
                 app.start_qrz_compare();
             } else {
@@ -557,11 +573,13 @@ pub(crate) fn fetch_controls(app: &mut SpLogApp, ui: &mut egui::Ui, service: Con
     let daily = match service {
         ConfirmService::Lotw => &mut app.config.lotw_fetch_daily,
         ConfirmService::Eqsl => &mut app.config.eqsl_fetch_daily,
-        ConfirmService::Qrz | ConfirmService::ClubLog => {
-            let text = tr(
-                word(service, key::CONFIRM_QRZ_NOTE, key::CLUBLOG_NOTE),
-                lang,
-            );
+        ConfirmService::Qrz | ConfirmService::ClubLog | ConfirmService::Wavelog => {
+            let text = match service {
+                ConfirmService::ClubLog => key::CLUBLOG_NOTE,
+                ConfirmService::Wavelog => key::WAVELOG_NOTE,
+                _ => key::CONFIRM_QRZ_NOTE,
+            };
+            let text = tr(text, lang);
             ui.label(egui::RichText::new(text).small().color(palette.text_muted));
             return;
         }
