@@ -25,6 +25,7 @@ pub mod confirm_match;
 pub mod delta;
 pub mod handle;
 pub mod history;
+pub mod journal_change;
 pub mod journal_stream;
 pub mod journals;
 pub mod log_index_sql;

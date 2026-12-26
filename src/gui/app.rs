@@ -694,6 +694,8 @@ mod app_fldigi;
 mod app_hearing;
 #[path = "app_history.rs"]
 pub mod app_history;
+#[path = "app_journals.rs"]
+pub(crate) mod app_journals;
 #[path = "app_js8.rs"]
 mod app_js8;
 #[path = "app_log.rs"]

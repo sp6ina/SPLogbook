@@ -15069,6 +15069,8 @@ mod bandmap_status;
 mod adif_import;
 #[path = "app_antenna_compare_tests.rs"]
 mod antenna_compare;
+#[path = "app_journals_tests.rs"]
+mod app_journals_tests;
 #[path = "app_station_tests.rs"]
 mod app_station_tests;
 #[path = "app_award_fields_tests.rs"]

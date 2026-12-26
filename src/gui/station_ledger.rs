@@ -74,6 +74,7 @@ pub fn render_station_ledger_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             let loc_resp = ui.add(
                 egui::TextEdit::singleline(&mut app.config.station.gridsquare).desired_width(65.0),
             );
+            app.note_station_field(&loc_resp);
             if loc_resp.changed() {
                 app.config.station.gridsquare = app.config.station.gridsquare.to_uppercase();
             }

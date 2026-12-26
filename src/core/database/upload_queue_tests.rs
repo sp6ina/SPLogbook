@@ -838,3 +838,87 @@ fn v160_4b1_a_restored_backup_keeps_the_trace_of_a_correction() {
         }
     }
 }
+
+/// Dziennik `PORT` z dwoma QSO w kolejce serwisu, z których próba jest w drodze.
+fn journal_in_flight(target: UploadTarget) -> (LogDatabase, Vec<i64>, UploadAttempt) {
+    let (db, ids) = log(&["SP6AAA", "SP6BBB"]);
+    db.create_journal(&crate::core::database::Journal {
+        id: "PORT".into(),
+        is_default: false,
+        ..crate::core::database::Journal::default()
+    })
+    .unwrap();
+    db.conn
+        .execute("UPDATE qso_records SET journal_id = 'PORT'", [])
+        .unwrap();
+    let port = JournalId::new("PORT").unwrap();
+    assert_eq!(db.enqueue_unsent(&port, target).unwrap(), 2);
+    let attempt = take(&db, target, 2, NOW).unwrap();
+    assert_eq!(attempt.ids(), ids);
+    (db, ids, attempt)
+}
+
+/// Niezmiennik 2, ustalenie F: dziennik usunięty w trakcie wysyłania. Wynik trafia do QSO w
+/// dzienniku, do którego przeszły, i żadne nie wychodzi drugi raz.
+#[test]
+fn v160_5b_a_journal_deleted_while_sending_does_not_send_twice() {
+    for target in UploadTarget::ALL {
+        let (db, ids, attempt) = journal_in_flight(target);
+        db.delete_journal("PORT").unwrap();
+        let result = finish(&db, &attempt, &SendOutcome::Accepted);
+        assert_eq!(result.sent, ids, "{target:?}");
+        for id in &ids {
+            assert_eq!(status(&db, *id, target).as_deref(), Some("Y"), "{target:?}");
+        }
+        assert_eq!(db.enqueue_unsent(&journal(), target).unwrap(), 0);
+        assert!(take(&db, target, 2, NOW).is_none(), "{target:?}");
+    }
+}
+
+/// To samo, gdy program zamknięto w trakcie: usunięcie dziennika niczego nie zmienia w wyniku, a
+/// serwis, który nie rozpoznaje duplikatów, czeka na operatora. Częściowy wynik też trafia do
+/// właściwych QSO.
+#[test]
+fn v160_5b_a_deleted_journal_and_a_closed_program_do_not_send_twice() {
+    for target in UploadTarget::ALL {
+        let (kept, _, _) = journal_in_flight(target);
+        let (db, _, _) = journal_in_flight(target);
+        db.delete_journal("PORT").unwrap();
+        let results = db.recover_upload_queue(NOW + 60).unwrap();
+        assert_eq!(results.len(), 1, "{target:?}");
+        let expected = kept.recover_upload_queue(NOW + 60).unwrap();
+        assert_eq!(results, expected, "{target:?}");
+        assert_eq!(db.enqueue_unsent(&journal(), target).unwrap(), 0);
+        if !detects_duplicates(target) {
+            assert_eq!(results[0].unknown, 2, "{target:?}");
+            assert!(take(&db, target, 2, NOW + 60).is_none(), "{target:?}");
+        }
+
+        let (db, ids, attempt) = journal_in_flight(target);
+        db.delete_journal("PORT").unwrap();
+        let outcomes = [
+            (ids[0], SendOutcome::Accepted),
+            (ids[1], SendOutcome::Rejected("no".into())),
+        ];
+        db.finish_upload_attempt(&attempt.plan_id, &outcomes, NOW + 5)
+            .unwrap();
+        assert_eq!(status(&db, ids[0], target).as_deref(), Some("Y"));
+        assert_ne!(status(&db, ids[1], target).as_deref(), Some("Y"));
+        assert_eq!(queue(&db, target).rejected, 1, "{target:?}");
+    }
+}
+
+/// Poprawka zrobiona w trakcie wysyłania nie ginie także wtedy, gdy zniknął dziennik.
+#[test]
+fn v160_5b_an_edit_during_sending_survives_a_deleted_journal() {
+    for target in UploadTarget::ALL {
+        let (db, ids, attempt) = journal_in_flight(target);
+        db.delete_journal("PORT").unwrap();
+        let mut edited = db.get_qso_by_id(ids[0]).unwrap().unwrap();
+        edited.rst_sent = "559".into();
+        db.update_qso(ids[0], &edited).unwrap();
+        finish(&db, &attempt, &SendOutcome::Accepted);
+        let after = db.get_qso_by_id(ids[0]).unwrap().unwrap();
+        assert!(changed_after_upload(&after, target), "{target:?}");
+    }
+}

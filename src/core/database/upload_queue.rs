@@ -626,7 +626,7 @@ impl LogDatabase {
 
         // QSO usunięte w trakcie wysyłania nie ma już czego oznaczyć.
         let present: HashMap<i64, QsoRecord> = self
-            .qsos_with_extras_by_ids(plan.journal_id.as_str(), &members)?
+            .qsos_anywhere_by_ids(&members)?
             .into_iter()
             .filter_map(|qso| Some((qso.id?, qso)))
             .collect();

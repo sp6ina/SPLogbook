@@ -11,6 +11,11 @@ pub enum JournalError {
     CannotDeleteDefault,
     CannotDeleteActive,
     NotFound(String),
+    /// Tyle QSO jest już w dzienniku, do którego miały przejść.
+    Duplicates {
+        count: usize,
+        target: String,
+    },
     Sql(String),
 }
 
@@ -25,6 +30,9 @@ impl std::fmt::Display for JournalError {
                 )
             }
             Self::NotFound(id) => write!(f, "Journal '{id}' does not exist."),
+            Self::Duplicates { count, target } => {
+                write!(f, "Journal '{target}' already has {count} of these QSOs.")
+            }
             Self::Sql(detail) => write!(f, "Database error: {detail}"),
         }
     }
@@ -32,12 +40,21 @@ impl std::fmt::Display for JournalError {
 
 impl std::error::Error for JournalError {}
 
+impl From<rusqlite::Error> for JournalError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Sql(e.to_string())
+    }
+}
+
 impl JournalError {
     pub fn msg(&self) -> Msg {
         match self {
             Self::CannotDeleteDefault => Msg::new(key::JOURNAL_CANNOT_DELETE_DEFAULT),
             Self::CannotDeleteActive => Msg::new(key::JOURNAL_CANNOT_DELETE_ACTIVE),
             Self::NotFound(id) => Msg::new(key::JOURNAL_NOT_FOUND).arg("id", id),
+            Self::Duplicates { count, .. } => {
+                Msg::new(key::JOURNAL_DELETE_DUPLICATES).arg("count", count)
+            }
             Self::Sql(detail) => Msg::new(key::JOURNAL_DATABASE_ERROR).arg("detail", detail),
         }
     }
@@ -107,40 +124,46 @@ impl LogDatabase {
         Ok(())
     }
 
-    /// Aktualizuje dane profilu dziennika
+    /// Aktualizuje cały wiersz dziennika. QSO bez własnego znaku zachowują dotychczasowy znak
+    /// dziennika ([`super::journal_change`]).
     pub fn update_journal(&self, j: &Journal) -> Result<()> {
-        self.conn.execute(
-            "UPDATE journals SET name = ?2, station_callsign = ?3, operator = ?4,
-             my_gridsquare = ?5, my_pga = ?6, description = ?7, is_default = ?8
-             WHERE id = ?1",
-            params![
-                j.id,
-                j.name,
-                j.station_callsign,
-                j.operator,
-                j.my_gridsquare,
-                j.my_pga,
-                j.description,
-                i32::from(j.is_default)
-            ],
-        )?;
+        self.change_journal(j, |tx| {
+            tx.execute(
+                "UPDATE journals SET name = ?2, station_callsign = ?3, operator = ?4,
+                 my_gridsquare = ?5, my_pga = ?6, description = ?7, is_default = ?8
+                 WHERE id = ?1",
+                params![
+                    j.id,
+                    j.name,
+                    j.station_callsign,
+                    j.operator,
+                    j.my_gridsquare,
+                    j.my_pga,
+                    j.description,
+                    i32::from(j.is_default)
+                ],
+            )
+        })?;
         Ok(())
     }
 
-    /// Zapisuje dane stacji dziennika bez zmiany nazwy, opisu i znacznika aktywności.
+    /// Zapisuje dane stacji dziennika bez zmiany nazwy, opisu i znacznika aktywności. QSO bez
+    /// własnego znaku zachowują dotychczasowy znak dziennika.
     pub fn update_journal_station(&self, j: &Journal) -> Result<()> {
-        self.conn.execute(
-            "UPDATE journals SET station_callsign = ?2, operator = ?3,
-             my_gridsquare = ?4, my_pga = ?5
-             WHERE id = ?1",
-            params![
-                j.id,
-                j.station_callsign,
-                j.operator,
-                j.my_gridsquare,
-                j.my_pga
-            ],
-        )?;
+        self.change_journal(j, |tx| {
+            tx.execute(
+                "UPDATE journals SET station_callsign = ?2, operator = ?3,
+                 my_gridsquare = ?4, my_pga = ?5
+                 WHERE id = ?1",
+                params![
+                    j.id,
+                    j.station_callsign,
+                    j.operator,
+                    j.my_gridsquare,
+                    j.my_pga
+                ],
+            )
+        })?;
         Ok(())
     }
 
@@ -160,65 +183,9 @@ impl LogDatabase {
         Ok(call.and_then(|call| crate::core::own_station::own_call(&call)))
     }
 
-    /// Usuwa profil dziennika.
-    ///
-    /// Blokuje usunięcie dziennika `DEFAULT` oraz aktywnego (domyślnego) profilu;
-    /// osierocone QSO są przepinane do `DEFAULT` w tej samej transakcji, więc baza
-    /// nigdy nie zostaje z rekordami wskazującymi na nieistniejący dziennik.
+    /// Usuwa dziennik, a jego QSO przenosi do `DEFAULT` ([`Self::delete_journal_into`]).
     pub fn delete_journal(&self, id: &str) -> Result<(), JournalError> {
-        if id == "DEFAULT" {
-            return Err(JournalError::CannotDeleteDefault);
-        }
-
-        let is_active: bool = self
-            .conn
-            .query_row(
-                "SELECT is_default FROM journals WHERE id = ?1",
-                params![id],
-                |row| row.get::<_, i32>(0),
-            )
-            .map_err(|e| JournalError::Sql(e.to_string()))?
-            != 0;
-        if is_active {
-            return Err(JournalError::CannotDeleteActive);
-        }
-
-        let sql = |e: rusqlite::Error| JournalError::Sql(e.to_string());
-        let tx = self.write_tx().map_err(sql)?;
-        // `v1.5.0` #6: przeniesienie QSO do `DEFAULT` to wiersz `B` w `qso_history` i delta
-        // `JournalReset` obu dzienników po `COMMIT` (dyplomy i `LogIndex` przebudowują się).
-        let moved: Vec<i64> = {
-            let mut stmt = tx
-                .prepare("SELECT id FROM qso_records WHERE journal_id = ?1")
-                .map_err(sql)?;
-            let rows = stmt.query_map(params![id], |r| r.get(0)).map_err(sql)?;
-            rows.collect::<rusqlite::Result<_>>().map_err(sql)?
-        };
-        let mut set = self
-            .with_origin(super::ChangeOrigin::Journal, |db| db.begin_changeset(&tx))
-            .map_err(sql)?;
-        tx.execute(
-            "UPDATE qso_records SET journal_id = 'DEFAULT' WHERE journal_id = ?1",
-            params![id],
-        )
-        .map_err(sql)?;
-        tx.execute("DELETE FROM journals WHERE id = ?1", params![id])
-            .map_err(sql)?;
-        if !moved.is_empty() {
-            set.batch_row(&tx, super::delta::BatchKind::Restore, "DEFAULT", &moved)
-                .map_err(sql)?;
-        }
-        let own = tx.commit().map_err(sql)?;
-        if !moved.is_empty() {
-            self.publish_delta(
-                own,
-                Some(super::delta::QsoDelta::JournalReset {
-                    seq: set.last_seq(),
-                    journal_ids: vec![id.to_string(), "DEFAULT".to_string()],
-                }),
-            );
-        }
-        Ok(())
+        self.delete_journal_into(id, "DEFAULT").map(|_| ())
     }
 
     /// Pobiera aktywny / domyślny dziennik. Propaguje błędy SQL zamiast je maskować.

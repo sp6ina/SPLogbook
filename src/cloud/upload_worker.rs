@@ -18,12 +18,12 @@ use crate::core::database::upload_checkpoint::CheckpointError;
 use crate::core::database::upload_queue::{
     AttemptResult, QueueSummary, ServiceQueue, UploadAttempt,
 };
-use crate::core::database::{DbHandle, LogDatabase};
+use crate::core::database::{DbHandle, DeltaSink, LogDatabase, QsoChange, QsoDelta};
 use crate::core::station::AppConfig;
 use crate::core::upload_outcome::SendOutcome;
 use crate::core::upload_plan::UploadTarget;
 use std::collections::HashMap;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Weak, mpsc};
 use std::time::Duration;
 use tokio::sync::{Notify, watch};
 
@@ -413,6 +413,28 @@ struct Shared {
 #[derive(Clone)]
 pub struct UploadHub(Arc<Shared>);
 
+/// Budzik kolejki: po zatwierdzeniu każdej zmiany zapisanych QSO, skądkolwiek przyszła (okno,
+/// tabela, cofnięcie, REST, LAN), zadania sprawdzają kolejkę. Poprawka przywraca do wysłania QSO
+/// odrzucone przez serwis, a bez budzika czekałoby do [`LONGEST_SLEEP`].
+struct Alarm(Weak<Shared>);
+
+impl DeltaSink for Alarm {
+    fn key(&self) -> usize {
+        std::ptr::from_ref(self) as usize
+    }
+
+    fn deliver(&self, delta: &Arc<QsoDelta>) {
+        let changed = matches!(**delta, QsoDelta::JournalReset { .. })
+            || delta
+                .changes()
+                .iter()
+                .any(|change| matches!(change, QsoChange::Updated { .. }));
+        if let Some(shared) = self.0.upgrade().filter(|_| changed) {
+            shared.wake.values().for_each(Notify::notify_one);
+        }
+    }
+}
+
 impl std::fmt::Debug for UploadHub {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UploadHub").finish_non_exhaustive()
@@ -450,6 +472,8 @@ impl UploadHub {
 
     /// Uruchamia po jednym zadaniu na serwis. Program robi to raz, po odzyskaniu kolejki.
     pub fn start(&self) {
+        let alarm = Alarm(Arc::downgrade(&self.0));
+        self.0.db.delta_hub().attach(Arc::new(alarm));
         for target in UploadTarget::ALL {
             let shared = Arc::clone(&self.0);
             tokio::spawn(async move { shared.serve(target).await });

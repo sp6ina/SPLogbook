@@ -5,8 +5,11 @@
 //! serwisów, nie nagrane z serwisów.
 
 use super::*;
+use crate::core::database::ChangeOrigin;
+use crate::core::database::history::{ChangeOutcome, RecordChange};
 use crate::core::database::upload_queue::{Enqueue, QueueAction};
 use crate::core::qso::QsoRecord;
+use crate::core::qso_change::{OnConflict, diff};
 use crate::core::upload_outcome::detects_duplicates;
 use crate::core::upload_state::upload_status;
 use std::io::{Read, Write};
@@ -885,5 +888,89 @@ async fn v160_4b1_the_operator_edits_while_a_request_is_in_flight() {
                 .collect::<Vec<_>>()
         });
         assert_eq!(shown, [true, false, false], "{target:?}");
+    }
+}
+
+fn change_records(db: &LogDatabase, records: &[(i64, &str)], origin: ChangeOrigin) {
+    let changes: Vec<RecordChange> = records
+        .iter()
+        .map(|(id, rst)| {
+            let before = db.get_qso_by_id(*id).unwrap().unwrap();
+            let mut after = before.clone();
+            after.rst_sent = (*rst).into();
+            RecordChange {
+                id: *id,
+                changes: diff(&before, &after),
+            }
+        })
+        .collect();
+    let outcome = db.with_origin(origin, |db| {
+        db.change_records("DEFAULT", &changes, OnConflict::Ask, &|_, _| Ok(()))
+            .unwrap()
+    });
+    assert!(matches!(outcome, ChangeOutcome::Done(_)), "{outcome:?}");
+}
+
+/// Ustalenie G: poprawka odrzuconego QSO budzi uśpione zadanie. Zegar programu prawie stoi, więc
+/// bez budzika wysyłka czekałaby do końca snu (`LONGEST_SLEEP`).
+#[tokio::test(start_paused = true)]
+async fn v160_5b_a_corrected_qso_goes_out_at_once() {
+    type Correct = fn(&LogDatabase, i64);
+    let ways: [(&str, Correct); 5] = [
+        ("window", |db, id| {
+            let mut qso = db.get_qso_by_id(id).unwrap().unwrap();
+            qso.rst_sent = "559".into();
+            db.update_qso(id, &qso).unwrap();
+        }),
+        ("REST and LAN", |db, id| {
+            let mut qso = db.get_qso_by_id(id).unwrap().unwrap();
+            qso.rst_sent = "559".into();
+            db.with_origin(ChangeOrigin::Api, |db| {
+                assert!(db.update_qso_scoped(id, "DEFAULT", &qso).unwrap());
+            });
+        }),
+        ("table", |db, id| {
+            change_records(db, &[(id, "559")], ChangeOrigin::Edit);
+        }),
+        ("many", |db, id| {
+            change_records(db, &[(id, "559"), (id + 1, "559")], ChangeOrigin::BulkEdit);
+        }),
+        ("undo", |db, _| {
+            let last = db.history_stack("DEFAULT").unwrap().undo.pop().unwrap();
+            let undone = db.reverse_action("DEFAULT", last, true, OnConflict::Ask);
+            assert!(matches!(undone.unwrap(), ChangeOutcome::Done(_)));
+        }),
+    ];
+    let target = UploadTarget::Qrz;
+    for (way, correct) in ways {
+        let fake = Fake::start(&[]);
+        let (db, ids) = log_with(target);
+        let id = ids[0];
+        on_db(&db, move |db| {
+            change_records(db, &[(id, "339")], ChangeOrigin::Edit);
+            let refused = SendOutcome::Rejected("bad record".into());
+            while let Some(attempt) = db.take_upload_attempt(target, 3, 1, &payload).unwrap() {
+                db.finish_upload_attempt(&attempt.plan_id, &attempt.all(&refused), 1)
+                    .unwrap();
+            }
+        });
+        let (hub, _events) = hub(&db, &fake.base);
+        hub.start();
+        let started = tokio::time::Instant::now();
+        let real = Instant::now();
+        let mut corrected = false;
+        // Pętla nie zasypia, więc czas programu płynie tylko o tyle, o ile przesuwa go test.
+        while fake.requests() == 0 {
+            assert!(real.elapsed() < Duration::from_secs(20), "{way}: asleep");
+            if !corrected && hub.view().of(target).rejected == ids.len() {
+                corrected = true;
+                on_db(&db, move |db| correct(db, id));
+            }
+            tokio::time::advance(Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(corrected, "{way}");
+        assert!(started.elapsed() < LONGEST_SLEEP / 10, "{way}");
     }
 }

@@ -656,21 +656,7 @@ impl SpLogApp {
         self.render_page_rename_dialog(ctx);
         crate::gui::theme_customizer::render_theme_customizer(self, ctx);
         self.render_status_bar_settings(ctx);
-        if self.gui.dialogs.journal_dialog.is_open {
-            let mut switched_journal = None;
-            let lang = self.gui.appearance.language;
-            // H-12: okna dialogowe blokują bazę tylko na czas pojedynczej operacji, nie na
-            // całe rysowanie (ani na czas systemowego okna wyboru pliku).
-            self.gui
-                .dialogs
-                .journal_dialog
-                .render(ctx, &self.services.db, lang, &mut |j| {
-                    switched_journal = Some(j.clone());
-                });
-            if let Some(j) = switched_journal {
-                self.switch_active_journal(j);
-            }
-        }
+        self.render_journal_manager(ctx);
 
         if self.gui.dialogs.advanced_filter_dialog.is_open {
             let mut filter_results = None;

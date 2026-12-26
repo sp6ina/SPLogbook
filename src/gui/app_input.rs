@@ -98,6 +98,10 @@ impl SpLogApp {
         if self.gui.dialogs.live_question.take().is_some() {
             return;
         }
+        let journals = &mut self.gui.dialogs.journal_dialog;
+        if journals.is_open && journals.step_back() {
+            return;
+        }
         // `Esc` najpierw zamyka pytanie okna skrótów, potem okno.
         if let Some(editor) = &mut self.gui.shortcuts.editor {
             if editor.pending.take().is_none() && editor.preview.take().is_none() {

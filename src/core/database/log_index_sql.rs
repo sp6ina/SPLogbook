@@ -199,7 +199,21 @@ impl LogDatabase {
     /// ≤ [`ID_CHUNK`] zamiast zapytania na każde `id` — np. kopia rekordów do cofnięcia
     /// masowego usunięcia. Wynik rosnąco po `id`; brakujące `id` są pomijane.
     pub fn qsos_with_extras_by_ids(&self, journal_id: &str, ids: &[i64]) -> Result<Vec<QsoRecord>> {
-        let mut out = self.qsos_by_ids(journal_id, ids)?;
+        let out = self.qsos_by_ids(journal_id, ids)?;
+        self.with_extras(out, ids)
+    }
+
+    /// Jak [`Self::qsos_with_extras_by_ids`], ale z każdego dziennika: próba wysyłki zna QSO po
+    /// `id`, a operator mógł je w tym czasie przenieść.
+    pub fn qsos_anywhere_by_ids(&self, ids: &[i64]) -> Result<Vec<QsoRecord>> {
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            out.extend(self.get_qso_by_id(*id)?);
+        }
+        Ok(out)
+    }
+
+    fn with_extras(&self, mut out: Vec<QsoRecord>, ids: &[i64]) -> Result<Vec<QsoRecord>> {
         let mut extras: std::collections::HashMap<i64, Vec<(String, String)>> =
             std::collections::HashMap::new();
         for chunk in ids.chunks(ID_CHUNK) {

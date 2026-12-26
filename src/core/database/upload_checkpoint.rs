@@ -869,24 +869,15 @@ impl LogDatabase {
         //    datę przed nadpisaniem przez późniejszą próbę.
         let sent_date = crate::core::upload_checkpoint::adif_date_from_unix(accepted_at as i64);
         if let Some((sent_column, date_column)) = sent_columns(batch.target) {
-            let placeholders = (0..ids.len())
-                .map(|index| format!("?{}", index + 3))
-                .collect::<Vec<_>>()
-                .join(", ");
+            // Po `id`, nie po dzienniku: dziennik można usunąć w trakcie wysyłania, a jego QSO
+            // przechodzą do innego.
             let sql = format!(
                 "UPDATE qso_records
                  SET {sent_column} = 'Y', {date_column} = COALESCE({date_column}, ?2)
-                 WHERE journal_id = ?1 AND id IN ({placeholders})"
+                 WHERE id IN (SELECT value FROM json_each(?1))"
             );
-            let mut bound: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(ids.len() + 3);
-            let journal = batch.journal_id.as_str();
-            let date = sent_date.as_deref();
-            bound.push(&journal);
-            bound.push(&date);
-            for id in &ids {
-                bound.push(id);
-            }
-            let affected = tx.execute(&sql, bound.as_slice())?;
+            let members = serde_json::Value::from(ids.clone()).to_string();
+            let affected = tx.execute(&sql, params![members, sent_date])?;
             if affected != ids.len() {
                 // `tx` zostanie wycofana przy drop — status NIE został zapisany.
                 return Err(CheckpointError::RowCountMismatch {

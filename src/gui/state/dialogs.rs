@@ -22,6 +22,8 @@ use crate::gui::wol_dialog::WolDialog;
 /// Collection of 15 modal/modeless dialogs and panels.
 pub struct DialogState {
     pub journal_dialog: JournalManagerDialog,
+    /// Praca na dziennikach w tle.
+    pub journal_work: crate::gui::app::app_journals::JournalWork,
     pub advanced_filter_dialog: AdvancedFilterDialog,
     pub cw_terminal_dialog: CwTerminalDialog,
     pub qsl_designer_dialog: QslDesignerDialog,
@@ -48,6 +50,7 @@ impl Default for DialogState {
     fn default() -> Self {
         Self {
             journal_dialog: JournalManagerDialog::default(),
+            journal_work: crate::gui::app::app_journals::JournalWork::default(),
             advanced_filter_dialog: AdvancedFilterDialog::default(),
             cw_terminal_dialog: CwTerminalDialog::default(),
             qsl_designer_dialog: QslDesignerDialog::default(),

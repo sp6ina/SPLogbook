@@ -658,6 +658,9 @@ impl SpLogApp {
 
     /// Bezpieczne przełączenie aktywnego dziennika z pełnym unieważnieniem stanu starego dziennika (DATA-004, DATA-005)
     pub fn switch_active_journal(&mut self, journal: crate::core::database::Journal) {
+        if self.switch_waits(&journal) {
+            return;
+        }
         let journal = self.store_station_and_reload(journal);
         self.apply_journal_station(&journal);
         let journal_name = journal.name.clone();
@@ -696,19 +699,16 @@ impl SpLogApp {
         &mut self,
         journal: crate::core::database::Journal,
     ) -> crate::core::database::Journal {
-        let station = &self.config.station;
-        let mut leaving = self.active_journal.clone();
-        if !station.callsign.trim().is_empty() {
-            leaving.station_callsign.clone_from(&station.callsign);
-            leaving.operator.clone_from(&station.operator);
-            leaving.my_gridsquare.clone_from(&station.gridsquare);
-            leaving.my_pga = station.pga_gmina.clone().unwrap_or_default();
-        }
+        let leaving = self.journal_with_station();
         let changed = leaving != self.active_journal;
         let target = journal.id.clone();
         let stored = self.services.db.write_blocking(move |db| {
             if changed {
                 db.update_journal_station(&leaving)?;
+            }
+            // Dziennik wybrany w palecie też jest aktywny po ponownym uruchomieniu.
+            if let Err(e) = db.set_active_journal(&target) {
+                log::warn!("the active journal: {e}");
             }
             db.get_journal(&target)
         });
