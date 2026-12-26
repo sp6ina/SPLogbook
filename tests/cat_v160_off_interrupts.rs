@@ -895,6 +895,7 @@ impl RigBackend for ActorBackend {
         })
     }
     fn disconnect(&mut self) -> BoxFuture<'_, ()> {
+        lock(&self.0).log.push((Instant::now(), "disconnect"));
         Box::pin(std::future::ready(()))
     }
     fn poll(&mut self) -> BoxFuture<'_, Result<RigState, RigError>> {
@@ -1077,6 +1078,25 @@ async fn v160_ptt_off_without_a_link_goes_out_right_after_reconnecting() {
     assert!(off <= poll, "{log:?}");
     assert_eq!(log.iter().filter(|e| **e == "OFF").count(), 1, "{log:?}");
     assert!(!lock(&rig).transmitting);
+}
+
+/// Łączenie przerwane limitem usługi zwalnia port na czas przerwy przed następną próbą.
+#[tokio::test(start_paused = true)]
+async fn v160_timed_out_connect_frees_the_port_before_the_next_attempt() {
+    let (runtime, _rig_id, rig) = actor_station(true).await;
+    lock(&rig).link = false;
+    get_stuck(&rig, Stuck::Connect).await;
+    let asked = Instant::now();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let freed = first_after(&rig, asked + Duration::from_millis(1), "disconnect")
+        .expect("the port is released");
+    let again =
+        first_after(&rig, asked + Duration::from_millis(1), "connect").expect("next attempt");
+    assert!(
+        again - freed > Duration::from_millis(50),
+        "held during the pause: {freed:?} {again:?}"
+    );
+    drop(runtime);
 }
 
 /// Odczekiwanie przed następną próbą nie opóźnia OFF.

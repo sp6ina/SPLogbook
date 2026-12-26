@@ -87,12 +87,18 @@ fn percent_decode(text: &str) -> String {
 }
 
 fn calls(body: &str) -> Vec<String> {
+    adif_field(body, "CALL")
+}
+
+/// Wartości jednego pola ze wszystkich QSO w żądaniu. Reszta żądania (np. losowy separator
+/// `multipart`) nie ma wpływu na wynik.
+fn adif_field(body: &str, name: &str) -> Vec<String> {
     let body = if body.contains("<CALL:") {
         body.to_string()
     } else {
         percent_decode(body)
     };
-    body.split("<CALL:")
+    body.split(&format!("<{name}:"))
         .skip(1)
         .filter_map(|rest| rest.split_once('>'))
         .filter_map(|(len, rest)| rest.get(..len.parse::<usize>().ok()?).map(str::to_string))
@@ -815,8 +821,14 @@ async fn v160_4b1_the_operator_edits_while_a_request_is_in_flight() {
         let together = credentials(&fake.base).batch_limit(target) > 1;
         let expected = if together { &CALLS[..] } else { &CALLS[..2] };
         assert_eq!(fake.records(), expected, "{target:?}");
+        // Każde wysłane QSO ma raport sprzed poprawki.
         let bodies = fake.state.lock().unwrap().bodies.concat();
-        assert!(!bodies.contains("559"), "{target:?}: the old text went out");
+        let reports = adif_field(&bodies, "RST_SENT");
+        assert_eq!(
+            reports,
+            vec!["599"; expected.len()],
+            "{target:?}: the new text went out"
+        );
         let shown = on_db(&db, move |db| {
             ids.iter()
                 .map(|id| {

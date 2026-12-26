@@ -3343,7 +3343,6 @@ mod tests {
         let config = FlexRadioConfig {
             host: "127.0.0.1".to_string(),
             port,
-            read_timeout: Duration::from_millis(50),
             ..Default::default()
         };
 
@@ -3351,8 +3350,10 @@ mod tests {
         backend.connect().await.expect("connect");
         assert_eq!(backend.confirmed_ptt_state(), FlexConfirmedPttState::Rx);
 
+        // Gniazdo atrapy jest już zamknięte, a odczyt ma zwykły limit czasu: wynik nie zależy
+        // od tego, jak szybko zajęty komputer dostarczy wiadomość o zamknięciu.
         server.abort();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(server.await.expect_err("stopped").is_cancelled());
 
         let poll_res = backend.poll().await;
         assert!(poll_res.is_err());
