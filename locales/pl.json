@@ -121,6 +121,8 @@
   "cat_settings.state_generation": "Numer stanu",
   "cat_settings.freshness": "Aktualność danych",
   "cat_settings.last_error": "Ostatni błąd",
+  "cat_settings.tx_watchdog": "Najdłuższe nadawanie z programu",
+  "cat_settings.tx_watchdog_hint": "Po tym czasie program sam wysyła PTT OFF (30–600 s, domyślnie 180 s). Nie da się tego wyłączyć.",
   "cluster.add_and_connect": "Dodaj i Połącz",
   "cluster.add_dialog_desc": "Wprowadź dane serwera Telnet DX Cluster:",
   "cluster.add_dialog_title": "➕ Dodaj serwer DX Cluster",
@@ -3357,5 +3359,9 @@
   "manual_time.back": "Wróć na żywo",
   "manual_time.stay": "Zostań w czasie ręcznym",
   "manual_time.refused": "W czasie ręcznym to polecenie nie działa, bo dotyczy radia albo bieżącej łączności.",
+  "tx_watchdog.countdown": "PTT OFF za {secs} s",
+  "tx_watchdog.countdown_hint": "Nadawanie trwa już długo. Program przerwie je po czasie ustawionym w ustawieniach CAT.",
+  "tx_watchdog.stopped": "{rig}: nadawanie przerwane po {time}. Radio odbiera.",
+  "tx_watchdog.unconfirmed": "{rig}: po {time} nadawania program wysłał PTT OFF, ale radio nie potwierdziło odbioru. Sprawdź radio.",
   "shortcuts.manual_time": "Na żywo / czas ręczny"
 }

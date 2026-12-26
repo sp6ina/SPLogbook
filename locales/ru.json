@@ -121,6 +121,8 @@
   "cat_settings.state_generation": "Поколение состояния",
   "cat_settings.freshness": "Свежесть данных",
   "cat_settings.last_error": "Последняя ошибка",
+  "cat_settings.tx_watchdog": "Самая долгая передача из программы",
+  "cat_settings.tx_watchdog_hint": "По истечении этого времени программа сама отправляет PTT OFF (30–600 с, по умолчанию 180 с). Отключить это нельзя.",
   "cluster.add_and_connect": "Добавить и подключить",
   "cluster.add_dialog_desc": "Введите данные сервера Telnet DX Cluster:",
   "cluster.add_dialog_title": "➕ Добавить DX Cluster сервер",
@@ -3357,5 +3359,9 @@
   "manual_time.back": "Вернуться",
   "manual_time.stay": "Остаться во времени вручную",
   "manual_time.refused": "Эта команда не работает при времени вручную, потому что относится к радио или текущей связи.",
+  "tx_watchdog.countdown": "PTT OFF через {secs} с",
+  "tx_watchdog.countdown_hint": "Передача длится уже долго. Программа прервёт её по истечении времени, заданного в настройках CAT.",
+  "tx_watchdog.stopped": "{rig}: передача прервана через {time}. Радио принимает.",
+  "tx_watchdog.unconfirmed": "{rig}: через {time} передачи программа отправила PTT OFF, но радио не подтвердило приём. Проверьте радио.",
   "shortcuts.manual_time": "Сейчас / время вручную"
 }

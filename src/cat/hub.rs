@@ -26,7 +26,9 @@ use crate::cat::routing::{
     ActiveRxTarget, ActiveTxTarget, ReceiverId, RigCommandId, RigHubEvent, RigId, RigTarget,
     RoutedRigCommand, RoutedRigEvent, RoutingError,
 };
-use crate::cat::service::{RigServiceError, RigServiceHandle, RigServiceSnapshot, RigServiceState};
+use crate::cat::service::{
+    RigServiceError, RigServiceHandle, RigServiceSnapshot, RigServiceState, TxWatchdogOutcome,
+};
 use crate::cat::tx_arbiter::{
     PttCommandOutcome, TxArbiter, TxArbiterError, TxArbiterState, TxUnknownReason,
 };
@@ -208,6 +210,41 @@ pub fn cw_lease_duration(text: &str, wpm: u8) -> Duration {
 impl Default for RigHub {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Przejście arbitra w toku (`Requesting` albo `Releasing`), prowadzone przez jedno zadanie.
+///
+/// Zadanie można porzucić w każdym miejscu oczekiwania (`F-LOW-05`). Jeżeli arbiter nie dostał
+/// wtedy wyniku, nikt już go nie poda: stan jest `Unknown`, a do radia idzie `PTT OFF`.
+struct TxTransition<'a> {
+    hub: &'a mut RigHub,
+    rig_id: RigId,
+}
+
+impl<'a> TxTransition<'a> {
+    fn new(hub: &'a mut RigHub, rig_id: &RigId) -> Self {
+        Self {
+            hub,
+            rig_id: rig_id.clone(),
+        }
+    }
+}
+
+impl Drop for TxTransition<'_> {
+    fn drop(&mut self) {
+        let unfinished = matches!(
+            self.hub.tx_arbiter.state(),
+            TxArbiterState::Requesting { rig_id, .. } | TxArbiterState::Releasing { rig_id, .. }
+                if *rig_id == self.rig_id
+        );
+        if unfinished {
+            self.hub
+                .tx_arbiter
+                .set_unknown(Some(self.rig_id.clone()), TxUnknownReason::UnconfirmedState);
+            self.hub.announce_tx(&self.rig_id, None);
+            self.hub.tx_stop.force_off(&self.rig_id);
+        }
     }
 }
 
@@ -660,20 +697,60 @@ impl RigHub {
                 self.announce_tx(&target, None);
                 return;
             }
+        }
+        self.settle_watchdog();
+    }
 
-            // Watchdog usługi wymusił RX poza arbitrem: stan TX nie jest już znany.
-            let watchdog_applies = snap.tx_watchdog_expired
-                && matches!(
-                    self.tx_arbiter.state(),
-                    TxArbiterState::Owned { rig_id, .. }
-                        | TxArbiterState::Requesting { rig_id, .. }
-                        if rig_id == &target
-                );
-            if watchdog_applies {
-                self.tx_arbiter
-                    .set_unknown(Some(target.clone()), TxUnknownReason::UnconfirmedState);
-                self.announce_tx(&target, None);
-            }
+    /// Uzgadnia arbiter z watchdogiem TX, który wysłał OFF poza hubem.
+    ///
+    /// Świeży RX po OFF watchdoga kończy nadawanie w `Idle`, tak samo jak zwykłe zwolnienie.
+    /// Dopóki go nie ma, stan jest `Unknown`.
+    fn settle_watchdog(&mut self) {
+        let (rig_id, owned) = match self.tx_arbiter.state() {
+            TxArbiterState::Owned { rig_id, .. } => (rig_id.clone(), true),
+            TxArbiterState::Unknown {
+                rig_id: Some(rig_id),
+                ..
+            } => (rig_id.clone(), false),
+            _ => return,
+        };
+        let Some(stop) = self
+            .services
+            .get(&rig_id)
+            .and_then(|handle| handle.snapshot().tx_watchdog_stop)
+        else {
+            return;
+        };
+        let receiving = match stop.outcome {
+            TxWatchdogOutcome::ReceiveConfirmed(at) => Some(at),
+            TxWatchdogOutcome::Pending | TxWatchdogOutcome::Exhausted => None,
+        };
+        let settled = if owned && receiving.is_some() {
+            let command_id = self.next_command_id();
+            self.tx_arbiter
+                .begin_release(&rig_id, command_id)
+                .and_then(|()| {
+                    self.tx_arbiter.apply_ptt_outcome(
+                        &rig_id,
+                        command_id,
+                        PttCommandOutcome::ConfirmedRx,
+                    )
+                })
+                .is_ok()
+        } else if owned {
+            self.tx_arbiter
+                .set_unknown(Some(rig_id.clone()), TxUnknownReason::UnconfirmedState);
+            true
+        } else {
+            // `Unknown` zdejmuje tylko odczyt wykonany po wejściu w ten stan.
+            receiving >= self.tx_arbiter.unknown_since()
+                && self
+                    .tx_arbiter
+                    .resync_with_fresh_audit(&rig_id, true, receiving)
+                    .is_ok()
+        };
+        if settled {
+            self.announce_tx(&rig_id, None);
         }
     }
 
@@ -898,6 +975,13 @@ impl RigHub {
             return Err(RigHubError::CancelledByPttOff);
         }
         self.announce_tx(&target_rig, receiver.as_ref());
+        // Od tej chwili porzucenie zadania w dowolnym miejscu daje `Unknown` i OFF.
+        let tx = TxTransition::new(self, &target_rig);
+        let hub = &mut *tx.hub;
+        let handle = hub
+            .services
+            .get(&target_rig)
+            .ok_or_else(|| RigHubError::RigNotFound(target_rig.clone()))?;
 
         // Krok 2: Wysłanie dokładnie jednej komendy do wybranego backendu
         let exec_res = handle
@@ -922,9 +1006,9 @@ impl RigHub {
                 let receiving =
                     settled.is_ok_and(|off| off.result.is_ok() && off.rx_confirmed_at.is_some());
                 if receiving {
-                    self.tx_arbiter.cancel_requesting(&target_rig)?;
+                    hub.tx_arbiter.cancel_requesting(&target_rig)?;
                 } else {
-                    self.tx_arbiter
+                    hub.tx_arbiter
                         .set_unknown(Some(target_rig.clone()), TxUnknownReason::ReleaseTimeout);
                 }
                 RigHubError::CancelledByPttOff
@@ -940,16 +1024,16 @@ impl RigHub {
                     && snap.state_generation > pre_generation;
 
                 if is_target_rig && confirmed_tx && is_fresh {
-                    self.tx_arbiter.apply_ptt_outcome(
+                    hub.tx_arbiter.apply_ptt_outcome(
                         &target_rig,
                         cmd.command_id,
                         PttCommandOutcome::ConfirmedTx,
                     )?;
-                    self.announce_tx(&target_rig, receiver.as_ref());
+                    hub.announce_tx(&target_rig, receiver.as_ref());
                     return Ok(());
                 }
                 // Wysłanie komendy bez fizycznego potwierdzenia TX (Unconfirmed) prowadzi do stanu Unknown!
-                let _ = self.tx_arbiter.apply_ptt_outcome(
+                let _ = hub.tx_arbiter.apply_ptt_outcome(
                     &target_rig,
                     cmd.command_id,
                     PttCommandOutcome::Unconfirmed,
@@ -965,7 +1049,7 @@ impl RigHub {
                 | RigServiceError::Unsupported(_)
                 | RigServiceError::CancelledByRelease { sent: false }),
             ) => {
-                let _ = self.tx_arbiter.apply_ptt_outcome(
+                let _ = hub.tx_arbiter.apply_ptt_outcome(
                     &target_rig,
                     cmd.command_id,
                     PttCommandOutcome::Rejected,
@@ -977,26 +1061,26 @@ impl RigHub {
             }
             Err(RigServiceError::DeadlineExceeded) => {
                 // Krok 3b: Timeout prowadzi do bezpiecznego stanu Unknown (brak retry!)
-                self.tx_arbiter
+                hub.tx_arbiter
                     .set_unknown(Some(target_rig.clone()), TxUnknownReason::Timeout);
                 RigHubError::Service(RigServiceError::DeadlineExceeded)
             }
             Err(RigServiceError::ResponseChannelClosed | RigServiceError::ServiceShuttingDown) => {
                 // Krok 3c: Zamknięcie kanału prowadzi do Unknown
-                self.tx_arbiter
+                hub.tx_arbiter
                     .set_unknown(Some(target_rig.clone()), TxUnknownReason::ChannelClosed);
                 RigHubError::Service(RigServiceError::ResponseChannelClosed)
             }
             Err(e) => {
                 // Krok 3d: Błąd wykonania PTT pozostawia niejednoznaczny stan nadajnika -> Unknown (brak retry!)
-                self.tx_arbiter.set_unknown(
+                hub.tx_arbiter.set_unknown(
                     Some(target_rig.clone()),
                     TxUnknownReason::BackendError(e.to_string()),
                 );
                 RigHubError::Service(e)
             }
         };
-        self.announce_tx(&target_rig, receiver.as_ref());
+        hub.announce_tx(&target_rig, receiver.as_ref());
         Err(error)
     }
 
@@ -1030,41 +1114,36 @@ impl RigHub {
             };
         }
 
-        let emergency_release = match self.tx_arbiter.begin_release(target_rig, command_id) {
-            Ok(()) => false,
+        match self.tx_arbiter.begin_release(target_rig, command_id) {
+            Ok(()) => {}
             Err(_) if self.tx_arbiter.is_idle() && ticket.had_effect() => return Ok(()),
             Err(error) => {
                 if !self.tx_arbiter.allows_emergency_release(target_rig) {
                     return Err(error.into());
                 }
-                true
             }
-        };
+        }
         self.announce_tx(target_rig, receiver.as_ref());
+        let tx = TxTransition::new(self, target_rig);
+        let hub = &mut *tx.hub;
 
         // Zatrzask nie widział tego radia jako nadającego, a arbiter widzi: OFF wychodzi teraz.
         if !ticket.is_latched() {
-            ticket = self.tx_stop.force_off(target_rig);
+            ticket = hub.tx_stop.force_off(target_rig);
         }
         let mut outcome = ticket.wait(deadline).await;
         // Odczyt RX sprzed wejścia w `Unknown` nie zdejmuje blokady: jeszcze jedno OFF.
-        if let (Ok(report), Some(unknown_since)) = (&outcome, self.unknown_since())
+        if let (Ok(report), Some(unknown_since)) = (&outcome, hub.unknown_since())
             && report.rx_confirmed_at.is_some_and(|at| at < unknown_since)
         {
-            outcome = self.tx_stop.force_off(target_rig).wait(deadline).await;
+            outcome = hub.tx_stop.force_off(target_rig).wait(deadline).await;
         }
 
         let failure =
             match outcome.and_then(|report| report.result.map(|()| report.rx_confirmed_at)) {
                 Ok(rx_confirmed_at) => {
-                    if emergency_release
-                        && matches!(self.tx_arbiter.state(), TxArbiterState::Releasing { .. })
-                    {
-                        // Inne polecenie prowadzi już zwolnienie; nie dublujemy stanu.
-                        return Ok(());
-                    }
-                    let settled = self.settle_release(target_rig, command_id, rx_confirmed_at);
-                    self.announce_tx(target_rig, receiver.as_ref());
+                    let settled = hub.settle_release(target_rig, rx_confirmed_at);
+                    hub.announce_tx(target_rig, receiver.as_ref());
                     return settled;
                 }
                 Err(RigServiceError::ServiceShuttingDown) => RigServiceError::ResponseChannelClosed,
@@ -1075,9 +1154,8 @@ impl RigHub {
         } else {
             TxUnknownReason::ReleaseTimeout
         };
-        self.tx_arbiter
-            .set_unknown(Some(target_rig.clone()), reason);
-        self.announce_tx(target_rig, receiver.as_ref());
+        hub.tx_arbiter.set_unknown(Some(target_rig.clone()), reason);
+        hub.announce_tx(target_rig, receiver.as_ref());
         Err(RigHubError::Service(failure))
     }
 
@@ -1093,12 +1171,17 @@ impl RigHub {
     fn settle_release(
         &mut self,
         target_rig: &RigId,
-        command_id: RigCommandId,
         rx_confirmed_at: Option<tokio::time::Instant>,
     ) -> Result<(), RigHubError> {
         let receiving = rx_confirmed_at.is_some();
         match self.tx_arbiter.state() {
-            TxArbiterState::Releasing { .. } => {
+            // Także zwolnienie zaczęte wcześniej i niedokończone (`F-LOW-05`): rozstrzyga je
+            // ten sam odczyt.
+            TxArbiterState::Releasing {
+                command_id: started,
+                ..
+            } => {
+                let command_id = *started;
                 let outcome = if receiving {
                     PttCommandOutcome::ConfirmedRx
                 } else {

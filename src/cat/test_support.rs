@@ -24,6 +24,8 @@ pub(crate) struct CountingRig {
     ptt: bool,
     /// Czas „nadawania” każdego `SendCw` (zero — natychmiast).
     cw_delay: Duration,
+    /// Tyle radio przyjmuje `SetPtt(true)`; nadaje od początku tego czasu.
+    on_delay: Duration,
 }
 
 impl RigBackend for CountingRig {
@@ -53,8 +55,12 @@ impl RigBackend for CountingRig {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(format!("{command:?}"));
-        if matches!(command, RigCommand::SendCw(_)) && !self.cw_delay.is_zero() {
-            let delay = self.cw_delay;
+        let delay = match command {
+            RigCommand::SendCw(_) => self.cw_delay,
+            RigCommand::SetPtt(true) => self.on_delay,
+            _ => Duration::ZERO,
+        };
+        if !delay.is_zero() {
             return Box::pin(async move {
                 tokio::time::sleep(delay).await;
                 Ok(())
@@ -70,33 +76,26 @@ impl RigBackend for CountingRig {
 /// Runtime z jednym radiem `rig-1` ([`CountingRig`]); `active_rx` ustawia je jako aktywny
 /// cel odbiorczy.
 pub(crate) async fn counting_runtime(active_rx: bool) -> (CatRuntime, RigId, CommandLog) {
-    let log: CommandLog = Arc::new(Mutex::new(Vec::new()));
-    let mut hub = crate::cat::hub::RigHub::new();
-    let rig_id = RigId::new("rig-1").expect("valid rig id");
-    let (service, mut handle) = crate::cat::service::RigService::spawn(
-        rig_id.clone(),
-        Box::new(CountingRig {
-            log: log.clone(),
-            ptt: false,
-            cw_delay: Duration::ZERO,
-        }),
-        Duration::from_millis(20),
-    );
-    let worker = tokio::spawn(service.run());
-    handle.attach_join_handle(worker);
-    hub.register_rig(rig_id.clone(), handle)
-        .expect("register test rig");
-    let runtime = CatRuntime::with_hub(hub);
+    let (runtime, rig_id, log) = runtime_with(Duration::ZERO, Duration::ZERO).await;
     if active_rx {
         runtime.set_active_rx(RigTarget::rig_only(rig_id.clone()));
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    tokio::time::sleep(Duration::from_millis(80)).await;
     (runtime, rig_id, log)
 }
 
 /// Runtime z jednym radiem `rig-1`, którego backend „nadaje” każde `SendCw` przez `cw_delay`
 /// (polecenie trwa, a kolejka klucza czeka) — do testów pierwszeństwa `Abort`.
 pub(crate) async fn slow_cw_runtime(cw_delay: Duration) -> (CatRuntime, RigId, CommandLog) {
+    runtime_with(cw_delay, Duration::ZERO).await
+}
+
+/// Runtime z jednym radiem `rig-1`, które przyjmuje `SetPtt(true)` przez `on_delay`.
+pub(crate) async fn slow_on_runtime(on_delay: Duration) -> (CatRuntime, RigId, CommandLog) {
+    runtime_with(Duration::ZERO, on_delay).await
+}
+
+async fn runtime_with(cw_delay: Duration, on_delay: Duration) -> (CatRuntime, RigId, CommandLog) {
     let log: CommandLog = Arc::new(Mutex::new(Vec::new()));
     let mut hub = crate::cat::hub::RigHub::new();
     let rig_id = RigId::new("rig-1").expect("valid rig id");
@@ -106,6 +105,7 @@ pub(crate) async fn slow_cw_runtime(cw_delay: Duration) -> (CatRuntime, RigId, C
             log: log.clone(),
             ptt: false,
             cw_delay,
+            on_delay,
         }),
         Duration::from_millis(20),
     );
@@ -254,6 +254,7 @@ pub(crate) async fn counting_station(ids: &[&str]) -> (CatRuntime, Vec<(RigId, C
                 log: log.clone(),
                 ptt: false,
                 cw_delay: Duration::ZERO,
+                on_delay: Duration::ZERO,
             }),
             Duration::from_millis(20),
         );

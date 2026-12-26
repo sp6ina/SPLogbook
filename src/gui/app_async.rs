@@ -292,6 +292,7 @@ impl SpLogApp {
 
         let cat_snap = self.cat.runtime.snapshot();
         self.apply_active_rx_telemetry(&cat_snap);
+        self.notice_tx_watchdog(&cat_snap);
 
         // Eliminacja niejawnego fallbacku na pierwsze radio z mapy (CAT-007 / R8 / HIL-COND-18).
         // Telemetria GUI odzwierciedla wyłącznie jawnie wybrany Active RX target.

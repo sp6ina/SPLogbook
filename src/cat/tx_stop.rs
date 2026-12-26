@@ -111,6 +111,10 @@ struct LineState {
     queued: BTreeMap<RigCommandId, TxPermitKind>,
     off: Lane<PttOffReport>,
     stop_cw: Lane<Result<(), RigServiceError>>,
+    /// Kiedy watchdog TX sam zgłosi OFF (`None`: nie czuwa).
+    alarm: Option<Instant>,
+    /// Czekające OFF zgłosił watchdog.
+    rung: bool,
     /// Aktor sesji już nie działa: nikt nie obsłuży zatrzasku.
     closed: bool,
 }
@@ -147,6 +151,8 @@ impl Default for TxStopLine {
 pub(crate) struct TxStopWork {
     pub(crate) ptt_off: bool,
     pub(crate) stop_cw: bool,
+    /// Wśród żądań OFF jest zgłoszone przez watchdoga TX.
+    pub(crate) watchdog: bool,
 }
 
 impl TxStopLine {
@@ -219,8 +225,39 @@ impl TxStopLine {
     }
 
     async fn wait_for(&self, set: impl Fn(&LineState) -> bool) {
-        while !set(&lock(&self.state)) {
-            self.wake.notified().await;
+        loop {
+            let alarm = {
+                let state = lock(&self.state);
+                if set(&state) {
+                    return;
+                }
+                state.alarm
+            };
+            match alarm {
+                None => self.wake.notified().await,
+                Some(at) => tokio::select! {
+                    () = self.wake.notified() => {}
+                    () = tokio::time::sleep_until(at) => self.ring(),
+                },
+            }
+        }
+    }
+
+    /// Ustawia chwilę, w której watchdog TX zgłosi OFF. Woła tylko aktor sesji; alarm działa
+    /// w każdym miejscu, w którym aktor czeka na zatrzymanie nadawania, więc także podczas
+    /// odczytu, łączenia i w stanie `Degraded`.
+    pub(crate) fn set_alarm(&self, at: Option<Instant>) {
+        lock(&self.state).alarm = at;
+    }
+
+    /// Watchdog zgłasza OFF: jak [`Self::latch_off`], z zaznaczeniem, kto je zgłosił.
+    fn ring(&self) {
+        let mut state = lock(&self.state);
+        if state.alarm.take_if(|at| *at <= Instant::now()).is_some() {
+            state.rung = true;
+            state.ptt_epoch += 1;
+            state.cw_epoch += 1;
+            state.off.request();
         }
     }
 
@@ -235,6 +272,7 @@ impl TxStopLine {
         TxStopWork {
             ptt_off: state.off.take(),
             stop_cw: state.stop_cw.take(),
+            watchdog: std::mem::take(&mut state.rung),
         }
     }
 

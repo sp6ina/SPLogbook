@@ -39,6 +39,10 @@ pub const MAX_RIG_EVENT_QUEUE: usize = 128;
 /// Limit działa niezależnie od GUI i obejmuje także nadawanie uruchomione przez REST API
 /// lub zewnętrzny klient Hamlib. Po interwencji usługa nie ponawia TX.
 pub const TX_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(180);
+/// Ile razy watchdog TX wysyła `PTT OFF`, czekając na świeży odczyt RX.
+pub const TX_WATCHDOG_ATTEMPTS: u32 = 3;
+/// Odstęp między próbami watchdoga TX.
+pub const TX_WATCHDOG_RETRY: Duration = Duration::from_secs(1);
 
 /// Stany cyklu życia usługi sesji radiowej.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +122,29 @@ pub enum StateFreshness {
     Stale,
 }
 
+/// Jak skończyło się zatrzymanie nadawania przez watchdoga TX.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxWatchdogOutcome {
+    /// Radio nie potwierdziło jeszcze odbioru; trwają kolejne próby.
+    Pending,
+    /// Świeży odczyt z radia po OFF pokazał odbiór.
+    ReceiveConfirmed(tokio::time::Instant),
+    /// Po [`TX_WATCHDOG_ATTEMPTS`] próbach nadal nie wiadomo, czy radio odbiera.
+    Exhausted,
+}
+
+/// Zadziałanie watchdoga TX.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TxWatchdogStop {
+    /// Chwila pierwszego OFF.
+    pub at: tokio::time::Instant,
+    /// Po jakim czasie nadawania zadziałał.
+    pub limit: Duration,
+    /// Ile OFF już wysłał.
+    pub attempts: u32,
+    pub outcome: TxWatchdogOutcome,
+}
+
 /// Niezależny snapshot stanu pojedynczej sesji radiowej.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RigServiceSnapshot {
@@ -146,8 +173,12 @@ pub struct RigServiceSnapshot {
     pub freshness: StateFreshness,
     /// Ostatni zarejestrowany błąd diagnostyczny (pozbawiony danych poufnych).
     pub last_error: Option<String>,
-    /// Watchdog TX wymusił powrót do RX i arbiter musi przejść w stan niejednoznaczny.
+    /// Watchdog TX wymusił powrót do RX, a świeży odczyt jeszcze go nie potwierdził.
     pub tx_watchdog_expired: bool,
+    /// Kiedy watchdog przerwie trwające nadawanie (`None`: program nie nadaje).
+    pub tx_watchdog_at: Option<tokio::time::Instant>,
+    /// Ostatnie zadziałanie watchdoga; `None` od początku następnego nadawania.
+    pub tx_watchdog_stop: Option<TxWatchdogStop>,
     /// Moc (W) pełnej skali regulacji mocy radia na bieżącym paśmie, jeśli backend ją zna.
     pub max_power_watts: Option<f32>,
 }
@@ -169,6 +200,8 @@ impl RigServiceSnapshot {
             freshness: StateFreshness::Missing,
             last_error: None,
             tx_watchdog_expired: false,
+            tx_watchdog_at: None,
+            tx_watchdog_stop: None,
             max_power_watts: None,
         }
     }
@@ -348,10 +381,8 @@ pub struct RigService {
     poll_interval: Duration,
     reconnect_policy: ReconnectPolicy,
     session_generation: u64,
-    /// Moment wysłania ostatniego żądania TX; watchdog wymusza RX po przekroczeniu limitu.
-    tx_watchdog_started: Option<tokio::time::Instant>,
-    /// Czy watchdog już interweniował w bieżącym epizodzie nadawania.
-    tx_watchdog_fired: bool,
+    /// Najdłuższe nadawanie rozpoczęte przez program; potem watchdog wymusza RX.
+    tx_watchdog_limit: Duration,
     /// Czy w bieżącym epizodzie telemetria potwierdziła faktyczne nadawanie.
     tx_seen_tx: bool,
     /// Po PTT ON wykonano już PTT OFF: pierwszy świeży odczyt RX kończy czuwanie watchdoga,
@@ -473,8 +504,7 @@ impl RigService {
             poll_interval,
             reconnect_policy,
             session_generation: 1,
-            tx_watchdog_started: None,
-            tx_watchdog_fired: false,
+            tx_watchdog_limit: TX_WATCHDOG_TIMEOUT,
             tx_seen_tx: false,
             tx_release_sent: false,
             release_owed: false,
@@ -592,6 +622,82 @@ impl RigService {
         self
     }
 
+    /// Ustawia czas watchdoga TX (domyślnie [`TX_WATCHDOG_TIMEOUT`]).
+    #[must_use]
+    pub fn with_tx_watchdog(mut self, limit: Duration) -> Self {
+        self.tx_watchdog_limit = limit;
+        self
+    }
+
+    /// Zaczyna czuwanie nad nadawaniem, które właśnie włącza program.
+    fn arm_watchdog(&mut self) {
+        let at = tokio::time::Instant::now() + self.tx_watchdog_limit;
+        self.tx_seen_tx = false;
+        self.tx_release_sent = false;
+        self.tx_stop.set_alarm(Some(at));
+        self.snapshot.tx_watchdog_at = Some(at);
+        self.snapshot.tx_watchdog_stop = None;
+        self.snapshot.tx_watchdog_expired = false;
+        let _ = self.snapshot_tx.send(self.snapshot.clone());
+    }
+
+    /// Kończy czuwanie: radio odbiera albo ON w ogóle do niego nie trafiło.
+    fn disarm_watchdog(&mut self) {
+        self.tx_seen_tx = false;
+        self.tx_release_sent = false;
+        self.tx_stop.set_alarm(None);
+        self.snapshot.tx_watchdog_at = None;
+        self.snapshot.tx_watchdog_expired = false;
+        if let Some(stop) = &mut self.snapshot.tx_watchdog_stop
+            && stop.outcome == TxWatchdogOutcome::Pending
+        {
+            stop.outcome = TxWatchdogOutcome::ReceiveConfirmed(tokio::time::Instant::now());
+        }
+    }
+
+    /// Watchdog zgłosił OFF: zapisuje próbę, zanim polecenie wyjdzie do radia.
+    fn begin_watchdog_attempt(&mut self) {
+        let now = tokio::time::Instant::now();
+        let limit = self.tx_watchdog_limit;
+        let stop = self
+            .snapshot
+            .tx_watchdog_stop
+            .get_or_insert(TxWatchdogStop {
+                at: now,
+                limit,
+                attempts: 0,
+                outcome: TxWatchdogOutcome::Pending,
+            });
+        stop.attempts += 1;
+        log::warn!(
+            "[{}] Watchdog TX: PTT OFF po {} s nadawania (próba {}/{TX_WATCHDOG_ATTEMPTS})",
+            self.rig_id,
+            limit.as_secs(),
+            stop.attempts,
+        );
+        // Następna próba, o ile do tego czasu świeży odczyt nie pokaże odbioru.
+        let next = (stop.attempts < TX_WATCHDOG_ATTEMPTS).then_some(now + TX_WATCHDOG_RETRY);
+        self.tx_stop.set_alarm(next);
+        self.snapshot.tx_watchdog_at = None;
+        self.snapshot.tx_watchdog_expired = true;
+        let _ = self.snapshot_tx.send(self.snapshot.clone());
+    }
+
+    /// Po ostatniej próbie bez świeżego RX watchdog poddaje się i podnosi alarm.
+    fn finish_watchdog_attempt(&mut self) {
+        if let Some(stop) = &mut self.snapshot.tx_watchdog_stop
+            && stop.outcome == TxWatchdogOutcome::Pending
+            && stop.attempts >= TX_WATCHDOG_ATTEMPTS
+        {
+            stop.outcome = TxWatchdogOutcome::Exhausted;
+            log::error!(
+                "[{}] Watchdog TX: radio nie potwierdziło odbioru po {TX_WATCHDOG_ATTEMPTS} próbach PTT OFF",
+                self.rig_id
+            );
+            let _ = self.snapshot_tx.send(self.snapshot.clone());
+        }
+    }
+
     /// Weryfikuje i wykonuje przejście cyklu życia, publikując nowy snapshot i zdarzenie.
     ///
     /// W przypadku niedozwolonego przejścia zwraca typed error [`RigServiceError::InvalidLifecycleTransition`]
@@ -676,11 +782,7 @@ impl RigService {
         if state.ptt {
             self.tx_seen_tx = true;
         } else if (self.tx_seen_tx || self.tx_release_sent) && ptt_fresh {
-            self.tx_seen_tx = false;
-            self.tx_release_sent = false;
-            self.tx_watchdog_started = None;
-            self.tx_watchdog_fired = false;
-            self.snapshot.tx_watchdog_expired = false;
+            self.disarm_watchdog();
         }
 
         self.snapshot.state = Some(state.clone());
@@ -957,26 +1059,6 @@ impl RigService {
 
                 // Polling cykliczny stanu transceivera (wyłącznie w stanie Ready)
                 _ = interval.tick() => {
-                    if self.snapshot.lifecycle == RigServiceState::Ready
-                        && !self.tx_watchdog_fired
-                        && self
-                            .tx_watchdog_started
-                            .is_some_and(|started| started.elapsed() >= TX_WATCHDOG_TIMEOUT)
-                    {
-                        self.tx_watchdog_fired = true;
-                        self.snapshot.tx_watchdog_expired = true;
-                        let _ = self.snapshot_tx.send(self.snapshot.clone());
-                        log::warn!(
-                            "[{}] Watchdog TX: wymuszam powrót do RX po {} s nieprzerwanego nadawania",
-                            self.rig_id,
-                            TX_WATCHDOG_TIMEOUT.as_secs()
-                        );
-                        let _ = tokio::time::timeout(
-                            Duration::from_millis(500),
-                            self.backend.execute(&RigCommand::SetPtt(false)),
-                        )
-                        .await;
-                    }
                     if self.snapshot.lifecycle == RigServiceState::Ready {
                         let poll_gen = self.session_generation;
                         let poll_timeout = Duration::from_millis(1500);
@@ -1250,10 +1332,7 @@ impl RigService {
         // Watchdog TX: czuwanie zaczyna się już przy próbie wejścia w nadawanie, aby objąć
         // także radio, które przyjęło komendę, lecz nie potwierdziło stanu TX.
         if matches!(req.command, RigCommand::SetPtt(true)) {
-            self.tx_watchdog_started = Some(tokio::time::Instant::now());
-            self.tx_watchdog_fired = false;
-            self.tx_seen_tx = false;
-            self.tx_release_sent = false;
+            self.arm_watchdog();
         }
         let cmd_gen = self.session_generation;
         let exec_res = tokio::select! {
@@ -1336,7 +1415,8 @@ impl RigService {
                     )
                     && !self.tx_seen_tx
                 {
-                    self.tx_watchdog_started = None;
+                    self.disarm_watchdog();
+                    let _ = self.snapshot_tx.send(self.snapshot.clone());
                 }
                 let svc_err = match e {
                     crate::cat::rig::RigError::Unsupported { .. } => {
@@ -1398,6 +1478,9 @@ impl RigService {
     async fn stop_transmitting(&mut self) {
         let work = self.tx_stop.take();
         let generation = self.session_generation;
+        if work.watchdog {
+            self.begin_watchdog_attempt();
+        }
         let ptt_off = if work.ptt_off {
             let result = self.send_stop(&RigCommand::SetPtt(false)).await;
             self.release_owed = !matches!(result, Ok(()) | Err(RigServiceError::Unsupported(_)));
@@ -1431,6 +1514,9 @@ impl RigService {
             rx_confirmed_at = receiving
                 .then_some(self.snapshot.last_ptt_observation)
                 .flatten();
+        }
+        if work.watchdog {
+            self.finish_watchdog_attempt();
         }
         self.tx_stop.settle_off(PttOffReport {
             result,
@@ -3782,6 +3868,8 @@ mod tests {
             )
             .await;
         assert!(res.is_ok(), "PTT on must succeed: {res:?}");
+        // Radio nadaje dalej mimo OFF; świeży RX zdjąłby alarm od razu (`v1.6.0` 5A).
+        shared.poll_ptt.store(true, Ordering::SeqCst);
 
         shared.executed_cmds.lock().unwrap().clear();
         tokio::time::advance(TX_WATCHDOG_TIMEOUT + Duration::from_secs(1)).await;
@@ -3798,6 +3886,16 @@ mod tests {
         assert!(
             handle.snapshot().tx_watchdog_expired,
             "the snapshot must tell the hub that the TX state is no longer known"
+        );
+
+        shared.poll_ptt.store(false, Ordering::SeqCst);
+        tokio::time::advance(TX_WATCHDOG_RETRY).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !handle.snapshot().tx_watchdog_expired,
+            "a fresh RX after the watchdog ends the alarm"
         );
     }
 
@@ -4059,9 +4157,9 @@ mod tests {
 
         // Buforowany RX nie kończy epizodu TX dla watchdoga.
         service.tx_seen_tx = true;
-        service.tx_watchdog_started = Some(tokio::time::Instant::now());
+        service.snapshot.tx_watchdog_at = Some(tokio::time::Instant::now());
         service.update_state(RigState::default());
-        assert!(service.tx_watchdog_started.is_some());
+        assert!(service.snapshot.tx_watchdog_at.is_some());
         assert_eq!(service.snapshot.last_ptt_observation, None);
 
         fresh.store(true, Ordering::SeqCst);
@@ -4070,7 +4168,7 @@ mod tests {
             service.snapshot.last_ptt_observation,
             service.snapshot.last_state_update
         );
-        assert!(service.tx_watchdog_started.is_none());
+        assert!(service.snapshot.tx_watchdog_at.is_none());
     }
 
     /// `10B.1g` (`F-MED-04`): po PTT OFF watchdog TX przestaje czuwać dopiero po świeżym
@@ -4109,25 +4207,31 @@ mod tests {
             reply.await.unwrap().unwrap();
         };
         send(&mut service, true).await;
-        assert!(service.tx_watchdog_started.is_some());
+        assert!(service.snapshot.tx_watchdog_at.is_some());
         send(&mut service, false).await;
         assert!(
-            service.tx_watchdog_started.is_some(),
+            service.snapshot.tx_watchdog_at.is_some(),
             "a cached RX does not prove that the transmitter is off"
         );
 
         fresh.store(true, Ordering::SeqCst);
         service.update_state(RigState::default());
-        assert!(service.tx_watchdog_started.is_none(), "the next fresh RX");
+        assert!(
+            service.snapshot.tx_watchdog_at.is_none(),
+            "the next fresh RX"
+        );
 
         send(&mut service, true).await;
-        assert!(service.tx_watchdog_started.is_some());
+        assert!(service.snapshot.tx_watchdog_at.is_some());
         service.update_state(RigState::default());
         assert!(
-            service.tx_watchdog_started.is_some(),
+            service.snapshot.tx_watchdog_at.is_some(),
             "RX before any PTT OFF keeps the watchdog"
         );
         send(&mut service, false).await;
-        assert!(service.tx_watchdog_started.is_none(), "verified at once");
+        assert!(
+            service.snapshot.tx_watchdog_at.is_none(),
+            "verified at once"
+        );
     }
 }

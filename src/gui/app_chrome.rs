@@ -375,6 +375,15 @@ impl SpLogApp {
                             .color(tx_color),
                     )
                     .on_hover_text(tr(key::VFO_PTT_TOOLTIP, lang));
+                    if let Some(countdown) = self.tx_watchdog_countdown(ui.ctx()) {
+                        ui.label(
+                            egui::RichText::new(countdown)
+                                .size(TEXT_CAPTION)
+                                .strong()
+                                .color(palette.warning),
+                        )
+                        .on_hover_text(tr(key::TX_WATCHDOG_COUNTDOWN_HINT, lang));
+                    }
                     ui.separator();
 
                     // Reszta szerokości należy do lewej strony.

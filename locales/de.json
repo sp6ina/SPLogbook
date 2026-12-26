@@ -121,6 +121,8 @@
   "cat_settings.state_generation": "Zustandsgeneration",
   "cat_settings.freshness": "Aktualität",
   "cat_settings.last_error": "Letzter Fehler",
+  "cat_settings.tx_watchdog": "Längste Aussendung aus dem Programm",
+  "cat_settings.tx_watchdog_hint": "Nach dieser Zeit sendet das Programm selbst PTT OFF (30–600 s, Standard 180 s). Das lässt sich nicht abschalten.",
   "cluster.add_and_connect": "Hinzufügen & Verbinden",
   "cluster.add_dialog_desc": "Geben Sie die Telnet DX-Cluster-Serverdaten ein:",
   "cluster.add_dialog_title": "➕ DX-Cluster-Server hinzufügen",
@@ -3357,5 +3359,9 @@
   "manual_time.back": "Zurück zu live",
   "manual_time.stay": "Bei Zeit von Hand bleiben",
   "manual_time.refused": "Dieser Befehl wirkt bei Zeit von Hand nicht, denn er betrifft das Funkgerät oder eine aktuelle Verbindung.",
+  "tx_watchdog.countdown": "PTT OFF in {secs} Sek.",
+  "tx_watchdog.countdown_hint": "Die Aussendung dauert schon lange. Das Programm beendet sie nach der in den CAT-Einstellungen gesetzten Zeit.",
+  "tx_watchdog.stopped": "{rig}: Aussendung nach {time} beendet. Das Funkgerät empfängt.",
+  "tx_watchdog.unconfirmed": "{rig}: Nach {time} Aussendung hat das Programm PTT OFF gesendet, aber das Funkgerät hat den Empfang nicht bestätigt. Prüfe das Funkgerät.",
   "shortcuts.manual_time": "Live / Zeit von Hand"
 }

@@ -172,6 +172,62 @@ fn wait_for_stop(
     }
 }
 
+/// Zgłasza `PTT OFF` od razu, a stan arbitra uzgadnia we własnym zadaniu.
+fn release_in_background(
+    tx_stop: &TxStopBoard,
+    hub: Arc<TokioMutex<RigHub>>,
+    snapshot_cache: Arc<StdRwLock<RigHubSnapshot>>,
+    target_rig: RigId,
+    timeout: Duration,
+) -> impl Future<Output = Result<(), CatRuntimeError>> + Send + use<> {
+    let ticket = tx_stop.request_off(&target_rig);
+    wait_for_stop(timeout, async move {
+        let mut hub = hub.lock().await;
+        let command_id = hub.next_command_id();
+        let result = hub
+            .finish_release(&target_rig, None, command_id, ticket, stop_deadline())
+            .await;
+        store_snapshot(&snapshot_cache, &hub);
+        result
+    })
+}
+
+/// Żądanie ON, które zajęło hub.
+///
+/// Migawka z wynikiem trafia do okna, zanim żądanie przestanie być „w toku”. Porzucone zadanie
+/// (klient REST zerwał połączenie, sesja proxy skończyła się) zostawia arbiter w `Unknown`
+/// (`TxTransition` w hubie), a stąd wychodzi zwykłe zwolnienie, które kończy się `Idle` po
+/// świeżym odczycie RX.
+struct KeyingOn {
+    hub: tokio::sync::OwnedMutexGuard<RigHub>,
+    shared_hub: Arc<TokioMutex<RigHub>>,
+    snapshot_cache: Arc<StdRwLock<RigHubSnapshot>>,
+    tx_stop: Arc<TxStopBoard>,
+    rig_id: RigId,
+    finished: bool,
+    _in_flight: TxRequestInFlight,
+}
+
+impl Drop for KeyingOn {
+    fn drop(&mut self) {
+        store_snapshot(&self.snapshot_cache, &self.hub);
+        if self.finished || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        log::warn!(
+            "[CatRuntime] Porzucono żądanie TX na '{}': wysyłam PTT OFF",
+            self.rig_id
+        );
+        drop(release_in_background(
+            &self.tx_stop,
+            Arc::clone(&self.shared_hub),
+            Arc::clone(&self.snapshot_cache),
+            self.rig_id.clone(),
+            TX_STOP_SETTLE_LIMIT,
+        ));
+    }
+}
+
 impl CatRuntime {
     /// Tworzy nowe, puste środowisko wykonawcze CAT z pustym węzłem [`RigHub`].
     pub fn new() -> Self {
@@ -265,6 +321,7 @@ impl CatRuntime {
                         frame_logs.log_for(&rig_cfg.id),
                     );
 
+                    let service = service.with_tx_watchdog(config.tx_watchdog(&rig_cfg.id));
                     let worker_jh = tokio::spawn(async move { service.run().await });
                     handle.attach_join_handle(worker_jh);
 
@@ -695,14 +752,24 @@ impl CatRuntime {
         let permit = self.tx_stop.permit_ptt(&target_rig);
         let hub = Arc::clone(&self.hub);
         let snapshot_cache = Arc::clone(&self.snapshot);
+        let tx_stop = Arc::clone(&self.tx_stop);
         async move {
-            let mut hub = hub.lock().await;
-            let result = hub
-                .request_tx_permitted(&target_rig, permit, timeout)
+            let mut keying = KeyingOn {
+                hub: Arc::clone(&hub).lock_owned().await,
+                shared_hub: hub,
+                snapshot_cache,
+                tx_stop,
+                rig_id: target_rig,
+                finished: false,
+                _in_flight: in_flight,
+            };
+            let rig_id = keying.rig_id.clone();
+            let result = keying
+                .hub
+                .request_tx_permitted(&rig_id, permit, timeout)
                 .await
                 .map_err(CatRuntimeError::Hub);
-            store_snapshot(&snapshot_cache, &hub);
-            drop(in_flight);
+            keying.finished = true;
             result
         }
     }
@@ -717,18 +784,13 @@ impl CatRuntime {
         target_rig: RigId,
         timeout: Duration,
     ) -> impl Future<Output = Result<(), CatRuntimeError>> + Send + use<> {
-        let ticket = self.tx_stop.request_off(&target_rig);
-        let hub = Arc::clone(&self.hub);
-        let snapshot_cache = Arc::clone(&self.snapshot);
-        wait_for_stop(timeout, async move {
-            let mut hub = hub.lock().await;
-            let command_id = hub.next_command_id();
-            let result = hub
-                .finish_release(&target_rig, None, command_id, ticket, stop_deadline())
-                .await;
-            store_snapshot(&snapshot_cache, &hub);
-            result
-        })
+        release_in_background(
+            &self.tx_stop,
+            Arc::clone(&self.hub),
+            Arc::clone(&self.snapshot),
+            target_rig,
+            timeout,
+        )
     }
 
     /// Zatrzymuje tekst CW nadawany przez radio (`StopCw`) tą samą drogą co `PTT OFF`:

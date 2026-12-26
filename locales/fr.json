@@ -121,6 +121,8 @@
   "cat_settings.state_generation": "Génération d’état",
   "cat_settings.freshness": "Fraîcheur",
   "cat_settings.last_error": "Dernière erreur",
+  "cat_settings.tx_watchdog": "Émission la plus longue depuis le programme",
+  "cat_settings.tx_watchdog_hint": "Passé ce délai, le programme envoie lui-même PTT OFF (30–600 s, 180 s par défaut). Impossible de le désactiver.",
   "cluster.add_and_connect": "Ajouter & Connecter",
   "cluster.add_dialog_desc": "Entrez les détails du serveur Telnet DX Cluster :",
   "cluster.add_dialog_title": "➕ Ajouter un serveur DX Cluster",
@@ -3357,5 +3359,9 @@
   "manual_time.back": "Revenir en direct",
   "manual_time.stay": "Rester en heure manuelle",
   "manual_time.refused": "Cette commande ne fonctionne pas en heure manuelle, car elle concerne la radio ou un contact actuel.",
+  "tx_watchdog.countdown": "PTT OFF dans {secs} s",
+  "tx_watchdog.countdown_hint": "L'émission dure depuis longtemps. Le programme l'arrête après le délai fixé dans les réglages CAT.",
+  "tx_watchdog.stopped": "{rig} : émission arrêtée après {time}. La radio reçoit.",
+  "tx_watchdog.unconfirmed": "{rig} : après {time} d'émission, le programme a envoyé PTT OFF, mais la radio n'a pas confirmé la réception. Vérifiez la radio.",
   "shortcuts.manual_time": "En direct / heure manuelle"
 }

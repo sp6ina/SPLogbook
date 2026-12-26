@@ -160,7 +160,8 @@ pub fn render_cat_settings_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                 .on_hover_text(tr(key::BTN_DELETE, lang))
                                 .clicked()
                         {
-                            station_cfg.rigs.remove(current_idx);
+                            let removed = station_cfg.rigs.remove(current_idx);
+                            station_cfg.tx_watchdog_secs.remove(&removed.id);
                             app.cat.selected_rig_idx = current_idx.saturating_sub(1);
                         }
                     });
@@ -217,6 +218,8 @@ pub fn render_cat_settings_window(app: &mut SpLogApp, ctx: &egui::Context) {
 
                 ui.add_space(2.0);
 
+                let rig_id = station_cfg.rigs[current_idx].id.clone();
+                let mut watchdog_secs = station_cfg.tx_watchdog(&rig_id).as_secs() as u32;
                 {
                     let rig = &mut station_cfg.rigs[current_idx];
 
@@ -257,6 +260,7 @@ pub fn render_cat_settings_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                     .color(palette.text_muted),
                             );
                         });
+                        render_tx_watchdog_setting(ui, &mut watchdog_secs, lang);
                     });
 
                     ui.add_space(4.0);
@@ -264,6 +268,7 @@ pub fn render_cat_settings_window(app: &mut SpLogApp, ctx: &egui::Context) {
                     // Krok 4: Bezpieczny, Read-Only Probe
                     render_probe_section(app, ui, rig, lang);
                 }
+                station_cfg.set_tx_watchdog_secs(&rig_id, watchdog_secs);
 
                 ui.add_space(4.0);
 
@@ -316,6 +321,32 @@ pub fn render_cat_settings_window(app: &mut SpLogApp, ctx: &egui::Context) {
     });
 
     finish_cat_settings_frame(app, station_cfg, !is_open || close_req, cat_request);
+}
+
+/// Najdłuższe nadawanie z programu dla tego radia (watchdog TX). Nie ma wyłącznika.
+fn render_tx_watchdog_setting(
+    ui: &mut egui::Ui,
+    secs: &mut u32,
+    lang: crate::core::i18n::Language,
+) {
+    use crate::core::cat_config::{TX_WATCHDOG_MAX_SECS, TX_WATCHDOG_MIN_SECS};
+    let label = tr(key::CAT_SETTINGS_TX_WATCHDOG, lang);
+    ui.horizontal(|ui| {
+        ui.label(format!("{label}:"));
+        a11y::named(
+            ui.add(
+                egui::DragValue::new(secs)
+                    .range(TX_WATCHDOG_MIN_SECS..=TX_WATCHDOG_MAX_SECS)
+                    .suffix(" s"),
+            ),
+            label,
+        );
+    });
+    ui.label(
+        egui::RichText::new(tr(key::CAT_SETTINGS_TX_WATCHDOG_HINT, lang))
+            .size(11.0)
+            .color(ui.palette().text_muted),
+    );
 }
 
 /// Co zrobić z usługą CAT po zakończeniu klatki okna CAT Settings.

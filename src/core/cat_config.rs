@@ -12,7 +12,7 @@
 //! - Bezpieczne wartości domyślne i brak niejawnego załączania PTT.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::core::rig_id::{ReceiverId, RigId, RigIdError};
@@ -163,6 +163,51 @@ pub struct CatStationConfig {
     /// Skonfigurowany cel Active TX (o ile ustawiony).
     #[serde(default)]
     pub active_tx: Option<RigTargetConfig>,
+    /// Czas watchdoga TX w sekundach dla radiów, które mają inny niż domyślny
+    /// ([`TX_WATCHDOG_DEFAULT_SECS`]). Czytaj przez [`Self::tx_watchdog`].
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "lenient_watchdog_secs"
+    )]
+    pub tx_watchdog_secs: BTreeMap<RigId, u32>,
+}
+
+/// Najkrótszy czas watchdoga TX.
+pub const TX_WATCHDOG_MIN_SECS: u32 = 30;
+/// Najdłuższy czas watchdoga TX. Wyłącznika nie ma.
+pub const TX_WATCHDOG_MAX_SECS: u32 = 600;
+/// Domyślny czas watchdoga TX.
+pub const TX_WATCHDOG_DEFAULT_SECS: u32 = 180;
+
+/// Pomija wartości, których nie da się użyć (tekst, liczba ujemna, błędna nazwa radia, wartość
+/// spoza zakresu). Obowiązuje wtedy czas domyślny, a reszta konfiguracji wczytuje się bez zmian.
+fn lenient_watchdog_secs<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<RigId, u32>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Lenient<T> {
+        Value(T),
+        Other(serde::de::IgnoredAny),
+    }
+    let read = Lenient::<BTreeMap<String, Lenient<u32>>>::deserialize(deserializer)?;
+    let Lenient::Value(entries) = read else {
+        return Ok(BTreeMap::new());
+    };
+    Ok(entries
+        .into_iter()
+        .filter_map(|(id, secs)| match secs {
+            Lenient::Value(secs) if watchdog_secs_allowed(secs) => {
+                Some((RigId::new(id).ok()?, secs))
+            }
+            _ => None,
+        })
+        .collect())
+}
+
+fn watchdog_secs_allowed(secs: u32) -> bool {
+    (TX_WATCHDOG_MIN_SECS..=TX_WATCHDOG_MAX_SECS).contains(&secs)
 }
 
 impl Default for CatStationConfig {
@@ -172,11 +217,33 @@ impl Default for CatStationConfig {
             rigs: Vec::new(),
             active_rx: None,
             active_tx: None,
+            tx_watchdog_secs: BTreeMap::new(),
         }
     }
 }
 
 impl CatStationConfig {
+    /// Czas watchdoga TX radia. Wartość spoza zakresu daje czas domyślny.
+    #[must_use]
+    pub fn tx_watchdog(&self, rig_id: &RigId) -> std::time::Duration {
+        let secs = self
+            .tx_watchdog_secs
+            .get(rig_id)
+            .copied()
+            .filter(|secs| watchdog_secs_allowed(*secs))
+            .unwrap_or(TX_WATCHDOG_DEFAULT_SECS);
+        std::time::Duration::from_secs(u64::from(secs))
+    }
+
+    /// Zapisuje czas watchdoga TX radia. Czas domyślny nie zostawia wpisu w pliku.
+    pub fn set_tx_watchdog_secs(&mut self, rig_id: &RigId, secs: u32) {
+        if watchdog_secs_allowed(secs) && secs != TX_WATCHDOG_DEFAULT_SECS {
+            self.tx_watchdog_secs.insert(rig_id.clone(), secs);
+        } else {
+            self.tx_watchdog_secs.remove(rig_id);
+        }
+    }
+
     /// Weryfikuje poprawność całej konfiguracji stacji CAT.
     pub fn validate(&self) -> Result<(), CatConfigValidationError> {
         if self.schema_version != CURRENT_SCHEMA_VERSION {
@@ -960,6 +1027,7 @@ pub fn migrate_legacy_cat_config(
             rigs,
             active_rx,
             active_tx,
+            ..Default::default()
         };
 
         new_cat_station.validate()?;

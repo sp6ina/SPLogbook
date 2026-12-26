@@ -72,6 +72,8 @@ pub struct CatState {
     pub rotor_ack_tx: std::sync::mpsc::Sender<(f32, f32)>,
     pub rotor_ack_rx: std::sync::mpsc::Receiver<(f32, f32)>,
     pub ptt_active: bool,
+    /// Zatrzymania przez watchdoga TX, o których operator już wie.
+    pub(crate) watchdog_notices: crate::gui::tx_status::WatchdogNotices,
     pub mfg_selected: String,
     pub conn_type: CatConnection,
     pub sharing_active: bool,
@@ -208,6 +210,7 @@ impl Default for CatState {
             rotor_ack_tx,
             rotor_ack_rx,
             ptt_active: false,
+            watchdog_notices: crate::gui::tx_status::WatchdogNotices::default(),
             mfg_selected: String::new(),
             conn_type: CatConnection::default(),
             sharing_active: false,

@@ -4820,6 +4820,58 @@ mod tests {
         assert_eq!(call_router(&app, write).await.status(), 403);
     }
 
+    /// `v1.6.0` 5A (`F-LOW-05`): prawdziwy klient HTTP zrywa połączenie w połowie PTT ON.
+    /// Radio wraca do odbioru, a arbiter do `Idle`. Zerwane PTT OFF też dochodzi, nawet gdy
+    /// hub jest zajęty.
+    #[tokio::test]
+    async fn v160_http_client_that_disconnects_never_leaves_the_transmitter_on() {
+        use crate::cat::tx_arbiter::TxArbiterState;
+        use tokio::io::AsyncWriteExt;
+
+        let (runtime, rig_id, log) =
+            crate::cat::test_support::slow_on_runtime(Duration::from_millis(300)).await;
+        let mut state = test_api_state().with_cat_runtime(runtime.clone());
+        state.api_key = String::new();
+        let listener = bind_api_listener(&state, 0).await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let server = RestApiServerHandle::serve(listener, state);
+        // Wysyła żądanie i zrywa połączenie, zanim przyjdzie odpowiedź.
+        let hang_up = async |on: bool| {
+            let body = format!("{{\"ptt\":{on}}}");
+            let request = format!(
+                "PUT /api/v1/rigs/rig-1/ptt HTTP/1.1\r\nHost: {addr}\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            client.write_all(request.as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        let sent = || log.lock().unwrap().clone();
+        let (on, off) = ("SetPtt(true)", "SetPtt(false)");
+
+        hang_up(true).await;
+        assert_eq!(sent(), [on], "the request must reach the radio");
+        for _ in 0..200 {
+            if runtime.snapshot().tx_state == TxArbiterState::Idle && sent().len() > 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(sent(), [on, off]);
+        assert_eq!(runtime.snapshot().tx_state, TxArbiterState::Idle);
+
+        runtime
+            .request_tx_confirmed(rig_id, Duration::from_millis(1500))
+            .await
+            .unwrap();
+        let busy = runtime.hub().lock().await;
+        hang_up(false).await;
+        assert_eq!(sent(), [on, off, on, off]);
+        drop(busy);
+        server.stop(Duration::from_secs(2)).await;
+    }
+
     /// Prawdziwe gniazdo: uścisk dłoni WebSocket bez klucza działa dla klienta lokalnego,
     /// a ze strony obcego pochodzenia jest odrzucany.
     #[tokio::test]

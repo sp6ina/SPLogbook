@@ -558,6 +558,7 @@ fn config_roundtrip_preserves_all_backend_variants() {
         rigs,
         active_rx: Some(RigTargetConfig::rig_only(RigId::new("flrig").unwrap())),
         active_tx: None,
+        ..CatStationConfig::default()
     };
 
     let serialized = serde_json::to_string(&orig).unwrap();
@@ -2079,6 +2080,7 @@ fn duplicate_rig_id_config_is_rejected() {
         rigs: vec![rig1, rig2],
         active_rx: Some(RigTargetConfig::rig_only(RigId::new("rig-1").unwrap())),
         active_tx: None,
+        ..CatStationConfig::default()
     };
     let res = station.validate();
     assert!(
@@ -2124,6 +2126,7 @@ fn missing_active_rig_is_repaired_or_rejected_by_contract() {
             RigId::new("nonexistent-rig").unwrap(),
         )),
         active_tx: None,
+        ..CatStationConfig::default()
     };
     let res = station.validate();
     assert!(
@@ -2220,6 +2223,7 @@ fn valid_radio_two_config_survives_restart() {
         rigs: vec![rig1, rig2],
         active_rx: Some(RigTargetConfig::rig_only(RigId::new("rig-1").unwrap())),
         active_tx: Some(RigTargetConfig::rig_only(RigId::new("rig-2").unwrap())),
+        ..CatStationConfig::default()
     };
 
     let mut app_cfg = AppConfig::default();
