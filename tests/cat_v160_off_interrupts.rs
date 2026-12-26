@@ -1416,3 +1416,277 @@ async fn v160_ptt_frames_are_logged_once_for_network_protocols() {
         ptt_frames_are_logged_once(proto).await;
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// FlexRadio: stan sprzed `xmit 1` nie potwierdza odbioru (`5A.1`)
+// ---------------------------------------------------------------------------------------------
+
+const FLEX_READY: &str = "S0123ABCD|interlock state=READY\n";
+const FLEX_TX: &str = "S0123ABCD|interlock state=TRANSMITTING tx_client_handle=0x0123ABCD\n";
+
+/// Odpowiedzi atrapy na `xmit`: numer ostatniego `xmit 1`, numer i treść polecenia → linie
+/// wysyłane po podanej liczbie milisekund od poprzedniej.
+type FlexScript = fn(&str, &str, &str) -> Vec<(u64, String)>;
+
+/// Radio zgłasza nadawanie dopiero po odpowiedzi na `xmit 0`.
+fn flex_transmits_after_the_answer(on: &str, seq: &str, command: &str) -> Vec<(u64, String)> {
+    match command {
+        "xmit 0" if !on.is_empty() => vec![
+            (0, format!("R{on}|0|\nR{seq}|0|\n")),
+            (80, FLEX_TX.into()),
+            (150, FLEX_READY.into()),
+        ],
+        "xmit 0" => vec![(0, format!("R{seq}|0|\n"))],
+        _ => Vec::new(),
+    }
+}
+
+/// Jak wyżej, a stan `READY` wysłany przed wykonaniem `xmit 1` dociera dopiero po nim.
+fn flex_ready_still_on_the_way(on: &str, seq: &str, command: &str) -> Vec<(u64, String)> {
+    match command {
+        "xmit 1" => vec![(0, FLEX_READY.into())],
+        _ => flex_transmits_after_the_answer(on, seq, command),
+    }
+}
+
+/// Radio przyjmuje polecenia i nie zgłasza żadnej zmiany stanu.
+fn flex_reports_nothing(_: &str, seq: &str, _: &str) -> Vec<(u64, String)> {
+    vec![(0, format!("R{seq}|0|\n"))]
+}
+
+/// Odpowiedź na `xmit 1` przychodzi po rezygnacji programu z czekania na `xmit 0`.
+fn flex_answers_too_late(on: &str, _: &str, command: &str) -> Vec<(u64, String)> {
+    match command {
+        "xmit 0" => vec![(FLEX_CONFIRM.as_millis() as u64 + 50, format!("R{on}|0|\n"))],
+        _ => Vec::new(),
+    }
+}
+
+/// Blokada nadawania: odmowa i powrót do `READY` przychodzą razem.
+fn flex_refuses_and_returns(_: &str, seq: &str, command: &str) -> Vec<(u64, String)> {
+    let states = match command {
+        "xmit 1" => {
+            "S0123ABCD|interlock state=PTT_REQUESTED reason=AMP:TG\nS0123ABCD|interlock state=READY\n"
+        }
+        _ => "",
+    };
+    vec![(0, format!("R{seq}|0|\n{states}"))]
+}
+
+/// Limit czekania sterownika na potwierdzenie w tych testach.
+const FLEX_CONFIRM: Duration = Duration::from_millis(400);
+
+/// Linie na łączu w kolejności: polecenia programu i wysłane stany radia.
+type FlexWire = Arc<Mutex<Vec<String>>>;
+
+async fn flex_radio(script: FlexScript) -> (FlexRadioBackend, FlexWire) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let wire = FlexWire::default();
+    let log = Arc::clone(&wire);
+    tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let (socket, _) = listener.accept().await.unwrap();
+        let (reader, mut writer) = socket.into_split();
+        writer.write_all(b"V3.7.4\nH0123ABCD\n").await.unwrap();
+        let mut lines = BufReader::new(reader).lines();
+        let mut on = String::new();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Some((seq, command)) = line.strip_prefix('C').and_then(|l| l.split_once('|'))
+            else {
+                continue;
+            };
+            lock(&log).push(command.to_string());
+            if command == "xmit 1" {
+                on = seq.to_string();
+            }
+            let answers = match command {
+                "info" => vec![(0, format!("R{seq}|0|model=FLEX-6600\n"))],
+                "sub tx all" => vec![(0, format!("R{seq}|0|\n{FLEX_READY}"))],
+                "xmit 0" | "xmit 1" => script(&on, seq, command),
+                _ => vec![(0, format!("R{seq}|0|\n"))],
+            };
+            for (wait, text) in answers {
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                for state in ["READY", "TRANSMITTING"] {
+                    if text.contains(state) {
+                        lock(&log).push(state.to_string());
+                    }
+                }
+                if writer.write_all(text.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    let config = FlexRadioConfig {
+        host: "127.0.0.1".into(),
+        port,
+        write_timeout: FLEX_CONFIRM,
+        read_timeout: Duration::from_millis(50),
+        ..Default::default()
+    };
+    (FlexRadioBackend::new(config, Some("FLEX-6600")), wire)
+}
+
+/// Połączone radio, które zgłosiło `READY`.
+async fn flex_receiving(script: FlexScript) -> (FlexRadioBackend, FlexWire) {
+    let (mut flex, wire) = flex_radio(script).await;
+    flex.connect().await.unwrap();
+    timeout(Duration::from_secs(10), async {
+        while !flex.ptt_reading_fresh() {
+            flex.poll().await.unwrap();
+        }
+    })
+    .await
+    .expect("READY from the radio");
+    assert!(flex.is_rx_confirmed());
+    (flex, wire)
+}
+
+async fn flex_interrupted_on(flex: &mut FlexRadioBackend) {
+    let on = timeout(
+        Duration::from_millis(20),
+        flex.execute(&RigCommand::SetPtt(true)),
+    );
+    assert!(on.await.is_err(), "ON was still waiting");
+}
+
+fn wire_count(wire: &FlexWire, entry: &str) -> usize {
+    lock(wire).iter().filter(|line| *line == entry).count()
+}
+
+/// „ON, zaraz OFF”: `READY` sprzed `xmit 1` nie jest potwierdzeniem odbioru.
+#[tokio::test]
+async fn v160_flex_state_from_before_on_does_not_confirm_receive() {
+    for script in [
+        flex_transmits_after_the_answer as FlexScript,
+        flex_ready_still_on_the_way,
+    ] {
+        let (mut flex, wire) = flex_receiving(script).await;
+        flex_interrupted_on(&mut flex).await;
+        assert!(!flex.ptt_reading_fresh());
+        flex.execute(&RigCommand::SetPtt(false)).await.unwrap();
+        // Potwierdzenie przyszło po nadawaniu, a nie przed nim.
+        let log = lock(&wire).clone();
+        assert_eq!(log[log.len() - 2..], ["TRANSMITTING", "READY"], "{log:?}");
+        assert!(flex.is_rx_confirmed() && flex.ptt_reading_fresh());
+        assert_eq!(wire_count(&wire, "xmit 1"), 1);
+        assert_eq!(wire_count(&wire, "xmit 0"), 1);
+    }
+}
+
+/// Ten sam przebieg przez usługę i hub: arbiter czeka na koniec nadawania.
+#[tokio::test]
+async fn v160_flex_arbiter_is_not_released_before_the_transmission_ends() {
+    let (runtime, rig, wire) = flex_station(flex_transmits_after_the_answer).await;
+    let on = tokio::spawn(runtime.request_tx_confirmed(rig.clone(), FLEX_LIMIT));
+    wait_for_wire(&wire, "xmit 1").await;
+    runtime
+        .release_tx_confirmed(rig, FLEX_LIMIT)
+        .await
+        .expect("confirmed RX");
+    let log = lock(&wire).clone();
+    assert_eq!(log[log.len() - 2..], ["TRANSMITTING", "READY"], "{log:?}");
+    assert!(on.await.unwrap().is_err());
+    let state = runtime.hub().lock().await.tx_arbiter().state().clone();
+    assert_eq!(state, TxArbiterState::Idle);
+    assert_eq!(wire_count(&wire, "xmit 1"), 1);
+}
+
+/// OFF bez wcześniejszego ON (np. „STOP nadawania” w czasie odbioru) kończy się od razu.
+#[tokio::test]
+async fn v160_flex_off_without_on_ends_at_once() {
+    let (mut flex, wire) = flex_receiving(flex_transmits_after_the_answer).await;
+    let asked = Instant::now();
+    flex.execute(&RigCommand::SetPtt(false)).await.unwrap();
+    assert!(asked.elapsed() < FLEX_CONFIRM / 2, "{:?}", asked.elapsed());
+    assert!(flex.is_rx_confirmed() && flex.ptt_reading_fresh());
+    assert_eq!(wire_count(&wire, "xmit 0"), 1);
+}
+
+/// Radio, które po ON nic nie zgłasza: OFF wychodzi, a stan zostaje nieznany.
+#[tokio::test]
+async fn v160_flex_silent_radio_stays_unknown_after_off() {
+    let (mut flex, wire) = flex_receiving(flex_reports_nothing).await;
+    flex_interrupted_on(&mut flex).await;
+    for sent in 1..=2 {
+        let off = flex.execute(&RigCommand::SetPtt(false)).await;
+        assert!(matches!(off, Err(RigError::Timeout { .. })), "{off:?}");
+        assert_eq!(wire_count(&wire, "xmit 0"), sent);
+        flex.verify_ptt().await.unwrap();
+        flex.poll().await.unwrap();
+        assert!(!flex.is_rx_confirmed() && !flex.ptt_reading_fresh());
+    }
+    assert_eq!(wire_count(&wire, "xmit 1"), 1);
+}
+
+#[tokio::test]
+async fn v160_flex_silent_radio_leaves_the_arbiter_unknown() {
+    let (runtime, rig, wire) = flex_station(flex_reports_nothing).await;
+    let on = tokio::spawn(runtime.request_tx_confirmed(rig.clone(), FLEX_LIMIT));
+    wait_for_wire(&wire, "xmit 1").await;
+    let off = runtime.release_tx_confirmed(rig, FLEX_LIMIT).await;
+    assert!(off.is_err(), "{off:?}");
+    assert!(on.await.unwrap().is_err());
+    let state = runtime.hub().lock().await.tx_arbiter().state().clone();
+    assert!(matches!(state, TxArbiterState::Unknown { .. }), "{state:?}");
+    assert!(wire_count(&wire, "xmit 0") >= 1);
+    assert_eq!(wire_count(&wire, "xmit 1"), 1);
+}
+
+/// Spóźniona odpowiedź na `xmit 1` nie zamienia starego stanu w świeży odczyt.
+#[tokio::test]
+async fn v160_flex_late_answer_does_not_refresh_an_old_state() {
+    let (mut flex, _wire) = flex_receiving(flex_answers_too_late).await;
+    flex_interrupted_on(&mut flex).await;
+    assert!(flex.execute(&RigCommand::SetPtt(false)).await.is_err());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    flex.verify_ptt().await.unwrap();
+    assert!(!flex.is_rx_confirmed() && !flex.ptt_reading_fresh());
+    flex.poll().await.unwrap();
+    assert!(!flex.is_rx_confirmed() && !flex.ptt_reading_fresh());
+}
+
+/// `READY` odebrane razem z odmową ON jest świeże i nie ginie: OFF kończy się od razu.
+#[tokio::test]
+async fn v160_flex_ready_received_with_a_refusal_confirms_receive() {
+    let (mut flex, wire) = flex_receiving(flex_refuses_and_returns).await;
+    let on = flex.execute(&RigCommand::SetPtt(true)).await;
+    assert!(matches!(on, Err(RigError::Protocol { .. })), "{on:?}");
+    flex.execute(&RigCommand::SetPtt(false)).await.unwrap();
+    assert!(flex.is_rx_confirmed() && flex.ptt_reading_fresh());
+    assert_eq!(wire_count(&wire, "xmit 1"), 1);
+}
+
+const FLEX_LIMIT: Duration = Duration::from_millis(1500);
+
+async fn flex_station(script: FlexScript) -> (CatRuntime, RigId, FlexWire) {
+    let (flex, wire) = flex_radio(script).await;
+    let rig_id = RigId::new("flex").unwrap();
+    let (service, mut handle) =
+        RigService::spawn(rig_id.clone(), Box::new(flex), Duration::from_millis(50));
+    handle.attach_join_handle(tokio::spawn(service.run()));
+    timeout(Duration::from_secs(10), async {
+        while handle.snapshot().last_ptt_observation.is_none() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("READY from the radio");
+    let mut hub = RigHub::new();
+    hub.register_rig(rig_id.clone(), handle).unwrap();
+    hub.set_active_rx_target(RigTarget::rig_only(rig_id.clone()))
+        .unwrap();
+    (CatRuntime::with_hub(hub), rig_id, wire)
+}
+
+async fn wait_for_wire(wire: &FlexWire, entry: &str) {
+    timeout(Duration::from_secs(10), async {
+        while wire_count(wire, entry) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no {entry}: {:?}", lock(wire)));
+}

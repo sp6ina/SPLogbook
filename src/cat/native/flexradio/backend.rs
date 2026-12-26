@@ -193,6 +193,10 @@ pub struct FlexRadioBackend {
     interlock_observed: bool,
     /// Ta sesja wysłała `xmit`, a odbiór nie został jeszcze potwierdzony.
     xmit_unreleased: bool,
+    /// Ostatni znany `READY`/`RECEIVE` jest sprzed ostatniego `xmit 1`, więc nie dowodzi odbioru.
+    rx_state_outdated: bool,
+    /// Radio odpowiedziało na ostatni `xmit 1` albo na późniejszy `xmit 0`.
+    xmit_answered: bool,
 }
 
 impl FlexRadioBackend {
@@ -230,6 +234,8 @@ impl FlexRadioBackend {
             interlock_received_after_xmit: false,
             interlock_observed: false,
             xmit_unreleased: false,
+            rx_state_outdated: false,
+            xmit_answered: false,
             frame_tap: None,
         }
     }
@@ -391,6 +397,9 @@ impl FlexRadioBackend {
         self.xmit_unreleased = true;
         self.xmit_command_responded = false;
         self.interlock_received_after_xmit = false;
+        self.rx_state_outdated = true;
+        self.xmit_answered = false;
+        self.last_xmit_seq = None;
         // `10B.1j` (`R3-HIGH-01`): od wysłania `xmit 1` dawny odczyt RX nie jest aktualny —
         // także gdy wywołujący anuluje oczekiwanie, zanim radio odpowie.
         self.confirmed_ptt_state = FlexConfirmedPttState::Unknown;
@@ -434,18 +443,17 @@ impl FlexRadioBackend {
                 }
             };
 
-            for msg in messages {
+            let mut messages = messages.into_iter();
+            while let Some(msg) = messages.next() {
                 match msg {
                     FlexInboundMessage::Response(resp) => {
-                        self.pending_registry.complete(resp.seq);
+                        self.note_response(resp.seq);
                         if resp.seq == seq {
                             if resp.is_success() {
                                 self.xmit_command_responded = true;
                                 self.recompute_ptt_state();
                             } else {
-                                self.confirmed_ptt_state = FlexConfirmedPttState::Unknown;
-                                self.ptt_initiated_by_this_session = false;
-                                self.ptt_request_pending = false;
+                                self.give_up_on(messages);
                                 return Err(RigError::Protocol {
                                     detail: format!(
                                         "xmit 1 rejected with code {}: {}",
@@ -462,9 +470,10 @@ impl FlexRadioBackend {
                                 && !reason.is_empty()
                                 && reason != "NONE"
                             {
-                                self.confirmed_ptt_state = FlexConfirmedPttState::Unknown;
-                                self.ptt_initiated_by_this_session = false;
-                                self.ptt_request_pending = false;
+                                self.give_up_on(
+                                    std::iter::once(FlexInboundMessage::Status(status.clone()))
+                                        .chain(messages),
+                                );
                                 let _ = self.send_command_tracked("xmit 0").await;
                                 return Err(RigError::Protocol {
                                     detail: format!(
@@ -475,9 +484,10 @@ impl FlexRadioBackend {
                             if let Some(st) = status.properties.get("state")
                                 && (st == "INTERLOCK_TIMEOUT" || st == "INTERLOCK_ERROR")
                             {
-                                self.confirmed_ptt_state = FlexConfirmedPttState::Unknown;
-                                self.ptt_initiated_by_this_session = false;
-                                self.ptt_request_pending = false;
+                                self.give_up_on(
+                                    std::iter::once(FlexInboundMessage::Status(status.clone()))
+                                        .chain(messages),
+                                );
                                 let _ = self.send_command_tracked("xmit 0").await;
                                 return Err(RigError::Protocol {
                                     detail: format!("FlexRadio interlock state error: state={st}"),
@@ -512,6 +522,15 @@ impl FlexRadioBackend {
             endpoint: endpoint.to_string(),
             operation: "set_ptt_true_confirmation",
         })
+    }
+
+    /// ON nie powiodło się. Reszta odebranych komunikatów nie ginie: `READY`, które przyszło
+    /// razem z odmową, jest świeże, a radio nie musi go powtórzyć.
+    fn give_up_on(&mut self, rest: impl Iterator<Item = FlexInboundMessage>) {
+        self.confirmed_ptt_state = FlexConfirmedPttState::Unknown;
+        self.ptt_initiated_by_this_session = false;
+        self.ptt_request_pending = false;
+        self.process_inbound_messages(rest.collect());
     }
 
     async fn execute_set_ptt_false(&mut self, endpoint: &str) -> Result<(), RigError> {
@@ -556,8 +575,9 @@ impl FlexRadioBackend {
             for msg in messages {
                 match msg {
                     FlexInboundMessage::Response(resp) => {
-                        self.pending_registry.complete(resp.seq);
+                        self.note_response(resp.seq);
                         if resp.seq == seq {
+                            self.xmit_answered = true;
                             // `10B.1j` (`R3-MED-01`): odrzucone `xmit 0` nie zwalnia nadajnika.
                             if !resp.is_success() {
                                 self.confirmed_ptt_state = FlexConfirmedPttState::Unknown;
@@ -582,9 +602,7 @@ impl FlexRadioBackend {
                 }
             }
 
-            if ack_received
-                && (self.interlock_state == "READY" || self.interlock_state == "RECEIVE")
-            {
+            if ack_received && self.radio_receives() {
                 self.confirmed_ptt_state = FlexConfirmedPttState::Rx;
                 self.ptt_initiated_by_this_session = false;
                 self.discard_late_tx = false;
@@ -629,7 +647,7 @@ impl FlexRadioBackend {
             for msg in messages {
                 match msg {
                     FlexInboundMessage::Response(resp) => {
-                        self.pending_registry.complete(resp.seq);
+                        self.note_response(resp.seq);
                         if Some(resp.seq) == self.last_xmit_seq && resp.is_success() {
                             self.xmit_command_responded = true;
                             self.recompute_ptt_state();
@@ -670,6 +688,23 @@ impl FlexRadioBackend {
             || (self.xmit_unreleased && !self.foreign_client_transmits())
     }
 
+    /// Odnotowuje odpowiedź radia. SmartSDR odpowiada na każde polecenie dokładnie raz, więc
+    /// stan odebrany po odpowiedzi na `xmit 1` nie może pochodzić sprzed tego polecenia.
+    fn note_response(&mut self, seq: u32) {
+        self.pending_registry.complete(seq);
+        if Some(seq) == self.last_xmit_seq {
+            self.xmit_answered = true;
+        }
+    }
+
+    /// Czy radio odbiera według stanu, który nie jest starszy niż ostatni `xmit 1`.
+    ///
+    /// `SmartSDR` nie ma pytania o bieżący stan: zgłasza każdą jego zmianę. Radio, które po
+    /// `xmit 1` milczy, ma więc stan nieznany, a nie odbiór.
+    fn radio_receives(&self) -> bool {
+        !self.rx_state_outdated && matches!(self.interlock_state.as_str(), "READY" | "RECEIVE")
+    }
+
     /// Czy nadaje inny klient SmartSDR (znany uchwyt różny od uchwytu tej sesji).
     fn foreign_client_transmits(&self) -> bool {
         self.interlock_state == "TRANSMITTING"
@@ -703,7 +738,7 @@ impl FlexRadioBackend {
                 self.ptt_initiated_by_this_session = false;
                 self.confirmed_ptt_state = FlexConfirmedPttState::Unknown;
             }
-        } else if self.interlock_state == "READY" || self.interlock_state == "RECEIVE" {
+        } else if self.radio_receives() {
             self.discard_late_tx = false;
             if self.ptt_request_pending {
                 self.confirmed_ptt_state = FlexConfirmedPttState::Unknown;
@@ -724,7 +759,7 @@ impl FlexRadioBackend {
         for msg in messages {
             match msg {
                 FlexInboundMessage::Response(resp) => {
-                    self.pending_registry.complete(resp.seq);
+                    self.note_response(resp.seq);
                     if Some(resp.seq) == self.last_xmit_seq && resp.is_success() {
                         self.xmit_command_responded = true;
                         self.recompute_ptt_state();
@@ -773,6 +808,9 @@ impl FlexRadioBackend {
                 if let Some(state) = status.properties.get("state") {
                     self.interlock_state = state.to_ascii_uppercase();
                     self.interlock_observed = true;
+                    if self.xmit_answered {
+                        self.rx_state_outdated = false;
+                    }
                 }
                 if let Some(tx_handle) = status.properties.get("tx_client_handle") {
                     let clean = tx_handle.strip_prefix("0x").unwrap_or(tx_handle);
@@ -1582,6 +1620,8 @@ impl RigBackend for FlexRadioBackend {
             self.interlock_received_after_xmit = false;
             self.interlock_observed = false;
             self.xmit_unreleased = false;
+            self.rx_state_outdated = false;
+            self.xmit_answered = false;
             self.last_xmit_seq = None;
 
             // Anulowanie oczekujących poleceń przed zamknięciem gniazda

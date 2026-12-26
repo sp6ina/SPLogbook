@@ -203,6 +203,7 @@ bramki obowiązują bez zmian.
 | 7 | „STOP TX” | klucz głosowy, tekst CW, PTT z REST, nadawanie z mikrofonu; za każdym razem „STOP TX” | radio odbiera; przy wciśniętym mikrofonie program podaje nazwę radia, które dalej nadaje |
 | 8 | Proxy Hamlib | WSJT-X przez port proxy, `Tune`, potem zamknij WSJT-X w czasie nadawania | radio przechodzi na odbiór |
 | 9 | Dwa radia | ON na drugim radiu, aktywna zakładka pierwszego, `Ctrl+F7` | wyłącza się drugie, pierwsze nie dostaje polecenia |
+| 10 | FlexRadio: ON i zaraz OFF | `Ctrl+Shift+F7` i od razu `Ctrl+F7`, 20 razy, z włączoną diagnostyką CAT | „Odbiór” dopiero po `interlock state=READY`, które przyszło po `xmit 1`; zapisz kolejność odpowiedzi `R…` i stanów `PTT_REQUESTED`, `TRANSMITTING`, `UNKEY_REQUESTED`, `READY` |
 
 Po każdej próbie zapisz raport z okna „Diagnostyka CAT”: zawiera czasy od żądania OFF do zapisu
 i do odczytu odbioru.

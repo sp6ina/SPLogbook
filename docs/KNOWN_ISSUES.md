@@ -1150,8 +1150,8 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   A test compares the frames of all eight backends with the wire.
 * **V150-L5 (P3) — no native window decorations on GNOME Wayland.** The main window does not
   draw client-side decorations (CSD) under GNOME on Wayland.
-* **V150-L6 (P3) — FlexRadio without an active slice.** The backend reports a placeholder
-  14.000 MHz, which the program treats as a real reading, so it can reach a QSO on 20 m.
+* **V150-L6 (P3) — FlexRadio without an active slice. Resolved in the `1.6.0` line (gate 1A).** The
+  backend reported a placeholder 14.000 MHz, which could reach a QSO on 20 m. Now it reports no frequency.
 * **V150-L7 (P3) — a configured radio that returns no readings.** The VFO falls back to its
   start value every frame, so a frequency taken from a clicked spot or WSJT-X is lost and the
   QSO is saved without it.
@@ -1341,13 +1341,19 @@ Known limitations of `1.5.0` (each is tracked for a later release):
 * **V160-L31 (P3) — Icom CI-V without echo.** The answers `FB` and `FA` carry no command number. Without an
   echo on the bus the program can only count the answers in order, and a lost answer is given up after a
   time limit. `PTT` is therefore always confirmed by reading `1C 00`, never by `FB` alone.
+* **V160-L32 (P3) — FlexRadio confirms receive only with a new state.** The SmartSDR API has no question
+  about the current transmitter state; the radio reports every change. After `xmit 1` the program therefore
+  accepts `READY` or `RECEIVE` only when the radio sent it after answering that command. When the radio
+  reports nothing, also after refusing `PTT ON`, `PTT OFF` is sent, but the state is "TX unknown" until the
+  radio reports receive or the operator confirms it. The order of the messages was not checked on a real radio.
 
 ## Transmit policy and current limitations (`1.4.0`)
 
 * **GUI PTT ON is active and explicitly gated; plugin automation stays fail-closed.** Desktop
   sessions can request TX ON via `Ctrl+Shift+F7` or the VFO panel button, guarded by the
   single-TX `TxArbiter`, exact-modifier matching (bare `F7` does nothing), all input gates (text
-  focus, IME, modal dialogs, window focus), and a 3-minute service-level TX watchdog. Rhai plugin
+  focus, IME, modal dialogs, window focus), and a service-level TX watchdog (30 to 600 seconds, set in
+  the CAT settings for each radio, 180 by default). Rhai plugin
   automation (`PluginAutomation`) stays fail-closed (`NotEvaluated`) independently of interactive
   GUI PTT ON. Receive-only profiles (`capabilities.ptt == false`, e.g., `IC-R8600`, `FLEX-6700R`,
   `IC-706MKIIG`) disable the VFO PTT buttons and are rejected in `RigHub` before entering
@@ -1366,8 +1372,9 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   API, the list of stations to call and a reconnection never send a command. The command does not go
   out when SPLogbook transmits or does not know the state of the transmitter. JS8Call needs a separate consent and works
   only on the same computer. FLDigi never transmits from this program. Stopping is always allowed.
-* **Watchdog.** A transmission that lasts longer than three minutes is forced back to RX by
-  the rig service, and the hub marks the transmitter state as unknown.
+* **Watchdog.** A transmission started from the program that lasts longer than the time limit (30 to
+  600 seconds, 180 by default) is ended by the rig service with `PTT OFF`, up to three times. When the
+  radio does not confirm receive, the transmitter state stays unknown.
 * **Contest rule coverage (31 presets in `RULES`: 21 verified across 15 families, 10 fail-closed).**
   Twenty-one presets covering fifteen contest families (`SP DX`, `CQ WW CW/SSB`, `CQ WW RTTY`,
   `CQ WPX CW/SSB`, `CQ WPX RTTY`, `CQ 160m CW/SSB`, `IARU HF`, `ARRL DX CW/SSB`, `WAG`,

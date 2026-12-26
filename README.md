@@ -92,11 +92,11 @@ contests, award tracking, and optional online QSL services live in one dockable 
   TCI `cw_macros`, FlexRadio SmartSDR CWX, F1–F8 macros, Enter Sends Message (ESM), audio
   spectrum/waterfall with click-to-QSY, and a WAV voice keyer.
 - **RF/TX safety architecture:** Multi-radio `RigHub` with single-TX `TxArbiter` interlock, a
-  3-minute service-level transmit watchdog, non-toggle PTT (`Ctrl+Shift+F7` for PTT ON,
+  service-level transmit watchdog (30–600 s, 180 s by default), non-toggle PTT (`Ctrl+Shift+F7` for PTT ON,
   `Ctrl+F7` for PTT OFF) guarded by exact modifiers and input gates (text focus, IME, modal
   dialogs, window focus loss), and emergency PTT OFF available in `Requesting`, `Releasing`,
   and `Unknown` states. A radio that cannot report its PTT state stays fail-closed in `Unknown`
-  after PTT OFF until CAT is reconnected; no RX state is ever assumed.
+  after PTT OFF until the operator confirms receive; no RX state is ever assumed.
 - **CAT diagnostics:** a non-modal window records CAT frames per radio on demand (off by
   default, not saved) with secrets, locators and public addresses redacted (D-17/D-18).
 
