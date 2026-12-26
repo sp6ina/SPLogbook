@@ -477,6 +477,8 @@ pub struct HamlibBackend {
     last_ptt: bool,
     /// Czy ostatni [`RigBackend::poll`] odczytał PTT z radia (`F-MED-01`).
     ptt_read_in_poll: bool,
+    /// Wynik ostatniego pełnego odczytu; krótki odczyt PTT zmienia w nim samo PTT.
+    last_state: Option<RigState>,
 }
 
 impl HamlibBackend {
@@ -501,6 +503,7 @@ impl HamlibBackend {
             ptt_unreleased: false,
             last_ptt: false,
             ptt_read_in_poll: false,
+            last_state: None,
         }
     }
 
@@ -606,6 +609,7 @@ impl HamlibBackend {
     async fn connect_internal(&mut self) -> Result<(), RigError> {
         self.disconnect_internal().await;
         self.last_ptt = false;
+        self.last_state = None;
         self.ptt_read_in_poll = false;
         self.open_socket().await
     }
@@ -618,6 +622,8 @@ impl HamlibBackend {
         let connect_fut = TcpStream::connect(&self.endpoint);
         match tokio::time::timeout(self.timeout, connect_fut).await {
             Ok(Ok(stream)) => {
+                // Bez łączenia małych pakietów: OFF po pytaniu bez odpowiedzi wychodzi od razu.
+                let _ = stream.set_nodelay(true);
                 let (reader, writer) = stream.into_split();
                 self.reader = Some(BufReader::new(reader));
                 self.writer = Some(writer);
@@ -683,7 +689,37 @@ impl HamlibBackend {
         self.begin_exchange().await?;
         let result = self.poll_internal().await;
         self.end_exchange();
+        if let Ok(state) = &result {
+            self.last_state = Some(state.clone());
+        }
         result
+    }
+
+    /// Samo `t`. Bez wcześniejszego pełnego odczytu nie ma czego uzupełnić, więc czyta wszystko.
+    async fn verify_ptt_exchange(&mut self) -> Result<RigState, RigError> {
+        let Some(mut state) = self.last_state.clone() else {
+            return self.poll_exchange().await;
+        };
+        self.ptt_read_in_poll = false;
+        self.begin_exchange().await?;
+        let result = self.read_ptt_line().await;
+        self.end_exchange();
+        result?;
+        state.ptt = self.last_ptt;
+        self.last_state = Some(state.clone());
+        Ok(state)
+    }
+
+    /// Stan PTT (`t`). `10B.1g` (`F-MED-01`): błąd odczytu nie jest stanem RX — zostaje
+    /// ostatni znany stan, a odczyt nie jest świeży.
+    async fn read_ptt_line(&mut self) -> Result<(), RigError> {
+        self.write_cmd_internal("t\n").await?;
+        let ptt_line = self.read_line_internal().await?;
+        if let Some(ptt) = parse_hamlib_ptt(ptt_line.trim()) {
+            self.last_ptt = ptt;
+            self.ptt_read_in_poll = true;
+        }
+        Ok(())
     }
 
     async fn execute_exchange(&mut self, command: &RigCommand) -> Result<(), RigError> {
@@ -929,14 +965,7 @@ impl HamlibBackend {
         }
 
         // 6. Stan PTT ('t')
-        self.write_cmd_internal("t\n").await?;
-        let ptt_line = self.read_line_internal().await?;
-        // `10B.1g` (`F-MED-01`): błąd odczytu nie jest stanem RX — zostaje ostatni znany stan,
-        // a odczyt nie jest świeży.
-        if let Some(ptt) = parse_hamlib_ptt(ptt_line.trim()) {
-            self.last_ptt = ptt;
-            self.ptt_read_in_poll = true;
-        }
+        self.read_ptt_line().await?;
         state.ptt = self.last_ptt;
 
         Ok(state)
@@ -999,6 +1028,10 @@ impl RigBackend for HamlibBackend {
 
     fn poll(&mut self) -> BoxFuture<'_, Result<RigState, RigError>> {
         Box::pin(self.poll_exchange())
+    }
+
+    fn verify_ptt(&mut self) -> BoxFuture<'_, Result<RigState, RigError>> {
+        Box::pin(self.verify_ptt_exchange())
     }
 
     fn execute<'a>(&'a mut self, command: &'a RigCommand) -> BoxFuture<'a, Result<(), RigError>> {

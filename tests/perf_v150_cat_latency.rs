@@ -237,8 +237,8 @@ async fn wait_idle(station: &Station) {
 // Zawsze uruchamiane, deterministyczne testy kolejności (bez progów czasowych)
 // =============================================================================================
 
-/// `PTT OFF` dociera do radia dokładnie raz, zaraz po poleceniu w toku i przed wszystkimi
-/// poleceniami oczekującymi na hub; te polecenia nie giną, a arbiter wraca do Idle.
+/// `PTT OFF` dociera do radia dokładnie raz, w trakcie czekania na odpowiedź polecenia w toku
+/// i przed wszystkimi poleceniami oczekującymi na hub; te polecenia nie giną, a arbiter wraca do Idle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v160_cat_order_ptt_off_reaches_the_radio_once_before_waiting_commands() {
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
@@ -262,9 +262,7 @@ async fn v160_cat_order_ptt_off_reaches_the_radio_once_before_waiting_commands()
     station
         .runtime
         .release_tx(station.rig_id.clone(), TX_TIMEOUT);
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    gate.add_permits(1);
-
+    // Bramka jest zamknięta: OFF przerywa polecenie w toku i nie czeka na jego odpowiedź.
     wait_entry(&log, "SetPtt(false)", start).await;
     for hz in [7_001_000, 7_002_000, 7_003_000] {
         wait_entry(&log, &format!("SetFrequency({hz})"), start).await;

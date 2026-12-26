@@ -36,6 +36,14 @@ pub trait RigBackend: Send {
     /// Sekwencyjny odczyt pełnego stanu radia przez trwałą sesję.
     fn poll(&mut self) -> BoxFuture<'_, Result<RigState, RigError>>;
 
+    /// Krótki odczyt po `SetPtt`: pierwszeństwo ma samo PTT, a nie pełny stan radia.
+    ///
+    /// Zwraca ostatni znany stan ze świeżym PTT; o świeżości mówi [`Self::ptt_reading_fresh`].
+    /// Domyślnie pełny [`Self::poll`], dla backendów, które nie czytają PTT osobno.
+    fn verify_ptt(&mut self) -> BoxFuture<'_, Result<RigState, RigError>> {
+        self.poll()
+    }
+
     /// Wykonuje polecenie domenowe przez trwałą sesję.
     fn execute<'a>(&'a mut self, command: &'a RigCommand) -> BoxFuture<'a, Result<(), RigError>>;
 

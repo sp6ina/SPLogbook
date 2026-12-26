@@ -701,6 +701,7 @@ impl FlrigClient {
                         endpoint: endpoint.clone(),
                         detail: e.to_string(),
                     })?;
+                let _ = stream.set_nodelay(true);
                 let generation = self
                     .generation_counter
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -992,6 +993,8 @@ impl crate::cat::backend::CatBackend for FlrigClient {
 pub struct FlrigBackend {
     client: FlrigClient,
     connected: bool,
+    /// Wynik ostatniego pełnego odczytu; krótki odczyt PTT zmienia w nim samo PTT.
+    last_state: Option<RigState>,
 }
 
 impl FlrigBackend {
@@ -1003,6 +1006,7 @@ impl FlrigBackend {
         Self {
             client: FlrigClient::new(host, port),
             connected: false,
+            last_state: None,
         }
     }
 
@@ -1011,6 +1015,7 @@ impl FlrigBackend {
         Self {
             client: FlrigClient::with_timeout(host, port, timeout),
             connected: false,
+            last_state: None,
         }
     }
 
@@ -1042,7 +1047,7 @@ impl FlrigBackend {
         let (s_meter_dbm, s_meter_unit) = flrig_smeter_reading(smeter);
         let ptt = self.client.get_ptt_typed().await?;
 
-        Ok(RigState {
+        let state = RigState {
             frequency_hz: freq,
             mode,
             s_meter_dbm,
@@ -1050,7 +1055,22 @@ impl FlrigBackend {
             ptt,
             connected: true,
             ..Default::default()
-        })
+        };
+        self.last_state = Some(state.clone());
+        Ok(state)
+    }
+
+    /// Samo `rig.get_ptt`; bez wcześniejszego pełnego odczytu czyta wszystko.
+    async fn verify_ptt_internal(&mut self) -> Result<RigState, RigError> {
+        if !self.connected {
+            return Err(RigError::NotConnected);
+        }
+        let Some(mut state) = self.last_state.clone() else {
+            return self.poll_internal().await;
+        };
+        state.ptt = self.client.get_ptt_typed().await?;
+        self.last_state = Some(state.clone());
+        Ok(state)
     }
 
     async fn execute_cmd(&mut self, command: &RigCommand) -> Result<(), RigError> {
@@ -1124,6 +1144,10 @@ impl RigBackend for FlrigBackend {
 
     fn poll(&mut self) -> BoxFuture<'_, Result<RigState, RigError>> {
         Box::pin(self.poll_internal())
+    }
+
+    fn verify_ptt(&mut self) -> BoxFuture<'_, Result<RigState, RigError>> {
+        Box::pin(self.verify_ptt_internal())
     }
 
     fn execute<'a>(&'a mut self, command: &'a RigCommand) -> BoxFuture<'a, Result<(), RigError>> {

@@ -204,8 +204,8 @@ pub enum RigServiceError {
     ExternalTransmitActive,
     /// Stan PTT sprzętu nie jest potwierdzony jako bezpieczny RX.
     PttStateUnknown,
-    /// Żądanie nadawania unieważnione przez późniejsze `PTT OFF` (tekst CW także przez
-    /// `StopCw`).
+    /// Polecenie anulowane albo przerwane przez późniejsze `PTT OFF` (inne niż ON także
+    /// przez `StopCw`).
     CancelledByRelease {
         /// Czy polecenie mogło już dotrzeć do radia.
         sent: bool,
@@ -359,6 +359,9 @@ pub struct RigService {
     tx_release_sent: bool,
     /// Bufor diagnostyki CAT tego radia (`v1.5.0` #9): zdarzenia cyklu życia i błędy.
     frame_log: Arc<FrameLog>,
+    /// `PTT OFF` nie dało się wysłać (brak łącza): wychodzi zaraz po połączeniu, przed
+    /// pierwszym odczytem (`3.1`).
+    release_owed: bool,
     /// Zatrzask zatrzymania nadawania: obsługiwany przed każdym poleceniem (`3.1`).
     tx_stop: Arc<TxStopLine>,
     _tx_stop_closer: TxStopCloser,
@@ -367,6 +370,32 @@ pub struct RigService {
 /// Zamyka zatrzask razem z aktorem (także po panice i `abort()`), żeby czekający na wynik
 /// OFF dostali błąd od razu, a nie dopiero po swoim terminie.
 struct TxStopCloser(Arc<TxStopLine>);
+
+/// Jak skończyła się praca sterownika, którą wolno przerwać.
+enum Interruptible<T> {
+    /// Sterownik skończył albo minął jego limit czasu.
+    Done(Result<T, tokio::time::error::Elapsed>),
+    /// Przyszło `PTT OFF` albo `StopCw`: praca porzucona, zatrzymanie jeszcze nieobsłużone.
+    Stopped,
+    Shutdown,
+}
+
+/// Wykonuje pracę sterownika, chyba że wcześniej przyjdzie zamknięcie albo zatrzymanie
+/// nadawania. Sterowniki znoszą porzucenie w każdym miejscu: zaczęta ramka zostaje dokończona,
+/// a spóźniona odpowiedź pominięta (`AsyncFramedTransport`).
+async fn unless_stopped<T>(
+    shutdown: &mut oneshot::Receiver<()>,
+    stop: &TxStopLine,
+    limit: Duration,
+    work: impl Future<Output = T>,
+) -> Interruptible<T> {
+    tokio::select! {
+        biased;
+        _ = shutdown => Interruptible::Shutdown,
+        () = stop.requested() => Interruptible::Stopped,
+        result = tokio::time::timeout(limit, work) => Interruptible::Done(result),
+    }
+}
 
 impl Drop for TxStopCloser {
     fn drop(&mut self) {
@@ -448,6 +477,7 @@ impl RigService {
             tx_watchdog_fired: false,
             tx_seen_tx: false,
             tx_release_sent: false,
+            release_owed: false,
             frame_log,
             tx_stop: Arc::clone(&tx_stop),
             _tx_stop_closer: TxStopCloser(Arc::clone(&tx_stop)),
@@ -678,17 +708,17 @@ impl RigService {
         // 1. Faza Connecting
         self.set_lifecycle(RigServiceState::Connecting, None);
 
-        let connect_timeout = Duration::from_millis(5000);
         let connect_gen = self.session_generation;
-        let connect_res = tokio::select! {
-            _ = &mut self.shutdown_rx => {
-                log::debug!("[{}] Sygnał shutdown odebrany podczas connect()", self.rig_id);
-                self.set_lifecycle(RigServiceState::Disconnecting, None);
-                let _ = tokio::time::timeout(Duration::from_millis(500), self.backend.disconnect()).await;
-                self.set_lifecycle(RigServiceState::Disconnected, None);
-                return Ok(());
-            }
-            res = tokio::time::timeout(connect_timeout, self.backend.connect()) => res,
+        let Some(connect_res) = self
+            .connect_unless_shutdown(Duration::from_millis(5000))
+            .await
+        else {
+            log::debug!(
+                "[{}] Sygnał shutdown odebrany podczas connect()",
+                self.rig_id
+            );
+            self.disconnect_after_shutdown().await;
+            return Ok(());
         };
 
         if self.session_generation != connect_gen {
@@ -717,17 +747,14 @@ impl RigService {
 
         // 2. Faza Synchronizing: wstępny odczyt stanu radia
         self.set_lifecycle(RigServiceState::Synchronizing, None);
-        let poll_timeout = Duration::from_millis(3000);
         let sync_gen = self.session_generation;
-        let poll_res = tokio::select! {
-            _ = &mut self.shutdown_rx => {
-                log::debug!("[{}] Sygnał shutdown odebrany podczas synchronizacji stanu", self.rig_id);
-                self.set_lifecycle(RigServiceState::Disconnecting, None);
-                let _ = tokio::time::timeout(Duration::from_millis(500), self.backend.disconnect()).await;
-                self.set_lifecycle(RigServiceState::Disconnected, None);
-                return Ok(());
-            }
-            res = tokio::time::timeout(poll_timeout, self.backend.poll()) => res,
+        let Some(poll_res) = self.first_poll(Duration::from_millis(3000)).await else {
+            log::debug!(
+                "[{}] Sygnał shutdown odebrany podczas synchronizacji stanu",
+                self.rig_id
+            );
+            self.disconnect_after_shutdown().await;
+            return Ok(());
         };
 
         if self.session_generation != sync_gen {
@@ -779,7 +806,13 @@ impl RigService {
                 }
 
                 // `PTT OFF` i `StopCw` wyprzedzają wszystkie oczekujące polecenia
-                () = self.tx_stop.requested() => self.stop_transmitting().await,
+                () = self.tx_stop.requested() => {
+                    self.stop_transmitting().await;
+                    // OFF nie wyszło, bo nie ma łącza: nie czekaj na koniec odczekiwania.
+                    if self.release_owed && let Some((deadline, _)) = &mut reconnect_deadline {
+                        *deadline = tokio::time::Instant::now();
+                    }
+                }
 
                 // Odbiór polecenia sterującego
                 maybe_req = self.cmd_rx.recv() => {
@@ -823,19 +856,29 @@ impl RigService {
                     }
 
                     // 2. Czysty disconnect dotychczasowego połączenia z bounded timeoutem
-                    let _ = tokio::select! {
-                        _ = &mut self.shutdown_rx => break,
-                        res = tokio::time::timeout(Duration::from_millis(500), self.backend.disconnect()) => res,
-                    };
+                    match unless_stopped(
+                        &mut self.shutdown_rx,
+                        &self.tx_stop,
+                        Duration::from_millis(500),
+                        self.backend.disconnect(),
+                    )
+                    .await
+                    {
+                        Interruptible::Shutdown => break,
+                        Interruptible::Stopped => self.stop_transmitting().await,
+                        Interruptible::Done(_) => {}
+                    }
                     if self.session_generation != current_gen {
                         continue;
                     }
                     let _ = self.apply_disconnect_result(&SessionOperationResult::new(current_gen, Ok(())));
 
                     // 3. Próba ponownego połączenia z bounded timeoutem
-                    let connect_res = tokio::select! {
-                        _ = &mut self.shutdown_rx => break,
-                        res = tokio::time::timeout(Duration::from_millis(3000), self.backend.connect()) => res,
+                    let Some(connect_res) = self
+                        .connect_unless_shutdown(Duration::from_millis(3000))
+                        .await
+                    else {
+                        break;
                     };
                     if self.session_generation != current_gen {
                         continue;
@@ -844,9 +887,10 @@ impl RigService {
                     match connect_res {
                         Ok(Ok(())) => {
                             // Po udanym connect() sprawdzamy stabilność i synchronizujemy stan przez poll()
-                            let poll_res = tokio::select! {
-                                _ = &mut self.shutdown_rx => break,
-                                res = tokio::time::timeout(Duration::from_millis(1500), self.backend.poll()) => res,
+                            let Some(poll_res) =
+                                self.first_poll(Duration::from_millis(1500)).await
+                            else {
+                                break;
                             };
                             if self.session_generation != current_gen {
                                 continue;
@@ -936,9 +980,21 @@ impl RigService {
                     if self.snapshot.lifecycle == RigServiceState::Ready {
                         let poll_gen = self.session_generation;
                         let poll_timeout = Duration::from_millis(1500);
-                        let poll_res = tokio::select! {
-                            _ = &mut self.shutdown_rx => break,
-                            res = tokio::time::timeout(poll_timeout, self.backend.poll()) => res,
+                        let poll_res = match unless_stopped(
+                            &mut self.shutdown_rx,
+                            &self.tx_stop,
+                            poll_timeout,
+                            self.backend.poll(),
+                        )
+                        .await
+                        {
+                            Interruptible::Shutdown => break,
+                            // Odczyt przerwany przez nas nie jest błędem łączności.
+                            Interruptible::Stopped => {
+                                self.stop_transmitting().await;
+                                continue;
+                            }
+                            Interruptible::Done(result) => result,
                         };
 
                         if self.session_generation != poll_gen {
@@ -1011,6 +1067,88 @@ impl RigService {
 
         self.set_lifecycle(RigServiceState::Disconnected, None);
         Ok(())
+    }
+
+    /// Rozłączenie po żądaniu zamknięcia, zanim ruszyła główna pętla.
+    async fn disconnect_after_shutdown(&mut self) {
+        self.set_lifecycle(RigServiceState::Disconnecting, None);
+        if self.tx_stop.is_requested() {
+            self.stop_transmitting().await;
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(500), self.backend.disconnect()).await;
+        self.set_lifecycle(RigServiceState::Disconnected, None);
+    }
+
+    /// Łączy z radiem. Zatrzymanie nadawania przerywa próbę: sterownik robi wtedy to, co umie
+    /// bez gotowej sesji, a łączenie zaczyna się od nowa. `None`: zamknięcie usługi.
+    async fn connect_unless_shutdown(
+        &mut self,
+        limit: Duration,
+    ) -> Option<Result<Result<(), crate::cat::rig::RigError>, tokio::time::error::Elapsed>> {
+        loop {
+            let outcome = unless_stopped(
+                &mut self.shutdown_rx,
+                &self.tx_stop,
+                limit,
+                self.backend.connect(),
+            )
+            .await;
+            match outcome {
+                Interruptible::Shutdown => return None,
+                Interruptible::Done(result) => return Some(result),
+                Interruptible::Stopped => {
+                    self.stop_transmitting().await;
+                    // Porzucona próba mogła zostawić pół połączenia.
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(500), self.backend.disconnect())
+                            .await;
+                }
+            }
+        }
+    }
+
+    /// Pierwszy odczyt po połączeniu. Zaległe `PTT OFF` wychodzi przed nim.
+    async fn first_poll(
+        &mut self,
+        limit: Duration,
+    ) -> Option<Result<Result<RigState, crate::cat::rig::RigError>, tokio::time::error::Elapsed>>
+    {
+        if self.release_owed {
+            log::warn!("[{}] Wysyłam zaległe PTT OFF po połączeniu", self.rig_id);
+            self.release_owed = self.send_stop(&RigCommand::SetPtt(false)).await.is_err();
+            self.tx_release_sent |= !self.release_owed;
+        }
+        loop {
+            let outcome = unless_stopped(
+                &mut self.shutdown_rx,
+                &self.tx_stop,
+                limit,
+                self.backend.poll(),
+            )
+            .await;
+            match outcome {
+                Interruptible::Shutdown => return None,
+                Interruptible::Done(result) => return Some(result),
+                Interruptible::Stopped => self.stop_transmitting().await,
+            }
+        }
+    }
+
+    /// Krótki odczyt samego PTT. Dopóki sesja nie ma pełnego odczytu, uzupełnia go ostatni
+    /// znany stan, a bez niego czyta wszystko: częstotliwość nigdy nie jest zmyślona.
+    async fn verify_ptt(&mut self) -> Result<RigState, crate::cat::rig::RigError> {
+        let Some(known) = self.snapshot.state.clone() else {
+            return self.backend.poll().await;
+        };
+        let state = self.backend.verify_ptt().await?;
+        Ok(if self.snapshot.lifecycle == RigServiceState::Ready {
+            state
+        } else {
+            RigState {
+                ptt: state.ptt,
+                ..known
+            }
+        })
     }
 
     /// Bezpieczna obsługa pojedynczego polecenia CAT wewnątrz taska aktora.
@@ -1120,8 +1258,8 @@ impl RigService {
         let cmd_gen = self.session_generation;
         let exec_res = tokio::select! {
             biased;
-            // OFF nie czeka, aż radio potwierdzi ON albo przyjmie tekst CW.
-            () = self.tx_stop.interrupts(&req.command), if keys_transmitter => None,
+            // OFF nie czeka, aż radio odpowie na trwające polecenie.
+            () = self.tx_stop.interrupts(&req.command) => None,
             res = tokio::time::timeout(
                 remaining,
                 self.backend
@@ -1129,7 +1267,7 @@ impl RigService {
             ) => Some(res),
         };
         let Some(exec_res) = exec_res else {
-            self.finish_cancelled_keying(req).await;
+            self.finish_cancelled(req).await;
             return;
         };
 
@@ -1155,14 +1293,15 @@ impl RigService {
                     } else {
                         Duration::from_millis(100)
                     };
+                    let line = Arc::clone(&self.tx_stop);
                     let verified = tokio::select! {
                         biased;
-                        () = self.tx_stop.interrupts(&req.command) => None,
-                        res = tokio::time::timeout(poll_dur, self.backend.poll()) => Some(res),
+                        () = line.interrupts(&req.command) => None,
+                        res = tokio::time::timeout(poll_dur, self.verify_ptt()) => Some(res),
                     };
                     match verified {
                         None => {
-                            self.finish_cancelled_keying(req).await;
+                            self.finish_cancelled(req).await;
                             return;
                         }
                         Some(Ok(Ok(polled_state))) if self.session_generation == cmd_gen => {
@@ -1244,8 +1383,8 @@ impl RigService {
         let _ = self.snapshot_tx.send(self.snapshot.clone());
     }
 
-    /// ON albo tekst CW przerwany przez zatrzymanie nadawania: najpierw OFF, potem odpowiedź.
-    async fn finish_cancelled_keying(&mut self, req: RigServiceRequest) {
+    /// Polecenie przerwane przez zatrzymanie nadawania: najpierw OFF, potem odpowiedź.
+    async fn finish_cancelled(&mut self, req: RigServiceRequest) {
         self.stop_transmitting().await;
         let _ = req
             .responder
@@ -1261,6 +1400,7 @@ impl RigService {
         let generation = self.session_generation;
         let ptt_off = if work.ptt_off {
             let result = self.send_stop(&RigCommand::SetPtt(false)).await;
+            self.release_owed = !matches!(result, Ok(()) | Err(RigServiceError::Unsupported(_)));
             if result.is_ok() {
                 self.tx_stop.absorb_off();
                 // `10B.1g` (`F-MED-04`): watchdog TX przestaje czuwać dopiero po świeżym
@@ -1283,7 +1423,7 @@ impl RigService {
         let mut rx_confirmed_at = None;
         if result.is_ok()
             && let Ok(Ok(state)) =
-                tokio::time::timeout(TX_STOP_VERIFY_LIMIT, self.backend.poll()).await
+                tokio::time::timeout(TX_STOP_VERIFY_LIMIT, self.verify_ptt()).await
             && self.session_generation == generation
         {
             let receiving = !state.ptt && self.backend.ptt_reading_fresh();

@@ -1,0 +1,1047 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Mariusz Woźniak (SP6INA)
+
+//! `v1.6.0` 5A: `PTT OFF` przerywa odczyt, ale nie psuje rozmowy z radiem (`3.1`).
+//!
+//! **Zero sprzętu, zero portów szeregowych, zero RF.** Radia to atrapy drutu: szeregowe na
+//! strumieniu w pamięci (zegar sterowany), sieciowe na `127.0.0.1:0`. Sterowniki, aktor sesji,
+//! hub i `CatRuntime` są produkcyjne.
+
+use splogbook::cat::backend::{BoxFuture, CatBackendKind, RigBackend};
+use splogbook::cat::flrig::FlrigBackend;
+use splogbook::cat::hamlib::HamlibBackend;
+use splogbook::cat::hub::RigHub;
+use splogbook::cat::native::elecraft::{ELECRAFT_K3_PROFILE, ElecraftBackend};
+use splogbook::cat::native::flexradio::{FlexRadioBackend, FlexRadioConfig};
+use splogbook::cat::native::icom::IcomCiVBackend;
+use splogbook::cat::native::kenwood::KenwoodBackend;
+use splogbook::cat::native::registry::{ICOM_IC7300, KENWOOD_TS590S, YAESU_FT891};
+use splogbook::cat::native::transport::SerialConfig;
+use splogbook::cat::native::yaesu::YaesuBackend;
+use splogbook::cat::rig::{RigCapabilities, RigCommand, RigError, RigState};
+use splogbook::cat::routing::{RigId, RigTarget};
+use splogbook::cat::runtime::CatRuntime;
+use splogbook::cat::service::{RigService, RigServiceState};
+use splogbook::cat::tci::TciBackend;
+use splogbook::cat::tx_arbiter::TxArbiterState;
+use std::collections::VecDeque;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Notify, mpsc};
+use tokio::time::{Instant, timeout};
+
+#[path = "support/flrig_wire.rs"]
+mod flrig_wire;
+#[path = "support/kenwood_wire.rs"]
+mod kenwood_wire;
+
+const FIRST_HZ: u64 = 14_074_000;
+const SECOND_HZ: u64 = 7_030_000;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Radio na drucie: osiem protokołów, jedna atrapa
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Proto {
+    Kenwood,
+    Yaesu,
+    Elecraft,
+    Icom,
+    Hamlib,
+    Flrig,
+    Tci,
+    Flex,
+}
+
+const SERIAL: [Proto; 4] = [Proto::Kenwood, Proto::Yaesu, Proto::Elecraft, Proto::Icom];
+const NETWORK: [Proto; 4] = [Proto::Hamlib, Proto::Flrig, Proto::Tci, Proto::Flex];
+
+/// Wysyła bajty do programu tym połączeniem, którym przyszło pytanie.
+type Reply = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
+
+struct Sim {
+    proto: Proto,
+    transmitting: bool,
+    /// `false`: radio przyjmuje OFF, ale dalej nadaje.
+    obeys_off: bool,
+    hz: u64,
+    frames: Vec<String>,
+    unknown: Vec<String>,
+    /// Ile pytań jeszcze przepuścić, zanim odpowiedź zostanie wstrzymana.
+    hold: Option<usize>,
+    held: Option<(Reply, Vec<u8>)>,
+    holding: Arc<Notify>,
+    last_reply: Option<Reply>,
+}
+
+type SharedSim = Arc<Mutex<Sim>>;
+
+fn sim(proto: Proto) -> SharedSim {
+    Arc::new(Mutex::new(Sim {
+        proto,
+        transmitting: false,
+        obeys_off: true,
+        hz: FIRST_HZ,
+        frames: Vec::new(),
+        unknown: Vec::new(),
+        hold: None,
+        held: None,
+        holding: Arc::default(),
+        last_reply: None,
+    }))
+}
+
+fn civ(body: &[u8]) -> Vec<u8> {
+    [&[0xFE, 0xFE, 0xE0, 0x94][..], body, &[0xFD]].concat()
+}
+
+fn bcd(hz: u64) -> Vec<u8> {
+    let digits = format!("{hz:010}").into_bytes();
+    digits
+        .rchunks(2)
+        .map(|pair| (pair[0] - b'0') << 4 | (pair[1] - b'0'))
+        .collect()
+}
+
+fn flrig_value(inner: &str) -> Vec<u8> {
+    let body = format!(
+        "<?xml version=\"1.0\"?>\r\n<methodResponse><params><param>\r\n\t<value>{inner}</value>\r\n</param></params></methodResponse>\r\n"
+    );
+    http(&body)
+}
+
+fn http(body: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 200 OK\r\nServer: XMLRPC\r\nContent-Type: text/xml\r\nContent-length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+impl Sim {
+    fn is_off(&self, frame: &str) -> bool {
+        match self.proto {
+            Proto::Kenwood | Proto::Elecraft => frame == "RX;",
+            Proto::Yaesu => frame == "TX0;",
+            Proto::Icom => frame.ends_with("1C0000FD"),
+            Proto::Hamlib => frame == "T 0",
+            Proto::Flrig => frame == "rig.set_ptt 0",
+            Proto::Tci => frame == "trx:0,false;",
+            Proto::Flex => frame.ends_with("|xmit 0"),
+        }
+    }
+
+    fn is_on(&self, frame: &str) -> bool {
+        match self.proto {
+            Proto::Kenwood => frame.starts_with("TX") && frame.ends_with(';'),
+            Proto::Elecraft => frame == "TX;",
+            Proto::Yaesu => frame == "TX1;",
+            Proto::Icom => frame.ends_with("1C0001FD"),
+            Proto::Hamlib => frame.starts_with("T ") && frame != "T 0",
+            Proto::Flrig => frame == "rig.set_ptt 1",
+            Proto::Tci => frame.starts_with("trx:0,true"),
+            Proto::Flex => frame.ends_with("|xmit 1"),
+        }
+    }
+
+    /// Odpowiedź według dokumentacji protokołu; `None`: ramka, której radio nie zna.
+    fn answer(&self, frame: &str) -> Option<Vec<u8>> {
+        let tx = u8::from(self.transmitting);
+        let hz = self.hz;
+        let text = |s: String| Some(s.into_bytes());
+        match self.proto {
+            Proto::Kenwood => match frame {
+                "ID;" => text("ID021;".into()),
+                "FA;" => text(format!("FA{hz:011};")),
+                "IF;" => text(kenwood_wire::documented_if_frame(
+                    self.transmitting,
+                    hz,
+                    '2',
+                )),
+                "SM0;" => text("SM000015;".into()),
+                // Bez Auto Information ustawienia nie mają odpowiedzi.
+                "AI0;" | "AI2;" | "RX;" | "TX;" | "TX0;" => Some(Vec::new()),
+                _ => None,
+            },
+            Proto::Yaesu => match frame {
+                "ID;" => text("ID0650;".into()),
+                "FA;" => text(format!("FA{hz:09};")),
+                "MD0;" => text("MD02;".into()),
+                "TX;" => text(format!("TX{tx};")),
+                "ST;" => text("ST0;".into()),
+                "SM0;" => text("SM0100;".into()),
+                "IF;" => text("?;".into()),
+                "AI0;" | "TX0;" | "TX1;" => Some(Vec::new()),
+                _ => None,
+            },
+            Proto::Elecraft => match frame {
+                "ID;" => text("ID017;".into()),
+                "FA;" => text(format!("FA{hz:011};")),
+                "MD;" => text("MD2;".into()),
+                "TQ;" => text(format!("TQ{tx};")),
+                "SM;" => text("SM0005;".into()),
+                "PO;" => text("PO050;".into()),
+                "OM;" => text("OMAP----------;".into()),
+                "RX;" | "TX;" => Some(Vec::new()),
+                _ if frame.starts_with("AI") => Some(Vec::new()),
+                _ => None,
+            },
+            Proto::Icom => match frame.strip_prefix("FEFE94E0")? {
+                "03FD" => Some(civ(&[&[0x03][..], &bcd(hz)].concat())),
+                "04FD" => Some(civ(&[0x04, 0x01, 0x01])),
+                "1A06FD" => Some(civ(&[0x1A, 0x06, 0x00, 0x00])),
+                "1502FD" => Some(civ(&[0x15, 0x02, 0x01, 0x20])),
+                "140AFD" => Some(civ(&[0x14, 0x0A, 0x01, 0x28])),
+                "1C00FD" => Some(civ(&[0x1C, 0x00, tx])),
+                "1C0000FD" | "1C0001FD" => Some(civ(&[0xFB])),
+                _ => None,
+            },
+            Proto::Hamlib => match frame {
+                "f" => text(format!("{hz}\n")),
+                "m" => text("USB\n2400\n".into()),
+                "l STRENGTH" => text("-20\n".into()),
+                "s" => text("0\nVFOB\n".into()),
+                "t" => text(format!("{tx}\n")),
+                "l RFPOWER" => text("0.5\n".into()),
+                _ if frame.starts_with("T ") => text("RPRT 0\n".into()),
+                _ => None,
+            },
+            Proto::Flrig => match frame {
+                "rig.get_vfo" => Some(flrig_value(&hz.to_string())),
+                "rig.get_mode" => Some(flrig_value("USB")),
+                "rig.get_smeter" => Some(flrig_value("50")),
+                "rig.get_ptt" => Some(http(&flrig_wire::documented_int_body(i64::from(tx)))),
+                "rig.set_ptt 0" | "rig.set_ptt 1" => Some(http(flrig_wire::DOCUMENTED_NIL_BODY)),
+                _ => None,
+            },
+            Proto::Tci => frame
+                .starts_with("trx:0,")
+                .then(|| format!("trx:0,{};", self.transmitting).into_bytes()),
+            Proto::Flex => {
+                let (seq, command) = frame.strip_prefix('C')?.split_once('|')?;
+                let status = if self.transmitting {
+                    "state=TRANSMITTING tx_client_handle=0x0123ABCD"
+                } else {
+                    "state=READY"
+                };
+                text(match command {
+                    "info" => format!("R{seq}|0|model=FLEX-6600 chassis_serial=1234 slice=4\n"),
+                    "sub slice all" => format!("R{seq}|0|\n{}", self.flex_slice()),
+                    "xmit 0" | "xmit 1" => {
+                        format!("R{seq}|0|\nS0123ABCD|interlock {status}\n")
+                    }
+                    _ => format!("R{seq}|0|\n"),
+                })
+            }
+        }
+    }
+
+    fn flex_slice(&self) -> String {
+        let hz = self.hz;
+        format!(
+            "S0123ABCD|slice 0 in_use=1 active=1 tx=1 client_handle=0x0123ABCD mode=USB RF_frequency={}.{:06}\n",
+            hz / 1_000_000,
+            hz % 1_000_000
+        )
+    }
+
+    fn receive(&mut self, frame: String, reply: &Reply) {
+        self.last_reply = Some(Arc::clone(reply));
+        let off = self.is_off(&frame);
+        if off && self.obeys_off {
+            self.transmitting = false;
+        }
+        if self.is_on(&frame) {
+            self.transmitting = true;
+        }
+        let answer = self.answer(&frame);
+        if answer.is_none() {
+            self.unknown.push(frame.clone());
+        }
+        let answer = answer.unwrap_or_default();
+        self.frames.push(frame);
+        if self.hold == Some(0) && !off {
+            self.hold = None;
+            self.held = Some((Arc::clone(reply), answer));
+            self.holding.notify_one();
+            return;
+        }
+        self.hold = self.hold.map(|left| left.saturating_sub(1));
+        // Spóźniona odpowiedź na przerwane pytanie przychodzi tuż przed odpowiedzią na OFF.
+        if let Some((late, bytes)) = self.held.take() {
+            late(bytes);
+        }
+        if !answer.is_empty() {
+            reply(answer);
+        }
+    }
+
+    /// Wyjmuje z bufora jedną kompletną ramkę.
+    fn split(proto: Proto, buffer: &mut Vec<u8>) -> Option<String> {
+        if proto == Proto::Flrig {
+            let text = String::from_utf8_lossy(buffer).to_string();
+            let head = text.find("\r\n\r\n")? + 4;
+            let length: usize = text[..head]
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|value| value.trim().parse().expect("length"))
+                })
+                .unwrap_or(0);
+            if buffer.len() < head + length {
+                return None;
+            }
+            let body = text[head..head + length].to_string();
+            buffer.drain(..head + length);
+            let between = |open: &str, close: &str| {
+                let from = body.find(open)? + open.len();
+                Some(body[from..from + body[from..].find(close)?].to_string())
+            };
+            let method = between("<methodName>", "</methodName>").expect("method");
+            return Some(
+                match between("<i4>", "</i4>").or_else(|| between("<int>", "</int>")) {
+                    Some(value) => format!("{method} {value}"),
+                    None => method,
+                },
+            );
+        }
+        let end = match proto {
+            Proto::Icom => 0xFD,
+            Proto::Hamlib | Proto::Flex => b'\n',
+            _ => b';',
+        };
+        let position = buffer.iter().position(|byte| *byte == end)?;
+        let frame: Vec<u8> = buffer.drain(..=position).collect();
+        Some(if proto == Proto::Icom {
+            frame.iter().map(|byte| format!("{byte:02X}")).collect()
+        } else {
+            String::from_utf8_lossy(&frame)
+                .trim_end_matches(['\n', '\r'])
+                .to_string()
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Strumień w pamięci: zapis po jednym bajcie i zatrzymanie w dowolnym miejscu
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Wire {
+    to_program: VecDeque<u8>,
+    from_program: Vec<u8>,
+    /// Ile bajtów wolno jeszcze zapisać; `None`: bez ograniczenia.
+    budget: Option<usize>,
+    stalled: Arc<Notify>,
+    wakers: Vec<Waker>,
+}
+
+struct Line {
+    wire: Arc<Mutex<Wire>>,
+    sim: SharedSim,
+    chunk: usize,
+}
+
+impl AsyncRead for Line {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let mut wire = lock(&self.wire);
+        if wire.to_program.is_empty() {
+            wire.wakers.push(cx.waker().clone());
+            return Poll::Pending;
+        }
+        while out.remaining() > 0
+            && let Some(byte) = wire.to_program.pop_front()
+        {
+            out.put_slice(&[byte]);
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for Line {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let mut frames = Vec::new();
+        let size = {
+            let mut wire = lock(&self.wire);
+            if wire.budget == Some(0) {
+                wire.stalled.notify_one();
+                wire.wakers.push(cx.waker().clone());
+                return Poll::Pending;
+            }
+            let size = data
+                .len()
+                .min(self.chunk)
+                .min(wire.budget.unwrap_or(usize::MAX));
+            wire.budget = wire.budget.map(|left| left - size);
+            wire.from_program.extend_from_slice(&data[..size]);
+            let proto = lock(&self.sim).proto;
+            while let Some(frame) = Sim::split(proto, &mut wire.from_program) {
+                frames.push(frame);
+            }
+            size
+        };
+        let wire = Arc::clone(&self.wire);
+        let reply: Reply = Arc::new(move |bytes| {
+            let mut wire = lock(&wire);
+            wire.to_program.extend(bytes);
+            wire.wakers.drain(..).for_each(Waker::wake);
+        });
+        for frame in frames {
+            lock(&self.sim).receive(frame, &reply);
+        }
+        Poll::Ready(Ok(size))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+fn serial_backend(sim: &SharedSim, chunk: usize) -> (Box<dyn RigBackend>, Arc<Mutex<Wire>>) {
+    let wire = Arc::<Mutex<Wire>>::default();
+    let line = Line {
+        wire: Arc::clone(&wire),
+        sim: Arc::clone(sim),
+        chunk,
+    };
+    let backend: Box<dyn RigBackend> = match lock(sim).proto {
+        Proto::Kenwood => Box::new(KenwoodBackend::with_stream(line, KENWOOD_TS590S.clone())),
+        Proto::Yaesu => {
+            // Bez Auto Information odczyt zadaje wszystkie pytania, więc jest więcej kroków.
+            let mut profile = YAESU_FT891.clone();
+            profile.extended_capabilities.transceive_broadcast = false;
+            Box::new(YaesuBackend::with_stream(line, profile))
+        }
+        Proto::Elecraft => Box::new(ElecraftBackend::with_stream(
+            line,
+            ELECRAFT_K3_PROFILE.clone(),
+        )),
+        Proto::Icom => Box::new(IcomCiVBackend::with_stream(
+            line,
+            SerialConfig::new("mem", 115_200),
+            ICOM_IC7300.clone(),
+            Some(0x94),
+        )),
+        other => panic!("{other:?} is not a serial protocol"),
+    };
+    (backend, wire)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Serwer na 127.0.0.1 dla protokołów sieciowych
+// ---------------------------------------------------------------------------------------------
+
+async fn serve_stream(mut socket: TcpStream, sim: SharedSim) {
+    let (send, mut outbox) = mpsc::unbounded_channel::<Vec<u8>>();
+    let reply: Reply = Arc::new(move |bytes| {
+        let _ = send.send(bytes);
+    });
+    let proto = lock(&sim).proto;
+    if proto == Proto::Flex {
+        reply(b"V3.7.4\nH0123ABCD\n".to_vec());
+    }
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; 1024];
+    loop {
+        tokio::select! {
+            bytes = outbox.recv() => {
+                if socket.write_all(&bytes.expect("reply")).await.is_err() {
+                    return;
+                }
+            }
+            read = socket.read(&mut chunk) => {
+                match read {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+                }
+                while let Some(frame) = Sim::split(proto, &mut buffer) {
+                    lock(&sim).receive(frame, &reply);
+                }
+            }
+        }
+    }
+}
+
+async fn serve_tci(socket: TcpStream, sim: SharedSim) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let mut ws = tokio_tungstenite::accept_async(socket).await.expect("ws");
+    let (send, mut outbox) = mpsc::unbounded_channel::<Vec<u8>>();
+    let reply: Reply = Arc::new(move |bytes| {
+        let _ = send.send(bytes);
+    });
+    reply(format!("vfo:0,0,{FIRST_HZ};modulation:0,USB;trx:0,false;ready;").into_bytes());
+    lock(&sim).last_reply = Some(Arc::clone(&reply));
+    loop {
+        tokio::select! {
+            bytes = outbox.recv() => {
+                let text = String::from_utf8(bytes.expect("reply")).unwrap();
+                if ws.send(Message::Text(text.into())).await.is_err() {
+                    return;
+                }
+            }
+            message = ws.next() => match message {
+                Some(Ok(Message::Text(text))) => {
+                    lock(&sim).receive(text.to_string(), &reply);
+                }
+                Some(Ok(_)) => {}
+                _ => return,
+            }
+        }
+    }
+}
+
+async fn network_backend(sim: &SharedSim) -> Box<dyn RigBackend> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let proto = lock(sim).proto;
+    let radio = Arc::clone(sim);
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            socket.set_nodelay(true).unwrap();
+            if proto == Proto::Tci {
+                tokio::spawn(serve_tci(socket, Arc::clone(&radio)));
+            } else {
+                tokio::spawn(serve_stream(socket, Arc::clone(&radio)));
+            }
+        }
+    });
+    match proto {
+        Proto::Hamlib => Box::new(HamlibBackend::new("127.0.0.1", port)),
+        Proto::Flrig => Box::new(FlrigBackend::new("127.0.0.1", port)),
+        Proto::Tci => Box::new(TciBackend::new("127.0.0.1", port)),
+        Proto::Flex => Box::new(FlexRadioBackend::new(
+            FlexRadioConfig {
+                host: "127.0.0.1".to_string(),
+                port,
+                ..Default::default()
+            },
+            Some("FLEX-6600"),
+        )),
+        other => panic!("{other:?} is not a network protocol"),
+    }
+}
+
+async fn connected(proto: Proto) -> (Box<dyn RigBackend>, SharedSim) {
+    let sim = sim(proto);
+    let mut backend = if SERIAL.contains(&proto) {
+        serial_backend(&sim, usize::MAX).0
+    } else {
+        network_backend(&sim).await
+    };
+    backend.connect().await.expect("connect");
+    let state = backend.poll().await.expect("first poll");
+    assert_eq!(state.frequency_hz, FIRST_HZ, "{proto:?}");
+    (backend, sim)
+}
+
+async fn set_ptt(backend: &mut Box<dyn RigBackend>, on: bool) -> Result<(), RigError> {
+    timeout(
+        Duration::from_millis(1500),
+        backend.execute(&RigCommand::SetPtt(on)),
+    )
+    .await
+    .unwrap_or(Err(RigError::NotConnected))
+}
+
+/// Czy program ma dowód, że radio odbiera: świeży odczyt wykonany po OFF.
+async fn receive_is_proven(backend: &mut Box<dyn RigBackend>) -> bool {
+    let read = timeout(Duration::from_millis(500), backend.verify_ptt()).await;
+    matches!(read, Ok(Ok(state)) if !state.ptt) && backend.ptt_reading_fresh()
+}
+
+/// Jedna pozycja tabeli: odczyt przerwany po pytaniu numer `step`.
+async fn interrupted_poll(proto: Proto, step: usize, questions: usize, obeys_off: bool) {
+    let context = format!("{proto:?}, question {step}, obeys OFF: {obeys_off}");
+    let (mut backend, sim) = connected(proto).await;
+    set_ptt(&mut backend, true).await.expect("TX on the double");
+    let holding = {
+        let mut radio = lock(&sim);
+        radio.obeys_off = obeys_off;
+        // Groźniejszy przypadek: spóźniona odpowiedź mówi „RX”, a radio nadaje.
+        radio.transmitting = obeys_off;
+        radio.hold = (questions > 0).then_some(step);
+        Arc::clone(&radio.holding)
+    };
+    let interrupt = async {
+        if questions > 0 {
+            holding.notified().await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = interrupt => {}
+        result = backend.poll() => {
+            // Moc jest czytana tylko w czasie nadawania: tego pytania nie ma, gdy radio odbiera.
+            let only_on_air = !obeys_off && step + 1 == questions;
+            assert!(questions == 0 || only_on_air, "{context}: {result:?}");
+            if only_on_air {
+                return;
+            }
+        }
+    }
+    let mark = {
+        let mut radio = lock(&sim);
+        radio.transmitting = true;
+        radio.hz = SECOND_HZ;
+        radio.frames.len()
+    };
+
+    let sent = set_ptt(&mut backend, false).await;
+    let proven = sent.is_ok() && receive_is_proven(&mut backend).await;
+    let frames = lock(&sim).frames[mark..].to_vec();
+    assert!(
+        lock(&sim).is_off(&frames[0]),
+        "{context}: OFF is not next: {frames:?}"
+    );
+    if !obeys_off {
+        assert!(!proven, "{context}: late answer proved receive: {frames:?}");
+        return;
+    }
+    let off = frames.iter().filter(|f| lock(&sim).is_off(f)).count();
+    // Hamlib: `T 0` starym gniazdem (natychmiast) i `T 0` na nowym (potwierdzenie).
+    let expected = if proto == Proto::Hamlib { 2 } else { 1 };
+    assert_eq!(off, expected, "{context}: {frames:?}");
+    assert!(proven, "{context}: {sent:?} {frames:?}");
+    assert!(!lock(&sim).transmitting, "{context}");
+
+    if questions == 0 {
+        // Protokół bez pytań: radio samo ogłasza zmianę częstotliwości.
+        let (reply, news) = {
+            let radio = lock(&sim);
+            let news = match proto {
+                Proto::Tci => format!("vfo:0,0,{SECOND_HZ};"),
+                _ => radio.flex_slice(),
+            };
+            (radio.last_reply.clone().unwrap(), news)
+        };
+        reply(news.into_bytes());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let state = backend.poll().await.expect("poll after OFF");
+    assert_eq!(state.frequency_hz, SECOND_HZ, "{context}: shifted answers");
+    assert!(!state.ptt, "{context}");
+    assert!(
+        lock(&sim).unknown.is_empty(),
+        "{context}: {:?}",
+        lock(&sim).unknown
+    );
+}
+
+async fn table(proto: Proto) {
+    let (mut backend, sim) = connected(proto).await;
+    set_ptt(&mut backend, true).await.expect("TX on the double");
+    let before = lock(&sim).frames.len();
+    backend.poll().await.expect("whole poll");
+    let questions = lock(&sim).frames.len() - before;
+    drop(backend);
+    for step in 0..questions.max(1) {
+        interrupted_poll(proto, step, questions, true).await;
+        // TCI i SmartSDR nie mają pytania o PTT, więc nie ma też spóźnionej odpowiedzi.
+        if questions > 0 {
+            interrupted_poll(proto, step, questions, false).await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn v160_interrupted_poll_table_for_serial_protocols() {
+    for proto in SERIAL {
+        table(proto).await;
+    }
+}
+
+#[tokio::test]
+async fn v160_interrupted_poll_table_for_network_protocols() {
+    for proto in NETWORK {
+        table(proto).await;
+    }
+}
+
+/// Ustalenie J: zapis przerwany po dowolnym bajcie. Na łączu są tylko całe, znane ramki,
+/// a OFF dochodzi dokładnie raz.
+#[tokio::test(start_paused = true)]
+async fn v160_write_interrupted_at_any_byte_never_corrupts_the_next_frame() {
+    for proto in SERIAL {
+        for command in [None, Some(RigCommand::SetPtt(true))] {
+            let mut cut = 0;
+            loop {
+                let sim = sim(proto);
+                let (mut backend, wire) = serial_backend(&sim, 1);
+                backend.connect().await.expect("connect");
+                backend.poll().await.expect("poll");
+                if command.is_none() {
+                    set_ptt(&mut backend, true).await.expect("TX on the double");
+                }
+                let stalled = {
+                    let mut wire = lock(&wire);
+                    wire.budget = Some(cut);
+                    Arc::clone(&wire.stalled)
+                };
+                let work = async {
+                    match &command {
+                        Some(command) => backend.execute(command).await,
+                        None => backend.poll().await.map(|_| ()),
+                    }
+                };
+                let finished = tokio::select! {
+                    biased;
+                    () = stalled.notified() => false,
+                    _ = work => true,
+                };
+                if finished {
+                    break;
+                }
+                let mark = lock(&sim).frames.len();
+                {
+                    let mut wire = lock(&wire);
+                    wire.budget = None;
+                    wire.wakers.drain(..).for_each(Waker::wake);
+                }
+                let context = format!("{proto:?}, {command:?}, cut after {cut} bytes");
+                let sent = set_ptt(&mut backend, false).await;
+                let proven = receive_is_proven(&mut backend).await;
+                let radio = lock(&sim);
+                let frames = &radio.frames[mark..];
+                assert!(radio.unknown.is_empty(), "{context}: {:?}", radio.unknown);
+                let off = frames.iter().filter(|f| radio.is_off(f)).count();
+                assert_eq!(off, 1, "{context}: {frames:?}");
+                let position = frames.iter().position(|f| radio.is_off(f)).unwrap();
+                assert!(position <= 1, "{context}: {frames:?}");
+                assert!(sent.is_ok() && proven, "{context}: {sent:?} {frames:?}");
+                assert!(!radio.transmitting, "{context}");
+                cut += 1;
+            }
+            assert!(cut >= 3, "{proto:?}: the write was never interrupted");
+        }
+    }
+}
+
+/// Krótkie potwierdzenie: po OFF jest co najwyżej jedno pytanie, i to o PTT.
+#[tokio::test(start_paused = true)]
+async fn v160_verification_reads_only_ptt() {
+    for (proto, question) in [
+        (Proto::Kenwood, "IF;"),
+        (Proto::Yaesu, "TX;"),
+        (Proto::Elecraft, "TQ;"),
+        (Proto::Icom, "FEFE94E01C00FD"),
+    ] {
+        let (mut backend, sim) = connected(proto).await;
+        let mark = lock(&sim).frames.len();
+        assert!(receive_is_proven(&mut backend).await, "{proto:?}");
+        assert_eq!(lock(&sim).frames[mark..], [question], "{proto:?}");
+        assert_eq!(
+            backend.verify_ptt().await.unwrap().frequency_hz,
+            FIRST_HZ,
+            "{proto:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn v160_verification_reads_only_ptt_over_the_network() {
+    for (proto, question) in [(Proto::Hamlib, "t"), (Proto::Flrig, "rig.get_ptt")] {
+        let (mut backend, sim) = connected(proto).await;
+        let mark = lock(&sim).frames.len();
+        assert!(receive_is_proven(&mut backend).await, "{proto:?}");
+        assert_eq!(lock(&sim).frames[mark..], [question], "{proto:?}");
+        let state = backend.verify_ptt().await.unwrap();
+        assert_eq!(state.frequency_hz, FIRST_HZ, "{proto:?}");
+    }
+}
+
+/// Status `SmartSDR` przecięty w połowie linii nie ginie razem z przerwanym odczytem.
+#[tokio::test]
+async fn v160_interrupted_smartsdr_read_keeps_a_half_of_a_line() {
+    let (mut backend, sim) = connected(Proto::Flex).await;
+    lock(&sim).hz = SECOND_HZ;
+    let (reply, line) = {
+        let radio = lock(&sim);
+        (radio.last_reply.clone().unwrap(), radio.flex_slice())
+    };
+    let (first, second) = line.split_at(line.len() / 2);
+    reply(first.as_bytes().to_vec());
+    let _ = timeout(Duration::from_millis(30), backend.poll()).await;
+    reply(second.as_bytes().to_vec());
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let state = backend.poll().await.unwrap();
+    assert_eq!(state.frequency_hz, SECOND_HZ);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Aktor sesji (ustalenie B)
+// ---------------------------------------------------------------------------------------------
+
+/// Co w atrapie właśnie nie odpowiada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stuck {
+    Nothing,
+    Poll,
+    Command,
+    Connect,
+}
+
+struct ActorRig {
+    log: Vec<(Instant, &'static str)>,
+    stuck: Stuck,
+    link: bool,
+    /// Sterownik umie wysłać OFF bez gotowej sesji (jak Hamlib i TCI).
+    sends_offline: bool,
+    transmitting: bool,
+    entered: Arc<Notify>,
+}
+
+struct ActorBackend(Arc<Mutex<ActorRig>>);
+
+impl ActorBackend {
+    async fn step(&self, name: &'static str, stuck: Stuck) {
+        let (hangs, entered) = {
+            let mut rig = lock(&self.0);
+            rig.log.push((Instant::now(), name));
+            (rig.stuck == stuck, Arc::clone(&rig.entered))
+        };
+        if hangs {
+            entered.notify_one();
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+impl RigBackend for ActorBackend {
+    fn kind(&self) -> CatBackendKind {
+        CatBackendKind::Kenwood
+    }
+    fn capabilities(&self) -> RigCapabilities {
+        RigCapabilities::all()
+    }
+    fn connect(&mut self) -> BoxFuture<'_, Result<(), RigError>> {
+        Box::pin(async move {
+            self.step("connect", Stuck::Connect).await;
+            lock(&self.0).link = true;
+            Ok(())
+        })
+    }
+    fn disconnect(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
+    fn poll(&mut self) -> BoxFuture<'_, Result<RigState, RigError>> {
+        Box::pin(async move {
+            self.step("poll", Stuck::Poll).await;
+            let rig = lock(&self.0);
+            if !rig.link {
+                return Err(RigError::NotConnected);
+            }
+            Ok(RigState {
+                frequency_hz: FIRST_HZ,
+                ptt: rig.transmitting,
+                connected: true,
+                ..Default::default()
+            })
+        })
+    }
+    fn verify_ptt(&mut self) -> BoxFuture<'_, Result<RigState, RigError>> {
+        let rig = lock(&self.0);
+        let state = RigState {
+            ptt: rig.transmitting,
+            ..Default::default()
+        };
+        let result = if rig.link {
+            Ok(state)
+        } else {
+            Err(RigError::NotConnected)
+        };
+        Box::pin(std::future::ready(result))
+    }
+    fn execute<'a>(&'a mut self, command: &'a RigCommand) -> BoxFuture<'a, Result<(), RigError>> {
+        Box::pin(async move {
+            match command {
+                RigCommand::SetPtt(on) => {
+                    let mut rig = lock(&self.0);
+                    if !rig.link && !rig.sends_offline {
+                        rig.log.push((Instant::now(), "refused"));
+                        return Err(RigError::NotConnected);
+                    }
+                    rig.transmitting = *on;
+                    let entry = if *on { "ON" } else { "OFF" };
+                    rig.log.push((Instant::now(), entry));
+                }
+                _ => self.step("command", Stuck::Command).await,
+            }
+            Ok(())
+        })
+    }
+}
+
+async fn actor_station(sends_offline: bool) -> (CatRuntime, RigId, Arc<Mutex<ActorRig>>) {
+    let rig = Arc::new(Mutex::new(ActorRig {
+        log: Vec::new(),
+        stuck: Stuck::Nothing,
+        link: false,
+        sends_offline,
+        transmitting: false,
+        entered: Arc::default(),
+    }));
+    let rig_id = RigId::new("rig-a").unwrap();
+    let (service, mut handle) = RigService::spawn(
+        rig_id.clone(),
+        Box::new(ActorBackend(Arc::clone(&rig))),
+        Duration::from_millis(200),
+    );
+    handle.attach_join_handle(tokio::spawn(service.run()));
+    while handle.snapshot().lifecycle != RigServiceState::Ready {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let mut hub = RigHub::new();
+    hub.register_rig(rig_id.clone(), handle).unwrap();
+    hub.set_active_rx_target(RigTarget::rig_only(rig_id.clone()))
+        .unwrap();
+    let runtime = CatRuntime::with_hub(hub);
+    runtime
+        .request_tx_confirmed(rig_id.clone(), Duration::from_millis(1500))
+        .await
+        .expect("TX on the fake radio");
+    (runtime, rig_id, rig)
+}
+
+/// Zatrzymuje atrapę w `stuck` i czeka, aż program tam wejdzie.
+async fn get_stuck(rig: &Arc<Mutex<ActorRig>>, stuck: Stuck) {
+    let entered = {
+        let mut rig = lock(rig);
+        rig.stuck = stuck;
+        Arc::clone(&rig.entered)
+    };
+    timeout(Duration::from_secs(60), entered.notified())
+        .await
+        .expect("the program reached the stuck step");
+}
+
+fn first_after(rig: &Arc<Mutex<ActorRig>>, from: Instant, entry: &str) -> Option<Duration> {
+    let rig = lock(rig);
+    let (at, _) = rig.log.iter().find(|(at, e)| *at >= from && *e == entry)?;
+    Some(*at - from)
+}
+
+fn lifecycle(runtime: &CatRuntime, rig: &RigId) -> RigServiceState {
+    runtime.snapshot().rigs[rig].lifecycle
+}
+
+#[tokio::test(start_paused = true)]
+async fn v160_ptt_off_interrupts_a_poll_and_the_link_stays_ready() {
+    let (runtime, rig_id, rig) = actor_station(false).await;
+    get_stuck(&rig, Stuck::Poll).await;
+    let asked = Instant::now();
+    let release = runtime.release_tx_confirmed(rig_id.clone(), Duration::from_millis(1500));
+    lock(&rig).stuck = Stuck::Nothing;
+    release.await.expect("confirmed RX");
+    let delay = first_after(&rig, asked, "OFF").expect("OFF");
+    assert!(delay < Duration::from_millis(5), "{delay:?}");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(lifecycle(&runtime, &rig_id), RigServiceState::Ready);
+    assert_eq!(first_after(&rig, asked, "connect"), None, "reconnected");
+    assert!(
+        first_after(&rig, asked, "poll").is_some(),
+        "polling stopped"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn v160_ptt_off_interrupts_waiting_for_another_command() {
+    let (runtime, rig_id, rig) = actor_station(false).await;
+    lock(&rig).stuck = Stuck::Command;
+    runtime.set_frequency(SECOND_HZ);
+    get_stuck(&rig, Stuck::Command).await;
+    let asked = Instant::now();
+    runtime
+        .release_tx_confirmed(rig_id.clone(), Duration::from_millis(1500))
+        .await
+        .expect("confirmed RX");
+    let delay = first_after(&rig, asked, "OFF").expect("OFF");
+    assert!(delay < Duration::from_millis(5), "{delay:?}");
+    assert_eq!(lifecycle(&runtime, &rig_id), RigServiceState::Ready);
+}
+
+/// Sterownik, który umie wysłać OFF bez sesji, robi to od razu, a łączenie zaczyna się od nowa.
+#[tokio::test(start_paused = true)]
+async fn v160_ptt_off_interrupts_reconnecting() {
+    let (runtime, rig_id, rig) = actor_station(true).await;
+    lock(&rig).link = false;
+    get_stuck(&rig, Stuck::Connect).await;
+    let asked = Instant::now();
+    let release = runtime.release_tx_confirmed(rig_id.clone(), Duration::from_millis(1500));
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let delay = first_after(&rig, asked, "OFF").expect("OFF");
+    assert!(delay < Duration::from_millis(5), "{delay:?}");
+    lock(&rig).stuck = Stuck::Nothing;
+    let _ = release.await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(lifecycle(&runtime, &rig_id), RigServiceState::Ready);
+}
+
+/// Bez łącza OFF nie ma jak wyjść: stan jest nieznany, a OFF wychodzi zaraz po połączeniu,
+/// przed pierwszym odczytem. Odczekiwanie zostaje skrócone.
+#[tokio::test(start_paused = true)]
+async fn v160_ptt_off_without_a_link_goes_out_right_after_reconnecting() {
+    let (runtime, rig_id, rig) = actor_station(false).await;
+    lock(&rig).link = false;
+    get_stuck(&rig, Stuck::Connect).await;
+    let asked = Instant::now();
+    let release = runtime.release_tx_confirmed(rig_id.clone(), Duration::from_millis(1500));
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(first_after(&rig, asked, "refused").is_some());
+    assert!(release.await.is_err(), "OFF did not reach the radio");
+    let state = runtime.hub().lock().await.tx_arbiter().state().clone();
+    assert!(matches!(state, TxArbiterState::Unknown { .. }), "{state:?}");
+    assert!(lock(&rig).transmitting);
+
+    let restored = Instant::now();
+    lock(&rig).stuck = Stuck::Nothing;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let off = first_after(&rig, restored, "OFF").expect("owed OFF");
+    let poll = first_after(&rig, restored, "poll").expect("poll");
+    let log: Vec<_> = lock(&rig).log.iter().map(|(_, e)| *e).collect();
+    let last_connect = log.iter().rposition(|e| *e == "connect").unwrap();
+    assert_eq!(log[last_connect + 1], "OFF", "{log:?}");
+    assert!(off <= poll, "{log:?}");
+    assert_eq!(log.iter().filter(|e| **e == "OFF").count(), 1, "{log:?}");
+    assert!(!lock(&rig).transmitting);
+}
+
+/// Odczekiwanie przed następną próbą nie opóźnia OFF.
+#[tokio::test(start_paused = true)]
+async fn v160_ptt_off_during_backoff_shortens_the_wait() {
+    let (runtime, rig_id, rig) = actor_station(false).await;
+    lock(&rig).link = false;
+    while lifecycle(&runtime, &rig_id) != RigServiceState::Degraded {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let asked = Instant::now();
+    let _ = runtime
+        .release_tx_confirmed(rig_id.clone(), Duration::from_millis(1500))
+        .await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let delay = first_after(&rig, asked, "OFF").expect("OFF after a quick reconnect");
+    assert!(delay < Duration::from_millis(5), "{delay:?}");
+    assert!(!lock(&rig).transmitting);
+}

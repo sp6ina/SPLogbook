@@ -255,7 +255,7 @@ impl ElecraftBackend {
 
         let transport = self.transport.as_mut().ok_or(RigError::NotConnected)?;
         transport
-            .write_all(&bytes)
+            .write_command(&bytes)
             .await
             .map_err(|e| e.to_rig_error(CatBackendKind::Elecraft, &endpoint))
     }
@@ -369,7 +369,9 @@ impl ElecraftBackend {
                 match decode_res {
                     Ok(Some((frame, consumed))) => {
                         transport.consume(consumed);
-                        if let Ok(msg) = self.codec.decode_message(&frame, family) {
+                        if let Ok(msg) = self.codec.decode_message(&frame, family)
+                            && !is_late_reply(transport, &msg)
+                        {
                             messages.push(msg);
                         }
                     }
@@ -391,7 +393,9 @@ impl ElecraftBackend {
                             self.codec.decode_frame(transport.buffer())
                         {
                             transport.consume(consumed);
-                            if let Ok(msg) = self.codec.decode_message(&frame, family) {
+                            if let Ok(msg) = self.codec.decode_message(&frame, family)
+                                && !is_late_reply(transport, &msg)
+                            {
                                 messages.push(msg);
                             }
                         }
@@ -426,11 +430,28 @@ impl ElecraftBackend {
         let endpoint = self.endpoint_name();
         let family = self.profile.family;
 
-        self.send_command_raw(cmd).await?;
+        let encoded = self.codec.encode_command(cmd);
+        self.transport
+            .as_mut()
+            .ok_or(RigError::NotConnected)?
+            .write_question(expected_prefix, &encoded)
+            .await
+            .map_err(|e| e.to_rig_error(CatBackendKind::Elecraft, &endpoint))?;
 
         let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+        // Po pominięciu spóźnionej odpowiedzi wolno zapytać jeszcze raz, ale tylko o odczyt.
+        let is_read = cmd.trim_end_matches(';') == expected_prefix;
 
         loop {
+            if let Some(transport) = self.transport.as_mut()
+                && transport.replies.take_repeat()
+                && is_read
+            {
+                transport
+                    .write_all(&encoded)
+                    .await
+                    .map_err(|e| e.to_rig_error(CatBackendKind::Elecraft, &endpoint))?;
+            }
             // Sprawdź, czy w buforze znajduje się już gotowa ramka
             let maybe_frame = {
                 let transport = self.transport.as_mut().ok_or(RigError::NotConnected)?;
@@ -449,6 +470,13 @@ impl ElecraftBackend {
 
             if let Some(frame) = maybe_frame {
                 if frame.is_error() {
+                    let late = self
+                        .transport
+                        .as_mut()
+                        .is_some_and(|transport| transport.replies.refusal_is_late());
+                    if late {
+                        continue;
+                    }
                     return Err(RigError::Rejected { code: -1 });
                 }
 
@@ -459,6 +487,13 @@ impl ElecraftBackend {
                             detail: format!("Elecraft parse error on {endpoint}: {e}"),
                         })?;
 
+                if self
+                    .transport
+                    .as_mut()
+                    .is_some_and(|transport| is_late_reply(transport, &msg))
+                {
+                    continue;
+                }
                 self.apply_message_to_state(&msg);
 
                 if msg.matches_query_prefix(expected_prefix) {
@@ -477,10 +512,14 @@ impl ElecraftBackend {
             }
 
             let transport = self.transport.as_mut().ok_or(RigError::NotConnected)?;
-            transport
-                .read_chunk()
-                .await
-                .map_err(|e| e.to_rig_error(CatBackendKind::Elecraft, &endpoint))?;
+            let until = transport
+                .replies
+                .repeat_at()
+                .map_or(deadline, |at| at.min(deadline));
+            // Upływ czasu rozstrzyga następna iteracja: powtórka odczytu albo koniec czekania.
+            if let Ok(read) = tokio::time::timeout_at(until, transport.read_chunk()).await {
+                read.map_err(|e| e.to_rig_error(CatBackendKind::Elecraft, &endpoint))?;
+            }
         }
     }
 
@@ -751,9 +790,9 @@ impl RigBackend for ElecraftBackend {
                     if *ptt {
                         // Krytyczny rygor PTT: SetPtt(true) NIE JEST PONAWIANE w razie błędu/timeoutu
                         let cmd = ElecraftCat::set_ptt(true);
+                        // Przed zapisem: radio mogło przyjąć TX także wtedy, gdy zapis przerwano.
+                        self.ptt_commanded = self.transport.is_some();
                         self.send_command_raw(cmd).await?;
-                        // Radio mogło przyjąć TX nawet jeśli odpowiedź zaginie.
-                        self.ptt_commanded = true;
                         // Wymóg potwierdzenia sprzętowego (CAT-006): zapytanie TQ;
                         let reply = self.query_and_await_response("TQ;", "TQ").await;
                         if let Ok(ElecraftMessage::TransmitStatus(true)) = reply {
@@ -894,7 +933,7 @@ impl RigBackend for ElecraftBackend {
                     let bytes = self.codec.encode_command(rx_cmd);
                     let _ = tokio::time::timeout(
                         Duration::from_millis(200),
-                        transport.write_all(&bytes),
+                        transport.write_command(&bytes),
                     )
                     .await;
                     self.confirmed_ptt = false;
@@ -907,7 +946,7 @@ impl RigBackend for ElecraftBackend {
                     let bytes = self.codec.encode_command(&ai_off_cmd);
                     let _ = tokio::time::timeout(
                         Duration::from_millis(200),
-                        transport.write_all(&bytes),
+                        transport.write_command(&bytes),
                     )
                     .await;
                     self.ai_active = false;
@@ -920,6 +959,23 @@ impl RigBackend for ElecraftBackend {
             self.ptt_commanded = false;
             self.subreceiver_detected = None;
             self.state.connected = false;
+        })
+    }
+
+    /// Samo PTT: `TQX;` na K4 (bez podtrzymania 300 ms), `TQ;` na pozostałych.
+    fn verify_ptt(&mut self) -> BoxFuture<'_, Result<RigState, RigError>> {
+        Box::pin(async move {
+            if !self.session_active || self.transport.is_none() {
+                return Err(RigError::NotConnected);
+            }
+            self.ptt_read_in_poll = false;
+            let (query, prefix) = if self.profile.family == ElecraftProtocolFamily::K4 {
+                ("TQX;", "TQX")
+            } else {
+                ("TQ;", "TQ")
+            };
+            self.query_and_await_response(query, prefix).await?;
+            Ok(self.state.clone())
         })
     }
 
@@ -944,6 +1000,16 @@ impl RigBackend for ElecraftBackend {
             })
         })
     }
+}
+
+/// Czy komunikat odpowiada na pytanie, na które nikt już nie czeka.
+fn is_late_reply(
+    transport: &mut AsyncFramedTransport<Box<dyn AsyncReaderWriter>>,
+    message: &ElecraftMessage,
+) -> bool {
+    transport
+        .replies
+        .is_late(|prefix| message.matches_query_prefix(prefix))
 }
 
 #[cfg(test)]

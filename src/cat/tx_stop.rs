@@ -210,11 +210,11 @@ impl TxStopLine {
             .await;
     }
 
-    /// Czeka na żądanie, które przerywa trwające `command`: OFF przerywa ON i tekst CW,
-    /// a `StopCw` tylko tekst CW (nie kończy nadawania włączonego przez PTT).
+    /// Czeka na żądanie, które przerywa trwające `command`: OFF przerywa każde polecenie,
+    /// a `StopCw` każde poza ON (nie kończy nadawania włączonego przez PTT).
     pub(crate) async fn interrupts(&self, command: &RigCommand) {
-        let text = matches!(command, RigCommand::SendCw(_));
-        self.wait_for(|state| state.off.is_waiting() || (text && state.stop_cw.is_waiting()))
+        let keys_ptt = matches!(command, RigCommand::SetPtt(true));
+        self.wait_for(|state| state.off.is_waiting() || (!keys_ptt && state.stop_cw.is_waiting()))
             .await;
     }
 

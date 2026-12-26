@@ -816,7 +816,8 @@ impl TciBackend {
         self.ptt_frame_seen = false;
 
         let url = format!("ws://{}:{}", self.host, self.port);
-        let connect_fut = tokio_tungstenite::connect_async(&url);
+        // Bez łączenia małych pakietów (`true`): OFF nie czeka na potwierdzenie poprzedniej ramki.
+        let connect_fut = tokio_tungstenite::connect_async_with_config(&url, None, true);
         let (mut stream, _) = match tokio::time::timeout(self.connect_timeout, connect_fut).await {
             Ok(Ok(pair)) => pair,
             Ok(Err(e)) => {
@@ -1094,8 +1095,14 @@ impl TciBackend {
                 self.apply_message(&msg);
             }
         }
+        // PTT OFF nie czeka na ramki, których jeszcze nie ma: zdejmuje tylko już odebrane.
+        let settle = if target {
+            Duration::from_millis(5)
+        } else {
+            Duration::ZERO
+        };
         for _ in 0..MAX_FRAMES_PER_CYCLE {
-            match self.next_frame(Duration::from_millis(5)).await? {
+            match self.next_frame(settle).await? {
                 None => break,
                 Some(Message::Text(text)) => {
                     for msg in TciCodec::decode_frame(&text).unwrap_or_default() {
@@ -1126,6 +1133,7 @@ impl TciBackend {
         self.send_frame(frame, "execute_set_ptt_send").await?;
 
         let deadline = tokio::time::Instant::now() + self.send_timeout;
+        let mut still_transmitting = false;
         loop {
             let time_left = deadline.saturating_duration_since(tokio::time::Instant::now());
             if time_left.is_zero() {
@@ -1145,7 +1153,7 @@ impl TciBackend {
                             && receiver == self.trx
                         {
                             answer = Some(transmitting);
-                            if transmitting != target {
+                            if target && !transmitting {
                                 break;
                             }
                         } else {
@@ -1157,6 +1165,11 @@ impl TciBackend {
                     };
                     self.state.ptt = transmitting;
                     self.ptt_frame_seen = true;
+                    if transmitting && !target {
+                        // Spóźnione potwierdzenie wcześniejszego ON: czekamy na odpowiedź na OFF.
+                        still_transmitting = true;
+                        continue;
+                    }
                     if transmitting != target {
                         return Err(RigError::Protocol {
                             detail: format!("TCI server rejected PTT transition to {target}"),
@@ -1186,6 +1199,11 @@ impl TciBackend {
         if target {
             self.send_release_frame().await;
             self.discard_late_tx = true;
+        }
+        if still_transmitting {
+            return Err(RigError::Protocol {
+                detail: "TCI server rejected PTT transition to false".to_string(),
+            });
         }
         Err(RigError::Timeout {
             endpoint: self.endpoint.clone(),

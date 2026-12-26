@@ -204,15 +204,6 @@ impl IcomCiVBackend {
         );
         let encoded_tx = tx_frame.encode();
 
-        {
-            let transport = self.transport.as_mut().ok_or(RigError::NotConnected)?;
-            transport
-                .write_all(&encoded_tx)
-                .await
-                .map_err(|e| e.to_rig_error(CatBackendKind::IcomCiV, &self.config.port_name))?;
-        }
-
-        let deadline = tokio::time::Instant::now() + timeout;
         // Odczyt (np. `14 0A` bez danych) czeka na ramkę z danymi, a nie na samo ACK.
         let is_data_query = match cmd {
             command::READ_FREQUENCY | command::READ_MODE | command::READ_METER => true,
@@ -220,7 +211,31 @@ impl IcomCiVBackend {
             _ => false,
         };
 
+        {
+            let transport = self.transport.as_mut().ok_or(RigError::NotConnected)?;
+            let key = if is_data_query {
+                reading_key(cmd, sub)
+            } else {
+                "ACK".to_string()
+            };
+            transport
+                .write_question(&key, &encoded_tx)
+                .await
+                .map_err(|e| e.to_rig_error(CatBackendKind::IcomCiV, &self.config.port_name))?;
+        }
+
+        let deadline = tokio::time::Instant::now() + timeout;
+
         loop {
+            if let Some(transport) = self.transport.as_mut()
+                && transport.replies.take_repeat()
+                && is_data_query
+            {
+                transport
+                    .write_all(&encoded_tx)
+                    .await
+                    .map_err(|e| e.to_rig_error(CatBackendKind::IcomCiV, &self.config.port_name))?;
+            }
             // Sprawdź czy w buforze jest gotowa ramka
             let maybe_frame = {
                 let transport = self.transport.as_mut().ok_or(RigError::NotConnected)?;
@@ -259,6 +274,16 @@ impl IcomCiVBackend {
                         continue;
                     }
 
+                    // 4b. Spóźniona odpowiedź na przerwany odczyt nie dotyczy tego polecenia.
+                    if !frame.is_ack()
+                        && self.transport.as_mut().is_some_and(|transport| {
+                            let key = reading_key(frame.command, frame.subcommand);
+                            transport.replies.is_late(|prefix| prefix == key)
+                        })
+                    {
+                        continue;
+                    }
+
                     // 5. Dopasowanie odpowiedzi:
                     if is_data_query {
                         // W przypadku zapytania o dane (np. częstotliwość, tryb, S-meter),
@@ -284,8 +309,15 @@ impl IcomCiVBackend {
                     }
 
                     let transport = self.transport.as_mut().ok_or(RigError::NotConnected)?;
-                    match tokio::time::timeout(remaining, transport.read_chunk()).await {
+                    let repeat_at = transport.replies.repeat_at();
+                    let wait_for = repeat_at.map_or(remaining, |at| {
+                        remaining.min(at.saturating_duration_since(tokio::time::Instant::now()))
+                    });
+                    match tokio::time::timeout(wait_for, transport.read_chunk()).await {
                         Ok(Ok(_)) => {}
+                        Err(_) if repeat_at.is_some() => {
+                            // Następna iteracja powtórzy odczyt albo skończy limitem czasu.
+                        }
                         Ok(Err(e)) => {
                             return Err(
                                 e.to_rig_error(CatBackendKind::IcomCiV, &self.config.port_name)
@@ -442,7 +474,7 @@ impl IcomCiVBackend {
         if let Some(transport) = self.transport.as_mut() {
             let _ = tokio::time::timeout(
                 Duration::from_millis(300),
-                transport.write_all(&frame.encode()),
+                transport.write_command(&frame.encode()),
             )
             .await;
         }
@@ -536,6 +568,15 @@ impl RigBackend for IcomCiVBackend {
                 let _ = self.poll_ptt().await;
             }
 
+            Ok(self.state.clone())
+        })
+    }
+
+    /// Samo PTT (`1C 00`).
+    fn verify_ptt(&mut self) -> BoxFuture<'_, Result<RigState, RigError>> {
+        Box::pin(async move {
+            self.ptt_read_in_poll = false;
+            self.poll_ptt().await?;
             Ok(self.state.clone())
         })
     }
@@ -919,7 +960,7 @@ impl RigBackend for IcomCiVBackend {
                         Some(subcommand::PTT_CTRL),
                         vec![0x00],
                     );
-                    let _ = transport.write_all(&rx_frame.encode()).await;
+                    let _ = transport.write_command(&rx_frame.encode()).await;
                     self.state.ptt = false;
                     self.ptt_commanded = false;
                 }
@@ -965,6 +1006,11 @@ impl RigBackend for IcomCiVBackend {
     fn drain_native_events(&mut self) -> Vec<crate::cat::native::NativeRigEvent> {
         self.drain_events()
     }
+}
+
+/// Klucz odczytu w rachunku odpowiedzi: polecenie i podpolecenie ramki z danymi.
+fn reading_key(cmd: u8, sub: Option<u8>) -> String {
+    format!("{cmd:02X}/{:02X}", sub.unwrap_or(0))
 }
 
 #[cfg(test)]

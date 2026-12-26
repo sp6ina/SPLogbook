@@ -176,9 +176,112 @@ impl TransportError {
     }
 }
 
+/// Tyle czekamy na odpowiedź, na którą nikt już nie czeka. Później uznajemy ją za straconą.
+const LATE_REPLY_LIFETIME: Duration = Duration::from_secs(2);
+/// Tyle czekamy na własną odpowiedź po pominięciu spóźnionej, zanim zapytamy jeszcze raz.
+const REPEAT_QUERY_AFTER: Duration = Duration::from_millis(300);
+
+/// Rachunek odpowiedzi w protokołach bez numerów poleceń (`v1.6.0` 5A, `3.1`).
+///
+/// Radio odpowiada po kolei. Pytanie przerwane przez `PTT OFF` (albo po limicie czasu) zostaje
+/// tu jako porzucone, więc jego spóźniona odpowiedź nie jest brana za odpowiedź na następne
+/// pytanie o to samo. Zgubiona odpowiedź nie przesuwa rachunku na zawsze: porzucone pytanie
+/// wygasa po [`LATE_REPLY_LIFETIME`], a odpowiedź na nowsze pytanie kasuje wszystkie starsze.
+#[derive(Debug, Default)]
+pub struct ReplyLedger {
+    /// Pytanie, na które właśnie czekamy.
+    open: Option<String>,
+    abandoned: Vec<(String, tokio::time::Instant)>,
+    /// Kiedy zapytać jeszcze raz: własną odpowiedź mogliśmy wziąć za spóźnioną.
+    repeat_at: Option<tokio::time::Instant>,
+}
+
+impl ReplyLedger {
+    /// Zaczyna pytanie, na które odpowiedź ma przedrostek `prefix`. Poprzednie bez odpowiedzi
+    /// zostaje porzucone.
+    fn ask(&mut self, prefix: &str) {
+        self.abandon();
+        self.open = Some(prefix.to_string());
+    }
+
+    /// Nikt już nie czeka na odpowiedź na bieżące pytanie: następna ramka to polecenie.
+    fn abandon(&mut self) {
+        if let Some(previous) = self.open.take() {
+            let until = tokio::time::Instant::now() + LATE_REPLY_LIFETIME;
+            self.abandoned.push((previous, until));
+        }
+        self.repeat_at = None;
+    }
+
+    /// Rozlicza odebraną ramkę. `true`: to odpowiedź na porzucone pytanie, trzeba ją pominąć.
+    /// `answers` mówi, czy ramka odpowiada na pytanie o podanym przedrostku.
+    pub fn is_late(&mut self, answers: impl Fn(&str) -> bool) -> bool {
+        let now = tokio::time::Instant::now();
+        self.abandoned.retain(|(_, until)| *until > now);
+        if let Some(index) = self
+            .abandoned
+            .iter()
+            .position(|(prefix, _)| answers(prefix))
+        {
+            self.abandoned.drain(..=index);
+            if self.open.as_deref().is_some_and(&answers) {
+                self.repeat_at = Some(now + REPEAT_QUERY_AFTER);
+            }
+            return true;
+        }
+        if self.open.as_deref().is_some_and(&answers) {
+            self.abandoned.clear();
+            self.open = None;
+            self.repeat_at = None;
+        }
+        false
+    }
+
+    /// Radio odmówiło (`?;`): odpowiedź na najstarsze pytanie bez odpowiedzi. `true`, gdy
+    /// dotyczyła pytania porzuconego.
+    pub fn refusal_is_late(&mut self) -> bool {
+        let now = tokio::time::Instant::now();
+        self.abandoned.retain(|(_, until)| *until > now);
+        if self.abandoned.is_empty() {
+            self.open = None;
+            return false;
+        }
+        self.abandoned.remove(0);
+        if self.open.is_some() {
+            self.repeat_at = Some(now + REPEAT_QUERY_AFTER);
+        }
+        true
+    }
+
+    /// Chwila, w której trzeba powtórzyć odczyt; `None`, gdy nie trzeba.
+    pub fn repeat_at(&self) -> Option<tokio::time::Instant> {
+        self.repeat_at
+    }
+
+    /// Czy właśnie trzeba powtórzyć odczyt (najwyżej raz po każdej pominiętej odpowiedzi).
+    pub fn take_repeat(&mut self) -> bool {
+        let due = self
+            .repeat_at
+            .is_some_and(|at| at <= tokio::time::Instant::now());
+        if due {
+            self.repeat_at = None;
+        }
+        due
+    }
+}
+
 /// Asynchroniczny transport ramkowy buforujący dane ze strumienia we/wy.
 pub struct AsyncFramedTransport<IO> {
     stream: IO,
+    /// Reszta ramki, której zapis przerwano: następny zapis zaczyna się od niej, więc na łączu
+    /// nigdy nie ma sklejonych ani uciętych poleceń (`v1.6.0` 5A, `3.1`).
+    unsent: Vec<u8>,
+    /// Czy choć jeden bajt z `unsent` już wyszedł. Ramka, której nie zaczęto wysyłać, przepada.
+    unsent_started: bool,
+    /// Czy `unsent` to nowe pytanie: gdy przepadnie, nie będzie na nie odpowiedzi.
+    unsent_is_question: bool,
+    /// Pytania bez odpowiedzi w protokołach tekstowych.
+    pub replies: ReplyLedger,
     buffer: Vec<u8>,
     max_buffer_size: usize,
     read_timeout: Duration,
@@ -201,6 +304,10 @@ where
     ) -> Self {
         Self {
             stream,
+            unsent: Vec::new(),
+            unsent_started: false,
+            unsent_is_question: false,
+            replies: ReplyLedger::default(),
             buffer: Vec::with_capacity(1024.min(max_buffer_size)),
             max_buffer_size,
             read_timeout,
@@ -247,7 +354,40 @@ where
         self.buffer.clear();
     }
 
+    /// Wysyła pytanie, na które odpowiedź ma przedrostek `prefix`.
+    pub async fn write_question(
+        &mut self,
+        prefix: &str,
+        data: &[u8],
+    ) -> Result<(), TransportError> {
+        self.drop_unstarted_frame();
+        self.replies.ask(prefix);
+        self.unsent_is_question = self.unsent.is_empty();
+        self.write_all(data).await
+    }
+
+    /// Wysyła polecenie, na które nie ma odpowiedzi o znanym przedrostku. Odpowiedź na
+    /// poprzednie pytanie, jeżeli jeszcze przyjdzie, jest spóźniona.
+    pub async fn write_command(&mut self, data: &[u8]) -> Result<(), TransportError> {
+        self.drop_unstarted_frame();
+        self.replies.abandon();
+        self.write_all(data).await
+    }
+
+    fn drop_unstarted_frame(&mut self) {
+        if !self.unsent_started && !self.unsent.is_empty() {
+            self.unsent.clear();
+            if self.unsent_is_question {
+                self.replies.open = None;
+            }
+        }
+        self.unsent_is_question = false;
+    }
+
     /// Asynchronicznie zapisuje całość bufora danych z limitem czasu.
+    ///
+    /// Bezpieczne do przerwania: zaczęta ramka zostanie dokończona przed następną, a ramka,
+    /// z której nie wyszedł ani jeden bajt, nie zostanie wysłana wcale.
     pub async fn write_all(&mut self, data: &[u8]) -> Result<(), TransportError> {
         if let Some(tap) = &self.frame_tap {
             tap.record(FrameDirection::Tx, data);
@@ -273,8 +413,13 @@ where
             return Err(TransportError::Closed);
         }
 
-        let write_future = self.stream.write_all(data);
-        match tokio::time::timeout(self.write_timeout, write_future).await {
+        if !self.unsent_started {
+            let question = self.unsent_is_question && self.unsent.is_empty();
+            self.drop_unstarted_frame();
+            self.unsent_is_question = question;
+        }
+        self.unsent.extend_from_slice(data);
+        match tokio::time::timeout(self.write_timeout, self.write_unsent()).await {
             Ok(Ok(())) => {
                 let flush_future = self.stream.flush();
                 match tokio::time::timeout(self.write_timeout, flush_future).await {
@@ -290,6 +435,19 @@ where
             }),
             Err(_) => Err(TransportError::Timeout { operation: "write" }),
         }
+    }
+
+    /// Wysyła [`Self::unsent`]. Postęp jest zapisywany po każdym kawałku.
+    async fn write_unsent(&mut self) -> std::io::Result<()> {
+        while !self.unsent.is_empty() {
+            let written = self.stream.write(&self.unsent).await?;
+            if written == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            self.unsent.drain(..written);
+            self.unsent_started = !self.unsent.is_empty();
+        }
+        Ok(())
     }
 
     /// Asynchronicznie odczytuje kolejny fragment danych ze strumienia do bufora.

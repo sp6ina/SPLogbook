@@ -94,6 +94,9 @@ pub struct FlexRadioConnection {
     version: Option<String>,
     client_handle: Option<String>,
     early_messages: Vec<FlexInboundMessage>,
+    /// Niewysłana reszta linii przerwanej w połowie zapisu.
+    unsent: Vec<u8>,
+    unsent_started: bool,
     /// Rejestracja ramek CAT (diagnostyka `v1.5.0` #9).
     frame_tap: Option<FrameTap>,
 }
@@ -130,6 +133,8 @@ impl FlexRadioConnection {
             version: None,
             client_handle: None,
             early_messages: Vec::new(),
+            unsent: Vec::new(),
+            unsent_started: false,
             frame_tap: None,
         })
     }
@@ -287,8 +292,14 @@ impl FlexRadioConnection {
             tap.record_lines(FrameDirection::Tx, bytes);
         }
 
-        let write_fut = self.stream.write_all(bytes);
-        match tokio::time::timeout(self.config.write_timeout, write_fut).await {
+        // Linia przerwana w połowie zostaje dokończona przed następną; linia, której nie
+        // zaczęto wysyłać, przepada.
+        if !std::mem::take(&mut self.unsent_started) {
+            self.unsent.clear();
+        }
+        self.unsent_started = !self.unsent.is_empty();
+        self.unsent.extend_from_slice(bytes);
+        match tokio::time::timeout(self.config.write_timeout, self.write_unsent()).await {
             Ok(Ok(())) => {
                 let _ = self.stream.flush().await;
                 Ok(())
@@ -303,16 +314,30 @@ impl FlexRadioConnection {
         }
     }
 
+    async fn write_unsent(&mut self) -> std::io::Result<()> {
+        while !self.unsent.is_empty() {
+            let written = self.stream.write(&self.unsent).await?;
+            if written == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            self.unsent.drain(..written);
+            self.unsent_started = !self.unsent.is_empty();
+        }
+        Ok(())
+    }
+
     /// Odczytuje dostępne komunikaty ze strumienia TCP (nie blokuje w nieskończoność).
+    /// Bezpieczne do przerwania: zdekodowane komunikaty czekają w `early_messages`.
     /// Zwraca również komunikaty przechowane podczas handshake (`early_messages`).
     pub async fn read_messages(&mut self) -> Result<Vec<FlexInboundMessage>, FlexProtocolError> {
-        let mut messages = std::mem::take(&mut self.early_messages);
         let buffered = self.codec.decode_stream(&mut self.read_buffer)?;
-        messages.extend(buffered);
+        self.early_messages.extend(buffered);
 
         let mut temp = [0u8; 4096];
         let read_fut = self.stream.read(&mut temp);
-        match tokio::time::timeout(self.config.read_timeout, read_fut).await {
+        let read = tokio::time::timeout(self.config.read_timeout, read_fut).await;
+        let mut messages = std::mem::take(&mut self.early_messages);
+        match read {
             Ok(Ok(0)) => {
                 self.handshake_state = HandshakeState::Closing;
                 if !messages.is_empty() {

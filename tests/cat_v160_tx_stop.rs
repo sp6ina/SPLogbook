@@ -256,17 +256,14 @@ async fn v160_expired_deadline_does_not_drop_ptt_off() {
         ),
         async {
             wait_for(&shared, "SetFrequency(7000000)").await;
-            let off = handle
+            handle
                 .execute(
                     RigCommandId::new(2),
                     target.clone(),
                     RigCommand::SetPtt(false),
-                    Instant::now() + Duration::from_nanos(1),
+                    Instant::now(),
                 )
-                .await;
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            behaviour.gate.add_permits(1);
-            off
+                .await
         }
     );
     assert_eq!(off, Err(RigServiceError::DeadlineExceeded));
@@ -304,8 +301,6 @@ async fn v160_full_command_queue_does_not_block_ptt_off() {
     );
 
     let off = send(100, RigCommand::SetPtt(false));
-    tokio::time::sleep(Duration::from_millis(1)).await;
-    behaviour.gate.add_permits(1);
     assert_eq!(off.await.unwrap(), Ok(()));
     let log = commands(&shared);
     assert_eq!(
@@ -624,20 +619,8 @@ async fn random_run(seed: u64) {
         }
     }
 
-    // Ostatnie OFF: łącze działa, a wszystkie wcześniejsze ON mogą jeszcze czekać.
-    for (rig, ..) in &rigs {
-        loop {
-            let ready = runtime
-                .snapshot()
-                .rigs
-                .get(rig)
-                .is_some_and(|snapshot| snapshot.lifecycle == RigServiceState::Ready);
-            if ready && rigs.iter().all(|(.., lost)| !lost.load(Ordering::SeqCst)) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
+    // Ostatnie OFF także bez łącza, w trakcie łączenia i odczekiwania: wtedy wychodzi zaraz
+    // po połączeniu, a stan do decyzji operatora pozostaje nieznany.
     let limit = Duration::from_secs(20);
     let last: Vec<_> = rigs
         .iter()
@@ -647,6 +630,17 @@ async fn random_run(seed: u64) {
     for release in last {
         // Radio, które nie nadawało, odmawia zwolnienia; liczy się stan nadajnika.
         let _ = release.await;
+    }
+    let deadline = Instant::now() + Duration::from_secs(300);
+    while rigs
+        .iter()
+        .any(|(rig, ..)| runtime.snapshot().rigs[rig].lifecycle != RigServiceState::Ready)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "seed {seed}: the link never came back"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
     tokio::time::sleep(Duration::from_secs(5)).await;
 
@@ -660,10 +654,10 @@ async fn random_run(seed: u64) {
             "seed {seed}: {log:?}"
         );
     }
-    assert_eq!(
-        arbiter_state(&runtime).await,
-        TxArbiterState::Idle,
-        "seed {seed}"
+    let state = arbiter_state(&runtime).await;
+    assert!(
+        matches!(state, TxArbiterState::Idle | TxArbiterState::Unknown { .. }),
+        "seed {seed}: {state:?}"
     );
     runtime.shutdown(Duration::from_secs(1)).await.unwrap();
 }

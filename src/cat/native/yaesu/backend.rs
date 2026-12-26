@@ -261,7 +261,7 @@ impl YaesuBackend {
                 match self.codec.decode_frame(transport.buffer()) {
                     Ok(Some((frame, consumed))) => {
                         transport.consume(consumed);
-                        if !frame.command.is_empty() {
+                        if !is_late_reply(transport, &frame) && !frame.command.is_empty() {
                             frames.push(frame);
                         }
                     }
@@ -284,7 +284,7 @@ impl YaesuBackend {
                             self.codec.decode_frame(transport.buffer())
                         {
                             transport.consume(consumed);
-                            if !frame.command.is_empty() {
+                            if !is_late_reply(transport, &frame) && !frame.command.is_empty() {
                                 frames.push(frame);
                             }
                         }
@@ -332,7 +332,7 @@ impl YaesuBackend {
         };
 
         transport
-            .write_all(&encoded)
+            .write_question(expected_cmd, &encoded)
             .await
             .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
 
@@ -340,6 +340,13 @@ impl YaesuBackend {
         let timeout_duration = Duration::from_millis(1500);
 
         loop {
+            // Wszystkie wywołania to odczyty, więc po pominięciu spóźnionej odpowiedzi wolno
+            // zapytać jeszcze raz.
+            if let Some(transport) = self.transport.as_mut()
+                && transport.replies.take_repeat()
+            {
+                let _ = transport.write_all(&encoded).await;
+            }
             if start.elapsed() >= timeout_duration {
                 return Err(RigError::Timeout {
                     endpoint,
@@ -359,14 +366,12 @@ impl YaesuBackend {
                 match self.codec.decode_frame(transport.buffer()) {
                     Ok(Some((frame, consumed))) => {
                         transport.consume(consumed);
-                        if frame.is_error() {
+                        if is_late_reply(transport, &frame) {
+                            // Odpowiedź na pytanie, na które nikt już nie czeka.
+                        } else if frame.is_error() {
                             has_error = Some(frame.raw.clone());
                         } else if !frame.command.is_empty() {
-                            if frame.command == expected_cmd
-                                || frame.command.starts_with(expected_cmd)
-                                || (expected_cmd == "MD0" && frame.command.starts_with("MD"))
-                                || (expected_cmd == "SM0" && frame.command.starts_with("SM"))
-                            {
+                            if answers_query(&frame, expected_cmd) {
                                 matched_frame = Some(frame.clone());
                             }
                             frames_to_apply.push(frame);
@@ -374,9 +379,16 @@ impl YaesuBackend {
                     }
                     Ok(None) => {
                         let remaining = timeout_duration.saturating_sub(start.elapsed());
+                        let repeat_at = transport.replies.repeat_at();
+                        let wait_for = repeat_at.map_or(remaining, |at| {
+                            remaining.min(at.saturating_duration_since(tokio::time::Instant::now()))
+                        });
                         let read_fut = transport.read_chunk();
-                        match tokio::time::timeout(remaining, read_fut).await {
+                        match tokio::time::timeout(wait_for, read_fut).await {
                             Ok(Ok(_)) => {}
+                            Err(_) if repeat_at.is_some() => {
+                                // Następna iteracja powtórzy odczyt albo skończy limitem czasu.
+                            }
                             Ok(Err(e)) => {
                                 return Err(e.to_rig_error(CatBackendKind::Yaesu, &endpoint));
                             }
@@ -478,7 +490,7 @@ impl RigBackend for YaesuBackend {
                 let ai_cmd = YaesuCat::set_ai(true);
                 let encoded = self.codec.encode_command(ai_cmd);
                 let write_res = if let Some(transport) = self.transport.as_mut() {
-                    transport.write_all(&encoded).await
+                    transport.write_command(&encoded).await
                 } else {
                     Err(crate::cat::native::transport::TransportError::Closed)
                 };
@@ -600,7 +612,7 @@ impl RigBackend for YaesuBackend {
                             })?;
                     let encoded = self.codec.encode_command(&cmd);
                     transport
-                        .write_all(&encoded)
+                        .write_command(&encoded)
                         .await
                         .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
                     self.state.frequency_hz = *hz;
@@ -620,7 +632,7 @@ impl RigBackend for YaesuBackend {
                     };
                     let encoded = self.codec.encode_command(&cmd);
                     transport
-                        .write_all(&encoded)
+                        .write_command(&encoded)
                         .await
                         .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
                     self.state.mode.clone_from(mode);
@@ -639,11 +651,11 @@ impl RigBackend for YaesuBackend {
                         return Err(RigError::NotConnected);
                     };
 
-                    if let Err(e) = transport.write_all(&encoded).await {
+                    // Przed zapisem: radio mogło przyjąć TX1 także wtedy, gdy zapis przerwano.
+                    self.ptt_commanded = true;
+                    if let Err(e) = transport.write_command(&encoded).await {
                         return Err(e.to_rig_error(CatBackendKind::Yaesu, &endpoint));
                     }
-                    // Radio mogło przyjąć TX1 nawet jeśli odpowiedź zaginie.
-                    self.ptt_commanded = true;
 
                     // Wymóg potwierdzenia sprzętowego (CAT-006): odpytanie TX; o rzeczywisty stan
                     let roundtrip = self.roundtrip_command(YaesuCat::read_ptt(), "TX").await;
@@ -659,7 +671,7 @@ impl RigBackend for YaesuBackend {
                             if let Some(transport) = self.transport.as_mut() {
                                 let _ = tokio::time::timeout(
                                     Duration::from_millis(300),
-                                    transport.write_all(&off),
+                                    transport.write_command(&off),
                                 )
                                 .await;
                             }
@@ -685,7 +697,7 @@ impl RigBackend for YaesuBackend {
                         if let Some(transport) = self.transport.as_mut() {
                             let _ = tokio::time::timeout(
                                 Duration::from_millis(300),
-                                transport.write_all(&off),
+                                transport.write_command(&off),
                             )
                             .await;
                         }
@@ -705,7 +717,7 @@ impl RigBackend for YaesuBackend {
                         return Err(RigError::NotConnected);
                     };
 
-                    if let Err(e) = transport.write_all(&encoded).await {
+                    if let Err(e) = transport.write_command(&encoded).await {
                         return Err(e.to_rig_error(CatBackendKind::Yaesu, &endpoint));
                     }
 
@@ -738,7 +750,7 @@ impl RigBackend for YaesuBackend {
                     };
                     let encoded = self.codec.encode_command(cmd);
                     transport
-                        .write_all(&encoded)
+                        .write_command(&encoded)
                         .await
                         .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
                     self.state.split_enabled = *enabled;
@@ -759,7 +771,7 @@ impl RigBackend for YaesuBackend {
                         })?;
                     let encoded = self.codec.encode_command(&cmd);
                     transport
-                        .write_all(&encoded)
+                        .write_command(&encoded)
                         .await
                         .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
                     // Odmowa radia (`?;`) nie może być zgłoszona jako sukces.
@@ -779,7 +791,7 @@ impl RigBackend for YaesuBackend {
                     let cmd = if is_b { "VS1;" } else { "VS0;" };
                     let encoded = self.codec.encode_command(cmd);
                     transport
-                        .write_all(&encoded)
+                        .write_command(&encoded)
                         .await
                         .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
                     // Odmowa radia (`?;`) nie może być zgłoszona jako sukces.
@@ -794,13 +806,13 @@ impl RigBackend for YaesuBackend {
                     let cmd = if *hz == 0 { "RT0;" } else { "RT1;" };
                     let encoded = self.codec.encode_command(cmd);
                     transport
-                        .write_all(&encoded)
+                        .write_command(&encoded)
                         .await
                         .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
                     for off_cmd in YaesuCat::set_clarifier_offset_cmds(*hz) {
                         let enc_off = self.codec.encode_command(&off_cmd);
                         transport
-                            .write_all(&enc_off)
+                            .write_command(&enc_off)
                             .await
                             .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
                     }
@@ -815,13 +827,13 @@ impl RigBackend for YaesuBackend {
                     let cmd = if *hz == 0 { "XT0;" } else { "XT1;" };
                     let encoded = self.codec.encode_command(cmd);
                     transport
-                        .write_all(&encoded)
+                        .write_command(&encoded)
                         .await
                         .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
                     for off_cmd in YaesuCat::set_clarifier_offset_cmds(*hz) {
                         let enc_off = self.codec.encode_command(&off_cmd);
                         transport
-                            .write_all(&enc_off)
+                            .write_command(&enc_off)
                             .await
                             .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
                     }
@@ -844,7 +856,7 @@ impl RigBackend for YaesuBackend {
                     let cmd = format!("PC{clamped:03};");
                     let encoded = self.codec.encode_command(&cmd);
                     transport
-                        .write_all(&encoded)
+                        .write_command(&encoded)
                         .await
                         .map_err(|e| e.to_rig_error(CatBackendKind::Yaesu, &endpoint))?;
                     self.state.rf_power_watts = f32::from(clamped);
@@ -872,7 +884,7 @@ impl RigBackend for YaesuBackend {
                 {
                     let rx_cmd = YaesuCat::set_ptt(false);
                     let encoded = self.codec.encode_command(rx_cmd);
-                    let write_fut = transport.write_all(&encoded);
+                    let write_fut = transport.write_command(&encoded);
                     let _ = tokio::time::timeout(Duration::from_millis(500), write_fut).await;
                 }
 
@@ -883,7 +895,7 @@ impl RigBackend for YaesuBackend {
                 {
                     let ai_cmd = YaesuCat::set_ai(false);
                     let encoded = self.codec.encode_command(ai_cmd);
-                    let write_fut = transport.write_all(&encoded);
+                    let write_fut = transport.write_command(&encoded);
                     let _ = tokio::time::timeout(Duration::from_millis(500), write_fut).await;
                 }
             }
@@ -899,6 +911,16 @@ impl RigBackend for YaesuBackend {
             }
 
             self.state.connected = false;
+        })
+    }
+
+    /// Samo PTT (`TX;`).
+    fn verify_ptt(&mut self) -> BoxFuture<'_, Result<RigState, RigError>> {
+        Box::pin(async move {
+            self.ptt_read_in_poll = false;
+            let frame = self.roundtrip_command(YaesuCat::read_ptt(), "TX").await?;
+            self.handle_incoming_frame(&frame);
+            Ok(self.state.clone())
         })
     }
 
@@ -924,6 +946,27 @@ impl RigBackend for YaesuBackend {
             })
         })
     }
+}
+
+/// Czy ramka odpowiada na pytanie o przedrostku `prefix`.
+fn answers_query(frame: &YaesuFrame, prefix: &str) -> bool {
+    frame.command == prefix
+        || frame.command.starts_with(prefix)
+        || (prefix == "MD0" && frame.command.starts_with("MD"))
+        || (prefix == "SM0" && frame.command.starts_with("SM"))
+}
+
+/// Czy ramka odpowiada na pytanie, na które nikt już nie czeka.
+fn is_late_reply(
+    transport: &mut AsyncFramedTransport<Box<dyn AsyncReaderWriter>>,
+    frame: &YaesuFrame,
+) -> bool {
+    if frame.is_error() {
+        return transport.replies.refusal_is_late();
+    }
+    transport
+        .replies
+        .is_late(|prefix| answers_query(frame, prefix))
 }
 
 #[cfg(test)]

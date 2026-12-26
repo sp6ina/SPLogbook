@@ -307,7 +307,7 @@ impl KenwoodBackend {
                 ) {
                     Ok(Some((frame, consumed))) => {
                         transport.consume(consumed);
-                        if !frame.command.is_empty() {
+                        if !frame.command.is_empty() && !is_late_reply(transport, &frame) {
                             frames.push(frame);
                         }
                     }
@@ -332,7 +332,7 @@ impl KenwoodBackend {
                             transport.buffer(),
                         ) {
                             transport.consume(consumed);
-                            if !frame.command.is_empty() {
+                            if !frame.command.is_empty() && !is_late_reply(transport, &frame) {
                                 frames.push(frame);
                             }
                         }
@@ -373,7 +373,7 @@ impl KenwoodBackend {
         };
 
         transport
-            .write_all(&encoded)
+            .write_question(expected_cmd, &encoded)
             .await
             .map_err(|e| e.to_rig_error(CatBackendKind::Kenwood, &endpoint))?;
 
@@ -391,7 +391,11 @@ impl KenwoodBackend {
 
             // Jeśli minęło 150 ms i nie ma jeszcze odpowiedzi (np. brak echa AI2 przy setterze),
             // wyślij zapytanie weryfikujące, aby nie blokować kolejki na pełne 1500 ms.
-            if !verification_sent && start.elapsed() >= Duration::from_millis(150) {
+            let repeat = self
+                .transport
+                .as_mut()
+                .is_some_and(|transport| transport.replies.take_repeat());
+            if repeat || (!verification_sent && start.elapsed() >= Duration::from_millis(150)) {
                 let getter = match expected_cmd {
                     "FA" => Some("FA;"),
                     "FB" => Some("FB;"),
@@ -404,6 +408,8 @@ impl KenwoodBackend {
                     "FT" => Some("FT;"),
                     "TB" => Some("TB;"),
                     "CB" => Some("CB;"),
+                    // Same odczyty: powtórka tylko po pominięciu spóźnionej odpowiedzi.
+                    "IF" | "SM" | "ID" if repeat => Some(cmd),
                     _ => None,
                 };
                 if let Some(query) = getter
@@ -430,7 +436,7 @@ impl KenwoodBackend {
                 ) {
                     Ok(Some((frame, consumed))) => {
                         transport.consume(consumed);
-                        if !frame.command.is_empty() {
+                        if !frame.command.is_empty() && !is_late_reply(transport, &frame) {
                             // Udokumentowany komunikat błędu (`?;`, `E;`, `O;`) przerywa operację
                             // natychmiast — bez retry i bez fałszywego sukcesu.
                             if let Some(error) = Self::documented_error(&frame) {
@@ -451,11 +457,18 @@ impl KenwoodBackend {
                                 .saturating_sub(start.elapsed())
                                 .min(remaining)
                         };
+                        let repeat_at = transport.replies.repeat_at();
+                        let wait_for = repeat_at.map_or(wait_for, |at| {
+                            wait_for.min(at.saturating_duration_since(tokio::time::Instant::now()))
+                        });
                         let read_fut = transport.read_chunk();
                         match tokio::time::timeout(wait_for, read_fut).await {
                             Ok(Ok(_)) => {}
                             Ok(Err(e)) => {
                                 return Err(e.to_rig_error(CatBackendKind::Kenwood, &endpoint));
+                            }
+                            Err(_) if repeat_at.is_some() && start.elapsed() < timeout_duration => {
+                                // Następna iteracja powtórzy odczyt.
                             }
                             Err(_) if !verification_sent && start.elapsed() < timeout_duration => {
                                 // Okno 150 ms na echo AI2 minęło; następna iteracja wyśle zapytanie weryfikujące.
@@ -511,8 +524,10 @@ impl KenwoodBackend {
         let Some(transport) = self.transport.as_mut() else {
             return Err(RigError::NotConnected);
         };
+        // Ramka PTT odebrana przed tym poleceniem nie jest jego potwierdzeniem.
+        self.ptt_frame_seen = false;
         transport
-            .write_all(&encoded)
+            .write_command(&encoded)
             .await
             .map_err(|e| e.to_rig_error(CatBackendKind::Kenwood, &endpoint))?;
 
@@ -539,7 +554,7 @@ impl KenwoodBackend {
                     ) {
                         Ok(Some((frame, consumed))) => {
                             transport.consume(consumed);
-                            if !frame.command.is_empty() {
+                            if !frame.command.is_empty() && !is_late_reply(transport, &frame) {
                                 frames.push(frame);
                             }
                         }
@@ -578,17 +593,16 @@ impl KenwoodBackend {
             }
 
             // 2. Po 150 ms wyślij udokumentowany odczyt statusu (tylko gdy model go definiuje).
-            if !status_query_sent
-                && status_command.is_some()
-                && start.elapsed() >= PTT_STATUS_QUERY_DELAY
-            {
-                if let Some(read) = status_read {
-                    let query = encode_wire(lan_is_utf16(self.lan_config.as_ref()), read);
-                    if let Some(transport) = self.transport.as_mut() {
-                        let _ = transport.write_all(&query).await;
-                    }
+            // Po pominięciu spóźnionej odpowiedzi odczyt jest powtarzany.
+            if let (Some(read), Some(transport)) = (status_read, self.transport.as_mut()) {
+                let query = encode_wire(lan_is_utf16(self.lan_config.as_ref()), read);
+                if !status_query_sent && start.elapsed() >= PTT_STATUS_QUERY_DELAY {
+                    let prefix = read.trim_end_matches(';');
+                    let _ = transport.write_question(prefix, &query).await;
+                    status_query_sent = true;
+                } else if transport.replies.take_repeat() {
+                    let _ = transport.write_all(&query).await;
                 }
-                status_query_sent = true;
             }
 
             // 3. Upłynął limit czasu.
@@ -618,6 +632,9 @@ impl KenwoodBackend {
             let Some(transport) = self.transport.as_mut() else {
                 return Err(RigError::NotConnected);
             };
+            let slice = transport.replies.repeat_at().map_or(slice, |at| {
+                slice.min(at.saturating_duration_since(tokio::time::Instant::now()))
+            });
             // Trzy warianty "brak nowych danych" (poprawny odczyt, limit transportu, wycinek czasu)
             // mają świadomie identyczne zachowanie: pętla sprawdza własny limit `window`.
             #[allow(clippy::match_same_arms)]
@@ -849,6 +866,28 @@ impl RigBackend for KenwoodBackend {
         self.ptt_read_in_poll
     }
 
+    /// Samo PTT: ramka odebrana po ostatnim `TX;`/`RX;` albo `IF;` (TS-590S/SG). Modele bez
+    /// udokumentowanego odczytu zostają przy ramkach Auto Information.
+    fn verify_ptt(&mut self) -> BoxFuture<'_, Result<RigState, RigError>> {
+        Box::pin(async move {
+            self.ptt_read_in_poll = false;
+            if self.transport.is_none() {
+                return Err(RigError::NotConnected);
+            }
+            if !self.ptt_frame_seen {
+                let contract = KenwoodPttContract::for_model(self.profile.model_id);
+                if let Some(read) = contract.and_then(|contract| contract.status_read) {
+                    self.roundtrip_command(read, read.trim_end_matches(';'))
+                        .await?;
+                } else {
+                    self.drain_incoming().await?;
+                }
+            }
+            self.ptt_read_in_poll = std::mem::take(&mut self.ptt_frame_seen);
+            Ok(self.state.clone())
+        })
+    }
+
     fn execute<'a>(&'a mut self, command: &'a RigCommand) -> BoxFuture<'a, Result<(), RigError>> {
         Box::pin(async move {
             if self.transport.is_none() {
@@ -959,7 +998,7 @@ impl RigBackend for KenwoodBackend {
                         if let Some(transport) = self.transport.as_mut() {
                             let bytes = encode_wire(utf16, &off_cmd);
                             transport
-                                .write_all(&bytes)
+                                .write_command(&bytes)
                                 .await
                                 .map_err(|e| e.to_rig_error(CatBackendKind::Kenwood, &endpoint))?;
                         }
@@ -976,7 +1015,7 @@ impl RigBackend for KenwoodBackend {
                         if let Some(transport) = self.transport.as_mut() {
                             let bytes = encode_wire(utf16, &off_cmd);
                             transport
-                                .write_all(&bytes)
+                                .write_command(&bytes)
                                 .await
                                 .map_err(|e| e.to_rig_error(CatBackendKind::Kenwood, &endpoint))?;
                         }
@@ -1008,7 +1047,7 @@ impl RigBackend for KenwoodBackend {
                     let rx_bytes = KenwoodCat::set_ptt_cmd(false);
                     let _ = tokio::time::timeout(
                         Duration::from_millis(200),
-                        transport.write_all(&encode_wire(
+                        transport.write_command(&encode_wire(
                             lan_is_utf16(self.lan_config.as_ref()),
                             rx_bytes,
                         )),
@@ -1103,6 +1142,17 @@ impl RigBackend for KenwoodBackend {
 }
 
 /// Czy modelem łącza LAN jest TS-990S (UTF-16LE na całej sesji).
+/// Czy ramka odpowiada na pytanie, na które nikt już nie czeka.
+fn is_late_reply(
+    transport: &mut AsyncFramedTransport<Box<dyn AsyncReaderWriter>>,
+    frame: &KenwoodFrame,
+) -> bool {
+    if KenwoodBackend::documented_error(frame).is_some() {
+        return transport.replies.refusal_is_late();
+    }
+    transport.replies.is_late(|prefix| frame.command == prefix)
+}
+
 fn lan_is_utf16(config: Option<&KenwoodLanConfig>) -> bool {
     config
         .and_then(|cfg| cfg.model_id.as_deref())

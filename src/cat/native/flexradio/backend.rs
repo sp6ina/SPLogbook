@@ -1632,6 +1632,27 @@ impl RigBackend for FlexRadioBackend {
         })
     }
 
+    /// `SmartSDR` nie ma pytania o PTT: stan przychodzi zdarzeniami, a `xmit 0` kończy się
+    /// dopiero po zdarzeniu interlocka. Pełny [`Self::poll`] czekałby na następne zdarzenie
+    /// dłużej niż limit potwierdzenia, więc tu wystarczą komunikaty już odebrane.
+    fn verify_ptt(&mut self) -> BoxFuture<'_, Result<RigState, RigError>> {
+        Box::pin(async move {
+            let conn = self.connection.as_mut().ok_or(RigError::NotConnected)?;
+            if let Ok(received) = tokio::time::timeout(Duration::ZERO, conn.read_messages()).await {
+                let endpoint = format!("{}:{}", self.config.host, self.config.port);
+                let messages = match received {
+                    Ok(messages) => messages,
+                    Err(e) => {
+                        self.confirmed_ptt_state = FlexConfirmedPttState::Unknown;
+                        return Err(e.to_rig_error(&endpoint));
+                    }
+                };
+                self.process_inbound_messages(messages);
+            }
+            Ok(self.build_rig_state())
+        })
+    }
+
     /// Stan PTT przychodzi zdarzeniami interlocka, więc jest aktualny, dopóki jest potwierdzony.
     fn ptt_reading_fresh(&self) -> bool {
         self.interlock_observed && self.confirmed_ptt_state != FlexConfirmedPttState::Unknown
