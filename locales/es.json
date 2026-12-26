@@ -2017,6 +2017,7 @@
   "cat_diag.saved": "Informe de diagnóstico CAT guardado: {path}",
   "cat_diag.save_failed": "Informe no guardado: {err}",
   "cat_diag.copied": "Informe copiado al portapapeles",
+  "cat_diag.tx": "Transmisión: estado, tiempos de PTT OFF y eventos",
   "cmd.cat_diagnostics": "Diagnóstico CAT — tramas TX/RX",
   "sync.in_progress": "En curso…",
   "sync.tqsl_detected": "TQSL encontrado en: {path}",

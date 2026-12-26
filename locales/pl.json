@@ -2017,6 +2017,7 @@
   "cat_diag.saved": "Zapisano raport diagnostyki CAT: {path}",
   "cat_diag.save_failed": "Nie zapisano raportu: {err}",
   "cat_diag.copied": "Raport skopiowany do schowka",
+  "cat_diag.tx": "Nadawanie: stan, czasy PTT OFF i zdarzenia",
   "cmd.cat_diagnostics": "Diagnostyka CAT — ramki TX/RX",
   "sync.in_progress": "W toku…",
   "sync.tqsl_detected": "Wykryto TQSL w: {path}",

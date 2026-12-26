@@ -9,6 +9,7 @@
 
 use splogbook::cat::backend::{BoxFuture, CatBackendKind, RigBackend};
 use splogbook::cat::flrig::FlrigBackend;
+use splogbook::cat::frame_log::{FrameDirection, FrameLogRegistry};
 use splogbook::cat::hamlib::HamlibBackend;
 use splogbook::cat::hub::RigHub;
 use splogbook::cat::native::elecraft::{ELECRAFT_K3_PROFILE, ElecraftBackend};
@@ -1272,5 +1273,146 @@ async fn v160_failed_connect_table_for_network_protocols() {
             _ => 6,
         };
         assert!(failures >= expected, "{proto:?}: only {failures} faults");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Diagnostyka CAT: ramki ON i OFF każdego protokołu (`V150-L4`)
+// ---------------------------------------------------------------------------------------------
+
+/// Ramki PTT z bufora diagnostyki jako tekst porównywany z drutem.
+fn logged(registry: &FrameLogRegistry, direction: FrameDirection) -> Vec<String> {
+    registry
+        .snapshot()
+        .rigs
+        .iter()
+        .flat_map(|rig| &rig.entries)
+        .filter(|entry| entry.direction == direction)
+        .map(|entry| entry.text.replace("\\n", "\n").replace("\\r", "\r"))
+        .collect()
+}
+
+/// Ile razy ramka PTT stoi w buforze. FLRig zapisuje całe żądanie XML, Icom bajty ze spacjami.
+fn logged_ptt(proto: Proto, sent: &[String], on: bool) -> usize {
+    sent.iter()
+        .filter(|text| {
+            let frame = match proto {
+                Proto::Icom => text.replace(' ', ""),
+                Proto::Flrig => {
+                    let value = format!("<i4>{}</i4>", u8::from(on));
+                    let int = format!("<int>{}</int>", u8::from(on));
+                    return text.contains("rig.set_ptt")
+                        && (text.contains(&value) || text.contains(&int));
+                }
+                _ => text.trim().to_string(),
+            };
+            let radio = sim(proto);
+            let radio = lock(&radio);
+            if on {
+                radio.is_on(&frame)
+            } else {
+                radio.is_off(&frame)
+            }
+        })
+        .count()
+}
+
+/// Ile ramek ON i OFF radio dostało na drucie.
+fn wired_ptt(sim: &SharedSim, on: bool) -> usize {
+    let radio = lock(sim);
+    let is = |frame: &&String| {
+        if on {
+            radio.is_on(frame)
+        } else {
+            radio.is_off(frame)
+        }
+    };
+    radio.frames.iter().filter(is).count()
+}
+
+/// Osiem backendów: każda ramka ON i OFF z drutu jest w buforze dokładnie raz, odebrane
+/// odpowiedzi też, także dla OFF przy rozłączeniu i z watchdoga.
+async fn ptt_frames_are_logged_once(proto: Proto) {
+    // Watchdog, rozłączenie i zwykłe OFF idą tą samą drogą sesji do sterownika.
+    for (name, by_watchdog, by_shutdown) in [
+        ("release", false, false),
+        ("watchdog", true, false),
+        ("shutdown", false, true),
+    ] {
+        let context = format!("{proto:?}, {name}");
+        let registry = FrameLogRegistry::default();
+        registry.set_enabled(true);
+        let sim = sim(proto);
+        let backend = if SERIAL.contains(&proto) {
+            serial_backend(&sim, usize::MAX).0
+        } else {
+            network_backend(&sim).await
+        };
+        let rig = RigId::new("rig-1").unwrap();
+        let (service, mut handle) = RigService::spawn_with_frame_log(
+            rig.clone(),
+            backend,
+            Duration::from_millis(100),
+            registry.log_for(&rig),
+        );
+        let service = if by_watchdog {
+            service.with_tx_watchdog(Duration::from_millis(400))
+        } else {
+            service
+        };
+        handle.attach_join_handle(tokio::spawn(service.run()));
+        let mut hub = RigHub::new();
+        hub.register_rig(rig.clone(), handle).unwrap();
+        let mut runtime = CatRuntime::with_hub(hub);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        runtime
+            .request_tx_confirmed(rig.clone(), Duration::from_secs(3))
+            .await
+            .unwrap_or_else(|e| panic!("{context}: {e}"));
+        if by_watchdog {
+            tokio::time::sleep(Duration::from_millis(900)).await;
+        } else if by_shutdown {
+            runtime.shutdown(Duration::from_secs(3)).await.unwrap();
+        } else {
+            runtime
+                .release_tx_confirmed(rig.clone(), Duration::from_secs(3))
+                .await
+                .unwrap_or_else(|e| panic!("{context}: {e}"));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let sent = logged(&registry, FrameDirection::Tx);
+        for on in [true, false] {
+            let wired = wired_ptt(&sim, on);
+            assert!(wired > 0, "{context}, ON {on}: nothing on the wire");
+            assert_eq!(
+                logged_ptt(proto, &sent, on),
+                wired,
+                "{context}, ON {on}: {sent:#?}"
+            );
+        }
+        // Odpowiedzi na ON i OFF.
+        let received = logged(&registry, FrameDirection::Rx);
+        if proto == Proto::Tci {
+            for answer in ["trx:0,true;", "trx:0,false;"] {
+                let count = received.iter().filter(|text| *text == answer).count();
+                let wired = wired_ptt(&sim, answer.contains("true"));
+                assert_eq!(count, wired, "{context}: {answer} {received:#?}");
+            }
+        }
+        assert!(!received.is_empty(), "{context}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn v160_ptt_frames_are_logged_once_for_serial_protocols() {
+    for proto in SERIAL {
+        ptt_frames_are_logged_once(proto).await;
+    }
+}
+
+#[tokio::test]
+async fn v160_ptt_frames_are_logged_once_for_network_protocols() {
+    for proto in NETWORK {
+        ptt_frames_are_logged_once(proto).await;
     }
 }

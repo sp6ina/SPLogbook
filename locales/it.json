@@ -2017,6 +2017,7 @@
   "cat_diag.saved": "Rapporto di diagnostica CAT salvato: {path}",
   "cat_diag.save_failed": "Rapporto non salvato: {err}",
   "cat_diag.copied": "Rapporto copiato negli appunti",
+  "cat_diag.tx": "Trasmissione: stato, tempi di PTT OFF ed eventi",
   "cmd.cat_diagnostics": "Diagnostica CAT — frame TX/RX",
   "sync.in_progress": "In corso…",
   "sync.tqsl_detected": "TQSL trovato in: {path}",

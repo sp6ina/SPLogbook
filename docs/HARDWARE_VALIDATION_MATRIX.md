@@ -182,3 +182,27 @@ Wszystkie powyższe zachowania są zweryfikowane wyłącznie programowo (testy j
 integracyjne na mockach). Nie wykonano HIL ani emisji RF: `SOFTWARE_ONLY_VERIFICATION=true`,
 `HARDWARE_BEHAVIOUR_NOT_VERIFIED=true`, `REAL_PTT_EXECUTED=false`, `RF_TRANSMISSION_EXECUTED=false`,
 `HIL_EXECUTED=false`.
+
+---
+
+## 5. Zatrzymywanie nadawania w `1.6.0` (bramka `5A`) — do sprawdzenia na prawdziwym radiu
+
+**Stan: NIEWYKONANE.** Wszystko poniżej sprawdzono tylko na atrapach w pamięci i na `127.0.0.1`.
+Każdą próbę wykonuje człowiek przy radiu: sztuczne obciążenie 50 Ω zamiast anteny, najmniejsza
+moc, limit czasu nadawania (TOT) włączony w radiu, wyłącznik zasilania pod ręką. `F-15` i jego
+bramki obowiązują bez zmian.
+
+| # | Co sprawdzić | Kroki | Wynik oczekiwany |
+|---|---|---|---|
+| 1 | OFF w czasie odczytu | odpytywanie co 250 ms; `Ctrl+Shift+F7`, po 5 s `Ctrl+F7`; 20 razy | radio przechodzi na odbiór bez zauważalnej zwłoki, na pasku „Odbiór” |
+| 2 | OFF podczas zmiany częstotliwości | kręć pokrętłem VFO w programie i naciśnij `Ctrl+F7` | jak wyżej, częstotliwość w programie zgodna z radiem |
+| 3 | Icom z echem CI-V i bez | ustawienie „CI-V USB Echo Back” włączone, potem wyłączone; próby 1 i 2 | brak „TX nieznany”, brak przesuniętych odczytów |
+| 4 | Radio bez odczytu PTT (np. Hamlib z `RPRT -11`) | ON, OFF, okno „Stan TX” | „TX nieznany”; potwierdzenie działa dopiero po „Wyślij PTT OFF i sprawdź”; następne ON jest możliwe |
+| 5 | Limit czasu nadawania | ustaw 30 s, włącz PTT i czekaj | odliczanie, po 30 s radio odbiera, komunikat z nazwą radia i czasem |
+| 6 | Zerwane łącze podczas nadawania | ON, wyjmij przewód CAT, włóż go po 10 s | „TX nieznany”, po powrocie łącza OFF i odbiór. **Bez przewodu program nie zatrzyma radia: wyłącz je przy urządzeniu** |
+| 7 | „STOP TX” | klucz głosowy, tekst CW, PTT z REST, nadawanie z mikrofonu; za każdym razem „STOP TX” | radio odbiera; przy wciśniętym mikrofonie program podaje nazwę radia, które dalej nadaje |
+| 8 | Proxy Hamlib | WSJT-X przez port proxy, `Tune`, potem zamknij WSJT-X w czasie nadawania | radio przechodzi na odbiór |
+| 9 | Dwa radia | ON na drugim radiu, aktywna zakładka pierwszego, `Ctrl+F7` | wyłącza się drugie, pierwsze nie dostaje polecenia |
+
+Po każdej próbie zapisz raport z okna „Diagnostyka CAT”: zawiera czasy od żądania OFF do zapisu
+i do odczytu odbioru.

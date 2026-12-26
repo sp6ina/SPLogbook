@@ -988,11 +988,10 @@ impl CatRuntime {
             store_snapshot(&runtime.snapshot, &hub);
             for rig_id in &confirmed {
                 log::warn!("[CatRuntime] Operator potwierdził odbiór radia '{rig_id}'");
-                runtime.frame_logs.log_for(rig_id).event(|| {
-                    TxJournalKind::OperatorConfirmedReceive
-                        .describe()
-                        .to_string()
-                });
+                runtime
+                    .frame_logs
+                    .log_for(rig_id)
+                    .event(|| TxJournalKind::OperatorConfirmedReceive.describe());
             }
             Ok(())
         })

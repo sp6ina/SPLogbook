@@ -15,6 +15,18 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 
 ### Added
 
+- Transmit state in the status bar and in the VFO panel, in words: receive, turning TX on, transmitting,
+  turning TX off, "TX unknown". Until now a state that was not known looked like receive. A transmission
+  from the microphone of the radio is shown too.
+- "TX state" window: which radio, since when, why, and what the radio said last. "Send PTT OFF and check"
+  removes the block when the radio answers that it receives. For a radio that does not answer, the operator
+  can confirm receive after checking the radio; before, only restarting the CAT connection helped.
+- "STOP TX" button and the command "STOP transmitting" in the Command Palette end the voice keyer, CW, PTT
+  on every radio and the transmission of WSJT-X. They work also while typing and with a window open.
+- CAT settings: the longest transmission from the program, from 30 seconds to 10 minutes (3 minutes by
+  default, as before). It cannot be switched off. The status bar counts down the last 30 seconds.
+- CAT diagnostics: times from `PTT OFF` to the radio and to the confirmed receive, the number of cancelled
+  `PTT ON` requests, the time limit and the confirmations of the operator.
 - **One upload queue for LoTW, eQSL, Club Log, QRZ, HamQTH, HRDLog and Wavelog/Cloudlog**, kept in the log
   database. "Send every QSO right after it is saved" can be switched on for each service; LoTW collects
   QSOs into one batch. The queue window gives a reason for every waiting QSO. When a service does not
@@ -397,6 +409,17 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 
 ### Fixed
 
+- `PTT OFF` goes to the radio before all other commands. It no longer waits for a reading of the radio, for
+  another command or for reconnecting, and it cancels every earlier `PTT ON` that has not been sent.
+- `PTT OFF` from the window and from `Ctrl+F7` goes to the radio that transmits, not to the active tab.
+- A REST or proxy client that disconnects in the middle of a request no longer leaves the radio
+  transmitting or the transmit block in place.
+- The transmit time limit repeats `PTT OFF` until the radio confirms receive and works also when the radio
+  stops answering.
+- Icom CI-V: a late `FB`, `FA` or PTT answer is no longer taken for the answer to the next command.
+- Hamlib proxy: `RFPOWER` that is not a number from 0 to 1 is refused. Before, `50` meant full power.
+- A failed connection to a radio no longer counts as connected at the next attempt.
+- The login and password of a Kenwood network radio are removed from every error message and log entry.
 - `Page Up` after `Page Down` in the log table returns to the same row at every window height.
 - The mode chosen in the entry form (for example `FT8`) is no longer replaced by the data mode of the radio
   when the radio is read.

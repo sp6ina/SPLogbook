@@ -15,9 +15,10 @@
 //!   - `Abort` CW wyprzedza zakolejkowany tekst i czyści zaległą kolejkę.
 //! * Opt-in benchmark (`SPLOG_RUN_CAT_LATENCY=1`, wyłącznie `--release`): 200 próbek na
 //!   scenariusz, raport JSON (`SPLOG_CAT_LATENCY_REPORT`, domyślnie
-//!   `target/perf/perf_v150_cat_latency.json`). Wiążące (fail-closed) są **wyłącznie** scenariusze
-//!   bezczynności L1/L2: p99 ≤ 5 ms dla polecenia CAT i p99 ≤ 10 ms dla `PTT OFF`. L0 (klawisz
-//!   w headless `egui::Context`, obejmuje czas klatki), F-a (`poll()` w toku), F-b (zajęty hub)
+//!   `target/perf/perf_v150_cat_latency.json`). Wiążące (fail-closed) są scenariusze bezczynności
+//!   L1/L2 (p99 ≤ 5 ms dla polecenia CAT i p99 ≤ 10 ms dla `PTT OFF`) oraz od `v1.6.0` 5A
+//!   `PTT OFF` w czasie `poll()` (F-a) i przy zajętym hubie (F-b): p99 ≤ 25 ms. L0 (klawisz
+//!   w headless `egui::Context`, obejmuje czas klatki), polecenia CAT w czasie `poll()`
 //!   i `Abort` CW są raportowe.
 
 #[path = "support/kenwood_wire.rs"]
@@ -40,6 +41,8 @@ const SAMPLES: usize = 200;
 /// Wiążące budżety D-13 (§5.6): polecenie CAT / PTT OFF, p99, bezczynność.
 const BUDGET_CAT_MS: f64 = 5.0;
 const BUDGET_PTT_OFF_MS: f64 = 10.0;
+/// Budżet `PTT OFF` w czasie odczytu i przy zajętym hubie (`v1.6.0` 5A, `3.1`), p99.
+const BUDGET_CONTENDED_PTT_OFF_MS: f64 = 25.0;
 /// Limit czasu oczekiwania na pojawienie się polecenia w atrapie (bezpiecznik, nie próg).
 const WAIT: Duration = Duration::from_secs(5);
 /// Limit czasu żądań TX jak w GUI (`app_cat.rs`).
@@ -415,7 +418,7 @@ async fn l1_cat(station: &Station, log: &Log, base_hz: u64) -> Vec<f64> {
 
 /// L1: `CatRuntime::release_tx` → `execute(SetPtt(false))` w atrapie (po przejęciu TX).
 /// `settle = false`: PTT OFF tuż po przyznaniu TX, gdy hub obsługuje jeszcze przejście
-/// (wariant F-b — krok 10 ms `try_lock` w `release_tx`); raport.
+/// (wariant F-b).
 async fn l1_ptt_off(station: &Station, log: &Log, settle: bool) -> Vec<f64> {
     let mut samples = Vec::with_capacity(SAMPLES);
     for _ in 0..SAMPLES {
@@ -637,7 +640,7 @@ async fn perf_v150_cat_latency_benchmark() {
     scenarios.push(Scenario {
         name: "fb_ptt_off_right_after_tx_grant",
         level: "L1",
-        budget_ms: None,
+        budget_ms: Some(BUDGET_CONTENDED_PTT_OFF_MS),
         samples_ms: l1_ptt_off(&idle, &idle_log, false).await,
     });
     // L2 bezczynność: brak polla w toku (długi interwał, cisza po każdym poleceniu).
@@ -661,7 +664,7 @@ async fn perf_v150_cat_latency_benchmark() {
         samples_ms: l0_key_ptt_off(&idle, &idle_log).await,
     });
 
-    // F-a: poll() w toku (raport).
+    // F-a: poll() w toku. PTT OFF ma budżet, polecenie CAT czeka na koniec odczytu (raport).
     for (delay_ms, cat_name, ptt_name) in [
         (20, "fa_poll_20ms_cat_command", "fa_poll_20ms_ptt_off"),
         (50, "fa_poll_50ms_cat_command", "fa_poll_50ms_ptt_off"),
@@ -680,12 +683,12 @@ async fn perf_v150_cat_latency_benchmark() {
         scenarios.push(Scenario {
             name: ptt_name,
             level: "L1",
-            budget_ms: None,
+            budget_ms: Some(BUDGET_CONTENDED_PTT_OFF_MS),
             samples_ms: l1_ptt_off(&st, &log, true).await,
         });
     }
 
-    // F-a z produkcyjnym Kenwoodem: poll co 250 ms (≥ 50 ms okna AI), losowa faza (raport).
+    // F-a z produkcyjnym Kenwoodem: poll co 250 ms (≥ 50 ms okna AI), losowa faza.
     let (kw_cat, kw_ptt) = l2_kenwood(Duration::from_millis(250), Duration::from_millis(2)).await;
     scenarios.push(Scenario {
         name: "fa_kenwood_poll_250ms_cat_command",
@@ -696,11 +699,11 @@ async fn perf_v150_cat_latency_benchmark() {
     scenarios.push(Scenario {
         name: "fa_kenwood_poll_250ms_ptt_off",
         level: "L2",
-        budget_ms: None,
+        budget_ms: Some(BUDGET_CONTENDED_PTT_OFF_MS),
         samples_ms: kw_ptt,
     });
 
-    // F-b: zajęty hub (raport).
+    // F-b: zajęty hub.
     let timing = Timing {
         slow_hz: 7_000_000,
         slow: Duration::from_millis(20),
@@ -710,7 +713,7 @@ async fn perf_v150_cat_latency_benchmark() {
     scenarios.push(Scenario {
         name: "fb_busy_hub_ptt_off",
         level: "L1",
-        budget_ms: None,
+        budget_ms: Some(BUDGET_CONTENDED_PTT_OFF_MS),
         samples_ms: fb_ptt_off(&busy, &busy_log).await,
     });
 
@@ -750,8 +753,8 @@ async fn perf_v150_cat_latency_benchmark() {
             "L1": "CatRuntime call -> RigHub -> RigService -> TimedRig::execute entry (Instant)",
             "L2": "CatRuntime call -> production KenwoodBackend over tokio::io::duplex -> wire double receives the terminating ';' (Instant)",
             "idle": "no poll in flight and no concurrent command: L1 TimedRig with an instant poll; PTT OFF sampled after the TX transition settled (snapshot Owned + 20 ms quiet); L2 with a 30 s poll interval and 80 ms quiet after each command (the production Kenwood poll lasts >= 50 ms: AI frame window)",
-            "fa_kenwood": "production Kenwood poll every 250 ms (>= 50 ms each) with a random key phase: F-a, report only",
-            "binding": "idle L1/L2 only: p99 <= 5 ms CAT command, p99 <= 10 ms PTT OFF (D-13 §5.6); contention scenarios are report-only (O11)",
+            "fa_kenwood": "production Kenwood poll every 250 ms (>= 50 ms each) with a random key phase: F-a",
+            "binding": "idle L1/L2: p99 <= 5 ms CAT command, p99 <= 10 ms PTT OFF (D-13 §5.6); PTT OFF during a poll and with a busy hub: p99 <= 25 ms; other contention scenarios are report-only (O11)",
             "percentiles": "nearest-rank",
         },
         "scenarios": scenarios.iter().map(|s| serde_json::json!({
@@ -799,6 +802,6 @@ async fn perf_v150_cat_latency_benchmark() {
     }
     assert!(
         failures.is_empty(),
-        "budżety D-13 (bezczynność) przekroczone: {failures:?}"
+        "budżety opóźnień przekroczone: {failures:?}"
     );
 }

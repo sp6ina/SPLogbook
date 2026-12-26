@@ -2017,6 +2017,7 @@
   "cat_diag.saved": "CAT diagnostics report saved: {path}",
   "cat_diag.save_failed": "Report not saved: {err}",
   "cat_diag.copied": "Report copied to the clipboard",
+  "cat_diag.tx": "Transmitting: state, PTT OFF times and events",
   "cmd.cat_diagnostics": "CAT diagnostics — TX/RX frames",
   "sync.in_progress": "In progress…",
   "sync.tqsl_detected": "TQSL found at: {path}",

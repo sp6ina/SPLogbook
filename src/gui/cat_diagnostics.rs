@@ -177,6 +177,7 @@ pub fn render_cat_diagnostics_window(app: &mut SpLogApp, ctx: &egui::Context) {
         ctx.request_repaint_after(REFRESH_INTERVAL);
     }
 
+    let hub = app.cat.runtime.snapshot();
     let mut open = true;
     let mut prepare = false;
     let mut copy = false;
@@ -226,6 +227,15 @@ pub fn render_cat_diagnostics_window(app: &mut SpLogApp, ctx: &egui::Context) {
                 egui::accesskit::Live::Polite,
                 &status,
             );
+            egui::CollapsingHeader::new(tr(key::CAT_DIAG_TX, lang))
+                .id_salt("cat_diagnostics_tx")
+                .default_open(!hub.tx.journal.is_empty() || hub.tx.unknown.is_some())
+                .show(ui, |ui| {
+                    let state = format!("TX arbiter: {}", hub.tx_state);
+                    for line in std::iter::once(state).chain(hub.tx.report_lines()) {
+                        ui.label(egui::RichText::new(line).monospace());
+                    }
+                });
             ui.separator();
 
             let rows_height = (ui.available_height() * 0.5).max(120.0);

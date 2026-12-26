@@ -2017,6 +2017,7 @@
   "cat_diag.saved": "CAT-Diagnosebericht gespeichert: {path}",
   "cat_diag.save_failed": "Bericht nicht gespeichert: {err}",
   "cat_diag.copied": "Bericht in die Zwischenablage kopiert",
+  "cat_diag.tx": "Senden: Status, PTT-OFF-Zeiten und Ereignisse",
   "cmd.cat_diagnostics": "CAT-Diagnose — TX/RX-Rahmen",
   "sync.in_progress": "Wird ausgeführt…",
   "sync.tqsl_detected": "TQSL gefunden unter: {path}",

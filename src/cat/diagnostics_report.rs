@@ -81,6 +81,9 @@ pub fn build_report(input: &ReportInput<'_>, redactor: &Redactor) -> String {
         }
     );
     let _ = writeln!(raw, "TX arbiter: {}", input.hub.tx_state);
+    for line in input.hub.tx.report_lines() {
+        let _ = writeln!(raw, "{line}");
+    }
     let _ = writeln!(raw);
 
     // `10B.1a` (`C-03`): hosty bieżącej konfiguracji i wszystkie zapamiętane przez rejestr

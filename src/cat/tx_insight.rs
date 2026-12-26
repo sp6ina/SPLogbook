@@ -6,10 +6,12 @@
 //! Moduł tylko opisuje stan dla okna i diagnostyki. O nadawaniu decyduje arbiter.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::time::Duration;
 use tokio::time::Instant;
 
 use crate::cat::routing::RigId;
-use crate::cat::service::RigServiceSnapshot;
+use crate::cat::service::{RigServiceSnapshot, TxWatchdogOutcome, TxWatchdogStop};
+use crate::cat::tx_stop::TxStopFigures;
 
 /// Tyle ostatnich wpisów dziennika nadawania pamięta hub.
 pub const TX_JOURNAL_CAPACITY: usize = 20;
@@ -81,15 +83,28 @@ impl TxUnknownInfo {
 pub enum TxJournalKind {
     /// Operator potwierdził, że radio odbiera. Radio tego nie potwierdziło.
     OperatorConfirmedReceive,
+    /// Watchdog TX wysłał `PTT OFF` po tym czasie nadawania.
+    WatchdogStopped(Duration),
+    /// Po OFF watchdoga radio zgłosiło odbiór.
+    WatchdogConfirmed,
+    /// Radio nie potwierdziło odbioru po wszystkich próbach watchdoga.
+    WatchdogExhausted,
 }
 
 impl TxJournalKind {
     /// Opis w diagnostyce i raporcie (stały, po angielsku, jak cała diagnostyka).
     #[must_use]
-    pub const fn describe(self) -> &'static str {
+    pub fn describe(self) -> String {
         match self {
             Self::OperatorConfirmedReceive => {
-                "operator confirmed receive (not read from the radio), TX block removed"
+                "operator confirmed receive (not read from the radio), TX block removed".to_string()
+            }
+            Self::WatchdogStopped(after) => {
+                format!("TX watchdog sent PTT OFF after {} s", after.as_secs())
+            }
+            Self::WatchdogConfirmed => "receive read after the TX watchdog".to_string(),
+            Self::WatchdogExhausted => {
+                "no receive read after all PTT OFF attempts of the TX watchdog".to_string()
             }
         }
     }
@@ -108,6 +123,59 @@ pub struct TxJournalEntry {
 pub struct TxInsight {
     pub unknown: Option<TxUnknownInfo>,
     pub journal: Vec<TxJournalEntry>,
+    /// Czasy `PTT OFF` i liczba unieważnionych ON każdego radia.
+    pub figures: BTreeMap<RigId, TxStopFigures>,
+}
+
+impl TxInsight {
+    /// Wiersze diagnostyki o nadawaniu (stałe, po angielsku). Bez znaków, haseł i adresów.
+    #[must_use]
+    pub fn report_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(info) = &self.unknown {
+            lines.push(format!("TX unknown since: {}", info.since_utc));
+            for rig in &info.suspects {
+                let reading = match rig.reading {
+                    TxReading::Missing => "none",
+                    TxReading::Receive(_) => "receive",
+                    TxReading::Transmit(_) => "transmit",
+                };
+                lines.push(format!(
+                    "  {}: PTT OFF tried: {}; PTT reading: {reading}",
+                    rig.rig_id, rig.off_tried
+                ));
+            }
+        }
+        for (rig_id, figures) in &self.figures {
+            let time = |time: Option<crate::cat::tx_stop::TxStopTime>| {
+                time.map_or_else(
+                    || "—".to_string(),
+                    |time| {
+                        format!(
+                            "last {:.1} ms, longest {:.1} ms",
+                            time.last.as_secs_f64() * 1e3,
+                            time.worst.as_secs_f64() * 1e3
+                        )
+                    },
+                )
+            };
+            lines.push(format!(
+                "PTT {rig_id}: cancelled ON {}; OFF written: {}; receive read: {}",
+                figures.cancelled_on,
+                time(figures.off_written),
+                time(figures.off_confirmed)
+            ));
+        }
+        for entry in &self.journal {
+            lines.push(format!(
+                "{} {}: {}",
+                entry.utc,
+                entry.rig_id,
+                entry.kind.describe()
+            ));
+        }
+        lines
+    }
 }
 
 /// Pobyt w `Unknown`, który prowadzi hub.
@@ -150,14 +218,44 @@ impl UnknownEpisode {
 
 /// Dziennik nadawania o stałej pojemności.
 #[derive(Debug, Default)]
-pub(crate) struct TxJournal(VecDeque<TxJournalEntry>);
+pub(crate) struct TxJournal {
+    entries: VecDeque<TxJournalEntry>,
+    /// Zadziałania watchdoga, które już są w dzienniku: chwila i czy znany jest wynik.
+    watchdog: BTreeMap<RigId, (Instant, bool)>,
+}
 
 impl TxJournal {
-    pub(crate) fn push(&mut self, rig_id: RigId, kind: TxJournalKind) {
-        if self.0.len() >= TX_JOURNAL_CAPACITY {
-            self.0.pop_front();
+    /// Zapisuje zadziałanie watchdoga i jego wynik, każde jeden raz. Zwraca nowe wpisy.
+    pub(crate) fn follow_watchdog(
+        &mut self,
+        rig_id: &RigId,
+        stop: &TxWatchdogStop,
+    ) -> Vec<TxJournalKind> {
+        let seen = self.watchdog.get(rig_id).filter(|(at, _)| *at == stop.at);
+        let mut new = Vec::new();
+        if seen.is_none() {
+            new.push(TxJournalKind::WatchdogStopped(stop.limit));
         }
-        self.0.push_back(TxJournalEntry {
+        let result = match stop.outcome {
+            TxWatchdogOutcome::Pending => None,
+            TxWatchdogOutcome::ReceiveConfirmed(_) => Some(TxJournalKind::WatchdogConfirmed),
+            TxWatchdogOutcome::Exhausted => Some(TxJournalKind::WatchdogExhausted),
+        };
+        let known = seen.is_some_and(|(_, known)| *known);
+        new.extend(result.filter(|_| !known));
+        self.watchdog
+            .insert(rig_id.clone(), (stop.at, known || result.is_some()));
+        for kind in &new {
+            self.push(rig_id.clone(), *kind);
+        }
+        new
+    }
+
+    pub(crate) fn push(&mut self, rig_id: RigId, kind: TxJournalKind) {
+        if self.entries.len() >= TX_JOURNAL_CAPACITY {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(TxJournalEntry {
             utc: jiff::Timestamp::now(),
             rig_id,
             kind,
@@ -165,6 +263,6 @@ impl TxJournal {
     }
 
     pub(crate) fn entries(&self) -> Vec<TxJournalEntry> {
-        self.0.iter().cloned().collect()
+        self.entries.iter().cloned().collect()
     }
 }

@@ -400,3 +400,103 @@ fn r2_02_dns_root_dot_is_redacted() {
     assert_eq!(out, "cannot resolve [HOST] (no route)");
     assert!(host_is_visible("localhost."));
 }
+
+/// Raport mówi, kto zakończył nadawanie, jak długo trwał `PTT OFF` i co wiadomo o `Unknown`,
+/// a przyczyna z radia nie wynosi hasła ani adresu.
+#[test]
+fn v160_report_describes_transmission_without_secrets() {
+    use crate::cat::tx_arbiter::{TxArbiterState, TxUnknownReason};
+    use crate::cat::tx_insight::{
+        TxInsight, TxJournalEntry, TxJournalKind, TxReading, TxSuspect, TxUnknownInfo,
+    };
+    use crate::cat::tx_stop::{TxStopFigures, TxStopTime};
+    use std::time::Duration;
+
+    let rig = RigId::new("ts890").unwrap();
+    let utc = jiff::Timestamp::UNIX_EPOCH;
+    let time = |last, worst| {
+        Some(TxStopTime {
+            last: Duration::from_micros(last),
+            worst: Duration::from_micros(worst),
+        })
+    };
+    let entry = |kind| TxJournalEntry {
+        utc,
+        rig_id: rig.clone(),
+        kind,
+    };
+    let mut hub = crate::cat::hub::RigHub::new().snapshot();
+    hub.tx_state = TxArbiterState::Unknown {
+        rig_id: Some(rig.clone()),
+        reason: TxUnknownReason::BackendError(
+            "login password=hunter2 at radio.example.com:4992".to_string(),
+        ),
+    };
+    hub.tx = TxInsight {
+        unknown: Some(TxUnknownInfo {
+            since: tokio::time::Instant::now(),
+            since_utc: utc,
+            generation: 7,
+            suspects: vec![TxSuspect {
+                rig_id: rig.clone(),
+                off_tried: true,
+                reading: TxReading::Missing,
+            }],
+        }),
+        journal: vec![
+            entry(TxJournalKind::WatchdogStopped(Duration::from_secs(180))),
+            entry(TxJournalKind::WatchdogExhausted),
+            entry(TxJournalKind::OperatorConfirmedReceive),
+        ],
+        figures: std::iter::once((
+            rig.clone(),
+            TxStopFigures {
+                cancelled_on: 2,
+                off_written: time(1_200, 8_400),
+                off_confirmed: None,
+            },
+        ))
+        .collect(),
+    };
+    let rigs = [RigConfig {
+        id: rig.clone(),
+        enabled: true,
+        display_name: "TS-890S".to_string(),
+        backend: RigBackendConfig::Kenwood(KenwoodConfig {
+            transport: KenwoodTransportConfig::Lan {
+                host: "radio.example.com".to_string(),
+                port: 60000,
+            },
+            ..KenwoodConfig::default()
+        }),
+        poll_interval_ms: 500,
+        command_timeout_ms: 1500,
+    }];
+    let out = build_report(
+        &ReportInput {
+            identity: BuildIdentity::current(),
+            os: "Linux".to_string(),
+            generated_utc: utc,
+            rigs: &rigs,
+            hub: &hub,
+            frames: &FrameLogRegistry::default().snapshot(),
+        },
+        &redactor(),
+    );
+    for line in [
+        "TX unknown since: 1970-01-01T00:00:00Z",
+        "  ts890: PTT OFF tried: true; PTT reading: none",
+        "PTT ts890: cancelled ON 2; OFF written: last 1.2 ms, longest 8.4 ms; receive read: —",
+        "1970-01-01T00:00:00Z ts890: TX watchdog sent PTT OFF after 180 s",
+        "1970-01-01T00:00:00Z ts890: no receive read after all PTT OFF attempts of the TX watchdog",
+        "1970-01-01T00:00:00Z ts890: operator confirmed receive (not read from the radio), TX block removed",
+    ] {
+        assert!(
+            out.lines().any(|found| found == line),
+            "brak {line:?} w:\n{out}"
+        );
+    }
+    for secret in ["hunter2", "radio.example.com"] {
+        assert!(!out.contains(secret), "wyciek {secret:?} w:\n{out}");
+    }
+}

@@ -1131,21 +1131,23 @@ Resolved in `1.5.0` (software verified; details in [`CHANGELOG.md`](../CHANGELOG
 
 Known limitations of `1.5.0` (each is tracked for a later release):
 
-* **V150-L1 (P2) — radios without a PTT state read-back stay fail-closed.** Hamlib answering
-  `RPRT -11` to the PTT query, or a Kenwood TS-890S/TS-990S that does not answer `RX;`, cannot
-  confirm RX after `PTT OFF`. The TX arbiter then stays in `TxArbiter::Unknown` until the CAT
-  connection is restarted, and a new `PTT ON` is refused until then; no RX state is assumed.
-  Workaround: reconnect CAT. An explicit operator action ("confirm RX / reset the TX lock") is
-  planned.
+* **V150-L1 (P2) — radios without a PTT state read-back stay fail-closed. Resolved in the `1.6.0`
+  line (gate 5A).** Hamlib answering `RPRT -11` to the PTT query, or a Kenwood TS-890S/TS-990S that
+  does not answer `RX;`, cannot confirm RX after `PTT OFF`. The TX arbiter still enters `Unknown` and
+  refuses a new `PTT ON`; no RX state is assumed. The "TX state" window now sends `PTT OFF` and reads
+  the state, and when the radio does not answer, the operator can confirm receive. The confirmation is
+  needed after every transmission started from the program (V160-L27).
 * **V150-L2 (P2) — the schema migration 11 → 12 runs before the main window opens.** On a log
   of about 500 000 QSOs the first start after upgrading takes about 30 seconds with no window or
   progress indicator; later starts are not affected. A migration progress window is planned.
-* **V150-L3 (P3) — `PTT OFF` has no priority inside `RigHub`.** It is queued behind a command
-  already in progress and does not interrupt a running `poll()` of `RigService`; the measured
-  idle latency is well below the budget, but a slow radio can delay it.
-* **V150-L4 (P3) — the CAT diagnostics window does not record every PTT frame.** TCI PTT
-  frames (`execute_set_ptt`) and the Hamlib `T 0` sent when the connection closes are not
-  captured; the other CAT frames are.
+* **V150-L3 (P3) — `PTT OFF` had no priority inside `RigHub`. Resolved in the `1.6.0` line (gate 5A).**
+  `PTT OFF` no longer waits for the hub or for the command queue of the radio. It interrupts a running
+  `poll()`, waiting for an answer and reconnecting, but never a frame that is being written, and it
+  cancels every earlier `PTT ON` of that radio.
+* **V150-L4 (P3) — the CAT diagnostics window did not record every PTT frame. Resolved in the `1.6.0`
+  line (gate 5A).** The TCI frames received while waiting for the answer to a PTT command were missing;
+  the sent ones were recorded. The Hamlib `T 0` sent when the connection closes was already recorded.
+  A test compares the frames of all eight backends with the wire.
 * **V150-L5 (P3) — no native window decorations on GNOME Wayland.** The main window does not
   draw client-side decorations (CSD) under GNOME on Wayland.
 * **V150-L6 (P3) — FlexRadio without an active slice.** The backend reports a placeholder
@@ -1322,6 +1324,23 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   there twice when they go in one batch.
 * **V160-L26 (P3) — what can still be confirmed.** The list is counted for DXCC only. "It is not known how the
   station confirms" means that the program has no information, not that the station does not confirm.
+* **V160-L27 (P2) — a radio without a PTT reading.** After every transmission started from the program its
+  state is "TX unknown", and the next `PTT ON` is refused until the operator confirms receive in the "TX
+  state" window. The program cannot check whether the operator is right. There is no "do not ask again".
+* **V160-L28 (P2) — transmit safety was checked only with simulated radios.** The software cannot stop a
+  radio that does not receive the command: a broken cable, a computer that hangs or a radio that ignores
+  CAT leave it transmitting. The program does not replace a hardware transmit interlock or the time-out
+  timer of the radio. What to check on a real radio: [`HARDWARE_VALIDATION_MATRIX.md`](HARDWARE_VALIDATION_MATRIX.md) §5.
+* **V160-L29 (P3) — limits of stopping a transmission.** The time limit and the countdown apply only to a
+  transmission that the program started. "STOP TX" sends `PTT OFF` also to a radio that reports a
+  transmission from its microphone or foot switch, but the radio may keep transmitting while the switch is
+  held; the program then names the radio. It reaches WSJT-X / JTDX only when they are connected over UDP.
+* **V160-L30 (P3) — a frame that is being written is finished first.** `PTT OFF` waits for the end of that
+  frame, because half of a command could make the next one unreadable. A Hamlib voice or CW command that
+  `rigctld` is executing is not interrupted.
+* **V160-L31 (P3) — Icom CI-V without echo.** The answers `FB` and `FA` carry no command number. Without an
+  echo on the bus the program can only count the answers in order, and a lost answer is given up after a
+  time limit. `PTT` is therefore always confirmed by reading `1C 00`, never by `FB` alone.
 
 ## Transmit policy and current limitations (`1.4.0`)
 

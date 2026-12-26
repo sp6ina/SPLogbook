@@ -746,6 +746,11 @@ impl RigHub {
     /// Sprawdza stan zdrowia sesji radiowych powiązanych z arbitrem TX i przełącza arbiter w `Unknown` w razie awarii.
     pub fn poll_service_health(&mut self) {
         self.track_unknown();
+        for (rig_id, handle) in &self.services {
+            if let Some(stop) = handle.snapshot().tx_watchdog_stop {
+                self.tx_journal.follow_watchdog(rig_id, &stop);
+            }
+        }
         self.publish_tx();
         if let Some(target) = self.tx_arbiter.active_target().cloned()
             && let Some(handle) = self.services.get(&target)
@@ -1502,6 +1507,11 @@ impl RigHub {
             tx: TxInsight {
                 unknown: self.unknown_info(),
                 journal: self.tx_journal.entries(),
+                figures: self
+                    .services
+                    .iter()
+                    .map(|(id, handle)| (id.clone(), handle.tx_stop().figures()))
+                    .collect(),
             },
         }
     }

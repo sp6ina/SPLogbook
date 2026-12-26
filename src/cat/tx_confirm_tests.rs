@@ -157,7 +157,8 @@ async fn v160_a_fresh_reading_needs_no_operator() {
         .expect("the radio answered that it receives");
     let snapshot = runtime.hub().lock().await.snapshot();
     assert_eq!(snapshot.tx_state, TxArbiterState::Idle);
-    assert_eq!(snapshot.tx, crate::cat::tx_insight::TxInsight::default());
+    assert_eq!(snapshot.tx.unknown, None);
+    assert_eq!(snapshot.tx.journal, []);
 }
 
 /// Radio, które po OFF dalej zgłasza nadawanie: operator nie może temu zaprzeczyć.

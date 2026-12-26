@@ -937,6 +937,20 @@ impl TciBackend {
         }
     }
 
+    /// Odebrana ramka w diagnostyce. Jedyne miejsce po powitaniu, więc odpowiedzi na PTT są
+    /// zapisane tak samo jak odczyty (`V150-L4`) i nigdy dwa razy.
+    fn note_received(&self, message: &tokio_tungstenite::tungstenite::Message) {
+        use tokio_tungstenite::tungstenite::Message;
+        let Some(tap) = &self.frame_tap else { return };
+        match message {
+            Message::Text(text) => tap.record(FrameDirection::Rx, text.as_bytes()),
+            Message::Binary(payload) => {
+                tap.record_binary_len(FrameDirection::Rx, payload.len());
+            }
+            _ => {}
+        }
+    }
+
     /// Następna ramka z serwera; `None` po upływie `limit`. Gniazdo zostaje w `self.ws_stream`
     /// także wtedy, gdy wywołujący przerwie oczekiwanie (`10B.1g`, `F-HIGH-02`).
     async fn next_frame(
@@ -947,7 +961,10 @@ impl TciBackend {
             return Err(RigError::NotConnected);
         };
         match tokio::time::timeout(limit, stream.next()).await {
-            Ok(Some(Ok(message))) => Ok(Some(message)),
+            Ok(Some(Ok(message))) => {
+                self.note_received(&message);
+                Ok(Some(message))
+            }
             Ok(Some(Err(e))) => Err(self.connection_lost(e.to_string())),
             Ok(None) => Err(self.connection_lost("WebSocket stream closed".to_string())),
             Err(_) => Ok(None),
@@ -1035,28 +1052,20 @@ impl TciBackend {
                 break;
             };
             match message {
-                Message::Text(text) => {
-                    if let Some(tap) = &self.frame_tap {
-                        tap.record(FrameDirection::Rx, text.as_bytes());
+                Message::Text(text) => match TciCodec::decode_frame(&text) {
+                    Ok(instructions) => self.pending_messages.extend(instructions),
+                    Err(e) => {
+                        self.drop_connection();
+                        return Err(e);
                     }
-                    match TciCodec::decode_frame(&text) {
-                        Ok(instructions) => self.pending_messages.extend(instructions),
-                        Err(e) => {
-                            self.drop_connection();
-                            return Err(e);
-                        }
-                    }
-                }
+                },
                 Message::Ping(payload) => {
                     self.send_frame(Message::Pong(payload), "pong").await?;
                 }
                 Message::Close(_) => {
                     return Err(self.protocol_lost("received Close frame from TCI server"));
                 }
-                Message::Binary(payload) => {
-                    if let Some(tap) = &self.frame_tap {
-                        tap.record_binary_len(FrameDirection::Rx, payload.len());
-                    }
+                Message::Binary(_) => {
                     return Err(self.protocol_lost("unexpected binary frame in TCI"));
                 }
                 Message::Pong(_) | Message::Frame(_) => {}
@@ -1387,19 +1396,15 @@ impl Drop for TciBackend {
     fn drop(&mut self) {
         if self.state.ptt || self.ptt_unreleased {
             self.state.ptt = false;
-            if let Some(mut stream) = self.ws_stream.take() {
-                let trx = self.trx;
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        let _ = tokio::time::timeout(
-                            Duration::from_millis(200),
-                            stream.send(tokio_tungstenite::tungstenite::Message::Text(
-                                format!("trx:{trx},false;").into(),
-                            )),
-                        )
-                        .await;
-                    });
-                }
+            if let Some(mut stream) = self.ws_stream.take()
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                let frame =
+                    tci_text_frame(self.frame_tap.as_ref(), format!("trx:{},false;", self.trx));
+                handle.spawn(async move {
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(200), stream.send(frame)).await;
+                });
             }
         }
     }

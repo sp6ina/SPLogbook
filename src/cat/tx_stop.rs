@@ -47,6 +47,31 @@ pub struct PttOffReport {
     pub rx_confirmed_at: Option<Instant>,
 }
 
+/// Ostatni i najdłuższy z mierzonych czasów.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TxStopTime {
+    pub last: Duration,
+    pub worst: Duration,
+}
+
+impl TxStopTime {
+    fn note(slot: &mut Option<Self>, value: Duration) {
+        let worst = slot.map_or(value, |time| time.worst.max(value));
+        *slot = Some(Self { last: value, worst });
+    }
+}
+
+/// Liczby zatrzaska do diagnostyki, od startu sesji radia.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TxStopFigures {
+    /// Ile żądań ON straciło ważność przez późniejsze `PTT OFF`.
+    pub cancelled_on: u64,
+    /// Od żądania OFF do chwili, w której sterownik radia je zapisał.
+    pub off_written: Option<TxStopTime>,
+    /// Od żądania OFF do świeżego odczytu RX.
+    pub off_confirmed: Option<TxStopTime>,
+}
+
 /// Jeden rodzaj żądania zatrzymania: numery kolejnych żądań i wynik ostatniego obsłużonego.
 #[derive(Debug)]
 struct Lane<T> {
@@ -117,6 +142,30 @@ struct LineState {
     rung: bool,
     /// Aktor sesji już nie działa: nikt nie obsłuży zatrzasku.
     closed: bool,
+    /// Od kiedy czeka najstarsze niepodjęte OFF.
+    off_waits_since: Option<Instant>,
+    /// Kiedy zgłoszono OFF, które aktor właśnie wykonuje.
+    off_served_since: Option<Instant>,
+    figures: TxStopFigures,
+}
+
+impl LineState {
+    /// Zgłoszenie OFF: unieważnia wcześniejsze ON i teksty CW.
+    fn request_off(&mut self) -> u64 {
+        self.ptt_epoch += 1;
+        self.cw_epoch += 1;
+        self.off_waits_since.get_or_insert_with(Instant::now);
+        self.off.request()
+    }
+
+    fn take_off(&mut self) -> bool {
+        let since = self.off_waits_since.take();
+        let waiting = self.off.take();
+        if waiting {
+            self.off_served_since = since;
+        }
+        waiting
+    }
 }
 
 /// Rodzaj polecenia nadawczego i numer unieważnień z chwili zgłoszenia.
@@ -158,12 +207,7 @@ pub(crate) struct TxStopWork {
 impl TxStopLine {
     /// Ustawia zatrzask OFF i unieważnia wszystkie wcześniejsze ON oraz tekst CW.
     pub(crate) fn latch_off(self: &Arc<Self>) -> u64 {
-        let ticket = {
-            let mut state = lock(&self.state);
-            state.ptt_epoch += 1;
-            state.cw_epoch += 1;
-            state.off.request()
-        };
+        let ticket = { lock(&self.state).request_off() };
         self.wake.notify_one();
         ticket
     }
@@ -255,9 +299,7 @@ impl TxStopLine {
         let mut state = lock(&self.state);
         if state.alarm.take_if(|at| *at <= Instant::now()).is_some() {
             state.rung = true;
-            state.ptt_epoch += 1;
-            state.cw_epoch += 1;
-            state.off.request();
+            state.request_off();
         }
     }
 
@@ -270,7 +312,7 @@ impl TxStopLine {
     pub(crate) fn take(&self) -> TxStopWork {
         let mut state = lock(&self.state);
         TxStopWork {
-            ptt_off: state.off.take(),
+            ptt_off: state.take_off(),
             stop_cw: state.stop_cw.take(),
             watchdog: std::mem::take(&mut state.rung),
         }
@@ -278,11 +320,24 @@ impl TxStopLine {
 
     /// OFF jest już zapisane: żądania, które przyszły w trakcie zapisu, dotyczą tego samego.
     pub(crate) fn absorb_off(&self) {
-        lock(&self.state).off.take();
+        let mut state = lock(&self.state);
+        state.off.take();
+        state.off_waits_since = None;
+        if let Some(since) = state.off_served_since {
+            TxStopTime::note(&mut state.figures.off_written, since.elapsed());
+        }
     }
 
     pub(crate) fn settle_off(&self, report: PttOffReport) {
-        lock(&self.state).off.settle(report);
+        {
+            let mut state = lock(&self.state);
+            if let (Some(since), Some(at)) = (state.off_served_since.take(), report.rx_confirmed_at)
+            {
+                let took = at.saturating_duration_since(since);
+                TxStopTime::note(&mut state.figures.off_confirmed, took);
+            }
+            state.off.settle(report);
+        }
         self.publish();
     }
 
@@ -295,6 +350,10 @@ impl TxStopLine {
     pub(crate) fn close(&self) {
         lock(&self.state).closed = true;
         self.publish();
+    }
+
+    pub(crate) fn figures(&self) -> TxStopFigures {
+        lock(&self.state).figures
     }
 
     fn publish(&self) {
@@ -409,9 +468,12 @@ impl TxPermit {
 
 impl Drop for TxPermit {
     fn drop(&mut self) {
-        if let (Some(line), TxPermitKind::Ptt(_)) = (&self.line, self.kind) {
+        if let (Some(line), TxPermitKind::Ptt(epoch)) = (&self.line, self.kind) {
             let mut state = lock(&line.state);
             state.pending_on = state.pending_on.saturating_sub(1);
+            if epoch != state.ptt_epoch {
+                state.figures.cancelled_on += 1;
+            }
         }
     }
 }

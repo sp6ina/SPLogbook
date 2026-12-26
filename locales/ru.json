@@ -2017,6 +2017,7 @@
   "cat_diag.saved": "Отчёт диагностики CAT сохранён: {path}",
   "cat_diag.save_failed": "Отчёт не сохранён: {err}",
   "cat_diag.copied": "Отчёт скопирован в буфер обмена",
+  "cat_diag.tx": "Передача: состояние, время PTT OFF и события",
   "cmd.cat_diagnostics": "Диагностика CAT — кадры TX/RX",
   "sync.in_progress": "Выполняется…",
   "sync.tqsl_detected": "TQSL найден: {path}",
