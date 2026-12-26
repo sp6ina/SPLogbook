@@ -6,6 +6,7 @@
 pub mod backend;
 pub mod codec;
 pub mod models;
+pub(crate) mod replies;
 
 pub use backend::IcomCiVBackend;
 pub use codec::{CiV, IcomCiVCodec, IcomCiVFrame};

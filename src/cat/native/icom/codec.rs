@@ -13,12 +13,18 @@ pub const CI_V_PREAMBLE: [u8; 2] = [0xFE, 0xFE];
 pub const CI_V_END: u8 = 0xFD;
 pub const CI_V_ACK: u8 = 0xFB;
 pub const CI_V_NAK: u8 = 0xFA;
+/// Kod kolizji na magistrali CI-V.
+pub const CI_V_COLLISION: u8 = 0xFC;
 pub const CI_V_CONTROLLER: u8 = 0xE0;
 pub const CI_V_BROADCAST: u8 = 0x00;
 pub const MAX_CI_V_FRAME_LEN: usize = 1024;
 
 /// Komendy CI-V używane do odczytu/zapisu podstawowego stanu radia.
 pub mod command {
+    /// Zmiana częstotliwości rozsyłana przez radio do wszystkich (`00`).
+    pub const TRANSCEIVE_FREQUENCY: u8 = 0x00;
+    /// Zmiana emisji rozsyłana przez radio do wszystkich (`01`).
+    pub const TRANSCEIVE_MODE: u8 = 0x01;
     pub const SET_FREQUENCY: u8 = 0x05;
     pub const READ_FREQUENCY: u8 = 0x03;
     pub const READ_MODE: u8 = 0x04;
@@ -53,14 +59,28 @@ pub mod subcommand {
 pub enum IcomCodecError {
     InvalidPreamble,
     TruncatedFrame,
-    FrameTooLong { len: usize, max: usize },
-    InvalidBcd { byte: u8 },
-    InvalidBcdLength { len: usize },
-    FrequencyOutOfRange { hz: u64, byte_count: usize },
-    LevelOutOfRange { val: u16 },
+    FrameTooLong {
+        len: usize,
+        max: usize,
+    },
+    InvalidBcd {
+        byte: u8,
+    },
+    InvalidBcdLength {
+        len: usize,
+    },
+    FrequencyOutOfRange {
+        hz: u64,
+        byte_count: usize,
+    },
+    LevelOutOfRange {
+        val: u16,
+    },
     ArithmeticOverflow,
     UnexpectedEndOfData,
     NakReceived,
+    /// Kolizja na magistrali (`FC`): nadawana właśnie ramka przepadła.
+    Collision,
     InvalidMode(String),
 }
 
@@ -86,6 +106,7 @@ impl std::fmt::Display for IcomCodecError {
             Self::ArithmeticOverflow => write!(f, "arithmetic overflow during BCD decoding"),
             Self::UnexpectedEndOfData => write!(f, "unexpected end of CI-V data"),
             Self::NakReceived => write!(f, "radio rejected command (CI-V NAK 0xFA)"),
+            Self::Collision => write!(f, "CI-V bus collision (0xFC)"),
             Self::InvalidMode(m) => write!(f, "unsupported radio mode: '{m}'"),
         }
     }
@@ -215,6 +236,22 @@ impl IcomCiVCodec {
         loop {
             if buffer.is_empty() {
                 return Ok(None);
+            }
+
+            // 0. Kod kolizji `FC` unieważnia ramkę w toku. Nie występuje w danych (BCD, ASCII).
+            let end = buffer.iter().position(|&b| b == CI_V_END);
+            if let Some(start) = buffer.iter().position(|&b| b == CI_V_COLLISION)
+                && end.is_none_or(|end| start < end)
+            {
+                let mut after = start;
+                while buffer.get(after) == Some(&CI_V_COLLISION) {
+                    after += 1;
+                }
+                if buffer.get(after) == Some(&CI_V_END) {
+                    after += 1;
+                }
+                buffer.drain(..after);
+                return Err(IcomCodecError::Collision);
             }
 
             // 1. Znajdź preambułę [0xFE, 0xFE]

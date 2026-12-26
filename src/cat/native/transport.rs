@@ -374,6 +374,13 @@ where
         self.write_all(data).await
     }
 
+    /// Porzuca przerwaną ramkę, z której nie wyszedł ani jeden bajt. `true`, gdy taka była.
+    pub(crate) fn discard_unstarted(&mut self) -> bool {
+        let unstarted = !self.unsent_started && !self.unsent.is_empty();
+        self.drop_unstarted_frame();
+        unstarted
+    }
+
     fn drop_unstarted_frame(&mut self) {
         if !self.unsent_started && !self.unsent.is_empty() {
             self.unsent.clear();
