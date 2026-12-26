@@ -568,6 +568,67 @@ impl ElecraftBackend {
         self.last_k4_ping = tokio::time::Instant::now();
         self.send_command_raw("PING;").await
     }
+
+    /// Otwiera łącze, sprawdza tożsamość radia i włącza Auto-Info.
+    async fn open_session(&mut self) -> Result<(), RigError> {
+        self.open_transport().await?;
+
+        // Faza 1: Odczyt tożsamości i stanu początkowego (Strictly Read-Only)
+        self.query_and_await_response("ID;", "ID").await?;
+        let _ = self.query_and_await_response("FA;", "FA").await?;
+        let _ = self.query_and_await_response("MD;", "MD").await;
+
+        // Wykryj obecność opcjonalnego modułu KRX3 na K3/K3S za pomocą OM;
+        if self.profile.static_subreceiver_capable
+            && self.profile.family == ElecraftProtocolFamily::K3Compatible
+        {
+            match self.query_and_await_response("OM;", "OM").await {
+                Ok(ElecraftMessage::OptionModule(opts)) => {
+                    self.subreceiver_detected = Some(opts.contains('S'));
+                }
+                _ => {
+                    self.subreceiver_detected = Some(false);
+                }
+            }
+        } else if self.profile.family == ElecraftProtocolFamily::K4 {
+            self.subreceiver_detected = Some(true);
+        } else {
+            self.subreceiver_detected = Some(false);
+        }
+
+        // Faza 2: Inicjalizacja sesji i Auto-Info (jeśli wspierane przez profil)
+        if self.profile.supports_auto_info {
+            let ai_cmd = ElecraftCat::set_auto_info(self.profile.preferred_auto_info_mode);
+            match self.query_and_await_response(&ai_cmd, "AI").await {
+                Ok(_) => {
+                    self.ai_active = true;
+                }
+                Err(_) => {
+                    // W razie braku akceptacji AI przez starszy firmware przejdź bezpiecznie do trybu pollingu
+                    self.ai_active = false;
+                }
+            }
+        }
+
+        self.session_active = true;
+        self.state.connected = true;
+        Ok(())
+    }
+
+    /// Podstawia strumień dla następnego [`RigBackend::connect`] (testy bez sprzętu).
+    pub fn replace_stream<S: AsyncReaderWriter + 'static>(&mut self, stream: S) {
+        self.mock_stream = Some(Box::new(stream));
+    }
+
+    /// Zamyka łącze, które nie jest sesją: pozostałość po nieudanej albo przerwanej próbie
+    /// (`F-LOW-07`). Nic nie wysyła do radia.
+    async fn drop_link(&mut self) {
+        if let Some(mut transport) = self.transport.take() {
+            transport.close().await;
+        }
+        self.ai_active = false;
+        self.state.connected = false;
+    }
 }
 
 impl RigBackend for ElecraftBackend {
@@ -599,49 +660,12 @@ impl RigBackend for ElecraftBackend {
             if self.session_active {
                 self.disconnect().await;
             }
-
-            self.open_transport().await?;
-
-            // Faza 1: Odczyt tożsamości i stanu początkowego (Strictly Read-Only)
-            self.query_and_await_response("ID;", "ID").await?;
-            let _ = self.query_and_await_response("FA;", "FA").await?;
-            let _ = self.query_and_await_response("MD;", "MD").await;
-
-            // Wykryj obecność opcjonalnego modułu KRX3 na K3/K3S za pomocą OM;
-            if self.profile.static_subreceiver_capable
-                && self.profile.family == ElecraftProtocolFamily::K3Compatible
-            {
-                match self.query_and_await_response("OM;", "OM").await {
-                    Ok(ElecraftMessage::OptionModule(opts)) => {
-                        self.subreceiver_detected = Some(opts.contains('S'));
-                    }
-                    _ => {
-                        self.subreceiver_detected = Some(false);
-                    }
-                }
-            } else if self.profile.family == ElecraftProtocolFamily::K4 {
-                self.subreceiver_detected = Some(true);
-            } else {
-                self.subreceiver_detected = Some(false);
+            self.drop_link().await;
+            let opened = self.open_session().await;
+            if opened.is_err() {
+                self.drop_link().await;
             }
-
-            // Faza 2: Inicjalizacja sesji i Auto-Info (jeśli wspierane przez profil)
-            if self.profile.supports_auto_info {
-                let ai_cmd = ElecraftCat::set_auto_info(self.profile.preferred_auto_info_mode);
-                match self.query_and_await_response(&ai_cmd, "AI").await {
-                    Ok(_) => {
-                        self.ai_active = true;
-                    }
-                    Err(_) => {
-                        // W razie braku akceptacji AI przez starszy firmware przejdź bezpiecznie do trybu pollingu
-                        self.ai_active = false;
-                    }
-                }
-            }
-
-            self.session_active = true;
-            self.state.connected = true;
-            Ok(())
+            opened
         })
     }
 

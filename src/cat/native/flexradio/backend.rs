@@ -306,6 +306,8 @@ impl FlexRadioBackend {
         if let Some(mut conn) = self.connection.take() {
             let () = conn.disconnect().await;
         }
+        self.pending_registry.clear();
+        self.slices.clear();
         self.confirmed_ptt_state = FlexConfirmedPttState::Unknown;
         self.last_state.connected = false;
         self.tx_telemetry_enabled = false;
@@ -1055,6 +1057,8 @@ impl RigBackend for FlexRadioBackend {
                 }
             }
             let endpoint = format!("{}:{}", self.config.host, self.config.port);
+            // Pozostałość po przerwanej próbie nie jest sesją.
+            self.cleanup_failed_connection().await;
 
             let mut conn = FlexRadioConnection::connect(self.config.clone())
                 .await

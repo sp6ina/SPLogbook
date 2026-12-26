@@ -81,6 +81,12 @@ struct Sim {
     held: Option<(Reply, Vec<u8>)>,
     holding: Arc<Notify>,
     last_reply: Option<Reply>,
+    /// Ile pytań jeszcze przepuścić, zanim radio zerwie łącze bez odpowiedzi.
+    cut: Option<usize>,
+    /// Łącze zerwane przez radio.
+    closed: bool,
+    /// `false`: radio przyjmuje połączenie, ale nie kończy powitania (TCI, SmartSDR).
+    greets: bool,
 }
 
 type SharedSim = Arc<Mutex<Sim>>;
@@ -97,6 +103,9 @@ fn sim(proto: Proto) -> SharedSim {
         held: None,
         holding: Arc::default(),
         last_reply: None,
+        cut: None,
+        closed: false,
+        greets: true,
     }))
 }
 
@@ -269,6 +278,11 @@ impl Sim {
         }
         let answer = answer.unwrap_or_default();
         self.frames.push(frame);
+        if self.cut == Some(0) {
+            self.closed = true;
+            return;
+        }
+        self.cut = self.cut.map(|left| left - 1);
         if self.hold == Some(0) && !off {
             self.hold = None;
             self.held = Some((Arc::clone(reply), answer));
@@ -350,6 +364,8 @@ struct Line {
     wire: Arc<Mutex<Wire>>,
     sim: SharedSim,
     chunk: usize,
+    /// Żyje tak długo, jak sterownik trzyma port.
+    _port: Arc<()>,
 }
 
 impl AsyncRead for Line {
@@ -360,6 +376,9 @@ impl AsyncRead for Line {
     ) -> Poll<std::io::Result<()>> {
         let mut wire = lock(&self.wire);
         if wire.to_program.is_empty() {
+            if lock(&self.sim).closed {
+                return Poll::Ready(Ok(()));
+            }
             wire.wakers.push(cx.waker().clone());
             return Poll::Pending;
         }
@@ -407,6 +426,9 @@ impl AsyncWrite for Line {
         for frame in frames {
             lock(&self.sim).receive(frame, &reply);
         }
+        if lock(&self.sim).closed {
+            lock(&self.wire).wakers.drain(..).for_each(Waker::wake);
+        }
         Poll::Ready(Ok(size))
     }
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -417,31 +439,43 @@ impl AsyncWrite for Line {
     }
 }
 
-fn serial_backend(sim: &SharedSim, chunk: usize) -> (Box<dyn RigBackend>, Arc<Mutex<Wire>>) {
-    let wire = Arc::<Mutex<Wire>>::default();
-    let line = Line {
-        wire: Arc::clone(&wire),
+fn line(sim: &SharedSim, chunk: usize) -> Line {
+    Line {
+        wire: Arc::default(),
         sim: Arc::clone(sim),
         chunk,
-    };
+        _port: Arc::default(),
+    }
+}
+
+fn kenwood(line: Line) -> KenwoodBackend {
+    KenwoodBackend::with_stream(line, KENWOOD_TS590S.clone())
+}
+
+fn yaesu(line: Line) -> YaesuBackend {
+    // Bez Auto Information odczyt zadaje wszystkie pytania, więc jest więcej kroków.
+    let mut profile = YAESU_FT891.clone();
+    profile.extended_capabilities.transceive_broadcast = false;
+    YaesuBackend::with_stream(line, profile)
+}
+
+fn elecraft(line: Line) -> ElecraftBackend {
+    ElecraftBackend::with_stream(line, ELECRAFT_K3_PROFILE.clone())
+}
+
+fn icom(line: Line) -> IcomCiVBackend {
+    let config = SerialConfig::new("mem", 115_200);
+    IcomCiVBackend::with_stream(line, config, ICOM_IC7300.clone(), Some(0x94))
+}
+
+fn serial_backend(sim: &SharedSim, chunk: usize) -> (Box<dyn RigBackend>, Arc<Mutex<Wire>>) {
+    let line = line(sim, chunk);
+    let wire = Arc::clone(&line.wire);
     let backend: Box<dyn RigBackend> = match lock(sim).proto {
-        Proto::Kenwood => Box::new(KenwoodBackend::with_stream(line, KENWOOD_TS590S.clone())),
-        Proto::Yaesu => {
-            // Bez Auto Information odczyt zadaje wszystkie pytania, więc jest więcej kroków.
-            let mut profile = YAESU_FT891.clone();
-            profile.extended_capabilities.transceive_broadcast = false;
-            Box::new(YaesuBackend::with_stream(line, profile))
-        }
-        Proto::Elecraft => Box::new(ElecraftBackend::with_stream(
-            line,
-            ELECRAFT_K3_PROFILE.clone(),
-        )),
-        Proto::Icom => Box::new(IcomCiVBackend::with_stream(
-            line,
-            SerialConfig::new("mem", 115_200),
-            ICOM_IC7300.clone(),
-            Some(0x94),
-        )),
+        Proto::Kenwood => Box::new(kenwood(line)),
+        Proto::Yaesu => Box::new(yaesu(line)),
+        Proto::Elecraft => Box::new(elecraft(line)),
+        Proto::Icom => Box::new(icom(line)),
         other => panic!("{other:?} is not a serial protocol"),
     };
     (backend, wire)
@@ -457,7 +491,7 @@ async fn serve_stream(mut socket: TcpStream, sim: SharedSim) {
         let _ = send.send(bytes);
     });
     let proto = lock(&sim).proto;
-    if proto == Proto::Flex {
+    if proto == Proto::Flex && lock(&sim).greets {
         reply(b"V3.7.4\nH0123ABCD\n".to_vec());
     }
     let mut buffer = Vec::new();
@@ -477,6 +511,9 @@ async fn serve_stream(mut socket: TcpStream, sim: SharedSim) {
                 while let Some(frame) = Sim::split(proto, &mut buffer) {
                     lock(&sim).receive(frame, &reply);
                 }
+                if lock(&sim).closed {
+                    return;
+                }
             }
         }
     }
@@ -490,7 +527,12 @@ async fn serve_tci(socket: TcpStream, sim: SharedSim) {
     let reply: Reply = Arc::new(move |bytes| {
         let _ = send.send(bytes);
     });
-    reply(format!("vfo:0,0,{FIRST_HZ};modulation:0,USB;trx:0,false;ready;").into_bytes());
+    let (hz, greets) = {
+        let radio = lock(&sim);
+        (radio.hz, radio.greets)
+    };
+    let ready = if greets { "ready;" } else { "" };
+    reply(format!("vfo:0,0,{hz};modulation:0,USB;trx:0,false;{ready}").into_bytes());
     lock(&sim).last_reply = Some(Arc::clone(&reply));
     loop {
         tokio::select! {
@@ -514,6 +556,11 @@ async fn serve_tci(socket: TcpStream, sim: SharedSim) {
 async fn network_backend(sim: &SharedSim) -> Box<dyn RigBackend> {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    serve(listener, sim);
+    network_client(lock(sim).proto, port)
+}
+
+fn serve(listener: TcpListener, sim: &SharedSim) {
     let proto = lock(sim).proto;
     let radio = Arc::clone(sim);
     tokio::spawn(async move {
@@ -526,6 +573,9 @@ async fn network_backend(sim: &SharedSim) -> Box<dyn RigBackend> {
             }
         }
     });
+}
+
+fn network_client(proto: Proto, port: u16) -> Box<dyn RigBackend> {
     match proto {
         Proto::Hamlib => Box::new(HamlibBackend::new("127.0.0.1", port)),
         Proto::Flrig => Box::new(FlrigBackend::new("127.0.0.1", port)),
@@ -1044,4 +1094,183 @@ async fn v160_ptt_off_during_backoff_shortens_the_wait() {
     let delay = first_after(&rig, asked, "OFF").expect("OFF after a quick reconnect");
     assert!(delay < Duration::from_millis(5), "{delay:?}");
     assert!(!lock(&rig).transmitting);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Nieudane i przerwane łączenie (`F-LOW-07`)
+// ---------------------------------------------------------------------------------------------
+
+/// W którym miejscu i jak psuje się łączenie.
+#[derive(Debug, Clone, Copy)]
+enum Fault {
+    /// Nikt nie słucha na porcie.
+    Refused,
+    /// Radio przyjmuje połączenie, ale nie kończy powitania.
+    NoGreeting,
+    /// Radio zrywa łącze zamiast odpowiedzieć na pytanie numer `n`.
+    Cut(usize),
+    /// Radio milczy od pytania numer `n`, a program porzuca próbę.
+    Abandoned(usize),
+}
+
+impl Fault {
+    fn break_radio(self, sim: &SharedSim) {
+        let mut radio = lock(sim);
+        match self {
+            Self::Refused => {}
+            Self::NoGreeting => radio.greets = false,
+            Self::Cut(step) => radio.cut = Some(step),
+            Self::Abandoned(step) => radio.hold = Some(step),
+        }
+    }
+}
+
+/// Próba łączenia z popsutym radiem. `false`: łączenie skończyło się, zanim doszło do usterki.
+async fn connect_fails(backend: &mut dyn RigBackend, sim: &SharedSim, fault: Fault) -> bool {
+    // Pytania bez odpowiedzi mają własne limity, więc całe łączenie może trwać sekundy.
+    let limit = match fault {
+        Fault::NoGreeting => Duration::from_millis(150),
+        _ => Duration::from_secs(10),
+    };
+    let radio_is_silent = async {
+        while lock(sim).held.is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let result = tokio::select! {
+        result = timeout(limit, backend.connect()) => result.ok(),
+        () = radio_is_silent => None,
+    };
+    let happened = {
+        let radio = lock(sim);
+        radio.closed || radio.held.is_some()
+    };
+    if matches!(fault, Fault::Cut(_) | Fault::Abandoned(_)) && !happened {
+        assert!(matches!(result, Some(Ok(()))), "{fault:?}: {result:?}");
+        return false;
+    }
+    if matches!(result, Some(Ok(()))) {
+        // Brak odpowiedzi na pytanie, bez którego sesja może działać.
+        backend.disconnect().await;
+    }
+    true
+}
+
+/// Naprawione radio jest przestrojone: tylko prawdziwa rozmowa pokaże nową częstotliwość.
+async fn next_connect_talks(backend: &mut dyn RigBackend, sim: &SharedSim, context: &str) {
+    backend
+        .connect()
+        .await
+        .unwrap_or_else(|error| panic!("{context}: {error}"));
+    let state = backend.poll().await.expect("poll");
+    assert_eq!(state.frequency_hz, SECOND_HZ, "{context}");
+    assert!(state.connected, "{context}");
+    assert!(lock(sim).unknown.is_empty(), "{context}");
+}
+
+fn repair(sim: &SharedSim) {
+    let mut radio = lock(sim);
+    (radio.cut, radio.hold, radio.closed) = (None, None, false);
+    radio.greets = true;
+    radio.hz = SECOND_HZ;
+}
+
+/// Usterki kolejnych pytań; tabela kończy się na pierwszym pytaniu, którego łączenie nie zadaje.
+const STEPS: [fn(usize) -> Fault; 2] = [Fault::Cut, Fault::Abandoned];
+
+async fn serial_connect_table<B: RigBackend>(
+    proto: Proto,
+    questions: usize,
+    new: fn(Line) -> B,
+    replace: fn(&mut B, Line),
+) {
+    for fault in STEPS {
+        let mut step = 0;
+        loop {
+            let sim = sim(proto);
+            let context = format!("{proto:?} {:?}", fault(step));
+            fault(step).break_radio(&sim);
+            let first = line(&sim, usize::MAX);
+            let port = Arc::downgrade(&first._port);
+            let mut backend = new(first);
+            if !connect_fails(&mut backend, &sim, fault(step)).await {
+                break;
+            }
+            if matches!(fault(step), Fault::Cut(_)) {
+                assert_eq!(
+                    port.strong_count(),
+                    0,
+                    "{context}: the port is still in use"
+                );
+            }
+            repair(&sim);
+            replace(&mut backend, line(&sim, usize::MAX));
+            next_connect_talks(&mut backend, &sim, &context).await;
+            assert_eq!(port.strong_count(), 0, "{context}: the old port leaked");
+            step += 1;
+        }
+        assert_eq!(
+            step, questions,
+            "{proto:?}: questions asked while connecting"
+        );
+    }
+}
+
+/// Po błędzie na dowolnym kroku następne `connect()` naprawdę rozmawia z radiem, a stary port
+/// jest wolny.
+#[tokio::test(start_paused = true)]
+async fn v160_failed_connect_table_for_serial_protocols() {
+    serial_connect_table(Proto::Kenwood, 2, kenwood, KenwoodBackend::replace_stream).await;
+    serial_connect_table(Proto::Yaesu, 1, yaesu, YaesuBackend::replace_stream).await;
+    serial_connect_table(
+        Proto::Elecraft,
+        5,
+        elecraft,
+        ElecraftBackend::replace_stream,
+    )
+    .await;
+    // CI-V nie zadaje pytań przy łączeniu: pierwsza rozmowa to odczyt.
+    serial_connect_table(Proto::Icom, 0, icom, IcomCiVBackend::replace_stream).await;
+}
+
+#[tokio::test]
+async fn v160_failed_connect_table_for_network_protocols() {
+    for proto in NETWORK {
+        let mut faults = vec![Fault::Refused];
+        if matches!(proto, Proto::Tci | Proto::Flex) {
+            faults.push(Fault::NoGreeting);
+        }
+        for step in 0..12 {
+            faults.extend(STEPS.map(|fault| fault(step)));
+        }
+        let mut failures = 0;
+        for fault in faults {
+            let sim = sim(proto);
+            fault.break_radio(&sim);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let mut backend = network_client(proto, address.port());
+            if matches!(fault, Fault::Refused) {
+                drop(listener);
+                assert!(backend.connect().await.is_err(), "{proto:?}: refused");
+                serve(TcpListener::bind(address).await.unwrap(), &sim);
+            } else {
+                serve(listener, &sim);
+                if !connect_fails(backend.as_mut(), &sim, fault).await {
+                    continue;
+                }
+            }
+            failures += 1;
+            repair(&sim);
+            next_connect_talks(backend.as_mut(), &sim, &format!("{proto:?} {fault:?}")).await;
+        }
+        // Hamlib i TCI nie zadają pytań przy łączeniu, FLRig zadaje jedno.
+        let expected = match proto {
+            Proto::Hamlib => 1,
+            Proto::Tci => 2,
+            Proto::Flrig => 3,
+            _ => 6,
+        };
+        assert!(failures >= expected, "{proto:?}: only {failures} faults");
+    }
 }

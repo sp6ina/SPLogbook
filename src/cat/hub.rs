@@ -928,6 +928,14 @@ impl RigHub {
                 }
                 result.map_err(RigHubError::Service)
             }
+            // Wspólna zapora dla wszystkich dróg (`F-LOW-06`): sterownik zamieniłby taką wartość
+            // na inną, na przykład nieskończoność na pełną moc.
+            RigCommand::SetPower(watts) if !watts.is_finite() || watts < 0.0 => {
+                Err(RigHubError::Routing(RoutingError::Unsupported {
+                    rig_id: target_rig,
+                    operation: format!("SetPower({watts})"),
+                }))
+            }
             other_cmd => {
                 // Komendy niemutujące PTT są przesyłane bezpośrednio do sesji
                 handle

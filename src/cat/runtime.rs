@@ -24,7 +24,8 @@ use crate::cat::hub::{RigHub, RigHubError, RigHubSnapshot};
 use crate::cat::rig::RigCommand;
 use crate::cat::routing::{RigId, RigTarget, RoutedRigEvent};
 use crate::cat::service::{RigService, RigServiceError};
-use crate::cat::tx_stop::{TX_STOP_SETTLE_LIMIT, TxStopBoard};
+use crate::cat::tx_arbiter::TxArbiterState;
+use crate::cat::tx_stop::{PttOffTicket, TX_STOP_SETTLE_LIMIT, TxClaim, TxStopBoard};
 
 /// Aktywny odbiornik huba jako cel sekwencji strojenia.
 struct ActiveRxSink<'a>(&'a mut RigHub);
@@ -181,6 +182,17 @@ fn release_in_background(
     timeout: Duration,
 ) -> impl Future<Output = Result<(), CatRuntimeError>> + Send + use<> {
     let ticket = tx_stop.request_off(&target_rig);
+    settle_in_background(hub, snapshot_cache, target_rig, ticket, timeout)
+}
+
+/// Uzgadnia stan arbitra po zgłoszonym `PTT OFF` we własnym zadaniu.
+fn settle_in_background(
+    hub: Arc<TokioMutex<RigHub>>,
+    snapshot_cache: Arc<StdRwLock<RigHubSnapshot>>,
+    target_rig: RigId,
+    ticket: PttOffTicket,
+    timeout: Duration,
+) -> impl Future<Output = Result<(), CatRuntimeError>> + Send + use<> {
     wait_for_stop(timeout, async move {
         let mut hub = hub.lock().await;
         let command_id = hub.next_command_id();
@@ -746,6 +758,16 @@ impl CatRuntime {
         target_rig: RigId,
         timeout: Duration,
     ) -> impl Future<Output = Result<(), CatRuntimeError>> + Send + use<> {
+        let request = self.request_tx_claimed(target_rig, timeout);
+        async move { request.await.1 }
+    }
+
+    /// Jak [`Self::request_tx_confirmed`]; [`TxClaim`] mówi, co trzeba później wyłączyć.
+    pub(crate) fn request_tx_claimed(
+        &self,
+        target_rig: RigId,
+        timeout: Duration,
+    ) -> impl Future<Output = (TxClaim, Result<(), CatRuntimeError>)> + Send + use<> {
         // `10B.1j` (`R3-MED-02`): żądanie jest „w toku” od razu (także w oczekiwaniu na hub),
         // a migawka z wynikiem trafia do GUI, zanim przestanie nim być.
         let in_flight = TxRequestInFlight::new(&self.tx_requests);
@@ -764,14 +786,38 @@ impl CatRuntime {
                 _in_flight: in_flight,
             };
             let rig_id = keying.rig_id.clone();
+            let unknown_before = keying.hub.tx_arbiter().is_unknown();
             let result = keying
                 .hub
                 .request_tx_permitted(&rig_id, permit, timeout)
                 .await
                 .map_err(CatRuntimeError::Hub);
             keying.finished = true;
-            result
+            let claim = match (keying.hub.tx_arbiter().state(), &result) {
+                (TxArbiterState::Owned { command_id, .. }, Ok(())) => TxClaim::Owned(*command_id),
+                (TxArbiterState::Unknown { .. }, Err(_)) if !unknown_before => TxClaim::Unconfirmed,
+                _ => TxClaim::NotSent,
+            };
+            (claim, result)
         }
+    }
+
+    /// Wyłącza nadawanie, które zaczęła kończąca się sesja. `None`: nie ma czego wyłączać albo
+    /// radio nadaje już dla kogoś innego.
+    pub(crate) fn release_tx_claimed(
+        &self,
+        target_rig: RigId,
+        claim: TxClaim,
+        timeout: Duration,
+    ) -> Option<impl Future<Output = Result<(), CatRuntimeError>> + Send + use<>> {
+        let ticket = self.tx_stop.request_off_for(&target_rig, claim)?;
+        Some(settle_in_background(
+            Arc::clone(&self.hub),
+            Arc::clone(&self.snapshot),
+            target_rig,
+            ticket,
+            timeout,
+        ))
     }
 
     /// Bezpiecznie i asynchronicznie żąda wyłączenia nadawania (PTT off) z potwierdzeniem z arbitra nadawania.

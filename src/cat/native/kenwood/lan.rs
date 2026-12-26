@@ -311,23 +311,13 @@ impl KenwoodLanTransport {
                             .await
                             .map_err(|e| e.to_rig_error(CatBackendKind::Kenwood, &self.endpoint))?;
 
-                        let id_resp = self.read_frame().await?;
                         // 1 = zalogowano; 0 = odmowa poświadczeń.
-                        if id_resp.command == "##ID" && id_resp.argument == "1" {
+                        if self.read_login_reply().await? {
                             Ok(())
-                        } else if id_resp.command == "##ID" && id_resp.argument == "0" {
+                        } else {
                             Err(RigError::Protocol {
                                 detail: "Kenwood LAN authentication failed (invalid credentials)"
                                     .to_string(),
-                            })
-                        } else {
-                            // `10B.1a` (`C-01`): echo ramki logowania (`##ID<konto><hasło>`)
-                            // nie może trafić do błędu sesji ani do raportu diagnostyki.
-                            Err(RigError::Protocol {
-                                detail: crate::cat::frame_log::redact_kns_login(format!(
-                                    "unexpected Kenwood LAN login response: {}{}",
-                                    id_resp.command, id_resp.argument
-                                )),
                             })
                         }
                     }
@@ -350,6 +340,43 @@ impl KenwoodLanTransport {
             other => Err(RigError::Protocol {
                 detail: format!("expected ##CN handshake response, got: {other}"),
             }),
+        }
+    }
+
+    /// Odpowiedź na logowanie: czy radio je przyjęło.
+    ///
+    /// Zamiast `##ID0;`/`##ID1;` może przyjść echo ramki `##ID<konto><hasło>`, także ucięte
+    /// (`F-LOW-07`). Bez początku `##ID` nie da się go rozpoznać, więc treść innej odpowiedzi
+    /// nie trafia ani do błędu, ani do diagnostyki.
+    async fn read_login_reply(&mut self) -> Result<bool, RigError> {
+        let unexpected = || RigError::Protocol {
+            detail: "unexpected Kenwood LAN login response".to_string(),
+        };
+        loop {
+            let Some((frame, consumed)) = self
+                .decode_buffer(self.framed.buffer())
+                .map_err(|_| unexpected())?
+            else {
+                self.framed
+                    .read_chunk()
+                    .await
+                    .map_err(|e| e.to_rig_error(CatBackendKind::Kenwood, &self.endpoint))?;
+                continue;
+            };
+            let accepted = match (frame.command.as_str(), frame.argument.as_str()) {
+                ("", _) => {
+                    self.framed.consume(consumed);
+                    continue;
+                }
+                ("##ID", "1") => true,
+                ("##ID", "0") => false,
+                _ => {
+                    self.framed.consume_redacted(consumed, KNS_ID_REDACTED);
+                    return Err(unexpected());
+                }
+            };
+            self.framed.consume(consumed);
+            return Ok(accepted);
         }
     }
 

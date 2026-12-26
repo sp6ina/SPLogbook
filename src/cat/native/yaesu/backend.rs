@@ -423,6 +423,21 @@ impl YaesuBackend {
             }
         }
     }
+
+    /// Podstawia strumień dla następnego [`RigBackend::connect`] (testy bez sprzętu).
+    pub fn replace_stream<S: AsyncReaderWriter + 'static>(&mut self, stream: S) {
+        self.mock_stream = Some(Box::new(stream));
+    }
+
+    /// Zamyka łącze, które nie jest sesją: pozostałość po nieudanej albo przerwanej próbie
+    /// (`F-LOW-07`). Nic nie wysyła do radia.
+    async fn drop_link(&mut self) {
+        if let Some(mut transport) = self.transport.take() {
+            transport.close().await;
+        }
+        self.ai_active = false;
+        self.state.connected = false;
+    }
 }
 
 impl RigBackend for YaesuBackend {
@@ -453,7 +468,10 @@ impl RigBackend for YaesuBackend {
         Box::pin(async move {
             let endpoint = self.endpoint_name();
 
-            // 1. Inicjalizacja transportu
+            // 1. Inicjalizacja transportu; pozostałość po przerwanej próbie nie jest sesją
+            if !self.state.connected {
+                self.drop_link().await;
+            }
             self.ensure_transport()?;
 
             // 2. Bezpieczny odczyt probe (wyłącznie odczyt częstotliwości FA;, pod żadnym pozorem nie dotykamy PTT)

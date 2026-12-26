@@ -349,6 +349,15 @@ where
         self.buffer.drain(..count);
     }
 
+    /// Jak [`Self::consume`], ale do diagnostyki trafia `placeholder` zamiast treści.
+    pub fn consume_redacted(&mut self, amount: usize, placeholder: &str) {
+        let count = amount.min(self.buffer.len());
+        if let Some(tap) = &self.frame_tap {
+            tap.record_redacted(FrameDirection::Rx, count, placeholder);
+        }
+        self.buffer.drain(..count);
+    }
+
     /// Czyści bufor odbiorczy.
     pub fn clear_buffer(&mut self) {
         self.buffer.clear();

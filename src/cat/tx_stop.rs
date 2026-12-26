@@ -411,6 +411,18 @@ impl Drop for TxPermit {
     }
 }
 
+/// Co wyszło z ON zgłoszonego przez sesję, która może się skończyć (klient proxy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TxClaim {
+    /// Na pewno nic nie zostało do wyłączenia: hub był zajęty, radio nie ma nadajnika albo ON
+    /// zostało anulowane i radio odbiera.
+    NotSent,
+    /// ON mogło dotrzeć do radia, ale nikt tego nie potwierdził.
+    Unconfirmed,
+    /// Nadawanie tej sesji, z numerem polecenia w arbitrze.
+    Owned(RigCommandId),
+}
+
 /// Zgłoszone `PTT OFF`: zatrzask już jest ustawiony, zostało uzgodnienie stanu arbitra.
 #[derive(Debug, Clone)]
 pub struct PttOffTicket {
@@ -563,8 +575,33 @@ impl TxStopBoard {
         self.off(rig_id, true)
     }
 
-    fn off(&self, rig_id: &RigId, force: bool) -> PttOffTicket {
+    /// OFF zlecone przez strażnika sesji, a nie przez człowieka: tylko dla nadawania, które ta
+    /// sesja zaczęła. `None`, gdy radio nadaje dla kogoś innego albo nie nadaje wcale.
+    pub(crate) fn request_off_for(&self, rig_id: &RigId, claim: TxClaim) -> Option<PttOffTicket> {
         let state = lock(&self.state);
+        let ours = match (&state.tx, claim) {
+            (Some(TxArbiterState::Owned { command_id, .. }), TxClaim::Owned(own)) => {
+                *command_id == own
+            }
+            (
+                Some(TxArbiterState::Releasing { .. } | TxArbiterState::Unknown { .. }),
+                TxClaim::Owned(_) | TxClaim::Unconfirmed,
+            ) => true,
+            _ => false,
+        };
+        let has_transmitter = state
+            .lines
+            .get(rig_id)
+            .is_some_and(|rig| rig.has_transmitter);
+        (ours && state.may_transmit(rig_id, has_transmitter))
+            .then(|| Self::off_locked(&state, rig_id, false))
+    }
+
+    fn off(&self, rig_id: &RigId, force: bool) -> PttOffTicket {
+        Self::off_locked(&lock(&self.state), rig_id, force)
+    }
+
+    fn off_locked(state: &BoardState, rig_id: &RigId, force: bool) -> PttOffTicket {
         let rig = state.lines.get(rig_id);
         let (mut latched, mut cancelled_on) = (None, false);
         if let Some(rig) = rig {

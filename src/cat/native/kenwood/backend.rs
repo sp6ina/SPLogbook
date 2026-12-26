@@ -723,6 +723,91 @@ impl KenwoodBackend {
             }
         }
     }
+
+    /// Otwiera łącze i sprawdza, że radio odpowiada.
+    async fn open_session(&mut self) -> Result<(), RigError> {
+        let endpoint = self.endpoint_name();
+
+        // 1. Inicjalizacja warstwy I/O
+        if let Some(mock) = self.mock_stream.take() {
+            if let Some(ref lan_cfg) = self.lan_config {
+                let lan =
+                    KenwoodLanTransport::from_stream_tapped(mock, lan_cfg, self.frame_tap.clone())
+                        .await?;
+                self.transport = Some(lan.into_framed());
+            } else {
+                let framed = AsyncFramedTransport::from_stream(
+                    mock,
+                    1024,
+                    Duration::from_millis(1000),
+                    Duration::from_millis(1000),
+                );
+                self.transport = Some((framed).with_frame_tap(self.frame_tap.clone()));
+            }
+        } else if let Some(ref lan_cfg) = self.lan_config {
+            let lan = KenwoodLanTransport::connect_tapped(lan_cfg, self.frame_tap.clone()).await?;
+            self.transport = Some(lan.into_framed());
+        } else if let Some(ref serial_cfg) = self.serial_config {
+            let stream = open_serial_stream(serial_cfg)
+                .map_err(|e| e.to_rig_error(CatBackendKind::Kenwood, &endpoint))?;
+            let framed = AsyncFramedTransport::from_stream(
+                Box::new(stream) as Box<dyn AsyncReaderWriter>,
+                serial_cfg.max_buffer_size,
+                serial_cfg.read_timeout,
+                serial_cfg.write_timeout,
+            );
+            self.transport = Some((framed).with_frame_tap(self.frame_tap.clone()));
+        } else {
+            return Err(RigError::Connect {
+                endpoint,
+                detail: "missing transport configuration".to_string(),
+            });
+        }
+
+        // 2. Rygorystyczny test obecności radia (Probe) — wyłącznie komendy bezpieczne READ-ONLY!
+        // Zakaz jakiegokolwiek załączania PTT podczas connect/probe!
+        // `IF;` jest udokumentowany tylko dla TS-590S/TS-590SG; fallback używa `ID;`
+        // (udokumentowany dla wszystkich czterech obsługiwanych modeli).
+        let probe_res = self
+            .roundtrip_command(KenwoodCat::read_freq_cmd(false), "FA")
+            .await;
+        if probe_res.is_err() {
+            let _ = self
+                .roundtrip_command(KenwoodCat::read_id_cmd(), "ID")
+                .await?;
+        }
+
+        // 3. Włączenie Auto Information (AI2) jeśli profil wspiera transceive_broadcast
+        if self.profile.extended_capabilities.transceive_broadcast {
+            let ai_cmd = KenwoodCat::set_ai_cmd(2);
+            if self.roundtrip_command(&ai_cmd, "AI").await.is_ok() {
+                self.ai_active = true;
+            }
+        }
+
+        self.confirmed_ptt = false;
+        self.ptt_commanded = false;
+        self.ptt_frame_seen = false;
+        self.ptt_read_in_poll = false;
+        self.state.ptt = false;
+        self.state.connected = true;
+        Ok(())
+    }
+
+    /// Podstawia strumień dla następnego [`RigBackend::connect`] (testy bez sprzętu).
+    pub fn replace_stream<S: AsyncReaderWriter + 'static>(&mut self, stream: S) {
+        self.mock_stream = Some(Box::new(stream));
+    }
+
+    /// Zamyka łącze, które nie jest sesją: pozostałość po nieudanej albo przerwanej próbie
+    /// (`F-LOW-07`). Nic nie wysyła do radia.
+    async fn drop_link(&mut self) {
+        if let Some(mut transport) = self.transport.take() {
+            transport.close().await;
+        }
+        self.ai_active = false;
+        self.state.connected = false;
+    }
 }
 
 impl RigBackend for KenwoodBackend {
@@ -751,80 +836,15 @@ impl RigBackend for KenwoodBackend {
 
     fn connect(&mut self) -> BoxFuture<'_, Result<(), RigError>> {
         Box::pin(async move {
-            if self.transport.is_some() {
+            if self.transport.is_some() && self.state.connected {
                 return Ok(());
             }
-
-            let endpoint = self.endpoint_name();
-
-            // 1. Inicjalizacja warstwy I/O
-            if let Some(mock) = self.mock_stream.take() {
-                if let Some(ref lan_cfg) = self.lan_config {
-                    let lan = KenwoodLanTransport::from_stream_tapped(
-                        mock,
-                        lan_cfg,
-                        self.frame_tap.clone(),
-                    )
-                    .await?;
-                    self.transport = Some(lan.into_framed());
-                } else {
-                    let framed = AsyncFramedTransport::from_stream(
-                        mock,
-                        1024,
-                        Duration::from_millis(1000),
-                        Duration::from_millis(1000),
-                    );
-                    self.transport = Some((framed).with_frame_tap(self.frame_tap.clone()));
-                }
-            } else if let Some(ref lan_cfg) = self.lan_config {
-                let lan =
-                    KenwoodLanTransport::connect_tapped(lan_cfg, self.frame_tap.clone()).await?;
-                self.transport = Some(lan.into_framed());
-            } else if let Some(ref serial_cfg) = self.serial_config {
-                let stream = open_serial_stream(serial_cfg)
-                    .map_err(|e| e.to_rig_error(CatBackendKind::Kenwood, &endpoint))?;
-                let framed = AsyncFramedTransport::from_stream(
-                    Box::new(stream) as Box<dyn AsyncReaderWriter>,
-                    serial_cfg.max_buffer_size,
-                    serial_cfg.read_timeout,
-                    serial_cfg.write_timeout,
-                );
-                self.transport = Some((framed).with_frame_tap(self.frame_tap.clone()));
-            } else {
-                return Err(RigError::Connect {
-                    endpoint,
-                    detail: "missing transport configuration".to_string(),
-                });
+            self.drop_link().await;
+            let opened = self.open_session().await;
+            if opened.is_err() {
+                self.drop_link().await;
             }
-
-            // 2. Rygorystyczny test obecności radia (Probe) — wyłącznie komendy bezpieczne READ-ONLY!
-            // Zakaz jakiegokolwiek załączania PTT podczas connect/probe!
-            // `IF;` jest udokumentowany tylko dla TS-590S/TS-590SG; fallback używa `ID;`
-            // (udokumentowany dla wszystkich czterech obsługiwanych modeli).
-            let probe_res = self
-                .roundtrip_command(KenwoodCat::read_freq_cmd(false), "FA")
-                .await;
-            if probe_res.is_err() {
-                let _ = self
-                    .roundtrip_command(KenwoodCat::read_id_cmd(), "ID")
-                    .await?;
-            }
-
-            // 3. Włączenie Auto Information (AI2) jeśli profil wspiera transceive_broadcast
-            if self.profile.extended_capabilities.transceive_broadcast {
-                let ai_cmd = KenwoodCat::set_ai_cmd(2);
-                if self.roundtrip_command(&ai_cmd, "AI").await.is_ok() {
-                    self.ai_active = true;
-                }
-            }
-
-            self.confirmed_ptt = false;
-            self.ptt_commanded = false;
-            self.ptt_frame_seen = false;
-            self.ptt_read_in_poll = false;
-            self.state.ptt = false;
-            self.state.connected = true;
-            Ok(())
+            opened
         })
     }
 

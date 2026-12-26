@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Mariusz WoÅºniak (SP6INA)
 
 use crate::cat::hamlib::RigState;
+use crate::cat::tx_stop::TxClaim;
 use std::sync::Arc;
 use std::sync::RwLock;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -391,15 +392,17 @@ fn dispatch_command_scaled(trimmed: &str, state: &RigState, max_power_watts: f32
             }
             match args[0].to_ascii_uppercase().as_str() {
                 "RFPOWER" => match args[1].parse::<f32>() {
-                    Ok(norm) => {
-                        let watts = norm.clamp(0.0, 1.0) * max_power_watts;
+                    // Poza `0.0–1.0` (także `NaN`, `inf` i waty podane zamiast ułamka) nic nie
+                    // trafia do radia: przycięcie dawałoby pełną moc.
+                    Ok(norm) if (0.0..=1.0).contains(&norm) => {
+                        let watts = norm.abs() * max_power_watts;
                         let mut dispatch_result = Dispatch::ok(format!("RPRT {}\n", rprt::OK));
                         dispatch_result
                             .commands
                             .push(RigServerCommand::SetPower(watts));
                         dispatch_result
                     }
-                    Err(_) => Dispatch::rprt(rprt::EINVAL),
+                    _ => Dispatch::rprt(rprt::EINVAL),
                 },
                 _ => Dispatch::rprt(rprt::ENIMPL),
             }
@@ -783,9 +786,16 @@ impl HamlibProxyServer {
 /// Pamięta, że ten klient załączył TX, i zwalnia je przy każdym końcu sesji: EOF, zerwane
 /// połączenie, błąd zapisu, zatrzymanie serwera, a także anulowanie zadania sesji (wtedy
 /// zwolnienie jest zlecane w `Drop`). Zwalnia wyłącznie TX załączone przez tę sesję.
+///
+/// Uzbraja się przed wysłaniem ON (`F-LOW-06`): także ON bez odpowiedzi mogło włączyć nadajnik.
+/// Rozbraja się po potwierdzonym RX albo gdy na pewno nic nie zostało wysłane.
 struct ProxyTxGuard {
-    /// Runtime i radio, na których ta sesja załączyła TX (`None`, gdy nie nadaje).
-    engaged: Option<(crate::cat::runtime::CatRuntime, crate::cat::routing::RigId)>,
+    /// Runtime i radio, na których ta sesja żądała TX, i wynik tego żądania.
+    engaged: Option<(
+        crate::cat::runtime::CatRuntime,
+        crate::cat::routing::RigId,
+        TxClaim,
+    )>,
     /// Runtime i radio, któremu ta sesja przekazała tekst CW (`None` po `\stop_morse`).
     cw_keying: Option<(crate::cat::runtime::CatRuntime, crate::cat::routing::RigId)>,
 }
@@ -796,6 +806,33 @@ impl ProxyTxGuard {
             engaged: None,
             cw_keying: None,
         }
+    }
+
+    /// Żąda TX w imieniu tej sesji.
+    async fn key(
+        &mut self,
+        rt: &crate::cat::runtime::CatRuntime,
+        rig_id: &crate::cat::routing::RigId,
+    ) -> Result<(), crate::cat::runtime::CatRuntimeError> {
+        let request = rt.request_tx_claimed(rig_id.clone(), PROXY_CAT_TIMEOUT);
+        let armed = (rt.clone(), rig_id.clone(), TxClaim::Unconfirmed);
+        let previous = self.engaged.replace(armed);
+        let (claim, result) = request.await;
+        self.engaged = match claim {
+            // Odrzucone powtórne ON nie odbiera sesji nadawania, które już ma.
+            TxClaim::NotSent => previous,
+            claim => Some((rt.clone(), rig_id.clone(), claim)),
+        };
+        result
+    }
+
+    /// Zgłasza OFF dla TX tej sesji; `None`, gdy nie ma czego wyłączać.
+    fn begin_release(
+        &self,
+    ) -> Option<impl Future<Output = Result<(), crate::cat::runtime::CatRuntimeError>> + Send + use<>>
+    {
+        let (rt, rig_id, claim) = self.engaged.as_ref()?;
+        rt.release_tx_claimed(rig_id.clone(), *claim, PROXY_CAT_TIMEOUT)
     }
 
     /// Odnotowuje wykonane polecenie CW tej sesji.
@@ -828,17 +865,17 @@ impl ProxyTxGuard {
         {
             log::warn!("[HamlibProxy] Zatrzymanie CW po zakończeniu sesji na '{rig_id}': {e}");
         }
-        let Some((rt, rig_id)) = &self.engaged else {
-            return;
+        let result = match self.begin_release() {
+            Some(released) => released.await,
+            None => Ok(()),
         };
-        match rt
-            .release_tx_confirmed(rig_id.clone(), PROXY_CAT_TIMEOUT)
-            .await
-        {
+        match result {
             Ok(()) => self.engaged = None,
-            Err(e) => log::warn!(
-                "[HamlibProxy] Zwolnienie TX po zakończeniu sesji na '{rig_id}' nie powiodło się: {e}"
-            ),
+            Err(e) => {
+                log::warn!(
+                    "[HamlibProxy] Zwolnienie TX po zakończeniu sesji nie powiodło się: {e}"
+                );
+            }
         }
     }
 }
@@ -861,15 +898,12 @@ impl Drop for ProxyTxGuard {
                 }
             });
         }
-        if let (Some((rt, rig_id)), Ok(handle)) =
-            (self.engaged.take(), tokio::runtime::Handle::try_current())
+        if let Ok(handle) = tokio::runtime::Handle::try_current()
+            && let Some(released) = self.begin_release()
         {
             handle.spawn(async move {
-                if let Err(e) = rt
-                    .release_tx_confirmed(rig_id.clone(), PROXY_CAT_TIMEOUT)
-                    .await
-                {
-                    log::warn!("[HamlibProxy] Zwolnienie TX anulowanej sesji na '{rig_id}': {e}");
+                if let Err(e) = released.await {
+                    log::warn!("[HamlibProxy] Zwolnienie TX anulowanej sesji: {e}");
                 }
             });
         }
@@ -947,14 +981,10 @@ async fn execute_proxy_command(
             {
                 return Err(HamlibErrorCode::FunctionNotAvailable);
             }
-            rt.request_tx_confirmed(r_id.clone(), PROXY_CAT_TIMEOUT)
-                .await
-                .map_err(|e| {
-                    log::warn!("[HamlibProxy] Odrzucono załączenie PTT przez TxArbiter: {e}");
-                    map_cat_error_to_hamlib(&e)
-                })?;
-            guard.engaged = Some((rt.clone(), r_id.clone()));
-            Ok(())
+            guard.key(rt, r_id).await.map_err(|e| {
+                log::warn!("[HamlibProxy] Odrzucono załączenie PTT przez TxArbiter: {e}");
+                map_cat_error_to_hamlib(&e)
+            })
         }
         RigServerCommand::SetPtt(false) => {
             rt.release_tx_confirmed(r_id.clone(), PROXY_CAT_TIMEOUT)
@@ -2156,6 +2186,107 @@ mod tests {
             runtime.snapshot().tx_state,
             crate::cat::tx_arbiter::TxArbiterState::Idle
         ));
+    }
+
+    /// Klient kończy połączenie, a sesja proxy razem ze strażnikiem się zamyka.
+    async fn leave(client: tokio::net::TcpStream, task: tokio::task::JoinHandle<()>) {
+        drop(client);
+        task.await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    /// `v1.6.0` 5A (`F-LOW-06`): ON zakończone błędem mogło włączyć nadajnik. Gdy klient
+    /// odejdzie, sesja wysyła OFF i radio odbiera.
+    #[tokio::test]
+    async fn v160_proxy_releases_an_unconfirmed_on_when_the_client_leaves() {
+        use crate::cat::tx_arbiter::TxArbiterState;
+        let (runtime, rig_id, log) = crate::cat::test_support::failing_on_runtime().await;
+        let (mut client, _stop_tx, task) = proxy_session(runtime.clone(), rig_id).await;
+
+        assert_ne!(exchange(&mut client, "T 1\n").await, "RPRT 0\n");
+        assert!(matches!(
+            runtime.snapshot().tx_state,
+            TxArbiterState::Unknown { .. }
+        ));
+        leave(client, task).await;
+        assert_eq!(*log.lock().unwrap(), ["SetPtt(true)", "SetPtt(false)"]);
+        assert_eq!(runtime.snapshot().tx_state, TxArbiterState::Idle);
+    }
+
+    /// `v1.6.0` 5A: koniec sesji nie wyłącza nadawania, które zaczął ktoś inny — ani gdy hub
+    /// odmówił tej sesji, ani gdy jej własne nadawanie zakończył operator.
+    #[tokio::test]
+    async fn v160_proxy_session_never_releases_the_transmission_of_somebody_else() {
+        let (runtime, rig_id, log) = crate::cat::test_support::counting_runtime(false).await;
+        let timeout = std::time::Duration::from_secs(1);
+        let key = || runtime.request_tx_confirmed(rig_id.clone(), timeout);
+        let release = || runtime.release_tx_confirmed(rig_id.clone(), timeout);
+        let sent = || log.lock().unwrap().len();
+
+        let (mut client, _stop_tx, task) = proxy_session(runtime.clone(), rig_id.clone()).await;
+        key().await.unwrap();
+        assert_eq!(exchange(&mut client, "T 1\n").await, "RPRT -14\n");
+        leave(client, task).await;
+        assert_eq!(sent(), 1, "{:?}", log.lock().unwrap());
+        release().await.unwrap();
+
+        let (mut client, _stop_tx, task) = proxy_session(runtime.clone(), rig_id.clone()).await;
+        assert_eq!(exchange(&mut client, "T 1\n").await, "RPRT 0\n");
+        // Powtórzone ON jest odrzucone i nie odbiera sesji jej nadawania.
+        assert_eq!(exchange(&mut client, "T 1\n").await, "RPRT -14\n");
+        release().await.unwrap();
+        key().await.unwrap();
+        assert_eq!(sent(), 5);
+        leave(client, task).await;
+        assert_eq!(sent(), 5, "{:?}", log.lock().unwrap());
+        release().await.unwrap();
+
+        let (mut client, _stop_tx, task) = proxy_session(runtime.clone(), rig_id.clone()).await;
+        assert_eq!(exchange(&mut client, "T 1\n").await, "RPRT 0\n");
+        assert_eq!(exchange(&mut client, "T 1\n").await, "RPRT -14\n");
+        leave(client, task).await;
+        assert_eq!(
+            sent(),
+            8,
+            "own transmission must end: {:?}",
+            log.lock().unwrap()
+        );
+    }
+
+    /// `v1.6.0` 5A (`F-LOW-06`): moc spoza `0.0–1.0` nie trafia do radia żadną drogą.
+    #[tokio::test]
+    async fn v160_power_outside_the_scale_never_reaches_the_rig() {
+        use crate::cat::rig::RigCommand;
+        let (runtime, rig_id, log) = crate::cat::test_support::counting_runtime(false).await;
+        let (mut client, _stop_tx, _task) = proxy_session(runtime.clone(), rig_id.clone()).await;
+        for level in [
+            "NaN", "-nan", "inf", "-inf", "1e40", "-0.1", "1.01", "50", "x",
+        ] {
+            let reply = exchange(&mut client, &format!("\\set_level RFPOWER {level}\n")).await;
+            assert_eq!(reply, "RPRT -1\n", "{level}");
+        }
+        for watts in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+            let sent = runtime
+                .execute_cmd_for_rig(
+                    rig_id.clone(),
+                    RigCommand::SetPower(watts),
+                    std::time::Duration::from_secs(1),
+                )
+                .await;
+            assert!(sent.is_err(), "{watts}");
+        }
+        assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
+        for (level, watts) in [
+            ("0", "0.0"),
+            ("-0.0", "0.0"),
+            ("0.5", "50.0"),
+            ("1.0", "100.0"),
+        ] {
+            let reply = exchange(&mut client, &format!("\\set_level RFPOWER {level}\n")).await;
+            assert_eq!(reply, "RPRT 0\n", "{level}");
+            let last = log.lock().unwrap().last().cloned().unwrap();
+            assert_eq!(last, format!("SetPower({watts})"), "{level}");
+        }
     }
 
     /// H-03: proxy uruchomione, zanim CAT wystartował, wykonuje polecenia na runtime

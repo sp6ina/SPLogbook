@@ -26,6 +26,8 @@ pub(crate) struct CountingRig {
     cw_delay: Duration,
     /// Tyle radio przyjmuje `SetPtt(true)`; nadaje od początku tego czasu.
     on_delay: Duration,
+    /// Radio włącza nadawanie, ale polecenie kończy się błędem.
+    on_fails: bool,
 }
 
 impl RigBackend for CountingRig {
@@ -55,6 +57,9 @@ impl RigBackend for CountingRig {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(format!("{command:?}"));
+        if self.on_fails && matches!(command, RigCommand::SetPtt(true)) {
+            return Box::pin(std::future::ready(Err(RigError::NotConnected)));
+        }
         let delay = match command {
             RigCommand::SendCw(_) => self.cw_delay,
             RigCommand::SetPtt(true) => self.on_delay,
@@ -76,7 +81,7 @@ impl RigBackend for CountingRig {
 /// Runtime z jednym radiem `rig-1` ([`CountingRig`]); `active_rx` ustawia je jako aktywny
 /// cel odbiorczy.
 pub(crate) async fn counting_runtime(active_rx: bool) -> (CatRuntime, RigId, CommandLog) {
-    let (runtime, rig_id, log) = runtime_with(Duration::ZERO, Duration::ZERO).await;
+    let (runtime, rig_id, log) = runtime_with(Duration::ZERO, Duration::ZERO, false).await;
     if active_rx {
         runtime.set_active_rx(RigTarget::rig_only(rig_id.clone()));
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -87,15 +92,24 @@ pub(crate) async fn counting_runtime(active_rx: bool) -> (CatRuntime, RigId, Com
 /// Runtime z jednym radiem `rig-1`, którego backend „nadaje” każde `SendCw` przez `cw_delay`
 /// (polecenie trwa, a kolejka klucza czeka) — do testów pierwszeństwa `Abort`.
 pub(crate) async fn slow_cw_runtime(cw_delay: Duration) -> (CatRuntime, RigId, CommandLog) {
-    runtime_with(cw_delay, Duration::ZERO).await
+    runtime_with(cw_delay, Duration::ZERO, false).await
 }
 
 /// Runtime z jednym radiem `rig-1`, które przyjmuje `SetPtt(true)` przez `on_delay`.
 pub(crate) async fn slow_on_runtime(on_delay: Duration) -> (CatRuntime, RigId, CommandLog) {
-    runtime_with(Duration::ZERO, on_delay).await
+    runtime_with(Duration::ZERO, on_delay, false).await
 }
 
-async fn runtime_with(cw_delay: Duration, on_delay: Duration) -> (CatRuntime, RigId, CommandLog) {
+/// Runtime z jednym radiem `rig-1`, które nadaje, choć `SetPtt(true)` kończy się błędem.
+pub(crate) async fn failing_on_runtime() -> (CatRuntime, RigId, CommandLog) {
+    runtime_with(Duration::ZERO, Duration::ZERO, true).await
+}
+
+async fn runtime_with(
+    cw_delay: Duration,
+    on_delay: Duration,
+    on_fails: bool,
+) -> (CatRuntime, RigId, CommandLog) {
     let log: CommandLog = Arc::new(Mutex::new(Vec::new()));
     let mut hub = crate::cat::hub::RigHub::new();
     let rig_id = RigId::new("rig-1").expect("valid rig id");
@@ -106,6 +120,7 @@ async fn runtime_with(cw_delay: Duration, on_delay: Duration) -> (CatRuntime, Ri
             ptt: false,
             cw_delay,
             on_delay,
+            on_fails,
         }),
         Duration::from_millis(20),
     );
@@ -255,6 +270,7 @@ pub(crate) async fn counting_station(ids: &[&str]) -> (CatRuntime, Vec<(RigId, C
                 ptt: false,
                 cw_delay: Duration::ZERO,
                 on_delay: Duration::ZERO,
+                on_fails: false,
             }),
             Duration::from_millis(20),
         );

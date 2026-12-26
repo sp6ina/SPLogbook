@@ -31,8 +31,7 @@ use std::time::{Duration, Instant};
 pub const FRAME_LOG_CAPACITY: usize = 4000;
 /// Najwięcej bajtów ramki zachowywanych w buforze (O2); reszta jest opisana `…(+N B)`.
 pub const MAX_FRAME_BYTES: usize = 256;
-/// Zastępnik ramki logowania KNS (O7).
-pub const KNS_ID_REDACTED: &str = "##ID[REDACTED];";
+pub use crate::core::redact::{KNS_ID_REDACTED, redact_kns_login};
 
 /// Kierunek wpisu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -200,7 +199,7 @@ impl FrameLog {
     /// Zredagowany błąd sesji (`ERR`): ogólna redakcja i logowanie KNS (`10B.1a`, `C-01`).
     pub fn error(&self, text: impl FnOnce() -> String) {
         if self.is_enabled() {
-            let text = redact_kns_login(crate::core::redact::redact_sensitive_info(&text()));
+            let text = crate::core::redact::redact_sensitive_info(&text());
             self.push(FrameDirection::Err, text.len(), text);
         }
     }
@@ -406,47 +405,6 @@ fn push_escaped(out: &mut String, c: char, ascii_or_decoded: bool) {
         }
         c => out.push(c),
     }
-}
-
-/// Ramka logowania KNS `##ID<konto><hasło>;` (dowolna wielkość liter, więcej niż jeden
-/// znak argumentu) → [`KNS_ID_REDACTED`]. Odpowiedzi `##ID0;`/`##ID1;` zostają.
-///
-/// Argument kończy `;` albo koniec linii (komunikat błędu bez `;`). `10B.1a` (`C-01`): krótka
-/// odpowiedź (`##ID0;`) nie przerywa skanowania — każde kolejne `##ID…` w tekście (ramka,
-/// komunikat błędu, cały raport) jest sprawdzane; pętla bez rekursji.
-#[must_use]
-pub fn redact_kns_login(text: String) -> String {
-    // `to_ascii_uppercase` nie zmienia długości bajtowej, więc indeksy są wspólne.
-    let upper = text.to_ascii_uppercase();
-    if !upper.contains("##ID") {
-        return text;
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut pos = 0;
-    while let Some(found) = upper[pos..].find("##ID") {
-        let start = pos + found;
-        let arg_start = start + 4;
-        let end = upper[arg_start..]
-            .find([';', '\n'])
-            .map_or(text.len(), |i| {
-                let at = arg_start + i;
-                if upper.as_bytes()[at] == b';' {
-                    at + 1
-                } else {
-                    at
-                }
-            });
-        let argument = text[arg_start..end].trim_end_matches(';').trim_end();
-        if argument.chars().count() <= 1 {
-            out.push_str(&text[pos..end]);
-        } else {
-            out.push_str(&text[pos..start]);
-            out.push_str(KNS_ID_REDACTED);
-        }
-        pos = end;
-    }
-    out.push_str(&text[pos..]);
-    out
 }
 
 /// Rejestr buforów wszystkich radiów stacji. Żyje w stanie aplikacji i jest przekazywany

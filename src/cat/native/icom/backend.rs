@@ -498,6 +498,20 @@ impl IcomCiVBackend {
         let _ =
             tokio::time::timeout(Duration::from_millis(300), self.write_frame(&frame, false)).await;
     }
+
+    /// Podstawia strumień dla następnego [`RigBackend::connect`] (testy bez sprzętu).
+    pub fn replace_stream<S: AsyncReaderWriter + 'static>(&mut self, stream: S) {
+        self.mock_stream = Some(Box::new(stream));
+    }
+
+    /// Zamyka łącze, które nie jest sesją: pozostałość po nieudanej albo przerwanej próbie
+    /// (`F-LOW-07`). Nic nie wysyła do radia.
+    async fn drop_link(&mut self) {
+        if let Some(mut transport) = self.transport.take() {
+            transport.close().await;
+        }
+        self.state.connected = false;
+    }
 }
 
 impl RigBackend for IcomCiVBackend {
@@ -524,9 +538,10 @@ impl RigBackend for IcomCiVBackend {
 
     fn connect(&mut self) -> BoxFuture<'_, Result<(), RigError>> {
         Box::pin(async move {
-            if self.transport.is_some() {
+            if self.transport.is_some() && self.state.connected {
                 return Ok(());
             }
+            self.drop_link().await;
 
             if let Some(mock) = self.mock_stream.take() {
                 self.transport = Some(

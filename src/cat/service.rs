@@ -1177,16 +1177,22 @@ impl RigService {
             .await;
             match outcome {
                 Interruptible::Shutdown => return None,
-                Interruptible::Done(result) => return Some(result),
+                Interruptible::Done(Ok(result)) => return Some(Ok(result)),
+                Interruptible::Done(Err(elapsed)) => {
+                    self.drop_half_open_link().await;
+                    return Some(Err(elapsed));
+                }
                 Interruptible::Stopped => {
                     self.stop_transmitting().await;
-                    // Porzucona próba mogła zostawić pół połączenia.
-                    let _ =
-                        tokio::time::timeout(Duration::from_millis(500), self.backend.disconnect())
-                            .await;
+                    self.drop_half_open_link().await;
                 }
             }
         }
+    }
+
+    /// Porzucona próba łączenia mogła zostawić pół połączenia: port nie może zostać zajęty.
+    async fn drop_half_open_link(&mut self) {
+        let _ = tokio::time::timeout(Duration::from_millis(500), self.backend.disconnect()).await;
     }
 
     /// Pierwszy odczyt po połączeniu. Zaległe `PTT OFF` wychodzi przed nim.
