@@ -24,6 +24,9 @@ use crate::cat::frame_log::{FrameLog, FrameTap};
 use crate::cat::native::NativeRigEvent;
 use crate::cat::rig::{RigCapabilities, RigCommand, RigState};
 use crate::cat::routing::{RigCommandId, RigHubEvent, RigId, RigTarget, RoutedRigEvent};
+use crate::cat::tx_stop::{
+    PttOffReport, TX_STOP_SEND_LIMIT, TX_STOP_VERIFY_LIMIT, TxPermit, TxStopLine,
+};
 
 /// Maksymalny rozmiar bounded kolejki poleceń dla pojedynczej sesji radiowej.
 pub const MAX_RIG_COMMAND_QUEUE: usize = 32;
@@ -201,6 +204,12 @@ pub enum RigServiceError {
     ExternalTransmitActive,
     /// Stan PTT sprzętu nie jest potwierdzony jako bezpieczny RX.
     PttStateUnknown,
+    /// Żądanie nadawania unieważnione przez późniejsze `PTT OFF` (tekst CW także przez
+    /// `StopCw`).
+    CancelledByRelease {
+        /// Czy polecenie mogło już dotrzeć do radia.
+        sent: bool,
+    },
 }
 
 impl fmt::Display for RigServiceError {
@@ -232,6 +241,7 @@ impl fmt::Display for RigServiceError {
                     "stan PTT sprzętu nie jest potwierdzony jako bezpieczny RX"
                 )
             }
+            Self::CancelledByRelease { .. } => write!(f, "anulowane przez PTT OFF"),
         }
     }
 }
@@ -349,6 +359,19 @@ pub struct RigService {
     tx_release_sent: bool,
     /// Bufor diagnostyki CAT tego radia (`v1.5.0` #9): zdarzenia cyklu życia i błędy.
     frame_log: Arc<FrameLog>,
+    /// Zatrzask zatrzymania nadawania: obsługiwany przed każdym poleceniem (`3.1`).
+    tx_stop: Arc<TxStopLine>,
+    _tx_stop_closer: TxStopCloser,
+}
+
+/// Zamyka zatrzask razem z aktorem (także po panice i `abort()`), żeby czekający na wynik
+/// OFF dostali błąd od razu, a nie dopiero po swoim terminie.
+struct TxStopCloser(Arc<TxStopLine>);
+
+impl Drop for TxStopCloser {
+    fn drop(&mut self) {
+        self.0.close();
+    }
 }
 
 impl RigService {
@@ -408,6 +431,7 @@ impl RigService {
         initial_snapshot.max_power_watts = backend.max_power_watts();
         let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot.clone());
         let snapshot_tx = Arc::new(snapshot_tx);
+        let tx_stop = Arc::<TxStopLine>::default();
 
         let service = Self {
             rig_id: rig_id.clone(),
@@ -425,6 +449,8 @@ impl RigService {
             tx_seen_tx: false,
             tx_release_sent: false,
             frame_log,
+            tx_stop: Arc::clone(&tx_stop),
+            _tx_stop_closer: TxStopCloser(Arc::clone(&tx_stop)),
         };
 
         let handle = RigServiceHandle {
@@ -438,6 +464,7 @@ impl RigService {
             supervisor_handle: None,
             worker_abort: None,
             supervisor_shutdown_tx: None,
+            tx_stop,
         };
 
         (service, handle)
@@ -740,12 +767,19 @@ impl RigService {
         }
 
         loop {
+            // Kolejność gałęzi jest wiążąca (`biased`): zamknięcie, zatrzymanie nadawania,
+            // dopiero potem polecenia, łączenie i odczyt.
             tokio::select! {
+                biased;
+
                 // Odbiór żądania wyłączenia sesji (shutdown) - przerywa natychmiast pętlę i oczekiwanie na reconnect
                 _ = &mut self.shutdown_rx => {
                     log::debug!("[{}] Odebrano sygnał shutdown", self.rig_id);
                     break;
                 }
+
+                // `PTT OFF` i `StopCw` wyprzedzają wszystkie oczekujące polecenia
+                () = self.tx_stop.requested() => self.stop_transmitting().await,
 
                 // Odbiór polecenia sterującego
                 maybe_req = self.cmd_rx.recv() => {
@@ -966,6 +1000,11 @@ impl RigService {
                 .send(Err(RigServiceError::ServiceShuttingDown));
         }
 
+        // OFF zgłoszone tuż przed zamknięciem wychodzi jeszcze przed rozłączeniem.
+        if self.tx_stop.is_requested() {
+            self.stop_transmitting().await;
+        }
+
         // Wywołaj disconnect na backendzie z bounded timeoutem
         let disconnect_timeout = Duration::from_millis(1500);
         let _ = tokio::time::timeout(disconnect_timeout, self.backend.disconnect()).await;
@@ -976,6 +1015,34 @@ impl RigService {
 
     /// Bezpieczna obsługa pojedynczego polecenia CAT wewnątrz taska aktora.
     async fn handle_command(&mut self, req: RigServiceRequest) {
+        // 0. Zatrzymanie nadawania nie ma terminu ani miejsca w kolejce: zawsze idzie
+        // zatrzaskiem, także gdy ktoś włożył je wprost do kolejki aktora.
+        if matches!(req.command, RigCommand::SetPtt(false) | RigCommand::StopCw) {
+            let line = Arc::clone(&self.tx_stop);
+            let now = tokio::time::Instant::now();
+            let result = if matches!(req.command, RigCommand::StopCw) {
+                let ticket = line.latch_stop_cw();
+                self.stop_transmitting().await;
+                line.wait_stop_cw(ticket, now).await
+            } else {
+                let ticket = line.latch_off();
+                self.stop_transmitting().await;
+                line.wait_off(ticket, now)
+                    .await
+                    .and_then(|report| report.result)
+            };
+            let _ = req.responder.send(result);
+            return;
+        }
+
+        // Prawo do nadawania: starsze niż ostatnie `PTT OFF` nie trafia do radia. Od tego
+        // sprawdzenia do wysłania polecenia nie ma żadnego punktu oczekiwania.
+        let keys_transmitter = matches!(
+            req.command,
+            RigCommand::SetPtt(true) | RigCommand::SendCw(_)
+        );
+        let may_key = !keys_transmitter || self.tx_stop.may_key(req.command_id);
+
         // 1. Sprawdź, czy termin wykonania nie upłynął przed rozpoczęciem
         if tokio::time::Instant::now() >= req.deadline {
             let _ = req.responder.send(Err(RigServiceError::DeadlineExceeded));
@@ -1029,6 +1096,18 @@ impl RigService {
             return;
         };
 
+        if !may_key {
+            log::info!(
+                "[{}] Anulowano {:?}: późniejsze PTT OFF",
+                self.rig_id,
+                req.command
+            );
+            let _ = req
+                .responder
+                .send(Err(RigServiceError::CancelledByRelease { sent: false }));
+            return;
+        }
+
         // 4. Wykonaj polecenie na backendzie z bounded timeoutem oraz uwzględnieniem docelowego odbiornika
         // Watchdog TX: czuwanie zaczyna się już przy próbie wejścia w nadawanie, aby objąć
         // także radio, które przyjęło komendę, lecz nie potwierdziło stanu TX.
@@ -1039,12 +1118,20 @@ impl RigService {
             self.tx_release_sent = false;
         }
         let cmd_gen = self.session_generation;
-        let exec_res = tokio::time::timeout(
-            remaining,
-            self.backend
-                .execute_routed(req.target.receiver_id.as_ref(), &req.command),
-        )
-        .await;
+        let exec_res = tokio::select! {
+            biased;
+            // OFF nie czeka, aż radio potwierdzi ON albo przyjmie tekst CW.
+            () = self.tx_stop.interrupts(&req.command), if keys_transmitter => None,
+            res = tokio::time::timeout(
+                remaining,
+                self.backend
+                    .execute_routed(req.target.receiver_id.as_ref(), &req.command),
+            ) => Some(res),
+        };
+        let Some(exec_res) = exec_res else {
+            self.finish_cancelled_keying(req).await;
+            return;
+        };
 
         // CHECK BEFORE MUTATION: odrzuć wynik, jeżeli w trakcie operacji sesja uległa zmianie
         if self.session_generation != cmd_gen {
@@ -1060,25 +1147,28 @@ impl RigService {
 
         match exec_res {
             Ok(Ok(())) => {
-                // Po udanej komendzie PTT wykonaj natychmiastowe odpytanie stanu backendu (polling/status)
-                if matches!(req.command, RigCommand::SetPtt(_)) {
+                // Po udanym PTT ON wykonaj natychmiastowe odpytanie stanu backendu (polling/status)
+                if matches!(req.command, RigCommand::SetPtt(true)) {
                     let now = tokio::time::Instant::now();
                     let poll_dur = if req.deadline > now {
-                        (req.deadline - now).min(Duration::from_millis(500))
+                        (req.deadline - now).min(TX_STOP_VERIFY_LIMIT)
                     } else {
                         Duration::from_millis(100)
                     };
-                    // `10B.1g` (`F-MED-04`): watchdog TX przestaje czuwać dopiero po świeżym
-                    // odczycie RX — w tej weryfikacji albo w jednym z następnych cykli. Stan z
-                    // bufora i nieudany odczyt nie dowodzą, że nadajnik jest wyłączony.
-                    if matches!(req.command, RigCommand::SetPtt(false)) {
-                        self.tx_release_sent = true;
-                    }
-                    if self.session_generation == cmd_gen
-                        && let Ok(Ok(polled_state)) =
-                            tokio::time::timeout(poll_dur, self.backend.poll()).await
-                    {
-                        self.update_state(polled_state);
+                    let verified = tokio::select! {
+                        biased;
+                        () = self.tx_stop.interrupts(&req.command) => None,
+                        res = tokio::time::timeout(poll_dur, self.backend.poll()) => Some(res),
+                    };
+                    match verified {
+                        None => {
+                            self.finish_cancelled_keying(req).await;
+                            return;
+                        }
+                        Some(Ok(Ok(polled_state))) if self.session_generation == cmd_gen => {
+                            self.update_state(polled_state);
+                        }
+                        Some(_) => {}
                     }
                 }
 
@@ -1087,36 +1177,7 @@ impl RigService {
                     return;
                 }
 
-                // Po udanej komendzie zaktualizuj stan żądany (requested state).
-                // Ważne: stan potwierdzony (self.snapshot.state) NIE MOŻE być fabrykowany na podstawie
-                // samego wysłania komendy — aktualizuje go wyłącznie telemetria z radia (update_state).
-                let mut req_state = self
-                    .snapshot
-                    .requested_state
-                    .clone()
-                    .or_else(|| self.snapshot.state.clone());
-
-                if let Some(ref mut st) = req_state {
-                    match req.command {
-                        RigCommand::SetPtt(ptt_val) => {
-                            st.ptt = ptt_val;
-                        }
-                        RigCommand::SetFrequency(hz) => {
-                            st.frequency_hz = hz;
-                        }
-                        RigCommand::SetMode {
-                            ref mode,
-                            passband_hz,
-                        } => {
-                            st.mode.clone_from(mode);
-                            st.passband_hz = passband_hz;
-                        }
-                        _ => {}
-                    }
-                }
-                self.snapshot.requested_state = req_state;
-                self.snapshot.last_update = Some(tokio::time::Instant::now());
-                let _ = self.snapshot_tx.send(self.snapshot.clone());
+                self.note_requested_state(&req.command);
                 let _ = req.responder.send(Ok(()));
             }
             Ok(Err(e)) => {
@@ -1153,6 +1214,106 @@ impl RigService {
                     req.command
                 );
                 let _ = req.responder.send(Err(RigServiceError::DeadlineExceeded));
+            }
+        }
+    }
+
+    /// Po udanej komendzie aktualizuje stan żądany (requested state).
+    ///
+    /// Stan potwierdzony (`snapshot.state`) NIE MOŻE być fabrykowany na podstawie samego
+    /// wysłania komendy — aktualizuje go wyłącznie telemetria z radia (`update_state`).
+    fn note_requested_state(&mut self, command: &RigCommand) {
+        let mut requested = self
+            .snapshot
+            .requested_state
+            .clone()
+            .or_else(|| self.snapshot.state.clone());
+        if let Some(ref mut st) = requested {
+            match command {
+                RigCommand::SetPtt(ptt) => st.ptt = *ptt,
+                RigCommand::SetFrequency(hz) => st.frequency_hz = *hz,
+                RigCommand::SetMode { mode, passband_hz } => {
+                    st.mode.clone_from(mode);
+                    st.passband_hz = *passband_hz;
+                }
+                _ => {}
+            }
+        }
+        self.snapshot.requested_state = requested;
+        self.snapshot.last_update = Some(tokio::time::Instant::now());
+        let _ = self.snapshot_tx.send(self.snapshot.clone());
+    }
+
+    /// ON albo tekst CW przerwany przez zatrzymanie nadawania: najpierw OFF, potem odpowiedź.
+    async fn finish_cancelled_keying(&mut self, req: RigServiceRequest) {
+        self.stop_transmitting().await;
+        let _ = req
+            .responder
+            .send(Err(RigServiceError::CancelledByRelease { sent: true }));
+    }
+
+    /// Obsługuje zatrzask: `PTT OFF`, potem `StopCw`, na końcu odczyt potwierdzający RX.
+    ///
+    /// Limity czasu są własne ([`TX_STOP_SEND_LIMIT`], [`TX_STOP_VERIFY_LIMIT`]) i nie zależą
+    /// od terminu wywołującego. Wynik trafia do wszystkich czekających naraz.
+    async fn stop_transmitting(&mut self) {
+        let work = self.tx_stop.take();
+        let generation = self.session_generation;
+        let ptt_off = if work.ptt_off {
+            let result = self.send_stop(&RigCommand::SetPtt(false)).await;
+            if result.is_ok() {
+                self.tx_stop.absorb_off();
+                // `10B.1g` (`F-MED-04`): watchdog TX przestaje czuwać dopiero po świeżym
+                // odczycie RX — w tej weryfikacji albo w jednym z następnych cykli. Stan z
+                // bufora i nieudany odczyt nie dowodzą, że nadajnik jest wyłączony.
+                self.tx_release_sent = true;
+                self.note_requested_state(&RigCommand::SetPtt(false));
+            }
+            Some(result)
+        } else {
+            None
+        };
+        if work.stop_cw {
+            let result = self.send_stop(&RigCommand::StopCw).await;
+            self.tx_stop.settle_stop_cw(result);
+        }
+        let Some(result) = ptt_off else {
+            return;
+        };
+        let mut rx_confirmed_at = None;
+        if result.is_ok()
+            && let Ok(Ok(state)) =
+                tokio::time::timeout(TX_STOP_VERIFY_LIMIT, self.backend.poll()).await
+            && self.session_generation == generation
+        {
+            let receiving = !state.ptt && self.backend.ptt_reading_fresh();
+            self.update_state(state);
+            rx_confirmed_at = receiving
+                .then_some(self.snapshot.last_ptt_observation)
+                .flatten();
+        }
+        self.tx_stop.settle_off(PttOffReport {
+            result,
+            rx_confirmed_at,
+        });
+    }
+
+    /// Jedno polecenie zatrzymania w sterowniku radia, z własnym limitem czasu.
+    async fn send_stop(&mut self, command: &RigCommand) -> Result<(), RigServiceError> {
+        match tokio::time::timeout(TX_STOP_SEND_LIMIT, self.backend.execute(command)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                log::warn!("[{}] Błąd wykonania {command:?}: {e}", self.rig_id);
+                Err(match e {
+                    crate::cat::rig::RigError::Unsupported { .. } => {
+                        RigServiceError::Unsupported(e.to_string())
+                    }
+                    _ => RigServiceError::CommandExecutionFailed(e.to_string()),
+                })
+            }
+            Err(_) => {
+                log::warn!("[{}] Limit czasu {command:?}", self.rig_id);
+                Err(RigServiceError::DeadlineExceeded)
             }
         }
     }
@@ -1209,6 +1370,7 @@ pub struct RigServiceHandle {
     supervisor_handle: Option<JoinHandle<Result<(), RigServiceError>>>,
     worker_abort: Option<tokio::task::AbortHandle>,
     supervisor_shutdown_tx: Option<oneshot::Sender<()>>,
+    tx_stop: Arc<TxStopLine>,
 }
 
 impl RigServiceHandle {
@@ -1321,13 +1483,58 @@ impl RigServiceHandle {
         &self.cmd_tx
     }
 
+    /// Zatrzask zatrzymania nadawania tego radia.
+    pub(crate) fn tx_stop(&self) -> &Arc<TxStopLine> {
+        &self.tx_stop
+    }
+
     /// Wysyła polecenie do sesji z uwzględnieniem ograniczenia kolejki i monotonicznego terminu.
+    ///
+    /// `PTT OFF` i `StopCw` idą zatrzaskiem poza kolejką: `deadline` ogranicza wtedy tylko
+    /// czekanie na wynik, a polecenie i tak trafi do radia. `PTT ON` i tekst CW dostają prawo
+    /// do nadawania z tej chwili; hub przekazuje własne, z chwili zgłoszenia.
     pub async fn execute(
         &self,
         command_id: RigCommandId,
         target: RigTarget,
         command: RigCommand,
         deadline: tokio::time::Instant,
+    ) -> Result<(), RigServiceError> {
+        match command {
+            RigCommand::SetPtt(false) => {
+                let ticket = self.tx_stop.latch_off();
+                self.tx_stop.wait_off(ticket, deadline).await?.result
+            }
+            RigCommand::StopCw => {
+                let ticket = self.tx_stop.latch_stop_cw();
+                self.tx_stop.wait_stop_cw(ticket, deadline).await
+            }
+            RigCommand::SetPtt(true) => {
+                let permit = self.tx_stop.permit_ptt();
+                self.execute_permitted(command_id, target, command, deadline, Some(&permit))
+                    .await
+            }
+            RigCommand::SendCw(_) => {
+                let permit = self.tx_stop.permit_cw();
+                self.execute_permitted(command_id, target, command, deadline, Some(&permit))
+                    .await
+            }
+            _ => {
+                self.execute_permitted(command_id, target, command, deadline, None)
+                    .await
+            }
+        }
+    }
+
+    /// Kolejkuje polecenie; `permit` to prawo do nadawania sprawdzane przez aktora tuż przed
+    /// wysłaniem.
+    pub(crate) async fn execute_permitted(
+        &self,
+        command_id: RigCommandId,
+        target: RigTarget,
+        command: RigCommand,
+        deadline: tokio::time::Instant,
+        permit: Option<&TxPermit>,
     ) -> Result<(), RigServiceError> {
         if tokio::time::Instant::now() >= deadline {
             return Err(RigServiceError::DeadlineExceeded);
@@ -1343,14 +1550,15 @@ impl RigServiceHandle {
         };
 
         // Próba wysłania komendy do ograniczonej kolejki
-        match self.cmd_tx.try_send(req) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                return Err(RigServiceError::QueueFull);
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                return Err(RigServiceError::ServiceShuttingDown);
-            }
+        if let Some(permit) = permit {
+            self.tx_stop.tag(command_id, permit);
+        }
+        if let Err(error) = self.cmd_tx.try_send(req) {
+            self.tx_stop.untag(command_id);
+            return Err(match error {
+                mpsc::error::TrySendError::Full(_) => RigServiceError::QueueFull,
+                mpsc::error::TrySendError::Closed(_) => RigServiceError::ServiceShuttingDown,
+            });
         }
 
         // Oczekiwanie na odpowiedź z uwzględnieniem monotonicznego terminu

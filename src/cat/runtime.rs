@@ -23,7 +23,8 @@ use crate::cat::factory::{FactoryError, RigBackendFactory};
 use crate::cat::hub::{RigHub, RigHubError, RigHubSnapshot};
 use crate::cat::rig::RigCommand;
 use crate::cat::routing::{RigId, RigTarget, RoutedRigEvent};
-use crate::cat::service::RigService;
+use crate::cat::service::{RigService, RigServiceError};
+use crate::cat::tx_stop::{TX_STOP_SETTLE_LIMIT, TxStopBoard};
 
 /// Aktywny odbiornik huba jako cel sekwencji strojenia.
 struct ActiveRxSink<'a>(&'a mut RigHub);
@@ -117,6 +118,8 @@ pub struct CatRuntime {
     frame_logs: FrameLogRegistry,
     /// Żądania PTT ON z [`Self::request_tx`], które jeszcze się nie zakończyły.
     tx_requests: Arc<AtomicUsize>,
+    /// Zatrzaski `PTT OFF` stacji: jedyna droga zatrzymania nadawania, bez blokady huba (`3.1`).
+    tx_stop: Arc<TxStopBoard>,
 }
 
 /// Jedno żądanie PTT ON w toku; licznik maleje także po przerwaniu zadania.
@@ -141,6 +144,34 @@ impl Default for CatRuntime {
     }
 }
 
+/// Migawka huba dla GUI, publikowana jeszcze pod jego blokadą.
+fn store_snapshot(cache: &StdRwLock<RigHubSnapshot>, hub: &RigHub) {
+    *cache
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = hub.snapshot();
+}
+
+/// Termin rozliczenia zatrzymania, które już wyszło; nie zależy od wywołującego.
+fn stop_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + TX_STOP_SETTLE_LIMIT
+}
+
+/// Uruchamia rozliczenie zatrzymania we własnym zadaniu i czeka na wynik najwyżej `timeout`.
+fn wait_for_stop(
+    timeout: Duration,
+    settle: impl Future<Output = Result<(), RigHubError>> + Send + 'static,
+) -> impl Future<Output = Result<(), CatRuntimeError>> + Send {
+    let settled = tokio::spawn(settle);
+    let deadline = tokio::time::Instant::now() + timeout;
+    async move {
+        match tokio::time::timeout_at(deadline, settled).await {
+            Ok(Ok(result)) => result.map_err(CatRuntimeError::Hub),
+            Ok(Err(_)) => Err(RigHubError::Service(RigServiceError::ResponseChannelClosed).into()),
+            Err(_) => Err(RigHubError::Service(RigServiceError::DeadlineExceeded).into()),
+        }
+    }
+}
+
 impl CatRuntime {
     /// Tworzy nowe, puste środowisko wykonawcze CAT z pustym węzłem [`RigHub`].
     pub fn new() -> Self {
@@ -149,6 +180,7 @@ impl CatRuntime {
         let (event_tx, _) = broadcast::channel(crate::cat::hub::MAX_HUB_EVENT_QUEUE);
 
         Self {
+            tx_stop: Arc::clone(hub.tx_stop()),
             hub: Arc::new(TokioMutex::new(hub)),
             snapshot: Arc::new(StdRwLock::new(initial_snapshot)),
             event_tx,
@@ -169,6 +201,7 @@ impl CatRuntime {
         let (event_tx, _) = broadcast::channel(crate::cat::hub::MAX_HUB_EVENT_QUEUE);
 
         let runtime = Self {
+            tx_stop: Arc::clone(hub.tx_stop()),
             hub: Arc::new(TokioMutex::new(hub)),
             snapshot: Arc::new(StdRwLock::new(initial_snapshot)),
             event_tx,
@@ -276,6 +309,7 @@ impl CatRuntime {
         let (event_tx, _) = broadcast::channel(crate::cat::hub::MAX_HUB_EVENT_QUEUE);
 
         let runtime = Self {
+            tx_stop: Arc::clone(hub.tx_stop()),
             hub: Arc::new(TokioMutex::new(hub)),
             snapshot: Arc::new(StdRwLock::new(initial_snapshot)),
             event_tx: event_tx.clone(),
@@ -550,21 +584,11 @@ impl CatRuntime {
 
     /// Bezpiecznie żąda załączenia nadawania (PTT on) z pełną weryfikacją w [`crate::cat::tx_arbiter::TxArbiter`].
     pub fn request_tx(&self, target_rig: RigId, timeout: Duration) {
-        let hub_ref = Arc::clone(&self.hub);
-        let snapshot_cache = Arc::clone(&self.snapshot);
-        let in_flight = TxRequestInFlight::new(&self.tx_requests);
+        let request = self.request_tx_confirmed(target_rig.clone(), timeout);
         tokio::spawn(async move {
-            let mut hub = hub_ref.lock().await;
-            if let Err(e) = hub.request_tx(&target_rig, timeout).await {
+            if let Err(e) = request.await {
                 log::warn!("[CatRuntime] Odrzucono załączenie TX na '{target_rig}': {e}");
             }
-            // Migawka z wynikiem, zanim żądanie przestanie być „w toku”: GUI nie może po drodze
-            // zobaczyć stanu `Idle` sprzed żądania.
-            let snapshot = hub.snapshot();
-            *snapshot_cache
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
-            drop(in_flight);
         });
     }
 
@@ -585,31 +609,22 @@ impl CatRuntime {
 
     /// Bezpiecznie żąda wyłączenia nadawania (PTT off) ze zwolnieniem blokady w arbitralnym zarządcy TX.
     ///
-    /// Zwolnienie ma pierwszeństwo przed komendami oczekującymi w kolejce: zamiast czekać na
-    /// sprawiedliwy przydział muteksu, próbuje go przejąć w krótkich odstępach. Nie przerywa
-    /// jednak operacji I/O, która już trzyma blokadę — w najgorszym razie czeka na jej timeout.
-    /// Nie wyprzedza żądania PTT ON w toku: hub w stanie `Idle` odrzuciłby zwolnienie, a ON
-    /// weszłoby po nim (`10B.1g`, `F-HIGH-07`).
+    /// Zatrzask radia jest ustawiony, zanim metoda wróci: OFF nie czeka na hub ani w kolejce
+    /// poleceń i unieważnia każde wcześniejsze żądanie ON tego radia, także czekające
+    /// (`3.1`; zob. [`crate::cat::tx_stop`]).
     pub fn release_tx(&self, target_rig: RigId, timeout: Duration) {
-        let hub_ref = Arc::clone(&self.hub);
-        let tx_requests = Arc::clone(&self.tx_requests);
+        let release = self.release_tx_confirmed(target_rig.clone(), timeout);
         tokio::spawn(async move {
-            let deadline = tokio::time::Instant::now() + timeout;
-            let mut hub = loop {
-                if tx_requests.load(Ordering::SeqCst) == 0
-                    && let Ok(guard) = hub_ref.try_lock()
-                {
-                    break guard;
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    break hub_ref.lock().await;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            };
-            if let Err(e) = hub.release_tx(&target_rig, timeout).await {
+            if let Err(e) = release.await {
                 log::warn!("[CatRuntime] Błąd wyłączenia TX na '{target_rig}': {e}");
             }
         });
+    }
+
+    /// Czy arbiter nie prowadzi żadnego nadawania (`Idle`). Bez czekania na hub.
+    #[must_use]
+    pub fn tx_is_idle(&self) -> bool {
+        self.tx_stop.is_idle()
     }
 
     /// Rezerwuje TX dla lokalnego kluczowania CW (WinKeyer/DTR) na czas trwania tekstu.
@@ -666,53 +681,95 @@ impl CatRuntime {
     }
 
     /// Bezpiecznie i asynchronicznie żąda załączenia nadawania (PTT on) z potwierdzeniem z [crate::cat::tx_arbiter::TxArbiter].
-    pub async fn request_tx_confirmed(
+    ///
+    /// Prawo do ON powstaje w chwili wywołania, a nie dopiero po zajęciu huba: `PTT OFF`
+    /// zgłoszone później unieważnia to żądanie, nawet gdy ono jeszcze czeka.
+    pub fn request_tx_confirmed(
         &self,
         target_rig: RigId,
         timeout: Duration,
-    ) -> Result<(), CatRuntimeError> {
-        // `10B.1j` (`R3-MED-02`): jak [`Self::request_tx`] — żądanie jest „w toku” od razu (także
-        // w oczekiwaniu na hub), a migawka z wynikiem trafia do GUI, zanim przestanie nim być.
+    ) -> impl Future<Output = Result<(), CatRuntimeError>> + Send + use<> {
+        // `10B.1j` (`R3-MED-02`): żądanie jest „w toku” od razu (także w oczekiwaniu na hub),
+        // a migawka z wynikiem trafia do GUI, zanim przestanie nim być.
         let in_flight = TxRequestInFlight::new(&self.tx_requests);
-        let mut hub = self.hub.lock().await;
-        let result = hub
-            .request_tx(&target_rig, timeout)
-            .await
-            .map_err(CatRuntimeError::Hub);
-        let snapshot = hub.snapshot();
-        *self
-            .snapshot
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
-        drop(in_flight);
-        result
+        let permit = self.tx_stop.permit_ptt(&target_rig);
+        let hub = Arc::clone(&self.hub);
+        let snapshot_cache = Arc::clone(&self.snapshot);
+        async move {
+            let mut hub = hub.lock().await;
+            let result = hub
+                .request_tx_permitted(&target_rig, permit, timeout)
+                .await
+                .map_err(CatRuntimeError::Hub);
+            store_snapshot(&snapshot_cache, &hub);
+            drop(in_flight);
+            result
+        }
     }
 
     /// Bezpiecznie i asynchronicznie żąda wyłączenia nadawania (PTT off) z potwierdzeniem z arbitra nadawania.
-    pub async fn release_tx_confirmed(
+    ///
+    /// Zatrzask jest ustawiony, zanim metoda wróci. Uzgodnienie stanu arbitra biegnie we
+    /// własnym zadaniu, więc porzucenie wyniku niczego nie cofa, a `timeout` ogranicza tylko
+    /// czekanie wywołującego. Wymaga działającego środowiska Tokio.
+    pub fn release_tx_confirmed(
         &self,
         target_rig: RigId,
         timeout: Duration,
-    ) -> Result<(), CatRuntimeError> {
-        let mut hub = self.hub.lock().await;
-        hub.release_tx(&target_rig, timeout)
-            .await
-            .map_err(CatRuntimeError::Hub)
+    ) -> impl Future<Output = Result<(), CatRuntimeError>> + Send + use<> {
+        let ticket = self.tx_stop.request_off(&target_rig);
+        let hub = Arc::clone(&self.hub);
+        let snapshot_cache = Arc::clone(&self.snapshot);
+        wait_for_stop(timeout, async move {
+            let mut hub = hub.lock().await;
+            let command_id = hub.next_command_id();
+            let result = hub
+                .finish_release(&target_rig, None, command_id, ticket, stop_deadline())
+                .await;
+            store_snapshot(&snapshot_cache, &hub);
+            result
+        })
+    }
+
+    /// Zatrzymuje tekst CW nadawany przez radio (`StopCw`) tą samą drogą co `PTT OFF`:
+    /// bez czekania na hub i na polecenie w toku.
+    pub fn stop_cw_confirmed(
+        &self,
+        rig_id: RigId,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<(), CatRuntimeError>> + Send + use<> {
+        let ticket = self.tx_stop.request_stop_cw(&rig_id);
+        let hub = Arc::clone(&self.hub);
+        wait_for_stop(timeout, async move {
+            let mut hub = hub.lock().await;
+            let ticket = ticket.ok_or_else(|| RigHubError::RigNotFound(rig_id.clone()))?;
+            hub.finish_stop_cw(&rig_id, ticket, stop_deadline()).await
+        })
     }
 
     /// Asynchronicznie wykonuje polecenie na wskazanym radiu z oczekiwaniem na potwierdzenie.
+    ///
+    /// Zatrzymanie nadawania idzie zatrzaskiem radia, a prawo do nadawania (`SetPtt(true)`,
+    /// `SendCw`) powstaje w chwili pierwszego odpytania, przed czekaniem na hub.
     pub async fn execute_cmd_for_rig(
         &self,
         rig_id: RigId,
         cmd: RigCommand,
         timeout: Duration,
     ) -> Result<(), CatRuntimeError> {
+        let permit = match cmd {
+            RigCommand::SetPtt(true) => return self.request_tx_confirmed(rig_id, timeout).await,
+            RigCommand::SetPtt(false) => return self.release_tx_confirmed(rig_id, timeout).await,
+            RigCommand::StopCw => return self.stop_cw_confirmed(rig_id, timeout).await,
+            RigCommand::SendCw(_) => Some(self.tx_stop.permit_cw(&rig_id)),
+            _ => None,
+        };
         let mut hub = self.hub.lock().await;
         let command_id = hub.next_command_id();
         let deadline = tokio::time::Instant::now() + timeout;
         let target = crate::cat::routing::RigTarget::rig_only(rig_id);
         let routed = crate::cat::routing::RoutedRigCommand::new(command_id, target, cmd, deadline);
-        hub.route_command(routed)
+        hub.route_permitted(routed, permit)
             .await
             .map_err(CatRuntimeError::Hub)
     }
@@ -767,8 +824,10 @@ impl CatRuntime {
     pub async fn shutdown(&mut self, timeout: Duration) -> Result<(), CatRuntimeError> {
         self.shutting_down.store(true, Ordering::SeqCst);
 
+        // OFF wychodzi od razu, także gdy hub jest zajęty poleceniem w toku.
+        let stop = self.tx_stop.stop_all();
         let mut hub = self.hub.lock().await;
-        let hub_res = hub.shutdown(timeout).await;
+        let hub_res = hub.shutdown_after(stop, timeout).await;
 
         // Zaktualizuj snapshot na stan końcowy
         *self
@@ -1060,15 +1119,11 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
 
         let limit = Duration::from_millis(1500);
-        // Zadanie PTT OFF wykonuje się, zanim zadanie PTT ON w ogóle zacznie czekać na hub.
-        let pending = runtime.hold_pending_tx_request();
-        runtime.release_tx(rig_id.clone(), limit);
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        runtime.request_tx(rig_id, limit);
-        drop(pending);
+        runtime.request_tx(rig_id.clone(), limit);
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(runtime.tx_request_in_flight());
         assert!(matches!(runtime.snapshot().tx_state, TxArbiterState::Idle));
+        runtime.release_tx(rig_id, limit);
 
         let deadline = tokio::time::Instant::now() + limit;
         while commands.lock().unwrap().len() < 2 {

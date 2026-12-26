@@ -10,11 +10,8 @@
 //! ścieżka PTT, `RigService` i `CatRuntime` są używane bez zmian (O11).
 //!
 //! * Zawsze uruchamiane, deterministyczne testy kolejności (bez progów czasowych):
-//!   - `PTT OFF` zawsze dociera do radia **dokładnie raz** i nie ginie za poleceniami CAT; jego
-//!     miejsce w kolejce huba jest dziś FIFO — czeka na polecenia już oczekujące (ustalenie
-//!     **F-b**: `CatRuntime::release_tx` ponawia `try_lock` co 10 ms, a muteks huba jest
-//!     sprawiedliwy, więc oczekujący mają pierwszeństwo). Test zapisuje ten stan wprost;
-//!     jego zmiana wymaga świadomej decyzji (O11: tylko raport, bez zmian ścieżki PTT).
+//!   - `PTT OFF` zawsze dociera do radia **dokładnie raz** i wyprzedza wszystkie polecenia
+//!     oczekujące na hub (`v1.6.0` 5A, `3.1`; w `v1.5.0` stało za nimi — ustalenie **F-b**).
 //!   - `Abort` CW wyprzedza zakolejkowany tekst i czyści zaległą kolejkę.
 //! * Opt-in benchmark (`SPLOG_RUN_CAT_LATENCY=1`, wyłącznie `--release`): 200 próbek na
 //!   scenariusz, raport JSON (`SPLOG_CAT_LATENCY_REPORT`, domyślnie
@@ -240,10 +237,10 @@ async fn wait_idle(station: &Station) {
 // Zawsze uruchamiane, deterministyczne testy kolejności (bez progów czasowych)
 // =============================================================================================
 
-/// `PTT OFF` dociera do radia dokładnie raz, po poleceniu w toku i po poleceniach już
-/// oczekujących w hubie (FIFO — stan F-b w `v1.5.0`, tylko raport O11), arbiter wraca do Idle.
+/// `PTT OFF` dociera do radia dokładnie raz, zaraz po poleceniu w toku i przed wszystkimi
+/// poleceniami oczekującymi na hub; te polecenia nie giną, a arbiter wraca do Idle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn v150_cat_order_ptt_off_reaches_the_radio_once_in_hub_fifo_order() {
+async fn v160_cat_order_ptt_off_reaches_the_radio_once_before_waiting_commands() {
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let timing = Timing {
         gate_hz: 7_000_000,
@@ -269,6 +266,9 @@ async fn v150_cat_order_ptt_off_reaches_the_radio_once_in_hub_fifo_order() {
     gate.add_permits(1);
 
     wait_entry(&log, "SetPtt(false)", start).await;
+    for hz in [7_001_000, 7_002_000, 7_003_000] {
+        wait_entry(&log, &format!("SetFrequency({hz})"), start).await;
+    }
     wait_idle(&station).await;
     let commands: Vec<String> = entries(&log)
         .into_iter()
@@ -284,7 +284,12 @@ async fn v150_cat_order_ptt_off_reaches_the_radio_once_in_hub_fifo_order() {
         commands.first().map(String::as_str),
         Some("SetFrequency(7000000)")
     );
-    let mut queued: Vec<&str> = commands[1..4].iter().map(String::as_str).collect();
+    assert_eq!(
+        commands.get(1).map(String::as_str),
+        Some("SetPtt(false)"),
+        "PTT OFF wyprzedza polecenia oczekujące na hub: {commands:?}"
+    );
+    let mut queued: Vec<&str> = commands[2..].iter().map(String::as_str).collect();
     queued.sort_unstable();
     assert_eq!(
         queued,
@@ -294,11 +299,6 @@ async fn v150_cat_order_ptt_off_reaches_the_radio_once_in_hub_fifo_order() {
             "SetFrequency(7003000)"
         ],
         "{commands:?}"
-    );
-    assert_eq!(
-        commands.get(4).map(String::as_str),
-        Some("SetPtt(false)"),
-        "F-b (v1.5.0): PTT OFF czeka na polecenia oczekujące w hubie: {commands:?}"
     );
 }
 

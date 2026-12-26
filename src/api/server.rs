@@ -410,23 +410,17 @@ async fn release_ptt_or_report(
     rt: &CatRuntime,
     rig_id: &RigId,
 ) -> Result<(), (StatusCode, String)> {
-    // Stan arbitra z huba, nie z buforowanej migawki: migawka odświeża się co 100 ms
-    // i tuż po załączeniu PTT mogłaby jeszcze pokazywać `Idle`.
-    let arbiter_idle = matches!(
-        rt.hub().lock().await.snapshot().tx_state,
-        crate::cat::tx_arbiter::TxArbiterState::Idle
-    );
-    if arbiter_idle {
-        return Ok(());
-    }
-    rt.release_tx_confirmed(rig_id.clone(), Duration::from_millis(1500))
+    // Najpierw OFF (zatrzask nie czeka na hub), dopiero potem pytanie o stan arbitra.
+    match rt
+        .release_tx_confirmed(rig_id.clone(), Duration::from_millis(1500))
         .await
-        .map_err(|e| {
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                format!("PTT release on '{rig_id}' was not confirmed: {e}"),
-            )
-        })
+    {
+        Err(e) if !rt.tx_is_idle() => Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("PTT release on '{rig_id}' was not confirmed: {e}"),
+        )),
+        _ => Ok(()),
+    }
 }
 
 #[derive(Deserialize)]

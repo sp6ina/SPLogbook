@@ -135,6 +135,7 @@ pub fn map_cat_error_to_hamlib(err: &crate::cat::runtime::CatRuntimeError) -> Ha
                 HamlibErrorCode::BusBusy
             }
             RigHubError::Routing(_) => HamlibErrorCode::InvalidParameter,
+            RigHubError::CancelledByPttOff => HamlibErrorCode::Rejected,
             RigHubError::TxArbiter(tx_err) => match tx_err {
                 TxArbiterError::Busy { .. }
                 | TxArbiterError::AlreadyRequesting { .. }
@@ -162,7 +163,8 @@ pub fn map_cat_error_to_hamlib(err: &crate::cat::runtime::CatRuntimeError) -> Ha
                 | RigServiceError::Unsupported(_) => HamlibErrorCode::FunctionNotAvailable,
                 RigServiceError::CommandExecutionFailed(_)
                 | RigServiceError::InvalidLifecycleTransition { .. }
-                | RigServiceError::PttStateUnknown => HamlibErrorCode::Rejected,
+                | RigServiceError::PttStateUnknown
+                | RigServiceError::CancelledByRelease { .. } => HamlibErrorCode::Rejected,
             },
         },
     }

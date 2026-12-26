@@ -23,13 +23,14 @@ use tokio::sync::broadcast;
 
 use crate::cat::rig::RigCommand;
 use crate::cat::routing::{
-    ActiveRxTarget, ActiveTxTarget, RigCommandId, RigHubEvent, RigId, RigTarget, RoutedRigCommand,
-    RoutedRigEvent, RoutingError,
+    ActiveRxTarget, ActiveTxTarget, ReceiverId, RigCommandId, RigHubEvent, RigId, RigTarget,
+    RoutedRigCommand, RoutedRigEvent, RoutingError,
 };
 use crate::cat::service::{RigServiceError, RigServiceHandle, RigServiceSnapshot, RigServiceState};
 use crate::cat::tx_arbiter::{
     PttCommandOutcome, TxArbiter, TxArbiterError, TxArbiterState, TxUnknownReason,
 };
+use crate::cat::tx_stop::{PttOffTicket, StationStop, TX_STOP_SETTLE_LIMIT, TxPermit, TxStopBoard};
 
 /// Maksymalna liczba zdarzeń buforowanych w globalnej magistrali huba.
 pub const MAX_HUB_EVENT_QUEUE: usize = 256;
@@ -84,6 +85,8 @@ pub enum RigHubError {
     HubShuttingDown,
     /// Błąd w trakcie procedury shutdown.
     ShutdownError(String),
+    /// Żądanie nadawania unieważnione przez późniejsze `PTT OFF` tego radia.
+    CancelledByPttOff,
 }
 
 impl fmt::Display for RigHubError {
@@ -113,6 +116,7 @@ impl fmt::Display for RigHubError {
                 write!(f, "RigHub jest w trakcie wyłączania (HubShuttingDown)")
             }
             Self::ShutdownError(msg) => write!(f, "błąd zamykania huba: {msg}"),
+            Self::CancelledByPttOff => write!(f, "anulowane przez PTT OFF"),
         }
     }
 }
@@ -182,6 +186,8 @@ pub struct RigHub {
     /// Ostatnia prędkość CW przyjęta przez każde radio (`SetCwSpeed`); wyznacza czas
     /// dzierżawy TX dla tekstu `SendCw`.
     cw_wpm: BTreeMap<RigId, u8>,
+    /// Zatrzaski `PTT OFF` wszystkich radii, dostępne także bez blokady huba.
+    tx_stop: Arc<TxStopBoard>,
 }
 
 /// Prędkość przyjmowana do wyliczenia dzierżawy CW, gdy radio nie potwierdziło jeszcze
@@ -219,7 +225,29 @@ impl RigHub {
             pending_commands: Arc::new(StdMutex::new(BTreeSet::new())),
             shutting_down: false,
             cw_wpm: BTreeMap::new(),
+            tx_stop: Arc::default(),
         }
+    }
+
+    /// Zatrzaski `PTT OFF` stacji: droga, która nie czeka na blokadę huba (`3.1`).
+    pub fn tx_stop(&self) -> &Arc<TxStopBoard> {
+        &self.tx_stop
+    }
+
+    /// Publikuje stan arbitra dla zatrzasków, żeby OFF mogło go sprawdzić bez huba.
+    fn publish_tx(&self) {
+        self.tx_stop
+            .publish(self.tx_arbiter.state(), self.tx_arbiter.cw_lease_rig());
+    }
+
+    /// Ogłasza zmianę stanu arbitra: zatrzaskom i subskrybentom zdarzeń.
+    fn announce_tx(&self, rig_id: &RigId, receiver: Option<&ReceiverId>) {
+        self.publish_tx();
+        let _ = self.event_tx.send(RoutedRigEvent::new(
+            rig_id.clone(),
+            receiver.cloned(),
+            RigHubEvent::TxArbiterStateChanged(self.tx_arbiter.state().clone()),
+        ));
     }
 
     /// Generuje kolejny unikalny, monotoniczny identyfikator polecenia [`RigCommandId`],
@@ -315,6 +343,11 @@ impl RigHub {
             RigHubEvent::RigRegistered,
         ));
 
+        self.tx_stop.add(
+            rig_id.clone(),
+            Arc::clone(handle.tx_stop()),
+            handle.snapshot().capabilities.ptt,
+        );
         self.services.insert(rig_id, handle);
         Ok(())
     }
@@ -419,6 +452,9 @@ impl RigHub {
         // 3. Jeśli usunięte radio brało udział w procedurze TX, ustaw Unknown
         self.tx_arbiter
             .handle_session_failure(rig_id, "sesja radiowa została usunięta z RigHub");
+
+        self.tx_stop.remove(rig_id);
+        self.publish_tx();
 
         // 4. Kontrolowane zatrzymanie taska sesji
         let shutdown_res = handle.shutdown(deadline).await;
@@ -611,6 +647,7 @@ impl RigHub {
 
     /// Sprawdza stan zdrowia sesji radiowych powiązanych z arbitrem TX i przełącza arbiter w `Unknown` w razie awarii.
     pub fn poll_service_health(&mut self) {
+        self.publish_tx();
         if let Some(target) = self.tx_arbiter.active_target().cloned()
             && let Some(handle) = self.services.get(&target)
         {
@@ -620,11 +657,7 @@ impl RigHub {
                     .last_error
                     .unwrap_or_else(|| "awaria usługi sesji radiowej".to_string());
                 self.tx_arbiter.handle_session_failure(&target, &err_msg);
-                let _ = self.event_tx.send(RoutedRigEvent::new(
-                    target,
-                    None,
-                    RigHubEvent::TxArbiterStateChanged(self.tx_arbiter.state().clone()),
-                ));
+                self.announce_tx(&target, None);
                 return;
             }
 
@@ -639,11 +672,7 @@ impl RigHub {
             if watchdog_applies {
                 self.tx_arbiter
                     .set_unknown(Some(target.clone()), TxUnknownReason::UnconfirmedState);
-                let _ = self.event_tx.send(RoutedRigEvent::new(
-                    target,
-                    None,
-                    RigHubEvent::TxArbiterStateChanged(self.tx_arbiter.state().clone()),
-                ));
+                self.announce_tx(&target, None);
             }
         }
     }
@@ -667,6 +696,22 @@ impl RigHub {
             deadline,
         );
         self.route_command(routed).await
+    }
+
+    /// Jak [`Self::request_tx`], z prawem do ON zapamiętanym w chwili zgłoszenia.
+    pub(crate) async fn request_tx_permitted(
+        &mut self,
+        target_rig: &RigId,
+        permit: TxPermit,
+        timeout: Duration,
+    ) -> Result<(), RigHubError> {
+        let routed = RoutedRigCommand::with_timeout(
+            self.next_command_id(),
+            RigTarget::rig_only(target_rig.clone()),
+            RigCommand::SetPtt(true),
+            timeout,
+        );
+        self.route_permitted(routed, Some(permit)).await
     }
 
     /// Bezpieczne żądanie wyłączenia PTT na wskazanym radiu.
@@ -697,7 +742,18 @@ impl RigHub {
     /// - Brak kierowania komend nadawczych na cel odbiorczy i na odwrót.
     /// - Komenda `SetPtt(true)` przechodzi dwufazową autoryzację w [`TxArbiter`].
     /// - W przypadku błędu lub timeoutu PTT arbiter przechodzi w [`TxArbiterState::Unknown`] bez automatycznego retry.
+    /// - `SetPtt(false)` i `StopCw` idą zatrzaskiem radia ([`TxStopBoard`]), poza kolejką poleceń.
     pub async fn route_command(&mut self, cmd: RoutedRigCommand) -> Result<(), RigHubError> {
+        self.route_permitted(cmd, None).await
+    }
+
+    /// Jak [`Self::route_command`]; `permit` to prawo do nadawania z chwili zgłoszenia
+    /// polecenia. Bez niego prawo powstaje teraz.
+    pub(crate) async fn route_permitted(
+        &mut self,
+        cmd: RoutedRigCommand,
+        permit: Option<TxPermit>,
+    ) -> Result<(), RigHubError> {
         self.poll_service_health();
         if self.shutting_down {
             return Err(RigHubError::HubShuttingDown);
@@ -727,323 +783,14 @@ impl RigHub {
         // 2. Obsługa arbitrażu nadawania PTT
         match cmd.command {
             RigCommand::SetPtt(true) => {
-                let request_start = tokio::time::Instant::now();
-
-                // Krok 0: Weryfikacja czy radio nie nadaje już zewnętrznie (External TX)
-                let snap = handle.snapshot();
-                let is_owned_by_target = matches!(
-                    self.tx_arbiter.state(),
-                    TxArbiterState::Owned { rig_id, .. } if rig_id == &target_rig
-                );
-                if snap.state.as_ref().is_some_and(|s| s.ptt) && !is_owned_by_target {
-                    return Err(RigHubError::TxArbiter(
-                        TxArbiterError::ExternalTransmitActive { rig_id: target_rig },
-                    ));
-                }
-                let pre_generation = handle.snapshot().state_generation;
-
-                // Krok 1: Weryfikacja arbitrażu (Idle -> Requesting)
-                self.tx_arbiter
-                    .begin_request(target_rig.clone(), cmd.command_id)?;
-                let _ = self.event_tx.send(RoutedRigEvent::new(
-                    target_rig.clone(),
-                    cmd.target.receiver_id.clone(),
-                    RigHubEvent::TxArbiterStateChanged(self.tx_arbiter.state().clone()),
-                ));
-
-                // Krok 2: Wysłanie dokładnie jednej komendy do wybranego backendu
-                let exec_res = handle
-                    .execute(
-                        cmd.command_id,
-                        cmd.target.clone(),
-                        RigCommand::SetPtt(true),
-                        cmd.deadline,
-                    )
-                    .await;
-
-                match exec_res {
-                    Ok(()) => {
-                        // Krok 3a: Weryfikacja czy stan po komendzie to fizycznie potwierdzony stan TX
-                        let snap = handle.snapshot();
-                        let is_target_rig = snap.rig_id == target_rig;
-                        let confirmed_tx = snap.state.as_ref().is_some_and(|s| s.ptt);
-                        let is_fresh = snap
-                            .last_ptt_observation
-                            .is_some_and(|t| t >= request_start)
-                            && snap.state_generation > pre_generation;
-
-                        if is_target_rig && confirmed_tx && is_fresh {
-                            self.tx_arbiter.apply_ptt_outcome(
-                                &target_rig,
-                                cmd.command_id,
-                                PttCommandOutcome::ConfirmedTx,
-                            )?;
-                            let _ = self.event_tx.send(RoutedRigEvent::new(
-                                target_rig.clone(),
-                                cmd.target.receiver_id,
-                                RigHubEvent::TxArbiterStateChanged(self.tx_arbiter.state().clone()),
-                            ));
-                            Ok(())
-                        } else {
-                            // Wysłanie komendy bez fizycznego potwierdzenia TX (Unconfirmed) prowadzi do stanu Unknown!
-                            let _ = self.tx_arbiter.apply_ptt_outcome(
-                                &target_rig,
-                                cmd.command_id,
-                                PttCommandOutcome::Unconfirmed,
-                            );
-                            let _ = self.event_tx.send(RoutedRigEvent::new(
-                                target_rig.clone(),
-                                cmd.target.receiver_id,
-                                RigHubEvent::TxArbiterStateChanged(self.tx_arbiter.state().clone()),
-                            ));
-                            Err(RigHubError::TxArbiter(TxArbiterError::StateUnknown {
-                                reason: TxUnknownReason::UnconfirmedState,
-                            }))
-                        }
-                    }
-                    Err(RigServiceError::QueueFull) => {
-                        // Przepełnienie kolejki podczas próby SetPtt(true) cofa żądanie i wraca bezpiecznie do Idle
-                        let _ = self.tx_arbiter.apply_ptt_outcome(
-                            &target_rig,
-                            cmd.command_id,
-                            PttCommandOutcome::Rejected,
-                        );
-                        let _ = self.event_tx.send(RoutedRigEvent::new(
-                            target_rig,
-                            cmd.target.receiver_id,
-                            RigHubEvent::TxArbiterStateChanged(self.tx_arbiter.state().clone()),
-                        ));
-                        Err(RigHubError::Service(RigServiceError::QueueFull))
-                    }
-                    Err(RigServiceError::Unsupported(msg)) => {
-                        // Odbiornik RX-only / brak obsługi PTT: backend nie wysłał żadnych bajtów
-                        // na port, więc cofamy żądanie do Idle zamiast blokować TxArbiter w Unknown.
-                        let _ = self.tx_arbiter.apply_ptt_outcome(
-                            &target_rig,
-                            cmd.command_id,
-                            PttCommandOutcome::Rejected,
-                        );
-                        let _ = self.event_tx.send(RoutedRigEvent::new(
-                            target_rig,
-                            cmd.target.receiver_id,
-                            RigHubEvent::TxArbiterStateChanged(self.tx_arbiter.state().clone()),
-                        ));
-                        Err(RigHubError::Service(RigServiceError::Unsupported(msg)))
-                    }
-                    Err(RigServiceError::DeadlineExceeded) => {
-                        // Krok 3b: Timeout prowadzi do bezpiecznego stanu Unknown (brak retry!)
-                        self.tx_arbiter
-                            .set_unknown(Some(target_rig.clone()), TxUnknownReason::Timeout);
-                        let _ = self.event_tx.send(RoutedRigEvent::new(
-                            target_rig,
-                            cmd.target.receiver_id,
-                            RigHubEvent::TxArbiterStateChanged(self.tx_arbiter.state().clone()),
-                        ));
-                        Err(RigHubError::Service(RigServiceError::DeadlineExceeded))
-                    }
-                    Err(
-                        RigServiceError::ResponseChannelClosed
-                        | RigServiceError::ServiceShuttingDown,
-                    ) => {
-                        // Krok 3c: Zamknięcie kanału prowadzi do Unknown
-                        self.tx_arbiter
-                            .set_unknown(Some(target_rig.clone()), TxUnknownReason::ChannelClosed);
-                        let _ = self.event_tx.send(RoutedRigEvent::new(
-                            target_rig,
-                            cmd.target.receiver_id,
-                            RigHubEvent::TxArbiterStateChanged(self.tx_arbiter.state().clone()),
-                        ));
-                        Err(RigHubError::Service(RigServiceError::ResponseChannelClosed))
-                    }
-                    Err(e) => {
-                        // Krok 3d: Błąd wykonania PTT pozostawia niejednoznaczny stan nadajnika -> Unknown (brak retry!)
-                        self.tx_arbiter.set_unknown(
-                            Some(target_rig.clone()),
-                            TxUnknownReason::BackendError(e.to_string()),
-                        );
-                        let _ = self.event_tx.send(RoutedRigEvent::new(
-                            target_rig,
-                            cmd.target.receiver_id,
-                            RigHubEvent::TxArbiterStateChanged(self.tx_arbiter.state().clone()),
-                        ));
-                        Err(RigHubError::Service(e))
-                    }
-                }
+                let permit = permit.unwrap_or_else(|| self.tx_stop.permit_ptt(&target_rig));
+                self.key_tx(cmd, &permit).await
             }
             RigCommand::SetPtt(false) => {
-                let release_start = tokio::time::Instant::now();
-                let pre_generation = handle.snapshot().state_generation;
-
-                // Krok 1: zwolnienie właściciela (Owned -> Releasing). Jeżeli arbiter nie ma
-                // właściciela, lecz nadajnik może być załączony (Requesting/Releasing/Unknown),
-                // wysyłamy jedną awaryjną komendę PTT OFF bez zmiany stanu maszyny.
-                let emergency_release =
-                    match self.tx_arbiter.begin_release(&target_rig, cmd.command_id) {
-                        Ok(()) => false,
-                        Err(error) => {
-                            if !self.tx_arbiter.allows_emergency_release(&target_rig) {
-                                return Err(error.into());
-                            }
-                            true
-                        }
-                    };
-                let _ = self.event_tx.send(RoutedRigEvent::new(
-                    target_rig.clone(),
-                    cmd.target.receiver_id.clone(),
-                    RigHubEvent::TxArbiterStateChanged(self.tx_arbiter.state().clone()),
-                ));
-
-                // Krok 2: Wysłanie dokładnie jednej komendy wyłączenia PTT do właściciela
-                let exec_res = handle
-                    .execute(
-                        cmd.command_id,
-                        cmd.target.clone(),
-                        RigCommand::SetPtt(false),
-                        cmd.deadline,
-                    )
-                    .await;
-
-                match exec_res {
-                    Ok(()) => {
-                        // Krok 3a: Weryfikacja czy stan po wyłączeniu to potwierdzony stan RX
-                        let snap = handle.snapshot();
-                        let is_target_rig = snap.rig_id == target_rig;
-                        let confirmed_rx = snap.state.as_ref().is_some_and(|s| !s.ptt);
-                        let is_fresh = snap
-                            .last_ptt_observation
-                            .is_some_and(|t| t >= release_start)
-                            && snap.state_generation > pre_generation;
-
-                        if emergency_release {
-                            // Awaryjne zwolnienie nie zmienia maszyny stanów poza dwoma
-                            // bezpiecznymi przypadkami: anulowaniem oczekującego żądania
-                            // i resynchronizacją z Unknown po potwierdzonym RX.
-                            if matches!(self.tx_arbiter.state(), TxArbiterState::Releasing { .. }) {
-                                // Inne polecenie prowadzi już zwolnienie; nie dublujemy stanu.
-                                return Ok(());
-                            }
-                            let was_requesting = matches!(
-                                self.tx_arbiter.state(),
-                                TxArbiterState::Requesting { .. }
-                            );
-                            let was_unknown =
-                                matches!(self.tx_arbiter.state(), TxArbiterState::Unknown { .. });
-
-                            if is_target_rig && confirmed_rx && is_fresh {
-                                if was_requesting {
-                                    self.tx_arbiter.cancel_requesting(&target_rig)?;
-                                } else if was_unknown {
-                                    let _ = self.tx_arbiter.resync_with_fresh_audit(
-                                        &target_rig,
-                                        true,
-                                        snap.last_ptt_observation,
-                                    );
-                                }
-                                let _ = self.event_tx.send(RoutedRigEvent::new(
-                                    target_rig,
-                                    cmd.target.receiver_id,
-                                    RigHubEvent::TxArbiterStateChanged(
-                                        self.tx_arbiter.state().clone(),
-                                    ),
-                                ));
-                                return Ok(());
-                            }
-
-                            if !was_unknown {
-                                self.tx_arbiter.set_unknown(
-                                    Some(target_rig.clone()),
-                                    TxUnknownReason::ReleaseTimeout,
-                                );
-                            }
-                            let _ = self.event_tx.send(RoutedRigEvent::new(
-                                target_rig,
-                                cmd.target.receiver_id,
-                                RigHubEvent::TxArbiterStateChanged(self.tx_arbiter.state().clone()),
-                            ));
-                            return Err(RigHubError::TxArbiter(TxArbiterError::StateUnknown {
-                                reason: TxUnknownReason::ReleaseTimeout,
-                            }));
-                        }
-
-                        if is_target_rig && confirmed_rx && is_fresh {
-                            self.tx_arbiter.apply_ptt_outcome(
-                                &target_rig,
-                                cmd.command_id,
-                                PttCommandOutcome::ConfirmedRx,
-                            )?;
-                            let _ = self.event_tx.send(RoutedRigEvent::new(
-                                target_rig.clone(),
-                                cmd.target.receiver_id,
-                                RigHubEvent::TxArbiterStateChanged(self.tx_arbiter.state().clone()),
-                            ));
-                            Ok(())
-                        } else {
-                            // Zwolnienie bez potwierdzonego RX prowadzi do Unknown!
-                            let _ = self.tx_arbiter.apply_ptt_outcome(
-                                &target_rig,
-                                cmd.command_id,
-                                PttCommandOutcome::Unconfirmed,
-                            );
-                            let _ = self.event_tx.send(RoutedRigEvent::new(
-                                target_rig.clone(),
-                                cmd.target.receiver_id,
-                                RigHubEvent::TxArbiterStateChanged(self.tx_arbiter.state().clone()),
-                            ));
-                            Err(RigHubError::TxArbiter(TxArbiterError::StateUnknown {
-                                reason: TxUnknownReason::UnconfirmedState,
-                            }))
-                        }
-                    }
-                    Err(RigServiceError::QueueFull) => {
-                        // Przepełnienie kolejki przy wyłączaniu PTT uniemożliwia gwarancję wyłączenia -> Unknown!
-                        self.tx_arbiter.set_unknown(
-                            Some(target_rig.clone()),
-                            TxUnknownReason::BackendError(
-                                "Kolejka przepełniona podczas zwalniania PTT".to_string(),
-                            ),
-                        );
-                        let _ = self.event_tx.send(RoutedRigEvent::new(
-                            target_rig,
-                            cmd.target.receiver_id,
-                            RigHubEvent::TxArbiterStateChanged(self.tx_arbiter.state().clone()),
-                        ));
-                        Err(RigHubError::Service(RigServiceError::QueueFull))
-                    }
-                    Err(RigServiceError::DeadlineExceeded) => {
-                        self.tx_arbiter
-                            .set_unknown(Some(target_rig.clone()), TxUnknownReason::ReleaseTimeout);
-                        let _ = self.event_tx.send(RoutedRigEvent::new(
-                            target_rig,
-                            cmd.target.receiver_id,
-                            RigHubEvent::TxArbiterStateChanged(self.tx_arbiter.state().clone()),
-                        ));
-                        Err(RigHubError::Service(RigServiceError::DeadlineExceeded))
-                    }
-                    Err(
-                        RigServiceError::ResponseChannelClosed
-                        | RigServiceError::ServiceShuttingDown,
-                    ) => {
-                        self.tx_arbiter
-                            .set_unknown(Some(target_rig.clone()), TxUnknownReason::ChannelClosed);
-                        let _ = self.event_tx.send(RoutedRigEvent::new(
-                            target_rig,
-                            cmd.target.receiver_id,
-                            RigHubEvent::TxArbiterStateChanged(self.tx_arbiter.state().clone()),
-                        ));
-                        Err(RigHubError::Service(RigServiceError::ResponseChannelClosed))
-                    }
-                    Err(e) => {
-                        // Krok 3b: Błąd podczas zwalniania prowadzi do Unknown
-                        self.tx_arbiter
-                            .set_unknown(Some(target_rig.clone()), TxUnknownReason::ReleaseTimeout);
-                        let _ = self.event_tx.send(RoutedRigEvent::new(
-                            target_rig,
-                            cmd.target.receiver_id,
-                            RigHubEvent::TxArbiterStateChanged(self.tx_arbiter.state().clone()),
-                        ));
-                        Err(RigHubError::Service(e))
-                    }
-                }
+                let ticket = self.tx_stop.request_off(&target_rig);
+                let receiver = cmd.target.receiver_id;
+                self.finish_release(&target_rig, receiver, cmd.command_id, ticket, cmd.deadline)
+                    .await
             }
             RigCommand::SendCw(text) => {
                 // Tekst CW kluczuje nadajnik (enkoder radia sam przechodzi na TX): dzierżawa
@@ -1056,27 +803,38 @@ impl RigHub {
                         "radio '{target_rig}' nie ma nadajnika: SendCw odrzucone"
                     ))));
                 }
+                let permit = permit.unwrap_or_else(|| self.tx_stop.permit_cw(&target_rig));
+                if !permit.is_current() {
+                    return Err(RigHubError::CancelledByPttOff);
+                }
                 let wpm = self.cw_wpm_for(&target_rig);
                 self.tx_arbiter
                     .begin_cw(&target_rig, cw_lease_duration(&text, wpm))?;
+                self.publish_tx();
                 let result = handle
-                    .execute(
+                    .execute_permitted(
                         cmd.command_id,
                         cmd.target,
                         RigCommand::SendCw(text),
                         cmd.deadline,
+                        Some(&permit),
                     )
                     .await;
                 if result.is_err() {
                     self.tx_arbiter.end_cw(&target_rig);
+                    self.publish_tx();
                 }
-                result.map_err(RigHubError::Service)
+                result.map_err(|error| match error {
+                    RigServiceError::CancelledByRelease { .. } => RigHubError::CancelledByPttOff,
+                    other => RigHubError::Service(other),
+                })
             }
             RigCommand::StopCw => {
                 let result = handle
                     .execute(cmd.command_id, cmd.target, RigCommand::StopCw, cmd.deadline)
                     .await;
                 self.tx_arbiter.end_cw(&target_rig);
+                self.publish_tx();
                 result.map_err(RigHubError::Service)
             }
             RigCommand::SetCwSpeed(wpm) => {
@@ -1103,6 +861,288 @@ impl RigHub {
         }
     }
 
+    /// Załącza nadawanie: `Idle -> Requesting -> Owned`, dokładnie jedna komenda do radia.
+    async fn key_tx(
+        &mut self,
+        cmd: RoutedRigCommand,
+        permit: &TxPermit,
+    ) -> Result<(), RigHubError> {
+        let target_rig = cmd.target.rig_id.clone();
+        let receiver = cmd.target.receiver_id.clone();
+        let handle = self
+            .services
+            .get(&target_rig)
+            .ok_or_else(|| RigHubError::RigNotFound(target_rig.clone()))?;
+        let request_start = tokio::time::Instant::now();
+
+        // Późniejsze OFF unieważniło to żądanie, zanim doszło do huba.
+        if !permit.is_current() {
+            return Err(RigHubError::CancelledByPttOff);
+        }
+
+        // Krok 0: Weryfikacja czy radio nie nadaje już zewnętrznie (External TX)
+        let snap = handle.snapshot();
+        if snap.state.as_ref().is_some_and(|s| s.ptt) && !self.tx_arbiter.is_owned_by(&target_rig) {
+            return Err(RigHubError::TxArbiter(
+                TxArbiterError::ExternalTransmitActive { rig_id: target_rig },
+            ));
+        }
+        let pre_generation = snap.state_generation;
+
+        // Krok 1: Weryfikacja arbitrażu (Idle -> Requesting)
+        self.tx_arbiter
+            .begin_request(target_rig.clone(), cmd.command_id)?;
+        if !self.tx_stop.begin_on(permit, self.tx_arbiter.state()) {
+            self.tx_arbiter
+                .reject_request(&target_rig, cmd.command_id)?;
+            return Err(RigHubError::CancelledByPttOff);
+        }
+        self.announce_tx(&target_rig, receiver.as_ref());
+
+        // Krok 2: Wysłanie dokładnie jednej komendy do wybranego backendu
+        let exec_res = handle
+            .execute_permitted(
+                cmd.command_id,
+                cmd.target,
+                RigCommand::SetPtt(true),
+                cmd.deadline,
+                Some(permit),
+            )
+            .await;
+
+        let error = match exec_res {
+            // OFF przyszło, gdy ON było już w drodze: wynik ON nie może dać `Owned`.
+            Ok(()) | Err(RigServiceError::CancelledByRelease { sent: true })
+                if !permit.is_current() =>
+            {
+                let settled = handle
+                    .tx_stop()
+                    .wait_last_off(tokio::time::Instant::now() + TX_STOP_SETTLE_LIMIT)
+                    .await;
+                let receiving =
+                    settled.is_ok_and(|off| off.result.is_ok() && off.rx_confirmed_at.is_some());
+                if receiving {
+                    self.tx_arbiter.cancel_requesting(&target_rig)?;
+                } else {
+                    self.tx_arbiter
+                        .set_unknown(Some(target_rig.clone()), TxUnknownReason::ReleaseTimeout);
+                }
+                RigHubError::CancelledByPttOff
+            }
+            Ok(()) => {
+                // Krok 3a: Weryfikacja czy stan po komendzie to fizycznie potwierdzony stan TX
+                let snap = handle.snapshot();
+                let is_target_rig = snap.rig_id == target_rig;
+                let confirmed_tx = snap.state.as_ref().is_some_and(|s| s.ptt);
+                let is_fresh = snap
+                    .last_ptt_observation
+                    .is_some_and(|t| t >= request_start)
+                    && snap.state_generation > pre_generation;
+
+                if is_target_rig && confirmed_tx && is_fresh {
+                    self.tx_arbiter.apply_ptt_outcome(
+                        &target_rig,
+                        cmd.command_id,
+                        PttCommandOutcome::ConfirmedTx,
+                    )?;
+                    self.announce_tx(&target_rig, receiver.as_ref());
+                    return Ok(());
+                }
+                // Wysłanie komendy bez fizycznego potwierdzenia TX (Unconfirmed) prowadzi do stanu Unknown!
+                let _ = self.tx_arbiter.apply_ptt_outcome(
+                    &target_rig,
+                    cmd.command_id,
+                    PttCommandOutcome::Unconfirmed,
+                );
+                RigHubError::TxArbiter(TxArbiterError::StateUnknown {
+                    reason: TxUnknownReason::UnconfirmedState,
+                })
+            }
+            // Nic nie trafiło do radia: przepełniona kolejka, odbiornik bez nadajnika albo
+            // ON unieważnione przed wysłaniem. Żądanie wraca bezpiecznie do Idle.
+            Err(
+                error @ (RigServiceError::QueueFull
+                | RigServiceError::Unsupported(_)
+                | RigServiceError::CancelledByRelease { sent: false }),
+            ) => {
+                let _ = self.tx_arbiter.apply_ptt_outcome(
+                    &target_rig,
+                    cmd.command_id,
+                    PttCommandOutcome::Rejected,
+                );
+                match error {
+                    RigServiceError::CancelledByRelease { .. } => RigHubError::CancelledByPttOff,
+                    other => RigHubError::Service(other),
+                }
+            }
+            Err(RigServiceError::DeadlineExceeded) => {
+                // Krok 3b: Timeout prowadzi do bezpiecznego stanu Unknown (brak retry!)
+                self.tx_arbiter
+                    .set_unknown(Some(target_rig.clone()), TxUnknownReason::Timeout);
+                RigHubError::Service(RigServiceError::DeadlineExceeded)
+            }
+            Err(RigServiceError::ResponseChannelClosed | RigServiceError::ServiceShuttingDown) => {
+                // Krok 3c: Zamknięcie kanału prowadzi do Unknown
+                self.tx_arbiter
+                    .set_unknown(Some(target_rig.clone()), TxUnknownReason::ChannelClosed);
+                RigHubError::Service(RigServiceError::ResponseChannelClosed)
+            }
+            Err(e) => {
+                // Krok 3d: Błąd wykonania PTT pozostawia niejednoznaczny stan nadajnika -> Unknown (brak retry!)
+                self.tx_arbiter.set_unknown(
+                    Some(target_rig.clone()),
+                    TxUnknownReason::BackendError(e.to_string()),
+                );
+                RigHubError::Service(e)
+            }
+        };
+        self.announce_tx(&target_rig, receiver.as_ref());
+        Err(error)
+    }
+
+    /// Uzgadnia stan arbitra po `PTT OFF`, które zatrzask już przekazał do radia.
+    ///
+    /// Zwolnienie właściciela przechodzi `Owned -> Releasing -> Idle`. Jeżeli arbiter nie ma
+    /// właściciela, lecz nadajnik może być załączony (`Requesting`/`Releasing`/`Unknown`),
+    /// OFF jest awaryjne i nie zmienia stanu maszyny poza anulowaniem oczekującego żądania
+    /// i resynchronizacją z `Unknown` po świeżym RX. `Idle` nadaje tylko odczyt RX wykonany
+    /// po OFF; wszystko inne kończy się `Unknown`.
+    pub(crate) async fn finish_release(
+        &mut self,
+        target_rig: &RigId,
+        receiver: Option<ReceiverId>,
+        command_id: RigCommandId,
+        mut ticket: PttOffTicket,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), RigHubError> {
+        if !self.services.contains_key(target_rig) {
+            return Err(RigHubError::RigNotFound(target_rig.clone()));
+        }
+        // Po tym OFF zaczęło się już nowe ON: jego stan nie należy do tego żądania.
+        if self.tx_stop.newer_on_started(&ticket) {
+            return if ticket.had_effect() {
+                Ok(())
+            } else {
+                Err(RigHubError::TxArbiter(TxArbiterError::NotOwner {
+                    rig_id: target_rig.clone(),
+                    owner: self.tx_arbiter.current_owner().cloned(),
+                }))
+            };
+        }
+
+        let emergency_release = match self.tx_arbiter.begin_release(target_rig, command_id) {
+            Ok(()) => false,
+            Err(_) if self.tx_arbiter.is_idle() && ticket.had_effect() => return Ok(()),
+            Err(error) => {
+                if !self.tx_arbiter.allows_emergency_release(target_rig) {
+                    return Err(error.into());
+                }
+                true
+            }
+        };
+        self.announce_tx(target_rig, receiver.as_ref());
+
+        // Zatrzask nie widział tego radia jako nadającego, a arbiter widzi: OFF wychodzi teraz.
+        if !ticket.is_latched() {
+            ticket = self.tx_stop.force_off(target_rig);
+        }
+        let mut outcome = ticket.wait(deadline).await;
+        // Odczyt RX sprzed wejścia w `Unknown` nie zdejmuje blokady: jeszcze jedno OFF.
+        if let (Ok(report), Some(unknown_since)) = (&outcome, self.unknown_since())
+            && report.rx_confirmed_at.is_some_and(|at| at < unknown_since)
+        {
+            outcome = self.tx_stop.force_off(target_rig).wait(deadline).await;
+        }
+
+        let failure =
+            match outcome.and_then(|report| report.result.map(|()| report.rx_confirmed_at)) {
+                Ok(rx_confirmed_at) => {
+                    if emergency_release
+                        && matches!(self.tx_arbiter.state(), TxArbiterState::Releasing { .. })
+                    {
+                        // Inne polecenie prowadzi już zwolnienie; nie dublujemy stanu.
+                        return Ok(());
+                    }
+                    let settled = self.settle_release(target_rig, command_id, rx_confirmed_at);
+                    self.announce_tx(target_rig, receiver.as_ref());
+                    return settled;
+                }
+                Err(RigServiceError::ServiceShuttingDown) => RigServiceError::ResponseChannelClosed,
+                Err(error) => error,
+            };
+        let reason = if failure == RigServiceError::ResponseChannelClosed {
+            TxUnknownReason::ChannelClosed
+        } else {
+            TxUnknownReason::ReleaseTimeout
+        };
+        self.tx_arbiter
+            .set_unknown(Some(target_rig.clone()), reason);
+        self.announce_tx(target_rig, receiver.as_ref());
+        Err(RigHubError::Service(failure))
+    }
+
+    /// Chwila wejścia w `Unknown`, o ile arbiter jest w tym stanie.
+    fn unknown_since(&self) -> Option<tokio::time::Instant> {
+        self.tx_arbiter
+            .is_unknown()
+            .then(|| self.tx_arbiter.unknown_since())
+            .flatten()
+    }
+
+    /// Stan arbitra po wykonanym OFF: `Idle` tylko po świeżym odczycie RX, inaczej `Unknown`.
+    fn settle_release(
+        &mut self,
+        target_rig: &RigId,
+        command_id: RigCommandId,
+        rx_confirmed_at: Option<tokio::time::Instant>,
+    ) -> Result<(), RigHubError> {
+        let receiving = rx_confirmed_at.is_some();
+        match self.tx_arbiter.state() {
+            TxArbiterState::Releasing { .. } => {
+                let outcome = if receiving {
+                    PttCommandOutcome::ConfirmedRx
+                } else {
+                    PttCommandOutcome::Unconfirmed
+                };
+                self.tx_arbiter
+                    .apply_ptt_outcome(target_rig, command_id, outcome)?;
+                Ok(())
+            }
+            TxArbiterState::Requesting { .. } if receiving => {
+                self.tx_arbiter.cancel_requesting(target_rig)?;
+                Ok(())
+            }
+            TxArbiterState::Unknown { .. } if receiving => {
+                self.tx_arbiter
+                    .resync_with_fresh_audit(target_rig, true, rx_confirmed_at)?;
+                Ok(())
+            }
+            TxArbiterState::Unknown { .. } => Err(TxUnknownReason::ReleaseTimeout),
+            _ => {
+                self.tx_arbiter
+                    .set_unknown(Some(target_rig.clone()), TxUnknownReason::ReleaseTimeout);
+                Err(TxUnknownReason::ReleaseTimeout)
+            }
+        }
+        .map_err(|reason| RigHubError::TxArbiter(TxArbiterError::StateUnknown { reason }))
+    }
+
+    /// Kończy dzierżawę CW po `StopCw`, które zatrzask już przekazał do radia.
+    pub(crate) async fn finish_stop_cw(
+        &mut self,
+        rig_id: &RigId,
+        ticket: u64,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), RigHubError> {
+        let line = self
+            .tx_stop
+            .line(rig_id)
+            .ok_or_else(|| RigHubError::RigNotFound(rig_id.clone()))?;
+        let result = line.wait_stop_cw(ticket, deadline).await;
+        self.end_local_cw(rig_id);
+        result.map_err(RigHubError::Service)
+    }
+
     /// Prędkość CW, z jaką radio nadaje tekst `SendCw`: ostatnia przyjęta przez radio
     /// albo [`CW_LEASE_FALLBACK_WPM`].
     pub fn cw_wpm_for(&self, rig_id: &RigId) -> u8 {
@@ -1127,12 +1167,15 @@ impl RigHub {
                 rig_id: rig_id.clone(),
             });
         }
-        self.tx_arbiter.begin_cw(rig_id, duration)
+        self.tx_arbiter.begin_cw(rig_id, duration)?;
+        self.publish_tx();
+        Ok(())
     }
 
     /// Kończy dzierżawę lokalnego kluczowania CW.
     pub fn end_local_cw(&mut self, rig_id: &RigId) {
         self.tx_arbiter.end_cw(rig_id);
+        self.publish_tx();
     }
 
     /// Bezpieczna resynchronizacja arbitra TX ze stanu [`TxArbiterState::Unknown`] do [`TxArbiterState::Idle`].
@@ -1193,11 +1236,7 @@ impl RigHub {
 
         self.tx_arbiter
             .resync_with_fresh_audit(rig_id, true, Some(update_time))?;
-        let _ = self.event_tx.send(RoutedRigEvent::new(
-            rig_id.clone(),
-            None,
-            RigHubEvent::TxArbiterStateChanged(self.tx_arbiter.state().clone()),
-        ));
+        self.announce_tx(rig_id, None);
 
         Ok(())
     }
@@ -1245,6 +1284,18 @@ impl RigHub {
     /// 4. Oczekuje na zakończenie wszystkich tasków (`JoinHandle`) z zachowaniem jednego bezwzględnego `deadline`.
     /// 5. Czyści rejestr sesji, cele focusu i oczekujące żądania.
     pub async fn shutdown(&mut self, timeout: Duration) -> Result<(), RigHubError> {
+        self.publish_tx();
+        let stop = self.tx_stop.stop_all();
+        self.shutdown_after(stop, timeout).await
+    }
+
+    /// Jak [`Self::shutdown`], gdy OFF dla nadających radii już wyszło (zatrzaskiem, przed
+    /// zajęciem huba).
+    pub(crate) async fn shutdown_after(
+        &mut self,
+        stop: StationStop,
+        timeout: Duration,
+    ) -> Result<(), RigHubError> {
         if self.shutting_down && self.services.is_empty() {
             return Ok(());
         }
@@ -1252,51 +1303,24 @@ impl RigHub {
         self.shutting_down = true;
         let deadline = tokio::time::Instant::now() + timeout;
 
-        // 1. Bezpieczne zwolnienie PTT dla radia zaangażowanego w nadawanie (także Unknown)
-        let release_targets: Vec<RigId> =
-            if let Some(owner) = self.tx_arbiter.emergency_release_target() {
-                vec![owner]
-            } else if self.tx_arbiter.requires_broadcast_emergency_release() {
-                self.services
-                    .iter()
-                    .filter(|(_, handle)| handle.snapshot().capabilities.ptt)
-                    .map(|(id, _)| id.clone())
-                    .collect()
-            } else {
-                Vec::new()
-            };
-
-        for owner in release_targets {
-            let Some(handle) = self.services.get(&owner) else {
-                continue;
-            };
-            let now = tokio::time::Instant::now();
-            let release_deadline = if deadline > now {
-                now + (deadline - now).min(Duration::from_millis(1000))
-            } else {
-                now
-            };
-            let cmd_id = self.next_command_id();
-            if self.tx_arbiter.cw_lease_rig() == Some(&owner) {
-                let _ = handle
-                    .execute(
-                        cmd_id,
-                        RigTarget::rig_only(owner.clone()),
-                        RigCommand::StopCw,
-                        release_deadline,
-                    )
-                    .await;
-                self.tx_arbiter.end_cw(&owner);
+        // 1. Bezpieczne zwolnienie PTT dla radii zaangażowanych w nadawanie (także Unknown).
+        // Między zgłoszeniem OFF a zajęciem huba mogło zacząć się nadawanie, więc arbiter
+        // rozstrzyga jeszcze raz.
+        self.publish_tx();
+        let late = self.tx_stop.stop_unless(&stop);
+        let release_deadline =
+            tokio::time::Instant::now() + timeout.min(Duration::from_millis(1000));
+        for (rig, ticket) in [&stop, &late]
+            .into_iter()
+            .filter_map(|s| s.stop_cw.as_ref())
+        {
+            if let Some(line) = self.tx_stop.line(rig) {
+                let _ = line.wait_stop_cw(*ticket, release_deadline).await;
             }
-            let cmd_id = self.next_command_id();
-            let _ = handle
-                .execute(
-                    cmd_id,
-                    RigTarget::rig_only(owner.clone()),
-                    RigCommand::SetPtt(false),
-                    release_deadline,
-                )
-                .await;
+            self.tx_arbiter.end_cw(rig);
+        }
+        for ticket in stop.off.values().chain(late.off.values()) {
+            let _ = ticket.wait(release_deadline).await;
         }
 
         // 2. Wyślij shutdown i dołącz (join) wszystkie taski sesji z zachowaniem jednego bezwzględnego deadline

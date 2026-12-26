@@ -239,6 +239,15 @@ impl CwCommands {
         }
     }
 
+    /// Czeka na przerwanie albo zamknięcie, nie zużywając go: następne [`Self::recv`] je zwróci.
+    async fn interrupted(&self) {
+        while self.control.abort_epoch.load(Ordering::Acquire) == self.seen_epoch
+            && !self.control.closed.load(Ordering::Acquire)
+        {
+            self.control.wake.notified().await;
+        }
+    }
+
     /// Polecenie gotowe od razu (bez czekania; używane w testach kolejki).
     #[cfg(test)]
     fn try_recv(&mut self) -> Option<CwCommand> {
@@ -1158,6 +1167,9 @@ fn cat_cw_error(error: CatRuntimeError) -> CwKeyerError {
         CatRuntimeError::Hub(RigHubError::TxArbiter(reason)) => {
             CwKeyerError::TxRefused(reason.to_string())
         }
+        CatRuntimeError::Hub(reason @ RigHubError::CancelledByPttOff) => {
+            CwKeyerError::TxRefused(reason.to_string())
+        }
         other => CwKeyerError::Io(other.to_string()),
     }
 }
@@ -1230,7 +1242,13 @@ pub fn spawn_cat_keyer(
                     let result = if morse.is_empty() {
                         Ok(())
                     } else {
-                        send(RigCommand::SendCw(morse.clone())).await
+                        // Przerwanie nie czeka, aż radio przyjmie tekst: `StopCw` w następnym
+                        // obrocie pętli zatrzymuje także to polecenie w sesji radia.
+                        tokio::select! {
+                            biased;
+                            () = cmd_rx.interrupted() => continue,
+                            result = send(RigCommand::SendCw(morse.clone())) => result,
+                        }
                     };
                     if result.is_ok() {
                         let _ = ev_tx.send(CwEvent::Sent(total));

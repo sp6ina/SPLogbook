@@ -34,6 +34,7 @@ mod tcp;
 pub(crate) mod test_support;
 pub mod tune;
 pub mod tx_arbiter;
+pub mod tx_stop;
 pub mod winkeyer;
 
 pub use config::{
