@@ -442,6 +442,15 @@ impl Changeset {
         self.last_seq
     }
 
+    pub(crate) fn action_id(&self) -> i64 {
+        self.action_id
+    }
+
+    /// Pochodzenie, które zależy od numeru działania.
+    pub(crate) fn set_origin(&mut self, origin: ChangeOrigin) {
+        self.origin = origin;
+    }
+
     /// Zmiana bez wiersza historii (operacja zbiorcza zapisana jednym wierszem `B`).
     pub(crate) fn push(&mut self, change: QsoChange) {
         self.changes.push(change);

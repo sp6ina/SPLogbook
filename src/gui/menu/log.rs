@@ -77,6 +77,10 @@ pub(super) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
             app.duplicates.show_window = true;
             ui.close();
         }
+        if ui.button(tr(key::LOG_CHECK_MENU, lang)).clicked() {
+            app.open_log_check();
+            ui.close();
+        }
         if ui
             .button(icons::STATS.label(tr(key::TOOLS_STATISTICS, lang)))
             .clicked()

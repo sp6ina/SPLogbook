@@ -700,6 +700,8 @@ pub(crate) mod app_journals;
 mod app_js8;
 #[path = "app_log.rs"]
 pub mod app_log;
+#[path = "app_log_check.rs"]
+pub(crate) mod app_log_check;
 #[path = "app_log_grid.rs"]
 pub mod app_log_grid;
 #[path = "app_lookup.rs"]

@@ -657,6 +657,7 @@ impl SpLogApp {
         crate::gui::theme_customizer::render_theme_customizer(self, ctx);
         self.render_status_bar_settings(ctx);
         self.render_journal_manager(ctx);
+        self.render_log_check(ctx);
 
         if self.gui.dialogs.advanced_filter_dialog.is_open {
             let mut filter_results = None;

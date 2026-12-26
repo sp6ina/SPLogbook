@@ -40,6 +40,10 @@ pub fn origin_name(origin: ChangeOrigin, lang: Language) -> String {
         ChangeOrigin::Journal => key::HISTORY_FROM_JOURNAL,
         ChangeOrigin::Version(_) => key::HISTORY_FROM_VERSION,
         ChangeOrigin::Undo(_) => key::HISTORY_FROM_UNDO,
+        ChangeOrigin::Repair(_) => key::HISTORY_FROM_REPAIR,
+        ChangeOrigin::RepairBack(_) | ChangeOrigin::RepairUndone(_) => {
+            key::HISTORY_FROM_REPAIR_UNDO
+        }
         ChangeOrigin::Redo(_) => key::HISTORY_FROM_REDO,
     };
     tr(name, lang).to_string()

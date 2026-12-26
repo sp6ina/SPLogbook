@@ -38,6 +38,7 @@ impl SpLogApp {
             || dialogs.qsl_manager_dialog.is_open
             || dialogs.photo_viewer_dialog.is_open
             || dialogs.prefix_manager_dialog.is_open
+            || dialogs.log_check.is_open
             || dialogs.cw_terminal_dialog.standalone_confirm_open;
         let editor_open = self.log_view.editing_qso.is_some()
             || self.log_view.history.conflict.is_some()
@@ -100,6 +101,13 @@ impl SpLogApp {
         }
         let journals = &mut self.gui.dialogs.journal_dialog;
         if journals.is_open && journals.step_back() {
+            return;
+        }
+        let check = &mut self.gui.dialogs.log_check;
+        if check.is_open {
+            if !check.step_back() {
+                check.is_open = false;
+            }
             return;
         }
         // `Esc` najpierw zamyka pytanie okna skrótów, potem okno.

@@ -46,6 +46,7 @@ pub mod http;
 pub mod i18n;
 pub mod ingest;
 pub mod log_cells;
+pub mod log_check;
 pub mod log_compare;
 pub mod log_index;
 pub mod lotw_users;

@@ -372,6 +372,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        label_key: key::LOG_CHECK_TITLE,
+        group: key::MENU_LOG,
+        action: None,
+        keywords: "check repair fix log frequency callsign confirmation 14.025 kontrola napraw",
+        run: SpLogApp::open_log_check,
+    },
+    Command {
         label_key: key::CMD_STATION_PROFILES,
         group: key::MENU_RADIO,
         action: Some(AppAction::OpenProfiles),

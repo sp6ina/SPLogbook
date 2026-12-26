@@ -26,6 +26,7 @@
 //! zostaje [`KEPT_ATTEMPTS`].
 
 use super::LogDatabase;
+use super::history::ChangeOrigin;
 use super::upload_checkpoint::CheckpointError;
 use crate::core::own_station::fill_own_call;
 use crate::core::qso::QsoRecord;
@@ -1346,6 +1347,11 @@ impl LogDatabase {
                 Ok((row.get(0)?, Note::read(note.as_deref())))
             })?
             .collect::<Result<_, _>>()?;
+        // Naprawa dziennika niczego nie wysyła: odrzucone QSO czeka dalej na decyzję operatora.
+        let repair = matches!(
+            self.history_origin.get(),
+            ChangeOrigin::Repair(_) | ChangeOrigin::RepairBack(_) | ChangeOrigin::RepairUndone(_)
+        );
         for (service, note) in items {
             let Some(target) = UploadTarget::from_id(&service) else {
                 continue;
@@ -1355,7 +1361,7 @@ impl LogDatabase {
                 next.earlier = Some(Earlier::Changed);
             }
             next.edited = note.state == ItemState::Sending;
-            if note.state == ItemState::Rejected {
+            if note.state == ItemState::Rejected && !repair {
                 self.requeue(qso_id, target, &next)?;
             } else if next != note {
                 self.conn

@@ -29,6 +29,7 @@ pub mod journal_change;
 pub mod journal_stream;
 pub mod journals;
 pub mod log_index_sql;
+pub mod log_repair;
 mod migration_12;
 pub use migration_12::{DROPPED_INDEXES, agg_group_by_sql};
 pub mod migrations;

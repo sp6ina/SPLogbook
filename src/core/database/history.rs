@@ -44,6 +44,11 @@ pub enum ChangeOrigin {
     Version(i64),
     Undo(i64),
     Redo(i64),
+    /// Porcja naprawy z okna „Kontrola dziennika”; numer to jej pierwsze działanie.
+    Repair(i64),
+    /// Porcja cofania naprawy; [`Self::RepairUndone`] je kończy.
+    RepairBack(i64),
+    RepairUndone(i64),
 }
 
 impl std::fmt::Display for ChangeOrigin {
@@ -65,6 +70,9 @@ impl std::fmt::Display for ChangeOrigin {
             Self::Version(seq) => return write!(f, "version:{seq}"),
             Self::Undo(action) => return write!(f, "undo:{action}"),
             Self::Redo(action) => return write!(f, "redo:{action}"),
+            Self::Repair(run) => return write!(f, "repair:{run}"),
+            Self::RepairBack(run) => return write!(f, "repair_back:{run}"),
+            Self::RepairUndone(run) => return write!(f, "repair_undone:{run}"),
         };
         f.write_str(name)
     }
@@ -94,6 +102,9 @@ impl ChangeOrigin {
                 ("version", Ok(seq)) => Self::Version(seq),
                 ("undo", Ok(action)) => Self::Undo(action),
                 ("redo", Ok(action)) => Self::Redo(action),
+                ("repair", Ok(run)) => Self::Repair(run),
+                ("repair_back", Ok(run)) => Self::RepairBack(run),
+                ("repair_undone", Ok(run)) => Self::RepairUndone(run),
                 _ => Self::Unknown,
             };
         }
@@ -138,9 +149,18 @@ pub struct StackEntry {
 pub struct HistoryStack {
     pub undo: Vec<StackEntry>,
     pub redo: Vec<StackEntry>,
+    /// Naprawy z okna „Kontrola dziennika”: numer i ostatni wiersz. Cofa je to okno.
+    pub repairs: Vec<(i64, i64)>,
 }
 
 impl HistoryStack {
+    /// Czy ostatnie działanie operatora to naprawa, a nie wpis ze stosu cofania.
+    #[must_use]
+    pub fn repair_is_last(&self) -> bool {
+        let last = self.undo.last().map_or(0, |entry| entry.last.last_seq);
+        self.repairs.last().is_some_and(|(_, seq)| *seq > last)
+    }
+
     /// Uwzględnia wykonane działanie. Ta sama reguła liczy stos z historii i po każdym zapisie.
     pub fn note(&mut self, origin: ChangeOrigin, last: ActionSpan, detailed: bool) {
         let entry = |target| StackEntry {
@@ -157,6 +177,14 @@ impl HistoryStack {
                 self.redo.retain(|known| known.target != target);
                 self.undo.push(entry(target));
             }
+            ChangeOrigin::Repair(run) => {
+                self.redo.clear();
+                match self.repairs.iter_mut().find(|(known, _)| *known == run) {
+                    Some(known) => known.1 = last.last_seq,
+                    None => self.repairs.push((run, last.last_seq)),
+                }
+            }
+            ChangeOrigin::RepairUndone(run) => self.repairs.retain(|(known, _)| *known != run),
             origin if origin.can_be_undone() => {
                 self.redo.clear();
                 self.undo.push(entry(last.action_id));
@@ -247,7 +275,7 @@ pub enum ChangeOutcome {
 }
 
 /// Zapis zaplanowany po sprawdzeniu wszystkich rekordów działania.
-enum Step {
+pub(super) enum Step {
     Update {
         before: Box<QsoRecord>,
         after: Box<QsoRecord>,
@@ -858,7 +886,7 @@ impl LogDatabase {
     }
 
     /// Wpis o cofnięciu działania, po którym nie ma już żadnego rekordu.
-    fn record_empty_action(
+    pub(super) fn record_empty_action(
         &self,
         tx: WriteTx<'_>,
         mut set: Changeset,
@@ -877,7 +905,12 @@ impl LogDatabase {
         Ok(done.map_or(ChangeOutcome::Unchanged, ChangeOutcome::Done))
     }
 
-    fn write_step(&self, tx: &WriteTx<'_>, set: &mut Changeset, step: Step) -> Result<()> {
+    pub(super) fn write_step(
+        &self,
+        tx: &WriteTx<'_>,
+        set: &mut Changeset,
+        step: Step,
+    ) -> Result<()> {
         match step {
             Step::Update { before, after } => {
                 let id = before.id.unwrap_or_default();

@@ -364,6 +364,10 @@ impl SpLogApp {
             return;
         }
         let loaded = self.log_view.history.loaded.as_ref();
+        if undo && loaded.is_some_and(|loaded| loaded.stack.repair_is_last()) {
+            self.ask_to_undo_repair();
+            return;
+        }
         let last = loaded.and_then(|loaded| {
             let entries = if undo {
                 &loaded.stack.undo

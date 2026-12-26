@@ -15071,6 +15071,8 @@ mod adif_import;
 mod antenna_compare;
 #[path = "app_journals_tests.rs"]
 mod app_journals_tests;
+#[path = "app_log_check_tests.rs"]
+mod app_log_check_tests;
 #[path = "app_station_tests.rs"]
 mod app_station_tests;
 #[path = "app_award_fields_tests.rs"]
