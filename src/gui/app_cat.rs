@@ -390,7 +390,7 @@ impl SpLogApp {
     pub fn mirror_vfo_frequency(&mut self, freq_hz: u64) {
         self.cat.set_known_frequency(freq_hz);
         if let Some(band_def) = crate::core::bandplan::get_band_by_freq(freq_hz) {
-            self.entry.band = band_def.name.to_string();
+            self.entry.follow_band(band_def.name);
         }
         self.gui.chrome.status_message = Some(
             Msg::new(key::CAT_VFO_TUNED)
@@ -416,7 +416,7 @@ impl SpLogApp {
     /// bez wysyłania jej ponownie.
     pub fn mirror_vfo_mode(&mut self, mode: &str) {
         self.cat.rig_state.mode = mode.to_string();
-        self.entry.mode = mode.to_string();
+        self.entry.follow_mode(mode);
         self.gui.chrome.status_message = Some(
             Msg::new(key::CAT_MODE_CHANGED)
                 .arg("mode", mode)
@@ -550,17 +550,17 @@ impl SpLogApp {
                 });
             if read_hz > 0 {
                 if let Some(band_def) = crate::core::bandplan::get_band_by_freq(read_hz) {
-                    self.entry.band = band_def.name.to_string();
+                    self.entry.follow_band(band_def.name);
                 }
                 // Radio nie zna emisji cyfrowej, tylko swoje dane albo wstęgę, więc `FT8`
                 // z formularza zostaje, dopóki operator nie zmieni emisji radia.
                 let same_digital = crate::core::entry_command::radio_keeps_digital_mode(
-                    &self.entry.mode,
+                    self.entry.live_mode(),
                     &self.cat.rig_state.mode,
                     &st.mode,
                 );
                 if !st.mode.is_empty() && !same_digital {
-                    self.entry.mode.clone_from(&st.mode);
+                    self.entry.follow_mode(&st.mode);
                 }
             }
             self.services.plugin_engine.run_on_rig_state(

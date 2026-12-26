@@ -15,11 +15,15 @@ impl SpLogApp {
     pub fn draft_qso_from_entry(&self) -> QsoRecord {
         let mut qso = QsoRecord::new(&self.entry.callsign, &self.entry.band, &self.entry.mode);
         qso.journal_id = Some(self.active_journal.id.clone());
-        if !self.config.station.gridsquare.trim().is_empty() {
-            qso.my_gridsquare = Some(self.config.station.gridsquare.clone());
+        if let Some(manual) = &self.entry.manual {
+            Self::fill_manual_station(manual, &mut qso);
+        } else {
+            if !self.config.station.gridsquare.trim().is_empty() {
+                qso.my_gridsquare = Some(self.config.station.gridsquare.clone());
+            }
+            qso.my_antenna = self.my_antenna();
+            qso.freq = self.cat.qso_frequency_mhz(&self.entry.band);
         }
-        qso.my_antenna = self.my_antenna();
-        qso.freq = self.cat.qso_frequency_mhz(&self.entry.band);
         qso.rst_sent.clone_from(&self.entry.rst_sent);
         qso.rst_rcvd = self.received_rst();
         qso.name = if self.entry.name.is_empty() {
@@ -122,16 +126,41 @@ impl SpLogApp {
             return;
         }
 
+        let stamp = match self.manual_stamp().transpose() {
+            Ok(stamp) => stamp,
+            Err(reason) => return self.refuse_manual_qso(reason),
+        };
         let now = jiff::Timestamp::now();
-        let date_str = now.strftime("%Y%m%d").to_string();
-        let time_str = now.strftime("%H%M").to_string();
+        let (date_str, time_str) = stamp.map_or_else(
+            || {
+                (
+                    now.strftime("%Y%m%d").to_string(),
+                    now.strftime("%H%M").to_string(),
+                )
+            },
+            |stamp| (stamp.start.adif_date(), stamp.start.adif_time()),
+        );
 
         let mut qso = self.draft_qso_from_entry();
         qso.qso_date.clone_from(&date_str);
         qso.time_on.clone_from(&time_str);
 
-        // Sprawdzenie czy nagrywano audio łączności (Audio Memo) — zapis obok aktywnej bazy danych
-        if crate::media::audio_recorder::AudioRecorder::is_recording() {
+        if let Some(end) = stamp.and_then(|stamp| stamp.end) {
+            qso.time_off = Some(end.adif_time());
+            let date = end.adif_date();
+            if date != qso.qso_date {
+                qso.extra_fields.push(("QSO_DATE_OFF".to_string(), date));
+            }
+        }
+        // Zaległe QSO wchodzi do trwającej sesji tylko na życzenie operatora.
+        let in_contest = match self.manual_contest(&qso) {
+            Ok(wanted) => stamp.is_none() || wanted,
+            Err(reason) => return self.refuse_manual_qso(reason),
+        };
+
+        // Sprawdzenie czy nagrywano audio łączności (Audio Memo) — zapis obok aktywnej bazy
+        // danych. Nagranie dotyczy bieżącej łączności, więc przy zaległym QSO trwa dalej.
+        if stamp.is_none() && crate::media::audio_recorder::AudioRecorder::is_recording() {
             let rec_dir = self.recordings_dir();
             let clean_call = self.entry.callsign.trim().to_uppercase().replace('/', "_");
             let filename = format!("QSO_{clean_call}_{date_str}_{time_str}.wav");
@@ -148,9 +177,14 @@ impl SpLogApp {
         }
 
         // W trakcie sesji zawodów także QSO z głównego formularza należą do zawodów.
-        let uses_serial = self.tag_contest_qso(&mut qso);
+        let uses_serial = in_contest && self.tag_contest_qso(&mut qso);
 
-        let outcome = match self.services.ingestor.ingest(qso, QsoOrigin::Form) {
+        let origin = if stamp.is_some() {
+            QsoOrigin::PaperLog
+        } else {
+            QsoOrigin::Form
+        };
+        let outcome = match self.services.ingestor.ingest(qso, origin) {
             Ok(outcome) => outcome,
             Err(e) => {
                 let lang = self.gui.appearance.language;
@@ -205,6 +239,7 @@ impl SpLogApp {
                 .push_status_toast(crate::gui::state::ToastSeverity::Warning, text);
         }
         self.entry.focus_callsign_requested = true;
+        self.remember_saved_moment(stamp, &outcome.qso);
 
         self.clear_qso_form();
         self.apply_stored_qso(&outcome.qso);

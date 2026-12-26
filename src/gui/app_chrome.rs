@@ -64,6 +64,7 @@ pub(crate) fn shortcut_description_key(
         AppAction::ToggleShortcutsHelp => key::SHORTCUTS_SHORTCUTS_HELP,
         AppAction::SaveQso => key::SHORTCUTS_SAVE_QSO,
         AppAction::EntrySplit => key::SHORTCUTS_ENTRY_SPLIT,
+        AppAction::ToggleManualTime => key::SHORTCUTS_MANUAL_TIME,
         AppAction::BestSuggestion => key::SHORTCUTS_BEST_SUGGESTION,
         AppAction::WipeQso => key::SHORTCUTS_WIPE_FORM,
         AppAction::LookupQrz => key::SHORTCUTS_CALLBOOK_LOOKUP,
@@ -413,7 +414,9 @@ impl SpLogApp {
         let freq_mhz = self.cat.rig_state.frequency_hz as f64 / 1_000_000.0;
         let mut op_txt = format!(
             "📻 {:.3} MHz | {} | {}",
-            freq_mhz, self.entry.band, self.entry.mode
+            freq_mhz,
+            self.entry.live_band(),
+            self.entry.live_mode()
         );
         if self.cat.vfo_split {
             op_txt.push_str(" | SPLIT");

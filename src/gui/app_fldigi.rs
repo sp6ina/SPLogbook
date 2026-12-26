@@ -12,6 +12,7 @@ use crate::digital::fldigi_modes::form_mode;
 use crate::digital::program_tuning::Tuning;
 use crate::gui::state::ToastSeverity;
 use crate::gui::state::fldigi::{FLDIGI_SOURCE, FldigiFetch, FldigiState, FormField};
+use crate::gui::state::manual_time::LiveAction;
 
 /// Najwięcej QSO z FLDigi zapisanych w jednej klatce; reszta czeka na następną.
 const QSOS_PER_FRAME: usize = 8;
@@ -124,6 +125,9 @@ impl SpLogApp {
     /// Pobiera pola z okna wpisu FLDigi. Pól wypełnionych przez operatora nie zmienia: o każde
     /// pyta osobno.
     pub fn fetch_from_fldigi(&mut self) {
+        if self.asks_to_go_live(LiveAction::Fldigi) {
+            return;
+        }
         let lang = self.lang();
         self.digital.fldigi.fetch = None;
         let reading = self.digital.fldigi.reading.clone();

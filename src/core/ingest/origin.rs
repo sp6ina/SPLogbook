@@ -9,6 +9,8 @@ use crate::core::database::ChangeOrigin;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum QsoOrigin {
     Form,
+    /// Formularz z czasem ręcznym: zaległe QSO, którego nie wolno ogłaszać jako bieżącego.
+    PaperLog,
     Contest,
     WsjtX,
     Js8Call,
@@ -51,7 +53,7 @@ impl QsoOrigin {
     #[must_use]
     pub const fn change_origin(self) -> ChangeOrigin {
         match self {
-            Self::Form | Self::Contest => ChangeOrigin::Form,
+            Self::Form | Self::PaperLog | Self::Contest => ChangeOrigin::Form,
             Self::WsjtX => ChangeOrigin::Wsjtx,
             Self::Js8Call => ChangeOrigin::Js8call,
             Self::Fldigi => ChangeOrigin::Fldigi,
@@ -73,6 +75,19 @@ impl QsoOrigin {
                     psk_report: true,
                     alert_sound: true,
                     propagation_observation: true,
+                },
+                skip_duplicates: false,
+            },
+            Self::PaperLog => IngestPolicy {
+                validation: ValidationMode::Reject,
+                effects: PostEffects {
+                    plugin_hook: true,
+                    enqueue_uploads: true,
+                    broadcast_lan: true,
+                    broadcast_n1mm: false,
+                    psk_report: false,
+                    alert_sound: true,
+                    propagation_observation: false,
                 },
                 skip_duplicates: false,
             },
@@ -151,6 +166,22 @@ mod tests {
                         psk_report: true,
                         alert_sound: true,
                         propagation_observation: true,
+                    },
+                    skip_duplicates: false,
+                },
+            ),
+            (
+                QsoOrigin::PaperLog,
+                IngestPolicy {
+                    validation: ValidationMode::Reject,
+                    effects: PostEffects {
+                        plugin_hook: true,
+                        enqueue_uploads: true,
+                        broadcast_lan: true,
+                        broadcast_n1mm: false,
+                        psk_report: false,
+                        alert_sound: true,
+                        propagation_observation: false,
                     },
                     skip_duplicates: false,
                 },
@@ -253,7 +284,7 @@ mod tests {
             ),
         ];
 
-        assert_eq!(CASES.len(), 7, "all 7 QsoOrigin variants must be checked");
+        assert_eq!(CASES.len(), 8, "all 8 QsoOrigin variants must be checked");
 
         for &(origin, expected) in CASES {
             let actual = origin.policy();

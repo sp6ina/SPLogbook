@@ -239,7 +239,7 @@ fn layer_band_of(config: &AppConfig, entry_band: &str) -> String {
 }
 
 pub(crate) fn layer_band(app: &SpLogApp) -> String {
-    layer_band_of(&app.config, &app.entry.band)
+    layer_band_of(&app.config, app.entry.live_band())
 }
 
 /// Liczy i rysuje warstwę; zwraca nazwę komórki pod kursorem.
@@ -330,7 +330,7 @@ pub(crate) fn show_stations(app: &mut SpLogApp, name: &str) -> bool {
     let callers = &mut app.digital.wsjtx.callers;
     callers.square = Some((
         name.to_string(),
-        layer_band_of(&app.config, &app.entry.band),
+        layer_band_of(&app.config, app.entry.live_band()),
     ));
     callers.view = WsjtxView::Stations;
     app.open_tile(Tile::Wsjtx);

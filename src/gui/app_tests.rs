@@ -15110,6 +15110,8 @@ mod js8;
 mod large_delete;
 #[path = "app_log_grid_tests.rs"]
 mod log_grid;
+#[path = "app_manual_time_tests.rs"]
+mod manual_time;
 #[path = "app_map_tests.rs"]
 mod map;
 #[path = "app_map_squares_tests.rs"]

@@ -121,6 +121,8 @@ pub enum Refusal {
     Transmitting,
     /// Brak sesji zawodów w tym dzienniku.
     NoSession,
+    /// Polecenie dotyczy radia albo bieżącej łączności, a formularz ma czas ręczny.
+    ManualTime,
 }
 
 /// Stan stacji potrzebny do ułożenia planu.

@@ -12,6 +12,7 @@ use crate::core::call_suggestions::is_pattern;
 use crate::core::geo::{calculate_bearing_deg, calculate_distance_km, locator_to_coordinates};
 use crate::core::log_index::loader::steps;
 use crate::gui::state::entry::{Autofill, CorrespondentFields};
+use crate::gui::state::manual_time::LiveAction;
 
 impl SpLogApp {
     /// Ustawia współrzędne spotu z bazy prefiksów — raz, przy przyjęciu spotu (F-03), zamiast
@@ -53,6 +54,9 @@ impl SpLogApp {
     pub fn on_callsign_changed(&mut self) {
         let clean = self.entry.callsign.trim().to_uppercase();
         self.entry.forget_autofill_of_other_call(&clean);
+        if let Some(manual) = &mut self.entry.manual {
+            manual.touch(self.feeds.clock.now().unix);
+        }
         self.forget_history_of_other_call(&clean);
         self.gui.dialogs.photo_viewer_dialog.follow_callsign(&clean);
         self.entry.lookup.command_done.clear();
@@ -64,7 +68,7 @@ impl SpLogApp {
             self.entry.active_qsl_manager_record = None;
             self.entry.suggestions.list.clear();
             self.entry.forget_country();
-            self.entry.active_clubs.clear();
+            self.entry.lookup.clubs.clear();
             self.entry.past_qsos_for_active_call.clear();
             if pattern {
                 self.refresh_call_suggestions(&clean);
@@ -76,7 +80,7 @@ impl SpLogApp {
         self.refresh_call_suggestions(&clean);
 
         // 2. Kluby krótkofalarskie (SP-OTC, PGA, SKCC, CWOPS, FOC)
-        self.entry.active_clubs = crate::core::clubs::ClubRegistry::check(&clean);
+        self.entry.lookup.clubs = crate::core::clubs::ClubRegistry::check(&clean);
 
         // 3. Rozpoznanie DXCC, stref i estymacja propagacji
         if let Some(info) = self.services.prefix_matcher.lookup(&clean) {
@@ -387,6 +391,9 @@ impl SpLogApp {
     }
 
     pub fn tune_to_spot(&mut self, dx_call: &str, freq_khz: f64, band: &str) {
+        if self.asks_to_go_live(LiveAction::Again) {
+            return;
+        }
         // Ustaw znak, pasmo i częstotliwość lokalnie
         self.entry.callsign = dx_call.to_string();
         self.entry.band = band.to_string();
@@ -412,7 +419,7 @@ impl SpLogApp {
     /// w ustawieniach spotów. Kolor odpowiada statusowi spotu, w zawodach — statusowi zawodów.
     pub fn show_spot_on_sdr(&mut self, spot: &DxSpot) {
         let settings = &self.config.cluster_spots;
-        if !settings.show_on_sdr || spot.band != self.entry.band {
+        if !settings.show_on_sdr || spot.band != self.entry.live_band() {
             return;
         }
         let lifetime_secs = u32::try_from(settings.max_age_secs()).unwrap_or(u32::MAX);
@@ -469,6 +476,9 @@ impl SpLogApp {
     /// pasmo i referencje POTA/SOTA do formularza, częstotliwość, emisja i split do radia jedną
     /// sekwencją, opcjonalnie obrót anteny.
     pub fn tune_to_cluster_spot(&mut self, spot: &DxSpot) {
+        if self.asks_to_go_live(LiveAction::Spot(Box::new(spot.clone()))) {
+            return;
+        }
         let settings = self.config.cluster_spots.clone();
         let freq_hz = spot_info::spot_freq_hz(spot.frequency_khz);
         if freq_hz == 0 {

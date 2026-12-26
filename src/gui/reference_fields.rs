@@ -37,7 +37,7 @@ pub(crate) enum RefField {
 pub(crate) const ROWS: [(&str, RefField, RefField); 3] = [
     ("🌲 POTA", RefField::Pota, RefField::MyPota),
     ("🌿 WWFF", RefField::Wwff, RefField::MyWwff),
-    ("⛰ SOTA", RefField::Sota, RefField::MySota),
+    ("🗻 SOTA", RefField::Sota, RefField::MySota),
 ];
 
 impl RefField {

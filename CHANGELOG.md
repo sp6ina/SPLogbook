@@ -306,6 +306,18 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   short or the long path. Nothing is tuned or turned without a click, and the list does not change its order
   under the pointer or the keyboard focus. Bands and modes without a transmitter can be switched off, and a
   station can be hidden for an hour. The stations of the list are marked on the world map.
+- "Manual time" in the entry form for copying old contacts from a paper log. The date and time can be typed
+  in a short way (`1413`, `7` for another minute of the same hour, `24` for a day of this month, `+` for the
+  next day) and stay for the next QSO, together with the band, mode and frequency. The result is shown before
+  the save, an earlier time asks about the next day, and a moment in the future or a date that does not
+  exist blocks the save. The end of the QSO, the own locator and the antenna can be given too. The switch
+  is above the callsign field, in the command palette and under `Ctrl+Shift+T`; a start is always "Live".
+- A contact entered with manual time is not treated as a current one: the radio does not change the entry,
+  and the QSO is not sent to PSK Reporter or N1MM, does not confirm the propagation forecast and does not
+  enter the running contest unless the operator asks for it. A click on a spot, an answer in WSJT-X, fetching
+  from FLDigi and saving in the contest window first ask about going back to live. The same contact
+  already in the log (within five minutes) is shown before the save. Uploads, awards and Multi-Op work as
+  before.
 - POTA, WWFF and SOTA references of both stations in the entry form and in the QSO edit window: the
   column "Other station" and the column "My station", which are never mixed. New are the park of the other
   station, which a clicked spot already filled in without showing it, and the own WWFF area. Several POTA
@@ -385,6 +397,9 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 
 ### Fixed
 
+- `Page Up` after `Page Down` in the log table returns to the same row at every window height.
+- The mode chosen in the entry form (for example `FT8`) is no longer replaced by the data mode of the radio
+  when the radio is read.
 - A list of POTA parks, a five-digit park number and a park with a location (`US-4578@US-WY`) no longer give
   a false format warning, and the location does not make a second park in the awards.
 - LoTW: confirmations could be missed when another program had downloaded them before, because the query had

@@ -35,11 +35,7 @@ pub(super) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
             .button(icons::SPOT.label(tr(key::CLUSTER_ANNOUNCE_SPOT, lang)))
             .clicked()
         {
-            let freq_khz = app.cat.rig_state.frequency_hz as f64 / 1000.0;
-            app.gui
-                .dialogs
-                .send_spot_dialog
-                .open_with(&app.entry.callsign, freq_khz);
+            app.open_send_spot();
             ui.close();
         }
         if ui

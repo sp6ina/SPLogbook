@@ -180,8 +180,10 @@ impl QsoIngestor {
             return Err(IngestError::EmptyCallsign);
         }
         // Ostatnia zapora wpisu ręcznego: polecenie albo liczba z pola znaku to nie znak.
-        if matches!(origin, QsoOrigin::Form | QsoOrigin::Contest)
-            && crate::core::entry_command::is_not_a_callsign(&qso.callsign)
+        if matches!(
+            origin,
+            QsoOrigin::Form | QsoOrigin::PaperLog | QsoOrigin::Contest
+        ) && crate::core::entry_command::is_not_a_callsign(&qso.callsign)
         {
             return Err(IngestError::Invalid(QsoIssue::CallsignChars(qso.callsign)));
         }

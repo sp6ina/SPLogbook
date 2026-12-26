@@ -59,11 +59,7 @@ pub fn render_cluster_window(app: &mut SpLogApp, ctx: &egui::Context) {
                             )
                             .clicked()
                         {
-                            let freq_khz = app.cat.rig_state.frequency_hz as f64 / 1000.0;
-                            app.gui
-                                .dialogs
-                                .send_spot_dialog
-                                .open_with(&app.entry.callsign, freq_khz);
+                            app.open_send_spot();
                         }
                         if app.cluster.connected {
                             ui.label(
@@ -160,11 +156,7 @@ pub fn render_cluster_window(app: &mut SpLogApp, ctx: &egui::Context) {
                 )
                 .clicked()
             {
-                let freq_khz = app.cat.rig_state.frequency_hz as f64 / 1000.0;
-                app.gui
-                    .dialogs
-                    .send_spot_dialog
-                    .open_with(&app.entry.callsign, freq_khz);
+                app.open_send_spot();
             }
             if app.cluster.connected {
                 ui.label(
@@ -544,7 +536,7 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
     ui.separator();
 
-    let current_band = app.entry.band.clone();
+    let current_band = app.entry.live_band().to_string();
     let search_q = app.cluster.search_query.trim().to_uppercase();
     let filter_band_sel = app.cluster.filter_band_selection.clone();
     let filter_mode_sel = app.cluster.filter_mode_selection.clone();

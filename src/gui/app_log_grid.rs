@@ -125,8 +125,8 @@ impl SpLogApp {
     pub(crate) fn move_in_grid(&mut self, step: GridStep, extend: bool) {
         let columns = self.grid_columns();
         let column = self.grid_column();
-        let (first_row, last_row) = self.log.visible_rows;
-        let screen = last_row.saturating_sub(first_row + 1).max(1);
+        // Liczba częściowo widocznych wierszy zależy od przewinięcia, więc strona to całe wiersze.
+        let screen = self.log.rows_per_screen.max(1);
         let Some(result) = &self.log.result else {
             return;
         };

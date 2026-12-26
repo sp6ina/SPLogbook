@@ -218,6 +218,7 @@ fn hud_rst_fields(app: &mut SpLogApp, ui: &mut egui::Ui, width: f32) -> [egui::R
 /// Lista pasma i emisji Mini HUD (okno i pasek) z nazwami dostępności.
 fn hud_band_mode(app: &mut SpLogApp, ui: &mut egui::Ui, ids: [&str; 2], widths: [f32; 2]) {
     let lang = app.gui.appearance.language;
+    let band_before = app.entry.manual.is_some().then(|| app.entry.band.clone());
     let band = egui::ComboBox::from_id_salt(ids[0])
         .selected_text(&app.entry.band)
         .width(widths[0])
@@ -229,6 +230,9 @@ fn hud_band_mode(app: &mut SpLogApp, ui: &mut egui::Ui, ids: [&str; 2], widths: 
             }
         });
     let _ = a11y::named(band.response, tr(key::QSO_BAND, lang));
+    if band_before.is_some_and(|band| band != app.entry.band) {
+        app.drop_frequency_of_other_band();
+    }
 
     let mode = egui::ComboBox::from_id_salt(ids[1])
         .selected_text(&app.entry.mode)
@@ -380,6 +384,7 @@ fn render_hud_body(app: &mut SpLogApp, ui: &mut egui::Ui, exit_compact: &mut boo
 
         app.render_call_suggestions(ui, 4);
         crate::gui::reference_fields::render_summary(app, ui);
+        crate::gui::manual_time_view::render_hud(app, ui, &mut fields);
 
         ui.separator();
 
@@ -472,6 +477,7 @@ fn render_operating_bar(app: &mut SpLogApp, ui: &mut egui::Ui) {
             });
         });
         crate::gui::reference_fields::render_summary(app, ui);
+        crate::gui::manual_time_view::render_hud(app, ui, &mut fields);
         crate::gui::qso_entry::handle_form_keys(app, ui, &fields, popup_open_at_start);
     });
 

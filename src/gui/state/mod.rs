@@ -28,6 +28,7 @@ pub mod ledger;
 pub mod log_grid;
 pub mod log_pipeline;
 pub mod log_view;
+pub mod manual_time;
 pub mod marketplace;
 pub mod needed;
 pub mod online_sync;

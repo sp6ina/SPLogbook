@@ -253,6 +253,7 @@ fixed). Core bindings:
 | `Ctrl+Z` / `Ctrl+Y` | Global | Undo / redo log changes (edit, deletion, bulk change) |
 | `Ctrl+Shift+L` / `Ctrl+O` | Global | Go to the log table / correct the last QSO |
 | `Ctrl+Shift+P` / `Ctrl+Shift+S` | Global | Command palette / statistics |
+| `Ctrl+Shift+T` | Global | Entry form: live / manual time (old contacts from a paper log) |
 | `Ctrl+Q` | Global | Quit |
 
 Bare `F7` is intentionally unbound and does nothing.

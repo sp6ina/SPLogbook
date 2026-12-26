@@ -17,6 +17,7 @@ use crate::core::entry_command::{
     Tuning,
 };
 use crate::core::i18n::{Language, Msg, key, tr};
+use crate::core::log_cells;
 use crate::gui::a11y;
 use crate::gui::state::ToastSeverity;
 use crate::gui::theme::ThemeExt;
@@ -98,6 +99,7 @@ fn refusal_text(refusal: &Refusal, lang: Language) -> String {
         Refusal::SplitNeedsNumber => tr(key::ENTRY_CMD_ERR_SPLIT_NUMBER, lang).to_string(),
         Refusal::Transmitting => tr(key::ENTRY_CMD_ERR_TRANSMITTING, lang).to_string(),
         Refusal::NoSession => tr(key::ENTRY_CMD_ERR_NO_SESSION, lang).to_string(),
+        Refusal::ManualTime => tr(key::MANUAL_TIME_REFUSED, lang).to_string(),
     }
 }
 
@@ -107,11 +109,30 @@ fn is_radio_data_mode(mode: &str) -> bool {
 }
 
 impl SpLogApp {
+    /// Stan dla poleceń w polu znaku. Zaległe QSO (`2C`) nie ma radia: polecenie ustawia tylko
+    /// pola, a bieżąca częstotliwość to ta z pola MHz.
     fn entry_context(&self) -> EntryContext<'_> {
-        let cat = &self.cat;
+        let radio = self.radio_context();
+        let Some(manual) = &self.entry.manual else {
+            return radio;
+        };
+        let mhz = log_cells::frequency(&manual.freq).ok().flatten();
         EntryContext {
             band: &self.entry.band,
             mode: &self.entry.mode,
+            known_hz: mhz.map(|mhz| (mhz * 1_000_000.0).round() as u64),
+            radio: false,
+            split_on: false,
+            transmitting: false,
+            ..radio
+        }
+    }
+
+    fn radio_context(&self) -> EntryContext<'_> {
+        let cat = &self.cat;
+        EntryContext {
+            band: self.entry.live_band(),
+            mode: self.entry.live_mode(),
             known_hz: cat
                 .vfo
                 .frequency_known
@@ -141,17 +162,38 @@ impl SpLogApp {
     }
 
     fn plan_for(&self, text: &str, entry_key: EntryKey) -> Option<Result<Plan, Refusal>> {
-        Some(match entry_command::read(text) {
-            Entry::Callsign => return None,
-            Entry::Refused(refusal) => Err(refusal),
-            Entry::Command(command) => {
-                let command: EntryCommand = match entry_key {
-                    EntryKey::Enter => command,
-                    EntryKey::Split => entry_command::as_split(command),
-                };
-                entry_command::plan(&command, &self.entry_context())
-            }
-        })
+        let plan = Self::plan_in(text, entry_key, &self.entry_context());
+        // Split i spot dotyczą tego, co dzieje się teraz na paśmie.
+        let live_only = matches!(
+            Self::command_in(text, entry_key),
+            Some(Ok(EntryCommand::Split(_)
+                | EntryCommand::Spot(_)
+                | EntryCommand::SpotMe))
+        ) || matches!(&plan, Some(Ok(Plan::Tune(t))) if t.split != SplitChange::Keep);
+        if self.entry.manual.is_some() && live_only {
+            return Some(Err(Refusal::ManualTime));
+        }
+        plan
+    }
+
+    fn command_in(text: &str, entry_key: EntryKey) -> Option<Result<EntryCommand, Refusal>> {
+        match entry_command::read(text) {
+            Entry::Callsign => None,
+            Entry::Refused(refusal) => Some(Err(refusal)),
+            Entry::Command(command) => Some(Ok(match entry_key {
+                EntryKey::Enter => command,
+                EntryKey::Split => entry_command::as_split(command),
+            })),
+        }
+    }
+
+    fn plan_in(
+        text: &str,
+        entry_key: EntryKey,
+        ctx: &EntryContext<'_>,
+    ) -> Option<Result<Plan, Refusal>> {
+        let command = Self::command_in(text, entry_key)?;
+        Some(command.and_then(|command| entry_command::plan(&command, ctx)))
     }
 
     /// Co zrobi `Enter` z bieżącym wpisem w polu znaku.
@@ -189,17 +231,22 @@ impl SpLogApp {
     /// Przycisk emisji w panelu VFO (`V160-L8`). Radio nie zna nazwy `FT8`, więc emisję cyfrową
     /// ustawia polecenie pola znaku: formularz dostaje `FT8`, a radio swój tryb danych.
     pub(crate) fn press_vfo_mode(&mut self, mode: &str) {
-        if is_radio_data_mode(mode) {
-            self.run_command_text(mode);
-        } else {
+        if !is_radio_data_mode(mode) {
             self.set_vfo_mode(mode);
+            return;
+        }
+        let plan = Self::plan_in(mode, EntryKey::Enter, &self.radio_context());
+        if let Some(Ok(Plan::Mode(change))) = plan {
+            let done = self.plan_text(&Plan::Mode(change));
+            self.set_radio_mode(change);
+            self.gui.chrome.status_message = Some(done);
         }
     }
 
     /// Czy przycisk emisji pokazuje bieżącą emisję.
     pub(crate) fn is_vfo_mode(&self, mode: &str) -> bool {
         if is_radio_data_mode(mode) {
-            self.entry.mode == mode
+            self.entry.live_mode() == mode
         } else {
             self.cat.rig_state.mode == mode
         }
@@ -230,7 +277,8 @@ impl SpLogApp {
         let lang = self.gui.appearance.language;
         let mode_parts = |change: &ModeChange| {
             let mut parts = vec![change.form.to_string()];
-            if self.cat.connected && self.rig_mode(change.rig).is_none() {
+            let radio = self.cat.connected && self.entry.manual.is_none();
+            if radio && self.rig_mode(change.rig).is_none() {
                 parts.push(tr(key::ENTRY_CMD_RADIO_MODE_KEPT, lang).to_string());
             }
             parts
@@ -384,6 +432,13 @@ impl SpLogApp {
     }
 
     fn execute_tuning(&mut self, tuning: &Tuning) {
+        if self.entry.manual.is_some() {
+            if let Some(change) = tuning.mode {
+                self.entry.mode = change.form.to_string();
+            }
+            self.set_manual_tuning(tuning.band, tuning.frequency_hz);
+            return;
+        }
         self.entry.band = tuning.band.to_string();
         let mode = tuning.mode.and_then(|change| {
             self.entry.mode = change.form.to_string();
@@ -406,12 +461,21 @@ impl SpLogApp {
     }
 
     fn execute_mode(&mut self, change: ModeChange) {
+        if self.entry.manual.is_some() {
+            self.entry.mode = change.form.to_string();
+        } else {
+            self.set_radio_mode(change);
+        }
+    }
+
+    /// Emisja radia razem z emisją pracy na żywo.
+    fn set_radio_mode(&mut self, change: ModeChange) {
         if let Some((name, passband_hz)) = self.rig_mode(change.rig) {
             self.cat.rig_state.mode.clone_from(&name);
             self.cat.rig_state.passband_hz = passband_hz;
             self.cat.runtime.set_mode(name, passband_hz);
         }
-        self.entry.mode = change.form.to_string();
+        self.entry.follow_mode(change.form);
     }
 
     /// Strojenie jedną uporządkowaną sekwencją (częstotliwość, emisja, split) razem ze stanem

@@ -14,6 +14,7 @@ use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
 use crate::gui::shortcuts::AppAction;
 use crate::gui::state::Tile;
+use crate::gui::state::manual_time::LiveAction;
 use crate::gui::theme::{ThemeExt, primary_button};
 
 use eframe::egui;
@@ -677,7 +678,12 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         });
     });
 
-    if let Some(spot) = spot_fill_target {
+    // Przy czasie ręcznym spot czeka na zgodę na powrót na żywo.
+    let live_spot = |spot: &crate::cluster::telnet::DxSpot| {
+        let action = LiveAction::Spot(Box::new(spot.clone()));
+        !app.asks_to_go_live(action)
+    };
+    if let Some(spot) = spot_fill_target.filter(live_spot) {
         app.tune_to_cluster_spot(&spot);
         let call = spot.dx_call;
         // Wymiana z tych samych zawodów albo z pliku Call History, tak jak po wpisaniu znaku.
@@ -694,7 +700,8 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         }
     }
 
-    if save_clicked {
+    // Okno zawodów zapisuje tylko bieżące QSO, z czasem z zegara.
+    if save_clicked && !app.asks_to_go_live(LiveAction::Again) {
         if app.entry.callsign.trim().is_empty() {
             app.gui.chrome.push_status_toast(
                 crate::gui::state::ToastSeverity::Error,

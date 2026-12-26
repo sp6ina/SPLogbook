@@ -7,6 +7,7 @@ use crate::core::awards::{PolishDistrictInfo, QsoAwardStatus};
 use crate::core::call_suggestions::Suggestion;
 use crate::core::callbook::CallbookData;
 use crate::core::clubs::ClubAffiliation;
+use crate::core::manual_time::QsoMoment;
 use crate::core::prefix::PrefixInfo;
 use crate::core::propagation::PropagationForecast;
 use crate::core::qso::{QsoRecord, station_mode};
@@ -14,6 +15,7 @@ use crate::core::reference::tables::QslManagerRecord;
 use crate::core::spot_need::SpotConfirmation;
 use crate::core::station::AppConfig;
 use crate::core::worked_grid::WorkedGrid;
+use crate::gui::state::manual_time::ManualEntry;
 use std::time::Instant;
 
 /// Własne referencje stacji logującej — kontekst aktywacji (F-19).
@@ -57,6 +59,11 @@ pub struct EntryLookupState {
     pub polish_district: Option<PolishDistrictInfo>,
     /// Referencje korespondenta z formularza, których nie ma jeszcze w dzienniku.
     pub new_references: Vec<SpotAward>,
+    pub clubs: Vec<ClubAffiliation>,
+    /// Chwila ostatniego QSO zapisanego z czasem ręcznym w tym uruchomieniu programu.
+    pub last_manual: Option<QsoMoment>,
+    /// Chwila ostatniego QSO zapisanego w formularzu na żywo.
+    pub last_typed: Option<QsoMoment>,
 }
 
 /// Pola, które program uzupełnia danymi korespondenta.
@@ -193,9 +200,10 @@ pub struct QsoEntryState {
     pub active_distance_km: f64,
     pub active_bearing_deg: f64,
     pub active_propagation: Option<PropagationForecast>,
-    pub active_clubs: Vec<ClubAffiliation>,
     pub past_qsos_for_active_call: Vec<QsoRecord>,
     pub focus_callsign_requested: bool,
+    /// Czas ręczny (`2C`); `None`: formularz działa na żywo.
+    pub manual: Option<Box<ManualEntry>>,
     /// Wyszukiwanie danych korespondenta dla bieżącego znaku.
     pub lookup: EntryLookupState,
 }
@@ -229,9 +237,9 @@ impl Default for QsoEntryState {
             active_distance_km: 0.0,
             active_bearing_deg: 0.0,
             active_propagation: None,
-            active_clubs: Vec::new(),
             past_qsos_for_active_call: Vec::new(),
             focus_callsign_requested: false,
+            manual: None,
             lookup: EntryLookupState::default(),
         }
     }
@@ -244,6 +252,35 @@ impl QsoEntryState {
     pub fn is_same_slot(&self, q: &QsoRecord) -> bool {
         q.band == self.band
             && station_mode(&q.mode, q.submode.as_deref()) == station_mode(&self.mode, None)
+    }
+
+    /// Pasmo pracy na żywo. W trybie ręcznym pasmo formularza należy do zaległego QSO.
+    #[must_use]
+    pub fn live_band(&self) -> &str {
+        self.manual.as_ref().map_or(&self.band, |m| &m.live.band)
+    }
+
+    #[must_use]
+    pub fn live_mode(&self) -> &str {
+        self.manual.as_ref().map_or(&self.mode, |m| &m.live.mode)
+    }
+
+    /// Pasmo z radia. W trybie ręcznym czeka na powrót na żywo, a wpis zostaje bez zmian.
+    pub fn follow_band(&mut self, band: &str) {
+        let live = match &mut self.manual {
+            Some(manual) => &mut manual.live.band,
+            None => &mut self.band,
+        };
+        *live = band.to_string();
+    }
+
+    /// Emisja z radia; zasada jak w [`Self::follow_band`].
+    pub fn follow_mode(&mut self, mode: &str) {
+        let live = match &mut self.manual {
+            Some(manual) => &mut manual.live.mode,
+            None => &mut self.mode,
+        };
+        *live = mode.to_string();
     }
 
     /// Tworzy stan formularza z kontekstem stacji (F-19).
@@ -391,6 +428,10 @@ impl QsoEntryState {
     /// bieżącą aktywację i obowiązują dla kolejnych łączności, dopóki operator
     /// ich nie zmieni. Referencje korespondenta są per-QSO i są czyszczone.
     pub fn clear(&mut self) {
+        // Data, czas i częstotliwość serii zostają; koniec dotyczył tylko tego QSO.
+        if let Some(manual) = &mut self.manual {
+            manual.end.clear();
+        }
         self.callsign.clear();
         self.suggestions.list.clear();
         self.exchange.clear();
@@ -413,12 +454,14 @@ impl QsoEntryState {
         self.active_distance_km = 0.0;
         self.active_bearing_deg = 0.0;
         self.active_propagation = None;
-        self.active_clubs.clear();
         self.past_qsos_for_active_call.clear();
         self.focus_callsign_requested = true;
-        // Ostatnie zapisane QSO nie należy do formularza: `SPOT` działa po jego wyczyszczeniu.
+        // Ostatnie zapisane QSO nie należy do formularza: `SPOT` działa po jego wyczyszczeniu,
+        // a czas ręczny zaczyna od jego chwili.
         self.lookup = EntryLookupState {
             last_saved: self.lookup.last_saved.take(),
+            last_manual: self.lookup.last_manual,
+            last_typed: self.lookup.last_typed,
             ..EntryLookupState::default()
         };
     }
@@ -457,7 +500,7 @@ mod tests {
         assert_eq!(state.active_distance_km, 0.0);
         assert_eq!(state.active_bearing_deg, 0.0);
         assert!(state.active_propagation.is_none());
-        assert_eq!(state.active_clubs.len(), 0);
+        assert_eq!(state.lookup.clubs.len(), 0);
         assert_eq!(state.past_qsos_for_active_call.len(), 0);
         assert!(!state.focus_callsign_requested);
         assert!(state.lookup.debounce_until.is_none());

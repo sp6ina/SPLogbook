@@ -245,7 +245,7 @@ pub struct PaneView {
 #[must_use]
 pub fn pane_view(app: &SpLogApp, pane: &BandmapPane) -> PaneView {
     let vfo_hz = app.cat.rig_state.frequency_hz;
-    let band = resolve_band(&pane.source, vfo_hz, &app.entry.band);
+    let band = resolve_band(&pane.source, vfo_hz, app.entry.live_band());
     let range = visible_range(band, pane.zoom, pane.center_hz, vfo_hz);
     let split_marker = app
         .cat
@@ -310,7 +310,7 @@ pub fn apply_bandmap_action(app: &mut SpLogApp, action: BandmapAction) {
     let save = match action {
         BandmapAction::Add => {
             let vfo = app.cat.rig_state.frequency_hz;
-            let band = resolve_band(&BandSource::Auto, vfo, &app.entry.band);
+            let band = resolve_band(&BandSource::Auto, vfo, app.entry.live_band());
             config
                 .add_pane(BandSource::Fixed(band.name.to_string()))
                 .is_some()

@@ -166,7 +166,7 @@ impl SpLogApp {
     /// ([`BandmapAction::TuneSpot`]); bez celu — komunikat, bez strojenia.
     pub(crate) fn jump_to_needed_spot(&mut self, direction: JumpDirection) {
         let vfo_hz = self.cat.rig_state.frequency_hz;
-        let band = resolve_band(&BandSource::Auto, vfo_hz, &self.entry.band);
+        let band = resolve_band(&BandSource::Auto, vfo_hz, self.entry.live_band());
         self.refresh_spot_statuses();
         let filter = self.bandmap_status_filter();
         let every_station = self.config.cluster_spots.contest_jump_all;

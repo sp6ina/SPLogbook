@@ -4,6 +4,7 @@
 use crate::core::i18n::{Msg, key, tr};
 use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
+use crate::gui::manual_time_view;
 use crate::gui::reference_fields;
 use crate::gui::theme::{
     SPACE_MD, SPACE_SM, TEXT_BODY, ThemeExt, callsign_font, primary_button, secondary_button,
@@ -167,10 +168,17 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     // nie może przy okazji wyczyścić formularza.
     let popup_open_at_start = egui::Popup::is_any_open(ui.ctx());
 
+    manual_time_view::render_switch(app, ui);
+    let mut moment_fields = Vec::new();
+    manual_time_view::render_moment(app, ui, &mut moment_fields);
     // W trwającej sesji zawodów duplikat wyznaczają reguły zawodów i QSO tej sesji.
     let is_dupe = !app.entry.callsign.is_empty()
         && app.contest_entry_dupe().unwrap_or_else(|| {
             let entry = &app.entry;
+            // Przy zaległych QSO ta sama stacja wraca wiele razy; ostrzega tylko to samo QSO.
+            if let Some(manual) = &entry.manual {
+                return manual.twin.is_some();
+            }
             let mut past = entry.past_qsos_for_active_call.iter();
             past.any(|q| entry.is_same_slot(q))
         });
@@ -227,10 +235,14 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
         field_responses.push(call_response.clone());
     });
+    // Pole znaku musi być pierwsze: `Enter` wykonuje w nim polecenia.
+    field_responses.append(&mut moment_fields);
     ui.add_space(4.0);
 
     // 2. Pasmo i Emisja — dwie kolumny „etykieta nad polem” (jak RST).
-    ui.columns(2, |cols| {
+    let band_before = app.entry.manual.is_some().then(|| app.entry.band.clone());
+    let columns = if band_before.is_some() { 3 } else { 2 };
+    ui.columns(columns, |cols| {
         let band_label = cols[0].label(tr(key::QSO_BAND, lang));
         let band_width = cols[0].available_width();
         let band_combo = egui::ComboBox::from_id_salt("qso_band")
@@ -254,6 +266,12 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 }
             });
         a11y::link_label(&mode_combo.response, &mode_label);
+        if band_before.is_some_and(|band| band != app.entry.band) {
+            app.drop_frequency_of_other_band();
+        }
+        if let Some(col) = cols.get_mut(2) {
+            field_responses.extend(manual_time_view::render_frequency(app, col));
+        }
     });
     // 3. Raporty RST — dwie kolumny „etykieta nad polem”, aby długie etykiety
     // (np. PL „Raport odebrany (RST)”) nie były przycinane w wąskim panelu (~340 px).
@@ -353,6 +371,7 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     // Referencje obu stron: korespondent i własna stacja (`my_*`) to osobne kolumny, wartości
     // nigdy nie przechodzą między nimi (F-19).
     reference_fields::render_entry_references(app, ui, &mut field_responses);
+    manual_time_view::render_station(app, ui, &mut field_responses);
     // IOTA, stan i QSL via w siatce „etykieta | pole”: długie etykiety DE/IT („Bundesstaat /
     // Provinz”) nie wypychają pól poza szerokość panelu.
     egui::Grid::new("qso_refs_grid")
@@ -525,6 +544,8 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
     ui.add_space(SPACE_MD);
 
+    manual_time_view::render_bar(app, ui);
+
     // 7. Przyciski Zapisz / Wyczyść (Enter=Zapisz, Esc=Wyczyść z pól formularza).
     // Równe połowy szerokości: długie etykiety PL/FR nie są ucinane.
     let avail = ui.available_width();
@@ -644,9 +665,9 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         }
     });
     // Kluby krótkofalarskie (SP-OTC, PGA, SKCC, CWOPS, FOC)
-    if !app.entry.active_clubs.is_empty() {
+    if !app.entry.lookup.clubs.is_empty() {
         ui.horizontal_wrapped(|ui| {
-            for club in &app.entry.active_clubs {
+            for club in &app.entry.lookup.clubs {
                 let col = match club.code.as_ref() {
                     "SP-OTC" => palette.danger,
                     "SPCWC" => palette.accent,
@@ -664,8 +685,10 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         });
     }
 
-    // Prognoza propagacji HF w czasie rzeczywistym
-    if let Some(ref prop) = app.entry.active_propagation {
+    // Prognoza propagacji HF w czasie rzeczywistym; zaległego QSO nie dotyczy.
+    if app.entry.manual.is_none()
+        && let Some(ref prop) = app.entry.active_propagation
+    {
         ui.horizontal_wrapped(|ui| {
             let prop_color = match prop.status {
                 crate::core::propagation::BandOpeningStatus::Open => palette.success,

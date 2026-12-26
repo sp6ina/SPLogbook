@@ -201,6 +201,10 @@ impl SpLogApp {
     pub(crate) fn contest_entry_dupe(&self) -> Option<bool> {
         self.active_contest_session()?;
         let entry = &self.entry;
+        // Zaległe QSO należy do sesji tylko wtedy, gdy operator to zaznaczył.
+        if entry.manual.as_ref().is_some_and(|m| !m.to_contest) {
+            return None;
+        }
         let dupe = |qsos: &Arc<ContestSnapshot>| {
             qsos.is_dupe(&entry.callsign, &entry.band, Some(&entry.mode))
         };
@@ -380,7 +384,7 @@ pub(crate) fn render_spot_list(app: &mut SpLogApp, ui: &mut egui::Ui) -> Option<
     let bands = app.contest_bands();
     let chosen_band = match app.cluster.filter_band_selection.as_str() {
         "ALL" => None,
-        "VFO" => Some(app.entry.band.clone()),
+        "VFO" => Some(app.entry.live_band().to_string()),
         band => Some(band.to_string()),
     }
     .filter(|_| app.shows_contest_statuses());

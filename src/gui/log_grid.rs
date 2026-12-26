@@ -374,7 +374,7 @@ pub fn render_cell_editor(
 }
 
 /// Cały tekst zaznaczony: wpisanie nowej wartości zastępuje starą.
-fn select_all(ctx: &egui::Context, id: egui::Id, length: usize) {
+pub(crate) fn select_all(ctx: &egui::Context, id: egui::Id, length: usize) {
     let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
     let range = egui::text::CCursorRange::two(
         egui::text::CCursor::new(0),

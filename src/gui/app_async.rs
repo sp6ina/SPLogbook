@@ -120,7 +120,9 @@ impl SpLogApp {
         self.poll_call_history();
         self.poll_history();
         let now = jiff::Timestamp::now().as_second();
+        let clock = self.feeds.clock.now().unix;
         let next = [
+            self.remind_about_manual_time(clock),
             self.cluster.alerts.engine.next_event_in(now),
             self.next_reminder_in(now),
         ];
@@ -148,10 +150,16 @@ impl SpLogApp {
                         if let Some(band_def) =
                             crate::core::bandplan::get_band_by_freq(frequency_hz)
                         {
-                            self.entry.band = band_def.name.to_string();
+                            self.entry.follow_band(band_def.name);
                         }
-                        if !mode.is_empty() {
-                            self.entry.mode = mode;
+                        // Ta sama reguła co przy odczycie wprost: radio nie zna nazwy `FT8`.
+                        let same_digital = crate::core::entry_command::radio_keeps_digital_mode(
+                            self.entry.live_mode(),
+                            &self.cat.rig_state.mode,
+                            &mode,
+                        );
+                        if !mode.is_empty() && !same_digital {
+                            self.entry.follow_mode(&mode);
                         }
                     }
                     _ => {}
@@ -778,9 +786,9 @@ impl SpLogApp {
     /// tym samym paśmie program dodaje tylko emisję, której radio nie zna.
     pub(crate) fn apply_program_tuning(&mut self) {
         let Some(tuning) = self.digital.tuning.take(FormState {
-            typing: !self.entry.callsign.trim().is_empty(),
-            band: &self.entry.band,
-            mode: &self.entry.mode,
+            typing: self.entry.manual.is_none() && !self.entry.callsign.trim().is_empty(),
+            band: self.entry.live_band(),
+            mode: self.entry.live_mode(),
         }) else {
             return;
         };
@@ -797,11 +805,11 @@ impl SpLogApp {
         } else if tuning.dial_hz > 0 {
             self.cat.set_known_frequency(tuning.dial_hz);
             if let Some(band) = band {
-                self.entry.band = band.to_string();
+                self.entry.follow_band(band);
             }
         }
         if !tuning.mode.is_empty() {
-            self.entry.mode = tuning.mode;
+            self.entry.follow_mode(&tuning.mode);
         }
     }
 }

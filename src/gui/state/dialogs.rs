@@ -40,6 +40,8 @@ pub struct DialogState {
     pub bandplan_editor: crate::gui::bandplan_editor::BandPlanEditor,
     /// Niemodalne okno „Diagnostyka CAT” (`v1.5.0` #9).
     pub cat_diagnostics: crate::gui::cat_diagnostics::CatDiagnosticsUi,
+    /// Czynność na żywo wybrana w trybie „Czas ręczny”; czeka na odpowiedź operatora.
+    pub live_question: Option<crate::gui::state::manual_time::LiveAction>,
 }
 
 impl Default for DialogState {
@@ -63,6 +65,7 @@ impl Default for DialogState {
             waterfall_panel: WaterfallPanel::new(),
             bandplan_editor: crate::gui::bandplan_editor::BandPlanEditor::default(),
             cat_diagnostics: crate::gui::cat_diagnostics::CatDiagnosticsUi::default(),
+            live_question: None,
         }
     }
 }

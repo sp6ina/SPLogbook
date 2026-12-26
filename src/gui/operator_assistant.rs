@@ -134,8 +134,8 @@ pub fn recommend(
 
 /// Wyznacza aktualne pasmo na podstawie częstotliwości radia (CAT) lub pola formularza.
 fn current_band(app: &SpLogApp) -> String {
-    if !app.entry.band.trim().is_empty() {
-        return app.entry.band.trim().to_string();
+    if !app.entry.live_band().trim().is_empty() {
+        return app.entry.live_band().trim().to_string();
     }
     let mhz = app.cat.rig_state.frequency_hz as f64 / 1_000_000.0;
     if mhz > 0.5 {

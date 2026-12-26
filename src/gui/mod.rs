@@ -43,6 +43,7 @@ pub mod js8_panel;
 pub mod log_compare_view;
 pub mod log_grid;
 pub mod logbook_table;
+pub mod manual_time_view;
 pub mod map_card;
 pub mod map_data;
 pub mod map_layers;

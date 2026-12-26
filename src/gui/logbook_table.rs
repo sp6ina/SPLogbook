@@ -776,6 +776,7 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         .flatten()
         .filter(|row| *row < page.ids.len());
 
+    let row_pitch = row_height + ui.spacing().item_spacing.y;
     let mut table = TableBuilder::new(ui)
         .striped(true)
         .resizable(true)
@@ -795,7 +796,7 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         table = table.scroll_to_row(row, None);
     }
 
-    table
+    let shown = table
         .header(22.0, |mut header| {
             // Zwarty nagłówek ("⚙") — pełna nazwa w wybranym języku w tooltipie, aby długie
             // tłumaczenia (np. FR „Actions disponibles”) nie wypychały kolumny Znak.
@@ -929,6 +930,7 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 }
             });
         });
+    app.log.rows_per_screen = (shown.inner_rect.height() / row_pitch).floor() as usize;
 
     grid.describe_table(&table_focus);
     app.log_view.grid.cell = editor;

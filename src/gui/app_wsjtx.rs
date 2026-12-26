@@ -17,6 +17,7 @@ use crate::digital::wsjtx_queue::commands;
 use crate::gui::ptt_input::PttTransmitState;
 use crate::gui::state::ToastSeverity;
 use crate::gui::state::digital::{MAX_WSJTX_DECODES, WsjtxDecodeRow};
+use crate::gui::state::manual_time::LiveAction;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
@@ -385,6 +386,9 @@ impl SpLogApp {
         let Some(call) = decode.cq_caller().map(str::to_string) else {
             return false;
         };
+        if self.asks_to_go_live(LiveAction::Again) {
+            return false;
+        }
         let lang = self.gui.appearance.language;
         let refusal = if self.digital.wsjtx.out.is_none() {
             Some(tr(key::WSJTX_NOT_LISTENING, lang).to_string())

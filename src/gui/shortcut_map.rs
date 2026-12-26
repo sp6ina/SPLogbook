@@ -15,13 +15,14 @@ use std::sync::LazyLock;
 
 impl AppAction {
     /// Wszystkie akcje w kolejności okna skrótów.
-    pub const ALL: [Self; 54] = [
+    pub const ALL: [Self; 55] = [
         Self::SaveQso,
         Self::NewQso,
         Self::WipeQso,
         Self::EditLastQso,
         Self::LookupQrz,
         Self::BestSuggestion,
+        Self::ToggleManualTime,
         Self::EntrySplit,
         Self::FocusLog,
         Self::EditCell,
@@ -83,6 +84,7 @@ impl AppAction {
             Self::SaveQso => "save_qso",
             Self::EntrySplit => "entry_split",
             Self::BestSuggestion => "best_suggestion",
+            Self::ToggleManualTime => "manual_time",
             Self::WipeQso => "wipe_qso",
             Self::LookupQrz => "callbook_lookup",
             Self::RefreshLog => "refresh_log",

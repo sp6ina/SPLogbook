@@ -47,6 +47,7 @@ impl SpLogApp {
             || self.log_view.grid.bulk.is_some()
             || self.gui.shortcuts.editor.is_some()
             || self.gui.profiles.question.is_some()
+            || dialogs.live_question.is_some()
             || windows.show_cat_settings_window
             || windows.show_workspace_profiles_window
             || windows.show_multi_op_window
@@ -92,6 +93,9 @@ impl SpLogApp {
             return;
         }
         if self.gui.profiles.question.take().is_some() {
+            return;
+        }
+        if self.gui.dialogs.live_question.take().is_some() {
             return;
         }
         // `Esc` najpierw zamyka pytanie okna skrótów, potem okno.
@@ -359,6 +363,7 @@ impl SpLogApp {
             }
             AppAction::SaveQso => self.save_qso(),
             AppAction::EntrySplit => self.entry_split(ctx),
+            AppAction::ToggleManualTime => self.toggle_manual_time(),
             AppAction::BestSuggestion => self.insert_best_suggestion(),
             AppAction::WipeQso | AppAction::NewQso => self.wipe_qso_form(),
             AppAction::LookupQrz => {
@@ -368,13 +373,7 @@ impl SpLogApp {
                 }
             }
             AppAction::RefreshLog => self.reload_qsos(),
-            AppAction::SendSpot => {
-                let freq_khz = (self.cat.rig_state.frequency_hz as f64) / 1000.0;
-                self.gui
-                    .dialogs
-                    .send_spot_dialog
-                    .open_with(&self.entry.callsign, freq_khz);
-            }
+            AppAction::SendSpot => self.open_send_spot(),
             AppAction::PttOn => {
                 let _ = self.dispatch_ptt(
                     crate::gui::ptt_input::PttActionSource::KeyboardShortcut,

@@ -87,17 +87,18 @@ pub(crate) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        label_key: key::SHORTCUTS_MANUAL_TIME,
+        group: key::MENU_LOG,
+        action: Some(AppAction::ToggleManualTime),
+        keywords: "manual time live date utc paper log old qso past backlog",
+        run: |app| app.toggle_manual_time(),
+    },
+    Command {
         label_key: key::CMD_SEND_SPOT,
         group: key::MENU_SPOTS,
         action: Some(AppAction::SendSpot),
         keywords: "spot send dx cluster",
-        run: |app| {
-            let freq_khz = (app.cat.rig_state.frequency_hz as f64) / 1000.0;
-            app.gui
-                .dialogs
-                .send_spot_dialog
-                .open_with(&app.entry.callsign, freq_khz);
-        },
+        run: |app| app.open_send_spot(),
     },
     Command {
         label_key: key::CMD_CAT_DIAGNOSTICS,

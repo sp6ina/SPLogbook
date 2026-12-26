@@ -333,9 +333,15 @@ impl SpLogApp {
             self.config.active_profile_id.clone_from(&prof.id);
             self.config.station = prof.clone();
             // F-19: profil stacji opisuje stację lokalną, więc jego referencje
-            // trafiają wyłącznie na stronę lokalną formularza.
-            self.entry.my_refs.pota = prof.pota_ref.clone().unwrap_or_default();
-            self.entry.my_refs.sota = prof.sota_ref.clone().unwrap_or_default();
+            // trafiają wyłącznie na stronę lokalną formularza. Zaległe QSO (`2C`) mają własne
+            // referencje, więc profil zmienia wtedy tylko te do pracy na żywo.
+            if let Some(manual) = &mut self.entry.manual {
+                manual.live.my_refs.pota = prof.pota_ref.clone().unwrap_or_default();
+                manual.live.my_refs.sota = prof.sota_ref.clone().unwrap_or_default();
+            } else {
+                self.entry.my_refs.pota = prof.pota_ref.clone().unwrap_or_default();
+                self.entry.my_refs.sota = prof.sota_ref.clone().unwrap_or_default();
+            }
             self.log_view.bump_revision();
             self.contest.invalidate_score();
             crate::gui::statistics::invalidate_stats_cache();

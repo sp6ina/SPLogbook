@@ -77,6 +77,8 @@ pub struct LogPipeline {
     /// Zakres wierszy strony widocznych w poprzedniej klatce (leniwe doczytywanie strony
     /// „wszystkie”).
     pub visible_rows: (usize, usize),
+    /// Tyle całych wierszy mieści tabela: krok `PageUp` i `PageDown`.
+    pub rows_per_screen: usize,
     /// Workery zatrzymane na stałe (D-10 `close_permanently`, zamknięcie programu).
     pub halted: bool,
     /// Budowa `LogIndex` zawiodła (`10B.1b`, `B-12`): komunikat i „Ponów” zamiast wiecznego
@@ -108,6 +110,7 @@ impl Default for LogPipeline {
             advanced_stamp: 0,
             pages: PageCache::new(PAGE_CACHE_ROWS),
             visible_rows: (0, 0),
+            rows_per_screen: 0,
             halted: false,
             index_error: None,
         }

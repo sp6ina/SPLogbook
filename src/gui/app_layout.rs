@@ -376,11 +376,7 @@ impl SpLogApp {
                     .on_hover_text(tr(key::CLUSTER_SEND_SPOT_TOOLTIP, lang))
                     .clicked()
                 {
-                    let freq_khz = self.cat.rig_state.frequency_hz as f64 / 1000.0;
-                    self.gui
-                        .dialogs
-                        .send_spot_dialog
-                        .open_with(&self.entry.callsign, freq_khz);
+                    self.open_send_spot();
                 }
             }
             _ => {}
@@ -649,6 +645,7 @@ impl SpLogApp {
         render_voice_keyer_window(self, ctx);
         crate::gui::workspace_profiles::render_workspace_profiles_window(self, ctx);
         crate::gui::profile_links_ui::render_profile_question(self, ctx);
+        crate::gui::manual_time_view::render_live_question(self, ctx);
         crate::gui::operator_assistant::render_operator_assistant(self, ctx);
         crate::gui::plugin_manager::render_plugin_manager(self, ctx);
         crate::gui::marketplace::render_marketplace(self, ctx);

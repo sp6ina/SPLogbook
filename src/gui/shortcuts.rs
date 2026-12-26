@@ -51,6 +51,8 @@ pub enum AppAction {
     EntrySplit,
     /// Najlepsza podpowiedź stacji do pola znaku (`v1.6.0`).
     BestSuggestion,
+    /// „Na żywo” albo „Czas ręczny” w formularzu QSO.
+    ToggleManualTime,
     WipeQso,
     LookupQrz,
     RefreshLog,
@@ -1074,6 +1076,20 @@ impl ShortcutRegistry {
             )
             .blocked_when_modal(),
         );
+        self.register(
+            ShortcutBinding::new(
+                AppAction::ToggleManualTime,
+                KeyboardShortcut::new(ctrl | egui::Modifiers::SHIFT, Key::T),
+                ShortcutContext::Global,
+                6,
+                ConflictPolicy::AllowInTextEditing,
+                RepeatPolicy::SingleTrigger,
+                "Ctrl+Shift+T",
+                "Switch the QSO form between live and manual time",
+            )
+            .with_exact_modifiers()
+            .blocked_when_modal(),
+        );
         // `Alt+Y` nie jest wolne: na macOS `Option+Y` wpisuje do pola znak `¥`.
         for context in [
             ShortcutContext::MainQsoEntry,
@@ -1211,6 +1227,7 @@ impl AppAction {
             | Self::FocusLog
             | Self::EditCell
             | Self::EditLastQso
+            | Self::ToggleManualTime
             | Self::Undo
             | Self::Redo
             | Self::SaveConfig
