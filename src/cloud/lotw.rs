@@ -586,9 +586,11 @@ pub(crate) async fn download_lotw_report_from(
 
     match classify_lotw_report(status, &text) {
         Ok(()) => Ok(text),
-        Err(LotwError::UnknownResponse(snippet)) => Err(LotwError::UnknownResponse(
-            crate::cloud::eqsl::redact_secret(&snippet, password),
-        )),
+        // Opis błędu to początek treści, więc hasło znika, zanim treść zostanie skrócona.
+        Err(LotwError::UnknownResponse(_)) => {
+            classify_lotw_report(status, &crate::cloud::classify::redact(&text, &[password]))
+                .and(Err(LotwError::HttpStatus(status)))
+        }
         Err(error) => Err(error),
     }
 }

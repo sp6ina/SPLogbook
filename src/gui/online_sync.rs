@@ -16,6 +16,7 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
     crate::gui::confirm_fetch_view::render_result(app, ctx);
     crate::gui::log_compare_view::render(app, ctx);
     crate::gui::clublog_view::render_cards(app, ctx);
+    crate::gui::services_view::render_gaps(app, ctx);
     if !app.online.show_online_sync_window {
         return;
     }
@@ -50,6 +51,11 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
 
                 // Pasek zakładek (Tabs)
                 ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(
+                        &mut active_tab,
+                        SyncTab::Services,
+                        tr(key::SYNC_TAB_SERVICES, lang),
+                    );
                     ui.selectable_value(&mut active_tab, SyncTab::Lotw, "🏆 LoTW");
                     ui.selectable_value(&mut active_tab, SyncTab::Eqsl, "📨 eQSL.cc");
                     ui.selectable_value(&mut active_tab, SyncTab::Clublog, "📡 Club Log");
@@ -88,6 +94,7 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                     .max_height(max_h - 135.0)
                     .auto_shrink([false, false])
                     .show(ui, |ui| match active_tab {
+                        SyncTab::Services => crate::gui::services_view::tab(app, ui),
                         SyncTab::Lotw => {
                             ui.group(|ui| {
                                 ui.label(
@@ -829,16 +836,16 @@ pub(crate) fn upload_button(
         .add_enabled(progress.is_none(), egui::Button::new(label))
         .clicked();
     if let Some((done, total)) = progress {
-        ui.add(
-            egui::ProgressBar::new(done as f32 / total.max(1) as f32)
-                .desired_width(110.0)
-                .text(
-                    Msg::new(key::SYNC_UPLOAD_PROGRESS)
-                        .arg("done", done)
-                        .arg("total", total)
-                        .text(lang),
-                ),
+        let text = Msg::new(key::SYNC_UPLOAD_PROGRESS)
+            .arg("done", done)
+            .arg("total", total)
+            .text(lang);
+        // Napis obok, nie na pasku: tam jest ciemny na ciemnym tle.
+        crate::gui::a11y::named(
+            ui.add(egui::ProgressBar::new(done as f32 / total.max(1) as f32).desired_width(80.0)),
+            &text,
         );
+        ui.label(text);
         if ui
             .button(tr(key::SYNC_UPLOAD_CANCEL_BTN, lang))
             .on_hover_text(tr(key::QUEUE_CANCEL_HINT, lang))
@@ -1014,3 +1021,7 @@ fn callbook_source_label(
         other => other.label(),
     }
 }
+
+#[cfg(test)]
+#[path = "service_secrets_tests.rs"]
+mod secrets_tests;

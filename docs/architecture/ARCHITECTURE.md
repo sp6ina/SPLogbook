@@ -130,6 +130,24 @@ Niezmienniki: każdy plan ma jawny `journal_id`; każdy rekord należy do dokła
 suma paczek równa się liczbie rekordów planu; kolejność jest stabilna; status jest zapisywany
 wyłącznie po dowodzie; częściowy sukces, timeout i anulowanie nigdy nie są sukcesem.
 
+Od `v1.6.0` #4 ta ścieżka służy do wyboru QSO. Wysyła wspólna kolejka:
+
+```
+src/core/database/upload_queue.rs   co czeka (QSO + serwis), jedna próba = jeden plan z jedną paczką
+src/core/upload_outcome.rs          wynik próby i decyzja kolejki (czyste funkcje)
+src/core/upload_state.rs            znacznik wysłania przy QSO, osobno dla serwisu
+src/cloud/upload_worker.rs          zadanie w tle na serwis: weź próbę → jedno żądanie → zapisz wynik
+src/cloud/classify.rs               odpowiedź serwisu → wynik (czyste funkcje)
+src/cloud/confirm_fetch.rs          pobór potwierdzeń: serwis → zapis w bazie → znacznik poboru
+src/core/confirm_sync.rs            znaczniki i potwierdzenia bez pary (confirmations.json)
+src/core/database/confirm_match.rs  dopasowanie potwierdzeń do QSO, pola według serwisu
+src/core/service_state.rs           jeden zapis stanu serwisów przy QSO
+src/core/confirm_gaps.rs            „co mogę jeszcze potwierdzić” z LogIndex
+```
+
+Opis serwisów: `docs/CLOUD_SERVICES_CONTRACT.md`, `docs/LOTW_EQSL_CONTRACT.md`; kolejka:
+`docs/UPLOAD_SELECTION.md`, część III.
+
 ## F-20R — persistent upload checkpoints and download credential confinement (2026-11-17)
 
 The online-upload subsystem gained a durable state machine:

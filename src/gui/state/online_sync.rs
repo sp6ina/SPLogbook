@@ -16,6 +16,7 @@ use crate::core::log_compare::Comparison;
 use crate::gui::clublog_view::ClubLogUi;
 use crate::gui::confirm_fetch_view::ConfirmUi;
 use crate::gui::online_sync_upload::FirstUpload;
+use crate::gui::services_view::{GapsFound, ServicesUi};
 use crate::gui::wavelog_view::WavelogUi;
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
@@ -46,6 +47,7 @@ impl Drop for BusyGuard {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SyncTab {
     #[default]
+    Services,
     Lotw,
     Eqsl,
     Clublog,
@@ -86,6 +88,8 @@ pub enum SyncEffect {
     WavelogNew(String, Box<Result<(Comparison, NewQsosMark), FetchError>>),
     /// Prośby o kartę z Club Log dla dziennika.
     CardRequests(String, Box<Result<Vec<CardRequest>, FetchError>>),
+    /// QSO, które dałyby nowy kraj albo pasmo w DXCC.
+    GapsFound(Box<GapsFound>),
     /// Czekające potwierdzenia, które znalazły swoje QSO.
     Rechecked(Vec<(ConfirmService, Applied)>),
 }
@@ -132,6 +136,8 @@ pub struct OnlineSyncUiState {
     pub clublog_download_busy: Arc<AtomicBool>,
     /// Pobieranie potwierdzeń: znaczniki, wynik i czekające.
     pub confirm: ConfirmUi,
+    /// Zakładka „Potwierdzenia i serwisy”.
+    pub services: ServicesUi,
     /// Zakładka Club Log: praca w tle i prośby o kartę.
     pub clublog: ClubLogUi,
     /// Trwa odczyt potwierdzeń z Wavelog.
@@ -166,6 +172,7 @@ impl OnlineSyncUiState {
             qrz_download_busy: Arc::default(),
             clublog_download_busy: Arc::default(),
             confirm: ConfirmUi::default(),
+            services: ServicesUi::default(),
             clublog: ClubLogUi::default(),
             wavelog_download_busy: Arc::default(),
             wavelog: WavelogUi::default(),
@@ -213,7 +220,7 @@ mod tests {
     fn default_matches_initial_values() {
         let state = OnlineSyncUiState::default();
         assert!(!state.show_online_sync_window);
-        assert_eq!(state.active_tab, SyncTab::Lotw);
+        assert_eq!(state.active_tab, SyncTab::Services);
         assert_eq!(state.online_sync_logs.len(), 0);
         assert!(state.sync_log_rx.try_recv().is_err());
         assert!(!state.lotw_download_busy.load(Ordering::SeqCst));

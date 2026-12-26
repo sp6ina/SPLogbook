@@ -102,10 +102,17 @@ impl HamQthXmlClient {
             .await
             .map_err(|e| HamQthError::Http(e.to_string()))?;
 
-        if let Some(sid) = extract_tag(&xml, "session_id") {
-            self.session_id = Some(sid.clone());
+        let sid = self.session_from(&xml)?;
+        self.session_id = Some(sid.clone());
+        Ok(sid)
+    }
+
+    /// Numer sesji z odpowiedzi na logowanie. Opis błędu traci hasło, gdyby serwis je odesłał.
+    fn session_from(&self, xml: &str) -> Result<String, HamQthError> {
+        if let Some(sid) = extract_tag(xml, "session_id") {
             Ok(sid)
-        } else if let Some(err) = extract_tag(&xml, "error") {
+        } else if let Some(err) = extract_tag(xml, "error") {
+            let err = crate::cloud::classify::redact(&err, &[&self.password]);
             Err(HamQthError::LoginFailed(err))
         } else {
             Err(HamQthError::UnknownAuthResponse)
@@ -227,5 +234,16 @@ mod tests {
         let xml = "<HamQTH><callsign>SP6INA</callsign><qsl_via>Via manager</qsl_via></HamQTH>";
         let data = HamQthXmlClient::parse_hamqth_xml(xml, "SP6INA").expect("parse callbook");
         assert_eq!(data.qsl_manager.as_deref(), Some("Via manager"));
+    }
+
+    /// Serwis callbooka może odesłać w opisie błędu całe zapytanie z hasłem.
+    #[test]
+    fn v160_4b_a_hamqth_callbook_error_never_shows_the_password() {
+        let client = HamQthXmlClient::new("SP6INA".into(), "TESTSECRET+/=&%".into());
+        let answer = "<error>xml.php?p=TESTSECRET%2B%2F%3D%26%25 wrong</error>";
+        let error = client.session_from(answer).unwrap_err().to_string();
+        assert!(error.contains("?p=<redacted> wrong"), "{error}");
+        let answer = "<session_id>abc</session_id>";
+        assert_eq!(client.session_from(answer).unwrap(), "abc");
     }
 }

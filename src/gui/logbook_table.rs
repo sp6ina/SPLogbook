@@ -443,22 +443,6 @@ fn render_cell(
         "name" => {
             ui.label(qso.name.as_deref().unwrap_or(""));
         }
-        "qsl" => {
-            ui.horizontal(|ui| {
-                if qso.lotw_qsl_rcvd == "Y" {
-                    ui.colored_label(palette.qsl_rcvd, "L");
-                }
-                if qso.eqsl_qsl_rcvd == "Y" {
-                    ui.colored_label(palette.qsl_sent, "E");
-                }
-                if qso.qsl_rcvd == "Y" {
-                    ui.colored_label(palette.qsl_queued, "Q");
-                }
-                if qso.lotw_qsl_rcvd != "Y" && qso.eqsl_qsl_rcvd != "Y" && qso.qsl_rcvd != "Y" {
-                    ui.label("-");
-                }
-            });
-        }
         "freq" => {
             let freq_str = qso
                 .freq
@@ -923,11 +907,15 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                         let number = (col_id == "nr")
                             .then(|| qso_number(qso, index_snapshot.as_ref()))
                             .flatten();
-                        render_cell(ui, qso, col_id, number, &palette);
+                        if col_id == "qsl" {
+                            crate::gui::services_view::state_cell(ui, qso, lang);
+                        } else {
+                            render_cell(ui, qso, col_id, number, &palette);
+                        }
                         grid.mark_cell(ui, qso_id, col_id, || {
                             let value = match number {
                                 Some(number) => number.to_string(),
-                                None => log_grid::cell_text(qso, col_id),
+                                None => log_grid::cell_text(qso, col_id, lang),
                             };
                             let selected = is_selected(qso_id);
                             log_grid::spoken_cell(label, &value, &qso.callsign, selected, lang)
@@ -1076,24 +1064,6 @@ fn value_combo(
 }
 
 /// Pola ADIF spoza formularza: zmiana wartości i usunięcie.
-/// Co wiadomo o QSO z serwisów poza polami formularza; nie są to potwierdzenia do dyplomów.
-fn service_state_lines(qso: &crate::core::qso::QsoRecord, lang: Language) -> Vec<String> {
-    use crate::core::upload_state::{CLUBLOG_MATCH, QRZ_CONFIRMED, QRZ_CONFIRMED_DATE, extra};
-    let mut lines = Vec::new();
-    if extra(qso, QRZ_CONFIRMED) == Some("Y") {
-        let date = extra(qso, QRZ_CONFIRMED_DATE).unwrap_or("—");
-        lines.push(
-            Msg::new(key::QSO_QRZ_CONFIRMED)
-                .arg("date", date)
-                .text(lang),
-        );
-    }
-    if extra(qso, CLUBLOG_MATCH) == Some("Y") {
-        lines.push(tr(key::CLUBLOG_STATE_MATCH, lang).to_string());
-    }
-    lines
-}
-
 fn render_extra_fields(ui: &mut egui::Ui, fields: &mut Vec<(String, String)>, lang: Language) {
     let mut removed = None;
     egui::ScrollArea::vertical()
@@ -1393,7 +1363,7 @@ pub fn render_edit_qso_dialog(app: &mut SpLogApp, ctx: &egui::Context) {
                         );
                     });
                 });
-                for line in service_state_lines(qso, lang) {
+                for line in crate::gui::services_view::service_lines(qso, lang) {
                     ui.label(line);
                 }
                 if !qso.extra_fields.is_empty() {

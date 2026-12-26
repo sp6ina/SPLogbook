@@ -501,7 +501,13 @@ impl SpLogApp {
                         scp_calls.push(after.callsign.clone());
                     }
                     rows.extend(IndexRow::from_qso(after));
-                    if keep_fresh {
+                    // Znacznik „zmienione po wysłaniu” powstaje przy zapisie i nie ma go w delcie,
+                    // więc zmieniony i wysłany wiersz jest czytany z bazy.
+                    let marked = change.before().is_some()
+                        && crate::core::service_state::service_states(after)
+                            .iter()
+                            .any(|state| state.sent);
+                    if keep_fresh && !marked {
                         fresh.push(after.clone());
                     }
                 }
@@ -590,7 +596,7 @@ impl SpLogApp {
         let db = self.services.db.clone();
         let fetched = self.log.pages.page(ids, |missing| {
             let missing = missing.to_vec();
-            db.read_blocking(move |db| db.qsos_by_ids(&journal, &missing))
+            db.read_blocking(move |db| db.qsos_with_extras_by_ids(&journal, &missing))
         });
         match fetched {
             Ok(rows) => rows
@@ -642,7 +648,7 @@ impl SpLogApp {
         let rows = self
             .services
             .db
-            .read_blocking(move |db| db.qsos_by_ids(&journal, &wanted))
+            .read_blocking(move |db| db.qsos_with_extras_by_ids(&journal, &wanted))
             .unwrap_or_default();
         let mut by_id: HashMap<i64, QsoRecord> = rows
             .into_iter()

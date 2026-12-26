@@ -410,6 +410,33 @@ pub(crate) const COMMANDS: &[Command] = &[
         run: |app| app.toggle_tx_state(),
     },
     Command {
+        label_key: key::CMD_SERVICES,
+        group: key::MENU_LOG,
+        action: None,
+        keywords: "confirmations services overview status lotw eqsl qrz club log wavelog",
+        run: |app| {
+            app.online.show_online_sync_window = true;
+            app.online.active_tab = crate::gui::state::SyncTab::Services;
+        },
+    },
+    Command {
+        label_key: key::CMD_FETCH_ALL_SERVICES,
+        group: key::MENU_LOG,
+        action: None,
+        keywords: "confirmations download all services",
+        run: SpLogApp::fetch_all_services,
+    },
+    Command {
+        label_key: key::CMD_CONFIRM_GAPS,
+        group: key::MENU_LOG,
+        action: None,
+        keywords: "unconfirmed dxcc country band missing qsl request",
+        run: |app| {
+            app.online.show_online_sync_window = true;
+            app.find_confirm_gaps();
+        },
+    },
+    Command {
         label_key: key::CMD_FETCH_LOTW,
         group: key::MENU_LOG,
         action: None,

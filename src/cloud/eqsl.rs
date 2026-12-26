@@ -529,10 +529,7 @@ impl std::error::Error for EqslInboxError {}
 
 /// Usuwa wszystkie wystąpienia sekretu z tekstu (także pojedynczo znakowanych).
 pub fn redact_secret(text: &str, secret: &str) -> String {
-    if secret.is_empty() {
-        return text.to_string();
-    }
-    text.replace(secret, "<redacted>")
+    crate::cloud::classify::redact(text, &[secret])
 }
 
 /// Klasyfikuje odpowiedź procesora `ImportADIF`.

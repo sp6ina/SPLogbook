@@ -658,6 +658,7 @@ fn qw_f04_a_running_upload_blocks_its_button_and_cancel_empties_the_queue() {
     let mut app = app();
     let ids = add(&app, 4);
     app.online.show_online_sync_window = true;
+    app.online.active_tab = SyncTab::Lotw;
     let target = UploadTarget::Lotw;
     let summary = on_db(&app, move |db| {
         for id in ids {

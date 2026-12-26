@@ -70,6 +70,7 @@ pub mod qsl_manager;
 pub mod qso_entry;
 pub mod satellites;
 pub mod send_spot;
+pub mod services_view;
 pub mod shortcut_map;
 pub mod shortcuts;
 pub mod shortcuts_window;

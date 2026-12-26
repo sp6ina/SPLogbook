@@ -15,6 +15,35 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 
 ### Added
 
+- **One upload queue for LoTW, eQSL, Club Log, QRZ, HamQTH, HRDLog and Wavelog/Cloudlog**, kept in the log
+  database. "Send every QSO right after it is saved" can be switched on for each service; LoTW collects
+  QSOs into one batch. The queue window gives a reason for every waiting QSO. When a service does not
+  answer, the program does not guess: it says that the result is not known and lets the operator check,
+  send again or treat the QSO as sent. A refused login stops the service after one request.
+- The state of every service is kept with the QSO. A QSO changed after sending is marked, and before the
+  first upload of an older log the program asks what to do with the old QSOs.
+- LoTW and eQSL: "Download new" fetches only the new confirmations, optionally once a day at the start (off by
+  default). The result says what each one gives (new country, band, zone), what could not be matched and
+  why, and which empty fields can be filled as one change that can be undone. Confirmations without a QSO
+  wait and are matched again after an ADIF import or a corrected QSO.
+- QRZ: confirmations and a comparison of both logs (only here, only there, different). Missing QSOs can be
+  added to the queue or imported after a preview. It needs a QRZ subscription. A QRZ confirmation does not
+  count for awards.
+- Club Log: the new API with a token kept in the system keyring, "Check the connection", results for
+  every QSO and a common counter of the service limits. The program shows which QSOs are in the logs of
+  other stations (this is not a confirmation) and who asks for a card (OQRS). The older way with an e-mail
+  and a password keeps working. The callsign of the account goes to Club Log with every request, because
+  the service requires it.
+- Wavelog and Cloudlog: "Check the connection" shows the program, the rights of the key and the station
+  profiles to choose from. From Wavelog new QSOs can be downloaded (with a preview before the import)
+  and, separately, confirmations, each kind into its own field.
+- "Confirmations and services": one table with the last download, the numbers and what needs a decision,
+  and "Download new from all", one service after another. The QSL column and the QSO details show the
+  state of every service with signs and words. New log filters find the QSOs confirmed in QRZ and those
+  that are in the log of the other station in Club Log.
+- "What I can still confirm": QSOs that would give a new DXCC country or band, with a hint how the station
+  confirms (LoTW, manager, Club Log, eQSL AG).
+- ADIF import runs in the background with progress and a stop button. The log can be used in the meantime.
 - WSJT-X / JTDX: a "Stations" view with one row for every station heard: what it is doing (CQ, calling
   you, in a QSO, finishing), whether and why it is needed, country, locator, distance, azimuth, SNR,
   LoTW, eQSL AG, contest status and whether it hears you. Columns can be chosen, moved and sorted.
@@ -280,6 +309,10 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 
 ### Changed
 
+- The online services window opens on "Confirmations and services".
+- QRZ, HamQTH, HRDLog and Cloudlog receive one QSO in a request, Club Log up to 100 with a token.
+- The file `upload_queue.json` is moved into the database once and renamed. Interrupted uploads of earlier
+  versions can be resumed.
 - The Operator Assistant is a module like the statistics or the awards: it can be a window or a docked
   tile, it is remembered as open or closed, and it belongs to the station profile. The box "Always visible"
   is removed, because the program saved the open or closed state over it.
@@ -341,6 +374,20 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 
 ### Fixed
 
+- LoTW: confirmations could be missed when another program had downloaded them before, because the query had
+  no date. A cut report is no longer taken as complete.
+- A QSO without its own station callsign was sent without any. It now goes with the callsign of its log
+  (not to LoTW, where TQSL uses the station location).
+- QRZ and Wavelog: a QSO that was already there was reported as refused.
+- Club Log, QRZ, HamQTH, HRDLog and Cloudlog: every "Send all" sent the whole log again, because the result was not
+  kept with the QSO.
+- A QSO corrected or deleted while waiting to be sent went out in its old form.
+- A damaged file of the upload queue was replaced with an empty one without a word.
+- When a service sent a password back in the form used in addresses, the password could be left in the
+  description of the error. It is now removed in every form, for every service.
+- SOTA CSV: a comma or a new line in the notes added a column or a row. A callsign or a summit with
+  such a character is now an error that names the QSO.
+- Signs in some buttons were shown as empty boxes on Fedora.
 - WSJT-X / JTDX: Enter held on a focused "Reply" button sent a command with every repeat of the
   keyboard. Now it sends one.
 - JS8Call: a QSO is saved with the reports, the start and end time, the operator and the station that

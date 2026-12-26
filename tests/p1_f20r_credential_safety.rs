@@ -400,29 +400,22 @@ fn production_download_paths_use_the_secret_wrapper() {
 
 #[test]
 fn production_does_not_contain_a_public_helper_returning_a_credential_url() {
-    let lotw = std::fs::read_to_string("src/cloud/lotw.rs").expect("lotw.rs");
-    // `build_report_url` zwracał pełny URL z hasłem jako `String`. Wolno mu
-    // istnieć wyłącznie w kompilacji testowej.
-    let Some(index) = lotw.find("pub fn build_report_url") else {
-        panic!("build_report_url must still be present for the F-20 regression tests");
-    };
-    // `find` returns a char boundary, so slicing the prefix is always valid;
-    // never slice a fixed byte window backwards (it can land inside a multibyte
-    // character).
-    let prefix = &lotw[..index];
-    let attribute = prefix.rfind("#[cfg(test)]");
-    assert!(
-        attribute.is_some_and(|position| index - position <= 240),
-        "build_report_url must be gated to test scope"
-    );
-    // Żaden inny publiczny helper nie może zwracać URL-a z sekretem.
-    for forbidden in [
-        "pub fn build_report_url",
-        "pub fn download_url",
-        "pub fn report_url",
-    ] {
-        let occurrences = lotw.matches(forbidden).count();
-        assert!(occurrences <= 1, "{forbidden} must not be duplicated");
+    // `build_report_url` zwracał pełny URL z hasłem jako `String` i do `v1.6.0` #4 istniał
+    // jeszcze w kompilacji testowej. Teraz nie ma go wcale, a żadna inna funkcja klienta nie
+    // zwraca adresu: hasło trafia prosto do `SecretUrl`.
+    for path in ["src/cloud/lotw.rs", "src/cloud/eqsl.rs"] {
+        let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+        for forbidden in [
+            "fn build_report_url",
+            "fn download_url",
+            "fn report_url",
+            "-> reqwest::Url",
+            "-> Url",
+            "-> SecretUrl",
+        ] {
+            assert!(!source.contains(forbidden), "{path}: `{forbidden}`");
+        }
+        assert!(source.contains("SecretUrl::parse_with_params"), "{path}");
     }
 }
 

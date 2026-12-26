@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License GPLv3">
   <img src="https://img.shields.io/badge/Platform-Windows_%7C_GNU%2FLinux-blue.svg" alt="Platform">
   <a href="https://github.com/sp6ina/SPLogbook/actions"><img src="https://github.com/sp6ina/SPLogbook/actions/workflows/build-and-release.yml/badge.svg" alt="Build and Release"></a>
-  <img src="https://img.shields.io/badge/Tests-5735%2F5735_Passed-brightgreen.svg" alt="Tests">
+  <img src="https://img.shields.io/badge/Tests-5863%2F5863_Passed-brightgreen.svg" alt="Tests">
   <img src="https://img.shields.io/badge/i18n-7_Languages-cyan.svg" alt="7 languages">
 </p>
 
@@ -135,7 +135,8 @@ contests, award tracking, and optional online QSL services live in one dockable 
 ### Online Integrations, Multi-Op LAN Sync, Plugins and Updates
 
 - **Optional online QSL services:** LoTW (via TQSL), eQSL, Club Log, QRZ.com, HamQTH, HRDLog,
-  Cloudlog, PSK Reporter, and WSPR, backed by journal-scoped lossless upload plans, durable
+  Wavelog/Cloudlog, PSK Reporter, and WSPR, backed by one durable upload queue, journal-scoped
+  upload plans, incremental confirmation downloads, durable
   crash-recoverable upload checkpoints, strict no-redirect credential POSTs, and OS credential
   storage (Windows Credential Manager / Linux Secret Service).
 - **Propagation and DX information:** space weather from NOAA SWPC with the age of every value, POTA and
@@ -432,9 +433,9 @@ cargo audit --deny warnings --no-yanked
 Canonical measured baseline (see [`docs/VERIFICATION_BASELINE.md`](docs/VERIFICATION_BASELINE.md)
 for per-suite details and measurement dates):
 
-- **Total Registered Tests**: 5746
-- **Total Executed Tests**: 5735
-- **Total Passed Tests**: 5735
+- **Total Registered Tests**: 5874
+- **Total Executed Tests**: 5863
+- **Total Passed Tests**: 5863
 - **Total Failed Tests**: 0
 - **Total Ignored Tests**: 11 (10 `#[ignore = "hardware-in-the-loop"]` in `tests/cat_native_7.rs` + 1 manual symbolizer helper in `src/core/crash_report.rs`)
 - **Total Filtered Tests**: 0 (unfiltered on Linux and in CI)
@@ -463,6 +464,7 @@ for per-suite details and measurement dates):
 | [`docs/HARDWARE_VALIDATION_MATRIX.md`](docs/HARDWARE_VALIDATION_MATRIX.md) | CAT protocol conformance matrix and hardware/HIL requirements |
 | [`docs/ADIF_AWARD_REFERENCES.md`](docs/ADIF_AWARD_REFERENCES.md) | Role-aware SOTA/POTA ADIF mapping contract |
 | [`docs/LOTW_EQSL_CONTRACT.md`](docs/LOTW_EQSL_CONTRACT.md) | Official ADIF 3.1.8, LoTW/TQSL, and eQSL.cc contract register |
+| [`docs/CLOUD_SERVICES_CONTRACT.md`](docs/CLOUD_SERVICES_CONTRACT.md) | QRZ, Club Log, Wavelog and Cloudlog contract register: sources, limits, open points |
 | [`docs/PSK_REPORTER_CONTRACT.md`](docs/PSK_REPORTER_CONTRACT.md) | Official PSK Reporter contract register: queries, reports, consent |
 | [`docs/DIGITAL_MODES_CONTRACT.md`](docs/DIGITAL_MODES_CONTRACT.md) | WSJT-X, JTDX, JS8Call and FLDigi contract register: messages, commands, limits |
 | [`docs/UPLOAD_SELECTION.md`](docs/UPLOAD_SELECTION.md) | Journal-scoped upload selection, batching, and checkpoints |

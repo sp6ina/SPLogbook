@@ -137,8 +137,25 @@ https://lotw.arrl.org/lotwuser/lotwreport.adi?login=<user>&password=<pass>&qso_q
 protocol. Confine the exposure (`SecretUrl`, no redirects, sanitised errors, no logging, no
 persistence). Status: `OFFICIAL_ENDPOINT_REQUIRES_QUERY_CREDENTIALS=true`.
 
-**Download evidence (STAGE-V140-S17E, B-11):** the query always carries `qso_query=1` and
-`qso_qsl=yes` (`LOTW_REPORT_QUERY`). A report is accepted only with HTTP 200 and an ADIF header
+**Query since `v1.6.0` (gate #4, read 2026-12-25):** `LOTW_REPORT_QUERY` is `qso_query=1`,
+`qso_qsl=yes` and `qso_withown=yes`, and `qso_qslsince` is **always** sent. Without that date LoTW
+returns only the confirmations received since the previous query of the account, also one made by
+another program, so records were lost silently. The first and the full download send `1900-01-01`;
+the next ones send the `APP_LoTW_LASTQSL` of the last download that was stored whole, never the clock of
+the computer. The marker is kept in `confirmations.json` for each journal, login and own callsign. It
+is not used when the login, the callsign or the query changed, when the database was restored or
+replaced (it is compared with the newest entry of `qso_history`), or when the list of waiting
+confirmations was full; then everything is downloaded again and the window says why.
+
+A report is complete only when it has the end of the header and either `<APP_LoTW_EOF>` or as many
+records as `APP_LoTW_NUMREC` declares, counted together with the records that the parser refused. An
+incomplete report writes nothing and does not move the marker.
+
+`qso_withown=yes` adds the own callsign, because one account can hold several. A confirmation for
+another own callsign is counted and not matched to this journal. `qso_qsldetail=yes` is sent only with
+the switch for filling empty fields. `CREDIT_GRANTED` is shown and not stored.
+
+**Download evidence (STAGE-V140-S17E, B-11):** A report is accepted only with HTTP 200 and an ADIF header
 ending in `<EOH>`. Login errors are detected first, case-insensitively and only before `<EOH>`
 (`Username/password incorrect`, `Unknown Username`, a password input); the error page carries the
 title "ARRL Logbook of the World", so the title is never evidence. Any other HTML page or a missing
@@ -216,6 +233,9 @@ https://www.eQSL.cc/qslcard/DownloadInBox.cfm?UserName=<call>&Password=<pass>
 * Never construct the downloaded-file URL: "We moved the DownloadedFiles folder … Any external
   programs that had hardcoded the folder structure might not find the files!", and the links expire
   after "a few hours".
+* **Incremental download since `v1.6.0`:** `RcvdSince` is one day before the newest `EQSL_QSLRDATE` of the last
+  download that was stored whole. The description names no time zone and the dates have no time, hence the
+  spare day; a repeated eQSL changes nothing. A date in the future does not move the marker.
 * Rate limits: **none documented**. Only a URL-length caution, field caps and a download cap
   ("100,000 eQSLs").
 * Credential warning exists on the **upload** side only ("PLEASE USE https instead of http, since

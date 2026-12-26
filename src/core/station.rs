@@ -213,7 +213,7 @@ pub fn default_logbook_columns() -> Vec<LogColumn> {
         LogColumn::new("rst_r", "RST R", true, 55.0),
         LogColumn::new("country", "Kraj", true, 130.0),
         LogColumn::new("name", "Imie", false, 90.0),
-        LogColumn::new("qsl", "QSL", true, 55.0),
+        LogColumn::new("qsl", "QSL", true, 90.0),
         LogColumn::new("freq", "Freq", false, 80.0),
         LogColumn::new("cqz", "CQZ", false, 45.0),
         LogColumn::new("iota", "IOTA", false, 70.0),

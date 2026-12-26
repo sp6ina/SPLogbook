@@ -48,14 +48,32 @@ impl QrzClient {
             crate::core::http::read_text_capped(response, crate::core::http::API_RESPONSE_LIMIT)
                 .await?;
 
-        if let Some(key) = extract_tag(&resp, "Key") {
-            self.session_key = Some(key);
-            Ok(())
-        } else if let Some(err) = extract_tag(&resp, "Error") {
+        self.session_key = Some(self.session_from(&resp)?);
+        Ok(())
+    }
+
+    /// Klucz sesji z odpowiedzi na logowanie. Opis błędu traci hasło, gdyby serwis je odesłał.
+    fn session_from(&self, resp: &str) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        if let Some(key) = extract_tag(resp, "Key") {
+            Ok(key)
+        } else if let Some(err) = extract_tag(resp, "Error") {
+            let err = crate::cloud::classify::redact(&err, &[&self.password]);
             Err(format!("Błąd logowania QRZ.COM: {err}").into())
         } else {
             Err("Nieznana odpowiedź serwera QRZ.COM".into())
         }
+    }
+
+    /// Dane stacji z odpowiedzi; opis błędu bez hasła i klucza sesji.
+    fn station_from(
+        &self,
+        resp: &str,
+        callsign: &str,
+    ) -> Result<CallbookData, Box<dyn std::error::Error + Send + Sync>> {
+        Self::parse_qrz_response(resp, callsign).map_err(|error| {
+            let key = self.session_key.as_deref().unwrap_or_default();
+            crate::cloud::classify::redact(&error.to_string(), &[&self.password, key]).into()
+        })
     }
 
     /// Pobiera dane stacji po znaku wywoławczym
@@ -105,10 +123,10 @@ impl QrzClient {
                 crate::core::http::API_RESPONSE_LIMIT,
             )
             .await?;
-            return Self::parse_qrz_response(&retry_resp, callsign);
+            return self.station_from(&retry_resp, callsign);
         }
 
-        Self::parse_qrz_response(&resp, callsign)
+        self.station_from(&resp, callsign)
     }
 
     fn parse_qrz_response(
@@ -172,5 +190,24 @@ pub async fn insert(endpoint: &str, api_key: &str, adif: &str, replace: bool) ->
     match classify::exchange(request, &[api_key]).await {
         Ok(reply) => classify::qrz_insert(&reply, replace),
         Err(outcome) => outcome,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Serwis callbooka może odesłać w opisie błędu całe zapytanie z hasłem.
+    #[test]
+    fn v160_4b_a_qrz_callbook_error_never_shows_the_password() {
+        let mut client = QrzClient::new("SP6INA", "TESTSECRET+/=&%");
+        client.session_key = Some("KEYSECRET1".into());
+        let answer = "<Error>?password=TESTSECRET%2B%2F%3D%26%25&s=KEYSECRET1</Error>";
+        let login = client.session_from(answer).unwrap_err().to_string();
+        let lookup = client.station_from(answer, "K1AA").unwrap_err().to_string();
+        assert!(!login.contains("TESTSECRET"), "{login}");
+        assert!(!lookup.contains("SECRET"), "{lookup}");
+        assert!(login.contains("?password=<redacted>"), "{login}");
+        assert_eq!(client.session_from("<Key>abc</Key>").unwrap(), "abc");
     }
 }

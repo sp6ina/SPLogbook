@@ -1,6 +1,6 @@
 # LoTW / eQSL upload selection and transport contract
 
-Status: **CURRENT** (`ADR-113`–`ADR-121`, updated 2026-11-17)
+Status: **CURRENT** (`ADR-113`–`ADR-121`, updated 2026-12-25: Part III describes the common queue of `v1.6.0`)
 Scope: how SPLogbook decides *which* QSOs are uploaded, how the batch plan is built, what evidence
 counts as acceptance, and what is deliberately **not** verified.
 
@@ -71,9 +71,13 @@ distinct, and confirmations are written only by the unrelated download path.
 |---|---|---|
 | LoTW (TQSL) | 500 | No per-file record limit is documented for TQSL/LoTW; the documented constraints are per-QSO **content**. The size bounds one process invocation and one temp file. |
 | eQSL (`ImportADIF`) | 250 | No maximum record count is documented for the real-time interface. The ≈1000 figure belongs to the **manual browser upload**, and the URL variant is documented as "normally be limited to a single QSO" for URL-length reasons only. |
-| Club Log | 5000 | preserves the historical single-request size; >5000 now yields a second batch instead of truncation |
-| QRZ.com | 1000 | as above |
-| HamQTH / Cloudlog / HRDLog | 100 | one request per QSO already; the chunk only bounds how many rows are read at a time |
+| Club Log, token (API v1) | 100 | documented maximum of `POST /qso/batch`; every QSO has its own result |
+| Club Log, older way | 5000 | preserves the historical single-request size; more QSOs yield a second batch instead of truncation |
+| QRZ.com | 1 | `INSERT` confirms one record (`COUNT=1`), so a larger batch could lose records without a report |
+| HamQTH / HRDLog / Cloudlog | 1 | one request per QSO; the result and the sent mark concern exactly that QSO |
+| Wavelog | 50 | only after the connection check recognised Wavelog; until then 1 |
+
+Sources and confidence levels: [CLOUD_SERVICES_CONTRACT.md](CLOUD_SERVICES_CONTRACT.md).
 
 The gate forbids both "assume 1000 from memory" and "remove the limit and send an unbounded
 payload". Neither is done: no service record limit is encoded anywhere, and no single request is
@@ -315,8 +319,8 @@ unchanged. Instead the exposure is confined:
   `3xx` can never replay the query to another address; a redirect is returned as an ordinary
   response without evidence of success;
 * every transport error is sanitised through `sanitize_network_error` before it leaves the client;
-* `build_report_url` — the only helper that ever produced a credential-bearing `String` — now exists
-  **only** under `#[cfg(test)]`;
+* no helper produces a credential-bearing `String`: since `v1.6.0` the password goes straight from the
+  login structure to `SecretUrl`, in one place of `src/cloud/lotw.rs`;
 * no URL is logged, persisted, put in a checkpoint, put in telemetry or emitted in an error.
 
 The honest status vocabulary is therefore:
@@ -355,3 +359,50 @@ QUERY_CREDENTIALS_NOT_EXPOSED_IN_ERRORS=true
 | download credential confinement | `src/core/http.rs`, `src/cloud/lotw.rs`, `src/cloud/eqsl.rs` | `p1_f20r_download_credentials_are_confined_guard`, `p1_f20r_credential_safety` |
 | no secret in checkpoints | schema v8 tables | `p1_f20r_checkpoints_store_no_secret_guard`, `f20r_checkpoint_tables_contain_no_secret_or_url` |
 | test-scope-only hooks | `src/core/database/mod.rs` | `p1_f20r_test_only_helpers_never_reach_production_guard` |
+
+---
+
+# Part III — one upload queue (`v1.6.0`, gate #4, 2026-12-25)
+
+Live uploads and "Send all" use the same path. Parts I and II stay in force for the choice of QSOs, the
+identity of a plan and the checkpoints; this part describes what changed around them.
+
+## 14. What waits and what happened
+
+* `upload_queue` says **what** waits: one QSO for one service. Its text is not stored; it is built from the
+  log just before sending, so a correction or a deletion works at once. There is at most one item for a
+  QSO and a service, so the queue cannot grow without limit.
+* `upload_plans` and `upload_batches` say **what happened**: every attempt is a separate plan with one batch.
+  The last 500 finished attempts are kept.
+* An item is added in the same transaction as the QSO. The schema stays at version 12.
+
+| Step | Transaction | After a crash |
+|---|---|---|
+| add to the queue | together with the QSO | the item waits |
+| take an attempt | plan, batch in flight, items "sending" | unknown |
+| send | none | unknown |
+| store the result | result, mark at the QSO and items together | done |
+
+An unknown result is repeated by the queue only when the service recognises duplicates, at most 5 times
+with a growing delay. In every other case the operator decides: check in the service, send again or treat
+as sent.
+
+## 15. Marks at the QSO
+
+| Service | Status | Date |
+|---|---|---|
+| LoTW, eQSL | `LOTW_QSL_SENT`, `EQSL_QSL_SENT` | `LOTW_QSLSDATE`, `EQSL_QSLSDATE` |
+| Club Log, QRZ | `CLUBLOG_QSO_UPLOAD_STATUS`, `QRZCOM_QSO_UPLOAD_STATUS` | `…_UPLOAD_DATE` |
+| HamQTH, HRDLog | `HAMQTH_QSO_UPLOAD_STATUS`, `HRDLOG_QSO_UPLOAD_STATUS` | `…_UPLOAD_DATE` |
+| Wavelog, Cloudlog | `APP_SPLOGBOOK_…` (ADIF has no name for them) | same |
+
+`Y` is sent, `M` is changed after sending, `N` is "do not send". LoTW and eQSL do not take corrections, so a
+change after sending is only information there. A confirmation that arrives is not such a change.
+
+## 16. First upload and old data
+
+A log from an earlier version has no marks for five of the services. Before the first upload the program
+shows the number of QSOs and asks: send all, treat those older than a date as sent, or cancel. The file
+`upload_queue.json` is moved into the database once and renamed to `upload_queue.json.imported`. A damaged file
+stays where it is and is reported. Unfinished plans of earlier versions can be resumed: their unsent QSOs
+go to the queue.

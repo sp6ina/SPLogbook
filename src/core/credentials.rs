@@ -42,13 +42,13 @@ impl SystemCredentialStore {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::sync::Mutex;
 
     #[derive(Default)]
-    struct FakeStore {
+    pub(crate) struct FakeStore {
         items: Mutex<HashMap<String, String>>,
         fail_put: bool,
     }

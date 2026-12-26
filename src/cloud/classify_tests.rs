@@ -394,3 +394,20 @@ fn v160_4b_a_wavelog_abort_is_not_a_refusal_of_the_whole_batch() {
         SendOutcome::Unknown(_)
     ));
 }
+
+/// Hasło odesłane przez serwis znika w każdym zapisie: wprost, jak w adresie, w HTML i w JSON.
+#[test]
+fn v160_4b_a_secret_is_hidden_in_every_spelling() {
+    let secret = "a+b/ ż&<%\"";
+    for text in [
+        "x=a+b/ ż&<%\";",
+        "x=a%2Bb%2F+%C5%BC%26%3C%25%22;",
+        "x=a%2bb%2f%20%c5%bc%26%3c%25%22;",
+        "x=a+b/ ż&amp;&lt;%&quot;;",
+        "x=a+b\\/ ż\\u0026\\u003C%\\\";",
+    ] {
+        assert_eq!(redact(text, &[secret]), "x=<redacted>;", "{text}");
+    }
+    let innocent = "Łódź 100%2 a%2";
+    assert_eq!(redact(innocent, &[secret, "", "zz"]), innocent);
+}

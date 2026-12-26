@@ -725,6 +725,9 @@ impl SpLogApp {
                 crate::gui::state::online_sync::SyncEffect::CardRequests(journal, result) => {
                     self.finish_clublog_cards(journal, *result);
                 }
+                crate::gui::state::online_sync::SyncEffect::GapsFound(found) => {
+                    self.finish_confirm_gaps(*found);
+                }
                 crate::gui::state::online_sync::SyncEffect::Rechecked(found) => {
                     self.finish_recheck(&found);
                 }
@@ -734,6 +737,7 @@ impl SpLogApp {
             self.rebuild_awards_full();
         }
         self.poll_confirmations();
+        self.poll_fetch_all();
     }
 
     /// Odbiór aktualizacji stanu i zalogowanych QSO z modułu JS8Call przez TCP API

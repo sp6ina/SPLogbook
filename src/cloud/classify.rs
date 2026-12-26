@@ -76,17 +76,76 @@ pub fn parse_retry_after(value: &str, now: i64) -> Option<u64> {
     })
 }
 
-/// Usuwa sekrety z tekstu; puste i bardzo krótkie wartości nie są sekretem do ukrycia.
+const REDACTED: &str = "<redacted>";
+
+/// Usuwa sekrety z tekstu, także zapisane jak w adresie, w HTML albo w JSON: serwis potrafi
+/// odesłać w opisie błędu całe żądanie.
 #[must_use]
 pub fn redact(text: &str, secrets: &[&str]) -> String {
     let mut out = text.to_string();
     for secret in secrets {
         let secret = secret.trim();
         if !secret.is_empty() {
-            out = out.replace(secret, "<redacted>");
+            out = hide_encoded(&out.replace(secret, REDACTED), secret.as_bytes());
         }
     }
     out
+}
+
+fn hide_encoded(text: &str, secret: &[u8]) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if let Some(length) = encoded_length(&bytes[at..], secret) {
+            out.extend_from_slice(REDACTED.as_bytes());
+            at += length;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Ile bajtów tekstu zajmuje sekret, którego każdy znak może być zapisany inaczej.
+fn encoded_length(text: &[u8], secret: &[u8]) -> Option<usize> {
+    let mut at = 0;
+    for byte in secret {
+        at += byte_length(text.get(at..)?, *byte)?;
+    }
+    Some(at)
+}
+
+fn byte_length(text: &[u8], byte: u8) -> Option<usize> {
+    if let [b'%', high, low, ..] = text
+        && let (Some(high), Some(low)) = (hex(*high), hex(*low))
+        && high * 16 + low == byte
+    {
+        return Some(3);
+    }
+    let entities: &[&[u8]] = match byte {
+        b'&' => &[b"&amp;", b"\\u0026"],
+        b'<' => &[b"&lt;", b"\\u003C", b"\\u003c"],
+        b'>' => &[b"&gt;", b"\\u003E", b"\\u003e"],
+        b'"' => &[b"&quot;", b"&#34;", b"\\\""],
+        b'\'' => &[b"&#39;", b"&#039;", b"&apos;"],
+        b'/' => &[b"\\/"],
+        b'\\' => &[b"\\\\"],
+        b' ' => &[b"+"],
+        _ => &[],
+    };
+    entities
+        .iter()
+        .find(|entity| text.starts_with(entity))
+        .map(|entity| entity.len())
+        .or_else(|| (text.first() == Some(&byte)).then_some(1))
+}
+
+fn hex(digit: u8) -> Option<u8> {
+    char::from(digit)
+        .to_digit(16)
+        .and_then(|value| u8::try_from(value).ok())
 }
 
 /// Krótki powód w jednym wierszu: kod HTTP i treść bez znaczników HTML.

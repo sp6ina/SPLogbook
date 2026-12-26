@@ -391,6 +391,8 @@ Resolution (2026-11-17, `ADR-113`–`ADR-121`, software-only verification):
   password before it leaves the client;
 - every online upload (LoTW, eQSL, Club Log, QRZ.com, HamQTH, Cloudlog, HRDLog) now goes through
   the same plan, so no service can silently truncate;
+  (since `v1.6.0` through one queue; the rule "never retries automatically" above has the exception from
+  [`UPLOAD_SELECTION.md`](UPLOAD_SELECTION.md) §14 for services that recognise duplicates);
 - cancellation is explicit: it stops subsequent batches, keeps already accepted batches and can
   never produce a success status.
 
@@ -766,8 +768,8 @@ Residual exposure that remains, by design of the remote service:
    application-level way to reduce the exposure further.
 
 Mitigations that **are** implemented: `SecretUrl` with redacted `Debug`/`Display`, redirects
-disabled, all transport errors sanitised, the only credential-bearing `String` helper gated to
-`#[cfg(test)]`, and no URL persisted in the checkpoint tables
+disabled, all transport errors sanitised, no helper that returns a credential-bearing `String`, and
+no URL persisted in the checkpoint tables
 (`f20r_checkpoint_tables_contain_no_secret_or_url`).
 
 ### F20-R4 — invented received date on the LoTW download path (CLOSED 2026-11-18, software verified)
@@ -1303,6 +1305,23 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   imported from its ADIF file. "Copy from FLDigi" gives the entry form only the main mode for variants that
   the form does not store (`QPSK63` becomes `PSK`, `MFSK16` becomes `MFSK`); a contact logged in FLDigi keeps the
   full variant.
+* **V160-L22 (P2) — uploads and downloads were not checked with real services.** LoTW, eQSL, QRZ, Club Log,
+  HamQTH, HRDLog, Wavelog and Cloudlog were replaced by programs on the same computer, written from the public
+  descriptions and the source code of the servers. Points that are not established are listed in
+  [`CLOUD_SERVICES_CONTRACT.md`](CLOUD_SERVICES_CONTRACT.md). An unexpected answer is reported as unknown, never as
+  a success.
+* **V160-L23 (P3) — QSOs that a service cannot replace.** LoTW and eQSL do not take corrections from the
+  program, so a QSO changed after sending is only marked. In Club Log a corrected callsign leaves the old
+  contact there. Changing a sent QSO and undoing the change leaves the mark "changed".
+* **V160-L24 (P3) — full reads.** Confirmations from QRZ and Wavelog and the matches from Club Log are read whole
+  every time, because the services do not show a later confirmation of an old QSO among the new ones. With
+  200,000 QSOs this is about 240 requests to QRZ and 200 to Wavelog. The reads can be stopped; nothing is
+  stored from an interrupted read, except Club Log, which continues from the same page.
+* **V160-L25 (P3) — Wavelog and duplicates.** Wavelog recognises a duplicate by the callsign, the minute, the band,
+  the mode and the station, but not inside one request. Two identical QSOs in the log are therefore stored
+  there twice when they go in one batch.
+* **V160-L26 (P3) — what can still be confirmed.** The list is counted for DXCC only. "It is not known how the
+  station confirms" means that the program has no information, not that the station does not confirm.
 
 ## Transmit policy and current limitations (`1.4.0`)
 

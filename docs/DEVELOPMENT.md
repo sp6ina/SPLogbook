@@ -503,14 +503,16 @@ CAT-019, F-15, F-16 and F-17 remain CLOSED; hardware readiness and hardware PTT 
 and NATIVE-7B remains NOT_STARTED.
 ## P1-F20 — journal-scoped, lossless upload selection (software-only)
 
-Every online upload is driven by one pure model, `src/cloud/upload_plan.rs`. To add or change a
-service you must:
+Every online upload is driven by one pure model, `src/core/upload_plan.rs`, and since `v1.6.0` by one
+queue (`src/core/database/upload_queue.rs`, `src/cloud/upload_worker.rs`). To add or change a service you
+must:
 
 1. add the target to `UploadTarget` (id, label, batch size, whether it has a sent-status column);
 2. select records only through `LogDatabase::select_upload_candidates_for_journal`
    (`src/core/database/upload_selection.rs`) — never with `get_recent_qsos*`, never with `LIMIT`;
-3. build an `UploadPlan` (it sorts canonically and validates the batch size) and run it with
-   `run_plan`, injecting the transport;
+3. add the QSOs to the queue; the worker takes one attempt, makes **one** request and stores the result.
+   The answer is read by a pure function in `src/cloud/classify.rs` with a table test for every answer;
+   say in `docs/CLOUD_SERVICES_CONTRACT.md` whether the service recognises duplicates and how we know it;
 4. write the result through `commit_batch_acceptance` (accepted batches only, row count asserted,
    rollback on mismatch).
 
@@ -522,7 +524,8 @@ Rules that the guard enforces (`security_guard::p1_f20_*`):
 - a test transport must live in `#[cfg(test)]` or `tests/` and must never be reachable from the
   GUI, CLI, config, environment or a release artefact;
 - no test may reference a real service endpoint;
-- credential-bearing fields never travel in a URL.
+- credential-bearing fields never travel in an upload URL (the reads of LoTW, eQSL and the Wavelog and
+  Cloudlog key check have no other documented way and use `SecretUrl`).
 
 Batch sizes are **client transport policy**, not service limits. No documented service record
 limit exists for TQSL or for the eQSL real-time interface, so none is encoded; the only hard rule
@@ -540,7 +543,8 @@ The upload path now has a durable state machine. When changing anything in
 1. never send a batch whose durable state is `Completed`, `Cancelled`, `Unknown`, `PartiallyAccepted`,
    `Rejected`, `Committing` or `RecoveryRequired`;
 2. never treat `InFlight` as `Accepted` after a restart — it becomes `Unknown`;
-3. never retry `Unknown` automatically; there is no documented idempotency;
+3. never retry `Unknown` automatically, except where `upload_outcome::detects_duplicates` says that the
+   service recognises duplicates (at most 5 times);
 4. never write `{service}_qsl_sent` or `{service}_qslsdate` outside
    `commit_batch_acceptance_with_dates`;
 5. never derive the sent date from `QSO_DATE`, the wall clock at commit time, the migration time or

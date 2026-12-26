@@ -168,6 +168,13 @@ impl SpLogApp {
         }
     }
 
+    /// Czy serwis ma komplet danych do odczytu. Cloudlog nie oddaje dziennika, więc liczy się
+    /// tylko serwer rozpoznany jako Wavelog.
+    pub(crate) fn can_fetch(&self, service: ConfirmService) -> bool {
+        let reads = service != ConfirmService::Wavelog || self.config.cloudlog_is_wavelog;
+        reads && self.confirm_login(service).is_some()
+    }
+
     /// Login i hasło serwisu; `None`, gdy czegoś brakuje. QRZ ma sam klucz dziennika.
     fn confirm_login(&self, service: ConfirmService) -> Option<(String, String)> {
         let (login, password) = match service {
@@ -486,7 +493,7 @@ fn done_text(done: &FetchDone, lang: Language) -> String {
 }
 
 /// Data i godzina UTC z czasu komputera.
-fn utc_text(at: u64) -> String {
+pub(crate) fn utc_text(at: u64) -> String {
     i64::try_from(at)
         .ok()
         .and_then(|at| jiff::Timestamp::from_second(at).ok())

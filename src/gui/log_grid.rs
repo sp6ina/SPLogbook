@@ -202,7 +202,7 @@ fn copy_active_cell(app: &mut SpLogApp, ctx: &egui::Context) {
         return;
     };
     if let Some(row) = active_row(app) {
-        ctx.copy_text(cell_text(&row, &column));
+        ctx.copy_text(cell_text(&row, &column, app.gui.appearance.language));
     }
 }
 
@@ -215,22 +215,13 @@ fn play_active_row(app: &mut SpLogApp) {
 
 /// Treść komórki jako tekst: dla czytnika ekranu i schowka.
 #[must_use]
-pub fn cell_text(qso: &QsoRecord, column: &str) -> String {
+pub fn cell_text(qso: &QsoRecord, column: &str, lang: Language) -> String {
     if let Some(field) = CellField::from_column(column) {
         return field.text(qso);
     }
     match column {
         "country" => qso.country.clone().unwrap_or_default(),
-        "qsl" => {
-            let marks = [
-                ("LoTW", &qso.lotw_qsl_rcvd),
-                ("eQSL", &qso.eqsl_qsl_rcvd),
-                ("QSL", &qso.qsl_rcvd),
-            ];
-            let received = marks.into_iter().filter(|(_, status)| *status == "Y");
-            let received: Vec<&str> = received.map(|(name, _)| name).collect();
-            received.join(", ")
-        }
+        "qsl" => crate::gui::services_view::service_lines(qso, lang).join("; "),
         _ => String::new(),
     }
 }
