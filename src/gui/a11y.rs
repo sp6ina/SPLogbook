@@ -331,6 +331,20 @@ pub(crate) mod audit {
     }
 
     impl A11yTree {
+        /// Położenie pierwszego węzła o danej nazwie.
+        pub(crate) fn rect_of(&self, name: &str) -> egui::Rect {
+            let nodes = self.order.iter().filter_map(|id| self.nodes.get(id));
+            let node = nodes
+                .into_iter()
+                .find(|n| self.name_of(n) == name)
+                .unwrap_or_else(|| panic!("brak węzła o nazwie {name:?}"));
+            let r = node.bounds().expect("węzeł bez granic");
+            egui::Rect::from_min_max(
+                egui::pos2(r.x0 as f32, r.y0 as f32),
+                egui::pos2(r.x1 as f32, r.y1 as f32),
+            )
+        }
+
         /// Zdarzenia kliknięcia środka pierwszego węzła o danej nazwie (np. nagłówek
         /// zwijanej sekcji, wybór backendu) — do przejścia testem do ukrytych widoków.
         pub(crate) fn click_events(&self, name: &str) -> Vec<egui::Event> {

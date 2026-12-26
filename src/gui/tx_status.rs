@@ -250,6 +250,9 @@ impl TxOffNotices {
     }
 }
 
+/// Najdłuższa nazwa radia na pasku stanu i w panelu VFO.
+const MAX_RIG_NAME_CHARS: usize = 24;
+
 /// Nazwa radia z konfiguracji, a bez niej jego identyfikator.
 pub(crate) fn rig_label(station: Option<&CatStationConfig>, rig_id: &RigId) -> String {
     station
@@ -286,7 +289,14 @@ impl SpLogApp {
     pub(crate) fn tx_shown_text(&self, shown: &TxShown, receiving: &str) -> String {
         let words = shown.words(receiving, self.gui.appearance.language);
         match shown.rig() {
-            Some(rig_id) => format!("{words}: {}", self.rig_label(rig_id)),
+            Some(rig_id) => {
+                let name = self.rig_label(rig_id);
+                // Długa nazwa nie może wypchnąć przycisków PTT; całą podaje okno „Stan TX”.
+                match name.char_indices().nth(MAX_RIG_NAME_CHARS) {
+                    Some((end, _)) => format!("{words}: {}…", &name[..end]),
+                    None => format!("{words}: {name}"),
+                }
+            }
             None => words,
         }
     }

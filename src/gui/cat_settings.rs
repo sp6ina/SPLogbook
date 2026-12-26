@@ -403,6 +403,16 @@ fn finish_cat_settings_frame(
     }
 }
 
+/// Stan `Unknown` arbitra z przyczyną.
+pub(crate) fn tx_unknown_text(
+    reason: &crate::cat::tx_arbiter::TxUnknownReason,
+    lang: crate::core::i18n::Language,
+) -> String {
+    let unknown = tr(key::CAT_SETTINGS_TX_UNKNOWN, lang);
+    let reason = crate::gui::tx_status_window::reason_text(reason, lang);
+    format!("⚠ {unknown} ({reason})")
+}
+
 /// Renderuje pasek stanu cyklu życia sesji ([`RigServiceState`]) oraz arbitrażu nadawania ([`TxArbiterState`]).
 ///
 /// Zwraca `true`, gdy operator kliknął „Połącz z radiem”; usługę CAT uruchamia wywołujący po
@@ -418,7 +428,7 @@ fn render_lifecycle_status_bar(
 ) -> bool {
     let palette = ui.palette();
     let mut connect_req = false;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         // 1. Stan połączenia i usługi
         let (color, text) = if let Some(svc) = svc_snap {
             match svc.lifecycle {
@@ -498,10 +508,7 @@ fn render_lifecycle_status_bar(
                 ui.colored_label(palette.warning, tr(key::CAT_SETTINGS_TX_RELEASING, lang));
             }
             TxArbiterState::Unknown { ref reason, .. } => {
-                ui.colored_label(
-                    palette.danger,
-                    format!("⚠ {} ({reason})", tr(key::CAT_SETTINGS_TX_UNKNOWN, lang)),
-                );
+                ui.colored_label(palette.danger, tx_unknown_text(reason, lang));
                 if ui
                     .button(
                         egui::RichText::new(tr(key::CAT_SETTINGS_TX_RESYNC_BTN, lang))

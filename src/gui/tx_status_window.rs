@@ -72,7 +72,7 @@ impl TxStatusWindow {
 }
 
 /// Przyczyna `Unknown` słowami.
-fn reason_text(reason: &TxUnknownReason, lang: Language) -> String {
+pub(crate) fn reason_text(reason: &TxUnknownReason, lang: Language) -> String {
     match reason {
         TxUnknownReason::Timeout | TxUnknownReason::CommandTimeout => {
             tr(key::TX_STATUS_REASON_TIMEOUT, lang).to_string()

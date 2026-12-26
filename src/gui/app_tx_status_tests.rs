@@ -298,3 +298,80 @@ async fn v160_tx_off_button_works_while_a_receiver_is_active() {
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(rigs[1].1.ptt_commands(false), 1);
 }
+
+/// Przyciski PTT są w całości widoczne w wąskim panelu VFO i nie zmieniają miejsca, w każdym
+/// języku i stanie, także przy długiej nazwie radia. Pasek stanu zostawia miejsce na „STOP TX”.
+#[tokio::test]
+async fn v160_ptt_buttons_are_never_covered() {
+    const NARROW: f32 = 420.0;
+    let long = "Radio-w-szafie-na-poddaszu-z-dlugim-opisem-stanowiska-numer-2";
+    let (mut app, rigs) = desk(&["rig-1", long]).await;
+    let arbiter_at = |step: usize, arbiter: &mut crate::cat::tx_arbiter::TxArbiter| {
+        let id = crate::cat::routing::RigCommandId::new(900);
+        match step {
+            0 => {}
+            1 => arbiter.begin_request(rigs[1].0.clone(), id).unwrap(),
+            2 => arbiter.confirm_owned(&rigs[1].0, id).unwrap(),
+            3 => arbiter.begin_release(&rigs[1].0, id).unwrap(),
+            _ => arbiter.set_unknown(Some(rigs[1].0.clone()), TxUnknownReason::Timeout),
+        }
+    };
+    let panel: V150View = |app, ui| {
+        ui.set_max_width(NARROW);
+        crate::gui::vfo_panel::render_vfo_body(app, ui);
+    };
+    let mut places = std::collections::HashMap::new();
+    for step in 0..5 {
+        arbiter_at(step, app.cat.runtime.hub().lock().await.tx_arbiter_mut());
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        for lang in Language::ALL {
+            app.gui.appearance.language = lang;
+            let ctx = egui::Context::default();
+            let tree = v150_settle(&ctx, &mut app, panel);
+            let gear = tr(key::CAT_SETTINGS_TOOLTIP, lang);
+            let rects = ["TX ON", "TX OFF", gear].map(|name| (name, tree.rect_of(name)));
+            for (index, (name, rect)) in rects.iter().enumerate() {
+                let place = *places.entry((format!("{lang:?}"), *name)).or_insert(*rect);
+                assert_eq!(*rect, place, "{lang:?}, step {step}: {name} moved");
+                assert!(
+                    rect.min.x >= 0.0 && rect.max.x <= NARROW + 16.0,
+                    "{lang:?}, step {step}: {name} is cut: {rect:?}"
+                );
+                for (other, covering) in &rects[index + 1..] {
+                    assert!(
+                        !rect.shrink(0.5).intersects(covering.shrink(0.5)),
+                        "{lang:?}, step {step}: {other} covers {name}"
+                    );
+                }
+            }
+            let tree = v150_settle(&ctx, &mut app, status_bar);
+            let states = tree.label_texts().into_iter();
+            let states = states.chain(tree.names_with_role(Role::Button));
+            let shown: Vec<_> = states.filter(|text| text.contains("Radio-w")).collect();
+            assert!(
+                shown.iter().all(|text| text.chars().count() <= 60),
+                "{shown:?}"
+            );
+            assert_eq!(shown.is_empty(), step == 0, "{lang:?}, step {step}");
+        }
+    }
+}
+
+/// Okno ustawień CAT podaje przyczynę stanu nieznanego w języku okna.
+#[tokio::test]
+async fn v160_cat_settings_name_the_reason_in_the_chosen_language() {
+    let (app, rigs) = desk(&["rig-1"]).await;
+    set_unknown(&app, Some(&rigs[0].0)).await;
+    let snapshot = app.cat.runtime.snapshot();
+    let TxArbiterState::Unknown { reason, .. } = &snapshot.tx_state else {
+        panic!("{:?}", snapshot.tx_state);
+    };
+    for lang in Language::ALL {
+        let shown = crate::gui::cat_settings::tx_unknown_text(reason, lang);
+        assert!(
+            shown.contains(tr(key::TX_STATUS_REASON_TIMEOUT, lang)),
+            "{shown}"
+        );
+        assert!(!shown.contains(&reason.to_string()), "{shown}");
+    }
+}

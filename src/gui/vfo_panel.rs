@@ -290,13 +290,22 @@ fn parse_vfo_khz(text: &str) -> Option<u64> {
         .then_some((khz * 1000.0).round() as u64)
 }
 
+/// Miejsce na przycisk „⚙” w prawym górnym rogu panelu.
+const SETTINGS_BUTTON_WIDTH: f32 = 32.0;
+
 pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     let palette = ui.palette();
     let lang = app.gui.appearance.language;
     let frequency_hz = app.cat.rig_state.frequency_hz;
 
-    // Nagłówek konsoli radiowej: Model rzeczywiście aktywnego radia + PTT + Ustawienia
-    ui.horizontal(|ui| {
+    // Nagłówek konsoli radiowej: Model rzeczywiście aktywnego radia + PTT + Ustawienia.
+    // Wiersz zawija się, a „⚙” ma własne miejsce, więc nie zasłania „TX OFF”.
+    let header = egui::vec2(
+        ui.available_width() - SETTINGS_BUTTON_WIDTH,
+        ui.spacing().interact_size.y,
+    );
+    let wrapped = egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true);
+    let row = ui.allocate_ui_with_layout(header, wrapped, |ui| {
         let rig_badge = active_rig_badge(&app.config, lang);
 
         if app.cat.connected {
@@ -325,11 +334,6 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         }
 
         ui.separator();
-
-        // Stan PTT: wyłącznie pochodna telemetrii i stanu TxArbiter — nigdy optymistyczny.
-        // Sygnalizacja jest tekstowa (nie tylko kolorystyczna), zgodnie z wymaganiami dostępności.
-        let receiving = format!("{} · RX", tr(key::TX_STATE_RECEIVE, lang));
-        app.tx_state_indicator(ui, &receiving, crate::gui::theme::TEXT_BODY);
 
         let hub_snap = app.cat.runtime.snapshot();
         let ptt_rig_id = hub_snap
@@ -376,18 +380,29 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             );
         }
 
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if a11y::named(
-                ui.button("⚙"),
-                tr(key::CAT_SETTINGS_TOOLTIP, app.gui.appearance.language),
-            )
-            .on_hover_text(tr(key::CAT_SETTINGS_TOOLTIP, app.gui.appearance.language))
-            .clicked()
-            {
-                app.gui.windows.show_cat_settings_window = true;
-            }
-        });
+        // Stan PTT: wyłącznie pochodna telemetrii i stanu TxArbiter — nigdy optymistyczny.
+        // Sygnalizacja jest tekstowa (nie tylko kolorystyczna), zgodnie z wymaganiami dostępności.
+        // Stoi za przyciskami: długość opisu nie może ich przesuwać pod kursorem.
+        let receiving = format!("{} · RX", tr(key::TX_STATE_RECEIVE, lang));
+        app.tx_state_indicator(ui, &receiving, crate::gui::theme::TEXT_BODY);
     });
+    let corner = egui::Rect::from_min_max(
+        egui::pos2(
+            ui.max_rect().right() - SETTINGS_BUTTON_WIDTH,
+            row.response.rect.top(),
+        ),
+        egui::pos2(ui.max_rect().right(), row.response.rect.top() + header.y),
+    );
+    let place = egui::UiBuilder::new()
+        .max_rect(corner)
+        .layout(egui::Layout::right_to_left(egui::Align::Center));
+    let mut place = ui.new_child(place);
+    if a11y::named(place.button("⚙"), tr(key::CAT_SETTINGS_TOOLTIP, lang))
+        .on_hover_text(tr(key::CAT_SETTINGS_TOOLTIP, lang))
+        .clicked()
+    {
+        app.gui.windows.show_cat_settings_window = true;
+    }
 
     ui.separator();
 
