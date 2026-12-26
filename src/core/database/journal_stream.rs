@@ -14,6 +14,7 @@ use super::schema::{ORDER_CHRONO_ASC, ORDER_CHRONO_DESC, QSO_SQL, qso_from_row};
 use crate::core::adif::{AdifEngine, ExportHeader};
 use crate::core::contest_spot::{ContestScope, ContestSnapshot};
 use crate::core::csv_export::{CsvColumn, CsvDelimiter, csv_header_line, csv_row_line};
+use crate::core::own_station::fill_own_call;
 use crate::core::qso::QsoRecord;
 use rusqlite::{Result, params};
 use std::collections::HashMap;
@@ -307,9 +308,11 @@ impl LogDatabase {
                 AdifEngine::write_adx_header(&mut writer, header.adx_pga, header.adx_qsl_manager)?;
             }
         }
+        let call = self.journal_own_call(journal_id)?;
         let mut count = 0usize;
         let mut failure = None;
         self.for_each_qso_for_journal(journal_id, false, |mut qso| {
+            fill_own_call(&mut qso, call.as_deref());
             if let Some(fields) = qso.id.and_then(|id| extras.remove(&id)) {
                 qso.extra_fields = fields;
             }
@@ -382,9 +385,14 @@ impl LogDatabase {
             None => HashMap::new(),
         };
         AdifEngine::write_adif_header(&mut writer, header.adif_pga, header.adif_qsl_manager)?;
+        let mut calls = JournalCalls::default();
         let mut count = 0usize;
         let mut failure = None;
         self.for_each_filtered_qso(filter, |mut qso| {
+            if let Err(e) = calls.fill(self, &mut qso) {
+                failure = Some(e.into());
+                return ControlFlow::Break(());
+            }
             if let Some(fields) = qso.id.and_then(|id| extras.remove(&id)) {
                 qso.extra_fields = fields;
             }
@@ -394,17 +402,34 @@ impl LogDatabase {
                     ControlFlow::Continue(())
                 }
                 Err(e) => {
-                    failure = Some(e);
+                    failure = Some(ExportStreamError::from(e));
                     ControlFlow::Break(())
                 }
             }
         })?;
         drop(snapshot);
         if let Some(e) = failure {
-            return Err(e.into());
+            return Err(e);
         }
         writer.flush()?;
         Ok(count)
+    }
+}
+
+/// Znaki dzienników, z których pochodzą QSO; każdy dziennik jest pytany raz.
+#[derive(Default)]
+pub(crate) struct JournalCalls(HashMap<String, Option<String>>);
+
+impl JournalCalls {
+    pub(crate) fn fill(&mut self, db: &LogDatabase, qso: &mut QsoRecord) -> Result<()> {
+        let journal = qso.journal_id.as_deref().unwrap_or("DEFAULT");
+        if !self.0.contains_key(journal) {
+            let call = db.journal_own_call(journal)?;
+            self.0.insert(journal.to_string(), call);
+        }
+        let call = self.0.get(journal).and_then(Option::as_deref);
+        fill_own_call(qso, call);
+        Ok(())
     }
 }
 
@@ -468,7 +493,7 @@ mod tests {
             let mut adif = Vec::new();
             let count = db.export_journal_adif(journal, &mut adif).unwrap();
             assert_eq!(count, rows.len());
-            let expected = crate::core::adif::export_adif(&rows, "SPLogbook", "N0CALL");
+            let expected = crate::core::adif::export_adif(&rows);
             assert_eq!(String::from_utf8(adif).unwrap(), expected, "ADI {journal}");
 
             let mut adx = Vec::new();

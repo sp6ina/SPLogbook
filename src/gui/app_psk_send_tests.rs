@@ -361,7 +361,7 @@ fn v160_3a_a_rest_qso_is_not_reported() {
 fn v160_3a_an_imported_qso_is_not_reported() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = sending_app(dir.path());
-    let adif = crate::core::adif::export_adif(&[fresh_qso("DL8TST")], "test", "SP6INA");
+    let adif = crate::core::adif::export_adif(&[fresh_qso("DL8TST")]);
     app.import_adif_content(&adif, "test.adi");
     settle(&mut app);
     assert_eq!(all_calls(&app), ["DL8TST"]);

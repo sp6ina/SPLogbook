@@ -43,7 +43,7 @@ fn adif_import_without_usable_freq_keeps_it_unknown() {
             ("40m", None),
             "{freq}"
         );
-        assert!(!export_adif(&qsos, "SPLogbook", "SP6INA").contains("<FREQ:"));
+        assert!(!export_adif(&qsos).contains("<FREQ:"));
         assert_ne!(cabrillo_frequency(&qsos[0]).unwrap(), "14025");
     }
     let known = parse_adif(&adif_record("<FREQ:5>7.030"));
@@ -126,7 +126,7 @@ fn imported_qso_without_freq_keeps_its_band_in_the_log() {
         .unwrap()
         .expect("stored");
     assert_eq!((stored.band.as_str(), stored.freq), ("40m", None));
-    let adif = export_adif(std::slice::from_ref(&stored), "SPLogbook", "SP6INA");
+    let adif = export_adif(std::slice::from_ref(&stored));
     assert!(
         adif.contains("<BAND:3>40m") && !adif.contains("<FREQ:"),
         "{adif}"

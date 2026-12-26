@@ -3,7 +3,7 @@
 
 use super::LogDatabase;
 use crate::core::i18n::{Msg, key};
-use rusqlite::{Result, params};
+use rusqlite::{OptionalExtension, Result, params};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug)]
@@ -147,6 +147,17 @@ impl LogDatabase {
     /// Pobiera dziennik o podanym identyfikatorze.
     pub fn get_journal(&self, id: &str) -> Result<Option<Journal>> {
         Ok(self.get_all_journals()?.into_iter().find(|j| j.id == id))
+    }
+
+    /// Znak stacji dziennika; `None`, gdy dziennik go nie ma. Taki znak mają w pliku i w wysyłce
+    /// QSO zapisane bez własnego.
+    pub fn journal_own_call(&self, id: &str) -> Result<Option<String>> {
+        let call: Option<String> = self
+            .conn
+            .prepare_cached("SELECT station_callsign FROM journals WHERE id = ?1")?
+            .query_row([id], |row| row.get(0))
+            .optional()?;
+        Ok(call.and_then(|call| crate::core::own_station::own_call(&call)))
     }
 
     /// Usuwa profil dziennika.

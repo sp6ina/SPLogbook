@@ -503,18 +503,6 @@ impl SpLogApp {
         (!call.is_empty()).then_some(call)
     }
 
-    /// Wpisuje operatora przy stacji do nowego QSO, jeśli QSO nie ma własnego.
-    pub(crate) fn stamp_operator(&self, qso: &mut crate::core::qso::QsoRecord) {
-        if qso
-            .operator
-            .as_deref()
-            .is_none_or(|op| op.trim().is_empty())
-            && let Some(call) = self.operator_on_duty()
-        {
-            qso.operator = Some(call.to_string());
-        }
-    }
-
     /// Podgląd polecenia pod polem znaku. Leży nad układem, więc nie przesuwa pól wpisu.
     /// Region `Polite` jest rysowany w każdej klatce, a jego treść zmienia się tylko z wpisem.
     pub(crate) fn render_entry_preview(&mut self, ui: &egui::Ui, field: &egui::Response) {

@@ -5232,7 +5232,7 @@ fn s4_adif_fields_and_unknown_fields_survive_import_storage_and_export() {
         "the plain journal load does not read qso_extra"
     );
 
-    let exported = crate::core::adif::export_adif(&all, "SPLogbook", "SP6INA");
+    let exported = crate::core::adif::export_adif(&all);
     assert!(!exported.contains("Author:"));
     for pair in ["<SIG:4>WWFF<SIG_INFO:9>SPFF-0001", "<MY_SIG:4>SOTA"] {
         assert!(exported.contains(pair), "{pair}: {exported}");

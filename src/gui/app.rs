@@ -340,6 +340,7 @@ impl SpLogApp {
             );
 
         app.apply_upload_settings();
+        app.publish_station();
 
         // O10 („okno najpierw”): dziennik, SCP i dyplomy ładuje worker `log-load` w tle;
         // `build` niczego z nich nie czyta, więc pierwsza klatka nie czeka na dziennik.
@@ -721,6 +722,8 @@ pub mod app_shortcuts;
 mod app_solar;
 #[path = "app_spot_alerts.rs"]
 mod app_spot_alerts;
+#[path = "app_station.rs"]
+mod app_station;
 pub(crate) use app_spot_alerts::record_mark;
 #[path = "app_wsjtx.rs"]
 pub(crate) mod app_wsjtx;

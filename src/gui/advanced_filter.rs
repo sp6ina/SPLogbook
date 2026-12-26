@@ -392,7 +392,7 @@ mod tests {
             let qsos = handle
                 .read_blocking(move |db| db.search_qsos_for_export(&f))
                 .expect("filtered");
-            crate::core::adif::export_adif(&qsos, "SPLogbook", "SP6INA")
+            crate::core::adif::export_adif(&qsos)
         };
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("filtered.adi");

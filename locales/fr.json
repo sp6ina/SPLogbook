@@ -3145,6 +3145,8 @@
   "queue.statusbar_hint": "Points de la file d'envoi qui attendent votre décision. Cliquez pour les voir.",
   "queue.lotw_collect": "Regrouper en un lot pendant (min) :",
   "queue.reason_https": "L'adresse du serveur commence par http:// et n'est pas dans le réseau local : la clé API partirait en clair. Utilisez https://.",
+  "queue.reason_other_call": "Le QSO a été fait sous {own}, mais le journal appartient à {journal}. TQSL a besoin d'un emplacement de station distinct pour {own}. Réponse : {answer}",
+  "import.without_own_call": "{count} sans indicatif propre (STATION_CALLSIGN)",
   "confirm.fetch_new": "Récupérer les nouvelles",
   "confirm.fetch_all": "Tout récupérer à nouveau",
   "confirm.fetch_all_hint": "Télécharge tout le rapport. Utile s'il manque quelque chose. Aucun QSO ne sera doublé.",

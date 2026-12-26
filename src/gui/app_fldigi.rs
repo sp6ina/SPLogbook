@@ -90,9 +90,8 @@ impl SpLogApp {
         qso.journal_id = Some(self.active_journal.id.clone());
         // Zawody RTTY i PSK: QSO z FLDigi należą do trwającej sesji, jak te z WSJT-X.
         let uses_serial = qso.contest_id.is_none() && self.tag_contest_qso(&mut qso);
-        self.stamp_operator(&mut qso);
         let call = qso.callsign.clone();
-        match self.services.ingestor.ingest(qso, QsoOrigin::Fldigi) {
+        match self.ingest_qso(qso, QsoOrigin::Fldigi) {
             Ok(outcome) => {
                 if uses_serial {
                     self.contest.stx += 1;

@@ -7,7 +7,8 @@
 //! reguły opisuje `docs/CLOUD_SERVICES_CONTRACT.md`. Odpowiedź, której nie znamy, jest wynikiem
 //! nieznanym, nigdy sukcesem.
 
-use crate::core::upload_outcome::SendOutcome;
+use crate::core::database::upload_queue::OtherCall;
+use crate::core::upload_outcome::{SendOutcome, other_call_reason};
 
 /// Odpowiedź serwisu. Brak treści oznacza, że nie dało się jej przeczytać do końca.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -428,10 +429,24 @@ pub fn eqsl(reply: &Reply, records: usize) -> SendOutcome {
 
 /// TQSL: tylko kod 0 to sukces. Błędy certyfikatu, lokalizacji i odmowa LoTW dotyczą całej
 /// konfiguracji, więc wstrzymują serwis; kod 9 nie mówi, które QSO pominięto.
+///
+/// Paczka zrobiona innym znakiem niż znak dziennika (`other`) nie pasuje do wybranej lokalizacji
+/// stacji, więc odmowa dotyczy tylko jej: QSO czekają na decyzję, a reszta kolejki idzie dalej.
 #[must_use]
-pub fn lotw(run: &crate::cloud::lotw::TqslRun) -> SendOutcome {
+pub fn lotw(run: &crate::cloud::lotw::TqslRun, other: Option<&OtherCall>) -> SendOutcome {
     use crate::cloud::lotw::TqslStatus;
     let reason = say(200, &run.describe());
+    if let Some(other) = other
+        && matches!(
+            run.status,
+            TqslStatus::NoQsosProcessed
+                | TqslStatus::RejectedByLotw
+                | TqslStatus::TqslError
+                | TqslStatus::TqslLibError
+        )
+    {
+        return SendOutcome::Rejected(other_call_reason(&other.own, &other.journal, &reason));
+    }
     match run.status {
         TqslStatus::Success => SendOutcome::Accepted,
         TqslStatus::NoQsosProcessed => SendOutcome::Rejected(reason),

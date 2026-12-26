@@ -3145,6 +3145,8 @@
   "queue.statusbar_hint": "Vorgänge in der Warteschlange, die auf Ihre Entscheidung warten. Zum Anzeigen klicken.",
   "queue.lotw_collect": "In einem Paket sammeln für (Min.):",
   "queue.reason_https": "Die Serveradresse beginnt mit http:// und liegt nicht im lokalen Netz: Der API-Schlüssel würde unverschlüsselt gesendet. Bitte https:// verwenden.",
+  "queue.reason_other_call": "Das QSO wurde mit {own} gefahren, das Logbuch gehört zu {journal}. TQSL braucht einen eigenen Stationsstandort für {own}. Antwort: {answer}",
+  "import.without_own_call": "{count} ohne eigenes Rufzeichen (STATION_CALLSIGN)",
   "confirm.fetch_new": "Neue Bestätigungen holen",
   "confirm.fetch_all": "Alles neu holen",
   "confirm.fetch_all_hint": "Lädt den ganzen Bericht. Hilfreich, wenn etwas fehlt. Kein QSO wird verdoppelt.",

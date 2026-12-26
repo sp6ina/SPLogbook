@@ -373,7 +373,7 @@ fn with_dates() -> QsoRecord {
 
 #[test]
 fn export_emits_both_sent_dates_with_canonical_tags() {
-    let adif = export_adif(&[with_dates()], "SPLogbook", "TSTSTN");
+    let adif = export_adif(&[with_dates()]);
     assert!(adif.contains("<LOTW_QSLSDATE:8>20261117"), "{adif}");
     assert!(adif.contains("<EQSL_QSLSDATE:8>20261118"), "{adif}");
     assert!(adif.contains("<LOTW_QSL_SENT:1>Y"), "{adif}");
@@ -385,7 +385,7 @@ fn export_omits_the_date_when_the_status_makes_it_invalid() {
     let mut qso = with_dates();
     qso.lotw_qsl_sent = "N".to_string();
     qso.eqsl_qsl_sent = "R".to_string();
-    let adif = export_adif(&[qso], "SPLogbook", "TSTSTN");
+    let adif = export_adif(&[qso]);
     assert!(!adif.contains("LOTW_QSLSDATE"), "{adif}");
     assert!(!adif.contains("EQSL_QSLSDATE"), "{adif}");
 }
@@ -395,7 +395,7 @@ fn export_keeps_the_date_for_the_queued_and_ignored_statuses() {
     for status in ["Q", "I", "Y", "q", "i", "y"] {
         let mut qso = with_dates();
         qso.lotw_qsl_sent = status.to_string();
-        let adif = export_adif(&[qso], "SPLogbook", "TSTSTN");
+        let adif = export_adif(&[qso]);
         assert!(
             adif.contains("<LOTW_QSLSDATE:8>20261117"),
             "status {status} is valid per ADIF: {adif}"
@@ -427,12 +427,12 @@ fn missing_sent_date_imports_as_none_and_is_never_invented() {
 #[test]
 fn export_import_export_is_a_fixed_point_for_sent_dates() {
     let original = with_dates();
-    let first = export_adif(std::slice::from_ref(&original), "SPLogbook", "TSTSTN");
+    let first = export_adif(std::slice::from_ref(&original));
     let parsed = parse_adif(&first);
     assert_eq!(parsed.len(), 1);
     assert_eq!(parsed[0].lotw_qslsdate, original.lotw_qslsdate);
     assert_eq!(parsed[0].eqsl_qslsdate, original.eqsl_qslsdate);
-    let second = export_adif(&parsed, "SPLogbook", "TSTSTN");
+    let second = export_adif(&parsed);
     assert_eq!(first, second, "round-trip musi być punktem stałym");
 }
 
@@ -442,7 +442,7 @@ fn imported_date_with_separators_is_normalised_on_export() {
                 <LOTW_QSL_SENT:1>Y<LOTW_QSLSDATE:10>2026-11-17<EOR>";
     let parsed = parse_adif(adif);
     assert_eq!(parsed[0].lotw_qslsdate.as_deref(), Some("2026-11-17"));
-    let exported = export_adif(&parsed, "SPLogbook", "TSTSTN");
+    let exported = export_adif(&parsed);
     assert!(exported.contains("<LOTW_QSLSDATE:8>20261117"), "{exported}");
 }
 
@@ -451,7 +451,7 @@ fn an_unusable_sent_date_is_omitted_instead_of_being_invented() {
     for invalid in ["2026", "2026-1-1", "202611", "", "20261301x", "not-a-date"] {
         let mut qso = with_dates();
         qso.lotw_qslsdate = Some(invalid.to_string());
-        let adif = export_adif(&[qso], "SPLogbook", "TSTSTN");
+        let adif = export_adif(&[qso]);
         assert!(
             !adif.contains("LOTW_QSLSDATE"),
             "unusable date `{invalid}` must not be emitted: {adif}"

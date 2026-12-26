@@ -3145,6 +3145,8 @@
   "queue.statusbar_hint": "Asuntos de la cola de envío que esperan su decisión. Haga clic para verlos.",
   "queue.lotw_collect": "Reunir en un paquete durante (min):",
   "queue.reason_https": "La dirección del servidor empieza por http:// y no está en la red local: la clave API iría sin cifrar. Use https://.",
+  "queue.reason_other_call": "El QSO se hizo como {own}, pero el diario es de {journal}. TQSL necesita una ubicación de estación propia para {own}. Respuesta: {answer}",
+  "import.without_own_call": "{count} sin indicativo propio (STATION_CALLSIGN)",
   "confirm.fetch_new": "Obtener las nuevas",
   "confirm.fetch_all": "Obtener todo de nuevo",
   "confirm.fetch_all_hint": "Descarga el informe completo. Útil si falta algo. Ningún QSO se duplicará.",

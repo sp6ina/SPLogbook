@@ -88,7 +88,6 @@ impl SpLogApp {
             Some(self.entry.qsl_manager.clone())
         };
         qso.qsl_manager.clone_from(&qso.qsl_via);
-        self.stamp_operator(&mut qso);
         qso
     }
 
@@ -184,7 +183,7 @@ impl SpLogApp {
         } else {
             QsoOrigin::Form
         };
-        let outcome = match self.services.ingestor.ingest(qso, origin) {
+        let outcome = match self.ingest_qso(qso, origin) {
             Ok(outcome) => outcome,
             Err(e) => {
                 let lang = self.gui.appearance.language;
@@ -341,9 +340,8 @@ impl SpLogApp {
         qso.journal_id = Some(self.active_journal.id.clone());
         // Zawody cyfrowe (np. FT8 Roundup): QSO z WSJT-X należą do trwającej sesji.
         let uses_serial = qso.contest_id.is_none() && self.tag_contest_qso(&mut qso);
-        self.stamp_operator(&mut qso);
 
-        match self.services.ingestor.ingest(qso, QsoOrigin::WsjtX) {
+        match self.ingest_qso(qso, QsoOrigin::WsjtX) {
             Ok(outcome) => {
                 if uses_serial {
                     self.contest.stx += 1;
@@ -376,9 +374,8 @@ impl SpLogApp {
     /// Przetwarza i loguje QSO odebrane z JS8Call (PIPE-4B.3).
     pub fn handle_js8call_qso(&mut self, mut qso: QsoRecord) {
         qso.journal_id = Some(self.active_journal.id.clone());
-        self.stamp_operator(&mut qso);
 
-        match self.services.ingestor.ingest(qso, QsoOrigin::Js8Call) {
+        match self.ingest_qso(qso, QsoOrigin::Js8Call) {
             Ok(outcome) => {
                 self.apply_post_effects(&outcome);
                 if let Some(ref issue) = outcome.advisory_issue {

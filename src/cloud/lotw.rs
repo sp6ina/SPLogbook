@@ -328,9 +328,10 @@ pub async fn send(
     tqsl_path: &str,
     station_location: &str,
     adif: &str,
+    other: Option<&crate::core::database::upload_queue::OtherCall>,
 ) -> crate::core::upload_outcome::SendOutcome {
     match run_tqsl_async(tqsl_path, station_location, adif).await {
-        Ok(run) => crate::cloud::classify::lotw(&run),
+        Ok(run) => crate::cloud::classify::lotw(&run, other),
         Err(error) => crate::core::upload_outcome::SendOutcome::Suspend(error.to_string()),
     }
 }

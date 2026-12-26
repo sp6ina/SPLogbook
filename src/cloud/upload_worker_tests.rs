@@ -585,6 +585,53 @@ async fn v160_4b_lotw_goes_through_tqsl_in_one_batch() {
     assert_eq!(marked(&db, UploadTarget::Lotw, &ids), 0);
 }
 
+/// QSO LoTW zrobione jako `/P` w dzienniku `SP6INA`: TQSL odmawia tylko tej paczki, pozostałe
+/// wychodzą, a powód nazywa oba znaki.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v160_5b_another_own_call_does_not_stop_the_rest_of_lotw() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (tqsl, received) = (dir.path().join("tqsl"), dir.path().join("received"));
+    std::fs::write(
+        &tqsl,
+        format!(
+            "#!/bin/sh\nfor last; do :; done\ngrep -q STATION_CALLSIGN \"$last\" && exit 4\n\
+             cat \"$last\" >> '{}'\n",
+            received.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&tqsl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut access = credentials("http://127.0.0.1:1");
+    access.lotw_tqsl_path = tqsl.display().to_string();
+    let (db, ids) = log_with(UploadTarget::Lotw);
+    let portable = ids[0];
+    on_db(&db, move |db| {
+        let mut home = db.get_journal("DEFAULT").unwrap().unwrap();
+        home.station_callsign = "SP6INA".into();
+        db.update_journal(&home).unwrap();
+        let mut qso = db.get_qso_by_id(portable).unwrap().unwrap();
+        qso.station_callsign = Some("SP6INA/P".into());
+        db.update_qso(portable, &qso).unwrap();
+    });
+    let endpoints = Endpoints::fake("http://127.0.0.1:1");
+    let (hub, _events) = UploadHub::with_endpoints(db.clone(), access, endpoints);
+    hub.start();
+    drain(&hub, &db, UploadTarget::Lotw).await;
+    assert_eq!(
+        calls(&std::fs::read_to_string(&received).unwrap()),
+        CALLS[1..]
+    );
+    let left = queue(&db, UploadTarget::Lotw);
+    assert_eq!((left.rejected, left.total()), (1, 1), "{left:?}");
+    assert_eq!(left.suspended, None);
+    let reason = left.last_reason.unwrap();
+    let (own, journal, answer) = crate::core::upload_outcome::read_other_call(&reason).unwrap();
+    assert_eq!((own, journal), ("SP6INA/P", "SP6INA"));
+    assert!(answer.contains("TQSL"), "{answer}");
+}
+
 /// Adresy serwisów są stałe; atrapa zastępuje je tylko w testach.
 #[test]
 fn v160_4b_service_addresses_are_the_official_ones() {

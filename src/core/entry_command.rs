@@ -303,7 +303,7 @@ fn read_with_argument(word: &str, argument: &str) -> Entry {
 }
 
 /// Znak podany jako argument: litery, cyfry i `/`, z co najmniej jedną literą i cyfrą.
-fn is_station_call(text: &str) -> bool {
+pub(crate) fn is_station_call(text: &str) -> bool {
     (3..=20).contains(&text.len())
         && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'/')
         && text.bytes().any(|b| b.is_ascii_digit())

@@ -6,6 +6,7 @@
 //! Program odbiera stan, dekody i zalogowane QSO, a odsyła polecenia Reply (odpowiedź na
 //! CQ jak dwuklik w oknie Band Activity) i HighlightCallsign (kolorowanie znaków).
 
+use crate::core::own_station::own_call;
 use crate::core::qso::QsoRecord;
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
@@ -497,8 +498,8 @@ fn read_qso_logged(rdr: &mut Cursor<&[u8]>) -> Option<QsoRecord> {
     let name = read_utf8_string(rdr);
     // Pola 11..17 specyfikacji (opcjonalne w krótszych ramkach starszych wersji)
     let dt_on = read_qdatetime(rdr);
-    let _operator_call = read_utf8_string(rdr);
-    let _my_call = read_utf8_string(rdr);
+    let operator_call = read_utf8_string(rdr);
+    let my_call = read_utf8_string(rdr);
     let my_grid = read_utf8_string(rdr);
     let exch_sent = read_utf8_string(rdr);
     let exch_rcvd = read_utf8_string(rdr);
@@ -516,6 +517,9 @@ fn read_qso_logged(rdr: &mut Cursor<&[u8]>) -> Option<QsoRecord> {
     qso.gridsquare = non_empty(Some(dx_grid));
     qso.name = non_empty(name);
     qso.comment = non_empty(comments);
+    // WSJT-X wie, jakim znakiem nadawał.
+    qso.operator = operator_call.and_then(|call| own_call(&call));
+    qso.station_callsign = my_call.and_then(|call| own_call(&call));
     qso.my_gridsquare = non_empty(my_grid);
     qso.stx_string = non_empty(exch_sent);
     qso.srx_string = non_empty(exch_rcvd);

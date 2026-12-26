@@ -11,6 +11,8 @@ pub struct ChromeState {
     pub status_message: Option<String>,
     /// Kolejka powiadomień z ważnością (zastępuje pojedynczy slot).
     pub toasts: ToastQueue,
+    /// W tej klatce operator pisze w polu z danymi stacji.
+    pub typing_station: bool,
     pub show_welcome_wizard: bool,
     pub wizard_tab: u8,
     /// Pasek o brakujących plikach krajów ukryty do końca sesji.

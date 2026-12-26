@@ -13,6 +13,22 @@ pub const REASON_INTERRUPTED: &str = "@interrupted";
 pub const REASON_OLD_QUEUE: &str = "@old_queue";
 pub const REASON_RESTORED: &str = "@restored";
 pub const REASON_HTTPS: &str = "@https";
+/// QSO LoTW zrobione innym znakiem niż znak dziennika: po nim oba znaki i odpowiedź TQSL.
+const REASON_OTHER_CALL: &str = "@other_call ";
+
+/// Powód odmowy TQSL dla paczki zrobionej znakiem `own` w dzienniku znaku `journal`.
+#[must_use]
+pub fn other_call_reason(own: &str, journal: &str, answer: &str) -> String {
+    format!("{REASON_OTHER_CALL}{own} {journal} {answer}")
+}
+
+/// Rozkłada [`other_call_reason`] na znak QSO, znak dziennika i odpowiedź TQSL.
+#[must_use]
+pub fn read_other_call(reason: &str) -> Option<(&str, &str, &str)> {
+    let (own, rest) = reason.strip_prefix(REASON_OTHER_CALL)?.split_once(' ')?;
+    let (journal, answer) = rest.split_once(' ')?;
+    Some((own, journal, answer))
+}
 
 /// Czy serwis zastępuje swój wpis nową treścią QSO. W pozostałych zmianę po wysłaniu trzeba
 /// poprawić ręcznie, więc program tylko o niej mówi.

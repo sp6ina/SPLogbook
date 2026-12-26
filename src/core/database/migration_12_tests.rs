@@ -869,7 +869,7 @@ fn v150_m12_tx_id_is_optional_in_json_adif_and_validated() {
     q.tx_id = Some(1);
     assert!(serde_json::to_string(&q).unwrap().contains("\"tx_id\":1"));
 
-    let adif = crate::core::adif::export_adif(&[q.clone()], "SPLogbook", "SP6INA");
+    let adif = crate::core::adif::export_adif(&[q.clone()]);
     assert!(adif.contains("<APP_SPLOGBOOK_TX_ID:1>1"), "{adif}");
     let parsed = crate::core::adif::parse_adif(&adif);
     assert_eq!(parsed[0].tx_id, Some(1));

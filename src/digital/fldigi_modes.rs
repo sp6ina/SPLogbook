@@ -243,7 +243,7 @@ mod tests {
             qso.submode.clone_from(&submode);
             qso.qso_date = "20260102".into();
             qso.time_on = "1015".into();
-            let adif = crate::core::adif::export_adif(&[qso], "", "");
+            let adif = crate::core::adif::export_adif(&[qso]);
             let back = AdifEngine::parse_reader(std::io::Cursor::new(adif.as_bytes()));
             assert_eq!(
                 (&back[0].mode, &back[0].submode),

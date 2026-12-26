@@ -59,14 +59,16 @@ pub fn render_station_ledger_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                     .id(egui::Id::new("station_settings_input"))
                     .desired_width(80.0),
             );
+            app.note_station_field(&call_resp);
             if call_resp.changed() {
                 app.config.station.callsign = app.config.station.callsign.to_uppercase();
             }
 
             ui.label(format!("{}:", tr(key::STATION_OPERATOR, lang)));
-            ui.add(
+            let operator = ui.add(
                 egui::TextEdit::singleline(&mut app.config.station.operator).desired_width(120.0),
             );
+            app.note_station_field(&operator);
 
             ui.label(format!("{}:", tr(key::GEO_LOCATOR, lang)));
             let loc_resp = ui.add(

@@ -247,7 +247,7 @@ const fn spacing(target: UploadTarget) -> Duration {
 /// Treść do wysłania: powstaje z bieżącego stanu dziennika.
 #[must_use]
 pub fn payload(qsos: &[crate::core::qso::QsoRecord]) -> String {
-    crate::core::adif::export_adif(qsos, "SPLogbook", "")
+    crate::core::adif::export_adif(qsos)
 }
 
 /// Wysyła jedną paczkę jednym żądaniem i klasyfikuje odpowiedź.
@@ -261,7 +261,13 @@ pub async fn send(
     let c = credentials;
     let outcome = match attempt.target {
         UploadTarget::Lotw => {
-            crate::cloud::lotw::send(&c.lotw_tqsl_path, &c.lotw_station_location, adif).await
+            crate::cloud::lotw::send(
+                &c.lotw_tqsl_path,
+                &c.lotw_station_location,
+                adif,
+                attempt.other_call.as_ref(),
+            )
+            .await
         }
         UploadTarget::Eqsl => {
             let client = crate::cloud::eqsl::EqslClient::new(&c.eqsl_username, &c.eqsl_password);

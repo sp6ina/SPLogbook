@@ -27,6 +27,7 @@
 
 use super::LogDatabase;
 use super::upload_checkpoint::CheckpointError;
+use crate::core::own_station::fill_own_call;
 use crate::core::qso::QsoRecord;
 use crate::core::upload_checkpoint::{BatchState, ErrorClass, OutcomeSnapshot, PlanState};
 use crate::core::upload_outcome::{
@@ -173,6 +174,15 @@ pub struct UploadAttempt {
     pub again: bool,
     /// Treść do wysłania; jej skrót jest w punkcie kontrolnym.
     pub payload: String,
+    /// LoTW: paczkę zrobiono innym znakiem niż znak dziennika (np. `/P`).
+    pub other_call: Option<OtherCall>,
+}
+
+/// Własny znak paczki LoTW różny od znaku dziennika.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtherCall {
+    pub own: String,
+    pub journal: String,
 }
 
 impl UploadAttempt {
@@ -422,22 +432,33 @@ impl LogDatabase {
         loop {
             let first = tx
                 .prepare_cached(&format!(
-                    "SELECT upload_queue.last_error, r.journal_id \
+                    "SELECT upload_queue.last_error, r.journal_id, r.station_callsign \
                      FROM upload_queue NOT INDEXED \
                      JOIN qso_records r ON r.id = upload_queue.qso_id \
                      WHERE upload_queue.service = ?1 AND {AT} <= ?2 \
                      AND r.journal_id IS NOT NULL ORDER BY upload_queue.id LIMIT 1"
                 ))?
                 .query_row(params![target.as_str(), unix(now)], |row| {
-                    Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?))
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
                 })
                 .optional()?;
-            let Some((first, journal)) = first else {
+            let Some((first, journal, own)) = first else {
                 tx.commit()?;
                 return Ok(None);
             };
             let first = Note::read(first.as_deref());
             let limit = first.batch.unwrap_or(most).clamp(1, most.max(1));
+            let journal_call = self.journal_own_call(&journal)?;
+            // TQSL podpisuje plik jednym certyfikatem, więc paczka LoTW ma jeden własny znak.
+            let own = (target == UploadTarget::Lotw).then(|| {
+                let own = own.unwrap_or_default().trim().to_ascii_uppercase();
+                let journal_call = journal_call.clone().unwrap_or_default();
+                if own.is_empty() { journal_call } else { own }
+            });
             let ids: Vec<i64> = tx
                 .prepare_cached(&format!(
                     "SELECT upload_queue.qso_id \
@@ -445,7 +466,9 @@ impl LogDatabase {
                      JOIN qso_records r ON r.id = upload_queue.qso_id \
                      WHERE upload_queue.service = ?1 AND ({AT} <= ?2 OR {STATE} = 'collecting') \
                      AND r.journal_id = ?3 AND {} IS ?4 \
-                     AND COALESCE({}, 0) = ?5 ORDER BY upload_queue.id LIMIT ?6",
+                     AND COALESCE({}, 0) = ?5 AND (?7 IS NULL OR COALESCE( \
+                     NULLIF(UPPER(TRIM(r.station_callsign)), ''), ?8, '') = ?7) \
+                     ORDER BY upload_queue.id LIMIT ?6",
                     note_field("batch"),
                     note_field("again"),
                 ))?
@@ -456,7 +479,9 @@ impl LogDatabase {
                         journal,
                         first.batch.map(|n| n as i64),
                         first.again,
-                        limit as i64
+                        limit as i64,
+                        own,
+                        journal_call
                     ],
                     |row| row.get(0),
                 )?
@@ -477,9 +502,32 @@ impl LogDatabase {
             if qsos.is_empty() {
                 continue;
             }
-            // TQSL bierze znak z lokalizacji stacji, a niezgodny z nią zatrzymałby całą paczkę.
-            if target != UploadTarget::Lotw {
-                self.fill_own_call(&journal, &mut qsos)?;
+            let other_call = match (own, &journal_call) {
+                (Some(own), Some(call)) if own != *call => Some(OtherCall {
+                    own,
+                    journal: call.clone(),
+                }),
+                _ => None,
+            };
+            if target == UploadTarget::Lotw {
+                // TQSL bierze znak z lokalizacji stacji, a pole niezgodne z nią zatrzymałoby całą
+                // paczkę. Bez `STATION_CALLSIGN` za znak stacji uznaje `OPERATOR` (pomoc TQSL
+                // 2.8.7), więc wtedy znika także on.
+                let same = |qso: &QsoRecord| {
+                    let own = qso.station_callsign.as_deref().unwrap_or_default().trim();
+                    own.is_empty()
+                        || journal_call
+                            .as_ref()
+                            .is_some_and(|call| own.eq_ignore_ascii_case(call))
+                };
+                for qso in qsos.iter_mut().filter(|qso| same(qso)) {
+                    qso.station_callsign = None;
+                    qso.operator = None;
+                }
+            } else {
+                for qso in &mut qsos {
+                    fill_own_call(qso, journal_call.as_deref());
+                }
             }
             let payload = payload(&qsos);
             let attempt = UploadAttempt {
@@ -489,29 +537,12 @@ impl LogDatabase {
                 qsos,
                 again: first.again,
                 payload,
+                other_call,
             };
             self.open_attempt(&attempt, journal_id, now)?;
             tx.commit()?;
             return Ok(Some(attempt));
         }
-    }
-
-    /// QSO bez własnego znaku idzie ze znakiem swojego dziennika; w bazie nic się nie zmienia.
-    fn fill_own_call(&self, journal: &str, qsos: &mut [QsoRecord]) -> rusqlite::Result<()> {
-        let call: String = self
-            .conn
-            .prepare_cached("SELECT COALESCE(station_callsign, '') FROM journals WHERE id = ?1")?
-            .query_row([journal], |row| row.get(0))
-            .optional()?
-            .unwrap_or_default();
-        let call = call.trim().to_uppercase();
-        for qso in qsos {
-            let own = qso.station_callsign.as_deref().unwrap_or_default();
-            if own.trim().is_empty() && !call.is_empty() {
-                qso.station_callsign = Some(call.clone());
-            }
-        }
-        Ok(())
     }
 
     fn open_attempt(
@@ -1138,7 +1169,9 @@ impl LogDatabase {
             .prepare("SELECT qso_id FROM qso_extra WHERE field = ?1 AND value = ?2")?
             .query_map([field, ban_status(target)], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        self.for_each_qso_for_journal(journal_id.as_str(), false, |qso| {
+        let call = self.journal_own_call(journal_id.as_str())?;
+        self.for_each_qso_for_journal(journal_id.as_str(), false, |mut qso| {
+            fill_own_call(&mut qso, call.as_deref());
             if let Some(id) = qso.id
                 && !private.contains(&id)
                 && !must_not_send(&qso, target)

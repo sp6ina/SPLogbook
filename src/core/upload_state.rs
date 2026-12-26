@@ -246,7 +246,7 @@ mod tests {
             let field = sent_field(target).status_extra.to_string();
             qso.extra_fields.push((field, "Y".into()));
         }
-        let text = crate::core::adif::export_adif(std::slice::from_ref(&qso), "", "");
+        let text = crate::core::adif::export_adif(std::slice::from_ref(&qso));
         assert_eq!(text.matches("CLUBLOG_QSO_UPLOAD_STATUS").count(), 1);
         let read = crate::core::adif::parse_adif(&text).remove(0);
         for target in UploadTarget::ALL {

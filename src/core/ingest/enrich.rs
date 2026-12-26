@@ -171,7 +171,7 @@ mod country_name_tests {
                 ..QsoRecord::default()
             })
             .collect();
-        let text = crate::core::adif::export_adif(&qsos, "SPLogbook", "QA1AA");
+        let text = crate::core::adif::export_adif(&qsos);
         let back = crate::core::adif::parse_adif(&text);
         assert_eq!(back.len(), qsos.len());
         for (a, b) in qsos.iter().zip(&back) {

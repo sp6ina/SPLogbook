@@ -217,7 +217,7 @@ async fn v160_2c_the_end_of_a_contact_is_saved_only_when_typed() {
     let qso = saved(&desk.app, "SP9END");
     assert_eq!((&*qso.qso_date, &*qso.time_on), ("20261224", "2358"));
     assert_eq!(qso.time_off.as_deref(), Some("0004"));
-    let adif = crate::core::adif::export_adif(std::slice::from_ref(&qso), "SPLogbook", "SP6INA");
+    let adif = crate::core::adif::export_adif(std::slice::from_ref(&qso));
     for field in ["<TIME_OFF:4>0004", "<QSO_DATE_OFF:8>20261225"] {
         assert!(adif.contains(field), "{field}: {adif}");
     }

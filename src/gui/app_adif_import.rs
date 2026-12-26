@@ -182,6 +182,7 @@ impl SpLogApp {
             (report.rejected_invalid, key::IMPORT_REJECTED_VALIDATION),
             (report.skipped_duplicates, key::IMPORT_SKIPPED_DUPLICATES),
             (report.probable_duplicates, key::IMPORT_PROBABLE_DUPLICATES),
+            (report.without_own_call, key::IMPORT_WITHOUT_OWN_CALL),
         ] {
             if count > 0 {
                 details.push(Msg::new(label).arg("count", count).text(lang));

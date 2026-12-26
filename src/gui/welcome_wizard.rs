@@ -226,6 +226,7 @@ fn render_tab_station(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
                     .hint_text(example("SP6INA, W1AW, DL1ABC", lang))
                     .desired_width(260.0),
             );
+            app.note_station_field(&call);
             if call.changed() {
                 app.config.station.callsign = app.config.station.callsign.to_uppercase();
             }
@@ -233,11 +234,12 @@ fn render_tab_station(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
 
             // Operator
             ui.label(egui::RichText::new(format!("{}:", tr(key::STATION_OPERATOR, lang))).strong());
-            ui.add(
+            let operator = ui.add(
                 egui::TextEdit::singleline(&mut app.config.station.operator)
                     .hint_text(tr(key::WIZARD_HINT_OPERATOR, lang))
                     .desired_width(260.0),
             );
+            app.note_station_field(&operator);
             ui.end_row();
 
             // Lokator Maidenhead

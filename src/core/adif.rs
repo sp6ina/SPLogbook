@@ -1459,7 +1459,9 @@ impl ExportHeader {
     }
 }
 
-pub fn export_adif(qsos: &[QsoRecord], _prog: &str, _call: &str) -> String {
+/// QSO jako tekst ADIF. Pola idą takie, jakie są w rekordzie: stare QSO bez własnego znaku
+/// uzupełnia wcześniej wywołujący (`core::own_station::fill_own_call`).
+pub fn export_adif(qsos: &[QsoRecord]) -> String {
     let mut buffer = Vec::new();
     let _ = AdifEngine::export_to_writer(qsos, &mut buffer);
     String::from_utf8_lossy(&buffer).to_string()
@@ -1659,14 +1661,14 @@ mod tests {
     fn test_adif_export_cw_and_pcw() {
         // Zwykły CW → MODE=CW, bez SUBMODE.
         let qso = QsoRecord::new("SP6INA", "20m", "CW");
-        let adif = export_adif(&[qso], "", "");
+        let adif = export_adif(&[qso]);
         assert!(adif.contains("<MODE:2>CW"), "{adif}");
         assert!(!adif.contains("<SUBMODE:"), "{adif}");
 
         // PCW → MODE=CW, SUBMODE=PCW.
         let mut qso = QsoRecord::new("SP6INA", "20m", "CW");
         qso.submode = Some("PCW".to_string());
-        let adif = export_adif(&[qso], "", "");
+        let adif = export_adif(&[qso]);
         assert!(adif.contains("<MODE:2>CW"), "{adif}");
         assert!(adif.contains("<SUBMODE:3>PCW"), "{adif}");
     }
@@ -1678,7 +1680,7 @@ mod tests {
         for &(mode, submode) in cases {
             let mut qso = QsoRecord::new("SP6INA", "20m", mode);
             qso.submode = submode.map(str::to_string);
-            let adif = export_adif(&[qso], "", "");
+            let adif = export_adif(&[qso]);
             let report = parse_adif_with_report(&adif);
             assert_eq!(report.qsos[0].mode, "CW", "mode={mode} submode={submode:?}");
             assert_eq!(
@@ -1698,7 +1700,7 @@ mod tests {
         assert_eq!(report.qsos[0].mode, "FT8");
         assert_eq!(report.qsos[0].submode, None);
 
-        let adif = export_adif(&report.qsos, "", "");
+        let adif = export_adif(&report.qsos);
         assert!(adif.contains("<MODE:3>FT8"), "{adif}");
         assert!(!adif.contains("<SUBMODE:"), "{adif}");
     }
@@ -2058,7 +2060,7 @@ mod tests {
         let mut qso = QsoRecord::new("SP6INA", "20m", "CW");
         qso.name = Some("Łódź".to_string());
         qso.qth = Some("Kraków".to_string());
-        let exported = export_adif(&[qso], "SPLogbook", "SP6INA");
+        let exported = export_adif(&[qso]);
 
         // "Łódź" ma 7 bajtów UTF-8, "Kraków" ma 7 bajtów UTF-8.
         assert!(
@@ -2078,7 +2080,7 @@ mod tests {
         let mut qso = QsoRecord::new("SP6INA", "20m", "CW");
         qso.name = Some("Łódź".to_string());
         qso.qth = Some("Kraków".to_string());
-        let exported = export_adif(&[qso], "SPLogbook", "SP6INA");
+        let exported = export_adif(&[qso]);
 
         let report = parse_adif_with_report(&exported);
         assert_eq!(report.imported, 1);
@@ -2148,7 +2150,7 @@ mod s17f_tests {
         q.my_pota_ref = Some("SP-0001".to_string());
         q.my_sig = Some("WWFF".to_string());
         q.my_sig_info = Some("SPFF-0001".to_string());
-        let text = export_adif(std::slice::from_ref(&q), "SPLogbook", "SP6INA");
+        let text = export_adif(std::slice::from_ref(&q));
         assert_eq!(text.matches("<SIG:").count(), 1, "{text}");
         assert_eq!(text.matches("<MY_SIG:").count(), 1, "{text}");
         assert!(text.contains("<POTA_REF:7>US-0001"), "{text}");
@@ -2169,7 +2171,7 @@ mod s17f_tests {
         one_side.pota_ref = Some("US-0002".to_string());
         one_side.my_sig = Some("WWFF".to_string());
         one_side.my_sig_info = Some("SPFF-0002".to_string());
-        let text = export_adif(&[one_side], "SPLogbook", "SP6INA");
+        let text = export_adif(&[one_side]);
         assert_eq!(text.matches("<MY_SIG:").count(), 1, "{text}");
         assert_eq!(text.matches("<SIG:").count(), 0, "{text}");
         let back = parse_adif(&text);
@@ -2179,10 +2181,10 @@ mod s17f_tests {
 
     /// Eksport dwa razy: drugi, z rekordu po imporcie, musi być taki sam.
     fn stable_export(q: &QsoRecord) -> String {
-        let text = export_adif(std::slice::from_ref(q), "SPLogbook", "SP6INA");
+        let text = export_adif(std::slice::from_ref(q));
         let back = parse_adif(&text);
         assert_eq!(back.len(), 1, "{text}");
-        assert_eq!(export_adif(&back, "SPLogbook", "SP6INA"), text);
+        assert_eq!(export_adif(&back), text);
         text
     }
 
@@ -2276,7 +2278,7 @@ mod s17f_tests {
         let q = &parsed[0];
         assert_eq!(q.qsl_rcvd_date.as_deref(), Some("20260510"));
         assert_eq!(q.eqsl_qslrdate, None);
-        let out = export_adif(std::slice::from_ref(q), "SPLogbook", "SP6INA");
+        let out = export_adif(std::slice::from_ref(q));
         assert!(!out.contains("EQSL_QSLRDATE"), "{out}");
         assert!(out.contains("<QSLRDATE:8>20260510"), "{out}");
     }
@@ -2349,7 +2351,7 @@ mod s17f_tests {
         ] {
             let mut qso = QsoRecord::new("SP6INA", "20m", mode);
             qso.submode = None;
-            let adif = export_adif(std::slice::from_ref(&qso), "SPLogbook", "SP6INA");
+            let adif = export_adif(std::slice::from_ref(&qso));
             assert!(
                 adif.contains(&format!("<MODE:{}>{expected_mode}", expected_mode.len())),
                 "{mode}: {adif}"
@@ -2368,7 +2370,7 @@ mod s17f_tests {
     fn jt65_is_a_primary_mode_and_its_variants_are_submodes() {
         let mut qso = QsoRecord::new("SP6INA", "20m", "JT65");
         qso.submode = None;
-        let adif = export_adif(std::slice::from_ref(&qso), "SPLogbook", "SP6INA");
+        let adif = export_adif(std::slice::from_ref(&qso));
         assert!(adif.contains("<MODE:4>JT65"), "{adif}");
         assert!(!adif.contains("MFSK"), "{adif}");
         assert!(!adif.contains("SUBMODE"), "{adif}");
@@ -2376,7 +2378,7 @@ mod s17f_tests {
         for variant in ["JT65A", "JT65B", "JT65B2", "JT65C", "JT65C2"] {
             let mut qso = QsoRecord::new("SP6INA", "20m", variant);
             qso.submode = None;
-            let adif = export_adif(std::slice::from_ref(&qso), "SPLogbook", "SP6INA");
+            let adif = export_adif(std::slice::from_ref(&qso));
             assert!(adif.contains("<MODE:4>JT65"), "{variant}: {adif}");
             assert!(
                 adif.contains(&format!("<SUBMODE:{}>{variant}", variant.len())),
@@ -2391,7 +2393,7 @@ mod s17f_tests {
         let mut qso = QsoRecord::new("SP6INA", "20m", "CW");
         qso.qsl_rcvd = "V".to_string();
         qso.qsl_rcvd_date = Some("2026-01-02".to_string());
-        let adif = export_adif(std::slice::from_ref(&qso), "SPLogbook", "SP6INA");
+        let adif = export_adif(std::slice::from_ref(&qso));
         assert!(adif.contains("<QSL_RCVD:1>Y"), "{adif}");
         assert!(!adif.contains("<QSL_RCVD:1>V"), "{adif}");
         assert!(adif.contains("<QSLRDATE:8>20260102"), "{adif}");
@@ -2400,7 +2402,7 @@ mod s17f_tests {
             let mut qso = QsoRecord::new("SP6INA", "20m", "CW");
             qso.qsl_rcvd = status.to_string();
             qso.qsl_rcvd_date = Some("2026-01-02".to_string());
-            let adif = export_adif(std::slice::from_ref(&qso), "SPLogbook", "SP6INA");
+            let adif = export_adif(std::slice::from_ref(&qso));
             assert!(
                 !adif.contains("QSLRDATE"),
                 "status {status:?} must not export a QSL date: {adif}"
@@ -2414,7 +2416,7 @@ mod s17f_tests {
         qso_online.eqsl_qslrdate = Some("2026-02-04".to_string());
         qso_online.pga_ref = Some("WR01".to_string());
         qso_online.qsl_manager = Some("SP6ABC".to_string());
-        let adif_online = export_adif(std::slice::from_ref(&qso_online), "SPLogbook", "SP6INA");
+        let adif_online = export_adif(std::slice::from_ref(&qso_online));
         assert!(adif_online.contains("<LOTW_QSL_RCVD:1>Y"), "{adif_online}");
         assert!(!adif_online.contains("<LOTW_QSL_RCVD:1>V"), "{adif_online}");
         assert!(
@@ -2536,7 +2538,7 @@ mod s17f_tests {
         };
         let first = received_statuses("V");
         assert!(confirmed(&first), "V confirms the entity after the import");
-        let text = export_adif(std::slice::from_ref(&first), "SPLogbook", "SP6INA");
+        let text = export_adif(std::slice::from_ref(&first));
         let back = parse_adif(&text);
         assert!(confirmed(&back[0]), "{text}");
         assert_eq!(back[0].qsl_rcvd, first.qsl_rcvd);

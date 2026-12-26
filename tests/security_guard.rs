@@ -10216,7 +10216,7 @@ fn p1_f19_qso(
 
 /// Renders one record to ADIF text.
 fn p1_f19_rendered(qso: &splogbook::core::qso::QsoRecord) -> String {
-    splogbook::core::adif::export_adif(std::slice::from_ref(qso), "SPLogbook", "TSTLOCAL")
+    splogbook::core::adif::export_adif(std::slice::from_ref(qso))
 }
 
 /// Returns the value of the first `TAG` in an ADIF text.

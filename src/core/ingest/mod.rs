@@ -18,6 +18,7 @@ use crate::core::database::{ChangeOrigin, DbError, DbHandle, LogDatabase, is_ide
 use crate::core::events::{AppEvent, EventBus};
 use crate::core::i18n::{Language, Msg, key};
 use crate::core::log_cells::{BulkPlan, CellField, check_band, plan_bulk, recount_station};
+use crate::core::own_station::CurrentStation;
 use crate::core::prefix::PrefixMatcher;
 use crate::core::qso::{QsoIssue, QsoRecord, QsoWarning};
 use crate::core::qso_change::OnConflict;
@@ -104,6 +105,7 @@ pub struct QsoIngestor {
     prefixes: Arc<PrefixMatcher>,
     events: EventBus,
     live_uploads: LiveUploads,
+    station: CurrentStation,
 }
 
 /// Chwila zapisu (sekundy uniksowe) dla kolejki wysyłki.
@@ -130,6 +132,7 @@ impl QsoIngestor {
             prefixes,
             events,
             live_uploads: LiveUploads::default(),
+            station: CurrentStation::default(),
         }
     }
 
@@ -137,6 +140,12 @@ impl QsoIngestor {
     #[must_use]
     pub fn live_uploads(&self) -> &LiveUploads {
         &self.live_uploads
+    }
+
+    /// Dane stacji, które dostaje nowe QSO.
+    #[must_use]
+    pub fn station(&self) -> &CurrentStation {
+        &self.station
     }
 
     /// Odbiorca delt silnika dyplomów (przebudowa w `log-load`, `v1.5.0` #6).
@@ -163,7 +172,8 @@ impl QsoIngestor {
     /// 4. Walidacja twarda (`Reject`) lub doradcza (`Advisory`) według polityki źródła.
     /// 5. Wyznaczenie ostrzeżeń miękkich (`warnings()`).
     /// 6. Opcjonalne pomijanie duplikatów według tożsamości `QsoIdentity` (`skip_duplicates`).
-    /// 7. Zapis rekordu w `LogDatabase` i nadanie `qso.id`.
+    /// 7. Wpisanie własnego znaku i operatora, gdy QSO ich nie ma (nie dla QSO z innej stacji
+    ///    w sieci), i zapis rekordu w `LogDatabase` i nadanie `qso.id`.
     /// 8. Publikacja zdarzenia `AppEvent::QsoLogged` na `EventBus`.
     /// 9. Rejestracja rekordu w `AwardsEngine`.
     /// 10. Dodanie znaku wywoławczego do `ScpEngine`.
@@ -215,9 +225,15 @@ impl QsoIngestor {
             Vec::new()
         };
         let (live, targets) = (self.live_uploads.clone(), uploads.clone());
+        let station = origin.is_own_station().then(|| self.station.get());
         let (mut qso, stored) = self
             .db
             .write_blocking(move |db| {
+                if let Some(station) = &station {
+                    let journal = qso.journal_id.as_deref().unwrap_or("DEFAULT");
+                    let journal = db.get_journal(journal)?;
+                    station.stamp(&mut qso, journal.as_ref());
+                }
                 if skip_duplicates {
                     let journal_id = qso.journal_id.as_deref().unwrap_or("DEFAULT");
                     let identity = qso.identity();
@@ -422,9 +438,13 @@ impl QsoIngestor {
         let (mut qso, stored) = self
             .db
             .write_blocking(move |db| {
-                if db.get_qso_by_id_scoped(id, &journal)?.is_none() {
+                let Some(before) = db.get_qso_by_id_scoped(id, &journal)? else {
                     return Ok((qso, Stored::Missing));
-                }
+                };
+                // Klient, który nie zna tych pól, nie może skasować znaku, którym zrobiono QSO.
+                // Pusty tekst kasuje je jawnie.
+                qso.station_callsign = qso.station_callsign.or(before.station_callsign);
+                qso.operator = qso.operator.or(before.operator);
                 let stored = match db.with_origin(ChangeOrigin::Api, |db| {
                     db.update_qso_scoped(id, &journal, &qso)
                 }) {

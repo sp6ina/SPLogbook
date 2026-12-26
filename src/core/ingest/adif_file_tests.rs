@@ -31,7 +31,7 @@ fn job(content: String, marker: Option<PathBuf>) -> AdifImportJob {
 }
 
 fn adif(qsos: &[QsoRecord]) -> String {
-    crate::core::adif::export_adif(qsos, "test", "SP6INA")
+    crate::core::adif::export_adif(qsos)
 }
 
 #[test]

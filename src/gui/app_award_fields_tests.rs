@@ -426,7 +426,7 @@ fn v160_2c_correcting_the_area_replaces_the_imported_wwff_sig() {
     assert_eq!(saved.wwff_ref.as_deref(), Some("DLFF-0001"));
     assert_eq!((&saved.sig, &saved.sig_info), (&None, &None));
     assert_eq!(saved.my_sig.as_deref(), Some("SP-OTC"));
-    let adif = crate::core::adif::export_adif(&[saved], "", "");
+    let adif = crate::core::adif::export_adif(&[saved]);
     assert!(adif.contains("<SIG_INFO:9>DLFF-0001"), "{adif}");
     assert!(adif.contains("<MY_SIG:6>SP-OTC"), "{adif}");
 }

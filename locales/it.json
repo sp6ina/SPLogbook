@@ -3145,6 +3145,8 @@
   "queue.statusbar_hint": "Questioni nella coda di invio che attendono la sua decisione. Fare clic per vederle.",
   "queue.lotw_collect": "Raccogli in un pacchetto per (min):",
   "queue.reason_https": "L'indirizzo del server inizia con http:// e non è nella rete locale: la chiave API partirebbe in chiaro. Usare https://.",
+  "queue.reason_other_call": "Il QSO è stato fatto come {own}, ma il log appartiene a {journal}. TQSL richiede una posizione di stazione distinta per {own}. Risposta: {answer}",
+  "import.without_own_call": "{count} senza nominativo proprio (STATION_CALLSIGN)",
   "confirm.fetch_new": "Scarica le nuove",
   "confirm.fetch_all": "Scarica tutto da capo",
   "confirm.fetch_all_hint": "Scarica l'intero rapporto. Utile se manca qualcosa. Nessun QSO verrà duplicato.",

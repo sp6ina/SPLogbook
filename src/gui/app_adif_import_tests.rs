@@ -31,7 +31,7 @@ fn file_with(dir: &std::path::Path, count: usize) -> AdifSource {
         })
         .collect();
     let path = dir.join("duzy.adi");
-    std::fs::write(&path, crate::core::adif::export_adif(&qsos, "test", "")).unwrap();
+    std::fs::write(&path, crate::core::adif::export_adif(&qsos)).unwrap();
     AdifSource::File(path)
 }
 

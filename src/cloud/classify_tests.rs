@@ -246,12 +246,24 @@ fn v160_4b_tqsl_exit_codes() {
     use crate::cloud::lotw::{TqslRun, TqslStatus, classify_tqsl_exit};
     for code in 0..=12 {
         let status = classify_tqsl_exit(Some(code));
-        let outcome = lotw(&TqslRun {
+        let run = TqslRun {
             status,
             exit_code: Some(code),
             stderr_excerpt: String::new(),
             stdout_excerpt: String::new(),
-        });
+        };
+        let outcome = lotw(&run, None);
+        // Odmowa paczki z innym znakiem niż dziennik nie wstrzymuje serwisu.
+        let other = OtherCall {
+            own: "SP6INA/P".into(),
+            journal: "SP6INA".into(),
+        };
+        let for_other = lotw(&run, Some(&other));
+        if matches!(code, 2 | 4 | 5 | 8) {
+            assert!(matches!(for_other, SendOutcome::Rejected(_)), "{code}");
+        } else {
+            assert_eq!(for_other, outcome, "{code}");
+        }
         let expected = match code {
             0 => "Accepted",
             1 | 2 | 4 | 5 | 10 => "Suspend",

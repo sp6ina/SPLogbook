@@ -52,6 +52,7 @@ pub mod lotw_users;
 pub mod manual_time;
 pub mod map_point;
 pub mod map_projection;
+pub mod own_station;
 pub mod palette_search;
 pub mod pga;
 pub mod prefix;

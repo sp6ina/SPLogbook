@@ -18,7 +18,7 @@ use crate::core::database::upload_queue::{Enqueue, QueueAction};
 use crate::core::database::{DbError, DbHandle, LogDatabase};
 use crate::core::i18n::{Language, Msg, key, tr};
 use crate::core::upload_outcome::{
-    REASON_HTTPS, REASON_INTERRUPTED, REASON_OLD_QUEUE, REASON_RESTORED,
+    REASON_HTTPS, REASON_INTERRUPTED, REASON_OLD_QUEUE, REASON_RESTORED, read_other_call,
 };
 use crate::gui::app::SpLogApp;
 use crate::gui::state::online_sync::SyncEffect;
@@ -73,7 +73,16 @@ pub(crate) fn reason_text(reason: &str, lang: Language) -> String {
         REASON_OLD_QUEUE => tr(key::QUEUE_REASON_OLD_QUEUE, lang).to_string(),
         REASON_RESTORED => tr(key::QUEUE_REASON_RESTORED, lang).to_string(),
         REASON_HTTPS => tr(key::QUEUE_REASON_HTTPS, lang).to_string(),
-        other => other.to_string(),
+        other => read_other_call(other).map_or_else(
+            || other.to_string(),
+            |(own, journal, answer)| {
+                Msg::new(key::QUEUE_REASON_OTHER_CALL)
+                    .arg("own", own)
+                    .arg("journal", journal)
+                    .arg("answer", answer)
+                    .text(lang)
+            },
+        ),
     }
 }
 

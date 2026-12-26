@@ -33,6 +33,9 @@ pub struct ImportReport {
     /// Records skipped (or, with `keep_probable_duplicates`, stored) because a QSO with the same
     /// call, band and mode exists within the tolerance window.
     pub probable_duplicates: usize,
+    /// Ile zapisanych QSO nie ma własnego znaku. Program go nie dopisuje, bo nie wie, jaką stacją
+    /// je zrobiono.
+    pub without_own_call: usize,
     pub first_issue: Option<QsoIssue>,
 }
 
@@ -195,6 +198,7 @@ impl QsoIngestor {
                 Ok((stored, raced)) => {
                     inserted += stored.len();
                     counts.skipped_duplicates += raced;
+                    counts.without_own_call += without_own_call(&stored);
                     self.learn_calls(&stored);
                 }
                 Err(e) => {
@@ -305,6 +309,7 @@ impl QsoIngestor {
     ) -> ImportReport {
         // `A-MED-05`: duplikaty zapisane równolegle po odczycie tożsamości.
         counts.skipped_duplicates += raced;
+        counts.without_own_call += without_own_call(&accepted);
         // Dyplomy zmieniła już delta importu przy `COMMIT` (`AwardsSink`, `v1.5.0` #6); duża
         // partia (`JournalReset`) przebudowuje je odbiorca UI.
         self.learn_calls(&accepted);
@@ -318,6 +323,11 @@ impl QsoIngestor {
             scp.insert(&qso.callsign);
         }
     }
+}
+
+fn without_own_call(stored: &[QsoRecord]) -> usize {
+    let lacks = crate::core::own_station::lacks_own_call;
+    stored.iter().filter(|qso| lacks(qso)).count()
 }
 
 /// Krok 3 w zadaniu pisarza (`10B.1a`, `A-MED-05`): zapis partii z pominięciem tożsamości,
@@ -343,6 +353,7 @@ struct ImportCounts {
     rejected_invalid: usize,
     skipped_duplicates: usize,
     probable_duplicates: usize,
+    without_own_call: usize,
     first_issue: Option<QsoIssue>,
 }
 
@@ -353,6 +364,7 @@ impl ImportCounts {
             rejected_invalid: self.rejected_invalid,
             skipped_duplicates: self.skipped_duplicates,
             probable_duplicates: self.probable_duplicates,
+            without_own_call: self.without_own_call,
             first_issue: self.first_issue,
         }
     }
@@ -404,6 +416,7 @@ mod tests {
                 rejected_invalid: 0,
                 skipped_duplicates: 1,
                 probable_duplicates: 0,
+                without_own_call: 1,
                 first_issue: None,
             }
         );
@@ -437,6 +450,7 @@ mod tests {
                 rejected_invalid: 0,
                 skipped_duplicates: 1,
                 probable_duplicates: 0,
+                without_own_call: 0,
                 first_issue: None,
             }
         );
@@ -462,6 +476,7 @@ mod tests {
                 rejected_invalid: 0,
                 skipped_duplicates: 0,
                 probable_duplicates: 1,
+                without_own_call: 0,
                 first_issue: None,
             }
         );
@@ -480,6 +495,7 @@ mod tests {
                 rejected_invalid: 0,
                 skipped_duplicates: 0,
                 probable_duplicates: 1,
+                without_own_call: 1,
                 first_issue: None,
             }
         );
@@ -560,6 +576,7 @@ mod tests {
                 rejected_invalid: 0,
                 skipped_duplicates: 0,
                 probable_duplicates: 0,
+                without_own_call: 2,
                 first_issue: None,
             }
         );
@@ -713,6 +730,7 @@ mod tests {
                 rejected_invalid: 1,
                 skipped_duplicates: 1,
                 probable_duplicates: 0,
+                without_own_call: 2,
                 first_issue: Some(QsoIssue::EmptyBand),
             }
         );
@@ -786,6 +804,7 @@ mod tests {
                 rejected_invalid: 0,
                 skipped_duplicates: 0,
                 probable_duplicates: 0,
+                without_own_call: 0,
                 first_issue: None,
             }
         );
@@ -924,6 +943,7 @@ mod tests {
                 rejected_invalid: 0,
                 skipped_duplicates: 1,
                 probable_duplicates: 0,
+                without_own_call: 1,
                 first_issue: None,
             }
         );
@@ -1224,6 +1244,7 @@ mod tests {
                 rejected_invalid: 0,
                 skipped_duplicates: 1,
                 probable_duplicates: 0,
+                without_own_call: 1,
                 first_issue: None,
             }
         );

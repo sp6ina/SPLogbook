@@ -60,11 +60,11 @@ fn qso(
 }
 
 fn render(q: &QsoRecord) -> String {
-    adif::export_adif(std::slice::from_ref(q), "SPLogbook", LOCAL_CALL)
+    adif::export_adif(std::slice::from_ref(q))
 }
 
 fn render_all(qsos: &[QsoRecord]) -> String {
-    adif::export_adif(qsos, "SPLogbook", LOCAL_CALL)
+    adif::export_adif(qsos)
 }
 
 /// Returns the value of the first `TAG` in an ADIF text.

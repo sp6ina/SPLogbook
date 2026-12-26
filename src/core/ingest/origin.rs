@@ -62,6 +62,12 @@ impl QsoOrigin {
         }
     }
 
+    /// Czy QSO zrobiła ta stacja. Program nie wie, jakim znakiem pracuje inna stacja w sieci.
+    #[must_use]
+    pub const fn is_own_station(self) -> bool {
+        !matches!(self, Self::LanPeer)
+    }
+
     /// Zwraca niezmienną politykę zapisu powiązaną z danym źródłem QSO.
     pub const fn policy(self) -> IngestPolicy {
         match self {

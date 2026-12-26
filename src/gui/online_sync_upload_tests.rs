@@ -416,7 +416,7 @@ fn v160_4b_the_old_queue_file_moves_into_the_database_once() {
         serde_json::json!({
             "id": 1, "service": service, "status": status, "attempts": 0, "last_error": null,
             "created_at": 1, "next_attempt_at": 1,
-            "adif": crate::core::adif::export_adif(std::slice::from_ref(qso), "", ""),
+            "adif": crate::core::adif::export_adif(std::slice::from_ref(qso)),
         })
     };
     let jobs = [

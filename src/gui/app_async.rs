@@ -102,6 +102,7 @@ impl SpLogApp {
 
     /// Główna faza asynchroniczna: zdarzenia EventBus, aktualizacje, CAT, REST API, proxy CAT, klaster, callbook, sync logi, WSJT-X, JS8Call, Multi-Op
     pub fn poll_main_async_events(&mut self, ctx: &egui::Context) {
+        self.poll_station();
         self.poll_profile_switch(ctx);
         self.refresh_slot_status();
         self.poll_event_bus();

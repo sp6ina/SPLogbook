@@ -752,7 +752,11 @@ impl LogDatabase {
     /// Liczba rekordów i treść eksportu ADX dziennika razem z polami spoza mapowania
     /// (`qso_extra`, M-01), jak w eksporcie ADI.
     pub fn journal_adx_export(&self, journal_id: &str) -> Result<(usize, String)> {
-        let qsos = self.get_all_qsos_for_journal_with_extras(journal_id)?;
+        let mut qsos = self.get_all_qsos_for_journal_with_extras(journal_id)?;
+        let call = self.journal_own_call(journal_id)?;
+        for qso in &mut qsos {
+            crate::core::own_station::fill_own_call(qso, call.as_deref());
+        }
         Ok((qsos.len(), crate::core::adif::export_adx(&qsos)))
     }
 }

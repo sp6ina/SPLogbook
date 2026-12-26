@@ -2329,7 +2329,7 @@ mod tests {
             assert_eq!(t, q.tx_id, "{line}");
         }
         // ADIF przenosi `tx_id` (APP_SPLOGBOOK_TX_ID), więc eksport po imporcie ADIF jest taki sam.
-        let adif = crate::core::adif::export_adif(&qsos, "SPLogbook", "SP6INA");
+        let adif = crate::core::adif::export_adif(&qsos);
         let back = crate::core::adif::parse_adif(&adif);
         assert_eq!(
             back.iter().map(|q| q.tx_id).collect::<Vec<_>>(),

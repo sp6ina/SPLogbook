@@ -15069,6 +15069,8 @@ mod bandmap_status;
 mod adif_import;
 #[path = "app_antenna_compare_tests.rs"]
 mod antenna_compare;
+#[path = "app_station_tests.rs"]
+mod app_station_tests;
 #[path = "app_award_fields_tests.rs"]
 mod award_fields;
 #[path = "app_calendar_tests.rs"]
@@ -15095,6 +15097,7 @@ mod cut_numbers;
 mod data_sources;
 #[path = "app_digital_tests.rs"]
 mod digital;
+
 #[path = "app_entry_command_tests.rs"]
 mod entry_commands;
 #[path = "app_entry_data_tests.rs"]

@@ -3145,6 +3145,8 @@
   "queue.statusbar_hint": "Sprawy w kolejce wysyłki, które czekają na Twoją decyzję. Kliknij, aby je zobaczyć.",
   "queue.lotw_collect": "Zbieraj do jednej paczki przez (min):",
   "queue.reason_https": "Adres serwera zaczyna się od http:// i nie jest w sieci lokalnej: klucz API poszedłby jawnym tekstem. Użyj https://.",
+  "queue.reason_other_call": "QSO zrobiono znakiem {own}, a dziennik należy do {journal}. TQSL potrzebuje osobnej lokalizacji stacji dla {own}. Odpowiedź: {answer}",
+  "import.without_own_call": "{count} bez własnego znaku (STATION_CALLSIGN)",
   "confirm.fetch_new": "Pobierz nowe",
   "confirm.fetch_all": "Pobierz wszystko od nowa",
   "confirm.fetch_all_hint": "Pobiera cały raport. Przydaje się, gdy czegoś brakuje. QSO nie zostaną zdublowane.",

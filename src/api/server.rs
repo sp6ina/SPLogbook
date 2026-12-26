@@ -25,6 +25,7 @@ use crate::cluster::telnet::DxSpot;
 use crate::core::adif::{self, ADIF_VERSION};
 use crate::core::awards::{AwardsEngine, QsoAwardStatus};
 use crate::core::clubs::{ClubAffiliation, ClubRegistry};
+use crate::core::database::journal_stream::JournalCalls;
 use crate::core::database::{
     AdvancedQsoFilter, DbError, DbHandle, Journal, LogDatabase, QsoCursor, QsoPageStart,
 };
@@ -1596,7 +1597,7 @@ async fn export_adif_handler(
     let mut filter = build_advanced_filter(&query)?;
     let qsos = db_read(&state, move |db| {
         let has_filter = has_advanced_filter(&query);
-        if has_filter {
+        let mut qsos = if has_filter {
             if filter.journal_id.is_none() {
                 let active = db
                     .get_active_journal()
@@ -1608,22 +1609,27 @@ async fn export_adif_handler(
             if let Some(lim) = query.limit {
                 list.truncate(lim);
             }
-            Ok(list)
+            list
         } else if let Some(lim) = query.limit {
             let active = db
                 .get_active_journal()
                 .map_or_else(|_| "DEFAULT".to_string(), |j| j.id);
-            db.get_qsos_paginated_for_journal(&active, lim, query.offset.unwrap_or(0))
+            db.get_qsos_paginated_for_journal(&active, lim, query.offset.unwrap_or(0))?
         } else {
             let active = db
                 .get_active_journal()
                 .map_or_else(|_| "DEFAULT".to_string(), |j| j.id);
-            db.get_all_qsos_for_journal_with_extras(&active)
+            db.get_all_qsos_for_journal_with_extras(&active)?
+        };
+        let mut calls = JournalCalls::default();
+        for qso in &mut qsos {
+            calls.fill(db, qso)?;
         }
+        Ok(qsos)
     })
     .await?;
 
-    let adif_text = adif::export_adif(&qsos, "SPLogbook", &state.callsign);
+    let adif_text = adif::export_adif(&qsos);
     let mut resp = adif_text.into_response();
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -5224,5 +5230,36 @@ mod tests {
             .unwrap();
         let text = String::from_utf8_lossy(&body);
         assert!(text.contains("<MY_CUSTOM:4>kept"), "{text}");
+    }
+
+    /// `5B`: eksport REST podaje znak dziennika przy QSO zapisanym bez własnego znaku.
+    #[tokio::test]
+    async fn v160_5b_export_names_the_station_of_old_qsos() {
+        let state = test_api_state();
+        state
+            .db
+            .write(|db| {
+                let mut home = db.get_journal("DEFAULT")?.unwrap();
+                home.station_callsign = "SP6INA".into();
+                db.update_journal(&home)?;
+                db.insert_qso(&QsoRecord::new("DL1ABC", "20m", "CW"))
+            })
+            .await
+            .unwrap();
+        let app = build_api_router(state);
+        for query in ["", "?limit=5", "?callsign=DL1ABC"] {
+            let req = Request::builder()
+                .uri(format!("/api/v1/adif/export{query}"))
+                .header("x-api-key", "secret-key-123")
+                .body(Body::empty())
+                .unwrap();
+            let body = call_router(&app, req).await.into_body();
+            let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+            let text = String::from_utf8_lossy(&body);
+            assert!(
+                text.contains("<STATION_CALLSIGN:6>SP6INA"),
+                "{query}: {text}"
+            );
+        }
     }
 }

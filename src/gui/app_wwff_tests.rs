@@ -59,7 +59,7 @@ fn v160_3a_all_programmes_of_a_station_reach_the_saved_qso() {
         assert_eq!(qso.sota_ref.as_deref(), Some("W7O/CN-001"));
         assert_eq!(qso.wwff_ref.as_deref(), Some("KFF-0001"));
         assert_eq!(qso.my_wwff_ref, None);
-        let adif = crate::core::adif::export_adif(&[qso], "", "");
+        let adif = crate::core::adif::export_adif(&[qso]);
         assert!(adif.contains("<WWFF_REF:8>KFF-0001"), "{adif}");
         assert!(!adif.contains("MY_WWFF_REF"), "{adif}");
 

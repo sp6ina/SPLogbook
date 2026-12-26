@@ -3145,6 +3145,8 @@
   "queue.statusbar_hint": "Matters in the upload queue that wait for your decision. Click to see them.",
   "queue.lotw_collect": "Collect into one batch for (min):",
   "queue.reason_https": "The server address starts with http:// and is not in the local network: the API key would be sent as plain text. Use https://.",
+  "queue.reason_other_call": "The QSO was made as {own}, but the logbook belongs to {journal}. TQSL needs a separate station location for {own}. Answer: {answer}",
+  "import.without_own_call": "{count} without an own callsign (STATION_CALLSIGN)",
   "confirm.fetch_new": "Get new confirmations",
   "confirm.fetch_all": "Get everything again",
   "confirm.fetch_all_hint": "Downloads the whole report. Use it when something is missing. No QSO will be duplicated.",

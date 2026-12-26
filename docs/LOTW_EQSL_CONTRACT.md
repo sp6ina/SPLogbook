@@ -70,6 +70,23 @@ tqsl -d -u -a all -x -l <StationLocation> <adif-file>
 * `-a new` — still shown on the website — is invalid on 2.8.7 (only `ask|abort|compliant|all` are
   accepted; anything else exits 10).
 
+### Own callsign in the file (read 2026-12-26 from the help shipped with TQSL 2.8.7)
+
+* TQSL compares `STATION_CALLSIGN` with the Callsign Certificate of the chosen Station Location.
+* `OPERATOR` is used as the station callsign **only when `STATION_CALLSIGN` is not provided**.
+* `-f`/`--verify` (`ignore`, `report`, `update`) and a preference that ignores callsigns in ADIF files
+  exist. SPLogbook does not pass `-f`: the choice stays with the operator.
+* What TQSL does with a file whose callsign does not match (skip, stop, which exit code) is **not
+  documented**, so it is not verified.
+
+Therefore one batch holds QSOs of one own callsign:
+
+* QSOs made with the callsign of the log go **without** `STATION_CALLSIGN` and **without** `OPERATOR`:
+  the Station Location names the station, and the operator of a club station is not taken for it.
+* QSOs made with another callsign (for example `/P`) go in their own batch **with** `STATION_CALLSIGN`.
+  A refusal (codes 2, 4, 5, 8) concerns only that batch: its QSOs wait for a decision of the operator,
+  the reason names both callsigns, and the rest of the queue goes on.
+
 ### Exit codes
 
 The **current** table is 0–15 (TQSL 2.8.7 shipped `cmdline.htm` and `TQSL_EXIT_*` in
