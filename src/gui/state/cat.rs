@@ -74,6 +74,8 @@ pub struct CatState {
     pub ptt_active: bool,
     /// Zatrzymania przez watchdoga TX, o których operator już wie.
     pub(crate) watchdog_notices: crate::gui::tx_status::WatchdogNotices,
+    /// Okno stanu TX (`3.14`).
+    pub(crate) tx_window: crate::gui::tx_status_window::TxStatusWindow,
     pub mfg_selected: String,
     pub conn_type: CatConnection,
     pub sharing_active: bool,
@@ -211,6 +213,7 @@ impl Default for CatState {
             rotor_ack_rx,
             ptt_active: false,
             watchdog_notices: crate::gui::tx_status::WatchdogNotices::default(),
+            tx_window: crate::gui::tx_status_window::TxStatusWindow::default(),
             mfg_selected: String::new(),
             conn_type: CatConnection::default(),
             sharing_active: false,

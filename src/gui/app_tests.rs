@@ -13869,6 +13869,7 @@ fn v160_snapshot(state: Option<crate::cat::hamlib::RigState>) -> crate::cat::hub
         active_tx: None,
         tx_state: crate::cat::tx_arbiter::TxArbiterState::Idle,
         shutting_down: false,
+        tx: crate::cat::tx_insight::TxInsight::default(),
     }
 }
 
@@ -15116,6 +15117,8 @@ mod manual_time;
 mod map;
 #[path = "app_map_squares_tests.rs"]
 mod map_squares;
+#[path = "app_tx_status_tests.rs"]
+mod tx_status_view;
 
 #[path = "online_sync_upload_tests.rs"]
 mod online_sync_upload;

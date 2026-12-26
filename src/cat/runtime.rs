@@ -24,7 +24,10 @@ use crate::cat::hub::{RigHub, RigHubError, RigHubSnapshot};
 use crate::cat::rig::RigCommand;
 use crate::cat::routing::{RigId, RigTarget, RoutedRigEvent};
 use crate::cat::service::{RigService, RigServiceError};
-use crate::cat::tx_arbiter::TxArbiterState;
+use crate::cat::tx_arbiter::{
+    OperatorRxConfirmation, TxArbiterError, TxArbiterState, TxUnknownReason,
+};
+use crate::cat::tx_insight::TxJournalKind;
 use crate::cat::tx_stop::{PttOffTicket, TX_STOP_SETTLE_LIMIT, TxClaim, TxStopBoard};
 
 /// Aktywny odbiornik huba jako cel sekwencji strojenia.
@@ -681,13 +684,93 @@ impl CatRuntime {
     /// Zatrzask radia jest ustawiony, zanim metoda wróci: OFF nie czeka na hub ani w kolejce
     /// poleceń i unieważnia każde wcześniejsze żądanie ON tego radia, także czekające
     /// (`3.1`; zob. [`crate::cat::tx_stop`]).
-    pub fn release_tx(&self, target_rig: RigId, timeout: Duration) {
+    ///
+    /// Wynik można porzucić: OFF i tak wychodzi.
+    pub fn release_tx(
+        &self,
+        target_rig: RigId,
+        timeout: Duration,
+    ) -> tokio::task::JoinHandle<Result<(), CatRuntimeError>> {
         let release = self.release_tx_confirmed(target_rig.clone(), timeout);
         tokio::spawn(async move {
-            if let Err(e) = release.await {
+            let result = release.await;
+            if let Err(e) = &result {
                 log::warn!("[CatRuntime] Błąd wyłączenia TX na '{target_rig}': {e}");
             }
-        });
+            result
+        })
+    }
+
+    /// Radia, które mogą teraz nadawać albo mają ON, które jeszcze czeka. Bez czekania na hub.
+    #[must_use]
+    pub fn keyed_rigs(&self) -> Vec<RigId> {
+        self.tx_stop.keyed_rigs()
+    }
+
+    /// „STOP nadawania”: `PTT OFF` i `StopCw` dla każdego radia, które może nadawać albo samo
+    /// zgłasza nadawanie. Unieważnia też wszystkie czekające ON i teksty CW stacji.
+    ///
+    /// Zatrzaski są ustawione, zanim metoda wróci. Wynik to radia, które nie potwierdziły
+    /// odbioru, z przyczyną; można go porzucić.
+    pub fn stop_transmission(
+        &self,
+        timeout: Duration,
+    ) -> tokio::task::JoinHandle<Vec<(RigId, CatRuntimeError)>> {
+        let reporting: Vec<RigId> = self
+            .snapshot()
+            .rigs
+            .into_iter()
+            .filter(|(_, rig)| {
+                rig.capabilities.ptt && rig.state.as_ref().is_some_and(|state| state.ptt)
+            })
+            .map(|(rig_id, _)| rig_id)
+            .collect();
+        let stop = self.tx_stop.stop_all(&reporting);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut waiting: Vec<(RigId, crate::cat::backend::BoxFuture<'static, _>)> = Vec::new();
+        for (rig_id, ticket) in stop.off {
+            let sent = ticket.clone();
+            let settled = settle_in_background(
+                Arc::clone(&self.hub),
+                Arc::clone(&self.snapshot),
+                rig_id.clone(),
+                ticket,
+                timeout,
+            );
+            // Arbiter nie prowadzi nadawania z mikrofonu, więc wynik daje sam odczyt po OFF.
+            let confirmed = async move {
+                settled.await?;
+                let report = sent.wait(deadline).await.map_err(RigHubError::Service)?;
+                report.result.map_err(RigHubError::Service)?;
+                if report.rx_confirmed_at.is_none() {
+                    return Err(RigHubError::TxArbiter(TxArbiterError::StateUnknown {
+                        reason: TxUnknownReason::UnconfirmedState,
+                    })
+                    .into());
+                }
+                Ok(())
+            };
+            waiting.push((rig_id, Box::pin(confirmed)));
+        }
+        if let Some((rig_id, ticket)) = stop.stop_cw {
+            let hub = Arc::clone(&self.hub);
+            let rig = rig_id.clone();
+            let settled = wait_for_stop(timeout, async move {
+                let mut hub = hub.lock().await;
+                hub.finish_stop_cw(&rig, ticket, stop_deadline()).await
+            });
+            waiting.push((rig_id, Box::pin(settled)));
+        }
+        tokio::spawn(async move {
+            let mut failed = Vec::new();
+            for (rig_id, result) in waiting {
+                if let Err(error) = result.await {
+                    log::warn!("[CatRuntime] STOP nadawania na '{rig_id}': {error}");
+                    failed.push((rig_id, error));
+                }
+            }
+            failed
+        })
     }
 
     /// Czy arbiter nie prowadzi żadnego nadawania (`Idle`). Bez czekania na hub.
@@ -882,6 +965,39 @@ impl CatRuntime {
             .map_err(CatRuntimeError::Hub)
     }
 
+    /// Zdejmuje blokadę TX decyzją operatora z okna stanu TX (`3.14`); warunki opisuje
+    /// [`RigHub::confirm_receive_by_operator`]. Każde przyjęte potwierdzenie zostawia wpis
+    /// w diagnostyce CAT.
+    pub fn confirm_receive_by_operator(
+        &self,
+        confirmation: OperatorRxConfirmation,
+    ) -> tokio::task::JoinHandle<Result<(), CatRuntimeError>> {
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            let mut hub = runtime.hub.lock().await;
+            // ON, które czeka na hub, jest żądaniem w toku.
+            if let Some(current_rig) = confirmation.rigs.first()
+                && runtime.tx_request_in_flight()
+            {
+                return Err(RigHubError::TxArbiter(TxArbiterError::AlreadyRequesting {
+                    current_rig: current_rig.clone(),
+                })
+                .into());
+            }
+            let confirmed = hub.confirm_receive_by_operator(&confirmation)?;
+            store_snapshot(&runtime.snapshot, &hub);
+            for rig_id in &confirmed {
+                log::warn!("[CatRuntime] Operator potwierdził odbiór radia '{rig_id}'");
+                runtime.frame_logs.log_for(rig_id).event(|| {
+                    TxJournalKind::OperatorConfirmedReceive
+                        .describe()
+                        .to_string()
+                });
+            }
+            Ok(())
+        })
+    }
+
     /// Bezpieczna resynchronizacja arbitra nadawania po wejściu w stan `Unknown`.
     pub fn resync_tx(&self, rig_id: RigId, timeout: Duration) {
         let hub_ref = Arc::clone(&self.hub);
@@ -933,7 +1049,7 @@ impl CatRuntime {
         self.shutting_down.store(true, Ordering::SeqCst);
 
         // OFF wychodzi od razu, także gdy hub jest zajęty poleceniem w toku.
-        let stop = self.tx_stop.stop_all();
+        let stop = self.tx_stop.stop_all(&[]);
         let mut hub = self.hub.lock().await;
         let hub_res = hub.shutdown_after(stop, timeout).await;
 

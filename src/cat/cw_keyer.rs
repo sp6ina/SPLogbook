@@ -1827,6 +1827,7 @@ mod tests {
             active_tx: active_tx.map(target),
             tx_state: crate::cat::tx_arbiter::TxArbiterState::Idle,
             shutting_down: false,
+            tx: crate::cat::tx_insight::TxInsight::default(),
         }
     }
 

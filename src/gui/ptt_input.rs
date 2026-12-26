@@ -10,8 +10,9 @@
 //!
 //! # Model bezpieczeństwa
 //!
-//! * **Brak niejawnego przełącznika.** Istnieją dwie rozłączne intencje: [`PttIntent::RequestOn`]
-//!   i [`PttIntent::RequestOff`]. Zdarzenie nigdy nie zmienia kierunku w zależności od stanu.
+//! * **Brak niejawnego przełącznika.** Istnieją rozłączne intencje: [`PttIntent::RequestOn`],
+//!   [`PttIntent::RequestOff`] i [`PttIntent::StopTransmission`], która umie tylko wyłączać.
+//!   Zdarzenie nigdy nie zmienia kierunku w zależności od stanu.
 //! * **Brak pojedynczego klawisza.** Moduł nie zna klawiszy — bramką jest
 //!   [`crate::gui::shortcuts::ShortcutGates`] wyliczana raz na klatkę.
 //! * **Fail-closed.** Każda niejednoznaczność (release, repeat, brak fokusu okna, kompozycja IME,
@@ -69,6 +70,9 @@ pub enum PttIntent {
     RequestOn,
     /// Żądanie wyłączenia nadawania (PTT OFF) — nigdy nie wymaga autoryzacji.
     RequestOff,
+    /// „STOP nadawania”: OFF na każdym radiu, które może nadawać. Umie tylko wyłączać, więc
+    /// nie ma żadnej bramki: działa także przy fokusie w polu tekstu i otwartym oknie.
+    StopTransmission,
 }
 
 impl PttIntent {
@@ -78,6 +82,7 @@ impl PttIntent {
         match self {
             Self::RequestOn => "request_on",
             Self::RequestOff => "request_off",
+            Self::StopTransmission => "stop_transmission",
         }
     }
 }
@@ -158,6 +163,11 @@ pub trait PttTransmitPort {
 
     /// Przekazuje żądanie wyłączenia nadawania (PTT OFF) do arbitra.
     fn request_off(&mut self) -> Result<(), PttPortError>;
+
+    /// Wyłącza nadawanie na każdym radiu, które może nadawać albo samo je zgłasza.
+    fn stop_all(&mut self) -> Result<(), PttPortError> {
+        self.request_off()
+    }
 }
 
 /// Jawny wynik decyzji PTT.
@@ -423,6 +433,14 @@ pub fn dispatch(
     authorization: HilAuthorizationOutcome,
     port: &mut dyn PttTransmitPort,
 ) -> PttDispatchOutcome {
+    // 0. Zatrzymanie nie zależy od bramek ani od znanego stanu: umie tylko wyłączać.
+    if snapshot.intent == PttIntent::StopTransmission {
+        return match port.stop_all() {
+            Ok(()) => PttDispatchOutcome::RequestedOff,
+            Err(error) => PttDispatchOutcome::Failed(error),
+        };
+    }
+
     if snapshot.source == PttActionSource::FocusLossRelease {
         // Kontrolowane zwolnienie po utracie fokusu nigdy nie może żądać nadawania.
         if snapshot.intent != PttIntent::RequestOff {
@@ -480,6 +498,8 @@ pub fn dispatch(
             // Brak jakiegokolwiek śladu nadawania — nie ma czego zwalniać.
             PttTransmitState::Idle => PttDispatchOutcome::NotTransmitting,
         },
+        // Rozstrzygnięte wyżej, przed bramkami.
+        PttIntent::StopTransmission => PttDispatchOutcome::NotTransmitting,
         PttIntent::RequestOn => match tx_state {
             // Brak podwójnego ON.
             PttTransmitState::Owned => PttDispatchOutcome::AlreadyTransmitting,

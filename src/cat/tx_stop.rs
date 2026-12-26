@@ -364,6 +364,11 @@ impl TxStopLine {
         }
     }
 
+    /// Czy jakieś ON czeka na hub albo na radio.
+    fn has_pending_on(&self) -> bool {
+        lock(&self.state).pending_on > 0
+    }
+
     /// Prawo do tekstu CW zgłoszonego teraz.
     pub(crate) fn permit_cw(self: &Arc<Self>) -> TxPermit {
         let state = lock(&self.state);
@@ -433,9 +438,15 @@ pub struct PttOffTicket {
     cancelled_on: bool,
     /// Ile ON zaczęło się w stacji do chwili zgłoszenia OFF.
     on_serial: u64,
+    requested_at: Instant,
 }
 
 impl PttOffTicket {
+    /// Chwila zgłoszenia OFF.
+    pub(crate) fn requested_at(&self) -> Instant {
+        self.requested_at
+    }
+
     /// Czy OFF zostało przekazane do radia.
     pub(crate) fn is_latched(&self) -> bool {
         self.latched.is_some()
@@ -616,6 +627,7 @@ impl TxStopBoard {
             latched,
             cancelled_on,
             on_serial: state.on_serial,
+            requested_at: Instant::now(),
         }
     }
 
@@ -634,14 +646,32 @@ impl TxStopBoard {
         lock(&self.state).on_serial != ticket.on_serial
     }
 
-    /// Zamykanie stacji: OFF i `StopCw` dla każdego radia, które może nadawać. Wszystkie
-    /// czekające ON i teksty tracą ważność.
-    pub(crate) fn stop_all(&self) -> StationStop {
-        self.stop_unless(&StationStop::default())
+    /// Radia, które mogą nadawać albo mają ON, które jeszcze czeka.
+    pub(crate) fn keyed_rigs(&self) -> Vec<RigId> {
+        let state = lock(&self.state);
+        state
+            .lines
+            .iter()
+            .filter(|(rig_id, rig)| {
+                state.may_transmit(rig_id, rig.has_transmitter) || rig.line.has_pending_on()
+            })
+            .map(|(rig_id, _)| rig_id.clone())
+            .collect()
+    }
+
+    /// Zatrzymanie stacji: OFF i `StopCw` dla każdego radia, które może nadawać, oraz OFF dla
+    /// radii z `reporting`, które same zgłaszają nadawanie. Wszystkie czekające ON i teksty
+    /// tracą ważność.
+    pub(crate) fn stop_all(&self, reporting: &[RigId]) -> StationStop {
+        self.stop_rigs(&StationStop::default(), reporting)
     }
 
     /// Jak [`Self::stop_all`], z pominięciem radii, które `done` już zatrzymało.
     pub(crate) fn stop_unless(&self, done: &StationStop) -> StationStop {
+        self.stop_rigs(done, &[])
+    }
+
+    fn stop_rigs(&self, done: &StationStop, reporting: &[RigId]) -> StationStop {
         let (rigs, cw_rig) = {
             let state = lock(&self.state);
             (
@@ -658,8 +688,8 @@ impl TxStopBoard {
             {
                 continue;
             }
-            let keys_cw = cw_rig.as_ref() == Some(&rig);
-            let ticket = self.off(&rig, keys_cw);
+            let transmits = cw_rig.as_ref() == Some(&rig) || reporting.contains(&rig);
+            let ticket = self.off(&rig, transmits);
             if ticket.is_latched() {
                 stop.off.insert(rig, ticket);
             }

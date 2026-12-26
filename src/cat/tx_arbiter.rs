@@ -12,6 +12,7 @@
 //! Nie zastępuje fizycznego, sprzętowego interlocku PTT (np. mikroprocesorowej lub przekaźnikowej
 //! blokady sprzętowej na liniach PTT/Inhibit), wymaganego w instalacjach dużej mocy lub SO2R.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 use crate::cat::routing::{RigCommandId, RigId};
@@ -230,6 +231,18 @@ impl fmt::Display for TxArbiterError {
 }
 
 impl std::error::Error for TxArbiterError {}
+
+/// Decyzja operatora, który sprawdził radio i potwierdza, że ono odbiera (`3.14`).
+///
+/// Powstaje tylko w oknie stanu TX (strażnik `v160_only_the_tx_window_confirms_receive`).
+/// Dotyczy jednego pobytu w `Unknown`, wskazanego przez `generation`, i działa jeden raz.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperatorRxConfirmation {
+    /// Radia, które operator sprawdził.
+    pub rigs: BTreeSet<RigId>,
+    /// Numer generacji arbitra ([`TxArbiter::generation`]), który operator widział w oknie.
+    pub generation: u64,
+}
 
 /// Główny arbiter nadawania TX dla stacji wieloradiowej.
 #[derive(Debug, Clone)]
@@ -722,6 +735,44 @@ impl TxArbiter {
         self.state = TxArbiterState::Idle;
         self.unknown_since = None;
         self.generation += 1;
+    }
+
+    /// Zdejmuje `Unknown` decyzją operatora: jedyne wyjście bez odczytu RX z radia (`3.14`).
+    ///
+    /// Potwierdzone muszą być dokładnie te radia, których dotyczy stan: wskazane radio albo,
+    /// gdy żadne nie jest wskazane, każdy nadajnik stacji (`transmitters`). Zmiana stanu od
+    /// chwili, którą operator widział, unieważnia potwierdzenie. Warunki zależne od radia
+    /// (próba OFF, świeży odczyt TX) sprawdza `RigHub::confirm_receive_by_operator`.
+    pub fn confirm_receive_by_operator(
+        &mut self,
+        confirmation: &OperatorRxConfirmation,
+        transmitters: &BTreeSet<RigId>,
+    ) -> Result<(), TxArbiterError> {
+        let TxArbiterState::Unknown { rig_id, .. } = &self.state else {
+            return Err(TxArbiterError::InvalidTransition {
+                from: self.state.to_string(),
+                to: "Idle (operator)".to_string(),
+            });
+        };
+        if confirmation.generation != self.generation {
+            return Err(TxArbiterError::ResyncFailed(
+                "stan TX zmienił się od chwili, którą widział operator".to_string(),
+            ));
+        }
+        let suspects = rig_id.as_ref().map_or_else(
+            || transmitters.clone(),
+            |rig_id| BTreeSet::from([rig_id.clone()]),
+        );
+        if suspects.is_empty() || confirmation.rigs != suspects {
+            return Err(TxArbiterError::ResyncFailed(
+                "potwierdzenie nie dotyczy dokładnie tych radii, których stan jest nieznany"
+                    .to_string(),
+            ));
+        }
+        self.state = TxArbiterState::Idle;
+        self.unknown_since = None;
+        self.generation += 1;
+        Ok(())
     }
 
     /// Resynchronizuje arbiter ze stanu `Unknown` do `Idle` z weryfikacją świeżości pomiaru RX (ETAP 6).

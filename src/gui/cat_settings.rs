@@ -510,9 +510,7 @@ fn render_lifecycle_status_bar(
                     )
                     .clicked()
                 {
-                    app.cat
-                        .runtime
-                        .resync_tx(rig.id.clone(), std::time::Duration::from_millis(1500));
+                    app.cat.tx_window.open();
                 }
             }
         }

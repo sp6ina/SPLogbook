@@ -328,18 +328,8 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
         // Stan PTT: wyłącznie pochodna telemetrii i stanu TxArbiter — nigdy optymistyczny.
         // Sygnalizacja jest tekstowa (nie tylko kolorystyczna), zgodnie z wymaganiami dostępności.
-        let ptt_color = if app.cat.ptt_active {
-            palette.tx
-        } else {
-            palette.text_subtle
-        };
-        let ptt_label = if app.cat.ptt_active {
-            "🔴 TX ON"
-        } else {
-            "⚫ RX"
-        };
-        ui.label(egui::RichText::new(ptt_label).color(ptt_color).strong())
-            .on_hover_text(tr(key::VFO_PTT_TOOLTIP, lang));
+        let receiving = format!("{} · RX", tr(key::TX_STATE_RECEIVE, lang));
+        app.tx_state_indicator(ui, &receiving, crate::gui::theme::TEXT_BODY);
 
         let hub_snap = app.cat.runtime.snapshot();
         let ptt_rig_id = hub_snap
@@ -350,6 +340,10 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         let active_rig_ptt_supported = ptt_rig_id
             .and_then(|id| hub_snap.rigs.get(id))
             .is_none_or(|rig_snap| rig_snap.capabilities.ptt);
+
+        // OFF dotyczy radia, które nadaje, także wtedy, gdy aktywne radio jest samym odbiornikiem.
+        let off_available = active_rig_ptt_supported
+            || app.ptt_transmit_state() != crate::gui::ptt_input::PttTransmitState::Idle;
 
         // Dwie rozłączne, jawne akcje (F-17) — brak niejawnego przełącznika.
         // Dla odbiorników RX-only (capabilities.ptt == false) przyciski pozostają nieaktywne.
@@ -369,7 +363,7 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         }
         if ui
             .add_enabled(
-                active_rig_ptt_supported,
+                off_available,
                 egui::Button::new(egui::RichText::new("TX OFF").strong()),
             )
             .on_hover_text(tr(key::VFO_PTT_TOOLTIP, lang))

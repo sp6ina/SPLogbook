@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
-//! Stan nadawania w oknie: odliczanie i komunikaty watchdoga TX (`v1.6.0` 5A).
+//! Stan nadawania w oknie: wskaźnik TX, odliczanie i komunikaty watchdoga oraz skutek
+//! `PTT OFF` (`v1.6.0` 5A).
 //!
 //! Moduł tylko czyta migawkę huba. O nadawaniu decyduje arbiter, a zatrzymuje je aktor sesji.
 
@@ -8,13 +9,17 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 use tokio::time::Instant;
 
-use crate::cat::hub::RigHubSnapshot;
+use crate::cat::config::CatStationConfig;
+use crate::cat::hub::{RigHubError, RigHubSnapshot};
 use crate::cat::routing::RigId;
-use crate::cat::service::{TxWatchdogOutcome, TxWatchdogStop};
-use crate::cat::tx_arbiter::TxArbiterState;
-use crate::core::i18n::{Msg, key};
+use crate::cat::runtime::CatRuntimeError;
+use crate::cat::service::{RigServiceState, StateFreshness, TxWatchdogOutcome, TxWatchdogStop};
+use crate::cat::tx_arbiter::{TxArbiterError, TxArbiterState};
+use crate::core::i18n::{Language, Msg, key, tr};
 use crate::gui::SpLogApp;
 use crate::gui::state::ToastSeverity;
+use crate::gui::state::runtime::NoticeSender;
+use crate::gui::theme::{Palette, ThemeExt};
 use eframe::egui;
 
 /// Przez tyle ostatnich sekund pasek stanu odlicza czas do zadziałania watchdoga.
@@ -64,15 +69,253 @@ impl WatchdogNotices {
     }
 }
 
+/// Tyle okno czeka na wynik `PTT OFF`. Samo wysłanie nie zależy od tego czasu.
+pub(crate) const TX_OFF_TIMEOUT: Duration = Duration::from_millis(3000);
+
+/// Stan nadawania pokazywany operatorowi: pięć stanów, każdy nazwany słowami.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TxShown {
+    /// Program nie nadaje i żadne radio nie zgłasza nadawania.
+    Receive,
+    /// ON w drodze, bez potwierdzenia.
+    Keying(Option<RigId>),
+    /// Radio nadaje: z programu albo samo, na przykład z mikrofonu.
+    Transmit(Option<RigId>),
+    /// OFF w drodze, bez potwierdzenia.
+    Releasing(RigId),
+    /// Program nie wie, czy radio odbiera.
+    Unknown(Option<RigId>),
+}
+
+impl TxShown {
+    /// Stan do pokazania. `pending`: ON czeka jeszcze na hub, więc migawka go nie zna.
+    /// `telemetry_tx`: ostatnia telemetria aktywnego radia mówiła o nadawaniu.
+    pub(crate) fn of(snapshot: &RigHubSnapshot, pending: bool, telemetry_tx: bool) -> Self {
+        match &snapshot.tx_state {
+            TxArbiterState::Requesting { rig_id, .. } => Self::Keying(Some(rig_id.clone())),
+            TxArbiterState::Owned { rig_id, .. } => Self::Transmit(Some(rig_id.clone())),
+            TxArbiterState::Releasing { rig_id, .. } => Self::Releasing(rig_id.clone()),
+            TxArbiterState::Unknown { rig_id, .. } => Self::Unknown(rig_id.clone()),
+            TxArbiterState::Idle => {
+                let mut stale = None;
+                for (rig_id, session) in &snapshot.rigs {
+                    if !session.state.as_ref().is_some_and(|state| state.ptt) {
+                        continue;
+                    }
+                    if session.lifecycle == RigServiceState::Ready
+                        && session.freshness == StateFreshness::Fresh
+                    {
+                        return Self::Transmit(Some(rig_id.clone()));
+                    }
+                    // Radio zamilkło w trakcie nadawania: nikt nie wie, czy już odbiera.
+                    stale.get_or_insert_with(|| rig_id.clone());
+                }
+                if let Some(rig_id) = stale {
+                    Self::Unknown(Some(rig_id))
+                } else if pending {
+                    Self::Keying(None)
+                } else if telemetry_tx {
+                    Self::Transmit(None)
+                } else {
+                    Self::Receive
+                }
+            }
+        }
+    }
+
+    fn rig(&self) -> Option<&RigId> {
+        match self {
+            Self::Receive => None,
+            Self::Releasing(rig_id) => Some(rig_id),
+            Self::Keying(rig_id) | Self::Transmit(rig_id) | Self::Unknown(rig_id) => {
+                rig_id.as_ref()
+            }
+        }
+    }
+
+    fn color(&self, palette: &Palette) -> egui::Color32 {
+        match self {
+            Self::Receive => palette.text_muted,
+            Self::Transmit(_) => palette.tx,
+            Self::Keying(_) | Self::Releasing(_) => palette.warning,
+            Self::Unknown(_) => palette.danger,
+        }
+    }
+
+    /// Nazwa stanu; `receiving` to nazwa odbioru w miejscu, które pokazuje stan.
+    fn words(&self, receiving: &str, lang: Language) -> String {
+        match self {
+            Self::Receive => receiving.to_string(),
+            Self::Keying(_) => tr(key::TX_STATE_KEYING, lang).to_string(),
+            Self::Transmit(_) => format!("{} · TX ON", tr(key::TX_STATE_TRANSMIT, lang)),
+            Self::Releasing(_) => tr(key::TX_STATE_RELEASING, lang).to_string(),
+            Self::Unknown(_) => tr(key::TX_STATE_UNKNOWN, lang).to_string(),
+        }
+    }
+}
+
+/// Mówi operatorowi, że radio nie potwierdziło odbioru po `PTT OFF` z okna.
+#[derive(Clone)]
+pub(crate) struct TxOffNotices {
+    notices: NoticeSender,
+    /// Nazwy radii z konfiguracji.
+    labels: BTreeMap<RigId, String>,
+}
+
+impl TxOffNotices {
+    fn label(&self, rig_id: &RigId) -> String {
+        self.labels
+            .get(rig_id)
+            .cloned()
+            .unwrap_or_else(|| rig_id.to_string())
+    }
+
+    /// Komunikat o nieudanym OFF: odmowa arbitra albo brak potwierdzenia z radia.
+    fn failure(&self, rig_id: &RigId, error: &CatRuntimeError) -> Msg {
+        let refused = matches!(
+            error,
+            CatRuntimeError::Hub(
+                RigHubError::RigNotFound(_)
+                    | RigHubError::HubShuttingDown
+                    | RigHubError::TxArbiter(
+                        TxArbiterError::NotOwner { .. } | TxArbiterError::OwnerMismatch { .. }
+                    )
+            )
+        );
+        Msg::new(if refused {
+            key::TX_OFF_REFUSED
+        } else {
+            key::TX_OFF_UNCONFIRMED
+        })
+        .arg("rig", self.label(rig_id))
+    }
+
+    /// Czeka w tle na wynik OFF jednego radia i pokazuje tylko niepowodzenie.
+    pub(crate) fn watch_release(
+        &self,
+        rig_id: RigId,
+        result: tokio::task::JoinHandle<Result<(), CatRuntimeError>>,
+    ) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            if let Ok(Err(error)) = result.await {
+                this.notices
+                    .send(ToastSeverity::Warning, this.failure(&rig_id, &error));
+            }
+        });
+    }
+
+    /// Czeka w tle na wynik „STOP nadawania” i mówi, które radia nie potwierdziły odbioru.
+    pub(crate) fn watch_stop(
+        &self,
+        result: tokio::task::JoinHandle<Vec<(RigId, CatRuntimeError)>>,
+    ) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let Ok(failed) = result.await else { return };
+            if failed.is_empty() {
+                this.notices
+                    .send(ToastSeverity::Success, Msg::new(key::TX_STOP_DONE));
+            }
+            for (rig_id, error) in &failed {
+                this.notices
+                    .send(ToastSeverity::Error, this.failure(rig_id, error));
+            }
+        });
+    }
+
+    /// Czeka w tle na los potwierdzenia operatora i mówi, czy zostało przyjęte.
+    pub(crate) fn watch_confirmation(
+        &self,
+        rigs: Vec<RigId>,
+        result: tokio::task::JoinHandle<Result<(), CatRuntimeError>>,
+    ) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let Ok(result) = result.await else { return };
+            let (severity, message) = match result {
+                Ok(()) => (ToastSeverity::Success, key::TX_CONFIRM_DONE),
+                Err(CatRuntimeError::Hub(RigHubError::TxArbiter(
+                    TxArbiterError::ExternalTransmitActive { .. },
+                ))) => (ToastSeverity::Error, key::TX_CONFIRM_REFUSED_TX),
+                Err(CatRuntimeError::Hub(RigHubError::TxArbiter(
+                    TxArbiterError::AlreadyRequesting { .. },
+                ))) => (ToastSeverity::Warning, key::TX_CONFIRM_REFUSED_BUSY),
+                Err(_) => (ToastSeverity::Warning, key::TX_CONFIRM_REFUSED_CHANGED),
+            };
+            let names: Vec<String> = rigs.iter().map(|rig_id| this.label(rig_id)).collect();
+            this.notices
+                .send(severity, Msg::new(message).arg("rig", names.join(", ")));
+        });
+    }
+}
+
+/// Nazwa radia z konfiguracji, a bez niej jego identyfikator.
+pub(crate) fn rig_label(station: Option<&CatStationConfig>, rig_id: &RigId) -> String {
+    station
+        .into_iter()
+        .flat_map(|station| &station.rigs)
+        .find(|rig| rig.id == *rig_id && !rig.display_name.trim().is_empty())
+        .map_or_else(|| rig_id.to_string(), |rig| rig.display_name.clone())
+}
+
 impl SpLogApp {
+    /// Kanał komunikatów o skutku OFF dla portu PTT.
+    pub(crate) fn tx_off_notices(&self) -> TxOffNotices {
+        TxOffNotices {
+            notices: self.runtime.notice_sender(),
+            labels: self
+                .cat
+                .runtime
+                .snapshot()
+                .rigs
+                .into_keys()
+                .map(|rig_id| (rig_id.clone(), self.rig_label(&rig_id)))
+                .collect(),
+        }
+    }
+
+    /// Stan nadawania do pokazania w tej klatce.
+    pub(crate) fn tx_shown(&self) -> TxShown {
+        // Licznik przed migawką: żądanie zakończone pomiędzy odczytami ma już w niej wynik.
+        let pending = self.cat.runtime.tx_request_in_flight();
+        TxShown::of(&self.cat.runtime.snapshot(), pending, self.cat.ptt_active)
+    }
+
+    /// Nazwa stanu i radia, którego dotyczy.
+    pub(crate) fn tx_shown_text(&self, shown: &TxShown, receiving: &str) -> String {
+        let words = shown.words(receiving, self.gui.appearance.language);
+        match shown.rig() {
+            Some(rig_id) => format!("{words}: {}", self.rig_label(rig_id)),
+            None => words,
+        }
+    }
+
+    /// Wskaźnik nadawania: nazwa stanu i radia. „TX nieznany” jest przyciskiem, który otwiera
+    /// okno stanu TX.
+    pub(crate) fn tx_state_indicator(&mut self, ui: &mut egui::Ui, receiving: &str, size: f32) {
+        let lang = self.gui.appearance.language;
+        let shown = self.tx_shown();
+        let rich = egui::RichText::new(self.tx_shown_text(&shown, receiving))
+            .size(size)
+            .strong()
+            .color(shown.color(&ui.palette()));
+        if matches!(shown, TxShown::Unknown(_)) {
+            if ui
+                .button(rich)
+                .on_hover_text(tr(key::TX_STATE_UNKNOWN_HINT, lang))
+                .clicked()
+            {
+                self.cat.tx_window.open();
+            }
+        } else {
+            ui.label(rich).on_hover_text(tr(key::VFO_PTT_TOOLTIP, lang));
+        }
+    }
+
     /// Nazwa radia z konfiguracji, a bez niej jego identyfikator.
     pub(crate) fn rig_label(&self, rig_id: &RigId) -> String {
-        self.config
-            .cat_station
-            .iter()
-            .flat_map(|station| &station.rigs)
-            .find(|rig| rig.id == *rig_id && !rig.display_name.trim().is_empty())
-            .map_or_else(|| rig_id.to_string(), |rig| rig.display_name.clone())
+        rig_label(self.config.cat_station.as_ref(), rig_id)
     }
 
     /// Mówi operatorowi, że watchdog przerwał nadawanie: które radio, po jakim czasie i czy
@@ -122,6 +365,7 @@ mod tests {
             active_tx: None,
             tx_state,
             shutting_down: false,
+            tx: crate::cat::tx_insight::TxInsight::default(),
         }
     }
 

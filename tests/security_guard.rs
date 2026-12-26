@@ -9696,6 +9696,74 @@ fn p1_f17_refusal_is_signalled_as_text_guard() {
     );
 }
 
+/// Blokadę TX bez odczytu z radia zdejmuje tylko człowiek w oknie stanu TX (`3.14`): nie REST,
+/// proxy, wtyczki, reguły, skrót ani zadanie w tle.
+#[test]
+fn v160_only_the_tx_window_confirms_receive() {
+    const WINDOW: &str = "src/gui/tx_status_window.rs";
+    // Droga potwierdzenia: okno -> runtime -> hub -> arbiter. Każde wywołanie jest jedno.
+    let route = [
+        (WINDOW, 1),
+        ("src/cat/runtime.rs", 1),
+        ("src/cat/hub.rs", 1),
+        ("src/cat/tx_arbiter.rs", 0),
+    ];
+    let tests = "src/cat/tx_confirm_tests.rs";
+    for path in p1_f17_tracked_sources("src") {
+        if path == tests {
+            continue;
+        }
+        let source = p1_f17_read(&path);
+        let lines: Vec<&str> = qa_code_lines(&source).collect();
+        let calls = lines
+            .iter()
+            .filter(|line| line.contains(".confirm_receive_by_operator("))
+            .count();
+        let allowed = route.iter().find(|(file, _)| *file == path);
+        assert_eq!(
+            calls,
+            allowed.map_or(0, |(_, calls)| *calls),
+            "{path}: only the TX state window may confirm receive for the operator"
+        );
+        let builds = lines
+            .iter()
+            .any(|line| line.contains("OperatorRxConfirmation {") && !line.contains("struct"));
+        assert_eq!(
+            builds,
+            path == WINDOW,
+            "{path}: only the TX state window may build the confirmation"
+        );
+    }
+    // Ani okno, ani potwierdzenie nie mają klawisza.
+    let shortcuts = p1_f17_read("src/gui/shortcuts.rs");
+    for name in ["TxStatus", "ConfirmReceive", "confirm_receive"] {
+        assert!(!shortcuts.contains(name), "no shortcut for {name}");
+    }
+}
+
+/// „STOP nadawania” umie tylko wyłączać: rozstrzyga się przed bramkami i nie woła ON.
+#[test]
+fn v160_stop_transmission_intent_can_only_turn_off() {
+    let source = p1_f17_read("src/gui/ptt_input.rs");
+    let body = source
+        .split("pub fn dispatch(")
+        .nth(1)
+        .and_then(|body| body.split("#[cfg(test)]").next())
+        .expect("dispatch body");
+    let stop = body
+        .split("if snapshot.intent == PttIntent::StopTransmission {")
+        .nth(1)
+        .and_then(|branch| branch.split("\n    }\n").next())
+        .expect("the stop branch");
+    assert!(stop.contains("port.stop_all()"));
+    assert!(!stop.contains("request_on"));
+    let first_gate = body.find("snapshot.pressed").expect("the first gate");
+    let decision = body
+        .find("PttIntent::StopTransmission")
+        .expect("the stop decision");
+    assert!(decision < first_gate, "no gate may stand before the stop");
+}
+
 // ============================================================================
 // P1-F16 — panic-free logbook pagination and filter-transition guards
 //

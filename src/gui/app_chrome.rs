@@ -299,7 +299,7 @@ impl SpLogApp {
     ///   statusu, dziennik, SFI, RST, profil) dobierane wg priorytetu do pozostałej
     ///   szerokości — komunikat skraca się wielokropkiem, reszta chowa się w całości.
     ///
-    /// Stan TX jest wyłącznie odczytem telemetrii (`cat.ptt_active`), tak jak w panelu VFO.
+    /// Stan TX pochodzi wyłącznie z arbitra i z odczytów radia, tak jak w panelu VFO.
     pub fn render_status_bar(&mut self, ui: &mut egui::Ui) {
         let panel = egui::Panel::bottom("bottom_status_bar").show(ui, |ui| {
             let lang = self.gui.appearance.language;
@@ -363,18 +363,16 @@ impl SpLogApp {
                     crate::gui::upload_queue_view::status_item(self, ui);
 
                     // Globalny wskaźnik nadawania: tekst + kolor (nie tylko kolorem).
-                    let (tx_label, tx_color) = if self.cat.ptt_active {
-                        ("🔴 TX ON", palette.tx)
-                    } else {
-                        ("⚫ RX", palette.text_muted)
-                    };
-                    ui.label(
-                        egui::RichText::new(tx_label)
-                            .size(TEXT_BODY)
-                            .strong()
-                            .color(tx_color),
-                    )
-                    .on_hover_text(tr(key::VFO_PTT_TOOLTIP, lang));
+                    let stop = ui
+                        .button(egui::RichText::new(tr(key::TX_STOP_BUTTON, lang)).strong())
+                        .on_hover_text(tr(key::TX_STOP_HINT, lang));
+                    if a11y::named(stop, tr(key::CMD_TX_STOP, lang)).clicked() {
+                        self.stop_transmission(
+                            crate::gui::ptt_input::PttActionSource::ScreenButton,
+                        );
+                    }
+                    let receiving = format!("{} · RX", tr(key::TX_STATE_RECEIVE, lang));
+                    self.tx_state_indicator(ui, &receiving, TEXT_BODY);
                     if let Some(countdown) = self.tx_watchdog_countdown(ui.ctx()) {
                         ui.label(
                             egui::RichText::new(countdown)

@@ -12,6 +12,7 @@ use crate::cat::rig::{RigCapabilities, RigCommand, RigError, RigState};
 use crate::cat::routing::{RigId, RigTarget};
 use crate::cat::runtime::CatRuntime;
 use crate::cat::server::RigServerCommand;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -384,4 +385,111 @@ pub(crate) async fn slow_flrig_server(slow: &'static str, delay: Duration) -> (u
         }
     });
     (port, log)
+}
+
+/// Zachowanie radia [`ScriptedRig`], zmieniane w trakcie testu.
+#[derive(Default)]
+pub(crate) struct RigScript {
+    pub(crate) log: CommandLog,
+    /// Stan PTT w radiu; test może go ustawić, jak mikrofon przy radiu.
+    pub(crate) transmits: AtomicBool,
+    /// Radio nie ma odczytu PTT: każdy stan pochodzi z pamięci sterownika.
+    pub(crate) no_ptt_reading: AtomicBool,
+    /// Radio przyjmuje OFF, ale dalej nadaje.
+    pub(crate) stuck: AtomicBool,
+    /// Radio jest samym odbiornikiem.
+    receiver_only: bool,
+}
+
+impl RigScript {
+    /// Ile razy radio dostało `SetPtt(on)`.
+    pub(crate) fn ptt_commands(&self, on: bool) -> usize {
+        let entry = format!("SetPtt({on})");
+        self.log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|line| **line == entry)
+            .count()
+    }
+}
+
+/// Radio sterowane przez [`RigScript`].
+struct ScriptedRig(Arc<RigScript>);
+
+impl RigBackend for ScriptedRig {
+    fn kind(&self) -> CatBackendKind {
+        CatBackendKind::Kenwood
+    }
+    fn capabilities(&self) -> RigCapabilities {
+        RigCapabilities {
+            ptt: !self.0.receiver_only,
+            ..RigCapabilities::all()
+        }
+    }
+    fn connect(&mut self) -> BoxFuture<'_, Result<(), RigError>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+    fn poll(&mut self) -> BoxFuture<'_, Result<RigState, RigError>> {
+        Box::pin(std::future::ready(Ok(RigState {
+            frequency_hz: 14_074_000,
+            ptt: self.0.transmits.load(Ordering::SeqCst),
+            connected: true,
+            ..Default::default()
+        })))
+    }
+    fn ptt_reading_fresh(&self) -> bool {
+        !self.0.no_ptt_reading.load(Ordering::SeqCst)
+    }
+    fn execute<'a>(&'a mut self, command: &'a RigCommand) -> BoxFuture<'a, Result<(), RigError>> {
+        if let RigCommand::SetPtt(on) = command
+            && (*on || !self.0.stuck.load(Ordering::SeqCst))
+        {
+            self.0.transmits.store(*on, Ordering::SeqCst);
+        }
+        self.0
+            .log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(format!("{command:?}"));
+        Box::pin(std::future::ready(Ok(())))
+    }
+    fn disconnect(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
+}
+
+/// Runtime z radiami o podanych identyfikatorach, każde ze swoim [`RigScript`]. Pierwsze jest
+/// aktywnym celem odbiorczym. Identyfikator zaczynający się od `rx-` to sam odbiornik.
+pub(crate) async fn scripted_station(ids: &[&str]) -> (CatRuntime, Vec<(RigId, Arc<RigScript>)>) {
+    let mut hub = crate::cat::hub::RigHub::new();
+    let mut rigs = Vec::new();
+    for id in ids {
+        let script = Arc::new(RigScript {
+            receiver_only: id.starts_with("rx-"),
+            ..RigScript::default()
+        });
+        let rig_id = RigId::new(*id).expect("valid rig id");
+        let (service, mut handle) = crate::cat::service::RigService::spawn(
+            rig_id.clone(),
+            Box::new(ScriptedRig(Arc::clone(&script))),
+            Duration::from_millis(20),
+        );
+        handle.attach_join_handle(tokio::spawn(service.run()));
+        hub.register_rig(rig_id.clone(), handle)
+            .expect("register test rig");
+        rigs.push((rig_id, script));
+    }
+    let runtime = CatRuntime::with_hub(hub);
+    runtime.set_active_rx(RigTarget::rig_only(rigs[0].0.clone()));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    (runtime, rigs)
+}
+
+/// Nadawanie, które zaczął ktoś poza oknem programu (REST, proxy, klucz głosowy).
+pub(crate) async fn key_by_another_client(runtime: &CatRuntime, rig_id: &RigId) {
+    runtime
+        .request_tx_confirmed(rig_id.clone(), Duration::from_secs(2))
+        .await
+        .expect("the scripted radio transmits");
 }

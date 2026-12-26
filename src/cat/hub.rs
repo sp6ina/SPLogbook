@@ -30,7 +30,11 @@ use crate::cat::service::{
     RigServiceError, RigServiceHandle, RigServiceSnapshot, RigServiceState, TxWatchdogOutcome,
 };
 use crate::cat::tx_arbiter::{
-    PttCommandOutcome, TxArbiter, TxArbiterError, TxArbiterState, TxUnknownReason,
+    OperatorRxConfirmation, PttCommandOutcome, TxArbiter, TxArbiterError, TxArbiterState,
+    TxUnknownReason,
+};
+use crate::cat::tx_insight::{
+    TxInsight, TxJournal, TxJournalKind, TxReading, TxUnknownInfo, UnknownEpisode,
 };
 use crate::cat::tx_stop::{PttOffTicket, StationStop, TX_STOP_SETTLE_LIMIT, TxPermit, TxStopBoard};
 
@@ -53,6 +57,8 @@ pub struct RigHubSnapshot {
     pub tx_state: TxArbiterState,
     /// Czy hub znajduje się w trakcie procedury shutdown.
     pub shutting_down: bool,
+    /// Pobyt w `Unknown` i dziennik nadawania (`3.14`).
+    pub tx: TxInsight,
 }
 
 /// Błędy operacyjne węzła sterowania wieloradiowego [`RigHub`].
@@ -190,6 +196,9 @@ pub struct RigHub {
     cw_wpm: BTreeMap<RigId, u8>,
     /// Zatrzaski `PTT OFF` wszystkich radii, dostępne także bez blokady huba.
     tx_stop: Arc<TxStopBoard>,
+    /// Bieżący pobyt arbitra w `Unknown`.
+    unknown: Option<UnknownEpisode>,
+    tx_journal: TxJournal,
 }
 
 /// Prędkość przyjmowana do wyliczenia dzierżawy CW, gdy radio nie potwierdziło jeszcze
@@ -263,6 +272,8 @@ impl RigHub {
             shutting_down: false,
             cw_wpm: BTreeMap::new(),
             tx_stop: Arc::default(),
+            unknown: None,
+            tx_journal: TxJournal::default(),
         }
     }
 
@@ -277,8 +288,58 @@ impl RigHub {
             .publish(self.tx_arbiter.state(), self.tx_arbiter.cw_lease_rig());
     }
 
+    /// Zaczyna albo kończy opis pobytu w `Unknown`. Ponowne wejście w `Unknown` tego samego
+    /// radia (nieudane OFF) to nadal ten sam pobyt.
+    fn track_unknown(&mut self) {
+        match self.tx_arbiter.state() {
+            TxArbiterState::Unknown { rig_id, .. } => {
+                if self
+                    .unknown
+                    .as_ref()
+                    .is_none_or(|now| now.rig_id != *rig_id)
+                {
+                    self.unknown = Some(UnknownEpisode::new(rig_id.clone()));
+                }
+            }
+            _ => self.unknown = None,
+        }
+    }
+
+    /// Radia, które w stanie `Unknown` mogą nadawać: wskazane albo każdy nadajnik stacji.
+    fn suspects(&self, episode: &UnknownEpisode) -> BTreeSet<RigId> {
+        episode.rig_id.as_ref().map_or_else(
+            || {
+                self.services
+                    .iter()
+                    .filter(|(_, handle)| handle.snapshot().capabilities.ptt)
+                    .map(|(rig_id, _)| rig_id.clone())
+                    .collect()
+            },
+            |rig_id| BTreeSet::from([rig_id.clone()]),
+        )
+    }
+
+    /// Opis pobytu w `Unknown` dla okna.
+    fn unknown_info(&self) -> Option<TxUnknownInfo> {
+        let episode = self.unknown.as_ref()?;
+        Some(TxUnknownInfo {
+            since: episode.since,
+            since_utc: episode.since_utc,
+            generation: self.tx_arbiter.generation(),
+            suspects: self
+                .suspects(episode)
+                .iter()
+                .map(|rig_id| {
+                    let session = self.services.get(rig_id).map(RigServiceHandle::snapshot);
+                    episode.suspect(rig_id, session.as_ref())
+                })
+                .collect(),
+        })
+    }
+
     /// Ogłasza zmianę stanu arbitra: zatrzaskom i subskrybentom zdarzeń.
-    fn announce_tx(&self, rig_id: &RigId, receiver: Option<&ReceiverId>) {
+    fn announce_tx(&mut self, rig_id: &RigId, receiver: Option<&ReceiverId>) {
+        self.track_unknown();
         self.publish_tx();
         let _ = self.event_tx.send(RoutedRigEvent::new(
             rig_id.clone(),
@@ -684,6 +745,7 @@ impl RigHub {
 
     /// Sprawdza stan zdrowia sesji radiowych powiązanych z arbitrem TX i przełącza arbiter w `Unknown` w razie awarii.
     pub fn poll_service_health(&mut self) {
+        self.track_unknown();
         self.publish_tx();
         if let Some(target) = self.tx_arbiter.active_target().cloned()
             && let Some(handle) = self.services.get(&target)
@@ -1107,6 +1169,15 @@ impl RigHub {
         mut ticket: PttOffTicket,
         deadline: tokio::time::Instant,
     ) -> Result<(), RigHubError> {
+        self.track_unknown();
+        if let Some(episode) = &mut self.unknown
+            && episode.rig_id.as_ref().is_none_or(|rig| rig == target_rig)
+            && ticket.requested_at() >= episode.since
+        {
+            episode
+                .off_tried
+                .insert(target_rig.clone(), ticket.requested_at());
+        }
         if !self.services.contains_key(target_rig) {
             return Err(RigHubError::RigNotFound(target_rig.clone()));
         }
@@ -1162,7 +1233,11 @@ impl RigHub {
         } else {
             TxUnknownReason::ReleaseTimeout
         };
-        hub.tx_arbiter.set_unknown(Some(target_rig.clone()), reason);
+        // Milczenie jednego radia nie mówi nic o pozostałych: stan bez wskazanego radia
+        // zostaje stanem całej stacji.
+        let suspect =
+            (!hub.tx_arbiter.requires_broadcast_emergency_release()).then(|| target_rig.clone());
+        hub.tx_arbiter.set_unknown(suspect, reason);
         hub.announce_tx(target_rig, receiver.as_ref());
         Err(RigHubError::Service(failure))
     }
@@ -1232,6 +1307,67 @@ impl RigHub {
         let result = line.wait_stop_cw(ticket, deadline).await;
         self.end_local_cw(rig_id);
         result.map_err(RigHubError::Service)
+    }
+
+    /// Zdejmuje blokadę TX decyzją operatora, który sprawdził radio (`3.14`).
+    ///
+    /// Odrzuca ją, gdy radio nie dostało jeszcze OFF w tym stanie, gdy odczyt po OFF mówi TX,
+    /// gdy stan zmienił się od chwili, którą operator widział, albo gdy wskazano inne radio.
+    /// Radio, które jednak odpowiedziało RX, zdejmuje blokadę zwykłą drogą, bez decyzji
+    /// operatora. Potwierdzenie nie zmienia `state.ptt` ani konfiguracji.
+    ///
+    /// Zwraca radia, które zwolniła decyzja operatora.
+    pub fn confirm_receive_by_operator(
+        &mut self,
+        confirmation: &OperatorRxConfirmation,
+    ) -> Result<BTreeSet<RigId>, RigHubError> {
+        if self.shutting_down {
+            return Err(RigHubError::HubShuttingDown);
+        }
+        self.track_unknown();
+        let info = self.unknown_info();
+        let suspects = info.as_ref().map_or(&[][..], |info| &info.suspects);
+        for rig in suspects {
+            if matches!(rig.reading, TxReading::Transmit(_)) {
+                return Err(TxArbiterError::ExternalTransmitActive {
+                    rig_id: rig.rig_id.clone(),
+                }
+                .into());
+            }
+            if !rig.off_tried {
+                return Err(TxArbiterError::ResyncFailed(format!(
+                    "radio '{}' nie dostało jeszcze PTT OFF w tym stanie",
+                    rig.rig_id
+                ))
+                .into());
+            }
+        }
+        let transmitters = suspects.iter().map(|rig| rig.rig_id.clone()).collect();
+        let answered = match suspects {
+            [rig] if confirmation.rigs.contains(&rig.rig_id) => match rig.reading {
+                TxReading::Receive(at) => Some((rig.rig_id.clone(), at)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((rig_id, at)) = answered {
+            self.tx_arbiter
+                .resync_with_fresh_audit(&rig_id, true, Some(at))?;
+            self.announce_tx(&rig_id, None);
+            return Ok(BTreeSet::new());
+        }
+        self.tx_arbiter
+            .confirm_receive_by_operator(confirmation, &transmitters)?;
+        for rig_id in &confirmation.rigs {
+            // Czuwanie dotyczyło nadawania, które operator właśnie uznał za zakończone.
+            if let Some(handle) = self.services.get(rig_id) {
+                handle.tx_stop().set_alarm(None);
+            }
+            self.tx_journal
+                .push(rig_id.clone(), TxJournalKind::OperatorConfirmedReceive);
+            self.announce_tx(rig_id, None);
+        }
+        Ok(confirmation.rigs.clone())
     }
 
     /// Prędkość CW, z jaką radio nadaje tekst `SendCw`: ostatnia przyjęta przez radio
@@ -1363,6 +1499,10 @@ impl RigHub {
             active_tx: self.active_tx.as_ref().map(|t| t.target().clone()),
             tx_state,
             shutting_down: self.shutting_down,
+            tx: TxInsight {
+                unknown: self.unknown_info(),
+                journal: self.tx_journal.entries(),
+            },
         }
     }
 
@@ -1376,7 +1516,7 @@ impl RigHub {
     /// 5. Czyści rejestr sesji, cele focusu i oczekujące żądania.
     pub async fn shutdown(&mut self, timeout: Duration) -> Result<(), RigHubError> {
         self.publish_tx();
-        let stop = self.tx_stop.stop_all();
+        let stop = self.tx_stop.stop_all(&[]);
         self.shutdown_after(stop, timeout).await
     }
 

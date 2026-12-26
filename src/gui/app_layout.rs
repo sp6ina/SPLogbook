@@ -700,6 +700,7 @@ impl SpLogApp {
         }
 
         crate::gui::cat_diagnostics::render_cat_diagnostics_window(self, ctx);
+        crate::gui::tx_status_window::render_tx_status_window(self, ctx);
 
         // Zamknięty terminal z otwartym ostrzeżeniem D-02 też trafia do `render`, które zdejmuje
         // jego bramkę modalną (`10B.1g`, `F-MED-07`).

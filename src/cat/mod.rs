@@ -34,6 +34,9 @@ mod tcp;
 pub(crate) mod test_support;
 pub mod tune;
 pub mod tx_arbiter;
+#[cfg(test)]
+mod tx_confirm_tests;
+pub mod tx_insight;
 pub mod tx_stop;
 pub mod winkeyer;
 

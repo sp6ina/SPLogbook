@@ -106,7 +106,7 @@ impl SpLogApp {
         intent: crate::gui::ptt_input::PttIntent,
     ) -> crate::gui::ptt_input::PttDispatchOutcome {
         let snapshot = self.ptt_input_snapshot(source, intent);
-        let mut port = CatTransmitPort::from_runtime(&self.cat.runtime);
+        let mut port = CatTransmitPort::from_runtime(&self.cat.runtime, self.tx_off_notices());
         self.dispatch_ptt_with_port(snapshot, &mut port)
     }
 
@@ -222,6 +222,19 @@ impl SpLogApp {
     pub fn stop_voice_keyer(&self) {
         self.voice_keyer.tx.request_stop();
         crate::media::voice_keyer::request_stop();
+    }
+
+    /// „STOP nadawania”: jednym poleceniem klucz głosowy, CW, PTT na każdym radiu, które może
+    /// nadawać albo samo zgłasza nadawanie, i `Halt Tx` w połączonych programach WSJT-X.
+    ///
+    /// Umie tylko wyłączać, więc działa także przy fokusie w polu tekstu i otwartym oknie.
+    pub fn stop_transmission(&mut self, source: crate::gui::ptt_input::PttActionSource) {
+        self.stop_voice_keyer();
+        self.abort_cw();
+        let _ = self.dispatch_ptt(source, crate::gui::ptt_input::PttIntent::StopTransmission);
+        if !self.digital.wsjtx.clients.is_empty() {
+            self.halt_wsjtx(None, false);
+        }
     }
 
     pub fn stop_rotor(&mut self) {
@@ -657,13 +670,19 @@ pub(crate) const MAX_VFO_HZ: u64 = 300_000_000_000;
 /// Nie konstruuje `RigCommand::SetPtt`, nie omija arbitra i nie ponawia żądań.
 struct CatTransmitPort {
     runtime: crate::cat::runtime::CatRuntime,
+    /// Radio aktywne: tylko ono dostaje PTT ON.
     rig_id: Option<crate::cat::routing::RigId>,
+    /// Kto mówi operatorowi, że radio nie potwierdziło odbioru po OFF.
+    notices: crate::gui::tx_status::TxOffNotices,
     shutting_down: bool,
 }
 
 impl CatTransmitPort {
     /// Buduje kanał nadawczy z bieżącego stanu CAT (bez otwierania żadnego transportu).
-    fn from_runtime(runtime: &crate::cat::runtime::CatRuntime) -> Self {
+    fn from_runtime(
+        runtime: &crate::cat::runtime::CatRuntime,
+        notices: crate::gui::tx_status::TxOffNotices,
+    ) -> Self {
         let snapshot = runtime.snapshot();
         let rig_id = snapshot
             .active_tx
@@ -678,6 +697,7 @@ impl CatTransmitPort {
         Self {
             runtime: runtime.clone(),
             rig_id,
+            notices,
             shutting_down: snapshot.shutting_down,
         }
     }
@@ -704,9 +724,31 @@ impl crate::gui::ptt_input::PttTransmitPort for CatTransmitPort {
     }
 
     fn request_off(&mut self) -> Result<(), crate::gui::ptt_input::PttPortError> {
-        let rig_id = self.ensure_ready()?;
-        self.runtime
-            .release_tx(rig_id, std::time::Duration::from_millis(1500));
+        if self.shutting_down {
+            return Err(crate::gui::ptt_input::PttPortError::RequestChannelClosed);
+        }
+        // OFF należy do radia, które ma nadawanie, a nie do aktywnej zakładki (`3.14`).
+        let mut rigs = self.runtime.keyed_rigs();
+        if rigs.is_empty() {
+            rigs.push(self.ensure_ready()?);
+        }
+        for rig_id in rigs {
+            let result = self
+                .runtime
+                .release_tx(rig_id.clone(), crate::gui::tx_status::TX_OFF_TIMEOUT);
+            self.notices.watch_release(rig_id, result);
+        }
+        Ok(())
+    }
+
+    fn stop_all(&mut self) -> Result<(), crate::gui::ptt_input::PttPortError> {
+        if self.shutting_down {
+            return Err(crate::gui::ptt_input::PttPortError::RequestChannelClosed);
+        }
+        let result = self
+            .runtime
+            .stop_transmission(crate::gui::tx_status::TX_OFF_TIMEOUT);
+        self.notices.watch_stop(result);
         Ok(())
     }
 }

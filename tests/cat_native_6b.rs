@@ -1321,6 +1321,7 @@ fn voice_keyer_ptt_fails_safe_without_fallback() {
         active_rx: None,
         tx_state: TxArbiterState::Idle,
         shutting_down: false,
+        tx: splogbook::cat::tx_insight::TxInsight::default(),
     };
     let tx_rig = snap
         .active_tx

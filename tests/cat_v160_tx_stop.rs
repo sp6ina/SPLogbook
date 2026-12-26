@@ -612,7 +612,7 @@ async fn random_run(seed: u64) {
                     });
                 }
             }
-            3 | 4 => runtime.release_tx(rig.clone(), limit),
+            3 | 4 => drop(runtime.release_tx(rig.clone(), limit)),
             5 => drop(runtime.release_tx_confirmed(rig.clone(), limit)),
             6 => runtime.set_frequency(7_000_000 + dice.roll(1000)),
             _ => link_lost.store(true, Ordering::SeqCst),

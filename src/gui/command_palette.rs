@@ -78,6 +78,24 @@ pub(crate) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        label_key: key::CMD_TX_STOP,
+        group: key::MENU_RADIO,
+        action: None,
+        keywords: "stop tx halt abort emergency ptt off cw voice wsjt-x nadawanie zatrzymaj",
+        run: |app| {
+            app.stop_transmission(crate::gui::ptt_input::PttActionSource::CommandPalette);
+        },
+    },
+    Command {
+        label_key: key::CMD_TX_STATUS,
+        group: key::MENU_RADIO,
+        action: None,
+        keywords: "tx unknown reset lock state stan nieznany blokada reset",
+        run: |app| {
+            app.cat.tx_window.open();
+        },
+    },
+    Command {
         label_key: key::CMD_REFRESH_LOG,
         group: key::MENU_LOG,
         action: Some(AppAction::RefreshLog),
