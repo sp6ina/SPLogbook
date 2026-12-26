@@ -638,7 +638,7 @@ impl AwardKeys {
             .map(|p| {
                 crate::core::award_refs::split_reference_list(p)
                     .into_iter()
-                    .map(str::to_ascii_uppercase)
+                    .map(|park| crate::core::award_refs::park_of(park).to_ascii_uppercase())
                     .collect()
             })
             .unwrap_or_default();
@@ -1076,7 +1076,11 @@ impl AwardsEngine {
             AwardProgram::Sota => &self.sota,
             AwardProgram::Wwff => &self.wwff,
         };
-        let reference = reference.trim().to_uppercase();
+        let reference = match program {
+            AwardProgram::Pota => crate::core::award_refs::park_of(reference),
+            AwardProgram::Sota | AwardProgram::Wwff => reference.trim(),
+        };
+        let reference = reference.to_uppercase();
         !reference.is_empty() && !known.contains_key(&reference)
     }
     pub fn confirmed_wwff(&self) -> MemberView<'_> {
@@ -1433,6 +1437,28 @@ mod tests {
             Some("OKFF-0999".to_string())
         );
         assert_eq!(normalize_wwff_ref("not-wwff"), None);
+    }
+
+    /// ADIF 3.1.8: `@lokalizacja` mówi, z której części parku była stacja; park jest ten sam.
+    #[test]
+    fn v160_2c_every_park_of_a_list_counts_once_whatever_its_location() {
+        let mut qso = QsoRecord::new("K0TST", "20m", "CW");
+        qso.pota_ref = Some("US-4578@US-WY, us-0001,US-4578@US-CO".to_string());
+        assert_eq!(AwardKeys::of(&qso).pota, ["US-0001", "US-4578"]);
+        let mut engine = AwardsEngine::new();
+        engine.register_qso_record(&qso);
+        for (park, new) in [
+            ("US-4578", false),
+            ("US-4578@US-NE", false),
+            ("US-0001", false),
+            ("US-0002@US-CA", true),
+        ] {
+            assert_eq!(
+                engine.is_new_reference(crate::cluster::award_spots::AwardProgram::Pota, park),
+                new,
+                "{park}"
+            );
+        }
     }
 
     #[test]

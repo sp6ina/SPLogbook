@@ -3314,5 +3314,13 @@
   "gaps.way_none": "non si sa come conferma la stazione",
   "cmd.services": "Conferme e servizi",
   "cmd.fetch_all_services": "Scarica le nuove conferme da tutti i servizi",
-  "cmd.confirm_gaps": "Cosa posso ancora confermare"
+  "cmd.confirm_gaps": "Cosa posso ancora confermare",
+  "qso.my_wwff": "La mia area WWFF",
+  "qso.side_theirs": "Corrispondente",
+  "qso.side_mine": "La mia stazione",
+  "qso.pota_hint": "Parks on the Air. Separa più parchi con virgole, es. US-0001,US-0002. Posizione dopo @, es. US-4578@US-WY.",
+  "qso.wwff_hint": "World Wide Flora & Fauna. In Polonia SPFF, es. SPFF-0001; altrove es. DLFF, OKFF, KFF.",
+  "qso.fields_button": "Campi",
+  "qso.fields_title": "Campi del modulo QSO",
+  "qso.fields_hint": "Seleziona i campi da mostrare. Un campo nascosto compare da solo quando ha un valore, es. da uno spot."
 }

@@ -27,6 +27,8 @@ pub struct MyAwardRefs {
     pub sota: String,
     /// Własna referencja POTA (ADIF `MY_SIG_INFO`).
     pub pota: String,
+    /// Własny obszar WWFF (ADIF `MY_WWFF_REF`).
+    pub wwff: String,
 }
 
 /// Wartości pól korespondenta wpisane przez program (dziennik, callbook, QRZ/HamQTH)
@@ -256,6 +258,7 @@ impl QsoEntryState {
             my_refs: MyAwardRefs {
                 sota: config.station.sota_ref.clone().unwrap_or_default(),
                 pota: config.station.pota_ref.clone().unwrap_or_default(),
+                wwff: String::new(),
             },
             ..Default::default()
         }
@@ -298,10 +301,8 @@ impl QsoEntryState {
         }
         self.lookup.autofilled.callsign = callsign.to_string();
         let mut new = std::mem::take(&mut self.lookup.new_references);
-        new.retain(|a| {
-            self.references()
-                .contains(&(a.program, a.reference.as_str()))
-        });
+        let left = self.references();
+        new.retain(|a| left.contains(&(a.program, a.reference.as_str())));
         self.lookup.new_references = new;
     }
 
@@ -319,13 +320,17 @@ impl QsoEntryState {
         filled.wwff.clone_from(&self.wwff);
     }
 
-    /// Referencje korespondenta z formularza.
-    pub fn references(&self) -> [(AwardProgram, &str); 3] {
-        [
-            (AwardProgram::Pota, self.pota.trim()),
-            (AwardProgram::Sota, self.sota.trim()),
-            (AwardProgram::Wwff, self.wwff.trim()),
-        ]
+    /// Referencje korespondenta z formularza; każdy park z listy osobno.
+    pub fn references(&self) -> Vec<(AwardProgram, &str)> {
+        crate::core::award_refs::split_reference_list(&self.pota)
+            .into_iter()
+            .map(|park| (AwardProgram::Pota, park))
+            .chain([
+                (AwardProgram::Sota, self.sota.trim()),
+                (AwardProgram::Wwff, self.wwff.trim()),
+            ])
+            .filter(|(_, reference)| !reference.is_empty())
+            .collect()
     }
 
     /// Usuwa wszystko, co wynikało z kraju poprzedniego znaku.
@@ -481,6 +486,7 @@ mod tests {
             my_refs: MyAwardRefs {
                 sota: "AA/BB-001".to_string(),
                 pota: "XX-0001".to_string(),
+                wwff: "SPFF-0001".to_string(),
             },
             ..Default::default()
         };
@@ -492,6 +498,7 @@ mod tests {
             "the activation context persists"
         );
         assert_eq!(state.my_refs.pota, "XX-0001");
+        assert_eq!(state.my_refs.wwff, "SPFF-0001");
     }
 
     #[test]

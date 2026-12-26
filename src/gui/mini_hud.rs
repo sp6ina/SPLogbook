@@ -379,6 +379,7 @@ fn render_hud_body(app: &mut SpLogApp, ui: &mut egui::Ui, exit_compact: &mut boo
         }
 
         app.render_call_suggestions(ui, 4);
+        crate::gui::reference_fields::render_summary(app, ui);
 
         ui.separator();
 
@@ -470,6 +471,7 @@ fn render_operating_bar(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 }
             });
         });
+        crate::gui::reference_fields::render_summary(app, ui);
         crate::gui::qso_entry::handle_form_keys(app, ui, &fields, popup_open_at_start);
     });
 

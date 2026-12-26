@@ -835,6 +835,9 @@ pub struct AppConfig {
     /// Które zdarzenia dają dźwięk i komunikat.
     #[serde(default)]
     pub notifications: NotificationSettings,
+    /// Widoczne pola referencji formularza QSO (`v1.6.0` `2C`).
+    #[serde(default)]
+    pub entry_fields: EntryFieldSettings,
     /// `v1.6.0` `3A`: źródła danych pobierane w tle.
     pub data_sources: DataSourceSettings,
     /// Widok mapy świata.
@@ -1015,6 +1018,7 @@ impl std::fmt::Debug for AppConfig {
             .field("theme_custom", &self.theme_custom)
             .field("spot_colors", &self.spot_colors)
             .field("notifications", &self.notifications)
+            .field("entry_fields", &self.entry_fields)
             .field("data_sources", &self.data_sources)
             .field("world_map", &self.world_map)
             .field("antenna_compare", &self.antenna_compare)
@@ -1047,6 +1051,38 @@ impl Default for NotificationSettings {
             qso_saved_sound: true,
             band_opening: true,
             space_weather: true,
+        }
+    }
+}
+
+/// Pola referencji pokazywane w formularzu QSO; domyślnie wszystkie. Ukryte pole z wartością
+/// i tak jest widoczne.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct EntryFieldSettings {
+    pub pota: bool,
+    pub wwff: bool,
+    pub sota: bool,
+    pub iota: bool,
+    pub state: bool,
+    pub pga: bool,
+    pub my_pota: bool,
+    pub my_wwff: bool,
+    pub my_sota: bool,
+}
+
+impl Default for EntryFieldSettings {
+    fn default() -> Self {
+        Self {
+            pota: true,
+            wwff: true,
+            sota: true,
+            iota: true,
+            state: true,
+            pga: true,
+            my_pota: true,
+            my_wwff: true,
+            my_sota: true,
         }
     }
 }
@@ -2415,6 +2451,7 @@ impl Default for AppConfig {
             theme_custom: ThemeCustomization::default(),
             spot_colors: SpotColors::default(),
             notifications: NotificationSettings::default(),
+            entry_fields: EntryFieldSettings::default(),
             data_sources: DataSourceSettings::default(),
             world_map: WorldMapSettings::default(),
             antenna_compare: AntennaCompareSettings::default(),

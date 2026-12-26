@@ -362,13 +362,16 @@ fn validate_sota_format(value: &str) -> Option<QsoWarning> {
     }
 }
 
-/// Zwraca ostrzeżenie, jeśli niepusty napis nie pasuje do formatu POTA
-/// (XX-NNNN, np. SP-0001). Walidacja miękka — nie blokuje zapisu.
+/// Zwraca ostrzeżenie, jeśli niepusty napis nie pasuje do formatu POTA (`POTARefList` w ADIF
+/// 3.1.8: parki po przecinku, numer z 4 albo 5 cyfr, opcjonalna `@lokalizacja` ISO 3166-2).
+/// Walidacja miękka — nie blokuje zapisu.
 fn validate_pota_format(value: &str) -> Option<QsoWarning> {
     static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9]{1,4}-\d{4}$").unwrap());
-    let trimmed = value.trim();
-    if trimmed.is_empty() || re.is_match(trimmed) {
+    let re = RE.get_or_init(|| {
+        Regex::new(r"^[A-Za-z0-9]{1,4}-\d{4,5}(@[A-Za-z]{2}-[A-Za-z0-9]{1,3})?$").unwrap()
+    });
+    let parks = crate::core::award_refs::split_reference_list(value);
+    if value.trim().is_empty() || (!parks.is_empty() && parks.iter().all(|p| re.is_match(p))) {
         None
     } else {
         Some(QsoWarning::Pota(value.to_string()))
@@ -381,6 +384,21 @@ fn validate_wwff_format(value: &str) -> Option<QsoWarning> {
     let trimmed = value.trim();
     let ok = trimmed.is_empty() || crate::core::awards::normalize_wwff_ref(trimmed).is_some();
     (!ok).then(|| QsoWarning::Wwff(value.to_string()))
+}
+
+/// Uwaga o formacie referencji wpisywanej w polu formularza; ta sama reguła co
+/// [`QsoRecord::warnings`].
+#[must_use]
+pub fn reference_warning(
+    program: crate::cluster::award_spots::AwardProgram,
+    value: &str,
+) -> Option<QsoWarning> {
+    use crate::cluster::award_spots::AwardProgram;
+    match program {
+        AwardProgram::Pota => validate_pota_format(value),
+        AwardProgram::Sota => validate_sota_format(value),
+        AwardProgram::Wwff => validate_wwff_format(value),
+    }
 }
 
 impl QsoRecord {
@@ -949,6 +967,35 @@ mod tests {
         let mut q = valid_qso();
         q.pota_ref = Some("SP-001".to_string());
         assert_eq!(q.warnings(), vec![QsoWarning::Pota("SP-001".to_string())]);
+    }
+
+    /// ADIF 3.1.8 `POTARefList`: kilka parków, numer z 4 albo 5 cyfr, opcjonalna lokalizacja.
+    #[test]
+    fn v160_2c_a_list_of_pota_parks_is_a_valid_reference() {
+        for good in [
+            "US-0001,US-0002",
+            "US-0001, us-0002",
+            "US-12345",
+            "US-4578@US-WY",
+            "VE-5082@CA-AB,K-0817",
+        ] {
+            let mut q = valid_qso();
+            q.pota_ref = Some(good.to_string());
+            q.my_pota_ref = Some(good.to_string());
+            assert_eq!(q.warnings(), [], "{good}");
+        }
+        for bad in [
+            "US-0001,US-1",
+            "US-0001;US-0002",
+            "US-123456",
+            "US-0001@",
+            "US-0001@Wyoming",
+            ",",
+        ] {
+            let mut q = valid_qso();
+            q.pota_ref = Some(bad.to_string());
+            assert_eq!(q.warnings(), [QsoWarning::Pota(bad.to_string())], "{bad}");
+        }
     }
 
     #[test]

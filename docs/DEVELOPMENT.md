@@ -475,9 +475,9 @@ neither read nor emitted.
 5. **Conflicts are explicit.** Consistent representations are merged without loss; contradictory
    ones reject that record with `AdifRecordError::ConflictingPotaRepresentation` naming both
    values. An uninterpretable `SIG` value is reported as an import notice, never guessed.
-6. **The form has sides.** `QsoEntryState` carries `my_sota`/`my_pota` (activation context,
-   prefilled from the station profile, preserved across the per-QSO reset) and `sota`/`pota`
-   (correspondent, filled by a spot or typed).
+6. **The form has sides.** `QsoEntryState` carries `my_refs` (own SOTA, POTA and WWFF: activation
+   context, SOTA and POTA prefilled from the station profile, preserved across the per-QSO reset) and
+   `sota`/`pota`/`wwff` (correspondent, filled by a spot or typed).
    `SpLogApp::draft_qso_from_entry` is the single, pure, clock-free form→record mapping.
 7. **SOTA CSV V2** uses each record's own `MY_SOTA_REF` for column 3 instead of one dialog value
    for the whole file, and leaves column 3 empty for a chaser.

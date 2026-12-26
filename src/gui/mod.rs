@@ -68,6 +68,7 @@ pub mod ptt_input;
 pub mod qsl_designer;
 pub mod qsl_manager;
 pub mod qso_entry;
+pub(crate) mod reference_fields;
 pub mod satellites;
 pub mod send_spot;
 pub mod services_view;

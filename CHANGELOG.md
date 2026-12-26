@@ -306,9 +306,20 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   short or the long path. Nothing is tuned or turned without a click, and the list does not change its order
   under the pointer or the keyboard focus. Bands and modes without a transmitter can be switched off, and a
   station can be hidden for an hour. The stations of the list are marked on the world map.
+- POTA, WWFF and SOTA references of both stations in the entry form and in the QSO edit window: the
+  column "Other station" and the column "My station", which are never mixed. New are the park of the other
+  station, which a clicked spot already filled in without showing it, and the own WWFF area. Several POTA
+  parks can be typed or pasted as a list and each counts for the awards. A new reference and a wrong format
+  are marked next to the field before the save.
+- "Fields" in the entry form chooses which reference fields are shown. All are shown by default, and
+  a hidden field appears while it has a value, for example from a spot.
+- Plugins can read and set `my_wwff_ref`.
 
 ### Changed
 
+- ADIF export: a QSO with a WWFF area gets `SIG=WWFF` + `SIG_INFO` (`MY_SIG` for the own area) besides
+  `WWFF_REF`, because WWFF Logsearch reads only this pair. When the same side has a POTA park, `SIG` stays
+  with POTA. An activity from an imported file is not changed.
 - The online services window opens on "Confirmations and services".
 - QRZ, HamQTH, HRDLog and Cloudlog receive one QSO in a request, Club Log up to 100 with a token.
 - The file `upload_queue.json` is moved into the database once and renamed. Interrupted uploads of earlier
@@ -374,6 +385,8 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 
 ### Fixed
 
+- A list of POTA parks, a five-digit park number and a park with a location (`US-4578@US-WY`) no longer give
+  a false format warning, and the location does not make a second park in the awards.
 - LoTW: confirmations could be missed when another program had downloaded them before, because the query had
   no date. A cut report is no longer taken as complete.
 - A QSO without its own station callsign was sent without any. It now goes with the callsign of its log

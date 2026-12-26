@@ -640,6 +640,7 @@ impl SpLogApp {
         self.render_adif_import(ctx);
         self.poll_return_focus();
         render_column_settings(self, ctx);
+        crate::gui::reference_fields::render_entry_fields_window(self, ctx);
         render_statistics_window(self, ctx);
         crate::gui::cluster_panel::render_add_cluster_dialog(self, ctx);
         crate::gui::multi_op_window::render_multi_op_window(self, ctx);

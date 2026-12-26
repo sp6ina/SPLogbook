@@ -1275,6 +1275,7 @@ pub fn render_edit_qso_dialog(app: &mut SpLogApp, ctx: &egui::Context) {
                             qso.iota = (!value.is_empty()).then(|| value.to_uppercase());
                         }
                     });
+                    crate::gui::reference_fields::render_qso_references(ui, qso, lang);
                     ui.horizontal(|ui| {
                         ui.label(tr(key::QSO_COMMENT, lang));
                         let mut value = qso.comment.clone().unwrap_or_default();

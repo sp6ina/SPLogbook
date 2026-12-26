@@ -56,6 +56,7 @@ impl SpLogApp {
             || windows.show_column_settings
             || windows.show_station_profiles_window
             || windows.show_entry_commands
+            || windows.show_entry_fields
             || self.gui.workspace.page_rename.is_some()
             || self.contest.show_custom_editor
             || self.cluster.show_add_cluster_dialog
@@ -103,7 +104,7 @@ impl SpLogApp {
         let chrome = &mut self.gui.chrome;
         let dialogs = &mut self.gui.dialogs;
         let windows = &mut self.gui.windows;
-        let flags: [&mut bool; 39] = [
+        let flags: [&mut bool; 40] = [
             &mut chrome.show_command_palette,
             &mut dialogs.advanced_filter_dialog.is_open,
             &mut dialogs.send_spot_dialog.is_open,
@@ -135,6 +136,7 @@ impl SpLogApp {
             &mut windows.show_column_settings,
             &mut windows.show_station_profiles_window,
             &mut windows.show_entry_commands,
+            &mut windows.show_entry_fields,
             &mut self.contest.show_custom_editor,
             &mut self.cluster.show_add_cluster_dialog,
             &mut self.duplicates.show_window,

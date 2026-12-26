@@ -3314,5 +3314,13 @@
   "gaps.way_none": "it is not known how the station confirms",
   "cmd.services": "Confirmations and services",
   "cmd.fetch_all_services": "Download new confirmations from all services",
-  "cmd.confirm_gaps": "What I can still confirm"
+  "cmd.confirm_gaps": "What I can still confirm",
+  "qso.my_wwff": "My WWFF area",
+  "qso.side_theirs": "Other station",
+  "qso.side_mine": "My station",
+  "qso.pota_hint": "Parks on the Air. Separate several parks with commas, e.g. US-0001,US-0002. Location after @, e.g. US-4578@US-WY.",
+  "qso.wwff_hint": "World Wide Flora & Fauna. In Poland SPFF, e.g. SPFF-0001; elsewhere e.g. DLFF, OKFF, KFF.",
+  "qso.fields_button": "Fields",
+  "qso.fields_title": "QSO form fields",
+  "qso.fields_hint": "Tick the fields to show. A hidden field appears by itself when it has a value, e.g. from a spot."
 }

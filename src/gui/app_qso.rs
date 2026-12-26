@@ -64,23 +64,20 @@ impl SpLogApp {
         } else {
             Some(self.entry.my_refs.sota.clone())
         };
-        qso.my_pota_ref = if self.entry.my_refs.pota.is_empty() {
-            None
-        } else {
-            Some(self.entry.my_refs.pota.clone())
+        let parks = |text: &str| {
+            let list = crate::core::award_refs::normalize_pota_list(text);
+            (!list.is_empty()).then_some(list)
         };
+        let area = |text: &str| (!text.trim().is_empty()).then(|| text.trim().to_uppercase());
+        qso.my_pota_ref = parks(&self.entry.my_refs.pota);
+        qso.my_wwff_ref = area(&self.entry.my_refs.wwff);
         qso.sota_ref = if self.entry.sota.is_empty() {
             None
         } else {
             Some(self.entry.sota.clone())
         };
-        qso.pota_ref = if self.entry.pota.is_empty() {
-            None
-        } else {
-            Some(self.entry.pota.clone())
-        };
-        let wwff = self.entry.wwff.trim();
-        qso.wwff_ref = (!wwff.is_empty()).then(|| wwff.to_string());
+        qso.pota_ref = parks(&self.entry.pota);
+        qso.wwff_ref = area(&self.entry.wwff);
         qso.qsl_via = if self.entry.qsl_manager.is_empty() {
             None
         } else {

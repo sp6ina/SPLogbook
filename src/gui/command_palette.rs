@@ -362,6 +362,15 @@ pub(crate) const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        label_key: key::QSO_FIELDS_TITLE,
+        group: key::MENU_LOG,
+        action: None,
+        keywords: "fields form pota wwff sota iota pga state",
+        run: |app| {
+            app.gui.windows.show_entry_fields = true;
+        },
+    },
+    Command {
         label_key: key::CMD_COLUMN_SETTINGS,
         group: key::MENU_LOG,
         action: None,

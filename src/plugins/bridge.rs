@@ -94,6 +94,8 @@ pub struct QsoSnapshot {
     pub my_sota_ref: String,
     /// Własna referencja POTA stacji logującej (ADIF `MY_SIG_INFO`) — F-19.
     pub my_pota_ref: String,
+    /// Własny obszar WWFF stacji logującej (ADIF `MY_WWFF_REF`).
+    pub my_wwff_ref: String,
     pub pga_ref: String,
     pub iota: String,
     pub state: String,
@@ -129,6 +131,7 @@ impl QsoSnapshot {
             "wwff_ref" => self.wwff_ref.clone(),
             "my_sota_ref" => self.my_sota_ref.clone(),
             "my_pota_ref" => self.my_pota_ref.clone(),
+            "my_wwff_ref" => self.my_wwff_ref.clone(),
             "pga_ref" => self.pga_ref.clone(),
             "iota" => self.iota.clone(),
             "state" => self.state.clone(),

@@ -5194,8 +5194,9 @@ fn s4_assert_fields(q: &QsoRecord) {
     assert_eq!(q.my_rig.as_deref(), Some("IC-7300"));
     assert_eq!(q.my_antenna.as_deref(), Some("Dipole"));
     assert_eq!(q.cnty.as_deref(), Some("MA,Middlesex"));
-    assert_eq!(q.sig.as_deref(), Some("WWFF"));
-    assert_eq!(q.sig_info.as_deref(), Some("SPFF-0001"));
+    // `v1.6.0` `2C`: para `SIG=WWFF` z tym samym obszarem co `WWFF_REF` nie jest drugą
+    // aktywnością; eksport tworzy ją z `WWFF_REF`. Inna aktywność zostaje bez zmian.
+    assert_eq!((&q.sig, &q.sig_info), (&None, &None));
     assert_eq!(q.my_sig.as_deref(), Some("SOTA"));
     assert_eq!(q.my_sig_info.as_deref(), Some("SP/BZ-001"));
     assert_eq!(q.wwff_ref.as_deref(), Some("SPFF-0001"));
@@ -5233,6 +5234,9 @@ fn s4_adif_fields_and_unknown_fields_survive_import_storage_and_export() {
 
     let exported = crate::core::adif::export_adif(&all, "SPLogbook", "SP6INA");
     assert!(!exported.contains("Author:"));
+    for pair in ["<SIG:4>WWFF<SIG_INFO:9>SPFF-0001", "<MY_SIG:4>SOTA"] {
+        assert!(exported.contains(pair), "{pair}: {exported}");
+    }
     let reparsed = crate::core::adif::parse_adif(&exported);
     assert_eq!(reparsed.len(), 1);
     s4_assert_fields(&reparsed[0]);

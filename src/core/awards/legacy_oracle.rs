@@ -257,7 +257,7 @@ impl LegacyAwards {
 
         if let Some(ref p) = qso.pota_ref {
             for token in crate::core::award_refs::split_reference_list(p) {
-                let p_clean = token.to_ascii_uppercase();
+                let p_clean = crate::core::award_refs::park_of(token).to_ascii_uppercase();
                 self.details_pota
                     .entry(p_clean.clone())
                     .or_default()
@@ -461,7 +461,8 @@ impl LegacyAwards {
 
         if let Some(p) = pota {
             for token in crate::core::award_refs::split_reference_list(p) {
-                self.worked_pota.insert(token.to_ascii_uppercase());
+                let park = crate::core::award_refs::park_of(token);
+                self.worked_pota.insert(park.to_ascii_uppercase());
             }
         }
 

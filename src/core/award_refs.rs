@@ -40,6 +40,9 @@ use std::collections::HashMap;
 /// Wartość pola `SIG`/`MY_SIG` dla programu Parks on the Air.
 pub const SIG_POTA: &str = "POTA";
 
+/// Wartość pola `SIG`/`MY_SIG` dla programu World Wide Flora & Fauna.
+pub const SIG_WWFF: &str = "WWFF";
+
 /// Separator listy `POTARefList` (ADIF 3.1.8).
 pub const POTA_REF_LIST_SEPARATOR: char = ',';
 
@@ -484,19 +487,78 @@ pub fn qso_reference_adif_fields(qso: &QsoRecord) -> Vec<(&'static str, String)>
         .adif_fields_beside_other_activity(other_activity)
 }
 
-/// ADIF fields of the non-POTA activities stored on a QSO (`MY_SIG` side first).
+/// Obszar WWFF wychodzi też parą `SIG=WWFF` + `SIG_INFO`, bo tylko ją opisuje WWFF Logsearch.
+/// Strona z parkiem POTA zostawia `SIG` programowi POTA, a obszar ma wtedy tylko `WWFF_REF`.
+fn wwff_sig_info(wwff: Option<&str>, pota: Option<&str>) -> Option<String> {
+    if pota.and_then(clean_value).is_some() {
+        return None;
+    }
+    let reference = clean_value(wwff?)?;
+    crate::core::awards::normalize_wwff_ref(&reference).map(|_| reference)
+}
+
+/// Usuwa z pól ADIF parę `SIG=WWFF`, którą eksport utworzyłby sam z `WWFF_REF`, żeby import
+/// własnego pliku nie zapisał drugiej aktywności. Każda inna para zostaje.
+pub fn drop_derived_wwff_sig<S: std::hash::BuildHasher>(fields: &mut HashMap<String, String, S>) {
+    for side in StationSide::ALL {
+        let (sig_tag, info_tag) = side.sig_fields();
+        let value = |tag: &str| fields.get(tag).map(String::as_str);
+        let wwff = value(&format!("{}WWFF_REF", side.adif_prefix()));
+        let derived = wwff_sig_info(wwff, value(AwardProgram::Pota.direct_field(side)));
+        let sig = value(sig_tag).and_then(clean_value);
+        if sig.as_deref() == Some(SIG_WWFF)
+            && derived.is_some()
+            && derived == value(info_tag).and_then(clean_value)
+        {
+            fields.remove(sig_tag);
+            fields.remove(info_tag);
+        }
+    }
+}
+
+/// Operator zmienił obszar WWFF: para `SIG=WWFF` z importu opisywałaby stary obszar, więc znika,
+/// a eksport utworzy ją z nowego.
+pub fn forget_wwff_sig(qso: &mut QsoRecord, side: StationSide) {
+    let (sig, info) = match side {
+        StationSide::Local => (&mut qso.my_sig, &mut qso.my_sig_info),
+        StationSide::Remote => (&mut qso.sig, &mut qso.sig_info),
+    };
+    let is_wwff = |sig: &str| sig.trim().eq_ignore_ascii_case(SIG_WWFF);
+    if sig.as_deref().is_some_and(is_wwff) {
+        *sig = None;
+        *info = None;
+    }
+}
+
+/// ADIF fields of the non-POTA activities stored on a QSO (`MY_SIG` side first), and of the
+/// WWFF areas on a side that has no other activity.
 pub fn other_sig_adif_fields(qso: &QsoRecord) -> Vec<(&'static str, String)> {
     let mut fields = Vec::new();
-    for (side, sig, info) in [
-        (StationSide::Local, &qso.my_sig, &qso.my_sig_info),
-        (StationSide::Remote, &qso.sig, &qso.sig_info),
+    for (side, sig, info, wwff, pota) in [
+        (
+            StationSide::Local,
+            &qso.my_sig,
+            &qso.my_sig_info,
+            &qso.my_wwff_ref,
+            &qso.my_pota_ref,
+        ),
+        (
+            StationSide::Remote,
+            &qso.sig,
+            &qso.sig_info,
+            &qso.wwff_ref,
+            &qso.pota_ref,
+        ),
     ] {
+        let (sig_tag, info_tag) = side.sig_fields();
         if let Some(sig) = sig {
-            let (sig_tag, info_tag) = side.sig_fields();
             fields.push((sig_tag, sig.clone()));
             if let Some(info) = info {
                 fields.push((info_tag, info.clone()));
             }
+        } else if let Some(reference) = wwff_sig_info(wwff.as_deref(), pota.as_deref()) {
+            fields.push((sig_tag, SIG_WWFF.to_string()));
+            fields.push((info_tag, reference));
         }
     }
     fields
@@ -587,6 +649,31 @@ pub fn split_reference_list(value: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Park bez dopisku `@lokalizacja` (ADIF 3.1.8): lokalizacja mówi, z której części parku była
+/// stacja, a do dyplomu liczy się sam park.
+#[must_use]
+pub fn park_of(reference: &str) -> &str {
+    let park = reference
+        .split_once('@')
+        .map_or(reference, |(park, _)| park);
+    park.trim()
+}
+
+/// Parki wpisane albo wklejone przez operatora jako `POTARefList`: przecinki, średniki i odstępy
+/// rozdzielają, litery są wielkie, powtórzenia znikają, a `@lokalizacja` zostaje.
+#[must_use]
+pub fn normalize_pota_list(text: &str) -> String {
+    let mut parks: Vec<String> = Vec::new();
+    for part in text.split(|c: char| c == POTA_REF_LIST_SEPARATOR || c == ';' || c.is_whitespace())
+    {
+        let part = part.to_uppercase();
+        if !part.is_empty() && !parks.contains(&part) {
+            parks.push(part);
+        }
+    }
+    parks.join(",")
+}
+
 /// Czy wartość niesie więcej niż jedną referencję listy.
 #[must_use]
 pub fn is_multi_reference(value: &str) -> bool {
@@ -625,6 +712,25 @@ mod tests {
         qso.my_pota_ref = my_pota.map(str::to_string);
         qso.pota_ref = pota.map(str::to_string);
         qso
+    }
+
+    #[test]
+    fn v160_2c_pasted_parks_become_one_clean_list() {
+        for (typed, list) in [
+            ("us-0001", "US-0001"),
+            ("us-0001,us-0002", "US-0001,US-0002"),
+            (
+                "US-0001; US-0002\tUS-0001 ,, us-0003",
+                "US-0001,US-0002,US-0003",
+            ),
+            ("us-4578@us-wy,US-4578@US-CO", "US-4578@US-WY,US-4578@US-CO"),
+            (" ; ", ""),
+        ] {
+            assert_eq!(normalize_pota_list(typed), list, "{typed:?}");
+            assert_eq!(normalize_pota_list(list), list);
+        }
+        assert_eq!(park_of("US-4578@US-WY"), "US-4578");
+        assert_eq!(park_of("US-0001"), "US-0001");
     }
 
     fn field_map(pairs: &[(&str, &str)]) -> HashMap<String, String> {

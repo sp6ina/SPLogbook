@@ -48,6 +48,8 @@ pub struct WindowState {
     pub show_station_profiles_window: bool,
     /// Lista poleceń pola znaku.
     pub show_entry_commands: bool,
+    /// Wybór widocznych pól formularza QSO.
+    pub show_entry_fields: bool,
 }
 
 impl Default for WindowState {
@@ -74,6 +76,7 @@ impl Default for WindowState {
             column_preset_name: String::new(),
             show_station_profiles_window: false,
             show_entry_commands: false,
+            show_entry_fields: false,
         }
     }
 }

@@ -302,14 +302,21 @@ impl SpLogApp {
             "rst_rcvd" => self.entry.rst_rcvd = value.to_string(),
             "comment" => self.entry.comment = value.to_string(),
             // F-19: pola bez prefiksu MY_ opisują korespondenta, pola MY_* własną stację.
-            "sota_ref" | "sota" => self.entry.sota = value.to_string(),
-            "pota_ref" | "pota" => self.entry.pota = value.to_string(),
+            "sota_ref" | "sota" => {
+                self.entry.sota = value.to_string();
+                self.refresh_new_references();
+            }
+            "pota_ref" | "pota" => {
+                self.entry.pota = value.to_string();
+                self.refresh_new_references();
+            }
             "wwff_ref" | "wwff" => {
                 self.entry.wwff = value.to_string();
                 self.refresh_new_references();
             }
             "my_sota_ref" | "my_sota" => self.entry.my_refs.sota = value.to_string(),
             "my_pota_ref" | "my_pota" => self.entry.my_refs.pota = value.to_string(),
+            "my_wwff_ref" | "my_wwff" => self.entry.my_refs.wwff = value.to_string(),
             "pga_ref" | "pga" => self.entry.pga = value.to_string(),
             "iota" => self.entry.iota = value.to_string(),
             "state" => self.entry.state = value.to_string(),
@@ -539,11 +546,17 @@ impl SpLogApp {
 
     /// Które referencje korespondenta z formularza są nowe do dyplomu.
     pub(crate) fn refresh_new_references(&mut self) {
-        let refs = self.entry.references();
-        let refs = refs.map(|(program, reference)| SpotAward {
-            program,
-            reference: reference.to_string(),
-        });
+        let refs = self.entry.references().into_iter();
+        // Wpis w trakcie pisania nie jest jeszcze referencją, więc nie jest też nową.
+        let refs: Vec<SpotAward> = refs
+            .filter(|(program, reference)| {
+                crate::core::qso::reference_warning(*program, reference).is_none()
+            })
+            .map(|(program, reference)| SpotAward {
+                program,
+                reference: reference.to_string(),
+            })
+            .collect();
         self.entry.lookup.new_references = self.new_references(refs.iter()).cloned().collect();
     }
 

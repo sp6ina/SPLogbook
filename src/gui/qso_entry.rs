@@ -4,6 +4,7 @@
 use crate::core::i18n::{Msg, key, tr};
 use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
+use crate::gui::reference_fields;
 use crate::gui::theme::{
     SPACE_MD, SPACE_SM, TEXT_BODY, ThemeExt, callsign_font, primary_button, secondary_button,
 };
@@ -308,7 +309,13 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         }
         field_responses.push(loc_resp.clone());
     });
-    ui.columns(2, |cols| {
+    let pga_shown = reference_fields::is_shown(
+        ui,
+        app.config.entry_fields.pga,
+        &app.entry.pga,
+        egui::Id::new("qso_entry_pga"),
+    );
+    ui.columns(if pga_shown { 2 } else { 1 }, |cols| {
         let qth_label = cols[0].label(tr(key::QSO_QTH, lang));
         let qth_resp = a11y::labelled(
             cols[0].add(
@@ -324,10 +331,14 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         {
             app.entry.pga = gmina.code.to_string();
         }
+        field_responses.push(qth_resp);
+        let Some(col) = cols.get_mut(1) else {
+            return;
+        };
 
-        let pga_label = cols[1].label(tr(key::QSO_PGA, lang));
+        let pga_label = col.label(tr(key::QSO_PGA, lang));
         let pga_resp = a11y::labelled(
-            cols[1].add(
+            col.add(
                 egui::TextEdit::singleline(&mut app.entry.pga)
                     .id(egui::Id::new("qso_entry_pga"))
                     .desired_width(f32::INFINITY),
@@ -337,136 +348,78 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         if pga_resp.changed() {
             app.entry.pga = app.entry.pga.to_uppercase();
         }
-        field_responses.push(qth_resp.clone());
-        field_responses.push(pga_resp.clone());
+        field_responses.push(pga_resp);
     });
-    // Referencje dyplomowe, własne referencje (F-19) i QSL via w jednej siatce
-    // „etykieta | pole”: długie etykiety DE/IT („Bundesstaat / Provinz”, „Il mio parco
-    // POTA”) nie wypychają pól poza szerokość panelu. Własne referencje stacji (`my_*`)
-    // to osobne pola, osobna strona QSO — nigdy nie są kopiowane do pól korespondenta.
+    // Referencje obu stron: korespondent i własna stacja (`my_*`) to osobne kolumny, wartości
+    // nigdy nie przechodzą między nimi (F-19).
+    reference_fields::render_entry_references(app, ui, &mut field_responses);
+    // IOTA, stan i QSL via w siatce „etykieta | pole”: długie etykiety DE/IT („Bundesstaat /
+    // Provinz”) nie wypychają pól poza szerokość panelu.
     egui::Grid::new("qso_refs_grid")
         .num_columns(2)
         .spacing([SPACE_MD, SPACE_SM])
         .show(ui, |ui| {
-            ui.label(format!("🏝 {}:", tr(key::QSO_IOTA, lang)));
-            ui.horizontal(|ui| {
-                let iota_resp = a11y::named(
-                    ui.add(
-                        egui::TextEdit::singleline(&mut app.entry.iota)
-                            .id(egui::Id::new("qso_entry_iota"))
-                            .desired_width(110.0)
-                            .hint_text("EU-001"),
-                    ),
-                    tr(key::QSO_IOTA, lang),
-                );
-                if iota_resp.changed() {
-                    app.entry.iota = app.entry.iota.to_uppercase();
-                }
-                if a11y::named(
-                    side_button(ui, "🔍"),
-                    tr(key::QSO_BROWSE_IOTA_TOOLTIP, lang),
-                )
-                .on_hover_text(tr(key::QSO_BROWSE_IOTA_TOOLTIP, lang))
-                .clicked()
-                {
-                    app.gui.dialogs.iota_dialog.open();
-                }
-                field_responses.push(iota_resp.clone());
-            });
-            ui.end_row();
-
-            ui.label(format!("🗺 {}:", tr(key::QSO_STATE, lang)));
-            ui.horizontal(|ui| {
-                let st_resp = a11y::named(
-                    ui.add(
-                        egui::TextEdit::singleline(&mut app.entry.state)
-                            .id(egui::Id::new("qso_entry_state"))
-                            .desired_width(110.0)
-                            .hint_text("CA"),
-                    ),
-                    tr(key::QSO_STATE, lang),
-                );
-                if st_resp.changed() {
-                    app.entry.state = app.entry.state.to_uppercase();
-                }
-                if a11y::named(
-                    side_button(ui, "🔍"),
-                    tr(key::QSO_BROWSE_STATES_TOOLTIP, lang),
-                )
-                .on_hover_text(tr(key::QSO_BROWSE_STATES_TOOLTIP, lang))
-                .clicked()
-                {
-                    app.gui.dialogs.states_dialog.open();
-                }
-                field_responses.push(st_resp.clone());
-            });
-            ui.end_row();
-
-            ui.label(format!("🏔 {}:", tr(key::QSO_SOTA, lang)));
-            let sota_resp = a11y::named(
-                ui.add(
-                    egui::TextEdit::singleline(&mut app.entry.sota)
-                        .id(egui::Id::new("qso_entry_sota"))
-                        .desired_width(110.0)
-                        .hint_text("SP/BZ-001"),
-                ),
-                tr(key::QSO_SOTA, lang),
-            );
-            if sota_resp.changed() {
-                app.entry.sota = app.entry.sota.to_uppercase();
-                app.refresh_new_references();
+            let visible = app.config.entry_fields;
+            let shown = |ui: &egui::Ui, enabled, value: &str, id: &str| {
+                reference_fields::is_shown(ui, enabled, value, egui::Id::new(id))
+            };
+            if shown(ui, visible.iota, &app.entry.iota, "qso_entry_iota") {
+                ui.label(format!("🏝 {}:", tr(key::QSO_IOTA, lang)));
+                ui.horizontal(|ui| {
+                    let iota_resp = a11y::named(
+                        ui.add(
+                            egui::TextEdit::singleline(&mut app.entry.iota)
+                                .id(egui::Id::new("qso_entry_iota"))
+                                .desired_width(110.0)
+                                .hint_text("EU-001"),
+                        ),
+                        tr(key::QSO_IOTA, lang),
+                    );
+                    if iota_resp.changed() {
+                        app.entry.iota = app.entry.iota.to_uppercase();
+                    }
+                    if a11y::named(
+                        side_button(ui, "🔍"),
+                        tr(key::QSO_BROWSE_IOTA_TOOLTIP, lang),
+                    )
+                    .on_hover_text(tr(key::QSO_BROWSE_IOTA_TOOLTIP, lang))
+                    .clicked()
+                    {
+                        app.gui.dialogs.iota_dialog.open();
+                    }
+                    field_responses.push(iota_resp.clone());
+                });
+                ui.end_row();
             }
-            field_responses.push(sota_resp.clone());
-            ui.end_row();
 
-            ui.label(format!("🏔 {}:", tr(key::QSO_MY_SOTA, lang)));
-            let my_sota_resp = a11y::named(
-                ui.add(
-                    egui::TextEdit::singleline(&mut app.entry.my_refs.sota)
-                        .id(egui::Id::new("qso_entry_my_sota"))
-                        .desired_width(110.0)
-                        .hint_text("SP/BZ-001"),
-                ),
-                tr(key::QSO_MY_SOTA, lang),
-            );
-            if my_sota_resp.changed() {
-                app.entry.my_refs.sota = app.entry.my_refs.sota.to_uppercase();
+            if shown(ui, visible.state, &app.entry.state, "qso_entry_state") {
+                ui.label(format!("🗺 {}:", tr(key::QSO_STATE, lang)));
+                ui.horizontal(|ui| {
+                    let st_resp = a11y::named(
+                        ui.add(
+                            egui::TextEdit::singleline(&mut app.entry.state)
+                                .id(egui::Id::new("qso_entry_state"))
+                                .desired_width(110.0)
+                                .hint_text("CA"),
+                        ),
+                        tr(key::QSO_STATE, lang),
+                    );
+                    if st_resp.changed() {
+                        app.entry.state = app.entry.state.to_uppercase();
+                    }
+                    if a11y::named(
+                        side_button(ui, "🔍"),
+                        tr(key::QSO_BROWSE_STATES_TOOLTIP, lang),
+                    )
+                    .on_hover_text(tr(key::QSO_BROWSE_STATES_TOOLTIP, lang))
+                    .clicked()
+                    {
+                        app.gui.dialogs.states_dialog.open();
+                    }
+                    field_responses.push(st_resp.clone());
+                });
+                ui.end_row();
             }
-            field_responses.push(my_sota_resp.clone());
-            ui.end_row();
-
-            ui.label(format!("🌿 {}:", tr(key::QSO_WWFF, lang)));
-            let wwff_resp = a11y::named(
-                ui.add(
-                    egui::TextEdit::singleline(&mut app.entry.wwff)
-                        .id(egui::Id::new("qso_entry_wwff"))
-                        .desired_width(110.0)
-                        .hint_text(crate::core::awards::WWFF_REF_EXAMPLE),
-                ),
-                tr(key::QSO_WWFF, lang),
-            );
-            if wwff_resp.changed() {
-                app.entry.wwff = app.entry.wwff.to_uppercase();
-                app.refresh_new_references();
-            }
-            field_responses.push(wwff_resp.clone());
-            ui.end_row();
-
-            ui.label(format!("🌲 {}:", tr(key::QSO_MY_POTA, lang)));
-            let my_pota_resp = a11y::named(
-                ui.add(
-                    egui::TextEdit::singleline(&mut app.entry.my_refs.pota)
-                        .id(egui::Id::new("qso_entry_my_pota"))
-                        .desired_width(110.0)
-                        .hint_text("SP-0123"),
-                ),
-                tr(key::QSO_MY_POTA, lang),
-            );
-            if my_pota_resp.changed() {
-                app.entry.my_refs.pota = app.entry.my_refs.pota.to_uppercase();
-            }
-            field_responses.push(my_pota_resp.clone());
-            ui.end_row();
 
             ui.label(format!("📋 {}:", tr(key::QSO_QSL_VIA, lang)));
             ui.horizontal(|ui| {
@@ -509,6 +462,13 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                     let call = app.entry.callsign.clone();
                     let photo_url = app.gui.dialogs.photo_viewer_dialog.photo_url.clone();
                     app.gui.dialogs.photo_viewer_dialog.open(&call, photo_url);
+                }
+                let fields = format!("⚙ {}", tr(key::QSO_FIELDS_BUTTON, lang));
+                if a11y::named(side_button(ui, fields), tr(key::QSO_FIELDS_TITLE, lang))
+                    .on_hover_text(tr(key::QSO_FIELDS_HINT, lang))
+                    .clicked()
+                {
+                    app.gui.windows.show_entry_fields = true;
                 }
             });
             ui.end_row();
@@ -804,11 +764,6 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 }
             }
         });
-    }
-    for award in &app.entry.lookup.new_references {
-        let line = crate::gui::spot_refs::reference_line(award, true, lang);
-        let badge = egui::RichText::new(format!("✨ {line}"));
-        ui.label(badge.color(palette.success).strong());
     }
     // Podgląd nazwy gminy PGA jeśli kod jest wpisany
     if !app.entry.pga.is_empty()

@@ -753,6 +753,7 @@ impl AdifEngine {
         qso.iota = fields.remove("IOTA");
         // F-19: referencje SOTA/POTA wyłącznie przez centralne mapowanie stron. SIG pairs that
         // are not POTA are kept in their own columns instead of being dropped.
+        crate::core::award_refs::drop_derived_wwff_sig(fields);
         let remote_sig = crate::core::award_refs::other_sig_pair(
             fields,
             crate::core::award_refs::StationSide::Remote,
@@ -2174,6 +2175,97 @@ mod s17f_tests {
         let back = parse_adif(&text);
         assert_eq!(back[0].pota_ref.as_deref(), Some("US-0002"));
         assert_eq!(back[0].my_sig.as_deref(), Some("WWFF"));
+    }
+
+    /// Eksport dwa razy: drugi, z rekordu po imporcie, musi być taki sam.
+    fn stable_export(q: &QsoRecord) -> String {
+        let text = export_adif(std::slice::from_ref(q), "SPLogbook", "SP6INA");
+        let back = parse_adif(&text);
+        assert_eq!(back.len(), 1, "{text}");
+        assert_eq!(export_adif(&back, "SPLogbook", "SP6INA"), text);
+        text
+    }
+
+    /// Ustalenie F (`2C`): WWFF Logsearch czyta tylko `SIG`/`MY_SIG`, więc obszar wychodzi także
+    /// tą parą, a import własnego pliku nie tworzy z niej drugiej aktywności.
+    #[test]
+    fn v160_2c_wwff_is_exported_as_the_sig_pair_too() {
+        let mut q = qso("DL0TST");
+        q.wwff_ref = Some("DLFF-0001".to_string());
+        q.my_wwff_ref = Some("SPFF-0002".to_string());
+        let text = stable_export(&q);
+        for field in [
+            "<SIG:4>WWFF",
+            "<SIG_INFO:9>DLFF-0001",
+            "<MY_SIG:4>WWFF",
+            "<MY_SIG_INFO:9>SPFF-0002",
+            "<WWFF_REF:9>DLFF-0001",
+            "<MY_WWFF_REF:9>SPFF-0002",
+        ] {
+            assert_eq!(text.matches(field).count(), 1, "{field}: {text}");
+        }
+        let back = &parse_adif(&text)[0];
+        assert_eq!(back.wwff_ref, q.wwff_ref);
+        assert_eq!(back.my_wwff_ref, q.my_wwff_ref);
+        assert_eq!((&back.sig, &back.sig_info), (&None, &None));
+        assert_eq!((&back.my_sig, &back.my_sig_info), (&None, &None));
+        assert!(
+            !crate::core::qso_change::diff(&q, back)
+                .iter()
+                .any(|change| change.field.contains("sig")),
+            "the same QSO is not changed by its own export"
+        );
+    }
+
+    /// Strony są niezależne: `SIG` strony z parkiem POTA należy do POTA, także przy liście parków.
+    #[test]
+    fn v160_2c_pota_keeps_the_sig_of_its_own_side() {
+        let mut q = qso("DL0TST");
+        q.wwff_ref = Some("DLFF-0001".to_string());
+        q.pota_ref = Some("DE-0001".to_string());
+        q.my_wwff_ref = Some("SPFF-0002".to_string());
+        let text = stable_export(&q);
+        assert!(text.contains("<SIG:4>POTA<SIG_INFO:7>DE-0001"), "{text}");
+        assert!(text.contains("<WWFF_REF:9>DLFF-0001"), "{text}");
+        assert!(text.contains("<MY_SIG:4>WWFF"), "{text}");
+        assert_eq!(text.matches("<SIG:").count(), 1, "{text}");
+
+        q.pota_ref = Some("DE-0001,DE-0002".to_string());
+        let text = stable_export(&q);
+        assert!(text.contains("<POTA_REF:15>DE-0001,DE-0002"), "{text}");
+        assert_eq!(text.matches("<SIG:").count(), 0, "{text}");
+        assert_eq!(text.matches("<MY_SIG:").count(), 1, "{text}");
+    }
+
+    /// Aktywność zapisana w `SIG` przez inny program zostaje dokładnie taka, jaka była.
+    #[test]
+    fn v160_2c_a_foreign_sig_is_not_touched() {
+        for (sig, info) in [
+            ("SP-OTC", Some("123")),
+            ("SP-OTC", None),
+            ("WWFF", Some("DLFF-0009")),
+            ("wwff", Some("DLFF-0001")),
+        ] {
+            let mut q = qso("DL0TST");
+            q.wwff_ref = Some("DLFF-0001".to_string());
+            q.sig = Some(sig.to_string());
+            q.sig_info = info.map(str::to_string);
+            let text = stable_export(&q);
+            assert_eq!(text.matches("<SIG:").count(), 1, "{text}");
+            let back = &parse_adif(&text)[0];
+            assert_eq!((&back.sig, &back.sig_info), (&q.sig, &q.sig_info), "{text}");
+        }
+        // Pole WWFF z wartością spoza formatu nie jest obszarem, więc nie dostaje `SIG`.
+        let mut q = qso("DL0TST");
+        q.wwff_ref = Some("park".to_string());
+        assert!(!stable_export(&q).contains("<SIG:"));
+        // Plik z `SIG=WWFF` obok parku POTA (dawne wydania, inne programy) zostaje bez zmian.
+        let file = "<CALL:6>DL0TST<QSO_DATE:8>20260601<TIME_ON:6>120000<BAND:3>20m<MODE:2>CW\
+            <POTA_REF:7>DE-0001<WWFF_REF:9>DLFF-0001<SIG:4>WWFF<SIG_INFO:9>DLFF-0001<EOR>";
+        let back = &parse_adif(file)[0];
+        assert_eq!(back.sig.as_deref(), Some("WWFF"));
+        assert_eq!(back.pota_ref.as_deref(), Some("DE-0001"));
+        stable_export(back);
     }
 
     #[test]

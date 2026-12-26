@@ -1,4 +1,4 @@
-# ADIF award-reference semantics (SOTA and POTA)
+# ADIF award-reference semantics (SOTA, POTA and WWFF)
 
 Durable technical contract for the role-aware SOTA/POTA reference mapping (`ADR-103`–`ADR-112`).
 It records what the program writes, what it reads, and why — with the
@@ -40,7 +40,8 @@ PotaRepresentation { Absent, Sig, DirectFields }
 
 - `local` is **always** the SPLogbook station; `remote` is **always** the correspondent.
 - A missing reference is an explicit `None`; an empty string is normalised to `None`.
-- QSO storage keeps one column per role (`my_sota_ref`, `sota_ref`, `my_pota_ref`, `pota_ref`), so no
+- QSO storage keeps one column per role (`my_sota_ref`, `sota_ref`, `my_pota_ref`, `pota_ref`,
+  `my_wwff_ref`, `wwff_ref`), so no
   database migration is required and no historical row is rewritten.
 - The reference is **not** part of `QsoIdentity`; duplicate detection is unchanged.
 
@@ -105,9 +106,13 @@ defines `POTARefList` as a comma-delimited list. Therefore:
   SIG pair for it (that would be an invalid value for POTA);
 - a record with one reference per side uses the SIG pair only.
 
+Every park of a list counts for the awards separately. The optional `@location` (ISO 3166-2, for
+example `US-4578@US-WY`) is kept in the field and in ADIF, but it does not make another park
+(`award_refs::park_of`).
+
 ### 4.2a POTA next to another activity (`STAGE-V140-S17F`, H-15)
 
-A record whose `MY_SIG` or `SIG` already carries another activity (for example `WWFF`) cannot hold a
+A record whose stored `MY_SIG` or `SIG` already carries another activity cannot hold a
 second `SIG` pair on the same side: the ADIF import keeps one value per tag, so the POTA pair or the
 other activity would be lost. Such a record exports POTA with the **direct fields**
 (`MY_POTA_REF`/`POTA_REF`) for both sides and keeps the other activity in `MY_SIG`/`SIG`
@@ -115,6 +120,21 @@ other activity would be lost. Such a record exports POTA with the **direct field
 representation.
 
 The choice is a deterministic function of the record, so `export → import → export` is a fixed point.
+
+### 4.2b WWFF (`v1.6.0` gate `2C`)
+
+`MY_WWFF_REF` and `WWFF_REF` are always exported. WWFF Logsearch documents only the pairs
+`MY_SIG=WWFF` + `MY_SIG_INFO` and `SIG=WWFF` + `SIG_INFO`, so a side gets this pair **in addition**,
+derived from its reference when the file is written, if all of these are true:
+
+- the reference has the WWFF format (`xxFF-nnnn`);
+- the side has no POTA reference. `SIG` then belongs to POTA and the area is only in `WWFF_REF`;
+- the side has no stored activity in `MY_SIG`/`SIG`. An activity from an imported file is never replaced.
+
+The import recognises exactly this pair (`SIG=WWFF`, `SIG_INFO` equal to `WWFF_REF`, no POTA field on
+that side) and does not store it again, so `export → import → export` is a fixed point and a QSO does
+not get a second activity. Any other pair is kept as before. When the operator corrects the WWFF area
+of a QSO with a stored `SIG=WWFF`, the stored pair is removed, because it would name the old area.
 
 ### 4.3 Conflicting representations on import
 
@@ -137,13 +157,14 @@ dropped silently.
 
 | Source | Side | Behaviour |
 |---|---|---|
-| Station profile (`sota_ref`, `pota_ref`) | **local** | pre-fills the form's `my_sota`/`my_pota`; describes the current activation |
-| Activation context after saving a QSO | **local** | `my_sota`/`my_pota` survive the per-QSO form reset |
-| Cluster spot of another activator | **remote** | fills `entry.sota`/`entry.pota` only |
+| Station profile (`sota_ref`, `pota_ref`) | **local** | pre-fills the own SOTA and POTA fields of the form; describes the current activation. The profile has no WWFF area |
+| Activation context after saving a QSO | **local** | the own SOTA, POTA and WWFF fields survive the per-QSO form reset |
+| Cluster spot of another activator | **remote** | fills the SOTA, POTA or WWFF field of the other station only |
 | Self-spot / own activation | **local** | belongs to `my_*`; a spot never overwrites `my_*` |
-| QSO form's "SOTA Summit"/"POTA Park" | **remote** | saved into `sota_ref`/`pota_ref` |
-| QSO edit dialog | both | does not expose reference fields, so both sides pass through unchanged |
-| Script/plugin `qso_field` | both | `sota_ref`/`pota_ref` = remote, `my_sota_ref`/`my_pota_ref` = local |
+| QSO form, column "Other station" | **remote** | saved into `sota_ref`/`pota_ref`/`wwff_ref` |
+| QSO form, column "My station" | **local** | saved into `my_sota_ref`/`my_pota_ref`/`my_wwff_ref` |
+| QSO edit dialog | both | the same two columns; a field that was not changed passes through unchanged |
+| Script/plugin `qso_field` | both | `sota_ref`/`pota_ref`/`wwff_ref` = remote, `my_sota_ref`/`my_pota_ref`/`my_wwff_ref` = local |
 
 A spot's reference is the *spotted* station's reference. The program never transfers a spot value to
 the local side and never copies a local value to the remote side.
@@ -155,7 +176,11 @@ the local side and never copies a local value to the remote side.
   guessed. Equality checks are case-insensitive.
 - SOTA CSV export upper-cases references because the SOTA database validator requires upper case
   (`^[A-Z0-9]+/[A-Z][A-Z]-[0-9][0-9][0-9]$`); that is a CSV formatting rule, not an ADIF rule.
-- Soft format warnings (`QsoRecord::warnings`) now cover **both** sides. They never block a save.
+- References typed in the form or in the edit dialog are upper-cased. A POTA list may be typed or pasted
+  with commas, semicolons or spaces; it is stored with commas and without repeated parks.
+- Soft format warnings (`QsoRecord::warnings`) cover **both** sides and are shown next to the field before
+  the save. They never block a save. A POTA list is valid when each part is `xxxx-nnnn` or `xxxx-nnnnn`
+  with an optional `@location`.
 - The program validates **syntax only**. It does not claim that a reference exists:
   `syntactically valid` ≠ `externally verified`. No online lookup is performed by this mapping and no
   data is uploaded to SOTA or POTA.
@@ -174,7 +199,7 @@ are omitted (ADIF permits omission; it does not require it).
 - No generic `SIG`/`MY_SIG` storage is added; an uninterpretable SIG value is reported, not guessed.
 - IOTA/PGA/`GRIDSQUARE`/`STATE` handling is unchanged. Since `v1.6.0` gate `3A` the WWFF reference of
   the other station can also come from the entry form (typed by the operator or taken from a WWFF spot)
-  and from a plugin. It uses the existing column and the field `WWFF_REF`; export rules did not change.
+  and from a plugin; gate `2C` adds the own area and the `SIG` pair (section 4.2b).
 
 ## 9. Official sources
 
