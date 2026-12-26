@@ -11,6 +11,10 @@
 //!
 //! Kolumna `last_error` niesie stan pozycji jako JSON ([`Note`]); `NULL` = czeka od teraz.
 //!
+//! Zmiana treści QSO zostawia ślad w pozycji (`edited`, `earlier`), w tej samej transakcji co
+//! zapis QSO. Dzięki temu wynik próby nie ukryje poprawki, której serwis nie dostał, także po
+//! ponownym uruchomieniu programu. Nie trzeba do tego historii ani drugiej kopii treści.
+//!
 //! | Krok | Transakcja | Awaria po nim |
 //! |---|---|---|
 //! | [`LogDatabase::enqueue_upload`] | razem z zapisem QSO | pozycja czeka |
@@ -32,7 +36,7 @@ use crate::core::upload_outcome::{
 use crate::core::upload_plan::{
     JournalId, PlanRecord, SelectionPolicy, StoredPlanIdentity, UploadPlan, UploadTarget,
 };
-use crate::core::upload_state::{sent_field, upload_status};
+use crate::core::upload_state::{ban_status, must_not_send, sent_field, upload_status};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -67,6 +71,16 @@ impl ItemState {
     }
 }
 
+/// Co serwis mógł zapisać w poprzedniej próbie o nieznanym wyniku.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Earlier {
+    /// Taką samą treść, jaka jest w dzienniku.
+    Same,
+    /// Treść sprzed poprawki.
+    Changed,
+}
+
 /// Stan pozycji zapisany w `last_error`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Note {
@@ -85,6 +99,11 @@ pub struct Note {
     /// Operator kazał wysłać ponownie QSO, które serwis już ma.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub again: bool,
+    /// Treść QSO zmieniła się po rozpoczęciu trwającej próby.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edited: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earlier: Option<Earlier>,
     /// `at` obowiązuje cały serwis, nie tylko tę pozycję.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<Gate>,
@@ -119,6 +138,16 @@ impl Note {
 
     fn write(&self) -> String {
         serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// Pozycja gotowa do wysłania od nowa: zostaje tylko to, co wiadomo o treści w serwisie.
+    fn ready_again(&self) -> Self {
+        Self {
+            at: Some(0),
+            again: self.again,
+            earlier: self.earlier,
+            ..Self::default()
+        }
     }
 }
 
@@ -286,7 +315,8 @@ fn unix(now: u64) -> i64 {
 
 impl LogDatabase {
     /// Dopisuje QSO do kolejki serwisu. Działa w transakcji wywołującego, więc zapis QSO i
-    /// dopisanie do kolejki są jedną zmianą. Zwraca, czy pozycja jest nowa albo odnowiona.
+    /// dopisanie do kolejki są jedną zmianą. QSO z zakazem wysyłki nie jest dopisywane. Zwraca,
+    /// czy pozycja jest nowa albo odnowiona.
     pub fn enqueue_upload(
         &self,
         qso_id: i64,
@@ -320,7 +350,10 @@ impl LogDatabase {
             .conn
             .prepare_cached(&format!(
                 "INSERT INTO upload_queue (qso_id, service, adif_data, last_error) \
-                 VALUES (?1, ?2, '', ?3) ON CONFLICT(qso_id, service) {on_conflict}"
+                 SELECT id, ?2, '', ?3 FROM qso_records WHERE id = ?1 AND {} <> '{}' \
+                 ON CONFLICT(qso_id, service) {on_conflict}",
+                sent_field(target).status_sql(),
+                ban_status(target)
             ))?
             .execute(params![
                 qso_id,
@@ -354,9 +387,11 @@ impl LogDatabase {
             added += usize::from(self.enqueue_upload(record.id, target, Enqueue::Now)?);
         }
         // Zebrane i odłożone pozycje tego dziennika wychodzą razem z nimi.
+        let earlier = note_field("earlier");
         tx.execute(
             &format!(
-                "UPDATE upload_queue SET last_error = NULL WHERE service = ?1 \
+                "UPDATE upload_queue SET last_error = CASE WHEN {earlier} IS NOT NULL \
+                 THEN json_object('at', 0, 'earlier', {earlier}) END WHERE service = ?1 \
                  AND {STATE} IN ('collecting', 'retry') \
                  AND COALESCE({}, 0) = 0 AND COALESCE({}, '') <> 'service' \
                  AND qso_id IN (SELECT id FROM qso_records WHERE journal_id = ?2)",
@@ -371,7 +406,8 @@ impl LogDatabase {
 
     /// Bierze z kolejki następną paczkę i zapisuje ją jako „w locie”, wszystko w jednej
     /// transakcji. `None`, gdy nic nie czeka albo serwis jest wstrzymany. QSO, które w
-    /// międzyczasie zostało oznaczone jako wysłane, znika z kolejki bez wysyłania.
+    /// międzyczasie zostało oznaczone jako wysłane albo „nie wysyłać”, znika z kolejki bez
+    /// wysyłania.
     pub fn take_upload_attempt(
         &self,
         target: UploadTarget,
@@ -430,13 +466,14 @@ impl LogDatabase {
             })?;
             // Znacznik HamQTH, HRDLog i Cloudlog jest w polach dodatkowych.
             let mut qsos = self.qsos_with_extras_by_ids(&journal, &ids)?;
-            if !first.again {
-                let sent = |qso: &QsoRecord| upload_status(qso, target) == Some("Y");
-                for qso in qsos.iter().filter(|qso| sent(qso)) {
-                    self.drop_queue_item(qso.id.unwrap_or_default(), target)?;
-                }
-                qsos.retain(|qso| !sent(qso));
+            let settled = |qso: &QsoRecord| {
+                must_not_send(qso, target)
+                    || (!first.again && upload_status(qso, target) == Some("Y"))
+            };
+            for qso in qsos.iter().filter(|qso| settled(qso)) {
+                self.drop_queue_item(qso.id.unwrap_or_default(), target)?;
             }
+            qsos.retain(|qso| !settled(qso));
             if qsos.is_empty() {
                 continue;
             }
@@ -509,10 +546,13 @@ impl LogDatabase {
             ..Note::default()
         }
         .write();
-        let mut mark = self.conn.prepare_cached(
-            "UPDATE upload_queue SET last_error = ?3, retry_count = retry_count + 1 \
+        // Wiedza z poprzedniej próby zostaje do końca tej.
+        let mut mark = self.conn.prepare_cached(&format!(
+            "UPDATE upload_queue SET last_error = CASE WHEN {0} IS NULL THEN ?3 \
+             ELSE json_set(?3, '$.earlier', {0}) END, retry_count = retry_count + 1 \
              WHERE qso_id = ?1 AND service = ?2",
-        )?;
+            note_field("earlier")
+        ))?;
         for id in ids {
             mark.execute(params![id, attempt.target.as_str(), note])?;
         }
@@ -520,7 +560,8 @@ impl LogDatabase {
     }
 
     /// Zapisuje wynik próby: stan paczki, znacznik wysłania przy QSO i pozycje kolejki — razem.
-    /// QSO bez wyniku w `outcomes` ma wynik nieznany.
+    /// QSO bez wyniku w `outcomes` ma wynik nieznany. QSO poprawione po rozpoczęciu próby dostaje
+    /// „zmienione po wysłaniu”, a odrzucone wraca do kolejki, bo odrzucona była stara treść.
     pub fn finish_upload_attempt(
         &self,
         plan_id: &str,
@@ -553,10 +594,10 @@ impl LogDatabase {
         let outcome_of = |id: &i64| given.get(id).copied().unwrap_or(&silent);
 
         // QSO usunięte w trakcie wysyłania nie ma już czego oznaczyć.
-        let present: Vec<i64> = self
-            .qsos_by_ids(plan.journal_id.as_str(), &members)?
-            .iter()
-            .filter_map(|qso| qso.id)
+        let present: HashMap<i64, QsoRecord> = self
+            .qsos_with_extras_by_ids(plan.journal_id.as_str(), &members)?
+            .into_iter()
+            .filter_map(|qso| Some((qso.id?, qso)))
             .collect();
         let there: Vec<i64> = members
             .iter()
@@ -566,7 +607,7 @@ impl LogDatabase {
         let sent: Vec<i64> = there
             .iter()
             .copied()
-            .filter(|id| present.contains(id))
+            .filter(|id| present.contains_key(id))
             .collect();
         let snapshot = snapshot_of(&members, outcome_of, error_class);
         self.record_upload_batch_outcome(plan_id, 0, snapshot, now)?;
@@ -580,16 +621,47 @@ impl LogDatabase {
             ..AttemptResult::default()
         };
         for id in &members {
-            let Some((attempts, note)) = self.queue_item(*id, target)? else {
+            let outcome = outcome_of(id);
+            let item = self.queue_item(*id, target)?;
+            // Bez swojej pozycji (QSO usunięte i przywrócone) nie wiadomo, czy treść jest ta sama.
+            let edited = item
+                .as_ref()
+                .is_none_or(|(_, note)| note.edited || note.plan.as_deref() != Some(plan_id));
+            let earlier = item.as_ref().and_then(|(_, note)| note.earlier);
+            // „Już jest” nie mówi, którą treść serwis ma, więc liczy się też poprzednia próba.
+            let outdated = edited
+                || (*outcome == SendOutcome::AlreadyThere && earlier == Some(Earlier::Changed));
+            if outcome.is_there() && outdated && present.contains_key(id) {
+                self.mark_changed(*id, target)?;
+            }
+            let Some((attempts, note)) = item else {
                 continue;
             };
-            let outcome = outcome_of(id);
+            // QSO poszło w tym czasie inną drogą, np. plikiem z całym dziennikiem.
+            let sent_elsewhere = !note.again
+                && !outcome.is_there()
+                && present
+                    .get(id)
+                    .is_some_and(|qso| upload_status(qso, target) == Some("Y"));
+            if sent_elsewhere {
+                self.drop_queue_item(*id, target)?;
+                continue;
+            }
             let why = Some(outcome.reason())
                 .filter(|why| !why.is_empty())
                 .map(str::to_string);
             let mut next = Note {
                 why: why.clone(),
                 again: note.again,
+                earlier: match outcome {
+                    SendOutcome::Unknown(_) | SendOutcome::Mixed(_) if edited => {
+                        Some(Earlier::Changed)
+                    }
+                    SendOutcome::Unknown(_) | SendOutcome::Mixed(_) => {
+                        earlier.or(Some(Earlier::Same))
+                    }
+                    _ => earlier,
+                },
                 gate: match outcome {
                     SendOutcome::NotSent(_) => Some(Gate::Offline),
                     SendOutcome::TooEarly { .. } => Some(Gate::Service),
@@ -612,6 +684,11 @@ impl LogDatabase {
                     result.waiting += 1;
                     result.suspended = why.clone().or_else(|| Some(String::new()));
                     next.at = Some(0);
+                }
+                Decision::Rejected if edited => {
+                    result.waiting += 1;
+                    self.requeue(*id, target, &next)?;
+                    continue;
                 }
                 Decision::Rejected => {
                     result.rejected += 1;
@@ -682,6 +759,7 @@ impl LogDatabase {
     /// Po przywróceniu kopii bazy pozycja mogła zostać wysłana po zrobieniu kopii. Serwis, który
     /// nie rozpoznaje duplikatów, dostaje ją dopiero po decyzji operatora.
     pub fn distrust_restored_queue(&self) -> rusqlite::Result<usize> {
+        let earlier = note_field("earlier");
         let note = Note {
             state: ItemState::Unknown,
             why: Some(REASON_RESTORED.to_string()),
@@ -692,7 +770,10 @@ impl LogDatabase {
         for target in UploadTarget::ALL {
             if !detects_duplicates(target) {
                 changed += self.conn.execute(
-                    "UPDATE upload_queue SET last_error = ?2 WHERE service = ?1",
+                    &format!(
+                        "UPDATE upload_queue SET last_error = CASE WHEN {earlier} IS NULL THEN ?2 \
+                         ELSE json_set(?2, '$.earlier', {earlier}) END WHERE service = ?1"
+                    ),
                     params![target.as_str(), note],
                 )?;
             }
@@ -875,6 +956,38 @@ impl LogDatabase {
             .map(|_| ())
     }
 
+    /// Przywraca pozycję do wysłania przy najbliższej okazji, z pierwszą próbą od nowa.
+    fn requeue(&self, qso_id: i64, target: UploadTarget, note: &Note) -> rusqlite::Result<()> {
+        let note = note.ready_again();
+        let plain = Note {
+            at: Some(0),
+            ..Note::default()
+        };
+        self.conn
+            .prepare_cached(
+                "UPDATE upload_queue SET last_error = ?3, retry_count = 0 \
+                 WHERE qso_id = ?1 AND service = ?2",
+            )?
+            .execute(params![
+                qso_id,
+                target.as_str(),
+                (note != plain).then(|| note.write())
+            ])
+            .map(|_| ())
+    }
+
+    /// Zdejmuje pozycje QSO, które mają już swój znacznik; próba w drodze zapisze własny wynik.
+    fn drop_settled_items(&self, target: UploadTarget, ids: &[i64]) -> rusqlite::Result<()> {
+        let mut delete = self.conn.prepare_cached(&format!(
+            "DELETE FROM upload_queue WHERE qso_id = ?1 AND service = ?2 \
+             AND {STATE} <> 'sending'"
+        ))?;
+        for id in ids {
+            delete.execute(params![id, target.as_str()])?;
+        }
+        Ok(())
+    }
+
     /// Stan kolejki każdego serwisu; serwis bez pozycji i bez wstrzymania nie występuje.
     pub fn upload_queue_summary(&self) -> rusqlite::Result<QueueSummary> {
         let mut summary = QueueSummary::new();
@@ -972,33 +1085,23 @@ impl LogDatabase {
             ))?
             .query_map(params![target.as_str(), qso_id], |row| row.get(0))?
             .collect::<Result<_, _>>()?;
-        for id in &ids {
-            match action {
-                QueueAction::SendAgain => {
-                    let again = self
-                        .queue_item(*id, target)?
-                        .is_some_and(|(_, note)| note.again);
-                    let note = again.then(|| {
-                        Note {
-                            at: Some(0),
-                            again,
-                            ..Note::default()
-                        }
-                        .write()
-                    });
-                    tx.prepare_cached(
-                        "UPDATE upload_queue SET last_error = ?3, retry_count = 0 \
-                         WHERE qso_id = ?1 AND service = ?2",
-                    )?
-                    .execute(params![id, target.as_str(), note])?;
-                }
-                QueueAction::TreatAsSent | QueueAction::Remove => {
-                    self.drop_queue_item(*id, target)?;
-                }
-            }
-        }
         if action == QueueAction::TreatAsSent {
             self.write_upload_status(target, &ids, "Y", None)?;
+        }
+        for id in &ids {
+            let Some((_, note)) = self.queue_item(*id, target)? else {
+                continue;
+            };
+            match action {
+                QueueAction::SendAgain => self.requeue(*id, target, &note)?,
+                QueueAction::TreatAsSent => {
+                    if note.earlier == Some(Earlier::Changed) {
+                        self.mark_changed(*id, target)?;
+                    }
+                    self.drop_queue_item(*id, target)?;
+                }
+                QueueAction::Remove => self.drop_queue_item(*id, target)?,
+            }
         }
         tx.commit()?;
         Ok(ids)
@@ -1032,13 +1135,13 @@ impl LogDatabase {
         let field = sent_field(target).status_extra;
         let private: std::collections::HashSet<i64> = self
             .conn
-            .prepare("SELECT qso_id FROM qso_extra WHERE field = ?1 AND value = 'N'")?
-            .query_map([field], |row| row.get(0))?
+            .prepare("SELECT qso_id FROM qso_extra WHERE field = ?1 AND value = ?2")?
+            .query_map([field, ban_status(target)], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         self.for_each_qso_for_journal(journal_id.as_str(), false, |qso| {
             if let Some(id) = qso.id
                 && !private.contains(&id)
-                && upload_status(&qso, target) != Some("N")
+                && !must_not_send(&qso, target)
             {
                 let _ = AdifEngine::write_adif_record(&mut log.adif, &qso);
                 log.ids.push(id);
@@ -1081,9 +1184,7 @@ impl LogDatabase {
             .filter(|id| !changed.contains(id))
             .collect();
         self.write_upload_status(target, &ids, "Y", Some(now))?;
-        for id in &ids {
-            self.drop_queue_item(*id, target)?;
-        }
+        self.drop_settled_items(target, &ids)?;
         tx.commit()?;
         Ok(ids)
     }
@@ -1156,8 +1257,18 @@ impl LogDatabase {
             .map(|_| ())
     }
 
-    /// Po zmianie treści QSO: wysłane dostaje „zmienione po wysłaniu”, a odrzucone przez serwis
-    /// wraca do kolejki, bo mogło zostać poprawione. Zwraca, czy zmienił się zapis QSO.
+    /// „Zmienione po wysłaniu” w miejscu właściwym dla serwisu.
+    fn mark_changed(&self, qso_id: i64, target: UploadTarget) -> rusqlite::Result<()> {
+        match sent_field(target).changed_extra {
+            Some(changed) => self.put_extra(qso_id, changed, "Y"),
+            None => self.write_upload_status(target, &[qso_id], "M", None),
+        }
+    }
+
+    /// Po zmianie QSO, w transakcji zapisu. Nowy zakaz wysyłki zdejmuje je z kolejki. Po zmianie
+    /// treści wysłane dostaje „zmienione po wysłaniu”, odrzucone przez serwis wraca do kolejki,
+    /// bo mogło zostać poprawione, a pozycja, której starą treść serwis dostaje teraz albo mógł
+    /// dostać wcześniej, zapamiętuje poprawkę. Zwraca, czy zmienił się zapis QSO.
     pub(crate) fn note_change_after_upload(
         &self,
         before: &QsoRecord,
@@ -1166,6 +1277,16 @@ impl LogDatabase {
         let Some(id) = after.id else {
             return Ok(false);
         };
+        for target in UploadTarget::ALL {
+            if must_not_send(after, target) && !must_not_send(before, target) {
+                self.conn
+                    .prepare_cached(&format!(
+                        "DELETE FROM upload_queue WHERE qso_id = ?1 AND service = ?2 \
+                         AND {STATE} NOT IN ('sending', 'unknown')"
+                    ))?
+                    .execute(params![id, target.as_str()])?;
+            }
+        }
         if !crate::core::upload_state::content_changed(before, after) {
             return Ok(false);
         }
@@ -1176,20 +1297,43 @@ impl LogDatabase {
             {
                 continue;
             }
-            if let Some(changed) = sent_field(target).changed_extra {
-                self.put_extra(id, changed, "Y")?;
-            } else {
-                self.write_upload_status(target, &[id], "M", None)?;
-            }
+            self.mark_changed(id, target)?;
             noted = true;
         }
-        self.conn
-            .prepare_cached(&format!(
-                "UPDATE upload_queue SET last_error = NULL, retry_count = 0 \
-                 WHERE qso_id = ?1 AND {STATE} = 'rejected'"
-            ))?
-            .execute([id])?;
+        self.note_change_in_queue(id)?;
         Ok(noted)
+    }
+
+    fn note_change_in_queue(&self, qso_id: i64) -> rusqlite::Result<()> {
+        let items: Vec<(String, Note)> = self
+            .conn
+            .prepare_cached("SELECT service, last_error FROM upload_queue WHERE qso_id = ?1")?
+            .query_map([qso_id], |row| {
+                let note: Option<String> = row.get(1)?;
+                Ok((row.get(0)?, Note::read(note.as_deref())))
+            })?
+            .collect::<Result<_, _>>()?;
+        for (service, note) in items {
+            let Some(target) = UploadTarget::from_id(&service) else {
+                continue;
+            };
+            let mut next = note.clone();
+            if note.earlier.is_some() || note.state == ItemState::Unknown {
+                next.earlier = Some(Earlier::Changed);
+            }
+            next.edited = note.state == ItemState::Sending;
+            if note.state == ItemState::Rejected {
+                self.requeue(qso_id, target, &next)?;
+            } else if next != note {
+                self.conn
+                    .prepare_cached(
+                        "UPDATE upload_queue SET last_error = ?3 \
+                         WHERE qso_id = ?1 AND service = ?2",
+                    )?
+                    .execute(params![qso_id, service, next.write()])?;
+            }
+        }
+        Ok(())
     }
 
     /// Ile QSO dziennika zmieniło się po wysłaniu, dla każdego serwisu.
@@ -1260,7 +1404,8 @@ impl LogDatabase {
                 .query_row(params![id, journal_id.as_str()], |row| row.get(0))
                 .optional()?;
             match status.as_deref() {
-                None | Some("N") => continue,
+                None => continue,
+                Some(status) if status == ban_status(target) => continue,
                 Some("") => {}
                 Some(_) => {
                     if let Some(column) = field.status_column {
@@ -1293,11 +1438,12 @@ impl LogDatabase {
             ))?
             .query_map([journal_id.as_str()], |row| row.get(0))?
             .collect::<Result<_, _>>()?;
+        let mut added = 0;
         for id in &ids {
-            self.enqueue_upload(*id, target, Enqueue::Again)?;
+            added += usize::from(self.enqueue_upload(*id, target, Enqueue::Again)?);
         }
         tx.commit()?;
-        Ok(ids.len())
+        Ok(added)
     }
 
     /// Ile QSO dziennika nie ma znacznika wysłania ani zakazu wysyłki, a ile było już wysłanych.
@@ -1342,9 +1488,7 @@ impl LogDatabase {
             .map(|record| record.id)
             .collect();
         self.write_upload_status(target, &ids, "Y", None)?;
-        for id in &ids {
-            self.drop_queue_item(*id, target)?;
-        }
+        self.drop_settled_items(target, &ids)?;
         tx.commit()?;
         Ok(ids)
     }

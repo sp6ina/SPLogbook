@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 use super::*;
-use crate::core::upload_state::changed_after_upload;
+use crate::core::upload_state::{changed_after_upload, must_not_send};
 use UploadTarget::{Cloudlog, ClubLog, Eqsl, HamQth, HrdLog, Lotw, Qrz};
 
 const NOW: u64 = 1_798_200_000;
@@ -402,4 +402,439 @@ fn v160_4b_one_changed_qso_is_overwritten_on_command() {
     let attempt = take(&db, target, 10, 100).unwrap();
     assert_eq!(attempt.ids(), [ids[1]]);
     assert!(attempt.again);
+}
+
+fn get(db: &LogDatabase, id: i64) -> QsoRecord {
+    db.get_qso_by_id(id).unwrap().unwrap()
+}
+
+/// Poprawka operatora, która zmienia treść QSO.
+fn correct(db: &LogDatabase, id: i64, rst: &str) {
+    let mut qso = get(db, id);
+    qso.rst_sent = rst.into();
+    db.update_qso(id, &qso).unwrap();
+}
+
+fn changed(db: &LogDatabase, id: i64, target: UploadTarget) -> bool {
+    changed_after_upload(&get(db, id), target)
+}
+
+/// Zakaz wysyłki wpisany w formularzu edycji QSO.
+fn forbid_by_edit(db: &LogDatabase, id: i64, target: UploadTarget) {
+    let mut qso = get(db, id);
+    match target {
+        Lotw => qso.lotw_qsl_sent = "I".into(),
+        Eqsl => qso.eqsl_qsl_sent = "I".into(),
+        ClubLog => qso.clublog_upload_status = Some("N".into()),
+        Qrz => qso.qrzcom_upload_status = Some("N".into()),
+        HamQth | HrdLog | Cloudlog => {
+            let field = sent_field(target).status_extra;
+            qso.extra_fields.retain(|(name, _)| name != field);
+            qso.extra_fields.push((field.into(), "N".into()));
+        }
+    }
+    db.update_qso(id, &qso).unwrap();
+}
+
+/// Serwis dostał treść sprzed poprawki, więc QSO jest „zmienione po wysłaniu”.
+#[test]
+fn v160_4b1_a_correction_during_sending_is_marked() {
+    for target in UploadTarget::ALL {
+        for again in [false, true] {
+            for outcome in [SendOutcome::Accepted, SendOutcome::AlreadyThere] {
+                let label = format!("{target:?} again={again} {outcome:?}");
+                let (db, ids) = log(&["SP6AAA", "SP6BBB"]);
+                if again {
+                    db.write_upload_status(target, &ids, "Y", Some(NOW))
+                        .unwrap();
+                    for id in &ids {
+                        correct(&db, *id, "589");
+                        db.enqueue_upload(*id, target, Enqueue::Again).unwrap();
+                    }
+                } else {
+                    db.enqueue_unsent(&journal(), target).unwrap();
+                }
+                let attempt = take(&db, target, 2, NOW).unwrap();
+                assert_eq!((attempt.ids(), attempt.again), (ids.clone(), again));
+                correct(&db, ids[0], "559");
+                assert_eq!(finish(&db, &attempt, &outcome).sent, ids, "{label}");
+                assert!(changed(&db, ids[0], target), "{label}: lost");
+                assert!(!changed(&db, ids[1], target), "{label}: not corrected");
+                assert_eq!(status(&db, ids[1], target).as_deref(), Some("Y"));
+                assert_eq!(queue(&db, target).total(), 0, "{label}");
+                let listed = db.changed_after_upload(&journal(), target, 9).unwrap();
+                assert_eq!(listed.len(), 1, "{label}");
+                // Ponowna wysyłka niesie nową treść i kończy sprawę.
+                db.enqueue_upload(ids[0], target, Enqueue::Again).unwrap();
+                let next = take(&db, target, 2, NOW).unwrap();
+                assert_eq!(next.qsos[0].rst_sent, "559", "{label}");
+                finish(&db, &next, &SendOutcome::Accepted);
+                assert!(!changed(&db, ids[0], target), "{label}");
+            }
+        }
+    }
+}
+
+#[test]
+fn v160_4b1_a_confirmation_during_sending_is_not_a_correction() {
+    for target in UploadTarget::ALL {
+        let (db, ids) = log(&["SP6AAA"]);
+        db.enqueue_unsent(&journal(), target).unwrap();
+        let attempt = take(&db, target, 1, NOW).unwrap();
+        let mut qso = get(&db, ids[0]);
+        qso.lotw_qsl_rcvd = "Y".into();
+        qso.qsl_sent = "Y".into();
+        qso.dxcc = Some(269);
+        qso.extra_fields
+            .push(("QRZCOM_QSO_DOWNLOAD_STATUS".into(), "Y".into()));
+        db.update_qso(ids[0], &qso).unwrap();
+        for other in UploadTarget::ALL.into_iter().filter(|t| *t != target) {
+            db.write_upload_status(other, &ids, "Y", Some(NOW)).unwrap();
+        }
+        finish(&db, &attempt, &SendOutcome::Accepted);
+        assert!(!changed(&db, ids[0], target), "{target:?}");
+        assert_eq!(status(&db, ids[0], target).as_deref(), Some("Y"));
+    }
+}
+
+/// Próba przerwana albo bez odpowiedzi: serwis może mieć starą treść, więc późniejsze „już jest”
+/// i „uznaj za wysłane” nie mogą ukryć poprawki.
+#[test]
+fn v160_4b1_a_correction_around_an_unknown_result_is_marked() {
+    for target in UploadTarget::ALL {
+        for before_restart in [true, false] {
+            let label = format!("{target:?} before_restart={before_restart}");
+            let prepare = || {
+                let (db, ids) = log(&["SP6AAA"]);
+                db.enqueue_unsent(&journal(), target).unwrap();
+                take(&db, target, 1, NOW).unwrap();
+                if before_restart {
+                    correct(&db, ids[0], "559");
+                }
+                db.recover_upload_queue(NOW).unwrap();
+                if !before_restart {
+                    correct(&db, ids[0], "559");
+                }
+                (db, ids[0])
+            };
+            let (db, id) = prepare();
+            if !detects_duplicates(target) {
+                assert!(take(&db, target, 1, NOW + 1_000_000).is_none(), "{label}");
+                assert_eq!(queue(&db, target).unknown, 1, "{label}: operator decides");
+                db.decide_queue_items(target, None, QueueAction::TreatAsSent)
+                    .unwrap();
+                assert!(changed(&db, id, target), "{label}: treated as sent");
+                let (db, id) = prepare();
+                db.decide_queue_items(target, None, QueueAction::SendAgain)
+                    .unwrap();
+                let next = take(&db, target, 1, NOW).unwrap();
+                finish(&db, &next, &SendOutcome::AlreadyThere);
+                assert!(changed(&db, id, target), "{label}: sent again");
+                continue;
+            }
+            // „Wyślij niewysłane” przyspiesza próbę, ale nie zaciera śladu.
+            db.enqueue_unsent(&journal(), target).unwrap();
+            let next = take(&db, target, 1, NOW).unwrap();
+            assert_eq!(next.qsos[0].rst_sent, "559", "{label}");
+            finish(&db, &next, &SendOutcome::NotSent("offline".into()));
+            let next = take(&db, target, 1, NOW + 1_000_000).unwrap();
+            finish(&db, &next, &SendOutcome::AlreadyThere);
+            assert!(changed(&db, id, target), "{label}: already there");
+            // Przyjęta nowa treść to już nie jest zmiana.
+            let (db, id) = prepare();
+            let next = take(&db, target, 1, NOW + 1_000_000).unwrap();
+            finish(&db, &next, &SendOutcome::Accepted);
+            assert!(!changed(&db, id, target), "{label}: accepted");
+            assert_eq!(status(&db, id, target).as_deref(), Some("Y"), "{label}");
+        }
+        // Bez poprawki nie ma czego oznaczać.
+        let (db, ids) = log(&["SP6AAA"]);
+        db.enqueue_unsent(&journal(), target).unwrap();
+        take(&db, target, 1, NOW).unwrap();
+        db.recover_upload_queue(NOW).unwrap();
+        db.decide_queue_items(target, Some(ids[0]), QueueAction::TreatAsSent)
+            .unwrap();
+        assert!(!changed(&db, ids[0], target), "{target:?}");
+        assert_eq!(status(&db, ids[0], target).as_deref(), Some("Y"));
+    }
+}
+
+#[test]
+fn v160_4b1_a_partial_result_and_corrections() {
+    let (db, ids) = log(&["SP6AAA", "SP6BBB", "SP6CCC", "SP6DDD", "SP6EEE"]);
+    db.enqueue_unsent(&journal(), ClubLog).unwrap();
+    let attempt = take(&db, ClubLog, 10, NOW).unwrap();
+    for id in &ids[..4] {
+        correct(&db, *id, "559");
+    }
+    let outcomes = [
+        (ids[0], SendOutcome::Accepted),
+        (ids[1], SendOutcome::Rejected("bad band".into())),
+        (ids[2], SendOutcome::NotSent("offline".into())),
+        // ids[3] bez wyniku: nieznany.
+        (ids[4], SendOutcome::Accepted),
+    ];
+    let result = db
+        .finish_upload_attempt(&attempt.plan_id, &outcomes, NOW)
+        .unwrap();
+    assert_eq!(result.sent, [ids[0], ids[4]]);
+    assert_eq!((result.rejected, result.waiting), (0, 3));
+    assert!(changed(&db, ids[0], ClubLog));
+    assert!(!changed(&db, ids[4], ClubLog));
+    let rest = take(&db, ClubLog, 10, NOW + 60).unwrap();
+    assert_eq!(rest.ids(), ids[1..4]);
+    finish(&db, &rest, &SendOutcome::AlreadyThere);
+    // Starej treści odrzuconej i niewysłanej serwis nie ma; nieznaną mógł zapisać.
+    let marked: Vec<bool> = ids[1..4]
+        .iter()
+        .map(|id| changed(&db, *id, ClubLog))
+        .collect();
+    assert_eq!(marked, [false, false, true]);
+}
+
+/// Odrzucona była stara treść, więc poprawione QSO próbuje jeszcze raz, także jako ponowne.
+#[test]
+fn v160_4b1_a_rejected_old_text_goes_back_to_the_queue() {
+    for target in UploadTarget::ALL {
+        for again in [false, true] {
+            for during in [true, false] {
+                let label = format!("{target:?} again={again} during={during}");
+                let (db, ids) = log(&["SP6AAA"]);
+                if again {
+                    db.write_upload_status(target, &ids, "Y", Some(NOW))
+                        .unwrap();
+                    correct(&db, ids[0], "589");
+                    db.enqueue_upload(ids[0], target, Enqueue::Again).unwrap();
+                } else {
+                    db.enqueue_unsent(&journal(), target).unwrap();
+                }
+                let attempt = take(&db, target, 1, NOW).unwrap();
+                if during {
+                    correct(&db, ids[0], "559");
+                }
+                let result = finish(&db, &attempt, &SendOutcome::Rejected("RST".into()));
+                assert_eq!(
+                    (result.rejected, result.waiting),
+                    (1 - usize::from(during), usize::from(during))
+                );
+                if !during {
+                    correct(&db, ids[0], "559");
+                }
+                assert_eq!(queue(&db, target).waiting, 1, "{label}");
+                let next = take(&db, target, 1, NOW).expect(&label);
+                assert_eq!(
+                    (next.qsos[0].rst_sent.as_str(), next.again),
+                    ("559", again),
+                    "{label}"
+                );
+                finish(&db, &next, &SendOutcome::Accepted);
+                assert!(!changed(&db, ids[0], target), "{label}");
+            }
+        }
+    }
+}
+
+/// Zmiana zbiorcza, cofnięcie i powrót usuniętego QSO też są zmianą treści w trakcie wysyłania.
+#[test]
+fn v160_4b1_bulk_edits_and_undo_during_sending_are_marked() {
+    use crate::core::database::history::{ChangeOrigin, ChangeOutcome, RecordChange};
+    use crate::core::qso_change::{OnConflict, diff};
+    let undo = |db: &LogDatabase| {
+        let top = *db.history_stack("DEFAULT").unwrap().undo.last().unwrap();
+        let done = db
+            .reverse_action("DEFAULT", top, true, OnConflict::Ask)
+            .unwrap();
+        assert!(matches!(done, ChangeOutcome::Done(_)), "{done:?}");
+    };
+    let bulk = |db: &LogDatabase, ids: &[i64]| {
+        let changes: Vec<RecordChange> = ids
+            .iter()
+            .map(|id| {
+                let base = get(db, *id);
+                let mut edited = base.clone();
+                edited.band = "40m".into();
+                RecordChange {
+                    id: *id,
+                    changes: diff(&base, &edited),
+                }
+            })
+            .collect();
+        db.with_origin(ChangeOrigin::BulkEdit, |db| {
+            db.change_records("DEFAULT", &changes, OnConflict::Ask, &|_, _| Ok(()))
+                .unwrap()
+        });
+    };
+    for target in UploadTarget::ALL {
+        let start = |edited_before: bool| {
+            let (db, ids) = log(&["SP6AAA", "SP6BBB"]);
+            if edited_before {
+                bulk(&db, &ids);
+            }
+            db.enqueue_unsent(&journal(), target).unwrap();
+            let attempt = take(&db, target, 2, NOW).unwrap();
+            (db, ids, attempt)
+        };
+        let check = |db: &LogDatabase, ids: &[i64], attempt: &UploadAttempt, label: &str| {
+            finish(db, attempt, &SendOutcome::Accepted);
+            for id in ids {
+                assert!(changed(db, *id, target), "{target:?}: {label}");
+            }
+            assert_eq!(queue(db, target).total(), 0, "{target:?}: {label}");
+        };
+        let (db, ids, attempt) = start(false);
+        bulk(&db, &ids);
+        check(&db, &ids, &attempt, "bulk edit");
+        let (db, ids, attempt) = start(true);
+        undo(&db);
+        check(&db, &ids, &attempt, "undo");
+        // Usunięcie kasuje pozycję kolejki, więc po powrocie nie wiadomo, co się zmieniło.
+        let (db, ids, attempt) = start(false);
+        db.with_origin(ChangeOrigin::Delete, |db| db.delete_qso(ids[0]).unwrap());
+        undo(&db);
+        correct(&db, ids[0], "559");
+        check(&db, &ids[..1], &attempt, "deleted and restored");
+        assert!(!changed(&db, ids[1], target), "{target:?}");
+    }
+}
+
+/// Cały dziennik wysłany plikiem w trakcie próby: wynik próby nie robi z QSO zmienionego ani
+/// odrzuconego.
+#[test]
+fn v160_4b1_the_whole_log_file_and_an_attempt_in_flight() {
+    for (outcome, correction) in [
+        (SendOutcome::Accepted, false),
+        (SendOutcome::Accepted, true),
+        (SendOutcome::Rejected("band".into()), false),
+        (SendOutcome::NotSent("offline".into()), false),
+    ] {
+        let (db, ids) = log(&["SP6AAA"]);
+        db.enqueue_unsent(&journal(), ClubLog).unwrap();
+        let attempt = take(&db, ClubLog, 1, NOW).unwrap();
+        let file = db.whole_log(&journal(), ClubLog).unwrap();
+        let marked = db
+            .mark_whole_log(&journal(), ClubLog, &file.ids, file.seq, NOW)
+            .unwrap();
+        assert_eq!(marked, ids);
+        if correction {
+            correct(&db, ids[0], "559");
+        }
+        finish(&db, &attempt, &outcome);
+        assert_eq!(changed(&db, ids[0], ClubLog), correction, "{outcome:?}");
+        assert_eq!(queue(&db, ClubLog).total(), 0, "{outcome:?}");
+    }
+}
+
+/// „Nie wysyłać” ustawione dla QSO, które już czeka, zdejmuje je z kolejki bez wysyłania.
+#[test]
+fn v160_4b1_a_qso_forbidden_while_waiting_is_not_sent() {
+    for target in UploadTarget::ALL {
+        let forbidden = if matches!(target, Lotw | Eqsl) {
+            "I"
+        } else {
+            "N"
+        };
+        for how in [Enqueue::Now, Enqueue::Again, Enqueue::CollectUntil(NOW)] {
+            for by_edit in [true, false] {
+                let label = format!("{target:?} {how:?} by_edit={by_edit}");
+                let (db, ids) = log(&["SP6AAA", "SP6BBB"]);
+                for id in &ids {
+                    assert!(db.enqueue_upload(*id, target, how).unwrap());
+                }
+                if by_edit {
+                    forbid_by_edit(&db, ids[0], target);
+                    assert_eq!(queue(&db, target).total(), 1, "{label}: gone at once");
+                } else {
+                    db.write_upload_status(target, &ids[..1], forbidden, None)
+                        .unwrap();
+                }
+                let attempt = take(&db, target, 9, NOW).expect(&label);
+                assert_eq!(attempt.ids(), ids[1..], "{label}");
+                finish(&db, &attempt, &SendOutcome::Accepted);
+                assert_eq!(queue(&db, target).total(), 0, "{label}");
+                assert_eq!(status(&db, ids[0], target).as_deref(), Some(forbidden));
+                assert!(!changed(&db, ids[0], target), "{label}");
+            }
+        }
+    }
+}
+
+/// Zakaz ustawiony w trakcie próby: żadna następna już nie wyjdzie.
+#[test]
+fn v160_4b1_a_qso_forbidden_during_sending_is_not_sent_again() {
+    for target in UploadTarget::ALL {
+        let (db, ids) = log(&["SP6AAA"]);
+        db.enqueue_unsent(&journal(), target).unwrap();
+        let attempt = take(&db, target, 1, NOW).unwrap();
+        forbid_by_edit(&db, ids[0], target);
+        assert_eq!(queue(&db, target).sending, 1, "{target:?}: still in flight");
+        finish(&db, &attempt, &SendOutcome::NotSent("offline".into()));
+        assert!(take(&db, target, 1, NOW + 1_000_000).is_none());
+        assert_eq!(queue(&db, target).total(), 0, "{target:?}");
+        // Nieznany wynik zostaje do decyzji, a „wyślij ponownie” nie łamie zakazu.
+        let (db, ids) = log(&["SP6AAA"]);
+        db.enqueue_unsent(&journal(), target).unwrap();
+        take(&db, target, 1, NOW).unwrap();
+        db.recover_upload_queue(NOW).unwrap();
+        forbid_by_edit(&db, ids[0], target);
+        db.decide_queue_items(target, Some(ids[0]), QueueAction::SendAgain)
+            .unwrap();
+        assert!(take(&db, target, 1, NOW + 1_000_000).is_none());
+        assert_eq!(queue(&db, target).total(), 0, "{target:?}");
+    }
+}
+
+/// Jedna zasada w każdym miejscu: wybór, zapis na żywo, ponowienie, porównanie, cały dziennik i
+/// pobranie próby. `N` w LoTW i eQSL to wartość domyślna, nie zakaz.
+#[test]
+fn v160_4b1_the_ban_is_one_rule_for_every_path() {
+    for target in UploadTarget::ALL {
+        let own = matches!(target, Lotw | Eqsl);
+        for value in ["N", "I", "R", "Q"] {
+            let banned = value == if own { "I" } else { "N" };
+            let label = format!("{target:?} {value}");
+            let fresh = || {
+                let (db, ids) = log(&["SP6AAA"]);
+                db.write_upload_status(target, &ids, value, None).unwrap();
+                (db, ids)
+            };
+            let expected = usize::from(!banned);
+            let (db, ids) = fresh();
+            assert_eq!(must_not_send(&get(&db, ids[0]), target), banned, "{label}");
+            let selected = db
+                .select_upload_candidates_for_journal(&journal(), target)
+                .unwrap();
+            assert_eq!(selected.len(), expected, "{label}: selection");
+            let file = db.whole_log(&journal(), target).unwrap();
+            assert_eq!(file.ids.len(), expected, "{label}: whole log");
+            let missing = db.enqueue_missing(&journal(), target, &ids).unwrap();
+            assert_eq!(missing, expected, "{label}: missing");
+            for how in [Enqueue::Now, Enqueue::CollectUntil(NOW), Enqueue::Again] {
+                let (db, ids) = fresh();
+                let added = db.enqueue_upload(ids[0], target, how).unwrap();
+                assert_eq!(added, !banned, "{label} {how:?}");
+                let next = take(&db, target, 1, NOW);
+                assert_eq!(next.is_some(), !banned, "{label} {how:?}: attempt");
+            }
+        }
+    }
+}
+
+/// Kopia bazy z pozycją, której wynik był nieznany, nadal pamięta poprawkę po przywróceniu.
+#[test]
+fn v160_4b1_a_restored_backup_keeps_the_trace_of_a_correction() {
+    for target in [HamQth, HrdLog, Cloudlog] {
+        for corrected in [true, false] {
+            let (db, ids) = log(&["SP6AAA"]);
+            db.enqueue_unsent(&journal(), target).unwrap();
+            take(&db, target, 1, NOW).unwrap();
+            db.recover_upload_queue(NOW).unwrap();
+            if corrected {
+                correct(&db, ids[0], "559");
+            }
+            assert_eq!(db.distrust_restored_queue().unwrap(), 1);
+            db.decide_queue_items(target, None, QueueAction::TreatAsSent)
+                .unwrap();
+            assert_eq!(changed(&db, ids[0], target), corrected, "{target:?}");
+        }
+    }
 }

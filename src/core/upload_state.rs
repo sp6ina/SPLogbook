@@ -130,6 +130,27 @@ pub fn upload_status(qso: &QsoRecord, target: UploadTarget) -> Option<&str> {
         .or_else(|| extra(qso, sent_field(target).status_extra))
 }
 
+/// Stan, który znaczy „nie wysyłać”. W LoTW i eQSL jest to `I`: tam `N` jest wartością domyślną i
+/// znaczy „jeszcze nie wysłane”. Wybór QSO w `database::upload_selection` ma tę samą zasadę w SQL;
+/// zgodności pilnuje test `v160_4b1_the_ban_is_one_rule_for_every_path`.
+#[must_use]
+pub const fn ban_status(target: UploadTarget) -> &'static str {
+    match target {
+        UploadTarget::Lotw | UploadTarget::Eqsl => "I",
+        UploadTarget::ClubLog
+        | UploadTarget::Qrz
+        | UploadTarget::HamQth
+        | UploadTarget::HrdLog
+        | UploadTarget::Cloudlog => "N",
+    }
+}
+
+/// Czy operator zakazał wysyłania tego QSO do serwisu.
+#[must_use]
+pub fn must_not_send(qso: &QsoRecord, target: UploadTarget) -> bool {
+    upload_status(qso, target) == Some(ban_status(target))
+}
+
 /// Czy wysłane QSO zmieniono później w dzienniku.
 #[must_use]
 pub fn changed_after_upload(qso: &QsoRecord, target: UploadTarget) -> bool {

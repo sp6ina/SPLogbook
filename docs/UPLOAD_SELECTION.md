@@ -396,8 +396,11 @@ as sent.
 | HamQTH, HRDLog | `HAMQTH_QSO_UPLOAD_STATUS`, `HRDLOG_QSO_UPLOAD_STATUS` | `…_UPLOAD_DATE` |
 | Wavelog, Cloudlog | `APP_SPLOGBOOK_…` (ADIF has no name for them) | same |
 
-`Y` is sent, `M` is changed after sending, `N` is "do not send". LoTW and eQSL do not take corrections, so a
+`Y` is sent, `M` is changed after sending, `N` is "do not send" (for LoTW and eQSL that is `I`, see section
+2; the queue takes this rule from `upload_state::ban_status`, and a test compares it with the selection). LoTW and eQSL do not take corrections, so a
 change after sending is only information there. A confirmation that arrives is not such a change.
+A QSO corrected while its attempt is under way is also "changed after sending"
+([rules](CLOUD_SERVICES_CONTRACT.md)).
 
 ## 16. First upload and old data
 

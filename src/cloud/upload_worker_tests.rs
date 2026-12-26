@@ -44,6 +44,8 @@ struct State {
     bodies: Vec<String>,
     faults: Vec<Fault>,
     requests: usize,
+    /// Co dzieje się w programie, gdy serwis ma już żądanie, a odpowiedzi jeszcze nie ma.
+    meanwhile: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// Serwis na `127.0.0.1`: czyta QSO z żądania i rozpoznaje duplikaty tylko tam, gdzie robi to
@@ -170,6 +172,9 @@ impl Fake {
                 let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
                 let mut state = shared.lock().unwrap();
                 state.requests += 1;
+                if let Some(meanwhile) = state.meanwhile.take() {
+                    meanwhile();
+                }
                 let fault = state.faults.pop();
                 if let Some(Fault::Status(status, retry)) = fault {
                     let retry = retry.map_or(String::new(), |s| format!("Retry-After: {s}\r\n"));
@@ -780,4 +785,46 @@ fn v160_4b_only_a_checked_wavelog_gets_batches() {
         WAVELOG_BATCH
     );
     assert_eq!(credentials.batch_limit(UploadTarget::Qrz), 1);
+}
+
+/// Poprawka i zakaz wpisane, gdy żądanie jest w drodze: serwis dostaje starą treść, a operator
+/// widzi „zmienione po wysłaniu”; QSO z zakazem nie wychodzi.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v160_4b1_the_operator_edits_while_a_request_is_in_flight() {
+    for target in HTTP_SERVICES {
+        let fake = Fake::start(&[]);
+        let (db, ids) = log_with(target);
+        let (editor, edited) = (db.clone(), ids.clone());
+        fake.state.lock().unwrap().meanwhile = Some(Box::new(move || {
+            on_db(&editor, move |db| {
+                let mut first = db.get_qso_by_id(edited[0]).unwrap().unwrap();
+                first.rst_sent = "559".into();
+                db.update_qso(edited[0], &first).unwrap();
+                let banned = if target == UploadTarget::Eqsl {
+                    "I"
+                } else {
+                    "N"
+                };
+                db.write_upload_status(target, &edited[2..], banned, None)
+                    .unwrap();
+            });
+        }));
+        let (hub, _events) = hub(&db, &fake.base);
+        hub.start();
+        drain(&hub, &db, target).await;
+        let together = credentials(&fake.base).batch_limit(target) > 1;
+        let expected = if together { &CALLS[..] } else { &CALLS[..2] };
+        assert_eq!(fake.records(), expected, "{target:?}");
+        let bodies = fake.state.lock().unwrap().bodies.concat();
+        assert!(!bodies.contains("559"), "{target:?}: the old text went out");
+        let shown = on_db(&db, move |db| {
+            ids.iter()
+                .map(|id| {
+                    let qso = db.get_qso_by_id(*id).unwrap().unwrap();
+                    crate::core::upload_state::changed_after_upload(&qso, target)
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(shown, [true, false, false], "{target:?}");
+    }
 }

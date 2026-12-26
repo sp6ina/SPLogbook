@@ -27,6 +27,19 @@ Confidence levels:
 * 401 and 403 suspend the service after exactly one request until the operator changes the login
   details or presses "Resume". 429 waits for the whole `Retry-After` (30 seconds to one hour when it
   is missing, never longer than a day).
+* A QSO corrected after its attempt has started is never shown as simply "sent": the service got the
+  old text, so the QSO is marked "changed after sending". The correction leaves a trace in the queue
+  item in the same transaction as the QSO, so it also survives a crash. Only a change of the content
+  counts, not a confirmation, a mark of sending or a local field.
+* After an unknown result the service may hold the old text. A later "already there", or the
+  operator's "treat as sent", therefore marks a QSO corrected in the meantime as changed; a later
+  "accepted" does not, because then the new text has been taken.
+* A refusal of the old text does not concern the corrected one: the QSO goes back to the queue.
+* "Do not send" is `I` for LoTW and eQSL (there `N` is the default and means "not sent yet") and `N` for
+  all other services. The same rule holds for the choice of QSOs, a live save, sending again, the file
+  with the whole log and the moment just before sending. Set for a QSO that already waits, it takes
+  the QSO out of the queue without sending. A request already on its way cannot be called back; an
+  unknown result stays for the operator.
 * A marker of an incremental download moves only after everything read has been stored.
 * Secrets live in the system keyring. They are cut out of every error text, also when a service sends
   them back written as in an address, in HTML or in JSON, and are never written to
