@@ -5,7 +5,7 @@ use crate::core::i18n::{Language, Msg, example, key, tr};
 use crate::gui::app::SpLogApp;
 use crate::gui::secret_field::secret_field;
 use crate::gui::theme::ThemeExt;
-use crate::gui::{a11y, window_footer};
+use crate::gui::{a11y, text_room, window_footer};
 use eframe::egui;
 
 /// Indeks ostatniej zakładki kreatora (wygląd).
@@ -231,7 +231,11 @@ fn render_tab_station(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
             let call = ui.add(
                 egui::TextEdit::singleline(&mut app.config.station.callsign)
                     .hint_text(example("SP6INA, W1AW, DL1ABC", lang))
-                    .desired_width(260.0),
+                    .desired_width(text_room::field(
+                        ui,
+                        &example("SP6INA, W1AW, DL1ABC", lang),
+                        260.0,
+                    )),
             );
             app.note_station_field(&call);
             if call.changed() {
@@ -244,7 +248,11 @@ fn render_tab_station(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
             let operator = ui.add(
                 egui::TextEdit::singleline(&mut app.config.station.operator)
                     .hint_text(tr(key::WIZARD_HINT_OPERATOR, lang))
-                    .desired_width(260.0),
+                    .desired_width(text_room::field(
+                        ui,
+                        tr(key::WIZARD_HINT_OPERATOR, lang),
+                        260.0,
+                    )),
             );
             app.note_station_field(&operator);
             ui.end_row();
@@ -254,7 +262,11 @@ fn render_tab_station(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
             let loc = ui.add(
                 egui::TextEdit::singleline(&mut app.config.station.gridsquare)
                     .hint_text(example("JO81WA, KO02AA", lang))
-                    .desired_width(260.0),
+                    .desired_width(text_room::field(
+                        ui,
+                        &example("JO81WA, KO02AA", lang),
+                        260.0,
+                    )),
             );
             if loc.changed() {
                 app.config.station.gridsquare = app.config.station.gridsquare.to_uppercase();
@@ -266,7 +278,7 @@ fn render_tab_station(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
             ui.add(
                 egui::TextEdit::singleline(&mut app.config.station.city)
                     .hint_text(tr(key::WIZARD_HINT_QTH, lang))
-                    .desired_width(260.0),
+                    .desired_width(text_room::field(ui, tr(key::WIZARD_HINT_QTH, lang), 260.0)),
             );
             ui.end_row();
 
@@ -275,7 +287,11 @@ fn render_tab_station(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
             ui.add(
                 egui::TextEdit::singleline(&mut app.config.station.country)
                     .hint_text(tr(key::WIZARD_HINT_COUNTRY, lang))
-                    .desired_width(260.0),
+                    .desired_width(text_room::field(
+                        ui,
+                        tr(key::WIZARD_HINT_COUNTRY, lang),
+                        260.0,
+                    )),
             );
             ui.end_row();
 
@@ -286,7 +302,7 @@ fn render_tab_station(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
                 .add(
                     egui::TextEdit::singleline(&mut pga)
                         .hint_text(example("WR01", lang))
-                        .desired_width(260.0),
+                        .desired_width(text_room::field(ui, &example("WR01", lang), 260.0)),
                 )
                 .changed()
             {
@@ -340,7 +356,11 @@ fn render_tab_radio(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
                 .add(
                     egui::TextEdit::singleline(&mut rig)
                         .hint_text(example("Icom IC-7300, Kenwood TS-890S", lang))
-                        .desired_width(260.0),
+                        .desired_width(text_room::field(
+                            ui,
+                            &example("Icom IC-7300, Kenwood TS-890S", lang),
+                            260.0,
+                        )),
                 )
                 .changed()
             {
@@ -363,7 +383,11 @@ fn render_tab_radio(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
                 .add(
                     egui::TextEdit::singleline(&mut ant)
                         .hint_text(tr(key::WIZARD_HINT_ANTENNA, lang))
-                        .desired_width(260.0),
+                        .desired_width(text_room::field(
+                            ui,
+                            tr(key::WIZARD_HINT_ANTENNA, lang),
+                            260.0,
+                        )),
                 )
                 .changed()
             {
@@ -438,7 +462,11 @@ fn render_tab_services(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
                 ui.add(
                     egui::TextEdit::singleline(&mut app.config.lotw_username)
                         .hint_text(tr(key::WIZARD_LOTW_LOGIN_HINT, lang))
-                        .desired_width(130.0),
+                        .desired_width(text_room::field(
+                            ui,
+                            tr(key::WIZARD_LOTW_LOGIN_HINT, lang),
+                            100.0,
+                        )),
                 );
                 ui.label(tr(key::WIZARD_PASSWORD, lang));
                 ui.add(

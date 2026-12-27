@@ -105,6 +105,7 @@ pub mod station_profiles;
 pub mod statistics;
 #[cfg(test)]
 pub(crate) mod text_fit;
+pub(crate) mod text_room;
 pub mod theme;
 pub mod theme_customizer;
 pub(crate) mod tx_status;

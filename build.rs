@@ -35,7 +35,7 @@ fn main() {
 }
 
 /// Pliki językowe. Zapomniany albo zbędny język zatrzymuje kompilację `src/core/i18n.rs`.
-const LANGUAGES: [&str; 9] = ["pl", "en", "de", "fr", "es", "it", "ru", "cs", "sk"];
+const LANGUAGES: [&str; 10] = ["pl", "en", "de", "fr", "es", "it", "ru", "cs", "sk", "uk"];
 
 struct RawManualSection {
     id: String,

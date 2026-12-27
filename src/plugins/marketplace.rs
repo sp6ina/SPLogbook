@@ -332,7 +332,8 @@ fn atno_text() {
         "it": "🏆 ATNO! Nuova entità DXCC: ",
         "ru": "🏆 ATNO! Новая территория DXCC: ",
         "cs": "🏆 ATNO! Nová země DXCC: ",
-        "sk": "🏆 ATNO! Nová krajina DXCC: "
+        "sk": "🏆 ATNO! Nová krajina DXCC: ",
+        "uk": "🏆 ATNO! Нова територія DXCC: "
     };
     let lang = language();
     if lang in texts { texts[lang] } else { texts["en"] }
@@ -393,7 +394,8 @@ fn opening_text() {
         "it": "📡 Apertura di banda: ",
         "ru": "📡 Открытие диапазона: ",
         "cs": "📡 Otevření pásma: ",
-        "sk": "📡 Otvorenie pásma: "
+        "sk": "📡 Otvorenie pásma: ",
+        "uk": "📡 Відкриття діапазону: "
     };
     let lang = language();
     if lang in texts { texts[lang] } else { texts["en"] }
@@ -449,7 +451,8 @@ fn reminder_text() {
         "it": "Ricorda di inviare una QSL a ",
         "ru": "Не забудьте отправить QSL для ",
         "cs": "Nezapomeňte odeslat QSL pro ",
-        "sk": "Nezabudnite odoslať QSL pre "
+        "sk": "Nezabudnite odoslať QSL pre ",
+        "uk": "Не забудьте надіслати QSL для "
     };
     let lang = language();
     if lang in texts { texts[lang] } else { texts["en"] }
@@ -485,7 +488,8 @@ fn thanks_text() {
         "it": "Grazie per il QSO, 73!",
         "ru": "Спасибо за QSO, 73!",
         "cs": "Děkuji za spojení, 73!",
-        "sk": "Ďakujem za spojenie, 73!"
+        "sk": "Ďakujem za spojenie, 73!",
+        "uk": "Дякую за QSO, 73!"
     };
     let lang = language();
     if lang in texts { texts[lang] } else { texts["en"] }
@@ -541,7 +545,8 @@ fn text(key) {
         "it": "Nuovo DXCC in WSJT-X: ",
         "ru": "Новый DXCC в WSJT-X: ",
         "cs": "Nové DXCC ve WSJT-X: ",
-        "sk": "Nové DXCC vo WSJT-X: "
+        "sk": "Nové DXCC vo WSJT-X: ",
+        "uk": "Нове DXCC у WSJT-X: "
     };
     let lang = language();
     if lang in texts { texts[lang] } else { texts["en"] }
@@ -584,7 +589,8 @@ fn text(key) {
         "es": "QSO en esta hora UTC: ", "it": "QSO in quest’ora UTC: ",
         "ru": "QSO за этот час UTC: ",
         "cs": "QSO v této hodině UTC: ",
-        "sk": "QSO v tejto hodine UTC: "
+        "sk": "QSO v tejto hodine UTC: ",
+        "uk": "QSO за цю годину UTC: "
     };
     let goal = #{
         "pl": "Cel dnia osiągnięty: ", "en": "Daily goal reached: ",
@@ -592,7 +598,8 @@ fn text(key) {
         "es": "Objetivo del día alcanzado: ", "it": "Obiettivo del giorno raggiunto: ",
         "ru": "Цель дня достигнута: ",
         "cs": "Denní cíl splněn: ",
-        "sk": "Denný cieľ splnený: "
+        "sk": "Denný cieľ splnený: ",
+        "uk": "Мету дня досягнуто: "
     };
     let texts = if key == "rate" { rate } else { goal };
     let lang = language();
@@ -682,7 +689,8 @@ fn text() {
         "es": "Concurso: QSO en esta hora UTC: ", "it": "Gara: QSO in quest’ora UTC: ",
         "ru": "Соревнования: QSO за этот час UTC: ",
         "cs": "Závod: QSO v této hodině UTC: ",
-        "sk": "Preteky: QSO v tejto hodine UTC: "
+        "sk": "Preteky: QSO v tejto hodine UTC: ",
+        "uk": "Змагання: QSO за цю годину UTC: "
     };
     let lang = language();
     if lang in texts { texts[lang] } else { texts["en"] }

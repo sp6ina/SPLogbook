@@ -39,7 +39,7 @@ pub enum PluralCategory {
 /// Wyznacza kategorię liczby mnogiej (CLDR) dla danego języka i licznika.
 ///
 /// - Polski (`pl`): `1` → `One`; końcówki `2..=4` poza `12..=14` → `Few`; pozostałe → `Many`.
-/// - Rosyjski (`ru`): końcówka `1` poza `11` → `One`; `2..=4` poza `12..=14` → `Few`; pozostałe → `Many`.
+/// - Rosyjski i ukraiński (`ru`, `uk`): końcówka `1` poza `11` → `One`; `2..=4` poza `12..=14` → `Few`; pozostałe → `Many`.
 /// - Czeski i słowacki (`cs`, `sk`): `1` → `One`; `2..=4` → `Few`; pozostałe liczby całkowite → `Other` (`Many` mają tylko ułamki).
 /// - Francuski (`fr`): `0` i `1` → `One`; pozostałe → `Other`.
 /// - Angielski, niemiecki, hiszpański, włoski (`en`, `de`, `es`, `it`): `1` → `One`; pozostałe → `Other`.
@@ -56,7 +56,7 @@ pub const fn plural_category(lang: Language, count: u64) -> PluralCategory {
                 PluralCategory::Many
             }
         }
-        Language::Ru => {
+        Language::Ru | Language::Uk => {
             if mod10 == 1 && mod100 != 11 {
                 PluralCategory::One
             } else if matches!(mod10, 2..=4) && !matches!(mod100, 12..=14) {
@@ -140,6 +140,7 @@ pub fn tr(key: Key, lang: Language) -> &'static str {
         Language::Ru => TEXT_RU[idx],
         Language::Cs => TEXT_CS[idx],
         Language::Sk => TEXT_SK[idx],
+        Language::Uk => TEXT_UK[idx],
     }
 }
 
@@ -263,6 +264,7 @@ languages! {
     Ru, "ru", "Русский", "🇷🇺", false;
     Cs, "cs", "Čeština", "🇨🇿", true;
     Sk, "sk", "Slovenčina", "🇸🇰", true;
+    Uk, "uk", "Українська", "🇺🇦", true;
 }
 
 impl Language {

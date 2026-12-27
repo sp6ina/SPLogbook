@@ -707,7 +707,7 @@ const IDENTICAL_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "statusbar.utc",
-        "de fr es ru cs sk",
+        "de fr es ru cs sk uk",
         "Uniwersalny standard czasu koordynowanego UTC",
     ),
     (
@@ -822,7 +822,7 @@ const IDENTICAL_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "qso.qsl_via",
-        "cs sk",
+        "cs sk uk",
         "Zwrot krótkofalarski „QSL via”, używany bez tłumaczenia",
     ),
     (
@@ -832,12 +832,12 @@ const IDENTICAL_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "sat.downlink",
-        "cs sk",
+        "cs sk uk",
         "Terminy łączności satelitarnej, używane bez tłumaczenia",
     ),
     (
         "sat.uplink",
-        "cs sk",
+        "cs sk uk",
         "Terminy łączności satelitarnej, używane bez tłumaczenia",
     ),
     (
@@ -865,8 +865,8 @@ const IDENTICAL_ALLOWED: &[(&str, &str, &str)] = &[
         "cs sk",
         "Port to po czesku i słowacku też „port”",
     ),
-    ("awards.tab_sp_dx", "cs sk", "Nazwa własna dyplomu"),
-    ("awards.wae_title", "cs sk", "Nazwa własna dyplomu"),
+    ("awards.tab_sp_dx", "cs sk uk", "Nazwa własna dyplomu"),
+    ("awards.wae_title", "cs sk uk", "Nazwa własna dyplomu"),
     (
         "iota.col_prefix",
         "cs sk",
@@ -913,7 +913,7 @@ const IDENTICAL_ALLOWED: &[(&str, &str, &str)] = &[
         "cs sk",
         "Po czesku i słowacku mówi się „DX cluster”",
     ),
-    ("entry_cmd.preview", "cs sk", "Nazwa klawisza i parametr"),
+    ("entry_cmd.preview", "cs sk uk", "Nazwa klawisza i parametr"),
     (
         "tx_stop.button",
         "cs sk",
@@ -1601,7 +1601,7 @@ fn v160_6_plural_category_of_every_language() {
             Language::Pl => [
                 Many, One, Few, Few, Many, Many, Many, Many, Few, Many, Many, Many,
             ],
-            Language::Ru => [
+            Language::Ru | Language::Uk => [
                 Many, One, Few, Few, Many, Many, Many, One, Few, Many, One, Many,
             ],
             Language::Cs | Language::Sk => [
