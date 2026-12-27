@@ -203,6 +203,26 @@ impl SpLogApp {
         }
     }
 
+    /// Pokazuje w oknie kontroli QSO, o których znak program pyta.
+    pub(super) fn look_at_open_call(&mut self, journal: &str) {
+        self.open_check_window();
+        let dialog = &mut self.gui.dialogs.log_check;
+        if dialog.work.is_none() {
+            dialog.journal = journal.to_string();
+            dialog.report = None;
+            dialog.wanted = Some(Fault::NoOwnCall);
+            self.start_check();
+        }
+    }
+
+    /// Po odpowiedzi o znak podgląd otwartego okna jest nieaktualny.
+    pub(super) fn recheck_log(&mut self, journal: &str) {
+        let dialog = &self.gui.dialogs.log_check;
+        if dialog.is_open && dialog.journal == journal && dialog.check.is_some() {
+            self.start_check();
+        }
+    }
+
     fn open_check_window(&mut self) {
         let journals = self
             .services
@@ -227,6 +247,8 @@ impl SpLogApp {
 
     pub(crate) fn render_log_check(&mut self, ctx: &egui::Context) {
         let lang = self.gui.appearance.language;
+        let undecided = self.undecided_calls(&self.gui.dialogs.log_check.journal);
+        self.gui.dialogs.log_check.undecided = undecided;
         let active = &self.active_journal.id;
         if let Some(request) = self.gui.dialogs.log_check.render(ctx, lang, active) {
             self.run_check_request(request);
@@ -247,6 +269,10 @@ impl SpLogApp {
             }
             CheckRequest::Repair => self.start_repair(),
             CheckRequest::Undo => self.start_repair_undo(),
+            CheckRequest::Decide => {
+                let journal = self.gui.dialogs.log_check.journal.clone();
+                self.ask_about_open_call(Some(&journal));
+            }
             CheckRequest::SaveCsv => self.save_check_list(),
             CheckRequest::Edit(id) => self.open_qso_editor(id),
             CheckRequest::Show { id, call } => {
@@ -293,7 +319,7 @@ impl SpLogApp {
         let id = self.gui.dialogs.log_check.journal.clone();
         // Dane aktywnego dziennika to bieżące dane stacji, także jeszcze niezapisane.
         let current: Option<Journal> =
-            (id == self.active_journal.id).then(|| self.journal_with_station());
+            (id == self.active_journal.id).then(|| self.current_station_journal());
         let db = self.services.db.clone();
         self.gui.dialogs.log_check.forget_check();
         self.start_check_work(key::LOG_CHECK_WORK_CHECK, move |progress| {
@@ -402,6 +428,7 @@ impl SpLogApp {
                 // Stos cofania liczy się od nowa razem z naprawą.
                 self.log_view.history.loaded = None;
                 self.log_view.history.pending = None;
+                self.recount_blank_calls();
                 self.start_check();
             }
         }

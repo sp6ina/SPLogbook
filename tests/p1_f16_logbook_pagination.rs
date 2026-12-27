@@ -80,6 +80,13 @@ fn empty_app() -> SpLogApp {
     SpLogApp::for_tests(init, deps)
 }
 
+/// Switching a journal saves the settings, so the file goes to a temporary directory.
+fn settings_in_temp_dir(app: &mut SpLogApp) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    app.paths.config_file_path = dir.path().join("config.json");
+    dir
+}
+
 /// Inserts synthetic rows into the active journal and reloads the visible buffer.
 fn app_with_rows(rows: usize) -> SpLogApp {
     let mut app = empty_app();
@@ -310,6 +317,7 @@ fn filter_expansion_keeps_valid_page() {
 #[test]
 fn stale_page_after_journal_switch_to_empty() {
     let mut app = app_with_rows(120);
+    let _settings = settings_in_temp_dir(&mut app);
     app.log_view.page = 2;
     app.log_view.page_size = PAGE_SIZE;
     render_one_frame(&mut app);
@@ -326,6 +334,7 @@ fn stale_page_after_journal_switch_to_empty() {
 #[test]
 fn journal_switch_to_smaller_dataset_clamps() {
     let mut app = app_with_rows(120);
+    let _settings = settings_in_temp_dir(&mut app);
     app.log_view.page = 2;
     app.log_view.page_size = PAGE_SIZE;
     render_one_frame(&mut app);
@@ -495,6 +504,7 @@ fn import_and_render_in_one_transition() {
 #[test]
 fn journal_switch_and_render_in_one_transition() {
     let mut app = app_with_rows(120);
+    let _settings = settings_in_temp_dir(&mut app);
     app.log_view.page = 2;
     app.log_view.page_size = PAGE_SIZE;
     render_one_frame(&mut app);
@@ -1029,6 +1039,7 @@ fn stress_filter_and_sort_3000() {
 #[test]
 fn stress_journal_switching_2000() {
     let mut app = empty_app();
+    let _settings = settings_in_temp_dir(&mut app);
     let sizes = [0usize, 1, 49, 50, 51, 120, 199, 7];
     let mut journals = Vec::new();
     let mut first = 1;

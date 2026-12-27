@@ -425,6 +425,12 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   or exported are not affected.
 - Changing the callsign of the station or of a logbook concerns new QSOs only. Older QSOs without an own
   callsign first get the former callsign of their logbook.
+- A different callsign in the settings and in the logbook found at the start is not such a change. `1.5.0`
+  wrote the callsign to the logbook only when leaving it, so the program cannot know which of the two is
+  right for the QSOs saved without an own callsign. It asks once: how many QSOs, from which dates and both
+  callsigns, with "Decide later" as the default. Until the answer these QSOs are not sent to the services,
+  the queue says what they wait for, and ADIF and ADX files leave their own callsign out with a warning.
+  New QSOs get the callsign from the settings. Without such QSOs nothing is asked.
 - The LAN secret of Multi-OP and the QRZ.com and Club Log keys are hidden, with a "Show" button.
 - Buttons and messages no longer use characters that some systems cannot draw, and buttons with only an icon
   have names for screen readers.

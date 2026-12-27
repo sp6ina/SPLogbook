@@ -10,7 +10,9 @@ use splogbook::core::station::AppConfig;
 use splogbook::gui::app::{AppDeps, AppInit, ShutdownPolicy, SpLogApp};
 use std::sync::{Arc, Mutex};
 
-fn test_app() -> SpLogApp {
+/// Przełączenie dziennika zapisuje ustawienia, więc plik jest w katalogu tymczasowym.
+fn test_app() -> (SpLogApp, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
     let mut config = AppConfig::default();
     config.station.callsign = "SP6INA".to_string();
     config.station.operator = "Mariusz".to_string();
@@ -18,7 +20,7 @@ fn test_app() -> SpLogApp {
     config.station.pga_gmina = Some("WR01".to_string());
     let init = AppInit {
         config,
-        config_file_path: std::path::PathBuf::from("config.json"),
+        config_file_path: dir.path().join("config.json"),
         active_db_path: std::path::PathBuf::from("db.sqlite"),
         shutdown_policy: ShutdownPolicy::None,
     };
@@ -27,7 +29,7 @@ fn test_app() -> SpLogApp {
         prefix_matcher: Arc::new(PrefixMatcher::empty()),
         scp_engine: Arc::new(Mutex::new(ScpEngine::new())),
     };
-    SpLogApp::for_tests(init, deps)
+    (SpLogApp::for_tests(init, deps), dir)
 }
 
 fn create(app: &SpLogApp, id: &str, call: &str, grid: &str) -> Journal {
@@ -73,7 +75,7 @@ const HOME: (&str, &str, &str, Option<&str>) = ("SP6INA", "Mariusz", "JO80", Som
 
 #[test]
 fn returning_to_default_restores_the_station() {
-    let mut app = test_app();
+    let (mut app, _dir) = test_app();
     let default = app.active_journal.clone();
     assert_eq!(default.station_callsign, "", "DEFAULT powstaje pusty");
     let club = create(&app, "KLUB", "SP6KLB", "JO81");
@@ -88,7 +90,7 @@ fn returning_to_default_restores_the_station() {
 
 #[test]
 fn journal_without_station_data_keeps_the_current_station() {
-    let mut app = test_app();
+    let (mut app, _dir) = test_app();
     let contest = create(&app, "CQWW", "", "");
     activate(&mut app, &contest);
     assert_eq!(station(&app), HOME);
@@ -96,7 +98,7 @@ fn journal_without_station_data_keeps_the_current_station() {
 
 #[test]
 fn partial_journal_of_the_same_call_fills_only_its_own_fields() {
-    let mut app = test_app();
+    let (mut app, _dir) = test_app();
     let portable = create(&app, "PORTABLE", "SP6INA", "JO90");
     activate(&mut app, &portable);
     assert_eq!(station(&app), ("SP6INA", "Mariusz", "JO90", Some("WR01")));
@@ -104,7 +106,7 @@ fn partial_journal_of_the_same_call_fills_only_its_own_fields() {
 
 #[test]
 fn switching_leaves_exactly_one_active_journal() {
-    let mut app = test_app();
+    let (mut app, _dir) = test_app();
     let default = app.active_journal.clone();
     let club = create(&app, "KLUB", "SP6KLB", "JO81");
     activate(&mut app, &club);
@@ -124,7 +126,7 @@ fn switching_leaves_exactly_one_active_journal() {
 
 #[test]
 fn unconfigured_station_does_not_erase_the_journal() {
-    let mut app = test_app();
+    let (mut app, _dir) = test_app();
     let club = create(&app, "KLUB", "SP6KLB", "JO81");
     let other = create(&app, "INNY", "SP6XYZ", "JO70");
     activate(&mut app, &club);
@@ -139,7 +141,7 @@ fn unconfigured_station_does_not_erase_the_journal() {
 /// a nazwa i opis dziennika zostają bez zmian.
 #[test]
 fn station_changes_are_stored_in_the_journal_being_left() {
-    let mut app = test_app();
+    let (mut app, _dir) = test_app();
     let default = app.active_journal.clone();
     let club = create(&app, "KLUB", "SP6KLB", "JO81");
     activate(&mut app, &club);

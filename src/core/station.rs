@@ -793,6 +793,11 @@ pub struct AppConfig {
     #[serde(default)]
     pub ui_state: UiStateConfig,
 
+    /// Dzienniki, których znak nie jest pewny (`v1.6.0`, [`crate::core::open_calls`]). `None`:
+    /// konfigurację zapisała wersja, która tej listy nie znała.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_calls: Option<Vec<crate::core::open_calls::OpenCall>>,
+
     #[serde(default)]
     pub cw: CwConfig,
 
@@ -1034,6 +1039,7 @@ impl std::fmt::Debug for AppConfig {
             .field("spot_alerts", &self.spot_alerts)
             .field("status_bar", &self.status_bar)
             .field("bandmap", &self.bandmap)
+            .field("open_calls", &self.open_calls)
             .finish()
     }
 }
@@ -2447,6 +2453,7 @@ impl Default for AppConfig {
             custom_contests: vec![],
             backup: BackupSettings::default(),
             ui_state: UiStateConfig::default(),
+            open_calls: None,
             cw: CwConfig::default(),
             shortcuts: crate::core::shortcuts::ShortcutPrefs::default(),
             palette: PaletteSettings::default(),

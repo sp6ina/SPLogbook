@@ -3541,5 +3541,21 @@
   "tx_stop.button": "STOP TX",
   "tx_stop.done": "STOP: żadne radio nie zgłasza nadawania.",
   "tx_stop.hint": "Zatrzymaj nadawanie: klucz głosowy, CW, PTT i WSJT-X",
-  "shortcuts.manual_time": "Na żywo / czas ręczny"
+  "shortcuts.manual_time": "Na żywo / czas ręczny",
+  "open_call.title": "Jakim znakiem zrobiono te QSO?",
+  "open_call.body": "W dzienniku „{journal}” są QSO bez własnego znaku. Liczba QSO: {count}. Daty: od {first} do {last}.",
+  "open_call.in_log": "Znak w dzienniku: {call}",
+  "open_call.in_settings": "Znak w ustawieniach: {call}",
+  "open_call.no_settings": "W ustawieniach nie było znaku.",
+  "open_call.why": "Oba znaki są różne i program nie wie, który jest prawdziwy: mogła to być poprawiona literówka, praca /P albo przerwana zmiana znaku. Dopóki nie odpowiesz, te QSO nie wychodzą do serwisów, a w plikach są bez znaku. Nowe QSO mają znak z ustawień.",
+  "open_call.all": "Wszystkie {call}",
+  "open_call.later": "Zdecyduję później",
+  "open_call.look": "Pokaż te QSO",
+  "open_call.done": "Znak {call} wpisany do QSO bez własnego znaku: {count}.",
+  "open_call.first": "Najpierw odpowiedz, jakim znakiem zrobiono QSO bez własnego znaku w tym dzienniku.",
+  "open_call.notice": "QSO, które czekają na Twoją decyzję o własnym znaku: {count}.",
+  "open_call.decide": "Zdecyduj…",
+  "open_call.export": "W pliku są QSO bez własnego znaku: {count}. Program nie wie jeszcze, jakim znakiem je zrobiono.",
+  "queue.held": "Pozycje, które czekają na Twoją decyzję o własnym znaku: {count}.",
+  "queue.state_held": "czeka na decyzję o znaku"
 }

@@ -83,6 +83,8 @@ pub enum CheckRequest {
     Stop,
     Repair,
     Undo,
+    /// Pytanie, jakim znakiem zrobiono QSO bez własnego.
+    Decide,
     SaveCsv,
     /// Otwiera edycję QSO.
     Edit(i64),
@@ -111,6 +113,10 @@ pub struct LogCheckDialog {
     pub question: Option<Question>,
     focus_question: bool,
     pub notice: Option<Msg>,
+    /// Ile QSO sprawdzanego dziennika czeka na odpowiedź, jakim znakiem je zrobiono.
+    pub undecided: Option<usize>,
+    /// Grupa do pokazania po sprawdzeniu, jeżeli nie jest pusta.
+    pub wanted: Option<Fault>,
 }
 
 /// Nazwa grupy i wyjaśnienie, skąd się wzięła.
@@ -174,8 +180,10 @@ impl LogCheckDialog {
                 except: HashSet::new(),
             })
             .collect();
-        self.shown = Fault::ALL
+        let wanted = self.wanted.take();
+        self.shown = wanted
             .into_iter()
+            .chain(Fault::ALL)
             .find(|fault| !check.group(*fault).is_empty());
         self.check = Some(Arc::new(check));
         self.question = None;
@@ -374,6 +382,16 @@ impl LogCheckDialog {
         }
         if let Some(notice) = &self.notice {
             announce(ui, Live::Polite, egui::RichText::new(notice.text(lang)));
+        }
+        if let Some(count) = self.undecided {
+            ui.horizontal_wrapped(|ui| {
+                let warning = ui.palette().warning;
+                let text = Msg::new(key::OPEN_CALL_NOTICE).arg("count", count);
+                ui.colored_label(warning, format!("⚠ {}", text.text(lang)));
+                if ui.button(tr(key::OPEN_CALL_DECIDE, lang)).clicked() {
+                    *request = Some(CheckRequest::Decide);
+                }
+            });
         }
     }
 

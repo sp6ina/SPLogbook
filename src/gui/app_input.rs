@@ -39,6 +39,7 @@ impl SpLogApp {
             || dialogs.photo_viewer_dialog.is_open
             || dialogs.prefix_manager_dialog.is_open
             || dialogs.log_check.is_open
+            || dialogs.open_calls.is_open()
             || dialogs.cw_terminal_dialog.standalone_confirm_open;
         let editor_open = self.log_view.editing_qso.is_some()
             || self.log_view.history.conflict.is_some()
@@ -85,6 +86,9 @@ impl SpLogApp {
         // Pytanie o konflikt leży nad innymi oknami; `Esc` porzuca zmianę jak „Anuluj”.
         if self.log_view.history.conflict.is_some() {
             self.answer_conflict(None);
+            return;
+        }
+        if self.postpone_open_call() {
             return;
         }
         if self.log_view.history.large.take().is_some() {
@@ -337,7 +341,7 @@ impl SpLogApp {
     }
 
     /// Czy program czeka na decyzję po błędzie otwarcia bazy albo cofnięciu schematu.
-    fn storage_decision_pending(&self) -> bool {
+    pub(super) fn storage_decision_pending(&self) -> bool {
         matches!(
             self.runtime.backup.storage,
             crate::gui::state::runtime::LogStorage::ReopenFailed { .. }

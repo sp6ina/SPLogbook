@@ -680,10 +680,22 @@ impl SpLogApp {
         if self.switch_waits(&journal) {
             return;
         }
+        // Lista niepewnych znaków jest w konfiguracji: musi być zapisana, zanim aktywny będzie inny
+        // dziennik, bo po przerwaniu programu różnicy w tym dzienniku już nie widać.
+        self.note_open_call();
+        if self.call_is_open(&self.active_journal.id) {
+            self.save_station_config();
+        }
         let journal = self.store_station_and_reload(journal);
-        self.apply_journal_station(&journal);
+        let mut station = journal.clone();
+        if let Some(call) = self.current_open_call(&journal.id) {
+            station.station_callsign = call.to_string();
+        }
+        self.apply_journal_station(&station);
         let journal_name = journal.name.clone();
         self.active_journal = journal;
+        // Inaczej po przerwaniu programu znak poprzedniego dziennika wyglądałby jak różnica w tym.
+        self.save_station_config();
 
         // 1. Unieważnienie stanu specyficznego dla poprzedniego dziennika
         self.log_view.selected_qso_ids.clear();

@@ -309,7 +309,7 @@ impl LogDatabase {
                 AdifEngine::write_adx_header(&mut writer, header.adx_pga, header.adx_qsl_manager)?;
             }
         }
-        let call = self.journal_own_call(journal_id)?;
+        let call = self.known_own_call(journal_id)?;
         let mut count = 0usize;
         let mut failure = None;
         self.for_each_qso_for_journal(journal_id, false, |mut qso| {
@@ -425,7 +425,7 @@ impl JournalCalls {
     pub(crate) fn fill(&mut self, db: &LogDatabase, qso: &mut QsoRecord) -> Result<()> {
         let journal = qso.journal_id.as_deref().unwrap_or("DEFAULT");
         if !self.0.contains_key(journal) {
-            let call = db.journal_own_call(journal)?;
+            let call = db.known_own_call(journal)?;
             self.0.insert(journal.to_string(), call);
         }
         let call = self.0.get(journal).and_then(Option::as_deref);

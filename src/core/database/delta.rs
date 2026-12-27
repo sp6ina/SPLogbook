@@ -182,6 +182,8 @@ pub struct DeltaHub {
     sinks: RwLock<Vec<Arc<dyn DeltaSink>>>,
     /// Te same odbiorcy jako `Any` (zwracanie już dopiętego odbiorcy danego typu).
     shared: Mutex<Vec<(usize, Arc<dyn std::any::Any + Send + Sync>)>>,
+    /// Dzienniki, których znak nie jest pewny: przechodzą razem z odbiorcami na nowe połączenie.
+    open_calls: crate::core::open_calls::OpenCalls,
 }
 
 impl std::fmt::Debug for DeltaHub {
@@ -193,6 +195,10 @@ impl std::fmt::Debug for DeltaHub {
 }
 
 impl DeltaHub {
+    pub(super) fn open_calls(&self) -> &crate::core::open_calls::OpenCalls {
+        &self.open_calls
+    }
+
     /// Dopisuje odbiorcę (idempotentnie po [`DeltaSink::key`]).
     pub fn attach(&self, sink: Arc<dyn DeltaSink>) {
         let mut sinks = self.sinks.write().unwrap_or_else(PoisonError::into_inner);
@@ -492,6 +498,7 @@ impl Changeset {
 impl LogDatabase {
     /// Dopina rozgłaszanie delt do połączenia piszącego (`DbHandle`; także po zamianie pliku).
     pub fn attach_delta_hub(&mut self, hub: Arc<DeltaHub>) {
+        self.open_calls = hub.open_calls().clone();
         self.hub = Some(hub);
     }
 

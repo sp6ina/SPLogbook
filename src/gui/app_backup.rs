@@ -460,10 +460,13 @@ impl SpLogApp {
             .log_db
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        Self::journals_before_swap(&mut self.gui.dialogs.open_calls, &db);
         let result = f(&mut db);
         // `v1.5.0` #6: nowe połączenie piszące (przywrócenie, D-10) publikuje delty jak poprzednie.
         db.attach_delta_hub(self.services.db.delta_hub());
+        let journals = Self::journals_of_swapped(&db);
         drop(db);
+        self.journals_after_swap(journals);
         Ok((result, guard))
     }
 
@@ -529,11 +532,13 @@ impl SpLogApp {
             Ok(mut file_db) => {
                 self.pause_log_workers_for_swap();
                 file_db.attach_delta_hub(self.services.db.delta_hub());
+                let journals = Self::journals_of_swapped(&file_db);
                 *self
                     .services
                     .log_db
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) = file_db;
+                self.journals_after_swap(journals);
                 self.runtime.backup.storage = LogStorage::File;
                 resume_handle(&self.services.db);
                 self.reload_replaced_log();

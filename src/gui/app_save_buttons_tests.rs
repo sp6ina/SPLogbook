@@ -37,7 +37,37 @@ fn open_voice_keyer(app: &mut SpLogApp) {
     app.config.voice_keyer_messages = vec![VoiceKeyerMessage::default(); 8];
 }
 
+/// Pytanie o znak starych QSO, policzone w tle jak w programie.
+fn open_own_call_question(app: &mut SpLogApp) {
+    let prepared = app.services.db.write_blocking(|db| {
+        let mut home = db.get_active_journal()?;
+        home.station_callsign = "SP6IN".into();
+        db.update_journal(&home)?;
+        let mut qso = QsoRecord::new("K0TST", "20m", "CW");
+        qso.journal_id = Some(home.id);
+        db.insert_qso(&qso)
+    });
+    prepared.unwrap();
+    app.find_open_calls("SP6INA");
+    app.ask_about_open_call(None);
+    let ctx = egui::Context::default();
+    let start = std::time::Instant::now();
+    while app.open_question().is_none() {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+        output.textures_delta.clear();
+        app.poll_open_calls(&ctx);
+        assert!(start.elapsed().as_secs() < 20, "own calls: busy");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 const CASES: &[Case] = &[
+    Case {
+        name: "own call question",
+        buttons: &[key::OPEN_CALL_LATER, key::OPEN_CALL_LOOK],
+        open: open_own_call_question,
+        draw: |app, ui| app.render_open_call(ui.ctx()),
+    },
     Case {
         name: "journals",
         buttons: &[key::BTN_SAVE_ITEM, key::BTN_CANCEL, key::BTN_CLOSE],

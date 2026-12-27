@@ -231,7 +231,13 @@ impl QsoIngestor {
             .write_blocking(move |db| {
                 if let Some(station) = &station {
                     let journal = qso.journal_id.as_deref().unwrap_or("DEFAULT");
-                    let journal = db.get_journal(journal)?;
+                    let mut journal = db.get_journal(journal)?;
+                    // Znak w wierszu dziennika, który czeka na odpowiedź, nie jest pewny.
+                    if let Some(journal) = &mut journal
+                        && let Some(call) = db.open_calls().current_call(&journal.id)
+                    {
+                        journal.station_callsign = call;
+                    }
                     station.stamp(&mut qso, journal.as_ref());
                 }
                 if skip_duplicates {

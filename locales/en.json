@@ -3541,5 +3541,21 @@
   "tx_stop.button": "STOP TX",
   "tx_stop.done": "STOP: no radio reports a transmission.",
   "tx_stop.hint": "Stop transmitting: voice keyer, CW, PTT and WSJT-X",
-  "shortcuts.manual_time": "Live / manual time"
+  "shortcuts.manual_time": "Live / manual time",
+  "open_call.title": "Which callsign were these QSOs made with?",
+  "open_call.body": "The logbook “{journal}” has QSOs without an own callsign. Number of QSOs: {count}. Dates: {first} to {last}.",
+  "open_call.in_log": "Callsign in the logbook: {call}",
+  "open_call.in_settings": "Callsign in the settings: {call}",
+  "open_call.no_settings": "The settings had no callsign.",
+  "open_call.why": "The two callsigns differ and the program does not know which one is right: it could be a corrected typo, /P operation or an interrupted callsign change. Until you answer, these QSOs are not sent to any service and have no own callsign in exported files. New QSOs get the callsign from the settings.",
+  "open_call.all": "All {call}",
+  "open_call.later": "Decide later",
+  "open_call.look": "Show these QSOs",
+  "open_call.done": "Callsign {call} written to QSOs without an own callsign: {count}.",
+  "open_call.first": "First answer which callsign was used for the QSOs without an own callsign in this logbook.",
+  "open_call.notice": "QSOs waiting for your decision about the own callsign: {count}.",
+  "open_call.decide": "Decide…",
+  "open_call.export": "The file contains QSOs without an own callsign: {count}. The program does not know yet which callsign they were made with.",
+  "queue.held": "Items waiting for your decision about the own callsign: {count}.",
+  "queue.state_held": "waiting for the callsign decision"
 }

@@ -16,6 +16,8 @@ pub enum JournalError {
         count: usize,
         target: String,
     },
+    /// Dziennik czeka na odpowiedź, jakim znakiem zrobiono jego QSO.
+    OpenCall(String),
     Sql(String),
 }
 
@@ -33,6 +35,7 @@ impl std::fmt::Display for JournalError {
             Self::Duplicates { count, target } => {
                 write!(f, "Journal '{target}' already has {count} of these QSOs.")
             }
+            Self::OpenCall(id) => write!(f, "Journal '{id}' waits for its own call decision."),
             Self::Sql(detail) => write!(f, "Database error: {detail}"),
         }
     }
@@ -55,9 +58,15 @@ impl JournalError {
             Self::Duplicates { count, .. } => {
                 Msg::new(key::JOURNAL_DELETE_DUPLICATES).arg("count", count)
             }
+            Self::OpenCall(_) => Msg::new(key::OPEN_CALL_FIRST),
             Self::Sql(detail) => Msg::new(key::JOURNAL_DATABASE_ERROR).arg("detail", detail),
         }
     }
+}
+
+/// Dla zapisów wiersza dziennika, które oddają zwykły błąd SQLite.
+fn as_sqlite(error: JournalError) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(Box::new(error))
 }
 
 /// Reprezentacja profilu / dziennika łączności (Wielodziennikowość)
@@ -143,7 +152,8 @@ impl LogDatabase {
                     i32::from(j.is_default)
                 ],
             )
-        })?;
+        })
+        .map_err(as_sqlite)?;
         Ok(())
     }
 
@@ -163,7 +173,8 @@ impl LogDatabase {
                     j.my_pga
                 ],
             )
-        })?;
+        })
+        .map_err(as_sqlite)?;
         Ok(())
     }
 
@@ -172,8 +183,7 @@ impl LogDatabase {
         Ok(self.get_all_journals()?.into_iter().find(|j| j.id == id))
     }
 
-    /// Znak stacji dziennika; `None`, gdy dziennik go nie ma. Taki znak mają w pliku i w wysyłce
-    /// QSO zapisane bez własnego.
+    /// Znak stacji zapisany w dzienniku; `None`, gdy dziennik go nie ma.
     pub fn journal_own_call(&self, id: &str) -> Result<Option<String>> {
         let call: Option<String> = self
             .conn
@@ -181,6 +191,21 @@ impl LogDatabase {
             .query_row([id], |row| row.get(0))
             .optional()?;
         Ok(call.and_then(|call| crate::core::own_station::own_call(&call)))
+    }
+
+    /// Znak, który w pliku i w wysyłce dostaje QSO zapisane bez własnego. `None` także wtedy, gdy
+    /// dziennik czeka na odpowiedź operatora ([`crate::core::open_calls`]).
+    pub fn known_own_call(&self, id: &str) -> Result<Option<String>> {
+        if self.open_calls.contains(id) {
+            return Ok(None);
+        }
+        self.journal_own_call(id)
+    }
+
+    /// Dzienniki, których znak nie jest pewny.
+    #[must_use]
+    pub fn open_calls(&self) -> &crate::core::open_calls::OpenCalls {
+        &self.open_calls
     }
 
     /// Usuwa dziennik, a jego QSO przenosi do `DEFAULT` ([`Self::delete_journal_into`]).

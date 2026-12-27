@@ -26,7 +26,7 @@ const DUPLICATES: &str = "FROM qso_records moved JOIN qso_records there \
      ON there.journal_id = ?2 AND there.identity_key = moved.identity_key \
      WHERE moved.journal_id = ?1";
 
-const NO_OWN_CALL: &str = "(station_callsign IS NULL OR TRIM(station_callsign) = '')";
+pub(super) const NO_OWN_CALL: &str = "(station_callsign IS NULL OR TRIM(station_callsign) = '')";
 
 /// QSO, które po przeniesieniu byłoby drugim takim samym w dzienniku docelowym.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +37,17 @@ pub struct DuplicateQso {
     pub time_on: String,
     pub band: String,
     pub mode: String,
+}
+
+/// QSO dziennika zapisane bez własnego znaku.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlankCalls {
+    pub count: usize,
+    /// Daty najstarszego i najnowszego (`RRRRMMDD`).
+    pub first: String,
+    pub last: String,
+    /// Największe `id`: odpowiedź operatora nie obejmuje QSO, które przyszły po policzeniu.
+    pub upto: i64,
 }
 
 /// Co się stanie po usunięciu dziennika `id` i przeniesieniu jego QSO do `target`.
@@ -58,7 +69,12 @@ pub struct JournalRemoval {
 impl LogDatabase {
     /// Zapisuje dane dziennika z okna: wszystko poza znacznikiem aktywnego. Zwraca liczbę QSO,
     /// które dostały przy tym dotychczasowy znak dziennika.
+    ///
+    /// Odmawia, gdy dziennik czeka na odpowiedź o znaku ([`crate::core::open_calls`]).
     pub fn save_journal(&self, journal: &Journal) -> std::result::Result<usize, JournalError> {
+        if self.open_calls().contains(&journal.id) {
+            return Err(JournalError::OpenCall(journal.id.clone()));
+        }
         let saved = self.change_journal(journal, |tx| {
             tx.execute(
                 "UPDATE journals SET name = ?2, station_callsign = ?3, operator = ?4, \
@@ -83,10 +99,13 @@ impl LogDatabase {
         &self,
         journal: &Journal,
         write: impl FnOnce(&Connection) -> Result<usize>,
-    ) -> Result<Option<usize>> {
+    ) -> std::result::Result<Option<usize>, JournalError> {
         let tx = self.write_tx()?;
         let new = crate::core::own_station::own_call(&journal.station_callsign);
         let former = self.journal_own_call(&journal.id)?;
+        if former != new && self.open_calls().contains(&journal.id) {
+            return Err(JournalError::OpenCall(journal.id.clone()));
+        }
         let kept = match former.filter(|former| new.as_ref() != Some(former)) {
             Some(former) => self.keep_own_call(&tx, &journal.id, &former)?,
             None => 0,
@@ -112,12 +131,42 @@ impl LogDatabase {
     /// ostatnie `id`; `None`, gdy nie ma już czego uzupełniać. Każda porcja to osobne zadanie
     /// pisarza: zmiana znaku dużego dziennika nie zatrzymuje zapisu nowych QSO.
     pub fn keep_own_call_ahead(&self, journal_id: &str, after: i64) -> Result<Option<i64>> {
+        match self.known_own_call(journal_id)? {
+            Some(call) => self.give_own_call_ahead(journal_id, &call, after, i64::MAX),
+            None => Ok(None),
+        }
+    }
+
+    /// Ile QSO dziennika nie ma własnego znaku i z jakiego są czasu.
+    pub fn blank_calls(&self, journal_id: &str) -> Result<BlankCalls> {
+        self.conn
+            .prepare_cached(&format!(
+                "SELECT COUNT(*), COALESCE(MIN(qso_date), ''), COALESCE(MAX(qso_date), ''), \
+                 COALESCE(MAX(id), 0) FROM qso_records WHERE journal_id = ?1 AND {NO_OWN_CALL}"
+            ))?
+            .query_row([journal_id], |row| {
+                Ok(BlankCalls {
+                    count: usize::try_from(row.get::<_, i64>(0)?).unwrap_or_default(),
+                    first: row.get(1)?,
+                    last: row.get(2)?,
+                    upto: row.get(3)?,
+                })
+            })
+    }
+
+    /// Odpowiedź operatora: porcjami jak [`Self::keep_own_call_ahead`], ale wybranym znakiem i
+    /// tylko do QSO `upto`. Resztę robi [`Self::settle_own_call`].
+    pub fn give_own_call_ahead(
+        &self,
+        journal_id: &str,
+        call: &str,
+        after: i64,
+        upto: i64,
+    ) -> Result<Option<i64>> {
         let tx = self.write_tx()?;
-        let Some(call) = self.journal_own_call(journal_id)? else {
-            return Ok(None);
-        };
-        let ids = blank_ids(&tx, journal_id, after, STAMP_CHUNK)?;
-        self.stamp(&tx, journal_id, &call, &ids)?;
+        let mut ids = blank_ids(&tx, journal_id, after, STAMP_CHUNK)?;
+        ids.retain(|id| *id <= upto);
+        self.stamp(&tx, journal_id, call, &ids)?;
         let seq = self.history_seq()?;
         let own = tx.commit()?;
         if ids.len() == STAMP_CHUNK {
@@ -133,6 +182,50 @@ impl LogDatabase {
             );
         }
         Ok(None)
+    }
+
+    /// Kończy pytanie o znak dziennika: QSO bez znaku (do `upto`) i ich wersje w historii dostają
+    /// `call`, a wiersz dziennika dane z `journal`. `None`: dziennik nie miał takich QSO, więc nic
+    /// nie jest wpisywane. Zwraca `false` bez żadnej zmiany, gdy przybyły QSO, których operator
+    /// jeszcze nie widział.
+    pub fn settle_own_call(
+        &self,
+        journal: &Journal,
+        call: Option<&str>,
+        upto: i64,
+    ) -> Result<bool> {
+        let tx = self.write_tx()?;
+        let upto = if call.is_some() { upto } else { 0 };
+        if !blank_ids(&tx, &journal.id, upto, 1)?.is_empty() {
+            return Ok(false);
+        }
+        let stamped = match call {
+            Some(call) => self.keep_own_call(&tx, &journal.id, call)?,
+            None => 0,
+        };
+        tx.execute(
+            "UPDATE journals SET station_callsign = ?2, operator = ?3, my_gridsquare = ?4, \
+             my_pga = ?5 WHERE id = ?1",
+            params![
+                journal.id,
+                journal.station_callsign,
+                journal.operator,
+                journal.my_gridsquare,
+                journal.my_pga
+            ],
+        )?;
+        let seq = self.history_seq()?;
+        let own = tx.commit()?;
+        if stamped > 0 {
+            self.publish_delta(
+                own,
+                Some(QsoDelta::JournalReset {
+                    seq,
+                    journal_ids: vec![journal.id.clone()],
+                }),
+            );
+        }
+        Ok(true)
     }
 
     /// Daje znak `call` wszystkim QSO dziennika bez własnego i ich wersjom w historii: cofnięcie
@@ -253,6 +346,9 @@ impl LogDatabase {
         }
         if id == target || !self.has_journal(target)? {
             return Err(JournalError::NotFound(target.to_string()));
+        }
+        if self.open_calls().contains(id) {
+            return Err(JournalError::OpenCall(id.to_string()));
         }
         let tx = self.write_tx()?;
         let active: Option<bool> = tx

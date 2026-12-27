@@ -15074,6 +15074,8 @@ mod antenna_compare;
 mod app_journals_tests;
 #[path = "app_log_check_tests.rs"]
 mod app_log_check_tests;
+#[path = "app_open_calls_tests.rs"]
+mod app_open_calls_tests;
 #[path = "app_station_tests.rs"]
 mod app_station_tests;
 #[path = "app_award_fields_tests.rs"]

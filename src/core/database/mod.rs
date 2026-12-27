@@ -35,6 +35,8 @@ mod migration_12;
 pub use migration_12::{DROPPED_INDEXES, agg_group_by_sql};
 pub mod migration_watch;
 pub mod migrations;
+#[cfg(test)]
+mod open_calls_db_tests;
 pub mod qsl;
 pub mod qso_store;
 pub mod schema;
@@ -74,6 +76,8 @@ pub struct LogDatabase {
     conn: Connection,
     /// Rozgłaszanie `QsoDelta` po `COMMIT` (`v1.5.0` #6; tylko połączenie piszące `DbHandle`).
     hub: Option<std::sync::Arc<delta::DeltaHub>>,
+    /// Dzienniki, których znak nie jest pewny; wspólne dla wszystkich połączeń `DbHandle`.
+    open_calls: crate::core::open_calls::OpenCalls,
     /// Pochodzenie zapisów w `qso_history` (`with_origin`).
     history_origin: std::cell::Cell<ChangeOrigin>,
     /// Następny `qso_history.action_id` (jedyny pisarz; leniwie z `MAX(action_id)`).
@@ -109,6 +113,7 @@ impl LogDatabase {
         Self {
             conn,
             hub: None,
+            open_calls: crate::core::open_calls::OpenCalls::default(),
             history_origin: std::cell::Cell::new(ChangeOrigin::Unknown),
             next_action: std::cell::Cell::new(None),
             deferred: std::cell::RefCell::new(Vec::new()),

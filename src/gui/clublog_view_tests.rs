@@ -172,6 +172,7 @@ fn v160_4b_the_file_result_never_hides_faults() {
             qsos: 3,
             state,
             marked: Vec::new(),
+            held: 0,
         })
     };
     let done = |faults| FileState::Finished {

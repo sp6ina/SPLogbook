@@ -39,6 +39,8 @@ pub struct FileSent {
     pub state: FileState,
     /// QSO oznaczone jako wysłane: tylko wtedy, gdy serwis nie zgłosił żadnego błędu.
     pub marked: Vec<i64>,
+    /// Ile QSO czeka na odpowiedź, jakim znakiem je zrobiono, więc nie weszło do pliku.
+    pub held: usize,
 }
 
 fn failed(error: impl std::fmt::Display) -> ClubLogError {
@@ -56,7 +58,12 @@ pub async fn send_whole_log(
 ) -> Result<FileSent, ClubLogError> {
     let target = UploadTarget::ClubLog;
     let of = journal.clone();
-    let WholeLog { adif, ids, seq } = db
+    let WholeLog {
+        adif,
+        ids,
+        seq,
+        held,
+    } = db
         .read(move |db| db.whole_log(&of, target))
         .await
         .map_err(failed)?;
@@ -71,6 +78,7 @@ pub async fn send_whole_log(
             faults: 0,
         },
         marked: Vec::new(),
+        held,
     };
     if ids.is_empty() {
         return Ok(sent);

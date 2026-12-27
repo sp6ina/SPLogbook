@@ -47,12 +47,14 @@ impl SpLogApp {
             // blokady pisarza); bajty jak w dawnym `export_adif`.
             std::thread::spawn(move || {
                 let target = path.clone();
-                let written = db.read_blocking(move |db| {
+                let (reader, journal) = (db.clone(), journal_id.clone());
+                let written = reader.read_blocking(move |db| {
                     Ok(write_file_atomic_with(&target, |w| {
                         db.export_journal_adif(&journal_id, w)
                     }))
                 });
                 report_stream_export(&notice_tx, &path, written);
+                super::app_open_calls::warn_after_export(&notice_tx, &db, &journal);
             });
         }
     }
@@ -79,12 +81,14 @@ impl SpLogApp {
             // `v1.5.0` #5: ADX strumieniowo z puli RO (jak ADI).
             std::thread::spawn(move || {
                 let target = path.clone();
-                let written = db.read_blocking(move |db| {
+                let (reader, journal) = (db.clone(), journal_id.clone());
+                let written = reader.read_blocking(move |db| {
                     Ok(write_file_atomic_with(&target, |w| {
                         db.export_journal_adx(&journal_id, w)
                     }))
                 });
                 report_stream_export(&notice_tx, &path, written);
+                super::app_open_calls::warn_after_export(&notice_tx, &db, &journal);
             });
         }
     }

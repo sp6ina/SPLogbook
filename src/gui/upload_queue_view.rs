@@ -31,6 +31,8 @@ enum Choice {
     Resend(UploadTarget),
     Overwrite(UploadTarget, i64),
     Visit(UploadTarget),
+    /// Jakim znakiem zrobiono QSO bez własnego.
+    OwnCall,
 }
 
 /// Strona, na której operator sprawdzi, czy QSO doszło.
@@ -50,6 +52,10 @@ fn service_page(app: &SpLogApp, target: UploadTarget) -> String {
 fn next_attempt(queue: &ServiceQueue, configured: bool, lang: Language) -> String {
     if queue.suspended.is_some() {
         return tr(key::QUEUE_STATE_SUSPENDED, lang).to_string();
+    }
+    // Zostały tylko QSO, o których znak program pyta.
+    if queue.held > 0 && queue.next_at.is_none() {
+        return tr(key::QUEUE_STATE_HELD, lang).to_string();
     }
     if queue.total() > 0 && !configured {
         return tr(key::QUEUE_NO_CREDENTIALS, lang).to_string();
@@ -157,7 +163,7 @@ pub(crate) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
             for target in UploadTarget::ALL {
                 let queue = view.of(target);
                 ui.label(target.label());
-                ui.label((queue.waiting + queue.collecting).to_string());
+                ui.label((queue.waiting + queue.collecting + queue.held).to_string());
                 ui.label(queue.sending.to_string());
                 for count in [queue.rejected, queue.unknown] {
                     let color = if count > 0 {
@@ -183,6 +189,18 @@ pub(crate) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
             }
         });
 
+    let held: usize = view.services.values().map(|queue| queue.held).sum();
+    if held > 0 {
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            let text = Msg::new(key::QUEUE_HELD).arg("count", held).text(lang);
+            ui.colored_label(palette.warning, format!("⚠ {text}"));
+            if ui.button(tr(key::OPEN_CALL_DECIDE, lang)).clicked() {
+                choice = Some(Choice::OwnCall);
+            }
+        });
+    }
+
     if let Some(target) = app.online.queue_open {
         items(app, ui, target, &view.of(target), &mut choice);
     }
@@ -194,6 +212,7 @@ pub(crate) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
         Some(Choice::Clear(target)) => cancel_waiting(app, target),
         Some(Choice::Decide(target, id, action)) => decide_items(app, target, id, action),
         Some(Choice::Resend(target)) => resend_changed(app, target),
+        Some(Choice::OwnCall) => app.ask_about_open_call(None),
         Some(Choice::Overwrite(target, id)) => overwrite_one(app, target, id),
         Some(Choice::Visit(target)) => {
             let _ = open::that(service_page(app, target));
@@ -223,7 +242,7 @@ fn service_buttons(
     if queue.suspended.is_some() && ui.small_button(tr(key::QUEUE_RESUME_BTN, lang)).clicked() {
         *choice = Some(Choice::Resume(target));
     }
-    if queue.waiting + queue.collecting > 0
+    if queue.waiting + queue.collecting + queue.held > 0
         && ui
             .small_button(tr(key::SYNC_UPLOAD_CANCEL_BTN, lang))
             .on_hover_text(tr(key::QUEUE_CANCEL_HINT, lang))
@@ -311,7 +330,11 @@ fn item_row(
         "{}  {} {}  {} {}",
         item.callsign, item.qso_date, item.time_on, item.band, item.mode
     ));
-    ui.label(state_name(item.note.state, lang));
+    ui.label(if item.held {
+        tr(key::QUEUE_STATE_HELD, lang)
+    } else {
+        state_name(item.note.state, lang)
+    });
     let why = item.note.why.as_deref().unwrap_or_default();
     let why = reason_text(why, lang);
     ui.add(egui::Label::new(why.as_str()).truncate())

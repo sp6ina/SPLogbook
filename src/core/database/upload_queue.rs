@@ -27,8 +27,9 @@
 
 use super::LogDatabase;
 use super::history::ChangeOrigin;
+use super::journal_change::NO_OWN_CALL;
 use super::upload_checkpoint::CheckpointError;
-use crate::core::own_station::fill_own_call;
+use crate::core::own_station::{fill_own_call, lacks_own_call};
 use crate::core::qso::QsoRecord;
 use crate::core::upload_checkpoint::{BatchState, ErrorClass, OutcomeSnapshot, PlanState};
 use crate::core::upload_outcome::{
@@ -224,6 +225,9 @@ pub struct ServiceQueue {
     pub sending: usize,
     pub rejected: usize,
     pub unknown: usize,
+    /// QSO bez własnego znaku z dziennika, który czeka na odpowiedź operatora
+    /// ([`crate::core::open_calls`]).
+    pub held: usize,
     /// Najbliższa chwila, w której jest co wysłać.
     pub next_at: Option<u64>,
     /// Serwis wstrzymany, z powodem.
@@ -234,7 +238,7 @@ pub struct ServiceQueue {
 impl ServiceQueue {
     #[must_use]
     pub const fn total(&self) -> usize {
-        self.waiting + self.collecting + self.sending + self.rejected + self.unknown
+        self.waiting + self.collecting + self.sending + self.rejected + self.unknown + self.held
     }
 
     /// Ile spraw czeka na operatora.
@@ -258,6 +262,8 @@ pub struct QueueItem {
     pub mode: String,
     pub attempts: u32,
     pub note: Note,
+    /// Czeka na odpowiedź, jakim znakiem zrobiono QSO.
+    pub held: bool,
 }
 
 /// QSO zmienione w dzienniku po wysłaniu do serwisu.
@@ -276,6 +282,8 @@ pub struct ChangedQso {
 pub struct WholeLog {
     pub adif: Vec<u8>,
     pub ids: Vec<i64>,
+    /// Ile QSO nie weszło do pliku, bo nie wiadomo, jakim znakiem je zrobiono.
+    pub held: usize,
     /// Ostatni wpis historii w chwili odczytu: QSO zmienione później nie jest wysłane.
     pub seq: i64,
 }
@@ -311,6 +319,12 @@ const STATE: &str = "CASE WHEN upload_queue.last_error IS NULL THEN 'waiting' \
 const AT: &str = "CASE WHEN upload_queue.last_error IS NULL THEN 0 \
      WHEN json_valid(upload_queue.last_error) \
      THEN json_extract(upload_queue.last_error, '$.at') END";
+
+/// QSO `r`, które nie może wyjść, dopóki operator nie powie, jakim znakiem je zrobiono; `ids` to
+/// parametr z tablicą JSON dzienników ([`crate::core::open_calls::OpenCalls::ids_json`]).
+fn held(ids: &str) -> String {
+    format!("({NO_OWN_CALL} AND r.journal_id IN (SELECT value FROM json_each({ids})))")
+}
 
 /// Pole notatki pozycji; tekst, który nie jest JSON, nie ma pól.
 fn note_field(name: &str) -> String {
@@ -427,6 +441,7 @@ impl LogDatabase {
         payload: &dyn Fn(&[QsoRecord]) -> String,
     ) -> Result<Option<UploadAttempt>, CheckpointError> {
         let tx = self.write_tx()?;
+        let open = self.open_calls().ids_json();
         if self.upload_suspended(target)? || self.upload_gate(target)?.is_some_and(|at| at > now) {
             return Ok(None);
         }
@@ -437,9 +452,11 @@ impl LogDatabase {
                      FROM upload_queue NOT INDEXED \
                      JOIN qso_records r ON r.id = upload_queue.qso_id \
                      WHERE upload_queue.service = ?1 AND {AT} <= ?2 \
-                     AND r.journal_id IS NOT NULL ORDER BY upload_queue.id LIMIT 1"
+                     AND r.journal_id IS NOT NULL AND NOT {} \
+                     ORDER BY upload_queue.id LIMIT 1",
+                    held("?3")
                 ))?
-                .query_row(params![target.as_str(), unix(now)], |row| {
+                .query_row(params![target.as_str(), unix(now), open], |row| {
                     Ok((
                         row.get::<_, Option<String>>(0)?,
                         row.get::<_, String>(1)?,
@@ -453,7 +470,13 @@ impl LogDatabase {
             };
             let first = Note::read(first.as_deref());
             let limit = first.batch.unwrap_or(most).clamp(1, most.max(1));
-            let journal_call = self.journal_own_call(&journal)?;
+            // W dzienniku, który czeka na odpowiedź, wychodzą tylko QSO z własnym znakiem, a
+            // stacja pracuje teraz znakiem z ustawień.
+            let current = self.open_calls().current_call(&journal);
+            let journal_call = match current.filter(|call| !call.is_empty()) {
+                Some(call) => Some(call),
+                None => self.journal_own_call(&journal)?,
+            };
             // TQSL podpisuje plik jednym certyfikatem, więc paczka LoTW ma jeden własny znak.
             let own = (target == UploadTarget::Lotw).then(|| {
                 let own = own.unwrap_or_default().trim().to_ascii_uppercase();
@@ -469,9 +492,10 @@ impl LogDatabase {
                      AND r.journal_id = ?3 AND {} IS ?4 \
                      AND COALESCE({}, 0) = ?5 AND (?7 IS NULL OR COALESCE( \
                      NULLIF(UPPER(TRIM(r.station_callsign)), ''), ?8, '') = ?7) \
-                     ORDER BY upload_queue.id LIMIT ?6",
+                     AND NOT {} ORDER BY upload_queue.id LIMIT ?6",
                     note_field("batch"),
                     note_field("again"),
+                    held("?9"),
                 ))?
                 .query_map(
                     params![
@@ -482,7 +506,8 @@ impl LogDatabase {
                         first.again,
                         limit as i64,
                         own,
-                        journal_call
+                        journal_call,
+                        open
                     ],
                     |row| row.get(0),
                 )?
@@ -1024,12 +1049,15 @@ impl LogDatabase {
     pub fn upload_queue_summary(&self) -> rusqlite::Result<QueueSummary> {
         let mut summary = QueueSummary::new();
         let mut groups = self.conn.prepare_cached(&format!(
-            "SELECT service, {STATE}, COUNT(*), MIN({AT}), \
+            "SELECT service, CASE WHEN {STATE} IN ('waiting', 'collecting', 'retry') \
+                 AND EXISTS (SELECT 1 FROM qso_records r WHERE r.id = upload_queue.qso_id \
+                 AND {}) THEN 'held' ELSE {STATE} END, COUNT(*), MIN({AT}), \
              MAX(CASE WHEN json_valid(last_error) THEN json_extract(last_error, '$.why') \
                  ELSE last_error END) \
-             FROM upload_queue GROUP BY 1, 2"
+             FROM upload_queue GROUP BY 1, 2",
+            held("?1")
         ))?;
-        let rows = groups.query_map([], |row| {
+        let rows = groups.query_map([self.open_calls().ids_json()], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -1050,6 +1078,10 @@ impl LogDatabase {
                 "sending" => queue.sending += count,
                 "rejected" => queue.rejected += count,
                 "unknown" => queue.unknown += count,
+                "held" => {
+                    queue.held += count;
+                    continue;
+                }
                 _ => queue.waiting += count,
             }
             if let Some(at) = at.and_then(|at| u64::try_from(at).ok()) {
@@ -1080,23 +1112,29 @@ impl LogDatabase {
         self.conn
             .prepare_cached(&format!(
                 "SELECT upload_queue.qso_id, r.callsign, r.qso_date, r.time_on, r.band, r.mode, \
-                        upload_queue.retry_count, upload_queue.last_error \
+                        upload_queue.retry_count, upload_queue.last_error, \
+                        {STATE} IN ('waiting', 'collecting', 'retry') AND {} \
                  FROM upload_queue JOIN qso_records r ON r.id = upload_queue.qso_id \
                  WHERE upload_queue.service = ?1 \
-                 ORDER BY {STATE} IN ('rejected', 'unknown') DESC, upload_queue.id LIMIT ?2"
+                 ORDER BY {STATE} IN ('rejected', 'unknown') DESC, upload_queue.id LIMIT ?2",
+                held("?3")
             ))?
-            .query_map(params![target.as_str(), limit as i64], |row| {
-                Ok(QueueItem {
-                    qso_id: row.get(0)?,
-                    callsign: row.get(1)?,
-                    qso_date: row.get(2)?,
-                    time_on: row.get(3)?,
-                    band: row.get(4)?,
-                    mode: row.get(5)?,
-                    attempts: row.get(6)?,
-                    note: Note::read(row.get::<_, Option<String>>(7)?.as_deref()),
-                })
-            })?
+            .query_map(
+                params![target.as_str(), limit as i64, self.open_calls().ids_json()],
+                |row| {
+                    Ok(QueueItem {
+                        qso_id: row.get(0)?,
+                        callsign: row.get(1)?,
+                        qso_date: row.get(2)?,
+                        time_on: row.get(3)?,
+                        band: row.get(4)?,
+                        mode: row.get(5)?,
+                        attempts: row.get(6)?,
+                        note: Note::read(row.get::<_, Option<String>>(7)?.as_deref()),
+                        held: row.get::<_, Option<bool>>(8)?.unwrap_or_default(),
+                    })
+                },
+            )?
             .collect()
     }
 
@@ -1151,7 +1189,8 @@ impl LogDatabase {
         )
     }
 
-    /// Dziennik jako plik ADIF, bez QSO oznaczonych „nie wysyłać”.
+    /// Dziennik jako plik ADIF, bez QSO oznaczonych „nie wysyłać” i bez tych, o których znak
+    /// program pyta operatora.
     pub fn whole_log(
         &self,
         journal_id: &JournalId,
@@ -1170,13 +1209,18 @@ impl LogDatabase {
             .prepare("SELECT qso_id FROM qso_extra WHERE field = ?1 AND value = ?2")?
             .query_map([field, ban_status(target)], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        let call = self.journal_own_call(journal_id.as_str())?;
+        let open = self.open_calls().contains(journal_id.as_str());
+        let call = self.known_own_call(journal_id.as_str())?;
         self.for_each_qso_for_journal(journal_id.as_str(), false, |mut qso| {
             fill_own_call(&mut qso, call.as_deref());
             if let Some(id) = qso.id
                 && !private.contains(&id)
                 && !must_not_send(&qso, target)
             {
+                if open && lacks_own_call(&qso) {
+                    log.held += 1;
+                    return std::ops::ControlFlow::Continue(());
+                }
                 let _ = AdifEngine::write_adif_record(&mut log.adif, &qso);
                 log.ids.push(id);
             }

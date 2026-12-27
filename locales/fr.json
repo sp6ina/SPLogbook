@@ -3541,5 +3541,21 @@
   "tx_stop.button": "ARRÊT TX",
   "tx_stop.done": "STOP : aucune radio ne signale d’émission.",
   "tx_stop.hint": "Arrêter l’émission : manipulateur vocal, CW, PTT et WSJT-X",
-  "shortcuts.manual_time": "En direct / heure manuelle"
+  "shortcuts.manual_time": "En direct / heure manuelle",
+  "open_call.title": "Avec quel indicatif ces QSO ont-ils été faits ?",
+  "open_call.body": "Le journal « {journal} » contient des QSO sans indicatif propre. Nombre de QSO : {count}. Dates : du {first} au {last}.",
+  "open_call.in_log": "Indicatif dans le journal : {call}",
+  "open_call.in_settings": "Indicatif dans les réglages : {call}",
+  "open_call.no_settings": "Les réglages ne contenaient pas d’indicatif.",
+  "open_call.why": "Les deux indicatifs sont différents et le programme ne sait pas lequel est le bon : faute de frappe corrigée, trafic en /P ou changement d’indicatif interrompu. Tant que vous n’avez pas répondu, ces QSO ne sont envoyés à aucun service et restent sans indicatif propre dans les fichiers. Les nouveaux QSO reçoivent l’indicatif des réglages.",
+  "open_call.all": "Tous {call}",
+  "open_call.later": "Décider plus tard",
+  "open_call.look": "Afficher ces QSO",
+  "open_call.done": "Indicatif {call} inscrit dans les QSO sans indicatif propre : {count}.",
+  "open_call.first": "Indiquez d’abord avec quel indicatif ont été faits les QSO sans indicatif propre de ce journal.",
+  "open_call.notice": "QSO en attente de votre décision sur l’indicatif propre : {count}.",
+  "open_call.decide": "Décider…",
+  "open_call.export": "Le fichier contient des QSO sans indicatif propre : {count}. Le programme ne sait pas encore avec quel indicatif ils ont été faits.",
+  "queue.held": "Éléments en attente de votre décision sur l’indicatif propre : {count}.",
+  "queue.state_held": "attend la décision sur l’indicatif"
 }

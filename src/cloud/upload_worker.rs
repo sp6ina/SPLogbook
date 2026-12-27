@@ -377,10 +377,15 @@ impl QueueView {
         (left > 0).then(|| (peak.saturating_sub(left), peak.max(left)))
     }
 
-    /// Ile spraw we wszystkich serwisach czeka na decyzję operatora.
+    /// Ile spraw we wszystkich serwisach czeka na decyzję operatora; pytanie o znak to jedna.
     #[must_use]
     pub fn decisions(&self) -> usize {
-        self.services.values().map(ServiceQueue::decisions).sum()
+        let held = self.services.values().any(|queue| queue.held > 0);
+        self.services
+            .values()
+            .map(ServiceQueue::decisions)
+            .sum::<usize>()
+            + usize::from(held)
     }
 
     fn next(&self, services: QueueSummary) -> Self {

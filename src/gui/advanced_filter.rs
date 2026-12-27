@@ -147,14 +147,19 @@ impl AdvancedFilterDialog {
             .name("filter-export".to_string())
             .spawn(move || {
                 let target = path.clone();
-                let written = db.read_blocking(move |db| {
+                let (reader, journal) = (db.clone(), filter.journal_id.clone());
+                let written = reader.read_blocking(move |db| {
                     Ok(crate::gui::app::app_files::write_file_atomic_if(
                         &target,
                         |w| db.export_filtered_adif(&filter, w),
                         |count| *count > 0,
                     ))
                 });
+                let saved = matches!(&written, Ok(Ok(Some(_))));
                 report_filtered_export(&notice, &path, written);
+                if let Some(journal) = journal.filter(|_| saved) {
+                    crate::gui::app::app_open_calls::warn_after_export(&notice, &db, &journal);
+                }
                 running.store(false, Ordering::Release);
             });
         match spawned {

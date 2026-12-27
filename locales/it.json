@@ -3541,5 +3541,21 @@
   "tx_stop.button": "FERMA TX",
   "tx_stop.done": "STOP: nessuna radio segnala la trasmissione.",
   "tx_stop.hint": "Ferma la trasmissione: messaggi vocali, CW, PTT e WSJT-X",
-  "shortcuts.manual_time": "In diretta / ora manuale"
+  "shortcuts.manual_time": "In diretta / ora manuale",
+  "open_call.title": "Con quale nominativo sono stati fatti questi QSO?",
+  "open_call.body": "Nel registro «{journal}» ci sono QSO senza nominativo proprio. Numero di QSO: {count}. Date: dal {first} al {last}.",
+  "open_call.in_log": "Nominativo nel registro: {call}",
+  "open_call.in_settings": "Nominativo nelle impostazioni: {call}",
+  "open_call.no_settings": "Nelle impostazioni non c’era un nominativo.",
+  "open_call.why": "I due nominativi sono diversi e il programma non sa quale sia quello giusto: può essere un errore di battitura corretto, attività /P o un cambio di nominativo interrotto. Finché non risponde, questi QSO non vengono inviati a nessun servizio e nei file restano senza nominativo proprio. I nuovi QSO ricevono il nominativo delle impostazioni.",
+  "open_call.all": "Tutti {call}",
+  "open_call.later": "Decidere più tardi",
+  "open_call.look": "Mostra questi QSO",
+  "open_call.done": "Nominativo {call} scritto nei QSO senza nominativo proprio: {count}.",
+  "open_call.first": "Prima risponda con quale nominativo sono stati fatti i QSO senza nominativo proprio di questo registro.",
+  "open_call.notice": "QSO in attesa della Sua decisione sul nominativo proprio: {count}.",
+  "open_call.decide": "Decidere…",
+  "open_call.export": "Il file contiene QSO senza nominativo proprio: {count}. Il programma non sa ancora con quale nominativo sono stati fatti.",
+  "queue.held": "Elementi in attesa della Sua decisione sul nominativo proprio: {count}.",
+  "queue.state_held": "attende la decisione sul nominativo"
 }

@@ -480,7 +480,10 @@ fn reader_loop(shared: &Arc<Shared>, generation: u64) {
         let _done = shared.job_guard();
         if conn.is_none() {
             match path.as_deref().map(LogDatabase::open_reader) {
-                Some(Ok(opened)) => conn = Some(opened),
+                Some(Ok(mut opened)) => {
+                    opened.open_calls = shared.hub.open_calls().clone();
+                    conn = Some(opened);
+                }
                 Some(Err(e)) => {
                     run_job(job, Exec::Reader(Err(DbError::Sqlite(e))));
                     continue;
@@ -651,6 +654,12 @@ impl DbHandle {
     #[must_use]
     pub fn delta_hub(&self) -> Arc<super::delta::DeltaHub> {
         Arc::clone(&self.shared.hub)
+    }
+
+    /// Dzienniki, których znak nie jest pewny; widzą je wszystkie połączenia tego uchwytu.
+    #[must_use]
+    pub fn open_calls(&self) -> crate::core::open_calls::OpenCalls {
+        self.shared.hub.open_calls().clone()
     }
 
     /// Jedyne połączenie piszące. Model przejściowy (O1): wyłącznie dla GUI i testów — `api`,

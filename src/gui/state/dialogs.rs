@@ -26,6 +26,8 @@ pub struct DialogState {
     pub log_check_work: crate::gui::app::app_log_check::LogCheckWork,
     /// Praca na dziennikach w tle.
     pub journal_work: crate::gui::app::app_journals::JournalWork,
+    /// Pytania, jakim znakiem zrobiono QSO bez własnego znaku.
+    pub open_calls: crate::gui::app::app_open_calls::OpenCallWork,
     pub advanced_filter_dialog: AdvancedFilterDialog,
     pub cw_terminal_dialog: CwTerminalDialog,
     pub qsl_designer_dialog: QslDesignerDialog,
@@ -55,6 +57,7 @@ impl Default for DialogState {
             log_check: crate::gui::log_check_window::LogCheckDialog::default(),
             log_check_work: crate::gui::app::app_log_check::LogCheckWork::default(),
             journal_work: crate::gui::app::app_journals::JournalWork::default(),
+            open_calls: crate::gui::app::app_open_calls::OpenCallWork::default(),
             advanced_filter_dialog: AdvancedFilterDialog::default(),
             cw_terminal_dialog: CwTerminalDialog::default(),
             qsl_designer_dialog: QslDesignerDialog::default(),

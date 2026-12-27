@@ -174,8 +174,13 @@ impl SpLogApp {
             prefix_matcher,
             scp_engine,
         };
+        let saved_open_calls = init.config.open_calls.clone();
         let mut app = Self::build(init, deps);
         app.paths.config_auto_save_disabled = config_auto_save_disabled;
+        if config_auto_save_disabled {
+            app.config.open_calls = saved_open_calls;
+            app.find_open_calls("");
+        }
         app.start_held_session(session);
         app.set_egui_ctx(ctx.clone());
         app.configure_egui(ctx);
@@ -330,6 +335,9 @@ impl SpLogApp {
             mock_subsec_millis: None,
             ptt: crate::gui::state::PttUiState::default(),
         };
+
+        let settings = app.config.station.callsign.clone();
+        app.find_open_calls(&settings);
 
         // F-20R: lokalne recovery przerwanego uploadu (bez sieci, bez ponowienia); plany
         // przerwane przed końcem trafiają na listę wznowień (F-07).
@@ -710,6 +718,8 @@ pub mod app_log_grid;
 mod app_lookup;
 #[path = "app_needed.rs"]
 pub(crate) mod app_needed;
+#[path = "app_open_calls.rs"]
+pub(crate) mod app_open_calls;
 #[path = "app_plugins.rs"]
 mod app_plugins;
 #[path = "app_profiles.rs"]

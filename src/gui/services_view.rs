@@ -322,7 +322,7 @@ pub(crate) fn tab(app: &mut SpLogApp, ui: &mut egui::Ui) {
                     open_tab = Some(tab_of(target));
                 }
                 fetched_cells(app, ui, target);
-                let to_send = queue.waiting + queue.collecting + queue.sending;
+                let to_send = queue.waiting + queue.collecting + queue.sending + queue.held;
                 cell(
                     ui,
                     target,

@@ -3541,5 +3541,21 @@
   "tx_stop.button": "PARAR TX",
   "tx_stop.done": "STOP: ninguna radio indica transmisión.",
   "tx_stop.hint": "Detener la transmisión: grabador de voz, CW, PTT y WSJT-X",
-  "shortcuts.manual_time": "En vivo / hora manual"
+  "shortcuts.manual_time": "En vivo / hora manual",
+  "open_call.title": "¿Con qué indicativo se hicieron estos QSO?",
+  "open_call.body": "El diario «{journal}» tiene QSO sin indicativo propio. Número de QSO: {count}. Fechas: del {first} al {last}.",
+  "open_call.in_log": "Indicativo en el diario: {call}",
+  "open_call.in_settings": "Indicativo en los ajustes: {call}",
+  "open_call.no_settings": "En los ajustes no había indicativo.",
+  "open_call.why": "Los dos indicativos son distintos y el programa no sabe cuál es el correcto: puede ser una errata corregida, operación /P o un cambio de indicativo interrumpido. Hasta que responda, estos QSO no se envían a ningún servicio y aparecen sin indicativo propio en los archivos. Los QSO nuevos llevan el indicativo de los ajustes.",
+  "open_call.all": "Todos {call}",
+  "open_call.later": "Decidir más tarde",
+  "open_call.look": "Mostrar estos QSO",
+  "open_call.done": "Indicativo {call} escrito en los QSO sin indicativo propio: {count}.",
+  "open_call.first": "Responda primero con qué indicativo se hicieron los QSO sin indicativo propio de este diario.",
+  "open_call.notice": "QSO que esperan su decisión sobre el indicativo propio: {count}.",
+  "open_call.decide": "Decidir…",
+  "open_call.export": "El archivo contiene QSO sin indicativo propio: {count}. El programa aún no sabe con qué indicativo se hicieron.",
+  "queue.held": "Elementos que esperan su decisión sobre el indicativo propio: {count}.",
+  "queue.state_held": "espera la decisión del indicativo"
 }

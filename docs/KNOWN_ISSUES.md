@@ -1371,6 +1371,11 @@ Known limitations of `1.5.0` (each is tracked for a later release):
 * **V160-L37 (P3) — QSOs from before `1.6.0` without an own callsign.** The program does not fill them in by
   itself at the start. They get the callsign of their logbook when that callsign changes or the logbook is
   deleted, or in "Log check" when the operator ticks them. For a logbook without a callsign they stay empty.
+  When the settings and the logbook have different callsigns already at the start, the program asks which one
+  these QSOs were made with (gate 5B.1). It cannot see a difference that is gone: when `1.5.0` had already
+  written a wrong callsign to the logbook, or the settings were changed back before the update. A QSO without
+  an own callsign that was deleted earlier and is brought back after the question is closed gets the callsign
+  of its logbook in files and uploads.
 * **V160-L38 (P3) — a second running program on Windows.** The detection of another SPLogbook with the same log
   was corrected for the file locks of Windows, but checked only on Linux.
 

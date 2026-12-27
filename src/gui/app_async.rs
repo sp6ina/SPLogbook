@@ -108,6 +108,7 @@ impl SpLogApp {
         self.poll_station();
         self.poll_journals();
         self.poll_log_check();
+        self.poll_open_calls(ctx);
         self.poll_profile_switch(ctx);
         self.refresh_slot_status();
         self.poll_event_bus();

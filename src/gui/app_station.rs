@@ -40,6 +40,7 @@ impl SpLogApp {
     pub(crate) fn poll_station(&mut self) {
         if !std::mem::take(&mut self.gui.chrome.typing_station) {
             self.publish_station();
+            self.note_open_call();
             self.store_station();
         }
     }

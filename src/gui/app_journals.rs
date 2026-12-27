@@ -24,6 +24,13 @@ enum Task {
     Station(Journal),
     Create(Journal),
     Save(Journal),
+    /// Odpowiedź, jakim znakiem zrobiono QSO bez własnego (`upto`: ostatnie policzone); `None`,
+    /// gdy dziennik ich nie ma. `journal` to jego nowe dane.
+    Settle {
+        journal: Journal,
+        call: Option<String>,
+        upto: i64,
+    },
     Check {
         id: String,
         target: String,
@@ -43,6 +50,8 @@ enum Done {
     },
     Checked(JournalRemoval),
     Moved(usize),
+    /// `false`: przybyły QSO, których operator nie widział, więc nic nie zapisano.
+    Settled(bool),
 }
 
 type Answer = (Task, DbResult<Result<Done, JournalError>>);
@@ -57,6 +66,13 @@ pub struct JournalWork {
     failed: Option<Journal>,
     /// Polecenie okna, które czeka na koniec bieżącej pracy.
     next: Option<Task>,
+}
+
+impl JournalWork {
+    /// Czy nic nie trwa i nic nie czeka.
+    pub(super) fn is_free(&self) -> bool {
+        self.running.is_none() && self.next.is_none() && self.switch_to.is_none()
+    }
 }
 
 #[cfg(test)]
@@ -91,6 +107,20 @@ fn carry_out(db: &DbHandle, task: &Task) -> DbResult<Result<Done, JournalError>>
             db.create_journal(&journal)?;
             Ok(Ok(Done::Saved { former: None }))
         }),
+        Task::Settle {
+            journal,
+            call,
+            upto,
+        } => {
+            let mut after = call.as_ref().map(|_| 0);
+            while let Some(last) = after {
+                let (id, call) = (journal.id.clone(), call.clone().unwrap_or_default());
+                after =
+                    db.write_blocking(move |db| db.give_own_call_ahead(&id, &call, last, upto))?;
+            }
+            db.write_blocking(move |db| db.settle_own_call(&journal, call.as_deref(), upto))
+                .map(|settled| Ok(Done::Settled(settled)))
+        }
         Task::Check { id, target } => db
             .read_blocking(move |db| db.journal_removal(&id, &target))
             .map(|found| Ok(Done::Checked(found))),
@@ -101,8 +131,19 @@ fn carry_out(db: &DbHandle, task: &Task) -> DbResult<Result<Done, JournalError>>
 }
 
 impl SpLogApp {
-    /// Aktywny dziennik z bieżącymi danymi stacji. Stacja bez znaku nie kasuje danych dziennika.
+    /// Dane stacji do zapisania w aktywnym dzienniku. Znak, o który program dopiero pyta, zostaje
+    /// w nim bez zmian.
     pub(super) fn journal_with_station(&self) -> Journal {
+        let mut journal = self.current_station_journal();
+        if self.call_is_open(&journal.id) {
+            let kept = &self.active_journal.station_callsign;
+            journal.station_callsign.clone_from(kept);
+        }
+        journal
+    }
+
+    /// Aktywny dziennik z bieżącymi danymi stacji. Stacja bez znaku nie kasuje danych dziennika.
+    pub(super) fn current_station_journal(&self) -> Journal {
         let station = &self.config.station;
         let mut journal = self.active_journal.clone();
         if !station.callsign.trim().is_empty() {
@@ -204,13 +245,20 @@ impl SpLogApp {
                 self.journal_task_done(task, done);
                 return;
             }
-            Ok(Err(e)) => e.msg(),
+            Ok(Err(e)) => {
+                if let JournalError::OpenCall(id) = &e {
+                    self.ask_about_open_call(Some(id));
+                }
+                e.msg()
+            }
             Err(e) => Msg::new(key::JOURNAL_DATABASE_ERROR).arg("detail", e),
         };
         log::warn!("journals: {task:?}: {}", problem.text(Language::En));
         if let Task::Station(journal) = task {
             self.gui.dialogs.journal_work.failed = Some(journal);
             self.fail(problem);
+        } else if let Task::Settle { journal, .. } = task {
+            self.open_call_not_settled(&journal.id, Some(problem));
         } else {
             let dialog = &mut self.gui.dialogs.journal_dialog;
             if !matches!(task, Task::Create(_) | Task::Save(_)) {
@@ -238,6 +286,13 @@ impl SpLogApp {
                 }
                 self.journal_form_saved(key::JOURNAL_SAVED);
             }
+            (Task::Settle { journal, call, .. }, Done::Settled(true)) => {
+                self.fill_call_in_copies(&journal.id, call.as_deref());
+                self.open_call_settled(journal, call.as_deref());
+            }
+            (Task::Settle { journal, .. }, Done::Settled(false)) => {
+                self.open_call_not_settled(&journal.id, None);
+            }
             (Task::Create(_), Done::Saved { .. }) => self.journal_form_saved(key::JOURNAL_CREATED),
             (Task::Check { target, .. }, Done::Checked(found)) => {
                 let question = &mut self.gui.dialogs.journal_dialog.removal;
@@ -253,6 +308,7 @@ impl SpLogApp {
                 self.gui.dialogs.journal_dialog.status_message = None;
                 let db = self.services.db.clone();
                 self.gui.dialogs.journal_dialog.reload_from(&db);
+                self.recount_blank_calls();
                 self.say(
                     Msg::new(key::JOURNAL_DELETED)
                         .arg("count", count)
@@ -269,10 +325,14 @@ impl SpLogApp {
         if former.is_none() || former == own_call(&journal.station_callsign).as_deref() {
             return;
         }
+        self.fill_call_in_copies(&journal.id, former);
+    }
+
+    fn fill_call_in_copies(&mut self, journal_id: &str, call: Option<&str>) {
         for copy in &mut self.log_view.history.copies {
-            if copy.journal_id == journal.id {
+            if copy.journal_id == journal_id {
                 for qso in &mut copy.records {
-                    fill_own_call(qso, former);
+                    fill_own_call(qso, call);
                 }
             }
         }
@@ -317,12 +377,35 @@ impl SpLogApp {
             JournalRequest::Check { id, target } => Task::Check { id, target },
             JournalRequest::Delete { id, target } => Task::Delete { id, target },
         };
-        // Trwa zapis danych stacji: polecenie okna czeka na niego.
+        self.queue_journal_task(task);
+    }
+
+    /// Trwa zapis danych stacji: polecenie okna czeka na niego.
+    fn queue_journal_task(&mut self, task: Task) {
         if self.gui.dialogs.journal_work.running.is_some() {
             self.gui.dialogs.journal_work.next = Some(task);
             self.gui.dialogs.journal_dialog.busy = true;
         } else {
             self.start_journal_task(task);
         }
+    }
+
+    /// Zapisuje odpowiedź na pytanie o znak; `false`, gdy trzeba spróbować później.
+    pub(super) fn settle_journal(
+        &mut self,
+        journal: Journal,
+        call: Option<String>,
+        upto: i64,
+    ) -> bool {
+        let work = &self.gui.dialogs.journal_work;
+        if work.next.is_some() || work.switch_to.is_some() {
+            return false;
+        }
+        self.queue_journal_task(Task::Settle {
+            journal,
+            call,
+            upto,
+        });
+        true
     }
 }

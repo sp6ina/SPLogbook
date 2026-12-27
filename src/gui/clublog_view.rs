@@ -143,6 +143,15 @@ impl SpLogApp {
                 format!("{}: {}", ConfirmService::ClubLog.label(), msg.text(lang)),
                 good,
             ));
+            if let Ok(sent) = &result
+                && sent.held > 0
+            {
+                let held = Msg::new(key::QUEUE_HELD).arg("count", sent.held);
+                let _ = logs.send((
+                    format!("{}: {}", ConfirmService::ClubLog.label(), held.text(lang)),
+                    false,
+                ));
+            }
             if let Ok(sent) = result
                 && !sent.marked.is_empty()
             {

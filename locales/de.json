@@ -3541,5 +3541,21 @@
   "tx_stop.button": "TX STOPP",
   "tx_stop.done": "STOP: Kein Funkgerät meldet Senden.",
   "tx_stop.hint": "Senden stoppen: Sprachspeicher, CW, PTT und WSJT-X",
-  "shortcuts.manual_time": "Live / Zeit von Hand"
+  "shortcuts.manual_time": "Live / Zeit von Hand",
+  "open_call.title": "Mit welchem Rufzeichen wurden diese QSOs gemacht?",
+  "open_call.body": "Im Logbuch „{journal}“ gibt es QSOs ohne eigenes Rufzeichen. Anzahl der QSOs: {count}. Zeitraum: {first} bis {last}.",
+  "open_call.in_log": "Rufzeichen im Logbuch: {call}",
+  "open_call.in_settings": "Rufzeichen in den Einstellungen: {call}",
+  "open_call.no_settings": "In den Einstellungen stand kein Rufzeichen.",
+  "open_call.why": "Die beiden Rufzeichen sind verschieden, und das Programm weiß nicht, welches stimmt: Es kann ein korrigierter Tippfehler, /P-Betrieb oder ein unterbrochener Rufzeichenwechsel sein. Bis zur Antwort gehen diese QSOs an keinen Dienst und stehen in Dateien ohne eigenes Rufzeichen. Neue QSOs bekommen das Rufzeichen aus den Einstellungen.",
+  "open_call.all": "Alle {call}",
+  "open_call.later": "Später entscheiden",
+  "open_call.look": "Diese QSOs zeigen",
+  "open_call.done": "Rufzeichen {call} in QSOs ohne eigenes Rufzeichen eingetragen: {count}.",
+  "open_call.first": "Beantworten Sie zuerst, mit welchem Rufzeichen die QSOs ohne eigenes Rufzeichen in diesem Logbuch gemacht wurden.",
+  "open_call.notice": "QSOs, die auf Ihre Entscheidung zum eigenen Rufzeichen warten: {count}.",
+  "open_call.decide": "Entscheiden…",
+  "open_call.export": "Die Datei enthält QSOs ohne eigenes Rufzeichen: {count}. Das Programm weiß noch nicht, mit welchem Rufzeichen sie gemacht wurden.",
+  "queue.held": "Einträge, die auf Ihre Entscheidung zum eigenen Rufzeichen warten: {count}.",
+  "queue.state_held": "wartet auf Rufzeichen-Entscheidung"
 }
