@@ -4,6 +4,7 @@
 //! Okno dzienników i dane stacji zapisywane w aktywnym dzienniku (`v1.6.0`, `5B`).
 
 use super::*;
+use crate::core::i18n::Language;
 use crate::gui::a11y::audit::{A11yTree, capture};
 use crate::gui::journal_manager::{JournalForm, JournalRequest};
 use egui::{Event, Key, Modifiers};
@@ -87,9 +88,10 @@ impl Window {
     }
 
     fn edit(&mut self, id: &str) {
+        let lang = self.app.gui.appearance.language;
         let dialog = &mut self.app.gui.dialogs.journal_dialog;
         let journal = dialog.journals.iter().find(|j| j.id == id).unwrap();
-        dialog.form = Some(JournalForm::edit(journal));
+        dialog.form = Some(JournalForm::edit(journal, lang));
         self.draw(Vec::new());
         self.draw(Vec::new());
     }
@@ -331,4 +333,43 @@ fn v160_5b_a_copy_of_deleted_qsos_keeps_the_former_call() {
     window.settle();
     let copy = &window.app.log_view.history.copies[0].records[0];
     assert_eq!(copy.station_callsign.as_deref(), Some("SP6INA"));
+}
+
+/// Nazwa nadana przez program zmienia się z językiem, dopóki operator nie wpisze własnej; zapis
+/// innych pól jej nie zmienia, a w bazie zostaje ta sama co dotąd.
+#[test]
+fn v160_6_1_saving_the_journal_keeps_the_name_given_by_the_program() {
+    let mut window = Window::new();
+    let program = window.stored("DEFAULT").name;
+    window.app.gui.appearance.language = Language::Uk;
+    window.open();
+    window.edit("DEFAULT");
+    assert_eq!(window.form().name, "Основний журнал");
+    window.form().description = "HF".into();
+    window.press(Key::Enter);
+    window.settle();
+    assert_eq!(window.stored("DEFAULT").description, "HF");
+    assert_eq!(window.stored("DEFAULT").name, program);
+
+    window.edit("DEFAULT");
+    window.form().name = "Журнал SP6INA".into();
+    window.press(Key::Enter);
+    window.settle();
+    assert_eq!(window.stored("DEFAULT").name, "Журнал SP6INA");
+    window.edit("DEFAULT");
+    assert_eq!(window.form().name, "Журнал SP6INA");
+}
+
+/// Inny dziennik o takiej samej nazwie nazwał operator, więc nazwa zostaje.
+#[test]
+fn v160_6_1_a_name_typed_by_the_operator_is_never_translated() {
+    let mut window = Window::new();
+    let program = window.stored("DEFAULT").name;
+    let mut club = window.stored("CLUB");
+    club.name.clone_from(&program);
+    window.db(move |db| db.update_journal(&club).unwrap());
+    window.app.gui.appearance.language = Language::En;
+    window.open();
+    window.edit("CLUB");
+    assert_eq!(window.form().name, program);
 }

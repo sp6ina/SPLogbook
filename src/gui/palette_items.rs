@@ -279,17 +279,17 @@ impl SpLogApp {
         let named = |text: Key, name: &str| Msg::new(text).arg("name", name).text(lang);
         for journal in &self.gui.palette.journals {
             let after = joined(&[
-                &journal.name,
+                journal.shown_name(lang),
                 &journal.station_callsign,
                 &journal.my_gridsquare,
             ]);
             let item = PaletteItem::new(
                 format!("journal:{}", journal.id),
                 key::MENU_LOG,
-                named(key::PALETTE_JOURNAL, &journal.name),
+                named(key::PALETTE_JOURNAL, journal.shown_name(lang)),
                 Run::Journal(Box::new(journal.clone())),
             );
-            let detail = from_to(&self.active_journal.name, &after);
+            let detail = from_to(self.active_journal.shown_name(lang), &after);
             items.push(item.detail(detail).keywords("journal logbook switch"));
         }
         let station = &self.config.station;

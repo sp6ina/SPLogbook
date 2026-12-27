@@ -30,6 +30,8 @@ pub struct JournalForm {
     pub grid: String,
     pub pga: String,
     pub description: String,
+    /// Nazwa pokazana przy otwarciu i nazwa z bazy: niezmieniona wraca do bazy taka, jaka była.
+    name_at_start: (String, String),
     focus: bool,
 }
 
@@ -43,12 +45,14 @@ impl JournalForm {
     }
 
     #[must_use]
-    pub fn edit(journal: &Journal) -> Self {
+    pub fn edit(journal: &Journal, lang: Language) -> Self {
+        let shown = journal.shown_name(lang).to_string();
         Self {
+            name_at_start: (shown.clone(), journal.name.clone()),
             existing: true,
             active: journal.is_default,
             id: journal.id.clone(),
-            name: journal.name.clone(),
+            name: shown,
             callsign: journal.station_callsign.clone(),
             operator: journal.operator.clone(),
             grid: journal.my_gridsquare.clone(),
@@ -72,9 +76,13 @@ impl JournalForm {
         if !self.existing && known.iter().any(|known| known.eq_ignore_ascii_case(&id)) {
             return Err(Msg::new(key::JOURNAL_ID_TAKEN).arg("id", id));
         }
-        let name = self.name.trim().to_string();
+        let mut name = self.name.trim().to_string();
         if name.is_empty() {
             return Err(Msg::new(key::JOURNAL_NAME_REQUIRED));
+        }
+        let (shown, stored) = &self.name_at_start;
+        if self.existing && name == shown.trim() {
+            name.clone_from(stored);
         }
         let callsign = self.callsign.trim().to_uppercase();
         if own_call(&callsign).is_none() && (self.active || !callsign.is_empty()) {
@@ -248,7 +256,7 @@ impl JournalManagerDialog {
                             };
                             let call = &journal.station_callsign;
                             let gap = if call.is_empty() { "" } else { ": " };
-                            let header = format!("{badge}{call}{gap}{}", journal.name);
+                            let header = format!("{badge}{call}{gap}{}", journal.shown_name(lang));
                             ui.label(egui::RichText::new(header).strong().color(color));
                         });
                         ui.label(format!(
@@ -266,7 +274,7 @@ impl JournalManagerDialog {
                         ui.add_enabled_ui(!self.busy, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 let named = |ui: &mut egui::Ui, text: &str| {
-                                    let name = format!("{text}: {}", journal.name);
+                                    let name = format!("{text}: {}", journal.shown_name(lang));
                                     a11y::named(ui.button(text), &name).clicked()
                                 };
                                 if !journal.is_default && named(ui, tr(key::JOURNAL_ACTIVATE, lang))
@@ -289,7 +297,7 @@ impl JournalManagerDialog {
             });
         if let Some(journal) = edit {
             self.status_message = None;
-            self.form = Some(JournalForm::edit(&journal));
+            self.form = Some(JournalForm::edit(&journal, lang));
         }
         if let Some(journal) = delete {
             self.status_message = None;
@@ -345,7 +353,7 @@ impl JournalManagerDialog {
                 );
                 row(
                     ui,
-                    &with_colon(key::QSL_MGR_COL_CALLSIGN),
+                    &with_colon(key::STATION_CALLSIGN),
                     &mut form.callsign,
                     false,
                 );
@@ -403,13 +411,14 @@ impl JournalManagerDialog {
     ) -> Option<JournalRequest> {
         let question = self.removal.as_mut()?;
         let mut request = None;
-        let heading = Msg::new(key::JOURNAL_DELETE_TITLE).arg("name", &question.journal.name);
+        let heading =
+            Msg::new(key::JOURNAL_DELETE_TITLE).arg("name", question.journal.shown_name(lang));
         ui.label(egui::RichText::new(heading.text(lang)).strong());
         ui.horizontal_wrapped(|ui| {
             let label = ui.label(tr(key::JOURNAL_MOVE_TO, lang));
             let name = |id: &str| {
                 let known = self.journals.iter().find(|journal| journal.id == id);
-                known.map_or_else(|| id.to_string(), |journal| journal.name.clone())
+                known.map_or_else(|| id.to_string(), |journal| journal.shown_name(lang).into())
             };
             let before = question.target.clone();
             let combo = egui::ComboBox::from_id_salt("journal_move_to")
@@ -418,7 +427,8 @@ impl JournalManagerDialog {
                     for journal in &self.journals {
                         if journal.id != question.journal.id {
                             let id = journal.id.clone();
-                            ui.selectable_value(&mut question.target, id, &journal.name);
+                            let name = journal.shown_name(lang);
+                            ui.selectable_value(&mut question.target, id, name);
                         }
                     }
                 });

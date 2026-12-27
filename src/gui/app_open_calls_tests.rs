@@ -764,3 +764,12 @@ fn v160_6_no_text_is_cut_in_the_question_about_the_callsign() {
     });
     assert!(faults.is_empty(), "\n{}", faults.join("\n"));
 }
+
+/// Pytanie nazywa pierwszy dziennik w języku programu.
+#[test]
+fn v160_6_1_the_question_names_the_first_journal_in_the_language_of_the_program() {
+    let (mut window, _) = Window::with_two_old_qsos();
+    window.app.gui.appearance.language = Language::En;
+    window.settle();
+    assert_eq!(window.question().unwrap().journal, "Main log (DEFAULT)");
+}

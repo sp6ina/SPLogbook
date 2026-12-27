@@ -100,7 +100,7 @@ pub fn render_station_profiles_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                         ui.label(
                                             egui::RichText::new(format!(
                                                 "{}: {} | QTH: {}",
-                                                tr(key::QSO_CALLSIGN, lang),
+                                                tr(key::STATION_CALLSIGN, lang),
                                                 prof.callsign,
                                                 prof.gridsquare
                                             ))
@@ -240,7 +240,7 @@ pub fn render_station_profiles_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                 });
 
                                 ui.horizontal(|ui| {
-                                    ui.label(format!("{}:", tr(key::QSO_CALLSIGN, lang)));
+                                    ui.label(format!("{}:", tr(key::STATION_CALLSIGN, lang)));
                                     if ui
                                         .add(
                                             egui::TextEdit::singleline(&mut prof.callsign)

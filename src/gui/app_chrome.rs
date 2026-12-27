@@ -455,7 +455,7 @@ impl SpLogApp {
         let journal_txt = format!(
             "📁 {}: {} ({} QSO)",
             tr(key::STATUSBAR_LOG, lang).trim_end_matches(':'),
-            self.active_journal.name,
+            self.active_journal.shown_name(lang),
             self.journal_len()
         );
         let prof_name = if self.config.station.name.is_empty() {

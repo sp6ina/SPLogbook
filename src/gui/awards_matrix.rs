@@ -585,9 +585,9 @@ fn render_tab_other(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
                 "📡 VUCC",
                 "🗻 SOTA",
                 "🌲 POTA",
-                "🇵🇱 PGA",
+                "📍 PGA",
                 "🌍 WWFF",
-                "🇷🇺 RDA",
+                "📍 RDA",
             ];
             for (idx, name) in names.iter().enumerate() {
                 let title = format!("{name} ({})", snapshot.counts[idx]);

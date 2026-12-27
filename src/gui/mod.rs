@@ -56,6 +56,7 @@ pub mod marketplace;
 pub mod menu;
 pub mod mini_hud;
 pub mod multi_op_window;
+pub mod net_label;
 pub mod open_call_window;
 pub use multi_op_window::SyncUiState;
 pub mod confirm_fetch_view;

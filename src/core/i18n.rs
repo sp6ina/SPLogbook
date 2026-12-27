@@ -217,12 +217,12 @@ impl std::fmt::Display for Msg {
     }
 }
 
-/// Jedyna lista języków programu: kod, nazwa własna, flaga i znak `beta`.
+/// Jedyna lista języków programu: kod, nazwa własna i znak `beta`.
 ///
 /// Z niej powstają typ [`Language`], [`Language::ALL`] i wszystkie menu. Po dopisaniu języka
 /// kompilator wskaże brak reguły liczby mnogiej i tablicy tekstów, a testy — pozostałe miejsca.
 macro_rules! languages {
-    ($($(#[$meta:meta])* $variant:ident, $code:literal, $name:literal, $flag:literal, $beta:literal;)+) => {
+    ($($(#[$meta:meta])* $variant:ident, $code:literal, $name:literal, $beta:literal;)+) => {
         /// Język interfejsu.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
         pub enum Language {
@@ -241,10 +241,6 @@ macro_rules! languages {
                 match self { $(Self::$variant => $name,)+ }
             }
 
-            pub const fn flag(self) -> &'static str {
-                match self { $(Self::$variant => $flag,)+ }
-            }
-
             /// Tłumaczenia nie sprawdziła jeszcze osoba mówiąca tym językiem.
             pub const fn is_beta(self) -> bool {
                 match self { $(Self::$variant => $beta,)+ }
@@ -255,16 +251,16 @@ macro_rules! languages {
 
 languages! {
     #[default]
-    Pl, "pl", "Polski", "🇵🇱", false;
-    En, "en", "English", "🇬🇧", false;
-    De, "de", "Deutsch", "🇩🇪", false;
-    Fr, "fr", "Français", "🇫🇷", false;
-    Es, "es", "Español", "🇪🇸", false;
-    It, "it", "Italiano", "🇮🇹", false;
-    Ru, "ru", "Русский", "🇷🇺", false;
-    Cs, "cs", "Čeština", "🇨🇿", true;
-    Sk, "sk", "Slovenčina", "🇸🇰", true;
-    Uk, "uk", "Українська", "🇺🇦", true;
+    Pl, "pl", "Polski", false;
+    En, "en", "English", false;
+    De, "de", "Deutsch", false;
+    Fr, "fr", "Français", false;
+    Es, "es", "Español", false;
+    It, "it", "Italiano", false;
+    Ru, "ru", "Русский", false;
+    Cs, "cs", "Čeština", true;
+    Sk, "sk", "Slovenčina", true;
+    Uk, "uk", "Українська", true;
 }
 
 impl Language {

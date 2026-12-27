@@ -21,7 +21,8 @@ struct Case {
 fn open_journal_form(app: &mut SpLogApp) {
     app.gui.dialogs.journal_dialog.is_open = true;
     let journal = app.active_journal.clone();
-    app.gui.dialogs.journal_dialog.form = Some(JournalForm::edit(&journal));
+    app.gui.dialogs.journal_dialog.form =
+        Some(JournalForm::edit(&journal, app.gui.appearance.language));
 }
 
 fn open_edited_qso(app: &mut SpLogApp) {

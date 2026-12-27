@@ -248,7 +248,8 @@ fn v160_2b_switching_shows_the_target() {
     open(&ctx, &mut app, "field day");
     let first = rows(&app)[0].clone();
     assert_eq!(first.id, "journal:FIELD");
-    let before = &app.active_journal.name;
+    // Dziennik założony przez program ma w oknie nazwę w języku programu.
+    let before = app.active_journal.shown_name(Language::En);
     assert_eq!(first.detail, format!("{before} → Field day · SN0FD · JO81"));
     let current = format!("journal:{}", app.active_journal.id);
     let reason = text(key::PALETTE_ALREADY_ACTIVE);
@@ -409,4 +410,30 @@ fn v160_2b_keys_of_another_control_do_not_run_a_command() {
         }
     }
     panic!("the switch is not reachable with Tab");
+}
+
+/// Paleta i komunikat o przełączeniu nazywają pierwszy dziennik w języku programu.
+#[test]
+fn v160_6_1_the_palette_names_the_first_journal_in_the_language_of_the_program() {
+    let (_dir, ctx, mut app) = desk();
+    let club = Journal {
+        id: "CLUB".into(),
+        name: "Club".into(),
+        station_callsign: "SP6KLB".into(),
+        is_default: false,
+        ..Journal::default()
+    };
+    let home = app.active_journal.clone();
+    app.services
+        .db
+        .write_blocking(move |db| db.create_journal(&club))
+        .unwrap();
+    app.gui.appearance.language = Language::Cs;
+    open(&ctx, &mut app, "");
+    assert!(item(&app, "journal:DEFAULT").label.contains("Hlavní deník"));
+    let detail = &item(&app, "journal:CLUB").detail;
+    assert!(detail.contains("Hlavní deník"), "{detail}");
+    app.switch_active_journal(home);
+    let toast = app.gui.chrome.toasts.iter().last().unwrap();
+    assert!(toast.message.contains("Hlavní deník"), "{}", toast.message);
 }

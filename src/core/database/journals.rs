@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 use super::LogDatabase;
-use crate::core::i18n::{Msg, key};
+use crate::core::i18n::{Language, Msg, key, tr};
 use rusqlite::{OptionalExtension, Result, params};
 use serde::{Deserialize, Serialize};
 
@@ -69,6 +69,24 @@ fn as_sqlite(error: JournalError) -> rusqlite::Error {
     rusqlite::Error::ToSqlConversionFailure(Box::new(error))
 }
 
+/// Identyfikator dziennika, który program zakłada razem z bazą.
+pub const DEFAULT_JOURNAL_ID: &str = "DEFAULT";
+
+/// Nazwa, którą ten dziennik dostaje w bazie ([`super::migrations::MIGRATION_1_SQL`]). W oknach
+/// pokazuje ją [`shown_journal_name`].
+pub const DEFAULT_JOURNAL_NAME: &str = "Główny Dziennik";
+
+/// Nazwa dziennika do pokazania w oknie: nadana przez program jest w języku programu, a wpisana
+/// przez operatora zostaje bez zmian. Do bazy, plików i serwisów trafia nazwa zapisana.
+#[must_use]
+pub fn shown_journal_name<'a>(id: &str, name: &'a str, lang: Language) -> &'a str {
+    if id == DEFAULT_JOURNAL_ID && name == DEFAULT_JOURNAL_NAME {
+        tr(key::JOURNAL_DEFAULT_NAME, lang)
+    } else {
+        name
+    }
+}
+
 /// Reprezentacja profilu / dziennika łączności (Wielodziennikowość)
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Journal {
@@ -85,8 +103,8 @@ pub struct Journal {
 impl Default for Journal {
     fn default() -> Self {
         Self {
-            id: "DEFAULT".to_string(),
-            name: "Główny Dziennik".to_string(),
+            id: DEFAULT_JOURNAL_ID.to_string(),
+            name: DEFAULT_JOURNAL_NAME.to_string(),
             station_callsign: String::new(),
             operator: String::new(),
             my_gridsquare: String::new(),
@@ -94,6 +112,14 @@ impl Default for Journal {
             description: String::new(),
             is_default: true,
         }
+    }
+}
+
+impl Journal {
+    /// Nazwa do pokazania w oknie ([`shown_journal_name`]).
+    #[must_use]
+    pub fn shown_name(&self, lang: Language) -> &str {
+        shown_journal_name(&self.id, &self.name, lang)
     }
 }
 

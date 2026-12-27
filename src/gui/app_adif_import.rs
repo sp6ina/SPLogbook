@@ -4,6 +4,7 @@
 //! Import ADIF w tle od strony okna (`F-MED-24`): start, postęp, „Przerwij” i wynik.
 
 use super::SpLogApp;
+use crate::core::database::journals::{DEFAULT_JOURNAL_ID, shown_journal_name};
 use crate::core::i18n::{Msg, key, tr};
 use crate::core::ingest::adif_file::{
     self, AdifImportEnd, AdifImportJob, AdifImportOutcome, AdifSource, ImportControl, ImportMarker,
@@ -193,7 +194,8 @@ impl SpLogApp {
             text = format!("{text} ({})", details.join(", "));
         }
         if outcome.journal_id != self.active_journal.id {
-            let journal = Msg::new(key::IMPORT_INTO_JOURNAL).arg("journal", &outcome.journal_name);
+            let name = shown_journal_name(&outcome.journal_id, &outcome.journal_name, lang);
+            let journal = Msg::new(key::IMPORT_INTO_JOURNAL).arg("journal", name);
             text = format!("{text} | {}", journal.text(lang));
         }
         if let Some(error) = &outcome.first_error {
@@ -231,9 +233,11 @@ impl SpLogApp {
                 if let Some(run) = &state.running {
                     render_progress(ui, run, lang);
                 } else if let Some(marker) = &state.interrupted {
+                    // Ślad importu ma samą nazwę dziennika, bez identyfikatora.
+                    let journal = shown_journal_name(DEFAULT_JOURNAL_ID, &marker.journal, lang);
                     let text = Msg::new(key::IMPORT_INTERRUPTED)
                         .arg("source", &marker.source)
-                        .arg("journal", &marker.journal)
+                        .arg("journal", journal)
                         .arg("stored", marker.stored)
                         .arg("total", marker.total);
                     ui.label(text.text(lang));

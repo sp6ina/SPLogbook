@@ -225,7 +225,7 @@ fn render_toolbar_item(
                     egui::RichText::new(icons::FOLDER.label(format!(
                         "{}: {} ({})",
                         tr(key::TOOLBAR_JOURNAL, lang),
-                        app.active_journal.name,
+                        app.active_journal.shown_name(lang),
                         app.active_journal.station_callsign
                     )))
                     .strong()

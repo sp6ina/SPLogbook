@@ -21,6 +21,7 @@ use crate::core::cat_config::KnsLogin;
 use crate::core::i18n::{Language, Msg, key, tr};
 use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
+use crate::gui::net_label;
 use crate::gui::secret_field::secret_field;
 use crate::gui::state::CatConnection;
 use crate::gui::theme::ThemeExt;
@@ -705,17 +706,17 @@ fn render_hamlib_form(
 
     if app.cat.conn_type == CatConnection::Tcp {
         ui.horizontal(|ui| {
-            ui.label("Host TCP:");
-            a11y::named(
+            let label = ui.label(net_label::host("TCP", lang));
+            a11y::labelled(
                 ui.add(egui::TextEdit::singleline(&mut cfg.host).desired_width(120.0)),
-                "Host TCP",
+                &label,
             );
             ui.add_space(10.0);
-            ui.label("Port TCP:");
+            let label = ui.label(net_label::port("TCP", lang));
             let mut port_str = cfg.port.to_string();
-            if a11y::named(
+            if a11y::labelled(
                 ui.add(egui::TextEdit::singleline(&mut port_str).desired_width(60.0)),
-                "Port TCP",
+                &label,
             )
             .changed()
                 && let Ok(p) = port_str.trim().parse::<u16>()
@@ -803,17 +804,17 @@ fn render_flrig_form(
 ) {
     let palette = ui.palette();
     ui.horizontal(|ui| {
-        ui.label("FLRig Host XML-RPC:");
-        a11y::named(
+        let label = ui.label(net_label::host("FLRig XML-RPC", lang));
+        a11y::labelled(
             ui.add(egui::TextEdit::singleline(&mut cfg.host).desired_width(120.0)),
-            "FLRig Host XML-RPC",
+            &label,
         );
         ui.add_space(10.0);
-        ui.label("Port:");
+        let label = ui.label(net_label::port("FLRig XML-RPC", lang));
         let mut port_str = cfg.port.to_string();
-        if a11y::named(
+        if a11y::labelled(
             ui.add(egui::TextEdit::singleline(&mut port_str).desired_width(60.0)),
-            "FLRig Port",
+            &label,
         )
         .changed()
             && let Ok(p) = port_str.trim().parse::<u16>()
@@ -839,17 +840,17 @@ fn render_tci_form(
 ) {
     let palette = ui.palette();
     ui.horizontal(|ui| {
-        ui.label("TCI Host WebSocket:");
-        a11y::named(
+        let label = ui.label(net_label::host("TCI WebSocket", lang));
+        a11y::labelled(
             ui.add(egui::TextEdit::singleline(&mut cfg.host).desired_width(120.0)),
-            "TCI Host WebSocket",
+            &label,
         );
         ui.add_space(10.0);
-        ui.label("Port:");
+        let label = ui.label(net_label::port("TCI WebSocket", lang));
         let mut port_str = cfg.port.to_string();
-        if a11y::named(
+        if a11y::labelled(
             ui.add(egui::TextEdit::singleline(&mut port_str).desired_width(60.0)),
-            "TCI Port",
+            &label,
         )
         .changed()
             && let Ok(p) = port_str.trim().parse::<u16>()
@@ -1059,17 +1060,17 @@ fn render_kenwood_form(
             ref mut port,
         } => {
             ui.horizontal(|ui| {
-                ui.label("KNS Host:");
-                a11y::named(
+                let label = ui.label(net_label::host("KNS", lang));
+                a11y::labelled(
                     ui.add(egui::TextEdit::singleline(host).desired_width(120.0)),
-                    "KNS Host",
+                    &label,
                 );
                 ui.add_space(10.0);
-                ui.label("Port:");
+                let label = ui.label(net_label::port("KNS", lang));
                 let mut port_str = port.to_string();
-                if a11y::named(
+                if a11y::labelled(
                     ui.add(egui::TextEdit::singleline(&mut port_str).desired_width(60.0)),
-                    "KNS Port",
+                    &label,
                 )
                 .changed()
                     && let Ok(p) = port_str.trim().parse::<u16>()
@@ -1170,17 +1171,17 @@ fn render_elecraft_form(
             ref mut port,
         } => {
             ui.horizontal(|ui| {
-                ui.label("K4 Host TCP:");
-                a11y::named(
+                let label = ui.label(net_label::host("K4 TCP", lang));
+                a11y::labelled(
                     ui.add(egui::TextEdit::singleline(host).desired_width(120.0)),
-                    "K4 Host TCP",
+                    &label,
                 );
                 ui.add_space(10.0);
-                ui.label("Port:");
+                let label = ui.label(net_label::port("K4 TCP", lang));
                 let mut port_str = port.to_string();
-                if a11y::named(
+                if a11y::labelled(
                     ui.add(egui::TextEdit::singleline(&mut port_str).desired_width(60.0)),
-                    "K4 Port",
+                    &label,
                 )
                 .changed()
                     && let Ok(p) = port_str.trim().parse::<u16>()
@@ -1244,17 +1245,17 @@ fn render_flexradio_form(
     } = cfg.connection
     {
         ui.horizontal(|ui| {
-            ui.label("Host:");
-            a11y::named(
+            let label = ui.label(net_label::host("FlexRadio", lang));
+            a11y::labelled(
                 ui.add(egui::TextEdit::singleline(host).desired_width(120.0)),
-                "FlexRadio Host",
+                &label,
             );
             ui.add_space(10.0);
-            ui.label("Port TCP:");
+            let label = ui.label(net_label::port("FlexRadio", lang));
             let mut port_str = port.to_string();
-            if a11y::named(
+            if a11y::labelled(
                 ui.add(egui::TextEdit::singleline(&mut port_str).desired_width(60.0)),
-                "FlexRadio Port TCP",
+                &label,
             )
             .changed()
                 && let Ok(p) = port_str.trim().parse::<u16>()
@@ -1806,17 +1807,17 @@ fn render_rotor_section(app: &mut SpLogApp, ui: &mut egui::Ui, lang: crate::core
                 .color(palette.accent),
         );
         ui.horizontal(|ui| {
-            ui.label("Host:");
-            a11y::named(
+            let label = ui.label(net_label::host("rotctld", lang));
+            a11y::labelled(
                 ui.add(egui::TextEdit::singleline(&mut app.config.rotor_host).desired_width(110.0)),
-                "rotctld Host",
+                &label,
             );
             ui.add_space(10.0);
-            ui.label("Port TCP:");
+            let label = ui.label(net_label::port("rotctld", lang));
             let mut port_str = app.config.rotor_port.to_string();
-            if a11y::named(
+            if a11y::labelled(
                 ui.add(egui::TextEdit::singleline(&mut port_str).desired_width(60.0)),
-                "rotctld Port TCP",
+                &label,
             )
             .changed()
                 && let Ok(p) = port_str.trim().parse::<u16>()

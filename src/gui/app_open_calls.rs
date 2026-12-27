@@ -398,8 +398,9 @@ impl SpLogApp {
         let id = work.asked.as_ref()?;
         let (journal, blank) = work.counted.get(id)?;
         let call = self.open_call(id)?;
+        let lang = self.gui.appearance.language;
         let question = Question {
-            journal: format!("{} ({id})", journal.name),
+            journal: format!("{} ({id})", journal.shown_name(lang)),
             count: blank.count,
             first: blank.first.clone(),
             last: blank.last.clone(),

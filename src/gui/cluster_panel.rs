@@ -446,15 +446,15 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
     // Wiersz parametrów: Host, Port, Login
     ui.horizontal(|ui| {
-        ui.label("Host:");
+        ui.label(tr(key::CLUSTER_ADD_HOST, lang));
         let h_resp = ui.add(
             egui::TextEdit::singleline(&mut app.config.cluster_host)
                 .id(egui::Id::new("settings_text_edit"))
                 .desired_width(120.0),
         );
-        ui.label("Port:");
+        ui.label(tr(key::CLUSTER_ADD_PORT, lang));
         let p_resp = ui.add(egui::DragValue::new(&mut app.config.cluster_port).range(1..=65535));
-        ui.label(format!("{}:", tr(key::QSO_CALLSIGN, lang)));
+        ui.label(format!("{}:", tr(key::STATION_CALLSIGN, lang)));
         let c_resp = ui.add(
             egui::TextEdit::singleline(&mut app.config.cluster_callsign)
                 .hint_text(&app.config.station.callsign)

@@ -12,6 +12,14 @@ const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
 /// Pliki okna: `src/gui/**` bez testów i katalog wtyczek, którego dane trafiają na ekran.
 fn window_sources() -> Vec<PathBuf> {
+    let mut found = sources("src/gui");
+    found.push(Path::new(ROOT).join("src/plugins/marketplace.rs"));
+    found.sort();
+    found
+}
+
+/// Pliki programu z katalogu, bez testów.
+fn sources(dir: &str) -> Vec<PathBuf> {
     fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -27,8 +35,8 @@ fn window_sources() -> Vec<PathBuf> {
             }
         }
     }
-    let mut found = vec![Path::new(ROOT).join("src/plugins/marketplace.rs")];
-    walk(&Path::new(ROOT).join("src/gui"), &mut found);
+    let mut found = Vec::new();
+    walk(&Path::new(ROOT).join(dir), &mut found);
     found.sort();
     found
 }
@@ -307,4 +315,74 @@ fn v160_5b_the_name_check_tells_an_icon_from_a_text() {
         calls,
         [(1, "f(\")\", 1)".to_string()), (3, "\"a\"".to_string())]
     );
+}
+
+/// Flaga z emoji: dwie litery regionu albo flaga z dopisanymi znakami. Czcionki programu nie
+/// składają ich w obrazek, więc na ekranie zostałyby same litery.
+fn is_flag(c: char) -> bool {
+    matches!(u32::from(c), 0x1_F1E6..=0x1_F1FF | 0x1_F3F3 | 0x1_F3F4 | 0xE_0020..=0xE_007F)
+}
+
+/// Żaden napis programu, tłumaczenie ani rozdział podręcznika nie ma flagi kraju.
+#[test]
+fn v160_6_1_no_text_has_a_flag_emoji() {
+    let mut found = BTreeSet::new();
+    for (c, places) in characters_on_screen() {
+        if is_flag(c) {
+            found.extend(places);
+        }
+    }
+    let files = sources("src");
+    assert!(
+        files.len() > 200,
+        "the scan reads the program: {}",
+        files.len()
+    );
+    for path in files {
+        let name = path.strip_prefix(ROOT).unwrap().display().to_string();
+        for (line, text) in literals(&production(&path)) {
+            if text.chars().any(is_flag) {
+                found.insert(format!("{name}:{line}"));
+            }
+        }
+    }
+    let found: Vec<String> = found.into_iter().collect();
+    assert!(found.is_empty(), "\n{}", found.join("\n"));
+}
+
+/// Kontrola strażnika flag.
+#[test]
+fn v160_6_1_the_flag_check_tells_a_flag_from_other_signs() {
+    for flag in ["\u{1F1F5}\u{1F1F1}", "\u{1F3F4}\u{E0067}", "\u{1F3F3}"] {
+        assert!(flag.chars().all(is_flag), "{flag}");
+    }
+    // Chorągiewka mety i znaki mnożnika to nie flagi krajów.
+    for other in ["🏁", "⚑", "⚐", "📍", "PL"] {
+        assert!(!other.chars().any(is_flag), "{other}");
+    }
+    let hidden = literals("let a = \"\\u{1F1FA}\\u{1F1E6} UK\";");
+    assert!(hidden[0].1.chars().any(is_flag));
+}
+
+/// Słowo „Host” albo „Port” w napisie wpisanym w kod.
+fn names_an_address(text: &str) -> bool {
+    let mut words = text.split(|c: char| !c.is_alphanumeric());
+    words.any(|word| matches!(word, "Host" | "Port"))
+}
+
+/// Etykiety pól z adresem i portem oraz ich nazwy dla czytnika ekranu są w plikach językowych.
+#[test]
+fn v160_6_1_address_labels_come_from_the_translations() {
+    assert!(names_an_address("K4 Host TCP:") && names_an_address("Port"));
+    assert!(!names_an_address("Portable") && !names_an_address("rotor_host"));
+    let mut found = Vec::new();
+    for path in window_sources() {
+        let name = path.strip_prefix(ROOT).unwrap().display().to_string();
+        for (line, text) in literals(&production(&path)) {
+            if names_an_address(&text) {
+                found.push(format!("{name}:{line}: {text}"));
+            }
+        }
+    }
+    assert!(found.is_empty(), "\n{}", found.join("\n"));
 }

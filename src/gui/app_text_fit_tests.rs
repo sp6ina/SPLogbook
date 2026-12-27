@@ -235,7 +235,10 @@ const SETTINGS: &[(&str, Open)] = &[
     ("multi-op", |a| a.gui.windows.show_multi_op_window = true),
     ("journals", |a| {
         a.gui.dialogs.journal_dialog.is_open = true;
-        a.gui.dialogs.journal_dialog.form = Some(JournalForm::edit(&a.active_journal.clone()));
+        a.gui.dialogs.journal_dialog.form = Some(JournalForm::edit(
+            &a.active_journal.clone(),
+            a.gui.appearance.language,
+        ));
     }),
     ("CSV export", |a| a.gui.dialogs.csv_export_dialog.open()),
     ("advanced filter", |a| {

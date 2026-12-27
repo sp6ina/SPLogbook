@@ -105,3 +105,9 @@ Testy weryfikują:
 - Jedną listę języków w kodzie i testach (`v160_6_there_is_one_list_of_languages`, `v160_6_every_language_file_has_a_language`)
 - Brak liter, których dany język nie ma (`v160_6_no_letters_of_another_language`), i brak liter łacińskich w słowach pisanych cyrylicą (`v160_6_no_mixed_alphabets`)
 - Te same skróty klawiszy co w `pl.json` (`v160_6_same_key_shortcuts_as_in_polish`)
+- Jeden wyraz na dziennik w `cs` i `sk` (`v160_6_1_czech_and_slovak_have_one_word_for_the_log`)
+- Grupę portu szeregowego właściwą dla systemu w podręczniku (`v160_6_1_the_manual_gives_the_serial_group_of_each_system`)
+
+Testy okien (`src/gui/glyph_tests.rs`) pilnują też, żeby w tekstach nie było flag emoji, bo większość systemów
+rysuje je jako dwie litery (`v160_6_1_no_text_has_a_flag_emoji`), i żeby etykiety adresu i portu były tłumaczone
+(`v160_6_1_address_labels_come_from_the_translations`).

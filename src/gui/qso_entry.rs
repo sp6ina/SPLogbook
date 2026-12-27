@@ -759,7 +759,7 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 }
                 if award_st.is_new_was {
                     ui.label(
-                        egui::RichText::new(format!("🇺🇸 {}", tr(key::QSO_BADGE_NEW_WAS, lang)))
+                        egui::RichText::new(format!("📍 {}", tr(key::QSO_BADGE_NEW_WAS, lang)))
                             .color(palette.series(4))
                             .strong(),
                     );

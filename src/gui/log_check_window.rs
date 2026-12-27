@@ -5,6 +5,7 @@
 //! nie czyta ani nie zapisuje: oddaje [`CheckRequest`], a pracę wykonuje w tle `app_log_check.rs`.
 
 use crate::core::database::delta::HISTORY_KEEP_ROWS;
+use crate::core::database::journals::shown_journal_name;
 use crate::core::database::log_repair::{Fix, Progress, RepairRun, SkipReason, Skipped};
 use crate::core::i18n::{Key, Language, Msg, key, tr};
 use crate::core::log_check::{Fault, LogCheck, Repairs};
@@ -334,7 +335,10 @@ impl LogCheckDialog {
             let label = ui.label(tr(key::LOG_CHECK_JOURNAL, lang));
             let name = |id: &str| {
                 let known = self.journals.iter().find(|(known, _)| known == id);
-                known.map_or_else(|| id.to_string(), |(id, name)| format!("{name} ({id})"))
+                known.map_or_else(
+                    || id.to_string(),
+                    |(id, name)| format!("{} ({id})", shown_journal_name(id, name, lang)),
+                )
             };
             let before = self.journal.clone();
             let shown = name(&before);

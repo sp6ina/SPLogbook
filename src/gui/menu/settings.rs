@@ -20,10 +20,7 @@ pub(super) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
         ui.menu_button(icons::GLOBE.label(tr(key::SETTINGS_LANGUAGE, lang)), |ui| {
             for language in Language::ALL {
                 if ui
-                    .selectable_label(
-                        lang == language,
-                        format!("{} {}", language.flag(), language.menu_name()),
-                    )
+                    .selectable_label(lang == language, language.menu_name())
                     .clicked()
                 {
                     app.gui.appearance.language = language;

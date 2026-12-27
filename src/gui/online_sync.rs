@@ -5,6 +5,7 @@ use crate::cloud::lotw::detect_tqsl_path;
 use crate::core::confirm_sync::ConfirmService;
 use crate::core::i18n::{Msg, key, tr};
 use crate::gui::app::SpLogApp;
+use crate::gui::net_label;
 use crate::gui::theme::ThemeExt;
 use eframe::egui;
 
@@ -554,7 +555,7 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                         )
                                         .desired_width(140.0),
                                     );
-                                    ui.label("Port:");
+                                    ui.label(net_label::port("UDP", lang));
                                     ui.add(
                                         egui::DragValue::new(&mut app.config.n1mm_broadcast_port)
                                             .range(1..=65535),
@@ -616,13 +617,13 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                 );
                                 ui.separator();
                                 ui.horizontal(|ui| {
-                                    ui.label("Host FLDigi XML-RPC:");
+                                    ui.label(net_label::host("FLDigi XML-RPC", lang));
                                     ui.add(
                                         egui::TextEdit::singleline(&mut app.config.fldigi_host)
                                             .desired_width(120.0),
                                     );
                                     ui.add_space(10.0);
-                                    ui.label("Port XML-RPC:");
+                                    ui.label(net_label::port("XML-RPC", lang));
                                     let mut port_str = app.config.fldigi_port.to_string();
                                     if ui
                                         .add(
@@ -704,12 +705,12 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                     app.save_station_config();
                                 }
                                 ui.horizontal(|ui| {
-                                    ui.label("Host:");
+                                    ui.label(net_label::host("TCP", lang));
                                     ui.add(
                                         egui::TextEdit::singleline(&mut app.digital.js8call_host)
                                             .desired_width(140.0),
                                     );
-                                    ui.label("Port:");
+                                    ui.label(net_label::port("TCP", lang));
                                     ui.add(
                                         egui::DragValue::new(&mut app.digital.js8call_port)
                                             .range(1..=65535),

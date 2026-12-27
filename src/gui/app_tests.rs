@@ -9807,7 +9807,7 @@ fn v141_awards_matrix_shows_wwff_and_rda_tabs() {
             texts = v141_frame_texts(&output.shapes);
         }
         let title = crate::core::i18n::tr(title_key, crate::core::i18n::Language::En);
-        for expected in ["🌍 WWFF (1)", "🇷🇺 RDA (1)", title, reference, callsign] {
+        for expected in ["🌍 WWFF (1)", "📍 RDA (1)", title, reference, callsign] {
             assert!(
                 texts.contains(expected),
                 "subtab {subtab}: `{expected}` is not drawn:\n{texts}"
@@ -15103,6 +15103,8 @@ mod hearing;
 mod hearing_map;
 #[path = "app_js8_tests.rs"]
 mod js8;
+#[path = "app_labels_tests.rs"]
+mod labels;
 #[path = "app_language_tests.rs"]
 mod language;
 #[path = "app_large_delete_tests.rs"]

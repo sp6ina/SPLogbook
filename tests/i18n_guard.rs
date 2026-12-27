@@ -254,8 +254,6 @@ const ALLOWED_EXACT_TOKENS: &[&str] = &[
     "📢 Spot",
     "📢 Spot DX",
     "➕",
-    "Host:",
-    "Port:",
     "SP, W1, POTA",
     "✏",
     "🔊",
@@ -304,13 +302,7 @@ const ALLOWED_EXACT_TOKENS: &[&str] = &[
     "W",
     "Y",
     "SP",
-    "Host TCP:",
-    "Port TCP:",
     "7300, FT-891, TS-590, G90, K4",
-    "FLRig Host XML-RPC:",
-    "TCI Host WebSocket:",
-    "KNS Host:",
-    "K4 Host TCP:",
     "COM3, /dev/ttyUSB0",
     "◀ -1k",
     "▶ +1k",
@@ -333,8 +325,6 @@ const ALLOWED_EXACT_TOKENS: &[&str] = &[
     "💻 FLDigi",
     "📡 PSK Reporter",
     "📻 N1MM Broadcast",
-    "Host FLDigi XML-RPC:",
-    "Port XML-RPC:",
     "● CAT",
     "○ CAT",
     "● CLUSTER",
@@ -1883,4 +1873,76 @@ fn v160_6_same_key_shortcuts_as_in_polish() {
     );
     assert_ne!(key_shortcuts("Ctrl+F7"), key_shortcuts("Ctrl+Shift+F7"));
     assert_ne!(named_keys("Enter"), named_keys("Tab"));
+}
+
+/// Grupa portów szeregowych według podręcznika: nazwy dystrybucji z wiersza nad poleceniem.
+fn serial_group_systems(body: &str, group: &str) -> String {
+    let lines: Vec<&str> = body.lines().map(str::trim).collect();
+    let command = format!("sudo usermod -aG {group} $USER");
+    let at = lines.iter().position(|line| *line == command);
+    lines[at.unwrap_or_else(|| panic!("brak polecenia: {command}")) - 1].to_string()
+}
+
+/// Fedora i openSUSE mają grupę `dialout`, a `uucp` ma Arch, tak samo jak w `README.md`.
+#[test]
+fn v160_6_1_the_manual_gives_the_serial_group_of_each_system() {
+    let readme = fs::read_to_string("README.md").unwrap();
+    let readme = readme.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(readme.contains("(`dialout` on Ubuntu/Fedora/openSUSE, `uucp` on Arch)"));
+    for lang in language_codes() {
+        let texts = all_texts(lang);
+        let (_, body) = texts
+            .iter()
+            .find(|(name, text)| name.contains("os_setup") && text.contains("usermod"))
+            .unwrap();
+        let (dialout, uucp) = (
+            serial_group_systems(body, "dialout"),
+            serial_group_systems(body, "uucp"),
+        );
+        for system in ["Ubuntu", "Debian", "Fedora", "openSUSE"] {
+            assert!(dialout.contains(system), "{lang}: {system}: {dialout}");
+            assert!(!uucp.contains(system), "{lang}: {system}: {uucp}");
+        }
+        assert!(
+            uucp.contains("Arch") && uucp.contains("Manjaro"),
+            "{lang}: {uucp}"
+        );
+        assert!(!dialout.contains("Arch"), "{lang}: {dialout}");
+    }
+}
+
+/// Wyraz „log” w odmianie czeskiej i słowackiej, poza nazwami własnymi („Club Log”, „Super Log”)
+/// i polem `log` w nazwach plików i funkcji.
+fn log_words(text: &str) -> Vec<String> {
+    const FORMS: &[&str] = &[
+        "log", "logu", "logy", "logem", "logom", "logů", "logov", "logům", "logoch", "logech",
+        "lozích", "logmi",
+    ];
+    let mut found = Vec::new();
+    let mut before = "";
+    for word in text.split_whitespace() {
+        let bare = word.trim_matches(|c: char| !c.is_alphanumeric());
+        let name = matches!(before, "Club" | "Super") && bare.starts_with("Log");
+        if !name && FORMS.contains(&bare.to_lowercase().as_str()) {
+            found.push(format!("{before} {bare}"));
+        }
+        before = bare;
+    }
+    found
+}
+
+/// Po czesku i słowacku dziennik to zawsze „deník” i „denník”, tak jak w słowniku terminów.
+#[test]
+fn v160_6_1_czech_and_slovak_have_one_word_for_the_log() {
+    let mut found = Vec::new();
+    for lang in ["cs", "sk"] {
+        for (name, text) in all_texts(lang) {
+            for word in log_words(&text) {
+                found.push(format!("{lang} {name}: {word}"));
+            }
+        }
+    }
+    assert!(found.is_empty(), "\n{}", found.join("\n"));
+    assert_eq!(log_words("QSO v logu (log), v Club Logu").len(), 2);
+    assert!(log_words("Club Log (DX Cluster & Super Log), login, SPLogbook").is_empty());
 }

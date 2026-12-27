@@ -692,7 +692,8 @@ impl SpLogApp {
             station.station_callsign = call.to_string();
         }
         self.apply_journal_station(&station);
-        let journal_name = journal.name.clone();
+        let lang = self.gui.appearance.language;
+        let journal_name = journal.shown_name(lang).to_string();
         self.active_journal = journal;
         // Inaczej po przerwaniu programu znak poprzedniego dziennika wyglądałby jak różnica w tym.
         self.save_station_config();
@@ -716,7 +717,7 @@ impl SpLogApp {
             crate::gui::state::ToastSeverity::Info,
             Msg::new(key::PROFILE_SWITCHED_JOURNAL)
                 .arg("name", &journal_name)
-                .text(self.gui.appearance.language),
+                .text(lang),
         );
     }
 

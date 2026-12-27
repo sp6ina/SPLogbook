@@ -54,7 +54,7 @@ pub fn render_station_ledger_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         });
 
         ui.horizontal(|ui| {
-            ui.label(format!("{}:", tr(key::QSO_CALLSIGN, lang)));
+            ui.label(format!("{}:", tr(key::STATION_CALLSIGN, lang)));
             let call_resp = ui.add(
                 egui::TextEdit::singleline(&mut app.config.station.callsign)
                     .id(egui::Id::new("station_settings_input"))

@@ -39,8 +39,7 @@ fn v160_6_the_wizard_fits_on_small_screens_in_every_language() {
                     tr(key::BTN_CANCEL, lang).to_string(),
                 ];
                 for language in Language::ALL {
-                    let code = language.code().to_uppercase();
-                    wanted.push(format!("{} {code}", language.flag()));
+                    wanted.push(language.menu_name());
                 }
                 let shown = crate::gui::text_fit::visible_texts(&shapes, screen);
                 for text in wanted {

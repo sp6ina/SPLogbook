@@ -583,6 +583,16 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   band plan and theme windows and the lists in "What I can still confirm".
 - Manual: the title of the chosen chapter is visible in the list of chapters.
 - Status bar: one colon after the word "Log" instead of two.
+- First run wizard and the language menu: languages have their own names. The flags looked like two loose
+  letters on most systems. Awards and the QSO form have a pin or a medal instead of a flag.
+- The own callsign is called "station callsign" in the wizard, the station and log profiles and the cluster login.
+  In Polish and Russian it was called the callsign of the other station.
+- First run wizard: the field with the country is called "DXCC entity", not "DXCC number".
+- Manual: the group for the serial port is `dialout` on Fedora and openSUSE, and `uucp` on Arch.
+- Host and port labels of CAT, the rotator, the cluster, N1MM, FLDigi and JS8Call are translated.
+- The first log, named by the program, is shown in the language of the program. A name typed by the operator
+  is never changed, and the log database, exports and services keep the name they had.
+- Czech and Slovak: one word for the log, "deník" and "denník".
 
 ---
 

@@ -1055,7 +1055,7 @@ fn render_pane(
                     .show(ui, |ui| {
                         if rows.start == 0 {
                             for (column, title) in [
-                                key::QSO_CALLSIGN,
+                                key::WSPR_COL_CALLSIGN,
                                 key::CLUSTER_FREQ,
                                 key::CLUSTER_COMMENT,
                                 key::CLUSTER_TIME,

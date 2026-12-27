@@ -16,6 +16,7 @@ Taken from the existing files in `locales/`.
 | Term | pl | en | de | fr | es | it | ru |
 |---|---|---|---|---|---|---|---|
 | callsign | znak | callsign | Rufzeichen | indicatif | indicativo | indicativo | позывной |
+| station callsign (the own one) | znak stacji | station callsign | Stationsrufzeichen | indicatif de la station | indicativo de la estación | indicativo della stazione | позывной станции |
 | the other station | korespondent | other station | Gegenstation | correspondant | corresponsal | corrispondente | корреспондент |
 | log | dziennik | log | Logbuch | journal | registro | registro | журнал |
 | band | pasmo | band | Band | bande | banda | banda | диапазон |
@@ -60,6 +61,7 @@ Taken from the existing files in `locales/`.
 | Term | cs | source | sk | source | uk | source |
 |---|---|---|---|---|---|---|
 | callsign | značka | 1, 3, 6 | značka | 4, 5, 7 | позивний | 2, 10, 11 |
+| station callsign (the own one) | značka stanice | 1, 3, 6 | značka stanice | 4, 5, 7 | позивний станції | 2, 10, 11 |
 | the other station | protistanice | 1, 3, 6 | protistanica | 4, 7 | кореспондент | 2, 10, 11 |
 | contact | spojení | 1, 3, 6 | spojenie | 4, 5, 7 | зв’язок, радіозв’язок | 2, 10, 11 |
 | log | deník | 1, 3, 6 | denník | 4, 5, 7 | журнал, апаратний журнал | 2, 10 |
@@ -111,6 +113,8 @@ Taken from the existing files in `locales/`.
   («Виберіть», «Натисніть»). Source: 15 (instructions: page 60).
 - **`cs`, `sk`: buttons and menu items use the infinitive** („Uložit”, „Uložiť”), instructions use the polite
   imperative („Vyberte”). Source for Czech: 14; Slovak follows the same rule.
+- **`cs`, `sk`: always „deník”, „denník”, never „log”**, also for the log of another station or the log in a service.
+  „Log” stays only in names: Club Log, HRDLog, Wavelog, QRZ Logbook.
 - Slovak and Czech texts are often the same word. That is correct; do not change a good word only to make them differ.
 - `rádio` (`cs`, `sk`) and «трансивер» (`uk`) are the names of the device. «Радіо» in Ukrainian means broadcasting.
 - `odeslat` / `odoslať` / «надіслати» is for data sent to a service. `vysílat` / `vysielať` / «передавати» is for

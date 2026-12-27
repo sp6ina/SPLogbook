@@ -5,7 +5,7 @@ use crate::core::i18n::{Language, Msg, example, key, tr};
 use crate::gui::app::SpLogApp;
 use crate::gui::secret_field::secret_field;
 use crate::gui::theme::ThemeExt;
-use crate::gui::{a11y, text_room, window_footer};
+use crate::gui::{a11y, net_label, text_room, window_footer};
 use eframe::egui;
 
 /// Indeks ostatniej zakładki kreatora (wygląd).
@@ -68,7 +68,7 @@ pub fn render_welcome_wizard(app: &mut SpLogApp, ctx: &egui::Context) {
                 });
             });
 
-            // Przyciski języka z flagami (1 klik, bez popupu); przy braku miejsca zawijają się.
+            // Przyciski języka z jego nazwą (1 klik, bez popupu); przy braku miejsca zawijają się.
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new(format!("{}:", tr(key::MENU_LANGUAGE, lang)))
@@ -76,13 +76,7 @@ pub fn render_welcome_wizard(app: &mut SpLogApp, ctx: &egui::Context) {
                         .color(palette.text_muted),
                 );
                 for language in Language::ALL {
-                    let code = language.code().to_uppercase();
-                    let mark = if language.is_beta() {
-                        format!(" {}", Language::BETA)
-                    } else {
-                        String::new()
-                    };
-                    let text = egui::RichText::new(format!("{} {code}{mark}", language.flag()));
+                    let text = egui::RichText::new(language.menu_name());
                     if language_button(ui, language, lang, text.size(11.0), egui::Vec2::ZERO) {
                         app.gui.appearance.language = language;
                     }
@@ -227,7 +221,9 @@ fn render_tab_station(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
         .striped(true)
         .show(ui, |ui| {
             // Znak wywoławczy
-            ui.label(egui::RichText::new(format!("(*) {}:", tr(key::QSO_CALLSIGN, lang))).strong());
+            ui.label(
+                egui::RichText::new(format!("(*) {}:", tr(key::STATION_CALLSIGN, lang))).strong(),
+            );
             let call = ui.add(
                 egui::TextEdit::singleline(&mut app.config.station.callsign)
                     .hint_text(example("SP6INA, W1AW, DL1ABC", lang))
@@ -283,7 +279,7 @@ fn render_tab_station(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
             ui.end_row();
 
             // Kraj / DXCC
-            ui.label(egui::RichText::new(format!("{}:", tr(key::GEO_DXCC, lang))).strong());
+            ui.label(egui::RichText::new(format!("{}:", tr(key::GEO_COUNTRY, lang))).strong());
             ui.add(
                 egui::TextEdit::singleline(&mut app.config.station.country)
                     .hint_text(tr(key::WIZARD_HINT_COUNTRY, lang))
@@ -411,13 +407,13 @@ fn render_tab_radio(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
 
             ui.label(egui::RichText::new("CAT / Hamlib (rigctld):").strong());
             ui.horizontal(|ui| {
-                ui.label("Host:");
+                ui.label(net_label::host("TCP", lang));
                 ui.add(
                     egui::TextEdit::singleline(&mut app.config.cat_host)
                         .hint_text("127.0.0.1")
                         .desired_width(120.0),
                 );
-                ui.label("Port:");
+                ui.label(net_label::port("TCP", lang));
                 ui.add(egui::DragValue::new(&mut app.config.cat_port).range(1..=65535));
             });
             ui.end_row();
@@ -505,7 +501,7 @@ fn render_tab_services(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
                     &mut app.runtime.rest_api_enabled,
                     tr(key::WIZARD_ENABLE_HTTP, lang),
                 );
-                ui.label("Port:");
+                ui.label(net_label::port("TCP", lang));
                 ui.add(egui::DragValue::new(&mut app.runtime.rest_api_port).range(1024..=65535));
             });
             ui.end_row();

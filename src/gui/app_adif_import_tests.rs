@@ -122,6 +122,8 @@ fn v160_4b_the_window_and_the_form_work_during_an_import() {
         "{status}"
     );
     assert!(status.contains("duzy.adi"), "{status}");
+    // Import skończył się w innym dzienniku niż aktywny: nazwa w języku programu (`6.1`).
+    assert!(status.contains("Main log"), "{status}");
 }
 
 #[test]
