@@ -7,7 +7,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, backup::Backup};
+use rusqlite::{
+    Connection, OptionalExtension,
+    backup::{Backup, StepResult},
+};
 
 use crate::core::database::LogDatabase;
 use crate::core::i18n::{Msg, key};
@@ -24,6 +27,10 @@ pub enum BackupError {
     Restore(String),
     SchemaMismatch { backup: i64, current: i64 },
 }
+
+/// Postęp kopii: `Some(ułamek)` w czasie kopiowania stron, `None` przed kontrolą spójności.
+/// `false` przerywa kopię.
+type CopyProgress<'a> = &'a dyn Fn(Option<f32>) -> bool;
 
 impl std::fmt::Display for BackupError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -434,13 +441,14 @@ impl BackupManager {
         backup_dir: &Path,
         from_version: i64,
         to_version: i64,
+        progress: CopyProgress<'_>,
     ) -> Result<PathBuf, BackupError> {
         let file_stem = Self::source_stem(source_db_path);
         let dest_filename = format!(
             "{file_stem}_pre_migration_v{from_version}_to_v{to_version}_{}.db",
             Self::backup_timestamp()
         );
-        Self::write_validated_copy(source_db_path, backup_dir, &dest_filename)
+        Self::write_copy(source_db_path, backup_dir, &dest_filename, progress)
     }
 
     pub(crate) fn source_stem(source_db_path: &Path) -> &str {
@@ -462,6 +470,16 @@ impl BackupManager {
         source_db_path: &Path,
         backup_dir: &Path,
         dest_filename: &str,
+    ) -> Result<PathBuf, BackupError> {
+        Self::write_copy(source_db_path, backup_dir, dest_filename, &|_| true)
+    }
+
+    /// Jak [`Self::write_validated_copy`], z postępem. Przerwana kopia nie zostawia pliku.
+    fn write_copy(
+        source_db_path: &Path,
+        backup_dir: &Path,
+        dest_filename: &str,
+        progress: CopyProgress<'_>,
     ) -> Result<PathBuf, BackupError> {
         if !source_db_path.exists() {
             return Err(BackupError::SourceNotFound);
@@ -506,13 +524,13 @@ impl BackupManager {
                 BackupError::SqliteBackup(format!("Cannot initialize SQLite backup: {e}"))
             })?;
 
-            backup
-                .run_to_completion(100, Duration::from_millis(25), None)
-                .map_err(|e| {
-                    let _ = fs::remove_file(&tmp_path);
-                    BackupError::SqliteBackup(format!("SQLite backup step failed: {e}"))
-                })?;
+            let copied = Self::copy_pages(&backup, progress);
             drop(backup);
+            if let Err(e) = copied {
+                drop(dest);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e);
+            }
 
             // Kopia dziedziczy tryb WAL źródła. Przełączenie na `DELETE` (checkpoint WAL)
             // czyni plik kopii samowystarczalnym: walidacja tylko do odczytu nie zostawia
@@ -523,6 +541,10 @@ impl BackupManager {
                 })?;
         }
 
+        if !progress(None) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(BackupError::SqliteBackup("stopped".to_string()));
+        }
         // Walidacja spójności kopii przed zatwierdzeniem
         if let Err(val_err) = Self::validate_backup_internal(&tmp_path) {
             let _ = fs::remove_file(&tmp_path);
@@ -536,6 +558,26 @@ impl BackupManager {
         })?;
 
         Ok(dest_path)
+    }
+
+    /// Kopiuje strony porcjami z przerwą na innych użytkowników bazy (jak
+    /// `Backup::run_to_completion(100, 25 ms)`), z postępem po każdej porcji.
+    fn copy_pages(backup: &Backup<'_, '_>, progress: CopyProgress<'_>) -> Result<(), BackupError> {
+        let failed = |detail: String| {
+            BackupError::SqliteBackup(format!("SQLite backup step failed: {detail}"))
+        };
+        loop {
+            let step = backup.step(100).map_err(|e| failed(e.to_string()))?;
+            let pages = backup.progress();
+            let total = pages.pagecount.max(1) as f32;
+            if !progress(Some((total - pages.remaining as f32) / total)) {
+                return Err(failed("stopped".to_string()));
+            }
+            if step == StepResult::Done {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
 
     /// Przywraca bazę z kopii `backup_path` w jednym kroku (narzędzia i testy; GUI wywołuje
@@ -1310,7 +1352,8 @@ mod tests {
 
         let regular = BackupManager::backup_database(&source, &backup_dir).unwrap();
         let pre_migration =
-            BackupManager::backup_database_pre_migration(&source, &backup_dir, 9, 10).unwrap();
+            BackupManager::backup_database_pre_migration(&source, &backup_dir, 9, 10, &|_| true)
+                .unwrap();
 
         let mut names: Vec<String> = fs::read_dir(&backup_dir)
             .unwrap()

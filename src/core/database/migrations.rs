@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 use super::LogDatabase;
+use super::migration_watch::{self, MigrationStage, MigrationWatch};
 use log::error;
 use rusqlite::{Connection, Result, params};
 use std::path::{Path, PathBuf};
@@ -345,6 +346,11 @@ impl LogDatabase {
     /// `BEGIN IMMEDIATE` żadna kolejna operacja nie zwróci `SQLITE_BUSY`, co
     /// usuwa okno częściowo wykonanej migracji przy równoległym pisarzu.
     pub(super) fn init_schema(&mut self) -> Result<()> {
+        self.init_schema_watched(None)
+    }
+
+    /// Jak [`Self::init_schema`]; `watch` pokazuje krok i pozwala nie zacząć następnego.
+    pub(super) fn init_schema_watched(&mut self, watch: Option<&MigrationWatch>) -> Result<()> {
         self.conn.execute_batch(
             "PRAGMA foreign_keys=ON;
             PRAGMA journal_mode=WAL;
@@ -360,21 +366,35 @@ impl LogDatabase {
         // Migracje z jednego źródła prawdy (`MIGRATIONS`) w kolejności rosnącej; każda jest
         // wykonywana w transakcji i rejestrowana w `schema_version` dopiero po pełnym powodzeniu.
         let mut migrated = false;
+        let first = self.current_schema_version()?;
         for (version, migrate) in MIGRATIONS {
             if self.current_schema_version()? < *version {
+                let step = MigrationStage::Step {
+                    number: version - first,
+                    of: LATEST_SCHEMA_VERSION - first,
+                };
+                migration_watch::enter(watch, step)?;
                 migrated = true;
                 let tx = self
                     .conn
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                migrate(&tx)?;
-                tx.execute(
-                    "INSERT INTO schema_version (version) VALUES (?1)",
-                    params![version],
-                )?;
+                let done = migrate(&tx).and_then(|()| {
+                    tx.execute(
+                        "INSERT INTO schema_version (version) VALUES (?1)",
+                        params![version],
+                    )
+                });
+                // Zapytanie przerwane w środku kroku może wyglądać np. jak brak kolumny, więc po
+                // poleceniu zatrzymania krok nigdy nie jest zapisywany, tylko cofany w całości.
+                if watch.is_some_and(MigrationWatch::stopped) {
+                    return super::cancelled_read();
+                }
+                done?;
                 tx.commit()?;
             }
         }
 
+        migration_watch::enter(watch, MigrationStage::Finishing)?;
         self.validate_schema()?;
         if migrated && self.file_path().is_some() {
             // O14: WAL po migracji (wypełnienie `chrono_utc`, FTS, liczniki) wraca do pliku bazy.
@@ -811,6 +831,7 @@ impl LogDatabase {
     pub(super) fn backup_before_pending_migrations(
         conn: &Connection,
         db_path: &Path,
+        watch: Option<&MigrationWatch>,
     ) -> Result<Option<PathBuf>> {
         let from = Self::probe_schema_version(conn)?;
         if from >= LATEST_SCHEMA_VERSION || !Self::probe_has_qsos(conn)? {
@@ -822,14 +843,22 @@ impl LogDatabase {
             &backup_dir,
             from,
             LATEST_SCHEMA_VERSION,
+            &|copied| {
+                let stage = copied.map_or(MigrationStage::CheckingCopy, MigrationStage::Copying);
+                migration_watch::enter(watch, stage).is_ok()
+            },
         ) {
             Ok(path) => {
+                if let Some(watch) = watch {
+                    watch.copied_to(path.clone());
+                }
                 log::info!(
                     "Kopia przedmigracyjna schematu v{from} -> v{LATEST_SCHEMA_VERSION}: {}",
                     path.display()
                 );
                 Ok(Some(path))
             }
+            Err(_) if watch.is_some_and(MigrationWatch::stopped) => super::cancelled_read(),
             Err(e) => {
                 error!(
                     "Kopia przedmigracyjna nie powiodła się — migracja v{from} -> v{LATEST_SCHEMA_VERSION} nie została rozpoczęta: {e}"

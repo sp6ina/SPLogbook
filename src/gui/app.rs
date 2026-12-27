@@ -153,7 +153,7 @@ impl SpLogApp {
     /// usługi w tle, bo i one mogą zapisywać konfigurację.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        cc: &eframe::CreationContext<'_>,
+        ctx: &egui::Context,
         log_db: std::sync::Arc<std::sync::Mutex<crate::core::database::LogDatabase>>,
         prefix_matcher: std::sync::Arc<crate::core::prefix::PrefixMatcher>,
         scp_engine: std::sync::Arc<std::sync::Mutex<crate::core::scp::ScpEngine>>,
@@ -161,6 +161,7 @@ impl SpLogApp {
         config_file_path: std::path::PathBuf,
         active_db_path: std::path::PathBuf,
         config_auto_save_disabled: bool,
+        session: Option<crate::gui::startup_window::HeldSession>,
     ) -> Self {
         let init = AppInit {
             config: app_config,
@@ -175,9 +176,9 @@ impl SpLogApp {
         };
         let mut app = Self::build(init, deps);
         app.paths.config_auto_save_disabled = config_auto_save_disabled;
-        app.start_session_guard();
-        app.set_egui_ctx(cc.egui_ctx.clone());
-        app.configure_egui(&cc.egui_ctx);
+        app.start_held_session(session);
+        app.set_egui_ctx(ctx.clone());
+        app.configure_egui(ctx);
         app.start_background();
         app
     }

@@ -37,7 +37,7 @@ pub(crate) fn built_in() -> egui::FontDefinitions {
 }
 
 /// Zestaw czcionek egui z czcionką symboli systemu i wybraną rodziną (pusty tekst = domyślna).
-pub(super) fn font_definitions(custom_family: &str) -> egui::FontDefinitions {
+pub(crate) fn font_definitions(custom_family: &str) -> egui::FontDefinitions {
     // Rejestracja czcionki symboli systemowych (seguisym na Windows, DejaVu/Noto na Linux)
     // dla pełnej obsługi znaków Unicode, symboli radiowych, strzałek, planet, satelitów i statusów
     let mut font_defs = built_in();

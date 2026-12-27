@@ -13,6 +13,7 @@ use crate::core::backup::{
 use crate::core::database::handle::DB_SWAP_DRAIN_TIMEOUT;
 use crate::core::database::{DbError, DbHandle, LogDatabase, SwapGuard};
 use crate::core::i18n::{Msg, key, tr};
+use crate::gui::startup_window::HeldSession;
 use crate::gui::state::ToastSeverity;
 use crate::gui::state::runtime::LogStorage;
 use crate::gui::theme::{SPACE_SM, ThemeExt};
@@ -87,6 +88,18 @@ impl SpLogApp {
         self.start_session_guard_with(BackupManager::backup_after_unclean_shutdown);
     }
 
+    /// Jak [`Self::start_session_guard`], gdy sesję dziennika przejęło już okno migracji.
+    pub fn start_held_session(&mut self, held: Option<HeldSession>) {
+        match held {
+            None => self.start_session_guard(),
+            Some(held) => self.session_started(
+                held.marker,
+                held.previous_left_open,
+                BackupManager::backup_after_unclean_shutdown,
+            ),
+        }
+    }
+
     /// Jak [`Self::start_session_guard`], z kontrolą bazy podaną z zewnątrz. Kontrola liczy
     /// się jako kopia w toku (`in_flight`), więc przywracanie i kolejne kopie na nią czekają
     /// (H-06).
@@ -95,17 +108,11 @@ impl SpLogApp {
         F: FnOnce(&Path, &Path) -> Result<PathBuf, BackupError> + Send + 'static,
     {
         let db_path = self.paths.active_db_path.clone();
-        let left_open = match SessionMarker::acquire(&db_path) {
+        match SessionMarker::acquire(&db_path) {
             Ok(SessionStart::Acquired {
                 marker,
                 previous_left_open,
-            }) => {
-                self.runtime.backup.session_marker = Some(marker);
-                if let Some(dir) = db_path.parent() {
-                    self.watch_interrupted_imports(dir);
-                }
-                previous_left_open
-            }
+            }) => self.session_started(marker, previous_left_open, check),
             // F-09: druga instancja na tym samym dzienniku to nie awaria — bez kontroli „po
             // awarii” i bez ruszania znacznika działającej instancji.
             Ok(SessionStart::HeldByAnotherInstance) => {
@@ -117,13 +124,21 @@ impl SpLogApp {
                     ToastSeverity::Warning,
                     Msg::new(key::BACKUP_SESSION_OTHER_INSTANCE).arg("path", db_path.display()),
                 );
-                return;
             }
-            Err(e) => {
-                log::warn!("session marker for {}: {e}", db_path.display());
-                return;
-            }
-        };
+            Err(e) => log::warn!("session marker for {}: {e}", db_path.display()),
+        }
+    }
+
+    /// Znacznik sesji należy do programu; po awarii poprzedniej sesji baza jest sprawdzana w tle.
+    fn session_started<F>(&mut self, marker: SessionMarker, left_open: bool, check: F)
+    where
+        F: FnOnce(&Path, &Path) -> Result<PathBuf, BackupError> + Send + 'static,
+    {
+        let db_path = self.paths.active_db_path.clone();
+        self.runtime.backup.session_marker = Some(marker);
+        if let Some(dir) = db_path.parent() {
+            self.watch_interrupted_imports(dir);
+        }
         if !left_open || !db_path.exists() {
             return;
         }

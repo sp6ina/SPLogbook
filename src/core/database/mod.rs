@@ -17,6 +17,7 @@
 //! - `upload_queue`: jedna kolejka wysyłki dla wszystkich serwisów (`4B`)
 //! - `upload_selection`: dziennikowo ograniczony wybór i zapis statusu uploadu (F-20)
 
+use migration_watch::{MigrationStage, MigrationWatch};
 use rusqlite::{Connection, Result};
 use std::path::Path;
 
@@ -32,6 +33,7 @@ pub mod log_index_sql;
 pub mod log_repair;
 mod migration_12;
 pub use migration_12::{DROPPED_INDEXES, agg_group_by_sql};
+pub mod migration_watch;
 pub mod migrations;
 pub mod qsl;
 pub mod qso_store;
@@ -175,16 +177,21 @@ impl LogDatabase {
     /// Gdy baza zawiera QSO i ma zaległe migracje, najpierw powstaje zweryfikowana kopia
     /// przedmigracyjna (`backups/pre-migration/`); jej niepowodzenie zwraca błąd bez migracji.
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with_policy(db_path.as_ref(), PreMigrationBackup::Required)
+        Self::open_with_policy(db_path.as_ref(), PreMigrationBackup::Required, None)
     }
 
     /// Otwiera plik stagingowy przywracanej kopii (`BackupManager::restore_database`) bez kopii
     /// przedmigracyjnej — źródłowy plik kopii zapasowej pozostaje nienaruszony.
     pub(crate) fn open_staged_restore(db_path: &Path) -> Result<Self> {
-        Self::open_with_policy(db_path, PreMigrationBackup::SkipForStagedRestore)
+        Self::open_with_policy(db_path, PreMigrationBackup::SkipForStagedRestore, None)
     }
 
-    fn open_with_policy(db_path: &Path, policy: PreMigrationBackup) -> Result<Self> {
+    fn open_with_policy(
+        db_path: &Path,
+        policy: PreMigrationBackup,
+        watch: Option<&MigrationWatch>,
+    ) -> Result<Self> {
+        migration_watch::enter(watch, MigrationStage::Checking)?;
         ensure_parent_dir(db_path).map_err(|e| {
             rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
@@ -201,6 +208,9 @@ impl LogDatabase {
         // Ten sam warunek na zwykłym połączeniu (np. gdy plik wymagał odtworzenia WAL i odczyt
         // tylko do odczytu był niemożliwy) — nadal przed przełączeniem WAL i migracjami.
         Self::reject_newer_schema(&conn)?;
+        if let Some(watch) = watch {
+            watch.attach(&conn);
+        }
 
         // O14: migracja (kopia przedmigracyjna, WAL wypełnienia, FTS) potrzebuje miejsca na dysku;
         // przy braku miejsca nic się nie zaczyna.
@@ -208,7 +218,7 @@ impl LogDatabase {
 
         // Kopia przedmigracyjna przed jakąkolwiek zmianą pliku (także przed przełączeniem WAL).
         if policy == PreMigrationBackup::Required {
-            Self::backup_before_pending_migrations(&conn, db_path)?;
+            Self::backup_before_pending_migrations(&conn, db_path, watch)?;
         }
 
         // Włącz tryb WAL (Write-Ahead Logging) dla najwyższej współbieżności i wydajności
@@ -216,7 +226,7 @@ impl LogDatabase {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
 
         let mut db = Self::from_conn(conn);
-        db.init_schema()?;
+        db.init_schema_watched(watch)?;
         Ok(db)
     }
 

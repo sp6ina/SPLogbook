@@ -8,6 +8,7 @@ use splogbook::core::i18n::{Msg, key, tr};
 use splogbook::core::scp::ScpEngine;
 use splogbook::core::station::AppConfig;
 use splogbook::gui::app::SpLogApp;
+use splogbook::gui::startup_window::StartupWindow;
 use std::sync::{Arc, Mutex};
 
 /// Domyślny filtr logu (gdy brak `RUST_LOG`). `zbus`/`tracing` (adapter AccessKit na Linuksie,
@@ -430,7 +431,14 @@ fn main() -> Result<(), eframe::Error> {
     // Okna błędów przy starcie mówią językiem zapisanym w konfiguracji.
     let startup_lang = AppConfig::peek_language(&config_file_path);
 
-    let log_db = match LogDatabase::open(&log_db_path) {
+    // `3.2`: baza, która czeka na migrację, przechodzi ją w oknie programu z podglądem. Każda
+    // inna otwiera się tu, jak dotąd.
+    let pending_migration = LogDatabase::pending_migration(&log_db_path);
+    let opened = pending_migration
+        .is_none()
+        .then(|| LogDatabase::open(&log_db_path))
+        .transpose();
+    let log_db = match opened {
         Ok(db) => db,
         Err(e) => {
             let err_msg = Msg::new(key::STARTUP_DB_ERROR_BODY)
@@ -447,8 +455,9 @@ fn main() -> Result<(), eframe::Error> {
             if !matches!(should_continue, rfd::MessageDialogResult::Yes) {
                 std::process::exit(1);
             }
-            LogDatabase::open_in_memory()
-                .expect("Nie udało się utworzyć nawet tymczasowej bazy danych w pamięci")
+            let memory = LogDatabase::open_in_memory()
+                .expect("Nie udało się utworzyć nawet tymczasowej bazy danych w pamięci");
+            Some(memory)
         }
     };
 
@@ -506,7 +515,6 @@ fn main() -> Result<(), eframe::Error> {
         }
     };
 
-    let log_db_arc = Arc::new(Mutex::new(log_db));
     let prefix_matcher_arc = Arc::new(prefix_matcher);
     let scp_arc = Arc::new(Mutex::new(scp));
 
@@ -548,18 +556,30 @@ fn main() -> Result<(), eframe::Error> {
         "SPLogbook",
         options,
         Box::new(move |cc| {
-            let mut app = SpLogApp::new(
-                cc,
-                log_db_arc,
-                prefix_matcher_arc,
-                scp_arc,
-                app_config,
-                config_file_path,
-                log_db_path,
-                config_auto_save_disabled,
-            );
-            app.load_crash_reports(gui_crash_dir);
-            Ok(Box::new(app))
+            let (window_config, window_path) = (app_config.clone(), log_db_path.clone());
+            let build = move |ctx: &eframe::egui::Context, db, session| {
+                let mut app = SpLogApp::new(
+                    ctx,
+                    Arc::new(Mutex::new(db)),
+                    prefix_matcher_arc,
+                    scp_arc,
+                    app_config,
+                    config_file_path,
+                    log_db_path,
+                    config_auto_save_disabled,
+                    session,
+                );
+                app.load_crash_reports(gui_crash_dir);
+                app
+            };
+            let ctx = &cc.egui_ctx;
+            if let Some(db) = log_db {
+                return Ok(Box::new(build(ctx, db, None)));
+            }
+            let pending = pending_migration.ok_or("the log database is not open")?;
+            let build = Box::new(build);
+            let window = StartupWindow::new(ctx, window_path, pending, &window_config, build);
+            Ok(Box::new(window))
         }),
     );
     // Czyste zamknięcie (także gdy okno nie wystartowało): znacznik sesji usunięty.
