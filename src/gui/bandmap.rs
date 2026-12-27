@@ -791,13 +791,13 @@ fn render_pane(
         if response.clicked()
             && let Some(pos) = response.interact_pointer_pos()
         {
-            let fraction = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
+            let fraction = fraction_of(pos.x - rect.min.x, rect.width()).clamp(0.0, 1.0);
             actions.push(BandmapAction::Tune(
                 min_freq + (fraction * freq_span) as u64,
             ));
         }
         if pane.zoom > 1 && (response.dragged() || response.drag_stopped()) {
-            let shift = -(response.drag_delta().x / rect.width()) * freq_span;
+            let shift = -fraction_of(response.drag_delta().x, rect.width()) * freq_span;
             let center = (min_freq + (max_freq - min_freq) / 2) as f64 + f64::from(shift);
             actions.push(BandmapAction::Pan(
                 pane.id,
@@ -1126,9 +1126,22 @@ fn render_pane(
     });
 }
 
+/// Część szerokości; płótno bez szerokości (kafelek zwężony do zera) daje `0`, nie `NaN`.
+fn fraction_of(x: f32, width: f32) -> f32 {
+    if width > 0.0 { x / width } else { 0.0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v160_5b_a_canvas_without_width_gives_a_number() {
+        assert_eq!(fraction_of(5.0, 10.0), 0.5);
+        for x in [0.0, 5.0, -5.0] {
+            assert_eq!(fraction_of(x, 0.0), 0.0, "{x}");
+        }
+    }
 
     fn spot(call: &str, khz: f64, at: i64) -> DxSpot {
         DxSpot {

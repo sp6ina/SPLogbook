@@ -1137,9 +1137,10 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   refuses a new `PTT ON`; no RX state is assumed. The "TX state" window now sends `PTT OFF` and reads
   the state, and when the radio does not answer, the operator can confirm receive. The confirmation is
   needed after every transmission started from the program (V160-L27).
-* **V150-L2 (P2) — the schema migration 11 → 12 runs before the main window opens.** On a log
-  of about 500 000 QSOs the first start after upgrading takes about 30 seconds with no window or
-  progress indicator; later starts are not affected. A migration progress window is planned.
+* **V150-L2 (P2) — the schema migration 11 → 12 runs before the main window opens. Resolved in the
+  `1.6.0` line (gate 5B).** On a log of about 500 000 QSOs the first start after upgrading took about 30
+  seconds with no window. Now a window explains the change, starts only after "Update" and shows the
+  current step, the place of the copy and the elapsed time (V160-L36).
 * **V150-L3 (P3) — `PTT OFF` had no priority inside `RigHub`. Resolved in the `1.6.0` line (gate 5A).**
   `PTT OFF` no longer waits for the hub or for the command queue of the radio. It interrupts a running
   `poll()`, waiting for an answer and reconnecting, but never a frame that is being written, and it
@@ -1152,12 +1153,12 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   draw client-side decorations (CSD) under GNOME on Wayland.
 * **V150-L6 (P3) — FlexRadio without an active slice. Resolved in the `1.6.0` line (gate 1A).** The
   backend reported a placeholder 14.000 MHz, which could reach a QSO on 20 m. Now it reports no frequency.
-* **V150-L7 (P3) — a configured radio that returns no readings.** The VFO falls back to its
-  start value every frame, so a frequency taken from a clicked spot or WSJT-X is lost and the
-  QSO is saved without it.
-* **V150-L8 (P3) — QSOs saved before `1.5.0` with the invented `14.025 MHz`** are not
-  corrected automatically; a review tool that changes them only after the operator's
-  confirmation is planned.
+* **V150-L7 (P3) — a configured radio that returns no readings. Resolved in the `1.6.0` line (gate 1A).**
+  The VFO fell back to its start value every frame, so a frequency taken from a clicked spot or WSJT-X
+  was lost and the QSO was saved without it. Now that frequency stays until the first real reading.
+* **V150-L8 (P3) — QSOs saved before `1.5.0` with the invented `14.025 MHz`. Resolved in the `1.6.0` line
+  (gate 5B).** "Log check" in the Log menu finds them and clears the frequency only in the QSOs that the
+  operator ticks. They are never corrected by themselves (V160-L33).
 
 ## 16. `1.6.0` development line — confirmations, spot marks and contests (2026-12-24)
 
@@ -1168,8 +1169,8 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   that are already in the log are **not** changed: no start, read, import or edit of another field
   rewrites them, so they still do not count as confirmed. Workaround: open the QSO and set the
   field to `Y`, or export the journal to ADIF (the export writes `Y`) and import the file into a
-  new journal. A review tool that changes such records only after the operator's confirmation is
-  planned together with V150-L8.
+  new journal. **Resolved in the `1.6.0` line (gate 5B):** "Log check" lists these QSOs, says how many award
+  items they add and stores `Y` in the ticked ones.
 * `DXCC = 0` (ADIF: no entity, for example a `/MM` station) no longer counts as a worked entity in
   the DXCC counters, the DXCC Challenge, 5BDXCC and Marathon views or the "new entity" marks. The
   value stays in the record.
@@ -1291,8 +1292,9 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   the report `+0` in both directions (or the received SNR, when there was one), and with the moment of
   receipt as the start time; the end time, the operator and the station callsign from JS8Call are
   missing. New QSOs are stored correctly. Records that are already in the log are **not** changed: the
-  program cannot tell an invented `+0` from a real one. Workaround: JS8Call keeps its own log
-  (`js8call_log.adi`) with the right values; correct the QSOs by hand or compare the two files.
+  program cannot tell an invented `+0` from a real one. "Log check" lists the JS8 QSOs with `+0` both ways,
+  but proposes no value. JS8Call keeps its own log (`js8call_log.adi`) with the right values; correct the
+  QSOs by hand or compare the two files.
 * **V160-L19 (P3) — limits of the WSJT-X / JTDX window.** WSJT-X does not confirm a command: "accepted" is
   read from its next status, and "no reaction" may mean Accept UDP requests is off. A reply goes only to
   a decode of the last two periods. The list of stations to call is empty after a restart. In Fox mode
@@ -1346,6 +1348,31 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   accepts `READY` or `RECEIVE` only when the radio sent it after answering that command. When the radio
   reports nothing, also after refusing `PTT ON`, `PTT OFF` is sent, but the state is "TX unknown" until the
   radio reports receive or the operator confirms it. The order of the messages was not checked on a real radio.
+  The state `NOT_READY` (the radio says that it cannot transmit now) is not taken for receive either: the
+  state then stays "TX unknown" until the operator confirms receive.
+* **V160-L33 (P3) — limits of "Log check".** The program cannot tell an invented `14.025 MHz` from a real CW
+  contact on that frequency, so it only shows such QSOs. An unknown value is cleared or left empty, never
+  guessed. A QSO changed since the preview is skipped. A repair larger than the change history can be
+  undone only until the program closes, and later from the copy of the database made before it. A repair
+  sends nothing: a QSO that a service already has is marked "changed after sending", and a QSO that a
+  service refused does not return to the queue by itself.
+* **V160-L34 (P3) — "Safe for spreadsheets" does not protect every program.** The apostrophe at the start of a
+  text is understood by the common spreadsheets, but some programs show it as a character or drop it when
+  the file is saved again. Other programs that read the CSV file get the apostrophe too: switch the option
+  off for them.
+* **V160-L35 (P2) — the network login of Kenwood radios was checked only with simulated radios.** The login
+  follows the published command reference of the TS-890S and TS-990S. The protocol sends the account and the
+  password without encryption, so use it only in your own network or through a VPN.
+* **V160-L36 (P3) — limits of the migration window.** It appears only for a log with QSOs that needs a new
+  form; an empty log is rebuilt without it. There is no percentage for the steps of the migration, because
+  the program does not know it; a bar is shown only while the database is copied. A step cannot be paused:
+  closing the window rolls it back, and the next start continues from it. The window was checked without a
+  real screen.
+* **V160-L37 (P3) — QSOs from before `1.6.0` without an own callsign.** The program does not fill them in by
+  itself at the start. They get the callsign of their logbook when that callsign changes or the logbook is
+  deleted, or in "Log check" when the operator ticks them. For a logbook without a callsign they stay empty.
+* **V160-L38 (P3) — a second running program on Windows.** The detection of another SPLogbook with the same log
+  was corrected for the file locks of Windows, but checked only on Linux.
 
 ## Transmit policy and current limitations (`1.4.0`)
 

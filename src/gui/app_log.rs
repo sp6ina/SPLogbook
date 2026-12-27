@@ -143,7 +143,7 @@ impl SpLogApp {
     pub fn startup_status(&self) -> StartupStatus {
         let loading = self.log.index.is_none()
             || self.log.pending_steps & (steps::INDEX | steps::SCP) != 0
-            || self.log.result.is_none();
+            || (self.log.result.is_none() && self.log.view_error.is_none());
         if loading {
             StartupStatus::LoadingLog
         } else if self.log.pending_steps & steps::AWARDS != 0 {
@@ -281,8 +281,15 @@ impl SpLogApp {
             return;
         }
         match result.result {
-            Ok(found) => self.log.result = Some(found),
-            Err(e) => log::warn!("log view query failed: {e}"),
+            Ok(found) => {
+                self.log.result = Some(found);
+                self.log.view_error = None;
+            }
+            Err(e) => {
+                log::warn!("log view query failed: {e}");
+                self.log.result = None;
+                self.log.view_error = Some(e.to_string());
+            }
         }
         self.log.result_key.clone_from(&self.log.submitted);
     }

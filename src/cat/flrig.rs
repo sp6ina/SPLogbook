@@ -720,7 +720,7 @@ impl FlrigClient {
             {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => {
-                    if attempt == 0 {
+                    if attempt + 1 < attempts {
                         continue;
                     }
                     return Err(RigError::Connect {
@@ -754,7 +754,7 @@ impl FlrigClient {
                     });
                 }
                 Err(e) => {
-                    if attempt == 0 && matches!(e, RigError::Connect { .. }) {
+                    if attempt + 1 < attempts && matches!(e, RigError::Connect { .. }) {
                         continue;
                     }
                     return Err(e);
@@ -764,7 +764,7 @@ impl FlrigClient {
 
         Err(RigError::Connect {
             endpoint,
-            detail: "failed after retries".to_string(),
+            detail: "no request was sent to FLRig".to_string(),
         })
     }
 
@@ -1394,6 +1394,29 @@ mod tests {
         };
 
         (method, body)
+    }
+
+    /// `R3-LOW-09`: PTT ON ma jedną próbę, więc zerwane łącze podaje swoją przyczynę, a FLRig
+    /// dostaje dokładnie jedno polecenie.
+    #[tokio::test]
+    async fn v160_5b_a_single_attempt_reports_its_own_error() {
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = count.clone();
+        let (port, server) = run_mock_flrig_server(move |listener| async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                read_xmlrpc_request(&mut stream).await;
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        })
+        .await;
+        let client = FlrigClient::new("127.0.0.1", port);
+        let error = client.set_ptt_typed(true).await.unwrap_err();
+        server.abort();
+        assert!(matches!(error, RigError::Connect { .. }), "{error:?}");
+        let text = format!("{error:?}");
+        assert!(!text.contains("retries"), "{text}");
+        assert!(!text.contains("no request was sent"), "{text}");
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     // ==========================================

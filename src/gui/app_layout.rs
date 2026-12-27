@@ -693,11 +693,13 @@ impl SpLogApp {
         let terminal = &self.gui.dialogs.cw_terminal_dialog;
         if terminal.is_open || terminal.standalone_confirm_open {
             let macros = self.cw.macros.clone();
+            let modal_open = self.is_modal_context_open(ctx);
             let actions = self.gui.dialogs.cw_terminal_dialog.render(
                 ctx,
                 &mut self.config.cw.keyer,
                 &macros,
                 self.gui.appearance.language,
+                modal_open,
             );
             self.apply_cw_terminal_actions(actions);
         }

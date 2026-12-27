@@ -65,7 +65,10 @@ fn vertical_notches(event: &egui::Event) -> Option<f32> {
             delta,
             modifiers,
             ..
-        } if delta.y != 0.0 && !(modifiers.ctrl || modifiers.command || modifiers.shift) => {
+        } if delta.y.is_finite()
+            && delta.y != 0.0
+            && !(modifiers.ctrl || modifiers.command || modifiers.shift) =>
+        {
             Some(match unit {
                 egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => delta.y,
                 egui::MouseWheelUnit::Point => delta.y / POINTS_PER_STEP,
@@ -134,7 +137,8 @@ fn take_scroll(ui: &egui::Ui, gesture: &Gesture) -> f32 {
         if !gesture.sideways {
             i.smooth_scroll_delta.x = 0.0;
         }
-        std::mem::take(&mut i.smooth_scroll_delta.y)
+        let delta = std::mem::take(&mut i.smooth_scroll_delta.y);
+        if delta.is_finite() { delta } else { 0.0 }
     })
 }
 
@@ -292,6 +296,28 @@ mod tests {
 
     const OVER_KNOB: egui::Pos2 = pos2(45.0, 45.0);
     const OFF_KNOB: egui::Pos2 = pos2(100.0, 150.0);
+
+    /// `R3-LOW-09`: uszkodzony ruch (`NaN`) nie zjada prawdziwego ząbka z tej samej klatki i nie
+    /// dostaje się do zoomu mapy.
+    #[test]
+    fn v160_5b_a_broken_delta_does_not_spoil_the_next_one() {
+        let events = [f32::NAN, 1.0, f32::INFINITY].map(|y| wheel(MouseWheelUnit::Line, y));
+        let sum: f32 = events.iter().filter_map(vertical_notches).sum();
+        assert_eq!(sum, 1.0);
+        assert_eq!(
+            vertical_notches(&wheel(MouseWheelUnit::Point, f32::NAN)),
+            None
+        );
+
+        // Sama biblioteka przepuszcza `NaN` do płynnego przewijania.
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.input_mut(|i| i.smooth_scroll_delta.y = f32::NAN);
+            assert_eq!(take_scroll(ui, &Gesture::default()), 0.0);
+            assert_eq!(ui.input(|i| i.smooth_scroll_delta.y), 0.0);
+        });
+        output.textures_delta.clear();
+    }
 
     /// Jeden ząbek = jeden krok, choć egui rozkłada go na wiele klatek, a kafelek stoi w
     /// miejscu we wszystkich tych klatkach.

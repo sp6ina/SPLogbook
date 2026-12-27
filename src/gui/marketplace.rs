@@ -69,8 +69,10 @@ pub fn render_marketplace(app: &mut SpLogApp, ctx: &egui::Context) {
         }
     }
 
-    // Pierwsze otwarcie: pobierz katalog, jeśli jeszcze go nie ma.
-    if app.marketplace.catalog.is_empty() && !app.marketplace.loading {
+    // Pierwsze otwarcie: pobierz katalog, jeśli jeszcze go nie ma. Po błędzie ponawia tylko
+    // „Odśwież”, inaczej pobieranie startowałoby co klatkę.
+    let state = &app.marketplace;
+    if state.catalog.is_empty() && !state.loading && state.error.is_none() {
         start_fetch(app);
     }
 

@@ -85,6 +85,7 @@ impl CwTerminalDialog {
         settings: &mut CwKeyerSettings,
         macros: &[String],
         lang: Language,
+        modal_open: bool,
     ) -> Vec<CwTerminalAction> {
         let mut actions = Vec::new();
         if !self.is_open {
@@ -379,6 +380,7 @@ impl CwTerminalDialog {
                 );
                 if response.lost_focus()
                     && ctx.input(|i| i.key_pressed(egui::Key::Enter))
+                    && !modal_open
                     && !self.input_text.trim().is_empty()
                 {
                     let text = format!("{} ", self.input_text.trim().to_uppercase());
@@ -497,7 +499,7 @@ mod tests {
         dialog.is_open = false;
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let actions = dialog.render(ui.ctx(), &mut settings, &[], Language::En);
+            let actions = dialog.render(ui.ctx(), &mut settings, &[], Language::En, false);
             assert_eq!(actions, []);
         });
         output.textures_delta.clear();

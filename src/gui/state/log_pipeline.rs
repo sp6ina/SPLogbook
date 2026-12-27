@@ -84,6 +84,9 @@ pub struct LogPipeline {
     /// Budowa `LogIndex` zawiodła (`10B.1b`, `B-12`): komunikat i „Ponów” zamiast wiecznego
     /// spinnera; czyszczone przy kolejnym zleceniu ładowania.
     pub index_error: Option<String>,
+    /// Zapytanie widoku zawiodło (`F-LOW-13`). Wynik jest wtedy pusty: wiersze poprzedniego
+    /// filtra wyglądałyby na wiersze bieżącego.
+    pub view_error: Option<String>,
 }
 
 impl Default for LogPipeline {
@@ -113,6 +116,7 @@ impl Default for LogPipeline {
             rows_per_screen: 0,
             halted: false,
             index_error: None,
+            view_error: None,
         }
     }
 }

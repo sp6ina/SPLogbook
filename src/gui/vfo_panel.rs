@@ -480,6 +480,9 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
 
             // GHz (widoczne przy >= 1 GHz, np. 1 296.200.000 lub 10 368.100.000)
+            if let Some(d_100g) = digits.ghz_100 {
+                render_tuning_digit(ui, d_100g, 100_000_000_000, false, "100 GHz", app);
+            }
             if let Some(d_10g) = digits.ghz_10 {
                 render_tuning_digit(ui, d_10g, 10_000_000_000, false, "10 GHz", app);
             }
@@ -551,7 +554,10 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 ui.ctx()
                     .data_mut(|d| d.insert_temp(edit_id, freq_khz_str.clone()));
             }
-            if resp_txt.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            if resp_txt.lost_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                && !app.is_modal_context_open(ui.ctx())
+            {
                 if let Some(new_hz) = parse_vfo_khz(&freq_khz_str) {
                     app.set_vfo_frequency(new_hz);
                 }
@@ -726,6 +732,7 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct VfoDisplayDigits {
+    pub ghz_100: Option<u64>,
     pub ghz_10: Option<u64>,
     pub ghz_1: Option<u64>,
     pub mhz_100: u64,
@@ -746,6 +753,9 @@ impl VfoDisplayDigits {
     fn format_display(&self) -> String {
         use std::fmt::Write as _;
         let mut out = String::new();
+        if let Some(d100g) = self.ghz_100 {
+            let _ = write!(out, "{d100g}");
+        }
         if let Some(d10g) = self.ghz_10 {
             let _ = write!(out, "{d10g}");
         }
@@ -770,9 +780,12 @@ impl VfoDisplayDigits {
 }
 
 pub(crate) fn decompose_vfo_digits(frequency_hz: u64) -> VfoDisplayDigits {
+    let ghz_100 =
+        (frequency_hz >= 100_000_000_000).then_some((frequency_hz / 100_000_000_000) % 10);
     let ghz_10 = (frequency_hz >= 10_000_000_000).then_some((frequency_hz / 10_000_000_000) % 10);
     let ghz_1 = (frequency_hz >= 1_000_000_000).then_some((frequency_hz / 1_000_000_000) % 10);
     VfoDisplayDigits {
+        ghz_100,
         ghz_10,
         ghz_1,
         mhz_100: (frequency_hz / 100_000_000) % 10,
@@ -826,5 +839,12 @@ mod tests {
         assert_eq!(band_3cm.ghz_1, Some(0));
         assert!(!band_3cm.dim_100m);
         assert_eq!(band_3cm.format_display(), "10 368.100.000");
+        assert_eq!(band_3cm.ghz_100, None);
+
+        // `R3-LOW-09`: do granicy 300 GHz widać każdą cyfrę.
+        let band_1mm = decompose_vfo_digits(241_000_000_000);
+        assert_eq!(band_1mm.format_display(), "241 000.000.000");
+        let limit = decompose_vfo_digits(300_000_000_000);
+        assert_eq!(limit.format_display(), "300 000.000.000");
     }
 }

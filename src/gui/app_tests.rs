@@ -8934,6 +8934,7 @@ fn s17g_h13_focus_context_ids_are_pinned_to_real_widgets() {
                 &mut a.config.cw.keyer,
                 &macros,
                 lang,
+                false,
             );
         }),
         ("logbook_table", C::LogTable, |a, ui| {
@@ -11741,11 +11742,11 @@ fn v150_a11y_cw_terminal_is_named_and_tabbable() {
         let mut settings = a.config.cw.keyer.clone();
         let macros = a.cw.macros.clone();
         let lang = a.gui.appearance.language;
-        let _ = a
-            .gui
-            .dialogs
-            .cw_terminal_dialog
-            .render(ui.ctx(), &mut settings, &macros, lang);
+        let _ =
+            a.gui
+                .dialogs
+                .cw_terminal_dialog
+                .render(ui.ctx(), &mut settings, &macros, lang, false);
         a.config.cw.keyer = settings;
     };
     for lang in [Language::Pl, Language::En] {
@@ -11826,11 +11827,11 @@ fn v150_a11y_cw_standalone_warning_is_assertive() {
         let mut settings = a.config.cw.keyer.clone();
         let macros = a.cw.macros.clone();
         let lang = a.gui.appearance.language;
-        let _ = a
-            .gui
-            .dialogs
-            .cw_terminal_dialog
-            .render(ui.ctx(), &mut settings, &macros, lang);
+        let _ =
+            a.gui
+                .dialogs
+                .cw_terminal_dialog
+                .render(ui.ctx(), &mut settings, &macros, lang, false);
         a.config.cw.keyer = settings;
     };
     let tree = v150_settle(&egui::Context::default(), &mut app, cw);
@@ -15137,6 +15138,8 @@ mod profiles;
 mod psk_send;
 #[path = "app_shortcuts_tests.rs"]
 mod shortcut_settings;
+#[path = "app_small_faults_tests.rs"]
+mod small_faults;
 #[path = "app_solar_tests.rs"]
 mod solar;
 #[path = "app_spot_alert_window_tests.rs"]

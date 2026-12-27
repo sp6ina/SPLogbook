@@ -441,7 +441,14 @@ impl SpLogApp {
 
     pub fn step_vfo(&mut self, step_hz: i64) {
         let current = self.cat.rig_state.frequency_hz.min(MAX_VFO_HZ);
-        let next = current.saturating_add_signed(step_hz).max(100_000);
+        // Strojenie w dół staje na 100 kHz. Niższą częstotliwość (radio, pole kHz) krok nadal
+        // zmienia o tyle, ile wskazuje cyfra, zamiast podnosić ją do 100 kHz (`R3-LOW-09`).
+        let floor = if current < STEP_FLOOR_HZ {
+            MIN_VFO_HZ
+        } else {
+            STEP_FLOOR_HZ
+        };
+        let next = current.saturating_add_signed(step_hz).max(floor);
         self.set_vfo_frequency(next);
     }
 
@@ -689,6 +696,12 @@ fn rigctld_auto_start_rig(
 
 /// Najwyższa częstotliwość VFO przyjmowana z interfejsu: 300 GHz (`10B.1g`, `F-MED-09`).
 pub(crate) const MAX_VFO_HZ: u64 = 300_000_000_000;
+
+/// Najniższa częstotliwość VFO, ta sama co w polu kHz.
+const MIN_VFO_HZ: u64 = 1_000;
+
+/// Dolna granica strojenia krokami z wyższych częstotliwości.
+const STEP_FLOOR_HZ: u64 = 100_000;
 
 /// Produkcyjny kanał nadawczy GUI → `TxArbiter` (F-17).
 ///

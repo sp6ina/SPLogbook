@@ -338,6 +338,23 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 - "Fields" in the entry form chooses which reference fields are shown. All are shown by default, and
   a hidden field appears while it has a value, for example from a spot.
 - Plugins can read and set `my_wwff_ref`.
+- **Own callsign, operator and locator in every QSO.** New QSOs from the form, contests, digital programs and
+  the REST API store them. LoTW, eQSL and the other services get the callsign the QSO was made with.
+- Logbook window: a logbook can be edited (name, callsign, operator, locator, PGA, description). Deleting one
+  first shows how many QSOs it holds and how many wait for upload, and asks which logbook takes them.
+- **"Log check" in the Log menu** finds faults in old QSOs: 14.025 MHz written by older versions, a frequency
+  outside the band, confirmations stored as `V` or `y`, missing own data, a wrong date, JS8 with `+0` both
+  ways. It shows every value now and after the repair and changes only the ticked QSOs. The database is copied
+  first, and the whole repair can be undone with one command, also after a restart.
+- Kenwood TS-890S and TS-990S over the network: "KNS account" and "KNS password" in the CAT settings. The
+  password is kept only in the system password store. The window tells apart no connection, a login that the
+  radio needs and a refused login.
+- **Update of the log database in a window.** After installing a version that stores the log in a new form,
+  the program explains the change, starts after "Update" and shows the current step, the copy and the time.
+  Until now it could work for half a minute without any window.
+- Station profile: the own WWFF area, next to SOTA and POTA.
+- CSV export: columns for the WWFF areas, the own callsign and the operator, and "Safe for spreadsheets" (on
+  by default), which stops a spreadsheet from running a text as a formula.
 
 ### Changed
 
@@ -406,6 +423,15 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   program connects to it. The plugin function `sota_lookup` still exists and answers with this
   reason; the program sends no request, also with old settings. References typed by hand, imported
   or exported are not affected.
+- Changing the callsign of the station or of a logbook concerns new QSOs only. Older QSOs without an own
+  callsign first get the former callsign of their logbook.
+- The LAN secret of Multi-OP and the QRZ.com and Club Log keys are hidden, with a "Show" button.
+- Buttons and messages no longer use characters that some systems cannot draw, and buttons with only an icon
+  have names for screen readers.
+- Cabrillo: a contest name is checked before it is trimmed, and a single operator with two or unlimited
+  transmitters is refused.
+- QSL cards: a wrong or incomplete date in the filter is shown as an error. Cards are prepared in the
+  background and the PDF file is replaced only when it is complete.
 
 ### Fixed
 
@@ -514,6 +540,27 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 - Wiping the callsign in the contest window also clears the country and the data of the station.
 - The spot list lost the mark of a row from the `sh/dx` history of the node, so such a row looked like a
   live report. Now it keeps the mark until somebody reports the station again.
+- An upload result reaches its QSO also when the logbook was deleted or the program closed in the meantime,
+  so the QSO is not sent twice. A corrected QSO goes to the upload queue at once.
+- CAT settings: "Save" and "Close" are always visible, also on a small screen and without Hamlib. Removing the
+  last radio closed the program, and the choice of a radio could point at a removed one.
+- A Kenwood radio that closed the network connection stayed "Ready".
+- LAN Sync: QSOs sent after a break keep their additional fields, only the missing QSOs are read, and the
+  other station learns at once that this one has stopped.
+- REST API: an ADIF export in pages keeps the additional fields, and `offset` works with a filter.
+- REST API: every `Origin` header must be allowed, and the word `Bearer` may be written in any case.
+- Updater: a lock left by a crashed update is removed safely, the checksum is counted without loading the
+  file into memory, and when a file cannot be restored the backup folder stays and its place is shown.
+- Mini HUD: the cursor is in the callsign field at every entry, not only at the first one.
+- A recording of a QSO is kept when the program refuses the QSO, and goes to the corrected one.
+- A recording that cannot be played gives a message, and so does a log list that cannot be read, with "Try
+  again".
+- Contest window: the frame of a duplicate no longer surrounds the other fields.
+- The list of plugins is not downloaded again and again after an error.
+- `Enter` in the VFO and CW terminal fields does nothing behind an open question window.
+- VFO: a step down from a frequency below 100 kHz no longer raises it to 100 kHz, and the display shows all
+  digits up to 300 GHz.
+- Wake-on-LAN works with an IPv6 address.
 
 ---
 

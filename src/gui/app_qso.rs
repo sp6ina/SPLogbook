@@ -114,6 +114,22 @@ impl SpLogApp {
     }
 
     pub fn save_qso(&mut self) {
+        use crate::media::audio_recorder::AudioRecorder;
+        self.save_qso_recorded(|path| {
+            AudioRecorder::is_recording().then(|| AudioRecorder::stop_and_save(path))
+        });
+    }
+
+    /// `finish_recording` kończy trwające nagranie i zapisuje je pod podaną ścieżką; `None` — nic
+    /// nie jest nagrywane.
+    pub(crate) fn save_qso_recorded(
+        &mut self,
+        finish_recording: impl FnOnce(
+            &std::path::Path,
+        ) -> Option<
+            Result<std::path::PathBuf, crate::media::audio_recorder::AudioRecorderError>,
+        >,
+    ) {
         if self.entry.callsign.trim().is_empty() {
             let msg = Msg::new(key::QSO_ISSUE_EMPTY_CALLSIGN).text(self.gui.appearance.language);
             self.gui
@@ -159,20 +175,23 @@ impl SpLogApp {
 
         // Sprawdzenie czy nagrywano audio łączności (Audio Memo) — zapis obok aktywnej bazy
         // danych. Nagranie dotyczy bieżącej łączności, więc przy zaległym QSO trwa dalej.
-        if stamp.is_none() && crate::media::audio_recorder::AudioRecorder::is_recording() {
+        // Odrzucony zapis zostawia je w formularzu dla następnej próby.
+        if stamp.is_none() {
             let rec_dir = self.recordings_dir();
             let clean_call = self.entry.callsign.trim().to_uppercase().replace('/', "_");
             let filename = format!("QSO_{clean_call}_{date_str}_{time_str}.wav");
-            let path = rec_dir.join(filename);
-            match crate::media::audio_recorder::AudioRecorder::stop_and_save(&path) {
-                Ok(saved) => qso.audio_file = Some(saved.to_string_lossy().to_string()),
-                Err(e) => {
+            match finish_recording(&rec_dir.join(filename)) {
+                Some(Ok(saved)) => self.entry.lookup.unsaved_audio = Some(saved),
+                Some(Err(e)) => {
                     log::warn!("QSO audio was not saved: {e}");
                     self.gui
                         .chrome
                         .push_status_toast(crate::gui::state::ToastSeverity::Error, e.to_string());
                 }
+                None => {}
             }
+            let audio = self.entry.lookup.unsaved_audio.as_ref();
+            qso.audio_file = audio.map(|path| path.to_string_lossy().to_string());
         }
 
         // W trakcie sesji zawodów także QSO z głównego formularza należą do zawodów.

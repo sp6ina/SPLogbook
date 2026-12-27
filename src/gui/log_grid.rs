@@ -208,8 +208,15 @@ fn copy_active_cell(app: &mut SpLogApp, ctx: &egui::Context) {
 
 fn play_active_row(app: &mut SpLogApp) {
     if let Some(path) = active_row(app).and_then(|row| row.audio_file.clone()) {
-        let _ =
-            crate::media::audio_recorder::AudioRecorder::play_audio(std::path::Path::new(&path));
+        play_recording(app, &path);
+    }
+}
+
+/// Odtwarza nagranie QSO; błąd (brak pliku, brak odtwarzacza) widzi operator.
+pub(crate) fn play_recording(app: &mut SpLogApp, path: &str) {
+    let path = std::path::Path::new(path);
+    if let Err(e) = crate::media::audio_recorder::AudioRecorder::play_audio(path) {
+        app.report_error(e.to_string());
     }
 }
 

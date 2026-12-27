@@ -498,22 +498,22 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                         })
                     };
 
-                    if is_dupe && !app.entry.callsign.is_empty() {
-                        ui.visuals_mut().widgets.inactive.bg_stroke =
-                            egui::Stroke::new(2.0_f32, palette.dupe);
-                    }
-
                     app.leave_callsign_with_space(ui);
                     let call_resp = ui
                         .horizontal(|ui| {
-                            let call_resp = a11y::named(
+                            // Osobny zakres: ramka duplikatu nie przechodzi na dalsze pola.
+                            let field = ui.scope(|ui| {
+                                if is_dupe && !app.entry.callsign.is_empty() {
+                                    ui.visuals_mut().widgets.inactive.bg_stroke =
+                                        egui::Stroke::new(2.0_f32, palette.dupe);
+                                }
                                 ui.add(
                                     egui::TextEdit::singleline(&mut app.entry.callsign)
                                         .id(egui::Id::new("contest_entry_callsign"))
                                         .desired_width(140.0),
-                                ),
-                                tr(key::QSO_CALLSIGN, lang),
-                            );
+                                )
+                            });
+                            let call_resp = a11y::named(field.inner, tr(key::QSO_CALLSIGN, lang));
                             if app.entry.focus_callsign_requested {
                                 call_resp.request_focus();
                                 app.entry.focus_callsign_requested = false;

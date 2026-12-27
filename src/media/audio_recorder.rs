@@ -248,6 +248,8 @@ mod process {
     pub(super) struct Player {
         current: Mutex<(u64, Option<Child>)>,
         playing: &'static AtomicBool,
+        /// Kod wyjścia odtwarzacza, który sam zakończył się błędem (`F-LOW-13`).
+        failed: Mutex<Option<String>>,
     }
 
     impl Player {
@@ -255,7 +257,20 @@ mod process {
             Self {
                 current: Mutex::new((0, None)),
                 playing,
+                failed: Mutex::new(None),
             }
+        }
+
+        /// Błąd ostatniego odtwarzania, jeden raz. Zatrzymanie przez operatora nim nie jest.
+        pub(super) fn take_failure(&self) -> Option<AudioRecorderError> {
+            let mut failed = self
+                .failed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let status = failed.take()?;
+            Some(AudioRecorderError::Io(format!(
+                "the player ended: {status}"
+            )))
         }
 
         fn lock(&self) -> std::sync::MutexGuard<'_, (u64, Option<Child>)> {
@@ -287,11 +302,17 @@ mod process {
                     if current.0 != generation {
                         return;
                     }
-                    let running = current
-                        .1
-                        .as_mut()
-                        .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
-                    if !running {
+                    let state = current.1.as_mut().map(Child::try_wait);
+                    if !matches!(state, Some(Ok(None))) {
+                        if let Some(Ok(Some(status))) = state
+                            && !status.success()
+                        {
+                            let mut failed = self
+                                .failed
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            *failed = Some(status.to_string());
+                        }
                         current.1 = None;
                         self.playing.store(false, Ordering::SeqCst);
                         return;
@@ -436,6 +457,15 @@ mod process {
                 );
             }
 
+            assert!(PLAYER.take_failure().is_none(), "played to the end");
+
+            // `F-LOW-13`: odtwarzacz, który nie umie pliku, zgłasza błąd dokładnie raz.
+            PLAYER.play(path, &[("sh", &["-c", "exit 3"])]).unwrap();
+            wait_for("the player ends", || !PLAYING.load(Ordering::SeqCst));
+            let error = PLAYER.take_failure().unwrap().to_string();
+            assert!(error.contains('3'), "{error}");
+            assert!(PLAYER.take_failure().is_none());
+
             // Zatrzymanie i nowe odtwarzanie: wątek starego nie zeruje flagi nowego.
             let long: &[(&str, &[&str])] = &[("sh", &["-c", "exec sleep 30"])];
             PLAYER.play(path, long).unwrap();
@@ -445,6 +475,7 @@ mod process {
             PLAYER.stop();
             assert!(!PLAYING.load(Ordering::SeqCst));
             assert!(PLAYER.lock().1.is_none());
+            assert!(PLAYER.take_failure().is_none(), "stopped on request");
         }
 
         /// Numery procesów zapisane przez skrypty testowe (`echo $$ >> plik`).
@@ -686,9 +717,23 @@ impl AudioRecorder {
         }
     }
 
+    /// Błąd odtwarzania zauważony już po jego uruchomieniu (np. plik nie jest nagraniem).
+    pub fn take_playback_error() -> Option<AudioRecorderError> {
+        #[cfg(not(target_os = "windows"))]
+        return PLAYER.take_failure();
+        #[cfg(target_os = "windows")]
+        None
+    }
+
     /// Odtwarza plik audio łączności
     pub fn play_audio(file_path: &Path) -> Result<(), AudioRecorderError> {
         Self::stop_audio().ok();
+        if !file_path.is_file() {
+            return Err(AudioRecorderError::Io(format!(
+                "no such file: {}",
+                file_path.display()
+            )));
+        }
 
         #[cfg(target_os = "windows")]
         {

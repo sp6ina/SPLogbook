@@ -510,6 +510,24 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         }
         return;
     }
+    // `F-LOW-13`: zapytanie widoku zawiodło. Filtr i przyciski zostają, bo przyczyną może być
+    // sam filtr.
+    if let Some(error) = app.log.view_error.clone() {
+        ui.horizontal_wrapped(|ui| {
+            a11y::live_text(
+                &ui.colored_label(
+                    palette.danger,
+                    Msg::new(key::LOG_LOAD_ERROR).arg("err", &error).text(lang),
+                ),
+                egui::accesskit::Live::Polite,
+                &error,
+            );
+            if ui.button(tr(key::COMMON_RETRY, lang)).clicked() {
+                app.log.submitted = None;
+                app.log.result_key = None;
+            }
+        });
+    }
     // `v1.5.0` #5: wiersze tabeli to wynik silnika `LogIndex` z workera `log-view`.
     if app.log.result.is_none()
         && app.startup_status() == crate::gui::state::StartupStatus::LoadingLog
@@ -712,6 +730,7 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
     let mut qso_to_edit: Option<i64> = None;
     let mut qso_id_to_delete: Option<i64> = None;
+    let mut audio_to_play: Option<String> = None;
     let mut new_sc = app.log_view.sort_column;
     let mut new_sa = app.log_view.sort_asc;
 
@@ -871,9 +890,7 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                             })
                             .clicked()
                         {
-                            let _ = crate::media::audio_recorder::AudioRecorder::play_audio(
-                                std::path::Path::new(audio_path),
-                            );
+                            audio_to_play = Some(audio_path.clone());
                         }
                     });
                 });
@@ -970,6 +987,9 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
     if let Some(id) = qso_to_edit {
         app.open_qso_editor(id);
+    }
+    if let Some(path) = audio_to_play {
+        log_grid::play_recording(app, &path);
     }
     if let Some(id) = qso_id_to_delete {
         app.delete_qso_by_id(id);
@@ -1305,7 +1325,7 @@ pub fn render_edit_qso_dialog(app: &mut SpLogApp, ctx: &egui::Context) {
                             ),
                             || tr(key::QSO_PAPER_SENT, lang).to_string(),
                         );
-                        ui.label(format!("{}:", tr(key::QSO_RECEIVED, lang)));
+                        ui.label(tr(key::QSO_RECEIVED, lang));
                         a11y::named_with(
                             ui.add(
                                 egui::TextEdit::singleline(&mut qso.qsl_rcvd).desired_width(30.0),
@@ -1320,15 +1340,15 @@ pub fn render_edit_qso_dialog(app: &mut SpLogApp, ctx: &egui::Context) {
                         );
                     });
                     ui.horizontal(|ui| {
-                        ui.label(format!("LoTW {}:", tr(key::QSO_LOTW_SENT, lang)));
+                        ui.label(tr(key::QSO_LOTW_SENT, lang));
                         a11y::named_with(
                             ui.add(
                                 egui::TextEdit::singleline(&mut qso.lotw_qsl_sent)
                                     .desired_width(30.0),
                             ),
-                            || format!("LoTW {}", tr(key::QSO_LOTW_SENT, lang)),
+                            || tr(key::QSO_LOTW_SENT, lang).to_string(),
                         );
-                        ui.label(format!("{}:", tr(key::QSO_RECEIVED, lang)));
+                        ui.label(tr(key::QSO_RECEIVED, lang));
                         a11y::named_with(
                             ui.add(
                                 egui::TextEdit::singleline(&mut qso.lotw_qsl_rcvd)
@@ -1338,15 +1358,15 @@ pub fn render_edit_qso_dialog(app: &mut SpLogApp, ctx: &egui::Context) {
                         );
                     });
                     ui.horizontal(|ui| {
-                        ui.label(format!("eQSL {}:", tr(key::QSO_EQSL_SENT, lang)));
+                        ui.label(tr(key::QSO_EQSL_SENT, lang));
                         a11y::named_with(
                             ui.add(
                                 egui::TextEdit::singleline(&mut qso.eqsl_qsl_sent)
                                     .desired_width(30.0),
                             ),
-                            || format!("eQSL {}", tr(key::QSO_EQSL_SENT, lang)),
+                            || tr(key::QSO_EQSL_SENT, lang).to_string(),
                         );
-                        ui.label(format!("{}:", tr(key::QSO_RECEIVED, lang)));
+                        ui.label(tr(key::QSO_RECEIVED, lang));
                         a11y::named_with(
                             ui.add(
                                 egui::TextEdit::singleline(&mut qso.eqsl_qsl_rcvd)

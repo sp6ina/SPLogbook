@@ -64,6 +64,8 @@ pub struct EntryLookupState {
     pub last_manual: Option<QsoMoment>,
     /// Chwila ostatniego QSO zapisanego w formularzu na żywo.
     pub last_typed: Option<QsoMoment>,
+    /// Nagranie zapisane przy próbie, którą odrzucono (`F-LOW-13`): dostaje je następna udana.
+    pub unsaved_audio: Option<std::path::PathBuf>,
 }
 
 /// Pola, które program uzupełnia danymi korespondenta.

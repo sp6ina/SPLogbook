@@ -66,6 +66,12 @@ W SPLogbook baza danych SQLite pracuje domyślnie w trybie `PRAGMA journal_mode 
 - **Kopia zapasowa z bazy v11** przywracana w wersji z migracją 12 jest migrowana w pliku stagingowym (§2) — tak
   samo jak dotąd, z tą samą kontrolą wolnego miejsca.
 
+- **Okno migracji (`v1.6.0` #5, `5B`):** gdy dziennik z QSO ma starszy schemat, program pokazuje okno i zaczyna
+  dopiero po „Zaktualizuj”. Okno podaje bieżący krok, ścieżkę kopii i czas; pasek jest tylko przy kopiowaniu.
+  Zamknięcie w trakcie wycofuje bieżącą transakcję, a następny start kończy migrację. Błąd jest w tym samym oknie
+  razem ze ścieżką kopii; na bazę w pamięci program przechodzi tylko po wyborze operatora. Znacznik sesji jest
+  zakładany przed migracją, więc druga instancja nie zacznie jej równolegle.
+
 ### 1.4a. Powrót do poprzedniej wersji po migracji (D-10, `v1.5.0` #1)
 Poprzednia wersja programu odrzuca bazę o nowszym schemacie (`validate_schema`; w `v1.4.1` po potwierdzeniu
 działa wtedy na pustej bazie w RAM), więc bazę trzeba przywrócić **zanim** wystartuje stara binarka. Kontrola

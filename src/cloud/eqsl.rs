@@ -597,7 +597,7 @@ pub fn eqsl_batch_outcome(
             if *total != expected_records || *added > expected_records {
                 return BatchOutcome::Failed {
                     detail: format!(
-                        "eQSL zaraportował {total} rekordów, wysłano {expected_records}"
+                        "eQSL zaraportował {added} dodanych z {total} rekordów, wysłano {expected_records}"
                     ),
                 };
             }
@@ -828,6 +828,19 @@ mod tests {
             eqsl_batch_outcome(&classification, 5),
             BatchOutcome::Failed { .. }
         ));
+    }
+
+    /// `R3-LOW-09`: komunikat podaje obie liczby usługi, więc widać też „dodano więcej, niż wysłano”.
+    #[test]
+    fn v160_5b_a_wrong_count_names_added_and_total() {
+        let classification = EqslClassification::RecordsResult { added: 7, total: 5 };
+        let BatchOutcome::Failed { detail } = eqsl_batch_outcome(&classification, 5) else {
+            panic!("more added than sent is an error");
+        };
+        assert_eq!(
+            detail,
+            "eQSL zaraportował 7 dodanych z 5 rekordów, wysłano 5"
+        );
     }
 
     #[test]

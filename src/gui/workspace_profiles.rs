@@ -105,7 +105,7 @@ pub fn render_workspace_profiles_window(app: &mut SpLogApp, ctx: &egui::Context)
                     .char_limit(MAX_PROFILE_NAME_CHARS)
                     .desired_width(220.0);
                 a11y::labelled(ui.add(field), &label);
-                let can_save = !new_name.trim().is_empty();
+                let can_save = !clean_profile_name(&new_name).is_empty();
                 if ui
                     .add_enabled(
                         can_save,
@@ -113,7 +113,7 @@ pub fn render_workspace_profiles_window(app: &mut SpLogApp, ctx: &egui::Context)
                     )
                     .clicked()
                 {
-                    let profile = capture_profile(app, new_name.trim());
+                    let profile = capture_profile(app, &clean_profile_name(&new_name));
                     // Nadpisanie istniejącego profilu o tej samej nazwie
                     if let Some(existing) = app
                         .config
@@ -173,13 +173,14 @@ pub fn render_workspace_profiles_window(app: &mut SpLogApp, ctx: &egui::Context)
                             ui.horizontal(|ui| {
                                 if renaming == Some(idx) {
                                     let field = egui::TextEdit::singleline(&mut rename_text)
+                                        .char_limit(MAX_PROFILE_NAME_CHARS)
                                         .desired_width(200.0);
                                     let name = tr(key::WS_PROFILES_NAME_LABEL, lang);
                                     a11y::named(ui.add(field), name);
                                     if ui
                                         .button(tr(key::WORKSPACE_PAGE_RENAME_APPLY, lang))
                                         .clicked()
-                                        && !rename_text.trim().is_empty()
+                                        && !clean_profile_name(&rename_text).is_empty()
                                     {
                                         commit_rename = Some(idx);
                                     }
@@ -235,7 +236,7 @@ pub fn render_workspace_profiles_window(app: &mut SpLogApp, ctx: &egui::Context)
                         }
                         if let Some(idx) = commit_rename {
                             app.config.workspace_profiles[idx].name =
-                                rename_text.trim().to_string();
+                                clean_profile_name(&rename_text);
                             app.config.workspace_profiles[idx].ensure_id();
                             app.save_station_config();
                             app.gui.chrome.push_status_toast(
@@ -280,6 +281,17 @@ pub const MAX_WORKSPACE_FILE_BYTES: u64 = 1024 * 1024;
 /// Longest profile name, in characters.
 pub const MAX_PROFILE_NAME_CHARS: usize = 64;
 
+/// A profile name without control characters and edge spaces, cut to the limit.
+fn clean_profile_name(name: &str) -> String {
+    let printable: String = name.chars().filter(|c| !c.is_control()).collect();
+    let cut: String = printable
+        .trim()
+        .chars()
+        .take(MAX_PROFILE_NAME_CHARS)
+        .collect();
+    cut.trim_end().to_string()
+}
+
 /// Why a `.spws` file was not imported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceImportError {
@@ -313,15 +325,7 @@ pub fn parse_workspace_file(text: &str) -> Result<WorkspaceProfile, WorkspaceImp
         return Err(WorkspaceImportError::UnsupportedVersion(file.version));
     }
     let mut ws = file.workspace;
-    ws.name = ws
-        .name
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect::<String>()
-        .trim()
-        .chars()
-        .take(MAX_PROFILE_NAME_CHARS)
-        .collect();
+    ws.name = clean_profile_name(&ws.name);
     if ws.name.is_empty() {
         return Err(WorkspaceImportError::Invalid(
             "empty profile name".to_string(),

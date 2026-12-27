@@ -163,7 +163,7 @@ Powyższa tabela jest punktem wyjścia audytu; poniższe pozycje opisują stan f
     bez `sub interlock all`, poprawne skalowanie `rfpower`.
 - **Protokoły zewnętrzne i arbitraż TX (`src/cat/{hub,tx_arbiter,service,hamlib,server,rotor,flrig,tci,winkeyer}.rs`, `src/digital/**`):**
   - **`TxArbiter` / `RigHub` / `RigService`:** awaryjne `SetPtt(false)` anuluje stan `Requesting`
-    i zeruje 3-minutowy watchdog TX; `shutdown()` w `Unknown` podejmuje ograniczoną próbę RX;
+    i zeruje watchdog TX (od `1.6.0` od 30 s do 10 min, domyślnie 3 min); `shutdown()` w `Unknown` podejmuje ograniczoną próbę RX;
     `RigHub::remove_rig` wysyła awaryjne `StopCw` i `SetPtt(false)`.
   - **Hamlib (`rigctld`, proxy, `rotctld`):** dekodowanie stanów PTT `1`/`2`/`3` jako nadawanie,
     `T 0\n` przy `disconnect()`; wbudowane proxy TCP wspiera passband w `M`, komendy CW

@@ -9133,7 +9133,11 @@ fn p1_f15_documentation_records_software_only_scope_guard() {
 
 /// Reads a tracked source file and returns its contents (F-17 helper).
 fn p1_f17_read(path: &str) -> String {
-    fs::read_to_string(path).unwrap_or_else(|error| panic!("cannot read {path}: {error}"))
+    // `src/gui/shortcuts.rs` has CRLF line endings: without this a function body found by
+    // `split("\n}\n")` would be the rest of the whole file (`v1.6.0` gate 5B, R3-LOW-09).
+    fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("cannot read {path}: {error}"))
+        .replace("\r\n", "\n")
 }
 
 /// Returns the PTT block of `src/gui/shortcuts.rs` (between the F-17 banner and F8).
@@ -9276,7 +9280,9 @@ fn p1_f17_shortcut_resolution_checks_every_gate_guard() {
         .split("fn consume_exact_press")
         .nth(1)
         .expect("exact consumer body");
-    let body = consumer.split("\n}\n").next().unwrap_or(consumer);
+    let (body, _) = consumer
+        .split_once("\n}\n")
+        .expect("the exact consumer ends with a closing brace in the first column");
     for required in ["pressed: true", "repeat: false", "matches_exact"] {
         assert!(
             body.contains(required),

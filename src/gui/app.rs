@@ -453,6 +453,7 @@ impl SpLogApp {
         if self.config.compact_hud_mode {
             crate::gui::mini_hud::render_mini_hud_bar(self, ui);
         } else {
+            crate::gui::mini_hud::note_hidden(ctx);
             self.render_floating_module_windows(ctx);
         }
 

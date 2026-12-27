@@ -11,6 +11,9 @@ use eframe::egui;
 impl SpLogApp {
     /// Wczesna faza asynchroniczna: wtyczki, WSPR, synchronizacja API, upload scheduler, satelity i solar.
     pub fn poll_early_async_events(&mut self) {
+        if let Some(e) = crate::media::audio_recorder::AudioRecorder::take_playback_error() {
+            self.report_error(e.to_string());
+        }
         // Plugin Rhai: odśwież migawkę stanu, wykonaj polecenia i odbierz wyniki zapytań
         if self.config.plugins_enabled {
             self.services

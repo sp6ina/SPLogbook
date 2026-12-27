@@ -51,11 +51,16 @@ const HUD_SHOWN_ID: &str = "mini_hud_shown_last_frame";
 /// (`SpLogApp::handle_hud_shortcuts`, `v1.6.0` `4.2`).
 const HUD_CALLSIGN_ID: &str = "qso_entry_callsign";
 
+/// Klatka bez Mini HUD: następne wejście znów ustawi kursor w polu znaku (`F-LOW-13`).
+pub fn note_hidden(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<bool>(egui::Id::new(HUD_SHOWN_ID)));
+}
+
 pub fn render_mini_hud_bar(app: &mut SpLogApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let shown_id = egui::Id::new(HUD_SHOWN_ID);
     if !app.config.compact_hud_mode {
-        ctx.data_mut(|d| d.remove::<bool>(shown_id));
+        note_hidden(&ctx);
         return;
     }
     // Wejście w tryb kompaktowy: fokus od razu w polu znaku.
