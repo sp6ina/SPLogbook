@@ -679,10 +679,15 @@ mod tests {
             margin_left_mm: 10.0,
             margin_top_mm: 10.0,
         };
-        let path = dir.path().join("labels.pdf");
+        // Druga nazwa poprzedniego arkusza pokazuje, że plik jest podmieniany, a nie nadpisywany:
+        // przerwany zapis zostawia poprzedni arkusz.
+        let (path, before) = (dir.path().join("labels.pdf"), dir.path().join("before.pdf"));
+        std::fs::write(&path, "poprzedni arkusz").unwrap();
+        std::fs::hard_link(&path, &before).unwrap();
         let done = write_sheet(&path, &qsos, layout, "SP6INA");
         assert!(matches!(done, JobDone::Saved { pages: 2, .. }));
         assert!(std::fs::read(&path).unwrap().starts_with(b"%PDF"));
+        assert_eq!(std::fs::read(&before).unwrap(), b"poprzedni arkusz");
 
         // Zapis się nie udał: na miejscu docelowym nic się nie zmienia i nic nie zostaje obok.
         let taken = dir.path().join("taken.pdf");
@@ -690,6 +695,6 @@ mod tests {
         let done = write_sheet(&taken, &qsos, layout, "SP6INA");
         assert!(matches!(done, JobDone::Failed(_)));
         assert!(taken.is_dir());
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 }
