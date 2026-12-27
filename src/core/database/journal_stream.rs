@@ -13,7 +13,7 @@ use super::LogDatabase;
 use super::schema::{ORDER_CHRONO_ASC, ORDER_CHRONO_DESC, QSO_SQL, qso_from_row};
 use crate::core::adif::{AdifEngine, ExportHeader};
 use crate::core::contest_spot::{ContestScope, ContestSnapshot};
-use crate::core::csv_export::{CsvColumn, CsvDelimiter, csv_header_line, csv_row_line};
+use crate::core::csv_export::{CsvColumn, CsvDialect, csv_header_line, csv_row_line};
 use crate::core::own_station::fill_own_call;
 use crate::core::qso::QsoRecord;
 use rusqlite::{Result, params};
@@ -250,13 +250,14 @@ impl LogDatabase {
         &self,
         journal_id: &str,
         columns: &[CsvColumn],
-        delimiter: CsvDelimiter,
+        dialect: impl Into<CsvDialect>,
         include_header: bool,
         mut keep: impl FnMut(&QsoRecord) -> bool,
         mut writer: W,
     ) -> std::result::Result<usize, ExportStreamError> {
+        let dialect = dialect.into();
         if include_header {
-            writer.write_all(csv_header_line(columns, delimiter).as_bytes())?;
+            writer.write_all(csv_header_line(columns, dialect.delimiter).as_bytes())?;
         }
         let mut count = 0usize;
         let mut failure = None;
@@ -264,7 +265,7 @@ impl LogDatabase {
             if !keep(&qso) {
                 return ControlFlow::Continue(());
             }
-            match writer.write_all(csv_row_line(&qso, columns, delimiter).as_bytes()) {
+            match writer.write_all(csv_row_line(&qso, columns, dialect).as_bytes()) {
                 Ok(()) => {
                     count += 1;
                     ControlFlow::Continue(())
@@ -442,7 +443,7 @@ enum ExportFormat {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::csv_export::export_csv;
+    use crate::core::csv_export::{CsvDelimiter, export_csv};
     use crate::core::database::Journal;
 
     /// Dziennik z rekordami o wszystkich wariantach nagłówka (`PGA_REF`/menedżer QSL puste,

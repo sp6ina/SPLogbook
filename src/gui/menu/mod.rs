@@ -417,17 +417,21 @@ fn render_quick_access_menu(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                 format!("{icon} {label}"),
                             )
                             .changed();
-                        if ui
-                            .add_enabled(index > 0, egui::Button::new("⏶").small())
-                            .on_hover_text(tr(key::TOOLBAR_MOVE_LEFT, lang))
-                            .clicked()
+                        if crate::gui::a11y::named_with(
+                            ui.add_enabled(index > 0, egui::Button::new("⏶").small()),
+                            || format!("{}: {}", tr(key::TOOLBAR_MOVE_LEFT, lang), label),
+                        )
+                        .on_hover_text(tr(key::TOOLBAR_MOVE_LEFT, lang))
+                        .clicked()
                         {
                             moved = Some((item, -1));
                         }
-                        if ui
-                            .add_enabled(index < last, egui::Button::new("⏷").small())
-                            .on_hover_text(tr(key::TOOLBAR_MOVE_RIGHT, lang))
-                            .clicked()
+                        if crate::gui::a11y::named_with(
+                            ui.add_enabled(index < last, egui::Button::new("⏷").small()),
+                            || format!("{}: {}", tr(key::TOOLBAR_MOVE_RIGHT, lang), label),
+                        )
+                        .on_hover_text(tr(key::TOOLBAR_MOVE_RIGHT, lang))
+                        .clicked()
                         {
                             moved = Some((item, 1));
                         }

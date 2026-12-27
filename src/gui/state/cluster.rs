@@ -129,7 +129,7 @@ impl SpotBadgeKind {
             SpotBadgeKind::NewBand => " ✨",
             SpotBadgeKind::NewMode => " ♦",
             SpotBadgeKind::NewSlot => " ◊",
-            SpotBadgeKind::Worked => " ✓",
+            SpotBadgeKind::Worked => " ✔",
             SpotBadgeKind::Unconfirmed => " ○",
             SpotBadgeKind::Standard => "",
         }

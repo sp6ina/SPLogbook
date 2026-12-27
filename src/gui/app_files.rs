@@ -181,7 +181,7 @@ impl SpLogApp {
         let journal_id = self.active_journal.id.clone();
         let scope = req.scope;
         let columns = req.columns.clone();
-        let delimiter = req.delimiter;
+        let dialect = req.dialect;
         let include_header = req.include_header;
         let search_query = self.log_view.search_query.trim().to_uppercase();
         let drill_filter = self.log_view.drill_filter.clone();
@@ -206,7 +206,7 @@ impl SpLogApp {
                         db.export_journal_csv(
                             &journal_id,
                             &columns,
-                            delimiter,
+                            dialect,
                             include_header,
                             keep,
                             w,

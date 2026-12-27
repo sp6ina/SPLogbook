@@ -119,10 +119,11 @@ pub fn render_voice_keyer_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                 {
                                     rec_idx = Some(idx);
                                 }
-                                if ui
-                                    .button("🗑")
-                                    .on_hover_text(tr(key::VOICE_DELETE_SLOT, lang))
-                                    .clicked()
+                                if crate::gui::a11y::named_with(ui.button("🗑"), || {
+                                    format!("{}: {}", tr(key::VOICE_DELETE_SLOT, lang), idx + 1)
+                                })
+                                .on_hover_text(tr(key::VOICE_DELETE_SLOT, lang))
+                                .clicked()
                                 {
                                     remove_idx = Some(idx);
                                 }

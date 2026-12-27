@@ -78,17 +78,21 @@ pub(super) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                 .password(true)
                                 .desired_width(220.0),
                         );
-                        if ui
-                            .button(icons::LOGBOOK.as_str())
-                            .on_hover_text(tr(key::TOOLS_REST_API_COPY_KEY, lang))
-                            .clicked()
+                        if crate::gui::a11y::named(
+                            ui.button(icons::LOGBOOK.as_str()),
+                            tr(key::TOOLS_REST_API_COPY_KEY, lang),
+                        )
+                        .on_hover_text(tr(key::TOOLS_REST_API_COPY_KEY, lang))
+                        .clicked()
                         {
                             ui.ctx().copy_text(key.clone());
                         }
-                        if ui
-                            .button(icons::REFRESH.as_str())
-                            .on_hover_text(tr(key::TOOLS_REST_API_REGEN_KEY, lang))
-                            .clicked()
+                        if crate::gui::a11y::named(
+                            ui.button(icons::REFRESH.as_str()),
+                            tr(key::TOOLS_REST_API_REGEN_KEY, lang),
+                        )
+                        .on_hover_text(tr(key::TOOLS_REST_API_REGEN_KEY, lang))
+                        .clicked()
                         {
                             app.config.rest_api_key = crate::api::server::generate_api_key();
                             app.save_station_config();

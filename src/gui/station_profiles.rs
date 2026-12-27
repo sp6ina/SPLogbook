@@ -3,6 +3,7 @@
 
 use crate::core::i18n::{key, tr};
 use crate::core::station::StationProfile;
+use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
 use crate::gui::theme::ThemeExt;
 use eframe::egui;
@@ -110,23 +111,36 @@ pub fn render_station_profiles_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
                                                 if app.config.station_profiles.len() > 1
-                                                    && ui
-                                                        .small_button("🗑")
-                                                        .on_hover_text(tr(
-                                                            key::PROFILES_DELETE_TIP,
-                                                            lang,
-                                                        ))
-                                                        .clicked()
-                                                {
-                                                    delete_idx = Some(idx);
-                                                }
-                                                if ui
-                                                    .small_button("📋")
+                                                    && crate::gui::a11y::named_with(
+                                                        ui.small_button("🗑"),
+                                                        || {
+                                                            format!(
+                                                                "{}: {}",
+                                                                tr(key::PROFILES_DELETE_TIP, lang),
+                                                                prof.name
+                                                            )
+                                                        },
+                                                    )
                                                     .on_hover_text(tr(
-                                                        key::PROFILES_CLONE_TIP,
+                                                        key::PROFILES_DELETE_TIP,
                                                         lang,
                                                     ))
                                                     .clicked()
+                                                {
+                                                    delete_idx = Some(idx);
+                                                }
+                                                if crate::gui::a11y::named_with(
+                                                    ui.small_button("📋"),
+                                                    || {
+                                                        format!(
+                                                            "{}: {}",
+                                                            tr(key::PROFILES_CLONE_TIP, lang),
+                                                            prof.name
+                                                        )
+                                                    },
+                                                )
+                                                .on_hover_text(tr(key::PROFILES_CLONE_TIP, lang))
+                                                .clicked()
                                                 {
                                                     clone_profile = Some(prof.clone());
                                                 }
@@ -184,6 +198,7 @@ pub fn render_station_profiles_window(app: &mut SpLogApp, ctx: &egui::Context) {
                             pga_gmina: None,
                             sota_ref: None,
                             pota_ref: None,
+                            wwff_ref: None,
                             power_watts: 100,
                             default_rig: None,
                             default_antenna: None,
@@ -373,6 +388,20 @@ pub fn render_station_profiles_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                         };
                                         need_save = true;
                                     }
+
+                                    let name = tr(key::QSO_WWFF, lang);
+                                    ui.label(format!("{}:", a11y::clean_name(name)));
+                                    let mut area = prof.wwff_ref.clone().unwrap_or_default();
+                                    let field =
+                                        egui::TextEdit::singleline(&mut area).desired_width(90.0);
+                                    if a11y::named(ui.add(field), name)
+                                        .on_hover_text(tr(key::QSO_WWFF_HINT, lang))
+                                        .changed()
+                                    {
+                                        let area = area.trim().to_uppercase();
+                                        prof.wwff_ref = (!area.is_empty()).then_some(area);
+                                        need_save = true;
+                                    }
                                 });
                             });
                     }
@@ -382,7 +411,7 @@ pub fn render_station_profiles_window(app: &mut SpLogApp, ctx: &egui::Context) {
             ui.separator();
             ui.horizontal(|ui| {
                 if ui
-                    .button(egui::RichText::new(tr(key::BTN_SAVE, lang)).strong())
+                    .button(egui::RichText::new(tr(key::BTN_SAVE_ITEM, lang)).strong())
                     .clicked()
                 {
                     need_save = true;

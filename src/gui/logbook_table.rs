@@ -539,7 +539,7 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 .size(12.0)
                 .color(palette.accent),
             );
-            if a11y::named(ui.small_button("✕"), tr(key::STATS_DRILLDOWN_CLEAR, lang))
+            if a11y::named(ui.small_button("✖"), tr(key::STATS_DRILLDOWN_CLEAR, lang))
                 .on_hover_text(tr(key::STATS_DRILLDOWN_CLEAR, lang))
                 .clicked()
             {
@@ -659,7 +659,7 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             if ui.button(tr(key::BULK_TITLE, lang)).clicked() {
                 app.open_bulk_edit();
             }
-            if a11y::named(ui.button("✕"), tr(key::LOG_CLEAR_SELECTION, lang))
+            if a11y::named(ui.button("✖"), tr(key::LOG_CLEAR_SELECTION, lang))
                 .on_hover_text(tr(key::LOG_CLEAR_SELECTION, lang))
                 .clicked()
             {
@@ -1298,22 +1298,12 @@ pub fn render_edit_qso_dialog(app: &mut SpLogApp, ctx: &egui::Context) {
                 ui.group(|ui| {
                     section_header(ui, &palette, tr(key::QSO_QSL_STATUS_HEADING, lang));
                     ui.horizontal(|ui| {
-                        ui.label(format!(
-                            "{} {}:",
-                            tr(key::STATS_PAPER_QSL_LABEL, lang),
-                            tr(key::QSO_PAPER_SENT, lang)
-                        ));
+                        ui.label(tr(key::QSO_PAPER_SENT, lang));
                         a11y::named_with(
                             ui.add(
                                 egui::TextEdit::singleline(&mut qso.qsl_sent).desired_width(30.0),
                             ),
-                            || {
-                                format!(
-                                    "{} {}",
-                                    tr(key::STATS_PAPER_QSL_LABEL, lang),
-                                    tr(key::QSO_PAPER_SENT, lang)
-                                )
-                            },
+                            || tr(key::QSO_PAPER_SENT, lang).to_string(),
                         );
                         ui.label(format!("{}:", tr(key::QSO_RECEIVED, lang)));
                         a11y::named_with(
@@ -1377,10 +1367,7 @@ pub fn render_edit_qso_dialog(app: &mut SpLogApp, ctx: &egui::Context) {
                     });
                 }
                 ui.horizontal(|ui| {
-                    let save_btn = ui.add(primary_button(
-                        &palette,
-                        format!("💾 {}", tr(key::BTN_SAVE, lang)),
-                    ));
+                    let save_btn = ui.add(primary_button(&palette, tr(key::BTN_SAVE_ITEM, lang)));
                     if save_btn.clicked() {
                         should_save = true;
                     }
@@ -1505,7 +1492,7 @@ pub fn render_column_settings(app: &mut SpLogApp, ctx: &egui::Context) {
 
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button(tr(key::BTN_SAVE, lang)).clicked() {
+                if ui.button(tr(key::BTN_SAVE_ITEM, lang)).clicked() {
                     save = true;
                 }
                 if ui.button(tr(key::BTN_CLOSE, lang)).clicked() {

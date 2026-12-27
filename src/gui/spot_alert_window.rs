@@ -718,10 +718,10 @@ fn render_preview(app: &mut SpLogApp, ui: &mut egui::Ui, when: &AlertConditions)
         let name = condition_name(condition, lang);
         let (color, text) = if failed {
             let state = tr(key::ALERTS_PREVIEW_UNMET, lang);
-            (palette.warning, format!("✗ {name}: {state}"))
+            (palette.warning, format!("✖ {name}: {state}"))
         } else {
             let state = tr(key::ALERTS_PREVIEW_MET, lang);
-            (palette.success, format!("✓ {name}: {state}"))
+            (palette.success, format!("✔ {name}: {state}"))
         };
         ui.colored_label(color, text);
     }

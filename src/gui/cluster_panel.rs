@@ -396,8 +396,7 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             app.cluster.show_add_cluster_dialog = true;
         }
 
-        if ui
-            .button("➕")
+        if crate::gui::a11y::named(ui.button("➕"), tr(key::CLUSTER_ADD_SERVER_TOOLTIP, lang))
             .on_hover_text(tr(key::CLUSTER_ADD_SERVER_TOOLTIP, lang))
             .clicked()
         {
@@ -406,8 +405,7 @@ pub fn render_cluster_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
 
         if is_custom
             && let Some(idx) = custom_idx
-            && ui
-                .button("🗑")
+            && crate::gui::a11y::named(ui.button("🗑"), tr(key::CLUSTER_DELETE_SERVER_TOOLTIP, lang))
                 .on_hover_text(tr(key::CLUSTER_DELETE_SERVER_TOOLTIP, lang))
                 .clicked()
         {

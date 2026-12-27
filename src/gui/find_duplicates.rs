@@ -163,7 +163,7 @@ pub fn render_find_duplicates_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                     .striped(true)
                                     .spacing([10.0, 3.0])
                                     .show(ui, |ui| {
-                                        ui.label(egui::RichText::new("✓").strong().size(11.0));
+                                        ui.label(egui::RichText::new("✔").strong().size(11.0));
                                         ui.label(egui::RichText::new("ID").strong().size(11.0));
                                         ui.label(
                                             egui::RichText::new(tr(key::QSO_DATE, lang))
@@ -190,7 +190,12 @@ pub fn render_find_duplicates_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                             if let Some(id) = qso.id {
                                                 let mut checked =
                                                     app.duplicates.selected_ids.contains(&id);
-                                                if ui.checkbox(&mut checked, "").changed() {
+                                                let tick = ui.checkbox(&mut checked, "");
+                                                let tick =
+                                                    crate::gui::a11y::named_with(tick, || {
+                                                        format!("#{id} {}", qso.callsign)
+                                                    });
+                                                if tick.changed() {
                                                     if checked {
                                                         app.duplicates.selected_ids.insert(id);
                                                     } else {

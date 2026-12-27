@@ -3483,7 +3483,7 @@ fn toast_overlay_renders_icon_and_dismiss_button() {
         texts.iter().any(|(t, _)| t == "✖"),
         "ikona błędu: {texts:?}"
     );
-    assert!(texts.iter().any(|(t, _)| t == "✕"), "przycisk zamknięcia");
+    assert!(texts.iter().any(|(t, _)| t == "✖"), "przycisk zamknięcia");
 }
 
 #[test]
@@ -8427,7 +8427,7 @@ fn s17g_h08_deleting_an_earlier_contest_keeps_the_edited_one() {
         "the edit index follows the shifted entry"
     );
 
-    s17g_click_text(&ctx, &mut app, tr(key::BTN_SAVE, lang), 0, &mut draw);
+    s17g_click_text(&ctx, &mut app, tr(key::BTN_SAVE_ITEM, lang), 0, &mut draw);
     assert_eq!(app.config.custom_contests.len(), 1);
     assert_eq!(app.config.custom_contests[0].name, "BRAVO");
     assert_eq!(app.config.custom_contests[0].description, "edited");
@@ -11378,7 +11378,7 @@ fn v150_a11y_mini_hud_tab_order_is_clean() {
     assert_eq!(order[1], order[0] + 1, "RST nadany → RST odebrany");
 }
 
-/// Toasty: ważność słownie, `Polite`/`Assertive` wg ważności, przycisk `✕` z nazwą; stałe
+/// Toasty: ważność słownie, `Polite`/`Assertive` wg ważności, przycisk `✖` z nazwą; stałe
 /// regiony statusu istnieją także bez toastów.
 #[test]
 fn v150_a11y_toasts_announce_severity_with_politeness() {
@@ -11460,7 +11460,7 @@ fn v150_a11y_toasts_announce_severity_with_politeness() {
         .into_iter()
         .filter(|n| n == tr(key::TOAST_DISMISS, lang))
         .count();
-    assert!(dismiss >= 1, "przycisk ✕ musi mieć nazwę TOAST_DISMISS");
+    assert!(dismiss >= 1, "przycisk ✖ musi mieć nazwę TOAST_DISMISS");
 }
 
 // ---- v1.5.0 #8 (8B.2): pozostałe widoki ----------------------------------------------------

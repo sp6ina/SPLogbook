@@ -91,13 +91,13 @@ impl Icon {
 
 // Radio / CAT / sprzęt
 pub const RADIO: Icon = Icon::new("📻", ACCENT);
-pub const VFO_KNOB: Icon = Icon::new("🎛", ACCENT);
-pub const ROTOR: Icon = Icon::new("🧭", ACCENT);
+pub const VFO_KNOB: Icon = Icon::new("◎", ACCENT);
+pub const ROTOR: Icon = Icon::new("⌖", ACCENT);
 pub const SO2R: Icon = Icon::new("⇄", ACCENT);
 pub const CW_KEYER: Icon = Icon::new("⚡", WARN);
 pub const CW_TERMINAL: Icon = Icon::new("📟", ACCENT);
-pub const PTT_MIC: Icon = Icon::new("🎙", ACCENT);
-pub const VOICE_KEYER: Icon = Icon::new("🎙", ACCENT);
+pub const PTT_MIC: Icon = Icon::new("🎤", ACCENT);
+pub const VOICE_KEYER: Icon = Icon::new("🎤", ACCENT);
 pub const CAT_LINK: Icon = Icon::new("🔗", INFO);
 
 // Dziennik / łączności
@@ -111,7 +111,7 @@ pub const IMPORT: Icon = Icon::new("📥", INFO);
 pub const EDIT: Icon = Icon::new("✏", GOLD);
 pub const DELETE: Icon = Icon::new("🗑", DANGER);
 pub const CLEAR: Icon = Icon::new("❌", DANGER);
-pub const CLOSE: Icon = Icon::new("✕", NEUTRAL);
+pub const CLOSE: Icon = Icon::new("✖", NEUTRAL);
 pub const POPOUT: Icon = Icon::new("↗", NEUTRAL);
 pub const DOCK: Icon = Icon::new("↙", NEUTRAL);
 pub const ARROW_RIGHT: Icon = Icon::new("→", NEUTRAL);
@@ -121,7 +121,7 @@ pub const STOP: Icon = Icon::new("⏹", DANGER);
 pub const ABORT: Icon = Icon::new("⛔", DANGER);
 pub const ADD: Icon = Icon::new("➕", SUCCESS);
 pub const FILTER: Icon = Icon::new("🔎", INFO);
-pub const DUPLICATES: Icon = Icon::new("🧹", WARN);
+pub const DUPLICATES: Icon = Icon::new("👥", WARN);
 
 // Pasmo / klaster / mapa
 pub const CLUSTER: Icon = Icon::new("📡", ACCENT);
@@ -138,9 +138,9 @@ pub const SOLAR: Icon = Icon::new("☀", GOLD);
 pub const SUN: Icon = Icon::new("🌞", GOLD);
 pub const MOON: Icon = Icon::new("🌙", NEUTRAL);
 pub const NEW_MOON: Icon = Icon::new("🌑", NEUTRAL);
-pub const SATELLITE: Icon = Icon::new("🛰", ACCENT);
+pub const SATELLITE: Icon = Icon::new("📡", ACCENT);
 pub const ASTRONOMY: Icon = Icon::new("🔬", VIOLET);
-pub const STORM: Icon = Icon::new("🌪", WARN);
+pub const STORM: Icon = Icon::new("🌀", WARN);
 
 // Nagrody / osiągnięcia
 pub const AWARDS: Icon = Icon::new("🏆", GOLD);
@@ -151,10 +151,10 @@ pub const GLOBE_EUROPE_AFRICA: Icon = Icon::new("🌍", ACCENT);
 pub const WAC: Icon = Icon::new("🌍", GOLD);
 pub const WAE: Icon = Icon::new("🌍", VIOLET);
 pub const WPX: Icon = Icon::new("🏷", GOLD);
-pub const IOTA: Icon = Icon::new("🏝", SUCCESS);
+pub const IOTA: Icon = Icon::new("🌴", SUCCESS);
 pub const VUCC: Icon = Icon::new("📡", ACCENT);
-pub const SOTA: Icon = Icon::new("⛰", GOLD);
-pub const SOTA_MOUNTAIN: Icon = Icon::new("🏔", GOLD);
+pub const SOTA: Icon = Icon::new("🗻", GOLD);
+pub const SOTA_MOUNTAIN: Icon = Icon::new("🗻", GOLD);
 pub const POTA: Icon = Icon::new("🌲", SUCCESS);
 pub const MEDAL: Icon = Icon::new("🎖", GOLD);
 pub const FLAG: Icon = Icon::new("🏁", ACCENT);
@@ -163,11 +163,11 @@ pub const BADGE: Icon = Icon::new("🏷", GOLD);
 // Konfiguracja / narzędzia
 pub const SETTINGS: Icon = Icon::new("⚙", NEUTRAL);
 pub const THEME: Icon = Icon::new("🎨", VIOLET);
-pub const PLUGIN: Icon = Icon::new("🧩", VIOLET);
-pub const STORE: Icon = Icon::new("🛒", SUCCESS);
+pub const PLUGIN: Icon = Icon::new("🔌", VIOLET);
+pub const STORE: Icon = Icon::new("📦", SUCCESS);
 pub const TERMINAL: Icon = Icon::new("💻", NEUTRAL);
 pub const DESKTOP: Icon = Icon::new("🖥", NEUTRAL);
-pub const WORKSPACE: Icon = Icon::new("🪟", ACCENT);
+pub const WORKSPACE: Icon = Icon::new("🗖", ACCENT);
 pub const FOLDER: Icon = Icon::new("📁", GOLD);
 pub const DOCUMENT: Icon = Icon::new("📄", NEUTRAL);
 pub const MANUAL: Icon = Icon::new("📖", INFO);
@@ -176,7 +176,7 @@ pub const UPDATE: Icon = Icon::new("🔄", SUCCESS);
 pub const REFRESH: Icon = Icon::new("🔄", SUCCESS);
 pub const INFO_ICON: Icon = Icon::new("💡", INFO);
 pub const LINK: Icon = Icon::new("🔗", INFO);
-pub const PRINT: Icon = Icon::new("🖨", NEUTRAL);
+pub const PRINT: Icon = Icon::new("🖶", NEUTRAL);
 pub const CALENDAR: Icon = Icon::new("📅", INFO);
 pub const CLOCK: Icon = Icon::new("🕒", NEUTRAL);
 pub const ALARM: Icon = Icon::new("⏰", WARN);
@@ -194,31 +194,31 @@ pub const COPYRIGHT: Icon = Icon::new("©", NEUTRAL);
 
 // Status / stany
 pub const WARNING: Icon = Icon::new("⚠", WARN);
-pub const OK: Icon = Icon::new("✓", SUCCESS);
+pub const OK: Icon = Icon::new("✔", SUCCESS);
 pub const OK_CHECK: Icon = Icon::new("✔", SUCCESS);
 pub const OK_BOX: Icon = Icon::new("✅", SUCCESS);
 pub const OK_BOX_EMPTY: Icon = Icon::new("☑", SUCCESS);
 pub const NOTIF_ON: Icon = Icon::new("🔔", SUCCESS);
 pub const NOTIF_OFF: Icon = Icon::new("🔕", NEUTRAL);
-pub const DOT_GREEN: Icon = Icon::new("🟢", SUCCESS);
+pub const DOT_GREEN: Icon = Icon::new("●", SUCCESS);
 pub const DOT_RED: Icon = Icon::new("🔴", DANGER);
-pub const DOT_ORANGE: Icon = Icon::new("🟠", WARN);
-pub const DOT_YELLOW: Icon = Icon::new("🟡", WARN);
+pub const DOT_ORANGE: Icon = Icon::new("◑", WARN);
+pub const DOT_YELLOW: Icon = Icon::new("◐", WARN);
 pub const DOT_WHITE: Icon = Icon::new("⚪", NEUTRAL);
 pub const DOT_BLACK: Icon = Icon::new("⚫", NEUTRAL);
 pub const CROSS: Icon = Icon::new("✖", DANGER);
-pub const DIAMOND: Icon = Icon::new("✦", SUCCESS);
+pub const DIAMOND: Icon = Icon::new("◆", SUCCESS);
 
 // Różne / funkcje specjalne
-pub const AI_ASSISTANT: Icon = Icon::new("🤖", ACCENT);
-pub const WIZARD: Icon = Icon::new("🧙", VIOLET);
+pub const AI_ASSISTANT: Icon = Icon::new("💡", ACCENT);
+pub const WIZARD: Icon = Icon::new("🎓", VIOLET);
 pub const BUG: Icon = Icon::new("🐛", DANGER);
-pub const DIAGNOSTICS: Icon = Icon::new("🩺", WARN);
+pub const DIAGNOSTICS: Icon = Icon::new("🛠", WARN);
 pub const ROCKET: Icon = Icon::new("🚀", ACCENT);
 pub const DICE: Icon = Icon::new("🎲", VIOLET);
 pub const CLOUD: Icon = Icon::new("☁", NEUTRAL);
 pub const SPEAKER: Icon = Icon::new("🔊", ACCENT);
-pub const STOP_SIGN: Icon = Icon::new("🛑", DANGER);
+pub const STOP_SIGN: Icon = Icon::new("⛔", DANGER);
 pub const RETURN: Icon = Icon::new("↩", NEUTRAL);
 pub const FORWARD: Icon = Icon::new("↪", NEUTRAL);
 pub const SWAP: Icon = Icon::new("🔁", ACCENT);

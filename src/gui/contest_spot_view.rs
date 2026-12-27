@@ -468,7 +468,7 @@ pub(crate) fn render_spot_list(app: &mut SpLogApp, ui: &mut egui::Ui) -> Option<
                             let mark = rating.mark();
                             (mark.suffix(), mark.color(&palette), mark.name(lang))
                         } else if worked() {
-                            (" ✓".to_string(), palette.qsl_rcvd, String::new())
+                            (" ✔".to_string(), palette.qsl_rcvd, String::new())
                         } else {
                             (String::new(), palette.accent, String::new())
                         };

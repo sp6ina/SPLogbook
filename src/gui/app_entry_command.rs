@@ -531,7 +531,7 @@ impl SpLogApp {
         };
         let palette = ui.palette();
         let (icon, color) = match &preview {
-            EntryPreview::Action(_) => ("⏎", palette.accent),
+            EntryPreview::Action(_) => ("↵", palette.accent),
             EntryPreview::Refusal(_) => ("⚠", palette.warning),
         };
         // Pasek operacyjny leży na dole okna: tam podgląd jest nad polem.

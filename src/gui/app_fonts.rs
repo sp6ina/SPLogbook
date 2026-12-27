@@ -27,11 +27,20 @@ fn resolve_font_path(family: &str) -> Option<std::path::PathBuf> {
     candidates.into_iter().find(|p| p.exists())
 }
 
+/// Czcionki wbudowane w egui. Zwykły napis ma jako zapas także Hack (czcionkę stałej szerokości):
+/// strzałki, kropki i znaki ramek są tylko w niej, więc nie zależą od czcionek systemu.
+pub(crate) fn built_in() -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    let family = fonts.families.entry(egui::FontFamily::Proportional);
+    family.or_default().push("Hack".to_owned());
+    fonts
+}
+
 /// Zestaw czcionek egui z czcionką symboli systemu i wybraną rodziną (pusty tekst = domyślna).
 pub(super) fn font_definitions(custom_family: &str) -> egui::FontDefinitions {
     // Rejestracja czcionki symboli systemowych (seguisym na Windows, DejaVu/Noto na Linux)
     // dla pełnej obsługi znaków Unicode, symboli radiowych, strzałek, planet, satelitów i statusów
-    let mut font_defs = egui::FontDefinitions::default();
+    let mut font_defs = built_in();
     let win_dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
     let font_candidates = [
         std::path::Path::new(&win_dir)

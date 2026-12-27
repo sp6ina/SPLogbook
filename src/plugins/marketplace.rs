@@ -229,7 +229,7 @@ fn on_qso_logged(call_sign, band, mode, freq, atno) {
             "1.0.0",
             "SPLogbook",
             "SOTA",
-            "⛰",
+            "🗻",
             "sota_helper.rhai",
             r#"
 // SOTA Helper: notifies about contacts with a SOTA reference.
@@ -298,7 +298,7 @@ fn on_qso_logged(call_sign, band, mode, freq, atno) {
             "1.0.0",
             "SPLogbook",
             "Rotor",
-            "🧭",
+            "⌖",
             "rotor_assistant.rhai",
             r#"
 // Rotor Assistant: turns the antenna towards spots and adds helper commands.
@@ -465,7 +465,7 @@ fn on_qso_logged(call_sign, band, mode, freq, atno) {
             "1.0.0",
             "SPLogbook",
             "CW",
-            "🎙",
+            "🎤",
             "voice_keyer_trigger.rhai",
             r#"
 // Voice Keyer Trigger: announces a thank-you message after each QSO.
@@ -623,7 +623,7 @@ fn on_qso_logged(call_sign, band, mode, freq, atno) {
             "1.0.0",
             "SPLogbook",
             "DX",
-            "🗂",
+            "📂",
             "band_page_switcher.rhai",
             r#"
 // Band Page Switcher. Map bands to the names of your workspace pages.

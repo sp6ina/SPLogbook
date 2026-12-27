@@ -112,8 +112,7 @@ pub fn render_user_manual_window(app: &mut SpLogApp, ctx: &egui::Context) {
                         .desired_width(260.0),
                 );
                 if !search_query.is_empty()
-                    && ui
-                        .small_button("✕")
+                    && crate::gui::a11y::named(ui.small_button("✖"), tr(key::BTN_CLEAR, lang))
                         .on_hover_text(tr(key::BTN_CLEAR, lang))
                         .clicked()
                 {

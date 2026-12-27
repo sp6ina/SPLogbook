@@ -166,7 +166,7 @@ fn render_tools(
         }
         if let Some(combo) = &editor.search_key {
             ui.monospace(combo.to_string());
-            if a11y::named(ui.button("✕"), tr(key::BTN_CLEAR, lang)).clicked() {
+            if a11y::named(ui.button("✖"), tr(key::BTN_CLEAR, lang)).clicked() {
                 editor.search_key = None;
             }
         }
@@ -390,7 +390,7 @@ fn render_action(
             }
             if keys[slot].is_some() {
                 let turn_off = tr(key::KEYS_TURN_OFF, lang);
-                let button = a11y::named_with(ui.small_button("✕"), || {
+                let button = a11y::named_with(ui.small_button("✖"), || {
                     format!("{turn_off}: {name}, {text}")
                 });
                 if button.on_hover_text(turn_off).clicked() {

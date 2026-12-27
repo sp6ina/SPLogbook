@@ -179,11 +179,11 @@ fn v160_1c3_every_view_shows_the_contest_status() {
     app.end_contest_session();
     app.poll_log_pipeline();
     assert_eq!(shown(&table, &mut app, cluster_view, "JA1XX ⭐"), 1);
-    assert_eq!(shown(&table, &mut app, cluster_view, "DL1AA ✓"), 1);
+    assert_eq!(shown(&table, &mut app, cluster_view, "DL1AA ✔"), 1);
     let legend = legend_text(false, Language::En);
     assert_eq!(shown(&band_map, &mut app, bandmap_view, &legend), 1);
     // Bez sesji okno zawodów wygląda jak dotąd.
-    assert_eq!(shown(&window, &mut app, contest_view, "DL1AA ✓"), 1);
+    assert_eq!(shown(&window, &mut app, contest_view, "DL1AA ✔"), 1);
     assert_eq!(shown(&window, &mut app, contest_view, "K3XX"), 1);
 }
 

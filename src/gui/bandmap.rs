@@ -369,7 +369,7 @@ pub fn apply_bandmap_action(app: &mut SpLogApp, action: BandmapAction) {
 }
 
 /// Panorama pasma: paski obok siebie (do [`MAX_BANDMAP_PANES`]), „+” dodaje pasek, „×”
-/// zamyka dodatkowy, „⧉” odpina pasek do pływającego okna.
+/// zamyka dodatkowy, „🗗” odpina pasek do pływającego okna.
 pub fn render_bandmap_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
     app.gui
         .windows
@@ -714,14 +714,14 @@ fn render_pane(
                 actions.push(BandmapAction::Zoom(pane.id, 1));
             }
             if pane.detached {
-                if a11y::named(ui.small_button("⤓"), tr(key::BANDMAP_DOCK_PANE, lang))
+                if a11y::named(ui.small_button("⬇"), tr(key::BANDMAP_DOCK_PANE, lang))
                     .on_hover_text(tr(key::BANDMAP_DOCK_PANE, lang))
                     .clicked()
                 {
                     actions.push(BandmapAction::Detach(pane.id, false));
                 }
             } else if can_detach
-                && a11y::named(ui.small_button("⧉"), tr(key::BANDMAP_DETACH_PANE, lang))
+                && a11y::named(ui.small_button("🗗"), tr(key::BANDMAP_DETACH_PANE, lang))
                     .on_hover_text(tr(key::BANDMAP_DETACH_PANE, lang))
                     .clicked()
             {

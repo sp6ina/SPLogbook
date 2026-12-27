@@ -530,10 +530,10 @@ impl TabViewer for SpLogApp {
         let tile_id = tab.clone();
         let mut action_popout = false;
 
-        // `egui_dock` 0.21.1 nie ma haka na własny przycisk w pasku zakładki (są tylko ✕ oraz
+        // `egui_dock` 0.21.1 nie ma haka na własny przycisk w pasku zakładki (są tylko ✖ oraz
         // `+`), więc KAŻDY kafelek dostaje w pierwszym wierszu wektorowy przycisk odpinania
         // w prawym górnym rogu — wkomponowany w wiersz z własnymi widżetami (CAT, SPLIT,
-        // Szukaj, Spot) albo w kompaktowy wiersz bez ramek. ✕ zostaje natywnym przyciskiem zakładki.
+        // Szukaj, Spot) albo w kompaktowy wiersz bez ramek. ✖ zostaje natywnym przyciskiem zakładki.
         let palette = ui.palette();
         // Mapa świata wkomponowuje przycisk odpinania w swój pasek narzędzi (bez osobnego wiersza).
         if tile_id != "world_map" && tile_id != "waterfall" {
@@ -579,7 +579,7 @@ impl TabViewer for SpLogApp {
             ui.close();
         }
         if ui
-            .button(format!("✕ {}", tr(key::WINDOW_HIDE_TOOLTIP, lang)))
+            .button(format!("✖ {}", tr(key::WINDOW_HIDE_TOOLTIP, lang)))
             .clicked()
         {
             self.close_tile(tab);
@@ -743,7 +743,7 @@ mod app_input;
 pub mod app_export;
 
 #[path = "app_fonts.rs"]
-mod app_fonts;
+pub(crate) mod app_fonts;
 #[path = "app_large_delete.rs"]
 pub(crate) mod app_large_delete;
 #[path = "app_layout.rs"]

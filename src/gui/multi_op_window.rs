@@ -75,10 +75,12 @@ pub fn render_multi_op_window(app: &mut SpLogApp, ctx: &egui::Context) {
                             ui.label(tr(key::MULTIOP_SECRET, lang));
                             let name = tr(key::MULTIOP_SECRET, lang);
                             secret_field(ui, name, &mut app.config.lan_sync_secret, 160.0, lang);
-                            if ui
-                                .button("🎲")
-                                .on_hover_text(tr(key::MULTIOP_GENERATE_SECRET, lang))
-                                .clicked()
+                            if crate::gui::a11y::named(
+                                ui.button("🎲"),
+                                tr(key::MULTIOP_GENERATE_SECRET, lang),
+                            )
+                            .on_hover_text(tr(key::MULTIOP_GENERATE_SECRET, lang))
+                            .clicked()
                             {
                                 app.config.lan_sync_secret =
                                     crate::api::server::generate_api_key()[..32].to_string();

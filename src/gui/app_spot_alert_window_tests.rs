@@ -262,8 +262,8 @@ fn v160_1d_the_preview_agrees_with_the_alerts_and_stays_silent() {
     assert!(place(en(key::ALERTS_PREVIEW_TITLE)) < place(en(key::ALERTS_RULE_NAME)));
     let texts = settle(&ctx, &mut app, body).label_texts();
     for expected in [
-        "✗ Award status: not met",
-        "✗ Bands: not met",
+        "✖ Award status: not met",
+        "✖ Bands: not met",
         "The rule does not match: DL2XX · 15m · 21010.0 kHz",
     ] {
         assert!(texts.iter().any(|text| text == expected), "{texts:?}");

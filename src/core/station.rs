@@ -18,6 +18,9 @@ pub struct StationProfile {
     pub pga_gmina: Option<String>,
     pub sota_ref: Option<String>,
     pub pota_ref: Option<String>,
+    /// Własny obszar WWFF; profile zapisane przed `v1.6.0` go nie mają.
+    #[serde(default)]
+    pub wwff_ref: Option<String>,
     pub power_watts: u32,
     pub default_rig: Option<String>,
     pub default_antenna: Option<String>,
@@ -38,6 +41,7 @@ impl Default for StationProfile {
             pga_gmina: None,
             sota_ref: None,
             pota_ref: None,
+            wwff_ref: None,
             power_watts: 100,
             default_rig: None,
             default_antenna: None,

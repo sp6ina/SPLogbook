@@ -137,10 +137,11 @@ pub fn render_station_ledger_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                                 {
                                     item_to_edit = Some(item.clone());
                                 }
-                                if ui
-                                    .button(egui::RichText::new("🗑").color(palette.danger))
-                                    .clicked()
-                                {
+                                let delete =
+                                    ui.button(egui::RichText::new("🗑").color(palette.danger));
+                                let name =
+                                    || format!("{}: {}", tr(key::BTN_DELETE, lang), item.model);
+                                if crate::gui::a11y::named_with(delete, name).clicked() {
                                     item_to_delete = Some(item.id.clone());
                                 }
                             });
@@ -217,7 +218,7 @@ pub fn render_station_ledger_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 ui.horizontal(|ui| {
                     if ui
                         .button(
-                            egui::RichText::new(format!("💾 {}", tr(key::BTN_SAVE, lang)))
+                            egui::RichText::new(tr(key::BTN_SAVE_ITEM, lang))
                                 .strong()
                                 .color(palette.text_primary),
                         )

@@ -85,7 +85,7 @@ impl DrillFilter {
             DrillFilter::Month(m) => format!("📅 {m}"),
             DrillFilter::Hour(h) => format!("⏰ {h:02}:00"),
             DrillFilter::Worked(slot) => format!(
-                "🗂 {} · {} · {}",
+                "📂 {} · {} · {}",
                 slot.call.as_ref().unwrap_or(&slot.country.1),
                 slot.band,
                 class_name(slot.class, lang)

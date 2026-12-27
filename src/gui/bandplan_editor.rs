@@ -362,9 +362,9 @@ impl BandPlanEditor {
                 for def in AMATEUR_BANDS {
                     ui.horizontal(|ui| {
                         let mut shown = self.preview.iter().any(|p| p == def.name);
-                        if ui
-                            .checkbox(&mut shown, "")
-                            .on_hover_text(tr(key::BANDPLAN_IN_PREVIEW, lang))
+                        let hint = tr(key::BANDPLAN_IN_PREVIEW, lang);
+                        let tick = ui.checkbox(&mut shown, "").on_hover_text(hint);
+                        if crate::gui::a11y::named_with(tick, || format!("{hint}: {}", def.name))
                             .changed()
                         {
                             if shown {
@@ -472,10 +472,12 @@ impl BandPlanEditor {
                                             .changed();
                                     }
                                 });
-                            if ui
-                                .small_button("🗑")
-                                .on_hover_text(tr(key::BTN_DELETE, lang))
-                                .clicked()
+                            if crate::gui::a11y::named(
+                                ui.small_button("🗑"),
+                                tr(key::BTN_DELETE, lang),
+                            )
+                            .on_hover_text(tr(key::BTN_DELETE, lang))
+                            .clicked()
                             {
                                 remove = Some(index);
                             }

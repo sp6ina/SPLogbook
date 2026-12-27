@@ -431,10 +431,27 @@ pub fn render_online_sync_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                             i + 1,
                                             callbook_source_label(*src, lang)
                                         ));
-                                        if i > 0 && ui.small_button("⏶").clicked() {
+                                        let source = callbook_source_label(*src, lang);
+                                        let name =
+                                            |key| move || format!("{}: {source}", tr(key, lang));
+                                        let up = name(key::A11Y_MOVE_UP);
+                                        let down = name(key::A11Y_MOVE_DOWN);
+                                        if i > 0
+                                            && crate::gui::a11y::named_with(
+                                                ui.small_button("⏶"),
+                                                up,
+                                            )
+                                            .clicked()
+                                        {
                                             move_up = Some(i);
                                         }
-                                        if i + 1 < len && ui.small_button("⏷").clicked() {
+                                        if i + 1 < len
+                                            && crate::gui::a11y::named_with(
+                                                ui.small_button("⏷"),
+                                                down,
+                                            )
+                                            .clicked()
+                                        {
                                             move_down = Some(i);
                                         }
                                     });

@@ -338,9 +338,11 @@ impl SpLogApp {
             if let Some(manual) = &mut self.entry.manual {
                 manual.live.my_refs.pota = prof.pota_ref.clone().unwrap_or_default();
                 manual.live.my_refs.sota = prof.sota_ref.clone().unwrap_or_default();
+                manual.live.my_refs.wwff = prof.wwff_ref.clone().unwrap_or_default();
             } else {
                 self.entry.my_refs.pota = prof.pota_ref.clone().unwrap_or_default();
                 self.entry.my_refs.sota = prof.sota_ref.clone().unwrap_or_default();
+                self.entry.my_refs.wwff = prof.wwff_ref.clone().unwrap_or_default();
             }
             self.log_view.bump_revision();
             self.contest.invalidate_score();

@@ -54,11 +54,13 @@ pub fn render_welcome_wizard(app: &mut SpLogApp, ctx: &egui::Context) {
                 );
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // Dedykowany przycisk [✕] w nagłówku
-                    if ui
-                        .button(egui::RichText::new(" ✕ ").size(13.0).strong())
-                        .on_hover_text(tr(key::BTN_CANCEL, lang))
-                        .clicked()
+                    // Dedykowany przycisk [✖] w nagłówku
+                    if crate::gui::a11y::named(
+                        ui.button(egui::RichText::new(" ✖ ").size(13.0).strong()),
+                        tr(key::BTN_CANCEL, lang),
+                    )
+                    .on_hover_text(tr(key::BTN_CANCEL, lang))
+                    .clicked()
                     {
                         close_wizard = true;
                     }

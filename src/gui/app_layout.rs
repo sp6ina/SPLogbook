@@ -345,8 +345,7 @@ impl SpLogApp {
                         // Elastycznie: min. 150 px, max. 200 px (miejsce na 🔄 i 🗗 po prawej).
                         .desired_width((ui.available_width() - 90.0).clamp(150.0, 200.0)),
                 );
-                if ui
-                    .button("🔄")
+                if crate::gui::a11y::named(ui.button("🔄"), tr(key::BTN_REFRESH, lang))
                     .on_hover_text(tr(key::BTN_REFRESH, lang))
                     .clicked()
                 {

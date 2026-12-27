@@ -319,7 +319,7 @@ fn v160_5b_the_radio_window_holds_the_login() {
     assert_eq!(app.config.kenwood_lan_logins.len(), 2);
 
     let (tree, _) = frame(&mut app, Vec::new());
-    frame(&mut app, tree.click_events("🗑"));
+    frame(&mut app, tree.click_events("Delete"));
     let left = app.config.cat_station.as_ref().unwrap();
     assert_eq!(left.rigs.len(), 1);
     let rx = left.active_rx.as_ref().map(|rx| &rx.rig_id);

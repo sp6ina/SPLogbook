@@ -169,7 +169,7 @@ fn countries(
         let mut removed = None;
         for dxcc in chosen.iter().copied() {
             let name = name(dxcc);
-            let remove = ui.button(format!("{name} ✕"));
+            let remove = ui.button(format!("{name} ✖"));
             let remove = a11y::named_with(remove, || {
                 Msg::new(key::ALERTS_COUNTRY_REMOVE)
                     .arg("name", &name)

@@ -35,7 +35,7 @@ pub(crate) fn reference_cell(
     for (award, new) in refs {
         let (icon, color) = match award.program {
             AwardProgram::Pota => ("🌲", palette.success),
-            AwardProgram::Sota => ("⛰️", palette.warning),
+            AwardProgram::Sota => ("🗻", palette.warning),
             AwardProgram::Wwff => ("🌿", palette.success),
         };
         let gap = if text.is_empty() { "" } else { "  " };

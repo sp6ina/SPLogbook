@@ -204,7 +204,7 @@ pub fn render_workspace_profiles_window(app: &mut SpLogApp, ctx: &egui::Context)
                                     }
                                     if icon_button(
                                         ui,
-                                        "⤓",
+                                        "⬇",
                                         key::WS_PROFILES_EXPORT_HINT,
                                         &profile.name,
                                         lang,

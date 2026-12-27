@@ -383,7 +383,7 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 reference_fields::is_shown(ui, enabled, value, egui::Id::new(id))
             };
             if shown(ui, visible.iota, &app.entry.iota, "qso_entry_iota") {
-                ui.label(format!("🏝 {}:", tr(key::QSO_IOTA, lang)));
+                ui.label(format!("🌴 {}:", tr(key::QSO_IOTA, lang)));
                 ui.horizontal(|ui| {
                     let iota_resp = a11y::named(
                         ui.add(
@@ -472,7 +472,7 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             ui.label("");
             ui.horizontal(|ui| {
                 if let Some(ref mgr_rec) = app.entry.active_qsl_manager_record {
-                    ui.colored_label(palette.success, format!("✓ Mgr: {}", mgr_rec.manager));
+                    ui.colored_label(palette.success, format!("✔ Mgr: {}", mgr_rec.manager));
                 }
                 if side_button(ui, tr(key::QSO_BTN_PHOTO, lang))
                     .on_hover_text(tr(key::QSO_SHOW_PHOTO_TOOLTIP, lang))
@@ -645,7 +645,7 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 ui.colored_label(
                     palette.text_primary,
                     format!(
-                        "🧭 {} | {:.0}°",
+                        "⌖ {} | {:.0}°",
                         app.active_distance_display(),
                         app.entry.active_bearing_deg
                     ),
@@ -773,7 +773,7 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 }
                 if award_st.is_new_iota {
                     ui.label(
-                        egui::RichText::new(format!("🏝 {}", tr(key::QSO_BADGE_NEW_IOTA, lang)))
+                        egui::RichText::new(format!("🌴 {}", tr(key::QSO_BADGE_NEW_IOTA, lang)))
                             .color(palette.series(5))
                             .strong(),
                     );
@@ -814,7 +814,7 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             );
             if side_button(
                 ui,
-                egui::RichText::new(format!("🧭 SP ({:.0}°)", app.entry.active_bearing_deg))
+                egui::RichText::new(format!("⌖ SP ({:.0}°)", app.entry.active_bearing_deg))
                     .small()
                     .strong(),
             )

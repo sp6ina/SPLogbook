@@ -496,3 +496,68 @@ fn v160_2c_the_reference_fields_fit_a_narrow_panel_in_every_language() {
         }
     }
 }
+
+/// Własny obszar WWFF z profilu stacji trafia do formularza tą samą drogą co SOTA i POTA:
+/// przy starcie, przy zmianie profilu i do zapisanego QSO. Stary profil wczytuje się bez niego.
+#[test]
+fn v160_5b_the_station_profile_fills_the_own_wwff_area() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = status_app(dir.path());
+    let mut portable = app.config.station.clone();
+    portable.id = "portable".to_string();
+    portable.sota_ref = Some("SP/BZ-001".to_string());
+    portable.wwff_ref = Some("SPFF-0001".to_string());
+    let mut home = portable.clone();
+    home.id = "home".to_string();
+    home.sota_ref = None;
+    home.wwff_ref = None;
+
+    let mut json = serde_json::to_value(&portable).unwrap();
+    assert_eq!(json["wwff_ref"], "SPFF-0001");
+    json.as_object_mut().unwrap().remove("wwff_ref");
+    let old: crate::core::station::StationProfile = serde_json::from_value(json).unwrap();
+    assert_eq!(
+        (old.wwff_ref, old.sota_ref.as_deref()),
+        (None, Some("SP/BZ-001"))
+    );
+
+    app.config.entry_fields.my_wwff = false;
+    app.config.station_profiles = vec![home, portable.clone()];
+    app.activate_station_profile("portable");
+    assert_eq!(app.entry.my_refs.wwff, "SPFF-0001");
+    let ctx = egui::Context::default();
+    let shown = |app: &mut SpLogApp| {
+        let tree = v150_a11y_tree(&ctx, app, Vec::new(), FORM);
+        tree.node(egui::Id::new("qso_entry_my_wwff")).is_some()
+    };
+    assert!(shown(&mut app), "a hidden field with a value is shown");
+    ready_to_save(&mut app, "SP9WFF");
+    app.save_qso();
+    assert_eq!(
+        saved(&app, "SP9WFF").my_wwff_ref.as_deref(),
+        Some("SPFF-0001")
+    );
+
+    app.activate_station_profile("home");
+    assert_eq!(app.entry.my_refs.wwff, "");
+    assert!(!shown(&mut app));
+
+    // Zaległe QSO ma własne referencje; profil zmienia tylko te do pracy na żywo.
+    app.enter_manual_time();
+    app.entry.my_refs.wwff = "DLFF-0009".to_string();
+    app.activate_station_profile("portable");
+    assert_eq!(app.entry.my_refs.wwff, "DLFF-0009");
+    let live = app
+        .entry
+        .manual
+        .as_ref()
+        .map(|m| m.live.my_refs.wwff.clone());
+    assert_eq!(live.as_deref(), Some("SPFF-0001"));
+
+    let mut config = app.config.clone();
+    config.station = portable;
+    assert_eq!(
+        crate::gui::state::QsoEntryState::new(&config).my_refs.wwff,
+        "SPFF-0001"
+    );
+}

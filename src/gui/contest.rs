@@ -122,7 +122,7 @@ pub fn render_custom_contest_editor(app: &mut SpLogApp, ctx: &egui::Context) {
                         tr(key::CONTEST_DESCRIPTION_LABEL, lang),
                     );
 
-                    if ui.button(tr(key::BTN_SAVE, lang)).clicked()
+                    if ui.button(tr(key::BTN_SAVE_ITEM, lang)).clicked()
                         && !app.contest.custom_draft.name.is_empty()
                     {
                         save_custom_contest_draft(
@@ -631,7 +631,7 @@ pub fn render_contest_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 match parse_received(fields, &app.entry.exchange, cut) {
                     Ok(parsed) => {
                         ui.label(
-                            egui::RichText::new(format!("✓ {}", exchange_summary(&parsed, lang)))
+                            egui::RichText::new(format!("✔ {}", exchange_summary(&parsed, lang)))
                                 .color(palette.success),
                         );
                     }

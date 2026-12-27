@@ -35,7 +35,7 @@ async fn v160_2a_cut_numbers_are_previewed_and_saved_as_digits() {
         let mut desk = contest("CW").await;
         desk.app.entry.callsign = call.to_string();
         desk.app.entry.exchange = typed.to_string();
-        assert!(shows(&mut desk, "✓ RST 599 · Strefa 15"), "{typed}");
+        assert!(shows(&mut desk, "✔ RST 599 · Strefa 15"), "{typed}");
         assert_eq!(desk.app.entry.exchange, typed, "the entry is not rewritten");
         desk.key(Key::Enter, Modifiers::NONE);
         let saved = desk.saved();
@@ -56,10 +56,10 @@ async fn v160_2a_the_other_meaning_is_only_shown() {
     desk.app.entry.callsign = "K1ABC".to_string();
     desk.app.entry.exchange = "5NN NE".to_string();
     let labels = desk.frame(Vec::new()).label_texts();
-    let preview = labels.iter().find(|l| l.starts_with('✓'));
+    let preview = labels.iter().find(|l| l.starts_with('✔'));
     assert_eq!(
         preview.map(String::as_str),
-        Some("✓ RST 599 · State NE · possible too — power: 95"),
+        Some("✔ RST 599 · State NE · possible too — power: 95"),
         "{labels:?}"
     );
     desk.key(Key::Enter, Modifiers::NONE);

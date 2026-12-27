@@ -37,6 +37,41 @@ impl CsvDelimiter {
     }
 }
 
+/// Jak zapisać pola CSV. Sam separator oznacza zapis bez zabezpieczenia dla arkusza.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CsvDialect {
+    pub delimiter: CsvDelimiter,
+    /// Tekst, który arkusz mógłby wykonać jak formułę, dostaje na początku apostrof.
+    pub spreadsheet_safe: bool,
+}
+
+impl From<CsvDelimiter> for CsvDialect {
+    fn from(delimiter: CsvDelimiter) -> Self {
+        Self {
+            delimiter,
+            spreadsheet_safe: false,
+        }
+    }
+}
+
+/// Tekst bezpieczny dla arkusza: początek z listy OWASP „CSV Injection” dostaje apostrof.
+/// Liczby i raporty (`+05`, `-12`) zostają. Nie każdy program traktuje apostrof tak samo.
+#[must_use]
+pub fn spreadsheet_text(value: &str) -> std::borrow::Cow<'_, str> {
+    let risky = value.starts_with([
+        '=', '+', '-', '@', '\t', '\r', '\n', '\u{ff1d}', '\u{ff0b}', '\u{ff0d}', '\u{ff20}',
+    ]);
+    let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let number = digits.starts_with(|c: char| c.is_ascii_digit())
+        && digits.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && digits.matches('.').count() <= 1;
+    if risky && !number {
+        format!("'{value}").into()
+    } else {
+        value.into()
+    }
+}
+
 /// Kolumna możliwa do wyeksportowania do CSV (podzbiór pól `QsoRecord`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CsvColumn {
@@ -80,6 +115,10 @@ pub enum CsvColumn {
     MyState,
     MyPotaRef,
     MySotaRef,
+    WwffRef,
+    MyWwffRef,
+    OwnCall,
+    Operator,
     VuccGrids,
 }
 
@@ -126,6 +165,10 @@ impl CsvColumn {
         CsvColumn::MyState,
         CsvColumn::MyPotaRef,
         CsvColumn::MySotaRef,
+        CsvColumn::WwffRef,
+        CsvColumn::MyWwffRef,
+        CsvColumn::OwnCall,
+        CsvColumn::Operator,
         CsvColumn::VuccGrids,
     ];
 
@@ -172,6 +215,10 @@ impl CsvColumn {
             CsvColumn::MyState => "my_state",
             CsvColumn::MyPotaRef => "my_pota_ref",
             CsvColumn::MySotaRef => "my_sota_ref",
+            CsvColumn::WwffRef => "wwff_ref",
+            CsvColumn::MyWwffRef => "my_wwff_ref",
+            CsvColumn::OwnCall => "station_callsign",
+            CsvColumn::Operator => "operator",
             CsvColumn::VuccGrids => "vucc_grids",
         }
     }
@@ -219,6 +266,10 @@ impl CsvColumn {
             CsvColumn::MyState => "Mój stan",
             CsvColumn::MyPotaRef => "Mój POTA Ref",
             CsvColumn::MySotaRef => "Mój SOTA Ref",
+            CsvColumn::WwffRef => "WWFF Ref",
+            CsvColumn::MyWwffRef => "My WWFF Ref",
+            CsvColumn::OwnCall => "Własny znak",
+            CsvColumn::Operator => "Operator",
             CsvColumn::VuccGrids => "VUCC Grids",
         }
     }
@@ -266,6 +317,10 @@ impl CsvColumn {
             CsvColumn::MyState => "MY_STATE",
             CsvColumn::MyPotaRef => "MY_POTA_REF",
             CsvColumn::MySotaRef => "MY_SOTA_REF",
+            CsvColumn::WwffRef => "WWFF_REF",
+            CsvColumn::MyWwffRef => "MY_WWFF_REF",
+            CsvColumn::OwnCall => "STATION_CALLSIGN",
+            CsvColumn::Operator => "OPERATOR",
             CsvColumn::VuccGrids => "VUCC_GRIDS",
         }
     }
@@ -313,6 +368,10 @@ impl CsvColumn {
             CsvColumn::MyState => qso.my_state.clone().unwrap_or_default(),
             CsvColumn::MyPotaRef => qso.my_pota_ref.clone().unwrap_or_default(),
             CsvColumn::MySotaRef => qso.my_sota_ref.clone().unwrap_or_default(),
+            CsvColumn::WwffRef => qso.wwff_ref.clone().unwrap_or_default(),
+            CsvColumn::MyWwffRef => qso.my_wwff_ref.clone().unwrap_or_default(),
+            CsvColumn::OwnCall => qso.station_callsign.clone().unwrap_or_default(),
+            CsvColumn::Operator => qso.operator.clone().unwrap_or_default(),
             CsvColumn::VuccGrids => qso.vucc_grids.clone().unwrap_or_default(),
         }
     }
@@ -362,15 +421,16 @@ pub fn escape_field(value: &str, delimiter: u8) -> String {
 pub fn export_csv(
     qsos: &[QsoRecord],
     columns: &[CsvColumn],
-    delimiter: CsvDelimiter,
+    dialect: impl Into<CsvDialect>,
     include_header: bool,
 ) -> String {
+    let dialect = dialect.into();
     let mut out = String::new();
     if include_header {
-        out.push_str(&csv_header_line(columns, delimiter));
+        out.push_str(&csv_header_line(columns, dialect.delimiter));
     }
     for qso in qsos {
-        out.push_str(&csv_row_line(qso, columns, delimiter));
+        out.push_str(&csv_row_line(qso, columns, dialect));
     }
     out
 }
@@ -387,12 +447,18 @@ pub fn csv_header_line(columns: &[CsvColumn], delimiter: CsvDelimiter) -> String
 
 /// Jeden wiersz danych CSV z `\r\n`.
 #[must_use]
-pub fn csv_row_line(qso: &QsoRecord, columns: &[CsvColumn], delimiter: CsvDelimiter) -> String {
-    let delim = (delimiter.as_byte() as char).to_string();
-    let row: Vec<String> = columns
-        .iter()
-        .map(|c| escape_field(&c.value(qso), delimiter.as_byte()))
-        .collect();
+pub fn csv_row_line(qso: &QsoRecord, columns: &[CsvColumn], dialect: CsvDialect) -> String {
+    let delimiter = dialect.delimiter.as_byte();
+    let delim = (delimiter as char).to_string();
+    let cell = |column: &CsvColumn| {
+        let value = column.value(qso);
+        if dialect.spreadsheet_safe {
+            escape_field(&spreadsheet_text(&value), delimiter)
+        } else {
+            escape_field(&value, delimiter)
+        }
+    };
+    let row: Vec<String> = columns.iter().map(cell).collect();
     let mut line = row.join(&delim);
     line.push_str("\r\n");
     line
@@ -487,5 +553,64 @@ mod tests {
         assert_eq!(fmt_mhz(14.025), "14.025");
         assert_eq!(fmt_mhz(7.0), "7");
         assert_eq!(fmt_mhz(14.025_000_001), "14.025");
+    }
+
+    /// `F-LOW-04`: tekst, który arkusz policzyłby jak formułę, jest zabezpieczony; raporty,
+    /// liczby i daty zostają, a bez opcji plik jest taki sam jak dawniej.
+    #[test]
+    fn v160_5b_a_spreadsheet_does_not_run_text_from_the_log() {
+        for text in [
+            "=HYPERLINK(\"http://x\")",
+            "+cmd|' /C calc'!A0",
+            "-1+2",
+            "@SUM(1)",
+            "\t=1",
+            "\r=1",
+            "\n=1",
+            "＝1",
+            "＋1",
+            "－1",
+            "＠x",
+            "+",
+            "-",
+            "+1.2.3",
+        ] {
+            assert_eq!(spreadsheet_text(text), format!("'{text}"), "{text:?}");
+        }
+        for text in [
+            "",
+            "+05",
+            "-12",
+            "599",
+            "-12.5",
+            "20260723",
+            "SP6INA",
+            "14.025",
+            "a=b",
+            "Jan-Maria",
+        ] {
+            assert_eq!(spreadsheet_text(text), text, "{text:?}");
+        }
+        let mut qso = QsoRecord::new("SP6AAA", "20m", "FT8");
+        qso.rst_sent = "-12".into();
+        qso.comment = Some("=1;2".into());
+        qso.station_callsign = Some("SP6INA".into());
+        qso.my_wwff_ref = Some("SPFF-0001".into());
+        let columns = [
+            CsvColumn::RstSent,
+            CsvColumn::Comment,
+            CsvColumn::OwnCall,
+            CsvColumn::MyWwffRef,
+        ];
+        let row = |spreadsheet_safe| {
+            let delimiter = CsvDelimiter::Semicolon;
+            let dialect = CsvDialect {
+                delimiter,
+                spreadsheet_safe,
+            };
+            csv_row_line(&qso, &columns, dialect)
+        };
+        assert_eq!(row(true), "-12;\"'=1;2\";SP6INA;SPFF-0001\r\n");
+        assert_eq!(row(false), "-12;\"=1;2\";SP6INA;SPFF-0001\r\n");
     }
 }

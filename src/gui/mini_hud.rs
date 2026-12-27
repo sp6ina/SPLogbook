@@ -373,7 +373,7 @@ fn render_hud_body(app: &mut SpLogApp, ui: &mut egui::Ui, exit_compact: &mut boo
                     ui.colored_label(
                         palette.warning,
                         format!(
-                            "🧭 {} | {:.0}°",
+                            "⌖ {} | {:.0}°",
                             app.active_distance_display(),
                             app.entry.active_bearing_deg
                         ),

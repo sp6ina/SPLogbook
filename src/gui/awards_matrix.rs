@@ -218,7 +218,7 @@ fn render_tab_dxcc(
                         let confirmed = matrix.confirmed.get(bi).is_some_and(|row| row[mi]);
 
                         if confirmed {
-                            ui.label(egui::RichText::new("✓ C").color(palette.success).strong());
+                            ui.label(egui::RichText::new("✔ C").color(palette.success).strong());
                         } else if worked {
                             ui.label(egui::RichText::new("● W").color(palette.warning));
                         } else {
@@ -275,7 +275,7 @@ fn render_tab_waz(ui: &mut egui::Ui, awards: &crate::core::awards::AwardsEngine,
                     let is_wrk = awards.worked_waz().contains(&zone);
 
                     let (color, mark) = if is_conf {
-                        (palette.success, "✓")
+                        (palette.success, "✔")
                     } else if is_wrk {
                         (palette.warning, "●")
                     } else {
@@ -338,7 +338,7 @@ fn render_tab_was(ui: &mut egui::Ui, awards: &crate::core::awards::AwardsEngine,
                     let is_wrk = awards.worked_was().contains(*st);
 
                     let (color, mark) = if is_conf {
-                        (palette.success, "✓")
+                        (palette.success, "✔")
                     } else if is_wrk {
                         (palette.warning, "●")
                     } else {
@@ -581,9 +581,9 @@ fn render_tab_other(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
         ui.horizontal_wrapped(|ui| {
             let names = [
                 "🏷 WPX",
-                "🏝 IOTA",
+                "🌴 IOTA",
                 "📡 VUCC",
-                "⛰ SOTA",
+                "🗻 SOTA",
                 "🌲 POTA",
                 "🇵🇱 PGA",
                 "🌍 WWFF",
@@ -1205,7 +1205,7 @@ fn render_sponsor_bar(app: &mut SpLogApp, ui: &mut egui::Ui, views: &AwardViews,
 fn status_cell(ui: &mut egui::Ui, status: SlotStatus) -> egui::Response {
     let palette = ui.palette();
     let text = match status {
-        SlotStatus::Confirmed => egui::RichText::new("✓").color(palette.success).strong(),
+        SlotStatus::Confirmed => egui::RichText::new("✔").color(palette.success).strong(),
         SlotStatus::Worked => egui::RichText::new("●").color(palette.warning),
         SlotStatus::Needed => egui::RichText::new("-").color(palette.text_muted),
     };

@@ -7,7 +7,7 @@
 //! separator oraz to, czy dołączyć nagłówek. Właściwy zapis do pliku wykonuje
 //! `SpLogApp::perform_csv_export` na podstawie zwróconego żądania.
 
-use crate::core::csv_export::{CsvColumn, CsvDelimiter};
+use crate::core::csv_export::{CsvColumn, CsvDelimiter, CsvDialect};
 use crate::core::i18n::{Language, key, tr};
 use eframe::egui;
 
@@ -34,7 +34,7 @@ impl CsvExportScope {
 pub struct CsvExportRequest {
     pub scope: CsvExportScope,
     pub columns: Vec<CsvColumn>,
-    pub delimiter: CsvDelimiter,
+    pub dialect: CsvDialect,
     pub include_header: bool,
 }
 
@@ -42,6 +42,7 @@ pub struct CsvExportDialog {
     pub is_open: bool,
     selected_columns: Vec<CsvColumn>,
     delimiter: CsvDelimiter,
+    spreadsheet_safe: bool,
     include_header: bool,
     scope: CsvExportScope,
 }
@@ -75,6 +76,7 @@ impl CsvExportDialog {
             is_open: false,
             selected_columns: Self::default_columns(),
             delimiter: CsvDelimiter::Comma,
+            spreadsheet_safe: true,
             include_header: true,
             scope: CsvExportScope::All,
         }
@@ -168,6 +170,11 @@ impl CsvExportDialog {
 
                 ui.add_space(4.0);
                 ui.checkbox(&mut self.include_header, tr(key::CSV_INCLUDE_HEADER, lang));
+                ui.checkbox(
+                    &mut self.spreadsheet_safe,
+                    tr(key::CSV_SPREADSHEET_SAFE, lang),
+                )
+                .on_hover_text(tr(key::CSV_SPREADSHEET_SAFE_TIP, lang));
 
                 ui.add_space(8.0);
                 ui.separator();
@@ -229,7 +236,10 @@ impl CsvExportDialog {
             Some(CsvExportRequest {
                 scope: self.scope,
                 columns: self.ordered_selection(),
-                delimiter: self.delimiter,
+                dialect: CsvDialect {
+                    delimiter: self.delimiter,
+                    spreadsheet_safe: self.spreadsheet_safe,
+                },
                 include_header: self.include_header,
             })
         } else {
@@ -290,8 +300,55 @@ fn column_label(column: CsvColumn, lang: Language) -> &'static str {
         CsvColumn::MyState => key::CSV_COL_MY_STATE,
         CsvColumn::MyPotaRef => key::QSO_MY_POTA,
         CsvColumn::MySotaRef => key::QSO_MY_SOTA,
+        CsvColumn::OwnCall => key::CSV_COL_OWN_CALL,
+        CsvColumn::Operator => key::STATION_OPERATOR,
+        CsvColumn::WwffRef => key::QSO_WWFF,
+        CsvColumn::MyWwffRef => key::QSO_MY_WWFF,
         // Nazwa własna programu dyplomowego.
         CsvColumn::VuccGrids => return column.label(),
     };
     tr(k, lang)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::a11y::audit::capture;
+
+    /// Nowe kolumny są do wyboru, ale nie wchodzą same do wybranych; zabezpieczenie dla arkusza
+    /// jest domyślnie włączone i zapisane w żądaniu.
+    #[test]
+    fn v160_5b_new_columns_wait_for_a_choice_and_spreadsheet_safety_is_on() {
+        let mut dialog = CsvExportDialog::new();
+        let before = dialog.ordered_selection();
+        for column in [
+            CsvColumn::WwffRef,
+            CsvColumn::MyWwffRef,
+            CsvColumn::OwnCall,
+            CsvColumn::Operator,
+        ] {
+            assert!(!before.contains(&column), "{column:?}");
+        }
+        dialog.set_selected(CsvColumn::OwnCall, true);
+        dialog.set_selected(CsvColumn::Comment, false);
+        dialog.open();
+        let after = dialog.ordered_selection();
+        assert!(after.contains(&CsvColumn::OwnCall) && !after.contains(&CsvColumn::Comment));
+
+        assert!(dialog.spreadsheet_safe);
+        for lang in Language::ALL {
+            let ctx = egui::Context::default();
+            let tree = capture(&ctx, Vec::new(), |ui| {
+                dialog.render(&ui.ctx().clone(), lang);
+            });
+            for name in [
+                key::CSV_SPREADSHEET_SAFE,
+                key::CSV_COL_OWN_CALL,
+                key::QSO_MY_WWFF,
+            ] {
+                let name = tr(name, lang);
+                assert!(tree.has_label(name), "{lang:?}: {name}");
+            }
+        }
+    }
 }

@@ -262,7 +262,7 @@ impl QslDesignerDialog {
                 // Kalibracja drukarki
                 ui.separator();
                 ui.collapsing(
-                    format!("🖨 {}", tr(key::QSL_PRINT_CALIBRATION, lang)),
+                    format!("🖶 {}", tr(key::QSL_PRINT_CALIBRATION, lang)),
                     |ui| {
                         ui.horizontal(|ui| {
                             ui.label(tr(key::QSL_MARGIN_LEFT, lang));

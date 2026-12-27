@@ -18,7 +18,7 @@ pub fn render_satellites_window(app: &mut SpLogApp, ctx: &egui::Context) {
         let ((), captured_geo) = app.show_floating_viewport(
             ctx,
             egui::ViewportId::from_hash_of("satellites_viewport"),
-            format!("🛰 {} - SPLogbook", tr(key::SAT_WINDOW_TITLE, lang)),
+            format!("📡 {} - SPLogbook", tr(key::SAT_WINDOW_TITLE, lang)),
             [400.0, 340.0],
             [280.0, 200.0],
             app.views.panel_satellites.saved_pos,
@@ -78,7 +78,7 @@ pub fn render_satellites_window(app: &mut SpLogApp, ctx: &egui::Context) {
     let default_size = [right_w.max(340.0), 300.0];
 
     let mut win = egui::Window::new(
-        egui::RichText::new(format!("   🛰 {}", tr(key::SAT_WINDOW_TITLE, lang)))
+        egui::RichText::new(format!("   📡 {}", tr(key::SAT_WINDOW_TITLE, lang)))
             .size(12.0)
             .strong(),
     )
@@ -261,7 +261,7 @@ pub fn render_satellites_content(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 tune_clicked = true;
             }
             if ui
-                .button(format!("🧭 {}", tr(key::SAT_POINT_ROTOR, lang)))
+                .button(format!("⌖ {}", tr(key::SAT_POINT_ROTOR, lang)))
                 .clicked()
             {
                 point_rotor_clicked = true;

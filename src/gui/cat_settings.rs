@@ -162,8 +162,7 @@ pub fn render_cat_settings_window(app: &mut SpLogApp, ctx: &egui::Context) {
 
                         if station_cfg.rigs.len() > 1
                             && current_idx > 0
-                            && ui
-                                .button("🗑")
+                            && crate::gui::a11y::named(ui.button("🗑"), tr(key::BTN_DELETE, lang))
                                 .on_hover_text(tr(key::BTN_DELETE, lang))
                                 .clicked()
                         {
@@ -214,7 +213,7 @@ pub fn render_cat_settings_window(app: &mut SpLogApp, ctx: &egui::Context) {
                         let tx_btn = ui.add_enabled(
                             !is_arbiter_busy || is_current_tx,
                             egui::Button::new(format!(
-                                "🎙 {}",
+                                "🎤 {}",
                                 tr(key::CAT_SETTINGS_ACTIVE_TX, lang)
                             ))
                             .selected(is_current_tx),

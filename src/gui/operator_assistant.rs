@@ -32,8 +32,8 @@ pub struct AssistantRecommendation {
 /// Zwraca status pasma jako (ikona, kolor).
 pub fn status_style(status: BandOpeningStatus, palette: &Palette) -> (&'static str, egui::Color32) {
     match status {
-        BandOpeningStatus::Open => ("🟢", palette.success),
-        BandOpeningStatus::Marginal => ("🟡", palette.warning),
+        BandOpeningStatus::Open => ("●", palette.success),
+        BandOpeningStatus::Marginal => ("◐", palette.warning),
         BandOpeningStatus::Closed => ("🔴", palette.danger),
     }
 }
@@ -254,7 +254,7 @@ pub fn render_operator_assistant_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         );
     } else {
         for band in &rec.best_bands {
-            ui.label(format!("   🟢 {band}"));
+            ui.label(format!("   ● {band}"));
         }
     }
 

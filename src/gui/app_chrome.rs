@@ -196,7 +196,7 @@ impl SpLogApp {
                     self.trigger_country_files_import();
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if a11y::named(ui.small_button("✕"), tr(key::REF_CF_BANNER_HIDE, lang))
+                    if a11y::named(ui.small_button("✖"), tr(key::REF_CF_BANNER_HIDE, lang))
                         .on_hover_text(tr(key::REF_CF_BANNER_HIDE, lang))
                         .clicked()
                     {
@@ -246,17 +246,33 @@ impl SpLogApp {
                                 self.config.status_bar.set_visible(item, visible);
                                 changed = true;
                             }
-                            if ui
-                                .add_enabled(index > 0, egui::Button::new("⏶").small())
-                                .on_hover_text(tr(key::TOOLBAR_MOVE_LEFT, lang))
-                                .clicked()
+                            if crate::gui::a11y::named_with(
+                                ui.add_enabled(index > 0, egui::Button::new("⏶").small()),
+                                || {
+                                    format!(
+                                        "{}: {}",
+                                        tr(key::TOOLBAR_MOVE_LEFT, lang),
+                                        status_item_label(item, lang)
+                                    )
+                                },
+                            )
+                            .on_hover_text(tr(key::TOOLBAR_MOVE_LEFT, lang))
+                            .clicked()
                             {
                                 moved = Some((item, -1));
                             }
-                            if ui
-                                .add_enabled(index < last, egui::Button::new("⏷").small())
-                                .on_hover_text(tr(key::TOOLBAR_MOVE_RIGHT, lang))
-                                .clicked()
+                            if crate::gui::a11y::named_with(
+                                ui.add_enabled(index < last, egui::Button::new("⏷").small()),
+                                || {
+                                    format!(
+                                        "{}: {}",
+                                        tr(key::TOOLBAR_MOVE_RIGHT, lang),
+                                        status_item_label(item, lang)
+                                    )
+                                },
+                            )
+                            .on_hover_text(tr(key::TOOLBAR_MOVE_RIGHT, lang))
+                            .clicked()
                             {
                                 moved = Some((item, 1));
                             }
@@ -561,7 +577,7 @@ impl SpLogApp {
         }
     }
 
-    /// Rysuje widoczne toasty (maks. kilka naraz, najstarszy u góry) i obsługuje ✕.
+    /// Rysuje widoczne toasty (maks. kilka naraz, najstarszy u góry) i obsługuje ✖.
     pub(crate) fn render_toasts(&mut self, ctx: &egui::Context) {
         let now = std::time::Instant::now();
         self.gui.chrome.toasts.tick(now);
@@ -621,7 +637,7 @@ impl SpLogApp {
                                         );
                                     });
                                     if crate::gui::a11y::named(
-                                        ui.small_button("✕"),
+                                        ui.small_button("✖"),
                                         tr(key::TOAST_DISMISS, lang),
                                     )
                                     .on_hover_text(tr(key::TOAST_DISMISS, lang))
@@ -882,7 +898,7 @@ impl SpLogApp {
                             ),
                             (
                                 palette.accent_alt,
-                                "✦",
+                                "◆",
                                 tr(key::LEGEND_ROW_CYAN_NAME, lang),
                                 tr(key::LEGEND_ROW_CYAN_DESC, lang),
                             ),

@@ -280,7 +280,7 @@ const ALLOWED_EXACT_TOKENS: &[&str] = &[
     "HamQTH",
     "K-Index",
     "A-Index",
-    "✓ C",
+    "✔ C",
     "● W",
     "1",
     "E",

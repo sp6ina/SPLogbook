@@ -295,7 +295,7 @@ impl QsoEntryState {
             my_refs: MyAwardRefs {
                 sota: config.station.sota_ref.clone().unwrap_or_default(),
                 pota: config.station.pota_ref.clone().unwrap_or_default(),
-                wwff: String::new(),
+                wwff: config.station.wwff_ref.clone().unwrap_or_default(),
             },
             ..Default::default()
         }
@@ -511,11 +511,14 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.station.sota_ref = Some("AA/BB-001".to_string());
         cfg.station.pota_ref = Some("XX-0001".to_string());
+        cfg.station.wwff_ref = Some("XXFF-0001".to_string());
         let state = QsoEntryState::new(&cfg);
         // F-19: the station profile describes the LOCAL station, so its references
         // may only appear on the local side of the entry state.
         assert_eq!(state.my_refs.sota, "AA/BB-001");
         assert_eq!(state.my_refs.pota, "XX-0001");
+        assert_eq!(state.my_refs.wwff, "XXFF-0001");
+        assert_eq!(state.wwff, "");
         assert_eq!(state.sota, "");
         assert_eq!(state.pota, "");
     }

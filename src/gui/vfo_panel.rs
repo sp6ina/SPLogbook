@@ -701,7 +701,7 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     // Sterownik Rotora Anteny
     ui.horizontal(|ui| {
         ui.label(
-            egui::RichText::new(format!("🧭 ROTOR: {:.0}°", app.cat.rotor_state.azimuth_deg))
+            egui::RichText::new(format!("⌖ ROTOR: {:.0}°", app.cat.rotor_state.azimuth_deg))
                 .size(13.0)
                 .strong()
                 .color(palette.warning),

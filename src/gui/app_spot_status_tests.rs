@@ -419,7 +419,7 @@ fn v160_the_reason_spells_out_country_band_mode_and_slot() {
             14_030.0,
             "CW",
             &[
-                "✓ worked",
+                "✔ worked",
                 "United States",
                 "Country: worked, not confirmed",
                 "Band 20m: worked, not confirmed",
@@ -637,7 +637,7 @@ fn v160_the_status_filter_is_chosen_saved_and_cleared() {
     let needed = [NewDxcc, NewBand, NewMode, NewSlot];
     assert_eq!(filter(&app), StatusFilter::Custom(StatusSet::of(&needed)));
     s17g_warm_up(&ctx, &mut app, &mut draw);
-    s17g_click_text(&ctx, &mut app, "✓ worked", 0, &mut draw);
+    s17g_click_text(&ctx, &mut app, "✔ worked", 0, &mut draw);
     let own = StatusFilter::Custom(StatusSet::of(&[NewDxcc, NewBand, NewMode, NewSlot, Worked]));
     assert_eq!(filter(&app), own);
 
