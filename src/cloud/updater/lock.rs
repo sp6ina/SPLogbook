@@ -511,7 +511,19 @@ mod tests {
         assert!(matches!(refused, Err(UpdaterError::LockContended(_))));
         assert_eq!(owner_of(root), seen.attempt_id);
         drop(busy);
-        UpdateLockGuard::acquire(root, UpdateAttemptId::generate()).unwrap();
+        // Proces uruchamiany w tej chwili przez inny test ma do `exec` kopię uchwytu `busy`,
+        // więc blokada może zniknąć chwilę po `drop`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match UpdateLockGuard::acquire(root, UpdateAttemptId::generate()) {
+                Ok(_) => break,
+                Err(UpdaterError::LockContended(_)) if std::time::Instant::now() < deadline => {
+                    assert_eq!(owner_of(root), seen.attempt_id);
+                    thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => panic!("{e:?}"),
+            }
+        }
     }
 
     #[test]
