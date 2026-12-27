@@ -5,6 +5,7 @@ use crate::core::i18n::{Language, Msg, example, key, tr};
 use crate::gui::app::SpLogApp;
 use crate::gui::secret_field::secret_field;
 use crate::gui::theme::ThemeExt;
+use crate::gui::{a11y, window_footer};
 use eframe::egui;
 
 /// Indeks ostatniej zakładki kreatora (wygląd).
@@ -28,16 +29,16 @@ pub fn render_welcome_wizard(app: &mut SpLogApp, ctx: &egui::Context) {
     // 1. Stałe ID okna oraz stały tytuł okna (niezależny od języka) eliminują reset stanu okna w egui.
     // 2. .order(egui::Order::Foreground) gwarantuje, że okno kreatora ZAWSZE pozostaje na wierzchu
     //    i nie chowa się pod oknami modułów na pulpicie MDI.
-    // 3. Bezpośrednie przyciski wyboru języka [PL] [EN] [DE] [FR] [ES] [RU] w nagłówku zamiast popupu ComboBox,
-    //    dzięki czemu kliknięcie nie wywołuje zdarzeń zamknięcia popupu ani przesłonięcia okna.
+    // 3. Bezpośrednie przyciski wyboru języka w nagłówku zamiast popupu ComboBox, dzięki czemu
+    //    kliknięcie nie wywołuje zdarzeń zamknięcia popupu ani przesłonięcia okna.
     egui::Window::new(tr(key::WIZARD_WINDOW_TITLE, lang))
         .id(egui::Id::new("splogbook_welcome_wizard"))
         .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(true)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .default_width(680.0)
-        .min_size([580.0, 540.0])
+        .default_size([680.0, 560.0])
+        .min_size([580.0, 320.0])
         .show(ctx, |ui| {
             let palette = ui.palette();
             // Nagłówek
@@ -64,47 +65,28 @@ pub fn render_welcome_wizard(app: &mut SpLogApp, ctx: &egui::Context) {
                     {
                         close_wizard = true;
                     }
-
-                    ui.add_space(8.0);
-
-                    // Bezpośrednie przyciski wyboru języka z flagami (1-klik, brak popupu)
-                    for (language, flag, name) in [
-                        (Language::Ru, "🇷🇺", "RU"),
-                        (Language::It, "🇮🇹", "IT"),
-                        (Language::Es, "🇪🇸", "ES"),
-                        (Language::Fr, "🇫🇷", "FR"),
-                        (Language::De, "🇩🇪", "DE"),
-                        (Language::En, "🇬🇧", "EN"),
-                        (Language::Pl, "🇵🇱", "PL"),
-                    ] {
-                        let is_sel = lang == language;
-                        let fill = if is_sel {
-                            palette.selection_bg
-                        } else {
-                            palette.subtle_bg
-                        };
-                        let btn = egui::Button::new(
-                            egui::RichText::new(format!("{flag} {name}"))
-                                .size(11.0)
-                                .color(if is_sel {
-                                    palette.selection_text
-                                } else {
-                                    palette.text_muted
-                                }),
-                        )
-                        .fill(fill);
-
-                        if ui.add(btn).clicked() {
-                            app.gui.appearance.language = language;
-                        }
-                    }
-
-                    ui.label(
-                        egui::RichText::new(format!("{}:", tr(key::MENU_LANGUAGE, lang)))
-                            .size(11.0)
-                            .color(palette.text_muted),
-                    );
                 });
+            });
+
+            // Przyciski języka z flagami (1 klik, bez popupu); przy braku miejsca zawijają się.
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("{}:", tr(key::MENU_LANGUAGE, lang)))
+                        .size(11.0)
+                        .color(palette.text_muted),
+                );
+                for language in Language::ALL {
+                    let code = language.code().to_uppercase();
+                    let mark = if language.is_beta() {
+                        format!(" {}", Language::BETA)
+                    } else {
+                        String::new()
+                    };
+                    let text = egui::RichText::new(format!("{} {code}{mark}", language.flag()));
+                    if language_button(ui, language, lang, text.size(11.0), egui::Vec2::ZERO) {
+                        app.gui.appearance.language = language;
+                    }
+                }
             });
 
             ui.label(
@@ -117,7 +99,7 @@ pub fn render_welcome_wizard(app: &mut SpLogApp, ctx: &egui::Context) {
             ui.add_space(4.0);
 
             // Zakladki kreatora (jak Log4OM)
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(
                     &mut app.gui.chrome.wizard_tab,
                     0,
@@ -147,72 +129,94 @@ pub fn render_welcome_wizard(app: &mut SpLogApp, ctx: &egui::Context) {
             ui.separator();
             ui.add_space(6.0);
 
-            match app.gui.chrome.wizard_tab {
-                0 => render_tab_station(app, ui, lang),
-                1 => render_tab_radio(app, ui, lang),
-                2 => render_tab_services(app, ui, lang),
-                3 => render_tab_reference(app, ui, lang),
-                _ => render_tab_appearance(app, ui, lang, ctx),
-            }
-
-            ui.add_space(12.0);
-            ui.separator();
-            ui.add_space(6.0);
-
-            // Przyciski nawigacji
-            ui.horizontal(|ui| {
-                if app.gui.chrome.wizard_tab > 0
-                    && ui
-                        .button(format!("< {}", tr(key::BTN_BACK, lang)))
-                        .clicked()
-                {
-                    app.gui.chrome.wizard_tab -= 1;
-                }
-                if app.gui.chrome.wizard_tab < LAST_TAB
-                    && ui
-                        .button(
-                            egui::RichText::new(format!("{} >", tr(key::BTN_NEXT, lang))).strong(),
-                        )
-                        .clicked()
-                {
-                    app.gui.chrome.wizard_tab += 1;
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(tr(key::BTN_CANCEL, lang)).clicked() {
-                        close_wizard = true;
-                    }
-                    if ui
-                        .button(
-                            egui::RichText::new(format!(
-                                "  {}  ",
-                                tr(key::WIZARD_SAVE_AND_START, lang)
-                            ))
-                            .size(13.0)
-                            .strong()
-                            .color(palette.text_primary),
-                        )
-                        .clicked()
-                    {
-                        app.gui.chrome.show_welcome_wizard = false;
-                        if app.digital.js8call_enabled {
-                            app.start_js8call_listener();
-                        }
-                        app.save_station_config_explicitly();
-                        close_wizard = true;
-                        app.gui.chrome.status_message = Some(
-                            Msg::new(key::WELCOME_STATION_CONFIGURED_TOAST)
-                                .arg("call", &app.config.station.callsign)
-                                .text(lang),
-                        );
-                    }
+            egui::ScrollArea::both()
+                .id_salt(("wizard_tab", app.gui.chrome.wizard_tab))
+                .auto_shrink([false, true])
+                .max_height(window_footer::room(ui))
+                .show(ui, |ui| match app.gui.chrome.wizard_tab {
+                    0 => render_tab_station(app, ui, lang),
+                    1 => render_tab_radio(app, ui, lang),
+                    2 => render_tab_services(app, ui, lang),
+                    3 => render_tab_reference(app, ui, lang),
+                    _ => render_tab_appearance(app, ui, lang, ctx),
                 });
-            });
+
+            // Przyciski nawigacji są zawsze widoczne pod przewijaną zakładką.
+            window_footer::show(ui, |ui| footer(app, ui, lang, &mut close_wizard));
         });
 
     if close_wizard {
         app.gui.chrome.show_welcome_wizard = false;
     }
+}
+
+/// Przycisk języka: czytnik ekranu słyszy pełną nazwę i to, który język jest wybrany.
+fn language_button(
+    ui: &mut egui::Ui,
+    language: Language,
+    current: Language,
+    text: egui::RichText,
+    min_size: egui::Vec2,
+) -> bool {
+    let palette = ui.palette();
+    let selected = language == current;
+    let (fill, color) = if selected {
+        (palette.selection_bg, palette.selection_text)
+    } else {
+        (palette.subtle_bg, palette.text_primary)
+    };
+    let button = egui::Button::new(text.color(color))
+        .selected(selected)
+        .fill(fill)
+        .min_size(min_size);
+    a11y::named(ui.add(button), &language.menu_name()).clicked()
+}
+
+fn footer(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language, close_wizard: &mut bool) {
+    let palette = ui.palette();
+    ui.horizontal(|ui| {
+        if app.gui.chrome.wizard_tab > 0
+            && ui
+                .button(format!("< {}", tr(key::BTN_BACK, lang)))
+                .clicked()
+        {
+            app.gui.chrome.wizard_tab -= 1;
+        }
+        if app.gui.chrome.wizard_tab < LAST_TAB
+            && ui
+                .button(egui::RichText::new(format!("{} >", tr(key::BTN_NEXT, lang))).strong())
+                .clicked()
+        {
+            app.gui.chrome.wizard_tab += 1;
+        }
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button(tr(key::BTN_CANCEL, lang)).clicked() {
+                *close_wizard = true;
+            }
+            if ui
+                .button(
+                    egui::RichText::new(format!("  {}  ", tr(key::WIZARD_SAVE_AND_START, lang)))
+                        .size(13.0)
+                        .strong()
+                        .color(palette.text_primary),
+                )
+                .clicked()
+            {
+                app.gui.chrome.show_welcome_wizard = false;
+                if app.digital.js8call_enabled {
+                    app.start_js8call_listener();
+                }
+                app.save_station_config_explicitly();
+                *close_wizard = true;
+                app.gui.chrome.status_message = Some(
+                    Msg::new(key::WELCOME_STATION_CONFIGURED_TOAST)
+                        .arg("call", &app.config.station.callsign)
+                        .text(lang),
+                );
+            }
+        });
+    });
 }
 
 // ZAKLADKA 1: Dane stacji
@@ -434,7 +438,7 @@ fn render_tab_services(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
                 ui.add(
                     egui::TextEdit::singleline(&mut app.config.lotw_username)
                         .hint_text(tr(key::WIZARD_LOTW_LOGIN_HINT, lang))
-                        .desired_width(100.0),
+                        .desired_width(130.0),
                 );
                 ui.label(tr(key::WIZARD_PASSWORD, lang));
                 ui.add(
@@ -537,34 +541,10 @@ fn render_tab_appearance(
     ui.add_space(4.0);
 
     ui.horizontal_wrapped(|ui| {
-        let palette = ui.palette();
-        for (language, flag) in [
-            (Language::Pl, "PL"),
-            (Language::En, "EN"),
-            (Language::De, "DE"),
-            (Language::Fr, "FR"),
-            (Language::Es, "ES"),
-            (Language::It, "IT"),
-            (Language::Ru, "RU"),
-        ] {
-            let name = language.display_name();
-            let selected = lang == language;
-            let fill = if selected {
-                palette.selection_bg
-            } else {
-                palette.subtle_bg
-            };
-            let btn = egui::Button::new(
-                egui::RichText::new(format!("[{flag}] {name}"))
-                    .size(12.0)
-                    .color(if selected {
-                        palette.selection_text
-                    } else {
-                        palette.text_primary
-                    }),
-            )
-            .fill(fill);
-            if ui.add_sized([115.0, 34.0], btn).clicked() {
+        for language in Language::ALL {
+            let code = language.code().to_uppercase();
+            let text = egui::RichText::new(format!("[{code}] {}", language.menu_name()));
+            if language_button(ui, language, lang, text.size(12.0), egui::vec2(115.0, 34.0)) {
                 app.gui.appearance.language = language;
             }
         }
@@ -577,7 +557,7 @@ fn render_tab_appearance(
     // Motyw
     ui.label(egui::RichText::new(tr(key::WIZARD_THEME_LABEL, lang)).strong());
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let palette = ui.palette();
         for preset in crate::gui::theme::ThemePreset::ALL {
             let selected = app.gui.appearance.theme_preset == preset;
@@ -644,15 +624,7 @@ mod tests {
         let mut show_wizard = true;
         let mut selected_lang = Language::Pl;
 
-        for &target_lang in &[
-            Language::En,
-            Language::De,
-            Language::Fr,
-            Language::Es,
-            Language::It,
-            Language::Ru,
-            Language::Pl,
-        ] {
+        for target_lang in Language::ALL {
             let close_wizard = false;
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 egui::Window::new("SPLogbook — Setup Wizard")

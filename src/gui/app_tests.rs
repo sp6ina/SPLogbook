@@ -3624,13 +3624,7 @@ fn qso_form_right_edge(lang: crate::core::i18n::Language, width: f32) -> f32 {
 #[test]
 fn qso_form_fits_340px_in_long_languages() {
     use crate::core::i18n::Language;
-    for lang in [
-        Language::Pl,
-        Language::De,
-        Language::Fr,
-        Language::It,
-        Language::Ru,
-    ] {
+    for lang in Language::ALL {
         let right = qso_form_right_edge(lang, 340.0);
         assert!(
             right <= 340.0 + 0.5,
@@ -3642,7 +3636,7 @@ fn qso_form_fits_340px_in_long_languages() {
 #[test]
 fn contest_entry_row_fits_in_long_languages() {
     use crate::core::i18n::Language;
-    for lang in [Language::De, Language::Fr, Language::Pl] {
+    for lang in Language::ALL {
         let mut app = qso_form_test_app();
         app.gui.appearance.language = lang;
         app.open_tile(crate::gui::state::Tile::Contest);
@@ -7008,15 +7002,7 @@ async fn locked_workspace_renders_without_undock_controls() {
 #[test]
 fn main_menu_has_the_nine_operating_menus_in_every_language() {
     use crate::core::i18n::{Language, key, tr};
-    for lang in [
-        Language::Pl,
-        Language::En,
-        Language::De,
-        Language::Fr,
-        Language::Es,
-        Language::It,
-        Language::Ru,
-    ] {
+    for lang in Language::ALL {
         let mut app = qso_form_test_app();
         app.gui.appearance.language = lang;
         let ctx = egui::Context::default();
@@ -15117,6 +15103,8 @@ mod hearing;
 mod hearing_map;
 #[path = "app_js8_tests.rs"]
 mod js8;
+#[path = "app_language_tests.rs"]
+mod language;
 #[path = "app_large_delete_tests.rs"]
 mod large_delete;
 #[path = "app_log_grid_tests.rs"]

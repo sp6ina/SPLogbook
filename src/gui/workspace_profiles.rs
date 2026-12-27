@@ -695,7 +695,7 @@ mod tests {
     #[test]
     fn built_in_presets_are_translated() {
         for preset in workspace_profile_presets() {
-            for lang in [Language::Pl, Language::En, Language::Ru] {
+            for lang in Language::ALL {
                 let (name, description) = preset_text(&preset, lang);
                 assert_ne!(name, "", "{}", preset.id);
                 assert_ne!(description, "", "{}", preset.id);

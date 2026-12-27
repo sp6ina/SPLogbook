@@ -4,7 +4,7 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 use splogbook::core::database::LogDatabase;
-use splogbook::core::i18n::{Msg, key, tr};
+use splogbook::core::i18n::{Language, Msg, key, tr};
 use splogbook::core::scp::ScpEngine;
 use splogbook::core::station::AppConfig;
 use splogbook::gui::app::SpLogApp;
@@ -429,7 +429,8 @@ fn main() -> Result<(), eframe::Error> {
     };
 
     // Okna błędów przy starcie mówią językiem zapisanym w konfiguracji.
-    let startup_lang = AppConfig::peek_language(&config_file_path);
+    let first_run = matches!(config_file_path.try_exists(), Ok(false));
+    let startup_lang = AppConfig::startup_language(&config_file_path, Language::of_system);
 
     // `3.2`: baza, która czeka na migrację, przechodzi ją w oknie programu z podglądem. Każda
     // inna otwiera się tu, jak dotąd.
@@ -478,7 +479,12 @@ fn main() -> Result<(), eframe::Error> {
     // zapisywany automatycznie, dopóki operator jawnie nie zapisze ustawień.
     let (app_config, config_auto_save_disabled) = match AppConfig::load_from_file(&config_file_path)
     {
-        Ok(config) => (config, false),
+        Ok(mut config) => {
+            if first_run {
+                config.current_language = startup_lang.code().to_string();
+            }
+            (config, false)
+        }
         Err(error) => {
             let credentials = error.is_credentials();
             let (title, body) = if credentials {

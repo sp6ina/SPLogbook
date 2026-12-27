@@ -18,29 +18,11 @@ pub(super) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
         }
         // Język interfejsu
         ui.menu_button(icons::GLOBE.label(tr(key::SETTINGS_LANGUAGE, lang)), |ui| {
-            let langs = [
-                Language::Pl,
-                Language::En,
-                Language::De,
-                Language::Fr,
-                Language::Es,
-                Language::It,
-                Language::Ru,
-            ];
-            for language in langs {
-                let flag = match language {
-                    Language::Pl => "🇵🇱",
-                    Language::En => "🇬🇧",
-                    Language::De => "🇩🇪",
-                    Language::Fr => "🇫🇷",
-                    Language::Es => "🇪🇸",
-                    Language::It => "🇮🇹",
-                    Language::Ru => "🇷🇺",
-                };
+            for language in Language::ALL {
                 if ui
                     .selectable_label(
                         lang == language,
-                        format!("{} {}", flag, language.display_name()),
+                        format!("{} {}", language.flag(), language.menu_name()),
                     )
                     .clicked()
                 {

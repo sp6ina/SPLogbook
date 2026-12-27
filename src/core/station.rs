@@ -2562,6 +2562,19 @@ impl AppConfig {
             .unwrap_or_default()
     }
 
+    /// Język przy starcie: zapisany w ustawieniach, a przy pierwszym uruchomieniu (nie ma jeszcze
+    /// pliku ustawień) język systemu.
+    pub fn startup_language(
+        path: &std::path::Path,
+        system: impl FnOnce() -> crate::core::i18n::Language,
+    ) -> crate::core::i18n::Language {
+        if matches!(path.try_exists(), Ok(false)) {
+            system()
+        } else {
+            Self::peek_language(path)
+        }
+    }
+
     pub fn load_without_secrets(path: &std::path::Path) -> Result<Self, std::io::Error> {
         let data = match std::fs::read_to_string(path) {
             Ok(data) => data,
@@ -3105,6 +3118,33 @@ mod tests {
         let reloaded = AppConfig::load_from_file(&config_file).unwrap();
         assert_eq!(reloaded.bandplan, None);
         assert_eq!(reloaded.active_bandplan(), BandPlan::iaru_region1());
+    }
+
+    /// Język systemu liczy się tylko bez pliku ustawień; istniejące ustawienia, także stare
+    /// i uszkodzone, nie zmieniają języka.
+    #[test]
+    fn v160_6_only_the_first_run_takes_the_system_language() {
+        use crate::core::i18n::Language;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("station_config.json");
+        let start = |system: Language| AppConfig::startup_language(&path, || system);
+        assert_eq!(start(Language::Es), Language::Es);
+        assert_eq!(start(Language::Pl), Language::Pl);
+        for (saved, expected) in [
+            (r#"{"current_language": "de"}"#, Language::De),
+            (r#"{"current_language": "xx"}"#, Language::En),
+            (r#"{"current_language": ""}"#, Language::default()),
+            ("{}", Language::default()),
+            ("{ not json", Language::default()),
+        ] {
+            std::fs::write(&path, saved).unwrap();
+            let system = || panic!("{saved}: język systemu nie powinien być czytany");
+            assert_eq!(
+                AppConfig::startup_language(&path, system),
+                expected,
+                "{saved}"
+            );
+        }
     }
 
     #[test]

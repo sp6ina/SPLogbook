@@ -34,6 +34,7 @@ fn main() {
     }
 }
 
+/// Pliki językowe. Zapomniany albo zbędny język zatrzymuje kompilację `src/core/i18n.rs`.
 const LANGUAGES: [&str; 7] = ["pl", "en", "de", "fr", "es", "it", "ru"];
 
 struct RawManualSection {
@@ -253,17 +254,9 @@ fn generate_i18n_catalog() {
     out.push_str("    match lang {\n");
     for &lang in &LANGUAGES {
         let table_name = format!("MANUAL_{}", lang.to_uppercase());
-        let variant = match lang {
-            "pl" => "Language::Pl",
-            "en" => "Language::En",
-            "de" => "Language::De",
-            "fr" => "Language::Fr",
-            "es" => "Language::Es",
-            "it" => "Language::It",
-            "ru" => "Language::Ru",
-            _ => unreachable!(),
-        };
-        out.push_str(&format!("        {variant} => &{table_name},\n"));
+        let (first, rest) = lang.split_at(1);
+        let variant = format!("{}{rest}", first.to_uppercase());
+        out.push_str(&format!("        Language::{variant} => &{table_name},\n"));
     }
     out.push_str("    }\n");
     out.push_str("}\n");

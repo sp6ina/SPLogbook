@@ -650,15 +650,7 @@ mod tests {
             },
         ];
 
-        let languages = [
-            Language::Pl,
-            Language::En,
-            Language::De,
-            Language::Fr,
-            Language::Es,
-            Language::It,
-            Language::Ru,
-        ];
+        let languages = Language::ALL;
 
         let placeholder_names = [
             "{backend}",
@@ -670,7 +662,7 @@ mod tests {
         ];
 
         for err in &errors {
-            for &lang in &languages {
+            for lang in languages {
                 let rendered = err.msg().text(lang);
                 assert!(
                     !rendered.is_empty(),

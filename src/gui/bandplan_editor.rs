@@ -922,7 +922,7 @@ mod tests {
 
     #[test]
     fn every_region_has_a_translated_name() {
-        for lang in [Language::Pl, Language::En, Language::De, Language::Ru] {
+        for lang in Language::ALL {
             let names: Vec<&str> = IaruRegion::ALL
                 .iter()
                 .map(|r| region_label(*r, lang))
@@ -976,7 +976,7 @@ mod tests {
             BandPlanError::TooLarge,
             BandPlanError::Format("x".into()),
         ];
-        for lang in [Language::Pl, Language::En, Language::Ru] {
+        for lang in Language::ALL {
             for issue in &issues {
                 let text = issue_text(issue, lang);
                 assert_ne!(text, "");

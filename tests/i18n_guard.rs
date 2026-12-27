@@ -5,7 +5,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-const LANGUAGES: [&str; 7] = ["pl", "en", "de", "fr", "es", "it", "ru"];
+use splogbook::core::i18n::Language;
+
+/// Kody z jedynej listy języków programu.
+fn language_codes() -> impl Iterator<Item = &'static str> {
+    Language::ALL.into_iter().map(Language::code)
+}
+
+/// Języki, których teksty nie mogą być kopią angielskich.
+fn translated_codes() -> impl Iterator<Item = &'static str> {
+    language_codes().filter(|code| !matches!(*code, "pl" | "en"))
+}
 
 fn extract_params(file: &str, key: &str, text: &str) -> BTreeSet<String> {
     let mut params = BTreeSet::new();
@@ -68,7 +78,7 @@ fn catalog_languages_have_identical_keys() {
     let mut param_maps: BTreeMap<&'static str, BTreeMap<String, BTreeSet<String>>> =
         BTreeMap::new();
 
-    for &lang in &LANGUAGES {
+    for lang in language_codes() {
         let file_path = locales_dir.join(format!("{lang}.json"));
         assert!(
             file_path.is_file(),
@@ -138,7 +148,7 @@ fn catalog_languages_have_identical_keys() {
     let ref_lang = "pl";
     let ref_keys = &key_sets[ref_lang];
 
-    for &lang in &LANGUAGES {
+    for lang in language_codes() {
         if lang == ref_lang {
             continue;
         }
@@ -161,7 +171,7 @@ fn catalog_languages_have_identical_keys() {
 
     for key in ref_keys {
         let ref_params = &param_maps[ref_lang][key];
-        for &lang in &LANGUAGES {
+        for lang in language_codes() {
             if lang == ref_lang {
                 continue;
             }
@@ -607,117 +617,175 @@ fn no_string_errors_in_domain() {
     }
 }
 
+/// Wyjątek dla nazwy albo skrótu, które są takie same w każdym języku.
+const EVERY_LANGUAGE: &str = "*";
+
 /// Dopuszczalne wyjątki dla tekstów identycznych między językiem angielskim a pozostałymi.
-/// Ograniczone do maksymalnie 40 pozycji, wyłącznie dla nazw własnych, skrótów technicznych i jednostek.
-const IDENTICAL_ALLOWED: &[(&str, &str)] = &[
+/// Najwyżej 40 kluczy: nazwy własne, skróty, jednostki i słowa, które w danym języku pisze się
+/// tak samo. Wpis: klucz, języki po spacji, powód; wyjątek działa
+/// tylko w podanych językach.
+const IDENTICAL_ALLOWED: &[(&str, &str, &str)] = &[
     (
         "entry_cmd.operator",
+        "de",
         "Po niemiecku operator stacji to też „Operator”; tak samo nazywa się pole ADIF",
     ),
     (
         "suggest.from_history",
+        EVERY_LANGUAGE,
         "Nazwa funkcji i pliku z N1MM+, używana przez zawodników w każdym języku",
     ),
     (
         "worked_grid.station",
+        "de fr",
         "Po niemiecku i francusku stacja to też „Station”",
     ),
     (
         "alerts.toast",
+        "de fr es it",
         "Same parametry i jednostka kHz; po rosyjsku jednostka jest przetłumaczona",
     ),
     (
         "app.author",
+        EVERY_LANGUAGE,
         "Nazwisko autora programu i znak krótkofalarski",
     ),
-    ("app.name", "Nazwa własna programu komputerowego"),
+    (
+        "app.name",
+        EVERY_LANGUAGE,
+        "Nazwa własna programu komputerowego",
+    ),
     (
         "awards.tab_dxcc",
+        EVERY_LANGUAGE,
         "Międzynarodowa nazwa własna dyplomu DX Century Club",
     ),
     (
         "awards.total_qsos_count",
+        "de fr es",
         "Zmienna z uniwersalnym skrótem łączności krótkofalarskiej",
     ),
     (
         "cat_settings.backend_flrig",
+        EVERY_LANGUAGE,
         "Nazwa oprogramowania zewnętrznego i protokołu XML-RPC",
     ),
     (
         "cat_settings.backend_hamlib",
+        EVERY_LANGUAGE,
         "Nazwa biblioteki zewnętrznej i demona rigctld",
     ),
     (
         "cat_settings.backend_tci",
+        EVERY_LANGUAGE,
         "Nazwa protokołu sieciowego i linii urządzeń SDR",
     ),
     (
         "cat_settings.cap_rit",
+        "de fr es it",
         "Uniwersalne międzynarodowe skróty radiowe RIT/XIT",
     ),
     (
         "cmd.psk_reporter",
+        EVERY_LANGUAGE,
         "Nazwa własna globalnego serwisu PSK Reporter",
     ),
     (
         "cw.macro_f1_label",
+        EVERY_LANGUAGE,
         "Klawisz funkcyjny i międzynarodowe wywołanie ogólne CQ",
     ),
     (
         "cw.macro_f3_label",
+        EVERY_LANGUAGE,
         "Klawisz funkcyjny i międzynarodowe telegraficzne kody pożegnalne TU/73",
     ),
     (
         "hud.window_title",
+        EVERY_LANGUAGE,
         "Nazwa programu i skrót techniczny Head-Up Display",
     ),
     (
         "statusbar.utc",
+        "de fr es ru",
         "Uniwersalny standard czasu koordynowanego UTC",
     ),
     (
         "sync.tab_clublog",
+        EVERY_LANGUAGE,
         "Nazwa własna serwisu Club Log i terminologia klastra",
     ),
     (
         "sync.tab_hamqth",
+        EVERY_LANGUAGE,
         "Nazwa własna serwisu HamQTH i znak założyciela OK1RR",
     ),
-    ("sync.tab_hrdlog", "Nazwa domenowa serwisu HRDLog.net"),
+    (
+        "sync.tab_hrdlog",
+        EVERY_LANGUAGE,
+        "Nazwa domenowa serwisu HRDLog.net",
+    ),
     (
         "sync.tab_lotw",
+        EVERY_LANGUAGE,
         "Nazwa własna usługi ARRL Logbook of the World",
     ),
     (
         "sync.tab_psk_reporter",
+        EVERY_LANGUAGE,
         "Nazwa własna serwisu PSK Reporter i adres URL",
     ),
     (
         "sync.tab_qrz",
+        EVERY_LANGUAGE,
         "Nazwa własna i domena internetowa serwisu QRZ.COM",
     ),
-    ("tab.vfo", "Międzynarodowe skróty radiotechniczne VFO / CAT"),
+    (
+        "tab.vfo",
+        EVERY_LANGUAGE,
+        "Międzynarodowe skróty radiotechniczne VFO / CAT",
+    ),
     (
         "toolbar.lotw",
+        EVERY_LANGUAGE,
         "Międzynarodowy skrót usługi Logbook of the World",
     ),
     (
         "toolbar.vfo",
+        EVERY_LANGUAGE,
         "Uniwersalny skrót Variable Frequency Oscillator",
     ),
     (
         "wspr.col_snr",
+        "de fr es it",
         "Naukowe oznaczenie stosunku sygnału do szumu SNR i jednostka decybeli dB",
     ),
 ];
 
+fn identical_allowed(key: &str, lang: &str) -> bool {
+    IDENTICAL_ALLOWED.iter().any(|(allowed, languages, _)| {
+        *allowed == key && (*languages == EVERY_LANGUAGE || languages.split(' ').any(|l| l == lang))
+    })
+}
+
+/// Ile tekstów może być takich samych jak po angielsku.
+fn identical_limit(_lang: &str) -> usize {
+    40
+}
+
 #[test]
 fn identical_allowed_is_bounded() {
-    assert!(
-        IDENTICAL_ALLOWED.len() <= 40,
-        "IDENTICAL_ALLOWED przekracza dopuszczalny limit 40 pozycji: {}",
-        IDENTICAL_ALLOWED.len()
-    );
+    for lang in translated_codes() {
+        let keys = IDENTICAL_ALLOWED.iter().map(|(key, _, _)| *key);
+        let count = keys.filter(|key| identical_allowed(key, lang)).count();
+        assert!(
+            count <= identical_limit(lang),
+            "IDENTICAL_ALLOWED przekracza limit {} dla języka '{lang}': {count}",
+            identical_limit(lang)
+        );
+    }
+    let keys: BTreeSet<&str> = IDENTICAL_ALLOWED.iter().map(|(key, _, _)| *key).collect();
+    assert_eq!(keys.len(), IDENTICAL_ALLOWED.len(), "powtórzony klucz");
 }
 
 #[test]
@@ -729,14 +797,14 @@ fn identical_allowed_entries_are_used() {
     let en_map = en_json.as_object().unwrap();
 
     let mut non_en_maps = Vec::new();
-    for &lang in &["de", "fr", "es", "it", "ru"] {
+    for lang in translated_codes() {
         let p = locales_dir.join(format!("{lang}.json"));
         let c = fs::read_to_string(&p).unwrap();
         let j: serde_json::Value = serde_json::from_str(&c).unwrap();
         non_en_maps.push((lang, j.as_object().unwrap().clone()));
     }
 
-    for &(key, reason) in IDENTICAL_ALLOWED {
+    for &(key, languages, reason) in IDENTICAL_ALLOWED {
         assert!(
             !reason.trim().is_empty(),
             "Wpis '{key}' w IDENTICAL_ALLOWED musi posiadać uzasadnienie"
@@ -744,19 +812,36 @@ fn identical_allowed_entries_are_used() {
         let en_val = en_map.get(key).unwrap_or_else(|| {
             panic!("Wpis '{key}' z IDENTICAL_ALLOWED nie istnieje w en.json");
         });
-
-        let mut matches_any = false;
-        for (_lang, map) in &non_en_maps {
-            if map.get(key) == Some(en_val) {
-                matches_any = true;
-                break;
+        assert!(
+            !languages.is_empty(),
+            "Wpis '{key}' w IDENTICAL_ALLOWED nie podaje języka"
+        );
+        for language in languages.split(' ').filter(|_| languages != EVERY_LANGUAGE) {
+            assert!(
+                non_en_maps.iter().any(|(lang, _)| *lang == language),
+                "Wpis '{key}' w IDENTICAL_ALLOWED: nieznany język '{language}'"
+            );
+        }
+        for (lang, map) in &non_en_maps {
+            if identical_allowed(key, lang) {
+                assert_eq!(
+                    map.get(key),
+                    Some(en_val),
+                    "Wpis '{key}' w IDENTICAL_ALLOWED jest zbędny dla języka '{lang}'"
+                );
             }
         }
-        assert!(
-            matches_any,
-            "Wpis '{key}' w IDENTICAL_ALLOWED nie jest identyczny z EN w żadnym z języków nieangielskich"
-        );
     }
+}
+
+/// Wyjątek dla czeskiego nie zwalnia niemieckiego.
+#[test]
+fn v160_6_identical_exception_is_per_language() {
+    assert!(identical_allowed("worked_grid.station", "de"));
+    assert!(identical_allowed("worked_grid.station", "fr"));
+    assert!(!identical_allowed("worked_grid.station", "it"));
+    assert!(identical_allowed("app.name", "it"));
+    assert!(!identical_allowed("menu.settings", "de"));
 }
 
 #[test]
@@ -767,18 +852,16 @@ fn translations_are_not_english_copies() {
     let en_json: serde_json::Value = serde_json::from_str(&en_content).unwrap();
     let en_map = en_json.as_object().unwrap();
 
-    let allowed_keys: BTreeSet<&str> = IDENTICAL_ALLOWED.iter().map(|(k, _)| *k).collect();
-
     let mut violations = Vec::new();
 
-    for &lang in &["de", "fr", "es", "it", "ru"] {
+    for lang in translated_codes() {
         let p = locales_dir.join(format!("{lang}.json"));
         let c = fs::read_to_string(&p).unwrap();
         let j: serde_json::Value = serde_json::from_str(&c).unwrap();
         let map = j.as_object().unwrap();
 
         for (k, en_val) in en_map {
-            if allowed_keys.contains(k.as_str()) {
+            if identical_allowed(k, lang) {
                 continue;
             }
             if map.get(k) == Some(en_val) {
@@ -807,7 +890,7 @@ fn all_locales_have_identical_parameter_sets() {
     let ref_json: serde_json::Value = serde_json::from_str(&ref_content).unwrap();
     let ref_map = ref_json.as_object().unwrap();
 
-    for &lang in &LANGUAGES {
+    for lang in language_codes() {
         if lang == "pl" {
             continue;
         }
@@ -896,7 +979,7 @@ fn catalog_has_no_dead_keys() {
 #[test]
 fn manual_languages_have_identical_section_ids() {
     let mut ids_per_lang: BTreeMap<&'static str, BTreeSet<String>> = BTreeMap::new();
-    for &lang in &LANGUAGES {
+    for lang in language_codes() {
         let path = format!("locales/manual/{lang}.json");
         let content =
             fs::read_to_string(&path).unwrap_or_else(|e| panic!("Failed to read {path}: {e}"));
@@ -917,7 +1000,7 @@ fn manual_languages_have_identical_section_ids() {
 
     let ref_ids = &ids_per_lang["pl"];
     assert!(!ref_ids.is_empty(), "Reference manual must not be empty");
-    for &lang in &LANGUAGES {
+    for lang in language_codes() {
         assert_eq!(
             &ids_per_lang[lang], ref_ids,
             "Manual section IDs in '{lang}' differ from 'pl'"
@@ -928,7 +1011,7 @@ fn manual_languages_have_identical_section_ids() {
 #[test]
 fn manual_languages_have_identical_order() {
     let mut order_per_lang: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
-    for &lang in &LANGUAGES {
+    for lang in language_codes() {
         let path = format!("locales/manual/{lang}.json");
         let content =
             fs::read_to_string(&path).unwrap_or_else(|e| panic!("Failed to read {path}: {e}"));
@@ -948,7 +1031,7 @@ fn manual_languages_have_identical_order() {
     }
 
     let ref_order = &order_per_lang["pl"];
-    for &lang in &LANGUAGES {
+    for lang in language_codes() {
         assert_eq!(
             &order_per_lang[lang], ref_order,
             "Manual section order in '{lang}' differs from 'pl'"
@@ -958,7 +1041,7 @@ fn manual_languages_have_identical_order() {
 
 #[test]
 fn manual_has_no_empty_titles_or_bodies() {
-    for &lang in &LANGUAGES {
+    for lang in language_codes() {
         let path = format!("locales/manual/{lang}.json");
         let content =
             fs::read_to_string(&path).unwrap_or_else(|e| panic!("Failed to read {path}: {e}"));
@@ -1264,7 +1347,7 @@ fn manual_menu_paths_match_interface_labels() {
             &["menu.tools", "menu.references", "ref.cf_install"],
         ),
     ];
-    for &lang in &LANGUAGES {
+    for lang in language_codes() {
         let labels: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(format!("locales/{lang}.json")).unwrap())
                 .unwrap();
@@ -1296,7 +1379,7 @@ fn manual_menu_paths_match_interface_labels() {
 }
 
 #[test]
-fn cldr_pluralization_rules_cover_all_7_languages() {
+fn cldr_pluralization_rules_of_polish_russian_and_french() {
     use splogbook::core::i18n::{Language, PluralCategory, plural_category, select_plural};
 
     // Polish: 1 -> One; 2..4 (not 12..14) -> Few; 0, 5..21, 25 -> Many
@@ -1332,9 +1415,108 @@ fn cldr_pluralization_rules_cover_all_7_languages() {
     assert_eq!(plural_category(Language::Fr, 2), PluralCategory::Other);
 
     // English, German, Spanish, Italian: 1 -> One; 0, 2 -> Other
-    for lang in [Language::En, Language::De, Language::Es, Language::It] {
-        assert_eq!(plural_category(lang, 0), PluralCategory::Other);
-        assert_eq!(plural_category(lang, 1), PluralCategory::One);
-        assert_eq!(plural_category(lang, 2), PluralCategory::Other);
+    // — sprawdza je `v160_6_plural_category_of_every_language`.
+}
+
+/// Liczba mnoga według CLDR dla każdego języka programu; dla nowego języka tabela się nie
+/// skompiluje, dopóki ktoś nie wpisze jego form.
+#[test]
+fn v160_6_plural_category_of_every_language() {
+    use splogbook::core::i18n::PluralCategory::{Few, Many, One, Other};
+    use splogbook::core::i18n::plural_category;
+
+    const COUNTS: [u64; 12] = [0, 1, 2, 4, 5, 11, 12, 21, 22, 25, 101, 111];
+    for lang in Language::ALL {
+        let expected = match lang {
+            Language::Pl => [
+                Many, One, Few, Few, Many, Many, Many, Many, Few, Many, Many, Many,
+            ],
+            Language::Ru => [
+                Many, One, Few, Few, Many, Many, Many, One, Few, Many, One, Many,
+            ],
+            Language::Fr => [
+                One, One, Other, Other, Other, Other, Other, Other, Other, Other, Other, Other,
+            ],
+            Language::En | Language::De | Language::Es | Language::It => [
+                Other, One, Other, Other, Other, Other, Other, Other, Other, Other, Other, Other,
+            ],
+        };
+        assert_eq!(
+            COUNTS.map(|n| plural_category(lang, n)),
+            expected,
+            "{lang:?}"
+        );
+    }
+}
+
+/// Listy języków wpisane w kod: tablice z co najmniej trzema `Language::…` albo kodami.
+fn written_language_lists(source: &str) -> Vec<(usize, String)> {
+    let codes: BTreeSet<String> = language_codes().map(|code| format!("\"{code}\"")).collect();
+    let variants: BTreeSet<String> = Language::ALL
+        .iter()
+        .map(|lang| format!("Language::{lang:?}"))
+        .collect();
+    let mut found = Vec::new();
+    let mut open = Vec::new();
+    for (at, c) in source.char_indices() {
+        match c {
+            '[' => open.push(at),
+            ']' => {
+                let Some(start) = open.pop() else { continue };
+                let list = &source[start..=at];
+                let words: BTreeSet<&str> = list
+                    .split(|c: char| !(c.is_alphanumeric() || c == ':' || c == '"' || c == '_'))
+                    .map(|word| word.trim_start_matches("crate::core::i18n::"))
+                    .collect();
+                let count = |names: &BTreeSet<String>| {
+                    let used = names.iter().filter(|name| words.contains(name.as_str()));
+                    used.count()
+                };
+                if !list.contains(';') && (count(&variants) >= 3 || count(&codes) >= 3) {
+                    let line = source[..start].matches('\n').count() + 1;
+                    found.push((line, list.to_string()));
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Lista języków jest jedna (`Language::ALL`). Własna lista w kodzie albo teście zostałaby
+/// bez następnego języka; wyjątkiem jest `build.rs`, którego pilnuje kompilator.
+#[test]
+fn v160_6_there_is_one_list_of_languages() {
+    let mut files = Vec::new();
+    collect_rs_files(Path::new("src"), &mut files);
+    collect_rs_files(Path::new("tests"), &mut files);
+    let mut found = Vec::new();
+    for file in files {
+        let source = fs::read_to_string(&file).unwrap();
+        for (line, list) in written_language_lists(&source) {
+            found.push(format!("{}:{line}: {list}", file.display()));
+        }
+    }
+    assert!(found.is_empty(), "{}", found.join("\n"));
+    let sample = ["Pl", "En", "Ru"].map(|name| format!("Language::{name}"));
+    let sample = format!("for lang in [{}] {{}}", sample.join(", "));
+    assert_eq!(written_language_lists(&sample).len(), 1);
+    let sample = format!("let all = [{:?}, {:?}, {:?}];", "pl", "de", "fr");
+    assert_eq!(written_language_lists(&sample).len(), 1);
+}
+
+/// Pliki językowe i lista języków to ten sam zbiór: plik bez języka też jest błędem.
+#[test]
+fn v160_6_every_language_file_has_a_language() {
+    let codes: BTreeSet<String> = language_codes().map(str::to_string).collect();
+    for dir in ["locales", "locales/manual"] {
+        let files = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path());
+        let names: BTreeSet<String> = files
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .map(|path| path.file_stem().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, codes, "{dir}");
     }
 }

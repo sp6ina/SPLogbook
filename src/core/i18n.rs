@@ -27,7 +27,7 @@ pub fn example(value: &str, lang: Language) -> String {
     Msg::new(key::COMMON_EXAMPLE).arg("value", value).text(lang)
 }
 
-/// Kategoria liczby mnogiej według reguł CLDR dla 7 obsługiwanych języków.
+/// Kategoria liczby mnogiej według reguł CLDR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PluralCategory {
     One,
@@ -204,71 +204,101 @@ impl std::fmt::Display for Msg {
     }
 }
 
-/// Obsługiwane języki w programie SPLogbook
-/// Obsługa języków: Polski (PL), Angielski (EN), Niemiecki (DE), Francuski (FR), Hiszpański (ES), Włoski (IT), Rosyjski (RU)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum Language {
-    #[serde(rename = "pl")]
+/// Jedyna lista języków programu: kod, nazwa własna, flaga i znak `beta`.
+///
+/// Z niej powstają typ [`Language`], [`Language::ALL`] i wszystkie menu. Po dopisaniu języka
+/// kompilator wskaże brak reguły liczby mnogiej i tablicy tekstów, a testy — pozostałe miejsca.
+macro_rules! languages {
+    ($($(#[$meta:meta])* $variant:ident, $code:literal, $name:literal, $flag:literal, $beta:literal;)+) => {
+        /// Język interfejsu.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+        pub enum Language {
+            $($(#[$meta])* #[serde(rename = $code)] $variant,)+
+        }
+
+        impl Language {
+            pub const ALL: [Self; [$($code),+].len()] = [$(Self::$variant),+];
+
+            pub const fn code(self) -> &'static str {
+                match self { $(Self::$variant => $code,)+ }
+            }
+
+            /// Nazwa języka w nim samym.
+            pub const fn display_name(self) -> &'static str {
+                match self { $(Self::$variant => $name,)+ }
+            }
+
+            pub const fn flag(self) -> &'static str {
+                match self { $(Self::$variant => $flag,)+ }
+            }
+
+            /// Tłumaczenia nie sprawdziła jeszcze osoba mówiąca tym językiem.
+            pub const fn is_beta(self) -> bool {
+                match self { $(Self::$variant => $beta,)+ }
+            }
+        }
+    };
+}
+
+languages! {
     #[default]
-    Pl,
-    #[serde(rename = "en")]
-    En,
-    #[serde(rename = "de")]
-    De,
-    #[serde(rename = "fr")]
-    Fr,
-    #[serde(rename = "es")]
-    Es,
-    #[serde(rename = "it")]
-    It,
-    #[serde(rename = "ru")]
-    Ru,
+    Pl, "pl", "Polski", "🇵🇱", false;
+    En, "en", "English", "🇬🇧", false;
+    De, "de", "Deutsch", "🇩🇪", false;
+    Fr, "fr", "Français", "🇫🇷", false;
+    Es, "es", "Español", "🇪🇸", false;
+    It, "it", "Italiano", "🇮🇹", false;
+    Ru, "ru", "Русский", "🇷🇺", false;
 }
 
 impl Language {
-    pub const ALL: [Language; 7] = [
-        Language::Pl,
-        Language::En,
-        Language::De,
-        Language::Fr,
-        Language::Es,
-        Language::It,
-        Language::Ru,
-    ];
+    /// Znak przy języku, którego tłumaczenia nikt jeszcze nie sprawdził; taki sam w każdym
+    /// języku, bo listę czyta także ktoś, kto obecnego języka programu nie zna.
+    pub const BETA: &'static str = "beta";
 
-    pub fn code(&self) -> &'static str {
-        match self {
-            Language::Pl => "pl",
-            Language::En => "en",
-            Language::De => "de",
-            Language::Fr => "fr",
-            Language::Es => "es",
-            Language::It => "it",
-            Language::Ru => "ru",
+    /// Nazwa do menu i dla czytnika ekranu: „Deutsch”, a przy tłumaczeniu próbnym z „(beta)”.
+    pub fn menu_name(self) -> String {
+        if self.is_beta() {
+            format!("{} ({})", self.display_name(), Self::BETA)
+        } else {
+            self.display_name().to_string()
         }
     }
 
-    pub fn display_name(&self) -> &'static str {
-        match self {
-            Language::Pl => "Polski",
-            Language::En => "English",
-            Language::De => "Deutsch",
-            Language::Fr => "Français",
-            Language::Es => "Español",
-            Language::It => "Italiano",
-            Language::Ru => "Русский",
-        }
+    /// Język kodu z regionem i kodowaniem albo bez nich: `de`, `de-AT`, `de_CH.UTF-8`.
+    pub fn from_locale(locale: &str) -> Option<Self> {
+        let code = locale.trim().split(['-', '_', '.', '@']).next()?;
+        Self::ALL
+            .into_iter()
+            .find(|lang| lang.code().eq_ignore_ascii_case(code))
     }
 
+    /// Język zapisany w ustawieniach. Brak kodu daje język domyślny, a kod nieznany tej wersji
+    /// programu (ustawienia z nowszej) — angielski.
     pub fn from_code(code: &str) -> Self {
-        match code.to_lowercase().as_str() {
-            "en" | "en_us" | "en_gb" => Language::En,
-            "de" | "de_de" | "de_at" | "de_ch" => Language::De,
-            "fr" | "fr_fr" | "fr_be" | "fr_ca" => Language::Fr,
-            "es" | "es_es" | "es_mx" => Language::Es,
-            "it" | "it_it" | "it_ch" => Language::It,
-            "ru" | "ru_ru" => Language::Ru,
-            _ => Language::Pl,
+        if code.trim().is_empty() {
+            return Self::default();
+        }
+        Self::from_locale(code).unwrap_or(Self::En)
+    }
+
+    /// Język z `LC_ALL`, `LC_MESSAGES` i `LANG`: liczy się pierwsza ustawiona zmienna. Bez
+    /// żadnej i przy języku, którego program nie ma — angielski.
+    pub fn from_posix_locale(variable: impl Fn(&str) -> Option<String>) -> Self {
+        ["LC_ALL", "LC_MESSAGES", "LANG"]
+            .into_iter()
+            .find_map(|name| variable(name).filter(|value| !value.trim().is_empty()))
+            .and_then(|value| Self::from_locale(&value))
+            .unwrap_or(Self::En)
+    }
+
+    /// Język systemu dla pierwszego uruchomienia. Windows nie podaje go w zmiennych
+    /// środowiskowych, więc tam program zaczyna w języku domyślnym.
+    pub fn of_system() -> Self {
+        if cfg!(windows) {
+            Self::default()
+        } else {
+            Self::from_posix_locale(|name| std::env::var(name).ok())
         }
     }
 }
@@ -296,6 +326,66 @@ mod tests {
         for lang in Language::ALL {
             assert_eq!(Language::from_code(lang.code()), lang);
         }
+    }
+
+    #[test]
+    fn v160_6_locale_codes_with_region_and_encoding() {
+        for lang in Language::ALL {
+            let code = lang.code();
+            let region = code.to_uppercase();
+            for locale in [
+                format!("{code}-{region}"),
+                format!("{code}_{region}"),
+                format!("{code}_{region}.UTF-8"),
+                format!("{region}_{region}@euro"),
+                format!(" {code}.utf8 "),
+            ] {
+                assert_eq!(Language::from_locale(&locale), Some(lang), "{locale}");
+                assert_eq!(Language::from_code(&locale), lang, "{locale}");
+            }
+        }
+        for other in ["", "C", "C.UTF-8", "POSIX", "xx_XX", "plx", "p"] {
+            assert_eq!(Language::from_locale(other), None, "{other}");
+        }
+    }
+
+    /// Ustawienia z nowszej wersji mogą mieć język, którego ta wersja nie zna.
+    #[test]
+    fn v160_6_unknown_code_means_english_and_no_code_the_default() {
+        for unknown in ["xx", "pt_BR", "zz-ZZ", "klingon"] {
+            assert_eq!(Language::from_code(unknown), Language::En, "{unknown}");
+        }
+        assert_eq!(Language::from_code(""), Language::Pl);
+        assert_eq!(Language::from_code("  "), Language::Pl);
+    }
+
+    #[test]
+    fn v160_6_system_language_takes_the_first_set_variable() {
+        let system = |set: &[(&str, &str)]| {
+            Language::from_posix_locale(|name| {
+                let found = set.iter().find(|(variable, _)| *variable == name);
+                found.map(|(_, value)| (*value).to_string())
+            })
+        };
+        let (all, messages, lang) = ("LC_ALL", "LC_MESSAGES", "LANG");
+        assert_eq!(system(&[(lang, "pl_PL.UTF-8")]), Language::Pl);
+        assert_eq!(
+            system(&[(lang, "pl_PL.UTF-8"), (messages, "de_DE.UTF-8")]),
+            Language::De
+        );
+        assert_eq!(
+            system(&[(lang, "pl_PL"), (messages, "de_DE"), (all, "fr_FR")]),
+            Language::Fr
+        );
+        // Pusta zmienna to zmienna nieustawiona.
+        assert_eq!(
+            system(&[(all, ""), (messages, " "), (lang, "it_IT.UTF-8")]),
+            Language::It
+        );
+        // Ustawiona zmienna rozstrzyga także wtedy, gdy programu w tym języku nie ma.
+        assert_eq!(system(&[(all, "C"), (lang, "pl_PL.UTF-8")]), Language::En);
+        assert_eq!(system(&[(lang, "ja_JP.UTF-8")]), Language::En);
+        assert_eq!(system(&[]), Language::En);
     }
 
     #[test]

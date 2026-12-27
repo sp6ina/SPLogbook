@@ -412,7 +412,7 @@ mod tests {
         for entry in crate::plugins::marketplace::bundled_catalog() {
             let mut probe = entry.clone();
             probe.description = "untranslated".to_string();
-            for lang in [Language::Pl, Language::En, Language::De, Language::Ru] {
+            for lang in Language::ALL {
                 let text = catalog_description(&probe, lang);
                 assert_ne!(text, "untranslated", "{}: brak tłumaczenia opisu", entry.id);
                 assert_ne!(text, "", "{}", entry.id);

@@ -9528,7 +9528,7 @@ fn p1_f17_no_ptt_bypass_in_manifest_workflows_or_locales_guard() {
                 "F-17: {workflow} must not contain '{forbidden}'"
             );
         }
-        for locale in ["pl", "en", "de", "fr", "es", "it", "ru"] {
+        for locale in splogbook::core::i18n::Language::ALL.map(|lang| lang.code()) {
             let path = format!("locales/{locale}.json");
             assert!(
                 !p1_f17_read(&path).contains(forbidden),
@@ -9628,7 +9628,7 @@ fn p1_f17_documentation_records_software_only_scope_guard() {
 
 #[test]
 fn p1_f17_localisation_exposes_two_explicit_ptt_intents_guard() {
-    for locale in ["pl", "en", "de", "fr", "es", "it", "ru"] {
+    for locale in splogbook::core::i18n::Language::ALL.map(|lang| lang.code()) {
         let path = format!("locales/{locale}.json");
         let content = p1_f17_read(&path);
         for required in [

@@ -658,10 +658,11 @@ fn settings_items(items: &mut Vec<PaletteItem>, lang: Language) {
         add(id, title, tr(name, lang), "settings", Run::Alerts(tab));
     }
     for language in Language::ALL {
-        let name = language.display_name();
+        let id = format!("language:{}", language.display_name());
+        let name = language.menu_name();
         let title = tr(key::SETTINGS_LANGUAGE, lang);
         let run = Run::Language(language);
-        add(format!("language:{name}"), title, name, "language", run);
+        add(id, title, &name, "language", run);
     }
     for preset in ThemePreset::ALL {
         let title = tr(key::THEME_MENU, lang);

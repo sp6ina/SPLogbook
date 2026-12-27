@@ -1336,8 +1336,7 @@ fn voice_keyer_ptt_fails_safe_without_fallback() {
 
 #[test]
 fn native_6b_i18n_keys_complete_across_all_locales() {
-    let locales = ["en", "pl", "de", "es", "fr", "it", "ru"];
-    for loc in locales {
+    for loc in splogbook::core::i18n::Language::ALL.map(|lang| lang.code()) {
         let path = format!("locales/{loc}.json");
         let content = fs::read_to_string(&path).unwrap_or_else(|_| panic!("Brak pliku {path}"));
         let json: serde_json::Value = serde_json::from_str(&content).unwrap();
