@@ -10,14 +10,18 @@ use crate::cat::config::{
     TciBackendConfig, YaesuBackendConfig,
 };
 use crate::cat::hamlib_tools::{self, DaemonHint, DaemonLookupKey, HamlibDaemon};
+use crate::cat::native::kenwood::lan::{kns_login_limit, kns_login_text_fits};
 use crate::cat::probe::RigProbeRunner;
+use crate::cat::rig::RigError;
 use crate::cat::rig_models::search_rig_models_by_mfg;
 use crate::cat::routing::RigId;
 use crate::cat::service::RigServiceState;
 use crate::cat::tx_arbiter::{TxArbiterState, redact_sensitive_info};
-use crate::core::i18n::{Msg, key, tr};
+use crate::core::cat_config::KnsLogin;
+use crate::core::i18n::{Language, Msg, key, tr};
 use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
+use crate::gui::secret_field::secret_field;
 use crate::gui::state::CatConnection;
 use crate::gui::theme::ThemeExt;
 
@@ -102,7 +106,7 @@ pub fn render_cat_settings_window(app: &mut SpLogApp, ctx: &egui::Context) {
         station_cfg.active_rx = Some(RigTargetConfig::rig_only(default_id));
     }
 
-    let current_idx = app.cat.selected_rig_idx.min(station_cfg.rigs.len() - 1);
+    let mut current_idx = app.cat.selected_rig_idx.min(station_cfg.rigs.len() - 1);
 
     // Snapshot z CatRuntime dla stanu cyklu życia i telemetrii
     let cat_snap = app.cat.runtime.snapshot();
@@ -162,7 +166,17 @@ pub fn render_cat_settings_window(app: &mut SpLogApp, ctx: &egui::Context) {
                         {
                             let removed = station_cfg.rigs.remove(current_idx);
                             station_cfg.tx_watchdog_secs.remove(&removed.id);
-                            app.cat.selected_rig_idx = current_idx.saturating_sub(1);
+                            app.config.kenwood_lan_logins.remove(&removed.id);
+                            // Dalsza część tej klatki pokazuje już poprzednie radio.
+                            current_idx -= 1;
+                            app.cat.selected_rig_idx = current_idx;
+                            let gone = |target: &mut RigTargetConfig| target.rig_id == removed.id;
+                            // Radio do nadawania wybiera tylko operator.
+                            station_cfg.active_tx.take_if(gone);
+                            if station_cfg.active_rx.take_if(gone).is_some() {
+                                let id = station_cfg.rigs[current_idx].id.clone();
+                                station_cfg.active_rx = Some(RigTargetConfig::rig_only(id));
+                            }
                         }
                     });
 
@@ -303,6 +317,10 @@ pub fn render_cat_settings_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                 "{}: {e}",
                                 tr(key::CAT_SETTINGS_VALIDATION_FAILED, lang)
                             ));
+                        } else if let Some(fault) = station_cfg.rigs.iter().find_map(|rig| {
+                            kns_login_fault(rig, app.config.kenwood_lan_logins.get(&rig.id))
+                        }) {
+                            app.cat.test_result = Some(fault.text(lang));
                         } else {
                             // Synchronizacja legacy pól w app dla kompatybilności wstecznej
                             sync_legacy_fields_from_rig(app, &station_cfg.rigs[current_idx]);
@@ -394,7 +412,7 @@ fn finish_cat_settings_frame(
     match request {
         CatServiceRequest::None => {}
         CatServiceRequest::Connect => app.start_cat_service(),
-        CatServiceRequest::ApplySaved if any_enabled => app.start_cat_service(),
+        CatServiceRequest::ApplySaved if any_enabled => app.apply_saved_cat(),
         CatServiceRequest::ApplySaved => {
             if app.cat.connected {
                 app.stop_cat_service();
@@ -472,6 +490,11 @@ fn render_lifecycle_status_bar(
         };
 
         ui.colored_label(color, format!("● {text}"));
+        if let Some(problem) = svc_snap.and_then(|svc| svc.login_problem) {
+            let text = format!("⚠ {}", problem.msg(&rig.display_name).text(lang));
+            let shown = ui.colored_label(palette.danger, &text);
+            a11y::live_text(&shown, egui::accesskit::Live::Polite, &text);
+        }
 
         if app.cat.connected {
             if ui.button(tr(key::CAT_DISCONNECT_RADIO, lang)).clicked() {
@@ -597,7 +620,14 @@ fn render_backend_form(
                 render_icom_form(ui, cfg, lang);
             }
             RigBackendConfig::Kenwood(cfg) => {
-                render_kenwood_form(ui, cfg, lang);
+                let logins = &mut app.config.kenwood_lan_logins;
+                let mut login = logins.get(&rig.id).cloned().unwrap_or_default();
+                render_kenwood_form(ui, cfg, &mut login, lang);
+                if login == KnsLogin::default() {
+                    logins.remove(&rig.id);
+                } else {
+                    logins.insert(rig.id.clone(), login);
+                }
             }
             RigBackendConfig::Yaesu(cfg) => {
                 render_yaesu_form(ui, cfg, lang);
@@ -910,9 +940,52 @@ fn render_icom_form(
     });
 }
 
+/// Czego brakuje kontu sieciowemu tego radia (`None`: konto jest puste albo poprawne).
+fn kns_login_fault(rig: &RigConfig, login: Option<&KnsLogin>) -> Option<Msg> {
+    let RigBackendConfig::Kenwood(cfg) = &rig.backend else {
+        return None;
+    };
+    let login = login.filter(|login| !login.account.is_empty())?;
+    if matches!(cfg.transport, KenwoodTransportConfig::Serial { .. }) {
+        return None;
+    }
+    let fault = if !kns_login_text_fits(&cfg.model, &login.account) {
+        key::CAT_KNS_BAD_ACCOUNT
+    } else if login.password.is_empty() {
+        key::CAT_KNS_NO_PASSWORD
+    } else if !kns_login_text_fits(&cfg.model, &login.password) {
+        key::CAT_KNS_BAD_PASSWORD
+    } else {
+        return None;
+    };
+    Some(Msg::new(fault).arg("limit", kns_login_limit(&cfg.model)))
+}
+
+/// Konto i hasło sieciowe radia Kenwood.
+fn render_kns_login(ui: &mut egui::Ui, login: &mut KnsLogin, model: &str, lang: Language) {
+    let account = tr(key::CAT_KNS_ACCOUNT, lang);
+    let password = tr(key::CAT_KNS_PASSWORD, lang);
+    ui.horizontal(|ui| {
+        ui.label(format!("{account}:"));
+        a11y::named(
+            ui.add(egui::TextEdit::singleline(&mut login.account).desired_width(140.0)),
+            account,
+        );
+        ui.add_space(10.0);
+        ui.label(format!("{password}:"));
+        secret_field(ui, password, &mut login.password, 140.0, lang);
+    });
+    let hint = Msg::new(key::CAT_KNS_HINT)
+        .arg("limit", kns_login_limit(model))
+        .text(lang);
+    let muted = ui.palette().text_muted;
+    ui.label(egui::RichText::new(hint).size(11.0).color(muted));
+}
+
 fn render_kenwood_form(
     ui: &mut egui::Ui,
     cfg: &mut KenwoodBackendConfig,
+    login: &mut KnsLogin,
     lang: crate::core::i18n::Language,
 ) {
     ui.horizontal(|ui| {
@@ -970,6 +1043,7 @@ fn render_kenwood_form(
                     *port = p;
                 }
             });
+            render_kns_login(ui, login, &cfg.model, lang);
         }
     }
 
@@ -1351,6 +1425,11 @@ fn render_probe_section(
                 !app.cat.probe_running,
                 egui::Button::new(tr(key::CAT_SETTINGS_PROBE_BTN, lang)),
             );
+            let login = app.config.kenwood_lan_logins.get(&rig.id).cloned();
+            if let Some(fault) = kns_login_fault(rig, login.as_ref()) {
+                let text = egui::RichText::new(format!("⚠ {}", fault.text(lang)));
+                ui.label(text.color(ui.palette().danger));
+            }
             if btn.clicked() {
                 if let Err(e) = rig.validate() {
                     app.cat.test_result = Some(format!(
@@ -1374,7 +1453,7 @@ fn render_probe_section(
                     let rig_copy = rig.clone();
 
                     let handle = tokio::spawn(async move {
-                        let res = RigProbeRunner::probe(&rig_copy).await;
+                        let res = RigProbeRunner::probe_with_login(&rig_copy, login.as_ref()).await;
                         let _ = tx.send((current_gen, res));
                     });
                     app.cat.probe_task = Some(handle);
@@ -1431,12 +1510,16 @@ fn render_probe_section(
                     });
                 }
                 Err(e) => {
+                    let why = match e {
+                        RigError::Login { .. } => e.msg().text(lang),
+                        _ => e.to_string(),
+                    };
                     ui.colored_label(
                         palette.danger,
                         format!(
                             "✖ {}: {}",
                             tr(key::CAT_SETTINGS_PROBE_FAILED, lang),
-                            redact_sensitive_info(&e.to_string())
+                            redact_sensitive_info(&why)
                         ),
                     );
                 }
@@ -1711,6 +1794,10 @@ fn render_rotor_section(app: &mut SpLogApp, ui: &mut egui::Ui, lang: crate::core
         render_hamlib_daemon_hint(app, ui, HamlibDaemon::Rotctld, lang);
     });
 }
+
+#[cfg(test)]
+#[path = "cat_settings_kns_tests.rs"]
+mod kns_tests;
 
 /// Aplikacja GUI do testów jednostkowych (baza w pamięci, bez konfiguracji użytkownika).
 #[cfg(test)]

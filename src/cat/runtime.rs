@@ -13,22 +13,23 @@
 use crate::cat::frame_log::FrameLogRegistry;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock as StdRwLock};
+use std::sync::{Arc, PoisonError, RwLock as StdRwLock};
 use std::time::Duration;
 use tokio::sync::Mutex as TokioMutex;
 use tokio::sync::broadcast;
 
-use crate::cat::config::{CatConfigValidationError, CatStationConfig};
+use crate::cat::config::{CatConfigValidationError, CatStationConfig, RigConfig};
 use crate::cat::factory::{FactoryError, RigBackendFactory};
 use crate::cat::hub::{RigHub, RigHubError, RigHubSnapshot};
 use crate::cat::rig::RigCommand;
 use crate::cat::routing::{RigId, RigTarget, RoutedRigEvent};
-use crate::cat::service::{RigService, RigServiceError};
+use crate::cat::service::{RigService, RigServiceError, RigServiceHandle};
 use crate::cat::tx_arbiter::{
     OperatorRxConfirmation, TxArbiterError, TxArbiterState, TxUnknownReason,
 };
 use crate::cat::tx_insight::TxJournalKind;
 use crate::cat::tx_stop::{PttOffTicket, TX_STOP_SETTLE_LIMIT, TxClaim, TxStopBoard};
+use crate::core::cat_config::{KnsLogin, KnsLogins};
 
 /// Aktywny odbiornik huba jako cel sekwencji strojenia.
 struct ActiveRxSink<'a>(&'a mut RigHub);
@@ -120,6 +121,8 @@ pub struct CatRuntime {
     spot_queue: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::Sender<RigCommand>>>>,
     /// Bufory diagnostyki CAT per `RigId` (`v1.5.0` #9); przekazywane między uruchomieniami.
     frame_logs: FrameLogRegistry,
+    /// Ustawienia, z którymi działają sesje: stacja i konta sieciowe radiów Kenwood.
+    settings: Arc<StdRwLock<(CatStationConfig, KnsLogins)>>,
     /// Żądania PTT ON z [`Self::request_tx`], które jeszcze się nie zakończyły.
     tx_requests: Arc<AtomicUsize>,
     /// Zatrzaski `PTT OFF` stacji: jedyna droga zatrzymania nadawania, bez blokady huba (`3.1`).
@@ -146,6 +149,26 @@ impl Default for CatRuntime {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Uruchamia sesję jednego radia.
+fn spawn_rig(
+    config: &CatStationConfig,
+    rig: &RigConfig,
+    login: Option<&KnsLogin>,
+    frame_logs: &FrameLogRegistry,
+) -> Result<RigServiceHandle, FactoryError> {
+    let backend = RigBackendFactory::create_with_login(rig, login)?;
+    let (service, mut handle) = RigService::spawn_with_frame_log(
+        rig.id.clone(),
+        backend,
+        Duration::from_millis(rig.poll_interval_ms),
+        frame_logs.log_for(&rig.id),
+    );
+    let service = service.with_tx_watchdog(config.tx_watchdog(&rig.id));
+    let worker = tokio::spawn(async move { service.run().await });
+    handle.attach_join_handle(worker);
+    Ok(handle)
 }
 
 /// Migawka huba dla GUI, publikowana jeszcze pod jego blokadą.
@@ -261,6 +284,7 @@ impl CatRuntime {
             wake_signal: Arc::new(std::sync::Mutex::new(None)),
             spot_queue: Arc::new(std::sync::Mutex::new(None)),
             frame_logs: FrameLogRegistry::default(),
+            settings: Arc::default(),
             tx_requests: Arc::default(),
         }
     }
@@ -282,6 +306,7 @@ impl CatRuntime {
             wake_signal: Arc::new(std::sync::Mutex::new(None)),
             spot_queue: Arc::new(std::sync::Mutex::new(None)),
             frame_logs: FrameLogRegistry::default(),
+            settings: Arc::default(),
             tx_requests: Arc::default(),
         };
 
@@ -310,6 +335,15 @@ impl CatRuntime {
         config: &CatStationConfig,
         frame_logs: FrameLogRegistry,
     ) -> Result<Self, CatRuntimeError> {
+        Self::start_with_logins(config, KnsLogins::new(), frame_logs).await
+    }
+
+    /// Jak [`Self::start_with_frame_logs`], z kontami sieciowymi radiów Kenwood.
+    pub async fn start_with_logins(
+        config: &CatStationConfig,
+        logins: KnsLogins,
+        frame_logs: FrameLogRegistry,
+    ) -> Result<Self, CatRuntimeError> {
         config.validate()?;
         // `10B.1a` (`C-03`): hosty tej konfiguracji zostają w rejestrze do redakcji raportu
         // także po późniejszej zmianie konfiguracji (bufor ramek przeżywa restart — O4).
@@ -326,20 +360,8 @@ impl CatRuntime {
                 continue;
             }
 
-            match RigBackendFactory::create(rig_cfg) {
-                Ok(backend) => {
-                    let poll_dur = Duration::from_millis(rig_cfg.poll_interval_ms);
-                    let (service, mut handle) = RigService::spawn_with_frame_log(
-                        rig_cfg.id.clone(),
-                        backend,
-                        poll_dur,
-                        frame_logs.log_for(&rig_cfg.id),
-                    );
-
-                    let service = service.with_tx_watchdog(config.tx_watchdog(&rig_cfg.id));
-                    let worker_jh = tokio::spawn(async move { service.run().await });
-                    handle.attach_join_handle(worker_jh);
-
+            match spawn_rig(config, rig_cfg, logins.get(&rig_cfg.id), &frame_logs) {
+                Ok(handle) => {
                     if let Err(e) = hub.register_service(handle) {
                         log::error!("[CatRuntime] Błąd rejestracji usługi '{}': {e}", rig_cfg.id);
                         startup_errors.push(format!("{}: {e}", rig_cfg.id));
@@ -391,6 +413,7 @@ impl CatRuntime {
             wake_signal: Arc::new(std::sync::Mutex::new(None)),
             spot_queue: Arc::new(std::sync::Mutex::new(None)),
             frame_logs,
+            settings: Arc::new(StdRwLock::new((config.clone(), logins))),
             tx_requests: Arc::default(),
         };
 
@@ -416,6 +439,13 @@ impl CatRuntime {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Ustawienia, z którymi działają sesje radiowe.
+    #[must_use]
+    pub fn settings(&self) -> (CatStationConfig, KnsLogins) {
+        let settings = self.settings.read();
+        settings.unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Rejestr buforów diagnostyki CAT (migawka z licznikiem generacji, przełącznik,
@@ -1030,6 +1060,41 @@ impl CatRuntime {
         });
     }
 
+    /// Łączy ponownie jedno radio, z nowym kontem sieciowym. Pozostałe radia pracują dalej, a
+    /// wybór aktywnego radia (RX i TX) zostaje.
+    pub async fn reconnect_rig(
+        &self,
+        rig_id: &RigId,
+        login: Option<&KnsLogin>,
+    ) -> Result<(), CatRuntimeError> {
+        let config = {
+            let settings = self.settings.write();
+            let mut settings = settings.unwrap_or_else(PoisonError::into_inner);
+            match login {
+                Some(login) => settings.1.insert(rig_id.clone(), login.clone()),
+                None => settings.1.remove(rig_id),
+            };
+            settings.0.clone()
+        };
+        let Some(rig) = config.rigs.iter().find(|rig| &rig.id == rig_id) else {
+            return Ok(());
+        };
+        let mut hub = self.hub.lock().await;
+        let rx = hub.active_rx_target().map(|rx| rx.target().clone());
+        let tx = hub.active_tx_target().map(|tx| tx.target().clone());
+        if let Err(e) = hub.remove_rig(rig_id, Duration::from_millis(1500)).await {
+            log::debug!("[CatRuntime] {rig_id}: {e}");
+        }
+        hub.register_service(spawn_rig(&config, rig, login, &self.frame_logs)?)?;
+        if let Some(target) = rx.filter(|target| &target.rig_id == rig_id) {
+            hub.set_active_rx_target(target)?;
+        }
+        if let Some(target) = tx.filter(|target| &target.rig_id == rig_id) {
+            hub.set_active_tx_target(target)?;
+        }
+        Ok(())
+    }
+
     /// Aktualizuje działającą stację na podstawie nowej konfiguracji [`CatStationConfig`].
     pub async fn apply_config(&mut self, config: &CatStationConfig) -> Result<(), CatRuntimeError> {
         config.validate()?;
@@ -1038,7 +1103,8 @@ impl CatRuntime {
         self.shutdown(Duration::from_millis(2000)).await?;
 
         // 2. Start nowego huba i usług
-        let new_runtime = Self::start_with_frame_logs(config, self.frame_logs.clone()).await?;
+        let (_, logins) = self.settings();
+        let new_runtime = Self::start_with_logins(config, logins, self.frame_logs.clone()).await?;
         *self = new_runtime;
         Ok(())
     }

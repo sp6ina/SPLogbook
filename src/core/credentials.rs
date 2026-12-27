@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use super::rig_id::RigId;
 use super::station::AppConfig;
 
 pub(crate) type SecretValue = String;
@@ -347,6 +349,39 @@ struct Secrets {
     rest_api_key: String,
     hrdlog_upload_code: String,
     hamqth_password: String,
+    /// Od `v1.6.0` `5B`: hasła sieciowe radiów Kenwood według zestawu ustawień CAT
+    /// (pusta nazwa: bieżące ustawienia) i radia.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    kns_passwords: BTreeMap<String, BTreeMap<RigId, String>>,
+}
+
+fn kns_passwords(config: &AppConfig) -> BTreeMap<String, BTreeMap<RigId, String>> {
+    let sets = config.station_sets.cat.iter();
+    let sets = sets.map(|set| (set.name.as_str(), &set.settings.kenwood_lan_logins));
+    std::iter::once(("", &config.kenwood_lan_logins))
+        .chain(sets)
+        .filter_map(|(name, logins)| {
+            let known = logins
+                .iter()
+                .filter(|(_, login)| !login.password.is_empty());
+            let known: BTreeMap<_, _> = known
+                .map(|(id, login)| (id.clone(), login.password.clone()))
+                .collect();
+            (!known.is_empty()).then(|| (name.to_string(), known))
+        })
+        .collect()
+}
+
+fn put_kns_passwords(saved: &BTreeMap<String, BTreeMap<RigId, String>>, config: &mut AppConfig) {
+    let sets = config.station_sets.cat.iter_mut();
+    let sets = sets.map(|set| (set.name.as_str(), &mut set.settings.kenwood_lan_logins));
+    for (name, logins) in std::iter::once(("", &mut config.kenwood_lan_logins)).chain(sets) {
+        for (id, login) in logins {
+            if let Some(password) = saved.get(name).and_then(|known| known.get(id)) {
+                login.password.clone_from(password);
+            }
+        }
+    }
 }
 
 impl Secrets {
@@ -364,6 +399,7 @@ impl Secrets {
             rest_api_key: c.rest_api_key.clone(),
             hrdlog_upload_code: c.hrdlog_upload_code.clone(),
             hamqth_password: c.hamqth_password.clone(),
+            kns_passwords: kns_passwords(c),
         }
     }
 
@@ -384,6 +420,7 @@ impl Secrets {
         ]
         .iter()
         .all(|value| value.is_empty())
+            && self.kns_passwords.is_empty()
     }
 
     fn apply(self, c: &mut AppConfig) {
@@ -399,6 +436,7 @@ impl Secrets {
         c.rest_api_key = self.rest_api_key;
         c.hrdlog_upload_code = self.hrdlog_upload_code;
         c.hamqth_password = self.hamqth_password;
+        put_kns_passwords(&self.kns_passwords, c);
     }
 }
 

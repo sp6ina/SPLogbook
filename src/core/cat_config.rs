@@ -150,6 +150,30 @@ impl From<RigIdError> for CatConfigMigrationError {
     }
 }
 
+/// Logowanie do sieci radia Kenwood (KNS). Puste konto to łączenie bez logowania.
+///
+/// Hasło jest tylko w magazynie poświadczeń: `serde` go nie zapisuje ani nie czyta.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnsLogin {
+    /// Nazwa konta.
+    pub account: String,
+    /// Hasło konta.
+    #[serde(skip)]
+    pub password: String,
+}
+
+/// Logowanie każdego radia; klucz przeżywa zmianę nazwy radia.
+pub type KnsLogins = BTreeMap<RigId, KnsLogin>;
+
+impl fmt::Debug for KnsLogin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KnsLogin")
+            .field("account", &"<redacted>")
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
 /// Kanoniczny model konfiguracji stacji wieloradiowej CAT ([`CatStationConfig`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatStationConfig {

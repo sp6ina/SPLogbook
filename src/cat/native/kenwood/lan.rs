@@ -14,7 +14,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::cat::backend::CatBackendKind;
 use crate::cat::native::kenwood::codec::{KenwoodCodec, KenwoodFrame};
 use crate::cat::native::transport::AsyncFramedTransport;
-use crate::cat::rig::RigError;
+use crate::cat::rig::{LoginProblem, RigError};
 
 /// Domyślny port TCP dla systemu Kenwood Network Command System.
 pub const KENWOOD_KNS_DEFAULT_PORT: u16 = 60000;
@@ -22,6 +22,24 @@ pub const KENWOOD_KNS_DEFAULT_PORT: u16 = 60000;
 /// Cecha strumienia we/wy dla testów deterministycznych i połączeń TCP.
 pub trait AsyncReaderWriter: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> AsyncReaderWriter for T {}
+
+fn is_ts990(model: &str) -> bool {
+    model.to_ascii_uppercase().contains("990")
+}
+
+/// Najdłuższe konto i najdłuższe hasło KNS tego modelu, w znakach.
+#[must_use]
+pub fn kns_login_limit(model: &str) -> usize {
+    if is_ts990(model) { 8 } else { 32 }
+}
+
+/// Czy radio tego modelu przyjmie taki tekst jako konto albo hasło: długość bez znaków, które
+/// kończą albo psują ramkę.
+#[must_use]
+pub fn kns_login_text_fits(model: &str, text: &str) -> bool {
+    (1..=kns_login_limit(model)).contains(&text.chars().count())
+        && !text.chars().any(|c| c == ';' || c.is_control())
+}
 
 /// Konfiguracja połączenia sieciowego KNS LAN.
 #[derive(Clone, PartialEq, Eq)]
@@ -91,28 +109,22 @@ impl KenwoodLanConfig {
     /// TS-990S: `##ID` + 1-cyfrowa długość konta + 1-cyfrowa długość hasła + konto
     /// + hasło + `;` (bez typu konta).
     fn id_command(&self, user: &str, pass: &str) -> Result<String, RigError> {
-        let is_ts990 = self
-            .model_id
-            .as_deref()
-            .is_some_and(|model| model.to_ascii_uppercase().contains("990"));
+        let model = self.model_id.as_deref().unwrap_or_default();
         let user_len = user.chars().count();
         let pass_len = pass.chars().count();
+        if !kns_login_text_fits(model, user) || !kns_login_text_fits(model, pass) {
+            return Err(RigError::Connect {
+                endpoint: self.host.clone(),
+                detail: format!(
+                    "KNS account and password must be 1..{} characters without `;`",
+                    kns_login_limit(model)
+                ),
+            });
+        }
 
-        if is_ts990 {
-            if !(1..=8).contains(&user_len) || !(1..=8).contains(&pass_len) {
-                return Err(RigError::Connect {
-                    endpoint: self.host.clone(),
-                    detail: "TS-990S KNS account and password must be 1..8 characters".to_string(),
-                });
-            }
+        if is_ts990(model) {
             Ok(format!("##ID{user_len}{pass_len}{user}{pass};"))
         } else {
-            if !(1..=32).contains(&user_len) || !(1..=32).contains(&pass_len) {
-                return Err(RigError::Connect {
-                    endpoint: self.host.clone(),
-                    detail: "KNS account and password must be 1..32 characters".to_string(),
-                });
-            }
             // 0 = Administrator ID; jednoosobowa stacja loguje się kontem administratora.
             Ok(format!("##ID0{user_len:02}{pass_len:02}{user}{pass};"))
         }
@@ -296,9 +308,9 @@ impl KenwoodLanTransport {
                         let user = config.username.as_deref().unwrap_or("");
                         let pass = config.password.as_deref().unwrap_or("");
                         if user.is_empty() || pass.is_empty() {
-                            return Err(RigError::Connect {
+                            return Err(RigError::Login {
                                 endpoint: self.endpoint.clone(),
-                                detail: "Kenwood LAN requires credentials (##CN1)".to_string(),
+                                problem: LoginProblem::Required,
                             });
                         }
 
@@ -315,9 +327,9 @@ impl KenwoodLanTransport {
                         if self.read_login_reply().await? {
                             Ok(())
                         } else {
-                            Err(RigError::Protocol {
-                                detail: "Kenwood LAN authentication failed (invalid credentials)"
-                                    .to_string(),
+                            Err(RigError::Login {
+                                endpoint: self.endpoint.clone(),
+                                problem: LoginProblem::Refused,
                             })
                         }
                     }
@@ -587,7 +599,8 @@ mod tests {
         });
 
         let res = KenwoodLanTransport::from_stream(Box::new(client_io), &config).await;
-        assert!(matches!(res, Err(RigError::Connect { .. })));
+        let problem = res.err().and_then(|e| e.login_problem());
+        assert_eq!(problem, Some(LoginProblem::Required));
     }
 
     #[tokio::test]
@@ -606,12 +619,8 @@ mod tests {
         });
 
         let res = KenwoodLanTransport::from_stream(Box::new(client_io), &config).await;
-        match res {
-            Err(RigError::Protocol { detail }) => {
-                assert!(detail.contains("authentication failed"));
-            }
-            _ => panic!("expected auth failure error, got: {res:?}"),
-        }
+        let problem = res.err().and_then(|e| e.login_problem());
+        assert_eq!(problem, Some(LoginProblem::Refused));
     }
 
     #[tokio::test]

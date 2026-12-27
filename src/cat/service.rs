@@ -22,7 +22,7 @@ use tokio::task::JoinHandle;
 use crate::cat::backend::RigBackend;
 use crate::cat::frame_log::{FrameLog, FrameTap};
 use crate::cat::native::NativeRigEvent;
-use crate::cat::rig::{RigCapabilities, RigCommand, RigState};
+use crate::cat::rig::{LoginProblem, RigCapabilities, RigCommand, RigError, RigState};
 use crate::cat::routing::{RigCommandId, RigHubEvent, RigId, RigTarget, RoutedRigEvent};
 use crate::cat::tx_stop::{
     PttOffReport, TX_STOP_SEND_LIMIT, TX_STOP_VERIFY_LIMIT, TxPermit, TxStopLine,
@@ -173,6 +173,8 @@ pub struct RigServiceSnapshot {
     pub freshness: StateFreshness,
     /// Ostatni zarejestrowany błąd diagnostyczny (pozbawiony danych poufnych).
     pub last_error: Option<String>,
+    /// Radio nie wpuściło programu. Usługa nie próbuje dalej: czeka na zmianę konta albo hasła.
+    pub login_problem: Option<LoginProblem>,
     /// Watchdog TX wymusił powrót do RX, a świeży odczyt jeszcze go nie potwierdził.
     pub tx_watchdog_expired: bool,
     /// Kiedy watchdog przerwie trwające nadawanie (`None`: program nie nadaje).
@@ -199,6 +201,7 @@ impl RigServiceSnapshot {
             session_generation: 1,
             freshness: StateFreshness::Missing,
             last_error: None,
+            login_problem: None,
             tx_watchdog_expired: false,
             tx_watchdog_at: None,
             tx_watchdog_stop: None,
@@ -828,6 +831,10 @@ impl RigService {
             return Ok(());
         }
 
+        if let Ok(connected) = &connect_res {
+            self.snapshot.login_problem =
+                connected.as_ref().err().and_then(RigError::login_problem);
+        }
         let connect_op = match connect_res {
             Ok(Ok(())) => SessionOperationResult::new(connect_gen, Ok(())),
             Ok(Err(e)) => SessionOperationResult::new(
@@ -988,6 +995,7 @@ impl RigService {
 
                     match connect_res {
                         Ok(Ok(())) => {
+                            self.snapshot.login_problem = None;
                             // Po udanym connect() sprawdzamy stabilność i synchronizujemy stan przez poll()
                             let Some(poll_res) =
                                 self.first_poll(Duration::from_millis(1500)).await
@@ -1033,6 +1041,12 @@ impl RigService {
                                     reconnect_deadline = Some((tokio::time::Instant::now() + next_delay, self.session_generation));
                                 }
                             }
+                        }
+                        Ok(Err(e)) if e.login_problem().is_some() => {
+                            log::warn!("[{}] {e}", self.rig_id);
+                            self.snapshot.login_problem = e.login_problem();
+                            self.set_lifecycle(RigServiceState::Degraded, Some(e.to_string()));
+                            reconnect_deadline = None;
                         }
                         Ok(Err(e)) => {
                             log::debug!(

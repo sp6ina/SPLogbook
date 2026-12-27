@@ -16,6 +16,7 @@ use crate::cat::config::RigConfig;
 use crate::cat::factory::{FactoryError, RigBackendFactory};
 use crate::cat::rig::RigError;
 use crate::cat::tx_arbiter::redact_sensitive_info;
+use crate::core::cat_config::KnsLogin;
 
 /// Bezpieczny mechanizm uruchamiania read-only probe.
 pub struct RigProbeRunner;
@@ -23,7 +24,16 @@ pub struct RigProbeRunner;
 impl RigProbeRunner {
     /// Przeprowadza ściśle read-only próbkowanie transceivera na podstawie konfiguracji [`RigConfig`].
     pub async fn probe(config: &RigConfig) -> Result<RigProbeResult, RigError> {
-        let mut backend = RigBackendFactory::create(config).map_err(|e| match e {
+        Self::probe_with_login(config, None).await
+    }
+
+    /// Jak [`Self::probe`], z kontem sieciowym radia Kenwood.
+    pub async fn probe_with_login(
+        config: &RigConfig,
+        login: Option<&KnsLogin>,
+    ) -> Result<RigProbeResult, RigError> {
+        let created = RigBackendFactory::create_with_login(config, login);
+        let mut backend = created.map_err(|e| match e {
             FactoryError::InvalidConfig(cfg_err) => RigError::Protocol {
                 detail: format!("nieprawidłowa konfiguracja: {cfg_err}"),
             },

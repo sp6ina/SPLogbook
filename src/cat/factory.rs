@@ -37,6 +37,7 @@ use crate::cat::native::transport::SerialConfig;
 use crate::cat::native::yaesu::YaesuBackend;
 use crate::cat::native::yaesu::models::create_custom_yaesu_profile;
 use crate::cat::tci::TciBackend;
+use crate::core::cat_config::KnsLogin;
 
 /// Typowane błędy tworzenia backendu radiowego w fabryce.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +85,15 @@ impl RigBackendFactory {
     /// - Fabryka nie łączy się ze sprzętem ani demonem.
     /// - Zwraca typed error w razie nieprawidłowej konfiguracji.
     pub fn create(config: &RigConfig) -> Result<Box<dyn RigBackend>, FactoryError> {
+        Self::create_with_login(config, None)
+    }
+
+    /// Jak [`Self::create`], z kontem sieciowym radia Kenwood. Puste konto to łączenie bez
+    /// logowania.
+    pub fn create_with_login(
+        config: &RigConfig,
+        login: Option<&KnsLogin>,
+    ) -> Result<Box<dyn RigBackend>, FactoryError> {
         config.validate()?;
 
         match &config.backend {
@@ -128,6 +138,9 @@ impl RigBackendFactory {
                         let mut lan_cfg = KenwoodLanConfig::new(host);
                         lan_cfg.port = *port;
                         lan_cfg.model_id = Some(profile.model_id.to_string());
+                        if let Some(login) = login.filter(|login| !login.account.is_empty()) {
+                            lan_cfg = lan_cfg.with_credentials(&login.account, &login.password);
+                        }
                         let backend = KenwoodBackend::new_lan(lan_cfg, profile);
                         Ok(Box::new(backend))
                     }

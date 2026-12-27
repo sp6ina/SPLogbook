@@ -855,8 +855,12 @@ impl RigBackend for KenwoodBackend {
                 return Err(RigError::NotConnected);
             }
 
-            // Odbierz wszelkie asynchroniczne powiadomienia AI obecne w buforze
-            let _ = self.drain_incoming().await;
+            // Odbierz wszelkie asynchroniczne powiadomienia AI obecne w buforze. Zerwane łącze jest
+            // błędem odczytu: przy włączonym AI albo modelu bez `IF;` nic innego go nie zauważy.
+            if let Err(closed @ RigError::NotConnected) = self.drain_incoming().await {
+                self.state.connected = false;
+                return Err(closed);
+            }
 
             let contract = KenwoodPttContract::for_model(self.profile.model_id);
 

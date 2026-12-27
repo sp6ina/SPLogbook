@@ -3,6 +3,7 @@
 
 use crate::core::i18n::{Language, Msg, example, key, tr};
 use crate::gui::app::SpLogApp;
+use crate::gui::secret_field::secret_field;
 use crate::gui::theme::ThemeExt;
 use eframe::egui;
 
@@ -444,11 +445,10 @@ fn render_tab_services(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
 
             // QRZ.com
             ui.label(egui::RichText::new("QRZ.com XML API:").strong());
-            ui.add(
-                egui::TextEdit::singleline(&mut app.config.qrz_api_key)
-                    .hint_text(tr(key::WELCOME_QRZ_API_KEY_HINT, lang))
-                    .desired_width(260.0),
-            );
+            ui.horizontal(|ui| {
+                secret_field(ui, "QRZ.com API", &mut app.config.qrz_api_key, 200.0, lang)
+                    .on_hover_text(tr(key::WELCOME_QRZ_API_KEY_HINT, lang));
+            });
             ui.end_row();
 
             // Club Log
@@ -459,10 +459,8 @@ fn render_tab_services(app: &mut SpLogApp, ui: &mut egui::Ui, lang: Language) {
                     egui::TextEdit::singleline(&mut app.config.clublog_email).desired_width(150.0),
                 );
                 ui.label("API:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut app.config.clublog_api_key)
-                        .desired_width(100.0),
-                );
+                let key = &mut app.config.clublog_api_key;
+                secret_field(ui, "Club Log API", key, 100.0, lang);
             });
             ui.end_row();
 

@@ -523,6 +523,9 @@ pub struct AppConfig {
     /// Nowoczesny kanoniczny model konfiguracji stacji wieloradiowej CAT (NATIVE-6B).
     #[serde(default)]
     pub cat_station: Option<crate::core::cat_config::CatStationConfig>,
+    /// Konta sieciowe radiów Kenwood; hasła są w magazynie poświadczeń.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub kenwood_lan_logins: crate::core::cat_config::KnsLogins,
 
     // Konfiguracja FLDigi
     #[serde(default = "default_fldigi_host")]
@@ -894,6 +897,7 @@ impl std::fmt::Debug for AppConfig {
             .field("tci_host", &self.tci_host)
             .field("tci_port", &self.tci_port)
             .field("cat_station", &self.cat_station)
+            .field("kenwood_lan_logins", &self.kenwood_lan_logins)
             .field("fldigi_host", &self.fldigi_host)
             .field("fldigi_port", &self.fldigi_port)
             .field("fldigi", &self.fldigi)
@@ -2245,6 +2249,7 @@ impl Default for AppConfig {
             tci_host: "127.0.0.1".to_string(),
             tci_port: 40001,
             cat_station: None,
+            kenwood_lan_logins: crate::core::cat_config::KnsLogins::new(),
 
             fldigi_host: "127.0.0.1".to_string(),
             fldigi_port: 7362,

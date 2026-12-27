@@ -356,14 +356,18 @@ impl SpLogApp {
         let frame_logs = self.gui.dialogs.cat_diagnostics.frame_logs.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.cat.start_rx = Some(rx);
+        let logins = self.config.kenwood_lan_logins.clone();
 
         tokio::spawn(async move {
             let _ = old_rt
                 .shutdown(std::time::Duration::from_millis(1500))
                 .await;
-            let res =
-                crate::cat::runtime::CatRuntime::start_with_frame_logs(&station_cfg, frame_logs)
-                    .await;
+            let res = crate::cat::runtime::CatRuntime::start_with_logins(
+                &station_cfg,
+                logins,
+                frame_logs,
+            )
+            .await;
             let _ = tx.send(res);
         });
 
@@ -374,6 +378,29 @@ impl SpLogApp {
             )
             .to_string(),
         );
+    }
+
+    /// „Zapisz” przy działającym CAT. Zmiana samego konta albo hasła łączy ponownie tylko to
+    /// radio; każda inna uruchamia CAT od nowa.
+    pub(crate) fn apply_saved_cat(&mut self) {
+        let logins = self.config.kenwood_lan_logins.clone();
+        let runtime = self.cat.runtime.clone();
+        let (station, known) = runtime.settings();
+        let mut changed: Vec<_> = station.rigs.iter().filter(|rig| rig.enabled).collect();
+        changed.retain(|rig| known.get(&rig.id) != logins.get(&rig.id));
+        let same_station = Some(&station) == self.config.cat_station.as_ref();
+        if !self.cat.connected || !same_station || changed.is_empty() {
+            self.start_cat_service();
+            return;
+        }
+        let changed: Vec<_> = changed.into_iter().map(|rig| rig.id.clone()).collect();
+        tokio::spawn(async move {
+            for id in changed {
+                if let Err(e) = runtime.reconnect_rig(&id, logins.get(&id)).await {
+                    log::error!("[CAT] {id}: {e}");
+                }
+            }
+        });
     }
 
     pub fn stop_cat_service(&mut self) {

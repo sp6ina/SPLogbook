@@ -260,9 +260,43 @@ pub enum RigError {
     Protocol {
         detail: String,
     },
+    /// Radio odpowiada, ale nie wpuszcza bez poprawnego logowania.
+    Login {
+        endpoint: String,
+        problem: LoginProblem,
+    },
+}
+
+/// Dlaczego radio nie wpuściło programu. Kolejna próba z tymi samymi danymi nic nie zmieni.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginProblem {
+    /// Radio wymaga konta i hasła, a program ich nie ma.
+    Required,
+    /// Radio odrzuciło konto albo hasło.
+    Refused,
+}
+
+impl LoginProblem {
+    #[must_use]
+    pub fn msg(self, endpoint: &str) -> Msg {
+        Msg::new(match self {
+            Self::Required => key::CAT_ERR_LOGIN_REQUIRED,
+            Self::Refused => key::CAT_ERR_LOGIN_REFUSED,
+        })
+        .arg("endpoint", endpoint)
+    }
 }
 
 impl RigError {
+    /// Kłopot z logowaniem, jeśli to on jest przyczyną.
+    #[must_use]
+    pub fn login_problem(&self) -> Option<LoginProblem> {
+        match self {
+            Self::Login { problem, .. } => Some(*problem),
+            _ => None,
+        }
+    }
+
     /// Zwraca zlokalizowany komunikat błędu dla warstwy prezentacji (UI/toasty).
     pub fn msg(&self) -> Msg {
         match self {
@@ -283,6 +317,7 @@ impl RigError {
                 .arg("endpoint", endpoint),
             Self::Rejected { code } => Msg::new(key::CAT_ERR_REJECTED).arg("code", code),
             Self::Protocol { detail } => Msg::new(key::CAT_ERR_PROTOCOL).arg("detail", detail),
+            Self::Login { endpoint, problem } => problem.msg(endpoint),
         }
     }
 }
@@ -315,6 +350,20 @@ impl std::fmt::Display for RigError {
             Self::Protocol { detail } => {
                 write!(f, "CAT protocol error: {detail}")
             }
+            Self::Login { endpoint, problem } => match problem {
+                LoginProblem::Required => {
+                    write!(
+                        f,
+                        "radio '{endpoint}' requires a network account and password"
+                    )
+                }
+                LoginProblem::Refused => {
+                    write!(
+                        f,
+                        "radio '{endpoint}' refused the network account or password"
+                    )
+                }
+            },
         }
     }
 }

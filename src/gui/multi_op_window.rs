@@ -5,6 +5,7 @@
 
 use crate::core::i18n::{Msg, key, tr};
 use crate::gui::app::SpLogApp;
+use crate::gui::secret_field::secret_field;
 use crate::gui::theme::ThemeExt;
 use crate::sync::{SyncConfig, SyncRole, SyncService};
 use eframe::egui;
@@ -72,17 +73,8 @@ pub fn render_multi_op_window(app: &mut SpLogApp, ctx: &egui::Context) {
 
                         ui.horizontal(|ui| {
                             ui.label(tr(key::MULTIOP_SECRET, lang));
-                            let mut secret_display = app.config.lan_sync_secret.clone();
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut secret_display)
-                                        .desired_width(160.0)
-                                        .password(false),
-                                )
-                                .changed()
-                            {
-                                app.config.lan_sync_secret = secret_display;
-                            }
+                            let name = tr(key::MULTIOP_SECRET, lang);
+                            secret_field(ui, name, &mut app.config.lan_sync_secret, 160.0, lang);
                             if ui
                                 .button("🎲")
                                 .on_hover_text(tr(key::MULTIOP_GENERATE_SECRET, lang))
@@ -188,16 +180,8 @@ pub fn render_multi_op_window(app: &mut SpLogApp, ctx: &egui::Context) {
                         });
                         ui.horizontal(|ui| {
                             ui.label(tr(key::MULTIOP_SECRET, lang));
-                            let mut secret_display = app.config.lan_sync_secret.clone();
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut secret_display)
-                                        .desired_width(160.0),
-                                )
-                                .changed()
-                            {
-                                app.config.lan_sync_secret = secret_display;
-                            }
+                            let name = tr(key::MULTIOP_SECRET, lang);
+                            secret_field(ui, name, &mut app.config.lan_sync_secret, 160.0, lang);
                         });
 
                         ui.horizontal(|ui| {

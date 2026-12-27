@@ -7,7 +7,7 @@
 //! Profil wskazuje zestaw po nazwie. Brak wskazania niczego nie zmienia, a brakujący zestaw
 //! jest zgłaszany: program nigdy nie podstawia innego radia.
 
-use crate::core::cat_config::CatStationConfig;
+use crate::core::cat_config::{CatStationConfig, KnsLogins};
 use crate::core::station::{AppConfig, CwConfig, WorkspaceProfile};
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +34,8 @@ pub struct CatSettings {
     pub tci_host: String,
     pub tci_port: u16,
     pub station: Option<CatStationConfig>,
+    #[serde(skip_serializing_if = "KnsLogins::is_empty")]
+    pub kenwood_lan_logins: KnsLogins,
 }
 
 impl CatSettings {
@@ -54,6 +56,7 @@ impl CatSettings {
             tci_host: config.tci_host.clone(),
             tci_port: config.tci_port,
             station: config.cat_station.clone(),
+            kenwood_lan_logins: config.kenwood_lan_logins.clone(),
         }
     }
 
@@ -72,6 +75,7 @@ impl CatSettings {
         config.tci_host = self.tci_host;
         config.tci_port = self.tci_port;
         config.cat_station = self.station;
+        config.kenwood_lan_logins = self.kenwood_lan_logins;
     }
 }
 

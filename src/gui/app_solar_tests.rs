@@ -196,6 +196,7 @@ fn v160_3a_the_panel_shows_value_time_source_and_age() {
     let mut storm = scales.now;
     (storm.at, storm.value.g) = (now(), Some(2));
     sample.scales = Some(storm);
+    let mut fresh = sample.clone();
     app.solar.set_noaa(NoaaState {
         weather: Arc::new(sample),
         ..NoaaState::default()
@@ -214,6 +215,17 @@ fn v160_3a_the_panel_shows_value_time_source_and_age() {
     ] {
         assert!(text.contains(expected), "{expected}\n{text}");
     }
+    // Dane dobowe z pliku starzeją się z każdym dniem. Tu kończą się dzisiaj, żeby
+    // nieaktualne było tylko SFI.
+    let today = jiff::tz::Offset::UTC.to_datetime(jiff::Timestamp::now());
+    let age = today.date() - fresh.daily_solar.last().unwrap().date;
+    for day in &mut fresh.daily_solar {
+        day.date = day.date.checked_add(age).unwrap();
+    }
+    app.solar.set_noaa(NoaaState {
+        weather: Arc::new(fresh),
+        ..NoaaState::default()
+    });
     // WWV z klastra zastępuje nieaktualne SFI i jest podpisane.
     app.solar.set_wwv(WwvReport {
         at: now(),

@@ -72,6 +72,7 @@ pub mod qsl_manager;
 pub mod qso_entry;
 pub(crate) mod reference_fields;
 pub mod satellites;
+pub mod secret_field;
 pub mod send_spot;
 pub mod services_view;
 pub mod shortcut_map;
