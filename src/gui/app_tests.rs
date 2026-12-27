@@ -15136,6 +15136,8 @@ mod palette;
 mod profiles;
 #[path = "app_psk_send_tests.rs"]
 mod psk_send;
+#[path = "app_save_buttons_tests.rs"]
+mod save_buttons;
 #[path = "app_shortcuts_tests.rs"]
 mod shortcut_settings;
 #[path = "app_small_faults_tests.rs"]

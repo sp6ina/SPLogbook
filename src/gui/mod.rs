@@ -114,6 +114,7 @@ pub mod waterfall_panel;
 pub mod wavelog_view;
 pub mod welcome_wizard;
 pub mod wheel;
+pub(crate) mod window_footer;
 pub mod wol_dialog;
 pub mod workspace_pages;
 pub mod workspace_profiles;

@@ -421,7 +421,14 @@ fn v160_5b_save_is_visible_without_hamlib_and_on_a_small_screen() {
         ..rig("hamlib", "TS-890S", 1)
     };
     for lookup in [DaemonLookup::default(), installed] {
-        for screen in [egui::vec2(1024.0, 600.0), egui::vec2(1920.0, 1080.0)] {
+        // Ostatnie trzy: najmniejsze okno, 1366×768 i 1024×600 przy tekście 150%.
+        for screen in [
+            egui::vec2(1024.0, 600.0),
+            egui::vec2(1920.0, 1080.0),
+            egui::vec2(540.0, 520.0),
+            egui::vec2(910.0, 512.0),
+            egui::vec2(682.0, 400.0),
+        ] {
             for lang in Language::ALL {
                 let mut app = gui_test_app();
                 app.gui.appearance.language = lang;
@@ -466,10 +473,21 @@ fn v160_5b_save_is_visible_without_hamlib_and_on_a_small_screen() {
                     assert!(seen, "{lang:?} {screen} {label} {lookup:?}");
                 }
                 frame(&mut app, tree.click_events(tr(key::BTN_SAVE, lang)));
-                let (tree, _) = frame(&mut app, Vec::new());
+                for _ in 0..3 {
+                    frame(&mut app, Vec::new());
+                }
+                let (_, shapes) = frame(&mut app, Vec::new());
                 let refusal = tr(key::CAT_SETTINGS_VALIDATION_FAILED, lang);
-                let texts = tree.label_texts().join("\n");
-                assert!(texts.contains(&format!("⚠ {refusal}")), "{texts}");
+                let shown = shapes.iter().any(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => {
+                        let place = text.galley.rect.translate(text.pos.to_vec2());
+                        text.galley.text().starts_with(&format!("⚠ {refusal}"))
+                            && !text.galley.elided
+                            && bounds.intersect(clipped.clip_rect).contains_rect(place)
+                    }
+                    _ => false,
+                });
+                assert!(shown, "the whole reason: {lang:?} {screen}");
                 assert!(app.gui.windows.show_cat_settings_window, "nothing is saved");
             }
         }

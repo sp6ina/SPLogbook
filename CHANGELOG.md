@@ -544,6 +544,8 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   so the QSO is not sent twice. A corrected QSO goes to the upload queue at once.
 - CAT settings: "Save" and "Close" are always visible, also on a small screen and without Hamlib. Removing the
   last radio closed the program, and the choice of a radio could point at a removed one.
+- Editing a QSO on a small screen or with larger text: "Save" and "Cancel" are always visible. Voice keyer:
+  "Stop loop" and "Save settings" no longer hide below a long list of messages.
 - A Kenwood radio that closed the network connection stayed "Ready".
 - LAN Sync: QSOs sent after a break keep their additional fields, only the missing QSOs are read, and the
   other station learns at once that this one has stopped.

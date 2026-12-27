@@ -14,6 +14,7 @@ use crate::gui::theme::{
     SPACE_MD, SPACE_XL, TEXT_BODY, TEXT_SUBHEADING, ThemeExt, danger_button, mono_table_cell,
     primary_button, secondary_button, section_header,
 };
+use crate::gui::window_footer;
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 
@@ -1159,7 +1160,9 @@ pub fn render_edit_qso_dialog(app: &mut SpLogApp, ctx: &egui::Context) {
         .resizable(true)
         .show(ctx, |ui| {
             let palette = ui.palette();
-            ui.vertical(|ui| {
+            let fields = egui::ScrollArea::vertical().id_salt("edit_qso_fields");
+            let fields = fields.max_height(window_footer::room_on_screen(ui));
+            fields.show(ui, |ui| {
                 ui.group(|ui| {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(tr(key::QSO_CALLSIGN, lang)).strong());
@@ -1386,6 +1389,8 @@ pub fn render_edit_qso_dialog(app: &mut SpLogApp, ctx: &egui::Context) {
                         render_extra_fields(ui, &mut qso.extra_fields, lang);
                     });
                 }
+            });
+            window_footer::show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let save_btn = ui.add(primary_button(&palette, tr(key::BTN_SAVE_ITEM, lang)));
                     if save_btn.clicked() {

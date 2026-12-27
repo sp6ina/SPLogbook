@@ -8,6 +8,7 @@ use crate::core::i18n::{key, tr};
 use crate::core::station::VoiceKeyerMessage;
 use crate::gui::app::SpLogApp;
 use crate::gui::theme::ThemeExt;
+use crate::gui::window_footer;
 use eframe::egui;
 
 /// Rysuje okno voice keyer'a, jeśli jest otwarte.
@@ -49,7 +50,7 @@ pub fn render_voice_keyer_window(app: &mut SpLogApp, ctx: &egui::Context) {
 
             ui.add_space(4.0);
             egui::ScrollArea::vertical()
-                .max_height(320.0)
+                .max_height(window_footer::room(ui))
                 .show(ui, |ui| {
                     let mut remove_idx: Option<usize> = None;
                     let mut tx_idx: Option<usize> = None;
@@ -132,14 +133,6 @@ pub fn render_voice_keyer_window(app: &mut SpLogApp, ctx: &egui::Context) {
                         ui.add_space(4.0);
                     }
 
-                    if ui.button(tr(key::VOICE_STOP_LOOP, lang)).clicked() {
-                        app.stop_voice_keyer();
-                    }
-                    ui.add_space(4.0);
-                    if ui.button(tr(key::VOICE_SAVE_SETTINGS, lang)).clicked() {
-                        app.save_station_config();
-                    }
-
                     // Przetwarzanie akcji po pętli (unikamy jednoczesnego pożyczania)
                     if let Some(idx) = preview_idx
                         && let Some(m) = app.config.voice_keyer_messages.get(idx).cloned()
@@ -175,6 +168,16 @@ pub fn render_voice_keyer_window(app: &mut SpLogApp, ctx: &egui::Context) {
                         remove_slot(app, idx);
                     }
                 });
+            window_footer::show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(tr(key::VOICE_STOP_LOOP, lang)).clicked() {
+                        app.stop_voice_keyer();
+                    }
+                    if ui.button(tr(key::VOICE_SAVE_SETTINGS, lang)).clicked() {
+                        app.save_station_config();
+                    }
+                });
+            });
         });
     app.voice_keyer.show_window = open;
 }

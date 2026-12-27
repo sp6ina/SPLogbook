@@ -24,6 +24,7 @@ use crate::gui::app::SpLogApp;
 use crate::gui::secret_field::secret_field;
 use crate::gui::state::CatConnection;
 use crate::gui::theme::ThemeExt;
+use crate::gui::window_footer;
 
 /// Podręczny bufor wariantów konfiguracji backendu w formularzu UI,
 /// zapobiegający utracie niezapisanych danych podczas przełączania typu backendu.
@@ -125,8 +126,7 @@ pub fn render_cat_settings_window(app: &mut SpLogApp, ctx: &egui::Context) {
     .show(ctx, |ui| {
         let palette = ui.palette();
         // Przewijane są ustawienia; „Zapisz” i „Zamknij” są zawsze widoczne pod nimi.
-        let room = (ui.available_height() - FOOTER_HEIGHT).max(200.0);
-        let settings = egui::ScrollArea::vertical().max_height(room);
+        let settings = egui::ScrollArea::vertical().max_height(window_footer::room(ui));
         settings.show(ui, |ui| {
             ui.vertical(|ui| {
                 // Wybór radia oraz kontrola Active RX / Active TX
@@ -320,9 +320,6 @@ pub fn render_cat_settings_window(app: &mut SpLogApp, ctx: &egui::Context) {
     finish_cat_settings_frame(app, station_cfg, !is_open || close_req, cat_request);
 }
 
-/// Miejsce na kreskę i wiersz przycisków pod ustawieniami.
-const FOOTER_HEIGHT: f32 = 44.0;
-
 /// Dlaczego tych ustawień nie można zapisać.
 fn save_fault(app: &SpLogApp, station: &CatStationConfig, lang: Language) -> Option<String> {
     if let Err(e) = station.validate() {
@@ -335,7 +332,7 @@ fn save_fault(app: &SpLogApp, station: &CatStationConfig, lang: Language) -> Opt
     Some(fault.text(lang))
 }
 
-/// „Zapisz” i „Zamknij” pod przewijaną treścią. Powód odmowy stoi obok przycisków, dopóki
+/// „Zapisz” i „Zamknij” pod przewijaną treścią. Powód odmowy stoi pod przyciskami, dopóki
 /// operator go nie usunie.
 fn render_footer(
     ui: &mut egui::Ui,
@@ -346,33 +343,33 @@ fn render_footer(
     request: &mut CatServiceRequest,
 ) {
     let lang = app.gui.appearance.language;
-    ui.separator();
-    ui.horizontal(|ui| {
+    window_footer::show(ui, |ui| {
         let refused = ui.id().with("cat_save_refused");
-        let save = egui::RichText::new(tr(key::BTN_SAVE, lang)).strong();
-        let clicked = ui.button(save).clicked();
         let fault = save_fault(app, station, lang);
-        if clicked {
-            ui.data_mut(|data| data.insert_temp(refused, fault.is_some()));
-            if let Some(fault) = &fault {
-                app.cat.test_result = Some(fault.clone());
-            } else {
-                // Synchronizacja legacy pól w app dla kompatybilności wstecznej
-                sync_legacy_fields_from_rig(app, &station.rigs[current_idx]);
-                if app.cat.connected || app.config.cat_auto_start_rigctld {
-                    *request = CatServiceRequest::ApplySaved;
+        ui.horizontal(|ui| {
+            let save = egui::RichText::new(tr(key::BTN_SAVE, lang)).strong();
+            if ui.button(save).clicked() {
+                ui.data_mut(|data| data.insert_temp(refused, fault.is_some()));
+                if let Some(fault) = &fault {
+                    app.cat.test_result = Some(fault.clone());
+                } else {
+                    // Synchronizacja legacy pól w app dla kompatybilności wstecznej
+                    sync_legacy_fields_from_rig(app, &station.rigs[current_idx]);
+                    if app.cat.connected || app.config.cat_auto_start_rigctld {
+                        *request = CatServiceRequest::ApplySaved;
+                    }
+                    *close = true;
                 }
+            }
+            if ui.button(tr(key::BTN_CLOSE, lang)).clicked() {
                 *close = true;
             }
-        }
-        if ui.button(tr(key::BTN_CLOSE, lang)).clicked() {
-            *close = true;
-        }
+        });
         if let Some(fault) = fault.filter(|_| ui.data(|data| data.get_temp(refused) == Some(true)))
         {
             let text = format!("⚠ {fault}");
             let shown = egui::RichText::new(&text).color(ui.palette().danger);
-            let shown = ui.add(egui::Label::new(shown).truncate());
+            let shown = ui.add(egui::Label::new(shown).wrap());
             a11y::live_text(&shown, egui::accesskit::Live::Assertive, &text);
         }
     });
