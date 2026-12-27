@@ -267,3 +267,13 @@ fn v160_5b_the_window_forwards_every_app_method() {
         app
     );
 }
+
+#[test]
+fn v160_6_no_text_is_cut_in_the_migration_question() {
+    let mut screen = Screen::new(3);
+    let faults = crate::gui::text_fit::cut_in_every_language("migration", |lang, ui| {
+        screen.window.lang = lang;
+        screen.window.show(ui);
+    });
+    assert!(faults.is_empty(), "\n{}", faults.join("\n"));
+}

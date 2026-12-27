@@ -454,7 +454,7 @@ impl SpLogApp {
         let prop_txt = self.solar.status_bar_text();
         let journal_txt = format!(
             "📁 {}: {} ({} QSO)",
-            tr(key::STATUSBAR_LOG, lang),
+            tr(key::STATUSBAR_LOG, lang).trim_end_matches(':'),
             self.active_journal.name,
             self.journal_len()
         );
@@ -482,14 +482,20 @@ impl SpLogApp {
             budget -= measure(ui, text, false) + sep_w;
         }
         let msg_cap = (budget * 0.4).max(0.0);
-        let msg_width =
-            if bar.is_visible(StatusItem::Message) && msg_cap >= STATUS_MESSAGE_MIN_WIDTH {
-                let w = measure(ui, &status_txt, false).min(msg_cap);
-                budget -= w + sep_w;
-                Some(w)
-            } else {
-                None
-            };
+        // Komunikat bywa skrócony (pełny jest w dymku), ale samo „Gotowy” bez miejsca się nie
+        // pokazuje: nic nie wnosi.
+        let msg_need = measure(ui, &status_txt, false);
+        let idle = self.gui.chrome.status_message.is_none();
+        let msg_width = if bar.is_visible(StatusItem::Message)
+            && msg_cap >= STATUS_MESSAGE_MIN_WIDTH
+            && !(idle && msg_need > msg_cap)
+        {
+            let w = msg_need.min(msg_cap);
+            budget -= w + sep_w;
+            Some(w)
+        } else {
+            None
+        };
         let mut fits = |text: &str| -> bool {
             let need = measure(ui, text, false) + sep_w;
             if need <= budget {

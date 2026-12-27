@@ -11,6 +11,7 @@ use crate::dsp::waterfall::{
     default_tone_hz, hz_to_bin, sideband_for_mode,
 };
 use crate::gui::app::SpLogApp;
+use crate::gui::text_room;
 use crate::gui::theme::{
     Palette, SPACE_SM, TEXT_CAPTION, ThemeExt, WaterfallPalette, secondary_button, undock_button,
 };
@@ -450,6 +451,7 @@ impl WaterfallPanel {
             if !options.contains(&self.view_max_hz) {
                 self.view_max_hz = options[0];
             }
+            text_room::wrap_before(ui, tr(key::WATERFALL_RANGE_LABEL, lang), 70.0);
             ui.label(tr(key::WATERFALL_RANGE_LABEL, lang));
             egui::ComboBox::from_id_salt("waterfall_range")
                 .width(70.0)
@@ -464,6 +466,7 @@ impl WaterfallPanel {
                     }
                 });
 
+            text_room::wrap_before(ui, tr(key::WATERFALL_PALETTE_LABEL, lang), 110.0);
             ui.label(tr(key::WATERFALL_PALETTE_LABEL, lang));
             egui::ComboBox::from_id_salt("waterfall_palette")
                 .width(100.0)
@@ -475,7 +478,7 @@ impl WaterfallPanel {
                 });
 
             if cx.docked {
-                let free = ui.available_width() - 28.0;
+                let free = ui.available_size_before_wrap().x - 40.0;
                 if free > 0.0 {
                     ui.add_space(free);
                 }
@@ -487,19 +490,21 @@ impl WaterfallPanel {
         });
 
         ui.horizontal_wrapped(|ui| {
-            ui.label(tr(key::WATERFALL_GAIN_LABEL, lang));
+            text_room::slider(ui, tr(key::WATERFALL_GAIN_LABEL, lang));
             ui.add(egui::Slider::new(&mut self.gain_db, -40.0..=40.0).suffix(" dB"));
-            ui.label(tr(key::WATERFALL_NOISE_FLOOR, lang));
+            text_room::slider(ui, tr(key::WATERFALL_NOISE_FLOOR, lang));
             let manual_floor = !self.auto_level;
             ui.add_enabled(
                 manual_floor,
                 egui::Slider::new(&mut self.floor_db, -160.0..=-40.0).suffix(" dB"),
             )
             .on_disabled_hover_text(tr(key::WATERFALL_AUTO_LEVEL_TOOLTIP, lang));
-            ui.label(tr(key::WATERFALL_SATURATION, lang));
+            text_room::slider(ui, tr(key::WATERFALL_SATURATION, lang));
             ui.add(egui::Slider::new(&mut self.color_scale, 0.1..=3.0));
+            text_room::wrap_before(ui, tr(key::WATERFALL_AUTO_LEVEL, lang), 0.0);
             ui.checkbox(&mut self.auto_level, tr(key::WATERFALL_AUTO_LEVEL, lang))
                 .on_hover_text(tr(key::WATERFALL_AUTO_LEVEL_TOOLTIP, lang));
+            text_room::wrap_before(ui, tr(key::WATERFALL_PEAK_HOLD, lang), 0.0);
             ui.checkbox(&mut self.peak_hold_on, tr(key::WATERFALL_PEAK_HOLD, lang));
             if ui
                 .add_enabled(

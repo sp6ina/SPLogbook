@@ -109,7 +109,7 @@ pub fn render_user_manual_window(app: &mut SpLogApp, ctx: &egui::Context) {
                 ui.add(
                     egui::TextEdit::singleline(&mut search_query)
                         .hint_text(hint)
-                        .desired_width(260.0),
+                        .desired_width(crate::gui::text_room::field(ui, hint, 260.0)),
                 );
                 if !search_query.is_empty()
                     && crate::gui::a11y::named(ui.small_button("✖"), tr(key::BTN_CLEAR, lang))
@@ -182,7 +182,7 @@ pub fn render_user_manual_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                         let text = egui::RichText::new(sec.title)
                                             .size(12.5)
                                             .color(if is_sel {
-                                                palette.accent
+                                                ui.visuals().selection.stroke.color
                                             } else {
                                                 palette.text_primary
                                             })

@@ -10,6 +10,7 @@ use crate::gui::app::SpLogApp;
 use crate::gui::theme::{
     ThemeExt, ThemePreset, accent_contrast, accent_is_readable, min_accent_contrast,
 };
+use crate::gui::window_footer;
 use eframe::egui;
 
 /// Colour edited in the window before it reaches the configuration.
@@ -74,94 +75,104 @@ pub fn render_theme_customizer(app: &mut SpLogApp, ctx: &egui::Context) {
         .resizable(false)
         .default_width(440.0)
         .show(ctx, |ui| {
-            let palette = ui.palette();
-            ui.strong(tr(key::THEME_CUSTOM_BASE, lang));
-            ui.horizontal_wrapped(|ui| {
-                for candidate in ThemePreset::ALL {
-                    if ui
-                        .selectable_label(preset == candidate, candidate.label(lang))
-                        .on_hover_text(candidate.description(lang))
-                        .clicked()
-                    {
-                        preset = candidate;
+            let content = egui::ScrollArea::vertical();
+            content
+                .max_height(window_footer::room_on_screen(ui))
+                .show(ui, |ui| {
+                    let palette = ui.palette();
+                    ui.strong(tr(key::THEME_CUSTOM_BASE, lang));
+                    ui.horizontal_wrapped(|ui| {
+                        for candidate in ThemePreset::ALL {
+                            if ui
+                                .selectable_label(preset == candidate, candidate.label(lang))
+                                .on_hover_text(candidate.description(lang))
+                                .clicked()
+                            {
+                                preset = candidate;
+                            }
+                        }
+                    });
+                    ui.separator();
+
+                    ui.strong(tr(key::THEME_CUSTOM_ACCENT, lang));
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut draft.own, tr(key::THEME_CUSTOM_OWN_ACCENT, lang));
+                        ui.add_enabled_ui(draft.own, |ui| {
+                            let edit = ui.color_edit_button_srgb(&mut draft.rgb);
+                            crate::gui::a11y::named(edit, tr(key::THEME_CUSTOM_ACCENT, lang));
+                        });
+                    });
+                    let ratio = accent_contrast(preset, draft.rgb);
+                    let minimum = min_accent_contrast(preset);
+                    let (accent, rejected) = accent_for(preset, draft);
+                    custom.accent_rgb = accent;
+                    if draft.own {
+                        let text = Msg::new(key::THEME_CUSTOM_CONTRAST)
+                            .arg("ratio", format!("{ratio:.1}"))
+                            .arg("min", format!("{minimum:.1}"))
+                            .text(lang);
+                        let color = if rejected {
+                            palette.danger
+                        } else {
+                            palette.success
+                        };
+                        ui.colored_label(color, text);
+                        if rejected {
+                            ui.label(
+                                egui::RichText::new(tr(key::THEME_CUSTOM_ACCENT_REJECTED, lang))
+                                    .small()
+                                    .color(palette.warning),
+                            );
+                        }
                     }
-                }
-            });
-            ui.separator();
+                    ui.separator();
 
-            ui.strong(tr(key::THEME_CUSTOM_ACCENT, lang));
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut draft.own, tr(key::THEME_CUSTOM_OWN_ACCENT, lang));
-                ui.add_enabled_ui(draft.own, |ui| {
-                    let edit = ui.color_edit_button_srgb(&mut draft.rgb);
-                    crate::gui::a11y::named(edit, tr(key::THEME_CUSTOM_ACCENT, lang));
-                });
-            });
-            let ratio = accent_contrast(preset, draft.rgb);
-            let minimum = min_accent_contrast(preset);
-            let (accent, rejected) = accent_for(preset, draft);
-            custom.accent_rgb = accent;
-            if draft.own {
-                let text = Msg::new(key::THEME_CUSTOM_CONTRAST)
-                    .arg("ratio", format!("{ratio:.1}"))
-                    .arg("min", format!("{minimum:.1}"))
-                    .text(lang);
-                let color = if rejected {
-                    palette.danger
-                } else {
-                    palette.success
-                };
-                ui.colored_label(color, text);
-                if rejected {
+                    ui.strong(tr(key::THEME_CUSTOM_DENSITY, lang));
+                    ui.horizontal(|ui| {
+                        for density in UiDensity::ALL {
+                            ui.radio_value(
+                                &mut custom.density,
+                                density,
+                                density_label(density, lang),
+                            );
+                        }
+                    });
+                    ui.separator();
+
+                    crate::gui::spot_color_editor::render(ui, &mut spot_colors, preset, lang);
+                    ui.separator();
+
                     ui.label(
-                        egui::RichText::new(tr(key::THEME_CUSTOM_ACCENT_REJECTED, lang))
+                        egui::RichText::new(tr(key::THEME_CUSTOM_PREVIEW, lang))
                             .small()
-                            .color(palette.warning),
+                            .color(palette.text_muted),
                     );
-                }
-            }
-            ui.separator();
-
-            ui.strong(tr(key::THEME_CUSTOM_DENSITY, lang));
-            ui.horizontal(|ui| {
-                for density in UiDensity::ALL {
-                    ui.radio_value(&mut custom.density, density, density_label(density, lang));
+                    ui.horizontal_wrapped(|ui| {
+                        let _ = ui.button(tr(key::THEME_CUSTOM_PREVIEW_BUTTON, lang));
+                        ui.colored_label(
+                            palette.accent,
+                            format!("● {}", tr(key::THEME_CUSTOM_ACCENT, lang)),
+                        );
+                        ui.colored_label(
+                            palette.success,
+                            format!("● {}", tr(key::THEME_PREVIEW_SUCCESS, lang)),
+                        );
+                        ui.colored_label(
+                            palette.warning,
+                            format!("● {}", tr(key::THEME_PREVIEW_WARNING, lang)),
+                        );
+                        ui.colored_label(
+                            palette.danger,
+                            format!("● {}", tr(key::THEME_PREVIEW_DANGER, lang)),
+                        );
+                    });
+                });
+            window_footer::show(ui, |ui| {
+                if ui.button(tr(key::THEME_CUSTOM_RESET, lang)).clicked() {
+                    custom = ThemeCustomization::default();
+                    draft.own = false;
                 }
             });
-            ui.separator();
-
-            crate::gui::spot_color_editor::render(ui, &mut spot_colors, preset, lang);
-            ui.separator();
-
-            ui.label(
-                egui::RichText::new(tr(key::THEME_CUSTOM_PREVIEW, lang))
-                    .small()
-                    .color(palette.text_muted),
-            );
-            ui.horizontal_wrapped(|ui| {
-                let _ = ui.button(tr(key::THEME_CUSTOM_PREVIEW_BUTTON, lang));
-                ui.colored_label(
-                    palette.accent,
-                    format!("● {}", tr(key::THEME_CUSTOM_ACCENT, lang)),
-                );
-                ui.colored_label(
-                    palette.success,
-                    format!("● {}", tr(key::THEME_PREVIEW_SUCCESS, lang)),
-                );
-                ui.colored_label(
-                    palette.warning,
-                    format!("● {}", tr(key::THEME_PREVIEW_WARNING, lang)),
-                );
-                ui.colored_label(
-                    palette.danger,
-                    format!("● {}", tr(key::THEME_PREVIEW_DANGER, lang)),
-                );
-            });
-            ui.separator();
-            if ui.button(tr(key::THEME_CUSTOM_RESET, lang)).clicked() {
-                custom = ThemeCustomization::default();
-                draft.own = false;
-            }
         });
 
     if preset != app.gui.appearance.theme_preset {

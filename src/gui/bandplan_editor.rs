@@ -29,6 +29,8 @@ const DEFAULT_PREVIEW: [&str; 6] = ["80m", "40m", "20m", "15m", "10m", "2m"];
 /// New segments span this much, or up to the band edge.
 const NEW_SEGMENT_HZ: u64 = 10_000;
 const PREVIEW_BAR_HEIGHT: f32 = 22.0;
+/// Lista pasm; reszta szerokości okna jest dla tabeli segmentów.
+const BAND_LIST_WIDTH: f32 = 290.0;
 const PREVIEW_NAME_WIDTH: f32 = 48.0;
 
 pub struct BandPlanEditor {
@@ -252,14 +254,20 @@ impl BandPlanEditor {
             .open(&mut open)
             .default_width(900.0)
             .default_height(600.0)
+            .vscroll(true)
             .show(ctx, |ui| {
                 let palette = ui.palette();
                 self.toolbar(ui, lang, &mut action);
                 self.status_line(ui, &palette, lang);
                 ui.separator();
-                ui.columns(2, |cols| {
-                    self.band_list(&mut cols[0], lang);
-                    self.segment_table(&mut cols[1], &palette, lang);
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui(egui::vec2(BAND_LIST_WIDTH, 0.0), |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(BAND_LIST_WIDTH);
+                            self.band_list(ui, lang);
+                        });
+                    });
+                    ui.vertical(|ui| self.segment_table(ui, &palette, lang));
                 });
                 ui.separator();
                 ui.strong(tr(key::BANDPLAN_PREVIEW, lang));
@@ -440,7 +448,7 @@ impl BandPlanEditor {
                                 .add(
                                     egui::TextEdit::singleline(&mut seg.label)
                                         .char_limit(MAX_LABEL_CHARS)
-                                        .desired_width(110.0),
+                                        .min_size(egui::vec2(110.0, 0.0)),
                                 )
                                 .changed();
                             for edge in [&mut seg.start_hz, &mut seg.end_hz] {

@@ -275,3 +275,14 @@ fn v160_5b_a_repair_larger_than_the_history_is_announced() {
     assert!(!exceeds_history(20_000));
     assert!(exceeds_history(20_001));
 }
+
+#[test]
+fn v160_6_no_text_is_cut_in_the_result_of_the_log_check() {
+    let mut window = Window::new();
+    let app = &mut window.app;
+    let faults = crate::gui::text_fit::cut_in_every_language("log check", |lang, ui| {
+        app.gui.appearance.language = lang;
+        app.render_log_check(ui.ctx());
+    });
+    assert!(faults.is_empty(), "\n{}", faults.join("\n"));
+}

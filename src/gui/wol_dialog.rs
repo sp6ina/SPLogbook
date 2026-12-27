@@ -70,6 +70,7 @@ impl WolDialog {
             .default_height(240.0)
             .show(ctx, |ui| {
                 let palette = ui.palette();
+                crate::gui::text_room::title(ui, tr(key::WOL_WINDOW_TITLE, lang));
                 ui.label(tr(key::WOL_DESCRIPTION, lang));
                 ui.separator();
 
@@ -78,7 +79,11 @@ impl WolDialog {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.mac_address)
                             .hint_text(tr(key::WOL_MAC_HINT, lang))
-                            .desired_width(180.0),
+                            .desired_width(crate::gui::text_room::field(
+                                ui,
+                                tr(key::WOL_MAC_HINT, lang),
+                                180.0,
+                            )),
                     );
                 });
 

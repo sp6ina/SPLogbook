@@ -705,19 +705,52 @@ pub(crate) fn section(
                 .auto_shrink([false, true])
                 .show_rows(ui, height, count, |ui, rows| {
                     for at in rows {
-                        let Line { text, edit } = line(at);
                         ui.horizontal(|ui| {
                             ui.set_min_height(height);
-                            if let Some((id, call)) = edit.filter(|_| editable) {
-                                let name = Msg::new(key::CONFIRM_EDIT_BTN).arg("call", call);
-                                if ui.button(name.text(lang)).clicked() {
-                                    clicked = Some(id);
-                                }
-                            }
-                            ui.label(text);
+                            clicked = clicked.or(line_content(ui, line(at), lang, editable));
                         });
                     }
                 });
+        });
+    clicked
+}
+
+fn line_content(ui: &mut egui::Ui, line: Line, lang: Language, editable: bool) -> Option<i64> {
+    let mut clicked = None;
+    if let Some((id, call)) = line.edit.filter(|_| editable) {
+        let name = Msg::new(key::CONFIRM_EDIT_BTN).arg("call", call);
+        if ui.button(name.text(lang)).clicked() {
+            clicked = Some(id);
+        }
+    }
+    ui.label(line.text);
+    clicked
+}
+
+/// Jak [`section`], ale długi wiersz się zawija. Rysuje wszystkie wiersze, więc tylko dla
+/// krótkich list.
+pub(crate) fn wrapped_section(
+    ui: &mut egui::Ui,
+    title: Key,
+    count: usize,
+    lang: Language,
+    editable: bool,
+    line: impl Fn(usize) -> Line,
+) -> Option<i64> {
+    if count == 0 {
+        return None;
+    }
+    let mut clicked = None;
+    let heading = Msg::new(title).arg("count", count).text(lang);
+    egui::CollapsingHeader::new(heading)
+        .id_salt(title.as_str())
+        .default_open(true)
+        .show(ui, |ui| {
+            for at in 0..count {
+                ui.horizontal_wrapped(|ui| {
+                    clicked = clicked.or(line_content(ui, line(at), lang, editable));
+                });
+            }
         });
     clicked
 }

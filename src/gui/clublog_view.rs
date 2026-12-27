@@ -395,7 +395,7 @@ pub(crate) fn render_cards(app: &mut SpLogApp, ctx: &egui::Context) {
     egui::Window::new(tr(key::CLUBLOG_CARDS_TITLE, lang))
         .id(egui::Id::new("clublog_cards"))
         .open(&mut open)
-        .default_size([560.0, 340.0])
+        .default_size([700.0, 340.0])
         .resizable(true)
         .show(ctx, |ui| {
             if !active {

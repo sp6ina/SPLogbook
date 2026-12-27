@@ -388,7 +388,9 @@ pub fn render_station_profiles_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                         };
                                         need_save = true;
                                     }
+                                });
 
+                                ui.horizontal(|ui| {
                                     let name = tr(key::QSO_WWFF, lang);
                                     ui.label(format!("{}:", a11y::clean_name(name)));
                                     let mut area = prof.wwff_ref.clone().unwrap_or_default();

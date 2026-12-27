@@ -865,13 +865,16 @@ fn render_pane(
                     ],
                     egui::Stroke::new(1.0_f32, palette.border_subtle),
                 );
-                painter.text(
-                    egui::pos2(x_pos, rect.max.y - 10.0),
-                    egui::Align2::CENTER_CENTER,
+                let label = painter.layout_no_wrap(
                     format!("{:.3}", (tick_hz as f64) / 1_000_000.0),
                     egui::FontId::monospace(9.0),
                     palette.text_muted,
                 );
+                // Opis kreski na skraju pasma zostaje cały na płótnie.
+                let half = label.size() / 2.0;
+                let middle = x_pos.max(rect.left() + half.x).min(rect.right() - half.x);
+                let corner = egui::pos2(middle, rect.max.y - 10.0) - half;
+                painter.galley(corner, label, palette.text_muted);
                 tick_hz += step_hz;
             }
 

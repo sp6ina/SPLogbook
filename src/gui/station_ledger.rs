@@ -5,6 +5,7 @@ use crate::core::i18n::{Language, key, tr};
 use crate::core::station::{EquipmentCategory, EquipmentItem};
 use crate::gui::app::SpLogApp;
 use crate::gui::state::Tile;
+use crate::gui::text_room;
 use crate::gui::theme::ThemeExt;
 use eframe::egui;
 
@@ -259,27 +260,34 @@ pub fn render_station_ledger_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                         ui.label(format!("{}:", tr(key::LEDGER_COL_MANUFACTURER, lang)));
                         ui.add(
                             egui::TextEdit::singleline(&mut app.ledger.new_mfr)
-                                .hint_text(tr(key::LEDGER_HINT_MAKE, lang)),
+                                .hint_text(tr(key::LEDGER_HINT_MAKE, lang))
+                                .min_size(text_room::in_grid(ui, tr(key::LEDGER_HINT_MAKE, lang))),
                         );
                         ui.end_row();
 
                         ui.label(format!("{}:", tr(key::LEDGER_COL_MODEL, lang)));
                         ui.add(
                             egui::TextEdit::singleline(&mut app.ledger.new_model)
-                                .hint_text(tr(key::LEDGER_HINT_MODEL, lang)),
+                                .hint_text(tr(key::LEDGER_HINT_MODEL, lang))
+                                .min_size(text_room::in_grid(ui, tr(key::LEDGER_HINT_MODEL, lang))),
                         );
 
                         ui.label(format!("{}:", tr(key::LEDGER_COL_SERIAL, lang)));
                         ui.add(
                             egui::TextEdit::singleline(&mut app.ledger.new_sn)
-                                .hint_text(tr(key::LEDGER_HINT_OPTIONAL, lang)),
+                                .hint_text(tr(key::LEDGER_HINT_OPTIONAL, lang))
+                                .min_size(text_room::in_grid(
+                                    ui,
+                                    tr(key::LEDGER_HINT_OPTIONAL, lang),
+                                )),
                         );
                         ui.end_row();
 
                         ui.label(format!("{}:", tr(key::LEDGER_COL_NOTES, lang)));
                         ui.add(
                             egui::TextEdit::singleline(&mut app.ledger.new_notes)
-                                .hint_text(tr(key::LEDGER_HINT_NOTES, lang)),
+                                .hint_text(tr(key::LEDGER_HINT_NOTES, lang))
+                                .min_size(text_room::in_grid(ui, tr(key::LEDGER_HINT_NOTES, lang))),
                         );
                         ui.end_row();
                     });

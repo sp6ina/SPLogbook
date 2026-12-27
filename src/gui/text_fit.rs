@@ -3,6 +3,8 @@
 
 //! Pomocnik testów układu: czy tekst mieści się w oknie i nie jest skrócony.
 
+use crate::core::i18n::Language;
+use crate::gui::theme::ThemePreset;
 use eframe::egui;
 use egui::epaint::{ClippedShape, TextShape};
 use egui::{Pos2, Rect, Shape, Vec2};
@@ -14,11 +16,15 @@ pub(crate) const SCREENS: [Vec2; 3] = [
     Vec2::new(1920.0, 1080.0),
 ];
 
-/// Kształty widoku po klatkach, w których okno ustala rozmiar.
+/// Kształty widoku po klatkach, w których okno ustala rozmiar: aż teksty przestaną się ruszać,
+/// najwyżej osiem.
 pub(crate) fn settled(screen: Vec2, mut view: impl FnMut(&mut egui::Ui)) -> Vec<ClippedShape> {
     let ctx = egui::Context::default();
+    ctx.set_fonts(crate::gui::app::app_fonts::built_in());
     let mut shapes = Vec::new();
-    for _ in 0..8 {
+    let mut before = Vec::new();
+    for frame in 0..8 {
+        crate::gui::theme::ensure_applied(&ctx, ThemePreset::OperatorDark, 1.0);
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
             ..Default::default()
@@ -26,11 +32,19 @@ pub(crate) fn settled(screen: Vec2, mut view: impl FnMut(&mut egui::Ui)) -> Vec<
         let mut output = ctx.run_ui(input, |ui| view(ui));
         output.textures_delta.clear();
         shapes = output.shapes;
+        let mut now = Vec::new();
+        each_text(&shapes, |text, clip| {
+            now.push((text.galley.text().to_string(), place(text), clip));
+        });
+        if frame >= 3 && now == before {
+            break;
+        }
+        before = now;
     }
     shapes
 }
 
-fn each_text(shapes: &[ClippedShape], mut found: impl FnMut(&TextShape, Rect)) {
+pub(crate) fn each_text(shapes: &[ClippedShape], mut found: impl FnMut(&TextShape, Rect)) {
     fn walk(shape: &Shape, clip: Rect, found: &mut impl FnMut(&TextShape, Rect)) {
         match shape {
             Shape::Text(text) if !text.galley.text().trim().is_empty() => found(text, clip),
@@ -88,6 +102,26 @@ pub(crate) fn cut_texts(shapes: &[ClippedShape], screen: Vec2) -> Vec<String> {
         out.push(format!("{fault}: {:?}", text.galley.text()));
     });
     out
+}
+
+/// Ucięte teksty widoku na każdym ekranie i w każdym języku, z opisem miejsca.
+pub(crate) fn cut_in_every_language(
+    name: &str,
+    mut view: impl FnMut(Language, &mut egui::Ui),
+) -> Vec<String> {
+    let mut faults = Vec::new();
+    for screen in SCREENS {
+        for lang in Language::ALL {
+            let shapes = settled(screen, |ui| view(lang, ui));
+            let place = format!("{name} {}x{} {}", screen.x, screen.y, lang.code());
+            if visible_texts(&shapes, screen).is_empty() {
+                faults.push(format!("{place}: nothing is shown"));
+            }
+            let cut = cut_texts(&shapes, screen);
+            faults.extend(cut.into_iter().map(|text| format!("{place}: {text}")));
+        }
+    }
+    faults
 }
 
 #[test]

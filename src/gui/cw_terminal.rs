@@ -144,7 +144,11 @@ impl CwTerminalDialog {
                             if a11y::named(
                                 ui.add(
                                     egui::TextEdit::singleline(&mut settings.port)
-                                        .desired_width(110.0)
+                                        .desired_width(crate::gui::text_room::field(
+                                            ui,
+                                            "COM3, /dev/ttyUSB0",
+                                            110.0,
+                                        ))
                                         .hint_text("COM3, /dev/ttyUSB0"),
                                 ),
                                 tr(key::CW_TERM_KEY_PORT, lang),

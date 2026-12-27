@@ -710,7 +710,7 @@ fn v160_5b1_the_first_frame_does_not_count() {
     assert!(!window.app.gui.dialogs.open_calls.is_idle());
 }
 
-/// Każda kontrolka ma nazwę, a czytnik ekranu czyta pytanie sam, w siedmiu językach.
+/// Każda kontrolka ma nazwę, a czytnik ekranu czyta pytanie sam, w każdym języku.
 #[test]
 fn v160_5b1_the_question_is_accessible_in_every_language() {
     let (mut window, _) = Window::with_two_old_qsos();
@@ -751,4 +751,16 @@ fn v160_5b1_the_list_is_in_the_settings_file() {
     let read = serde_json::to_string(&config).unwrap();
     let read: crate::core::station::AppConfig = serde_json::from_str(&read).unwrap();
     assert_eq!(read.open_calls, config.open_calls);
+}
+
+#[test]
+fn v160_6_no_text_is_cut_in_the_question_about_the_callsign() {
+    let (mut window, _) = Window::with_two_old_qsos();
+    window.settle();
+    let app = &mut window.app;
+    let faults = crate::gui::text_fit::cut_in_every_language("callsign", |lang, ui| {
+        app.gui.appearance.language = lang;
+        app.render_open_call(ui.ctx());
+    });
+    assert!(faults.is_empty(), "\n{}", faults.join("\n"));
 }

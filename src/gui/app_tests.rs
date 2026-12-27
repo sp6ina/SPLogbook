@@ -15115,6 +15115,8 @@ mod manual_time;
 mod map;
 #[path = "app_map_squares_tests.rs"]
 mod map_squares;
+#[path = "app_text_fit_tests.rs"]
+mod text_fit;
 #[path = "app_tx_status_tests.rs"]
 mod tx_status_view;
 

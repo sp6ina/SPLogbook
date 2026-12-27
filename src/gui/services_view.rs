@@ -13,7 +13,7 @@ use crate::core::service_state::{Place, Received, service_states};
 use crate::core::upload_state::{CLUBLOG_MATCH, extra};
 use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
-use crate::gui::confirm_fetch_view::{Line, section, utc_text};
+use crate::gui::confirm_fetch_view::{Line, utc_text, wrapped_section};
 use crate::gui::state::SyncTab;
 use crate::gui::state::online_sync::{BusyGuard, SyncEffect};
 use crate::gui::theme::ThemeExt;
@@ -440,7 +440,7 @@ pub(crate) fn render_gaps(app: &mut SpLogApp, ctx: &egui::Context) {
                 .count();
             let (countries, bands) = list.rows.split_at(countries);
             for (title, rows) in [(key::GAPS_COUNTRIES, countries), (key::GAPS_BANDS, bands)] {
-                let shown = section(ui, title, rows.len(), lang, editable, |at| {
+                let shown = wrapped_section(ui, title, rows.len(), lang, editable, |at| {
                     app.gap_line(&rows[at], lang)
                 });
                 chosen = chosen.or(shown);

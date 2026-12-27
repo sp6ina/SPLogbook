@@ -29,6 +29,7 @@ pub fn render_custom_contest_editor(app: &mut SpLogApp, ctx: &egui::Context) {
     egui::Window::new(tr(key::CONTEST_CUSTOM_EDITOR_TITLE, lang))
         .open(&mut open)
         .show(ctx, |ui| {
+            crate::gui::text_room::title(ui, tr(key::CONTEST_CUSTOM_EDITOR_TITLE, lang));
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.heading(tr(key::CONTEST_YOUR_CONTESTS, lang));

@@ -235,23 +235,81 @@ pub fn col_display_name(
     }
 }
 
+const SORT_UP: &str = " ⏶";
+const SORT_DOWN: &str = " ⏷";
+
+/// O tyle kolumna może być szersza niż w ustawieniach, zanim jej nazwa zajmie dwa wiersze.
+const HEADER_EXTRA: f32 = 25.0;
+
+/// Nazwa kolumny w nagłówku (w razie potrzeby w dwóch wierszach) i szerokość, w której mieści
+/// się cała, także ze strzałką sortowania.
+fn header_text(ui: &egui::Ui, id: &str, label: &str, least: f32) -> (String, f32) {
+    let arrow = sort_col_id_for(id).map_or("", |_| SORT_DOWN);
+    let room = |text: &str| crate::gui::text_room::button(ui, text);
+    let one_line = room(&format!("{label}{arrow}"));
+    let split = label
+        .match_indices(' ')
+        .map(|(at, _)| {
+            let (first, second) = (&label[..at], &label[at + 1..]);
+            let width = room(first).max(room(&format!("{second}{arrow}")));
+            (format!("{first}\n{second}"), width)
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    match split {
+        Some((text, width)) if one_line > least + HEADER_EXTRA => (text, width.max(least)),
+        _ => (label.to_string(), one_line.max(least)),
+    }
+}
+
+/// Nagłówek kolumny: cała nazwa, a w kolumnie zwężonej przez operatora skrócona, z dymkiem.
+struct HeaderName<'a> {
+    full: &'a str,
+    text: &'a str,
+    need: f32,
+}
+
+impl HeaderName<'_> {
+    fn fits(&self, ui: &egui::Ui) -> bool {
+        ui.available_width() + 1.0 >= self.need
+    }
+
+    fn label(&self, ui: &egui::Ui, arrow: &str) -> egui::RichText {
+        let text = if self.fits(ui) { self.text } else { self.full };
+        egui::RichText::new(format!("{text}{arrow}")).strong()
+    }
+
+    /// Dwa wiersze to nie skrót: egui skraca do jednego wiersza, gdy się go o to nie poprosi.
+    fn wrap(&self, ui: &egui::Ui) -> egui::TextWrapMode {
+        if self.fits(ui) {
+            egui::TextWrapMode::Extend
+        } else {
+            egui::TextWrapMode::Truncate
+        }
+    }
+}
+
 fn sort_header_btn(
     ui: &mut egui::Ui,
-    label: &str,
+    name: &HeaderName<'_>,
     col_id: u8,
     sort_col: u8,
     sort_asc: bool,
 ) -> (bool, bool) {
     let arrow = if sort_col == col_id {
-        if sort_asc { " ⏶" } else { " ⏷" }
+        if sort_asc { SORT_UP } else { SORT_DOWN }
     } else {
         ""
     };
+    let (fits, wrap) = (name.fits(ui), name.wrap(ui));
     // Poza kolejnością `Tab`: z klawiatury nagłówek obsługuje tabela.
-    let text = egui::RichText::new(format!("{label}{arrow}")).strong();
-    let clicked = ui
-        .add(egui::Button::new(text).sense(egui::Sense::CLICK))
-        .clicked();
+    let button = egui::Button::new(name.label(ui, arrow))
+        .sense(egui::Sense::CLICK)
+        .wrap_mode(wrap);
+    let mut response = ui.add(button);
+    if !fits {
+        response = response.on_hover_text(name.full);
+    }
+    let clicked = response.clicked();
     if clicked {
         if sort_col == col_id {
             (true, !sort_asc)
@@ -797,13 +855,22 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         .filter(|row| *row < page.ids.len());
 
     let row_pitch = row_height + ui.spacing().item_spacing.y;
+    // Szerokości kolumn są pamiętane osobno dla każdego języka: nazwy mają różną długość.
+    let columns: Vec<(String, f32)> = visible_cols
+        .iter()
+        .map(|(id, label, width)| header_text(ui, id, label, *width))
+        .collect();
+    let two_lines = columns.iter().any(|(text, _)| text.contains('\n'));
+    let second_line = ui.text_style_height(&egui::TextStyle::Button);
+    let header_height = 22.0 + if two_lines { second_line } else { 0.0 };
     let mut table = TableBuilder::new(ui)
+        .id_salt(("logbook_table", lang.code()))
         .striped(true)
         .resizable(true)
         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
         .column(Column::exact(ACTIONS_COLUMN_WIDTH).clip(true))
         .column(Column::exact(24.0));
-    for (_id, _label, width) in &visible_cols {
+    for (_, width) in &columns {
         table = table.column(
             Column::initial(*width)
                 .at_least(28.0)
@@ -817,7 +884,7 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     }
 
     let shown = table
-        .header(22.0, |mut header| {
+        .header(header_height, |mut header| {
             // Zwarty nagłówek ("⚙") — pełna nazwa w wybranym języku w tooltipie, aby długie
             // tłumaczenia (np. FR „Actions disponibles”) nie wypychały kolumny Znak.
             header.col(|ui| {
@@ -828,21 +895,26 @@ pub fn render_logbook_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
                 let name = || tr(key::A11Y_LOG_SELECT_ALL, lang).to_string();
                 toggle_page = log_grid::row_checkbox(ui, all_selected, name);
             });
-            for ((id, label, _w), spoken) in visible_cols.iter().zip(&headers) {
-                let label = label.clone();
-                let id = id.clone();
+            for (((id, label, _w), spoken), (text, need)) in
+                visible_cols.iter().zip(&headers).zip(&columns)
+            {
                 header.col(|ui| {
-                    if let Some(sc_id) = sort_col_id_for(&id) {
-                        let (clicked, sort_asc) =
-                            sort_header_btn(ui, &label, sc_id, new_sc, new_sa);
+                    let name = HeaderName {
+                        full: label,
+                        text,
+                        need: *need,
+                    };
+                    if let Some(sc_id) = sort_col_id_for(id) {
+                        let (clicked, sort_asc) = sort_header_btn(ui, &name, sc_id, new_sc, new_sa);
                         if clicked {
                             new_sc = sc_id;
                             new_sa = sort_asc;
                         }
                     } else {
-                        ui.label(egui::RichText::new(&label).strong());
+                        let wrap = name.wrap(ui);
+                        ui.add(egui::Label::new(name.label(ui, "")).wrap_mode(wrap));
                     }
-                    grid.mark_cell(ui, None, &id, || spoken.clone());
+                    grid.mark_cell(ui, None, id, || spoken.clone());
                 });
             }
         })
@@ -1149,267 +1221,273 @@ pub fn render_edit_qso_dialog(app: &mut SpLogApp, ctx: &egui::Context) {
             .get_or_insert_with(|| EditingText::of(qso));
         // H-10: stałe ID — tytuł zmienia się z każdym znakiem pola znaku, a ID z tytułu
         // zabierało fokus z pola i resetowało pozycję okna.
-        egui::Window::new(format!(
-            "✏ {} - {}",
-            tr(key::QSO_EDIT_TITLE, lang),
-            qso.callsign
-        ))
-        .id(egui::Id::new("edit_qso_dialog"))
-        .open(&mut is_open)
-        .default_size([460.0, 520.0])
-        .resizable(true)
-        .show(ctx, |ui| {
-            let palette = ui.palette();
-            let fields = egui::ScrollArea::vertical().id_salt("edit_qso_fields");
-            let fields = fields.max_height(window_footer::room_on_screen(ui));
-            fields.show(ui, |ui| {
-                ui.group(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(tr(key::QSO_CALLSIGN, lang)).strong());
-                        let call = a11y::named(
-                            ui.add(
-                                egui::TextEdit::singleline(&mut qso.callsign).desired_width(120.0),
-                            ),
-                            tr(key::QSO_CALLSIGN, lang),
-                        );
-                        if std::mem::take(&mut texts.focus) {
-                            call.request_focus();
-                        }
-                        ui.label(tr(key::QSO_BAND, lang));
-                        value_combo(
-                            ui,
-                            "edit_qso_band",
-                            tr(key::QSO_BAND, lang),
-                            &mut qso.band,
-                            &STANDARD_BANDS,
-                        );
-                        ui.label(tr(key::QSO_MODE, lang));
-                        value_combo(
-                            ui,
-                            "edit_qso_mode",
-                            tr(key::QSO_MODE, lang),
-                            &mut qso.mode,
-                            &STANDARD_MODES,
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(tr(key::QSO_DATE, lang));
-                        a11y::named(
-                            ui.add(
-                                egui::TextEdit::singleline(&mut qso.qso_date).desired_width(90.0),
-                            ),
-                            tr(key::QSO_DATE, lang),
-                        );
-                        ui.label(tr(key::QSO_TIME, lang));
-                        a11y::named(
-                            ui.add(
-                                egui::TextEdit::singleline(&mut qso.time_on).desired_width(70.0),
-                            ),
-                            tr(key::QSO_TIME, lang),
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(tr(key::QSO_RST_SENT, lang));
-                        a11y::named(
-                            ui.add(
-                                egui::TextEdit::singleline(&mut qso.rst_sent).desired_width(60.0),
-                            ),
-                            tr(key::QSO_RST_SENT, lang),
-                        );
-                        ui.label(tr(key::QSO_RST_RCVD, lang));
-                        a11y::named(
-                            ui.add(
-                                egui::TextEdit::singleline(&mut qso.rst_rcvd).desired_width(60.0),
-                            ),
-                            tr(key::QSO_RST_RCVD, lang),
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        for (name, text, width) in [
-                            (key::QSO_FREQ, &mut texts.frequency, 90.0),
-                            (key::GEO_CQ_ZONE, &mut texts.cq_zone, 40.0),
-                        ] {
-                            let label = ui.label(tr(name, lang));
-                            let field = egui::TextEdit::singleline(text).desired_width(width);
-                            a11y::labelled(ui.add(field), &label);
-                        }
-                    });
-                    if let Some(note) = &note {
-                        ui.label(note);
-                    }
-                });
-                ui.add_space(6.0);
-                ui.group(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(tr(key::QSO_NAME, lang));
-                        let mut value = qso.name.clone().unwrap_or_default();
-                        if a11y::named(
-                            ui.add(egui::TextEdit::singleline(&mut value).desired_width(130.0)),
-                            tr(key::QSO_NAME, lang),
-                        )
-                        .changed()
-                        {
-                            qso.name = if value.is_empty() { None } else { Some(value) };
-                        }
-                        ui.label(tr(key::QSO_LOCATOR, lang));
-                        let mut value = qso.gridsquare.clone().unwrap_or_default();
-                        if a11y::named(
-                            ui.add(egui::TextEdit::singleline(&mut value).desired_width(80.0)),
-                            tr(key::QSO_LOCATOR, lang),
-                        )
-                        .changed()
-                        {
-                            qso.gridsquare = if value.is_empty() {
-                                None
-                            } else {
-                                Some(value.to_uppercase())
-                            };
+        let title = format!("✏ {} - {}", tr(key::QSO_EDIT_TITLE, lang), qso.callsign);
+        egui::Window::new(&title)
+            .id(egui::Id::new("edit_qso_dialog"))
+            .open(&mut is_open)
+            .default_size([460.0, 520.0])
+            .resizable(true)
+            .show(ctx, |ui| {
+                let palette = ui.palette();
+                crate::gui::text_room::title(ui, &title);
+                let fields = egui::ScrollArea::vertical().id_salt("edit_qso_fields");
+                let fields = fields.max_height(window_footer::room_on_screen(ui));
+                fields.show(ui, |ui| {
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(tr(key::QSO_CALLSIGN, lang)).strong());
+                            let call = a11y::named(
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut qso.callsign)
+                                        .desired_width(120.0),
+                                ),
+                                tr(key::QSO_CALLSIGN, lang),
+                            );
+                            if std::mem::take(&mut texts.focus) {
+                                call.request_focus();
+                            }
+                            ui.label(tr(key::QSO_BAND, lang));
+                            value_combo(
+                                ui,
+                                "edit_qso_band",
+                                tr(key::QSO_BAND, lang),
+                                &mut qso.band,
+                                &STANDARD_BANDS,
+                            );
+                            ui.label(tr(key::QSO_MODE, lang));
+                            value_combo(
+                                ui,
+                                "edit_qso_mode",
+                                tr(key::QSO_MODE, lang),
+                                &mut qso.mode,
+                                &STANDARD_MODES,
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(tr(key::QSO_DATE, lang));
+                            a11y::named(
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut qso.qso_date)
+                                        .desired_width(90.0),
+                                ),
+                                tr(key::QSO_DATE, lang),
+                            );
+                            ui.label(tr(key::QSO_TIME, lang));
+                            a11y::named(
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut qso.time_on)
+                                        .desired_width(70.0),
+                                ),
+                                tr(key::QSO_TIME, lang),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(tr(key::QSO_RST_SENT, lang));
+                            a11y::named(
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut qso.rst_sent)
+                                        .desired_width(60.0),
+                                ),
+                                tr(key::QSO_RST_SENT, lang),
+                            );
+                            ui.label(tr(key::QSO_RST_RCVD, lang));
+                            a11y::named(
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut qso.rst_rcvd)
+                                        .desired_width(60.0),
+                                ),
+                                tr(key::QSO_RST_RCVD, lang),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            for (name, text, width) in [
+                                (key::QSO_FREQ, &mut texts.frequency, 90.0),
+                                (key::GEO_CQ_ZONE, &mut texts.cq_zone, 40.0),
+                            ] {
+                                let label = ui.label(tr(name, lang));
+                                let field = egui::TextEdit::singleline(text).desired_width(width);
+                                a11y::labelled(ui.add(field), &label);
+                            }
+                        });
+                        if let Some(note) = &note {
+                            ui.label(note);
                         }
                     });
-                    ui.horizontal(|ui| {
-                        ui.label(tr(key::QSO_QTH, lang));
-                        let mut value = qso.qth.clone().unwrap_or_default();
-                        if a11y::named(
-                            ui.add(egui::TextEdit::singleline(&mut value).desired_width(140.0)),
-                            tr(key::QSO_QTH, lang),
-                        )
-                        .changed()
-                        {
-                            qso.qth = if value.is_empty() { None } else { Some(value) };
-                        }
-                        ui.label("PGA:");
-                        let mut value = qso.pga_ref.clone().unwrap_or_default();
-                        if a11y::named(
-                            ui.add(egui::TextEdit::singleline(&mut value).desired_width(70.0)),
-                            "PGA",
-                        )
-                        .changed()
-                        {
-                            qso.pga_ref = if value.is_empty() {
-                                None
-                            } else {
-                                Some(value.to_uppercase())
-                            };
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        let label = ui.label(tr(key::QSO_IOTA, lang));
-                        let mut value = qso.iota.clone().unwrap_or_default();
-                        let field = egui::TextEdit::singleline(&mut value).desired_width(80.0);
-                        if a11y::labelled(ui.add(field), &label).changed() {
-                            qso.iota = (!value.is_empty()).then(|| value.to_uppercase());
-                        }
-                    });
-                    crate::gui::reference_fields::render_qso_references(ui, qso, lang);
-                    ui.horizontal(|ui| {
-                        ui.label(tr(key::QSO_COMMENT, lang));
-                        let mut value = qso.comment.clone().unwrap_or_default();
-                        if a11y::named(
-                            ui.add(
-                                egui::TextEdit::singleline(&mut value)
-                                    .desired_width(ui.available_width()),
-                            ),
-                            tr(key::QSO_COMMENT, lang),
-                        )
-                        .changed()
-                        {
-                            qso.comment = if value.is_empty() { None } else { Some(value) };
-                        }
-                    });
-                });
-                ui.add_space(6.0);
-                ui.group(|ui| {
-                    section_header(ui, &palette, tr(key::QSO_QSL_STATUS_HEADING, lang));
-                    ui.horizontal(|ui| {
-                        ui.label(tr(key::QSO_PAPER_SENT, lang));
-                        a11y::named_with(
-                            ui.add(
-                                egui::TextEdit::singleline(&mut qso.qsl_sent).desired_width(30.0),
-                            ),
-                            || tr(key::QSO_PAPER_SENT, lang).to_string(),
-                        );
-                        ui.label(tr(key::QSO_RECEIVED, lang));
-                        a11y::named_with(
-                            ui.add(
-                                egui::TextEdit::singleline(&mut qso.qsl_rcvd).desired_width(30.0),
-                            ),
-                            || {
-                                format!(
-                                    "{} {}",
-                                    tr(key::STATS_PAPER_QSL_LABEL, lang),
-                                    tr(key::QSO_RECEIVED, lang)
-                                )
-                            },
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(tr(key::QSO_LOTW_SENT, lang));
-                        a11y::named_with(
-                            ui.add(
-                                egui::TextEdit::singleline(&mut qso.lotw_qsl_sent)
-                                    .desired_width(30.0),
-                            ),
-                            || tr(key::QSO_LOTW_SENT, lang).to_string(),
-                        );
-                        ui.label(tr(key::QSO_RECEIVED, lang));
-                        a11y::named_with(
-                            ui.add(
-                                egui::TextEdit::singleline(&mut qso.lotw_qsl_rcvd)
-                                    .desired_width(30.0),
-                            ),
-                            || format!("LoTW {}", tr(key::QSO_RECEIVED, lang)),
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(tr(key::QSO_EQSL_SENT, lang));
-                        a11y::named_with(
-                            ui.add(
-                                egui::TextEdit::singleline(&mut qso.eqsl_qsl_sent)
-                                    .desired_width(30.0),
-                            ),
-                            || tr(key::QSO_EQSL_SENT, lang).to_string(),
-                        );
-                        ui.label(tr(key::QSO_RECEIVED, lang));
-                        a11y::named_with(
-                            ui.add(
-                                egui::TextEdit::singleline(&mut qso.eqsl_qsl_rcvd)
-                                    .desired_width(30.0),
-                            ),
-                            || format!("eQSL {}", tr(key::QSO_RECEIVED, lang)),
-                        );
-                    });
-                });
-                for line in crate::gui::services_view::service_lines(qso, lang) {
-                    ui.label(line);
-                }
-                if !qso.extra_fields.is_empty() {
                     ui.add_space(6.0);
                     ui.group(|ui| {
-                        section_header(ui, &palette, tr(key::QSO_EXTRA_FIELDS, lang));
-                        render_extra_fields(ui, &mut qso.extra_fields, lang);
+                        ui.horizontal(|ui| {
+                            ui.label(tr(key::QSO_NAME, lang));
+                            let mut value = qso.name.clone().unwrap_or_default();
+                            if a11y::named(
+                                ui.add(egui::TextEdit::singleline(&mut value).desired_width(130.0)),
+                                tr(key::QSO_NAME, lang),
+                            )
+                            .changed()
+                            {
+                                qso.name = if value.is_empty() { None } else { Some(value) };
+                            }
+                            ui.label(tr(key::QSO_LOCATOR, lang));
+                            let mut value = qso.gridsquare.clone().unwrap_or_default();
+                            if a11y::named(
+                                ui.add(egui::TextEdit::singleline(&mut value).desired_width(80.0)),
+                                tr(key::QSO_LOCATOR, lang),
+                            )
+                            .changed()
+                            {
+                                qso.gridsquare = if value.is_empty() {
+                                    None
+                                } else {
+                                    Some(value.to_uppercase())
+                                };
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(tr(key::QSO_QTH, lang));
+                            let mut value = qso.qth.clone().unwrap_or_default();
+                            if a11y::named(
+                                ui.add(egui::TextEdit::singleline(&mut value).desired_width(140.0)),
+                                tr(key::QSO_QTH, lang),
+                            )
+                            .changed()
+                            {
+                                qso.qth = if value.is_empty() { None } else { Some(value) };
+                            }
+                            ui.label("PGA:");
+                            let mut value = qso.pga_ref.clone().unwrap_or_default();
+                            if a11y::named(
+                                ui.add(egui::TextEdit::singleline(&mut value).desired_width(70.0)),
+                                "PGA",
+                            )
+                            .changed()
+                            {
+                                qso.pga_ref = if value.is_empty() {
+                                    None
+                                } else {
+                                    Some(value.to_uppercase())
+                                };
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            let label = ui.label(tr(key::QSO_IOTA, lang));
+                            let mut value = qso.iota.clone().unwrap_or_default();
+                            let field = egui::TextEdit::singleline(&mut value).desired_width(80.0);
+                            if a11y::labelled(ui.add(field), &label).changed() {
+                                qso.iota = (!value.is_empty()).then(|| value.to_uppercase());
+                            }
+                        });
+                        crate::gui::reference_fields::render_qso_references(ui, qso, lang);
+                        ui.horizontal(|ui| {
+                            ui.label(tr(key::QSO_COMMENT, lang));
+                            let mut value = qso.comment.clone().unwrap_or_default();
+                            if a11y::named(
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut value)
+                                        .desired_width(ui.available_width()),
+                                ),
+                                tr(key::QSO_COMMENT, lang),
+                            )
+                            .changed()
+                            {
+                                qso.comment = if value.is_empty() { None } else { Some(value) };
+                            }
+                        });
                     });
-                }
-            });
-            window_footer::show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let save_btn = ui.add(primary_button(&palette, tr(key::BTN_SAVE_ITEM, lang)));
-                    if save_btn.clicked() {
-                        should_save = true;
+                    ui.add_space(6.0);
+                    ui.group(|ui| {
+                        section_header(ui, &palette, tr(key::QSO_QSL_STATUS_HEADING, lang));
+                        ui.horizontal(|ui| {
+                            ui.label(tr(key::QSO_PAPER_SENT, lang));
+                            a11y::named_with(
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut qso.qsl_sent)
+                                        .desired_width(30.0),
+                                ),
+                                || tr(key::QSO_PAPER_SENT, lang).to_string(),
+                            );
+                            ui.label(tr(key::QSO_RECEIVED, lang));
+                            a11y::named_with(
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut qso.qsl_rcvd)
+                                        .desired_width(30.0),
+                                ),
+                                || {
+                                    format!(
+                                        "{} {}",
+                                        tr(key::STATS_PAPER_QSL_LABEL, lang),
+                                        tr(key::QSO_RECEIVED, lang)
+                                    )
+                                },
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(tr(key::QSO_LOTW_SENT, lang));
+                            a11y::named_with(
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut qso.lotw_qsl_sent)
+                                        .desired_width(30.0),
+                                ),
+                                || tr(key::QSO_LOTW_SENT, lang).to_string(),
+                            );
+                            ui.label(tr(key::QSO_RECEIVED, lang));
+                            a11y::named_with(
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut qso.lotw_qsl_rcvd)
+                                        .desired_width(30.0),
+                                ),
+                                || format!("LoTW {}", tr(key::QSO_RECEIVED, lang)),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(tr(key::QSO_EQSL_SENT, lang));
+                            a11y::named_with(
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut qso.eqsl_qsl_sent)
+                                        .desired_width(30.0),
+                                ),
+                                || tr(key::QSO_EQSL_SENT, lang).to_string(),
+                            );
+                            ui.label(tr(key::QSO_RECEIVED, lang));
+                            a11y::named_with(
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut qso.eqsl_qsl_rcvd)
+                                        .desired_width(30.0),
+                                ),
+                                || format!("eQSL {}", tr(key::QSO_RECEIVED, lang)),
+                            );
+                        });
+                    });
+                    for line in crate::gui::services_view::service_lines(qso, lang) {
+                        ui.label(line);
                     }
-                    if ui
-                        .add(secondary_button(&palette, tr(key::BTN_CANCEL, lang)))
-                        .clicked()
-                    {
-                        should_cancel = true;
-                    }
-                    if ui.button(tr(key::HISTORY_ONLY_THIS, lang)).clicked()
-                        && let Some(id) = qso.id
-                    {
-                        history = Some((id, qso.callsign.clone()));
+                    if !qso.extra_fields.is_empty() {
+                        ui.add_space(6.0);
+                        ui.group(|ui| {
+                            section_header(ui, &palette, tr(key::QSO_EXTRA_FIELDS, lang));
+                            render_extra_fields(ui, &mut qso.extra_fields, lang);
+                        });
                     }
                 });
+                window_footer::show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let save_btn =
+                            ui.add(primary_button(&palette, tr(key::BTN_SAVE_ITEM, lang)));
+                        if save_btn.clicked() {
+                            should_save = true;
+                        }
+                        if ui
+                            .add(secondary_button(&palette, tr(key::BTN_CANCEL, lang)))
+                            .clicked()
+                        {
+                            should_cancel = true;
+                        }
+                        if ui.button(tr(key::HISTORY_ONLY_THIS, lang)).clicked()
+                            && let Some(id) = qso.id
+                        {
+                            history = Some((id, qso.callsign.clone()));
+                        }
+                    });
+                });
             });
-        });
     }
 
     if let Some(qso) = history {

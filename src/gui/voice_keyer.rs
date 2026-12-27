@@ -69,7 +69,7 @@ pub fn render_voice_keyer_window(app: &mut SpLogApp, ctx: &egui::Context) {
                                     app.voice_keyer.active = Some(idx);
                                 }
                                 ui.add(
-                                    egui::TextEdit::singleline(&mut msg.label).desired_width(90.0),
+                                    egui::TextEdit::singleline(&mut msg.label).desired_width(130.0),
                                 );
                                 ui.checkbox(&mut msg.enabled, tr(key::VOICE_ENABLED, lang));
                                 ui.checkbox(&mut msg.repeat, tr(key::VOICE_REPEAT, lang));
