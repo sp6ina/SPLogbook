@@ -10,9 +10,6 @@ use std::path::{Path, PathBuf};
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
-/// Znaki czeskie, słowackie i ukraińskie, na które program czeka od Bramki `#6`.
-const NEXT_LANGUAGES: &str = "řůěľĺŕŘŮĚĽĹŔґєіїҐЄІЇ";
-
 /// Pliki okna: `src/gui/**` bez testów i katalog wtyczek, którego dane trafiają na ekran.
 fn window_sources() -> Vec<PathBuf> {
     fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
@@ -134,7 +131,6 @@ fn characters_on_screen() -> BTreeMap<char, BTreeSet<String>> {
             add(&text, &format!("{name}:{line}"));
         }
     }
-    add(NEXT_LANGUAGES, "the languages of gate 6");
     used
 }
 
@@ -165,7 +161,7 @@ fn without_glyph(chars: &[char]) -> Vec<char> {
     missing
 }
 
-/// Ustalenie L: żaden napis nie zależy od czcionek systemu, także w językach Bramki `#6`.
+/// Ustalenie L: żaden napis nie zależy od czcionek systemu.
 #[test]
 fn v160_5b_every_character_on_screen_has_a_glyph() {
     let used = characters_on_screen();

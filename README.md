@@ -12,8 +12,8 @@
   <img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License GPLv3">
   <img src="https://img.shields.io/badge/Platform-Windows_%7C_GNU%2FLinux-blue.svg" alt="Platform">
   <a href="https://github.com/sp6ina/SPLogbook/actions"><img src="https://github.com/sp6ina/SPLogbook/actions/workflows/build-and-release.yml/badge.svg" alt="Build and Release"></a>
-  <img src="https://img.shields.io/badge/Tests-6150%2F6150_Passed-brightgreen.svg" alt="Tests">
-  <img src="https://img.shields.io/badge/i18n-7_Languages-cyan.svg" alt="7 languages">
+  <img src="https://img.shields.io/badge/Tests-6179%2F6179_Passed-brightgreen.svg" alt="Tests">
+  <img src="https://img.shields.io/badge/i18n-10_Languages-cyan.svg" alt="10 languages">
 </p>
 
 <img width="1917" height="991" alt="SPLogbook main window" src="https://github.com/user-attachments/assets/465c5eda-739d-489e-ad17-c6cc89a39347" />
@@ -27,7 +27,8 @@ contests, award tracking, and optional online QSL services live in one dockable 
 
 - **License:** GNU General Public License v3.0 or later ([`LICENSE`](LICENSE))
 - **Website:** [splogbook.org](https://splogbook.org)
-- **Languages:** English, Polish, German, Spanish, French, Italian, Russian
+- **Languages:** English, Polish, German, Spanish, French, Italian, Russian; from `1.6.0` also Czech, Slovak and
+  Ukrainian (`beta`: not yet checked by a speaker of the language)
 - **Current release:** `1.5.0` — see [`CHANGELOG.md`](CHANGELOG.md)
 - **Branches:** `main` is the development branch (trunk) and may contain unreleased work; the
   source and packages of each stable release are under its `vX.Y.Z` tag and on the
@@ -149,8 +150,8 @@ contests, award tracking, and optional online QSL services live in one dockable 
   filesystem/network/process access) with HTTPS allow-listed SHA-256 catalog installs from the
   official repository only, embedded loopback REST API (keyset paging, full-text search) +
   WebSocket stream, AccessKit screen-reader support (D-07), dockable multi-page workspace (`egui_dock`), Mini HUD,
-  command palette, WCAG AA themes, and 7 complete UI/manual languages (with CLDR pluralization
-  rules implemented and tested in `src/core/i18n.rs`).
+  command palette, WCAG AA themes, and 10 complete UI/manual languages, three of them marked `beta` (with CLDR
+  pluralization rules implemented and tested in `src/core/i18n.rs`).
 - **Signed updates:** Ed25519 manifest-first verification, SHA-256/size binding, archive
   hardening, and journaled transactional replacement with startup `HealthProof`.
 
@@ -434,9 +435,9 @@ cargo audit --deny warnings --no-yanked
 Canonical measured baseline (see [`docs/VERIFICATION_BASELINE.md`](docs/VERIFICATION_BASELINE.md)
 for per-suite details and measurement dates):
 
-- **Total Registered Tests**: 6161
-- **Total Executed Tests**: 6150
-- **Total Passed Tests**: 6150
+- **Total Registered Tests**: 6190
+- **Total Executed Tests**: 6179
+- **Total Passed Tests**: 6179
 - **Total Failed Tests**: 0
 - **Total Ignored Tests**: 11 (10 `#[ignore = "hardware-in-the-loop"]` in `tests/cat_native_7.rs` + 1 manual symbolizer helper in `src/core/crash_report.rs`)
 - **Total Filtered Tests**: 0 (unfiltered on Linux and in CI)
@@ -472,6 +473,7 @@ for per-suite details and measurement dates):
 | [`Native CAT.md`](Native%20CAT.md) | Native CAT architecture, PTT invariants, and RF safety |
 | [`LINUX_SUPPORT_SNAPSHOT_1.3.0-alpha.1.md`](LINUX_SUPPORT_SNAPSHOT_1.3.0-alpha.1.md) | Linux kernel/glibc policy and supported distributions |
 | [`locales/README.md`](locales/README.md) | Translation catalogs, pluralization, and `i18n_guard` |
+| [`docs/TRANSLATION_GLOSSARY.md`](docs/TRANSLATION_GLOSSARY.md) | Amateur radio terms in the 10 languages, with sources for Czech, Slovak and Ukrainian |
 | [`installer/`](installer) | Per-format Windows and Linux packaging documentation |
 
 ---

@@ -2722,6 +2722,8 @@
   "exchange.sum_district": "Okręg {v}",
   "exchange.sum_other": "możliwe też — {field}: {v}",
   "settings.notifications_menu": "Dźwięki i alerty",
+  "settings.report_translation": "Zgłoś błąd w tłumaczeniu…",
+  "settings.report_translation_hint": "Otwiera w przeglądarce formularz na GitHubie z wpisanym językiem i wersją programu. Program sam niczego nie wysyła.",
   "notify.spot_alerts": "Alerty spotów",
   "notify.qso_saved_sound": "Dźwięk po zapisie QSO",
   "notify.band_opening": "Otwarcie pasma: dźwięk i komunikat",

@@ -31,6 +31,16 @@ pub(super) fn render(app: &mut SpLogApp, ui: &mut egui::Ui) {
                     ui.close();
                 }
             }
+            ui.separator();
+            if ui
+                .button(tr(key::SETTINGS_REPORT_TRANSLATION, lang))
+                .on_hover_text(tr(key::SETTINGS_REPORT_TRANSLATION_HINT, lang))
+                .clicked()
+            {
+                let form = crate::gui::translation_report::report_url(lang);
+                ui.ctx().open_url(egui::OpenUrl::new_tab(form));
+                ui.close();
+            }
         });
 
         // Motyw kolorystyczny

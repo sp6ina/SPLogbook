@@ -531,7 +531,7 @@ Batch sizes are **client transport policy**, not service limits. No documented s
 limit exists for TQSL or for the eQSL real-time interface, so none is encoded; the only hard rule
 is that a plan must never lose a record.
 
-When adding an i18n key for upload progress, add it to all seven catalogues at once —
+When adding an i18n key for upload progress, add it to the catalogues of all languages at once —
 `tests/i18n_guard.rs` requires identical key sets, identical parameter sets and no dead keys.
 
 ## Persistent upload checkpoints (F-20R)

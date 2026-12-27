@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use splogbook::core::i18n::Language;
 
@@ -1508,6 +1509,11 @@ fn message_rule_flags_words_but_not_placeholders() {
 fn manual_menu_paths_match_interface_labels() {
     // (sekcja, klucze etykiet tworzące ścieżkę)
     const PATHS: &[(&str, &[&str])] = &[
+        ("start", &["menu.settings", "settings.language"]),
+        (
+            "start",
+            &["settings.language", "settings.report_translation"],
+        ),
         ("logging", &["menu.settings", "settings.backup_menu"]),
         ("logging", &["menu.log", "menu.backup"]),
         ("troubleshooting", &["menu.log", "menu.restore_backup"]),
@@ -1692,4 +1698,189 @@ fn v160_6_every_language_file_has_a_language() {
             .collect();
         assert_eq!(names, codes, "{dir}");
     }
+}
+
+/// Wszystkie teksty języka: interfejs i podręcznik.
+fn all_texts(lang: &str) -> Vec<(String, String)> {
+    let read = |path: String| -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+    };
+    let interface = read(format!("locales/{lang}.json"));
+    let mut texts: Vec<(String, String)> = interface
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(key, text)| (key.clone(), text.as_str().unwrap().to_string()))
+        .collect();
+    for section in read(format!("locales/manual/{lang}.json"))
+        .as_array()
+        .unwrap()
+    {
+        let id = section["id"].as_str().unwrap();
+        for field in ["title", "body"] {
+            let text = section[field].as_str().unwrap().to_string();
+            texts.push((format!("manual.{id}.{field}"), text));
+        }
+    }
+    texts
+}
+
+/// Tekst bez parametrów `{…}`.
+fn without_params(text: &str) -> String {
+    static PARAM: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\{[^}]*\}").unwrap());
+    PARAM.replace_all(text, " ").into_owned()
+}
+
+/// Litery, których dany język nie ma. Zostały po sąsiednim języku albo po polskim oryginale.
+fn foreign_letters(lang: &str) -> &'static str {
+    match lang {
+        "cs" => "łąężźćśńľĺŕäô",
+        "sk" => "łąężźćśńřěů",
+        "uk" => "ыэъё",
+        "ru" => "іїєґ",
+        _ => "",
+    }
+}
+
+/// Nazwy własne z literami innego języka: (słowo, powód).
+const FOREIGN_NAMES: &[(&str, &str)] = &[("Woźniak", "Nazwisko autora programu")];
+
+fn words_with_foreign_letters(lang: &str, text: &str) -> Vec<String> {
+    let letters = foreign_letters(lang);
+    text.split(|c: char| !c.is_alphabetic())
+        .filter(|word| word.to_lowercase().chars().any(|c| letters.contains(c)))
+        .filter(|word| !FOREIGN_NAMES.iter().any(|(name, _)| name == word))
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn v160_6_no_letters_of_another_language() {
+    let mut found = Vec::new();
+    for lang in language_codes() {
+        for (key, text) in all_texts(lang) {
+            for word in words_with_foreign_letters(lang, &text) {
+                found.push(format!("[{lang}] {key}: {word}"));
+            }
+        }
+    }
+    assert!(found.is_empty(), "{}", found.join("\n"));
+    let wrong = |lang, text| words_with_foreign_letters(lang, text).len();
+    assert_eq!(wrong("cs", "łączność, môže, uložit"), 2);
+    assert_eq!(wrong("sk", "uložit řádek, zapisać, uložiť"), 2);
+    assert_eq!(wrong("uk", "объект, Ёлка, об’єкт"), 2);
+    assert_eq!(wrong("ru", "зв’язок і, связь"), 1);
+    assert!(words_with_foreign_letters("cs", "Mariusz Woźniak").is_empty());
+    for (name, reason) in FOREIGN_NAMES {
+        assert!(!reason.is_empty());
+        let used = |lang| all_texts(lang).iter().any(|(_, text)| text.contains(name));
+        assert!(language_codes().any(used), "{name}: zbędny wyjątek");
+    }
+}
+
+/// Słowa, w których łacińskie litery stoją obok cyrylicy. `i`, `a`, `o`, `c`, `p`, `x` i `e`
+/// wyglądają w obu alfabetach tak samo, a czytnik ekranu i wyszukiwanie ich nie łączą.
+fn mixed_alphabet_words(text: &str) -> Vec<String> {
+    let cyrillic = |c: char| ('\u{0400}'..='\u{052F}').contains(&c);
+    without_params(text)
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|word| word.chars().any(cyrillic) && !word.chars().all(cyrillic))
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn v160_6_no_mixed_alphabets() {
+    let mut found = Vec::new();
+    for lang in language_codes() {
+        for (key, text) in all_texts(lang) {
+            for word in mixed_alphabet_words(&text) {
+                found.push(format!("[{lang}] {key}: {word}"));
+            }
+            let cyrillic = text.chars().any(|c| ('\u{0400}'..='\u{052F}').contains(&c));
+            if cyrillic && !matches!(lang, "ru" | "uk") {
+                found.push(format!("[{lang}] {key}: cyrylica"));
+            }
+        }
+    }
+    assert!(found.is_empty(), "{}", found.join("\n"));
+    assert_eq!(mixed_alphabet_words("зв’язoк"), ["язoк"]);
+    assert_eq!(
+        mixed_alphabet_words("Пiдказка DX-споти {call}"),
+        ["Пiдказка"]
+    );
+}
+
+/// Skróty z modyfikatorem i klawisze funkcyjne z tekstu, z nazwami modyfikatorów po angielsku.
+fn key_shortcuts(text: &str) -> Vec<String> {
+    let modifier = |name: &str| match name {
+        "Ctrl" | "Strg" => Some("Ctrl"),
+        "Shift" | "Umschalt" | "Maj" | "Mayús" | "Maiusc" => Some("Shift"),
+        "Alt" => Some("Alt"),
+        _ => None,
+    };
+    let mut found: Vec<String> = text
+        .split(|c: char| !(c.is_alphanumeric() || c == '+'))
+        .filter_map(|word| {
+            let mut names: Vec<&str> = word.split('+').collect();
+            let key = names.pop()?;
+            let number = key.strip_prefix('F').and_then(|n| n.parse::<u8>().ok());
+            let function_key = number.is_some_and(|n| (1..=12).contains(&n));
+            let sign = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit();
+            let letter = key.len() == 1 && key.chars().all(sign) && !names.is_empty();
+            if !function_key && !letter {
+                return None;
+            }
+            let mut parts = names
+                .into_iter()
+                .map(modifier)
+                .collect::<Option<Vec<_>>>()?;
+            parts.push(key);
+            Some(parts.join("+"))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// Nazwy klawiszy, których `ru`, `cs`, `sk` i `uk` nie tłumaczą.
+fn named_keys(text: &str) -> Vec<String> {
+    static KEYS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\b(Enter|Esc|Tab|Delete|Home|End|Page Up|Page Down)\b").unwrap()
+    });
+    let mut found: Vec<String> = KEYS
+        .find_iter(text)
+        .map(|key| key.as_str().to_string())
+        .collect();
+    found.sort();
+    found
+}
+
+#[test]
+fn v160_6_same_key_shortcuts_as_in_polish() {
+    let polish: BTreeMap<String, String> = all_texts("pl").into_iter().collect();
+    let count: usize = polish.values().map(|text| key_shortcuts(text).len()).sum();
+    assert!(count >= 20, "skrótów w tekstach polskich: {count}");
+    let mut found = Vec::new();
+    for lang in language_codes() {
+        for (key, text) in all_texts(lang) {
+            let source = &polish[&key];
+            let (expected, actual) = (key_shortcuts(source), key_shortcuts(&text));
+            if expected != actual {
+                found.push(format!("[{lang}] {key}: {expected:?} / {actual:?}"));
+            }
+            if matches!(lang, "ru" | "cs" | "sk" | "uk") && named_keys(source) != named_keys(&text)
+            {
+                found.push(format!("[{lang}] {key}: inne klawisze niż w pl"));
+            }
+        }
+    }
+    assert!(found.is_empty(), "{}", found.join("\n"));
+    assert_eq!(
+        key_shortcuts("Strg+Umschalt+F7, F1"),
+        ["Ctrl+Shift+F7", "F1"]
+    );
+    assert_ne!(key_shortcuts("Ctrl+F7"), key_shortcuts("Ctrl+Shift+F7"));
+    assert_ne!(named_keys("Enter"), named_keys("Tab"));
 }

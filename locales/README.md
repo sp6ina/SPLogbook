@@ -4,7 +4,7 @@ Niniejszy katalog zawiera kompletne pliki lokalizacyjne interfejsu użytkownika 
 
 ## 1. Obsługiwane języki
 
-Wspieranych jest dokładnie siedem języków:
+Program ma dziesięć języków. Ich lista jest w jednym miejscu: makro `languages!` w `src/core/i18n.rs` (`Language::ALL`).
 - `pl.json` — Język polski (język źródłowy/referencyjny)
 - `en.json` — Angielski (English)
 - `de.json` — Niemiecki (Deutsch)
@@ -12,8 +12,19 @@ Wspieranych jest dokładnie siedem języków:
 - `es.json` — Hiszpański (Español)
 - `it.json` — Włoski (Italiano)
 - `ru.json` — Rosyjski (Русский)
+- `cs.json` — Czeski (Čeština), `beta`
+- `sk.json` — Słowacki (Slovenčina), `beta`
+- `uk.json` — Ukraiński (Українська), `beta`
 
-Te same 7 języków posiada pełne wersje w podkatalogu `locales/manual/`.
+Te same języki mają pełne wersje w podkatalogu `locales/manual/`.
+
+`beta` oznacza, że tłumaczenia nie sprawdziła jeszcze osoba mówiąca tym językiem. Program pokazuje ten znak w menu i w kreatorze. Terminy krótkofalarskie we wszystkich językach są w [`docs/TRANSLATION_GLOSSARY.md`](../docs/TRANSLATION_GLOSSARY.md).
+
+### Dodanie języka
+
+1. Dodaj `locales/<kod>.json` i `locales/manual/<kod>.json`.
+2. Dopisz język do makra `languages!` w `src/core/i18n.rs` i do `LANGUAGES` w `build.rs`. Kompilator wskaże brak tablicy tekstów (`tr`) i reguły liczby mnogiej (`plural_category`).
+3. Uruchom testy: wskażą teksty wtyczek w `src/plugins/marketplace.rs`, tabelę liczby mnogiej, wyjątki `IDENTICAL_ALLOWED` i dozwolone litery.
 
 ## 2. Format plików katalogu głównego (`locales/*.json`)
 
@@ -36,28 +47,28 @@ Katalog `locales/manual/` zawiera zlokalizowane rozdziały wbudowanego podręczn
     }
   ]
   ```
-- Wszystkie 7 plików musi posiadać dokładnie identyczny zestaw identyfikatorów `id` w identycznej kolejności.
+- Wszystkie pliki muszą posiadać dokładnie identyczny zestaw identyfikatorów `id` w identycznej kolejności.
 - Pola `id`, `title` oraz `body` nie mogą być puste.
 - Listy punktowane formatowane są za pomocą `- ` oraz `* `.
 
 ## 4. Nazwane parametry i nawiasy klamrowe
 
 - Dozwolone są nazwane placeholdery w formacie `{nazwa}`, gdzie nazwa parametru spełnia wzorzec: `^[a-z][a-z0-9_]*$` (np. `{callsign}`, `{band}`, `{mode}`).
-- **Wymóg identycznego zbioru parametrów**: Wartości tego samego klucza we wszystkich 7 językach muszą zawierać dokładnie ten sam zestaw nazwanych parametrów.
+- **Wymóg identycznego zbioru parametrów**: Wartości tego samego klucza we wszystkich językach muszą zawierać dokładnie ten sam zestaw nazwanych parametrów.
 - **Zakaz pustych wartości**: Każdy klucz w każdym języku musi mieć niepustą wartość tekstową.
 - **Zakaz niezbalansowanych lub dowolnych nawiasów**: Nawiasy klamrowe `{` i `}` mogą występować wyłącznie jako poprawne placeholdery parametrów `{nazwa}`.
-- **Obsługa liczby mnogiej (CLDR):** Moduł `src/core/i18n.rs` implementuje i testuje klasyfikację kategorii liczby mnogiej CLDR (`PluralCategory`: `One`, `Few`, `Many`, `Other` oraz funkcje `select_plural` i `tr_plural`) dla wszystkich 7 wspieranych języków (`pl`, `en`, `de`, `fr`, `es`, `it`, `ru`). Struktura `Msg` obsługuje podstawianie nazwanych parametrów `{nazwa}`; stopniowe wdrażanie form mnogich w licznikach GUI zaplanowano po wydaniu `1.4.0`. Dla prostych etykiet licznikowych dopuszczalne są także sformułowania neutralne gramatycznie, np. `Znaleziono: {count}`.
+- **Obsługa liczby mnogiej (CLDR):** Moduł `src/core/i18n.rs` implementuje i testuje klasyfikację kategorii liczby mnogiej CLDR (`PluralCategory`: `One`, `Few`, `Many`, `Other` oraz funkcje `select_plural` i `tr_plural`) dla wszystkich języków programu. Struktura `Msg` obsługuje podstawianie nazwanych parametrów `{nazwa}`; stopniowe wdrażanie form mnogich w licznikach GUI zaplanowano po wydaniu `1.4.0`. Dla prostych etykiet licznikowych dopuszczalne są także sformułowania neutralne gramatycznie, np. `Znaleziono: {count}`.
 
 ## 5. Skróty radiowe i terminologia techniczna
 
 - Powszechnie przyjęte skróty krótkofalarskie i radiowe zachowują swoją standardową postać techniczną we wszystkich językach (np. `QSO`, `DXCC`, `CW`, `SSB`, `FT8`, `RST`, `SWR`, `CAT`, `VFO`, `PTT`, `RIT`, `XIT`, `IOTA`, `SOTA`, `POTA`).
-- Tłumaczenia nie mogą być kopiami języka angielskiego poza ściśle ograniczoną i uzasadnioną listą `IDENTICAL_ALLOWED` (maks. 40 pozycji, wyłącznie nazwy własne i skróty techniczne).
+- Tłumaczenia nie mogą być kopiami języka angielskiego poza ściśle ograniczoną i uzasadnioną listą `IDENTICAL_ALLOWED` (maks. 40 kluczy: nazwy własne, skróty i słowa, które w danym języku pisze się tak samo). Każdy wyjątek podaje języki, w których działa.
 
 ## 6. Typowany katalog czasu kompilacji (`build.rs`)
 
 Katalog tłumaczeń nie jest parsowany w czasie działania aplikacji (`runtime`).
 Generator `build.rs` podczas kompilacji:
-1. Weryfikuje kompletność, format kluczy i spójność parametrów we wszystkich 7 plikach.
+1. Weryfikuje kompletność, format kluczy i spójność parametrów we wszystkich plikach.
 2. Weryfikuje strukturę, identyfikatory i kolejność sekcji w `locales/manual/`.
 3. Generuje typowane stałe `key::*` typu `Key`, tablice tekstów oraz typed accessor podręcznika `manual(lang: Language) -> &'static [ManualSection]`, gwarantujące dostęp $O(1)$ bez alokacji.
 
@@ -76,7 +87,7 @@ Generator `build.rs` podczas kompilacji:
 
 ## 8. Weryfikacja strażnicza (Automated Guards)
 
-Zgodność systemu lokalizacji jest bezwarunkowo egzekwowana przez zestaw 20 testów strażniczych w `tests/i18n_guard.rs`:
+Zgodność systemu lokalizacji jest bezwarunkowo egzekwowana przez testy strażnicze w `tests/i18n_guard.rs`:
 ```bash
 cargo test --test i18n_guard -j 1
 ```
@@ -91,3 +102,6 @@ Testy weryfikują:
 - Spójność, kolejność i niepustość podręcznika (`manual_languages_have_identical_section_ids`, `manual_languages_have_identical_order`, `manual_has_no_empty_titles_or_bodies`, `manual_returns_every_language`, `user_manual_renderer_has_no_embedded_translatable_sections`)
 - Brak jakichkolwiek zapadek/białych list (`guards_have_no_pending_whitelists`)
 - Podstawianie wszystkich parametrów przez komunikaty błędów (`domain_errors_substitute_all_parameters`)
+- Jedną listę języków w kodzie i testach (`v160_6_there_is_one_list_of_languages`, `v160_6_every_language_file_has_a_language`)
+- Brak liter, których dany język nie ma (`v160_6_no_letters_of_another_language`), i brak liter łacińskich w słowach pisanych cyrylicą (`v160_6_no_mixed_alphabets`)
+- Te same skróty klawiszy co w `pl.json` (`v160_6_same_key_shortcuts_as_in_polish`)

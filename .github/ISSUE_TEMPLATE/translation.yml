@@ -1,0 +1,46 @@
+name: Translation error
+description: Report a wrong, unclear or missing translation in SPLogbook
+title: "[Translation] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping. You can write in English, in Polish or in the language of the translation.
+        The program fills in only the language and the version. Please do not add passwords or private data.
+  - type: input
+    id: language
+    attributes:
+      label: Language
+      description: The language of the program with the mistake.
+      placeholder: "Example: Čeština (cs)"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Program version
+      placeholder: "Example: 1.6.0"
+    validations:
+      required: true
+  - type: input
+    id: place
+    attributes:
+      label: Where is the text?
+      description: The window, menu or manual chapter.
+      placeholder: "Example: Settings menu, or the manual, chapter 5"
+    validations:
+      required: true
+  - type: textarea
+    id: current
+    attributes:
+      label: Text now
+      description: Copy the text from the program, or add a screenshot.
+    validations:
+      required: true
+  - type: textarea
+    id: suggested
+    attributes:
+      label: Your correction
+      description: How should it be written? If you know a source for an amateur radio term, add a link.
+    validations:
+      required: false

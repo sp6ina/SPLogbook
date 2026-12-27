@@ -2722,6 +2722,8 @@
   "exchange.sum_district": "Circonscription {v}",
   "exchange.sum_other": "possible aussi — {field} : {v}",
   "settings.notifications_menu": "Sons et alertes",
+  "settings.report_translation": "Signaler une erreur de traduction…",
+  "settings.report_translation_hint": "Ouvre dans le navigateur un formulaire GitHub où la langue et la version du programme sont déjà remplies. Le programme lui-même n’envoie rien.",
   "notify.spot_alerts": "Alertes de spots",
   "notify.qso_saved_sound": "Son après l’enregistrement d’un QSO",
   "notify.band_opening": "Ouverture de bande : son et message",

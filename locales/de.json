@@ -2722,6 +2722,8 @@
   "exchange.sum_district": "Bezirk {v}",
   "exchange.sum_other": "auch möglich — {field}: {v}",
   "settings.notifications_menu": "Töne und Alarme",
+  "settings.report_translation": "Übersetzungsfehler melden…",
+  "settings.report_translation_hint": "Öffnet im Browser ein GitHub-Formular, in dem Sprache und Programmversion schon eingetragen sind. Das Programm selbst sendet nichts.",
   "notify.spot_alerts": "Spot-Alarme",
   "notify.qso_saved_sound": "Ton nach dem Speichern eines QSO",
   "notify.band_opening": "Bandöffnung: Ton und Meldung",

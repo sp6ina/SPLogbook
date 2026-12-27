@@ -108,6 +108,7 @@ pub(crate) mod text_fit;
 pub(crate) mod text_room;
 pub mod theme;
 pub mod theme_customizer;
+pub mod translation_report;
 pub(crate) mod tx_status;
 pub(crate) mod tx_status_window;
 pub(crate) mod upload_queue_view;

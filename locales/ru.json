@@ -2722,6 +2722,8 @@
   "exchange.sum_district": "Район {v}",
   "exchange.sum_other": "возможно также — {field}: {v}",
   "settings.notifications_menu": "Звуки и оповещения",
+  "settings.report_translation": "Сообщить об ошибке в переводе…",
+  "settings.report_translation_hint": "Открывает в браузере форму на GitHub, где уже указаны язык и версия программы. Сама программа ничего не отправляет.",
   "notify.spot_alerts": "Оповещения о спотах",
   "notify.qso_saved_sound": "Звук после сохранения QSO",
   "notify.band_opening": "Открытие диапазона: звук и сообщение",

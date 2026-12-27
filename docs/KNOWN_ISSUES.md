@@ -1383,6 +1383,16 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   password store. The advisory names no loss of data and no code execution. Version `1.5.0` has it too;
   Windows is not affected. The fix is in `zbus 6.9.0`, which the AccessKit library does not support yet
   ([`SECURITY_PROCESS.md`](SECURITY_PROCESS.md) §2).
+* **V160-L40 (P2) — Czech, Slovak and Ukrainian are marked `beta`.** No speaker of these languages has checked the
+  interface and the manual yet. Amateur radio terms without a source in the language are listed in
+  [`TRANSLATION_GLOSSARY.md`](TRANSLATION_GLOSSARY.md). Report a mistake with "Report a translation error…" in the
+  language menu.
+* **V160-L41 (P3) — the new languages and older versions.** `1.5.0` does not know `cs`, `sk` and `uk`: after a return to
+  it the interface is in Polish. The other settings are kept, and the language can be chosen again.
+* **V160-L42 (P3) — the first start on Windows is in Polish.** Without a settings file the program takes the language of
+  the system only on Linux (`LC_ALL`, `LC_MESSAGES`, `LANG`). On Windows the language is chosen in the first step of
+  the wizard, as before.
+* **V160-L43 (P3) — errors of the REST API stay in Polish** in every language of the interface, as before.
 
 ## Transmit policy and current limitations (`1.4.0`)
 

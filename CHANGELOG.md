@@ -353,6 +353,11 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   the program explains the change, starts after "Update" and shows the current step, the copy and the time.
   Until now it could work for half a minute without any window.
 - Station profile: the own WWFF area, next to SOTA and POTA.
+- **Czech, Slovak and Ukrainian**: the whole interface, the manual and the texts of the built-in plugins. They are
+  marked `beta`, because no speaker of these languages has checked them yet. The terms and their sources are in
+  `docs/TRANSLATION_GLOSSARY.md`.
+- "Report a translation error…" in the language menu opens a GitHub form in the browser with the language and the
+  program version filled in. The program itself sends nothing.
 - CSV export: columns for the WWFF areas, the own callsign and the operator, and "Safe for spreadsheets" (on
   by default), which stops a spreadsheet from running a text as a formula.
 
@@ -432,6 +437,10 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   the queue says what they wait for, and ADIF and ADX files leave their own callsign out with a warning.
   New QSOs get the callsign from the settings. Without such QSOs nothing is asked.
 - The LAN secret of Multi-OP and the QRZ.com and Club Log keys are hidden, with a "Show" button.
+- The first start on Linux begins in the language of the system, or in English when the program does not have it.
+  Existing settings keep their language. A language code that this version does not know now means English instead
+  of Polish.
+- First-run wizard: the content scrolls and the buttons stay visible on small screens and with larger text.
 - Buttons and messages no longer use characters that some systems cannot draw, and buttons with only an icon
   have names for screen readers.
 - Cabrillo: a contest name is checked before it is trimmed, and a single operator with two or unlimited
@@ -569,6 +578,11 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 - VFO: a step down from a frequency below 100 kHz no longer raises it to 100 kHz, and the display shows all
   digits up to 300 GHz.
 - Wake-on-LAN works with an IPv6 address.
+- Texts are no longer cut off or shortened with "…" in any language, also on small screens and with larger
+  text: names of the columns in the log, hints in the fields, window titles, the toolbar of the panorama, the
+  band plan and theme windows and the lists in "What I can still confirm".
+- Manual: the title of the chosen chapter is visible in the list of chapters.
+- Status bar: one colon after the word "Log" instead of two.
 
 ---
 

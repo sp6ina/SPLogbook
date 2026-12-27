@@ -2722,6 +2722,8 @@
   "exchange.sum_district": "Distretto {v}",
   "exchange.sum_other": "possibile anche — {field}: {v}",
   "settings.notifications_menu": "Suoni e avvisi",
+  "settings.report_translation": "Segnala un errore di traduzione…",
+  "settings.report_translation_hint": "Apre nel browser un modulo GitHub con la lingua e la versione del programma già inserite. Il programma non invia nulla da solo.",
   "notify.spot_alerts": "Avvisi degli spot",
   "notify.qso_saved_sound": "Suono dopo il salvataggio di un QSO",
   "notify.band_opening": "Apertura di banda: suono e messaggio",

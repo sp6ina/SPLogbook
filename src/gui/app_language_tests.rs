@@ -109,3 +109,49 @@ fn v160_6_beta_is_shown_and_spoken_for_every_beta_language() {
     let expected = 2 * Language::ALL.iter().filter(|lang| lang.is_beta()).count();
     assert_eq!(marks.count(), expected, "{shown:?}");
 }
+
+/// Menu języka ma pod językami „Zgłoś błąd w tłumaczeniu…”: otwiera formularz w przeglądarce,
+/// a język programu i ustawienia zostają bez zmian.
+#[test]
+fn v160_6_the_language_menu_opens_the_translation_form() {
+    for lang in [Language::En, Language::Uk] {
+        let ctx = egui::Context::default();
+        let mut app = qso_form_test_app();
+        app.gui.appearance.language = lang;
+        let mut opened = Vec::new();
+        for label in [
+            key::MENU_SETTINGS,
+            key::SETTINGS_LANGUAGE,
+            key::SETTINGS_REPORT_TRANSLATION,
+        ] {
+            let mut tree = None;
+            for _ in 0..4 {
+                tree = Some(capture(&ctx, Vec::new(), |ui| app.render_chrome_bars(ui)));
+            }
+            let tree = tree.unwrap();
+            // Nazwa przycisku podmenu ma jeszcze ikonę i strzałkę.
+            let buttons = tree.names_with_role(egui::accesskit::Role::Button);
+            let button = buttons.iter().find(|name| name.contains(tr(label, lang)));
+            let button = button.unwrap_or_else(|| panic!("{label:?}: {buttons:?}"));
+            let input = egui::RawInput {
+                events: tree.click_events(button),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.render_chrome_bars(ui));
+            output.textures_delta.clear();
+            opened.extend(output.platform_output.commands);
+        }
+        let addresses: Vec<&str> = opened
+            .iter()
+            .filter_map(|command| match command {
+                egui::OutputCommand::OpenUrl(open) => Some(open.url.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            addresses,
+            [crate::gui::translation_report::report_url(lang)]
+        );
+        assert_eq!(app.gui.appearance.language, lang);
+    }
+}

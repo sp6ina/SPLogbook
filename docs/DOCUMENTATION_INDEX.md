@@ -37,6 +37,7 @@ not listed in this index.
 | Path | Role | Status |
 |---|---|---|
 | `docs/architecture/ARCHITECTURE.md` | module map, entry points, data flows, security boundaries, test map | CURRENT |
+| `docs/TRANSLATION_GLOSSARY.md` | Amateur radio terms in the 10 interface languages, with sources for Czech, Slovak and Ukrainian | CURRENT |
 | `docs/UPLOAD_SELECTION.md` | LoTW/eQSL journal-scoped selection, lossless batching, partial-success, persistent upload checkpoints, ADIF sent dates and credential rules | CURRENT |
 | `docs/architecture/DECISIONS.md` | architectural decision records (ADRs), invariants, decision → code → guard traceability | REFERENCE |
 | `docs/architecture/THEMES.md` | semantic palette and theme subsystem, theme guard contract | CURRENT |
