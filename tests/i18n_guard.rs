@@ -642,7 +642,7 @@ const IDENTICAL_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "alerts.toast",
-        "de fr es it cs",
+        "de fr es it cs sk",
         "Same parametry i jednostka kHz; po rosyjsku jednostka jest przetłumaczona",
     ),
     (
@@ -707,7 +707,7 @@ const IDENTICAL_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "statusbar.utc",
-        "de fr es ru cs",
+        "de fr es ru cs sk",
         "Uniwersalny standard czasu koordynowanego UTC",
     ),
     (
@@ -757,72 +757,72 @@ const IDENTICAL_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "wspr.col_snr",
-        "de fr es it cs",
+        "de fr es it cs sk",
         "Naukowe oznaczenie stosunku sygnału do szumu SNR i jednostka decybeli dB",
     ),
     (
         "cat_settings.model",
-        "cs",
+        "cs sk",
         "Model to po czesku i słowacku też „model”",
     ),
     (
         "cluster.add_port",
-        "cs",
+        "cs sk",
         "Port to po czesku i słowacku też „port”",
     ),
     (
         "cluster.server_label",
-        "cs",
+        "cs sk",
         "Serwer to po czesku i słowacku też „server”",
     ),
     (
         "cluster.status_offline",
-        "cs",
+        "cs sk",
         "„Offline” i „online” są w słownikach czeskim i słowackim",
     ),
     (
         "cluster.status_online",
-        "cs",
+        "cs sk",
         "„Offline” i „online” są w słownikach czeskim i słowackim",
     ),
     (
         "cluster.title",
-        "cs",
+        "cs sk",
         "Po czesku i słowacku mówi się „DX cluster”",
     ),
     (
         "csv.col_srx_string",
-        "cs",
+        "cs sk",
         "Nazwa pola ADIF; tekst to po czesku i słowacku „text”",
     ),
     (
         "csv.col_stx_string",
-        "cs",
+        "cs sk",
         "Nazwa pola ADIF; tekst to po czesku i słowacku „text”",
     ),
     (
         "ledger.cat_transceiver",
-        "cs",
+        "cs sk",
         "Transceiver to po czesku i słowacku też „transceiver”",
     ),
     (
         "ledger.col_model",
-        "cs",
+        "cs sk",
         "Model to po czesku i słowacku też „model”",
     ),
     (
         "menu.export_sota",
-        "cs",
+        "cs sk",
         "Eksport to po czesku i słowacku „export”",
     ),
     (
         "multiop.port",
-        "cs",
+        "cs sk",
         "Port to po czesku i słowacku też „port”",
     ),
     (
         "qso.qsl_via",
-        "cs",
+        "cs sk",
         "Zwrot krótkofalarski „QSL via”, używany bez tłumaczenia",
     ),
     (
@@ -832,75 +832,75 @@ const IDENTICAL_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "sat.downlink",
-        "cs",
+        "cs sk",
         "Terminy łączności satelitarnej, używane bez tłumaczenia",
     ),
     (
         "sat.uplink",
-        "cs",
+        "cs sk",
         "Terminy łączności satelitarnej, używane bez tłumaczenia",
     ),
     (
         "tab.dx_cluster",
-        "cs",
+        "cs sk",
         "Po czesku i słowacku mówi się „DX cluster”",
     ),
     (
         "toolbar.cluster",
-        "cs",
+        "cs sk",
         "Po czesku i słowacku mówi się „DX cluster”",
     ),
     (
         "view.panel_cluster",
-        "cs",
+        "cs sk",
         "Po czesku i słowacku mówi się „DX cluster”",
     ),
     (
         "wizard.transceiver",
-        "cs",
+        "cs sk",
         "Transceiver to po czesku i słowacku też „transceiver”",
     ),
     (
         "wol.port_label",
-        "cs",
+        "cs sk",
         "Port to po czesku i słowacku też „port”",
     ),
-    ("awards.tab_sp_dx", "cs", "Nazwa własna dyplomu"),
-    ("awards.wae_title", "cs", "Nazwa własna dyplomu"),
+    ("awards.tab_sp_dx", "cs sk", "Nazwa własna dyplomu"),
+    ("awards.wae_title", "cs sk", "Nazwa własna dyplomu"),
     (
         "iota.col_prefix",
-        "cs",
+        "cs sk",
         "Prefiks to po czesku i słowacku „prefix”",
     ),
-    ("sat.col_doppler_aos", "cs", "Nazwisko i skrót AOS"),
+    ("sat.col_doppler_aos", "cs sk", "Nazwisko i skrót AOS"),
     (
         "cw.macro_f2_label",
-        "cs",
+        "cs sk",
         "Raport to po czesku i słowacku „report”",
     ),
     (
         "voice.text_label",
-        "cs",
+        "cs sk",
         "Tekst to po czesku i słowacku „text”",
     ),
     (
         "qsl.limit_label",
-        "cs",
+        "cs sk",
         "Limit to po czesku i słowacku też „limit”",
     ),
     (
         "qso.rec_stop",
-        "cs",
+        "cs sk",
         "STOP to po czesku i słowacku też „stop”; TX to skrót radiowy",
     ),
     (
         "contest_spots.mult.prefix",
-        "cs",
+        "cs sk",
         "Prefiks to po czesku i słowacku „prefix”",
     ),
     (
         "cluster.col_program_ref",
-        "cs",
+        "cs sk",
         "Program to po czesku i słowacku też „program”, a „ref.” skraca „reference” i „referencia”",
     ),
     (
@@ -910,15 +910,22 @@ const IDENTICAL_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "alerts.source_cluster",
-        "cs",
+        "cs sk",
         "Po czesku i słowacku mówi się „DX cluster”",
     ),
-    ("entry_cmd.preview", "cs", "Nazwa klawisza i parametr"),
+    ("entry_cmd.preview", "cs sk", "Nazwa klawisza i parametr"),
     (
         "tx_stop.button",
-        "cs",
+        "cs sk",
         "STOP to po czesku i słowacku też „stop”; TX to skrót radiowy",
     ),
+    ("clubs.filter", "sk", "Filtr to po słowacku „filter”"),
+    (
+        "stats.drilldown_filter",
+        "sk",
+        "Filtr to po słowacku „filter”",
+    ),
+    ("toolbar.filter", "sk", "Filtr to po słowacku „filter”"),
 ];
 
 fn identical_allowed(key: &str, lang: &str) -> bool {
@@ -931,7 +938,7 @@ fn identical_allowed(key: &str, lang: &str) -> bool {
 /// wspólnych z angielskim („server”, „port”, „text”, „model”, „report”).
 fn identical_limit(lang: &str) -> usize {
     match lang {
-        "cs" => 60,
+        "cs" | "sk" => 60,
         _ => 40,
     }
 }
@@ -1597,7 +1604,7 @@ fn v160_6_plural_category_of_every_language() {
             Language::Ru => [
                 Many, One, Few, Few, Many, Many, Many, One, Few, Many, One, Many,
             ],
-            Language::Cs => [
+            Language::Cs | Language::Sk => [
                 Other, One, Few, Few, Other, Other, Other, Other, Other, Other, Other, Other,
             ],
             Language::Fr => [
