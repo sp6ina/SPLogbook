@@ -330,7 +330,8 @@ fn atno_text() {
         "fr": "🏆 ATNO ! Nouvelle entité DXCC : ",
         "es": "🏆 ¡ATNO! Nueva entidad DXCC: ",
         "it": "🏆 ATNO! Nuova entità DXCC: ",
-        "ru": "🏆 ATNO! Новая территория DXCC: "
+        "ru": "🏆 ATNO! Новая территория DXCC: ",
+        "cs": "🏆 ATNO! Nová země DXCC: "
     };
     let lang = language();
     if lang in texts { texts[lang] } else { texts["en"] }
@@ -389,7 +390,8 @@ fn opening_text() {
         "fr": "📡 Ouverture de bande : ",
         "es": "📡 Apertura de banda: ",
         "it": "📡 Apertura di banda: ",
-        "ru": "📡 Открытие диапазона: "
+        "ru": "📡 Открытие диапазона: ",
+        "cs": "📡 Otevření pásma: "
     };
     let lang = language();
     if lang in texts { texts[lang] } else { texts["en"] }
@@ -443,7 +445,8 @@ fn reminder_text() {
         "fr": "N’oubliez pas d’envoyer une QSL à ",
         "es": "Recuerde enviar una QSL a ",
         "it": "Ricorda di inviare una QSL a ",
-        "ru": "Не забудьте отправить QSL для "
+        "ru": "Не забудьте отправить QSL для ",
+        "cs": "Nezapomeňte odeslat QSL pro "
     };
     let lang = language();
     if lang in texts { texts[lang] } else { texts["en"] }
@@ -477,7 +480,8 @@ fn thanks_text() {
         "fr": "Merci pour le QSO, 73 !",
         "es": "¡Gracias por el QSO, 73!",
         "it": "Grazie per il QSO, 73!",
-        "ru": "Спасибо за QSO, 73!"
+        "ru": "Спасибо за QSO, 73!",
+        "cs": "Děkuji za spojení, 73!"
     };
     let lang = language();
     if lang in texts { texts[lang] } else { texts["en"] }
@@ -531,7 +535,8 @@ fn text(key) {
         "fr": "Nouveau DXCC dans WSJT-X : ",
         "es": "Nuevo DXCC en WSJT-X: ",
         "it": "Nuovo DXCC in WSJT-X: ",
-        "ru": "Новый DXCC в WSJT-X: "
+        "ru": "Новый DXCC в WSJT-X: ",
+        "cs": "Nové DXCC ve WSJT-X: "
     };
     let lang = language();
     if lang in texts { texts[lang] } else { texts["en"] }
@@ -572,13 +577,15 @@ fn text(key) {
         "pl": "QSO w tej godzinie UTC: ", "en": "QSOs this UTC hour: ",
         "de": "QSOs in dieser UTC-Stunde: ", "fr": "QSO dans cette heure UTC : ",
         "es": "QSO en esta hora UTC: ", "it": "QSO in quest’ora UTC: ",
-        "ru": "QSO за этот час UTC: "
+        "ru": "QSO за этот час UTC: ",
+        "cs": "QSO v této hodině UTC: "
     };
     let goal = #{
         "pl": "Cel dnia osiągnięty: ", "en": "Daily goal reached: ",
         "de": "Tagesziel erreicht: ", "fr": "Objectif du jour atteint : ",
         "es": "Objetivo del día alcanzado: ", "it": "Obiettivo del giorno raggiunto: ",
-        "ru": "Цель дня достигнута: "
+        "ru": "Цель дня достигнута: ",
+        "cs": "Denní cíl splněn: "
     };
     let texts = if key == "rate" { rate } else { goal };
     let lang = language();
@@ -666,7 +673,8 @@ fn text() {
         "pl": "Zawody: QSO w tej godzinie UTC: ", "en": "Contest: QSOs this UTC hour: ",
         "de": "Contest: QSOs in dieser UTC-Stunde: ", "fr": "Concours : QSO dans cette heure UTC : ",
         "es": "Concurso: QSO en esta hora UTC: ", "it": "Gara: QSO in quest’ora UTC: ",
-        "ru": "Соревнования: QSO за этот час UTC: "
+        "ru": "Соревнования: QSO за этот час UTC: ",
+        "cs": "Závod: QSO v této hodině UTC: "
     };
     let lang = language();
     if lang in texts { texts[lang] } else { texts["en"] }
@@ -1043,6 +1051,24 @@ mod tests {
         engine.set_language(lang);
         std::fs::remove_dir_all(&dir).unwrap();
         engine
+    }
+
+    /// Każdy napis wtyczki ma tłumaczenie na każdy język programu.
+    #[test]
+    fn v160_6_bundled_plugin_texts_have_every_language() {
+        let mut texts = 0;
+        for entry in bundled_catalog() {
+            let source = entry.source.as_deref().unwrap();
+            for map in source.split("#{").skip(1).filter(|m| m.contains("\"pl\":")) {
+                let map = map.split('}').next().unwrap();
+                texts += 1;
+                for lang in crate::core::i18n::Language::ALL {
+                    let name = format!("\"{}\": \"", lang.code());
+                    assert_eq!(map.matches(&name).count(), 1, "{} {name} {map}", entry.id);
+                }
+            }
+        }
+        assert_eq!(texts, 8);
     }
 
     #[test]

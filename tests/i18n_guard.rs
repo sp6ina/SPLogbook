@@ -642,7 +642,7 @@ const IDENTICAL_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "alerts.toast",
-        "de fr es it",
+        "de fr es it cs",
         "Same parametry i jednostka kHz; po rosyjsku jednostka jest przetłumaczona",
     ),
     (
@@ -707,7 +707,7 @@ const IDENTICAL_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "statusbar.utc",
-        "de fr es ru",
+        "de fr es ru cs",
         "Uniwersalny standard czasu koordynowanego UTC",
     ),
     (
@@ -757,8 +757,167 @@ const IDENTICAL_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "wspr.col_snr",
-        "de fr es it",
+        "de fr es it cs",
         "Naukowe oznaczenie stosunku sygnału do szumu SNR i jednostka decybeli dB",
+    ),
+    (
+        "cat_settings.model",
+        "cs",
+        "Model to po czesku i słowacku też „model”",
+    ),
+    (
+        "cluster.add_port",
+        "cs",
+        "Port to po czesku i słowacku też „port”",
+    ),
+    (
+        "cluster.server_label",
+        "cs",
+        "Serwer to po czesku i słowacku też „server”",
+    ),
+    (
+        "cluster.status_offline",
+        "cs",
+        "„Offline” i „online” są w słownikach czeskim i słowackim",
+    ),
+    (
+        "cluster.status_online",
+        "cs",
+        "„Offline” i „online” są w słownikach czeskim i słowackim",
+    ),
+    (
+        "cluster.title",
+        "cs",
+        "Po czesku i słowacku mówi się „DX cluster”",
+    ),
+    (
+        "csv.col_srx_string",
+        "cs",
+        "Nazwa pola ADIF; tekst to po czesku i słowacku „text”",
+    ),
+    (
+        "csv.col_stx_string",
+        "cs",
+        "Nazwa pola ADIF; tekst to po czesku i słowacku „text”",
+    ),
+    (
+        "ledger.cat_transceiver",
+        "cs",
+        "Transceiver to po czesku i słowacku też „transceiver”",
+    ),
+    (
+        "ledger.col_model",
+        "cs",
+        "Model to po czesku i słowacku też „model”",
+    ),
+    (
+        "menu.export_sota",
+        "cs",
+        "Eksport to po czesku i słowacku „export”",
+    ),
+    (
+        "multiop.port",
+        "cs",
+        "Port to po czesku i słowacku też „port”",
+    ),
+    (
+        "qso.qsl_via",
+        "cs",
+        "Zwrot krótkofalarski „QSL via”, używany bez tłumaczenia",
+    ),
+    (
+        "ref.filter_table",
+        "cs",
+        "Dane w plikach to po czesku „data”",
+    ),
+    (
+        "sat.downlink",
+        "cs",
+        "Terminy łączności satelitarnej, używane bez tłumaczenia",
+    ),
+    (
+        "sat.uplink",
+        "cs",
+        "Terminy łączności satelitarnej, używane bez tłumaczenia",
+    ),
+    (
+        "tab.dx_cluster",
+        "cs",
+        "Po czesku i słowacku mówi się „DX cluster”",
+    ),
+    (
+        "toolbar.cluster",
+        "cs",
+        "Po czesku i słowacku mówi się „DX cluster”",
+    ),
+    (
+        "view.panel_cluster",
+        "cs",
+        "Po czesku i słowacku mówi się „DX cluster”",
+    ),
+    (
+        "wizard.transceiver",
+        "cs",
+        "Transceiver to po czesku i słowacku też „transceiver”",
+    ),
+    (
+        "wol.port_label",
+        "cs",
+        "Port to po czesku i słowacku też „port”",
+    ),
+    ("awards.tab_sp_dx", "cs", "Nazwa własna dyplomu"),
+    ("awards.wae_title", "cs", "Nazwa własna dyplomu"),
+    (
+        "iota.col_prefix",
+        "cs",
+        "Prefiks to po czesku i słowacku „prefix”",
+    ),
+    ("sat.col_doppler_aos", "cs", "Nazwisko i skrót AOS"),
+    (
+        "cw.macro_f2_label",
+        "cs",
+        "Raport to po czesku i słowacku „report”",
+    ),
+    (
+        "voice.text_label",
+        "cs",
+        "Tekst to po czesku i słowacku „text”",
+    ),
+    (
+        "qsl.limit_label",
+        "cs",
+        "Limit to po czesku i słowacku też „limit”",
+    ),
+    (
+        "qso.rec_stop",
+        "cs",
+        "STOP to po czesku i słowacku też „stop”; TX to skrót radiowy",
+    ),
+    (
+        "contest_spots.mult.prefix",
+        "cs",
+        "Prefiks to po czesku i słowacku „prefix”",
+    ),
+    (
+        "cluster.col_program_ref",
+        "cs",
+        "Program to po czesku i słowacku też „program”, a „ref.” skraca „reference” i „referencia”",
+    ),
+    (
+        "waterfall.start_btn",
+        "cs",
+        "Start to po czesku też „start”",
+    ),
+    (
+        "alerts.source_cluster",
+        "cs",
+        "Po czesku i słowacku mówi się „DX cluster”",
+    ),
+    ("entry_cmd.preview", "cs", "Nazwa klawisza i parametr"),
+    (
+        "tx_stop.button",
+        "cs",
+        "STOP to po czesku i słowacku też „stop”; TX to skrót radiowy",
     ),
 ];
 
@@ -768,9 +927,13 @@ fn identical_allowed(key: &str, lang: &str) -> bool {
     })
 }
 
-/// Ile tekstów może być takich samych jak po angielsku.
-fn identical_limit(_lang: &str) -> usize {
-    40
+/// Ile tekstów może być takich samych jak po angielsku. Czeski i słowacki mają więcej słów
+/// wspólnych z angielskim („server”, „port”, „text”, „model”, „report”).
+fn identical_limit(lang: &str) -> usize {
+    match lang {
+        "cs" => 60,
+        _ => 40,
+    }
 }
 
 #[test]
@@ -1433,6 +1596,9 @@ fn v160_6_plural_category_of_every_language() {
             ],
             Language::Ru => [
                 Many, One, Few, Few, Many, Many, Many, One, Few, Many, One, Many,
+            ],
+            Language::Cs => [
+                Other, One, Few, Few, Other, Other, Other, Other, Other, Other, Other, Other,
             ],
             Language::Fr => [
                 One, One, Other, Other, Other, Other, Other, Other, Other, Other, Other, Other,

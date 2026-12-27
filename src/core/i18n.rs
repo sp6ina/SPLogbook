@@ -40,6 +40,7 @@ pub enum PluralCategory {
 ///
 /// - Polski (`pl`): `1` → `One`; końcówki `2..=4` poza `12..=14` → `Few`; pozostałe → `Many`.
 /// - Rosyjski (`ru`): końcówka `1` poza `11` → `One`; `2..=4` poza `12..=14` → `Few`; pozostałe → `Many`.
+/// - Czeski (`cs`): `1` → `One`; `2..=4` → `Few`; pozostałe liczby całkowite → `Other` (`Many` mają tylko ułamki).
 /// - Francuski (`fr`): `0` i `1` → `One`; pozostałe → `Other`.
 /// - Angielski, niemiecki, hiszpański, włoski (`en`, `de`, `es`, `it`): `1` → `One`; pozostałe → `Other`.
 pub const fn plural_category(lang: Language, count: u64) -> PluralCategory {
@@ -62,6 +63,15 @@ pub const fn plural_category(lang: Language, count: u64) -> PluralCategory {
                 PluralCategory::Few
             } else {
                 PluralCategory::Many
+            }
+        }
+        Language::Cs => {
+            if count == 1 {
+                PluralCategory::One
+            } else if matches!(count, 2..=4) {
+                PluralCategory::Few
+            } else {
+                PluralCategory::Other
             }
         }
         Language::Fr => {
@@ -128,6 +138,7 @@ pub fn tr(key: Key, lang: Language) -> &'static str {
         Language::Es => TEXT_ES[idx],
         Language::It => TEXT_IT[idx],
         Language::Ru => TEXT_RU[idx],
+        Language::Cs => TEXT_CS[idx],
     }
 }
 
@@ -249,6 +260,7 @@ languages! {
     Es, "es", "Español", "🇪🇸", false;
     It, "it", "Italiano", "🇮🇹", false;
     Ru, "ru", "Русский", "🇷🇺", false;
+    Cs, "cs", "Čeština", "🇨🇿", true;
 }
 
 impl Language {
