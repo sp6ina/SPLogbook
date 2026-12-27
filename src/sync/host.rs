@@ -10,7 +10,7 @@ use super::handshake::{
 };
 use super::protocol::Message;
 use super::service::{SyncEvent, SyncState, SyncStatus};
-use super::session::{SessionSender, SyncSession};
+use super::session::{SessionSender, SyncSession, finish_or_abort};
 use super::store::SyncStore;
 use crate::core::qso::QsoRecord;
 use std::collections::{HashMap, HashSet};
@@ -286,6 +286,7 @@ impl SyncHost {
         relay_to_peers(
             &self.peers,
             &self.events,
+            &self.stop_tx.subscribe(),
             None,
             &Message::Qso(Box::new(qso)),
         )
@@ -307,13 +308,16 @@ impl SyncHost {
             task.abort();
         }
 
-        let mut p = self
+        // Sesja sama wysyła `Bye` po sygnale zatrzymania (`F-LOW-11`).
+        let sessions: Vec<AbortHandle> = self
             .peers
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (_, peer) in p.drain() {
-            let _ = peer.sender.try_send(Message::Bye);
-            peer.abort_handle.abort();
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain()
+            .map(|(_, peer)| peer.abort_handle)
+            .collect();
+        if !sessions.is_empty() {
+            finish_or_abort(sessions);
         }
 
         let _ = self.events.send(SyncEvent::Status(SyncStatus {
@@ -436,6 +440,7 @@ async fn run_listener_loop(
                 return;
             }
 
+            let stopped = peer_stop_rx.clone();
             let peer_id = next_peer_id.fetch_add(1, Ordering::Relaxed);
             let session = handshake_result.session;
             let peer_station = handshake_result.remote_station;
@@ -488,10 +493,7 @@ async fn run_listener_loop(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 p.remove(&peer_id);
-                let _ = events.send(SyncEvent::Status(SyncStatus {
-                    state: SyncState::Listening,
-                    peers: p.len(),
-                }));
+                send_listening(&events, &stopped, p.len());
             }
         });
         PendingSlot::attach(&pending, slot_id, task.abort_handle());
@@ -538,7 +540,7 @@ pub(super) async fn run_host_peer_session(
         tokio::select! {
             changed = stop_rx.changed() => {
                 if stop_requested(&changed, &stop_rx) {
-                    let _ = session.send(Message::Bye).await;
+                    session.shutdown().await;
                     break;
                 }
             }
@@ -570,7 +572,7 @@ pub(super) async fn run_host_peer_session(
                     Message::Qso(qso) => {
                         let _ = events.send(SyncEvent::IncomingQso(qso.clone()));
                         // Echo-free relay: przekazanie do pozostałych peerów oprócz nadawcy!
-                        relay_to_peers(&peers, &events, Some(peer_id), &Message::Qso(qso));
+                        relay_to_peers(&peers, &events, &stop_rx, Some(peer_id), &Message::Qso(qso));
                         Ok(())
                     }
                     Message::Inventory { journal, identities, last } => match catchup.as_mut() {
@@ -596,9 +598,25 @@ pub(super) async fn run_host_peer_session(
     }
 }
 
+/// Stan „nasłuchuje” po zmianie liczby peerów. Wołać pod blokadą listy: `stop` ustawia sygnał
+/// zatrzymania, zanim ją opróżni, więc po `stop` ten stan już nie przychodzi (`R3-LOW-03`).
+fn send_listening(
+    events: &std::sync::mpsc::Sender<SyncEvent>,
+    stopped: &watch::Receiver<bool>,
+    peers: usize,
+) {
+    if !*stopped.borrow() {
+        let _ = events.send(SyncEvent::Status(SyncStatus {
+            state: SyncState::Listening,
+            peers,
+        }));
+    }
+}
+
 fn relay_to_peers(
     peers: &Arc<Mutex<HashMap<u64, PeerEntry>>>,
     events: &std::sync::mpsc::Sender<SyncEvent>,
+    stopped: &watch::Receiver<bool>,
     exclude_id: Option<u64>,
     msg: &Message,
 ) -> usize {
@@ -633,10 +651,7 @@ fn relay_to_peers(
             abort_handle.abort();
             let _ = events.send(SyncEvent::Error(SyncError::QueueFull));
         }
-        let _ = events.send(SyncEvent::Status(SyncStatus {
-            state: SyncState::Listening,
-            peers: p.len(),
-        }));
+        send_listening(events, stopped, p.len());
     }
 
     sent

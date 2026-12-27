@@ -23,7 +23,6 @@ use splogbook::cloud::updater::helper_protocol::{
 };
 use splogbook::cloud::updater::powershell_fallback::{
     generate_powershell_from_request, generate_powershell_from_request_file,
-    generate_powershell_update_script,
 };
 use splogbook::cloud::updater::windows_helper::{
     CandidateLauncher, HelperCandidateChild, HelperFileOperations, ProcessMonitor,
@@ -694,24 +693,25 @@ fn windows_helper_rollback_preserves_sqlite_and_wal() {
 
 #[test]
 fn powershell_fallback_parity_with_windows_helper() {
+    let dir = tempdir().expect("tempdir");
+    let root = dir.path();
+    let entry = |rel: &str| (PathBuf::from(rel), root.join(rel));
     let plan = UpdatePlan {
-        replace_files: vec![(
-            PathBuf::from("SPLogbook.exe"),
-            PathBuf::from("C:\\SPLogbook\\SPLogbook.exe"),
-        )],
-        create_files: vec![(
-            PathBuf::from("data/cty.dat"),
-            PathBuf::from("C:\\SPLogbook\\data\\cty.dat"),
-        )],
-        preserve_files: vec![(
-            PathBuf::from("C:\\SPLogbook\\default_log.db"),
-            "Preserved SQLite".into(),
-        )],
+        replace_files: vec![entry("SPLogbook.exe")],
+        create_files: vec![entry("data/cty.dat")],
+        preserve_files: vec![(root.join("default_log.db"), "Preserved SQLite".into())],
         rejected_files: Vec::new(),
     };
-
-    let script =
-        generate_powershell_update_script(Path::new("C:\\SPLogbook\\SPLogbook.exe"), 5555, &plan);
+    let request = create_test_request(root, UpdateAttemptId::generate(), &plan);
+    let whole = generate_powershell_from_request(&request);
+    // Zlecenie w skrypcie wymienia także pliki zachowywane; polecenia czytają tylko dwie listy.
+    let (before, rest) = whole.split_once("$raw = '").expect("request literal");
+    let (_, after) = rest.split_once("'\n$req = ").expect("end of the literal");
+    let script = format!("{before}{after}");
+    let identity = &request.update_plan_identity;
+    assert_eq!(identity.ordered_replace_entries, ["SPLogbook.exe"]);
+    assert_eq!(identity.ordered_create_entries, ["data/cty.dat"]);
+    assert!(!script.contains("preserve"));
 
     // Weryfikacja parzystości polityki
     assert!(script.contains("Set-StrictMode -Version Latest"));

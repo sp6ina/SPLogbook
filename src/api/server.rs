@@ -550,16 +550,21 @@ fn loopback_origin_header(origin: &HeaderValue) -> Option<HeaderValue> {
     (classify_host(authority) == HostKind::Loopback).then(|| origin.clone())
 }
 
+/// Pochodzenie do odesłania w CORS. Gdy nagłówków `Origin` jest więcej, każdy musi być
+/// lokalny (`F-LOW-08`).
+fn allowed_origin(headers: &axum::http::HeaderMap) -> Option<HeaderValue> {
+    let origins = headers.get_all(header::ORIGIN).iter();
+    let checked: Option<Vec<HeaderValue>> = origins.map(loopback_origin_header).collect();
+    checked?.into_iter().next()
+}
+
 async fn cors_middleware(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     const METHODS: HeaderValue = HeaderValue::from_static("GET, POST, PUT, DELETE, OPTIONS");
     const HEADERS: HeaderValue = HeaderValue::from_static("Content-Type, Authorization, X-Api-Key");
     const VARY_ORIGIN: HeaderValue = HeaderValue::from_static("Origin");
     const EXPOSE: HeaderValue = HeaderValue::from_static(NEXT_CURSOR_HEADER);
 
-    let allow_origin = req
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(loopback_origin_header);
+    let allow_origin = allowed_origin(req.headers());
 
     if req.method() == Method::OPTIONS {
         let mut res = Response::new(axum::body::Body::empty());
@@ -586,16 +591,26 @@ async fn cors_middleware(req: axum::extract::Request, next: axum::middleware::Ne
     res
 }
 
-/// Porównuje dwa ciągi bajtów w stałym czasie (ochrona przed atakami czasowymi).
+/// Porównuje klucze w stałym czasie. Porównywane są skróty SHA-256, więc czas nie zdradza
+/// także długości klucza (`F-LOW-08`).
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    use sha2::{Digest, Sha256};
+    let (a, b) = (Sha256::digest(a), Sha256::digest(b));
+    let diff = a
+        .iter()
+        .zip(b.iter())
+        .fold(0u8, |diff, (x, y)| diff | (x ^ y));
+    std::hint::black_box(diff) == 0
+}
+
+/// Klucz z `Authorization: Bearer …`. Nazwa schematu nie rozróżnia wielkości liter (RFC 9110,
+/// §11.1).
+fn bearer_key(headers: &axum::http::HeaderMap) -> Option<&str> {
+    let auth = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, key) = auth.split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then(|| key.trim_start_matches(' '))
 }
 
 /// Reguły trybu bez klucza API (SEC-004), wspólne dla każdej metody, WebSocket i `/status`:
@@ -648,14 +663,7 @@ async fn auth_middleware(
 
     let header_key = req.headers().get("x-api-key").and_then(|v| v.to_str().ok());
 
-    let bearer_key = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|auth| {
-            auth.strip_prefix("Bearer ")
-                .or_else(|| auth.strip_prefix("bearer "))
-        });
+    let bearer_key = bearer_key(req.headers());
 
     let query_key = if header_key.is_none() && bearer_key.is_none() && path == "/api/v1/ws" {
         req.uri().query().and_then(|q| {
@@ -968,15 +976,8 @@ async fn get_status(
     let key_configured = !state.api_key.trim().is_empty();
     let authenticated = if key_configured {
         let header_key = headers.get("x-api-key").and_then(|v| v.to_str().ok());
-        let bearer_key = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|auth| {
-                auth.strip_prefix("Bearer ")
-                    .or_else(|| auth.strip_prefix("bearer "))
-            });
         header_key
-            .or(bearer_key)
+            .or(bearer_key(&headers))
             .is_some_and(|provided| constant_time_eq(provided.as_bytes(), state.api_key.as_bytes()))
     } else {
         true
@@ -1076,7 +1077,7 @@ async fn get_endpoints() -> Json<Vec<EndpointDoc>> {
             method: "GET",
             path: "/api/v1/adif/export",
             auth_required: true,
-            description: "Eksport dziennika (lub wyfiltrowanego zakresu) w standardzie ADIF 3.1.7.",
+            description: "Eksport dziennika (lub wyfiltrowanego zakresu) w standardzie ADIF 3.1.7. Strona: limit i offset, także z filtrem.",
         },
         EndpointDoc {
             method: "POST",
@@ -1596,30 +1597,27 @@ async fn export_adif_handler(
     validate_page_bounds(&query)?;
     let mut filter = build_advanced_filter(&query)?;
     let qsos = db_read(&state, move |db| {
-        let has_filter = has_advanced_filter(&query);
-        let mut qsos = if has_filter {
-            if filter.journal_id.is_none() {
-                let active = db
-                    .get_active_journal()
-                    .map_or_else(|_| "DEFAULT".to_string(), |j| j.id);
-                filter.journal_id = Some(active);
-            }
-            // `10B.1h` (`F-MED-18`): eksport z polami `qso_extra`, jak bez filtra.
+        let journal = filter.journal_id.take().unwrap_or_else(|| {
+            db.get_active_journal()
+                .map_or_else(|_| "DEFAULT".to_string(), |j| j.id)
+        });
+        // Każda droga zwraca pola `qso_extra` (`F-MED-18`, `R3-LOW-02`), a `offset` działa z
+        // filtrem, bez niego i bez `limit`.
+        let offset = query.offset.unwrap_or(0);
+        let page = query.limit.is_some() || offset > 0;
+        let mut qsos = if has_advanced_filter(&query) {
+            filter.journal_id = Some(journal);
             let mut list = db.search_qsos_for_export(&filter)?;
-            if let Some(lim) = query.limit {
-                list.truncate(lim);
-            }
+            list.drain(..offset.min(list.len()));
+            list.truncate(query.limit.unwrap_or(usize::MAX));
             list
-        } else if let Some(lim) = query.limit {
-            let active = db
-                .get_active_journal()
-                .map_or_else(|_| "DEFAULT".to_string(), |j| j.id);
-            db.get_qsos_paginated_for_journal(&active, lim, query.offset.unwrap_or(0))?
+        } else if page {
+            let limit = query.limit.unwrap_or(i64::MAX as usize);
+            let mut list = db.get_qsos_paginated_for_journal(&journal, limit, offset)?;
+            db.attach_extras(&mut list)?;
+            list
         } else {
-            let active = db
-                .get_active_journal()
-                .map_or_else(|_| "DEFAULT".to_string(), |j| j.id);
-            db.get_all_qsos_for_journal_with_extras(&active)?
+            db.get_all_qsos_for_journal_with_extras(&journal)?
         };
         let mut calls = JournalCalls::default();
         for qso in &mut qsos {
@@ -5260,6 +5258,130 @@ mod tests {
                 text.contains("<STATION_CALLSIGN:6>SP6INA"),
                 "{query}: {text}"
             );
+        }
+    }
+
+    async fn v160_export(app: &Router, query: &str) -> Vec<QsoRecord> {
+        let req = Request::builder()
+            .uri(format!("/api/v1/adif/export{query}"))
+            .header("x-api-key", "secret-key-123")
+            .body(Body::empty())
+            .unwrap();
+        let resp = call_router(app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{query}");
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await;
+        let text = String::from_utf8(body.unwrap().to_vec()).unwrap();
+        adif::parse_adif(&text)
+    }
+
+    /// `R3-LOW-02`: każda strona eksportu ma pola dodatkowe, a `offset` działa z filtrem, bez
+    /// filtra i bez `limit`. Strona bez filtra idzie jak dotąd od najnowszego QSO.
+    #[tokio::test]
+    async fn v160_5b_every_export_page_keeps_extra_fields_and_the_offset() {
+        let state = test_api_state();
+        let write = state.db.write(|db| {
+            for n in 0..7 {
+                let band = if n == 3 { "40m" } else { "20m" };
+                let mut qso = QsoRecord::new(format!("DL{n}ABC"), band, "CW");
+                qso.journal_id = Some("DEFAULT".to_string());
+                (qso.qso_date, qso.time_on) = ("20261018".into(), format!("1{n}0000"));
+                qso.extra_fields = vec![("MY_CUSTOM".to_string(), format!("nr {n}"))];
+                db.insert_qso(&qso)?;
+            }
+            Ok(())
+        });
+        write.await.unwrap();
+        let app = build_api_router(state);
+        for filter in ["", "band=20m&"] {
+            let mut all = v160_export(&app, &format!("?{filter}")).await;
+            assert_eq!(all.len(), if filter.is_empty() { 7 } else { 6 });
+            assert!(all.iter().all(|qso| {
+                let extra = qso
+                    .extra_fields
+                    .iter()
+                    .find(|(name, _)| name == "MY_CUSTOM");
+                extra.is_some_and(|(_, value)| value[3..] == qso.callsign[2..3])
+            }));
+            if filter.is_empty() {
+                assert_eq!(v160_export(&app, "?offset=0").await, all);
+                all.reverse();
+            }
+            for (page, range) in [
+                ("limit=2", 0..2),
+                ("limit=2&offset=2", 2..4),
+                ("offset=5", 5..all.len()),
+                ("limit=50&offset=1", 1..all.len()),
+                ("limit=2&offset=50", 0..0),
+            ] {
+                let got = v160_export(&app, &format!("?{filter}{page}")).await;
+                assert_eq!(got, all[range], "{filter}{page}");
+            }
+        }
+    }
+
+    /// `F-LOW-08`: schemat `Bearer` bez rozróżniania wielkości liter, w bramce i w `/status`.
+    #[tokio::test]
+    async fn v160_5b_the_bearer_scheme_ignores_case() {
+        let app = build_api_router(test_api_state());
+        for (auth, ok) in [
+            ("Bearer secret-key-123", true),
+            ("BEARER secret-key-123", true),
+            ("bEaReR  secret-key-123", true),
+            ("Basic secret-key-123", false),
+            ("Bearersecret-key-123", false),
+            ("Bearer secret-key-12", false),
+            ("Bearer secret-key-1234", false),
+            ("Bearer SECRET-KEY-123", false),
+            ("Bearer ", false),
+        ] {
+            let ask = |path: &str| {
+                Request::builder()
+                    .uri(path)
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap()
+            };
+            let resp = call_router(&app, ask("/api/v1/qsos")).await;
+            assert_eq!(resp.status() == StatusCode::OK, ok, "{auth}");
+            let resp = call_router(&app, ask("/api/v1/status")).await;
+            let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await;
+            let status: serde_json::Value = serde_json::from_slice(&body.unwrap()).unwrap();
+            assert_eq!(status["callsign"] != "", ok, "{auth}: {status}");
+        }
+    }
+
+    /// `F-LOW-08`: z kilku nagłówków `Origin` każdy musi być dozwolony.
+    #[tokio::test]
+    async fn v160_5b_every_origin_header_must_be_allowed() {
+        let app = build_api_router(test_api_state());
+        let (local, other) = ("http://localhost:3000", "http://example.com");
+        for (origins, allowed) in [
+            (vec![local], true),
+            (vec![local, "http://127.0.0.1:8080"], true),
+            (vec![local, other], false),
+            (vec![other, local], false),
+            (vec![local, "null"], false),
+            (vec![], false),
+        ] {
+            for method in ["GET", "OPTIONS"] {
+                let mut req = Request::builder()
+                    .method(method)
+                    .uri("/api/v1/status")
+                    .body(Body::empty())
+                    .unwrap();
+                for origin in &origins {
+                    let value = HeaderValue::from_static(origin);
+                    req.headers_mut().append(header::ORIGIN, value);
+                }
+                let resp = call_router(&app, req).await;
+                let sent = resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN);
+                let expected = allowed.then(|| origins[0]);
+                assert_eq!(
+                    sent.map(|v| v.to_str().unwrap()),
+                    expected,
+                    "{method} {origins:?}"
+                );
+            }
         }
     }
 }

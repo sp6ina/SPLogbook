@@ -80,6 +80,17 @@ impl WolClient {
         packet
     }
 
+    /// Adres i port w zapisie, który przyjmuje [`Self::send_wol`]; adres IPv6 dostaje nawiasy.
+    #[must_use]
+    pub fn target(address: &str, port: u16) -> String {
+        let address = address.trim();
+        if address.contains(':') && !address.starts_with('[') {
+            format!("[{address}]:{port}")
+        } else {
+            format!("{address}:{port}")
+        }
+    }
+
     /// Wysyła pakiet Wake-on-LAN na wskazany adres rozgłoszeniowy (np. "255.255.255.255:9")
     pub fn send_wol(mac_str: &str, target_broadcast: Option<&str>) -> Result<(), WolError> {
         let mac = Self::parse_mac(mac_str)?;
@@ -93,11 +104,18 @@ impl WolClient {
                     detail: format!("{e}"),
                 })?;
 
-        let socket =
-            UdpSocket::bind("0.0.0.0:0").map_err(|e| WolError::SocketBind(e.to_string()))?;
-        socket
-            .set_broadcast(true)
-            .map_err(|e| WolError::SetBroadcast(e.to_string()))?;
+        let local = if dest_addr.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let socket = UdpSocket::bind(local).map_err(|e| WolError::SocketBind(e.to_string()))?;
+        // IPv6 nie ma rozgłaszania: pakiet idzie do komputera albo do grupy, np. `ff02::1`.
+        if dest_addr.is_ipv4() {
+            socket
+                .set_broadcast(true)
+                .map_err(|e| WolError::SetBroadcast(e.to_string()))?;
+        }
 
         socket
             .send_to(&packet, dest_addr)
@@ -110,6 +128,38 @@ impl WolClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `F-LOW-12`: pakiet wychodzi na adres IPv4 i IPv6 wpisany w oknie.
+    #[test]
+    fn v160_5b_the_packet_reaches_ipv4_and_ipv6() {
+        let mut checked = 0;
+        for address in ["127.0.0.1", "::1", " [::1] "] {
+            let bare = address.trim().trim_matches(['[', ']']);
+            let Ok(receiver) = UdpSocket::bind((bare, 0)) else {
+                assert!(bare.contains(':'), "IPv4 loopback must exist");
+                continue;
+            };
+            receiver
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let port = receiver.local_addr().unwrap().port();
+            let target = WolClient::target(address, port);
+            WolClient::send_wol("00:11:22:33:44:55", Some(&target)).expect(address);
+            let mut buffer = [0u8; 200];
+            let (size, _) = receiver.recv_from(&mut buffer).unwrap();
+            let mac = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
+            assert_eq!(buffer[..size], WolClient::build_magic_packet(&mac));
+            checked += 1;
+        }
+        assert!(checked > 0);
+        assert_eq!(WolClient::target("ff02::1%3", 9), "[ff02::1%3]:9");
+        assert_eq!(WolClient::target("192.168.1.255", 9), "192.168.1.255:9");
+        let refused = WolClient::send_wol("00:11:22:33:44:55", Some("nie-adres:9"));
+        assert!(matches!(
+            refused,
+            Err(WolError::InvalidBroadcastAddress { .. })
+        ));
+    }
 
     #[test]
     fn test_wol_magic_packet() {

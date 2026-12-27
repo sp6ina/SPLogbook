@@ -51,6 +51,138 @@ impl UpdateLockRecord {
     }
 }
 
+/// Plik, którego blokada systemowa dopuszcza jedno odzyskiwanie naraz.
+const RECOVERY_FILENAME: &str = ".update.lock.recovery";
+
+/// Tworzy plik blokady tylko wtedy, gdy go nie ma (`O_EXCL` / `CREATE_NEW`).
+fn create_lock_file(lock_path: &Path) -> std::io::Result<fs::File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(lock_path)
+}
+
+fn cannot_create(lock_path: &Path, e: &std::io::Error) -> UpdaterError {
+    UpdaterError::Io(format!(
+        "Nie można utworzyć pliku blokady {}: {e}",
+        lock_path.display()
+    ))
+}
+
+fn busy(lock_path: &Path) -> UpdaterError {
+    UpdaterError::LockContended(format!(
+        "Plik blokady {} jest zablokowany przez inny proces",
+        lock_path.display()
+    ))
+}
+
+fn contended(owner: &UpdateLockRecord) -> UpdaterError {
+    UpdaterError::LockContended(format!(
+        "Inna aktualizacja jest aktywna (PID {}, próba {}, rozpoczęta {})",
+        owner.pid, owner.attempt_id, owner.creation_time
+    ))
+}
+
+fn is_abandoned(owner: &UpdateLockRecord) -> bool {
+    let age = Timestamp::now().as_second() - owner.creation_time.as_second();
+    age > STALE_LOCK_AGE_SECS
+}
+
+fn parse_owner(bytes: &[u8]) -> Option<UpdateLockRecord> {
+    serde_json::from_slice(bytes).ok()
+}
+
+/// Rekord z istniejącego pliku blokady. Inna próba może właśnie go zapisywać, stąd kilka
+/// odczytów.
+fn read_owner(lock_path: &Path) -> Result<UpdateLockRecord, UpdaterError> {
+    const READS: u32 = 6;
+    let mut bytes = None;
+    for read in 1..=READS {
+        bytes = fs::read(lock_path).ok();
+        if let Some(owner) = bytes.as_deref().and_then(parse_owner) {
+            return Ok(owner);
+        }
+        if read < READS {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    match bytes {
+        Some(bytes) if !bytes.is_empty() => Err(UpdaterError::LockCorrupt(format!(
+            "Plik blokady {} istnieje, lecz zawiera uszkodzone dane",
+            lock_path.display()
+        ))),
+        _ => Err(busy(lock_path)),
+    }
+}
+
+/// Usuwa porzuconą blokadę `seen` (`F-LOW-09`). `Ok(false)`: w międzyczasie odzyskał ją ktoś
+/// inny, a jego świeża blokada zostaje nietknięta.
+///
+/// Dwie niezależne ochrony: odzyskuje tylko jeden proces naraz, a plik jest najpierw
+/// przenoszony pod własną nazwę i kasowany dopiero wtedy, gdy to nadal ta sama próba.
+fn remove_abandoned(
+    installation_root: &Path,
+    lock_path: &Path,
+    seen: &UpdateLockRecord,
+) -> Result<bool, UpdaterError> {
+    let io = |e: std::io::Error| {
+        UpdaterError::Io(format!(
+            "Nie można odzyskać pliku blokady {}: {e}",
+            lock_path.display()
+        ))
+    };
+    let recovery_path = installation_root.join(RECOVERY_FILENAME);
+    let recovery = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&recovery_path)
+        .map_err(io)?;
+    if recovery.try_lock().is_err() {
+        return Ok(false);
+    }
+    let removed = take_and_remove(lock_path, seen);
+    // Nazwa znika przed zwolnieniem blokady; gdy system na to nie pozwala, pusty plik zostaje.
+    let _ = fs::remove_file(&recovery_path);
+    drop(recovery);
+    removed.map_err(io)
+}
+
+fn take_and_remove(lock_path: &Path, seen: &UpdateLockRecord) -> std::io::Result<bool> {
+    let still_there = |path: &Path| -> std::io::Result<bool> {
+        Ok(parse_owner(&fs::read(path)?).is_some_and(|now| now.attempt_id == seen.attempt_id))
+    };
+    match still_there(lock_path) {
+        Ok(true) => {}
+        Ok(false) => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(e),
+    }
+    let taken = lock_path.with_extension(format!("lock.{}", UpdateAttemptId::generate()));
+    match fs::rename(lock_path, &taken) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(e),
+    }
+    if still_there(&taken)? {
+        log::warn!(
+            "Odzyskiwanie porzuconej blokady aktualizacji (PID {}, rozpoczęta {})",
+            seen.pid,
+            seen.creation_time
+        );
+        fs::remove_file(&taken)?;
+        return Ok(true);
+    }
+    // To już cudza, świeża blokada: wraca na miejsce, o ile nikt nie założył następnej.
+    if fs::hard_link(&taken, lock_path).is_ok() || lock_path.exists() {
+        fs::remove_file(&taken)?;
+    } else {
+        // System plików bez twardych dowiązań.
+        fs::rename(&taken, lock_path)?;
+    }
+    Ok(false)
+}
+
 /// Strażnik nabytej blokady aktualizatora.
 ///
 /// Gwarantuje zwolnienie blokady przy normalnym zakończeniu lub dropie,
@@ -81,76 +213,25 @@ impl UpdateLockGuard {
             UpdaterError::LockCorrupt(format!("Błąd serializacji UpdateLockRecord: {e}"))
         })?;
 
-        // Atomowa próba utworzenia nowego pliku
-        let mut file = match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(f) => f,
+        let mut file = match create_lock_file(&lock_path) {
+            Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                // Plik blokady istnieje — inna próba może właśnie zapisywać rekord
-                for _ in 0..5 {
-                    if let Some(existing_record) = fs::read(&lock_path)
-                        .ok()
-                        .filter(|b| !b.is_empty())
-                        .and_then(|b| serde_json::from_slice::<UpdateLockRecord>(&b).ok())
-                    {
-                        let age_secs = jiff::Timestamp::now().as_second()
-                            - existing_record.creation_time.as_second();
-                        if age_secs > STALE_LOCK_AGE_SECS {
-                            log::warn!(
-                                "Odzyskiwanie porzuconej blokady aktualizacji (PID {}, wiek {} s)",
-                                existing_record.pid,
-                                age_secs
-                            );
-                            if fs::remove_file(&lock_path).is_ok() {
-                                return Self::acquire(installation_root, attempt_id);
-                            }
-                        }
-                        return Err(UpdaterError::LockContended(format!(
-                            "Inna aktualizacja jest aktywna (PID {}, próba {}, rozpoczęta {})",
-                            existing_record.pid,
-                            existing_record.attempt_id,
-                            existing_record.creation_time
-                        )));
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
+                let owner = read_owner(&lock_path)?;
+                // Jedna próba odzyskania: przegrana oznacza, że blokadę ma już ktoś inny.
+                if !is_abandoned(&owner)
+                    || !remove_abandoned(installation_root, &lock_path, &owner)?
+                {
+                    return Err(contended(&owner));
                 }
-
-                if let Ok(existing_bytes) = fs::read(&lock_path) {
-                    if existing_bytes.is_empty() {
-                        return Err(UpdaterError::LockContended(format!(
-                            "Plik blokady {} jest zablokowany przez inny proces",
-                            lock_path.display()
-                        )));
+                create_lock_file(&lock_path).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        busy(&lock_path)
+                    } else {
+                        cannot_create(&lock_path, &e)
                     }
-                    if let Ok(existing_record) =
-                        serde_json::from_slice::<UpdateLockRecord>(&existing_bytes)
-                    {
-                        return Err(UpdaterError::LockContended(format!(
-                            "Inna aktualizacja jest aktywna (PID {}, próba {}, rozpoczęta {})",
-                            existing_record.pid,
-                            existing_record.attempt_id,
-                            existing_record.creation_time
-                        )));
-                    }
-                    return Err(UpdaterError::LockCorrupt(format!(
-                        "Plik blokady {} istnieje, lecz zawiera uszkodzone dane",
-                        lock_path.display()
-                    )));
-                }
-                return Err(UpdaterError::LockContended(format!(
-                    "Plik blokady {} jest zablokowany przez inny proces",
-                    lock_path.display()
-                )));
+                })?
             }
-            Err(e) => {
-                return Err(UpdaterError::Io(format!(
-                    "Nie można utworzyć pliku blokady {}: {e}",
-                    lock_path.display()
-                )));
-            }
+            Err(e) => return Err(cannot_create(&lock_path, &e)),
         };
 
         if let Err(e) = file.write_all(&record_bytes) {
@@ -354,6 +435,84 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
+
+    fn abandoned_lock(root: &Path) -> UpdateLockRecord {
+        let mut record = UpdateLockRecord::new(UpdateAttemptId::generate(), "test".into());
+        record.creation_time =
+            Timestamp::from_second(Timestamp::now().as_second() - STALE_LOCK_AGE_SECS - 60)
+                .unwrap();
+        let bytes = serde_json::to_vec_pretty(&record).unwrap();
+        fs::write(root.join(UPDATE_LOCK_FILENAME), bytes).unwrap();
+        record
+    }
+
+    fn owner_of(root: &Path) -> UpdateAttemptId {
+        read_owner(&root.join(UPDATE_LOCK_FILENAME))
+            .unwrap()
+            .attempt_id
+    }
+
+    /// `F-LOW-09`: porzuconą blokadę odzyskuje dokładnie jedna z równoległych prób.
+    #[test]
+    fn v160_5b_only_one_attempt_recovers_an_abandoned_lock() {
+        for round in 0..200 {
+            let temp = tempfile::tempdir().unwrap();
+            abandoned_lock(temp.path());
+            let gate = Arc::new(std::sync::Barrier::new(6));
+            let attempts: Vec<_> = (0..6)
+                .map(|_| {
+                    let (root, gate) = (temp.path().to_path_buf(), Arc::clone(&gate));
+                    thread::spawn(move || {
+                        gate.wait();
+                        UpdateLockGuard::acquire(&root, UpdateAttemptId::generate())
+                    })
+                })
+                .collect();
+            let results: Vec<_> = attempts.into_iter().map(|t| t.join().unwrap()).collect();
+            let winners: Vec<_> = results.iter().flatten().collect();
+            assert!(
+                winners.len() <= 1,
+                "round {round}: {} winners",
+                winners.len()
+            );
+            assert!(
+                results
+                    .iter()
+                    .all(|result| matches!(result, Ok(_) | Err(UpdaterError::LockContended(_))))
+            );
+            if let Some(winner) = winners.first() {
+                assert_eq!(owner_of(temp.path()), winner.attempt_id(), "round {round}");
+            }
+            drop(results);
+            let left: Vec<_> = fs::read_dir(temp.path()).unwrap().flatten().collect();
+            assert!(left.len() <= 1, "round {round}: {left:?}");
+        }
+    }
+
+    /// `F-LOW-09`: blokada założona po naszym odczycie przez kogoś innego zostaje.
+    #[test]
+    fn v160_5b_recovery_never_removes_a_fresh_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let lock_path = root.join(UPDATE_LOCK_FILENAME);
+        let seen = abandoned_lock(root);
+        fs::remove_file(&lock_path).unwrap();
+        let fresh = UpdateLockGuard::acquire(root, UpdateAttemptId::generate()).unwrap();
+        assert!(!remove_abandoned(root, &lock_path, &seen).unwrap());
+        assert!(!take_and_remove(&lock_path, &seen).unwrap());
+        assert_eq!(owner_of(root), fresh.attempt_id());
+        drop(fresh);
+
+        // Ktoś już odzyskuje: druga próba niczego nie usuwa.
+        let seen = abandoned_lock(root);
+        let busy = fs::File::create(root.join(RECOVERY_FILENAME)).unwrap();
+        busy.lock().unwrap();
+        let refused = UpdateLockGuard::acquire(root, UpdateAttemptId::generate());
+        assert!(matches!(refused, Err(UpdaterError::LockContended(_))));
+        assert_eq!(owner_of(root), seen.attempt_id);
+        drop(busy);
+        UpdateLockGuard::acquire(root, UpdateAttemptId::generate()).unwrap();
+    }
 
     #[test]
     fn first_update_attempt_acquires_lock() {

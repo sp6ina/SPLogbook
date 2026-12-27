@@ -1537,6 +1537,8 @@
   "qsl.mode_label": "Betriebsart:",
   "qsl.date_from": "Datum von:",
   "qsl.date_to": "bis:",
+  "qsl.date_invalid": "„{date}“ ist kein vollständiges Datum. Schreiben Sie JJJJ-MM-TT oder JJJJMMTT.",
+  "qsl.working": "Bitte warten …",
   "qsl.limit_label": "Kartenlimit:",
   "qsl.default_limit_hint": "(0 = Standard 48)",
   "qsl.margin_left": "Linker Rand (mm):",

@@ -12,6 +12,26 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+/// Ile sesja czeka na wyjście `Bye` przy zamykaniu.
+pub const BYE_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
+/// Po tym czasie `stop()` przerywa zadania, które nie skończyły się same.
+pub(super) const STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Daje zadaniom czas na wysłanie `Bye`, potem je przerywa. Poza środowiskiem Tokio (program
+/// już się zamyka) przerywa od razu.
+pub(super) fn finish_or_abort(tasks: Vec<tokio::task::AbortHandle>) {
+    let abort = move || tasks.iter().for_each(tokio::task::AbortHandle::abort);
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => {
+            runtime.spawn(async move {
+                tokio::time::sleep(STOP_LIMIT).await;
+                abort();
+            });
+        }
+        Err(_) => abort(),
+    }
+}
+
 pub const QUEUE_CAPACITY: usize = 256;
 
 /// Wątkowo-bezpieczny uchwyt do wysyłania wiadomości przez pętlę writera sesji.
@@ -106,11 +126,20 @@ impl SyncSession {
         Message::from_json(&plaintext)
     }
 
-    /// Bezpiecznie zamyka sesję, wysyłając Message::Bye i zatrzymując zadanie zapisu.
+    /// Zamyka sesję: wysyła `Message::Bye` i czeka, aż wyjdzie na gniazdo, najwyżej
+    /// [`BYE_LIMIT`]. Także zapchana kolejka albo druga strona, która nie czyta, nie zatrzymuje
+    /// zamykania na dłużej (`v1.6.0` 5B, I).
     pub async fn shutdown(&mut self) {
-        let _ = self.sender.send(Message::Bye).await;
-        if let Some(handle) = self.writer_handle.take() {
-            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), handle).await;
+        let Some(mut writer) = self.writer_handle.take() else {
+            return;
+        };
+        let sender = self.sender.clone();
+        let goodbye = async {
+            let _ = sender.send(Message::Bye).await;
+            let _ = (&mut writer).await;
+        };
+        if tokio::time::timeout(BYE_LIMIT, goodbye).await.is_err() {
+            writer.abort();
         }
     }
 }

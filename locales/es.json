@@ -1537,6 +1537,8 @@
   "qsl.mode_label": "Modo:",
   "qsl.date_from": "Fecha desde:",
   "qsl.date_to": "hasta:",
+  "qsl.date_invalid": "«{date}» no es una fecha completa. Escriba AAAA-MM-DD o AAAAMMDD.",
+  "qsl.working": "Espere…",
   "qsl.limit_label": "Límite:",
   "qsl.default_limit_hint": "(0 = 48 por defecto)",
   "qsl.margin_left": "Margen izquierdo (mm):",

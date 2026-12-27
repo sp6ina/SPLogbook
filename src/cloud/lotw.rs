@@ -2,7 +2,6 @@
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::core::confirm_sync::RemoteConfirmation;
 use crate::core::database::confirm_match::{DETAIL_FIELDS, field_text};
@@ -45,54 +44,6 @@ pub fn detect_tqsl_path() -> Option<PathBuf> {
     }
 
     None
-}
-
-/// Eksportuje i podpisuje plik ADIF za pomocą TQSL, a następnie przesyła do LoTW
-pub fn export_and_sign_tqsl(
-    tqsl_path: impl AsRef<Path>,
-    station_location: &str,
-    adif_content: &str,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let temp_dir = std::env::temp_dir();
-    let adif_path = temp_dir.join(format!("splogbook_lotw_{}.adi", uuid::Uuid::new_v4()));
-    std::fs::write(&adif_path, adif_content)?;
-
-    // Argumenty TQSL:
-    // -d: nie pytaj o hasło jeśli jest zapisane w TQSL
-    // -u: automatycznie prześlij podpisany plik do ARRL LoTW przez Internet
-    // -a all: podpisz wszystkie łączności z pliku
-    // -x: zamknij program po zakończeniu operacji
-    // -l <Location>: nazwa lokalizacji stacji zdefiniowana w TQSL
-    let output = Command::new(tqsl_path.as_ref())
-        .arg("-d")
-        .arg("-u")
-        .arg("-a")
-        .arg("all")
-        .arg("-x")
-        .arg("-l")
-        .arg(station_location)
-        .arg(&adif_path)
-        .output();
-
-    let _ = std::fs::remove_file(&adif_path);
-    let output = output?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-
-    if output.status.success() {
-        Ok(format!("TQSL sukces: {stdout}\n{stderr}")
-            .trim()
-            .to_string())
-    } else {
-        Err(format!(
-            "Błąd wykonania TQSL (kod {}): {}\n{}",
-            output.status.code().unwrap_or(-1),
-            stdout,
-            stderr
-        )
-        .into())
-    }
 }
 
 /// Limit czasu jednego wywołania TQSL (podpisanie + wysyłka paczki).
@@ -336,6 +287,19 @@ pub async fn send(
     }
 }
 
+/// Zapisuje dziennik dla TQSL w pliku, który przeczyta tylko ten użytkownik: katalog
+/// tymczasowy jest wspólny (`F-LOW-12`). Na Windows katalog tymczasowy należy do konta.
+async fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(path).await?;
+    file.write_all(text.as_bytes()).await?;
+    file.flush().await
+}
+
 /// Asynchronicznie podpisuje i wysyła jeden pakiet ADIF przez TQSL.
 ///
 /// Parametry wywołania TQSL są zgodne z oficjalnym kontraktem CLI:
@@ -356,9 +320,10 @@ pub async fn run_tqsl_async(
 
     let temp_dir = std::env::temp_dir();
     let adif_path = temp_dir.join(format!("splogbook_lotw_{}.adi", uuid::Uuid::new_v4()));
-    tokio::fs::write(&adif_path, adif_content)
-        .await
-        .map_err(|e| TqslSpawnError::Io(e.to_string()))?;
+    if let Err(e) = write_private(&adif_path, adif_content).await {
+        let _ = tokio::fs::remove_file(&adif_path).await;
+        return Err(TqslSpawnError::Io(e.to_string()));
+    }
 
     let mut command = tokio::process::Command::new(tqsl_path.as_ref());
     command
@@ -1169,6 +1134,31 @@ mod tqsl_contract_tests {
             stderr_excerpt: stderr.to_string(),
             stdout_excerpt: String::new(),
         }
+    }
+
+    /// `F-LOW-12`: plik z dziennikiem dla TQSL czyta tylko właściciel; po wysyłce znika.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn v160_5b_the_tqsl_file_is_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (tqsl, seen) = (dir.path().join("tqsl"), dir.path().join("seen"));
+        let script = format!(
+            "#!/bin/sh\nfor last; do :; done\nls -l \"$last\" > '{0}'\ncat \"$last\" >> '{0}'\n",
+            seen.display()
+        );
+        std::fs::write(&tqsl, script).unwrap();
+        std::fs::set_permissions(&tqsl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run = run_tqsl_async(&tqsl, "Home", "<CALL:5>W1ABC<EOR>").await;
+        assert_eq!(run.unwrap().exit_code, Some(0));
+        let seen = std::fs::read_to_string(seen).unwrap();
+        assert!(seen.starts_with("-rw-------"), "{seen}");
+        assert!(seen.ends_with("<CALL:5>W1ABC<EOR>"), "{seen}");
+        let path = seen
+            .split_whitespace()
+            .map(Path::new)
+            .find(|path| path.extension().is_some_and(|kind| kind == "adi"));
+        assert!(!path.unwrap().exists());
     }
 
     #[test]

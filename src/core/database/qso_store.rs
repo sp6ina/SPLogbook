@@ -572,8 +572,36 @@ impl LogDatabase {
     /// Używane do idempotentnego importu ADIF: ponowny import identycznego pliku nie tworzy
     /// duplikatów, bo rekordy o tej samej tożsamości są pomijane.
     pub fn existing_identities(&self, journal_id: &str) -> Result<HashSet<QsoIdentity>> {
+        let mut all = HashSet::new();
+        self.for_each_identity(journal_id, |_, identity| {
+            all.insert(identity);
+        })?;
+        Ok(all)
+    }
+
+    /// Pełne rekordy o wskazanych tożsamościach, razem z polami `qso_extra` (`v1.6.0` 5B, I).
+    /// Dziennik jest czytany po samych kolumnach tożsamości, a cały rekord tylko dla trafień.
+    pub fn qsos_by_identities(
+        &self,
+        journal_id: &str,
+        wanted: &HashSet<QsoIdentity>,
+    ) -> Result<Vec<QsoRecord>> {
+        let mut ids = Vec::new();
+        self.for_each_identity(journal_id, |id, identity| {
+            if wanted.contains(&identity) {
+                ids.push(id);
+            }
+        })?;
+        self.qsos_with_extras_by_ids(journal_id, &ids)
+    }
+
+    fn for_each_identity(
+        &self,
+        journal_id: &str,
+        mut visit: impl FnMut(i64, QsoIdentity),
+    ) -> Result<()> {
         let mut stmt = self.conn.prepare(
-            "SELECT callsign, band, mode, submode, qso_date, time_on, freq \
+            "SELECT callsign, band, mode, submode, qso_date, time_on, freq, id \
              FROM qso_records WHERE journal_id = ?1",
         )?;
 
@@ -585,8 +613,7 @@ impl LogDatabase {
             let qso_date: String = row.get(4)?;
             let time_on: String = row.get(5)?;
             let freq: Option<f64> = row.get(6)?;
-
-            Ok(QsoIdentity::from_detailed_fields(
+            let identity = QsoIdentity::from_detailed_fields(
                 &callsign,
                 &band,
                 freq,
@@ -594,10 +621,14 @@ impl LogDatabase {
                 submode.as_deref(),
                 &qso_date,
                 &time_on,
-            ))
+            );
+            Ok((row.get::<_, i64>(7)?, identity))
         })?;
-
-        rows.collect()
+        for row in rows {
+            let (id, identity) = row?;
+            visit(id, identity);
+        }
+        Ok(())
     }
 
     /// Sprawdza, czy w danym dzienniku istnieje już rekord o podanej tożsamości `QsoIdentity`.

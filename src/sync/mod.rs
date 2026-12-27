@@ -40,8 +40,11 @@ pub use host::{
 pub use peer::{INITIAL_BACKOFF, MAX_BACKOFF, ReconnectBackoff, SyncPeer};
 pub use protocol::{ClientHello, MAGIC, Message, PROTOCOL_VERSION, Reject, ServerHello};
 pub use service::{SyncConfig, SyncEvent, SyncRole, SyncService, SyncState, SyncStatus};
-pub use session::{QUEUE_CAPACITY, SessionSender, SyncSession};
+pub use session::{BYE_LIMIT, QUEUE_CAPACITY, SessionSender, SyncSession};
 pub use store::{MemorySyncStore, SyncStore};
+
+#[cfg(test)]
+mod v160_tests;
 
 #[cfg(test)]
 mod tests {

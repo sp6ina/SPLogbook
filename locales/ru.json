@@ -1537,6 +1537,8 @@
   "qsl.mode_label": "Модуляция:",
   "qsl.date_from": "Дата с:",
   "qsl.date_to": "по:",
+  "qsl.date_invalid": "«{date}» — неполная дата. Введите ГГГГ-ММ-ДД или ГГГГММДД.",
+  "qsl.working": "Подождите…",
   "qsl.limit_label": "Лимит:",
   "qsl.default_limit_hint": "(0 = по умолчанию 48)",
   "qsl.margin_left": "Левое поле (мм):",

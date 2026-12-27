@@ -106,7 +106,9 @@ impl DbFingerprint {
 #[derive(Debug)]
 pub struct SessionMarker {
     path: PathBuf,
-    file: fs::File,
+    key: PathBuf,
+    /// `None` dopiero w trakcie zwalniania.
+    file: Option<fs::File>,
 }
 
 /// Wynik zakładania znacznika sesji.
@@ -127,20 +129,39 @@ impl SessionMarker {
         db_path.with_extension("session")
     }
 
-    /// PID innej żywej instancji trzymającej znacznik sesji, jeśli istnieje.
+    /// Inna żywa instancja, która ma otwarty ten dziennik.
     ///
-    /// Sprawdzenie jest niezależne od uchwytu blokady bieżącego procesu: czyta PID
-    /// zapisany w znaczniku i pyta system, czy proces nadal działa.
-    pub fn other_instance_pid(db_path: &Path) -> Option<u32> {
-        let content = fs::read_to_string(Self::path_for(db_path)).ok()?;
-        let pid: u32 = content.trim().parse().ok()?;
-        if pid == std::process::id() {
+    /// Najpierw PID ze znacznika i pytanie do systemu, czy proces działa. Windows odmawia
+    /// jednak odczytu pliku pod blokadą (kod 33), więc sam nieudany odczyt niczego nie dowodzi:
+    /// wtedy, i gdy PID nie wskazuje żywego procesu, rozstrzyga sama blokada (`R3-MED-07`).
+    /// Blokada bieżącego procesu też odmawia odczytu, dlatego własne znaczniki są znane z
+    /// [`held_here`], a nie z pliku.
+    pub fn other_instance(db_path: &Path) -> Option<OtherInstance> {
+        let path = Self::path_for(db_path);
+        if held_here().contains(&marker_key(&path)) {
             return None;
         }
-        match crate::core::process::process_state(pid) {
-            Ok(crate::core::process::ProcessState::Running { .. }) => Some(pid),
-            _ => None,
+        let content = fs::read_to_string(&path);
+        if let Some(pid) = content
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok())
+        {
+            if pid == std::process::id() {
+                return None;
+            }
+            if let Ok(crate::core::process::ProcessState::Running { .. }) =
+                crate::core::process::process_state(pid)
+            {
+                return Some(OtherInstance { pid: Some(pid) });
+            }
         }
+        let file = fs::File::open(&path).ok()?;
+        // Blokada współdzielona: dwie takie próby naraz sobie nie przeszkadzają.
+        matches!(
+            file.try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        )
+        .then_some(OtherInstance { pid: None })
     }
 
     /// Zakłada znacznik pod blokadą wyłączną. Plik nie jest obcinany przed zdobyciem blokady,
@@ -160,8 +181,14 @@ impl SessionMarker {
         file.set_len(0)?;
         file.write_all(std::process::id().to_string().as_bytes())?;
         file.flush()?;
+        let key = marker_key(&path);
+        held_here().insert(key.clone());
         Ok(SessionStart::Acquired {
-            marker: Self { path, file },
+            marker: Self {
+                path,
+                key,
+                file: Some(file),
+            },
             previous_left_open,
         })
     }
@@ -169,8 +196,52 @@ impl SessionMarker {
     /// Usuwa znacznik przy poprawnym zamknięciu programu. Plik jest opróżniany i usuwany,
     /// zanim blokada zniknie, więc instancja startująca w tej chwili nie uzna tego zamknięcia
     /// za awarię.
-    pub fn release(self) -> std::io::Result<()> {
-        crate::core::crash_report::release_session_marker(self.file, &self.path)
+    pub fn release(mut self) -> std::io::Result<()> {
+        match self.file.take() {
+            Some(file) => crate::core::crash_report::release_session_marker(file, &self.path),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for SessionMarker {
+    fn drop(&mut self) {
+        // Uchwyt zamyka się razem ze znacznikiem, więc blokada też już nie jest nasza.
+        held_here().remove(&self.key);
+    }
+}
+
+/// Ta sama ścieżka niezależnie od zapisu (względna, przez dowiązanie). Rozwiązywany jest
+/// katalog, bo sam znacznik znika przy zwolnieniu.
+fn marker_key(path: &Path) -> PathBuf {
+    let dir = path.parent().and_then(|dir| dir.canonicalize().ok());
+    match (dir, path.file_name()) {
+        (Some(dir), Some(name)) => dir.join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// Znaczniki, które trzyma ten proces.
+fn held_here() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<PathBuf>> {
+    static HELD: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    HELD.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Inna działająca instancja programu z tym samym dziennikiem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OtherInstance {
+    /// `None`: blokada jest zajęta, ale numeru procesu nie da się odczytać.
+    pub pid: Option<u32>,
+}
+
+impl std::fmt::Display for OtherInstance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.pid {
+            Some(pid) => write!(f, "PID {pid}"),
+            None => f.write_str("PID unknown"),
+        }
     }
 }
 
@@ -644,9 +715,9 @@ impl BackupManager {
         }
         // Restore odmawia, gdy dziennik jest otwarty w innej działającej instancji,
         // niezależnie od blokady pojedynczej instancji w main.rs.
-        if let Some(pid) = SessionMarker::other_instance_pid(target_db_path) {
+        if let Some(other) = SessionMarker::other_instance(target_db_path) {
             return Err(BackupError::Restore(format!(
-                "Restore refused: the log is open in another SPLogbook instance (PID {pid}); close it first"
+                "Restore refused: the log is open in another SPLogbook instance ({other}); close it first"
             )));
         }
         let ver = Self::validate_backup_internal(backup_path)?.unwrap_or(0);
@@ -708,9 +779,9 @@ impl BackupManager {
         {
             return Err(BackupError::SamePath);
         }
-        if let Some(pid) = SessionMarker::other_instance_pid(target_db_path) {
+        if let Some(other) = SessionMarker::other_instance(target_db_path) {
             return Err(BackupError::Restore(format!(
-                "Rollback refused: the log is open in another SPLogbook instance (PID {pid}); close it first"
+                "Rollback refused: the log is open in another SPLogbook instance ({other}); close it first"
             )));
         }
         let ver = Self::validate_backup_internal(&copy.path)?;
@@ -1081,19 +1152,19 @@ mod tests {
     }
 
     #[test]
-    fn other_instance_pid_ignores_own_dead_and_invalid_markers() {
+    fn other_instance_ignores_own_dead_and_invalid_markers() {
         let temp = tempfile::tempdir().unwrap();
         let db_path = temp.path().join("log.db");
         let marker_path = SessionMarker::path_for(&db_path);
 
         fs::write(&marker_path, std::process::id().to_string()).unwrap();
-        assert_eq!(SessionMarker::other_instance_pid(&db_path), None);
+        assert_eq!(SessionMarker::other_instance(&db_path), None);
 
         fs::write(&marker_path, "999999999").unwrap();
-        assert_eq!(SessionMarker::other_instance_pid(&db_path), None);
+        assert_eq!(SessionMarker::other_instance(&db_path), None);
 
         fs::write(&marker_path, "not-a-pid").unwrap();
-        assert_eq!(SessionMarker::other_instance_pid(&db_path), None);
+        assert_eq!(SessionMarker::other_instance(&db_path), None);
     }
 
     fn spawn_live_child() -> std::process::Child {
@@ -1116,20 +1187,82 @@ mod tests {
     }
 
     #[test]
-    fn other_instance_pid_detects_a_live_foreign_process() {
+    fn other_instance_detects_a_live_foreign_process() {
         let temp = tempfile::tempdir().unwrap();
         let db_path = temp.path().join("log.db");
         let marker_path = SessionMarker::path_for(&db_path);
         let mut child = spawn_live_child();
 
         fs::write(&marker_path, child.id().to_string()).unwrap();
+        let pid = Some(child.id());
         assert_eq!(
-            SessionMarker::other_instance_pid(&db_path),
-            Some(child.id())
+            SessionMarker::other_instance(&db_path),
+            Some(OtherInstance { pid })
         );
 
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    /// Pomocnik testu poniżej: trzyma znacznik, dopóki test nie zamknie jego wejścia.
+    #[test]
+    fn v160_5b_marker_holder_process() {
+        use std::io::Read as _;
+        let Some(db_path) = std::env::var_os("SPLOG_TEST_HOLD_MARKER") else {
+            return;
+        };
+        let SessionStart::Acquired { marker, .. } =
+            SessionMarker::acquire(Path::new(&db_path)).unwrap()
+        else {
+            panic!("nobody else holds this marker");
+        };
+        // Jak na Windows: numeru procesu nie da się odczytać.
+        marker.file.as_ref().unwrap().set_len(0).unwrap();
+        fs::write(Path::new(&db_path).with_extension("ready"), "1").unwrap();
+        let _ = std::io::stdin().read(&mut [0_u8; 1]);
+        drop(marker);
+    }
+
+    /// `R3-MED-07`: żywa instancja jest wykryta po samej blokadzie, a własna sesja nią nie jest.
+    #[test]
+    fn v160_5b_a_live_instance_is_found_when_its_marker_cannot_be_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("log.db");
+        assert_eq!(SessionMarker::other_instance(&db_path), None, "no marker");
+
+        let mut holder = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "core::backup::tests::v160_5b_marker_holder_process",
+            ])
+            .env("SPLOG_TEST_HOLD_MARKER", &db_path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let ready = db_path.with_extension("ready");
+        for _ in 0..3000 {
+            if ready.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready.exists(), "the second process holds the marker");
+        let found = SessionMarker::other_instance(&db_path);
+        let refused = BackupManager::prepare_restore(&temp.path().join("x.backup"), &db_path);
+        drop(holder.stdin.take());
+        holder.wait().unwrap();
+        assert_eq!(found, Some(OtherInstance { pid: None }));
+        let refused = refused.expect_err("the log is open elsewhere").to_string();
+        assert!(refused.contains("another SPLogbook instance"), "{refused}");
+
+        // Po drugim procesie zostaje pusty plik bez blokady.
+        assert_eq!(SessionMarker::other_instance(&db_path), None);
+        let (marker, _) = owned_session(&db_path);
+        marker.file.as_ref().unwrap().set_len(0).unwrap();
+        assert_eq!(SessionMarker::other_instance(&db_path), None, "own session");
+        drop(marker);
+        assert_eq!(SessionMarker::other_instance(&db_path), None);
     }
 
     #[test]

@@ -563,14 +563,27 @@ mod process {
 }
 
 /// Ścieżka w poleceniu MCI (Windows). Cudzysłów kończyłby argument, a znak nowej linii albo
-/// `NUL` polecenie, więc taka ścieżka jest odrzucana (`10B.1g`, `F-HIGH-11`).
+/// `NUL` polecenie, więc taka ścieżka jest odrzucana (`10B.1g`, `F-HIGH-11`), tak samo jak każdy
+/// inny znak sterujący (`R3-LOW-06`).
 #[cfg(any(target_os = "windows", test))]
 fn mci_path(path: &Path) -> Result<String, AudioRecorderError> {
     let text = path.to_string_lossy().replace('\\', "/");
-    if text.contains(['"', '\r', '\n', '\0']) {
+    if text.contains(|c: char| c == '"' || c.is_control()) {
         return Err(AudioRecorderError::InvalidMciCommand);
     }
     Ok(text)
+}
+
+/// Zapisuje nagranie MCI i zawsze zamyka urządzenie, także przy złej ścieżce: inaczej następne
+/// nagranie nie mogłoby ruszyć (`R3-LOW-06`).
+#[cfg(any(target_os = "windows", test))]
+fn save_and_close(
+    path: &Path,
+    mut send: impl FnMut(&str) -> Result<(), AudioRecorderError>,
+) -> Result<(), AudioRecorderError> {
+    let saved = mci_path(path).and_then(|path| send(&format!("save splog_rec \"{path}\"")));
+    let _ = send("close splog_rec");
+    saved
 }
 
 pub struct AudioRecorder;
@@ -644,13 +657,9 @@ impl AudioRecorder {
 
         #[cfg(target_os = "windows")]
         {
-            let abs_path = mci_path(output_path)?;
-            let save_cmd = format!("save splog_rec \"{abs_path}\"");
-
-            let save_res = Self::send_mci_cmd(&save_cmd);
-            let _ = Self::send_mci_cmd("close splog_rec");
+            let saved = save_and_close(output_path, Self::send_mci_cmd);
             IS_RECORDING.store(false, Ordering::SeqCst);
-            save_res?;
+            saved?;
 
             info!(
                 "Pomyślnie zapisano nagranie łączności do: {}",
@@ -1000,6 +1009,28 @@ mod tests {
         assert!(!AudioRecorder::is_recording());
     }
 
+    /// `R3-LOW-06`: urządzenie nagrywania jest zamykane także wtedy, gdy zapis się nie udał.
+    #[test]
+    fn v160_5b_the_recorder_closes_after_every_save() {
+        for (path, refused, save) in [
+            ("C:/qso.wav", false, true),
+            ("C:/qso.wav", true, true),
+            ("C:/q\tso.wav", false, false),
+        ] {
+            let mut sent = Vec::new();
+            let result = save_and_close(Path::new(path), |command| {
+                sent.push(command.to_string());
+                if refused && command.starts_with("save") {
+                    return Err(AudioRecorderError::MciError(5));
+                }
+                Ok(())
+            });
+            assert_eq!(result.is_ok(), save && !refused, "{path:?}");
+            assert_eq!(sent.len(), 1 + usize::from(save), "{sent:?}");
+            assert_eq!(sent.last().unwrap(), "close splog_rec");
+        }
+    }
+
     /// `10B.1g` (`F-HIGH-11`): ścieżka nie może zakończyć argumentu ani polecenia MCI.
     #[test]
     fn f_high_11_mci_paths_cannot_carry_a_second_command() {
@@ -1007,7 +1038,16 @@ mod tests {
             mci_path(Path::new(r"C:\Users\Jan Nowak\f1.wav")).unwrap(),
             "C:/Users/Jan Nowak/f1.wav"
         );
-        for bad in ["a\" alias x", "a\r\nclose all", "a\nb", "a\0b"] {
+        for bad in [
+            "a\" alias x",
+            "a\r\nclose all",
+            "a\nb",
+            "a\0b",
+            "a\tb",
+            "a\u{1b}b",
+            "a\u{7f}b",
+            "a\u{85}b",
+        ] {
             assert!(
                 matches!(
                     mci_path(Path::new(bad)),

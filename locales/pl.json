@@ -1537,6 +1537,8 @@
   "qsl.mode_label": "Tryb:",
   "qsl.date_from": "Data od:",
   "qsl.date_to": "do:",
+  "qsl.date_invalid": "„{date}” nie jest pełną datą. Wpisz RRRR-MM-DD albo RRRRMMDD.",
+  "qsl.working": "Proszę czekać…",
   "qsl.limit_label": "Limit:",
   "qsl.default_limit_hint": "(0 = domyślnie 48)",
   "qsl.margin_left": "Margines lewy (mm):",

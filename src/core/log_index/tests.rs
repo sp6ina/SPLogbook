@@ -343,6 +343,11 @@ fn v150_li_like_escapes_percent_underscore_and_backslash() {
     let mut ab = db.quick_text_ids("DEFAULT", "AB").unwrap();
     ab.sort_unstable();
     assert_eq!(ab, [rows[3]], "1–2 characters: LIKE, ASCII without case");
+    // `F-LOW-12`: krótki tekst przechodzi to samo oczyszczenie co długi.
+    for dirty in ["A\0B", "\tAB\n", " \u{1b}AB\u{7f} "] {
+        let found = db.quick_text_ids("DEFAULT", dirty).unwrap();
+        assert_eq!(found, [rows[3]], "{dirty:?}");
+    }
     assert_eq!(
         db.quick_text_ids("OTHER", "%").unwrap(),
         Vec::<i64>::new(),

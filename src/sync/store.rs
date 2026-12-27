@@ -22,7 +22,8 @@ pub trait SyncStore: Send + Sync + 'static {
     /// Zwraca zbiór tożsamości `QsoIdentity` dla wskazanego dziennika.
     fn inventory<'a>(&'a self, journal: &'a str) -> StoreFuture<'a, HashSet<QsoIdentity>>;
 
-    /// Pobiera pełne rekordy QSO dla wskazanych tożsamości z danego dziennika.
+    /// Pobiera pełne rekordy QSO, z polami dodatkowymi ADIF, dla wskazanych tożsamości z danego
+    /// dziennika.
     fn records_for<'a>(
         &'a self,
         journal: &'a str,
@@ -54,13 +55,7 @@ impl SyncStore for QsoIngestor {
         let wanted = wanted.clone();
         Box::pin(async move {
             self.db()
-                .read(move |db| {
-                    let all_qsos = db.get_all_qsos_for_journal(&journal)?;
-                    Ok(all_qsos
-                        .into_iter()
-                        .filter(|q| wanted.contains(&q.identity()))
-                        .collect())
-                })
+                .read(move |db| db.qsos_by_identities(&journal, &wanted))
                 .await
                 .map_err(|e| SyncError::Store(e.to_string()))
         })

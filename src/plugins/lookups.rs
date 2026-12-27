@@ -78,7 +78,11 @@ pub async fn lookup_pota(reference: &str) -> Result<PotaInfo, LookupError> {
         });
     }
 
-    let data: PotaResponse = resp.json().await.map_err(|e| LookupError::JsonParse {
+    // Odpowiedź z limitem wielkości, jak w usługach z `src/cloud/` (`R3-LOW-08`).
+    let body = crate::core::http::read_response_capped(resp, crate::core::http::API_RESPONSE_LIMIT)
+        .await
+        .map_err(|e| LookupError::Http(e.to_string()))?;
+    let data: PotaResponse = serde_json::from_slice(&body).map_err(|e| LookupError::JsonParse {
         service: "POTA",
         detail: e.to_string(),
     })?;

@@ -3687,6 +3687,25 @@ pub fn select_current_platform_manifest_asset(
     select_manifest_asset(assets, platform, arch)
 }
 
+/// Jak [`verify_artifact_integrity`], ale dla pliku na dysku. Czyta poza wątkiem Tokio.
+async fn verify_downloaded_file(
+    path: &Path,
+    asset: &VerifiedReleaseAsset,
+) -> Result<(), UpdaterError> {
+    let path = path.to_path_buf();
+    let read = tokio::task::spawn_blocking(move || file_sha256(&path)).await;
+    let read = read.map_err(std::io::Error::other).flatten();
+    let (size, sha256) =
+        read.map_err(|e| UpdaterError::Io(format!("Błąd odczytu pobranego pliku: {e}")))?;
+    if asset.declared_size() > 0 && size != asset.declared_size() {
+        return Err(UpdaterError::SizeMismatch);
+    }
+    if !same_sha256(&sha256, asset.declared_sha256()) {
+        return Err(UpdaterError::HashMismatch);
+    }
+    Ok(())
+}
+
 /// Weryfikuje integralność artefaktu względem oczekiwanego rozmiaru i sumy kontrolnej SHA-256.
 pub fn verify_artifact_integrity(
     data: &[u8],
@@ -3724,7 +3743,7 @@ pub async fn latest_release() -> Result<LatestRelease, UpdaterError> {
         )));
     }
 
-    // Opis wydania z API GitHub; plik instalacyjny pobiera `download_release_asset`.
+    // Opis wydania z API GitHub; plik instalacyjny pobiera `download_verified_asset`.
     let body = crate::core::http::read_text_capped(resp, 4 * crate::core::http::API_RESPONSE_LIMIT)
         .await
         .map_err(|e| UpdaterError::Network(format!("Błąd odczytu odpowiedzi: {e}")))?;
@@ -3816,22 +3835,47 @@ pub async fn latest_release() -> Result<LatestRelease, UpdaterError> {
 /// Oblicza sumę kontrolną SHA256 (hex, małe litery) z bajtów.
 pub fn sha256_hex(data: &[u8]) -> String {
     use sha2::{Digest, Sha256};
+    hex_lower(&Sha256::digest(data))
+}
+
+fn hex_lower(digest: &[u8]) -> String {
     use std::fmt::Write as _;
-    let digest = Sha256::digest(data);
     let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in &digest {
+    for byte in digest {
         let _ = write!(hex, "{byte:02x}");
     }
     hex
 }
 
+/// Rozmiar i suma SHA-256 pliku, liczone kawałkami: instalator nie trafia w całości do pamięci
+/// (`F-LOW-09`).
+pub fn file_sha256(path: &Path) -> std::io::Result<(u64, String)> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 64 * 1024];
+    let mut size = 0;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            return Ok((size, hex_lower(&hasher.finalize())));
+        }
+        hasher.update(&buffer[..read]);
+        size += read as u64;
+    }
+}
+
 /// Weryfikuje sumę kontrolną SHA256 (ignoruje wielkość liter i ewentualny prefiks `sha256:`).
 pub fn verify_sha256(data: &[u8], expected: &str) -> bool {
+    same_sha256(&sha256_hex(data), expected)
+}
+
+fn same_sha256(actual: &str, expected: &str) -> bool {
     let expected = expected
         .trim()
         .trim_start_matches("sha256:")
         .trim_start_matches("SHA256:");
-    let actual = sha256_hex(data);
     actual.eq_ignore_ascii_case(expected)
 }
 
@@ -3973,51 +4017,6 @@ pub fn select_asset_for_platform(assets: &[ReleaseAsset]) -> Option<&ReleaseAsse
     None
 }
 
-/// Pobiera plik instalacyjny wydania do wskazanej lokalizacji.
-pub async fn download_release_asset(
-    asset: &ReleaseAsset,
-    dest_path: &Path,
-) -> Result<usize, UpdaterError> {
-    let validated = validate_github_release_url(&asset.browser_download_url)?;
-    let client = github_updater_http_client(300)?;
-
-    let resp = client
-        .get(validated)
-        .header("User-Agent", "SPLogbook-update-check")
-        .send()
-        .await
-        .map_err(|e| UpdaterError::Network(format!("Błąd pobierania aktualizacji: {e}")))?;
-
-    if !resp.status().is_success() {
-        return Err(UpdaterError::HttpStatus(format!(
-            "Serwer zwrócił status {} podczas pobierania.",
-            resp.status()
-        )));
-    }
-
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| UpdaterError::Network(format!("Błąd odczytu pobranych danych: {e}")))?;
-
-    if let Some(parent) = dest_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        tokio::fs::create_dir_all(parent).await.map_err(|e| {
-            UpdaterError::Io(format!("Błąd tworzenia katalogu {}: {e}", parent.display()))
-        })?;
-    }
-
-    tokio::fs::write(dest_path, &bytes).await.map_err(|e| {
-        UpdaterError::Io(format!(
-            "Błąd zapisu pobranego pliku {}: {e}",
-            dest_path.display()
-        ))
-    })?;
-
-    Ok(bytes.len())
-}
-
 /// Pobiera, weryfikuje i podmienia bieżący plik wykonywalny nową wersją.
 ///
 /// Po wywołaniu (w systemie Windows) aplikacja powinna się zamknąć — proces
@@ -4136,11 +4135,12 @@ pub fn apply_atomic_installation_with_options(
                 fs::copy(&src, &dst).map(|_| ())
             };
 
+            // Także nieudana kopia mogła już obciąć plik docelowy.
+            swapped_files.push(rel.clone());
             if let Err(e) = replace_res {
                 failure_reason = Some(format!("Błąd podmiany pliku {}: {e}", rel.display()));
                 break;
             }
-            swapped_files.push(rel.clone());
         }
     }
 
@@ -4160,20 +4160,39 @@ pub fn apply_atomic_installation_with_options(
 
     // 7. Obsługa sukcesu lub rollbacku
     if let Some(reason) = failure_reason {
-        // ROLLBACK! Przywróć pliki z kopii zapasowej
+        // Cofnięcie obejmuje tylko pliki, których dotknęła podmiana: pozostałe są nietknięte.
+        let mut lost = Vec::new();
         for rel in &swapped_files {
-            if !backed_up_files.contains(rel) {
-                // Nowy plik, którego nie było w oryginalnej instalacji -> usuń
-                let _ = fs::remove_file(active_dir.join(rel));
+            let active = active_dir.join(rel);
+            let result = if backed_up_files.contains(rel) {
+                fs::copy(backup_dir.join(rel), &active).map(|_| ())
+            } else {
+                match fs::remove_file(&active) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    other => other,
+                }
+            };
+            let Err(e) = result else { continue };
+            // Plik, którego nie udało się zapisać ani razu, ma nadal dawną treść.
+            let intact = matches!(
+                (file_sha256(&active), file_sha256(&backup_dir.join(rel))),
+                (Ok(now), Ok(before)) if now == before
+            );
+            if !intact {
+                lost.push(format!("{} ({e})", rel.display()));
             }
         }
-        for rel in &backed_up_files {
-            let backup_src = backup_dir.join(rel);
-            let active_dst = active_dir.join(rel);
-            let _ = fs::copy(&backup_src, &active_dst);
+        let _ = fs::remove_dir_all(prepared_dir);
+        if !lost.is_empty() {
+            // Kopia jest teraz jedynym miejscem z poprzednią wersją tych plików (`F-LOW-09`).
+            return Err(UpdaterError::InstallFailed(format!(
+                "{reason}. Nie udało się przywrócić: {}. Poprzednia wersja plików jest w \
+                 katalogu {}",
+                lost.join(", "),
+                backup_dir.display()
+            )));
         }
         let _ = fs::remove_dir_all(&backup_dir);
-        let _ = fs::remove_dir_all(prepared_dir);
 
         return Err(UpdaterError::InstallFailed(reason));
     }
@@ -4957,42 +4976,20 @@ async fn install_delegated_windows_update(
     tx.transition_to(UpdateStateId::VerifyingDownload)?;
     tx.save_to_dir(&state_dir)?;
 
-    let data = match tokio::fs::read(&tmp_installer).await {
-        Ok(d) => d,
-        Err(e) => {
-            let _ = tokio::fs::remove_file(&tmp_installer).await;
-            mark_delegated_failed_pre_apply(
-                &mut tx,
-                &state_dir,
-                UpdateStateId::VerifyingDownload,
-                e.to_string(),
-            );
-            return Err(UpdaterError::Io(format!(
-                "Błąd odczytu pobranego instalatora: {e}"
-            )));
-        }
-    };
-
-    if asset.declared_size() > 0 && data.len() as u64 != asset.declared_size() {
+    if let Err(e) = verify_downloaded_file(&tmp_installer, asset).await {
         let _ = tokio::fs::remove_file(&tmp_installer).await;
-        mark_delegated_failed_pre_apply(
-            &mut tx,
-            &state_dir,
-            UpdateStateId::VerifyingDownload,
-            "Rozmiar pobranego instalatora nie zgadza się ze zweryfikowanym manifestem",
-        );
-        return Err(UpdaterError::SizeMismatch);
-    }
-
-    if !verify_sha256(&data, asset.declared_sha256()) {
-        let _ = tokio::fs::remove_file(&tmp_installer).await;
-        mark_delegated_failed_pre_apply(
-            &mut tx,
-            &state_dir,
-            UpdateStateId::VerifyingDownload,
-            "Suma kontrolna SHA-256 pobranego instalatora nie zgadza się ze zweryfikowanym manifestem",
-        );
-        return Err(UpdaterError::HashMismatch);
+        let why = match &e {
+            UpdaterError::SizeMismatch => {
+                "Rozmiar pobranego instalatora nie zgadza się ze zweryfikowanym manifestem".into()
+            }
+            UpdaterError::HashMismatch => "Suma kontrolna SHA-256 pobranego instalatora nie \
+                 zgadza się ze zweryfikowanym manifestem"
+                .into(),
+            other => other.to_string(),
+        };
+        let stage = UpdateStateId::VerifyingDownload;
+        mark_delegated_failed_pre_apply(&mut tx, &state_dir, stage, why);
+        return Err(e);
     }
 
     advance_delegated_transaction_to_applying(&mut tx, &state_dir)?;
@@ -5216,38 +5213,21 @@ pub async fn install_update(asset: &VerifiedReleaseAsset) -> Result<UpdateHandof
     tx.save_to_dir(parent)?;
 
     // 2. Weryfikacja rozmiaru i SHA-256 pobranego pliku lokalnego
-    let data = match tokio::fs::read(&tmp_path).await {
-        Ok(d) => d,
-        Err(e) => {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            tx.failure_stage = Some(UpdateStateId::VerifyingDownload);
-            tx.sanitized_diagnostic_summary = Some(e.to_string());
-            let _ = tx.transition_to(UpdateStateId::FailedPreApply);
-            let _ = tx.save_to_dir(parent);
-            return Err(UpdaterError::Io(format!(
-                "Błąd odczytu pobranego pliku: {e}"
-            )));
-        }
-    };
-
-    if asset.declared_size() > 0 && data.len() as u64 != asset.declared_size() {
+    if let Err(e) = verify_downloaded_file(&tmp_path, asset).await {
         let _ = tokio::fs::remove_file(&tmp_path).await;
         tx.failure_stage = Some(UpdateStateId::VerifyingDownload);
-        tx.sanitized_diagnostic_summary =
-            Some("Rozmiar pliku nie zgadza się ze zweryfikowanym manifestem".into());
+        tx.sanitized_diagnostic_summary = Some(match &e {
+            UpdaterError::SizeMismatch => {
+                "Rozmiar pliku nie zgadza się ze zweryfikowanym manifestem".into()
+            }
+            UpdaterError::HashMismatch => {
+                "Suma kontrolna SHA-256 nie zgadza się ze zweryfikowanym manifestem".into()
+            }
+            other => other.to_string(),
+        });
         let _ = tx.transition_to(UpdateStateId::FailedPreApply);
         let _ = tx.save_to_dir(parent);
-        return Err(UpdaterError::SizeMismatch);
-    }
-
-    if !verify_sha256(&data, asset.declared_sha256()) {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        tx.failure_stage = Some(UpdateStateId::VerifyingDownload);
-        tx.sanitized_diagnostic_summary =
-            Some("Suma kontrolna SHA-256 nie zgadza się ze zweryfikowanym manifestem".into());
-        let _ = tx.transition_to(UpdateStateId::FailedPreApply);
-        let _ = tx.save_to_dir(parent);
-        return Err(UpdaterError::HashMismatch);
+        return Err(e);
     }
 
     // 3. Podmień plik wykonywalny i uruchom ponownie.
@@ -5711,11 +5691,6 @@ fn install_via_linux_portable_tar_gz(
     )
 }
 
-/// Generuje bezpieczny skrypt PowerShell wykonujący podmianę wyłącznie plików z zatwierdzonego planu aktualizacji.
-pub fn generate_powershell_update_script(exe: &Path, pid: u32, plan: &UpdatePlan) -> String {
-    powershell_fallback::generate_powershell_update_script(exe, pid, plan)
-}
-
 /// Plik żądania pomocnika Windows. Leży w katalogu programu, poza `.staging`, bo pomocnik
 /// odrzuca każdy plik stagingu spoza planu (B-02).
 pub const WINDOWS_HELPER_REQUEST_FILENAME: &str = ".update_helper_request.json";
@@ -5921,15 +5896,9 @@ fn collect_staging_file_expectations(
             .strip_prefix(staging)
             .map_err(|e| UpdaterError::Io(format!("Błąd ścieżki staging: {e}")))?;
         let norm_rel = validate_and_normalize_relative_path(rel)?;
-        let bytes = std::fs::read(entry.path())
+        let (size, sha256) = file_sha256(entry.path())
             .map_err(|e| UpdaterError::Io(format!("Błąd odczytu pliku ze stagingu: {e}")))?;
-        expectations.insert(
-            norm_rel,
-            StagingFileExpectation {
-                size: bytes.len() as u64,
-                sha256: sha256_hex(&bytes),
-            },
-        );
+        expectations.insert(norm_rel, StagingFileExpectation { size, sha256 });
     }
     Ok(expectations)
 }
@@ -6703,6 +6672,65 @@ mod tests {
     }
     use super::*;
     use base64::Engine;
+
+    /// `F-LOW-09`: suma liczona kawałkami jest tą samą sumą, także na granicy bufora.
+    #[test]
+    fn v160_5b_file_checksum_is_streamed() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("plik.bin");
+        for size in [0, 1, 65_535, 65_536, 65_537, 200_000] {
+            let data: Vec<u8> = (0..size).map(|n| (n % 251) as u8).collect();
+            std::fs::write(&path, &data).unwrap();
+            let expected = (size as u64, sha256_hex(&data));
+            assert_eq!(file_sha256(&path).unwrap(), expected);
+        }
+        assert!(file_sha256(&temp.path().join("brak")).is_err());
+    }
+
+    /// `F-LOW-09`: gdy pliku nie da się przywrócić, katalog z jego poprzednią wersją zostaje,
+    /// a operator dostaje ścieżkę. Pełne cofnięcie nadal po sobie sprząta.
+    #[cfg(unix)]
+    #[test]
+    fn v160_5b_a_failed_rollback_keeps_the_backup() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for read_only in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let (staging, active) = (temp.path().join("staging"), temp.path().join("active"));
+            for (dir, version) in [(&active, "stara"), (&staging, "nowa")] {
+                std::fs::create_dir_all(dir).unwrap();
+                std::fs::write(dir.join("splogbook"), version).unwrap();
+                std::fs::write(dir.join("dane.bin"), version).unwrap();
+            }
+            std::fs::write(staging.join("nowy.txt"), "nowa").unwrap();
+            if read_only {
+                // Nowy plik tylko do odczytu: podmiana się udaje, zapis starego już nie.
+                let mode = std::fs::Permissions::from_mode(0o444);
+                std::fs::set_permissions(staging.join("dane.bin"), mode).unwrap();
+            }
+            let mut options = AtomicInstallationOptions::new("splogbook");
+            options.simulate_post_swap_validation_failure = true;
+            let result = apply_atomic_installation_with_options(&staging, &active, &options);
+            let said = result.expect_err("the installation fails").to_string();
+
+            let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+            assert_eq!(read(&active.join("splogbook")), "stara");
+            assert!(!active.join("nowy.txt").exists());
+            let entries = std::fs::read_dir(&active).unwrap().flatten();
+            let backup = entries
+                .map(|entry| entry.path())
+                .find(|path| path.to_string_lossy().contains(".backup_"));
+            if read_only {
+                assert_eq!(read(&active.join("dane.bin")), "nowa");
+                let backup = backup.expect("the only copy must stay");
+                assert_eq!(read(&backup.join("dane.bin")), "stara");
+                assert!(said.contains(&backup.display().to_string()), "{said}");
+                assert!(said.contains("dane.bin"), "{said}");
+            } else {
+                assert_eq!(read(&active.join("dane.bin")), "stara");
+                assert_eq!(backup, None, "{said}");
+            }
+        }
+    }
 
     #[test]
     fn sha256_hex_matches_known_vector() {
@@ -10554,27 +10582,12 @@ mod tests {
 
     #[test]
     fn windows_powershell_script_generation_does_not_use_wildcard_copy() {
-        let plan = UpdatePlan {
-            replace_files: vec![(
-                std::path::PathBuf::from("SPLogbook.exe"),
-                std::path::PathBuf::from("C:\\SPLogbook\\SPLogbook.exe"),
-            )],
-            create_files: vec![(
-                std::path::PathBuf::from("resources/icon.png"),
-                std::path::PathBuf::from("C:\\SPLogbook\\resources\\icon.png"),
-            )],
-            preserve_files: vec![(
-                std::path::PathBuf::from("C:\\SPLogbook\\databases\\default_log.db"),
-                "Preserved".into(),
-            )],
-            rejected_files: Vec::new(),
-        };
-
-        let script = generate_powershell_update_script(
-            std::path::Path::new("C:\\SPLogbook\\SPLogbook.exe"),
-            1234,
-            &plan,
+        let plan = powershell_fallback::test_script::plan_script(
+            &["SPLogbook.exe"],
+            &["resources/icon.png"],
+            &["databases/default_log.db"],
         );
+        let script = &plan.code;
 
         // Zakaz kopiowania zbiorczego wieloznacznikiem *
         assert!(
@@ -10585,77 +10598,49 @@ mod tests {
             !script.contains("Copy-Item -Path \"$rollback\\*\""),
             "Skrypt PowerShell nie może używać dzikich kart rollbacku $rollback\\*"
         );
-        assert!(
-            script.contains("$replaceFiles = @('SPLogbook.exe')"),
+        assert_eq!(
+            plan.replaced(),
+            ["SPLogbook.exe"],
             "Skrypt PowerShell musi zawierać dokładną listę plików do podmiany"
         );
-        assert!(
-            script.contains("$createFiles = @('resources/icon.png')")
-                || script.contains("$createFiles = @('resources\\icon.png')"),
+        assert_eq!(
+            plan.created(),
+            ["resources/icon.png"],
             "Skrypt PowerShell musi zawierać dokładną listę plików do utworzenia"
         );
     }
 
     #[test]
     fn windows_powershell_script_excludes_preserved_databases_and_configs() {
-        let plan = UpdatePlan {
-            replace_files: vec![(
-                std::path::PathBuf::from("SPLogbook.exe"),
-                std::path::PathBuf::from("C:\\SPLogbook\\SPLogbook.exe"),
-            )],
-            create_files: Vec::new(),
-            preserve_files: vec![
-                (
-                    std::path::PathBuf::from("C:\\SPLogbook\\databases\\default_log.db"),
-                    "Preserved DB".into(),
-                ),
-                (
-                    std::path::PathBuf::from("C:\\SPLogbook\\station_config.json"),
-                    "Preserved Config".into(),
-                ),
-            ],
-            rejected_files: Vec::new(),
-        };
-
-        let script = generate_powershell_update_script(
-            std::path::Path::new("C:\\SPLogbook\\SPLogbook.exe"),
-            1234,
-            &plan,
+        let plan = powershell_fallback::test_script::plan_script(
+            &["SPLogbook.exe"],
+            &[],
+            &["databases/default_log.db", "station_config.json"],
         );
 
-        assert!(
-            !script.contains("default_log.db"),
-            "Zachowane bazy danych nie mogą znaleźć się w skrypcie podmiany"
-        );
-        assert!(
-            !script.contains("station_config.json"),
-            "Zachowana konfiguracja nie może znaleźć się w skrypcie podmiany"
-        );
+        // Zachowane bazy danych i konfiguracja nie mogą znaleźć się na listach podmiany.
+        plan.assert_untouched("default_log.db");
+        plan.assert_untouched("station_config.json");
     }
 
     #[test]
     fn windows_powershell_script_cleans_up_new_files_on_rollback() {
-        let plan = UpdatePlan {
-            replace_files: vec![(
-                std::path::PathBuf::from("SPLogbook.exe"),
-                std::path::PathBuf::from("C:\\SPLogbook\\SPLogbook.exe"),
-            )],
-            create_files: vec![(
-                std::path::PathBuf::from("new_file.dll"),
-                std::path::PathBuf::from("C:\\SPLogbook\\new_file.dll"),
-            )],
-            preserve_files: Vec::new(),
-            rejected_files: Vec::new(),
-        };
-
-        let script = generate_powershell_update_script(
-            std::path::Path::new("C:\\SPLogbook\\SPLogbook.exe"),
-            1234,
-            &plan,
+        let plan = powershell_fallback::test_script::plan_script(
+            &["SPLogbook.exe"],
+            &["new_file.dll"],
+            &[],
         );
+        assert_eq!(plan.created(), ["new_file.dll"]);
+        let rollback = plan.code.split("function Restore-FromRollback {").nth(1);
+        let rollback = rollback
+            .and_then(|text| text.split("\n}\n").next())
+            .unwrap();
+        let created = rollback.split("foreach ($rel in $createFiles) {").nth(1);
 
         assert!(
-            script.contains("Remove-Item -LiteralPath $target"),
+            created
+                .unwrap()
+                .contains("Remove-Item -LiteralPath $t -Force"),
             "Skrypt musi usuwać nowo utworzone pliki w razie rollbacku"
         );
     }

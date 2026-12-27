@@ -175,10 +175,12 @@ impl FldigiClient {
                 }
             })?;
 
-        let xml = resp
-            .text()
+        let xml = crate::core::http::read_text_capped(resp, crate::core::http::API_RESPONSE_LIMIT)
             .await
-            .map_err(|e| FldigiError::Http(e.to_string()))?;
+            .map_err(|e| match e {
+                crate::core::http::CappedReadError::Timeout => FldigiError::Timeout,
+                other => FldigiError::Http(other.to_string()),
+            })?;
 
         Self::parse_xmlrpc_value(&xml)
     }
@@ -293,6 +295,33 @@ mod tests {
         let client = FldigiClient::new("127.0.0.1", port);
         let version = client.test_connection().await.unwrap();
         assert_eq!(version, "4.2.05");
+    }
+
+    /// `R3-LOW-08`: odpowiedź programu na tym porcie nie zajmuje dowolnie dużo pamięci.
+    #[tokio::test]
+    async fn v160_5b_a_huge_answer_is_refused() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0_u8; 1024]).await;
+            let answer = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n\
+                          <value><string>4.2.05</string></value>";
+            let _ = socket.write_all(answer.as_bytes()).await;
+            let spaces = vec![b' '; 64 * 1024];
+            for _ in 0..=crate::core::http::API_RESPONSE_LIMIT / spaces.len() {
+                if socket.write_all(&spaces).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let client = FldigiClient::with_timeout_millis("127.0.0.1", port, 30_000);
+        let answer = client.test_connection().await;
+        assert!(
+            matches!(&answer, Err(FldigiError::Http(e)) if e.contains("larger than")),
+            "{answer:?}"
+        );
     }
 
     #[tokio::test]

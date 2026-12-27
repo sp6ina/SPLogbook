@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use crate::cloud::updater::UpdaterError;
 use crate::cloud::updater::attempt_id::UpdateAttemptId;
+use crate::cloud::updater::file_sha256;
 use crate::cloud::updater::health::{DEFAULT_HEALTH_PROOF_MAX_AGE_SECS, HealthProof};
 use crate::cloud::updater::helper_protocol::validate_and_normalize_relative_path;
 use crate::cloud::updater::helper_protocol::{
@@ -34,7 +35,6 @@ use crate::cloud::updater::helper_protocol::{
 use crate::cloud::updater::is_protected_user_path;
 use crate::cloud::updater::lock::release_lock_for_attempt;
 use crate::cloud::updater::process::{ProcessState, image_matches, process_state};
-use crate::cloud::updater::sha256_hex;
 use crate::cloud::updater::state::UpdateStateId;
 use crate::cloud::updater::transaction::UpdateTransaction;
 
@@ -834,8 +834,8 @@ impl<'a> WindowsHelperEngine<'a> {
             if !current.exists() {
                 return Err(WindowsHelperExitCode::ParentProcessIdentityMismatch);
             }
-            let data = fs::read(current).map_err(|_| WindowsHelperExitCode::PersistenceFailed)?;
-            let sha = sha256_hex(&data);
+            let (_, sha) =
+                file_sha256(current).map_err(|_| WindowsHelperExitCode::PersistenceFailed)?;
             if sha != *expected_identity && !expected_identity.is_empty() {
                 return Err(WindowsHelperExitCode::ParentProcessIdentityMismatch);
             }
@@ -890,12 +890,9 @@ impl<'a> WindowsHelperEngine<'a> {
             if !src.exists() {
                 return Err(WindowsHelperExitCode::InvalidArguments);
             }
-            let data = fs::read(&src).map_err(|_| WindowsHelperExitCode::PersistenceFailed)?;
-            if data.len() as u64 != exp.size {
-                return Err(WindowsHelperExitCode::InvalidArguments);
-            }
-            let sha = sha256_hex(&data);
-            if sha != exp.sha256 {
+            let (size, sha) =
+                file_sha256(&src).map_err(|_| WindowsHelperExitCode::PersistenceFailed)?;
+            if size != exp.size || sha != exp.sha256 {
                 return Err(WindowsHelperExitCode::InvalidArguments);
             }
         }
@@ -999,21 +996,13 @@ impl<'a> WindowsHelperEngine<'a> {
                 .map_err(|_| WindowsHelperExitCode::BackupFailed)?;
 
             // Weryfikacja rozmiaru i SHA-256 kopii zapasowej
-            let src_data = fs::read(&src).map_err(|_| WindowsHelperExitCode::BackupFailed)?;
-            let dst_data = fs::read(&dst).map_err(|_| WindowsHelperExitCode::BackupFailed)?;
-
-            if src_data.len() != dst_data.len() {
+            let original = file_sha256(&src).map_err(|_| WindowsHelperExitCode::BackupFailed)?;
+            let copy = file_sha256(&dst).map_err(|_| WindowsHelperExitCode::BackupFailed)?;
+            if original != copy {
                 return Err(WindowsHelperExitCode::BackupFailed);
             }
 
-            let sha_src = sha256_hex(&src_data);
-            let sha_dst = sha256_hex(&dst_data);
-
-            if sha_src != sha_dst {
-                return Err(WindowsHelperExitCode::BackupFailed);
-            }
-
-            self.journal.record_backup(rel, &sha_src);
+            self.journal.record_backup(rel, &original.1);
         }
 
         // Zapis stanu dziennika po wykonaniu kopii
@@ -1049,11 +1038,11 @@ impl<'a> WindowsHelperEngine<'a> {
                 .copy(&src, &dst)
                 .map_err(|_| WindowsHelperExitCode::ApplyFailedRollbackSucceeded)?;
 
-            let src_data =
-                fs::read(&src).map_err(|_| WindowsHelperExitCode::ApplyFailedRollbackSucceeded)?;
-            let dst_data =
-                fs::read(&dst).map_err(|_| WindowsHelperExitCode::ApplyFailedRollbackSucceeded)?;
-            if src_data.len() != dst_data.len() || sha256_hex(&src_data) != sha256_hex(&dst_data) {
+            let wanted = file_sha256(&src)
+                .map_err(|_| WindowsHelperExitCode::ApplyFailedRollbackSucceeded)?;
+            let written = file_sha256(&dst)
+                .map_err(|_| WindowsHelperExitCode::ApplyFailedRollbackSucceeded)?;
+            if wanted != written {
                 return Err(WindowsHelperExitCode::ApplyFailedRollbackSucceeded);
             }
             if let Ok(f) = OpenOptions::new().read(true).write(true).open(&dst) {
@@ -1093,11 +1082,11 @@ impl<'a> WindowsHelperEngine<'a> {
                 .copy(&src, &dst)
                 .map_err(|_| WindowsHelperExitCode::ApplyFailedRollbackSucceeded)?;
 
-            let src_data =
-                fs::read(&src).map_err(|_| WindowsHelperExitCode::ApplyFailedRollbackSucceeded)?;
-            let dst_data =
-                fs::read(&dst).map_err(|_| WindowsHelperExitCode::ApplyFailedRollbackSucceeded)?;
-            if src_data.len() != dst_data.len() || sha256_hex(&src_data) != sha256_hex(&dst_data) {
+            let wanted = file_sha256(&src)
+                .map_err(|_| WindowsHelperExitCode::ApplyFailedRollbackSucceeded)?;
+            let written = file_sha256(&dst)
+                .map_err(|_| WindowsHelperExitCode::ApplyFailedRollbackSucceeded)?;
+            if wanted != written {
                 return Err(WindowsHelperExitCode::ApplyFailedRollbackSucceeded);
             }
             if let Ok(f) = OpenOptions::new().read(true).write(true).open(&dst) {
@@ -1259,8 +1248,7 @@ impl<'a> WindowsHelperEngine<'a> {
 
             if self.file_ops.copy(&bkp, &dst).is_ok() {
                 // Weryfikacja przywróconego pliku
-                if let Ok(data) = fs::read(&dst) {
-                    let sha = sha256_hex(&data);
+                if let Ok((_, sha)) = file_sha256(&dst) {
                     if let Some(ref expected_sha) = entry.backup_sha256 {
                         if sha == *expected_sha {
                             entry.rollback_performed = true;

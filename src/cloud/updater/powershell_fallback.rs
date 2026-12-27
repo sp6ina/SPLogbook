@@ -3,8 +3,7 @@
 //! Zgodnie ze specyfikacją M3-B oraz decyzjami architektonicznymi:
 //! - PowerShell jest WYŁĄCZNIE kontrolowanym fallbackiem kompatybilności.
 //! - PowerShell nie jest niezależnym updaterem i nie wykonuje operacji sieciowych.
-//! - PowerShell otrzymuje wyłącznie przygotowany lokalnie, zweryfikowany kontrakt `WindowsHelperRequest`
-//!   lub parametry z zatwierdzonego `UpdatePlan`.
+//! - PowerShell otrzymuje wyłącznie przygotowany lokalnie, zweryfikowany kontrakt `WindowsHelperRequest`.
 //! - PowerShell bezwzględnie NIE UŻYWA:
 //!   * dzikich kart (`*`, `Copy-Item "$staging\*"`, `Copy-Item "$rollback\*"`);
 //!   * dynamicznego wykonywania kodu (`Invoke-Expression`, `iex`);
@@ -17,123 +16,7 @@
 
 use std::path::Path;
 
-use crate::cloud::updater::UpdatePlan;
 use crate::cloud::updater::helper_protocol::WindowsHelperRequest;
-
-/// Generuje bezpieczny, utwardzony skrypt PowerShell wykonujący podmianę plików
-/// na podstawie zatwierdzonego `UpdatePlan` (kontrolowany fallback kompatybilności).
-pub fn generate_powershell_update_script(exe: &Path, pid: u32, plan: &UpdatePlan) -> String {
-    let exe_str = exe.to_string_lossy().replace('\'', "''");
-
-    let replace_items: Vec<String> = plan
-        .replace_files
-        .iter()
-        .map(|(r, _)| format!("'{}'", r.to_string_lossy().replace('\'', "''")))
-        .collect();
-    let replace_items_ps = replace_items.join(", ");
-
-    let create_items: Vec<String> = plan
-        .create_files
-        .iter()
-        .map(|(r, _)| format!("'{}'", r.to_string_lossy().replace('\'', "''")))
-        .collect();
-    let create_items_ps = create_items.join(", ");
-
-    format!(
-        "Set-StrictMode -Version Latest\n\
-         $ErrorActionPreference = 'Stop'\n\
-         $ConfirmPreference = 'None'\n\
-         \n\
-         $exe = '{exe_str}'\n\
-         $pidToWait = {pid}\n\
-         \n\
-         $baseDir = Split-Path -Path $exe -Parent\n\
-         $staging = Join-Path $baseDir '.staging'\n\
-         $rollback = Join-Path $baseDir '.rollback'\n\
-         $healthOk = Join-Path $baseDir '.health_ok'\n\
-         \n\
-         $replaceFiles = @({replace_items_ps})\n\
-         $createFiles = @({create_items_ps})\n\
-         \n\
-         if (Test-Path -LiteralPath $rollback) {{ Remove-Item -Recurse -Force -LiteralPath $rollback }}\n\
-         New-Item -ItemType Directory -Force -Path $rollback | Out-Null\n\
-         \n\
-         $deadline = (Get-Date).AddSeconds(90)\n\
-         while (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue) {{\n\
-             if ((Get-Date) -gt $deadline) {{ exit 2 }}\n\
-             Start-Sleep -Milliseconds 250\n\
-         }}\n\
-         Start-Sleep -Milliseconds 500\n\
-         \n\
-         # 1. Kopia zapasowa wylacznie dla plikow podmienianych z UpdatePlan\n\
-         foreach ($rel in $replaceFiles) {{\n\
-             $orig = Join-Path $baseDir $rel\n\
-             if (Test-Path -LiteralPath $orig) {{\n\
-                 $dest = Join-Path $rollback $rel\n\
-                 $destDir = Split-Path $dest -Parent\n\
-                 if (-not (Test-Path -LiteralPath $destDir)) {{ New-Item -ItemType Directory -Force -Path $destDir | Out-Null }}\n\
-                 Copy-Item -LiteralPath $orig -Destination $dest -Force\n\
-             }}\n\
-         }}\n\
-         \n\
-         # 2. Bezpieczna podmiana plikow programu\n\
-         foreach ($rel in $replaceFiles) {{\n\
-             $src = Join-Path $staging $rel\n\
-             $dst = Join-Path $baseDir $rel\n\
-             Copy-Item -LiteralPath $src -Destination $dst -Force\n\
-         }}\n\
-         \n\
-         # 3. Utworzenie nowych dopuszczonych plikow (ziarna/zasoby)\n\
-         foreach ($rel in $createFiles) {{\n\
-             $src = Join-Path $staging $rel\n\
-             $dst = Join-Path $baseDir $rel\n\
-             $dstDir = Split-Path $dst -Parent\n\
-             if (-not (Test-Path -LiteralPath $dstDir)) {{ New-Item -ItemType Directory -Force -Path $dstDir | Out-Null }}\n\
-             Copy-Item -LiteralPath $src -Destination $dst -Force\n\
-         }}\n\
-         \n\
-         if (Test-Path -LiteralPath $healthOk) {{ Remove-Item -Force -LiteralPath $healthOk }}\n\
-         \n\
-         $argList = @('--check-health-startup')\n\
-         $newProc = Start-Process -FilePath $exe -ArgumentList $argList -PassThru\n\
-         \n\
-         $healthDeadline = (Get-Date).AddSeconds(15)\n\
-         $success = $false\n\
-         while ((Get-Date) -lt $healthDeadline) {{\n\
-             if (Test-Path -LiteralPath $healthOk) {{\n\
-                 $success = $true\n\
-                 break\n\
-             }}\n\
-             if ($newProc.HasExited) {{\n\
-                 break\n\
-             }}\n\
-             Start-Sleep -Milliseconds 250\n\
-         }}\n\
-         \n\
-         if ($success) {{\n\
-             Remove-Item -Recurse -Force -LiteralPath $staging -ErrorAction SilentlyContinue\n\
-             Remove-Item -Force -LiteralPath $healthOk -ErrorAction SilentlyContinue\n\
-             # Kopia .rollback jest ZACHOWYWANA zgodnie z konserwatywną polityką retencji (ADR-03)\n\
-             exit 0\n\
-         }} else {{\n\
-             Stop-Process -Id $newProc.Id -Force -ErrorAction SilentlyContinue\n\
-             # Rollback: usuniecie nowo utworzonych plikow\n\
-             foreach ($rel in $createFiles) {{\n\
-                 $target = Join-Path $baseDir $rel\n\
-                 if (Test-Path -LiteralPath $target) {{ Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue }}\n\
-             }}\n\
-             # Rollback: przywrocenie wylacznie plikow podmienionych z rollbacku\n\
-             foreach ($rel in $replaceFiles) {{\n\
-                 $bkp = Join-Path $rollback $rel\n\
-                 if (Test-Path -LiteralPath $bkp) {{\n\
-                     Copy-Item -LiteralPath $bkp -Destination (Join-Path $baseDir $rel) -Force\n\
-                 }}\n\
-             }}\n\
-             Start-Process -FilePath $exe\n\
-             exit 9\n\
-         }}\n"
-    )
-}
 
 /// Wspólne ciało skryptu fallbacku wykonującego `WindowsHelperRequest` (zmienna `$req`).
 ///
@@ -439,34 +322,120 @@ pub fn generate_powershell_from_request(req: &WindowsHelperRequest) -> String {
     )
 }
 
+/// Skrypt z planu taki, jaki powstaje w programie: plan → [`WindowsHelperRequest`] → skrypt.
+#[cfg(test)]
+pub(crate) mod test_script {
+    use super::*;
+    use crate::cloud::updater::UpdatePlan;
+    use crate::cloud::updater::helper_protocol::{
+        CURRENT_HELPER_REQUEST_VERSION, UpdatePlanIdentity,
+    };
+    use crate::cloud::updater::{ManagementMode, UpdateAttemptId};
+    use std::path::PathBuf;
+
+    pub(crate) const ROOT: &str = "/splogbook";
+
+    pub(crate) struct PlanScript {
+        /// Polecenia bez wbudowanego zlecenia.
+        pub code: String,
+        /// Zlecenie odczytane z powrotem ze skryptu.
+        pub request: WindowsHelperRequest,
+    }
+
+    /// Pliki względem [`ROOT`]: podmieniane, nowe i zachowywane.
+    pub(crate) fn plan_script(replace: &[&str], create: &[&str], preserve: &[&str]) -> PlanScript {
+        let root = Path::new(ROOT);
+        let entry = |rel: &&str| (PathBuf::from(rel), root.join(rel));
+        let plan = UpdatePlan {
+            replace_files: replace.iter().map(entry).collect(),
+            create_files: create.iter().map(entry).collect(),
+            preserve_files: preserve
+                .iter()
+                .map(|rel| (root.join(rel), "Preserved".into()))
+                .collect(),
+            rejected_files: Vec::new(),
+        };
+        let attempt_id = UpdateAttemptId::generate();
+        let commit = "0".repeat(40);
+        let identity = UpdatePlanIdentity::from_plan(
+            attempt_id,
+            root,
+            &plan,
+            "SPLogbook.exe",
+            "1.6.0",
+            &commit,
+            "windows-x86_64",
+        )
+        .unwrap();
+        let request = WindowsHelperRequest {
+            request_version: CURRENT_HELPER_REQUEST_VERSION,
+            attempt_id,
+            transaction_record_path: root.join(".update_transaction.json"),
+            installation_root: root.to_path_buf(),
+            current_executable: root.join("SPLogbook.exe"),
+            candidate_executable: root.join(".staging").join("SPLogbook.exe"),
+            expected_parent_pid: 1234,
+            expected_current_binary_identity: None,
+            installed_version: None,
+            expected_target_version: "1.6.0".into(),
+            expected_target_commit: commit,
+            update_management_mode: ManagementMode::SelfManaged,
+            plan_digest: identity.compute_digest(),
+            update_plan_identity: identity,
+            health_proof_path: root.join(".health_ok"),
+            parent_process_timeout_seconds: 5,
+            candidate_health_timeout_seconds: 5,
+            result_record_path: root.join(".update_helper_result.json"),
+            diagnostic_log_path: root.join(".update_helper.log"),
+            staging_file_expectations: std::collections::BTreeMap::new(),
+            enforce_strict_staging_entries: false,
+            relaunch_after_update: false,
+        };
+        let script = generate_powershell_from_request(&request);
+        let (before, rest) = script.split_once("$raw = '").unwrap();
+        let (json, after) = rest.split_once("'\n$req = ").unwrap();
+        let embedded: WindowsHelperRequest =
+            serde_json::from_str(&json.replace("''", "'")).unwrap();
+        assert_eq!(embedded.plan_digest, request.plan_digest);
+        PlanScript {
+            code: format!("{before}{after}"),
+            request: embedded,
+        }
+    }
+
+    impl PlanScript {
+        pub(crate) fn replaced(&self) -> &[String] {
+            &self.request.update_plan_identity.ordered_replace_entries
+        }
+
+        pub(crate) fn created(&self) -> &[String] {
+            &self.request.update_plan_identity.ordered_create_entries
+        }
+
+        /// Żadne polecenie nie dotyka pliku zachowywanego: nie ma go na listach, które skrypt
+        /// czyta, a listy zachowywanych skrypt nie czyta wcale.
+        pub(crate) fn assert_untouched(&self, name: &str) {
+            assert!(!self.code.contains(name), "{name}");
+            assert!(!self.code.contains("preserve"));
+            let mut touched = self.replaced().iter().chain(self.created());
+            assert!(!touched.any(|entry| entry.contains(name)), "{name}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_script::plan_script;
     use super::*;
-    use std::path::PathBuf;
 
     #[test]
     fn powershell_script_generation_has_strict_mode_and_no_wildcards() {
-        let plan = UpdatePlan {
-            replace_files: vec![(
-                PathBuf::from("SPLogbook.exe"),
-                PathBuf::from("C:\\SPLogbook\\SPLogbook.exe"),
-            )],
-            create_files: vec![(
-                PathBuf::from("resources/icon.png"),
-                PathBuf::from("C:\\SPLogbook\\resources\\icon.png"),
-            )],
-            preserve_files: vec![(
-                PathBuf::from("C:\\SPLogbook\\databases\\default_log.db"),
-                "Preserved DB".into(),
-            )],
-            rejected_files: Vec::new(),
-        };
-
-        let script = generate_powershell_update_script(
-            Path::new("C:\\SPLogbook\\SPLogbook.exe"),
-            1234,
-            &plan,
+        let plan = plan_script(
+            &["SPLogbook.exe"],
+            &["resources/icon.png"],
+            &["databases/default_log.db"],
         );
+        let script = &plan.code;
 
         assert!(script.contains("Set-StrictMode -Version Latest"));
         assert!(script.contains("$ErrorActionPreference = 'Stop'"));
@@ -477,8 +446,11 @@ mod tests {
         assert!(!script.contains("Invoke-Expression"));
         assert!(!script.contains("iex"));
         assert!(!script.contains("runas"));
-        assert!(!script.contains("default_log.db"));
-        assert!(script.contains("$replaceFiles = @('SPLogbook.exe')"));
+        plan.assert_untouched("default_log.db");
+        assert_eq!(plan.replaced(), ["SPLogbook.exe"]);
+        assert!(
+            script.contains("$replaceFiles = @($req.update_plan_identity.ordered_replace_entries)")
+        );
     }
 
     #[test]
@@ -496,37 +468,16 @@ mod tests {
 
     #[test]
     fn helper_parity_plan_safety_policy() {
-        let plan = UpdatePlan {
-            replace_files: vec![(
-                PathBuf::from("SPLogbook.exe"),
-                PathBuf::from("C:\\SPLogbook\\SPLogbook.exe"),
-            )],
-            create_files: vec![(
-                PathBuf::from("config/station.json"),
-                PathBuf::from("C:\\SPLogbook\\config\\station.json"),
-            )],
-            preserve_files: vec![
-                (
-                    PathBuf::from("C:\\SPLogbook\\databases\\default_log.db"),
-                    "Preserved SQLite DB".into(),
-                ),
-                (
-                    PathBuf::from("C:\\SPLogbook\\station_config.json"),
-                    "Preserved User Config".into(),
-                ),
-            ],
-            rejected_files: Vec::new(),
-        };
-
-        let script = generate_powershell_update_script(
-            Path::new("C:\\SPLogbook\\SPLogbook.exe"),
-            4321,
-            &plan,
+        let plan = plan_script(
+            &["SPLogbook.exe"],
+            &["config/station.json"],
+            &["databases/default_log.db", "station_config.json"],
         );
+        let script = &plan.code;
 
         // Ochrona baz danych i konfiguracji użytkownika
-        assert!(!script.contains("default_log.db"));
-        assert!(!script.contains("station_config.json"));
+        plan.assert_untouched("default_log.db");
+        plan.assert_untouched("station_config.json");
         // Zakaz dynamicznego wykonywania i eskalacji
         assert!(!script.contains("Invoke-Expression"));
         assert!(!script.contains("iex"));
@@ -535,28 +486,15 @@ mod tests {
 
     #[test]
     fn helper_parity_rollback_retention() {
-        let plan = UpdatePlan {
-            replace_files: vec![(
-                PathBuf::from("SPLogbook.exe"),
-                PathBuf::from("C:\\SPLogbook\\SPLogbook.exe"),
-            )],
-            create_files: Vec::new(),
-            preserve_files: Vec::new(),
-            rejected_files: Vec::new(),
-        };
-
-        let script = generate_powershell_update_script(
-            Path::new("C:\\SPLogbook\\SPLogbook.exe"),
-            4321,
-            &plan,
-        );
+        let script = plan_script(&["SPLogbook.exe"], &[], &[]).code;
 
         // Skrypt nie może usuwać katalogu .rollback po sukcesie
         let success_block = script
-            .split("if ($success) {")
+            .split("if ($healthVerified) {")
             .nth(1)
             .and_then(|s| s.split("} else {").next())
-            .unwrap_or("");
+            .expect("the success block");
+        assert!(success_block.contains("exit 0"), "{success_block}");
         assert!(
             !success_block.contains("Remove-Item -Recurse -Force -LiteralPath $rollback"),
             "Katalog .rollback musi być zachowany po sukcesie na potrzeby retencji"

@@ -6,8 +6,8 @@ use ed25519_dalek::{Signer, SigningKey};
 use splogbook::cloud::updater::{
     AtomicInstallationOptions, REVOKED_KEY_IDS, REVOKED_PUBLIC_KEYS, TRUSTED_KEYS, TrustedKey,
     UpdateFileClass, UpdatePlan, VerifiedReleaseManifest, apply_atomic_installation_with_options,
-    classify_update_path, generate_powershell_update_script, is_key_revoked, sha256_hex,
-    verify_manifest_signature, verify_manifest_signature_with_keys,
+    classify_update_path, is_key_revoked, sha256_hex, verify_manifest_signature,
+    verify_manifest_signature_with_keys,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -2417,26 +2417,10 @@ fn windows_updater_does_not_force_copy_entire_staging_guard() {
         "Aktualizator Windows nie może używać dzikich kart rollbacku Copy-Item -Path \"$rollback\\*\" -Destination $baseDir -Recurse -Force"
     );
 
-    let plan = UpdatePlan {
-        replace_files: vec![(
-            std::path::PathBuf::from("SPLogbook.exe"),
-            std::path::PathBuf::from("C:\\SPLogbook\\SPLogbook.exe"),
-        )],
-        create_files: vec![(
-            std::path::PathBuf::from("new_resource.dll"),
-            std::path::PathBuf::from("C:\\SPLogbook\\new_resource.dll"),
-        )],
-        preserve_files: vec![(
-            std::path::PathBuf::from("C:\\SPLogbook\\databases\\default_log.db"),
-            "Preserved".into(),
-        )],
-        rejected_files: Vec::new(),
-    };
-
-    let script = generate_powershell_update_script(
-        std::path::Path::new("C:\\SPLogbook\\SPLogbook.exe"),
-        4321,
-        &plan,
+    let (script, replaced, _) = fallback_script(
+        &["SPLogbook.exe"],
+        &["new_resource.dll"],
+        "databases/default_log.db",
     );
 
     assert!(
@@ -2447,10 +2431,76 @@ fn windows_updater_does_not_force_copy_entire_staging_guard() {
         !script.contains("$rollback\\*"),
         "Wygenerowany skrypt PowerShell nie może zawierać $rollback\\*"
     );
-    assert!(
-        script.contains("$replaceFiles = @('SPLogbook.exe')"),
+    assert_eq!(
+        replaced,
+        ["SPLogbook.exe"],
         "Skrypt musi zawierać precyzyjną tablicę $replaceFiles"
     );
+}
+
+/// Skrypt zapasowy z planu, tą samą drogą co w programie: plan → `WindowsHelperRequest` →
+/// skrypt. Zwraca polecenia (bez wbudowanego zlecenia) i listy plików odczytane ze zlecenia.
+fn fallback_script(
+    replace: &[&str],
+    create: &[&str],
+    preserve: &str,
+) -> (String, Vec<String>, Vec<String>) {
+    use splogbook::cloud::updater::helper_protocol::{UpdatePlanIdentity, WindowsHelperRequest};
+    use splogbook::cloud::updater::powershell_fallback::generate_powershell_from_request;
+    use splogbook::cloud::updater::{ManagementMode, UpdateAttemptId};
+    let root = std::path::Path::new("/splogbook");
+    let entry = |rel: &&str| (std::path::PathBuf::from(rel), root.join(rel));
+    let plan = UpdatePlan {
+        replace_files: replace.iter().map(entry).collect(),
+        create_files: create.iter().map(entry).collect(),
+        preserve_files: vec![(root.join(preserve), "Preserved".into())],
+        rejected_files: Vec::new(),
+    };
+    let attempt_id = UpdateAttemptId::generate();
+    let commit = "0".repeat(40);
+    let identity = UpdatePlanIdentity::from_plan(
+        attempt_id,
+        root,
+        &plan,
+        "SPLogbook.exe",
+        "1.6.0",
+        &commit,
+        "windows-x86_64",
+    )
+    .expect("plan identity");
+    let script = generate_powershell_from_request(&WindowsHelperRequest {
+        request_version: 1,
+        attempt_id,
+        transaction_record_path: root.join(".update_transaction.json"),
+        installation_root: root.to_path_buf(),
+        current_executable: root.join("SPLogbook.exe"),
+        candidate_executable: root.join(".staging/SPLogbook.exe"),
+        expected_parent_pid: 4321,
+        expected_current_binary_identity: None,
+        installed_version: None,
+        expected_target_version: "1.6.0".into(),
+        expected_target_commit: commit,
+        update_management_mode: ManagementMode::SelfManaged,
+        plan_digest: identity.compute_digest(),
+        update_plan_identity: identity,
+        health_proof_path: root.join(".health_ok"),
+        parent_process_timeout_seconds: 5,
+        candidate_health_timeout_seconds: 5,
+        result_record_path: root.join(".update_helper_result.json"),
+        diagnostic_log_path: root.join(".update_helper.log"),
+        staging_file_expectations: std::collections::BTreeMap::new(),
+        enforce_strict_staging_entries: false,
+        relaunch_after_update: false,
+    });
+    let (before, rest) = script.split_once("$raw = '").expect("request literal");
+    let (json, after) = rest.split_once("'\n$req = ").expect("end of the literal");
+    let request: WindowsHelperRequest = serde_json::from_str(json).expect("embedded request");
+    let identity = request.update_plan_identity;
+    (
+        format!("{before}{after}"),
+        identity.ordered_replace_entries,
+        identity.ordered_create_entries,
+    )
 }
 
 #[test]
@@ -3176,7 +3226,7 @@ fn m3_b_windows_updater_has_no_shell_or_cmd_or_runas_guard() {
 
 #[test]
 fn m3_b_powershell_fallback_has_no_wildcard_or_iex_guard() {
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     let fallback_path = Path::new("src/cloud/updater/powershell_fallback.rs");
     assert!(fallback_path.exists(), "powershell_fallback.rs must exist");
@@ -3214,24 +3264,13 @@ fn m3_b_powershell_fallback_has_no_wildcard_or_iex_guard() {
     }
 
     // Dynamic test of generated script
-    let plan = UpdatePlan {
-        replace_files: vec![(
-            PathBuf::from("SPLogbook.exe"),
-            PathBuf::from("C:\\SPLogbook\\SPLogbook.exe"),
-        )],
-        create_files: vec![(
-            PathBuf::from("resources/ikona.ico"),
-            PathBuf::from("C:\\SPLogbook\\resources\\ikona.ico"),
-        )],
-        preserve_files: vec![(
-            PathBuf::from("C:\\SPLogbook\\serviceLOG.db"),
-            "preserved".into(),
-        )],
-        rejected_files: vec![],
-    };
-
-    let script =
-        generate_powershell_update_script(Path::new("C:\\SPLogbook\\SPLogbook.exe"), 1234, &plan);
+    let (script, replaced, created) = fallback_script(
+        &["SPLogbook.exe"],
+        &["resources/ikona.ico"],
+        "serviceLOG.db",
+    );
+    assert_eq!(replaced, ["SPLogbook.exe"]);
+    assert_eq!(created, ["resources/ikona.ico"]);
 
     assert!(!script.contains("Invoke-Expression"));
     assert!(!script.contains("iex"));
@@ -13977,5 +14016,44 @@ fn v160_4b_clublog_code_never_asks_to_clear_the_log() {
                 assert!(!source.contains(address), "{shown}: {address}");
             }
         }
+    }
+}
+
+/// `R3-LOW-08`: odpowiedź HTTP czyta się tylko z limitem wielkości. Metody `reqwest`, które biorą
+/// całą treść do pamięci, są niedozwolone w całym `src/`, a `chunk()` jest tylko tam, gdzie limit
+/// jest liczony przy każdej porcji.
+#[test]
+fn http_bodies_are_read_with_a_size_limit() {
+    fn unlimited(source: &str) -> Option<&'static str> {
+        let compact: String = source.split_whitespace().collect();
+        [
+            ".json().await",
+            ".json::<",
+            ".bytes().await",
+            ".text().await",
+            ".bytes_stream()",
+        ]
+        .into_iter()
+        .find(|call| compact.contains(call))
+    }
+    let chunked = ["src/core/http.rs", "src/cloud/updater.rs"];
+    let files = walkdir_rs("src");
+    assert!(files.len() > 100);
+    for file in files {
+        let source = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(unlimited(&source), None, "{file}");
+        let name = file.replace('\\', "/");
+        if !chunked.contains(&name.as_str()) {
+            let compact: String = source.split_whitespace().collect();
+            assert!(!compact.contains(".chunk().await"), "{file}");
+        }
+    }
+    for bad in [
+        "let data: T = resp.json().await?;",
+        "resp\n    .json::<T>()\n    .await",
+        "resp\n    .bytes()\n    .await",
+        "resp.text().await",
+    ] {
+        assert!(unlimited(bad).is_some(), "{bad}");
     }
 }

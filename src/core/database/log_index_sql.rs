@@ -7,7 +7,7 @@
 //! `SQLITE_MAX_VARIABLE_NUMBER`).
 
 use super::LogDatabase;
-use super::qso_store::fts_phrase;
+use super::qso_store::{fts_phrase, sanitize_search_text};
 use super::schema::{ORDER_CHRONO_DESC, QSO_SQL, collect_qsos};
 use crate::core::qso::QsoRecord;
 use crate::core::text::escape_like;
@@ -199,8 +199,10 @@ impl LogDatabase {
     /// ≤ [`ID_CHUNK`] zamiast zapytania na każde `id` — np. kopia rekordów do cofnięcia
     /// masowego usunięcia. Wynik rosnąco po `id`; brakujące `id` są pomijane.
     pub fn qsos_with_extras_by_ids(&self, journal_id: &str, ids: &[i64]) -> Result<Vec<QsoRecord>> {
-        let out = self.qsos_by_ids(journal_id, ids)?;
-        self.with_extras(out, ids)
+        let mut out = self.qsos_by_ids(journal_id, ids)?;
+        self.attach_extras(&mut out)?;
+        out.sort_by_key(|q| q.id);
+        Ok(out)
     }
 
     /// Jak [`Self::qsos_with_extras_by_ids`], ale z każdego dziennika: próba wysyłki zna QSO po
@@ -213,7 +215,9 @@ impl LogDatabase {
         Ok(out)
     }
 
-    fn with_extras(&self, mut out: Vec<QsoRecord>, ids: &[i64]) -> Result<Vec<QsoRecord>> {
+    /// Dopisuje pola `qso_extra` do rekordów wczytanych bez nich; kolejność zostaje.
+    pub fn attach_extras(&self, qsos: &mut [QsoRecord]) -> Result<()> {
+        let ids: Vec<i64> = qsos.iter().filter_map(|qso| qso.id).collect();
         let mut extras: std::collections::HashMap<i64, Vec<(String, String)>> =
             std::collections::HashMap::new();
         for chunk in ids.chunks(ID_CHUNK) {
@@ -235,13 +239,12 @@ impl LogDatabase {
                 extras.entry(id).or_default().push((field, value));
             }
         }
-        for qso in &mut out {
+        for qso in qsos {
             if let Some(fields) = qso.id.and_then(|id| extras.remove(&id)) {
                 qso.extra_fields = fields;
             }
         }
-        out.sort_by_key(|q| q.id);
-        Ok(out)
+        Ok(())
     }
 
     /// Szybki filtr dziennika na polach poza `LogIndex` (imię, QTH, komentarz), `needle_upper`
@@ -272,7 +275,9 @@ impl LogDatabase {
             let query = format!("{{{}}} : {phrase}", columns.join(" "));
             return ids_of(self, FTS_IDS_SQL, &[&query]);
         }
-        let pattern = format!("%{}%", escape_like(needle_upper.trim()));
+        // To samo oczyszczenie co fraza FTS5: `\0` ucinałby wzorzec `LIKE` (`F-LOW-12`).
+        let needle = sanitize_search_text(needle_upper);
+        let pattern = format!("%{}%", escape_like(&needle));
         ids_of(self, &like_ids_sql(columns), &[&journal_id, &pattern])
     }
 

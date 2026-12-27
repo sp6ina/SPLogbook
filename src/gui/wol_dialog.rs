@@ -110,7 +110,7 @@ impl WolDialog {
 
                     if ui.add(btn).clicked() {
                         should_save = true;
-                        let target = format!("{}:{}", self.broadcast_ip, self.port);
+                        let target = WolClient::target(&self.broadcast_ip, self.port);
                         match WolClient::send_wol(&self.mac_address, Some(&target)) {
                             Ok(()) => {
                                 self.status_is_error = false;

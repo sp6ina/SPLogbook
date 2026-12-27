@@ -8,7 +8,7 @@ use super::handshake::peer_handshake;
 use super::host::stop_requested;
 use super::protocol::Message;
 use super::service::{SyncEvent, SyncState, SyncStatus};
-use super::session::{SessionSender, SyncSession};
+use super::session::{SessionSender, SyncSession, finish_or_abort};
 use super::store::SyncStore;
 use crate::core::qso::QsoRecord;
 use std::net::SocketAddr;
@@ -172,18 +172,14 @@ impl SyncPeer {
     /// Zatrzymuje pętlę reconnectu i zamyka bieżące połączenie.
     pub fn stop(&mut self) {
         let _ = self.stop_tx.send(true);
+        // Sesja sama wysyła `Bye` po sygnale zatrzymania (`F-LOW-11`).
         if let Some(handle) = self.runner_handle.take() {
-            handle.abort();
+            finish_or_abort(vec![handle.abort_handle()]);
         }
-        {
-            let mut sender_lock = self
-                .active_sender
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(sender) = sender_lock.take() {
-                let _ = sender.try_send(Message::Bye);
-            }
-        }
+        self.active_sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         let _ = self.events.send(SyncEvent::Status(SyncStatus {
             state: SyncState::Starting,
             peers: 0,
@@ -246,16 +242,20 @@ async fn run_peer_loop(
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = backoff.current();
                 }
                 {
-                    *active_sender
+                    // `stop` ustawia sygnał, zanim weźmie tę blokadę: po nim nie ma już stanu
+                    // „połączono”.
+                    let mut active = active_sender
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        Some(session.sender());
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+                    *active = Some(session.sender());
+                    let _ = events.send(SyncEvent::Status(SyncStatus {
+                        state: SyncState::Connected,
+                        peers: 1,
+                    }));
                 }
-
-                let _ = events.send(SyncEvent::Status(SyncStatus {
-                    state: SyncState::Connected,
-                    peers: 1,
-                }));
 
                 // Pętla sesji
                 let active_journal = journal.as_ref().map(|j| {
@@ -311,11 +311,8 @@ async fn run_peer_loop(
             () = tokio::time::sleep(delay) => {},
         }
     }
-
-    let _ = events.send(SyncEvent::Status(SyncStatus {
-        state: SyncState::Starting,
-        peers: 0,
-    }));
+    // Pętla kończy się tylko po `stop`, a ono samo ogłasza koniec. Drugie ogłoszenie stąd
+    // przychodziłoby z opóźnieniem, już w trakcie następnego uruchomienia.
 }
 
 /// Połączenie z Hostem: TCP, handshake i pierwsza zaszyfrowana wiadomość Hosta. Dopiero ona
@@ -373,7 +370,7 @@ async fn run_peer_session(
             tokio::select! {
                 changed = stop_rx.changed() => {
                     if stop_requested(&changed, stop_rx) {
-                        let _ = session.send(Message::Bye).await;
+                        session.shutdown().await;
                         break;
                     }
                     continue;
