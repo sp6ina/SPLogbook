@@ -401,3 +401,77 @@ async fn v160_5b_the_kns_password_stays_in_the_secret_store() {
         runtime.shutdown(Duration::from_secs(1)).await.unwrap();
     }
 }
+
+/// CI na `5b5a020`: bez Hamliba okno dostaje wskazówkę instalacji i „Zapisz” wypadał poza
+/// ekran. Przyciski są widoczne zawsze: z Hamlibem, bez niego, w każdym języku i na małym
+/// ekranie, a powód odmowy zapisu stoi obok nich.
+#[test]
+fn v160_5b_save_is_visible_without_hamlib_and_on_a_small_screen() {
+    use crate::cat::hamlib_tools::{DaemonLookup, DaemonLookupKey, DaemonProbe};
+    use crate::gui::a11y::audit::A11yTree;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    let installed = DaemonLookup {
+        rigctld: Some("/usr/bin/rigctld".into()),
+        rotctld: Some("/usr/bin/rotctld".into()),
+        flatpak: false,
+    };
+    let hamlib = RigConfig {
+        backend: RigBackendConfig::Hamlib(HamlibBackendConfig::default()),
+        ..rig("hamlib", "TS-890S", 1)
+    };
+    for lookup in [DaemonLookup::default(), installed] {
+        for screen in [egui::vec2(1024.0, 600.0), egui::vec2(1920.0, 1080.0)] {
+            for lang in Language::ALL {
+                let mut app = gui_test_app();
+                app.gui.appearance.language = lang;
+                app.gui.windows.show_cat_settings_window = true;
+                let mut station = station(vec![hamlib.clone()]);
+                station.active_rx = Some(RigTargetConfig::rig_only(RigId::new("obce").unwrap()));
+                app.config.cat_station = Some(station);
+                let key = DaemonLookupKey::new(
+                    &app.config.cat_hamlib_source,
+                    &app.config.cat_custom_rigctld_path,
+                );
+                app.cat.hamlib.daemons = DaemonProbe::with_result(key, lookup.clone());
+                let ctx = egui::Context::default();
+                ctx.enable_accesskit();
+                let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, screen);
+                let frame = |app: &mut SpLogApp, events: Vec<egui::Event>| {
+                    let input = egui::RawInput {
+                        screen_rect: Some(bounds),
+                        events,
+                        ..Default::default()
+                    };
+                    let mut output = ctx.run_ui(input, |ui| {
+                        render_cat_settings_window(app, ui.ctx());
+                    });
+                    output.textures_delta.clear();
+                    let update = output.platform_output.accesskit_update.take().unwrap();
+                    (A11yTree::from_update(&update), output.shapes)
+                };
+                for _ in 0..4 {
+                    frame(&mut app, Vec::new());
+                }
+                let (tree, shapes) = frame(&mut app, Vec::new());
+                for label in [key::BTN_SAVE, key::BTN_CLOSE] {
+                    let label = tr(label, lang);
+                    let seen = shapes.iter().any(|clipped| match &clipped.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => {
+                            let place = text.galley.rect.translate(text.pos.to_vec2());
+                            bounds.intersect(clipped.clip_rect).contains_rect(place)
+                        }
+                        _ => false,
+                    });
+                    assert!(seen, "{lang:?} {screen} {label} {lookup:?}");
+                }
+                frame(&mut app, tree.click_events(tr(key::BTN_SAVE, lang)));
+                let (tree, _) = frame(&mut app, Vec::new());
+                let refusal = tr(key::CAT_SETTINGS_VALIDATION_FAILED, lang);
+                let texts = tree.label_texts().join("\n");
+                assert!(texts.contains(&format!("⚠ {refusal}")), "{texts}");
+                assert!(app.gui.windows.show_cat_settings_window, "nothing is saved");
+            }
+        }
+    }
+}

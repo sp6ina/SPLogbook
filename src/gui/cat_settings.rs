@@ -124,7 +124,10 @@ pub fn render_cat_settings_window(app: &mut SpLogApp, ctx: &egui::Context) {
     .resizable(true)
     .show(ctx, |ui| {
         let palette = ui.palette();
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        // Przewijane są ustawienia; „Zapisz” i „Zamknij” są zawsze widoczne pod nimi.
+        let room = (ui.available_height() - FOOTER_HEIGHT).max(200.0);
+        let settings = egui::ScrollArea::vertical().max_height(room);
+        settings.show(ui, |ui| {
             ui.vertical(|ui| {
                 // Wybór radia oraz kontrola Active RX / Active TX
                 ui.group(|ui| {
@@ -303,42 +306,77 @@ pub fn render_cat_settings_window(app: &mut SpLogApp, ctx: &egui::Context) {
 
                 // Krok 7: Sterowanie rotorem (rotctld)
                 render_rotor_section(app, ui, lang);
-
-                ui.separator();
-
-                // Stopka z przyciskami Zapisz / Zamknij
-                ui.horizontal(|ui| {
-                    if ui
-                        .button(egui::RichText::new(tr(key::BTN_SAVE, lang)).strong())
-                        .clicked()
-                    {
-                        if let Err(e) = station_cfg.validate() {
-                            app.cat.test_result = Some(format!(
-                                "{}: {e}",
-                                tr(key::CAT_SETTINGS_VALIDATION_FAILED, lang)
-                            ));
-                        } else if let Some(fault) = station_cfg.rigs.iter().find_map(|rig| {
-                            kns_login_fault(rig, app.config.kenwood_lan_logins.get(&rig.id))
-                        }) {
-                            app.cat.test_result = Some(fault.text(lang));
-                        } else {
-                            // Synchronizacja legacy pól w app dla kompatybilności wstecznej
-                            sync_legacy_fields_from_rig(app, &station_cfg.rigs[current_idx]);
-                            if app.cat.connected || app.config.cat_auto_start_rigctld {
-                                cat_request = CatServiceRequest::ApplySaved;
-                            }
-                            close_req = true;
-                        }
-                    }
-                    if ui.button(tr(key::BTN_CLOSE, lang)).clicked() {
-                        close_req = true;
-                    }
-                });
             });
         });
+        render_footer(
+            ui,
+            app,
+            &station_cfg,
+            current_idx,
+            &mut close_req,
+            &mut cat_request,
+        );
     });
 
     finish_cat_settings_frame(app, station_cfg, !is_open || close_req, cat_request);
+}
+
+/// Miejsce na kreskę i wiersz przycisków pod ustawieniami.
+const FOOTER_HEIGHT: f32 = 44.0;
+
+/// Dlaczego tych ustawień nie można zapisać.
+fn save_fault(app: &SpLogApp, station: &CatStationConfig, lang: Language) -> Option<String> {
+    if let Err(e) = station.validate() {
+        let why = tr(key::CAT_SETTINGS_VALIDATION_FAILED, lang);
+        return Some(format!("{why}: {e}"));
+    }
+    let logins = &app.config.kenwood_lan_logins;
+    let mut rigs = station.rigs.iter();
+    let fault = rigs.find_map(|rig| kns_login_fault(rig, logins.get(&rig.id)))?;
+    Some(fault.text(lang))
+}
+
+/// „Zapisz” i „Zamknij” pod przewijaną treścią. Powód odmowy stoi obok przycisków, dopóki
+/// operator go nie usunie.
+fn render_footer(
+    ui: &mut egui::Ui,
+    app: &mut SpLogApp,
+    station: &CatStationConfig,
+    current_idx: usize,
+    close: &mut bool,
+    request: &mut CatServiceRequest,
+) {
+    let lang = app.gui.appearance.language;
+    ui.separator();
+    ui.horizontal(|ui| {
+        let refused = ui.id().with("cat_save_refused");
+        let save = egui::RichText::new(tr(key::BTN_SAVE, lang)).strong();
+        let clicked = ui.button(save).clicked();
+        let fault = save_fault(app, station, lang);
+        if clicked {
+            ui.data_mut(|data| data.insert_temp(refused, fault.is_some()));
+            if let Some(fault) = &fault {
+                app.cat.test_result = Some(fault.clone());
+            } else {
+                // Synchronizacja legacy pól w app dla kompatybilności wstecznej
+                sync_legacy_fields_from_rig(app, &station.rigs[current_idx]);
+                if app.cat.connected || app.config.cat_auto_start_rigctld {
+                    *request = CatServiceRequest::ApplySaved;
+                }
+                *close = true;
+            }
+        }
+        if ui.button(tr(key::BTN_CLOSE, lang)).clicked() {
+            *close = true;
+        }
+        if let Some(fault) = fault.filter(|_| ui.data(|data| data.get_temp(refused) == Some(true)))
+        {
+            let text = format!("⚠ {fault}");
+            let shown = egui::RichText::new(&text).color(ui.palette().danger);
+            let shown = ui.add(egui::Label::new(shown).truncate());
+            a11y::live_text(&shown, egui::accesskit::Live::Assertive, &text);
+        }
+    });
 }
 
 /// Najdłuższe nadawanie z programu dla tego radia (watchdog TX). Nie ma wyłącznika.
