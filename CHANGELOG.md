@@ -450,6 +450,11 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 
 ### Fixed
 
+- A `PTT ON` that the radio did not confirm is followed by `PTT OFF` at once, from every place that can
+  transmit. Before, the radio could transmit until the time limit. When `PTT ON` was not sent at all, no
+  `PTT OFF` follows, so a transmission from the microphone goes on, and the program says why.
+- After a connection lost during a transmission the program asks the radio: a radio that receives ends the
+  transmission in the program, any other answer sends `PTT OFF`.
 - `PTT OFF` goes to the radio before all other commands. It no longer waits for a reading of the radio, for
   another command or for reconnecting, and it cancels every earlier `PTT ON` that has not been sent.
 - `PTT OFF` from the window and from `Ctrl+F7` goes to the radio that transmits, not to the active tab.
@@ -972,8 +977,7 @@ releases.
 
 - PTT OFF is accepted in `requesting`, `releasing` and `unknown` states, is not blocked by a
   focused text field, cancels pending `requesting` claims cleanly, and clears the TX
-  watchdog; `shutdown` in `unknown` state attempts a bounded RX release, and a failed PTT ON
-  attempts one bounded return to RX.
+  watchdog; `shutdown` in `unknown` state attempts a bounded RX release.
 - Receive-only profiles (`capabilities.ptt == false`, e.g. `IC-R8600`, `FLEX-6700R`,
   `IC-706MKIIG`) disable the VFO panel `TX ON`/`TX OFF` buttons and are rejected in `RigHub`
   before entering `TxArbiter`, preventing an `Unknown` lock or blocking a second TX rig in

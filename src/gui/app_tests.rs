@@ -15119,6 +15119,8 @@ mod map;
 mod map_squares;
 #[path = "app_text_fit_tests.rs"]
 mod text_fit;
+#[path = "app_tx_failed_on_tests.rs"]
+mod tx_failed_on;
 #[path = "app_tx_status_tests.rs"]
 mod tx_status_view;
 

@@ -198,6 +198,9 @@ pub struct RigHub {
     tx_stop: Arc<TxStopBoard>,
     /// Bieżący pobyt arbitra w `Unknown`.
     unknown: Option<UnknownEpisode>,
+    /// Sesja radia, w której potwierdzono trwające nadawanie. Po ponownym połączeniu radio
+    /// może już odbierać.
+    owned_session: Option<u64>,
     tx_journal: TxJournal,
 }
 
@@ -249,10 +252,8 @@ impl Drop for TxTransition<'_> {
         );
         if unfinished {
             self.hub
-                .tx_arbiter
-                .set_unknown(Some(self.rig_id.clone()), TxUnknownReason::UnconfirmedState);
+                .switch_off_unconfirmed(&self.rig_id, TxUnknownReason::UnconfirmedState);
             self.hub.announce_tx(&self.rig_id, None);
-            self.hub.tx_stop.force_off(&self.rig_id);
         }
     }
 }
@@ -273,6 +274,7 @@ impl RigHub {
             cw_wpm: BTreeMap::new(),
             tx_stop: Arc::default(),
             unknown: None,
+            owned_session: None,
             tx_journal: TxJournal::default(),
         }
     }
@@ -335,6 +337,20 @@ impl RigHub {
                 })
                 .collect(),
         })
+    }
+
+    /// Radio mogło zacząć nadawać i nikt tego nie potwierdził: stan jest `Unknown`, a `PTT OFF`
+    /// wychodzi od razu, bez czekania na limit czasu nadawania. `Idle` da dopiero odczyt po OFF.
+    fn switch_off_unconfirmed(&mut self, rig_id: &RigId, reason: TxUnknownReason) {
+        self.tx_arbiter.set_unknown(Some(rig_id.clone()), reason);
+        self.track_unknown();
+        self.publish_tx();
+        let ticket = self.tx_stop.force_off(rig_id);
+        if let Some(episode) = &mut self.unknown {
+            episode
+                .off_tried
+                .insert(rig_id.clone(), ticket.requested_at());
+        }
     }
 
     /// Ogłasza zmianę stanu arbitra: zatrzaskom i subskrybentom zdarzeń.
@@ -766,6 +782,83 @@ impl RigHub {
             }
         }
         self.settle_watchdog();
+        self.settle_reconnected();
+        self.settle_after_off();
+    }
+
+    /// Łącze padło podczas nadawania i wróciło: arbiter uzgadnia się z radiem.
+    ///
+    /// Świeży odczyt „odbiera” kończy nadawanie. Odczyt „nadaje” albo jego brak nie mówi, kto
+    /// teraz nadaje: stan jest `Unknown`, a do radia idzie OFF.
+    fn settle_reconnected(&mut self) {
+        let TxArbiterState::Owned { rig_id, .. } = self.tx_arbiter.state() else {
+            self.owned_session = None;
+            return;
+        };
+        let (rig_id, Some(session)) = (rig_id.clone(), self.owned_session) else {
+            return;
+        };
+        let Some(snapshot) = self.services.get(&rig_id).map(RigServiceHandle::snapshot) else {
+            return;
+        };
+        if snapshot.lifecycle != RigServiceState::Ready || snapshot.session_generation == session {
+            return;
+        }
+        let receiving = snapshot.last_ptt_observation.is_some()
+            && snapshot.state.as_ref().is_some_and(|state| !state.ptt);
+        if !receiving || !self.end_confirmed(&rig_id) {
+            self.switch_off_unconfirmed(&rig_id, TxUnknownReason::TransportLoss);
+        }
+        self.owned_session = None;
+        self.announce_tx(&rig_id, None);
+    }
+
+    /// `Unknown` wskazanego radia kończy świeży odczyt „odbiera” wykonany po OFF, które radio
+    /// na pewno dostało w tym stanie.
+    fn settle_after_off(&mut self) {
+        let TxArbiterState::Unknown {
+            rig_id: Some(rig_id),
+            ..
+        } = self.tx_arbiter.state()
+        else {
+            return;
+        };
+        let rig_id = rig_id.clone();
+        let (Some(since), Some(handle)) =
+            (self.tx_arbiter.unknown_since(), self.services.get(&rig_id))
+        else {
+            return;
+        };
+        let snapshot = handle.snapshot();
+        let off_done = handle.tx_stop().off_done_at().filter(|at| *at >= since);
+        let reading = snapshot
+            .last_ptt_observation
+            .filter(|at| off_done.is_some_and(|off| *at >= off));
+        if snapshot.lifecycle == RigServiceState::Ready
+            && reading.is_some()
+            && snapshot.state.as_ref().is_some_and(|state| !state.ptt)
+            && self
+                .tx_arbiter
+                .resync_with_fresh_audit(&rig_id, true, reading)
+                .is_ok()
+        {
+            self.announce_tx(&rig_id, None);
+        }
+    }
+
+    /// Kończy nadawanie, o którym świeży odczyt powiedział, że już go nie ma.
+    fn end_confirmed(&mut self, rig_id: &RigId) -> bool {
+        let command_id = self.next_command_id();
+        self.tx_arbiter
+            .begin_release(rig_id, command_id)
+            .and_then(|()| {
+                self.tx_arbiter.apply_ptt_outcome(
+                    rig_id,
+                    command_id,
+                    PttCommandOutcome::ConfirmedRx,
+                )
+            })
+            .is_ok()
     }
 
     /// Uzgadnia arbiter z watchdogiem TX, który wysłał OFF poza hubem.
@@ -793,17 +886,7 @@ impl RigHub {
             TxWatchdogOutcome::Pending | TxWatchdogOutcome::Exhausted => None,
         };
         let settled = if owned && receiving.is_some() {
-            let command_id = self.next_command_id();
-            self.tx_arbiter
-                .begin_release(&rig_id, command_id)
-                .and_then(|()| {
-                    self.tx_arbiter.apply_ptt_outcome(
-                        &rig_id,
-                        command_id,
-                        PttCommandOutcome::ConfirmedRx,
-                    )
-                })
-                .is_ok()
+            self.end_confirmed(&rig_id)
         } else if owned {
             self.tx_arbiter
                 .set_unknown(Some(rig_id.clone()), TxUnknownReason::UnconfirmedState);
@@ -885,7 +968,8 @@ impl RigHub {
     /// - Brak niejawnego fallbacku na pierwsze radio w mapie.
     /// - Brak kierowania komend nadawczych na cel odbiorczy i na odwrót.
     /// - Komenda `SetPtt(true)` przechodzi dwufazową autoryzację w [`TxArbiter`].
-    /// - W przypadku błędu lub timeoutu PTT arbiter przechodzi w [`TxArbiterState::Unknown`] bez automatycznego retry.
+    /// - ON, które mogło dojść do radia i nie zostało potwierdzone, daje [`TxArbiterState::Unknown`]
+    ///   i od razu `PTT OFF`. ON nie jest ponawiane.
     /// - `SetPtt(false)` i `StopCw` idą zatrzaskiem radia ([`TxStopBoard`]), poza kolejką poleceń.
     pub async fn route_command(&mut self, cmd: RoutedRigCommand) -> Result<(), RigHubError> {
         self.route_permitted(cmd, None).await
@@ -1104,24 +1188,24 @@ impl RigHub {
                         cmd.command_id,
                         PttCommandOutcome::ConfirmedTx,
                     )?;
+                    hub.owned_session = Some(snap.session_generation);
                     hub.announce_tx(&target_rig, receiver.as_ref());
                     return Ok(());
                 }
-                // Wysłanie komendy bez fizycznego potwierdzenia TX (Unconfirmed) prowadzi do stanu Unknown!
-                let _ = hub.tx_arbiter.apply_ptt_outcome(
-                    &target_rig,
-                    cmd.command_id,
-                    PttCommandOutcome::Unconfirmed,
-                );
+                hub.switch_off_unconfirmed(&target_rig, TxUnknownReason::UnconfirmedState);
                 RigHubError::TxArbiter(TxArbiterError::StateUnknown {
                     reason: TxUnknownReason::UnconfirmedState,
                 })
             }
-            // Nic nie trafiło do radia: przepełniona kolejka, odbiornik bez nadajnika albo
-            // ON unieważnione przed wysłaniem. Żądanie wraca bezpiecznie do Idle.
+            // Nic nie trafiło do radia: sesja bez łącza, nadawanie z mikrofonu, przepełniona
+            // kolejka, odbiornik bez nadajnika, ON unieważnione przed wysłaniem albo wycofane
+            // z kolejki. Żądanie wraca do `Idle`, a OFF nie wychodzi: przerwałoby nadawanie
+            // zaczęte z radia.
             Err(
                 error @ (RigServiceError::QueueFull
                 | RigServiceError::Unsupported(_)
+                | RigServiceError::NotReady(_)
+                | RigServiceError::ExternalTransmitActive
                 | RigServiceError::CancelledByRelease { sent: false }),
             ) => {
                 let _ = hub.tx_arbiter.apply_ptt_outcome(
@@ -1135,21 +1219,27 @@ impl RigHub {
                 }
             }
             Err(RigServiceError::DeadlineExceeded) => {
-                // Krok 3b: Timeout prowadzi do bezpiecznego stanu Unknown (brak retry!)
-                hub.tx_arbiter
-                    .set_unknown(Some(target_rig.clone()), TxUnknownReason::Timeout);
+                if handle.tx_stop().withdraw(cmd.command_id) {
+                    let _ = hub.tx_arbiter.apply_ptt_outcome(
+                        &target_rig,
+                        cmd.command_id,
+                        PttCommandOutcome::Rejected,
+                    );
+                } else {
+                    // Krok 3b: Timeout prowadzi do bezpiecznego stanu Unknown (brak retry!)
+                    hub.switch_off_unconfirmed(&target_rig, TxUnknownReason::Timeout);
+                }
                 RigHubError::Service(RigServiceError::DeadlineExceeded)
             }
             Err(RigServiceError::ResponseChannelClosed | RigServiceError::ServiceShuttingDown) => {
                 // Krok 3c: Zamknięcie kanału prowadzi do Unknown
-                hub.tx_arbiter
-                    .set_unknown(Some(target_rig.clone()), TxUnknownReason::ChannelClosed);
+                hub.switch_off_unconfirmed(&target_rig, TxUnknownReason::ChannelClosed);
                 RigHubError::Service(RigServiceError::ResponseChannelClosed)
             }
             Err(e) => {
                 // Krok 3d: Błąd wykonania PTT pozostawia niejednoznaczny stan nadajnika -> Unknown (brak retry!)
-                hub.tx_arbiter.set_unknown(
-                    Some(target_rig.clone()),
+                hub.switch_off_unconfirmed(
+                    &target_rig,
                     TxUnknownReason::BackendError(e.to_string()),
                 );
                 RigHubError::Service(e)

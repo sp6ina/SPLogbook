@@ -52,8 +52,15 @@ fn arbiter_error(result: Result<(), CatRuntimeError>) -> TxArbiterError {
 
 /// Jedno radio, które nie ma odczytu PTT, po PTT ON z programu.
 async fn keyed_silent_rig() -> (CatRuntime, RigId, Arc<RigScript>) {
+    keyed_rig(false).await
+}
+
+/// Jak [`keyed_silent_rig`]; `stuck`: radio nie reaguje na `PTT OFF`, także na to, które
+/// program wysyła sam po niepotwierdzonym ON.
+async fn keyed_rig(stuck: bool) -> (CatRuntime, RigId, Arc<RigScript>) {
     let (runtime, mut rigs) = scripted_station(&["rig-1"]).await;
     let (rig_id, script) = rigs.remove(0);
+    script.stuck.store(stuck, Ordering::SeqCst);
     script.no_ptt_reading.store(true, Ordering::SeqCst);
     assert!(
         runtime
@@ -69,7 +76,17 @@ async fn keyed_silent_rig() -> (CatRuntime, RigId, Arc<RigScript>) {
 /// stanu radia i zostawia wpis z godziną.
 #[tokio::test(start_paused = true)]
 async fn v160_operator_confirms_receive_once_and_only_after_an_off() {
-    let (runtime, rig_id, script) = keyed_silent_rig().await;
+    // `Unknown`, w którym radio nie dostało jeszcze OFF: po nieudanym ON program wysyła je sam.
+    let (runtime, mut rigs) = scripted_station(&["rig-1"]).await;
+    let (rig_id, script) = rigs.remove(0);
+    script.no_ptt_reading.store(true, Ordering::SeqCst);
+    runtime
+        .hub()
+        .lock()
+        .await
+        .tx_arbiter_mut()
+        .set_unknown(Some(rig_id.clone()), TxUnknownReason::TransportLoss);
+    tokio::time::sleep(Duration::from_millis(300)).await;
     runtime.frame_logs().set_enabled(true);
     let info = unknown(&runtime).await;
     assert!(!info.needs_operator());
@@ -164,9 +181,8 @@ async fn v160_a_fresh_reading_needs_no_operator() {
 /// Radio, które po OFF dalej zgłasza nadawanie: operator nie może temu zaprzeczyć.
 #[tokio::test(start_paused = true)]
 async fn v160_operator_cannot_confirm_against_a_tx_reading() {
-    let (runtime, rig_id, script) = keyed_silent_rig().await;
+    let (runtime, rig_id, script) = keyed_rig(true).await;
     script.no_ptt_reading.store(false, Ordering::SeqCst);
-    script.stuck.store(true, Ordering::SeqCst);
     assert!(
         runtime
             .release_tx_confirmed(rig_id.clone(), LIMIT)
@@ -256,10 +272,9 @@ async fn v160_unknown_without_a_rig_needs_every_transmitter() {
 /// Nieudane kolejne OFF nie przesuwa chwili, od której stan jest nieznany.
 #[tokio::test(start_paused = true)]
 async fn v160_unknown_keeps_its_start_across_failed_offs() {
-    let (runtime, rig_id, script) = keyed_silent_rig().await;
+    let (runtime, rig_id, script) = keyed_rig(true).await;
     let since = unknown(&runtime).await.since;
     script.no_ptt_reading.store(false, Ordering::SeqCst);
-    script.stuck.store(true, Ordering::SeqCst);
     for _ in 0..3 {
         tokio::time::sleep(Duration::from_secs(1)).await;
         let _ = runtime.release_tx_confirmed(rig_id.clone(), LIMIT).await;

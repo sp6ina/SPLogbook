@@ -13,8 +13,11 @@ use crate::cat::config::CatStationConfig;
 use crate::cat::hub::{RigHubError, RigHubSnapshot};
 use crate::cat::routing::RigId;
 use crate::cat::runtime::CatRuntimeError;
-use crate::cat::service::{RigServiceState, StateFreshness, TxWatchdogOutcome, TxWatchdogStop};
+use crate::cat::service::{
+    RigServiceError, RigServiceState, StateFreshness, TxWatchdogOutcome, TxWatchdogStop,
+};
 use crate::cat::tx_arbiter::{TxArbiterError, TxArbiterState};
+use crate::cat::tx_stop::TxClaim;
 use crate::core::i18n::{Language, Msg, key, tr};
 use crate::gui::SpLogApp;
 use crate::gui::state::ToastSeverity;
@@ -154,7 +157,7 @@ impl TxShown {
     }
 }
 
-/// Mówi operatorowi, że radio nie potwierdziło odbioru po `PTT OFF` z okna.
+/// Mówi operatorowi, że radio nie potwierdziło nadawania albo odbioru po PTT z okna.
 #[derive(Clone)]
 pub(crate) struct TxOffNotices {
     notices: NoticeSender,
@@ -188,6 +191,44 @@ impl TxOffNotices {
             key::TX_OFF_UNCONFIRMED
         })
         .arg("rig", self.label(rig_id))
+    }
+
+    /// Powód, dla którego ON z okna nie zaczęło nadawania. `None`: odwołał je operator.
+    fn request_failure(
+        &self,
+        rig_id: &RigId,
+        claim: TxClaim,
+        error: &CatRuntimeError,
+    ) -> Option<Msg> {
+        let reason = match error {
+            CatRuntimeError::Hub(RigHubError::CancelledByPttOff) => return None,
+            _ if claim == TxClaim::Unconfirmed => key::TX_ON_UNCONFIRMED,
+            CatRuntimeError::Hub(
+                RigHubError::TxArbiter(TxArbiterError::ExternalTransmitActive { .. })
+                | RigHubError::Service(RigServiceError::ExternalTransmitActive),
+            ) => key::TX_ON_ALREADY_TRANSMITS,
+            CatRuntimeError::Hub(RigHubError::Service(RigServiceError::NotReady(_))) => {
+                key::TX_ON_NOT_READY
+            }
+            _ => key::TX_ON_REFUSED,
+        };
+        Some(Msg::new(reason).arg("rig", self.label(rig_id)))
+    }
+
+    /// Czeka w tle na wynik ON i pokazuje tylko niepowodzenie.
+    pub(crate) fn watch_request(
+        &self,
+        rig_id: RigId,
+        result: tokio::task::JoinHandle<(TxClaim, Result<(), CatRuntimeError>)>,
+    ) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            if let Ok((claim, Err(error))) = result.await
+                && let Some(message) = this.request_failure(&rig_id, claim, &error)
+            {
+                this.notices.send(ToastSeverity::Warning, message);
+            }
+        });
     }
 
     /// Czeka w tle na wynik OFF jednego radia i pokazuje tylko niepowodzenie.

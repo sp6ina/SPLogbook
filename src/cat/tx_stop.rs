@@ -134,6 +134,10 @@ struct LineState {
     pending_on: usize,
     /// Numery unieważnień poleceń nadawczych czekających w kolejce aktora.
     queued: BTreeMap<RigCommandId, TxPermitKind>,
+    /// Ostatnie polecenie nadawcze, które aktor przekazał sterownikowi radia.
+    dispatched: Option<RigCommandId>,
+    /// Kiedy sterownik radia ostatnio wykonał `PTT OFF`.
+    off_done_at: Option<Instant>,
     off: Lane<PttOffReport>,
     stop_cw: Lane<Result<(), RigServiceError>>,
     /// Kiedy watchdog TX sam zgłosi OFF (`None`: nie czuwa).
@@ -173,6 +177,8 @@ impl LineState {
 enum TxPermitKind {
     Ptt(u64),
     Cw(u64),
+    /// Zgłaszający przestał czekać, zanim aktor podjął polecenie: nie może już wyjść.
+    Withdrawn,
 }
 
 /// Zatrzask zatrzymania nadawania jednego radia.
@@ -242,16 +248,32 @@ impl TxStopLine {
         lock(&self.state).queued.remove(&command_id);
     }
 
+    /// Wycofuje polecenie, na które nikt już nie czeka. `true`: nie doszło do sterownika radia
+    /// i już nie dojdzie; `false`: mogło dojść.
+    pub(crate) fn withdraw(&self, command_id: RigCommandId) -> bool {
+        let mut state = lock(&self.state);
+        if let Some(kind) = state.queued.get_mut(&command_id) {
+            *kind = TxPermitKind::Withdrawn;
+        }
+        state.dispatched != Some(command_id)
+    }
+
     /// Ostatnie sprawdzenie przed wysłaniem ON albo tekstu CW: `false`, gdy po zgłoszeniu
-    /// przyszło OFF (albo `StopCw` dla tekstu) lub zatrzask właśnie czeka.
+    /// przyszło OFF (albo `StopCw` dla tekstu), zatrzask właśnie czeka albo zgłaszający
+    /// wycofał polecenie. `true` zapamiętuje polecenie jako przekazane do radia.
     pub(crate) fn may_key(&self, command_id: RigCommandId) -> bool {
         let mut state = lock(&self.state);
         let current = match state.queued.remove(&command_id) {
             Some(TxPermitKind::Ptt(epoch)) => epoch == state.ptt_epoch,
             Some(TxPermitKind::Cw(epoch)) => epoch == state.cw_epoch,
+            Some(TxPermitKind::Withdrawn) => false,
             None => true,
         };
-        current && !state.off.is_waiting()
+        let may_key = current && !state.off.is_waiting();
+        if may_key {
+            state.dispatched = Some(command_id);
+        }
+        may_key
     }
 
     /// Czeka, aż zatrzask będzie ustawiony. Bezpieczne do przerwania.
@@ -321,11 +343,23 @@ impl TxStopLine {
     /// OFF jest już zapisane: żądania, które przyszły w trakcie zapisu, dotyczą tego samego.
     pub(crate) fn absorb_off(&self) {
         let mut state = lock(&self.state);
+        state.off_done_at = Some(Instant::now());
         state.off.take();
         state.off_waits_since = None;
         if let Some(since) = state.off_served_since {
             TxStopTime::note(&mut state.figures.off_written, since.elapsed());
         }
+    }
+
+    /// Zaległe OFF wyszło po ponownym połączeniu, poza zatrzaskiem.
+    pub(crate) fn note_off_done(&self) {
+        lock(&self.state).off_done_at = Some(Instant::now());
+    }
+
+    /// Kiedy sterownik radia ostatnio wykonał `PTT OFF`. Odczyt późniejszy niż ta chwila mówi,
+    /// co radio zrobiło po OFF.
+    pub(crate) fn off_done_at(&self) -> Option<Instant> {
+        lock(&self.state).off_done_at
     }
 
     pub(crate) fn settle_off(&self, report: PttOffReport) {
@@ -461,6 +495,7 @@ impl TxPermit {
             match self.kind {
                 TxPermitKind::Ptt(epoch) => epoch == state.ptt_epoch,
                 TxPermitKind::Cw(epoch) => epoch == state.cw_epoch,
+                TxPermitKind::Withdrawn => false,
             }
         })
     }

@@ -2195,8 +2195,8 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 
-    /// `v1.6.0` 5A (`F-LOW-06`): ON zakończone błędem mogło włączyć nadajnik. Gdy klient
-    /// odejdzie, sesja wysyła OFF i radio odbiera.
+    /// `v1.6.0` 5A (`F-LOW-06`): ON zakończone błędem mogło włączyć nadajnik. Także wtedy, gdy
+    /// klient zaraz odejdzie, radio dostaje OFF i odbiera, a ON nie wraca.
     #[tokio::test]
     async fn v160_proxy_releases_an_unconfirmed_on_when_the_client_leaves() {
         use crate::cat::tx_arbiter::TxArbiterState;
@@ -2204,13 +2204,32 @@ mod tests {
         let (mut client, _stop_tx, task) = proxy_session(runtime.clone(), rig_id).await;
 
         assert_ne!(exchange(&mut client, "T 1\n").await, "RPRT 0\n");
-        assert!(matches!(
-            runtime.snapshot().tx_state,
-            TxArbiterState::Unknown { .. }
-        ));
         leave(client, task).await;
-        assert_eq!(*log.lock().unwrap(), ["SetPtt(true)", "SetPtt(false)"]);
+        let sent = log.lock().unwrap().clone();
+        assert_eq!(sent[0], "SetPtt(true)");
+        assert!(sent.len() > 1, "{sent:?}");
+        assert!(
+            sent[1..].iter().all(|command| command == "SetPtt(false)"),
+            "{sent:?}"
+        );
         assert_eq!(runtime.snapshot().tx_state, TxArbiterState::Idle);
+    }
+
+    /// `v1.6.0` 7A: po nieudanym ON radio dostaje OFF od razu, choć klient jest połączony.
+    #[tokio::test]
+    async fn v160_failed_on_from_the_proxy_ends_with_ptt_off_at_once() {
+        let (runtime, rig_id, log) = crate::cat::test_support::failing_on_runtime().await;
+        let (mut client, _stop_tx, task) = proxy_session(runtime.clone(), rig_id).await;
+        assert_ne!(exchange(&mut client, "T 1\n").await, "RPRT 0\n");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let sent = log.lock().unwrap().clone();
+        assert_eq!(sent, ["SetPtt(true)", "SetPtt(false)"]);
+        assert_eq!(
+            runtime.snapshot().tx_state,
+            crate::cat::tx_arbiter::TxArbiterState::Idle
+        );
+        leave(client, task).await;
+        assert_eq!(log.lock().unwrap().len(), 2, "nothing left to switch off");
     }
 
     /// `v1.6.0` 5A: koniec sesji nie wyłącza nadawania, które zaczął ktoś inny — ani gdy hub

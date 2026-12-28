@@ -4876,6 +4876,27 @@ mod tests {
         server.stop(Duration::from_secs(2)).await;
     }
 
+    /// `v1.6.0` 7A: nieudane ON z REST kończy się OFF, bez drugiego żądania klienta. Dotyczy
+    /// obu dróg: stanu PTT i transakcji nadawania.
+    #[tokio::test]
+    async fn v160_failed_on_from_rest_ends_with_ptt_off() {
+        use crate::cat::tx_arbiter::TxArbiterState;
+        for (method, path) in [
+            (Method::PUT, "/api/v1/rigs/rig-1/ptt"),
+            (Method::POST, "/api/v1/rig"),
+        ] {
+            let (runtime, _rig, log) = crate::cat::test_support::failing_on_runtime().await;
+            let app = build_api_router(test_api_state().with_cat_runtime(runtime.clone()));
+            let request = rig_request(method, path, &serde_json::json!({ "ptt": true }));
+            let response = call_router(&app, request).await;
+            assert!(!response.status().is_success(), "{path}: {response:?}");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let sent = log.lock().unwrap().clone();
+            assert_eq!(sent, ["SetPtt(true)", "SetPtt(false)"], "{path}");
+            assert_eq!(runtime.snapshot().tx_state, TxArbiterState::Idle, "{path}");
+        }
+    }
+
     /// Prawdziwe gniazdo: uścisk dłoni WebSocket bez klucza działa dla klienta lokalnego,
     /// a ze strony obcego pochodzenia jest odrzucany.
     #[tokio::test]

@@ -405,7 +405,7 @@ impl crate::gui::ptt_input::PttTransmitPort for PluginGateProbe {
 
 /// Powód, dla którego komunikat głosowy wtyczki nie został nadany do końca.
 #[derive(Debug)]
-enum PluginVoiceError {
+pub(super) enum PluginVoiceError {
     /// Nagranie nie dało się otworzyć, zdekodować albo odtworzyć.
     Recording(crate::media::voice_keyer::VoiceKeyerError),
     /// `TxArbiter` nie potwierdził załączenia albo zwolnienia PTT.
@@ -432,7 +432,7 @@ impl std::fmt::Display for PluginVoiceError {
 /// Kolejność: odczyt i dekodowanie pliku, dopiero potem PTT; odtwarzanie w puli wątków
 /// blokujących (nie blokuje wątków tokio, w tym awaryjnego zwolnienia PTT) z limitem
 /// [`crate::media::voice_keyer::MAX_PLUGIN_VOICE_DURATION`]; PTT jest zwalniane zawsze.
-async fn play_plugin_voice(
+pub(super) async fn play_plugin_voice(
     rt: crate::cat::runtime::CatRuntime,
     rig_id: crate::cat::routing::RigId,
     path: std::path::PathBuf,

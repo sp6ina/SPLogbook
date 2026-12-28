@@ -712,7 +712,7 @@ struct CatTransmitPort {
     runtime: crate::cat::runtime::CatRuntime,
     /// Radio aktywne: tylko ono dostaje PTT ON.
     rig_id: Option<crate::cat::routing::RigId>,
-    /// Kto mówi operatorowi, że radio nie potwierdziło odbioru po OFF.
+    /// Kto mówi operatorowi, że radio nie potwierdziło nadawania albo odbioru.
     notices: crate::gui::tx_status::TxOffNotices,
     shutting_down: bool,
 }
@@ -758,8 +758,10 @@ impl CatTransmitPort {
 impl crate::gui::ptt_input::PttTransmitPort for CatTransmitPort {
     fn request_on(&mut self) -> Result<(), crate::gui::ptt_input::PttPortError> {
         let rig_id = self.ensure_ready()?;
-        self.runtime
-            .request_tx(rig_id, std::time::Duration::from_millis(1500));
+        let result = self
+            .runtime
+            .request_tx(rig_id.clone(), std::time::Duration::from_millis(1500));
+        self.notices.watch_request(rig_id, result);
         Ok(())
     }
 

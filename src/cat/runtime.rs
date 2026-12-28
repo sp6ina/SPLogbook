@@ -685,13 +685,21 @@ impl CatRuntime {
     }
 
     /// Bezpiecznie żąda załączenia nadawania (PTT on) z pełną weryfikacją w [`crate::cat::tx_arbiter::TxArbiter`].
-    pub fn request_tx(&self, target_rig: RigId, timeout: Duration) {
-        let request = self.request_tx_confirmed(target_rig.clone(), timeout);
+    ///
+    /// Wynik można porzucić: niepotwierdzone ON kończy się `PTT OFF` bez udziału wywołującego.
+    pub(crate) fn request_tx(
+        &self,
+        target_rig: RigId,
+        timeout: Duration,
+    ) -> tokio::task::JoinHandle<(TxClaim, Result<(), CatRuntimeError>)> {
+        let request = self.request_tx_claimed(target_rig.clone(), timeout);
         tokio::spawn(async move {
-            if let Err(e) = request.await {
+            let result = request.await;
+            if let Err(e) = &result.1 {
                 log::warn!("[CatRuntime] Odrzucono załączenie TX na '{target_rig}': {e}");
             }
-        });
+            result
+        })
     }
 
     /// Czy trwa żądanie PTT ON z [`Self::request_tx`] (`10B.1g`, `F-HIGH-07`).

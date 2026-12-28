@@ -542,6 +542,8 @@ impl RigService {
     pub fn bump_session_generation(&mut self) -> u64 {
         self.session_generation = self.session_generation.wrapping_add(1);
         self.snapshot.session_generation = self.session_generation;
+        // Odczyt PTT sprzed zerwania łącza nic nie mówi o radiu po ponownym połączeniu.
+        self.snapshot.last_ptt_observation = None;
         self.session_generation
     }
 
@@ -1218,7 +1220,10 @@ impl RigService {
         if self.release_owed {
             log::warn!("[{}] Wysyłam zaległe PTT OFF po połączeniu", self.rig_id);
             self.release_owed = self.send_stop(&RigCommand::SetPtt(false)).await.is_err();
-            self.tx_release_sent |= !self.release_owed;
+            if !self.release_owed {
+                self.tx_release_sent = true;
+                self.tx_stop.note_off_done();
+            }
         }
         loop {
             let outcome = unless_stopped(
@@ -1275,17 +1280,9 @@ impl RigService {
             return;
         }
 
-        // Prawo do nadawania: starsze niż ostatnie `PTT OFF` nie trafia do radia. Od tego
-        // sprawdzenia do wysłania polecenia nie ma żadnego punktu oczekiwania.
-        let keys_transmitter = matches!(
-            req.command,
-            RigCommand::SetPtt(true) | RigCommand::SendCw(_)
-        );
-        let may_key = !keys_transmitter || self.tx_stop.may_key(req.command_id);
-
         // 1. Sprawdź, czy termin wykonania nie upłynął przed rozpoczęciem
         if tokio::time::Instant::now() >= req.deadline {
-            let _ = req.responder.send(Err(RigServiceError::DeadlineExceeded));
+            self.refuse(req, RigServiceError::DeadlineExceeded);
             return;
         }
 
@@ -1293,9 +1290,8 @@ impl RigService {
         if self.snapshot.lifecycle != RigServiceState::Ready
             && self.snapshot.lifecycle != RigServiceState::Degraded
         {
-            let _ = req
-                .responder
-                .send(Err(RigServiceError::NotReady(self.snapshot.lifecycle)));
+            let lifecycle = self.snapshot.lifecycle;
+            self.refuse(req, RigServiceError::NotReady(lifecycle));
             return;
         }
 
@@ -1307,9 +1303,8 @@ impl RigService {
                 "[{}] Odrzucono polecenie SetPtt(true) w stanie Degraded (ochrona przed emisją)",
                 self.rig_id
             );
-            let _ = req
-                .responder
-                .send(Err(RigServiceError::NotReady(self.snapshot.lifecycle)));
+            let lifecycle = self.snapshot.lifecycle;
+            self.refuse(req, RigServiceError::NotReady(lifecycle));
             return;
         }
 
@@ -1321,9 +1316,7 @@ impl RigService {
                 "[{}] Odrzucono polecenie SetPtt(true) – wykryto aktywny zewnętrzny nadajnik (External TX)",
                 self.rig_id
             );
-            let _ = req
-                .responder
-                .send(Err(RigServiceError::ExternalTransmitActive));
+            self.refuse(req, RigServiceError::ExternalTransmitActive);
             return;
         }
 
@@ -1332,11 +1325,18 @@ impl RigService {
         let remaining = if req.deadline > now {
             req.deadline - now
         } else {
-            let _ = req.responder.send(Err(RigServiceError::DeadlineExceeded));
+            self.refuse(req, RigServiceError::DeadlineExceeded);
             return;
         };
 
-        if !may_key {
+        // Prawo do nadawania: starsze niż ostatnie `PTT OFF` nie trafia do radia. Od tego
+        // sprawdzenia do wysłania polecenia nie ma żadnego punktu oczekiwania, więc odmowa w
+        // każdym wcześniejszym miejscu znaczy, że radio nie dostało nic.
+        let keys_transmitter = matches!(
+            req.command,
+            RigCommand::SetPtt(true) | RigCommand::SendCw(_)
+        );
+        if keys_transmitter && !self.tx_stop.may_key(req.command_id) {
             log::info!(
                 "[{}] Anulowano {:?}: późniejsze PTT OFF",
                 self.rig_id,
@@ -1455,6 +1455,12 @@ impl RigService {
                 let _ = req.responder.send(Err(RigServiceError::DeadlineExceeded));
             }
         }
+    }
+
+    /// Odmowa, zanim cokolwiek trafiło do radia.
+    fn refuse(&self, req: RigServiceRequest, error: RigServiceError) {
+        self.tx_stop.untag(req.command_id);
+        let _ = req.responder.send(Err(error));
     }
 
     /// Po udanej komendzie aktualizuje stan żądany (requested state).
