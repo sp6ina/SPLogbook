@@ -10,16 +10,17 @@
 //! przekazanego w [`CwCommand::Send`], więc terminal CW może pokazać, co już poszło
 //! w eter. Zamknięcie uchwytu kończy zadanie i zawsze zwalnia klucz.
 
-use crate::cat::config::{CatStationConfig, RigBackendConfig};
+use crate::cat::config::{CatStationConfig, RigBackendConfig, RigConfig};
 use crate::cat::hub::{RigHubError, RigHubSnapshot};
 use crate::cat::morse;
 use crate::cat::rig::RigCommand;
 use crate::cat::routing::RigId;
 use crate::cat::runtime::{CatRuntime, CatRuntimeError};
+use crate::cat::tx_arbiter::TxArbiterError;
 use crate::cat::winkeyer::{WinkeyerByte, WinkeyerProtocol};
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc};
@@ -60,6 +61,8 @@ pub enum CwEvent {
     /// Bufor pusty, klucz zwolniony.
     Idle,
     Error(CwKeyerError),
+    /// Klucz przerwał nadawanie po tym limicie czasu ([`CwKeyerHandle::set_limit`]).
+    LimitReached(Duration),
     /// Zadanie klucza zakończyło się (po zamknięciu uchwytu albo błędzie połączenia).
     Closed,
 }
@@ -80,6 +83,8 @@ pub enum CwKeyerError {
     /// Arbiter TX nie pozwolił nadać tekstu (inne radio nadaje, trwa żądanie albo stan TX
     /// jest nieznany).
     TxRefused(String),
+    /// Tekst razem z tym, co jeszcze czeka, trwałby dłużej, niż program pozwala nadawać.
+    TooLong,
     /// Brak połączonego radia wymaganego rodzaju jako aktywnego celu CAT.
     NoCatRig,
 }
@@ -93,6 +98,7 @@ impl std::fmt::Display for CwKeyerError {
             Self::Io(detail) => write!(f, "{detail}"),
             Self::Rejected(code) => write!(f, "RPRT {code}"),
             Self::TxRefused(detail) => write!(f, "TX refused by the arbiter: {detail}"),
+            Self::TooLong => write!(f, "the text is longer than the allowed keying time"),
             Self::NoCatRig => write!(
                 f,
                 "no connected radio of this kind is the active CAT target"
@@ -124,9 +130,51 @@ struct CwControl {
     /// Uchwyt został zamknięty: zadanie kończy się bez nadawania zaległego tekstu.
     closed: AtomicBool,
     wake: Notify,
+    /// Limit czasu nadawania kluczem, który nie nadaje przez polecenia CAT programu.
+    limit: Mutex<KeyingLimit>,
+}
+
+/// Limit czasu nadawania bez przerwy: od pierwszego tekstu do [`CwEvent::Idle`].
+#[derive(Default)]
+struct KeyingLimit {
+    limit: Option<Duration>,
+    /// Zadanie, które przerwie trwające nadawanie; `None`, gdy klucz nie nadaje.
+    alarm: Option<tokio::task::AbortHandle>,
+    /// Nadawanie przerwane przez limit, o którym okno jeszcze nie wie.
+    reached: Option<Duration>,
 }
 
 impl CwControl {
+    fn limit(&self) -> MutexGuard<'_, KeyingLimit> {
+        self.limit.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Klucz dostaje tekst: czas liczy się od pierwszego tekstu nadawania.
+    fn keying_starts(self: &Arc<Self>) {
+        let mut state = self.limit();
+        let Some(limit) = state.limit.filter(|_| state.alarm.is_none()) else {
+            return;
+        };
+        let control = Arc::clone(self);
+        let alarm = tokio::spawn(async move {
+            tokio::time::sleep(limit).await;
+            {
+                let mut state = control.limit();
+                state.alarm = None;
+                state.reached = Some(limit);
+            }
+            control.abort_epoch.fetch_add(1, Ordering::AcqRel);
+            control.signal();
+        });
+        state.alarm = Some(alarm.abort_handle());
+    }
+
+    fn keying_ends(&self) {
+        if let Some(alarm) = self.limit().alarm.take() {
+            alarm.abort();
+        }
+    }
+
     fn signal(&self) {
         self.wake.notify_one();
     }
@@ -213,6 +261,14 @@ impl CwCommands {
 
     /// Następne polecenie; `None`, gdy uchwyt został zamknięty.
     async fn recv(&mut self) -> Option<CwCommand> {
+        let command = self.next().await;
+        if matches!(command, Some(CwCommand::Send(_))) {
+            self.control.keying_starts();
+        }
+        command
+    }
+
+    async fn next(&mut self) -> Option<CwCommand> {
         loop {
             if let Some(signal) = self.priority() {
                 return signal.into_command();
@@ -323,6 +379,20 @@ impl CwKeyerHandle {
         }
     }
 
+    /// Ustawia limit czasu nadawania bez przerwy. Po nim klucz sam przerywa nadawanie i zgłasza
+    /// [`CwEvent::LimitReached`].
+    ///
+    /// Dla kluczy, które nadają poza poleceniami CAT programu. Tekst przez TCI i SmartSDR
+    /// zatrzymuje usługa radia.
+    pub fn set_limit(&self, limit: Duration) {
+        self.control.limit().limit = Some(limit);
+    }
+
+    /// Czy klucz przyjmie teraz tekst o tylu znakach.
+    pub fn has_room(&self, chars: usize) -> bool {
+        self.texts.capacity() > 0 && self.pending_chars().saturating_add(chars) <= MAX_PENDING_CHARS
+    }
+
     /// Znaki przyjęte przez klucz i jeszcze nienadane.
     pub fn pending_chars(&self) -> usize {
         self.pending_chars.load(Ordering::Relaxed)
@@ -330,7 +400,10 @@ impl CwKeyerHandle {
 
     /// Zdarzenia zebrane od ostatniego wywołania.
     pub fn drain_events(&self) -> Vec<CwEvent> {
-        let events: Vec<CwEvent> = self.events.try_iter().collect();
+        let mut events: Vec<CwEvent> = self.events.try_iter().collect();
+        if let Some(limit) = self.control.limit().reached.take() {
+            events.insert(0, CwEvent::LimitReached(limit));
+        }
         for event in &events {
             match event {
                 CwEvent::Sent(count) => {
@@ -341,7 +414,7 @@ impl CwKeyerHandle {
                 CwEvent::Idle | CwEvent::Error(_) | CwEvent::Closed => {
                     self.pending_chars.store(0, Ordering::Relaxed);
                 }
-                CwEvent::Ready(_) => {}
+                CwEvent::Ready(_) | CwEvent::LimitReached(_) => {}
             }
         }
         events
@@ -350,18 +423,20 @@ impl CwKeyerHandle {
     /// Zamyka klucz przy wyjściu z programu: zamyka kolejkę poleceń (co przerywa każde
     /// opóźnienie nadawania i porzuca zaległy tekst) i czeka (najwyżej `timeout`) na
     /// [`CwEvent::Closed`], czyli na zwolnienie klucza i PTT przez zadanie. Zwraca `true`,
-    /// gdy zamknięcie zostało potwierdzone.
+    /// gdy zamknięcie zostało potwierdzone i klucz nie zgłosił błędu.
     ///
     /// Funkcja blokuje bieżący wątek; nie wolno jej wołać z wątku roboczego tokio.
     pub fn shutdown(self, timeout: Duration) -> bool {
         self.close();
         let deadline = std::time::Instant::now() + timeout;
+        let mut clean = true;
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             match self.events.recv_timeout(left) {
                 Ok(CwEvent::Closed) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    return true;
+                    return clean;
                 }
+                Ok(CwEvent::Error(_)) => clean = false,
                 Ok(_) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return false,
             }
@@ -380,7 +455,20 @@ impl Drop for CwKeyerHandle {
     }
 }
 
-type EventSink = std::sync::mpsc::Sender<CwEvent>;
+/// Zdarzenia zadania klucza. Koniec nadawania zatrzymuje też liczenie limitu czasu.
+struct EventSink {
+    events: std::sync::mpsc::Sender<CwEvent>,
+    control: Arc<CwControl>,
+}
+
+impl EventSink {
+    fn send(&self, event: CwEvent) -> Result<(), std::sync::mpsc::SendError<CwEvent>> {
+        if matches!(event, CwEvent::Idle | CwEvent::Closed) {
+            self.control.keying_ends();
+        }
+        self.events.send(event)
+    }
+}
 
 fn channels() -> (CwKeyerHandle, CwCommands, EventSink) {
     let (text_tx, text_rx) = mpsc::channel(CW_TEXT_CAPACITY);
@@ -390,6 +478,7 @@ fn channels() -> (CwKeyerHandle, CwCommands, EventSink) {
         speed: AtomicU8::new(0),
         closed: AtomicBool::new(false),
         wake: Notify::new(),
+        limit: Mutex::default(),
     });
     let handle = CwKeyerHandle {
         texts: text_tx,
@@ -399,11 +488,15 @@ fn channels() -> (CwKeyerHandle, CwCommands, EventSink) {
     };
     let commands = CwCommands {
         texts: text_rx,
-        control,
+        control: Arc::clone(&control),
         seen_epoch: 0,
         carry: None,
     };
-    (handle, commands, ev_tx)
+    let sink = EventSink {
+        events: ev_tx,
+        control,
+    };
+    (handle, commands, sink)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1025,8 +1118,10 @@ pub fn spawn_hamlib(host: String, port: u16, wpm: u8) -> CwKeyerHandle {
                     .await
                     .map_err(|e| CwKeyerError::Io(e.to_string()))?;
                 match reply.as_deref().and_then(rprt_code) {
-                    Some(code) if code != 0 => Err(CwKeyerError::Rejected(code)),
-                    _ => Ok(()),
+                    Some(0) => Ok(()),
+                    Some(code) => Err(CwKeyerError::Rejected(code)),
+                    // Brak odpowiedzi nie jest zgodą: nie wiadomo, co zrobiło radio.
+                    None => Err(CwKeyerError::Stalled),
                 }
             }
         };
@@ -1057,6 +1152,8 @@ pub fn spawn_hamlib(host: String, port: u16, wpm: u8) -> CwKeyerHandle {
                     continue;
                 }
             };
+            // Zatrzymaj radio; radio już nie nadaje.
+            let (mut stop_requested, mut stopped) = (false, false);
             let outcome = match command {
                 CwCommand::Send(text) => {
                     let total = text.chars().count();
@@ -1066,37 +1163,62 @@ pub fn spawn_hamlib(host: String, port: u16, wpm: u8) -> CwKeyerHandle {
                     } else {
                         send(format!("b {morse}\n")).await
                     };
-                    if result.is_ok() {
-                        let _ = ev_tx.send(CwEvent::Sent(total));
-                        if !morse.is_empty() {
+                    match result {
+                        Ok(()) => {
+                            let _ = ev_tx.send(CwEvent::Sent(total));
+                            if !morse.is_empty() {
+                                keying_until = Some(keying_end(keying_until, &morse, wpm));
+                            }
+                            stopped = keying_until.is_none();
+                            Ok(())
+                        }
+                        Err(e @ CwKeyerError::Rejected(_)) => {
+                            stopped = keying_until.is_none();
+                            Err(e)
+                        }
+                        // Tekst mógł dojść do radia: zatrzymaj je. Dopóki się to nie uda, klucz
+                        // uznaje, że radio nadaje cały tekst.
+                        Err(e) => {
+                            let _ = ev_tx.send(CwEvent::Error(e));
                             keying_until = Some(keying_end(keying_until, &morse, wpm));
-                        } else if keying_until.is_none() {
-                            let _ = ev_tx.send(CwEvent::Idle);
+                            stop_requested = true;
+                            Ok(())
                         }
                     }
-                    result
                 }
                 CwCommand::Abort => {
-                    keying_until = None;
-                    let result = send("\\stop_morse\n".to_string()).await;
-                    let _ = ev_tx.send(CwEvent::Idle);
-                    result
+                    stop_requested = true;
+                    Ok(())
                 }
                 CwCommand::SetSpeed(new_wpm) => {
                     let result = send(format!("L KEYSPD {new_wpm}\n")).await;
                     if result.is_ok() {
+                        keying_until = rescaled_end(keying_until, wpm, new_wpm);
                         wpm = new_wpm;
                     }
                     result
                 }
             };
+            let mut outcome = outcome;
+            if stop_requested {
+                outcome = send("\\stop_morse\n".to_string()).await;
+                if outcome.is_ok() {
+                    keying_until = None;
+                }
+                stopped = keying_until.is_none();
+            }
             if let Err(e) = outcome {
                 let _ = ev_tx.send(CwEvent::Error(e));
             }
+            if stopped {
+                let _ = ev_tx.send(CwEvent::Idle);
+            }
         }
         // Zamknięcie uchwytu przerywa nadawanie, które radio może jeszcze mieć w kolejce
-        // `send_morse` (H-05). Odpowiedź nie zmienia wyniku zamknięcia.
-        let _ = send("\\stop_morse\n".to_string()).await;
+        // `send_morse` (H-05).
+        if let Err(e) = send("\\stop_morse\n".to_string()).await {
+            let _ = ev_tx.send(CwEvent::Error(e));
+        }
         let _ = ev_tx.send(CwEvent::Closed);
     });
     handle
@@ -1112,6 +1234,18 @@ async fn sleep_until_some(deadline: Option<tokio::time::Instant>) {
         Some(at) => tokio::time::sleep_until(at).await,
         None => std::future::pending().await,
     }
+}
+
+/// Szacowany koniec tekstu, który radio nada dalej z prędkością `to` zamiast `from`.
+fn rescaled_end(
+    keying_until: Option<tokio::time::Instant>,
+    from: u8,
+    to: u8,
+) -> Option<tokio::time::Instant> {
+    let now = tokio::time::Instant::now();
+    keying_until.map(|until| {
+        now + until.saturating_duration_since(now) * u32::from(from) / u32::from(to.max(1))
+    })
 }
 
 /// Szacowany koniec kluczowania tekstu `morse` przekazanego radiu, które nadaje
@@ -1143,6 +1277,27 @@ pub fn cat_keyer_rig(
     snapshot: &RigHubSnapshot,
     kind: CwKeyerKind,
 ) -> Option<RigId> {
+    active_keyer_rig(station, snapshot, kind).map(|rig| rig.id.clone())
+}
+
+/// Adres `rigctld` radia dla klucza [`CwKeyerKind::Hamlib`]: to samo radio, dla którego arbiter
+/// daje dzierżawę. Adres z dawnych pól konfiguracji mógł należeć do innego radia stacji.
+pub fn hamlib_keyer_rig(
+    station: Option<&CatStationConfig>,
+    snapshot: &RigHubSnapshot,
+) -> Option<(RigId, String, u16)> {
+    let rig = active_keyer_rig(station, snapshot, CwKeyerKind::Hamlib)?;
+    let RigBackendConfig::Hamlib(rigctld) = &rig.backend else {
+        return None;
+    };
+    Some((rig.id.clone(), rigctld.host.clone(), rigctld.port))
+}
+
+fn active_keyer_rig<'a>(
+    station: Option<&'a CatStationConfig>,
+    snapshot: &RigHubSnapshot,
+    kind: CwKeyerKind,
+) -> Option<&'a RigConfig> {
     let target = snapshot
         .active_tx
         .as_ref()
@@ -1158,12 +1313,16 @@ pub fn cat_keyer_rig(
         (&rig.backend, kind),
         (RigBackendConfig::Tci(_), CwKeyerKind::Tci)
             | (RigBackendConfig::FlexRadio(_), CwKeyerKind::FlexCwx)
+            | (RigBackendConfig::Hamlib(_), CwKeyerKind::Hamlib)
     );
-    matching.then(|| target.rig_id.clone())
+    matching.then_some(rig)
 }
 
 fn cat_cw_error(error: CatRuntimeError) -> CwKeyerError {
     match error {
+        CatRuntimeError::Hub(RigHubError::TxArbiter(TxArbiterError::CwTooLong { .. })) => {
+            CwKeyerError::TooLong
+        }
         CatRuntimeError::Hub(RigHubError::TxArbiter(reason)) => {
             CwKeyerError::TxRefused(reason.to_string())
         }
@@ -1269,6 +1428,7 @@ pub fn spawn_cat_keyer(
                 CwCommand::SetSpeed(new_wpm) => {
                     let result = send(RigCommand::SetCwSpeed(new_wpm)).await;
                     if result.is_ok() {
+                        keying_until = rescaled_end(keying_until, wpm, new_wpm);
                         wpm = new_wpm;
                     }
                     result
@@ -1568,6 +1728,38 @@ mod tests {
         assert!(t.as_millis() <= 200, "released {t:?} after start");
     }
 
+    /// `v1.6.0` 7A: limit czasu przerywa nadawanie kluczem na linii portu i liczy się od nowa po
+    /// zakończonym nadawaniu.
+    #[tokio::test(start_paused = true)]
+    async fn v160_the_time_limit_stops_a_line_keyer() {
+        let lines = RecordingLines::default();
+        let handle = spawn_line_keyer(lines.clone(), CwKeyerSettings::default());
+        let limit = Duration::from_secs(30);
+        handle.set_limit(limit);
+        let mut ev = Events::new(&handle);
+        assert!(matches!(ev.next().await, CwEvent::Ready(_)));
+        // Dwa krótkie nadawania z przerwą nie sumują się.
+        for _ in 0..2 {
+            handle.send(CwCommand::Send("CQ CQ CQ DE SP6INA SP6INA".to_string()));
+            let seen = ev.until(&CwEvent::Idle).await;
+            assert!(!seen.contains(&CwEvent::LimitReached(limit)));
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+        // Teksty bez przerwy liczą się razem.
+        let started = tokio::time::Instant::now();
+        for _ in 0..5 {
+            handle.send(CwCommand::Send("CQ CQ CQ DE SP6INA SP6INA ".to_string()));
+        }
+        let seen = ev.until(&CwEvent::LimitReached(limit)).await;
+        assert!(!seen.contains(&CwEvent::Idle));
+        assert!(started.elapsed() >= limit && started.elapsed() < limit * 2);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let keyed = lines.entries();
+        assert!(!last_state(&keyed, "key").1);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(lines.entries().len(), keyed.len(), "nothing more is keyed");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn closing_the_line_keyer_always_releases_key_and_ptt() {
         let lines = RecordingLines::default();
@@ -1767,6 +1959,33 @@ mod tests {
             *seen.lock().unwrap(),
             vec!["L KEYSPD 24\n", "\\stop_morse\n"]
         );
+    }
+
+    /// `v1.6.0` 7A: `rigctld`, który nie odpowiedział na tekst, mógł go nadać: to nie sukces, a
+    /// radio dostaje `\stop_morse`. Dopiero zatrzymanie kończy nadawanie.
+    #[tokio::test]
+    async fn v160_hamlib_keyer_stops_a_text_that_got_no_answer() {
+        let (port, seen) = fake_rigctld(vec!["RPRT 0\n", "", "RPRT 0\n"]).await;
+        let handle = spawn_hamlib("127.0.0.1".to_string(), port, 24);
+        let mut ev = Events::new(&handle);
+        assert!(matches!(ev.next().await, CwEvent::Ready(_)));
+        handle.send(CwCommand::Send("CQ TEST".to_string()));
+        assert!(matches!(ev.next().await, CwEvent::Error(_)));
+        assert_eq!(ev.next().await, CwEvent::Idle);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["L KEYSPD 24\n", "b CQ TEST\n", "\\stop_morse\n"]
+        );
+    }
+
+    /// Bez odpowiedzi na prędkość klucz nie jest gotowy.
+    #[tokio::test]
+    async fn v160_hamlib_keyer_is_not_ready_without_an_answer() {
+        let (port, _seen) = fake_rigctld(vec![""]).await;
+        let handle = spawn_hamlib("127.0.0.1".to_string(), port, 24);
+        let mut ev = Events::new(&handle);
+        assert!(matches!(ev.next().await, CwEvent::Error(_)));
+        assert_eq!(ev.next().await, CwEvent::Closed);
     }
 
     /// H-05: WinKeyer, który nie dokończył inicjalizacji, dostaje Host Close, żeby nie

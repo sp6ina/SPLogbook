@@ -455,6 +455,15 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
   `PTT OFF` follows, so a transmission from the microphone goes on, and the program says why.
 - After a connection lost during a transmission the program asks the radio: a radio that receives ends the
   transmission in the program, any other answer sends `PTT OFF`.
+- CW has the same protections as PTT. The transmit time limit covers it, and texts sent without a break count
+  together. A text longer than the limit gives a warning before it is sent, and a text longer than 15 minutes
+  is refused. CW is refused when the connection is lost or the radio already transmits.
+- While one radio sends a CW text, the other radio stays blocked until the end of the whole text, also of the
+  texts added later. A text that may have reached the radio in spite of an error is stopped. A stop that the
+  radio did not take is repeated.
+- The Hamlib CW keyer sends through the radio of the station, not through the address saved last in the old
+  settings. No answer from `rigctld` is an error, not a success.
+- A CAT proxy client that disconnects before the radio answers its CW text no longer leaves the radio sending.
 - `PTT OFF` goes to the radio before all other commands. It no longer waits for a reading of the radio, for
   another command or for reconnecting, and it cancels every earlier `PTT ON` that has not been sent.
 - `PTT OFF` from the window and from `Ctrl+F7` goes to the radio that transmits, not to the active tab.

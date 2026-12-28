@@ -117,7 +117,14 @@ async fn v160_2b_a_profile_asks_and_does_not_connect_by_itself() {
 async fn v160_2b_the_connection_comes_back_with_the_new_radio() {
     let (_dir, mut app, profile) = station_with_two_radios();
     app.config.cw.keyer.kind = CwKeyerKind::Hamlib;
-    app.config.cat_port = v160_closed_port();
+    // Klucz przez `rigctld` nadaje przez radio Hamlib ze stacji.
+    let rig = &mut app.config.cat_station.as_mut().unwrap().rigs[0];
+    rig.id = crate::cat::routing::RigId::new("rig-1").unwrap();
+    rig.backend = crate::cat::config::RigBackendConfig::Hamlib(crate::cat::config::HamlibConfig {
+        auto_start_rigctld: false,
+        port: v160_closed_port(),
+        ..Default::default()
+    });
     app.save_station_set(SetKind::Cw, "Home");
     let (old, _rig, log) = crate::cat::test_support::counting_runtime(true).await;
     app.cat.runtime = old;

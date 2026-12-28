@@ -5,29 +5,48 @@
 
 use super::SpLogApp;
 use crate::cat::cw_keyer::{self, CwCommand, CwEvent, CwKeyerError, CwKeyerKind, CwSendError};
+use crate::cat::morse::estimated_duration;
+use crate::cat::routing::RigId;
+use crate::cat::tx_arbiter::{CW_KEYING_MAX, TxArbiterError};
 use crate::core::i18n::{Msg, key};
 use crate::gui::cw_terminal::{CwTerminalAction, keyer_kind_label};
+use crate::gui::tx_status::minutes_seconds;
+use std::time::Duration;
+
+/// Najdłuższe czekanie w tle, aż klucz zatrzyma radio przy odłączaniu.
+const CW_CLOSE_LIMIT: Duration = Duration::from_secs(5);
+
+fn text_too_long() -> Msg {
+    Msg::new(key::CW_KEYER_TOO_LONG).arg("max", (CW_KEYING_MAX.as_secs() / 60).to_string())
+}
 
 impl SpLogApp {
     /// Podłącza klucz wybrany w ustawieniach. Błąd otwarcia portu jest zgłaszany.
     pub fn connect_cw_keyer(&mut self) {
         self.disconnect_cw_keyer();
         let settings = self.config.cw.keyer.clone();
+        let mut keyer_rig = None;
         let opened = match settings.kind {
             CwKeyerKind::WinKeyer => cw_keyer::open_winkeyer(&settings),
             CwKeyerKind::SerialDtr | CwKeyerKind::SerialRts => {
                 cw_keyer::open_serial_line(&settings)
             }
-            CwKeyerKind::Hamlib => Ok(cw_keyer::spawn_hamlib(
-                self.config.cat_host.clone(),
-                self.config.cat_port,
-                settings.wpm,
-            )),
+            // Adres `rigctld` radia ze stacji, a nie ostatnio zapisany w ustawieniach.
+            CwKeyerKind::Hamlib => cw_keyer::hamlib_keyer_rig(
+                self.config.cat_station.as_ref(),
+                &self.cat.runtime.snapshot(),
+            )
+            .map(|(rig_id, host, port)| {
+                keyer_rig = Some((settings.kind, rig_id));
+                cw_keyer::spawn_hamlib(host, port, settings.wpm)
+            })
+            .ok_or(CwKeyerError::NoCatRig),
             // F-06: enkoder CW radia SDR przez aktywne połączenie CAT i arbiter TX.
             CwKeyerKind::Tci | CwKeyerKind::FlexCwx => {
                 let snapshot = self.cat.runtime.snapshot();
                 cw_keyer::cat_keyer_rig(self.config.cat_station.as_ref(), &snapshot, settings.kind)
                     .map(|rig_id| {
+                        keyer_rig = Some((settings.kind, rig_id.clone()));
                         cw_keyer::spawn_cat_keyer(
                             self.cat.runtime.clone(),
                             rig_id,
@@ -43,6 +62,7 @@ impl SpLogApp {
         match opened {
             Ok(handle) => {
                 terminal.keyer = Some(handle);
+                terminal.keyer_rig = keyer_rig;
                 terminal.ready = false;
                 terminal.status_text =
                     Msg::new(key::CW_TERM_CONNECTING).text(self.gui.appearance.language);
@@ -62,18 +82,53 @@ impl SpLogApp {
         }
     }
 
+    /// Limit czasu nadawania radia, dla którego klucz nadaje.
+    fn cw_time_limit(&self, rig: Option<&RigId>) -> Duration {
+        let station = self.config.cat_station.as_ref();
+        station.zip(rig).map_or(
+            crate::cat::service::TX_WATCHDOG_TIMEOUT,
+            |(station, rig)| station.tx_watchdog(rig),
+        )
+    }
+
+    /// Czy tekst nadaje bufor radia za `rigctld`: przerwanie i zamknięcie klucza kończą
+    /// nadawanie dopiero wtedy, gdy radio wykona `\stop_morse`.
+    fn cw_keyed_by_rigctld(&self) -> bool {
+        matches!(
+            self.gui.dialogs.cw_terminal_dialog.keyer_rig,
+            Some((CwKeyerKind::Hamlib, _))
+        )
+    }
+
     /// Odłącza klucz; zadanie klucza zwalnia linie i zamyka WinKeyera.
     pub fn disconnect_cw_keyer(&mut self) {
-        self.release_cw_lease();
-        let terminal = &mut self.gui.dialogs.cw_terminal_dialog;
-        // Zamknięcie uchwytu przerywa każde opóźnienie nadawania i zwalnia klucz oraz PTT.
-        if terminal.keyer.take().is_some() {
-            terminal.ready = false;
-            terminal.buffer.abort();
-            terminal.status_text =
-                crate::core::i18n::tr(key::CW_TERM_DISCONNECTED, self.gui.appearance.language)
-                    .to_string();
+        if self.cw_keyed_by_rigctld()
+            && let Some(rig) = self.gui.dialogs.cw_terminal_dialog.cw_lease_rig.take()
+            && let Some(keyer) = self.gui.dialogs.cw_terminal_dialog.keyer.take()
+        {
+            let runtime = self.cat.runtime.clone();
+            tokio::task::spawn_blocking(move || {
+                if keyer.shutdown(CW_CLOSE_LIMIT) {
+                    runtime.try_end_local_cw(&rig);
+                }
+            });
+            self.show_keyer_disconnected();
+            return;
         }
+        self.release_cw_lease();
+        // Zamknięcie uchwytu przerywa każde opóźnienie nadawania i zwalnia klucz oraz PTT.
+        if self.gui.dialogs.cw_terminal_dialog.keyer.take().is_some() {
+            self.show_keyer_disconnected();
+        }
+    }
+
+    fn show_keyer_disconnected(&mut self) {
+        let lang = self.gui.appearance.language;
+        let terminal = &mut self.gui.dialogs.cw_terminal_dialog;
+        terminal.keyer_rig = None;
+        terminal.ready = false;
+        terminal.buffer.abort();
+        terminal.status_text = crate::core::i18n::tr(key::CW_TERM_DISCONNECTED, lang).to_string();
     }
 
     /// Zamknięcie klucza przy wyjściu z programu: przerwanie nadawania i ograniczone
@@ -130,16 +185,60 @@ impl SpLogApp {
             self.warn(Msg::new(key::CW_KEYER_NO_CAT_BLOCKED));
             return;
         }
+        // Aktywne jest już inne radio: klucz ma nadawać przez nie, a nie przez poprzednie.
+        let other_rig = {
+            let keyer_rig = self.gui.dialogs.cw_terminal_dialog.keyer_rig.as_ref();
+            keyer_rig.is_some_and(|(_, keyer_rig)| Some(keyer_rig) != rig.as_ref())
+        };
+        if other_rig {
+            self.connect_cw_keyer();
+        }
+        let wpm = self.config.cw.keyer.wpm;
+        let limit = self.cw_time_limit(rig.as_ref());
+        let terminal = &self.gui.dialogs.cw_terminal_dialog;
+        let Some(keyer) = terminal.keyer.as_ref() else {
+            return;
+        };
+        if !keyer.has_room(text.chars().count()) {
+            self.warn_cw_queue_full();
+            return;
+        }
+        let keyed_by_hub = matches!(
+            terminal.keyer_rig,
+            Some((CwKeyerKind::Tci | CwKeyerKind::FlexCwx, _))
+        );
+        if !keyed_by_hub {
+            keyer.set_limit(limit);
+        }
+        // Ostrzeżenie przed nadaniem, raz: przy tekście, z którym kolejka przekracza limit.
+        let waiting = &terminal.buffer.queued_text;
+        let total = estimated_duration(&format!("{waiting}{text}"), wpm);
+        if total > limit && (waiting.is_empty() || estimated_duration(waiting, wpm) <= limit) {
+            self.warn(
+                Msg::new(key::CW_KEYER_OVER_LIMIT)
+                    .arg("time", minutes_seconds(total))
+                    .arg("limit", minutes_seconds(limit)),
+            );
+        }
         // Dzierżawa tylko dla połączonego radia: w trybie samodzielnym bez połączenia nie ma
         // komu jej udzielić (audyt MED-02).
-        if rig_connected && let Some(rig_id) = rig {
-            let wpm = self.config.cw.keyer.wpm;
-            let duration =
-                crate::cat::hub::cw_lease_duration(text, wpm) + std::time::Duration::from_secs(2);
-            if let Err(error) = self.cat.runtime.try_begin_local_cw(&rig_id, duration) {
-                log::warn!("CW keying refused by the TX arbiter: {error}");
-                self.warn(Msg::new(key::CW_KEYER_TX_REFUSED).arg("err", error.to_string()));
-                return;
+        // Dla TCI i SmartSDR dzierżawę bierze hub razem z poleceniem `SendCw`.
+        if rig_connected
+            && !keyed_by_hub
+            && let Some(rig_id) = rig
+        {
+            let duration = estimated_duration(text, wpm);
+            match self.cat.runtime.try_begin_local_cw(&rig_id, duration) {
+                Ok(()) => {}
+                Err(TxArbiterError::CwTooLong { .. }) => {
+                    self.warn(text_too_long());
+                    return;
+                }
+                Err(error) => {
+                    log::warn!("CW keying refused by the TX arbiter: {error}");
+                    self.warn(Msg::new(key::CW_KEYER_TX_REFUSED).arg("err", error.to_string()));
+                    return;
+                }
             }
             self.gui.dialogs.cw_terminal_dialog.cw_lease_rig = Some(rig_id);
         }
@@ -170,10 +269,7 @@ impl SpLogApp {
                 {
                     self.release_cw_lease();
                 }
-                self.warn(
-                    Msg::new(key::CW_KEYER_QUEUE_FULL)
-                        .arg("max", cw_keyer::MAX_PENDING_CHARS.to_string()),
-                );
+                self.warn_cw_queue_full();
             }
             Err(CwSendError::Closed) => {
                 self.release_cw_lease();
@@ -183,15 +279,23 @@ impl SpLogApp {
         }
     }
 
+    fn warn_cw_queue_full(&mut self) {
+        self.warn(
+            Msg::new(key::CW_KEYER_QUEUE_FULL).arg("max", cw_keyer::MAX_PENDING_CHARS.to_string()),
+        );
+    }
+
     /// Natychmiastowe przerwanie nadawania. Zawsze dozwolone: bez dzierżawy i bez bramek,
-    /// także w stanie `Unknown`; zwalnia dzierżawę CW.
+    /// także w stanie `Unknown`. Zwalnia dzierżawę CW; gdy tekst nadaje radio za `rigctld`,
+    /// zwalnia ją dopiero [`CwEvent::Idle`] po wykonanym `\stop_morse`.
     pub fn abort_cw(&mut self) {
+        let keyed_by_rigctld = self.cw_keyed_by_rigctld();
         let terminal = &mut self.gui.dialogs.cw_terminal_dialog;
         if let Some(keyer) = terminal.keyer.as_ref() {
             keyer.send(CwCommand::Abort);
         }
         terminal.buffer.abort();
-        if let Some(rig_id) = terminal.cw_lease_rig.take() {
+        if !keyed_by_rigctld && let Some(rig_id) = terminal.cw_lease_rig.take() {
             self.cat.runtime.try_end_local_cw(&rig_id);
         }
     }
@@ -235,6 +339,12 @@ impl SpLogApp {
                     if let Some(keyer) = self.gui.dialogs.cw_terminal_dialog.keyer.as_ref() {
                         keyer.send(CwCommand::SetSpeed(wpm));
                     }
+                    // Wolniej znaczy dłużej: blokada drugiego radia obejmuje resztę tekstu.
+                    let terminal = &self.gui.dialogs.cw_terminal_dialog;
+                    if let Some(rig) = &terminal.cw_lease_rig {
+                        let left = estimated_duration(&terminal.buffer.queued_text, wpm);
+                        self.cat.runtime.try_stretch_local_cw(rig, left);
+                    }
                 }
                 CwTerminalAction::SettingsChanged => self.save_station_config(),
             }
@@ -270,13 +380,22 @@ impl SpLogApp {
                         CwKeyerError::TxRefused(detail) => {
                             Msg::new(key::CW_KEYER_TX_REFUSED).arg("err", detail)
                         }
+                        CwKeyerError::TooLong => text_too_long(),
                         other => Msg::new(key::CW_KEYER_ERROR).arg("err", other),
                     };
-                    self.release_cw_lease();
+                    // Błąd nie znaczy, że radio już nie nadaje: dzierżawę kończy `Idle` albo
+                    // `Closed`, które klucz zgłasza po zatrzymaniu.
                     self.fail(message);
+                }
+                CwEvent::LimitReached(limit) => {
+                    terminal.buffer.abort();
+                    self.warn(
+                        Msg::new(key::CW_KEYER_LIMIT_REACHED).arg("time", minutes_seconds(limit)),
+                    );
                 }
                 CwEvent::Closed => {
                     terminal.keyer = None;
+                    terminal.keyer_rig = None;
                     terminal.ready = false;
                     terminal.status_text =
                         crate::core::i18n::tr(key::CW_TERM_DISCONNECTED, lang).to_string();

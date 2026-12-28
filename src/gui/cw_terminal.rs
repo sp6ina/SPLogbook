@@ -34,6 +34,9 @@ pub struct CwTerminalDialog {
     pub ready: bool,
     /// Radio, dla którego trwa dzierżawa CW w arbitrze TX; `None`, gdy brak.
     pub cw_lease_rig: Option<crate::cat::routing::RigId>,
+    /// Radio, przez które nadaje klucz działający na radiu ze stacji (Hamlib, TCI, SmartSDR);
+    /// `None` dla klucza podłączonego do komputera.
+    pub keyer_rig: Option<(CwKeyerKind, crate::cat::routing::RigId)>,
     /// Otwarte ostrzeżenie przed włączeniem trybu „klucz samodzielny” (D-02).
     pub standalone_confirm_open: bool,
 }
@@ -48,6 +51,7 @@ impl Default for CwTerminalDialog {
             keyer: None,
             ready: false,
             cw_lease_rig: None,
+            keyer_rig: None,
             standalone_confirm_open: false,
         }
     }

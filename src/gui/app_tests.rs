@@ -15091,6 +15091,8 @@ mod data_sources;
 #[path = "app_digital_tests.rs"]
 mod digital;
 
+#[path = "app_cw_tx_tests.rs"]
+mod cw_tx;
 #[path = "app_entry_command_tests.rs"]
 mod entry_commands;
 #[path = "app_entry_data_tests.rs"]

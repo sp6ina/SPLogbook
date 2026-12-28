@@ -178,6 +178,9 @@ pub enum TxArbiterError {
     ResyncFailed(String),
     /// Radio nie ma nadajnika (odbiornik RX-only) i nie może kluczować ani załączać PTT.
     TxNotSupported { rig_id: RigId },
+    /// Tekst CW razem z tym, co radio ma jeszcze do nadania, trwałby dłużej niż
+    /// [`CW_KEYING_MAX`].
+    CwTooLong { rig_id: RigId },
 }
 
 impl fmt::Display for TxArbiterError {
@@ -226,6 +229,11 @@ impl fmt::Display for TxArbiterError {
             Self::TxNotSupported { rig_id } => {
                 write!(f, "radio '{rig_id}' nie ma nadajnika (odbiornik RX-only)")
             }
+            Self::CwTooLong { rig_id } => write!(
+                f,
+                "tekst CW dla radia '{rig_id}' jest dłuższy niż dozwolone {} min nadawania",
+                CW_KEYING_MAX.as_secs() / 60
+            ),
         }
     }
 }
@@ -253,6 +261,10 @@ pub struct TxArbiter {
     /// Dzierżawa kluczowania CW: radio może nadawać tekstem, choć arbiter nie jest w `Owned`.
     cw_lease: Option<CwLease>,
 }
+
+/// Najdłuższe nadawanie CW, na które arbiter daje dzierżawę: awaria klucza nie blokuje stacji
+/// dłużej niż ten czas. Tekst, który się w nim nie mieści, jest odrzucany.
+pub const CW_KEYING_MAX: std::time::Duration = std::time::Duration::from_mins(15);
 
 /// Dzierżawa kluczowania CW z automatycznym wygaśnięciem.
 #[derive(Debug, Clone)]
@@ -349,7 +361,8 @@ impl TxArbiter {
     ///
     /// Dzierżawa nie zmienia stanu maszyny (`Idle`/`Owned`), lecz blokuje jednocześnie
     /// żądania PTT oraz kluczowanie z innego radia. Wygasa po `duration`, więc awaria
-    /// klucza nie blokuje stacji na stałe.
+    /// klucza nie blokuje stacji na stałe. Kolejny tekst tego samego radia czeka w buforze,
+    /// aż skończy się poprzedni, więc czasy się sumują, najwyżej do [`CW_KEYING_MAX`].
     pub fn begin_cw(
         &mut self,
         rig_id: &RigId,
@@ -383,18 +396,42 @@ impl TxArbiter {
                 });
             }
         }
-        // Kolejny tekst tego samego radia nigdy nie skraca trwającej dzierżawy: nadajnik
-        // może jeszcze kluczować wcześniejszy, dłuższy tekst z bufora radia.
-        let requested_until = tokio::time::Instant::now() + duration;
-        let until = match self.active_cw_lease() {
-            Some(lease) if &lease.rig_id == rig_id => lease.until.max(requested_until),
-            _ => requested_until,
-        };
+        let total = self.cw_lease_remaining().unwrap_or_default() + duration;
+        if total > CW_KEYING_MAX {
+            return Err(TxArbiterError::CwTooLong {
+                rig_id: rig_id.clone(),
+            });
+        }
         self.cw_lease = Some(CwLease {
             rig_id: rig_id.clone(),
-            until,
+            until: tokio::time::Instant::now() + total,
         });
         Ok(())
+    }
+
+    /// Cofa [`Self::begin_cw`] tekstu, który na pewno nie trafił do radia. Dzierżawa
+    /// wcześniejszych tekstów zostaje.
+    pub fn undo_cw(&mut self, rig_id: &RigId, duration: std::time::Duration) {
+        if let Some(lease) = self
+            .cw_lease
+            .as_mut()
+            .filter(|lease| &lease.rig_id == rig_id)
+        {
+            match lease.until.checked_sub(duration) {
+                Some(until) if until > tokio::time::Instant::now() => lease.until = until,
+                _ => self.cw_lease = None,
+            }
+        }
+    }
+
+    /// Wydłuża trwającą dzierżawę, gdy radio nada resztę tekstu wolniej. Nigdy jej nie skraca.
+    pub fn stretch_cw(&mut self, rig_id: &RigId, remaining: std::time::Duration) {
+        let until = tokio::time::Instant::now() + remaining.min(CW_KEYING_MAX);
+        if self.cw_lease_rig() == Some(rig_id)
+            && let Some(lease) = &mut self.cw_lease
+        {
+            lease.until = lease.until.max(until);
+        }
     }
 
     /// Kończy dzierżawę CW wskazanego radia (np. po `StopCw` albo błędzie wysyłki).
@@ -1039,7 +1076,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn shorter_cw_text_of_the_same_rig_never_shortens_the_lease() {
+    async fn next_cw_texts_of_the_same_rig_add_up_in_the_lease() {
         let rig = RigId::new("RIG_CW_EXTEND").unwrap();
         let other = RigId::new("RIG_CW_EXTEND_OTHER").unwrap();
         let mut arbiter = TxArbiter::new();
@@ -1052,10 +1089,10 @@ mod tests {
             .unwrap();
         assert_eq!(
             arbiter.cw_lease_remaining(),
-            Some(std::time::Duration::from_secs(60))
+            Some(std::time::Duration::from_secs(62))
         );
 
-        tokio::time::advance(std::time::Duration::from_secs(10)).await;
+        tokio::time::advance(std::time::Duration::from_secs(61)).await;
         assert_eq!(arbiter.cw_lease_rig(), Some(&rig));
         assert!(
             arbiter
@@ -1063,13 +1100,36 @@ mod tests {
                 .is_err()
         );
 
-        // Dłuższy tekst wydłuża dzierżawę.
         arbiter
             .begin_cw(&rig, std::time::Duration::from_secs(120))
             .unwrap();
         assert_eq!(
             arbiter.cw_lease_remaining(),
-            Some(std::time::Duration::from_secs(120))
+            Some(std::time::Duration::from_secs(121))
         );
+
+        // Tekst, który nie mieści się w dozwolonym czasie, nie zmienia dzierżawy.
+        let refused = arbiter.begin_cw(&rig, CW_KEYING_MAX);
+        assert_eq!(
+            refused,
+            Err(TxArbiterError::CwTooLong {
+                rig_id: rig.clone()
+            })
+        );
+        // Tekst, który nie doszedł do radia, zabiera tylko swój czas.
+        arbiter.undo_cw(&rig, std::time::Duration::from_secs(120));
+        assert_eq!(
+            arbiter.cw_lease_remaining(),
+            Some(std::time::Duration::from_secs(1))
+        );
+        // Wolniejsze nadawanie wydłuża dzierżawę, a szybsze jej nie skraca.
+        arbiter.stretch_cw(&rig, std::time::Duration::from_secs(9));
+        arbiter.stretch_cw(&rig, std::time::Duration::from_secs(3));
+        assert_eq!(
+            arbiter.cw_lease_remaining(),
+            Some(std::time::Duration::from_secs(9))
+        );
+        arbiter.undo_cw(&rig, std::time::Duration::from_secs(20));
+        assert_eq!(arbiter.cw_lease_rig(), None);
     }
 }

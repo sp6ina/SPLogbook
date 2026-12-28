@@ -138,6 +138,10 @@ struct LineState {
     dispatched: Option<RigCommandId>,
     /// Kiedy sterownik radia ostatnio wykonał `PTT OFF`.
     off_done_at: Option<Instant>,
+    /// Aktor przekazał radiu tekst CW i nie wiadomo, żeby się skończył.
+    cw_open: bool,
+    /// Nadawanie tekstu CW skończyło się przed czasem; hub jeszcze tego nie odebrał.
+    cw_over: bool,
     off: Lane<PttOffReport>,
     stop_cw: Lane<Result<(), RigServiceError>>,
     /// Kiedy watchdog TX sam zgłosi OFF (`None`: nie czuwa).
@@ -263,7 +267,8 @@ impl TxStopLine {
     /// wycofał polecenie. `true` zapamiętuje polecenie jako przekazane do radia.
     pub(crate) fn may_key(&self, command_id: RigCommandId) -> bool {
         let mut state = lock(&self.state);
-        let current = match state.queued.remove(&command_id) {
+        let queued = state.queued.remove(&command_id);
+        let current = match queued {
             Some(TxPermitKind::Ptt(epoch)) => epoch == state.ptt_epoch,
             Some(TxPermitKind::Cw(epoch)) => epoch == state.cw_epoch,
             Some(TxPermitKind::Withdrawn) => false,
@@ -272,8 +277,23 @@ impl TxStopLine {
         let may_key = current && !state.off.is_waiting();
         if may_key {
             state.dispatched = Some(command_id);
+            if matches!(queued, Some(TxPermitKind::Cw(_))) {
+                state.cw_open = true;
+                state.cw_over = false;
+            }
         }
         may_key
+    }
+
+    /// Radio nie nadaje już tekstu CW: wykonało `StopCw` albo od dłuższej chwili odbiera.
+    pub(crate) fn note_cw_over(&self) {
+        let mut state = lock(&self.state);
+        state.cw_over |= std::mem::take(&mut state.cw_open);
+    }
+
+    /// Czy od ostatniego pytania nadawanie tekstu CW skończyło się przed czasem.
+    pub(crate) fn take_cw_over(&self) -> bool {
+        std::mem::take(&mut lock(&self.state).cw_over)
     }
 
     /// Czeka, aż zatrzask będzie ustawiony. Bezpieczne do przerwania.

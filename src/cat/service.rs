@@ -396,9 +396,107 @@ pub struct RigService {
     /// `PTT OFF` nie dało się wysłać (brak łącza): wychodzi zaraz po połączeniu, przed
     /// pierwszym odczytem (`3.1`).
     release_owed: bool,
+    /// `StopCw` nie dało się wysłać: wychodzi razem z zaległym `PTT OFF`.
+    stop_cw_owed: bool,
+    /// Nadawanie tekstu CW z bufora radia.
+    cw: CwTiming,
     /// Zatrzask zatrzymania nadawania: obsługiwany przed każdym poleceniem (`3.1`).
     tx_stop: Arc<TxStopLine>,
     _tx_stop_closer: TxStopCloser,
+}
+
+/// Tyle po szacowanym końcu tekstu CW odczyt „nadaje” dotyczy jeszcze tego tekstu.
+const CW_TAIL: Duration = Duration::from_secs(2);
+/// Radio, które tak długo bez przerwy odbiera, skończyło tekst. Odstęp między słowami przy
+/// najwolniejszym nadawaniu trwa krócej.
+const CW_RECEIVES: Duration = Duration::from_secs(3);
+/// Najmniejsza liczba odczytów w [`CW_RECEIVES`]: jeden mógł trafić w przerwę między znakami.
+const CW_RECEIVES_READINGS: u32 = 8;
+
+/// Szacowany przebieg nadawania tekstów CW, które radio dostało od programu.
+///
+/// Radio potwierdza przyjęcie tekstu do bufora, a nie jego koniec, więc czas wynika z tekstu
+/// i prędkości. Kolejny tekst zaczyna się po poprzednim.
+#[derive(Debug, Default)]
+struct CwTiming {
+    /// Prędkość przyjęta przez radio; `None`: nieznana, więc liczona najwolniejsza.
+    wpm: Option<u8>,
+    /// Początek nadawania bez przerwy i jego szacowany koniec.
+    span: Option<(tokio::time::Instant, tokio::time::Instant)>,
+    /// Watchdog TX czuwa z powodu tekstu CW, a nie PTT.
+    watched: bool,
+    /// Radio pokazało już nadawanie tego tekstu.
+    seen_tx: bool,
+    /// Od kiedy i w ilu kolejnych odczytach radio odbiera.
+    receives: Option<(tokio::time::Instant, u32)>,
+}
+
+impl CwTiming {
+    /// Dolicza tekst przekazany radiu. Zwraca początek i koniec całego nadawania.
+    fn add(&mut self, text: &str) -> (tokio::time::Instant, tokio::time::Instant) {
+        let now = tokio::time::Instant::now();
+        let wpm = self.wpm.unwrap_or(crate::cat::morse::MIN_WPM);
+        let (start, from) = match self.span {
+            Some((start, until)) if until > now => (start, until),
+            _ => {
+                self.seen_tx = false;
+                (now, now)
+            }
+        };
+        self.receives = None;
+        let until = from + crate::cat::morse::estimated_duration(text, wpm);
+        self.span = Some((start, until));
+        (start, until)
+    }
+
+    /// Nowa prędkość dotyczy też reszty tekstu z bufora radia.
+    fn set_wpm(&mut self, wpm: u8) {
+        let before = self.wpm.replace(wpm).unwrap_or(crate::cat::morse::MIN_WPM);
+        let now = tokio::time::Instant::now();
+        if let Some((_, until)) = &mut self.span
+            && *until > now
+        {
+            *until = now + (*until - now) * u32::from(before) / u32::from(wpm.max(1));
+        }
+    }
+
+    /// Czy radio może nadawać tekst.
+    fn keying(&self) -> bool {
+        self.span
+            .is_some_and(|(_, until)| until > tokio::time::Instant::now())
+    }
+
+    /// Czy odczyt „nadaje” może dotyczyć tekstu programu, a nie mikrofonu albo manipulatora.
+    fn explains_tx(&self) -> bool {
+        self.span
+            .is_some_and(|(_, until)| until + CW_TAIL > tokio::time::Instant::now())
+    }
+
+    /// Tekst skończył się teraz.
+    fn finish(&mut self) {
+        let now = tokio::time::Instant::now();
+        if let Some((_, until)) = &mut self.span {
+            *until = (*until).min(now);
+        }
+        self.receives = None;
+    }
+
+    /// Świeży odczyt PTT w trakcie nadawania tekstu. `true`: radio skończyło przed czasem,
+    /// bo nadaje szybciej, niż program zakładał.
+    fn observe(&mut self, transmits: bool) -> bool {
+        if transmits {
+            self.seen_tx = true;
+            self.receives = None;
+            return false;
+        }
+        if !self.seen_tx || !self.keying() {
+            return false;
+        }
+        let now = tokio::time::Instant::now();
+        let (since, readings) = self.receives.map_or((now, 1), |(at, n)| (at, n + 1));
+        self.receives = Some((since, readings));
+        readings >= CW_RECEIVES_READINGS && now - since >= CW_RECEIVES
+    }
 }
 
 /// Zamyka zatrzask razem z aktorem (także po panice i `abort()`), żeby czekający na wynik
@@ -511,6 +609,8 @@ impl RigService {
             tx_seen_tx: false,
             tx_release_sent: false,
             release_owed: false,
+            stop_cw_owed: false,
+            cw: CwTiming::default(),
             frame_log,
             tx_stop: Arc::clone(&tx_stop),
             _tx_stop_closer: TxStopCloser(Arc::clone(&tx_stop)),
@@ -636,7 +736,28 @@ impl RigService {
 
     /// Zaczyna czuwanie nad nadawaniem, które właśnie włącza program.
     fn arm_watchdog(&mut self) {
-        let at = tokio::time::Instant::now() + self.tx_watchdog_limit;
+        self.cw.watched = false;
+        self.arm_watchdog_at(tokio::time::Instant::now() + self.tx_watchdog_limit);
+    }
+
+    /// Tekst CW trafia do radia: teksty bez przerwy liczą się razem, a gdy nie mieszczą się
+    /// w limicie czasu, watchdog zatrzyma je po nim.
+    fn begin_cw_text(&mut self, text: &str) {
+        let (start, until) = self.cw.add(text);
+        if self.snapshot.tx_watchdog_at.is_some() {
+            return;
+        }
+        let limit = start + self.tx_watchdog_limit;
+        if until > limit {
+            self.cw.watched = true;
+            self.arm_watchdog_at(limit);
+        } else if self.snapshot.tx_watchdog_stop.take().is_some() {
+            self.snapshot.tx_watchdog_expired = false;
+            let _ = self.snapshot_tx.send(self.snapshot.clone());
+        }
+    }
+
+    fn arm_watchdog_at(&mut self, at: tokio::time::Instant) {
         self.tx_seen_tx = false;
         self.tx_release_sent = false;
         self.tx_stop.set_alarm(Some(at));
@@ -784,9 +905,14 @@ impl RigService {
         // Watchdog TX: epizod nadawania kończy się dopiero po potwierdzonym RX, który nastąpił
         // po faktycznie zaobserwowanym TX. Sam brak TX w telemetrii (także buforowany stan
         // bez odczytu PTT w tym cyklu) nie kasuje czuwania.
+        // Między znakami tekstu CW radio na chwilę odbiera: to też nie jest koniec nadawania.
+        if ptt_fresh && self.cw.observe(state.ptt) {
+            self.cw.finish();
+            self.tx_stop.note_cw_over();
+        }
         if state.ptt {
             self.tx_seen_tx = true;
-        } else if (self.tx_seen_tx || self.tx_release_sent) && ptt_fresh {
+        } else if (self.tx_seen_tx || self.tx_release_sent) && ptt_fresh && !self.cw.keying() {
             self.disarm_watchdog();
         }
 
@@ -920,7 +1046,9 @@ impl RigService {
                 () = self.tx_stop.requested() => {
                     self.stop_transmitting().await;
                     // OFF nie wyszło, bo nie ma łącza: nie czekaj na koniec odczekiwania.
-                    if self.release_owed && let Some((deadline, _)) = &mut reconnect_deadline {
+                    if (self.release_owed || self.stop_cw_owed)
+                        && let Some((deadline, _)) = &mut reconnect_deadline
+                    {
                         *deadline = tokio::time::Instant::now();
                     }
                 }
@@ -1076,6 +1204,10 @@ impl RigService {
                 // Polling cykliczny stanu transceivera (wyłącznie w stanie Ready)
                 _ = interval.tick() => {
                     if self.snapshot.lifecycle == RigServiceState::Ready {
+                        if self.stop_cw_owed {
+                            log::warn!("[{}] Ponawiam StopCw, którego radio nie wykonało", self.rig_id);
+                            let _ = self.stop_cw_text().await;
+                        }
                         let poll_gen = self.session_generation;
                         let poll_timeout = Duration::from_millis(1500);
                         let poll_res = match unless_stopped(
@@ -1225,6 +1357,10 @@ impl RigService {
                 self.tx_stop.note_off_done();
             }
         }
+        if self.stop_cw_owed {
+            log::warn!("[{}] Wysyłam zaległe StopCw po połączeniu", self.rig_id);
+            let _ = self.stop_cw_text().await;
+        }
         loop {
             let outcome = unless_stopped(
                 &mut self.shutdown_rx,
@@ -1295,13 +1431,17 @@ impl RigService {
             return;
         }
 
-        // 2b. Ochrona PTT: stan Degraded kategorycznie zabrania załączania PTT ON (CAT-017)
-        if self.snapshot.lifecycle == RigServiceState::Degraded
-            && matches!(req.command, RigCommand::SetPtt(true))
-        {
+        let keys_transmitter = matches!(
+            req.command,
+            RigCommand::SetPtt(true) | RigCommand::SendCw(_)
+        );
+
+        // 2b. Ochrona PTT: stan Degraded kategorycznie zabrania nadawania, także CW (CAT-017)
+        if self.snapshot.lifecycle == RigServiceState::Degraded && keys_transmitter {
             log::warn!(
-                "[{}] Odrzucono polecenie SetPtt(true) w stanie Degraded (ochrona przed emisją)",
-                self.rig_id
+                "[{}] Odrzucono polecenie {:?} w stanie Degraded (ochrona przed emisją)",
+                self.rig_id,
+                req.command
             );
             let lifecycle = self.snapshot.lifecycle;
             self.refuse(req, RigServiceError::NotReady(lifecycle));
@@ -1319,6 +1459,28 @@ impl RigService {
             self.refuse(req, RigServiceError::ExternalTransmitActive);
             return;
         }
+        // To samo dla tekstu CW, o ile odczyt nie dotyczy nadawania, które zaczął program.
+        if matches!(req.command, RigCommand::SendCw(_))
+            && self.snapshot.state.as_ref().is_some_and(|s| s.ptt)
+            && self.snapshot.tx_watchdog_at.is_none()
+            && !self.cw.explains_tx()
+        {
+            log::warn!(
+                "[{}] Odrzucono tekst CW – radio nadaje z zewnątrz (External TX)",
+                self.rig_id
+            );
+            self.refuse(req, RigServiceError::ExternalTransmitActive);
+            return;
+        }
+
+        // Zaległe `StopCw` nie może wyjść po nowym tekście: przerwałoby go w połowie.
+        if matches!(req.command, RigCommand::SendCw(_))
+            && self.stop_cw_owed
+            && let Err(error) = self.stop_cw_text().await
+        {
+            self.refuse(req, error);
+            return;
+        }
 
         // 3. Oblicz pozostały czas do deadline
         let now = tokio::time::Instant::now();
@@ -1332,10 +1494,6 @@ impl RigService {
         // Prawo do nadawania: starsze niż ostatnie `PTT OFF` nie trafia do radia. Od tego
         // sprawdzenia do wysłania polecenia nie ma żadnego punktu oczekiwania, więc odmowa w
         // każdym wcześniejszym miejscu znaczy, że radio nie dostało nic.
-        let keys_transmitter = matches!(
-            req.command,
-            RigCommand::SetPtt(true) | RigCommand::SendCw(_)
-        );
         if keys_transmitter && !self.tx_stop.may_key(req.command_id) {
             log::info!(
                 "[{}] Anulowano {:?}: późniejsze PTT OFF",
@@ -1351,8 +1509,10 @@ impl RigService {
         // 4. Wykonaj polecenie na backendzie z bounded timeoutem oraz uwzględnieniem docelowego odbiornika
         // Watchdog TX: czuwanie zaczyna się już przy próbie wejścia w nadawanie, aby objąć
         // także radio, które przyjęło komendę, lecz nie potwierdziło stanu TX.
-        if matches!(req.command, RigCommand::SetPtt(true)) {
-            self.arm_watchdog();
+        match &req.command {
+            RigCommand::SetPtt(true) => self.arm_watchdog(),
+            RigCommand::SendCw(text) => self.begin_cw_text(text),
+            _ => {}
         }
         let cmd_gen = self.session_generation;
         let exec_res = tokio::select! {
@@ -1415,6 +1575,9 @@ impl RigService {
                     return;
                 }
 
+                if let RigCommand::SetCwSpeed(wpm) = req.command {
+                    self.cw.set_wpm(wpm);
+                }
                 self.note_requested_state(&req.command);
                 let _ = req.responder.send(Ok(()));
             }
@@ -1437,6 +1600,11 @@ impl RigService {
                 {
                     self.disarm_watchdog();
                     let _ = self.snapshot_tx.send(self.snapshot.clone());
+                }
+                if matches!(req.command, RigCommand::SendCw(_))
+                    && matches!(e, crate::cat::rig::RigError::Unsupported { .. })
+                {
+                    self.cw.finish();
                 }
                 let svc_err = match e {
                     crate::cat::rig::RigError::Unsupported { .. } => {
@@ -1522,9 +1690,12 @@ impl RigService {
         } else {
             None
         };
-        if work.stop_cw {
-            let result = self.send_stop(&RigCommand::StopCw).await;
-            self.tx_stop.settle_stop_cw(result);
+        // OFF kończy całe nadawanie, więc także tekst, który radio ma w buforze.
+        if work.stop_cw || (work.ptt_off && self.cw.keying()) {
+            let result = self.stop_cw_text().await;
+            if work.stop_cw {
+                self.tx_stop.settle_stop_cw(result);
+            }
         }
         let Some(result) = ptt_off else {
             return;
@@ -1535,7 +1706,7 @@ impl RigService {
                 tokio::time::timeout(TX_STOP_VERIFY_LIMIT, self.verify_ptt()).await
             && self.session_generation == generation
         {
-            let receiving = !state.ptt && self.backend.ptt_reading_fresh();
+            let receiving = !state.ptt && self.backend.ptt_reading_fresh() && !self.cw.keying();
             self.update_state(state);
             rx_confirmed_at = receiving
                 .then_some(self.snapshot.last_ptt_observation)
@@ -1548,6 +1719,19 @@ impl RigService {
             result,
             rx_confirmed_at,
         });
+    }
+
+    /// Zatrzymuje tekst CW. Niewykonane `StopCw` czeka na powrót łącza.
+    async fn stop_cw_text(&mut self) -> Result<(), RigServiceError> {
+        let result = self.send_stop(&RigCommand::StopCw).await;
+        self.stop_cw_owed = !matches!(result, Ok(()) | Err(RigServiceError::Unsupported(_)));
+        if !self.stop_cw_owed {
+            self.cw.finish();
+            self.tx_stop.note_cw_over();
+            // Czuwanie kończy pierwszy odczyt RX, także gdy radio nie zdążyło pokazać TX.
+            self.tx_release_sent |= self.cw.watched;
+        }
+        result
     }
 
     /// Jedno polecenie zatrzymania w sterowniku radia, z własnym limitem czasu.

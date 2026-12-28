@@ -852,6 +852,14 @@ impl CatRuntime {
         }
     }
 
+    /// Wydłuża trwającą dzierżawę lokalnego klucza do `remaining`, gdy reszta tekstu pójdzie
+    /// wolniej. Zajęty hub kończy próbę bez zmiany.
+    pub fn try_stretch_local_cw(&self, target_rig: &RigId, remaining: Duration) {
+        if let Ok(mut hub) = self.hub.try_lock() {
+            hub.stretch_local_cw(target_rig, remaining);
+        }
+    }
+
     /// Synchroniczne zwolnienie dzierżawy CW.
     ///
     /// Gdy muteks huba jest chwilowo zajęty (np. przez polling CAT), zwolnienie jest

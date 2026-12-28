@@ -138,6 +138,7 @@ pub fn map_cat_error_to_hamlib(err: &crate::cat::runtime::CatRuntimeError) -> Ha
             RigHubError::Routing(_) => HamlibErrorCode::InvalidParameter,
             RigHubError::CancelledByPttOff => HamlibErrorCode::Rejected,
             RigHubError::TxArbiter(tx_err) => match tx_err {
+                TxArbiterError::CwTooLong { .. } => HamlibErrorCode::InvalidParameter,
                 TxArbiterError::Busy { .. }
                 | TxArbiterError::AlreadyRequesting { .. }
                 | TxArbiterError::AlreadyOwned { .. }
@@ -835,20 +836,30 @@ impl ProxyTxGuard {
         rt.release_tx_claimed(rig_id.clone(), *claim, PROXY_CAT_TIMEOUT)
     }
 
-    /// Odnotowuje wykonane polecenie CW tej sesji.
-    fn track_cw(
+    /// Wykonuje polecenie tej sesji. Tekst CW uzbraja strażnika przed wysłaniem: sesja może się
+    /// skończyć, zanim radio odpowie, a tekst bez odpowiedzi też mógł dojść.
+    async fn execute(
         &mut self,
-        command: &crate::cat::rig::RigCommand,
-        runtime: &crate::cat::runtime::CatRuntime,
+        command: crate::cat::rig::RigCommand,
+        rt: &crate::cat::runtime::CatRuntime,
         rig_id: &crate::cat::routing::RigId,
-    ) {
-        match command {
-            crate::cat::rig::RigCommand::SendCw(_) => {
-                self.cw_keying = Some((runtime.clone(), rig_id.clone()));
-            }
-            crate::cat::rig::RigCommand::StopCw => self.cw_keying = None,
+    ) -> Result<(), crate::cat::runtime::CatRuntimeError> {
+        let keys = matches!(command, crate::cat::rig::RigCommand::SendCw(_));
+        let stops = matches!(command, crate::cat::rig::RigCommand::StopCw);
+        let previous = self.cw_keying.clone();
+        if keys {
+            self.cw_keying = Some((rt.clone(), rig_id.clone()));
+        }
+        let result = rt
+            .execute_cmd_for_rig(rig_id.clone(), command, PROXY_CAT_TIMEOUT)
+            .await;
+        match &result {
+            Ok(()) if stops => self.cw_keying = None,
+            // Odrzucony tekst nie odbiera sesji tekstu, który już nadaje.
+            Err(error) if keys && cw_never_sent(error) => self.cw_keying = previous,
             _ => {}
         }
+        result
     }
 
     /// Zatrzymuje CW tej sesji (jeśli je rozpoczęła) i zwalnia jej TX (jeśli je załączyła),
@@ -878,6 +889,25 @@ impl ProxyTxGuard {
             }
         }
     }
+}
+
+/// Czy po tym błędzie tekst CW na pewno nie trafił do radia.
+fn cw_never_sent(error: &crate::cat::runtime::CatRuntimeError) -> bool {
+    use crate::cat::hub::RigHubError;
+    use crate::cat::service::RigServiceError;
+    matches!(
+        error,
+        crate::cat::runtime::CatRuntimeError::Hub(
+            RigHubError::TxArbiter(_)
+                | RigHubError::CancelledByPttOff
+                | RigHubError::RigNotFound(_)
+                | RigHubError::Service(
+                    RigServiceError::Unsupported(_)
+                        | RigServiceError::NotReady(_)
+                        | RigServiceError::QueueFull
+                )
+        )
+    )
 }
 
 impl Drop for ProxyTxGuard {
@@ -1154,21 +1184,13 @@ async fn serve_client(
                                     execution_error = Some(HamlibErrorCode::FunctionNotAvailable);
                                     break;
                                 };
-                                if let Err(e) = rt
-                                    .execute_cmd_for_rig(
-                                        r_id.clone(),
-                                        rig_cmd.clone(),
-                                        PROXY_CAT_TIMEOUT,
-                                    )
-                                    .await
-                                {
+                                if let Err(e) = guard.execute(rig_cmd.clone(), rt, r_id).await {
                                     log::warn!(
                                         "[HamlibProxy] Błąd polecenia {rig_cmd:?} na '{r_id}': {e}"
                                     );
                                     execution_error = Some(map_cat_error_to_hamlib(&e));
                                     break;
                                 }
-                                guard.track_cw(rig_cmd, rt, r_id);
                             }
                         }
 
@@ -2548,6 +2570,22 @@ mod tests {
         );
         let _ = task.await;
         assert_eq!(runtime.hub().lock().await.tx_arbiter().cw_lease_rig(), None);
+    }
+
+    /// `v1.6.0` 7A: sesja przerwana, zanim radio potwierdziło tekst, zatrzymuje go w radiu.
+    #[tokio::test]
+    async fn v160_proxy_stops_cw_that_the_radio_has_not_answered() {
+        let (runtime, rig_id, log) =
+            crate::cat::test_support::slow_cw_runtime(std::time::Duration::from_secs(5)).await;
+        let (mut client, _stop_tx, task) = proxy_session(runtime.clone(), rig_id).await;
+        client.write_all(b"b CQ TEST\n").await.unwrap();
+        assert!(crate::cat::test_support::wait_for_entry(&log, "SendCw(\"CQ TEST\")").await);
+        task.abort();
+        assert!(
+            crate::cat::test_support::wait_for_entry(&log, "StopCw").await,
+            "{:?}",
+            log.lock().unwrap()
+        );
     }
 
     #[tokio::test]

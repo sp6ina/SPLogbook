@@ -29,7 +29,7 @@ use eframe::egui;
 const COUNTDOWN: Duration = Duration::from_secs(30);
 
 /// Czas `m:ss`, taki sam we wszystkich językach.
-fn minutes_seconds(time: Duration) -> String {
+pub(crate) fn minutes_seconds(time: Duration) -> String {
     let secs = time.as_secs();
     format!("{}:{:02}", secs / 60, secs % 60)
 }

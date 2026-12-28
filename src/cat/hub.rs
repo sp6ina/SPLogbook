@@ -209,15 +209,8 @@ pub struct RigHub {
 /// dzierżawę: radio wolniejsze niż założenie nie wyjdzie spod blokady w trakcie nadawania.
 pub const CW_LEASE_FALLBACK_WPM: u8 = crate::cat::morse::MIN_WPM;
 
-/// Najkrótsza dzierżawa CW (krótki tekst, opóźnienie radia przed kluczowaniem).
-const CW_LEASE_MIN: Duration = Duration::from_secs(2);
-/// Najdłuższa dzierżawa CW: awaria klucza nie blokuje stacji dłużej niż ten czas.
-const CW_LEASE_MAX: Duration = Duration::from_mins(15);
-
-/// Czas dzierżawy TX dla tekstu CW nadawanego z prędkością `wpm`.
-pub fn cw_lease_duration(text: &str, wpm: u8) -> Duration {
-    crate::cat::morse::estimated_duration(text, wpm).clamp(CW_LEASE_MIN, CW_LEASE_MAX)
-}
+/// Zapas dzierżawy CW, jeden na całe nadawanie: opóźnienie radia przed kluczowaniem i po nim.
+const CW_LEASE_MARGIN: Duration = Duration::from_secs(2);
 
 impl Default for RigHub {
     fn default() -> Self {
@@ -254,6 +247,22 @@ impl Drop for TxTransition<'_> {
             self.hub
                 .switch_off_unconfirmed(&self.rig_id, TxUnknownReason::UnconfirmedState);
             self.hub.announce_tx(&self.rig_id, None);
+        }
+    }
+}
+
+/// Tekst CW w drodze do radia. Zgłaszający może porzucić zadanie, zanim radio odpowie: wtedy
+/// do radia idzie `StopCw`, a dzierżawa trwa, dopóki radio go nie wykona.
+struct CwSending<'a> {
+    hub: &'a mut RigHub,
+    rig_id: RigId,
+    answered: bool,
+}
+
+impl Drop for CwSending<'_> {
+    fn drop(&mut self) {
+        if !self.answered {
+            let _ = self.hub.tx_stop.request_stop_cw(&self.rig_id);
         }
     }
 }
@@ -781,9 +790,37 @@ impl RigHub {
                 return;
             }
         }
+        self.settle_cw();
         self.settle_watchdog();
         self.settle_reconnected();
         self.settle_after_off();
+    }
+
+    /// Uzgadnia dzierżawę CW z radiem, które dostało tekst przez hub.
+    ///
+    /// Zatrzymanie po limicie czasu, którego radio nie potwierdziło, daje `Unknown`, tak samo
+    /// jak przy PTT. Dzierżawę kończy wykonane `StopCw` albo radio, które już odbiera.
+    fn settle_cw(&mut self) {
+        let Some(rig_id) = self.tx_arbiter.cw_lease_rig().cloned() else {
+            return;
+        };
+        let Some(handle) = self.services.get(&rig_id) else {
+            return;
+        };
+        let stopped_by_limit = handle
+            .snapshot()
+            .tx_watchdog_stop
+            .is_some_and(|stop| !matches!(stop.outcome, TxWatchdogOutcome::ReceiveConfirmed(_)));
+        let over = handle.tx_stop().take_cw_over();
+        if stopped_by_limit && self.tx_arbiter.is_idle() {
+            self.tx_arbiter
+                .set_unknown(Some(rig_id.clone()), TxUnknownReason::UnconfirmedState);
+            self.announce_tx(&rig_id, None);
+        }
+        if over {
+            self.tx_arbiter.end_cw(&rig_id);
+            self.publish_tx();
+        }
     }
 
     /// Łącze padło podczas nadawania i wróciło: arbiter uzgadnia się z radiem.
@@ -1035,33 +1072,19 @@ impl RigHub {
                 if !permit.is_current() {
                     return Err(RigHubError::CancelledByPttOff);
                 }
-                let wpm = self.cw_wpm_for(&target_rig);
-                self.tx_arbiter
-                    .begin_cw(&target_rig, cw_lease_duration(&text, wpm))?;
-                self.publish_tx();
-                let result = handle
-                    .execute_permitted(
-                        cmd.command_id,
-                        cmd.target,
-                        RigCommand::SendCw(text),
-                        cmd.deadline,
-                        Some(&permit),
-                    )
-                    .await;
-                if result.is_err() {
-                    self.tx_arbiter.end_cw(&target_rig);
-                    self.publish_tx();
-                }
-                result.map_err(|error| match error {
-                    RigServiceError::CancelledByRelease { .. } => RigHubError::CancelledByPttOff,
-                    other => RigHubError::Service(other),
-                })
+                let command = RigCommand::SendCw(text);
+                self.key_cw(cmd.command_id, cmd.target, command, cmd.deadline, &permit)
+                    .await
             }
             RigCommand::StopCw => {
                 let result = handle
                     .execute(cmd.command_id, cmd.target, RigCommand::StopCw, cmd.deadline)
                     .await;
-                self.tx_arbiter.end_cw(&target_rig);
+                // `StopCw`, którego radio nie wykonało, nie odblokowuje drugiego radia: tekst
+                // może trwać do końca, a sesja ponowi zatrzymanie po powrocie łącza.
+                if matches!(result, Ok(()) | Err(RigServiceError::Unsupported(_))) {
+                    self.tx_arbiter.end_cw(&target_rig);
+                }
                 self.publish_tx();
                 result.map_err(RigHubError::Service)
             }
@@ -1075,6 +1098,14 @@ impl RigHub {
                     )
                     .await;
                 if result.is_ok() {
+                    // Reszta tekstu z bufora radia trwa przy wolniejszym nadawaniu dłużej.
+                    let before = self.cw_wpm_for(&target_rig);
+                    if self.tx_arbiter.cw_lease_rig() == Some(&target_rig)
+                        && let Some(left) = self.tx_arbiter.cw_lease_remaining()
+                    {
+                        let slower = left * u32::from(before) / u32::from(wpm.max(1));
+                        self.tx_arbiter.stretch_cw(&target_rig, slower);
+                    }
                     self.cw_wpm.insert(target_rig, wpm);
                 }
                 result.map_err(RigHubError::Service)
@@ -1094,6 +1125,91 @@ impl RigHub {
                     .await
                     .map_err(RigHubError::Service)
             }
+        }
+    }
+
+    /// Przekazuje radiu tekst CW pod dzierżawą na cały jego czas.
+    ///
+    /// Błąd, przy którym tekst mógł dojść do radia, kończy się tak samo jak niepotwierdzone ON:
+    /// `StopCw` i `PTT OFF` od razu, a stan jest `Unknown`, dopóki radio nie odbiera.
+    async fn key_cw(
+        &mut self,
+        command_id: RigCommandId,
+        target: RigTarget,
+        command: RigCommand,
+        deadline: tokio::time::Instant,
+        permit: &TxPermit,
+    ) -> Result<(), RigHubError> {
+        let rig_id = target.rig_id.clone();
+        let RigCommand::SendCw(text) = &command else {
+            return Ok(());
+        };
+        let duration = self.cw_lease_for(
+            &rig_id,
+            crate::cat::morse::estimated_duration(text, self.cw_wpm_for(&rig_id)),
+        );
+        self.tx_arbiter.begin_cw(&rig_id, duration)?;
+        self.publish_tx();
+        let mut sending = CwSending {
+            hub: self,
+            rig_id: rig_id.clone(),
+            answered: false,
+        };
+        let result = match sending.hub.services.get(&rig_id) {
+            Some(handle) => {
+                handle
+                    .execute_permitted(command_id, target, command, deadline, Some(permit))
+                    .await
+            }
+            None => Err(RigServiceError::Disconnected),
+        };
+        sending.answered = true;
+        let hub = &mut *sending.hub;
+        let Err(error) = result else {
+            return Ok(());
+        };
+        let not_sent = match &error {
+            RigServiceError::QueueFull
+            | RigServiceError::Unsupported(_)
+            | RigServiceError::NotReady(_)
+            | RigServiceError::ExternalTransmitActive
+            | RigServiceError::CancelledByRelease { sent: false } => true,
+            RigServiceError::DeadlineExceeded => hub
+                .tx_stop
+                .line(&rig_id)
+                .is_some_and(|line| line.withdraw(command_id)),
+            _ => false,
+        };
+        if not_sent {
+            hub.tx_arbiter.undo_cw(&rig_id, duration);
+            hub.publish_tx();
+        } else if matches!(error, RigServiceError::CancelledByRelease { .. }) {
+            // Zatrzymanie, które przerwało tekst, już wyszło do radia.
+            hub.settle_cw();
+        } else {
+            let _ = hub.tx_stop.request_stop_cw(&rig_id);
+            let reason = match &error {
+                RigServiceError::DeadlineExceeded => TxUnknownReason::Timeout,
+                other => TxUnknownReason::BackendError(other.to_string()),
+            };
+            hub.switch_off_unconfirmed(&rig_id, reason);
+            hub.announce_tx(&rig_id, None);
+        }
+        Err(match error {
+            RigServiceError::CancelledByRelease { .. } => RigHubError::CancelledByPttOff,
+            RigServiceError::ExternalTransmitActive => {
+                RigHubError::TxArbiter(TxArbiterError::ExternalTransmitActive { rig_id })
+            }
+            other => RigHubError::Service(other),
+        })
+    }
+
+    /// Czas dzierżawy dla tekstu, który trwa `duration`: pierwszy tekst nadawania dostaje zapas.
+    fn cw_lease_for(&self, rig_id: &RigId, duration: Duration) -> Duration {
+        if self.tx_arbiter.cw_lease_rig() == Some(rig_id) {
+            duration
+        } else {
+            duration + CW_LEASE_MARGIN
         }
     }
 
@@ -1388,7 +1504,8 @@ impl RigHub {
         .map_err(|reason| RigHubError::TxArbiter(TxArbiterError::StateUnknown { reason }))
     }
 
-    /// Kończy dzierżawę CW po `StopCw`, które zatrzask już przekazał do radia.
+    /// Kończy dzierżawę CW po `StopCw`, które radio wykonało. Po nieudanym radio może nadawać
+    /// dalej, więc dzierżawa trwa do końca tekstu.
     pub(crate) async fn finish_stop_cw(
         &mut self,
         rig_id: &RigId,
@@ -1399,9 +1516,11 @@ impl RigHub {
             .tx_stop
             .line(rig_id)
             .ok_or_else(|| RigHubError::RigNotFound(rig_id.clone()))?;
-        let result = line.wait_stop_cw(ticket, deadline).await;
+        line.wait_stop_cw(ticket, deadline)
+            .await
+            .map_err(RigHubError::Service)?;
         self.end_local_cw(rig_id);
-        result.map_err(RigHubError::Service)
+        Ok(())
     }
 
     /// Zdejmuje blokadę TX decyzją operatora, który sprawdził radio (`3.14`).
@@ -1474,7 +1593,7 @@ impl RigHub {
             .unwrap_or(CW_LEASE_FALLBACK_WPM)
     }
 
-    /// Rezerwuje TX dla lokalnego kluczowania CW (WinKeyer/DTR) na czas `duration`.
+    /// Rezerwuje TX dla lokalnego kluczowania CW (WinKeyer/DTR) na tekst, który trwa `duration`.
     ///
     /// Odbiornik bez nadajnika (`capabilities.ptt == false`) nie dostaje dzierżawy.
     pub fn begin_local_cw(
@@ -1489,9 +1608,16 @@ impl RigHub {
                 rig_id: rig_id.clone(),
             });
         }
+        let duration = self.cw_lease_for(rig_id, duration);
         self.tx_arbiter.begin_cw(rig_id, duration)?;
         self.publish_tx();
         Ok(())
+    }
+
+    /// Wydłuża dzierżawę lokalnego klucza: reszta tekstu potrwa jeszcze `remaining`.
+    pub(crate) fn stretch_local_cw(&mut self, rig_id: &RigId, remaining: Duration) {
+        self.tx_arbiter
+            .stretch_cw(rig_id, remaining + CW_LEASE_MARGIN);
     }
 
     /// Kończy dzierżawę lokalnego kluczowania CW.
@@ -1687,6 +1813,7 @@ impl RigHub {
 mod tests {
     use super::*;
     use crate::cat::backend::{BoxFuture, CatBackendKind, RigBackend};
+    use crate::cat::morse::estimated_duration;
     use crate::cat::rig::{RigCapabilities, RigError, RigState};
     use crate::cat::service::RigService;
     use std::sync::{Arc, Mutex};
@@ -1987,12 +2114,12 @@ mod tests {
 
         // Dzierżawa odpowiada prędkości ustawionej w radiu, a nie stałemu założeniu.
         let remaining = hub.tx_arbiter.cw_lease_remaining().expect("CW lease");
-        let at_5_wpm = cw_lease_duration(CW_TEXT, 5);
+        let at_5_wpm = estimated_duration(CW_TEXT, 5);
         assert!(
             remaining + Duration::from_millis(500) >= at_5_wpm,
             "lease {remaining:?} shorter than the 5 WPM keying time {at_5_wpm:?}"
         );
-        assert!(remaining > cw_lease_duration(CW_TEXT, 12));
+        assert!(remaining > estimated_duration(CW_TEXT, 12));
         assert_eq!(hub.tx_arbiter.cw_lease_rig(), Some(&rig_a));
 
         let refused = hub
@@ -2039,7 +2166,7 @@ mod tests {
             .await
             .unwrap();
         let remaining = hub.tx_arbiter.cw_lease_remaining().expect("CW lease");
-        assert!(remaining + Duration::from_millis(500) >= cw_lease_duration(CW_TEXT, 5));
+        assert!(remaining + Duration::from_millis(500) >= estimated_duration(CW_TEXT, 5));
 
         hub.shutdown(Duration::from_secs(1)).await.unwrap();
     }
