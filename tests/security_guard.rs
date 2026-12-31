@@ -14080,3 +14080,34 @@ fn http_bodies_are_read_with_a_size_limit() {
         assert!(unlimited(bad).is_some(), "{bad}");
     }
 }
+
+/// Dokumenty mówią prawdę o PTT z okna programu: operator może nadawać, a skrót PTT OFF ma
+/// warunki.
+#[test]
+fn v160_7a_documents_describe_the_gui_ptt_gate_as_it_is() {
+    use splogbook::cat::hil::authorization::{
+        HilAuthorizationOutcome, evaluate_gui_ptt_authorization,
+    };
+    assert_eq!(
+        evaluate_gui_ptt_authorization(),
+        HilAuthorizationOutcome::HardwareExecutionAuthorized
+    );
+    for path in [
+        "Native CAT.md",
+        "docs/DEVELOPMENT.md",
+        "docs/SECURITY_PROCESS.md",
+        "docs/KNOWN_ISSUES.md",
+    ] {
+        let text = std::fs::read_to_string(path).unwrap();
+        for lie in [
+            "always returns `NotEvaluated`",
+            "PTT_ON_COUNT_WITHOUT_AUTHORIZATION = 0",
+            "pozostaje kontrolowaną odmową (`NotEvaluated`)",
+        ] {
+            assert!(!text.contains(lie), "{path}: {lie}");
+        }
+    }
+    let readme = std::fs::read_to_string("README.md").unwrap();
+    assert!(!readme.contains("always available"));
+    assert!(readme.contains("STOP TX"));
+}

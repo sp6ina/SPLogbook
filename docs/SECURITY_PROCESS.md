@@ -233,17 +233,19 @@ following rules are enforced by code and by `p1_f17_*` guards:
   nothing;
 - both bindings require exact modifiers, so an extra `Shift`, `Alt` or `Super` is an explicit
   mismatch rather than a silent trigger;
-- text focus, IME composition, missing window focus and any open modal window each block both
-  intents, and a gate that cannot be read fails closed;
+- text focus, IME composition, missing window focus and an open dialog each block TX ON, and a gate
+  that cannot be read fails closed. TX OFF by hand works in text fields and with a dialog open; only IME
+  composition and missing window focus stop the shortcut, and STOP TX passes no gate;
 - key repeat never retriggers, a release event never creates an intent, and the matching press is
   consumed exactly once per frame;
 - every user-interaction surface (shortcut, on-screen buttons, command palette) goes through one
   central dispatcher; the GUI contains no toggle entry point, no `RigCommand::SetPtt` and no
   direct `SetPtt(true)`, and the set of direct runtime transmit call sites in `src/gui` is closed
   and pinned by a guard;
-- PTT ON is forwarded only for the F-15 outcome `HardwareExecutionAuthorized`; the production GUI
-  gate `evaluate_gui_ptt_authorization()` always returns `NotEvaluated`, so
-  `PTT_ON_COUNT_WITHOUT_AUTHORIZATION = 0`;
+- PTT ON is forwarded only for the outcome `HardwareExecutionAuthorized`. For the operator the
+  production gate `evaluate_gui_ptt_authorization()` returns it since `1.4.0`, so **the GUI can key the
+  transmitter**; plugin automation gets `NotEvaluated` and is refused, and the HIL mode needs
+  independent F-15 evidence;
 - PTT OFF is never authorization-gated, because a blocked OFF could leave a transmitter keyed;
 - the GUI TX indicator is telemetry-derived, and a denial, an arbiter error or a port error never
   presents TX and is never reported as success;

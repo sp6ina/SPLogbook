@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License GPLv3">
   <img src="https://img.shields.io/badge/Platform-Windows_%7C_GNU%2FLinux-blue.svg" alt="Platform">
   <a href="https://github.com/sp6ina/SPLogbook/actions"><img src="https://github.com/sp6ina/SPLogbook/actions/workflows/build-and-release.yml/badge.svg" alt="Build and Release"></a>
-  <img src="https://img.shields.io/badge/Tests-6194%2F6194_Passed-brightgreen.svg" alt="Tests">
+  <img src="https://img.shields.io/badge/Tests-6301%2F6301_Passed-brightgreen.svg" alt="Tests">
   <img src="https://img.shields.io/badge/i18n-10_Languages-cyan.svg" alt="10 languages">
 </p>
 
@@ -94,8 +94,9 @@ contests, award tracking, and optional online QSL services live in one dockable 
   spectrum/waterfall with click-to-QSY, and a WAV voice keyer.
 - **RF/TX safety architecture:** Multi-radio `RigHub` with single-TX `TxArbiter` interlock, a
   service-level transmit watchdog (30–600 s, 180 s by default), non-toggle PTT (`Ctrl+Shift+F7` for PTT ON,
-  `Ctrl+F7` for PTT OFF) guarded by exact modifiers and input gates (text focus, IME, modal
-  dialogs, window focus loss), and emergency PTT OFF available in `Requesting`, `Releasing`,
+  `Ctrl+F7` for PTT OFF) with exact modifiers; PTT ON is blocked by input gates (text focus, IME,
+  dialogs, no window focus), PTT OFF works in text fields and dialogs too, STOP TX stops the whole
+  station, and emergency PTT OFF is available in `Requesting`, `Releasing`,
   and `Unknown` states. A radio that cannot report its PTT state stays fail-closed in `Unknown`
   after PTT OFF until the operator confirms receive; no RX state is ever assumed.
 - **CAT diagnostics:** a non-modal window records CAT frames per radio on demand (off by
@@ -241,7 +242,8 @@ fixed). Core bindings:
 | `F5` | Global | Reload the log table |
 | `F6` | Global | Send a DX cluster spot |
 | `Ctrl+Shift+F7` | Global | Request PTT ON through CAT (guarded by input gates and `TxArbiter`) |
-| `Ctrl+F7` | Global | Request PTT OFF through CAT (emergency release, always available) |
+| `Ctrl+F7` | Global | Request PTT OFF through CAT; works in text fields and with a dialog open, needs the focus of the program window |
+| **STOP TX** button / "STOP transmitting" in the Command Palette | Status bar | Stop voice keyer, CW, PTT, WSJT-X, JTDX and JS8Call |
 | `F8` | Global | Voice keyer |
 | `F11` | Global | Toggle full screen |
 | `F12` / `Ctrl+H` | Global | Built-in user manual |
@@ -435,9 +437,9 @@ cargo audit --deny warnings --no-yanked
 Canonical measured baseline (see [`docs/VERIFICATION_BASELINE.md`](docs/VERIFICATION_BASELINE.md)
 for per-suite details and measurement dates):
 
-- **Total Registered Tests**: 6205
-- **Total Executed Tests**: 6194
-- **Total Passed Tests**: 6194
+- **Total Registered Tests**: 6312
+- **Total Executed Tests**: 6301
+- **Total Passed Tests**: 6301
 - **Total Failed Tests**: 0
 - **Total Ignored Tests**: 11 (10 `#[ignore = "hardware-in-the-loop"]` in `tests/cat_native_7.rs` + 1 manual symbolizer helper in `src/core/crash_report.rs`)
 - **Total Filtered Tests**: 0 (unfiltered on Linux and in CI)

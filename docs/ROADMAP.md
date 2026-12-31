@@ -81,8 +81,9 @@ Rawhide, backports, release candidates) never set the minimum.
 - `F-17` (P1, PTT was a single-key toggle): **F-17 = Resolved (Verified)**
   (2026-11-16, `ADR-88`–`ADR-96`). A bare `F7` no longer keys the
   transmitter: PTT is split into two explicit intents (`Ctrl+Shift+F7` = TX ON, `Ctrl+F7` =
-  TX OFF) with exact modifiers, and both are blocked during text editing, during IME
-  composition, without window focus and while any modal window is open. Key repeat and release
+  TX OFF) with exact modifiers, and TX ON is blocked during text editing, during IME
+  composition, without window focus and while a dialog is open; since `1.6.0` TX OFF works in text
+  fields and with a dialog open. Key repeat and release
   events never produce an intent, the shortcut is consumed once, and every user-interaction
   surface goes through one central dispatcher. Interactive GUI PTT ON is distinct from
   programmatic `PluginAutomation` and HIL F-15 hardware test authorization; a denial, an

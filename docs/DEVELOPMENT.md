@@ -342,8 +342,10 @@ explicit intents behind one central dispatcher.
    `Modifiers::matches_exact`. egui's default `matches_logically` ignores extra `Shift`/`Alt`,
    so it is not used for PTT.
 3. **Four input gates.** Text focus (`Context::egui_wants_keyboard_input()` **and**
-   `Context::text_edit_focused()`), active IME composition, window focus and any open modal
-   window each block both intents. The gates are computed once per frame from
+   `Context::text_edit_focused()`), active IME composition, missing window focus and an open dialog
+   each block TX ON. TX OFF by hand is blocked only by IME composition and missing window focus: text
+   focus (since `1.4.0`) and an open dialog (since `1.6.0`) do not stop it. `PttIntent::StopTransmission`
+   (STOP TX) passes no gate at all. The gates are computed once per frame from
    `ShortcutGates`; a gate that cannot be read fails closed
    (`ShortcutGates::fail_closed()`).
 4. **Repeat and release are inert.** A `repeat` event never creates a new intent, a release
@@ -357,8 +359,9 @@ explicit intents behind one central dispatcher.
 6. **F-15 authorization for ON only.** PTT ON is forwarded only for
    `HilAuthorizationOutcome::HardwareExecutionAuthorized`.
    `splogbook::cat::hil::authorization::evaluate_gui_ptt_authorization()` is the production gate
-   for a GUI session and always returns `NotEvaluated` (a GUI session has no plan, attestation
-   or independent evidence), so `PTT_ON_COUNT_WITHOUT_AUTHORIZATION = 0`. PTT OFF is **never**
+   for an operator in a GUI session. Since `1.4.0` it returns `HardwareExecutionAuthorized`, so TX ON
+   by hand depends on the input gates and on `TxArbiter`. `PluginAutomation` gets `NotEvaluated` and is
+   refused, and the HIL mode still needs independent F-15 evidence. PTT OFF is **never**
    authorization-gated: a blocked OFF could leave a transmitter keyed.
 7. **No optimistic GUI state.** `app.cat.ptt_active` has exactly one writer,
    `update_cat_state_from_telemetry`, and is derived from `TxArbiterState::Owned`. A denial, an

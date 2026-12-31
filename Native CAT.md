@@ -365,7 +365,7 @@ Przykład: 14 074 000 Hz:
    - `MD0<kod>;` — emisja (1: LSB, 2: USB, 3: CW-U, 4: FM, 5: AM, 6: RTTY-L, 7: CW-L, 8: DATA-L, 9: RTTY-U, A: DATA-FM, B: FM-N, C: DATA-U, D: AM-N, E: PSK na FT-710/FTDX10 lub C4FM na FT-991A; brak na FT-891). Brak cichego fallbacku do USB.
    - `TX1;` / `TX0;` — bezpieczne sterowanie PTT bez ponawiania (odczyt: `TX;` zwraca `TX0;`/`TX1;`/`TX2;`).
    - `SM0;` — odczyt S-metra (odpowiedź `SM0[000-255];`). Oficjalne instrukcje CAT Yaesu (FT-891, FT-991A, FT-710, FTDX10) definiują odpowiedź SM wyłącznie jako surowy 3-cyfrowy poziom defleksji wskaźnika (000..255), zależny od przedwzmacniacza, tłumika i AGC. Instrukcje nie podają wzorów, progów S0..S9, dB ponad S9 ani dBm. SPLogbook nie fabrykuje syntetycznych jednostek: `smeter_to_unit` jest transparentnym opakowaniem raw, `s_meter_dbm`/`s_meter_unit` nie są zniekształcane w `RigState`, a profile Yaesu deklarują `RigCapabilities::s_meter = false`. Odczyt surowy dostępny jest przez `YaesuBackend::raw_smeter()`.
-   - `FT0;` / `FT1;` — załączenie i wyłączenie pracy Split.
+   - Split zależy od modelu: `ST0;` / `ST1;` (FT-891, FT-710, FTX-1, FTDX10, FTDX101D/MP) albo `FT2;` / `FT3;` (FT-991A, FTDX3000), gdzie liczba wybiera VFO nadawcze. Do FTDX101D/MP program nigdy nie wysyła `FT0;` ani `FT1;`: w tym radiu to przełącznik, który mógłby włączyć split zamiast go wyłączyć. Pełna tabela: §16.1.
    - `IF;` — 29-znakowy (lub 27-znakowy bez P11/P12) blok statusu transceivera (częstotliwość 9B, offset RIT 5B, flagi RIT/XIT, stan TX/RX, emisja, VFO, Split).
    - `AI1;` / `AI0;` — włączenie / wyłączenie trybu Auto Information (podczas rozłączania aktywnej sesji wysyłane jest `AI0;` z pojedynczą ograniczoną czasowo próbą).
    - `?;` — odpowiedź błędu radioodbiornika na nieprawidłowe lub niedozwolone polecenie.
@@ -505,9 +505,42 @@ Zasady bezpieczeństwa operacji nadawczych:
 3. **Brak retry dla PTT**: Jeżeli rozkaz `SetPtt(true)` lub `SetPtt(false)` zakończy się błędem, timeoutem lub brakiem potwierdzenia, backend **nie ponawia** próby automatycznie, lecz natychmiast raportuje błąd krytyczny `RigError::Protocol` do operatora.
 4. **Idempotentne rozłączanie (Fail-Safe)**: W przypadku wywołania `disconnect()` lub zerwania sesji następuje bezwarunkowa próba wysłania rozkazu wyłączenia PTT (`SetPtt(false)`), a następnie zamknięcie portu.
 5. **Blokada komend inwazyjnych**: Podczas `probe()` zabronione jest strojenie tunera, nadawanie nośnej, zapisywanie komórek pamięci i skanowanie pasma.
-6. **Jawna bramka intencji TX w interfejsie (F-17, naprawione programowo 2026-11-16)**: Pojedynczy klawisz nigdy nie uruchamia PTT. Interfejs wysyła dwie rozłączne intencje — `Ctrl+Shift+F7` (TX ON) i `Ctrl+F7` (TX OFF) — przez jeden centralny dispatcher (`src/gui/ptt_input.rs`). Obie są blokowane przy fokusie edycji tekstu, aktywnej kompozycji IME, braku fokusu okna i otwartym oknie modalnym; powtórzenie klawisza i zdarzenie zwolnienia nie tworzą intencji, a skrót jest konsumowany dokładnie raz. PTT ON wymaga wyniku autoryzacji F-15 (`HardwareExecutionAuthorized`) i w środowisku bez dostawcy dowodu pozostaje kontrolowaną odmową (`NotEvaluated`); PTT OFF nigdy nie jest blokowane autoryzacją. Utrata fokusu okna podczas nadawania wykonuje dokładnie jedną kontrolowaną próbę OFF istniejącą ścieżką `TxArbiter`. Stan TX w GUI pochodzi wyłącznie z telemetrii, a błąd kanału jest raportowany jako porażka, nigdy jako sukces.
+6. **Jawna bramka intencji TX w interfejsie (F-17, naprawione programowo 2026-11-16)**: Pojedynczy klawisz nigdy nie uruchamia PTT. Interfejs wysyła dwie rozłączne intencje — `Ctrl+Shift+F7` (TX ON) i `Ctrl+F7` (TX OFF) — przez jeden centralny dispatcher (`src/gui/ptt_input.rs`). TX ON jest blokowane przy fokusie edycji tekstu, aktywnej kompozycji IME, braku fokusu okna i otwartym oknie dialogowym; TX OFF działa także podczas edycji tekstu i przy otwartym oknie, a blokuje je tylko kompozycja IME i brak fokusu okna; powtórzenie klawisza i zdarzenie zwolnienia nie tworzą intencji, a skrót jest konsumowany dokładnie raz. PTT ON operatora jest od `1.4.0` czynne: `evaluate_gui_ptt_authorization()` zwraca `HardwareExecutionAuthorized`, a o nadaniu decydują bramki wejścia i `TxArbiter`. Automatyzacja wtyczek (`PluginAutomation`) dostaje `NotEvaluated`, czyli odmowę, a tryb HIL wymaga niezależnego dowodu F-15. PTT OFF nigdy nie jest blokowane autoryzacją. Utrata fokusu okna podczas nadawania wykonuje dokładnie jedną kontrolowaną próbę OFF istniejącą ścieżką `TxArbiter`. Stan TX w GUI pochodzi wyłącznie z telemetrii, a błąd kanału jest raportowany jako porażka, nigdy jako sukces.
 
 ---
+
+### 16.1. VFO A, VFO B i split: co program czyta i ustawia (`1.6.0`)
+
+Zasady wspólne dla wszystkich sterowników:
+
+- częstotliwość i emisja w programie i w QSO pochodzą z VFO, na którym radio **odbiera**; drugie VFO jest
+  częstotliwością nadawania tylko przy włączonym splicie;
+- wartość, której radio nie podało, jest nieznana: nie trafia do formularza, QSO, REST, proxy ani wtyczek;
+- ustawienie jest zrobione dopiero po odczycie z radia; odmowa jest widoczna dla operatora;
+- przed włączeniem splitu VFO nadawcze dostaje częstotliwość i emisję, więc nadanie na starych wartościach
+  nie jest możliwe. Wyjątkiem jest `rigctld`, który sam włącza split przy ustawianiu częstotliwości nadawania:
+  program wyłącza go wtedy z powrotem i włącza dopiero na końcu.
+
+| Producent | Odbiór na VFO B | Przycisk „⇄ A/B” | Split | Emisja nadawania w splicie | Czego nie umie |
+|---|---|---|---|---|---|
+| Yaesu FTDX101D/MP, FTDX10, FT-710, FTX-1 | tak, odczyt i wybór `VS` | wybiera VFO | `ST` | osobno dla każdego VFO (`MD0` / `MD1`) | numer VFO w `MD` dla FT-710 i FTX-1 nie był sprawdzony w instrukcji |
+| Yaesu FTDX3000 | tak, `VS` | wybiera VFO | `FT2` / `FT3` | przez chwilowe przejście na drugie VFO, przy wyłączonym splicie | |
+| Yaesu FT-450D | odczyt `VS` | wybiera VFO | `FT0` / `FT1`: VFO nadawcze | jak FTDX3000 | instrukcja nie była dostępna |
+| Yaesu FT-991A, FT-891 | nie, odbiór zawsze na A | zamienia A i B (`SV`) | `FT2` / `FT3`; FT-891 `ST` | jak wyżej | wybór VFO B |
+| Kenwood TS-590S/SG | tak, `FR` | wybiera VFO | różnica między `FR` i `FT` | przez chwilowe przejście na drugie VFO, przy wyłączonym splicie | |
+| Kenwood TS-890S | tak, `FR` | wybiera VFO | `TB` | jak wyżej | |
+| Kenwood TS-990S | tak, pasmo MAIN albo SUB (`CB`) | wybiera pasmo | `TB` | osobno (`OM0` / `OM1`) | |
+| Elecraft K4 | nie: w `1.6.0` każde `FR` kończy split, więc program go nie wysyła | zamienia A i B (`AB5`) | `FT` | `MD$`, `DT$` | odbiór na VFO B |
+| Elecraft K3, K3S, KX3 | nie, jak wyżej | zamienia A i B (przycisk radia `SWT`) | `FT` | `MD$`; rodzaj DATA (`DT`) jest wspólny | odbiór na VFO B |
+| Elecraft KX2 | nie | nieaktywny: instrukcja nie podaje polecenia | `FT` | jak K3 | zamiana VFO |
+| Icom | program podąża za VFO w użyciu, ale radio nie podaje jego litery | wybiera VFO (`07`) | `0F` | `26 01`; starsze modele przez chwilową zamianę VFO | litera VFO po zmianie na radiu; IC-706MKIIG nie podaje splitu, a PTT, RIT i moc są w nim wyłączone |
+| FlexRadio | nie dotyczy: są slice'y | nieaktywny | dwa slice'y tego samego klienta | slice nadawania dostaje częstotliwość i emisję przed `tx=1` | bez drugiego własnego slice'a split jest odrzucany z wyjaśnieniem; slice'ów innych programów nie rusza |
+| TCI (SunSDR, Thetis) | nie: TCI 2.1 nie zna aktywnego VFO | zamienia częstotliwości dwoma poleceniami `vfo` | `split_enable`; odbiór A, nadawanie B | emisja jest wspólna dla odbiornika | odbiór na VFO B |
+| FLRig | tak, `rig.get_AB` i `rig.set_AB` | wybiera VFO | `rig.get_split` / `rig.set_split` | `rig.set_modeB`, a przy odbiorze na VFO B chwilowe przejście na A przy wyłączonym splicie | to, czego nie umie sterownik radia w FLRig |
+| Hamlib (`rigctld`) | tak, `v` i `V` | wybiera VFO | `s` i `S` | `X` | to, czego nie umie sterownik radia w Hamlibie; wtedy wartość jest nieznana |
+
+Polecenia Yaesu i Elecraft sprawdzono w instrukcjach producentów. Instrukcje CAT Kenwooda i kilku Yaesu nie były
+dostępne podczas prac, więc dla nich źródłem jest kod Hamliba. **Żadnego wiersza nie sprawdzono na prawdziwym radiu.**
 
 ## 17. Model testów bez sprzętu
 
@@ -1123,7 +1156,7 @@ NATIVE-0 -> NATIVE-1 -> NATIVE-2 -> NATIVE-3 -> NATIVE-4 -> NATIVE-5 (5A-5E) -> 
 
 ### Końcowy werdykt programu NATIVE-CAT (zaktualizowany po Etapie 10 — 2026-11-06):
 
-1. **NATIVE-CAT SOFTWARE**: **PASSED** (8 backendów, RigHub, TxArbiter, CatRuntime, CatStationConfig, migracja v0->v1 z rollbackiem, FormVariantCache, Hamlib Proxy per-rig port binding, PhysicalEndpointRegistry, 6194 aktywnych testów programowych passed w całym projekcie, 6205 zarejestrowanych testów we workspace, 11 testów ignorowanych: 10 sprzętowych HIL + 1 ręczny test narzędzia symbolizacji, 0 doc testów, 0 ostrzeżeń `cargo clippy --workspace --all-targets --all-features -- -D warnings`).
+1. **NATIVE-CAT SOFTWARE**: **PASSED** (8 backendów, RigHub, TxArbiter, CatRuntime, CatStationConfig, migracja v0->v1 z rollbackiem, FormVariantCache, Hamlib Proxy per-rig port binding, PhysicalEndpointRegistry, 6301 aktywnych testów programowych passed w całym projekcie, 6312 zarejestrowanych testów we workspace, 11 testów ignorowanych: 10 sprzętowych HIL + 1 ręczny test narzędzia symbolizacji, 0 doc testów, 0 ostrzeżeń `cargo clippy --workspace --all-targets --all-features -- -D warnings`).
 2. **NATIVE-7A OFFLINE**: **PASSED** (kompletny harness HIL, wieloosiowy model dowodowy, walidator 30 nienaruszalnych kanonicznych warunków HIL-READY, zestaw rozszerzony `HIL-X01`..`HIL-X22`, 297 testów offline passed w `tests/cat_native_7.rs`, 165 w `tests/cat_native_6a.rs`, 99 w `tests/cat_native_6b.rs`, 0 ostrzeżeń).
 3. **NATIVE-7B HARDWARE**: **BLOCKED** (brak fizycznego stanowiska laboratoryjnego i sztucznego obciążenia 50 Ω w środowisku CI/dev).
 4. **HARDWARE TEST CASES**: **NOT RUN** (10 izolowanych przypadków sprzętowych w stanie NotRun z powodu blokady bramki HIL-READY).

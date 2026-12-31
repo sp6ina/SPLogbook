@@ -78,8 +78,8 @@ manifest (Ed25519, raw bytes) → select_manifest_asset (SHA-256 + size)
    manifest testu nie jest dowodem gotowości; RF = 0.
 8. GUI (F-17): intencja TX wyłącznie przez jawną bramkę — żaden pojedynczy klawisz nie uruchamia
    PTT, oba kierunki (`Ctrl+Shift+F7` = TX ON, `Ctrl+F7` = TX OFF) wymagają dokładnych
-   modyfikatorów i są blokowane przy fokusie tekstowym, kompozycji IME, braku fokusu okna i przy
-   otwartym oknie modalnym; PTT ON z interaktywnej ścieżki GUI podlega osobnej bramce operatorskiej
+   modyfikatorów; TX ON jest blokowane przy fokusie tekstowym, kompozycji IME, braku fokusu okna i przy
+   otwartym oknie dialogowym, a TX OFF tylko przy kompozycji IME i braku fokusu okna; PTT ON z interaktywnej ścieżki GUI podlega osobnej bramce operatorskiej
    (rozróżnionej od automatyzacji wtyczek `PluginAutomation` i niezależnych dowodów HIL F-15),
    PTT OFF nigdy nie jest blokowane; stan TX w GUI pochodzi wyłącznie z telemetrii.
 9. GUI (F-16, `PANIC_FREE_SOFTWARE_VERIFIED`): paginacja logbooka wyłącznie przez czysty model

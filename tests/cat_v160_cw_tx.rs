@@ -43,6 +43,11 @@ struct Radio {
     cw: CwAnswer,
     no_reading: bool,
     link_down: bool,
+    /// Radio włącza nadajnik, ale nie odpowiada na `SetPtt(true)`.
+    silent_on: bool,
+    /// Drugie radio stacji i to, czy oba nadawały naraz.
+    neighbour: Option<Shared>,
+    overlap: bool,
 }
 
 impl Radio {
@@ -111,6 +116,8 @@ impl RigBackend for FakeRig {
         !radio(&self.0).no_reading
     }
     fn execute<'a>(&'a mut self, command: &'a RigCommand) -> BoxFuture<'a, Result<(), RigError>> {
+        let neighbour = radio(&self.0).neighbour.clone();
+        let neighbour_transmits = neighbour.is_some_and(|other| radio(&other).transmits());
         let silent = {
             let mut rig = radio(&self.0);
             if rig.link_down {
@@ -130,7 +137,11 @@ impl RigBackend for FakeRig {
                 }
                 _ => {}
             }
-            matches!(command, RigCommand::SendCw(_)) && rig.cw == CwAnswer::Silent
+            if matches!(command, RigCommand::SendCw(_) | RigCommand::SetPtt(true)) {
+                rig.overlap |= neighbour_transmits;
+            }
+            (matches!(command, RigCommand::SendCw(_)) && rig.cw == CwAnswer::Silent)
+                || (*command == RigCommand::SetPtt(true) && rig.silent_on)
         };
         Box::pin(async move {
             if silent {
@@ -228,6 +239,29 @@ async fn v160_a_failed_cw_text_is_stopped_and_keeps_the_other_rig_out() {
         radio(a).no_reading = false;
         assert!(eventually(async || key(&station, 1).await.is_ok()).await);
     }
+}
+
+/// Zgłaszający porzuca tekst, na który radio jeszcze nie odpowiedziało: radio dostaje `StopCw`
+/// od razu, bez czekania na limit czasu polecenia.
+#[tokio::test(start_paused = true)]
+async fn v160_7a_an_abandoned_cw_text_is_stopped_at_once() {
+    let station = station(&["rig-a", "rig-b"], LONG).await;
+    let (rig, a) = &station.rigs[0];
+    radio(a).cw = CwAnswer::Silent;
+    let (runtime, rig) = (station.runtime.clone(), rig.clone());
+    let text = RigCommand::SendCw(TEXT.to_string());
+    let sending = tokio::spawn(async move { runtime.execute_cmd_for_rig(rig, text, LONG).await });
+    assert!(eventually(async || count(a, "SendCw") == 1).await);
+    assert!(radio(a).transmits());
+
+    let abandoned_at = Instant::now();
+    sending.abort();
+    tokio::time::sleep(STOP_LIMIT).await;
+    let stopped = first(a, "StopCw").expect("StopCw reached the radio");
+    assert!(stopped - abandoned_at <= STOP_LIMIT);
+    assert!(!radio(a).transmits());
+    assert_eq!(count(a, "SendCw"), 1, "no second text");
+    assert!(eventually(async || key(&station, 1).await.is_ok()).await);
 }
 
 /// `SendCw` ma te same warunki wejścia co ON.
@@ -365,4 +399,128 @@ async fn v160_a_lost_stop_keeps_the_block_and_is_repeated() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(count(a, "StopCw"), 2);
     assert!(radio(a).transmits());
+}
+
+/// `SplitMix64`: powtarzalne losowanie.
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, sides: u64) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (z ^ (z >> 31)) % sides
+    }
+}
+
+/// Jeden przebieg: PTT, telegrafia, brak potwierdzenia, zerwane łącze i porzucone żądania na
+/// dwóch radiach, a na końcu „STOP nadawania”.
+async fn random_run(seed: u64) {
+    let mut dice = Dice(seed);
+    let station = station(&["rig-a", "rig-b"], LONG).await;
+    let (a, b) = (&station.rigs[0].1, &station.rigs[1].1);
+    radio(a).neighbour = Some(Arc::clone(b));
+    radio(b).neighbour = Some(Arc::clone(a));
+    let mut asked = [0_usize; 2];
+    for _ in 0..4 + dice.roll(12) {
+        tokio::time::sleep(Duration::from_millis(dice.roll(200))).await;
+        let index = usize::from(dice.roll(2) == 1);
+        let (rig, shared) = &station.rigs[index];
+        let limit = Duration::from_millis(20 + dice.roll(400));
+        match dice.roll(12) {
+            0..=2 => {
+                asked[index] += 1;
+                radio(shared).silent_on = dice.roll(4) == 0;
+                let on = tokio::spawn(station.runtime.request_tx_confirmed(rig.clone(), limit));
+                if dice.roll(4) == 0 {
+                    tokio::time::sleep(Duration::from_millis(dice.roll(80))).await;
+                    on.abort();
+                }
+            }
+            3..=5 => {
+                asked[index] += 1;
+                radio(shared).cw = match dice.roll(5) {
+                    0 => CwAnswer::Silent,
+                    1 => CwAnswer::Fails,
+                    _ => CwAnswer::Works,
+                };
+                let text = if dice.roll(2) == 0 { TEXT } else { "TU" };
+                let (runtime, rig) = (station.runtime.clone(), rig.clone());
+                let sending = tokio::spawn(async move {
+                    let text = RigCommand::SendCw(text.to_string());
+                    let _ = runtime.execute_cmd_for_rig(rig, text, limit).await;
+                });
+                // Prawo do nadawania powstaje przy pierwszym odpytaniu: tekst ma być zlecony
+                // przed następnym krokiem, a nie po „STOP nadawania”.
+                tokio::task::yield_now().await;
+                if dice.roll(4) == 0 {
+                    sending.abort();
+                }
+            }
+            6 => drop(station.runtime.release_tx(rig.clone(), limit)),
+            7 => drop(station.runtime.stop_cw_confirmed(rig.clone(), limit)),
+            8 => drop(station.runtime.stop_transmission(limit)),
+            9 => station.runtime.set_frequency(7_000_000 + dice.roll(1000)),
+            10 => radio(shared).link_down = true,
+            _ => radio(shared).link_down = false,
+        }
+    }
+
+    for (_, shared) in &station.rigs {
+        let mut rig = radio(shared);
+        (rig.link_down, rig.silent_on, rig.cw) = (false, false, CwAnswer::Works);
+    }
+    let starts = |shared: &Shared| count(shared, "SendCw") + count(shared, "SetPtt(true)");
+    let stop = station.runtime.stop_transmission(Duration::from_secs(20));
+    // Żądania wysłane tuż przed STOP mogły już stać w kolejce radia.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let before: Vec<_> = station.rigs.iter().map(|(_, rig)| starts(rig)).collect();
+    let _ = stop.await;
+    let ready =
+        |rig: &RigId| station.runtime.snapshot().rigs[rig].lifecycle == RigServiceState::Ready;
+    let mut waited = 0;
+    while !station.rigs.iter().all(|(rig, _)| ready(rig)) {
+        assert!(waited < 1500, "seed {seed}: the link never came back");
+        waited += 1;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for (index, (rig, shared)) in station.rigs.iter().enumerate() {
+        let state = radio(shared);
+        let log: Vec<_> = state.log.iter().map(|(_, c)| c.clone()).collect();
+        assert!(!state.transmits(), "seed {seed}, {rig} transmits: {log:?}");
+        assert!(!state.overlap, "seed {seed}: two radios at once: {log:?}");
+        drop(state);
+        assert_eq!(starts(shared), before[index], "seed {seed}: late: {log:?}");
+        assert!(starts(shared) <= asked[index], "seed {seed}: {log:?}");
+    }
+    let hub = station.runtime.hub();
+    let state = hub.lock().await.tx_arbiter().state().clone();
+    assert!(
+        matches!(state, TxArbiterState::Idle | TxArbiterState::Unknown { .. }),
+        "seed {seed}: {state:?}"
+    );
+}
+
+/// Po „STOP nadawania” żadne radio nie nadaje, nic nie wychodzi później ani dwa razy, a przez cały
+/// przebieg nigdy nie nadawały dwa radia naraz.
+#[test]
+fn v160_7a_random_cw_and_ptt_always_end_in_receive() {
+    const RUNS: u64 = 10_000;
+    const THREADS: u64 = 4;
+    std::thread::scope(|scope| {
+        for thread in 0..THREADS {
+            scope.spawn(move || {
+                for seed in (thread..RUNS).step_by(THREADS as usize) {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_time()
+                        .start_paused(true)
+                        .build()
+                        .unwrap()
+                        .block_on(random_run(seed));
+                }
+            });
+        }
+    });
 }

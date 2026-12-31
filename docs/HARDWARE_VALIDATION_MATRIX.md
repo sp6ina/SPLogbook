@@ -207,3 +207,52 @@ bramki obowiązują bez zmian.
 
 Po każdej próbie zapisz raport z okna „Diagnostyka CAT”: zawiera czasy od żądania OFF do zapisu
 i do odczytu odbioru.
+
+---
+
+## 6. Sterowanie radiem w `1.6.0` (bramka `7A`) — próby na sztucznym obciążeniu
+
+**Stan: NIEWYKONANE.** Program był sprawdzany tylko z atrapami radia. Warunki jak w §5: sztuczne obciążenie 50 Ω,
+najmniejsza moc, limit czasu nadawania (TOT) włączony w radiu, wyłącznik zasilania pod ręką. Przed próbą włącz
+„Diagnostykę CAT”, po próbie zapisz raport. **Gdy wynik jest inny niż oczekiwany, wyłącz radio i przerwij próby.**
+
+### 6.1. Próby wspólne dla każdego radia
+
+| # | Co sprawdzić | Kroki | Wynik oczekiwany |
+|---|---|---|---|
+| A | STOP | `Ctrl+Shift+F7`, po 3 s „STOP TX”; to samo z kluczem głosowym i z tekstem CW | radio odbiera od razu, na pasku „Odbiór”; reszta tekstu CW nie jest nadawana |
+| B | OFF w otwartym oknie | `Ctrl+Shift+F7`, potem otwórz „Ustawienia CAT” i naciśnij `Ctrl+F7` | radio odbiera; `Ctrl+Shift+F7` przy otwartym oknie nic nie robi |
+| C | ON bez potwierdzenia | w radiu włącz blokadę nadawania (TX INHIBIT) albo ustaw pasmo, na którym radio nie nadaje; `Ctrl+Shift+F7` | program mówi, że radio nie potwierdziło, wysyła OFF i nie pokazuje nadawania |
+| D | Zerwane łącze | nadawaj i wyjmij przewód CAT; **wyłącz nadawanie przy radiu**; włóż przewód | „TX nieznany”, a po pierwszym odczycie „odbiera” powrót do „Odbiór” |
+| E | Stan po połączeniu | ustaw na radiu CW i split, dopiero potem połącz program | program pokazuje częstotliwość, emisję, VFO i split takie jak radio |
+| F | Odmowa | poproś o częstotliwość spoza zakresu radia | komunikat o odmowie, w programie zostaje stan z radia |
+| G | Spot z `UP 2` | radio w splicie z poprzedniej stacji; kliknij spot CW z „UP 2” | odbiór na spocie, nadawanie 2 kHz wyżej, oba VFO w CW; dopiero wtedy krótko nadaj i sprawdź częstotliwość na drugim odbiorniku |
+| H | QSO w splicie | po próbie G zapisz QSO | w QSO obie częstotliwości i CW |
+
+### 6.2. VFO B i split osobno dla każdego producenta
+
+| Radio | Kroki | Wynik oczekiwany |
+|---|---|---|
+| Yaesu FTDX101, FTDX10, FT-710, FTX-1 | przejdź na radiu na VFO B; zmień emisję B; „⇄ A/B”; split z programu i z radia | program podąża za B razem z emisją; przycisk zmienia VFO odbioru; split włącza się **i wyłącza** za każdym razem (10 razy) |
+| Yaesu FTDX3000 | jak wyżej; patrz na wyświetlacz przy włączaniu splitu | radio przechodzi na chwilę na drugie VFO i wraca |
+| Yaesu FT-991A, FT-891 | „⇄ A/B”, split z programu | częstotliwości A i B się zamieniają; odbiór zostaje na A |
+| Kenwood TS-590, TS-890 | VFO B i split z radia i z programu | program podąża za B; po wyłączeniu splitu nadawanie wraca na VFO odbioru |
+| Kenwood TS-990 | przejdź na pasmo SUB; ustaw tam inną emisję | program pokazuje częstotliwość i emisję SUB |
+| Elecraft K3, KX3, K4 | włącz split na radiu, potem „⇄ A/B” | split zostaje włączony; częstotliwości się zamieniają; program pokazuje split |
+| Elecraft w DATA | FT8 albo RTTY w splicie | VFO B w tym samym rodzaju DATA co A, zanim split się włączy |
+| Icom z poleceniem `26` | split z programu, na VFO B wcześniej inna emisja | nadawanie w emisji odbioru, razem z trybem DATA i filtrem |
+| Icom bez polecenia `26` | jak wyżej; patrz na wyświetlacz | radio zamienia VFO na chwilę i wraca |
+| FlexRadio | jeden slice, split z programu; potem dwa slice'y tego samego klienta | najpierw odmowa z wyjaśnieniem i nic się nie zmienia; potem nadawanie na drugim slice'ie, odbiór stoi w miejscu |
+| FlexRadio z drugim programem | slice nadawania należy do innego klienta | program go nie zmienia |
+| FlexRadio bezczynne | zostaw połączone 10 minut bez ruchu | stan „połączono”, bez ostrzeżeń |
+| TCI | split i VFO B w ExpertSDR lub Thetis; „⇄ A/B” | odbiór A, nadawanie B; częstotliwości się zamieniają |
+| FLRig | VFO B i split w FLRig i w programie | oba programy pokazują to samo |
+| Hamlib | split z programu z włączonym podglądem wyświetlacza | split może mignąć przed ustawieniem emisji, na końcu wszystko się zgadza |
+
+### 6.3. Filtr, rotor i udostępnianie CAT
+
+| Co sprawdzić | Wynik oczekiwany |
+|---|---|
+| przyciski filtru FIL1–FIL3 (Icom: numer filtru; pozostałe: szerokość) | radio zmienia filtr, a dopiero potem przycisk jest wyróżniony |
+| rotor: obrót z mapy | program pokazuje położenie z rotora w czasie ruchu, a nie cel |
+| WSJT-X przez port udostępniania przy dwóch radiach | WSJT-X widzi radio, z którym się połączył, także po zmianie karty w programie |

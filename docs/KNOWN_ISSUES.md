@@ -224,7 +224,8 @@ Resolution (2026-11-16, `ADR-88`–`ADR-96`, software-only verification):
   the easier action;
 - both bindings require **exact** modifiers (`Modifiers::matches_exact`), so an extra `Shift`,
   `Alt` or `Super` is an explicit mismatch, never a silent trigger;
-- both bindings are blocked by text focus (`Context::egui_wants_keyboard_input()` **and**
+- both bindings were blocked (since `1.4.0` text focus, and since `1.6.0` an open dialog, block only
+  TX ON) by text focus (`Context::egui_wants_keyboard_input()` **and**
   `Context::text_edit_focused()`), by an active IME composition, by a window without focus and
   by any open modal window; gates that cannot be read fail closed;
 - key repeat never retriggers and a release event never produces an intent; the shortcut is
@@ -232,9 +233,9 @@ Resolution (2026-11-16, `ADR-88`–`ADR-96`, software-only verification):
 - all three user-interaction surfaces (shortcut, VFO-panel buttons, command palette) go through
   one central dispatcher (`src/gui/ptt_input.rs`), and the GUI no longer contains a toggle entry
   point;
-- PTT ON requires the F-15 authorization outcome `HardwareExecutionAuthorized`; a GUI session has
-  no plan, attestation or independent evidence, so its production gate always returns
-  `NotEvaluated` and refuses — `PTT_ON_COUNT_WITHOUT_AUTHORIZATION = 0`;
+- PTT ON requires the outcome `HardwareExecutionAuthorized`; in `1.3.0` the production gate of a GUI
+  session always returned `NotEvaluated` and refused. **This changed in `1.4.0`:** the operator can key
+  the transmitter from the program, see the historical note below;
 - PTT OFF never requires authorization (a blocked OFF could leave a transmitter keyed), a port
   error is reported as a failure, and neither a denial nor an arbiter error ever shows TX in the
   GUI;
@@ -1395,6 +1396,34 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   the wizard, as before.
 * **V160-L43 (P3) — errors of the REST API stay in Polish** in every language of the interface, as before.
 
+* **V160-L44 (P1) — nothing of the radio control of `1.6.0` was checked on a real radio.** Reading and setting
+  VFO A, VFO B and split, the confirmation of PTT and the refusals were checked only with simulated radios
+  written after the manuals and after Hamlib. The list of trials for the owner is in
+  [`HARDWARE_VALIDATION_MATRIX.md`](HARDWARE_VALIDATION_MATRIX.md) §6. What each radio can do is in `Native CAT.md` §16.1.
+* **V160-L45 (P1) — an interrupted hardware test (HIL) can leave the transmitter on.** When the HIL mode is
+  interrupted while the radio transmits (closed program, `Ctrl+C`, lost connection), nothing guarantees PTT OFF. The
+  code was not changed, because the HIL mode has never been started and is not available in the program. **It must be
+  corrected before the first HIL run.**
+* **V160-L46 (P2) — sources of the commands.** The CAT manuals of the Kenwood radios, the FT-710 and the FT-450D could
+  not be downloaded, so their commands follow the source code of Hamlib. For the FT-710 and FTX-1 it was not
+  confirmed that the mode can be read separately for VFO B.
+* **V160-L47 (P2) — radios without a command for the other VFO.** Elecraft K3, K3S, KX3 and K4, the FT-991A, the FT-891 and
+  TCI programs always receive on VFO A, so "⇄ A/B" exchanges the frequencies. The KX2 and FlexRadio have no such command and
+  the button is disabled. An Icom does not tell the letter of the VFO: after a change on the radio the program shows
+  the right frequency and mode, but not always the right letter.
+* **V160-L48 (P2) — split in Hamlib and FLRig.** Hamlib switches split on by itself while the transmit frequency is set.
+  The program switches it off again at once, but the radio can stand in split for a moment. FLRig carries out commands
+  from a queue, so the result is known only from the next reading.
+* **V160-L49 (P2) — split in FlexRadio needs two slices of the same client.** When SmartSDR runs as a separate client, its
+  slices belong to it, and SPLogbook refuses split with an explanation instead of changing them. Tuning a slice whose
+  number was typed in the settings does not check the owner, as before.
+* **V160-L50 (P3) — unknown values.** A radio that does not report its mode leaves the mode of the form as the operator
+  set it. A program connected through the CAT sharing port gets `RPRT -11` for a value that the radio has not reported. The
+  digits in the VFO panel then show the start value with "MHz ?". QSOs written by older versions with names such as
+  `DATA-U` are not changed.
+* **V160-L51 (P3) — limits of CAT sharing.** At most 16 programs at a time; a connection without any command for
+  30 minutes, or one that does not read its answers for 2 seconds, is closed, and its PTT is released.
+
 ## Transmit policy and current limitations (`1.4.0`)
 
 * **GUI PTT ON is active and explicitly gated; plugin automation stays fail-closed.** Desktop
@@ -1407,7 +1436,8 @@ Known limitations of `1.5.0` (each is tracked for a later release):
   `IC-706MKIIG`) disable the VFO PTT buttons and are rejected in `RigHub` before entering
   `TxArbiter`. Hardware bench validation (HIL / NATIVE-7B) remains unexecuted
   (`HARDWARE_BEHAVIOUR_NOT_VERIFIED`).
-* **PTT OFF is a safety action.** `Ctrl+F7` works while a text field has focus, cancels pending
+* **PTT OFF is a safety action.** `Ctrl+F7` works while a text field has focus and with a dialog open; it
+  needs the focus of the program window and no IME composition. STOP TX works always. `Ctrl+F7` cancels pending
   `requesting` claims, clears the TX watchdog, and is delivered in `requesting`, `releasing` and
   `unknown` states as one bounded command. It is refused only when another radio owns the
   transmitter.

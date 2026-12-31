@@ -1544,6 +1544,34 @@ fn manual_menu_paths_match_interface_labels() {
     }
 }
 
+/// Teksty o zatrzymaniu nadawania zgadzają się z programem: nieznany stan prowadzi do okna
+/// „Stan TX”, a podręcznik nazywa przycisk STOP tak samo jak pasek stanu.
+#[test]
+fn v160_7a_texts_about_stopping_name_the_right_window_and_button() {
+    for lang in language_codes() {
+        let read = |path: String| -> serde_json::Value {
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+        };
+        let labels = read(format!("locales/{lang}.json"));
+        let label = |key: &str| labels[key].as_str().unwrap();
+        let unknown = label("digital.tx_unknown");
+        assert!(
+            unknown.contains(label("tx_status.title")),
+            "[{lang}] {unknown}"
+        );
+        let manual = read(format!("locales/manual/{lang}.json"));
+        let sections = manual.as_array().unwrap();
+        let body = |id: &str| {
+            let section = sections.iter().find(|section| section["id"] == id);
+            section.unwrap()["body"].as_str().unwrap()
+        };
+        let mut shortcuts = body("shortcuts").lines();
+        let ptt = shortcuts.find(|line| line.contains("Ctrl+F7")).unwrap();
+        assert!(ptt.contains(label("tx_stop.button")), "[{lang}] {ptt}");
+        assert!(body("station").contains("⇄ A/B"), "[{lang}]");
+    }
+}
+
 #[test]
 fn cldr_pluralization_rules_of_polish_russian_and_french() {
     use splogbook::core::i18n::{Language, PluralCategory, plural_category, select_plural};

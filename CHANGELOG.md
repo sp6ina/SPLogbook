@@ -489,6 +489,10 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 - Split is switched on only after the transmit VFO has the right frequency and mode, so a call on the old
   frequency or in the old mode is not possible while the radio is being tuned to a spot with "UP 2". When a
   step fails, split stays off and the program says what to check.
+- FLRig: a frequency or mode that FLRig had set is no longer shown as an error, a mode that the radio does not
+  have is refused, and "radio offline" in FLRig is an error instead of silence.
+- A Yaesu radio that refuses automatic notifications (`AI1`) is read in full. Before, the program stopped
+  asking it for frequency, mode and split.
 - **FlexRadio:** split uses a second slice of this program for transmitting and leaves the receive slice in
   place. Without a second slice it is refused with an explanation, and slices of other programs are not changed.
   Before, split moved the only slice, so reception moved too.
