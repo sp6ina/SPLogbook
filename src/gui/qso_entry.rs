@@ -344,10 +344,11 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
             &qth_label,
         );
         if qth_resp.changed()
-            && app.entry.pga.is_empty()
-            && let Some(gmina) = crate::core::pga::suggest_pga_for_qth(&app.entry.qth)
+            && (app.entry.pga.is_empty() || app.entry.pga == app.entry.lookup.pga_suggested)
         {
-            app.entry.pga = gmina.code.to_string();
+            let gmina = crate::core::pga::suggest_pga_for_qth(&app.entry.qth);
+            app.entry.pga = gmina.map(|g| g.code.to_string()).unwrap_or_default();
+            app.entry.lookup.pga_suggested.clone_from(&app.entry.pga);
         }
         field_responses.push(qth_resp);
         let Some(col) = cols.get_mut(1) else {
@@ -368,6 +369,9 @@ pub fn render_qso_entry_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         }
         field_responses.push(pga_resp);
     });
+    if pga_shown {
+        render_pga_choice(app, ui);
+    }
     // Referencje obu stron: korespondent i własna stacja (`my_*`) to osobne kolumny, wartości
     // nigdy nie przechodzą między nimi (F-19).
     reference_fields::render_entry_references(app, ui, &mut field_responses);
@@ -956,6 +960,44 @@ pub(crate) fn handle_form_keys(
         && app.main_qso_escape_allowed(ui.ctx())
     {
         app.entry.clear();
+    }
+}
+
+/// Lista gmin, gdy wpisany fragment kodu albo nazwa QTH pasuje do kilku.
+fn render_pga_choice(app: &mut SpLogApp, ui: &mut egui::Ui) {
+    const SHOWN: usize = 40;
+    let typed = app.entry.pga.trim();
+    let query = if typed.is_empty() {
+        app.entry.qth.trim()
+    } else {
+        typed
+    };
+    if query.chars().count() < 2 || crate::core::pga::find_by_code(typed).is_some() {
+        return;
+    }
+    let found = crate::core::pga::search_pga(query);
+    if found.is_empty() {
+        return;
+    }
+    let lang = app.gui.appearance.language;
+    let title = Msg::new(key::QSO_PGA_CHOOSE)
+        .arg("count", found.len())
+        .text(lang);
+    let mut chosen = None;
+    let list = egui::ComboBox::from_id_salt("qso_entry_pga_choice")
+        .selected_text(title.as_str())
+        .show_ui(ui, |ui| {
+            for gmina in found.iter().take(SHOWN) {
+                let label = format!("{} {} ({})", gmina.code, gmina.name, gmina.powiat);
+                if ui.selectable_label(false, label).clicked() {
+                    chosen = Some(gmina.code);
+                }
+            }
+        });
+    a11y::named(list.response, &title);
+    if let Some(code) = chosen {
+        app.entry.pga = code.to_string();
+        app.entry.lookup.pga_suggested.clear();
     }
 }
 

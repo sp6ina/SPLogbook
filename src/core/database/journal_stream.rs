@@ -85,7 +85,8 @@ pub(crate) fn chrono_null_sql() -> String {
 /// Kolumny rekordów potrzebne dyplomom (`AwardKeys`) — wąski strumień przebudowy (`v1.5.0` #6).
 pub(crate) const AWARD_ROW_COLUMNS: &str = "id, callsign, band, mode, dxcc, cqz, state, \
      continent, iota, sota_ref, pota_ref, pga_ref, wwff_ref, comment, gridsquare, prop_mode, \
-     qsl_rcvd, lotw_qsl_rcvd, eqsl_qsl_rcvd, qso_date, time_on, journal_id";
+     qsl_rcvd, lotw_qsl_rcvd, eqsl_qsl_rcvd, qso_date, time_on, journal_id, \
+     submode, cnty, vucc_grids";
 
 /// Wąski strumień dyplomów dziennika (rosnąco po `chrono_utc`, indeks dziennika).
 pub(crate) fn award_rows_sql() -> String {
@@ -151,6 +152,9 @@ impl LogDatabase {
                 qso_date: r.get(19)?,
                 time_on: r.get(20)?,
                 journal_id: r.get(21)?,
+                submode: r.get(22)?,
+                cnty: r.get(23)?,
+                vucc_grids: r.get(24)?,
                 ..QsoRecord::default()
             };
             if visit(qso).is_break() {

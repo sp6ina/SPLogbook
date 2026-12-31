@@ -2382,7 +2382,7 @@ async fn get_stats(
             by_continent.insert(cont, count);
         }
 
-        let (_tot, qsl_lotw, qsl_eqsl, qsl_paper) =
+        let (_, qsl_lotw, qsl_eqsl, qsl_paper, _) =
             db.stats_qsl_summary_for_journal(&target_journal)?;
 
         Ok(StatsResponse {

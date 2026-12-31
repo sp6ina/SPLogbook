@@ -406,6 +406,7 @@ fn main() -> Result<(), eframe::Error> {
     };
     let (prefix_matcher, reference_status) =
         splogbook::core::reference::loader::build_prefix_matcher(&reference_context.root);
+    prefix_matcher.publish_wae_calls();
     log::info!("reference data: {reference_status:?}");
     let table_status =
         splogbook::core::reference::loader::reload_user_tables(&reference_context.root);

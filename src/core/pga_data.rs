@@ -4,7 +4,7 @@
 // Dane gmin PGA (wygenerowane z pga.rs) — patrz moduł pga.
 &[
     PgaGmina { code: "AB01", name: "Boguszów-Gorce  (miasto)", powiat: "Wałbrzych" },
-    PgaGmina { code: "AB04", name: "Wałbrzych  (miasto)", powiat: "Wałbrzych" },
+    PgaGmina { code: "AB04", name: "Wałbrzych  (miasto)  (delete 1.01.2013)", powiat: "Wałbrzych" },
     PgaGmina { code: "AB08", name: "Stare Bogaczowice", powiat: "Wałbrzych" },
     PgaGmina { code: "AC01", name: "Sochaczew  (miasto)", powiat: "Sochaczew" },
     PgaGmina { code: "AC02", name: "Brochów", powiat: "Sochaczew" },
@@ -385,7 +385,7 @@
     PgaGmina { code: "DP01", name: "Czaplinek", powiat: "Drawsko Pomorskie" },
     PgaGmina { code: "DP02", name: "Drawsko Pomorskie", powiat: "Drawsko Pomorskie" },
     PgaGmina { code: "DP03", name: "Kalisz Pomorski", powiat: "Drawsko Pomorskie" },
-    PgaGmina { code: "DP04", name: "Ostrowice", powiat: "Drawsko Pomorskie" },
+    PgaGmina { code: "DP04", name: "Ostrowice (delete 1.01.2019)", powiat: "Drawsko Pomorskie" },
     PgaGmina { code: "DP05", name: "Wierzchowo", powiat: "Drawsko Pomorskie" },
     PgaGmina { code: "DP06", name: "Złocieniec", powiat: "Drawsko Pomorskie" },
     PgaGmina { code: "DT01", name: "Bolesław", powiat: "Dąbrowa Tarnowska" },
@@ -2241,7 +2241,7 @@
     PgaGmina { code: "WO02", name: "Dębowa Łąka", powiat: "Wąbrzeźno" },
     PgaGmina { code: "WO03", name: "Książki", powiat: "Wąbrzeźno" },
     PgaGmina { code: "WO04", name: "Płużnica", powiat: "Wąbrzeźno" },
-    PgaGmina { code: "WO05", name: "Wąbrzeźno", powiat: "Wąbrzeźno" },
+    PgaGmina { code: "WO05", name: "Ryńsk (START 1.01.2017)", powiat: "Wąbrzeźno" },
     PgaGmina { code: "WP01", name: "Sława", powiat: "Wschowa" },
     PgaGmina { code: "WP02", name: "Szlichtyngowa", powiat: "Wschowa" },
     PgaGmina { code: "WP03", name: "Wschowa", powiat: "Wschowa" },

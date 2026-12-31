@@ -8,6 +8,7 @@
 //! zachowanych [`Counters`] (bez nowego zapytania).
 
 use super::{Counters, Sponsor};
+use crate::core::contest_multipliers::detect_wae_entity;
 use crate::core::database::LogDatabase;
 use crate::core::database::award_slots::{AWARD_DXCC, AWARD_WAZ, AggSlot};
 use std::collections::BTreeMap;
@@ -297,7 +298,39 @@ fn marathon_entities(dxcc: &[AggSlot], waz: &[AggSlot]) -> BTreeMap<i64, Maratho
         .collect()
 }
 
+/// Kraje DXCC, których część jest osobną encją Marathonu (lista WAE i „African Italy”):
+/// Austria, Włochy, Svalbard, Szkocja i Turcja.
+const MARATHON_SPLIT: &str = ",206,248,259,279,390,";
+
 impl AwardViews {
+    /// Wydziela w każdym roku encje spoza DXCC, np. Sycylię z Włoch. Kraj zostaje, gdy w tym
+    /// roku jest w nim choć jedna stacja spoza wydzielonej części.
+    fn split_marathon(&mut self, calls: &[(i64, u32, String)]) {
+        let mut parts: BTreeMap<(i64, u32), (bool, std::collections::BTreeSet<&str>)> =
+            BTreeMap::new();
+        for (year, dxcc, call) in calls {
+            let (rest, extras) = parts.entry((*year, *dxcc)).or_default();
+            match detect_wae_entity(call) {
+                Some(extra) => _ = extras.insert(extra),
+                None => *rest = true,
+            }
+        }
+        for ((year, dxcc), (rest, extras)) in parts {
+            let Some(lists) = self.marathon_entities.get_mut(&year) else {
+                continue;
+            };
+            if !rest {
+                lists.dxcc.retain(|entity| *entity != dxcc.to_string());
+            }
+            lists.dxcc.extend(extras.into_iter().map(str::to_string));
+        }
+        for year in &mut self.marathon {
+            if let Some(lists) = self.marathon_entities.get(&year.year) {
+                year.dxcc = lists.dxcc.len();
+            }
+        }
+    }
+
     /// Widoki ze slotów DXCC i WAZ oraz wyników Marathonu.
     #[must_use]
     pub fn from_slots(dxcc: &[AggSlot], waz: &[AggSlot], marathon: Vec<MarathonYear>) -> Self {
@@ -337,7 +370,9 @@ impl AwardViews {
                     })
                 })
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(Self::from_slots(&dxcc, &waz, marathon))
+            let mut views = Self::from_slots(&dxcc, &waz, marathon);
+            views.split_marathon(&db.marathon_split_calls(journal_id, MARATHON_SPLIT)?);
+            Ok(views)
         })
     }
 }

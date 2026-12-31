@@ -9808,6 +9808,7 @@ fn v141_awards_matrix_shows_wwff_and_rda_tabs() {
         .unwrap();
         db.insert_qso(&QsoRecord {
             callsign: "UA3RDA".to_string(),
+            dxcc: Some(54),
             band: "20m".to_string(),
             mode: "CW".to_string(),
             qso_date: "20261202".to_string(),
@@ -15176,6 +15177,8 @@ mod tx_failed_on;
 #[path = "app_tx_status_tests.rs"]
 mod tx_status_view;
 
+#[path = "app_award_rules_tests.rs"]
+mod award_rules;
 #[path = "app_cat_settings_tests.rs"]
 mod cat_settings_7a;
 #[path = "online_sync_upload_tests.rs"]

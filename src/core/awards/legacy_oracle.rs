@@ -3,17 +3,56 @@
 
 //! Wyrocznia testów `v1.5.0` #6: **dosłowna kopia** `AwardsEngine` sprzed liczników (zbiory i
 //! listy szczegółów, `HEAD` `a888d47`), tylko do porównań w testach — nie jest kompilowana
-//! poza `cfg(test)`.
+//! poza `cfg(test)`. Reguły zmienione w `v1.6.0` (RDA tylko dla krajów programu, kwadraty z
+//! `VUCC_GRIDS`) są tu zapisane osobno od silnika.
 #![allow(dead_code, clippy::all, clippy::pedantic)]
 
 use super::{
     CONTINENTS, QsoAwardStatus, WAE_EUROPEAN_ENTITIES, WAE_EUROPEAN_EXTRA_ENTITIES,
-    extract_rda_reference, extract_sp_district, extract_wwff_reference, is_vucc_eligible,
-    normalize_rda_ref, normalize_was_state, normalize_wwff_ref,
+    extract_sp_district, extract_wwff_reference, is_vucc_eligible, normalize_rda_ref,
+    normalize_was_state, normalize_wwff_ref,
 };
 use crate::core::qso::QsoRecord;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+
+/// Rejony pierwszego pola, które jakiś ma; poza Rosją żadne.
+fn legacy_rda(qso: &QsoRecord) -> Vec<String> {
+    if ![Some(15), Some(54), Some(61), Some(126), Some(151)].contains(&qso.dxcc) {
+        return Vec::new();
+    }
+    for field in [&qso.cnty, &qso.comment, &qso.state] {
+        let mut found = Vec::new();
+        for word in field.as_deref().unwrap_or("").split([' ', ',', ';', ':']) {
+            found.extend(normalize_rda_ref(word));
+        }
+        if !found.is_empty() {
+            return found;
+        }
+    }
+    Vec::new()
+}
+
+/// Kwadraty łączności: własny lokator stacji i lista z granicy kwadratów.
+fn legacy_squares(qso: &QsoRecord) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let listed = qso.vucc_grids.as_deref().unwrap_or("").split(',');
+    for text in listed.chain(qso.gridsquare.as_deref()) {
+        let c: Vec<char> = text.trim().to_uppercase().chars().take(4).collect();
+        if let [a, b, d, e] = c[..]
+            && ('A'..='R').contains(&a)
+            && ('A'..='R').contains(&b)
+            && d.is_ascii_digit()
+            && e.is_ascii_digit()
+        {
+            let square = String::from_iter(c);
+            if !found.contains(&square) {
+                found.push(square);
+            }
+        }
+    }
+    found
+}
 
 fn vucc_band_key(band: &str, prop_mode: Option<&str>) -> String {
     if prop_mode.is_some_and(|p| p.trim().eq_ignore_ascii_case("SAT")) {
@@ -214,12 +253,8 @@ impl LegacyAwards {
             }
         }
 
-        if is_vucc_eligible(&qso.band, qso.prop_mode.as_deref())
-            && let Some(ref g) = qso.gridsquare
-        {
-            let g_clean = g.trim().to_uppercase();
-            if g_clean.is_ascii() && g_clean.len() >= 4 {
-                let grid4 = g_clean[..4].to_string();
+        if is_vucc_eligible(&qso.band, qso.prop_mode.as_deref()) {
+            for grid4 in legacy_squares(qso) {
                 let band_key = vucc_band_key(&qso.band, qso.prop_mode.as_deref());
                 self.worked_vucc_band
                     .insert((band_key.clone(), grid4.clone()));
@@ -302,14 +337,11 @@ impl LegacyAwards {
         }
         if let Some(ref comment) = qso.comment {
             wwff_refs.extend(extract_wwff_reference(comment));
-            rda_refs.extend(extract_rda_reference(comment));
         }
         if let Some(ref pota) = qso.pota_ref {
             wwff_refs.extend(extract_wwff_reference(pota));
         }
-        if let Some(ref state) = qso.state {
-            rda_refs.extend(extract_rda_reference(state));
-        }
+        rda_refs.extend(legacy_rda(qso));
         wwff_refs.sort_unstable();
         wwff_refs.dedup();
         rda_refs.sort_unstable();
@@ -336,11 +368,8 @@ impl LegacyAwards {
             }
         }
 
-        let vucc_grid = if is_vucc_eligible(&qso.band, qso.prop_mode.as_deref()) {
-            qso.gridsquare.as_deref()
-        } else {
-            None
-        };
+        // Kwadraty są już policzone wyżej.
+        let vucc_grid = None;
 
         self.register_qso_full(
             &qso.callsign,

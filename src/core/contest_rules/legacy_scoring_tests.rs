@@ -469,7 +469,8 @@ fn score_arrl_dx_for_profile(
             if let Some(country_key) = country_mult_key(q, false) {
                 mults.insert(format!("{band}:{country_key}"));
             }
-        } else if let Some(st) = extract_exchange_token(q, normalize_us_ve_mult) {
+        } else if let Some(st) = extract_exchange_token(q, is_w_ve_station(q), normalize_us_ve_mult)
+        {
             mults.insert(format!("{band}:S:{st}"));
         }
     }
@@ -515,7 +516,7 @@ fn score_cqww_rtty(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32
             mults.insert(format!("{band}:C:{country_key}"));
         }
         if is_w_ve_station(q)
-            && let Some(st) = extract_exchange_token(q, normalize_us_ve_mult)
+            && let Some(st) = extract_exchange_token(q, is_w_ve_station(q), normalize_us_ve_mult)
         {
             mults.insert(format!("{band}:S:{st}"));
         }
@@ -573,7 +574,7 @@ fn score_cq160_for_profile(
         }
 
         if is_w_ve_station(q) {
-            if let Some(st) = extract_exchange_token(q, normalize_us_ve_mult) {
+            if let Some(st) = extract_exchange_token(q, is_w_ve_station(q), normalize_us_ve_mult) {
                 mults.insert(format!("S:{st}"));
             }
         } else if let Some(country_key) = country_mult_key(q, true) {
@@ -790,7 +791,7 @@ fn score_wag(qsos: &[QsoRecord], my_dxcc: u32, _my_cqzone: u8) -> (u32, u32, u32
                 continue;
             }
             pts += 3;
-            if let Some(dok_letter) = extract_exchange_token(q, extract_wag_dok_district) {
+            if let Some(dok_letter) = extract_exchange_token(q, false, extract_wag_dok_district) {
                 mults.insert(format!("{band}:DOK:{dok_letter}"));
             }
         }
@@ -875,7 +876,7 @@ fn score_king_spain_for_profile(
         if let Some(country_key) = country_mult_key(q, false) {
             mults.insert(format!("{band}:C:{country_key}"));
         }
-        if let Some(prov) = extract_exchange_token(q, normalize_ea_province) {
+        if let Some(prov) = extract_exchange_token(q, is_ea_station(q), normalize_ea_province) {
             mults.insert(format!("{band}:P:{prov}"));
         }
     }
@@ -901,7 +902,7 @@ fn score_helvetia(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32,
         if !seen_qsos.insert(dedup) {
             continue;
         }
-        let canton = extract_exchange_token(q, normalize_hb_canton);
+        let canton = extract_exchange_token(q, is_hb_station(q), normalize_hb_canton);
         let their_is_hb = is_hb_station(q) || canton.is_some();
         if their_is_hb {
             pts += 10;
@@ -1054,7 +1055,7 @@ fn score_ukrainian(qsos: &[QsoRecord], my_dxcc: u32, my_cqzone: u8) -> (u32, u32
         }
         if !my_is_ur
             && their_is_ur
-            && let Some(oblast) = extract_exchange_token(q, normalize_ur_oblast)
+            && let Some(oblast) = extract_exchange_token(q, is_ur_station(q), normalize_ur_oblast)
         {
             mults.insert(format!("{band}:O:{oblast}"));
         }

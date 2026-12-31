@@ -683,8 +683,6 @@ const UNWRITTEN: &[(&str, &str)] = &[
     ("ARRL", "/AM"),
     ("Worked All Germany", "/MM"),
     ("Worked All Germany", "/AM"),
-    ("Ukrainian", "/MM"),
-    ("Ukrainian", "/AM"),
     ("King of Spain", "/MM"),
     ("King of Spain", "/AM"),
     ("Helvetia", "/MM"),

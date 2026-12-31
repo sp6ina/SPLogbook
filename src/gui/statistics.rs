@@ -119,7 +119,7 @@ struct StatsCacheData {
     monthly: Vec<(String, i64)>,
     hourly: Vec<(u32, i64)>,
     countries: Vec<(String, i64)>,
-    qsl: (i64, i64, i64, i64),
+    qsl: (i64, i64, i64, i64, i64),
 }
 
 /// Cache statystyk: wynik dla klucza (dziennik, rewizja) i klucz liczony właśnie w tle.
@@ -281,7 +281,7 @@ struct StatsQueries {
     monthly: Result<Vec<(String, i64)>, DbError>,
     hourly: Result<Vec<(u32, i64)>, DbError>,
     countries: Result<Vec<(String, i64)>, DbError>,
-    qsl: Result<(i64, i64, i64, i64), DbError>,
+    qsl: Result<(i64, i64, i64, i64, i64), DbError>,
 }
 
 /// Dane i komunikaty błędów z wyników zapytań.
@@ -326,7 +326,7 @@ fn stats_data(
     });
     let qsl = q.qsl.unwrap_or_else(|e| {
         fail(key::STATS_ERR_QSL, &e);
-        (0, 0, 0, 0)
+        (0, 0, 0, 0, 0)
     });
     let data = StatsCacheData {
         band,
@@ -464,7 +464,7 @@ fn stats_from_rows(rows: &[crate::core::qso::QsoRecord]) -> StatsCacheData {
     let mut monthly: HashMap<String, i64> = HashMap::new();
     let mut hourly: HashMap<u32, i64> = HashMap::new();
     let mut countries: HashMap<String, i64> = HashMap::new();
-    let mut qsl = (0_i64, 0_i64, 0_i64, 0_i64);
+    let mut qsl = (0_i64, 0_i64, 0_i64, 0_i64, 0_i64);
     for q in rows {
         *band.entry(q.band.clone()).or_default() += 1;
         *mode.entry(q.mode.clone()).or_default() += 1;
@@ -487,6 +487,7 @@ fn stats_from_rows(rows: &[crate::core::qso::QsoRecord]) -> StatsCacheData {
         qsl.1 += i64::from(q.lotw_qsl_rcvd == "Y");
         qsl.2 += i64::from(q.eqsl_qsl_rcvd == "Y");
         qsl.3 += i64::from(q.qsl_rcvd == "Y");
+        qsl.4 += i64::from(DrillFilter::Qsl(QslDrillStatus::None).matches(q));
     }
     let mut monthly: Vec<(String, i64)> = monthly.into_iter().collect();
     monthly.sort_by(|a, b| a.0.cmp(&b.0));
@@ -526,7 +527,7 @@ fn get_stats_countries(app: &mut SpLogApp) -> Vec<(String, i64)> {
     get_cached_stats(app).countries
 }
 
-fn get_stats_qsl(app: &mut SpLogApp) -> (i64, i64, i64, i64) {
+fn get_stats_qsl(app: &mut SpLogApp) -> (i64, i64, i64, i64, i64) {
     get_cached_stats(app).qsl
 }
 
@@ -837,7 +838,7 @@ fn render_tab_countries(app: &mut SpLogApp, ui: &mut egui::Ui) {
 fn render_tab_qsl(app: &mut SpLogApp, ui: &mut egui::Ui) {
     let lang = app.gui.appearance.language;
     let palette = ui.palette();
-    let (total, lotw, eqsl, paper) = get_stats_qsl(app);
+    let (total, lotw, eqsl, paper, unconfirmed) = get_stats_qsl(app);
     ui.label(egui::RichText::new(tr(key::STATS_QSL_SUMMARY_TITLE, lang)).strong());
     ui.label(
         egui::RichText::new(tr(key::STATS_DRILLDOWN_HINT, lang))
@@ -909,7 +910,6 @@ fn render_tab_qsl(app: &mut SpLogApp, ui: &mut egui::Ui) {
             );
             ui.end_row();
 
-            let unconfirmed = total.saturating_sub(lotw.max(eqsl).max(paper)).max(0);
             ui.label(
                 egui::RichText::new(format!("{}:", tr(key::STATS_UNCONFIRMED_LABEL, lang)))
                     .strong()
@@ -933,7 +933,6 @@ fn render_tab_qsl(app: &mut SpLogApp, ui: &mut egui::Ui) {
     ui.label(egui::RichText::new(tr(key::STATS_VISUALIZATION_LABEL, lang)).strong());
     ui.add_space(4.0);
 
-    let unconfirmed = total.saturating_sub(lotw.max(eqsl).max(paper)).max(0);
     let bar_data = vec![
         ("LoTW".to_string(), lotw),
         ("eQSL".to_string(), eqsl),

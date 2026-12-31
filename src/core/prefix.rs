@@ -253,6 +253,16 @@ fn extract_wpx_base(call: &str) -> String {
     }
 }
 
+/// Czy znak należy do Rosji według przydziału ITU: `R…` i `UA`–`UI` (dawniej także `U0`–`U9`).
+/// `UJ`–`UM` to Uzbekistan, `UN`–`UQ` Kazachstan, a `UR`–`UZ` Ukraina.
+fn is_russian_call(call: &str) -> bool {
+    match call.as_bytes() {
+        [b'R', ..] => true,
+        [b'U', second, ..] => matches!(second, b'A'..=b'I' | b'0'..=b'9'),
+        _ => false,
+    }
+}
+
 impl PrefixMatcher {
     fn with_rules(rules: RuleSet) -> Self {
         Self {
@@ -334,8 +344,18 @@ impl PrefixMatcher {
             .rules
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = new_rules;
-        self.clear_cache();
+        // Numer przed czyszczeniem: wynik policzony na starych regułach nie zostanie w pamięci.
         self.rules_version.fetch_add(1, Ordering::Release);
+        self.clear_cache();
+    }
+
+    /// Podaje punktacji i dyplomom stacje wymienione w plikach krajów z osobna.
+    pub fn publish_wae_calls(&self) {
+        let rules = self
+            .rules
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::core::contest_multipliers::set_wae_calls(rules.cty.as_ref());
     }
 
     /// Aktualne źródło reguł.
@@ -450,10 +470,7 @@ impl PrefixMatcher {
         }
 
         // 2b. Przenośne stacje rosyjskie zmieniające okręg/kontynent (np. UA3ABC/9 -> UA9, RA9AAA/3 -> UA3)
-        if p1.len() == 1
-            && p1.as_bytes()[0].is_ascii_digit()
-            && (p0.starts_with('R') || p0.starts_with('U'))
-        {
+        if p1.len() == 1 && p1.as_bytes()[0].is_ascii_digit() && is_russian_call(p0) {
             match p1 {
                 "8" | "9" | "0" => return "UA9",
                 "2" => return "UA2",
@@ -486,14 +503,22 @@ impl PrefixMatcher {
             return cached.clone();
         }
 
+        let version = self.rules_version();
         let result = self.lookup_uncached(&clean);
-
-        self.cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(clean, result.clone());
-
+        self.remember(clean, result.clone(), version);
         result
+    }
+
+    /// Zapamiętuje wynik policzony na regułach `version`.
+    fn remember(&self, call: String, result: Option<PrefixInfo>, version: u64) {
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Reguły mogły się zmienić w trakcie szukania: wynik starych nie wraca do pamięci.
+        if self.rules_version() == version {
+            cache.insert(call, result);
+        }
     }
 
     /// Czyści cache wyników wyszukiwania (wywołaj po przeładowaniu reguł prefiksów).
@@ -1051,6 +1076,59 @@ QB,Beta Isles,902,NA,3,6,20.00,100.00,8.0,QB;
         shared.replace_rules_from(v2);
         assert_eq!(shared.lookup("QA5XYZ").unwrap().dxcc, 0);
         assert_eq!(shared.lookup("QA5XYZ").unwrap().arrl_prefix, "QA");
+    }
+
+    /// `D-05-MED-12`: wynik policzony na starych regułach nie wraca do pamięci po ich zmianie.
+    #[test]
+    fn v160_7b_a_result_of_former_rules_is_not_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |name: &str, country: &str| {
+            let root = dir.path().join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            let dat = format!("{country}: 15: 28: EU: 52.0: -19.0: -1.0: SP:\n    SP;\n");
+            write_country_files(&root, &dat, None);
+            PrefixMatcher::load_from_country_files(&root.join("cty.dat"), None)
+                .unwrap()
+                .0
+        };
+        let matcher = load("current", "Poland");
+        // Wątek policzył kraj, a zanim go zapamiętał, wczytały się nowe reguły.
+        let version = matcher.rules_version();
+        let former = matcher.lookup_uncached("SP6INA");
+        matcher.replace_rules_from(load("next", "Germany"));
+        matcher.remember("SP6INA".to_string(), former, version);
+        assert_eq!(matcher.lookup("SP6INA").unwrap().country, "Germany");
+    }
+
+    /// `G-05-MED-01`: `U` to nie tylko Rosja.
+    #[test]
+    fn v160_7b_a_call_area_digit_does_not_make_ukraine_russian() {
+        let dir = tempfile::tempdir().unwrap();
+        let dat = "\
+Ukraine: 16: 29: EU: 50.0: -30.0: -2.0: UR:
+    UR,UT,UY;
+Kazakhstan: 17: 30: AS: 48.0: -65.0: -5.0: UN:
+    UN;
+Uzbekistan: 17: 30: AS: 41.0: -64.0: -5.0: UK:
+    UK;
+European Russia: 16: 29: EU: 53.0: -41.0: -4.0: UA:
+    UA,R3;
+Asiatic Russia: 17: 30: AS: 55.0: -83.0: -7.0: UA9:
+    UA9,UA0,R9;
+";
+        write_country_files(dir.path(), dat, None);
+        let (m, _) =
+            PrefixMatcher::load_from_country_files(&dir.path().join("cty.dat"), None).unwrap();
+        for (call, country) in [
+            ("UR5ABC/3", "Ukraine"),
+            ("UT1AB/9", "Ukraine"),
+            ("UN7ABC/9", "Kazakhstan"),
+            ("UK8ABC/0", "Uzbekistan"),
+            ("UA3ABC/9", "Asiatic Russia"),
+            ("UA9ABC/3", "European Russia"),
+        ] {
+            assert_eq!(m.lookup(call).unwrap().country, country, "{call}");
+        }
     }
 
     fn rule_book(body: &str) -> crate::core::reference::rules::RuleBook {

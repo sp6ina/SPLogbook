@@ -6,6 +6,9 @@ use crate::core::callsign_correction::{LevenshteinQuery, bounded_levenshtein, ch
 use std::collections::HashSet;
 use std::io::BufRead;
 
+/// Najdłuższy wpis indeksu. Dłuższy nie jest znakiem, a miejsce na długości rośnie z najdłuższym.
+const MAX_CALL: usize = 64;
+
 /// Znaki pogrupowane według długości, z maskami klas znaków (F-01): przeszukanie czyta głównie
 /// maski, a korekta tylko kubełki `len - max_distance ..= len + max_distance`.
 #[derive(Debug, Default)]
@@ -24,6 +27,9 @@ impl CallIndex {
     /// Dodaje znak (po `trim` i wielkich literach), którego jeszcze nie ma.
     pub fn add(&mut self, call: &str) {
         let len = call.chars().count();
+        if len > MAX_CALL {
+            return;
+        }
         if self.by_len.len() <= len {
             self.by_len.resize_with(len + 1, LengthBucket::default);
         }
@@ -253,6 +259,16 @@ impl ScpEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `B10`: bardzo długi „znak” z dziennika nie zajmuje pamięci na każdą długość.
+    #[test]
+    fn v160_7b_an_overlong_call_is_skipped() {
+        let mut scp = ScpEngine::new();
+        scp.insert(&"A1".repeat(40_000));
+        scp.insert("SP6INA");
+        assert_eq!(scp.search("SP6I", 10), ["SP6INA"]);
+        assert_eq!(scp.search("A1A1", 10), Vec::<String>::new());
+    }
 
     #[test]
     fn test_scp_search() {

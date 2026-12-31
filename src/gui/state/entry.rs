@@ -56,6 +56,8 @@ pub struct EntryLookupState {
     pub command_done: String,
     /// Lokator wpisany z klawiatury; lokator z callbooka, spotu ani wtyczki tu nie trafia.
     pub typed_locator: String,
+    /// Kod gminy wpisany przez program z nazwy QTH; dalsze pisanie QTH go zmienia albo usuwa.
+    pub pga_suggested: String,
     pub polish_district: Option<PolishDistrictInfo>,
     /// Referencje korespondenta z formularza, których nie ma jeszcze w dzienniku.
     pub new_references: Vec<SpotAward>,

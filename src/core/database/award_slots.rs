@@ -182,6 +182,22 @@ impl LogDatabase {
         rows.collect()
     }
 
+    /// Lata, kraje i znaki stacji z krajów, które regulamin Marathonu dzieli na dwie encje.
+    pub fn marathon_split_calls(
+        &self,
+        journal_id: &str,
+        countries: &str,
+    ) -> Result<Vec<(i64, u32, String)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT DISTINCT CAST(substr(qso_date, 1, 4) AS INTEGER), dxcc, callsign \
+             FROM qso_records WHERE journal_id = ?1 AND instr(?2, ',' || dxcc || ',') > 0",
+        )?;
+        let rows = stmt.query_map(params![journal_id, countries], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+        rows.collect()
+    }
+
     /// CQ DX Marathon: `COUNT(DISTINCT entity)` dyplomu w roku (tylko „zrobione”).
     pub fn marathon_count(&self, journal_id: &str, award: &str, year: i64) -> Result<usize> {
         let mut stmt = self.conn.prepare_cached(MARATHON_SQL)?;

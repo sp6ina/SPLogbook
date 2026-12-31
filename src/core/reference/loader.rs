@@ -198,6 +198,7 @@ pub fn build_prefix_matcher(root: &Path) -> (PrefixMatcher, ReferenceStatus) {
 pub fn reload_into(shared: &PrefixMatcher, root: &Path) -> ReferenceStatus {
     let (fresh, status) = build_prefix_matcher(root);
     shared.replace_rules_from(fresh);
+    shared.publish_wae_calls();
     status
 }
 

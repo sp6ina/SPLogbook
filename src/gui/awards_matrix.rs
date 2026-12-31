@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
-use crate::core::awards::US_STATES;
 use crate::core::awards::views::{
     self, AwardCell, AwardEntity, AwardViews, BandGrid, SPONSORS, SlotStatus,
 };
+use crate::core::awards::{CONTINENTS, Sponsor, US_STATES};
 use crate::core::i18n::{Language, Msg, key, tr};
 use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
@@ -377,58 +377,61 @@ fn render_tab_wac(ui: &mut egui::Ui, awards: &crate::core::awards::AwardsEngine,
                 Msg::new(key::AWARDS_WAC_SUMMARY)
                     .arg("worked", worked_count)
                     .arg("confirmed", conf_count)
+                    .arg("total", CONTINENTS.len())
                     .text(lang),
             );
         });
     });
+    ui.label(tr(key::AWARDS_WAC_DESCRIPTION, lang));
 
     ui.add_space(4.0);
     render_legend(ui, lang);
     ui.add_space(8.0);
 
-    let names = [
-        ("AF", tr(key::AWARDS_CONTINENT_AF, lang)),
-        ("AN", tr(key::AWARDS_CONTINENT_AN, lang)),
-        ("AS", tr(key::AWARDS_CONTINENT_AS, lang)),
-        ("EU", tr(key::AWARDS_CONTINENT_EU, lang)),
-        ("NA", tr(key::AWARDS_CONTINENT_NA, lang)),
-        ("OC", tr(key::AWARDS_CONTINENT_OC, lang)),
-        ("SA", tr(key::AWARDS_CONTINENT_SA, lang)),
-    ];
-
     ui.vertical(|ui| {
-        for (code, name) in names {
-            let is_conf = awards.confirmed_wac().contains(code);
-            let is_wrk = awards.worked_wac().contains(code);
-
-            ui.group(|ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(code)
-                            .strong()
-                            .size(13.0)
-                            .color(palette.accent),
-                    );
-                    ui.label(name);
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if is_conf {
-                            ui.colored_label(
-                                palette.success,
-                                tr(key::AWARDS_BADGE_CONFIRMED, lang),
-                            );
-                        } else if is_wrk {
-                            ui.colored_label(palette.warning, tr(key::AWARDS_BADGE_WORKED, lang));
-                        } else {
-                            ui.colored_label(
-                                palette.text_muted,
-                                tr(key::AWARDS_BADGE_NEEDED, lang),
-                            );
-                        }
-                    });
-                });
-            });
+        for code in CONTINENTS {
+            let state = [
+                awards.worked_wac().contains(code),
+                awards.confirmed_wac().contains(code),
+            ];
+            continent_row(ui, code, state, lang);
         }
+        ui.add_space(8.0);
+        ui.label(tr(key::AWARDS_WAC_ANTARCTICA, lang));
+        let state = [
+            awards.antarctica.worked().contains(&()),
+            awards.antarctica.confirmed(Sponsor::ArrlCq).contains(&()),
+        ];
+        continent_row(ui, "AN", state, lang);
+    });
+}
+
+/// Wiersz kontynentu: kod, nazwa i stan `[zrobiony, potwierdzony]`.
+fn continent_row(ui: &mut egui::Ui, code: &str, state: [bool; 2], lang: Language) {
+    let palette = ui.palette();
+    let name = match code {
+        "AF" => key::AWARDS_CONTINENT_AF,
+        "AN" => key::AWARDS_CONTINENT_AN,
+        "AS" => key::AWARDS_CONTINENT_AS,
+        "EU" => key::AWARDS_CONTINENT_EU,
+        "NA" => key::AWARDS_CONTINENT_NA,
+        "OC" => key::AWARDS_CONTINENT_OC,
+        _ => key::AWARDS_CONTINENT_SA,
+    };
+    let (color, badge) = match state {
+        [_, true] => (palette.success, key::AWARDS_BADGE_CONFIRMED),
+        [true, false] => (palette.warning, key::AWARDS_BADGE_WORKED),
+        [false, false] => (palette.text_muted, key::AWARDS_BADGE_NEEDED),
+    };
+    ui.group(|ui| {
+        ui.horizontal(|ui| {
+            let code = egui::RichText::new(code).strong().size(13.0);
+            ui.label(code.color(palette.accent));
+            ui.label(tr(name, lang));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.colored_label(color, tr(badge, lang));
+            });
+        });
     });
 }
 
@@ -1136,6 +1139,18 @@ fn entity_names(app: &SpLogApp) -> EntityNames {
 
 /// Etykieta encji: numer DXCC i nazwa kraju (strefa CQ — sam numer).
 fn entity_label(names: &std::collections::HashMap<u16, String>, entity: &str) -> String {
+    let extra = match entity {
+        "4U1V" => "Vienna Intl Ctr",
+        "GM/S" => "Shetland Islands",
+        "IG9" => "African Italy",
+        "IT9" => "Sicily",
+        "JW/B" => "Bear Island",
+        "TA1" => "European Turkey",
+        _ => "",
+    };
+    if !extra.is_empty() {
+        return format!("{entity} {extra}");
+    }
     match entity.parse::<u16>().ok().and_then(|code| names.get(&code)) {
         Some(name) if !name.is_empty() => format!("{entity} {name}"),
         _ => entity.to_string(),
@@ -1813,7 +1828,8 @@ impl BandModeMatrix {
     }
 
     /// Jedno QSO: wiersz pasma `band_row` (pozycja w `MATRIX_BANDS`) i kolumna emisji.
-    fn add(&mut self, band_row: usize, mode_col: usize, is_confirmed: bool) {
+    /// QSO bez kraju liczy się tylko do liczby QSO pasma.
+    fn add(&mut self, band_row: usize, mode_col: usize, has_country: bool, is_confirmed: bool) {
         if let (Some(count), Some(worked), Some(confirmed)) = (
             self.band_counts.get_mut(band_row),
             self.worked.get_mut(band_row),
@@ -1821,8 +1837,8 @@ impl BandModeMatrix {
         ) {
             *count += 1;
             for column in [mode_col, 3] {
-                worked[column] = true;
-                confirmed[column] |= is_confirmed;
+                worked[column] |= has_country;
+                confirmed[column] |= has_country && is_confirmed;
             }
         }
     }
@@ -1841,16 +1857,17 @@ fn compute_band_mode_matrix(rows: &[crate::core::qso::QsoRecord]) -> BandModeMat
         let Some(bi) = matrix_band_row(&q.band) else {
             continue;
         };
-        let is_confirmed = q.lotw_qsl_rcvd == "Y" || q.qsl_rcvd == "Y" || q.eqsl_qsl_rcvd == "Y";
-        matrix.add(bi, mode_column(&q.mode), is_confirmed);
+        let is_confirmed = q.lotw_qsl_rcvd == "Y" || q.qsl_rcvd == "Y";
+        let has_country = q.dxcc.is_some_and(|dxcc| dxcc > 0);
+        matrix.add(bi, mode_column(&q.mode), has_country, is_confirmed);
     }
     matrix
 }
 
 /// Macierz z `LogIndex` (`v1.5.0` #5): pasmo i emisja z internerów (każda wartość liczona
-/// raz), potwierdzenie z flag `QSL`/`LoTW`/`eQSL` = `Y` — ten sam wynik co z pełnych rekordów.
+/// raz). Jak licznik DXCC: tylko QSO z krajem, potwierdzenie kartą albo w LoTW.
 fn compute_band_mode_matrix_from_index(index: &crate::core::log_index::LogIndex) -> BandModeMatrix {
-    use crate::core::log_index::flags;
+    use crate::core::log_index::{NO_DXCC, flags};
     let interners = index.interners();
     let bands: Vec<Option<usize>> = (0..interners.band.len())
         .map(|id| matrix_band_row(&interners.band.value(id as u32)))
@@ -1864,8 +1881,9 @@ fn compute_band_mode_matrix_from_index(index: &crate::core::log_index::LogIndex)
             continue;
         };
         let column = modes.get(usize::from(entry.mode)).copied().unwrap_or(2);
-        let is_confirmed = entry.flags & (flags::LOTW_Y | flags::QSL_Y | flags::EQSL_Y) != 0;
-        matrix.add(*bi, column, is_confirmed);
+        let is_confirmed = entry.flags & (flags::LOTW_Y | flags::QSL_Y) != 0;
+        let has_country = !matches!(entry.dxcc, 0 | NO_DXCC);
+        matrix.add(*bi, column, has_country, is_confirmed);
     }
     matrix
 }
@@ -1904,7 +1922,27 @@ mod matrix_tests {
     fn qso(band: &str, mode: &str, confirmed: bool) -> QsoRecord {
         let mut q = QsoRecord::new("SP6INA", band, mode);
         q.lotw_qsl_rcvd = if confirmed { "Y" } else { "N" }.to_string();
+        q.dxcc = Some(269);
         q
+    }
+
+    /// `D-12-MED-05`: macierz pokazuje to, co liczy licznik DXCC — tylko QSO z krajem i bez
+    /// potwierdzeń z eQSL.
+    #[test]
+    fn v160_7b_the_matrix_counts_like_the_dxcc_counter() {
+        let mut card = qso("20m", "CW", false);
+        card.eqsl_qsl_rcvd = "Y".to_string();
+        let mut nowhere = qso("40m", "CW", true);
+        nowhere.dxcc = None;
+        let mut sea = qso("15m", "CW", true);
+        sea.dxcc = Some(0);
+        let matrix = compute_band_mode_matrix(&[card, nowhere, sea]);
+        let row = |band: &str| matrix_band_row(band).unwrap();
+        assert_eq!(matrix.worked[row("20m")], [true, false, false, true]);
+        assert_eq!(matrix.confirmed[row("20m")], [false; 4]);
+        for band in ["40m", "15m"] {
+            assert_eq!(matrix.worked[row(band)], [false; 4], "{band}");
+        }
     }
 
     #[test]

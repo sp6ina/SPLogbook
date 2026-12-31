@@ -5,6 +5,8 @@
 mod delta_tests;
 #[cfg(test)]
 mod legacy_oracle;
+#[cfg(test)]
+mod rules_tests;
 pub mod sink;
 pub mod views;
 #[cfg(test)]
@@ -57,6 +59,119 @@ pub fn is_vucc_eligible(band: &str, prop_mode: Option<&str>) -> bool {
     )
 }
 
+/// Kwadrat Maidenhead z początku lokatora (`JO81WA` → `JO81`).
+fn grid_square(locator: &str) -> Option<String> {
+    let square = locator.trim().get(..4)?.to_ascii_uppercase();
+    let bytes = square.as_bytes();
+    let valid = bytes[..2].iter().all(|b| (b'A'..=b'R').contains(b))
+        && bytes[2..].iter().all(u8::is_ascii_digit);
+    valid.then_some(square)
+}
+
+/// Encje DXCC, w których są rejony RDA: Rosja europejska i azjatycka, Kaliningrad, Ziemia
+/// Franciszka Józefa i Mały Wysocki.
+pub const RDA_ENTITIES: [u32; 5] = [15, 54, 61, 126, 151];
+
+/// Kody obwodów RDA i najwyższy numer rejonu, także skreślonego
+/// (`http://www.rdaward.org/rda_eng.txt`, stan na 2026-01-01).
+const RDA_REGIONS: &[(&str, u8)] = &[
+    ("AB", 3),
+    ("AD", 9),
+    ("AL", 79),
+    ("AM", 29),
+    ("AO", 17),
+    ("AR", 37),
+    ("BA", 81),
+    ("BO", 33),
+    ("BR", 37),
+    ("BU", 25),
+    ("CB", 56),
+    ("CK", 9),
+    ("CN", 24),
+    ("CU", 28),
+    ("DA", 53),
+    ("DO", 49),
+    ("EA", 6),
+    ("EV", 3),
+    ("GA", 11),
+    ("HA", 13),
+    ("HE", 24),
+    ("HK", 28),
+    ("HM", 23),
+    ("IN", 13),
+    ("IR", 55),
+    ("IV", 31),
+    ("KA", 26),
+    ("KB", 13),
+    ("KC", 12),
+    ("KE", 53),
+    ("KG", 31),
+    ("KI", 48),
+    ("KK", 71),
+    ("KL", 23),
+    ("KM", 16),
+    ("KN", 26),
+    ("KO", 24),
+    ("KP", 7),
+    ("KR", 68),
+    ("KS", 32),
+    ("KT", 15),
+    ("KU", 35),
+    ("KY", 4),
+    ("LO", 37),
+    ("LP", 23),
+    ("LU", 35),
+    ("MA", 12),
+    ("MD", 27),
+    ("MG", 9),
+    ("MO", 95),
+    ("MR", 17),
+    ("MU", 22),
+    ("NN", 67),
+    ("NO", 3),
+    ("NS", 47),
+    ("NV", 24),
+    ("OB", 53),
+    ("OM", 42),
+    ("OR", 30),
+    ("PE", 36),
+    ("PK", 40),
+    ("PM", 58),
+    ("PS", 26),
+    ("RA", 32),
+    ("RK", 29),
+    ("RO", 66),
+    ("SA", 58),
+    ("SE", 4),
+    ("SL", 27),
+    ("SM", 29),
+    ("SO", 12),
+    ("SP", 20),
+    ("SR", 47),
+    ("ST", 38),
+    ("SV", 94),
+    ("TA", 66),
+    ("TB", 32),
+    ("TL", 38),
+    ("TM", 5),
+    ("TN", 30),
+    ("TO", 25),
+    ("TU", 19),
+    ("TV", 53),
+    ("UD", 34),
+    ("UL", 28),
+    ("UO", 6),
+    ("VG", 46),
+    ("VL", 28),
+    ("VO", 30),
+    ("VR", 44),
+    ("YA", 40),
+    ("YN", 14),
+    ("YR", 28),
+    ("ZK", 41),
+    ("ZP", 16),
+];
+
 /// Klucz pasma dla dyplomu VUCC (per pasmo lub `SAT`).
 fn vucc_band_key(band: &str, prop_mode: Option<&str>) -> String {
     if prop_mode.is_some_and(|p| p.trim().eq_ignore_ascii_case("SAT")) {
@@ -98,11 +213,13 @@ pub struct PolishDistrictInfo {
     pub voivodeships: Vec<String>,
 }
 
+/// Kraje listy WAE, które są też encjami DXCC (oficjalna lista DARC: 73 kraje razem z
+/// [`WAE_EUROPEAN_EXTRA_ENTITIES`], stan na 2026-12-31).
 pub const WAE_EUROPEAN_ENTITIES: &[u32] = &[
-    14, 21, 27, 40, 45, 54, 61, 106, 114, 118, 122, 125, 126, 145, 149, 163, 179, 203, 206, 209,
-    212, 214, 221, 222, 223, 224, 225, 227, 230, 233, 236, 239, 245, 246, 248, 251, 254, 256, 257,
-    259, 260, 263, 265, 266, 269, 272, 275, 278, 279, 281, 283, 284, 287, 288, 294, 296, 496, 497,
-    499, 501, 502, 503, 504, 514, 515, 520,
+    5, 7, 21, 27, 40, 45, 52, 54, 61, 106, 114, 117, 118, 122, 126, 145, 146, 149, 167, 179, 180,
+    203, 206, 209, 212, 214, 221, 222, 223, 224, 225, 227, 230, 233, 236, 239, 242, 245, 246, 248,
+    251, 254, 257, 259, 260, 263, 265, 266, 269, 272, 275, 278, 279, 281, 284, 287, 288, 294, 295,
+    296, 497, 499, 501, 502, 503, 504, 514, 522,
 ];
 
 pub const SP_DISTRICTS: &[&str] = &[
@@ -182,12 +299,15 @@ pub fn is_valid_rda_ref(reference: &str) -> bool {
     if parts.len() != 2 {
         return false;
     }
-    let oblast = parts[0];
-    let num = parts[1];
-    oblast.len() == 2
-        && oblast.chars().all(|c| c.is_ascii_alphabetic())
-        && num.len() == 2
-        && num.chars().all(|c| c.is_ascii_digit())
+    let (region, number) = (parts[0].to_ascii_uppercase(), parts[1]);
+    let known = RDA_REGIONS.iter().find(|(code, _)| *code == region);
+    number.len() == 2
+        && number.bytes().all(|b| b.is_ascii_digit())
+        && known.is_some_and(|(_, last)| {
+            number
+                .parse::<u8>()
+                .is_ok_and(|number| (1..=*last).contains(&number))
+        })
 }
 
 /// Normalizuje referencję WWFF (uppercase, trim). Zwraca Some(ref) jeśli poprawna.
@@ -221,15 +341,31 @@ pub fn extract_wwff_reference(text: &str) -> Option<String> {
     None
 }
 
-/// Ekstrahuje referencję RDA z dowolnego ciągu znaków.
-pub fn extract_rda_reference(text: &str) -> Option<String> {
-    for token in text.split(|c: char| c.is_whitespace() || c == ',' || c == ';' || c == ':') {
-        let trimmed = token.trim();
-        if let Some(norm) = normalize_rda_ref(trimmed) {
-            return Some(norm);
-        }
+/// Rejony RDA zapisane w tekście, każdy raz.
+fn rda_references(text: &str) -> Vec<String> {
+    let separator = |c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '(' | ')');
+    let mut found: Vec<String> = text
+        .split(separator)
+        .filter_map(normalize_rda_ref)
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// Rejony RDA łączności: z `CNTY`, a gdy tam ich nie ma, z komentarza albo stanu (starsze
+/// zapisy). Tylko dla stacji z [`RDA_ENTITIES`].
+#[must_use]
+pub fn rda_of(qso: &QsoRecord) -> Vec<String> {
+    if !qso.dxcc.is_some_and(|dxcc| RDA_ENTITIES.contains(&dxcc)) {
+        return Vec::new();
     }
-    None
+    [&qso.cnty, &qso.comment, &qso.state]
+        .into_iter()
+        .flatten()
+        .map(|text| rda_references(text))
+        .find(|found| !found.is_empty())
+        .unwrap_or_default()
 }
 
 /// Liczniki jednego slotu dyplomu: liczba QSO i liczba QSO potwierdzonych każdym kanałem
@@ -587,10 +723,12 @@ pub struct AwardKeys {
     pub waz: Option<u32>,
     pub was: Option<String>,
     pub wac: Option<String>,
+    /// Antarktyda nie należy do WAC, ale operator widzi jej stan.
+    pub antarctica: bool,
     pub wpx: Option<String>,
     pub iota: Option<String>,
     /// `(klucz pasma VUCC, lokator 4-znakowy)`.
-    pub vucc: Option<(String, String)>,
+    pub vucc: Vec<(String, String)>,
     pub sota: Option<String>,
     pub pota: Vec<String>,
     pub pga: Option<String>,
@@ -621,19 +759,16 @@ impl AwardKeys {
                 .map(|v| v.trim().to_uppercase())
                 .filter(|v| !v.is_empty())
         };
-        let vucc = if is_vucc_eligible(&band, qso.prop_mode.as_deref()) {
-            qso.gridsquare.as_ref().and_then(|g| {
-                let g = g.trim().to_uppercase();
-                (g.is_ascii() && g.len() >= 4).then(|| {
-                    (
-                        vucc_band_key(&band, qso.prop_mode.as_deref()),
-                        g[..4].to_string(),
-                    )
-                })
-            })
-        } else {
-            None
-        };
+        // Stacja na granicy kwadratów podaje wszystkie w `VUCC_GRIDS`.
+        let mut vucc: Vec<(String, String)> = Vec::new();
+        if is_vucc_eligible(&band, qso.prop_mode.as_deref()) {
+            let key = vucc_band_key(&band, qso.prop_mode.as_deref());
+            let grids = qso.vucc_grids.iter().flat_map(|list| list.split(','));
+            let grids = grids.chain(qso.gridsquare.as_deref());
+            vucc.extend(grids.filter_map(grid_square).map(|g| (key.clone(), g)));
+            vucc.sort_unstable();
+            vucc.dedup();
+        }
         let mut pota: Vec<String> = qso
             .pota_ref
             .as_deref()
@@ -647,7 +782,6 @@ impl AwardKeys {
         pota.sort_unstable();
         pota.dedup();
         let mut wwff: Vec<String> = Vec::new();
-        let mut rda: Vec<String> = Vec::new();
         if let Some(ref field) = qso.wwff_ref {
             wwff.extend(
                 crate::core::award_refs::split_reference_list(field)
@@ -657,18 +791,12 @@ impl AwardKeys {
         }
         if let Some(ref comment) = qso.comment {
             wwff.extend(extract_wwff_reference(comment));
-            rda.extend(extract_rda_reference(comment));
         }
         if let Some(ref p) = qso.pota_ref {
             wwff.extend(extract_wwff_reference(p));
         }
-        if let Some(ref state) = qso.state {
-            rda.extend(extract_rda_reference(state));
-        }
         wwff.sort_unstable();
         wwff.dedup();
-        rda.sort_unstable();
-        rda.dedup();
         let wpx = Some(crate::core::prefix::extract_wpx_prefix(&call)).filter(|p| !p.is_empty());
         let (wae, wae_extra) = match crate::core::contest_multipliers::detect_wae_entity(&call) {
             Some(extra) if WAE_EUROPEAN_EXTRA_ENTITIES.contains(&extra) => {
@@ -691,6 +819,10 @@ impl AwardKeys {
                 .as_deref()
                 .map(|c| c.trim().to_uppercase())
                 .filter(|c| CONTINENTS.contains(&c.as_str())),
+            antarctica: qso
+                .continent
+                .as_deref()
+                .is_some_and(|c| c.trim().eq_ignore_ascii_case("AN")),
             wpx,
             iota: clean(&qso.iota),
             vucc,
@@ -698,7 +830,7 @@ impl AwardKeys {
             pota,
             pga: clean(&qso.pga_ref),
             wwff,
-            rda,
+            rda: rda_of(qso),
             sp_district: extract_sp_district(&call),
             wae,
             wae_extra,
@@ -726,6 +858,7 @@ pub struct AwardsEngine {
     pub waz: Tally<u32>,
     pub was: Tally<String>,
     pub wac: Tally<String>,
+    pub antarctica: Tally<()>,
     pub vucc_band: Tally<(String, String)>,
     pub sp_districts: Tally<String>,
     pub wae: Tally<u32>,
@@ -811,6 +944,7 @@ impl Default for AwardsEngine {
             waz: Tally::default(),
             was: Tally::default(),
             wac: Tally::default(),
+            antarctica: Tally::default(),
             vucc_band: Tally::default(),
             sp_districts: Tally::default(),
             wae: Tally::default(),
@@ -934,7 +1068,10 @@ impl AwardsEngine {
         if let Some(cont) = &keys.wac {
             self.wac.step(cont.clone(), arrl, sign);
         }
-        if let Some((band_key, grid)) = &keys.vucc {
+        if keys.antarctica {
+            self.antarctica.step((), arrl, sign);
+        }
+        for (band_key, grid) in &keys.vucc {
             self.vucc_band
                 .step((band_key.clone(), grid.clone()), arrl, sign);
             step_members(
@@ -1333,6 +1470,7 @@ impl AwardsEngine {
             + self.waz.memory_bytes()
             + self.was.memory_bytes()
             + self.wac.memory_bytes()
+            + self.antarctica.memory_bytes()
             + self.vucc_band.memory_bytes()
             + self.sp_districts.memory_bytes()
             + self.wae.memory_bytes()
@@ -1395,6 +1533,7 @@ mod tests {
         engine.register_qso_record(&QsoRecord {
             id: Some(2),
             callsign: "UA3RDA".to_string(),
+            dxcc: Some(54),
             band: "20m".to_string(),
             mode: "CW".to_string(),
             qso_date: "20261202".to_string(),
@@ -1546,6 +1685,7 @@ mod tests {
 
         let mut qso2 = QsoRecord::default();
         qso2.callsign = "RA1ABC".to_string();
+        qso2.dxcc = Some(54);
         qso2.comment = Some("RDA MA-01".to_string());
         qso2.qsl_rcvd = "Y".to_string();
 
@@ -1570,6 +1710,7 @@ mod tests {
 
         let mut qso_b = QsoRecord::default();
         qso_b.callsign = "RA1ABC".to_string();
+        qso_b.dxcc = Some(54);
         qso_b.journal_id = Some("JOURNAL_B".to_string());
         qso_b.comment = Some("MA-01".to_string());
         qso_b.qsl_rcvd = "Y".to_string();

@@ -40,7 +40,7 @@ const CALLS: &[&str] = &[
     "JW/LA1B", "UA3RDA", "VK2AAA", "W1AW/P", "G4ABC",
 ];
 const BANDS: &[&str] = &["20m", "40m", "6m", "2m", "70cm", "15m", "20M"];
-const MODES: &[&str] = &["CW", "SSB", "FT8", "ft8", "USB"];
+const MODES: &[&str] = &["CW", "SSB", "FT8", "ft8", "USB", "MFSK"];
 
 /// Rekord ze wszystkimi polami dyplomów (bez zduplikowanych tokenów list referencji).
 fn random_qso(rng: &mut Rng, journal: &str, n: u64) -> QsoRecord {
@@ -50,7 +50,12 @@ fn random_qso(rng: &mut Rng, journal: &str, n: u64) -> QsoRecord {
         _ => format!("{}{:02}{:02}", 2020 + rng.below(7), 1 + n % 12, 1 + n % 28),
     };
     q.time_on = format!("{:02}{:02}{:02}", n % 24, (n / 24) % 60, n % 60);
-    q.dxcc = [None, Some(269), Some(291), Some(230), Some(150), Some(248)][rng.below(6) as usize];
+    q.dxcc = [None, Some(269), Some(291), Some(54), Some(150), Some(248)][rng.below(6) as usize];
+    if q.mode == "MFSK" {
+        q.submode = [None, Some("FT4"), Some("JS8")][rng.below(3) as usize].map(str::to_string);
+    }
+    q.cnty = [None, None, Some("SP-07"), Some("hello")][rng.below(4) as usize].map(str::to_string);
+    q.vucc_grids = [None, None, Some("JO81,JO82")][rng.below(3) as usize].map(str::to_string);
     q.cqz = [None, Some(15), Some(5), Some(41), Some(14)][rng.below(5) as usize];
     q.state = [None, Some("CA"), Some("DC"), Some("ma-01"), Some("XX")][rng.below(5) as usize]
         .map(str::to_string);
@@ -110,6 +115,7 @@ fn fingerprint(e: &AwardsEngine) -> String {
         tally(&e.waz),
         tally(&e.was),
         tally(&e.wac),
+        tally(&e.antarctica),
         tally(&e.vucc_band),
         tally(&e.sp_districts),
         tally(&e.wae),
@@ -407,7 +413,10 @@ fn same_names(rows: &[QsoRecord]) -> Vec<QsoRecord> {
     let mut rows = rows.to_vec();
     for q in &mut rows {
         q.band = band_key(&q.band).to_string();
-        q.mode = shared_mode_name(&q.mode);
+        q.mode = match q.submode.take() {
+            Some(submode) => submode,
+            None => shared_mode_name(&q.mode),
+        };
     }
     rows
 }
@@ -495,10 +504,10 @@ fn compare_with_oracle(rows: &[QsoRecord], journal: &str, rng: &mut Rng) {
         let n = rng.below(1000);
         let q = random_qso(rng, journal, n);
         let named = same_names(std::slice::from_ref(&q)).remove(0);
-        let args = (
-            q.callsign.as_str(),
-            q.band.as_str(),
-            q.mode.as_str(),
+        let expected = legacy.check_status_full(
+            &q.callsign,
+            &named.band,
+            &named.mode,
             q.dxcc,
             q.pga_ref.as_deref(),
             q.cqz,
@@ -506,24 +515,7 @@ fn compare_with_oracle(rows: &[QsoRecord], journal: &str, rng: &mut Rng) {
             q.continent.as_deref(),
             q.iota.as_deref(),
         );
-        let expected = legacy.check_status_full(
-            args.0,
-            &named.band,
-            &named.mode,
-            args.3,
-            args.4,
-            args.5,
-            args.6,
-            args.7,
-            args.8,
-        );
-        assert_eq!(
-            engine.check_status_full(
-                args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8
-            ),
-            expected,
-            "{q:?}"
-        );
+        assert_eq!(engine.status_of(&q), expected, "{q:?}");
     }
 }
 

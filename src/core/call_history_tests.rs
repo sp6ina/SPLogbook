@@ -289,3 +289,25 @@ fn a_hundred_thousand_calls_stay_small() {
     println!("call history, 100 000 calls: {megabytes:.1} MB");
     assert!(megabytes < 16.0, "{megabytes}");
 }
+
+/// `B10`: za długa odebrana wymiana jest pomijana, a historia wymian działa dalej.
+#[test]
+fn v160_7b_an_overlong_value_is_skipped() {
+    let row = |call: &str, value: String| NewRow {
+        call: call.to_string(),
+        values: vec![(Column::Exch1, value)],
+    };
+    let history = from_rows(&[
+        row("DL1ABC", "Z".repeat(70_000)),
+        row(&"A1".repeat(40_000), "NY".to_string()),
+        row("DL2ABC", "OK".to_string()),
+    ]);
+    assert_eq!(history.get("DL2ABC").unwrap().get(Column::Exch1), "OK");
+    assert_eq!(
+        history
+            .get("DL1ABC")
+            .map_or("", |row| row.get(Column::Exch1)),
+        ""
+    );
+    assert_eq!(history.len(), 2);
+}

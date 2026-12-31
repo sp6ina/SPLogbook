@@ -295,6 +295,7 @@ impl Builder {
         Some((columns.len() - 1) as u16)
     }
 
+    /// Miejsce wartości nie dłuższej niż [`MAX_VALUE`]; dłuższe pomija wywołujący.
     fn span(&mut self, value: &str) -> Span {
         let start = self.out.text.len() as u32;
         self.out.text.push_str(value);
@@ -723,14 +724,18 @@ pub struct NewRow {
     pub values: Vec<(Column, String)>,
 }
 
+/// Najdłuższa wartość (bajty) z wierszy dziennika. Dłuższa nie jest częścią wymiany.
+const MAX_VALUE: usize = 1024;
+
 /// Historia z wierszy zebranych przez program (np. z własnego dziennika).
 #[must_use]
 pub fn from_rows(rows: &[NewRow]) -> CallHistory {
     let mut builder = Builder::new();
-    for row in rows {
+    for row in rows.iter().filter(|row| row.call.len() <= MAX_VALUE) {
         let values: Vec<(u16, &str)> = row
             .values
             .iter()
+            .filter(|(_, value)| value.len() <= MAX_VALUE)
             .map(|(column, value)| (*column as u16, value.as_str()))
             .collect();
         builder.add(&row.call, &values, false);

@@ -141,7 +141,7 @@ fn cq_zone(q: &QsoRecord) -> Option<String> {
 }
 
 fn state_or_province(q: &QsoRecord) -> Option<&'static str> {
-    extract_exchange_token(q, normalize_us_ve_mult)
+    extract_exchange_token(q, is_w_ve_station(q), normalize_us_ve_mult)
 }
 
 fn wpx_prefix(q: &QsoRecord) -> Option<String> {
@@ -307,7 +307,7 @@ pub fn qso_credit(id: ContestId, my_dxcc: u32, my_cqzone: u8, q: &QsoRecord) -> 
                     return None;
                 }
                 let mut credit = QsoCredit::new(3);
-                let dok = extract_exchange_token(q, extract_wag_dok_district);
+                let dok = extract_exchange_token(q, false, extract_wag_dok_district);
                 credit.add(&band, MultType::Dok, dok);
                 credit
             }
@@ -328,14 +328,14 @@ pub fn qso_credit(id: ContestId, my_dxcc: u32, my_cqzone: u8, q: &QsoRecord) -> 
                 (_, false) => 1,
             });
             credit.add(&band, MultType::Country, country_mult_key(q, false));
-            let province = extract_exchange_token(q, normalize_ea_province);
+            let province = extract_exchange_token(q, their_is_ea, normalize_ea_province);
             if their_is_ea || province.is_some() {
                 credit.add(&band, MultType::SpanishProvince, province);
             }
             credit
         }
         ContestId::Helvetia => {
-            let canton = extract_exchange_token(q, normalize_hb_canton);
+            let canton = extract_exchange_token(q, is_hb_station(q), normalize_hb_canton);
             let points = if is_hb_station(q) || canton.is_some() {
                 10
             } else if qso_continent(q) == my_cont() {
@@ -401,7 +401,7 @@ pub fn qso_credit(id: ContestId, my_dxcc: u32, my_cqzone: u8, q: &QsoRecord) -> 
             let mut credit = QsoCredit::new(points);
             credit.add(&band, MultType::Country, country_mult_key(q, true));
             if from_abroad {
-                let oblast = extract_exchange_token(q, normalize_ur_oblast);
+                let oblast = extract_exchange_token(q, from_abroad, normalize_ur_oblast);
                 credit.add(&band, MultType::Oblast, oblast);
             }
             credit

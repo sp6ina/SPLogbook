@@ -3,8 +3,11 @@
 
 //! Zweryfikowane tabele mnożników regionalnych i podmiotów WAE dla regulaminów zawodów.
 
+use crate::core::prefix::PrefixMatcher;
 use crate::core::qso::QsoRecord;
 use crate::core::reference::cty::CtyMatch;
+use std::collections::HashMap;
+use std::sync::{LazyLock, PoisonError, RwLock};
 
 /// 6 dodatkowych podmiotów WAE poza standardową listą DXCC (CQ WW, CQ WW RTTY, CQ 160m, Ukrainian DX).
 pub const WAE_EXTRA_ENTITIES: &[&str] = &["4U1V", "GM/S", "IG9", "IT9", "JW/B", "TA1"];
@@ -168,12 +171,59 @@ pub fn detect_wae_entity_with_cty(
     detect_wae_entity(&upper)
 }
 
+/// Znaki wymienione w plikach krajów z osobna, dla których sam prefiks daje zły wynik, i ich
+/// encja WAE (`None`: zwykły kraj).
+static WAE_CALLS: LazyLock<RwLock<HashMap<String, Option<&'static str>>>> =
+    LazyLock::new(RwLock::default);
+
+/// Przyjmuje wyjątki z wczytanych plików krajów.
+pub fn set_wae_calls(cty: Option<&crate::core::reference::cty::CtyData>) {
+    let calls = cty.map(listed_wae_calls).unwrap_or_default();
+    *WAE_CALLS.write().unwrap_or_else(PoisonError::into_inner) = calls;
+}
+
+fn listed_wae_calls(
+    cty: &crate::core::reference::cty::CtyData,
+) -> HashMap<String, Option<&'static str>> {
+    let listed = cty.exact_calls().into_iter();
+    let calls = listed.map(|m| (wae_entity_from_cty_match(&m), m.matched));
+    let calls = calls.filter(|(entity, call)| *entity != wae_entity_by_prefix(call));
+    calls.map(|(entity, call)| (call, entity)).collect()
+}
+
 /// Wykrywa jedną z 6 dodatkowych encji WAE na podstawie znaku wywoławczego QSO.
 /// Używane w zawodach obsługujących listę WAE (CQ WW, CQ WW RTTY, CQ 160m, Ukrainian DX).
+/// Stacje wymienione w plikach krajów z osobna mają pierwszeństwo przed regułą prefiksu.
 pub fn detect_wae_entity(callsign: &str) -> Option<&'static str> {
+    let listed = WAE_CALLS.read().unwrap_or_else(PoisonError::into_inner);
+    wae_entity_with(callsign, &listed)
+}
+
+fn wae_entity_with(
+    callsign: &str,
+    listed: &HashMap<String, Option<&'static str>>,
+) -> Option<&'static str> {
+    // `IT9ABC/MM` pracuje z morza, nie z Sycylii.
+    if is_outside_countries(callsign) {
+        return None;
+    }
+    let upper = callsign.trim().to_ascii_uppercase();
+    let base = PrefixMatcher::strip_operational_suffixes(&upper);
+    match listed.get(&upper).or_else(|| listed.get(base)) {
+        Some(entity) => *entity,
+        None => wae_entity_by_prefix(&upper),
+    }
+}
+
+fn wae_entity_by_prefix(callsign: &str) -> Option<&'static str> {
     let upper = callsign.trim().to_ascii_uppercase();
     if upper.is_empty() {
         return None;
+    }
+    // `IO9Y`, `IP9P` i `IY9A` pracowały z Lampedusy albo Pantellerii (Big CTY 2026-11).
+    let base = PrefixMatcher::strip_operational_suffixes(&upper);
+    if matches!(base, "IO9Y" | "IP9P" | "IY9A") {
+        return Some("IG9");
     }
     // Jawne znaczniki łamane — tylko pełny token `GM/S`, nigdy prefiks `GM/SP6...`
     if upper == "GM/S"
@@ -204,12 +254,13 @@ pub fn detect_wae_entity(callsign: &str) -> Option<&'static str> {
         }
         if part.starts_with("IT9")
             || part.starts_with("IB9")
-            || part.starts_with("IC9")
             || part.starts_with("ID9")
             || part.starts_with("IE9")
             || part.starts_with("IF9")
             || part.starts_with("II9")
+            || part.starts_with("IJ9")
             || part.starts_with("IO9")
+            || part.starts_with("IP9")
             || part.starts_with("IQ9")
             || part.starts_with("IR9")
             || part.starts_with("IU9")
@@ -320,8 +371,11 @@ pub fn is_w_ve_station(q: &QsoRecord) -> bool {
 }
 
 /// Ekstrahuje token wymiany regionalnej z `srx_string` lub `state` przy użyciu podanej funkcji normalizującej.
+/// `state_counts`: pole `STATE` jest wymianą tylko u stacji kraju, w którym ADIF zapisuje w nim
+/// stan, prowincję albo kanton. DOK nigdy nie stoi w `STATE`.
 pub fn extract_exchange_token<T>(
     q: &QsoRecord,
+    state_counts: bool,
     normalizer: impl Fn(&str) -> Option<T>,
 ) -> Option<T> {
     if let Some(srx) = &q.srx_string {
@@ -334,7 +388,7 @@ pub fn extract_exchange_token<T>(
             return Some(val);
         }
     }
-    if let Some(state) = &q.state {
+    if let Some(state) = q.state.as_ref().filter(|_| state_counts) {
         for word in state.split_whitespace() {
             if let Some(val) = normalizer(word) {
                 return Some(val);
@@ -358,6 +412,49 @@ mod tests {
         assert_eq!(detect_wae_entity("GM/SP6INA"), None);
         assert_eq!(detect_wae_entity("GM/S"), Some("GM/S"));
         assert_eq!(detect_wae_entity("GZ0ABC"), Some("GM/S"));
+    }
+
+    /// `D-05-MED-10`: IC9 nie leży na Sycylii, a trzy stacje IO9/IP9/IY9 pracowały z Afryki.
+    #[test]
+    fn v160_7b_sicily_has_its_own_prefixes() {
+        for sicily in ["IJ9ABC", "IP9ABC", "IT9ABC", "IO9ABC"] {
+            assert_eq!(detect_wae_entity(sicily), Some("IT9"), "{sicily}");
+        }
+        assert_eq!(detect_wae_entity("IC9ABC"), None);
+        for african in ["IO9Y", "IP9P/P", "IY9A", "IH9ABC"] {
+            assert_eq!(detect_wae_entity(african), Some("IG9"), "{african}");
+        }
+        for away in ["IT9ABC/MM", "IT9ABC/AM"] {
+            assert_eq!(detect_wae_entity(away), None, "{away}");
+        }
+    }
+
+    /// `D-05-MED-07`: `STATE` innego kraju nie jest wymianą.
+    #[test]
+    fn v160_7b_the_state_of_another_country_is_not_an_exchange() {
+        let mut q = QsoRecord::new("K1ABC", "20m", "CW");
+        q.state = Some("NE".to_string());
+        q.srx_string = Some("001".to_string());
+        assert_eq!(extract_exchange_token(&q, false, normalize_hb_canton), None);
+        assert_eq!(
+            extract_exchange_token(&q, true, normalize_us_ve_mult),
+            Some("NE")
+        );
+    }
+
+    /// `D-05-MED-10`: stacja wymieniona w `cty.dat` ma pierwszeństwo przed regułą prefiksu.
+    #[test]
+    fn v160_7b_a_call_listed_in_the_country_file_beats_the_prefix_rule() {
+        let cty = "\
+Italy: 15: 28: EU: 42.82: -12.58: -1.0: I:
+    I,=IT9ROM;
+Sicily: 15: 28: EU: 37.50: -14.00: -1.0: *IT9:
+    IT9,=II0XYZ;
+";
+        let listed = listed_wae_calls(&crate::core::reference::cty::CtyData::parse(cty).unwrap());
+        assert_eq!(wae_entity_with("IT9ROM", &listed), None);
+        assert_eq!(wae_entity_with("II0XYZ/P", &listed), Some("IT9"));
+        assert_eq!(wae_entity_with("IT9ABC", &listed), Some("IT9"));
     }
 
     #[test]
