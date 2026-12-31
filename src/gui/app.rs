@@ -476,6 +476,8 @@ impl SpLogApp {
 
         // Blokujący modal po nieudanym ponownym otwarciu bazy dziennika (B-05)
         self.render_log_reopen_failure(ctx);
+        self.render_restore_progress(ctx);
+        self.ask_about_temporary_log(ctx);
         // Blokujący modal po powrocie bazy do schematu poprzedniej wersji (D-10)
         self.render_schema_rollback_done(ctx);
 
@@ -611,6 +613,7 @@ impl eframe::App for SpLogApp {
         // Zatrzymaj pętlę voice keyera oraz klucz CW przed zwolnieniem zasobów.
         self.stop_voice_keyer();
         self.stop_adif_import();
+        self.wait_for_restore();
         // `10B.1j` (`R3-MED-05`): nagrywanie i odtwarzanie kończą się z programem — bez
         // osieroconych `arecord`/`pw-record`/`aplay` i niedokończonych plików `.unfinished`.
         let _ = crate::media::audio_recorder::AudioRecorder::stop_recording();
@@ -729,6 +732,8 @@ pub(crate) mod app_profiles;
 mod app_qso;
 #[path = "app_reference.rs"]
 pub mod app_reference;
+#[path = "app_restore.rs"]
+pub(crate) mod app_restore;
 #[path = "app_schema_rollback.rs"]
 mod app_schema_rollback;
 #[path = "app_services.rs"]

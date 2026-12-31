@@ -4,7 +4,8 @@
 //! Stan trwałego cofania i okna „Historia zmian” (`v1.6.0` #2, `2B`).
 
 use crate::core::database::history::{
-    ActionSummary, HistoryFilter, HistoryOp, HistoryStack, RecordChange, RecordConflict, StackEntry,
+    ActionSummary, ChangeOutcome, HistoryFilter, HistoryOp, HistoryStack, RecordChange,
+    RecordConflict, StackEntry,
 };
 use crate::core::database::{ChangeOrigin, DbError};
 use crate::core::qso::QsoRecord;
@@ -100,6 +101,17 @@ pub enum LargeStep {
     Restore,
 }
 
+/// Wykonywany krok i wątek, który odda jego wynik.
+#[derive(Debug)]
+pub struct LargeWork {
+    pub target: i64,
+    pub step: LargeStep,
+    pub result: Receiver<LargeAnswer>,
+}
+
+/// Wynik kroku: stan dziennika, `id` przeniesionych QSO i ich kopie sprzed usunięcia.
+pub type LargeAnswer = Result<(ChangeOutcome, Vec<i64>, Vec<QsoRecord>), DbError>;
+
 /// Duże usunięcie, którego nie udało się cofnąć albo ponowić; operator decyduje, co dalej.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LargeQuestion {
@@ -185,6 +197,8 @@ pub struct HistoryState {
     /// Kopie dużych usunięć ze wszystkich dzienników, od najstarszej.
     pub copies: VecDeque<LargeDelete>,
     pub large: Option<LargeQuestion>,
+    /// Cofanie albo ponawianie dużego usunięcia w tle.
+    pub moving: Option<LargeWork>,
     pub conflict: Option<PendingChange>,
     pub window: HistoryWindow,
 }
@@ -198,8 +212,10 @@ impl HistoryState {
     /// Zapomina stan poprzedniego dziennika. Kopie dużych usunięć zostają.
     pub fn change_journal(&mut self) {
         let copies = std::mem::take(&mut self.copies);
+        let moving = self.moving.take();
         *self = Self {
             copies,
+            moving,
             ..Self::default()
         };
     }

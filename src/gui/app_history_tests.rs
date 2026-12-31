@@ -58,7 +58,10 @@ pub(super) fn settle(app: &mut SpLogApp) {
     loop {
         app.poll_history();
         let history = &app.log_view.history;
-        if history.loaded.is_some() && history.window.pending.is_none() {
+        if history.loaded.is_some() && history.window.pending.is_none() && history.moving.is_none()
+        {
+            // Duża zmiana kończy się przeładowaniem dziennika w tle.
+            assert!(app.settle_log(SETTLE));
             return;
         }
         assert!(std::time::Instant::now() < deadline, "the history is read");
@@ -512,4 +515,30 @@ async fn v160_2b_every_write_path_names_its_origin() {
     names.sort_unstable();
     names.dedup();
     assert_eq!(names.len(), 10, "{names:?}");
+}
+
+/// Przywracanie wersji nie rusza potwierdzeń, więc przy zmianie samych potwierdzeń nie ma
+/// przycisków, które nic by nie zrobiły.
+#[test]
+fn v160_7b_a_confirmation_change_offers_no_version_to_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    let (mut app, id) = log_with_two(dir.path());
+    write_as(&app, ChangeOrigin::Confirmation, id, |qso| {
+        qso.lotw_qsl_rcvd = "Y".to_string();
+    });
+    app.reload_qsos();
+    settle(&mut app);
+    app.log_view
+        .history
+        .window
+        .open(Some((id, "SP6ABC".to_string())));
+    let tree = shown(&ctx, &mut app);
+    let names = tree.names_with_role(Role::Button);
+    let before = text(key::HISTORY_RESTORE_BEFORE);
+    let offered: Vec<_> = names
+        .iter()
+        .filter(|name| name.starts_with(before))
+        .collect();
+    assert_eq!(offered, Vec::<&String>::new());
 }

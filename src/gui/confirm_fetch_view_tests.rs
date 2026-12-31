@@ -145,6 +145,7 @@ fn v160_4b_the_result_window_lists_gains_reasons_and_fills() {
             callsign: "K1AA".into(),
             field: "cqz".into(),
             value: "5".into(),
+            before: serde_json::Value::Null,
         }],
         differences: vec![Difference {
             qso_id: id,

@@ -28,9 +28,9 @@ enum Answer {
     },
 }
 
-/// Oczekiwany wynik.
+/// Oczekiwany wynik i czy po nim zapytać o cofnięcie naprawy.
 #[derive(Default)]
-pub struct LogCheckWork(Option<Receiver<Answer>>);
+pub struct LogCheckWork(Option<Receiver<Answer>>, bool);
 
 impl std::fmt::Debug for LogCheckWork {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -188,11 +188,13 @@ impl SpLogApp {
     pub(super) fn ask_to_undo_repair(&mut self) {
         self.open_check_window();
         let journal = self.active_journal.id.clone();
-        let runs = runs_of(&self.services.db, &journal);
-        let dialog = &mut self.gui.dialogs.log_check;
-        if dialog.work.is_some() {
+        if self.gui.dialogs.log_check.work.is_some() {
+            // Ponowna kontrola po naprawie jeszcze trwa: pytanie pojawi się, gdy się skończy.
+            self.gui.dialogs.log_check_work.1 = true;
             return;
         }
+        let runs = runs_of(&self.services.db, &journal);
+        let dialog = &mut self.gui.dialogs.log_check;
         if dialog.journal != journal {
             dialog.forget_check();
             dialog.journal = journal;
@@ -344,6 +346,27 @@ impl SpLogApp {
             return;
         };
         let fixes = dialog.fixes();
+        // Podgląd obiecał inne dane stacji, niż są teraz: najpierw nowy podgląd.
+        let current = if check.journal_id == self.active_journal.id {
+            Ok(Some(self.current_station_journal()))
+        } else {
+            let id = check.journal_id.clone();
+            self.services
+                .db
+                .read_blocking(move |db| db.get_journal(&id))
+        };
+        match current {
+            Ok(Some(journal)) if OwnValues::of(&journal) == check.own => {}
+            Ok(_) => {
+                self.start_check();
+                self.gui.dialogs.log_check.notice = Some(Msg::new(key::LOG_CHECK_OWN_CHANGED));
+                return;
+            }
+            Err(e) => {
+                self.gui.dialogs.log_check.notice = Some(failed(e));
+                return;
+            }
+        }
         let db = self.services.db.clone();
         let in_file = self.runtime.backup.storage.is_file();
         let path = self.paths.active_db_path.clone();
@@ -431,6 +454,11 @@ impl SpLogApp {
                 self.recount_blank_calls();
                 self.start_check();
             }
+        }
+        if self.gui.dialogs.log_check.work.is_none()
+            && std::mem::take(&mut self.gui.dialogs.log_check_work.1)
+        {
+            self.ask_to_undo_repair();
         }
     }
 

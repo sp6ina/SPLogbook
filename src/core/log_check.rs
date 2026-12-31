@@ -14,6 +14,7 @@ use crate::core::geo::locator_to_coordinates;
 use crate::core::own_station::own_call;
 use crate::core::qso::{QsoIssue, QsoRecord};
 use crate::core::upload_state::upload_status;
+use std::collections::HashSet;
 use std::hash::Hasher;
 
 /// Częstotliwość, którą wersje do `1.4` wpisywały, gdy nie znały prawdziwej (`V150-L8`).
@@ -374,6 +375,8 @@ impl LogCheck {
 /// Buduje [`LogCheck`] z kolejnych QSO dziennika.
 pub struct LogChecker {
     check: LogCheck,
+    /// QSO wysłane do serwisów, których oznaczenie jest tylko w polach dodatkowych.
+    sent: HashSet<i64>,
     now: AwardsEngine,
     /// Dyplomy po naprawie wszystkich potwierdzeń.
     repaired: AwardsEngine,
@@ -388,9 +391,16 @@ impl LogChecker {
                 own: OwnValues::of(journal),
                 ..LogCheck::default()
             },
+            sent: HashSet::new(),
             now: AwardsEngine::for_journal(&journal.id),
             repaired: AwardsEngine::for_journal(&journal.id),
         }
+    }
+
+    /// `ids` wysłanych QSO, których [`Self::add`] nie rozpozna, bo dostaje rekord bez pól
+    /// dodatkowych.
+    pub fn note_sent(&mut self, ids: HashSet<i64>) {
+        self.sent = ids;
     }
 
     pub fn add(&mut self, qso: &QsoRecord) {
@@ -429,9 +439,10 @@ impl LogChecker {
             mode: text(&qso.mode),
             freq: qso.freq,
             real_band: band_of(qso).filter(|_| faults.contains(&Fault::OutsideBand)),
-            sent: crate::core::upload_plan::UploadTarget::ALL
-                .into_iter()
-                .any(|target| upload_status(qso, target) == Some("Y")),
+            sent: self.sent.contains(&id)
+                || crate::core::upload_plan::UploadTarget::ALL
+                    .into_iter()
+                    .any(|target| upload_status(qso, target) == Some("Y")),
         });
         for fault in faults {
             let now = match fault {

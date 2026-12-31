@@ -207,6 +207,7 @@ pub(super) fn refusal_message(refusal: &Refusal, lang: Language) -> Msg {
 impl SpLogApp {
     /// Odbiera w klatce wyniki wątków historii i zleca brakujące odczyty.
     pub(crate) fn poll_history(&mut self) {
+        self.poll_large_delete();
         self.poll_history_stack();
         self.poll_history_window();
     }
@@ -360,6 +361,10 @@ impl SpLogApp {
     }
 
     fn reverse_last(&mut self, undo: bool) {
+        if self.log_view.history.moving.is_some() {
+            self.say(Msg::new(key::HISTORY_LARGE_RUNNING));
+            return;
+        }
         if self.log_view.history.loaded.is_none() && !self.read_history_stack() {
             return;
         }
@@ -546,29 +551,20 @@ impl SpLogApp {
     }
 
     /// Usuwa QSO aktywnego dziennika jako jedno działanie do cofnięcia. Zwraca liczbę usuniętych.
-    /// Dużego usunięcia historia nie zapisuje wersjami, więc najpierw powstaje kopia; bez niej nic
-    /// nie jest usuwane (`F-MED-11`).
+    /// Dużego usunięcia historia nie zapisuje wersjami, więc w tej samej transakcji powstaje kopia;
+    /// bez niej nic nie jest usuwane (`F-MED-11`).
     pub(crate) fn delete_qsos(&mut self, ids: &[i64]) -> Result<usize, DbError> {
         let journal = self.active_journal.id.clone();
-        let copies = if ids.len() > BATCH_DELTA_LIMIT {
-            let (journal, wanted) = (journal.clone(), ids.to_vec());
-            let read = self
-                .services
-                .db
-                .read_blocking(move |db| db.qsos_with_extras_by_ids(&journal, &wanted))?;
-            Some(read)
-        } else {
-            None
-        };
         let doomed = ids.to_vec();
-        let done = self
+        let removed = self
             .services
             .db
-            .write_blocking(move |db| db.delete_records(&journal, &doomed))?;
-        let Some(done) = done else {
+            .write_blocking(move |db| db.delete_records_keeping(&journal, &doomed))?;
+        let Some(done) = removed.done else {
             return Ok(0);
         };
-        let count = copies.as_ref().map_or(done.changes.len(), Vec::len);
+        let count = removed.count;
+        let copies = (ids.len() > BATCH_DELTA_LIMIT).then_some(removed.copies);
         let gone: HashSet<i64> = ids.iter().copied().collect();
         self.log_view
             .selected_qso_ids

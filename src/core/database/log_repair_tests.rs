@@ -265,3 +265,26 @@ fn v160_5b_the_undo_stack_knows_the_last_repair() {
     undo(&db, &run);
     assert!(!db.history_stack(LOG).unwrap().repair_is_last());
 }
+
+/// Oznaczenia wysyłki trzech serwisów są tylko w polach dodatkowych, a ostrzeżenie „już wysłane”
+/// ma je widzieć tak samo jak kolumny.
+#[test]
+fn v160_7b_the_check_counts_qsos_sent_to_every_service() {
+    for target in [
+        UploadTarget::Cloudlog,
+        UploadTarget::HamQth,
+        UploadTarget::HrdLog,
+        UploadTarget::Lotw,
+    ] {
+        let (db, ids) = log(2);
+        db.write_upload_status(target, &ids[..1], "Y", None)
+            .unwrap();
+        let check = check(&db);
+        let sent = |id: i64| check.rows.iter().find(|row| row.id == id).unwrap().sent;
+        assert_eq!(
+            ids.iter().map(|id| sent(*id)).collect::<Vec<_>>(),
+            [true, false],
+            "{target:?}"
+        );
+    }
+}

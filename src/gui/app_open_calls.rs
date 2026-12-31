@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::core::database::journal_change::BlankCalls;
+use crate::core::database::replace::SwappedJournals;
 use crate::core::database::{DbHandle, DbResult, Journal, LogDatabase};
 use crate::core::i18n::{Msg, key};
 use crate::core::open_calls::{OpenCall, found_after_swap, found_at_start};
@@ -32,7 +33,7 @@ pub struct OpenCallWork {
     /// Praca się nie udała: ponowi ją operator albo następny start.
     failed: bool,
     /// Dzienniki sprzed podmiany bazy, dopóki nowa nie jest otwarta.
-    before_swap: Option<Vec<Journal>>,
+    pub(super) before_swap: Option<Vec<Journal>>,
 }
 
 impl OpenCallWork {
@@ -122,14 +123,12 @@ impl SpLogApp {
     }
 
     /// Dzienniki podmienionej bazy; `None` dla bazy zastępczej, która nic nie zmienia.
-    pub(super) fn journals_of_swapped(db: &LogDatabase) -> Option<Result<Vec<Journal>, String>> {
-        db.file_path()
-            .is_some()
-            .then(|| db.get_all_journals().map_err(|e| e.to_string()))
+    pub(super) fn journals_of_swapped(db: &LogDatabase) -> Option<SwappedJournals> {
+        db.file_path().is_some().then(|| db.get_all_journals())
     }
 
     /// Po podmianie, zanim wysyłka ruszy na nowym pliku.
-    pub(super) fn journals_after_swap(&mut self, journals: Option<Result<Vec<Journal>, String>>) {
+    pub(super) fn journals_after_swap(&mut self, journals: Option<SwappedJournals>) {
         let Some(journals) = journals else {
             return;
         };

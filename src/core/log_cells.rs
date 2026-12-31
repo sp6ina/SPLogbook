@@ -270,6 +270,20 @@ pub fn recount_station(
         return Recount::KeptByHand;
     }
     let new = lookup(after.callsign.trim());
+    // Nazwa inna niż w regułach prefiksów to dane operatora albo z importu. Jest prawdziwa,
+    // dopóki nowy znak jest z tego samego kraju.
+    let same_country = before.dxcc.or(old_dxcc).is_some()
+        && before.dxcc.or(old_dxcc) == new.as_ref().and_then(|info| number(info.dxcc));
+    let typed = |value: &Option<String>, read: fn(&PrefixInfo) -> &String| {
+        let value = value.as_deref().unwrap_or_default().trim();
+        let known = old
+            .as_ref()
+            .map(|info| read(info).trim())
+            .unwrap_or_default();
+        same_country && !value.is_empty() && !value.eq_ignore_ascii_case(known)
+    };
+    let own_country = typed(&before.country, |info| &info.country);
+    let own_continent = typed(&before.continent, |info| &info.continent);
     let new_number = |read: fn(&PrefixInfo) -> u32| new.as_ref().map(read).and_then(number);
     let new_text = |read: fn(&PrefixInfo) -> &String| {
         new.as_ref()
@@ -277,10 +291,10 @@ pub fn recount_station(
             .filter(|text| !text.is_empty())
     };
     after.dxcc = new_number(|info| info.dxcc);
-    if after.country == before.country {
+    if after.country == before.country && !own_country {
         after.country = new_text(|info| &info.country);
     }
-    if after.continent == before.continent {
+    if after.continent == before.continent && !own_continent {
         after.continent = new_text(|info| &info.continent);
     }
     let old_number = |read: fn(&PrefixInfo) -> u32| old.as_ref().map(read).and_then(number);
@@ -290,6 +304,9 @@ pub fn recount_station(
     }
     if after.ituz == before.ituz && computed(before.ituz, old_number(|info| info.ituz)) {
         after.ituz = new_number(|info| info.ituz);
+    }
+    if own_country || own_continent {
+        return Recount::KeptByHand;
     }
     Recount::Recounted
 }

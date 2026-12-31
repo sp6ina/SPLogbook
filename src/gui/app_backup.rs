@@ -7,11 +7,9 @@
 //! (STAGE-V140-S17C: B-04, B-05, H-06).
 
 use super::SpLogApp;
-use crate::core::backup::{
-    BackupError, BackupManager, DbFingerprint, RestoreOutcome, SessionMarker, SessionStart,
-};
+use crate::core::backup::{BackupError, BackupManager, DbFingerprint, SessionMarker, SessionStart};
 use crate::core::database::handle::DB_SWAP_DRAIN_TIMEOUT;
-use crate::core::database::{DbError, DbHandle, LogDatabase, SwapGuard};
+use crate::core::database::{DbError, DbHandle, ExportStreamError, LogDatabase, SwapGuard};
 use crate::core::i18n::{Msg, key, tr};
 use crate::gui::startup_window::HeldSession;
 use crate::gui::state::ToastSeverity;
@@ -19,8 +17,8 @@ use crate::gui::state::runtime::LogStorage;
 use crate::gui::theme::{SPACE_SM, ThemeExt};
 use eframe::egui;
 use std::path::{Path, PathBuf};
+use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
-use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 /// Katalog kopii zapasowych: `backups/` obok pliku bazy.
@@ -31,30 +29,23 @@ pub fn backup_dir_for(db_path: &Path) -> PathBuf {
         .join("backups")
 }
 
-fn file_name(path: &Path) -> String {
+pub(super) fn file_name(path: &Path) -> String {
     path.file_name()
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned()
 }
 
-/// Kopia ADIF dziennika `journal_id`. Błąd odczytu bazy jest zwracany, a nie zamieniany na
+/// Kopia ADIF dziennika, który zapisuje `export`. Błąd odczytu bazy jest zwracany, a nie zamieniany na
 /// pustą kopię.
 fn write_adif_backup(
-    log_db: &Mutex<LogDatabase>,
-    journal_id: &str,
-    callsign: &str,
+    export: impl FnOnce(&mut Vec<u8>) -> Result<(), ExportStreamError>,
     backup_dir: &Path,
     keep: usize,
 ) -> Result<PathBuf, BackupError> {
-    let _ = callsign;
     // `v1.5.0` #5: ADI strumieniowo (bez `Vec<QsoRecord>`), bajty jak w `export_adif`.
     let mut adif = Vec::new();
-    log_db
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .export_journal_adif(journal_id, &mut adif)
-        .map_err(|e| BackupError::WriteAdif(e.to_string()))?;
+    export(&mut adif).map_err(|e| BackupError::WriteAdif(e.to_string()))?;
     let adif = String::from_utf8_lossy(&adif);
     BackupManager::backup_adif_keeping(&adif, backup_dir, keep)
 }
@@ -91,6 +82,7 @@ impl SpLogApp {
     /// Jak [`Self::start_session_guard`], gdy sesję dziennika przejęło już okno migracji.
     pub fn start_held_session(&mut self, held: Option<HeldSession>) {
         match held {
+            None if self.note_temporary_log() => {}
             None => self.start_session_guard(),
             Some(held) => self.session_started(
                 held.marker,
@@ -213,6 +205,7 @@ impl SpLogApp {
         while let Ok(fingerprint) = self.runtime.backup.done_rx.try_recv() {
             self.runtime.backup.last_fingerprint = Some(fingerprint);
         }
+        self.poll_restore();
     }
 
     /// Kopia ręczna (menu): baza i — zgodnie z ustawieniami — ADIF. Działa w osobnym wątku,
@@ -231,13 +224,11 @@ impl SpLogApp {
         let db_path = self.paths.active_db_path.clone();
         let backup_dir = backup_dir_for(&db_path);
         let keep = self.config.backup.keep_count();
-        let adif = self.config.backup.with_adif.then(|| {
-            (
-                self.services.log_db.clone(),
-                self.active_journal.id.clone(),
-                self.config.station.callsign.clone(),
-            )
-        });
+        let adif = self
+            .config
+            .backup
+            .with_adif
+            .then(|| (self.services.db.clone(), self.active_journal.id.clone()));
         let notices = self.runtime.notice_sender();
         std::thread::spawn(move || {
             match BackupManager::backup_database_keeping(&db_path, &backup_dir, keep) {
@@ -247,9 +238,19 @@ impl SpLogApp {
                 ),
                 Err(e) => notices.send(ToastSeverity::Error, e.msg()),
             }
-            if let Some((log_db, journal_id, callsign)) = adif
+            // Czytelnik z puli: zapis QSO nie czeka na eksport całego dziennika.
+            let export = |db: &DbHandle, journal: String, out: &mut Vec<u8>| {
+                let read = db.read_blocking(move |db| {
+                    let mut adif = Vec::new();
+                    let written = db.export_journal_adif(&journal, &mut adif);
+                    Ok(written.map(|_| adif))
+                });
+                *out = read.map_err(|e| ExportStreamError::Io(std::io::Error::other(e)))??;
+                Ok(())
+            };
+            if let Some((db, journal)) = adif
                 && let Err(e) =
-                    write_adif_backup(&log_db, &journal_id, &callsign, &backup_dir, keep)
+                    write_adif_backup(|out| export(&db, journal, out), &backup_dir, keep)
             {
                 notices.send(
                     ToastSeverity::Error,
@@ -276,14 +277,15 @@ impl SpLogApp {
             ) {
                 log::error!("backup on exit: {e}");
             }
+            // Uchwyt bazy jest już zamknięty, więc czyta połączenie piszące.
+            let export = |out: &mut Vec<u8>| {
+                let log = self.services.log_db.lock();
+                log.unwrap_or_else(PoisonError::into_inner)
+                    .export_journal_adif(&self.active_journal.id, out)
+                    .map(|_| ())
+            };
             if self.config.backup.with_adif
-                && let Err(e) = write_adif_backup(
-                    &self.services.log_db,
-                    &self.active_journal.id,
-                    &self.config.station.callsign,
-                    &backup_dir,
-                    keep,
-                )
+                && let Err(e) = write_adif_backup(export, &backup_dir, keep)
             {
                 log::error!("ADIF backup on exit: {e}");
             }
@@ -323,110 +325,6 @@ impl SpLogApp {
         }
     }
 
-    /// Przywraca bazę z kopii `backup`.
-    pub fn restore_from_backup(&mut self, backup: &Path) {
-        self.restore_from_backup_with(backup, |path| LogDatabase::open(path));
-    }
-
-    /// Przywracanie z funkcją ponownego otwarcia bazy `reopen` (B-04, B-05, H-06):
-    /// 1. przy otwartej bazie sprawdza wybraną kopię i przygotowuje ją w stagingu,
-    /// 2. zapisuje bieżącą bazę w `backups/pre-restore/` (uszkodzona trafi do kwarantanny),
-    /// 3. zamyka połączenie, podmienia plik (z wycofaniem przy błędzie) i otwiera bazę.
-    ///
-    /// Nieudane ponowne otwarcie przechodzi w jawny, blokujący stan błędu zamiast cichej
-    /// pracy na pustej bazie w RAM.
-    pub(crate) fn restore_from_backup_with<E: std::fmt::Display>(
-        &mut self,
-        backup: &Path,
-        reopen: impl FnOnce(&Path) -> Result<LogDatabase, E>,
-    ) {
-        if self.runtime.backup.in_flight.load(Ordering::Acquire) {
-            self.warn(Msg::new(key::BACKUP_RESTORE_BUSY));
-            return;
-        }
-        if self.runtime.adif_import.is_running() {
-            self.warn(Msg::new(key::BACKUP_RESTORE_IMPORT_RUNNING));
-            return;
-        }
-        if !self.runtime.backup.storage.is_file() {
-            self.warn(Msg::new(key::BACKUP_MEMORY_ONLY_BLOCKED));
-            return;
-        }
-        let db_path = self.paths.active_db_path.clone();
-        let prepared = match BackupManager::prepare_restore(backup, &db_path) {
-            Ok(prepared) => prepared,
-            Err(e) => return self.fail(Msg::new(key::BACKUP_RESTORE_FAILED).arg("err", e)),
-        };
-        let previous = match BackupManager::save_before_restore(&db_path, &backup_dir_for(&db_path))
-        {
-            Ok(previous) => previous,
-            Err(e) => return self.fail(Msg::new(key::BACKUP_RESTORE_FAILED).arg("err", e)),
-        };
-
-        let swapped = self.with_log_slot(|db| {
-            let placeholder = LogDatabase::closed_placeholder().map_err(|e| e.to_string())?;
-            drop(std::mem::replace(db, placeholder));
-            let committed = prepared.commit(&previous);
-            // Brak pliku jest błędem (B-05), zanim `reopen` dostanie ścieżkę.
-            let reopened = match LogDatabase::require_existing_file(&db_path) {
-                Ok(()) => reopen(&db_path)
-                    .map(|file_db| *db = file_db)
-                    .map_err(|e| e.to_string()),
-                Err(e) => Err(e.to_string()),
-            };
-            Ok::<_, String>((committed, reopened))
-        });
-        let ((committed, reopened), guard) = match swapped {
-            Ok((Ok(swapped), guard)) => (swapped, guard),
-            // Baza zastępcza nie powstała: plik i połączenie bez zmian.
-            Ok((Err(e), guard)) => {
-                resume_after_swap(guard);
-                self.resume_log_workers();
-                return self.fail(Msg::new(key::BACKUP_RESTORE_FAILED).arg("err", e));
-            }
-            Err(e) => return self.fail(Msg::new(key::BACKUP_RESTORE_FAILED).arg("err", e)),
-        };
-
-        if let Err(error) = reopened {
-            // Uchwyt wstrzymany do decyzji operatora (ponowna próba albo praca w RAM).
-            guard.halt();
-            let detail = match &committed {
-                Ok(_) => error,
-                Err(restore_error) => format!("{restore_error}; {error}"),
-            };
-            self.enter_log_reopen_failure(detail);
-            return;
-        }
-        resume_after_swap(guard);
-        // Po zrobieniu kopii QSO mogło już wyjść: serwisy bez kontroli duplikatów czekają.
-        if let Err(e) = self
-            .services
-            .db
-            .write_blocking(|db| db.distrust_restored_queue())
-        {
-            log::error!("upload queue after a restore: {e}");
-        }
-        self.reload_replaced_log();
-        match committed {
-            Ok(outcome) => {
-                let name = file_name(backup);
-                let msg = match outcome {
-                    RestoreOutcome::Saved(copy) => Msg::new(key::BACKUP_RESTORED)
-                        .arg("name", name)
-                        .arg("safety", file_name(&copy)),
-                    RestoreOutcome::Quarantined(dir) => Msg::new(key::BACKUP_RESTORED_QUARANTINED)
-                        .arg("name", name)
-                        .arg("dir", dir.display()),
-                    RestoreOutcome::NoPrevious => {
-                        Msg::new(key::BACKUP_RESTORED_NO_PREVIOUS).arg("name", name)
-                    }
-                };
-                self.say(msg);
-            }
-            Err(e) => self.fail(Msg::new(key::BACKUP_RESTORE_FAILED).arg("err", e)),
-        }
-    }
-
     /// Jedyny punkt dostępu do gniazda bazy dziennika na czas jej zamiany (przywracanie kopii,
     /// powrót do poprzedniej wersji D-10). Najpierw `DbHandle` wstrzymuje kolejki i zamyka całą
     /// pulę czytelników (`v1.5.0` #3, `journal_mode=DELETE` i `rename` wymagają wyłączności),
@@ -437,8 +335,11 @@ impl SpLogApp {
         &mut self,
         f: impl FnOnce(&mut LogDatabase) -> T,
     ) -> Result<(T, SwapGuard), DbError> {
-        // Reszta importu nie może trafić do podstawionej bazy.
-        if self.runtime.adif_import.is_running() {
+        // Reszta importu ani naprawy nie może trafić do podstawionej bazy.
+        if self.runtime.adif_import.is_running()
+            || self.gui.dialogs.log_check.work.is_some()
+            || self.is_restoring()
+        {
             return Err(DbError::Busy);
         }
         // `v1.5.0` #5: workery `log-load`/`log-view` są anulowane i wychodzą z zapytań do puli,
@@ -483,6 +384,11 @@ impl SpLogApp {
         view.bump_revision();
         self.forget_views_of_the_log();
         self.runtime.backup.last_fingerprint = None;
+        // Podgląd kontroli i lista napraw dotyczą poprzedniego pliku.
+        let check = &mut self.gui.dialogs.log_check;
+        check.forget_check();
+        check.runs.clear();
+        check.report = None;
         // `10B.1b` (`B-05`, `B-06`): statystyki i widoki dyplomów liczą się od nowa z nowego pliku.
         crate::gui::statistics::invalidate_stats_cache();
         crate::gui::awards_matrix::reset_award_views();

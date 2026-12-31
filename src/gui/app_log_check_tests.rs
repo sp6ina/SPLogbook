@@ -286,3 +286,54 @@ fn v160_6_no_text_is_cut_in_the_result_of_the_log_check() {
     });
     assert!(faults.is_empty(), "\n{}", faults.join("\n"));
 }
+
+/// `Ctrl+Z` zaraz po naprawie, gdy trwa jeszcze ponowna kontrola: pytanie czeka, a nie ginie.
+#[test]
+fn v160_7b_an_undo_right_after_a_repair_is_not_forgotten() {
+    let mut window = Window::new();
+    window.click(tr(key::LOG_CHECK_REPAIR, EN));
+    let events = window
+        .shown()
+        .click_events(tr(key::LOG_CHECK_CONFIRM_GO, EN));
+    window.frame(events);
+    let start = Instant::now();
+    // Naprawa skończona, ponowna kontrola właśnie ruszyła.
+    while window.app.gui.dialogs.log_check.report.is_none() {
+        window.app.poll_log_check();
+        assert!(start.elapsed() < Duration::from_secs(30));
+    }
+    assert!(!window.app.gui.dialogs.log_check_work.is_idle());
+    window.app.perform_undo();
+    settle(&mut window.app);
+    assert_eq!(
+        window.app.gui.dialogs.log_check.question,
+        Some(crate::gui::log_check_window::Question::Undo)
+    );
+}
+
+/// Dane stacji zmienione po podglądzie: naprawa nie wpisuje starych, tylko sprawdza od nowa.
+#[test]
+fn v160_7b_a_repair_never_writes_former_station_data() {
+    let mut window = Window::new();
+    let id = window.ids[5];
+    let written = window.app.services.db.write_blocking(move |db| {
+        let mut qso = db.get_qso_by_id(id)?.unwrap();
+        qso.my_gridsquare = None;
+        db.update_qso(id, &qso)
+    });
+    written.unwrap();
+    window.app.config.station.gridsquare = "JO80".into();
+    window
+        .app
+        .run_check_request(CheckRequest::Check("DEFAULT".into()));
+    settle(&mut window.app);
+    let dialog = &mut window.app.gui.dialogs.log_check;
+    dialog.pick_all(Fault::NoOwnGrid, true);
+    assert!(dialog.summary().qsos > 0);
+    window.app.config.station.gridsquare = "KO02".into();
+    window.app.run_check_request(CheckRequest::Repair);
+    settle(&mut window.app);
+    assert_ne!(window.stored()[5].my_gridsquare.as_deref(), Some("JO80"));
+    let own = window.app.gui.dialogs.log_check.check.as_ref().unwrap();
+    assert_eq!(own.own.grid, "KO02", "the preview shows new data");
+}

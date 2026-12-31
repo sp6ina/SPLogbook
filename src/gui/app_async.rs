@@ -15,7 +15,7 @@ impl SpLogApp {
             self.report_error(e.to_string());
         }
         // Plugin Rhai: odśwież migawkę stanu, wykonaj polecenia i odbierz wyniki zapytań
-        if self.config.plugins_enabled {
+        if self.config.plugins_enabled && !self.is_restoring() {
             self.services
                 .plugin_engine
                 .set_language(self.gui.appearance.language.code());
@@ -119,11 +119,14 @@ impl SpLogApp {
         self.poll_cluster_events();
         self.poll_qrz_lookup();
         self.poll_online_sync_logs();
-        self.poll_wsjtx();
-        self.poll_js8call();
-        self.poll_js8_window(std::time::Instant::now());
-        self.poll_fldigi();
-        self.poll_sync_events();
+        // W trakcie przywracania kopii QSO czekają w kolejkach i trafią do nowej bazy.
+        if !self.is_restoring() {
+            self.poll_wsjtx();
+            self.poll_js8call();
+            self.poll_js8_window(std::time::Instant::now());
+            self.poll_fldigi();
+            self.poll_sync_events();
+        }
         self.poll_call_history();
         self.poll_history();
         let now = jiff::Timestamp::now().as_second();

@@ -6,11 +6,12 @@
 
 use super::app_history::refusal_message;
 use super::*;
-use crate::core::database::QsoChange;
 use crate::core::database::history::{ActionDone, ChangeOutcome, Refusal};
+use crate::core::database::{DbError, QsoChange};
 use crate::core::i18n::{Msg, key};
 use crate::core::ingest::IngestError;
-use crate::gui::state::history::{LargeQuestion, LargeStep};
+use crate::gui::state::history::{LargeAnswer as LargeResult, LargeQuestion, LargeStep, LargeWork};
+use std::sync::mpsc::TryRecvError;
 
 /// Odpowiedź na [`LargeQuestion`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,30 +21,80 @@ pub(crate) enum LargeAnswer {
     Skip,
 }
 
+/// Krok dużej zmiany do wykonania w tle.
+type LargeJob = Box<dyn FnOnce() -> LargeResult + Send>;
+
 impl SpLogApp {
     /// Cofa albo ponawia duże usunięcie `target`. `rest_only`: operator chce tylko QSO, których
     /// nie ma w dzienniku; bez tego niepełne cofnięcie najpierw pyta.
     pub(crate) fn change_large_delete(&mut self, target: i64, step: LargeStep, rest_only: bool) {
+        if self.log_view.history.moving.is_some() {
+            self.say(Msg::new(key::HISTORY_LARGE_RUNNING));
+            return;
+        }
+        let db = self.services.db.clone();
         let Some(copy) = self.log_view.history.copy_mut(target) else {
             return;
         };
         let journal = copy.journal_id.clone();
-        let db = &self.services.db;
-        let result = if step == LargeStep::Redo {
+        let job: LargeJob = if step == LargeStep::Redo {
             let ids: Vec<i64> = copy.moved.iter().copied().collect();
-            db.write_blocking(move |db| db.repeat_large_delete(&journal, target, &ids))
-                .map(|(outcome, gone)| {
-                    let ids: Vec<i64> = gone.iter().filter_map(|qso| qso.id).collect();
-                    (outcome, ids, gone)
-                })
+            Box::new(move || {
+                db.write_blocking(move |db| db.repeat_large_delete(&journal, target, &ids))
+                    .map(|(outcome, gone)| {
+                        let ids: Vec<i64> = gone.iter().filter_map(|qso| qso.id).collect();
+                        (outcome, ids, gone)
+                    })
+            })
         } else {
             let whole = step == LargeStep::Restore;
             let wanted =
                 |qso: &&QsoRecord| whole || qso.id.is_some_and(|id| copy.moved.contains(&id));
             let records: Vec<QsoRecord> = copy.records.iter().filter(wanted).cloned().collect();
-            db.write_blocking(move |db| db.undo_large_delete(&journal, target, records, rest_only))
+            Box::new(move || {
+                db.write_blocking(move |db| {
+                    db.undo_large_delete(&journal, target, records, rest_only)
+                })
                 .map(|(outcome, ids)| (outcome, ids, Vec::new()))
+            })
         };
+        let wake = self.repaint_waker();
+        let (sender, result) = std::sync::mpsc::sync_channel(1);
+        let spawned = std::thread::Builder::new()
+            .name("large-delete".to_string())
+            .spawn(move || {
+                if sender.send(job()).is_ok() {
+                    wake();
+                }
+            });
+        match spawned {
+            Ok(_) => {
+                self.log_view.history.moving = Some(LargeWork {
+                    target,
+                    step,
+                    result,
+                });
+            }
+            Err(e) => self.report_error(
+                Msg::new(key::MSG_QSO_CHANGES_NOT_SAVED)
+                    .arg("reason", e)
+                    .text(self.gui.appearance.language),
+            ),
+        }
+    }
+
+    /// Raz na klatkę: odbiera wynik kroku wykonanego w tle.
+    pub(super) fn poll_large_delete(&mut self) {
+        let Some(work) = &self.log_view.history.moving else {
+            return;
+        };
+        let (target, step) = (work.target, work.step);
+        let result = match work.result.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(DbError::Closed),
+            Ok(result) => result,
+        };
+        self.log_view.history.moving = None;
         let lang = self.gui.appearance.language;
         let (reason, rest) = match result {
             Ok((ChangeOutcome::Done(done), ids, gone)) => {
@@ -105,6 +156,16 @@ impl SpLogApp {
         } else {
             key::MSG_QSO_RESTORED_MULTIPLE
         };
+        let here = self
+            .log_view
+            .history
+            .copy_mut(target)
+            .is_none_or(|copy| copy.journal_id == self.active_journal.id);
+        if !here {
+            // Operator zmienił w tym czasie dziennik: jego stos i widok liczą się osobno.
+            self.say(Msg::new(message).arg("count", ids.len()));
+            return;
+        }
         let changes = done.changes.iter();
         let after: Vec<QsoRecord> = changes.filter_map(QsoChange::after).cloned().collect();
         self.apply_own_mutation(ids, &after);

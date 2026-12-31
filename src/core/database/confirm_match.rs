@@ -91,6 +91,8 @@ pub struct Fill {
     pub callsign: String,
     pub field: String,
     pub value: String,
+    /// Co jest teraz w polu: brak wartości, pusty tekst albo zero.
+    pub before: serde_json::Value,
 }
 
 /// Pole, w którym dziennik i serwis mówią co innego. Dziennik zostaje bez zmian.
@@ -492,6 +494,7 @@ fn absorb(
                 callsign: qso.callsign.clone(),
                 field: field.clone(),
                 value: theirs.clone(),
+                before: blank_value(&qso, field),
             });
         } else if !same_value(field, &ours, theirs) {
             applied.differences.push(Difference {
@@ -560,6 +563,21 @@ pub fn field_text(qso: &QsoRecord, field: &str) -> String {
     .unwrap_or_default()
 }
 
+/// Zapisana wartość pola, które [`field_text`] uznaje za puste.
+fn blank_value(qso: &QsoRecord, field: &str) -> serde_json::Value {
+    match field {
+        "dxcc" => qso.dxcc.into(),
+        "cqz" => qso.cqz.into(),
+        "ituz" => qso.ituz.into(),
+        "iota" => qso.iota.clone().into(),
+        "gridsquare" => qso.gridsquare.clone().into(),
+        "vucc_grids" => qso.vucc_grids.clone().into(),
+        "state" => qso.state.clone().into(),
+        "cnty" => qso.cnty.clone().into(),
+        _ => serde_json::Value::Null,
+    }
+}
+
 /// Lokator krótszy i dłuższy to to samo miejsce, tylko dokładniej.
 fn same_value(field: &str, ours: &str, theirs: &str) -> bool {
     let (ours, theirs) = (ours.trim().to_uppercase(), theirs.trim().to_uppercase());
@@ -585,7 +603,7 @@ pub fn fill_changes(fills: &[Fill]) -> Vec<RecordChange> {
         if changes.iter().all(|change| change.field != fill.field) {
             changes.push(FieldChange {
                 field: fill.field.clone(),
-                before: serde_json::Value::Null,
+                before: fill.before.clone(),
                 after,
             });
         }

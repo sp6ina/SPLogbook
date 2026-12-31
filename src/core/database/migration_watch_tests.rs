@@ -220,3 +220,32 @@ fn v160_5b_the_progress_is_what_really_happened() {
     assert_eq!(seen.first(), Some(&MigrationStage::Checking));
     assert_eq!(seen.last(), Some(&MigrationStage::Finishing));
 }
+
+/// Baza zostawiona w środku zapisu (WAL albo dziennik wycofania) też dostaje okno migracji:
+/// odczyt bez prawa zapisu nie umie jej odtworzyć.
+#[test]
+fn v160_7b_a_log_left_in_mid_write_still_waits_for_a_migration() {
+    for (mode, journal) in [("wal", "log.db-wal"), ("delete", "log.db-journal")] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = first_version_log(dir.path(), 400);
+        let conn = Connection::open(&path).unwrap();
+        conn.query_row(&format!("PRAGMA journal_mode={mode}"), [], |_| Ok(()))
+            .unwrap();
+        conn.execute_batch(
+            "PRAGMA wal_autocheckpoint=0; PRAGMA cache_size=1; PRAGMA cache_spill=1; BEGIN; \
+             UPDATE qso_records SET rst_sent = '579', rst_rcvd = '579';",
+        )
+        .unwrap();
+        if mode == "wal" {
+            conn.execute_batch("COMMIT").unwrap();
+        }
+        // Migawka plików z chwili „awarii”.
+        let crashed = tempfile::tempdir().unwrap();
+        let copy = crashed.path().join("log.db");
+        std::fs::copy(&path, &copy).unwrap();
+        std::fs::copy(dir.path().join(journal), crashed.path().join(journal)).unwrap();
+        let pending = LogDatabase::pending_migration(&copy);
+        assert!(pending.is_some(), "{mode}");
+        assert_eq!(state(&copy), (1, 400), "{mode}");
+    }
+}

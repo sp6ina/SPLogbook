@@ -228,3 +228,33 @@ fn v160_2b_a_bulk_change_rejects_only_the_wrong_records() {
     let plan = plan_bulk(pair, CellField::Time, "1300", HashSet::new(), &accept);
     assert_eq!((plan.accepted.len(), plan.rejected.len()), (1, 1));
 }
+
+/// Nazwa kraju i kontynent inne niż w regułach prefiksów to dane operatora albo z importu:
+/// poprawka znaku ich nie nadpisuje, nawet gdy numer DXCC się zgadza.
+#[test]
+fn v160_7b_a_new_callsign_keeps_a_country_name_typed_by_hand() {
+    let base = QsoRecord {
+        country: Some("Polska (SP6)".to_string()),
+        continent: Some("EU".to_string()),
+        dxcc: Some(269),
+        cqz: Some(15),
+        ituz: Some(28),
+        ..qso("SP6ABC")
+    };
+    let recount = |before: &QsoRecord, call: &str| {
+        let mut after = before.clone();
+        after.callsign = call.to_string();
+        (recount_station(before, &mut after, &lookup), after)
+    };
+    let (what, after) = recount(&base, "SP6XYZ");
+    assert_eq!(what, Recount::KeptByHand);
+    assert_eq!(after.country.as_deref(), Some("Polska (SP6)"));
+    let odd = QsoRecord {
+        country: Some("Poland".to_string()),
+        continent: Some("AF".to_string()),
+        ..base
+    };
+    let (what, after) = recount(&odd, "SP6XYZ");
+    assert_eq!(what, Recount::KeptByHand);
+    assert_eq!(after.continent.as_deref(), Some("AF"));
+}

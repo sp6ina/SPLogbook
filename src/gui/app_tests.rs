@@ -4579,6 +4579,24 @@ fn s5_file_backed_app(dir: &std::path::Path) -> SpLogApp {
     app
 }
 
+/// Czeka, aż przywracanie kopii w tle się skończy i okno odbierze jego wynik.
+fn s5_settle_restore(app: &mut SpLogApp) {
+    let begun = std::time::Instant::now();
+    loop {
+        let busy = app
+            .runtime
+            .backup
+            .in_flight
+            .load(std::sync::atomic::Ordering::Acquire);
+        app.poll_backup_results();
+        if !busy {
+            return;
+        }
+        assert!(begun.elapsed() < std::time::Duration::from_secs(30));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
 fn s5_app_from_config(config: AppConfig) -> SpLogApp {
     let init = AppInit {
         config,
@@ -4736,6 +4754,7 @@ fn s5_restore_from_backup_replaces_the_log_and_keeps_a_copy_of_the_previous_stat
 
     std::thread::sleep(std::time::Duration::from_millis(20));
     app.restore_from_backup(&backup);
+    s5_settle_restore(&mut app);
     assert_eq!(rows(&mut app).len(), 1, "log view reloaded");
     assert_eq!(rows(&mut app)[0].callsign, "SP6INA");
     let count: i64 = app
@@ -7577,6 +7596,7 @@ fn s17c_restore_of_the_oldest_backup_with_keep_two_keeps_every_copy() {
     std::thread::sleep(std::time::Duration::from_millis(20));
 
     app.restore_from_backup(&oldest);
+    s5_settle_restore(&mut app);
 
     assert_eq!(
         s17c_latest_toast(&app).map(|t| t.0),
@@ -7639,6 +7659,7 @@ fn s17c_restore_replaces_a_corrupt_log_and_quarantines_its_raw_files() {
     app.gui.chrome.show_welcome_wizard = false;
 
     app.restore_from_backup(&backup);
+    s5_settle_restore(&mut app);
 
     assert_eq!(
         s17c_latest_toast(&app).map(|t| t.0),
@@ -7725,6 +7746,7 @@ fn s17c_restore_clears_stale_ui_state_and_recovers_upload_checkpoints() {
     std::thread::sleep(std::time::Duration::from_millis(20));
 
     app.restore_from_backup(&backup);
+    s5_settle_restore(&mut app);
 
     assert_eq!(
         s17c_latest_toast(&app).map(|t| t.0),
@@ -7771,6 +7793,7 @@ fn s17c_failed_reopen_blocks_logging_until_the_operator_retries() {
     std::thread::sleep(std::time::Duration::from_millis(20));
 
     app.restore_from_backup_with(&backup, s17c_reopen_fails);
+    s5_settle_restore(&mut app);
 
     assert!(
         matches!(app.runtime.backup.storage, LogStorage::ReopenFailed { .. }),
@@ -7824,6 +7847,7 @@ fn s17c_retry_does_not_create_an_empty_log_when_the_file_is_gone() {
     let db_path = temp.path().join("log.db");
     let backup = BackupManager::backup_database(&db_path, &temp.path().join("archive")).unwrap();
     app.restore_from_backup_with(&backup, s17c_reopen_fails);
+    s5_settle_restore(&mut app);
     std::fs::remove_file(&db_path).unwrap();
 
     app.retry_log_reopen();
@@ -7850,6 +7874,7 @@ fn s17c_memory_only_mode_is_explicit_and_writes_no_backups() {
     let db_path = temp.path().join("log.db");
     let backup = BackupManager::backup_database(&db_path, &temp.path().join("archive")).unwrap();
     app.restore_from_backup_with(&backup, s17c_reopen_fails);
+    s5_settle_restore(&mut app);
 
     app.continue_in_memory_only();
 
@@ -10159,6 +10184,7 @@ fn v150_db_handle_gui_restore_closes_the_active_reader_pool_and_resumes() {
     std::thread::sleep(std::time::Duration::from_millis(20));
 
     app.restore_from_backup(&backup);
+    s5_settle_restore(&mut app);
 
     assert_eq!(
         s17c_latest_toast(&app).map(|t| t.0),
@@ -10195,6 +10221,7 @@ fn v150_db_handle_gui_failed_reopen_halts_until_the_operator_decides() {
     qso.time_on = "1200".to_string();
 
     app.restore_from_backup_with(&backup, s17c_reopen_fails);
+    s5_settle_restore(&mut app);
 
     assert_eq!(app.services.db.mode(), DbMode::Halted);
     assert!(matches!(
@@ -12382,10 +12409,10 @@ fn b_09_bulk_delete_skips_the_synchronous_path_and_keeps_extras_for_undo() {
 
     // W tej samej sesji duże usunięcie da się cofnąć w całości.
     app.perform_undo();
-    assert!(app.settle_log(SETTLE));
+    change_history::settle(&mut app);
     assert_eq!(app.journal_len(), BATCH_DELTA_LIMIT + 6);
     app.perform_redo();
-    assert!(app.settle_log(SETTLE));
+    change_history::settle(&mut app);
     assert_eq!(app.journal_len(), 0);
 }
 
@@ -15134,6 +15161,8 @@ mod manual_time;
 mod map;
 #[path = "app_map_squares_tests.rs"]
 mod map_squares;
+#[path = "app_restore_tests.rs"]
+mod restore;
 #[path = "app_stop_tests.rs"]
 mod stop;
 #[path = "app_text_fit_tests.rs"]

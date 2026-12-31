@@ -145,7 +145,7 @@ pub(super) fn enter(watch: Option<&MigrationWatch>, stage: MigrationStage) -> Re
 }
 
 impl LogDatabase {
-    /// Sprawdza sam numer wersji, tylko do odczytu. `None`: baza jest aktualna, nowa, pusta,
+    /// Sprawdza sam numer wersji, w miarę możności tylko do odczytu. `None`: baza jest aktualna, nowa, pusta,
     /// nowsza niż program albo nieczytelna, czyli zwykłe [`Self::open`] nie ma na co czekać.
     #[must_use]
     pub fn pending_migration(path: &Path) -> Option<PendingMigration> {
@@ -153,10 +153,22 @@ impl LogDatabase {
             .ok()
             .filter(|meta| meta.is_file() && meta.len() > 0)?
             .len();
-        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-        conn.busy_timeout(std::time::Duration::from_secs(5)).ok()?;
-        let from = Self::probe_schema_version(&conn).ok()?;
-        let waits = from < LATEST_SCHEMA_VERSION && Self::probe_has_qsos(&conn).ok()?;
+        let probe = |flags| -> Result<(i64, bool)> {
+            let conn = Connection::open_with_flags(path, flags)?;
+            conn.busy_timeout(std::time::Duration::from_secs(5))?;
+            let from = Self::probe_schema_version(&conn)?;
+            Ok((
+                from,
+                from < LATEST_SCHEMA_VERSION && Self::probe_has_qsos(&conn)?,
+            ))
+        };
+        // Po przerwanym zapisie baza czeka na odtworzenie, do którego trzeba prawa zapisu.
+        let (from, waits) = probe(OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .or_else(|e| {
+                log::warn!("read-only check of {}: {e}", path.display());
+                probe(OpenFlags::SQLITE_OPEN_READ_WRITE)
+            })
+            .ok()?;
         waits.then_some(PendingMigration {
             from,
             to: LATEST_SCHEMA_VERSION,

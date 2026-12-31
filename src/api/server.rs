@@ -1596,7 +1596,7 @@ async fn export_adif_handler(
 ) -> Result<Response, (StatusCode, String)> {
     validate_page_bounds(&query)?;
     let mut filter = build_advanced_filter(&query)?;
-    let qsos = db_read(&state, move |db| {
+    let read = move |db: &LogDatabase| {
         let journal = filter.journal_id.take().unwrap_or_else(|| {
             db.get_active_journal()
                 .map_or_else(|_| "DEFAULT".to_string(), |j| j.id)
@@ -1624,8 +1624,9 @@ async fn export_adif_handler(
             calls.fill(db, qso)?;
         }
         Ok(qsos)
-    })
-    .await?;
+    };
+    // Rekordy i ich pola dodatkowe z jednego stanu bazy.
+    let qsos = db_read(&state, move |db| db.read_snapshot(read)).await?;
 
     let adif_text = adif::export_adif(&qsos);
     let mut resp = adif_text.into_response();

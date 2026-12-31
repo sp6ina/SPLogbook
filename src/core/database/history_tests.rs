@@ -663,3 +663,122 @@ fn v160_2b_undoing_everything_returns_to_the_start() {
     }
     assert!(asked > 0, "the seeds cover a deletion of a changed QSO");
 }
+
+/// Każde działanie ma własny numer, także gdy dziennik mają otwarty dwa połączenia: inaczej
+/// jedno cofnięcie objęłoby działania obu.
+#[test]
+fn v160_7b_two_connections_never_share_an_action_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log.db");
+    let first = LogDatabase::open(&path).unwrap();
+    let ids = add(&first, &["SP1AA", "SP2BB"]);
+    let second = LogDatabase::open(&path).unwrap();
+    for (db, id, name) in [
+        (&second, ids[0], "Jan"),
+        (&first, ids[1], "Ewa"),
+        (&second, ids[0], "Jan 2"),
+    ] {
+        let base = get(db, id);
+        done(edit(
+            db,
+            &[change(&base, |qso| qso.name = Some(name.to_string()))],
+            OnConflict::Ask,
+        ));
+    }
+    let stack = first.history_stack(LOG).unwrap();
+    assert_eq!(stack.undo.len(), 3, "{:?}", stack.undo);
+    done(reverse(&first, true));
+    assert_eq!(get(&first, ids[0]).name.as_deref(), Some("Jan"));
+    assert_eq!(get(&first, ids[1]).name.as_deref(), Some("Ewa"));
+}
+
+const ACTION_LOG: &str = "SPLOGBOOK_TEST_ACTION_LOG";
+const ACTIONS: usize = 60;
+
+/// Drugi proces testu poniżej; uruchomiony samodzielnie nie robi nic.
+#[test]
+fn v160_7b_writer_process() {
+    let Some(path) = std::env::var_os(ACTION_LOG) else {
+        return;
+    };
+    let db = LogDatabase::open(std::path::PathBuf::from(path)).unwrap();
+    let process = std::process::id();
+    db.insert_qso(&qso(&format!("SP1P{process}"), 0)).unwrap();
+    // Dalej dopiero, gdy pisze też drugi proces.
+    let begun = std::time::Instant::now();
+    while db.count_all().unwrap() < 2 {
+        assert!(begun.elapsed() < std::time::Duration::from_secs(30));
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    for n in 1..ACTIONS {
+        db.insert_qso(&qso(&format!("SP1P{process}"), n)).unwrap();
+    }
+}
+
+#[test]
+fn v160_7b_two_processes_never_share_an_action_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log.db");
+    drop(LogDatabase::open(&path).unwrap());
+    let start = || {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "core::database::history::tests::v160_7b_writer_process",
+            ])
+            .env(ACTION_LOG, &path)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let children = [start(), start()];
+    for mut child in children {
+        assert!(child.wait().unwrap().success());
+    }
+    let db = LogDatabase::open(&path).unwrap();
+    let (rows, actions): (usize, usize) = db
+        .conn
+        .query_row(
+            "SELECT COUNT(*), COUNT(DISTINCT action_id) FROM qso_history",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)? as usize,
+                    row.get::<_, i64>(1)? as usize,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!((rows, actions), (2 * ACTIONS, 2 * ACTIONS));
+}
+
+/// Nowy dziennik o kodzie usuniętego nie dziedziczy jego działań: cofnięcie nie wpisze do niego
+/// QSO, którego nigdy w nim nie było.
+#[test]
+fn v160_7b_a_new_journal_has_no_history_of_the_former_one() {
+    let (db, _) = log(&[]);
+    add_journal(&db, "DX");
+    let mut gone = qso("SP1AA", 1);
+    gone.journal_id = Some("DX".to_string());
+    let mut kept = qso("SP2BB", 2);
+    kept.journal_id = Some("DX".to_string());
+    let ids = [&gone, &kept].map(|qso| db.insert_qso(qso).unwrap());
+    db.delete_records("DX", &ids[..1]).unwrap().unwrap();
+    db.delete_journal("DX").unwrap();
+    add_journal(&db, "DX");
+    assert_eq!(db.history_stack("DX").unwrap(), HistoryStack::default());
+    let page = |qso_id| {
+        let filter = HistoryFilter {
+            journal_id: "DX".to_string(),
+            qso_id,
+            ..HistoryFilter::default()
+        };
+        db.history_page(&filter, i64::MAX, 50).unwrap().actions
+    };
+    assert_eq!(page(None).len(), 0);
+    assert_eq!(
+        page(Some(ids[1])).len(),
+        2,
+        "the moved QSO keeps its history: the entry and the move"
+    );
+}

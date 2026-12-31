@@ -382,3 +382,50 @@ fn service_filter(field: &str) {
     assert_eq!(found(false), ids[1..]);
     assert_eq!(db.marked_ids("DEFAULT", field).unwrap(), ids[..1]);
 }
+
+/// Eksport REST to jeden obraz bazy: rdzeń QSO i jego pola dodatkowe są z tej samej chwili, choć
+/// ktoś w tym czasie zapisuje.
+#[test]
+fn v160_7b_an_export_never_mixes_two_versions_of_a_qso() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log.db");
+    let db = LogDatabase::open(&path).unwrap();
+    let version = |n: usize| QsoRecord {
+        comment: Some(format!("v{n}")),
+        extra_fields: vec![("APP_TEST_VERSION".to_string(), format!("v{n}"))],
+        ..qso("SP1AAA", "20261224", "000000")
+    };
+    let id = db.insert_qso(&version(0)).unwrap();
+    let filler: Vec<QsoRecord> = (0..3000)
+        .map(|n| qso("SP2BBB", "20261225", &format!("{n:06}")))
+        .collect();
+    db.batch_insert_qsos(&filler).unwrap();
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let writer = LogDatabase::open(&path).unwrap();
+            let mut n = 1;
+            while !stop.load(Ordering::Relaxed) {
+                writer.update_qso(id, &version(n)).unwrap();
+                n += 1;
+            }
+        });
+        let mixed = (0..60).find_map(|n| {
+            let list = if n % 2 == 0 {
+                db.get_all_qsos_for_journal_with_extras("DEFAULT")
+            } else {
+                db.search_qsos_for_export(&AdvancedQsoFilter {
+                    journal_id: Some("DEFAULT".into()),
+                    ..Default::default()
+                })
+            };
+            let list = list.unwrap();
+            let seen = list.into_iter().find(|qso| qso.id == Some(id)).unwrap();
+            let extra = seen.extra_fields.first().map(|(_, value)| value.clone());
+            (seen.comment != extra).then_some((seen.comment, extra))
+        });
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(mixed, None);
+    });
+}

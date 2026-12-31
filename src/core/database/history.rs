@@ -356,6 +356,15 @@ impl HistoryAction {
     pub const SHOWN_ROWS: usize = 20;
 }
 
+/// Wynik usunięcia QSO.
+#[derive(Debug, Default)]
+pub struct Removed {
+    pub count: usize,
+    pub done: Option<ActionDone>,
+    /// Pełne QSO sprzed usunięcia, o ile o nie proszono.
+    pub copies: Vec<QsoRecord>,
+}
+
 /// Która historia: całego dziennika albo jednego QSO, opcjonalnie tylko znaki od `call`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HistoryFilter {
@@ -674,8 +683,15 @@ impl LogDatabase {
 
     /// Usuwa QSO jako działanie operatora; `None`, gdy żadnego z nich nie ma w dzienniku.
     pub fn delete_records(&self, journal_id: &str, ids: &[i64]) -> Result<Option<ActionDone>> {
+        self.delete_records_keeping(journal_id, ids)
+            .map(|gone| gone.done)
+    }
+
+    /// Jak [`Self::delete_records`]. Dużego usunięcia historia nie zapisuje wersjami, więc wynik
+    /// ma wtedy pełne kopie QSO z chwili usunięcia.
+    pub fn delete_records_keeping(&self, journal_id: &str, ids: &[i64]) -> Result<Removed> {
         self.with_origin(ChangeOrigin::Delete, |db| {
-            db.delete_rows(ids, Some(journal_id)).map(|(_, done)| done)
+            db.delete_rows(ids, Some(journal_id), ids.len() > BATCH_DELTA_LIMIT)
         })
     }
 
@@ -730,13 +746,13 @@ impl LogDatabase {
         target: i64,
         ids: &[i64],
     ) -> Result<(ChangeOutcome, Vec<QsoRecord>)> {
-        let records = self.qsos_with_extras_by_ids(journal_id, ids)?;
-        let (_, done) = self.with_origin(ChangeOrigin::Redo(target), |db| {
-            db.delete_rows(ids, Some(journal_id))
+        let gone = self.with_origin(ChangeOrigin::Redo(target), |db| {
+            db.delete_rows(ids, Some(journal_id), true)
         })?;
         Ok((
-            done.map_or(ChangeOutcome::Unchanged, ChangeOutcome::Done),
-            records,
+            gone.done
+                .map_or(ChangeOutcome::Unchanged, ChangeOutcome::Done),
+            gone.copies,
         ))
     }
 

@@ -18,7 +18,7 @@
 use super::LogDatabase;
 use super::history::{ActionDone, ActionSpan, ChangeOrigin};
 use crate::core::qso::QsoRecord;
-use rusqlite::{Connection, Result, params};
+use rusqlite::{Connection, OptionalExtension, Result, params};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
@@ -524,16 +524,22 @@ impl LogDatabase {
     }
 
     pub(crate) fn begin_changeset(&self, conn: &Connection) -> Result<Changeset> {
-        let next = if let Some(next) = self.next_action.get() {
-            next
+        // Numer nadaje baza w tej samej transakcji (blokada zapisu już jest): ostatni wiersz mógł
+        // zapisać inny program albo inne połączenie.
+        let last: i64 = if let Some(next) = self.next_action.get() {
+            let last: Option<i64> = conn
+                .prepare_cached("SELECT action_id FROM qso_history ORDER BY seq DESC LIMIT 1")?
+                .query_row([], |r| r.get(0))
+                .optional()?;
+            last.unwrap_or_default().max(next - 1)
         } else {
-            let max: i64 = conn.query_row(
+            conn.query_row(
                 "SELECT COALESCE(MAX(action_id), 0) FROM qso_history",
                 [],
                 |r| r.get(0),
-            )?;
-            max + 1
+            )?
         };
+        let next = last + 1;
         self.next_action.set(Some(next + 1));
         Ok(Changeset {
             action_id: next,

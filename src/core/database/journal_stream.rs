@@ -235,6 +235,28 @@ impl LogDatabase {
         self.export_journal_document(journal_id, writer, ExportFormat::Adif)
     }
 
+    /// Wszystkie QSO bazy, ze wszystkich dzienników, w jednym pliku ADIF; zwraca ich liczbę.
+    pub fn export_whole_log_adif<W: Write>(
+        &self,
+        mut writer: W,
+    ) -> std::result::Result<usize, ExportStreamError> {
+        let mut journals = self.journal_ids()?;
+        journals.sort();
+        journals.dedup();
+        let mut all = Vec::new();
+        for journal in journals {
+            let call = self.known_own_call(&journal)?;
+            let mut qsos = self.get_all_qsos_for_journal_with_extras(&journal)?;
+            for qso in &mut qsos {
+                fill_own_call(qso, call.as_deref());
+            }
+            all.append(&mut qsos);
+        }
+        writer.write_all(crate::core::adif::export_adif(&all).as_bytes())?;
+        writer.flush()?;
+        Ok(all.len())
+    }
+
     /// Eksport ADX dziennika; bajt w bajt jak `export_adx(get_all_qsos_for_journal_with_extras(..))`.
     pub fn export_journal_adx<W: Write>(
         &self,

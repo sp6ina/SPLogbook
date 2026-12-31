@@ -345,3 +345,42 @@ fn v160_4b_a_stopped_import_can_be_repeated() {
     let again = apply(&db, ConfirmService::Lotw, report);
     assert_eq!((again.known, again.new.len()), (200, 50));
 }
+
+/// Zero i pusty tekst to też puste pole, a nie zmiana zrobiona przez kogoś w międzyczasie.
+#[test]
+fn v160_7b_a_stored_zero_or_blank_is_filled_without_a_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = handle(dir.path());
+    let mut stored = qso("W1AA", "20m", "CW", "20261201", "1200");
+    stored.dxcc = Some(0);
+    let id = add(&db, stored);
+    db.write_blocking(move |db| {
+        db.raw_conn().execute(
+            "UPDATE qso_records SET dxcc = 0, gridsquare = '', state = ' ' WHERE id = ?1",
+            [id],
+        )
+    })
+    .unwrap();
+    let mut item = confirm("W1AA", "20m", "CW", "20261201", "1200");
+    item.detail = [("dxcc", "291"), ("gridsquare", "FN31"), ("state", "CT")]
+        .map(|(field, value)| (field.to_string(), value.to_string()))
+        .to_vec();
+    let applied = apply(&db, ConfirmService::Lotw, vec![item]);
+    assert_eq!(applied.fills.len(), 3);
+    let changes = fill_changes(&applied.fills);
+    let outcome = db
+        .write_blocking(move |db| {
+            db.change_records(
+                LOG,
+                &changes,
+                crate::core::qso_change::OnConflict::Ask,
+                &|_, _| Ok(()),
+            )
+        })
+        .unwrap();
+    assert!(matches!(outcome, ChangeOutcome::Done(_)), "{outcome:?}");
+    let after = read(&db, id);
+    assert_eq!(after.dxcc, Some(291));
+    assert_eq!(after.gridsquare.as_deref(), Some("FN31"));
+    assert_eq!(after.state.as_deref(), Some("CT"));
+}

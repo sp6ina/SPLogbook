@@ -150,12 +150,21 @@ impl LogDatabase {
     }
 
     /// Tworzy nowy dziennik (profil)
+    /// Nowy dziennik. Historia usuniętego o tym samym kodzie do niego nie należy: zostaje przy
+    /// QSO, które z niego przeniesiono, ale nie jest działaniem do cofnięcia w nowym.
     pub fn create_journal(&self, j: &Journal) -> Result<()> {
-        self.conn.execute(
+        let tx = self.write_tx()?;
+        tx.execute(
+            "UPDATE qso_history SET journal_id = journal_id || '#removed' WHERE journal_id = ?1 \
+             AND NOT EXISTS (SELECT 1 FROM qso_records WHERE journal_id = ?1)",
+            params![j.id],
+        )?;
+        tx.execute(
             "INSERT INTO journals (id, name, station_callsign, operator, my_gridsquare, my_pga, description, is_default)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![j.id, j.name, j.station_callsign, j.operator, j.my_gridsquare, j.my_pga, j.description, i32::from(j.is_default)],
         )?;
+        tx.commit()?;
         Ok(())
     }
 

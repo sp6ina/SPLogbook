@@ -107,11 +107,13 @@ impl LogDatabase {
 
     /// Rekordy filtra do eksportu ADIF razem z polami spoza mapowania (`qso_extra`, M-01).
     pub fn search_qsos_for_export(&self, filter: &AdvancedQsoFilter) -> Result<Vec<QsoRecord>> {
-        let mut qsos = self.search_qsos_advanced(filter)?;
-        if let Some(journal_id) = filter.journal_id.as_deref() {
-            self.attach_extra_fields_for_journal(journal_id, &mut qsos)?;
-        }
-        Ok(qsos)
+        self.read_snapshot(|db| {
+            let mut qsos = db.search_qsos_advanced(filter)?;
+            if let Some(journal_id) = filter.journal_id.as_deref() {
+                db.attach_extra_fields_for_journal(journal_id, &mut qsos)?;
+            }
+            Ok(qsos)
+        })
     }
 
     /// Wyszukiwanie łączności z wieloma kryteriami (zaawansowane filtrowanie), od najnowszej.

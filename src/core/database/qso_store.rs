@@ -5,7 +5,7 @@ pub type DistinctCallsigns = Vec<String>;
 // Copyright (C) 2026 Mariusz Woźniak (SP6INA)
 
 use super::LogDatabase;
-use super::history::ActionDone;
+use super::history::{ActionDone, Removed};
 
 use super::migration_12::{FTS_INSERT, FTS_ROW_SELECT};
 use super::schema::{
@@ -256,38 +256,45 @@ impl LogDatabase {
 
     /// Usuwa łączność z bazy po ID z wymuszeniem przynależności do journal_id
     pub fn delete_qso_scoped(&self, id: i64, journal_id: &str) -> Result<bool> {
-        Ok(self.delete_rows(&[id], Some(journal_id))?.0 > 0)
+        Ok(self.delete_rows(&[id], Some(journal_id), false)?.count > 0)
     }
 
     /// Bezpieczne masowe usuwanie wielu rekordów QSO po ID z wymuszeniem przynależności do journal_id
     pub fn delete_multiple_qsos_scoped(&self, ids: &[i64], journal_id: &str) -> Result<usize> {
-        self.delete_rows(ids, Some(journal_id))
-            .map(|(count, _)| count)
+        self.delete_rows(ids, Some(journal_id), false)
+            .map(|gone| gone.count)
     }
 
     /// Usuwa łączność z bazy po ID (domyślny dziennik lub bez sprawdzania)
     pub fn delete_qso(&self, id: i64) -> Result<()> {
-        self.delete_rows(&[id], None).map(|_| ())
+        self.delete_rows(&[id], None, false).map(|_| ())
     }
 
     /// Bezpieczne masowe usuwanie wielu rekordów QSO po ID
     pub fn delete_multiple_qsos(&self, ids: &[i64]) -> Result<usize> {
-        self.delete_rows(ids, None).map(|(count, _)| count)
+        self.delete_rows(ids, None, false).map(|gone| gone.count)
     }
 
     /// Usunięcie rekordów `ids` (opcjonalnie tylko z dziennika `journal_id`) w jednej
     /// transakcji z wierszami `D` (do `BATCH_DELTA_LIMIT`, inaczej jeden `B`) i deltą po `COMMIT`.
+    /// `keep`: oddaj też pełne kopie usuniętych QSO dziennika `journal_id`.
     pub(super) fn delete_rows(
         &self,
         ids: &[i64],
         journal_id: Option<&str>,
-    ) -> Result<(usize, Option<ActionDone>)> {
+        keep: bool,
+    ) -> Result<Removed> {
         if ids.is_empty() {
-            return Ok((0, None));
+            return Ok(Removed::default());
         }
         let tx = self.write_tx()?;
         let mut set = self.begin_changeset(&tx)?;
         let per_row = ids.len() <= BATCH_DELTA_LIMIT;
+        // W tej samej transakcji co usunięcie: nikt nie zmieni QSO między kopią a usunięciem.
+        let copies = match journal_id {
+            Some(journal) if keep => self.qsos_with_extras_by_ids(journal, ids)?,
+            _ => Vec::new(),
+        };
         let mut deleted = Vec::new();
         let mut journals: Vec<String> = Vec::new();
         {
@@ -338,7 +345,11 @@ impl LogDatabase {
                 set.into_batch_delta(BatchKind::Delete, journals, per_row),
             );
         }
-        Ok((count, done))
+        Ok(Removed {
+            count,
+            done,
+            copies,
+        })
     }
 
     /// Wszystkie dzienniki z QSO i `DEFAULT` (delta `JournalReset` operacji bez zakresu).
@@ -775,9 +786,11 @@ impl LogDatabase {
 
     /// The whole journal in chronological order with `extra_fields`, for ADIF export.
     pub fn get_all_qsos_for_journal_with_extras(&self, journal_id: &str) -> Result<Vec<QsoRecord>> {
-        let mut qsos = self.get_all_qsos_for_journal(journal_id)?;
-        self.attach_extra_fields_for_journal(journal_id, &mut qsos)?;
-        Ok(qsos)
+        self.read_snapshot(|db| {
+            let mut qsos = db.get_all_qsos_for_journal(journal_id)?;
+            db.attach_extra_fields_for_journal(journal_id, &mut qsos)?;
+            Ok(qsos)
+        })
     }
 
     /// Liczba rekordów i treść eksportu ADX dziennika razem z polami spoza mapowania

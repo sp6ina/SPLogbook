@@ -39,6 +39,7 @@ pub mod migrations;
 mod open_calls_db_tests;
 pub mod qsl;
 pub mod qso_store;
+pub mod replace;
 pub mod schema;
 pub mod schema_rollback;
 pub mod search;
@@ -53,7 +54,7 @@ pub mod upload_selection;
 mod tests;
 
 pub use delta::{BatchKind, DeltaHub, DeltaSink, QsoChange, QsoDelta};
-pub use handle::{DbError, DbHandle, DbResult, ReadResult, SwapGuard};
+pub use handle::{DbError, DbHandle, DbMode, DbResult, ReadResult, SwapGuard};
 pub use history::ChangeOrigin;
 pub use journal_stream::ExportStreamError;
 pub use journals::Journal;

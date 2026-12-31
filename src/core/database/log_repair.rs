@@ -15,7 +15,10 @@ use super::journals::Journal;
 use crate::core::log_check::{LogCheck, LogChecker, OwnValues, Repairs, fingerprint};
 use crate::core::qso::QsoRecord;
 use crate::core::qso_change::{FieldChange, OnConflict, merge};
+use crate::core::upload_plan::UploadTarget;
+use crate::core::upload_state::sent_field;
 use rusqlite::{Result, params};
+use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -94,6 +97,30 @@ fn describe(qso: &QsoRecord) -> String {
 }
 
 impl LogDatabase {
+    /// `id` QSO wysłanych do serwisu, którego stan jest w polu dodatkowym, a nie w kolumnie.
+    fn sent_by_extra(&self, journal_id: &str) -> Result<HashSet<i64>> {
+        let targets = UploadTarget::ALL.map(|target| {
+            let sent = sent_field(target);
+            let blank = sent
+                .status_column
+                .map(|column| format!(" AND COALESCE(q.{column}, '') = ''"));
+            format!(
+                "(e.field = '{}'{})",
+                sent.status_extra,
+                blank.unwrap_or_default()
+            )
+        });
+        let sql = format!(
+            "SELECT e.qso_id FROM qso_extra e JOIN qso_records q ON q.id = e.qso_id \
+             WHERE q.journal_id = ?1 AND TRIM(e.value) = 'Y' AND ({})",
+            targets.join(" OR ")
+        );
+        self.conn
+            .prepare(&sql)?
+            .query_map(params![journal_id], |row| row.get(0))?
+            .collect()
+    }
+
     /// Sprawdza dziennik QSO po QSO; `None`, gdy operator przerwał.
     pub fn check_journal(
         &self,
@@ -108,6 +135,7 @@ impl LogDatabase {
         let count = usize::try_from(count).unwrap_or_default();
         progress.total.store(count, Ordering::Relaxed);
         let mut checker = LogChecker::new(journal);
+        checker.note_sent(self.sent_by_extra(&journal.id)?);
         self.for_each_qso_for_journal(&journal.id, true, |qso| {
             checker.add(&qso);
             progress.done.fetch_add(1, Ordering::Relaxed);

@@ -6,7 +6,7 @@
 use crate::core::database::ChangeOrigin;
 use crate::core::database::history::{HistoryOp, RecordConflict};
 use crate::core::i18n::{Language, Msg, key, tr};
-use crate::core::qso_change::{FieldChange, OnConflict};
+use crate::core::qso_change::{FieldChange, OnConflict, is_confirmation_field};
 use crate::gui::a11y;
 use crate::gui::app::SpLogApp;
 use crate::gui::app::app_history::{field_name, shown_value};
@@ -227,10 +227,28 @@ fn render_entry(
             if !line.has_before && !line.has_after {
                 continue;
             }
+            // Przywrócenie wersji nie rusza potwierdzeń ani oznaczeń wysyłki.
+            let kept = line
+                .changes
+                .iter()
+                .filter(|change| is_confirmation_field(&change.field))
+                .count();
+            let restorable = kept == 0 || kept < line.changes.len();
+            if kept > 0 {
+                ui.weak(tr(key::HISTORY_KEEPS_CONFIRMATIONS, lang));
+            }
             ui.horizontal_wrapped(|ui| {
                 for (shown, label, after) in [
-                    (line.has_before, key::HISTORY_RESTORE_BEFORE, false),
-                    (line.has_after, key::HISTORY_RESTORE_AFTER, true),
+                    (
+                        line.has_before && restorable,
+                        key::HISTORY_RESTORE_BEFORE,
+                        false,
+                    ),
+                    (
+                        line.has_after && restorable,
+                        key::HISTORY_RESTORE_AFTER,
+                        true,
+                    ),
                 ] {
                     let label = tr(label, lang);
                     if shown
