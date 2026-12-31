@@ -215,6 +215,15 @@ const TOOLS: &[(&str, Open)] = &[
     ("CAT settings", |a| {
         a.gui.windows.show_cat_settings_window = true;
     }),
+    ("CAT settings, tested radio", |a| {
+        cat_settings_7a::tested_radio(a);
+    }),
+    ("CAT settings, removed radio", |a| {
+        cat_settings_7a::tested_radio(a);
+        let rigs = &a.config.cat_station.as_ref().unwrap().rigs;
+        a.cat.selected_rig_idx = 1;
+        a.cat.removing_rig = Some(rigs[1].id.clone());
+    }),
 ];
 
 const SETTINGS: &[(&str, Open)] = &[

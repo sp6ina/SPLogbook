@@ -6,7 +6,8 @@
 use super::*;
 use crate::cat::backend::RigProbeResult;
 use crate::cat::config::{
-    FlrigConfig, HamlibConfig, KenwoodConfig, KenwoodTransportConfig, RigBackendConfig, RigConfig,
+    CatStationConfig, FlrigConfig, HamlibConfig, KenwoodConfig, KenwoodTransportConfig,
+    RigBackendConfig, RigConfig,
 };
 use crate::cat::rig::RigCapabilities;
 use crate::cat::rotor::RotorState;
@@ -342,6 +343,20 @@ fn v160_7a_a_test_result_belongs_to_its_radio() {
     assert!(!texts(&window.see()).contains("SunSDR2-7A"));
 }
 
+/// Okno ustawień dwóch radiów po udanym teście pierwszego.
+pub(super) fn tested_radio(app: &mut SpLogApp) {
+    let rigs = vec![
+        pr20_tci_rig("SunSDR2", 40001, true),
+        pr20_tci_rig("SunSDR2 PRO", 40002, true),
+    ];
+    let mut station = CatStationConfig::default();
+    app.cat.probed_rig = Some(rigs[0].clone());
+    station.rigs = rigs;
+    app.config.cat_station = Some(station);
+    app.cat.probe_result = Some(Ok(probed("SunSDR2", RigCapabilities::all())));
+    app.gui.windows.show_cat_settings_window = true;
+}
+
 /// „Wykryte możliwości radia” mają słowo „jest” albo „brak” i czytelny napis w każdym motywie.
 #[test]
 fn v160_7a_radio_capabilities_are_readable_in_every_theme() {
@@ -434,6 +449,50 @@ async fn v160_7a_an_unknown_frequency_is_shown_as_unknown() {
     let panel: V150View = crate::gui::vfo_panel::render_vfo_body;
     let tree = v150_settle(&egui::Context::default(), &mut app, panel);
     assert!(tree.has_label("The frequency of the radio is not known"));
+    assert!(!texts(&tree).contains("14.025 MHz"), "{}", texts(&tree));
+}
+
+/// Miernik bez odczytu jest pusty, a nie „trochę wychylony”.
+#[test]
+fn v160_7a_a_meter_without_a_reading_shows_no_signal() {
+    let bars = |app: &mut SpLogApp| {
+        let screen = egui::vec2(1024.0, 600.0);
+        let shapes = crate::gui::text_fit::settled(screen, |ui| {
+            crate::gui::vfo_panel::render_vfo_body(app, ui);
+        });
+        let green = crate::gui::theme::ThemePreset::OperatorDark
+            .palette()
+            .success;
+        let mut widths = shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Rect(bar) if bar.fill == green => Some(bar.rect.width()),
+            _ => None,
+        });
+        widths.next().unwrap_or_default()
+    };
+    let mut app = qso_form_test_app();
+    // Stan radia, które podało tylko częstotliwość.
+    app.cat.rig_state = crate::cat::rig::RigState::default();
+    app.cat.connected = true;
+    assert_eq!(bars(&mut app), 0.0, "no reading");
+    app.cat.rig_state.s_meter_unit = "S9".to_string();
+    app.cat.rig_state.s_meter_dbm = -73.0;
+    assert!(bars(&mut app) > 100.0);
+}
+
+/// Moc, której radio nie podało, jest nieznana: ani `0 W`, ani moc z ustawień stacji.
+#[test]
+fn v160_7a_an_unread_power_is_shown_as_unknown() {
+    let panel: V150View = crate::gui::vfo_panel::render_vfo_body;
+    let mut app = qso_form_test_app();
+    app.config.station.power_watts = 77;
+    for transmits in [false, true] {
+        app.cat.ptt_active = transmits;
+        let tree = v150_settle(&egui::Context::default(), &mut app, panel);
+        assert!(tree.has_label("PWR: — | SWR: —"), "{}", texts(&tree));
+    }
+    app.cat.rig_state.rf_power_watts = 50.0;
+    let tree = v150_settle(&egui::Context::default(), &mut app, panel);
+    assert!(tree.has_label("PWR: 50 W | SWR: —"), "{}", texts(&tree));
 }
 
 /// Filtr: przycisk działa tam, gdzie program umie wysłać zmianę, a panel pokazuje ją dopiero po

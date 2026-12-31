@@ -432,9 +432,7 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         let shown = shown_vfos(&app.cat.rig_state);
         let receive = format!("{} (RX):", shown.receive);
         ui.label(egui::RichText::new(receive).strong().color(palette.vfo_a));
-        ui.label(
-            egui::RichText::new(format!("{:.3} MHz", (frequency_hz as f64) / 1_000_000.0)).strong(),
-        );
+        ui.label(egui::RichText::new(app.cat.shown_mhz()).strong());
         radio_mode_label(app, ui);
 
         ui.separator();
@@ -697,15 +695,14 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let pwr = if app.cat.rig_state.rf_power_watts > 0.0 {
-                app.cat.rig_state.rf_power_watts
-            } else if app.cat.ptt_active {
-                app.config.station.power_watts as f32
+            let watts = app.cat.rig_state.rf_power_watts;
+            let pwr = if watts > 0.0 {
+                format!("{watts:.0} W")
             } else {
-                0.0
+                "—".to_string()
             };
             ui.label(
-                egui::RichText::new(format!("PWR: {pwr:.0} W | SWR: —"))
+                egui::RichText::new(format!("PWR: {pwr} | SWR: —"))
                     .size(11.0)
                     .monospace()
                     .color(palette.accent),
@@ -714,7 +711,12 @@ pub fn render_vfo_body(app: &mut SpLogApp, ui: &mut egui::Ui) {
     });
 
     // Skala S0 (-127 dBm) .. S9 (-73 dBm) .. S9+60 dB (-13 dBm).
-    let meter_fraction = s_meter_fraction(app.cat.rig_state.s_meter_dbm);
+    // Bez odczytu pasek jest pusty, tak jak „—” nad nim.
+    let meter_fraction = if app.cat.rig_state.s_meter_unit.is_empty() {
+        0.0
+    } else {
+        s_meter_fraction(app.cat.rig_state.s_meter_dbm)
+    };
 
     let (rect, _response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 12.0), egui::Sense::hover());

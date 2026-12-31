@@ -1722,6 +1722,8 @@ fn render_cap_badge(ui: &mut egui::Ui, name: &str, present: bool, lang: Language
         (key::CAT_SETTINGS_CAP_ABSENT, palette.border)
     };
     let text = format!("{name}: {}", tr(word, lang));
+    // Ramka sama nie przechodzi do nowego wiersza.
+    crate::gui::text_room::wrap_before(ui, &text, 0.0);
     let text = egui::RichText::new(text).color(palette.text_primary);
     egui::Frame::new()
         .fill(palette.panel_bg)

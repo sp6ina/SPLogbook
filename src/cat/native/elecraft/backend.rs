@@ -17,6 +17,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::cat::backend::{BoxFuture, CatBackendKind, RigBackend, RigProbeResult};
+use crate::cat::hamlib::HamlibClient;
 use crate::cat::native::elecraft::codec::{ElecraftCat, ElecraftCodec, ElecraftMessage};
 use crate::cat::native::elecraft::k4_tcp::{ElecraftTcpConfig, open_k4_tcp_stream};
 use crate::cat::native::elecraft::models::{ElecraftModelProfile, ElecraftProtocolFamily};
@@ -390,6 +391,8 @@ impl ElecraftBackend {
                 vfo_b: false, dbm, ..
             } => {
                 self.state.s_meter_dbm = *dbm;
+                let over_s9 = *dbm - crate::cat::hamlib::S9_DBM;
+                self.state.s_meter_unit = HamlibClient::raw_str_to_s_unit(over_s9);
             }
             ElecraftMessage::OptionModule(opts) => {
                 let has_krx3 = opts.contains('S');
@@ -1370,6 +1373,21 @@ mod tests {
         assert_eq!(backend.current_state().frequency_hz, 14_074_000);
 
         server_jh.await.unwrap();
+    }
+
+    /// Odczyt `SMH` ma opis w stopniach S; bez niego program uznałby siłę sygnału za nieznaną.
+    #[test]
+    fn v160_7a_the_signal_of_a_k4_is_a_known_reading() {
+        use crate::cat::native::elecraft::models::ELECRAFT_K4_PROFILE;
+        let (client, _server) = duplex(64);
+        let mut backend = ElecraftBackend::with_stream(client, ELECRAFT_K4_PROFILE.clone());
+        assert_eq!(backend.state.s_meter_unit, "");
+        for (dbm, unit) in [(-85.0, "S7"), (-53.0, "S9+20dB")] {
+            let vfo_b = false;
+            backend.apply_message_to_state(&ElecraftMessage::HighResSMeter { vfo_b, dbm });
+            assert_eq!(backend.state.s_meter_dbm, dbm);
+            assert_eq!(backend.state.s_meter_unit, unit);
+        }
     }
 
     #[tokio::test]

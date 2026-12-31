@@ -507,6 +507,9 @@ releases are `1.4.1`, `1.4.0`, `1.3.0` and `1.2.0`.
 - The filter buttons show a filter only after the radio took it. Icom radios get the number of the filter. A radio
   that the program cannot set has the buttons disabled.
 - An unknown frequency is shown as unknown on the status bar and in Mini HUD, not as `14.025 MHz`.
+- The VFO panel shows an empty signal bar and "—" for a signal or a power that the radio did not report. Before, the
+  bar showed a weak signal, and the power was `0 W` or the power from the station settings. Elecraft K4 radios show the
+  signal in S units.
 - Connecting to the radio at the start stays on after a session without the radio.
 - **CAT settings:** the test result is shown only for the radio that was tested; removing a radio asks first and
   says when its password is lost; saving while the window is drawn keeps all radios; closing the window does not
